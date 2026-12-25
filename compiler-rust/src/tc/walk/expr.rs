@@ -8,10 +8,13 @@ use super::super::graph::{ARROW, CONSTR, NONE, Node, Param, Ty};
 use super::super::name_table::Name;
 use super::super::names::PathErrorKind;
 use super::super::pattern::literal;
-use super::super::scope::{Binder, Key, Namespace, ResolvedKind, USED, WarningKind};
+use super::super::scope::{Binder, Key, Namespace, RECURSIVE, ResolvedKind, WarningKind};
 use super::super::{Declined, Stop};
 use super::typetexp::AnnotState;
-use super::{ErrorKind, Flow, FrameKind, NONEXPANSIVE, Scheme, Typed, UNUSED, Walk, Walker, rules};
+use super::{
+    ErrorKind, Flow, FrameKind, JSX_COMPONENT, NONEXPANSIVE, Scheme, Typed, UNUSED, Walk, Walker,
+    rules,
+};
 use crate::parse_arena::{CoreTypeIdx, ExprIdx, LidentIdx};
 use crate::parser::ast::{Constant, ExpressionDesc, Loc, PexpFun};
 use crate::parser::longident::Longident;
@@ -52,7 +55,7 @@ impl<'a> Walker<'a> {
         } else {
             match self.annot.find_path(Namespace::Value, path, loc) {
                 Ok(found) => found,
-                Err(Stop::Error) => return Err(self.unbound_path(loc, key)),
+                Err(Stop::Error) => return Err(self.unbound_path(loc, key, walk)),
                 Err(declined) => return Err(declined),
             }
         };
@@ -66,7 +69,11 @@ impl<'a> Walker<'a> {
         }
         let scheme = match found.item.kind() {
             ResolvedKind::Binder(binder) => {
-                self.annot.scopes.mark(binder, USED);
+                if self.annot.scopes.binders.used[binder.0 as usize] & RECURSIVE != 0 {
+                    self.recursive_use(binder);
+                } else {
+                    self.annot.scopes.mark_used(binder);
+                }
                 if found.layer != NONE || !self.annot.st.modules.is_empty() {
                     let spelling = self.spelling(found.layer);
                     if spelling != NONE {
@@ -91,11 +98,19 @@ impl<'a> Walker<'a> {
         self.result(node, walk, typed, found.item.0)
     }
 
-    /// The error of a path to a value that `Annot::find_path` refused. O(1).
+    /// The error of a path to a value that `Annot::find_path` refused. That a
+    /// module has no `make` is an error of its own for the component of a JSX
+    /// element (compiler/ml/typecore.ml:2636-2642). O(1).
     #[cold]
-    fn unbound_path(&mut self, loc: u32, key: Key) -> Stop {
+    fn unbound_path(&mut self, loc: u32, key: Key, walk: Walk) -> Stop {
         let unbound = self.annot.st.unbound.expect("written with the error");
         match unbound.error.kind {
+            PathErrorKind::Unbound
+                if walk.flags & JSX_COMPONENT != 0
+                    && self.annot.scopes.names.text(key.name()) == "make" =>
+            {
+                self.refuse(ErrorKind::JsxWithoutMake, loc, NONE)
+            }
             PathErrorKind::Unbound => self.refuse(ErrorKind::UnboundValue, loc, key.name().0),
             _ => self.refuse(ErrorKind::UnboundModule, loc, unbound.error.word()),
         }
@@ -191,7 +206,7 @@ impl<'a> Walker<'a> {
     }
 
     /// A predefined type without parameters, at the current level. O(1).
-    fn nullary(&mut self, type_index: u32) -> Ty {
+    pub(super) fn nullary(&mut self, type_index: u32) -> Ty {
         let g = &mut self.annot.c.g;
         let b = g.lists.len() as u32;
         g.lists.push(Ty(NONE));

@@ -10,6 +10,7 @@
 use super::super::graph::NONE;
 use super::super::name_table::Name;
 use super::super::scope::Scopes;
+use super::super::segment::Segment;
 use crate::parse_arena::ExprIdx;
 use crate::parser::ast::ArgLabel;
 
@@ -20,6 +21,30 @@ pub const OPERATORS: [&str; 16] = [
     "~+", "~-", "~~~", "+", "-", "*", "/", "%", "mod", "**", "<<", ">>", ">>>", "|||", "^^^", "&&&",
 ];
 pub const UNARY: u8 = 3;
+/// [`takes`]: the operator takes a `float`, a `bigint`, a `string`.
+pub const FLOAT: u8 = 1;
+pub const BIGINT: u8 = 2;
+pub const STRING: u8 = 4;
+/// By operator, the types it takes besides `int` (`specialization`,
+/// compiler/ml/unified_ops.ml:73-275).
+const TAKES: [u8; OPERATORS.len()] = [
+    FLOAT | BIGINT,          // ~+
+    FLOAT | BIGINT,          // ~-
+    BIGINT,                  // ~~~
+    FLOAT | BIGINT | STRING, // +
+    FLOAT | BIGINT,          // -
+    FLOAT | BIGINT,          // *
+    FLOAT | BIGINT,          // /
+    FLOAT | BIGINT,          // %
+    FLOAT | BIGINT,          // mod
+    FLOAT | BIGINT,          // **
+    BIGINT,                  // <<
+    BIGINT,                  // >>
+    0,                       // >>>
+    BIGINT,                  // |||
+    BIGINT,                  // ^^^
+    BIGINT,                  // &&&
+];
 /// `%raise`: a call is not expansive when its argument is not
 /// (compiler/ml/typecore.ml:2119-2130).
 pub const RAISE: u8 = 17;
@@ -31,6 +56,10 @@ pub const IGNORE: u8 = 19;
 /// `Primitive_promise.unsafe_async`: the result is unified with the expected type
 /// before the argument is typed (2534, 2816).
 pub const UNSAFE_ASYNC: u8 = 20;
+/// `%makeref` with one parameter: an ordinary call, but `Rec_check` knows that it
+/// makes a `ref` of its argument (compiler/ml/rec_check.ml:156-162). Only an
+/// external of the unit has it as a rule; [`makes_ref`] asks one of another unit.
+pub const MAKE_REF: u8 = 21;
 
 /// The rule of row `value` of the values of `unit`, found as `name`, or 0.
 ///
@@ -64,6 +93,18 @@ pub fn rule_of(scopes: &Scopes, unit: u32, value: u32, name: Name, own_path: boo
     }
 }
 
+/// Whether `rule` is that of an operator. O(1).
+#[inline]
+pub fn is_operator(rule: u8) -> bool {
+    (1..=OPERATORS.len() as u8).contains(&rule)
+}
+
+/// The types the operator `rule` takes besides `int`. O(1).
+#[inline]
+pub fn takes(rule: u8) -> u8 {
+    TAKES[rule as usize - 1]
+}
+
 /// The rule of an external by its primitive alone, or 0: all that one of the unit
 /// itself has. O(1).
 pub fn of_primitive(primitive: &str) -> u8 {
@@ -72,6 +113,16 @@ pub fn of_primitive(primitive: &str) -> u8 {
         "%component_identity" => COMPONENT_IDENTITY,
         "%ignore" => IGNORE,
         _ => 0,
+    }
+}
+
+/// Whether row `value` of the values of a unit is an external `%makeref` of one
+/// parameter. One comparison.
+pub fn makes_ref(segment: &Segment, value: u32) -> bool {
+    let primitive = segment.signature.values[value as usize].primitive;
+    primitive != NONE && {
+        let row = segment.signature.primitives[primitive as usize];
+        row.arity == 1 && segment.text(row.name) == "%makeref"
     }
 }
 
@@ -92,6 +143,7 @@ pub fn of(flags: u32) -> u8 {
 pub fn applies(rule: u8, args: &[(ArgLabel, ExprIdx)]) -> bool {
     match rule {
         0 => false,
+        MAKE_REF => false,
         COMPONENT_IDENTITY => true,
         RAISE | IGNORE | UNSAFE_ASYNC => matches!(args, [(ArgLabel::Nolabel, _)]),
         operator => args.len() == if operator <= UNARY { 1 } else { 2 },

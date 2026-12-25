@@ -1,0 +1,14 @@
+We've found a bug for you!
+  /.../fixtures/Recursive_module_own_name/Own_name_user.res:5:27
+
+  3 │     switch x {
+  4 │     | X.Leaf(s) => s
+  5 │     | X.Node(n) => X.show(n)
+  6 │     }
+  7 │ }
+
+  This has type: Own_name_group.M.t
+  But this function argument is expecting: X.t
+  
+  Possible solutions: 
+  - These types are compatible at runtime. You can use the coercion operator to convert to the expected type: (n :> X.t)
