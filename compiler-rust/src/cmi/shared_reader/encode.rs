@@ -67,8 +67,7 @@ impl Serialize for Entries<'_, '_, '_> {
         let wire = self.0;
         let graph = wire.reader.graph;
         let mut seq = serializer.serialize_seq(Some(graph.nodes().len()))?;
-        let mut link_levels = graph.carried.link_levels.iter().copied().peekable();
-        for (index, node) in graph.nodes().iter().enumerate() {
+        for node in graph.nodes() {
             let desc = match node.desc {
                 TypeDesc::Tvar(n) => Desc::Tvar(n),
                 TypeDesc::Tarrow { args, ret } => Desc::Tarrow {
@@ -126,9 +125,7 @@ impl Serialize for Entries<'_, '_, '_> {
             };
             seq.serialize_element(&Entry {
                 desc,
-                level: link_levels
-                    .next_if(|(at, _)| *at as usize == index)
-                    .map_or(node.level, |(_, level)| level),
+                level: node.level,
             })?;
         }
         seq.end()

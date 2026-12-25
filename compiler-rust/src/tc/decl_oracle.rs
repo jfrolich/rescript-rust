@@ -2308,7 +2308,14 @@ pub(crate) fn parsed(text: &str) -> (ParseArena, Vec<StructureItem>) {
     let mut parser = Parser::new("Case.res", text);
     let structure = module::parse_structure(&mut parser);
     assert!(!parser.has_errors(), "a program of a test parses: {text}");
-    (parser.into_arena(), structure)
+    let mut arena = parser.into_arena();
+    // The frontend makes a module and an `open!` of it.
+    if text.contains("%%private") {
+        let mapped = crate::binary_ast::ppx::rewrite_structure(&structure, &mut arena, false);
+        let structure = mapped.unwrap_or_else(|_| panic!("the frontend refuses {text}"));
+        return (arena, structure);
+    }
+    (arena, structure)
 }
 
 /// An implementation without an interface that opens nothing.
@@ -2364,8 +2371,8 @@ impl NewSide {
     /// The declarations of the unit just checked, in order.
     fn signature(&mut self, items: Items<'_>) -> String {
         let mut out = String::new();
-        for at in 0..self.worker.groups.len() {
-            let group = self.worker.groups[at];
+        for at in 0..self.worker.w.groups.len() {
+            let group = self.worker.w.groups[at];
             let (recursive, declarations) = items.group(group.item).unwrap();
             for at in 0..declarations.len() as u32 {
                 let word = match (at, recursive) {

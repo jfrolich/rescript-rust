@@ -102,7 +102,9 @@ impl<'a> Walker<'a> {
             if arity.is_none() && intrinsic && !matches!(first, Some(b'%' | b'#')) {
                 return Err(Stop::Error);
             }
-            self.w.arities.push(arity.unwrap_or(0));
+            if self.in_unit() {
+                self.w.arities.push(arity.unwrap_or(0));
+            }
         }
         let name = self.name(value.pval_name.txt);
         let scheme = self.w.schemes.len() as u32;
@@ -121,7 +123,10 @@ impl<'a> Walker<'a> {
         }
         read_deprecation(arena, scopes, binder, &value.pval_attributes)?;
         bind_declaration(arena, scopes, binder);
-        self.w.exports.push(binder);
+        if self.in_unit() {
+            self.w.exports.push(binder);
+            self.w.item_ends.push(self.w.exports.len() as u32);
+        }
         self.set_environment();
         Ok(())
     }
