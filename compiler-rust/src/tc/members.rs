@@ -13,8 +13,8 @@ use super::graph::{CONSTR, Graph, NONE, Ty};
 use super::name_table::Name;
 use super::names::{ModuleShape, PathErrorKind, TypeTarget};
 use super::scope::{
-    Binder, BinderKind, Found, Key, Namespace, OPEN_OVERRIDE, ResolvedKind, TableId, UNIT_MASK,
-    Warning, WarningKind,
+    Binder, BinderKind, Candidates, Found, Key, Namespace, OPEN_OVERRIDE, ResolvedKind, TableId,
+    UNIT_MASK, Warning, WarningKind,
 };
 use super::segment::{DECL_PRIVATE, DECL_UNBOXED, DeclarationKind, EXTENSION_PAYLOAD};
 use super::template::RELATIVE;
@@ -145,7 +145,7 @@ pub struct Members {
     /// for.
     judged: Vec<u32>,
     judgement: u32,
-    /// Scratch: the candidates of one name.
+    /// Scratch of warning 41: the candidates of one name.
     candidates: Vec<Found>,
     /// The labels of the last record chosen, in the order written.
     pub chosen: Vec<u32>,
@@ -771,25 +771,14 @@ impl<'a> Walker<'a> {
             if bound != NONE && row.mark <= bound {
                 break;
             }
-            let mut found = std::mem::take(&mut self.decls.uses.candidates);
-            found.clear();
-            self.annot.scopes.candidates_in(row.table, key, &mut found);
-            let mut answer = None;
-            for candidate in &found {
-                let candidate = Found {
-                    layer,
-                    ..*candidate
-                };
+            let mut candidates = self.annot.scopes.candidates_of(Some(row.table), key);
+            while let Some(candidate) = self.annot.scopes.next_candidate(&mut candidates) {
+                let candidate = Found { layer, ..candidate };
                 let (other, position) = self.resolve(candidate)?;
                 if self.same_type(owner, other) {
                     self.use_member(candidate, key, other, loc)?;
-                    answer = Some((other, position));
-                    break;
+                    return Ok(Some((other, position)));
                 }
-            }
-            self.decls.uses.candidates = found;
-            if answer.is_some() {
-                return Ok(answer);
             }
             layer = row.older;
         }
@@ -823,24 +812,19 @@ impl<'a> Walker<'a> {
             self.use_type(owner);
             return Ok((owner, position));
         };
-        let mut found = std::mem::take(&mut self.decls.uses.candidates);
-        found.clear();
-        self.annot.scopes.candidates_in(table, key, &mut found);
-        let mut answer = None;
-        for &candidate in &found {
+        let mut candidates = self.annot.scopes.candidates_of(Some(table), key);
+        let mut none = true;
+        while let Some(candidate) = self.annot.scopes.next_candidate(&mut candidates) {
+            none = false;
             let (other, position) = self.resolve(candidate)?;
             if self.same_type(owner, other) {
                 self.use_member(candidate, key, other, loc)?;
-                answer = Some((other, position));
-                break;
+                return Ok((other, position));
             }
         }
-        let none = found.is_empty();
-        self.decls.uses.candidates = found;
-        match answer {
-            Some(answer) => Ok(answer),
-            None if none => Err(self.unbound(key, loc)),
-            None => Err(self.refuse(ErrorKind::NameTypeMismatch, loc, key.0)),
+        match none {
+            true => Err(self.unbound(key, loc)),
+            false => Err(self.refuse(ErrorKind::NameTypeMismatch, loc, key.0)),
         }
     }
 
@@ -855,14 +839,14 @@ impl<'a> Walker<'a> {
         self.refuse(kind, loc, key.0)
     }
 
-    /// Every candidate of a name, innermost first, into `Members::candidates`:
-    /// of the scope, or of a module. 1 step a candidate, `Scopes::candidates`.
-    fn collect(&mut self, key: Key, table: Option<TableId>) {
-        let found = &mut self.decls.uses.candidates;
-        found.clear();
-        match table {
-            Some(table) => self.annot.scopes.candidates_in(table, key, found),
-            None => self.annot.scopes.candidates(key, found),
+    /// `found` and the candidates that are left, into `Members::candidates` for
+    /// [`Walker::other_types`]. Only when warning 41 is on. 1 step a candidate.
+    fn collect(&mut self, found: Found, rest: &mut Candidates) {
+        let candidates = &mut self.decls.uses.candidates;
+        candidates.clear();
+        candidates.push(found);
+        while let Some(found) = self.annot.scopes.next_candidate(rest) {
+            candidates.push(found);
         }
     }
 
@@ -872,7 +856,7 @@ impl<'a> Walker<'a> {
     /// `loc` is the node's, where a deprecated constructor is reported
     /// (1559, 4691).
     ///
-    /// Without a known type the first candidate is taken, one `Scopes::find`;
+    /// Without a known type the first candidate is taken;
     /// the others are read when warning 41 is on.
     pub fn constructor(
         &mut self,
@@ -921,18 +905,13 @@ impl<'a> Walker<'a> {
     /// `disambiguate` without a known type (1018-1030) and no other labels to
     /// go by.
     fn first(&mut self, key: Key, table: Option<TableId>, loc: u32) -> Result<(u32, u32), Stop> {
-        let ambiguous = self.decls.uses.warn_ambiguous;
-        let found = if table.is_none() && !ambiguous {
-            self.annot.scopes.find(key)
-        } else {
-            self.collect(key, table);
-            self.decls.uses.candidates.first().copied()
-        };
-        let Some(found) = found else {
+        let mut candidates = self.annot.scopes.candidates_of(table, key);
+        let Some(found) = self.annot.scopes.next_candidate(&mut candidates) else {
             return Err(self.unbound(key, loc));
         };
         let (owner, position) = self.resolve(found)?;
-        if ambiguous {
+        if self.decls.uses.warn_ambiguous {
+            self.collect(found, &mut candidates);
             let row = self.other_types(owner, 0, Fit::No)?;
             self.warn_ambiguous(&[key.name()], row, loc, false);
         }
@@ -1103,27 +1082,25 @@ impl<'a> Walker<'a> {
                 self.decls.uses.chosen.push(member);
                 continue;
             }
-            self.collect(key, table);
-            let (mut best, mut fit) = (0, Fit::No);
-            for candidate in 0..self.decls.uses.candidates.len() {
-                let found = self.decls.uses.candidates[candidate];
+            let mut candidates = self.annot.scopes.candidates_of(table, key);
+            let (mut best, mut fit) = (None, Fit::No);
+            while fit != Fit::Whole
+                && let Some(found) = self.annot.scopes.next_candidate(&mut candidates)
+            {
                 let (owner, _) = self.resolve(found)?;
                 let this = self.fit(owner, first, closed)?;
-                if this > fit {
-                    (best, fit) = (candidate, this);
-                }
-                if fit == Fit::Whole {
-                    break;
+                if best.is_none() || this > fit {
+                    (best, fit) = (Some(found), this);
                 }
             }
-            let Some(&found) = self.decls.uses.candidates.get(best) else {
+            let Some(found) = best else {
                 return Err(self.unbound(key, place));
             };
             let (owner, position) = self.resolve(found)?;
             if fit == Fit::Whole {
                 if self.decls.uses.warn_ambiguous {
-                    // The candidates up to the best one do not fit.
-                    self.decls.uses.candidates.drain(..best);
+                    // The candidates before this one do not fit.
+                    self.collect(found, &mut candidates);
                     let types = self.other_types(owner, first, Fit::Whole)?;
                     if self.decls.uses.chosen.len() > types {
                         let types = self.decls.uses.chosen.split_off(types);

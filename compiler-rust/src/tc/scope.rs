@@ -161,7 +161,7 @@ pub struct Binders {
     pub loc: Vec<u32>,
     /// The binder of the same key this one hid when it was bound, or
     /// [`NONE`]. Written by [`Scopes::bind`]; it is the undo datum of the
-    /// log and the chain [`Scopes::candidates`] follows.
+    /// log and the chain [`Scopes::next_candidate`] follows.
     pub previous: Vec<u32>,
     pub kind: Vec<BinderKind>,
     /// [`USED`], [`POSITIVE`], [`PATTERN`], [`PRIVATIZE`], [`DEPRECATED`].
@@ -365,6 +365,20 @@ pub struct Found {
     /// The opened layer the item was found through (also the index of its
     /// open), or [`NONE`].
     pub layer: u32,
+}
+
+/// Where a walk over the candidates of a key is: 24 bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct Candidates {
+    key: Key,
+    /// The next binder of the key.
+    binder: u32,
+    /// The next layer.
+    older: u32,
+    /// The next row of the key in `table`, a member of `layer`; [`NONE`]: none.
+    table: TableId,
+    row: u32,
+    layer: u32,
 }
 
 /// A dependency this worker has read: 16 bytes. Kept for the worker.
@@ -929,7 +943,7 @@ impl Scopes {
 
     /// O(1), no step: what row `row` of `table` names: its binder for a
     /// local table, the row itself for an imported one.
-    fn resolved(&self, table: TableId, row: u32) -> Resolved {
+    pub(super) fn resolved(&self, table: TableId, row: u32) -> Resolved {
         if table.0 & IMPORTED != 0 {
             Resolved::import(row)
         } else {
@@ -998,54 +1012,92 @@ impl Scopes {
         self.find_from(key, head, row.older)
     }
 
-    /// Every candidate of `key`, innermost first, appended to `out`
-    /// (`TycompTbl.find_all`, compiler/ml/env.ml:202-213): the binders of
-    /// the key through `previous` and the members of every visible layer,
-    /// merged by age (a layer comes before the binders below its mark). 1
-    /// step a candidate, plus one [`Scopes::search`] per visible layer. No
-    /// allocation when `out` has capacity.
-    pub fn candidates(&self, key: Key, out: &mut Vec<Found>) {
-        // No head step: every binder of the chain is a candidate and counted
-        // as one.
-        let mut binder = self.heads.get(key.0 as usize).copied().unwrap_or(NONE);
-        let mut layer = self.scopes[self.current as usize].opens;
-        while binder != NONE || layer != NONE {
-            let row = match layer {
-                NONE => None,
-                layer => Some(self.layers[layer as usize]),
-            };
-            match row {
-                // The layer is younger than the binder: its members first
-                // (`components` before `next`, compiler/ml/env.ml:207-213).
-                Some(row) if binder == NONE || row.mark > binder => {
-                    if let Some(first) = self.search(row.table, key) {
-                        let (pool, _) = self.rows(row.table);
-                        for member in first..pool.len() as u32 {
-                            if pool[member as usize].key != key.0 {
-                                break;
-                            }
-                            #[cfg(test)]
-                            super::steps::tick();
-                            out.push(Found {
-                                item: self.resolved(row.table, member),
-                                layer,
-                            });
-                        }
-                    }
-                    layer = row.older;
-                }
-                // `current` before the opened layer: the binder is younger.
-                _ => {
+    /// The candidates of `key`, innermost first, for
+    /// [`Scopes::next_candidate`] (`TycompTbl.find_all`,
+    /// compiler/ml/env.ml:202-213); of a module's `table` only those there, each
+    /// with `layer` [`NONE`] (the qualified case of `lookup_all_simple`,
+    /// 1039-1045). O(1), and for a table one [`Scopes::search`].
+    pub fn candidates_of(&self, table: Option<TableId>, key: Key) -> Candidates {
+        let (binder, older) = match table {
+            Some(_) => (NONE, NONE),
+            None => (
+                // No head step: every binder of the chain is a candidate and
+                // counted as one.
+                self.heads.get(key.0 as usize).copied().unwrap_or(NONE),
+                self.scopes[self.current as usize].opens,
+            ),
+        };
+        Candidates {
+            key,
+            binder,
+            older,
+            table: table.unwrap_or(TableId(NONE)),
+            row: table.map_or(NONE, |table| self.search(table, key).unwrap_or(NONE)),
+            layer: NONE,
+        }
+    }
+
+    /// The next candidate: the binders of the key through `previous` and the
+    /// members of every visible layer, merged by age (a layer comes before the
+    /// binders below its mark). 1 step, plus one [`Scopes::search`] a layer
+    /// reached; a caller that stops early pays for no candidate after. No
+    /// allocation.
+    pub fn next_candidate(&self, candidates: &mut Candidates) -> Option<Found> {
+        loop {
+            if candidates.row != NONE {
+                let (table, row) = (candidates.table, candidates.row);
+                let (pool, _) = self.rows(table);
+                let member = pool.get(row as usize);
+                if member.is_some_and(|member| member.key == candidates.key.0) {
                     #[cfg(test)]
                     super::steps::tick();
-                    out.push(Found {
-                        item: Resolved::binder(Binder(binder)),
-                        layer: NONE,
+                    candidates.row += 1;
+                    return Some(Found {
+                        item: self.resolved(table, row),
+                        layer: candidates.layer,
                     });
-                    binder = self.binders.previous[binder as usize];
+                }
+                candidates.row = NONE;
+            }
+            let (binder, layer) = (candidates.binder, candidates.older);
+            if layer != NONE {
+                let row = self.layers[layer as usize];
+                // The layer is younger than the binder: its members first
+                // (`components` before `next`, compiler/ml/env.ml:207-213).
+                if binder == NONE || row.mark > binder {
+                    candidates.table = row.table;
+                    candidates.row = self.search(row.table, candidates.key).unwrap_or(NONE);
+                    candidates.layer = layer;
+                    candidates.older = row.older;
+                    continue;
                 }
             }
+            if binder == NONE {
+                return None;
+            }
+            // `current` before the opened layer: the binder is younger.
+            #[cfg(test)]
+            super::steps::tick();
+            candidates.binder = self.binders.previous[binder as usize];
+            return Some(Found {
+                item: Resolved::binder(Binder(binder)),
+                layer: NONE,
+            });
         }
+    }
+
+    /// Every candidate of the scope, appended to `out`.
+    #[cfg(test)]
+    pub fn candidates(&self, key: Key, out: &mut Vec<Found>) {
+        let mut candidates = self.candidates_of(None, key);
+        out.extend(std::iter::from_fn(|| self.next_candidate(&mut candidates)));
+    }
+
+    /// Every candidate of a module's table, appended to `out`.
+    #[cfg(test)]
+    pub fn candidates_in(&self, table: TableId, key: Key, out: &mut Vec<Found>) {
+        let mut candidates = self.candidates_of(Some(table), key);
+        out.extend(std::iter::from_fn(|| self.next_candidate(&mut candidates)));
     }
 
     // ----- R4d: dependencies as member tables -----
