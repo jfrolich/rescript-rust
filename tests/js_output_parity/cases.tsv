@@ -128,6 +128,8 @@ tests/js_output_parity/fixtures/sparse_records
 tests/js_output_parity/fixtures/inline_record_arms.res	
 tests/js_output_parity/fixtures/exceptions_with_other_records.res	
 tests/js_output_parity/fixtures/held_loop_variables.res	
+tests/js_output_parity/fixtures/clause_at_two_depths.res	
+tests/js_output_parity/fixtures/throw_in_operand.res	
 tests/js_output_parity/fixtures/large_records_in_cases.res	
 tests/js_output_parity/fixtures/callbacks_of_inlined_functions.res	
 tests/js_output_parity/fixtures/dropped_operand_labels.res	
@@ -135,3 +137,4 @@ tests/js_output_parity/fixtures/float_sums.res
 tests/js_output_parity/fixtures/call_arity	
 tests/js_output_parity/fixtures/field_read_twice.res	
 tests/js_output_parity/fixtures/large_records_inlined	
+tests/js_output_parity/fixtures/unused_recursive_functions.res	

@@ -1673,6 +1673,11 @@ fn recursive_bindings_have_their_verdict() {
         ("let rec f = z => {let _ = a; (z: int)} and a = (f(1), 2)", false),
         ("let rec f = z => {let _ = a; (z: int)} and a = {contents: f}", true),
         ("let rec f = z => {let _ = a; (z: int)} and a = {let b = own(f); let _ = b.contents = f; b}", false),
+        // The names of an inner group carry what they are bound to.
+        ("let rec x = {let rec p = {next: Some(q)} and q = {next: Some(x)}; {next: p.next}}", false),
+        ("let rec x = {let _ = own(1).contents = {let _ = x; 1}; End}", false),
+        ("let rec x = {let _ = switch y { | a if {let _ = x; true} => a | b => b }; End} and y = More(1, x)", false),
+        ("let rec x = {let _ = switch y { | (End | _) as a => a }; End} and y = More(1, x)", false),
     ] {
         let text = format!("{types}{text}");
         for ways in WAYS {
@@ -1806,6 +1811,13 @@ fn parameters_have_their_verdict() {
         ("let rec f = (~a=f(~a=1, ()), ()) => (a: int)", true),
         ("let rec x = {let y = (~a=x, ()) => a; S(1)}", true),
         ("let rec x = {let y = (~a=x, ()) => a; y()}", false),
+        // It runs when the function does.
+        ("let rec x = {let y = (~a=switch x { | N => 1 | _ => 2 }, ()) => a; N}", true),
+        ("let rec g = () => f(~a=2, ()) and f = (~a=1, ()) => (a: int)", true),
+        ("let rec g = () => f(~a=\"\", ()) and f = (~a=1, ()) => (a: int)", false),
+        // The `let` of its pattern generalizes what the parameter does not hold.
+        ("type p<'a> = int\nlet f: (~a: int=?, unit) => 'r = (~a as (x: p<_>)=1, ()) => (x, x)", true),
+        ("type p<'a> = int\nlet f = (~a as (x: p<_>)=1, ()) => (x, x)", true),
     ] {
         let text = format!("{types}{text}");
         for ways in WAYS {

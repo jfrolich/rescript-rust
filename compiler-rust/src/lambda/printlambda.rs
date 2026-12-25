@@ -112,7 +112,7 @@ fn str_of_field_info(field: &FieldDbgInfo) -> &str {
     match field {
         FieldDbgInfo::Module { name }
         | FieldDbgInfo::Record { name }
-        | FieldDbgInfo::RecordInline { name }
+        | FieldDbgInfo::RecordInline { name, .. }
         | FieldDbgInfo::RecordExtension { name } => name,
         FieldDbgInfo::Tuple => "[]",
         FieldDbgInfo::PolyVarTag => "`",

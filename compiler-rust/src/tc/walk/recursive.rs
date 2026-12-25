@@ -102,6 +102,9 @@ pub struct Recursion {
     /// the last one; what others hold is not read.
     group_of: Vec<u32>,
     groups: Vec<Group>,
+    /// For each variable of a `let rec` that was typed before, in the value of a
+    /// polymorphic field: it, and the one made the time before. In the order made.
+    earlier: Vec<(u32, u32)>,
     /// By binder: how what it is bound to uses the group that is checked. All
     /// [`NOT_USED`] between checks.
     access: Vec<u8>,
@@ -131,6 +134,7 @@ impl Recursion {
         let Recursion {
             group_of: _,
             groups,
+            earlier,
             access,
             bound,
             found,
@@ -142,6 +146,7 @@ impl Recursion {
             access[binder as usize] = NOT_USED;
         }
         groups.clear();
+        earlier.clear();
         found.clear();
         checks.clear();
         approximate.clear();
@@ -358,14 +363,16 @@ impl<'a> Walker<'a> {
         let found = self
             .annot
             .find_type(self.annot.arena.get_longident(path), loc);
+        // Of a path there can be two, for the module and for the type.
         let warnings = &mut self.annot.scopes.warnings;
-        if warnings
-            .last()
-            .is_some_and(|last| last.kind == WarningKind::Deprecated)
-            && warnings.len() > reported
-        {
-            warnings.pop();
+        let mut kept = reported;
+        for at in reported..warnings.len() {
+            if warnings[at].kind != WarningKind::Deprecated {
+                warnings[kept] = warnings[at];
+                kept += 1;
+            }
         }
+        warnings.truncate(kept);
         match found {
             Ok((_, type_index)) => Ok(Some(type_index)),
             Err(Stop::Error) => {
@@ -475,6 +482,11 @@ impl<'a> Walker<'a> {
 
     /// A use of a name of a group whose bodies are being typed: it counts when the
     /// binding it is in is used (compiler/ml/typecore.ml:5044-5055). 1 step.
+    ///
+    /// OCaml finds the names of a group by their text and place
+    /// (`set_value_used_callback`, compiler/ml/env.ml:1238-1249). When the `let rec` is
+    /// typed again, a use there is one of those made before too, whose group is
+    /// closed: it uses them. A binary search and 1 step a time.
     #[cold]
     pub(super) fn recursive_use(&mut self, binder: Binder) {
         let group = self.w.recursion.group_of[binder.0 as usize];
@@ -483,6 +495,33 @@ impl<'a> Walker<'a> {
         if group.current != NONE {
             self.annot.scopes.use_when_used(group.current, binder);
         }
+        let earlier = &self.w.recursion.earlier;
+        let mut at = binder.0;
+        while let Ok(row) = earlier.binary_search_by_key(&at, |row| row.0) {
+            at = earlier[row].1;
+            self.annot.scopes.mark_used(Binder(at));
+        }
+    }
+
+    /// The variable of a pattern of a `let rec` that was typed before, or `None`. It is
+    /// read before the pattern is typed again. O(1).
+    pub(super) fn named_before(&self, pattern: PatIdx) -> Option<u32> {
+        let row = self.w.rows.pats[pattern.0 as usize];
+        self.named(row.pat)
+    }
+
+    /// The pattern `pat` of a `let rec` is typed: its variable stands at the place of
+    /// `before`. O(1).
+    pub(super) fn named_again(&mut self, before: Option<u32>, pat: u32) {
+        if let (Some(before), Some(now)) = (before, self.named(pat)) {
+            self.w.recursion.earlier.push((now, before));
+        }
+    }
+
+    /// The variable that the whole of `pat` has, when there is such a pattern.
+    fn named(&self, pat: u32) -> Option<u32> {
+        let row = self.w.pats.rows.get(pat as usize)?;
+        matches!(row.kind, PatKind::Var | PatKind::Alias).then_some(row.a)
     }
 
     /// The bodies are typed: a use of the variables from `mark` on is one from here

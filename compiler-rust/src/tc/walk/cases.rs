@@ -166,7 +166,9 @@ impl<'a> Walker<'a> {
         let one = type_of(self.w, 0);
         for (at, case) in cases.iter().enumerate().skip(1) {
             let ty = type_of(self.w, at);
-            if ty != one && !self.annot.c.unify_uses(ty, one) {
+            // A variable that the first pattern bound is one with its type.
+            let g = &mut self.annot.c.g;
+            if g.repr(ty) != g.repr(one) && !self.annot.c.unify_uses(ty, one) {
                 self.unify_pat(case.pc_lhs, ty, one)?;
             }
         }

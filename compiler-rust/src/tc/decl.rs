@@ -858,8 +858,9 @@ impl Decls {
     /// The abstract types `t#row` of the fixed declarations of a group, before its
     /// own rows (compiler/ml/typedecl.ml:1488-1503): parameters and their written
     /// variances of `t`, which for an abstract type are its variances. They are no
-    /// part of the group: a program cannot write the name, so they have no binder,
-    /// and nothing of theirs is checked again. `Decls::group_rows` is the first,
+    /// part of the group: a program cannot write the name, so their binder, which
+    /// gives the identifier in the publication, is never in scope, and nothing of
+    /// theirs is checked again. `Decls::group_rows` is the first,
     /// or the group itself. 1 step a declaration, and 1 a parameter of a fixed
     /// one. (R6b)
     fn enter_row_types(&mut self, annot: &mut Annot<'_>, group: &[TypeDeclaration]) {
@@ -917,6 +918,10 @@ impl Decls {
                     name,
                     loc: declaration.ptype_loc.0,
                 });
+                let key = Key::new(name, Namespace::Type);
+                let binders = &mut annot.scopes.binders;
+                let binder = binders.push(key, at as u32, declaration.ptype_loc.0, BinderKind::Type);
+                self.uses.bound(at as u32, binder, binders.len());
             }
         }
     }

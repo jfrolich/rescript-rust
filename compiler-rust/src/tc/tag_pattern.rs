@@ -71,8 +71,6 @@ pub struct RowIndexes {
     /// The last abbreviations whose uses were not expanded.
     expanded: [Expanded; 4],
     next_expanded: usize,
-    /// A use of an abbreviation that is not in `expanded` was met in a speculation.
-    wanted: Option<Node>,
 }
 
 /// The use `t<..>` of an abbreviation with the parameters of its declaration,
@@ -145,7 +143,6 @@ impl RowIndexes {
             row.head = Ty(NONE);
         }
         self.expanded = [NOT_EXPANDED; 4];
-        self.wanted = None;
     }
 
     /// The index of the variant `head` as it is now. 1 step a tag not read before,
@@ -562,11 +559,9 @@ impl Checker {
         let known = indexes.expanded.iter().find(|known| known.type_index == node.a);
         let known = match known {
             Some(&known) => known,
-            // An undone speculation would take its nodes back.
-            None if self.g.speculation_depth != 0 => {
-                indexes.wanted = Some(node);
-                return None;
-            }
+            // An undone speculation would take its nodes back. The patterns were
+            // typed before one asks here, so the type is known then.
+            None if self.g.speculation_depth != 0 => return None,
             None => self.expand_one_use(indexes, node),
         };
         if known.row.0 == NONE {
@@ -611,16 +606,6 @@ impl Checker {
             }
         }
         Some(self.g.lists[first as usize])
-    }
-
-    /// After a speculation: what it had to expand is expanded once more, for the
-    /// next one. O(1), or [`Checker::expand_one_use`].
-    pub fn expand_wanted(&mut self, indexes: &mut RowIndexes) {
-        if self.g.speculation_depth == 0
-            && let Some(node) = indexes.wanted.take()
-        {
-            self.expand_one_use(indexes, node);
-        }
     }
 
     /// The [`Expanded`] of the type of `node`, kept in `indexes`: the parameters and

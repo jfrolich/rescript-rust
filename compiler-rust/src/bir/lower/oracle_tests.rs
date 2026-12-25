@@ -513,14 +513,9 @@ fn located_functions_match_mapping_sequences() {
     };
     // The unit exports the value, so that it is printed. The gate compares
     // both texts and their mapping sequences.
-    let root = source.prim_raw(
-        crate::lambda::lam_primitive::Primitive::Pmakeblock(
-            crate::lambda::TagInfo::ModuleExport(vec![Ident::new("value", 11, IdentFlags::NONE)]),
-            crate::lambda::lam_primitive::Mutable::Immutable,
-        ),
-        &[root],
-        crate::lambda::LamLoc::NONE,
-    );
+    let value = Ident::new("value", 11, IdentFlags::NONE);
+    let block = export_of(&mut source, value);
+    let root = source.let_(LetKind::Strict, value, root, block);
     let mut compiler = LambdaCompiler::new();
     compiler.set_source_map_enabled(true);
     compiler.set_lam_locs(locations.clone());
@@ -810,6 +805,43 @@ fn a_return_conditional_does_not_fold_over_a_statement_form() {
     let x = a.var(Ident::new("x", 10, IdentFlags::NONE));
     let two = a.const_(C::Int { i: 2, comment: None });
     let root = a.if_(x, branch, two);
+    compare(a, root);
+}
+
+/// `x && throw 1`, `x || throw 1`: the value of a throw is `undefined`, which is
+/// assigned behind it (compiler/core/lam_compile.ml:1856).
+#[test]
+fn a_throw_on_the_right_of_a_short_circuit_assigns_undefined() {
+    use crate::lambda::LamLoc;
+    use crate::lambda::lam_primitive::Primitive as P;
+    for kind in [P::Psequand, P::Psequor] {
+        let mut a = LamArena::new();
+        let x = a.var(Ident::new("x", 10, IdentFlags::NONE));
+        let one = a.const_(C::Int { i: 1, comment: None });
+        let thrown = a.prim_raw(P::Praise, &[one], LamLoc::NONE);
+        let root = a.prim_raw(kind, &[x, thrown], LamLoc::NONE);
+        compare(a, root);
+    }
+}
+
+/// `f({init(1); {let q = throw 2; init(q)}; 5})`: the sequence ends in the
+/// binding, which has no value of its own, and the call takes one.
+#[test]
+fn a_sequence_that_ends_in_a_binding_that_throws_has_a_value() {
+    use crate::lambda::lam_primitive::Primitive as P;
+    use crate::lambda::{ApInfo, LamLoc};
+    let mut a = LamArena::new();
+    let q = Ident::new("q", 10, IdentFlags::NONE);
+    let [one, two, five] = [1, 2, 5].map(|i| a.const_(C::Int { i, comment: None }));
+    let first = a.prim_raw(P::PinitMod, &[one], LamLoc::NONE);
+    let thrown = a.prim_raw(P::Praise, &[two], LamLoc::NONE);
+    let read = a.var(q);
+    let used = a.prim_raw(P::PinitMod, &[read], LamLoc::NONE);
+    let bound = a.let_(LetKind::Strict, q, thrown, used);
+    let tail = a.seq_raw(bound, five);
+    let argument = a.seq_raw(first, tail);
+    let f = a.var(Ident::new("f", 30, IdentFlags::NONE));
+    let root = a.apply_raw(f, &[argument], ApInfo { loc: LamLoc::NONE });
     compare(a, root);
 }
 
@@ -1122,13 +1154,10 @@ fn a_declaration_the_tail_call_pass_finds_dead_is_not_materialised() {
 }
 
 #[test]
-fn export_coercion_consumes_the_export_tuple_occurrence() {
-    // Reduced from Dom_storage.getItem. The output tuple carries one
-    // reference, which export coercion consumes before P1/P2. While the
-    // lowering left coercion to the legacy code, `built` kept that reference
-    // (1 against the tail-call pass's 0: the drift the T4b count experiment
-    // met). With coercion on rows (T4a) the lowering releases the reference
-    // itself, so `built` is the count the tail-call pass reads.
+fn the_export_block_is_no_use_of_an_export() {
+    // Reduced from Dom_storage.getItem. The export block refers to `f` once.
+    // The lowering releases the block, so `built` is the count the tail-call
+    // pass reads.
     use crate::lambda::{LamLoc, TagInfo};
     use crate::lambda::lam_primitive::{Mutable, Primitive};
     use crate::lambda::js_pass_external_shadow::apply_external_shadow_pass;
@@ -2015,11 +2044,10 @@ fn compared_names(arena: LamArena, root: Lam, resolver: Option<&crate::js_ir::Mo
     let modules: Vec<Ident> = bir.pools.j_modules.iter().map(|module| module.id).collect();
     let free = names::free_lists(&crate::bir::j::rows::Rows::default(), bir, &lowered.program.idents);
     let bridge_j::Exported { program: exported, qualified } = bridge_j::export_lowered(&lowered.program).expect("lowered program exports");
-    let mut program = LambdaCompiler::bir_coerced_program(
+    let mut program = LambdaCompiler::bir_unit_program(
         exported.program.arena,
         exported.program.block,
-        lowered.coerced.exports.clone(),
-        lowered.coerced.reservations.clone(),
+        lowered.exports.clone(),
     );
     program.modules = lowered.modules.iter().map(|import| bir.pools.j_modules[import.index()].clone()).collect();
     // The pass runs on qualified references, as in check mode.
@@ -2568,20 +2596,18 @@ fn an_import_without_a_reference_shadows_no_global() {
 }
 
 #[test]
-fn the_naming_log_agrees_on_a_preserved_element_whose_tag_is_moved_after_the_element_is_built() {
+fn the_naming_log_agrees_on_a_preserved_element_whose_tag_is_an_alias() {
     // In a unit that preserves JSX, whether JSX can name the tag of an
     // element is read where the element is built (THREE_TREES 11.4, T6r
     // decision 4), and the log must agree with the pass on the element as
-    // it is printed. (1) `let f = label => { let C = Other.make; <C
-    // title={label} /> }`: the tag is an alias of a module member declared
-    // before the element and used once; the lowering keeps it, and the
-    // close of `f` reads the element's form for its runtime callee. (2)
-    // At the top level, `let X = Other.X; ext(<X title="a" />); export X`
-    // with the export of another stamp: the export fold moves the alias
-    // to the export tail and replaces the tag, after the element is built,
-    // by the module member (`move_alias_to_tail`).
+    // it is printed. (1) In
+    // `let f = label => { let C = Other.make; <C title={label} /> }` the tag is
+    // an alias of a module member declared before the element and used once;
+    // the lowering keeps it, and the close of `f` reads the element's form for
+    // its runtime callee. (2) In `let X = Other.X; ext(<X title="a" />); export
+    // X` the alias is the export's own variable.
     use crate::lambda::lam_primitive::{DeclKind, ExternalDecl, ExternalModuleName, JsxElement, ModuleBindName, ModuleSource, Primitive as P};
-    use crate::lambda::{FieldDbgInfo, LamLoc, TagInfo};
+    use crate::lambda::{FieldDbgInfo, LamLoc};
     let element = |a: &mut LamArena, tag: Lam, title: Lam| {
         let runtime = ModuleSource::ModuleNamed(ExternalModuleName { bundle: "react/jsx-runtime".into(), module_bind_name: ModuleBindName::PhintNothing, import_attributes: None });
         let jsx = JsxElement {
@@ -2600,39 +2626,28 @@ fn the_naming_log_agrees_on_a_preserved_element_whose_tag_is_moved_after_the_ele
         let module = a.global_module(Ident::create_persistent("Other"));
         a.prim_raw(P::Pfield(0, FieldDbgInfo::Module { name: crate::name::Name::new(name) }), &[module], LamLoc::NONE)
     };
-    for exported in [false, true] {
-        let mut a = LamArena::new();
-        let root = if exported {
-            let (local, export) = (Ident::new("X", 10, IdentFlags::NONE), Ident::new("X", 20, IdentFlags::NONE));
-            let tag = a.var(local);
-            let title = a.const_(C::String("a".into()));
-            let built = element(&mut a, tag, title);
-            let ext = js_global(&mut a, "ext");
-            let effect = call(&mut a, ext, &[built]);
-            let read = a.var(local);
-            let block = a.prim_raw(P::Pmakeblock(TagInfo::ModuleExport(vec![export]), crate::lambda::lam_primitive::Mutable::Immutable), &[read], LamLoc::NONE);
-            let tail = a.seq_raw(effect, block);
-            let value = member(&mut a, "X");
-            a.let_(LetKind::Alias, local, value, tail)
-        } else {
-            let (f, label, alias) = (Ident::new("f", 1, IdentFlags::NONE), Ident::new("label", 2, IdentFlags::NONE), Ident::new("C", 3, IdentFlags::NONE));
-            let (tag, title) = (a.var(alias), a.var(label));
-            let built = element(&mut a, tag, title);
-            let value = member(&mut a, "make");
-            let body = a.let_(LetKind::Alias, alias, value, built);
-            let function = a.function_(1, &[label], body, Default::default(), LamLoc::NONE);
-            let end = a.var(f);
-            a.let_(LetKind::Strict, f, function, end)
-        };
-        if exported {
-            let resolver = crate::js_ir::ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
-            let lowered = lower_for_names(&a, root, &resolver, false, true);
-            let program = bridge_j::export_lowered(&lowered.program).expect("lowered program exports").program;
-            let text = crate::js_ir::print_deps_program_with_directives_and_options(&program, None, &[], false, false, false);
-            assert!(text.contains("JsxRuntime.jsx(Other.X,") && text.contains("let X = Other.X;"), "{text}");
-        }
-        names_agree_printing(a, root, None, false, true);
-    }
+    let mut a = LamArena::new();
+    let (f, label, alias) = (Ident::new("f", 1, IdentFlags::NONE), Ident::new("label", 2, IdentFlags::NONE), Ident::new("C", 3, IdentFlags::NONE));
+    let (tag, title) = (a.var(alias), a.var(label));
+    let built = element(&mut a, tag, title);
+    let value = member(&mut a, "make");
+    let body = a.let_(LetKind::Alias, alias, value, built);
+    let function = a.function_(1, &[label], body, Default::default(), LamLoc::NONE);
+    let end = a.var(f);
+    let root = a.let_(LetKind::Strict, f, function, end);
+    names_agree_printing(a, root, None, false, true);
+
+    let mut a = LamArena::new();
+    let x = Ident::new("X", 10, IdentFlags::NONE);
+    let (tag, title) = (a.var(x), a.const_(C::String("a".into())));
+    let built = element(&mut a, tag, title);
+    let ext = js_global(&mut a, "ext");
+    let effect = call(&mut a, ext, &[built]);
+    let end = export_of(&mut a, x);
+    let tail = a.seq_raw(effect, end);
+    let value = member(&mut a, "X");
+    let root = a.let_(LetKind::Alias, x, value, tail);
+    names_agree_printing(a, root, None, false, true);
 }
 
 #[test]
