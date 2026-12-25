@@ -11,8 +11,8 @@
 //!
 //! What one side does and the other does not:
 //! - today's checker builds the typed tree and counts the uses of values for its
-//!   warnings; the new one keeps a type a node, and marks uses, but does not
-//!   report the unused yet;
+//!   warnings; the new one keeps a type a node. Both collect the unused at the
+//!   end, and neither prints them;
 //! - today's checker makes a type context, a first environment and a persistent
 //!   environment for each unit, and finds `Dep` in it anew; the new one keeps its
 //!   worker, which reads `Dep` in the first round, so in no measured one;
@@ -28,6 +28,7 @@ use rescript_compiler::tc::bridge::from_old::published_segment;
 use rescript_compiler::tc::scope::UnitSource;
 use rescript_compiler::tc::segment::Segment;
 use rescript_compiler::tc::unit::{Items, Opens, Unit, Worker};
+use rescript_compiler::tc::warnings::UNSET;
 use rescript_compiler::types::context::TypeContext;
 use rescript_compiler::types::env::initial_env;
 use rescript_compiler::types::typecore::{TypeCheckContext, prepare_typecheck_arena};
@@ -138,6 +139,7 @@ fn new(
         items: Items::Implementation(structure),
         has_interface: false,
         keep_locations: true,
+        warnings: &UNSET,
         opens: Opens {
             nopervasives: true,
             modules: &[],
