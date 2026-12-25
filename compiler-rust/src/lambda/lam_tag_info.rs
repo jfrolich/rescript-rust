@@ -5,6 +5,7 @@
 
 use crate::ident::Ident;
 use crate::parser::ast::MutableFlag;
+use std::sync::Arc;
 
 /// Block tag information
 ///
@@ -83,19 +84,68 @@ pub struct RecordInlinedTag {
 /// Where the fields of a block stand that holds only some fields of its
 /// record type, an immutable one. A term names a field by a position in a type:
 /// ask [`TagInfo::field_at`] for the element, do not index the block with it.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SparseFields {
-    /// The number of fields of the record type.
-    pub count: usize,
     /// The position in the type of each element of the block, ascending.
     pub positions: Vec<u32>,
-    /// The number of the type's list of labels in the unit that built the
-    /// block: two types have one number exactly when their labels have the
-    /// same names, are optional alike and stand in the same order. OCaml's
-    /// block lists every label, so that is what makes two of its tags equal.
-    /// It has no meaning outside the unit and is not written to a file.
+    /// Every label of the type. OCaml's block lists them all, so two of its
+    /// tags are equal only when these are.
+    pub labels: Arc<LabelList>,
+}
+
+impl SparseFields {
+    /// The number of fields of the record type. O(1).
+    pub fn count(&self) -> usize {
+        self.labels.labels.len()
+    }
+
+    /// The fields at `positions` of a type of `count` labels.
+    #[cfg(test)]
+    pub(crate) fn for_test(count: usize, positions: Vec<u32>) -> Self {
+        let labels = (0..count).map(|at| (format!("l{at}"), true)).collect();
+        Self { positions, labels: Arc::new(LabelList { labels, number: 1 }) }
+    }
+}
+
+/// The labels of a record type. A unit makes one for all its types with the
+/// same labels, however many blocks it builds of them, and so does one that is
+/// read from a file for the functions it exports (`CmjExportLambdas`).
+///
+/// In a file each block has its list: the digest of an exported function, which
+/// says whether another unit is compiled again, is made of the function alone.
+/// A list takes the bytes of its names and two more per label.
+#[derive(Debug, Clone, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LabelList {
+    /// `(name in JavaScript, optional)` per label, in the order of the type.
+    pub labels: Vec<(String, bool)>,
+    /// The number of the list in the unit that made it, for the keys of its
+    /// matches (`Lambda.make_key`). They are made before a function of another
+    /// unit is inlined, so no block of another unit, a constant one neither, is
+    /// in a key. The number says nothing in another unit: no comparison reads
+    /// it, and it is not written to a file.
     #[serde(skip)]
-    pub list: u32,
+    pub number: u32,
+}
+
+impl PartialEq for SparseFields {
+    /// Cost: O(1) when both lists are one, as those of one unit are when they
+    /// are equal, or when the counts differ; else one compare per label up to
+    /// the first that differs. One compare per element of the block.
+    fn eq(&self, other: &Self) -> bool {
+        (Arc::ptr_eq(&self.labels, &other.labels) || self.labels == other.labels) && self.positions == other.positions
+    }
+}
+
+impl PartialEq for LabelList {
+    fn eq(&self, other: &Self) -> bool {
+        self.labels == other.labels
+    }
+}
+
+impl std::hash::Hash for LabelList {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.labels.hash(state);
+    }
 }
 
 /// What a block holds for a field that a term names, see [`TagInfo::field_at`].
@@ -258,7 +308,7 @@ impl TagInfo {
             None => FieldAt::Missing,
             Some(sparse) => match sparse.positions.binary_search(&at) {
                 Ok(element) => FieldAt::Written(element),
-                Err(_) if (at as usize) < sparse.count => FieldAt::NotWritten,
+                Err(_) if (at as usize) < sparse.count() => FieldAt::NotWritten,
                 Err(_) => FieldAt::Missing,
             },
         }
@@ -272,7 +322,7 @@ impl TagInfo {
     /// Number of fields visible to OCaml-shape optimization decisions.
     pub fn logical_field_count(&self) -> usize {
         match self {
-            TagInfo::Record(r) => r.sparse.as_ref().map_or(r.fields.len(), |sparse| sparse.count),
+            TagInfo::Record(r) => r.sparse.as_ref().map_or(r.fields.len(), SparseFields::count),
             TagInfo::RecordInlined(r) => r.fields.len(),
             _ => 0,
         }
@@ -316,10 +366,24 @@ mod tests {
         let at = |tag: &TagInfo| [-1, 0, 1, 2, 3, 4, 5].map(|position| tag.field_at(position, None, 2));
         assert_eq!(at(&tag), [Missing, Written(0), Written(1), Missing, Missing, Missing, Missing]);
         let TagInfo::Record(record) = &mut tag else { unreachable!() };
-        record.sparse = Some(SparseFields { count: 5, positions: vec![1, 3], list: 1 });
+        record.sparse = Some(SparseFields::for_test(5, vec![1, 3]));
         assert_eq!(at(&tag), [Missing, NotWritten, Written(0), NotWritten, Written(1), NotWritten, Missing]);
         assert_eq!(tag.logical_field_count(), 5);
         assert_eq!([0, 1].map(|element| tag.position_of(element)), [1, 3]);
+    }
+
+    /// Two lists are equal by their labels, whatever number the unit that made
+    /// one gave it; a list that was written and read back has none.
+    #[test]
+    fn label_lists_of_two_units_compare_by_their_labels() {
+        let list = |name: &str, optional, number| Arc::new(LabelList { labels: vec![("a".into(), false), (name.into(), optional)], number });
+        assert_eq!(list("p", true, 1), list("p", true, 2));
+        assert_ne!(list("p", true, 1), list("q", true, 1));
+        assert_ne!(list("p", true, 1), list("p", false, 1));
+        let sparse = SparseFields { positions: vec![0], labels: list("p", true, 3) };
+        let bytes = crate::binser::to_vec(&sparse).unwrap();
+        let read: SparseFields = crate::binser::from_slice(&bytes).unwrap();
+        assert_eq!((&read, read.count(), read.labels.number), (&sparse, 2, 0));
     }
 
     /// The field `b` stands at 0 and `d` at 1 of the block. A type that a value
@@ -335,7 +399,7 @@ mod tests {
             assert_eq!(at(&tag, position, "a"), Missing);
         }
         let TagInfo::Record(record) = &mut tag else { unreachable!() };
-        record.sparse = Some(SparseFields { count: 5, positions: vec![1, 3], list: 1 });
+        record.sparse = Some(SparseFields::for_test(5, vec![1, 3]));
         for position in 0..5 {
             assert_eq!([at(&tag, position, "b"), at(&tag, position, "d")], [Written(0), Written(1)]);
             assert_eq!(at(&tag, position, "a"), NotWritten);
