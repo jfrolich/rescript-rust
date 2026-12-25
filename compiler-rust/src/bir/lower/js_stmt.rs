@@ -547,13 +547,15 @@ pub trait JsStmt: Js {
     /// The function literal of `header`, by its id, while it is live: `None`
     /// once it was released, and for a header no literal has. The id is a key
     /// ([`Js::owner`] climbs from it). O(1); counts no step. (`shake.rs`, the
-    /// climb out of a function; `names.rs`, whether a scope is still there.)
+    /// debug check of its walk; `names.rs`, whether a scope is still there.)
     fn literal(&self, a: &Pools, header: FuncId) -> Option<u32>;
     /// Every reference and every function literal of the statement `s`, in its
     /// expressions and in the statements of its lists, each given to `visit`
     /// once: [`Js::references`] of a whole statement. A function literal is
     /// given by its header and not entered. The variable a statement binds is
-    /// no reference, one a range loop writes that was declared before it is.
+    /// no reference. The one a range loop over an existing variable writes
+    /// ([`Kind::ForRangeExisting`]) is; the one of a [`Kind::ForRange`] is not,
+    /// also when a declaration before the loop holds it (`shake.rs` adds that).
     /// The order is the implementation's. Returns the nodes read, the
     /// statement counted. The walk is the implementation's, over its own work
     /// stack: no recursion, and nothing allocated once the stack has held a

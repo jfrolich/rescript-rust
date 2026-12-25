@@ -8549,12 +8549,14 @@ A row that only itself refers to is not live. Rows whose variables have one
 origin are one identifier for the pass and live together (`Row::same`).
 
 *From a site to its row.* The site has the function it stands in. From it to the
-outermost function (rows of the log), from that function's literal, or from the
-reference when it stands in none, by `Js::owner` to a statement of the list.
-Each row of the log and each node is passed once a unit, however deep they
-nest: what a climb passes is remembered, so with one reference at each of n
-levels the climbs together pass n levels. Both tables are dense and reused, and
-nothing clears them: the entries that were written are listed and undone.
+outermost function it climbs the rows of the log. The statement that holds that
+function's literal, or the reference when it stands in no function, is known
+because the statements that are no roots were read before ("The shake reads
+forward", in the design of T6v). Each row of the log is climbed once a unit,
+however deep they nest: what a climb passes is remembered, so with one reference
+at each of n levels the climbs together pass n levels. Both tables are dense and
+reused, and nothing clears them: the entries that were written are listed and
+undone.
 
 *Liveness.* The declarations that are no roots are the candidates. A unit without one
 is done after its rows. Of each candidate the sites are read: one in a row known
@@ -8833,11 +8835,12 @@ expressions and lists but no function body: a reference found is marked by its
 site, a function literal by its scope row. Then the sites of each candidate are
 gone through as today; a site in a function asks for the outermost function around
 it. What was not marked stands in a root. No statement is read twice, however many
-sites it has, and a unit without a candidate reads nothing. Both implementations
-do this; `row_of_node`, `Js::owner`, `kind_of` and `id_bound` go when the export
-fold does.
+sites it has, and a unit without a candidate reads nothing. The rule is written
+once, over `JsStmt::references_in`. `Js::id_bound` stays: it sizes the table of the
+marks, on the builder by the length of its entries. `Js::owner` and `kind_of` go
+once the export fold is gone and `unprinted` and `in_tag` ask for what is `above`.
 
-*Who keeps `above` right.* A constructor that consumes an operand writes the
+*Who keeps `above` right* (to build in cut 2). A constructor that consumes an operand writes the
 operand's `above` or finds it zero, and whoever takes a node out of its parent
 clears it. That holds where a rule moves a node without `unpack` too: the recipes of
 `rules_logic.rs` that move parts of a tree, `under_not` and the negation in place,
@@ -8846,8 +8849,9 @@ the operands a comparison swaps, a value that becomes a branch, a substitution a
 is what the tree says. Each rule that can move a member read has a test with a
 read as the operand it moves, which asks `read_of` and `read_is_target` afterwards.
 
-*Both walks agree.* A debug build asserts before the shake, on both
-implementations, that the walk finds every live reference of the top level once,
+*The walk finds everything.* A debug build asserts before the shake
+(`Shake::check_found`, over the interface: on rows now, on the builder with its
+`references_in`) that the walk finds every live reference of the top level once,
 none in a function, and every function of the top level once.
 
 An owner per statement alone does not answer any of these: a site knows its node,
