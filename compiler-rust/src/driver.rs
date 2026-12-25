@@ -13116,6 +13116,59 @@ let written = () => switch F({}) { | F(r) => { r.p = Some(2); r.p } | _ => None 
         assert!(!text.contains("throw undefined") && !text.contains("let e;"), "{js}");
     }
 
+    /// The blocks of one type, constant or not, share the list of its labels,
+    /// also in a unit that is read back, and so do two types with the same
+    /// labels. `R` has 100 labels, and `make` builds 1,000 records.
+    #[test]
+    fn a_unit_has_one_list_of_labels_per_type() {
+        use crate::lambda::{CmjExportLambdas, Constant, Lambda, Primitive, lam_tag_info::{LabelList, TagInfo}};
+        fn tag(tag: &TagInfo, out: &mut Vec<*const LabelList>) {
+            out.extend(tag.sparse().map(|sparse| std::sync::Arc::as_ptr(&sparse.labels)));
+        }
+        fn constant(value: &Constant, out: &mut Vec<*const LabelList>) {
+            if let Constant::Block { tag_info, elements } = value {
+                tag(tag_info, out);
+                elements.iter().for_each(|element| constant(element, out));
+            }
+        }
+        fn lists(lam: &Lambda, out: &mut Vec<*const LabelList>) {
+            match lam {
+                Lambda::Lconst(value) => constant(value, out),
+                Lambda::Lprim(prim) => {
+                    if let Primitive::Pmakeblock(info, _) = &prim.primitive {
+                        tag(info, out);
+                    }
+                    prim.args.iter().for_each(|arg| lists(arg, out));
+                }
+                Lambda::Lfunction(function) => lists(&function.body, out),
+                _ => {}
+            }
+        }
+        let labels = |last: &str| (0..99).map(|at| format!("l{at}?: int, ")).collect::<String>() + last;
+        let mut source = format!("type r = {{{0}}}\ntype same = {{{0}}}\ntype other = {{{1}}}\n@inline let make = x => (", labels("a: int"), labels("b: int"));
+        for at in 0..1_000 {
+            source += match at % 4 {
+                0 => "({a: x}: r), ",
+                1 => "({a: 1}: r), ",
+                2 => "({a: x, l3: 2}: same), ",
+                _ => "({b: x}: other), ",
+            };
+        }
+        source += ")\n";
+        let options = super::CompilerOptions { nopervasives: true, cross_module_inline: true, ..Default::default() };
+        let unit = super::compile_source_in_process(&source, "Lists.res", "Lists", &options, &Default::default(), false, None).expect("compiles");
+        let bytes = crate::binser::to_vec(&unit.cmj_export_lambdas).unwrap();
+        let read: CmjExportLambdas = crate::binser::from_slice(&bytes).unwrap();
+        for lambdas in [&unit.cmj_export_lambdas, &read] {
+            let mut found = Vec::new();
+            lists(&lambdas["make"], &mut found);
+            assert_eq!(found.len(), 1_000);
+            found.sort_unstable();
+            found.dedup();
+            assert_eq!(found.len(), 2);
+        }
+    }
+
     /// CHECKER_DEPARTURES K-2. `W2` with one count and `W` with another had one
     /// name in the example of a missing case, and the match was taken for
     /// complete. The matches in front move the count, so every distance between

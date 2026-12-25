@@ -18,7 +18,7 @@ use crate::js_ir::op::{IdentInfo, MutableFlag, UsedStats};
 use crate::js_ir::walk::{Mapper, map_expression_children, map_statement_children};
 use crate::lambda::TagInfo;
 use crate::lambda::lam_tag_info::FieldAt;
-use crate::lambda::lam_compat::LetKind;
+use crate::lambda::lam_compat::{FieldRef, LetKind};
 
 use super::js_exp_make::int_literal;
 use super::js_pass_external_shadow::var_may_change;
@@ -317,9 +317,9 @@ impl Substitute<'_> {
         };
         let id = j.ident(id);
         let literal = *self.substitution.get(&id)?;
-        let (field, index) = match kind {
-            ExprKind::ArrayIndex(_, index) => (None, int_literal(j, index)?),
-            ExprKind::StaticIndex(_, field, pos) => (Some(j.text(field)), pos.get()?),
+        let field = match kind {
+            ExprKind::ArrayIndex(_, index) => FieldRef::at(int_literal(j, index)?),
+            ExprKind::StaticIndex(_, field, pos) => pos.field(j.text(field))?,
             _ => unreachable!("an item or a field"),
         };
         let ExprKind::CamlBlock(items, MutableFlag::Immutable, tag) = j.ek(literal) else {
@@ -328,9 +328,9 @@ impl Substitute<'_> {
         // OCaml takes the element at the position, whatever the field is
         // named (js_pass_flatten_and_mark_dead.ml:297-317).
         let len = j.exprs(items).len();
-        let position = match j.tag(tag).field_at(index, field, len) {
+        let position = match j.tag(tag).field_at(field, len) {
             FieldAt::Written(position) => position,
-            FieldAt::NotWritten => return Some((None, id, len as i32 + index)),
+            FieldAt::NotWritten => return Some((None, id, len as i32 + field.position)),
             FieldAt::Missing => return None,
         };
         let item = j.exprs(items)[position];
@@ -1211,7 +1211,7 @@ mod tests {
             let mut block = vec![rest];
             if before { block.insert(0, read()) }
             if after { block.push(read()) }
-            let mut program = Program { arena: j, block, exports: vec![], export_set: Default::default(), name_reservations: vec![] };
+            let mut program = Program { arena: j, block, exports: vec![], export_set: Default::default() };
             mark_dead_code(&mut program);
             let StmtKind::Variable(v) = program.arena.sk(program.block[usize::from(before)]) else { panic!("a declaration") };
             program.arena.var(v).ident_info.used_stats
@@ -1234,7 +1234,7 @@ mod tests {
         let call = E::call(g, &[], Default::default(), &mut j);
         let effect = j.stmt(StmtKind::Exp(call));
         let range = S::for_range(None, None, end, i, ForDirection::Upto, &[effect], &mut j);
-        Program { arena: j, block: vec![declare, range], exports: vec![], export_set: Default::default(), name_reservations: vec![] }
+        Program { arena: j, block: vec![declare, range], exports: vec![], export_set: Default::default() }
     }
 
     /// `f()`.

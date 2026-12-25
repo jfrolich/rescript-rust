@@ -38,7 +38,7 @@ pub(crate) fn apply_js_tailcall_inline_pass(
     tailcall_inline_program(&mut deps.program, assignable);
     #[cfg(test)]
     if WITHOUT_DEAD.get() {
-        state_dead_effects(&mut deps.program);
+        state_dead_rests(&mut deps.program);
         empty_dead_declarations(&mut deps.program);
     }
     deps
@@ -52,16 +52,19 @@ thread_local! {
     pub(crate) static WITHOUT_DEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Make a dead declaration with an effect the statement of its value, also
-/// where the pass left the declaration. For the tests. One walk of the program.
+/// Make a dead record rest the statement of its value, also where the pass left
+/// the declaration: the record-rest pass takes its fields for declared then
+/// (THREE_TREES 11.4, "forms where OCaml's program does not run", 2). Every
+/// other dead value stays. For the tests. One walk of the program.
 #[cfg(test)]
-pub(crate) fn state_dead_effects(program: &mut Program) {
+pub(crate) fn state_dead_rests(program: &mut Program) {
     struct State;
     impl Mapper for State {
         fn statement(&mut self, j: &mut JsArena, stmt: Stmt) -> Stmt {
             if let StmtKind::Variable(v) = j.sk(stmt)
                 && j.var(v).ident_info.used_stats == UsedStats::DeadNonPure
                 && let Some(value) = j.var(v).value
+                && matches!(j.ek(value), ExprKind::RecordRest(..))
             {
                 return j.rekind_stmt(stmt, StmtKind::Exp(value));
             }
@@ -379,7 +382,7 @@ impl<'a> TailcallInlineState<'a> {
             return None;
         };
         match j.ek(func) {
-            ExprKind::Var(id) => self.inline_named_call(j, &j.ident(id), args),
+            ExprKind::Var(id) => self.inline_named_call(j, &j.ident(id), args, stmt),
             ExprKind::Fun(f) => {
                 let function = InlineFunctionDecl::of(j.fun(f))?;
                 (j.ident_slice(function.params).len() == j.exprs(args).len())
@@ -389,33 +392,34 @@ impl<'a> TailcallInlineState<'a> {
         }
     }
 
+    /// What the pass makes of `stmt`, `return ident(args)`; `None` when it
+    /// takes no function there. Cost: that of mapping the function's body.
     fn inline_named_call(
         &mut self,
         j: &mut JsArena,
         ident: &Ident,
         args: crate::js_ir::arena::ExprList,
+        stmt: Stmt,
     ) -> Option<Block> {
         if self.statuses.get(ident).copied() != Some(UsedStats::OncePure) {
             return None;
         }
-        // OCaml keeps the transformed declaration in the stats table while
-        // walking blocks, which avoids consuming a recursive function while
-        // traversing its own body (`compiler/core/js_pass_tailcall_inline.ml:81-105`,
-        // `compiler/core/js_pass_tailcall_inline.ml:120-129`). Only inline the
-        // stored declaration at an outer tail-call site (`compiler/core/js_pass_tailcall_inline.ml:150-192`).
-        if self.active_decls.iter().any(|active| active.same(ident)) {
-            return None;
-        }
-
         // `when Ext_list.same_length params args` (js_pass_tailcall_inline.ml:185)
         // is checked against the stored declaration without consuming it.
         let decl = *self.inline_decls.get(ident)?;
         if j.ident_slice(decl.params).len() != j.exprs(args).len() {
             return None;
         }
-        self.inline_decls.remove(ident);
-
         self.statuses.insert(*ident, UsedStats::DeadPure);
+        // The only call of the function stands in the function itself, or in
+        // others that are taken into it: nothing else calls it. OCaml takes it
+        // there too, from its table, and marks the declaration it is mapping
+        // (js_pass_tailcall_inline.ml:262), which the next pass removes. So
+        // does this mark; the arguments are not mapped, as in OCaml.
+        if self.active_decls.iter().any(|active| active.same(ident)) {
+            return Some(vec![stmt]);
+        }
+        self.inline_decls.remove(ident);
         Some(self.inline_function_call(j, decl, args))
     }
 
@@ -829,7 +833,6 @@ mod source_loc_tests {
             block: vec![switch],
             exports: vec![],
             export_set: Default::default(),
-            name_reservations: vec![],
         };
 
         tailcall_inline_program(&mut program, &HashSet::default());
@@ -943,7 +946,7 @@ mod source_loc_tests {
         let call = E::call(g, &[], Default::default(), &mut j);
         let effect = j.stmt(StmtKind::Exp(call));
         let range = S::for_range(None, None, end, i, ForDirection::Upto, &[effect], &mut j);
-        Program { arena: j, block: vec![declare, range], exports: vec![], export_set: Default::default(), name_reservations: vec![] }
+        Program { arena: j, block: vec![declare, range], exports: vec![], export_set: Default::default() }
     }
 
     /// `f()`.

@@ -45,6 +45,7 @@ use crate::types::typedtree::{
     TExprIdx, TExprList, TPatIdx, TypedArena, TypedSignatureItem, TypedSignatureItemDesc,
     ValueBinding,
 };
+use crate::types::typemod::PathNames;
 use crate::types::{
     Env, Path, RowField, TypeArg, TypeContext, TypeDesc, TypeError, TypeExprRef, TypeExprRefMap,
     UnifyState, ValueDescription,
@@ -21424,7 +21425,7 @@ pub fn type_binding<'a>(
     Ok((typed_bindings, new_env))
 }
 
-fn clone_copy_lookup_path(path: &Path) -> Path {
+fn clone_copy_lookup_path(path: &Path, _: PathNames) -> Path {
     *path
 }
 
@@ -21439,8 +21440,9 @@ pub(crate) fn copy_alias_target(path: &std::sync::Arc<Path>) -> std::sync::Arc<P
 }
 
 /// `Subst.type_expr` with a type/module path map: copies the graph keeping
-/// generic levels and physical sharing, rewriting paths through `map_path`.
-pub(crate) fn copy_type_expr_mapping_paths<TP: Fn(&Path) -> Path>(
+/// generic levels and physical sharing, rewriting paths through `map_path`,
+/// which is told what a path names.
+pub(crate) fn copy_type_expr_mapping_paths<TP: Fn(&Path, PathNames) -> Path>(
     ctx: &TypeContext,
     ty: TypeExprRef,
     cache: &mut TypeExprRefMap<TypeExprRef>,
@@ -21461,7 +21463,7 @@ fn copy_lookup_type_expr_with_paths<TP>(
     type_path: &TP,
 ) -> TypeExprRef
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathNames) -> Path,
 {
     use crate::types::type_expr::{MutabilityRef, RowDesc, RowField};
 
@@ -21561,7 +21563,7 @@ where
 
                 ..
             } => {
-                let new_path = type_path(path);
+                let new_path = type_path(path, PathNames::Type);
                 CopyTypeExprPlan::Tconstr {
                     path: new_path,
                     args: *args,
@@ -21621,7 +21623,7 @@ where
                 vars: *vars,
             },
             TypeDesc::Tpackage { path, lids, args } => CopyTypeExprPlan::Tpackage {
-                path: type_path(path),
+                path: type_path(path, PathNames::ModuleType),
                 lids: ctx.package_lids(*lids).to_vec(),
                 args: *args,
             },
@@ -21744,7 +21746,7 @@ where
                     // `Tconstr` path (compiler/ml/subst.ml:226-231).
                     row_name: row_name.as_ref().map(|(path, args)| {
                         (
-                            type_path(path),
+                            type_path(path, PathNames::Type),
                             args.iter()
                                 .map(|t| {
                                     copy_lookup_type_expr_with_paths(ctx, *t, cache, type_path)
@@ -21802,7 +21804,7 @@ fn copy_lookup_constructor_args_with_paths<TP>(
     type_path: &TP,
 ) -> crate::types::decl::ConstructorArguments
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathNames) -> Path,
 {
     match args {
         crate::types::decl::ConstructorArguments::CstrTuple(items) => {
@@ -21852,7 +21854,7 @@ fn copy_lookup_type_kind_with_paths<TP>(
     type_path: &TP,
 ) -> crate::types::decl::TypeKind
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathNames) -> Path,
 {
     match kind {
         crate::types::decl::TypeKind::TypeAbstract => crate::types::decl::TypeKind::TypeAbstract,
@@ -21920,7 +21922,7 @@ fn copy_lookup_type_inlined_with_paths<TP>(
     type_path: &TP,
 ) -> crate::types::decl::TypeInlinedType
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathNames) -> Path,
 {
     match inlined {
         crate::types::decl::TypeInlinedType::Record { type_name, labels } => {
@@ -21963,7 +21965,7 @@ fn copy_lookup_type_decl_with_paths<TP>(
     type_path: &TP,
 ) -> crate::types::decl::TypeDeclaration
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathNames) -> Path,
 {
     crate::types::decl::TypeDeclaration {
         type_params: decl
@@ -21989,7 +21991,10 @@ where
             .iter()
             .map(|inlined| copy_lookup_type_inlined_with_paths(inlined, ctx, cache, type_path))
             .collect(),
-        type_path: decl.type_path.as_ref().map(type_path),
+        type_path: decl
+            .type_path
+            .as_ref()
+            .map(|path| type_path(path, PathNames::Type)),
     }
 }
 
@@ -22021,14 +22026,17 @@ fn copy_lookup_value_description_with_paths<TP>(
     type_path: &TP,
 ) -> crate::types::decl::ValueDescription
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathNames) -> Path,
 {
     crate::types::decl::ValueDescription {
         val_type: copy_lookup_type_expr_with_paths(ctx, desc.val_type, cache, type_path),
         val_kind: desc.val_kind.clone(),
         val_loc: desc.val_loc,
         val_attributes: desc.val_attributes.clone(),
-        val_path: desc.val_path.as_ref().map(type_path),
+        val_path: desc
+            .val_path
+            .as_ref()
+            .map(|path| type_path(path, PathNames::Type)),
     }
 }
 
@@ -22054,10 +22062,10 @@ fn copy_lookup_extension_constructor_with_paths<TP>(
     type_path: &TP,
 ) -> crate::types::decl::ExtensionConstructor
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathNames) -> Path,
 {
     crate::types::decl::ExtensionConstructor {
-        ext_type_path: type_path(&ext.ext_type_path),
+        ext_type_path: type_path(&ext.ext_type_path, PathNames::Type),
         ext_type_params: ext
             .ext_type_params
             .iter()
@@ -22089,12 +22097,12 @@ fn copy_lookup_module_type_with_paths<TP, MP>(
     module_path: &MP,
 ) -> crate::types::decl::ModuleType
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathNames) -> Path,
     MP: Fn(&std::sync::Arc<Path>) -> std::sync::Arc<Path>,
 {
     match module_type {
         crate::types::decl::ModuleType::MtyIdent(path) => {
-            crate::types::decl::ModuleType::MtyIdent(type_path(path))
+            crate::types::decl::ModuleType::MtyIdent(type_path(path, PathNames::ModuleType))
         }
         crate::types::decl::ModuleType::MtyAlias(alias, path) => {
             crate::types::decl::ModuleType::MtyAlias(*alias, module_path(path))
@@ -22160,7 +22168,7 @@ fn copy_lookup_signature_with_paths<TP, MP>(
     module_path: &MP,
 ) -> crate::types::decl::Signature
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathNames) -> Path,
     MP: Fn(&std::sync::Arc<Path>) -> std::sync::Arc<Path>,
 {
     copy_lookup_signature_with_paths_and_idents(
@@ -22182,7 +22190,7 @@ fn copy_lookup_signature_with_paths_and_idents<TP, MP, I>(
     mut new_idents: Option<I>,
 ) -> crate::types::decl::Signature
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathNames) -> Path,
     MP: Fn(&std::sync::Arc<Path>) -> std::sync::Arc<Path>,
     I: Iterator<Item = Option<Ident>>,
 {
@@ -22458,7 +22466,7 @@ pub(crate) fn copy_lookup_signature_for_subst_with_paths<TP, MP>(
     module_path: &MP,
 ) -> crate::types::decl::Signature
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathNames) -> Path,
     MP: Fn(&std::sync::Arc<Path>) -> std::sync::Arc<Path>,
 {
     if ctx.counts_this_call() {
@@ -22488,7 +22496,7 @@ pub(crate) fn copy_lookup_signature_for_subst_with_paths_and_idents<TP, MP>(
     new_idents: Vec<Option<Ident>>,
 ) -> crate::types::decl::Signature
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathNames) -> Path,
     MP: Fn(&std::sync::Arc<Path>) -> std::sync::Arc<Path>,
 {
     if ctx.counts_this_call() {
@@ -22811,20 +22819,20 @@ impl Env {
                 let mod_name = arena.get_string(*mod_idx);
                 // First try local environment
                 if let Ok((access_path_hint, md)) = self.find_module_with_path(mod_name) {
-                    let (module_cache_key, scope) = path_cache_key(&access_path_hint)
-                        .map(|key| {
-                            (
-                                format!("module::access::{}::subst{}", key, apply_subst as u8),
-                                (access_path_hint.head_opt()).and_then(|id| self.module_binding(id)),
-                            )
-                        })
-                        .unwrap_or_else(|| {
-                            (
-                                format!("module::lident::{}::subst{}", mod_name, apply_subst as u8),
-                                None,
-                            )
-                        });
-                    if let Some(cached) = ctx.find_resolved_module_sig(&module_cache_key, scope) {
+                    // As `module_components_cache_key`: a head that is no unit
+                    // and names no module here has nothing to be kept under.
+                    let cache_key = match access_path_hint.head_opt() {
+                        Some(id) if id.is_persistent() || id.stamp() == 0 => Some(None),
+                        Some(id) => self.module_binding(id).map(Some),
+                        None => None,
+                    }
+                    .and_then(|head| {
+                        let key = path_cache_key(&access_path_hint)?;
+                        Some((format!("module::access::{key}::subst{}", apply_subst as u8), head))
+                    });
+                    if let Some((key, head)) = &cache_key
+                        && let Some(cached) = ctx.find_resolved_module_sig(key, *head)
+                    {
                         return Some(cached);
                     }
                     if apply_subst {
@@ -22835,12 +22843,14 @@ impl Env {
                                 pers_env,
                                 ctx,
                             )?;
-                        ctx.register_resolved_module_sig(
-                            &module_cache_key,
-                            scope,
-                            resolved_path,
-                            resolved_sig.clone(),
-                        );
+                        if let Some((key, head)) = &cache_key {
+                            ctx.register_resolved_module_sig(
+                                key,
+                                *head,
+                                resolved_path,
+                                resolved_sig.clone(),
+                            );
+                        }
                         return Some((resolved_path, resolved_sig));
                     }
                     // Raw lookup: keep the declaration's signature as-is.
@@ -22852,12 +22862,9 @@ impl Env {
                     ) {
                         let path = access_path_hint;
                         let sig = Arc::new(sig);
-                        ctx.register_resolved_module_sig(
-                            &module_cache_key,
-                            scope,
-                            path,
-                            sig.clone(),
-                        );
+                        if let Some((key, head)) = &cache_key {
+                            ctx.register_resolved_module_sig(key, *head, path, sig.clone());
+                        }
                         return Some((path, sig));
                     }
                 }
@@ -30449,7 +30456,7 @@ mod tests {
             row_fixed: false,
             row_name: Some((local, Vec::new())),
         });
-        let map = |p: &Path| {
+        let map = |p: &Path, _: PathNames| {
             if p.same(&local) { rerooted } else { *p }
         };
         let copied = copy_type_expr_mapping_paths(&ctx, ty, &mut TypeExprRefMap::new(), &map);

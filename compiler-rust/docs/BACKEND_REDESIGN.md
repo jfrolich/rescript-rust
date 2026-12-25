@@ -377,7 +377,7 @@ Before `compile_expr`, on the simplified Lambda:
 | `let rec` of non-functions: dummy objects updated in place | `compile_recursive_binding`, `recursive_dummy_object_expr` |
 | Record spread as object spread | `try_compile_record_spread` |
 | Exceptions: `try`, `throw`, wrapped exception objects | `try_statement`, `compile_try_finally` |
-| Exports: which local is exported under which name, reuse of an existing binding, rebinding, undeclared exports after a top-level `throw`, name reservations | `extract_toplevel_exports`, `coerce_toplevel_exports_with_name_reservations`, `resolve_export_aliases`, `lam_coercion.rs` |
+| Exports: the variables of the export block, undeclared exports after a top-level `throw` | `bind_exports` (on Lambda), `unit_exports`, `complete_unit` |
 | Module purity and its reason text | `module_side_effect_reason`, `required_module_side_effect_reason` |
 | Comments attached to expressions: `@__PURE__` on exception creation, constructor names on integer constants | `lam_compile_external.rs`, `lam_compile_const.rs`, `pointer_info_comment_text` |
 
@@ -430,9 +430,8 @@ Naming (`NameScope`, `add_ident`, `ident_name`, `module_ident_name`,
   (`reserve_idents_in_current_scope`), then a new scope is opened that knows
   only those names. A local of the function may therefore reuse a name of an
   outer variable the function does not capture.
-- At the top: imports are named in import order, then
-  `Program::name_reservations` (set by export coercion), then statements in
-  order, then exports.
+- At the top: imports are named in import order, then statements in order,
+  then exports.
 - Free variables are computed on demand by `FreeVarScratch`, memoised per
   function.
 
@@ -1535,8 +1534,8 @@ Algorithm (each line names the function it replaces):
    arena already knows (`may_use_js_name_of_renamed_local`).
 2. Rename locals that shadow a JS global the program refers to
    (`apply_external_shadow_pass`). This is a naming decision and moves here.
-3. Top scope: name imports in import order, then name reservations, then
-   walk statements, then exports.
+3. Top scope: name imports in import order, then walk statements, then
+   exports.
 4. `name(var)`: if the variable already has a printed name visible from this
    scope, use it. Otherwise take the mangled base
    (`convert_ident_atom`), and pick the first of `base`, `base$1`, ... not
@@ -1932,6 +1931,9 @@ other in the same build at every stage.
 | `New` | the new path; if it reports `Unsupported(reason)` for a module, the legacy path compiles that module |
 | `Check` | both paths compile every module the new path supports; outputs are compared; the legacy output is used; a difference is an error naming the module, the stage and the first differing line |
 
+`New` was built without the new path: it printed the legacy lowering's text,
+and so was removed. The slice that switches a stage over decides its form.
+
 The mode comes from the build configuration or the environment variable
 `RESCRIPT_BACKEND`; the default is `New` once a stage has switched over and
 `Legacy` before. The JS printer has the same switch during S1
@@ -2193,7 +2195,7 @@ entries of the earlier stages still say 711, which the ratchet accepts.
 S1 is built first and is specified here completely.
 
 **Input.** A `JsDepsProgram` after the six JS passes (`Program { arena,
-block, exports, export_set, name_reservations }`, `modules`,
+block, exports, export_set }`, `modules`,
 `side_effect`), `JsFileSettings` (`file_directives`, `debug`,
 `jsx_preserve`), the `ModulePathResolver`, and the source-map options.
 

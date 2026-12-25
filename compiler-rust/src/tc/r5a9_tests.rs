@@ -142,20 +142,15 @@ fn generated_values_publish_todays_text() {
 /// Units with records, constructors, patterns and `switch`, over a library.
 #[test]
 fn generated_members_publish_todays_text() {
-    let library = Library::new(&[
-        ("Shapes", &member_oracle::library()),
-        ("Again", member_oracle::AGAIN),
-    ]);
+    let units = member_oracle::units();
+    let library = Library::new(&units.each_ref().map(|(name, text)| (*name, text.as_str())));
     let mut side = library.worker();
     // What a match lacks is a warning, and no part of what is published.
     let mut agreed = 0;
     for seed in 0..3_000 {
         let case = member_oracle::generate(seed);
         let text = case.items.text();
-        let opens = match case.opened {
-            true => vec!["Shapes".to_string()],
-            false => vec![],
-        };
+        let opens = case.opens();
         let Ok(new) = published_opening(&mut side, &opens, &text) else {
             continue;
         };

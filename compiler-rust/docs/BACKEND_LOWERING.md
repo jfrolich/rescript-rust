@@ -348,7 +348,7 @@ against it.
 | H17 | Untagged variant dispatch | `compile_untagged_switch` (V:571), `emit_untagged_tree` (V:336), `emit_untagged_clause` (V:400); the plan is `untagged_dispatch.rs` | `typeof`, `Array.isArray`, `instanceof` tests and switches | 3.9 |
 | H18 | Named variant dispatch | `dispatch_named_variant_branches` (V:987), `bind_switch_scrutinee_once` (V:944), `is_int_tag` (V:244), `variant_tag_expr` (V:1010) | `typeof x !== "object"`, tag reads | 3.9 |
 | N1 | Construction and driving | `LambdaCompiler::new` (C:481), `compile_deps_program_in_arena` (C:663), the `compile_program*` and `take_*` functions | | `bir::lower::unit`; the driver (A.1) |
-| N2 | Exports | `coerce_toplevel_exports_with_name_reservations` (C:987), `drop_toplevel_pure_sequence_heads` (C:7803), `lam_coercion.rs` | the export list, rebound exports, name reservations | not in S3.3 to S3.9: section 8.2 |
+| N2 | Exports | `unit_exports`, `complete_unit`, `drop_toplevel_pure_sequence_heads` (C:7803) | the export list, declarations after a throw | not in S3.3 to S3.9: section 8.2 |
 | N3 | Summaries | `module_side_effect_reason` (C:7419), `collect_cmj_export_constants_from_simplified_lambda` (C:7142), `cmj_export_arities` (M:483) | A.8 | S6 |
 | N4 | Import list | `OcamlModuleSet` (C:6957), `ocaml_sort_modules` (C:7010), `collect_modules_from_js_block` (C:7673), `populate_required_modules` (C:7341) | A.8 | emit step (C.2 row 14) |
 | N5 | Lambda passes | `simplify_in_arena` (M:75), `handle_exports` (M:139), `add_flat_make_aliases` (M:237), `LamStats` (T) | | S4 |
@@ -376,7 +376,7 @@ Every function name of the files below, by row.
 | Row | Functions (line) |
 | --- | --- |
 | K0 | `make` 89, `finished` 99, `dummy` 107, `append` 119 |
-| N2 | `reusable_export_value_candidate` 172, `coerce_toplevel_exports_with_name_reservations` 987, `drop_toplevel_pure_sequence_heads` 7803 |
+| N2 | `unit_exports`, `complete_unit`, `drop_toplevel_pure_sequence_heads` 7803 |
 | K12 | `flatten_nested_caches` 190, `compile_static_raise_jump_output` 3173, `compile_multi_staticcatch_tail_loop_return_output` 3215, `compile_multi_staticcatch_assignment_output` 3241, `compile_multi_staticcatch_effect_output` 3267, `compile_multi_staticcatch_return_output` 3292, `compile_staticcatch_tail_loop_return_output` 3317, `compile_staticcatch_return_output` 3348, `compile_staticcatch_effect_output` 3378, `compile_staticcatch_assignment_output` 3408, `with_static_jump_handler` 6092, `next_static_jump_exit_code` 6334, `staticcatch_declarations` 6352, `staticcatch_exit_test` 6376, `compile_staticcatch_assignment_block` 6385, `compile_staticcatch_expr` 6398, `emit_multi_staticcatch_prelude` 6441, `pop_multi_staticcatch_handlers` 6482, `compile_grouped_staticcatch_handlers` 6493, `compile_exit_dispatch` 6528, `compile_multi_staticcatch_assignment_block` 6574, `catch_bindings` 6635 |
 | N1 | `new` 258/481/6963, `default` 436/7934, `with_generator_and_options` 492, `with_module_path_resolver` 533, `with_module_path_resolver_and_jsx_preserve` 538, `with_module_path_resolver_and_options` 546, `set_flat_make_paths` 596, `compile_program` 601, `compile_program_owned` 606, `compile_deps_program` 611, `compile_deps_program_owned` 616, `compile_deps_program_with_possible_required_modules` 623, `compile_deps_program_with_possible_required_modules_owned` 637, `compile_deps_program_with_collected_possible_required_modules_owned` 650, `compile_deps_program_in_arena` 663, `take_cmj_export_constants` 958, `take_cmj_export_lambdas` 962, `take_cmj_export_arities` 966, `take_module_path_resolver` 970, `take_diagnostic` 974, `report_diagnostic` 978 |
 | H3 | `default_expr` 275, `test_expr` 279, `default_lambda` 286, `short_circuit_primitive` 301 |
@@ -616,8 +616,7 @@ Finished-binding detail (`compile_expr`'s `Let` arm, versus
 `compile_effect_output`): in **V**, a finished binding discards the body's
 statements but retains its value and keeps `finished = True`. In **E** the
 value becomes `undefined`; in **D**, **A**, **R** it is absent. The retained
-export-block value is needed by the shared export coercion to declare the
-exports of a unit that throws. Truncated J statements must be released, not
+value ends the unit; its exports are read from the program (8.2). Truncated J statements must be released, not
 merely removed from the statement stack. The S3.3c oracle and shared-tail
 tests cover both cases.
 
@@ -1129,7 +1128,6 @@ operand counts as one in the facts of self tail calls for that reason.
 | `param` | a partial cross-module application (3.3) | after the arguments, left to right |
 | `_for_of`, `_for_await_of` | a `for ... of` whose variable is unused (3.11) | after the iterable, before the body |
 | external module names | the first use of an external module in the unit (S3.8) | at that use |
-| rebound exports | export coercion (8.2) | after the unit |
 
 Naming reads the creation order of two identifiers only when both have the
 same base name and are free in one function when it is entered (E.3 step 5).
@@ -3525,8 +3523,7 @@ profile-independent performance improvement, or interchange the one- and
 ### 8.1 The gate
 
 Stage name `lower` in `bir::shadow` (C.7 step 7), run in `Check` mode
-(G.1) for every unit. `New` retains the legacy lowering until the complete
-backend can replace it; this slice does not activate application lowering there:
+(G.1) for every unit. The program is compared and not printed:
 
 1. **Input.** The simplified Lambda the legacy lowering receives: after
    `simplify_in_arena`, `add_flat_make_aliases` and
@@ -3604,19 +3601,14 @@ what it reads. Each of them keeps its own loop label counter (2, "Top-level
 groups"). A flat `make` alias is a group after them, so with one there is no
 such end.
 
-Export extraction and coercion are not lowering of a construct: they run
-after `compile_expr`, on the JS IR
-(`extract_toplevel_exports` (O:209), `coerce_toplevel_exports_with_name_reservations` (C:987),
-`resolve_export_aliases` (O:30), and helpers in `js_shake.rs`), and the gate
-shares them (8.1 step 4). H.1 puts "exports and their coercion" in S3.3; with
-the shared tail they need no port for S3.3 to S3.9 to be checked. The port to
-`Bir` is its own slice, S3.9b below, and it is the last one, because
-`RESCRIPT_BACKEND=new` can emit from `Bir` only when it exists.
-
-What the lowering must provide for the shared tail: the unit's last value is
-the export block (`Pmakeblock(ModuleExport)`), lowered in **V**, so that
-`extract_toplevel_exports` finds it as today; and the `finished` flag of the
-unit's output (a unit that always throws, C:774-807).
+The identifiers of the export block it leaves are the exports of the unit, and
+each is the variable it exports. Both lowerings read them from there
+(`unit_exports` of `lam_compile.rs`, `State::export` of `bir/lower/export.rs`),
+also for a unit that always throws, where each export that no statement before
+the throw declares gets a declaration without a value
+(lam_compile_main.ml:71). The unit's last value is used for its effects only.
+No pass moves or renames a binding for an export (THREE_TREES 11.4, "The exports
+of a unit").
 
 ### 8.3 The slices
 

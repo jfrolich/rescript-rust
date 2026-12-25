@@ -4,7 +4,7 @@ use super::decl_oracle::{Library, NewSide, Published, Verdict, parsed, unit_of};
 use super::member_tests::place as place_of;
 use super::name_table::Name;
 use super::r5a2b_tests::text_at;
-use super::scope::{ARMED_IGNORED, ARMED_MATCH, ARMED_OPEN, WarningKind};
+use super::scope::{ARMED_IGNORED, ARMED_MATCH, ARMED_OPEN, BinderKind, WarningKind};
 use super::unit::Worker;
 use super::walk::ErrorKind;
 use super::walk::rules::OPERATORS;
@@ -963,6 +963,7 @@ fn programs_have_their_verdict() {
     }
 }
 
+/// The warnings of a unit but those of what nobody uses.
 fn check(text: &str) -> Result<Vec<WarningKind>, Stop> {
     let (arena, structure) = parsed(text);
     let mut worker = Worker::new();
@@ -972,7 +973,78 @@ fn check(text: &str) -> Result<Vec<WarningKind>, Stop> {
         .warnings
         .iter()
         .map(|warning| warning.kind)
+        .filter(|&kind| kind != WarningKind::Unused)
         .collect())
+}
+
+/// `type_expression` (compiler/ml/typecore.ml:5184-5209): OCaml's verdicts with
+/// warning 109 on and no error.
+#[test]
+fn expressions_that_are_items_have_their_verdict() {
+    let mut side = NewSide::new();
+    let weak = "type box<'a> = {mutable v: 'a}\nexternal make: int => box<'a> = \"%identity\"\nlet r = make(1)";
+    for (text, accepted) in [
+        ("1", true),
+        ("let x = 1\nx", true),
+        ("nope", false),
+        ("let f = x => x\nf(1)\nf(\"\")", true),
+        ("let f = (x: int) => x\nf(\"\")", false),
+        // The names of type variables are an item's own.
+        ("(1: 'a)\n(\"\": 'a)", true),
+        // Nothing of it is exported, so nothing must be closed.
+        ("let id = x => x\nid(id)", true),
+        ("let id = x => x\nlet w = id(id)\nw(1)\nw(2)", true),
+        ("let id = x => x\nlet w = id(id)\nw(1)\nw(\"\")", false),
+        ("let id = x => x\nlet w = id(id)\nid(id)", false),
+    ] {
+        for ways in WAYS {
+            let new = new_values(&mut side, text, ways);
+            assert_eq!(new, old_values(text), "{text}");
+            assert_eq!(matches!(new, Verdict::Accepted(_)), accepted, "{text}");
+        }
+    }
+    // The `unit` of warning 109 settles `r`, which today's checker is asked without.
+    for (after, accepted) in [
+        ("r.v", true),
+        ("r.v\nlet n: unit = r.v", true),
+        ("r.v\nlet n: int = r.v", false),
+        ("let n: int = r.v\nr.v", true),
+        ("let n: int = r.v", true),
+        ("", false),
+    ] {
+        let text = format!("{weak}\n{after}");
+        let new = new_values(&mut side, &text, Ways::default());
+        assert_eq!(matches!(new, Verdict::Accepted(_)), accepted, "{text}");
+    }
+}
+
+/// Warning 109: its place, and whether it is told of a call.
+#[test]
+fn an_item_that_is_no_unit_warns() {
+    let unit = "external unit: unit = \"%u\"\nexternal f: int => int = \"%f\"\n";
+    let mut side = NewSide::new();
+    for (item, expected) in [
+        ("unit", None),
+        ("{let x = unit; x}", None),
+        ("1", Some(("1", 0))),
+        ("f(1)", Some(("f(1)", 1))),
+        ("(f(1): int)", Some(("f(1): int", 0))),
+        ("f", Some(("f", 0))),
+    ] {
+        let text = &format!("{unit}{item}");
+        let (arena, structure) = parsed(text);
+        let answer = side
+            .worker
+            .walk(&unit_of(&arena, &structure), &mut side.units);
+        assert_eq!(answer, Ok(()), "{text}");
+        let warnings = side.worker.scopes.warnings.iter();
+        let found: Vec<_> = warnings
+            .filter(|warning| warning.kind == WarningKind::ToplevelExpression)
+            .map(|warning| (text_at(&arena, text, warning.loc), warning.b))
+            .collect();
+        assert_eq!(found, expected.into_iter().collect::<Vec<_>>(), "{text}");
+        side.worker.reset();
+    }
 }
 
 /// Warning 20 (4518-4526) is for a function that returns anything, not for a
@@ -1151,7 +1223,6 @@ fn the_rows_of_a_call() {
 #[test]
 fn a_construct_that_is_not_built_declines() {
     for (text, reason) in [
-        ("let a = (~x) => x", Declined::Labels),
         ("let a = `a`", Declined::Template),
         ("let a = dict{\"a\": 1}", Declined::Dict),
         ("let a = async () => 1", Declined::Async),
@@ -1178,7 +1249,7 @@ fn a_construct_that_is_not_built_declines() {
             "let a = x => if x { #a } else { 2 }",
             Declined::VariantExpression,
         ),
-        ("let a = {let f = (~x=1) => x; f}", Declined::Labels),
+        ("let a = {let f = (~x=#a) => x; f}", Declined::VariantExpression),
     ] {
         assert_eq!(check(text), Err(Stop::Declined(reason)), "{text}");
     }
@@ -1321,6 +1392,19 @@ fn the_walk_is_linear() {
             format!("let rec f0 = x => f{n}(x){calls}")
         },
         100,
+    );
+    linear(
+        "parameters with defaults",
+        |n| {
+            let params = lines(n, &|at| format!("~a{at}=1, "));
+            format!("let f = ({params}()) => 1")
+        },
+        60,
+    );
+    linear(
+        "functions in defaults",
+        |n| format!("let f = {}1{}", "(~a=".repeat(n), ") => 1".repeat(n)),
+        60,
     );
     linear(
         "nested let rec",
@@ -1622,6 +1706,11 @@ fn recursive_bindings_have_their_verdict() {
         ("let rec f = z => {let _ = a; (z: int)} and a = (f(1), 2)", false),
         ("let rec f = z => {let _ = a; (z: int)} and a = {contents: f}", true),
         ("let rec f = z => {let _ = a; (z: int)} and a = {let b = own(f); let _ = b.contents = f; b}", false),
+        // The names of an inner group carry what they are bound to.
+        ("let rec x = {let rec p = {next: Some(q)} and q = {next: Some(x)}; {next: p.next}}", false),
+        ("let rec x = {let _ = own(1).contents = {let _ = x; 1}; End}", false),
+        ("let rec x = {let _ = switch y { | a if {let _ = x; true} => a | b => b }; End} and y = More(1, x)", false),
+        ("let rec x = {let _ = switch y { | (End | _) as a => a }; End} and y = More(1, x)", false),
     ] {
         let text = format!("{types}{text}");
         for ways in WAYS {
@@ -1691,6 +1780,171 @@ fn what_the_front_end_rewrites_is_typed_as_rewritten() {
     }
 }
 
+/// Labels and defaults of a function (compiler/ml/typecore.ml:3888-4250): verdicts of
+/// OCaml, and of today's checker with its types.
+#[test]
+fn parameters_have_their_verdict() {
+    let types = "type t = {x: int, y: string}\ntype o = N | S(int)\n";
+    let mut side = NewSide::new();
+    for (text, accepted) in [
+        ("let f = (~a, ~b) => (a: int)", true),
+        ("let f = (~a, ~a) => a", true),
+        ("let f = (~a=1, ~a=2) => a", true),
+        ("let f = (~a: int=1) => a", true),
+        ("let f = (~a: string=1) => a", false),
+        // A default sees the parameters before it.
+        ("let f = (~a=1, ~b=a, ()) => (a, b)", true),
+        ("let f = (~b=a, ~a=1, ()) => (a, b)", false),
+        ("let f = (~a=a, ()) => a", false),
+        ("let f = (~a, ~b=a(1), ~c=a(b), ()) => c", true),
+        // Without one the parameter is an option.
+        ("let f = (~a=?) => a", true),
+        ("let f = (~a: option<int>=?) => a", true),
+        ("let f = (~a: int=?) => a", false),
+        ("let f = (~a: option<int>=1) => a", false),
+        ("let f = (~a=?, ~b=?, ~c, ()) => c ? a : b", true),
+        // The type expected of the function.
+        ("let f: (~a: int=?, unit) => int = (~a=1, ()) => a", true),
+        ("let f: (~a: int=?, unit) => int = (~a=\"\", ()) => 1", false),
+        ("let f: (~a: string=?, unit) => int = (~a: int=1, ()) => a", false),
+        ("let f: (~a: int) => int = (~b) => b", false),
+        ("let f: (~a: int) => int = b => b", false),
+        ("let f: int => int = (~a) => a", false),
+        ("let f: (~a: int) => int = (~a=1) => a", false),
+        ("let f: (~a: int) => int = (~a=?) => 1", false),
+        ("let f: (~a: int=?) => int = (~a) => 1", false),
+        ("let f: (~a: int, ~b: int) => int = (~b, ~a) => a", false),
+        ("let f = c => c ? (~a) => a : (~a) => a", true),
+        ("let f = c => c ? (~a) => a : (~b) => b", false),
+        ("let f = c => c ? (~a=1) => a : (~a=?) => 1", true),
+        // A call made the type first, and its optional parameter is no option yet.
+        ("let f = (g, x, h) => {let _ = g(~a=?x); h ? g : ((~a=1) => a)}", true),
+        // Patterns.
+        ("let f = (~a as {x, _}={x: 1, y: \"\"}, ()) => x", true),
+        ("let f = (~a as (x, y)=(1, \"\"), ()) => (y, x)", true),
+        ("let f = (~a as (x, y): (int, int)=(1, \"\"), ()) => (y, x)", false),
+        ("let f = (~a as x=1, ()) => x", true),
+        ("let f = (~a as x=1, ()) => a", false),
+        ("let f = (~a as S(x)=N, ()) => x", true),
+        ("let f = (~a as (x, x)=(1, 2), ()) => x", false),
+        ("let f = (~a as {x, _} as r={x: 1, y: \"\"}, ()) => (x, r)", true),
+        // A default is not generalized.
+        ("let f = (~a=x => x, ()) => a", true),
+        ("let f = (~a=x => x, ()) => (a(1), a(\"\"))", false),
+        ("let f = (~a as (g, _)=(x => x, 1), ()) => (g(1), g(\"\"))", false),
+        ("let f = (~a: 'a => 'a=x => x, ()) => (a(1), a(1))", true),
+        ("let f = (~a: 'a, ~b: 'a=1, ()) => a\nlet x: string = f(~a=\"\", ())", false),
+        // The function is.
+        ("let f = (~a, ~b=a, ()) => b\nlet x = (f(~a=1, ()), f(~a=\"\", ()))", true),
+        ("let f = (~a=1, ()) => a\nlet x: string = f(~a=2, ())", false),
+        ("let f = (~a=1, ()) => a\nlet x: int = f(~a=?None, ())", true),
+        // Recursive.
+        ("let rec f = (~a=1, ()) => {let _: int = f(~a=2, ()); a}", true),
+        ("let rec f = (~a=f, ()) => 1", false),
+        ("let rec f = (~a=f(~a=1, ()), ()) => (a: int)", true),
+        ("let rec x = {let y = (~a=x, ()) => a; S(1)}", true),
+        ("let rec x = {let y = (~a=x, ()) => a; y()}", false),
+        // It runs when the function does.
+        ("let rec x = {let y = (~a=switch x { | N => 1 | _ => 2 }, ()) => a; N}", true),
+        ("let rec g = () => f(~a=2, ()) and f = (~a=1, ()) => (a: int)", true),
+        ("let rec g = () => f(~a=\"\", ()) and f = (~a=1, ()) => (a: int)", false),
+        // The `let` of its pattern generalizes what the parameter does not hold.
+        ("type p<'a> = int\nlet f: (~a: int=?, unit) => 'r = (~a as (x: p<_>)=1, ()) => (x, x)", true),
+        ("type p<'a> = int\nlet f = (~a as (x: p<_>)=1, ()) => (x, x)", true),
+    ] {
+        let text = format!("{types}{text}");
+        for ways in WAYS {
+            let new = new_values(&mut side, &text, ways);
+            assert_eq!(new, old_values(&text), "{text}");
+            assert_eq!(matches!(new, Verdict::Accepted(_)), accepted, "{text}");
+        }
+    }
+    for (text, kind, place) in [
+        ("let f = (~a: string=1) => a", ErrorKind::ExprTypeClash, "1"),
+        ("let f = (~a: string={1}) => a", ErrorKind::ExprTypeClash, "1"),
+        ("let f = (~a: int=?) => a", ErrorKind::PatternTypeClash, "~a: int"),
+        ("let f: (~a: string=?) => int = (~a: int=2) => a", ErrorKind::ExprTypeClash, "2"),
+        ("let f = (~b=c, ~c=1, ()) => b", ErrorKind::UnboundValue, "c"),
+        ("let f: (~a: int) => int = (~b) => 1", ErrorKind::AbstractWrongLabel, "(~b) => 1"),
+    ] {
+        // Kept from the programs above; the first error stays.
+        side.worker.w.error = None;
+        let (arena, structure) = parsed(text);
+        let answer = side
+            .worker
+            .walk(&unit_of(&arena, &structure), &mut side.units);
+        assert_eq!(answer, Err(Stop::Error), "{text}");
+        let error = side.worker.w.error.expect("an error of the walk");
+        assert_eq!((error.kind, text_at(&arena, text, error.loc)), (kind, place), "{text}");
+        side.worker.reset();
+    }
+}
+
+/// The variables of a default warn as parameters do, also under `as`
+/// (compiler/ml/typecore.ml:4942-4964), and one that only a later default uses is used.
+#[test]
+fn unused_parameters_have_their_warning() {
+    let mut side = NewSide::new();
+    for (text, expected) in [
+        ("let f = (~a, ~b=1, ~c=?, ()) => 1", &["~a", "~b", "~c"][..]),
+        ("let f = (~a=1, ~b=a, ()) => b", &[]),
+        ("let f = (~a as (x, y)=(1, 2), ()) => x", &["y"]),
+        ("let f = (~a as {contents: x} as r={contents: 1}, ()) => 1", &["{contents: x} as r", "x"]),
+        ("let f = (~a as _x=1, ()) => 1", &[]),
+    ] {
+        let text = &format!("type ref<'a> = {{mutable contents: 'a}}\n{text}");
+        let (arena, structure) = parsed(text);
+        let answer = side
+            .worker
+            .walk(&unit_of(&arena, &structure), &mut side.units);
+        assert_eq!(answer, Ok(()), "{text}");
+        let scopes = &side.worker.scopes;
+        let found = scopes.warnings.iter().map(|warning| {
+            assert_eq!(warning.kind, WarningKind::Unused, "{text}");
+            // 27 is that of a variable, 26 of an alias or a `let`.
+            let binder = scopes.binders.loc.iter().position(|&loc| loc == warning.loc);
+            let kind = scopes.binders.kind[binder.expect("the binder")];
+            assert_eq!(kind, BinderKind::Variable, "{text}");
+            text_at(&arena, text, warning.loc)
+        });
+        assert_eq!(found.collect::<Vec<_>>(), expected, "{text}");
+        side.worker.reset();
+    }
+}
+
+/// 26 or 27 (compiler/ml/typecore.ml:5018-5051), which have one text: OCaml's
+/// numbers, in its order.
+#[test]
+fn an_unused_variable_has_its_number() {
+    let mut side = NewSide::new();
+    for (text, expected) in [
+        ("let f = z => {let (a, b) = z; a}", "27 b"),
+        ("let f = z => {let (a, b) = z; 1}", "26 b, 26 a"),
+        ("let f = z => {let (a, (b, c) as _d) = z; c}", "27 b, 27 a"),
+        ("let f = z => {let (a, b) = z and (c, d) = z; d}", "26 b, 26 a, 27 c"),
+        ("let f = z => {let (a, b) = {let (c, d) = z; (c, 1)}; 1}", "26 b, 26 a, 27 d"),
+        ("let f = z => {let (a, b) = {let (c, d) = z; (c, 1)}; b}", "27 a, 27 d"),
+        ("let f = z => {let a = 1; let (b, c) = z; let d = 2; c}", "26 a, 27 b, 26 d"),
+        ("let f = z => {let rec g = () => {let (a, b) = z; let _ = g; b}; g}", "27 a"),
+        ("let f = ((a, b)) => a", "27 b"),
+        ("let f = (~b as (c, d)=(1, 2), ()) => c", "27 d"),
+        ("let f = z => switch z { | (a, b) => a }", "27 b"),
+    ] {
+        let (arena, structure) = parsed(text);
+        let answer = side
+            .worker
+            .walk(&unit_of(&arena, &structure), &mut side.units);
+        assert_eq!(answer, Ok(()), "{text}");
+        let scopes = &side.worker.scopes;
+        let found = scopes.warnings.iter().map(|warning| {
+            let number = scopes.warning_number(warning.kind, warning.a, warning.b);
+            format!("{number} {}", text_at(&arena, text, warning.loc))
+        });
+        assert_eq!(found.collect::<Vec<_>>().join(", "), expected, "{text}");
+        side.worker.reset();
+    }
+}
+
 /// The kind and the place of what `let rec` alone refuses.
 #[test]
 fn the_errors_of_a_recursive_binding_have_ocamls_place() {
@@ -1736,12 +1990,7 @@ fn uses_in_a_recursive_binding_wait_for_it() {
             .worker
             .walk(&unit_of(&arena, &structure), &mut side.units);
         assert_eq!(answer, Ok(()), "{text}");
-        let scopes = &mut side.worker.scopes;
-        // A value the unit exports is used; what is in it was armed before.
-        for &binder in &side.worker.w.exports {
-            scopes.mark_used(binder);
-        }
-        scopes.finish();
+        let scopes = &side.worker.scopes;
         let found: Vec<_> = scopes
             .warnings
             .iter()

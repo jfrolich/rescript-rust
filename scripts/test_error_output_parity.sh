@@ -324,9 +324,6 @@ KNOWN_JAVASCRIPT_DIFFERENCES=(
     # OCaml also prints its version there, once for each time it reads `-v` in
     # `@@config`.
     file_config_version_flag.res
-    # A top-level `throw(..)` as a statement: the exports and the bindings
-    # before it are missing here. To be repaired.
-    warnings5.res
 )
 
 # A case compiled against a fixture package passes `-I <package>/lib/rescript`.

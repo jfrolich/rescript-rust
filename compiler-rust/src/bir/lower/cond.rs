@@ -736,12 +736,10 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             Cont::Value(_) | Cont::Effect(_) => self.fresh_variable("tmp"),
         };
         if let Some(value) = right.value {
-            if right.finished == Finished::True {
-                self.js.release(&mut self.arena, value);
-            } else {
-                let statement = self.js.assign(&mut self.arena, target, value);
-                self.statements.push(statement);
-            }
+            // Also after a throw, whose value is `undefined` (lam_compile.ml:1331,
+            // 1856).
+            let statement = self.js.assign(&mut self.arena, target, value);
+            self.statements.push(statement);
         }
         let yes = self.statements.since(Self::from(right.stmts.start));
         let default = self.js.boolean(&mut self.arena, !and);
