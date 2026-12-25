@@ -15962,3 +15962,110 @@ values of other units 74 units are checked to the end (runtime 17 of 158,
 `both` both corpora build without a difference. Of 5,000 generated units with
 values 734 are published, of 3,000 with records, patterns and `switch` 857, each with
 today's text.
+
+### 10.24 R5c as designed: the driver takes the new road
+
+Replaces 6.8. Decisions are numbered from 160. Nothing here is built, and no
+figure is measured.
+
+**The fork.** `driver::type_structure_two_modes` offers the unit to the new checker
+before it makes a type context. What `check` returns there, `((Structure, Env), Env)` or
+the same of a `Signature`, is all that the rest of the compile is given:
+
+```text
+offer_unit_to_checker
+  Ok under New       check_unit -> publish -> bridge::rows -> typed ─┐
+  Declined, Error,                                                   ├─> finish(type_ctx, tctx, typed, ..)
+  Old, Both          type_check! as today ───────────────────> typed ┘
+```
+
+160. **The bridge gives the value `check` gives**, and `finish` is one for both. On the new
+    road `finish` skips what the new checker has done itself: `check_js_names`,
+    `check_nongen_schemes`, the usage checks, and freezing the signature.
+161. **The worker holds the unit until its rows are read.** `bridge::units::check_unit`
+    gets a continuation with the `Checked` and the `Segment`. It ends before
+    `finish` starts, so no worker is borrowed while a unit is lowered.
+162. **No trace of a unit that declines.** Until `Ok` the checker writes to its worker and
+    to an environment and a type context of its own, which are dropped. The attempt's
+    `AttemptOutput`, `TypeCheckContext` and counters are made after the answer. The
+    bridge has no way to decline: what it cannot turn into a tree is asked before
+    `publish`. Those are, until their steps: a unit with a row in
+    `Scopes::warnings` (step C), and one whose output needs every type (below).
+163. **A segment is the publication.** Its old form (`to_old`) is what the registry
+    is given, through today's constructor of `PortablePersStruct`; so the
+    fingerprint, the hashes by item and `published_digest` are the same functions over
+    the same graph as today, and a build rebuilds the same units (step E tests it).
+    `World::unit_slot` has a place for each form: the new checker fills both,
+    and a reader on either road converts nothing. A unit of the old road is
+    converted by its first reader of the new one, as now.
+
+**What the lowering reads.** Found by reading `raw_lambda/{convert,matching,typeopt}.rs`.
+Everything else in a typed node is `TypeExprRef::null()`.
+
+| Reader | Reads | Of which node |
+|---|---|---|
+| `return_unit` of a function | whether the type is `unit`, expanded | the body |
+| `function_takes_one_unit_arg` | the arrow, expanded, and its one parameter | a function of one parameter that binds nothing |
+| a primitive as a value; its application | the type of the identifier, its declared type (`val_type`), that of the first argument | an identifier that is an external |
+| `get_function_arity_from_type` | the arity of the arrow | the callee of a partial application |
+| `construct_of` | whether the payload can be `undefined` | the argument of a constructor of one argument |
+| `matching.rs`, option and untagged tests | the same; the row of a polymorphic variant | patterns |
+| `ConstructorDescription`, `LabelDescription` | kind, position, layout, attributes, optional; no type | constructors, labels, record patterns |
+| coercion to the inferred signature | names and kinds of the items | the unit |
+| gentype, `-dtypedtree`, `typed_trees` | every type | all: the unit takes the old road when asked for one |
+
+*Environment.* The lowering asks an `Env` for two things: the declaration of a type path
+(expansion, layouts, `value_shape`) and where a module path leads.
+
+164. **One environment for all nodes of a unit.** Scopes are over: a path holds an identifier
+    or a unit, never a name to look up. So it is the initial environment, plus the types of
+    the unit, each under its identifier. `exp_env` is the same `EnvRef` everywhere.
+    From R5b-5 on the modules of the unit go in too.
+165. **The units asked.** `loaded_units` decides what an incremental build
+    rebuilds. The units the checker resolved (`Scopes::units`, in order) are loaded in the
+    environment of `finish` as well, and nothing else is.
+    `unit_reads`, which every `rescript` build collects, needs no old type: it is a set of
+    paths in other units, those of values, members and constructors in `Rows` and those of
+    the types that the types of the rows reach. The bridge makes it from the unit's
+    graph, 1 step a node with a mark by node. Not from all of `ForeignTypes`: that also has
+    what manifests name, and a build would rebuild more units than today's.
+
+**From rows to the tree** (`bridge/rows.rs`).
+
+166. **The items in their order; in an item a stack.** A frame opens a node's children and
+    closes with their indices. The rows are not read by index order: a rewrite of the parser
+    puts new nodes after the one that holds them. No recursion, 1 step a node and 1 a child.
+    Syntax (constants, labels, attributes, locations) comes from the parse tree by the
+    node's index, facts from `Rows`: `resolved`, `call_args`, partiality.
+167. **Identifiers.** An exported item has the identifier of the publication, so that types,
+    signature and tree name one thing. Other binders are numbered after those in the order
+    they were bound. By `Binder`, in a dense table. The name JavaScript gives to the second of two
+    equal names depends on the order only.
+168. **A type is converted when the table above names it**, once a node of the unit's
+    graph, by a queue, into the context of `finish`. Two readers of one node get one
+    reference. A declaration comes from the publication.
+169. **A value that is not published**, because a later one has its name, is still an item of
+    `str_type`: the coercion finds positions there.
+
+**To add a construct**, its builder writes three things and no other file:
+
+1. in `bridge/rows/<family>.rs`, `open_x`, which pushes the children in the order OCaml has
+   them in the typed tree, and `close_x`, which makes the `ExpressionDesc`;
+2. the arm in `rows.rs`. The match has an arm for each kind of node and no rest; a
+   construct the checker declines is `unreachable!` with its reason;
+3. a line of the table above, when the lowering reads a type of it, and a program in the
+   list that `both` compiles.
+
+**`both`** compiles an accepted unit on each road, as `RESCRIPT_DERIVED_PATH=check` does for
+derived items, and compares the canonical signature, the warnings with place and text,
+`loaded_units` with the required modules in order, and the JavaScript with its source map. The
+output is today's.
+
+**Order of building.** A: the fork, units with types and externals and interfaces
+first, since they need no tree, then the core of R5b-1. B: JavaScript of both corpora.
+C: warnings. D: `both`. E: digest, incremental, watch. The meter gets its third row with A.
+
+**Unsure.** (1) Whether the initial environment, made once by each road, is too much of the
+60%: measured with A. (2) The types of a segment and those of the typed tree are converted
+apart, into one context; a type both name is then two nodes. The lowering compares no
+nodes by address where I read it; the JavaScript of step B is the test.
