@@ -9,13 +9,13 @@ use ahash::{AHashMap, AHashSet};
 
 use crate::cmi::persistent_env::CmjExportArity;
 use crate::ident::Ident;
-use crate::lambda::arena::{Lam, LamArena, Node};
+use crate::lambda::arena::{IdentId, Lam, LamArena, LamList, Node};
+use crate::lambda::lam_analysis::no_side_effects;
 use crate::lambda::lam_arity::Arity;
 use crate::lambda::lam_compat::{FieldDbgInfo, LetKind};
 use crate::lambda::lam_compile_context::RecFlag;
 use crate::lambda::lam_pass_alpha_conversion::alpha_conversion;
-use crate::lambda::lam_pass_collect::ExternalArityResolver;
-use crate::lambda::lam_pass_collect::{collect_info_with_external_arity, get_arity};
+use crate::lambda::lam_pass_collect::{ExternalArityResolver, Query, collect_info, get_arity};
 use crate::lambda::lam_pass_deep_flatten::deep_flatten;
 use crate::lambda::lam_pass_exits::simplify_exits;
 use crate::lambda::lam_pass_lets_dce::simplify_lets;
@@ -65,10 +65,11 @@ pub fn simplify_for_js_backend(
     jsx_preserve: bool,
     external_inline: &mut ExternalInlineResolver<'_>,
     external_arity: &mut ExternalArityResolver<'_>,
+    flat_make_paths: &[FlatMakePath],
 ) -> Simplified {
     let mut a = LamArena::with_capacity(1024);
     let lam = a.import(lam);
-    simplify_in_arena(a, lam, jsx_preserve, external_inline, external_arity)
+    simplify_in_arena(a, lam, jsx_preserve, external_inline, external_arity, flat_make_paths)
 }
 
 /// [`simplify_for_js_backend`] over a program already in `a`.
@@ -78,6 +79,7 @@ pub fn simplify_in_arena(
     jsx_preserve: bool,
     external_inline: &mut ExternalInlineResolver<'_>,
     external_arity: &mut ExternalArityResolver<'_>,
+    flat_make_paths: &[FlatMakePath],
 ) -> Simplified {
     // `meta` is built once with the `Translmod.transl_implementation`
     // exports (lam_compile_main.ml:150-153), which the lowered Lambda carries
@@ -94,24 +96,23 @@ pub fn simplify_in_arena(
 
     // lam_compile_main.ml:148
     let lam = deep_flatten(a, lam, &id_gen);
-    // lam_compile_main.ml:154
-    collect_info_with_external_arity(a, &mut meta, lam, external_arity);
     // lam_compile_main.ml:159
     let lam = simplify_exits(a, lam, &id_gen);
     // lam_compile_main.ml:161-167
-    collect_info_with_external_arity(a, &mut meta, lam, external_arity);
+    collect_info(a, &mut meta, lam, Query::Ask, external_arity);
     let lam = simplify_alias(a, &mut meta, lam, jsx_preserve, external_inline);
     // lam_compile_main.ml:169-174
     let lam = deep_flatten(a, lam, &id_gen);
-    collect_info_with_external_arity(a, &mut meta, lam, external_arity);
+    collect_info(a, &mut meta, lam, Query::Ask, external_arity);
     let lam = simplify_alias(a, &mut meta, lam, jsx_preserve, external_inline);
-    // lam_compile_main.ml:175-176
+    // lam_compile_main.ml:175-176. OCaml collects after `simplify_exits`
+    // only; this round is for `alpha_conversion` and asks for no module.
     let lam = deep_flatten(a, lam, &id_gen);
-    collect_info_with_external_arity(a, &mut meta, lam, external_arity);
+    collect_info(a, &mut meta, lam, Query::Read, external_arity);
     // lam_compile_main.ml:180-188
     let lam = alpha_conversion(a, &mut meta, lam, external_arity);
     let lam = simplify_exits(a, lam, &id_gen);
-    collect_info_with_external_arity(a, &mut meta, lam, external_arity);
+    collect_info(a, &mut meta, lam, Query::Ask, external_arity);
     let lam = simplify_alias(a, &mut meta, lam, jsx_preserve, external_inline);
     // The second `alpha_conversion` (lam_compile_main.ml:190) rewrote no
     // module of a 3,355-module application and is not run, as in the tree
@@ -126,9 +127,11 @@ pub fn simplify_in_arena(
     // Last, after every pass that can produce `if a then raise e else c`.
     let lam = lam_pass_guard_raises::guard_raises(a, lam);
     // lam_compile_main.ml:212, lam_coercion.ml:196
-    let lam = handle_exports(a, &mut meta, lam);
+    let lam = handle_exports(a, &mut meta, lam, flat_make_paths.is_empty(), external_arity);
     let arena = std::mem::take(a);
-    Simplified { arena, lam, meta }
+    let mut simplified = Simplified { arena, lam, meta };
+    add_flat_make_aliases(&mut simplified, flat_make_paths);
+    simplified
 }
 
 /// `Lam_coercion.handle_exports` (lam_coercion.ml:82-172) on the trailing
@@ -136,25 +139,290 @@ pub fn simplify_in_arena(
 /// binds every export argument that is not a same-named variable to a fresh
 /// group; the JS compiler here walks one term, so those groups become `let`s
 /// just outside the block, the first export's outermost.
-fn handle_exports(a: &mut LamArena, meta: &mut LamStats, lam: Lam) -> Lam {
+///
+/// `ends`: no flat `make` alias follows the program. OCaml has the aliases
+/// among the groups when it joins them (lam_compile_main.ml:372), so an
+/// expression before one is a statement of its own.
+fn handle_exports(
+    a: &mut LamArena,
+    meta: &mut LamStats,
+    lam: Lam,
+    ends: bool,
+    external_arity: &mut ExternalArityResolver<'_>,
+) -> Lam {
+    let mut groups = Vec::new();
+    let last = toplevel_groups(a, &mut groups, lam);
+    remove_unreachable(a, &mut groups, last);
+    let mut result = bind_exports(a, meta, last, external_arity);
+    if ends && matches!(a.node(result), Node::Prim { .. }) {
+        join_last_expressions(a, &mut groups);
+    }
+    for group in groups.into_iter().rev() {
+        result = match group {
+            Group::Single(kind, id, value) => a.let_with(kind, id, value, result),
+            Group::Recursive(ids, values) => a.letrec_with(ids, values, result),
+            Group::Nop(first) => a.seq_raw(first, result),
+        };
+    }
+    result
+}
+
+/// `Js_output.concat` (js_output.ml:140-142) joins the groups from the last one
+/// on, so a pure expression with no statement after it is the end of a comma
+/// that starts with an effect, and stays in it: `f(1); r.a` reads `a`. Makes one
+/// group of the expressions that end the program, back to the last one that is
+/// an application: it has an effect, so what is before it cannot change what
+/// stays. The arena counts the joins: each statement keeps a counter of loop
+/// labels of its own (lam_compile_main.ml:53-63). One step per group joined,
+/// none for a program that ends in an application.
+fn join_last_expressions(a: &mut LamArena, groups: &mut Vec<Group>) {
+    while let [.., Group::Nop(before), Group::Nop(last)] = groups[..] {
+        let first = match a.node(last) {
+            Node::Sequence(first, _) => first,
+            _ => last,
+        };
+        if matches!(a.node(first), Node::Apply { .. }) {
+            return;
+        }
+        groups.pop();
+        let joined = a.join_statements(before, last);
+        *groups.last_mut().expect("the group before") = Group::Nop(joined);
+    }
+}
+
+/// `Lam_dce.remove` (lam_dce.ml:41-90), called where OCaml calls it: on the
+/// groups of the coerced program (lam_coercion.ml:167), after the last Lambda
+/// pass and before the flat `make` aliases and the lowering. Drops the toplevel
+/// functions, aliases and other pure bindings that nothing reaches, see
+/// [`unreached`]; a statement stays, a pure one too (lam_dce.ml:82).
+///
+/// Cost: that of [`unreached`], and one step per binding when it finds one.
+fn remove_unreachable(a: &mut LamArena, groups: &mut Vec<Group>, last: Lam) {
+    let unnamed = unreached(a, groups, last, &mut 0);
+    if unnamed.left == 0 {
+        return;
+    }
+    groups.retain_mut(|group| match *group {
+        Group::Single(_, id, _) => !unnamed.holds(a.ident(id)),
+        Group::Nop(_) => true,
+        Group::Recursive(ids, values) => {
+            let values = a.list(values);
+            let bindings = a
+                .ident_run(ids, values.len())
+                .iter()
+                .copied()
+                .zip(values.iter().copied());
+            let kept: Vec<_> = bindings
+                .filter(|(id, _)| !unnamed.holds(*id))
+                .collect();
+            if kept.len() != values.len() && !kept.is_empty() {
+                let (ids, values) = a.bindings(&kept);
+                *group = Group::Recursive(ids, values);
+            }
+            !kept.is_empty()
+        }
+    });
+}
+
+/// `Lam_dce.transitive_closure` (lam_dce.ml:25-39) from the roots of `remove`:
+/// the bindings it does not visit, each with its value. The roots are the
+/// arguments of the export block `last`, the values of `Strict` and `Variable`
+/// bindings and of recursive ones that are no function, and the statements with
+/// an effect. A simplified program has unreached bindings only in recursive
+/// groups, and where only they, an alias or a pure statement name them.
+///
+/// Cost: three steps per toplevel binding, one step per export, and the empty
+/// table: one entry per stamp between the lowest and the highest of the
+/// functions, aliases and `StrictOpt` bindings. A module that exports all of
+/// these is done then, no value read. Another one reads the values reached, one
+/// step per node (`steps`) and one read of the table per variable, until each
+/// binding was named: a module without an unreached binding stops at the first
+/// use of the last one, one with an unreached binding reads all.
+fn unreached(a: &LamArena, groups: &[Group], last: Lam, steps: &mut usize) -> Unnamed {
+    let mut unnamed = Unnamed::between(a, groups);
+    if unnamed.entries.is_empty() {
+        return unnamed;
+    }
+    for group in groups {
+        group.bindings(a, |id, value, droppable| {
+            if droppable {
+                unnamed.add(id, value);
+            }
+        });
+    }
+    let mut work = Vec::with_capacity(groups.len());
+    // The exports before any value: most bindings are exported. A term that is
+    // no program can end in a variable in place of the block.
+    let mut export = |export| match a.node(export) {
+        Node::Var(id) => work.extend(unnamed.take(a.ident(id))),
+        _ => work.push(export),
+    };
+    match a.node(last) {
+        Node::Var(_) => export(last),
+        _ => a.iter_children(last, export),
+    }
+    if unnamed.left == 0 {
+        return unnamed;
+    }
+    for group in groups {
+        if let Group::Nop(first) = *group
+            && !no_side_effects(a, first)
+        {
+            work.push(first);
+        }
+        group.bindings(a, |_, value, droppable| {
+            if !droppable {
+                work.push(value);
+            }
+        });
+    }
+    while unnamed.left != 0 {
+        let Some(lam) = work.pop() else { break };
+        *steps += 1;
+        if let Node::Var(id) | Node::Assign { id, .. } = a.node(lam) {
+            work.extend(unnamed.take(a.ident(id)));
+        }
+        a.iter_children(lam, |child| work.push(child));
+    }
+    unnamed
+}
+
+/// Toplevel bindings that nothing named yet, each with its value, by stamp: a
+/// bound variable has one, and is that stamp (`Ident::same`).
+struct Unnamed {
+    /// The stamp of the first entry.
+    low: i32,
+    /// By stamp the position in `values` and one more, or 0: all zeros at
+    /// first, which an allocation gives without a write per entry.
+    entries: Vec<u32>,
+    values: Vec<Lam>,
+    /// The entries that are not 0.
+    left: usize,
+}
+
+impl Unnamed {
+    /// The empty table for the droppable bindings of `groups`. One step per
+    /// binding, and one table of zeros.
+    fn between(a: &LamArena, groups: &[Group]) -> Self {
+        let (mut low, mut high, mut count) = (i32::MAX, i32::MIN, 0);
+        for group in groups {
+            group.bindings(a, |id, _, droppable| {
+                if droppable {
+                    low = low.min(id.stamp());
+                    high = high.max(id.stamp());
+                    count += 1;
+                }
+            });
+        }
+        let entries = if count == 0 { 0 } else { high.abs_diff(low) as usize + 1 };
+        Self { low, entries: vec![0; entries], values: Vec::with_capacity(count), left: 0 }
+    }
+
+    /// The entry of `id`; past the end for a variable outside the range. O(1).
+    #[inline]
+    fn at(&self, id: Ident) -> usize {
+        id.stamp().wrapping_sub(self.low) as u32 as usize
+    }
+
+    /// O(1).
+    #[inline]
+    fn add(&mut self, id: Ident, value: Lam) {
+        let at = self.at(id);
+        self.values.push(value);
+        self.left += usize::from(self.entries[at] == 0);
+        self.entries[at] = self.values.len() as u32;
+    }
+
+    /// The value of `id` when this is the first time it is named. O(1).
+    #[inline]
+    fn take(&mut self, id: Ident) -> Option<Lam> {
+        let at = self.at(id);
+        let position = std::mem::take(self.entries.get_mut(at)?).checked_sub(1)?;
+        self.left -= 1;
+        Some(self.values[position as usize])
+    }
+
+    /// O(1).
+    fn holds(&self, id: Ident) -> bool {
+        self.entries.get(self.at(id)).is_some_and(|entry| *entry != 0)
+    }
+}
+
+/// A toplevel group (`Lam_group.t`).
+enum Group {
+    Single(LetKind, IdentId, Lam),
+    Recursive(IdentId, LamList),
+    Nop(Lam),
+}
+
+impl Group {
+    /// The variables the group binds, each with its value and whether the
+    /// binding goes when nothing names it: a function, an alias, a pure value
+    /// (lam_dce.ml:41-90). One step per binding.
+    #[inline]
+    fn bindings(&self, a: &LamArena, mut f: impl FnMut(Ident, Lam, bool)) {
+        match *self {
+            Group::Single(kind, id, value) => {
+                f(a.ident(id), value, matches!(kind, LetKind::Alias | LetKind::StrictOpt));
+            }
+            Group::Recursive(ids, values) => {
+                let values = a.list(values);
+                for (id, value) in a.ident_run(ids, values.len()).iter().zip(values) {
+                    f(*id, *value, matches!(a.node(*value), Node::Function { .. }));
+                }
+            }
+            Group::Nop(_) => {}
+        }
+    }
+}
+
+/// `Lam_coercion.flatten` (lam_coercion.ml:174-184): the bindings and
+/// sequences on the toplevel spine of `lam`, those in a bound value and in the
+/// head of a sequence too, appended to `groups`; gives what is left. One step
+/// per group; recursive only in the nesting of values and heads.
+fn toplevel_groups(a: &LamArena, groups: &mut Vec<Group>, mut lam: Lam) -> Lam {
+    loop {
+        match a.node(lam) {
+            Node::Let {
+                kind,
+                id,
+                value,
+                body,
+            } => {
+                let value = toplevel_groups(a, groups, value);
+                groups.push(Group::Single(kind, id, value));
+                lam = body;
+            }
+            Node::LetRec { ids, values, body } => {
+                groups.push(Group::Recursive(ids, values));
+                lam = body;
+            }
+            Node::Sequence(first, second) => {
+                let first = toplevel_groups(a, groups, first);
+                // `Lam_group.nop_cons` (lam_group.ml:36-39).
+                if !matches!(
+                    a.node(first),
+                    Node::Var(_) | Node::Const(_) | Node::Function { .. }
+                ) {
+                    groups.push(Group::Nop(first));
+                }
+                lam = second;
+            }
+            _ => return lam,
+        }
+    }
+}
+
+/// `Lam_coercion.handle_exports` on the trailing module-export block `lam`.
+/// O(exports), plus `get_arity` of each that is no variable; any other term is
+/// given back.
+fn bind_exports(
+    a: &mut LamArena,
+    meta: &mut LamStats,
+    lam: Lam,
+    external_arity: &mut ExternalArityResolver<'_>,
+) -> Lam {
     match a.node(lam) {
-        Node::Let {
-            kind,
-            id,
-            value,
-            body,
-        } => {
-            let body = handle_exports(a, meta, body);
-            a.let_with(kind, id, value, body)
-        }
-        Node::LetRec { ids, values, body } => {
-            let body = handle_exports(a, meta, body);
-            a.letrec_with(ids, values, body)
-        }
-        Node::Sequence(first, second) => {
-            let second = handle_exports(a, meta, second);
-            a.seq_raw(first, second)
-        }
         Node::Prim { args, info }
             if matches!(
                 a.prim_payload(info).primitive,
@@ -191,7 +459,8 @@ fn handle_exports(a: &mut LamArena, meta: &mut LamStats, lam: Lam) -> Lam {
                     // lam_coercion.ml:122-157
                     None => {
                         let new_id = export_id.rename(&meta.id_gen);
-                        let arity = get_arity(a, meta, arg);
+                        // Asked here, before anything is lowered.
+                        let arity = get_arity(a, &meta.ident_tbl, arg, Query::Ask, external_arity);
                         if !arity.first_arity_na() {
                             let lambda = matches!(a.node(arg), Node::Function { .. })
                                 .then_some((arg, RecFlag::NonRec));
@@ -234,7 +503,7 @@ fn handle_exports(a: &mut LamArena, meta: &mut LamStats, lam: Lam) -> Lam {
 /// the runtime field positions, which a coerced module block shares with its
 /// signature. The name check that raises in OCaml runs at the end of
 /// translation (`RawLambdaConverter::check_flat_make_exports`).
-pub fn add_flat_make_aliases(s: &mut Simplified, paths: &[FlatMakePath]) {
+fn add_flat_make_aliases(s: &mut Simplified, paths: &[FlatMakePath]) {
     if paths.is_empty() {
         return;
     }
@@ -397,7 +666,8 @@ fn is_awaited_unit(a: &LamArena, lam: Lam) -> bool {
 }
 
 /// `Lam_compile_main.awaited_units` (see `Lam_stats.awaited_units`): every
-/// local bound to an awaited compilation unit, at any depth.
+/// local bound to an awaited compilation unit, at any depth. One step per node
+/// of `lam`, none in a program without `import(...)`.
 pub fn awaited_units(a: &LamArena, lam: Lam) -> AHashSet<Ident> {
     fn collect(a: &LamArena, lam: Lam, units: &mut AHashSet<Ident>) {
         if let Node::Let { id, value, .. } = a.node(lam)
@@ -408,7 +678,9 @@ pub fn awaited_units(a: &LamArena, lam: Lam) -> AHashSet<Ident> {
         a.iter_children(lam, |child| collect(a, child, units));
     }
     let mut units = AHashSet::new();
-    collect(a, lam, &mut units);
+    if a.may_import() {
+        collect(a, lam, &mut units);
+    }
     units
 }
 
@@ -480,7 +752,10 @@ fn append_aliases(a: &mut LamArena, lam: Lam, aliases: &[(Ident, Lam)]) -> Lam {
 
 /// `.cmj` export arities, from `Lam_stats_export.values_of_export`
 /// (lam_stats_export.ml:32-49) over the final metadata.
-pub fn cmj_export_arities(s: &Simplified) -> AHashMap<String, CmjExportArity> {
+pub fn cmj_export_arities(
+    s: &Simplified,
+    external_arity: &mut ExternalArityResolver<'_>,
+) -> AHashMap<String, CmjExportArity> {
     let (a, meta) = (&s.arena, &s.meta);
     let mut bindings: Vec<(Ident, Lam)> = Vec::new();
     let mut lam = s.lam;
@@ -518,7 +793,9 @@ pub fn cmj_export_arities(s: &Simplified) -> AHashMap<String, CmjExportArity> {
                     .iter()
                     .map(|item| match item {
                         Element::Na => Arity::na(),
-                        Element::SimpleForm(lam) => get_arity(a, meta, *lam),
+                        Element::SimpleForm(lam) => {
+                            get_arity(a, &meta.ident_tbl, *lam, Query::Read, external_arity)
+                        }
                     })
                     .collect();
                 arities.insert(name, CmjExportArity::Submodule(items));
@@ -535,7 +812,10 @@ pub fn cmj_export_arities(s: &Simplified) -> AHashMap<String, CmjExportArity> {
                 if let Some((Primitive::Pmakeblock(_, Mutable::Immutable), args, _)) =
                     a.as_prim(value)
                 {
-                    let items = args.iter().map(|lam| get_arity(a, meta, *lam)).collect();
+                    let items = args
+                        .iter()
+                        .map(|lam| get_arity(a, &meta.ident_tbl, *lam, Query::Read, external_arity))
+                        .collect();
                     arities.insert(name, CmjExportArity::Submodule(items));
                 }
             }
@@ -547,8 +827,8 @@ pub fn cmj_export_arities(s: &Simplified) -> AHashMap<String, CmjExportArity> {
 #[cfg(test)]
 mod regression_tests {
     use super::*;
-    use crate::lambda::Lambda;
     use crate::ident::IdentFlags;
+    use crate::lambda::Lambda;
     fn id(name: &str, stamp: i32) -> Ident {
         Ident::new(name, stamp, IdentFlags::NONE)
     }
@@ -567,9 +847,7 @@ mod regression_tests {
     }
 
     fn run(input: Lambda, paths: &[FlatMakePath]) -> Simplified {
-        let mut result = simplify_for_js_backend(&input, false, &mut |_, _| None, &mut |_, _| None);
-        add_flat_make_aliases(&mut result, paths);
-        result
+        simplify_for_js_backend(&input, false, &mut |_, _| None, &mut |_: &_, _: &str| None, paths)
     }
     fn export_values(result: &Simplified) -> Vec<(Ident, Lambda)> {
         let mut groups = AHashMap::new();
@@ -686,6 +964,213 @@ mod regression_tests {
                 .unwrap()
                 .1
                 .is_empty()
+        );
+    }
+
+    /// What `remove_unreachable` keeps of five groups when the exports read
+    /// `last`: `t` (strict), `a` (an alias of `t`), and the functions `f` and
+    /// `g` of one group, each calling itself, `f` also reading `a`; with
+    /// `effect`, a statement that calls `g`.
+    fn kept(last: &str, effect: bool) -> Vec<String> {
+        let mut a = LamArena::new();
+        let (t, alias, f, g) = (id("t", 1), id("a", 2), id("f", 3), id("g", 4));
+        let one = a.const_(crate::lambda::lam_constant::Constant::int(1));
+        let of_t = a.var(t);
+        let (vf, va, vg) = (a.var(f), a.var(alias), a.var(g));
+        let body = a.seq_raw(vf, va);
+        let (ff, fg) = (function(&mut a, body), function(&mut a, vg));
+        let ids = [t, alias].map(|id| a.let_(LetKind::Strict, id, one, one));
+        let [t_id, alias_id] = ids.map(|lam| match a.node(lam) {
+            Node::Let { id, .. } => id,
+            _ => unreachable!(),
+        });
+        let (ids, values) = a.bindings(&[(f, ff), (g, fg)]);
+        let call = a.prim_raw(Primitive::Praise, &[vg], LamLoc::NONE);
+        let mut groups = vec![
+            Group::Single(LetKind::Strict, t_id, one),
+            Group::Single(LetKind::Alias, alias_id, of_t),
+            Group::Recursive(ids, values),
+            Group::Nop(if effect { call } else { vg }),
+        ];
+        let last = match last {
+            "f" => vf,
+            "g" => vg,
+            _ => one,
+        };
+        let last = a.prim_raw(Primitive::Pmakearray, &[last], LamLoc::NONE);
+        remove_unreachable(&mut a, &mut groups, last);
+        names(&a, &groups)
+    }
+
+    /// The variables `groups` bind, in order.
+    fn names(a: &LamArena, groups: &[Group]) -> Vec<String> {
+        groups
+            .iter()
+            .flat_map(|group| match *group {
+                Group::Single(_, id, _) => vec![a.ident(id).name().to_string()],
+                Group::Recursive(ids, values) => a
+                    .ident_run(ids, a.list(values).len())
+                    .iter()
+                    .map(|id| id.name().to_string())
+                    .collect(),
+                Group::Nop(_) => vec![],
+            })
+            .collect()
+    }
+
+    fn function(a: &mut LamArena, body: Lam) -> Lam {
+        a.function_(
+            0,
+            &[],
+            body,
+            crate::lambda::FunctionAttribute::default(),
+            LamLoc::NONE,
+        )
+    }
+
+    fn single(a: &mut LamArena, kind: LetKind, id: Ident, value: Lam) -> Group {
+        let binding = a.let_(kind, id, value, value);
+        let Node::Let { id, .. } = a.node(binding) else {
+            unreachable!()
+        };
+        Group::Single(kind, id, value)
+    }
+
+    /// Nothing is exported and one statement assigns `s = () => b`: `s` stays
+    /// for the assignment, `b` for the function assigned, `h` for its alias
+    /// `b`, `e` for its effect and `j` for `e`. Only `dead` goes.
+    #[test]
+    fn what_an_assignment_an_alias_or_an_effect_names_stays() {
+        let mut a = LamArena::new();
+        let [s, h, b, j, e, dead] = [
+            ("s", 1),
+            ("h", 2),
+            ("b", 3),
+            ("j", 4),
+            ("e", 5),
+            ("dead", 6),
+        ]
+        .map(|(name, stamp)| id(name, stamp));
+        let one = a.const_(crate::lambda::lam_constant::Constant::int(1));
+        let (vh, vb, vj) = (a.var(h), a.var(b), a.var(j));
+        let effect = a.prim_raw(Primitive::Praise, &[vj], LamLoc::NONE);
+        let mut groups = Vec::new();
+        for (kind, id, value) in [
+            (LetKind::StrictOpt, s, one),
+            (LetKind::StrictOpt, h, function(&mut a, one)),
+            (LetKind::Alias, b, vh),
+            (LetKind::StrictOpt, j, function(&mut a, one)),
+            (LetKind::Strict, e, effect),
+            (LetKind::StrictOpt, dead, function(&mut a, vh)),
+        ] {
+            groups.push(single(&mut a, kind, id, value));
+        }
+        let assigned = function(&mut a, vb);
+        groups.push(Group::Nop(a.assign(s, assigned)));
+        let last = a.prim_raw(Primitive::Pmakearray, &[], LamLoc::NONE);
+        remove_unreachable(&mut a, &mut groups, last);
+        assert_eq!(names(&a, &groups), ["s", "h", "b", "j", "e"]);
+        groups.truncate(3);
+        remove_unreachable(&mut a, &mut groups, vb);
+        assert_eq!(names(&a, &groups), ["h", "b"]);
+    }
+
+    /// `n` functions, each with a body of two nodes: exported, none is read; one
+    /// that calls the next, each is read once, up to the last name.
+    #[test]
+    fn a_module_that_exports_its_functions_reads_no_value() {
+        for n in [1_000, 10_000] {
+            for chained in [false, true] {
+                let mut a = LamArena::new();
+                let ids: Vec<_> = (0..n).map(|i| id("f", i + 1)).collect();
+                let vars: Vec<_> = ids.iter().map(|id| a.var(*id)).collect();
+                let mut groups = Vec::new();
+                for i in 0..n as usize {
+                    let next = vars[(i + 1) % n as usize];
+                    let value = function(&mut a, next);
+                    groups.push(single(&mut a, LetKind::StrictOpt, ids[i], value));
+                }
+                let exports = if chained { &vars[..1] } else { &vars[..] };
+                let last = a.prim_raw(Primitive::Pmakearray, exports, LamLoc::NONE);
+                let mut steps = 0;
+                assert_eq!(unreached(&a, &groups, last, &mut steps).left, 0);
+                assert_eq!(steps, if chained { 2 * (n as usize - 1) } else { 0 });
+            }
+        }
+    }
+
+    /// `n` expressions without an effect of their own at the end of a program:
+    /// one group and one node per expression, and no recursion along the
+    /// program, which a small stack shows.
+    #[test]
+    fn the_groups_of_a_long_program_are_linear() {
+        let run = |n: usize| {
+            let mut a = LamArena::new();
+            let object = a.var(id("r", 1));
+            let field = || Primitive::Pfield(0, FieldDbgInfo::Record { name: crate::name::Name::new("a") });
+            let end = a.prim_raw(Primitive::Pmakearray, &[], LamLoc::NONE);
+            let mut root = end;
+            for _ in 0..n {
+                let read = a.prim_raw(field(), &[object], LamLoc::NONE);
+                root = a.seq_raw(read, root);
+            }
+            let mut groups = Vec::new();
+            assert_eq!(toplevel_groups(&a, &mut groups, root), end);
+            assert_eq!(groups.len(), n);
+            let nodes = a.node_count();
+            join_last_expressions(&mut a, &mut groups);
+            assert_eq!((groups.len(), a.node_count() - nodes), (1, n - 1));
+            assert_eq!(a.joined_statements() as usize, n - 1);
+        };
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || [1_000, 10_000].map(run))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// An awaited unit is found, also in a copy of the arena, and an arena
+    /// without `import(...)` asks for no walk.
+    #[test]
+    fn awaited_units_are_found_when_the_arena_has_an_import() {
+        let mut a = LamArena::new();
+        let (unit, other) = (id("unit", 1), id("other", 2));
+        let one = a.const_(crate::lambda::lam_constant::Constant::int(1));
+        let plain = a.let_(LetKind::Strict, other, one, one);
+        assert!(!a.may_import());
+        assert!(awaited_units(&a, plain).is_empty());
+        let source = crate::lambda::lam_primitive::ImportSource::ImportModule {
+            module_: id("M", 0),
+            path: vec![],
+        };
+        let import = a.prim_raw(Primitive::Pimport(Box::new(source)), &[], LamLoc::NONE);
+        let awaited = a.prim_raw(Primitive::Pawait, &[import], LamLoc::NONE);
+        let root = a.let_(LetKind::Strict, unit, awaited, plain);
+        assert_eq!(
+            awaited_units(&a, root).into_iter().collect::<Vec<_>>(),
+            [unit]
+        );
+        assert_eq!(awaited_units(&a.clone(), root).len(), 1);
+    }
+
+    #[test]
+    fn a_toplevel_binding_stays_when_an_export_or_an_effect_reaches_it() {
+        assert_eq!(
+            kept("", false),
+            ["t"],
+            "a cycle and a pure statement reach nothing"
+        );
+        assert_eq!(kept("g", false), ["t", "g"], "half of a group");
+        assert_eq!(
+            kept("f", false),
+            ["t", "a", "f"],
+            "through the value of a function"
+        );
+        assert_eq!(
+            kept("", true),
+            ["t", "g"],
+            "through a statement with an effect"
         );
     }
 }

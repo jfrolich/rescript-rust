@@ -96,7 +96,20 @@ pub struct Segment {
     pub signature: SignaturePools,
 }
 
+/// [`TypeDecl::flags`]: `type_private = Private`.
+pub(crate) const DECL_PRIVATE: u8 = 1;
+/// [`TypeDecl::flags`]: `type_immediate`.
+pub(crate) const DECL_IMMEDIATE: u8 = 2;
+
 impl Segment {
+    /// O(length), no allocation: string `index` of the string pool. Names are
+    /// written from Rust strings, so the bytes are UTF-8.
+    pub(crate) fn text(&self, index: u32) -> &str {
+        let range = self.signature.strings[index as usize];
+        let bytes = range.start as usize..(range.start + range.len) as usize;
+        std::str::from_utf8(&self.signature.bytes[bytes]).expect("a segment string is UTF-8")
+    }
+
     /// O(1): source identity, without changing the instantiation representation.
     pub(crate) fn publication_node(&self, node: u32) -> u32 {
         let shared = self.nodes.len() as u32;
@@ -393,7 +406,9 @@ pub enum BlockTypeRow {
     Function,
     Object,
     Unknown,
-    Class { name: u32, ancestors: Range },
+    /// A class: its module (`NONE` for a global) and path, and its
+    /// ancestors, a range of `indices` holding a module and a path each.
+    Class { module: u32, name: u32, ancestors: Range },
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShapeRow {
@@ -692,7 +707,7 @@ mod schema_tests {
             ValueRow => 24, ModuleRow => 20, ModuleTypeRow => 16,
             TypeDetailsRow => 48, InlinedRecordRow => 12, RecordRepresentationRow => 16,
             LabelRow => 28, ConstructorArgumentsRow => 12, ConstructorRow => 28,
-            ExtensionRow => 36, BlockTypeRow => 16, ShapeRow => 8, LiteralRow => 16,
+            ExtensionRow => 36, BlockTypeRow => 20, ShapeRow => 8, LiteralRow => 16,
             LayoutRow => 16, RuntimeConstructorRow => 16, AttributeRow => 16,
             AttributePayloadRow => 16, SemanticStringValue => 8, SemanticStringRow => 16,
             DeprecatedRow => 20, StringPair => 8, StringIntPair => 16,

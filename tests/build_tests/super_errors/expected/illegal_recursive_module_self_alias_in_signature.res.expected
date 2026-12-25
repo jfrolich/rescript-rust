@@ -1,0 +1,5 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/illegal_recursive_module_self_alias_in_signature.res[0m
+
+  Illegal recursive module reference

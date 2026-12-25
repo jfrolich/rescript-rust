@@ -72,6 +72,16 @@ thread_local! {
     static FIRST_ARRAY_INITIALIZATIONS: Cell<usize> = const { Cell::new(0) };
 }
 
+/// Drop the first type-node arrays this thread keeps for later pools, but
+/// not one a live pool leases.
+pub(crate) fn release_first_node_arrays() {
+    FIRST_NODE_ARRAYS.with(|arrays| {
+        arrays
+            .borrow_mut()
+            .retain(|array| Rc::strong_count(array) > 1)
+    });
+}
+
 /// Lease one array: at most one reference-count probe per retained array,
 /// no initialization on reuse, or exactly N initializations and one amortized
 /// O(1) list append on a new allocation. Called once per pool, not per lookup.
@@ -651,19 +661,23 @@ pub(crate) struct QualifiedModuleComponentsCacheKey {
     // that path equality while still carrying positions in the selected access
     // path. `SamePathKey` compares and hashes with that equality directly.
     path: SamePathKey,
-    env_id: Option<ScopeId>,
+    /// The module bound to the path's head where it is looked up, for a head
+    /// that is no unit: OCaml reads the components from that module
+    /// (`find_module_descr`, compiler/ml/env.ml:781-793), and one identifier
+    /// can be bound to two modules (see `ModuleBindingId`).
+    head: Option<super::env_lazy::ModuleBindingId>,
 }
 
 impl QualifiedModuleComponentsCacheKey {
-    pub(crate) fn new(path: Path, env_id: Option<ScopeId>) -> Self {
+    pub(crate) fn new(path: Path, head: Option<super::env_lazy::ModuleBindingId>) -> Self {
         Self {
             path: SamePathKey(path),
-            env_id,
+            head,
         }
     }
 
     /// Whether the view for this key is the same in every compilation: a
-    /// path rooted at a persistent unit, not scoped to one environment.
+    /// path rooted at a persistent unit.
     pub(crate) fn is_worker_shareable(&self) -> bool {
         fn persistent_root(path: &Path) -> bool {
             match path.view() {
@@ -672,7 +686,7 @@ impl QualifiedModuleComponentsCacheKey {
                 PathView::Papply(_, _) => false,
             }
         }
-        self.env_id.is_none() && persistent_root(&self.path.0)
+        self.head.is_none() && persistent_root(&self.path.0)
     }
 }
 
@@ -736,6 +750,9 @@ pub(crate) enum LookupEvent {
     OpenSlot(OpenSlotEvent),
     /// `report_deprecated ?loc p deprecated` (env.ml:989-994).
     ModuleDeprecated(ModuleDeprecation),
+    /// A warning a check prints at `loc` while it runs, such as the
+    /// deprecation of an included item (builtin_attributes.ml:122-125).
+    Warning(crate::parse_arena::LocIdx, Box<crate::diagnostics::Warning>),
 }
 
 #[derive(Debug, Clone)]
@@ -798,7 +815,7 @@ type ResolvedTypeItem = (Ident, Arc<super::decl::TypeDeclaration>);
 
 /// Resolved signatures keyed by their spelling and optional module scope.
 type ResolvedModuleSignatures = hashbrown::HashMap<
-    (String, Option<ScopeId>),
+    (String, Option<super::env_lazy::ModuleBindingId>),
     (Path, Arc<super::decl::Signature>),
     crate::fast_hash::FastState,
 >;
@@ -882,6 +899,9 @@ pub struct TypeContext {
     /// one bound variable (see [`Self::note_bound_universal`]). Only then
     /// can the inclusion of the unit in its own inferred signature fail.
     bound_universals: Cell<bool>,
+    /// How many value, type and extension constructor pairs inclusion
+    /// checks compared in this unit (see [`Self::note_inclusion_item`]).
+    inclusion_items: Cell<u32>,
     /// `Ctype.passive_variants` (ctype.ml:2060).
     passive_variants: Cell<bool>,
     /// `Ctype.rigid_variants` (ctype.ml:2013), set by `expand_head_rigid`.
@@ -934,8 +954,6 @@ pub struct TypeContext {
     store_build_poisoned: Cell<bool>,
     /// Effects of the current store build on this compilation.
     store_build_effects: RefCell<Vec<StoreEffect>>,
-    /// Guards of the current store build (see `StorePiece::guards`).
-    store_build_guards: RefCell<Vec<(Path, bool)>>,
     /// Shared pieces whose effects this compilation has already applied.
     touched_store_pieces: RefCell<crate::fast_hash::AHashSet<u64>>,
     /// Component tables of store-resident modules whose build read state
@@ -943,7 +961,12 @@ pub struct TypeContext {
     /// worker store. Keyed by `StoredModuleComponents` id; reused for the rest
     /// of this compilation instead of being rebuilt on every lookup.
     local_stored_components:
-        RefCell<crate::fast_hash::AHashMap<u64, Rc<super::env_lazy::QualifiedModuleComponents>>>,
+        RefCell<
+            crate::fast_hash::AHashMap<
+                super::env_lazy::ModuleBindingId,
+                Rc<super::env_lazy::QualifiedModuleComponents>,
+            >,
+        >,
     /// OCaml-shaped mutation trail. Logging is dormant unless a snapshot lives.
     mutation_journal: RefCell<TypeMutationJournal>,
     mutation_logging: TrailLogging,
@@ -1249,12 +1272,6 @@ pub(crate) enum StoreEffect {
 pub(crate) struct StorePiece {
     id: u64,
     effects: Vec<StoreEffect>,
-    /// Answers the build read from this compilation's alias-source table
-    /// (`has_component_paths_for_alias_source`): the alias source and
-    /// whether it had registered component paths. A compilation may reuse
-    /// the piece only when it gives the same answers
-    /// (`TypeContext::store_guards_hold`).
-    guards: Vec<(Path, bool)>,
 }
 
 pub(crate) fn store_debug_enabled() -> bool {
@@ -1265,12 +1282,11 @@ pub(crate) fn store_debug_enabled() -> bool {
 static NEXT_STORE_PIECE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 thread_local! {
-    /// The piece of every store build with no effects and no guards (id 0;
+    /// The piece of every store build with no effects (id 0;
     /// built pieces count from 1). Pieces stay on their worker thread.
     static EMPTY_STORE_PIECE: Rc<StorePiece> = Rc::new(StorePiece {
         id: 0,
         effects: Vec::new(),
-        guards: Vec::new(),
     });
 }
 
@@ -1331,10 +1347,10 @@ impl hashbrown::Equivalent<PdotExpansionKey> for PdotExpansionKeyRef<'_> {
 
 /// Borrowed signature key; hashing matches the owned tuple without allocating.
 #[derive(Hash)]
-struct ModuleSignatureKeyRef<'a>(&'a str, Option<ScopeId>);
+struct ModuleSignatureKeyRef<'a>(&'a str, Option<super::env_lazy::ModuleBindingId>);
 
-impl hashbrown::Equivalent<(String, Option<ScopeId>)> for ModuleSignatureKeyRef<'_> {
-    fn equivalent(&self, key: &(String, Option<ScopeId>)) -> bool {
+impl hashbrown::Equivalent<(String, Option<super::env_lazy::ModuleBindingId>)> for ModuleSignatureKeyRef<'_> {
+    fn equivalent(&self, key: &(String, Option<super::env_lazy::ModuleBindingId>)) -> bool {
         self.0 == key.0 && self.1 == key.1
     }
 }
@@ -1441,6 +1457,7 @@ impl TypeContext {
             gadt_state: Cell::new(0),
             gadt_instance_scopes: RefCell::new(Vec::new()),
             bound_universals: Cell::new(false),
+            inclusion_items: Cell::new(0),
             passive_variants: Cell::new(false),
             rigid_variants: Cell::new(false),
             simple_abbrevs: Cell::new(AbbrevMemoRef(1)),
@@ -1459,7 +1476,6 @@ impl TypeContext {
             store_build_abbrev_start: Cell::new(0),
             store_build_poisoned: Cell::new(false),
             store_build_effects: RefCell::new(Vec::new()),
-            store_build_guards: RefCell::new(Vec::new()),
             touched_store_pieces: RefCell::new(crate::fast_hash::AHashSet::new()),
             local_stored_components: RefCell::new(crate::fast_hash::AHashMap::new()),
             mutation_journal: RefCell::new(TypeMutationJournal::default()),
@@ -1900,10 +1916,10 @@ impl TypeContext {
     }
 
     /// Cache a resolved module signature.
-    pub fn register_resolved_module_sig(
+    pub(crate) fn register_resolved_module_sig(
         &self,
         path: &str,
-        scope: Option<ScopeId>,
+        scope: Option<super::env_lazy::ModuleBindingId>,
         access_path: Path,
         sig: Arc<super::decl::Signature>,
     ) {
@@ -1914,10 +1930,10 @@ impl TypeContext {
     }
 
     /// Look up a cached resolved module signature.
-    pub fn find_resolved_module_sig(
+    pub(crate) fn find_resolved_module_sig(
         &self,
         path: &str,
-        scope: Option<ScopeId>,
+        scope: Option<super::env_lazy::ModuleBindingId>,
     ) -> Option<(Path, Arc<super::decl::Signature>)> {
         self.poison_store_build_for("read:find_resolved_module_sig");
         self.resolved_module_sig_cache
@@ -2175,40 +2191,6 @@ impl TypeContext {
         sources
     }
 
-    /// Whether any component path has `alias_source` as its alias source.
-    ///
-    /// Inside a store build this is recorded as a guard of the piece being
-    /// built instead of poisoning it. Registrations are only ever added
-    /// (`register_component_alias_source`), and the build's own effects are
-    /// replayed before any later read, so a compilation that gives the same
-    /// answer before replaying the piece gives the same answer at every
-    /// point of the build: the piece is valid for it.
-    pub(crate) fn has_component_paths_for_alias_source(&self, alias_source: &Path) -> bool {
-        let nonempty = self.alias_source_has_component_paths(alias_source);
-        if self.in_store_build() {
-            self.store_build_guards
-                .borrow_mut()
-                .push((*alias_source, nonempty));
-        }
-        nonempty
-    }
-
-    fn alias_source_has_component_paths(&self, alias_source: &Path) -> bool {
-        self.component_paths_by_alias_source
-            .borrow()
-            .get(&SamePathKey(*alias_source))
-            .is_some_and(|paths| !paths.is_empty())
-    }
-
-    /// Whether this compilation answers every guard of `piece` as the build
-    /// that produced it did.
-    pub(crate) fn store_guards_hold(&self, piece: &StorePiece) -> bool {
-        piece
-            .guards
-            .iter()
-            .all(|(source, nonempty)| self.alias_source_has_component_paths(source) == *nonempty)
-    }
-
     pub(crate) fn component_paths_for_alias_source(&self, alias_source: &Path) -> Vec<Path> {
         self.poison_store_build_for("read:component_paths_for_alias_source");
         self.component_paths_by_alias_source
@@ -2240,20 +2222,18 @@ impl TypeContext {
     /// qualified components contain `Exn` as a `MtyAlias`. If so, returns the
     /// alias target (e.g., `Pident("Stdlib_Exn")`).
     ///
-    /// Used by `matching.rs` to resolve persistent module aliases without
-    /// access to the full `PersistentEnv`.
-    pub fn find_module_alias_in_components(
+    /// `key` is the parent's. One probe.
+    pub(crate) fn find_module_alias_in_components(
         &self,
-        parent_path: &Path,
+        key: &QualifiedModuleComponentsCacheKey,
         module_name: &str,
     ) -> Option<Arc<Path>> {
         self.poison_store_build_for("read:find_module_alias_in_components");
-        let key = QualifiedModuleComponentsCacheKey::new(*parent_path, None);
-        self.with_qualified_module_components(&key, |components| {
+        self.with_qualified_module_components(key, |components| {
             // env.ml:865-882 `find_module ~alias:true` follows `Mty_alias`
             // only: a module declared with a module type name (`N: S`) is
             // not an alias of `S`.
-            components.lookup_module_alias_target(module_name, false, self)
+            components.lookup_module_alias_target(module_name, self)
         })
         .flatten()
     }
@@ -3065,6 +3045,19 @@ impl TypeContext {
         self.bound_universals.get()
     }
 
+    /// Record that an inclusion check compared a value, type or extension
+    /// constructor pair, which OCaml compares with `Ctype.moregeneral` or
+    /// `Ctype.equal` (compiler/ml/includecore.ml:47, 571-584, 726). One add.
+    pub(crate) fn note_inclusion_item(&self) {
+        self.inclusion_items
+            .set(self.inclusion_items.get().wrapping_add(1));
+    }
+
+    /// The count [`Self::note_inclusion_item`] keeps. One load.
+    pub(crate) fn inclusion_items(&self) -> u32 {
+        self.inclusion_items.get()
+    }
+
     /// Create a polymorphic type.
     pub fn new_poly(&self, body: TypeExprRef, vars: Vec<TypeExprRef>) -> TypeExprRef {
         self.new_type(TypeDesc::Tpoly {
@@ -3465,6 +3458,18 @@ impl TypeContext {
         );
     }
 
+    /// Record a warning a check prints while it runs.
+    pub(crate) fn record_warning(
+        &self,
+        loc: crate::parse_arena::LocIdx,
+        warning: crate::diagnostics::Warning,
+    ) {
+        self.assert_no_store_build("a warning");
+        self.open_slot_events
+            .borrow_mut()
+            .push(LookupEvent::Warning(loc, Box::new(warning)));
+    }
+
     /// Record a `report_deprecated` call of a module lookup.
     pub(crate) fn record_module_deprecation(&self, deprecation: ModuleDeprecation) {
         self.assert_no_store_build("a module deprecation");
@@ -3565,6 +3570,21 @@ impl TypeContext {
     /// The usage tables of OCaml `Env` (env.ml:27-53).
     pub(crate) fn usage(&self) -> std::cell::RefMut<'_, super::usage::UsageTables> {
         self.usage.borrow_mut()
+    }
+
+    /// The warnings recorded since the typer last drained its events.
+    pub(crate) fn take_recorded_warnings(
+        &self,
+    ) -> Vec<(crate::parse_arena::LocIdx, crate::diagnostics::Warning)> {
+        let mut warnings = Vec::new();
+        self.open_slot_events.borrow_mut().retain(|event| match event {
+            LookupEvent::Warning(loc, warning) => {
+                warnings.push((*loc, (**warning).clone()));
+                false
+            }
+            LookupEvent::OpenSlot(_) | LookupEvent::ModuleDeprecated(_) => true,
+        });
+        warnings
     }
 
     pub(crate) fn take_open_slot_events(&self) -> Vec<LookupEvent> {
@@ -4835,13 +4855,7 @@ impl TypeContext {
         // persistent structure's component lazy. Loading whichever CMI the
         // force requested lets the Rust force point consume the same
         // `Subst.signature` stamps instead of special-casing one module family.
-        crate::cmi::persistent_env::substitute_type_paths_in_sig(&sig, &module_path, self);
-        crate::cmi::persistent_env::qualify_unit_sig_decl_paths_in_place(
-            &mut sig,
-            &module_path,
-            self,
-        );
-        crate::cmi::persistent_env::substitute_submodule_paths(&sig, &module_path, self);
+        crate::cmi::persistent_env::qualify_loaded_signature(&mut sig, &module_path, self);
         Some(Arc::new(sig))
     }
 
@@ -4907,7 +4921,9 @@ impl TypeContext {
     }
 
     /// Retain parser allocation identity alongside interned coordinates.
-    /// The arena's lazily assigned scope survives moves and later contexts.
+    /// The arena's lazily assigned scope survives moves and later contexts; a
+    /// later context of the same unit resumes the numbering of the earlier one
+    /// (`resume_location_scopes`).
     pub fn intern_ast_loc(
         &self,
         arena: &crate::parse_arena::ParseArena,
@@ -4968,6 +4984,21 @@ impl TypeContext {
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         ("source unit", unit).hash(&mut hash);
         self.location_namespace.set(Some(hash.finish()));
+    }
+
+    /// Number the scopes of this context from `next` on, where the discarded
+    /// attempt at the same unit stopped ([`Self::next_location_scope`]). The
+    /// syntax both attempts check keeps the scope it was given in the first
+    /// ([`Self::intern_ast_loc`]); numbered from the start, a decoded interface
+    /// would be given that scope again. O(1), once per retry.
+    pub(crate) fn resume_location_scopes(&self, next: u32) {
+        assert_eq!(self.next_identity_scope.get(), 1);
+        self.next_identity_scope.set(next);
+    }
+
+    /// The number of the next scope of this context.
+    pub(crate) fn next_location_scope(&self) -> u32 {
+        self.next_identity_scope.get()
     }
 
     /// A scope for one parser arena or decoded interface. Named compilations
@@ -5315,14 +5346,14 @@ impl TypeContext {
 
     pub(crate) fn local_stored_components(
         &self,
-        id: u64,
+        id: super::env_lazy::ModuleBindingId,
     ) -> Option<Rc<super::env_lazy::QualifiedModuleComponents>> {
         self.local_stored_components.borrow().get(&id).cloned()
     }
 
     pub(crate) fn set_local_stored_components(
         &self,
-        id: u64,
+        id: super::env_lazy::ModuleBindingId,
         components: Rc<super::env_lazy::QualifiedModuleComponents>,
     ) {
         self.local_stored_components
@@ -5339,26 +5370,8 @@ impl TypeContext {
         &self,
         build: impl FnOnce() -> R,
     ) -> (R, Option<Rc<StorePiece>>) {
-        self.build_in_store_with_guards(false, build)
-    }
-
-    /// `build_in_store` for a caller that checks `store_guards_hold` before
-    /// reusing the result. Other callers treat a guarded build as private.
-    pub(crate) fn build_in_store_guarded<R>(
-        &self,
-        build: impl FnOnce() -> R,
-    ) -> (R, Option<Rc<StorePiece>>) {
-        self.build_in_store_with_guards(true, build)
-    }
-
-    fn build_in_store_with_guards<R>(
-        &self,
-        guarded: bool,
-        build: impl FnOnce() -> R,
-    ) -> (R, Option<Rc<StorePiece>>) {
         let depth = self.store_build_depth.get();
         let outer_effects = std::mem::take(&mut *self.store_build_effects.borrow_mut());
-        let outer_guards = std::mem::take(&mut *self.store_build_guards.borrow_mut());
         let outer_poisoned = self.store_build_poisoned.replace(false);
         if depth == 0 {
             self.store_build_type_start.set(self.store.type_count());
@@ -5381,19 +5394,12 @@ impl TypeContext {
             );
         }
         let effects = std::mem::replace(&mut *self.store_build_effects.borrow_mut(), outer_effects);
-        let guards = std::mem::replace(&mut *self.store_build_guards.borrow_mut(), outer_guards);
-        let mut poisoned = self.store_build_poisoned.replace(outer_poisoned);
-        if !guards.is_empty() && !guarded {
-            if !poisoned && store_debug_enabled() {
-                eprintln!("[store-poison] unguarded-alias-source-read");
-            }
-            poisoned = true;
-        }
+        let poisoned = self.store_build_poisoned.replace(outer_poisoned);
         if self.compiler_counters_enabled {
             crate::perf_counters::store_views::record_piece(
                 self,
                 poisoned,
-                effects.is_empty() && guards.is_empty(),
+                effects.is_empty(),
             );
         }
         if poisoned {
@@ -5404,24 +5410,15 @@ impl TypeContext {
             }
             return (result, None);
         }
-        if depth > 0 {
-            // The enclosing build holds this result, so it depends on the
-            // same answers.
-            self.store_build_guards
-                .borrow_mut()
-                .extend(guards.iter().cloned());
-        }
-        if effects.is_empty() && guards.is_empty() {
-            // Most builds have no effect on the compilation and read no
-            // guarded answer: touching, replaying or checking such a piece
-            // does nothing, so they all share one piece and the enclosing
-            // build need not record it.
+        if effects.is_empty() {
+            // Most builds have no effect on the compilation: touching or
+            // replaying such a piece does nothing, so they all share one
+            // piece and the enclosing build need not record it.
             return (result, Some(EMPTY_STORE_PIECE.with(Rc::clone)));
         }
         let piece = Rc::new(StorePiece {
             id: NEXT_STORE_PIECE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             effects,
-            guards,
         });
         self.touched_store_pieces.borrow_mut().insert(piece.id);
         if depth > 0 {
@@ -5435,16 +5432,13 @@ impl TypeContext {
     /// Note that this compilation is using shared store data built by `piece`:
     /// the first time, apply the effects that building it had.
     pub(crate) fn touch_store_piece(&self, piece: &Rc<StorePiece>) {
-        if piece.effects.is_empty() && piece.guards.is_empty() {
+        if piece.effects.is_empty() {
             return;
         }
         if self.in_store_build() {
             self.store_build_effects
                 .borrow_mut()
                 .push(StoreEffect::Piece(piece.clone()));
-            self.store_build_guards
-                .borrow_mut()
-                .extend(piece.guards.iter().cloned());
         }
         if self.touched_store_pieces.borrow().contains(&piece.id) {
             return;
@@ -6163,25 +6157,28 @@ mod tests {
     }
 
     #[test]
-    fn module_signature_cache_separates_scope_keys() {
+    fn module_signature_cache_separates_the_modules_of_one_identifier() {
         let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
-        let env = Env::empty();
-        let mut other = env.clone();
-        other.add_gadt_instance_level(&ctx, 1);
-        let path = Path::pident(Ident::create_persistent("M"));
+        let id = Ident::create_local("M");
+        let path = Path::pident(id);
         let signature = Arc::new(Vec::new());
-        ctx.register_resolved_module_sig("M", Some(env.scope_id()), path, signature.clone());
+        let decl = || crate::types::decl::ModuleDeclaration {
+            md_type: crate::types::decl::ModuleType::MtySignature(signature.clone()),
+            md_attributes: vec![],
+            md_loc: super::super::DeclLoc::none(),
+            md_path: None,
+        };
+        let mut env = Env::empty();
+        env.add_module(id, decl());
+        let mut other = env.clone();
+        other.add_module(id, decl());
+        ctx.register_resolved_module_sig("M", env.module_binding(&id), path, signature.clone());
         assert!(ctx.find_resolved_module_sig("M", None).is_none());
-        assert!(
-            ctx.find_resolved_module_sig("M", Some(other.scope_id()))
-                .is_none()
-        );
+        assert!(ctx.find_resolved_module_sig("M", other.module_binding(&id)).is_none());
         let (_, found) = ctx
-            .find_resolved_module_sig("M", Some(env.clone().scope_id()))
+            .find_resolved_module_sig("M", env.clone().module_binding(&id))
             .unwrap();
         assert!(Arc::ptr_eq(&found, &signature));
-        ctx.register_resolved_module_sig("M", None, path, signature);
-        assert!(ctx.find_resolved_module_sig("M", None).is_some());
     }
 
     #[test]
@@ -6488,7 +6485,9 @@ mod tests {
         let b = TypeContext::new(Arc::new(IdGenerator::with_start_stamp(10)));
         assert!(matches!(*b.borrow_desc(var), TypeDesc::Tvar(None)));
         assert_eq!(b.get_level(var), GENERIC_LEVEL);
+        let world = a.world().clone();
         std::thread::spawn(move || {
+            world.enter();
             let c = TypeContext::new(Arc::new(IdGenerator::with_start_stamp(10)));
             assert!(matches!(*c.borrow_desc(var), TypeDesc::Tvar(None)));
             assert!(matches!(*c.borrow_desc(nil), TypeDesc::Tnil));

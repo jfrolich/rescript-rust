@@ -5,8 +5,8 @@
 //! A use is resolved once, when the walk reaches it (CHECKER_REWRITE 2.4,
 //! idea 5), in three calls the walk makes in this order:
 //!
-//! 1. find: [`Scopes::find`], [`Scopes::candidates`], [`Scopes::lookup_path`]
-//!    or [`Scopes::candidates_in`]. Nothing is written: a lookup that is
+//! 1. find: [`Scopes::find`], [`Scopes::lookup_path`]
+//!    or [`Scopes::next_candidate`]. Nothing is written: a lookup that is
 //!    tried and abandoned (disambiguation, a speculative typing) leaves no
 //!    mark and no warning.
 //! 2. use: [`Scopes::use_found`] for the item that was chosen, and
@@ -21,11 +21,14 @@
 
 use super::name_table::Name;
 use super::scope::{
-    ARMED_OPEN, Binder, BinderKind, DEPRECATED, Found, IMPORTED, Key, MEMBER_DEPRECATED, NONE,
-    Namespace, OPEN_OVERRIDE, OPEN_USED, PATTERN, POSITIVE, PRIVATIZE, Resolved, ResolvedKind,
-    Scopes, ShadowNote, TableId, UNIT_MASK, USED, UnitSource, Warning, WarningKind,
+    ARMED_MATCH, ARMED_OPEN, Binder, BinderKind, DEPRECATED, Found, GroupUse, IMPORTED, Key,
+    MEMBER_DEPRECATED, NONE, Namespace, OPEN_OVERRIDE, OPEN_USED, PATTERN, POSITIVE, PRIVATIZE,
+    Resolved, ResolvedKind, Scopes, ShadowNote, TableId, UNIT_MASK, USED, UnitSource, Warning,
+    WarningKind,
 };
-use super::segment::{FUNCTOR_SCOPE, ModuleTypeRow, PathRow, Segment, SignatureKind};
+use super::segment::{
+    ExportKind, FUNCTOR_SCOPE, ModuleTypeRow, PathRow, SignatureKind, UNIT_SCOPE,
+};
 
 /// What a module is, for a path that goes through it: 8 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +53,14 @@ pub struct PathError {
     pub component: u16,
 }
 
+impl PathError {
+    /// O(1): both in one word, the kind in the low 8 bits: what
+    /// `ErrorKind::UnboundModule` carries.
+    pub fn word(self) -> u32 {
+        u32::from(self.component) << 8 | self.kind as u32
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum PathErrorKind {
@@ -61,19 +72,56 @@ pub enum PathErrorKind {
     UnboundModule,
     /// A component before the last is a functor.
     Functor,
-    /// A component is a module whose members R4 cannot list: a functor
-    /// application in a published path, a module type that is not a
-    /// signature or a name of one. The unit is declined by the slice that
-    /// owns module types (R6d).
+    /// A module component is an alias of a module that is not there: its
+    /// unit has no interface, or no longer has the member
+    /// (`Cannot_scrape_alias`, compiler/ml/typetexp.ml:82-83: `scrape_alias`
+    /// leaves the alias, compiler/ml/env.ml:1492-1497).
+    MissingAlias,
+    /// A module component is a module of a recursive group whose module
+    /// types are being approximated ([`RECURSIVE_MODULE`]; `Env.Recmodule`,
+    /// compiler/ml/env.ml:1120-1123;
+    /// `Illegal_reference_to_recursive_module`).
+    RecursiveModule,
+    /// A component is a module whose members are those of a module type: a
+    /// module of a named module type or a functor's parameter for
+    /// [`Scopes::type_path`], a module type without a signature for every
+    /// lookup. The unit is declined by the slice that owns module types
+    /// (R6d).
+    Abstract,
+    /// A published path applies a functor. (R6d)
+    Application,
+    /// An alias of a dependency with more than 16 components
+    /// waiting, or a published row that names no module. The unit is
+    /// declined.
     Unsupported,
+}
+
+/// The payload of a [`BinderKind::Module`] binder whose module type is not
+/// known yet: a module of a recursive group while the module types of the
+/// group are approximated (`#recmod#`, compiler/ml/typemod.ml). A path
+/// through it is [`PathErrorKind::RecursiveModule`]. [`NONE`] is a functor.
+pub const RECURSIVE_MODULE: u32 = NONE - 1;
+
+/// What a published path of a type names: 12 bytes. (R5a-2b)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypeTarget {
+    /// A predefined type, by name.
+    Predefined(Name),
+    /// `type_declarations` row `declaration` of the worker's unit `unit`.
+    Declared { unit: u32, declaration: u32 },
 }
 
 /// The answer for a module R4 cannot list, about component 0: the caller
 /// that knows the component rewrites it.
-const UNSUPPORTED: PathError = PathError {
-    kind: PathErrorKind::Unsupported,
-    component: 0,
-};
+const UNSUPPORTED: PathError = module_error(PathErrorKind::Unsupported);
+
+/// The same for any kind. O(1).
+const fn module_error(kind: PathErrorKind) -> PathError {
+    PathError { kind, component: 0 }
+}
+
+/// The answer for a published path whose target is not there.
+const MISSING: PathError = module_error(PathErrorKind::MissingAlias);
 
 /// How many components of dependencies' paths [`Scopes::module_shape`]
 /// keeps waiting at once: one a `Dot` of an alias or module type name it
@@ -116,14 +164,87 @@ enum At {
     },
 }
 
-/// O(1), no allocation: the text of string `index` of a segment's string
-/// pool. Names are written from Rust strings, so the bytes are UTF-8.
-fn segment_text(segment: &Segment, index: u32) -> &str {
-    let range = segment.signature.strings[index as usize];
-    std::str::from_utf8(
-        &segment.signature.bytes[range.start as usize..(range.start + range.len) as usize],
-    )
-    .expect("a segment string is UTF-8")
+/// Finds a cycle in the aliases [`Scopes::follow`] follows (Brent's
+/// algorithm): where the walk is, with the components it still has to read,
+/// is compared with one earlier place, the mark, which moves up after 1, 2,
+/// 4, ... aliases. What follows depends on nothing else, so the walk ends if
+/// and only if no place comes back, and a chain of any length is followed to
+/// its end. A cycle of `c` aliases entered after `t` is found within
+/// `2 * max(t + 1, c) + c` of them.
+///
+/// Only a damaged interface has one: a module is declared after the module it
+/// names.
+struct AliasCycle {
+    mark: Option<At>,
+    /// The components waiting at the mark.
+    pending: [Pending; PENDING],
+    depth: usize,
+    /// Aliases since the mark, and how many move it.
+    since: u32,
+    until: u32,
+}
+
+impl AliasCycle {
+    fn new() -> Self {
+        Self {
+            mark: None,
+            pending: [Pending { unit: 0, name: 0 }; PENDING],
+            depth: 0,
+            since: 0,
+            until: 1,
+        }
+    }
+
+    /// Whether the walk was at `at` with `pending` before. One comparison of
+    /// 12 bytes; the components are read only when the place is the mark's,
+    /// and copied when the mark moves.
+    fn closes_at(&mut self, at: At, pending: &[Pending]) -> bool {
+        if self.mark == Some(at) && self.pending[..self.depth] == *pending {
+            return true;
+        }
+        self.since += 1;
+        if self.since == self.until {
+            self.mark = Some(at);
+            self.pending[..pending.len()].copy_from_slice(pending);
+            self.depth = pending.len();
+            self.since = 0;
+            self.until = self.until.saturating_mul(2);
+        }
+        false
+    }
+}
+
+/// One module of a path, below its unit: 12 bytes. (R5a-2b)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModuleStep {
+    /// The unit that declares it, or [`NONE`] for a module of this unit.
+    pub unit: u32,
+    /// Its `signature.modules` row, or its [`Binder`].
+    pub item: u32,
+    /// It is an alias of another module.
+    pub alias: bool,
+}
+
+/// Scratch of [`Scopes::published_type`].
+#[derive(Default)]
+pub struct PathWalk {
+    /// The components after the first, as strings of the segment, last first.
+    names: Vec<u32>,
+    /// The modules the path went through, but for a whole unit.
+    pub steps: Vec<ModuleStep>,
+}
+
+/// What a published path names: 20 bytes. (R5a-2b)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PublishedType {
+    pub target: TypeTarget,
+    /// The signature that declares the type, when the path has a module.
+    pub signature: u32,
+    /// The path names or goes through an item of the signature `route`, and
+    /// `PathWalk::steps` are the modules from there on: read through an
+    /// alias of that module, it has the alias's path before it
+    /// (`prefix_idents`, compiler/ml/env.ml:1506-1555).
+    pub from_route: bool,
 }
 
 /// O(1): the error `kind` about component `component` (a path longer
@@ -161,7 +282,11 @@ impl Scopes {
     ///   resolves the module type the same way and gives `Abstract` of its
     ///   signature; `Functor` gives `Functor`.
     ///
-    /// Anything else is `PathErrorKind::Unsupported` with component 0.
+    /// An alias whose target is not there is [`PathErrorKind::MissingAlias`],
+    /// and so is one that comes back to itself ([`AliasCycle`]);
+    /// a module of a recursive group that has no module type yet
+    /// [`PathErrorKind::RecursiveModule`]; the other errors are
+    /// [`PathErrorKind`]'s. All have component 0.
     /// `Env.find_module_descr` and `normalize_path`,
     /// compiler/ml/env.ml:732-760, 854-880.
     pub fn module_shape(
@@ -169,12 +294,22 @@ impl Scopes {
         module: Resolved,
         source: &mut dyn UnitSource,
     ) -> Result<ModuleShape, PathError> {
+        self.follow(At::Resolved(module), source)
+    }
+
+    /// [`Scopes::module_shape`] from any place a path can be at, with its
+    /// cost.
+    fn follow(
+        &mut self,
+        mut at: At,
+        source: &mut dyn UnitSource,
+    ) -> Result<ModuleShape, PathError> {
         // The components of the dependencies' paths still to be read, the
         // innermost path's root-most component on top: an alias `A.B.C`
         // pushes `C` then `B` and continues with `A`.
         let mut pending = [Pending { unit: 0, name: 0 }; PENDING];
         let mut depth = 0;
-        let mut at = At::Resolved(module);
+        let mut cycle = AliasCycle::new();
         loop {
             let shape = match at {
                 At::Resolved(resolved) => match resolved.kind() {
@@ -184,6 +319,9 @@ impl Scopes {
                             // A functor's binder has no table (`Functor_comps`,
                             // compiler/ml/env.ml:966).
                             BinderKind::Module if payload == NONE => ModuleShape::Functor,
+                            BinderKind::Module if payload == RECURSIVE_MODULE => {
+                                return Err(module_error(PathErrorKind::RecursiveModule));
+                            }
                             BinderKind::Module => ModuleShape::Structure(TableId(payload)),
                             BinderKind::FunctorParameter => ModuleShape::Abstract(TableId(payload)),
                             // `module N = M`: the alias is followed when its
@@ -223,7 +361,7 @@ impl Scopes {
                     let declared = pools.modules[row as usize].module_type;
                     if declared == NONE {
                         // An abstract module type has no members.
-                        return Err(UNSUPPORTED);
+                        return Err(module_error(PathErrorKind::Abstract));
                     }
                     match pools.module_types[declared as usize] {
                         ModuleTypeRow::Signature(signature) => {
@@ -265,6 +403,9 @@ impl Scopes {
                     path,
                     module_type,
                 } => {
+                    if cycle.closes_at(at, &pending[..depth]) {
+                        return Err(MISSING);
+                    }
                     at =
                         self.path_root(unit, path, module_type, &mut pending, &mut depth, source)?;
                     continue;
@@ -286,9 +427,12 @@ impl Scopes {
     /// `IdentRow::scope` is an item index names that item of the same
     /// unit: its declaration, no name lookup. A persistent identifier
     /// (scope `NONE`, stamp 0) names a unit: one intern of its name and one
-    /// [`Scopes::unit_by_name`]. `module_type` says that the path's last
-    /// component names a module type. A functor application, a functor's
-    /// parameter, the unit itself, an unknown unit, a kind that does not
+    /// [`Scopes::unit_by_name`]; the unit's own name (`UNIT_SCOPE`) is the
+    /// unit. `module_type` says that the path's last
+    /// component names a module type. A functor application is
+    /// [`PathErrorKind::Application`], a functor's parameter
+    /// [`PathErrorKind::Abstract`], an unknown unit
+    /// [`PathErrorKind::MissingAlias`]; a kind that does not
     /// match and more than [`PENDING`] components waiting are
     /// [`PathErrorKind::Unsupported`].
     fn path_root(
@@ -317,7 +461,7 @@ impl Scopes {
                     row = parent;
                     module_type = false;
                 }
-                PathRow::Apply { .. } => return Err(UNSUPPORTED),
+                PathRow::Apply { .. } => return Err(module_error(PathErrorKind::Application)),
             }
         };
         if ident.scope < FUNCTOR_SCOPE {
@@ -336,14 +480,20 @@ impl Scopes {
                 module_type,
             });
         }
+        if ident.scope == UNIT_SCOPE && !module_type {
+            return Ok(At::Resolved(Resolved::unit(unit)));
+        }
+        if ident.scope < UNIT_SCOPE {
+            return Err(module_error(PathErrorKind::Abstract));
+        }
         if ident.scope != NONE || ident.stamp != 0 || module_type {
             return Err(UNSUPPORTED);
         }
         let Scopes { names, units, .. } = self;
-        let name = names.intern(segment_text(&units[unit as usize].segment, ident.name));
+        let name = names.intern(units[unit as usize].segment.text(ident.name));
         match self.unit_by_name(name, source) {
             Some(unit) => Ok(At::Resolved(Resolved::unit(unit))),
-            None => Err(UNSUPPORTED),
+            None => Err(MISSING),
         }
     }
 
@@ -351,23 +501,26 @@ impl Scopes {
     /// allocation: the member `component` names in the module whose shape
     /// is `shape`. A name the worker never interned is in no table it
     /// imported. A functor, or a name the table does not have, is
-    /// [`PathErrorKind::Unsupported`]: a published path names a member.
+    /// [`PathErrorKind::MissingAlias`]: a published path names a member of
+    /// the interface its unit was compiled against, and that interface has
+    /// changed since (`scrape_alias`'s `Not_found`,
+    /// compiler/ml/env.ml:1492-1497).
     fn read_component(&self, shape: ModuleShape, component: Pending) -> Result<At, PathError> {
         let table = match shape {
             ModuleShape::Structure(table) | ModuleShape::Abstract(table) => table,
-            ModuleShape::Functor => return Err(UNSUPPORTED),
+            ModuleShape::Functor => return Err(MISSING),
         };
         let module_type = component.unit & PENDING_MODULE_TYPE != 0;
         let unit = component.unit & !PENDING_MODULE_TYPE;
-        let text = segment_text(&self.units[unit as usize].segment, component.name);
-        let name = self.names.find(text).ok_or(UNSUPPORTED)?;
+        let text = self.units[unit as usize].segment.text(component.name);
+        let name = self.names.find(text).ok_or(MISSING)?;
         let ns = if module_type {
             Namespace::ModuleType
         } else {
             Namespace::Module
         };
-        let row = self.search(table, Key::new(name, ns)).ok_or(UNSUPPORTED)?;
-        let item = self.row_item(table, row);
+        let row = self.search(table, Key::new(name, ns)).ok_or(MISSING)?;
+        let item = self.resolved(table, row);
         if !module_type {
             return Ok(At::Resolved(item));
         }
@@ -408,6 +561,41 @@ impl Scopes {
         modules: &mut Vec<Found>,
         source: &mut dyn UnitSource,
     ) -> Result<Found, PathError> {
+        let (found, _) = self.walk_path(ns, path, modules, source)?;
+        Ok(found)
+    }
+
+    /// [`Scopes::lookup_path`] of a type or a value, for a caller that needs
+    /// the type's identity, or those in the type of the value: a path that goes through a module of a named module
+    /// type or a functor's parameter ([`ModuleShape::Abstract`]) is
+    /// [`PathErrorKind::Abstract`] at the first such component when the type
+    /// exists, because the row found is the module type's item, which every
+    /// module of that type shares (`module M: S` and `module N: S` have two
+    /// types `t`). The other errors come first, as in OCaml. The cost is
+    /// `lookup_path`'s. (R5a-2b)
+    pub fn type_path(
+        &mut self,
+        ns: Namespace,
+        path: &[Name],
+        modules: &mut Vec<Found>,
+        source: &mut dyn UnitSource,
+    ) -> Result<Found, PathError> {
+        match self.walk_path(ns, path, modules, source)? {
+            (found, NONE) => Ok(found),
+            (_, component) => Err(path_error(PathErrorKind::Abstract, component as usize)),
+        }
+    }
+
+    /// The walk of [`Scopes::lookup_path`], with its cost: the item, and the
+    /// first component whose module is a [`ModuleShape::Abstract`], or
+    /// [`NONE`].
+    fn walk_path(
+        &mut self,
+        ns: Namespace,
+        path: &[Name],
+        modules: &mut Vec<Found>,
+        source: &mut dyn UnitSource,
+    ) -> Result<(Found, u32), PathError> {
         modules.clear();
         let (&first, rest) = path.split_first().expect("a path has a component");
         #[cfg(test)]
@@ -431,13 +619,20 @@ impl Scopes {
             None => return Err(path_error(PathErrorKind::Unbound, 0)),
         };
         let layer = current.layer;
+        let mut first_abstract = NONE;
         for (index, &name) in rest.iter().enumerate() {
             #[cfg(test)]
             super::steps::tick();
             modules.push(current);
             // `index` is the component of the module the name is read from.
             let table = match self.module_shape(current.item, source) {
-                Ok(ModuleShape::Structure(table) | ModuleShape::Abstract(table)) => table,
+                Ok(ModuleShape::Structure(table)) => table,
+                Ok(ModuleShape::Abstract(table)) => {
+                    if first_abstract == NONE {
+                        first_abstract = index as u32;
+                    }
+                    table
+                }
                 Ok(ModuleShape::Functor) => {
                     return Err(path_error(PathErrorKind::Functor, index));
                 }
@@ -450,7 +645,7 @@ impl Scopes {
             };
             current = match self.search(table, Key::new(name, key_ns)) {
                 Some(row) => Found {
-                    item: self.row_item(table, row),
+                    item: self.resolved(table, row),
                     layer: NONE,
                 },
                 None if key_ns == Namespace::Module => {
@@ -459,53 +654,206 @@ impl Scopes {
                 None => return Err(path_error(PathErrorKind::Unbound, index + 1)),
             };
         }
-        Ok(Found {
+        let found = Found {
             item: current.item,
             layer,
-        })
+        };
+        Ok((found, first_abstract))
     }
 
-    /// Every member of `key` in a module's table, in candidate order,
-    /// appended to `out` with `layer` `NONE` (the qualified case of
-    /// `lookup_all_simple`, compiler/ml/env.ml:1039-1045): one
-    /// [`Scopes::search`] and 1 step a candidate.
-    pub fn candidates_in(&self, table: TableId, key: Key, out: &mut Vec<Found>) {
-        let Some(first) = self.search(table, key) else {
-            return;
-        };
-        let end = self.table_end(table);
-        for row in first..end {
-            if self.member(table, row).key != key.0 {
-                break;
+    /// What `paths` row `path` of `unit`'s segment names as a type: the
+    /// type a constructor node of a published template is of, the modules
+    /// the path goes through left in `walk.steps`. An identifier bound by a
+    /// type item of the unit is that item's declaration, one without a
+    /// binder a predefined type; a longer path starts at an item of the
+    /// unit, the unit itself or another unit, and each component is read in
+    /// the table of the module before it, aliases followed. The units read
+    /// on the way are logged. `route` is the signature of the declaration
+    /// whose manifest has the path, or [`NONE`] when nobody asks
+    /// ([`PublishedType::from_route`]). [`PathErrorKind::Abstract`] and
+    /// [`PathErrorKind::Application`] as in [`Scopes::type_path`]; a member
+    /// that is not there is [`PathErrorKind::MissingAlias`].
+    ///
+    /// Cost: 1 step, and a component 1 step, one [`Scopes::module_shape`],
+    /// one search and one probe of the name table: no index joins a
+    /// segment's strings and a worker's names (CHECKER_REWRITE 10.2,
+    /// decision 9). Never called by an expansion. (R5a-2b)
+    pub fn published_type(
+        &mut self,
+        unit: u32,
+        path: u32,
+        route: u32,
+        walk: &mut PathWalk,
+        source: &mut dyn UnitSource,
+    ) -> Result<PublishedType, PathError> {
+        #[cfg(test)]
+        super::steps::tick();
+        walk.names.clear();
+        walk.steps.clear();
+        let segment = &*self.units[unit as usize].segment;
+        let pools = &segment.signature;
+        let mut row = path;
+        let ident = loop {
+            match pools.paths[row as usize] {
+                PathRow::Ident(ident) => break pools.identifiers[ident as usize],
+                PathRow::Dot { parent, name, .. } => {
+                    walk.names.push(name);
+                    row = parent;
+                }
+                PathRow::Apply { .. } => return Err(module_error(PathErrorKind::Application)),
             }
+        };
+        let item = pools.ordered_items.get(ident.scope as usize).copied();
+        let from_route = route != NONE && item.is_some() && {
+            let range = pools.signatures[route as usize];
+            (range.start..range.start + range.len).contains(&ident.scope)
+        };
+        let mut found = PublishedType {
+            target: TypeTarget::Predefined(Name(NONE)),
+            signature: NONE,
+            from_route,
+        };
+        if walk.names.is_empty() {
+            found.target = match item {
+                Some(item) if item.kind == SignatureKind::Type => TypeTarget::Declared {
+                    unit,
+                    declaration: item.declaration,
+                },
+                None if ident.scope == NONE => {
+                    let name = self.names.find(segment.text(ident.name));
+                    TypeTarget::Predefined(name.ok_or(MISSING)?)
+                }
+                _ => return Err(UNSUPPORTED),
+            };
+            return Ok(found);
+        }
+        let mut at = match item {
+            Some(item) if item.kind == SignatureKind::Module => {
+                walk.steps.push(self.declared_step(unit, item.declaration));
+                At::Declaration {
+                    unit,
+                    row: item.declaration,
+                    module_type: false,
+                }
+            }
+            Some(_) => return Err(UNSUPPORTED),
+            // The unit itself, another unit, or a functor's parameter.
+            None => self.path_root(
+                unit,
+                row,
+                false,
+                &mut [Pending { unit: 0, name: 0 }; PENDING],
+                &mut 0,
+                source,
+            )?,
+        };
+        let mut aliased = walk.steps.iter().any(|step| step.alias);
+        while let Some(name) = walk.names.pop() {
             #[cfg(test)]
             super::steps::tick();
-            out.push(Found {
-                item: self.row_item(table, row),
-                layer: NONE,
-            });
+            let table = match self.follow(at, source)? {
+                ModuleShape::Structure(table) => table,
+                ModuleShape::Abstract(_) => return Err(module_error(PathErrorKind::Abstract)),
+                ModuleShape::Functor => return Err(MISSING),
+            };
+            // The unit's own name is before the paths of its items: the walk
+            // is then at the signature `route` when it reads from its table
+            // and no alias has led elsewhere.
+            if self.signature_of(table) == route
+                && route != NONE
+                && self.imported_tables[(table.0 & !IMPORTED) as usize].unit == unit
+                && !aliased
+            {
+                found.from_route = true;
+                walk.steps.clear();
+            }
+            let last = walk.names.is_empty();
+            let ns = if last {
+                Namespace::Type
+            } else {
+                Namespace::Module
+            };
+            let text = self.units[unit as usize].segment.text(name);
+            let name = self.names.find(text).ok_or(MISSING)?;
+            let row = self.search(table, Key::new(name, ns)).ok_or(MISSING)?;
+            let item = self.resolved(table, row);
+            let ResolvedKind::Import(row) = item.kind() else {
+                return Err(UNSUPPORTED);
+            };
+            if last {
+                found.target = self.imported_type(row);
+                found.signature = self.signature_of(table);
+            } else {
+                let step = self.module_step(item);
+                aliased |= step.is_some_and(|step| step.alias);
+                walk.steps.extend(step);
+                at = At::Resolved(item);
+            }
         }
+        Ok(found)
     }
 
-    /// O(1), no step: what row `row` of `table` names, the binder of a
-    /// local member or the imported row itself.
-    fn row_item(&self, table: TableId, row: u32) -> Resolved {
+    /// O(1): the signature an imported table lists, [`NONE`] for a table of
+    /// this unit. (R5a-2b)
+    pub fn signature_of(&self, table: TableId) -> u32 {
         if table.0 & IMPORTED != 0 {
-            Resolved::import(row)
+            self.imported_signatures[(table.0 & !IMPORTED) as usize]
         } else {
-            Resolved::binder(Binder(self.member(table, row).target))
+            NONE
         }
     }
 
-    /// O(1), no step: the row after the last of `table`, in the pool its
-    /// rows live in.
-    fn table_end(&self, table: TableId) -> u32 {
-        let row = if table.0 & IMPORTED != 0 {
-            self.imported_tables[(table.0 & !IMPORTED) as usize]
-        } else {
-            self.tables[table.0 as usize]
-        };
-        row.first + row.len
+    /// O(1): what the spelling of a path keeps of one module on it, `None`
+    /// for a whole unit. (R5a-2b)
+    pub fn module_step(&self, module: Resolved) -> Option<ModuleStep> {
+        match module.kind() {
+            ResolvedKind::Unit(_) => None,
+            ResolvedKind::Import(row) => {
+                let (_, item) = self.item(row);
+                let unit = self.imported_members[row as usize].origin & UNIT_MASK;
+                Some(self.declared_step(unit, item.payload))
+            }
+            ResolvedKind::Binder(binder) => Some(ModuleStep {
+                unit: NONE,
+                item: binder.0,
+                alias: self.binders.kind[binder.0 as usize] == BinderKind::ModuleAlias,
+            }),
+        }
+    }
+
+    /// O(1): [`Scopes::module_step`] of `modules` row `row` of `unit`.
+    fn declared_step(&self, unit: u32, row: u32) -> ModuleStep {
+        let pools = &self.units[unit as usize].segment.signature;
+        let module_type = pools.modules[row as usize].module_type;
+        ModuleStep {
+            unit,
+            item: row,
+            alias: module_type != NONE
+                && matches!(
+                    pools.module_types[module_type as usize],
+                    ModuleTypeRow::Alias { .. }
+                ),
+        }
+    }
+
+    /// O(1), three loads: the declaration an imported member of the type
+    /// namespace names. (R5a-2b)
+    pub fn imported_type(&self, row: u32) -> TypeTarget {
+        let (_, item) = self.item(row);
+        debug_assert_eq!(item.kind, ExportKind::Type);
+        TypeTarget::Declared {
+            unit: self.imported_members[row as usize].origin & UNIT_MASK,
+            declaration: item.payload,
+        }
+    }
+
+    /// O(1), three loads: the unit of an imported member of the value namespace
+    /// and its row there, `SignaturePools::values`. (R5b-1)
+    pub fn imported_value(&self, row: u32) -> (u32, u32) {
+        let (_, item) = self.item(row);
+        debug_assert_eq!(item.kind, ExportKind::Value);
+        let unit = self.imported_members[row as usize].origin & UNIT_MASK;
+        (unit, item.payload)
     }
 
     // ----- R4f: usage and the warnings of a lookup -----
@@ -527,6 +875,11 @@ impl Scopes {
         self.armed.push(open | ARMED_OPEN);
     }
 
+    /// O(1): the same for a match, row `row` of `WalkState::delayed`. (R5b)
+    pub fn arm_match(&mut self, row: u32) {
+        self.armed.push(row | ARMED_MATCH);
+    }
+
     /// O(1): the length of `armed`, for [`Scopes::disarm`].
     pub fn armed_mark(&self) -> u32 {
         self.armed.len() as u32
@@ -546,6 +899,77 @@ impl Scopes {
         #[cfg(test)]
         super::steps::tick();
         self.binders.used[binder.0 as usize] |= bits;
+    }
+
+    /// The use of a type of this unit (`Env.mark_type_used`,
+    /// compiler/ml/env.ml:1222-1225, with the callbacks
+    /// `transl_type_decl` puts around it for a recursive group,
+    /// compiler/ml/typedecl.ml:1528-1548). Every use of a binder of kind
+    /// [`BinderKind::Type`] goes through here; [`Scopes::mark`] is for the
+    /// others.
+    ///
+    /// While a declaration of a recursive group is translated
+    /// ([`Scopes::declare`]), a use of a type of the SAME group is not a
+    /// use: it is recorded for the declaration (`slot := (name, td) ::
+    /// !slot`) and counts when that declaration is used. Any other use sets
+    /// `USED` and then marks what was recorded for the type, and what was
+    /// recorded for those (`List.iter mark_type_used (get_ref slot);
+    /// old_callback ()`). So a group that only names itself is unused, and
+    /// a declaration used from outside makes used what it names.
+    ///
+    /// Cost: 1 step, and for the first use of a type of a recursive group 1
+    /// step a use recorded for the types it reaches; each record is walked
+    /// once in a unit. (R5a-3)
+    pub fn mark_type(&mut self, binder: Binder) {
+        #[cfg(test)]
+        super::steps::tick();
+        // `NONE` is above every binder.
+        if binder.0 >= self.group {
+            let at = self.declaring as usize;
+            if at >= self.uses_of.len() {
+                self.uses_of.resize(at + 1, NONE);
+            }
+            let next = std::mem::replace(&mut self.uses_of[at], self.group_uses.len() as u32);
+            self.group_uses.push(GroupUse {
+                used: binder.0,
+                next,
+            });
+            return;
+        }
+        let mut binder = binder.0;
+        loop {
+            let used = &mut self.binders.used[binder as usize];
+            if *used & USED == 0 {
+                *used |= USED;
+                let mut row = self.uses_of.get(binder as usize).copied().unwrap_or(NONE);
+                while row != NONE {
+                    #[cfg(test)]
+                    super::steps::tick();
+                    let GroupUse { used, next } = self.group_uses[row as usize];
+                    self.marking.push(used);
+                    row = next;
+                }
+            }
+            match self.marking.pop() {
+                Some(next) => binder = next,
+                None => return,
+            }
+        }
+    }
+
+    /// O(1), no step: `current_slot := Some slot` of the recursive group
+    /// whose first binder is `group`, for the declaration with binder
+    /// `binder` (compiler/ml/typedecl.ml:1551). (R5a-3)
+    pub fn declare(&mut self, group: Binder, binder: Binder) {
+        self.group = group.0;
+        self.declaring = binder.0;
+    }
+
+    /// O(1), no step: `current_slot := None` (compiler/ml/typedecl.ml:
+    /// 1575). (R5a-3)
+    pub fn declared(&mut self) {
+        self.group = NONE;
+        self.declaring = NONE;
     }
 
     /// The walk chose `found` for a use of `key` at `loc`
@@ -724,39 +1148,39 @@ impl Scopes {
     /// unit has an error: the warnings of a failing unit are those raised
     /// before the error (CHECKER_REWRITE 2.1, O15).
     pub fn finish(&mut self) {
-        let Scopes {
-            binders,
-            opens,
-            armed,
-            warnings,
-            ..
-        } = self;
-        for &entry in armed.iter() {
-            #[cfg(test)]
-            super::steps::tick();
-            let warning = if entry & ARMED_OPEN != 0 {
-                let index = entry & !ARMED_OPEN;
-                let open = opens[index as usize];
-                (open.flags & OPEN_USED == 0).then_some(Warning {
-                    kind: WarningKind::UnusedOpen,
-                    loc: open.loc,
-                    a: index,
-                    b: 0,
-                })
-            } else {
-                // A constructor is used by any of its three usages
-                // (`constructor_usages`, compiler/ml/env.ml:38-47); every
-                // other binder has only `USED`.
-                (binders.used[entry as usize] & (USED | POSITIVE | PATTERN | PRIVATIZE) == 0)
-                    .then_some(Warning {
-                        kind: WarningKind::Unused,
-                        loc: binders.loc[entry as usize],
-                        a: entry,
-                        b: 0,
-                    })
-            };
-            warnings.extend(warning);
+        for at in 0..self.armed.len() {
+            self.finish_entry(self.armed[at]);
         }
+    }
+
+    /// [`Scopes::finish`] of one entry that is a binder or an open; the walk
+    /// checks a match ([`ARMED_MATCH`]) itself. 1 step.
+    pub fn finish_entry(&mut self, entry: u32) {
+        #[cfg(test)]
+        super::steps::tick();
+        let warning = if entry & ARMED_OPEN != 0 {
+            let index = entry & !ARMED_OPEN;
+            let open = self.opens[index as usize];
+            (open.flags & OPEN_USED == 0).then_some(Warning {
+                kind: WarningKind::UnusedOpen,
+                loc: open.loc,
+                a: index,
+                b: 0,
+            })
+        } else {
+            debug_assert_eq!(entry & ARMED_MATCH, 0, "the walk checks a match");
+            // A constructor is used by any of its three usages
+            // (`constructor_usages`, compiler/ml/env.ml:38-47); every
+            // other binder has only `USED`.
+            let used = self.binders.used[entry as usize];
+            (used & (USED | POSITIVE | PATTERN | PRIVATIZE) == 0).then_some(Warning {
+                kind: WarningKind::Unused,
+                loc: self.binders.loc[entry as usize],
+                a: entry,
+                b: 0,
+            })
+        };
+        self.warnings.extend(warning);
     }
 
     // ----- R4g: reads of other units -----
@@ -821,6 +1245,7 @@ impl Scopes {
 
 #[cfg(test)]
 mod tests {
+    use super::super::segment::Segment;
     use super::*;
 
     #[test]

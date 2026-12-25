@@ -1,0 +1,1 @@
+- Add generated cases of subtyping to the differential harness of the type checker rewrite: coercions and enlargements run on the current checker and on the new one, compared.

@@ -16,8 +16,10 @@
 //! node stays `NONE`.
 
 use super::graph::{ARROW, CONSTR, GENERIC, LINK, NONE, Node, TUPLE, Ty, VAR};
-use super::segment::{DeclarationKind, EXTENDED, PathRow, Segment, SignatureKind, UNIT_SCOPE};
-use super::template::{Template, slots};
+use super::segment::{
+    DECL_PRIVATE, DeclarationKind, EXTENDED, ExtraDescriptor, PathRow, Segment, SignatureKind, UNIT_SCOPE,
+};
+use super::template::{Template, TemplatePools, slots};
 use super::unify::{Checker, Clash, Frame, FrameKind};
 
 /// [`TypeInfo::flags`]: the type has a manifest that expands publicly.
@@ -68,6 +70,41 @@ pub const LOCAL: u8 = 128;
 /// with [`TypeTable::set_predefined`] (R5a; the tests of R3h):
 /// [`TypeTable::from_segment`] does not set it. Read by R3h.
 pub const PREDEF: u8 = 1;
+/// [`TypeInfo::reserved`]: the declared parameters of the type are
+/// pairwise distinct variables, so an instance of them
+/// (`instance_list decl.type_params`, compiler/ml/ctype.ml:891-894)
+/// binds no argument to another and to no structure. Set by the caller
+/// that owns the table (`decl::Decls::predefine`, `decl::Decls::install`;
+/// R5a), over ALL parameters of the declaration, with no limit of 32.
+/// Not set by [`TypeTable::from_segment`], and absent from the abstract
+/// row of a type the table does not have: a type without the bit takes
+/// the road that instantiates the parameters (`Annot::unify_params` of
+/// `walk/typetexp.rs`). Not what [`TypeTable::constrained`] answers:
+/// `type t<'a, 'b> = int constraint 'a = 'b` has two parameters that
+/// are one variable, so no parameter is constrained and the bit is
+/// clear (CHECKER_REWRITE 10.2, decision 5). Read by the annotation
+/// walk only, on the row it has loaded.
+pub const PLAIN_PARAMS: u8 = 2;
+/// [`TypeInfo::reserved`]: `type_immediate` of the type
+/// (compiler/ml/types.ml). Written by `decl::Decls::predefine` for the
+/// predefined types; R5a-7, whose fixpoint reads it, writes it for a
+/// declaration of the unit.
+pub const IMMEDIATE_TYPE: u8 = 4;
+/// [`TypeInfo::reserved`]: the type is `M.t#row`, the abstract type a fixed
+/// row type `M.t` ends in (`is_constr_row ~allow_ident:false`,
+/// compiler/ml/btype.ml:218-223: a path through a module, so not a type of
+/// the unit being checked). [`TypeTable::row_owners`] has `M.t`. Set with
+/// [`TypeTable::set_row_owner`] by the slice that builds and reads fixed
+/// row types (R6b); no table has it before.
+pub const ROW_TYPE: u8 = 8;
+/// [`TypeInfo::reserved`]: the expansion of the type takes what it needs of
+/// the arguments by the type's [`Projected`] rows and unifies nothing
+/// (`Checker::project`). On an abbreviation without [`PLAIN_PARAMS`], once
+/// every use of it is known to be an instance of its declaration: an
+/// annotation makes its uses so (`Annot::unify_params`), and step 18 has
+/// checked those of its own group. Written by `Decls::install_projection`.
+/// (R5a-8)
+pub const PROJECTS: u8 = 16;
 /// Head flag of a constructor node whose slot 0 holds a private expansion
 /// (`Mcons (Private, ..)`, compiler/ml/btype.ml:612). Bit 4 is
 /// `segment::EXTENDED`.
@@ -88,7 +125,9 @@ pub struct TypeInfo {
     pub newtype: u32,
     pub arity: u16,
     pub flags: u8,
-    /// Bit 0 is [`PREDEF`]; the other bits are zero. The name is the
+    /// Bit 0 is [`PREDEF`], bit 1 [`PLAIN_PARAMS`], bit 2
+    /// [`IMMEDIATE_TYPE`], bit 3 [`ROW_TYPE`], bit 4 [`PROJECTS`]; the others
+    /// are zero. The name is the
     /// one the field had while it held nothing: rows are built by it
     /// outside this module (benches/tc_kernel.rs).
     pub reserved: u8,
@@ -105,6 +144,38 @@ pub struct Manifest {
     pub params: u32,
     /// The body, as a template reference (bit 30: relative to the instance).
     pub body: Ty,
+}
+
+/// One step from the arguments of a use to what the body of its abbreviation
+/// holds of them: an argument, or a child of what an earlier row of the same
+/// type found, expanded. 16 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Projected {
+    /// The row it is a child of, counted from the type's first, or `NONE`
+    /// for an argument.
+    pub parent: u32,
+    /// The position of the argument or the child.
+    pub at: u32,
+    /// The node of the structure the children of this one are taken from
+    /// (`Graph::template_nodes`), or `NONE` when no row asks for one.
+    pub shape: u32,
+    /// The node of the body it stands for, counted from the first of the
+    /// template, or `NONE`.
+    pub node: u32,
+}
+
+/// An expansion under way in `Checker::project`: the next of its rows, and
+/// where what they found starts in [`Checker::projected`]. 16 bytes.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct Projection {
+    /// The use, a constructor node.
+    ty: Ty,
+    /// The first node of the instance of its manifest.
+    base: u32,
+    row: u32,
+    found: u32,
 }
 
 /// `type_newtype_level` of a locally abstract type (compiler/ml/ctype.ml:562-569).
@@ -126,10 +197,12 @@ pub struct TypeTable {
     /// Per row of `rows`: the first of its `arity` bytes of `occurs`, or
     /// `NONE` for a type whose declaration the table does not have.
     pub variances: Vec<u32>,
-    /// One byte per parameter of a declared type: 1 when the parameter
-    /// may occur positively or negatively (`Variance.(mem May_pos v ||
-    /// mem May_neg v)`, compiler/ml/ctype.ml:1596), 0 for a parameter the
-    /// type does not use.
+    /// One byte per parameter of a declared type: its `Variance.t`
+    /// (compiler/ml/types.ml:101-111; `decl_properties` names the bits).
+    /// [`MAY_POS`] and [`MAY_NEG`] are what `Variance.get_upper` reads (125),
+    /// and one of them is set when the type uses the parameter
+    /// (compiler/ml/ctype.ml:1596; CHECKER_REWRITE 8.6, decision 121; whole
+    /// since R5a-7: 10.17).
     pub occurs: Vec<u8>,
     /// Number of rows with a non-zero `scope`: when 0, lowering never tests a
     /// scope ([`Checker::lower`]).
@@ -146,9 +219,55 @@ pub struct TypeTable {
     /// parameters are all variables ([`TypeTable::constrained`]). Filled
     /// by the caller that owns the table (R5a). (R3h)
     pub constrained_bits: Vec<u32>,
+    /// `[M.t#row, M.t]` for each type with [`ROW_TYPE`], by the first.
+    pub row_owners: Vec<[u32; 2]>,
+    /// Whether a recursive group is open: from `Decls::enter` to
+    /// `Decls::install` an abbreviation of the group has a body that is no
+    /// instance, but a node of the unit. Read by the occurrence test
+    /// (`Checker::reaches`). (R5a-3)
+    pub open_group: bool,
+    /// While a group is open: the last expansion and the number of nodes
+    /// after it, when no type below it holds itself. `Checker::subst_plain`
+    /// reads it when it expands that very type next.
+    pub acyclic: [u32; 2],
+    /// The rows of the types with [`PROJECTS`], and by type index the first
+    /// of a type's and how many; a type beyond the end has none. (R5a-8)
+    pub projected: Vec<Projected>,
+    pub projected_of: Vec<[u32; 2]>,
 }
 
 impl TypeTable {
+    /// O(1) amortized: `row` is the abstract type the fixed row type `owner`
+    /// ends in ([`ROW_TYPE`]). Called by ascending `row`, as types are
+    /// entered: a row type comes first in its group (compiler/ml/typedecl.ml:
+    /// 1490-1503).
+    pub fn set_row_owner(&mut self, row: u32, owner: u32) {
+        debug_assert!(self.row_owners.last().is_none_or(|last| last[0] < row));
+        self.rows[row as usize].reserved |= ROW_TYPE;
+        self.row_owners.push([row, owner]);
+    }
+
+    /// O(1) amortized: the row of [`TypeTable::constrained_bits`] of a type.
+    pub(super) fn set_constrained(&mut self, type_index: u32, bits: u32) {
+        let at = type_index as usize;
+        if at >= self.constrained_bits.len() {
+            self.constrained_bits.resize(at + 1, 0);
+        }
+        self.constrained_bits[at] = bits;
+    }
+
+    /// One load for a type without [`ROW_TYPE`], else a binary search: the
+    /// type whose row type `ty` is, or `NONE`.
+    pub fn row_owner(&self, ty: u32) -> u32 {
+        match self.rows.get(ty as usize) {
+            Some(row) if row.reserved & ROW_TYPE != 0 => {
+                let at = self.row_owners.binary_search_by_key(&ty, |pair| pair[0]).expect("an owner for each");
+                self.row_owners[at][1]
+            }
+            _ => NONE,
+        }
+    }
+
     /// O(paths + type declarations + strings of the segment), no hashing:
     /// one dense row per segment string ([`own_types`]), then one pass with a
     /// row per `paths` row; the rows of the unit's own type declarations
@@ -193,9 +312,7 @@ impl TypeTable {
                     let start = table.occurs.len() as u32;
                     let bytes =
                         &pools.variance[range.start as usize..(range.start + range.len) as usize];
-                    table
-                        .occurs
-                        .extend(bytes.iter().map(|&bits| u8::from(bits & MAY_OCCUR != 0)));
+                    table.occurs.extend_from_slice(bytes);
                     start
                 }
                 _ => NONE,
@@ -263,31 +380,49 @@ impl TypeTable {
     }
 
     /// Set [`INHERITS`] (R3m) and [`OPEN_ROW`] (R3e) on the rows of a
-    /// segment's table: one pass over the rows that have a manifest (not
-    /// an [`ALIAS`]), and for each one pass over the nodes of its template
-    /// (`Segment::template_nodes`, `Template::nodes` and `node_len`).
-    /// `INHERITS`: a constructor with arguments whose row has [`ABBREV`],
-    /// [`PRIVATE`] or [`ALIAS`]. `OPEN_ROW`: a field node (`TUPLE |
-    /// EXTENDED` whose `Segment::signature.descriptor_extras` row is a
-    /// field) whose slot 1 in the template's own slots (`template::slots`
-    /// of `Segment::template_lists` and `template_pools`) is a reference
-    /// with bit 30 to a `VAR` node of the template. The pass over one
-    /// template stops when it has both. O(rows + nodes of the manifests'
-    /// templates), one `TypeInfo` load per constructor with arguments, one
-    /// list load per field, no allocation. Called once, at the end of
+    /// segment's table: [`TypeTable::mark_rows`] of every row over the
+    /// segment's own template pools. Called once, at the end of
     /// [`TypeTable::from_segment`], when every row exists: a manifest names
-    /// later declarations of its recursive group. R3m builds it for
-    /// `INHERITS`; R3e adds `OPEN_ROW` to the same loop.
+    /// later declarations of its recursive group.
     pub fn mark_manifests(&mut self, segment: &Segment) {
-        for index in 0..self.rows.len() {
+        self.mark_rows(
+            0..self.rows.len(),
+            &segment.template_nodes,
+            &segment.template_lists,
+            &segment.template_pools,
+            &segment.signature.descriptor_extras,
+        );
+    }
+
+    /// Set [`INHERITS`] and [`OPEN_ROW`] on the rows `rows`: one pass over
+    /// those that have a manifest (not an [`ALIAS`]), and for each one pass
+    /// over the nodes of its template in the pools given (`Template::nodes`
+    /// and `node_len`). `INHERITS`: a constructor with arguments whose row
+    /// has [`ABBREV`], [`PRIVATE`] or [`ALIAS`]. `OPEN_ROW`: a field node
+    /// (`TUPLE | EXTENDED` whose `descriptors` row is a field) whose slot 1
+    /// in the template's own slots (`template::slots`) is a reference with
+    /// bit 30 to a `VAR` node of the template. The pass over one template
+    /// stops when it has both. O(rows + nodes of the manifests' templates),
+    /// one `TypeInfo` load per constructor with arguments, one list load
+    /// per field, no allocation. The two callers are the two owners of a
+    /// table: [`TypeTable::mark_manifests`] over a segment's pools,
+    /// `decl::Decls::mark_group` over the graph's.
+    pub(super) fn mark_rows(
+        &mut self,
+        rows: std::ops::Range<usize>,
+        template_nodes: &[Node],
+        template_lists: &[Ty],
+        template_pools: &[TemplatePools],
+        descriptors: &[ExtraDescriptor],
+    ) {
+        for index in rows {
             let row = self.rows[index];
             if row.manifest == NONE || row.flags & ALIAS != 0 {
                 continue;
             }
             let template = self.manifests[row.manifest as usize].template;
             let start = template.nodes as usize;
-            let nodes = &segment.template_nodes[start..start + template.node_len as usize];
-            let descriptors = &segment.signature.descriptor_extras;
+            let nodes = &template_nodes[start..start + template.node_len as usize];
             // The template's slots, taken at its first extended node: a
             // manifest without one reads no slot.
             let mut own = None;
@@ -301,9 +436,7 @@ impl TypeTable {
                 } else if node.head & EXTENDED != 0
                     && super::rows::ends_open_row(
                         nodes,
-                        own.get_or_insert_with(|| {
-                            slots(&segment.template_lists, &segment.template_pools, template)
-                        }),
+                        own.get_or_insert_with(|| slots(template_lists, template_pools, template)),
                         descriptors,
                         node,
                     )
@@ -330,8 +463,43 @@ impl TypeTable {
     #[inline]
     pub fn may_occur(&self, type_index: u32, parameter: u32) -> bool {
         match self.variances.get(type_index as usize) {
-            Some(&start) if start != NONE => self.occurs[(start + parameter) as usize] != 0,
+            Some(&start) if start != NONE => {
+                self.occurs[(start + parameter) as usize] & MAY_OCCUR != 0
+            }
             _ => true,
+        }
+    }
+
+    /// `Variance.(mem May_weak)` of parameter `parameter` of the type
+    /// (compiler/ml/ctype.ml:649-658): true for a type whose declaration the
+    /// table does not have (`may_inv`). O(1): two bounds tests and two loads.
+    /// (R5b-1)
+    #[inline]
+    pub fn weak(&self, type_index: u32, parameter: u32) -> bool {
+        match self.variances.get(type_index as usize) {
+            Some(&start) if start != NONE => {
+                let bits = self.occurs[(start + parameter) as usize];
+                bits & super::decl_properties::MAY_WEAK != 0
+            }
+            _ => true,
+        }
+    }
+
+    /// `Variance.get_upper v` (compiler/ml/types.ml:125) of parameter
+    /// `parameter` of the type: `(co, cn)`, whether it may occur
+    /// positively and whether it may occur negatively; `None` for a type
+    /// whose declaration the table does not have (`Env.find_type`'s
+    /// `Not_found`, compiler/ml/ctype.ml:3703-3704, 3500), which is every
+    /// type of another unit until R5a fills its rows. O(1): two bounds
+    /// tests and two loads. (R3j)
+    #[inline]
+    pub fn upper(&self, type_index: u32, parameter: u32) -> Option<(bool, bool)> {
+        match self.variances.get(type_index as usize) {
+            Some(&start) if start != NONE => {
+                let bits = self.occurs[(start + parameter) as usize];
+                Some((bits & MAY_POS != 0, bits & MAY_NEG != 0))
+            }
+            _ => None,
         }
     }
 
@@ -362,6 +530,43 @@ impl TypeTable {
             Some(&bits) => parameter >= 32 || bits >> parameter & 1 != 0,
             None => false,
         }
+    }
+
+    /// Forget the unit (`Checker::reset`): every pool cut back to the
+    /// worker's predefined types, O(1) a pool. `scoped` counts rows of the
+    /// unit: no predefined type has a scope, and none is a row type. (R5a-3)
+    pub(super) fn reset(&mut self, prefix: &super::unify::Prefix) {
+        let TypeTable {
+            rows,
+            manifests,
+            roots,
+            newtypes,
+            variances,
+            occurs,
+            scoped,
+            injective_bits,
+            constrained_bits,
+            row_owners,
+            open_group,
+            acyclic,
+            projected,
+            projected_of,
+        } = self;
+        rows.truncate(prefix.rows as usize);
+        manifests.truncate(prefix.manifests as usize);
+        roots.truncate(prefix.roots as usize);
+        newtypes.truncate(prefix.newtypes as usize);
+        variances.truncate(prefix.variances as usize);
+        occurs.truncate(prefix.occurs as usize);
+        *scoped = 0;
+        row_owners.clear();
+        *open_group = false;
+        *acyclic = [NONE, 0];
+        // No predefined type has a parameter that is no variable.
+        projected.clear();
+        projected_of.clear();
+        injective_bits.truncate(prefix.injective_bits as usize);
+        constrained_bits.truncate(prefix.constrained_bits as usize);
     }
 
     /// O(1): `type_index` is a bare identifier for the unit being checked
@@ -432,7 +637,13 @@ impl TypeTable {
 /// positively or negatively (`Variance::bits`, types/variance.rs:
 /// `MayPos` is 1 and `MayNeg` is 2; `tests::sizes` checks it against
 /// `Variance::get_upper`).
-const MAY_OCCUR: u8 = 1 | 2;
+pub(super) const MAY_OCCUR: u8 = MAY_POS | MAY_NEG;
+/// A byte of [`TypeTable::occurs`]: the parameter may occur positively
+/// (`May_pos`, compiler/ml/types.ml:105).
+pub const MAY_POS: u8 = 1;
+/// A byte of [`TypeTable::occurs`]: the parameter may occur negatively
+/// (`May_neg`, compiler/ml/types.ml:106).
+pub const MAY_NEG: u8 = 2;
 
 /// The row of a type with no manifest and no scope.
 const ABSTRACT: TypeInfo = TypeInfo {
@@ -445,7 +656,6 @@ const ABSTRACT: TypeInfo = TypeInfo {
 };
 
 /// `TypeDecl::flags` bits (bridge/from_old.rs, "Metadata").
-const DECL_PRIVATE: u8 = 1;
 const DECL_NEWTYPE: u8 = 8;
 
 /// O(1): the `type_declarations` row a `paths` row names, when it is an
@@ -662,6 +872,36 @@ impl Default for Memo {
     }
 }
 
+impl Memo {
+    /// Forget the unit (`Checker::reset`): no entry of either memo is live
+    /// and no slot is registered. O(1) a pool; `simple` keeps its rows,
+    /// which a new generation empties, and so is never filled whole. The
+    /// list slots are not written: the pool they were in is empty. (R5a-3)
+    pub(super) fn reset(&mut self) {
+        let Memo {
+            simple: _,
+            generation,
+            live,
+            memorized,
+            chains: Chains { rows, by_slot },
+            env,
+            own,
+            own_generation: _,
+            own_live,
+        } = self;
+        *generation = generation
+            .checked_add(1)
+            .expect("memo generation exhausted");
+        *live = 0;
+        memorized.clear();
+        rows.clear();
+        by_slot.clear();
+        *env = NONE;
+        own.clear();
+        *own_live = 0;
+    }
+}
+
 /// Which abbreviations a head expansion goes through.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -674,7 +914,7 @@ pub enum ExpandMode {
     Safe,
     /// `expand_head_opt` (compiler/ml/ctype.ml:1323): private ones too.
     Opt,
-    /// `expand_head_rigid` (compiler/ml/ctype.ml:3184-3189): `expand_head`
+    /// `expand_head_rigid` (compiler/ml/ctype.ml:3180-3185): `expand_head`
     /// with `rigid_variants` set for the call, so public abbreviations
     /// only, a clash of a step stops the expansion there, and the chain
     /// of GADT instances is added as in `Safe`. Read by `eqtype` (R3i).
@@ -682,6 +922,12 @@ pub enum ExpandMode {
     /// abbreviations since R3b; CHECKER_REWRITE 8.6, decision 113.)
     Rigid,
 }
+
+/// How many expansions a head expansion takes in its own loop before it
+/// goes on in `Checker::expand_long`, which looks for a chain that comes
+/// back to itself. It bounds nothing: a chain of any length is followed to
+/// its end. (R5a-3)
+const LONG_CHAIN: u32 = 32;
 
 /// `Frame::extra` of an entry of [`Checker::lower_scoped`]'s walk whose
 /// node is a variant met as the `more` of another: walked in line.
@@ -1113,15 +1359,16 @@ impl Checker {
     /// variable is linked to its argument and the argument lowered to the
     /// node's level (`unify1_var`, ctype.ml:2216): O(arity) and one compare
     /// each. A parameter that is not a fresh variable (a constrained
-    /// declaration) is unified with [`Checker::unify`]; in every mode but
+    /// declaration) is unified with [`Checker::unify`], or for a type with
+    /// [`PROJECTS`] all of them are read by `Checker::project`, which gives
+    /// a parameter linked before it the same argument; in every mode but
     /// `Unif` that runs under a speculation opened at that parameter, and a
     /// clash restores it: `Safe` then does not expand (`try_expand_safe`,
     /// ctype.ml:1251) and `Opt` returns the clash to [`Checker::expand_head`].
-    /// A clash this function swallows (`Safe`, and `Opt` through
-    /// [`Checker::expand_head`]) must also cut [`Checker::trace`] back to
-    /// its length before the call that clashed (CHECKER_REWRITE 8.6,
-    /// decision 25): not done yet; the slice that first generates a
-    /// constrained type parameter adds it here with a test.
+    /// A clash it swallows itself (`Safe`) takes its trace with it:
+    /// [`Checker::trace`] is cut back to its length when the speculation
+    /// was opened (CHECKER_REWRITE 8.6, decision 25); the clash `Opt`
+    /// returns is cut by [`Checker::expand_head`].
     /// For an [`INHERITS`] type the entry is also written to the node's row
     /// of [`Chains`] ([`Checker::chain_entry`], O(1)) and the pass over the
     /// instance's nodes gives each copied constructor with arguments its
@@ -1164,7 +1411,7 @@ impl Checker {
     ///   memo it wrote stays), and the clash is
     ///   [`Checker::instance_clash`]; in the other modes OCaml's handler
     ///   backtracks to before the expansion (`try_expand_safe`, ctype.ml:
-    ///   1251-1256; `expand_head_opt`, 1330-1335), which leaves nothing
+    ///   1259-1264; `expand_head_opt`, 1323-1329), which leaves nothing
     ///   but a cleanup of the memos: [`Checker::cleanup_abbrev`], then
     ///   `Ok(NONE)` in `Safe` and the clash otherwise, with no node made.
     ///
@@ -1228,6 +1475,36 @@ impl Checker {
         Clash
     }
 
+    /// The stub `body0` of OCaml's `subst` (compiler/ml/ctype.ml:1118-1129),
+    /// a variable that is memorized as the expansion and then unified with
+    /// the body, for an expansion whose `body` is a node of the unit with
+    /// children (the abbreviations of an open group in step 10,
+    /// `Decls::close_stubs`): the occurrence test of that unification meets
+    /// the variable when an expansion under way leads back to itself
+    /// through a structure. `NONE` for any other body: an instance is new
+    /// and a variable or a childless node holds nothing. O(1); the test is
+    /// one [`Checker::occur`] over the body, what an instance of it would
+    /// cost. (R5a-3; CHECKER_REWRITE 10.13, decision 31)
+    #[cold]
+    #[inline(never)]
+    fn stand_in(&mut self, body: Ty, level: u32) -> Ty {
+        if body.0 & RELATIVE != 0 {
+            return Ty(NONE);
+        }
+        let body = self.g.repr(body);
+        let node = self.g.nodes[body.0 as usize];
+        if node.tag() == VAR || super::unify::childless(node) {
+            return Ty(NONE);
+        }
+        let serial = self.g.nodes.len() as u32;
+        self.g.push(Node {
+            head: VAR,
+            level,
+            a: NONE,
+            b: serial,
+        })
+    }
+
     /// The body of [`Checker::subst`], whose text describes it. Always
     /// inline: it has two call sites, the one every expansion runs and
     /// one in the cold [`Checker::subst_traced`]; out of line the first
@@ -1246,6 +1523,15 @@ impl Checker {
             debug_assert_eq!(copy, body, "the body of an equation is generic");
             return Ok(self.g.repr(copy));
         }
+        let open = self.types.open_group;
+        // An expansion of a type of which nothing holds itself: nothing in
+        // its arguments does, and no node was made or linked since.
+        let acyclic = open && self.types.acyclic == [ty.0, self.g.nodes.len() as u32];
+        let stand_in = if open {
+            self.stand_in(manifest.body, node.level)
+        } else {
+            Ty(NONE)
+        };
         let base = self.g.nodes.len() as u32;
         let relocate = |reference: Ty| {
             if reference.0 & RELATIVE != 0 {
@@ -1256,7 +1542,11 @@ impl Checker {
         };
         let body = relocate(manifest.body);
         let private = mode == ExpandMode::Opt;
-        self.memorize(ty, body, private);
+        self.memorize(
+            ty,
+            if stand_in.0 == NONE { body } else { stand_in },
+            private,
+        );
         // `abbreviations () := abbrev` (ctype.ml:1126): the copies below
         // read the list this node's reference now starts.
         let chain = if info.flags & INHERITS != 0 && node.arity() != 0 {
@@ -1274,8 +1564,15 @@ impl Checker {
             self.link_memorized(first, chain, cells);
         }
         self.g.level = level;
+        if stand_in.0 != NONE {
+            self.occur(stand_in, body)?;
+            self.g.link(stand_in, body);
+        }
         let mut speculation = None;
         let mut result = Ok(());
+        // The arguments do not have the structure of the parameters; and one
+        // was unified, which says nothing of a type that holds itself.
+        let (mut unfit, mut unified) = (false, false);
         for index in 0..node.arity() {
             #[cfg(test)]
             super::steps::tick();
@@ -1283,14 +1580,50 @@ impl Checker {
             let argument = self.g.repr(self.g.lists[(node.b + 1 + index) as usize]);
             let fresh = param.0 >= base && self.g.nodes[param.0 as usize].tag() == VAR;
             if fresh {
+                // The occurrence test of `unify_var` (ctype.ml:2757) finds
+                // nothing in a new variable; but in an open group it expands
+                // a type that holds itself, which binds what that needs. Of
+                // uses nested n deep only the outermost is walked. After an
+                // earlier parameter was unified it is not new: that can have
+                // put it into the argument (`'p = option<'q>`, used as
+                // `s<'y, 'y>`).
+                if unified || (open && !acyclic) {
+                    result = self.occur(param, argument);
+                    if result.is_err() {
+                        break;
+                    }
+                }
                 self.g.link(param, argument);
                 if self.g.nodes[argument.0 as usize].level > node.level {
                     result = self.lower(argument, node.level);
                 }
             } else {
                 if mode != ExpandMode::Unif && speculation.is_none() {
-                    speculation = Some(self.g.speculate());
+                    speculation = Some((self.g.speculate(), self.trace.len()));
                 }
+                if info.reserved & PROJECTS != 0 {
+                    if !open {
+                        result = self.project(ty, base);
+                        break;
+                    }
+                    // An argument can hold the variable of a stub, which the
+                    // parameters bind (typedecl.ml:1588-1593): only what
+                    // has their structure as it stands is not unified.
+                    if !std::mem::replace(&mut unfit, true) && self.bind_fitting(node, base) {
+                        if !acyclic {
+                            // Not a parameter: those are the arguments now.
+                            let new = super::decl::variable(&mut self.g);
+                            for at in 0..node.arity() {
+                                #[cfg(test)]
+                                super::steps::tick();
+                                let argument = self.g.lists[(node.b + 1 + at) as usize];
+                                result = result.and_then(|()| self.occur(new, argument));
+                            }
+                        }
+                        break;
+                    }
+                }
+                unified = true;
                 result = self.unify(param, argument);
             }
             if result.is_err() {
@@ -1298,9 +1631,10 @@ impl Checker {
             }
         }
         match (result, speculation) {
-            (Ok(()), Some(token)) => self.g.keep(token),
-            (Err(Clash), Some(token)) => {
+            (Ok(()), Some((token, _))) => self.g.keep(token),
+            (Err(Clash), Some((token, trace))) => {
                 self.restore(token);
+                self.trace.truncate(trace);
                 return if mode == ExpandMode::Safe {
                     Ok(Ty(NONE))
                 } else {
@@ -1310,7 +1644,236 @@ impl Checker {
             (Ok(()), None) => {}
             (Err(Clash), None) => return Err(Clash),
         }
-        Ok(self.g.repr(body))
+        let body = self.g.repr(body);
+        if open && !unified {
+            self.types.acyclic = [body.0, self.g.nodes.len() as u32];
+        }
+        Ok(body)
+    }
+
+    /// The parameters of the instance at `base` of the manifest of `ty`, a use
+    /// of a type with [`PROJECTS`]: each node of the body that stands for a
+    /// part of an argument is linked to that part, lowered to the level of
+    /// `ty`, by the type's rows ([`Projected`]). The part is the type as
+    /// written, not expanded, that the first parameter with it has: what
+    /// `subst` leaves there (compiler/ml/ctype.ml:1129-1130), since
+    /// `unify_var` links a variable to its argument and unifies what comes
+    /// later with that.
+    ///
+    /// An argument that has to be expanded for a row, and is itself a use of
+    /// such a type, waits on a stack of its own: uses nested n deep need no
+    /// machine stack. No row of a declaration that is accepted needs the
+    /// expansion it belongs to (CHECKER_REWRITE 10.21), so it ends.
+    ///
+    /// A use whose argument has another structure is no instance: its
+    /// arguments are unified as `subst` does it, which binds a variable or is
+    /// a clash. That is a use written in a constraint (`type rec t<'a> = 'b
+    /// constraint 'a = (t<'c>, 'b)`), which nothing checks. 1 step a row, the expansions its arguments need, and one
+    /// [`Checker::lower`] a node linked. (R5a-8)
+    fn project(&mut self, ty: Ty, base: u32) -> Result<(), Clash> {
+        let (under, found) = (self.projections.len(), self.projected.len());
+        let level = self.g.level;
+        let row = self.types.projected_of[self.g.nodes[ty.0 as usize].a as usize][0];
+        self.projections.push(Projection {
+            ty,
+            base,
+            row,
+            found: found as u32,
+        });
+        let result = self.project_rows(under);
+        self.g.level = level;
+        self.projections.truncate(under);
+        self.projected.truncate(found);
+        result
+    }
+
+    /// The loop of `Checker::project`, which states its cost: until the
+    /// expansions above `under` are done.
+    fn project_rows(&mut self, under: usize) -> Result<(), Clash> {
+        while let Some(&projection) = self.projections.last() {
+            #[cfg(test)]
+            super::steps::tick();
+            if self.projections.len() == under {
+                break;
+            }
+            let Projection {
+                ty,
+                base,
+                row: at,
+                found,
+            } = projection;
+            let node = self.g.nodes[ty.0 as usize];
+            let [first, len] = self.types.projected_of[node.a as usize];
+            if at == first + len {
+                self.projections.pop();
+                self.projected.truncate(found as usize);
+                continue;
+            }
+            let row = self.types.projected[at as usize];
+            let value = if row.parent == NONE {
+                self.g.lists[(node.b + 1 + row.at) as usize]
+            } else {
+                // A child of what an earlier row found: that expanded first.
+                let from = (found + row.parent) as usize;
+                let head = self.g.repr(self.projected[from]);
+                self.projected[from] = head;
+                let source = self.g.nodes[head.0 as usize];
+                let info = match source.tag() {
+                    CONSTR => self.types.info(source.a),
+                    _ => ABSTRACT,
+                };
+                if info.flags & ABBREV != 0 && info.reserved & PROJECTS != 0 {
+                    let mut known = self.find_expansion(head, false);
+                    if known.0 == NONE && info.flags & INHERITS != 0 {
+                        known = self.inherited_expansion(source, false);
+                    }
+                    if known.0 == NONE {
+                        self.begin_projection(head, source, info, from);
+                        continue;
+                    }
+                }
+                let next = self.expand_once(head, ExpandMode::Unif)?;
+                if next.0 != NONE && self.g.repr(next) != head {
+                    self.projected[from] = next;
+                    continue;
+                }
+                let shape = self.types.projected[(first + row.parent) as usize].shape;
+                let shape = self.g.template_nodes[shape as usize];
+                let same = |left: Node, right: Node| {
+                    let kind = |node: Node| (node.tag(), node.arity(), node.head & EXTENDED);
+                    kind(left) == kind(right) && (left.tag() != CONSTR || left.a == right.a)
+                };
+                if !same(source, shape) {
+                    self.unify_arguments(node, base)?;
+                    self.projections.pop();
+                    self.projected.truncate(found as usize);
+                    continue;
+                }
+                self.child(source, row.at).ok_or(Clash)?
+            };
+            self.projections.last_mut().expect("under way").row += 1;
+            let value = self.g.repr(value);
+            self.projected.push(value);
+            if row.node == NONE {
+                continue;
+            }
+            let param = Ty(base + row.node);
+            self.g.link(param, value);
+            if self.g.nodes[value.0 as usize].level > node.level {
+                self.lower(value, node.level)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The types of the parameters of the instance at `base` of the manifest
+    /// of a constructor `node`, each linked to what its arguments have there, as [`Checker::unify_arguments`] does without the occurrence
+    /// test of a variable that is new. `false` when an argument has another
+    /// structure as it stands, or two nodes where the parameters have one:
+    /// what is linked then is what the unification starts with. 1 step a node
+    /// of the parameters, and one [`Checker::lower`] a variable. (R5a-8)
+    fn bind_fitting(&mut self, node: Node, base: u32) -> bool {
+        let manifest = self.types.manifests[self.types.info(node.a).manifest as usize];
+        let under = self.projected.len();
+        for index in (0..node.arity()).rev() {
+            #[cfg(test)]
+            super::steps::tick();
+            let root = self.types.roots[(manifest.params + index) as usize];
+            let argument = self.g.lists[(node.b + 1 + index) as usize];
+            self.projected.extend([argument, Ty(base + (root.0 & !RELATIVE))]);
+        }
+        let mut fits = true;
+        while fits && self.projected.len() > under {
+            #[cfg(test)]
+            super::steps::tick();
+            let param = self.projected.pop().expect("a parameter");
+            let argument = self.projected.pop().expect("its argument");
+            let [param, argument] = [param, argument].map(|ty| self.g.repr(ty));
+            if param == argument {
+                continue;
+            }
+            let [left, right] = [argument, param].map(|ty| self.g.nodes[ty.0 as usize]);
+            if param.0 >= base && right.tag() == VAR {
+                self.g.link(param, argument);
+                fits = left.level <= node.level || self.lower(argument, node.level).is_ok();
+                continue;
+            }
+            let plain = match left.tag() {
+                TUPLE => true,
+                CONSTR => left.a == right.a && self.types.info(left.a).flags & (ABBREV | ALIAS) == 0,
+                _ => false,
+            };
+            let kind = |node: Node| (node.tag(), node.arity(), node.head & EXTENDED);
+            if !plain
+                || param.0 < base
+                || kind(left) != kind(right)
+                || left.head & EXTENDED != 0
+            {
+                fits = false;
+                continue;
+            }
+            // One node, as after a unification: the body has the argument's.
+            self.g.link(param, argument);
+            fits = left.level <= node.level || self.lower(argument, node.level).is_ok();
+            for index in (0..left.arity()).rev() {
+                let pair = [left, right].map(|node| self.child(node, index).expect("a child"));
+                self.projected.extend(pair);
+            }
+        }
+        self.projected.truncate(under);
+        fits
+    }
+
+    /// The parameters of the instance at `base` of the manifest of a
+    /// constructor `node`, each unified with its argument
+    /// (compiler/ml/ctype.ml:1130). 1 step a parameter and the unifications.
+    #[cold]
+    fn unify_arguments(&mut self, node: Node, base: u32) -> Result<(), Clash> {
+        let manifest = self.types.manifests[self.types.info(node.a).manifest as usize];
+        for index in 0..node.arity() {
+            #[cfg(test)]
+            super::steps::tick();
+            let root = self.types.roots[(manifest.params + index) as usize];
+            let param = Ty(base + (root.0 & !RELATIVE));
+            let argument = self.g.lists[(node.b + 1 + index) as usize];
+            self.unify(param, argument)?;
+        }
+        Ok(())
+    }
+
+    /// The expansion of `ty`, whose use of a type with [`PROJECTS`] was not
+    /// expanded yet, is under way above the others, and [`Checker::projected`]
+    /// has its body at `from`. The first half of [`Checker::subst`]: the memo
+    /// written, one instance of the manifest. O(template).
+    fn begin_projection(&mut self, ty: Ty, node: Node, info: TypeInfo, from: usize) {
+        let manifest = self.types.manifests[info.manifest as usize];
+        let base = self.g.nodes.len() as u32;
+        let body = if manifest.body.0 & RELATIVE != 0 {
+            Ty(base + (manifest.body.0 & !RELATIVE))
+        } else {
+            manifest.body
+        };
+        self.memorize(ty, body, false);
+        let chain = if info.flags & INHERITS != 0 && node.arity() != 0 {
+            self.chain_entry(node.b, ty, node.a)
+        } else {
+            NONE
+        };
+        let level = std::mem::replace(&mut self.g.level, node.level);
+        let first = self.g.nodes.len();
+        self.g.instance(manifest.template);
+        let cells = info.flags & OPEN_ROW != 0;
+        if self.memo.live != 0 || chain != NONE || cells {
+            self.link_memorized(first, chain, cells);
+        }
+        self.g.level = level;
+        self.projected[from] = body;
+        self.projections.push(Projection {
+            ty,
+            base,
+            row: self.types.projected_of[node.a as usize][0],
+            found: self.projected.len() as u32,
+        });
     }
 
     /// The head of `ty` after every expansion `mode` allows: a loop of
@@ -1320,6 +1883,13 @@ impl Checker {
     /// is undone with a speculation opened for that step only when the
     /// type's parameters are constrained. [`ExpandMode::Unif`] is
     /// [`Checker::expand_head_unif`]. (R3b)
+    ///
+    /// A clash this function swallows takes its trace with it
+    /// (`Checker::trace` is cut back to its length before the call:
+    /// OCaml's exception carries its own, CHECKER_REWRITE 8.6, decision
+    /// 25). A chain longer than [`LONG_CHAIN`] goes on in
+    /// `Checker::expand_long`, which ends on a chain that comes back to
+    /// itself. (R5a-3)
     pub fn expand_head(&mut self, ty: Ty, mode: ExpandMode) -> Result<Ty, Clash> {
         if mode == ExpandMode::Rigid {
             return self.expand_head_rigid(ty);
@@ -1333,28 +1903,41 @@ impl Checker {
             return Ok(head);
         }
         let mut head = original;
-        loop {
+        let mut left = LONG_CHAIN;
+        let trace = self.trace.len();
+        let ended = loop {
             #[cfg(test)]
             super::steps::tick();
             let next = match self.expand_once(head, mode) {
                 Ok(next) => next,
-                // `try_expand_safe` turns a clash into `Cannot_expand`
-                // (compiler/ml/ctype.ml:1251-1256).
-                Err(Clash) if mode == ExpandMode::Safe => break,
-                // `expand_head_opt` backtracks and returns the type it was
-                // given (compiler/ml/ctype.ml:1330-1335): `Opt`. (`Rigid`
-                // went to `expand_head_rigid` above.)
-                Err(Clash) => return Ok(original),
+                Err(Clash) => break Err(Clash),
             };
             if next.0 == NONE {
-                break;
+                break Ok(());
             }
             let next = self.g.repr(next);
             // A memo naming the node itself (PR#7324, ctype.ml:1202).
             if next == head {
-                break;
+                break Ok(());
             }
             head = next;
+            left -= 1;
+            if left == 0 {
+                let (end, ended) = self.expand_long(head, mode);
+                head = end;
+                break ended;
+            }
+        };
+        if ended.is_err() {
+            self.trace.truncate(trace);
+            // `expand_head_opt` backtracks and returns the type it was
+            // given (compiler/ml/ctype.ml:1323-1329). `try_expand_safe`
+            // turns a clash into `Cannot_expand` (1259-1264): the head is
+            // the last type reached. (`Rigid` went to `expand_head_rigid`
+            // above.)
+            if mode == ExpandMode::Opt {
+                return Ok(original);
+            }
         }
         // The chain of the expansions (ctype.ml:1271-1276): a compare of
         // two registers, and one load of `gadt` when the head expanded.
@@ -1366,7 +1949,7 @@ impl Checker {
         Ok(head)
     }
 
-    /// `expand_head_rigid` (compiler/ml/ctype.ml:3184-3189):
+    /// `expand_head_rigid` (compiler/ml/ctype.ml:3180-3185):
     ///
     /// ```text
     /// let expand_head_rigid env ty =
@@ -1422,7 +2005,7 @@ impl Checker {
     /// 8.6, decision 111). (R3s)
     pub(super) fn expand_head_unif(&mut self, ty: Ty) -> Result<Ty, Clash> {
         let mut head = self.g.repr(ty);
-        loop {
+        for _ in 0..LONG_CHAIN {
             #[cfg(test)]
             super::steps::tick();
             let next = self.expand_once(head, ExpandMode::Unif)?;
@@ -1435,6 +2018,56 @@ impl Checker {
                 return Ok(head);
             }
             head = next;
+        }
+        let (head, ended) = self.expand_long(head, ExpandMode::Unif);
+        ended.map(|()| head)
+    }
+
+    /// The rest of a chain of expansions that is longer than
+    /// [`LONG_CHAIN`], from `head` on, `mode` not `Rigid`: the node it
+    /// ends at and `Ok`, or the last node reached and `Err` when a step
+    /// clashed or when the chain comes back to a node it has passed.
+    ///
+    /// Only the abbreviations of a recursive group that is not yet checked
+    /// for well-foundedness can come back (`type rec b = c and c = b and a
+    /// = (b as 'x, c as 'x)`, unified by `update_type` before
+    /// `check_well_founded`, compiler/ml/typedecl.ml:1588-1616). OCaml
+    /// overflows its stack on that program; here it is a clash, so the
+    /// unit is refused. The expansion of a node is memorized, so a chain
+    /// that comes back repeats its NODES, and one remembered node, moved
+    /// up each time the distance from it has doubled, is met again
+    /// (Brent's cycle test): no table and no write. Cost: 1 step an
+    /// expansion, at most four times the nodes of the chain when it comes
+    /// back, and its length when it ends. (R5a-3)
+    #[cold]
+    #[inline(never)]
+    fn expand_long(&mut self, mut head: Ty, mode: ExpandMode) -> (Ty, Result<(), Clash>) {
+        let mut remembered = head;
+        let (mut distance, mut limit) = (0u32, 1u32);
+        loop {
+            #[cfg(test)]
+            super::steps::tick();
+            let next = match self.expand_once(head, mode) {
+                Ok(next) => next,
+                Err(Clash) => return (head, Err(Clash)),
+            };
+            if next.0 == NONE {
+                return (head, Ok(()));
+            }
+            let next = self.g.repr(next);
+            if next == head {
+                return (head, Ok(()));
+            }
+            if next == remembered {
+                return (head, Err(Clash));
+            }
+            head = next;
+            distance += 1;
+            if distance == limit {
+                remembered = head;
+                distance = 0;
+                limit = limit.saturating_mul(2);
+            }
         }
     }
 
@@ -1651,6 +2284,17 @@ impl Checker {
             && row != NONE
         {
             chains.rows[row as usize].parent = NONE;
+        }
+    }
+
+    /// `abbrev := Mnil` of one constructor, whose memo is at list index `slot`
+    /// (`generalize_expansive`, compiler/ml/ctype.ml:654), and
+    /// [`Checker::cut_chain`] for it as a cleanup does. O(1). (R5b-1)
+    pub(super) fn forget_expansion(&mut self, slot: u32) {
+        let memo = &mut self.g.lists[slot as usize];
+        if memo.0 != NONE {
+            *memo = Ty(NONE);
+            self.cut_chain(slot);
         }
     }
 
@@ -1887,7 +2531,7 @@ impl Checker {
 
     /// O(1) amortized: push one node of a lowering walk on [`Checker::frames`].
     #[inline]
-    fn push_lowering(&mut self, ty: Ty) {
+    pub(super) fn push_lowering(&mut self, ty: Ty) {
         self.frames.push(Frame {
             left: ty,
             right: Ty(NONE),
@@ -1901,7 +2545,7 @@ impl Checker {
     /// an arrow's parameters, then its result). The memo of a constructor
     /// is not a child. An extended node (`TUPLE | EXTENDED`) keeps its
     /// children in its list slots, as a tuple does.
-    fn push_lowering_children(&mut self, node: Node) {
+    pub(super) fn push_lowering_children(&mut self, node: Node) {
         match node.tag() {
             ARROW => {
                 self.push_lowering(Ty(node.a));
@@ -2617,6 +3261,46 @@ mod tests {
         assert_ne!(manifest.body.0 & RELATIVE, 0);
     }
 
+    /// The variance of a compiled unit's parameters, as subtyping reads
+    /// it (`Variance.get_upper`, compiler/ml/types.ml:125): covariant,
+    /// contravariant, invariant and unused, each one byte of
+    /// `TypeTable::occurs`; a type of another unit has none.
+    #[test]
+    fn the_table_keeps_both_upper_bits_of_a_variance() {
+        use super::super::differential::{New, Tier, compile};
+        let program = compile(
+            "type co<'a> = Co('a)
+type contra<'a> = Contra('a => int)
+             type inv<'a> = Inv('a => 'a)
+type unused<'a> = Unused
+             external v: (co<int>, contra<int>, inv<int>, unused<int>) = \"v\"
+"
+                .to_string(),
+        );
+        let new = New::convert(&program, Tier::Kernel);
+        let table = TypeTable::from_segment(&new.segment);
+        let pools = &new.segment.signature;
+        let mut seen = 0;
+        for (index, path) in pools.paths.iter().enumerate() {
+            let PathRow::Ident(ident) = *path else { continue };
+            let range = pools.strings[pools.identifiers[ident as usize].name as usize];
+            let name = &pools.bytes[range.start as usize..(range.start + range.len) as usize];
+            let expected = match name {
+                b"co" => Some((true, false)),
+                b"contra" => Some((false, true)),
+                b"inv" => Some((true, true)),
+                b"unused" => Some((false, false)),
+                b"int" => None,
+                _ => continue,
+            };
+            assert_eq!(table.upper(index as u32, 0), expected, "{}", String::from_utf8_lossy(name));
+            assert_eq!(table.may_occur(index as u32, 0), expected != Some((false, false)));
+            seen += 1;
+        }
+        assert_eq!(seen, 5, "{:?}", pools.paths);
+        assert_eq!(table.upper(pools.paths.len() as u32 + 7, 0), None);
+    }
+
     #[test]
     fn sizes() {
         let upper = |bits: u8| crate::types::Variance::from_bits(bits).get_upper();
@@ -2624,11 +3308,14 @@ mod tests {
             (upper(MAY_OCCUR), upper(!MAY_OCCUR)),
             ((true, true), (false, false))
         );
+        assert_eq!((upper(MAY_POS), upper(MAY_NEG)), ((true, false), (false, true)));
         assert_eq!(std::mem::size_of::<TypeInfo>(), 16);
         // One per nullary constructor expanded under tracing or copied
         // by such an expansion (CHECKER_REWRITE 8.6, decisions 100, 109).
         assert_eq!(std::mem::size_of::<OwnMemo>(), 16);
         assert_eq!(std::mem::size_of::<Manifest>(), 24);
+        assert_eq!(std::mem::size_of::<Projected>(), 16);
+        assert_eq!(std::mem::size_of::<Projection>(), 16);
         assert_eq!(std::mem::size_of::<Newtype>(), 8);
         assert_eq!(std::mem::size_of::<SimpleMemo>(), 16);
         assert_eq!(std::mem::size_of::<ChainRow>(), 16);

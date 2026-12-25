@@ -1,0 +1,1 @@
+- An empty `switch` in the generated JavaScript has the same blank line as in the OCaml compiler.

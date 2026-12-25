@@ -52,6 +52,8 @@
 //! | `refill` | `plain::node` of the view of `e`'s operation (`JOptional`, `JArray`, `JBlockLit`, `JObject`, `JDot`) over the operands since the mark with `e`'s `aux`, information, property and position; `plain::copy_cold` from `e`; `Bir::release` of `e` |
 //! | `copy_cold` | `plain::copy_cold`, then the character of `from` (`Node::js_char`) set on `to` when `from` has one |
 //! | `copy_members` | the `JDot`s from `r` down pushed on `Rows::work`, then `copy_leaf` and `copy_cold` of the first node that is not one, then for each read from the innermost out `dot` with its `property`, `position` and `aux != 0`, and `copy_cold`; `made` after each node; one step per node made |
+//! | `jsx_head` | the owner (`Bir::parents`) is a `JJsx` whose `values[0]` (the callee) or `values[1]` (the tag) is the node: which, and the `info` of the element |
+//! | `references` | a walk of the subtree of `e` on `Rows::work`, above what the stack holds: a `Var`, a `JQualified` and a `JFun` are given to `visit` and not entered, any other node has its children pushed; returns the nodes popped |
 //! | `jsx_element` | `callee` pushed and rotated to the mark (`slice::rotate_right(1)` of the operands since it), then `plain::node` with the operands since the mark as the list and the children bit as `aux`: one step and one per operand, the callee one of them |
 //!
 //! Steps (`Js::steps`): one for every function that builds a node or takes
@@ -65,7 +67,7 @@
 //! `push`, `pop`, `reserve`, and the four functions of cold data and
 //! `assume_strict` count nothing.
 use crate::bir::j::{facts, norm, plain};
-use crate::bir::lower::js::{Js, Mark, Pools};
+use crate::bir::lower::js::{Found, Js, JsxHead, Mark, Pools, Read, Replacement};
 use crate::bir::{
     Cold, ConstId, Constant, FuncId, ImportId, JsId, JsPayload, NodeFlags, NodeId, Op, StrId,
     VarId, View,
@@ -96,9 +98,11 @@ pub struct Rows {
     /// is cleared after each copy and exists so that a copy with labels
     /// allocates nothing in a warm unit.
     labels: Vec<(u32, u32)>,
-    /// The statements and expressions `effect_free` and `substitute` have
-    /// still to read, and the member reads `copy_members` has still to
-    /// copy. A work stack of those walks, empty between calls and kept so
+    /// The statements and expressions `effect_free`, `substitute`,
+    /// `references`, `below` and `substitute_parameters` have still to read, and
+    /// the member reads `copy_members` has still to copy. A work stack of
+    /// those
+    /// walks, empty between calls and kept so
     /// that a walk allocates only when a tree is wider or deeper than any
     /// before it in the unit.
     pub(super) work: Vec<NodeId>,
@@ -315,6 +319,12 @@ impl Js for Rows {
     fn located(&self, a: &Pools, r: NodeId) -> bool {
         a.node(r).flags().contains(NodeFlags::JS_LOC_PRESENT)
     }
+    fn location(&self, a: &Pools, r: NodeId) -> Option<LamLoc> {
+        if !a.node(r).flags().contains(NodeFlags::JS_LOC_PRESENT) {
+            return None;
+        }
+        a.cold(r).map(|cold| cold.loc)
+    }
     fn runs_no_code(&self, a: &Pools, r: NodeId) -> bool {
         facts::runs_no_code(a, r)
     }
@@ -346,6 +356,54 @@ impl Js for Rows {
         }
     }
 
+    #[inline]
+    fn jsx_head(&self, a: &Pools, id: u32) -> Option<(JsxHead, JsId)> {
+        let View::JJsx { values, info } = a.view(a.parents[id as usize]?) else { return None };
+        if values[0].0 == id {
+            Some((JsxHead::Callee, info))
+        } else if values[1].0 == id {
+            Some((JsxHead::Tag, info))
+        } else {
+            None
+        }
+    }
+
+    fn read_of(&self, a: &Pools, reference: u32) -> Option<Read> {
+        let owner = a.parents[reference as usize]?;
+        match a.view(owner) {
+            View::JIndex { object, index } if object.0 == reference => self.int(a, index).map(Read::Index),
+            // `aux` 1: a block's tag.
+            View::JDot { property, position, .. } if a.node(owner).aux() == 0 => Some(Read::Field(property, position)),
+            _ => None,
+        }
+    }
+    fn read_is_target(&self, a: &Pools, reference: u32) -> bool {
+        a.parents[reference as usize].is_some_and(|read| is_assignment_target(a, read))
+    }
+    fn replace_read(&mut self, a: &mut Pools, reference: u32, with: Replacement) {
+        let reference = NodeId(reference);
+        let read = a.parents[reference.index()].expect("a read around its object");
+        let View::Var { var: object } = a.view(reference) else { panic!("the object of a read of a block is a reference") };
+        let row = a.site_row(reference);
+        let value = match with {
+            Replacement::Var(var) => self.leaf(a, View::Var { var }, 0),
+            Replacement::Element(index) => {
+                let literal = a.vars.binder(object).and_then(|declaration| declared_literal(a, declaration)).expect("a declared block literal");
+                self.copy_operand(a, literal, index)
+            }
+            Replacement::Undefined => self.undefined(a, false),
+        };
+        match a.view(value.0) {
+            View::Var { var } => {
+                a.vars.flags[var.index()].0 |= a.vars.flags(object).0 & crate::bir::VarFlags::CAPTURED;
+                a.set_site_row(value.0, row);
+            }
+            View::JQualified { .. } => a.set_site_row(value.0, row),
+            _ => {}
+        }
+        self.steps += 2;
+        a.replace_local(read, value.0);
+    }
     #[inline]
     fn id_bound(&self, a: &Pools) -> u32 {
         a.nodes.len() as u32
@@ -452,11 +510,15 @@ impl Js for Rows {
     }
     #[inline]
     fn await_(&mut self, a: &mut Pools, value: E) -> E {
-        self.leaf(a, View::JAwait { value: value.0 }, 0)
+        let node = self.leaf(a, View::JAwait { value: value.0 }, 0);
+        plain::copy_cold(a, value.0, node.0);
+        node
     }
     #[inline]
     fn spread(&mut self, a: &mut Pools, value: E) -> E {
-        self.leaf(a, View::JSpread { value: value.0 }, 0)
+        let node = self.leaf(a, View::JSpread { value: value.0 }, 0);
+        plain::copy_cold(a, value.0, node.0);
+        node
     }
     #[inline]
     fn optional(&mut self, a: &mut Pools, value: E, identity: bool) -> E {
@@ -665,6 +727,12 @@ impl Js for Rows {
         };
         self.leaf(a, view, aux)
     }
+    fn copy_operand(&mut self, a: &mut Pools, r: NodeId, index: u32) -> E {
+        let operand = a.view(r).child_at(index as usize);
+        let mut copy = self.copy_leaf(a, operand);
+        self.copy_cold(a, operand, &mut copy);
+        copy
+    }
     fn copy_members(&mut self, a: &mut Pools, r: NodeId, mut made: impl FnMut(u32)) -> E {
         // The stack may hold the pending nodes of a walk that asked for
         // this copy (`JsStmt::substitute`): the reads go above them.
@@ -688,6 +756,26 @@ impl Js for Rows {
         }
         self.work = spine;
         copy
+    }
+    fn references(&mut self, a: &Pools, e: &E, mut visit: impl FnMut(&Self, &Pools, Found)) -> u32 {
+        // The stack may hold the pending nodes of a walk that is under
+        // way (`JsStmt::substitute`): the reads go above them.
+        let mut work = std::mem::take(&mut self.work);
+        let base = work.len();
+        let mut read = 0;
+        work.push(e.0);
+        while work.len() > base {
+            let node = work.pop().expect("a pending node");
+            read += 1;
+            match a.view(node) {
+                View::Var { var } => visit(self, a, Found::Var { var, id: node.0 }),
+                View::JQualified { module, .. } => visit(self, a, Found::Module { module, id: node.0 }),
+                View::JFun { header, .. } => visit(self, a, Found::Function(header)),
+                view => view.children_into(&mut work),
+            }
+        }
+        self.work = work;
+        read
     }
     fn release(&mut self, a: &mut Pools, e: E) {
         self.steps += u64::from(a.release(e.0));
@@ -765,6 +853,10 @@ impl Js for Rows {
     fn without_pure(&mut self, a: &mut Pools, value: E) -> Option<E> {
         self.steps += 1;
         norm::jm0_remove_pure_subexpression(a, value.0).map(E)
+    }
+    fn effect_value(&mut self, a: &mut Pools, value: &mut E) {
+        self.steps += 1;
+        norm::effect_value_location(a, value.0);
     }
     fn seq_rule(&mut self, a: &mut Pools, first: E, second: E) -> E {
         self.steps += 1;
@@ -884,10 +976,24 @@ impl Rows {
     }
 }
 
+/// Whether the node `target` is what an assignment writes. O(1).
+pub(super) fn is_assignment_target(a: &Pools, target: NodeId) -> bool {
+    a.parents[target.index()].is_some_and(|parent| {
+        matches!(a.view(parent), View::JBin { left, .. } if left == target) && a.node(parent).aux() == crate::js_ir::BinOp::Eq as u16
+    })
+}
+/// The immutable block literal the statement `declaration` declares a
+/// variable by. O(1).
+pub(super) fn declared_literal(a: &Pools, declaration: NodeId) -> Option<NodeId> {
+    let View::SDecl { value: Some(value), .. } = a.view(declaration) else { return None };
+    // `aux` 0: immutable.
+    (matches!(a.view(value), View::JBlockLit { .. }) && a.node(value).aux() == 0).then_some(value)
+}
+
 impl Rows {
     /// `plain::node` of `view` with `aux`, and its step. O(1).
     #[inline]
-    fn leaf(&mut self, a: &mut Pools, view: View<'_>, aux: u16) -> E {
+    pub(super) fn leaf(&mut self, a: &mut Pools, view: View<'_>, aux: u16) -> E {
         self.steps += 1;
         E(plain::node(a, view, aux))
     }

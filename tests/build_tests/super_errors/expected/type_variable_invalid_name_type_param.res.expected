@@ -1,0 +1,10 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/type_variable_invalid_name_type_param.res[0m:[2m2:18-30[0m
+
+  1 [2m│[0m type t<'\"1a"> = array<'\"1a">
+  [1;31m2[0m [2m│[0m let z: string = ([1;31m[]: t<'\"1a">[0m)
+  3 [2m│[0m 
+
+  This has type: [1;31mt<'a>[0m [2m(defined as[0m [1;31marray<'a>[0m[2m)[0m
+  But it's expected to have type: [1;33mstring[0m

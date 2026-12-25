@@ -1,0 +1,17 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/gadt_branch_mismatch_through_25_aliases.res[0m:[2m59:12[0m
+
+  57 [2m┆[0m switch w {
+  58 [2m┆[0m | Int => x
+  [1;31m59[0m [2m┆[0m | Str => [1;31mx[0m
+  60 [2m┆[0m }
+  61 [2m┆[0m 
+
+  This has type: [1;31mb0[0m [2m(defined as[0m [1;31mint[0m[2m)[0m
+  But this switch is expected to return: [1;33ma[0m [2m(defined as[0m [1;33mstring[0m[2m)[0m
+
+  All branches in a [1;33mswitch[0m must return the same type.
+  To fix this, change your branch to return the expected type.
+  
+  You can convert [1;33mint[0m to [1;33mstring[0m with [1;33mInt.toString[0m.

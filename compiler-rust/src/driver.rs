@@ -284,7 +284,9 @@ fn place_location_free_warnings(
 
 /// Publish the signature a compilation registered for `module_name`. In
 /// signature check mode the publication is also compared with the frozen
-/// shared graph and reported; a difference fails the compilation.
+/// shared graph and reported; a difference fails the compilation. `checked` is
+/// what the new checker published of the unit, compared under `Both`.
+#[allow(clippy::too_many_arguments)]
 fn publish_signature(
     env: &PersistentEnv,
     options: &CompilerOptions,
@@ -293,6 +295,7 @@ fn publish_signature(
     type_ctx: &TypeContext,
     arena: &ParseArena,
     publication: SignaturePublicationMode,
+    checked: Option<&crate::tc::segment::Segment>,
 ) -> Result<(Option<std::sync::Arc<PortablePersStruct>>, Option<crate::cmi::signature_check::PreparedReport>)> {
     let (unit, report) = if let Some(check) = &options.signature_check {
         match env.extract_module_update_checked(module_name, type_ctx, Some(arena), publication) {
@@ -305,7 +308,7 @@ fn publish_signature(
     if options.checker == CheckerChoice::Both
         && let Some(unit) = &unit
     {
-        crate::tc::bridge::from_old::check_published(unit).map_err(anyhow::Error::msg)?;
+        crate::tc::bridge::from_old::check_published(unit, checked).map_err(anyhow::Error::msg)?;
     }
     Ok((unit, report))
 }
@@ -503,43 +506,135 @@ mod checker_choice_tests {
         assert!(!on());
     }
 
+    /// Every pair of verdicts: what the new checker declines is compared with
+    /// nothing, and nothing is compared but under `Both`.
     #[test]
-    fn both_compares_fake_observations_but_does_not_force_declined_ones() {
-        use super::checker_results_agree;
-        use crate::tc::Declined;
-        // Signature, ordered diagnostics, and unit reads are independent observations.
-        let old = ("signature", "warning:1:2", [3, 5]);
-        assert!(checker_results_agree(Ok(old), || old));
-        assert!(!checker_results_agree(Ok(("different", old.1, old.2)), || old));
-        assert!(!checker_results_agree(Ok((old.0, "warning:2:3", old.2)), || old));
-        assert!(!checker_results_agree(Ok((old.0, old.1, [3, 6])), || old));
-        assert!(checker_results_agree::<()>(Err(Declined::NotBuilt), || panic!("declined")));
+    fn both_fails_a_unit_of_two_verdicts() {
+        use super::verdicts_agree;
+        use crate::tc::{Declined, Stop};
+        let declined = Ok(Err(Stop::Declined(Declined::Expression)));
+        for (answer, with_accepted, with_refused) in [
+            (Ok(Ok(())), true, false),
+            (Ok(Err(Stop::Error)), false, true),
+            (declined, true, true),
+            (Err("not converted".to_string()), false, false),
+        ] {
+            for (accepted, agrees) in [(true, with_accepted), (false, with_refused)] {
+                let agree = |choice| verdicts_agree(choice, "Unit.res", &answer, accepted).is_ok();
+                assert_eq!(agree(CheckerChoice::Both), agrees, "{answer:?} {accepted}");
+                assert!(agree(CheckerChoice::New));
+            }
+        }
     }
 }
 
-/// O(1) on a decline; otherwise the cost of producing and comparing observations.
-/// The old observations are lazy: declined units need no canonicalization.
-fn checker_results_agree<T: PartialEq>(
-    new: Result<T, crate::tc::Declined>,
-    old: impl FnOnce() -> T,
-) -> bool {
-    match new {
-        Err(crate::tc::Declined::NotBuilt) => true,
-        Ok(new) => new == old(),
+/// What the new checker says of a unit: what it published, or why it did not
+/// check the unit to its end. The outer error is a fault of the bridge.
+type CheckerAnswer =
+    std::result::Result<std::result::Result<crate::tc::segment::Segment, crate::tc::Stop>, String>;
+
+/// Give a unit to the new checker, before today's checks it: its answer, or
+/// what stopped the bridge. Logged by name for `scripts/tc_coverage.py`.
+/// Under `Old` it is not called: that costs one load and one branch a unit.
+#[cold]
+fn offer_unit_to_checker<'a, S>(
+    unit: &CheckUnit<'a>,
+    syntax: UnitSyntax<'a, S>,
+) -> CheckerAnswer
+where
+    crate::tc::unit::Items<'a>: From<&'a S>,
+{
+    use crate::tc::Stop;
+    use crate::tc::unit::{Items, Opens, Unit};
+    let CheckUnit { filename, registry, module_name, file_config, .. } = *unit;
+    let options = file_config.apply(unit.options);
+    let items = Items::from(syntax.tree);
+    let answer = crate::tc::bridge::units::check_unit(
+        &Unit {
+            name: module_name.unwrap_or_default(),
+            arena: syntax.arena,
+            items,
+            has_interface: matches!(items, Items::Implementation(_))
+                && unit.has_interface.unwrap_or_else(|| source_has_interface(unit.options, filename)),
+            opens: Opens {
+                nopervasives: file_config.nopervasives(unit.options),
+                modules: &file_config.open_modules(unit.options),
+            },
+        },
+        || {
+            let type_ctx = TypeContext::new(std::sync::Arc::new(unit_id_generator()));
+            let env = unit_persistent_env(&type_ctx, registry, module_name, &options);
+            (type_ctx, env)
+        },
+    );
+    match &answer {
+        Ok(Ok(_)) => log::debug!(target: "rescript_checker", "tc-checked {filename}"),
+        Ok(Err(Stop::Error)) => log::debug!(target: "rescript_checker", "tc-refused {filename}"),
+        Ok(Err(Stop::Declined(reason))) => {
+            log::debug!(target: "rescript_checker", "tc-declined {reason:?} {filename}");
+        }
+        Err(error) => log::debug!(target: "rescript_checker", "tc-failed {filename} {error}"),
+    }
+    #[cfg(test)]
+    let answer = checker_probe::pass(answer);
+    answer
+}
+
+/// What the new checker answered for the last unit of this thread, and an
+/// answer to give for the next one: how the tests of `tc::driver_tests` see
+/// that a compile asks it and compares.
+#[cfg(test)]
+pub(crate) mod checker_probe {
+    use std::cell::RefCell;
+    pub(crate) type Answer = Result<Result<(), crate::tc::Stop>, String>;
+    thread_local! {
+        static LAST: RefCell<Option<Answer>> = const { RefCell::new(None) };
+        static NEXT: RefCell<Option<Answer>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn pass(answer: super::CheckerAnswer) -> super::CheckerAnswer {
+        let said = match &answer {
+            Ok(Ok(_)) => Ok(Ok(())),
+            Ok(Err(stop)) => Ok(Err(*stop)),
+            Err(error) => Err(error.clone()),
+        };
+        LAST.set(Some(said));
+        match NEXT.take() {
+            Some(next) => next.map(|next| next.map(|()| Default::default())),
+            None => answer,
+        }
+    }
+
+    /// The answer since the last call, `None` when the checker was not asked.
+    pub(crate) fn last() -> Option<Answer> {
+        LAST.take()
+    }
+
+    pub(crate) fn answer_next(answer: Answer) {
+        NEXT.set(Some(answer));
     }
 }
 
-/// O(1) per unit, before the old checker can emit warnings or publish anything.
-/// No successful new result exists in R0; Both's comparison is consequently empty.
-fn offer_unit_to_checker(choice: CheckerChoice, filename: &str) {
-    if choice == CheckerChoice::Old {
-        return;
+/// Under `Both`: a unit the new checker answered for has today's verdict. The
+/// new checker reports no error itself, so a difference is a failure of the
+/// unit. O(1).
+fn verdicts_agree(
+    choice: CheckerChoice,
+    filename: &str,
+    offered: &std::result::Result<std::result::Result<(), crate::tc::Stop>, String>,
+    accepted: bool,
+) -> std::result::Result<(), String> {
+    use crate::tc::Stop;
+    if choice != CheckerChoice::Both {
+        return Ok(());
     }
-    let new = crate::tc::check_unit();
-    let Err(reason) = new;
-    log::debug!(target: "rescript_checker", "tc-declined {reason:?} {filename}");
-    if choice == CheckerChoice::Both {
-        assert!(checker_results_agree(new.map(|never| match never {}), || ()));
+    match (offered, accepted) {
+        (Err(error), _) => Err(format!("{filename}: {error}")),
+        (Ok(Ok(())), false) => Err(format!("{filename}: the new checker accepts what today's refuses")),
+        (Ok(Err(Stop::Error)), true) => {
+            Err(format!("{filename}: the new checker refuses what today's accepts"))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -1139,6 +1234,8 @@ fn preprocess_signature_for_typecheck_with_source(
     };
 
     if file_config.no_builtin_ppx(options) {
+        let mut signature = signature;
+        ppx::prepare_signature_without_ppx(&mut signature, arena);
         Ok(signature)
     } else {
         arena.set_builtin_spice(options.builtin_spice());
@@ -1458,8 +1555,12 @@ fn type_mod_error_to_anyhow(
         suppress_info_style,
     );
     // The snippets the report re-parsed printed their parser warnings first
-    // (`Error_message_utils.Parser.parse_source`, Location.prerr_warning).
-    let reparse_warnings = format_reparse_warnings(type_ctx);
+    // (`Error_message_utils.Parser.parse_source`, Location.prerr_warning),
+    // as did the checks the typer and the report ran last
+    // (`Ctype.subtype` in `print_extra_type_clash_help`,
+    // error_message_utils.ml:770).
+    let reparse_warnings = format_check_warnings(type_ctx, arena, source, filename)
+        + &format_reparse_warnings(type_ctx);
     let error = if reparse_warnings.is_empty() {
         error
     } else {
@@ -1486,6 +1587,35 @@ fn type_mod_error_to_anyhow(
         .into(),
         Err(error) => error,
     }
+}
+
+/// The warnings checks printed after the typer last reported its own, as
+/// `Location.prerr_warning` prints them.
+fn format_check_warnings(
+    type_ctx: &TypeContext,
+    arena: &ParseArena,
+    source: &str,
+    filename: &str,
+) -> String {
+    let warnings = type_ctx.take_recorded_warnings();
+    if warnings.is_empty() {
+        return String::new();
+    }
+    let config = type_ctx.report_warning_config();
+    let mut output = String::new();
+    for (loc, warning) in warnings {
+        if !config.is_active(&warning) {
+            continue;
+        }
+        let is_error = config.is_error(&warning);
+        let warning = TypeCoreWarning {
+            loc,
+            warning,
+            is_error,
+        };
+        output.push_str(&format_compiler_warning_report(arena, source, filename, &warning));
+    }
+    output
 }
 
 /// The parser warnings of the snippets an error report re-parsed, at their
@@ -2911,6 +3041,20 @@ fn type_mod_error_to_anyhow_styled(
         }
         TypeModError::InconsistentConstraint { loc, trace } => UserDiagnostic::new(
             format_inconsistent_constraint_report(type_ctx, arena, source, filename, *loc, trace),
+            2,
+        )
+        .into(),
+        TypeModError::RefusedExternal { error } => {
+            ppx_error_to_anyhow((**error).clone(), arena, source, filename)
+        }
+        TypeModError::ReservedInlinePrimitive { loc } => UserDiagnostic::new(
+            format_compiler_error_report(
+                arena,
+                source,
+                filename,
+                *loc,
+                "\"#rescript-inline\" is reserved for @inline constants",
+            ),
             2,
         )
         .into(),
@@ -6482,6 +6626,8 @@ pub fn run_implementation_frontend(
     };
 
     let structure = if file_config.no_builtin_ppx(options) {
+        let mut structure = structure;
+        ppx::prepare_structure_without_ppx(&mut structure, parser.arena_mut());
         structure
     } else {
         // OCaml `Ast_config.process_str` marks the leading `@@config` before
@@ -6611,7 +6757,7 @@ fn compile_source_to_js_with_options_inner(
         CheckUnit { filename, options, registry: None,
             module_name: current_unit_name.as_deref(), file_config: &file_config,
             frontend_warning_specs: &frontend_warning_specs, derived_plans: true,
-            mode: crate::types::context::CheckMode::from_env() },
+            mode: crate::types::context::CheckMode::from_env(), has_interface: None },
         UnitSyntax::new(parser.arena(), &structure, options),
         (parser.arena().plans().item_count() > 0).then_some(&fallback as &dyn Fn() -> Result<GeneralSyntax<Structure>>),
         |tctx, env, syntax| {
@@ -6785,9 +6931,21 @@ fn compile_source_to_js_with_options_inner(
     // OCaml compiler/ml/typemod.ml:1769-1776 forces delayed checks before
     // compiler/core/js_implementation.ml:148-156 prints `-dtyped-sexp`; Rust
     // typedtree-only runs must therefore flush value-usage checks before the dump.
-    tctx.flush_value_usage_checks();
+    let delayed = tctx.flush_value_usage_checks();
     let delayed_warnings = &tctx.warnings[delayed_type_warning_start..];
     attempt_output.warnings(arena, source, filename, delayed_warnings);
+    if let Err(error) = delayed {
+        let suppress_info_style =
+            !tctx.warnings.is_empty() && !crate::parser::code_frame::should_enable_color();
+        return Err(type_mod_error_to_anyhow(
+            error.into(),
+            type_ctx,
+            arena,
+            source,
+            filename,
+            suppress_info_style,
+        ));
+    }
     // `Warnings.check_fatal` only runs at lam_compile_main.ml:420 (or right
     // after typing for typedtree/cmi-only runs, js_implementation.ml:158-159),
     // so a fatal typing warning still lets Translmod report its warnings.
@@ -7152,12 +7310,17 @@ fn compile_source_to_js_with_options_inner(
 fn build_name_based_coercion(
     impl_sig: &crate::types::decl::Signature,
     intf_sig: &crate::types::decl::Signature,
+    env: crate::types::typedtree::EnvRef,
 ) -> crate::types::typedtree::ModuleCoercion {
     use crate::types::decl::{AliasPresence, ModuleType, SignatureItem, ValueKind};
     use crate::types::includemod::is_runtime_component;
     use crate::types::typedtree::{EnvRef, ModuleCoercion, PrimitiveCoercion};
 
-    fn module_type_coercion(impl_mty: &ModuleType, intf_mty: &ModuleType) -> ModuleCoercion {
+    fn module_type_coercion(
+        impl_mty: &ModuleType,
+        intf_mty: &ModuleType,
+        env: EnvRef,
+    ) -> ModuleCoercion {
         match (impl_mty, intf_mty) {
             (
                 ModuleType::MtyAlias(pres_impl, impl_path),
@@ -7200,7 +7363,7 @@ fn build_name_based_coercion(
                 // structural coercions (compiler/ml/includemod.ml:253-292,
                 // 329-342), so an interface can hide fields inside an exported
                 // module without leaking the implementation block shape.
-                build_name_based_coercion(impl_sig, intf_sig)
+                build_name_based_coercion(impl_sig, intf_sig, env)
             }
             (
                 ModuleType::MtyFunctor {
@@ -7212,7 +7375,7 @@ fn build_name_based_coercion(
                     ..
                 },
             ) => {
-                let result = module_type_coercion(impl_result, intf_result);
+                let result = module_type_coercion(impl_result, intf_result, env);
                 if matches!(result, ModuleCoercion::Tcoerce_none) {
                     ModuleCoercion::Tcoerce_none
                 } else {
@@ -7284,6 +7447,7 @@ fn build_name_based_coercion(
                             ModuleCoercion::Tcoerce_primitive(PrimitiveCoercion {
                                 pc_desc: (**prim).clone(),
                                 pc_type: sig_desc.val_type,
+                                pc_env: env,
                                 pc_loc: impl_desc.val_loc,
                                 pc_id: *impl_id,
                             })
@@ -7294,7 +7458,7 @@ fn build_name_based_coercion(
                 (
                     SignatureItem::SigModule(_, sig_md, _),
                     SignatureItem::SigModule(_, impl_md, _),
-                ) => module_type_coercion(&impl_md.md_type, &sig_md.md_type),
+                ) => module_type_coercion(&impl_md.md_type, &sig_md.md_type, env),
                 _ => ModuleCoercion::Tcoerce_none,
             };
             coercions.push((pos, coercion));
@@ -7655,7 +7819,9 @@ fn compute_raw_implementation_coercion(
     // least filters the export block to the interface's exported items, so
     // functors and other implementation-only items stay out of the module
     // export block.
-    inclusion_result.unwrap_or_else(|_| build_name_based_coercion(impl_sig, &target_sig))
+    inclusion_result.unwrap_or_else(|_| {
+        build_name_based_coercion(impl_sig, &target_sig, type_ctx.store_typed_env(env))
+    })
 }
 
 /// Make the unit's own interface loadable: add the source directory to the
@@ -7673,7 +7839,11 @@ fn load_interface_unit(
     if !pers.load_path_contains(&source_dir) {
         pers.add_load_path(source_dir);
     }
-    let _ = pers.find_pers_struct(module_name, type_ctx);
+    if pers.is_compiling_module(module_name) {
+        pers.load_own_interface(module_name, type_ctx);
+    } else {
+        let _ = pers.find_pers_struct(module_name, type_ctx);
+    }
 }
 
 /// Output of [`run_interface_frontend`].
@@ -7872,7 +8042,7 @@ pub fn typecheck_interface_source(
         CheckUnit { filename, options, registry: None,
             module_name: current_unit_name.as_deref(), file_config: &file_config,
             frontend_warning_specs: &frontend_warning_specs, derived_plans: true,
-            mode: crate::types::context::CheckMode::from_env() },
+            mode: crate::types::context::CheckMode::from_env(), has_interface: Some(false) },
         // An interface has no derived item that can fall back.
         UnitSyntax::new(parser.arena(), &signature, options),
         None,
@@ -7955,7 +8125,8 @@ pub fn typecheck_interface_source(
         ));
     }
     // js_implementation.ml:64 `Delayed_checks.force_delayed_checks ()`.
-    tctx.flush_value_usage_checks();
+    // A signature has no pattern, so no delayed check of one can fail.
+    let _: Result<(), _> = tctx.flush_value_usage_checks();
     attempt_output.warnings(parser.arena(), source, filename, &tctx.warnings);
     if ppx_warnings_have_errors || type_warnings_have_errors(&tctx.warnings) {
         return Err(UserDiagnostic::new(String::new(), 2).into());
@@ -8027,24 +8198,31 @@ fn build_load_path(options: &CompilerOptions) -> Vec<PathBuf> {
     build_load_path_with_display(options).0
 }
 
+type LoadPathKey = (Option<PathBuf>, Vec<PathBuf>, Option<&'static FsPath>);
+type LoadPathEntry = (
+    LoadPathKey,
+    std::sync::Arc<Vec<PathBuf>>,
+    std::sync::Arc<Vec<PathBuf>>,
+);
+thread_local! {
+    /// The load paths [`shared_load_path_with_display`] built on this thread.
+    static LOAD_PATHS: std::cell::RefCell<Vec<LoadPathEntry>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Drop this thread's cached load paths.
+pub fn release_thread_caches() {
+    LOAD_PATHS.with(|cache| cache.borrow_mut().clear());
+}
+
 /// Load path shared by modules with the same compiler options, built once
 /// per worker thread. Normalizing every include path again for each
 /// in-process module allocated thousands of paths per module.
 fn shared_load_path_with_display(
     options: &CompilerOptions,
 ) -> (std::sync::Arc<Vec<PathBuf>>, std::sync::Arc<Vec<PathBuf>>) {
-    type Key = (Option<PathBuf>, Vec<PathBuf>, Option<&'static FsPath>);
-    type Entry = (
-        Key,
-        std::sync::Arc<Vec<PathBuf>>,
-        std::sync::Arc<Vec<PathBuf>>,
-    );
-    thread_local! {
-        static CACHE: std::cell::RefCell<Vec<Entry>> =
-            const { std::cell::RefCell::new(Vec::new()) };
-    }
     let cwd = crate::process_cwd::current_dir().ok();
-    CACHE.with(|cache| {
+    LOAD_PATHS.with(|cache| {
         let mut cache = cache.borrow_mut();
         if let Some((_, paths, display)) =
             cache.iter().find(|((runtime, includes, entry_cwd), _, _)| {
@@ -9537,7 +9715,7 @@ pub fn typecheck_interface_source_in_process(
         registry,
     )?;
     if frontend.warnings_fatal {
-        return Err(UserDiagnostic::new(String::new(), 2).into());
+        return Err(UserDiagnostic::new(result.warnings, 2).into());
     }
     Ok(result)
 }
@@ -9624,7 +9802,7 @@ pub fn compile_source_in_process(
     // Like the direct compile: a frontend warning configured as an error fails
     // the compilation once type checking has reported its own diagnostics.
     if warnings_fatal {
-        return Err(UserDiagnostic::new(String::new(), 2).into());
+        return Err(UserDiagnostic::new(result.warnings, 2).into());
     }
     Ok(result)
 }
@@ -10072,11 +10250,17 @@ pub fn compile_preprocessed_structure_in_process_with_signature_hook(
     finish_preprocessed_structure_in_process_from_js_boundary(pre_js, options, js_registry)
 }
 
+/// The stamps of a unit, clear of those of the predefined types: a context
+/// that starts among them takes a declaration of its own for `int`.
+fn unit_id_generator() -> IdGenerator {
+    IdGenerator::with_start_stamp(crate::ident::UNIT_STAMP_OFFSET + OCAML_NON_PREDEF_STAMP_START)
+}
+
 /// A fresh type context with the stamp counter where OCaml's starts.
 /// Cost: one context allocation/setup per unit attempt.
 fn fresh_type_context() -> TypeContext {
     crate::ident::Ident::set_current_time(OCAML_NON_PREDEF_STAMP_START);
-    let id_gen = IdGenerator::with_start_stamp(OCAML_NON_PREDEF_STAMP_START);
+    let id_gen = unit_id_generator();
     // Match OCaml's Parmatch.extra_pat which eagerly calls Ident.create "+"
     // at module initialization, consuming stamp 1000 before any compilation.
     let _ = id_gen.next_stamp();
@@ -10109,6 +10293,26 @@ fn in_process_type_check_context<'a>(
         apply_leading_warning_attribute_options(&mut tctx, frontend_warning_specs);
     }
     apply_file_config_warning_options(&mut tctx, file_config);
+    let pers_env = unit_persistent_env(type_ctx, registry, module_name, options);
+    tctx.set_persistent_env(pers_env);
+    let env = initial_type_env(
+        &mut tctx,
+        &file_config.open_modules(options),
+        file_config.nopervasives(options),
+        module_name,
+    );
+    (tctx, env)
+}
+
+/// The persistent environment a unit is checked in: the registry's units, the
+/// load path and what the unit can see. `options` are the unit's effective
+/// ones.
+fn unit_persistent_env(
+    type_ctx: &TypeContext,
+    registry: Option<&ModuleRegistry>,
+    module_name: Option<&str>,
+    options: &CompilerOptions,
+) -> PersistentEnv {
     let mut pers_env = registry.map_or_else(PersistentEnv::new, PersistentEnv::from_registry);
     pers_env.set_visible_package_roots(options.visible_package_roots.clone());
     let (load_path, load_path_display) = shared_load_path_with_display(options);
@@ -10120,14 +10324,7 @@ fn in_process_type_check_context<'a>(
     pers_env.set_jsx_module(options.jsx_module.clone());
     pers_env.set_nopervasives(options.nopervasives);
     pers_env.set_compiling_module(module_name.map(str::to_owned));
-    tctx.set_persistent_env(pers_env);
-    let env = initial_type_env(
-        &mut tctx,
-        &file_config.open_modules(options),
-        file_config.nopervasives(options),
-        module_name,
-    );
-    (tctx, env)
+    pers_env
 }
 
 /// Borrowed inputs prepared once per unit, not passed down a node walk.
@@ -10142,6 +10339,9 @@ struct CheckUnit<'a> {
     frontend_warning_specs: &'a [ppx::WarningAttributeSpec],
     derived_plans: bool,
     mode: crate::types::context::CheckMode,
+    /// Whether the implementation has an interface; `None` when only the disk
+    /// can say. Read by the new checker alone.
+    has_interface: Option<bool>,
 }
 
 /// The syntax one attempt of a unit is checked from: the unit's first tree,
@@ -10217,6 +10417,8 @@ struct AttemptOutput {
     publication: AttemptPublication,
     mode: crate::types::context::CheckMode,
     signature_report: Option<Box<crate::cmi::signature_check::PreparedReport>>,
+    /// What the new checker published of the unit; `None` under `Old`.
+    checked: Option<std::rc::Rc<crate::tc::segment::Segment>>,
     #[cfg(feature = "test-hooks")]
     force_unexplained_failure: bool,
 }
@@ -10226,6 +10428,7 @@ impl AttemptOutput {
     fn new(mode: crate::types::context::CheckMode) -> Self {
         Self {
             stderr: Vec::new(), publication: AttemptPublication::Pending, mode, signature_report: None,
+            checked: None,
             #[cfg(feature = "test-hooks")]
             force_unexplained_failure: false,
         }
@@ -10333,13 +10536,25 @@ fn type_structure_two_modes<S, T, R>(
         -> crate::types::typemod::TypeModResult<T>,
     mut finish: impl for<'a> FnMut(&'a TypeContext, TypeCheckContext<'a>,
         crate::types::typemod::TypeModResult<(T, Env)>, UnitSyntax<'a, S>, &mut AttemptOutput) -> Result<R>,
-) -> (TypeContext, Result<R>) {
+) -> (TypeContext, Result<R>)
+where
+    for<'b> crate::tc::unit::Items<'b>: From<&'b S>,
+{
     use crate::types::context::CheckMode;
     let CheckUnit { filename, options, .. } = unit;
-    offer_unit_to_checker(options.checker, filename);
+    let offered = (options.checker != CheckerChoice::Old).then(|| offer_unit_to_checker(&unit, first));
+    // Shared by the attempts, each of which publishes today's signature anew.
+    let (offered, published) = match offered {
+        Some(Ok(Ok(segment))) => (Some(Ok(Ok(()))), Some(std::rc::Rc::new(segment))),
+        Some(Ok(Err(stop))) => (Some(Ok(Err(stop))), None),
+        Some(Err(error)) => (Some(Err(error)), None),
+        None => (None, None),
+    };
     let mut attempt = CheckAttempt { mode: unit.mode, derived_plans: unit.derived_plans };
     // Owned here once made, so every later attempt borrows it.
     let mut general: Option<GeneralSyntax<S>> = None;
+    // Where the attempt before stopped numbering its location scopes.
+    let mut resume_scopes = None;
     loop {
         let syntax = match &general {
             Some(general) => UnitSyntax {
@@ -10352,12 +10567,9 @@ fn type_structure_two_modes<S, T, R>(
         crate::perf_counters::record_check_attempt();
         let type_ctx = fresh_type_context();
         type_ctx.set_location_namespace(&options.location_identity(filename));
-        // The unit's syntax takes the first scope of every attempt. Its arena
-        // keeps the scope it was given, and each attempt's context counts
-        // scopes from the start again: a later attempt must not give that
-        // scope to an arena it parses, such as a module checked from source.
-        let unit_scope = type_ctx.fresh_location_scope();
-        syntax.arena.declaration_location_scope(|| unit_scope);
+        if let Some(next) = resume_scopes {
+            type_ctx.resume_location_scopes(next);
+        }
         type_ctx.defer_attempt_counters();
         // The environment setup and type checking of this attempt, binding
         // `$tctx` and `$typed`. A macro rather than a closure, so that a build
@@ -10398,6 +10610,7 @@ fn type_structure_two_modes<S, T, R>(
                 Ok(syntax) => general = Some(syntax),
                 Err(error) => return (type_ctx, Err(error)),
             }
+            resume_scopes = Some(type_ctx.next_location_scope());
             drop(type_ctx);
             attempt = next;
             continue;
@@ -10408,12 +10621,19 @@ fn type_structure_two_modes<S, T, R>(
             // Dropped in dependency order before constructing the next attempt.
             drop(typed);
             drop(tctx);
+            resume_scopes = Some(type_ctx.next_location_scope());
             drop(type_ctx);
             crate::perf_counters::record_explain_rerun();
             attempt = attempt.after(AttemptRetry::Explain).expect("a Success attempt can be explained");
             continue;
         }
+        if let Some(offered) = &offered
+            && let Err(difference) = verdicts_agree(options.checker, filename, offered, typed.is_ok())
+        {
+            return (type_ctx, Err(anyhow::Error::msg(difference)));
+        }
         let mut reports = AttemptOutput::new(attempt.mode);
+        reports.checked.clone_from(&published);
         #[cfg(feature = "test-hooks")]
         {
             reports.force_unexplained_failure = attempt.mode == CheckMode::Success
@@ -10434,6 +10654,7 @@ fn type_structure_two_modes<S, T, R>(
             && (output.is_err() || type_ctx.unexplained_unify_failure())
         {
             drop(output);
+            resume_scopes = Some(type_ctx.next_location_scope());
             drop(type_ctx);
             crate::perf_counters::record_explain_rerun();
             attempt = attempt.after(AttemptRetry::Explain).expect("a Success attempt can be explained");
@@ -10492,7 +10713,7 @@ pub fn typecheck_structure_for_tooling(
         CheckUnit { filename, options, registry: Some(registry),
             module_name: Some(module_name), file_config: &file_config,
             frontend_warning_specs: &frontend_warning_specs, derived_plans: true,
-            mode: crate::types::context::CheckMode::from_env() },
+            mode: crate::types::context::CheckMode::from_env(), has_interface: None },
         // Tooling parses derived code as syntax: nothing to fall back from.
         UnitSyntax::new(arena, structure, options),
         None,
@@ -10545,7 +10766,7 @@ pub fn typecheck_signature_for_tooling(
         CheckUnit { filename, options, registry: Some(registry),
             module_name: Some(module_name), file_config: &file_config,
             frontend_warning_specs: &frontend_warning_specs, derived_plans: true,
-            mode: crate::types::context::CheckMode::from_env() },
+            mode: crate::types::context::CheckMode::from_env(), has_interface: Some(false) },
         UnitSyntax::new(arena, signature, options),
         None,
         |tctx, env, syntax| transl_signature(tctx, env, syntax.arena, syntax.tree),
@@ -10689,7 +10910,7 @@ fn compile_until_js(
             module_name: Some(module_name), file_config: &file_config,
             frontend_warning_specs: &frontend_warning_specs,
             derived_plans: options.derived_path.plans_off().is_none(),
-            mode: crate::types::context::CheckMode::from_env() },
+            mode: crate::types::context::CheckMode::from_env(), has_interface: Some(has_interface) },
         UnitSyntax::new(arena, structure, options),
         fallback,
         |tctx, env, syntax| type_structure(tctx, env, syntax.arena, syntax.tree),
@@ -10870,7 +11091,16 @@ fn compile_until_js(
     }
     // typemod.ml:1769-1776 forces the delayed usage checks before Lambda
     // translation, as the file compile does.
-    tctx.flush_value_usage_checks();
+    if let Err(error) = tctx.flush_value_usage_checks() {
+        return Err(in_process_typed_unit_error(
+            error.into(),
+            type_ctx,
+            arena,
+            &source,
+            filename,
+            &tctx.warnings,
+        ));
+    }
     let mut located_warnings = None;
     if !place_location_free_warnings(arena, warning_locations, &mut located_warnings, &mut tctx.warnings) {
         return Err(LocationRetry::Warning.into());
@@ -11010,7 +11240,7 @@ fn compile_until_js(
         // nodes, but keep the result private until all validation has passed.
         let pers_struct = if options.publish_in_process_signature {
             let _publication_guard = crate::perf_counters::SignaturePublication::begin();
-            let (signature, report) = publish_signature(&internal_env, options, module_name, filename, type_ctx, arena, publication)?;
+            let (signature, report) = publish_signature(&internal_env, options, module_name, filename, type_ctx, arena, publication, attempt_output.checked.as_deref())?;
             attempt_output.signature_report(report)?;
             signature
         } else { None };
@@ -11775,7 +12005,7 @@ pub fn typecheck_preprocessed_signature_in_process(
         CheckUnit { filename, options, registry: Some(registry),
             module_name: Some(module_name), file_config: &file_config,
             frontend_warning_specs: &frontend_warning_specs, derived_plans: true,
-            mode: crate::types::context::CheckMode::from_env() },
+            mode: crate::types::context::CheckMode::from_env(), has_interface: Some(false) },
         // An interface has no derived item that can fall back.
         UnitSyntax::new(arena, signature, options),
         None,
@@ -11864,7 +12094,8 @@ pub fn typecheck_preprocessed_signature_in_process(
         ));
     }
     // js_implementation.ml:64 `Delayed_checks.force_delayed_checks ()`.
-    tctx.flush_value_usage_checks();
+    // A signature has no pattern, so no delayed check of one can fail.
+    let _: Result<(), _> = tctx.flush_value_usage_checks();
     let mut located_warnings = None;
     if !place_location_free_warnings(arena, warning_locations, &mut located_warnings, &mut tctx.warnings) {
         return Err(LocationRetry::Warning.into());
@@ -12031,6 +12262,7 @@ pub fn typecheck_preprocessed_signature_in_process(
         type_ctx,
         arena,
         SignaturePublicationMode::Eager,
+        attempt_output.checked.as_deref(),
     )?;
     attempt_output.signature_report(signature_report)?;
 
@@ -12059,7 +12291,7 @@ mod tests {
     #[test]
     fn two_mode_attempts_keep_only_the_final_check() {
         assert_eq!(std::mem::size_of::<super::CheckAttempt>(), 2);
-        assert_eq!(std::mem::size_of::<super::AttemptOutput>(), 5 * std::mem::size_of::<usize>());
+        assert_eq!(std::mem::size_of::<super::AttemptOutput>(), 6 * std::mem::size_of::<usize>());
         assert_eq!(std::mem::size_of::<super::CheckUnit<'_>>(), 10 * std::mem::size_of::<usize>());
         assert_eq!(std::mem::size_of::<super::UnitSyntax<'_, super::Structure>>(), 3 * std::mem::size_of::<usize>());
         for (source, attempts) in [("let x = 1", 1), ("let x: bool = 1", 2)] {
@@ -12073,7 +12305,7 @@ mod tests {
                 super::CheckUnit { filename: "Attempt.res", options: &options,
                     registry: Some(&super::ModuleRegistry::new()), module_name: Some("Attempt"),
                     file_config: &Default::default(), frontend_warning_specs: &[], derived_plans: true,
-                    mode: crate::types::context::CheckMode::Success },
+                    mode: crate::types::context::CheckMode::Success, has_interface: Some(false) },
                 super::UnitSyntax::new(parser.arena(), &structure, &options),
                 None,
                 |tctx, env, syntax| {
@@ -12114,7 +12346,7 @@ mod tests {
                     super::CheckUnit {
                         filename: "TenThousand.res", options: &options, registry: None,
                         module_name: None, file_config: &Default::default(),
-                        frontend_warning_specs: &[], derived_plans: true, mode: first_mode,
+                        frontend_warning_specs: &[], derived_plans: true, mode: first_mode, has_interface: Some(false),
                     },
                     super::UnitSyntax::new(parser.arena(), &structure, &options), None,
                     |tctx, env, syntax| {
@@ -12200,7 +12432,7 @@ mod tests {
                     super::CheckUnit {
                         filename: "Fallback.res", options: &options, registry: None,
                         module_name: Some("Fallback"), file_config: &Default::default(),
-                        frontend_warning_specs: &[], derived_plans: true, mode,
+                        frontend_warning_specs: &[], derived_plans: true, mode, has_interface: Some(false),
                     },
                     super::UnitSyntax::new(parser.arena(), &structure, &options),
                     Some(&fallback),
@@ -12256,7 +12488,7 @@ mod tests {
             super::CheckUnit {
                 filename: "Fallback.res", options: &options, registry: None, module_name: None,
                 file_config: &Default::default(), frontend_warning_specs: &[], derived_plans: true,
-                mode: crate::types::context::CheckMode::Success,
+                mode: crate::types::context::CheckMode::Success, has_interface: Some(false),
             },
             super::UnitSyntax::new(parser.arena(), &structure, &options),
             None,
@@ -12321,7 +12553,7 @@ mod tests {
             let (_, result) = super::type_structure_two_modes(
                 super::CheckUnit {
                     filename: "Fallback.res", options: &options, registry: None, module_name: None,
-                    file_config: &Default::default(), frontend_warning_specs: &[], derived_plans: true, mode,
+                    file_config: &Default::default(), frontend_warning_specs: &[], derived_plans: true, mode, has_interface: Some(false),
                 },
                 super::UnitSyntax::new(parser.arena(), &structure, &options),
                 Some(&fallback),
@@ -12353,7 +12585,7 @@ mod tests {
             super::CheckUnit {
                 filename: "Published.res", options: &options, registry: None, module_name: None,
                 file_config: &Default::default(), frontend_warning_specs: &[], derived_plans: true,
-                mode: crate::types::context::CheckMode::Success,
+                mode: crate::types::context::CheckMode::Success, has_interface: Some(false),
             },
             super::UnitSyntax::new(parser.arena(), &structure, &options), None,
             |tctx, env, syntax| super::type_structure(tctx, env, syntax.arena, syntax.tree),
@@ -12434,7 +12666,7 @@ mod tests {
                 super::CheckUnit {
                     filename: "Locations.res", options: &options, registry: None,
                     module_name: None, file_config: &Default::default(),
-                    frontend_warning_specs: &[], derived_plans: true, mode: CheckMode::Success,
+                    frontend_warning_specs: &[], derived_plans: true, mode: CheckMode::Success, has_interface: Some(false),
                 },
                 super::UnitSyntax::new(parser.arena(), &structure, &options), None,
                 |tctx, env, syntax| super::type_structure(tctx, env, syntax.arena, syntax.tree),
@@ -12466,7 +12698,7 @@ mod tests {
                 super::CheckUnit {
                     filename: "NonGeneralizable.res", options: &options,
                     registry: None, module_name: None, file_config: &Default::default(),
-                    frontend_warning_specs: &[], derived_plans: true, mode,
+                    frontend_warning_specs: &[], derived_plans: true, mode, has_interface: Some(false),
                 },
                 super::UnitSyntax::new(parser.arena(), &structure, &options),
                 None,
@@ -12509,7 +12741,7 @@ mod tests {
                     super::CheckUnit {
                         filename: "Warnings.res", options: &options,
                         registry: None, module_name: Some("Warnings"), file_config: &Default::default(),
-                        frontend_warning_specs: &[], derived_plans: true, mode,
+                        frontend_warning_specs: &[], derived_plans: true, mode, has_interface: Some(false),
                     },
                     super::UnitSyntax::new(parser.arena(), &structure, &options),
                     None,
@@ -12523,7 +12755,7 @@ mod tests {
                             assert!(crate::types::ctype::unify(ctx, &mut tctx.unify_state, left, right).is_err());
                         }
                         let result = super::type_structure(tctx, env, syntax.arena, syntax.tree);
-                        tctx.flush_value_usage_checks();
+                        tctx.flush_value_usage_checks().expect("no pattern of the fixture is absent");
                         result
                     },
                     |ctx, tctx, typed, _, _reports| {
@@ -12751,6 +12983,170 @@ mod tests {
         assert!(warnings.contains("Warning number 21"), "{warnings}");
     }
 
+    /// CHECKER_DEPARTURES M: the example of a missing case holds a dict
+    /// pattern and a case has a guard. The warning gives no example, as
+    /// OCaml's does (parmatch.ml:2135), which prints a ">> Fatal error" line
+    /// first, so no fixture can hold these.
+    #[test]
+    fn a_dict_pattern_in_a_missing_case_beside_a_guard_gives_no_example() {
+        let none = "You forgot to handle a possible case here, though we don't have more information on the value.";
+        let warnings = |source: &str| {
+            let options = super::CompilerOptions {
+                nopervasives: true,
+                ..Default::default()
+            };
+            super::compile_source_in_process(
+                source,
+                "Dict.res",
+                "Dict",
+                &options,
+                &crate::cmi::persistent_env::ModuleRegistry::new(),
+                false,
+                None,
+            )
+            .expect("compiles")
+            .warnings
+        };
+        for source in [
+            // Below a tuple, beside a private row and beside a variant.
+            "module M: {type t = private [> #A]} = {type t = [#A]}\nlet f = (d: dict<int>, p: M.t, n) => switch (d, p) {\n| (dict{\"k\": ?Some(x)}, #A) if n => x\n| (dict{\"k\": ?_}, #A) => 0\n}\n",
+            "type t = A | B\nlet f = (d: dict<int>, p: t, n) => switch (d, p) {\n| (dict{\"k\": ?Some(x)}, A) if n => x\n| (dict{\"k\": ?_}, A) => 0\n}\n",
+            // Alone, below a constructor, below a tag, in an array.
+            "let f = (x: dict<int>, n) => switch x {\n| dict{\"b\": _} if n => 0\n| dict{\"b\": _} => 1\n}\n",
+            "let f = (x: option<dict<int>>, n) => switch x {\n| None if n => 0\n| Some(dict{\"b\": 1}) => 1\n| None => 2\n}\n",
+            "let f = (x: [#A(dict<int>) | #B], n) => switch x {\n| #A(dict{\"b\": 1}) => 1\n| #B if n => 0\n| #B => 2\n}\n",
+            "let f = (x: array<dict<int>>, n) => switch x {\n| [dict{\"b\": 1}] => 1\n| [] if n => 0\n| _ if n => 0\n| [] => 2\n}\n",
+        ] {
+            let warnings = warnings(source);
+            assert_eq!(warnings.matches("Warning number 8").count(), 1, "{source}{warnings}");
+            assert!(warnings.contains(none), "{source}{warnings}");
+        }
+    }
+
+    /// THREE_TREES 11.4, "forms where OCaml's program does not run": OCaml's
+    /// compiler stops on each of these, so no fixture can hold them.
+    #[test]
+    fn an_exception_with_no_written_field_is_its_constructor() {
+        let options = super::CompilerOptions { nopervasives: true, ..Default::default() };
+        let js = super::compile_source_to_js_with_options(
+            r#"
+exception E({p?: int, q?: bool})
+exception F({mutable p?: int})
+module M = { exception G({p?: int}) }
+type ext = ..
+type ext += H({p?: int})
+external raise: exn => 'a = "%raise"
+let e = E({})
+let g = M.G({})
+let h = H({})
+let thrown = () => raise(E({}))
+let read = () => switch E({}) { | E({?p}) => p | _ => Some(1) }
+let written = () => switch F({}) { | F(r) => { r.p = Some(2); r.p } | _ => None }
+"#,
+            "Exn.res",
+            &options,
+        )
+        .expect("compiles");
+        let text: String = js.split_whitespace().collect::<Vec<_>>().join(" ");
+        for expected in [
+            "let e = { RE_EXN_ID: E };",
+            "let g = { RE_EXN_ID: G };",
+            "let h = { RE_EXN_ID: H };",
+            "throw { RE_EXN_ID: E, Error: new Error() };",
+            ".p = 2;",
+        ] {
+            assert!(text.contains(expected), "{expected} in {js}");
+        }
+        assert!(!text.contains("throw undefined") && !text.contains("let e;"), "{js}");
+    }
+
+    /// CHECKER_DEPARTURES O-1: OCaml's compiler stops on both
+    /// (`Matching.comp_exit`), so no fixture can hold them.
+    #[test]
+    fn a_match_with_an_exit_and_no_target_is_compiled_as_partial() {
+        let js = |source: &str| {
+            let options = super::CompilerOptions {
+                nopervasives: true,
+                ..Default::default()
+            };
+            super::compile_source_to_js_with_options(source, "Exit.res", &options)
+                .expect("compiles")
+        };
+        // The check gave up: `#c(_)` without the key "k" matches no case, and
+        // the last case has a guard.
+        let gave_up = js(r#"
+type k3 = K3_0x | K3_1x | K3_2x
+type pv = [#a | #b | #c(int) | #d(bool)]
+let f = (d: dict<int>, y: (bool, k3), x: pv, n: bool) => switch (d, y, x) {
+  | (dict{"k": (1 | 5 | -1 | 2)}, ((true | false), (K3_0x | K3_1x | K3_2x)), (#c(_) | #d((true | false)))) => 0
+  | (dict{"k": _}, ((true | false), (K3_0x | K3_1x | K3_2x)), #c(_)) => 1
+  | (dict{"k": _}, ((true | false), (K3_0x | K3_1x | K3_2x)), #d((true | false))) => 2
+  | (dict{"l": 0, "k": _}, _, _) => 3
+  | (dict{"l": 5, "k": _}, ((true | false), _), (#c(_) | #a | #b)) => 4
+  | (_, ((true | false), (K3_0x | K3_1x | K3_2x)), (#a | #b)) => 5
+  | (_, ((true | false), (K3_0x | K3_1x | K3_2x)), #d((true | false))) if n => 6
+}
+"#);
+        assert!(gave_up.contains("return 6"), "{gave_up}");
+        assert!(gave_up.contains("Match_failure"), "{gave_up}");
+        // Every value has a case, and the check knows it. The match compiler
+        // does not, so it leaves a `Match_failure` that no value comes to.
+        let complete = js(r#"
+let f = (d: dict<bool>, x: [#x | #y(bool) | #z], n: bool) => switch (d, x) {
+  | (_, #y(true | false)) => 0
+  | (dict{"k": ?Some(_)}, (#x | #z)) if n => 1
+  | (dict{"k": ?None}, (#x | #z)) => 2
+  | (_, (#x | #z)) => 3
+  | (dict{"k": ?None}, #y(true | false)) => 4
+  | (dict{"k": ?Some(true | false)}, #y(true | false)) if n => 5
+}
+"#);
+        assert!(complete.contains("return 3"), "{complete}");
+    }
+
+    /// Such a match is compiled twice, and the matches in its actions and
+    /// guards are not compiled again with it: they are terms by then.
+    #[test]
+    fn nested_matches_with_an_exit_and_no_target_are_compiled_twice_each() {
+        use crate::raw_lambda::matching::COMPILES;
+        let compiles = |levels: u32| {
+            let mut inner = "n".to_string();
+            for level in 0..levels {
+                let (guard, action) = if level % 2 == 0 { ("n", inner.as_str()) } else { (inner.as_str(), "n") };
+                inner = format!(
+                    r#"switch (d, x) {{
+  | (_, #y(true | false)) => n
+  | (dict{{"k": ?Some(_)}}, (#x | #z)) if {guard} => {action}
+  | (dict{{"k": ?None}}, (#x | #z)) => n
+  | (_, (#x | #z)) => n
+  | (dict{{"k": ?None}}, #y(true | false)) => n
+  | (dict{{"k": ?Some(true | false)}}, #y(true | false)) if n => n
+}}"#
+                );
+            }
+            let source = format!("let f = (d: dict<bool>, x: [#x | #y(bool) | #z], n: bool) => {inner}");
+            let run = move || {
+                let options = super::CompilerOptions {
+                    nopervasives: true,
+                    ..Default::default()
+                };
+                super::compile_source_to_js_with_options(&source, "Exit.res", &options).expect("compiles");
+                COMPILES.get()
+            };
+            std::thread::Builder::new()
+                .stack_size(256 << 20)
+                .spawn(run)
+                .expect("a thread")
+                .join()
+                .expect("compiles")
+        };
+        // The parameters of `f` are matches too.
+        let without = compiles(0);
+        for levels in [1, 2, 10, 20] {
+            assert_eq!(compiles(levels) - without, 2 * levels, "{levels} levels");
+        }
+    }
+
     /// typecore.ml's `labels_missing`: a literal of a record whose labels
     /// are all optional misses none, and one with required labels still
     /// lists every required label it leaves out, in declaration order.
@@ -12779,6 +13175,74 @@ mod tests {
         )
         .expect_err("misses b and d");
         assert!(err.contains("Some required record fields are missing: b d."), "{err}");
+    }
+
+    /// The place and the message of the error that refuses `source`, compiled
+    /// as `Cyclic.res`, as the build prints them without colours.
+    fn refusal(source: &str) -> (String, String) {
+        let options = super::CompilerOptions {
+            nopervasives: true,
+            ..Default::default()
+        };
+        let error = super::compile_source_in_process(
+            source,
+            "Cyclic.res",
+            "Cyclic",
+            &options,
+            &crate::cmi::persistent_env::ModuleRegistry::new(),
+            false,
+            None,
+        )
+        .map(|_| ())
+        .expect_err(source);
+        let coloured = format!("{error:#}");
+        let mut parts = coloured.split('\u{1b}');
+        let mut text = parts.next().unwrap().to_string();
+        for part in parts {
+            text.push_str(part.split_once('m').unwrap().1);
+        }
+        let place = text.split("Cyclic.res:").nth(1).unwrap().lines().next().unwrap();
+        let message = text.trim_end().rsplit("\n\n").next().unwrap();
+        let message: Vec<_> = message.lines().map(str::trim).collect();
+        (place.to_string(), message.join("\n"))
+    }
+
+    /// CHECKER_DEPARTURES I: to compare `int` with the constraint `t2` is to
+    /// expand `t2`, which is `t1<int>`. OCaml's compiler overflows its stack
+    /// (ctype.ml:1267-1285), so no fixture can hold these.
+    #[test]
+    fn a_cycle_met_while_a_constraint_is_expanded_is_refused() {
+        assert_eq!(
+            refusal("type rec t1<'p0> = 'p0 constraint 'p0 = t2\nand t2 = t1<int>\n"),
+            (
+                "1:1-42".to_string(),
+                "The definition of t1 contains a cycle:\nt2".to_string()
+            )
+        );
+        assert_eq!(
+            refusal("type rec t2 = t1<int>\nand t1<'p0> = 'p0 constraint 'p0 = t2\n"),
+            (
+                "1:1-21".to_string(),
+                "The definition of t2 contains a cycle:\nt1<int>".to_string()
+            )
+        );
+    }
+
+    /// The same with a cycle longer than any fixed number of heads.
+    #[test]
+    fn a_cycle_through_a_constraint_and_25_aliases_is_refused() {
+        let mut source = "type rec t1<'p0> = 'p0 constraint 'p0 = a0\n".to_string();
+        for alias in 0..25 {
+            source.push_str(&format!("and a{alias} = a{}\n", alias + 1));
+        }
+        source.push_str("and a25 = t1<int>\n");
+        assert_eq!(
+            refusal(&source),
+            (
+                "1:1-42".to_string(),
+                "The definition of t1 contains a cycle:\na0".to_string()
+            )
+        );
     }
 
     /// ctype.ml `constructor_coercion`: a variant coercion that fails on an
@@ -13122,7 +13586,7 @@ mod tests {
         };
         let sig = vec![SignatureItem::SigModule(module_id, md, RecStatus::TrecNot)];
 
-        let coercion = build_name_based_coercion(&sig, &sig);
+        let coercion = build_name_based_coercion(&sig, &sig, crate::types::typedtree::EnvRef(0));
 
         assert!(matches!(coercion, ModuleCoercion::Tcoerce_none));
     }

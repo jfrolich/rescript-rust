@@ -125,6 +125,49 @@ impl Graph {
         self.instance_externals.clear();
     }
 
+    /// Forget the unit: the level and the trail as a new graph has them,
+    /// and the nodes, the list slots and the template pools cut back to
+    /// `prefix`, the lengths they had when the worker's predefined types
+    /// were made. A node below it is generic and is written by nobody, and
+    /// none has an arrow parameter. No speculation may be open. `mode` is the
+    /// caller's and `copy_generation` only grows. O(1) a pool; the pools
+    /// keep their capacity. The pattern names every field, so that a field
+    /// added later is decided here.
+    pub(crate) fn reset(&mut self, prefix: &super::unify::Prefix) {
+        assert_eq!(self.speculation_depth, 0, "open speculation at reset");
+        let Graph {
+            nodes,
+            lists,
+            params,
+            level,
+            mode: _,
+            trail,
+            speculation_depth: _,
+            work,
+            forward,
+            copy_generation: _,
+            template_nodes,
+            template_lists,
+            template_params,
+            template_pools,
+            template_externals,
+            instance_externals,
+        } = self;
+        nodes.truncate(prefix.nodes as usize);
+        lists.truncate(prefix.lists as usize);
+        params.clear();
+        forward.clear();
+        work.clear();
+        instance_externals.clear();
+        *level = 1;
+        trail.clear();
+        template_nodes.truncate(prefix.template_nodes as usize);
+        template_lists.truncate(prefix.template_lists as usize);
+        template_params.truncate(prefix.template_params as usize);
+        template_pools.truncate(prefix.template_pools as usize);
+        template_externals.truncate(prefix.template_externals as usize);
+    }
+
     /// Amortized O(1); each call allocates a distinct occurrence.
     pub fn push(&mut self, node: Node) -> Ty {
         assert!(self.nodes.len() < (1 << 30));
@@ -251,13 +294,28 @@ impl Graph {
         Self::compress(nodes, trail, depth, ty)
     }
 
-    /// O(links), at most two steps per link, out of line: follow the links
+    /// O(links), at most two steps per link, out of line: a link to the
+    /// representative, which nearly every one is, ends here with one load more
+    /// and nothing to write; a longer chain goes to [`Graph::compress_chain`].
+    #[cold]
+    #[inline(never)]
+    fn compress(nodes: &mut [Node], trail: &mut Vec<Change>, depth: usize, ty: Ty) -> Ty {
+        let next = Ty(nodes[ty.0 as usize].a);
+        if nodes[next.0 as usize].head != LINK {
+            #[cfg(test)]
+            super::steps::tick();
+            return next;
+        }
+        Self::compress_chain(nodes, trail, depth, ty)
+    }
+
+    /// O(links), at most two steps per link: follow the links
     /// from `ty` to the representative, then point every walked node that
     /// does not already point there at it, with an undo entry inside a
     /// speculation. Cold, so that the representative's path falls through.
     #[cold]
     #[inline(never)]
-    fn compress(nodes: &mut [Node], trail: &mut Vec<Change>, depth: usize, mut ty: Ty) -> Ty {
+    fn compress_chain(nodes: &mut [Node], trail: &mut Vec<Change>, depth: usize, mut ty: Ty) -> Ty {
         let mut root = ty;
         while nodes[root.0 as usize].tag() == LINK {
             #[cfg(test)]

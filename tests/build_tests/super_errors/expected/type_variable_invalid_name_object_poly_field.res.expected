@@ -1,0 +1,13 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/type_variable_invalid_name_object_poly_field.res[0m:[2m2:12-28[0m
+
+  1 [2m│[0m type o = {"f": '\"1a". '\"1a" => '\"1a"}
+  [1;31m2[0m [2m│[0m let x: o = [1;31m{"f": x => x + 1}[0m
+  3 [2m│[0m 
+
+  This has type: [1;31m{"f": int => int}[0m
+  But it's expected to have type: [1;33mo[0m
+  
+  Types for field [1;33m"f"[0m are incompatible:
+  Field [1;33m"f"[0m in the passed object has type [1;31mint => int[0m, but is expected to have type [1;33m'a. 'a => 'a[0m.

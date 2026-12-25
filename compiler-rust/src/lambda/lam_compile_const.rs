@@ -4,13 +4,13 @@
 //! Extracted from `lam_compile.rs` for organization.
 
 use super::js_exp_make::{
-    js_expr_no_side_effects, poly_var_tag_access, poly_var_value_access, pure_indexed_block_item,
+    poly_var_tag_access, poly_var_value_access, pure_indexed_block_item,
     pure_record_field_item,
 };
 use super::lam_compile::{LambdaCompiler, pointer_info_comment_text};
 use crate::cmi::persistent_env::CmjExportConstant;
 use crate::js_ir::arena::{Expr, ExprKind, JsArena};
-use crate::js_ir::build::exp as E;
+use crate::js_ir::build::{exp as E, expression_has_no_side_effects};
 use crate::js_ir::op::{Kind, MutableFlag, Number};
 use crate::js_ir::{BinOp, ModuleId};
 use crate::lambda::lam_compat::FieldDbgInfo;
@@ -169,16 +169,11 @@ impl LambdaCompiler {
             return None;
         }
 
-        let resolver = &self.module_path_resolver;
-        let constants = super::lam_compile::cached_cmj_table(
-            &mut self.cmj_constant_cache,
-            module.id.name(),
-            || {
-                resolver
-                    .as_ref()
-                    .and_then(|resolver| resolver.module_cmj_export_constants(module.id.name()))
-            },
-        )?;
+        let resolver = self.module_path_resolver.as_ref();
+        let constants = &mut self.asked.ask(&module.id).constants;
+        let constants = constants
+            .get_or_insert_with(|| resolver?.module_cmj_export_constants(module.id.name()))
+            .as_ref()?;
         let constant = constants.get(field_name).copied()?;
         Some(Self::cmj_export_constant_expr(constant, &mut self.j))
     }
@@ -211,7 +206,7 @@ impl LambdaCompiler {
             FieldDbgInfo::Record { name }
             | FieldDbgInfo::RecordInline { name }
             | FieldDbgInfo::RecordExtension { name } => {
-                pure_record_field_item(&self.j, target, name, idx).unwrap_or_else(|| {
+                pure_record_field_item(&mut self.j, target, name, idx).unwrap_or_else(|| {
                     // OCaml `record_access` keeps the field position in
                     // `Static_index` so `js_pass_flatten_and_mark_dead` can
                     // substitute projections from materialized blocks
@@ -232,7 +227,6 @@ impl LambdaCompiler {
             }
             FieldDbgInfo::PolyVarTag => poly_var_tag_access(target, &mut self.j),
             FieldDbgInfo::PolyVarContent => poly_var_value_access(target, &mut self.j),
-            FieldDbgInfo::VariantTag => indexed(&mut self.j, "TAG", None),
             // OCaml `variant_access` delegates to `record_access`, preserving
             // the position metadata (compiler/core/js_exp_make.ml:414-415).
             FieldDbgInfo::Variant => indexed(&mut self.j, &format!("_{}", idx), Some(idx)),
@@ -251,7 +245,7 @@ impl LambdaCompiler {
         value: Expr,
     ) -> Expr {
         let j = &mut self.j;
-        if js_expr_no_side_effects(j, target)
+        if expression_has_no_side_effects(j, target)
             && matches!(
                 j.ek(target),
                 ExprKind::Array(_, _) | ExprKind::CamlBlock(_, _, _)

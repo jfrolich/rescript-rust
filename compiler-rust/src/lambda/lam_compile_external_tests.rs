@@ -760,51 +760,47 @@ fn js_pass_pipeline_preserves_dict_has_in_operator_through_typeof() {
     let mut j = JsArena::new();
     let dict = Ident::create_local("dict");
     let result = Ident::create_local("result");
-    let deps = apply_js_shake_pass(apply_js_flatten_and_mark_dead_pass(
-        apply_js_tailcall_inline_pass(apply_external_shadow_pass(apply_js_flatten_pass(
-            DepsProgram {
-                program: Program::new_in(
-                    vec![
-                        JS::variable(
-                            VarDecl {
-                                ident: dict,
-                                value: Some(JE::new(
-                                    ExprKind::Object(test_props(vec![], &mut j)),
-                                    &mut j,
-                                )),
-                                property: LetKind::Strict,
-                                ident_info: IdentInfo::default(),
-                            },
+    let deps = apply_js_flatten_pass(DepsProgram {
+        program: Program::new_in(
+            vec![
+                JS::variable(
+                    VarDecl {
+                        ident: dict,
+                        value: Some(JE::new(
+                            ExprKind::Object(test_props(vec![], &mut j)),
                             &mut j,
-                        ),
-                        JS::variable(
-                            VarDecl {
-                                ident: result,
-                                value: Some(JE::new(
-                                    ExprKind::Typeof(JE::new(
-                                        ExprKind::In(
-                                            JE::string("key1", &mut j),
-                                            JE::var(dict, &mut j),
-                                        ),
-                                        &mut j,
-                                    )),
-                                    &mut j,
-                                )),
-                                property: LetKind::Strict,
-                                ident_info: IdentInfo::default(),
-                            },
-                            &mut j,
-                        ),
-                    ],
-                    vec![result],
-                    std::mem::take(&mut j),
+                        )),
+                        property: LetKind::Strict,
+                        ident_info: IdentInfo::default(),
+                    },
+                    &mut j,
                 ),
-                modules: vec![],
-                side_effect: None,
-            },
-        ))),
-        false,
-    ));
+                JS::variable(
+                    VarDecl {
+                        ident: result,
+                        value: Some(JE::new(
+                            ExprKind::Typeof(JE::new(
+                                ExprKind::In(JE::string("key1", &mut j), JE::var(dict, &mut j)),
+                                &mut j,
+                            )),
+                            &mut j,
+                        )),
+                        property: LetKind::Strict,
+                        ident_info: IdentInfo::default(),
+                    },
+                    &mut j,
+                ),
+            ],
+            vec![result],
+            std::mem::take(&mut j),
+        ),
+        modules: vec![],
+        side_effect: None,
+    });
+    let assignable = Default::default();
+    let deps = apply_js_tailcall_inline_pass(deps, &assignable);
+    let deps = apply_js_flatten_and_mark_dead_pass(deps, &assignable, false);
+    let deps = apply_js_shake_pass(apply_external_shadow_pass(deps));
     let rendered = print_deps_program(&deps, None);
     assert!(
         rendered.contains("typeof (\"key1\" in dict)"),
@@ -867,7 +863,9 @@ fn dynamic_import_only_possible_required_modules_still_mark_effects_like_ocaml()
 }
 
 #[test]
-fn required_modules_skip_dead_pure_external_bindings_like_printer() {
+fn required_modules_read_dead_declarations_like_ocaml() {
+    // js_fold_basic.ml:31-49 reads every declaration, whatever its status. A
+    // dead one at the top level is gone by then: the shake drops it.
     let mut compiler = LambdaCompiler::new();
     let dead_info = IdentInfo {
         used_stats: UsedStats::DeadPure,
@@ -896,10 +894,8 @@ fn required_modules_skip_dead_pure_external_bindings_like_printer() {
 
     let modules = compiler.collect_required_modules(&block);
 
-    assert!(
-        modules.is_empty(),
-        "dead pure bindings are omitted by the printer, so they must not keep module deps"
-    );
+    let names: Vec<_> = modules.iter().map(|module| module.sort_name()).collect();
+    assert_eq!(names, ["./x"]);
 }
 
 #[test]
@@ -943,8 +939,8 @@ fn sorts_external_module_dependencies_by_module_name() {
     let modules = compiler.collect_required_modules(&block);
 
     assert_eq!(modules.len(), 2);
-    assert_eq!(module_sort_name(&modules[0]), "react-intl");
-    assert_eq!(module_sort_name(&modules[1]), "react/jsx-runtime");
+    assert_eq!(modules[0].sort_name(), "react-intl");
+    assert_eq!(modules[1].sort_name(), "react/jsx-runtime");
 }
 
 #[test]
@@ -984,8 +980,8 @@ fn sorts_required_modules_by_length_before_bytes() {
     let modules = compiler.collect_required_modules(&block);
 
     assert_eq!(modules.len(), 2);
-    assert_eq!(module_sort_name(&modules[0]), "mocha");
-    assert_eq!(module_sort_name(&modules[1]), "Test_utils");
+    assert_eq!(modules[0].sort_name(), "mocha");
+    assert_eq!(modules[1].sort_name(), "Test_utils");
 }
 
 #[test]
@@ -1439,4 +1435,32 @@ fn obj_polyvar_int_field_call_argument_is_bound() {
     assert_eq!(compiled.prelude.len(), 1, "the call is bound first");
     let printed = print_expr(&compiler.j, compiled.expr);
     assert!(printed.contains("switch (tmp)"), "{printed}");
+}
+
+/// `M.x()` and `import(M.y)`, in both orders, without inlining between
+/// modules: the call asks for `M` where it is compiled. In a whole program the
+/// inliner has asked for the module of every called member before that.
+#[test]
+fn a_called_member_asks_for_its_module_where_it_is_compiled() {
+    use crate::lambda::{ApInfo, ApplyStatus, FieldDbgInfo};
+    use crate::lambda::lam_primitive::ImportSource;
+    let id = Ident::create_persistent("M");
+    for call_first in [true, false] {
+        let mut compiler = LambdaCompiler::new();
+        assert!(!compiler.cross_module_inline);
+        let mut a = LamArena::new();
+        let module = a.global_module(id);
+        let info = FieldDbgInfo::Module { name: "x".into() };
+        let member = a.prim_raw(Primitive::Pfield(0, info), &[module], LamLoc::NONE);
+        let unit = a.unit();
+        let info = ApInfo { loc: LamLoc::NONE, status: ApplyStatus::Na };
+        let call = a.apply_raw(member, &[unit], info);
+        let source = ImportSource::ImportModule { module_: id, path: vec!["y".into()] };
+        let import = a.prim_raw(Primitive::Pimport(Box::new(source)), &[], LamLoc::NONE);
+        let (first, second) = if call_first { (call, import) } else { (import, call) };
+        let root = a.seq_raw(first, second);
+        compiler.compile_expr(&mut a, root);
+        let first = compiler.asked.log.first().map(|module| module.dynamic_import);
+        assert_eq!(first, Some(!call_first), "call_first={call_first}");
+    }
 }

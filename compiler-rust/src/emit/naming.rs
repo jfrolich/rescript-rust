@@ -44,7 +44,7 @@
 //! The deep-nesting test counts this work, including environment preparation.
 use super::{Unsupported, walk};
 use crate::ident::Ident;
-use crate::js_ir::printer::convert_ident_atom;
+use crate::js_ir::printer::{convert_ident_atom, finish_name};
 use crate::js_ir::walk::{Visitor, walk_block};
 use crate::js_ir::{
     ModulePathResolver,
@@ -52,6 +52,10 @@ use crate::js_ir::{
 };
 use crate::name::Name;
 use ahash::{AHashMap as HashMap, AHashSet as HashSet};
+
+fn spelled(name: &Option<Name>) -> &str {
+    name.as_ref().map_or("", |name| name.as_str())
+}
 
 #[derive(Clone, Default)]
 struct Group {
@@ -67,7 +71,12 @@ struct Scope {
 }
 #[derive(Default)]
 pub(super) struct Names {
-    printed: HashMap<Ident, Name>,
+    /// The variable of each identifier: an index of `names`. A hash map: the
+    /// JS IR stores an identifier per occurrence and gives a variable no index
+    /// of its own. This one is what every reader has after it.
+    index: HashMap<Ident, u32>,
+    /// The name of each variable, `None` for one that is not printed.
+    names: Vec<Option<Name>>,
     finishes: HashMap<Stmt, Name>,
     visible: HashMap<Ident, Name>,
     visible_groups: HashMap<Name, usize>,
@@ -77,7 +86,7 @@ pub(super) struct Names {
     free: HashMap<FunId, Vec<Ident>>,
     method_this: HashSet<FunId>,
     jsx_preserve: bool,
-    string_tasks: Vec<Expr>,
+    string_nodes: Vec<Expr>,
     steps: usize,
     budget: usize,
 }
@@ -92,10 +101,10 @@ impl Names {
         root: Expr,
         mut visit: impl FnMut(&mut Self, Expr) -> Result<(), Unsupported>,
     ) -> Result<(), Unsupported> {
-        let mut scratch = std::mem::take(&mut self.string_tasks);
+        let mut scratch = std::mem::take(&mut self.string_nodes);
         let result = walk::string_leaves(a, root, &mut scratch, |e| visit(self, e));
         scratch.clear();
-        self.string_tasks = scratch;
+        self.string_nodes = scratch;
         result
     }
     fn charge(&mut self, n: usize) -> Result<(), Unsupported> {
@@ -106,24 +115,48 @@ impl Names {
             Ok(())
         }
     }
-    pub(super) fn get(&self, id: &Ident) -> &str {
-        &self.printed[id]
+    #[cfg(test)]
+    fn get(&self, id: &Ident) -> &str {
+        self.name(self.index[id])
     }
 
-    pub(super) fn finish(&self, s: Stmt) -> &str {
-        &self.finishes[&s]
+    /// The variable of `id`, a new one without a name when the pass did not
+    /// meet it: it is not printed. One hash lookup.
+    pub(super) fn variable(&mut self, id: &Ident) -> u32 {
+        let next = self.names.len() as u32;
+        let variable = *self.index.entry(*id).or_insert(next);
+        if variable == next {
+            self.names.push(None);
+        }
+        variable
     }
 
-    /// A hole prefix longer than every printed name starting with the reserved
-    /// stem cannot collide with any local, global, import, or loop-finish name.
-    pub(super) fn raw_prefix_len(&self) -> usize {
-        self.printed
-            .values()
-            .chain(self.finishes.values())
-            .filter(|n| n.starts_with(super::raw::PREFIX))
-            .map(|n| n.len() + 1)
-            .max()
-            .unwrap_or(super::raw::PREFIX.len())
+    /// A variable no identifier of the program is. O(1).
+    pub(super) fn unbound(&mut self, name: Option<Name>) -> u32 {
+        self.names.push(name);
+        self.names.len() as u32 - 1
+    }
+
+    /// The names by variable, as [`super::builder_seal::Unit::name`] and the
+    /// printer read them: empty for one that is not printed.
+    pub(super) fn all(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.names.iter().map(spelled)
+    }
+
+    /// The name of `variable`. O(1).
+    pub(super) fn name(&self, variable: u32) -> &str {
+        spelled(&self.names[variable as usize])
+    }
+
+    /// The name of the cached bound of the range loop `s`, `None` when the
+    /// loop is not printed.
+    pub(super) fn finish(&self, s: Stmt) -> Option<Name> {
+        self.finishes.get(&s).copied()
+    }
+
+    /// The identifiers with their names, of those that have one.
+    fn printed(&self) -> impl Iterator<Item = (&Ident, Name)> {
+        self.index.iter().filter_map(|(id, variable)| Some((id, self.names[*variable as usize]?)))
     }
 
     fn base(&mut self, id: Ident) -> Name {
@@ -180,7 +213,8 @@ impl Names {
         Ok(name)
     }
     fn remember(&mut self, id: Ident, name: Name) -> Result<(), Unsupported> {
-        if let Some(old) = self.printed.insert(id, name)
+        let variable = self.variable(&id);
+        if let Some(old) = self.names[variable as usize].replace(name)
             && old != name
         {
             // The builder currently indexes names by Ident, not by occurrence.
@@ -401,7 +435,6 @@ impl Names {
             }
             ExprKind::CamlBlock(items, _, tag) => {
                 let (items, tag) = (a.exprs(items), a.tag(tag));
-                walk::block_supported(items, tag)?;
                 for (_, e) in walk::block_elements(a, items, tag) {
                     self.analyze_expr(a, e, defined, used)?;
                 }
@@ -480,7 +513,7 @@ impl Names {
         binding: Option<Ident>,
         top: bool,
     ) -> Result<(), Unsupported> {
-        let form = walk::function_form(a, f, top)?;
+        let form = walk::function_form(a, f, top);
         self.charge(self.free[&f].len())?;
         let mut ids = self.free[&f].clone();
         if let Some(id) = binding {
@@ -511,7 +544,7 @@ impl Names {
                     walk::FunctionForm::ArrowEmpty => {}
                     _ => self.block(
                         a,
-                        walk::function_body(a, a.stmts(info.body)),
+                        a.stmts(info.body),
                         false,
                         Some(info.return_unit),
                     )?,
@@ -555,7 +588,7 @@ impl Names {
     ) -> Result<(), Unsupported> {
         self.charge(1)?;
         match a.sk(s) {
-            StmtKind::Block(b) => self.block(a, a.stmts(b), false, None)?,
+            StmtKind::Block(b) => self.block(a, a.stmts(b), top, None)?,
             StmtKind::Variable(v) => {
                 let d = a.var(v);
                 match walk::prints_declaration(d) {
@@ -625,9 +658,9 @@ impl Names {
                         let StmtKind::ForRange(id) = a.sk(s) else {
                             unreachable!()
                         };
-                        let base = self.base(a.ident(a.for_range(id).ident));
+                        let base = finish_name(a.ident(a.for_range(id).ident).name_atom().as_str(), &mut String::new());
                         let stamp = -1 - self.finishes.len() as i32;
-                        let name = self.assign(Name::new(&format!("{base}_finish")), stamp)?;
+                        let name = self.assign(base, stamp)?;
                         if self.finishes.insert(s, name).is_some_and(|old| old != name) {
                             return Err(Unsupported(
                                 "range finish spelling differs between occurrences",
@@ -841,12 +874,20 @@ impl Tables {
     }
 
     /// `Names::add` for an imported module: as `add`, but stamp zero is
-    /// named like any other stamp. Cost: as `add`.
+    /// named like any other stamp. Each slot is a module of its own, so a
+    /// second one of the same spelling gets the next name, where the pass,
+    /// which keys names by `Ident`, gives both the first one's (THREE_TREES
+    /// 11.4, "forms where OCaml's program does not run", 12). Cost: as `add`.
     pub(crate) fn add_module(&mut self, subject: Subject) -> Name {
         self.steps += 1;
         match self.visible[subject.slot as usize] {
             Some(name) => name,
-            None => self.name_visible(subject),
+            None => {
+                let group = self.slot_group(subject);
+                let row = self.groups[group as usize];
+                let first = row.scope != self.depth() || row.zero.is_none();
+                self.name_slot(subject, group, subject.stamp == 0 && first)
+            }
         }
     }
 
@@ -948,7 +989,14 @@ impl Tables {
     /// plus `assign`.
     fn name_visible(&mut self, subject: Subject) -> Name {
         let group = self.slot_group(subject);
-        let name = self.assign(group, subject.stamp == 0);
+        self.name_slot(subject, group, subject.stamp == 0)
+    }
+
+    /// `name_visible` with the slot's `group` in hand; with `zero` it is the
+    /// name of stamp zero in this scope. One push to `assigned` plus
+    /// `assign`.
+    fn name_slot(&mut self, subject: Subject, group: u32, zero: bool) -> Name {
+        let name = self.assign(group, zero);
         self.visible[subject.slot as usize] = Some(name);
         self.assigned.push(subject.slot);
         name
@@ -1223,12 +1271,12 @@ pub(crate) fn compare_with_pass(
         if !replayed.insert(*ident) {
             continue;
         }
-        if names.printed.get(ident) != Some(name) {
+        if names.index.get(ident).and_then(|variable| names.names[*variable as usize]) != Some(*name) {
             stats.name_differences += 1;
         }
     }
     stats.names_replayed = replayed.len();
-    for ident in names.printed.keys() {
+    for (ident, _) in names.printed() {
         if ident.stamp() == 0 && !module_set.contains(ident) {
             continue;
         }
@@ -1266,7 +1314,7 @@ pub(crate) fn pass_tables(
     let names = Names::collect(program, resolver, jsx_preserve)?;
     let mut free: Vec<Vec<Ident>> = names.free.values().cloned().collect();
     free.sort_unstable();
-    let mut printed: Vec<(Ident, Name)> = names.printed.iter().map(|(ident, name)| (*ident, *name)).collect();
+    let mut printed: Vec<(Ident, Name)> = names.printed().map(|(ident, name)| (*ident, name)).collect();
     printed.sort_unstable_by_key(|(ident, _)| *ident);
     Ok((free, printed))
 }
@@ -1323,20 +1371,11 @@ fn children(
         | ExprKind::Await(e)
         | ExprKind::Spread(e) => visit(e)?,
         ExprKind::StaticIndex(e, _, _) => visit(e)?,
-        ExprKind::Bin(crate::js_ir::op::BinOp::Eq, l, r) => {
-            walk::assignment_target(a, l)?;
-            visit(l)?;
-            visit(r)?;
-        }
-        ExprKind::Bin(op, l, r) => {
-            if let Some(target) = walk::nullish_target(a, op, l, r)? {
-                visit(target)?;
-            } else {
-                visit(l)?;
-                visit(r)?;
-            }
-        }
-        ExprKind::In(l, r) | ExprKind::Seq(l, r) | ExprKind::ArrayIndex(l, r) => {
+        // Of `x === null || x === undefined`, which prints as one test
+        // (js_dump.ml:811-820), both targets are read. Equal trees have the
+        // same variables and binders, so the second reserves what the first
+        // has reserved already and changes no name.
+        ExprKind::Bin(_, l, r) | ExprKind::In(l, r) | ExprKind::Seq(l, r) | ExprKind::ArrayIndex(l, r) => {
             visit(l)?;
             visit(r)?;
         }
@@ -1346,7 +1385,6 @@ fn children(
             visit(f)?;
         }
         ExprKind::Call(f, args, _) => {
-            walk::call_supported(a, f)?;
             visit(f)?;
             for e in a.exprs(args) {
                 visit(*e)?;
@@ -1372,14 +1410,13 @@ fn children(
         }
         ExprKind::CamlBlock(items, _, tag) => {
             let (items, tag) = (a.exprs(items), a.tag(tag));
-            walk::block_supported(items, tag)?;
             for (_, e) in walk::block_elements(a, items, tag) {
                 visit(e)?;
             }
         }
         ExprKind::RawJsCode(_) => {}
         ExprKind::Jsx(id) => {
-            let (jsx, form) = walk::jsx_form(a, id, jsx_preserve)?;
+            let (jsx, form) = walk::jsx_form(a, id, jsx_preserve);
             if matches!(form, walk::JsxForm::Runtime) {
                 visit(jsx.callee)?;
             }
@@ -1409,14 +1446,12 @@ fn children(
             }
         }
         ExprKind::TemplateLiteral(_) | ExprKind::JsonLiteral(_) => {}
-        ExprKind::InterpolatedTemplate(segments, values) => {
-            walk::template_supported(a.segments(segments).len(), a.exprs(values).len())?;
+        ExprKind::InterpolatedTemplate(_, values) => {
             for e in a.exprs(values) {
                 visit(*e)?;
             }
         }
-        ExprKind::TaggedTemplate(tag, strings, values) => {
-            walk::template_supported(a.tagged(strings).len(), a.exprs(values).len())?;
+        ExprKind::TaggedTemplate(tag, _, values) => {
             visit(tag)?;
             for e in a.exprs(values) {
                 visit(*e)?;
@@ -1474,39 +1509,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn block_shape_rejections_match_builder() {
-        use crate::js_ir::op::MutableFlag;
-        use crate::lambda::TagInfo;
-        let TagInfo::Constructor(mut constructor) = TagInfo::constructor("A", 1) else {
-            unreachable!()
-        };
-        constructor.runtime.tag.literal = crate::types::VariantLiteralTag::Float("0x1p0".into());
-        for (tag, reason) in [
-            (
-                TagInfo::poly_var("empty"),
-                "block literal: empty polymorphic variant",
-            ),
-            (
-                TagInfo::Constructor(constructor),
-                "block literal: float tag",
-            ),
-        ] {
-            let mut a = JsArena::new();
-            let items = a.expr_list(&[]);
-            let tag = a.tag_id(tag);
-            let e = a.expr(ExprKind::CamlBlock(items, MutableFlag::Immutable, tag));
-            let mut n = names();
-            assert_eq!(
-                n.analyze_expr(&a, e, &mut HashSet::new(), &mut HashSet::new()),
-                Err(Unsupported(reason))
-            );
-            assert_eq!(n.expr(&a, e), Err(Unsupported(reason)));
-            let allocator = oxc_allocator::Allocator::default();
-            let builder = super::super::build::Build::new(&allocator, &a, &n);
-            assert_eq!(builder.expr(e).err(), Some(Unsupported(reason)));
-        }
-    }
     #[test]
     fn suffixes_respect_other_bases_and_raw_globals() {
         let mut n = names();
@@ -1598,6 +1600,7 @@ mod tests {
                         let f = a.fun_id(FunInfo {
                             is_method: false,
                             params,
+                            loop_params: None,
                             body,
                             return_unit: false,
                             async_: false,
@@ -1823,7 +1826,7 @@ mod counterexample_tests {
     use super::*;
     use crate::ident::IdentFlags;
     use crate::js_ir::arena::{ForRangeInfo, FunInfo, JsProgram};
-    use crate::js_ir::op::MutableFlag;
+    use crate::js_ir::op::{BinOp, MutableFlag};
     use crate::lambda::lam_compat::LetKind;
 
     fn id(name: &str, stamp: i32) -> Ident {
@@ -1840,7 +1843,7 @@ mod counterexample_tests {
     }
     fn fun(a: &mut JsArena, params: &[Ident], body: &[Stmt], is_method: bool) -> Expr {
         let (params, body) = (a.ident_list(params), a.stmt_list(body));
-        let f = a.fun_id(FunInfo { is_method, params, body, return_unit: false, async_: false, directive: None });
+        let f = a.fun_id(FunInfo { is_method, params, loop_params: None, body, return_unit: false, async_: false, directive: None });
         a.expr(ExprKind::Fun(f))
     }
     fn define(a: &mut JsArena, id: Ident, value: Expr) -> Stmt {
@@ -1904,6 +1907,48 @@ mod counterexample_tests {
         assert_eq!((names.get(&param), names.get(&fresh)), ("param", "param$1"));
     }
 
+    /// `let v = []; [target === null || target === undefined]`, with the target
+    /// `v' => { let w = [v, v']; return [v'' => [v, v', w, v'']] }`: one tree
+    /// that binds variables, in functions of functions. No unit gives one: each
+    /// binder of a source is a variable of its own, and the import of Lambda
+    /// refuses a shared subtree with a binder (`bir/bridge.rs`). So the tree is
+    /// built here, once as one node and once as two.
+    #[test]
+    fn a_target_that_binds_and_prints_once_changes_no_name() {
+        let (v, outer, w, inner) = (id("v", 1), id("v", 2), id("w", 3), id("v", 4));
+        let target = |a: &mut JsArena| {
+            let result = read(a, &[v, outer, w, inner]);
+            let result = ret(a, result);
+            let nested = fun(a, &[inner], &[result], false);
+            let value = read(a, &[v, outer]);
+            let declared = define(a, w, value);
+            let result = crate::js_ir::build::exp::array(&[nested], MutableFlag::Immutable, a);
+            let result = ret(a, result);
+            fun(a, &[outer], &[declared, result], false)
+        };
+        let names = |targets: usize| {
+            let mut a = JsArena::new();
+            let first = target(&mut a);
+            let second = if targets == 2 { target(&mut a) } else { first };
+            assert!(crate::js_ir::equal::same_expression(&a, first, second));
+            let null = a.expr(ExprKind::Null);
+            let undefined = crate::js_ir::build::exp::undefined(false, &mut a);
+            let mut test = a.expr(ExprKind::Bin(BinOp::EqEqEq, first, null));
+            if targets != 0 {
+                let other = a.expr(ExprKind::Bin(BinOp::EqEqEq, second, undefined));
+                test = a.expr(ExprKind::Bin(BinOp::Or, test, other));
+            }
+            let value = read(&mut a, &[]);
+            let declared = define(&mut a, v, value);
+            let test = a.stmt(StmtKind::Exp(test));
+            let names = collect(a, vec![declared, test], vec![v]);
+            [v, outer, w, inner].map(|id| names.get(&id).to_string())
+        };
+        // Of a single test, of one node twice, of two nodes.
+        assert_eq!(names(0), ["v", "v$1", "w", "v$2"]);
+        assert_eq!((names(1), names(2)), (names(0), names(0)));
+    }
+
     #[test]
     fn a_recursive_inner_function_is_not_free_in_the_function_that_declares_it() {
         // Gap 1 (b): `let f = () => { let g = () => [g]; return [g] }; let g' = 1`.
@@ -1936,7 +1981,8 @@ mod counterexample_tests {
             let value = fun(&mut a, &[this, x], &[result], true);
             let declare = define(&mut a, m, value);
             let names = collect(a, vec![declare], vec![m]);
-            assert_eq!(names.printed.get(&this).map(|name| name.as_str()), used.then_some("o"));
+            let named = names.printed().find(|(id, _)| **id == this).map(|(_, name)| name.as_str());
+            assert_eq!(named, used.then_some("o"));
             assert_eq!(names.get(&x), "x");
         }
     }
@@ -1982,7 +2028,14 @@ mod counterexample_tests {
         let one = crate::js_ir::build::exp::int(1, &mut a);
         let declare_later = define(&mut a, later, one);
         let names = collect(a, vec![declare_n, loop_, declare_later], vec![n, later]);
-        assert_eq!((names.get(&i), names.finish(loop_), names.get(&later)), ("i", "i_finish", "i_finish$1"));
+        assert_eq!((names.get(&i), names.finish(loop_), names.get(&later)), ("i", Some(Name::new("i_finish")), "i_finish$1"));
+    }
+
+    #[test]
+    fn the_name_of_a_cached_bound_is_converted_after_its_suffix() {
+        for (name, finish) in [("i", "i_finish"), ("default", "default_finish"), ("a-b", "a$b_finish")] {
+            assert_eq!(finish_name(name, &mut "scratch".to_owned()).as_str(), finish);
+        }
     }
 
     #[test]

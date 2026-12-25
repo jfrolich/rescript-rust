@@ -37,6 +37,7 @@ use super::path::{NOPOS, Path, PathView};
 use super::printtyp::{Printtyp, print_out_module_type};
 use super::type_expr::{GENERIC_LEVEL, RowField, TypeDesc, TypeExprRef};
 use super::variant_runtime::{
+    ClassName,
     Block, BlockType, ConstructorCase, Instance, Layout, TaggedBlock, ValueShape,
 };
 use crate::parse_arena::ParseArena;
@@ -98,7 +99,11 @@ fn block_type_text(block_type: &BlockType) -> String {
         BlockType::Instance(Instance::Array(_)) => "Instance(Array)".to_string(),
         BlockType::Instance(Instance::Class {
             name, ancestors, ..
-        }) => format!("Instance({name} extends {ancestors:?})"),
+        }) => format!(
+            "Instance({} extends {:?})",
+            name.to_key(),
+            ancestors.iter().map(ClassName::to_key).collect::<Vec<_>>()
+        ),
         BlockType::Number
         | BlockType::String
         | BlockType::Bigint
@@ -155,9 +160,20 @@ struct NodeNumber {
     number: u32,
 }
 
+/// Slots of one block of [`NodeNumbers::blocks`].
+const BLOCK: usize = 1 << 10;
+
 #[derive(Default)]
 struct NodeNumbers {
-    tiers: [Vec<NodeNumber>; 3],
+    /// By node index, for the nodes of a compilation and of its store.
+    tiers: [Vec<NodeNumber>; 2],
+    /// Shared nodes, whose indices are the process's and not the unit's: by
+    /// index / [`BLOCK`], one more than the block of `blocks` that has their
+    /// slots, or 0. So a signature pays for the pages it reaches (and 4
+    /// bytes a page below its highest), not a slot for every node published
+    /// before it.
+    shared: Vec<u32>,
+    blocks: Vec<NodeNumber>,
     epoch: u32,
     variables: u32,
     structures: u32,
@@ -171,16 +187,29 @@ impl NodeNumbers {
         self.structures = 0;
     }
 
+    /// O(1) but for growth: the slot of shared node `index` in `blocks`.
+    fn shared_slot(&mut self, index: usize) -> usize {
+        let page = index / BLOCK;
+        if page >= self.shared.len() {
+            self.shared.resize(page + 1, 0);
+        }
+        if self.shared[page] == 0 {
+            self.blocks.resize(self.blocks.len() + BLOCK, NodeNumber::default());
+            self.shared[page] = (self.blocks.len() / BLOCK) as u32;
+        }
+        (self.shared[page] as usize - 1) * BLOCK + index % BLOCK
+    }
+
     /// Amortized O(1); table growth costs O(new slots), never hashes a node.
     fn number(&mut self, ty: TypeExprRef, variable: bool) -> (u32, bool) {
-        let (tier, index) = if ty.is_shared() {
-            (2, ty.shared_index() as usize)
+        let (table, index) = if ty.is_shared() {
+            let slot = self.shared_slot(ty.shared_index() as usize);
+            (&mut self.blocks, slot)
         } else if ty.is_store() {
-            (1, ty.store_index())
+            (&mut self.tiers[1], ty.store_index())
         } else {
-            (0, ty.index())
+            (&mut self.tiers[0], ty.index())
         };
-        let table = &mut self.tiers[tier];
         if index >= table.len() {
             table.resize((index + 1).next_power_of_two(), NodeNumber::default());
         }
@@ -950,6 +979,20 @@ let deep: Inner.Deep.v = (1, inner)
             let (_, steps) = type_text(&ctx, wide);
             assert!(steps <= 5 * 10000 + 3, "{steps}");
         }).unwrap().join().unwrap();
+    }
+
+    /// A shared node far up the process's pool costs its page, not a slot
+    /// for every node below it; two pages do not share a slot.
+    #[test]
+    fn a_shared_node_costs_its_page() {
+        use super::{BLOCK, NodeNumbers};
+        let mut numbers = NodeNumbers::default();
+        let far = 60_000 * BLOCK;
+        let slots = [far + 3, 3, far + BLOCK + 3, far + 4].map(|index| numbers.shared_slot(index));
+        assert_eq!(slots, [3, BLOCK + 3, 2 * BLOCK + 3, 4]);
+        assert_eq!(numbers.shared_slot(far + 3), 3);
+        assert_eq!(numbers.blocks.len(), 3 * BLOCK);
+        assert_eq!(numbers.shared.len(), 60_002);
     }
 
     #[test]

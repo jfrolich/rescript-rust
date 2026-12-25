@@ -16,6 +16,8 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 use crate::diagnostics::{Warning, WarningConfig};
 use crate::intern::StrIdx;
 
@@ -67,7 +69,7 @@ pub const ACCESSORS_VARIANT_RECORD_ARG_ERROR: &str = "@deriving(accessors) from 
 pub const AWAIT_NOT_ASYNC_CONTEXT_ERROR: &str = "Await on expression not in an async context";
 
 /// A warning raised by the builtin PPX.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PpxWarning {
     /// Where the warning is reported.
     pub loc: LocIdx,
@@ -85,7 +87,7 @@ pub struct WarningAttributeSpec {
 }
 
 /// A fatal builtin PPX error, with any warnings raised before it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PpxError {
     loc: Option<LocIdx>,
     message: String,
@@ -131,6 +133,11 @@ impl PpxError {
     /// Warnings raised before the error, to report alongside it.
     pub fn warnings(&self) -> &[PpxWarning] {
         &self.warnings
+    }
+
+    /// Take the warnings, for a caller that reports them itself.
+    pub fn take_warnings(&mut self) -> Vec<PpxWarning> {
+        std::mem::take(&mut self.warnings)
     }
 }
 
@@ -450,7 +457,8 @@ pub fn classify_js_exp(s: &str) -> JsExpClassification {
 }
 
 /// Classify a JavaScript statement fragment.
-/// This mirrors OCaml's `Classify_function.classify_stmt`.
+/// This mirrors OCaml's `Classify_function.classify_stmt`. Cost: one parse of
+/// `s`.
 pub fn classify_js_stmt(s: &str) -> JsStmtClassification {
     use oxc_allocator::Allocator;
     use oxc_parser::Parser;
@@ -460,7 +468,13 @@ pub fn classify_js_stmt(s: &str) -> JsStmtClassification {
     let source_type = SourceType::default();
     let parser_return = Parser::new(&allocator, s, source_type).parse();
 
-    if parser_return.diagnostics.is_empty() && parser_return.program.body.is_empty() {
+    // Flow has a directive such as `'use asm'` among the statements; oxc keeps
+    // it apart (compiler/ml/classify_function.ml:107-111).
+    let program = &parser_return.program;
+    if parser_return.diagnostics.is_empty()
+        && program.directives.is_empty()
+        && program.body.is_empty()
+    {
         JsStmtClassification::JsStmtComment
     } else {
         JsStmtClassification::JsStmtUnknown
@@ -1301,6 +1315,14 @@ macro_rules! validation_methods {
             if sweep_state!(self, $state).stopped {
                 return;
             }
+            // bs_ast_invariant.ml `emit_external_warnings`: the type checker
+            // checks a resolved FFI external in its resolved form
+            // (`check_resolved_attributes`), within its warning scope.
+            if let Some(PrimitiveRepr::PrimRefused { .. } | PrimitiveRepr::PrimFfi { .. }) =
+                &vd.pval_prim
+            {
+                return;
+            }
             // bs_ast_invariant.ml:119-142.
             if let Some(PrimitiveRepr::PrimName(byte_name)) = &vd.pval_prim {
                 let byte_name = arena.get_string(*byte_name);
@@ -1570,6 +1592,26 @@ fn mark_first_config_attribute<'a>(
     if let Some(attr) = attrs.find(|attr| arena.get_string(attr.0.txt) == "config") {
         arena.mark_used_attribute(attr);
     }
+}
+
+/// OCaml `Bs_ast_invariant.emit_external_warnings_on_resolved_external`: the
+/// warnings for a resolved FFI external, which the type checker reports when
+/// it types the declaration, within its warning scope
+/// (`Ast_external.resolve`). The structure and signature sweeps skip it.
+/// Adds them to `warnings` and returns the error the sweep raised, such as one
+/// for `@ocaml.deprecated`. O(attributes and type of `vd`).
+pub fn check_resolved_attributes(
+    vd: &ValueDescription,
+    arena: &ParseArena,
+    warnings: &mut Vec<PpxWarning>,
+) -> Option<PpxError> {
+    let mut sweep = UnusedAttributeSweep {
+        warnings,
+        stopped: false,
+        error: None,
+    };
+    super::ast_iter::walk_value_description(&mut sweep, arena, vd);
+    sweep.error
 }
 
 /// OCaml `Bs_ast_invariant.emit_external_warnings_on_structure`: the warnings
@@ -1881,14 +1923,29 @@ fn build_arg_type_specs(typ: &CoreType, arena: &ParseArena) -> (Vec<Param>, usiz
     (param_specs, arity)
 }
 
-fn params_is_single_extern_unit(params: &[Param]) -> bool {
-    matches!(
-        params,
-        [Param {
-            arg_type: Attr::ExternUnit,
-            ..
-        }]
-    )
+/// A `unit` argument is left out of the JS code, so property and index
+/// accesses would be missing their object, index or value
+/// (ast_external_process.ml, `reject_unit_arg`). The check is about the
+/// declared arguments, not the `unit` parameter `build_arg_type_specs`
+/// appends when every argument is a constant.
+fn reject_unit_arg(params: &[Param], attr: &str, loc: LocIdx) -> PpxResult<()> {
+    let declared = match params.split_last() {
+        Some((
+            Param {
+                arg_type: Attr::ExternUnit,
+                ..
+            },
+            rest,
+        )) if !rest.is_empty() && rest.iter().all(|p| matches!(p.arg_type, Attr::ArgCst(_))) => rest,
+        _ => params,
+    };
+    if declared.iter().any(|p| matches!(p.arg_type, Attr::ExternUnit)) {
+        return Err(PpxError::at_loc(
+            loc,
+            format!("Ill defined attribute @{attr} (unit argument is not allowed)"),
+        ));
+    }
+    Ok(())
 }
 
 fn params_first_arg_is_const(params: &[Param]) -> bool {
@@ -2398,14 +2455,10 @@ fn validate_external_attribute_errors(
     let vd_type = fixed_args_as_attributes(&vd_type, arena);
     let (args, result_type) = list_of_arrow(&vd_type, arena);
 
-    // OCaml `handle_external_in_stru`/`handle_external_in_sig` map the
-    // attributes with the builtin mapper before `encode_attributes_as_string`
-    // (ast_external.ml:29-39, 58-68), so payload checks see expanded payloads.
-    let mapped_attrs = rewrite_attributes(&vd.pval_attributes, arena);
-    validate_external_attribute_payload_errors(&mapped_attrs, prim_name.as_str(), arena)?;
+    validate_external_attribute_payload_errors(&vd.pval_attributes, prim_name.as_str(), arena)?;
 
     let desc = parse_external_attrs(
-        &mapped_attrs,
+        &vd.pval_attributes,
         prim_name.as_str(),
         args.is_empty(),
         vd.pval_loc,
@@ -2450,18 +2503,24 @@ fn validate_external_attribute_errors(
         ));
     }
 
-    if external_desc_is_plain_set_index(&desc) && arity != 3 {
-        return Err(PpxError::at_loc(
-            vd.pval_loc,
-            "Ill defined attribute @set_index (arity of 3)",
-        ));
+    if external_desc_is_plain_set_index(&desc) {
+        if arity != 3 {
+            return Err(PpxError::at_loc(
+                vd.pval_loc,
+                "Ill defined attribute @set_index (arity of 3)",
+            ));
+        }
+        reject_unit_arg(&params, "set_index", vd.pval_loc)?;
     }
 
-    if external_desc_is_plain_get_index(&desc) && arity != 2 {
-        return Err(PpxError::at_loc(
-            vd.pval_loc,
-            format!("Ill defined attribute @get_index (arity expected 2 : while {arity})"),
-        ));
+    if external_desc_is_plain_get_index(&desc) {
+        if arity != 2 {
+            return Err(PpxError::at_loc(
+                vd.pval_loc,
+                format!("Ill defined attribute @get_index (arity expected 2 : while {arity})"),
+            ));
+        }
+        reject_unit_arg(&params, "get_index", vd.pval_loc)?;
     }
 
     if !desc.mk_obj {
@@ -2528,6 +2587,7 @@ fn validate_external_attribute_errors(
                     "Ill defined attribute @set (two args required)",
                 ));
             }
+            reject_unit_arg(&params, "set", vd.pval_loc)?;
         } else if desc.set_name.is_some() {
             return Err(PpxError::at_loc(
                 vd.pval_loc,
@@ -2543,14 +2603,7 @@ fn validate_external_attribute_errors(
                 ));
             }
 
-            // OCaml Ast_external_process.external_desc_of_non_obj rejects `@get`
-            // externals with a single unit argument before emitting FFI metadata.
-            if params_is_single_extern_unit(&params) {
-                return Err(PpxError::at_loc(
-                    vd.pval_loc,
-                    "Ill defined attribute @get (unit argument is not allowed)",
-                ));
-            }
+            reject_unit_arg(&params, "get", vd.pval_loc)?;
         } else if desc.get_name.is_some() {
             return Err(PpxError::at_loc(
                 vd.pval_loc,
@@ -2579,7 +2632,7 @@ fn refine_arg_type(nolabel: bool, typ: &CoreType, arena: &ParseArena) -> Attr {
                 arena.mark_used_attribute(attr);
                 // Try int first (mirrors OCaml's is_single_int check first)
                 if let Some(i) = get_payload_int(payload, arena) {
-                    return Attr::ArgCst(Cst::ArgIntLit(i as i64));
+                    return Attr::ArgCst(Cst::ArgIntLit(i));
                 }
                 // Then a semantic string, then a `json` literal.
                 match checked(get_payload_string_or_json(payload, arena)) {
@@ -2810,7 +2863,8 @@ fn get_as_int_attr(attrs: &[Attribute], arena: &ParseArena) -> Option<i64> {
                             if matches!(suffix, Some('n')) {
                                 return None;
                             }
-                            let v = arena.get_string(*s).parse::<i64>().ok();
+                            let source = arena.get_string(*s);
+                            let v = crate::types::decl::parse_ocaml_int_literal(source);
                             if v.is_some() {
                                 arena.mark_used_attribute(attr);
                             }
@@ -3070,7 +3124,8 @@ fn map_row_fields_into_ints(row_fields: &[RowField], arena: &ParseArena) -> Vec<
                 // Check for @as(int) attribute
                 let value = match get_as_int_attr(attrs, arena) {
                     Some(v) => {
-                        counter = v + 1; // Next default value is one more
+                        // Next default value is one more
+                        counter = crate::types::decl::wrap_ocaml_int(v + 1);
                         v
                     }
                     None => {
@@ -4062,11 +4117,14 @@ fn return_wrapper_config_warning(
     }
 }
 
-/// Extract integer from attribute payload (mirrors OCaml's Ast_payload.is_single_int)
+/// Extract integer from attribute payload (mirrors OCaml's Ast_payload.is_single_int,
+/// whose `int_of_string` takes a radix prefix and `_`). The value keeps its 63
+/// bits, which signature inclusion compares; the lowering prints an int32
+/// (compiler/core/lam_compile_const.ml:70).
 fn get_payload_int_result(
     payload: &current::Payload,
     arena: &ParseArena,
-) -> PpxResult<Option<i32>> {
+) -> PpxResult<Option<i64>> {
     match payload {
         current::Payload::PStr(items) if items.len() == 1 => {
             if let StructureItemDesc::Pstr_eval(eval_inner) = &items[0].pstr_desc {
@@ -4078,11 +4136,9 @@ fn get_payload_int_result(
                     if matches!(suffix, Some('n')) {
                         return Ok(None);
                     }
-                    return arena
-                        .get_string(*name)
-                        .parse::<i32>()
+                    return crate::types::decl::parse_ocaml_int_literal(arena.get_string(*name))
                         .map(Some)
-                        .map_err(|_| PpxError::int_of_string_failure());
+                        .ok_or_else(PpxError::int_of_string_failure);
                 }
             }
             Ok(None)
@@ -4091,7 +4147,7 @@ fn get_payload_int_result(
     }
 }
 
-fn get_payload_int(payload: &current::Payload, arena: &ParseArena) -> Option<i32> {
+fn get_payload_int(payload: &current::Payload, arena: &ParseArena) -> Option<i64> {
     get_payload_int_result(payload, arena).ok().flatten()
 }
 
@@ -4389,10 +4445,6 @@ fn build_external_decl(desc: &ExternalDesc, prim_name: &str, arity: usize) -> Ex
     }
 }
 
-/// Check if a path string is a package-relative path (starts with "./" or "../").
-fn is_package_relative_path(s: &str) -> bool {
-    s.starts_with("./") || s.starts_with("../")
-}
 
 fn valid_js_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || c == '$'
@@ -4438,20 +4490,12 @@ fn validate_external_module_name(
     Ok(())
 }
 
-/// `External_ffi_types.check_decl`: validate a declaration; returns whether
-/// the binding refers to a package-relative path (which disables
-/// cross-module inlining). The checks mirror the historical per-runtime-shape
-/// checks exactly, including their asymmetries.
-fn check_decl(decl: &ExternalDecl, prim_name: &str, loc: LocIdx) -> PpxResult<bool> {
-    let mut xrelative = false;
-    let mut upgrade = |b: bool| {
-        if !xrelative {
-            xrelative = b;
-        }
-    };
+/// `External_ffi_types.check_decl`: validate a declaration. The checks mirror
+/// the historical per-runtime-shape checks exactly, including their
+/// asymmetries.
+fn check_decl(decl: &ExternalDecl, prim_name: &str, loc: LocIdx) -> PpxResult<()> {
     match &decl.module_ {
         Some(ModuleSource::ModuleItself) => {
-            upgrade(is_package_relative_path(prim_name));
             if prim_name.is_empty() {
                 return Err(PpxError::at_loc(loc, "empty name encountered"));
             }
@@ -4464,14 +4508,9 @@ fn check_decl(decl: &ExternalDecl, prim_name: &str, loc: LocIdx) -> PpxResult<bo
             match &decl.kind {
                 DeclKind::DeclVal { name } => {
                     if decl.effective_arity == 0 {
-                        upgrade(is_package_relative_path(name));
-                        if let Some(emn) = emn {
-                            upgrade(is_package_relative_path(&emn.bundle));
-                        }
                         validate_global_name(name, loc)?;
                     } else {
                         if let Some(emn) = emn {
-                            upgrade(is_package_relative_path(&emn.bundle));
                             validate_external_module_name(emn, Some(loc))?;
                         }
                         validate_global_name(name, loc)?;
@@ -4479,7 +4518,6 @@ fn check_decl(decl: &ExternalDecl, prim_name: &str, loc: LocIdx) -> PpxResult<bo
                 }
                 DeclKind::DeclNew { name } => {
                     if let Some(emn) = emn {
-                        upgrade(is_package_relative_path(&emn.bundle));
                         validate_external_module_name(emn, Some(loc))?;
                     }
                     validate_global_name(name, loc)?;
@@ -4492,7 +4530,7 @@ fn check_decl(decl: &ExternalDecl, prim_name: &str, loc: LocIdx) -> PpxResult<bo
             }
         }
     }
-    Ok(xrelative)
+    Ok(())
 }
 
 /// Result of encoding an external: new pval_prim and filtered attributes
@@ -4501,10 +4539,6 @@ pub struct EncodedExternal {
     pub pval_prim: Option<PrimitiveRepr>,
     /// The attributes left after removing the FFI attributes the encoding consumed.
     pub pval_attributes: Vec<Attribute>,
-    /// The FFI references a package-relative path, so the external must be
-    /// wrapped in `Pstr_include` to prevent cross-module inlining
-    /// (ast_external.ml lines 78-98).
-    pub has_relative_path: bool,
 }
 
 /// Filter out ReScript FFI attributes (they're consumed by encoding)
@@ -4524,14 +4558,74 @@ fn filter_ffi_attributes(attrs: &[Attribute], arena: &mut ParseArena) -> Vec<Att
     result
 }
 
-/// Encode external value description with FFI metadata
-pub fn encode_external(vd: &ValueDescription, arena: &mut ParseArena) -> EncodedExternal {
+/// The checks and warnings of `Ast_external_process.resolve` for the FFI
+/// external `vd`: its warnings, or the primitive the type checker
+/// refuses where it reaches the declaration. One call per external.
+fn check_external(vd: &ValueDescription, arena: &mut ParseArena) -> Result<Vec<PpxWarning>, PrimitiveRepr> {
+    let Some(PrimitiveRepr::PrimName(name)) = vd.pval_prim else {
+        unreachable!("an FFI external has the primitive the parser wrote")
+    };
+    let mut warnings = Vec::new();
+    match validate_external_attribute_errors(vd, arena, &mut warnings) {
+        Ok(()) => Ok(warnings),
+        Err(mut error) => {
+            warnings.append(&mut error.warnings);
+            error.warnings = warnings;
+            Err(PrimitiveRepr::PrimRefused { name, error: Box::new(error) })
+        }
+    }
+}
+
+/// `Ast_external.resolve` for the FFI external `vd`, which the built-in PPX has
+/// mapped when it runs: the declaration the type checker reads. An external it
+/// refuses keeps what is written. One call per external, O(its attributes and
+/// type).
+fn resolve_external(vd: &ValueDescription, arena: &mut ParseArena) -> ValueDescription {
+    let warnings = match check_external(vd, arena) {
+        Ok(warnings) => warnings,
+        Err(refused) => {
+            return ValueDescription {
+                pval_prim: Some(refused),
+                ..vd.clone()
+            };
+        }
+    };
+    let encoded = encode_external(vd, warnings, arena);
+    // OCaml's FFI processing (ast_external_process.ml handle_attributes)
+    // reconstructs the arrow type with ptyp_loc = pval_loc.
+    // For @obj externals, also reconstructs Ptyp_any -> Ptyp_object.
+    let written = arena.get_core_type(vd.pval_type).clone();
+    let pval_type = process_obj_type(&written, vd.pval_loc, &vd.pval_attributes, arena);
+    ValueDescription {
+        pval_jsx_component: vd.pval_jsx_component.clone(),
+        pval_name: vd.pval_name,
+        pval_type: arena.push_core_type(pval_type),
+        pval_prim: encoded.pval_prim,
+        pval_attributes: encoded.pval_attributes.into(),
+        pval_loc: vd.pval_loc,
+    }
+}
+
+/// `vd` as the built-in PPX maps an FFI external: its attributes and its type.
+fn map_external(vd: &ValueDescription, arena: &mut ParseArena) -> ValueDescription {
+    let pval_attributes = rewrite_attributes(&vd.pval_attributes, arena).into();
+    let written = arena.get_core_type(vd.pval_type).clone();
+    let mapped = rewrite_core_type(&written, arena);
+    ValueDescription { pval_type: arena.push_core_type(mapped), pval_attributes, ..vd.clone() }
+}
+
+/// Encode an external [`check_external`] accepted with FFI metadata and the
+/// warnings it gave.
+fn encode_external(
+    vd: &ValueDescription,
+    warnings: Vec<PpxWarning>,
+    arena: &mut ParseArena,
+) -> EncodedExternal {
     // `Ast_external_process.handle_attributes_as_prim`.
     let Some(PrimitiveRepr::PrimName(prim_name)) = &vd.pval_prim else {
         return EncodedExternal {
             pval_prim: vd.pval_prim.clone(),
             pval_attributes: vd.pval_attributes.to_vec(),
-            has_relative_path: false,
         };
     };
     let prim_name = arena.get_string(*prim_name).to_string();
@@ -4540,7 +4634,6 @@ pub fn encode_external(vd: &ValueDescription, arena: &mut ParseArena) -> Encoded
         return EncodedExternal {
             pval_prim: vd.pval_prim.clone(),
             pval_attributes: vd.pval_attributes.to_vec(),
-            has_relative_path: false,
         };
     }
 
@@ -4561,21 +4654,14 @@ pub fn encode_external(vd: &ValueDescription, arena: &mut ParseArena) -> Encoded
         arena,
     ));
 
-    let (ffi, has_relative_path) = if desc.mk_obj {
+    let ffi = if desc.mk_obj {
         // @obj external: build FfiObjCreate with field names
-        (build_obj_ffi_type(&vd_type, arena), false)
+        build_obj_ffi_type(&vd_type, arena)
     } else {
         let decl = build_external_decl(&desc, prim_name.as_str(), arity);
-        // `check_ffi` reports whether the FFI references a package-relative
-        // path; validation errors were already reported by
-        // `validate_external_attribute_errors`.
-        let has_relative_path = check_decl(&decl, prim_name.as_str(), vd.pval_loc).unwrap_or(false);
         // `check_return_wrapper` keeps the declared wrapper; whether a
         // unit-returning call is replaced by unit is decided at translation.
-        (
-            ExternalFfi::FfiBs(params, desc.return_wrapper, decl),
-            has_relative_path,
-        )
+        ExternalFfi::FfiBs(params, desc.return_wrapper, decl)
     };
 
     // Filter out consumed FFI attributes
@@ -4585,9 +4671,9 @@ pub fn encode_external(vd: &ValueDescription, arena: &mut ParseArena) -> Encoded
         pval_prim: Some(PrimitiveRepr::PrimFfi {
             name: prim_name,
             spec: Box::new(ffi),
+            warnings: (!warnings.is_empty()).then(|| Box::new(warnings)),
         }),
         pval_attributes: filtered_attrs,
-        has_relative_path,
     }
 }
 
@@ -4699,34 +4785,75 @@ fn build_obj_ffi_type(typ: &CoreType, arena: &mut ParseArena) -> ExternalFfi {
     ExternalFfi::FfiObjCreate(obj_params)
 }
 
-/// `Ast_external_mk.inline_string`.
-pub fn inline_string_primitive(semantic: &str) -> PrimitiveRepr {
-    PrimitiveRepr::PrimInlineConst(Box::new(InlineConst::ConstString(semantic.to_string())))
-}
-
-/// `Ast_external_mk.inline_bool`.
-pub fn inline_bool_primitive(b: bool) -> PrimitiveRepr {
-    PrimitiveRepr::PrimInlineConst(Box::new(InlineConst::ConstBool(b)))
-}
-
-/// `Ast_external_mk.inline_int`.
-pub fn inline_int_primitive(i: i32) -> PrimitiveRepr {
-    PrimitiveRepr::PrimInlineConst(Box::new(InlineConst::ConstInt(i)))
-}
-
-/// `Ast_external_mk.inline_float`.
-pub fn inline_float_primitive(f: &str) -> PrimitiveRepr {
-    PrimitiveRepr::PrimInlineConst(Box::new(InlineConst::ConstFloat(f.to_string())))
-}
-
-/// `Ast_external_mk.inline_bigint` (compiler/frontend/ast_external_mk.ml):
-/// `Bigint_utils.parse_bigint`'s sign flag is true for a positive literal.
-pub fn inline_bigint_primitive(s: &str) -> PrimitiveRepr {
-    let (positive, digits) = crate::types::typecore::parse_bigint_literal(s);
-    PrimitiveRepr::PrimInlineConst(Box::new(InlineConst::ConstBigint { positive, digits }))
-}
-
 // ========== @inline Handling ==========
+
+/// `Ast_external_mk.inline_const_of_expression`: the constant `@inline` puts
+/// in place of the declaration, `None` when `expr` is none. An inlined int is
+/// emitted as a 32-bit JavaScript integer, so one outside that range is an
+/// error. O(length of the literal).
+fn inline_const_of_expression(
+    expr: &Expression,
+    arena: &ParseArena,
+) -> PpxResult<Option<InlineConst>> {
+    let expr = crate::ast_payload::unwrap_braces(arena, expr);
+    if let Some(semantic) = inline_string_semantic(expr, arena)? {
+        return Ok(Some(InlineConst::ConstString(semantic)));
+    }
+    Ok(match &expr.pexp_desc {
+        ExpressionDesc::Pexp_constant(constant) => match constant {
+            Constant::Integer(digits, None | Some('l')) => {
+                let value =
+                    crate::types::typecore::int32_of_string_ocaml(arena.get_string(*digits));
+                let Some(value) = value else {
+                    return Err(PpxError::at_loc(
+                        expr.pexp_loc,
+                        "This @inline integer constant is outside the int range (-2147483648 to 2147483647).",
+                    ));
+                };
+                Some(InlineConst::ConstInt(value))
+            }
+            // `Bigint_utils.parse_bigint`'s sign flag is true for a positive
+            // literal.
+            Constant::Integer(digits, Some('n')) => {
+                let (positive, digits) =
+                    crate::types::typecore::parse_bigint_literal(arena.get_string(*digits));
+                Some(InlineConst::ConstBigint { positive, digits })
+            }
+            Constant::Float(digits, None) => Some(InlineConst::ConstFloat(
+                arena.get_string(*digits).to_string(),
+            )),
+            _ => None,
+        },
+        ExpressionDesc::Pexp_construct(lid, args) if args.txt.is_empty() => {
+            match arena.get_longident(lid.txt) {
+                Longident::Lident(name) => match arena.get_string(*name) {
+                    "true" => Some(InlineConst::ConstBool(true)),
+                    "false" => Some(InlineConst::ConstBool(false)),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        _ => None,
+    })
+}
+
+/// `Ast_external_mk.inline_const_declaration`.
+fn inline_const_declaration(
+    pval_name: Located<StrIdx>,
+    pval_type: CoreTypeIdx,
+    pval_loc: LocIdx,
+    constant: InlineConst,
+) -> ValueDescription {
+    ValueDescription {
+        pval_jsx_component: None,
+        pval_name,
+        pval_type,
+        pval_prim: Some(PrimitiveRepr::PrimInlineConst(Box::new(constant))),
+        pval_attributes: Attributes::new(),
+        pval_loc,
+    }
+}
 
 /// Check if attributes contain @inline
 fn has_inline_attr(attrs: &[Attribute], arena: &ParseArena) -> bool {
@@ -4736,117 +4863,40 @@ fn has_inline_attr(attrs: &[Attribute], arena: &ParseArena) -> bool {
     })
 }
 
-/// Find @inline attribute with a payload containing an expression.
-/// Returns the expression from @inline(expr) if found.
-/// This is used for signature items like: @inline("value") let x: t
+/// The expression in the payload of the first `@inline`
+/// (`Ast_attributes.has_inline_payload`), as in `@inline("value") let x: t`.
 fn find_inline_payload_expr<'a>(
-    attrs: &[Attribute],
+    attrs: &'a [Attribute],
     arena: &'a ParseArena,
 ) -> Option<&'a Expression> {
-    for (attr_name, payload) in attrs {
-        let name = arena.get_string(attr_name.txt);
-        if name == "inline" {
-            // @inline(expr) has PStr with a single Pstr_eval
-            if let Some(items) = payload_str_items(payload) {
-                if items.len() == 1 {
-                    if let StructureItemDesc::Pstr_eval(eval_inner) = &items[0].pstr_desc {
-                        let (ref expr, _) = **eval_inner;
-                        return Some(crate::ast_payload::unwrap_braces(
-                            arena,
-                            arena.get_expr(*expr),
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    None
+    let (_, payload) = attrs
+        .iter()
+        .find(|(name, _)| arena.get_string(name.txt) == "inline")?;
+    let [
+        StructureItem {
+            pstr_desc: StructureItemDesc::Pstr_eval(eval),
+            ..
+        },
+    ] = payload_str_items(payload)?
+    else {
+        return None;
+    };
+    Some(arena.get_expr(eval.0))
 }
 
-/// Transform @inline("value") let x: t in a signature to a primitive
+/// `@inline(value) let x: t` in a signature, as a primitive.
 fn transform_inline_sig_value(
     vd: &ValueDescription,
-    arena: &mut ParseArena,
+    arena: &ParseArena,
 ) -> Option<ValueDescription> {
-    let expr = find_inline_payload_expr(&vd.pval_attributes, arena)?.clone();
-
-    // bs_builtin_ppx.ml `signature_item_mapper`: an ordinary string or a
-    // non-interpolated template becomes an inline string of its semantic value.
-    if let Some(semantic) = checked(inline_string_semantic(&expr, arena)) {
-        let prim = inline_string_primitive(&semantic);
-        return Some(ValueDescription {
-            pval_jsx_component: None,
-            pval_name: vd.pval_name,
-            pval_type: vd.pval_type,
-            pval_prim: Some(prim),
-            pval_attributes: Attributes::new(), // Clear attributes
-            pval_loc: vd.pval_loc,
-        });
-    }
-    match &expr.pexp_desc {
-        ExpressionDesc::Pexp_constant(c) => match c {
-            Constant::String(_) => None,
-            // @inline(42) let x: t
-            Constant::Integer(_, None | Some('l')) => {
-                let digits = c.integer_digits().expect("machine integer");
-                let i = arena.get_string(digits).parse::<i32>().ok()?;
-                let prim = inline_int_primitive(i);
-                Some(ValueDescription {
-                    pval_jsx_component: None,
-                    pval_name: vd.pval_name,
-                    pval_type: vd.pval_type,
-                    pval_prim: Some(prim),
-                    pval_attributes: Attributes::new(), // Clear attributes
-                    pval_loc: vd.pval_loc,
-                })
-            }
-            // @inline(42n) let x: t (bigint)
-            Constant::Integer(s, Some('n')) => {
-                let prim = inline_bigint_primitive(arena.get_string(*s));
-                Some(ValueDescription {
-                    pval_jsx_component: None,
-                    pval_name: vd.pval_name,
-                    pval_type: vd.pval_type,
-                    pval_prim: Some(prim),
-                    pval_attributes: Attributes::new(), // Clear attributes
-                    pval_loc: vd.pval_loc,
-                })
-            }
-            // @inline(3.14) let x: t
-            Constant::Float(s, None) => {
-                let prim = inline_float_primitive(arena.get_string(*s));
-                Some(ValueDescription {
-                    pval_jsx_component: None,
-                    pval_name: vd.pval_name,
-                    pval_type: vd.pval_type,
-                    pval_prim: Some(prim),
-                    pval_attributes: Attributes::new(), // Clear attributes
-                    pval_loc: vd.pval_loc,
-                })
-            }
-            _ => None,
-        },
-        // @inline(true) or @inline(false) let x: t
-        ExpressionDesc::Pexp_construct(lid, args) if args.txt.is_empty() => {
-            let longident = arena.get_longident(lid.txt);
-            if let Longident::Lident(name_idx) = longident {
-                let name = arena.get_string(*name_idx);
-                if name == "true" || name == "false" {
-                    let prim = inline_bool_primitive(name == "true");
-                    return Some(ValueDescription {
-                        pval_jsx_component: None,
-                        pval_name: vd.pval_name,
-                        pval_type: vd.pval_type,
-                        pval_prim: Some(prim),
-                        pval_attributes: Attributes::new(), // Clear attributes
-                        pval_loc: vd.pval_loc,
-                    });
-                }
-            }
-            None
-        }
-        _ => None,
-    }
+    let expr = find_inline_payload_expr(&vd.pval_attributes, arena)?;
+    let constant = checked(inline_const_of_expression(expr, arena))?;
+    Some(inline_const_declaration(
+        vd.pval_name,
+        vd.pval_type,
+        vd.pval_loc,
+        constant,
+    ))
 }
 
 /// The `Pexp_constant (Pconst_string _) | Pexp_template {source_segments =
@@ -4866,11 +4916,13 @@ fn inline_string_semantic(expr: &Expression, arena: &ParseArena) -> PpxResult<Op
 
 /// A payload read in the rewrite, which runs only on a tree the check pass
 /// (`ppx/check.rs`) accepted after raising, in the mapper's order, where the
-/// OCaml readers raise on the same payload.
+/// OCaml readers raise on the same payload; for an external, on one
+/// [`check_external`] accepted.
 fn checked<T>(read: PpxResult<T>) -> T {
     read.expect("the check pass raised on this payload")
 }
-/// Transform an @inline let binding into a primitive
+
+/// `@inline let x = value`, as a primitive.
 fn transform_inline_binding(
     pval_name: &Located<StrIdx>,
     expr: &Expression,
@@ -4878,97 +4930,33 @@ fn transform_inline_binding(
     pstr_loc: LocIdx,
     arena: &mut ParseArena,
 ) -> Option<StructureItem> {
-    // bs_builtin_ppx.ml `structure_item_mapper` matches
-    // `(Ast_payload.unwrap_braces pvb_expr).pexp_desc`.
-    let expr = &crate::ast_payload::unwrap_braces(arena, expr).clone();
-    // @inline let x = "string" (or a non-interpolated template)
-    if let Some(semantic) = checked(inline_string_semantic(expr, arena)) {
-        let prim = inline_string_primitive(&semantic);
-        return Some(StructureItem {
-            pstr_desc: StructureItemDesc::Pstr_primitive(Box::new(ValueDescription {
-                pval_jsx_component: None,
-                pval_name: Located {
-                    txt: pval_name.txt,
-                    loc: pval_name.loc,
-                },
-                pval_type: arena.ast_literal_type_string(),
-                pval_prim: Some(prim),
-                pval_attributes: Attributes::new(),
-                pval_loc: pvb_loc,
-            })),
-            pstr_loc,
-        });
-    }
-    match &expr.pexp_desc {
-        ExpressionDesc::Pexp_constant(c) => match c {
-            Constant::String(_) => None,
-            // @inline let x = 42
-            Constant::Integer(_, None | Some('l')) => {
-                let digits = c.integer_digits().expect("machine integer");
-                let i = arena.get_string(digits).parse::<i32>().ok()?;
-                let prim = inline_int_primitive(i);
-                Some(StructureItem {
-                    pstr_desc: StructureItemDesc::Pstr_primitive(Box::new(ValueDescription {
-                        pval_jsx_component: None,
-                        pval_name: Located {
-                            txt: pval_name.txt,
-                            loc: pval_name.loc,
-                        },
-                        pval_type: arena.ast_literal_type_int(),
-                        pval_prim: Some(prim),
-                        pval_attributes: Attributes::new(),
-                        pval_loc: pvb_loc,
-                    })),
-                    pstr_loc,
-                })
-            }
-            // @inline let x = 3.14
-            Constant::Float(s, None) => {
-                let prim = inline_float_primitive(arena.get_string(*s));
-                Some(StructureItem {
-                    pstr_desc: StructureItemDesc::Pstr_primitive(Box::new(ValueDescription {
-                        pval_jsx_component: None,
-                        pval_name: Located {
-                            txt: pval_name.txt,
-                            loc: pval_name.loc,
-                        },
-                        pval_type: arena.ast_literal_type_float(),
-                        pval_prim: Some(prim),
-                        pval_attributes: Attributes::new(),
-                        pval_loc: pvb_loc,
-                    })),
-                    pstr_loc,
-                })
-            }
-            _ => None,
-        },
-        // @inline let x = true or @inline let x = false
-        ExpressionDesc::Pexp_construct(lid, args) if args.txt.is_empty() => {
-            let longident = arena.get_longident(lid.txt);
-            if let Longident::Lident(name_idx) = longident {
-                let name = arena.get_string(*name_idx);
-                if name == "true" || name == "false" {
-                    let prim = inline_bool_primitive(name == "true");
-                    return Some(StructureItem {
-                        pstr_desc: StructureItemDesc::Pstr_primitive(Box::new(ValueDescription {
-                            pval_jsx_component: None,
-                            pval_name: Located {
-                                txt: pval_name.txt,
-                                loc: pval_name.loc,
-                            },
-                            pval_type: arena.ast_literal_type_bool(),
-                            pval_prim: Some(prim),
-                            pval_attributes: Attributes::new(),
-                            pval_loc: pvb_loc,
-                        })),
-                        pstr_loc,
-                    });
-                }
-            }
-            None
+    let constant = checked(inline_const_of_expression(expr, arena))?;
+    let pval_type = match &constant {
+        InlineConst::ConstString(_) => arena.ast_literal_type_string(),
+        InlineConst::ConstInt(_) => arena.ast_literal_type_int(),
+        InlineConst::ConstFloat(_) => arena.ast_literal_type_float(),
+        InlineConst::ConstBool(_) => arena.ast_literal_type_bool(),
+        InlineConst::ConstBigint { .. } => {
+            let bigint = arena.push_lident_static("bigint");
+            arena.push_core_type(CoreType {
+                ptyp_desc: CoreTypeDesc::Ptyp_constr((
+                    Located {
+                        txt: bigint,
+                        loc: LocIdx::none(),
+                    },
+                    crate::parse_arena::ArenaList::EMPTY,
+                )),
+                ptyp_loc: LocIdx::none(),
+                ptyp_attributes: Attributes::new(),
+            })
         }
-        _ => None,
-    }
+    };
+    Some(StructureItem {
+        pstr_desc: StructureItemDesc::Pstr_primitive(Box::new(inline_const_declaration(
+            *pval_name, pval_type, pvb_loc, constant,
+        ))),
+        pstr_loc,
+    })
 }
 
 // ========== Extension Point Handling ==========
@@ -7064,6 +7052,12 @@ fn rewrite_method_callback_expression(
     arena: &mut ParseArena,
 ) -> Expression {
     let loc = expr.pexp_loc;
+    // `@directive` belongs to the JS function, which is the inner function
+    // passed to `unsafe_to_method`, where translcore reads it
+    // (bs_builtin_ppx.ml, the `Meth_callback` case).
+    let (fun_attrs, filtered_attrs): (Vec<Attribute>, Vec<Attribute>) = filtered_attrs
+        .into_iter()
+        .partition(|attr| arena.get_string(attr.0.txt) == "directive");
     let source_params = arena.nary_fun_params(fun).into_owned();
     let source_newtypes = arena.nary_fun_newtypes(fun).to_vec();
     let body = arena.nary_fun_body(fun);
@@ -7113,7 +7107,7 @@ fn rewrite_method_callback_expression(
             is_async,
         })),
         pexp_loc: loc,
-        pexp_attributes: Attributes::new(),
+        pexp_attributes: fun_attrs.into(),
     };
 
     let js_oo = arena.ppx_js_oo_lident();
@@ -10271,61 +10265,6 @@ pub fn rewrite_signature_with_warnings(
     (rewritten, warnings)
 }
 
-/// Externals nested below a top-level item (in submodules, module types, local
-/// modules, or functor bodies). OCaml's builtin mapper validates every external
-/// it reaches (compiler/frontend/bs_builtin_ppx.ml structure_item /
-/// signature_item mappers), not just top-level ones.
-#[derive(Default)]
-struct NestedExternals {
-    externals: Vec<ValueDescription>,
-}
-
-impl super::ast_iter::AstIter for NestedExternals {
-    fn expr(&mut self, arena: &ParseArena, idx: ExprIdx) {
-        if !arena.expr_needs_no_rewrite(idx) {
-            super::ast_iter::walk_expr(self, arena, idx);
-        }
-    }
-
-    fn structure_item(&mut self, arena: &ParseArena, item: &StructureItem) {
-        if let StructureItemDesc::Pstr_primitive(vd) = &item.pstr_desc {
-            self.externals.push((**vd).clone());
-        }
-        super::ast_iter::walk_structure_item(self, arena, item);
-    }
-
-    fn signature_item(&mut self, arena: &ParseArena, item: &SignatureItem) {
-        if let SignatureItemDesc::Psig_value(vd) = &item.psig_desc {
-            self.externals.push((**vd).clone());
-        }
-        super::ast_iter::walk_signature_item(self, arena, item);
-    }
-}
-
-fn validate_nested_structure_externals(
-    item: &StructureItem,
-    arena: &mut ParseArena,
-) -> PpxResult<()> {
-    let mut nested = NestedExternals::default();
-    super::ast_iter::walk_structure_item(&mut nested, arena, item);
-    for vd in &nested.externals {
-        validate_external_attribute_errors(vd, arena, &mut Vec::new())?;
-    }
-    Ok(())
-}
-
-fn validate_nested_signature_externals(
-    item: &SignatureItem,
-    arena: &mut ParseArena,
-) -> PpxResult<()> {
-    let mut nested = NestedExternals::default();
-    super::ast_iter::walk_signature_item(&mut nested, arena, item);
-    for vd in &nested.externals {
-        validate_external_attribute_errors(vd, arena, &mut Vec::new())?;
-    }
-    Ok(())
-}
-
 fn try_rewrite_signature_items(
     items: &[SignatureItem],
     arena: &mut ParseArena,
@@ -10337,10 +10276,6 @@ fn try_rewrite_signature_items(
             derive::expand_signature_item_with_mapper(item, arena, spice_mapper_active)
                 .map_err(PpxError::message)?;
         for expanded in expanded_items {
-            if let SignatureItemDesc::Psig_value(vd) = &expanded.psig_desc {
-                validate_external_attribute_errors(vd, arena, &mut Vec::new())?;
-            }
-            validate_nested_signature_externals(&expanded, arena)?;
             let rewritten_item = rewrite_signature_item_no_spice(&expanded, arena);
             rewritten.extend(expand_signature_deriving_items(
                 &expanded,
@@ -10443,13 +10378,92 @@ fn try_rewrite_structure_item(
         derive::expand_structure_item_in_scope(item, arena, spice_mapper_active, result_shadowed)
         .map_err(PpxError::message)?
     {
-        if let StructureItemDesc::Pstr_primitive(vd) = &expanded.pstr_desc {
-            validate_external_attribute_errors(vd, arena, &mut Vec::new())?;
-        }
-        validate_nested_structure_externals(&expanded, arena)?;
         result.extend(rewrite_structure_item_no_spice(&expanded, arena));
     }
     Ok(result)
+}
+
+/// Without the built-in PPX, the type checker still resolves an FFI external
+/// (ast_external.ml `resolve`, which `Ppx_entry` registers for every driver).
+/// It reads the arena without changing it, so the externals are resolved
+/// before it runs, as written: those of `structure`, and those of every
+/// structure and signature in the arena, however deep it is nested. Nothing
+/// else is rewritten, and an error waits on its declaration, so one the type
+/// checker never reaches is not reported. O(module nodes and their items).
+pub fn prepare_structure_without_ppx(structure: &mut [StructureItem], arena: &mut ParseArena) {
+    arena.keep_integer_suffix();
+    resolve_nested_externals(arena, || {});
+    resolve_structure_items(structure, arena);
+}
+
+/// [`prepare_structure_without_ppx`] for a signature.
+pub fn prepare_signature_without_ppx(signature: &mut [SignatureItem], arena: &mut ParseArena) {
+    arena.keep_integer_suffix();
+    resolve_nested_externals(arena, || {});
+    resolve_signature_items(signature, arena);
+}
+
+/// `vd` with argument types only it has. The arena finds an arrow's arguments
+/// by its first argument type, and resolving stores a new list; the JSX
+/// transform's copy of a module shares the types of the one it copied. The
+/// built-in PPX makes new types when it maps them. O(arguments).
+fn with_own_arguments(vd: &ValueDescription, arena: &mut ParseArena) -> ValueDescription {
+    let mut typ = arena.get_core_type(vd.pval_type).clone();
+    if let CoreTypeDesc::Ptyp_arrow(arrow) = &mut typ.ptyp_desc {
+        let (first, _, arity) = &mut **arrow;
+        let mut args = arena.nary_arrow_args(first, *arity).into_owned();
+        let first_type = arena.get_core_type(first.typ).clone();
+        args[0].typ = arena.push_core_type(first_type);
+        **first = args[0].clone();
+        arena.set_nary_arrow_args(*arity, args);
+    }
+    ValueDescription { pval_type: arena.push_core_type(typ), ..vd.clone() }
+}
+
+/// `step` runs once per module node and per item of one.
+fn resolve_nested_externals(arena: &mut ParseArena, mut step: impl FnMut()) {
+    for idx in arena.mod_expr_indices() {
+        step();
+        let ModuleExprDesc::Pmod_structure(items) = &mut arena.get_mod_expr_mut(idx).pmod_desc
+        else {
+            continue;
+        };
+        let mut items = std::mem::take(items);
+        items.iter().for_each(|_| step());
+        resolve_structure_items(&mut items, arena);
+        arena.get_mod_expr_mut(idx).pmod_desc = ModuleExprDesc::Pmod_structure(items);
+    }
+    for idx in arena.mod_type_indices() {
+        step();
+        let ModuleTypeDesc::Pmty_signature(items) = &mut arena.get_mod_type_mut(idx).pmty_desc
+        else {
+            continue;
+        };
+        let mut items = std::mem::take(items);
+        items.iter().for_each(|_| step());
+        resolve_signature_items(&mut items, arena);
+        arena.get_mod_type_mut(idx).pmty_desc = ModuleTypeDesc::Pmty_signature(items);
+    }
+}
+
+fn resolve_structure_items(items: &mut [StructureItem], arena: &mut ParseArena) {
+    for item in items {
+        if let StructureItemDesc::Pstr_primitive(vd) = &mut item.pstr_desc
+            && is_rs_external(&vd.pval_attributes, &vd.pval_prim, arena)
+        {
+            **vd = resolve_external(&with_own_arguments(vd, arena), arena);
+        }
+    }
+}
+
+fn resolve_signature_items(items: &mut [SignatureItem], arena: &mut ParseArena) {
+    for item in items {
+        if let SignatureItemDesc::Psig_value(vd) = &mut item.psig_desc
+            && is_rs_external(&vd.pval_attributes, &vd.pval_prim, arena)
+        {
+            **vd = resolve_external(&with_own_arguments(vd, arena), arena);
+        }
+    }
 }
 
 /// Rewrite a structure item, potentially returning multiple items for @deriving.
@@ -10496,86 +10510,13 @@ fn rewrite_structure_item_body(
     match &item.pstr_desc {
         StructureItemDesc::Pstr_primitive(vd) => {
             if is_rs_external(&vd.pval_attributes, &vd.pval_prim, arena) {
-                // OCaml rewrites attributes (e.g. "js" -> "*j" in strings) before
-                // encoding the external (ast_external.ml line 59).
-                let rewritten_attrs = rewrite_attributes(&vd.pval_attributes, arena);
-                // Rewrite the type to transform string delimiters in @as attributes
-                let vd_type = arena.get_core_type(vd.pval_type).clone();
-                let rewritten_type = rewrite_core_type(&vd_type, arena);
-                let rewritten_vd = ValueDescription {
-                    pval_jsx_component: vd.pval_jsx_component.clone(),
-                    pval_name: vd.pval_name,
-                    pval_type: arena.push_core_type(rewritten_type.clone()),
-                    pval_prim: vd.pval_prim.clone(),
-                    pval_attributes: rewritten_attrs.into(),
-                    pval_loc: vd.pval_loc,
-                };
-
-                let encoded = encode_external(&rewritten_vd, arena);
-                let no_inline = encoded.has_relative_path;
-                // OCaml's FFI processing (ast_external_process.ml handle_attributes)
-                // reconstructs the arrow type with ptyp_loc = pval_loc.
-                // For @obj externals, also reconstructs Ptyp_any -> Ptyp_object.
-                let pval_type =
-                    process_obj_type(&rewritten_type, vd.pval_loc, &vd.pval_attributes, arena);
-                let external_result = StructureItem {
-                    pstr_desc: StructureItemDesc::Pstr_primitive(Box::new(ValueDescription {
-                        pval_jsx_component: vd.pval_jsx_component.clone(),
-                        pval_prim: encoded.pval_prim,
-                        pval_attributes: encoded.pval_attributes.clone().into(),
-                        pval_name: vd.pval_name,
-                        pval_type: arena.push_core_type(pval_type.clone()),
-                        pval_loc: vd.pval_loc,
-                    })),
+                let mapped = map_external(vd, arena);
+                vec![StructureItem {
+                    pstr_desc: StructureItemDesc::Pstr_primitive(Box::new(resolve_external(
+                        &mapped, arena,
+                    ))),
                     pstr_loc: item.pstr_loc,
-                };
-
-                if no_inline {
-                    // Wrap in Pstr_include to prevent cross-module inlining
-                    // of relative path externals (ast_external.ml lines 78-98)
-                    let loc = vd.pval_loc;
-                    let sig_value = ValueDescription {
-                        pval_jsx_component: vd.pval_jsx_component.clone(),
-                        pval_name: vd.pval_name,
-                        pval_type: arena.push_core_type(pval_type.clone()),
-                        pval_prim: None,
-                        pval_attributes: encoded.pval_attributes.clone().into(),
-                        pval_loc: vd.pval_loc,
-                    };
-                    let inner_mod_idx = arena.push_mod_expr(ModuleExpr {
-                        pmod_desc: ModuleExprDesc::Pmod_structure(Box::new(vec![external_result])),
-                        pmod_loc: loc,
-                        pmod_attributes: Attributes::new(),
-                    });
-                    let sig_mod_type_idx = arena.push_mod_type(ModuleType {
-                        pmty_desc: ModuleTypeDesc::Pmty_signature(Box::new(vec![SignatureItem {
-                            psig_desc: SignatureItemDesc::Psig_value(Box::new(sig_value)),
-                            // This signature describes the same declaration as the
-                            // implementation, not a second unused value. Preserve
-                            // its identity even when source spans are not retained.
-                            // compiler/frontend/ast_external.ml:78-98 gives both
-                            // declarations the same source span.
-                            psig_loc: item.pstr_loc,
-                        }])),
-                        pmty_loc: loc,
-                        pmty_attributes: Attributes::new(),
-                    });
-                    let constrained_idx = arena.push_mod_expr(ModuleExpr {
-                        pmod_desc: ModuleExprDesc::Pmod_constraint(inner_mod_idx, sig_mod_type_idx),
-                        pmod_loc: loc,
-                        pmod_attributes: Attributes::new(),
-                    });
-                    vec![StructureItem {
-                        pstr_desc: StructureItemDesc::Pstr_include(Box::new(IncludeDeclaration {
-                            pincl_mod: constrained_idx,
-                            pincl_loc: loc,
-                            pincl_attributes: Attributes::new(),
-                        })),
-                        pstr_loc: loc,
-                    }]
-                } else {
-                    vec![external_result]
-                }
+                }]
             } else {
                 // Non-ReScript externals still need attribute and type rewriting
                 // (e.g. "js" -> "*j" in @ocaml.doc string delimiters and @as attributes in types)
@@ -10988,36 +10929,11 @@ fn rewrite_module_type(
 fn rewrite_signature_item_no_spice(item: &SignatureItem, arena: &mut ParseArena) -> SignatureItem {
     match &item.psig_desc {
         SignatureItemDesc::Psig_value(vd) => {
-            // OCaml rewrites attributes (e.g. "js" -> "*j" in strings) before
-            // encoding the external (ast_external.ml handle_external_in_sig,
-            // bs_builtin_ppx.ml line 409).
-            let rewritten_attrs = rewrite_attributes(&vd.pval_attributes, arena);
             if is_rs_external(&vd.pval_attributes, &vd.pval_prim, arena) {
-                // OCaml runs type mapping before external encoding.
-                let vd_type = arena.get_core_type(vd.pval_type).clone();
-                let rewritten_type = rewrite_core_type(&vd_type, arena);
-                let rewritten_vd = ValueDescription {
-                    pval_jsx_component: vd.pval_jsx_component.clone(),
-                    pval_name: vd.pval_name,
-                    pval_type: arena.push_core_type(rewritten_type.clone()),
-                    pval_prim: vd.pval_prim.clone(),
-                    pval_attributes: rewritten_attrs.into(),
-                    pval_loc: vd.pval_loc,
-                };
-                let encoded = encode_external(&rewritten_vd, arena);
-                // OCaml's FFI processing reconstructs the arrow type with ptyp_loc = pval_loc
-                // For @obj externals, also reconstructs Ptyp_any -> Ptyp_object.
-                let pval_type =
-                    process_obj_type(&rewritten_type, vd.pval_loc, &vd.pval_attributes, arena);
+                let mapped = map_external(vd, arena);
+                let resolved = resolve_external(&mapped, arena);
                 SignatureItem {
-                    psig_desc: SignatureItemDesc::Psig_value(Box::new(ValueDescription {
-                        pval_jsx_component: vd.pval_jsx_component.clone(),
-                        pval_prim: encoded.pval_prim,
-                        pval_attributes: encoded.pval_attributes.into(),
-                        pval_name: vd.pval_name,
-                        pval_type: arena.push_core_type(pval_type),
-                        pval_loc: vd.pval_loc,
-                    })),
+                    psig_desc: SignatureItemDesc::Psig_value(Box::new(resolved)),
                     psig_loc: item.psig_loc,
                 }
             } else if let Some(inline_vd) = transform_inline_sig_value(vd, arena) {
@@ -12069,12 +11985,58 @@ let f = value => {
         );
     }
 
+    /// Resolving without the built-in PPX visits every module node and item
+    /// once, however deep they are nested, and not those it makes itself: an
+    /// external with a relative path becomes three module nodes.
+    #[test]
+    fn nested_externals_are_resolved_in_linear_steps() {
+        let steps_at = |depth: usize| {
+            let (mut arena, structure) =
+                parse_structure("@module(\"./x\") external f: (int, @as(1) _) => int = \"f\"");
+            let external = structure[0].clone();
+            let loc = external.pstr_loc;
+            let mut inner = Vec::new();
+            for _ in 0..depth {
+                let mut items = vec![external.clone()];
+                items.append(&mut inner);
+                let pincl_mod = arena.push_mod_expr(ModuleExpr {
+                    pmod_desc: ModuleExprDesc::Pmod_structure(Box::new(items)),
+                    pmod_loc: loc,
+                    pmod_attributes: Attributes::new(),
+                });
+                inner.push(StructureItem {
+                    pstr_desc: StructureItemDesc::Pstr_include(Box::new(IncludeDeclaration {
+                        pincl_mod,
+                        pincl_loc: loc,
+                        pincl_attributes: Attributes::new(),
+                    })),
+                    pstr_loc: loc,
+                });
+            }
+            let mut steps = 0;
+            resolve_nested_externals(&mut arena, || steps += 1);
+            for idx in arena.mod_expr_indices() {
+                let ModuleExprDesc::Pmod_structure(items) = &arena.get_mod_expr(idx).pmod_desc
+                else {
+                    panic!("only structures were written");
+                };
+                let StructureItemDesc::Pstr_primitive(vd) = &items[0].pstr_desc else {
+                    panic!("an external comes first");
+                };
+                assert!(matches!(vd.pval_prim, Some(PrimitiveRepr::PrimFfi { .. })));
+            }
+            steps
+        };
+        assert_eq!(steps_at(1_000), 3 * 1_000 - 1);
+        assert_eq!(steps_at(10_000), 3 * 10_000 - 1);
+    }
+
     fn obj_optional_label_nested_flags(source: &str) -> Vec<(String, bool)> {
         let (mut arena, structure) = parse_structure(source);
         let StructureItemDesc::Pstr_primitive(vd) = &structure[0].pstr_desc else {
             panic!("expected external");
         };
-        let encoded = encode_external(vd, &mut arena);
+        let encoded = encode_external(vd, Vec::new(), &mut arena);
         let Some(PrimitiveRepr::PrimFfi { spec, .. }) = encoded.pval_prim else {
             panic!("expected encoded FFI primitive");
         };

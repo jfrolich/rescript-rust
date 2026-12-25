@@ -1,0 +1,10 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/type_variable_invalid_name_quote.res[0m:[2m2:18-36[0m
+
+  1 [2m│[0m let h = (x: 'a): 'a => x
+  [1;31m2[0m [2m│[0m let k: string = ([1;31mh: '\"'q" => '\"'q"[0m)
+  3 [2m│[0m 
+
+  This has type: [1;31m'a => 'a[0m
+  But it's expected to have type: [1;33mstring[0m

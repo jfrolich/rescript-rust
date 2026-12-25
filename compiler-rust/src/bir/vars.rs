@@ -70,6 +70,9 @@ impl VarFlags {
     pub const MODULE: u8 = 32;
     /// Imported identity is a JavaScript identifier or a persistent global.
     pub const JS_IDENT: u8 = 64;
+    /// Parameter of a loop made of a function that calls itself in tail
+    /// position, which that call assigns (`js_ir` `FunInfo::loop_params`).
+    pub const LOOP_PARAM: u8 = 128;
     /// Test a property.
     pub fn contains(self, bit: u8) -> bool {
         self.0 & bit != 0

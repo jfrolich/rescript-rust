@@ -685,6 +685,9 @@ pub struct ModuleDeclaration {
     pub md_loc: DeclLoc,
     /// Qualified path for this module when accessed through an opened parent.
     /// E.g., Pdot(Pident "Stdlib") "Console" for Console from opened Stdlib.
+    ///
+    /// A lookup of the module's bare name returns it, so it is renamed and
+    /// prefixed as a module path wherever the declaration is.
     pub md_path: Option<super::path::Path>,
 }
 
@@ -803,70 +806,10 @@ pub struct Attribute {
     pub attr_loc: DeclLoc,
 }
 
-/// Attribute payload.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum AttributePayload {
-    /// Empty payload
-    Empty,
-    /// String payload
-    Str(String),
-    /// Integer payload
-    Int(i64),
-    /// Unparsed integer payload from source attributes.
-    IntLiteral(String),
-    /// Float payload
-    Float(String),
-    /// BigInt payload
-    BigInt(String),
-    /// Boolean payload
-    Bool(bool),
-    /// Identifier payload
-    Ident(String),
-    /// Record-form `@deprecated({reason, migrate})` payload with optional
-    /// migration metadata (the plain string form is `Str`).
-    Deprecated {
-        /// The first `reason` field that is a semantic string
-        /// (builtin_attributes.ml:72-78 `List.find_map`): `Ok(None)` when
-        /// there is none, which `deprecated_of_attrs_with_migrate` reads as
-        /// not deprecated; `Err` the location of a template with an invalid
-        /// escape met first, where reading it raises.
-        reason: Result<Option<String>, DeclLoc>,
-        /// Whether the migration can be applied automatically.
-        can_be_automigrated: bool,
-        /// The `migrate` template expression, marshalled in the current
-        /// parsetree layout (`Cmt_utils.deprecated_used.migration_template`).
-        migrate: Option<crate::binary_ast::marshal::MarshalFragment>,
-        /// The `migrateInPipeChain` template expression, marshalled likewise.
-        migrate_in_pipe_chain: Option<crate::binary_ast::marshal::MarshalFragment>,
-    },
-    /// Structure payload (list of string pairs)
-    Structure(Vec<(String, String)>),
-    /// A string payload that is not a bare string constant but that
-    /// `Ast_payload.semantic_string_of_payload` reads: one in braces, or a
-    /// backquoted string without interpolation.
-    SemanticString(Box<SemanticStringPayload>),
-    /// A tuple of string constants, such as the `("./module", "Name")` of
-    /// `@genType.import`, which genType reads back from a stored signature
-    /// (compiler/gentype/annotation.ml:136-148).
-    StrTuple(Vec<String>),
-}
-
-/// The expression of an [`AttributePayload::SemanticString`]: `braces`
-/// `Pexp_braces` around a string constant, or around `Pexp_template
-/// {source_segments = [_]; values = []}` when `template`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SemanticStringPayload {
-    /// `Ast_payload.semantic_string_of_expression`: what JavaScript
-    /// evaluates the string to; or, for a backquoted string with an invalid
-    /// escape (only a PPX makes one: the parser rejects them), the
-    /// template's `pexp_loc`, where reading it raises "Invalid string escape
-    /// sequence" (compiler/ml/ast_payload.ml:39-51).
-    pub semantic: Result<String, DeclLoc>,
-    /// The `Pexp_braces` around it.
-    pub braces: u32,
-    /// A backquoted string rather than a string constant.
-    pub template: bool,
-}
+/// Attribute payload of a declaration.
+pub type AttributePayload = crate::attribute_payload::AttributePayload<DeclLoc>;
+/// See [`crate::attribute_payload::SemanticStringPayload`].
+pub type SemanticStringPayload = crate::attribute_payload::SemanticStringPayload<DeclLoc>;
 
 impl AttributePayload {
     /// `Ast_payload.semantic_string_of_payload`; `Err` is the location of
@@ -1134,48 +1077,71 @@ pub fn constructor_description_attrs_for_variant(
     attrs
 }
 
-/// Parse like OCaml's `int_of_string` on a 64-bit runtime.
-pub(crate) fn parse_ocaml_int_literal(s: &str) -> Option<i64> {
-    let stripped: String = s.chars().filter(|c| *c != '_').collect();
-    let (negative, digits) = if let Some(rest) = stripped.strip_prefix('-') {
-        (true, rest)
-    } else if let Some(rest) = stripped.strip_prefix('+') {
-        (false, rest)
-    } else {
-        (false, stripped.as_str())
+/// `value` in the 63 bits an OCaml integer has. O(1).
+pub(crate) fn wrap_ocaml_int(value: i64) -> i64 {
+    (value << 1) >> 1
+}
+
+/// `s` as OCaml's integer readers take it apart (runtime/ints.c,
+/// `parse_sign_and_base` and `parse_intnat`): whether it is negative, its base
+/// and its magnitude. One sign and one prefix, then a digit of the base, and
+/// only after it separators. O(length), no allocation.
+pub(crate) fn read_ocaml_int(s: &str) -> Option<(bool, u32, u64)> {
+    let (negative, digits) = match s.as_bytes() {
+        [b'-', digits @ ..] => (true, digits),
+        [b'+', digits @ ..] => (false, digits),
+        digits => (false, digits),
     };
-    let (base, digits) = if let Some(rest) = digits
-        .strip_prefix("0x")
-        .or_else(|| digits.strip_prefix("0X"))
-    {
-        (16, rest)
-    } else if let Some(rest) = digits
-        .strip_prefix("0o")
-        .or_else(|| digits.strip_prefix("0O"))
-    {
-        (8, rest)
-    } else if let Some(rest) = digits
-        .strip_prefix("0b")
-        .or_else(|| digits.strip_prefix("0B"))
-    {
-        (2, rest)
-    } else {
-        (10, digits)
+    let (base, digits) = match digits {
+        [b'0', b'x' | b'X', digits @ ..] => (16, digits),
+        [b'0', b'o' | b'O', digits @ ..] => (8, digits),
+        [b'0', b'b' | b'B', digits @ ..] => (2, digits),
+        _ => (10, digits),
     };
-    // OCaml `parse_sign_and_base` accepts a single sign; the remaining
-    // digits must not carry another one (`from_str_radix` would accept it).
-    if digits.is_empty() || digits.starts_with(['+', '-']) {
+    if digits.first() == Some(&b'_') || digits.is_empty() {
         return None;
     }
-    let magnitude = i128::from_str_radix(digits, base).ok()?;
-    let value = if negative { -magnitude } else { magnitude };
-    let min = -(1i128 << 62);
-    let max = (1i128 << 62) - 1;
-    if value < min || value > max {
-        None
-    } else {
-        Some(value as i64)
+    let mut magnitude = 0u64;
+    for &byte in digits {
+        if byte != b'_' {
+            let digit = char::from(byte).to_digit(base)?;
+            magnitude = magnitude.checked_mul(base.into())?.checked_add(digit.into())?;
+        }
     }
+    Some((negative, base, magnitude))
+}
+
+/// The 63 bits of a literal [`read_ocaml_int`] read: one with a radix prefix
+/// may use all of them and wraps, a decimal one has to be in range. O(1).
+fn ocaml_int_of_magnitude(negative: bool, base: u32, magnitude: u64) -> Option<i64> {
+    let max = match (base, negative) {
+        (10, false) => (1 << 62) - 1,
+        (10, true) => 1 << 62,
+        _ => (1 << 63) - 1,
+    };
+    if magnitude > max {
+        return None;
+    }
+    let value = magnitude as i64;
+    Some(wrap_ocaml_int(if negative { -value } else { value }))
+}
+
+/// Parse like OCaml's `int_of_string` on a 64-bit runtime, whose integers have
+/// 63 bits. O(length), no allocation.
+pub(crate) fn parse_ocaml_int_literal(s: &str) -> Option<i64> {
+    let (negative, base, magnitude) = read_ocaml_int(s)?;
+    ocaml_int_of_magnitude(negative, base, magnitude)
+}
+
+/// OCaml `Misc.Int_literal_converter.int` (misc.ml:118): an integer constant.
+/// It is read as a negative number and negated, so the decimal 2^62, one more
+/// than the largest integer, is accepted and wraps. O(length), no allocation.
+pub(crate) fn parse_ocaml_int_constant(s: &str) -> Option<i64> {
+    if s.starts_with('-') {
+        return parse_ocaml_int_literal(s);
+    }
+    let (_, base, magnitude) = read_ocaml_int(s)?;
+    ocaml_int_of_magnitude(true, base, magnitude).map(|value| wrap_ocaml_int(-value))
 }
 
 #[cfg(test)]
@@ -1196,6 +1162,51 @@ mod tests {
         assert_eq!(parse_ocaml_int_literal("--5"), None);
         assert_eq!(parse_ocaml_int_literal("-+5"), None);
         assert_eq!(parse_ocaml_int_literal("0x-5"), None);
+    }
+
+    #[test]
+    fn parse_ocaml_int_literal_has_63_bits() {
+        assert_eq!(parse_ocaml_int_literal("0xFFFF_FFFF"), Some(0xFFFF_FFFF));
+        assert_eq!(parse_ocaml_int_literal("4611686018427387903"), Some((1 << 62) - 1));
+        assert_eq!(parse_ocaml_int_literal("4611686018427387904"), None);
+        assert_eq!(parse_ocaml_int_literal("-4611686018427387904"), Some(-(1 << 62)));
+        assert_eq!(parse_ocaml_int_literal("0x4000000000000000"), Some(-(1 << 62)));
+        assert_eq!(parse_ocaml_int_literal("0x7FFF_FFFF_FFFF_FFFF"), Some(-1));
+        assert_eq!(parse_ocaml_int_literal("-0x7FFFFFFFFFFFFFFF"), Some(1));
+        assert_eq!(parse_ocaml_int_literal("0x8000000000000000"), None);
+    }
+
+    #[test]
+    fn an_integer_constant_may_be_one_more_than_the_largest_integer() {
+        let min = -(1i64 << 62);
+        for (literal, value) in [
+            ("4611686018427387903", Some(-(min + 1))),
+            ("4_611_686_018_427_387_904", Some(min)),
+            ("0004611686018427387904", Some(min)),
+            ("4611686018427387905", None),
+            ("-4611686018427387904", Some(min)),
+            ("-4611686018427387905", None),
+            ("18446744073709551616", None),
+            ("0x4000000000000000", Some(min)),
+            ("0x7fff_ffff_ffff_ffff", Some(-1)),
+            ("-0x7fffffffffffffff", Some(1)),
+            ("0x8000000000000000", None),
+            ("0x10000000000000000", None),
+            ("0o777777777777777777777", Some(-1)),
+            ("0x_10", None),
+            ("-0b_1", None),
+        ] {
+            assert_eq!(parse_ocaml_int_constant(literal), value, "{literal}");
+        }
+    }
+
+    #[test]
+    fn parse_ocaml_int_literal_needs_a_digit_before_a_separator() {
+        for literal in ["0x_10", "-0x_10", "0b_1", "0o_7", "_1", "-_1", "0x", "0b2", "0o8", ""] {
+            assert_eq!(parse_ocaml_int_literal(literal), None, "{literal}");
+        }
+        assert_eq!(parse_ocaml_int_literal("0x1_0_"), Some(16));
+        assert_eq!(parse_ocaml_int_literal("0_7"), Some(7));
     }
 
     #[test]

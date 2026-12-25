@@ -1,0 +1,1 @@
+- An alias whose variable occurs below a constructor, such as `(array<'b> as 'b)`, is refused, and an alias through an abbreviation is printed by its expansion, as in OCaml.

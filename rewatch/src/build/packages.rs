@@ -1433,32 +1433,6 @@ fn unallowed_dependents_hint() -> String {
     )
 }
 
-/// Watch content edits do not repeat package discovery. Refresh the shared
-/// directory inventory once before such a build, including manual file changes.
-/// An unreadable directory leaves presence unknown; the old per-file behavior
-/// remains the fallback, rather than treating a failed listing as empty.
-pub fn refresh_gentype_outputs(packages: &mut AHashMap<String, Package>) {
-    for package in packages.values_mut() {
-        if package.config.gentype_config.is_none() {
-            continue;
-        }
-        package.gentype_outputs = (|| -> std::io::Result<DirectoryEntries> {
-            let mut outputs = AHashMap::new();
-            if let Some(dirs) = &package.dirs {
-                for dir in dirs {
-                    let dir = package.path.join(dir);
-                    let entries = fs::read_dir(&dir)?
-                        .map(|entry| entry.map(|entry| entry.file_name()))
-                        .collect::<std::io::Result<AHashSet<_>>>()?;
-                    outputs.insert(dir, entries);
-                }
-            }
-            Ok(outputs)
-        })()
-        .ok();
-    }
-}
-
 #[cfg(test)]
 mod test {
     use crate::config;

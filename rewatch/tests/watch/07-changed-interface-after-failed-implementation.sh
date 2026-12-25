@@ -44,18 +44,13 @@ RAYON_NUM_THREADS=1 REWATCH_COMPILER_DOMAINS=1 "$REWATCH_EXECUTABLE" watch > rew
 watch_pid=$!
 compiler_log=lib/rescript/.compiler.log
 
+compiler_log_changed() {
+  [ -f "$compiler_log" ] && ! cmp -s "$compiler_log" "$1" &&
+    grep -q '#Done(' "$compiler_log"
+}
+
 wait_for_changed_compiler_log() {
-  local baseline="$1"; local timeout
-  timeout=60
-  while [ "$timeout" -gt 0 ]; do
-    if [ -f "$compiler_log" ] && ! cmp -s "$compiler_log" "$baseline" &&
-      grep -q '#Done(' "$compiler_log"; then
-      return 0
-    fi
-    sleep 1
-    timeout=$((timeout - 1))
-  done
-  return 1
+  poll 60 compiler_log_changed "$1"
 }
 
 if ! wait_for_pattern_count rewatch.log "Finished .*compilation" 1 60; then
@@ -82,9 +77,11 @@ cp "$compiler_log" failed.compiler.log
 
 # Keep timestamp-based freshness from masking a lost dirty bit. Both watcher
 # implementations must remember that Consumer was blocked by Provider's failed
-# implementation when the next rebuild reconstructs the build state.
-test -f lib/rescript/Consumer.cmt
-node -e 'const fs = require("fs"); const future = new Date(Date.now() + 60000); fs.utimesSync("lib/rescript/Consumer.cmt", future, future)'
+# implementation when the next rebuild reconstructs the build state. Only the
+# OCaml implementation writes typed artifacts; in-process builds keep none.
+if [ -f lib/rescript/Consumer.cmt ]; then
+  node -e 'const fs = require("fs"); const future = new Date(Date.now() + 60000); fs.utimesSync("lib/rescript/Consumer.cmt", future, future)'
+fi
 
 # An atomic replacement makes the watcher reinitialize its build state. The
 # blocked dependent must remain dirty through that full rebuild as well.

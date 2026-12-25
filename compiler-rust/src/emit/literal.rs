@@ -80,10 +80,37 @@ pub(super) fn arena_raw<'a>(s: &str, alloc: &'a oxc_allocator::Allocator) -> &'a
     }
 }
 
+/// What a function body starts with: its directive, and the empty statements
+/// of the `;` that is spelled with.
+pub(super) struct Prologue<'a> {
+    pub directives: oxc_allocator::Vec<'a, oxc_ast::ast::Directive<'a>>,
+    pub empty: oxc_allocator::Vec<'a, oxc_ast::ast::Statement<'a>>,
+}
+
+/// The directive `text` of a function body: legacy prints the supplied text
+/// followed by a `;`, even when it already ends in one. `Err` for a text that
+/// is not one string. O(length), and one parse.
+pub(super) fn directive<'a>(text: &str, ast: &oxc_ast::builder::AstBuilder<'a>) -> Result<Prologue<'a>, super::Unsupported> {
+    use oxc_allocator::{GetAllocator, StringBuilder};
+    let allocator = ast.allocator();
+    let mut source = StringBuilder::from_str_in(arena_string(text, allocator), allocator);
+    source.push(';');
+    let parsed = oxc_parser::Parser::new(allocator, source.into_str(), oxc_span::SourceType::mjs()).parse();
+    let empty = |s: &_| matches!(s, oxc_ast::ast::Statement::EmptyStatement(_));
+    if !parsed.diagnostics.is_empty()
+        || parsed.program.directives.len() != 1
+        || !parsed.program.comments.is_empty()
+        || !parsed.program.body.iter().all(empty)
+    {
+        return Err(super::Unsupported("non-string function directive"));
+    }
+    Ok(Prologue { directives: parsed.program.directives, empty: parsed.program.body })
+}
+
 /// `printer::convert_ident_cow`, written into reusable block-local scratch.
 pub(super) fn module_field<'a>(s: &str, out: &'a mut String) -> &'a str {
     out.clear();
-    let (s, _) = super::walk::member_form(s);
+    let (s, _) = member_form(s);
     if crate::js_ir::printer::is_js_keyword_or_global(s) {
         out.push_str("$$");
     }
@@ -122,6 +149,27 @@ pub(super) fn module_field<'a>(s: &str, out: &'a mut String) -> &'a str {
         }
     }
     out.as_str()
+}
+
+/// The name a member is read by, without the quotes of an exotic one, and
+/// whether it is written behind a point. O(length of the name).
+pub(super) fn member_form(name: &str) -> (&str, bool) {
+    let name = name
+        .strip_prefix("\\\"")
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(name);
+    let mut chars = name.chars();
+    let dot = matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_' || c == '$')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+    (name, dot)
+}
+
+/// Canonical i64 text is a numeric index; leading zeros, +, -0 and overflow
+/// remain strings (js_ir/printer.rs::print_property_access).
+pub(super) fn numeric_member(name: &str) -> Option<i64> {
+    let digits = name.strip_prefix('-').unwrap_or(name);
+    let canonical = name == "0" || matches!(digits.as_bytes(), [b'1'..=b'9', ..]);
+    canonical.then(|| name.parse::<i64>().ok()).flatten()
 }
 
 #[cfg(test)]

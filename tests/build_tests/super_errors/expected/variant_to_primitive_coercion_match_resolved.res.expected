@@ -1,0 +1,11 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/variant_to_primitive_coercion_match_resolved.res[0m:[2m9:4-14[0m
+
+   7 [2m│[0m   let _ = [x, #a]
+   8 [2m│[0m   let _ = [x, #b]
+   [1;31m9[0m [2m│[0m   ([1;31mx :> string[0m)
+  10 [2m│[0m }
+  11 [2m│[0m 
+
+  Type [#a | #b] is not a subtype of string

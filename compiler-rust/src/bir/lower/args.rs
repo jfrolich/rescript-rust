@@ -51,17 +51,10 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     }
 
     /// X:1445 fresh_ident: unit-local naming order, without a global counter.
+    /// Cost: interning the name, O(its bytes), and `rest::Fresh::variable`,
+    /// amortized O(1).
     pub(super) fn fresh_variable(&mut self, name: &str) -> VarId {
-        let order = self.next_order;
-        self.next_order = order.checked_add(1).expect("identifier order capacity");
-        let name = crate::name::Name::new(name);
-        let var = self.arena.new_var_id(name, order);
-        self.idents.push(Ident::new(
-            name.as_str(),
-            order as i32,
-            crate::ident::IdentFlags::NONE,
-        ));
-        var
+        rest::Fresh { idents: &mut self.idents, next_order: &mut self.next_order }.variable(&mut self.arena, crate::name::Name::new(name))
     }
 
     /// A:116 evaluate_now and A:178 evaluate_all_now. An explicit work stack

@@ -45,7 +45,7 @@ fn unit() -> Unit {
     let f = b.new_var_id(Name::new("f"), 3);
     let name = b.intern_text("name");
     let other = b.intern_text("other");
-    let float = b.intern_float("1.5").unwrap();
+    let float = b.intern_float("1.5");
     let digits = b.intern_text("+12");
     let bigint = b.intern_const(Constant::BigInt(digits));
     let call = b.js_info(JsPayload::Call(Default::default()));
@@ -634,8 +634,11 @@ fn a_reader_reads_what_the_lowering_reads_today() {
     r.push(text);
     let mut call = r.call(a, f, mark, u.call);
     assert!(!r.located(a, Rows::of(&call)));
+    assert_eq!(r.location(a, Rows::of(&call)), None);
     r.locate(a, &mut call, crate::lambda::LamLoc::NONE);
     assert!(r.located(a, Rows::of(&call)));
+    // Located with no position is located: the location read is that one.
+    assert_eq!(r.location(a, Rows::of(&call)), Some(crate::lambda::LamLoc::NONE));
     let root = Rows::of(&call);
     assert_eq!(r.id(a, root), Rows::node(Rows::from_node(root)).0);
     assert_eq!(r.kind(a, root), Kind::Call);
@@ -767,6 +770,31 @@ fn a_copy_is_a_second_node_and_cold_data_is_given_separately() {
     let strict = r.has(a, Rows::of(&array), flag::STRICT);
     r.assume_strict(a, &mut array);
     assert!(r.has(a, Rows::of(&array), flag::STRICT), "was {strict}");
+}
+
+#[test]
+fn await_and_spread_have_the_cold_data_of_their_operand() {
+    for build in [Rows::await_, Rows::spread] {
+        for located in [false, true] {
+            let mut u = unit();
+            let mut r = Rows::default();
+            let a = &mut u.b;
+            let mut operand = r.var(a, u.x);
+            if located {
+                r.locate(a, &mut operand, crate::lambda::LamLoc::NONE);
+                r.comment(a, &mut operand, u.name);
+            }
+            let node = build(&mut r, a, operand);
+            let inner = r.operand(a, Rows::of(&node), 0);
+            for part in [Rows::of(&node), inner] {
+                assert_eq!(r.located(a, part), located);
+                assert_eq!(
+                    a.cold(part).and_then(|cold| cold.comment),
+                    located.then_some(u.name)
+                );
+            }
+        }
+    }
 }
 
 /// `f(x.name, 1)` built `calls` times, each the argument of the next.
@@ -1133,6 +1161,7 @@ fn a_jsx_element_without_the_operands_of_its_header_is_refused() {
         key: false,
         multi: false,
         fragment: false,
+        ..Default::default()
     }));
     // The callee and the tag, and no value for the two properties.
     let callee = r.var(&mut u.b, u.f);
@@ -1185,4 +1214,29 @@ fn the_id_bound_is_above_every_id() {
     let x = r.var(&mut u.b, u.x);
     assert!(r.id(&u.b, Rows::of(&x)) < r.id_bound(&u.b));
     assert!(r.id(&u.b, Rows::of(&x)) >= before);
+}
+
+/// The location a node was given is the one read back, a comment added
+/// after it or not; a node with a comment and no location has none.
+#[test]
+fn the_location_of_a_node_is_the_one_it_was_given() {
+    let mut u = unit();
+    let mut r = Rows::default();
+    let a = &mut u.b;
+    let mut locations = crate::lambda::LamLocTable::located(Default::default());
+    let (first, second) = (
+        locations.intern(crate::location::Location::new(Default::default(), 4, 12)),
+        locations.intern(crate::location::Location::new(Default::default(), 20, 30)),
+    );
+    assert_ne!(first, second);
+    let (mut one, mut two, mut three) = (r.var(a, u.x), r.var(a, u.x), r.var(a, u.x));
+    r.locate(a, &mut one, first);
+    r.locate(a, &mut two, second);
+    let label = a.intern_text("note");
+    r.comment(a, &mut two, label);
+    r.comment(a, &mut three, label);
+    assert_eq!(
+        [r.location(a, Rows::of(&one)), r.location(a, Rows::of(&two)), r.location(a, Rows::of(&three))],
+        [Some(first), Some(second), None]
+    );
 }

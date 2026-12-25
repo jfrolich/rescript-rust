@@ -1,0 +1,107 @@
+
+
+  Warning Dead Value
+  Codecs.res:2:13-22
+  usedRecord_encodeJson is never used
+
+  Warning Dead Value
+  Codecs.res:3:8
+  unusedRecord_decode is never used
+
+  Warning Dead Value
+  Codecs.res:3:13-24
+  unusedRecord_encodeJson is never used
+
+  Warning Dead Value
+  Codecs.res:4:8
+  usedVariant_decode is never used
+
+  Warning Dead Value
+  Codecs.res:5:8
+  unusedVariant_decode is never used
+
+  Warning Dead Value
+  Codecs.res:5:13-25
+  unusedVariant_encodeJson is never used
+
+  Warning Dead Type
+  Codecs.res:8:34-42
+  decodeOnly.c is a record label never used to read a value
+
+  Warning Dead Value
+  Codecs.res:11:8
+  encodeJsonOnly_decode is never used
+
+  Warning Dead Value
+  Codecs.res:14:13-17
+  inner_encodeJson is never used
+
+  Warning Dead Value
+  Codecs.res:15:13-17
+  outer_encodeJson is never used
+
+  Warning Dead Value
+  Codecs.res:17:8
+  tree_decode is never used
+
+  Warning Dead Value
+  Codecs.res:18:17-20
+  left_encodeJson is never used
+
+  Warning Dead Value
+  Codecs.res:19:12-16
+  right_encodeJson is never used
+
+  Warning Dead Value
+  Codecs.res:21:8
+  param_decode is never used
+
+  Warning Dead Value
+  Codecs.res:24:8
+  inlineRecord_decode is never used
+
+  Warning Dead Value
+  Codecs.res:24:13-24
+  inlineRecord_encodeJson is never used
+
+  Warning Dead Value
+  Codecs.res:27:15
+  Local.t_encodeJson is never used
+
+  Warning Dead Value
+  Codecs.res:29:15
+  Local.t_encode is never used
+
+  Warning Dead Value
+  WithInterface.res:1:13-20
+  exported_encodeJson is never used
+
+  Warning Dead Value
+  WithInterface.res:2:8
+  exportedUnused_decode is never used
+
+  Warning Dead Value
+  WithInterface.res:2:13-26
+  exportedUnused_encodeJson is never used
+
+  Warning Dead Value
+  WithInterface.res:4:8
+  hidden_decode is never used
+
+  Warning Dead Value
+  WithInterface.res:4:13-18
+  hidden_encodeJson is never used
+
+  Warning Dead Value
+  WithInterface.resi:1:13-20
+  exported_encodeJson is never used
+
+  Warning Dead Value
+  WithInterface.resi:2:8
+  exportedUnused_decode is never used
+
+  Warning Dead Value
+  WithInterface.resi:2:13-26
+  exportedUnused_encodeJson is never used
+  
+  Analysis reported 26 issues (Warning Dead Type:1, Warning Dead Value:25)

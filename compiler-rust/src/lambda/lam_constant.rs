@@ -287,21 +287,19 @@ impl Constant {
         }
     }
 
-    /// Evaluate this constant as a boolean (for constant folding)
-    pub fn eval_as_bool(&self) -> bool {
-        match self {
+    /// The truth of this constant as a condition, `None` where OCaml keeps the
+    /// `if` (`eval_const_as_bool`, compiler/ml/lambda.ml:1193-1213).
+    ///
+    /// Cost: one step for each `Some` around the constant.
+    pub fn eval_as_bool(&self) -> Option<bool> {
+        let mut constant = self;
+        while let Constant::Some(inner) = constant {
+            constant = inner;
+        }
+        Some(match constant {
             Constant::Int { i, .. } => *i != 0,
             Constant::NativeInt { i, .. } => *i != 0,
-            Constant::Constructor(tag) => match &tag.literal {
-                crate::types::VariantLiteralTag::String(value) => !value.is_empty(),
-                crate::types::VariantLiteralTag::Int(value) => *value != 0,
-                crate::types::VariantLiteralTag::Bool(value) => *value,
-                crate::types::VariantLiteralTag::Null | crate::types::VariantLiteralTag::Undefined => {
-                    false
-                }
-                crate::types::VariantLiteralTag::Float(_)
-                | crate::types::VariantLiteralTag::BigInt(_) => true,
-            },
+            Constant::Constructor(tag) => return tag.literal.truth(),
             Constant::Char(c) => *c != 0,
             Constant::JsFalse
             | Constant::JsNull
@@ -314,8 +312,8 @@ impl Constant {
             | Constant::Float(_)
             | Constant::BigInt { .. }
             | Constant::Block { .. } => true,
-            Constant::Some(inner) => inner.eval_as_bool(),
-        }
+            Constant::Some(_) => unreachable!("the loop above opens `Some`"),
+        })
     }
 }
 
@@ -367,12 +365,35 @@ mod tests {
 
     #[test]
     fn test_eval_as_bool() {
-        assert!(Constant::JsTrue.eval_as_bool());
-        assert!(!Constant::JsFalse.eval_as_bool());
-        assert!(Constant::int(1).eval_as_bool());
-        assert!(!Constant::int(0).eval_as_bool());
-        assert!(Constant::string("hello").eval_as_bool());
-        assert!(!Constant::JsNull.eval_as_bool());
+        assert_eq!(Constant::JsTrue.eval_as_bool(), Some(true));
+        assert_eq!(Constant::JsFalse.eval_as_bool(), Some(false));
+        assert_eq!(Constant::int(1).eval_as_bool(), Some(true));
+        assert_eq!(Constant::int(0).eval_as_bool(), Some(false));
+        assert_eq!(Constant::string("hello").eval_as_bool(), Some(true));
+        assert_eq!(Constant::JsNull.eval_as_bool(), Some(false));
+        // Plain numbers count as true, as in OCaml (lambda.ml:1200-1203).
+        assert_eq!(Constant::float("0.").eval_as_bool(), Some(true));
+    }
+
+    #[test]
+    fn the_truth_of_a_literal_is_unknown_when_its_digits_decide() {
+        use crate::types::VariantLiteralTag as L;
+        for (literal, truth) in [
+            (L::Float("0.0".into()), None),
+            (L::Float("2.5".into()), None),
+            (L::BigInt("0".into()), None),
+            (L::BigInt("3".into()), None),
+            (L::String(String::new()), Some(false)),
+            (L::String("s".into()), Some(true)),
+            (L::Int(0), Some(false)),
+            (L::Int(1), Some(true)),
+            (L::Bool(true), Some(true)),
+            (L::Bool(false), Some(false)),
+            (L::Null, Some(false)),
+            (L::Undefined, Some(false)),
+        ] {
+            assert_eq!(literal.truth(), truth, "{literal:?}");
+        }
     }
 
     #[test]

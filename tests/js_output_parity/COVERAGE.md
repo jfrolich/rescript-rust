@@ -49,12 +49,21 @@ cross-module optimization modes.
   module type of, includes, local modules:
   `control_module_patterns.res`, `module_pack_patterns.res`,
   `module_value_patterns.res`, `module_boundary_patterns/`.
+- Imports of modules with effects, static and dynamic, without a reference left:
+  `required_modules/`.
+- The order in which the parts of an expression are compiled:
+  `compile_order.res`, `required_modules/Order*.res`.
 - Interface-backed compilation and CMI flow:
   `interface_patterns.res`, `module_boundary_patterns/`.
 - Namespaced projects and project-level output configuration:
   `namespace_project_patterns/`, `config_output_patterns.res`.
 - File-level and nested directives:
   `control_module_patterns.res`, `tella_directive_import_patterns.res`.
+- Empty and nearly empty function bodies, with and without a directive, `async`
+  and `@this`, `while` on the integer 1, and the source map after them:
+  `function_body_patterns.res`, `function_body_source_map/`.
+- Records, tuples, variants, exceptions and updates that are statements:
+  `unused_object_statements.res`.
 
 ## FFI And Imports
 

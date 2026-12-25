@@ -49,12 +49,17 @@ pub(super) struct Plan<E> {
     pub(super) head: u32,
     pub(super) form: Form,
     kind: Kind,
-    pending_value: bool,
+    /// The declaration waits for the scrutinee, whose statements precede it
+    /// (compiler/core/lam_compile.ml:1100-1111).
+    pending_declaration: bool,
+    /// The result of an `if` on a constant, which `S.if_` leaves out of the
+    /// declaration (compiler/core/js_stmt_make.ml:255).
+    constant_test: bool,
 }
 
 impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// C: compile_switch_*_block_inner. O(c + compared nodes), apart from
-    /// fingerprint indexing. General string switches queue their default first.
+    /// fingerprint indexing. The children come in the order of `switch_bodies`.
     pub(super) fn integer_switch(
         &mut self,
         cx: Cx,
@@ -155,7 +160,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             Cont::Declare(kind, var) => Some((kind, var)),
             _ => None,
         };
-        let declaration = (string && binding.is_some()).then(|| self.statements.reserve());
         if let Some((kind, var)) = binding.filter(|_| !string) {
             let declaration = self.js.declare(&mut self.arena, kind, var, None);
             self.statements.push(declaration);
@@ -172,11 +176,12 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             value: None,
             target: binding.map(|(_, var)| var),
             runs: [Span::default(); 2],
-            declaration,
+            declaration: None,
             head: 0,
             form,
             kind,
-            pending_value: string && matches!(cx.cont, Cont::Value(_)),
+            pending_declaration: string && matches!(cx.cont, Cont::Value(_) | Cont::Declare(..)),
+            constant_test: false,
         }));
         Ok(frame)
     }
@@ -614,30 +619,49 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         }
     }
 
-    /// C: compile_switch_*_block_inner: scrutinee V, then default/groups in
-    /// reference order (general string defaults precede grouped cases).
+    /// The place of the body that is child `index` of the walk among the cases
+    /// from 1 on, the default after them: `switch_bodies` turned round. O(1).
+    fn switch_place(plan: &Plan<B::E>, index: usize) -> usize {
+        let cases = plan.groups.bodies.len as usize;
+        let at = match (plan.default, index) {
+            (Some(_), 1) => return cases + 1,
+            (Some(_), _) => index - 1,
+            (None, _) => index,
+        };
+        if plan.form == Form::General { at } else { cases + 1 - at }
+    }
+
+    /// C: compile_switch_*_block_inner: scrutinee V, then `switch_bodies`.
     /// O(number of groups); no body is offered to the traversal twice.
     pub(super) fn switch_children(&self, cx: Cx, frame: Switch, into: &mut Vec<(Cx, NodeId)>) {
         let plan = self.switch_plan(frame);
         into.push((
             Cx {
                 cont: Cont::Value(Tail::No),
-                switch_depth: cx.switch_depth + u32::from(plan.kind != Kind::Named),
                 ..cx
             },
             plan.scrutinee,
         ));
         let body_cx = Cx {
             cont: plan.target.map_or(cx.cont, Cont::Assign),
-            switch_depth: cx.switch_depth
-                + u32::from(plan.kind != Kind::Named || plan.form == Form::General),
+            switch_depth: cx.switch_depth + u32::from(plan.form == Form::General),
             ..cx
         };
+        self.switch_bodies(plan, body_cx, into);
+    }
+
+    /// The bodies in the order OCaml compiles them, which numbers loop labels
+    /// and decides which question for a module is the first: the default, then
+    /// the groups, in an `if` from the last (compiler/core/lam_compile.ml:747,
+    /// 756, 793-796). Only a printed `switch` is a switch context. O(number of
+    /// groups).
+    pub(super) fn switch_bodies(&self, plan: &Plan<B::E>, body_cx: Cx, into: &mut Vec<(Cx, NodeId)>) {
         let bodies = self.grouped_bodies(&plan.groups);
-        if plan.kind == Kind::String && plan.form == Form::General {
-            into.extend(plan.default.iter().chain(bodies.iter()).map(|&n| (body_cx, n)));
+        into.extend(plan.default.map(|n| (body_cx, n)));
+        if plan.form == Form::General {
+            into.extend(bodies.iter().map(|&n| (body_cx, n)));
         } else {
-            into.extend(bodies.iter().chain(plan.default.iter()).map(|&n| (body_cx, n)));
+            into.extend(bodies.iter().rev().map(|&n| (body_cx, n)));
         }
     }
 
@@ -654,8 +678,11 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         let plan = self.switches[frame.0 as usize].as_mut().unwrap();
         if index == 0 {
             plan.value = out.value.take();
-            if plan.pending_value {
-                let target = self.fresh_variable("tmp");
+            if plan.pending_declaration {
+                let target = match plan.target {
+                    Some(target) => target,
+                    None => self.fresh_variable("tmp"),
+                };
                 let declaration = self.statements.reserve();
                 let plan = self.switches[frame.0 as usize].as_mut().unwrap();
                 plan.target = Some(target);
@@ -667,27 +694,21 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         } else {
             let start = out.stmts.start;
             if let Some(value) = out.value.take() {
-                self.drop_pure_effect(value);
+                self.push_effect_value(value);
             }
             let p = self.switch_plan(frame);
-            // O(1): default-first traversal still writes stable pooled case slots.
-            let index = if p.kind == Kind::String && p.form == Form::General && p.default.is_some() {
-                if index == 1 { p.groups.bodies.len as usize + 1 } else { index - 1 }
-            } else { index };
+            let index = Self::switch_place(p, index);
             let is_default = index > p.groups.bodies.len as usize;
             let source = if is_default {
                 p.default.unwrap()
             } else {
                 self.grouped_bodies(&p.groups)[index - 1]
             };
-            let located = if is_default {
-                !matches!(cx.cont, Cont::Effect(Tail::Return(_)))
-            } else {
-                p.form == Form::General
-            };
-            if located {
-                self.locate_switch_run(source, self.statements.since(Span { start, len: 0 }));
-            }
+            // Js_output.output_as_block opens a branch that is one block.
+            self.unnest(start);
+            // One rule for every branch, the default included
+            // (compiler/core/lam_compile.ml:719-722 output_block_with_source_loc).
+            self.locate_switch_run(source, self.statements.since(Span { start, len: 0 }));
             if self.switch_plan(frame).form != Form::General {
                 let run = self.statements.trim(Span { start, len: 0 });
                 self.switches[frame.0 as usize].as_mut().unwrap().runs[index - 1] = run;
@@ -742,7 +763,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         let mut plan = self.switches[frame.0 as usize]
             .take()
             .expect("live switch frame");
-        // switch_child writes stable case slots even for default-first traversal.
+        // switch_child writes the slot of each case, whatever the order of the walk.
         while self.switches.last().is_some_and(Option::is_none) {
             self.switches.pop();
         }
@@ -751,100 +772,91 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         }
         let scrutinee = plan.value.take().expect("lowered scrutinee");
         let body_cont = plan.target.map_or(cx.cont, Cont::Assign);
-        let empty = self.switch_output_nodes[plan.output.start as usize..(plan.output.start + plan.output.len) as usize].iter().all(|body| self.js.is_empty_block(&self.arena, body.as_ref().expect("lowered switch body")));
-        if empty && plan.kind != Kind::Named && matches!(cx.cont, Cont::Effect(Tail::No)) {
-            for i in 0..plan.output.len {
-                let body = self.switch_output_nodes[(plan.output.start + i) as usize].take().expect("lowered switch body");
-                self.js.release_stmt(&mut self.arena, body);
-            }
-            let statement = self.js.exp_rule(&mut self.arena, scrutinee);
-            self.statements.push(statement);
-        } else {
-            let source_keys = self.arena.pools.switches[plan.header.index()].keys;
-            let mut keys = crate::bir::KeySpan {
-                start: self.arena.pools.switch_keys.len() as u32,
-                len: 0,
-            };
-            let mut clauses = crate::bir::ClauseSpan {
-                start: self.arena.pools.switch_clauses.len() as u32,
-                len: 0,
-            };
-            let mark = self.statements.mark();
-            for group in 0..plan.groups.heads.len as usize {
-                let mut case = self.group_indices[plan.groups.heads.start as usize + group];
-                loop {
-                    self.append_switch_key(source_keys.start as usize + case);
-                    keys.len += 1;
-                    let next = self.group_indices[plan.groups.next.start as usize + case];
-                    let (action, clause) = if next == NONE {
-                        (
-                            self.switch_output_nodes[plan.output.start as usize + group].take().expect("lowered switch body"),
-                            self.switch_output_clauses[plan.output.start as usize + group],
-                        )
-                    } else {
-                        let empty = self.js.list(&mut self.arena, 0, std::iter::empty());
-                        let action = self.js.block_of(&mut self.arena, empty);
-                        let source = self.source.lists.get(plan.operands)[case];
-                        let loc = self.switch_location(source);
-                        (
-                            action,
-                            ClauseMeta {
-                                should_break: false,
-                                comment: None,
-                                loc,
-                            },
-                        )
-                    };
-                    self.statements.push(action);
-                    self.arena.pools.switch_clauses.push(clause);
-                    clauses.len += 1;
-                    if next == NONE {
-                        break;
-                    }
-                    case = next;
-                }
-            }
-            let mut has_default = plan.default.is_some();
-            if has_default {
-                let body = self.switch_output_nodes
-                    [(plan.output.start + plan.output.len - 1) as usize]
-                    .take()
-                    .expect("lowered default body");
-                if !matches!(body_cont, Cont::Assign(_)) && self.js.is_empty_block(&self.arena, &body) {
-                    self.js.release_stmt(&mut self.arena, body);
-                    has_default = false;
+        let source_keys = self.arena.pools.switches[plan.header.index()].keys;
+        let mut keys = crate::bir::KeySpan {
+            start: self.arena.pools.switch_keys.len() as u32,
+            len: 0,
+        };
+        let mut clauses = crate::bir::ClauseSpan {
+            start: self.arena.pools.switch_clauses.len() as u32,
+            len: 0,
+        };
+        let mark = self.statements.mark();
+        for group in 0..plan.groups.heads.len as usize {
+            let mut case = self.group_indices[plan.groups.heads.start as usize + group];
+            loop {
+                self.append_switch_key(source_keys.start as usize + case);
+                keys.len += 1;
+                let next = self.group_indices[plan.groups.next.start as usize + case];
+                let (action, clause) = if next == NONE {
+                    (
+                        self.switch_output_nodes[plan.output.start as usize + group].take().expect("lowered switch body"),
+                        self.switch_output_clauses[plan.output.start as usize + group],
+                    )
                 } else {
-                    self.statements.push(body);
-                    self.arena.pools.switch_clauses.push(
-                        self.switch_output_clauses
-                            [(plan.output.start + plan.output.len - 1) as usize],
-                    );
-                    clauses.len += 1;
+                    let empty = self.js.list(&mut self.arena, 0, std::iter::empty());
+                    let action = self.js.block_of(&mut self.arena, empty);
+                    let source = self.source.lists.get(plan.operands)[case];
+                    let loc = self.switch_location(source);
+                    (
+                        action,
+                        ClauseMeta {
+                            should_break: false,
+                            comment: None,
+                            loc,
+                        },
+                    )
+                };
+                self.statements.push(action);
+                self.arena.pools.switch_clauses.push(clause);
+                clauses.len += 1;
+                if next == NONE {
+                    break;
                 }
+                case = next;
             }
-            let actions = self.statements.take_actions(&mut self.js, &mut self.arena, self.statements.since(mark));
-            let header = self.arena.switch_record(crate::bir::SwitchRecord {
-                constants: keys.len,
-                keys,
-                clauses,
-                has_default,
-                consts_full: false,
-                blocks_full: false,
-                dispatch: crate::lambda::SwitchDispatch::Direct,
-            });
-            let statement = self.js.switch(
-                &mut self.arena,
-                scrutinee,
-                actions,
-                header,
-                plan.kind != Kind::Integer,
-            );
-            self.statements.push(statement);
         }
+        let mut has_default = plan.default.is_some();
+        if has_default {
+            let body = self.switch_output_nodes
+                [(plan.output.start + plan.output.len - 1) as usize]
+                .take()
+                .expect("lowered default body");
+            if !matches!(body_cont, Cont::Assign(_)) && self.js.is_empty_block(&self.arena, &body) {
+                self.js.release_stmt(&mut self.arena, body);
+                has_default = false;
+            } else {
+                self.statements.push(body);
+                self.arena.pools.switch_clauses.push(
+                    self.switch_output_clauses
+                        [(plan.output.start + plan.output.len - 1) as usize],
+                );
+                clauses.len += 1;
+            }
+        }
+        let actions = self.statements.take_list(&mut self.js, &mut self.arena, self.statements.since(mark));
+        let header = self.arena.switch_record(crate::bir::SwitchRecord {
+            constants: keys.len,
+            keys,
+            clauses,
+            has_default,
+            consts_full: false,
+            blocks_full: false,
+            dispatch: crate::lambda::SwitchDispatch::Direct,
+        });
+        let statement = self.js.switch(
+            &mut self.arena,
+            scrutinee,
+            actions,
+            header,
+            plan.kind != Kind::Integer,
+        );
+        self.statements.push(statement);
         self.switch_result(cx, &plan)
     }
 
-    /// C: prepend_declaration_or_fold_final_assignment; V: compile_string_switch_inner.
+    /// The result of a string switch: its declaration takes the value when
+    /// the dispatch ends in one assignment.
     /// O(trailing holes), amortized linear: trim pops each hole once.
     fn switch_result(&mut self, cx: Cx, plan: &Plan<B::E>) -> Probed<B> {
         if let Some(slot) = plan.declaration {
@@ -859,23 +871,10 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 len: 0,
             };
             let run = self.statements.trim(floor);
-            let candidate = if matches!(cx.cont, Cont::Value(_)) {
-                if plan.form != Form::General && self.statements.mark().start > plan.head {
-                    Some(self.statements.since(Span {
-                        start: plan.head,
-                        len: 0,
-                    }))
-                } else {
-                    None
-                }
-            } else if run.len > 0 {
-                Some(Span {
-                    start: run.start + run.len - 1,
-                    len: 1,
-                })
-            } else {
-                None
-            };
+            let candidate = (run.len > 0 && !plan.constant_test).then(|| Span {
+                start: run.start + run.len - 1,
+                len: 1,
+            });
             if let Some(slot) =
                 candidate.and_then(|run| self.single_assignment(run, target))
             {
@@ -890,12 +889,13 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 self.statements.fill(slot, declaration);
             }
         }
-        if plan.kind != Kind::Named && matches!(cx.cont, Cont::Effect(Tail::Return(_))) {
+        // `append_output` opens an output that is one block
+        // (compiler/core/js_output.ml:131-137).
+        if plan.kind != Kind::Named && matches!(cx.cont, Cont::Effect(_)) {
             self.unnest(plan.start.start);
         }
         let value = match cx.cont {
             Cont::Value(_) => Some(self.js.var(&mut self.arena, plan.target.unwrap())),
-            Cont::Effect(Tail::No) => Some(self.js.undefined(&mut self.arena, false)),
             _ => None,
         };
         Probed::Out(Out {
@@ -1084,7 +1084,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             let keys = std::mem::take(&mut self.arena.pools.switch_keys);
             let key = self.switch_key_expression(&keys[index]);
             self.arena.pools.switch_keys = keys;
-            let test = self.js.bin(&mut self.arena, crate::js_ir::BinOp::EqEqEq, scrutinee, key);
+            let test = self.primitive_literal_comparison(crate::lambda::Comparison::Eq, scrutinee, key, false);
             let yes = plan.runs[0];
             let no = if plan.groups.bodies.len as usize + usize::from(plan.default.is_some()) == 2 {
                 plan.runs[1]
@@ -1093,6 +1093,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             };
             let statement = match plan.target.map_or(cx.cont, Cont::Assign) {
                 Cont::Assign(target) => {
+                    plan.constant_test = self.is_constant_test(&test);
                     let merged = self.merge_assignments(test, target, yes, no);
                     self.assignment_statement(target, merged)
                 }

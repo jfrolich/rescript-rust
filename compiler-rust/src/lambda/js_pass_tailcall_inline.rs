@@ -7,19 +7,18 @@
 use ahash::{AHashMap as HashMap, AHashSet as HashSet};
 
 use crate::ident::Ident;
-use crate::js_ir::BinOp;
 use crate::js_ir::arena::{
-    Block, Expr, ExprKind, FunInfo, IdentList, JsArena, JsDepsProgram as DepsProgram,
+    Block, Expr, ExprKind, FunInfo, IdentId, IdentList, JsArena, JsDepsProgram as DepsProgram,
     JsProgram as Program, Stmt, StmtKind, StmtList, StringClauseInfo, VarDecl,
 };
-use crate::js_ir::build::stmt as S;
+use crate::js_ir::build::{expression_has_no_side_effects, stmt as S};
 use crate::js_ir::op::UsedStats;
 use crate::js_ir::walk::{
     Mapper, Visitor, each_child, map_expression_children, map_statement_children, walk_block,
 };
 use crate::lambda::lam_compat::LetKind;
 
-use super::js_exp_make::js_expr_no_side_effects;
+use super::js_pass_external_shadow::var_may_change;
 
 fn is_lexical_binding_kind(property: LetKind) -> bool {
     matches!(
@@ -28,8 +27,15 @@ fn is_lexical_binding_kind(property: LetKind) -> bool {
     )
 }
 
-pub(crate) fn apply_js_tailcall_inline_pass(mut deps: DepsProgram) -> DepsProgram {
-    tailcall_inline_program(&mut deps.program);
+/// `assignable` are the variables some `Lassign` assigns: an argument that
+/// is one of them or a JS global is bound to the parameter instead of
+/// replacing it in the inlined body (js_pass_tailcall_inline.ml,
+/// `tailcall_inline ~assignable`).
+pub(crate) fn apply_js_tailcall_inline_pass(
+    mut deps: DepsProgram,
+    assignable: &HashSet<Ident>,
+) -> DepsProgram {
+    tailcall_inline_program(&mut deps.program, assignable);
     deps
 }
 
@@ -43,7 +49,8 @@ pub(crate) fn apply_js_tailcall_inline_pass(mut deps: DepsProgram) -> DepsProgra
 pub(crate) fn decisions(program: &Program) -> HashMap<Ident, (UsedStats, usize, bool)> {
     let mut counter = UseCounts::default();
     walk_block(&mut counter, &program.arena, &program.block);
-    let state = TailcallInlineState::new(program);
+    let no_assignable = HashSet::default();
+    let state = TailcallInlineState::new(program, &no_assignable);
     state
         .statuses
         .iter()
@@ -54,8 +61,31 @@ pub(crate) fn decisions(program: &Program) -> HashMap<Ident, (UsedStats, usize, 
         .collect()
 }
 
-fn tailcall_inline_program(program: &mut Program) {
-    let mut inliner = TailcallInlineState::new(program);
+/// Put an empty block in the place of every declaration the pass marked dead
+/// and left in the tree, which it does in the arguments of a call it inlines:
+/// it does not map those. The block prints as the declaration does, an empty
+/// line, and what stood in it reserves no name. The pass that follows removes both.
+/// For the tests that compare the texts between the two passes. One walk of
+/// the program.
+#[cfg(test)]
+pub(crate) fn empty_dead_declarations(program: &mut Program) {
+    struct Empty;
+    impl Mapper for Empty {
+        fn statement(&mut self, j: &mut JsArena, stmt: Stmt) -> Stmt {
+            if let StmtKind::Variable(v) = j.sk(stmt)
+                && j.var(v).ident_info.used_stats == UsedStats::DeadPure
+            {
+                let empty = j.stmt_list(&[]);
+                return j.stmt(StmtKind::Block(empty));
+            }
+            map_statement_children(self, j, stmt)
+        }
+    }
+    program.block = Empty.block_items(&mut program.arena, &program.block);
+}
+
+fn tailcall_inline_program(program: &mut Program, assignable: &HashSet<Ident>) {
+    let mut inliner = TailcallInlineState::new(program, assignable);
     let block = std::mem::take(&mut program.block);
     program.block = inliner.block_items(&mut program.arena, &block);
     let block = program.block.clone();
@@ -66,9 +96,11 @@ fn tailcall_inline_program(program: &mut Program) {
     });
 }
 
-/// Updates the `ident_info` of every declaration reachable through the
-/// statement positions the OCaml stats passes visit (blocks, initializers and
-/// function bodies; not loop or branch conditions).
+/// Updates the `ident_info` of every declaration of `block`, those in
+/// function literals in any expression of a statement included: a test, a
+/// bound, an iterable or the scrutinee of a switch as well. OCaml's passes
+/// write the one mutable record a declaration and their table share
+/// (`Js_op_util.update_used_stats`), so no position is out of their reach.
 pub(crate) fn update_declaration_infos(
     j: &mut JsArena,
     block: &[Stmt],
@@ -106,20 +138,30 @@ pub(crate) fn update_declaration_infos(
                 }
             }
             StmtKind::Exp(e) | StmtKind::Return(e) | StmtKind::Throw(e) => expr(j, e, f),
-            StmtKind::If(_, t, e) => {
+            StmtKind::If(test, t, e) => {
+                expr(j, test, f);
                 list(j, t, f);
                 list(j, e, f);
             }
-            StmtKind::While(_, _, body) => list(j, body, f),
-            StmtKind::ForRange(info) => {
-                let body = j.for_range(info).body;
+            StmtKind::While(_, test, body) => {
+                expr(j, test, f);
                 list(j, body, f)
+            }
+            StmtKind::ForRange(info) => {
+                let info = j.for_range(info);
+                if let Some(init) = info.init {
+                    expr(j, init, f);
+                }
+                expr(j, info.end, f);
+                list(j, info.body, f)
             }
             StmtKind::ForOf(info) | StmtKind::ForAwaitOf(info) => {
-                let body = j.for_of(info).body;
-                list(j, body, f)
+                let info = j.for_of(info);
+                expr(j, info.iterable, f);
+                list(j, info.body, f)
             }
-            StmtKind::IntSwitch(_, info) => {
+            StmtKind::IntSwitch(scrutinee, info) => {
+                expr(j, scrutinee, f);
                 let info = j.int_switch(info).clone();
                 for (_, clause) in &info.clauses {
                     list(j, clause.body, f);
@@ -128,7 +170,8 @@ pub(crate) fn update_declaration_infos(
                     list(j, d, f);
                 }
             }
-            StmtKind::StringSwitch(_, info) => {
+            StmtKind::StringSwitch(scrutinee, info) => {
+                expr(j, scrutinee, f);
                 let bodies: Vec<StmtList> = j
                     .string_switch(info)
                     .clauses
@@ -169,7 +212,9 @@ fn collect_outer_fun_bodies(a: &JsArena, e: Expr, out: &mut Vec<StmtList>) {
 }
 
 #[derive(Debug)]
-struct TailcallInlineState {
+struct TailcallInlineState<'a> {
+    /// The variables some `Lassign` assigns (`Lam_stats.assignable`).
+    assignable: &'a HashSet<Ident>,
     inline_decls: HashMap<Ident, InlineFunctionDecl>,
     /// Functions called by the final `return f(...)` of some block: the only
     /// calls `try_inline_single_return_statement` can inline, so the only
@@ -177,18 +222,29 @@ struct TailcallInlineState {
     tail_callees: HashSet<Ident>,
     statuses: HashMap<Ident, UsedStats>,
     active_decls: Vec<Ident>,
+    /// How many declared functions were inlined.
+    inlined: usize,
 }
 
-/// An inlineable function declaration: handles to its parameters and body,
-/// shared with the declaration itself.
+/// An inlineable function: handles to its parameters and body, shared with
+/// the function literal itself.
 #[derive(Debug, Clone, Copy)]
 struct InlineFunctionDecl {
     params: IdentList,
+    loop_params: Option<IdentList>,
     body: StmtList,
 }
 
-impl TailcallInlineState {
-    fn new(program: &Program) -> Self {
+impl InlineFunctionDecl {
+    /// `None` for a method, an async function or one with a directive.
+    fn of(info: FunInfo) -> Option<Self> {
+        let FunInfo { is_method, params, loop_params, body, async_, directive, return_unit: _ } = info;
+        (!is_method && !async_ && directive.is_none()).then_some(Self { params, loop_params, body })
+    }
+}
+
+impl<'a> TailcallInlineState<'a> {
+    fn new(program: &Program, assignable: &'a HashSet<Ident>) -> Self {
         let a = &program.arena;
         let mut counter = UseCounts::default();
         walk_block(&mut counter, a, &program.block);
@@ -228,16 +284,18 @@ impl TailcallInlineState {
         let inline_decls = collector.inline_decls;
 
         Self {
+            assignable,
             inline_decls,
             tail_callees,
             statuses,
             active_decls: Vec::new(),
+            inlined: 0,
         }
     }
 
-    fn transform_statement(&mut self, j: &mut JsArena, stmt: Stmt) -> Option<Stmt> {
+    fn transform_statement(&mut self, j: &mut JsArena, stmt: Stmt) -> Stmt {
         let StmtKind::Variable(v) = j.sk(stmt) else {
-            return Some(map_statement_children(self, j, stmt));
+            return map_statement_children(self, j, stmt);
         };
         let mut decl = j.var(v).clone();
         if let Some(value) = decl.value {
@@ -262,13 +320,21 @@ impl TailcallInlineState {
         }
         decl.ident_info.used_stats = status;
         match status {
-            UsedStats::DeadPure => None,
-            UsedStats::DeadNonPure => decl
-                .value
-                .map(|value| j.rekind_stmt(stmt, StmtKind::Exp(value))),
+            // js_pass_tailcall_inline.ml:189-192: an empty block, which counts
+            // where the printer asks for a body of one statement, or the value.
+            // Both are new statements, without the position of the declaration.
+            UsedStats::DeadPure => S::block(&[], j),
+            UsedStats::DeadNonPure => match decl.value {
+                Some(value) => S::exp(value, j),
+                // js_pass_flatten_and_mark_dead.ml:190 keeps the position.
+                None => {
+                    let empty = j.empty_block();
+                    j.rekind_stmt(stmt, StmtKind::Block(empty))
+                }
+            },
             _ => {
                 let v = j.var_id(decl);
-                Some(j.rekind_stmt(stmt, StmtKind::Variable(v)))
+                j.rekind_stmt(stmt, StmtKind::Variable(v))
             }
         }
     }
@@ -283,16 +349,9 @@ impl TailcallInlineState {
         match j.ek(func) {
             ExprKind::Var(id) => self.inline_named_call(j, &j.ident(id), args),
             ExprKind::Fun(f) => {
-                let info = j.fun(f);
-                if !info.is_method
-                    && !info.async_
-                    && info.directive.is_none()
-                    && j.ident_slice(info.params).len() == j.exprs(args).len()
-                {
-                    Some(self.inline_function_call(j, info.params, info.body, args))
-                } else {
-                    None
-                }
+                let function = InlineFunctionDecl::of(j.fun(f))?;
+                (j.ident_slice(function.params).len() == j.exprs(args).len())
+                    .then(|| self.inline_function_call(j, function, args))
             }
             _ => None,
         }
@@ -325,38 +384,38 @@ impl TailcallInlineState {
         self.inline_decls.remove(ident);
 
         self.statuses.insert(*ident, UsedStats::DeadPure);
-        Some(self.inline_function_call(j, decl.params, decl.body, args))
+        self.inlined += 1;
+        Some(self.inline_function_call(j, decl, args))
     }
 
     fn inline_function_call(
         &mut self,
         j: &mut JsArena,
-        params: IdentList,
-        body: StmtList,
+        function: InlineFunctionDecl,
         args: crate::js_ir::arena::ExprList,
     ) -> Block {
         // OCaml re-transforms the stored, already transformed body at the
-        // call site (`compiler/core/js_pass_tailcall_inline.ml:186-192`).
-        let body = j.block_vec(body);
+        // call site but binds the arguments as they are, so a function
+        // passed as an argument keeps the calls in its body
+        // (`compiler/core/js_pass_tailcall_inline.ml:186-192`).
+        let body = j.block_vec(function.body);
         let processed_body = self.block_items(j, &body);
-        let params = j.ident_slice(params).to_vec();
-        let immutable_mask = immutable_param_mask(j, &params, &processed_body);
+        let params = j.ident_slice(function.params).to_vec();
+        let loop_params = function.loop_params.map_or(vec![], |list| j.ident_slice(list).to_vec());
         let args = j.expr_vec(args);
-        let args: Vec<Expr> = args
-            .into_iter()
-            .map(|arg| self.expression(j, arg))
-            .collect();
-        inline_tailcall_call(j, &immutable_mask, &params, args, processed_body)
+        inline_tailcall_call(j, self.assignable, &loop_params, &params, args, processed_body)
     }
 }
 
-impl Mapper for TailcallInlineState {
+impl Mapper for TailcallInlineState<'_> {
     fn block(&mut self, j: &mut JsArena, block: StmtList) -> StmtList {
         crate::js_ir::walk::map_block_with_items(self, j, block)
     }
 
     fn block_items(&mut self, j: &mut JsArena, block: &[Stmt]) -> Vec<Stmt> {
         let len = block.len();
+        let inlined = self.inlined;
+        let mut own = len;
         let mut transformed = Vec::with_capacity(len);
         for (index, stmt) in block.iter().enumerate() {
             // OCaml recurses as `x :: xs -> self.statement x :: self.block xs`
@@ -367,10 +426,24 @@ impl Mapper for TailcallInlineState {
             if index + 1 == len
                 && let Some(inlined) = self.try_inline_single_return_statement(j, *stmt)
             {
+                own = index;
                 transformed.extend(inlined);
                 continue;
             }
-            transformed.extend(self.transform_statement(j, *stmt));
+            transformed.push(self.transform_statement(j, *stmt));
+        }
+        // OCaml rewrites a list from its end, so the call that takes a function
+        // has marked it when its declaration is reached: an empty block, as in
+        // `transform_statement`. One step per statement of a list that holds
+        // such a call; the statements of the function had theirs.
+        if self.inlined != inlined {
+            for statement in &mut transformed[..own] {
+                if let StmtKind::Variable(v) = j.sk(*statement)
+                    && self.statuses.get(&j.var(v).ident) == Some(&UsedStats::DeadPure)
+                {
+                    *statement = S::block(&[], j);
+                }
+            }
         }
         transformed
     }
@@ -390,10 +463,18 @@ impl Visitor for UseCounts {
         }
     }
 
+    /// A range loop uses its variable: when the first value is declared
+    /// before the loop, the loop reads and writes that declaration even if
+    /// its body does not (`js_pass_get_used.ml:70`, `ident` counts the
+    /// iterator's `for_ident` visit). One count per range loop.
+    fn visit_range_variable(&mut self, a: &JsArena, ident: IdentId) {
+        *self.counts.entry(a.ident(ident)).or_insert(0) += 1;
+    }
+
     fn visit_declaration(&mut self, a: &JsArena, decl: &VarDecl) {
         self.decls.insert(
             decl.ident,
-            decl.value.is_some_and(|v| js_expr_no_side_effects(a, v)),
+            decl.value.is_some_and(|v| expression_has_no_side_effects(a, v)),
         );
     }
 }
@@ -405,15 +486,7 @@ fn inline_function_decl_from_variable(a: &JsArena, decl: &VarDecl) -> Option<Inl
     let ExprKind::Fun(f) = a.ek(decl.value?) else {
         return None;
     };
-    let FunInfo {
-        is_method,
-        params,
-        body,
-        async_,
-        directive,
-        ..
-    } = a.fun(f);
-    (!is_method && !async_ && directive.is_none()).then_some(InlineFunctionDecl { params, body })
+    InlineFunctionDecl::of(a.fun(f))
 }
 
 struct OncePureDecls<'s> {
@@ -433,42 +506,14 @@ impl Visitor for OncePureDecls<'_> {
     }
 }
 
-fn immutable_param_mask(a: &JsArena, params: &[Ident], body: &[Stmt]) -> Vec<bool> {
-    params
-        .iter()
-        .map(|param| !block_assigns_ident(a, body, param))
-        .collect()
-}
-
-fn block_assigns_ident(a: &JsArena, block: &[Stmt], ident: &Ident) -> bool {
-    struct Assigns<'i> {
-        ident: &'i Ident,
-        found: bool,
-    }
-    impl Visitor for Assigns<'_> {
-        fn visit_expression(&mut self, a: &JsArena, e: Expr) {
-            if let ExprKind::Bin(BinOp::Eq, left, _) = a.ek(e)
-                && let ExprKind::Var(lhs) = a.ek(left)
-                && a.ident(lhs).same(self.ident)
-            {
-                self.found = true;
-            }
-        }
-        fn done(&self) -> bool {
-            self.found
-        }
-    }
-    let mut assigns = Assigns {
-        ident,
-        found: false,
-    };
-    walk_block(&mut assigns, a, block);
-    assigns.found
-}
-
+/// `loop_params` are the parameters a self tail call of the function assigns,
+/// in the order of `params` (`FunInfo::loop_params`). They are declared,
+/// whether or not such an assignment is left in the body: OCaml reads the mask
+/// made while the loop was compiled (`Js_fun_env.no_tailcall`).
 fn inline_tailcall_call(
     j: &mut JsArena,
-    immutable_mask: &[bool],
+    assignable: &HashSet<Ident>,
+    loop_params: &[Ident],
     params: &[Ident],
     args: Vec<Expr>,
     body: Block,
@@ -476,14 +521,15 @@ fn inline_tailcall_call(
     let mut bindings = Vec::new();
     let mut substitution = InlineSubstitution::default();
 
-    for ((param, arg), immutable) in params
-        .iter()
-        .copied()
-        .zip(args)
-        .zip(immutable_mask.iter().copied())
-    {
-        if immutable {
-            if let ExprKind::Var(id) = j.ek(arg) {
+    let mut loop_params = loop_params.iter().peekable();
+    for (param, arg) in params.iter().copied().zip(args) {
+        if loop_params.next_if(|loop_param| loop_param.same(&param)).is_none() {
+            // An argument that may change before the inlined body reads the
+            // parameter is bound like other expressions
+            // (js_pass_tailcall_inline.ml, `inline_call`).
+            if let ExprKind::Var(id) = j.ek(arg)
+                && !var_may_change(assignable, &j.ident(id))
+            {
                 substitution.vars.insert(param, j.ident(id));
                 continue;
             }
@@ -508,8 +554,8 @@ fn inline_tailcall_call(
 /// The substitution that inlining a tail call applies to the callee body:
 /// each parameter bound to a variable is renamed to it, and each parameter
 /// bound to a substitutable constant is replaced by the constant. Both apply
-/// only to parameters that are never assigned, so every occurrence of such a
-/// parameter is a read.
+/// only to parameters no self tail call assigns, so every occurrence of such
+/// a parameter is a read.
 #[derive(Clone, Default)]
 struct InlineSubstitution {
     vars: HashMap<Ident, Ident>,
@@ -644,7 +690,6 @@ impl Mapper for SubstituteInline {
                             tag_type: c.tag_type.clone(),
                             clause: crate::js_ir::arena::Clause {
                                 body,
-                                source_loc: None,
                                 ..c.clause
                             },
                         }
@@ -762,12 +807,124 @@ mod source_loc_tests {
             name_reservations: vec![],
         };
 
-        tailcall_inline_program(&mut program);
+        tailcall_inline_program(&mut program, &HashSet::default());
 
         let a = &program.arena;
         let StmtKind::IntSwitch(_, info) = a.sk(program.block[0]) else {
             panic!("expected an int switch");
         };
         assert!(a.int_switch(info).clauses[0].1.source_loc.is_some());
+    }
+
+    #[test]
+    fn a_declaration_is_updated_wherever_its_function_literal_stands() {
+        use crate::ident::IdentFlags;
+        use crate::js_ir::ForDirection;
+        let mut j = JsArena::new();
+        let mut count = 0;
+        let loop_variable = Ident::new("i", 1000, IdentFlags::NONE);
+        // `() => { let d = 1; }`, with a `d` of its own.
+        let mut literal = |j: &mut JsArena| {
+            count += 1;
+            let one = E::int(1, j);
+            let declared = Ident::new("d", count, IdentFlags::NONE);
+            let declaration = S::define(declared, Some(one), LetKind::Strict, j);
+            crate::lambda::js_exp_make::fun_expr(false, &[], &[declaration], false, false, j)
+        };
+        let mut block = Vec::new();
+        // A statement of each kind, with a literal in each expression and a
+        // statement holding one in each of its lists.
+        let list = |j: &mut JsArena, value: Expr| {
+            let statement = j.stmt(StmtKind::Exp(value));
+            j.stmt_list(&[statement])
+        };
+        for make in [StmtKind::Exp, StmtKind::Return, StmtKind::Throw] {
+            let value = literal(&mut j);
+            block.push(j.stmt(make(value)));
+        }
+        let value = literal(&mut j);
+        let holder = Ident::new("holder", 2000, IdentFlags::NONE);
+        block.push(S::define(holder, Some(value), LetKind::Strict, &mut j));
+        let value = literal(&mut j);
+        let inner = list(&mut j, value);
+        block.push(j.stmt(StmtKind::Block(inner)));
+        let [test, yes, no] = std::array::from_fn(|_| literal(&mut j));
+        let (yes, no) = (list(&mut j, yes), list(&mut j, no));
+        block.push(j.stmt(StmtKind::If(test, yes, no)));
+        let [test, body] = std::array::from_fn(|_| literal(&mut j));
+        let body = list(&mut j, body);
+        block.push(j.stmt(StmtKind::While(None, test, body)));
+        let ident = j.ident_id(loop_variable);
+        let [init, end, body] = std::array::from_fn(|_| literal(&mut j));
+        let body = list(&mut j, body);
+        let range = j.for_range_id(crate::js_ir::arena::ForRangeInfo {
+            label: None, init: Some(init), end, ident, direction: ForDirection::Upto, body,
+        });
+        block.push(j.stmt(StmtKind::ForRange(range)));
+        for make in [StmtKind::ForOf, StmtKind::ForAwaitOf] {
+            let [iterable, body] = std::array::from_fn(|_| literal(&mut j));
+            let body = list(&mut j, body);
+            let info = j.for_of_id(crate::js_ir::arena::ForOfInfo { label: None, ident, iterable, body });
+            block.push(j.stmt(make(info)));
+        }
+        let clause = |body| crate::js_ir::arena::Clause { body, should_break: true, comment: None, source_loc: None };
+        let [scrutinee, one, default] = std::array::from_fn(|_| literal(&mut j));
+        let (one, default) = (list(&mut j, one), list(&mut j, default));
+        let info = j.int_switch_id(crate::js_ir::arena::IntSwitchInfo { clauses: vec![(1, clause(one))], default: Some(default) });
+        block.push(j.stmt(StmtKind::IntSwitch(scrutinee, info)));
+        let [scrutinee, one, default] = std::array::from_fn(|_| literal(&mut j));
+        let (one, default) = (list(&mut j, one), list(&mut j, default));
+        let info = j.string_switch_id(crate::js_ir::arena::StringSwitchInfo {
+            clauses: vec![StringClauseInfo { tag_type: crate::lambda::SwitchCaseTag::String("a".into()), clause: clause(one) }],
+            default: Some(default),
+        });
+        block.push(j.stmt(StmtKind::StringSwitch(scrutinee, info)));
+        let [body, catch, finally] = std::array::from_fn(|_| literal(&mut j));
+        let (body, catch, finally) = (list(&mut j, body), list(&mut j, catch), list(&mut j, finally));
+        let info = j.try_id(crate::js_ir::arena::TryInfo { body, catch: Some((ident, catch)), finally: Some(finally) });
+        block.push(j.stmt(StmtKind::Try(info)));
+
+        let mut reached = Vec::new();
+        update_declaration_infos(&mut j, &block, &mut |ident, _| {
+            if ident.name() == "d" {
+                reached.push(ident.stamp());
+            }
+        });
+        reached.sort_unstable();
+        assert_eq!(reached, (1..=count).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_range_loop_uses_its_held_variable() {
+        // js_pass_get_used.ml:70 counts the loop's `for_ident` visit.
+        let mut program = held_range_loop(call_f);
+        tailcall_inline_program(&mut program, &HashSet::default());
+        let StmtKind::Variable(v) = program.arena.sk(program.block[0]) else { panic!("a declaration") };
+        assert_eq!(program.arena.var(v).ident_info.used_stats, UsedStats::Used);
+    }
+
+    /// `let i = <start>; for (; i <= 3; ++i) { <effect> }`: the loop's first
+    /// value held before it, the body not reading `i`.
+    fn held_range_loop(start: impl FnOnce(&mut JsArena) -> Expr) -> Program {
+        use crate::ident::IdentFlags;
+        use crate::js_ir::ForDirection;
+        use crate::js_ir::build::{exp as E, stmt as S};
+        let mut j = JsArena::new();
+        let i = Ident::new("i", 1, IdentFlags::NONE);
+        let start = start(&mut j);
+        let declare = S::define(i, Some(start), LetKind::Variable, &mut j);
+        let end = E::int(3, &mut j);
+        let g = E::var(Ident::new("g", 2, IdentFlags::NONE), &mut j);
+        let call = E::call(g, &[], Default::default(), &mut j);
+        let effect = j.stmt(StmtKind::Exp(call));
+        let range = S::for_range(None, None, end, i, ForDirection::Upto, &[effect], &mut j);
+        Program { arena: j, block: vec![declare, range], exports: vec![], export_set: Default::default(), name_reservations: vec![] }
+    }
+
+    /// `f()`.
+    fn call_f(j: &mut JsArena) -> Expr {
+        use crate::js_ir::build::exp as E;
+        let f = E::var(Ident::new("f", 3, crate::ident::IdentFlags::NONE), j);
+        E::call(f, &[], Default::default(), j)
     }
 }

@@ -13,12 +13,15 @@
 
 pub mod cmi_format;
 pub mod digest_ser;
+pub(crate) mod enclosing_names;
 pub mod ffi_decode;
 pub mod graph_hash;
 pub mod item_deps;
 pub mod marshal_reader;
 pub mod persistent_env;
 pub mod portable_types;
+#[cfg(debug_assertions)]
+mod published_names;
 pub(crate) mod shared_reader;
 pub mod sig_reader;
 pub mod signature_check;

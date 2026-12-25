@@ -1,0 +1,1 @@
+- A closed polymorphic variant is coerced to `string`, `int` or a declared variant by the fields its row holds, as the OCaml compiler decides it: conjunctive fields resolved to present by a later unification no longer coerce, and a private or unboxed target over `string` or `int` now accepts the coercion.

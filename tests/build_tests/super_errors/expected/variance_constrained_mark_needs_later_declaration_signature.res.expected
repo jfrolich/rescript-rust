@@ -1,0 +1,12 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/variance_constrained_mark_needs_later_declaration_signature.res[0m:[2m2:3-53[0m
+
+  1 [2m│[0m module type S = {
+  [1;31m2[0m [2m│[0m   [1;31mtype rec t<+'a> = T(u<'b>) constraint 'a = list<'b>[0m
+  3 [2m│[0m   and u<'x> = U('x => unit)
+  4 [2m│[0m }
+
+  In this definition, a type variable has a variance that
+  is not reflected by its occurrence in type parameters.
+  It was expected to be covariant, but it is contravariant.

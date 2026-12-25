@@ -53,7 +53,7 @@ pub(super) fn prepare(arena: &mut Bir) -> Metadata {
                 Literal::String(s) => CaseKey::String(arena.intern_text(s)),
                 Literal::Float(s) => {
                     let text = arena.intern_text(s);
-                    let value = arena.intern_float(s).expect("valid constructor float");
+                    let value = arena.intern_float(s);
                     metadata.numbers.resize(arena.pools.strings.len(), [None; 2]);
                     metadata.numbers[text.index()][0] = Some(value);
                     CaseKey::Float(text)
@@ -261,12 +261,12 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     let mut spelling = std::mem::take(&mut self.switch_spelling);
                     debug_assert!(spelling.is_empty());
                     write!(&mut spelling, "{i}").unwrap();
-                    let value = self.arena.intern_float(&spelling).unwrap();
+                    let value = self.arena.intern_float(&spelling);
                     spelling.clear(); self.switch_spelling = spelling;
                     self.js.number(&mut self.arena, value)
                 }
                 Tag::Float(s) => {
-                    let value = self.arena.intern_float(s).unwrap();
+                    let value = self.arena.intern_float(s);
                     self.js.number(&mut self.arena, value)
                 }
                 Tag::BigInt(s) => {
@@ -291,7 +291,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// selected at entry needs at most one binding, even for a pure expression.
     fn bind_named_scrutinee(&mut self, plan: &mut Plan<B::E>, value: B::E) {
         plan.value = Some(
-            if plan.mixed && self.js.kind(&self.arena, B::of(&value)) != crate::emit::row::Kind::Var {
+            if plan.mixed && !matches!(self.js.kind(&self.arena, B::of(&value)), row::Kind::Var | row::Kind::Qualified) {
                 let var = self.fresh_variable("tmp");
                 let statement =
                     self.js.declare(&mut self.arena, LetKind::Strict, var, Some(value));
@@ -303,12 +303,14 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         );
     }
 
-    /// Read the shared scrutinee without cloning a tree. O(1).
+    /// Read the shared scrutinee, a variable or one of another module. O(1).
     fn named_scrutinee(&mut self, plan: &mut Plan<B::E>) -> B::E {
         if plan.mixed {
             let value = plan.value.as_ref().unwrap();
-            let var = self.js.var_of(&self.arena, B::of(value)).expect("bound mixed scrutinee");
-            self.js.var(&mut self.arena, var)
+            match self.js.var_of(&self.arena, B::of(value)) {
+                Some(var) => self.js.var(&mut self.arena, var),
+                None => self.js.copy_leaf(&mut self.arena, B::of(value)),
+            }
         } else {
             plan.value.take().unwrap()
         }
@@ -331,12 +333,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 switch_depth: cx.switch_depth + u32::from(p.form == Form::General),
                 ..cx
             };
-            into.extend(
-                self.grouped_bodies(&p.groups)
-                    .iter()
-                    .chain(p.default.iter())
-                    .map(|&n| (body_cx, n)),
-            );
+            self.switch_bodies(p, body_cx, into);
         }
     }
 
@@ -370,7 +367,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             let value = if has_keys {
                 let value = self.named_scrutinee(plan);
                 if block {
-                    self.js.dot(&mut self.arena, value, plan.tag_name, crate::js_ir::arena::FieldPos::NONE, false)
+                    self.js.dot(&mut self.arena, value, plan.tag_name, crate::js_ir::arena::FieldPos::NONE, true)
                 } else {
                     value
                 }
@@ -492,7 +489,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         }
         let value = match cx.cont {
             Cont::Value(_) => Some(self.js.var(&mut self.arena, plan.target.unwrap())),
-            Cont::Effect(Tail::No) => Some(self.js.undefined(&mut self.arena, false)),
             _ => None,
         };
         Probed::Out(Out {
@@ -702,6 +698,26 @@ mod tests {
         let x = a.var(Ident::new("x", 10, crate::ident::IdentFlags::NONE));
         let root = a.switch_raw(x, actions, info);
         (a, root)
+    }
+
+    /// The scrutinee of the tag switch is a read of the tag
+    /// (`Caml_block_tag`), not of a field with that name.
+    #[test]
+    fn the_scrutinee_of_a_block_switch_is_a_tag_read() {
+        let (a, root) = named_fixture(2, false);
+        let input = crate::bir::bridge::import_lambda(&a, root).unwrap();
+        let root = input.root;
+        let mut state = State::new(input);
+        let out = state.probe(Cx::returning(), root).unwrap();
+        state.realize(Cx::returning(), out);
+        let reads: Vec<_> = state
+            .arena
+            .nodes
+            .iter()
+            .filter(|node| node.op() == crate::bir::Op::JDot)
+            .map(|node| node.aux())
+            .collect();
+        assert_eq!(reads, [1], "one read, with the tag bit");
     }
 
     #[test]

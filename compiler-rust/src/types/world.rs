@@ -139,7 +139,37 @@ const _: () = assert_send_sync::<World>();
 const _: () = assert_send_sync::<PredefView>();
 const _: () = assert_send_sync::<ModuleView>();
 
-static CURRENT: Mutex<Option<Arc<World>>> = Mutex::new(None);
+/// Run `f` on the slot of the current world, one per process. O(1).
+#[cfg(not(test))]
+fn with_current<T>(f: impl FnOnce(&mut Option<Arc<World>>) -> T) -> T {
+    static CURRENT: Mutex<Option<Arc<World>>> = Mutex::new(None);
+    f(&mut CURRENT.lock().unwrap())
+}
+
+/// In a unit test every thread has a world of its own, freed when the thread
+/// ends. The pool never gives pages back, so in one world for the process the
+/// tests that compile thousands of units would leave no page for the tests
+/// after them. A test that fills its pool fails itself. Threads that must
+/// share a world call [`World::enter`].
+#[cfg(test)]
+fn with_current<T>(f: impl FnOnce(&mut Option<Arc<World>>) -> T) -> T {
+    thread_local! {
+        static CURRENT: RefCell<Option<Arc<World>>> = const { RefCell::new(None) };
+    }
+    CURRENT.with(|slot| f(&mut slot.borrow_mut()))
+}
+
+/// Drop this worker's view-build scratch context and its predefined
+/// environment, which holds the world it was built over.
+pub(crate) fn release_worker_state() {
+    drop(SCRATCH.with(|slot| slot.borrow_mut().take()));
+    drop(WORKER_INITIAL_ENV.with(|slot| slot.borrow_mut().take()));
+}
+
+/// Forget the current world, so that it is freed once no worker holds it.
+pub(crate) fn release_current() {
+    drop(with_current(Option::take));
+}
 
 #[cfg(test)]
 thread_local! {
@@ -199,15 +229,18 @@ impl World {
     /// replaced, and freed once the last worker holding it lets go.
     pub(crate) fn current() -> Arc<World> {
         let generation = super::thread_store::build_generation();
-        let mut slot = CURRENT.lock().unwrap();
-        match &*slot {
+        with_current(|slot| match slot {
             Some(world) if world.generation == generation => world.clone(),
-            _ => {
-                let world = Arc::new(World::new(generation));
-                *slot = Some(world.clone());
-                world
-            }
-        }
+            _ => slot.insert(Arc::new(World::new(generation))).clone(),
+        })
+    }
+
+    /// Make this the world of a thread that a unit test starts, before the
+    /// thread compiles anything.
+    #[cfg(test)]
+    pub(crate) fn enter(self: Arc<World>) {
+        let before = with_current(|slot| slot.replace(self));
+        assert!(before.is_none(), "the thread has a world already");
     }
 
     /// The frozen pool.
@@ -1199,6 +1232,33 @@ mod tests {
         assert!(Arc::ptr_eq(&value, &repeated));
         assert_eq!(first.conversion_counts(&pps), [1, 0]);
         assert_eq!(second.conversion_counts(&pps), [1, 0]);
+    }
+
+    /// What one test puts into the pool is gone for the next one.
+    #[test]
+    fn each_test_thread_has_a_world_that_ends_with_it() {
+        let mine = World::current();
+        assert!(Arc::ptr_eq(&mine, &World::current()));
+        let fill = || {
+            let world = World::current();
+            let pool = world.pool();
+            assert!(pool.reserve(1 << 26, 0).is_some(), "a new thread has an empty pool");
+            assert!(pool.reserve(1, 0).is_none(), "the pool is full");
+            assert!(crate::types::thread_store::current().shared_pool().reserve(1, 0).is_none());
+            Arc::downgrade(&world)
+        };
+        for _ in 0..2 {
+            let ended = std::thread::spawn(fill).join().unwrap();
+            assert!(ended.upgrade().is_none());
+        }
+        assert!(mine.pool().reserve(1, 0).is_some());
+        let entered = mine.clone();
+        std::thread::spawn(move || {
+            entered.clone().enter();
+            assert!(Arc::ptr_eq(&entered, &World::current()));
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

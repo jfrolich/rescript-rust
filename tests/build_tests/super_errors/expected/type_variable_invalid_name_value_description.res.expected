@@ -1,0 +1,18 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/type_variable_invalid_name_value_description.res[0m:[2m3:5-5:1[0m
+
+  1 [2m│[0m module M: {
+  2 [2m│[0m   let f: '\"1a" => '\"1a"
+  [1;31m3[0m [2m│[0m } = [1;31m{[0m
+  [1;31m4[0m [2m│[0m [1;31m  let f = x => x + 1[0m
+  [1;31m5[0m [2m│[0m [1;31m}[0m
+  6 [2m│[0m 
+
+  Signature mismatch:
+  
+  Actual declaration ([36m/.../fixtures/type_variable_invalid_name_value_description.res[0m:[2m4:7[0m):
+    let f: int => int
+  
+  Expected declaration ([36m/.../fixtures/type_variable_invalid_name_value_description.res[0m:[2m2:3-25[0m):
+    let f: 'a => 'a

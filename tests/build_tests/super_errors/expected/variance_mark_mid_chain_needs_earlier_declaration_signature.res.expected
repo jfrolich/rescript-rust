@@ -1,0 +1,13 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/variance_mark_mid_chain_needs_earlier_declaration_signature.res[0m:[2m4:3-48[0m
+
+  2 [2m│[0m   type rec c<'x> = C('x => unit)
+  3 [2m│[0m   and b<'x> = B(c<'x>)
+  [1;31m4[0m [2m│[0m   [1;31mand m<+'a> = M(b<'b>) constraint 'a = list<'b>[0m
+  5 [2m│[0m   and a<'p> = A(m<list<'p>>)
+  6 [2m│[0m }
+
+  In this definition, a type variable has a variance that
+  is not reflected by its occurrence in type parameters.
+  It was expected to be covariant, but it is contravariant.

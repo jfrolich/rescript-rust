@@ -1,0 +1,14 @@
+{
+  "name": "js_set_of_literal",
+  "sources": ["src"],
+  "package-specs": {
+    "module": "esmodule",
+    "in-source": false,
+    "suffix": ".mjs"
+  },
+  "jsx": {
+    "version": 4,
+    "module": "React",
+    "preserve": true
+  }
+}

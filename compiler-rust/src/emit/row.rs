@@ -5,9 +5,10 @@
 //! kinds and flags through it. Data only: nothing here builds a node.
 /// The facts of one node, as bits of [`Row::flags`].
 pub mod flag {
-    /// B:102 `expression_has_no_side_effects`.
+    /// Evaluating it runs no code and throws nothing (js_analyzer.ml:105).
     pub const PURE: u16 = 1 << 0;
-    /// E:15 `js_expr_no_side_effects`.
+    /// The same fact as `PURE`, which the lowering reads under this name and may
+    /// set itself (`assume_strict`).
     pub const STRICT: u16 = 1 << 1;
     /// A:28 `delay_safe`.
     pub const DELAY_SAFE: u16 = 1 << 2;
@@ -17,9 +18,9 @@ pub mod flag {
     pub const DUPLICABLE: u16 = 1 << 4;
     /// A function literal is at or below this node.
     pub const HAS_FUN: u16 = 1 << 5;
-    /// The seal has work at or below this node: a logical or `|` chain or a
-    /// sequence that is not in print form, or a function literal whose body
-    /// the flatten rules change.
+    /// The seal may have work at or below this node: a chain or a sequence
+    /// that nests, an operation with a print form of its own (`x == null`,
+    /// `-x`), or a call of a global that is an operator.
     pub const SEAL: u16 = 1 << 6;
     /// A JSX element printed as JSX is at or below this node: the seal
     /// writes its indentation (THREE_TREES 11.4, "T6: the interface" (e)).
@@ -27,6 +28,11 @@ pub mod flag {
     /// A reference to a JavaScript global is at or below this node: the
     /// replay's walk decides whether it prints as `globalThis.name` ((d)).
     pub const HAS_GLOBAL: u16 = 1 << 8;
+    /// An integer the source writes as a character (`Js_op.Int {c = Some _}`).
+    pub const CHAR: u16 = 1 << 9;
+    /// A number with a comment, which is not printed: `Builder::comments` has
+    /// its id.
+    pub const COMMENT: u16 = 1 << 10;
 }
 
 /// What the caller knows of a variable when it builds a reference to it.
@@ -35,6 +41,14 @@ pub mod var {
     pub const ASSIGNED: u8 = 1 << 0;
     /// A JavaScript global.
     pub const GLOBAL: u8 = 1 << 1;
+    /// Written after the reference was built, by the naming replay's walk
+    /// (the lowering's `JsStmt::below`): the reference prints as
+    /// `globalThis.name`, because a binding around it prints with the
+    /// global's name.
+    pub const QUALIFIED: u8 = 1 << 2;
+    /// A JavaScript global a call of which is an operator (`delete`,
+    /// `emit/builder_seal.rs`, `is_operator_name`).
+    pub const OPERATOR: u8 = 1 << 3;
 }
 
 /// [`Row::aux`] of a [`Kind::Number`].
@@ -59,7 +73,8 @@ pub mod num {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// A reference to a variable; `payload` is the variable's index, `aux`
-    /// what the caller knew of it ([`var`]).
+    /// what the caller knew of it and whether it prints qualified
+    /// ([`var`]).
     Var,
     /// An identifier printed as written; `aux` is 1 for a JavaScript
     /// identifier.
@@ -88,7 +103,9 @@ pub enum Kind {
     Cond,
     /// `first, second`.
     Seq,
-    /// `payload` is the call information of the lowering.
+    /// `payload` is the call information of the lowering; on the builder
+    /// `aux` is 1 when the one argument is the unit value, which is not
+    /// printed.
     Call,
     /// `new callee(arguments)`.
     New,
@@ -109,7 +126,8 @@ pub enum Kind {
     Return,
     /// `throw value`.
     Throw,
-    /// `payload` is the variable's index; `aux` is the `LetKind`.
+    /// `payload` is the variable's index; `aux` is the `LetKind` in its low
+    /// two bits and the `UsedStats` of the declaration above them.
     Declare,
     /// `if`, with both blocks.
     If,
@@ -130,10 +148,12 @@ pub enum Kind {
     Fun,
     /// An object literal; `payload` is the `JsId` of its keys.
     Object,
-    /// An array literal; `aux` is 0 immutable, 1 mutable, 2 unknown.
+    /// An array literal; `aux` is 0 immutable, 1 mutable, 2 for
+    /// a constant (`MutableFlag::NA`).
     Array,
-    /// A block literal; `payload` is the `JsId` of its tag information,
-    /// `aux` as for `Array`.
+    /// A block literal; `aux` as for `Array`. On rows `payload` is the
+    /// `JsId` of its tag information, on the builder the index of its
+    /// `Shape`, which holds that id (`emit/builder_shape.rs`).
     BlockLit,
     /// `Some(value)`; `aux` is 1 when it prints as its value.
     Optional,
@@ -162,9 +182,12 @@ pub enum Kind {
     /// A call whose arguments are one array expression.
     FlatCall,
     /// Statements. A range loop over a new variable; `payload` is the
-    /// variable's index.
+    /// variable's index, `aux` the number of the kind of the loop's bound
+    /// (its place in [`Kind::ALL`]).
     ForRange,
-    /// A range loop over an existing variable.
+    /// A range loop over an existing variable; `payload` is the index of
+    /// that variable plus one, 0 when the loop's target is no reference;
+    /// `aux` as for `ForRange`.
     ForRangeExisting,
     /// `payload` is the variable's index.
     ForOf,
@@ -173,9 +196,11 @@ pub enum Kind {
     /// `aux` is 0 for an integer switch, 1 for a string switch; `payload`
     /// is the `SwitchId`.
     Switch,
-    /// `try`.
+    /// `try`; `payload` is the index of the exception variable plus one,
+    /// 0 without a handler.
     Try,
-    /// A declaration by a rest pattern; `payload` is the variable's index.
+    /// A declaration by a rest pattern; `payload` is the variable's index,
+    /// `aux` as for `Declare`.
     Rest,
 }
 

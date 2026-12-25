@@ -318,8 +318,7 @@ impl KeyEncode for crate::lambda::lam_compat::FieldDbgInfo {
             Self::PolyVarContent => out.tag(6),
             Self::Extension => out.tag(7),
             Self::Variant => out.tag(8),
-            Self::VariantTag => out.tag(9),
-            Self::Cons => out.tag(10),
+            Self::Cons => out.tag(9),
         }
     }
 }
@@ -1064,6 +1063,13 @@ impl KeyEncode for crate::types::variant_runtime::Instance {
                 ancestors.encode(out);
             }
         }
+    }
+}
+
+impl KeyEncode for crate::types::variant_runtime::ClassName {
+    fn encode(&self, out: &mut KeyOut<'_>) {
+        self.module_.encode(out);
+        self.path.encode(out);
     }
 }
 

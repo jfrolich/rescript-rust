@@ -42,17 +42,12 @@ wait_for_next_build() {
     "$completed_builds" 30
 }
 
+tracked_outputs_exist() {
+  [ -z "$(git ls-files --deleted -- '*.mjs')" ]
+}
+
 wait_for_tracked_outputs() {
-  local timeout
-  timeout=60
-  while [ "$timeout" -gt 0 ]; do
-    if [ -z "$(git ls-files --deleted -- '*.mjs')" ]; then
-      return 0
-    fi
-    sleep 1
-    timeout=$((timeout - 1))
-  done
-  return 1
+  poll 60 tracked_outputs_exist
 }
 
 # Change the suffix in rescript.json (same approach as suffix test)
@@ -118,14 +113,17 @@ else
 fi
 
 # The rebuild after the restore also removes the outputs with the new suffix.
-timeout=30
-while [ "$timeout" -gt 0 ] && [ -n "$(find . -name '*.res.mjs' -print -quit)" ]; do
-  sleep 1
-  timeout=$((timeout - 1))
-done
-if [ -n "$(find . -name '*.res.mjs' -print -quit)" ]; then
+# Installed packages are left out: one may use `.res.mjs` as its own suffix
+# (sury does) and keep its outputs whatever the root configuration says.
+suffixed_outputs() {
+  find . -name node_modules -prune -o -name '*.res.mjs' -print
+}
+suffixed_outputs_gone() {
+  [ -z "$(suffixed_outputs | head -n 1)" ]
+}
+if ! poll 30 suffixed_outputs_gone; then
   error "Outputs with the restored configuration's previous suffix were not removed"
-  find . -name '*.res.mjs'
+  suffixed_outputs
   git restore --worktree -- ./src/Test.res
   exit_watcher
   exit 1

@@ -1,0 +1,1 @@
+- An error about a type that would escape the scope of its equation names the existential type, as in `$b (defined as int)`, and not only the type it equals.

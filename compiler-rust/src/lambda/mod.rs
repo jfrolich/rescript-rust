@@ -22,6 +22,7 @@
 //! - [`lam_compile_context`] - Compilation context for Lambda to JS IR
 
 pub mod arena;
+mod asked_modules;
 pub mod js_exp_make;
 pub mod js_pass_external_shadow;
 pub mod js_pass_flatten_and_mark_dead;
@@ -61,6 +62,7 @@ pub mod lam_stats;
 pub mod lam_subst;
 pub mod lam_tag_info;
 pub mod lam_util;
+pub(crate) mod rec_groups;
 pub mod lambda_traverse;
 pub mod printlambda;
 pub mod sexp_lambda;
@@ -584,9 +586,9 @@ impl Lambda {
                     Lambda::Lconst(Constant::int(i.wrapping_neg()))
                 }
                 // lam.ml:487-488 — Pintoffloat (float as string -> int via parse).
-                (Primitive::Pintoffloat, Constant::Float(s)) => match s.parse::<f64>() {
-                    Ok(f) => Lambda::Lconst(Constant::int(f as i32)),
-                    Err(_) => default(primitive, args, loc),
+                (Primitive::Pintoffloat, Constant::Float(s)) => match crate::ocaml_float::float_of_string(s) {
+                    Some(f) => Lambda::Lconst(Constant::int(f as i32)),
+                    None => default(primitive, args, loc),
                 },
                 // lam.ml:491-492 — Pstringlength on bare string literal.
                 (Primitive::Pstringlength, Constant::String(s)) => Lambda::Lconst(Constant::int(
@@ -613,8 +615,8 @@ impl Lambda {
                 }),
                 // lam.ml:503-506 — Pfloatcomp (parsed from string).
                 (Primitive::Pfloatcomp(cmp), Constant::Float(af), Constant::Float(bf)) => {
-                    match (af.parse::<f64>(), bf.parse::<f64>()) {
-                        (Ok(av), Ok(bv)) => Lambda::Lconst(if cmp.cmp_float(av, bv) {
+                    match (crate::ocaml_float::float_of_string(af), crate::ocaml_float::float_of_string(bf)) {
+                        (Some(av), Some(bv)) => Lambda::Lconst(if cmp.cmp_float(av, bv) {
                             Constant::JsTrue
                         } else {
                             Constant::JsFalse
@@ -639,6 +641,15 @@ impl Lambda {
                     } else {
                         Constant::JsFalse
                     })
+                }
+                // compiler/ml/lambda.ml:1042-1053: by their runtime values.
+                (
+                    Primitive::Pintcomp(op @ (Comparison::Eq | Comparison::Neq)),
+                    Constant::Constructor(x),
+                    Constant::Constructor(y),
+                ) => {
+                    let same = crate::types::variant_runtime::same_literal_value(&x.literal, &y.literal);
+                    if same == (*op == Comparison::Eq) { Lambda::true_() } else { Lambda::false_() }
                 }
                 // lam.ml:514-532 — int arithmetic (skip Pdivint/Pmodint when bb=0).
                 (
@@ -936,13 +947,11 @@ impl Lambda {
     /// Create an if-then-else
     pub fn if_(cond: Lambda, then_: Lambda, else_: Lambda) -> Self {
         match cond {
-            Lambda::Lconst(constant) => {
-                if constant.eval_as_bool() {
-                    then_
-                } else {
-                    else_
-                }
-            }
+            Lambda::Lconst(constant) => match constant.eval_as_bool() {
+                Some(true) => then_,
+                Some(false) => else_,
+                None => make_if(Lambda::Lconst(constant), then_, else_),
+            },
             cond => {
                 if is_assertfalse(&else_) {
                     return Lambda::seq(cond, then_);

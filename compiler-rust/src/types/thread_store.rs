@@ -37,18 +37,60 @@ const STORE_TYPE_ID_BASE: i32 = 1 << 30;
 /// that store and starts empty, so no store outlives the build that published
 /// the signatures it holds and long-running processes do not accumulate every
 /// republished graph.
-static BUILD_GENERATION: AtomicU64 = AtomicU64::new(0);
+///
+/// A unit test's thread counts builds of its own, as it has a world of its own
+/// (`types/world.rs`): a build one test begins ends no other test's.
+#[cfg(not(test))]
+fn with_generation<T>(f: impl FnOnce(&AtomicU64) -> T) -> T {
+    static BUILD_GENERATION: AtomicU64 = AtomicU64::new(0);
+    f(&BUILD_GENERATION)
+}
+
+#[cfg(test)]
+fn with_generation<T>(f: impl FnOnce(&AtomicU64) -> T) -> T {
+    thread_local! {
+        static BUILD_GENERATION: AtomicU64 = const { AtomicU64::new(0) };
+    }
+    BUILD_GENERATION.with(f)
+}
 
 /// Start a new build: stores filled by earlier builds are discarded on their
 /// next lease.
 pub fn begin_build() {
-    BUILD_GENERATION.fetch_add(1, Ordering::SeqCst);
+    with_generation(|generation| generation.fetch_add(1, Ordering::SeqCst));
+}
+
+/// Drop what this thread keeps for later compilations: its type store, its
+/// view-build scratch context and predefined environment (which hold the
+/// shared world of the build that made them), its pooled arrays and tables,
+/// its cache of interned names, its load paths and genType's path and
+/// file-existence caches. The next compilation on the thread
+/// starts as on a fresh one. A long-running process (`rescript watch`) runs
+/// this on every worker once a build is done, so that idle workers do not
+/// keep what the last build made; it must not run during a compilation.
+pub fn release_worker_caches() {
+    drop(THREAD_TYPE_STORE.with(|slot| slot.borrow_mut().take()));
+    super::world::release_worker_state();
+    super::context::release_first_node_arrays();
+    super::type_expr::release_thread_pools();
+    super::ctype::release_thread_pools();
+    crate::name::release_thread_cache();
+    super::type_marks::release_thread_pools();
+    crate::gentype::main::release_thread_caches();
+    crate::driver::release_thread_caches();
+}
+
+/// Drop the shared type world of the last build (its frozen type pool and
+/// unit table) once no worker holds it (see [`release_worker_caches`]). The
+/// next build creates its own anyway.
+pub fn release_shared_world() {
+    super::world::release_current();
 }
 
 /// Number of builds started with `begin_build` in this process (0 when none
 /// has, e.g. a standalone `bsc` run).
 pub fn build_generation() -> u64 {
-    BUILD_GENERATION.load(Ordering::SeqCst)
+    with_generation(|generation| generation.load(Ordering::SeqCst))
 }
 
 /// First binder stamp handed out to identifiers created while building shared
@@ -109,7 +151,7 @@ impl ThreadTypeStore {
         type_lists: super::type_expr::TypePayloadPool,
         scratch: bool,
     ) -> Self {
-        let generation = BUILD_GENERATION.load(Ordering::SeqCst);
+        let generation = build_generation();
         ThreadTypeStore {
             scratch,
             types,
@@ -497,7 +539,7 @@ pub(crate) fn scratch() -> StoreLease {
 }
 
 pub(crate) fn current() -> StoreLease {
-    let generation = BUILD_GENERATION.load(Ordering::SeqCst);
+    let generation = build_generation();
     let fresh = fresh_store_per_compilation();
     StoreLease(Some(THREAD_TYPE_STORE.with(
         |slot| match slot.borrow_mut().take() {

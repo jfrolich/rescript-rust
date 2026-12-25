@@ -64,6 +64,10 @@ pub enum TypeError {
     /// Recursive type detected (occurs check failed).
     RecursiveType(TypeExprRef),
 
+    /// The expansion of an abbreviation came back to a type it had expanded:
+    /// the abbreviation is cyclic. OCaml expands it without end.
+    CyclicAbbreviation,
+
     /// Cannot expand a type abbreviation.
     CannotExpand,
 
@@ -354,6 +358,9 @@ pub struct UnifyState {
     /// entries point to (OCaml's `type_expr option ref`).
     univar_pairs: Vec<UnivarPairEntry>,
     univar_slots: Vec<Option<TypeExprRef>>,
+    /// OCaml's `univar_pairs` are the entries from this index on: see
+    /// [`forget_univar_pairs`].
+    univar_floor: usize,
 }
 
 /// Multiplicative hash for the packed type-pair keys of `UnifiedPairSet`.
@@ -390,6 +397,12 @@ const PAIR_POOL_MAX_CAPACITY: usize = 1 << 12;
 thread_local! {
     static PAIR_TABLE_POOL: std::cell::RefCell<Vec<PairTable>> =
         const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Drop this thread's pooled pair tables and occurrence marks.
+pub(crate) fn release_thread_pools() {
+    PAIR_TABLE_POOL.with(|pool| pool.borrow_mut().clear());
+    OCCUR_MARKS.with(|marks| *marks.borrow_mut() = OccurMarks::default());
 }
 
 /// The unified-pair set of a [`UnifyState`]. Most states live for one
@@ -471,6 +484,7 @@ impl UnifyState {
             newtype_level: None,
             univar_pairs: Vec::new(),
             univar_slots: Vec::new(),
+            univar_floor: 0,
         }
     }
 
@@ -486,6 +500,7 @@ impl UnifyState {
             newtype_level: None,
             univar_pairs: Vec::new(),
             univar_slots: Vec::new(),
+            univar_floor: 0,
         }
     }
 
@@ -629,7 +644,7 @@ fn unify_newtypes(
     }
     let expand_first = find_newtype_level(ctx, env, &p1) >= find_newtype_level(ctx, env, &p2);
     let expanded = if expand_first { t1 } else { t2 };
-    match try_expand_head_traced(ctx, env, expanded, ExpandHeadMode::Unify) {
+    match try_expand_head_traced(ctx, env, expanded, ExpandHeadMode::Unify, Clash::Keep) {
         Ok(Some(expansion)) => {
             let expansion = ctx.repr(expansion);
             Some(if expand_first {
@@ -639,7 +654,7 @@ fn unify_newtypes(
             })
         }
         Ok(None) => None,
-        Err(ambiguous) => Some(Err(ambiguous_instance(ctx, ambiguous))),
+        Err(clash) => Some(Err(clash.into_clash(ctx).into())),
     }
 }
 
@@ -664,24 +679,10 @@ pub(crate) fn lookup_type_decl_for_path<'a>(
         return Some(super::decl::TypeDeclarationRef::Borrowed(decl));
     }
 
-    // Try direct env lookup. For qualified paths, only accept exact
-    // identity matches (`Path.same`) to mirror OCaml's stamp-based lookup.
-    // Name-only equality can pick declarations from different scopes.
-    let exact_env_decl = match path.view() {
-        PathView::Pident(id) => env.find_type_by_ident(id),
-        _ => env.lookup_type(path),
-    };
-    if let Ok(decl) = exact_env_decl {
-        let exact_lookup = match path.view() {
-            PathView::Pident(_) => true,
-            _ => decl
-                .type_path
-                .as_ref()
-                .is_some_and(|decl_path| decl_path.same(path)),
-        };
-        if exact_lookup {
-            return Some(super::decl::TypeDeclarationRef::Borrowed(decl));
-        }
+    if let PathView::Pident(id) = path.view()
+        && let Ok(decl) = env.find_type_by_ident(id)
+    {
+        return Some(super::decl::TypeDeclarationRef::Borrowed(decl));
     }
 
     // OCaml compiler/ml/ctype.ml:759-762 asks `Env.find_type` for
@@ -1199,6 +1200,22 @@ fn push_univar_scope(
     saved
 }
 
+/// An inclusion check of two packages that compared a value, type or
+/// extension constructor pair ran `Ctype.moregeneral` or `Ctype.equal`, and
+/// the subtyping trial of two packages runs the public `Ctype.unify`; each
+/// sets OCaml's one global `univar_pairs` to `[]` (compiler/ml/ctype.ml:2770,
+/// 3089, 3358), and only the exit of the polymorphic body open there puts
+/// back the list it saved at its entry (ctype.ml:1675, 1678). The walk that
+/// asked forgets its pairs the same way: the entries below `floor` are not
+/// OCaml's list; a body entered later sees none of them and its exit
+/// restores the floor it saw at its entry. O(1).
+// Out of line: only packages of different module types reach it.
+#[cold]
+#[inline(never)]
+fn forget_univar_pairs(pairs: &[UnivarPairEntry], floor: &mut usize) {
+    *floor = pairs.len();
+}
+
 /// OCaml `univar_pairs` of one `moregen` or `eqtype` run, which both start
 /// from an empty list (compiler/ml/ctype.ml:3093, 3362), with the slots its
 /// entries share.
@@ -1206,12 +1223,15 @@ fn push_univar_scope(
 struct UnivarPairs {
     pairs: Vec<UnivarPairEntry>,
     slots: Vec<Option<TypeExprRef>>,
+    /// OCaml's list is `pairs[floor..]` (see [`forget_univar_pairs`]).
+    floor: usize,
 }
 
 /// What [`UnivarPairs::leave`] restores.
 struct UnivarScopeMark {
     pairs: usize,
     slots: usize,
+    floor: usize,
 }
 
 impl UnivarPairs {
@@ -1233,10 +1253,22 @@ impl UnivarPairs {
         body2: TypeExprRef,
         vars2: crate::types::type_expr::TypeSlice<'_>,
     ) -> Option<UnivarScopeMark> {
-        let (tl1, tl2) = enter_poly_univars(ctx, env, &self.pairs, body1, vars1, body2, vars2)?;
+        let (tl1, tl2) = enter_poly_univars(
+            ctx,
+            env,
+            &self.pairs[self.floor..],
+            body1,
+            vars1,
+            body2,
+            vars2,
+        )?;
         let slots = self.slots.len();
         let pairs = push_univar_scope(&mut self.pairs, &mut self.slots, &tl1, &tl2);
-        Some(UnivarScopeMark { pairs, slots })
+        Some(UnivarScopeMark {
+            pairs,
+            slots,
+            floor: self.floor,
+        })
     }
 
     /// Leaves the scope [`UnivarPairs::enter`] entered (OCaml restores
@@ -1244,6 +1276,12 @@ impl UnivarPairs {
     fn leave(&mut self, mark: UnivarScopeMark) {
         self.pairs.truncate(mark.pairs);
         self.slots.truncate(mark.slots);
+        self.floor = mark.floor;
+    }
+
+    /// [`forget_univar_pairs`] for this run. O(1).
+    fn forget(&mut self) {
+        forget_univar_pairs(&self.pairs, &mut self.floor);
     }
 
     /// OCaml `unify_univar t1 t2 !univar_pairs` (ctype.ml:1544-1559): whether
@@ -1254,7 +1292,13 @@ impl UnivarPairs {
     #[cold]
     #[inline(never)]
     fn unify(&mut self, ctx: &TypeContext, t1: TypeExprRef, t2: TypeExprRef) -> bool {
-        univars_unify(ctx, &self.pairs, &mut self.slots, t1, t2)
+        // A test counts the entries the scan may read: the ones above the
+        // floor.
+        #[cfg(test)]
+        for _ in &self.pairs[self.floor..] {
+            crate::tc::steps::tick();
+        }
+        univars_unify(ctx, &self.pairs[self.floor..], &mut self.slots, t1, t2)
     }
 }
 
@@ -1345,7 +1389,8 @@ fn unify_univar(
     t1: TypeExprRef,
     t2: TypeExprRef,
 ) -> TypeResult<()> {
-    if univars_unify(ctx, &state.univar_pairs, &mut state.univar_slots, t1, t2) {
+    let pairs = &state.univar_pairs[state.univar_floor..];
+    if univars_unify(ctx, pairs, &mut state.univar_slots, t1, t2) {
         Ok(())
     } else {
         Err(TypeError::Unify(Vec::new()))
@@ -1373,7 +1418,7 @@ fn unify_enter_poly(
         enter_poly_univars(
             ctx,
             env,
-            &state.univar_pairs,
+            &state.univar_pairs[state.univar_floor..],
             body1,
             vars1,
             body2,
@@ -1383,10 +1428,12 @@ fn unify_enter_poly(
         return Err(TypeError::Unify(Vec::new()));
     };
     let saved_slots = state.univar_slots.len();
+    let saved_floor = state.univar_floor;
     let saved = push_univar_scope(&mut state.univar_pairs, &mut state.univar_slots, &tl1, &tl2);
     let result = unify(ctx, state, body1, body2);
     state.univar_pairs.truncate(saved);
     state.univar_slots.truncate(saved_slots);
+    state.univar_floor = saved_floor;
     result
 }
 
@@ -2293,6 +2340,16 @@ thread_local! {
     static OCCUR_MARKS: std::cell::RefCell<OccurMarks> = std::cell::RefCell::new(OccurMarks::default());
 }
 
+/// Why the occurs check ends.
+enum OccurStop {
+    /// OCaml's `Occur`.
+    Occur,
+    /// `Unify` of an expansion: it leaves the check, because `occur_rec`
+    /// expands with `try_expand_once` and catches `Occur` only
+    /// (compiler/ml/ctype.ml:1397-1404).
+    Clash(HeadClash),
+}
+
 pub(crate) fn occur_check(
     ctx: &TypeContext,
     env: Option<&Env>,
@@ -2307,10 +2364,10 @@ pub(crate) fn occur_check(
         visited: &mut Vec<TypeExprRef>,
         ty0: TypeExprRef,
         ty: TypeExprRef,
-    ) -> Result<(), ()> {
+    ) -> Result<(), OccurStop> {
         let ty = ctx.repr(ty);
         if ty == ty0 {
-            return Err(());
+            return Err(OccurStop::Occur);
         }
         let desc = ctx.get_desc(ty);
         match &*desc {
@@ -2320,7 +2377,7 @@ pub(crate) fn occur_check(
                     return Ok(());
                 }
                 let direct = if visited.contains(&ty) {
-                    Err(())
+                    Err(OccurStop::Occur)
                 } else {
                     visited.push(ty);
                     let mut children = Vec::new();
@@ -2331,18 +2388,19 @@ pub(crate) fn occur_check(
                     visited.pop();
                     result
                 };
-                match direct {
-                    Ok(()) => Ok(()),
-                    Err(()) => {
-                        // `try_expand_head try_expand_once env ty`, then retry.
-                        let expanded = env.and_then(|env| try_expand_head(ctx, env, ty));
-                        match expanded {
-                            Some(expanded) => {
-                                occur_rec(ctx, env, allow_recursive, visited, ty0, expanded)
-                            }
-                            None => Err(()),
-                        }
+                let Err(OccurStop::Occur) = direct else {
+                    return direct;
+                };
+                // `try_expand_head try_expand_once env ty`, then retry.
+                let expanded = match env {
+                    Some(env) => {
+                        try_expand_once(ctx, env, ty, Clash::Keep).map_err(OccurStop::Clash)?
                     }
+                    None => None,
+                };
+                match expanded {
+                    Some(expanded) => occur_rec(ctx, env, allow_recursive, visited, ty0, expanded),
+                    None => Err(OccurStop::Occur),
                 }
             }
             TypeDesc::Tobject { .. } | TypeDesc::Tvariant(_) => Ok(()),
@@ -2439,8 +2497,10 @@ pub(crate) fn occur_check(
         return Ok(());
     }
     let mut visited = Vec::new();
-    occur_rec(ctx, env, allow_recursive, &mut visited, ty0, ty)
-        .map_err(|()| TypeError::Unify(vec![]))
+    occur_rec(ctx, env, allow_recursive, &mut visited, ty0, ty).map_err(|stop| match stop {
+        OccurStop::Occur => TypeError::Unify(vec![]),
+        OccurStop::Clash(clash) => clash.into(),
+    })
 }
 
 /// Match OCaml's `occur_univar` pass before linking a type variable.
@@ -2727,26 +2787,27 @@ fn unify1_var_link(
     Ok(())
 }
 
-/// OCaml `update_level !env` at a level update of a row that Rust makes
-/// with the plain [`update_level`]: once a type has joined an instance set
-/// in this unit and `env` has an instance scope, [`update_level_checked`],
-/// which refuses to lower a member below the level of its set
-/// (compiler/ml/ctype.ml:587-589); otherwise the plain update, as before.
-/// A unit where no type has joined a set pays one load and one branch on
-/// top of the plain update.
+/// OCaml `update_level !env` where Rust makes the plain [`update_level`]:
+/// once a type has joined an instance set in this unit and `env` has an
+/// instance scope, [`update_level_checked`], which refuses to lower a member
+/// below the level of its set (compiler/ml/ctype.ml:587-589). Inline: a unit
+/// where no type has joined a set pays one load and one branch, and the plain
+/// update as before.
+#[inline(always)]
 fn update_level_with_gadt_instances(
     ctx: &TypeContext,
     env: Option<&Env>,
     level: i32,
     ty: TypeExprRef,
 ) -> Result<(), TypeError> {
-    match env {
-        Some(env) if has_gadt_instance_scope(ctx, env) => update_level_checked(ctx, env, level, ty),
-        _ => {
-            update_level(ctx, level, ty);
-            Ok(())
-        }
+    if ctx.has_gadt_instances()
+        && let Some(env) = env
+        && !env.gadt_instance_scope().is_none()
+    {
+        return update_level_checked(ctx, env, level, ty);
     }
+    update_level(ctx, level, ty);
+    Ok(())
 }
 
 /// OCaml `update_level` (ctype.ml:615-622): first lower levels without
@@ -3217,18 +3278,8 @@ pub(crate) fn resolve_module_signature_through_cmi_shared(
             let cmi = cmi_format::read_cmi(&full_path).ok()?;
             let mut sig_ctx = SigReadContext::new(ctx);
             let mut sig = sig_ctx.read_signature(&cmi.cmi_sign);
-            // Apply path substitution to qualify internal types with the
-            // module path, matching persistent_env::load_module behavior.
-            // Without this, types have bare Pident paths that cause
-            // incorrect path qualification through resolve_module_lid_impl.
-            crate::cmi::persistent_env::substitute_type_paths_in_sig(&sig, module_path, ctx);
-            crate::cmi::persistent_env::qualify_unit_sig_decl_paths_in_place(
-                &mut sig,
-                module_path,
-                ctx,
-            );
-            // Also recursively substitute submodule paths.
-            crate::cmi::persistent_env::substitute_submodule_paths(&sig, module_path, ctx);
+            // As `PersistentEnv::load_module` does.
+            crate::cmi::persistent_env::qualify_loaded_signature(&mut sig, module_path, ctx);
             Some(Arc::new(sig))
         }
         PathView::Pdot(parent, module_name, _) => {
@@ -3250,8 +3301,7 @@ pub(crate) fn resolve_module_signature_through_cmi_shared(
                                 );
                                 Some(sig.clone())
                             }
-                            ModuleType::MtyAlias(..) | ModuleType::MtyIdent(_) => {
-                                let alias_path = md.md_type.ident_or_alias_path().unwrap();
+                            ModuleType::MtyAlias(_, alias_path) => {
                                 resolve_module_signature_through_cmi_shared(
                                     ctx, load_paths, alias_path, visiting,
                                 )
@@ -3317,8 +3367,7 @@ fn resolve_module_signature_through_persistent_env_shared(
                     if id.name() == module_name {
                         resolved = match &md.md_type {
                             ModuleType::MtySignature(sig) => Some(sig.clone()),
-                            ModuleType::MtyAlias(..) | ModuleType::MtyIdent(_) => {
-                                let alias_path = md.md_type.ident_or_alias_path().unwrap();
+                            ModuleType::MtyAlias(_, alias_path) => {
                                 resolve_module_signature_through_persistent_env_shared(
                                     ctx, alias_path, visiting,
                                 )
@@ -4026,9 +4075,7 @@ fn lookup_component_module_sig_type(
             let module_decl = if id.is_persistent() {
                 env.lookup_module_ident_exact(id).ok()
             } else {
-                env.lookup_module(module_path)
-                    .or_else(|_| env.find_module(id.name_atom()))
-                    .ok()
+                env.find_module_same(id).ok()
             };
             module_decl.and_then(|md| match &md.md_type {
                 super::decl::ModuleType::MtySignature(sig) => Some(sig.clone()),
@@ -4094,6 +4141,42 @@ fn lookup_raw_module_sig_type(
         SignatureItem::SigType(id, decl, _) if id.name() == type_name => Some((*id, decl.clone())),
         _ => None,
     })
+}
+
+/// `prefixed`, a component's declaration whose manifest names the component
+/// itself, with the manifest of `raw`, the same declaration in the signature
+/// of its module.
+///
+/// `module N = F(Arg)` declares `c<'a> = F(Arg).c<'a>` (compiler/ml/mtype.ml:54-71),
+/// and placing the items of `N` at their paths turns that manifest into
+/// `N.c<'a>`. OCaml prefixes the names the signature binds in the whole
+/// declaration with one substitution and leaves the path `F(Arg).c` alone
+/// (compiler/ml/env.ml:1530-1552). So only the constructor of the manifest
+/// comes from `raw`: the names in the rest of `raw` are those its signature
+/// binds, which mean nothing outside it.
+///
+/// Cost: one copy of the declaration and one type node, for each path once per
+/// module scope (`resolve_type_item_through_env`).
+fn with_source_manifest(
+    ctx: &TypeContext,
+    prefixed: &super::decl::TypeDeclaration,
+    raw: &super::decl::TypeDeclaration,
+) -> super::decl::TypeDeclaration {
+    let mut decl = prefixed.clone();
+    decl.type_private = raw.type_private;
+    decl.type_manifest = raw.type_manifest.map(|source| {
+        let source = ctx.get_desc(ctx.repr(source));
+        let own = prefixed
+            .type_manifest
+            .map(|own| ctx.get_desc(ctx.repr(own)));
+        match (&*source, own.as_deref()) {
+            (TypeDesc::Tconstr { path, .. }, Some(TypeDesc::Tconstr { args, .. })) => {
+                ctx.new_generic_constr(*path, ctx.type_list(args).to_vec())
+            }
+            _ => unreachable!("placing a declaration keeps the shape of its manifest"),
+        }
+    });
+    decl
 }
 
 /// Resolve a dotted type path to its declaration, memoized per module scope.
@@ -4209,7 +4292,14 @@ fn resolve_type_item_through_env_uncached<'a>(
             if let Some((raw_id, raw_decl)) =
                 lookup_raw_module_sig_type(ctx, env, raw_module_path, type_name)
             {
-                return Some((raw_id, super::decl::TypeDeclarationRef::Shared(raw_decl)));
+                return Some((
+                    raw_id,
+                    super::decl::TypeDeclarationRef::owned(with_source_manifest(
+                        ctx,
+                        &resolved_decl,
+                        &raw_decl,
+                    )),
+                ));
             }
         }
         if let Some(target_path) = alias_target_for_strengthening.as_ref() {
@@ -4423,7 +4513,8 @@ fn normalize_path_full_inner(
             env.path_starts_with_implicit_opened_component(path);
         if !force_module_lookup_side_effects
             && !path_starts_with_implicit_opened_component
-            && let Some(alias_path) = ctx.find_module_alias_in_components(parent, module_name)
+            && let Some(key) = crate::types::typecore::module_components_cache_key(parent, env)
+            && let Some(alias_path) = ctx.find_module_alias_in_components(&key, module_name)
             && !alias_path.same(path)
         {
             // OCaml compiler/ml/env.ml:781-793 lets `find_module_descr`
@@ -4512,7 +4603,8 @@ fn normalize_path_full_inner(
 
     if !force_module_lookup_side_effects
         && let PathView::Pdot(parent, module_name, _) = path.view()
-        && let Some(alias_path) = ctx.find_module_alias_in_components(parent, module_name)
+        && let Some(key) = crate::types::typecore::module_components_cache_key(parent, env)
+        && let Some(alias_path) = ctx.find_module_alias_in_components(&key, module_name)
         && !alias_path.same(&path)
     {
         // OCaml compiler/ml/ctype.ml:1367-1372 falls back to
@@ -4556,7 +4648,7 @@ fn normalize_path_full_inner(
         }
     } else {
         let md = match path.view() {
-            PathView::Pident(id) => env.find_module_same(id),
+            PathView::Pident(id) => env.find_module_same(id).map(std::borrow::Cow::Borrowed),
             _ => env.lookup_module(&path),
         };
         if let Ok(md) = md
@@ -4761,12 +4853,87 @@ enum ExpandHeadMode {
     Optimize,
 }
 
+impl ExpandHeadMode {
+    /// What a clash leaves in the loops that expand a head all the way:
+    /// `expand_head_unif` uses `try_expand_once`, `expand_head` and
+    /// `expand_head_opt` undo it (compiler/ml/ctype.ml:1254-1330).
+    fn head_clash(self) -> Clash {
+        match self {
+            Self::Unify => Clash::Keep,
+            Self::General | Self::Optimize => Clash::Undo,
+        }
+    }
+}
+
+/// The expansion of a head: `Ok(None)` is OCaml's `Cannot_expand`, `Err` its
+/// `Unify`, an argument that is no instance of the declaration's parameter.
+pub(crate) type Expansion = Result<Option<TypeExprRef>, HeadClash>;
+
+/// A clash in an expansion, with the head it was met at. One box, so that an
+/// expansion that meets none is returned in registers.
+pub(crate) struct HeadClash(Box<(TypeExprRef, TypeError)>);
+
+impl HeadClash {
+    /// The expansion of `head` is one its chain has met.
+    #[cold]
+    #[inline(never)]
+    fn cycle_at(head: TypeExprRef) -> Self {
+        Self(Box::new((head, TypeError::CyclicAbbreviation)))
+    }
+
+    /// Whether the expansion ended in a cycle, not in a clash.
+    pub(crate) fn is_cycle(&self) -> bool {
+        matches!(self.0.1, TypeError::CyclicAbbreviation)
+    }
+
+    /// `try_expand_safe` (compiler/ml/ctype.ml:1254-1260): `Cannot_expand`.
+    #[cold]
+    #[inline(never)]
+    fn cannot_expand(self) -> Option<TypeExprRef> {
+        None
+    }
+
+    /// `expand_head`: the expansion ends at the head that clashed.
+    #[cold]
+    #[inline(never)]
+    fn last_head(self) -> TypeExprRef {
+        self.0.0
+    }
+
+    /// `expand_head_opt`: the type itself, `ty`, as the clash left it.
+    #[cold]
+    #[inline(never)]
+    fn unexpanded(self, ctx: &TypeContext, ty: TypeExprRef) -> TypeExprRef {
+        ctx.repr(ty)
+    }
+}
+
+/// OCaml's `Unify`, for a unification that fails with it.
+impl From<HeadClash> for TypeError {
+    #[cold]
+    #[inline(never)]
+    fn from(clash: HeadClash) -> Self {
+        clash.0.1
+    }
+}
+
+/// Whether the representative `ty` is a type constructor: no other head has
+/// an expansion. One load and one test, inlined so that a type of another
+/// form costs no call.
+#[inline(always)]
+fn has_constructor_head(ctx: &TypeContext, ty: TypeExprRef) -> bool {
+    matches!(*ctx.borrow_desc(ty), TypeDesc::Tconstr { .. })
+}
+
+/// OCaml `expand_abbrev_gen` (compiler/ml/ctype.ml:1187-1229) without its
+/// instance test. `clash` says what an `Err` leaves ([`subst_with_memo`]).
 fn try_expand_head_with_mode(
     ctx: &TypeContext,
     env: &Env,
     ty: TypeExprRef,
     mode: ExpandHeadMode,
-) -> Option<TypeExprRef> {
+    clash: Clash,
+) -> Expansion {
     let ty = ctx.repr(ty);
     let desc = ctx.borrow_desc(ty);
     match &*desc {
@@ -4783,7 +4950,6 @@ fn try_expand_head_with_mode(
             let path = *path;
             let orig_abbrev = *abbrev;
             let lookup_abbrev = proper_abbrevs(ctx, &path, ctx.type_list(args), *abbrev);
-
 
             let private_flag = match mode {
                 ExpandHeadMode::Optimize => PrivateFlag::Private,
@@ -4805,24 +4971,25 @@ fn try_expand_head_with_mode(
                 }
                 // The cached expansion is returned even when it is `ty`
                 // itself (ctype.ml:1360-1362, PR#7324).
-                return Some(ctx.repr(cached));
+                return Ok(Some(ctx.repr(cached)));
             }
 
-            let expand_with_subst =
-                |params: &[TypeExprRef], manifest: TypeExprRef| -> TypeExprRef {
-                    subst_with_memo(
-                        ctx,
-                        env,
-                        ty,
-                        lookup_abbrev,
-                        private_flag,
-                        AbbrevDefinition {
-                            params: params.into(),
-                            body: manifest,
-                        },
-                        ctx.type_list(args),
-                    )
-                };
+            let expand_with_subst = |params: &[TypeExprRef], manifest: TypeExprRef| -> Expansion {
+                subst_with_memo(
+                    ctx,
+                    env,
+                    ty,
+                    lookup_abbrev,
+                    private_flag,
+                    AbbrevApplication {
+                        params: params.into(),
+                        body: manifest,
+                        args: ctx.type_list(args),
+                    },
+                    clash,
+                )
+                .map(Some)
+            };
 
             let can_expand_decl_manifest =
                 |decl: &super::decl::TypeDeclaration, manifest: TypeExprRef| {
@@ -4842,8 +5009,7 @@ fn try_expand_head_with_mode(
                 if let Some(manifest) = constraint_decl.type_manifest {
                     let params = &constraint_decl.type_params;
                     if params.len() == args.len() {
-                        let expanded = expand_with_subst(params, manifest);
-                        return Some(expanded);
+                        return expand_with_subst(params, manifest);
                     }
                 }
             }
@@ -4857,7 +5023,7 @@ fn try_expand_head_with_mode(
                     .find_type_by_ident(id)
                     .is_ok_and(|decl| decl.type_manifest.is_none())
             {
-                return None;
+                return Ok(None);
             }
 
             // Qualified heads: the outcome depends only on the module scope,
@@ -4890,7 +5056,7 @@ fn try_expand_head_with_mode(
                 };
                 return match expansion {
                     PdotExpansion::Expand { params, manifest } => {
-                        Some(expand_with_subst(&params, manifest))
+                        expand_with_subst(&params, manifest)
                     }
                     PdotExpansion::Rewrite(target) => {
                         let level = ctx.get_level(ty);
@@ -4900,9 +5066,9 @@ fn try_expand_head_with_mode(
                             abbrev: orig_abbrev,
                         });
                         ctx.set_level(rewritten, level);
-                        Some(rewritten)
+                        Ok(Some(rewritten))
                     }
-                    PdotExpansion::None => None,
+                    PdotExpansion::None => Ok(None),
                 };
             }
 
@@ -4911,90 +5077,24 @@ fn try_expand_head_with_mode(
             // hits to unrelated declarations.
             let mut forbid_fallback_manifest_expansion = false;
             let mut local_env_type_is_authoritative = false;
-            let exact_env_decl = match path.view() {
-                PathView::Pident(id) => {
-                    // OCaml compiler/ml/env.ml:800-813 uses
-                    // `IdTbl.find_same` for Pident paths, and ctype.ml:1367-1372
-                    // falls through to normalization only after that exact
-                    // expansion lookup fails. Do not let a same-name local type
-                    // suppress stamp-based expansion for imported aliases.
-                    env.find_type_by_ident(id)
-                }
-                _ => env.lookup_type(&path),
-            };
-            if let Ok(env_decl) = exact_env_decl {
-                let exact_lookup = match path.view() {
-                    PathView::Pident(_) => {
-                        // OCaml abbreviation expansion calls `Env.find_type`,
-                        // whose `Pident` case is exact `IdTbl.find_same`;
-                        // do not use Rust's broader recovery fallback here
-                        // (compiler/ml/env.ml:800-813,862,
-                        // compiler/ml/ctype.ml:1395-1439).
-                        true
-                    }
-                    PathView::Pdot(_, _, _) => {
-                        // OCaml `Env.find_type` resolves every qualified path
-                        // through `find_module_descr` and the parent component
-                        // table (compiler/ml/env.ml:781-813). Even an exact
-                        // declaration cached in Rust's flat Env must take that
-                        // route: a `Papply` parent forces the functor component
-                        // and result substitutions in env.ml:1595-1602 and
-                        // env.ml:1699-1710 before exposing the type.
-                        false
-                    }
-                    PathView::Papply(_, _) => false,
-                };
-                local_env_type_is_authoritative = matches!(path.view(), crate::types::path::PathView::Pident(id) if !id.is_persistent() && id.stamp() != 0)
-                    && exact_lookup;
-                if exact_lookup {
-                    let self_manifest = env_decl.type_manifest.is_some_and(|manifest| {
-                        let manifest = ctx.repr(manifest);
-                        let manifest_desc = ctx.borrow_desc(manifest);
-                        matches!(
-                            &*manifest_desc,
-                            TypeDesc::Tconstr {
-                                path: manifest_path, ..
-                            } if manifest_path.same(&path)
-                        )
-                    });
-                    let alias_backed_parent = match path.view() {
-                        PathView::Pdot(parent, _, _) => {
-                            let mut persistent_env = in_process_module_resolution_env(ctx);
-                            // OCaml compiler/ml/env.ml:800-813 resolves type
-                            // expansions through `find_type_full`, whose
-                            // dotted case descends via env.ml:781-793
-                            // `find_module_descr` and `comp_components`.
-                            // Probe the alias from that component table instead
-                            // of forcing env.ml:865-882 `find_module`.
-                            crate::types::typecore::module_alias_target_for_path(
-                                parent,
-                                env,
-                                &mut persistent_env,
-                                ctx,
-                            )
-                            .is_some()
-                        }
-                        _ => false,
-                    };
-                    if self_manifest && alias_backed_parent {
-                    } else if let Some(manifest) = env_decl.type_manifest {
-                        if can_expand_decl_manifest(env_decl, manifest) {
-                            let params = &env_decl.type_params;
-                            if params.len() == args.len() {
-                                let expanded = expand_with_subst(params, manifest);
-                                return Some(expanded);
-                            } else {
-                                forbid_fallback_manifest_expansion = true;
-                            }
-                        } else {
-                            forbid_fallback_manifest_expansion = true;
-                        }
-                    } else {
-                        // Abstract type with no manifest found in env.
-                        // Don't fall through to stamp-based lookup — the env is
-                        // authoritative and this type should NOT be expanded.
-                        forbid_fallback_manifest_expansion = true;
-                    }
+            // OCaml compiler/ml/env.ml:800-813 uses `IdTbl.find_same` for
+            // Pident paths, and ctype.ml:1367-1372 falls through to
+            // normalization only after that exact expansion lookup fails. Do
+            // not let a same-name local type suppress stamp-based expansion
+            // for imported aliases. A qualified path goes through the
+            // components of its module (1b).
+            if let PathView::Pident(id) = path.view()
+                && let Ok(env_decl) = env.find_type_by_ident(id)
+            {
+                local_env_type_is_authoritative = !id.is_persistent() && id.stamp() != 0;
+                // An abstract type without a manifest is not expanded: the
+                // environment is authoritative.
+                forbid_fallback_manifest_expansion = true;
+                if let Some(manifest) = env_decl.type_manifest
+                    && can_expand_decl_manifest(env_decl, manifest)
+                    && env_decl.type_params.len() == args.len()
+                {
+                    return expand_with_subst(&env_decl.type_params, manifest);
                 }
             }
 
@@ -5068,14 +5168,13 @@ fn try_expand_head_with_mode(
                                 abbrev: orig_abbrev,
                             });
                             ctx.set_level(rewritten, level);
-                            return Some(rewritten);
+                            return Ok(Some(rewritten));
                         }
                     }
                     if can_expand_decl_manifest(&decl, manifest) {
                         let params = &decl.type_params;
                         if params.len() == args.len() {
-                            let expanded = expand_with_subst(params, manifest);
-                            return Some(expanded);
+                            return expand_with_subst(params, manifest);
                         } else {
                             forbid_fallback_manifest_expansion = true;
                         }
@@ -5090,7 +5189,7 @@ fn try_expand_head_with_mode(
             // `expand_head_unif`, so keep unification on the same path instead
             // of recovering later with Rust-only alias fallback work.
             if local_env_type_is_authoritative && forbid_fallback_manifest_expansion {
-                return None;
+                return Ok(None);
             }
             {
                 let path_norm = match mode {
@@ -5107,13 +5206,13 @@ fn try_expand_head_with_mode(
                         abbrev: orig_abbrev,
                     });
                     ctx.set_level(normalized, level);
-                    Some(normalized)
+                    Ok(Some(normalized))
                 } else {
-                    None
+                    Ok(None)
                 }
             }
         }
-        _ => None,
+        _ => Ok(None),
     }
 }
 
@@ -5136,14 +5235,15 @@ fn try_expand_head_traced(
     env: &Env,
     ty: TypeExprRef,
     mode: ExpandHeadMode,
-) -> Result<Option<TypeExprRef>, TypeExprRef> {
+    clash: Clash,
+) -> Result<Option<TypeExprRef>, NoExpansion> {
     if !ctx.trace_gadt_instances() {
-        return Ok(try_expand_head_with_mode(ctx, env, ty, mode));
+        return Ok(try_expand_head_with_mode(ctx, env, ty, mode, clash)?);
     }
     let ty = ctx.repr(ty);
     let (path, arity, abbrev) = match &*ctx.borrow_desc(ty) {
         TypeDesc::Tconstr { path, args, abbrev } => (*path, args.len(), *abbrev),
-        _ => return Ok(try_expand_head_with_mode(ctx, env, ty, mode)),
+        _ => return Ok(try_expand_head_with_mode(ctx, env, ty, mode, clash)?),
     };
     // While tracing, `proper_abbrevs` gives the constructor's own memo.
     let private_flag = match mode {
@@ -5151,7 +5251,7 @@ fn try_expand_head_traced(
         ExpandHeadMode::General | ExpandHeadMode::Unify => PrivateFlag::Public,
     };
     if ctx.has_memorized_expansion(abbrev, private_flag, &path) {
-        return Ok(try_expand_head_with_mode(ctx, env, ty, mode));
+        return Ok(try_expand_head_with_mode(ctx, env, ty, mode, clash)?);
     }
     let level = ctx.get_level(ty);
     let set_level = gadt_instance_level(ctx, env, ty);
@@ -5165,30 +5265,72 @@ fn try_expand_head_traced(
         Some(expansion_level) => {
             let instance_level = expansion_level.max(set_level);
             if instance_level.is_some_and(|instance_level| level < instance_level) {
-                return Err(ty);
+                return Err(NoExpansion::Ambiguous(ty));
             }
             instance_level
         }
         None => set_level,
     };
-    let expanded = try_expand_head_with_mode(ctx, env, ty, mode);
+    let expanded = try_expand_head_with_mode(ctx, env, ty, mode, clash)?;
     if let (Some(instance_level), Some(expanded)) = (instance_level, expanded) {
         if equation.is_none() && level < instance_level {
             if abbrev != AbbrevMemoRef::nil() {
                 ctx.forget_abbrev(abbrev, &path);
             }
-            return Err(ty);
+            return Err(NoExpansion::Ambiguous(ty));
         }
         ctx.add_gadt_instances(env.gadt_instance_scope(), instance_level, &[ty, expanded]);
     }
     Ok(expanded)
 }
 
-fn try_expand_head(ctx: &TypeContext, env: &Env, ty: TypeExprRef) -> Option<TypeExprRef> {
+/// Why a head has no expansion where OCaml raises `Unify`.
+enum NoExpansion {
+    /// A type that is an instance of a local equation, above its level.
+    Ambiguous(TypeExprRef),
+    /// An argument that is no instance of its parameter.
+    Clash(HeadClash),
+}
+
+impl From<HeadClash> for NoExpansion {
+    fn from(clash: HeadClash) -> Self {
+        Self::Clash(clash)
+    }
+}
+
+impl NoExpansion {
+    /// OCaml's exception, for an expansion that passes it on.
+    #[cold]
+    #[inline(never)]
+    fn into_clash(self, ctx: &TypeContext) -> HeadClash {
+        match self {
+            Self::Ambiguous(at) => HeadClash(Box::new((at, ambiguous_instance(ctx, at)))),
+            Self::Clash(clash) => clash,
+        }
+    }
+}
+
+/// OCaml `try_expand_once` (compiler/ml/ctype.ml:1246-1250): `Ok(None)` for
+/// `Cannot_expand`, `Err` for a clash, which leaves what `clash` says. An
+/// ambiguous GADT instance has no expansion here.
+fn try_expand_once(ctx: &TypeContext, env: &Env, ty: TypeExprRef, clash: Clash) -> Expansion {
     if expands_gadt_instances(ctx, env) {
-        try_expand_head_traced(ctx, env, ty, ExpandHeadMode::General).unwrap_or(None)
+        match try_expand_head_traced(ctx, env, ty, ExpandHeadMode::General, clash) {
+            Err(NoExpansion::Ambiguous(_)) => Ok(None),
+            Err(NoExpansion::Clash(clash)) => Err(clash),
+            Ok(expanded) => Ok(expanded),
+        }
     } else {
-        try_expand_head_with_mode(ctx, env, ty, ExpandHeadMode::General)
+        try_expand_head_with_mode(ctx, env, ty, ExpandHeadMode::General, clash)
+    }
+}
+
+/// OCaml `try_expand_safe` (compiler/ml/ctype.ml:1254-1260): `None` for a
+/// clash too, which leaves nothing.
+fn try_expand_head(ctx: &TypeContext, env: &Env, ty: TypeExprRef) -> Option<TypeExprRef> {
+    match try_expand_once(ctx, env, ty, Clash::Undo) {
+        Ok(expanded) => expanded,
+        Err(clash) => clash.cannot_expand(),
     }
 }
 
@@ -5199,17 +5341,22 @@ pub fn expand_head_once(ctx: &TypeContext, env: &Env, ty: TypeExprRef) -> Option
     try_expand_head(ctx, env, ty).map(|expanded| ctx.repr(expanded))
 }
 
+/// OCaml `try_expand_once_opt` (compiler/ml/ctype.ml:1318-1322): `Ok(None)`
+/// for `Cannot_expand`, `Err` for `Unify`. OCaml's is [`Clash::Keep`]; a
+/// caller that goes on after a clash, and has no snapshot of its own, passes
+/// [`Clash::Undo`].
 pub(crate) fn expand_abbrev_opt_once(
     ctx: &TypeContext,
     env: &Env,
     ty: TypeExprRef,
-) -> Option<TypeExprRef> {
+    clash: Clash,
+) -> Expansion {
     let ty = ctx.repr(ty);
     // OCaml compiler/ml/ctype.ml:4165 calls `expand_abbrev_opt` from
     // `cyclic_abbrev`; ctype.ml:1464-1478 defines that as the Private
     // expansion path through `Env.find_type_expansion_opt`.
-    try_expand_head_with_mode(ctx, env, ty, ExpandHeadMode::Optimize)
-        .map(|expanded| ctx.repr(expanded))
+    try_expand_head_with_mode(ctx, env, ty, ExpandHeadMode::Optimize, clash)
+        .map(|expanded| expanded.map(|expanded| ctx.repr(expanded)))
 }
 
 /// Ctype.instance_declaration (compiler/ml/ctype.ml:962-972): copy the
@@ -5302,12 +5449,14 @@ pub(crate) fn cyclic_abbrev(ctx: &TypeContext, env: &Env, id: &Ident, ty: TypeEx
         {
             return true;
         }
-        match expand_abbrev_opt_once(ctx, env, ty) {
-            Some(expanded) => {
+        match expand_abbrev_opt_once(ctx, env, ty, Clash::Keep) {
+            // `Unify _ -> true` (ctype.ml:4271).
+            Err(_) => return true,
+            Ok(Some(expanded)) => {
                 seen.push(ty);
                 current = expanded;
             }
-            None => {
+            Ok(None) => {
                 // `expand_abbrev_opt` still normalizes the path when
                 // `Env.find_type_expansion` fails (ctype.ml:1367-1372).
                 force_normalize_path_full_side_effects(ctx, env, &path);
@@ -5330,16 +5479,71 @@ pub fn same_constr(ctx: &TypeContext, env: &Env, t1: TypeExprRef, t2: TypeExprRe
 
 /// Fully expand a type through all aliases until it can't be expanded further.
 /// Like OCaml's expand_head_opt: repeatedly calls try_expand_head until stable.
+#[inline]
 pub fn expand_head(ctx: &TypeContext, env: &Env, ty: TypeExprRef) -> TypeExprRef {
-    expand_head_with_mode(ctx, env, ty, ExpandHeadMode::General)
+    let ty = ctx.repr(ty);
+    if !has_constructor_head(ctx, ty) {
+        return ty;
+    }
+    if expands_gadt_instances(ctx, env) {
+        return expand_head_safe_traced(ctx, env, ty);
+    }
+    match expand_head_plain(ctx, env, ty, ExpandHeadMode::General) {
+        Ok(expanded) => expanded,
+        Err(clash) => clash.last_head(),
+    }
 }
 
-pub(crate) fn expand_head_unif(ctx: &TypeContext, env: &Env, ty: TypeExprRef) -> TypeExprRef {
-    expand_head_with_mode(ctx, env, ty, ExpandHeadMode::Unify)
+/// [`expand_head`] where instances are traced. Out of line: few units have a
+/// GADT, and `expand_head` is inlined into all its callers.
+#[cold]
+#[inline(never)]
+fn expand_head_safe_traced(ctx: &TypeContext, env: &Env, ty: TypeExprRef) -> TypeExprRef {
+    match expand_head_traced::<false>(ctx, env, ty, ExpandHeadMode::General) {
+        Ok(expanded) => expanded,
+        Err(_) => unreachable!("a safe expansion raises nothing"),
+    }
 }
 
+/// OCaml `expand_head_unif` (compiler/ml/ctype.ml:1279-1280): `Err` for a
+/// clash. Cost: one test for a type that is no constructor, else its
+/// expansions.
+#[inline]
+pub(crate) fn expand_head_unif(
+    ctx: &TypeContext,
+    env: &Env,
+    ty: TypeExprRef,
+) -> Result<TypeExprRef, HeadClash> {
+    let ty = ctx.repr(ty);
+    if !has_constructor_head(ctx, ty) {
+        return Ok(ty);
+    }
+    if expands_gadt_instances(ctx, env) {
+        expand_head_traced::<true>(ctx, env, ty, ExpandHeadMode::Unify)
+            .map_err(|clash| clash.into_clash(ctx))
+    } else {
+        expand_head_plain(ctx, env, ty, ExpandHeadMode::Unify)
+    }
+}
+
+/// OCaml `expand_head_opt` (compiler/ml/ctype.ml:1328-1335): the type itself
+/// when an expansion on the way clashes. Cost: that of [`expand_head_unif`].
+#[inline]
 pub(crate) fn expand_head_opt(ctx: &TypeContext, env: &Env, ty: TypeExprRef) -> TypeExprRef {
-    expand_head_with_mode(ctx, env, ty, ExpandHeadMode::Optimize)
+    let ty = ctx.repr(ty);
+    if !has_constructor_head(ctx, ty) {
+        return ty;
+    }
+    let expanded = if expands_gadt_instances(ctx, env) {
+        expand_head_traced::<true>(ctx, env, ty, ExpandHeadMode::Optimize)
+            .map_err(|clash| clash.into_clash(ctx))
+    } else {
+        expand_head_plain(ctx, env, ty, ExpandHeadMode::Optimize)
+    };
+    match expanded {
+        Ok(expanded) => expanded,
+        Err(clash) => clash.unexpanded(ctx, ty),
+    }
 }
 
 // ============================================================================
@@ -5484,12 +5688,15 @@ fn variant_constructor_matches_polyvariant_label(
     if tag.is_some() {
         return false;
     }
+    // variant_coercion.ml:266-268: in an unboxed variant, a constructor whose
+    // one payload is a type constructor matches every value when that is
+    // `string` and none otherwise; its name is not compared.
     if unboxed
         && let crate::types::decl::ConstructorArguments::CstrTuple(args) = &constructor.cd_args
-        && args.len() == 1
-        && type_expr_path_same(ctx, args[0], &crate::types::predef::path_string())
+        && let [arg] = args.as_slice()
+        && let TypeDesc::Tconstr { path, .. } = &*ctx.get_desc(ctx.repr(*arg))
     {
-        return true;
+        return path.same(&crate::types::predef::path_string());
     }
     constructor.cd_id.name() == label
 }
@@ -5500,11 +5707,13 @@ fn can_coerce_polyvariant_to_variant(
     constructors: &[crate::types::decl::ConstructorDeclaration],
     unboxed: bool,
 ) -> bool {
-    // OCaml compiler/ml/variant_coercion.ml:246-286 accepts only closed
+    // OCaml compiler/ml/variant_coercion.ml:232-273 accepts only closed
     // payload-free polymorphic variant rows, then compares each row label with
-    // the target variant constructor runtime representation.
+    // the target variant constructor runtime representation. A field counts
+    // only when the row holds `Rpresent None` itself (variant_coercion.ml:239):
+    // a conjunction resolved to present through its link does not.
     row.row_fields.iter().all(|(label, field)| {
-        matches!(btype::row_field_repr(ctx, field), RowField::Rpresent(None))
+        matches!(field, RowField::Rpresent(None))
             && constructors.iter().any(|constructor| {
                 variant_constructor_matches_polyvariant_label(
                     ctx,
@@ -5517,38 +5726,46 @@ fn can_coerce_polyvariant_to_variant(
     })
 }
 
-fn is_valid_hash_number_label(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    match bytes {
-        [] => false,
-        [b'0'..=b'9'] => true,
-        [b'1'..=b'9', rest @ ..] => rest.iter().all(u8::is_ascii_digit),
-        _ => false,
-    }
+/// OCaml `Typeopt.is_base_type env ty base` (compiler/ml/typeopt.ml:170-173):
+/// `scrape env ty`, which expands the head (private abbreviations included)
+/// and takes the representation of an unboxed type, is a constructor of
+/// `base`, with any arguments.
+///
+/// A target that is `base` itself answers with one load: `scrape` would copy
+/// it and find `base` again. Any other target costs one `scrape_ty`, a copy of
+/// the target and the expansion of its head.
+fn target_is_base_type(ctx: &TypeContext, env: &Env, target: TypeExprRef, base: &Path) -> bool {
+    let is_base = |ty: TypeExprRef| {
+        matches!(
+            &*ctx.get_desc(ctx.repr(ty)),
+            TypeDesc::Tconstr { path, .. } if path.same(base)
+        )
+    };
+    is_base(target) || is_base(crate::raw_lambda::typeopt::scrape_ty(ctx, env, target))
 }
 
 fn variant_row_is_subtype_of_primitive(
     ctx: &TypeContext,
+    env: &Env,
     row: &RowDesc,
     target: TypeExprRef,
 ) -> bool {
-    // OCaml compiler/core/matching_polyfill.ml:51-70 plugs
-    // Ctype.variant_is_subtype at compiler/core/bs_conditional_initial.ml:33:
+    // OCaml compiler/core/matching_polyfill.ml:29-49 plugs
+    // Ctype.variant_is_subtype at compiler/core/bs_conditional_initial.ml:34:
     // closed payload-free numeric rows coerce to int, and closed payload-free
-    // nonnumeric rows coerce to string.
+    // nonnumeric rows coerce to string. It reads each field as the row holds
+    // it: a conjunctive field (`Reither`) does not coerce, even when a later
+    // unification resolved it to present through its link.
     let row = row_repr(ctx, row);
     if !row.row_closed {
         return false;
     }
     let mut numeric_row = None;
     for (label, field) in &row.row_fields {
-        if !matches!(
-            btype::row_field_repr(ctx, field),
-            RowField::Rabsent | RowField::Rpresent(None)
-        ) {
+        if !matches!(field, RowField::Rabsent | RowField::Rpresent(None)) {
             return false;
         }
-        let numeric = is_valid_hash_number_label(label);
+        let numeric = crate::types::typecore::is_valid_hash_number(label);
         match numeric_row {
             Some(expected) if expected != numeric => return false,
             Some(_) => {}
@@ -5556,8 +5773,8 @@ fn variant_row_is_subtype_of_primitive(
         }
     }
     match numeric_row {
-        Some(true) => type_expr_path_same(ctx, target, &crate::types::predef::path_int()),
-        Some(false) => type_expr_path_same(ctx, target, &crate::types::predef::path_string()),
+        Some(true) => target_is_base_type(ctx, env, target, &crate::types::predef::path_int()),
+        Some(false) => target_is_base_type(ctx, env, target, &crate::types::predef::path_string()),
         None => false,
     }
 }
@@ -5572,15 +5789,31 @@ fn variant_runtime_representation_issues(
         .iter()
         .filter_map(|constructor| {
             let constructor_name = constructor.cd_id.name().to_string();
+            // variant_coercion.ml:59 `Cstr_tuple [{desc = Tconstr (p, [], _)}]
+            // when unboxed`: one payload that is a constructor without
+            // arguments, read as the declaration holds it. Any other payload
+            // falls to `Cstr_tuple _` (line 109).
+            let unboxed_payload = match &constructor.cd_args {
+                crate::types::decl::ConstructorArguments::CstrTuple(args) if unboxed => {
+                    match args.as_slice() {
+                        [arg] => match &*ctx.get_desc(*arg) {
+                            TypeDesc::Tconstr { path, args, .. } if args.is_empty() => Some(*path),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
             match &constructor.cd_args {
-                crate::types::decl::ConstructorArguments::CstrTuple(args)
-                    if args.len() == 1 && unboxed =>
+                crate::types::decl::ConstructorArguments::CstrTuple(_)
+                    if let Some(payload_path) = unboxed_payload =>
                 {
                     let matches_unboxed_payload = (target_path
                         .same(&crate::types::predef::path_string())
                         || target_path.same(&crate::types::predef::path_float())
                         || target_path.same(&crate::types::predef::path_bigint()))
-                        && type_expr_path_same(ctx, args[0], target_path);
+                        && payload_path.same(target_path);
                     if matches_unboxed_payload {
                         None
                     } else {
@@ -5676,6 +5909,9 @@ struct SubtypeAcc {
     cstrs: Vec<SubtypeConstraint>,
     univar_pairs: Vec<UnivarPairEntry>,
     univar_slots: Vec<Option<TypeExprRef>>,
+    /// OCaml's global is `univar_pairs[univar_floor..]` (see
+    /// [`forget_univar_pairs`]).
+    univar_floor: usize,
 }
 
 impl SubtypeAcc {
@@ -5685,7 +5921,13 @@ impl SubtypeAcc {
             cstrs: Vec::new(),
             univar_pairs: self.univar_pairs.clone(),
             univar_slots: self.univar_slots.clone(),
+            univar_floor: self.univar_floor,
         }
+    }
+
+    /// OCaml's global `univar_pairs` at the current point.
+    fn visible_univar_pairs(&self) -> &[UnivarPairEntry] {
+        &self.univar_pairs[self.univar_floor..]
     }
 }
 
@@ -6140,7 +6382,7 @@ fn push_subtype_cstr(
     t2: TypeExprRef,
     context: Option<SubtypeContext>,
 ) {
-    let univar_pairs = cstrs.univar_pairs.clone();
+    let univar_pairs = cstrs.visible_univar_pairs().to_vec();
     cstrs.push(SubtypeConstraint {
         trace: trace.to_vec(),
         t1,
@@ -6383,6 +6625,9 @@ fn subtype_rec(
                         a2,
                         &mut forward,
                     )?;
+                    // OCaml's walks share one `univar_pairs`: what a child
+                    // forgot stays forgotten here.
+                    cstrs.univar_floor = forward.univar_floor;
                     let mut backward = cstrs.child();
                     let both_empty = forward.is_empty() && {
                         subtype_rec(
@@ -6394,6 +6639,7 @@ fn subtype_rec(
                             a1,
                             &mut backward,
                         )?;
+                        cstrs.univar_floor = backward.univar_floor;
                         backward.is_empty()
                     };
                     if !both_empty {
@@ -6432,7 +6678,7 @@ fn subtype_rec(
             Ok(())
         }
         (TypeDesc::Tconstr { path: p1, .. }, _) if generic_private_abbrev(ctx, env, p1) => {
-            match try_expand_head_with_mode(ctx, env, t1, ExpandHeadMode::Optimize) {
+            match expand_abbrev_opt_once(ctx, env, t1, Clash::Undo).unwrap_or(None) {
                 Some(expanded) => subtype_rec(ctx, env, subtypes, trace, expanded, t2, cstrs),
                 None => {
                     push_subtype_cstr(cstrs, trace, t1, t2, None);
@@ -6580,17 +6826,24 @@ fn subtype_rec(
                 &mut row_cstrs,
             )? {
                 true => *cstrs = row_cstrs,
-                false => push_subtype_cstr(cstrs, trace, t1, t2, None),
+                // ctype.ml:4035-4038: `Exit` leaves OCaml's one global as
+                // the walk of the rows left it.
+                false => {
+                    cstrs.univar_floor = row_cstrs.univar_floor;
+                    push_subtype_cstr(cstrs, trace, t1, t2, None)
+                }
             }
             Ok(())
         }
         (TypeDesc::Tvariant(row), TypeDesc::Tconstr { args, .. })
-            if row_repr(ctx, &ctx.row_desc(row)).row_closed
+            if ctx.row_desc(row).row_closed
                 && args.is_empty()
                 && can_try_coerce_polyvariant_to_variant(extract_concrete_typedecl(ctx, env, t2)) =>
         {
-            // Polymorphic variant to variant.
-            let row = row_repr(ctx, &ctx.row_desc(row));
+            // Polymorphic variant to variant. OCaml matches the row as the
+            // type holds it, without `row_repr` (ctype.ml:4039): a row whose
+            // `row_more` a unification linked to a closed row is open here.
+            let row = ctx.row_desc(row);
             if let Some((_, _, decl)) = extract_concrete_typedecl(ctx, env, t2)
                 && let crate::types::TypeKind::TypeVariant(constructors, _) = &decl.type_kind
                 && can_coerce_polyvariant_to_variant(
@@ -6606,7 +6859,7 @@ fn subtype_rec(
             Ok(())
         }
         (TypeDesc::Tvariant(row), _)
-            if variant_row_is_subtype_of_primitive(ctx, &ctx.row_desc(row), t2) =>
+            if variant_row_is_subtype_of_primitive(ctx, env, &ctx.row_desc(row), t2) =>
         {
             Ok(())
         }
@@ -6651,15 +6904,15 @@ fn subtype_rec(
             let (u1, u2) = (*u1, *u2);
             let tl1: Vec<_> = ctx.type_list(tl1).iter().map(|t| ctx.repr(t)).collect();
             let tl2: Vec<_> = ctx.type_list(tl2).iter().map(|t| ctx.repr(t)).collect();
-            let known: HashSet<TypeExprRef> = cstrs
-                .univar_pairs
+            let old_univars = cstrs.visible_univar_pairs();
+            let known: HashSet<TypeExprRef> = old_univars
                 .iter()
                 .flat_map(|(cl, _)| cl.iter().map(|(t, _)| ctx.repr(*t)))
                 .collect();
             if (tl1.iter().any(|t| known.contains(t))
-                && mcomp_univars_escape(ctx, env, &cstrs.univar_pairs, &tl1, u2, &tl2))
+                && mcomp_univars_escape(ctx, env, old_univars, &tl1, u2, &tl2))
                 || (tl2.iter().any(|t| known.contains(t))
-                    && mcomp_univars_escape(ctx, env, &cstrs.univar_pairs, &tl2, u1, &tl1))
+                    && mcomp_univars_escape(ctx, env, old_univars, &tl2, u1, &tl1))
             {
                 push_subtype_cstr(cstrs, trace, t1, t2, None);
                 return Ok(());
@@ -6671,10 +6924,12 @@ fn subtype_rec(
             let cl1: Vec<_> = tl1.iter().map(|&t| (t, new_slot(cstrs))).collect();
             let cl2: Vec<_> = tl2.iter().map(|&t| (t, new_slot(cstrs))).collect();
             let saved = cstrs.univar_pairs.len();
+            let saved_floor = cstrs.univar_floor;
             cstrs.univar_pairs.push((cl2.clone(), cl1.clone()));
             cstrs.univar_pairs.push((cl1, cl2));
             let result = subtype_rec(ctx, env, subtypes, trace, u1, u2, cstrs);
             cstrs.univar_pairs.truncate(saved);
+            cstrs.univar_floor = saved_floor;
             result
         }
         (
@@ -6766,33 +7021,56 @@ fn subtype_package(
             })
             .collect::<Option<Vec<_>>>()
     });
-    let accepted = completed.filter(|pairs| {
-        eq_package_path(ctx, env, &p1, &p2) || {
-            // ctype.ml:4093-4102: unify the constrained types speculatively,
-            // then ask whether the module types are included; undo both.
-            let snapshot = ctx.snapshot_type_state();
-            let included = pairs.iter().all(|&(ty1, ty2)| {
-                let mut state = UnifyState::new();
-                state.set_env(env);
-                unify(ctx, &mut state, ty1, ty2).is_ok()
-            }) && crate::types::typemod::package_subtype(
-                ctx,
-                env,
-                (&p1, &nl1, ctx.type_list(args1)),
-                (&p2, &nl2, ctx.type_list(args2)),
-            );
-            ctx.restore_type_state(snapshot);
-            included
-        }
+    let Some(pairs) = completed else {
+        return push_subtype_cstr(cstrs, trace, t1, t2, None);
+    };
+    if eq_package_path(ctx, env, &p1, &p2) {
+        return push_package_cstrs(cstrs, trace, &pairs);
+    }
+    // ctype.ml:4089-4099: unify the constrained types speculatively, then ask
+    // whether the module types are included; undo both.
+    let snapshot = ctx.snapshot_type_state();
+    let unified = pairs.iter().all(|&(ty1, ty2)| {
+        let mut state = UnifyState::new();
+        state.set_env(env);
+        unify(ctx, &mut state, ty1, ty2).is_ok()
     });
-    match accepted {
-        // `cstrs' @ cstrs`: enforced in the reverse of `ntl2`'s order.
-        Some(pairs) => {
-            for (ty1, ty2) in pairs.into_iter().rev() {
-                push_subtype_cstr(cstrs, trace, ty1, ty2, None);
-            }
-        }
-        None => push_subtype_cstr(cstrs, trace, t1, t2, None),
+    let (included, compared) = if unified {
+        crate::types::typemod::package_subtype(
+            ctx,
+            env,
+            (&p1, &nl1, ctx.type_list(args1)),
+            (&p2, &nl2, ctx.type_list(args2)),
+        )
+    } else {
+        (false, false)
+    };
+    ctx.restore_type_state(snapshot);
+    // `cstrs'` hold the pairs as they were before the trial (ctype.ml:4083);
+    // the trial's public `unify` (ctype.ml:2769-2773) and the relations of
+    // the inclusion check empty them for what follows, the constraint
+    // `(t1, t2)` of a failed trial included (ctype.ml:4100).
+    if included {
+        push_package_cstrs(cstrs, trace, &pairs);
+    }
+    if !pairs.is_empty() || compared {
+        forget_univar_pairs(&cstrs.univar_pairs, &mut cstrs.univar_floor);
+    }
+    if !included {
+        push_subtype_cstr(cstrs, trace, t1, t2, None);
+    }
+}
+
+/// `cstrs' @ cstrs` of the package arm of OCaml `subtype_rec`
+/// (ctype.ml:4080-4091): enforced in the reverse of `ntl2`'s order. One
+/// constraint per pair.
+fn push_package_cstrs(
+    cstrs: &mut SubtypeAcc,
+    trace: &[TypePair],
+    pairs: &[(TypeExprRef, TypeExprRef)],
+) {
+    for &(ty1, ty2) in pairs.iter().rev() {
+        push_subtype_cstr(cstrs, trace, ty1, ty2, None);
     }
 }
 
@@ -7161,9 +7439,14 @@ fn subtype_concrete_typedecls(
                                 tl1.reverse();
                                 tl2.reverse();
                                 let mut probe = cstrs.clone();
-                                match subtype_list(
+                                let probed = subtype_list(
                                     ctx, env, subtypes, trace, crate::types::type_expr::PoolSlice::from(&tl1), crate::types::type_expr::PoolSlice::from(&tl2), &mut probe,
-                                ) {
+                                );
+                                // ctype.ml:3900-3901: the probe walks with
+                                // OCaml's one global, which stays as the
+                                // probe left it.
+                                cstrs.univar_floor = probe.univar_floor;
+                                match probed {
                                     Ok(()) if probe.len() == cstrs.len() => {
                                         ConstructorCoercion::Coerces
                                     }
@@ -7202,7 +7485,7 @@ fn subtype_concrete_typedecls(
                     ) =>
                     {
                         let mut probe = cstrs.clone();
-                        match subtype_list(
+                        let probed = subtype_list(
                             ctx,
                             env,
                             subtypes,
@@ -7210,7 +7493,11 @@ fn subtype_concrete_typedecls(
                             tl1.into(),
                             tl2.into(),
                             &mut probe,
-                        ) {
+                        );
+                        // ctype.ml:3934-3935: the probe walks with OCaml's
+                        // one global, which stays as the probe left it.
+                        cstrs.univar_floor = probe.univar_floor;
+                        match probed {
                             Ok(()) if probe.len() == cstrs.len() => ConstructorCoercion::Coerces,
                             Ok(()) | Err(_) => ConstructorCoercion::FailsUnexplained,
                         }
@@ -7371,110 +7658,92 @@ fn label_declaration_runtime_name(label: &LabelDeclaration) -> &str {
         .unwrap_or_else(|| label.ld_id.name())
 }
 
-fn expand_head_with_mode(
-    ctx: &TypeContext,
-    env: &Env,
-    ty: TypeExprRef,
-    mode: ExpandHeadMode,
-) -> TypeExprRef {
-    if expands_gadt_instances(ctx, env) {
-        match expand_head_traced::<false>(ctx, env, ty, mode) {
-            Ok(expanded) => expanded,
-            Err(_) => unreachable!("a safe expansion reports no ambiguous GADT instance"),
-        }
-    } else {
-        expand_head_plain(ctx, env, ty, mode)
-    }
-}
-
-/// Trunk's head expansion: [`expand_head_with_mode`] outside an instance
-/// scope. Cost: at most 20 expansions of the head, each one memo scan or
-/// one declaration lookup and a substitution, plus a scan of the up to 20
-/// heads already seen.
+/// The expansion of a head outside an instance scope, for a representative
+/// `ty` that is a constructor. `Err` is a clash or a cycle, with the head it
+/// was met at. OCaml `try_expand_head` (compiler/ml/ctype.ml:1267-1285):
+/// expand until the head cannot be expanded, however many expansions that
+/// takes. Cost: one memo scan, or one declaration lookup and a substitution,
+/// an expansion, and the test of [`HeadCycle`].
 fn expand_head_plain(
     ctx: &TypeContext,
     env: &Env,
     ty: TypeExprRef,
     mode: ExpandHeadMode,
-) -> TypeExprRef {
-    let mut current = ctx.repr(ty);
-    // Stack-allocated cycle detection for up to 20 iterations.
-    // Linear scan is faster than HashSet for this small size.
-    let mut seen = [TypeExprRef(0); 20];
-    for seen_len in 0..seen.len() {
-        if seen[..seen_len].contains(&current) {
+) -> Result<TypeExprRef, HeadClash> {
+    let mut current = ty;
+    let mut cycle = HeadCycle::starting_at(ty);
+    while let Some(expanded) =
+        try_expand_head_with_mode(ctx, env, current, mode, mode.head_clash())?
+    {
+        let expanded = ctx.repr(expanded);
+        if !has_constructor_head(ctx, expanded) {
+            return Ok(expanded);
+        }
+        if expanded == current {
             break;
         }
-        seen[seen_len] = current;
-        let seen_len = seen_len + 1;
-        match try_expand_head_with_mode(ctx, env, current, mode) {
-            Some(expanded) => {
-                let expanded = ctx.repr(expanded);
-                if expanded == current {
-                    break;
-                }
-                if seen[..seen_len].contains(&expanded) {
-                    break;
-                }
-                current = expanded;
-            }
-            None => break,
+        if cycle.closes_at(expanded) {
+            return Err(HeadClash::cycle_at(current));
+        }
+        current = expanded;
+    }
+    Ok(current)
+}
+
+/// Finds a cycle in the expansions of a head (Brent's algorithm): a head is
+/// compared with one earlier head, the mark, which moves up to the current
+/// one after 1, 2, 4, ... expansions. A cycle of `c` heads entered after `t`
+/// expansions is found within `2 * max(t + 1, c) + c` of them; a chain without
+/// a cycle pays one comparison and one count an expansion.
+///
+/// Only a group of declarations that is still being checked has a cycle
+/// (`check_well_founded` refuses it); OCaml does not return from one.
+struct HeadCycle {
+    mark: TypeExprRef,
+    /// Expansions since the mark, and how many move it.
+    since: u32,
+    until: u32,
+}
+
+impl HeadCycle {
+    fn starting_at(head: TypeExprRef) -> Self {
+        Self {
+            mark: head,
+            since: 0,
+            until: 1,
         }
     }
-    current
+
+    /// Whether the next head of the chain is one it has met. Constant.
+    fn closes_at(&mut self, head: TypeExprRef) -> bool {
+        #[cfg(test)]
+        crate::tc::steps::tick();
+        if head == self.mark {
+            return true;
+        }
+        self.since += 1;
+        if self.since == self.until {
+            self.mark = head;
+            self.since = 0;
+            self.until = self.until.saturating_mul(2);
+        }
+        false
+    }
 }
 
 /// OCaml `expand_head_unif` (compiler/ml/ctype.ml:2289-2292) of both sides
-/// of a unification: trunk's expansions while no instance can be expanded
-/// (one load and one branch for the pair), otherwise the traced ones, which
-/// refuse an ambiguous GADT instance.
+/// of a unification: two [`expand_head_unif`].
+#[inline]
 fn expand_heads_unif(
     ctx: &TypeContext,
     env: &Env,
     t1: TypeExprRef,
     t2: TypeExprRef,
-) -> Result<(TypeExprRef, TypeExprRef), TypeError> {
-    if expands_gadt_instances(ctx, env) {
-        expand_heads_traced(ctx, env, t1, t2)
-    } else {
-        Ok((
-            expand_head_plain(ctx, env, t1, ExpandHeadMode::Unify),
-            expand_head_plain(ctx, env, t2, ExpandHeadMode::Unify),
-        ))
-    }
-}
-
-/// The traced expansions of [`expand_heads_unif`]. Cost: two
-/// [`expand_head_traced`], each at most 20 expansions, every one with the
-/// instance test of [`try_expand_head_traced`] (one memo scan, one
-/// local-constraint lookup and one [`gadt_instance_level`]).
-fn expand_heads_traced(
-    ctx: &TypeContext,
-    env: &Env,
-    t1: TypeExprRef,
-    t2: TypeExprRef,
-) -> Result<(TypeExprRef, TypeExprRef), TypeError> {
-    let traced = |ty| {
-        expand_head_traced::<true>(ctx, env, ty, ExpandHeadMode::Unify)
-            .map_err(|ty| ambiguous_instance(ctx, ty))
-    };
-    Ok((traced(t1)?, traced(t2)?))
-}
-
-/// OCaml `expand_head` in `unify`'s fully expanded comparison: trunk's
-/// expansion while no instance can be expanded (one load and one branch),
-/// otherwise the traced one, which refuses an ambiguous GADT instance.
-fn expand_head_in_unify(
-    ctx: &TypeContext,
-    env: &Env,
-    ty: TypeExprRef,
-) -> Result<TypeExprRef, TypeError> {
-    if expands_gadt_instances(ctx, env) {
-        expand_head_traced::<true>(ctx, env, ty, ExpandHeadMode::General)
-            .map_err(|ty| ambiguous_instance(ctx, ty))
-    } else {
-        Ok(expand_head_plain(ctx, env, ty, ExpandHeadMode::General))
-    }
+) -> Result<(TypeExprRef, TypeExprRef), HeadClash> {
+    Ok((
+        expand_head_unif(ctx, env, t1)?,
+        expand_head_unif(ctx, env, t2)?,
+    ))
 }
 
 /// OCaml's `Unify [(ty, newvar2 level)]` for an ambiguous GADT instance
@@ -7487,44 +7756,40 @@ fn ambiguous_instance(ctx: &TypeContext, ty: TypeExprRef) -> TypeError {
 
 /// OCaml `try_expand_head` (compiler/ml/ctype.ml:1266-1276) in an
 /// environment with an instance scope: expand the head of `ty` until it
-/// cannot be expanded. With `PROPAGATE` an ambiguous GADT instance is `Err`
-/// (`try_expand_once`); without, it ends the expansion (`try_expand_safe`).
-/// When the result is an instance, `ty` and the expansions memorized from
-/// it join its set. At most 20 expansions.
+/// cannot be expanded. With `PROPAGATE` an ambiguous GADT instance, a clash
+/// or a cycle is `Err` (`try_expand_once`); without, it ends the expansion
+/// (`try_expand_safe`). When the result is an instance, `ty` and the
+/// expansions memorized from it join its set. Cost: one
+/// [`try_expand_head_traced`] an expansion and the test of [`HeadCycle`].
 fn expand_head_traced<const PROPAGATE: bool>(
     ctx: &TypeContext,
     env: &Env,
     ty: TypeExprRef,
     mode: ExpandHeadMode,
-) -> Result<TypeExprRef, TypeExprRef> {
+) -> Result<TypeExprRef, NoExpansion> {
     let start = ctx.repr(ty);
     let mut current = start;
-    let mut seen = [TypeExprRef(0); 20];
-    for seen_len in 0..seen.len() {
-        if seen[..seen_len].contains(&current) {
-            break;
-        }
-        seen[seen_len] = current;
-        let seen_len = seen_len + 1;
-        match try_expand_head_traced(ctx, env, current, mode) {
+    let mut cycle = HeadCycle::starting_at(start);
+    loop {
+        let stop = match try_expand_head_traced(ctx, env, current, mode, mode.head_clash()) {
             Ok(Some(expanded)) => {
                 let expanded = ctx.repr(expanded);
                 if expanded == current {
                     break;
                 }
-                if seen[..seen_len].contains(&expanded) {
-                    break;
+                if !cycle.closes_at(expanded) {
+                    current = expanded;
+                    continue;
                 }
-                current = expanded;
+                NoExpansion::Clash(HeadClash::cycle_at(current))
             }
             Ok(None) => break,
-            Err(ambiguous) => {
-                if PROPAGATE {
-                    return Err(ambiguous);
-                }
-                break;
-            }
+            Err(stop) => stop,
+        };
+        if PROPAGATE {
+            return Err(stop);
         }
+        break;
     }
     // ctype.ml:1273-1275.
     if current != start
@@ -7891,12 +8156,13 @@ fn subst_type(
     }
 }
 
-/// A type abbreviation's definition: its declared parameters and the
-/// manifest they occur in.
+/// A type abbreviation applied to its arguments: its declared parameters,
+/// the manifest they occur in and the arguments, as many as the parameters.
 #[derive(Clone, Copy)]
-struct AbbrevDefinition<'a> {
+struct AbbrevApplication<'a> {
     params: crate::types::type_expr::TypeSlice<'a>,
     body: TypeExprRef,
+    args: crate::types::type_expr::TypeSlice<'a>,
 }
 
 /// OCaml's `subst` with abbreviation memoization.
@@ -7908,17 +8174,22 @@ struct AbbrevDefinition<'a> {
 /// 4. Call instance_parameterized_type (copy will check abbreviations)
 /// 5. Clear current_abbreviations
 /// 6. Unify stub with fresh body
-/// 7. Substitute fresh params with actual args
+/// 7. Unify the fresh parameters with the arguments
+///
+/// `Err` is OCaml's `Unify`: an argument that is no instance of a constrained
+/// parameter (ctype.ml:1129-1130), or a body that contains the type itself.
+/// `clash` says what the clash leaves: all of it, as `try_expand_once` does,
+/// or nothing (`try_expand_safe`, ctype.ml:1254-1260).
 fn subst_with_memo(
     ctx: &TypeContext,
     env: &Env,
     ty: TypeExprRef,              // original Tconstr being expanded
     lookup_abbrev: AbbrevMemoRef, // proper_abbrevs target memo
     private_flag: PrivateFlag,    // OCaml subst `priv` argument
-    definition: AbbrevDefinition<'_>,
-    args: crate::types::type_expr::TypeSlice<'_>, // actual type arguments
-) -> TypeExprRef {
-    let AbbrevDefinition { params, body } = definition;
+    application: AbbrevApplication<'_>,
+    clash: Clash,
+) -> Result<TypeExprRef, HeadClash> {
+    let AbbrevApplication { params, body, args } = application;
     // Match OCaml subst: run the whole substitution/unification at the
     // Tconstr's level, then restore.
     let tconstr_level = ctx.get_level(ctx.repr(ty));
@@ -7950,8 +8221,19 @@ fn subst_with_memo(
         );
     }
 
-    // 3. Set global abbreviations context so copy_type_cached can use find_repr
-    ctx.set_current_abbreviations(memo_ref);
+    // 3. Set global abbreviations context so copy_type_cached can use find_repr.
+    // A nullary constructor memorizes in the shared table, but its body is
+    // copied with the constructor's own memo (`abbreviations := abbrev`,
+    // ctype.ml:1127, not the `proper_abbrevs` of 1124). With the shared table
+    // every constructor of the copy would seem to have a memorized expansion
+    // (`has_cached_expansion`), and two of the same name would be expanded
+    // where OCaml links them.
+    let body_memo = if memo_ref == ctx.simple_abbrevs_memo() {
+        AbbrevMemoRef::nil()
+    } else {
+        memo_ref
+    };
+    ctx.set_current_abbreviations(body_memo);
 
     // 4. `instance_parameterized_type` (ctype.ml:1087). `copy` leaves
     // non-generic nodes shared (ctype.ml `copy`: level <> generic_level), so
@@ -7970,22 +8252,80 @@ fn subst_with_memo(
     // trail links of the fresh instance that an outer backtrack must keep.
     let mut unify_state = UnifyState::new();
     unify_state.set_env(env);
-    if unify_var(ctx, &mut unify_state, body0, fresh_body).is_err() {
-        // Preserve previous behavior if full unification fails.
-        link_type(ctx, body0, fresh_body);
-    }
-
-    // 7. Bind params to args (OCaml: List.iter2 (!unify' env) params' args)
-    for (p, a) in fresh_params.iter().zip(args.iter()) {
-        if unify_var(ctx, &mut unify_state, *p, a).is_err() {
-            link_type(ctx, *p, a);
-        }
-    }
+    let unified = unify_var(ctx, &mut unify_state, body0, fresh_body)
+        // 7. Unify params with args (OCaml: List.iter2 (!unify' env) params' args)
+        .and_then(|()| unify_params(ctx, &mut unify_state, &fresh_params, args, clash));
 
     // 8. Restore typing level after all substitutions/unifications.
     ctx.set_current_level(old_level);
 
-    fresh_body
+    match unified {
+        Ok(()) => Ok(fresh_body),
+        Err(error) => {
+            if clash == Clash::Undo {
+                // `backtrack` forgets every memorized expansion
+                // (btype.ml:779), the stub's among them.
+                ctx.clear_abbrev_memos();
+            }
+            Err(HeadClash(Box::new((ty, error))))
+        }
+    }
+}
+
+/// What a clash in [`subst_with_memo`] leaves behind.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Clash {
+    /// What the unification did, and the memo.
+    Keep,
+    /// Nothing.
+    Undo,
+}
+
+/// The parameters of an instance of an abbreviation, each unified with its
+/// argument in order. 1 `unify_var` a parameter.
+fn unify_params(
+    ctx: &TypeContext,
+    state: &mut UnifyState,
+    params: &[TypeExprRef],
+    args: crate::types::type_expr::TypeSlice<'_>,
+    clash: Clash,
+) -> TypeResult<()> {
+    for (at, (&param, arg)) in params.iter().zip(args.iter()).enumerate() {
+        if !btype::is_tvar(ctx, ctx.repr(param)) {
+            return unify_constrained_params(ctx, state, &params[at..], args, clash);
+        }
+        unify_var(ctx, state, param, arg)?;
+    }
+    Ok(())
+}
+
+/// The parameters of an abbreviation from the first that is no variable on,
+/// each unified with its argument: a parameter with a constraint, or a
+/// variable that is an earlier parameter too. Only these can clash with an
+/// argument and only they can change it. Out of line: nearly every parameter
+/// is a variable of its own. Cost: the unifications, and with
+/// [`Clash::Undo`] one snapshot.
+#[cold]
+#[inline(never)]
+fn unify_constrained_params(
+    ctx: &TypeContext,
+    state: &mut UnifyState,
+    params: &[TypeExprRef],
+    args: crate::types::type_expr::TypeSlice<'_>,
+    clash: Clash,
+) -> TypeResult<()> {
+    let snapshot = (clash == Clash::Undo).then(|| ctx.snapshot_type_state());
+    let first = args.len() - params.len();
+    let unified = params
+        .iter()
+        .zip(args.iter().skip(first))
+        .try_for_each(|(&param, arg)| unify_var(ctx, state, param, arg));
+    if unified.is_err()
+        && let Some(snapshot) = snapshot
+    {
+        ctx.restore_type_state(snapshot);
+    }
+    unified
 }
 
 /// ctype.ml `apply env params body args` = `subst env generic_level Public
@@ -8258,7 +8598,9 @@ pub(crate) type PackageSide = (
 /// completed types with `relate`, then accept the same module type, or two
 /// module types each included in the other (`Typemod.package_subtype`).
 /// `None` is OCaml's `Not_found`: a label one module type does not define
-/// as a manifest, or module types that differ. Cost: two
+/// as a manifest, or module types that differ. The flag says whether an
+/// inclusion check compared an item, after which the caller forgets its
+/// universal pairs ([`forget_univar_pairs`]). Cost: two
 /// `complete_type_list` and one `relate` on the completed lists; for
 /// different paths, two path normalizations and two module inclusion checks.
 pub(crate) fn unify_package(
@@ -8267,25 +8609,37 @@ pub(crate) fn unify_package(
     (lv1, p1, lids1, args1): PackageSide,
     (lv2, p2, lids2, args2): PackageSide,
     relate: impl FnOnce(&[TypeExprRef], &[TypeExprRef]) -> TypeResult<()>,
-) -> Option<TypeResult<()>> {
+) -> (Option<TypeResult<()>>, bool) {
     let nl1 = ctx.package_lids(lids1);
     let nl2 = ctx.package_lids(lids2);
-    let ntl2 = complete_type_list(ctx, env, &nl1, (lv2, p2, &nl2, ctx.type_list(args2)), false)?;
-    let ntl1 = complete_type_list(ctx, env, &nl2, (lv1, p1, &nl1, ctx.type_list(args1)), false)?;
+    let Some(ntl2) =
+        complete_type_list(ctx, env, &nl1, (lv2, p2, &nl2, ctx.type_list(args2)), false)
+    else {
+        return (None, false);
+    };
+    let Some(ntl1) =
+        complete_type_list(ctx, env, &nl2, (lv1, p1, &nl1, ctx.type_list(args1)), false)
+    else {
+        return (None, false);
+    };
     let tl1: smallvec::SmallVec<[TypeExprRef; 4]> = ntl1.iter().map(|&(_, ty)| ty).collect();
     let tl2: smallvec::SmallVec<[TypeExprRef; 4]> = ntl2.iter().map(|&(_, ty)| ty).collect();
     if let Err(error) = relate(&tl1, &tl2) {
-        return Some(Err(error));
+        return (Some(Err(error)), false);
     }
-    let included =
-        |(pa, nla, tla): (&Path, &[crate::parser::longident::Longident], _),
-         (pb, nlb, tlb): (&Path, &[crate::parser::longident::Longident], _)| {
-            crate::types::typemod::package_subtype(ctx, env, (pa, nla, tla), (pb, nlb, tlb))
-        };
+    if eq_package_path(ctx, env, &p1, &p2) {
+        return (Some(Ok(())), false);
+    }
     let side1 = (&p1, nl1.as_slice(), ctx.type_list(args1));
     let side2 = (&p2, nl2.as_slice(), ctx.type_list(args2));
-    (eq_package_path(ctx, env, &p1, &p2) || included(side1, side2) && included(side2, side1))
-        .then_some(Ok(()))
+    let (included, compared) = crate::types::typemod::package_subtype(ctx, env, side1, side2);
+    let (included, compared) = if included {
+        let (back, compared_back) = crate::types::typemod::package_subtype(ctx, env, side2, side1);
+        (back, compared || compared_back)
+    } else {
+        (false, compared)
+    };
+    (included.then_some(Ok(())), compared)
 }
 
 /// Unify two types.
@@ -8302,14 +8656,13 @@ pub fn unify(
     t1: TypeExprRef,
     t2: TypeExprRef,
 ) -> TypeResult<()> {
-    // Guard against non-terminating row-unification recursion. Without this,
-    // pathological cycles can overflow the stack before producing a type error.
-    const MAX_UNIFY_RECURSION_DEPTH: usize = 2048;
+    // The depth tells the outermost call (snapshot, trace expansion) from
+    // the nested ones. Like OCaml's `unify` (ctype.ml:2227-2305) it is no
+    // bound: `unify3` links the first type to the second before it unifies
+    // their parts (ctype.ml:2330-2331), so a cycle through recursive types
+    // meets types already made equal; two types 10,000 constructors deep
+    // unify on a build worker's and bsc's stacks.
     state.recursion_depth += 1;
-    if state.recursion_depth > MAX_UNIFY_RECURSION_DEPTH {
-        state.recursion_depth -= 1;
-        return Err(TypeError::Unify(vec![]));
-    }
     // OCaml's outer `unify` (ctype.ml:2589-2594) takes a snapshot so a
     // failure can `undo_compress` before expanding the trace.
     let top_snapshot = if state.recursion_depth == 1 {
@@ -8779,7 +9132,7 @@ fn unify_after_expansion(
     let create_recursion = deep_occur(ctx, lhs, relink_target);
     swap_trace(unify_types(ctx, state, lhs, rhs, relink_target))?;
     if create_recursion && let Some(env) = state.env() {
-        repair_recursion(ctx, env, relink_target, rhs);
+        repair_recursion(ctx, env, relink_target, rhs)?;
     }
     Ok(())
 }
@@ -8791,17 +9144,23 @@ fn unify_after_expansion(
 /// to `t2_expanded` when the new expansion is not closed over `t2`'s
 /// arguments. One memo-chain walk, one `expand_head_unif` and one
 /// [`closed_parameterized_type`] walk.
-fn repair_recursion(ctx: &TypeContext, env: &Env, t2: TypeExprRef, t2_expanded: TypeExprRef) {
+fn repair_recursion(
+    ctx: &TypeContext,
+    env: &Env,
+    t2: TypeExprRef,
+    t2_expanded: TypeExprRef,
+) -> TypeResult<()> {
     let (path, args, abbrev) = match &*ctx.borrow_desc(t2) {
         TypeDesc::Tconstr { path, args, abbrev } => (*path, *args, *abbrev),
         // ctype.ml:2436: "t2 has already been expanded by update_level".
-        _ => return,
+        _ => return Ok(()),
     };
     ctx.forget_abbrev(abbrev, &path);
-    let expansion = expand_head_unif(ctx, env, t2);
+    let expansion = expand_head_unif(ctx, env, t2)?;
     if !closed_parameterized_type(ctx, ctx.type_list(args).iter(), expansion) {
         link_type(ctx, ctx.repr(t2), ctx.repr(t2_expanded));
     }
+    Ok(())
 }
 
 /// OCaml `closed_parameterized_type params ty` (compiler/ml/ctype.ml:441-451):
@@ -8905,10 +9264,8 @@ fn unify_types(
         return Ok(());
     }
 
-    {
-        let desc1 = ctx.borrow_desc(t1);
-        let desc2 = ctx.borrow_desc(t2);
-        if let (
+    let same_nullary = match (&*ctx.borrow_desc(t1), &*ctx.borrow_desc(t2)) {
+        (
             TypeDesc::Tconstr {
                 path: path1,
                 args: args1,
@@ -8921,27 +9278,43 @@ fn unify_types(
                 abbrev: abbrev2,
                 ..
             },
-        ) = (&*desc1, &*desc2)
-        {
-            let same_nullary_no_cached_expansion = args1.is_empty()
+        ) => {
+            args1.is_empty()
                 && args2.is_empty()
                 && path1.same(path2)
-                && !(has_cached_expansion(ctx, path1, *abbrev1)
-                    || has_cached_expansion(ctx, path2, *abbrev2));
-            if same_nullary_no_cached_expansion {
-                update_level(ctx, ctx.get_level(t1), t2);
-                link_type(ctx, t1, t2);
-                return Ok(());
-            }
+                && !(has_cached_expansion(ctx, path1, *abbrev1) || has_cached_expansion(ctx, path2, *abbrev2))
         }
+        _ => false,
+    };
+    if same_nullary {
+        // `update_level !env t1.level t2` (ctype.ml:2256), which refuses a
+        // member of an instance set (587-589).
+        update_level_with_gadt_instances(ctx, state.env(), ctx.get_level(t1), t2)?;
+        link_type(ctx, t1, t2);
+        return Ok(());
     }
 
     // Match OCaml update-level behavior before structural matching.
     if let Some(env) = state.env() {
-        let lv1 = ctx.get_level(t1);
-        let lv2 = ctx.get_level(t2);
-        let lv = std::cmp::min(lv1, lv2);
-        // OCaml ctype.ml:2154-2155 `update_level !env lv t2; update_level !env lv t1`.
+        // `unify2` (ctype.ml:2276-2286) expands both heads before it lowers
+        // them. It shows only where instances are traced: the expansion puts
+        // an abbreviation in its instance set, so the lowering refuses the
+        // type itself, which the error then names, and not its expansion.
+        // A variable gets to `unify2` only against a constructor it occurs in
+        // (2239-2240).
+        let reaches_unify2 = |ty, other| match &*ctx.borrow_desc(ty) {
+            TypeDesc::Tvar(..) => {
+                matches!(&*ctx.borrow_desc(other), TypeDesc::Tconstr { .. }) && deep_occur(ctx, ty, other)
+            }
+            _ => true,
+        };
+        let (head1, head2) = if expands_gadt_instances(ctx, env) && reaches_unify2(t1, t2) && reaches_unify2(t2, t1) {
+            expand_heads_unif(ctx, env, t1, t2)?
+        } else {
+            (t1, t2)
+        };
+        let lv = std::cmp::min(ctx.get_level(head1), ctx.get_level(head2));
+        // OCaml ctype.ml:2285-2286 `update_level !env lv t2; update_level !env lv t1`.
         update_level_checked(ctx, env, lv, t2)?;
         update_level_checked(ctx, env, lv, t1)?;
     }
@@ -8990,9 +9363,7 @@ fn unify_types(
                 let (exp1, exp2) = expand_heads_unif(ctx, env, t1, t2)?;
                 return unify_after_expansion(ctx, state, t1, exp1, t2, exp2);
             }
-            if occur_check(ctx, state.env(), state.mode, var, ty).is_err() {
-                return Err(TypeError::Unify(vec![]));
-            }
+            occur_check(ctx, state.env(), state.mode, var, ty)?;
         }
         if let Some(env) = state.env()
             && !facts.is_some_and(|facts| facts.univar_free)
@@ -9014,7 +9385,9 @@ fn unify_types(
         // !univar_pairs; update_level !env t1.level t2; link_type t1 t2`.
         (TypeDesc::Tunivar(..), TypeDesc::Tunivar(..)) => {
             unify_univar(ctx, state, t1, t2)?;
-            update_level(ctx, ctx.get_level(t1), t2);
+            // As OCaml has it. No program is known in which a universal
+            // variable is in an instance set, so none is known to need it.
+            update_level_with_gadt_instances(ctx, state.env(), ctx.get_level(t1), t2)?;
             link_type(ctx, t1, t2);
             Ok(())
         }
@@ -9425,7 +9798,7 @@ fn unify_types(
             link_type(ctx, t1, link_to);
 
             // ctype.ml:2416-2424.
-            let result = match unify_package(ctx, &env, side1, side2, |tl1, tl2| {
+            let (result, compared) = unify_package(ctx, &env, side1, side2, |tl1, tl2| {
                 if tl1.len() != tl2.len() {
                     return Err(TypeError::Unify(vec![]));
                 }
@@ -9433,7 +9806,11 @@ fn unify_types(
                     unify(ctx, state, a, b)?;
                 }
                 Ok(())
-            }) {
+            });
+            if compared {
+                forget_univar_pairs(&state.univar_pairs, &mut state.univar_floor);
+            }
+            let result = match result {
                 Some(result) => result,
                 None if state.mode == UnifyMode::Expression => Err(TypeError::Unify(vec![])),
                 None => ctx
@@ -9497,19 +9874,11 @@ fn unify_types(
 
             if is_constr1 || is_constr2 {
                 if let Some(env) = state.env() {
-                    // Fully expand both sides through all aliases
-                    // An ambiguous GADT instance fails as in OCaml's
-                    // `expand_head_unif` (ctype.ml:2291-2292).
-                    let exp1 = if is_constr1 {
-                        expand_head_in_unify(ctx, env, t1)?
-                    } else {
-                        t1
-                    };
-                    let exp2 = if is_constr2 {
-                        expand_head_in_unify(ctx, env, t2)?
-                    } else {
-                        t2
-                    };
+                    // `unify2` (ctype.ml:2279-2282). A clash leaves the
+                    // unification: to undo it here would forget the memory of
+                    // the expansions that are still running, and each would
+                    // start again.
+                    let (exp1, exp2) = expand_heads_unif(ctx, env, t1, t2)?;
                     // Only retry if at least one side actually changed
                     if exp1 != t1 || exp2 != t2 {
                         return unify_after_expansion(ctx, state, t1, exp1, t2, exp2);
@@ -10891,10 +11260,13 @@ fn moregen(
             // ctype.ml:2969-2974.
             let side1 = (ctx.get_level(t1_expanded), *path1, *lids1, *args1);
             let side2 = (ctx.get_level(t2_expanded), *path2, *lids2, *args2);
-            unify_package(ctx, env, side1, side2, |tl1, tl2| {
+            let (result, compared) = unify_package(ctx, env, side1, side2, |tl1, tl2| {
                 moregen_list(ctx, inst_nongen, state, env, tl1.into(), tl2.into())
-            })
-            .unwrap_or(Err(TypeError::Unify(vec![])))
+            });
+            if compared {
+                state.univars.forget();
+            }
+            result.unwrap_or(Err(TypeError::Unify(vec![])))
         }
         (TypeDesc::Tvariant(row1), TypeDesc::Tvariant(row2)) => {
             let row1 = ctx.row_desc(row1);
@@ -11606,22 +11978,6 @@ pub fn compute_variance_decl(
     if let Some(manifest) = decl.type_manifest {
         mn.push((false, manifest));
     }
-    let for_constr = |args: &super::decl::ConstructorArguments| -> Vec<(bool, TypeExprRef)> {
-        match args {
-            super::decl::ConstructorArguments::CstrTuple(tys) => {
-                tys.iter().map(|ty| (false, *ty)).collect()
-            }
-            super::decl::ConstructorArguments::CstrRecord(labels) => labels
-                .iter()
-                .map(|label| {
-                    (
-                        label.ld_mutable == super::asttypes::MutableFlag::Mutable,
-                        label.ld_type,
-                    )
-                })
-                .collect(),
-        }
-    };
     let is_abstract = matches!(decl.type_kind, super::TypeKind::TypeAbstract);
     match &decl.type_kind {
         super::TypeKind::TypeAbstract | super::TypeKind::TypeOpen => compute_variance_type(
@@ -11638,7 +11994,7 @@ pub fn compute_variance_decl(
         {
             let mut tyl = mn;
             for cstr in constructors {
-                tyl.extend(for_constr(&cstr.cd_args));
+                tyl.extend(constructor_fields(&cstr.cd_args));
             }
             compute_variance_type(
                 ctx,
@@ -11658,7 +12014,7 @@ pub fn compute_variance_decl(
             let mut tll: Vec<VariancePart> =
                 mn.into_iter().map(|field| (vec![field], None)).collect();
             for cstr in constructors {
-                tll.push((for_constr(&cstr.cd_args), cstr.cd_res));
+                tll.push((constructor_fields(&cstr.cd_args), cstr.cd_res));
             }
             let mut varl: Option<Vec<Variance>> = None;
             for (tl, ret_type) in &tll {
@@ -11778,7 +12134,7 @@ fn compute_variance_type(
         } else {
             Variance::covariant()
         };
-        compute_variance_rec(ctx, env, &mut visited, initial_variance, *ty, 0);
+        compute_variance_rec(ctx, env, &mut visited, initial_variance, *ty);
     }
 
     let is_type_var =
@@ -11837,35 +12193,313 @@ fn compute_variance_type(
         .collect()
 }
 
-pub(crate) fn compute_variance_map_for_fields(
-    ctx: &TypeContext,
-    env: &Env,
-    fields: &[(bool, TypeExprRef)],
-) -> crate::fast_hash::AHashMap<TypeExprRef, Variance> {
-    let roots: Vec<_> = fields
-        .iter()
-        .map(|(is_mutable, ty)| {
-            let initial_variance = if *is_mutable {
-                Variance::FULL
-            } else {
-                Variance::covariant()
-            };
-            (initial_variance, *ty)
-        })
-        .collect();
-    compute_variance_map_with_initial(ctx, env, &roots)
+/// Why `compute_variance_type` or `compute_variance_gadt` refuses a
+/// declaration.
+pub(crate) enum VarianceError {
+    /// `Varying_anonymous`.
+    Anonymous,
+    /// `Bad_variance`: the parameter, counted from 1, or the code of a type
+    /// variable that is no parameter.
+    Bad {
+        param_index: i32,
+        actual: (bool, bool, bool),
+        expected: (bool, bool, bool),
+    },
 }
 
-pub(crate) fn compute_variance_map_with_initial(
+/// The arguments of the result of a GADT constructor, `None` without one
+/// (typedecl.ml:1290-1295).
+fn gadt_result_params(
+    ctx: &TypeContext,
+    ret_type: Option<TypeExprRef>,
+) -> Option<Vec<TypeExprRef>> {
+    let ret_type = ctx.repr(ret_type?);
+    match &*ctx.get_desc(ret_type) {
+        TypeDesc::Tconstr { args, .. } => {
+            Some(ctx.type_list(args).iter().map(|ty| ctx.repr(ty)).collect())
+        }
+        _ => None,
+    }
+}
+
+/// The fields of a constructor, each with whether it is mutable
+/// (`for_constr`, typedecl.ml:1277-1282).
+fn constructor_fields(args: &super::decl::ConstructorArguments) -> Vec<(bool, TypeExprRef)> {
+    match args {
+        super::decl::ConstructorArguments::CstrTuple(types) => {
+            types.iter().map(|ty| (false, *ty)).collect()
+        }
+        super::decl::ConstructorArguments::CstrRecord(labels) => label_fields(labels).collect(),
+    }
+}
+
+fn label_fields(labels: &[LabelDeclaration]) -> impl Iterator<Item = (bool, TypeExprRef)> + '_ {
+    labels.iter().map(|label| {
+        (
+            label.ld_mutable == super::asttypes::MutableFlag::Mutable,
+            label.ld_type,
+        )
+    })
+}
+
+/// The test of `compute_variance_gadt` (typedecl.ml:1294-1307): an argument
+/// of the result `params` with a sign must be a variable that occurs in no
+/// other argument. Cost: nothing without a sign, else the free variables of
+/// every argument.
+fn check_gadt_result(
+    ctx: &TypeContext,
+    params: &[TypeExprRef],
+    required: &[(bool, bool, bool)],
+) -> Result<(), VarianceError> {
+    if required.iter().all(|&(c, n, _)| !c && !n) {
+        return Ok(());
+    }
+    let free: Vec<HashSet<TypeExprRef>> = (params.iter())
+        .map(|&param| free_type_variables(ctx, &[param]))
+        .collect();
+    for (at, (&param, &(c, n, _))) in params.iter().zip(required).enumerate() {
+        let constrained = !btype::is_tvar(ctx, param)
+            || (free.iter().enumerate()).any(|(other, free)| other != at && free.contains(&param));
+        if (c || n) && constrained {
+            return Err(VarianceError::Anonymous);
+        }
+    }
+    Ok(())
+}
+
+/// [`check_gadt_result`] of every constructor of `decl` that has a result.
+pub(crate) fn check_gadt_results(
+    ctx: &TypeContext,
+    decl: &super::decl::TypeDeclaration,
+    required: &[(bool, bool, bool)],
+) -> Result<(), VarianceError> {
+    let super::TypeKind::TypeVariant(constructors, _) = &decl.type_kind else {
+        return Ok(());
+    };
+    for constructor in constructors {
+        if let Some(params) = gadt_result_params(ctx, constructor.cd_res) {
+            check_gadt_result(ctx, &params, required)?;
+        }
+    }
+    Ok(())
+}
+
+/// `compute_variance_decl env true` (typedecl.ml:1319-1358) without its
+/// result: whether the variances of `decl` in `env` are what `required`
+/// asks, a (positive, negative, injective) a parameter. The caller has
+/// asked [`check_gadt_results`]. Cost: for a declaration whose parameters
+/// are variables without a sign, and that has no GADT result, one test a
+/// parameter, since nothing can fail; else a variance walk of its body and
+/// [`check_variance_type`].
+pub(crate) fn check_variance_decl(
     ctx: &TypeContext,
     env: &Env,
-    roots: &[(Variance, TypeExprRef)],
-) -> crate::fast_hash::AHashMap<TypeExprRef, Variance> {
-    let mut visited: HashMap<TypeExprRef, Variance> = HashMap::new();
-    for (initial_variance, ty) in roots {
-        compute_variance_rec(ctx, env, &mut visited, *initial_variance, *ty, 0);
+    decl: &super::decl::TypeDeclaration,
+    required: &[(bool, bool, bool)],
+) -> Result<(), VarianceError> {
+    let params: Vec<TypeExprRef> = decl.type_params.iter().map(|ty| ctx.repr(*ty)).collect();
+    let gadt = match &decl.type_kind {
+        super::TypeKind::TypeVariant(constructors, _) => constructors
+            .iter()
+            .any(|constructor| constructor.cd_res.is_some()),
+        _ => false,
+    };
+    if !gadt
+        && required.iter().all(|&(c, n, i)| !c && !n && !i)
+        && params.iter().all(|&param| btype::is_tvar(ctx, param))
+    {
+        return Ok(());
     }
-    visited
+    let mut fields: Vec<(bool, TypeExprRef)> = Vec::new();
+    fields.extend(decl.type_manifest.map(|manifest| (false, manifest)));
+    match &decl.type_kind {
+        super::TypeKind::TypeAbstract | super::TypeKind::TypeOpen => {
+            if fields.is_empty() {
+                return Ok(());
+            }
+        }
+        super::TypeKind::TypeRecord(labels, _) => fields.extend(label_fields(labels)),
+        super::TypeKind::TypeVariant(constructors, _) if gadt => {
+            if !fields.is_empty() {
+                check_variance_type(ctx, env, &params, required, &fields)?;
+            }
+            for constructor in constructors {
+                let fields = constructor_fields(&constructor.cd_args);
+                let result = gadt_result_params(ctx, constructor.cd_res);
+                check_variance_type(
+                    ctx,
+                    env,
+                    result.as_deref().unwrap_or(&params),
+                    required,
+                    &fields,
+                )?;
+            }
+            return Ok(());
+        }
+        super::TypeKind::TypeVariant(constructors, _) => {
+            for constructor in constructors {
+                fields.extend(constructor_fields(&constructor.cd_args));
+            }
+        }
+    }
+    check_variance_type(ctx, env, &params, required, &fields)
+}
+
+/// `compute_variance_extension env true` (typedecl.ml:1314-1317) without its
+/// result. Cost: [`check_gadt_result`] and [`check_variance_type`].
+pub(crate) fn check_variance_extension(
+    ctx: &TypeContext,
+    env: &Env,
+    ext: &super::ExtensionConstructor,
+    required: &[(bool, bool, bool)],
+) -> Result<(), VarianceError> {
+    let params = match gadt_result_params(ctx, ext.ext_ret_type) {
+        Some(params) => {
+            check_gadt_result(ctx, &params, required)?;
+            params
+        }
+        None => ext.ext_type_params.iter().map(|ty| ctx.repr(*ty)).collect(),
+    };
+    check_variance_type(
+        ctx,
+        env,
+        &params,
+        required,
+        &constructor_fields(&ext.ext_args),
+    )
+}
+
+/// The part of `compute_variance_type` under `if check`
+/// (typedecl.ml:1184-1240): the variance of every parameter that is a
+/// variable, then what the constrained parameters allow the other variables.
+/// `params` are representatives; two of them can be one variable. Cost: a
+/// variance walk of `fields`; with a variable that is no parameter also one
+/// of the constrained parameters, and for each node of `fields` one
+/// [`equal`] with each of theirs.
+fn check_variance_type(
+    ctx: &TypeContext,
+    env: &Env,
+    params: &[TypeExprRef],
+    required: &[(bool, bool, bool)],
+    fields: &[(bool, TypeExprRef)],
+) -> Result<(), VarianceError> {
+    // typedecl.ml:1167-1171: no sign asks for nothing.
+    let required = |at: usize| match required[at] {
+        (false, false, i) => (true, true, i),
+        required => required,
+    };
+    let mut occurrences: HashMap<TypeExprRef, Variance> = HashMap::new();
+    for &(mutable, ty) in fields {
+        let variance = if mutable {
+            Variance::FULL
+        } else {
+            Variance::covariant()
+        };
+        compute_variance_rec(ctx, env, &mut occurrences, variance, ty);
+    }
+    let occurrence = |ty: &TypeExprRef| occurrences.get(ty).copied().unwrap_or(Variance::NULL);
+    for (at, param) in params.iter().enumerate() {
+        if !btype::is_tvar(ctx, *param) {
+            continue;
+        }
+        let (c, n, i) = required(at);
+        let variance = occurrence(param);
+        let ((co, cn), ij) = (variance.get_upper(), variance.is_injective());
+        if (co && !c) || (cn && !n) || (!ij && i) {
+            return Err(VarianceError::Bad {
+                param_index: at as i32 + 1,
+                actual: (co, cn, ij),
+                expected: (c, n, i),
+            });
+        }
+    }
+
+    let mut free = free_type_variables(ctx, params);
+    for param in params {
+        free.remove(param);
+    }
+    if free.is_empty() {
+        return Ok(());
+    }
+    let mut allowed: HashMap<TypeExprRef, Variance> = HashMap::new();
+    for (at, param) in params.iter().enumerate() {
+        if btype::is_tvar(ctx, *param) {
+            continue;
+        }
+        let variance = match required(at) {
+            (true, true, _) => Variance::full(),
+            (true, false, _) => Variance::covariant(),
+            (false, ..) => Variance::covariant().conjugate(),
+        };
+        compute_variance_rec(ctx, env, &mut allowed, variance, *param);
+    }
+    let mut visited = TypeExprRefSet::new();
+    let mut children = Vec::new();
+    // The nodes still to check, the next one last.
+    let mut pending: Vec<TypeExprRef> = fields.iter().rev().map(|(_, ty)| *ty).collect();
+    while let Some(ty) = pending.pop() {
+        let ty = ctx.repr(ty);
+        if !visited.insert(ty) {
+            continue;
+        }
+        let (c1, n1) = occurrence(&ty).get_upper();
+        if !c1 && !n1 {
+            continue;
+        }
+        let (c2, n2, _, i2) = (allowed.iter())
+            .filter(|(other, _)| equal(ctx, env, false, &[ty], &[**other]))
+            .fold(Variance::NULL, |joined, (_, variance)| {
+                joined.union(variance)
+            })
+            .get_lower();
+        if (c2 || !c1) && (n2 || !n1) {
+            continue;
+        }
+        if free.contains(&ty) {
+            return Err(VarianceError::Bad {
+                param_index: match (i2, c2 || n2) {
+                    (false, _) => -2,
+                    (true, true) => -1,
+                    (true, false) => -3,
+                },
+                actual: (c1, n1, false),
+                expected: (c2, n2, false),
+            });
+        }
+        iter_type_expr(ctx, ty, |child| children.push(child));
+        pending.extend(children.drain(..).rev());
+    }
+    Ok(())
+}
+
+/// `Ctype.free_variables` (ctype.ml:370-404) of `types` without an
+/// environment. Cost: one visit of each node.
+fn free_type_variables(ctx: &TypeContext, types: &[TypeExprRef]) -> HashSet<TypeExprRef> {
+    let mut free = HashSet::new();
+    let mut visited = TypeExprRefSet::new();
+    let mut pending = types.to_vec();
+    while let Some(ty) = pending.pop() {
+        let ty = ctx.repr(ty);
+        if !visited.insert(ty) {
+            continue;
+        }
+        match &*ctx.get_desc(ty) {
+            TypeDesc::Tvar(..) => {
+                free.insert(ty);
+            }
+            TypeDesc::Tobject { fields, .. } => pending.push(*fields),
+            TypeDesc::Tfield { typ, rest, .. } => pending.extend([*typ, *rest]),
+            TypeDesc::Tvariant(row) => {
+                let row = btype::row_repr(ctx, &ctx.row_desc(row));
+                btype::iter_row(ctx, &row, |child| pending.push(child));
+                if !btype::static_row(ctx, &row) {
+                    pending.push(row.row_more);
+                }
+            }
+            _ => iter_type_expr(ctx, ty, |child| pending.push(child)),
+        }
+    }
+    free
 }
 
 pub(crate) fn equal_type_exprs_without_renaming(
@@ -11874,13 +12508,7 @@ pub(crate) fn equal_type_exprs_without_renaming(
     left: TypeExprRef,
     right: TypeExprRef,
 ) -> bool {
-    let mut type_pairs = EqtypeState {
-        pairs: HashSet::new(),
-        subst: Vec::new(),
-        rename: false,
-        univars: UnivarPairs::default(),
-    };
-    equal_type_exprs_without_renaming_rec(ctx, env, &mut type_pairs, left, right).is_ok()
+    equal(ctx, env, false, &[left], &[right])
 }
 
 /// `type_pairs`, `subst` and `rename` of OCaml `eqtype`
@@ -11893,7 +12521,12 @@ pub(crate) struct EqtypeState {
     univars: UnivarPairs,
 }
 
-/// `Ctype.equal env rename tyl1 tyl2` (ctype.ml:3161-3165).
+/// `Ctype.equal env rename tyl1 tyl2` (ctype.ml:3357-3372): whether two
+/// lists of types are the same, with `rename` up to one renaming of the
+/// variables of all of them. It leaves the types as they were: expanding a
+/// type whose parameter has a constraint unifies the parameter with the
+/// argument, which changes the argument (ctype.ml:3359-3363). Cost: one
+/// snapshot and the walk.
 pub(crate) fn equal(
     ctx: &TypeContext,
     env: &Env,
@@ -11901,13 +12534,19 @@ pub(crate) fn equal(
     left: &[TypeExprRef],
     right: &[TypeExprRef],
 ) -> bool {
+    if left.is_empty() && right.is_empty() {
+        return true;
+    }
     let mut state = EqtypeState {
         pairs: HashSet::new(),
         subst: Vec::new(),
         rename,
         univars: UnivarPairs::default(),
     };
-    equal_type_expr_lists_without_renaming(ctx, env, &mut state, left.into(), right.into()).is_ok()
+    let snapshot = ctx.snapshot_type_state();
+    let equal = eqtype_list(ctx, env, &mut state, left.into(), right.into()).is_ok();
+    ctx.restore_type_state(snapshot);
+    equal
 }
 
 /// The `Tvar _, Tvar _ when rename` case of `eqtype`: the renaming must stay
@@ -11945,7 +12584,7 @@ fn eqtype_rename_vars(
     Ok(())
 }
 
-fn equal_type_exprs_without_renaming_rec(
+fn eqtype(
     ctx: &TypeContext,
     env: &Env,
     type_pairs: &mut EqtypeState,
@@ -12035,14 +12674,14 @@ fn equal_type_exprs_without_renaming_rec(
                 .iter()
                 .zip(ctx.type_args(right_args).iter())
             {
-                equal_type_exprs_without_renaming_rec(ctx, env, type_pairs, left.typ, right.typ)?;
+                eqtype(ctx, env, type_pairs, left.typ, right.typ)?;
             }
-            equal_type_exprs_without_renaming_rec(ctx, env, type_pairs, left_ret, right_ret)
+            eqtype(ctx, env, type_pairs, left_ret, right_ret)
         }
         (TypeDesc::Ttuple(left_items), TypeDesc::Ttuple(right_items)) => {
             let left_items = *left_items;
             let right_items = *right_items;
-            equal_type_expr_lists_without_renaming(
+            eqtype_list(
                 ctx,
                 env,
                 type_pairs,
@@ -12064,7 +12703,7 @@ fn equal_type_exprs_without_renaming_rec(
         ) if left_path.same(right_path) => {
             let left_args = *left_args;
             let right_args = *right_args;
-            equal_type_expr_lists_without_renaming(
+            eqtype_list(
                 ctx,
                 env,
                 type_pairs,
@@ -12097,21 +12736,18 @@ fn equal_type_exprs_without_renaming_rec(
                 *right_lids,
                 *right_args,
             );
-            unify_package(ctx, env, left, right, |left, right| {
-                equal_type_expr_lists_without_renaming(
-                    ctx,
-                    env,
-                    type_pairs,
-                    left.into(),
-                    right.into(),
-                )
-            })
-            .unwrap_or(Err(TypeError::Unify(vec![])))
+            let (result, compared) = unify_package(ctx, env, left, right, |left, right| {
+                eqtype_list(ctx, env, type_pairs, left.into(), right.into())
+            });
+            if compared {
+                type_pairs.univars.forget();
+            }
+            result.unwrap_or(Err(TypeError::Unify(vec![])))
         }
         (TypeDesc::Tvariant(left_row), TypeDesc::Tvariant(right_row)) => {
             let left_row = ctx.row_desc(left_row);
             let right_row = ctx.row_desc(right_row);
-            equal_rows_without_renaming(ctx, env, type_pairs, &left_row, &right_row)
+            eqtype_row(ctx, env, type_pairs, &left_row, &right_row)
         }
         (
             TypeDesc::Tobject {
@@ -12125,16 +12761,10 @@ fn equal_type_exprs_without_renaming_rec(
         ) => {
             let left_fields = *left_fields;
             let right_fields = *right_fields;
-            equal_object_fields_without_renaming(ctx, env, type_pairs, left_fields, right_fields)
+            eqtype_fields(ctx, env, type_pairs, left_fields, right_fields)
         }
         (TypeDesc::Tfield { .. }, TypeDesc::Tfield { .. }) => {
-            equal_object_fields_without_renaming(
-                ctx,
-                env,
-                type_pairs,
-                left_expanded,
-                right_expanded,
-            )
+            eqtype_fields(ctx, env, type_pairs, left_expanded, right_expanded)
         }
         (TypeDesc::Tnil, TypeDesc::Tnil) => Ok(()),
         (
@@ -12149,7 +12779,7 @@ fn equal_type_exprs_without_renaming_rec(
         ) if vars.is_empty() && right_vars.is_empty() => {
             let left_body = *left_body;
             let right_body = *right_body;
-            equal_type_exprs_without_renaming_rec(ctx, env, type_pairs, left_body, right_body)
+            eqtype(ctx, env, type_pairs, left_body, right_body)
         }
         (
             TypeDesc::Tpoly {
@@ -12173,8 +12803,7 @@ fn equal_type_exprs_without_renaming_rec(
             ) else {
                 return Err(TypeError::Unify(vec![]));
             };
-            let result =
-                equal_type_exprs_without_renaming_rec(ctx, env, type_pairs, left_body, right_body);
+            let result = eqtype(ctx, env, type_pairs, left_body, right_body);
             type_pairs.univars.leave(saved);
             result
         }
@@ -12190,7 +12819,7 @@ fn equal_type_exprs_without_renaming_rec(
     }
 }
 
-fn equal_type_expr_lists_without_renaming(
+fn eqtype_list(
     ctx: &TypeContext,
     env: &Env,
     type_pairs: &mut EqtypeState,
@@ -12201,7 +12830,7 @@ fn equal_type_expr_lists_without_renaming(
         return Err(TypeError::Unify(vec![]));
     }
     for (left_item, right_item) in left.iter().zip(right.iter()) {
-        equal_type_exprs_without_renaming_rec(ctx, env, type_pairs, left_item, right_item)?;
+        eqtype(ctx, env, type_pairs, left_item, right_item)?;
     }
     Ok(())
 }
@@ -12214,7 +12843,7 @@ fn expand_head_rigid(ctx: &TypeContext, env: &Env, ty: TypeExprRef) -> TypeExprR
     expanded
 }
 
-fn equal_rows_without_renaming(
+fn eqtype_row(
     ctx: &TypeContext,
     env: &Env,
     type_pairs: &mut EqtypeState,
@@ -12223,19 +12852,13 @@ fn equal_rows_without_renaming(
 ) -> TypeResult<()> {
     // ctype.ml:3147-3150 `eqtype_row`: try expanding the right row's
     // `row_more` first (needed when called from Includecore.type_manifest).
-    let right_more = ctx.repr(expand_head_rigid(ctx, env, right.row_more));
+    let right_more = ctx.repr(expand_head_rigid(ctx, env, btype::row_more(ctx, right)));
     let expanded_right = match &*ctx.get_desc(right_more) {
         TypeDesc::Tvariant(row) => Some(*row),
         _ => None,
     };
     if let Some(expanded_right) = expanded_right {
-        return equal_rows_without_renaming(
-            ctx,
-            env,
-            type_pairs,
-            left,
-            &ctx.row_desc(expanded_right),
-        );
+        return eqtype_row(ctx, env, type_pairs, left, &ctx.row_desc(expanded_right));
     }
     let left = row_repr_ref(ctx, left);
     let right = row_repr_ref(ctx, right);
@@ -12253,15 +12876,15 @@ fn equal_rows_without_renaming(
     }
 
     if !btype::static_row(ctx, left) {
-        equal_type_exprs_without_renaming_rec(ctx, env, type_pairs, left.row_more, right.row_more)?;
+        eqtype(ctx, env, type_pairs, left.row_more, right.row_more)?;
     }
     for (_, left_field, right_field) in pairs {
-        equal_row_fields_without_renaming(ctx, env, type_pairs, left_field, right_field)?;
+        eqtype_row_field(ctx, env, type_pairs, left_field, right_field)?;
     }
     Ok(())
 }
 
-fn equal_row_fields_without_renaming(
+fn eqtype_row_field(
     ctx: &TypeContext,
     env: &Env,
     type_pairs: &mut EqtypeState,
@@ -12274,7 +12897,7 @@ fn equal_row_fields_without_renaming(
         (RowField::Rpresent(None), RowField::Rpresent(None))
         | (RowField::Rabsent, RowField::Rabsent) => Ok(()),
         (RowField::Rpresent(Some(left_ty)), RowField::Rpresent(Some(right_ty))) => {
-            equal_type_exprs_without_renaming_rec(ctx, env, type_pairs, *left_ty, *right_ty)
+            eqtype(ctx, env, type_pairs, *left_ty, *right_ty)
         }
         (
             RowField::Reither {
@@ -12305,15 +12928,9 @@ fn equal_row_fields_without_renaming(
             && !left_types.is_empty()
             && !right_types.is_empty() =>
         {
-            equal_type_exprs_without_renaming_rec(
-                ctx,
-                env,
-                type_pairs,
-                left_types[0],
-                right_types[0],
-            )?;
+            eqtype(ctx, env, type_pairs, left_types[0], right_types[0])?;
             if left_types.len() == right_types.len() {
-                equal_type_expr_lists_without_renaming(
+                eqtype_list(
                     ctx,
                     env,
                     type_pairs,
@@ -12322,22 +12939,10 @@ fn equal_row_fields_without_renaming(
                 )
             } else {
                 for right_ty in right_types.iter().skip(1) {
-                    equal_type_exprs_without_renaming_rec(
-                        ctx,
-                        env,
-                        type_pairs,
-                        left_types[0],
-                        *right_ty,
-                    )?;
+                    eqtype(ctx, env, type_pairs, left_types[0], *right_ty)?;
                 }
                 for left_ty in left_types.iter().skip(1) {
-                    equal_type_exprs_without_renaming_rec(
-                        ctx,
-                        env,
-                        type_pairs,
-                        *left_ty,
-                        right_types[0],
-                    )?;
+                    eqtype(ctx, env, type_pairs, *left_ty, right_types[0])?;
                 }
                 Ok(())
             }
@@ -12346,7 +12951,7 @@ fn equal_row_fields_without_renaming(
     }
 }
 
-fn equal_object_fields_without_renaming(
+fn eqtype_fields(
     ctx: &TypeContext,
     env: &Env,
     type_pairs: &mut EqtypeState,
@@ -12358,16 +12963,18 @@ fn equal_object_fields_without_renaming(
     let same_row = left_rest == right_rest
         || type_pairs.pairs.contains(&(left_rest, right_rest))
         || (type_pairs.rename && type_pairs.subst.contains(&(left_rest, right_rest)));
-    if !same_row {
-        // ctype.ml:3114.
-        let right_rest_expanded = ctx.repr(expand_head_rigid(ctx, env, right_rest));
-        if let TypeDesc::Tobject { fields, .. } = &*ctx.get_desc(right_rest_expanded) {
-            return equal_object_fields_without_renaming(ctx, env, type_pairs, left, *fields);
-        }
+    // The same row is taken as equal with its fields (ctype.ml:3278-3284).
+    if same_row {
+        return Ok(());
+    }
+    // ctype.ml:3287-3288.
+    let right_rest_expanded = ctx.repr(expand_head_rigid(ctx, env, right_rest));
+    if let TypeDesc::Tobject { fields, .. } = &*ctx.get_desc(right_rest_expanded) {
+        return eqtype_fields(ctx, env, type_pairs, left, *fields);
     }
 
     let (pairs, missing_left, missing_right) = associate_fields(left_fields, right_fields);
-    equal_type_exprs_without_renaming_rec(ctx, env, type_pairs, left_rest, right_rest)?;
+    eqtype(ctx, env, type_pairs, left_rest, right_rest)?;
     if !missing_left.is_empty() || !missing_right.is_empty() {
         return Err(TypeError::Unify(vec![]));
     }
@@ -12376,23 +12983,23 @@ fn equal_object_fields_without_renaming(
         if ctx.mutability_repr(f1.mutability) != ctx.mutability_repr(f2.mutability) {
             return Err(TypeError::Unify(vec![]));
         }
-        equal_type_exprs_without_renaming_rec(ctx, env, type_pairs, f1.typ, f2.typ)?;
+        eqtype(ctx, env, type_pairs, f1.typ, f2.typ)?;
     }
     Ok(())
 }
 
+/// OCaml `compute_variance_rec` (compiler/ml/typedecl.ml:1076-1124): add
+/// `vari` to the variance of `ty` in `visited` and propagate it below. A node
+/// is entered again only when its variance grows, and a [`Variance`] has
+/// seven flags, so the walk ends without a depth bound, after at most seven
+/// visits of each node reachable from `ty`.
 fn compute_variance_rec(
     ctx: &TypeContext,
     env: &Env,
     visited: &mut HashMap<TypeExprRef, Variance>,
     vari: Variance,
     ty: TypeExprRef,
-    depth: u32,
 ) {
-    if depth > 100 {
-        return; // prevent infinite recursion
-    }
-
     let ty = ctx.repr(ty);
     let current = visited.get(&ty).copied().unwrap_or(Variance::NULL);
     if vari.subset(&current) {
@@ -12414,14 +13021,14 @@ fn compute_variance_rec(
             let args = *args;
             let ret = *ret;
             for arg in ctx.type_args(args) {
-                compute_variance_rec(ctx, env, visited, v1, arg.typ, depth + 1);
+                compute_variance_rec(ctx, env, visited, v1, arg.typ);
             }
-            compute_variance_rec(ctx, env, visited, vari, ret, depth + 1);
+            compute_variance_rec(ctx, env, visited, vari, ret);
         }
         TypeDesc::Ttuple(tl) => {
             let tl = *tl;
             for t in ctx.type_list(tl).iter() {
-                compute_variance_rec(ctx, env, visited, vari, t, depth + 1);
+                compute_variance_rec(ctx, env, visited, vari, t);
             }
         }
         TypeDesc::Tconstr { path, args, .. } => {
@@ -12434,9 +13041,16 @@ fn compute_variance_rec(
                 // same lazy persistent signature components that later stamps
                 // depend on. Use Rust's path-aware helper instead of the
                 // name fallback-only env lookup.
-                let variances = lookup_type_decl_for_path(ctx, env, &path)
-                    .map(|d| d.type_variance.clone())
-                    .unwrap_or_else(|| vec![Variance::MAY_INV; args.len()]);
+                let Some(variances) =
+                    lookup_type_decl_for_path(ctx, env, &path).map(|d| d.type_variance.clone())
+                else {
+                    // typedecl.ml:1125: a type not found propagates `may_inv`
+                    // to each argument.
+                    for arg in ctx.type_list(args).iter() {
+                        compute_variance_rec(ctx, env, visited, Variance::MAY_INV, arg);
+                    }
+                    return;
+                };
                 for (i, arg) in ctx.type_list(args).iter().enumerate() {
                     let var = variances.get(i).copied().unwrap_or(Variance::MAY_INV);
                     let cv = |f: VarianceFlag| var.mem(f);
@@ -12445,7 +13059,7 @@ fn compute_variance_rec(
                         || ((cvari(VarianceFlag::Pos) || cvari(VarianceFlag::Neg))
                             && cv(VarianceFlag::Inv));
                     if strict {
-                        compute_variance_rec(ctx, env, visited, Variance::FULL, arg, depth + 1);
+                        compute_variance_rec(ctx, env, visited, Variance::FULL, arg);
                     } else {
                         let p1 = var.inter(&vari);
                         let n1 = var.inter(&vari.conjugate());
@@ -12459,7 +13073,7 @@ fn compute_variance_rec(
                             || ((cvari(VarianceFlag::MayPos) || cvari(VarianceFlag::MayNeg))
                                 && cv(VarianceFlag::MayWeak));
                         let v2 = v1.set(VarianceFlag::MayWeak, weak);
-                        compute_variance_rec(ctx, env, visited, v2, arg, depth + 1);
+                        compute_variance_rec(ctx, env, visited, v2, arg);
                     }
                 }
             }
@@ -12472,16 +13086,16 @@ fn compute_variance_rec(
             };
             let args: Vec<TypeExprRef> = ctx.type_list(args).to_vec();
             for t in &args {
-                compute_variance_rec(ctx, env, visited, v, *t, depth + 1);
+                compute_variance_rec(ctx, env, visited, v, *t);
             }
         }
         TypeDesc::Tpoly { body, .. } => {
             let body = *body;
-            compute_variance_rec(ctx, env, visited, vari, body, depth + 1);
+            compute_variance_rec(ctx, env, visited, vari, body);
         }
         TypeDesc::Tobject { fields, .. } => {
             let fields = *fields;
-            compute_variance_rec(ctx, env, visited, vari, fields, depth + 1);
+            compute_variance_rec(ctx, env, visited, vari, fields);
         }
         TypeDesc::Tfield {
             mutability,
@@ -12499,8 +13113,8 @@ fn compute_variance_rec(
                 MutableFlag::Mutable => Variance::FULL,
                 MutableFlag::Immutable => vari,
             };
-            compute_variance_rec(ctx, env, visited, typ_vari, typ, depth + 1);
-            compute_variance_rec(ctx, env, visited, vari, rest, depth + 1);
+            compute_variance_rec(ctx, env, visited, typ_vari, typ);
+            compute_variance_rec(ctx, env, visited, vari, rest);
         }
         TypeDesc::Tvariant(row) => {
             let row = &ctx.row_desc(row);
@@ -12509,7 +13123,7 @@ fn compute_variance_rec(
             for (_, field) in &row_fields {
                 match field {
                     RowField::Rpresent(Some(ty)) => {
-                        compute_variance_rec(ctx, env, visited, vari, *ty, depth + 1);
+                        compute_variance_rec(ctx, env, visited, vari, *ty);
                     }
                     RowField::Reither { types, .. } => {
                         let upper = Variance::NULL
@@ -12518,13 +13132,13 @@ fn compute_variance_rec(
                             .set(VarianceFlag::MayWeak, true);
                         let v = vari.inter(&upper);
                         for t in types {
-                            compute_variance_rec(ctx, env, visited, v, *t, depth + 1);
+                            compute_variance_rec(ctx, env, visited, v, *t);
                         }
                     }
                     _ => {}
                 }
             }
-            compute_variance_rec(ctx, env, visited, vari, row_more, depth + 1);
+            compute_variance_rec(ctx, env, visited, vari, row_more);
         }
         // Tvar, Tnil, Tlink, Tunivar, Tsubst: no children to recurse into
         _ => {}
@@ -12736,6 +13350,13 @@ fn counted_instance<R>(
 /// With `keep = false`, non-generic subtrees without free universal variables
 /// are forgotten as fresh variables at the current level instead of being
 /// copied structurally. This is used by polymorphic variant pattern typing.
+///
+/// `copy` also makes the copy of a member of a GADT instance set a member
+/// (ctype.ml:770-774). Not here: every caller passes a type `correct_levels`
+/// has just copied (typecore.ml:4056, 4803), whose new nodes are in no set.
+///
+/// Cost: one walk of `ty` for the nodes that hold a universal variable, and
+/// one step per copied node.
 pub fn instance_partial(ctx: &TypeContext, ty: TypeExprRef, keep: bool) -> TypeExprRef {
     if ctx.counts_this_call() {
         return counted_instance(ctx, [ty], || instance_partial(ctx, ty, keep));
@@ -13928,6 +14549,13 @@ struct CopyPartial {
     free_univars: HashMap<TypeExprRef, HashSet<TypeExprRef>>,
 }
 
+impl CopyPartial {
+    /// `not (Type_set.is_empty (free_univars ty))` for a representative.
+    fn holds_univar(&self, ty: TypeExprRef) -> bool {
+        self.free_univars.get(&ty).is_some_and(|free| !free.is_empty())
+    }
+}
+
 impl Drop for CopyCache<'_> {
     fn drop(&mut self) {
         self.ctx.end_copy_session();
@@ -14014,23 +14642,6 @@ pub fn subst_identity_copy_many(ctx: &TypeContext, types: &[TypeExprRef]) -> Vec
     })
 }
 
-/// [`subst_identity_copy`], optionally reopening closed variant rows
-/// (`instance ~partial:false` for `erase_either`).
-pub fn subst_identity_copy_with_partial(
-    ctx: &TypeContext,
-    ty: TypeExprRef,
-    reopen_closed_variant_rows: bool,
-) -> TypeExprRef {
-    subst_identity_copy_with_mode(
-        ctx,
-        ty,
-        SubstCopyMode {
-            reopen_closed_variant_rows,
-            for_saving: false,
-        },
-    )
-}
-
 /// OCaml `Subst.type_expr (Subst.for_saving Subst.identity) ty`, which
 /// `type_cases` and `type_function` use to "copy variables too"
 /// (typecore.ml:4877-4880, typecore.ml:4171-4174): unlike
@@ -14041,7 +14652,6 @@ pub fn subst_for_saving_copy(ctx: &TypeContext, ty: TypeExprRef) -> TypeExprRef 
         ctx,
         ty,
         SubstCopyMode {
-            reopen_closed_variant_rows: false,
             for_saving: true,
         },
     )
@@ -14056,17 +14666,14 @@ fn subst_norm(desc: &TypeDesc, _node: TypeExprRef) -> TypeDesc {
     }
 }
 
-/// How [`subst_identity_copy_rec`] copies: `for_saving` is `Subst.for_saving`;
-/// `reopen_closed_variant_rows` is the `instance ~partial:false` row reopening.
+/// How [`subst_identity_copy_rec`] copies: `for_saving` is `Subst.for_saving`.
 #[derive(Clone, Copy)]
 struct SubstCopyMode {
-    reopen_closed_variant_rows: bool,
     for_saving: bool,
 }
 
 impl SubstCopyMode {
     const IDENTITY: Self = Self {
-        reopen_closed_variant_rows: false,
         for_saving: false,
     };
 }
@@ -14245,7 +14852,7 @@ fn subst_identity_copy_rec(
                 }
                 TypeDesc::Tvariant(row) => {
                     let row = *row;
-                    let mut row = row_repr(ctx, &ctx.row_desc(row));
+                    let row = row_repr(ctx, &ctx.row_desc(row));
                     let more = ctx.repr(row.row_more);
                     if let Some(marker) = row_more_markers.get(&more).copied() {
                         // OCaml Subst.typexp fast-path:
@@ -14255,8 +14862,7 @@ fn subst_identity_copy_rec(
                         seen.insert(ty, marker.variant);
                         TypeDesc::Tlink(marker.variant)
                     } else {
-                        let keep = ctx.get_level(more) != GENERIC_LEVEL;
-                        let (dup, mut more_copy) = {
+                        let (dup, more_copy) = {
                             let more_desc = ctx.get_desc(more).into_desc();
                             let more_is_constr = matches!(&more_desc, TypeDesc::Tconstr { .. });
                             let dup = mode.for_saving
@@ -14296,36 +14902,6 @@ fn subst_identity_copy_rec(
                             };
                             (dup, more_copy)
                         };
-                        if mode.reopen_closed_variant_rows {
-                            let has_reither = row.row_fields.iter().any(|(_, field)| {
-                                matches!(
-                                    super::btype::row_field_repr(ctx, field),
-                                    crate::types::type_expr::RowField::Reither { .. }
-                                )
-                            });
-                            if row.row_closed && !row.row_fixed && has_reither {
-                                if more == ctx.repr(more_copy) {
-                                    let fresh = ctx.new_var(None);
-                                    let lv = if keep {
-                                        ctx.get_level(more)
-                                    } else {
-                                        ctx.current_level()
-                                    };
-                                    ctx.set_level(fresh, lv);
-                                    more_copy = fresh;
-                                }
-                                row.row_fields.retain(|(_, field)| {
-                                    !matches!(
-                                        super::btype::row_field_repr(ctx, field),
-                                        crate::types::type_expr::RowField::Reither { .. }
-                                    )
-                                });
-                                row.row_more = more_copy;
-                                row.row_closed = false;
-                                row.row_fixed = false;
-                                row.row_name = None;
-                            }
-                        }
                         let marker_tuple = ctx.new_generic_type(TypeDesc::Ttuple(
                             ctx.new_type_list(&[more_copy, placeholder]),
                         ));
@@ -14486,10 +15062,32 @@ pub(crate) fn copy_type_cached(
         return cached;
     }
 
+    // A node that is not generic is itself (ctype.ml:751), unless the copy is
+    // partial. An ordinary copy pays one level read and one branch here.
+    if ctx.get_level(ty) != GENERIC_LEVEL {
+        let substituted = match &*ctx.borrow_desc(ty) {
+            TypeDesc::Tsubst(target) => Some(*target),
+            _ => None,
+        };
+        if let Some(target) = substituted {
+            return copy_type_cached(ctx, target, cache);
+        }
+        let Some(partial) = &cache.partial else {
+            return ty;
+        };
+        // `forget` (753-766): it becomes a variable, unless a universal
+        // variable is free in it; then it is copied as a generic one is
+        // (`else generic_level`).
+        if !partial.holds_univar(ty) {
+            let level = if partial.keep { ctx.get_level(ty) } else { ctx.current_level() };
+            return ctx.alloc_type_at_level(TypeDesc::Tvar(None), level);
+        }
+    }
+
     // Match OCaml ctype.ml copy marker handling for recursive variants:
     // if row_more currently carries a temporary marker, reuse the
     // already-registered variant copy directly.
-    if !cache.row_more_markers.is_empty() && ctx.get_level(ty) == GENERIC_LEVEL {
+    if !cache.row_more_markers.is_empty() {
         if let TypeDesc::Tvariant(row0) = &*ctx.borrow_desc(ty) {
             let row_desc = ctx.row_desc(row0);
             let row = row_repr_ref(ctx, &row_desc);
@@ -14504,7 +15102,6 @@ pub(crate) fn copy_type_cached(
 
     // Enum to hold what action to take, avoiding borrow issues.
     enum CopyAction {
-        ReturnSelf,
         NewVar(Option<crate::name::Name>),
         NewUnivar(Option<crate::name::Name>),
         Arrow {
@@ -14537,110 +15134,62 @@ pub(crate) fn copy_type_cached(
             args: super::type_expr::TypeRefList,
         },
         Link(TypeExprRef),
-        Forget(i32),
     }
-
-    let level = ctx.get_level(ty);
 
     // Determine action based on type level and descriptor.
     let action = {
         let desc = ctx.borrow_desc(ty);
-        let partial_forget_level = cache.partial.as_ref().and_then(|partial| {
-            if level == GENERIC_LEVEL {
-                return None;
+        match &*desc {
+            TypeDesc::Tvar(..) => CopyAction::NewVar(None),
+            // btype.ml:508-516 `Tunivar _ as ty -> ty`: the copy keeps
+            // the descriptor.
+            TypeDesc::Tunivar(name) => {
+                CopyAction::NewUnivar(*name)
             }
-            let has_free_univars = partial
-                .free_univars
-                .get(&ty)
-                .is_some_and(|free_univars| !free_univars.is_empty());
-            if has_free_univars {
-                None
-            } else if partial.keep {
-                Some(level)
-            } else {
-                Some(ctx.current_level())
-            }
-        });
+            TypeDesc::Tarrow { args, ret } => CopyAction::Arrow {
+                args: *args,
+                ret: *ret,
+            },
+            TypeDesc::Ttuple(types) => CopyAction::Tuple(*types),
+            TypeDesc::Tconstr {
+                path,
+                args,
 
-        if let TypeDesc::Tlink(target) | TypeDesc::Tsubst(target) = &*desc {
-            CopyAction::Link(*target)
-        } else if let Some(forget_level) = partial_forget_level {
-            CopyAction::Forget(forget_level)
-        } else if level != GENERIC_LEVEL {
-            match &*desc {
-                // OCaml's copy returns identity for all non-generic type nodes.
-                TypeDesc::Tvar(..)
-                | TypeDesc::Tunivar(..)
-                | TypeDesc::Ttuple(_)
-                | TypeDesc::Tobject { .. }
-                | TypeDesc::Tvariant(_)
-                | TypeDesc::Tpoly { .. }
-                | TypeDesc::Tpackage { .. }
-                | TypeDesc::Tarrow { .. }
-                | TypeDesc::Tfield { .. }
-                | TypeDesc::Tnil
-                | TypeDesc::Tconstr { .. } => CopyAction::ReturnSelf,
-                TypeDesc::Tlink(target) | TypeDesc::Tsubst(target) => CopyAction::Link(*target),
-            }
-        } else {
-            match &*desc {
-                TypeDesc::Tvar(..) => CopyAction::NewVar(None),
-                // btype.ml:508-516 `Tunivar _ as ty -> ty`: the copy keeps
-                // the descriptor.
-                TypeDesc::Tunivar(name) => {
-                    CopyAction::NewUnivar(*name)
-                }
-                TypeDesc::Tarrow { args, ret } => CopyAction::Arrow {
-                    args: *args,
-                    ret: *ret,
-                },
-                TypeDesc::Ttuple(types) => CopyAction::Tuple(*types),
-                TypeDesc::Tconstr {
-                    path,
-                    args,
-
-                    ..
-                } => CopyAction::Constr {
-                    path: *path,
-                    args: *args,
-                },
-                TypeDesc::Tobject { fields } => CopyAction::Object { fields: *fields },
-                TypeDesc::Tfield {
-                    name,
-                    mutability,
-                    typ,
-                    rest,
-                } => CopyAction::Field {
-                    name: *name,
-                    mutability: *mutability,
-                    typ: *typ,
-                    rest: *rest,
-                },
-                TypeDesc::Tnil => CopyAction::Nil,
-                TypeDesc::Tpoly { body, vars } => CopyAction::Poly {
-                    body: *body,
-                    vars: *vars,
-                },
-                TypeDesc::Tvariant(row) => CopyAction::Variant(ctx.row_desc(row)),
-                TypeDesc::Tpackage { path, lids, args } => CopyAction::Package {
-                    path: *path,
-                    lids: *lids,
-                    args: *args,
-                },
-                TypeDesc::Tlink(target) | TypeDesc::Tsubst(target) => CopyAction::Link(*target),
-            }
+                ..
+            } => CopyAction::Constr {
+                path: *path,
+                args: *args,
+            },
+            TypeDesc::Tobject { fields } => CopyAction::Object { fields: *fields },
+            TypeDesc::Tfield {
+                name,
+                mutability,
+                typ,
+                rest,
+            } => CopyAction::Field {
+                name: *name,
+                mutability: *mutability,
+                typ: *typ,
+                rest: *rest,
+            },
+            TypeDesc::Tnil => CopyAction::Nil,
+            TypeDesc::Tpoly { body, vars } => CopyAction::Poly {
+                body: *body,
+                vars: *vars,
+            },
+            TypeDesc::Tvariant(row) => CopyAction::Variant(ctx.row_desc(row)),
+            TypeDesc::Tpackage { path, lids, args } => CopyAction::Package {
+                path: *path,
+                lids: *lids,
+                args: *args,
+            },
+            TypeDesc::Tlink(target) | TypeDesc::Tsubst(target) => CopyAction::Link(*target),
         }
     };
 
     // Execute the action without holding the borrow.
     match action {
-        CopyAction::ReturnSelf => ty,
         CopyAction::Link(target) => copy_type_cached(ctx, target, cache),
-        // ctype.ml:771: `newty2 forget (Tvar None)`, the static constant.
-        CopyAction::Forget(level) => ctx.alloc_type_at_level(
-            TypeDesc::Tvar(None),
-            level,
-        ),
         CopyAction::NewVar(name) => {
             if let Some(arg) = cache.param_subst.and_then(|subst| subst.arg_for(ctx, ty)) {
                 cache.nodes.insert(ty, arg);
@@ -14663,9 +15212,6 @@ pub(crate) fn copy_type_cached(
         // recursive references can reuse the same node.
         structural => {
             let placeholder = ctx.new_type(TypeDesc::Tvar(None));
-            if level != GENERIC_LEVEL {
-                ctx.set_level(placeholder, level);
-            }
             cache.nodes.insert(ty, placeholder);
             let copied_desc = match structural {
                 CopyAction::Arrow { args, ret } => {
@@ -14801,7 +15347,10 @@ pub(crate) fn copy_type_cached(
                     // the row (a binder of an enclosing `Tpoly`) keeps its
                     // copy.
                     let copied_more = cache.nodes.get(more).copied();
-                    let mut more_copy = match ctx.get_desc(more).into_desc() {
+                    let more_desc = ctx.get_desc(more).into_desc();
+                    let over_variable = copied_more.is_none()
+                        && matches!(more_desc, TypeDesc::Tvar(_) | TypeDesc::Tunivar(_));
+                    let mut more_copy = match more_desc {
                         _ if let Some(copied) = copied_more => copied,
                         TypeDesc::Tconstr { .. } | TypeDesc::Tnil => {
                             copy_type_cached(ctx, more, cache)
@@ -14810,22 +15359,14 @@ pub(crate) fn copy_type_cached(
                             if keep {
                                 more
                             } else {
-                                let fresh = ctx.new_var(name);
-                                if more_level != GENERIC_LEVEL {
-                                    ctx.set_level(fresh, more_level);
-                                }
-                                fresh
+                                ctx.new_var(name)
                             }
                         }
                         TypeDesc::Tunivar(name) => {
                             if keep {
                                 more
                             } else {
-                                let fresh = ctx.new_univar(name);
-                                if more_level != GENERIC_LEVEL {
-                                    ctx.set_level(fresh, more_level);
-                                }
-                                fresh
+                                ctx.new_univar(name)
                             }
                         }
                         TypeDesc::Tsubst(target) | TypeDesc::Tlink(target) => {
@@ -14833,47 +15374,15 @@ pub(crate) fn copy_type_cached(
                         }
                         _ => copy_type_cached(ctx, more, cache),
                     };
+                    // PR#6163 (ctype.ml:825-830): a row over a constructor is
+                    // fixed, before the test that opens a row. The copy of a
+                    // variable is never one.
+                    let fixed = row.row_fixed
+                        || !over_variable
+                            && matches!(&*ctx.get_desc(ctx.repr(more_copy)), TypeDesc::Tconstr { .. });
                     let mut opened_row = None;
-                    if cache.partial.as_ref().is_some_and(|partial| !partial.keep) {
-                        let has_reither = row.row_fields.iter().any(|(_, field)| {
-                            matches!(
-                                super::btype::row_field_repr(ctx, field),
-                                crate::types::type_expr::RowField::Reither { .. }
-                            )
-                        });
-                        let variant_has_free_univars = cache
-                            .partial
-                            .as_ref()
-                            .and_then(|partial| partial.free_univars.get(&ty))
-                            .is_some_and(|free_univars| !free_univars.is_empty());
-                        if row.row_closed
-                            && !row.row_fixed
-                            && !variant_has_free_univars
-                            && has_reither
-                        {
-                            if more == ctx.repr(more_copy) {
-                                let fresh = ctx.new_var(None);
-                                let lv = if keep {
-                                    ctx.get_level(more)
-                                } else {
-                                    ctx.current_level()
-                                };
-                                ctx.set_level(fresh, lv);
-                                more_copy = fresh;
-                            }
-                            let mut row_opened = row.clone();
-                            row_opened.row_fields.retain(|(_, field)| {
-                                !matches!(
-                                    super::btype::row_field_repr(ctx, field),
-                                    crate::types::type_expr::RowField::Reither { .. }
-                                )
-                            });
-                            row_opened.row_more = more_copy;
-                            row_opened.row_closed = false;
-                            row_opened.row_fixed = false;
-                            row_opened.row_name = None;
-                            opened_row = Some(row_opened);
-                        }
+                    if let Some(partial) = cache.partial.as_ref().filter(|partial| !partial.keep) {
+                        opened_row = partial_row(ctx, partial, ty, row, fixed, more, &mut more_copy);
                     }
                     let marker_tuple = ctx.new_generic_type(TypeDesc::Ttuple(
                         ctx.new_type_list(&[more_copy, placeholder]),
@@ -14890,23 +15399,7 @@ pub(crate) fn copy_type_cached(
                         },
                     );
                     let row_for_copy = opened_row.as_ref().unwrap_or(row);
-                    let mut row_copy =
-                        copy_row_cached(ctx, row_for_copy, true, keep, more_copy, cache);
-
-                    // OCaml ctype.ml PR#6163: promote copied rows to fixed when
-                    // copied row_more is a constructor.
-                    if !row_copy.row_fixed {
-                        let more_desc = ctx.get_desc(ctx.repr(more_copy));
-                        let more_is_constr = matches!(&*more_desc, TypeDesc::Tconstr { .. });
-                        if more_is_constr {
-                            row_copy.row_fixed = true;
-                            for (_, field) in row_copy.row_fields.iter_mut() {
-                                if let RowField::Reither { matched, .. } = field {
-                                    *matched = true;
-                                }
-                            }
-                        }
-                    }
+                    let row_copy = copy_row_cached(ctx, row_for_copy, fixed, keep, more_copy, cache);
                     TypeDesc::Tvariant(ctx.new_row_desc(row_copy))
                 }
                 CopyAction::Package { path, lids, args } => {
@@ -14921,11 +15414,7 @@ pub(crate) fn copy_type_cached(
                         args: ctx.new_type_list(&args_copy),
                     }
                 }
-                CopyAction::ReturnSelf
-                | CopyAction::NewVar(_)
-                | CopyAction::NewUnivar(..)
-                | CopyAction::Link(_)
-                | CopyAction::Forget(_) => unreachable!(),
+                CopyAction::NewVar(_) | CopyAction::NewUnivar(..) | CopyAction::Link(_) => unreachable!(),
             };
             ctx.set_desc(placeholder, copied_desc);
             placeholder
@@ -14933,7 +15422,49 @@ pub(crate) fn copy_type_cached(
     }
 }
 
-/// Copy a row descriptor.
+/// What `partial = Some (_, false)` does to row `row` of variant `ty`
+/// (ctype.ml:833-864), apart from the ordinary copy. `fixed` is its flag after
+/// PR#6163, `more` its row variable and `more_copy` that one's copy.
+///
+/// EVERY row of the copy, opened or not, ends in a variable of its own (836-843):
+/// a copy that kept the source's would let two matches on one value refine one
+/// row. The answer is the row opened, or `None` when it is not (849-863).
+#[cold]
+#[inline(never)]
+fn partial_row(
+    ctx: &TypeContext,
+    partial: &CopyPartial,
+    ty: TypeExprRef,
+    row: &RowDesc,
+    fixed: bool,
+    more: TypeExprRef,
+    more_copy: &mut TypeExprRef,
+) -> Option<RowDesc> {
+    if more == *more_copy {
+        *more_copy = ctx.new_var(None);
+        ctx.set_level(*more_copy, ctx.get_level(more));
+    }
+    let is_either = |field: &RowField| matches!(super::btype::row_field_repr(ctx, field), RowField::Reither { .. });
+    let opens = row.row_closed
+        && !fixed
+        && !partial.holds_univar(ty)
+        && row.row_fields.iter().any(|(_, field)| is_either(field));
+    opens.then(|| RowDesc {
+        row_fields: row.row_fields.iter().filter(|(_, field)| !is_either(field)).cloned().collect(),
+        row_more: *more_copy,
+        row_closed: false,
+        row_fixed: false,
+        row_name: None,
+    })
+}
+
+/// Copy a row descriptor (OCaml `Btype.copy_row`, compiler/ml/btype.ml:366-379).
+/// `fixed` is the flag of the copy.
+///
+/// A field that `row_field_repr` resolves to `Rpresent None` or `Rabsent` is
+/// copied as the row holds it (`| _ -> fi`): a resolved conjunctive field
+/// stays conjunctive in the copy, which is what `variant_is_subtype` reads.
+/// One call costs one step per field plus the copies of its types.
 fn copy_row_cached(
     ctx: &TypeContext,
     row: &RowDesc,
@@ -14946,8 +15477,14 @@ fn copy_row_cached(
         row_fields: row
             .row_fields
             .iter()
-            .map(|(label, field)| {
-                let field = super::btype::row_field_repr(ctx, field);
+            .map(|(label, stored)| {
+                let field = match stored {
+                    RowField::Rpresent(None) | RowField::Rabsent => {
+                        return (label.clone(), stored.clone());
+                    }
+                    RowField::Rpresent(Some(_)) => stored.clone(),
+                    RowField::Reither { .. } => super::btype::row_field_repr(ctx, stored),
+                };
                 let copied = match field {
                     RowField::Rpresent(Some(ty)) => {
                         RowField::Rpresent(Some(copy_type_cached(ctx, ty, cache)))
@@ -14963,21 +15500,21 @@ fn copy_row_cached(
                             .iter()
                             .map(|t| copy_type_cached(ctx, *t, cache))
                             .collect(),
-                        matched: if row.row_fixed { fixed } else { matched },
+                        matched: fixed || matched,
                         link: if keep {
                             link
                         } else {
                             ctx.alloc_row_field(None)
                         },
                     },
-                    _ => field,
+                    RowField::Rpresent(None) | RowField::Rabsent => stored.clone(),
                 };
                 (label.clone(), copied)
             })
             .collect(),
         row_more: more,
         row_closed: row.row_closed,
-        row_fixed: row.row_fixed && fixed,
+        row_fixed: fixed,
         row_name: row.row_name.as_ref().map(|(path, types)| {
             (
                 *path,
@@ -15336,12 +15873,7 @@ fn nondep_type_rec(
 
     let desc = ctx.get_desc(ty).into_desc();
     let new_desc = match &desc {
-        TypeDesc::Tconstr {
-            path,
-            args,
-            abbrev,
-
-        } => {
+        TypeDesc::Tconstr { path, args, .. } => {
             if path.is_free(mid) {
                 let normalized_path = env.normalize_path_prefix(ctx, path);
                 if normalized_path != *path && !normalized_path.is_free(mid) {
@@ -15360,56 +15892,11 @@ fn nondep_type_rec(
                     cache.insert(ty, result);
                     return Some(result);
                 }
-                // Expand the abbreviation — this is the key operation.
-                // OCaml: expand_abbrev env (newty2 ty.level ty.desc)
-                //
-                let expanded = {
-                    // Prefer direct env lookup for types through the functor
-                    // parameter. OCaml's expand_abbrev uses Env.find_type here;
-                    // using the generic abbreviation cache first can preserve a
-                    // stale self-manifest and fail to eliminate the dependency.
-                    let decl = env.lookup_type(path).ok()?;
-                    // `Env.find_type_expansion` (compiler/ml/env.ml:944-956):
-                    // a private abstract abbreviation without a constructor
-                    // row cannot be expanded, so the dependency stays.
-                    if decl.type_manifest.is_some_and(|body| {
-                        decl.type_private == PrivateFlag::Private
-                            && matches!(decl.type_kind, super::TypeKind::TypeAbstract)
-                            && !super::btype::has_constr_row(ctx, body)
-                    }) {
-                        return None;
-                    }
-                    if let Some(manifest) = decl.type_manifest {
-                        let params = &decl.type_params;
-                        if params.len() == args.len() {
-                            // Substitute params -> args in manifest
-                            let expanded = subst_with_memo(
-                                ctx,
-                                env,
-                                ty,
-                                proper_abbrevs(ctx, path, ctx.type_list(args), *abbrev),
-                                PrivateFlag::Public,
-                                AbbrevDefinition {
-                                    params: params.into(),
-                                    body: manifest,
-                                },
-                                ctx.type_list(args),
-                            );
-                            Some(expanded)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                }
-                .or_else(|| {
-                    // Fall back to the general expand_head machinery for
-                    // aliases that are not directly represented in the local
-                    // module signature.
-                    let temp = ctx.new_generic_type(desc);
-                    try_expand_head(ctx, env, temp)
-                });
+                // `expand_abbrev env (newty2 ty.level ty.desc)`
+                // (compiler/ml/ctype.ml:4428-4437).
+                let copy = ctx.new_type(desc);
+                ctx.set_level(copy, ctx.get_level(ty));
+                let expanded = try_expand_head(ctx, env, copy);
                 match expanded {
                     Some(expanded) => {
                         let expanded = ctx.repr(expanded);
@@ -15488,21 +15975,31 @@ fn nondep_type_rec(
                 .row_fields
                 .iter()
                 .map(|(label, field)| {
-                    let repr_field = super::btype::row_field_repr(ctx, field);
+                    // OCaml copies the row with `copy_row … true row true`
+                    // (ctype.ml:4459, btype.ml:366-379): a field resolved to
+                    // `Rpresent None` or `Rabsent` is kept as the row held
+                    // it, and a conjunction keeps its reference.
+                    let repr_field = match field {
+                        super::type_expr::RowField::Rpresent(None)
+                        | super::type_expr::RowField::Rabsent => {
+                            return Some((label.clone(), field.clone()));
+                        }
+                        super::type_expr::RowField::Rpresent(Some(_)) => field.clone(),
+                        super::type_expr::RowField::Reither { .. } => {
+                            super::btype::row_field_repr(ctx, field)
+                        }
+                    };
                     let new_field = match repr_field {
                         super::type_expr::RowField::Rpresent(Some(ty)) => {
                             super::type_expr::RowField::Rpresent(Some(nondep_type_rec(
                                 ctx, env, mid, ty, cache,
                             )?))
                         }
-                        super::type_expr::RowField::Rpresent(None) => {
-                            super::type_expr::RowField::Rpresent(None)
-                        }
                         super::type_expr::RowField::Reither {
                             constant,
                             types,
                             matched,
-                            ..
+                            link,
                         } => {
                             let new_types: Option<Vec<_>> = types
                                 .iter()
@@ -15511,11 +16008,12 @@ fn nondep_type_rec(
                             super::type_expr::RowField::Reither {
                                 constant,
                                 types: new_types?,
-                                matched,
-                                link: super::type_expr::RowFieldRef::null(),
+                                matched: row.row_fixed || matched,
+                                link,
                             }
                         }
-                        super::type_expr::RowField::Rabsent => super::type_expr::RowField::Rabsent,
+                        super::type_expr::RowField::Rpresent(None)
+                        | super::type_expr::RowField::Rabsent => field.clone(),
                     };
                     Some((label.clone(), new_field))
                 })
@@ -15676,7 +16174,9 @@ pub fn nondep_type_decl(
         type_attributes: decl.type_attributes.clone(),
         type_immediate: decl.type_immediate,
         type_representation: decl.type_representation,
-        type_path: decl.type_path,
+        // The path a declaration was read at names it no longer once the
+        // parameter is gone; the item is then its own name.
+        type_path: decl.type_path.filter(|path| !path.is_free(mid)),
         type_shape: decl.type_shape.clone(),
         type_inlined_types: decl.type_inlined_types.clone(),
     })
@@ -16314,6 +16814,63 @@ mod tests {
     }
 
     #[test]
+    fn variance_reaches_a_parameter_ten_thousand_constructors_deep() {
+        // `option<...option<'a => unit>...>`, 10,000 options deep: the
+        // contravariance of `'a` is found, each node entered once. The walk
+        // recurses, so it runs on a 64 MB stack, a quarter of a build
+        // worker's (rewatch/src/build/pools.rs:17, 256 MB) and an eighth of
+        // `bsc`'s compiler thread (compiler-rust/src/cli/bsc.rs:156, 512 MB).
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                let ctx = TypeContext::new(std::sync::Arc::new(IdGenerator::new()));
+                let env = crate::types::initial_env(&ctx);
+                let param = ctx.new_var(None);
+                let unit = ctx.new_constr(crate::types::predef::path_unit(), vec![]);
+                let mut ty = ctx.new_arrow_simple(param, unit);
+                for _ in 0..10_000 {
+                    ty = ctx.new_constr(crate::types::predef::path_option(), vec![ty]);
+                }
+                let mut visited = HashMap::new();
+                compute_variance_rec(&ctx, &env, &mut visited, Variance::covariant(), ty);
+                assert_eq!(visited.len(), 10_000 + 3);
+                let found = visited[&ctx.repr(param)];
+                assert!(found.mem(VarianceFlag::Neg) && !found.mem(VarianceFlag::Pos));
+            })
+            .expect("spawn")
+            .join()
+            .expect("the walk ends");
+    }
+
+    #[test]
+    fn two_types_three_thousand_constructors_deep_unify() {
+        // `option<...option<int>...>` twice, 3,000 options deep, as distinct
+        // nodes: they unify, as in OCaml, past the 2,048 levels the
+        // recursion once stopped at. On a 64 MB stack, a quarter of a build
+        // worker's.
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                let ctx = TypeContext::new(std::sync::Arc::new(IdGenerator::new()));
+                let env = crate::types::initial_env(&ctx);
+                let deep = || {
+                    let mut ty = ctx.new_constr(crate::types::predef::path_int(), vec![]);
+                    for _ in 0..3_000 {
+                        ty = ctx.new_constr(crate::types::predef::path_option(), vec![ty]);
+                    }
+                    ty
+                };
+                let (left, right) = (deep(), deep());
+                let mut state = UnifyState::new();
+                state.set_env(&env);
+                assert!(unify(&ctx, &mut state, left, right).is_ok());
+            })
+            .expect("spawn")
+            .join()
+            .expect("the unification ends");
+    }
+
+    #[test]
     fn occurs_checks_agree_beyond_the_quick_walk_budget() {
         let ctx = TypeContext::new(std::sync::Arc::new(IdGenerator::new()));
         let needle = ctx.new_var(None);
@@ -16359,6 +16916,87 @@ mod tests {
         // Every required label is an existing one: no lookup, one merge step each.
         assert_eq!(completed.map(|completed| completed.len()), Some(10_000));
         assert_eq!(steps, 10_000);
+    }
+
+    /// A closed row with one `Reither` tag, not fixed, at `level`.
+    fn closed_either_row(ctx: &TypeContext, level: i32, more: TypeExprRef) -> TypeExprRef {
+        let ty = ctx.new_generic_type(TypeDesc::Tvariant(ctx.new_row_desc(RowDesc {
+            row_fields: vec![(
+                "A".into(),
+                RowField::Reither {
+                    constant: true,
+                    types: Default::default(),
+                    matched: false,
+                    link: ctx.alloc_row_field(None),
+                },
+            )]
+            .into(),
+            row_more: more,
+            row_closed: true,
+            row_fixed: false,
+            row_name: None,
+        })));
+        ctx.set_level(ty, level);
+        ty
+    }
+
+    fn row_of(ctx: &TypeContext, ty: TypeExprRef) -> RowDesc {
+        let TypeDesc::Tvariant(row) = &*ctx.get_desc(ctx.repr(ty)) else {
+            panic!("expected a variant");
+        };
+        ctx.row_desc(*row).clone()
+    }
+
+    /// `instance ~partial:false` (compiler/ml/ctype.ml:744-887): a node that
+    /// is not generic but holds a universal variable is copied as a generic
+    /// one (764), not shared; its row is not opened (851) and ends in a new
+    /// variable at the level of the source's (836-843).
+    #[test]
+    fn a_partial_copy_copies_what_holds_a_universal_variable() {
+        let ctx = TypeContext::new(std::sync::Arc::new(IdGenerator::new()));
+        let univar = ctx.new_univar(None);
+        ctx.set_level(univar, 1);
+        let more = ctx.new_var(None);
+        ctx.set_level(more, 1);
+        let row = closed_either_row(&ctx, 1, more);
+        let mut desc = row_of(&ctx, row);
+        let mut fields = desc.row_fields.to_vec();
+        fields.push(("B".into(), RowField::Rpresent(Some(univar))));
+        desc.row_fields = fields.into();
+        ctx.set_desc(row, TypeDesc::Tvariant(ctx.new_row_desc(desc)));
+        let copy = instance_partial(&ctx, row, false);
+        assert_ne!(ctx.repr(copy), row);
+        let copied = row_of(&ctx, copy);
+        assert!(copied.row_closed && copied.row_fields.len() == 2);
+        let end = ctx.repr(copied.row_more);
+        assert_ne!(end, more);
+        assert_eq!(ctx.get_level(end), 1);
+    }
+
+    /// PR#6163 (compiler/ml/ctype.ml:825-830): a row over a constructor is
+    /// fixed before the test that opens a row (849-852), so it keeps its
+    /// `Reither` tags; over a variable the same row is opened.
+    #[test]
+    fn a_partial_copy_does_not_open_a_row_over_a_constructor() {
+        let ctx = TypeContext::new(std::sync::Arc::new(IdGenerator::new()));
+        let path = Path::pident(crate::ident::Ident::create_persistent("t"));
+        for constructor in [true, false] {
+            let more = ctx.new_generic_type(if constructor {
+                TypeDesc::Tconstr {
+                    path,
+                    args: ctx.new_type_list(&[]),
+                    abbrev: ctx.alloc_abbrev_nil(),
+                }
+            } else {
+                TypeDesc::Tvar(None)
+            });
+            let row = closed_either_row(&ctx, GENERIC_LEVEL, more);
+            let copied = row_of(&ctx, instance_partial(&ctx, row, false));
+            assert_eq!(
+                (copied.row_fields.len(), copied.row_closed, copied.row_fixed),
+                if constructor { (1, true, true) } else { (0, false, false) }
+            );
+        }
     }
 
     #[test]
@@ -16409,6 +17047,93 @@ mod tests {
         assert!(ctx.trace_gadt_instances());
         ctx.reset_trace_gadt_instances(outer);
         assert!(!ctx.trace_gadt_instances());
+    }
+
+    /// After an inclusion check of two packages the pairs of the open body
+    /// are forgotten (ctype.ml:3089, 3358); a body entered then sees none
+    /// and adds its own, and the exit of the body open at the forgetting
+    /// puts its pairs back (ctype.ml:1675-1678). Forgetting is one store
+    /// whatever the number of pairs.
+    #[test]
+    fn forgotten_univar_pairs_come_back_at_the_exit_of_their_body() {
+        let ctx = TypeContext::new(std::sync::Arc::new(IdGenerator::new()));
+        let env = Env::empty();
+        let scope = |n: usize| {
+            let left: Vec<_> = (0..n).map(|_| ctx.new_univar(None)).collect();
+            let right: Vec<_> = (0..n).map(|_| ctx.new_univar(None)).collect();
+            let bodies = (ctx.new_tuple(left.clone()), ctx.new_tuple(right.clone()));
+            let vars = (ctx.new_type_list(&left), ctx.new_type_list(&right));
+            (left, right, bodies, vars)
+        };
+        let enter = |univars: &mut UnivarPairs, (b1, b2): (TypeExprRef, TypeExprRef), (v1, v2)| {
+            univars
+                .enter(&ctx, &env, b1, ctx.type_list(v1), b2, ctx.type_list(v2))
+                .expect("no binder escapes")
+        };
+        let (outer_l, outer_r, outer_bodies, outer_vars) = scope(10_000);
+        let (inner_l, inner_r, inner_bodies, inner_vars) = scope(1);
+        let mut univars = UnivarPairs::default();
+        let outer = enter(&mut univars, outer_bodies, outer_vars);
+        univars.forget();
+        assert!(!univars.unify(&ctx, outer_l[0], outer_r[0]));
+        let inner = enter(&mut univars, inner_bodies, inner_vars);
+        assert!(univars.unify(&ctx, inner_l[0], inner_r[0]));
+        assert!(!univars.unify(&ctx, outer_l[1], outer_r[1]));
+        univars.leave(inner);
+        assert!(!univars.unify(&ctx, outer_l[1], outer_r[1]));
+        univars.leave(outer);
+        assert!(univars.pairs.is_empty() && univars.floor == 0);
+        let outer = enter(&mut univars, outer_bodies, outer_vars);
+        assert!(univars.unify(&ctx, outer_l[2], outer_r[2]));
+        univars.leave(outer);
+    }
+
+    /// What a `unify_univar` after a package check may read does not
+    /// depend on how many pairs were forgotten: with 1,000 and with 10,000
+    /// bodies forgotten, a variable of a forgotten body is refused after
+    /// reading the two entries of the one body entered since.
+    #[test]
+    fn univar_lookup_after_forgetting_reads_only_later_bodies_at_ten_thousand() {
+        let steps_after_forgetting = |bodies: usize| {
+            let ctx = TypeContext::new(std::sync::Arc::new(IdGenerator::new()));
+            let env = Env::empty();
+            let mut univars = UnivarPairs::default();
+            let enter = |univars: &mut UnivarPairs| {
+                let (l, r) = (ctx.new_univar(None), ctx.new_univar(None));
+                let (vl, vr) = (ctx.new_type_list(&[l]), ctx.new_type_list(&[r]));
+                univars
+                    .enter(&ctx, &env, l, ctx.type_list(vl), r, ctx.type_list(vr))
+                    .expect("no binder escapes");
+                (l, r)
+            };
+            let (first_l, first_r) = enter(&mut univars);
+            for _ in 1..bodies {
+                enter(&mut univars);
+            }
+            univars.forget();
+            let (late_l, late_r) = enter(&mut univars);
+            let mut paired = true;
+            let steps = crate::tc::steps::scope(|| paired = univars.unify(&ctx, first_l, first_r));
+            assert!(!paired);
+            assert!(univars.unify(&ctx, late_l, late_r));
+            assert_eq!(univars.pairs.len(), 2 * bodies + 2);
+            steps
+        };
+        assert_eq!(steps_after_forgetting(1_000), 2);
+        assert_eq!(steps_after_forgetting(10_000), 2);
+    }
+
+    #[test]
+    fn univar_pair_state_sizes() {
+        // The floor is one word in each state that holds universal pairs.
+        // Returned in registers: nearly no expansion clashes.
+        assert_eq!(std::mem::size_of::<Expansion>(), 16);
+        assert_eq!(std::mem::size_of::<Result<TypeExprRef, HeadClash>>(), 16);
+        assert_eq!(std::mem::size_of::<UnivarPairs>(), 56);
+        assert_eq!(std::mem::size_of::<UnivarScopeMark>(), 24);
+        // 128 and 72 bytes on trunk.
+        assert_eq!(std::mem::size_of::<UnifyState>(), 136);
+        assert_eq!(std::mem::size_of::<SubtypeAcc>(), 80);
     }
 
     #[test]
@@ -16472,6 +17197,47 @@ mod tests {
         // `row_field_repr` joins the conjunctions along the link
         // (btype.ml `row_field_repr_aux`): both sides' 5,000 payloads.
         assert_eq!(types.len(), 10_000);
+    }
+
+    /// The heads `0, 1, ..., tail - 1`, then the cycle of `cycle` heads after
+    /// them: how many expansions [`HeadCycle`] looks at before it closes, or
+    /// `None` within `most`.
+    fn expansions_until_closed(tail: u32, cycle: u32, most: u32) -> Option<u32> {
+        let head = |at: u32| {
+            TypeExprRef(if at < tail { at } else { tail + (at - tail) % cycle })
+        };
+        let mut heads = HeadCycle::starting_at(head(0));
+        (1..=most).find(|&at| heads.closes_at(head(at)))
+    }
+
+    #[test]
+    fn a_cycle_of_heads_is_found_within_its_bound() {
+        for tail in 0..40 {
+            for cycle in 1..40 {
+                let bound = 2 * (tail + 1).max(cycle) + cycle;
+                let found = expansions_until_closed(tail, cycle, bound);
+                assert!(found.is_some(), "tail {tail}, cycle {cycle}, bound {bound}");
+                // Not before a head was met twice.
+                assert!(found >= Some(tail + cycle));
+            }
+        }
+        // Ten times the heads, ten times the expansions at most.
+        for heads in [1_000, 10_000] {
+            assert!(expansions_until_closed(0, heads, 3 * heads).is_some());
+            assert!(expansions_until_closed(heads, 1, 2 * heads + 3).is_some());
+        }
+    }
+
+    #[test]
+    fn a_chain_of_heads_without_a_cycle_is_never_closed() {
+        for heads in [1_000, 10_000] {
+            let mut found = Some(0);
+            let steps = crate::tc::steps::scope(|| {
+                found = expansions_until_closed(heads + 1, 1, heads)
+            });
+            assert_eq!(found, None);
+            assert_eq!(steps, u64::from(heads));
+        }
     }
 
     #[test]

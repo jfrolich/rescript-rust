@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure declined units from full builds; fail if any corpus/reason count rises.
+"""Measure the units the new checker declines, from full builds, by reason.
 
   python3 scripts/tc_coverage.py --rescript rewatch/target/debug/rescript --write
   python3 scripts/tc_coverage.py --rescript rewatch/target/debug/rescript
@@ -7,7 +7,21 @@
 
 Counts are actual checker entries, not a source-file census. Dependencies compiled
 by a corpus count in that corpus, except the runtime, measured separately.
-Only labels and counts are stored: private source paths never enter the ratchet.
+
+tc_coverage.txt has one line per corpus and reason: `<corpus> <reason> <count>`.
+tc_coverage_units.txt has one per unit of a corpus of this repository:
+`<corpus> <reason, or Checked> <path>`. Those are the units that were there when
+the counts were written, so a file added since is known to be new. It fails only when
+
+- a unit that was checked to its end declines now, whatever others gained, or
+- a unit declines for a reason that has no line in tc_coverage.txt, of any corpus.
+
+Everything else is printed as "record these", with the command that does, and
+passes: a unit that is checked now, one that declines for another reason, a new
+file. So several builders can gain units at once. A gain is held only once it is
+recorded: a unit that is not listed as checked can be lost unseen. A unit that is
+gone is not counted. A corpus outside the repository (`--corpus`) has counts only,
+never paths, so only its reasons are held.
 """
 import argparse
 from collections import Counter
@@ -18,42 +32,143 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parent.parent
-RECORD = re.compile(r"^debug: tc-declined (\w+) (.+)$", re.MULTILINE)
-REASONS = {"NotBuilt"}
+RECORD = re.compile(r"^debug: tc-(declined \w+|checked|refused|failed) (.+)$", re.MULTILINE)
+CHECKED = "Checked"
+# The variants of `Declined` (compiler-rust/src/tc/mod.rs), in their order;
+# `tc::tests::the_ratchet_knows_every_reason` compares the two.
+REASONS = [
+    "Arity",
+    "Expression",
+    "RecordRest",
+    "Labels",
+    "Jsx",
+    "Exhaustiveness",
+    "Template",
+    "Dict",
+    "Async",
+    "Loop",
+    "Raw",
+    "Try",
+    "VariantExpression",
+    "ObjectExpression",
+    "Coercion",
+    "Newtype",
+    "Pack",
+    "Module",
+    "RecursiveModule",
+    "ModuleType",
+    "Open",
+    "Include",
+    "Exception",
+    "ExtensionItem",
+    "WarningAttribute",
+    "CalleeRule",
+    "Interface",
+    "GadtConstructor",
+    "PrivateRow",
+    "ExtensibleType",
+    "Unboxed",
+    "VariantRuntime",
+    "InlineRecord",
+    "RecordSpread",
+    "VariantSpread",
+    "Reexport",
+    "PrivateType",
+    "ObjectType",
+    "PolyVariantType",
+    "PolyType",
+    "PackageType",
+    "ExtensionType",
+    "AbstractModule",
+    "FunctorApplication",
+    "AliasedLocalType",
+    "MissingType",
+    "ModulePath",
+    "ExpansionLimit",
+    "RecordAttribute",
+    "DeprecatedType",
+    "RuntimeAnnotation",
+    "FfiExternal",
+    "DerivedItem",
+]
 
 
-def counts(output, exclude=None):
-    """O(log bytes); reject unrecognized reasons; count diagnostic reruns once."""
-    result = Counter()
-    seen = set()
-    for reason, unit in RECORD.findall(output):
-        if reason not in REASONS:
+def answers(output, exclude=None):
+    """The answer of each unit, by path. O(bytes). A unit checked again (a
+    diagnostic rerun) has one answer; an unknown reason, two answers, or a unit
+    the new checker refuses in a build that succeeds are errors."""
+    result = {}
+    for answer, unit in RECORD.findall(output):
+        kind, _, reason = answer.partition(" ")
+        if kind == "checked":
+            reason = CHECKED
+        elif kind != "declined":
+            raise ValueError(f"the new checker {kind} a unit of a build that succeeds: {unit}")
+        elif reason not in REASONS:
             raise ValueError(f"unknown decline reason: {reason}")
-        if (reason, unit) in seen:
-            continue
-        seen.add((reason, unit))
-        if exclude is None or not Path(unit).resolve().is_relative_to(exclude):
-            result[reason] += 1
-    if not seen:
+        if result.setdefault(unit, reason) != reason:
+            raise ValueError(f"two answers for {unit}: {result[unit]}, {reason}")
+    if not result:
         raise ValueError("no checker entries: check executable and verbose logging")
+    if exclude is not None:
+        result = {unit: reason for unit, reason in result.items()
+                  if not Path(unit).resolve().is_relative_to(exclude)}
     return result
 
 
-def read_baseline(path):
+def counts(units):
+    """Units by reason; a checked unit has none."""
+    return Counter(reason for reason in units.values() if reason != CHECKED)
+
+
+def read_counts(path):
     result = {}
     for line in path.read_text().splitlines():
         corpus, reason, count = line.split()
-        key = (corpus, reason)
-        if key in result or reason not in REASONS or int(count) < 0:
+        if (corpus, reason) in result or reason not in REASONS or int(count) < 1:
             raise ValueError("invalid coverage baseline")
-        result[key] = int(count)
+        result[corpus, reason] = int(count)
     return result
 
 
-def increases(baseline, measured):
-    return [(corpus, reason, baseline.get((corpus, reason), 0), count)
-            for (corpus, reason), count in sorted(measured.items())
-            if count > baseline.get((corpus, reason), 0)]
+def read_units(path):
+    """The units that were there, by corpus: path to answer."""
+    result = {}
+    for line in path.read_text().splitlines():
+        corpus, reason, unit = line.split(" ", 2)
+        units = result.setdefault(corpus, {})
+        if unit in units or reason not in (*REASONS, CHECKED):
+            raise ValueError("invalid list of units")
+        units[unit] = reason
+    return result
+
+
+def compare(before, before_units, corpus, measured):
+    """What a corpus lost, and what else changed. Lost: (unit, Checked, reason) for
+    one that was checked, (reason, 0, units) for a reason without a line. Changed:
+    how many units went from one answer to another, or are new; for a corpus of
+    which only the counts are known (`before_units` is None), the counts that
+    differ. `before` has the counts of every corpus. O(units)."""
+    known = {reason for _, reason in before}
+    now = counts(measured)
+    lost = [(reason, 0, count) for reason, count in sorted(now.items()) if reason not in known]
+    if before_units is None:
+        was = {reason: count for (label, reason), count in before.items() if label == corpus}
+        return lost, [f"{reason} {was.get(reason, 0)} -> {now.get(reason, 0)}"
+                      for reason in sorted(was.keys() | now.keys())
+                      if was.get(reason, 0) != now.get(reason, 0)]
+    moved = Counter()
+    for unit, answer in sorted(measured.items()):
+        was = before_units.get(unit, "new")
+        if was == CHECKED != answer:
+            lost.append((unit, CHECKED, answer))
+        elif was != answer:
+            moved[was, answer] += 1
+    return lost, [f"{was} -> {answer}: {count}" for (was, answer), count in sorted(moved.items())]
+
+
+def lines_of(units):
+    return sum(Path(unit).read_bytes().count(b"\n") for unit in units)
 
 
 def main():
@@ -82,21 +197,43 @@ def main():
         # change a project count; runtime has its own measured corpus.
         runtime = args.runtime.resolve()
         exclude = None if Path(project).resolve() == runtime else runtime
-        for reason, count in counts(build.stdout + build.stderr, exclude).items():
-            measured[label, reason] = count
+        units = answers(build.stdout + build.stderr, exclude)
+        for reason, count in sorted(counts(units).items()):
             print(f"{label} {reason} {count}")
-    baseline = read_baseline(args.file) if args.file.exists() else {}
+        checked = [unit for unit, reason in units.items() if reason == CHECKED]
+        print(f"{label}: {len(checked)} of {len(units)} units checked, "
+              f"{lines_of(checked)} of {lines_of(units)} lines")
+        if args.corpus is None:
+            units = {Path(unit).resolve().relative_to(ROOT).as_posix(): reason
+                     for unit, reason in units.items()}
+        measured[label] = units
+    before = read_counts(args.file) if args.file.exists() else {}
+    listed = args.file.with_name(args.file.stem + "_units.txt")
+    before_units = read_units(listed) if listed.exists() else {}
     if args.write:
         # Updating one corpus preserves the others, including an unavailable private corpus.
-        labels = {label for label, _ in corpora}
-        baseline = {key: n for key, n in baseline.items() if key[0] not in labels}
-        baseline.update(measured)
-        args.file.write_text("".join(f"{c} {r} {n}\n" for (c, r), n in sorted(baseline.items())))
+        before = {key: n for key, n in before.items() if key[0] not in measured}
+        before.update({(label, reason): n for label, units in measured.items()
+                       for reason, n in counts(units).items()})
+        args.file.write_text("".join(f"{c} {r} {n}\n" for (c, r), n in sorted(before.items())))
+        if args.corpus is None:
+            before_units.update(measured)
+            listed.write_text("".join(f"{c} {reason} {unit}\n" for c, units in sorted(before_units.items())
+                                      for unit, reason in sorted(units.items())))
         return 0
-    regressions = increases(baseline, measured)
-    for corpus, reason, before, after in regressions:
-        print(f"coverage regression: {corpus} {reason} {before} -> {after}", file=sys.stderr)
-    return int(bool(regressions))
+    failed = changed = False
+    for label, units in measured.items():
+        lost, changes = compare(before, before_units.get(label), label, units)
+        for what, was, now in lost:
+            failed = True
+            print(f"coverage regression: {label} {what} {was} -> {now}", file=sys.stderr)
+        for change in changes:
+            changed = True
+            print(f"record these: {label} {change}")
+    if changed:
+        corpus = "".join(f" --corpus {label}=PATH" for label, _ in corpora) if args.corpus else ""
+        print(f"with: python3 scripts/tc_coverage.py --rescript PATH{corpus} --write")
+    return int(failed)
 
 
 if __name__ == "__main__":

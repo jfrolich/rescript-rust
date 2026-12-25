@@ -63,6 +63,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 name.push('_');
                 name.push_str(self.arena.vars.name(param).as_str());
                 let copy = self.fresh_variable(&name);
+                self.arena.vars.flags[copy.index()].0 |= crate::bir::VarFlags::LOOP_PARAM;
                 name.clear();
                 self.tail_name = name;
                 self.tail_copies[param.index()] = Some(copy);
@@ -187,8 +188,8 @@ mod tests {
     /// `f(x, y)` whose body nests `depth` conditionals through their
     /// continuing branch: `if (x && y) { next level } else if (x) { throw
     /// level } else { return 0 }`, the innermost level being `f(y, x)`.
-    /// Each level is R6 with a guard (`if (x) throw level`) followed by a
-    /// return: `merge_tail_guard` merges at every level.
+    /// Each level is R6 with a guard (`if (x) throw level`) and a return in
+    /// its other branch.
     fn guard_chain(depth: usize) -> (crate::lambda::arena::LamArena, crate::lambda::arena::Lam) {
         use crate::lambda::lam_constant::Constant;
         use crate::lambda::lam_primitive::Primitive as P;
@@ -239,41 +240,8 @@ mod tests {
         }
     }
 
-    /// The `if`s whose else-block has a statement: the merged guards of
-    /// `guard_chain`, where no other `if` has one. One step per row.
-    fn merged_guards(b: &crate::bir::Bir) -> usize {
-        use crate::bir::{NodeId, Op, View};
-        (0..b.nodes.len())
-            .filter(|&index| b.nodes[index].op() == Op::SIf)
-            .filter(|&index| {
-                let View::SIf { else_: Some(block), .. } = b.view(NodeId(index as u32)) else { return false };
-                matches!(b.view(block), View::SBlock { statements } if !statements.is_empty())
-            })
-            .count()
-    }
-
     #[test]
-    fn a_chain_of_merged_guards_moves_each_statement_once() {
-        // The merge is taken: two levels are two guards with an else.
-        let (a, root) = guard_chain(2);
-        let input = crate::bir::bridge::import_lambda(&a, root).unwrap();
-        let root = input.root;
-        let mut state = State::new(input);
-        let output = state.probe(Cx::value(), root).unwrap();
-        let lowered = state.complete(Cx::value(), output);
-        // An `if` whose else-block has a statement is a merged guard: no
-        // other `if` of this program has one.
-        let dump = lowered.program.arena.dump();
-        let merged = dump
-            .lines()
-            .filter(|line| line.contains(" SIf {"))
-            .filter(|line| {
-                let block = line.split("else_: Some(NodeId(").nth(1).and_then(|rest| rest.split(')').next()).expect("an else");
-                let row = dump.lines().find(|row| row.starts_with(&format!("n{block} "))).expect("the else-block");
-                !row.contains("statements: []")
-            })
-            .count();
-        assert_eq!(merged, 2, "{dump}");
+    fn a_chain_of_tail_conditionals_moves_each_statement_once() {
         let steps = |depth: usize| {
             let (a, root) = guard_chain(depth);
             let input = crate::bir::bridge::import_lambda(&a, root).unwrap();
@@ -282,10 +250,6 @@ mod tests {
             let output = state.probe(Cx::value(), root).unwrap();
             let out = state.realize(Cx::value(), output);
             assert!(out.value.is_some());
-            // The merge is taken at every level, at every size: the steps
-            // below are those of a chain that merged, not of one that
-            // stopped merging above some depth.
-            assert_eq!(merged_guards(&state.arena), depth, "depth {depth}");
             (crate::bir::lower::js::Js::steps(&state.js), state.statements.scanned as u64, state.tail_body_statements as u64)
         };
         let (one, two, ten) = (steps(1_000), steps(2_000), steps(10_000));
@@ -524,6 +488,43 @@ mod tests {
             assert_eq!(calls, 1, "the protected self call must remain inside try");
             assert_eq!(jumps, usize::from(handler_recurses));
             b.validate(Some(lowered.program.root)).unwrap();
+        }
+    }
+
+    /// lam_compile.ml:113 `change_tail_type_in_try`: a static catch in the
+    /// body of a `try` takes the form with an `exit` variable, in a function
+    /// that is compiled as a loop too.
+    #[test]
+    fn a_static_catch_in_the_try_of_a_loop_takes_the_exit_form() {
+        use crate::lambda::arena::LamArena;
+        use crate::lambda::lam_constant::Constant;
+        for finally in [false, true] {
+            let mut a = LamArena::new();
+            let (f, x) = (ident("f", 1), ident("x", 2));
+            let (test, raise) = (a.var(x), a.static_raise(1, &[]));
+            let argument = a.var(x);
+            let kept = call(&mut a, x, &[argument]);
+            let caught = a.if_raw(test, raise, kept);
+            let handler = a.const_(Constant::int(1));
+            let protected = a.static_catch(caught, 1, &[], handler);
+            let argument = a.const_(Constant::int(0));
+            let jump = call(&mut a, f, &[argument]);
+            let guarded = if finally {
+                let last = a.var(x);
+                let last = call(&mut a, x, &[last]);
+                a.try_finally(protected, last)
+            } else {
+                a.try_(protected, ident("exn", 3), jump)
+            };
+            // With `finally` the jump is the other branch.
+            let body = if finally {
+                let test = a.var(x);
+                a.if_raw(test, guarded, jump)
+            } else {
+                guarded
+            };
+            let root = wrap(&mut a, f, &[x], body);
+            super::super::oracle_tests::compare(a, root);
         }
     }
 

@@ -1,0 +1,1 @@
+- Keep both branches of a two-way `switch` that assign the same record field, object property or array item, as the OCaml compiler does. Only assignments to one local variable are merged into `x = test ? a : b`.

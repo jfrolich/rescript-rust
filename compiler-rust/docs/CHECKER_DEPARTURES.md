@@ -128,6 +128,7 @@ checker witness.
 | E2 | REACHED, NO DIFFERENCE SEEN | 6 |
 | E3 | REACHED, NO DIFFERENCE SEEN | 6 |
 | E4 | WITNESS, FIXED | 6 |
+| E5 | WITNESS, FIXED | 16 |
 
 ## D1 — REACHED, NO DIFFERENCE SEEN
 
@@ -2882,6 +2883,117 @@ let f = (a, b) => {
 
 ```
 
+## E5 — WITNESS, FIXED: coercions that read a row's fields as the row holds them
+
+OCaml decides a coercion of a closed polymorphic variant to `string` or `int`
+with `Ctype.variant_is_subtype` (`compiler/ml/ctype.ml:4062`), a hook that
+`compiler/core/bs_conditional_initial.ml:34` fills with
+`Matching_polyfill.variant_is_subtype` (`compiler/core/matching_polyfill.ml:29-49`).
+It matches each field AS THE ROW HOLDS IT: `(name, (Rabsent | Rpresent None))`.
+A conjunctive field (`Reither`) that a later unification resolved to present
+through its reference is neither, so the coercion is refused. The coercion to
+a declared variant reads its fields the same way
+(`compiler/ml/variant_coercion.ml:238-240`).
+
+### Witness
+
+Through the OCaml compiler and a release build of trunk at `1035093aea`:
+
+| Program | OCaml | Rust before |
+| --- | --- | --- |
+| A `let f = x => { let _ = switch x { \| #a => 1 \| #b => 2 }; let _ = [x, #a]; let _ = [x, #b]; (x :> string) }` | `Type [#a \| #b] is not a subtype of string` | accepted |
+| B as A with one tag `#a` | `Type [#a] is not a subtype of string` | accepted |
+| C `let f = (x: [< #a \| #b]) => { let _ = [x, #a]; let _ = [x, #b]; (x :> string) }` | `Type [#a \| #b] is not a subtype of string` | accepted |
+| D as A with `#1`, `#2` and `(x :> int)` | `Type [#1 \| #2] is not a subtype of int` | accepted |
+| E `let f = (x: [#a \| #b]) => (x :> string)` | accepted | accepted |
+| F as A without the arrays | `Type [< #a \| #b] is not a subtype of string` | same text |
+
+### Cause as traced
+
+Two ports read through a reference where OCaml reads the field itself.
+
+1. `variant_row_is_subtype_of_primitive` (`compiler-rust/src/types/ctype.rs`)
+   read every field through `btype::row_field_repr`. For A, B and D the row
+   at the coercion holds `Reither` fields whose references hold
+   `Rpresent None` (printed from both compilers' row at the coercion); OCaml
+   sees `Reither` and refuses, the port saw `Rpresent None` and accepted.
+2. For C the row at the coercion held `Rpresent None` itself in Rust, where
+   OCaml's holds a resolved `Reither`. `x` has a generic type (the pattern
+   constraint is generalized), so each use is an instance, and OCaml's
+   `Btype.copy_row` (`compiler/ml/btype.ml:366-379`) matches
+   `row_field_repr fi` but returns `fi` itself in its last arm (`| _ -> fi`):
+   a resolved conjunction stays a conjunction in the copy. The port,
+   `copy_row_cached`, returned the resolved field.
+
+### Fixed
+
+- `b20ede26d`: `variant_row_is_subtype_of_primitive` matches the field
+  itself (A, B, D).
+- `ea6837ff2`: `copy_row_cached` keeps a field resolved to `Rpresent None`
+  or `Rabsent` as the row held it, and the PR#6163 promotion marks only the
+  conjunctions the copy rebuilt (C).
+- `033d00f66`: `can_coerce_polyvariant_to_variant` keeps a field only when
+  the row holds `Rpresent None` (audit row b1).
+- `ba6d81e4c`: the arm of a polymorphic variant against a declared variant
+  reads the row descriptor without `row_repr` (audit row b2).
+- `2902c68e9`: the target of a variant-to-primitive coercion is read as
+  `Typeopt.is_base_type` reads it, through `scrape_ty` (audit row a).
+- `96dfb5aad`: an unboxed constructor with a payload that is not `string`
+  matches no polymorphic variant tag (audit row c1).
+
+Fixtures (expected files from the OCaml compiler):
+`variant_to_primitive_coercion_{match_resolved,match_one_tag,annotated_upper_bound,numeric}`,
+`polyvariant_to_variant_coercion_{match_resolved,annotated_upper_bound,extended_row}`,
+`polyvariant_to_unboxed_variant_coercion_payload_name` under
+`tests/build_tests/super_errors/fixtures`, and
+`tests/tests/src/variant_to_primitive_coercion_accepted.res` for the accepted
+forms.
+
+### Audit of the sibling sites
+
+| Place | OCaml | Rust (before) | Verdict | Program, OCaml / Rust before |
+| --- | --- | --- | --- | --- |
+| hook `variant_is_subtype`, fields | `matching_polyfill.ml:35 row_fields = (name, (Rabsent \| Rpresent None)) :: rest;` | `matches!(btype::row_field_repr(ctx, field), Rabsent \| Rpresent(None))` | DIFFERS, fixed | A, B, D: refused / accepted |
+| `Btype.copy_row` | `btype.ml:371 match row_field_repr fi with` … `378 \| _ -> fi` | `copy_row_cached`: `_ => field` (the resolved one) | DIFFERS, fixed | C: refused / accepted |
+| a: first field, empty row | `matching_polyfill.ml:38 if Ext_string.is_valid_hash_number name` … `49 \| _ -> false` | `numeric_row` from the first field, `None => false` | SAME | E and D's numeric form agree |
+| a: target | `typeopt.ml:171 match scrape env ty with 172 \| Tconstr (p, _, _) -> Path.same p base_ty_path` | `type_expr_path_same`: no expansion, no arguments | DIFFERS, fixed | `type t = private string` in a module, `(x :> M.t)`; `@unboxed type r = {s: string}`, `(x :> r)`: accepted / refused. `type t<'a> = string` agreed (the earlier arms expand a public abbreviation) |
+| b1: fields | `variant_coercion.ml:238 match field with 239 \| Rpresent None -> Some label` | `matches!(btype::row_field_repr(ctx, field), Rpresent(None))` | DIFFERS, fixed | A, B, C with `type t = \| @as("a") A \| @as("b") B`: refused / accepted |
+| b2: closed flag | `ctype.ml:4039 \| Tvariant {row_closed = true; row_fields}, Tconstr (_, [], _)` | `row_repr(ctx, &ctx.row_desc(row)).row_closed` | DIFFERS, fixed | `(x, y: [#a \| #b]) => { let _ = [x, #a]; let _ = [x, y]; (x :> t) }`: refused / accepted |
+| c1: unboxed payload in b | `variant_coercion.ml:266 match (unboxed, c.cd_args) with 267 \| true, Cstr_tuple [{desc = Tconstr (p, _, _)}] -> 268 Path.same p Predef.path_string` | `string` payload matches, any other falls back to the name | DIFFERS, fixed | `@unboxed type t = Int(int) \| @as("x") X`, `(v: [#Int]) :> t`: refused / accepted |
+| c2: variant to primitive | `variant_coercion.ml:58 match args with 59 \| Cstr_tuple [{desc = Tconstr (p, [], _)}] when unboxed ->` | `CstrTuple(args) if args.len() == 1 && unboxed` (any payload) | DIFFERS, fixed | `@unboxed type t = Arr(array<string>) \| @as("x") X`, `(v: t) :> string`: both refuse; OCaml explains "The constructor Arr of variant t has a payload, but the variant itself is not unboxed…", Rust prints no explanation |
+| c3: primitive to unboxed variant | `variant_coercion.ml:42 match args with 43 \| Cstr_tuple [{desc = Tconstr (p, [], _)}] -> path_is_same_fn p` | `type_expr_path_same` (arguments empty, no expansion) | SAME | `type s = string; @unboxed type t = S(s) \| I(int)`, `(x: string) :> t`: both refuse, same text; `S(string)` both accept |
+| c4: private abbreviation | `ctype.ml:3705 \| Tconstr (p1, _, _), _ when generic_private_abbrev env p1 -> 3706 subtype_rec env trace (expand_abbrev_opt env t1) t2 cstrs` | `try_expand_head_with_mode(Optimize)` (whole head) | SAME | `type b = private string; type a = private b`, `(x: M.a) :> M.b` and `:> string`: both accept |
+| c5: into a private type | `ctype.ml:3707 \| _, Tconstr _ when coerces_into_private_type env t1 t2 ->` | `coerces_into_private_type` over `extract_concrete_typedecl` | SAME | `type q = {a: int}`, `(x: q) :> M.r` with `M.r` private: both refuse, same text |
+| c6: records, variants | `ctype.ml:1297 let ty = 1298 try try_expand_once env ty with Cannot_expand -> raise Not_found` | `extract_concrete_typedecl`: `try_expand_head` | SAME | `{x, y} :> {x}` both accept; abstract `M.a :> b` both refuse; `type c = a` (variant) `:> b` both accept |
+| c7: `nondep_type` copy | `ctype.ml:4459 let row = copy_row (nondep_type_rec env id) true row true more' in` | `nondep_type_rec`: every field through `row_field_repr`, link reset | DIFFERS, fixed | `module F = (X: {}) => { let g = x => { let _ = switch x { \| #a => 1 }; let _ = [x, #a]; x } }; module N = F({}); let h = x => (N.g(x) :> string)`: refused / accepted |
+| c8: `copy_sep` copy | `ctype.ml:1068 let row = copy_row copy_rec fixed' row keep more' in` | `copy_sep_row`: `_ => field` (the resolved one) | SAME (not reached) | `type r = {f: 'a. ([< #a] as 'a) => string}` agreed; `copy_sep` copies declared polymorphic types, whose conjunctions are not yet resolved |
+| c9: `Subst.typexp` copy | `subst.ml:213 let row = copy_row (typexp_rec s) true row (not dup) more' in` | `subst_identity_copy_rec` | SAME | A's row through `F(A)` and through a second module of a package: both refuse / both accept |
+| d: other hooks | `bs_conditional_initial.ml:37 Parmatch.print_res_pat := Pattern_printer.print_pattern;` `38 Printtyp.print_res_poly_identifier := …` and `Matching.*` (lines 28-33) | | SAME (no row) | they take a pattern (`Tpat_variant (label, p_opt, _row_desc)` ignores the row), a string or Lambda |
+
+### Fixed later
+
+- c7, `93f62d80d`: `nondep_type_rec` keeps a resolved field as the row held
+  it and a conjunction's reference, as `copy_row … true` does (fixture
+  `variant_to_primitive_coercion_anonymous_functor_argument`; the forms
+  `module N = F({type t = int})` with a result that mentions `X.t` refuse
+  in both too).
+- c2, `46250ff4e`: the unboxed case takes only a payload that is a
+  constructor without arguments (variant_coercion.ml:59); fixture
+  `variant_to_primitive_coercion_unboxed_payload_with_arguments`.
+
+### The other copies of a row
+
+| Rust function | OCaml call it ports | Keeps a resolved field as held |
+| --- | --- | --- |
+| `copy_row_cached` | `Ctype.copy` (ctype.ml:868, `copy_row copy true row keep more'`) | yes, since `ea6837ff2` |
+| `copy_sep_row` | `Ctype.copy_sep` (ctype.ml:1068) | no; not reached: `copy_sep` copies declared polymorphic types (`instance_poly`), whose conjunctions no unification has resolved; `type r = {f: 'a. ([< #a] as 'a) => string}` agrees |
+| `nondep_type_rec` | `Ctype.nondep_type_rec` (ctype.ml:4459) | yes, since `93f62d80d` |
+| `subst_identity_copy_rec` | `Subst.typexp` (subst.ml:213) | no; agrees on every program tried: a named functor argument `F(A)` with and without a result mentioning `X.t`, `include M`, `module N = M`, a value used from another file (OCaml's `normalize_type` puts the resolved fields in the saved signature) |
+| `copy_type_deep` | the substitution of a functor's result (`Subst.modtype`, subst.ml:213 for its rows) | no; agrees on the same programs |
+| `normalize_type_rec` | `Ctype.normalize_type_rec` (ctype.ml:4334-4356, `\| _ -> f`, the resolved field) | resolves, as OCaml does |
+| `make_fixed_univars` | `Typecore.make_fixed_univars` (`\| _ -> p`, the field as held) | yes |
+| `copy_lookup_type_expr_with_paths`, `substitute_type_params` | path and parameter substitution of the port (no OCaml copy of its own) | yes: match the stored field |
+
 ## Reachability measurement
 
 No instrumentation rebuild was used. The release ELF retains local symbols;
@@ -3250,7 +3362,7 @@ of this report.
 | U3 | Immediately before surely_univar_free in occur_univar (2278). |
 | U4 | Start of the nonempty equal-binder-count Tpoly arm in moregen (10202). |
 | U5 | The successful name-equal Tunivar row-tail arm in moregen_row (9883). This marker does not cover the name-unequal rejection arm. |
-| U6 | Start of the nonempty equal-binder-count Tpoly arm in equal_type_exprs_without_renaming_rec (11409). |
+| U6 | Start of the nonempty equal-binder-count Tpoly arm in eqtype (11409). |
 | U7 | After successful occur and before update_level_checked in moregen_occur (9758). |
 | U8 | After both remq calls, before lowering in unify_row_field (9347). |
 | U9 | subtype_rec fallback (6372), guarded by both operands being Tpackage. |
@@ -4695,7 +4807,7 @@ stderr:
 
 ### U6 — WITNESS
 
-An implementation/interface record declaration comparison must require equality of a quantified field, reaching equal_type_exprs_without_renaming_rec (11401–11418) rather than only value inclusion. Comparing alpha-renamed field binders then tests Rust's name comparison against OCaml eqtype's scoped pairing (3268–3272).
+An implementation/interface record declaration comparison must require equality of a quantified field, reaching eqtype (11401–11418) rather than only value inclusion. Comparing alpha-renamed field binders then tests Rust's name comparison against OCaml eqtype's scoped pairing (3268–3272).
 
 All six candidates hit U6. U6-1 rejects alpha-renaming only in Rust; its interface prebuild succeeds on both invocations.
 
@@ -4703,7 +4815,7 @@ Smallest witness found: **U6-1** (full source and both outputs below).
 
 #### Fixed
 
-Cause: `equal_type_exprs_without_renaming_rec` compared binder counts and
+Cause: `eqtype` compared binder counts and
 universal-variable names (`ctype.rs:11401-11418` before the fix), where
 OCaml's `eqtype` enters the binders as pairs (`ctype.ml:3268-3272`, from an
 empty `univar_pairs`, 3362). `7a0be2705` gives `EqtypeState` a
@@ -9474,6 +9586,343 @@ puts locally abstract types on `Pexp_fun`), so no program reaches it.
   in OCaml. u01 (a local module's type escaping through the argument) is
   refused earlier by the `let module` check in both, and u02 (an existential)
   by the subtype check; no program reached it. Not changed.
+
+### U12 - the inclusion check of two packages inside a polymorphic type forgets the universal pairs
+
+Found while fixing: OCaml refuses a coercion or an annotation between two
+polymorphic types whose body holds packages of two module types with the
+same items, `S` and `T`, followed by a universal variable of the same body;
+the Rust compiler accepted them and wrote JavaScript. Every program below
+starts with `module type T = { type t  let x: t }` and the same `S` (H), with
+`type t` only (A), or with no items (E), each item on a line of its own;
+commands as in "Scope, calibration and reproducibility" of the second round,
+units with an interface as its U6 recipe says.
+
+| # | program (`L`, the right side names `T`) | OCaml | Rust before | Rust after |
+|---|---|---|---|---|
+| 1 | H `(o: {"f": L}) => (o :> {"f": R})`, `L = 'a. (module(S with type t = int), 'a)` | refused | accepted | refused, same text |
+| 2 | H coercion, `'a. (module(S with type t = int), 'a, 'a)` | refused | accepted | refused, same text |
+| 3 | H coercion, `'a. (module(S), 'a)` | refused | accepted | refused, same text |
+| 4 | A coercion, `'a. (module(S), 'a)` | refused | accepted | refused, same text |
+| 5 | A coercion, `'a. (module(S with type t = int), 'a)` | refused | accepted | refused, same text |
+| 6 | H coercion, `'a. ('a, module(S with type t = int))` | accepted | accepted | accepted |
+| 7 | H coercion, `(module(S with type t = int), int)` | accepted | accepted | accepted |
+| 8 | H coercion, `'a. 'a => module(S with type t = int)` | accepted | accepted | accepted |
+| 9 | E coercion, `'a. (module(S), 'a)` | accepted | accepted | accepted |
+| 10 | H `(o: {"f": L}): {"f": R} => o`, `'a. (module(S), 'a)` | refused | accepted | refused, same text |
+| 11 | H annotation, `'a. (module(S), 'a) => unit` | refused | accepted | refused, same text |
+| 12 | H annotation, `'a. ('a, module(S))` | accepted | accepted | accepted |
+| 13 | H annotation, `(module(S), int)` | accepted | accepted | accepted |
+| 14 | E annotation, `'a. (module(S), 'a)` | accepted | accepted | accepted |
+
+Programs 1-5, 10 and 11 differed; 6-9 and 12-14 agreed before and after. In
+10 both print the left type with `T` where the source says `S`: the package
+node was linked to the right one before the tuple failed. Fifty-six further
+programs, each run as a coercion (with `with type t = int`) and as an
+annotation, agree after the fixes: the package as an arrow's parameter, in a
+nested tuple, in `option<_>`, in an object and in `array<_>` (an invariant
+argument), each with the universal variable after it (refused; Rust accepted
+all before) and before it (accepted by both); two packages then a variable
+(refused); `('a, module(S), 'a)` (accepted); a body inside a body:
+`'a. ({"g": 'b. ('b, module(S))}, 'a)` (accepted: the exit of the inner body
+puts the outer pairs back), `'a. ({"g": 'b. (module(S), 'b)}, 'a)` and
+`'a. (module(S), {"g": 'b. ('b, 'a)})` (refused; Rust accepted before),
+`'a. (module(S), {"g": 'b. ('b, 'b)})` (accepted: a body entered after the
+emptying adds its own pairs); the same module type on both sides (no check
+runs: accepted); module types whose only item is a module with a value
+(refused) or with no item, an abstract module type item, a functor item
+(accepted: no value, type or extension constructor is compared);
+`'a. module(S with type t = 'a)` (the coercion is refused by both, as its
+trial unifies the two universal variables with no pairs; the annotation is
+accepted by both) and `'a. (module(S with type t = 'a), 'a)`; record types
+`r1 = {f: 'a. (module(S), 'a)}`, `r2` with `T`: the coercion `(o :> r2)` is
+refused by both after the fix and was accepted before, the annotation is
+refused by both and the Rust compiler printed a coercion hint OCaml does not
+print (its hint check is the same subtyping); a record type with itself
+(accepted). With an interface: a value `let v: {"f": 'a. (module(S), 'a)}`
+against `T` (`moregen`'s package arm), a record field
+`type r = {f: 'a. (module(S), 'a)}` (`Ctype.equal` from `compare_records`),
+a manifest `type u = {"f": 'a. (module(S), 'a)}` and one with the package in
+an inner body are refused by OCaml and were accepted by the Rust compiler;
+the same with the variable first, with the inner body first, with the same
+module type, and with module types without items are accepted by both.
+Module types whose only item is an extension constructor `type e += A`
+(refused by OCaml as an annotation and as a coercion; the Rust compiler
+accepted both before) agree after the fix.
+
+The subtyping walk in OCaml reaches the pairs of a record field when two
+record types of the same representation meet in its `Tconstr` arm: their
+field types are walked with `subtype_list` on the walk's own constraints
+(compiler/ml/ctype.ml:3995), so a polymorphic field enters the `Tpoly` arm
+of `subtype_rec` (4067-4072) as an object's field does. The unification of
+two different record types fails at their paths and reaches no field; its
+`Tpoly` arm (`enter_poly`, 2414-2415) and package arm (2416-2424) are met
+only by types that hold the fields themselves, as in the programs above.
+
+#### Fixed
+
+- `ac8408ccc`: OCaml keeps the pairs in one global (ctype.ml:1682-1683);
+  `enter_poly` (1656-1679) saves it at entry and restores it at exit. The
+  inclusion check of two packages (`!package_subtype`, typemod.ml:1224-1236,
+  from `unify_package`, ctype.ml:2172-2180, the package arms of `unify`
+  2418, `moregen` 2967, `eqtype` 3250, and from the subtyping trial,
+  4091-4092) runs `Ctype.moregeneral` for a value and `Ctype.equal` for a
+  type or an extension constructor (includecore.ml:47, 571-584, 726), which
+  set it to `[]` (ctype.ml:3089, 3358), and the trial unifies each completed
+  pair with the public `unify` (2769-2773), which does the same. A trace of
+  both compilers at the pair `('a, 'a)` after the package showed the list
+  empty in OCaml and two entries in Rust (`univars_unify`,
+  `compiler-rust/src/types/ctype.rs`, before the fix): the Rust walks hold
+  their pairs in their own state (`UnifyState`, the subtyping accumulator,
+  the `moregen` and `eqtype` runs) and the relations of the inclusion check
+  start from their own. Now each of those states keeps a floor in its list
+  (`forget_univar_pairs`, ctype.rs:1225); `package_subtype`
+  (typemod.rs:8656) also says whether its check compared a value, type or
+  extension constructor (a count `includemod` raises where OCaml calls those
+  relations, includemod.rs:2656, 3358, 4978); `unify_package`
+  (ctype.rs:8355) passes it on and the package arms raise the floor
+  (ctype.rs:9541, 11005, 12220); `subtype_package` (ctype.rs:6790) raises
+  it after a trial that unified a pair or compared an item, after the
+  accepted constraints were recorded with the pairs before the trial
+  (ctype.ml:4083) and before the constraint of a failed trial (4100). A
+  polymorphic body restores at its exit the floor it saw at entry
+  (`unify_enter_poly`, `UnivarPairs::leave`, the `Tpoly` arm of
+  `subtype_rec`), and its escape test reads only the pairs above the floor
+  (ctype.ml:1664-1668). The invariant-argument children of `subtype_rec`
+  hand their floor back, as they share OCaml's global. Fixtures: the
+  super_errors `package_univar_pairs_*`, the super_errors_multi
+  `package_univar_pairs_value` and `package_univar_pairs_record_field`, and
+  `tests/tests/src/package_univar_pairs_{accepted,shapes,interface}`.
+- `ba06b60a0`: the manifests of two type declarations are compared by
+  `includemod`'s own walk (`type_exprs_equal_for_inclusion_inner`), where
+  OCaml calls `Ctype.equal` (includecore.ml:154-157); the walk matched
+  universal variables by name whatever its package arm had done (a trace
+  showed the package arm, then the universal variables, of the manifest
+  walk). The walk now keeps a flag beside its pairs (`ManifestWalk`,
+  includemod.rs:4423) that the package arm sets when the inclusion check
+  compared an item (4659) and each polymorphic body restores at its exit.
+  Fixtures: the super_errors_multi `package_univar_pairs_manifest` and
+  `package_univar_pairs_manifest_inner_body`.
+  Superseded: `includemod` no longer has a walk of its own. It calls
+  `ctype::equal` where includecore.ml calls `Ctype.equal`, and the list of
+  universal pairs is that of `equal` (`EqtypeState::univars`). The walk,
+  `ManifestWalk` and `ForgottenUnivars` below are deleted; the fixtures stay.
+
+- `24f95b9af` (found in review): OCaml's coercion between two variant
+  types probes each constructor's arguments with `subtype_list` on the
+  walk's own constraints (ctype.ml:3934-3935; inline records 3900-3901),
+  and a polymorphic-variant walk that raises `Exit` leaves the walk as it
+  was (4035-4038); the one global stays emptied after the probe. A trace
+  showed OCaml's list empty after the probe and the `'a` constraint
+  unified with no pairs, where the Rust probe's copy of the accumulator
+  (`probe = cstrs.clone()`, `row_cstrs`) had raised its floor and the
+  walk kept two entries. The walk now takes the floor of the copy back
+  (one store). `type a = A(module(S))`, `type b = A(module(T))` and
+  `(o :> {"f": 'a. (b, 'a)})` from `'a. (a, 'a)` are refused as by OCaml,
+  with more constructors, with the package in the second constructor and
+  with an inline record. Fixtures: the super_errors
+  `package_univar_pairs_coerce_variant_*`.
+- `841ee5c3d` (found in review): in `Ctype.equal` a body entered after the
+  emptying puts its own pairs in front of the empty list (`enter_poly`,
+  ctype.ml:1656-1672, from the arm at 3264-3265), and a `Tpoly` without
+  binders is no body (3262-3263). `ManifestWalk` kept one flag set inside
+  such a body (a trace showed `forgotten=true` at the inner `('b, 'b)`
+  where OCaml's `unify_univar` read the inner body's 2 entries), so
+  `type u = {"f": 'a. (module(S), {"g": 'b. ('b, 'b)})}` against the same
+  with `T` was refused where OCaml and trunk accept it. The walk now keeps,
+  from the first check on, the left binders of the bodies entered since
+  and the index from which they pair (`ForgottenUnivars`); its table of
+  related pairs answers first, as OCaml's `eqtype` does, so
+  `'a. (module(S), {"g": 'b. ('b, module(S), 'b)})` stays accepted. The
+  accepted manifests are in `tests/tests/src/package_univar_pairs_interface`.
+
+Every place in `compiler-rust/src/types` where a walk that holds universal
+pairs is copied, rebuilt, snapshotted or run on a state that is thrown away
+or put back:
+
+| site | what is copied or restored | OCaml | emptying inside seen after it in OCaml? | Rust now | program |
+|---|---|---|---|---|---|
+| `subtype_rec`, invariant arguments (`cstrs.child()` twice) | the accumulator, for two probes | `subtype_rec ... [] = []` both ways, ctype.ml:3687-3690 | YES: one global | child's floor handed back | `co_array_after`: refused by both |
+| `subtype_rec`, `Tvariant`/`Tvariant` (`row_cstrs = cstrs.clone()`) | the accumulator, kept on success | `try subtype_row ... with Exit`, 4035-4038 | YES: one global | whole copy kept, or its floor handed back on `Exit` (`24f95b9af`) | none: four shapes tried (an extra field, an arity clash, an open row, a row inside an argument) agree, as the constraint `(t1, t2)` recorded on `Exit` fails on its own; open |
+| `subtype_rec`, variant constructor probes (`probe = cstrs.clone()`, two sites) | the accumulator, length compared | `subtype_list ... cstrs`, 3900-3901, 3934-3935 | YES: one global | floor handed back (`24f95b9af`) | `f2a`, `f2b`, `f2c`, package in the second constructor: refused by both after, accepted by Rust before |
+| `subtype_package` trial (`UnifyState::new()`, type snapshot restored) | a fresh unifier; the type graph put back | public `unify` (2769-2773) at 4091, `Btype.backtrack` at 4093/4097 | YES: `backtrack` puts no list back | the walk's floor raised after the trial | `t01`, `t02`, `t05`, `co_cstr_univar`: refused by both |
+| `force_subtype` (`UnifyState::new()` per constraint) | a fresh unifier holding the constraint's list | `unify_pairs`, 2769-2771, per constraint (4224) | NO: each constraint sets the list (2770) before anything reads it | same | - |
+| `unify3` non-injective arguments in pattern mode (type snapshot, ctype.rs `unify_same_path_constructor_args`) | the type graph only | `let snap = snapshot () in try unify ... with Unify _ -> backtrack snap; reify`, 2369-2373 | YES: `backtrack` puts no list back | the state's floor is not in the snapshot, so it stays | none found: needs a pattern whose polymorphic type holds two packages of different module types under a non-injective constructor; open |
+| `UnifyState::snapshot_backtrack_state` / `restore_backtrack_state` (typecore's pattern backtracking and counter-examples) | unified pairs, mode, env, depth, newtype level; not the pairs or the floor | `Btype.backtrack` in typecore | NO: these wrap whole typer calls, and each public `unify` sets the list at its entry (2773); every body closes before a call returns | floor not restored, as OCaml | - |
+| `update_level` (type snapshot) | levels | `update_level` | NO: runs no relation | - | - |
+| expansion and constraint substitution (`unify_var`, `enforce_constraints`: `UnifyState::new()`) | a fresh unifier | `unify_var` (2748-2766) and `subst` (1109-1130) | NO: they link fresh variables (`Tvar` arm) and never reach a package arm | - | - |
+| `matches`, `moregeneral`, `equal` entries (fresh `UnifyState`, `MoregenState`, `EqtypeState`) | new states | 3163, 3089, 3358 set the list | NO: each starts from `[]` as OCaml's does; none is called while a walk is open except through `!package_subtype` (counted) | - | - |
+| `mcomp` (fresh `McompState`) | new state | 1959-1964 | NO: its package arm runs no check (1952) | - | - |
+| includemod `type_manifest`, one `equal` a step of a private manifest | new state per call | `check_super` calls `Ctype.equal` again (includecore.ml:155-168) | NO: each `Ctype.equal` starts from `[]` (3358) | same | - |
+
+Every row of OCaml's assignments of the global, and how it is reached from
+inside a body `enter_poly` has open:
+
+| ctype.ml | what it does | inside an open body? | Rust |
+|---|---|---|---|
+| 1672 | `enter_poly` puts the body's pairs in front | entry of every body | `push_univar_scope`, saving the floor |
+| 1675, 1678 | `enter_poly` restores the saved list | exit of every body | truncate and restore the floor |
+| 2737 | `unify_gadt` empties it | NO: called by typecore for pattern equations; no ctype walk calls it, through a hook or otherwise | each call has its own state |
+| 2770 | public `unify` empties it | YES: the subtyping trial of two packages (4091); NO through `unify'`/`unify_var` (2748-2766): its two calls reach the `unify` of 2727, which only snapshots; NO through typemod.ml:1806, which is `type_package`, not reachable from `package_subtype`; includecore, includemod, `Matching_polyfill.variant_is_subtype` and `Typeopt` call no `unify` | floor raised by `subtype_package`: programs 1, 2, 5, the constraint over the universal variable |
+| 3089 | outer `moregen` empties it | YES: `!package_subtype` -> `Includemod.modtypes` -> `Includecore.value_descriptions` (includecore.ml:47) | count in `value_descriptions`: programs 1-3, 10-11, the value through an interface |
+| 3358 | outer `eqtype_list` empties it | YES: `!package_subtype` -> `Includecore.type_declarations` (includecore.ml:571-584, and `type_manifest` 92-157) or `extension_constructors` (726) | count in `includecore_type_declarations` and `extension_constructors`: programs 4, 5; the manifest walk: the manifest programs |
+| 4214 | outer `subtype` empties it | NO: called by typecore for a coercion and its hint, never while a ctype walk is open | each call has its own accumulator |
+
+#### Open
+
+- Pattern-mode unification goes on after a package inclusion check that
+  failed (it reifies the constrained types, ctype.ml:2420-2424), so there the
+  emptying of a failed check is read later; the Rust compiler raises the
+  floor whenever the check compared an item, included or not, as OCaml
+  does, but no program reaching two packages of different module types in a
+  pattern's polymorphic type was found, so this is not shown by a program.
+- The two YES rows above without a program (the row walk's `Exit`, the
+  non-injective arguments in pattern mode) are open: the code keeps
+  OCaml's behaviour there, but no program shows it.
+- Not this mechanism, seen while checking the count: the deprecation
+  warning of an item compared by the inclusion check of two packages. It is
+  fixed and recorded in W1 below.
+- `deprecated_inclusion_warning(...)?` (includemod.rs, before the count in
+  `value_descriptions` and `includecore_type_declarations`) returns `Err`
+  only for an invalid string template in a `@deprecated` payload; OCaml's
+  `check_deprecated_inclusion` raises there too (builtin_attributes.ml:122-125
+  through `deprecated_of_attrs`), before `Ctype.moregeneral`, so neither
+  runs the relation. Inside `package_subtype` OCaml's error escapes the
+  compilation (typemod.ml:1235 catches only `Includemod.Error`) where the
+  Rust check reads it as "not included"; `"bad \q escape"` is accepted by
+  both, and no payload that raises was found.
+
+### W1 - a package inclusion check reports the deprecation of an item
+
+Found while fixing U12: OCaml's inclusion check prints a deprecation the
+moment it compares an item that is `@deprecated` on its left side only
+(`Builtin_attributes.check_deprecated_inclusion`, builtin_attributes.ml:122-125,
+through `Location.deprecated`), whatever the check returns afterwards. Under
+`package_subtype` (typemod.ml:1224-1236) the location is `Location.none`, so
+the warning prints the file name and no code frame. The Rust compiler printed
+none of these warnings. Every program below starts with
+`module type T = { type t  let x: t }` and an `S` with the same items and
+`@deprecated("plain")` on `x`, unless it says otherwise. Commands are as in
+"Scope, calibration and reproducibility" of the second round (`bsc -w +A
+-bs-jsx 4 -color never`), and a unit with an interface follows its U6 recipe.
+Each cell compares the exit code, the JavaScript and the whole diagnostic
+text. `w` is the number of `Warning number 3` OCaml prints.
+
+| program | OCaml | w | Rust before | Rust after |
+|---|---|---|---|---|
+| `(o: {"f": 'a. (module(S), 'a)}): {"f": 'a. (module(T), 'a)} => o` | refused | 1 | no warning | same text |
+| the same, deprecated on `T` only | refused | 1 | no warning | same text |
+| the same, deprecated on both | refused | 0 | same text | same text |
+| the same, two deprecated values in `S` | refused | 2 | no warning | same text |
+| `(o: module(S)): module(T) => o` | accepted | 1 | no warning | same text |
+| `(o: module(T)): module(S) => o` | accepted | 1 | no warning | same text |
+| `(o: module(S)): module(T) => o`, `S` with one value more | refused | 3 | 0 warnings | same text |
+| `(o: {"f": module(S)}) => (o :> {"f": module(T)})` | accepted | 1 | no warning | same text |
+| `(o :> {"f": module(S)})` from `{"f": module(T)}` | accepted | 0 | same text | same text |
+| `(o :> {"f": 'a. (module(T), 'a)})` from `'a. (module(S), 'a)` | refused | 1 | no warning | same text |
+| two functions, three uses of `o` | accepted | 3 | no warning | same text |
+| an unused `let` before and after the use | accepted | 1 | no warning | same text, same order |
+| deprecated `type t` and `x` | accepted | 3 | no warning | same text |
+| deprecated constructor `A` | accepted | 1 | no warning | same text |
+| deprecated record type `t` | accepted | 1 | no warning | same text |
+| deprecated record field | accepted | 0 | same text | same text |
+| deprecated extension constructor | accepted | 0 | same text | same text |
+| deprecated `module M: I` | accepted | 1 | no warning | same text |
+| deprecated `module type I` | accepted | 1 | no warning | same text |
+| `module M: J` with a deprecated `v` in `J` against `module M: I` | accepted | 1 | no warning | same text |
+| interface: `let g: module(T) => unit` against `module(S) => unit` (`moregen`) | accepted | 1 | no warning | same text |
+| interface: manifest `type u = module(T)` against `module(S)`, and reversed (`eqtype`) | accepted | 1, 1 | no warning | same text |
+| `X with module M = N`, `N` with a deprecated `v` | accepted | 1 | no warning | same text |
+| the same, `N` without an item of `M`'s type | refused | 0 | same text | same text |
+| `let p: module(T) = module(M)`, `M: S` | accepted | 1 | same text | same text |
+| `@warning("-3")` on the first of two functions | accepted | 1 | no warning | same text |
+| `@warning("-3")` on the expression (two shapes); `@warning("+3")` on it, under `-w +A` and under `@@warning("-3")` (three shapes) | accepted | 0, 0, 1, 1, 1 | first two same text | same text |
+| `@@warning("-3")`, then `@@warning("+3")` before a second function | accepted | 1 | no warning | same text |
+| tests/tests `package_deprecated_inclusion` (.res and .resi) | accepted | 15 | no warning | same text |
+| seven programs on the usage marks below | accepted | 0 | same text | same text |
+
+41 programs in total: 15 agreed before the fix, and all 41 agree after it.
+
+Fixed:
+
+- `f1ef44dad`: the public `Includemod.modtypes` of the Rust compiler
+  collected the warnings of its check into a local list and dropped it. A
+  trace on the first program showed `deprecated_inclusion_warning` returning
+  the warning for `x` and `modtypes` returning `Ok` with one warning dropped,
+  twice. `modtypes` now takes the check's `~loc` (typemod.ml:214, 376/383 and
+  1234) and records its warnings as lookup events. The typer already drains
+  that queue in call order at each report and at each lookup that reports.
+  Its three callers are `package_subtype` (`Location.none`), `with module`
+  and the applicative-functor retyping. The last two were dropping the same
+  warnings, as the `with module` row shows.
+- `e271d3924`: an expression's type clash is reported with a coercion hint
+  that runs `Ctype.subtype` (`print_extra_type_clash_help`,
+  error_message_utils.ml:770). A trace of OCaml on the refused program with
+  one value more showed three package checks: the unification
+  (ctype.ml:2178), then the report's subtyping trial (4092) and the
+  unification of its constraint (4224). Each check prints before the error
+  text. The Rust report recorded the warnings of the last two, and nothing
+  drained them once typing had stopped. The driver's error path now prints
+  them, as it prints the parser warnings of re-parsed snippets, with the
+  warning state the report reads.
+
+What a check with no deprecated item pays: nothing new. Its warning list
+is the empty `Vec` it was before, and recording is a loop over that empty
+list. The queue is touched only when a warning exists, and the error path
+scans it once per error report.
+
+Audit (a): every `check_deprecated_inclusion` call of OCaml's inclusion
+check against its Rust site (`compiler-rust/src/types/includemod.rs`):
+
+| OCaml | Rust | reached under `package_subtype` | program |
+|---|---|---|---|
+| includecore.ml:45, values | `value_descriptions` (2636) | YES | `x` rows above |
+| includecore.ml:424, constructors | `compare_constructors` (3876) | YES | deprecated constructor `A` |
+| includecore.ml:563, type declarations | `includecore_type_declarations` (3348) | YES | deprecated `type t`; deprecated record type |
+| includemod.ml:400, module declarations | `check_paired_signature_items` (2105) | YES | deprecated `module M: I` |
+| includemod.ml:411, module type declarations | `modtype_declarations` (5162) | YES | deprecated `module type I` |
+
+Labels and extension constructors are not checked by OCaml (the three calls
+in includecore.ml are the only ones; `extension_constructors`,
+includecore.ml:711-746, has none), and the Rust check has no site for
+them. Their rows above print no warning in either
+compiler.
+
+Audit (b): the other effects of the check while it runs under
+`package_subtype`. `includecore.ml` and `includemod.ml` call
+`Location.prerr_warning` nowhere and `Builtin_attributes` only through the
+five calls above. Their `Env.mark_*` calls are:
+
+| OCaml | Rust | reached | program | result |
+|---|---|---|---|---|
+| includemod.ml:61 `mark_value_used` | 2634 | YES | inside a module with a signature, `S` and `T` with `let v: int`, used only through `f` | both: one warning 32 (`f`); a value of a module type has no usage check |
+| includemod.ml:70 `mark_type_used` | 3310 | YES | the same with `type t` | both: one warning 32 |
+| includemod.ml:403 `mark_module_used` | 2120 | YES | the same with `module M: I` | both: one warning 32 |
+| includecore.ml:639 `mark_constructor_used` | 3456, 3465 | YES | the same with `type t = A \| B`; without `f`, two warnings 34 | both: the check marks the types used (no 34) |
+| includecore.ml:716 `mark_extension_used` | 5063 | YES | the same with `type e += X` | both: one warning 32 |
+
+Audit (c): how many times and in which order. `unify_package`
+(ctype.ml:2172-2180) asks `!package_subtype` both ways with `&&`; only the
+side with the deprecated item on the left warns, and the second way runs
+only if the first holds. The subtyping trial (4089-4098) asks once.
+`moregen` and `eqtype` reach the same check through `unify_package`. The
+rows on the left, the right and both sides, success and failure, coercion
+and unification, two items, a type item and a value item each print the
+same warnings as OCaml, the same number of times, in the same order and at
+the same location.
+
+Open:
+
+- The parser warnings of snippets that an error report re-parses are
+  printed after the check warnings of the same report. OCaml prints both in
+  call order. No program was found where one report produces both.
+- The second open item of U12 (an invalid string template in a
+  `@deprecated` payload inside `package_subtype`) has a cause of its own and
+  stays open.
+- The warning state is read when the queue drains, not when the check runs
+  (OCaml reads it at `Location.prerr_warning`). The seven scope programs
+  above agree. No program was found where the queue drains after the
+  check's `warning_scope` has closed.
 
 ## Fourth round: modules, aliases and usage marks
 
@@ -29243,3 +29692,710 @@ I9PROBE TY call=1 ty=TypeExprRef(47) desc=Tconstr(myint) level=1005 member=None 
 I9PROBE TY call=1 ty=TypeExprRef(58) desc=Tconstr(unit) level=1005 member=None expanded=false abbrev0=false exp=TypeExprRef(58) exp_desc=Tconstr(unit) exp_level=1005 exp_member=None
 I9PROBE SITE toplevel-unit caught
 ```
+
+## F — bounds the port chose where OCaml runs to the end
+
+The port stops some walks and loops after a number of steps it chose, where
+OCaml's function has no bound. This place starts from one witness, traces its
+cause, and audits every such bound in `compiler-rust/src/types` on trunk
+`2f33ac3d1`. Programs were run with `bsc -w +A -bs-jsx 4 -color never` from
+the repository root through the OCaml compiler (`dune build`, the runtime and
+Belt built with `rescript build-reference`) and through a release build of
+`rescript` (`rescript bsc`); a program that needs a second unit names it. Line
+numbers are trunk's.
+
+### F1 — the witness
+
+A recursive group of 40 types in a chain whose last type is contravariant:
+
+```rescript
+type rec t1<'a> = A1(t2<'a>)
+and t2<'a> = A2(t3<'a>)
+/* ... */
+and t40<'a> = A40('a => unit)
+
+let f = (x: t1<[#a]>) => (x :> t1<[#a | #b]>)
+```
+
+| Program | OCaml | Rust on trunk |
+| --- | --- | --- |
+| the coercion, chain of 10 | refused: `Type t1<[#a]> is not a subtype of t1<[#a \| #b]>` | refused, same text |
+| the coercion, chain of 40 | refused, same text | accepted, `function f(x) { return x; }` |
+| the coercion, chain of 80 | refused | accepted |
+| `t1<+'a>`, chain of 40 | refused: `In this definition, expected parameter variances are not satisfied.` | accepted |
+| `t1<+'a>`, chain of 40 written in reverse order | refused, at `and t1<+'a>` | accepted |
+| `t1<+'a>`, chain of 40, in a module type | refused | accepted |
+| `t1<+'a>`, chain of 40, with `and r = private [> #a]` | refused | accepted |
+| the reverse coercion and `t1<-'a>`, chain of 40 | accepted | accepted, same JavaScript |
+
+Cause. `compute_type_variance_fixpoint` (typemod.rs:7156-7222, four callers)
+ran `for _ in 0..32` and returned what it had. A round computes every
+declaration's variance in an environment holding the previous round's, so it
+carries a variance one link further along a chain whatever the order of the
+declarations; 32 rounds leave the head of a chain of 40 with the null variance
+of its parameter. OCaml's `compute_properties_fixpoint`
+(compiler/ml/typedecl.ml:1383-1428) recomputes until neither the variances nor
+the immediacies change, then checks the `@immediate` attribute of every
+declaration and the required variances. The candidate given with the task was
+the cause.
+
+The immediacy was a second departure of the same function. The port decided it
+while translating each declaration, against the group's placeholders (never
+immediate), checked `@immediate` there, and never recomputed it:
+
+| Program | OCaml | Rust on trunk |
+| --- | --- | --- |
+| `@immediate type rec t = u and u = int` | accepted | refused: `Types marked with the immediate attribute must be non-pointer types like int or bool` |
+| the same through `t = t1`, `t1 = t2`, `t2 = t3`, `t3 = int` | accepted | refused |
+| the same in a module type | accepted | refused |
+| `@immediate type rec t = string and u = list<u>` | refused: `The type abbreviation u is cyclic` | refused at `t`: the immediate attribute |
+| `@immediate type rec t = string and u = missing` | refused: ``This type constructor, `missing`, can't be found.`` | refused at `t`: the immediate attribute |
+
+Fix. One round function recomputes the variance and the immediacy of every
+declaration of the group, and the loop runs until a round changes nothing;
+the `@immediate` check runs once the loop ends, before the variance checks.
+The immediacy starts at the translation's value, which is OCaml's first round
+from `false` (the placeholders are not immediate and the outer environment is
+the same), so a group takes the rounds it took before: `k + 1` for `k` rounds
+that change something. The rows and the immediacies are allocated once and
+updated in place.
+
+Termination. A union only adds flags to a variance row and a variance has
+seven; an immediacy is monotone in the immediacies it reads, so from OCaml's
+start it only turns from false to true. A round that is not the last changes
+one of them, so a group of `n` declarations with `p` parameters in all ends
+within `7p + n + 1` rounds, for any group that can be written. The tests
+`ten_thousand_independent_declarations_take_one_round_and_the_one_that_sees_no_change`
+(two rounds) and `a_chain_runs_one_round_a_link_to_its_end` (101 rounds for
+100 links) count them.
+
+A chain of 4,000 is refused as OCaml refuses it, in the three forms above
+(coercion, mark, mark in reverse order). OCaml takes 43.5 s, 44.6 s and 39.4 s;
+the fixed Rust compiler 17.1 s, 16.2 s and 19.3 s: both run one round a link
+over every declaration.
+
+### F2 — the audit
+
+Searches, over `compiler-rust/src/types/*.rs` on trunk; the second count leaves
+out `#[cfg(test)]` modules:
+
+| Search | Lines | Outside tests |
+| --- | ---: | ---: |
+| `for _ in 0\.\.[0-9_]+\|depth > [0-9]+\|fuel\|MAX_(ROUNDS\|ITER\|DEPTH\|PASSES)` | 46 | 27 |
+| a counter (`depth`, `count`, `budget`, `steps`, `limit`, ...) compared with a constant of two digits or more | 11 | 10 |
+| `\.take\([0-9_]+\)` | 2 | 2 |
+| a numeric `const` | 83 | 81 |
+| a loop or comparison against a named constant (`MAX_*`, `*LIMIT*`) | 8 | 7 |
+| `while` against a constant | 0 | 0 |
+| a budget decremented (`-= 1`, `saturating_sub(1)`) | 8 | 8 |
+| a budget initialised to a constant | 9 | 5 |
+| `depth >=` or `depth ==` a constant | 10 | 9 |
+| comments saying cap, bounded, give up, guard against | 10 | 10 |
+| a fixed array used as a bounded stack (`[T; N]`) | 4 | 4 |
+| a loop over a fixed array's length | 4 | 4 |
+
+Most matches of the wider searches are not bounds on a walk: pool and cache
+sizes (`PAIR_POOL_LIMIT`, `POOL_LIMIT`, `RECENT_LIMIT`), bit layouts and stamps,
+index capacities (`MAX_SHARED_INDEX`), nesting state compared with zero
+(`store_build_depth > 0`, `applicative_functor_body_depth > 0`), and
+`derived.rs:1941`, a test function outside a test module. The fixed arrays and
+the loops over their length found two bounds the first search misses (F2-9 and
+F2-10). The places that remain are the rows below; a row is "same" (the bound
+is OCaml's, or cannot change an outcome, with the reason), "DIFFERS" (with a
+program) or "not decided" (with what was tried).
+
+| Row | Place, and what the bound stops | OCaml, and its bound | At the bound the port returns | Program, both compilers | Verdict |
+| --- | --- | --- | --- | --- | --- |
+| F2-1 | typemod.rs:7182 `compute_type_variance_fixpoint`, the rounds of a group's variance | typedecl.ml:1383-1428 `compute_properties_fixpoint`: none | the partial variances | F1 | DIFFERS, fixed |
+| F2-2 | typemod.rs:18827-18839, 20816-20828, the immediacy of a group (no number: decided once, at translation) | typedecl.ml:1366-1422: recomputed in the fixpoint | the translation's immediacy, checked before later errors | F1 | DIFFERS, fixed |
+| F2-3 | btype.rs:374 `iter_abbrev`, the cells of an abbreviation memo (256) | btype.ml:274-280 `iter_abbrev`: none (read by `generalize`, ctype.ml:514) | stops: later memo entries are not generalized | 300 parametric aliases `a0<'x>` ... `a300<'x> = list<'x>`, a function over `a0<'x>` used at `int` and `string`: reached 31,498 times; both refuse the last line, and the one difference in the text is F2-9's | not decided |
+| F2-4 | context.rs:4063 `scan_abbrev_chain`, the cells of a memo searched for an expansion (128) | btype.ml:612-618 `find_expans`, ctype.ml:720-724 `find_repr`: none | `None`, a miss | the program of F2-3 and 300 nullary aliases `b0` ... `b300 = int`: reached; both refuse, the difference in the text is F2-9's | not decided |
+| F2-5 | context.rs:5981 `repr_chain`, the links followed (10,000), and its compression buffer (32) | btype.ml:99-110 `repr`: none | a node that is still a link | 10,011 parameters linked by `eq(x0, x1)`, `eq(x1, x2)`, ..., in both orders: reached; both refuse `let _: string = x10010` with the same text (callers take `repr` again) | not decided |
+| F2-6 | ctype.rs:2185, 2227, 2284, 2514, 2647, 13779: the budgets of `binding_facts` (64), `occurs`, `deep_occur`, `occur_univar`, `fresh_expected_only_links` (256) and the label substitution (64 + 8 a parameter) | ctype.ml:1384-1500 `occur`, 1563 `occur_univar`, 1775 `deep_occur`: none | `None` or `false`: "not known" | none needed: on "not known" each caller runs the full walk ported from OCaml, so the budget only chooses the path | same |
+| F2-7 | ctype.rs:2582 `.take(64)`, the arguments visited by `occur_univar` through a 64-bit mask | ctype.ml:1563-1600: none | a declaration with more than 64 parameters gets the full mask (`u64::MAX`, ctype.rs:2564), so every argument is visited | none needed | same |
+| F2-8 | ctype.rs:4442 `normalize_path_full_inner`, the depth of a path's normalization (20) | env.ml:991-1011 `normalize_path`: none | the path not normalized | 30 nested modules; 30 and 100 module aliases with an abstract type; an alias at the root of a 30-deep path: reached by the nested ones; outcomes and texts agree | not decided |
+| F2-9 | ctype.rs:7512 `expand_head_plain`, the expansions of a head (20, a fixed `seen` array) | ctype.ml:1267-1285 `try_expand_head`, `expand_head`: none | the 20th expansion | `type f20 = int => int`, `type f19 = f20`, ..., `type f0 = f1`, `let g: f0 = x => x + 1`, `let y = g(1)`: OCaml accepts; Rust refuses `This can't be called, it's not a function. It has type: f20`; with 19 aliases both accept. With 20 nullary aliases to `int` and a mismatch, Rust prints `(defined as b20)` where OCaml prints `(defined as int)` | DIFFERS, fixed |
+| F2-10 | ctype.rs:7611 `expand_head_traced`, the same under a GADT instance (20) | ctype.ml:1267-1285: none | the 20th expansion | 25 aliases to `int => int` applied in the branch `Int` of a GADT `w<a>`: OCaml accepts; Rust refuses (that refusal came from F2-9: fixing `expand_head_plain` alone makes Rust accept). The traced expansion's own stop shows in a mismatch in such a branch through 25 aliases to `int`: Rust printed `b0 (defined as b20)`, OCaml `b0 (defined as int)` | DIFFERS, fixed |
+| F2-11 | ctype.rs:8430 `unify`, the recursion depth (2048) | ctype.ml:2227-2305 `unify`, `unify2`, `unify3`: none | a unification error | `type t1 = option<...<int>>` and `type t2` the same, 2,048 options deep, `let f = (x: t1): t2 => x`: OCaml accepts; Rust refuses at `x`; at 2,047 both accept | DIFFERS, fixed |
+| F2-12 | ctype.rs:8992 `has_cached_expansion`, the cells searched (128) | ctype.ml:1688-1692: none | `false` | the nullary chain of F2-4: not reached | not decided |
+| F2-13 | ctype.rs:12525 `compute_variance_rec`, the depth of a parameter (100) | typedecl.ml:1076-1124: none (a visited map) | stops: the variance below is not recorded | `type t<+'a> = A(option<...<'a => unit>>)` with 100 options: OCaml refuses (variances not satisfied); Rust accepted; at 99 both refuse | DIFFERS, fixed |
+| F2-14 | derived.rs:454 `identity_endpoint`, the alias steps of a derived item's identity (64) | none: OCaml types the item's expansion as syntax | `Fallback`: the unit is checked again with its derived items as syntax | none needed: past the bound the unit takes the path that types syntax | same |
+| F2-15 | env.rs:2195 `lookup_type`, module type names followed to find a type (10) | env.ml:849-930 `find_module_descr`, `find_type_full`: none | `None`, then a lookup by name | 15 module type aliases with `type t = string`, a top-level `type t = int` shadowing it; the same with a variant and with a parameter; 100 module aliases: reached; outcomes and texts agree | not decided |
+| F2-16 | env.rs:2680 `normalize_shared_path`, the depth of a path's normalization (20) | env.ml:991-1011: none | the path not normalized | the programs of F2-8: not reached | not decided |
+| F2-17 | includemod.rs:1277 `modtypes_inner`, the nesting of an inclusion check (50, a thread-local counter) | includemod.ml:194-267 `modtypes`: none | `Tcoerce_none`: included | a signature of 26 nested modules whose innermost `let x: int` the module defines as `"s"`: OCaml refuses (`Signature mismatch`); Rust accepted; at 25 both refuse | DIFFERS, fixed |
+| F2-18 | parmatch.rs:1853 `exhaust_gadt_aux`, the steps of the GADT exhaustiveness search (1000) | parmatch.ml:1345-1351: the same bound, `exhaust_gadt_limit = 1000` | `None` (`Rnone`) | none needed | same |
+| F2-19 | typecore.rs:8018 `signature_submodule_deprecated`, the components of a path into a unit (32) | env.ml:849-880, 1640-1726: none | `None`: no deprecation | `Lib1` nests `M1` ... `M17` and `module X = Lib2`, `Lib2` nests `K1` ... `K16` and a deprecated `Sub`; `let y: Lib1.M1...M17.X.K1...K16.Sub.t = 1`: OCaml warns (3, deprecated: module Lib1...Sub); Rust did not | DIFFERS, fixed |
+| F2-20 | typecore.rs:23723 `expand_type_path_for_compare`, the steps of `compare_type_path` (50) | typecore.ml:810-822 `expand_path`: none | the path unexpanded | `type r0 = {a: int}`, `type r1 = r0 = {a: int}`, ..., 52 of them, `let z = {a: 2}`: OCaml no warning; Rust warning 41 (labels of several types); at 51 both silent | DIFFERS, fixed |
+| F2-21 | typecore.rs:26745 `local_module_type_persistent_target`, names and aliases followed (32) | env.ml:849-880: none | `None` | `M.Sub` through 40 module type aliases and through 40 module aliases reached it on trunk only after F2-22's walk failed; 40 aliases of a deprecated unit, with `open` and a type: not reached | not decided |
+| F2-22 | typecore.rs:26773 `submodule_declaration`, names and aliases followed (32) | env.ml:1640-1726 `components_of_module_maker`: none | `None`: no deprecation, no usage mark | `module type S0 = {@deprecated("Sub is old") module Sub: {type t = int}}`, `S1 = S0` ... `S32 = S31`, `module M: S32 = ...`, `let y: M.Sub.t = 1`: OCaml warns (3); Rust did not; at 31 both warn | DIFFERS, fixed |
+| F2-23 | typecore.rs:29205 `wildcard_may_reach_gadt`, types (2048) and declarations (256) walked | typecore.ml:1166-1186, parmatch.ml:936-960: none | `true`: "may reach" | none needed: `true` makes the caller type the wildcard exploded, as OCaml always does | same |
+| F2-24 | typemod.rs:1274 `get_primitive_arity_from_type_depth` (100) | ctype.ml:4582-4585 `get_arity`: none | `None` | none reaches it: each step follows a link (gone after `repr`) or takes a full `expand_head`, whose result does not expand again, so the depth stays below 3 | same |
+| F2-25 | typemod.rs:6029 `touch_manifest_cyclic_abbrev_check`, the expansions it forces (20) | ctype.ml:4259-4275 `cyclic_abbrev`: none | stops forcing | its result is discarded and the cyclic check is `ctype::cyclic_abbrev`, which has no bound; raised to 400 in a local build, the outputs of the alias chains of F2-4 and F2-9 did not change | not decided |
+| F2-26 | variant_layout.rs:538 `value_shape`, the expansions read for a shape (100) | variant_layout.ml:16-28: the same `fuel` of 100 | `Unstated` | none needed | same |
+| F2-27 | context.rs:5226 `.take(8)`, the frames of a debug backtrace | none | eight frames, printed with `RESCRIPT_STORE_DEBUG_BT` only | none needed: debugging output | same |
+
+Counts: 27 rows; 10 differ (F2-1, F2-2, F2-9, F2-10, F2-11, F2-13, F2-17,
+F2-19, F2-20, F2-22), 8 are the same, 9 are not decided.
+
+### F3 — fixed and open
+
+Fixed, each with a fixture whose expected output is the OCaml compiler's:
+
+- F2-1 and F2-2: the loop runs to its end and computes the immediacy, as
+  `compute_properties_fixpoint`. Fixtures
+  `super_errors/fixtures/variance_fixpoint_chain_*.res`,
+  `immediate_fixpoint_*.res`, `tests/tests/src/variance_fixpoint_chain.res`,
+  `immediate_fixpoint_chain.res`.
+- F2-13: no depth; the visited map ends the walk.
+  `variance_of_a_parameter_nested_100_deep.res`.
+- F2-17: no depth and no thread-local counter.
+  `signature_mismatch_26_modules_deep.res`.
+- F2-20: no depth; the visiting set stops a cycle.
+  `tests/tests/src/record_label_of_a_52_alias_chain.res`.
+- F2-22: no depth. `deprecated_submodule_through_32_module_type_aliases.res`.
+- F2-19: no depth. `super_errors_multi/fixtures/deprecated_submodule_34_components_deep`.
+
+- F2-9 and F2-10: a chain is expanded on to its end, as `try_expand_head`.
+  A cycle ends it with an error (`HeadCycle`, I below). A chain of 4,000 aliases is
+  accepted by both: OCaml 137 s, Rust 16 s. Fixtures
+  `tests/tests/src/type_abbreviation_chain.res`,
+  `super_errors/fixtures/gadt_branch_mismatch_through_25_aliases.res`.
+- F2-11: no depth bound; the depth still tells the outermost call. A cycle
+  ends because `unify3` links the types before it unifies their parts
+  (ctype.ml:2330-2331). Two types 10,000 options deep unify on a 256 MB
+  build worker (33 s) and bsc's 512 MB thread (36 s); OCaml takes 689 s. At
+  100,000 a build overflows its stack after 1.3 s, before it unifies, with or without the
+  bound, and neither compiler finishes in 1,200 s on a single file. Unit
+  test `two_types_three_thousand_constructors_deep_unify`.
+
+## G — recursive type groups
+
+Found while the checks of a group were built in the new checker
+(CHECKER_REWRITE 10.16); the programs are in `src/tc/r5a6_tests.rs`. Both are
+errors of today's checker, which refuses what OCaml accepts.
+
+- **G-1, open.** "The type abbreviation t is cyclic":
+
+  ```rescript
+  type un<'a, 'b> = ('a as 'b)
+  type s = int
+  type rec t = un<s, t>
+  ```
+
+  OCaml accepts it, and refuses `un<t, s>` as cyclic. So does the new
+  checker.
+- **G-2, fixed.** "In the definition of t, type t<i<'a>> should be t<'a>":
+
+  ```rescript
+  type g<'a> = int
+  type i<'a> = 'a
+  type rec t<'a> = g<t<i<'a>>>
+  ```
+
+  OCaml compares the arguments with `Ctype.equal` (typedecl.ml:1020), which
+  expands them, and accepts it; today's checker compared them as written. It
+  calls `ctype::equal` now. Fixtures
+  `super_errors/fixtures/recursive_use_equal_after_expansion_accepted.res`,
+  `recursive_use_differs_after_expansion.res`.
+- **G-4, open.** A member of the group as the argument of an earlier
+  constrained type:
+
+  ```rescript
+  type box<'a> = {v: 'a} constraint 'a = array<'b>
+  type rec a = box<b> and b = array<int>
+  ```
+
+  OCaml accepts it: the use is an instance once the group is closed. Today's
+  checker refuses it, also as the type of a field and when `box` is declared
+  in a module or in another unit. The new checker accepts it
+  (`constrained_types_of_another_unit`).
+- **G-6, open.** A constraint that is a use of its own type, after another:
+
+  ```rescript
+  type rec t0<'p0> = 'p0 constraint 'p0 = int constraint 'p0 = t0<'x0>
+  ```
+
+  OCaml accepts it, as does the new checker; today's checker refuses it. The
+  oracle counts such units with those of G-1 (`Tally::tied`).
+
+- **G-7, fixed.** A variable of the body that only a constraint on the
+  declaration's own type names, `type rec t0<'a> = array<'x> constraint 'a =
+  t0<'x>`, was accepted. OCaml: "In this definition, a type variable cannot be
+  deduced from the type parameters". Fixture
+  `super_errors/fixtures/variance_not_deduced_own_abbreviation.res`.
+
+- **G-8, open.** A variable of the body that a use in a parameter binds:
+
+  ```rescript
+  type rec t0<'p0> = {q: 'x} constraint 'p0 = t1<'x>
+  and t1<'p0> = int constraint 'p0 = int
+  ```
+
+  OCaml expands `t1<'x>` to compare it with the types of the body, which makes
+  `'x` an `int`, and accepts the group; with `t1<'p0> = string` it refuses it.
+  Today's checker refuses both: "a type variable cannot be deduced". The new
+  checker answers as OCaml (`uses_in_constraints_have_ocamls_answers`).
+
+### Accepted here and not by OCaml, and the other way round
+
+The new checker's own departures in recursive groups, from the units put to
+OCaml while R5a-8 was built (CHECKER_REWRITE 10.21, decision 74). With
+
+```rescript
+type g<'a> = int
+type i<'a> = 'a
+type m<'a, 'b> = g<('a as 'b)>
+type un<'a, 'b> = ('a as 'b)
+type c<'a> = 'a constraint 'a = int
+type f<'a, 'b> = 'b constraint 'a = ('b, option<'c>)
+```
+
+| Program | OCaml | New checker |
+|---|---|---|
+| `type rec t = un<int, t>` | "The type abbreviation t is cyclic" | accepts, `t` is `int` |
+| `type rec t<'a> = un<array<'a>, t<'a>>` | the same | accepts, `t<int>` is `array<int>` |
+| `type rec t<'a> = (m<t<'a>, g<'a>> as 'a)` | "contains a cycle" | accepts, `t<int>` is `int` |
+| `type rec t<'a> = m<m<t<'a>, i<'a>>, t<'a>>` | "contains a cycle" | accepts, `t<int>` is `int` |
+| `type rec t = un<int, u> and u = un<int, t>` | stack overflow | accepts, `u` is `int` |
+| `type rec t<'a> = m<un<int, 'a>, u<'a>> and u<'a> = int` | "Constraints are not satisfied" | accepts, `t<int>` is `int` |
+| `type rec t<'a> = f<(int, option<int>), t<'a>>` | "The type abbreviation t is cyclic" | accepts, `t<int>` is `int` |
+| `type rec t<'a, 'b> = int => int constraint 'a = t<'b, int>` | "The implementation does not match the interface", of a file without one | accepts, as today's checker does |
+| `type rec t<'a, 'b> = array<'b> constraint 'a = t<'x, int>`, then `t<array<int>, string>` | "Constraints are not satisfied" | accepts, the use is `array<string>` |
+| `type rec s<'p> = int constraint 'p = int and t<'p> = int constraint 'p = s<array<'y>>`, then `t<s<int>>` | "s<int> should be an instance of s<array<'a>>" | accepts: a use of no instance in a constraint is its body, `int` |
+| `type rec t = c<u> and u = c<t>` | accepts, `t` is `int` | refuses: `t` is `u` is `t` |
+| `type rec t = ci<int, fl<(int, int), t>>`, with `ci<'a, 'b> = (int as 'b)` and `fl<'a, 'b> = 'b constraint 'a = ('b, int)` | accepts, `t` is `int` | refuses, as today's checker does: `t` is `fl<_, t>` is `t` |
+| `type rec t<'a, 'b> = int constraint 'a = t<'b, 'x> and r = {x: t<int, string>}` | accepts | refuses: "Constraints are not satisfied" |
+
+Each program accepted here has an expansion that ends, which
+`finite_expansions_ocaml_calls_a_cycle` reads for each form that gives a cycle.
+`c<u>` and `c<t>` have none;
+OCaml refuses it with one member, `type rec t = c<t>`. In the last, `t<'b, 'x>`
+is a type only where `'b` is a `t<_, _>`, which `string` is not. OCaml refuses
+the same use in the next declaration, and in the same group when the body is
+`array<'b>` (`a_use_ocaml_refuses_one_declaration_later`).
+
+## H — signs of parameters
+
+Found by a review of the variances of the new checker (CHECKER_REWRITE 10.17);
+the programs are in `src/tc/r5a7_tests.rs`. The new checker answered both as
+OCaml does. Today's now does too: `check_variance_decl` in types/ctype.rs is
+the `check` part of `compute_variance_type`, for GADT results and extensions
+as well (typedecl.ml:1184-1240, 1286-1317).
+
+- **H-1, corrected.** Was accepted by today's checker
+  (`super_errors/fixtures/variance_two_parameters_one_variable.res`):
+
+  ```rescript
+  type a<+'p, -'q> = {x: ('p as 'q)}
+  ```
+
+  OCaml refuses it: "In this definition, expected parameter variances are not
+  satisfied. The 2nd type parameter was expected to be contravariant, but it is
+  injective covariant."
+- **H-2, corrected.** Was refused by today's checker for its sign
+  (`super_errors/fixtures/variance_hash_name_accepted.res`):
+
+  ```rescript
+  type \"#foo"<+'p> = 'p => int
+  ```
+
+  OCaml does not check the signs of a type whose name starts with `#`
+  (`is_hash`, typedecl.ml:1360, 1425).
+
+## I — OCaml overflows its stack, we refuse
+
+A constraint that names an abbreviation of its own group can make the
+expansion of a head come back to itself. OCaml's `try_expand_head`
+(ctype.ml:1267-1285) then expands without end:
+
+```rescript
+type rec t1<'p0> = 'p0 constraint 'p0 = t2
+and t2 = t1<int>
+```
+
+To expand `t2` is to expand `t1<int>`, which unifies the parameter `t2` with
+`int`, which expands `t2`. OCaml's compiler ends with `Stack overflow`. Ours
+refuses the group with an error for a cyclic abbreviation: here "The definition
+of t1 contains a cycle: t2", and "The type abbreviation t2 is cyclic" when the
+check meets the cycle at the member it started from. `expand_head_plain` and
+`expand_head_traced` compare each head with one earlier head, which moves up
+after 1, 2, 4, ... expansions (`HeadCycle`). There is no limit on the length of
+a chain: a cycle of `c` heads after `t` expansions is found within
+`2 * max(t + 1, c) + c`.
+
+The new checker refuses the same group with "The type abbreviation t2 is
+cyclic", at `t2`, which is OCaml's answer for `t2 = t1<t2>`
+(`a_constraint_that_leads_back_is_cyclic` in `r5a8_tests.rs`). It also refuses
+`type rec t0<'p0> = t1 constraint 'p0 = int and t1 = t0<t1>`, on which OCaml
+overflows its stack too.
+
+Library tests in `src/driver.rs`, since OCaml has no answer to compare a fixture
+with: `a_cycle_met_while_a_constraint_is_expanded_is_refused`,
+`a_cycle_through_a_constraint_and_25_aliases_is_refused`. Where
+OCaml answers, the answer is the same, in `super_errors/fixtures`:
+`cyclic_constraint_names_its_user.res`,
+`cyclic_constraint_dropped_structured.res`,
+`constraint_clash_is_not_a_cycle.res`, and the accepted
+`cyclic_constraint_names_its_user_accepted.res`.
+
+## J — refusals that depend on unused bindings
+
+- **J-1, kept.** OCaml numbers the identifiers of every unit from the same
+  start and tells two of them apart by the number. A name in the interface of
+  another unit may have the number of an unrelated identifier of this one, and
+  OCaml then substitutes the wrong module: it reports a value, type or module
+  as missing, or two equal signatures as different. The identifiers of the
+  unit being compiled have a range of their own here
+  (`ident::UNIT_STAMP_OFFSET`), so the two cannot meet, and the program is
+  accepted.
+
+  The rule: a refusal that disappears when an unused binding is added in front
+  is no answer about the program. A unit accepted here and refused by OCaml
+  counts as this departure only if a variant of its project, with one to five
+  unused `let`s in front of one unit, is accepted by OCaml and every unit of
+  the variant prints what ours prints for the original. A dependent of such a
+  unit is judged by the same test on its whole project. Anything else accepted
+  here and refused by OCaml is an error of ours.
+
+  Found by comparing generated projects: 21 of 10,520 units, from 7 roots, each
+  settled by one `let`. The smallest found has three files. OCaml refuses
+  `U0`, and accepts it with a fifth unused `let` in front:
+
+  ```rescript
+  // A.res
+  let v = "A"
+  type t = K1(int)
+  let k = K1(1)
+  module Al = {
+    type t = K2(int)
+    module W = {
+      type t = K3(int)
+      module Other = {
+        type t = K4(int)
+        module W = {
+          let v = "A.Al.W.Other.W"
+          type t = K5(int)
+          let k = K5(5)
+        }
+        module Sub = W
+      }
+      module Al = {
+        type t = K6(int)
+        module Al = {
+          type t = K7(int)
+          module Other = Other
+          module F8 = (P: {let p: string}) => {
+            let v = P.p ++ Other.W.v
+            let k = Other.W.k
+            module In = Other.W
+          }
+          module X = F8({let p = "A.Al.W.Al.Al.X "})
+          module Deep = Other.W
+          module Al = Other
+        }
+        module W = {
+          let v = "A.Al.W.Al.W"
+          type t = K9(int)
+          let k = K9(9)
+          module Al = Al.Al
+          module Other = Al.Sub
+        }
+        module Sub = W.Al.Sub
+        module Other = {
+          include W.Al.W
+          module Deep = Al.Deep
+        }
+      }
+    }
+    module X = {
+      type t = K10(int)
+      module Sub = W.Al.W
+    }
+    module Sub = W.Al.Al.Al.W
+  }
+  module Other = Al.W.Al.Sub
+  module Sub = Al.W.Al.W
+  module W = {
+    let v = "A.W"
+    type t = K11(int)
+    let k = K11(11)
+    module Sub = Al.W.Al
+  }
+  module Deep = {
+    include W.Sub.Al.Other.W
+    module Other = W.Sub.W.Al.W
+  }
+  ```
+
+  ```rescript
+  // B.res
+  let v = "B"
+  type t = K12(int)
+  let k = K12(12)
+  module F13 = (P: {let p: string}) => {
+    let v = P.p ++ A.Deep.v
+    let k = A.Deep.k
+    module In = A.Deep
+  }
+  module Deep = F13({let p = "B.Deep "})
+  module F14 = (P: {let p: string}) => {
+    let v = P.p ++ A.Sub.Al.W.v
+    let k = A.Sub.Al.W.k
+    module In = A.Sub.Al.W
+  }
+  module Al = F14({let p = "B.Al "})
+  module F15 = (P: {let p: string}) => {
+    let v = P.p ++ A.W.Sub.W.Other.v
+    let k = A.W.Sub.W.Other.k
+    module In = A.W.Sub.W.Other
+  }
+  module Sub = F15({let p = "B.Sub "})
+  module Other = A.Al.W.Other.Sub
+  module X = A.W.Sub.Al.Other
+  ```
+
+  ```rescript
+  // U0.res
+  let u = 0
+  let u = 0
+  let u = 0
+  let u = 0
+  module Al: module type of B.X.Sub = B.X.Sub
+  module Deep: module type of A.Al.X.Sub.Other = A.Al.X.Sub.Other
+  ```
+
+  No fixture: the harnesses record OCaml's answer, which is the refusal.
+
+## K — warnings where OCaml's is wrong
+
+- **K-1, kept.** After a case whose record pattern has a rest, OCaml can report
+  the next case as unreachable (warning 56) although values reach it:
+
+  ```rescript
+  type p = {b: int}
+  type r = {a: int, b: int}
+  let m = (r: r) =>
+    switch (r, 1) {
+    | ({a: 2, ...p as x}, 1) => x.b
+    | ({b}, _) => b
+    }
+  ```
+
+  OCaml: warning 9 at `{b}`, and warning 56 at `({b}, _)`, "this match case is
+  unreachable". Here: warning 9 only. `m({a: 3, b: 1})` takes the second case.
+  Without the rest in the first case OCaml does not report warning 56 either.
+  The JavaScript is the same. It came with record rest patterns, and the
+  compiler here never had it.
+
+  No fixture: the harnesses record OCaml's answer, which has the wrong warning.
+
+- **K-2, kept.** The example of a missing case can name the wrong constructor in
+  OCaml:
+
+  ```rescript
+  type t = A(bool) | A1(bool) | A2(bool) | A3(bool)
+  let f = (x: t, y1: t) => switch (x, y1) {
+    | (A(true), A(true)) => 0
+  }
+  ```
+
+  Both give warning 8. The last line of the example is
+  `| (A(_) | A2(_) | A3(_), _)` in OCaml and `| (A1(_) | A2(_) | A3(_), _)` here;
+  the constructor that is missing is `A1`. OCaml gives each constructor of an
+  example a name of its own, the constructor's name followed by a counter
+  (`Conv.fresh`, parmatch.ml:1954-1958), and finds the constructor again by that
+  name. `A1` at one count and `A` at another give the same name. Here the
+  constructor itself is kept.
+
+  No fixture: the harnesses record OCaml's answer, which has the wrong
+  constructor.
+
+## L — the unit's own name
+
+- **L-1, kept.** `-open Own.M`, where `Own` is the unit being compiled. In a
+  clean build OCaml refuses it: "The module or file Own can't be found." With
+  an `Own.cmi` of an earlier build on the load path it opens that one, because
+  the name of the unit is not set yet when the flags are read. The unit is then
+  accepted when it uses nothing of `M`, and OCaml ends with an uncaught
+  `Not_found` when it does. Both checkers refuse it here whatever was built
+  before, so a build that watches answers as a clean one does. Found by 999
+  generated combinations of flags and modules, the only difference among them (4
+  units, all of this form); `tc::driver_tests::a_unit_does_not_find_what_it_was`.
+
+## M — a line OCaml prints for an error it catches
+
+A missing case, a guard on some case, and a dict pattern in the example of the
+missing case:
+
+```rescript
+let f = (x: dict<int>, n: int) =>
+  switch x {
+  | dict{"k": _} if n == 1 => 0
+  | dict{"k": _} => 1
+  }
+```
+
+To say whether a guarded case matches the example, OCaml's `do_match`
+normalizes it, and `normalize_pat` refuses a dict pattern (parmatch.ml:660-661).
+The text of warning 8 is built under `try .. with _ -> ""`
+(parmatch.ml:2109-2136), so the warning reads "though we don't have more
+information on the value". Ours gives the same warning. OCaml's compiler prints
+a line before it, which ours does not:
+
+```
+>> Fatal error: Parmatch.normalize_pat: dict pattern
+```
+
+A library test in `src/driver.rs`, since the harnesses compare that line too:
+`a_dict_pattern_in_a_missing_case_beside_a_guard_gives_no_example`. Where OCaml
+does not come to the dict pattern, both give the example:
+`super_errors/fixtures/dict_missing_case_example.res`.
+
+## N — OCaml stops with an assertion, the new checker refuses
+
+- **N-1.** An argument without `?` for an optional parameter that only a call of an
+  unknown function made:
+
+  ```rescript
+  let g = (f, x) => {
+    let _ = f(~a=?x)
+    f(~a=1)
+  }
+  ```
+
+  The parameter's type is a variable, and OCaml asserts that it is an `option`
+  (`extract_option_type`, typecore.ml:418-421), so there is no answer to agree
+  with. The new checker reports a type clash at the argument
+  (`the_errors_of_a_call_have_ocamls_place`). Today's accepts the program.
+
+## O — a match the compiler takes for complete
+
+The check for missing cases gives up after 1,000 questions and then answers that
+the match is complete (`exhaust_gadt_limit`, parmatch.ml:1375). A match is also
+compiled with less knowledge of the value than the check had.
+
+- **O-1, repaired here.** When a match taken for complete comes to a place where
+  no case is left, OCaml's compiler ends with
+
+  ```
+  >> Fatal error: Matching.comp_exit
+  Fatal error: exception Misc.Fatal_error
+  ```
+
+  This happens for a match that misses a case the check gave up on, and also for
+  one that misses none:
+
+  ```rescript
+  let f = (d: dict<bool>, x: [#x | #y(bool) | #z], n: int) => switch (d, x) {
+    | (_, #y(true | false)) => 0
+    | (dict{"k": ?Some(_)}, (#x | #z)) if n == 1 => 1
+    | (dict{"k": ?None}, (#x | #z)) => 2
+    | (_, (#x | #z)) => 3
+    | (dict{"k": ?None}, #y(true | false)) => 4
+    | (dict{"k": ?Some(true | false)}, #y(true | false)) if n == 5 => 5
+  }
+  ```
+
+  Here such a match, and only such a match, is compiled again as one that may
+  miss a case: a value no case matches raises `Match_failure` with the place of
+  the match. The warnings are OCaml's. Library test
+  `a_match_with_an_exit_and_no_target_is_compiled_as_partial`.
+
+- **O-2, OCaml's, kept.** Where the match compiler meets no such place, the last
+  case takes the missing values, without a warning:
+
+  ```rescript
+  type k3 = K3_0x | K3_1x | K3_2x
+  type pv = [#a | #b | #c(int) | #d(bool)]
+  let f = (d: dict<int>, y: (bool, k3), x: pv) => switch (d, y, x) {
+    | (dict{"k": (1 | 5 | -1 | 2)}, ((true | false), (K3_0x | K3_1x | K3_2x)), (#c(_) | #d((true | false)))) => 0
+    | (dict{"k": _}, ((true | false), (K3_0x | K3_1x | K3_2x)), #c(_)) => 1
+    | (dict{"k": _}, ((true | false), (K3_0x | K3_1x | K3_2x)), #d((true | false))) => 2
+    | (dict{"l": 0, "k": _}, _, _) => 3
+    | (dict{"l": 5, "k": _}, ((true | false), _), (#c(_) | #a | #b)) => 4
+    | (_, ((true | false), (K3_0x | K3_1x | K3_2x)), (#a | #b)) => 5
+  }
+  ```
+
+  `f(dict{}, (true, K3_0x), #c(1))` matches no case and gives 5, in OCaml and
+  here. The JavaScript is the same.
+
+## P — a recursive module that only names itself
+
+```rescript
+module type S = {}
+module rec A: S = {
+  module B = A
+}
+let a: module(S) = module(A)
+Console.log(a)
+```
+
+OCaml writes `let A;` and never assigns it, so this logs nothing:
+
+```js
+console.log();
+
+let A;
+```
+
+Here `A` is the empty module it was declared as, and `{}` is logged:
+
+```js
+let A = {};
+
+console.log(A);
+```
+
+`scripts/test_error_output_parity.sh` lists the fixture
+`super_errors/fixtures/unused_module_in_recursive_module_body.res`, of this form,
+in `KNOWN_JAVASCRIPT_DIFFERENCES`.
+
+## Q — the numbers of two types with one name
+
+Where the two types of a clash print under one name, the message adds a number to
+each. OCaml's is the stamp, and its count includes identifiers it numbers for the
+signatures of other units. Ours does not, so with a signature of another unit the
+numbers can differ. They only tell the two types apart, and the order of stamps is
+not part of the contract.
+
+```rescript
+// Sg.res
+module Hid: {
+  type t
+  let v: t
+} = {
+  type t = int
+  let v = 1
+}
+
+// User.res
+include Sg.Hid
+module Z = {
+  type t = One
+  let a: t = v
+}
+```
+
+| | This has type | Expected |
+| --- | --- | --- |
+| OCaml | `t/1003` | `t/1006` |
+| Ours | `t/1001` | `t/1004` |
+
+**Two types never have the same number in one message.** An identifier of a loaded
+interface keeps the stamp it was published with, and one of the unit itself is
+printed without `UNIT_STAMP_OFFSET` (`ident::published_stamp`), so `1001` of the one
+could meet `1001` of the other. It would take a loaded type that is printed as a bare
+identifier, and there is none:
+
+- a type of a loaded signature is named by its path from the unit, `Sg.Hid.t`
+  (`prefix_idents`, compiler/ml/env.ml:1506-1540), which prints without a number;
+- what brings its items into the unit, `include`, the result of a functor, an
+  unpacked module, `module type of`, gives them new identifiers of the unit
+  (`Subst.signature`, compiler/ml/subst.ml:352-364).
+
+This is read from the code and searched for, not proved. The search: 14,714 generated
+programs with a type of another unit in 30 ways against a type `t` of the unit, with 0
+to 13 bindings between them so that the stamps meet, and 15 forms of inclusion and
+constraint. They ran on a compiler that printed the offset, which shows the origin of
+each number: 2,422 messages had numbers, and in all of them both were the unit's own.

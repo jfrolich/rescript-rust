@@ -1,0 +1,1 @@
+- `rescript watch` no longer rebuilds when macOS reports a write made before it started, which its first build already compiled.

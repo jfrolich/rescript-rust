@@ -454,7 +454,7 @@ impl SharedTypePool {
 
     /// Reserve a page-aligned index range for a graph with `nodes` nodes and
     /// `layouts` variant layouts; `None` when the pool is full.
-    fn reserve(&self, nodes: usize, layouts: usize) -> Option<(u32, u32)> {
+    pub(super) fn reserve(&self, nodes: usize, layouts: usize) -> Option<(u32, u32)> {
         let len = u32::try_from(nodes.max(layouts).max(1)).ok()?;
         let reserved = len.checked_add(PAGE_SIZE - 1)? & !(PAGE_SIZE - 1);
         let base = if let Some(seed) = self.shuffle {

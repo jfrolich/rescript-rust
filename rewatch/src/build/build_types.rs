@@ -437,8 +437,11 @@ pub struct BuildCommandState {
     // JavaScript, source copies or compiler log): `rescript bsc` builds an
     // `-I` package this way without touching its files.
     pub in_memory_only: bool,
-    // The incremental plan of a fresh in-process build, consumed by `compile`.
-    pub incremental_plan: Option<super::incremental::IncrementalPlan>,
+    // Whether `incremental::plan` planned this fresh in-process build, for
+    // `compile`: it compiles the stale modules, loads the stored interfaces
+    // of the modules they read, and compiles a module's dependents only when
+    // its interface digest changed, in rounds (see `incremental::next_round`).
+    pub incremental_plan: bool,
     // The latest build of this process; recorded in the in-process manifest.
     pub build_run: BuildRun,
     // The parse warnings of the latest parse of each source file, saved so a
@@ -448,9 +451,6 @@ pub struct BuildCommandState {
     // of the build that compiled it. Identical output is not rewritten, so the
     // file's own modification time can be older (see `incremental`).
     pub js_confirmed_at: AHashMap<String, std::time::SystemTime>,
-    // Each source file's modification time (`Module:impl` / `Module:intf`),
-    // read before it is parsed; recorded with its dependencies.
-    pub source_mtimes: AHashMap<String, i64>,
     /// The incremental build's file facts, kept from the no-op check for the
     /// plan (see `incremental::module_times`).
     pub module_times: Option<AHashMap<String, super::incremental::ModuleTimes>>,
@@ -580,11 +580,10 @@ impl BuildCommandState {
             previous_in_process: None,
             recorded_cores: Mutex::new(AHashMap::new()),
             in_memory_only: false,
-            incremental_plan: None,
+            incremental_plan: false,
             build_run: BuildRun::NotStarted,
             parse_warnings: Mutex::new(AHashMap::new()),
             js_confirmed_at: AHashMap::new(),
-            source_mtimes: AHashMap::new(),
             module_times: None,
         }
     }
@@ -830,14 +829,6 @@ impl BuildCommandState {
         if !asts.is_empty() {
             self.stored_asts.lock().unwrap().extend(asts);
         }
-    }
-
-    pub fn module_name_package_pairs(&self) -> Vec<(String, String)> {
-        self.build_state
-            .modules
-            .iter()
-            .map(|(name, module)| (name.clone(), module.package_name.clone()))
-            .collect()
     }
 }
 

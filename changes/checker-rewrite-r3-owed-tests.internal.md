@@ -1,0 +1,1 @@
+- Checker rewrite R3: tests the reviews of the kernel of the new type checker left owed (enlarging, subtyping of packages, `moregen`, polymorphic copies, GADT instance sets).

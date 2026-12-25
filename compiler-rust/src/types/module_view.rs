@@ -322,7 +322,7 @@ pub(crate) struct ModuleView {
     modtypes: AHashMap<SmolStr, (Ident, ModtypeDeclaration)>,
     /// The substituted target of each child whose type is a path, and
     /// whether it is an alias (`Mty_alias`) or a module type (`Mty_ident`).
-    alias_targets: AHashMap<SmolStr, (bool, Arc<Path>)>,
+    alias_targets: AHashMap<SmolStr, Arc<Path>>,
     /// By ordinal among the module items: the signature a child declared
     /// with a module type name expands to (`scrape_alias`,
     /// env.ml:1437-1439). Empty when the view has no such child.
@@ -593,9 +593,9 @@ fn describe_view(world: &World, scratch: &ViewScratch, key: &ViewKey<'_>) -> Opt
             };
             // The declared signature, or the one the declared module type
             // name expands to (env.ml:1437-1439).
-            let raw = match &md.md_type {
-                ModuleType::MtySignature(raw) => raw,
-                _ => parent.expansions.get(*ordinal as usize)?.as_ref()?,
+            let (raw, expanded) = match &md.md_type {
+                ModuleType::MtySignature(raw) => (raw, false),
+                _ => (parent.expansions.get(*ordinal as usize)?.as_ref()?, true),
             };
             // env.ml:1573-1578: the child's component thunk holds its
             // declared signature and the parent's substitution;
@@ -620,14 +620,25 @@ fn describe_view(world: &World, scratch: &ViewScratch, key: &ViewKey<'_>) -> Opt
                 &parent.access_path,
                 ctx,
             );
+            if expanded {
+                // The body of a module type has no path of its own, so
+                // loading the unit left the names it holds as they are.
+                crate::cmi::enclosing_names::qualify_enclosing_names_of_body(
+                    &mut signature,
+                    &access_path,
+                    Some(&parent.enclosing()),
+                    ctx,
+                );
+            }
             let signature = Arc::new(signature);
             let index = Arc::new(SignatureIndex::build(&signature));
+            let raw = if expanded { signature.clone() } else { raw.clone() };
             Some(describe_tables(
                 access_path,
                 access_path,
                 signature,
                 index,
-                raw.clone(),
+                raw,
                 Some((Arc::downgrade(parent), *ordinal)),
                 None,
                 ctx,
@@ -728,7 +739,7 @@ fn describe_tables(
     let mut labels: AHashMap<SmolStr, Vec<LabelDescription>> = AHashMap::default();
     let mut label_families: AHashMap<SmolStr, LabelArrayRef> = AHashMap::default();
     let mut modtypes: AHashMap<SmolStr, (Ident, ModtypeDeclaration)> = AHashMap::default();
-    let mut alias_targets: AHashMap<SmolStr, (bool, Arc<Path>)> = AHashMap::default();
+    let mut alias_targets: AHashMap<SmolStr, Arc<Path>> = AHashMap::default();
     let mut alias_sources = Vec::with_capacity(index.alias_module_count());
     let mut value_maps = None;
     let mut subst = None;
@@ -814,11 +825,10 @@ fn describe_tables(
             }
             SignatureItem::SigTypext(..) | SignatureItem::SigClass => runtime_pos += 1,
             SignatureItem::SigModule(id, md, _) => {
-                if let ModuleType::MtyAlias(..) | ModuleType::MtyIdent(_) = &md.md_type {
-                    let source = md.md_type.ident_or_alias_path().unwrap();
+                if let ModuleType::MtyAlias(_, source) = &md.md_type {
                     alias_sources.push((
                         ctx.dotted_from_ident(shared_access_path.clone(), *id, runtime_pos as i32),
-                        *source,
+                        **source,
                     ));
                     // env.ml:446-448, 1568: the declaration under the
                     // component substitution; a path renames no binder.
@@ -830,8 +840,7 @@ fn describe_tables(
                         )
                     });
                     let target = match subst.module_type_path(&md.md_type, ctx) {
-                        Some(ModuleType::MtyAlias(_, target)) => Some((true, target)),
-                        Some(ModuleType::MtyIdent(target)) => Some((false, Arc::new(target))),
+                        Some(ModuleType::MtyAlias(_, target)) => Some(target),
                         _ => None,
                     };
                     if index.module(id.name()) == Some((idx, runtime_pos))
@@ -839,19 +848,19 @@ fn describe_tables(
                     {
                         alias_targets.insert(SmolStr::new_static(id.name()), target);
                     }
-                    // A child of an alias view is an alias of the source's
-                    // child whatever its type (mtype.ml:93-97).
-                    if !is_alias_view
-                        && let SignatureItem::SigModule(_, declared, _) = &raw[idx]
-                        && let ModuleType::MtyIdent(name) = &declared.md_type
-                        && let Some(expansion) =
-                            expand_modtype_name(&raw, &index, &access_path, parent.as_ref(), name)
-                    {
-                        if expansions.is_empty() {
-                            expansions.resize(index.module_count(), None);
-                        }
-                        expansions[module_ordinal] = Some(expansion);
+                }
+                // A child of an alias view is an alias of the source's
+                // child whatever its type (mtype.ml:93-97).
+                if !is_alias_view
+                    && let SignatureItem::SigModule(_, declared, _) = &raw[idx]
+                    && let ModuleType::MtyIdent(name) = &declared.md_type
+                    && let Some(expansion) =
+                        expand_modtype_name(&raw, &index, &access_path, parent.as_ref(), name)
+                {
+                    if expansions.is_empty() {
+                        expansions.resize(index.module_count(), None);
                     }
+                    expansions[module_ordinal] = Some(expansion);
                 }
                 runtime_pos += 1;
                 module_ordinal += 1;
@@ -1008,6 +1017,26 @@ impl ModuleView {
         self.children[ordinal as usize].view.get()?.as_ref()
     }
 
+    /// This module and the ones around it, for a child whose signature is
+    /// the body of a module type. One step a module out to the unit.
+    fn enclosing(&self) -> crate::cmi::enclosing_names::EnclosingModule {
+        let mut around = vec![(self.access_path, self.signature.clone())];
+        let mut parent = self.parent_view();
+        while let Some(view) = parent {
+            around.push((view.access_path, view.signature.clone()));
+            parent = view.parent_view();
+        }
+        let (unit, outward) = around.split_last().expect("this module");
+        let module = |around: &(Path, Arc<Signature>), outer| {
+            let (path, signature) = around;
+            let signature = signature.clone();
+            crate::cmi::enclosing_names::EnclosingModule::new(*path, signature, outer)
+        };
+        outward.iter().rev().fold(module(unit, None), |outer, inner| {
+            module(inner, Some(std::rc::Rc::new(outer)))
+        })
+    }
+
     /// The component substitution of this view (`prefix_idents`,
     /// env.ml:1530). One load of a write-once cell once it is built; the
     /// build is one pass over the signature.
@@ -1044,24 +1073,23 @@ impl ModuleView {
                 // makes this child an alias of the source's child.
                 Some((source, _)) => Some(WorldChild::Alias(Path::pdot(**source, id.name()))),
             },
-            ModuleType::MtyAlias(..) | ModuleType::MtyIdent(_) => {
-                if let super::path::PathView::Pident(target) =
-                    md.md_type.ident_or_alias_path()?.view()
+            // A module type name that expands to a signature
+            // (env.ml:1437-1439): the child has that signature.
+            ModuleType::MtyIdent(_) => {
+                matches!(self.expansions.get(ordinal as usize), Some(Some(_)))
+                    .then_some(WorldChild::Structure)
+            }
+            ModuleType::MtyAlias(_, target) => {
+                if let super::path::PathView::Pident(target) = target.view()
                     && target.is_persistent()
                 {
                     return Some(WorldChild::Alias(Path::pident(*target)));
                 }
-                // A module type name that expands to a signature
-                // (env.ml:1437-1439): the child has that signature.
-                if let Some(Some(_)) = self.expansions.get(ordinal as usize) {
-                    return Some(WorldChild::Structure);
-                }
                 // The target under the view's substitution, which the
                 // table holds for the declaration a name lookup reaches.
-                let (alias, target) = self.alias_targets.get(id.name())?;
+                let target = self.alias_targets.get(id.name())?;
                 let reached = self.index.module(id.name()).map(|(reached, _)| reached);
-                (*alias
-                    && reached == Some(idx)
+                (reached == Some(idx)
                     && target.head_opt().is_some_and(|head| head.is_persistent()))
                 .then(|| WorldChild::Alias(**target))
             }
@@ -1141,15 +1169,10 @@ impl ModuleView {
         }
     }
 
-    /// The substituted target of child `name` when it is a module alias
-    /// (or, with `include_ident`, a module type path). One probe.
-    pub(crate) fn lookup_module_alias_target(
-        &self,
-        name: &str,
-        include_ident: bool,
-    ) -> Option<Arc<Path>> {
-        let (alias, target) = self.alias_targets.get(name)?;
-        (include_ident || *alias).then(|| target.clone())
+    /// The substituted target of child `name` when it is a module alias. One
+    /// probe.
+    pub(crate) fn lookup_module_alias_target(&self, name: &str) -> Option<Arc<Path>> {
+        self.alias_targets.get(name).cloned()
     }
 
     /// `comp_modtypes`. One probe; the declaration is cloned for the caller.
@@ -1279,8 +1302,8 @@ impl ModuleView {
             None,
             None,
         );
-        for (name, (alias, target)) in sorted(&self.alias_targets) {
-            text.push_str(&format!("target {name} {alias} {}\n", target.name()));
+        for (name, target) in sorted(&self.alias_targets) {
+            text.push_str(&format!("target {name} {}\n", target.name()));
         }
         for (component, source) in self.alias_sources.iter() {
             text.push_str(&format!("alias {} = {}\n", component.name(), source.name()));
@@ -1666,8 +1689,9 @@ mod tests {
         let barrier = Arc::new(std::sync::Barrier::new(16));
         let threads: Vec<_> = (0..16)
             .map(|_| {
-                let (unit, barrier) = (unit.clone(), barrier.clone());
+                let (unit, barrier, world) = (unit.clone(), barrier.clone(), World::current());
                 std::thread::spawn(move || {
+                    world.enter();
                     barrier.wait();
                     view_of(&unit)
                 })
@@ -1751,12 +1775,12 @@ mod tests {
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].name(), "Other_unit");
         assert_eq!(
-            view.lookup_module_alias_target("Alias", false)
+            view.lookup_module_alias_target("Alias")
                 .expect("an alias child has its target")
                 .name(),
             "Other_unit"
         );
-        assert!(view.lookup_module_alias_target("Inner", true).is_none());
+        assert!(view.lookup_module_alias_target("Inner").is_none());
     }
 
     #[test]
@@ -2083,9 +2107,10 @@ mod tests {
             let unit = unit_of("Forced", shape);
             let view = view_of(&unit);
             let built = subst_map_builds() - before;
-            // The component substitution when an item needs it, and the
-            // one the opened module types are described with.
-            assert_eq!(built, if bare { 0 } else { 2 }, "bare: {bare}");
+            // The component substitution when an item needs it. The opened
+            // modules are placed by the names the signature binds, one
+            // table with no substitution.
+            assert_eq!(built, if bare { 0 } else { 1 }, "bare: {bare}");
             let world = World::current();
             for round in 0..2 {
                 for n in 0..10_000 {
@@ -2101,7 +2126,7 @@ mod tests {
             }
             assert_eq!(
                 subst_map_builds() - before,
-                if bare { 1 } else { 2 },
+                1,
                 "bare: {bare}"
             );
             // A cell per child module, none per other item.
@@ -2209,8 +2234,9 @@ mod tests {
         let barrier = Arc::new(std::sync::Barrier::new(16));
         let threads: Vec<_> = (0..16)
             .map(|_| {
-                let (parent, barrier) = (parent.clone(), barrier.clone());
+                let (parent, barrier, world) = (parent.clone(), barrier.clone(), World::current());
                 std::thread::spawn(move || {
+                    world.enter();
                     barrier.wait();
                     child_view_of(&parent, "M0")
                 })
@@ -2616,9 +2642,10 @@ mod tests {
         let threads: Vec<_> = (0..16)
             .map(|_| {
                 let (parent, target, barrier) = (parent.clone(), target.clone(), barrier.clone());
+                let world = World::current();
                 std::thread::spawn(move || {
+                    world.clone().enter();
                     barrier.wait();
-                    let world = World::current();
                     world
                         .views()
                         .get_or_build(

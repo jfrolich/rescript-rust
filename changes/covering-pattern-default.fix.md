@@ -1,0 +1,1 @@
+- A pattern that covers every value of its type without being a wildcard, such as the only constructor of a type, now ends the search for a matching case in the generated JavaScript as it does in the OCaml compiler.

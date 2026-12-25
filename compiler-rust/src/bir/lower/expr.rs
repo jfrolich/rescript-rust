@@ -110,9 +110,8 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 ));
                 into.push((cx, second));
             }
-            Resume::Fun { body, header, loop_ } => {
+            Resume::Fun { body, loop_, .. } => {
                 let mut function = Cx::returning();
-                function.return_unit = self.arena.function_attributes(header).return_unit;
                 function.cont = Cont::Effect(Tail::Return(Ret::Named { loop_, in_catch: false }));
                 into.push((function, body));
             }
@@ -145,7 +144,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             let mut out = self.realize(cx, child);
             if let Resume::Prim(prim) = resume {
                 if matches!(self.arena.primitive(prim.primitive).primitive, crate::lambda::lam_primitive::Primitive::Pdebugger) {
-                    if let Some(value) = out.value.take() { self.drop_pure_effect(value); }
+                    if let Some(value) = out.value.take() { self.push_effect_value(value); }
                     out.value = Some(self.js.undefined(&mut self.arena, true));
                 }
             }
@@ -239,16 +238,30 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     }
                     return Probed::Out(self.append_outputs(first, second, None));
                 }
-                let head = first.value.take();
+                let mut head = first.value.take();
                 let tail = match tail {
                     // 1.5: a free tail after a head without statements is free
-                    // in the continuations that convert a value (1.4) too.
+                    // in the continuations that convert a value (1.4), and in
+                    // effect position, where an enclosing conditional still
+                    // decides whether it is a value or an effect.
                     Probed::Free(tail)
-                        if head.is_some() && !keeps_value && !self.statements.has_statements(first.stmts) =>
+                        if !matches!(cx.cont, Cont::Value(_))
+                            && !self.statements.has_statements(first.stmts) =>
                     {
-                        let Some(head) = head else { unreachable!("a head was checked") };
                         self.statements.remove_empty(first.stmts);
-                        if self.js.has(&self.arena, B::of(&head), flag::STRICT) {
+                        let Some(head) = head else {
+                            // The empty block of a pure conditional is a
+                            // statement (compiler/core/lam_compile.ml:1656).
+                            if first.finished == Finished::False
+                                && matches!(cx.cont, Cont::Effect(Tail::No))
+                            {
+                                return Probed::Free(self.free.push(Free::AfterBlock(tail)));
+                            }
+                            return Probed::Free(tail);
+                        };
+                        // Kept for its effect until the tail is known to have
+                        // a value (`State::seq`).
+                        if !keeps_value && self.js.has(&self.arena, B::of(&head), flag::STRICT) {
                             self.js.release(&mut self.arena, head);
                             return Probed::Free(tail);
                         }
@@ -257,26 +270,67 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     tail => tail,
                 };
                 let mut second = self.realize(cx, tail);
-                if let Some(value) = head {
-                    if keeps_value && !self.statements.has_statements(second.stmts) {
-                        let second_value = second.value.expect("value continuation");
-                        let value = if self.js.has(&self.arena, B::of(&value), flag::STRICT) {
+                if matches!(cx.cont, Cont::Effect(Tail::No))
+                    && second.value.is_none()
+                    && !self.statements.has_statements(first.stmts)
+                    && !self.statements.has_statements(second.stmts)
+                {
+                    // compiler/core/js_output.ml:117-138 on two outputs that
+                    // print nothing, as `effect_seq` and `after_block`.
+                    match (second.finished, head.take()) {
+                        (Finished::Empty, Some(value)) => {
+                            head = Some(value);
+                            second.finished = Finished::Dummy;
+                        }
+                        (Finished::False, Some(value))
+                            if self.js.has(&self.arena, B::of(&value), flag::STRICT) =>
+                        {
                             self.js.release(&mut self.arena, value);
-                            second_value
-                        } else {
-                            self.js.seq_rule(&mut self.arena, value, second_value)
-                        };
-                        second.value = Some(value);
+                            second.finished = Finished::Empty;
+                        }
+                        (Finished::False | Finished::Empty, None) if first.finished == Finished::False => {
+                            second.finished = Finished::Empty;
+                        }
+                        (_, value) => head = value,
+                    }
+                }
+                if second.finished == Finished::Dummy {
+                    // compiler/core/js_output.ml:122 append_output: `dummy`
+                    // after an output leaves that output.
+                    first.value = head;
+                } else if let Some(value) = head {
+                    // compiler/core/js_output.ml:127-137: a comma only when
+                    // neither part has statements. A head after a statement is
+                    // one too, or `{s; b}; d` would equal `s; {b; d}`.
+                    if keeps_value
+                        && second.value.is_some()
+                        && !self.statements.has_statements(first.stmts)
+                        && !self.statements.has_statements(second.stmts)
+                    {
+                        second = self.seq(cx, value, second);
                     } else {
                         self.hold_effect(slot, value);
                     }
                 }
                 let value = second.value.take();
-                let out = self.append_outputs(first, second, value);
-                if !self.statements.has_statements(out.stmts) && let Some(value) = out.value {
-                    self.statements.remove_empty(out.stmts);
-                    self.probe_leaf(cx, value)
-                } else { Probed::Out(out) }
+                let mut out = self.append_outputs(first, second, value);
+                if self.statements.has_statements(out.stmts) {
+                    return Probed::Out(out);
+                }
+                match out.value {
+                    Some(value) => {
+                        self.statements.remove_empty(out.stmts);
+                        self.probe_leaf(cx, value)
+                    }
+                    None => {
+                        // `dummy` has no slots either (`StatementStack::append`).
+                        if matches!(out.finished, Finished::Dummy | Finished::Empty) {
+                            self.statements.remove_empty(out.stmts);
+                            out.stmts.len = 0;
+                        }
+                        Probed::Out(out)
+                    }
+                }
             }
             Resume::Fun { header, loop_, .. } => {
                 let Probed::Out(body) = children.next().expect("function body") else {
@@ -289,7 +343,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     None => body,
                 };
                 let source_loc = Some(self.arena.function(header).loc)
-                    .filter(|&loc| header.index() < self.source_functions as usize && self.is_located(loc));
+                    .filter(|&loc| self.is_located(loc));
                 let attr = self.arena.function_attributes(header);
                 let header = if attr.one_unit_arg {
                     self.arena.function_header_from(header, VarSpan::default())
@@ -297,30 +351,39 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     header
                 };
                 let mut value = self.js.function(&mut self.arena, header, body);
-                super::names::close(&mut self.arena, &self.idents, header);
+                super::names::close(&self.js, &mut self.arena, header);
                 if let Some(loc) = source_loc {
                     self.js.locate(&mut self.arena, &mut value, loc);
                 }
-                self.probe_leaf(cx, value)
+                self.probe_bare(cx, value)
             }
         }
     }
-    /// K2: O:339 push_effect_expression into the slot reserved after the head
-    /// of a sequence. One step per comma operand of the value; each
-    /// statement is held once, O(1), and the hold placed in O(1).
-    fn hold_effect(&mut self, slot: u32, value: B::E) {
-        let statements = &mut self.statements;
-        let mark = statements.held_mark();
-        self.js.effect(&mut self.arena, value, |s| statements.hold(s));
-        statements.fill_held_since(slot, mark);
+    /// K2: the head of a sequence as a statement in the slot reserved after
+    /// it. O(1), plus `effect_statement`'s cost.
+    pub(super) fn hold_effect(&mut self, slot: u32, value: B::E) {
+        let mark = self.statements.held_mark();
+        if let Some(statement) = self.effect_statement(value) {
+            self.statements.hold(statement);
+        }
+        self.statements.fill_held_since(slot, mark);
     }
-    /// K2: O:339 push_effect_expression. Calls may have effects; pure values
-    /// are removed and comma values are split before statements are emitted.
-    /// Cost: O(R): releases the R nodes owned by a discarded strict expression; the purity
-    /// decision reads one cached flag.
-    pub(super) fn drop_pure_effect(&mut self, value: B::E) {
-        let statements = &mut self.statements;
-        self.js.effect(&mut self.arena, value, |s| statements.push(s));
+    /// A value used for its effect as one statement, a comma expression
+    /// included, or nothing for a value without effect
+    /// (compiler/core/js_output.ml:63-67 block_with_opt_expr). Splitting it is
+    /// left to the flatten pass, after `if_statement` compared the branches.
+    /// J-M14's cost: O(1), plus the nodes released.
+    fn effect_statement(&mut self, value: B::E) -> Option<B::S> {
+        let mut statement = None;
+        self.js.effect(&mut self.arena, value, |s| statement = Some(s));
+        statement
+    }
+    /// `effect_statement` at the top of the stack. Cost: O(1), plus the nodes
+    /// released.
+    pub(super) fn push_effect_value(&mut self, value: B::E) {
+        if let Some(statement) = self.effect_statement(value) {
+            self.statements.push(statement);
+        }
     }
 }
 

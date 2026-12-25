@@ -7,9 +7,8 @@ use ahash::{AHashMap as HashMap, AHashSet as HashSet};
 
 use crate::ident::Ident;
 use crate::js_ir::arena::{Block, Expr, ExprKind, JsArena, Stmt, StmtKind};
-use crate::js_ir::build::{exp as E, ocaml_eq_expression, stmt as S};
+use crate::js_ir::build::{exp as E, expression_has_no_side_effects, ocaml_eq_expression, stmt as S};
 use crate::lambda::TagInfo;
-use crate::lambda::js_exp_make::js_expr_no_side_effects;
 use crate::lambda::js_shake::{
     TailMoveInitializerKind, flatten_toplevel_block, resolve_tail_move_initializer_kind,
     resolve_tail_move_replacement_expression,
@@ -43,7 +42,6 @@ pub(crate) fn resolve_export_aliases(
                 return export;
             }
             resolve_declared_same_name_self_alias_target(j, block, &export)
-                .or_else(|| reusable_declared_same_name_export_alias(j, block, &export))
                 .unwrap_or_else(|| resolve_export_alias(&export, &aliases, &declared))
         })
         .collect()
@@ -93,21 +91,6 @@ pub(crate) fn resolve_declared_same_name_self_alias_target(
         }
         _ => None,
     }
-}
-
-pub(crate) fn reusable_declared_same_name_export_alias(
-    a: &JsArena,
-    block: &[Stmt],
-    export: &Ident,
-) -> Option<Ident> {
-    let flattened = flatten_toplevel_block(a, block);
-    let initializer = flattened
-        .iter()
-        .find_map(|stmt| match declaration(a, *stmt) {
-            Some((ident, Some(initializer), _)) if ident.same(export) => Some(initializer),
-            _ => None,
-        })?;
-    reusable_same_name_export_binding_in(a, &flattened, export, initializer)
 }
 
 pub(crate) fn collect_declared_idents(a: &JsArena, block: &[Stmt], declared: &mut HashSet<Ident>) {
@@ -275,9 +258,13 @@ pub(crate) fn insert_rebound_export_before_equivalent_later_binding(
 
     let a: &JsArena = j;
     let equivalent_later = |stmt: &Stmt| match declaration(a, *stmt) {
-        Some((ident, Some(initializer), _)) => {
+        // One without a value is `undefined` (`S::variable`).
+        Some((ident, initializer, _)) => {
             later_exports.iter().any(|later| later.same(&ident))
-                && ocaml_eq_expression(a, initializer, value)
+                && match initializer {
+                    Some(initializer) => ocaml_eq_expression(a, initializer, value),
+                    None => matches!(a.ek(value), ExprKind::Undefined { .. }),
+                }
         }
         _ => false,
     };
@@ -291,61 +278,16 @@ pub(crate) fn insert_rebound_export_before_equivalent_later_binding(
     Some(*export)
 }
 
-pub(crate) fn reusable_same_name_export_binding(
-    a: &JsArena,
-    block: &[Stmt],
-    export: &Ident,
-    value: Expr,
-) -> Option<Ident> {
-    let flattened = flatten_toplevel_block(a, block);
-    reusable_same_name_export_binding_in(a, &flattened, export, value)
-}
-
-fn reusable_same_name_export_binding_in(
-    a: &JsArena,
-    block: &[Stmt],
-    export: &Ident,
-    value: Expr,
-) -> Option<Ident> {
-    block.iter().find_map(|stmt| match declaration(a, *stmt) {
-        Some((ident, Some(initializer), property))
-            if ident.name() == export.name()
-                && !ident.same(export)
-                && !matches!(property, LetKind::Variable)
-                && same_reusable_export_value(a, initializer, value) =>
-        {
-            Some(ident)
-        }
-        _ => None,
-    })
-}
-
-pub(crate) fn same_reusable_export_value(a: &JsArena, left: Expr, right: Expr) -> bool {
-    match (a.ek(left), a.ek(right)) {
-        (ExprKind::Var(l), ExprKind::Var(r)) => a.ident(l) == a.ident(r),
-        (ExprKind::Qualified(l), ExprKind::Qualified(r)) => a.qual(l) == a.qual(r),
-        (
-            ExprKind::StaticIndex(left_target, left_field, left_pos),
-            ExprKind::StaticIndex(right_target, right_field, right_pos),
-        ) => {
-            a.text(left_field) == a.text(right_field)
-                && left_pos == right_pos
-                && same_reusable_export_value(a, left_target, right_target)
-        }
-        _ => false,
-    }
-}
-
+/// js_output.ml:64 `block_with_opt_expr`: the statement of a value used for
+/// its effect, or nothing for a pure one. The value stays whole: purity is
+/// not asked of the operands of a sequence, and `js_pass_flatten` splits it
+/// after `S.if_` has seen one statement. O(nodes of the value).
 pub(crate) fn push_effect_expression(j: &mut JsArena, block: &mut Block, expr: Expr) {
-    let expr = effect_value_without_unit(j, expr);
-    match j.ek(expr) {
-        ExprKind::Seq(left, right) => {
-            push_effect_expression(j, block, left);
-            push_effect_expression(j, block, right);
-        }
-        _ if js_expr_no_side_effects(j, expr) => {}
-        _ => block.push(S::exp(expr, j)),
+    if expression_has_no_side_effects(j, expr) {
+        return;
     }
+    let expr = effect_value_without_unit(j, expr);
+    push_s_exp(j, block, expr);
 }
 
 /// Mirrors OCaml's `S.exp` (js_stmt_make.ml:45-53): keeps pure expressions as
@@ -353,12 +295,10 @@ pub(crate) fn push_effect_expression(j: &mut JsArena, block: &mut Block, expr: E
 /// are silently dropped (along with the Number/Undefined side of a top-level
 /// `Seq`). Use this wherever OCaml would construct `S.exp e` — e.g. the
 /// empty-branches reduction inside `S.if_` (js_stmt_make.ml:242), and the
-/// all-empty switch collapses. `push_effect_expression` is more aggressive and
-/// strips every side-effect-free expression, which matches OCaml's
-/// `output_of_expression` (js_output.ml:42-52) but not `S.exp`.
+/// all-empty switch collapses.
 pub(crate) fn push_s_if_empty(j: &mut JsArena, block: &mut Block, cond: Expr) {
     if matches!(j.ek(cond), ExprKind::Bool(_))
-        || crate::js_ir::build::expression_has_no_side_effects(j, cond)
+        || expression_has_no_side_effects(j, cond)
     {
         return;
     }
@@ -384,7 +324,7 @@ pub(crate) fn push_s_exp(j: &mut JsArena, block: &mut Block, expr: Expr) {
 pub(crate) fn statement_allows_undefined_export_reuse(a: &JsArena, stmt: Stmt) -> bool {
     match declaration(a, stmt) {
         Some((_, value, _)) => value.is_none_or(|expr| {
-            !matches!(a.ek(expr), ExprKind::Fun(_)) && js_expr_no_side_effects(a, expr)
+            !matches!(a.ek(expr), ExprKind::Fun(_)) && expression_has_no_side_effects(a, expr)
         }),
         None => false,
     }
@@ -394,7 +334,7 @@ pub(crate) fn statement_allows_undefined_export_reuse(a: &JsArena, stmt: Stmt) -
 /// (`EffectCall Not_tail`) a field or array store is the bare assignment, so
 /// the primitive's `with_source_loc` lands on the assignment itself rather
 /// than on a `(assignment, undefined)` sequence.
-fn effect_value_without_unit(j: &mut JsArena, expr: Expr) -> Expr {
+pub(crate) fn effect_value_without_unit(j: &mut JsArena, expr: Expr) -> Expr {
     let ExprKind::Seq(left, right) = j.ek(expr) else {
         return expr;
     };

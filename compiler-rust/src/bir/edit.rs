@@ -345,7 +345,8 @@ impl Bir {
             }
             Op::JQualified => {
                 if let Some(scope) = &mut self.js_scope {
-                    let site = scope.import_site(id);
+                    let View::JQualified { module, .. } = node.view(&self.lists) else { unreachable!() };
+                    let site = scope.import_site(module, id);
                     self.nodes[id.index()].set_site(site);
                 }
             }
@@ -514,7 +515,7 @@ impl Bir {
         }
         self.update_facts(id);
     }
-    fn unbind(&mut self, id: NodeId) {
+    pub(super) fn unbind(&mut self, id: NodeId) {
         if let View::Fun { header, .. } | View::JFun { header, .. } = self.view(id) {
             if self.func_owners[header.index()] == Some(id) {
                 self.func_owners[header.index()] = None;
@@ -671,10 +672,21 @@ impl Bir {
         if node.op() == Op::Var {
             if let Some(scope) = &mut self.js_scope {
                 let View::Var { var } = node.view(&self.lists) else { unreachable!() };
-                scope.occurrence(var, add);
-                if !add {
-                    scope.sites[node.site() as usize].node = NodeId(u32::MAX);
+                if add {
+                    scope.occurrence(var, true);
+                } else {
+                    scope.released(var, node.site());
                 }
+            }
+        }
+        // A range loop reads and writes its variable whether its body reads
+        // it or not, as the legacy passes count it (`for_ident`,
+        // js_record_iter.ml:171-176): a start held before the loop is a
+        // declaration that use keeps. Released with the loop.
+        if node.op() == Op::SForRange {
+            if let Some(scope) = &mut self.js_scope {
+                let View::SForRange { var, .. } = node.view(&self.lists) else { unreachable!() };
+                scope.occurrence(var, add);
             }
         }
         if node.op() == Op::JQualified {
@@ -684,6 +696,12 @@ impl Bir {
                 if !add {
                     scope.sites[node.site() as usize].node = NodeId(u32::MAX);
                 }
+            }
+        }
+        // `Primitive_option.some(value)`; one that is its value names nothing.
+        if node.op() == Op::JOptional && node.aux() == 0 {
+            if let Some(scope) = &mut self.js_scope {
+                scope.wrapped_option(add);
             }
         }
         if self.is_weighted_switch(node) {
@@ -798,7 +816,7 @@ impl Bir {
         child_effects: impl Fn(NodeId) -> (bool, bool),
     ) -> (bool, bool) {
         let view = self.view(id);
-        let j_pure = j::facts::purity(self, id, false, |c| child_effects(c).0);
+        let j_pure = j::facts::purity(self, id, |c| child_effects(c).0);
         let all_pure = (0..view.child_count()).all(|i| child_effects(view.child_at(i)).0);
         let no_alloc = (0..view.child_count()).all(|i| child_effects(view.child_at(i)).1);
         let effects = match view {
@@ -875,24 +893,14 @@ impl Bir {
     ) -> (NodeFlags, super::tail_facts::LoopFacts) {
         use super::tail_facts::LoopFacts as L;
         let empty = L::default();
-        let own = match node.op() {
-            Op::Exit => return (NodeFlags(NodeFlags::HAS_EXIT | NodeFlags::HAS_STATEMENT), empty),
+        match node.op() {
+            Op::Exit => return (NodeFlags(NodeFlags::HAS_EXIT), empty),
             Op::Fun | Op::Var => return (NodeFlags::default(), empty),
-            Op::Break | Op::Continue => return (NodeFlags(NodeFlags::HAS_STATEMENT), L(L::JUMP)),
-            Op::Switch | Op::StrSwitch | Op::Catch | Op::Try | Op::TryFinally | Op::While
-            | Op::For | Op::ForOf | Op::ForAwaitOf | Op::Assign => true,
-            op if op as u8 <= Op::Continue as u8 => false,
+            Op::Break | Op::Continue => return (NodeFlags::default(), L(L::JUMP)),
+            op if op as u8 <= Op::Continue as u8 => {}
             _ => return (NodeFlags::default(), empty),
-        };
+        }
         let view = node.view(&self.lists);
-        let tail = match view {
-            View::Const { value } => return (NodeFlags(if matches!(self.constant(value), Constant::Undefined(true)) {
-                NodeFlags::TRIVIAL_UNIT
-            } else { 0 }), empty),
-            View::Seq { second, .. } => Some(second),
-            View::Let { value: Some(_), body, .. } => Some(body),
-            _ => None,
-        };
         let loop_body = match view {
             View::While { body, .. }
             | View::ForOf { body, .. } | View::ForAwaitOf { body, .. } => Some(body),
@@ -901,19 +909,20 @@ impl Bir {
         };
         #[cfg(test)]
         if loop_body.is_some() { self.loop_fact_folds.set(self.loop_fact_folds.get() + 1); }
-        let scrutinee = match view {
+        // The child outside the `switch` of a construct that may print one: the
+        // scrutinee, or the body of a catch. Several handlers of nested
+        // catches are the cases of a `switch` (lam_compile.ml:1224-1226).
+        let outside_switch = match view {
             View::Switch { scrutinee, .. } | View::StrSwitch { scrutinee, .. } => Some(scrutinee),
+            View::Catch { body, .. } => Some(body),
             _ => None,
         };
-        let mut unit = tail.is_some();
-        let both = NodeFlags::HAS_EXIT | NodeFlags::HAS_STATEMENT;
-        let mut facts = NodeFlags(if own { NodeFlags::HAS_STATEMENT } else { 0 });
+        let mut facts = NodeFlags::default();
         let mut loops = empty;
         for at in 0..view.child_count() {
             let child = view.child_at(at);
             let (flags, jumps) = child_facts(child);
-            facts.0 |= flags.0 & both;
-            unit &= flags.contains(if tail == Some(child) { NodeFlags::TRIVIAL_UNIT } else { NodeFlags::PURE });
+            facts.0 |= flags.0 & NodeFlags::HAS_EXIT;
             if let Some(body) = loop_body {
                 if body == child {
                     if jumps.0 & L::SWITCH_JUMP != 0 { loops.0 |= L::NEEDS_LABEL; }
@@ -927,12 +936,11 @@ impl Bir {
                 }
             } else {
                 loops.0 |= jumps.0 & (L::JUMP | L::SWITCH_JUMP);
-                if scrutinee.is_some_and(|s| s != child) && jumps.0 & L::JUMP != 0 {
+                if outside_switch.is_some_and(|s| s != child) && jumps.0 & L::JUMP != 0 {
                     loops.0 |= L::SWITCH_JUMP;
                 }
             }
         }
-        if unit { facts.0 |= NodeFlags::TRIVIAL_UNIT; }
         (facts, loops)
     }
     /// O(affected ancestor edges and their direct operands); stops at an unchanged fact.
@@ -953,7 +961,7 @@ impl Bir {
             let mut flags = old_flags;
             flags.0 &= !(NodeFlags::PURE | NodeFlags::NO_ALLOC);
             if old_node.op() != Op::Var && old_node.op() as u8 <= Op::Continue as u8 {
-                flags.0 = (flags.0 & !NodeFlags::CONTROL) | control.0;
+                flags.0 = (flags.0 & !NodeFlags::HAS_EXIT) | control.0;
             }
             if pure {
                 flags.0 |= NodeFlags::PURE;
@@ -962,7 +970,7 @@ impl Bir {
                 flags.0 |= NodeFlags::NO_ALLOC;
             }
             if !matches!(old_node.view(&self.lists), View::Var { .. }) {
-                if let Some(strict) = j::facts::purity(self, id, true, |c| {
+                if let Some(strict) = j::facts::purity(self, id, |c| {
                     matches!(self.view(c), View::Var { .. }) || j::facts::strictly_pure(self, c)
                 }) {
                     flags.0 &= !NodeFlags::STRICT;
@@ -1140,11 +1148,10 @@ impl Bir {
             self.adjust_counts(replacement, -i64::from(replacement_weight));
         }
         let parent = self.parents[target.index()];
-        // The two level-L control facts share their bits with level-J
-        // metadata: a change of either re-derives the parent, which reads
-        // them from its children.
+        // The level-L exit fact shares its bit with level-J metadata: a
+        // change re-derives the parent, which reads it from its children.
         let effect_bits = NodeFlags::PURE | NodeFlags::NO_ALLOC | NodeFlags::STRICT
-            | NodeFlags::J_SUBEXPR | NodeFlags::HAS_EXIT | NodeFlags::HAS_STATEMENT;
+            | NodeFlags::J_SUBEXPR | NodeFlags::HAS_EXIT;
         let effects_before = self.nodes[target.index()].flags().0 & effect_bits;
         self.release_nodes(target, Some(replacement), false);
         let content = self.nodes[replacement.index()];
@@ -1238,6 +1245,53 @@ impl Bir {
             self.weights[node.index()] = weight;
         }
         self.parents[node.index()] = None;
+    }
+
+    /// The entries of the pool list of the block `block` that have no
+    /// parent become its statements, and the block's facts are computed
+    /// again: what a block needs after its row was written over a list
+    /// that holds statements made or detached since the list was taken
+    /// (`JsStmt::set_body_adopting` on rows). An entry that has a parent
+    /// is the block's own already (a debug build checks it). Returns the
+    /// number of statements adopted.
+    ///
+    /// Precondition: the arena holds no weighted switch (a debug build
+    /// checks it). Every use weight is then 1, so a statement adopted
+    /// into any slot keeps the counts its uses were taken with, and
+    /// nothing is recounted and no weight is stored. It holds wherever
+    /// the lowering's interface is used: only a `Switch` of level L is
+    /// weighted (`is_weighted_switch`), the lowering reads those from its
+    /// source arena and writes statements of level J into an arena of
+    /// its own, and a JavaScript program imported into rows has none. A
+    /// caller in an arena that can hold one needs [`Self::replace`],
+    /// which recounts and stores the slot's weight.
+    ///
+    /// Precondition, not checked here (`validate` reports it): a variable
+    /// an adopted statement uses is not carried across a function or a
+    /// loop by the adoption. No capture flag is computed, as
+    /// [`Self::replace`] computes it for a tree it attaches: the
+    /// statements the flatten rules make are made of the parts of a
+    /// statement of the same list.
+    ///
+    /// One read per entry and one store per statement adopted. Then
+    /// `repair`: the block's facts from its statements, and its owners'
+    /// while a fact changes. Allocates nothing.
+    pub(crate) fn adopt_block_list(&mut self, block: NodeId) -> u32 {
+        debug_assert_eq!(self.weighted_switches, 0, "a statement list adopted in an arena with a weighted switch");
+        let list = self.node(block).block_list_id().expect("a statement list of a statement is a block");
+        let mut adopted = 0;
+        for i in 0..self.lists.get(list).len() {
+            let child = self.lists.get(list)[i];
+            match self.parents[child.index()] {
+                None => {
+                    self.parents[child.index()] = Some(block);
+                    adopted += 1;
+                }
+                Some(owner) => debug_assert_eq!(owner, block, "a statement put back into a list it was not taken from"),
+            }
+        }
+        self.repair(block);
+        adopted
     }
 
     /// The use weight of a slot: 1, doubled for each switch default above it
@@ -1431,26 +1485,11 @@ impl Bir {
                     let new = FuncId(index(self.vars.funcs.len()));
                     self.func_owners.push(None);
                     self.vars.funcs.push(FuncHeader { params, ..old });
-                    if self.js_scope.is_some() {
-                        // The copy's parameters are bound where the copy is
-                        // made, as its other binders are (`bind`): no scope
-                        // closes over a copy, so the open scope reads the
-                        // copy's sites as its own.
-                        let params: SmallVec<[VarId; 4]> =
-                            (0..old.params.len()).map(|i| self.function_parameter(new, i)).collect();
-                        if let Some(scope) = &mut self.js_scope {
-                            scope.names.copied(header, new);
-                            for var in params {
-                                scope.names.bind(var);
-                            }
-                        }
-                    }
                     funcs.insert(header, new);
                 }
                 View::Catch { header, .. } => {
                     let old = *self.catch(header);
-                    let label =
-                        u32::try_from(self.pools.next_label).expect("static label overflow");
+                    let label = self.fresh_label(old.label);
                     let params = VarSpan {
                         start: old.params.iter().next().map_or(0, |v| vars[&v].0),
                         len: old.params.len,
@@ -1511,7 +1550,109 @@ impl Bir {
         }
         let result = nodes[&root];
         self.capture_moved(result);
+        if self.js_scope.is_some() && !funcs.touched.is_empty() {
+            self.scope_copy(result, stack);
+            // A copied function stands in a recursive group where its source
+            // does.
+            let log = &mut self.js_scope.as_mut().expect("lowering scope").names;
+            for &source in &funcs.touched {
+                log.set_source(funcs.rows[source].expect("a copied header"), FuncId(source as u32));
+            }
+        }
         result
+    }
+
+    /// The scope rows of the function literals in the copy `root`, just
+    /// made, in the naming log of the lowering: each gets a row, and what
+    /// is bound or referenced below it is recorded there (`allocate` and
+    /// `bind` recorded all of it in the innermost open scope: a copy opens
+    /// none). One step per node of the copy; `stack` has the capacity the
+    /// copy's own walk gave it, plus one entry per nested literal.
+    fn scope_copy(&mut self, root: NodeId, stack: &mut Vec<NodeId>) {
+        /// The literal entered last is done.
+        const LEAVE: NodeId = NodeId(u32::MAX);
+        let mut scope = self.js_scope.take().expect("lowering scope");
+        stack.clear();
+        stack.push(root);
+        while let Some(id) = stack.pop() {
+            if id == LEAVE {
+                scope.names.leave_copy();
+                continue;
+            }
+            scope.names.steps += 1;
+            match self.view(id) {
+                View::JFun { header, .. } => {
+                    scope.names.enter_copy(header);
+                    stack.push(LEAVE);
+                }
+                View::Var { .. } | View::JQualified { .. } => {
+                    scope.sites[self.site_of(id.0) as usize].row = scope.names.innermost();
+                }
+                _ => {}
+            }
+            let run = self.binder_run(id);
+            for slot in 0..run.len() {
+                if let Some(var) = run.at(self, slot) {
+                    scope.names.bind(var);
+                }
+            }
+            let view = self.view(id);
+            stack.extend((0..view.child_count()).map(|i| view.child_at(i)));
+        }
+        self.js_scope = Some(scope);
+    }
+
+    /// The function literal of `header` becomes one without parameters over
+    /// its body, which the caller emptied, with a header of its own: the
+    /// parameters are bound nowhere. O(parameters).
+    pub(crate) fn unbind_parameters(&mut self, header: FuncId) {
+        let literal = self.func_owners[header.index()].expect("a function literal that is not there");
+        let View::JFun { body, .. } = self.view(literal) else { unreachable!("the owner of a header is a function literal") };
+        self.unbind(literal);
+        let header = self.function_header_from(header, VarSpan::default());
+        let flags = self.nodes[literal.index()].flags();
+        self.nodes[literal.index()] = Node::pack(View::JFun { body, header }, 0, &mut self.lists);
+        self.nodes[literal.index()].set_flags(flags);
+        self.bind(literal);
+    }
+
+    /// The declaration `id` of `var`, whose value the caller detached,
+    /// written again without one. O(1), and `repair` while a fact changes.
+    pub(crate) fn without_initialiser(&mut self, id: NodeId, var: VarId) {
+        let node = self.nodes[id.index()];
+        self.nodes[id.index()] = Node::pack(View::SDecl { var, value: None }, node.aux(), &mut self.lists);
+        self.nodes[id.index()].set_flags(node.flags());
+        self.repair(id);
+    }
+
+    /// Write `status` over that of the declaration `id`: the bits of its `aux`
+    /// above the `LetKind`, below bit 15. O(1).
+    pub(crate) fn set_declaration_status(&mut self, id: NodeId, status: u16) {
+        let aux = self.nodes[id.index()].aux();
+        self.nodes[id.index()].set_aux(aux & (1 << 15 | 3) | status << 2);
+    }
+
+    /// The scope row the reference `id` is recorded in. O(1).
+    pub(crate) fn site_row(&self, id: NodeId) -> u32 {
+        self.js_scope.as_ref().expect("lowering scope").sites[self.site_of(id.0) as usize].row
+    }
+    /// Record the reference `id` in the scope row `row`. O(1).
+    pub(crate) fn set_site_row(&mut self, id: NodeId, row: u32) {
+        let site = self.site_of(id.0);
+        let var = match self.view(id) {
+            View::Var { var } => Some(var),
+            _ => None,
+        };
+        let scope = self.js_scope.as_mut().expect("lowering scope");
+        match var {
+            Some(var) if row == crate::bir::lower::names::ScopeRow::GONE => scope.gone(var, site),
+            _ => scope.sites[site as usize].row = row,
+        }
+    }
+
+    /// The site of the reference with the id `id`. O(1).
+    pub(crate) fn site_of(&self, id: u32) -> u32 {
+        self.nodes[id as usize].site()
     }
 }
 
@@ -1679,6 +1820,22 @@ mod tests {
     }
 
     #[test]
+    fn a_jump_in_a_handler_may_need_a_label_and_one_in_the_body_does_not() {
+        for in_handler in [false, true] {
+            let mut b = Bir::default();
+            let jump = b.new_node(View::Break, 0);
+            let other = lit(&mut b);
+            let header = b.catch_header(1, VarSpan::default());
+            let (body, handler) = if in_handler { (other, jump) } else { (jump, other) };
+            let body = b.new_node(View::Catch { body, handler, header }, 0);
+            let condition = lit(&mut b);
+            let root = b.new_node(View::While { condition, body }, 0);
+            assert_eq!(b.loop_needs_label(root), in_handler);
+            valid(&b, root);
+        }
+    }
+
+    #[test]
     fn loop_label_facts_ten_thousand_nested_loops() {
         let mut b = Bir::default();
         let (mut root, _) = switched_jump(&mut b, false);
@@ -1716,39 +1873,11 @@ mod tests {
         let root = b.new_node(View::Catch { body, handler, header }, 0);
         for flagged in [exit, seq, branch, closed, body, root] {
             assert!(has_exit_flag(&b, flagged));
-            assert!(b.node(flagged).flags().contains(NodeFlags::HAS_STATEMENT));
         }
         for clear in [other, condition, else_, fun, handler] {
             assert!(!has_exit_flag(&b, clear));
-            assert!(!b.node(clear).flags().contains(NodeFlags::HAS_STATEMENT));
         }
         valid(&b, root);
-    }
-
-    #[test]
-    fn has_statement_marks_statement_forms_without_exits() {
-        let mut b = Bir::default();
-        let v = b.new_var_id(Name::new("x"), 0);
-        let value = lit(&mut b);
-        let assign = b.new_node(View::Assign { var: v, value }, 0);
-        let first = lit(&mut b);
-        let seq = b.new_node(View::Seq { first, second: assign }, 0);
-        let condition = b.new_node(View::Break, 0);
-        let body = lit(&mut b);
-        let looped = b.new_node(View::While { condition, body }, 0);
-        let root = b.new_node(View::Seq { first: seq, second: looped }, 0);
-        for flagged in [assign, seq, condition, looped, root] {
-            assert!(b.node(flagged).flags().contains(NodeFlags::HAS_STATEMENT));
-            assert!(!has_exit_flag(&b, flagged));
-        }
-        for clear in [value, first, body] {
-            assert!(!b.node(clear).flags().contains(NodeFlags::HAS_STATEMENT));
-        }
-        valid(&b, root);
-        let mut flags = b.node(first).flags();
-        flags.0 |= NodeFlags::HAS_STATEMENT;
-        b.nodes[first.index()].set_flags(flags);
-        assert_eq!(b.validate(Some(root)), Err("stale statement-form flag".to_string()));
     }
 
     #[test]
@@ -3544,12 +3673,12 @@ mod incremental_cost_tests {
     fn hashed_payloads_preserve_float_spelling_and_primitive_identity() {
         use std::hash::{Hash, Hasher};
         let mut b = Bir::default();
-        let pos = b.intern_float("0.").unwrap();
-        let neg = b.intern_float("-0.").unwrap();
+        let pos = b.intern_float("0.");
+        let neg = b.intern_float("-0.");
         assert_ne!(pos, neg);
-        let id = b.intern_float("nan").unwrap();
-        assert_eq!(id, b.intern_float("nan").unwrap());
-        assert_ne!(id, b.intern_float("NaN").unwrap());
+        let id = b.intern_float("nan");
+        assert_eq!(id, b.intern_float("nan"));
+        assert_ne!(id, b.intern_float("NaN"));
         let nan = b.constant(id);
         let Constant::Float(value) = nan else {
             panic!("not a float")

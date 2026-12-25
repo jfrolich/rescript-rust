@@ -17,6 +17,7 @@ pub mod arena;
 pub mod build;
 #[cfg(test)]
 pub mod dump;
+pub(crate) mod equal;
 pub mod op;
 pub mod printer;
 pub mod program_printer;
@@ -58,6 +59,35 @@ pub struct ModuleId {
     pub kind: Kind,
     /// Is this a dynamic import?
     pub dynamic_import: bool,
+}
+
+impl ModuleId {
+    /// The name an import is sorted by: the path of an external module, the
+    /// identifier of any other.
+    pub(crate) fn sort_name(&self) -> &str {
+        match &self.kind {
+            Kind::External { name, .. } => name.as_str(),
+            Kind::Runtime | Kind::Ml => self.id.name(),
+        }
+    }
+
+    /// The order of the imports of a program: by the length of the name,
+    /// the name, then the kind (`Lam_module_ident.compare_same_name`).
+    pub(crate) fn sort_cmp(&self, other: &ModuleId) -> std::cmp::Ordering {
+        fn kind_rank(module: &ModuleId) -> u8 {
+            match module.kind {
+                Kind::Ml => 0,
+                Kind::Runtime => 1,
+                Kind::External { default: false, .. } => 2,
+                Kind::External { default: true, .. } => 3,
+            }
+        }
+        let (left, right) = (self.sort_name().as_bytes(), other.sort_name().as_bytes());
+        left.len()
+            .cmp(&right.len())
+            .then_with(|| left.cmp(right))
+            .then_with(|| kind_rank(self).cmp(&kind_rank(other)))
+    }
 }
 
 /// Output module format used to resolve import paths.
@@ -181,6 +211,18 @@ impl ModulePathResolver {
             cmj_export_arities_cache: RefCell::new(AHashMap::new()),
             cmj_export_lambdas_cache: RefCell::new(AHashMap::new()),
         }
+    }
+
+    /// Where the module `module` of a package stands; a runtime module of the
+    /// same name keeps its own path.
+    #[cfg(test)]
+    pub(crate) fn set_bir_test_path(&self, module: &str, path: &str) {
+        self.module_path_cache.borrow_mut().insert(module.to_string(), Some(path.to_string()));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_bir_test_pure(&self, module: &str) {
+        self.pure_module_cache.borrow_mut().insert(module.to_string(), true);
     }
 
     #[cfg(test)]

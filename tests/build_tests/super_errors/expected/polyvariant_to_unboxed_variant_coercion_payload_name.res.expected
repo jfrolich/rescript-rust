@@ -1,0 +1,11 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/polyvariant_to_unboxed_variant_coercion_payload_name.res[0m:[2m3:25-30[0m
+
+  1 [2m│[0m // In an unboxed variant, a constructor with a non-string payload matche
+    [2m│[0m s no polymorphic variant tag, not even its own name.
+  2 [2m│[0m @unboxed type t = Int(int) | @as("x") X
+  [1;31m3[0m [2m│[0m let f = (v: [#Int]) => ([1;31mv :> t[0m)
+  4 [2m│[0m 
+
+  Type [#Int] is not a subtype of t

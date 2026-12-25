@@ -1,20 +1,126 @@
-//! New checker boundary. R0 deliberately cannot produce a checked unit.
+//! The new checker (CHECKER_REWRITE.md). `unit::Worker::check_unit` checks a
+//! unit or says why today's checker takes it.
 
 #[cfg(test)]
 pub(crate) mod steps;
 
-use std::convert::Infallible;
-
 /// Closed set of reasons a unit must take the old road, before any effects.
+/// One variant per feature a slice does not build (CHECKER_REWRITE.md 10.5,
+/// which gives the syntax that reaches each and the slice that takes it).
+/// The driver logs the variant's name as `Debug` prints it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Declined {
-    NotBuilt,
+#[repr(u8)]
+pub enum Declined {
+    /// More than 65,535 parameters, or arguments of one constructor.
+    Arity,
+    /// An expression that stands alone, `let rec`, a default, a sequence, an
+    /// annotation in an expression. (R5b-1)
+    Expression,
+    /// `{a, ...R.t as rest}`, a record pattern that binds the rest.
+    RecordRest,
+    /// A label, at a parameter or in a call, and a partial application. (R5b-3)
+    Labels,
+    /// JSX, and a component. (R5b-3)
+    Jsx,
+    /// A match whose cases must be checked. (R5b-4)
+    Exhaustiveness,
+    /// A template, plain or tagged. (R5b-6)
+    Template,
+    /// `dict{..}`, built or matched, and a literal with a spread. (R5b-6)
+    Dict,
+    /// `async` and `await`. (R5b-6)
+    Async,
+    /// `while`, `for`, `break`, `continue`. (R5b-6)
+    Loop,
+    /// `%raw`, `%ffi`, `%todo`, a regular expression. (R5b-6)
+    Raw,
+    /// `try`, `assert`, an exception pattern. (R5b-6)
+    Try,
+    /// A polymorphic variant, built or matched. (R6b)
+    VariantExpression,
+    /// An object, a member of one read or written. (R6b)
+    ObjectExpression,
+    /// `(e :> t)`. (R6b)
+    Coercion,
+    /// `(type t) => ..`. (R6c)
+    Newtype,
+    /// `module(M)`, built or matched. (R6d)
+    Pack,
+    /// `module M = ..`. (R5b, functors R6d)
+    Module,
+    /// `module rec`. (R6d)
+    RecursiveModule,
+    /// `module type`. (R6d)
+    ModuleType,
+    /// `open`. (R5b)
+    Open,
+    /// `include`. (R6d)
+    Include,
+    /// `exception`. (R6e)
+    Exception,
+    /// `%%ext` that no ppx took: today's checker refuses it. (R8c)
+    ExtensionItem,
+    /// `warning`, `warnerror` or `ppwarning`, by itself, on a declaration or
+    /// a member, or on an annotation: they change or raise warnings. (R5b)
+    WarningAttribute,
+    /// A call of a value whose own rule is not built: a unified operator,
+    /// `%ignore` and `unsafe_async`. (R5b-3)
+    CalleeRule,
+    /// The unit has an interface it must be included in; every item of it is
+    /// built. (R6f)
+    Interface,
+    GadtConstructor,
+    PrivateRow,
+    ExtensibleType,
+    Unboxed,
+    VariantRuntime,
+    InlineRecord,
+    RecordSpread,
+    VariantSpread,
+    Reexport,
+    PrivateType,
+    ObjectType,
+    PolyVariantType,
+    PolyType,
+    PackageType,
+    ExtensionType,
+    /// A path of a type goes through a module of a named module type or a
+    /// functor's parameter: the declaration found is the module type's, not
+    /// the module's own. (R6d)
+    AbstractModule,
+    /// A path of a type applies a functor. (R6d)
+    FunctorApplication,
+    /// A type of this unit is named through an alias of a module of this
+    /// unit: its spelling needs the manifest of a declaration that is still a
+    /// graph here. (R6d, which builds the modules of a unit)
+    AliasedLocalType,
+    /// The manifest of a type of another unit names a type that is not there.
+    MissingType,
+    /// A published alias has more components waiting than
+    /// `names::Scopes::module_shape` keeps.
+    ModulePath,
+    /// The expansions of a declaration's parameters need more steps or more
+    /// parts than the checks of a group take (`decl_checks::LIMIT`, `PARTS`).
+    ExpansionLimit,
+    /// `@as("name")` on a field. (R6e)
+    RecordAttribute,
+    /// `@deprecated` on a type: each use of it warns. (R5b)
+    DeprecatedType,
+    /// `@notUndefined`, `@instanceOf` or `@typeOf` on a type, and the
+    /// `@module` and `@scope` that go with them: they are checked. (R6e)
+    RuntimeAnnotation,
+    FfiExternal,
+    DerivedItem,
 }
 
-/// O(1), with no allocations, warnings, writes or publication.
-/// The uninhabited success type prevents a stub from pretending to check a unit.
-pub(crate) fn check_unit() -> Result<Infallible, Declined> {
-    Err(Declined::NotBuilt)
+/// Why a function of the new checker did not finish: the unit has a
+/// feature that is not built, or it has an error. Either way the unit
+/// takes the old road and today's checker reports (CHECKER_REWRITE.md
+/// 10.2, decision 1); nothing is kept for the error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    Declined(Declined),
+    Error,
 }
 
 #[cfg(test)]
@@ -22,9 +128,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn not_built_cannot_publish() {
-        assert_eq!(check_unit(), Err(Declined::NotBuilt));
-        assert_eq!(std::mem::size_of::<Declined>(), 0);
+    fn sizes() {
+        assert_eq!(std::mem::size_of::<Declined>(), 1);
+        assert_eq!(std::mem::size_of::<Stop>(), 1);
+    }
+
+    /// `REASONS` of `scripts/tc_coverage.py` are the variants of [`Declined`]
+    /// in their order, read from the two texts.
+    #[test]
+    fn the_ratchet_knows_every_reason() {
+        let between = |text: &'static str, from: &str, to: &str| {
+            let start = text.find(from).expect(from) + from.len();
+            &text[start..start + text[start..].find(to).expect(to)]
+        };
+        let script = include_str!("../../../scripts/tc_coverage.py");
+        let listed: Vec<&str> = between(script, "REASONS = [", "]")
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .collect();
+        let variants: Vec<&str> = between(include_str!("mod.rs"), "enum Declined {", "\n}")
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with("//"))
+            .map(|line| line.trim_end_matches(','))
+            .collect();
+        assert_eq!(listed, variants);
     }
 }
 
@@ -33,17 +162,19 @@ pub mod level;
 pub mod template;
 
 pub mod segment;
+pub(crate) mod segment_writer;
+pub mod publication;
 pub mod publish;
 pub mod bridge;
 
 pub mod canonical;
 
-// R3 skeleton: bodies are `todo!`, so parameters are unused and an output
-// vector looks like a slice to clippy. Each build slice removes the
-// allowance from the module it completes (CHECKER_REWRITE.md, "R3 as
-// designed").
+// R3: each build slice removed the skeleton's allowance (unused parameters,
+// an output vector that looks like a slice to clippy) from the module it
+// completed (CHECKER_REWRITE.md, "R3 as designed"). `expand` and `relate`
+// are complete; `rows` and `unify` still carry theirs.
 pub mod expand;
-#[allow(dead_code, unused_variables, unused_imports, unused_mut, clippy::ptr_arg)]
+pub mod partial;
 pub mod relate;
 #[allow(dead_code, unused_variables, clippy::ptr_arg)]
 pub mod rows;
@@ -55,6 +186,33 @@ pub mod unify;
 pub mod name_table;
 pub mod names;
 pub mod scope;
+
+// R5a: type declarations and annotations (CHECKER_REWRITE.md, "R5a as
+// designed" and what follows it). `allow(dead_code)`: what a later slice
+// calls first (externals, uses of members, the forms R5b reads).
+#[allow(dead_code)]
+pub(crate) mod decl;
+pub(crate) mod decl_checks;
+pub(crate) mod decl_constraints;
+pub(crate) mod decl_properties;
+pub(crate) mod decl_regular;
+#[allow(dead_code)]
+pub(crate) mod walk;
+#[allow(dead_code)]
+pub(crate) mod foreign;
+// R5b: expressions, patterns, structures (CHECKER_REWRITE.md 10.22). The
+// allowance is for what a later slice reads first; the slice that owns a file
+// takes it off.
+#[allow(dead_code)]
+pub(crate) mod members;
+#[allow(dead_code)]
+pub(crate) mod pattern;
+#[allow(dead_code)]
+pub(crate) mod possible;
+#[allow(dead_code)]
+pub(crate) mod exhaust;
+mod generalize;
+pub mod unit;
 
 // The old environment's report of its bindings, opens and lookups, for the
 // R4 oracle. Not compiled without debug assertions.
@@ -68,8 +226,52 @@ pub(crate) mod scope_oracle;
 #[cfg(test)]
 mod differential;
 #[cfg(test)]
+mod owed_tests;
+#[cfg(test)]
+mod unit_tests;
+// The oracle of generated units with values, and the tests of the walk.
+#[cfg(test)]
+mod walk_oracle;
+#[cfg(test)]
+mod walk_tests;
+// The same for constructors, records, patterns and `switch`. (R5b-2)
+#[cfg(test)]
+mod member_oracle;
+#[cfg(test)]
+mod member_tests;
+#[cfg(test)]
+mod driver_tests;
+#[cfg(test)]
+mod partial_tests;
+#[cfg(test)]
 mod r3_tests;
 // The R4 tests read the old environment's trace, which exists with debug
 // assertions only.
 #[cfg(all(test, debug_assertions))]
 mod r4_tests;
+// The R5a oracle of generated declaration groups, and the R5a tests (which
+// read today's checker through the helpers of the R4 tests).
+#[cfg(test)]
+mod decl_oracle;
+#[cfg(all(test, debug_assertions))]
+mod r5a_tests;
+#[cfg(all(test, debug_assertions))]
+mod r5a2_tests;
+#[cfg(all(test, debug_assertions))]
+mod r5a3_tests;
+#[cfg(all(test, debug_assertions))]
+mod r5a4_tests;
+#[cfg(all(test, debug_assertions))]
+mod r5a5_tests;
+#[cfg(test)]
+mod r5a2b_tests;
+#[cfg(test)]
+mod corpus_tests;
+#[cfg(all(test, debug_assertions))]
+mod r5a6_tests;
+#[cfg(all(test, debug_assertions))]
+mod r5a7_tests;
+#[cfg(all(test, debug_assertions))]
+mod r5a8_tests;
+#[cfg(test)]
+mod r5a9_tests;

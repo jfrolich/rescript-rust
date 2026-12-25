@@ -22,7 +22,10 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 break true;
             }
             match self.js.kind(&self.arena, root) {
-                Kind::Dot => root = self.js.operand(&self.arena, root, 0),
+                // A field. The tag of a block (js_analyzer.ml:378) is held.
+                Kind::Dot if self.js.aux(&self.arena, root) == 0 => {
+                    root = self.js.operand(&self.arena, root, 0)
+                }
                 Kind::Qualified
                 | Kind::Bool
                 | Kind::Str
@@ -253,6 +256,28 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         module
     }
 
+    /// js_exp_make.ml:530 `array_index`: `object[index]`, or the element when
+    /// an array literal without effect has one at the literal `index`. A later
+    /// rule reads the element: `[1, 2][0] + 1` is `2`. Cost: O(1), plus one
+    /// step per node of the literal released.
+    pub(super) fn array_index(&mut self, object: B::E, index: B::E) -> B::E {
+        let position = match self.js.kind(&self.arena, B::of(&object)) {
+            Kind::Array => self.js.int(&self.arena, B::of(&index)),
+            _ => None,
+        };
+        let object = match position {
+            Some(position) => match self.js.project(&mut self.arena, object, None, Some(position)) {
+                Ok(element) => {
+                    self.js.release(&mut self.arena, index);
+                    return element;
+                }
+                Err(object) => object,
+            },
+            None => object,
+        };
+        self.js.index(&mut self.arena, object, index)
+    }
+
     /// X:1434 apply_scoped_access. O(scope segments + spelling bytes).
     fn apply_scoped_access(&mut self, _cx: Cx, mut value: B::E, scopes: &[String]) -> B::E {
         for scope in scopes {
@@ -265,6 +290,20 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// X:1417 translate_scoped_global_value. O(scope segments + spelling bytes).
     fn translate_scoped_global_value(&mut self, cx: Cx, name: &str, scopes: &[String]) -> B::E {
         let head = scopes.first().map_or(name, String::as_str);
+        let value = self.global_value(head);
+        if scopes.is_empty() {
+            value
+        } else {
+            let value = self.apply_scoped_access(cx, value, &scopes[1..]);
+            self.member(value, name)
+        }
+    }
+
+    /// X:1420 `JE.var (Ident.create_persistent head)`: a read of the
+    /// JavaScript global `head`, one variable per name in the unit. One
+    /// interning of `head` (O(head bytes)) and one dense read of the table
+    /// by its text; the first read of a name adds its variable.
+    pub(super) fn global_value(&mut self, head: &str) -> B::E {
         let text = self.arena.intern_text(head);
         if self.external_globals.len() <= text.index() {
             self.external_globals.resize(text.index() + 1, None);
@@ -279,13 +318,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 var
             }
         };
-        let value = self.js.var(&mut self.arena, var);
-        if scopes.is_empty() {
-            value
-        } else {
-            let value = self.apply_scoped_access(cx, value, &scopes[1..]);
-            self.member(value, name)
-        }
+        self.js.var(&mut self.arena, var)
     }
 
     /// X:621 translate_scoped_module_value. O(scope segments + spelling bytes)
@@ -451,12 +484,14 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 let index = self.js.pop();
                 let receiver = self.js.pop();
                 let receiver = self.apply_scoped_access(cx, receiver, &decl.scopes);
-                let target = self.js.index(&mut self.arena, receiver, index);
                 let value = match value {
+                    // The place and not the element, which OCaml reads
+                    // (js_of_lam_array.ml:30).
                     Some(value) => {
+                        let target = self.js.index(&mut self.arena, receiver, index);
                         self.js.bin_plain(&mut self.arena, crate::js_ir::BinOp::Eq, target, value)
                     }
-                    None => target,
+                    None => self.array_index(receiver, index),
                 };
                 self.add_external_effect(cx, effect, value)
             }
@@ -916,6 +951,28 @@ mod tests {
                 );
                 oracle_tests::compare(a, root);
             }
+        }
+    }
+
+    /// js_analyzer.ml:378 `is_okay_to_duplicate`: a field is, the tag of a
+    /// block is not. With statements before it, the tag gets a variable.
+    #[test]
+    fn a_receiver_that_reads_a_tag_is_held() {
+        for tag in [true, false] {
+            let mut a = LamArena::new();
+            let unit = a.const_(Constant::Int { i: 0, comment: None });
+            let condition = a.const_(Constant::JsTrue);
+            let head = a.while_(condition, unit);
+            let value = a.var(Ident::new("v", 10, crate::ident::IdentFlags::NONE));
+            let read = if tag {
+                Primitive::Pobjtag
+            } else {
+                Primitive::Pfield(0, crate::lambda::FieldDbgInfo::Module { name: "x".into() })
+            };
+            let read = a.prim_raw(read, &[value], LamLoc::NONE);
+            let receiver = a.seq_raw(head, read);
+            let root = a.prim_raw(Primitive::PjsObjectGet("len".into()), &[receiver], LamLoc::NONE);
+            oracle_tests::compare(a, root);
         }
     }
 

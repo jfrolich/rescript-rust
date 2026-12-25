@@ -18,6 +18,7 @@ impl std::fmt::Display for Unsupported {
         f.write_str(self.0)
     }
 }
+
 impl std::error::Error for Unsupported {}
 
 /// Imported tree and the legacy identities required by the temporary exporter.
@@ -32,6 +33,8 @@ pub struct Imported {
     /// The variables the export blocks name, block after block, each block
     /// preceded by its length. Filled for the lowering only (T4a).
     pub(super) export_vars: Vec<u32>,
+    /// `LamArena::joined_statements`.
+    pub(super) joined_statements: u32,
     /// The legacy name of each static label a round created.
     labels: std::collections::BTreeMap<u32, u32>,
     #[cfg(test)]
@@ -101,6 +104,7 @@ impl Importer {
             idents: self.idents,
             globals: self.globals,
             export_vars: self.export_vars.unwrap_or_default(),
+            joined_statements: 0,
             labels: Default::default(),
             #[cfg(test)]
             identifier_lookups: self.identifier_lookups,
@@ -116,11 +120,11 @@ impl Importer {
             }
             L::StaticCatch { info, .. } => {
                 let h = arena.catch_payload(info);
-                if self.bir.pools.catch_labels.contains_key(&(h.label as u32)) {
+                if self.bir.pools.catch_labels.contains_key(&label_in(h.label)) {
                     return Err(Unsupported("reused static catch label"));
                 }
                 let params = self.span(arena.idents(h.params))?;
-                self.bir.catch_header(h.label as u32, params);
+                self.bir.catch_header(label_in(h.label), params);
             }
             L::Let { id, .. }
             | L::TryWith { id, .. }
@@ -184,7 +188,7 @@ impl Importer {
                 C::ImmString(s) => Constant::ImmString(self.bir.intern_text(s)),
                 C::Pointer(s) => Constant::Pointer(self.bir.intern_text(s)),
                 C::Float(spelling) => {
-                    let id = self.bir.intern_float(spelling)?;
+                    let id = self.bir.intern_float(spelling);
                     values.truncate(start);
                     values.push(id);
                     continue;
@@ -260,9 +264,6 @@ impl Importer {
             }
             L::LetRec { ids, values, .. } => {
                 let span = self.span(a.ident_run(ids, a.list_len(values)))?;
-                if span.is_empty() {
-                    return Err(Unsupported("empty recursive binding group"));
-                }
                 View::LetRec {
                     first: VarId(span.start),
                     values: &c[..c.len() - 1],
@@ -325,16 +326,16 @@ impl Importer {
                 }
             }
             L::StaticRaise { label, .. } => {
-                if !self.bir.pools.catch_labels.contains_key(&(label as u32)) {
+                if !self.bir.pools.catch_labels.contains_key(&label_in(label)) {
                     return Err(Unsupported("unbound static exit label"));
                 }
                 View::Exit {
-                    label: label as u32,
+                    label: label_in(label),
                     args: c,
                 }
             }
             L::StaticCatch { info, .. } => {
-                let label = a.catch_payload(info).label as u32;
+                let label = label_in(a.catch_payload(info).label);
                 let header = self.bir.pools.catch_labels[&label];
                 View::Catch {
                     body: c[0],
@@ -486,7 +487,7 @@ fn sharing_facts(arena: &LamArena, root: Lam) -> (Vec<u8>, usize, u8) {
 }
 
 /// An import that recorded the variables of every export block: what the
-/// unit lowering (`lower::lower_with_resolver`) reads its exports from. Only
+/// unit lowering (`lower::lower_with`) reads its exports from. Only
 /// `import_for_lowering` makes one, so a unit imported without the records
 /// cannot reach the export coercion.
 pub(crate) struct ForLowering(Imported);
@@ -578,6 +579,7 @@ fn import_with_facts(arena: &LamArena, root: Lam, has_binder: &[u8], reachable: 
         idents: importer.idents,
         globals: importer.globals,
         export_vars: importer.export_vars.unwrap_or_default(),
+        joined_statements: arena.joined_statements(),
         labels: Default::default(),
         #[cfg(test)]
         identifier_lookups: importer.identifier_lookups,
@@ -773,6 +775,25 @@ mod tests {
     }
 
     #[test]
+    fn every_label_has_a_number_of_its_own_and_comes_back() {
+        let labels = [0, 1, 2, 500_000_000, i32::MAX, -1, -2, -500_000_000, i32::MIN];
+        let mut numbers: Vec<_> = labels.iter().map(|&label| label_in(label)).collect();
+        assert_eq!(numbers.iter().map(|&number| label_out(number)).collect::<Vec<_>>(), labels);
+        numbers.sort_unstable();
+        numbers.dedup();
+        assert_eq!(numbers.len(), labels.len());
+        // The label of an exception arm leaves room for the copies of a catch,
+        // and a copy is an exception arm's when its source is.
+        let mut b = Bir::default();
+        b.catch_header(label_in(-1), VarSpan::default());
+        for source in [-1, 1] {
+            let copy = b.fresh_label(label_in(source));
+            assert_eq!(is_exception_label(copy), source < 0);
+            b.catch_header(copy, VarSpan::default());
+        }
+    }
+
+    #[test]
     fn rebuilt_catches_sharing_a_label_are_catch_only_binders() {
         let mut a = LamArena::new();
         let body = a.static_raise(1, &[]);
@@ -799,13 +820,13 @@ mod tests {
     }
 
     #[test]
-    fn invalid_spelling_falls_back() {
-        let mut a = LamArena::new();
-        let root = a.const_(C::Float("not a float".into()));
-        assert!(matches!(
-            import_lambda(&a, root),
-            Err(Unsupported("invalid float constant spelling"))
-        ));
+    fn a_float_that_is_no_number_keeps_its_spelling() {
+        let mut b = Bir::default();
+        let id = b.intern_float("0b1.5");
+        let Constant::Float(f) = b.constant(id) else { panic!("not a float") };
+        assert!(f.value().is_nan());
+        assert_eq!(b.text(f.spelling()), "0b1.5");
+        assert_eq!(id, b.intern_float("0b1.5"));
     }
 }
 
@@ -928,8 +949,10 @@ impl Imported {
         self.labels.insert(fresh, legacy);
     }
 
+    /// The legacy label of `label`, a copy's that of its origin. O(log n) in
+    /// the copies registered.
     fn label(&self, label: u32) -> i32 {
-        self.labels.get(&label).copied().unwrap_or(label) as i32
+        label_out(self.labels.get(&label).copied().unwrap_or(label))
     }
 
     /// The unit's module table, for a host that imports fragments.
@@ -1196,9 +1219,9 @@ mod roundtrip_tests {
         let mut b = Bir::default();
         let mut ids = Vec::new();
         for spelling in ["1.", "1.0", "1e0", "0x1p0", "1.00"] {
-            let id = b.intern_float(spelling).unwrap();
+            let id = b.intern_float(spelling);
             assert!(!ids.contains(&id));
-            assert_eq!(id, b.intern_float(spelling).unwrap());
+            assert_eq!(id, b.intern_float(spelling));
             let Constant::Float(f) = b.constant(id) else {
                 panic!("not a float")
             };
@@ -1206,7 +1229,7 @@ mod roundtrip_tests {
             assert_eq!(b.text(f.spelling()), spelling);
             ids.push(id);
         }
-        let id = b.intern_float("-0.").unwrap();
+        let id = b.intern_float("-0.");
         let Constant::Float(f) = b.constant(id) else {
             panic!("not a float")
         };

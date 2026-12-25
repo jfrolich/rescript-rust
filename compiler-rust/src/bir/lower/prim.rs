@@ -97,11 +97,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// P: compile_primitive_js / compile_debugger source locations on statements.
     /// O(1): one location lookup and one statement push.
     fn primitive_statement(&mut self, mut statement: B::S, loc: crate::lambda::LamLoc) {
-        if self
-            .locations
-            .and_then(|locations| locations.get(loc))
-            .is_some_and(|loc| !loc.loc_ghost && loc.loc_start.cnum >= 0)
-        {
+        if self.is_located(loc) {
             self.js.locate_stmt(&mut self.arena, &mut statement, loc);
         }
         self.statements.push(statement);
@@ -319,7 +315,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 // P:642 / E:653 folds typeof before comparing the type name.
                 let typeof_ = self.js.typeof_(&mut self.arena, take(&mut values));
                 let object = self.js.string(&mut self.arena, "object");
-                self.js.bin(&mut self.arena, BinOp::EqEqEq, typeof_, object)
+                self.primitive_literal_comparison(crate::lambda::Comparison::Eq, typeof_, object, false)
             }
             // P: compile_primitive_js, indexing. Both string forms are checked.
             Primitive::Pstringrefs | Primitive::Pstringrefu => {
@@ -328,7 +324,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             Primitive::Parrayrefs => self.runtime("Primitive_array", "get", &mut values),
             Primitive::Parrayrefu => {
                 if values.len() == 2 {
-                    self.js.index(&mut self.arena, take(&mut values), take(&mut values))
+                    self.array_index(take(&mut values), take(&mut values))
                 } else {
                     for v in values.by_ref() {
                         self.js.release(&mut self.arena, v);
@@ -338,6 +334,8 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             }
             Primitive::Parraysetu => {
                 if values.len() == 3 {
+                    // The place and not the element, which OCaml reads
+                    // (js_of_lam_array.ml:30).
                     let target = self.js.index(&mut self.arena, take(&mut values), take(&mut values));
                     let assignment = self.js.bin(&mut self.arena, BinOp::Eq, target, take(&mut values));
                     let unit = self.js.undefined(&mut self.arena, false);
@@ -426,7 +424,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     self.js.kind(&self.arena, value),
                     Kind::Var | Kind::Undefined | Kind::Null
                 ) {
-                    let copy = self.js.copy_leaf(&mut self.arena, value);
+                    let copy = self.primitive_leaf_copy(value);
                     let test = if nullable {
                         self.js.is_nullish(&mut self.arena, copy)
                     } else {
@@ -538,7 +536,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 self.js.int_add(&mut self.arena, true, zero, take(&mut values))
             }
             Primitive::Pnegfloat => {
-                let value = self.arena.intern_float("0.").unwrap();
+                let value = self.arena.intern_float("0.");
                 let zero = self.js.number(&mut self.arena, value);
                 self.js.bin(&mut self.arena, BinOp::Minus, zero, take(&mut values))
             }
@@ -692,26 +690,34 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 unreachable!("PextensionSlotEq is lowered in raw_lambda::lower")
             }
         };
-        // C: primitive_uses_default_compilation / with_source_loc. Preserve
-        // a child's existing location when a normalizer returns that child.
-        let located = match primitive {
-            Primitive::Pdebugger => false,
-            Primitive::Pfield(_,crate::lambda::FieldDbgInfo::Module { .. }) =>
-                !matches!(self.source.lists.get(prim.operands),[arg] if matches!(self.source.view(*arg),View::Global { .. })),
-            _ => true,
-        };
+        // Only `compile_primitive_default` locates its result
+        // (lam_compile.ml:1819). A `debugger`, the field of a module of
+        // another unit and the object primitives have cases of their own
+        // without a location, and a method keeps that of its function. A child
+        // a normalizer returns keeps its own.
+        let of_module = matches!(primitive, Primitive::Pfield(_, crate::lambda::FieldDbgInfo::Module { .. }))
+            && matches!(self.source.lists.get(prim.operands), [arg] if matches!(self.source.view(*arg), View::Global { .. }));
+        let located = !of_module
+            && !matches!(
+                primitive,
+                Primitive::Pdebugger
+                    | Primitive::PjsObjectGet(_)
+                    | Primitive::PjsObjectSet(_)
+                    | Primitive::PjsObjectCreate(_)
+                    | Primitive::PjsFnMethod
+            );
         if located && !self.js.located(&self.arena, B::of(&value))
-            && self.locations.and_then(|t|t.get(payload.loc)).is_some_and(|loc| !loc.loc_ghost && loc.loc_start.cnum >= 0) {
+            && self.is_located(payload.loc) {
             self.js.locate(&mut self.arena, &mut value, payload.loc);
         }
-        Ok(self.primitive_result(
-            cx,
-            self.statements.since(Span {
-                start: statements.start,
-                len: 0,
-            }),
-            value,
-        ))
+        let run = self.statements.since(Span { start: statements.start, len: 0 });
+        if of_module && !self.statements.has_statements(run) {
+            // compiler/core/lam_compile.ml:424-430 compile_external_field; the
+            // member of a local module keeps its value (1840-1842).
+            self.statements.remove_empty(run);
+            return Ok(self.probe_bare(cx, value));
+        }
+        Ok(self.primitive_result(cx, run, value))
     }
 
     /// C: declare_compiled, assign_compiled, return_compiled: conv after sequencing.

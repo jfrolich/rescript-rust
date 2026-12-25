@@ -6,8 +6,7 @@
 //! before both branches, so no statement is moved once per enclosing
 //! conditional. A run becomes a child list exactly once.
 use super::*;
-use crate::bir::NodeFlags;
-use crate::emit::row::{self, flag};
+use crate::emit::row;
 use crate::js_ir::BinOp;
 
 /// The construct a `Conditional` frame lowers.
@@ -24,12 +23,17 @@ pub(super) enum Kind {
 /// The variable the branches of a conditional assign.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Target {
-    /// Rows R4 and R5, and a short circuit that is not declared or assigned.
+    /// Rows R4 and R5, and an `||` that is not declared or assigned.
     None,
     /// Row R1: the result the conditional creates.
     Result(VarId),
     /// Rows R2 and R3: the variable of the continuation.
     Given(VarId),
+    /// The result of an `&&`, created after the operands. This slot holds its
+    /// declaration, before the statements of the left operand
+    /// (compiler/core/lam_compile.ml:1293). The result of an `||` is declared
+    /// after them (1331-1336).
+    First(u32),
 }
 
 /// The operands of a conditional or short circuit, saved while its children
@@ -42,30 +46,37 @@ pub(super) struct Conditional {
     else_: NodeId,
     target: Target,
     kind: Kind,
-    /// Row R5 step 0 applies: only the test is lowered.
-    unit: bool,
     /// A slot for a declaration is reserved before the head slot.
     declares: bool,
-    /// Row R5 step 1 may apply: neither branch holds a construct that is
-    /// lowered to statements in every continuation (C:5139).
-    folds: bool,
 }
 
 /// Where the output of a conditional starts and where its head slot is. The
-/// declaration slot, when there is one, is the slot before the head.
+/// declaration slot, when there is one, is the slot before the head, or that of
+/// `Target::First`.
 #[derive(Clone, Copy)]
 struct Parts {
     start: u32,
     head: u32,
-    /// Row R5 step 1 may apply (`Conditional::folds`).
-    folds: bool,
 }
 
 pub(super) const EMPTY: Span = Span { start: 0, len: 0 };
 
 impl<B: super::js_stmt::JsStmt> State<'_, B> {
+    /// Whether `node` is `&&` (or `||`), and what it is in a return
+    /// continuation; `None` for any other node. O(1).
+    pub(super) fn short_in_return(&self, node: NodeId) -> Option<(bool, InReturn)> {
+        use crate::lambda::lam_primitive::Primitive;
+        let View::Prim { primitive, args: &[left, right] } = self.source.view(node) else { return None };
+        let and = match self.arena.primitive(primitive).primitive {
+            Primitive::Psequand => true,
+            Primitive::Psequor => false,
+            _ => return None,
+        };
+        Some((and, crate::bir::l::norm::in_return(&self.source, &self.arena, and, left, right)))
+    }
+
     /// K1: C:1812, rows R1 to R6 and section 3.7, on entering the node. One
-    /// call is constant, including the two cached branch facts for R5 step 0.
+    /// call costs O(1): at most one new variable.
     pub(super) fn conditional(
         &mut self,
         cx: Cx,
@@ -75,14 +86,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         else_: NodeId,
     ) -> Result<Conditional, Unsupported> {
         let returns = matches!(cx.cont, Cont::Effect(Tail::Return(_)));
-        // R5 step 0, C:3691 compile_if_unit_return_tail_block: decided before
-        // the branches are lowered, so nothing is lowered and discarded.
-        let unit = returns
-            && !matches!(cx.cont, Cont::Effect(Tail::Return(Ret::Named { loop_: Some(_), .. })))
-            && cx.return_unit
-            && kind == Kind::If
-            && self.trivial_unit(then_)
-            && self.trivial_unit(else_);
         let (target, declares) = match (kind, cx.cont) {
             // 3.8: the result precedes the identifiers of the branches.
             (Kind::If, Cont::Value(_)) => (Target::Result(self.fresh_variable("tmp")), true),
@@ -90,32 +93,28 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             (_, Cont::Assign(target)) => (Target::Given(target), false),
             (Kind::If, Cont::Effect(_)) => (Target::None, false),
             // 3.7: the result of a short circuit is created after its operands.
+            (Kind::And, Cont::Value(_) | Cont::Effect(_)) if !returns => {
+                (Target::First(self.statements.reserve()), false)
+            }
             (Kind::And | Kind::Or, Cont::Value(_) | Cont::Effect(_)) => (Target::None, !returns),
         };
-        // C:5139 lambda_contains_statement_value_form, as two flag reads.
-        let statement = |node: NodeId| {
-            self.source.node(node).flags().contains(NodeFlags::HAS_STATEMENT)
-        };
-        let folds = !statement(then_) && !statement(else_);
         Ok(Conditional {
             condition,
             then_,
             else_,
             target,
             kind,
-            unit,
             declares,
-            folds,
         })
     }
 
     /// The continuation the branches are probed in (3.6, "The new lowering";
-    /// 3.7 for the right operand of a short circuit). Constant.
+    /// 3.7 for the right operand of a short circuit). Cost: O(1), one match.
     fn branch_cx(cx: Cx, conditional: &Conditional) -> Cx {
         let cont = match (conditional.kind, conditional.target, cx.cont) {
             (_, _, Cont::Effect(Tail::Return(_))) => cx.cont,
             (Kind::If, Target::Result(target) | Target::Given(target), _) => Cont::Assign(target),
-            (Kind::If, Target::None, _) => Cont::Effect(Tail::No),
+            (Kind::If, Target::None | Target::First(_), _) => Cont::Effect(Tail::No),
             (Kind::And | Kind::Or, _, _) => Cont::Value(Tail::No),
         };
         Cx {
@@ -125,8 +124,8 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         }
     }
 
-    /// K1: C:1812. The test, then the branches unless row R5 step 0 applies.
-    /// Constant.
+    /// K1: C:1812. The test, then the branches. Cost: O(1),
+    /// at most three children pushed.
     pub(super) fn conditional_children(
         &self,
         cx: Cx,
@@ -140,9 +139,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             },
             conditional.condition,
         ));
-        if conditional.unit {
-            return;
-        }
         let branch = Self::branch_cx(cx, conditional);
         into.push((branch, conditional.then_));
         if conditional.kind == Kind::If {
@@ -169,16 +165,15 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 self.arena.vars.order[target.index()] = self.next_order;
                 self.next_order += 1;
             }
-            if !conditional.unit {
-                if conditional.declares {
-                    self.statements.reserve();
-                }
+            if conditional.declares {
                 self.statements.reserve();
             }
-            out.stmts = self.statements.since(Span {
-                start: out.stmts.start,
-                len: 0,
-            });
+            self.statements.reserve();
+            let start = match conditional.target {
+                Target::First(slot) => slot,
+                _ => out.stmts.start,
+            };
+            out.stmts = self.statements.since(Self::from(start));
             return Probed::Out(out);
         }
         let Probed::Out(mut out) = child else {
@@ -192,7 +187,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     if out.finished == Finished::True {
                         self.js.release(&mut self.arena, value);
                     } else {
-                        self.drop_pure_effect(value);
+                        self.push_effect_value(value);
                     }
                 }
             }
@@ -224,15 +219,9 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         let start = test.stmts.start;
         let end = start + test.stmts.len;
         let test = test.value.expect("test value");
-        if conditional.unit {
-            // R5 step 0, C:3691: the test alone, kept only for its effects.
-            self.push_s_if_empty(test);
-            return Probed::Out(self.output(start, None, Finished::True));
-        }
         let parts = Parts {
             start,
             head: end - 1,
-            folds: conditional.folds,
         };
         let yes = children.next().expect("first branch");
         if conditional.kind == Kind::If {
@@ -241,9 +230,9 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         }
         let and = conditional.kind == Kind::And;
         if !matches!(cx.cont, Cont::Effect(Tail::Return(_))) {
-            return self.short_circuit(cx, and, parts, test, yes);
+            return self.short_circuit(cx, conditional.target, and, parts, test, yes);
         }
-        // 3.7, C:3187 compile_short_circuit_return_output: the If rule with
+        // 3.7, `ShortCircuitOp::conditional`: the If rule with
         // a constant branch; no L node is built.
         let constant = self.js.boolean(&mut self.arena, !and);
         let constant = Probed::Free(self.free.push(Free::Leaf(constant)));
@@ -276,11 +265,10 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     return Probed::Free(self.free.push(Free::Cond { test, then_, else_ }));
                 }
                 if matches!(cx.cont, Cont::Effect(Tail::No)) {
-                    // C:7612 compiled_from_effect_block reads the whole block.
                     let then_ = self.free_value(cx, then_);
                     let else_ = self.free_value(cx, else_);
-                    self.free_effect(test, then_, else_);
-                    return self.effect_output(parts.start);
+                    let value = self.free_effect(test, then_, else_);
+                    return self.effect_output(parts.start, value);
                 }
                 let free = self.free.push(Free::Cond { test, then_, else_ });
                 let out = self.realize(cx, Probed::Free(free));
@@ -300,7 +288,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 let no = self.run(assign, no);
                 self.assigning_conditional(cx.cont, parts, test, target, yes, no)
             }
-            (_, Target::None) => {
+            (_, Target::None | Target::First(_)) => {
                 unreachable!("a value, declared or assigned conditional has a target")
             }
         }
@@ -376,16 +364,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         self.statements.kill(run);
     }
 
-    /// `[return value]`: whether the run is one `return` with a value, read
-    /// in place. O(1) on a trimmed run.
-    fn single_return(&mut self, run: Span) -> bool {
-        let Some((_, statement)) = self.statements.only(run) else {
-            return false;
-        };
-        self.js.stmt_kind(&self.arena, statement) == row::Kind::Return
-            && self.js.value_of(&self.arena, statement).is_some()
-    }
-
     /// C:5187 take_single_result_assignment: `[target = value]`, the slot of
     /// the statement, read in place. O(1) on a trimmed run.
     pub(super) fn single_assignment(&mut self, run: Span, target: VarId) -> Option<u32> {
@@ -446,6 +424,23 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         }
     }
 
+    /// The output `[S.if_ test yes ~else_:no]` after the statements of the
+    /// test: a kept tail and its guard are one block when statements precede
+    /// them, else they are the output. Cost: `if_in_place`'s, plus
+    /// `block_statement`'s or `unnest`'s.
+    fn if_output(&mut self, parts: Parts, test: B::E, yes: Span, no: Span) {
+        self.if_in_place(parts.head, test, yes, no);
+        let prelude = Span {
+            start: parts.start,
+            len: parts.head - parts.start,
+        };
+        if self.statements.first(prelude).is_some() {
+            self.block_statement(parts.head);
+        } else {
+            self.unnest(parts.start);
+        }
+    }
+
     /// B:1225 block over the statements from `head`: more than one becomes
     /// one explicit block. One step per statement wrapped, each wrapped once.
     fn block_statement(&mut self, head: u32) {
@@ -482,27 +477,13 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         }
     }
 
-    /// C:7612 compiled_from_effect_block over the output from `start`: a
-    /// lone expression statement becomes the value. O(1), plus `unnest`.
-    fn effect_output(&mut self, start: u32) -> Probed<B> {
-        let value = match self.unnest(start) {
-            Some(slot) if self.js.stmt_kind(&self.arena, self.statements.at(slot)) == row::Kind::Exp => {
-                let statement = self.statements.take(slot);
-                let value = self.js.take_value(&mut self.arena, statement);
-                self.statements.trim(Self::from(start));
-                value
-            }
-            _ => self.js.undefined(&mut self.arena, false),
-        };
-        Probed::Out(self.output(start, Some(value), Finished::False))
-    }
-
-    /// O:359 push_s_if_empty: the test as a statement when it has effects.
-    /// Cost: J-M14's: one step, O(1) per statement pushed, and the nodes of
-    /// a pure test released.
-    fn push_s_if_empty(&mut self, test: B::E) {
-        let statements = &mut self.statements;
-        self.js.effect_if_impure(&mut self.arena, test, |s| statements.push(s));
+    /// The output of an effect conditional from `start`, with its value when
+    /// it has one. What `if_statement` makes stays a statement, also when it
+    /// is one expression or an empty block
+    /// (compiler/core/lam_compile.ml:1645-1700). O(1), plus `unnest`.
+    fn effect_output(&mut self, start: u32, value: Option<B::E>) -> Probed<B> {
+        self.unnest(start);
+        Probed::Out(self.output(start, value, Finished::False))
     }
 
     /// Rows R1 to R3 on the two runs that assign `target`. Cost:
@@ -525,7 +506,13 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             let value = self.js.var(&mut self.arena, target);
             return Probed::Out(self.output(parts.start, Some(value), Finished::False));
         }
-        let merged = self.merge_assignments(test, target, yes, no);
+        // `S.if_` takes the branch of a constant test before it looks at the
+        // declaration (compiler/core/js_stmt_make.ml:255).
+        let merged = if matches!(cont, Cont::Declare(..)) && self.is_constant_test(&test) {
+            Err((test, yes, no))
+        } else {
+            self.merge_assignments(test, target, yes, no)
+        };
         match (cont, merged) {
             // R2, C:5049 compile_declared_if_block.
             (Cont::Declare(kind, _), Ok(value)) => {
@@ -546,6 +533,11 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             }
         }
         Probed::Out(self.output(parts.start, None, Finished::False))
+    }
+
+    /// Whether `test` is `true` or `false`. O(1).
+    pub(super) fn is_constant_test(&self, test: &B::E) -> bool {
+        self.js.kind(&self.arena, B::of(test)) == row::Kind::Bool
     }
 
     /// Rows R2 and R3 before their result: the swap of C:6741
@@ -597,8 +589,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         }
     }
 
-    /// R4 steps 2 to 4, C:4884 compile_if_effect_block, then C:7612
-    /// compiled_from_effect_block. Cost: one `if_statement` over the branch
+    /// R4 steps 2 to 4, C:4884 compile_if_effect_output. Cost: one `if_statement` over the branch
     /// that becomes the guarded list; the other branch is not read.
     fn effect_conditional(
         &mut self,
@@ -619,69 +610,61 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             // Step 3: a free else branch without effects.
             (Some(yes), None) => self.if_statement(test, yes, EMPTY),
             (Some(yes), Some(no)) => {
-                // js_stmt_make.ml:186 block_last_is_return_throw_or_continue,
-                // on the literal last statement.
-                let terminal = self.statements.last(yes).is_some_and(|last| {
-                    matches!(
-                        self.js.stmt_kind(&self.arena, last),
-                        row::Kind::Return | row::Kind::Throw | row::Kind::Break | row::Kind::Continue
-                    )
-                });
-                if self.single_return(no) {
-                    // Step 4, first form: the then branch follows in place.
-                    let test = self.js.not(&mut self.arena, test);
-                    self.if_statement(test, no, EMPTY)
-                } else if terminal {
-                    // Step 4, second form: the else branch follows in place.
-                    self.if_statement(test, yes, EMPTY)
-                } else {
-                    self.if_statement(test, yes, no)
-                }
+                self.if_output(parts, test, yes, no);
+                return self.effect_output(parts.start, None);
             }
             (None, None) => unreachable!("two free branches are row R4 step 1"),
         };
         self.place(parts.head, statement);
-        self.effect_output(parts.start)
+        self.effect_output(parts.start, None)
     }
 
     /// `E(branch)` as a run (C:4875 compiled_to_effect_block), or nothing for
-    /// a free branch whose value has no effect (E:15). O(1), plus J-M14 or
-    /// the nodes of a strict value released.
+    /// a free branch whose value has no effect (B:102). Cost: one step per
+    /// deferred part of the branch, which is consumed here, plus J-M14 or the
+    /// nodes of a strict value released.
     fn effect_run(&mut self, cx: Cx, branch: Probed<B>) -> Option<Span> {
         match branch {
             // B:1565 unnest_block has nothing to do here: no producer of an
             // effect output leaves one block as its only statement.
             Probed::Out(out) => Some(out.stmts),
             Probed::Free(free) => {
-                let value = self.free_value(cx, free);
-                if self.js.has(&self.arena, B::of(&value), flag::STRICT) {
+                // The other branch has statements. A branch whose value has no
+                // effect is dropped, and any other is compiled again as an
+                // effect (compiler/core/lam_compile.ml:1663-1700).
+                if self.free.is_strict(&self.js, &self.arena, &free) {
+                    let value = self.free_value(cx, free);
                     self.js.release(&mut self.arena, value);
                     return None;
                 }
                 let mark = self.statements.mark();
-                self.drop_pure_effect(value);
-                Some(self.statements.since(mark))
+                if let Some(value) = self.realize(cx, Probed::Free(free)).value {
+                    self.push_effect_value(value);
+                }
+                Some(self.statements.trim(mark))
             }
         }
     }
 
-    /// R4 step 1 on the values of two free branches: pushes the statements.
+    /// R4 step 1 on the values of two free branches: a value when both have
+    /// an effect, else pushes the statement
+    /// (compiler/core/lam_compile.ml:1645-1662).
     /// O(1), plus J-M0 over the comma spine of each value.
-    fn free_effect(&mut self, test: B::E, yes: B::E, no: B::E) {
+    fn free_effect(&mut self, test: B::E, yes: B::E, no: B::E) -> Option<B::E> {
         let yes = self.js.without_pure(&mut self.arena, yes);
         let no = self.js.without_pure(&mut self.arena, no);
         let (test, value) = match (yes, no) {
-            (None, None) => return self.push_s_if_empty(test),
-            (Some(yes), Some(no)) => {
-                let value = self.js.cond(&mut self.arena, test, yes, no);
-                return self.drop_pure_effect(value);
-            }
-            (Some(value), None) => (test, value),
-            (None, Some(value)) => (self.js.not(&mut self.arena, test), value),
+            (None, None) => (test, None),
+            // Two equal branches are a comma of the test and one.
+            (Some(yes), Some(no)) => return Some(self.js.cond(&mut self.arena, test, yes, no)),
+            (Some(value), None) => (test, Some(value)),
+            (None, Some(value)) => (self.js.not(&mut self.arena, test), Some(value)),
         };
         let mark = self.statements.mark();
-        let statement = self.js.exp_rule(&mut self.arena, value);
-        self.statements.push(statement);
+        if let Some(value) = value {
+            let statement = self.js.exp_rule(&mut self.arena, value);
+            self.statements.push(statement);
+        }
         let run = self.statements.since(mark);
         let statement = self.if_statement(test, run, EMPTY);
         let empty = self.js.is_empty_block(&self.arena, &statement)
@@ -691,14 +674,14 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         if let Some(id) = empty {
             self.statements.note_empty_block(slot, id);
         }
+        None
     }
 
-    /// R5 steps 1 and 3, C:5267 compile_if_return_output, then the
-    /// unnest_block of C:3179 compile_return_output. Step 1 reads the
-    /// expression statements that lead each branch and stops at the first
-    /// other statement; step 3 is `if_in_place`. A branch kept as the
-    /// statements after a guard is not read, moved or copied. Cost: O(the
-    /// statements read, folded or consumed), plus `if_in_place`'s.
+    /// R5 when a branch needs statements: `S.if_` on the two returned
+    /// branches (compiler/core/lam_compile.ml:1708-1716; two free branches are
+    /// `finish_if`'s), then the unnest_block of C:3179 compile_return_output.
+    /// A branch kept as the statements after a guard is not read, moved or
+    /// copied. Cost: that of `if_in_place`.
     fn return_conditional(
         &mut self,
         cx: Cx,
@@ -709,152 +692,8 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     ) -> Probed<B> {
         let yes = self.run(cx, yes);
         let no = self.run(cx, no);
-        if matches!(cx.cont, Cont::Effect(Tail::Return(Ret::Named { loop_: Some(_), .. }))) {
-            return self.tail_return_conditional(parts, test, yes, no);
-        }
-        // Step 1, C:5241 try_fold_effect_only_return_tail, behind the legacy
-        // gate lambda_contains_statement_value_form (C:5139): `folds`.
-        if parts.folds && self.returns_after_effects(yes) && self.returns_after_effects(no) {
-            let then_ = self.fold_return_tail(yes);
-            let else_ = self.fold_return_tail(no);
-            self.kill(yes, no);
-            let value = self.js.cond(&mut self.arena, test, then_, else_);
-            let statement = self.js.return_(&mut self.arena, value);
-            self.statements.fill(parts.head, statement);
-            return Probed::Out(self.output(parts.start, None, Finished::True));
-        }
-        // Step 3, C:5368 compile_test_return_block_with_fallback.
-        if !self.single_return(yes) && self.single_return(no) {
-            // One block of `if (!c) E` and `T`; `T` stays in place.
-            let test = self.js.not(&mut self.arena, test);
-            let statement = self.if_statement(test, no, EMPTY);
-            self.place(parts.head, statement);
-        } else {
-            self.if_in_place(parts.head, test, yes, no);
-        }
-        let prelude = Span {
-            start: parts.start,
-            len: parts.head - parts.start,
-        };
-        if self.statements.first(prelude).is_some() {
-            // The block is one of several statements and stays a block.
-            self.block_statement(parts.head);
-        } else {
-            self.unnest(parts.start);
-        }
+        self.if_output(parts, test, yes, no);
         Probed::Out(self.output(parts.start, None, Finished::False))
-    }
-
-    /// R6: O(consumed statements), with the fallthrough run kept in place.
-    /// Unlike R5, do not discard unit returns or fold non-free return tails.
-    /// A unit return exits the loop; falling through repeats it.
-    fn tail_return_conditional(&mut self, parts: Parts, test: B::E, yes: Span, no: Span) -> Probed<B> {
-        let conjunction = self.js.kind(&self.arena, B::of(&test)) == row::Kind::Bin
-            && self.js.aux(&self.arena, B::of(&test)) == BinOp::And as u8;
-        let continues = self.statements.last(yes).is_some_and(|s| self.js.stmt_kind(&self.arena, s) == row::Kind::Continue);
-        let terminal = self.statements.last(no).is_some_and(|s| matches!(self.js.stmt_kind(&self.arena, s), row::Kind::Return | row::Kind::Throw | row::Kind::Break));
-        if conjunction && continues && terminal {
-            let then_ = self.merge_tail_guard(no);
-            let empty = self.js.list(&mut self.arena, 0, std::iter::empty());
-            let else_ = self.js.block_of(&mut self.arena, empty);
-            let condition = self.js.not(&mut self.arena, test);
-            let statement = self.js.if_blocks(&mut self.arena, condition, then_, else_);
-            self.place(parts.head, statement);
-        } else {
-            self.if_in_place(parts.head, test, yes, no);
-            let prelude = Span { start: parts.start, len: parts.head - parts.start };
-            if self.statements.first(prelude).is_some() { self.block_statement(parts.head); }
-        }
-        self.unnest(parts.start);
-        Probed::Out(self.output(parts.start, None, Finished::False))
-    }
-
-    /// R6 guard merge (legacy merge_terminal_guard_fallthrough_else): O(s)
-    /// consumed statements; inspect the leading guard and terminal endpoints.
-    fn merge_tail_guard(&mut self, run: Span) -> B::S {
-        let merge = match self.statements.first_single_slot(run) {
-            Some((slot, guard)) => {
-                let merges = self.js.stmt_kind(&self.arena, guard) == row::Kind::If
-                    && self.js.branch_last_kind(&self.arena, guard, true).is_none()
-                    && matches!(
-                        self.js.branch_last_kind(&self.arena, guard, false),
-                        Some(row::Kind::Return | row::Kind::Throw | row::Kind::Break | row::Kind::Continue)
-                    );
-                merges.then_some(slot)
-            }
-            None => None,
-        };
-        // The guard is not the last statement of the run: its slot holds one
-        // statement, so the slots tell.
-        let merge = merge.filter(|&slot| self.statements.last_slot(run) != Some(slot));
-        if let Some(slot) = merge {
-            let guard = self.statements.take(slot);
-            let (condition, then_, empty) = self.js.take_if(&mut self.arena, guard);
-            if let Some(empty) = empty {
-                self.js.release_stmt(&mut self.arena, empty);
-            }
-            let rest = self.statements.take_list(&mut self.js, &mut self.arena, run);
-            let else_ = self.js.block_of(&mut self.arena, rest);
-            let statement = self.js.if_blocks(&mut self.arena, condition, then_, else_);
-            let list = self.js.list(&mut self.arena, 1, std::iter::once(statement));
-            self.js.block_of(&mut self.arena, list)
-        } else {
-            let list = self.statements.take_list(&mut self.js, &mut self.arena, run);
-            self.js.block_of(&mut self.arena, list)
-        }
-    }
-
-    /// C:5241: the run is expression statements followed by one `return`.
-    /// One step per leading expression statement, counted in `scanned`.
-    fn returns_after_effects(&mut self, run: Span) -> bool {
-        let Some(last) = self.statements.last(run) else {
-            return false;
-        };
-        if self.js.stmt_kind(&self.arena, last) != row::Kind::Return {
-            return false;
-        }
-        let mut steps = 0;
-        let mut folds = true;
-        let mut statements = self.statements.statement_refs(run).peekable();
-        while let Some(statement) = statements.next() {
-            steps += 1;
-            // The statement after which there is none is the `return`.
-            if statements.peek().is_none() {
-                break;
-            }
-            if self.js.stmt_kind(&self.arena, statement) != row::Kind::Exp {
-                folds = false;
-                break;
-            }
-        }
-        drop(statements);
-        self.statements.scanned += steps;
-        folds
-    }
-
-    /// C:5241: `(e1, (e2, ..., value))` from `e1; e2; ...; return value`.
-    /// One step per slot of the run, whose statements are moved out last
-    /// first; the caller kills the run.
-    fn fold_return_tail(&mut self, run: Span) -> B::E {
-        let mut result = None;
-        for statement in self.statements.take_run_rev(run) {
-            // Checked by returns_after_effects: a `return` led by expression
-            // statements.
-            let value = self.js.take_value(&mut self.arena, statement);
-            result = Some(match result {
-                None => value,
-                Some(result) => self.js.seq_rule(&mut self.arena, value, result),
-            });
-        }
-        result.expect("a return statement")
-    }
-
-    /// C:3662 lambda_is_trivial_unit_undefined. One cached flag read,
-    /// independent of branch size. Bir::repair records TRIVIAL_UNIT when
-    /// building/importing L nodes; Bir::validate independently checks it.
-    fn trivial_unit(&mut self, node: NodeId) -> bool {
-        self.spine_steps += 1;
-        self.source.node(node).flags().contains(NodeFlags::TRIVIAL_UNIT)
     }
 
     /// Section 3.7 outside a return continuation: C:2918
@@ -864,6 +703,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     fn short_circuit(
         &mut self,
         cx: Cx,
+        declared: Target,
         and: bool,
         parts: Parts,
         left: B::E,
@@ -915,7 +755,11 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     LetKind::Strict
                 };
                 let statement = self.js.declare(&mut self.arena, kind, target, Some(default));
-                self.statements.fill(parts.head - 1, statement);
+                let slot = match declared {
+                    Target::First(slot) => slot,
+                    _ => parts.head - 1,
+                };
+                self.statements.fill(slot, statement);
                 EMPTY
             }
         };
@@ -944,8 +788,8 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 let start = self.statements.mark().start;
                 let yes = yes.value.expect("free value");
                 let no = no.value.expect("free value");
-                self.free_effect(test, yes, no);
-                let Probed::Out(out) = self.effect_output(start) else {
+                let value = self.free_effect(test, yes, no);
+                let Probed::Out(out) = self.effect_output(start, value) else {
                     unreachable!()
                 };
                 out
@@ -1035,6 +879,64 @@ mod tests {
         let mut a = LamArena::new();
         let root = build(&mut a);
         compare(a, root);
+    }
+
+    /// Every pair of operands of `&&` and `||` that `Lambda.if_` looks at, alone
+    /// and in another short circuit, in a branch and after a statement.
+    #[test]
+    fn a_short_circuit_in_a_return_is_the_if_of_ocaml() {
+        fn operand(a: &mut LamArena, kind: u8) -> Lam {
+            match kind {
+                0 => a.const_(Constant::JsTrue),
+                1 => a.const_(Constant::JsFalse),
+                2 => a.const_(Constant::JsNull),
+                3 => int(a, 0),
+                4 => int(a, 1),
+                5 => a.const_(Constant::Float("0.".into())),
+                6 => effect(a, 5),
+                7 => var(a, "x", 6),
+                8 => {
+                    let (left, right) = (effect(a, 7), var(a, "y", 8));
+                    short(a, true, left, right)
+                }
+                9 => {
+                    let (left, right) = (effect(a, 9), var(a, "z", 10));
+                    short(a, false, left, right)
+                }
+                _ => {
+                    let value = var(a, "n", 11);
+                    a.prim_raw(Primitive::Pnot, &[value], LamLoc::NONE)
+                }
+            }
+        }
+        for and in [true, false] {
+            for left in 0..=10 {
+                for right in 0..=10 {
+                    let pair = |a: &mut LamArena| {
+                        let (left, right) = (operand(a, left), operand(a, right));
+                        short(a, and, left, right)
+                    };
+                    check(pair);
+                    for outer in [true, false] {
+                        for constant in 0..=1 {
+                            check(|a| {
+                                let (left, right) = (pair(a), operand(a, constant));
+                                short(a, outer, left, right)
+                            });
+                        }
+                    }
+                    check(|a| {
+                        let (yes, no) = (pair(a), int(a, 2));
+                        let no = bound(a, 2, no);
+                        if_(a, 1, yes, no)
+                    });
+                    check(|a| {
+                        let body = pair(a);
+                        bound(a, 2, body)
+                    });
+                }
+            }
+        }
     }
 
     #[test]
@@ -1279,7 +1181,7 @@ mod tests {
     }
 
     #[test]
-    fn r5_step0_trivial_unit_branches_of_a_unit_function() {
+    fn r5_unit_branches_of_a_unit_function() {
         for spine in [false, true] {
             check(|a| {
                 let id = Ident::new("condition", 1, IdentFlags::NONE);
@@ -1300,7 +1202,7 @@ mod tests {
         }
     }
     #[test]
-    fn r5_step0_needs_both_branches_trivial() {
+    fn r5_one_effect_in_the_branches_of_a_unit_function() {
         check(|a| {
             let id = Ident::new("condition", 1, IdentFlags::NONE);
             let condition = a.var(id);
@@ -1313,6 +1215,28 @@ mod tests {
             };
             a.function_(1, &[id], body, attr, LamLoc::NONE)
         });
+    }
+    /// `return test ? undefined : undefined` (lam_compile.ml:1533-1537): an
+    /// output called finished leaves the function. A switch case adds no
+    /// `break` after it, so without the return it runs into the next case.
+    #[test]
+    fn r5_unit_branches_end_in_a_return() {
+        use crate::bir::lower::js_stmt::JsStmt;
+        let test_only = |a: &mut LamArena| effect(a, 2);
+        let pure = |a: &mut LamArena| var(a, "condition", 1);
+        for test in [test_only as fn(&mut LamArena) -> Lam, pure] {
+            let mut a = LamArena::new();
+            let (test, yes, no) = (test(&mut a), unit(&mut a), unit(&mut a));
+            let root = a.if_raw(test, yes, no);
+            let input = bridge::import_lambda(&a, root).unwrap();
+            let node = input.root;
+            let mut state = State::new(input);
+            let probed = state.probe(Cx::returning(), node).unwrap();
+            let out = state.realize(Cx::returning(), probed);
+            assert_eq!(out.finished, Finished::True);
+            let last = state.statements.last(out.stmts).expect("a statement");
+            assert_eq!(state.js.stmt_kind(&state.arena, last), row::Kind::Return);
+        }
     }
     #[test]
     fn r5_step1_effects_before_one_return_fold_to_commas() {
@@ -1714,7 +1638,7 @@ mod tests {
         }
     }
 
-    /// C:4884 compile_if_effect_block steps 4 on two blocks, written with
+    /// C:4884 compile_if_effect_output steps 4 on two blocks, written with
     /// J-S3 on vectors: the guard is one statement, the other branch follows.
     fn effect_reference(yes: &str, no: &str) -> String {
         let mut hand = Hand::new();
@@ -1751,7 +1675,7 @@ mod tests {
         };
         let (then_, else_) = (branch(&mut hand, 0, yes), branch(&mut hand, 1, no));
         let test = hand.test(0);
-        let parts = Parts { start: 0, head, folds: true };
+        let parts = Parts { start: 0, head };
         let Probed::Out(out) =
             hand.state
                 .effect_conditional(Cx::effect(), parts, crate::bir::lower::out::of_row(test), then_, else_)
@@ -1883,7 +1807,7 @@ mod tests {
         // (written, copied to a list, holes and dead ranges skipped)
         assert_eq!(value, (2 * depth + 3, 2 * depth + 1, 0));
         assert_eq!(assign, (2 * depth + 2, 2 * depth + 1, 0));
-        assert_eq!(returning, (2 * depth + 2, depth, 2 * depth));
+        assert_eq!(returning, (2 * depth + 2, depth, 0));
     }
 
     #[test]
@@ -1915,75 +1839,12 @@ mod tests {
     }
 
     #[test]
-    fn r5_step0_reads_each_spine_node_once() {
-        // 10,000 conditionals in a unit function, each branch a pure
-        // sequence spine of two nodes ending in the unit value.
-        let mut a = LamArena::new();
-        let mut body = unit(&mut a);
-        for level in 0..DEPTH {
-            let mut arms = [unit(&mut a), unit(&mut a)];
-            for arm in &mut arms {
-                let pure = int(&mut a, level);
-                *arm = a.seq_raw(pure, *arm);
-            }
-            let conditional = if_(&mut a, level + 1, arms[0], arms[1]);
-            body = a.seq_raw(conditional, body);
-        }
-        let attr = FunctionAttribute {
-            return_unit: true,
-            ..Default::default()
-        };
-        let root = a.function_(0, &[], body, attr.clone(), LamLoc::NONE);
-        let input = bridge::import_lambda(&a, root).unwrap();
-        let root = input.root;
-        let mut state = State::new(input);
-        state.probe(Cx::value(), root).unwrap();
-        assert_eq!(state.spine_steps, 0, "an effect continuation has no step 0");
-        let mut a = LamArena::new();
-        let mut body = unit(&mut a);
-        for level in 0..DEPTH {
-            let pure = int(&mut a, level);
-            body = a.seq_raw(pure, body);
-        }
-        let other = unit(&mut a);
-        let body = if_(&mut a, 1, body, other);
-        let root = a.function_(0, &[], body, attr, LamLoc::NONE);
-        let input = bridge::import_lambda(&a, root).unwrap();
-        let root = input.root;
-        let mut state = State::new(input);
-        state.probe(Cx::value(), root).unwrap();
-        assert_eq!(state.spine_steps, 2);
-        // Only the test was lowered: the conditional, its test, the function.
-        assert_eq!(state.source_steps, 3);
-    }
-
-    #[test]
-    fn r5_forty_thousand_nodes_cost_one_flag_read() {
-        let mut a = LamArena::new();
-        let mut body = unit(&mut a);
-        for level in 0..20_000 {
-            let pure = int(&mut a, level);
-            body = a.seq_raw(pure, body);
-        }
-        let mut input = bridge::import_lambda(&a, body).unwrap();
-        input.arena.validate(Some(input.root)).unwrap();
-        let root = input.root;
-        let flags = input.arena.node(root).flags();
-        input.arena.nodes[root.index()].set_flags(NodeFlags(flags.0 ^ NodeFlags::TRIVIAL_UNIT));
-        assert_eq!(input.arena.validate(Some(root)), Err("stale trivial unit flag".into()));
-        input.arena.nodes[root.index()].set_flags(flags);
-        let mut state = State::new(input);
-        assert!(state.trivial_unit(root));
-        assert_eq!(state.spine_steps, 1);
-    }
-
-    #[test]
     fn conditional_sizes() {
         use std::mem::size_of;
         assert_eq!(size_of::<Kind>(), 1);
         assert_eq!(size_of::<Target>(), 8);
         assert_eq!(size_of::<Conditional>(), 24);
-        assert_eq!(size_of::<Parts>(), 12);
+        assert_eq!(size_of::<Parts>(), 8);
         assert_eq!(size_of::<Cx>(), 32);
     }
 }

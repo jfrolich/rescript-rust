@@ -279,6 +279,7 @@ fn je9_repeated_function_owns_distinct_binders() {
             let info = a.fun_id(FunInfo {
                 is_method: false,
                 params,
+                loop_params: None,
                 body,
                 return_unit: false,
                 async_: false,
@@ -583,6 +584,60 @@ fn jm2_nullish_and_integer_equality() {
         }
     }
 }
+/// js_exp_make.ml:1383-1403: a truncated tag compared with a number.
+#[test]
+fn jm2_a_truncated_tag_is_compared_as_it_is() {
+    for tag_first in [true, false] {
+        for truncation in [0, 1] {
+            // A tag, and a field of the same name, which keeps its truncation.
+            for tag in [true, false] {
+                for number in [true, false] {
+                    oracle(
+                        |a| {
+                            let value = e::var(crate::ident::Ident::new("v", 1, crate::ident::IdentFlags::NONE), a);
+                            let name = a.str("TAG");
+                            let read = if tag {
+                                ExprKind::CamlBlockTag(value, name)
+                            } else {
+                                ExprKind::StaticIndex(value, name, crate::js_ir::arena::FieldPos::NONE)
+                            };
+                            let read = a.expr(read);
+                            let amount = e::int(truncation, a);
+                            let (x, y) = if tag_first { (read, amount) } else { (amount, read) };
+                            let left = a.expr(ExprKind::Bin(crate::js_ir::op::BinOp::Bor, x, y));
+                            let right = if number { e::int(1, a) } else { e::bool(true, a) };
+                            vec![left, right]
+                        },
+                        |a, v| crate::lambda::js_exp_make::compile_int_equality(v[0], v[1], a),
+                        |b, v| n::jm2_int_equality(b, v[0], v[1]),
+                    );
+                }
+            }
+        }
+    }
+}
+/// The shape itself, so that both lowerings cannot lose the rule together.
+#[test]
+fn jm2_a_truncated_tag_loses_its_truncation() {
+    for (tag, kept) in [(true, false), (false, true)] {
+        let mut a = JsArena::new();
+        let value = var(&mut a, "x");
+        let name = a.str("TAG");
+        let read = a.expr(if tag {
+            ExprKind::CamlBlockTag(value, name)
+        } else {
+            ExprKind::StaticIndex(value, name, FieldPos::NONE)
+        });
+        let zero = e::int(0, &mut a);
+        let left = a.expr(ExprKind::Bin(BinOp::Bor, read, zero));
+        let one = e::int(1, &mut a);
+        let test = crate::lambda::js_exp_make::compile_int_equality(left, one, &mut a);
+        let ExprKind::Bin(_, operand, _) = a.ek(test) else {
+            panic!("a comparison")
+        };
+        assert_eq!(matches!(a.ek(operand), ExprKind::Bin(BinOp::Bor, _, _)), kept);
+    }
+}
 #[test]
 fn jm3_through_jm8_arithmetic_matrix() {
     use crate::lambda::js_exp_make as old;
@@ -760,7 +815,7 @@ fn jm13_checked_and_unchecked_division_and_modulo() {
 }
 #[test]
 fn jm14_statement_modes_and_sequence_boundaries() {
-    for mode in 0..3 {
+    for mode in 0..2 {
         for i in 0..12 {
             for j in 0..12 {
                 stmt_oracle(
@@ -777,8 +832,7 @@ fn jm14_statement_modes_and_sequence_boundaries() {
                             0 => {
                                 crate::lambda::lam_coercion::push_effect_expression(a, &mut out, v)
                             }
-                            1 => crate::lambda::lam_coercion::push_s_exp(a, &mut out, v),
-                            _ => crate::lambda::lam_coercion::push_s_if_empty(a, &mut out, v),
+                            _ => crate::lambda::lam_coercion::push_s_exp(a, &mut out, v),
                         };
                         crate::js_ir::build::stmt::block(&out, a)
                     },
@@ -790,8 +844,7 @@ fn jm14_statement_modes_and_sequence_boundaries() {
                         let mut out = vec![];
                         match mode {
                             0 => n::jm14_push_effect_expression(b, value, &mut out),
-                            1 => n::jm14_push_s_exp(b, value, &mut out),
-                            _ => n::jm14_push_s_if_empty(b, value, &mut out),
+                            _ => n::jm14_push_s_exp(b, value, &mut out),
                         };
                         n::js2_block(b, out)
                     },
@@ -914,6 +967,7 @@ fn je2_je3_array_block_and_method_boundaries() {
                 let body = a.stmt_list(&[]);
                 let fun = a.fun_id(FunInfo {
                     params,
+                    loop_params: None,
                     body,
                     is_method: method,
                     return_unit: false,
@@ -1026,6 +1080,34 @@ fn je5_je6_variable_and_guard_triggers() {
         }
     }
 }
+/// `x && (l && x)` is `x && l` in the node of the right operand: with its
+/// location and its comment (`{e2 with ...}`, js_exp_make.ml:1277).
+#[test]
+fn je5_je6_turned_junction_keeps_its_location() {
+    let loc = crate::lambda::LamLoc::for_test(19);
+    let make = |op: BinOp, a: &mut JsArena| {
+        let (left, other, again) = (var(a, "x"), atom(a, 11), var(a, "x"));
+        let comment = Some(a.str("turned"));
+        let kind = ExprKind::Bin(op, other, again);
+        vec![left, a.expr_with(kind, Cold { comment, source_loc: Some(loc) })]
+    };
+    for op in [BinOp::And, BinOp::Or] {
+        let mut a = JsArena::new();
+        let v = make(op, &mut a);
+        let turned = e::bin(op, v[0], v[1], &mut a);
+        assert_eq!(a.expr_loc(turned), Some(loc));
+        assert_eq!(a.expr_cold(turned).comment, a.expr_cold(v[1]).comment);
+        oracle(
+            |a| make(op, a),
+            |a, v| e::bin(op, v[0], v[1], a),
+            |b, v| {
+                let turned = n::je4_bin(b, op, v[0], v[1]);
+                assert_eq!(b.cold(turned).unwrap().loc, loc);
+                turned
+            },
+        );
+    }
+}
 #[test]
 fn je7_nested_conditionals_negations_and_unit_suffixes() {
     for nested_then in [false, true] {
@@ -1101,6 +1183,33 @@ fn je7_nested_conditionals_negations_and_unit_suffixes() {
             |a, v| e::cond(v[0], v[1], v[2], a),
             |b, v| n::je7_cond(b, v[0], v[1], v[2]),
         );
+    }
+}
+/// js_exp_make.ml:1364 is before the comparison of the branches: what is
+/// left of `!c ? e : e` is `c, e`. The shape is asserted, so that the two
+/// lowerings cannot have another order together.
+#[test]
+fn je7_swaps_a_negated_test_before_it_compares_the_branches() {
+    // (then, else, whether the test keeps its `!`)
+    for (yes, no, negated) in [(1, 1, false), (0, 0, true)] {
+        let make = |a: &mut JsArena| {
+            let x = var(a, "x");
+            let call = e::call(x, &[], Default::default(), a);
+            let test = a.expr(ExprKind::JsNot(call));
+            vec![test, e::int(yes, a), e::int(no, a)]
+        };
+        oracle(
+            make,
+            |a, v| e::cond(v[0], v[1], v[2], a),
+            |b, v| n::je7_cond(b, v[0], v[1], v[2]),
+        );
+        let mut a = JsArena::new();
+        let v = make(&mut a);
+        let value = e::cond(v[0], v[1], v[2], &mut a);
+        let ExprKind::Seq(test, _) = a.ek(value) else {
+            panic!("the test, then the branch")
+        };
+        assert_eq!(matches!(a.ek(test), ExprKind::JsNot(_)), negated);
     }
 }
 #[test]
@@ -2021,10 +2130,11 @@ fn jm11_direct_projection_matches_index_and_field_contract() {
                         vec![array(a, &[v], block)]
                     },
                     |a, v| {
-                        crate::lambda::js_exp_make::direct_projection_from_pure_literal(
-                            a, v[0], field, index,
-                        )
-                        .unwrap_or(v[0])
+                        let item = index.and_then(|index| match field {
+                            Some(field) => crate::lambda::js_exp_make::pure_record_field_item(a, v[0], field, index),
+                            None => crate::lambda::js_exp_make::pure_indexed_block_item(a, v[0], index),
+                        });
+                        item.unwrap_or(v[0])
                     },
                     |b, v| n::jm11_projection(b, v[0], field, index).unwrap_or(v[0]),
                 );

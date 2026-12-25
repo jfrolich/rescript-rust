@@ -1,38 +1,31 @@
-//! N1/K11: C:663 compile_deps_program_in_arena / C:1513 continues_toplevel_spine.
+//! N1/K11: C:663 compile_deps_program_in_arena / C: enter_group.
 use super::*;
 
-/// N1/K11: C:663 compile_deps_program_in_arena / C:1513 continues_toplevel_spine.
+/// N1/K11: C:663 compile_deps_program_in_arena / C: enter_group.
 /// Consume top-level groups iteratively. No group in this slice creates loop
 /// labels; loop-bearing groups remain Unsupported before label allocation.
-/// Cost: `State::new` (O(N + V + F + G), stated there); `resolver` and
-/// `locations` are borrowed for the unit, O(1) and no allocation (a
+/// Cost: `State::new` (O(N + V + F + G), stated there); the resolver and
+/// the locations are borrowed for the unit, O(1) and no allocation (a
 /// header's location is read where its body is closed, `is_located`);
 /// then one iteration per `Let` or `Seq` on the right spine of the unit
 /// (one step each), which probes and realizes one top-level group
 /// (`State::probe`, `State::realize`; the groups are disjoint subtrees)
 /// and appends it (`append_outputs`); a finished declaration adds one
 /// probe and realization of its body. Last, `complete_unit`.
-pub(super) fn lower(
-    input: super::super::bridge::ForLowering,
-    locations: Option<&crate::lambda::LamLocTable>,
-    direct: bool,
-    resolver: Option<&crate::js_ir::ModulePathResolver>,
-    cross_module_inline: bool,
-    check_div_by_zero: bool,
-    jsx_preserve: bool,
-) -> Result<Lowered, Unsupported> {
+pub(super) fn lower(input: super::super::bridge::ForLowering, options: Options<'_>) -> Result<Lowered, Unsupported> {
+    let Options { locations, resolver, direct, cross_module_inline, check_div_by_zero, jsx_preserve, keep_unsealed, registered, ident_tbl, mentioned } = options;
     let input = input.into_imported();
     let mut node = input.root;
     let mut state = State::new(input);
     state.direct = direct;
+    state.keep_unsealed = keep_unsealed;
     state.resolver = resolver;
+    state.register(registered);
     state.cross_module_inline = cross_module_inline;
     state.check_div_by_zero = check_div_by_zero;
     state.arena.js_scope.as_mut().expect("lowering scope").names.jsx_preserve = jsx_preserve;
     state.locations = locations;
-    if locations.is_some() {
-        state.source_functions = u32::try_from(state.arena.vars.funcs.len()).expect("function header count");
-    }
+    state.ident_tbl = ident_tbl;
     let mut accumulated: Option<Out<_>> = None;
     loop {
         let view = state.source.view(node);
@@ -58,16 +51,18 @@ pub(super) fn lower(
             (Cx::declare(kind, var), value, Some(body))
         } else if let View::Seq { first, second } = view {
             state.source_steps += 1;
+            state.enter_last_statements(first, second);
             (Cx::effect(), first, Some(second))
         } else {
             (Cx::value(), node, None)
         };
         state.next_loop_label = 0;
+        state.next_group = next.is_none().then_some(node);
         let probed = state.probe(cx, group)?;
         let mut out = state.realize(cx, probed);
         if next.is_some() {
             if let Some(value) = out.value.take() {
-                state.drop_pure_effect(value);
+                state.push_effect_value(value);
                 out.stmts = state.statements.since(Span { start: out.stmts.start, len: 0 });
             }
         }
@@ -84,6 +79,7 @@ pub(super) fn lower(
                     let value = out.value.take();
                     out = state.append_outputs(first, out, value);
                 }
+                state.register_mentioned(mentioned);
                 return Ok(state.complete_unit(Probed::Out(out)));
             }
         }
@@ -98,6 +94,7 @@ pub(super) fn lower(
             accumulated = Some(out);
             node = next;
         } else {
+            state.register_mentioned(mentioned);
             return Ok(state.complete_unit(Probed::Out(out)));
         }
     }
@@ -119,22 +116,36 @@ mod tests {
     // recursion and no longer pushes every statement of the top level
     // through `Tables::path`, which nothing else allocates in these two
     // units (`row_of` does in the other two). THREE_TREES 11.4, "T6x-e
-    // and T6x-f: the fold reads where its rows are", decision 10.
+    // and T6x-f: the fold reads where its rows are", decision 10. Each
+    // reads one higher since T6u: the work stack of the seal
+    // (`seal::Work::pending`), reserved once a unit by its nodes
+    // (`names::Storage::reserve`), so that a block or a literal a rule
+    // takes apart grows nothing (THREE_TREES 11.4, "T6u: the seal",
+    // decision 14). T4g: the seal is a walk of its own before the replay,
+    // so its stacks of open lists and held statements are allocated too,
+    // the free lists once a unit has a function, and the splice's tables of
+    // declarations and entries (11.4, "T4g: the splice"): two more each.
+    // T4f: the shake's statements and rows, two more; in a unit with a
+    // declaration that is no root also its tables of nodes and functions,
+    // their paths, its edges, its work and what it removes, once a unit.
+    // T6v: one less in these two units, whose declaration that is no root holds
+    // no reference. The shake reads forward from such declarations; it climbed
+    // from each reference to them and noted the nodes it passed.
     #[test]
     fn full_unit_allocation_boundary_conditionals() {
-        assert_unit_allocation_count("conditionals", 86);
+        assert_unit_allocation_count("conditionals", 90);
     }
     #[test]
     fn full_unit_allocation_boundary_switches() {
-        assert_unit_allocation_count("switches", 102);
+        assert_unit_allocation_count("switches", 115);
     }
     #[test]
     fn full_unit_allocation_boundary_applications() {
-        assert_unit_allocation_count("applications", 86);
+        assert_unit_allocation_count("applications", 90);
     }
     #[test]
     fn full_unit_allocation_boundary_untagged() {
-        assert_unit_allocation_count("untagged", 155);
+        assert_unit_allocation_count("untagged", 167);
     }
 
     /// Import is outside measurement; fresh state construction, lowering,
@@ -204,13 +215,13 @@ mod tests {
             let warm = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
             let input = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
             let source_counts = input.storage_counts();
-            let warm = super::super::lower_with_resolver(warm, None, true, None, false, true, false).unwrap();
+            let warm = super::super::lower(warm, None, true).unwrap();
             let visits = warm.switch_stats.source_visits;
             drop(warm);
             let mut result = None;
             let allocations = allocation_counter::measure(|| {
                 allocation_window_start();
-                result = Some(super::super::lower_with_resolver(input, None, true, None, false, true, false).unwrap());
+                result = Some(super::super::lower(input, None, true).unwrap());
                 allocation_window_end();
             });
             let result = result.unwrap();
@@ -251,13 +262,35 @@ mod tests {
             let root = a.prim_raw(P::Pmakearray, &values, LamLoc::NONE);
             let export = Ident::new("answer", 2, crate::ident::IdentFlags::NONE);
             let root = a.prim_raw(P::Pmakeblock(TagInfo::ModuleExport(vec![export]), Mutable::Immutable), &[root], LamLoc::NONE);
-            for (lent, (l, r)) in [(None, None), (Some(&locations), Some(&resolver))].into_iter().enumerate() {
+            for (lent, (mut l, r)) in [(None, None), (Some(&mut locations), Some(&resolver))].into_iter().enumerate() {
                 let warm = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
                 let input = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
-                drop(super::super::lower_with_resolver(warm, l, true, r, false, true, false).unwrap());
+                drop(
+                    super::super::lower_with(
+                        warm,
+                        Options {
+                            locations: l.as_deref_mut(),
+                            resolver: r,
+                            direct: true,
+                            ..Options::default()
+                        },
+                    )
+                    .unwrap(),
+                );
                 let mut result = None;
                 let allocations = allocation_counter::measure(|| {
-                    result = Some(super::super::lower_with_resolver(input, l, true, r, false, true, false).unwrap());
+                    result = Some(
+                        super::super::lower_with(
+                            input,
+                            Options {
+                                locations: l,
+                                resolver: r,
+                                direct: true,
+                                ..Options::default()
+                            },
+                        )
+                        .unwrap(),
+                    );
                 });
                 let result = result.unwrap();
                 assert_eq!(result.program.arena.vars.funcs.len(), width);
@@ -339,7 +372,7 @@ mod tests {
         let body = source.seq_raw(head, tail);
         let root = source.let_(LetKind::Strict, id, value, body);
         let input = crate::bir::bridge::import_for_lowering(&source, root).0.unwrap();
-        let from_unit = lower(input, None, false, None, false, true, false).unwrap();
+        let from_unit = lower(input, Options::default()).unwrap();
         let input = crate::bir::bridge::import_for_lowering(&source, root).0.unwrap().into_imported();
         let root = input.root;
         let mut state = State::new(input);

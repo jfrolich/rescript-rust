@@ -171,6 +171,7 @@ impl Simplifier<'_, '_> {
                         }
                         Some(
                             IdKind::ImmutableBlock(_)
+                            | IdKind::SparseRecord(_)
                             | IdKind::MutableBlock(_)
                             | IdKind::NormalOptional(_),
                         ) => return self.simpl(a, then_),

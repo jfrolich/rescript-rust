@@ -36,6 +36,9 @@ for threads in 1 4; do
   check deadcode expected/exception.txt -exception -ci \
     -suppress src -unsuppress src/exception
   check termination expected/termination.txt -config -ci -debug
+  # Codecs of the built-in spice PPX, which the OCaml compiler does not
+  # have: this snapshot is the Rust report (see ../README.md).
+  check spice expected/deadcode.txt -config -ci
 done
 
 # JSON and the non-transitive report must also be independent of scheduling.

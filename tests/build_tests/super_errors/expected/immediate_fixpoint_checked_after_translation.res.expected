@@ -1,0 +1,11 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/immediate_fixpoint_checked_after_translation.res[0m:[2m3:9-15[0m
+
+  1 [2m│[0m @immediate
+  2 [2m│[0m type rec t = string
+  [1;31m3[0m [2m│[0m and u = [1;31mmissing[0m
+  4 [2m│[0m 
+
+  This type constructor, `missing`, can't be found.
+  If you wanted to write a recursive type, don't forget the `rec` in `type rec`

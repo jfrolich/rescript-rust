@@ -842,13 +842,17 @@ pub(super) fn stated_bindings(
             ty: TypeSource::Stated(stated),
         });
     };
-    if settings.do_encode {
-        binding(arena, ENCODER_FUNC_SUFFIX, Side::Encode, Attributes::new());
-        let attributes = vec![unused_value_warning_attribute(arena)].into();
-        binding(arena, VALUE_ENCODER_FUNC_SUFFIX, Side::Encode, attributes);
-    }
-    if settings.do_decode {
-        binding(arena, DECODER_FUNC_SUFFIX, Side::Decode, Attributes::new());
+    let codecs = [
+        (ENCODER_FUNC_SUFFIX, Side::Encode, settings.do_encode),
+        (VALUE_ENCODER_FUNC_SUFFIX, Side::Encode, settings.do_encode),
+        (DECODER_FUNC_SUFFIX, Side::Decode, settings.do_decode),
+    ];
+    for (suffix, side, generated) in codecs {
+        if generated {
+            // Every codec allows warning 32, as `codec_binding` does.
+            let attributes = vec![unused_value_warning_attribute(arena)].into();
+            binding(arena, suffix, side, attributes);
+        }
     }
 }
 

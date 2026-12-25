@@ -1,0 +1,11 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/illegal_recursive_module_open_in_included_signature.res[0m:[2m3:10[0m
+
+  1 [2m│[0m module rec A: {
+  2 [2m│[0m   include {
+  [1;31m3[0m [2m│[0m     open [1;31mC[0m
+  4 [2m│[0m   }
+  5 [2m│[0m } = {
+
+  Illegal recursive module reference

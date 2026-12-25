@@ -11,15 +11,13 @@ use crate::js_ir::arena::{
     Block, Expr, ExprKind, JsArena, JsDepsProgram as DepsProgram, JsProgram as Program, Stmt,
     StmtKind, StmtList,
 };
-use crate::js_ir::build::exp as E;
+use crate::js_ir::build::{exp as E, expression_has_no_side_effects};
 use crate::js_ir::op::{Kind, UsedStats};
 use crate::js_ir::walk::{
     Mapper, any_child, each_child, map_expression_children, map_statement_children,
 };
 use crate::lambda::lam_compat::LetKind;
 
-use super::js_exp_make::js_expr_no_side_effects;
-use super::lam_coercion::same_reusable_export_value;
 
 pub(crate) fn apply_js_shake_pass(mut deps: DepsProgram) -> DepsProgram {
     shake_program(&mut deps.program);
@@ -119,7 +117,7 @@ pub(crate) fn move_same_name_export_alias_to_export_tail(
     let blocked_by_later_function_capture = later_function_mentions_target;
     let blocked_by_qualified_binding_before_later_function =
         has_later_function_binding && qualified;
-    let blocked_by_effects = !js_expr_no_side_effects(a, replacement);
+    let blocked_by_effects = !expression_has_no_side_effects(a, replacement);
     let blocked_by_self_mention = expression_mentions_ident_anywhere(a, replacement, target);
     let blocked_by_prior_use = flattened[..index]
         .iter()
@@ -178,52 +176,6 @@ fn substitute_after(
     }
     flattened.remove(index);
     flattened
-}
-
-pub(crate) fn move_reused_same_name_export_binding_to_export_tail(
-    j: &mut JsArena,
-    block: &mut Block,
-    export: &Ident,
-    value: Expr,
-) -> Option<(Expr, LetKind)> {
-    // Same OCaml contract as `move_same_name_export_alias_to_export_tail`:
-    // export identity decisions come from `compiler/core/lam_coercion.ml:82-121`.
-    let flattened = flatten_toplevel_block(j, block);
-    let (index, reused, _initializer, property) =
-        direct_reused_same_name_export_alias_binding(j, &flattened, export, value)?;
-    let replacement =
-        resolve_tail_move_replacement_expression(j, &flattened, value, &reused, false);
-    let a: &JsArena = j;
-    let initializer_kind = same_name_export_initializer_kind(a, &flattened, replacement);
-    let remaining = &flattened[index + 1..];
-    let blocked_by_literal_binding = matches!(initializer_kind, TailMoveInitializerKind::Literal)
-        && (!matches!(property, LetKind::Alias)
-            || !has_later_toplevel_function_binding(a, remaining));
-    let blocked_by_later_effect = !later_toplevel_effect_allows_tail_move(
-        a,
-        remaining,
-        &reused,
-        initializer_kind,
-        replacement,
-        replacement_resolves_to_recursive_function(a, &flattened, replacement),
-    );
-    if matches!(property, LetKind::Variable)
-        || blocked_by_literal_binding
-        || matches!(initializer_kind, TailMoveInitializerKind::Other)
-        || !js_expr_no_side_effects(a, replacement)
-        || flattened[..index]
-            .iter()
-            .any(|stmt| statement_mentions_ident_anywhere(a, *stmt, &reused))
-        || (matches!(initializer_kind, TailMoveInitializerKind::Qualified)
-            && !qualified_tail_move_uses_are_safe_to_inline(a, remaining, &reused, replacement))
-        || later_toplevel_initializer_mentions_ident(a, remaining, &reused)
-        || blocked_by_later_effect
-    {
-        return None;
-    }
-
-    *block = substitute_after(j, flattened, index, &reused, replacement);
-    Some((replacement, property))
 }
 
 fn same_name_export_alias_binding(
@@ -579,35 +531,6 @@ fn expression_uses_ident_only_in_tail_move_safe_positions(
     }
 }
 
-fn direct_reused_same_name_export_alias_binding(
-    a: &JsArena,
-    block: &[Stmt],
-    export: &Ident,
-    value: Expr,
-) -> Option<(usize, Ident, Expr, LetKind)> {
-    block.iter().enumerate().find_map(|(index, stmt)| {
-        let StmtKind::Variable(v) = a.sk(*stmt) else {
-            return None;
-        };
-        let decl = a.var(v);
-        let initializer = decl.value?;
-        (decl.ident.name() == export.name() && same_reusable_export_value(a, initializer, value))
-            .then_some((index, decl.ident, initializer, decl.property))
-    })
-}
-
-pub(crate) fn keeps_declared_same_name_reusable_export_binding(
-    a: &JsArena,
-    block: &[Stmt],
-    export: &Ident,
-    value: Expr,
-) -> bool {
-    let flattened = flatten_toplevel_block(a, block);
-    direct_reused_same_name_export_alias_binding(a, &flattened, export, value).is_some_and(
-        |(_, ident, _, property)| ident.same(export) && !matches!(property, LetKind::Variable),
-    )
-}
-
 /// The initializer of a top-level `let x = function ...`.
 fn function_binding(a: &JsArena, stmt: Stmt) -> bool {
     match a.sk(stmt) {
@@ -643,7 +566,7 @@ fn statement_has_toplevel_effect(a: &JsArena, stmt: Stmt) -> bool {
         StmtKind::Variable(v) => a
             .var(v)
             .value
-            .is_some_and(|expr| !js_expr_no_side_effects(a, expr)),
+            .is_some_and(|expr| !expression_has_no_side_effects(a, expr)),
         _ => !js_statement_no_side_effects(a, stmt),
     }
 }
@@ -801,7 +724,7 @@ fn shake_program(program: &mut Program) {
                 required.contains(&decl.ident)
                     || decl
                         .value
-                        .is_some_and(|expr| !js_expr_no_side_effects(a, expr))
+                        .is_some_and(|expr| !expression_has_no_side_effects(a, expr))
             }
             _ => !js_statement_no_side_effects(a, *stmt),
         })
@@ -855,7 +778,7 @@ fn live_idents(a: &JsArena, block: &[Stmt], export_set: &HashSet<Ident>) -> Hash
                 if let Some(value) = decl.value {
                     let free = free_variables_of_expression(a, value);
                     deps.entry(decl.ident).or_default().extend(free);
-                    if !js_expr_no_side_effects(a, value) {
+                    if !expression_has_no_side_effects(a, value) {
                         mark(decl.ident, &mut live, &mut worklist);
                     }
                 }
@@ -968,6 +891,12 @@ fn collect_statement_idents(a: &JsArena, stmt: Stmt, stats: &mut JsIdentStats) {
                 collect_expression_idents(a, init, stats);
             }
             collect_expression_idents(a, info.end, stats);
+            // The loop uses its variable: a held first value declares it
+            // before the loop, and that declaration is live while the loop
+            // is (`for_ident` is `ident`, js_record_iter.ml:171-176, which
+            // `free_variables` adds to the used identifiers:
+            // js_analyzer.ml:59-61).
+            stats.add_used_ident(&a.ident(info.ident));
             stats
                 .used_idents
                 .extend(free_variables_of_block_with_defined(
@@ -1051,7 +980,7 @@ fn js_block_no_side_effects(a: &JsArena, block: StmtList) -> bool {
 }
 
 fn js_statement_no_side_effects(a: &JsArena, stmt: Stmt) -> bool {
-    let expr = |e: Expr| js_expr_no_side_effects(a, e);
+    let expr = |e: Expr| expression_has_no_side_effects(a, e);
     let list = |b: StmtList| js_block_no_side_effects(a, b);
     match a.sk(stmt) {
         StmtKind::Throw(_)
@@ -1091,5 +1020,41 @@ fn js_statement_no_side_effects(a: &JsArena, stmt: Stmt) -> bool {
                 && info.catch.is_none_or(|(_, block)| list(block))
                 && info.finally.is_none_or(list)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_range_loop_keeps_its_held_pure_variable() {
+        // `free_variables` adds the loop's `for_ident` to the used
+        // identifiers (js_analyzer.ml:59-61), so the declaration is live.
+        let mut program = held_range_loop(|j| {
+            let cell = E::var(Ident::new("cell", 4, crate::ident::IdentFlags::NONE), j);
+            E::static_index(cell, "contents", None, j)
+        });
+        shake_program(&mut program);
+        assert_eq!(program.block.len(), 2);
+        assert!(matches!(program.arena.sk(program.block[0]), StmtKind::Variable(_)));
+    }
+
+    /// `let i = <start>; for (; i <= 3; ++i) { <effect> }`: the loop's first
+    /// value held before it, the body not reading `i`.
+    fn held_range_loop(start: impl FnOnce(&mut JsArena) -> Expr) -> Program {
+        use crate::ident::IdentFlags;
+        use crate::js_ir::ForDirection;
+        use crate::js_ir::build::{exp as E, stmt as S};
+        let mut j = JsArena::new();
+        let i = Ident::new("i", 1, IdentFlags::NONE);
+        let start = start(&mut j);
+        let declare = S::define(i, Some(start), LetKind::Variable, &mut j);
+        let end = E::int(3, &mut j);
+        let g = E::var(Ident::new("g", 2, IdentFlags::NONE), &mut j);
+        let call = E::call(g, &[], Default::default(), &mut j);
+        let effect = j.stmt(StmtKind::Exp(call));
+        let range = S::for_range(None, None, end, i, ForDirection::Upto, &[effect], &mut j);
+        Program { arena: j, block: vec![declare, range], exports: vec![], export_set: Default::default(), name_reservations: vec![] }
     }
 }

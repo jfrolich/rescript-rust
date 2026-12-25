@@ -56,6 +56,63 @@ pub type Pools = Bir;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mark(pub(crate) u32);
 
+/// What [`Js::references`] finds below an expression: a reference to a
+/// variable or to an imported module with the id of its node (a key: what
+/// [`Js::owner`] climbs from), or a function literal, which is not
+/// entered. 12 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Found {
+    /// A reference to a variable.
+    Var {
+        /// The variable.
+        var: VarId,
+        /// The id of the reference.
+        id: u32,
+    },
+    /// A reference to an imported module or to a member of one.
+    Module {
+        /// The module.
+        module: ImportId,
+        /// The id of the reference.
+        id: u32,
+    },
+    /// A function literal, by its header.
+    Function(FuncId),
+}
+
+/// Which of the two leading operands of a JSX element a node is
+/// ([`Js::jsx_head`]). One byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JsxHead {
+    /// The runtime function the element calls when it is not printed as
+    /// JSX.
+    Callee,
+    /// The tag.
+    Tag,
+}
+
+/// What a read of a variable's member or item asks for ([`Js::read_of`]).
+/// 12 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Read {
+    /// `x[i]` with a number literal `i`.
+    Index(i32),
+    /// `x.f`, with the position of the field where the lowering knew it.
+    Field(StrId, FieldPos),
+}
+
+/// What [`Js::replace_read`] writes in place of a read. 8 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Replacement {
+    /// A reference to the variable.
+    Var(VarId),
+    /// A copy of this element, a leaf, of the block literal that declares the
+    /// object of the read.
+    Element(u32),
+    /// `undefined`.
+    Undefined,
+}
+
 /// The expression half of the interface.
 pub trait Js {
     /// An expression in flight. Not `Copy`.
@@ -121,11 +178,19 @@ pub trait Js {
     /// The number of operands. O(1).
     fn arity(&self, a: &Pools, r: Self::Ref<'_>) -> u32;
     /// Operand `index`, in the order of the node's fields in
-    /// `bir/node.rs` (a call: the callee, then the arguments). O(1).
+    /// `bir/node.rs` (a call: the callee, then the arguments). O(1) on rows;
+    /// on the builder an operand of a block of fields costs the logarithm of
+    /// the fields the block leaves out, any other O(1).
     /// Panics when `index` is not below [`Js::arity`].
     fn operand<'r>(&self, a: &'r Pools, r: Self::Ref<'r>, index: u32) -> Self::Ref<'r>;
     /// Whether the node has a source location. O(1).
     fn located(&self, a: &Pools, r: Self::Ref<'_>) -> bool;
+    /// The source location of the node, or nothing when it has none
+    /// ([`Js::located`]); a node located with `LamLoc::NONE` gives that.
+    /// O(1): the node's flags, then its cold row. (THREE_TREES 11.4, "T6u:
+    /// the seal", decision 17: `seal.rs`, the `if` a flatten rule writes
+    /// takes the location of the conditional it is made of.)
+    fn location(&self, a: &Pools, r: Self::Ref<'_>) -> Option<LamLoc>;
     /// A:90 `runs_no_code`. One step per member of a chain of field reads
     /// with a position, to its base.
     fn runs_no_code(&self, a: &Pools, r: Self::Ref<'_>) -> bool;
@@ -147,6 +212,46 @@ pub trait Js {
     /// call, of a `new` or of a flat call, or the tag of a tagged
     /// template. O(1): one read of the owner, no scan of its operands.
     fn is_callee(&self, a: &Pools, id: u32) -> bool;
+    /// When the node `id` is the runtime callee or the tag of a JSX element
+    /// (its first or its second operand): which of the two, and the
+    /// element's information. `None` for any other node, an operand of a
+    /// JSX element after its second too. `id` is a key ([`Js::id`], the top
+    /// of a climb with [`Js::owner`]); the element is not handed out. O(1):
+    /// one read of the owner and two comparisons, no scan of its operands;
+    /// counts no step. An implementation that owns its nodes writes the
+    /// fact beside the owner where the element is built. (THREE_TREES
+    /// 11.4, "T6r: the naming replay behind the interface", decision 4:
+    /// `names.rs`, `Log::unprinted`, the top of the climb from a reference
+    /// in a unit that preserves JSX.)
+    fn jsx_head(&self, a: &Pools, id: u32) -> Option<(JsxHead, JsId)>;
+    /// The read `x[i]` with a literal `i`, or `x.f`, whose object is the
+    /// reference with the id `reference`. `None` for a reference that is
+    /// anything else, the object of a block's tag ([`Js::dot`] with `tag`)
+    /// too. The caller gives the id of a reference (a site's node); the read
+    /// is not handed out. O(1); counts no step. An implementation that owns
+    /// its nodes writes the fact beside the owner where the read is built.
+    /// (THREE_TREES 11.4, "T4e: block projections and dead declarations":
+    /// `project.rs`, the reads of a block literal.)
+    fn read_of(&self, a: &Pools, reference: u32) -> Option<Read>;
+    /// Whether the read [`Js::read_of`] gives for the reference with the id
+    /// `reference` is what an assignment writes: a place, not a value. O(1);
+    /// counts no step. An implementation that owns its nodes writes the fact
+    /// where the assignment is built. (js_pass_flatten_and_mark_dead.rs,
+    /// `Substitute::assignment_target`; `project.rs`.)
+    fn read_is_target(&self, a: &Pools, reference: u32) -> bool;
+    /// The read [`Js::read_of`] gives for the reference with the id
+    /// `reference` becomes `with`; the read is released. The read is no target
+    /// of an assignment. A reference that takes its place stands in the
+    /// function the read stood in, and its variable is captured where the
+    /// object is. A copied element keeps its location
+    /// and its comment; a reference to a variable has none.
+    ///
+    /// One step per node built and released. On rows also the repair of the
+    /// owners' facts while one changes. An implementation that owns its nodes
+    /// may keep `with` by the id of the read and write it when the statement
+    /// is next descended. Nothing is allocated once the node storage has its
+    /// capacity. (js_pass_flatten_and_mark_dead.ml:270-317; `project.rs`.)
+    fn replace_read(&mut self, a: &mut Pools, reference: u32, with: Replacement);
     /// One above the largest id a node of the unit has now: the size of a
     /// table indexed by id. O(1). (T6q: `export.rs::row_of`.)
     fn id_bound(&self, a: &Pools) -> u32;
@@ -205,9 +310,11 @@ pub trait Js {
     /// `object.name`; `position` is the field's position in its block,
     /// `tag` says the read is of a block's tag.
     fn dot(&mut self, a: &mut Pools, object: Self::E, name: StrId, position: FieldPos, tag: bool) -> Self::E;
-    /// `await value`.
+    /// `await value`, with the location and comment of `value`, which keeps
+    /// them (lam_compile_primitive.ml:615). O(1).
     fn await_(&mut self, a: &mut Pools, value: Self::E) -> Self::E;
-    /// `...value`.
+    /// `...value`, with the location and comment of `value`, which keeps
+    /// them (js_exp_make.ml:1835). O(1).
     fn spread(&mut self, a: &mut Pools, value: Self::E) -> Self::E;
     /// `Some(value)`; `identity` says it prints as its value.
     fn optional(&mut self, a: &mut Pools, value: Self::E, identity: bool) -> Self::E;
@@ -303,6 +410,12 @@ pub trait Js {
     /// of its cold data ([`Js::copy_cold`] gives that). O(1). Panics when
     /// `r` has an operand.
     fn copy_leaf(&mut self, a: &mut Pools, r: Self::Ref<'_>) -> Self::E;
+    /// [`Js::copy_leaf`] of operand `index` of `r`, with its cold data
+    /// ([`Js::copy_cold`]): a reference to an operand borrows the pools and
+    /// cannot be given to `copy_leaf`. O(1), one step. Panics when the
+    /// operand has operands. (THREE_TREES 11.4, "T4g: the splice":
+    /// `splice.rs`, a constant argument of a tail call.)
+    fn copy_operand(&mut self, a: &mut Pools, r: Self::Ref<'_>, index: u32) -> Self::E;
     /// A copy of a chain of member reads: of the reads from `r` down to
     /// the first node that is not one (a `Dot` of any position, a tag read
     /// too) and of that node, which is a leaf. It is [`Js::copy_leaf`] of
@@ -325,6 +438,32 @@ pub trait Js {
     /// its rows are", decision 2: `jsx.rs::duplicate_jsx_key` and
     /// `export.rs::copy_replacement`.)
     fn copy_members(&mut self, a: &mut Pools, r: Self::Ref<'_>, made: impl FnMut(u32)) -> Self::E;
+    /// Every reference and every function literal at or below `e`, each
+    /// given to `visit` once with the implementation, to read by key
+    /// ([`Js::owner`], [`Js::kind_of`], [`Js::jsx_head`]), and with the
+    /// pools: a reference to a variable, a
+    /// reference to an imported module, the header of a function literal.
+    /// A function literal is not entered. The variable an assignment
+    /// writes is a reference like any other, on every implementation (on
+    /// one that owns its nodes it is no operand of the assignment, and
+    /// the walk reads it by its row). `e` is the caller's and is not
+    /// changed. `visit` holds the implementation and the pools by shared
+    /// reference: it reads, and it can replace no node, release none and
+    /// start no walk while the walk has nodes pending (what it writes is
+    /// its own: the caller takes the tables it fills out of the pools
+    /// before the call). The order of the visits is the implementation's
+    /// (the caller builds a set). Returns the number of nodes read.
+    ///
+    /// One read per node at or below `e` outside function literals:
+    /// O(nodes); counts no step (a reader; the caller counts the number
+    /// returned). The walk is the implementation's, over its own work
+    /// stack, because a reference taken with [`Js::operand`] borrows the
+    /// pools and cannot be kept across calls of `visit`: no recursion on
+    /// the depth of the expression. Allocates nothing once that stack has
+    /// the expression's width and depth. (THREE_TREES 11.4, "T6r: the
+    /// naming replay behind the interface", decision 5: `names::adopt`,
+    /// an expression built before the scope it moves into opened.)
+    fn references(&mut self, a: &Pools, e: &Self::E, visit: impl FnMut(&Self, &Pools, Found)) -> u32;
     /// `e` is not used: its references and sites are given back. One step
     /// per node released. The operand stack is not read and not changed:
     /// operands pushed before the call are there after it, in order.
@@ -334,7 +473,7 @@ pub trait Js {
 
     // ---- Facts the caller knows, and cold data (O(1)) ----
 
-    /// The caller knows `e` is strictly pure (E:15) by how it was built:
+    /// The caller knows `e` is strictly pure (B:102) by how it was built:
     /// what `bir::j::pure_expression` asserts today.
     fn assume_strict(&mut self, a: &mut Pools, e: &mut Self::E);
     /// Give `e` the source location `loc`.
@@ -367,6 +506,10 @@ pub trait Js {
     /// J-M0 `remove_pure_subexpression`: what is left of `value`, or
     /// nothing.
     fn without_pure(&mut self, a: &mut Pools, value: Self::E) -> Option<Self::E>;
+    /// O:397 `effect_value_without_unit`: a store used for its effect, the
+    /// pair `(target = value, undefined)`, gives its location to the store.
+    /// One step.
+    fn effect_value(&mut self, a: &mut Pools, value: &mut Self::E);
     /// J-M1 `js_seq`.
     fn seq_rule(&mut self, a: &mut Pools, first: Self::E, second: Self::E) -> Self::E;
     /// J-M2 `compile_nullish_strict_comparison`; `neq` for `!==`.

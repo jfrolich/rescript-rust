@@ -13,7 +13,7 @@ use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watche
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq, Copy)]
@@ -40,6 +40,45 @@ fn compile_type_for_source_event(kind: EventKind, initialization_failed: bool) -
         | EventKind::Other
         | EventKind::Modify(ModifyKind::Metadata(_) | ModifyKind::Other) => CompileType::None,
     }
+}
+
+/// The contents of the source files the watcher rebuilt for, as each content
+/// event found them. A platform can report one write more than once (macOS
+/// FSEvents may repeat it after the drain window); an event that finds a
+/// file exactly as the previous one did, same modification time and same
+/// bytes, needs no build, and rebuilding would report its errors again.
+#[derive(Default)]
+struct ReportedContents(ahash::AHashMap<PathBuf, (std::time::SystemTime, blake3::Hash)>);
+
+impl ReportedContents {
+    /// Whether `path` is as the previous content event for it found it;
+    /// records it as it is now otherwise. A file that cannot be read is
+    /// never a repeat, so the build reports the problem.
+    fn repeated(&mut self, path: &Path) -> bool {
+        let current = std::fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .and_then(|modified| Ok((modified, blake3::hash(&std::fs::read(path)?))));
+        match current {
+            Ok(current) => self.0.insert(path.to_path_buf(), current) == Some(current),
+            Err(_) => {
+                self.0.remove(path);
+                false
+            }
+        }
+    }
+}
+
+/// Whether a source event found the file as the build last read it: with
+/// the modification time the build state holds for it. macOS FSEvents can
+/// deliver the event of a write made before the watcher started after its
+/// first build, which compiled that write. Only a time with sub-second
+/// digits proves it: a file system that keeps whole seconds gives an edit
+/// in the same second the same time.
+fn read_by_build(modified: std::time::SystemTime, known: std::time::SystemTime) -> bool {
+    modified == known
+        && modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .is_ok_and(|since| since.subsec_nanos() != 0)
 }
 
 type WatchPaths = Vec<(PathBuf, RecursiveMode)>;
@@ -381,35 +420,24 @@ fn print_build_failed_footer() {
     println!("\nBuild failed. Watching for changes...");
 }
 
-fn cleanup_before_watch_exit(
-    path: &Path,
-    build_state: &BuildCommandState,
-    show_progress: bool,
-    message: &str,
-) {
+// Every build was recorded when it finished (`build::record_and_release`),
+// so exiting has nothing left to write.
+fn exit_watch(show_progress: bool, message: &str) {
     if show_progress {
         println!("{message}");
     }
-    build::with_build_lock(path, || {
-        clean::cleanup_after_build(build_state, build::CompilerInfoWrite::AfterBuild)
-    });
 }
 
 // Removing lib/rescript/watch.lock asks the watcher to quit.
-fn exit_after_lockfile_removed(path: &Path, build_state: &BuildCommandState, show_progress: bool) {
-    cleanup_before_watch_exit(
-        path,
-        build_state,
-        show_progress,
-        "\nExiting... (lockfile removed)",
-    );
+fn exit_after_lockfile_removed(show_progress: bool) {
+    exit_watch(show_progress, "\nExiting... (lockfile removed)");
 }
 
 struct WatchArgs<'a> {
     watcher: &'a mut RecommendedWatcher,
     current_watches: Vec<RegisteredWatch>,
     initial_build_state: BuildCommandState,
-    events: Receiver<notify::Result<Event>>,
+    inputs: Receiver<WatchInput>,
     stop_status: Arc<AtomicUsize>,
     path: &'a Path,
     show_progress: bool,
@@ -419,16 +447,144 @@ struct WatchArgs<'a> {
     clear_screen: bool,
     prod: bool,
     features: Option<Vec<String>>,
-    tooling_requests: Option<std::sync::mpsc::Receiver<crate::tooling_server::ToolingRequest>>,
+}
+
+/// What wakes the watch loop: a file event or an editor tooling request.
+enum WatchInput {
+    File(notify::Result<Event>),
+    Tooling(crate::tooling_server::ToolingRequest),
+}
+
+impl From<crate::tooling_server::ToolingRequest> for WatchInput {
+    fn from(request: crate::tooling_server::ToolingRequest) -> Self {
+        WatchInput::Tooling(request)
+    }
+}
+
+/// How long the watch loop waits for input before it checks the stop
+/// signals again.
+const IDLE_WAIT: Duration = Duration::from_millis(50);
+/// A save can arrive as several events (an editor's temporary file and
+/// rename, a formatter's second write): after a file event, the loop
+/// collects events until none has arrived for `SETTLE_QUIET`, for at most
+/// `SETTLE_LIMIT` (a checkout's stream of events is built in batches).
+const SETTLE_QUIET: Duration = Duration::from_millis(10);
+const SETTLE_LIMIT: Duration = Duration::from_millis(50);
+
+/// Wait for the loop's next input. File events come back with the events
+/// that followed them within the settle window; tooling requests that
+/// arrive meanwhile go to `deferred`, to be answered after the build.
+fn next_file_events(
+    inputs: &Receiver<WatchInput>,
+    deferred: &mut Vec<crate::tooling_server::ToolingRequest>,
+) -> Vec<notify::Result<Event>> {
+    match inputs.recv_timeout(IDLE_WAIT) {
+        Ok(WatchInput::File(event)) => {
+            let mut events = vec![event];
+            settle(inputs, &mut events, deferred);
+            events
+        }
+        Ok(WatchInput::Tooling(request)) => {
+            deferred.push(request);
+            Vec::new()
+        }
+        Err(RecvTimeoutError::Timeout) => Vec::new(),
+        // The watcher and the tooling server keep their senders for the
+        // whole watch; do not spin should both have gone.
+        Err(RecvTimeoutError::Disconnected) => {
+            std::thread::sleep(IDLE_WAIT);
+            Vec::new()
+        }
+    }
+}
+
+/// Collect the file events that follow a first one (see `SETTLE_QUIET`).
+///
+/// The window is polled, not slept: a timed wait on macOS sleeps about 5 ms
+/// past a 10 ms timeout, and a core that stays busy through the window is
+/// clocked up when the build starts on it. On Tella a one-module edit
+/// finished 13 ms sooner this way (median of 18, 121 to 108 ms); the poll
+/// costs one core for the 10 ms.
+fn settle(
+    inputs: &Receiver<WatchInput>,
+    events: &mut Vec<notify::Result<Event>>,
+    deferred: &mut Vec<crate::tooling_server::ToolingRequest>,
+) {
+    let limit = Instant::now() + SETTLE_LIMIT;
+    let mut quiet_until = Instant::now() + SETTLE_QUIET;
+    while Instant::now() < quiet_until.min(limit) {
+        match inputs.try_recv() {
+            Ok(WatchInput::File(event)) => {
+                events.push(event);
+                quiet_until = Instant::now() + SETTLE_QUIET;
+            }
+            Ok(WatchInput::Tooling(request)) => deferred.push(request),
+            Err(TryRecvError::Empty) => std::hint::spin_loop(),
+            Err(TryRecvError::Disconnected) => break,
+        }
+    }
+}
+
+/// Which file of a module a source path is.
+enum SourceRole {
+    Implementation,
+    Interface,
+}
+
+/// The modules' source files by absolute path, for marking the module a
+/// content edit changed without searching every module for it.
+struct SourceIndex(ahash::AHashMap<PathBuf, (String, SourceRole)>);
+
+impl SourceIndex {
+    fn of(build_state: &BuildCommandState) -> Self {
+        let mut paths = ahash::AHashMap::with_capacity(build_state.modules.len());
+        for (module_name, module) in build_state.modules.iter() {
+            let SourceType::SourceFile(source_file) = &module.source_type else {
+                continue;
+            };
+            let package = build_state
+                .get_package(&module.package_name)
+                .expect("Package not found");
+            paths.insert(
+                package.path.join(&source_file.implementation.path),
+                (module_name.clone(), SourceRole::Implementation),
+            );
+            if let Some(interface) = &source_file.interface {
+                paths.insert(
+                    package.path.join(&interface.path),
+                    (module_name.clone(), SourceRole::Interface),
+                );
+            }
+        }
+        SourceIndex(paths)
+    }
+}
+
+/// What the module registry holds between builds. Each build leaves it
+/// empty (`build::record_and_release`), and the next build starts from the
+/// build record; editor tooling fills it from the record when it is first
+/// asked, and the next build empties it again.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IdleRegistry {
+    Empty,
+    Tooling,
 }
 
 /// Answer one editor tooling request from the current build state.
 fn serve_tooling_request(
-    build_state: &BuildCommandState,
+    build_state: &mut BuildCommandState,
+    registry: &mut IdleRegistry,
     crate::tooling_server::ToolingRequest { request, reply }: crate::tooling_server::ToolingRequest,
 ) {
     use crate::tooling_server::{Reply, Request};
     let Request::Run { cwd, args } = request;
+    if *registry == IdleRegistry::Empty {
+        if let Err(err) = build::prepare_tooling_registry(build_state) {
+            let _ = reply.send(Reply::Error(format!("{err:#}")));
+            return;
+        }
+        *registry = IdleRegistry::Tooling;
+    }
     let answer = match crate::build::tooling::run_command(build_state, cwd, args) {
         Ok(output) => Reply::Output(output),
         Err(err) => Reply::Error(format!("{err:#}")),
@@ -436,15 +592,12 @@ fn serve_tooling_request(
     let _ = reply.send(answer);
 }
 
-/// Answer editor tooling's pending requests from the current build state.
-fn serve_tooling_requests(
-    build_state: &BuildCommandState,
-    requests: Option<&std::sync::mpsc::Receiver<crate::tooling_server::ToolingRequest>>,
-) {
-    if let Some(requests) = requests {
-        while let Ok(request) = requests.try_recv() {
-            serve_tooling_request(build_state, request);
-        }
+/// Empty the registry editor tooling filled, before a build: a build starts
+/// from the build record with an empty registry.
+fn release_tooling_registry(build_state: &mut BuildCommandState, registry: &mut IdleRegistry) {
+    if *registry == IdleRegistry::Tooling {
+        build::release_tooling_registry(build_state);
+        *registry = IdleRegistry::Empty;
     }
 }
 
@@ -453,7 +606,7 @@ fn watch_loop(
         watcher,
         mut current_watches,
         initial_build_state,
-        events: event_receiver,
+        inputs,
         stop_status,
         path,
         show_progress,
@@ -463,26 +616,28 @@ fn watch_loop(
         clear_screen,
         prod,
         features,
-        tooling_requests,
     }: WatchArgs<'_>,
 ) -> Result<i32> {
     let mut build_state = initial_build_state;
     let snapshot_sources = build::snapshot::WatchSources::new(&build_state);
     let mut needs_compile_type = CompileType::None;
     let mut initialization_failed = false;
+    let mut reported_contents = ReportedContents::default();
+    let mut registry = IdleRegistry::Empty;
+    let mut tooling_requests = Vec::new();
+    // Built on the first content edit, dropped when a full build replaces
+    // the build state.
+    let mut source_index: Option<SourceIndex> = None;
     loop {
-        serve_tooling_requests(&build_state, tooling_requests.as_ref());
+        for request in tooling_requests.drain(..) {
+            serve_tooling_request(&mut build_state, &mut registry, request);
+        }
         if let Some(status) = stop_requested(&stop_status) {
-            cleanup_before_watch_exit(path, &build_state, show_progress, "\nExiting...");
+            exit_watch(show_progress, "\nExiting...");
             break Ok(status);
         }
         let mut events: Vec<Event> = vec![];
-        let mut pending = event_receiver.try_iter().peekable();
-        if pending.peek().is_some() {
-            // Wait for events to settle
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        for result in pending {
+        for result in next_file_events(&inputs, &mut tooling_requests) {
             match result {
                 Ok(event) => events.push(event),
                 Err(error) => log::debug!("file watcher error: {error}"),
@@ -497,7 +652,7 @@ fn watch_loop(
                 .any(|path| path.ends_with(LockKind::Watch.file_name()))
                 && let EventKind::Remove(_) = event.kind
             {
-                exit_after_lockfile_removed(path, &build_state, show_progress);
+                exit_after_lockfile_removed(show_progress);
                 return Ok(0);
             }
 
@@ -564,39 +719,37 @@ fn watch_loop(
                             .canonicalize()
                             .map(StrippedVerbatimPath::to_stripped_verbatim_path)
                         {
-                            let build::build_types::BuildState {
-                                modules, packages, ..
-                            } = &mut build_state.build_state;
-                            for module in modules.values_mut() {
-                                let package = packages.get(&module.package_name).expect("Package not found");
-                                let SourceType::SourceFile(ref mut source_file) = module.source_type else {
-                                    continue;
-                                };
-
-                                let canonicalized_implementation_file =
-                                    package.path.join(&source_file.implementation.path);
-                                if canonicalized_path_buf == canonicalized_implementation_file {
-                                    if let Ok(modified) =
-                                        canonicalized_path_buf.metadata().and_then(|x| x.modified())
-                                    {
-                                        source_file.implementation.last_modified = modified;
-                                    };
-                                    source_file.implementation.parse_dirty = true;
-                                    break;
-                                }
-
-                                // mark the interface file dirty
-                                if let Some(ref mut interface) = source_file.interface {
-                                    let canonicalized_interface_file = package.path.join(&interface.path);
-                                    if canonicalized_path_buf == canonicalized_interface_file {
-                                        if let Ok(modified) =
-                                            canonicalized_path_buf.metadata().and_then(|x| x.modified())
-                                        {
-                                            interface.last_modified = modified;
-                                        }
-                                        interface.parse_dirty = true;
-                                        break;
+                            if reported_contents.repeated(&canonicalized_path_buf) {
+                                log::debug!("{path:?} is unchanged since its previous event");
+                                continue;
+                            }
+                            let index = source_index.get_or_insert_with(|| SourceIndex::of(&build_state));
+                            if let Some((module_name, role)) = index.0.get(&canonicalized_path_buf)
+                                && let Some(module) = build_state.build_state.modules.get_mut(module_name)
+                                && let SourceType::SourceFile(source_file) = &mut module.source_type
+                            {
+                                let file = match role {
+                                    SourceRole::Implementation => Some((
+                                        &mut source_file.implementation.last_modified,
+                                        &mut source_file.implementation.parse_dirty,
+                                    )),
+                                    SourceRole::Interface => {
+                                        source_file.interface.as_mut().map(|interface| {
+                                            (&mut interface.last_modified, &mut interface.parse_dirty)
+                                        })
                                     }
+                                };
+                                if let Some((last_modified, parse_dirty)) = file {
+                                    let modified =
+                                        canonicalized_path_buf.metadata().and_then(|x| x.modified()).ok();
+                                    if modified.is_some_and(|modified| read_by_build(modified, *last_modified)) {
+                                        log::debug!("{path:?} is as the build read it");
+                                        continue;
+                                    }
+                                    if let Some(modified) = modified {
+                                        *last_modified = modified;
+                                    }
+                                    *parse_dirty = true;
                                 }
                             }
                             needs_compile_type = CompileType::Incremental;
@@ -625,6 +778,7 @@ fn watch_loop(
                     print_rebuild_header(CompileType::Incremental);
                 }
 
+                release_tooling_registry(&mut build_state, &mut registry);
                 let timing_total = Instant::now();
                 let result = build::incremental_build(
                     &mut build_state,
@@ -654,6 +808,7 @@ fn watch_loop(
                     }
                 }
 
+                build::record_and_release(&mut build_state);
                 needs_compile_type = CompileType::None;
             }
             CompileType::Full => {
@@ -662,6 +817,7 @@ fn watch_loop(
                     print_rebuild_header(CompileType::Full);
                 }
 
+                release_tooling_registry(&mut build_state, &mut registry);
                 let timing_total = Instant::now();
                 // Reinitialization runs cleanup for previous build artifacts, so full rebuilds need
                 // the same build lock boundary as regular `rescript build`.
@@ -669,9 +825,8 @@ fn watch_loop(
                     path,
                     || -> anyhow::Result<Result<build::CompilationOutcome, String>> {
                         // Reinitialization compares the sources and outputs on disk with the
-                        // recorded build to remove what deleted sources and configuration
-                        // changes left behind: record the builds this watcher made first.
-                        clean::write_in_process_record(&build_state, build::CompilerInfoWrite::AfterBuild);
+                        // recorded build (every build was recorded when it finished) to remove
+                        // what deleted sources and configuration changes left behind.
                         let mut next_build_state = build::initialize_build(
                             false,
                             filter,
@@ -750,7 +905,11 @@ fn watch_loop(
                         }
                     }
                 }
+                if !initialization_failed {
+                    build::record_and_release(&mut build_state);
+                }
                 needs_compile_type = CompileType::None;
+                source_index = None;
 
                 // The removal event of watch.lock can be lost while watches are re-registered
                 // (some backends restart their event stream), so check the file itself.
@@ -758,22 +917,11 @@ fn watch_loop(
                     .join(LockKind::Watch.file_name())
                     .exists()
                 {
-                    exit_after_lockfile_removed(path, &build_state, show_progress);
+                    exit_after_lockfile_removed(show_progress);
                     return Ok(0);
                 }
             }
-            CompileType::None => {
-                // We want to sleep for a little while so the CPU can schedule other work. That way we end
-                // up not burning CPU cycles. Editor tooling requests end the wait early.
-                match &tooling_requests {
-                    Some(requests) => {
-                        if let Ok(request) = requests.recv_timeout(Duration::from_millis(50)) {
-                            serve_tooling_request(&build_state, request);
-                        }
-                    }
-                    None => std::thread::sleep(Duration::from_millis(50)),
-                }
-            }
+            CompileType::None => {}
         }
     }
 }
@@ -822,9 +970,15 @@ pub fn start(
     prod: bool,
     features: Option<Vec<String>>,
 ) -> Result<i32> {
-    let (event_sender, event_receiver) = std::sync::mpsc::channel();
-    let mut watcher =
-        RecommendedWatcher::new(event_sender, Config::default()).expect("Could not create watcher");
+    let (input_sender, inputs) = std::sync::mpsc::channel();
+    let file_events = input_sender.clone();
+    let mut watcher = RecommendedWatcher::new(
+        move |event| {
+            let _ = file_events.send(WatchInput::File(event));
+        },
+        Config::default(),
+    )
+    .expect("Could not create watcher");
 
     let path = Path::new(folder);
 
@@ -832,17 +986,17 @@ pub fn start(
 
     // In-process builds write no typed artifacts: editor tooling asks the
     // watcher, which compiles them on demand.
-    let (tooling_server, tooling_requests) = match crate::tooling_server::start(path) {
-        Ok((server, requests)) => (Some(server), Some(requests)),
+    let tooling_server = match crate::tooling_server::start(path, input_sender) {
+        Ok(server) => Some(server),
         Err(err) => {
             log::warn!("Could not start the editor tooling server: {err}");
-            (None, None)
+            None
         }
     };
 
     // Initialization can clean previous build artifacts, so it has to be serialized
     // with the initial compile too.
-    let (build_state, current_watches, initial_compile_result): StartupBuildResult =
+    let (mut build_state, current_watches, initial_compile_result): StartupBuildResult =
         build::with_build_lock(path, || {
             let mut build_state = build::initialize_build(
                 false,
@@ -880,9 +1034,9 @@ pub fn start(
 
             Ok::<StartupBuildResult, anyhow::Error>((build_state, current_watches, initial_compile_result))
         })?;
-
     if let Some(status) = stop_requested(&stop_status) {
-        cleanup_before_watch_exit(path, &build_state, show_progress, "\nExiting...");
+        build::record_and_release(&mut build_state);
+        exit_watch(show_progress, "\nExiting...");
         return Ok(status);
     }
 
@@ -906,11 +1060,14 @@ pub fn start(
             result,
         );
     }
+    // As after every later build: report the build first, then record it
+    // and drop what it kept in memory.
+    build::record_and_release(&mut build_state);
     watch_loop(WatchArgs {
         watcher: &mut watcher,
         current_watches,
         initial_build_state: build_state,
-        events: event_receiver,
+        inputs,
         stop_status,
         path,
         show_progress,
@@ -920,7 +1077,6 @@ pub fn start(
         clear_screen,
         prod,
         features,
-        tooling_requests,
     })
 }
 
@@ -1045,6 +1201,38 @@ mod tests {
             deps_dirty: false,
             is_type_dev: false,
         }
+    }
+
+    #[test]
+    fn an_event_finding_the_time_the_build_read_is_not_an_edit() {
+        let read = std::time::UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789);
+        assert!(read_by_build(read, read));
+        assert!(!read_by_build(read + Duration::from_nanos(1), read));
+        // Whole seconds may hide an edit made in the same second.
+        let whole = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        assert!(!read_by_build(whole, whole));
+    }
+
+    #[test]
+    fn repeated_content_events_are_recognized() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let file = temp.path().join("A.res");
+        std::fs::write(&file, "let a = 1\n").unwrap();
+        let mut reported = ReportedContents::default();
+        assert!(!reported.repeated(&file), "a file's first event is a change");
+        assert!(reported.repeated(&file), "the same write reported again");
+        std::fs::write(&file, "let a = 2\n").unwrap();
+        assert!(!reported.repeated(&file), "new contents");
+        // Same bytes with another modification time: a save to rebuild.
+        let file_handle = std::fs::File::options().write(true).open(&file).unwrap();
+        file_handle
+            .set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1))
+            .unwrap();
+        assert!(!reported.repeated(&file), "touched");
+        std::fs::remove_file(&file).unwrap();
+        assert!(!reported.repeated(&file), "an unreadable file is never a repeat");
+        std::fs::write(&file, "let a = 2\n").unwrap();
+        assert!(!reported.repeated(&file), "recreated");
     }
 
     #[test]

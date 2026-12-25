@@ -10,18 +10,13 @@
     "unsupported": {}
   },
   "runtime": {
-    "emitted": 224,
+    "emitted": 226,
     "outputs": 226,
-    "unsupported": {
-      "delete call syntax": 2
-    }
+    "unsupported": {}
   },
   "tests/tests": {
-    "emitted": 714,
-    "outputs": 716,
-    "unsupported": {
-      "JSX sequence container": 1,
-      "raw literal expression statement elision": 1
-    }
+    "emitted": 721,
+    "outputs": 721,
+    "unsupported": {}
   }
 }

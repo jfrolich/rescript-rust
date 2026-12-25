@@ -1,0 +1,1 @@
+- Checker rewrite R5a-6: the new checker refuses an abbreviation that is its own expansion, a recursive use with other arguments than the parameters, and an unbound variable in a type declaration, in time linear in the nodes of each declaration. It checks no unit of a build yet.

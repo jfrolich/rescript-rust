@@ -10,7 +10,7 @@ use ahash::{AHashMap as HashMap, AHashSet as HashSet};
 use crate::ident::Ident;
 use crate::lambda::arena::{ConstId, Lam};
 use crate::lambda::lam_arity::Arity;
-use crate::lambda::lam_compile_context::{BoxedNullable, ExternalArityTable, RecFlag};
+use crate::lambda::lam_compile_context::{BoxedNullable, RecFlag};
 
 /// `Lam_id_kind.element`.
 #[derive(Debug, Clone, Copy)]
@@ -30,6 +30,10 @@ pub enum IdKind {
     OptionalBlock(Lam, BoxedNullable),
     /// An immutable block with these elements.
     ImmutableBlock(Vec<Element>),
+    /// The construction of a record of which the block holds only some
+    /// fields (`RecordTag::logical_field_count`). A field is found by its
+    /// name: its position is that in the record type, not in the block.
+    SparseRecord(Lam),
     /// A mutable block with these elements.
     MutableBlock(Vec<Element>),
     /// A constant.
@@ -64,9 +68,6 @@ pub struct LamStats {
     pub exports: Vec<Ident>,
     /// What is known about each identifier.
     pub ident_tbl: IdentTable,
-    /// `Lam_compile_env.query_external_id_info` answers already fetched,
-    /// per module and field.
-    pub external_arities: ExternalArityTable,
     /// OCaml's global `Ident.currentstamp`, shared by every `Ident.rename`
     /// and `Ident.create` of the pipeline.
     pub id_gen: std::sync::Arc<crate::context::IdGenerator>,
@@ -80,7 +81,6 @@ impl LamStats {
             export_idents,
             exports,
             ident_tbl: HashMap::new(),
-            external_arities: ExternalArityTable::default(),
             id_gen: std::sync::Arc::new(crate::context::IdGenerator::new()),
         }
     }

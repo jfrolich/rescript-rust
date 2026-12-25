@@ -1,16 +1,25 @@
 //! Verbatim holes in otherwise canonical oxc output. Inserted text is never
-//! scanned again, so a programmer's occurrence of our prefix remains untouched.
-use super::Unsupported;
+//! scanned again, so what a programmer writes there is not read as a hole.
 use std::ops::Range;
 
-pub(super) const PREFIX: &str = "__rescript_raw$";
-
+#[derive(Clone, Copy)]
 pub(super) struct Piece<'a> {
-    pub token: &'a str,
     pub text: &'a str,
     pub before: &'static str,
     pub after: &'static str,
-    pub remove_semicolon: bool,
+    pub eats: Eats,
+}
+
+/// What goes with the hole of a piece. One byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Eats {
+    Nothing,
+    /// The `;` after it: the piece is a whole statement.
+    Semicolon,
+    /// The `, ` after it: it is the first part of a sequence.
+    CommaAfter,
+    /// The `, ` before it: it is the last part of a sequence.
+    CommaBefore,
 }
 
 /// Optional oracle evidence, copied directly from the raw IR payload, not from
@@ -23,133 +32,176 @@ pub struct RawSegment {
     pub text_range: Range<usize>,
     /// The entire substitution, including wrapping and statement termination.
     pub replacement_range: Range<usize>,
-    /// Canonical oxc text to restore when masking this substitution.
+    /// JavaScript to restore when masking this substitution: what stood there,
+    /// with a name for the hole.
     pub placeholder: String,
 }
 
-/// One left-to-right pass over codegen's buffer, never over inserted text.
-/// Every registered hole must occur exactly once. A prefix appearing in a
-/// non-raw string/comment/property is a specific fallback, not a replacement.
-/// Namespace selection excludes all names produced by the naming pass.
-pub(super) fn substitute(
+/// One left-to-right pass over codegen's buffer, never over inserted text:
+/// each `prefix`, a number and a `$` gives way to that `piece`. `prefix` is in
+/// nothing else of `code`, and a hole is printed once
+/// ([`super::builder::Builder::hole`]): both are asserted. `seen` says after it
+/// which pieces were printed. O(bytes).
+pub(super) fn fill<'p>(
     code: &str,
     prefix: &str,
-    pieces: &[Piece<'_>],
+    piece: impl Fn(usize) -> Piece<'p>,
     seen: &mut [bool],
     output: &mut String,
     mut audit: Option<&mut Vec<RawSegment>>,
-) -> Result<(), Unsupported> {
-    if pieces.is_empty() {
+) {
+    if seen.is_empty() {
         output.push_str(code);
-        return Ok(());
+        return;
     }
-    let collision = Unsupported("raw placeholder collision");
     let mut cursor = 0;
     while let Some(offset) = code[cursor..].find(prefix) {
         let start = cursor + offset;
-        let digits_start = start + prefix.len();
-        let digits_end = digits_start
-            + code[digits_start..]
-                .bytes()
-                .take_while(u8::is_ascii_digit)
-                .count();
-        if code.as_bytes().get(digits_end) != Some(&b'$') {
-            return Err(collision);
-        }
-        let id = code[digits_start..digits_end]
-            .parse::<usize>()
-            .map_err(|_| collision)?;
-        let piece = pieces.get(id).ok_or(collision)?;
-        let mut end = digits_end + 1;
-        if seen[id] || &code[start..end] != piece.token {
-            return Err(collision);
-        }
-        seen[id] = true;
-        if piece.remove_semicolon {
-            if code.as_bytes().get(end) != Some(&b';') {
-                return Err(collision);
+        let number = start + prefix.len();
+        let digits = code[number..].find('$').expect("a hole ends in a `$`");
+        let id = code[number..number + digits].parse::<usize>().expect("the number of a piece");
+        let mut end = number + digits + 1;
+        assert!(!std::mem::replace(&mut seen[id], true), "a piece is printed once");
+        let piece = piece(id);
+        let mut before = start;
+        match piece.eats {
+            Eats::Nothing => {}
+            Eats::Semicolon => {
+                assert!(code[end..].starts_with(';'), "the piece is a statement");
+                end += 1;
             }
-            end += 1;
+            Eats::CommaAfter => {
+                assert!(code[end..].starts_with(", "), "the piece begins a sequence");
+                end += 2;
+            }
+            Eats::CommaBefore => {
+                assert!(code[cursor..start].ends_with(", "), "the piece ends a sequence");
+                before -= 2;
+            }
         }
-        output.push_str(&code[cursor..start]);
+        output.push_str(&code[cursor..before]);
         let replacement_start = output.len();
         output.push_str(piece.before);
         let text_start = output.len();
         output.push_str(piece.text);
         let text_end = output.len();
         output.push_str(piece.after);
-        if let Some(audit) = audit.as_deref_mut() {
+        // The parentheses of a sequence in JSX are not the programmer's text.
+        if let Some(audit) = audit.as_deref_mut()
+            && matches!(piece.eats, Eats::Nothing | Eats::Semicolon)
+        {
             audit.push(RawSegment {
                 text: piece.text.into(),
                 text_range: text_start..text_end,
                 replacement_range: replacement_start..output.len(),
-                placeholder: code[start..end].into(),
+                placeholder: code[before..end].replace(prefix, "raw$"),
             });
         }
         cursor = end;
     }
-    if seen.iter().any(|seen| !seen) {
-        return Err(collision);
-    }
     output.push_str(&code[cursor..]);
-    Ok(())
+}
+
+/// Raw text meets no IR identifiers. Statements keep surrounding newlines and
+/// their trailing semicolon, except comment-only snippets. Expressions use the
+/// existing classifier's grouping rule; arrow bodies and expression statements
+/// add the legacy outer parentheses. No new parser is used by the emitter.
+#[derive(Clone, Copy)]
+pub(super) enum RawContext {
+    Expression,
+    Arrow,
+    Statement,
+}
+
+/// What a parse of raw JavaScript says of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RawClass {
+    /// Statements.
+    Statement,
+    /// Statements that are only a comment.
+    Comment,
+    /// A literal: as a statement it is not printed, or only its comment.
+    Literal,
+    /// An expression printed in parentheses.
+    Grouped,
+    /// An expression printed as it is.
+    Plain,
+}
+
+/// The class of `code`, and the comment that leads it when it is a literal.
+/// One parse: O(length).
+pub(super) fn raw_class(code: &str, statement: bool) -> (RawClass, Option<String>) {
+    use crate::binary_ast::ppx::{
+        JsExpClassification, JsStmtClassification, classify_js_exp, classify_js_stmt,
+    };
+    if statement {
+        let comment = matches!(classify_js_stmt(code), JsStmtClassification::JsStmtComment);
+        return (if comment { RawClass::Comment } else { RawClass::Statement }, None);
+    }
+    match classify_js_exp(code) {
+        JsExpClassification::JsLiteral { comment } => (RawClass::Literal, comment),
+        class if crate::js_ir::printer::raw_js_expression_needs_paren_classified(code, &class) => {
+            (RawClass::Grouped, None)
+        }
+        _ => (RawClass::Plain, None),
+    }
+}
+
+impl RawClass {
+    /// What stands before and after the text, and what goes with its hole. A
+    /// statement stands on lines of its own wherever it is, a comment alone is
+    /// written as it is (`js_dump.ml:729-735`): the lowering makes neither an
+    /// operand. O(1).
+    pub(super) fn wrapping(self, context: RawContext) -> (&'static str, &'static str, Eats) {
+        let grouped = match (self, context) {
+            (RawClass::Statement, _) => return ("\n", "\n", Eats::Nothing),
+            (RawClass::Comment, RawContext::Statement) => return ("", "", Eats::Semicolon),
+            (RawClass::Comment, _) => return ("", "", Eats::Nothing),
+            // Legacy drops the literal and may keep only one leading comment.
+            // Keeping the entire payload would violate that rule.
+            (RawClass::Literal, RawContext::Statement) => {
+                unreachable!("`Builder::piece` writes the comment of a literal used as a statement")
+            }
+            (RawClass::Grouped, _) => true,
+            (RawClass::Literal | RawClass::Plain, _) => false,
+        };
+        let outer = matches!(context, RawContext::Arrow | RawContext::Statement);
+        match (grouped, outer) {
+            (false, false) => ("", "", Eats::Nothing),
+            (true, true) => ("((", "))", Eats::Nothing),
+            _ => ("(", ")", Eats::Nothing),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const X: Piece<'_> = Piece { text: "x", before: "", after: "", eats: Eats::Nothing };
+
     #[test]
-    fn substitution_never_scans_inserted_prefixes() {
-        let pieces = [Piece {
-            token: "__rescript_raw$0$",
-            text: "/* __rescript_raw$0$ */ x(  1 )",
-            before: "(",
-            after: ")",
-            remove_semicolon: false,
-        }];
+    fn inserted_text_is_not_scanned() {
+        let piece = Piece { text: "/* \u{7}0$ */ x(  1 )", before: "(", after: ")", eats: Eats::Nothing };
         let mut output = String::new();
         let mut audit = Vec::new();
-        substitute(
-            "let x = __rescript_raw$0$;",
-            PREFIX,
-            &pieces,
-            &mut [false],
-            &mut output,
-            Some(&mut audit),
-        )
-        .unwrap();
-        assert_eq!(output, "let x = (/* __rescript_raw$0$ */ x(  1 ));");
-        assert_eq!(&output[audit[0].text_range.clone()], pieces[0].text);
+        fill("let x = \u{7}0$;", "\u{7}", |_| piece, &mut [false], &mut output, Some(&mut audit));
+        assert_eq!(output, "let x = (/* \u{7}0$ */ x(  1 ));");
+        assert_eq!(&output[audit[0].text_range.clone()], piece.text);
+        assert_eq!(audit[0].placeholder, "raw$0$");
     }
 
     #[test]
-    fn missing_duplicate_and_invalid_holes_are_rejected() {
-        let pieces = [Piece {
-            token: "__rescript_raw$0$",
-            text: "x",
-            before: "",
-            after: "",
-            remove_semicolon: false,
-        }];
-        for code in [
-            "missing;",
-            "__rescript_raw$0$; __rescript_raw$0$;",
-            "__rescript_raw$9$;",
-            "__rescript_raw$not_a_hole",
-        ] {
-            assert_eq!(
-                substitute(
-                    code,
-                    PREFIX,
-                    &pieces,
-                    &mut [false],
-                    &mut String::new(),
-                    None
-                ),
-                Err(Unsupported("raw placeholder collision"))
-            );
-        }
+    fn a_piece_that_is_not_printed_is_not_seen() {
+        let mut seen = [false; 2];
+        fill("\u{7}1$;", "\u{7}", |_| X, &mut seen, &mut String::new(), None);
+        assert_eq!(seen, [false, true]);
+    }
+
+    #[test]
+    #[should_panic(expected = "a piece is printed once")]
+    fn a_hole_printed_twice_is_a_defect() {
+        fill("\u{7}0$; \u{7}0$;", "\u{7}", |_| X, &mut [false], &mut String::new(), None);
     }
 
     #[test]

@@ -52,28 +52,44 @@ fn a_type_error_after_a_module_loaded_from_source_is_reported() {
     );
     // `Bb` is first needed after the parameter `x` gave the unit's syntax a
     // location scope, in both checks.
+    let error = type_error("let f = (x: Aa.t) => Bb.take(x)", &registry);
+    for name in ["Aa", "Bb"] {
+        std::fs::remove_file(directory.join(format!("{name}.res"))).unwrap();
+    }
+    std::fs::remove_dir(&directory).unwrap();
+    assert!(error.contains("This has type: Aa.t"), "{error}");
+}
+
+#[test]
+fn a_type_error_after_an_attribute_and_an_async_function_is_reported() {
+    rescript_compiler::parser::code_frame::set_color_mode(
+        rescript_compiler::parser::code_frame::ColorMode::Never,
+    );
+    let error = type_error(
+        "@foo\nlet f = async x => x + 1\nlet g: string = 1",
+        &registry(&std::env::temp_dir(), &[]),
+    );
+    assert!(error.contains("This has type: int"), "{error}");
+}
+
+/// The error of compiling `source`, without the escape sequences that colour
+/// a type in a message.
+fn type_error(source: &str, registry: &ModuleRegistry) -> String {
     let options = CompilerOptions {
         source_filename: Some("/app/src/Demo.res".to_string()),
         module_name: Some("Demo".to_string()),
         ..CompilerOptions::default()
     };
     let result = driver::compile_source_in_process(
-        "let f = (x: Aa.t) => Bb.take(x)",
+        source,
         "/app/src/Demo.res",
         "Demo",
         &options,
-        &registry,
+        registry,
         false,
         None,
     );
-    for name in ["Aa", "Bb"] {
-        std::fs::remove_file(directory.join(format!("{name}.res"))).unwrap();
-    }
-    std::fs::remove_dir(&directory).unwrap();
-    let error = format!("{:#}", result.err().expect("a type error"));
-    // Without the escape sequences that colour a type in a message.
-    let error = plain(&error);
-    assert!(error.contains("This has type: Aa.t"), "{error}");
+    plain(&format!("{:#}", result.err().expect("a type error")))
 }
 
 fn plain(message: &str) -> String {

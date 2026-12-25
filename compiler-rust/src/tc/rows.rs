@@ -72,6 +72,71 @@ pub struct Extras {
     pub poly: PolyCopy,
 }
 
+impl Extras {
+    /// Forget the unit (`Checker::reset`): every row and every scratch pool,
+    /// O(1) a pool, no pool freed. The pattern names every field. `poly.call`
+    /// only grows: a stamp of an older call is none. (R5a-3)
+    pub(super) fn reset(&mut self) {
+        let Extras {
+            descriptors,
+            variants,
+            row_fields,
+            packages,
+            names: NameTexts { bytes, spans },
+            fields,
+            session,
+            holders,
+            row_scratch,
+            copying,
+            passive_variants,
+            rigid_variants,
+            open_polys,
+            univars,
+            poly:
+                PolyCopy {
+                    slots,
+                    edges,
+                    binders,
+                    univars: poly_univars,
+                    delayed,
+                    fields: poly_fields,
+                    types,
+                    call: _,
+                    entered,
+                    asked,
+                    free_at,
+                    free_trail,
+                },
+        } = self;
+        descriptors.clear();
+        variants.clear();
+        row_fields.clear();
+        packages.clear();
+        bytes.clear();
+        spans.clear();
+        fields.clear();
+        session.clear();
+        holders.clear();
+        row_scratch.clear();
+        *copying = false;
+        *passive_variants = false;
+        *rigid_variants = false;
+        open_polys.clear();
+        *univars = 0;
+        slots.clear();
+        edges.clear();
+        binders.clear();
+        poly_univars.clear();
+        delayed.clear();
+        poly_fields.clear();
+        types.clear();
+        entered.clear();
+        *asked = 0;
+        free_at.clear();
+        free_trail.clear();
+    }
+}
+
 /// Names as text: one buffer and a span per name index. For a graph made
 /// from a segment these are the segment's `bytes` and `strings`.
 #[derive(Default)]
@@ -211,7 +276,7 @@ pub const ROW_FIXED1: u32 = 1;
 pub const ROW_FIXED2: u32 = 2;
 /// In the `b` of a record: the types of two `Reither` fields were unified
 /// first; [`Checker::row_field_end`] decides whether the pair is unified
-/// again (`redo`, compiler/ml/ctype.ml:2663-2675).
+/// again (`redo`, compiler/ml/ctype.ml:2659-2671).
 pub const ROW_AGAIN: u32 = 4;
 /// In the `b` of a record: a reference was resolved to a present field
 /// and its holders are settled once the types are unified.
@@ -219,7 +284,7 @@ pub const ROW_SETTLE: u32 = 8;
 
 /// In the `b` of a record: [`Checker::split_univars`] pushed the pairs of
 /// the types that hold a universal variable (PR#6744,
-/// compiler/ml/ctype.ml:2696-2699); [`Checker::row_field_end`] runs
+/// compiler/ml/ctype.ml:2692-2695); [`Checker::row_field_end`] runs
 /// [`Checker::join_either`] again when they are unified, and that second
 /// run does not split. (R3g)
 pub const ROW_UNIVARS: u32 = 16;
@@ -292,6 +357,15 @@ pub enum Completion {
 /// it over its module types; the tests of R3p supply one built by hand.
 /// Three questions and no state the kernel reads: the names of a package
 /// are ordered by `Longident.cmp`, which is on the declarations' side.
+///
+/// Every method takes `&self`: the supplier is one shared handle
+/// ([`Checker::packages`]) and a walk it starts on the checker it is
+/// handed asks the SAME supplier about the packages it meets, as every
+/// `unify_package` of OCaml reads the one `!package_subtype`
+/// (compiler/ml/ctype.ml:2115, 2178-2179). State of its own goes behind
+/// a `Cell` or `RefCell` that is not held across a call into the
+/// checker. The nesting of such calls is bounded by the supplier alone
+/// (CHECKER_REWRITE 8.6, decision 129).
 pub trait PackageDecls {
     /// `Longident.cmp` (compiler/ml/longident.ml:17-28) of two names of
     /// package rows. A name is a POSITION in the pool that
@@ -303,14 +377,27 @@ pub trait PackageDecls {
     /// type name `name`, as [`Completion`]; an instance is made in `c` at
     /// `level`. Called once per name one package lists and the other
     /// does not.
-    fn complete(&mut self, c: &mut Checker, path: u32, name: u32, level: u32) -> Completion;
+    fn complete(&self, c: &mut Checker, path: u32, name: u32, level: u32) -> Completion;
     /// For two packages of different paths, after their completed lists
     /// are unified: `eq_package_path env p1 p2 || (!package_subtype env p1
     /// n1 tl1 p2 n2 tl2 && !package_subtype env p2 n2 tl2 p1 n1 tl1)`
     /// (ctype.ml:2175-2180), without the `Path.same` the kernel has
     /// already tested. `left` and `right` are the two descriptors; the
     /// arguments are their slots.
-    fn compatible(&mut self, c: &mut Checker, left: Node, right: Node) -> bool;
+    fn compatible(&self, c: &mut Checker, left: Node, right: Node) -> bool;
+    /// `eq_package_path env p1 p2` (compiler/ml/ctype.ml:2110-2112) for
+    /// two `PackageRow::path` that are not one index: whether the two
+    /// module type paths are one after `normalize_package_path`.
+    /// Subtyping asks it apart from the test below (ctype.ml:4084).
+    /// (R3j)
+    fn same_path(&self, left: u32, right: u32) -> bool;
+    /// `!package_subtype env p1 nl1 tl1 p2 nl2 tl2`
+    /// (compiler/ml/ctype.ml:4092; typemod.ml:1224-1238): whether the
+    /// module type of the left package is included in the right one's,
+    /// in that ONE direction, after the completed lists were unified
+    /// under a speculation the caller restores. `left` and `right` are
+    /// the two descriptors. (R3j)
+    fn subtype(&self, c: &mut Checker, left: Node, right: Node) -> bool;
 }
 
 /// One equation of pattern mode in force (`Env.add_local_constraint`,
@@ -388,14 +475,30 @@ pub fn ref_node(level: u32, holders: u32) -> Node {
     }
 }
 
-/// One row a node of the graph, for the walk of
+/// [`PolySlot::stamp`]: the node is below the root; for a universal
+/// variable, no polymorphic type below the root binds it.
+const MET: u32 = 0;
+/// [`PolySlot::stamp`]: a universal variable one binder binds.
+const BOUND: u32 = 1;
+/// [`PolySlot::stamp`]: a universal variable several binders bind.
+const SHARED: u32 = 2;
+/// [`PolySlot::stamp`]: a universal variable is free below the node
+/// (`not (Type_set.is_empty (free ty))`, compiler/ml/ctype.ml:693-713).
+const HOLDER: u32 = 3;
+
+/// Bit 31 of [`PolyEdge::parent`]: the parent is a polymorphic type and
+/// the child one of the variables it binds.
+const BINDS: u32 = 1 << 31;
+
+/// One row a node of the graph, for the walks of
+/// [`Checker::instance_partial`] and of
 /// [`Checker::instance_poly`] (R3q; CHECKER_REWRITE 8.10): 16 bytes. The
 /// table is [`PolyCopy::slots`], indexed by the node's handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct PolySlot {
-    /// `2 * call` when `Checker::mark_holders` of the call met the
-    /// node, `2 * call + 1` when a universal variable is free below it;
+    /// `4 * call` plus one of `MET`, `BOUND`, `SHARED` and
+    /// `HOLDER` when `Checker::mark_holders` of the call met the node;
     /// anything else is a row of an earlier call.
     pub stamp: u32,
     /// The first [`PolyEdge`] of its parents, or `NONE`. Read only while
@@ -405,13 +508,15 @@ pub struct PolySlot {
     /// a universal variable while a binder on the way binds it; `NONE`
     /// otherwise, and always between two calls.
     pub copy: Ty,
-    /// [`PolyCopy::depth`] when `copy` was set.
+    /// How many binders were entered ([`PolyCopy::entered`]) when `copy`
+    /// was set.
     pub depth: u32,
 }
 
 /// One edge of the inverse graph of `Checker::mark_holders`
-/// (`inv_parents`, compiler/ml/ctype.ml:678-681): 8 bytes. `next` is the
-/// next edge of the same child or `NONE`.
+/// (`inv_parents`, compiler/ml/ctype.ml:678-681): 8 bytes. `parent` has
+/// `BINDS` on the edge of a bound variable; `next` is the next edge of
+/// the same child or `NONE`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct PolyEdge {
@@ -419,8 +524,28 @@ pub struct PolyEdge {
     pub next: u32,
 }
 
-/// The tables and pools of [`Checker::instance_poly`], kept between
-/// calls for their capacity and empty for a unit that never calls it.
+/// What `copy_row` is told besides the source and the copy of a child
+/// ([`Checker::copy_flat_row`]). Built once a row and passed by reference.
+pub(super) struct FlatRow {
+    /// The row the copy takes its `closed`, `fixed` and name from: the last
+    /// one of the chain, as the caller changed it.
+    pub last: VariantRow,
+    /// The descriptor of the node that has it: the arguments of the name.
+    pub last_node: Node,
+    /// The `more` of the copy.
+    pub more: Ty,
+    /// The level of the source's row variable when the copy shares its
+    /// references (`keep`), `NONE` otherwise.
+    pub kept: u32,
+    /// `copy_row`'s own `fixed`.
+    pub fixed: bool,
+    /// Leave out the fields that read `Reither`.
+    pub drop_either: bool,
+}
+
+/// The tables and pools of [`Checker::instance_poly`] and of the question
+/// `Checker::holds_univar`, kept between calls for their capacity and
+/// empty for a unit that has no universal variable.
 #[derive(Default)]
 pub struct PolyCopy {
     /// One row a node of the graph.
@@ -430,6 +555,8 @@ pub struct PolyCopy {
     /// The polymorphic types with bound variables below the body, in
     /// the order the first walk met them.
     pub binders: Vec<Ty>,
+    /// The universal variables below the body, in the same order.
+    pub univars: Vec<Ty>,
     /// `delayed_copy` (compiler/ml/ctype.ml:1027-1028): a stub and the generic
     /// node, without a universal variable, whose copy it becomes a link
     /// to.
@@ -438,11 +565,53 @@ pub struct PolyCopy {
     pub fields: Vec<Ty>,
     /// The types of one `Reither` field while a row is copied.
     pub types: Vec<Ty>,
-    /// The number of the call; a stamp is `2 * call` or `2 * call + 1`.
+    /// The number of the call; a stamp is `4 * call` and two bits.
     pub call: u32,
-    /// How many binders are entered on the way (`List.length bound`,
-    /// counted in binders and not in variables).
-    pub depth: u32,
+    /// The binders entered on the way, outermost first (`bound`, counted in
+    /// binders and not in variables).
+    pub entered: Vec<EnteredBinder>,
+    /// How many of them, from the outermost, `free_at` tells of.
+    pub asked: u32,
+    /// For a node, by its handle: the place in `entered`, from 1, of the
+    /// innermost of the first `asked` binders with a variable free in the
+    /// node; 0 for none, and always between two calls. Empty until
+    /// `Checker::sep_conflicts` is asked once.
+    pub free_at: Vec<u32>,
+    /// What `free_at` held: the node and the place, oldest first.
+    pub free_trail: Vec<[u32; 2]>,
+}
+
+/// One entered binder of [`PolyCopy::entered`]: 8 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct EnteredBinder {
+    pub binder: Ty,
+    /// The length of [`PolyCopy::free_trail`] when `free_at` was told of
+    /// it; read for the first [`PolyCopy::asked`] only.
+    pub trail: u32,
+}
+
+impl PolyCopy {
+    /// O(1): how many binders are entered on the way.
+    #[inline]
+    fn depth(&self) -> u32 {
+        self.entered.len() as u32
+    }
+
+    /// The innermost binder is left. O(1), and one step for each node
+    /// `free_at` was told of for it.
+    fn leave_binder(&mut self) {
+        let left = self.entered.pop().expect("an entered binder");
+        if self.asked > self.depth() {
+            self.asked = self.depth();
+            while self.free_trail.len() > left.trail as usize {
+                #[cfg(test)]
+                super::steps::tick();
+                let [node, place] = self.free_trail.pop().expect("a longer trail");
+                self.free_at[node as usize] = place;
+            }
+        }
+    }
 }
 
 /// What a field is after its reference is followed (`row_field_repr`,
@@ -724,7 +893,7 @@ impl Checker {
         }
     }
 
-    /// `unify_fields env ty1 ty2` (compiler/ml/ctype.ml:2467-2518) for two
+    /// `unify_fields env ty1 ty2` (compiler/ml/ctype.ml:2467-2514) for two
     /// field lists (the slot 0 of two objects, or two field nodes). It
     /// links nothing itself and never fails itself: it makes nodes and
     /// pushes frames, in this order of work:
@@ -736,32 +905,36 @@ impl Checker {
     /// 2. In `Mode::Explain` push a [`FrameKind::Fields`] frame below the
     ///    frames of steps 4 and 5: `left`, `right` the two rests, `extra`
     ///    the index in `saved` of their two descriptors as they are AFTER
-    ///    step 3: `let d1 = rest1.desc and d2 = rest2.desc` (ctype.ml:2482)
+    ///    step 3: `let d1 = rest1.desc and d2 = rest2.desc` (ctype.ml:2478)
     ///    follows `make_rowvar`, whose `set_name` may have named the right
     ///    rest, and that named descriptor is the one a failure puts back
-    ///    (`rest1.desc <- d1; rest2.desc <- d2`, ctype.ml:2513-2517).
+    ///    (`rest1.desc <- d1; rest2.desc <- d2`, ctype.ml:2509-2513).
     /// 3. `va` = [`Checker::make_rowvar`] at `min(l1, l2)` with `use1` =
     ///    the left list lacks nothing of the right (`miss2 = []`), `use2` =
     ///    the right lacks nothing of the left (`miss1 = []`),
-    ///    ctype.ml:2477-2481.
+    ///    ctype.ml:2477-2477.
     /// 4. One merge of the two sorted lists from their last names to their
     ///    first (`associate_fields`, ctype.ml:330-342): a field only on the
     ///    left goes on top of the list being built at `l1` from `va`
     ///    ([`Checker::build_field`]), a field only on the right on the one
     ///    built at `l2`, and a name on both sides pushes a
     ///    [`FrameKind::Field`] frame (`left`, `right` the two field nodes,
-    ///    `extra` bit 0 `open1`, bit 1 `open2`). Walking backwards builds
+    ///    `extra` bit 0 `open1`, bit 1 `open2`; under tracing, after step
+    ///    3, the bits above hold `va`'s handle plus one, for the lowering
+    ///    of ctype.ml:2486: decision 131). Walking backwards builds
     ///    each list in name order (`List.fold_right`, ctype.ml:325-328) and
     ///    leaves the common fields to be popped in name order.
     /// 5. Push the pair `(rest1, built at l2)`, then the pair `(built at
     ///    l1, rest2)`, so that the second is popped first: `unify env
     ///    (build_fields l1 miss1 va) rest2; unify env rest1 (build_fields l2
-    ///    miss2 va)` (ctype.ml:2485-2486), then the common fields.
+    ///    miss2 va)` (ctype.ml:2481-2482), then the common fields.
     ///
     /// Cost: the two flattenings, one step per merge step, one node and
     /// two list slots per field a side lacks, one 16-byte frame per common
     /// field, two pair frames; no descriptor row is made or written
-    /// (CHECKER_REWRITE 8.6, decision 27). `extras.fields` is cleared
+    /// (CHECKER_REWRITE 8.6, decision 27). One load of `Checker::gadt` a
+    /// call; under tracing one more step and one store a common field
+    /// (decision 131). `extras.fields` is cleared
     /// before it returns. (R3e)
     pub fn unify_fields(&mut self, left: Ty, right: Ty) -> Result<(), Clash> {
         // 1. Flatten, left first; the scratch is taken so that
@@ -832,7 +1005,20 @@ impl Checker {
         let miss1 = n1 - common;
         let miss2 = fields.len() - n1 - common;
         let va = self.make_rowvar(l1.min(l2), miss2 == 0, rest1, miss1 == 0, rest2);
-        // `let d1 = rest1.desc and d2 = rest2.desc` (ctype.ml:2482), after
+        // `if !(trace_gadt_instances ()) then update_level !env va.level
+        // f1.f_typ` (ctype.ml:2486): under tracing each common field's
+        // frame carries `va`, whose level is read when the field is
+        // popped. One load of `gadt` a call; the frames are the last
+        // `common` pushed. (CHECKER_REWRITE 8.6, decision 131)
+        if self.gadt & super::unify::GADT_TRACING != 0 {
+            let first = self.frames.len() - common;
+            for frame in &mut self.frames[first..] {
+                #[cfg(test)]
+                super::steps::tick();
+                frame.extra |= (va.0 + 1) << 2;
+            }
+        }
+        // `let d1 = rest1.desc and d2 = rest2.desc` (ctype.ml:2478), after
         // `make_rowvar` may have named the right rest.
         if self.g.mode == Mode::Explain {
             self.saved[saved] = self.g.nodes[rest1.0 as usize];
@@ -850,7 +1036,7 @@ impl Checker {
         fields.clear();
         self.extras.fields = fields;
         // 5. Popped first: `unify (build_fields l1 miss1 va) rest2`, then
-        //    `unify rest1 (build_fields l2 miss2 va)` (ctype.ml:2485-2486).
+        //    `unify rest1 (build_fields l2 miss2 va)` (ctype.ml:2481-2482).
         self.frames.push(Frame {
             left: rest1,
             right: built[1],
@@ -923,11 +1109,15 @@ impl Checker {
     }
 
     /// The pop of a [`FrameKind::Field`] frame: one common field
-    /// (compiler/ml/ctype.ml:2487-2511). [`Checker::unify_mutability`] of
+    /// (compiler/ml/ctype.ml:2483-2507). [`Checker::unify_mutability`] of
     /// the two field nodes with the frame's `open1`, `open2`; its clash has
     /// no pair (`Err([NONE, NONE])`: `raise (Unify [])` outside the `try`).
     /// Then, in `Mode::Explain`, a [`FrameKind::FieldEnd`] frame with the
-    /// two field nodes, which stays below whatever the types push; then
+    /// two field nodes, which stays below whatever the types push; then,
+    /// when the frame carries the row variable (`extra` above 3: tracing
+    /// was on in [`Checker::unify_fields`]), the left type is lowered to
+    /// that variable's level (`Checker::lower_traced_field`,
+    /// ctype.ml:2486; one compare of `extra` otherwise); then
     /// the two types (slot 0 of each node), as `run_frames` treats a pair:
     /// their representatives, nothing when they are one node, else
     /// [`Checker::unify_pair`], whose clash is `Err([left, right])`.
@@ -946,10 +1136,15 @@ impl Checker {
                 ..frame
             });
         }
+        let (n1, n2) = (self.g.nodes[f1.0 as usize], self.g.nodes[f2.0 as usize]);
+        // Under tracing the frame carries the row variable (bits 2 and
+        // up, plus one): one compare of the `extra` already loaded.
+        if frame.extra > 3 {
+            self.lower_traced_field(Ty((frame.extra >> 2) - 1), self.g.lists[n1.b as usize])?;
+        }
         // The pair of the two types goes on the stack and `run_frames` pops
         // it next: the representatives, nothing when they are one node,
         // else `unify_pair`, whose one call site stays in `run_frames`.
-        let (n1, n2) = (self.g.nodes[f1.0 as usize], self.g.nodes[f2.0 as usize]);
         self.frames.push(Frame {
             left: self.g.lists[n1.b as usize],
             right: self.g.lists[n2.b as usize],
@@ -959,8 +1154,33 @@ impl Checker {
         Ok(())
     }
 
+    /// `if !(trace_gadt_instances ()) then update_level !env va.level
+    /// f1.f_typ` (compiler/ml/ctype.ml:2486), inside the `try` of the
+    /// field: the left field's type `ty` is lowered to the level the
+    /// node `va` has NOW (`va.level` is read off the node itself, link
+    /// or not, after the two rests were unified: a link keeps the level
+    /// it had). A clash has no pair of the two types (it is not raised
+    /// by their `unify`): in `Mode::Explain` the trace holds the
+    /// escaping node and a variable ([`Checker::lower`]) and the
+    /// `FieldEnd` frame below gives the pair of the two fields. Reached
+    /// only under tracing. O(1) plus [`Checker::lower`]. Cold.
+    /// (CHECKER_REWRITE 8.6, decision 131)
+    #[cold]
+    #[inline(never)]
+    fn lower_traced_field(&mut self, va: Ty, ty: Ty) -> Result<(), [Ty; 2]> {
+        let level = self.g.nodes[va.0 as usize].level;
+        if level == GENERIC {
+            return Ok(());
+        }
+        let root = self.g.repr(ty);
+        if self.g.nodes[root.0 as usize].level <= level {
+            return Ok(());
+        }
+        self.lower(root, level).map_err(|Clash| [Ty(NONE), Ty(NONE)])
+    }
+
     /// `unify_mutability ~open1 ~open2 f1 f2` (compiler/ml/ctype.ml:
-    /// 2520-2539) for two field nodes. `r1`, `r2` the representatives of
+    /// 2516-2535) for two field nodes. `r1`, `r2` the representatives of
     /// their cells ([`cell_repr`]); nothing when they are one cell.
     /// Otherwise by the two values: equal, nothing; `r1` immutable and
     /// `r2` mutable, `r1` becomes mutable when `open1`, else a clash;
@@ -1004,7 +1224,7 @@ impl Checker {
     }
 
     /// The trace pair of a common field whose types clashed
-    /// (compiler/ml/ctype.ml:2493-2510): for each of the two field nodes a
+    /// (compiler/ml/ctype.ml:2489-2506): for each of the two field nodes a
     /// new field node at the current level with its name and cell (the
     /// same descriptor index), its type, and a new `Tnil` node as rest
     /// (one `Nil` descriptor row appended per call). Failure path of
@@ -1061,9 +1281,17 @@ impl Checker {
     /// (R3e)
     pub fn dup_cell(&mut self, field: Ty, node: Node, first: u32) {
         let rest = self.g.lists[node.b as usize + 1];
-        if !self.ends_in_session(rest, first) {
-            return;
+        let session = self.mark_generation;
+        if self.row_ends(rest, session, |at, node| node.tag() == VAR && at.0 >= first) {
+            self.own_cell(field, node, first);
         }
+    }
+
+    /// `dup_mutability` (compiler/ml/btype.ml:462-472) for a field whose
+    /// row ends in a generic variable: the second half of
+    /// [`Checker::dup_cell`], whose text describes it. O(1) and the links
+    /// of the cell's class.
+    pub(super) fn own_cell(&mut self, field: Ty, node: Node, first: u32) {
         let ExtraDescriptor::Field { name, mutability } = self.extras.descriptors[node.a as usize]
         else {
             unreachable!("a field node");
@@ -1089,17 +1317,18 @@ impl Checker {
         self.g.nodes[field.0 as usize] = Node { a, ..node };
     }
 
-    /// `row_terminator_generic rest` (compiler/ml/btype.ml:478-506) for a
-    /// copy session whose nodes start at `first`: whether the row from
-    /// `rest` ends in a variable the session made. The two latest mark
-    /// generations are the session's (`link_memorized` takes them): the
-    /// newest marks a field node of a row that does, the one before a field
+    /// `row_terminator_generic rest` (compiler/ml/btype.ml:478-506):
+    /// whether the row from `rest` ends in a node `ends` accepts. A pass
+    /// over the nodes a session made asks for a variable of the session; a
+    /// walk over the source asks for a generic variable. `yes` is the newer
+    /// of the two mark generations [`Checker::begin_cell_session`] took: it
+    /// marks a field node of a row that does, the one before it a field
     /// node of a row that does not. A first walk stops at the first marked
     /// node or at the end, a second marks the field nodes the first passed.
     /// One step per node passed or marked, so at most two per field node
     /// over the whole session; links are followed without compression.
-    fn ends_in_session(&mut self, rest: Ty, first: u32) -> bool {
-        let (yes, no) = (self.mark_generation, self.mark_generation - 1);
+    pub(super) fn row_ends(&mut self, rest: Ty, yes: u32, ends: impl Fn(Ty, Node) -> bool) -> bool {
+        let no = yes - 1;
         let mut at = rest;
         let answer = loop {
             at = cell_repr(&self.g, at);
@@ -1112,7 +1341,7 @@ impl Checker {
             let node = self.g.nodes[at.0 as usize];
             match self.field_descriptor(node) {
                 ExtraDescriptor::Field { .. } => at = self.g.lists[node.b as usize + 1],
-                _ => break node.tag() == VAR && at.0 >= first,
+                _ => break ends(at, node),
             }
         };
         let generation = if answer { yes } else { no };
@@ -1133,7 +1362,8 @@ impl Checker {
     }
 
     /// O(1) amortized: two consecutive fresh mark generations for a copy
-    /// session ([`Checker::ends_in_session`] reads them as the two latest).
+    /// session ([`Checker::row_ends`] reads them, the newer one being
+    /// `mark_generation` when this returns).
     pub(super) fn begin_cell_session(&mut self) {
         let older = self.fresh_marks();
         if self.fresh_marks() != older + 1 {
@@ -1418,7 +1648,7 @@ impl Checker {
         pairs
     }
 
-    /// `unify_row env row1 row2` (compiler/ml/ctype.ml:2541-2641), for the
+    /// `unify_row env row1 row2` (compiler/ml/ctype.ml:2537-2637), for the
     /// two variant nodes of a pair that `unify3` has opened and linked:
     /// `t1x` is a link to the right node by now, `left` and `right` are
     /// the two opened descriptors. Like [`Checker::push_children`] it
@@ -1433,23 +1663,23 @@ impl Checker {
     /// 3. [`Checker::merge_rows`].
     /// 4. `fixed1`, `fixed2` ([`Checker::row_is_fixed`]). `more` is `rm1`
     ///    when `fixed1`, else `rm2` when `fixed2`, else a new variable with
-    ///    no name at the lower of the two levels (ctype.ml:2548-2552).
+    ///    no name at the lower of the two levels (ctype.ml:2544-2548).
     ///    `closed = row1.closed || row2.closed`.
-    /// 5. The empty type (ctype.ml:2564-2573): when `closed && (empty r1
+    /// 5. The empty type (ctype.ml:2560-2569): when `closed && (empty r1
     ///    || row2.closed) && (empty r2 || row1.closed)` and every pair has
     ///    an absent side, a clash whose pair is two new empty closed rows
     ///    ([`Checker::trace_row`] twice with no field). `empty` is "every
     ///    field is `Rabsent`" ([`field_repr`]).
-    /// 6. The name (ctype.ml:2574-2586): `row1`'s when it has one, `row1`
+    /// 6. The name (ctype.ml:2570-2582): `row1`'s when it has one, `row1`
     ///    is closed or `r2` is empty, and `row2` is open or (`keep` and
     ///    `r1` is empty); else `row2`'s by the mirrored test; else none.
     ///    `keep` for row 1 is "in every pair the left field is absent or
     ///    the right one is not", mirrored for row 2.
     /// 7. In `Mode::Explain` a [`FrameKind::Fields`] frame with `rm1`,
     ///    `rm2` and, in `saved`, their two descriptors (`rm1.desc <- md1;
-    ///    rm2.desc <- md2`, ctype.ml:2637-2641).
+    ///    rm2.desc <- md2`, ctype.ml:2633-2637).
     /// 8. [`Checker::set_more`] for row 2 with `r1`, then for row 1 with
-    ///    `r2` (ctype.ml:2618-2619).
+    ///    `r2` (ctype.ml:2614-2615).
     /// 9. When `closed`, a [`FrameKind::RowEnd`] frame (`left` the right
     ///    node `t2x`): `static_row row1` reads row 1 again after both
     ///    `set_more` (`row_repr`, btype.ml:162-170), and that row is closed
@@ -1510,7 +1740,7 @@ impl Checker {
         let r1 = base..base + n1 - pairs;
         let r2 = r1.end..r1.end + n2 - pairs;
         let paired = r2.end..r2.end + 2 * pairs;
-        // 4. `more`, `fixed`, `closed` (ctype.ml:2547-2553).
+        // 4. `more`, `fixed`, `closed` (ctype.ml:2543-2549).
         let fixed1 = self.row_is_fixed(row1, rm1);
         let fixed2 = self.row_is_fixed(row2, rm2);
         let more = if fixed1 {
@@ -1524,7 +1754,7 @@ impl Checker {
         let closed = row1.closed || row2.closed;
         let explain = self.g.mode == Mode::Explain;
         let (frames, saved) = (self.frames.len(), self.saved.len());
-        // 5. The empty type (ctype.ml:2564-2573).
+        // 5. The empty type (ctype.ml:2560-2569).
         let empty1 = self.all_absent(r1.clone());
         let empty2 = self.all_absent(r2.clone());
         let a_side_absent = (0..pairs).all(|k| {
@@ -1539,7 +1769,7 @@ impl Checker {
             }
             Err(Clash)
         } else {
-            // 6. The name (ctype.ml:2574-2586); `keep` for row 1, then for
+            // 6. The name (ctype.ml:2570-2582); `keep` for row 1, then for
             //    row 2.
             let keep = |c: &Checker, first: usize| {
                 (0..pairs).all(|k| {
@@ -1577,9 +1807,9 @@ impl Checker {
                 self.frames.push(Frame { left: rm1, right: rm2, kind: FrameKind::Fields, extra });
             }
             // 8. `set_more row2 r1; set_more row1 r2`.
-            self.set_more(row2, rm2, fixed2, r1, more, closed, name, false)
+            self.set_more(row2, right, rm2, fixed2, r1, more, closed, name, false)
                 .and_then(|pair2| {
-                    let pair1 = self.set_more(row1, rm1, fixed1, r2, more, closed, name, true)?;
+                    let pair1 = self.set_more(row1, left, rm1, fixed1, r2, more, closed, name, true)?;
                     Ok(pair2.or(pair1))
                 })
         };
@@ -1587,7 +1817,7 @@ impl Checker {
             Ok(pair) => pair,
             Err(clash) => {
                 if explain && self.frames.len() > frames {
-                    // `rm1.desc <- md1; rm2.desc <- md2` (ctype.ml:2637-2641):
+                    // `rm1.desc <- md1; rm2.desc <- md2` (ctype.ml:2633-2637):
                     // the descriptor, at the level the rest has now.
                     for (rest, slot) in [(rm1, saved), (rm2, saved + 1)] {
                         let level = self.g.nodes[rest.0 as usize].level;
@@ -1601,7 +1831,7 @@ impl Checker {
             }
         };
         // A row that is not fixed has a variant node as its `more` now
-        // (`link_type rm ty`, ctype.ml:2619), so its name's arguments are
+        // (`link_type rm ty`, ctype.ml:2615), so its name's arguments are
         // children no longer (`iter_row`, btype.ml:229-241).
         // The home of row 1 is the left node itself when `last1` is none.
         // In expression mode `unify3` has linked that node away and it
@@ -1666,7 +1896,7 @@ impl Checker {
     /// [`FrameKind::Fields`] frame puts the node's descriptor back when
     /// the unification fails, as it puts back the two rests, whose links
     /// are what made the name stale (`rm1.desc <- md1`, ctype.ml:
-    /// 2637-2641). Called by [`Checker::unify_row`] for a row that has a
+    /// 2633-2637). Called by [`Checker::unify_row`] for a row that has a
     /// name with arguments and is not fixed: O(slots of the node), one
     /// list of that length; a row without a name with arguments costs the
     /// two compares of the caller. (CHECKER_REWRITE 8.6, decision 60)
@@ -1726,7 +1956,7 @@ impl Checker {
         self.field_now_at(at).kind == RowFieldKind::Absent
     }
 
-    /// `empty fields` (compiler/ml/ctype.ml:2563) of a range of the
+    /// `empty fields` (compiler/ml/ctype.ml:2559) of a range of the
     /// scratch. O(fields + chains), no write.
     fn all_absent(&self, fields: std::ops::Range<usize>) -> bool {
         fields.into_iter().all(|at| self.absent_now(at))
@@ -1911,9 +2141,11 @@ impl Checker {
                 && matches!(self.extras.descriptors[node.a as usize], ExtraDescriptor::Univar(_)))
     }
 
-    /// `set_more row rest` (compiler/ml/ctype.ml:2597-2619). `rest` is
+    /// `set_more row rest` (compiler/ml/ctype.ml:2593-2615). `rest` is
     /// `extras.row_scratch[rest]`, the fields the other row has and `row`
-    /// lacks; `row` is the `VariantRow` of the row that gains them, `rm`
+    /// lacks; `row` is the `VariantRow` of the row that gains them, `top`
+    /// the descriptor of its outermost node (for the lowering under
+    /// tracing between steps 2 and 3, `Checker::lower_traced_row`), `rm`
     /// its `more`, `fixed` its [`Checker::row_is_fixed`]; `more`, `closed`
     /// and `name` (a `VariantRow` whose `name` and `name_arguments` are
     /// the chosen row's, with `home` the list index those arguments are
@@ -1950,17 +2182,19 @@ impl Checker {
     ///    reference slot** (the two homes then hold one chain, as two rows
     ///    hold one `row_field` in OCaml). Read through the chain it is
     ///    what the source reads now, and it follows a later restore of the
-    ///    chain as the source does (`e1 := None`, ctype.ml:2716).
+    ///    chain as the source does (`e1 := None`, ctype.ml:2712).
     ///
     /// Allocates, for a row that is not fixed: one node, one descriptor
     /// row (12 bytes), one `VariantRow` (28), one `RowFieldRow` (20) per
     /// field left, and one slot per present type, per `Either` field, for
     /// `more` and per argument of the name. Nothing for a fixed row. One
-    /// step a field of `rest`. (R3f)
+    /// step a field of `rest`. One load of `Checker::gadt` a call; under
+    /// tracing one more node and the lowering (decision 131). (R3f)
     #[allow(clippy::too_many_arguments)]
     pub fn set_more(
         &mut self,
         row: VariantRow,
+        top: Node,
         rm: Ty,
         fixed: bool,
         rest: std::ops::Range<usize>,
@@ -1992,7 +2226,7 @@ impl Checker {
             }
         }
         let rest = kept..rest.end;
-        // 2. A row that may not gain a tag (ctype.ml:2600-2604).
+        // 2. A row that may not gain a tag (ctype.ml:2596-2600).
         if (!rest.is_empty() && (row.closed || fixed)) || (closed && fixed && !row.closed) {
             if self.g.mode == Mode::Explain {
                 let t1 = self.trace_row(rest.start..rest.start, true);
@@ -2001,7 +2235,13 @@ impl Checker {
             }
             return Err(Clash);
         }
-        // 3. A fixed row (ctype.ml:2609-2612).
+        // `if !(trace_gadt_instances ()) then update_level !env rm.level
+        // (newgenty (Tvariant row))` (ctype.ml:2606-2607): one load of
+        // `gadt` a call. (CHECKER_REWRITE 8.6, decision 131)
+        if self.gadt & super::unify::GADT_TRACING != 0 {
+            self.lower_traced_row(top, rm)?;
+        }
+        // 3. A fixed row (ctype.ml:2608-2611).
         if fixed {
             if more == rm {
                 return Ok(None);
@@ -2021,6 +2261,31 @@ impl Checker {
         }
         self.g.link(rm, ty);
         Ok(None)
+    }
+
+    /// `if !(trace_gadt_instances ()) then update_level !env rm.level
+    /// (newgenty (Tvariant row))` (compiler/ml/ctype.ml:2606-2607): the
+    /// whole row a `set_more` is about to extend is lowered to the level
+    /// of its own row variable `rm`, through a NEW node at the generic
+    /// level, so the row's own node keeps its level and its name
+    /// (`update_level` writes the node it is given: `set_level`, and
+    /// `ty.desc <- Tvariant {row with row_name = None}`, ctype.ml:
+    /// 615-623). The new node is `top`, the descriptor of the row's
+    /// outermost node, at the generic level: it shares the descriptor
+    /// row and the slots, so its children are the row's (the types of
+    /// its tags as their references read now, the arguments of its name,
+    /// `rm`), and nothing holds it afterwards. A clash is
+    /// [`Checker::lower`]'s. Reached only under tracing. One node of 16
+    /// bytes plus the walk. Cold. (CHECKER_REWRITE 8.6, decision 131)
+    #[cold]
+    #[inline(never)]
+    fn lower_traced_row(&mut self, top: Node, rm: Ty) -> Result<(), Clash> {
+        let level = self.g.nodes[rm.0 as usize].level;
+        if level == GENERIC {
+            return Ok(());
+        }
+        let ty = self.g.push(Node { level: GENERIC, ..top });
+        self.lower(ty, level)
     }
 
     /// `set_row_field e v` (compiler/ml/btype.ml:742-744) for a `v` that is
@@ -2079,7 +2344,7 @@ impl Checker {
     }
 
     /// `set_row_field e (Reither (c, tl, m, e'))` (compiler/ml/ctype.ml:
-    /// 2659-2660, 2707-2708): `Graph::write` of the unresolved reference
+    /// 2655-2656, 2703-2704): `Graph::write` of the unresolved reference
     /// `e` with a [`RES_EITHER`] node at `e`'s level whose flags are
     /// `flags` ([`RES_CONSTANT`], [`RES_MATCHED`]), whose slots are a new
     /// list of `extras.row_scratch[types]` (the `ty` of each) and then
@@ -2119,7 +2384,7 @@ impl Checker {
     }
 
     /// The pop of a [`FrameKind::RowField`] frame: `unify_row_field env
-    /// fixed1 fixed2 more l f1 f2` (compiler/ml/ctype.ml:2643-2730) for the
+    /// fixed1 fixed2 more l f1 f2` (compiler/ml/ctype.ml:2639-2726) for the
     /// pair the frame's record describes. `Err([NONE, NONE])` is a clash
     /// with no pair of its own (`raise (Unify [])`); a clash of a lowering
     /// is `Err([NONE, NONE])` too, with the pair the lowering pushed.
@@ -2127,7 +2392,7 @@ impl Checker {
     /// First a [`FrameKind::RowFieldEnd`] frame with the same `left`,
     /// `right` and `extra`: it stays below whatever this pushes, puts the
     /// pair of the two fields into the trace when a frame above it fails
-    /// (ctype.ml:2622-2628), and is where the record leaves `saved`. Then
+    /// (ctype.ml:2618-2624), and is where the record leaves `saved`. Then
     /// `f1`, `f2` are the two fields read now ([`field_repr`]; the homes
     /// are opened, so the arity passed is `u32::MAX`), and by the pair of
     /// kinds, in OCaml's order of arms:
@@ -2138,12 +2403,12 @@ impl Checker {
     ///   nothing.
     /// - `Reither (c1, tl1, m1, e1), Reither (c2, tl2, m2, e2)`, a row
     ///   fixed, neither constant, `tl1` and `tl2` of one length (PR#7496,
-    ///   ctype.ml:2652-2661): a new unresolved reference `e` at the level
+    ///   ctype.ml:2648-2657): a new unresolved reference `e` at the level
     ///   of `more`'s representative; [`Checker::resolve_either`] of `e1`
     ///   and of `e2` with `c1 || c2`, `m1 || m2`, no type and `e`; then
     ///   the pairs of `tl1` and `tl2` position by position, the first
     ///   popped first.
-    /// - Any other two `Reither` (ctype.ml:2662-2708). When the row is not
+    /// - Any other two `Reither` (ctype.ml:2658-2704). When the row is not
     ///   passive and (`m1 || m2 || fixed1 || fixed2`, or rigid and one
     ///   list has one type) and `tl1 @ tl2` is not empty: a clash when `c1
     ///   || c2`; otherwise [`ROW_AGAIN`] is set in the record, the two
@@ -2156,7 +2421,7 @@ impl Checker {
     ///   [`Checker::settle`]; the mirrored arm for `e2`.
     /// - `Rabsent, Rabsent`: nothing.
     /// - `Reither (false, tl, _, e1), Rpresent (Some t2)` when row 1 is not
-    ///   fixed (ctype.ml:2711-2717): [`Checker::resolve`] of `e1` to
+    ///   fixed (ctype.ml:2707-2713): [`Checker::resolve`] of `e1` to
     ///   [`RES_PRESENT`] with `t2`; [`Checker::lower`] of `t2` to the
     ///   level of `more`'s representative; [`ROW_SETTLE`] is set in the
     ///   record, with the holder list in `a` of a `saved` entry right
@@ -2176,7 +2441,7 @@ impl Checker {
     /// current length ([`field_types`], the `ty` of a [`FieldRef`]) and
     /// taken off before the function returns. O(types of the two fields)
     /// plus the callees. PR#6744's split of the types that hold a
-    /// universal variable (ctype.ml:2685-2699) is
+    /// universal variable (ctype.ml:2681-2695) is
     /// [`Checker::split_univars`], called by [`Checker::join_either`].
     /// (R3f)
     #[inline(never)]
@@ -2211,7 +2476,7 @@ impl Checker {
                 if f1.end == f2.end {
                     Ok(())
                 } else if (fixed1 || fixed2) && !(c1 || c2) && f1.types == f2.types {
-                    // PR#7496 (ctype.ml:2652-2661): one `Reither (c, [], m,
+                    // PR#7496 (ctype.ml:2648-2657): one `Reither (c, [], m,
                     // ref None)` for both, then the types pairwise.
                     let level = self.more_level(record);
                     let e = self.g.push(ref_node(level, NONE));
@@ -2231,7 +2496,7 @@ impl Checker {
                         || (self.extras.rigid_variants && (f1.types == 1 || f2.types == 1)))
                     && f1.types + f2.types != 0
                 {
-                    // `redo` (ctype.ml:2663-2675): the first type of `tl1 @
+                    // `redo` (ctype.ml:2659-2671): the first type of `tl1 @
                     // tl2` with each of the others; `row_field_end` reads
                     // the references afterwards.
                     if c1 || c2 {
@@ -2294,7 +2559,7 @@ impl Checker {
     }
 
     /// `Reither (false, tl, _, e), Rpresent (Some t)` and its mirror
-    /// (compiler/ml/ctype.ml:2711-2724): `e` resolved to present with `t`,
+    /// (compiler/ml/ctype.ml:2707-2720): `e` resolved to present with `t`,
     /// `t` lowered to the level of `more`'s representative, the holders
     /// kept for [`Checker::row_field_end`] in a `saved` entry after the
     /// record, in `Mode::Explain` a `Fields` frame that puts `e` back
@@ -2364,7 +2629,7 @@ impl Checker {
     }
 
     /// The end of two `Reither` fields that stay `Reither`
-    /// (compiler/ml/ctype.ml:2676-2708), for the record at `saved[record]`
+    /// (compiler/ml/ctype.ml:2672-2704), for the record at `saved[record]`
     /// and its two fields read again: `tl1'` is each type of `tl2` whose
     /// representative is not the representative of a type of `tl1`
     /// (`remq tl1 tl2`), `tl2'` the mirror; [`Checker::lower`] of each of
@@ -2411,7 +2676,7 @@ impl Checker {
         // The second run, after the types that hold a universal variable
         // were unified: `tl1'` and `tl2'` are the lists the first run kept
         // (`let tl1', tlu1 = split_univars tl1'`, computed BEFORE `List.iter
-        // (unify env tu1) (tlu1 @ tlu2)`, ctype.ml:2685-2697), read back
+        // (unify env tu1) (tlu1 @ tlu2)`, ctype.ml:2681-2693), read back
         // from `saved` after the record ([`Checker::split_univars`]), not
         // the two lists compared again: a type those unifications made
         // the same node as one the side already has is still gained
@@ -2435,7 +2700,7 @@ impl Checker {
             missing(self, base..middle, middle..end);
             (gained1.clone(), gained1.end..self.extras.row_scratch.len())
         };
-        // PR#6744 (ctype.ml:2685-2699), on one load when the graph has no
+        // PR#6744 (ctype.ml:2681-2695), on one load when the graph has no
         // universal variable; not on the second run.
         let (gained1, gained2) = if self.extras.univars != 0 && record.b & ROW_UNIVARS == 0 {
             match self.split_univars(frame, [gained1, gained2]) {
@@ -2478,7 +2743,7 @@ impl Checker {
     /// The pop of a [`FrameKind::RowFieldEnd`] frame: everything the pair
     /// pushed has been unified. With [`ROW_AGAIN`] in the record: when
     /// one of the two fields' references is resolved by now (`!e1 <> None
-    /// || !e2 <> None`, ctype.ml:2674: the field read again is not
+    /// || !e2 <> None`, ctype.ml:2670: the field read again is not
     /// `Either`, or ends in another reference) the pair is unified again
     /// from the start (a new [`FrameKind::RowField`] frame with the record
     /// and the bit cleared); otherwise [`Checker::join_either`]. With
@@ -2491,7 +2756,7 @@ impl Checker {
         let extra = frame.extra as usize;
         let record = self.saved[extra];
         if record.b & ROW_AGAIN != 0 {
-            // `!e1 <> None || !e2 <> None` (ctype.ml:2674): the ends the
+            // `!e1 <> None || !e2 <> None` (ctype.ml:2670): the ends the
             // arm saw, after the record.
             let ends = self.saved[extra + 1];
             let still = |c: &Checker, home: Ty, field: u32, end: u32| {
@@ -2526,7 +2791,7 @@ impl Checker {
 
     /// The pop of a [`FrameKind::RowEnd`] frame, pushed when the merged
     /// row is closed (`if static_row row1 then ... link_type rm (newty2
-    /// rm.level Tnil)`, compiler/ml/ctype.ml:2630-2636), after every
+    /// rm.level Tnil)`, compiler/ml/ctype.ml:2626-2632), after every
     /// common tag. Row 1 read again has the tags of the right node's row
     /// (its own, and through its `more` those it gained); a tag only one
     /// of the two lists is one that was absent or was made absent, so
@@ -2581,7 +2846,7 @@ impl Checker {
 
     /// The trace pair of a common tag whose fields clashed
     /// (`(mkvariant [(l, f1)] true, mkvariant [(l, f2)] true) :: trace`,
-    /// compiler/ml/ctype.ml:2624-2628), from a [`FrameKind::RowFieldEnd`]
+    /// compiler/ml/ctype.ml:2620-2624), from a [`FrameKind::RowFieldEnd`]
     /// frame: two [`Checker::trace_row`] of one field each, closed.
     /// Failure path of `Mode::Explain` only. (R3f)
     pub fn row_trace_pair(&mut self, frame: Frame) -> [Ty; 2] {
@@ -2672,8 +2937,11 @@ impl Checker {
         // row_fixed = true}` (PR#6163, ctype.ml:826-830): a row over a
         // constructor is copied as a fixed one.
         fixed |= self.g.nodes[more.0 as usize].tag() == CONSTR;
-        // `let keep = more.level <> generic_level` (ctype.ml:813).
-        let keep = more.0 < first;
+        // `let keep = more.level <> generic_level` (ctype.ml:813). A copy
+        // shares a generic row variable in `Checker::duplicate_type` alone,
+        // where it is a universal one (`copy_row .. (not dup)`,
+        // subst.ml:213).
+        let keep = more.0 < first && self.g.nodes[more.0 as usize].level != GENERIC;
         let source = self.g.work[(copy.0 - first) as usize];
         if published >= self.g.nodes[source.0 as usize].arity() {
             if keep {
@@ -3019,7 +3287,7 @@ impl Checker {
     /// allocation. (R3g)
     #[inline(never)]
     pub fn unify_univar(&mut self, t1: Ty, t2: Ty) -> Result<(), Clash> {
-        for at in (0..self.scopes.len()).rev() {
+        for at in (self.scope_floor as usize..self.scopes.len()).rev() {
             let scope = self.scopes[at];
             // `(cl1, cl2)`, then `(cl2, cl1)`: each list with the first
             // partner node of its own positions.
@@ -3095,6 +3363,14 @@ impl Checker {
     ///    (`f t1 t2`), so that the scope is left when the bodies are
     ///    unified.
     ///
+    /// "Open" is: at or above [`Checker::scope_floor`]. The scopes below
+    /// the floor are not in OCaml's `old_univars` (an entry emptied the
+    /// list inside the body that holds them), so steps 1 and 2 do not
+    /// read them. The frame of step 4 holds the floor in `left`, and
+    /// [`Checker::leave_poly`] puts it back with the length
+    /// (`univar_pairs := old_univars`, ctype.ml:1675): one load here and
+    /// one store there, and nothing at a popped pair.
+    ///
     /// Like [`Checker::push_children`], it pushes nothing when it fails.
     /// Cost: with no scope open, `left_len + right_len` nodes of 16 bytes,
     /// one 20-byte scope and two frames; with `s` scopes open that hold
@@ -3105,11 +3381,11 @@ impl Checker {
     #[inline(never)]
     pub fn enter_poly(&mut self, left: Node, right: Node) -> Result<(), Clash> {
         let (left_len, right_len) = (left.arity() - 1, right.arity() - 1);
-        let base = self.scopes.len();
-        if base != 0 {
+        let (base, floor) = (self.scopes.len(), self.scope_floor as usize);
+        if base != floor {
             // `known_univars` (ctype.ml:1658-1662).
             let known = self.fresh_marks();
-            for at in 0..base {
+            for at in floor..base {
                 let scope = self.scopes[at];
                 self.mark_slots(scope.left, scope.left_len, known);
                 self.mark_slots(scope.right, scope.right_len, known);
@@ -3137,10 +3413,48 @@ impl Checker {
         });
         // `f t1 t2`, then `univar_pairs := old_univars` (ctype.ml:
         // 1673-1676).
-        self.frames.push(Frame { left: Ty(NONE), right: Ty(NONE), kind: FrameKind::LeavePoly, extra: base as u32 });
+        self.frames.push(Frame {
+            left: Ty(floor as u32),
+            right: Ty(NONE),
+            kind: FrameKind::LeavePoly,
+            extra: base as u32,
+        });
         let (body1, body2) = (self.g.lists[left.b as usize], self.g.lists[right.b as usize]);
         self.push_row_pair(body1, body2);
         Ok(())
+    }
+
+    /// `current_univar_pairs () := []` where an entry of OCaml starts
+    /// with it INSIDE a walk or may be reached inside one: the outer
+    /// `moregen` (compiler/ml/ctype.ml:3089) and `eqtype_list` (3358),
+    /// which the inclusion check of two packages reaches from
+    /// `unify_package` and from the package arm of `subtype_rec`; the
+    /// typer's `unify` (2773), which that arm calls for each completed
+    /// pair (4089-4098); `unify_gadt` (2737); `subtype` (4214). The
+    /// scopes open now stay in [`Checker::scopes`] and are no longer
+    /// read: [`Checker::scope_floor`] is the length. Whoever entered the
+    /// innermost of them puts the floor back when it leaves
+    /// ([`Checker::leave_poly`]; `univar_pairs := old_univars`, 1675,
+    /// 1678), so until then every pair of universal variables of that
+    /// body clashes in `unify_univar` (`[] -> raise (Unify [])`, 1559)
+    /// and a constraint of `subtype_rec` records no scope. OCaml puts
+    /// nothing back when the entry returns, and neither does this.
+    /// O(1): one load and one store. (CHECKER_REWRITE 8.6, decision 127)
+    #[inline]
+    pub fn empty_scopes(&mut self) {
+        self.scope_floor = self.scopes.len() as u32;
+    }
+
+    /// A popped [`FrameKind::LeavePoly`] frame of [`Checker::enter_poly`]
+    /// (`univar_pairs := old_univars`, compiler/ml/ctype.ml:1675, 1678):
+    /// [`Checker::scopes`] is cut to the frame's `extra` and
+    /// [`Checker::scope_floor`] is the frame's `left` again, the floor
+    /// the entry found. O(1): one `truncate` and one store; no step.
+    /// (CHECKER_REWRITE 8.6, decision 127)
+    #[inline]
+    pub fn leave_poly(&mut self, frame: Frame) {
+        self.scopes.truncate(frame.extra as usize);
+        self.scope_floor = frame.left.0;
     }
 
     /// O(len): mark the representative of each of the `len` slots from
@@ -3199,7 +3513,7 @@ impl Checker {
         // `get_univar_family` (ctype.ml:1612-1623).
         let family = self.fresh_marks();
         self.mark_slots(binder.b + 1, binder.arity() - 1, family);
-        for at in (0..self.scopes.len()).rev() {
+        for at in (self.scope_floor as usize..self.scopes.len()).rev() {
             let scope = self.scopes[at];
             let left = (scope.left, scope.left_len);
             let right = (scope.right, scope.right_len);
@@ -3476,7 +3790,7 @@ impl Checker {
         Err(Clash)
     }
 
-    /// PR#6744 (compiler/ml/ctype.ml:2685-2699), called by
+    /// PR#6744 (compiler/ml/ctype.ml:2681-2695), called by
     /// [`Checker::join_either`] when the graph has a universal variable:
     /// `gained[0]` and `gained[1]` are the ranges of `extras.row_scratch`
     /// that hold `tl1'` and `tl2'` (what row 1 and row 2 gain,
@@ -3503,7 +3817,7 @@ impl Checker {
     ///   entry a type). `Ok(None)`: the join is run again when the
     ///   holders are unified, and gains exactly those kept types, as
     ///   OCaml's `tl1'` and `tl2'` are computed before `unify env tu1`
-    ///   (ctype.ml:2685-2706; CHECKER_REWRITE 8.6, decision 58).
+    ///   (ctype.ml:2681-2702; CHECKER_REWRITE 8.6, decision 58).
     /// - One empty (`occur_univar !env tu`): [`Checker::occur_univar`] of
     ///   the first type of the other, which fails and pushes its pair in
     ///   `Mode::Explain`: `Err([NONE, NONE])`.
@@ -3528,7 +3842,7 @@ impl Checker {
             (false, false) => {
                 self.saved[frame.extra as usize].b |= ROW_UNIVARS;
                 // What the two fields gain is decided now, before the
-                // holders are unified (ctype.ml:2685-2706): the kept types
+                // holders are unified (ctype.ml:2681-2702): the kept types
                 // go after the record, first an entry with the two
                 // counts (`head`, `level`), then one entry a type
                 // (`head`). Only this arm writes them: O(types kept),
@@ -3575,7 +3889,7 @@ impl Checker {
     }
 
     /// `List.partition` of [`Checker::split_univars`] (compiler/ml/
-    /// ctype.ml:2685-2690) over `extras.row_scratch[range]`: the types in
+    /// ctype.ml:2681-2686) over `extras.row_scratch[range]`: the types in
     /// which [`Checker::free_univar`] finds no variable are compacted in
     /// place, in order, to the start of the range; those in which it finds
     /// one are appended, in order, at the end of the scratch. Returns the
@@ -3620,8 +3934,10 @@ impl Checker {
     /// reversed in place, so that they are popped in name order
     /// (`unify_list`, ctype.ml:2175). A clash during the merge cuts
     /// `frames` and `saved` back to where they were: nothing stays
-    /// pushed. The supplier is taken out of [`Checker::packages`] for the
-    /// calls and put back, also on a clash. Pattern mode (`List.iter
+    /// pushed. The supplier is a clone of the handle in
+    /// [`Checker::packages`] (one non-atomic increment a call), which
+    /// stays in place: a walk the supplier starts finds it (decision
+    /// 129). Pattern mode (`List.iter
     /// (reify env) (tl1 @ tl2)`) is R3h's. O(names of both), one step a
     /// name; no allocation beyond the frames. Cold and not inlined, as its
     /// `todo!` was: packages are rare, and inlined it moves the code of
@@ -3634,7 +3950,7 @@ impl Checker {
         left: Node,
         right: Node,
     ) -> Result<(), Clash> {
-        let Some(mut decls) = self.packages.take() else {
+        let Some(decls) = self.packages.clone() else {
             return Err(Clash);
         };
         let (base, saved_base) = (self.frames.len(), self.saved.len());
@@ -3645,8 +3961,7 @@ impl Checker {
             kind: FrameKind::PackageEnd,
             extra: saved_base as u32,
         });
-        let merged = self.merge_packages(&mut *decls, left, right);
-        self.packages = Some(decls);
+        let merged = self.merge_packages(&*decls, left, right);
         if merged.is_err() {
             self.frames.truncate(base);
             self.saved.truncate(saved_base);
@@ -3664,7 +3979,7 @@ impl Checker {
     /// allocation beyond the frames.
     fn merge_packages(
         &mut self,
-        decls: &mut dyn PackageDecls,
+        decls: &dyn PackageDecls,
         left: Node,
         right: Node,
     ) -> Result<(), Clash> {
@@ -3732,7 +4047,8 @@ impl Checker {
     /// Otherwise [`PackageDecls::compatible`] with the left descriptor
     /// (`saved[frame.extra]`) and the right node's; `false` is a clash
     /// with no pair of its own. `saved` is cut back to the frame's
-    /// `extra`. O(1) plus the supplier. Cold and not inlined, like
+    /// `extra`. O(1) plus the supplier, which is a clone of the handle
+    /// (decision 129). Cold and not inlined, like
     /// [`Checker::unify_package`]. (R3p)
     #[cold]
     #[inline(never)]
@@ -3743,11 +4059,10 @@ impl Checker {
         if self.package_row(left).path == self.package_row(right).path {
             return Ok(());
         }
-        let Some(mut decls) = self.packages.take() else {
+        let Some(decls) = self.packages.clone() else {
             return Err(Clash);
         };
         let compatible = decls.compatible(self, left, right);
-        self.packages = Some(decls);
         if compatible { Ok(()) } else { Err(Clash) }
     }
 
@@ -4342,11 +4657,14 @@ impl Checker {
         self.push_compatible(left, right);
         let result = self.mcomp_frames(base);
         if result.is_err() {
+            // `univar_pairs := old_univars; raise exn` (ctype.ml:
+            // 1677-1679), with the floor of the lowest scope entered.
+            self.leave_scopes(base);
             self.frames.truncate(base);
-            self.scopes.truncate(scopes);
+            debug_assert_eq!(self.scopes.len(), scopes);
         }
         if !self.compatible.keys.is_empty() {
-            self.compatible.keys.clear();
+            self.compatible.empty();
         }
         result
     }
@@ -4371,7 +4689,7 @@ impl Checker {
         while self.frames.len() > base {
             let frame = self.frames.pop().expect("a frame above the base");
             if frame.kind == FrameKind::LeavePoly {
-                self.scopes.truncate(frame.extra as usize);
+                self.leave_poly(frame);
                 continue;
             }
             debug_assert_eq!(frame.kind, FrameKind::Pair);
@@ -4729,16 +5047,37 @@ impl Checker {
         (argument, result)
     }
 
+    /// `instance_constructor cstr` without `in_pattern`
+    /// (compiler/ml/ctype.ml:951-980): the instance of a constructor's
+    /// result, returned, and those of its arguments, pushed on `copies` in
+    /// order, all made in ONE copy session, the result first (978-979).
+    /// An argument is no polymorphic type: the grammar has no binder there.
+    ///
+    /// Cost: one copy of the constructor's own types, whatever the number
+    /// of constructors of its variant. No allocation beyond the pools.
+    /// (R5a-5)
+    pub fn instance_constructor(&mut self, arguments: &[Ty], result: Ty, copies: &mut Vec<Ty>) -> Ty {
+        let first = self.g.nodes.len();
+        self.g.copy_begin();
+        let result = self.g.copy_ref(result);
+        for &argument in arguments {
+            copies.push(self.g.copy_ref(argument));
+        }
+        self.g.copy_drain();
+        self.poly_pass(first);
+        result
+    }
+
     /// Start a call: [`PolyCopy::slots`] grown to the graph (new rows
     /// have no stamp and no copy), a new [`PolyCopy::call`], the pools
-    /// and the depth emptied. When the call counter would overflow the
-    /// stamps (`2 * call + 1`), every stamp is cleared once. O(1)
+    /// emptied. When the call counter would overflow the
+    /// stamps (`4 * call + 3`), every stamp is cleared once. O(1)
     /// amortized.
-    fn poly_begin(&mut self) {
+    pub(super) fn poly_begin(&mut self) {
         let poly = &mut self.extras.poly;
         let empty = PolySlot { stamp: 0, parents: NONE, copy: Ty(NONE), depth: 0 };
         poly.slots.resize(self.g.nodes.len(), empty);
-        if poly.call >= u32::MAX / 2 - 1 {
+        if poly.call >= u32::MAX / 4 - 1 {
             for slot in &mut poly.slots {
                 slot.stamp = 0;
             }
@@ -4747,8 +5086,9 @@ impl Checker {
         poly.call += 1;
         poly.edges.clear();
         poly.binders.clear();
+        poly.univars.clear();
         debug_assert!(poly.delayed.is_empty() && poly.fields.is_empty());
-        poly.depth = 0;
+        debug_assert!(poly.entered.is_empty() && poly.free_trail.is_empty());
     }
 
     /// Parts 1 and 2 of [`Checker::instance_poly`] for the `Poly` node
@@ -4758,7 +5098,7 @@ impl Checker {
         let node = self.g.nodes[poly.0 as usize];
         debug_assert_eq!(self.extras.descriptors[node.a as usize], ExtraDescriptor::Poly);
         let body = self.g.lists[node.b as usize];
-        self.mark_holders(node, body);
+        self.mark_holders(body);
         for index in 1..node.arity() {
             let univar = self.g.repr(self.g.lists[(node.b + index) as usize]);
             let ExtraDescriptor::Univar(name) = self.extras.descriptors[self.g.nodes[univar.0 as usize].a as usize]
@@ -4779,104 +5119,189 @@ impl Checker {
         instance
     }
 
-    /// `compute_univars sch` (compiler/ml/ctype.ml:693-713), as far as
-    /// [`Checker::copy_sep`] reads it: for every node below `body`,
-    /// whether a universal variable is FREE below it (one that is not
-    /// bound by a polymorphic type on the way from the node to it:
-    /// `| Tpoly (_ty, tl) when List.memq univ (List.map repr tl) -> ()`,
-    /// 699). `poly` is the descriptor of the node whose body `body` is.
-    /// The answer is [`PolySlot::stamp`] `== 2 * call + 1`.
+    /// `compute_univars sch` (compiler/ml/ctype.ml:693-713), as far as its
+    /// two readers ask it: for every node below `root`, whether a
+    /// universal variable is FREE below it, one that no polymorphic type
+    /// on some way from the node to it binds (`| Tpoly (_ty, tl) when
+    /// List.memq univ (List.map repr tl) -> ()`, 699). The answer is
+    /// [`Checker::holds_univar`]. After [`Checker::poly_begin`].
     ///
     /// Two steps, as OCaml's:
-    /// - *the inverse graph* (`inv_type`, 680-691): a walk from `body` on
-    ///   `g.work` that meets each representative once (its stamp becomes
-    ///   `2 * call`) and pushes one [`PolyEdge`] for each child slot of
-    ///   each node (`Checker::child`: every slot of an extended node, the
-    ///   bound variables of a polymorphic type included). A polymorphic
-    ///   type with bound variables is pushed on [`PolyCopy::binders`].
-    /// - *the propagation* (`add_univar`, 696-707), one CLASS at a time:
-    ///   first the bound variables of `poly` (no binder below `body`
-    ///   stops them), then those of each binder met, in the order met.
-    ///   For one class, one new generation of `marks`: from each of its
-    ///   variables that the first step met, up the edges, never through
-    ///   the class's own binder, each node once; every node reached, the
-    ///   variable included, gets the stamp `2 * call + 1`. A node that
-    ///   another class marked is NOT a place to stop: a variable of an
-    ///   outer binder is free further up than one of an inner binder.
+    /// - *the inverse graph* (`inv_type`, 680-691): a walk from `root` on
+    ///   `g.work`, above the length it finds, that meets each
+    ///   representative once ([`MET`]) and pushes one [`PolyEdge`] for each
+    ///   child slot of each node (`Checker::child`: every slot of an
+    ///   extended node, the bound variables of a polymorphic type
+    ///   included, whose edge has [`BINDS`]). The universal variables and
+    ///   the polymorphic types with bound variables are listed.
+    /// - *the propagation* (`add_univar`, 696-707), from each universal
+    ///   variable up the edges and never into a polymorphic type that
+    ///   binds IT. Variables with the same binders make one class, whose
+    ///   nodes are visited once, with one generation of `marks` in which
+    ///   the binders are marked before the climb: the variables nothing
+    ///   below `root` binds (a binder outside, or none); per binder, those
+    ///   it alone binds; and each variable several binders bind, alone. A
+    ///   node another class marked is NOT a place to stop: a variable of
+    ///   an outer binder is free further up than one of an inner binder,
+    ///   which is why "reaches a universal variable" is not the answer.
     ///
     /// Cost: one step a node and one edge (8 bytes) a child slot for the
-    /// first step; for the second, one step a node for each class that
-    /// has a variable free below it: linear for a body without a
-    /// polymorphic type inside, at most nodes times the depth of nested
-    /// binders otherwise (OCaml keeps a set of variables a node: the same
-    /// bound with a set operation a step).
-    fn mark_holders(&mut self, poly: Node, body: Ty) {
-        let seen = 2 * self.extras.poly.call;
-        let holder = seen + 1;
-        self.g.work.clear();
-        let body = self.g.repr(body);
-        let slot = &mut self.extras.poly.slots[body.0 as usize];
-        (slot.stamp, slot.parents) = (seen, NONE);
-        self.g.work.push(body);
-        while let Some(t) = self.g.work.pop() {
+    /// first step; for the second, one step a node for each class that has
+    /// a variable free below it: linear for a type without a polymorphic
+    /// type inside and for binders inside each other whose bodies name
+    /// their own variables, at most nodes times classes otherwise (OCaml
+    /// keeps a set of variables a node: the same bound with a set operation
+    /// a step).
+    pub(super) fn mark_holders(&mut self, root: Ty) {
+        let call = 4 * self.extras.poly.call;
+        let base = self.g.work.len();
+        let root = self.g.repr(root);
+        let slot = &mut self.extras.poly.slots[root.0 as usize];
+        (slot.stamp, slot.parents) = (call + MET, NONE);
+        self.g.work.push(root);
+        while self.g.work.len() > base {
+            let t = self.g.work.pop().expect("an entry above the base");
             #[cfg(test)]
             super::steps::tick();
             let node = self.g.nodes[t.0 as usize];
-            if node.head & EXTENDED != 0
-                && node.arity() > 1
-                && self.extras.descriptors[node.a as usize] == ExtraDescriptor::Poly
-            {
-                self.extras.poly.binders.push(t);
+            let mut binds = 0;
+            if node.head & EXTENDED != 0 {
+                match self.extras.descriptors[node.a as usize] {
+                    ExtraDescriptor::Poly if node.arity() > 1 => {
+                        self.extras.poly.binders.push(t);
+                        binds = BINDS;
+                    }
+                    ExtraDescriptor::Univar(_) => self.extras.poly.univars.push(t),
+                    _ => {}
+                }
             }
             let mut index = 0;
             while let Some(child) = self.child(node, index) {
-                index += 1;
                 let child = self.g.repr(child);
                 let poly = &mut self.extras.poly;
                 let slot = &mut poly.slots[child.0 as usize];
-                if slot.stamp != seen {
-                    (slot.stamp, slot.parents) = (seen, NONE);
+                if slot.stamp != call + MET {
+                    (slot.stamp, slot.parents) = (call + MET, NONE);
                     self.g.work.push(child);
                 }
-                poly.edges.push(PolyEdge { parent: t, next: slot.parents });
+                // Slot 0 of a polymorphic type is its body.
+                let parent = Ty(t.0 | if index == 0 { 0 } else { binds });
+                poly.edges.push(PolyEdge { parent, next: slot.parents });
                 slot.parents = poly.edges.len() as u32 - 1;
+                index += 1;
             }
         }
-        for class in 0..=self.extras.poly.binders.len() {
-            let (binder, vars) = match class {
-                0 => (Ty(NONE), poly),
-                _ => {
-                    let binder = self.extras.poly.binders[class - 1];
-                    (binder, self.g.nodes[binder.0 as usize])
-                }
-            };
-            let generation = self.fresh_marks();
-            for index in 1..vars.arity() {
-                let univar = self.g.repr(self.g.lists[(vars.b + index) as usize]);
-                let slot = &mut self.extras.poly.slots[univar.0 as usize];
-                if slot.stamp & !1 != seen || self.marks[univar.0 as usize] == generation {
-                    continue;
-                }
-                self.marks[univar.0 as usize] = generation;
-                slot.stamp = holder;
+        for at in 0..self.extras.poly.binders.len() {
+            let binder = self.g.nodes[self.extras.poly.binders[at].0 as usize];
+            for index in 1..binder.arity() {
+                let univar = self.g.repr(self.g.lists[(binder.b + index) as usize]);
+                let stamp = &mut self.extras.poly.slots[univar.0 as usize].stamp;
+                *stamp = call + if *stamp == call + MET { BOUND } else { SHARED };
+            }
+        }
+        // The variables nothing below the root binds.
+        for at in 0..self.extras.poly.univars.len() {
+            let univar = self.extras.poly.univars[at];
+            let stamp = &mut self.extras.poly.slots[univar.0 as usize].stamp;
+            if *stamp == call + MET {
+                *stamp = call + HOLDER;
                 self.g.work.push(univar);
             }
-            while let Some(t) = self.g.work.pop() {
-                #[cfg(test)]
-                super::steps::tick();
-                let mut edge = self.extras.poly.slots[t.0 as usize].parents;
-                while edge != NONE {
-                    let PolyEdge { parent, next } = self.extras.poly.edges[edge as usize];
-                    edge = next;
-                    if parent == binder || self.marks[parent.0 as usize] == generation {
-                        continue;
-                    }
-                    self.marks[parent.0 as usize] = generation;
-                    self.extras.poly.slots[parent.0 as usize].stamp = holder;
-                    self.g.work.push(parent);
+        }
+        if self.g.work.len() > base {
+            let generation = self.fresh_marks();
+            self.climb::<false>(base, generation);
+        }
+        for at in 0..self.extras.poly.binders.len() {
+            let binder = self.extras.poly.binders[at];
+            let node = self.g.nodes[binder.0 as usize];
+            for index in 1..node.arity() {
+                let univar = self.g.repr(self.g.lists[(node.b + index) as usize]);
+                let slot = &mut self.extras.poly.slots[univar.0 as usize];
+                if slot.stamp == call + BOUND {
+                    slot.stamp = call + HOLDER;
+                    self.g.work.push(univar);
                 }
             }
+            if self.g.work.len() > base {
+                let generation = self.fresh_marks();
+                self.marks[binder.0 as usize] = generation;
+                self.climb::<false>(base, generation);
+            }
+            for index in 1..node.arity() {
+                let univar = self.g.repr(self.g.lists[(node.b + index) as usize]);
+                let PolySlot { stamp, parents, .. } = self.extras.poly.slots[univar.0 as usize];
+                if stamp != call + SHARED {
+                    continue;
+                }
+                let generation = self.fresh_marks();
+                self.mark_binders(parents, generation);
+                self.extras.poly.slots[univar.0 as usize].stamp = call + HOLDER;
+                self.g.work.push(univar);
+                self.climb::<false>(base, generation);
+            }
         }
+    }
+
+    /// Mark the polymorphic types that bind the universal variable whose
+    /// edges start at `edge`, the places a climb from it stops (compiler/ml/
+    /// ctype.ml:699), and count them. One step an edge.
+    fn mark_binders(&mut self, mut edge: u32, generation: u32) -> u32 {
+        let mut count = 0;
+        while edge != NONE {
+            #[cfg(test)]
+            super::steps::tick();
+            let PolyEdge { parent, next } = self.extras.poly.edges[edge as usize];
+            if parent.0 & BINDS != 0 {
+                self.marks[(parent.0 & !BINDS) as usize] = generation;
+                count += 1;
+            }
+            edge = next;
+        }
+        count
+    }
+
+    /// `add_univar` (compiler/ml/ctype.ml:696-707) for the variables on
+    /// `g.work` above `base`: every node up the edges of
+    /// [`Checker::mark_holders`] that `generation` has not marked becomes a
+    /// [`HOLDER`]. With `FREE` they are holders already, and
+    /// [`PolyCopy::free_at`] is told of the binder at place
+    /// [`PolyCopy::asked`]. One step a node, one load an edge.
+    fn climb<const FREE: bool>(&mut self, base: usize, generation: u32) {
+        let holder = 4 * self.extras.poly.call + HOLDER;
+        while self.g.work.len() > base {
+            let t = self.g.work.pop().expect("an entry above the base");
+            #[cfg(test)]
+            super::steps::tick();
+            let mut edge = self.extras.poly.slots[t.0 as usize].parents;
+            while edge != NONE {
+                let PolyEdge { parent, next } = self.extras.poly.edges[edge as usize];
+                edge = next;
+                let parent = Ty(parent.0 & !BINDS);
+                if self.marks[parent.0 as usize] == generation {
+                    continue;
+                }
+                self.marks[parent.0 as usize] = generation;
+                let poly = &mut self.extras.poly;
+                if FREE {
+                    let place = &mut poly.free_at[parent.0 as usize];
+                    if *place != poly.asked {
+                        poly.free_trail.push([parent.0, *place]);
+                        *place = poly.asked;
+                    }
+                } else {
+                    poly.slots[parent.0 as usize].stamp = holder;
+                }
+                self.g.work.push(parent);
+            }
+        }
+    }
+
+    /// O(1): whether a universal variable is free below `ty`, a
+    /// representative [`Checker::mark_holders`] of this call met.
+    #[inline]
+    pub(super) fn holds_univar(&self, ty: Ty) -> bool {
+        self.extras.poly.slots[ty.0 as usize].stamp == 4 * self.extras.poly.call + HOLDER
     }
 
     /// `copy_sep fixed free bound visited ty` (compiler/ml/ctype.ml:
@@ -4910,7 +5335,7 @@ impl Checker {
                     let slot = &mut self.extras.poly.slots[frame.left.0 as usize];
                     (slot.copy, slot.depth) = (frame.right, frame.extra);
                 }
-                FrameKind::LeavePoly => self.extras.poly.depth = frame.extra,
+                FrameKind::LeavePoly => self.extras.poly.leave_binder(),
                 _ => self.sep_fill(fixed, frame.left, frame.right),
             }
         }
@@ -4920,15 +5345,15 @@ impl Checker {
     /// The first lines of `copy_sep` for one child (compiler/ml/ctype.ml:
     /// 1034-1049): what stands for `child` in the copy. Per
     /// representative `c`:
-    /// - no universal variable is free below it (its stamp is not `2 *
-    ///   call + 1`): `c` itself when it is not generic (1037); otherwise
+    /// - no universal variable is free below it (its stamp is not `4 *
+    ///   call + HOLDER`): `c` itself when it is not generic (1037); otherwise
     ///   a new variable at the current level, pushed with `c` on
     ///   [`PolyCopy::delayed`] (`delayed_copy`, 1039-1041:
     ///   [`Checker::poly_session`] makes it a link to the copy);
     /// - it has a [`PolySlot::copy`] (it is on the way, or it is a bound
     ///   variable): that copy (`List.assq ty visited`, 1044), unless a
     ///   binder was entered since ([`PolySlot::depth`] is below
-    ///   [`PolyCopy::depth`]), `c` is not a universal variable (`if
+    ///   [`PolyCopy::entered`]), `c` is not a universal variable (`if
     ///   is_Tunivar ty then []`, 1045) and [`Checker::sep_conflicts`]
     ///   holds (1046): then it is copied again;
     /// - otherwise a new variable at the current level, the stub (`let t
@@ -4940,7 +5365,7 @@ impl Checker {
     fn sep_child(&mut self, child: Ty) -> Ty {
         let c = self.g.repr(child);
         let slot = self.extras.poly.slots[c.0 as usize];
-        if slot.stamp != 2 * self.extras.poly.call + 1 {
+        if slot.stamp != 4 * self.extras.poly.call + HOLDER {
             if self.g.nodes[c.0 as usize].level != GENERIC {
                 return c;
             }
@@ -4948,7 +5373,7 @@ impl Checker {
             self.extras.poly.delayed.push([stub, c]);
             return stub;
         }
-        if slot.copy.0 != NONE && (slot.depth == self.extras.poly.depth || self.is_univar(c) || !self.sep_conflicts(c))
+        if slot.copy.0 != NONE && (slot.depth == self.extras.poly.depth() || self.is_univar(c) || !self.sep_conflicts(c, slot.depth))
         {
             return slot.copy;
         }
@@ -4958,62 +5383,50 @@ impl Checker {
     }
 
     /// `conflicts univars dl` (compiler/ml/ctype.ml:1046, 1023-1025) for
-    /// `c`, a node on the way that is met again after a binder was
-    /// entered: whether a variable bound SINCE `c` was entered is free in
-    /// `c`. The binders entered since are the [`FrameKind::LeavePoly`]
-    /// frames above the topmost [`FrameKind::Linked`] frame of `c`
-    /// (`left` of a `LeavePoly` frame is the polymorphic type). For each,
-    /// one new generation of `marks` and a walk on `g.work` above the
-    /// length it finds: from its bound variables up the edges of
-    /// [`Checker::mark_holders`], never through the binder; `c` reached
-    /// is "free". When it holds OCaml copies the node again, with the
-    /// new binding; when a node is its own way back to the binder with
-    /// nothing between, OCaml does not end, and neither does this.
+    /// `c`, a node on the way that is met again: whether a variable bound
+    /// since `c` was entered, `depth` binders deep, is free in `c`. When it
+    /// holds OCaml copies the node again, with the new binding; when a node
+    /// is its own way back to the binder with nothing between, OCaml does
+    /// not end, and neither does this.
     ///
-    /// Cost: one step a frame scanned and a node walked: for each binder
-    /// entered since, the nodes its variables are free in. Reached only
-    /// by a type that reaches itself through a polymorphic type.
-    fn sep_conflicts(&mut self, c: Ty) -> bool {
-        let mut at = self.frames.len();
-        loop {
-            at -= 1;
-            let frame = self.frames[at];
-            #[cfg(test)]
-            super::steps::tick();
-            if frame.kind == FrameKind::Linked && frame.left == c {
-                return false;
-            }
-            if frame.kind != FrameKind::LeavePoly {
-                continue;
-            }
-            let binder = frame.left;
+    /// Which nodes a variable is free in does not change during the call, so
+    /// the innermost entered binder with one free in a node is kept a node
+    /// ([`PolyCopy::free_at`]) and the answer is one load. A binder entered
+    /// since the last question is looked at first: from its variables up
+    /// the edges of [`Checker::mark_holders`], as that climbs: together for
+    /// those nothing else binds, one by one for the others.
+    ///
+    /// Cost: O(1), and once for each time a binder is entered below which a
+    /// question is asked: one step a node its variables are free in, and one
+    /// more when it is left. OCaml builds a set of variables a node before
+    /// the copy and asks each variable of it a question. Reached only by a
+    /// type that reaches itself through a polymorphic type.
+    #[cold]
+    #[inline(never)]
+    fn sep_conflicts(&mut self, c: Ty, depth: u32) -> bool {
+        while self.extras.poly.asked < self.extras.poly.depth() {
+            let poly = &mut self.extras.poly;
+            poly.free_at.resize(poly.slots.len(), 0);
+            let entered = &mut poly.entered[poly.asked as usize];
+            entered.trail = poly.free_trail.len() as u32;
+            let binder = entered.binder;
+            poly.asked += 1;
             let node = self.g.nodes[binder.0 as usize];
-            let generation = self.fresh_marks();
-            let start = self.g.work.len();
+            let base = self.g.work.len();
             for index in 1..node.arity() {
                 let univar = self.g.repr(self.g.lists[(node.b + index) as usize]);
-                self.marks[univar.0 as usize] = generation;
+                let parents = self.extras.poly.slots[univar.0 as usize].parents;
+                let generation = self.fresh_marks();
                 self.g.work.push(univar);
-            }
-            while self.g.work.len() > start {
-                let t = self.g.work.pop().expect("an entry above the start");
-                #[cfg(test)]
-                super::steps::tick();
-                if t == c {
-                    self.g.work.truncate(start);
-                    return true;
-                }
-                let mut edge = self.extras.poly.slots[t.0 as usize].parents;
-                while edge != NONE {
-                    let PolyEdge { parent, next } = self.extras.poly.edges[edge as usize];
-                    edge = next;
-                    if parent != binder && self.marks[parent.0 as usize] != generation {
-                        self.marks[parent.0 as usize] = generation;
-                        self.g.work.push(parent);
-                    }
+                if self.mark_binders(parents, generation) > 1 {
+                    self.climb::<true>(self.g.work.len() - 1, generation);
                 }
             }
+            let generation = self.fresh_marks();
+            self.marks[binder.0 as usize] = generation;
+            self.climb::<true>(base, generation);
         }
+        self.extras.poly.free_at[c.0 as usize] > depth
     }
 
     /// The rest of `copy_sep` for one node (compiler/ml/ctype.ml:
@@ -5025,7 +5438,7 @@ impl Checker {
     /// (and for no other node: a field, a polymorphic type and a
     /// universal variable are not in `visited`), a [`FrameKind::Linked`]
     /// frame with the [`PolySlot::copy`] and [`PolySlot::depth`] `c` had,
-    /// and then `stub` and [`PolyCopy::depth`] in their place.
+    /// and then `stub` and the binders entered in their place.
     ///
     /// Then the descriptor, each child through [`Checker::sep_child`]:
     /// - an arrow: the result, then the parameters, into new `Param`
@@ -5033,7 +5446,7 @@ impl Checker {
     /// - a tuple, a constructor (a new empty memo slot: `ref Mnil`,
     ///   btype.ml:514): a new list;
     /// - a polymorphic type (1070-1077): a [`FrameKind::LeavePoly`] frame
-    ///   (`left` the node `c`, `extra` the depth) and the depth one more;
+    ///   and an entry of [`PolyCopy::entered`];
     ///   for each bound variable a new node with the variable's
     ///   descriptor at the current level (`newty t.desc`), a `Linked`
     ///   frame with the slot the variable had, and the new node and the
@@ -5060,7 +5473,7 @@ impl Checker {
         if on_the_way {
             let slot = self.extras.poly.slots[c.0 as usize];
             self.frames.push(Frame { left: c, right: slot.copy, kind: FrameKind::Linked, extra: slot.depth });
-            let depth = self.extras.poly.depth;
+            let depth = self.extras.poly.depth();
             let slot = &mut self.extras.poly.slots[c.0 as usize];
             (slot.copy, slot.depth) = (stub, depth);
         }
@@ -5078,9 +5491,9 @@ impl Checker {
             (_, Some(ExtraDescriptor::Poly)) => {
                 let b = self.g.lists.len() as u32;
                 self.g.lists.resize((b + node.arity()) as usize, Ty(NONE));
-                let depth = self.extras.poly.depth;
-                self.frames.push(Frame { left: c, right: Ty(NONE), kind: FrameKind::LeavePoly, extra: depth });
-                self.extras.poly.depth = depth + 1;
+                let depth = self.extras.poly.depth();
+                self.frames.push(Frame { left: c, right: Ty(NONE), kind: FrameKind::LeavePoly, extra: 0 });
+                self.extras.poly.entered.push(EnteredBinder { binder: c, trail: 0 });
                 for index in 1..node.arity() {
                     let univar = self.g.repr(self.g.lists[(node.b + index) as usize]);
                     let copy = self.g.push(Node { level, ..self.g.nodes[univar.0 as usize] });
@@ -5179,36 +5592,64 @@ impl Checker {
     /// `keep`, per `Reither` field with types one node, its slots and 8
     /// bytes of holder.
     fn copy_sep_row(&mut self, fixed: bool, c: Ty, node: Node) -> Node {
-        let level = self.g.level;
-        let row_of = |c: &Checker, node: Node| {
-            let ExtraDescriptor::Variant(row) = c.extras.descriptors[node.a as usize] else {
-                unreachable!("a variant node");
-            };
-            c.extras.variants[row as usize]
-        };
-        let is_variant = |c: &Checker, node: Node| {
-            node.head & EXTENDED != 0 && matches!(c.extras.descriptors[node.a as usize], ExtraDescriptor::Variant(_))
-        };
-        // The last row of the chain and its `more`.
-        let (mut last, mut last_node) = (row_of(self, node), node);
-        let more = loop {
-            let more = self.g.repr(self.g.lists[(last_node.b + last.more) as usize]);
-            let next = self.g.nodes[more.0 as usize];
-            if !is_variant(self, next) {
-                break more;
-            }
-            (last, last_node) = (row_of(self, next), next);
-        };
+        let (last, last_node, more) = self.end_of_row(node);
         let more_node = self.g.nodes[more.0 as usize];
         let keep = more_node.tag() == VAR && more_node.level != GENERIC;
         let copied_more = self.sep_child(more);
         let fixed = fixed && self.g.nodes[copied_more.0 as usize].tag() == VAR;
+        let kept = if keep { more_node.level } else { NONE };
+        let how = FlatRow { last, last_node, more: copied_more, kept, fixed, drop_either: false };
+        self.copy_flat_row(c, node, &how, |c, ty| c.sep_child(ty))
+    }
+
+    /// The last row of the chain of variant node `node` (`row_repr`,
+    /// compiler/ml/btype.ml:126-135), the descriptor of the node that has
+    /// it, and the representative of its `more`. One step a variant node
+    /// but the first.
+    pub(super) fn end_of_row(&mut self, node: Node) -> (VariantRow, Node, Ty) {
+        let mut node = node;
+        loop {
+            let ExtraDescriptor::Variant(row) = self.extras.descriptors[node.a as usize] else {
+                unreachable!("a variant node");
+            };
+            let row = self.extras.variants[row as usize];
+            let more = self.g.repr(self.g.lists[(node.b + row.more) as usize]);
+            let next = self.g.nodes[more.0 as usize];
+            if !self.is_variant(next) {
+                return (row, node, more);
+            }
+            #[cfg(test)]
+            super::steps::tick();
+            node = next;
+        }
+    }
+
+    /// `copy_row f fixed row keep more` (compiler/ml/btype.ml:366-392) for
+    /// variant node `c` with descriptor `node`, as [`FlatRow`] says: the
+    /// descriptor of a new variant node at the current level with ONE row
+    /// of every field of the chain, its `more` in slot 0, each type through
+    /// `child`, which may make nodes and no list slot. With
+    /// `drop_either` the fields that read `Reither` are left out
+    /// (`Ext_list.filter row.row_fields not_reither`,
+    /// compiler/ml/ctype.ml:856). The bullets of
+    /// [`Checker::copy_sep_row`] on slots, fields and references describe
+    /// it, and its cost is stated there. The two copies that build a row
+    /// flat share it: that one and `Checker::instance_partial`.
+    pub(super) fn copy_flat_row(
+        &mut self,
+        c: Ty,
+        node: Node,
+        how: &FlatRow,
+        mut child: impl FnMut(&mut Checker, Ty) -> Ty,
+    ) -> Node {
+        let FlatRow { last, last_node, fixed, .. } = *how;
+        let level = self.g.level;
         let b = self.g.lists.len() as u32;
-        self.g.lists.push(copied_more);
+        self.g.lists.push(how.more);
         let arguments = if last.name == NONE { Range::default() } else { last.name_arguments };
         for index in 0..arguments.len {
             let argument = self.g.lists[(last_node.b + arguments.start + index) as usize];
-            let argument = self.sep_child(argument);
+            let argument = child(self, argument);
             self.g.lists.push(argument);
         }
         // The fields, home by home.
@@ -5217,7 +5658,10 @@ impl Checker {
         let scratch = self.extras.poly.types.len();
         let (mut home, mut home_node) = (c, node);
         loop {
-            let row = row_of(self, home_node);
+            let ExtraDescriptor::Variant(row) = self.extras.descriptors[home_node.a as usize] else {
+                unreachable!("a variant node");
+            };
+            let row = self.extras.variants[row as usize];
             for at in row.fields.start..row.fields.start + row.fields.len {
                 #[cfg(test)]
                 super::steps::tick();
@@ -5226,10 +5670,11 @@ impl Checker {
                 let mut copy = RowFieldRow { name: field.name, types: Range::default(), link: NONE, kind: now.kind };
                 match now.kind {
                     RowFieldKind::Present if now.types != 0 => {
-                        let ty = self.sep_child(now.first);
+                        let ty = child(self, now.first);
                         copy.types = Range { start: self.g.lists.len() as u32 - b, len: 1 };
                         self.g.lists.push(ty);
                     }
+                    RowFieldKind::Either { .. } if how.drop_either => continue,
                     RowFieldKind::Either { constant, matched } => {
                         let types = &mut self.extras.poly.types;
                         each_field_types(&self.g, home_node.b, home_node.arity(), field, |own| {
@@ -5238,13 +5683,13 @@ impl Checker {
                         copy.types =
                             Range { start: self.g.lists.len() as u32 - b, len: (types.len() - scratch) as u32 };
                         for index in scratch..self.extras.poly.types.len() {
-                            let ty = self.sep_child(self.extras.poly.types[index]);
+                            let ty = child(self, self.extras.poly.types[index]);
                             self.g.lists.push(ty);
                         }
                         self.extras.poly.types.truncate(scratch);
                         copy.kind =
                             RowFieldKind::Either { constant, matched: if last.fixed { fixed } else { matched } };
-                        if keep {
+                        if how.kept != NONE {
                             let name = self.extras.row_fields.len() as u32;
                             self.extras.row_scratch.push(FieldRef { name, at, ty: home });
                         }
@@ -5255,7 +5700,7 @@ impl Checker {
             }
             let next = self.g.repr(self.g.lists[(home_node.b + row.more) as usize]);
             let next_node = self.g.nodes[next.0 as usize];
-            if !is_variant(self, next_node) {
+            if !self.is_variant(next_node) {
                 break;
             }
             (home, home_node) = (next, next_node);
@@ -5295,7 +5740,7 @@ impl Checker {
                 let home_node = self.open_row(home);
                 let end = field_repr(&self.g, home_node.b, home_node.arity(), source).end;
                 if fresh {
-                    self.g.nodes[end.0 as usize].level = more_node.level;
+                    self.g.nodes[end.0 as usize].level = how.kept;
                 }
                 let field = self.extras.row_fields[name as usize];
                 let RowFieldKind::Either { constant, matched } = field.kind else {
@@ -5423,6 +5868,7 @@ mod tests {
         // One a node of the graph, and one a child slot of a body.
         assert_eq!(std::mem::size_of::<PolySlot>(), 16);
         assert_eq!(std::mem::size_of::<PolyEdge>(), 8);
+        assert_eq!(std::mem::size_of::<EnteredBinder>(), 8);
     }
 
     #[test]

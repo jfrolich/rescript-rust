@@ -483,8 +483,6 @@ pub(crate) fn primitive_is_delay_safe(primitive: &Primitive) -> bool {
             | FieldDbgInfo::PolyVarContent
             | FieldDbgInfo::Extension
             | FieldDbgInfo::Variant
-            // The tag of a variant block, which is immutable like its fields.
-            | FieldDbgInfo::VariantTag
             | FieldDbgInfo::Cons => true,
             FieldDbgInfo::Record { .. }
             | FieldDbgInfo::RecordInline { .. }
@@ -844,7 +842,12 @@ pub(crate) fn destruct_pattern(a: &LamArena, body: Lam, params: &[Ident], args: 
                 && let Some(arg) = find_arg(&v)
                 && let Some(c) = a.as_const(arg)
             {
-                let branch = if c.eval_as_bool() { then_ } else { else_ };
+                // An `if` that stays is as big as the body, which is too big.
+                let branch = match c.eval_as_bool() {
+                    Some(true) => then_,
+                    Some(false) => else_,
+                    None => return false,
+                };
                 return size_upto(a, SMALL_INLINE_SIZE, branch) < SMALL_INLINE_SIZE;
             }
             false

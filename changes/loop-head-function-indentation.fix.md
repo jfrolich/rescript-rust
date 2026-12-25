@@ -1,0 +1,1 @@
+- Indent a function literal with statements in the head of a `for` loop over a range one step deeper, as the OCaml compiler does.

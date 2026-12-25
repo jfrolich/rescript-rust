@@ -28,6 +28,9 @@ then the 660 snapshot files:
 ./scripts/test_js_output_parity.sh
 ```
 
+The runner reads `cases.tsv` only, and fails when an entry of `fixtures/` is
+not listed in it.
+
 Each source listed in `cases.tsv` is compiled in these fixture modes:
 
 - ES module output
@@ -50,6 +53,8 @@ Current focused coverage:
 - `runtime_primitive_alias_patterns.res`: aliases for runtime-backed
   `compare`/`min`/`max` across primitive/object types plus checked
   string/array access and update primitives.
+- `variant_tag_reads.res`: reads of a variant's tag after a record rest, as a
+  receiver, truncated, and with a label outside ASCII.
 - `ffi_patterns.res`: `@obj`, `@send`, `@get`, `@set`, index get/set,
   ignored GADT arguments, raw JavaScript, and array/string FFI calls.
 - `js_expression_patterns.res`: reserved property names, scoped/default
@@ -139,6 +144,18 @@ Current focused coverage:
 - `interface_patterns.res`: a minimized interface-backed case covering `.resi`
   CMI flow, abstract implementation types, nested module signatures, and named
   polymorphic-variant widening.
+- `required_modules/`: modules with an effect that are imported dynamically and
+  asked for statically before or after it, by the passes or by the lowering, or
+  through an inlined function, with no reference left; and the import of an
+  external module that shadows no global once nothing reads it. A module that only
+  the source names is imported, takes its name, and shadows no global either.
+  `Order*.res` have a static use and an `import` in two parts of one construct:
+  the part compiled first decides whether the import is static. In `Lower*.res` no
+  pass asks before the lowering, so that check mode sees who asks first there.
+- `reserved_names.res`: variables whose names JavaScript reserves.
+- `compile_order.res`: every construct with more than one part, each part with a
+  loop that needs a label. The numbers of the labels show the order in which the
+  parts are compiled.
 - `module_boundary_patterns/`: a multi-source fixture covering local module
   artifacts, `.resi` plus `.res` provider compilation, consumer imports, module
   aliases, abstract exported values, and cross-module optimization reads.
@@ -169,3 +186,13 @@ Current focused coverage:
   `forwardRef`, `memo`, `cloneElement`, and hook-shaped external calls.
 - `jsx_preserve_minimal.res`: JSX v4 preserve output for DOM elements, nested
   children, and spread props.
+- `called_function_literal.res`: a function literal called where it is written,
+  as the action, the guard and the condition of a match.
+- `equal_cases_with_other_names.res`: cases that differ only in the name of a
+  variable, which are one case.
+- `tagged_blocks_of_one_name.res`: cases that match on two types whose
+  constructors have the same names and other tags, which are not one case.
+- `nullable_arguments.res`: `Null.toOption` and `Nullable.toOption` in the
+  arguments of a function that is inlined.
+- `exceptions_with_other_records.res`: a match on exceptions whose inline
+  records have different numbers of labels.

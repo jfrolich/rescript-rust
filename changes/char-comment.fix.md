@@ -1,0 +1,1 @@
+- Write the comment beside a character below 256 as OCaml does: `/* '\233' */233` for `'é'`, and `'\001'` where the control character itself was written.

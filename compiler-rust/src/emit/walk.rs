@@ -1,7 +1,7 @@
 //! Shared token-shape decisions. Unsupported decisions reject the entire module.
 use super::Unsupported;
 use crate::js_ir::arena::{Expr, ExprKind, FunId, JsArena, Stmt, StmtKind, VarDecl};
-use crate::js_ir::op::{BinOp, Number, UsedStats};
+use crate::js_ir::op::{Number, UsedStats};
 use crate::js_ir::{CallArity, CallKind};
 
 pub(super) enum Declaration {
@@ -17,7 +17,7 @@ pub(super) fn prints_declaration(decl: &VarDecl) -> Declaration {
     }
 }
 
-pub(super) fn eta_target(a: &JsArena, f: FunId) -> Option<Expr> {
+fn eta_target(a: &JsArena, f: FunId) -> Option<Expr> {
     let f = a.fun(f);
     if f.is_method || f.async_ || f.directive.is_some() {
         return None;
@@ -65,46 +65,34 @@ pub(super) enum FunctionForm {
     Method,
     ArrowEmpty,
 }
-pub(super) fn function_form(a: &JsArena, f: FunId, top: bool) -> Result<FunctionForm, Unsupported> {
+pub(super) fn function_form(a: &JsArena, f: FunId, top: bool) -> FunctionForm {
     if let Some(target) = eta_target(a, f) {
-        return Ok(FunctionForm::Eta(target));
+        return FunctionForm::Eta(target);
     }
     let f = a.fun(f);
-    if f.is_method && a.ident_slice(f.params).is_empty() {
-        return Err(Unsupported("method without this parameter"));
-    }
     if top {
-        return Ok(FunctionForm::Declaration);
+        return FunctionForm::Declaration;
     }
     if f.is_method {
-        return Ok(FunctionForm::Method);
-    }
-    if f.directive.is_some() {
-        return Ok(FunctionForm::ArrowBlock);
+        return FunctionForm::Method;
     }
     if let [stmt] = a.stmts(f.body) {
         match a.sk(*stmt) {
-            StmtKind::Return(e) if undefined(a, e) => return Ok(FunctionForm::ArrowEmpty),
-            StmtKind::Return(e) | StmtKind::Exp(e) => {
-                return Ok(FunctionForm::ArrowExpression(e));
+            // Without its directive, if it has one (js_dump.ml:468).
+            StmtKind::Return(e) if undefined(a, e) => return FunctionForm::ArrowEmpty,
+            StmtKind::Return(e) | StmtKind::Exp(e) if f.directive.is_none() => {
+                return FunctionForm::ArrowExpression(e);
             }
             _ => {}
         }
     }
-    Ok(FunctionForm::ArrowBlock)
+    FunctionForm::ArrowBlock
 }
 pub(super) fn undefined(a: &JsArena, e: Expr) -> bool {
     matches!(a.ek(e), ExprKind::Undefined { .. })
 }
 pub(super) fn return_undefined(a: &JsArena, s: Stmt) -> bool {
     matches!(a.sk(s), StmtKind::Return(e) if undefined(a, e))
-}
-pub(super) fn function_body<'a>(a: &JsArena, body: &'a [Stmt]) -> &'a [Stmt] {
-    if body.len() >= 2 && return_undefined(a, body[body.len() - 1]) {
-        &body[..body.len() - 1]
-    } else {
-        body
-    }
 }
 pub(super) fn omitted_expression(a: &JsArena, e: Expr) -> bool {
     matches!(
@@ -140,99 +128,6 @@ pub(super) fn else_if(a: &JsArena, body: &[Stmt]) -> Option<Stmt> {
         _ => None,
     }
 }
-pub(super) fn arguments<'a>(a: &JsArena, args: &'a [Expr]) -> &'a [Expr] {
-    match args {
-        [e] if matches!(a.ek(*e), ExprKind::Undefined { is_unit: true }) => &[],
-        _ => args,
-    }
-}
-pub(super) fn negation_form(a: &JsArena, op: BinOp, left: Expr) -> bool {
-    op == BinOp::Minus
-        && matches!(a.ek(left), ExprKind::Number(n) if match a.number(n) {
-            Number::Int { i: 0, .. } => true,
-            Number::Float(f) => f.f == "0.",
-            _ => false,
-        })
-}
-
-/// Legacy rewrites x === null || x === undefined to x == null when the
-/// rendered targets match. For identical variables/qualified paths this can
-/// be proven without rendering or allocating; other target comparisons remain
-/// a specific fallback. Only the retained left target is met by naming.
-pub(super) fn nullish_target(
-    a: &JsArena,
-    op: BinOp,
-    l: Expr,
-    r: Expr,
-) -> Result<Option<Expr>, Unsupported> {
-    if op != BinOp::Or {
-        return Ok(None);
-    }
-    let (ExprKind::Bin(BinOp::EqEqEq, x, lx), ExprKind::Bin(BinOp::EqEqEq, y, ly)) =
-        (a.ek(l), a.ek(r))
-    else {
-        return Ok(None);
-    };
-    if !matches!(
-        (a.ek(lx), a.ek(ly)),
-        (ExprKind::Null, ExprKind::Undefined { .. }) | (ExprKind::Undefined { .. }, ExprKind::Null)
-    ) {
-        return Ok(None);
-    }
-    let same = x == y
-        || match (a.ek(x), a.ek(y)) {
-            (ExprKind::Var(x), ExprKind::Var(y)) => a.ident(x).same(&a.ident(y)),
-            (ExprKind::Qualified(x), ExprKind::Qualified(y)) => a.qual(x) == a.qual(y),
-            _ => false,
-        };
-    if same {
-        Ok(Some(x))
-    } else {
-        Err(Unsupported("nullish comparison target equality"))
-    }
-}
-pub(super) fn member_form(name: &str) -> (&str, bool) {
-    let name = name
-        .strip_prefix("\\\"")
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(name);
-    let mut chars = name.chars();
-    let dot = matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_' || c == '$')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
-    (name, dot)
-}
-
-/// Validate block shapes before either assigning names or building AST nodes.
-/// Keep shape-specific fallbacks here so naming cannot accept a block the
-/// builder rejects (or reject a block the builder can emit).
-pub(super) fn block_supported(
-    elements: &[Expr],
-    tag: &crate::lambda::TagInfo,
-) -> Result<(), Unsupported> {
-    use crate::lambda::TagInfo;
-    let runtime = match tag {
-        TagInfo::Constructor(c) if c.name != "::" => Some(&*c.runtime),
-        TagInfo::RecordInlined(r) if r.fields.len() == elements.len() => match &*r.runtime {
-            crate::types::VariantBlock::Tagged(t) => Some(t),
-            crate::types::VariantBlock::Untagged { .. } => None,
-        },
-        TagInfo::PolyVar(_) if elements.is_empty() => {
-            return Err(Unsupported("block literal: empty polymorphic variant"));
-        }
-        _ => None,
-    };
-    if let Some(t) = runtime
-        && let crate::types::VariantLiteralTag::Float(s) = &t.tag.literal
-    {
-        block_float_tag(s)?;
-    }
-    Ok(())
-}
-
-pub(super) fn block_float_tag(s: &str) -> Result<f64, Unsupported> {
-    s.parse::<f64>()
-        .map_err(|_| Unsupported("block literal: float tag"))
-}
 
 /// Children in legacy print order, with their original field indices.
 /// `print_caml_block` skips only literal Undefined optional fields: such a
@@ -267,16 +162,6 @@ pub(super) fn expression_comment(a: &JsArena, e: Expr) -> Result<(), Unsupported
     Ok(())
 }
 
-/// Templates print the tag first, then substitutions from left to right. Raw
-/// quasi spelling is preserved; oxc supplies backticks, `${}`, and parentheses.
-/// A malformed segment/value count cannot be represented by a template AST.
-pub(super) fn template_supported(segments: usize, values: usize) -> Result<(), Unsupported> {
-    if segments != values + 1 {
-        return Err(Unsupported("template segment count"));
-    }
-    Ok(())
-}
-
 /// The exception-creation annotation is semantic, not a numeric decoration.
 /// It prints immediately before the call; callee and arguments retain their
 /// ordinary left-to-right naming order. Codegen owns its spelling and spacing.
@@ -288,63 +173,6 @@ fn numeric_decoration(a: &JsArena, e: Expr) -> bool {
     // A minus, Infinity, NaN, or bigint suffix is not the numeric-literal
     // adjacency S0 removes. Be conservative rather than discarding a comment.
     matches!(a.ek(e), ExprKind::Number(n) if matches!(a.number(n), Number::Int { i, .. } if *i >= 0))
-}
-
-/// Raw text meets no IR identifiers. Statements keep surrounding newlines and
-/// their trailing semicolon, except comment-only snippets. Expressions use the
-/// existing classifier's grouping rule; arrow bodies and expression statements
-/// add the legacy outer parentheses. No new parser is used by the emitter.
-#[derive(Clone, Copy)]
-pub(super) enum RawContext {
-    Expression,
-    Arrow,
-    Statement,
-}
-
-pub(super) fn raw_wrapping(
-    info: &crate::js_ir::JsRawInfo,
-    context: RawContext,
-) -> Result<(&'static str, &'static str, bool), Unsupported> {
-    use crate::binary_ast::ppx::{
-        JsExpClassification, JsStmtClassification, classify_js_exp, classify_js_stmt,
-    };
-    if info.is_stmt {
-        if !matches!(context, RawContext::Statement) {
-            return Err(Unsupported("raw statement in expression position"));
-        }
-        return Ok(
-            if matches!(
-                classify_js_stmt(&info.code),
-                JsStmtClassification::JsStmtComment
-            ) {
-                ("", "", true)
-            } else {
-                ("\n", "\n", false)
-            },
-        );
-    }
-    let classification = classify_js_exp(&info.code);
-    // Legacy drops the literal and may keep only one leading comment. Keeping
-    // the entire payload would violate that rule, so retain a specific fallback.
-    if matches!(context, RawContext::Statement)
-        && matches!(classification, JsExpClassification::JsLiteral { .. })
-    {
-        return Err(Unsupported("raw literal expression statement elision"));
-    }
-    let grouped = crate::js_ir::printer::raw_js_expression_needs_paren_classified(
-        &info.code,
-        &classification,
-    );
-    Ok(
-        match (
-            grouped,
-            matches!(context, RawContext::Arrow | RawContext::Statement),
-        ) {
-            (false, false) => ("", "", false),
-            (true, true) => ("((", "))", false),
-            _ => ("(", ")", false),
-        },
-    )
 }
 
 /// `print_exp_statement_of`: only unit tails discard numbers/undefined and
@@ -362,25 +190,11 @@ pub(super) fn tail_effect(a: &JsArena, e: Expr) -> Option<Expr> {
 
 /// Range loops name their binder, then a synthetic finish binder, then visit
 /// start, finish and body. Only numbers and variable references avoid caching.
-pub(super) fn finish_binding(a: &JsArena, e: Expr) -> bool {
+fn finish_binding(a: &JsArena, e: Expr) -> bool {
     !matches!(
         a.ek(e),
         ExprKind::Number(_) | ExprKind::Var(_) | ExprKind::Qualified(_)
     )
-}
-
-/// Assignment meets the target before the value. Only identifiers and member
-/// accesses are valid targets; codegen owns precedence and the final semicolon.
-pub(super) fn assignment_target(a: &JsArena, e: Expr) -> Result<(), Unsupported> {
-    match a.ek(e) {
-        ExprKind::Var(_)
-        | ExprKind::Qualified(_)
-        | ExprKind::StaticIndex(..)
-        | ExprKind::ArrayIndex(..)
-        | ExprKind::Length(..)
-        | ExprKind::CamlBlockTag(..) => Ok(()),
-        _ => Err(Unsupported("assignment target")),
-    }
 }
 
 pub(super) enum StatementChild {
@@ -410,7 +224,6 @@ pub(super) fn statement_children(
         }
         StmtKind::ForRange(id) => {
             let f = a.for_range(id);
-            range_supported(a, f)?;
             visit(Binder(a.ident(f.ident)))?;
             if finish_binding(a, f.end) {
                 visit(Finish(s))?;
@@ -452,7 +265,6 @@ pub(super) fn statement_children(
             visit(Expression(e))?;
             let t = a.string_switch(id);
             for c in &t.clauses {
-                switch_tag_supported(&c.tag_type)?;
                 visit(Block(c.clause.body))?;
             }
             if let Some(b) = t.default {
@@ -462,33 +274,6 @@ pub(super) fn statement_children(
         StmtKind::Throw(e) => visit(Expression(e))?,
         StmtKind::Break(_) | StmtKind::Continue(_) => {}
         _ => unreachable!("ordinary statements have their own traversal"),
-    }
-    Ok(())
-}
-
-/// Decimal bigint case keys borrow their digits. Other spellings stay on the
-/// legacy path until radix normalization has reusable scratch storage.
-pub(super) fn switch_tag_supported(tag: &crate::lambda::SwitchCaseTag) -> Result<(), Unsupported> {
-    if let crate::lambda::SwitchCaseTag::BigInt(s) = tag {
-        let digits = s.trim_start_matches(['-', '+']);
-        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(Unsupported("switch bigint radix"));
-        }
-    }
-    Ok(())
-}
-
-/// The legacy uncached header prints its initializer at precedence zero. A
-/// sequence there parses as additional declarators, not a sequence initializer.
-/// Keep that exceptional shape on the legacy path rather than changing tokens.
-pub(super) fn range_supported(
-    a: &JsArena,
-    f: crate::js_ir::arena::ForRangeInfo,
-) -> Result<(), Unsupported> {
-    if !finish_binding(a, f.end) && f.init.is_some_and(|e| matches!(a.ek(e), ExprKind::Seq(..))) {
-        return Err(Unsupported(
-            "range initializer sequence without cached bound",
-        ));
     }
     Ok(())
 }
@@ -537,50 +322,17 @@ pub(super) enum JsxForm {
 }
 
 /// Legacy JSX meets tag, key, spread, props, children (never the runtime
-/// callee). Sequence containers remain unsupported: codegen drops their
-/// required parentheses, including explicit ParenthesizedExpression nodes.
-pub(super) fn jsx_form(
-    a: &JsArena,
-    id: crate::js_ir::arena::JsxId,
-    preserve: bool,
-) -> Result<(crate::js_ir::arena::JsxInfo, JsxForm), Unsupported> {
+/// callee).
+pub(super) fn jsx_form(a: &JsArena, id: crate::js_ir::arena::JsxId, preserve: bool) -> (crate::js_ir::arena::JsxInfo, JsxForm) {
     let jsx = a.jsx(id);
-    if a.props(jsx.props)
-        .iter()
-        .any(|(key, _)| !matches!(key, crate::js_ir::arena::PropName::Lit(_)))
-    {
-        return Err(Unsupported("symbol JSX key"));
-    }
-    if !crate::js_ir::printer::jsx_printable(a, &jsx, preserve) {
-        return Ok((jsx, JsxForm::Runtime));
-    }
-    let fragment = crate::js_ir::printer::is_empty_fragment(a, &jsx);
-    for value in jsx
-        .key
-        .into_iter()
-        .chain(a.props(jsx.props).iter().map(|(_, v)| *v))
-        .chain(
-            jsx.children
-                .into_iter()
-                .flat_map(|c| a.exprs(c).iter().copied()),
-        )
-    {
-        let mut value = value;
-        while let ExprKind::OptionalBlock(inner, true) = a.ek(value) {
-            value = inner;
-        }
-        if matches!(a.ek(value), ExprKind::Seq(..)) {
-            return Err(Unsupported("JSX sequence container"));
-        }
-    }
-    Ok((
-        jsx,
-        if fragment {
-            JsxForm::Fragment
-        } else {
-            JsxForm::Element
-        },
-    ))
+    let form = if !crate::js_ir::printer::jsx_printable(a, &jsx, preserve) {
+        JsxForm::Runtime
+    } else if crate::js_ir::printer::is_empty_fragment(a, &jsx) {
+        JsxForm::Fragment
+    } else {
+        JsxForm::Element
+    };
+    (jsx, form)
 }
 
 /// Destructuring declarations meet excluded-field binders before the rest
@@ -595,50 +347,3 @@ pub(super) fn rest_declaration(
     }
 }
 
-/// Canonical i64 text is a numeric index; leading zeros, +, -0 and overflow
-/// remain strings (js_ir/printer.rs::print_property_access).
-pub(super) fn numeric_member(name: &str) -> Option<i64> {
-    let digits = name.strip_prefix('-').unwrap_or(name);
-    let canonical = name == "0" || matches!(digits.as_bytes(), [b'1'..=b'9', ..]);
-    canonical.then(|| name.parse::<i64>().ok()).flatten()
-}
-
-/// A legacy call of the external `delete` parses as a unary operator, not a
-/// call. Raw support exposes this previously hidden shape; keep it on fallback
-/// until its separate AST rule is implemented rather than relaxing fixed points.
-pub(super) fn call_supported(a: &JsArena, callee: Expr) -> Result<(), Unsupported> {
-    if let ExprKind::Var(id) = a.ek(callee) {
-        let id = a.ident(id);
-        if id.name() == "delete" && (id.stamp() == 0 || id.is_js()) {
-            return Err(Unsupported("delete call syntax"));
-        }
-    }
-    Ok(())
-}
-
-/// Identity options print their payload unchanged. Legacy arrow bodies group a
-/// function under any number of these wrappers (printer::arrow_expr_needs_paren).
-pub(super) fn arrow_function_body(a: &JsArena, mut e: Expr) -> bool {
-    while let ExprKind::OptionalBlock(inner, true) = a.ek(e) {
-        e = inner;
-    }
-    matches!(a.ek(e), ExprKind::Fun(_))
-}
-
-/// Logical chains flatten only nodes the legacy printer actually prints as
-/// logical operators. A nullish rewrite is an atomic `x == null` operand.
-pub(super) fn chain_children(
-    a: &JsArena,
-    op: BinOp,
-    e: Expr,
-) -> Result<Option<(Expr, Expr)>, Unsupported> {
-    if let ExprKind::Bin(child, l, r) = a.ek(e)
-        && child == op
-    {
-        expression_comment(a, e)?;
-        if nullish_target(a, op, l, r)?.is_none() {
-            return Ok(Some((l, r)));
-        }
-    }
-    Ok(None)
-}

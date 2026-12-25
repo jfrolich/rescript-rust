@@ -24,9 +24,6 @@ impl NodeFlags {
     pub const JS_LOC_PRESENT: u8 = 64;
     /// A JNumber carries an optional character decoration in its spare word.
     pub const JS_CHAR_PRESENT: u8 = 128;
-    /// L-only: a pure Let/Seq spine ending in the unit constant.
-    /// Shares the J strict-purity bit; L and J operations are disjoint.
-    pub const TRIVIAL_UNIT: u8 = 8;
     /// J-only: strict purity.
     pub const STRICT: u8 = 8;
     /// J-only: removable by E:146 is_pure_subexpression (not general purity).
@@ -37,13 +34,6 @@ impl NodeFlags {
     /// (`Lam_exit_code.has_exit`, lam_exit_code.ml:35). Reuses the bit that
     /// only a `JNumber` reads as `JS_CHAR_PRESENT`.
     pub const HAS_EXIT: u8 = Self::JS_CHAR_PRESENT;
-    /// L-only, never on a `Var`: the subtree holds, outside a `Fun`, a
-    /// construct that is lowered to statements in every continuation (C:5139
-    /// lambda_contains_statement_value_form). Reuses the bit level J reads as
-    /// `JS_LOC_PRESENT`.
-    pub const HAS_STATEMENT: u8 = Self::JS_LOC_PRESENT;
-    /// L-only facts maintained together from immediate child flags.
-    pub(super) const CONTROL: u8 = Self::HAS_EXIT | Self::HAS_STATEMENT | Self::TRIVIAL_UNIT;
     /// Test a flag.
     pub fn contains(self, flag: u8) -> bool {
         self.0 & flag != 0
@@ -437,6 +427,10 @@ impl Node {
     }
     pub(super) fn explicit_block_list(list: ListId) -> Self {
         Self { aux: 1, ..Self::block_list(list) }
+    }
+    /// Write the operation-specific payload. O(1).
+    pub(super) fn set_aux(&mut self, aux: u16) {
+        self.aux = aux;
     }
     pub(super) fn set_flags(&mut self, flags: NodeFlags) {
         self.flags = flags;

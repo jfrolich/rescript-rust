@@ -1,0 +1,1 @@
+- Cases of a `switch` that differ only in the names of their variables share their code.

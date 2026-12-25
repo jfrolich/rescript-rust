@@ -469,7 +469,7 @@ fn binder_of(found: Option<Found>) -> Binder {
 
 /// O(the unit): a published unit of the old checker as a segment, converted
 /// as `bridge::from_old::published_segment` converts a dependency.
-fn segment_of(name: &str, unit: &Arc<PortablePersStruct>) -> Arc<Segment> {
+pub(crate) fn segment_of(name: &str, unit: &Arc<PortablePersStruct>) -> Arc<Segment> {
     let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
     let segment = unit
         .with_published_graph(&ctx, |published| {
@@ -1918,12 +1918,9 @@ fn reads_are_logged_once_in_the_order_first_read() {
         .lookup_path(Namespace::Value, &names, &mut modules, &mut source)
         .unwrap();
     assert_eq!(again.item, other.item, "the imported row is the worker's");
-    assert_eq!(
-        s.read_units,
-        [wide],
-        "read again by this unit, without asking the source"
-    );
-    assert_eq!(source.asked, 2);
+    assert_eq!(s.read_units, [wide], "read again by this unit");
+    // Every unit asks what the name means; the segment is known.
+    assert_eq!((source.asked, s.units.len()), (3, 2));
 }
 
 /// Reaches: R4a to R4g. The reads of a unit, as unit names in the order

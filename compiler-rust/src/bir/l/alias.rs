@@ -114,6 +114,14 @@ pub(crate) enum Entry {
         /// Number of elements.
         len: u32,
     },
+    /// `SparseRecord` (lam_stats.rs): the elements from `start` of the pool,
+    /// one per field of the `Pmakeblock` record `tag`, found by name.
+    Sparse {
+        /// First element.
+        start: u32,
+        /// The construction, whose tag names the fields.
+        tag: PrimId,
+    },
     /// `FunctionId` whose definition is a function.
     Function {
         /// The function node.
@@ -170,6 +178,10 @@ pub(crate) struct Table {
     /// Variables from here on were created by the round: they have the
     /// entries the round registers and no other.
     fresh_from: usize,
+    /// By variable, for a member of a `let rec` of several bindings that the
+    /// walk has not reached: the first variable of the group plus one, else 0.
+    /// Empty in a unit without such a group.
+    waiting: Vec<u32>,
 }
 
 /// `Lam_util.element_of_lambda` (lam_pass_collect.rs:19-33, lam_util.ml:188-196).
@@ -197,6 +209,11 @@ fn element(b: &Bir, n: NodeId) -> Elem {
     }
 }
 
+/// `None` of an optional field that is not written, interned. O(1).
+fn optional_none(e: &mut Engine<'_>) -> ConstId {
+    e.intern_const(Constant::Undefined(false))
+}
+
 impl Table {
     /// A table for a round over `e`'s unit, empty.
     pub(crate) fn new(e: &Engine<'_>) -> Self {
@@ -204,7 +221,38 @@ impl Table {
             entries: Vec::new(),
             elems: Vec::new(),
             fresh_from: e.bir().vars().len(),
+            waiting: Vec::new(),
         }
+    }
+
+    /// The walk enters a `let rec` that binds `count` variables from `first`:
+    /// `collect_info` records them one by one, each before its value
+    /// (compiler/core/lam_pass_collect.ml:80-93, 104-109). One step per
+    /// variable, none for a single binding.
+    pub(crate) fn enter_group(&mut self, first: VarId, count: usize) {
+        if count < 2 {
+            return;
+        }
+        let end = first.index() + count;
+        if self.waiting.len() < end {
+            self.waiting.resize(end, 0);
+        }
+        self.waiting[first.index()..end].fill(first.0 + 1);
+    }
+
+    /// The walk goes on to the value of `var`. O(1).
+    pub(crate) fn reach(&mut self, var: VarId) {
+        if let Some(group) = self.waiting.get_mut(var.index()) {
+            *group = 0;
+        }
+    }
+
+    /// Whether `target` was not recorded yet when the alias `var` of it was, so
+    /// that the alias has no entry: `target` is bound further on in the group
+    /// around it. O(1).
+    fn is_recorded_after(&self, target: VarId, var: VarId) -> bool {
+        let group = |var: VarId| self.waiting.get(var.index()).copied().unwrap_or(0);
+        group(target) != 0 && !(group(target) == group(var) && target.index() < var.index())
     }
 
     fn set(&mut self, var: VarId, entry: Entry) {
@@ -214,10 +262,14 @@ impl Table {
         self.entries[var.index()] = entry;
     }
 
-    /// `Lam_util.kind_of_lambda_block` (lam_pass_collect.rs:36-38).
-    fn block(&mut self, b: &Bir, args: &[NodeId]) -> Entry {
+    /// `Lam_util.kind_of_lambda_block` (lam_pass_collect.rs) of the
+    /// immutable block that `primitive` makes. One step per argument.
+    fn block(&mut self, b: &Bir, primitive: PrimId, args: &[NodeId]) -> Entry {
         let start = self.elems.len() as u32;
         self.elems.extend(args.iter().map(|x| element(b, *x)));
+        if matches!(&b.primitive(primitive).primitive, Primitive::Pmakeblock(tag, _) if tag.is_sparse()) {
+            return Entry::Sparse { start, tag: primitive };
+        }
         Entry::Block {
             start,
             len: args.len() as u32,
@@ -239,7 +291,8 @@ impl Table {
     /// - the parameters of a static handler have the fact `Param` and no
     ///   entry (`Collector::params` runs for functions only);
     /// - an alias has the fact `Alias(y)` and the entry of `y`
-    ///   (`alias_ident_or_global`, lam_pass_collect.rs:41-52).
+    ///   (`alias_ident_or_global`, lam_pass_collect.rs:41-52), if `y` had one
+    ///   then (`is_recorded_after`).
     fn build(&mut self, e: &Engine<'_>, var: VarId) -> Entry {
         let b = e.bir();
         match e.fact(var) {
@@ -254,11 +307,11 @@ impl Table {
             Fact::Module(m) => Entry::Module(ImportId(m)),
             Fact::Block(node) => {
                 // Level L: an immutable block is a `Pmakeblock`.
-                let View::Prim { args, .. } = b.view(node) else {
+                let View::Prim { args, primitive } = b.view(node) else {
                     return Entry::Na;
                 };
                 let args: smallvec::SmallVec<[NodeId; 8]> = args.into();
-                self.block(b, &args)
+                self.block(b, primitive, &args)
             }
             Fact::Optional(x) => Entry::Optional(match element(b, x) {
                 simple @ (Elem::Var(_) | Elem::Const(_)) => simple,
@@ -311,6 +364,7 @@ impl Table {
             }
             chain.push(at);
             match e.fact(at) {
+                Fact::Alias(target) if self.is_recorded_after(target, at) => break Entry::Na,
                 Fact::Alias(target) => at = target,
                 _ => break self.build(e, at),
             }
@@ -332,7 +386,7 @@ impl Table {
         let entry = match (&b.primitive(primitive).primitive, args) {
             (Primitive::Pmakeblock(_, Mutable::Immutable), args) => {
                 let args: smallvec::SmallVec<[NodeId; 8]> = args.into();
-                self.block(b, &args)
+                self.block(b, primitive, &args)
             }
             (Primitive::Psome | Primitive::PsomeNotNest, [x]) => {
                 Entry::Optional(match element(b, *x) {
@@ -395,6 +449,8 @@ enum Work {
     DepthDown,
     BoundaryEnter,
     BoundaryExit,
+    /// `Table::reach`.
+    Reach(VarId),
 }
 
 struct Pass {
@@ -444,6 +500,13 @@ impl Pass {
     /// built before their values are swept, and a bound function that may
     /// be inlined is read as it is now by every later application of it.
     fn binding(&mut self, e: &Engine<'_>, n: NodeId) {
+        let group = match e.bir().view(n) {
+            View::LetRec { first, values, .. } => {
+                self.table.enter_group(first, values.len());
+                values.len() > 1
+            }
+            _ => false,
+        };
         for var in e.bir().binders(n) {
             self.table.entry(e, var);
         }
@@ -475,6 +538,9 @@ impl Pass {
             self.work.push(Work::Simpl(value));
             if guard {
                 self.work.push(Work::GuardEnter(value));
+            }
+            if group {
+                self.work.push(Work::Reach(binders[index]));
             }
         }
     }
@@ -592,11 +658,29 @@ impl Pass {
                 e.normalise(n);
                 fired(e, "field-of-module");
             }
-            // lam_util.rs:139-142.
-            Entry::Block { start, len } => {
-                let element = usize::try_from(i)
-                    .ok()
-                    .and_then(|i| self.table.elements(start, len).get(i).copied());
+            // lam_util.rs `field_flatten_get`, a block and a sparse record.
+            block @ (Entry::Block { .. } | Entry::Sparse { .. }) => {
+                let element = match block {
+                    Entry::Block { start, len } => usize::try_from(i)
+                        .ok()
+                        .and_then(|i| self.table.elements(start, len).get(i).copied()),
+                    Entry::Sparse { start, tag } => {
+                        let Primitive::Pmakeblock(tag, _) = &e.bir().primitive(tag).primitive else {
+                            unreachable!("a sparse record is a block")
+                        };
+                        match (tag.record_fields(), info) {
+                            (Some(fields), FieldDbgInfo::Record { name }) => {
+                                match fields.iter().position(|(field, _)| *field == name) {
+                                    Some(at) => self.table.elements(start, fields.len() as u32).get(at).copied(),
+                                    // `None`, the element of OCaml's block.
+                                    None => Some(Elem::Const(optional_none(e))),
+                                }
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => unreachable!("matched above"),
+                };
                 let replacement = match element {
                     Some(Elem::Var(var)) => e.node(View::Var { var }, 0, weight),
                     Some(Elem::Const(value)) => e.node(View::Const { value }, 0, weight),
@@ -629,7 +713,13 @@ impl Pass {
             }
             // lam_util.rs:143-175.
             Entry::Const(c) => {
+                // A field that a sparse record does not write.
+                let absent = matches!((e.bir().constant(c), info),
+                    (Constant::Block { tag, .. }, FieldDbgInfo::Record { name })
+                        if tag.is_sparse()
+                            && tag.record_fields().is_some_and(|fields| fields.iter().all(|(field, _)| *field != name)));
                 let picked = match e.bir().constant(c) {
+                    _ if absent => Some(optional_none(e)),
                     Constant::Block {
                         tag: TagInfo::Record(record),
                         fields,
@@ -685,7 +775,7 @@ impl Pass {
                 };
                 match self.table.entry(e, var) {
                     Entry::Const(c) if is_const_some(e.bir(), c) => Some(then_),
-                    Entry::Block { .. } | Entry::Optional(_) => Some(then_),
+                    Entry::Block { .. } | Entry::Sparse { .. } | Entry::Optional(_) => Some(then_),
                     Entry::Nullable(payload, kind) => {
                         self.work.push(Work::Nullable(n, payload, kind));
                         self.work.push(Work::Simpl(else_));
@@ -1071,6 +1161,10 @@ fn run(e: &mut Engine<'_>, root: NodeId) -> Changed {
                 pass.boundaries -= 1;
                 Ok(())
             }
+            Work::Reach(var) => {
+                pass.table.reach(var);
+                Ok(())
+            }
         };
         if let Err(reason) = result {
             // The tree is abandoned: the caller reads `unsupported` first.
@@ -1121,11 +1215,14 @@ mod tests {
         let mut imported = import_lambda(&a, root).unwrap();
         crate::bir::shadow::mark_exports(&mut imported, &setup.exports);
         let mut arities = crate::bir::l::arity::Arities::default();
-        crate::bir::shadow::collect_arities(&mut imported, &mut arities, &mut |_, _| None);
+        crate::bir::shadow::collect_arities(&mut imported, &mut arities, &mut |_: &_, _: &str| None);
         let stamp = a.ident_stamp_bound();
         let mut meta = crate::lambda::lam_stats::LamStats::new(setup.exports.clone());
         meta.id_gen.set_current_stamp(stamp);
-        crate::lambda::lam_pass_collect::collect_info(&a, &mut meta, root);
+        crate::lambda::lam_pass_collect::collect_info(
+            &a, &mut meta, root,
+            crate::lambda::lam_pass_collect::Query::Read, &mut |_: &Ident, _: &str| None,
+        );
         let table = meta.ident_tbl.clone();
         let mut resolver = |module: &Ident, field: &str| {
             setup
@@ -1195,6 +1292,40 @@ mod tests {
             let root = a.let_(LetKind::Strict, b, block, body);
             let stats = compare(a, root);
             assert_eq!(count(&stats, "field-of-block"), u64::from((0..4).contains(&index)));
+        }
+    }
+
+    /// A record that holds two of its twenty fields: `last`, at position 19
+    /// of the type and 1 of the block, is found by its name, and the field at
+    /// position 1 of the type is `undefined`, not the block's element there.
+    #[test]
+    fn a_field_of_a_sparse_record_is_found_by_its_name() {
+        for constant in [false, true] {
+            for (index, name) in [(0, "first"), (1, "absent"), (19, "last")] {
+                let mut a = LamArena::new();
+                let (b, y) = (id("b", 1), id("y", 2));
+                let tag = TagInfo::Record(Box::new(crate::lambda::lam_tag_info::RecordTag {
+                    fields: vec![("first".into(), false), ("last".into(), false)],
+                    logical_field_count: Some(20),
+                    mutable_flag: crate::parser::ast::MutableFlag::Immutable,
+                    array: false,
+                }));
+                let block = if constant {
+                    a.const_(C::Block { tag_info: Box::new(tag), elements: vec![C::int(3), C::int(7)] })
+                } else {
+                    let (first, last) = (a.var(y), int(&mut a, 7));
+                    prim(&mut a, Primitive::Pmakeblock(tag, Mutable::Immutable), &[first, last])
+                };
+                let vb = a.var(b);
+                let info = FieldDbgInfo::Record { name: Name::new(name) };
+                let got = prim(&mut a, Primitive::Pfield(index, info), &[vb]);
+                let other = call(&mut a, "use", 5);
+                let body = a.seq_raw(got, other);
+                let root = a.let_(LetKind::Strict, b, block, body);
+                let stats = compare(a, root);
+                let rule = if constant { "field-of-constant" } else { "field-of-block" };
+                assert_eq!(count(&stats, rule), 1, "constant {constant}, {name}");
+            }
         }
     }
 
@@ -1866,6 +1997,45 @@ mod tests {
         assert!(stats.rules.is_empty());
     }
 
+    /// A group of functions `f0(p0) = let a = ft; a(p0)`, .. in which `f0`
+    /// to `fn` each have an alias `a` of member `t`. The alias has the entry
+    /// of the member only where that is recorded before it: in the member
+    /// itself and in the later ones, and after the group.
+    #[test]
+    fn an_alias_of_a_later_member_of_a_group_has_no_entry() {
+        for (n, target) in (1..5).flat_map(|n| (0..n).map(move |target| (n, target))) {
+            for nested in [false, true] {
+                let mut a = LamArena::new();
+                let member = |i: usize| id("f", 10 + i as i32);
+                let group: Vec<(Ident, Lam)> = (0..n)
+                    .map(|i| {
+                        let (p, alias) = (id("p", 100 + i as i32), id("a", 200 + i as i32));
+                        let (vp, valias, vt) = (a.var(p), a.var(alias), a.var(member(target)));
+                        let applied = app(&mut a, valias, &[vp]);
+                        let mut body = a.let_(LetKind::Alias, alias, vt, applied);
+                        if nested {
+                            // A group of its own around the alias.
+                            let (g, h, q, r) = (
+                                id("g", 300 + i as i32), id("h", 400 + i as i32),
+                                id("q", 500 + i as i32), id("r", 600 + i as i32),
+                            );
+                            let (vq, vr) = (a.var(q), a.var(r));
+                            let (fq, fr) = (fun(&mut a, &[q], vq), fun(&mut a, &[r], vr));
+                            body = a.letrec(&[(g, fq), (h, fr)], body);
+                        }
+                        (member(i), fun(&mut a, &[p], body))
+                    })
+                    .collect();
+                let (after, one, vt) = (id("z", 700), int(&mut a, 1), a.var(member(target)));
+                let vafter = a.var(after);
+                let applied = app(&mut a, vafter, &[one]);
+                let body = a.let_(LetKind::Alias, after, vt, applied);
+                let root = a.letrec(&group, body);
+                compare(a, root);
+            }
+        }
+    }
+
     /// Where the maintained fact and the legacy entry differ by design
     /// (`Table::build`): the fact exists, the legacy table has no entry.
     #[test]
@@ -1891,7 +2061,10 @@ mod tests {
         let root = a.import(&tree);
         let mut imported = import_lambda(&a, root).unwrap();
         let mut meta = crate::lambda::lam_stats::LamStats::new(vec![]);
-        crate::lambda::lam_pass_collect::collect_info(&a, &mut meta, root);
+        crate::lambda::lam_pass_collect::collect_info(
+            &a, &mut meta, root,
+            crate::lambda::lam_pass_collect::Query::Read, &mut |_: &Ident, _: &str| None,
+        );
         assert!(meta.ident_tbl.get(&m).is_none());
         assert!(meta.ident_tbl.get(&n).is_none());
         assert!(meta.ident_tbl.get(&h).is_none());

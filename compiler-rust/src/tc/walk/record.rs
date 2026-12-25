@@ -1,0 +1,541 @@
+//! Records: built, copied with changes, read and assigned (CHECKER_REWRITE.md
+//! 10.22, decisions 96, 99 and 100). (R5b-2)
+
+use super::super::Stop;
+use super::super::decl::{MEMBER_MUTABLE, MEMBER_OPTIONAL, RECORD, predefined_index, variable};
+use super::super::expand::ExpandMode;
+use super::super::graph::{CONSTR, GENERIC, NONE, Node, TUPLE, Ty, VAR};
+use super::super::members::Concrete;
+use super::super::pattern::{FIELD_OPTIONAL, constructor};
+use super::super::scope::WarningKind;
+use super::super::segment::EXTENDED;
+use super::{
+    ErrorKind, Flow, FrameKind, NONEXPANSIVE, RECORD_ALLOWED, RECORD_REQUIRED, Typed, Walk, Walker,
+};
+use crate::parse_arena::{ExprIdx, LidentIdx};
+use crate::parser::ast::{ExpressionDesc, ExpressionRecordField, Loc};
+
+const DICT: u32 = predefined_index("dict");
+const UNIT: u32 = predefined_index("unit");
+
+// The slots of the frame of a record and of an assignment.
+/// The flags of the answer so far.
+const FLAGS: usize = 0;
+/// The type of the record.
+const RECORD_TYPE: usize = 1;
+/// The type of the field being typed.
+const FIELD: usize = 2;
+/// The type of the record that is spread, or of the one assigned; else
+/// [`NONE`].
+const SOURCE: usize = 3;
+/// [`Attempt`].
+const ATTEMPT: usize = 4;
+/// Two a field, in the order of the declaration: the member with
+/// [`FIELD_OPTIONAL`], and its place among the fields written.
+const FIELDS: usize = 5;
+
+/// How often the value of a field is being typed (compiler/ml/typecore.ml:
+/// 4327-4357), kept in slot [`ATTEMPT`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+enum Attempt {
+    /// Once: the field's type is not polymorphic.
+    Only,
+    /// A speculation is open, which [`Attempt::Second`] begins by undoing.
+    First,
+    /// Without its type.
+    Second,
+}
+
+impl Attempt {
+    fn of(slot: u32) -> Attempt {
+        match slot {
+            0 => Attempt::Only,
+            1 => Attempt::First,
+            _ => Attempt::Second,
+        }
+    }
+}
+
+impl<'a> Walker<'a> {
+    // ----- `{l: e, ..}` and `{...e, l: e, ..}` -----
+
+    /// `Pexp_record` (compiler/ml/typecore.ml:3017-3105) up to its first field, or
+    /// to the record that is spread.
+    pub(super) fn enter_record(
+        &mut self,
+        node: ExprIdx,
+        spread: Option<ExprIdx>,
+        walk: Walk,
+    ) -> Result<Flow, Stop> {
+        let (fields, _) = self.record_of(node);
+        let loc = self.location(node);
+        if !fields.is_empty() && walk.expected.0 != NONE {
+            self.no_record_on_dict(walk.expected, loc)?;
+        }
+        self.push_frame(node, FrameKind::Record, walk);
+        self.w
+            .values
+            .extend_from_slice(&[NONEXPANSIVE, NONE, NONE, NONE, Attempt::Only as u32]);
+        match spread {
+            Some(source) => {
+                let walk = Walk {
+                    flags: walk.flags & (RECORD_ALLOWED | RECORD_REQUIRED),
+                    ..walk.infer()
+                };
+                Ok(self.child(source, walk))
+            }
+            None => self.choose_labels(node, true),
+        }
+    }
+
+    /// The fields of a record expression and what it spreads. O(1).
+    fn record_of(&self, node: ExprIdx) -> (&'a [ExpressionRecordField], Option<ExprIdx>) {
+        let arena = self.annot.arena;
+        match &arena.get_expanded_expr(node).pexp_desc {
+            ExpressionDesc::Pexp_record((fields, spread)) => {
+                (arena.expr_field_list(*fields), *spread)
+            }
+            _ => unreachable!("a record"),
+        }
+    }
+
+    /// `extract_concrete_record` (420-424). [`Walker::concrete`].
+    fn record_type(&mut self, ty: Ty) -> Option<Concrete> {
+        if ty.0 == NONE {
+            return None;
+        }
+        let known = self.concrete(ty)?;
+        (self.members_of(known.declaration).kind == RECORD).then_some(known)
+    }
+
+    /// The record's type and labels (3019-3024, 3108-3130), then the first field.
+    /// [`Walker::labels`] and a sort.
+    fn choose_labels(&mut self, node: ExprIdx, closed: bool) -> Result<Flow, Stop> {
+        let (fields, _) = self.record_of(node);
+        let loc = self.location(node);
+        let frame = *self.w.frames.last().expect("a frame is open");
+        let base = frame.base as usize;
+        let source = Ty(self.w.values[base + SOURCE]);
+        let mut known = self.record_type(frame.walk.expected);
+        let mut record = frame.walk.expected;
+        if known.is_none() {
+            known = self.record_type(source);
+            record = match known {
+                // A new instance of the type: a field may change its
+                // parameters (3123-3129).
+                Some(known) => self.unknown_instance(known.declaration),
+                None => variable(&mut self.annot.c.g),
+            };
+        }
+        self.w.values[base + RECORD_TYPE] = record.0;
+        if fields.is_empty() {
+            return self.empty_record(node, known);
+        }
+        self.labels(fields.iter().map(|field| field.lid), known, closed, loc)?;
+        self.sort_labels();
+        for at in (base + FIELDS..self.w.values.len()).step_by(2) {
+            if fields[self.w.values[at + 1] as usize].opt {
+                self.w.values[at] |= FIELD_OPTIONAL;
+            }
+        }
+        self.next_written(fields)
+    }
+
+    /// The type `type_index` of new variables, at the current level. O(arity).
+    fn unknown_instance(&mut self, type_index: u32) -> Ty {
+        let c = &mut *self.annot.c;
+        let arity = c.types.info(type_index).arity as usize;
+        let mut arguments = std::mem::take(&mut self.decls.uses.copies);
+        arguments.clear();
+        for _ in 0..arity {
+            arguments.push(variable(&mut c.g));
+        }
+        let ty = constructor(&mut c.g, type_index, &arguments);
+        self.decls.uses.copies = arguments;
+        ty
+    }
+
+    /// `{}` (3049-3068): of a known record without a mandatory label.
+    fn empty_record(&mut self, node: ExprIdx, known: Option<Concrete>) -> Result<Flow, Stop> {
+        let loc = self.location(node);
+        let Some(known) = known else {
+            return Err(self.refuse(ErrorKind::EmptyRecordLiteral, loc, NONE));
+        };
+        let labels = self.all_labels(known.declaration);
+        if labels.mandatory != 0 {
+            return Err(self.refuse(ErrorKind::LabelsMissing, loc, NONE));
+        }
+        let frame = self.pop_frame();
+        let ty = self.instance_of(frame.walk.expected);
+        let flags = if labels.mutable { 0 } else { NONEXPANSIVE };
+        Ok(self.done(node, Typed { ty, flags }, NONE))
+    }
+
+    /// The field of the innermost frame's state, a record's, or its end.
+    fn next_written(&mut self, fields: &'a [ExpressionRecordField]) -> Result<Flow, Stop> {
+        let frame = *self.w.frames.last().expect("a frame is open");
+        let slot = frame.base as usize + FIELDS + 2 * frame.state as usize;
+        let Some(&written) = self.w.values.get(slot + 1) else {
+            return self.leave_record(frame.node, fields);
+        };
+        let field = &fields[written as usize];
+        // `process_optional_label` (2609-2623).
+        let member = self.w.values[slot] & !FIELD_OPTIONAL;
+        let optional = self.decls.members[member as usize].flags & MEMBER_OPTIONAL != 0;
+        if field.opt && !optional {
+            let loc = self.location(field.expr);
+            return Err(self.refuse(ErrorKind::FieldNotOptional, loc, member));
+        }
+        let some = optional && !field.opt;
+        self.enter_value(member, &field.lid, field.expr, true, some)
+    }
+
+    /// `type_label_exp` (4304-4342) up to the value: `create` is false for an
+    /// assignment, `some` when the value stands in a `Some` nobody wrote.
+    ///
+    /// The value of a polymorphic field is typed under a speculation, one level
+    /// up. One instance of the label and one unification.
+    fn enter_value(
+        &mut self,
+        member: u32,
+        lid: &Loc<LidentIdx>,
+        value: ExprIdx,
+        create: bool,
+        some: bool,
+    ) -> Result<Flow, Stop> {
+        let frame = *self.w.frames.last().expect("a frame is open");
+        let base = frame.base as usize;
+        let vars = self.w.values.len();
+        let record = self.instance_of(Ty(self.w.values[base + RECORD_TYPE]));
+        let name = self.decls.members[member as usize].name;
+        let ty = self
+            .label_types(true, member, record)
+            .map_err(|_clash| self.refuse(ErrorKind::LabelMismatch, lid.loc.0, name.0))?;
+        let (owner, _) = self.owner(member);
+        if create && self.members_of(owner).private {
+            let loc = self.location(frame.node);
+            return Err(self.refuse(ErrorKind::PrivateType, loc, NONE));
+        }
+        self.w.values[base + FIELD] = ty.0;
+        self.w.values[base + ATTEMPT] = if self.w.values.len() == vars {
+            Attempt::Only as u32
+        } else {
+            let token = self.annot.c.g.speculate();
+            self.w.speculations.push(token);
+            Attempt::First as u32
+        };
+        let expected = match some {
+            true => {
+                let loc = self.location(value);
+                self.option_payload(ty, ErrorKind::ExprTypeClash, loc)?
+            }
+            false => ty,
+        };
+        Ok(self.child(value, frame.walk.expect(expected)))
+    }
+
+    /// `type_label_exp` after the value (4342-4359). `None` when the field is done;
+    /// else the value is typed again without its type, which only a
+    /// polymorphic field given an expansive value asks for (decision 100). `vars`
+    /// is the slot of the first of its variables.
+    ///
+    /// O(1) for a field that is not polymorphic, else the walks over the value's
+    /// type.
+    fn leave_value(
+        &mut self,
+        base: usize,
+        vars: usize,
+        value: ExprIdx,
+        typed: Typed,
+    ) -> Result<Option<Flow>, Stop> {
+        self.w.values[base + FLAGS] &= typed.flags;
+        let attempt = Attempt::of(self.w.values[base + ATTEMPT]);
+        if attempt == Attempt::Only {
+            return Ok(None);
+        }
+        let loc = self.location(value);
+        let expansive = typed.flags & NONEXPANSIVE == 0;
+        self.annot.c.g.end_def();
+        if expansive {
+            self.annot.c.generalize_expansive(typed.ty);
+        }
+        if attempt == Attempt::Second {
+            let ty = Ty(self.w.values[base + FIELD]);
+            // The first attempt's error stands for each of the second
+            // (4354-4357): `Less_general` has its place and its kind.
+            if self.annot.c.unify(typed.ty, ty).is_err() || !self.stay_general(vars) {
+                return Err(Stop::Error);
+            }
+            self.w.error = None;
+        } else if self.stay_general(vars) {
+            let token = self.w.speculations.pop().expect("the first attempt's");
+            self.annot.c.g.keep(token);
+        } else {
+            let first = self.refuse(ErrorKind::LessGeneral, loc, NONE);
+            let token = self.w.speculations.pop().expect("the first attempt's");
+            self.annot.c.restore(token);
+            self.w.values[base + ATTEMPT] = Attempt::Second as u32;
+            if !expansive {
+                return Err(first);
+            }
+            self.annot.c.g.begin_def();
+            let walk = self.w.frames.last().expect("a frame is open").walk;
+            return Ok(Some(self.child(value, walk.infer())));
+        }
+        self.w.values[base + ATTEMPT] = Attempt::Only as u32;
+        self.w.values.truncate(vars);
+        Ok(None)
+    }
+
+    /// `check_univars` (2249-2275) of the variables from slot `vars` on: each is
+    /// still a variable of its own, and is universal from now on. One head
+    /// expansion and one generalization each.
+    pub(super) fn stay_general(&mut self, vars: usize) -> bool {
+        let c = &mut *self.annot.c;
+        for at in vars..self.w.values.len() {
+            let var = Ty(self.w.values[at]);
+            let head = c.expand_head(var, ExpandMode::Safe).unwrap_or(var);
+            self.w.values[at] = c.g.repr(head).0;
+        }
+        let mut general = true;
+        for &var in &self.w.values[vars..] {
+            let var = Ty(var);
+            c.generalize(var);
+            let node = c.g.nodes[var.0 as usize];
+            if node.tag() != VAR || node.level != GENERIC {
+                general = false;
+                continue;
+            }
+            let a = c.extras.univar(node.a);
+            c.g.write(
+                var,
+                Node {
+                    head: TUPLE | EXTENDED,
+                    level: GENERIC,
+                    a,
+                    b: 0,
+                },
+            );
+        }
+        general
+    }
+
+    /// What is spread or the value of a field is typed.
+    pub(super) fn resume_record(&mut self, frame: usize, child: Typed) -> Result<Flow, Stop> {
+        let open = self.w.frames[frame];
+        let base = open.base as usize;
+        let (fields, spread) = self.record_of(open.node);
+        if let Some(source) = spread
+            && self.w.values[base + SOURCE] == NONE
+        {
+            self.w.values[base + SOURCE] = child.ty.0;
+            self.w.values[base + FLAGS] = child.flags & NONEXPANSIVE;
+            let loc = self.location(open.node);
+            // 3111, with the place of the whole.
+            self.no_record_on_dict(child.ty, loc)?;
+            debug_assert!(!self.record_of(open.node).0.is_empty(), "{source:?}");
+            return self.choose_labels(open.node, false);
+        }
+        let slot = base + FIELDS + 2 * open.state as usize;
+        let value = fields[self.w.values[slot + 1] as usize].expr;
+        let vars = base + FIELDS + 2 * fields.len();
+        if let Some(again) = self.leave_value(base, vars, value, child)? {
+            return Ok(again);
+        }
+        self.w.frames[frame].state += 1;
+        self.next_written(fields)
+    }
+
+    /// The fields are typed (3035-3102, 3146-3190). O(fields) and no step, but for
+    /// a spread [`Walker::unify_kept`].
+    fn leave_record(
+        &mut self,
+        node: ExprIdx,
+        fields: &'a [ExpressionRecordField],
+    ) -> Result<Flow, Stop> {
+        let frame = *self.w.frames.last().expect("a frame is open");
+        let base = frame.base as usize;
+        let loc = self.location(node);
+        let record = Ty(self.w.values[base + RECORD_TYPE]);
+        let whole = match frame.walk.expected.0 {
+            NONE => record,
+            _ => self.instance_of(frame.walk.expected),
+        };
+        self.unify_exp(node, record, whole)?;
+        // `check_duplicates` (2433-2446): at the second of them.
+        let first = base + FIELDS;
+        let mut mandatory = 0;
+        for at in 0..fields.len() {
+            let slot = first + 2 * at;
+            let member = self.w.values[slot] & !FIELD_OPTIONAL;
+            if at != 0 && self.w.values[slot - 2] & !FIELD_OPTIONAL == member {
+                let label = &fields[self.w.values[slot + 1] as usize];
+                let name = self.decls.members[member as usize].name;
+                return Err(self.refuse(ErrorKind::LabelMultiplyDefined, label.lid.loc.0, name.0));
+            }
+            let optional = self.decls.members[member as usize].flags & MEMBER_OPTIONAL != 0;
+            mandatory += u32::from(!optional);
+        }
+        let (owner, _) = self.owner(self.w.values[first] & !FIELD_OPTIONAL);
+        let labels = self.all_labels(owner);
+        let (_, spread) = self.record_of(node);
+        match spread {
+            None if mandatory != labels.mandatory => {
+                return Err(self.refuse(ErrorKind::LabelsMissing, loc, NONE));
+            }
+            None => {}
+            Some(source) => {
+                self.unify_kept(node, source, owner, whole)?;
+                if fields.len() as u32 == self.members_of(owner).len {
+                    self.warn(WarningKind::UselessSpread, loc, NONE);
+                }
+            }
+        }
+        let mut flags = self.w.values[base + FLAGS];
+        if labels.mutable {
+            flags = 0;
+        }
+        self.pop_frame();
+        Ok(self.done(node, Typed { ty: whole, flags }, NONE))
+    }
+
+    /// `unify_kept` (3150-3161) for each label of the type: the record spread has
+    /// it, and a label that is not written has one type in both records.
+    ///
+    /// 1 step a label and one instance or two of it; a type without parameters
+    /// has the same instance for every label, whose parts have no variable, so the
+    /// first says it all.
+    fn unify_kept(
+        &mut self,
+        node: ExprIdx,
+        source: ExprIdx,
+        owner: u32,
+        whole: Ty,
+    ) -> Result<(), Stop> {
+        let base = self.w.frames.last().expect("a frame is open").base as usize;
+        let from = self.instance_of(Ty(self.w.values[base + SOURCE]));
+        let count = match self.annot.c.types.info(owner).arity {
+            0 => 1,
+            _ => self.members_of(owner).len,
+        };
+        let mut slot = base + FIELDS;
+        for position in 0..count {
+            #[cfg(test)]
+            super::super::steps::tick();
+            let member = self.member(owner, position)?;
+            let (argument, record) = self.plain_label(member);
+            self.unify_exp(source, from, record)?;
+            let written = self.w.values.get(slot).copied().unwrap_or(NONE);
+            if written != NONE && written & !FIELD_OPTIONAL == member {
+                slot += 2;
+                continue;
+            }
+            let (kept, record) = self.plain_label(member);
+            self.unify_exp(node, argument, kept)?;
+            self.unify_exp(node, whole, record)?;
+        }
+        Ok(())
+    }
+
+    // ----- `e.l` and `e.l = e` -----
+
+    /// `Pexp_field` (3196-3208) and `Pexp_setfield` (3209-3228): the record first,
+    /// which may be an inline one (`recarg`, 4247).
+    pub(super) fn enter_access(
+        &mut self,
+        node: ExprIdx,
+        kind: FrameKind,
+        record: ExprIdx,
+        walk: Walk,
+    ) -> Flow {
+        self.push_frame(node, kind, walk);
+        let walk = Walk {
+            flags: RECORD_ALLOWED,
+            ..walk.infer()
+        };
+        self.child(record, walk)
+    }
+
+    /// `type_label_access` (4246-4274) after the record. [`Walker::label`].
+    fn accessed(&mut self, lid: &Loc<LidentIdx>, record: Ty) -> Result<(u32, bool), Stop> {
+        let node = self.head_of(record);
+        if node.tag() == CONSTR && node.a == DICT {
+            return Err(self.refuse(ErrorKind::FieldAccessOnDict, lid.loc.0, NONE));
+        }
+        self.label(lid, record)
+    }
+
+    /// The record of `e.l` is typed. One instance of the label and one
+    /// unification.
+    pub(super) fn resume_field(&mut self, record: Typed) -> Result<Flow, Stop> {
+        let frame = self.pop_frame();
+        let arena = self.annot.arena;
+        let ExpressionDesc::Pexp_field(source, lid) =
+            &arena.get_expanded_expr(frame.node).pexp_desc
+        else {
+            unreachable!("a field");
+        };
+        let (member, _) = self.accessed(lid, record.ty)?;
+        let (ty, own) = self.plain_label(member);
+        self.unify_exp(*source, record.ty, own)?;
+        let flags = record.flags & NONEXPANSIVE;
+        self.result(frame.node, frame.walk, Typed { ty, flags }, member)
+    }
+
+    /// The record of `e.l = e` is typed, or its value. It is a frame of one
+    /// field.
+    pub(super) fn resume_set_field(&mut self, frame: usize, child: Typed) -> Result<Flow, Stop> {
+        let open = self.w.frames[frame];
+        let base = open.base as usize;
+        let arena = self.annot.arena;
+        let ExpressionDesc::Pexp_setfield(set) = &arena.get_expanded_expr(open.node).pexp_desc
+        else {
+            unreachable!("an assignment");
+        };
+        let (source, lid, value) = &**set;
+        if open.state == 0 {
+            self.w.frames[frame].state = 1;
+            let (member, known) = self.accessed(lid, child.ty)?;
+            let record = match known {
+                true => child.ty,
+                false => variable(&mut self.annot.c.g),
+            };
+            let only = Attempt::Only as u32;
+            self.w
+                .values
+                .extend_from_slice(&[0, record.0, NONE, child.ty.0, only, member, 0]);
+            return self.enter_value(member, lid, *value, false, false);
+        }
+        if let Some(again) = self.leave_value(base, base + FIELDS + 2, *value, child)? {
+            return Ok(again);
+        }
+        let source_type = Ty(self.w.values[base + SOURCE]);
+        let record = Ty(self.w.values[base + RECORD_TYPE]);
+        self.unify_exp(*source, source_type, record)?;
+        let member = self.w.values[base + FIELDS];
+        let row = self.decls.members[member as usize];
+        if row.flags & MEMBER_MUTABLE == 0 {
+            let loc = self.location(open.node);
+            return Err(self.refuse(ErrorKind::LabelNotMutable, loc, row.name.0));
+        }
+        let (owner, _) = self.owner(member);
+        if self.members_of(owner).private {
+            self.warn(WarningKind::PrivateMutation, lid.loc.0, row.name.0);
+        }
+        self.pop_frame();
+        let ty = constructor(&mut self.annot.c.g, UNIT, &[]);
+        self.result(open.node, open.walk, Typed { ty, flags: 0 }, member)
+    }
+
+    /// The frame of a record or an assignment is given up: the speculation of its
+    /// first attempt is undone (decision 92). O(1) and the undoing.
+    #[cold]
+    pub(super) fn give_back_value(&mut self, base: usize) {
+        let attempt = self.w.values.get(base + ATTEMPT).copied();
+        if attempt.map(Attempt::of) == Some(Attempt::First) {
+            let token = self.w.speculations.pop().expect("the first attempt's");
+            self.annot.c.restore(token);
+        }
+    }
+}

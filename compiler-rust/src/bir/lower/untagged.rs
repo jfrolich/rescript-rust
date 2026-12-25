@@ -322,7 +322,7 @@ pub(super) fn prepare<S, E>(arena: &mut Bir) -> (Storage<S, E>, dispatch::Plan<u
             L::Float(s) => {
                 let spelling = graph.metadata.text(s);
                 let text = arena.intern_text(spelling);
-                let value = arena.intern_float(spelling).expect("valid literal float");
+                let value = arena.intern_float(spelling);
                 (CaseKey::Float(text), LiteralValue::Number(value))
             }
             L::BigInt(s) => {
@@ -642,7 +642,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         let mut out = self.realize(cx, child);
         if index == 0 {
             let mut value = out.value.unwrap();
-            if !p.payload_only && self.js.kind(&self.arena, B::of(&value)) != row::Kind::Var {
+            if !p.payload_only && !matches!(self.js.kind(&self.arena, B::of(&value)), row::Kind::Var | row::Kind::Qualified) {
                 let var = self.fresh_variable("tmp");
                 let declaration = self.js.declare(&mut self.arena, LetKind::Strict, var, Some(value));
                 self.statements.push(declaration);
@@ -656,20 +656,15 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             assert_eq!(action as usize, index - 1);
             p.pc += 1;
             if let Some(value) = out.value.take() {
-                self.drop_pure_effect(value);
+                self.push_effect_value(value);
             }
             self.unnest(out.stmts.start);
             out.stmts = self.statements.since(Span {
                 start: out.stmts.start,
                 len: 0,
             });
-            self.locate_switch_run(
-                self.untagged_storage
-                    .actions
-                    .get(&p.actions, action as usize)
-                    .source,
-                out.stmts,
-            );
+            let source = self.untagged_storage.actions.get(&p.actions, action as usize).source;
+            self.locate_switch_run(source, out.stmts);
             self.untagged_storage
                 .states
                 .get_mut(&p.states, action as usize)
@@ -740,7 +735,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// Give each binder a copy freshened the identifier and order of its
     /// source, and drain `vars`. O(fresh binders); no allocation once
     /// `idents` has its capacity.
-    fn name_fresh(&mut self, vars: &mut Vec<(VarId, VarId)>) {
+    pub(super) fn name_fresh(&mut self, vars: &mut Vec<(VarId, VarId)>) {
         for (new, old) in vars.drain(..) {
             assert_eq!(new.index(), self.idents.len());
             self.idents.push(self.idents[old.index()]);
@@ -1006,7 +1001,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         } else {
             self.statements.kill(default.run);
         }
-        let actions = self.statements.take_actions(&mut self.js, &mut self.arena, self.statements.since(mark));
+        let actions = self.statements.take_list(&mut self.js, &mut self.arena, self.statements.since(mark));
         p.outputs.len = base as u32;
         let mut scrutinee = self.untagged_scrutinee(p);
         if typeof_ {
@@ -1037,7 +1032,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     fn untagged_typeof(&mut self, value: B::E, kind: &dispatch::Kind) -> B::E {
         let value = self.js.typeof_plain(&mut self.arena, value);
         let text = self.js.string(&mut self.arena, kind.typeof_name().expect("typeof kind"));
-        self.js.bin(&mut self.arena, crate::js_ir::BinOp::EqEqEq, value, text)
+        self.primitive_literal_comparison(crate::lambda::Comparison::Eq, value, text, false)
     }
 
     /// V: untagged_test_expr. O(test occurrences + emitted scrutinee copies),
@@ -1070,7 +1065,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                         LiteralValue::Null => self.js.null(&mut self.arena),
                         LiteralValue::Undefined => self.js.undefined(&mut self.arena, false),
                     };
-                    self.js.bin(&mut self.arena, crate::js_ir::BinOp::EqEqEq, left, right)
+                    self.primitive_literal_comparison(crate::lambda::Comparison::Eq, left, right, false)
                 }
                 Test::Typeof(kind) => {
                     let value = self.untagged_scrutinee(p);
@@ -1113,43 +1108,69 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         value
     }
 
-    /// V: class_constructor / is_instance_of. O(class path bytes); array tests
-    /// use the same ordinary CallInfo as the legacy constructor.
+    /// V: is_instance_of. O(class key bytes) for a class
+    /// (`class_constructor`); an array test is `Array.isArray(value)` with
+    /// the same ordinary CallInfo as the legacy constructor.
     fn untagged_instance(
         &mut self,
         value: B::E,
         metadata: &dispatch::Metadata,
         instance: dispatch::InstanceId,
     ) -> B::E {
-        let name = metadata.instance_name(instance);
-        let mut parts = name.split('.');
-        let first = parts.next().unwrap();
-        let var = self.arena.new_var_id(crate::name::Name::new(first), 0);
-        self.idents.push(Ident::create_persistent(first));
+        if metadata.is_class(instance) {
+            let class = self.class_constructor(metadata.instance_name(instance));
+            return self.js.bin(&mut self.arena, crate::js_ir::BinOp::InstanceOf, value, class);
+        }
+        let var = self.arena.new_var_id(crate::name::Name::new("Array"), 0);
+        self.idents.push(Ident::create_persistent("Array"));
         self.arena.vars.flags[var.index()].0 |=
             crate::bir::VarFlags::JS_GLOBAL | crate::bir::VarFlags::JS_IDENT;
-        let mut class = self.js.var(&mut self.arena, var);
-        for property in parts {
-            let property = self.arena.intern_text(property);
-            class = self.js.dot(&mut self.arena, class, property, crate::js_ir::arena::FieldPos::NONE, false);
+        let array = self.js.var(&mut self.arena, var);
+        let property = self.arena.intern_text("isArray");
+        let callee = self.js.dot(&mut self.arena, array, property, crate::js_ir::arena::FieldPos::NONE, false);
+        let info = self.arena.js_info(crate::bir::JsPayload::Call(
+            crate::js_ir::CallInfo::default(),
+        ));
+        let mark = self.js.mark();
+        self.js.push(value);
+        self.js.call(&mut self.arena, callee, mark, info)
+    }
+
+    /// V:225 class_constructor: the constructor of a class, read like the
+    /// value of an external (`translate_scoped_module_value`). `key` is
+    /// `ClassName::to_key`: a global path, such as `Intl.Locale`, is the
+    /// global of its first segment with the others as properties; for
+    /// `module\0path` the first segment of the path is a member of the
+    /// module's import (its default import when the segment is `default`),
+    /// the others properties. Cost: O(key bytes): one split, one global or
+    /// import registration (`global_value`, `external_module_parts`), one
+    /// member per further segment; nothing is allocated once the tables
+    /// have their capacity.
+    fn class_constructor(&mut self, key: &str) -> B::E {
+        let (module, path) = match key.rsplit_once('\0') {
+            Some((module, path)) => (Some(module), path),
+            None => (None, key),
+        };
+        let mut segments = path.split('.');
+        let head = segments.next().expect("a class path has a name");
+        let mut class = match module {
+            None => self.global_value(head),
+            Some(bundle) => {
+                let module = self.external_module_parts(
+                    bundle,
+                    &crate::lambda::lam_primitive::ModuleBindName::PhintNothing,
+                    None,
+                    head == "default",
+                    false,
+                );
+                let member = Some(self.arena.intern_text(head));
+                self.js.qualified(&mut self.arena, module, member)
+            }
+        };
+        for segment in segments {
+            class = self.member(class, segment);
         }
-        if !metadata.is_class(instance) {
-            let property = self.arena.intern_text("isArray");
-            let callee = self.js.dot(&mut self.arena, class, property, crate::js_ir::arena::FieldPos::NONE, false);
-            let info = self.arena.js_info(crate::bir::JsPayload::Call(
-                crate::js_ir::CallInfo::default(),
-            ));
-            let mark = self.js.mark();
-            self.js.push(value);
-            self.js.call(&mut self.arena, callee, mark, info)
-        } else {
-            self.js.bin(
-                &mut self.arena,
-                crate::js_ir::BinOp::InstanceOf,
-                value,
-                class,
-            )
-        }
+        class
     }
 
     /// V: compile_untagged_switch result. O(trailing empty block shells),
@@ -1167,7 +1188,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         }
         let value = match cx.cont {
             Cont::Value(_) => Some(self.js.var(&mut self.arena, p.target.unwrap())),
-            Cont::Effect(Tail::No) => Some(self.js.undefined(&mut self.arena, false)),
             _ => None,
         };
         Probed::Out(Out {
@@ -1307,6 +1327,66 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The class of an `@instanceOf` type read as the legacy
+    /// `class_constructor` reads it: a global path, an export of a module
+    /// (its default export, a scoped export) imported once per module and
+    /// import kind, and a global named like an export, in one dispatch.
+    #[test]
+    fn classes_of_modules_and_globals_match_legacy() {
+        let class = |module_: Option<&str>, path: &str| {
+            VariantBlockType::Instance(VariantInstance::Class {
+                name: crate::types::ClassName {
+                    module_: module_.map(str::to_string),
+                    path: path.to_string(),
+                },
+                ancestors: vec![],
+                blocks: crate::types::ClassBlocks::fresh(0),
+            })
+        };
+        let kinds = [
+            class(Some("./lib.mjs"), "Circle"),
+            class(Some("./lib.mjs"), "shapes.Square"),
+            class(Some("./lib.mjs"), "default"),
+            class(Some("three"), "Mesh"),
+            class(None, "Circle"),
+            class(None, "Intl.Locale"),
+            VariantBlockType::String,
+        ];
+        let mut a = LamArena::new();
+        let x = a.var(Ident::new("x", 100, crate::ident::IdentFlags::NONE));
+        let blocks: Vec<_> = kinds
+            .iter()
+            .enumerate()
+            .map(|(i, kind)| {
+                SwitchKey::Constructor(Case::Block(VariantBlock::Untagged {
+                    tag: VariantTag {
+                        name: crate::name::Name::new(&format!("B{i}")),
+                        literal: Literal::String(format!("B{i}")),
+                    },
+                    block_type: kind.clone(),
+                }))
+            })
+            .collect();
+        let actions: Vec<_> = (0..kinds.len())
+            .map(|i| a.const_(C::Int { i: i as i32, comment: None }))
+            .collect();
+        let info = a.add_switch(
+            true,
+            [],
+            true,
+            blocks,
+            false,
+            SwitchDispatch::Variant(VariantMatchingFacts {
+                tag_name: None,
+                literal_tags: vec![],
+                block_types: kinds.to_vec(),
+            }),
+        );
+        let actions = a.add_list(&actions);
+        let root = a.switch_raw(x, actions, info);
+        oracle_tests::compare(a, root);
     }
 
     #[test]

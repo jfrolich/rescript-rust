@@ -66,7 +66,14 @@ pub enum FrameKind {
     /// Leave a scope of universal variables: [`Checker::scopes`] is cut
     /// back to `extra` entries (`univar_pairs := old_univars`,
     /// compiler/ml/ctype.ml:1675). Pushed by [`Checker::enter_poly`] below
-    /// the pair of the two bodies; `left` and `right` are `NONE`. It
+    /// the pair of the two bodies; `left` is the floor of the scopes the
+    /// entry found ([`Checker::scope_floor`], which `Checker::leave_poly`
+    /// puts back) and `right` is `NONE`. The frames of this kind that
+    /// `copy_sep` pushes are another use of the kind: their `left` is the
+    /// polymorphic node, which `sep_conflicts` reads. The two never meet:
+    /// `copy_sep` runs its frames to the end before it returns, and the
+    /// scopes are cut back only on a failure of a unification or of a
+    /// relation. It
     /// carries no trace pair and no swap: the pair of the two polymorphic
     /// types is the [`FrameKind::Linked`] frame below it, which is what
     /// reverses the entries of a failure in the bodies. When a frame above
@@ -80,15 +87,17 @@ pub enum FrameKind {
     /// `Mode::Explain` only: `left` and `right` are the two rests and
     /// `extra` indexes [`Checker::saved`]: their two descriptors, put back
     /// when a frame above fails (`rest1.desc <- d1; rest2.desc <- d2`,
-    /// compiler/ml/ctype.ml:2513-2517). Popped: nothing to undo. (R3e)
+    /// compiler/ml/ctype.ml:2509-2513). Popped: nothing to undo. (R3e)
     Fields,
     /// One common field of two rows: `left` and `right` are the two field
-    /// nodes, `extra` bit 0 is `open1` and bit 1 `open2`
-    /// ([`Checker::unify_field`]). (R3e)
+    /// nodes, `extra` bit 0 is `open1` and bit 1 `open2`; when tracing
+    /// was on in [`Checker::unify_fields`] the bits above hold the handle
+    /// of the row variable plus one, a node handle being below `1 << 30`
+    /// ([`Checker::unify_field`]). (R3e; 8.6, decision 131)
     Field,
     /// Below the frames of a common field's types, `Mode::Explain` only:
     /// `left` and `right` are the two field nodes, whose pair goes into the
-    /// trace when a frame above fails (compiler/ml/ctype.ml:2493-2510).
+    /// trace when a frame above fails (compiler/ml/ctype.ml:2489-2506).
     /// Popped: nothing. (R3e)
     FieldEnd,
     /// One common tag of two variant rows: `left` and `right` are the list
@@ -99,7 +108,7 @@ pub enum FrameKind {
     /// Below the frames of a common tag, in every mode: popped,
     /// [`Checker::row_field_end`]; when a frame above fails in
     /// `Mode::Explain`, the pair of the two fields goes into the trace
-    /// (compiler/ml/ctype.ml:2622-2628). (R3f)
+    /// (compiler/ml/ctype.ml:2618-2624). (R3f)
     RowFieldEnd,
     /// Below the common tags of a closed row 1: `left` is the right node
     /// of the pair. Popped: [`Checker::row_end`]. (R3f)
@@ -207,6 +216,20 @@ pub struct PairSet {
 }
 
 impl PairSet {
+    /// Empty the set, and give a table back that is much larger than what
+    /// it held. A clear writes every control byte, so without that one
+    /// relation over n pairs would make every later relation that adds a
+    /// pair cost O(n). O(pairs held) amortized: what is cleared is at most
+    /// 16 times that or 256 slots, and a table given back was paid for by
+    /// the insertions that grew it.
+    pub fn empty(&mut self) {
+        if self.keys.capacity() > 256.max(16 * self.keys.len()) {
+            self.keys = Default::default();
+        } else {
+            self.keys.clear();
+        }
+    }
+
     /// O(1): the key of the pair of two nodes whatever their order, the
     /// smaller index in the high half (`order_type_pair`,
     /// compiler/ml/ctype.ml:2105: `if t1.id <= t2.id then (t1, t2) else
@@ -274,6 +297,28 @@ pub struct CaseMark {
     pub local: u8,
 }
 
+/// How long the pools were that hold the worker's predefined types when
+/// `decl::Decls::predefine` had made them: what [`Checker::reset`] cuts
+/// them back to. One a worker, 60 bytes, passed by reference.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Prefix {
+    pub nodes: u32,
+    pub lists: u32,
+    pub rows: u32,
+    pub manifests: u32,
+    pub roots: u32,
+    pub newtypes: u32,
+    pub variances: u32,
+    pub occurs: u32,
+    pub injective_bits: u32,
+    pub constrained_bits: u32,
+    pub template_nodes: u32,
+    pub template_lists: u32,
+    pub template_params: u32,
+    pub template_pools: u32,
+    pub template_externals: u32,
+}
+
 /// One checker context: the graph and everything unification reads.
 /// A worker owns one and resets it between units.
 pub struct Checker {
@@ -300,6 +345,10 @@ pub struct Checker {
     pub depth: u32,
     /// The explicit stack of [`Checker::unify`].
     pub frames: Vec<Frame>,
+    /// The expansions under way in `Checker::project`, and what their rows
+    /// found. Empty outside it. (R5a-8)
+    pub projections: Vec<super::expand::Projection>,
+    pub projected: Vec<Ty>,
     /// Descriptors to restore on failure, `Mode::Explain` only.
     pub saved: Vec<Node>,
     /// The failing pairs, outermost first, `Mode::Explain` only
@@ -326,9 +375,27 @@ pub struct Checker {
     /// unifications: [`FrameKind::LeavePoly`] pops a scope, a failure cuts
     /// back to the scopes it found (`Checker::leave_scopes`). (R3g)
     pub scopes: Vec<PolyScope>,
+    /// Where `univar_pairs` starts in [`Checker::scopes`]: the scopes
+    /// below this index are those OCaml's list no longer holds, because
+    /// an entry that starts with `univar_pairs := []` ran inside a
+    /// polymorphic body (compiler/ml/ctype.ml:2737, 2770 with 2773,
+    /// 3089, 3358, 4214; [`Checker::empty_scopes`]). They stay in the
+    /// vector because `enter_poly` puts its `old_univars` back at its
+    /// exit (1675, 1678): each [`FrameKind::LeavePoly`] frame holds the
+    /// floor its entry found, in `left`, and puts it back
+    /// ([`Checker::leave_poly`]). `unify_univar`, `enter_poly` and
+    /// `univars_escape` read the scopes from this index on. 0 in a unit
+    /// that never empties inside a polymorphic body. (CHECKER_REWRITE
+    /// 8.6, decision 127)
+    pub scope_floor: u32,
     /// What [`Checker::unify_package`] asks about module types; `None`
-    /// until a caller that has declarations sets it (R5a). (R3p)
-    pub packages: Option<Box<dyn super::rows::PackageDecls>>,
+    /// until a caller that has declarations sets it (R5a). A shared
+    /// handle that is cloned for a call and never taken out, so that a
+    /// walk the supplier starts on this checker finds it (OCaml's
+    /// `!package_subtype` is one global, compiler/ml/ctype.ml:2115);
+    /// read only where two packages meet. (R3p; CHECKER_REWRITE 8.6,
+    /// decision 129)
+    pub packages: Option<std::rc::Rc<dyn super::rows::PackageDecls>>,
     /// `current_newtype_level` (compiler/ml/ctype.ml:1802-1808): the level
     /// of the pattern being typed, or 0 outside
     /// [`Checker::unify_pattern`] (`None`; no node is at level 0). (R3h)
@@ -356,27 +423,73 @@ pub struct Checker {
     /// The pool of members; a scope's list starts at its head node. (R3s)
     pub instance_members: Vec<InstanceMember>,
     /// The pairs a relation of `relate.rs` has visited (`type_pairs` of
-    /// `moregen`, `eqtype` and `subtype_rec`, compiler/ml/ctype.ml:2925,
-    /// 3200, 3647): ordered pairs, the left node in the high half of the
+    /// `moregen`, `eqtype` and `subtype_rec`, compiler/ml/ctype.ml:2921,
+    /// 3196, 3643): ordered pairs, the left node in the high half of the
     /// key. A hash set because no dense index of pairs exists. Cleared
     /// at the entry of each relation (`Type_pairs.create`,
-    /// ctype.ml:3119, 3374; `TypePairs.clear subtypes`, 4217); not
+    /// ctype.ml:3115, 3370; `TypePairs.clear subtypes`, 4213); not
     /// `pairs` or `compatible`, which pattern mode owns. (R3i, R3j)
     pub related: PairSet,
+    /// How many relations are running: 0 outside
+    /// [`Checker::enter_relation`] and [`Checker::leave_relation`].
+    /// (CHECKER_REWRITE 8.6, decision 128)
+    pub relating: u32,
+    /// The tables and renamings of the relations that are waiting for a
+    /// relation entered inside them (through the inclusion check of two
+    /// packages), outermost first; empty unless a relation runs inside
+    /// a relation.
+    pub related_shelf: Vec<super::relate::Shelved>,
+    /// What nested relations used, emptied, for the next ones: at most
+    /// as many as relations were ever nested.
+    pub related_spare: Vec<super::relate::Shelved>,
     /// The renaming of `equal` with `rename` (`subst`, compiler/ml/
-    /// ctype.ml:3200-3215): one row a node, live by
+    /// ctype.ml:3196-3211): one row a node, live by
     /// `renaming_generation`. Empty until a unit calls `equal` with
     /// `rename`; then it grows to the graph's length. (R3i)
     pub renaming: Vec<super::relate::Renamed>,
     pub renaming_generation: u32,
     /// The pairs of the renaming in the order they were added, for
-    /// `normalize_subst` (ctype.ml:3191-3198), and the length of the
+    /// `normalize_subst` (ctype.ml:3187-3194), and the length of the
     /// trail when they were last normalized. (R3i)
     pub renamed: Vec<[Ty; 2]>,
     pub renaming_trail: usize,
     /// Scratch of `matches`: the variables `rigidify` collected
-    /// (`vars`, ctype.ml:3150-3154). Empty between calls. (R3i)
+    /// (`vars`, ctype.ml:3146-3150). Empty between calls. (R3i)
     pub rigid_vars: Vec<Ty>,
+    /// The explicit stack of `subtype_rec` (compiler/ml/ctype.ml:
+    /// 3643-4101): not `frames`, whose kinds are unification's. Empty
+    /// between calls of [`Checker::subtype`]. (R3j; CHECKER_REWRITE 8.13)
+    pub subtyping: Vec<super::relate::SubFrame>,
+    /// `subtypes ()` (compiler/ml/ctype.ml:3611-3612, cleared at 4213 and
+    /// 4217): the pairs [`Checker::subtype`] has met, ordered keys. A
+    /// table of its own and not [`Checker::related`]: the inclusion
+    /// check of two packages runs `equal` and `moregeneral` on this
+    /// checker INSIDE the walk, and those clear and fill `related` (in
+    /// OCaml a table of their own a call, 3115, 3370). Empty between
+    /// calls of `subtype`; a unit that never coerces never allocates it.
+    /// (R3j; CHECKER_REWRITE 8.6, decision 128)
+    pub subtyped: PairSet,
+    /// After a failed [`Checker::subtype`] or
+    /// [`Checker::force_subtype`] in `Mode::Explain`: the pairs
+    /// `subtype_rec` went through down to the constraint that failed,
+    /// outermost first (`List.rev trace0`, compiler/ml/ctype.ml:4228; the
+    /// first component of the exception `Subtype`, ctype.ml:96), not
+    /// expanded. Cleared at the entry of both. (R3j)
+    pub subtype_trace: Vec<[Ty; 2]>,
+    /// The explicit stack of `build_subtype` (compiler/ml/ctype.ml:
+    /// 3427-3587) and the results of the nodes it has left, innermost
+    /// last. Empty between calls of [`Checker::enlarge_type`]. (R3j)
+    pub enlarging: Vec<super::relate::EnlargeFrame>,
+    pub enlarged: Vec<super::relate::Enlarged>,
+    /// `visited` of `build_subtype` (ctype.ml:3427) as a dense table:
+    /// per node the number of its entry on the path, a value of
+    /// `path_clock`, or 0. Not `marks`: the walk holds its entries
+    /// across an expansion, and an expansion of a type with a
+    /// constrained parameter unifies and takes generations of `marks`.
+    /// Empty until a unit calls [`Checker::enlarge_type`]; then it grows
+    /// to the graph's length: four bytes a node. (R3j)
+    pub path_entries: Vec<u32>,
+    pub path_clock: u32,
 }
 
 /// `Frame::extra` of the frame [`Checker::occur_pattern`] pushes for a
@@ -400,6 +513,8 @@ impl Checker {
             unexplained_failure: false,
             depth: 0,
             frames: Vec::new(),
+            projections: Vec::new(),
+            projected: Vec::new(),
             saved: Vec::new(),
             trace: Vec::new(),
             marks: Vec::new(),
@@ -408,6 +523,7 @@ impl Checker {
             instance_mark_generation: 0,
             pairs: PairSet::default(),
             scopes: Vec::new(),
+            scope_floor: 0,
             packages: None,
             newtype_level: 0,
             equations: Vec::new(),
@@ -418,12 +534,145 @@ impl Checker {
             instance_scope: NONE,
             instance_members: Vec::new(),
             related: PairSet::default(),
+            relating: 0,
+            related_shelf: Vec::new(),
+            related_spare: Vec::new(),
             renaming: Vec::new(),
             renaming_generation: 0,
             renamed: Vec::new(),
             renaming_trail: 0,
             rigid_vars: Vec::new(),
+            subtyping: Vec::new(),
+            subtyped: PairSet::default(),
+            subtype_trace: Vec::new(),
+            enlarging: Vec::new(),
+            enlarged: Vec::new(),
+            path_entries: Vec::new(),
+            path_clock: 0,
         }
+    }
+
+    /// O(1): the lengths [`Checker::reset`] keeps, as they are now. Called
+    /// once a worker, when its predefined types are made.
+    pub fn prefix(&self) -> Prefix {
+        Prefix {
+            nodes: self.g.nodes.len() as u32,
+            lists: self.g.lists.len() as u32,
+            rows: self.types.rows.len() as u32,
+            manifests: self.types.manifests.len() as u32,
+            roots: self.types.roots.len() as u32,
+            newtypes: self.types.newtypes.len() as u32,
+            variances: self.types.variances.len() as u32,
+            occurs: self.types.occurs.len() as u32,
+            injective_bits: self.types.injective_bits.len() as u32,
+            constrained_bits: self.types.constrained_bits.len() as u32,
+            template_nodes: self.g.template_nodes.len() as u32,
+            template_lists: self.g.template_lists.len() as u32,
+            template_params: self.g.template_params.len() as u32,
+            template_pools: self.g.template_pools.len() as u32,
+            template_externals: self.g.template_externals.len() as u32,
+        }
+    }
+
+    /// Forget the unit, whether it was checked to its end or left in the
+    /// middle: afterwards this checker answers every question as a new one
+    /// with the types of `prefix` does. The pattern names every field, so
+    /// that a field added later is decided here. What it does not put back
+    /// to its first value is what only grows and is compared for equality:
+    /// the generations and `path_clock`, with the tables they date (`marks`,
+    /// `instance_marks`, `renaming`, `path_entries`: a row of an older
+    /// generation is no row). `Graph::mode` stays the caller's. No
+    /// speculation may be open ([`Graph::reset`] asserts it).
+    /// O(1) a pool, plus the entries of the pair sets the unit left (none
+    /// outside pattern mode and relations). No pool is freed. (R5a-3)
+    pub fn reset(&mut self, prefix: &Prefix) {
+        let Checker {
+            g,
+            types,
+            memo,
+            extras,
+            umode,
+            gadt,
+            generate_equations,
+            assume_injective,
+            unexplained_failure,
+            depth,
+            frames,
+            projections,
+            projected,
+            saved,
+            trace,
+            marks: _,
+            mark_generation: _,
+            instance_marks: _,
+            instance_mark_generation: _,
+            pairs,
+            scopes,
+            scope_floor,
+            packages,
+            newtype_level,
+            equations,
+            locals,
+            tries,
+            compatible,
+            instance_scopes,
+            instance_scope,
+            instance_members,
+            related,
+            relating,
+            related_shelf,
+            related_spare: _,
+            renaming: _,
+            renaming_generation: _,
+            renamed,
+            renaming_trail,
+            rigid_vars,
+            subtyping,
+            subtyped,
+            subtype_trace,
+            enlarging,
+            enlarged,
+            path_entries: _,
+            path_clock: _,
+        } = self;
+        g.reset(prefix);
+        types.reset(prefix);
+        memo.reset();
+        extras.reset();
+        *umode = UnifyMode::Expression;
+        *gadt = 0;
+        *generate_equations = false;
+        *assume_injective = false;
+        *unexplained_failure = false;
+        *depth = 0;
+        frames.clear();
+        projections.clear();
+        projected.clear();
+        saved.clear();
+        trace.clear();
+        pairs.keys.clear();
+        scopes.clear();
+        *scope_floor = 0;
+        *packages = None;
+        *newtype_level = 0;
+        equations.clear();
+        *locals = None;
+        tries.clear();
+        compatible.keys.clear();
+        instance_scopes.clear();
+        *instance_scope = NONE;
+        instance_members.clear();
+        related.keys.clear();
+        *relating = 0;
+        related_shelf.clear();
+        renamed.clear();
+        *renaming_trail = 0;
+        rigid_vars.clear();
+        subtyping.clear();
+        subtyped.keys.clear();
+        subtype_trace.clear();
+        enlarging.clear();
+        enlarged.clear();
     }
 
     /// Unify two types. Inline: two `repr` and a compare; one node on both
@@ -439,7 +688,7 @@ impl Checker {
         self.unify_distinct(left, right)
     }
 
-    /// The outer `unify` (compiler/ml/ctype.ml:2732-2737) and the loop over
+    /// The outer `unify` (compiler/ml/ctype.ml:2728-2733) and the loop over
     /// the explicit stack. At depth 0 in `Mode::Explain` it opens a
     /// speculation and, on failure, [`Checker::undo_compress`]es it; in
     /// `Mode::Success` it opens none and, on failure outside a speculation,
@@ -579,7 +828,7 @@ impl Checker {
 
     /// `wrap_trace_gadt_instances env f x` (compiler/ml/ctype.ml:188-192)
     /// for the walk: `expand_head_trace` is `c.traced(|c|
-    /// c.expand_head(ty, ExpandMode::Unif))` (ctype.ml:2781-2785). One
+    /// c.expand_head(ty, ExpandMode::Unif))` (ctype.ml:2777-2781). One
     /// load of [`Checker::gadt`] and one branch when no local constraint
     /// exists. (R3s; CHECKER_REWRITE 8.11, decision 101)
     #[inline]
@@ -644,8 +893,7 @@ impl Checker {
         };
         if let Some((var, before, ty, target)) = bound {
             if self.binds_leaf(target) {
-                self.bind_leaf(var, before, ty);
-                return Ok(());
+                return self.bind_leaf(var, before, ty);
             }
             let route = target.tag() == CONSTR;
             return self.bind_routed(var, ty, route.then_some([left, right]));
@@ -697,13 +945,22 @@ impl Checker {
     /// link_type t1 t2`, compiler/ml/ctype.ml:2244-2247): `left` and
     /// `right` are distinct representatives with descriptors `l` and `r`.
     /// A universal variable has no child and no scope, so the level
-    /// update is one write when `right` is above `left`. Out of line: a
+    /// update is one write when `right` is above `left`. In a unit with a
+    /// member of an instance set it is [`Checker::lower`], which refuses a
+    /// member above the left one's level (586-589), before the link: one
+    /// load of [`Checker::gadt`] and one branch where a level is written, as
+    /// in [`Checker::bind_leaf`] (decision 132). Out of line: a
     /// rare arm of [`Checker::unify_pair`]. O(1) plus
     /// [`Checker::unify_univar`].
     #[inline(never)]
     fn unify_univars(&mut self, [left, right]: [Ty; 2], l: Node, r: Node) -> Result<(), Clash> {
         self.unify_univar(left, right)?;
         if r.level > l.level {
+            if self.gadt & GADT_MEMBER != 0 {
+                self.lower(right, l.level)?;
+                self.g.link(left, right);
+                return Ok(());
+            }
             self.g.write(
                 right,
                 Node {
@@ -719,15 +976,19 @@ impl Checker {
     /// `univar_pairs := old_univars` on a failure (compiler/ml/ctype.ml:
     /// 1677-1679): cut [`Checker::scopes`] back to what it held before the
     /// first scope entered above frame index `base`, which the lowest
-    /// [`FrameKind::LeavePoly`] frame there records. Failure path only:
-    /// O(frames above `base`), no step.
+    /// [`FrameKind::LeavePoly`] frame there records, with the floor that
+    /// frame found ([`Checker::scope_floor`]). With no such frame nothing
+    /// changes: a floor an entry raised outside every scope entered
+    /// above `base` stays raised, as no handler of OCaml puts the list
+    /// back there. Failure path only: O(frames above `base`), no step.
     #[cold]
-    fn leave_scopes(&mut self, base: usize) {
+    pub(super) fn leave_scopes(&mut self, base: usize) {
         let lowest = self.frames[base..]
             .iter()
-            .find(|frame| frame.kind == FrameKind::LeavePoly);
+            .find(|frame| frame.kind == FrameKind::LeavePoly)
+            .copied();
         if let Some(frame) = lowest {
-            self.scopes.truncate(frame.extra as usize);
+            self.leave_poly(frame);
         }
     }
 
@@ -756,7 +1017,7 @@ impl Checker {
     /// `unify1_var` (compiler/ml/ctype.ml:2216-2225): the occurrence check,
     /// the universal-variable check, the link `var -> ty`, then the level
     /// update of `ty` to the variable's level, undone to the variable's
-    /// descriptor on a clash. One walk of `ty` ([`Checker::binding_walk`])
+    /// descriptor on a clash. One walk of `ty` ([`Checker::binding_scan`])
     /// when no type has a scope; with scoped types the level update is a
     /// separate [`Checker::lower`]. (R3a)
     pub fn bind(&mut self, var: Ty, ty: Ty) -> Result<(), Clash> {
@@ -773,8 +1034,7 @@ impl Checker {
         let before = self.g.nodes[var.0 as usize];
         let target = self.g.nodes[ty.0 as usize];
         if self.binds_leaf(target) {
-            self.bind_leaf(var, before, ty);
-            return Ok(());
+            return self.bind_leaf(var, before, ty);
         }
         // Decision 6 of "R3 as designed": in `Mode::Explain`, outside a
         // speculation whose owner restores, a failed binding must leave the
@@ -830,11 +1090,27 @@ impl Checker {
     /// alone. Always inline (out of line, saving registers costs more than
     /// the body): one link, one node load, one compare and at most one
     /// write.
+    ///
+    /// The one refusal (CHECKER_REWRITE 8.6, decision 132): `update_level`
+    /// asks `Env.gadt_instance_level env ty` before it looks at the node
+    /// (compiler/ml/ctype.ml:587-589), and a VARIABLE can be a member of
+    /// a set (the expansion of an abbreviation to its parameter joins at
+    /// 1227; `add_gadt_instance_chain` of unify2 adds one at 2297-2298).
+    /// So where `ty` is above the variable and the unit has a member, the
+    /// lowering is [`Checker::bind_member_leaf`]'s: one load of
+    /// [`Checker::gadt`] and one branch more, inside the branch that
+    /// writes the level, and nothing where no level is written. With a
+    /// member every lowering is the scoped one (`push_instance` counts a
+    /// scoped type), so [`Checker::binds_leaf`] sends only variables
+    /// here then.
     #[inline(always)]
-    fn bind_leaf(&mut self, var: Ty, before: Node, ty: Ty) {
+    fn bind_leaf(&mut self, var: Ty, before: Node, ty: Ty) -> Result<(), Clash> {
         self.g.link(var, ty);
         let target = self.g.nodes[ty.0 as usize];
         if target.level > before.level {
+            if self.gadt & GADT_MEMBER != 0 {
+                return self.bind_member_leaf(var, before, ty);
+            }
             self.g.write(
                 ty,
                 Node {
@@ -843,6 +1119,27 @@ impl Checker {
                 },
             );
         }
+        Ok(())
+    }
+
+    /// `try update_level env t1.level t2 with Unify _ as e -> t1.desc <-
+    /// d1; raise e` (compiler/ml/ctype.ml:2222-2225) for the variable
+    /// `ty` that `var` was just linked to, in a unit that has a member of
+    /// an instance set: [`Checker::lower`], which refuses a member of a
+    /// set above the variable's level (587-589; in `Mode::Explain` the
+    /// pair of the refusal goes on the trace) and otherwise writes the
+    /// one level; on a refusal `var` has its descriptor again. The
+    /// membership is asked AFTER the link, as in OCaml: a set that holds
+    /// `var` holds `ty` by then. Cold: O(1) plus one
+    /// [`Checker::instance_level`]. (decision 132)
+    #[cold]
+    #[inline(never)]
+    fn bind_member_leaf(&mut self, var: Ty, before: Node, ty: Ty) -> Result<(), Clash> {
+        let lowered = self.lower(ty, before.level);
+        if lowered.is_err() {
+            self.g.write(var, before);
+        }
+        lowered
     }
 
     /// O(1): whether a binding tests occurrence in a walk of its own before
@@ -860,7 +1157,7 @@ impl Checker {
     /// `var` occurs even after the expansions `occur_rec` makes
     /// (compiler/ml/ctype.ml:1396-1402). With `occur_first`, one
     /// [`Checker::occur`]-style walk that writes nothing; otherwise the
-    /// combined [`Checker::binding_walk`] (or its scan alone when `routed`),
+    /// combined [`Checker::binding_scan`],
     /// which lowers. Cost: one walk of
     /// `ty`; when `var` is found, one [`Checker::occur_expanding`] more.
     fn binding_occurrence(
@@ -870,21 +1167,18 @@ impl Checker {
         occur_first: bool,
         routed: bool,
     ) -> Result<bool, Clash> {
-        if !occur_first {
-            if routed {
-                return Ok(self.binding_scan(var, ty, true));
-            }
-            self.binding_walk(var, ty)?;
-            return Ok(false);
+        let reach = if occur_first {
+            self.reaches(var, ty, routed)
+        } else {
+            self.binding_scan(var, ty, routed)
+        };
+        match reach {
+            Reach::No => Ok(false),
+            Reach::Found if routed => Ok(true),
+            // The walk went on to the end, so every level `update_level`
+            // writes is written; what is left is `occur_rec`'s retry.
+            Reach::Found | Reach::Again => self.occur_expanding(var, ty).map(|()| false),
         }
-        if !self.reaches(var, ty, routed) {
-            return Ok(false);
-        }
-        if routed {
-            return Ok(true);
-        }
-        self.occur_expanding(var, ty)?;
-        Ok(false)
     }
 
     /// The walk a binding makes over `ty`: every node reachable without
@@ -902,38 +1196,29 @@ impl Checker {
     /// level can hold the variable (ctype.ml:2217 has none). The levels this
     /// walk leaves are those the two walks of `Mode::Explain` leave.
     /// A constructor node that holds the variable is expanded before the
-    /// walk gives up (ctype.ml:1396-1402). Explicit stack. (R3a; the
-    /// expansion retry R3c)
-    pub fn binding_walk(&mut self, var: Ty, ty: Ty) -> Result<(), Clash> {
-        if self.binding_scan(var, ty, false) {
-            // The walk went on to the end, so every level `update_level`
-            // writes is written; what is left is `occur_rec`'s retry.
-            return self.occur_expanding(var, ty);
-        }
-        Ok(())
-    }
-
-    /// The walk of [`Checker::binding_walk`] without the expansion retry:
-    /// whether `var` was reached. It does not stop at `var`: it lowers
-    /// everything `update_level` lowers either way, so that a retry that
-    /// finds no occurrence leaves the levels of a successful binding. At
-    /// most 2 steps a node, explicit stack, marks. With `deep` (the route
-    /// of a variable against a constructor, `deep_occur`,
-    /// compiler/ml/ctype.ml:1735, 2240) the occurrence test crosses objects
-    /// and variant rows too.
-    fn binding_scan(&mut self, var: Ty, ty: Ty, deep: bool) -> bool {
+    /// binding gives up (ctype.ml:1396-1402): the caller's retry,
+    /// [`Checker::occur_expanding`]. The scan does not stop at `var`: it
+    /// lowers everything `update_level` lowers either way, so that a retry
+    /// that finds no occurrence leaves the levels of a successful binding.
+    /// Explicit stack, marks. With `deep` (the route of a variable against
+    /// a constructor, `deep_occur`, compiler/ml/ctype.ml:1735, 2240) the
+    /// occurrence test crosses objects and variant rows too. (R3a)
+    fn binding_scan(&mut self, var: Ty, ty: Ty, deep: bool) -> Reach {
         let level = self.g.nodes[var.0 as usize].level;
         // With scoped types the level update is `bind`'s Checker::lower.
         let lower = self.types.scoped == 0;
         let generation = self.fresh_marks();
         self.g.work.clear();
         self.g.work.push(Ty(ty.0 | LOWERS));
-        let mut found = false;
+        let mut reach = Reach::No;
         while let Some(entry) = self.g.work.pop() {
             let ty = self.g.repr(Ty(entry.0 & !(LEVEL_ONLY | LOWERS)));
             let node = self.g.nodes[ty.0 as usize];
             let above = lower && node.level > level;
             let marked = self.marks[ty.0 as usize] == generation;
+            if marked && entry.0 & LEVEL_ONLY == 0 && self.may_be_cyclic(node) {
+                reach = reach.max(Reach::Again);
+            }
             // A level-only entry, or a lowering entry on a node already
             // tested on a path that did not lower it: lower only, pruning
             // at a node that is not above, as `update_level` does.
@@ -954,7 +1239,7 @@ impl Checker {
             self.marks[ty.0 as usize] = generation;
             if ty == var {
                 // A variable has no child and is not above its own level.
-                found = true;
+                reach = Reach::Found;
                 continue;
             }
             let lowered = above && entry.0 & LOWERS != 0;
@@ -969,7 +1254,17 @@ impl Checker {
                 self.push_flagged(node, if lowered { LOWERS } else { 0 });
             }
         }
-        found
+        reach
+    }
+
+    /// O(1): whether meeting `node` a second time in one walk can be a
+    /// cycle that `occur_rec` would expand (`Type_set.mem ty visited`,
+    /// compiler/ml/ctype.ml:1393) and find something the walk did not: a
+    /// constructor with arguments, while a recursive group is open
+    /// ([`TypeTable::open_group`]). See [`Checker::reaches`].
+    #[inline]
+    fn may_be_cyclic(&self, node: Node) -> bool {
+        self.types.open_group && node.tag() == CONSTR && !childless(node)
     }
 
     /// `occur` of one structure node in another (compiler/ml/ctype.ml:1488),
@@ -977,158 +1272,81 @@ impl Checker {
     /// `ty`, one step a node, giving up on nothing. This is one walk per
     /// structure pair, as in OCaml; see "R3 as designed", decision 6. (R3a)
     pub fn occur(&mut self, node: Ty, ty: Ty) -> Result<(), Clash> {
-        if self.reaches(node, ty, false) {
+        match self.reaches(node, ty, false) {
+            Reach::No => Ok(()),
             // `occur_cannot_fail` could not decide (ctype.ml:1496-1499):
             // `occur_full`, whose `occur_rec` expands before it gives up.
-            self.occur_expanding(node, ty)
-        } else {
-            Ok(())
+            Reach::Again | Reach::Found => self.occur_expanding(node, ty),
         }
     }
 
-    /// `occur_rec` (compiler/ml/ctype.ml:1384-1408) in expression mode, run
-    /// once [`Checker::reaches`] found `node` in `ty`: a clash when `node`
-    /// occurs. A constructor one of whose arguments holds `node` is expanded
-    /// (`try_expand_head try_expand_once`, [`ExpandMode::Unif`]) and the
-    /// expansion is tested in its place; a constructor that does not expand
-    /// holds it. Children are tested in `iter_type_expr`'s order and a node
-    /// stops at its first child that holds `node`, so the expansions made
-    /// are OCaml's. Each node is decided once (marks: free, holding, on the
-    /// path; OCaml re-walks a shared node and finds the same answer, the
-    /// expansions it would make again being memorized). An object or a
-    /// variant row is not entered (ctype.ml:1403). A node met again on the
-    /// path (a cycle, which expression mode does not build) holds `node`
-    /// when it is a constructor and not otherwise, as `visited` decides.
-    /// Cost: one step and one frame per node, plus one
-    /// [`Checker::expand_head`] per constructor that holds `node`, on
-    /// [`Checker::frames`] above the length it finds.
-    fn occur_expanding(&mut self, node: Ty, ty: Ty) -> Result<(), Clash> {
-        // `let allow_recursive = !(umode ()) = Pattern` (ctype.ml:1468):
-        // one load, made only after a walk found `node` in `ty`, which in
-        // expression mode is a clash or the retry of one constructor.
-        if self.umode == UnifyMode::Pattern {
-            return self.occur_pattern(node, ty);
-        }
-        let free = self.fresh_marks();
-        let holds = self.fresh_marks();
-        let busy = self.fresh_marks();
-        let base = self.frames.len();
-        let mut result = self.occur_visit(node, ty, [free, holds, busy]);
-        let outcome = loop {
-            if self.frames.len() == base {
-                break result;
-            }
-            let top = self.frames.len() - 1;
-            let frame = self.frames[top];
-            let parent = frame.left;
-            match result.take() {
-                // The expansion of `parent` decided it.
-                Some(holds_node) if frame.right.0 != NONE => {
-                    result = Some(self.occur_finish(parent, holds_node, [free, holds]));
-                }
-                Some(false) => {}
-                Some(true) => {
-                    let descriptor = self.g.nodes[parent.0 as usize];
-                    if descriptor.tag() != CONSTR {
-                        result = Some(self.occur_finish(parent, true, [free, holds]));
-                        continue;
-                    }
-                    let expansion = match self.expand_head(parent, ExpandMode::Unif) {
-                        Ok(expansion) => self.g.repr(expansion),
-                        Err(Clash) => {
-                            self.frames.truncate(base);
-                            return Err(Clash);
-                        }
-                    };
-                    if expansion == parent {
-                        // `Cannot_expand`: the constructor holds it.
-                        result = Some(self.occur_finish(parent, true, [free, holds]));
-                        continue;
-                    }
-                    self.frames[top].right = expansion;
-                    result = self.occur_visit(node, expansion, [free, holds, busy]);
-                }
-                None => {
-                    let descriptor = self.g.nodes[parent.0 as usize];
-                    let index = frame.extra;
-                    match self.child(descriptor, index) {
-                        Some(child) => {
-                            self.frames[top].extra = index + 1;
-                            result = self.occur_visit(node, child, [free, holds, busy]);
-                        }
-                        None => {
-                            result = Some(self.occur_finish(parent, false, [free, holds]));
-                        }
-                    }
-                }
-            }
-        };
-        self.frames.truncate(base);
-        if outcome == Some(true) {
-            Err(Clash)
-        } else {
-            Ok(())
-        }
-    }
-
-    /// `occur_rec` with `allow_recursive` (compiler/ml/ctype.ml:1384-1408;
-    /// `occur_full` sets it in pattern mode, 1468), run once a walk found
-    /// `node` in `ty`: a clash when `node` occurs where pattern mode
-    /// looks. Per representative:
+    /// `occur_rec` (compiler/ml/ctype.ml:1384-1408), run once a walk found
+    /// `node` in `ty`, or a constructor twice inside an open group
+    /// ([`Checker::reaches`]): a clash when `node` occurs. In pattern mode
+    /// with `allow_recursive` (`occur_full`, 1468). Per representative:
     ///
     /// - `node` itself: it occurs (`if ty == ty0 then raise Occur`, 1387);
-    /// - a constructor whose type is [`TypeTable::contractive`]: free, and
-    ///   not entered (`if allow_recursive && is_contractive env p then
-    ///   ()`, 1390);
+    /// - in pattern mode a constructor whose type is
+    ///   [`TypeTable::contractive`]: free, and not entered (`if
+    ///   allow_recursive && is_contractive env p then ()`, 1390);
     /// - any other constructor: its arguments, in order; when one holds
     ///   `node`, or the constructor is met again on the way from `ty`,
     ///   the constructor is expanded ([`Checker::expand_head`] in
     ///   [`ExpandMode::Unif`]: `try_expand_head try_expand_once`, 1398)
     ///   and its expansion is tested in its place; one that does not
     ///   expand holds `node` (1392-1402);
-    /// - anything else (a tuple, an arrow, an object, a variant, a
-    ///   polymorphic type, a package): free, and not entered (`| _ -> if
-    ///   allow_recursive || Type_set.mem ty visited then ()`, 1403-1405).
+    /// - an object or a variant row: free, and not entered (1403);
+    /// - anything else (a tuple, an arrow, a polymorphic type, a package):
+    ///   its children, in `iter_type_expr`'s order, the first that holds
+    ///   `node` deciding; free when it is met again on the way, and in
+    ///   pattern mode free and not entered (`if allow_recursive ||
+    ///   Type_set.mem ty visited then ()`, 1404-1408).
     ///
-    /// So a variable is bound to a type that holds it below a structure
-    /// that is not a constructor or below a contractive constructor, and
-    /// the graph has a cycle through that node afterwards (every walk of
-    /// the kernel marks or cuts by level; `Checker::reaches` gives up at
-    /// its budget and marks). The walk of [`Checker::occur_expanding`]
-    /// with these two rules, one frame a constructor entered on
-    /// [`Checker::frames`] above the length it finds.
+    /// So in pattern mode a variable is bound to a type that holds it below
+    /// a structure that is not a constructor or below a contractive
+    /// constructor, and the graph has a cycle through that node afterwards.
+    /// In expression mode a variable is bound to a constructor that holds
+    /// it when the constructor's expansion drops the argument, which is
+    /// also a cycle (every walk of the kernel marks or cuts by level;
+    /// `Checker::reaches` gives up at its budget and marks). One frame a
+    /// node entered on [`Checker::frames`] above the length it finds.
     ///
     /// OCaml's `visited` is the set of the PATH (`if Type_set.mem ty
     /// visited then raise Occur; let visited = Type_set.add ty visited`,
-    /// 1393-1394), and what a constructor answers depends on it: one on
-    /// the way answers what its expansion does, one met elsewhere
-    /// answers that only when an argument holds `node`. The kernel
-    /// remembers an answer across paths (marks: free, holding) only for
-    /// a constructor whose visit met no constructor that was on the
-    /// way, itself included: such a visit is the same from every path.
-    /// While a constructor that was met again is on the way (`met`, a
-    /// count; its mark says "on the way, met"), a constructor that is
-    /// left is not remembered and is walked once per path, as in OCaml.
-    /// Witness: `the_occurrence_test_of_pattern_mode_keeps_its_set_per_
-    /// path` (tc/r3_tests.rs), where an answer remembered from a path
-    /// that held `c` is wrong on a path that does not.
+    /// 1393-1394), and what a node answers depends on it: one on the way
+    /// answers what its expansion does, or free, one met elsewhere what its
+    /// children do. The kernel remembers an answer across paths (marks:
+    /// free, holding) only for a node whose visit met no node that was on
+    /// the way, itself included: such a visit is the same from every path.
+    /// While a node that was met again is on the way (`met`, a count; its
+    /// mark says "on the way, met"), a node that is left is not remembered
+    /// and is walked once per path, as in OCaml. Witnesses:
+    /// `the_occurrence_test_of_pattern_mode_keeps_its_set_per_path` and
+    /// `the_occurrence_test_keeps_its_set_per_path` (tc/r3_tests.rs), where
+    /// an answer remembered from a path that held `c` is wrong on a path
+    /// that does not.
     ///
-    /// Cost: one step and one `TypeInfo` load a constructor reached
-    /// through constructors that are not contractive, one expansion a
-    /// constructor that holds `node`; for a type that reaches itself
-    /// through constructors that are not contractive (made by a binding
-    /// through a constructor whose expansion drops the argument), the
-    /// constructors below one that was met again are walked once per
-    /// path. (R3h; the set per path in the eighth skeleton turn;
-    /// CHECKER_REWRITE 8.9, decision 69)
+    /// Cost: one load of `umode`; one step and one frame a node, in
+    /// pattern mode one `TypeInfo` load a constructor; one expansion a
+    /// constructor that holds `node`. For a type that reaches itself, the
+    /// nodes below one that was met again are walked once per path. (R3c;
+    /// pattern mode R3h; the set per path in the eighth skeleton turn,
+    /// CHECKER_REWRITE 8.9, decision 69; one walk for both modes R5a-3,
+    /// 10.13, decision 31)
     #[cold]
     #[inline(never)]
-    fn occur_pattern(&mut self, node: Ty, ty: Ty) -> Result<(), Clash> {
-        let marks = [self.fresh_marks(), self.fresh_marks(), self.fresh_marks(), self.fresh_marks()];
-        // How many constructors on the way were met again.
+    fn occur_expanding(&mut self, node: Ty, ty: Ty) -> Result<(), Clash> {
+        let pattern = self.umode == UnifyMode::Pattern;
+        let marks = [
+            self.fresh_marks(),
+            self.fresh_marks(),
+            self.fresh_marks(),
+            self.fresh_marks(),
+        ];
+        // How many nodes on the way were met again.
         let mut met = 0u32;
         let base = self.frames.len();
-        let mut result = self.occur_pattern_visit(node, ty, marks, &mut met);
+        let mut result = self.occur_visit(node, ty, pattern, marks, &mut met);
         while self.frames.len() > base {
             let top = self.frames.len() - 1;
             let frame = self.frames[top];
@@ -1136,10 +1354,14 @@ impl Checker {
             match result.take() {
                 // The expansion of `parent` decided it.
                 Some(holds_node) if frame.right.0 != NONE => {
-                    result = Some(self.occur_pattern_finish(frame, holds_node, marks, &mut met));
+                    result = Some(self.occur_finish(frame, holds_node, marks, &mut met));
                 }
                 Some(false) => {}
                 Some(true) => {
+                    if self.g.nodes[parent.0 as usize].tag() != CONSTR {
+                        result = Some(self.occur_finish(frame, true, marks, &mut met));
+                        continue;
+                    }
                     let expansion = match self.expand_head(parent, ExpandMode::Unif) {
                         Ok(expansion) => self.g.repr(expansion),
                         Err(Clash) => {
@@ -1149,20 +1371,22 @@ impl Checker {
                     };
                     if expansion == parent {
                         // `Cannot_expand`: the constructor holds it.
-                        result = Some(self.occur_pattern_finish(frame, true, marks, &mut met));
+                        result = Some(self.occur_finish(frame, true, marks, &mut met));
                     } else {
                         self.frames[top].right = expansion;
-                        result = self.occur_pattern_visit(node, expansion, marks, &mut met);
+                        result = self.occur_visit(node, expansion, pattern, marks, &mut met);
                     }
                 }
                 None => {
                     let descriptor = self.g.nodes[parent.0 as usize];
-                    if frame.extra < descriptor.arity() {
-                        self.frames[top].extra += 1;
-                        let argument = self.g.lists[(descriptor.b + 1 + frame.extra) as usize];
-                        result = self.occur_pattern_visit(node, argument, marks, &mut met);
-                    } else {
-                        result = Some(self.occur_pattern_finish(frame, false, marks, &mut met));
+                    match self.child(descriptor, frame.extra) {
+                        Some(child) => {
+                            self.frames[top].extra += 1;
+                            result = self.occur_visit(node, child, pattern, marks, &mut met);
+                        }
+                        None => {
+                            result = Some(self.occur_finish(frame, false, marks, &mut met));
+                        }
                     }
                 }
             }
@@ -1170,18 +1394,25 @@ impl Checker {
         if result == Some(true) { Err(Clash) } else { Ok(()) }
     }
 
-    /// O(1): one node of [`Checker::occur_pattern`]: decided at once
-    /// (`node` itself; a node that is not a constructor, or of a
-    /// contractive type, which is not entered; a constructor remembered
-    /// from a visit that met none on the way; one without arguments), or
-    /// pushed as a frame whose `extra` is the next argument and whose
-    /// `right` is the expansion it waits for. A constructor met again on
-    /// the way (`Type_set.mem ty visited`, compiler/ml/ctype.ml:1393)
-    /// holds `node` in a frame of its own ([`AGAIN`] in `extra`), so
-    /// that it is expanded and its expansion tested in its place; its
-    /// mark becomes "on the way, met" and `met` counts it once. One
-    /// step; the marks grow, amortized, to nodes an expansion made.
-    fn occur_pattern_visit(&mut self, node: Ty, ty: Ty, [free, holds, busy, busy_met]: [u32; 4], met: &mut u32) -> Option<bool> {
+    /// O(1): one node of [`Checker::occur_expanding`]: decided at once
+    /// (`node` itself; what the mode does not enter; a node remembered from
+    /// a visit that met none on the way; one without a child), or pushed as
+    /// a frame whose `extra` is the next child and whose `right` is the
+    /// expansion it waits for. A constructor met again on the way
+    /// (`Type_set.mem ty visited`, compiler/ml/ctype.ml:1393) holds `node`
+    /// in a frame of its own ([`AGAIN`] in `extra`), so that it is expanded
+    /// and its expansion tested in its place; any other node met again is
+    /// free (1404). Its mark becomes "on the way, met" and `met` counts it
+    /// once. One step; the marks grow, amortized, to nodes an expansion
+    /// made.
+    fn occur_visit(
+        &mut self,
+        node: Ty,
+        ty: Ty,
+        pattern: bool,
+        [free, holds, busy, busy_met]: [u32; 4],
+        met: &mut u32,
+    ) -> Option<bool> {
         #[cfg(test)]
         super::steps::tick();
         let ty = self.g.repr(ty);
@@ -1189,7 +1420,8 @@ impl Checker {
             return Some(true);
         }
         let descriptor = self.g.nodes[ty.0 as usize];
-        if descriptor.tag() != CONSTR || TypeTable::contractive(self.types.info(descriptor.a)) {
+        let constructor = descriptor.tag() == CONSTR;
+        if pattern && (!constructor || TypeTable::contractive(self.types.info(descriptor.a))) {
             return Some(false);
         }
         if ty.0 as usize >= self.marks.len() {
@@ -1204,10 +1436,17 @@ impl Checker {
                 self.marks[ty.0 as usize] = busy_met;
                 *met += 1;
             }
-            self.frames.push(Frame { left: ty, right: Ty(NONE), kind: FrameKind::Pair, extra: AGAIN });
-            return Some(true);
+            if constructor {
+                self.frames.push(Frame {
+                    left: ty,
+                    right: Ty(NONE),
+                    kind: FrameKind::Pair,
+                    extra: AGAIN,
+                });
+            }
+            return Some(constructor);
         }
-        if descriptor.arity() == 0 {
+        if self.stops_occurrence(descriptor) || self.child(descriptor, 0).is_none() {
             self.marks[ty.0 as usize] = free;
             return Some(false);
         }
@@ -1216,13 +1455,19 @@ impl Checker {
         None
     }
 
-    /// O(1): pop `frame` in [`Checker::occur_pattern`] and return
+    /// O(1): pop `frame` in [`Checker::occur_expanding`] and return
     /// `holds_node`. The frame of a constructor met again ([`AGAIN`])
     /// leaves the mark as it is: the constructor is still on the way.
-    /// Any other frame takes its constructor off the way; the answer is
-    /// remembered only when neither it nor a constructor still on the
-    /// way was met again.
-    fn occur_pattern_finish(&mut self, frame: Frame, holds_node: bool, [free, holds, _, busy_met]: [u32; 4], met: &mut u32) -> bool {
+    /// Any other frame takes its node off the way; the answer is
+    /// remembered only when neither it nor a node still on the way was met
+    /// again.
+    fn occur_finish(
+        &mut self,
+        frame: Frame,
+        holds_node: bool,
+        [free, holds, _, busy_met]: [u32; 4],
+        met: &mut u32,
+    ) -> bool {
         self.frames.pop();
         if frame.extra == AGAIN {
             return holds_node;
@@ -1237,55 +1482,6 @@ impl Checker {
             (false, true) => holds,
             (false, false) => free,
         };
-        holds_node
-    }
-
-    /// O(1): one node of [`Checker::occur_expanding`]: decided at once
-    /// (`node` itself, a node already decided or on the path, a node with no
-    /// child, an object or a variant row), or pushed as a frame whose `extra`
-    /// is the next child and whose `right` is the expansion it waits for.
-    /// The marks grow, amortized, to nodes an expansion made.
-    fn occur_visit(&mut self, node: Ty, ty: Ty, [free, holds, busy]: [u32; 3]) -> Option<bool> {
-        #[cfg(test)]
-        super::steps::tick();
-        let ty = self.g.repr(ty);
-        if ty == node {
-            return Some(true);
-        }
-        let descriptor = self.g.nodes[ty.0 as usize];
-        // An expansion made during the walk adds nodes past the marks.
-        if ty.0 as usize >= self.marks.len() {
-            self.marks.resize(self.g.nodes.len(), 0);
-        }
-        let mark = self.marks[ty.0 as usize];
-        if mark == free {
-            return Some(false);
-        }
-        if mark == holds {
-            return Some(true);
-        }
-        if mark == busy {
-            return Some(descriptor.tag() == CONSTR);
-        }
-        if self.stops_occurrence(descriptor) || self.child(descriptor, 0).is_none() {
-            self.marks[ty.0 as usize] = free;
-            return Some(false);
-        }
-        self.marks[ty.0 as usize] = busy;
-        self.frames.push(Frame {
-            left: ty,
-            right: Ty(NONE),
-            kind: FrameKind::Pair,
-            extra: 0,
-        });
-        None
-    }
-
-    /// O(1): pop the frame of `ty` in [`Checker::occur_expanding`], record
-    /// whether it holds the node, and return that.
-    fn occur_finish(&mut self, ty: Ty, holds_node: bool, [free, holds]: [u32; 2]) -> bool {
-        self.frames.pop();
-        self.marks[ty.0 as usize] = if holds_node { holds } else { free };
         holds_node
     }
 
@@ -1309,7 +1505,7 @@ impl Checker {
     /// from `ty`, crossing rows and objects too. O(nodes of `ty`), marks,
     /// explicit stack. (R3a)
     pub fn deep_occur(&mut self, node: Ty, ty: Ty) -> bool {
-        self.reaches(node, ty, true)
+        self.reaches(node, ty, true) == Reach::Found
     }
 
     /// `unify2` and `unify3` (compiler/ml/ctype.ml:2276-2438): expand both
@@ -2034,9 +2230,19 @@ impl Checker {
     /// lookup a copied node. (R3s; decisions 101 and 107)
     pub fn copy_in(&mut self, root: Ty) -> Ty {
         let copied = self.copy(root);
+        self.join_copies();
+        copied
+    }
+
+    /// The second half of [`Checker::copy_in`], after a copy session of
+    /// either kind ([`Checker::copy`], [`Checker::instance_partial`]): the
+    /// copies of members join their sets. The forwarding row of the end of a
+    /// row `instance_partial` copied has
+    /// [`ROW_COPIED`](super::partial::ROW_COPIED).
+    pub(super) fn join_copies(&mut self) {
         // `Some env when Env.has_local_constraints env` (ctype.ml:771).
         if self.gadt & (GADT_MEMBER | GADT_LOCAL) != GADT_MEMBER | GADT_LOCAL {
-            return copied;
+            return;
         }
         // A source whose copy was added is marked: an outer scope that
         // holds it too adds nothing (`gadt_instance_level` answers the
@@ -2063,15 +2269,20 @@ impl Checker {
                     continue;
                 }
                 self.instance_marks[source.0 as usize] = generation;
-                let target = self.g.repr(Ty(forward.target));
+                let target = if forward.target & super::partial::ROW_COPIED == 0 {
+                    self.g.repr(Ty(forward.target))
+                } else if let Some(constructor) = self.copied_row_constructor(forward.target) {
+                    constructor
+                } else {
+                    continue;
+                };
                 self.push_instance(scope, target);
             }
             scope = row.parent;
         }
-        copied
     }
 
-    /// `unify_var` (compiler/ml/ctype.ml:2752-2771): unify a variable that
+    /// `unify_var` (compiler/ml/ctype.ml:2748-2767): unify a variable that
     /// must stay a variable-free binding of expansion, with the trace of
     /// `Mode::Explain`. O(1) plus [`Checker::bind`] or [`Checker::unify`].
     /// (R3c)
@@ -2088,9 +2299,9 @@ impl Checker {
         let before = self.g.nodes[var.0 as usize];
         let target = self.g.nodes[ty.0 as usize];
         // `Tvar _, Tconstr _ when deep_occur t1 t2 -> unify (ref env) t1
-        // t2` comes before the arm that traces (ctype.ml:2757): with a
+        // t2` comes before the arm that traces (ctype.ml:2753): with a
         // local constraint the test is made here, ahead of
-        // `check_trace_gadt_instances` (ctype.ml:2759). One load of
+        // `check_trace_gadt_instances` (ctype.ml:2755). One load of
         // `gadt` and one branch a call. (R3s)
         let mut turned_on = false;
         if self.gadt & GADT_LOCAL != 0 {
@@ -2109,7 +2320,7 @@ impl Checker {
         if target.tag() != VAR && !childless(target) {
             match self.binding_occurrence(var, ty, occur_first, target.tag() == CONSTR) {
                 // `Tvar _, Tconstr _ when deep_occur t1 t2 -> unify (ref env)
-                // t1 t2` (ctype.ml:2755).
+                // t1 t2` (ctype.ml:2751).
                 Ok(true) => {
                     self.trace_off(turned_on);
                     return self.unify(var, ty);
@@ -2128,7 +2339,7 @@ impl Checker {
             self.g.link(var, ty);
             return Ok(());
         }
-        // `raise (Unify ((t1, t2) :: trace))` (ctype.ml:2766-2768): the
+        // `raise (Unify ((t1, t2) :: trace))` (ctype.ml:2762-2764): the
         // failure of a unification that is not nested in another.
         if self.depth == 0 {
             if self.g.mode == Mode::Explain {
@@ -2141,7 +2352,7 @@ impl Checker {
         result
     }
 
-    /// `unify_gadt` (compiler/ml/ctype.ml:2739-2750): one unification in
+    /// `unify_gadt` (compiler/ml/ctype.ml:2735-2746): one unification in
     /// pattern mode with equations and injectivity assumed, at
     /// `newtype_level`: [`Checker::unify_pattern`]. (R3h)
     pub fn unify_gadt(&mut self, newtype_level: u32, left: Ty, right: Ty) -> Result<(), Clash> {
@@ -2149,10 +2360,11 @@ impl Checker {
     }
 
     /// One top-level unification in pattern mode (`unify_gadt`,
-    /// compiler/ml/ctype.ml:2739-2750, with the two flags of
+    /// compiler/ml/ctype.ml:2735-2746, with the two flags of
     /// `set_mode_pattern`, ctype.ml:256-273, as arguments so that a test
     /// can ask for each mode `unify3` installs, ctype.ml:2352, 2368):
-    /// 1. `scopes` must be empty (`current_univar_pairs () := []`); the
+    /// 1. [`Checker::empty_scopes`] (`current_univar_pairs () := []`,
+    ///    ctype.ml:2737: one load and one store); the
     ///    previous `umode`, `generate_equations`, `assume_injective` are
     ///    kept; `umode = Pattern`, the two flags as given, `newtype_level`
     ///    as given;
@@ -2174,7 +2386,7 @@ impl Checker {
         left: Ty,
         right: Ty,
     ) -> Result<(), Clash> {
-        debug_assert!(self.scopes.is_empty(), "no scope of universal variables is open");
+        self.empty_scopes();
         let before = (self.umode, self.generate_equations, self.assume_injective);
         self.umode = UnifyMode::Pattern;
         let pattern = self.gadt & GADT_PATTERN;
@@ -2187,7 +2399,7 @@ impl Checker {
         self.gadt = self.gadt & !GADT_PATTERN | pattern;
         self.newtype_level = 0;
         if !self.pairs.keys.is_empty() {
-            self.pairs.keys.clear();
+            self.pairs.empty();
         }
         result
     }
@@ -2518,6 +2730,11 @@ impl Checker {
         super::steps::tick();
         let record = self.tries.pop().expect("the last record");
         let frame = self.frames[record.frame as usize];
+        // The scopes entered inside the attempt are left as a clash
+        // leaves them (ctype.ml:1677-1679): the floor too.
+        if self.scopes.len() != record.scopes as usize {
+            self.leave_scopes(record.frame as usize);
+        }
         self.frames.truncate(record.frame as usize);
         self.restore(record.speculation);
         self.scopes.truncate(record.scopes as usize);
@@ -2587,7 +2804,7 @@ impl Checker {
                 }
                 FrameKind::Untrace => self.gadt &= !GADT_TRACING,
                 FrameKind::Linked => self.saved.truncate((frame.extra & !SWAPPED) as usize),
-                FrameKind::LeavePoly => self.scopes.truncate(frame.extra as usize),
+                FrameKind::LeavePoly => self.leave_poly(frame),
                 FrameKind::Fields => self.saved.truncate(frame.extra as usize),
                 FrameKind::Field => self.unify_field(frame)?,
                 FrameKind::FieldEnd | FrameKind::Assumed => {}
@@ -2638,13 +2855,13 @@ impl Checker {
                     .push(if swapped { [entry[1], entry[0]] } else { entry });
                 swapped ^= frame.extra & SWAPPED != 0;
             } else if frame.kind == FrameKind::FieldEnd {
-                // `(Tfield f1, Tfield f2) :: trace` (ctype.ml:2493-2510).
+                // `(Tfield f1, Tfield f2) :: trace` (ctype.ml:2489-2506).
                 let entry = self.field_trace_pair(frame.left, frame.right);
                 self.trace
                     .push(if swapped { [entry[1], entry[0]] } else { entry });
             } else if frame.kind == FrameKind::RowFieldEnd {
                 // `(mkvariant [(l, f1)] true, mkvariant [(l, f2)] true) ::
-                // trace` (ctype.ml:2624-2628).
+                // trace` (ctype.ml:2620-2624).
                 let entry = self.row_trace_pair(frame);
                 self.trace
                     .push(if swapped { [entry[1], entry[0]] } else { entry });
@@ -2673,7 +2890,7 @@ impl Checker {
                 let target = Ty(self.saved[slot + 1].a);
                 self.g.write(target, descriptor);
             } else if frame.kind == FrameKind::Fields {
-                // `rest1.desc <- d1; rest2.desc <- d2` (ctype.ml:2513-2517):
+                // `rest1.desc <- d1; rest2.desc <- d2` (ctype.ml:2509-2513):
                 // the descriptor only. A rest lowered before the clash (by
                 // unify2's `update_level`, ctype.ml:2283-2285) keeps its level.
                 let slot = frame.extra as usize;
@@ -2713,7 +2930,7 @@ impl Checker {
     /// that are not optional (compiler/ml/ctype.ml:2338-2342). A label is
     /// an interned name with the low bit set when optional, or `NONE`.
     #[inline]
-    fn labels_match(&self, left: u32, right: u32) -> bool {
+    pub(super) fn labels_match(&self, left: u32, right: u32) -> bool {
         let optional = |label: u32| label != NONE && label & 1 != 0;
         left == right || (self.umode == UnifyMode::Pattern && !optional(left) && !optional(right))
     }
@@ -2826,7 +3043,7 @@ impl Checker {
                         }
                     }
                     FrameKind::Linked => self.saved.truncate((frame.extra & !SWAPPED) as usize),
-                    FrameKind::LeavePoly => self.scopes.truncate(frame.extra as usize),
+                    FrameKind::LeavePoly => self.leave_poly(frame),
                     FrameKind::Fields => self.saved.truncate(frame.extra as usize),
                     FrameKind::Field => self.unify_field(frame)?,
                     FrameKind::FieldEnd => {}
@@ -2956,23 +3173,40 @@ impl Checker {
     /// otherwise not (`occur_rec`, ctype.ml:1403). No level cut. Cost: at
     /// most [`PROBE_BUDGET`] + 1 steps of the probe, then, when it did not
     /// decide, the marked walk's O(nodes of `ty`).
-    fn reaches(&mut self, node: Ty, ty: Ty, deep: bool) -> bool {
+    ///
+    /// `occur_rec` raises for a second reason: a constructor met again on
+    /// its own path (ctype.ml:1393), which it then expands. What that finds
+    /// and this walk does not is a node an EXPANSION has and the arguments
+    /// do not. An instance of a finished abbreviation has none: its nodes
+    /// are its arguments' or its own new ones. The abbreviations of an open
+    /// recursive group have: the body is the stub's variable, and in step
+    /// 10 the declaration's own nodes, whatever the arguments. So while a
+    /// group is open a constructor with arguments met twice is
+    /// [`Reach::Again`] and [`Checker::occur_expanding`] decides; this walk
+    /// does not know its path, so most of those are shared nodes and the
+    /// second walk finds nothing. Outside one the answer and the steps are
+    /// as before. (R5a-3; CHECKER_REWRITE 10.13, decision 31)
+    fn reaches(&mut self, node: Ty, ty: Ty, deep: bool) -> Reach {
         if self.unreached_within_budget(node, ty, deep) {
-            return false;
+            return Reach::No;
         }
+        let mut reach = Reach::No;
         let generation = self.fresh_marks();
         self.g.work.clear();
         self.g.work.push(ty);
         while let Some(ty) = self.g.work.pop() {
             let ty = self.g.repr(ty);
             if self.marks[ty.0 as usize] == generation {
+                if self.may_be_cyclic(self.g.nodes[ty.0 as usize]) {
+                    reach = Reach::Again;
+                }
                 continue;
             }
             #[cfg(test)]
             super::steps::tick();
             if ty == node {
                 self.g.work.clear();
-                return true;
+                return Reach::Found;
             }
             self.marks[ty.0 as usize] = generation;
             let descriptor = self.g.nodes[ty.0 as usize];
@@ -2980,7 +3214,7 @@ impl Checker {
                 self.g.children(descriptor, false);
             }
         }
-        false
+        reach
     }
 
     /// The probe of [`Checker::reaches`], `occur_reaches_budget`
@@ -2989,7 +3223,7 @@ impl Checker {
     /// [`Checker::stops_occurrence`]), explicit stack on `g.work`, no marks,
     /// at most [`PROBE_BUDGET`] nodes. `true` only when the walk finished
     /// within the budget without meeting `node`: then no path from `ty`
-    /// reaches it. `false` when it met `node` or the budget ran out (a large
+    /// reaches it, and `ty` has no cycle. `false` when it met `node` or the budget ran out (a large
     /// type, a cycle or heavy sharing, which a walk without marks visits
     /// once per path); the caller then decides with the marked walk. One
     /// step a node visited, at most [`PROBE_BUDGET`] + 1; allocates nothing
@@ -3022,6 +3256,18 @@ impl Checker {
     }
 }
 
+/// What a walk over a type says about a node it looks for, in the order in
+/// which one answer covers another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Reach {
+    /// It is not there, and no expansion has it.
+    No,
+    /// It is not there, but a constructor was met twice while a recursive
+    /// group is open: an expansion can have it ([`Checker::reaches`]).
+    Again,
+    Found,
+}
+
 /// O(1): whether a descriptor has no child: a constructor or a tuple of
 /// arity 0 with no flag bit (`TUPLE` is `CONSTR | 1`, so one mask and one
 /// compare). A variable, a link, an arrow (its result is a child), an
@@ -3029,7 +3275,7 @@ impl Checker {
 /// head, so a node that is not a representative (head `LINK`) is never
 /// childless.
 #[inline(always)]
-fn childless(node: Node) -> bool {
+pub(super) fn childless(node: Node) -> bool {
     const { assert!(TUPLE == CONSTR | 1) };
     node.head & !1 == CONSTR
 }

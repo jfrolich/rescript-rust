@@ -281,7 +281,7 @@ impl Importer {
     fn number(&mut self, n: &Number) -> Result<ConstId, Unsupported> {
         Ok(match n {
             Number::Int { i, c: _ } => self.b.intern_const(Constant::Int(i64::from(*i))),
-            Number::Float(f) => self.b.intern_float(&f.f)?,
+            Number::Float(f) => self.b.intern_float(&f.f),
             Number::BigInt(n) => {
                 let text = self.b.intern_text(&format!(
                     "{}{}",
@@ -302,7 +302,8 @@ impl Importer {
         }
         if let Source::Expr(e) = s {
             if let j::ExprKind::Fun(f) = a.ek(e) {
-                let ids = a.ident_slice(a.fun(f).params);
+                let info = a.fun(f);
+                let ids = a.ident_slice(info.params);
                 let first = ids
                     .first()
                     .map(|id| self.var(*id))
@@ -311,6 +312,10 @@ impl Importer {
                     if self.var(id).0 != first + index(i) {
                         return Err(Unsupported("non-contiguous JS parameter run"));
                     }
+                }
+                for &id in info.loop_params.map_or(&[][..], |list| a.ident_slice(list)) {
+                    let param = self.var(id);
+                    self.b.vars.flags[param.index()].0 |= VarFlags::LOOP_PARAM;
                 }
                 self.params.insert(
                     f,
@@ -540,6 +545,9 @@ impl Importer {
                         key: key.is_some(),
                         multi,
                         fragment,
+                        has_children: children.is_some(),
+                        // Read by the naming log of the lowering only.
+                        tag_named: false,
                     };
                     let info = self.b.js_info(JsPayload::Jsx(h));
                     View::JJsx { values: c, info }
@@ -1175,10 +1183,19 @@ impl Exporter<'_> {
                     self.ids.push(self.ident(b.function_parameter(header, i))?);
                 }
                 let params = self.a.ident_list(&self.ids);
+                self.ids.clear();
+                for i in 0..h.params.len() {
+                    let param = b.function_parameter(header, i);
+                    if b.vars.flags(param).contains(VarFlags::LOOP_PARAM) {
+                        self.ids.push(self.ident(param)?);
+                    }
+                }
+                let loop_params = (!self.ids.is_empty()).then(|| self.a.ident_list(&self.ids));
                 let directive = attr.directive.as_deref().map(|s| self.a.str(s));
                 let f = self.a.fun_id(j::FunInfo {
                     is_method: h.flags & FuncHeader::METHOD != 0,
                     params,
+                    loop_params,
                     body: c[0].block()?,
                     return_unit: attr.return_unit,
                     async_: attr.async_,
@@ -1634,6 +1651,7 @@ mod tests {
         assert_eq!(p.side_effect, q.side_effect);
         let again = import_js(&q).unwrap();
         assert_eq!(imported.arena.dump(), again.arena.dump());
+        assert_eq!(imported.arena.vars.flags, again.arena.vars.flags);
         assert_eq!(
             imported
                 .arena
@@ -1667,7 +1685,6 @@ mod tests {
                 comment: Some(comment), source_loc: Some(LamLoc::for_test(17)),
             });
             let expected_pure = js::build::expression_has_no_side_effects(&a, e);
-            let expected_strict = crate::lambda::js_exp_make::js_expr_no_side_effects(&a, e);
             let expected_equal = js::build::ocaml_eq_expression(&a, e, e);
             let expected_subexpression = crate::lambda::js_exp_make::is_pure_subexpression(&a, e);
             let s = a.stmt(S::Exp(e));
@@ -1676,7 +1693,7 @@ mod tests {
             let View::SBlock { statements } = imported.arena.view(imported.root) else { panic!() };
             let View::SExp { value } = imported.arena.view(statements[0]) else { panic!() };
             assert_eq!(imported.arena.node(value).flags().contains(NodeFlags::PURE), expected_pure);
-            assert_eq!(crate::bir::j::facts::strictly_pure(&imported.arena, value), expected_strict);
+            assert_eq!(crate::bir::j::facts::strictly_pure(&imported.arena, value), expected_pure);
             assert_eq!(crate::bir::j::equal::equal(&imported.arena, value, value, &mut 0), expected_equal);
             assert_eq!(imported.arena.node(value).flags().contains(NodeFlags::J_SUBEXPR), expected_subexpression);
             roundtrip(&p);
@@ -1741,10 +1758,12 @@ mod tests {
         let ret = a.stmt(S::Return(x));
         let body = a.stmt_list(&[ret]);
         let params = a.ident_list(&[ident(3), ident(4)]);
+        let loop_params = Some(a.ident_list(&[ident(4)]));
         let directive = Some(a.str("use server"));
         E::Fun(a.fun_id(j::FunInfo {
             is_method: true,
             params,
+            loop_params,
             body,
             return_unit: true,
             async_: true,
@@ -2135,6 +2154,7 @@ mod tests {
         let params = a.ident_list(&[ident(1)]);
         let info = a.fun_id(j::FunInfo {
             params,
+            loop_params: None,
             body,
             is_method: false,
             return_unit: false,

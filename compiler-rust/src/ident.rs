@@ -45,6 +45,28 @@ thread_local! {
 /// (`cmi::portable_types::serialize_pers_struct`).
 pub const STORE_STAMP_BASE: i32 = 1 << 29;
 
+/// What the stamps of the unit being compiled are above their published ones.
+///
+/// Every unit numbers its identifiers from the same start, and the signature
+/// of a loaded unit names its own items by them. In a range of their own the
+/// identifiers of the unit being compiled are never the same as such a name
+/// (`Ident::same`), so no lookup by stamp in one unit answers for another. The
+/// range is above the published one, for a loaded identifier is older than
+/// every type variable of the unit, and below `GENERIC_LEVEL`, with which
+/// levels taken from stamps are compared.
+/// [`published_stamp`] takes it off again.
+pub const UNIT_STAMP_OFFSET: i32 = 50_000_000;
+
+/// `stamp` as other units and errors see it: one of the unit being compiled
+/// without [`UNIT_STAMP_OFFSET`], any other as it is. O(1).
+pub fn published_stamp(stamp: i32) -> i32 {
+    if (UNIT_STAMP_OFFSET..STORE_STAMP_BASE).contains(&stamp) {
+        stamp - UNIT_STAMP_OFFSET
+    } else {
+        stamp
+    }
+}
+
 /// Flags for identifier properties.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct IdentFlags(u8);
@@ -215,12 +237,13 @@ impl Ident {
         self.flags
     }
 
-    /// Create a unique toplevel name.
+    /// Create a unique toplevel name, which errors print to tell two types of
+    /// one name apart.
     ///
-    /// Format: `name/stamp`
+    /// Format: `name/stamp`, the stamp as [`published_stamp`] gives it.
     #[inline]
     pub fn unique_toplevel_name(&self) -> String {
-        format!("{}/{}", self.name, self.stamp)
+        format!("{}/{}", self.name, published_stamp(self.stamp))
     }
 
     /// Check if this is a persistent identifier (stamp = 0).
@@ -251,6 +274,11 @@ impl Ident {
     #[inline]
     pub fn is_js(&self) -> bool {
         self.flags.is_js()
+    }
+
+    /// A JavaScript global: made for one, or global without a stamp.
+    pub fn is_js_global(&self) -> bool {
+        self.is_js() || (self.is_global() && self.stamp() == 0)
     }
 
     /// Create an unstamped JavaScript identifier with the JS flag.
@@ -498,6 +526,13 @@ mod tests {
         let toplevel = id.unique_toplevel_name();
 
         assert!(toplevel.starts_with("foo/"));
+        // An error does not show the range of the unit being compiled.
+        assert_eq!(
+            id.with_stamp(UNIT_STAMP_OFFSET + 1001)
+                .unique_toplevel_name(),
+            "foo/1001"
+        );
+        assert_eq!(id.with_stamp(11).unique_toplevel_name(), "foo/11");
     }
 
     #[test]

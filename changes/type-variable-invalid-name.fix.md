@@ -1,0 +1,1 @@
+- A type variable whose escaped name does not start with a letter or underscore, such as `'\"1a"`, is printed with a generated name, as in OCaml.

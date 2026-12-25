@@ -238,7 +238,6 @@ fn field_dbg_info(info: &FieldDbgInfo) -> Sexp {
         FieldDbgInfo::PolyVarContent => Sexp::atom("Fld_poly_var_content"),
         FieldDbgInfo::Extension => Sexp::atom("Fld_extension"),
         FieldDbgInfo::Variant => Sexp::atom("Fld_variant"),
-        FieldDbgInfo::VariantTag => Sexp::atom("Fld_variant_tag"),
         FieldDbgInfo::Cons => Sexp::atom("Fld_cons"),
     }
 }
@@ -263,8 +262,13 @@ fn variant_instance(instance: &crate::types::VariantInstance) -> Sexp {
             name, ancestors, ..
         } => Sexp::list(vec![
             Sexp::atom("Class"),
-            string(name),
-            Sexp::list(ancestors.iter().map(|ancestor| string(ancestor)).collect()),
+            string(&name.to_string()),
+            Sexp::list(
+                ancestors
+                    .iter()
+                    .map(|ancestor| string(&ancestor.to_string()))
+                    .collect(),
+            ),
         ]),
     }
 }

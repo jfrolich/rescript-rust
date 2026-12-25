@@ -144,7 +144,20 @@ pub fn get_deps(build_state: &mut BuildCommandState, deleted_modules: &AHashSet<
                 let package = build_state
                     .get_package(&module.package_name)
                     .expect("Package not found");
-                if package.prebuilt { return None; }
+                if package.prebuilt {
+                    return None;
+                }
+                // Once the graph is known, a module marked without its parse's
+                // references keeps its dependencies: it was parsed again only
+                // for its tree, by a build that has released the parse (its
+                // source, and so its references, are as resolved), or its
+                // parse failed (it is parsed again before it compiles).
+                if build_state.deps_initialized
+                    && module.deps_dirty
+                    && !in_memory_deps.contains_key(&format!("{module_name}:impl"))
+                {
+                    return None;
+                }
                 if module.deps_dirty || !build_state.deps_initialized {
                     let ctx = DepContext {
                         namespace: package.namespace.to_suffix(),

@@ -1,0 +1,18 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/type_variable_invalid_name_signature_type_param.res[0m:[2m4:15-6:1[0m
+
+  2 [2m│[0m   type t<'\"1a"> = array<'\"1a">
+  3 [2m│[0m }
+  [1;31m4[0m [2m│[0m module M: S = [1;31m{[0m
+  [1;31m5[0m [2m│[0m [1;31m  type t<'a> = list<'a>[0m
+  [1;31m6[0m [2m│[0m [1;31m}[0m
+  7 [2m│[0m 
+
+  Signature mismatch:
+  
+  Actual declaration ([36m/.../fixtures/type_variable_invalid_name_signature_type_param.res[0m:[2m5:3-23[0m):
+    type t<'a> = list<'a>
+  
+  Expected declaration ([36m/.../fixtures/type_variable_invalid_name_signature_type_param.res[0m:[2m2:3-32[0m):
+    type t<'a> = array<'a>
