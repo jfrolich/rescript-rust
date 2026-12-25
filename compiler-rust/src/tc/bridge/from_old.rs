@@ -167,6 +167,19 @@ pub fn published_segment(
     })
 }
 
+/// `segment`, which the new checker published of `unit`, is what [`published_segment`]
+/// gives from now on, without a conversion. It gets the digest a converted one has.
+/// O(unit name): one unit-table probe.
+pub(crate) fn hold_segment(
+    unit: &std::sync::Arc<crate::cmi::portable_types::PortablePersStruct>,
+    mut segment: std::sync::Arc<Segment>,
+    ctx: &crate::types::context::TypeContext,
+) {
+    let own = std::sync::Arc::get_mut(&mut segment).expect("only the unit's compile has it");
+    own.digest = published_digest(unit);
+    ctx.world().hold_segment(unit, segment);
+}
+
 /// O(conversion + both canonical printers). Check mode explicitly requests
 /// this unit's new representation, even when it has no dependent. The normal
 /// old-checker path never calls this function. `checked` is what the new

@@ -826,6 +826,30 @@ const REPRESENTED: &[(&str, Ocaml)] = &[
         "type e = A | B\n@unboxed type t<'a> = {x: 'a}\n@unboxed @immediate type u = {y: t<e>}",
         Takes,
     ),
+    ("@unboxed @immediate type t = {x: [#a | #b]}", Takes),
+    ("@unboxed @immediate type t = A([#a | #b])", Takes),
+    ("@unboxed @immediate type t = {x: [#a | #b(int)]}", Refuses),
+    (
+        "@unboxed @immediate type t<'r> = {x: [> #a] as 'r}",
+        Refuses,
+    ),
+    (
+        "@unboxed @immediate type rec t = {x: u} and u = [#a | #b]",
+        Takes,
+    ),
+    (
+        "@unboxed type t = {x: [#a | #b]}\n@immediate type u = t",
+        Takes,
+    ),
+    ("@unboxed @immediate type t = {x: {\"a\": int}}", Refuses),
+    ("@unboxed type t = A({\"a\": int}) | B(string)", Takes),
+    (
+        "@unboxed type t = A({\"a\": int}) | B({\"b\": int})",
+        At("1:33-47"),
+    ),
+    ("@unboxed type t = A([#a]) | B", Takes),
+    ("@notUndefined type t = [#a | #b]", Takes),
+    ("@notUndefined type t = {\"a\": int}", Takes),
     ("@unboxed @immediate type rec t = {x: t}", Refuses),
     (
         "@immediate type a\n@unboxed @immediate type rec t = {x: u} and u = v and v = a",

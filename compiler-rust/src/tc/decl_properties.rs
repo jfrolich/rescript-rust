@@ -9,11 +9,13 @@
 use super::decl::{
     ABSTRACT, Decls, IMMEDIATE, MARKED_IMMEDIATE, MEMBER_MUTABLE, PRIVATE, VARIANT,
 };
+use super::decl_runtime::Content;
 use super::expand::{ABBREV, ExpandMode, IMMEDIATE_TYPE, MAY_NEG, MAY_POS, PLAIN_PARAMS};
 use super::graph::{ARROW, CONSTR, NONE, Node, TUPLE, Ty, VAR};
-use super::segment::{EXTENDED, ExtraDescriptor};
+use super::segment::{EXTENDED, ExtraDescriptor, RowFieldKind};
 use super::unify::Checker;
-use super::Stop;
+use super::rows::{RowSlot, cell_mutable, cell_repr};
+use super::{Declined, Stop};
 use crate::fast_hash::AHashMap;
 use crate::parse_arena::ParseArena;
 use crate::parser::ast::{Attribute, TypeDeclaration, Variance};
@@ -76,6 +78,12 @@ pub struct Part {
 const SAME: u32 = NONE;
 /// [`Part::by`]: a parameter of an arrow.
 const TURNED: u32 = NONE - 1;
+/// [`Part::by`]: a type of an `Either` tag, of which nothing is known to be
+/// there: the lower bits are taken off (compiler/ml/typedecl.ml:1137-1149).
+const UPPER: u32 = NONE - 2;
+/// [`Part::by`]: a field that is read and written, both ways whatever the
+/// object is (compiler/ml/typedecl.ml:1127-1133).
+const BOTH: u32 = NONE - 3;
 
 /// A parameter of the group.
 #[derive(Clone, Copy, Debug)]
@@ -141,6 +149,11 @@ pub struct Properties {
     roots: Vec<Ty>,
     /// By row of the declaration: [`Properties::lower`] of its class.
     deduced: Vec<u8>,
+    /// The types of a variant whose parts are being made.
+    slots: Vec<(Ty, RowSlot)>,
+    /// [`Decls::class_of`] met an object or a variant, which has a class of its
+    /// own there although another can be equal to it: a refusal is none.
+    unplaced: Option<Declined>,
 }
 
 impl Properties {
@@ -158,6 +171,8 @@ impl Properties {
             done,
             roots,
             deduced,
+            slots,
+            unplaced,
         } = self;
         flows.clear();
         parts.clear();
@@ -170,6 +185,8 @@ impl Properties {
         done.clear();
         roots.clear();
         deduced.clear();
+        slots.clear();
+        *unplaced = None;
     }
 
     /// The class of the type or part of one that `high` and `low` name. O(1).
@@ -222,6 +239,8 @@ impl Properties {
         let variance = match part.by {
             SAME => variance,
             TURNED => turned(variance),
+            UPPER => variance & (MAY_POS | MAY_NEG | MAY_WEAK),
+            BOTH => FULL,
             byte => argument(variance, occurs[byte as usize]),
         };
         self.raise(part.to, variance);
@@ -429,6 +448,22 @@ pub(super) fn is_immediate(arena: &ParseArena, attributes: &[Attribute]) -> bool
         .any(|(name, _)| arena.get_string(name.txt) == "immediate")
 }
 
+/// Whether a type is a closed polymorphic variant whose tags have no argument
+/// (`maybe_pointer_type`, compiler/ml/ctype.ml:4572-4580). 1 step a tag.
+pub(super) fn is_constant_variant(c: &mut Checker, ty: Ty) -> bool {
+    let ty = c.g.repr(ty);
+    let node = c.g.nodes[ty.0 as usize];
+    let mut constant = true;
+    let row = c.read_row(node, |_, field| {
+        constant &= match field.kind {
+            RowFieldKind::Present => field.first.0 == NONE,
+            RowFieldKind::Either { constant, .. } => constant,
+            RowFieldKind::Absent => true,
+        };
+    });
+    constant && row.is_some_and(|(closed, _)| closed)
+}
+
 /// `is_hash` (compiler/ml/typedecl.ml:1360-1362). O(1).
 fn is_hash(arena: &ParseArena, declaration: &TypeDeclaration) -> bool {
     arena.get_string(declaration.ptype_name.txt).starts_with('#')
@@ -511,10 +546,15 @@ impl Decls {
         if !held.is_empty() {
             // `backtrack` (1214-1222): an expansion can bind a variable.
             let token = c.g.speculate();
+            self.properties.unplaced = None;
             let deduced = self.held_variables(c);
             c.restore(token);
             c.cleanup_abbrev();
-            deduced?;
+            // An object or a variant below a parameter (R6b).
+            deduced.map_err(|stop| match self.properties.unplaced {
+                Some(reason) if stop == Stop::Error => Stop::Declined(reason),
+                _ => stop,
+            })?;
         }
         Ok(())
     }
@@ -759,8 +799,8 @@ impl Decls {
 
     /// The class of a type: two types have one when they are equal once
     /// expanded (`Ctype.equal`, no renaming), so that a variable has its own.
-    /// So has a node of an extended kind, which no parameter holds: a
-    /// constraint has no polymorphic type; and, unless `binding`, a use that
+    /// So has a polymorphic type, which no constraint has, and an object or a
+    /// variant ([`Properties::unplaced`]); and, unless `binding`, a use that
     /// [`Decls::binds`], which is not expanded then. `marks` and the class
     /// above it is the mark of a type whose class is known.
     ///
@@ -788,6 +828,9 @@ impl Decls {
                 false => self.expand_unbound(c, ty),
             };
             let node = c.g.nodes[head.0 as usize];
+            let unplaced = c.unplaced(node);
+            self.properties.unplaced = self.properties.unplaced.or(unplaced);
+            let opaque = opaque || unplaced.is_some();
             let mut parts = 0;
             while !left && !opaque && let Some(part) = c.child(node, parts) {
                 if parts == 0 {
@@ -831,10 +874,12 @@ impl Decls {
     /// `Bad_immediate_attribute` for one that says so and is not (1420-1426).
     /// A variant is when every constructor is a constant; an abstract type
     /// when it says so; an abbreviation when the type its manifest names is,
-    /// and that one is done before it ([`super::decl_checks::Checks::finished`]).
+    /// and that one is done before it ([`super::decl_checks::Checks::finished`]),
+    /// or when it is a closed variant whose tags have no argument.
     /// `type t = |` is no syntax, so no variant without constructors gets here;
-    /// OCaml's `_ :: _` (1373) does not take one either. 3 steps a declaration, and
-    /// a binary search of the declarations that say what they are at run time.
+    /// OCaml's `_ :: _` (1373) does not take one either. 3 steps a declaration,
+    /// 1 a tag of a manifest that is a variant, and a binary search of the
+    /// declarations that say what they are at run time.
     fn immediacies(&mut self, c: &mut Checker) -> Result<(), Stop> {
         let group = self.group..self.group + self.group_len;
         for type_index in group.clone() {
@@ -860,7 +905,12 @@ impl Decls {
             #[cfg(test)]
             super::steps::tick();
             let row = &self.represented[at];
-            if row.content != NONE && c.types.info(row.content).reserved & IMMEDIATE_TYPE != 0 {
+            let immediate = match row.content {
+                Content::Constructor(at) => c.types.info(at).reserved & IMMEDIATE_TYPE != 0,
+                Content::Constant => true,
+                Content::Pointer => false,
+            };
+            if immediate {
                 self.set_immediate(c, row.type_index);
             }
         }
@@ -870,7 +920,12 @@ impl Decls {
             let type_index = self.checks.finished[at];
             let manifest = c.g.repr(self.rows[type_index as usize].manifest);
             let node = c.g.nodes[manifest.0 as usize];
-            if node.tag() == CONSTR && c.types.info(node.a).reserved & IMMEDIATE_TYPE != 0 {
+            // `maybe_pointer_type` (compiler/ml/ctype.ml:4559-4581).
+            let immediate = match node.tag() {
+                CONSTR => c.types.info(node.a).reserved & IMMEDIATE_TYPE != 0,
+                _ => is_constant_variant(c, manifest),
+            };
+            if immediate {
                 self.set_immediate(c, type_index);
             }
         }
@@ -983,15 +1038,37 @@ impl Decls {
                 _ => NONE,
             };
             debug_assert!(node.tag() != CONSTR || bytes != NONE);
-            // The slices that build rows, objects and packages give them
-            // their rules (R6b, R6d).
-            debug_assert!(
-                node.head & EXTENDED == 0
-                    || matches!(
-                        c.extras.descriptors[node.a as usize],
-                        ExtraDescriptor::Poly | ExtraDescriptor::Univar(_)
-                    )
-            );
+            let extra = match node.head & EXTENDED {
+                0 => None,
+                _ => Some(c.extras.descriptors[node.a as usize]),
+            };
+            // The slice that builds packages gives them their rule (R6d).
+            debug_assert!(!matches!(extra, Some(ExtraDescriptor::Package(_))));
+            if matches!(extra, Some(ExtraDescriptor::Variant(_))) {
+                let mut types = std::mem::take(&mut self.properties.slots);
+                c.each_row_type(node, |ty, slot| types.push((ty, slot)));
+                for (ty, slot) in types.drain(..) {
+                    #[cfg(test)]
+                    super::steps::tick();
+                    let by = match slot {
+                        RowSlot::Present | RowSlot::More => SAME,
+                        RowSlot::Either => UPPER,
+                        // `row_name` is not read.
+                        RowSlot::Argument => continue,
+                    };
+                    let to = self.flow(c, marks, start, ty);
+                    self.properties.parts.push(Part { from, to, by, next: NONE });
+                }
+                self.properties.slots = types;
+                from += 1;
+                continue;
+            }
+            let settable = match extra {
+                Some(ExtraDescriptor::Field { mutability, .. }) => {
+                    cell_mutable(&c.g, cell_repr(&c.g, Ty(mutability)))
+                }
+                _ => false,
+            };
             let mut at = 0;
             while let Some(child) = c.child(node, at) {
                 #[cfg(test)]
@@ -1006,6 +1083,7 @@ impl Decls {
                 let by = match node.tag() {
                     ARROW if at < node.arity() => TURNED,
                     CONSTR => bytes + at,
+                    _ if settable && at == 0 => BOTH,
                     _ => SAME,
                 };
                 let to = self.flow(c, marks, start, child);

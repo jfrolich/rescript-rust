@@ -159,7 +159,7 @@ jobs:
   # generated unit that one of them does not accept.
   checkers:
     name: Instructions a line of both checkers
-    if: ${{ github.event_name == 'push' }}
+    if: ${{ github.event_name != 'pull_request' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
@@ -183,7 +183,10 @@ jobs:
       - name: Measure
         run: |
           bench=$(find compiler-rust/target/release -name 'tc_units-*' -type f -perm -u+x | xargs ls -t | head -1)
-          python3 scripts/tc_meter.py "$bench" 1000 10000 over:10000 --work-dir "$RUNNER_TEMP/meter" --summary "$GITHUB_STEP_SUMMARY"
+          calls=$(printf 'calls:%s:1000 ' name plain generic labels labels-exchanged \
+            optional-given optional-left-out partial operator operators-nested)
+          # shellcheck disable=SC2086 # one word a kind of call
+          python3 scripts/tc_meter.py "$bench" 1000 10000 over:10000 $calls --work-dir "$RUNNER_TEMP/meter" --summary "$GITHUB_STEP_SUMMARY"
           for checker in old new; do
             echo "::group::$checker by function"
             cg_annotate --show-percs=yes --threshold=0.5 "$RUNNER_TEMP/meter/1-$checker-11.cachegrind" | head -120

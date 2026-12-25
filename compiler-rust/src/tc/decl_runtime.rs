@@ -14,6 +14,7 @@ use super::decl::{
     ABSTRACT, DeclErrorKind, DeclRow, Decls, MEMBER_RESULT, MemberRow, NOT_LOCAL, OPEN, PRIVATE,
     RECORD, RECORD_ARRAY, STATED, VARIANT, predefined_index,
 };
+use super::decl_properties::is_constant_variant;
 use super::expand::ExpandMode;
 use super::graph::{ARROW, CONSTR, NONE, TUPLE, Ty};
 use super::scope::Scopes;
@@ -63,9 +64,20 @@ pub struct Represented {
     pub tags: Vec<Option<LiteralTag>>,
     /// Of a variant, once the group is closed ([`Decls::lay_out`]).
     pub layout: Option<Layout>,
-    /// Of an unboxed type, the constructor of the type its values have in the end,
-    /// or [`NONE`]: the type is immediate when that is.
-    pub content: u32,
+    /// Of an unboxed type, what decides whether it is immediate.
+    pub content: Content,
+}
+
+/// What the values of an unboxed type are in the end, as `maybe_pointer_type`
+/// (compiler/ml/ctype.ml:4559-4581) asks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Content {
+    /// Those of a type with this type index: immediate when that is.
+    Constructor(u32),
+    /// Those of a closed polymorphic variant whose tags have no argument.
+    Constant,
+    /// Anything else.
+    Pointer,
 }
 
 /// Whether `@tag` is one of the attributes. One comparison an attribute.
@@ -574,7 +586,7 @@ impl Decls {
             unboxed,
             tags: Vec::new(),
             layout: None,
-            content: NONE,
+            content: Content::Pointer,
         });
     }
 
@@ -711,11 +723,15 @@ impl Decls {
                 let argument = self.types[self.members[row.members as usize].types().start];
                 let mut types = Types::new(self, annot);
                 let content = types.content(argument);
-                let content = content.and_then(|content| types.constructor(content));
+                let content = match content.map(|ty| (ty, types.constructor(ty))) {
+                    Some((_, Some(constructor))) => Content::Constructor(constructor),
+                    Some((ty, None)) if is_constant_variant(types.annot.c, ty) => Content::Constant,
+                    _ => Content::Pointer,
+                };
                 if let Some(stop) = types.stop {
                     return Err(stop);
                 }
-                self.represented[at].content = content.unwrap_or(NONE);
+                self.represented[at].content = content;
             }
         }
         Ok(())

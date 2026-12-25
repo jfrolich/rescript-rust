@@ -34,6 +34,9 @@ pub(super) struct Moves {
     pieces: Vec<Move>,
     /// The first piece [`Moves::moved`] has not come to.
     next: usize,
+    /// Tokens moved and pieces passed.
+    #[cfg(test)]
+    pub steps: usize,
 }
 
 /// The place `from..to` of codegen's text became `at..end` of the file.
@@ -65,6 +68,14 @@ impl Moves {
     pub fn moved(&mut self, token: (usize, usize)) -> (usize, usize) {
         while self.pieces.get(self.next).is_some_and(|piece| piece.from <= token) {
             self.next += 1;
+            #[cfg(test)]
+            {
+                self.steps += 1;
+            }
+        }
+        #[cfg(test)]
+        {
+            self.steps += 1;
         }
         let Some(piece) = self.next.checked_sub(1).map(|last| &self.pieces[last]) else { return token };
         if token < piece.to {

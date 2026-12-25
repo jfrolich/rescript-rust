@@ -8,6 +8,7 @@
 //! [`Sort`], so that one function makes it smaller.
 
 use super::decl_oracle::Rng;
+use std::borrow::Cow;
 
 /// Where one part can stand for another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,21 +25,21 @@ pub(crate) struct Tree {
     pub sort: Sort,
     open: String,
     sep: &'static str,
-    close: &'static str,
+    close: Cow<'static, str>,
     /// Fewer parts than this are another construct.
     least: usize,
     pub parts: Vec<Tree>,
 }
 
-fn leaf(sort: Sort, text: impl Into<String>) -> Tree {
+pub(super) fn leaf(sort: Sort, text: impl Into<String>) -> Tree {
     tree(sort, text, "", "", 0, vec![])
 }
 
-fn tree(
+pub(super) fn tree(
     sort: Sort,
     open: impl Into<String>,
     sep: &'static str,
-    close: &'static str,
+    close: impl Into<Cow<'static, str>>,
     least: usize,
     parts: Vec<Tree>,
 ) -> Tree {
@@ -46,7 +47,7 @@ fn tree(
         sort,
         open: open.into(),
         sep,
-        close,
+        close: close.into(),
         least,
         parts,
     }
@@ -59,7 +60,7 @@ impl Tree {
             out.push_str(if at == 0 { "" } else { self.sep });
             part.write(out);
         }
-        out.push_str(self.close);
+        out.push_str(&self.close);
     }
 
     pub fn text(&self) -> String {
@@ -1065,10 +1066,12 @@ pub(crate) struct Report {
 
 /// Words of a report (`report_error`, compiler/ml/typecore.ml and
 /// typetexp.ml), and the one that stands for them. The first that fits.
-pub(crate) const KINDS: [(&str, &str); 32] = [
+pub(crate) const KINDS: [(&str, &str); 34] = [
     // The walk writes no error for a declaration (`Stop::Error` of
     // walk/typetexp.rs): only that one is refused is compared.
     ("This type constructor,", "declaration"),
+    ("is not a variant type", "no variant"),
+    ("is not a subtype of", "subtype"),
     ("must occur on both sides", "or-pattern"),
     ("of this or-pattern has type", "or-clash"),
     ("is bound several times", "bound twice"),
