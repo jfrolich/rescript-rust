@@ -10647,8 +10647,8 @@ the reason under "The join".
   `newty more.desc` (826), which keeps `Some "r"`, where every other variable
   loses its name. `let g = (x: [< #A | #B] as 'r, y: 'r) => (x, y)` has type
   `(([< #A | #B] as 'r), 'r) => ('r, 'r)`; the kernel's instance has no `'r`.
-  This copy keeps it. `Graph::instance`, `Graph::copy`: owner R6b, the first
-  slice with a row in a scheme.
+  This copy keeps it, and so does `Checker::copy` since R6b
+  (`Checker::name_row_variable`).
 - *Today's shortcut for two nullary constructors of one path* accepted a member
   of a set above the other's level, where OCaml's `update_level` (2256) refuses
   it. Corrected (`gadt_instance_same_path_ambiguous.res`).
@@ -15802,11 +15802,14 @@ The decisions start at 140, so that R5b-5 and R5b-6 can count on from 109.
     unit declines there, never clashes. The trace is in `Coercion`, its text R8c's.
 151. **Schemes with an open row.** A template keeps the settable-cell of a field and the reference of an opened `Reither` tag, which each use must have
     for itself. The second use of a value captures; when the template has such a field or tag (`Checker::copies_rows`), this use and all later ones are copies
-    (`Scheme::template` is `ROWS`): a copy and an instance both take 1 step a node. Members are always copied. Decided while coding, in place of a bit and `instance_open`.
-152. **Declarations.** An object or variant below a parameter (`type t<'a> = [> #a] as 'a`, `constraint 'a = {"x": 'b}`) declines at first: the checks of 10.16 name a part
-    by its index, which a tag does not have. R6b takes it up after the annotations, with parts named by `Name`. Well-foundedness starts again below an object or a variant (`rec_ok`, typedecl.ml:953). Variance: `Rpresent` as the row; `Reither` with the
+    (`Scheme::template` is `ROWS`), and so for an open row, whose variable keeps its name (ctype.ml:826) in a copy only: a copy and an instance both take 1 step a node. Members are always copied. Decided while coding, in place of a bit and `instance_open`.
+152. **Declarations.** An object or variant below a parameter (`type t<'a> = [> #a] as 'a`, `constraint 'a = {"x": 'b}`) declines: the checks of 10.16 name a part
+    by its index, which a tag does not have. Counted: none of the 3,811 files of the application and of the 158 of the runtime declares one, only tests do. It stays declined (owner: none yet). Well-foundedness starts again below an object or a variant (`rec_ok`, typedecl.ml:953). Variance: `Rpresent` as the row; `Reither` with the
     lower bits taken off; a settable field invariant (1127-1152). `flows_of` gets the three rules in place of its assertion.
-153. **Publication** writes the rows with the pools `segment.rs` has. Who writes values is 10.23's; until it is there, manifests only.
+153. **Publication: nothing to build yet.** The only caller of `publish` is `bridge/from_old.rs`, which writes the rows of today's checker; the new checker has no writer,
+    of manifests or of values, before 10.23 has one. What that writer owes for rows: `publish` copies the `a` of an extended node as it is, so
+    `Extras::descriptors`, `variants`, `row_fields` and names go to the segment beside it; a settled `Reither` reference is written as what it
+    is settled to, for a published row has no reference slot; the cell of a field becomes a bit; `t#row` is a declaration of its own, before its group.
 
 **Frames.** One child at a time, slots in `WalkState::values`.
 

@@ -2162,6 +2162,7 @@ impl Checker {
                     }
                     // The references of a copied variant row (R3n).
                     super::segment::ExtraDescriptor::Variant(_) if self.extras.copying => {
+                        self.name_row_variable(node, first as u32);
                         self.copy_refs(Ty(index as u32), node, first as u32)
                     }
                     _ => {}

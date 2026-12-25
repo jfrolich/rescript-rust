@@ -559,7 +559,8 @@ const PATTERNS: &[(&str, Option<(ErrorKind, &str)>)] = &[
     ("type p = {x: int}\nlet f = x => switch x { | #a({x: 1}) => 1 | #a({x: _}) => 2 | #b => 3 }", None),
 ];
 
-/// Three and more uses of one value (decision 151), as [`EXPRESSIONS`].
+/// Three and more uses of one value (decision 151), and the names of row
+/// variables, which a copy keeps, as [`EXPRESSIONS`].
 const USES: &[(&str, Option<(ErrorKind, &str)>)] = &[
     // Uses, settled in a later use.
     ("let get = o => o[\"x\"]\nlet a = o => { o[\"x\"] = 1; get(o) }\nlet b = (o: {\"x\": int}) => get(o)\nlet c = (o: {\"x\": int}) => get(o)", None),
@@ -573,6 +574,18 @@ const USES: &[(&str, Option<(ErrorKind, &str)>)] = &[
     ("let f = x => switch x { | #a => 1 | #b => 2 }\nlet a = (x: [#a]) => f(x)\nlet b = (x: [#b]) => f(x)\nlet c = (x: [#a]) => f(x)\nlet d = (x: [#a | #b]) => f(x)", None),
     // Uses, still a tag it does not have.
     ("let f = x => switch x { | #a => 1 | #b => 2 }\nlet a = (x: [#a]) => f(x)\nlet b = (x: [#b]) => f(x)\nlet c = f(#c)", Some((ErrorKind::ExprTypeClash, "4:11-12"))),
+    // Names: named row.
+    ("let g = (x: [< #A | #B] as 'r, y: 'r) => (x, y)\nlet h = g", None),
+    // Names: the name first.
+    ("let g = (y: 'r, x: [< #A | #B] as 'r) => (x, y)\nlet h = g", None),
+    // Names: open row.
+    ("let g = (x: [> #A] as 'r) => x\nlet h = g\nlet i = g\nlet j = g", None),
+    // Names: a name used in two values.
+    ("let g = (x: [> #A] as 'r) => x\nlet h = (x: [> #B] as 'r) => x\nlet k = (g, h)", None),
+    // Names: instantiated beside a variable.
+    ("let g = (x: [> #A] as 'r, y: 'a) => (x, y)\nlet h = (z: 'r) => g(#A, z)", None),
+    // Names: through a record.
+    ("type t<'a> = {s: 'a}\nlet g = (x: t<[> #A] as 'r>) => x.s\nlet h = x => g(x)", None),
 ];
 
 /// Fixed types (decision 143) and the values made of them, as [`EXPRESSIONS`].

@@ -1412,10 +1412,11 @@ impl Checker {
         })
     }
 
-    /// Whether an instance of `template` would share what each copy of the type has
-    /// for itself: the cell of a field, or the reference of an `Either` tag
+    /// Whether an instance of `template` would lose what a copy of the type has: a
+    /// cell of its own for a field, a reference of its own for an `Either` tag
     /// ([`Checker::copy_refs`]), which a type of this unit has as nodes once its
-    /// row was opened. [`Checker::copy`] gives each its own. 1 step a node.
+    /// row was opened, or the name of a row's variable
+    /// ([`Checker::name_row_variable`]). 1 step a node.
     pub fn copies_rows(&self, template: Template) -> bool {
         let nodes = template.nodes as usize..(template.nodes + template.node_len) as usize;
         self.g.template_nodes[nodes].iter().any(|node| {
@@ -1425,11 +1426,12 @@ impl Checker {
                 && match self.extras.descriptors[node.a as usize] {
                     ExtraDescriptor::Field { .. } => true,
                     ExtraDescriptor::Variant(row) => {
-                        let fields = self.extras.variants[row as usize].fields;
-                        let fields = fields.start as usize..(fields.start + fields.len) as usize;
-                        self.extras.row_fields[fields]
-                            .iter()
-                            .any(|field| matches!(field.kind, RowFieldKind::Either { .. }))
+                        let row = self.extras.variants[row as usize];
+                        let fields = row.fields.start as usize..(row.fields.start + row.fields.len) as usize;
+                        !row.closed
+                            || self.extras.row_fields[fields]
+                                .iter()
+                                .any(|field| matches!(field.kind, RowFieldKind::Either { .. }))
                     }
                     ExtraDescriptor::Object
                     | ExtraDescriptor::Nil
@@ -3172,6 +3174,26 @@ impl Checker {
         let t2 = self.trace_row(base + 1..base + 2, true);
         self.extras.row_scratch.truncate(base);
         [t1, t2]
+    }
+
+    /// The variable a copied variant `node` ends in keeps the name of the one it
+    /// was copied from (`newty more.desc`, compiler/ml/ctype.ml:826); every other
+    /// variable loses it. Only a row can name that variable: the name of an
+    /// alias goes to it (`Btype.proxy`) and the alias is the row itself. Called
+    /// where [`Checker::copy_refs`] is, which says where the source is. O(1).
+    pub(super) fn name_row_variable(&mut self, node: Node, first: u32) {
+        let ExtraDescriptor::Variant(row) = self.extras.descriptors[node.a as usize] else {
+            unreachable!("a variant node");
+        };
+        let more = self.extras.variants[row as usize].more;
+        let more = self.g.repr(self.g.lists[(node.b + more) as usize]);
+        if more.0 >= first
+            && self.g.nodes[more.0 as usize].tag() == VAR
+            && let Some(source) = self.g.work.get((more.0 - first) as usize)
+        {
+            let name = self.g.nodes[source.0 as usize].a;
+            self.g.nodes[more.0 as usize].a = name;
+        }
     }
 
     /// The references of one variant node a copy made (`copy_row`,
