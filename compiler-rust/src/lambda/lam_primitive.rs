@@ -417,6 +417,17 @@ impl Primitive {
         matches!(self, Primitive::Psequand | Primitive::Psequor)
     }
 
+    /// The primitive that stands for this one in a hash of what
+    /// [`Primitive::eq_approx`] compares, when it is another: a field access
+    /// without the constructor of its arm. O(1); allocates nothing.
+    pub fn compared(&self) -> Option<Primitive> {
+        match self {
+            Primitive::Pfield(position, info) => Some(Primitive::Pfield(*position, info.compared())),
+            Primitive::Psetfield(position, info) => Some(Primitive::Psetfield(*position, info.compared())),
+            _ => None,
+        }
+    }
+
     /// Check if two primitives are approximately equal (for optimization).
     ///
     /// 1:1 port of `Lam_primitive.eq_primitive_approx`

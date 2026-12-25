@@ -391,16 +391,13 @@ fn a_conversion_is_linear() {
 /// Units with records, constructors, patterns and `switch`, over a library.
 #[test]
 fn converted_types_of_members_print_as_todays() {
-    let library = Library::new(&[
-        ("Shapes", &member_oracle::library()),
-        ("Thin", &member_oracle::thin()),
-        ("Again", member_oracle::AGAIN),
-    ]);
+    let units = member_oracle::units();
+    let library = Library::new(&units.each_ref().map(|(name, text)| (*name, text.as_str())));
     let mut compared = 0;
-    for opened in [false, true] {
+    for opens in [&[][..], &["Shapes"], &["Shapes", "Over"]] {
+        let opens: Vec<_> = opens.iter().map(|name| name.to_string()).collect();
         let cases = (0..1_500).map(member_oracle::generate);
-        let texts = cases.filter(|case| case.opened == opened);
-        let opens = vec!["Shapes".to_string(); usize::from(opened)];
+        let texts = cases.filter(|case| case.opens() == opens);
         compared += agreed(&library, &opens, texts.map(|case| case.items.text()));
     }
     println!("{compared} of 1500 compared");
@@ -519,19 +516,18 @@ fn compared_members(side: &mut NewSide, unit: &Unit<'_>, registry: &ModuleRegist
 /// another unit.
 #[test]
 fn a_member_has_the_description_of_its_row() {
-    let library = Library::new(&[
-        ("Shapes", &member_oracle::library()),
-        ("Thin", &member_oracle::thin()),
-        ("Again", member_oracle::AGAIN),
-    ]);
+    let units = member_oracle::units();
+    let library = Library::new(&units.each_ref().map(|(name, text)| (*name, text.as_str())));
     let mut side = library.worker();
     let mut compared = [0; 2];
     for seed in 0..1_500 {
         let case = member_oracle::generate(seed);
-        let opens = vec!["Shapes".to_string(); usize::from(case.opened)];
-        let unit = held(&mut side, &opens, &case.items.text(), |side, unit| {
-            compared_members(side, unit, &library.registry)
-        });
+        let unit = held(
+            &mut side,
+            &case.opens(),
+            &case.items.text(),
+            |side, unit| compared_members(side, unit, &library.registry),
+        );
         if let Ok([own, foreign]) = unit {
             compared[0] += own;
             compared[1] += foreign;

@@ -808,6 +808,43 @@ fn a_return_conditional_does_not_fold_over_a_statement_form() {
     compare(a, root);
 }
 
+/// `x && throw 1`, `x || throw 1`: the value of a throw is `undefined`, which is
+/// assigned behind it (compiler/core/lam_compile.ml:1856).
+#[test]
+fn a_throw_on_the_right_of_a_short_circuit_assigns_undefined() {
+    use crate::lambda::LamLoc;
+    use crate::lambda::lam_primitive::Primitive as P;
+    for kind in [P::Psequand, P::Psequor] {
+        let mut a = LamArena::new();
+        let x = a.var(Ident::new("x", 10, IdentFlags::NONE));
+        let one = a.const_(C::Int { i: 1, comment: None });
+        let thrown = a.prim_raw(P::Praise, &[one], LamLoc::NONE);
+        let root = a.prim_raw(kind, &[x, thrown], LamLoc::NONE);
+        compare(a, root);
+    }
+}
+
+/// `f({init(1); {let q = throw 2; init(q)}; 5})`: the sequence ends in the
+/// binding, which has no value of its own, and the call takes one.
+#[test]
+fn a_sequence_that_ends_in_a_binding_that_throws_has_a_value() {
+    use crate::lambda::lam_primitive::Primitive as P;
+    use crate::lambda::{ApInfo, LamLoc};
+    let mut a = LamArena::new();
+    let q = Ident::new("q", 10, IdentFlags::NONE);
+    let [one, two, five] = [1, 2, 5].map(|i| a.const_(C::Int { i, comment: None }));
+    let first = a.prim_raw(P::PinitMod, &[one], LamLoc::NONE);
+    let thrown = a.prim_raw(P::Praise, &[two], LamLoc::NONE);
+    let read = a.var(q);
+    let used = a.prim_raw(P::PinitMod, &[read], LamLoc::NONE);
+    let bound = a.let_(LetKind::Strict, q, thrown, used);
+    let tail = a.seq_raw(bound, five);
+    let argument = a.seq_raw(first, tail);
+    let f = a.var(Ident::new("f", 30, IdentFlags::NONE));
+    let root = a.apply_raw(f, &[argument], ApInfo { loc: LamLoc::NONE });
+    compare(a, root);
+}
+
 #[test]
 fn a_result_the_lowering_assigns_is_not_held_before_a_statement_argument() {
     // A:28 delay_safe reads C:404 `assignable`, the targets of level-L
@@ -985,9 +1022,7 @@ fn legacy_text_assigning(build: impl Fn(&mut LamArena) -> Lam, order: &[u8], ass
 /// The text of `program` after the passes `order` of the backend in use, by
 /// their numbers in THREE_TREES 11.4; 7 empties the declarations pass 3 left
 /// dead, as check mode does before it compares (`before`); 8 makes a dead
-/// declaration with an effect the statement of its value, as pass 3 does where
-/// it maps one: it does not map the function literals among the arguments of a
-/// call it inlines; 10 is pass 5 in a unit that preserves JSX.
+/// record rest the statement of its value; 10 is pass 5 in a unit that preserves JSX.
 fn legacy_passes(mut program: JsDepsProgram, order: &[u8], assignable: &ahash::AHashSet<Ident>) -> String {
     use crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass as flatten;
     use crate::lambda::js_shake::apply_js_shake_pass as shake;
@@ -1005,7 +1040,7 @@ fn legacy_passes(mut program: JsDepsProgram, order: &[u8], assignable: &ahash::A
                 program
             }
             8 => {
-                crate::lambda::js_pass_tailcall_inline::state_dead_effects(&mut program.program);
+                crate::lambda::js_pass_tailcall_inline::state_dead_rests(&mut program.program);
                 program
             }
             _ => unreachable!("pass number"),

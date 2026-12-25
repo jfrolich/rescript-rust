@@ -1510,7 +1510,7 @@ struct IncludeLocalization<'a> {
 /// What the last name of a path is. A module and a module type of one name are
 /// two items (`Subst.type_path`, `module_path` and `modtype_path`,
 /// compiler/ml/subst.ml:69-86).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PathNames {
     /// A type.
     Type,
