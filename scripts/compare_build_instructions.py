@@ -125,24 +125,7 @@ def callgrind(side, project, name, **more):
 
 
 def measure_more(base, head):
-    callgrind(head, head.project, "head-tests")
-    for items in (1000, 10000):
-        for kind in ("fun", "const"):
-            callgrind(head, generated(head, kind, items), f"head-{kind}-{items}")
-    callgrind(head, generated(head, "rec", 1000), "head-rec-1000")
-    # Check mode: the facts of both imports, and the texts of both roads.
-    texts = head.work_dir / "texts"
-    texts.mkdir()
-    env = dict(head.env, RESCRIPT_BACKEND="check", RESCRIPT_BACKEND_OXC=str(texts))
-    subprocess.run([head.exe, "clean", str(head.project)], env=env)
-    result = subprocess.run([head.exe, "build", str(head.project)], env=env, capture_output=True, text=True)
-    print("CHECK", result.returncode, (result.stdout + result.stderr)[-1500:], flush=True)
-    count = {kind: sum(f.is_file() for f in (texts / kind).rglob("*")) for kind in ("old", "new", "given-up")}
-    print("TEXTS", count, flush=True)
-    for f in sorted((texts / "given-up").rglob("*")):
-        if f.is_file():
-            print("GIVEN-UP", f.name, f.read_text()[:300], flush=True)
-    subprocess.run(["tar", "czf", str(head.work_dir / "texts.tgz"), "-C", str(texts), "."])
+    callgrind(head, generated(head, "rec", 10000), "head-rec-10000")
 
 
 def function_diff(base_file, head_file, limit):
