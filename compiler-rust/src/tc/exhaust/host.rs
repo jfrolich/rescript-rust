@@ -109,10 +109,8 @@ impl Host for Asked<'_, '_> {
         loc == NONE || self.walker.annot.arena.loc_ghost(LocIdx(loc))
     }
     fn constructor(&mut self, member: u32) -> (u32, u32) {
-        let (owner, position) = self.owner(member);
-        let c = &mut *self.walker.annot.c;
         // `A` of `type a = b = A | B` is `b`'s, also when `a` is private.
-        let owner = c.types.end_of(&mut c.g, owner);
+        let (owner, position) = self.walker.identity(member);
         self.walker.members_of(owner);
         (owner, position)
     }

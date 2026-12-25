@@ -599,10 +599,12 @@ impl<'a> Walker<'a> {
         // `check_duplicates` (2433-2446): at the second of them.
         let first = base + FIELDS;
         let mut mandatory = 0;
+        let mut before = NONE;
         for at in 0..fields.len() {
             let slot = first + 2 * at;
             let member = self.w.values[slot] & !FIELD_OPTIONAL;
-            if at != 0 && self.w.values[slot - 2] & !FIELD_OPTIONAL == member {
+            let position = self.label_position(member);
+            if std::mem::replace(&mut before, position) == position {
                 let label = &fields[self.w.values[slot + 1] as usize];
                 let name = self.decls.members[member as usize].name;
                 return Err(self.refuse(ErrorKind::LabelMultiplyDefined, label.lid.loc.0, name.0));
@@ -637,9 +639,9 @@ impl<'a> Walker<'a> {
     /// `unify_kept` (3150-3161) for each label of the type: the record spread has
     /// it, and a label that is not written has one type in both records.
     ///
-    /// 1 step a label and one instance or two of it. A type without parameters has
-    /// the same instance for every label, whose parts have no variable, so one says
-    /// it all: the first that is not written, which gives the record its spelling.
+    /// 1 step a label and one instance or two of it; a type without parameters
+    /// has the same instance for every label, whose parts have no variable, so the
+    /// first label that is not written says it all.
     fn unify_kept(
         &mut self,
         node: ExprIdx,
@@ -649,32 +651,25 @@ impl<'a> Walker<'a> {
     ) -> Result<(), Stop> {
         let base = self.w.frames.last().expect("a frame is open").base as usize;
         let from = self.instance_of(Ty(self.w.values[base + SOURCE]));
-        let run = self.members_of(owner);
-        let mut positions = 0..run.len;
-        if self.annot.c.types.info(owner).arity == 0 {
-            let written = self.w.values[base + FIELDS..].iter().step_by(2);
-            let kept = (run.first..run.first + run.len)
-                .zip(written)
-                .take_while(|&(member, &written)| written & !FIELD_OPTIONAL == member)
-                .count() as u32;
-            let one = if kept == run.len { 0 } else { kept };
-            positions = one..one + 1;
-        }
-        let mut slot = base + FIELDS + 2 * positions.start as usize;
-        for position in positions {
+        let same_instance = self.annot.c.types.info(owner).arity == 0;
+        let mut slot = base + FIELDS;
+        for position in 0..self.members_of(owner).len {
             #[cfg(test)]
             super::super::steps::tick();
             let member = self.member(owner, position)?;
             let (argument, record) = self.plain_label(member);
             self.unify_exp(source, from, record)?;
             let written = self.w.values.get(slot).copied().unwrap_or(NONE);
-            if written != NONE && written & !FIELD_OPTIONAL == member {
+            if written != NONE && self.label_position(written) == position {
                 slot += 2;
                 continue;
             }
             let (kept, record) = self.plain_label(member);
             self.unify_exp(node, argument, kept)?;
             self.unify_exp(node, whole, record)?;
+            if same_instance {
+                break;
+            }
         }
         Ok(())
     }

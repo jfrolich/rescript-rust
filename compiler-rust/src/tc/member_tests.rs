@@ -4,21 +4,29 @@
 use super::decl_oracle::{
     Library, NewSide, Verdict, todays_answer_opened, unit_of, without_positions,
 };
-use super::member_oracle::{AGAIN, Case, Report, generate, library, report, shrink};
+use super::exhaust::check::Found;
+use super::member_oracle::{self, Report, generate, report, shrink};
 use super::scope::{ARMED_MATCH, ARMED_OPEN, Key, Warning, WarningKind};
 use super::steps;
 use super::unit::{Opens, Unit};
 use super::walk::ErrorKind;
 use super::walk_oracle::{WAYS, Ways, new_values_of, values_of};
 use super::{Declined, Stop};
+use crate::cmi::cmi_format::read_cmi;
+use crate::cmi::sig_reader::SigReadContext;
+use crate::context::IdGenerator;
 use crate::parse_arena::{LocIdx, ParseArena};
 use crate::parser::ast::StructureItem;
 use crate::parser::module;
 use crate::parser::state::Parser;
+use crate::types::canonical_sig::canonical_signature;
+use crate::types::context::TypeContext;
+use std::sync::Arc;
 
 /// The printed types with a node that is written once and named again (`&4(..)`,
-/// then `@4`) written each time: whether two equal closed types are one node is
-/// free. A type inside itself keeps its name.
+/// then `@4`) written each time. Only for `Ways::number_values`, which no build uses:
+/// it forgets the expansions at each value, so it makes nodes that are one otherwise.
+/// Which nodes are one can be seen by a unit that uses the type.
 fn unshared(text: &str) -> String {
     fn read(text: &[u8], at: &mut usize, known: &mut Vec<Option<String>>, out: &mut String) {
         while let Some(&c) = text.get(*at) {
@@ -167,7 +175,11 @@ fn word(kind: ErrorKind) -> &'static str {
 
 impl Both {
     fn new() -> Both {
-        let library = Library::new(&[("Shapes", &library()), ("Again", AGAIN)]);
+        let library = Library::new(
+            &member_oracle::units()
+                .each_ref()
+                .map(|(name, text)| (*name, text.as_str())),
+        );
         let side = library.worker();
         Both { library, side }
     }
@@ -223,21 +235,49 @@ impl Both {
         }
     }
 
+    /// The warnings of the walk and of its matches in a unit it accepts: 8, 11, 12
+    /// and those of [`walk_warnings`], by number and place.
+    fn warnings_of(&mut self, text: &str, opens: &[String]) -> String {
+        let (arena, structure) = parse(text).expect("a program");
+        let unit = Unit {
+            opens: Opens {
+                nopervasives: true,
+                modules: opens,
+            },
+            ..unit_of(&arena, &structure)
+        };
+        let result = self.side.worker.walk(&unit, &mut self.side.units);
+        assert_eq!(result, Ok(()), "{text}");
+        let worker = &self.side.worker;
+        let rows = worker.scopes.warnings.iter().filter_map(|row| {
+            let number = match row.kind {
+                WarningKind::Match => match worker.w.found[row.a as usize] {
+                    Found::Partial(_) | Found::AllGuarded => 8,
+                    Found::UnusedMatch(_) => 11,
+                    Found::UnusedPattern(_) => 12,
+                    Found::Fragile(_) | Found::Unreachable | Found::Ambiguous(_) => return None,
+                },
+                WarningKind::UselessSpread => 23,
+                WarningKind::WildcardOfConstant => 28,
+                _ => return None,
+            };
+            Some(format!("{number} {}", place(&arena, row.loc)))
+        });
+        let rows = rows.collect::<Vec<_>>().join(", ");
+        self.side.worker.reset();
+        rows
+    }
+
     /// Both answers when they differ.
     fn differ(&mut self, text: &str, opens: &[String], ways: Ways) -> Option<(Answer, Answer)> {
         let (old, new) = (self.today(text, opens), self.new_answer(text, opens, ways));
         let same = match (&old, &new) {
-            (Answer::Values(old), Answer::Values(new)) => unshared(old) == unshared(new),
+            (Answer::Values(old), Answer::Values(new)) if ways.number_values => {
+                unshared(old) == unshared(new)
+            }
             (old, new) => old == new,
         };
         (!same).then_some((old, new))
-    }
-}
-
-fn opens(case: &Case) -> Vec<String> {
-    match case.opened {
-        true => vec!["Shapes".to_string()],
-        false => vec![],
     }
 }
 
@@ -282,7 +322,6 @@ fn members_of_one_name_in_another_unit() {
 #[test]
 fn a_spread_record_keeps_its_spelling() {
     let mut both = Both::new();
-    let opens = ["Shapes".to_string()];
     for (text, path) in [
         (
             "let v = {...{y: \"\", x: 2}, y: \"a\", Again.S.x: 1}",
@@ -301,9 +340,23 @@ fn a_spread_record_keeps_its_spelling() {
             "Again.S.r4",
         ),
         ("let v = {y: \"a\", Again.S.x: 1}", "Again.S.r4"),
+        // The first field in the order of the declaration names the type.
+        (
+            "let v = {...{y: \"\", x: 2}, Within.y: \"a\", Again.S.x: 1}",
+            "Shapes.r4",
+        ),
+        ("let v = {Within.y: \"a\", Again.S.x: 1}", "Again.S.r4"),
+        // A path does not see what is opened.
+        ("let v = {Within.q: \"a\", p: 1}", "Within.s1"),
+        ("let v = {q: \"a\", Within.p: 1}", "Within.s1"),
+        ("let v = {q: \"a\", p: 1}", "Over.s1"),
     ] {
-        let new = both.new_answer(text, &opens, Ways::default());
-        assert_eq!(new, both.today(text, &opens), "{text}");
+        let opens: &[String] = match path {
+            "Within.s1" | "Over.s1" => &["Shapes".to_string(), "Over".to_string()],
+            _ => &["Shapes".to_string()],
+        };
+        let new = both.new_answer(text, opens, Ways::default());
+        assert_eq!(new, both.today(text, opens), "{text}");
         let Answer::Values(values) = &new else {
             panic!("{text}: {new:?}");
         };
@@ -311,6 +364,98 @@ fn a_spread_record_keeps_its_spelling() {
             values.contains(&format!("value v: &0({path})")),
             "{text}: {values}"
         );
+    }
+}
+
+/// A label or a constructor written by two spellings of its type is one member: it
+/// is written twice, a case after it is unused, a match has it. OCaml's answers:
+/// accepted with the warnings of its matches and 23, or the place of its error.
+/// Wrong body: members compared by the numbers of their rows.
+#[test]
+fn two_spellings_of_a_type_have_one_member() {
+    let mut both = Both::new();
+    for (text, expected) in [
+        (
+            "let v = {Shapes.x: 1, Over.y: \"\", Again.S.y: \"\"}",
+            Err("1:35-43"),
+        ),
+        (
+            "let v = {Shapes.y: \"\", Over.x: 1, Within.x: 2, Again.S.x: 3}",
+            Err("1:35-42"),
+        ),
+        (
+            "let f = a => {...a, Over.x: 1, Shapes.x: 1}",
+            Err("1:32-39"),
+        ),
+        (
+            "let f = a => switch a { | {Shapes.x: 1, Over.y: _, Within.x: _} => 1 | _ => 2 }",
+            Err("1:28-35"),
+        ),
+        (
+            "let f = (a: Shapes.v1) => switch a { | Shapes.A => 1 | Over.A => 2 | Again.S.B(_) => 3 | Within.C(_, _) => 4 }",
+            Ok("11 1:56-61"),
+        ),
+        (
+            "let f = (a: Shapes.v1) => switch a { | Shapes.A | Within.A => 1 | Over.B(_) => 3 }",
+            Ok("8 1:27-82, 12 1:51-58"),
+        ),
+        (
+            "let f = (a: Shapes.v1) => switch a { | Shapes.A | Over.B(_) | Within.C(_, _) => 1 }",
+            Ok(""),
+        ),
+        (
+            "let f = a => switch a { | {Shapes.x: 1, y: _} => 1 | {Over.x: 1, y: \"a\"} => 2 | {Within.y: _} => 3 }",
+            Ok("11 1:54-72"),
+        ),
+        (
+            "let f = a => switch a { | {Shapes.x: 1, Over.y: \"a\"} => 1 | {Within.x: 1, Again.S.y: \"a\"} => 2 }",
+            Ok("8 1:14-96, 11 1:61-89"),
+        ),
+        (
+            "let f = a => switch a { | {Shapes.x: 1, y: \"a\"} | {Over.x: 1, Within.y: \"a\"} => 1 | _ => 2 }",
+            Ok("12 1:51-76"),
+        ),
+        (
+            "let v = {Over.y: \"\", Shapes.x: 1}
+let f = {...v, Within.x: 1, Again.S.y: \"\"}",
+            Ok("23 2:9-42"),
+        ),
+    ] {
+        let new = both.new_answer(text, &[], Ways::default());
+        assert_eq!(new, both.today(text, &[]), "{text}");
+        match (&new, expected) {
+            (Answer::Refused(report), Err(place)) => assert_eq!(report.place, place, "{text}"),
+            (Answer::Values(_), Ok(warnings)) => {
+                assert_eq!(both.warnings_of(text, &[]), warnings, "{text}")
+            }
+            _ => panic!("{text}: {new:?}"),
+        }
+    }
+}
+
+/// A field that is matched gives its type to `as` whatever its spelling, so `b` has a
+/// type of its own (compiler/ml/typecore.ml:639-656). OCaml accepts the first and
+/// refuses the second. Wrong body: the label looked for by the number of its row.
+#[test]
+fn a_matched_field_of_another_spelling_is_matched() {
+    let library = Library::new(&[
+        ("M", "type t<'a> = {n: int, k: option<'a>}"),
+        ("N", "module S = M"),
+    ]);
+    let side = library.worker();
+    let mut both = Both { library, side };
+    for (pattern, accepted) in [("{M.n: 1, N.S.k: None}", true), ("{M.n: 1}", false)] {
+        let text = format!(
+            "let f = x => switch x {{ | {pattern} as b => (b, x) | _ => ({{M.n: 1, k: None}}, x) }}
+let g = (x: M.t<int>): (M.t<string>, _) => f(x)"
+        );
+        let new = both.new_answer(&text, &[], Ways::default());
+        assert_eq!(new, both.today(&text, &[]), "{text}");
+        match (&new, accepted) {
+            (Answer::Values(_), true) => {}
+            (Answer::Refused(report), false) => assert_eq!(report.place, "2:44-47"),
+            _ => panic!("{text}: {new:?}"),
+        }
     }
 }
 
@@ -1105,7 +1250,7 @@ fn generated_units_agree() {
     let mut refused = std::collections::BTreeMap::new();
     for seed in from..from + count {
         let case = generate(seed);
-        let opens = opens(&case);
+        let opens = case.opens();
         let text = case.items.text();
         for ways in WAYS {
             let Some((old, new)) = both.differ(&text, &opens, ways) else {
@@ -1179,12 +1324,13 @@ fn write_units_for_ocaml() {
     let directory = std::path::Path::new(&directory);
     let write = |name: String, text: &str| std::fs::write(directory.join(name), text).unwrap();
     let mut both = Both::new();
-    write("Shapes.res".to_string(), &library());
-    write("Again.res".to_string(), AGAIN);
+    for (name, text) in member_oracle::units() {
+        write(format!("{name}.res"), &text);
+    }
     let mut list = String::new();
     for seed in from..from + count {
         let case = generate(seed);
-        let (opens, text) = (opens(&case), case.items.text());
+        let (opens, text) = (case.opens(), case.items.text());
         let new = both.new_answer(&text, &opens, Ways::default());
         let same = both.today(&text, &opens) == new;
         let place = match &new {
@@ -1194,14 +1340,24 @@ fn write_units_for_ocaml() {
             _ => "declined",
         };
         write(format!("U{seed}.res"), &text);
+        if let Answer::Values(_) = &new {
+            write(format!("U{seed}.warn"), &both.warnings_of(&text, &opens));
+        }
         let mut texts = vec![(format!("U{seed}"), text)];
         if let Answer::Values(values) = &new {
+            write(format!("P{seed}.new"), values);
             let names: Vec<&str> = values
                 .lines()
                 .filter_map(|line| line.strip_prefix("value ")?.split(':').next())
                 .collect();
             if !names.is_empty() {
-                let probe = format!("{}\nlet probe: int = ({})\n", texts[0].1, names.join(", "));
+                // Two items: a tuple that is written where an `int` is expected has
+                // the type `('a, 'b)` in the report.
+                let probe = format!(
+                    "{}\nlet probe = ({})\nlet probed: int = probe\n",
+                    texts[0].1,
+                    names.join(", ")
+                );
                 write(format!("P{seed}.res"), &probe);
                 texts.push((format!("P{seed}"), probe));
             }
@@ -1212,11 +1368,69 @@ fn write_units_for_ocaml() {
                 format!("{name}.today"),
                 &said.map_or_else(|text| text, |_| String::new()),
             );
-            let (opened, same) = (u8::from(case.opened), u8::from(same));
+            let opened = if opens.is_empty() {
+                "-".to_string()
+            } else {
+                opens.join(",")
+            };
+            let same = u8::from(same);
             list += &format!("{name} {opened} {same} {place}\n");
         }
     }
     write("list.txt".to_string(), &list);
+}
+
+/// The interfaces OCaml published for the units in the directory `TC_UNITS`
+/// against what each checker says of the unit's values, to the node: which types
+/// of a value are one node can be seen by a unit that uses it.
+#[test]
+#[ignore = "reads files of a run of OCaml"]
+fn interfaces_of_ocaml_agree() {
+    let directory = std::env::var("TC_UNITS").expect("TC_UNITS names a directory");
+    let shown: usize = std::env::var("TC_SHOW").map_or(3, |shown| shown.parse().unwrap());
+    let directory = std::path::Path::new(&directory);
+    let mut both = Both::new();
+    let (mut same, mut today, mut new) = (0, 0, 0);
+    for line in std::fs::read_to_string(directory.join("list.txt"))
+        .unwrap()
+        .lines()
+    {
+        let mut words = line.split(' ');
+        let (name, opens) = (words.next().unwrap(), words.next().unwrap());
+        let file = directory.join(format!("{name}.cmi"));
+        if !name.starts_with('U') || !file.exists() {
+            continue;
+        }
+        let opens: Vec<String> = match opens {
+            "-" => vec![],
+            opens => opens.split(',').map(String::from).collect(),
+        };
+        let text = std::fs::read_to_string(directory.join(format!("{name}.res"))).unwrap();
+        let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
+        let read = read_cmi(file.to_str().unwrap()).expect("an interface");
+        let read = SigReadContext::new(&ctx).read_signature(&read.cmi_sign);
+        let read = canonical_signature(&ctx, name, &read, None, None);
+        let ocaml = Answer::Values(without_positions(&values_of(&read)));
+        let answers = [
+            both.today(&text, &opens),
+            both.new_answer(&text, &opens, Ways::default()),
+        ];
+        let agree = answers.each_ref().map(|answer| *answer == ocaml);
+        same += u32::from(agree == [true, true]);
+        today += u32::from(!agree[0]);
+        new += u32::from(!agree[1]);
+        if !agree[1] && new as usize <= shown {
+            println!(
+                "---- {name} {opens:?}\n{text}ocaml {ocaml:?}\ntoday {:?}\nnew   {:?}",
+                answers[0], answers[1]
+            );
+        }
+        if !agree[0] {
+            println!("today differs: {name}, new differs: {}", !agree[1]);
+        }
+    }
+    println!("{same} as OCaml, today differs in {today}, new in {new}");
+    assert_eq!(new, 0);
 }
 
 // ---------------------------------------------------------------------------

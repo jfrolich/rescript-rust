@@ -131,17 +131,20 @@ enum Of {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum From {
     Unit,
-    Library,
-    /// By the other unit's alias of the library.
-    Alias,
+    /// The library, by a row of [`SPELLINGS`].
+    Library(usize),
 }
+
+/// The ways to one type of the library: by itself, by an alias of it, by a unit
+/// that declares each type equal to it, by an alias of that one, and by a unit that
+/// includes it.
+const SPELLINGS: [&str; 5] = ["Shapes.", "Again.S.", "Over.", "Aside.O.", "Within."];
 
 impl From {
     fn prefix(self) -> &'static str {
         match self {
             From::Unit => "",
-            From::Library => "Shapes.",
-            From::Alias => "Again.S.",
+            From::Library(spelling) => SPELLINGS[spelling],
         }
     }
 }
@@ -331,7 +334,7 @@ fn applied(ty: &Of, args: &[Of]) -> Of {
 }
 
 /// The text of the library, a declaration a line.
-pub(crate) fn library() -> String {
+fn library() -> String {
     let mut out = String::new();
     for row in 0..DECLARED.len() {
         out += &declaration(row);
@@ -340,8 +343,28 @@ pub(crate) fn library() -> String {
     out
 }
 
-/// The unit with an alias of it.
-pub(crate) const AGAIN: &str = "module S = Shapes\n";
+/// The units the generated ones are compiled against, in order: the library and
+/// the others of [`SPELLINGS`].
+pub(crate) fn units() -> [(&'static str, String); 5] {
+    let over = (0..DECLARED.len()).map(|row| {
+        let Declared { head, body, .. } = &DECLARED[row];
+        // What it is declared equal to is said once.
+        let body = body.split_once(" = ").map_or(*body, |(_, body)| body);
+        let body = match body_of(row, From::Unit) {
+            Body::Same(_) => String::new(),
+            Body::Variant(_) | Body::Record(_) => format!(" = {body}"),
+        };
+        let rec = if head.starts_with("deep") { "rec " } else { "" };
+        format!("type {rec}{head} = Shapes.{head}{body}\n")
+    });
+    [
+        ("Shapes", library()),
+        ("Again", "module S = Shapes\n".to_string()),
+        ("Over", over.collect()),
+        ("Aside", "module O = Over\n".to_string()),
+        ("Within", "include Shapes\n".to_string()),
+    ]
+}
 
 fn declaration(row: usize) -> String {
     let Declared { head, body, .. } = &DECLARED[row];
@@ -355,8 +378,14 @@ fn declaration(row: usize) -> String {
 pub(crate) struct Case {
     /// Its items, one a line.
     pub items: Tree,
-    /// It is compiled with `-open Shapes`.
-    pub opened: bool,
+    /// The units it is compiled with an `-open` of.
+    pub opens: &'static [&'static str],
+}
+
+impl Case {
+    pub fn opens(&self) -> Vec<String> {
+        self.opens.iter().map(|unit| unit.to_string()).collect()
+    }
 }
 
 struct Maker {
@@ -366,6 +395,9 @@ struct Maker {
     /// The rows the unit has declared.
     own: Vec<usize>,
     opened: bool,
+    /// The rows of [`SPELLINGS`] the unit uses. A type of `Over` is reached by the
+    /// alias only in a unit that has no `Over` here.
+    ways: Vec<usize>,
     /// One in how many choices is a fault; 0: none.
     faults: u64,
     names: usize,
@@ -384,6 +416,12 @@ impl Maker {
 
     fn pick(&mut self, count: usize) -> usize {
         self.rng.below(count as u64) as usize
+    }
+
+    /// A way to a type of the library that the unit uses.
+    fn way(&mut self) -> From {
+        let at = self.pick(self.ways.len());
+        From::Library(self.ways[at])
     }
 
     /// A name for a value; one in ten hides another.
@@ -415,11 +453,7 @@ impl Maker {
     /// A type of the unit, more often than one of the library.
     fn named(&mut self, depth: u32) -> Of {
         let (row, from) = if self.own.is_empty() || self.one_in(3) {
-            let from = if self.one_in(3) {
-                From::Alias
-            } else {
-                From::Library
-            };
+            let from = self.way();
             (self.pick(DECLARED.len()), from)
         } else {
             let at = self.pick(self.own.len());
@@ -437,7 +471,11 @@ impl Maker {
     fn member(&mut self, name: &str, from: From) -> String {
         let bare = match from {
             From::Unit => !self.fault(),
-            From::Library | From::Alias => self.one_in(if self.opened { 2 } else { 4 }),
+            From::Library(_) => self.one_in(if self.opened { 2 } else { 4 }),
+        };
+        let from = match from {
+            From::Library(_) => self.way(),
+            From::Unit => From::Unit,
         };
         let prefix = match (bare, from) {
             (true, _) => "",
@@ -648,8 +686,10 @@ impl Maker {
                 vec![value],
             ));
             if self.fault() {
-                let again = fields[fields.len() - 1].clone();
-                fields.push(again);
+                // The same label again, by another way to it.
+                let again = fields[fields.len() - 1].parts.clone();
+                let name = self.member(&label.name, from);
+                fields.push(tree(Part, format!("{name}: {mark}"), "", "", 1, again));
             }
         }
         for at in (1..fields.len()).rev() {
@@ -696,7 +736,9 @@ impl Maker {
         let mut parts = vec![pattern];
         if !last && self.one_in(6) {
             let guard = self.value(&Of::Bool, depth.min(1));
-            parts.push(tree(Part, " if ", "", "", 1, vec![guard]));
+            // In parentheses: a last case that gives a tuple would be read as the
+            // parameters of a function, up to the arrow of this one.
+            parts.push(tree(Part, " if (", "", ")", 1, vec![guard]));
         }
         let body = self.value(ty, depth);
         self.known.truncate(mark);
@@ -844,7 +886,7 @@ impl Maker {
                         fields.push(tree(Part, open, "", "", 1, vec![pattern]));
                         if self.faults != 0 && self.one_in(40) {
                             let any = leaf(Pattern, "_");
-                            let open = format!("{}: ", label.name);
+                            let open = format!("{}: ", self.member(&label.name, *from));
                             fields.push(tree(Part, open, "", "", 1, vec![any]));
                         }
                     }
@@ -956,16 +998,27 @@ fn constructed(sort: Sort, name: String, parts: Vec<Tree>, doubled: bool) -> Tre
 }
 
 /// The unit of a seed. Three in five have faults, one in 25 choices to one
-/// in 400; one in three is compiled with the library opened.
+/// in 400; two in five are compiled with the library opened, half of them with a
+/// re-export of it too. Each uses one to five ways to the types of the library, and
+/// any of them for any member.
 pub(crate) fn generate(seed: u64) -> Case {
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let faults = [0, 0, 400, 60, 25][rng.below(5) as usize];
-    let opened = rng.below(3) == 0;
+    let opens: &[&str] = match rng.below(5) {
+        0 => &["Shapes"],
+        1 => &["Shapes", "Over"],
+        _ => &[],
+    };
+    let mut ways: Vec<usize> = (0..SPELLINGS.len()).collect();
+    for _ in 0..rng.below(SPELLINGS.len() as u64) {
+        ways.remove(rng.below(ways.len() as u64) as usize);
+    }
     let mut maker = Maker {
         rng,
         known: Vec::new(),
         own: Vec::new(),
-        opened,
+        opened: !opens.is_empty(),
+        ways,
         faults,
         names: 0,
     };
@@ -981,7 +1034,7 @@ pub(crate) fn generate(seed: u64) -> Case {
     }
     Case {
         items: tree(Part, "", "\n", "\n", 0, items),
-        opened,
+        opens,
     }
 }
 

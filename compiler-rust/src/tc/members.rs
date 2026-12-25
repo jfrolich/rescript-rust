@@ -12,6 +12,7 @@ use super::foreign::Named;
 use super::graph::{CONSTR, Graph, NONE, Ty};
 use super::name_table::Name;
 use super::names::{ModuleShape, PathError, PathErrorKind, TypeTarget};
+use super::pattern::FIELD_OPTIONAL;
 use super::scope::{
     Binder, BinderKind, Candidates, Found, Key, Namespace, OPEN_OVERRIDE, ResolvedKind, TableId,
     UNIT_MASK, Warning, WarningKind,
@@ -437,6 +438,25 @@ impl<'a> Walker<'a> {
         let result = self.decls.members[member as usize].result;
         let owner = self.node_of(result).a;
         (owner, member - self.members_of(owner).first)
+    }
+
+    /// Which member of all it is: the type its declaration ends at
+    /// ([`TypeTable::end_of`]) and the position there. Each spelling of a type
+    /// (`M.t`, by an alias of `M`, a re-export) has a run of rows of its own, so
+    /// two rows can be one member and are never compared by their numbers.
+    /// O(manifests of the type).
+    pub fn identity(&mut self, member: u32) -> (u32, u32) {
+        let (owner, position) = self.owner(member);
+        let c = &mut *self.annot.c;
+        (c.types.end_of(&mut c.g, owner), position)
+    }
+
+    /// `lbl_pos`: which label of its record it is. It is [`Walker::identity`] for
+    /// the labels of one expression or pattern once each was unified with its
+    /// type, and all that OCaml compares (compiler/ml/typecore.ml:1233, 2440,
+    /// 3155). O(1).
+    pub fn label_position(&mut self, field: u32) -> u32 {
+        self.owner(field & !FIELD_OPTIONAL).1
     }
 
     /// How many arguments the constructor of `owner` at `position` has, used or
