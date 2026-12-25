@@ -880,7 +880,7 @@ impl Replayed {
 /// is its free list with the binder of its declaration merged in, in
 /// `Ident`'s order; for `ETA` the binder is named before the reservation;
 /// `Tables::reserve` each, the binder named, `Tables::enter`; unless `ETA`,
-/// the parameters (not the first one of a method without `FIRST_READ`) and
+/// the parameters (the first one of a method last, and only with `FIRST_READ`) and
 /// the body's list; `Tables::leave`.
 ///
 /// The function literals of a statement are found by one descent of its
@@ -1510,11 +1510,12 @@ impl<B: JsStmt> Replay<'_, '_, B> {
         }
         let function = self.bir.function(info.function);
         let method = function.flags & crate::bir::FuncHeader::METHOD != 0;
-        for i in 0..function.params.len() {
-            if i == 0 && method && info.flags & ScopeRow::FIRST_READ == 0 {
-                continue;
-            }
+        for i in usize::from(method)..function.params.len() {
             self.name(self.bir.function_parameter(info.function, i));
+        }
+        // `this` is named after the arguments (js_dump.ml:443-456).
+        if method && info.flags & ScopeRow::FIRST_READ != 0 {
+            self.name(self.bir.function_parameter(info.function, 0));
         }
         self.open(list, changed, row);
         true
