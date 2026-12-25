@@ -91,17 +91,17 @@ pub enum ExternalArityInfo {
 }
 
 impl ExternalArityInfo {
-    /// The arity of the field `name` at `index` (lam_arity_analysis.ml:57-71).
+    /// The arity of `field` (lam_arity_analysis.ml:57-71).
     /// Cost: that of `TagInfo::field_at`.
-    pub(crate) fn field(&self, index: i32, name: Option<&str>) -> Arity {
+    pub(crate) fn field(&self, field: crate::lambda::lam_compat::FieldRef<'_>) -> Arity {
         use crate::lambda::lam_tag_info::FieldAt;
         match self {
             Self::Single(_) => Arity::na(),
-            Self::Submodule(arities) => usize::try_from(index)
+            Self::Submodule(arities) => usize::try_from(field.position)
                 .ok()
                 .and_then(|index| arities.get(index).cloned())
                 .unwrap_or_else(Arity::na),
-            Self::Record(tag, arities) => match tag.field_at(index, name, arities.len()) {
+            Self::Record(tag, arities) => match tag.field_at(field, arities.len()) {
                 FieldAt::Written(element) => arities[element].clone(),
                 // The constant `None` in OCaml's block.
                 FieldAt::NotWritten => Arity::non_function(),
