@@ -16,8 +16,10 @@
 //! module's signature, with the modules around it ([`EnclosingModule`]).
 //!
 //! What takes a signature of another unit elsewhere (`include`, `module type
-//! of`) makes these paths local again. That loses nothing: a unit cannot write
-//! its own name, so a path of a unit inside itself comes from here.
+//! of`) makes these paths local again. That loses nothing for a unit, which
+//! cannot write its own name. A module of a recursive group can: `M.t` inside
+//! `M` is another name than `t`, and both are `Unit.M.t` here. Such a module
+//! is read from the signature as written (`recursive_module_signature`).
 
 use std::cell::OnceCell;
 use std::rc::Rc;
@@ -73,14 +75,16 @@ pub(crate) fn qualify_enclosing_names_of_body(
     qualify_from(Work::Module(sig, *path), around, true, ctx);
 }
 
-/// [`qualify_enclosing_names`] of the result of a functor declared in
-/// `around`.
-pub(crate) fn qualify_enclosing_names_of_result(
-    result: &mut ModuleType,
+/// Give the names in `module_type`, written in `around`, that a module around
+/// it binds their paths; what `module_type` itself binds stays an identifier,
+/// at every depth. For the result of a functor, and for a module read as its
+/// own declaration.
+pub(crate) fn qualify_enclosing_names_around(
+    module_type: &mut ModuleType,
     around: &EnclosingModule,
     ctx: &TypeContext,
 ) {
-    qualify_from(Work::Body(result, 0), Some(around), true, ctx);
+    qualify_from(Work::Body(module_type, 0), Some(around), true, ctx);
 }
 
 fn qualify_from(
