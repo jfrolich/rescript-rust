@@ -717,7 +717,7 @@ impl<'a> Builder<'a> {
         for (case, at) in node.cases.iter().zip(blocks_of(src)) {
             let len = self.nested_at(at).len();
             let test = case.test.clone_in(self.ast.allocator());
-            let copy = SwitchCase::new(SPAN, test, case.consequent.clone_in(self.ast.allocator()), &self.ast);
+            let copy = SwitchCase::new(case.span, test, case.consequent.clone_in(self.ast.allocator()), &self.ast);
             copy.node_id.set(NodeId::from_usize(self.nested.len()));
             self.nested.push(all.part(from, len));
             cases.push(copy);

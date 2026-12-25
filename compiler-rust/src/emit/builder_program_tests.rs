@@ -812,7 +812,7 @@ fn a_position_stays_with_its_node() {
     b.locate(&mut literal, span);
     b.write_arrow(&mut literal.expr, Arrow::Block(List::EMPTY));
     assert_eq!(literal.expr.span(), span);
-    let mut literal = b.plain(0, List::EMPTY);
+    let mut literal = b.plain(1, List::EMPTY);
     b.locate(&mut literal, span);
     let mut statement = b.declare(5, 0, Some(literal));
     b.locate_statement(&mut statement, Span::new(6, 8));
