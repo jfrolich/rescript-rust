@@ -16201,6 +16201,15 @@ offer_unit_to_checker
 160. **The bridge gives the value `check` gives**, and `finish` is one for both. On the new
     road `finish` skips what the new checker has done itself: `check_js_names`,
     `check_nongen_schemes`, the usage checks, and freezing the signature.
+
+    *Built so far* (`driver::take_new_road`, `bridge/rows.rs`): a unit of declarations and
+    externals, and an interface. `finish` skips nothing yet: it does those checks again, on the
+    signature that `to_old::own_signature` reads back from the segment, and publishes it by
+    today's road. So the segment is made and is not yet what the registry gets (163).
+    A unit `finish` refuses before its output is visible goes down the old road, which writes
+    the text; it is logged as `tc-left`, one compiled this way as `tc-compiled`. Not offered are
+    the callers that write a typed tree or give it to a tool, and a compile that reads one
+    (`driver::reads_whole_tree`).
 161. **The worker holds the unit until its rows are read.** `bridge::units::check_unit`
     gets a continuation with the `Checked` and the `Segment`. It ends before
     `finish` starts, so no worker is borrowed while a unit is lowered.
@@ -16300,7 +16309,9 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
     `FIRST_STAMP` plus the place in the signature goes). For order by stamp is seen by:
     `Ord for Ident`, so `IdentSet` in `matching.rs` (the variables of an or-pattern become the
     parameters of its exit) and every `BTreeSet<Ident>` of free variables;
-    `ext_ident_cmp` in `lam_compile.rs`. Numbering the exports first would turn `let x = 1; let x = 2`
+    `ext_ident_cmp` in `lam_compile.rs`. In the unit's own compile they are in the range of the
+    unit being compiled (`ident::UNIT_STAMP_OFFSET`), or a loaded unit's own `t` would be the
+    same identifier; the declarations read back from the segment get it as well. Numbering the exports first would turn `let x = 1; let x = 2`
     round. A generator with shadowed names, exported and not, is part of step B.
 168. **A type is converted when the table above names it**, once a node of the unit's
     graph, by a queue, into the context of `finish`. Two readers of one node get one

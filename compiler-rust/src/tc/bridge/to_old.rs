@@ -240,7 +240,16 @@ impl Output {
 /// Panics on a segment `from_old` could not have made: a link node, a
 /// reference outside its pool or template, or a row of the wrong shape.
 pub fn to_old(segment: &Segment) -> Output {
-    run(segment).0
+    run(segment, false).0
+}
+
+/// The signature of the unit being compiled, for the rest of its own compile:
+/// [`to_old`] with the unit's identifiers in the range they have there
+/// ([`crate::ident::UNIT_STAMP_OFFSET`]) and nodes of its own in `ctx`. Cost: that
+/// of `to_old` and `import_private_publication`.
+pub(crate) fn own_signature(segment: &Segment, ctx: &crate::types::TypeContext) -> Signature {
+    let output = run(segment, true).0;
+    crate::cmi::portable_types::import_private_publication(&output.published, ctx)
 }
 
 /// Test builds count the old nodes made; the count is not a step.
@@ -255,12 +264,13 @@ struct Visits {
 /// metadata is rebuilt iteratively. Space is O(segment pools + old output);
 /// cell identities use one bulk atomic reservation, labels reuse cached names.
 /// Returns the test-only number of old nodes made alongside the publication.
-fn run(segment: &Segment) -> (Output, Visits) {
+/// `own`: the identifiers the unit binds are those of the unit being compiled.
+fn run(segment: &Segment, own: bool) -> (Output, Visits) {
     let unit = segment
         .signature
         .unit
         .expect("a converted segment names its unit");
-    let mut rebuild = Rebuild::new(segment);
+    let mut rebuild = Rebuild::new(segment, own);
     rebuild.locations();
     rebuild.paths();
     rebuild.layouts();
@@ -347,6 +357,7 @@ enum SigTask {
 
 struct Rebuild<'s> {
     seg: &'s Segment,
+    own: bool,
     pools: &'s SignaturePools,
     /// Every segment string, validated once.
     strs: Vec<&'s str>,
@@ -386,7 +397,7 @@ struct Rebuild<'s> {
 impl<'s> Rebuild<'s> {
     /// O(strings + bytes + unresolved components log unresolved components):
     /// validate strings once and reserve missing-name diagnostic indices.
-    fn new(seg: &'s Segment) -> Self {
+    fn new(seg: &'s Segment, own: bool) -> Self {
         let pools = &seg.signature;
         let strs: Vec<&'s str> = pools
             .strings
@@ -411,6 +422,7 @@ impl<'s> Rebuild<'s> {
         let template_slots = seg.template_lists.len() + seg.lists.len();
         Self {
             seg,
+            own,
             pools,
             names: vec![None; strs.len()],
             strs,
@@ -510,9 +522,13 @@ impl<'s> Rebuild<'s> {
     fn ident(&mut self, row: u32) -> Ident {
         let row = self.pools.identifiers[row as usize];
         let flags = u8::try_from(row.flags).expect("identifier flags fit a byte");
+        let stamp = match self.own && row.stamp >= crate::tc::publication::FIRST_STAMP {
+            true => crate::ident::unit_stamp(row.stamp),
+            false => row.stamp,
+        };
         Ident::new(
             self.name(row.name),
-            row.stamp,
+            stamp,
             IdentFlags::from_bits_truncate(flags),
         )
     }

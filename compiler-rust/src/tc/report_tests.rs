@@ -11,7 +11,7 @@ use crate::driver::{CompilerOptions, compile_source_in_process};
 use crate::parse_arena::{LocIdx, ParseArena};
 
 /// The warnings whose rows `Worker::check_unit` makes and whose text is built.
-const RAISED: &str =
+pub(super) const RAISED: &str =
     "-a+3+8+9+11+12+20+23+26+27+28+30+32+33+34+37+38+39+43+44+45+52+56+57+60+111";
 
 /// `line:first-last` as both compilers print it.
@@ -85,7 +85,7 @@ fn todays_reports(library: &Library, opens: &[String], text: &str) -> Vec<String
         .collect()
 }
 
-const OLD: &str = "\
+pub(super) const OLD: &str = "\
 @deprecated(\"t gone\") type t = int
 @deprecated type p<'a> = array<'a>
 type v = A | @deprecated(\"c gone\") B(int) | @deprecated({migrate: 1}) C | @deprecated({reason: \"r\", migrate: 1}) D
@@ -121,7 +121,7 @@ module Dr = {
 ";
 
 /// The programs, and how many warnings each has.
-const PROGRAMS: &[(&str, usize)] = &[
+pub(super) const PROGRAMS: &[(&str, usize)] = &[
     ("let a = Old.v", 1),
     ("let a = v", 1),
     ("let a = moved", 1),

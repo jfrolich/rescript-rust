@@ -1,0 +1,372 @@
+//! The typed tree of a checked unit, as the rest of today's compile reads it (R5c,
+//! CHECKER_REWRITE.md 10.24, decisions 160 and 164 to 169). Syntax comes from the
+//! parse tree, facts from the worker, declarations from the publication.
+
+use super::super::names::READ;
+use super::super::scope::{BinderKind, Scopes};
+use super::super::segment::Segment;
+use super::super::unit::{Checked, Item, Items, Unit, exported};
+use super::members::external;
+use super::to_old::own_signature;
+use super::types::Types;
+use crate::parse_arena::{LocIdx, Located, ParseArena};
+use crate::parser::ast::{self, RecFlag};
+use crate::types::context::TypeContext;
+use crate::types::decl::{
+    ConstructorArguments, Signature, SignatureItem, TypeDeclaration, TypeKind, ValueDescription,
+};
+use crate::types::env::Env;
+use crate::types::type_expr::TypeExprRef;
+use crate::types::typecore::TypeCheckContext;
+use crate::types::typedtree::{
+    EnvRef, Structure, StructureItem, StructureItemDesc, TCoreTypeIdx, TypedArena,
+    TypedConstructorArguments, TypedConstructorDeclaration, TypedCoreType, TypedCoreTypeDesc,
+    TypedLabelDeclaration, TypedSignature, TypedSignatureItem, TypedSignatureItemDesc,
+    TypedTypeDeclaration, TypedTypeKind, TypedValueDescription,
+};
+
+/// What today's checker gives for a unit.
+pub(crate) trait Tree: Sized {
+    /// `items` are those of the unit, `signature` what they declare in their order,
+    /// one that a later one hides too; `env` is the environment after them.
+    fn new(arena: &mut TypedArena, items: Vec<TypedItem>, signature: Signature, env: Env) -> Self;
+}
+
+/// An item of either kind of unit.
+pub(crate) struct TypedItem {
+    desc: ItemDesc,
+    loc: LocIdx,
+}
+
+enum ItemDesc {
+    Types(RecFlag, Vec<TypedTypeDeclaration>),
+    Value(TypedValueDescription),
+    Attribute(ast::Attribute),
+}
+
+impl Tree for (Structure, Env) {
+    fn new(arena: &mut TypedArena, items: Vec<TypedItem>, signature: Signature, env: Env) -> Self {
+        let mut typed = Vec::with_capacity(items.len());
+        for item in items {
+            typed.push(StructureItem {
+                str_desc: match item.desc {
+                    ItemDesc::Types(recursive, types) => {
+                        StructureItemDesc::Tstr_type(recursive, types)
+                    }
+                    ItemDesc::Value(value) => {
+                        StructureItemDesc::Tstr_primitive(arena.push_value_description(value))
+                    }
+                    ItemDesc::Attribute(attribute) => StructureItemDesc::Tstr_attribute(attribute),
+                },
+                str_loc: item.loc,
+                str_env: EnvRef(0),
+            });
+        }
+        let structure = Structure {
+            str_items: arena.push_structure_items(typed),
+            str_type: signature,
+            str_final_env: EnvRef(0),
+        };
+        (structure, env)
+    }
+}
+
+impl Tree for TypedSignature {
+    fn new(arena: &mut TypedArena, items: Vec<TypedItem>, _: Signature, _: Env) -> Self {
+        let mut typed = Vec::with_capacity(items.len());
+        for item in items {
+            typed.push(TypedSignatureItem {
+                sig_desc: match item.desc {
+                    ItemDesc::Types(recursive, types) => {
+                        TypedSignatureItemDesc::Tsig_type(recursive, types)
+                    }
+                    ItemDesc::Value(value) => {
+                        TypedSignatureItemDesc::Tsig_value(arena.push_value_description(value))
+                    }
+                    ItemDesc::Attribute(attribute) => {
+                        TypedSignatureItemDesc::Tsig_attribute(attribute)
+                    }
+                },
+                sig_env: EnvRef(0),
+                sig_loc: item.loc,
+            });
+        }
+        TypedSignature {
+            sig_items: arena.push_signature_items(typed),
+        }
+    }
+}
+
+/// Whether the unit is compiled from its rows, asked before anything of it is made:
+/// [`tree`] cannot decline. A unit with a warning is not (decision 162), and one with an
+/// expression not yet. 1 step an item, and `Checked::report`.
+pub(crate) fn has_tree(checked: &Checked<'_>, unit: &Unit<'_>) -> bool {
+    let without_expressions = (0..unit.items.len()).all(|at| {
+        #[cfg(test)]
+        crate::tc::steps::tick();
+        !matches!(
+            unit.items.item(unit.arena, at),
+            Item::Values(..) | Item::Evaluated(..)
+        )
+    });
+    without_expressions
+        && checked
+            .report(unit)
+            .is_ok_and(|warnings| warnings.is_empty())
+}
+
+/// The tree of the unit held, for which [`has_tree`] said yes, and `segment` its
+/// publication. `env` is the environment the unit starts with. `check` is a context whose
+/// identifiers start at `types::next_stamp`. The units the unit read are loaded in it
+/// as well (decision 165).
+///
+/// Cost: `own_signature`; 1 step an item, a declaration, a member and a type of one; a unit
+/// read is one lookup.
+pub(crate) fn tree<T: Tree>(
+    checked: &mut Checked<'_>,
+    unit: &Unit<'_>,
+    segment: &Segment,
+    check: &mut TypeCheckContext<'_>,
+    mut env: Env,
+) -> T {
+    let ctx = check.type_ctx;
+    load_units(&checked.scopes, check);
+    let mut published = own_signature(segment, ctx).into_iter();
+    let mut signature = Vec::with_capacity(published.len());
+    let mut items = Vec::with_capacity(unit.items.len());
+    let (mut types, held) = Types::split(checked.worker(), ctx);
+    let (mut ends, mut arities) = (held.values.iter(), held.w.arities.iter());
+    for at in 0..unit.items.len() {
+        #[cfg(test)]
+        crate::tc::steps::tick();
+        let loc = item_loc(unit.items, at);
+        let desc = match unit.items.item(unit.arena, at) {
+            Item::Types(recursive, trees) => {
+                let mut declarations = Vec::with_capacity(trees.len());
+                for tree in trees {
+                    let item = published.next().expect("a type is published");
+                    let SignatureItem::SigType(ident, declared, _) = &item else {
+                        unreachable!("the items of a publication are in their order")
+                    };
+                    env.add_type(*ident, declared.clone());
+                    let typed = declaration(&mut check.typed, unit.arena, tree, *ident, declared);
+                    declarations.push(typed);
+                    signature.push(item);
+                }
+                let recursive = match recursive {
+                    true => RecFlag::Recursive,
+                    false => RecFlag::Nonrecursive,
+                };
+                ItemDesc::Types(recursive, declarations)
+            }
+            Item::Declared(tree, _) => {
+                let end = *ends.next().expect("a row an item") as usize;
+                let binder = held.w.exports[end - 1];
+                let binders = &held.scopes.binders;
+                let at = binder.0 as usize;
+                let arity = (binders.kind[at] == BinderKind::External)
+                    .then(|| *arities.next().expect("a row an external"));
+                let item = match exported(held.scopes, binder) {
+                    Some(_) => published.next().expect("a value is published"),
+                    // Decision 169.
+                    None => {
+                        let ty = held.w.schemes[binders.payload[at] as usize].ty;
+                        let value = match arity {
+                            Some(arity) => external(&mut types, unit.arena, tree, ty, arity),
+                            None => regular(types.convert(ty)),
+                        };
+                        SignatureItem::SigValue(types.ident(binder), value)
+                    }
+                };
+                let SignatureItem::SigValue(ident, value) = &item else {
+                    unreachable!("the items of a publication are in their order")
+                };
+                let typed = TypedValueDescription {
+                    val_id: *ident,
+                    val_name: text(unit.arena, tree.pval_name),
+                    val_desc: core_type(&mut check.typed, value.val_type),
+                    val_prim: tree.pval_prim.clone(),
+                    val_kind: value.val_kind.clone(),
+                    val_loc: tree.pval_loc,
+                    val_attributes: crate::ast_jsx_component::description_attributes(
+                        unit.arena, tree,
+                    ),
+                };
+                signature.push(item);
+                ItemDesc::Value(typed)
+            }
+            Item::Nothing => ItemDesc::Attribute(attribute(unit.items, at).clone()),
+            Item::Values(..) | Item::Evaluated(..) => unreachable!("`has_tree`"),
+            Item::Declined(reason) => unreachable!("{reason:?} declined the unit"),
+        };
+        items.push(TypedItem { desc, loc });
+    }
+    assert!(
+        published.next().is_none(),
+        "every published item has its own"
+    );
+    T::new(&mut check.typed, items, signature, env)
+}
+
+/// Load the units whose interface the unit read, as the lookups of today's checker
+/// do, for `PersistentEnv::loaded_units` (decision 165). One lookup a unit.
+fn load_units(scopes: &Scopes, check: &mut TypeCheckContext<'_>) {
+    let ctx = check.type_ctx;
+    let Some(units) = &mut check.persistent_env else {
+        return;
+    };
+    for &unit in &scopes.read_units {
+        #[cfg(test)]
+        crate::tc::steps::tick();
+        if scopes.unit_read[unit as usize] & READ != 0 {
+            let name = scopes.names.text(scopes.units[unit as usize].name);
+            let found = units.find_pers_struct(name, ctx);
+            debug_assert!(found.is_some(), "{name} was read");
+        }
+    }
+}
+
+fn item_loc(items: Items<'_>, at: usize) -> LocIdx {
+    match items {
+        Items::Implementation(items) => items[at].pstr_loc,
+        Items::Interface(items) => items[at].psig_loc,
+    }
+}
+
+/// The attribute that an item is.
+fn attribute(items: Items<'_>, at: usize) -> &ast::Attribute {
+    let attribute = match items {
+        Items::Implementation(items) => match &items[at].pstr_desc {
+            ast::StructureItemDesc::Pstr_attribute(attribute) => attribute,
+            other => unreachable!("{other:?} says something"),
+        },
+        Items::Interface(items) => match &items[at].psig_desc {
+            ast::SignatureItemDesc::Psig_attribute(attribute) => attribute,
+            other => unreachable!("{other:?} says something"),
+        },
+    };
+    attribute
+}
+
+fn text(arena: &ParseArena, name: ast::StringLoc) -> Located<String> {
+    Located {
+        txt: arena.get_string(name.txt).to_string(),
+        loc: name.loc,
+    }
+}
+
+/// A value of an interface that a later one of its name hides.
+fn regular(ty: TypeExprRef) -> ValueDescription {
+    ValueDescription {
+        val_type: ty,
+        val_kind: crate::types::decl::ValueKind::ValReg,
+        // Nobody reads the three of a hidden value.
+        val_loc: crate::types::DeclLoc::none(),
+        val_attributes: Default::default(),
+        val_path: None,
+    }
+}
+
+/// A written type as the rest of the compile reads it: its type, of which the item reads
+/// are made. How it is written is read by GenType and the printers of the typed tree only,
+/// and a unit one of them asks for takes the old road.
+fn core_type(arena: &mut TypedArena, ty: TypeExprRef) -> TCoreTypeIdx {
+    #[cfg(test)]
+    crate::tc::steps::tick();
+    arena.push_core_type(TypedCoreType {
+        ctyp_desc: TypedCoreTypeDesc::Ttyp_var(None),
+        ctyp_type: ty,
+        ctyp_env: EnvRef(0),
+        ctyp_loc: LocIdx(0),
+        ctyp_attributes: ast::Attributes::EMPTY,
+    })
+}
+
+/// A declaration with the types it is made of. 1 step a member and a type.
+fn declaration(
+    arena: &mut TypedArena,
+    parsed: &ParseArena,
+    tree: &ast::TypeDeclaration,
+    ident: crate::ident::Ident,
+    declared: &TypeDeclaration,
+) -> TypedTypeDeclaration {
+    let kind = match &declared.type_kind {
+        TypeKind::TypeAbstract => TypedTypeKind::Ttype_abstract,
+        TypeKind::TypeOpen => TypedTypeKind::Ttype_open,
+        TypeKind::TypeRecord(labels, _) => TypedTypeKind::Ttype_record(typed_labels(arena, labels)),
+        TypeKind::TypeVariant(constructors, _) => {
+            let mut typed = Vec::with_capacity(constructors.len());
+            for constructor in constructors.iter() {
+                #[cfg(test)]
+                crate::tc::steps::tick();
+                typed.push(TypedConstructorDeclaration {
+                    cd_id: constructor.cd_id,
+                    cd_name: unlocated(constructor.cd_id),
+                    cd_runtime_tag: constructor.cd_runtime_tag.clone(),
+                    cd_args: match &constructor.cd_args {
+                        ConstructorArguments::CstrTuple(args) => {
+                            let args: Vec<_> =
+                                args.iter().map(|&ty| core_type(arena, ty)).collect();
+                            TypedConstructorArguments::Cstr_tuple(arena.push_core_type_list(&args))
+                        }
+                        ConstructorArguments::CstrRecord(labels) => {
+                            TypedConstructorArguments::Cstr_record(typed_labels(arena, labels))
+                        }
+                    },
+                    cd_res: constructor.cd_res.map(|ty| core_type(arena, ty)),
+                    cd_loc: LocIdx(0),
+                    cd_attributes: ast::Attributes::EMPTY,
+                });
+            }
+            TypedTypeKind::Ttype_variant(typed)
+        }
+    };
+    let params = declared.type_params.iter().zip(&declared.type_variance);
+    TypedTypeDeclaration {
+        typ_id: ident,
+        typ_name: text(parsed, tree.ptype_name),
+        typ_params: params
+            .map(|(&ty, &variance)| (core_type(arena, ty), variance))
+            .collect(),
+        typ_type: declared.clone(),
+        // The parameters hold what a constraint says of them.
+        typ_cstrs: Vec::new(),
+        typ_kind: kind,
+        typ_private: declared.type_private,
+        typ_manifest: declared.type_manifest.map(|ty| core_type(arena, ty)),
+        typ_loc: tree.ptype_loc,
+        typ_attributes: tree.ptype_attributes.clone(),
+    }
+}
+
+/// The labels of a record. 1 step each and [`core_type`].
+fn typed_labels(
+    arena: &mut TypedArena,
+    labels: &[crate::types::decl::LabelDeclaration],
+) -> Vec<TypedLabelDeclaration> {
+    let mut typed = Vec::with_capacity(labels.len());
+    for label in labels {
+        #[cfg(test)]
+        crate::tc::steps::tick();
+        typed.push(TypedLabelDeclaration {
+            ld_id: label.ld_id,
+            ld_name: unlocated(label.ld_id),
+            ld_runtime_name: label.ld_runtime_name.clone(),
+            ld_mutable: label.ld_mutable,
+            ld_optional: label.ld_optional,
+            ld_type: core_type(arena, label.ld_type),
+            ld_loc: LocIdx(0),
+            ld_attributes: ast::Attributes::EMPTY,
+            ld_types_attributes: None,
+        });
+    }
+    typed
+}
+
+/// The name of a member; where it is written only GenType and the printers read.
+fn unlocated(ident: crate::ident::Ident) -> Located<String> {
+    Located {
+        txt: ident.name().to_string(),
+        loc: LocIdx(0),
+    }
+}

@@ -441,6 +441,11 @@ impl Checked<'_> {
 }
 
 impl Checked<'_> {
+    /// The worker, still holding the unit.
+    pub(super) fn worker(&mut self) -> &mut Worker {
+        self.0
+    }
+
     /// The unit as other units read it: `publication::publish_unit` with its
     /// cost. `unit` is what was checked, `deprecated` the text of its
     /// `@@deprecated`.

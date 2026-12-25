@@ -6,12 +6,13 @@
 use super::super::foreign::ForeignTypes;
 use super::super::graph::{ARROW, CONSTR, Graph, NONE, Param, TUPLE, Ty, VAR};
 use super::super::name_table;
-use super::super::publication::{Publisher, stamp_of};
+use super::super::publication::{FIRST_STAMP, Publisher, stamp_of};
 use super::super::rows::Extras;
 use super::super::scope::{Binder, Key, Scopes};
 use super::super::segment::{EXTENDED, ExtraDescriptor};
 use super::super::unit::Worker;
-use crate::ident::{Ident, IdentFlags};
+use super::super::walk::WalkState;
+use crate::ident::{Ident, IdentFlags, unit_stamp};
 use crate::name::Name;
 use crate::types::context::TypeContext;
 use crate::types::decl_loc::DeclLoc;
@@ -46,18 +47,43 @@ pub(crate) struct Types<'a> {
     args: Vec<TypeArg>,
 }
 
+/// What of the worker is only read while its types are converted.
+#[derive(Clone, Copy)]
+pub(crate) struct Held<'a> {
+    pub(crate) scopes: &'a Scopes,
+    pub(crate) w: &'a WalkState,
+    /// `Worker::values`.
+    pub(crate) values: &'a [u32],
+}
+
+/// O(1): the first stamp no binder of the unit held has.
+pub(crate) fn next_stamp(worker: &Worker) -> i32 {
+    let scopes = &worker.scopes;
+    unit_stamp(FIRST_STAMP + scopes.binders.kind.len() as i32 - scopes.frozen.binders as i32)
+}
+
 impl<'a> Types<'a> {
-    /// One fill of a table by node and of one by type index; no step.
+    /// [`Types::split`] for one that asks for types only.
+    #[cfg(test)]
     pub(crate) fn new(worker: &'a mut Worker, ctx: &'a TypeContext) -> Types<'a> {
+        Types::split(worker, ctx).0
+    }
+
+    /// The queue, and what of the unit held is read beside it. One fill of a table by
+    /// node and of one by type index; no step.
+    pub(crate) fn split(worker: &'a mut Worker, ctx: &'a TypeContext) -> (Types<'a>, Held<'a>) {
         let Worker {
             c,
             scopes,
             decls,
             st,
             publisher,
+            w,
+            values,
             ..
         } = worker;
-        Types {
+        let held = Held { scopes, w, values };
+        let types = Types {
             ctx,
             forward: vec![UNMADE; c.g.nodes.len()],
             queue: Vec::new(),
@@ -71,22 +97,18 @@ impl<'a> Types<'a> {
             components: Vec::new(),
             children: Vec::new(),
             args: Vec::new(),
-        }
+        };
+        (types, held)
     }
 
     /// The identifier of a binder of the unit, the same at every call: stamps
-    /// rise in the order of binding, exported or not (decision 167). Whoever
-    /// makes more identifiers in the context starts above
-    /// [`Types::next_stamp`]. O(1) and one lookup of the name.
+    /// rise in the order of binding, exported or not (decision 167), in the range of
+    /// the unit being compiled. Whoever makes more identifiers in the context
+    /// starts at [`next_stamp`]. O(1) and one lookup of the name.
     pub(crate) fn ident(&self, binder: Binder) -> Ident {
         let name = Key(self.scopes.binders.key[binder.0 as usize]).name();
-        let stamp = stamp_of(self.scopes, binder.0);
+        let stamp = unit_stamp(stamp_of(self.scopes, binder.0));
         Ident::new(self.name(name), stamp, IdentFlags::NONE)
-    }
-
-    /// O(1): the first stamp no binder of the unit has.
-    pub(crate) fn next_stamp(&self) -> i32 {
-        stamp_of(self.scopes, self.scopes.binders.kind.len() as u32)
     }
 
     /// The type of a node of the worker. A node asked for before, or met below

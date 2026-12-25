@@ -2,8 +2,8 @@
 //! CHECKER_REWRITE.md 10.24).
 
 use super::bridge::members::{Descriptions, external};
-use super::bridge::to_old::to_old;
-use super::bridge::types::Types;
+use super::bridge::to_old::own_signature;
+use super::bridge::types::{Types, next_stamp};
 use super::decl::{MEMBER_ARGS_SHIFT, MEMBER_MUTABLE, MEMBER_OPTIONAL, NOT_LOCAL, RECORD};
 use super::decl_oracle::{
     Library, NewSide, parsed, todays_answer_opened, unit_of, without_positions,
@@ -15,7 +15,6 @@ use super::unit::{Item, Opens, Unit};
 use super::walk_oracle::{self, Around, values_of};
 use super::{Stop, member_oracle, steps};
 use crate::cmi::persistent_env::{ModuleRegistry, PersistentEnv};
-use crate::cmi::portable_types::import_checker_publication;
 use crate::context::IdGenerator;
 use crate::ident::Ident;
 use crate::types::asttypes::MutableFlag;
@@ -80,13 +79,14 @@ fn exported(side: &NewSide) -> Vec<(Binder, Ty)> {
 fn converted(side: &mut NewSide) -> String {
     let values = exported(side);
     let ctx = context();
+    let next = next_stamp(&side.worker);
     let mut types = Types::new(&mut side.worker, &ctx);
     let mut last = 0;
     let signature: Vec<_> = values
         .into_iter()
         .map(|(binder, ty)| {
             let ident = types.ident(binder);
-            assert!(ident.stamp() > last && ident.stamp() < types.next_stamp());
+            assert!(ident.stamp() > last && ident.stamp() < next);
             last = ident.stamp();
             let value = ValueDescription {
                 val_type: types.convert(ty),
@@ -419,9 +419,7 @@ fn with_environment<T>(
     let ctx = context();
     let mut check = TypeCheckContext::new(&ctx, unit.arena);
     check.set_persistent_env(PersistentEnv::from_registry(registry));
-    let pool = ctx.thread_store().shared_pool();
-    let mut published = to_old(&segment).into_pool(pool);
-    let signature = import_checker_publication(&mut published, unit.name, &ctx).expect("read");
+    let signature = own_signature(&segment, &ctx);
     let mut env = initial_env(&ctx);
     for item in signature.iter() {
         if let SignatureItem::SigType(ident, declaration, _) = item {
