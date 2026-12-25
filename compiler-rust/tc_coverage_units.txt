@@ -384,9 +384,9 @@ tests/tests Exception tests/tests/src/exn_rebind_unknown_test.res
 tests/tests Checked tests/tests/src/exotic_labels_test.res
 tests/tests Open tests/tests/src/expected_type_of_abbreviation_test.res
 tests/tests Open tests/tests/src/exponentiation_test.res
-tests/tests FfiExternal tests/tests/src/export_chain_assigned.res
+tests/tests Module tests/tests/src/export_chain_assigned.res
 tests/tests Expression tests/tests/src/export_chain_function.res
-tests/tests FfiExternal tests/tests/src/export_chain_global.res
+tests/tests Module tests/tests/src/export_chain_global.res
 tests/tests Module tests/tests/src/export_chain_module.res
 tests/tests Open tests/tests/src/export_chain_test.res
 tests/tests Checked tests/tests/src/export_keyword.res
