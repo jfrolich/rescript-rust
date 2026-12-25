@@ -12987,6 +12987,49 @@ mod tests {
         }
     }
 
+    /// CHECKER_DEPARTURES N-1: OCaml's compiler stops on both
+    /// (`Matching.comp_exit`), so no fixture can hold them.
+    #[test]
+    fn a_match_with_an_exit_and_no_target_is_compiled_as_partial() {
+        let js = |source: &str| {
+            let options = super::CompilerOptions {
+                nopervasives: true,
+                ..Default::default()
+            };
+            super::compile_source_to_js_with_options(source, "Exit.res", &options).expect("compiles")
+        };
+        // The check gave up: `#c(_)` without the key "k" matches no case, and
+        // the last case has a guard.
+        let gave_up = js(r#"
+type k3 = K3_0x | K3_1x | K3_2x
+type pv = [#a | #b | #c(int) | #d(bool)]
+let f = (d: dict<int>, y: (bool, k3), x: pv, n: int) => switch (d, y, x) {
+  | (dict{"k": (1 | 5 | -1 | 2)}, ((true | false), (K3_0x | K3_1x | K3_2x)), (#c(_) | #d((true | false)))) => 0
+  | (dict{"k": _}, ((true | false), (K3_0x | K3_1x | K3_2x)), #c(_)) => 1
+  | (dict{"k": _}, ((true | false), (K3_0x | K3_1x | K3_2x)), #d((true | false))) => 2
+  | (dict{"l": 0, "k": _}, _, _) => 3
+  | (dict{"l": 5, "k": _}, ((true | false), _), (#c(_) | #a | #b)) => 4
+  | (_, ((true | false), (K3_0x | K3_1x | K3_2x)), (#a | #b)) => 5
+  | (_, ((true | false), (K3_0x | K3_1x | K3_2x)), #d((true | false))) if n == 16 => 6
+}
+"#);
+        assert!(gave_up.contains("n === 16"), "{gave_up}");
+        assert!(gave_up.contains("Match_failure"), "{gave_up}");
+        // Every value has a case, and the check knows it.
+        let complete = js(r#"
+let f = (d: dict<bool>, x: [#x | #y(bool) | #z], n: int) => switch (d, x) {
+  | (_, #y(true | false)) => 0
+  | (dict{"k": ?Some(_)}, (#x | #z)) if n == 1 => 1
+  | (dict{"k": ?None}, (#x | #z)) => 2
+  | (_, (#x | #z)) => 3
+  | (dict{"k": ?None}, #y(true | false)) => 4
+  | (dict{"k": ?Some(true | false)}, #y(true | false)) if n == 5 => 5
+}
+"#);
+        assert!(complete.contains("return 3"), "{complete}");
+        assert!(!complete.contains("Match_failure"), "{complete}");
+    }
+
     /// typecore.ml's `labels_missing`: a literal of a record whose labels
     /// are all optional misses none, and one with required labels still
     /// lists every required label it leaves out, in declaration order.

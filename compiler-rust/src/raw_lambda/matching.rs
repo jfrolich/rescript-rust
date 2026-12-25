@@ -92,6 +92,7 @@ fn same_key_bytes(a: &[u8], b: &[u8]) -> bool {
 /// A case's right-hand side as translation hands it to matching
 /// (`compiler/ml/matching.ml:348-360`): the guard stays data until the
 /// fallthrough it needs is known.
+#[derive(Clone, Copy)]
 pub struct CaseAction {
     /// The guard, if the case has one.
     pub guard: Option<RawLambda>,
@@ -7944,10 +7945,32 @@ fn combine_array<'p, B: RawLambdaBuilder>(
 // Layer 10: Compile functions — OCaml matching.ml lines 2351-2606
 // ============================================================================
 
-/// Exception raised when all cases in a compile are unreachable.
-/// Equivalent to OCaml's `Unused` exception.
+/// Why a matching has no code.
 #[derive(Debug)]
-struct Unused;
+enum Stop {
+    /// All its cases are unreachable: OCaml's `Unused` exception.
+    Unused,
+    /// No case is left and no exit encloses it. OCaml ends the compiler here
+    /// (`comp_exit`, compiler/ml/matching.ml:2662). It happens to a match
+    /// compiled as total, when the checker gave up on its question count
+    /// (parmatch.ml:1375) or when what is known of the value here is less than
+    /// the checker knew. The whole match is then compiled as a partial one
+    /// ([`compile_as`]).
+    NoExit,
+}
+
+/// Compile a match with `compile`, as `partial` says; as a partial one when it
+/// was taken for total and has an exit without a target. `compile` runs twice
+/// only for a match OCaml does not compile.
+fn compile_as(
+    partial: Partial,
+    mut compile: impl FnMut(Partial) -> Result<RawLambda, Stop>,
+) -> Result<RawLambda, Stop> {
+    match (compile(partial), partial) {
+        (Err(Stop::NoExit), Partial::Total) => compile(Partial::Partial),
+        (result, _) => result,
+    }
+}
 
 /// A compiled match: its code and the jumps it may take.
 type Compiled<'p> = (RawLambda, Jumps<'p>);
@@ -7958,15 +7981,15 @@ type CompiledCells<'p, K> = (Vec<(K, RawLambda)>, Jumps<'p>, Vec<&'p Pattern>);
 
 /// Compiles one divided cell, given its contexts (`compile_list`).
 type CellCompiler<'p, 'f> =
-    dyn FnMut(CtxId, PatternMatching<'p>) -> Result<Compiled<'p>, Unused> + 'f;
+    dyn FnMut(CtxId, PatternMatching<'p>) -> Result<Compiled<'p>, Stop> + 'f;
 
 /// Compiles an or-pattern handler's matching (`compile_orhandlers`).
 type OrHandlerCompiler<'p, 'f> =
-    dyn FnMut(CtxId, &PatternMatching<'p>) -> Result<Compiled<'p>, Unused> + 'f;
+    dyn FnMut(CtxId, &PatternMatching<'p>) -> Result<Compiled<'p>, Stop> + 'f;
 
 /// Compiles one half-compiled match (`comp_match_handlers`).
-type HalfCompiledCompiler<'p, 'f> = dyn FnMut(&Partial, CtxId, &RawLambda, &PmHalfCompiled<'p>) -> Result<Compiled<'p>, Unused>
-    + 'f;
+type HalfCompiledCompiler<'p, 'f> =
+    dyn FnMut(&Partial, CtxId, &RawLambda, &PmHalfCompiled<'p>) -> Result<Compiled<'p>, Stop> + 'f;
 
 /// Divides a matching into cells by key (`compile_test`'s `divide`).
 type Divider<'p, 'f, K> = dyn Fn(CtxId, &PatternMatching<'p>) -> Vec<(K, MatchCell<'p>)> + 'f;
@@ -7983,7 +8006,7 @@ fn compile_list<'p, K: Clone>(
     cp: &CtxPool<'p>,
     compile_fun: &mut CellCompiler<'p, '_>,
     division: Vec<(K, MatchCell<'p>)>,
-) -> Result<CompiledCells<'p, K>, Unused> {
+) -> Result<CompiledCells<'p, K>, Stop> {
     let mut compiled = Vec::new();
     let mut totals = Vec::new();
     let mut new_pats = Vec::new();
@@ -7992,17 +8015,20 @@ fn compile_list<'p, K: Clone>(
         if cp.is_empty(cell.ctx) {
             continue;
         }
-        if let Ok((lambda1, total1)) = compile_fun(cell.ctx, cell.pm) {
-            // OCaml `compiler/ml/matching.ml:2358-2364` recurses on the
-            // tail with `jumps_map ctx_combine total1 :: totals`, then
-            // conses `(key, lambda1)` and `cell.pat` onto the returned
-            // lists. Rust vectors need the result lists in forward order
-            // and the jump totals in reverse-success order, so push
-            // results linearly and reverse only the totals once.
-            compiled.push((key, lambda1));
-            totals.push(jumps_map(|c| ctx_combine(pa, &c), total1));
-            new_pats.push(cell.pat);
-        }
+        let (lambda1, total1) = match compile_fun(cell.ctx, cell.pm) {
+            Ok(compiled) => compiled,
+            Err(Stop::Unused) => continue,
+            Err(stop @ Stop::NoExit) => return Err(stop),
+        };
+        // OCaml `compiler/ml/matching.ml:2358-2364` recurses on the tail with
+        // `jumps_map ctx_combine total1 :: totals`, then conses
+        // `(key, lambda1)` and `cell.pat` onto the returned lists. Rust
+        // vectors need the result lists in forward order and the jump totals
+        // in reverse-success order, so push results linearly and reverse only
+        // the totals once.
+        compiled.push((key, lambda1));
+        totals.push(jumps_map(|c| ctx_combine(pa, &c), total1));
+        new_pats.push(cell.pat);
     }
 
     totals.reverse();
@@ -8018,7 +8044,7 @@ fn compile_orhandlers<'p, B: RawLambdaBuilder>(
     total1: Jumps<'p>,
     ctx: CtxId,
     to_catch: &[OrHandler<'p>],
-) -> Compiled<'p> {
+) -> Result<Compiled<'p>, Stop> {
     /// `add_raised_exits raised lam`: adds the static exits `lam` jumps to.
     /// Exits cannot leave a function, so function bodies are skipped.
     fn add_raised_exits(
@@ -8043,11 +8069,11 @@ fn compile_orhandlers<'p, B: RawLambdaBuilder>(
         (r, total_r): Compiled<'p>,
         ctx: CtxId,
         to_catch: &[OrHandler<'p>],
-    ) -> Compiled<'p> {
+    ) -> Result<Compiled<'p>, Stop> {
         let MatchCx { pa, arena, cp, .. } = cx;
         let b = arena.b;
         match to_catch.split_first() {
-            None => (r, total_r),
+            None => Ok((r, total_r)),
             // The or-pattern is unreachable, e.g. after a wildcard. Its
             // handler is not compiled: with a guard and no default, its
             // failure has no exit.
@@ -8099,7 +8125,8 @@ fn compile_orhandlers<'p, B: RawLambdaBuilder>(
                             ),
                         }
                     }
-                    Err(Unused) => do_rec(
+                    Err(stop @ Stop::NoExit) => Err(stop),
+                    Err(Stop::Unused) => do_rec(
                         cx,
                         compile_fun,
                         raised,
@@ -8235,13 +8262,13 @@ fn comp_exit<'p, B: RawLambdaBuilder>(
     cp: &CtxPool<'p>,
     ctx: CtxId,
     m: &PatternMatching<'p>,
-) -> Result<Compiled<'p>, Unused> {
+) -> Result<Compiled<'p>, Stop> {
     match m.default.first() {
         Some((_, i)) => Ok((
             b.static_raise(*i, &[]),
             jumps_singleton(*i, cp.get(pa, ctx).to_vec()),
         )),
-        None => crate::misc::fatal_error("Matching.comp_exit"),
+        None => Err(Stop::NoExit),
     }
 }
 
@@ -8255,7 +8282,7 @@ fn comp_match_handlers<'p, B: RawLambdaBuilder>(
     arg: &RawLambda,
     first_match: &PmHalfCompiled<'p>,
     next_matchs: &[(i32, PmHalfCompiled<'p>)],
-) -> Result<Compiled<'p>, Unused> {
+) -> Result<Compiled<'p>, Stop> {
     if next_matchs.is_empty() {
         return comp_fun(partial, ctx, arg, first_match);
     }
@@ -8267,8 +8294,9 @@ fn comp_match_handlers<'p, B: RawLambdaBuilder>(
         Ok((first_lam, total)) => {
             c_rec(cx, comp_fun, partial, arg, (first_lam, total), next_matchs)
         }
-        Err(Unused) => match next_matchs.split_first() {
-            None => Err(Unused),
+        Err(stop @ Stop::NoExit) => Err(stop),
+        Err(Stop::Unused) => match next_matchs.split_first() {
+            None => Err(Stop::Unused),
             Some(((_, x), xs)) => comp_match_handlers(cx, comp_fun, partial, ctx, arg, x, xs),
         },
     }
@@ -8282,7 +8310,7 @@ fn c_rec<'p, B: RawLambdaBuilder>(
     arg: &RawLambda,
     (body, total_body): Compiled<'p>,
     rest: &[(i32, PmHalfCompiled<'p>)],
-) -> Result<Compiled<'p>, Unused> {
+) -> Result<Compiled<'p>, Stop> {
     let MatchCx { pa, arena, cp, .. } = cx;
     let b = arena.b;
     match rest.split_first() {
@@ -8313,7 +8341,8 @@ fn c_rec<'p, B: RawLambdaBuilder>(
                         ),
                         rem,
                     ),
-                    Err(Unused) => c_rec(
+                    Err(stop @ Stop::NoExit) => Err(stop),
+                    Err(Stop::Unused) => c_rec(
                         cx,
                         comp_fun,
                         partial,
@@ -8419,7 +8448,7 @@ fn compile_match<'p, B: RawLambdaBuilder>(
     ctx: CtxId,
     m: &PatternMatching<'p>,
     next_raise_count: &mut i32,
-) -> Result<Compiled<'p>, Unused> {
+) -> Result<Compiled<'p>, Stop> {
     compile_match_cow(cx, partial, ctx, Cow::Borrowed(m), next_raise_count)
 }
 
@@ -8431,7 +8460,7 @@ fn compile_match_owned<'p, B: RawLambdaBuilder>(
     ctx: CtxId,
     m: PatternMatching<'p>,
     next_raise_count: &mut i32,
-) -> Result<Compiled<'p>, Unused> {
+) -> Result<Compiled<'p>, Stop> {
     compile_match_cow(cx, partial, ctx, Cow::Owned(m), next_raise_count)
 }
 
@@ -8441,7 +8470,7 @@ fn compile_match_cow<'p, B: RawLambdaBuilder>(
     ctx: CtxId,
     m: Cow<'_, PatternMatching<'p>>,
     next_raise_count: &mut i32,
-) -> Result<Compiled<'p>, Unused> {
+) -> Result<Compiled<'p>, Stop> {
     let MatchCx {
         ctx_ref,
         pa,
@@ -8499,7 +8528,7 @@ fn compile_match_cow<'p, B: RawLambdaBuilder>(
                                ctx: CtxId,
                                arg: &RawLambda,
                                pmh: &PmHalfCompiled<'p>|
-             -> Result<Compiled<'p>, Unused> {
+             -> Result<Compiled<'p>, Stop> {
                 do_compile_matching(cx, partial, ctx, arg, pmh, next_raise_count)
             };
 
@@ -8523,7 +8552,7 @@ fn compile_match_cow<'p, B: RawLambdaBuilder>(
                     return Ok((act.to_raw(b), jumps_empty()));
                 }
             }
-            Err(Unused)
+            Err(Stop::Unused)
         }
         _ => panic!("Matching.compile_match"),
     }
@@ -8538,7 +8567,7 @@ fn do_compile_matching<'p, B: RawLambdaBuilder>(
     arg: &RawLambda,
     pmh: &PmHalfCompiled<'p>,
     next_raise_count: &mut i32,
-) -> Result<Compiled<'p>, Unused> {
+) -> Result<Compiled<'p>, Stop> {
     let MatchCx {
         ctx_ref,
         pa,
@@ -8714,17 +8743,10 @@ fn do_compile_matching<'p, B: RawLambdaBuilder>(
         PmHalfCompiled::PmOr(PmOrCompiled { body, handlers, .. }) => {
             let (lam, total) = compile_match(cx, None, partial, ctx, body, next_raise_count)?;
             let mut compile_fn =
-                |ctx: CtxId, pm: &PatternMatching<'p>| -> Result<Compiled<'p>, Unused> {
+                |ctx: CtxId, pm: &PatternMatching<'p>| -> Result<Compiled<'p>, Stop> {
                     compile_match(cx, None, partial, ctx, pm, next_raise_count)
                 };
-            Ok(compile_orhandlers(
-                cx,
-                &mut compile_fn,
-                lam,
-                total,
-                ctx,
-                handlers,
-            ))
+            compile_orhandlers(cx, &mut compile_fn, lam, total, ctx, handlers)
         }
     }
 }
@@ -8739,7 +8761,7 @@ fn compile_no_test<'p, B: RawLambdaBuilder>(
     ctx: CtxId,
     to_match: &PatternMatching<'p>,
     next_raise_count: &mut i32,
-) -> Result<Compiled<'p>, Unused> {
+) -> Result<Compiled<'p>, Stop> {
     let cell = divide_fn(ctx, to_match);
     let (lambda, total) = compile_match_owned(cx, partial, cell.ctx, cell.pm, next_raise_count)?;
     Ok((lambda, jumps_map(|c| up_ctx(&c), total)))
@@ -8758,7 +8780,7 @@ fn compile_test_wrapper<'p, K: Clone, B: RawLambdaBuilder>(
     ctx: CtxId,
     pm: &PatternMatching<'p>,
     next_raise_count: &mut i32,
-) -> Result<Compiled<'p>, Unused> {
+) -> Result<Compiled<'p>, Stop> {
     let MatchCx { pa, arena, cp, .. } = cx;
     let b = arena.b;
     let raise_counter = std::cell::Cell::new(*next_raise_count);
@@ -8768,13 +8790,12 @@ fn compile_test_wrapper<'p, K: Clone, B: RawLambdaBuilder>(
 
     // Step 2: compile_list
     let c_div = {
-        let mut compile_fn =
-            |ctx: CtxId, pm: PatternMatching<'p>| -> Result<Compiled<'p>, Unused> {
-                let mut next_raise = raise_counter.get();
-                let result = compile_match_owned(cx, partial, ctx, pm, &mut next_raise);
-                raise_counter.set(next_raise);
-                result
-            };
+        let mut compile_fn = |ctx: CtxId, pm: PatternMatching<'p>| -> Result<Compiled<'p>, Stop> {
+            let mut next_raise = raise_counter.get();
+            let result = compile_match_owned(cx, partial, ctx, pm, &mut next_raise);
+            raise_counter.set(next_raise);
+            result
+        };
         compile_list(pa, cp, &mut compile_fn, division)?
     };
 
@@ -8782,7 +8803,7 @@ fn compile_test_wrapper<'p, K: Clone, B: RawLambdaBuilder>(
     let result = match &c_div {
         (list, _, _) if list.is_empty() => {
             match mk_failaction_neg(b, pa, cp, partial, ctx, &pm.default) {
-                (None, _) => Err(Unused),
+                (None, _) => Err(Stop::Unused),
                 (Some(l), total) => Ok((l, total)),
             }
         }
@@ -9073,44 +9094,47 @@ pub fn compile_matching<'p, B: RawLambdaBuilder>(
     let MatchCx { pa, arena, cp, .. } = cx;
     let b = arena.b;
     let partial = check_partial_single(pa, &pat_act_list, partial);
-    match partial {
-        Partial::Partial => {
-            let raise_num = bump_raise_count(next_raise_count);
-            let pm = PatternMatching {
-                cases: pat_act_list
-                    .into_iter()
-                    .map(|(pat, act)| (vec![pat], MatchAction::from_case(act)))
-                    .collect(),
-                args: MatchArgs::new([(arg, LetKind::Strict)]),
-                default: vec![(vec![vec![omega()]], raise_num)],
-            };
-            match compile_match_owned(cx, &partial, cp.built(start_ctx(1)), pm, next_raise_count) {
-                Ok((lambda, total)) => check_total(b, &total, lambda, raise_num, handler_fun),
-                Err(Unused) => panic!("compile_matching: Unused"),
+    let mut handler_fun = Some(handler_fun);
+    let compiled = compile_as(partial, |partial| {
+        let (raise_num, default) = match partial {
+            Partial::Partial => {
+                let raise_num = bump_raise_count(next_raise_count);
+                (raise_num, vec![(vec![vec![omega()]], raise_num)])
             }
-        }
-        Partial::Total => {
-            let pm = PatternMatching {
-                cases: pat_act_list
-                    .into_iter()
-                    .map(|(pat, act)| (vec![pat], MatchAction::from_case(act)))
-                    .collect(),
-                args: MatchArgs::new([(arg, LetKind::Strict)]),
-                default: Vec::new(),
-            };
-            match compile_match_owned(cx, &partial, cp.built(start_ctx(1)), pm, next_raise_count) {
-                Ok((lambda, total)) => {
-                    assert!(jumps_is_empty(&total));
-                    lambda
-                }
-                Err(Unused) => {
-                    // Shouldn't happen for Total matches, but handle gracefully
-                    // by returning a unit value as placeholder.
-                    lambda_unit(b)
-                }
+            Partial::Total => (-1, Vec::new()),
+        };
+        let pm = PatternMatching {
+            cases: match_actions(&pat_act_list),
+            args: MatchArgs::new([(arg, LetKind::Strict)]),
+            default,
+        };
+        let (lambda, total) =
+            compile_match_owned(cx, &partial, cp.built(start_ctx(1)), pm, next_raise_count)?;
+        Ok(match partial {
+            Partial::Partial => check_total(b, &total, lambda, raise_num, || {
+                handler_fun.take().expect("a match has one handler")()
+            }),
+            Partial::Total => {
+                assert!(jumps_is_empty(&total));
+                lambda
             }
-        }
+        })
+    });
+    match (compiled, partial) {
+        (Ok(lambda), _) => lambda,
+        // Shouldn't happen for Total matches, but handle gracefully by
+        // returning a unit value as placeholder.
+        (Err(Stop::Unused), Partial::Total) => lambda_unit(b),
+        (Err(stop), _) => panic!("compile_matching: {stop:?}"),
     }
+}
+
+/// The first rows of a matching on one argument, one per case.
+fn match_actions<'p>(pat_act_list: &[(&'p Pattern, CaseAction)]) -> Vec<Clause<'p>> {
+    pat_act_list
+        .iter()
+        .map(|(pat, act)| (vec![*pat], MatchAction::from_case(*act)))
+        .collect()
 }
 
 /// Build a match failure exception raise.
@@ -9319,7 +9343,8 @@ fn for_tupled_function_unresolved<'p, B: RawLambdaBuilder>(
                 partial_function(arena, loc_clone)
             })
         }
-        Err(Unused) => partial_function(arena, loc),
+        Err(Stop::Unused) => partial_function(arena, loc),
+        Err(Stop::NoExit) => panic!("for_tupled_function: its default is an exit"),
     }
 }
 
@@ -9466,23 +9491,16 @@ fn compile_flattened<'p, B: RawLambdaBuilder>(
     _arg: &RawLambda,
     pmh: &PmHalfCompiled<'p>,
     next_raise_count: &mut i32,
-) -> Result<Compiled<'p>, Unused> {
+) -> Result<Compiled<'p>, Stop> {
     match pmh {
         PmHalfCompiled::Pm(pm) => compile_match(cx, None, partial, ctx, pm, next_raise_count),
         PmHalfCompiled::PmOr(PmOrCompiled { body, handlers, .. }) => {
             let (lam, total) = compile_match(cx, None, partial, ctx, body, next_raise_count)?;
             let mut compile_fn =
-                |ctx: CtxId, pm: &PatternMatching<'p>| -> Result<Compiled<'p>, Unused> {
+                |ctx: CtxId, pm: &PatternMatching<'p>| -> Result<Compiled<'p>, Stop> {
                     compile_match(cx, None, partial, ctx, pm, next_raise_count)
                 };
-            Ok(compile_orhandlers(
-                cx,
-                &mut compile_fn,
-                lam,
-                total,
-                ctx,
-                handlers,
-            ))
+            compile_orhandlers(cx, &mut compile_fn, lam, total, ctx, handlers)
         }
         PmHalfCompiled::PmVar(_) => panic!("compile_flattened: PmVar"),
     }
@@ -9493,11 +9511,11 @@ fn compile_flattened<'p, B: RawLambdaBuilder>(
 fn do_for_multiple_match<'p, B: RawLambdaBuilder>(
     cx: MatchCx<'p, '_, B>,
     loc: Location,
-    paraml: Vec<RawLambda>,
-    pat_act_list: Vec<(&'p Pattern, CaseAction)>,
+    paraml: &[RawLambda],
+    pat_act_list: &[(&'p Pattern, CaseAction)],
     partial: Partial,
     next_raise_count: &mut i32,
-) -> RawLambda {
+) -> Result<RawLambda, Stop> {
     let MatchCx {
         ctx_ref,
         pa,
@@ -9505,18 +9523,10 @@ fn do_for_multiple_match<'p, B: RawLambdaBuilder>(
         cp,
     } = cx;
     let b = arena.b;
-    let partial = check_partial_single(pa, &pat_act_list, partial);
-    // OCaml `compiler/ml/matching.ml:3846-3852` builds the matrix from the
-    // incoming action list directly. Rust owns `pat_act_list` here, so move
-    // actions into the shared `MatchAction` wrapper instead of recursively
-    // cloning each raw-lambda action before the matrix transformations.
-    let cases: Vec<Clause<'p>> = pat_act_list
-        .into_iter()
-        .map(|(pat, act)| (vec![pat], MatchAction::from_case(act)))
-        .collect();
+    let cases = match_actions(pat_act_list);
     let tuple_arg = b.prim(
         Primitive::Pmakeblock(TagInfo::Tuple, Mutable::Immutable),
-        &paraml.clone(),
+        paraml,
         arena.locs.intern(loc),
     );
     let (raise_num, pm1) = match &partial {
@@ -9542,7 +9552,7 @@ fn do_for_multiple_match<'p, B: RawLambdaBuilder>(
     };
 
     // Try flatten optimization first
-    let result = (|| -> Result<RawLambda, CannotFlatten> {
+    let result = (|| -> Result<Result<RawLambda, Stop>, CannotFlatten> {
         let (next, nexts) =
             split_precompile(Some(ctx_ref), pa, arena, &None, &pm1, next_raise_count)?;
 
@@ -9568,12 +9578,12 @@ fn do_for_multiple_match<'p, B: RawLambdaBuilder>(
                               ctx: CtxId,
                               arg: &RawLambda,
                               pmh: &PmHalfCompiled<'p>|
-         -> Result<Compiled<'p>, Unused> {
+         -> Result<Compiled<'p>, Stop> {
             compile_flattened(cx, partial, ctx, arg, pmh, next_raise_count)
         };
 
         let dummy_arg = b.const_(crate::lambda::Constant::int(0));
-        let (lam, total) = comp_match_handlers(
+        let compiled = comp_match_handlers(
             cx,
             &mut compile_fn,
             &partial,
@@ -9581,8 +9591,12 @@ fn do_for_multiple_match<'p, B: RawLambdaBuilder>(
             &dummy_arg,
             &flat_next,
             &flat_nexts,
-        )
-        .map_err(|_| CannotFlatten)?;
+        );
+        let (lam, total) = match compiled {
+            Ok(compiled) => compiled,
+            Err(Stop::Unused) => return Err(CannotFlatten),
+            Err(stop @ Stop::NoExit) => return Ok(Err(stop)),
+        };
 
         let result = idl.iter().zip(paraml.iter()).rev().fold(
             match &partial {
@@ -9599,28 +9613,27 @@ fn do_for_multiple_match<'p, B: RawLambdaBuilder>(
             },
             |body, (id, param)| bind(b, LetKind::Strict, id, param, body),
         );
-        Ok(result)
+        Ok(Ok(result))
     })();
 
     match result {
-        Ok(lam) => lam,
+        Ok(compiled) => compiled,
         Err(CannotFlatten) => {
             // Fallback: compile without flattening
-            match compile_match_owned(cx, &partial, cp.built(start_ctx(1)), pm1, next_raise_count) {
-                Ok((lambda, total)) => match &partial {
-                    Partial::Partial => {
-                        let loc_clone = loc;
-                        check_total(b, &total, lambda, raise_num, || {
-                            partial_function(arena, loc_clone)
-                        })
-                    }
-                    Partial::Total => {
-                        assert!(jumps_is_empty(&total));
-                        lambda
-                    }
-                },
-                Err(Unused) => panic!("do_for_multiple_match: Unused"),
-            }
+            let (lambda, total) =
+                compile_match_owned(cx, &partial, cp.built(start_ctx(1)), pm1, next_raise_count)?;
+            Ok(match &partial {
+                Partial::Partial => {
+                    let loc_clone = loc;
+                    check_total(b, &total, lambda, raise_num, || {
+                        partial_function(arena, loc_clone)
+                    })
+                }
+                Partial::Total => {
+                    assert!(jumps_is_empty(&total));
+                    lambda
+                }
+            })
         }
     }
 }
@@ -9673,19 +9686,24 @@ pub fn for_multiple_match<'p, B: RawLambdaBuilder>(
         .collect();
     let new_paraml: Vec<RawLambda> = v_paraml.iter().map(|(v, _)| b.var(*v)).collect();
     let pat_act_list = lower_dict_patterns(ctx_ref, pa, pat_act_list);
-    let inner = do_for_multiple_match(
-        MatchCx {
-            ctx_ref,
-            pa,
-            arena,
-            cp: &CtxPool::default(),
-        },
-        loc,
-        new_paraml,
-        pat_act_list,
-        partial,
-        next_raise_count,
-    );
+    let partial = check_partial_single(pa, &pat_act_list, partial);
+    let cx = MatchCx {
+        ctx_ref,
+        pa,
+        arena,
+        cp: &CtxPool::default(),
+    };
+    let inner = compile_as(partial, |partial| {
+        do_for_multiple_match(
+            cx,
+            loc,
+            &new_paraml,
+            &pat_act_list,
+            partial,
+            next_raise_count,
+        )
+    })
+    .unwrap_or_else(|stop| panic!("for_multiple_match: {stop:?}"));
     v_paraml
         .into_iter()
         .rev()

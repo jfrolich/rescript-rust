@@ -30189,6 +30189,27 @@ OCaml answers, the answer is the same, in `super_errors/fixtures`:
 
   No fixture: the harnesses record OCaml's answer, which has the wrong warning.
 
+- **K-2, kept.** The example of a missing case can name the wrong constructor in
+  OCaml:
+
+  ```rescript
+  type t = A(bool) | A1(bool) | A2(bool) | A3(bool)
+  let f = (x: t, y1: t) => switch (x, y1) {
+    | (A(true), A(true)) => 0
+  }
+  ```
+
+  Both give warning 8. The last line of the example is
+  `| (A(_) | A2(_) | A3(_), _)` in OCaml and `| (A1(_) | A2(_) | A3(_), _)` here;
+  the constructor that is missing is `A1`. OCaml gives each constructor of an
+  example a name of its own, the constructor's name followed by a counter
+  (`Conv.fresh`, parmatch.ml:1954-1958), and finds the constructor again by that
+  name. `A1` at one count and `A` at another give the same name. Here the
+  constructor itself is kept.
+
+  No fixture: the harnesses record OCaml's answer, which has the wrong
+  constructor.
+
 ## L — the unit's own name
 
 - **L-1, kept.** `-open Own.M`, where `Own` is the unit being compiled. In a
@@ -30229,3 +30250,86 @@ A library test in `src/driver.rs`, since the harnesses compare that line too:
 `a_dict_pattern_in_a_missing_case_beside_a_guard_gives_no_example`. Where OCaml
 does not come to the dict pattern, both give the example:
 `super_errors/fixtures/dict_missing_case_example.res`.
+
+## N — a match the compiler takes for complete
+
+The check for missing cases gives up after 1,000 questions and then answers that
+the match is complete (`exhaust_gadt_limit`, parmatch.ml:1375). A match is also
+compiled with less knowledge of the value than the check had.
+
+- **N-1, repaired here.** When a match taken for complete comes to a place where
+  no case is left, OCaml's compiler ends with
+
+  ```
+  >> Fatal error: Matching.comp_exit
+  Fatal error: exception Misc.Fatal_error
+  ```
+
+  This happens for a match that misses a case the check gave up on, and also for
+  one that misses none:
+
+  ```rescript
+  let f = (d: dict<bool>, x: [#x | #y(bool) | #z], n: int) => switch (d, x) {
+    | (_, #y(true | false)) => 0
+    | (dict{"k": ?Some(_)}, (#x | #z)) if n == 1 => 1
+    | (dict{"k": ?None}, (#x | #z)) => 2
+    | (_, (#x | #z)) => 3
+    | (dict{"k": ?None}, #y(true | false)) => 4
+    | (dict{"k": ?Some(true | false)}, #y(true | false)) if n == 5 => 5
+  }
+  ```
+
+  Here such a match, and only such a match, is compiled again as one that may
+  miss a case: a value no case matches raises `Match_failure` with the place of
+  the match. The warnings are OCaml's. Library test
+  `a_match_with_an_exit_and_no_target_is_compiled_as_partial`.
+
+- **N-2, OCaml's, kept.** Where the match compiler meets no such place, the last
+  case takes the missing values, without a warning:
+
+  ```rescript
+  type k3 = K3_0x | K3_1x | K3_2x
+  type pv = [#a | #b | #c(int) | #d(bool)]
+  let f = (d: dict<int>, y: (bool, k3), x: pv) => switch (d, y, x) {
+    | (dict{"k": (1 | 5 | -1 | 2)}, ((true | false), (K3_0x | K3_1x | K3_2x)), (#c(_) | #d((true | false)))) => 0
+    | (dict{"k": _}, ((true | false), (K3_0x | K3_1x | K3_2x)), #c(_)) => 1
+    | (dict{"k": _}, ((true | false), (K3_0x | K3_1x | K3_2x)), #d((true | false))) => 2
+    | (dict{"l": 0, "k": _}, _, _) => 3
+    | (dict{"l": 5, "k": _}, ((true | false), _), (#c(_) | #a | #b)) => 4
+    | (_, ((true | false), (K3_0x | K3_1x | K3_2x)), (#a | #b)) => 5
+  }
+  ```
+
+  `f(dict{}, (true, K3_0x), #c(1))` matches no case and gives 5, in OCaml and
+  here. The JavaScript is the same.
+
+## O — a recursive module that only names itself
+
+```rescript
+module type S = {}
+module rec A: S = {
+  module B = A
+}
+let a: module(S) = module(A)
+Console.log(a)
+```
+
+OCaml writes `let A;` and never assigns it, so this logs nothing:
+
+```js
+console.log();
+
+let A;
+```
+
+Here `A` is the empty module it was declared as, and `{}` is logged:
+
+```js
+let A = {};
+
+console.log(A);
+```
+
+`scripts/test_error_output_parity.sh` lists the fixture
+`super_errors/fixtures/unused_module_in_recursive_module_body.res`, of this form,
+in `KNOWN_JAVASCRIPT_DIFFERENCES`.
