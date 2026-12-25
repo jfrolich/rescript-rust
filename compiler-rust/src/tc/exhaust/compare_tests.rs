@@ -14,6 +14,7 @@ use crate::tc::corpus_tests::{Unit, in_order, repository, units_below};
 use crate::tc::decl::NOT_LOCAL;
 use crate::tc::decl_oracle::{Library, NewSide, parsed, unit_of};
 use crate::tc::scope::{Warning, WarningKind};
+use crate::tc::{Declined, Stop};
 use crate::types::typecore::exhaust_shadow::{self as shadow, Counts, Says};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -379,7 +380,13 @@ fn walked() {
     let mut seen = BTreeMap::new();
     for seed in 0..150 {
         let text = latin1_bytes_to_string(generate::plain_unit(seed, 8).into_bytes());
-        for (warning, count) in same_by_walk(&mut registry, &mut side, &format!("P{seed}"), &text) {
+        for (warning, count) in same_by_walk(
+            &mut registry,
+            &mut side,
+            &format!("P{seed}"),
+            &text,
+            &options(),
+        ) {
             *seen.entry(warning).or_insert(0) += count;
         }
     }
@@ -396,14 +403,16 @@ fn same_by_walk(
     side: &mut NewSide,
     name: &str,
     text: &str,
+    options: &CompilerOptions,
 ) -> BTreeMap<&'static str, u32> {
     let unit = Unit {
         implementation: Some(text.to_string()),
         interface: None,
     };
     let units = BTreeMap::from([(name.to_string(), unit)]);
-    assert_eq!(refused(&compile(registry, &units, &options())), [""; 0]);
+    assert_eq!(refused(&compile(registry, &units, options)), [""; 0]);
     let counts = shadow::take();
+    side.worker.w.let_unwrap = options.experimental_let_unwrap;
     let walked = of_the_walk(side, text);
     let differs = walked
         .iter()
@@ -472,10 +481,59 @@ fn programs() {
     .enumerate()
     {
         let text = format!("{TYPES}{text}\n");
-        let counts = same_by_walk(&mut registry, &mut side, &format!("G{at}"), &text);
+        let counts = same_by_walk(&mut registry, &mut side, &format!("G{at}"), &text, &options());
         let count = |warning| counts.get(warning).copied().unwrap_or(0);
         assert_eq!([count("57"), count("8"), count("4")], [ambiguities, partials, fragile], "{text}");
     }
+}
+
+/// The hint of a `let` (compiler/ml/typecore.ml:5118-5131): where the unit may
+/// use `let?`, for an option and a result, by any name, and for nothing else.
+#[test]
+fn a_let_has_the_hint_of_today() {
+    with_stack(hints);
+}
+
+fn hints() {
+    let mut registry = registry_of_runtime();
+    let mut side = NewSide::new();
+    let text = "type o = option<int>\ntype i = {a: o, b: option<int>, c: result<int, int>, d: list<int>}\n\
+        let f = i => { let Some(x) = i.a\n let Some(y) = i.b\n let Ok(z) = i.c\n let list{w} = i.d\n (x, y, z, w) }\n\
+        let g = i => switch i.a { | Some(x) => x }\nlet h = (Some(x)) => x\n";
+    for on in [false, true] {
+        let options = CompilerOptions {
+            experimental_let_unwrap: on,
+            ..options()
+        };
+        let mut unwraps = 0;
+        let counts = same_by_walk(&mut registry, &mut side, &format!("H{on}"), text, &options);
+        assert_eq!(counts["8"], 6);
+        side.worker.w.let_unwrap = on;
+        for (_, says) in of_the_walk(&mut side, text) {
+            let Says::Of(Found::Partial(text)) = says else {
+                panic!("{says:?}")
+            };
+            unwraps += usize::from(text.contains("let?"));
+        }
+        assert_eq!(unwraps, if on { 3 } else { 0 });
+    }
+}
+
+/// An untagged variant of another unit declines, whichever check meets it, and
+/// leaves the worker as it was. (R6e takes this away.)
+#[test]
+fn an_untagged_variant_declines() {
+    with_stack(|| {
+        let library = Library::new(&[("Lib", "@unboxed type s = S(string) | N(float)")]);
+        let mut side = library.worker();
+        let text = "let f = x => switch x { | Lib.S(_) => 0 | Lib.N(_) => 1 }";
+        assert_eq!(
+            side.check(text).map(drop),
+            Err(Stop::Declined(Declined::VariantRuntime))
+        );
+        side.worker.reset();
+        assert!(of_the_walk(&mut side, "let f = x => switch x { | 1 => 0 | _ => 1 }").is_empty());
+    });
 }
 
 /// The warnings of the matches of `text`, in order.
@@ -531,12 +589,15 @@ fn write_units() {
             .collect();
         std::fs::write(directory.join(format!("{name}.res")), text).unwrap();
     }
-    for (name, warnings) in compile(&mut registry_of_runtime(), &units, &options()) {
+    let compiled = compile(&mut registry_of_runtime(), &units, &options());
+    let refused = refused(&compiled);
+    for (name, warnings) in compiled {
         std::fs::write(
             directory.join(format!("{name}.new")),
             warnings.unwrap_or("refused".to_string()),
         )
         .unwrap();
     }
+    assert_eq!(refused, [""; 0]);
     assert_same("generated", &shadow::take());
 }

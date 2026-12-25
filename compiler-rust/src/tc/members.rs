@@ -16,7 +16,7 @@ use super::scope::{
     Binder, BinderKind, Candidates, Found, Key, Namespace, OPEN_OVERRIDE, ResolvedKind, TableId,
     UNIT_MASK, Warning, WarningKind,
 };
-use super::segment::{DECL_PRIVATE, DECL_UNBOXED, DeclarationKind, EXTENSION_PAYLOAD};
+use super::segment::{DECL_PRIVATE, DeclarationKind, EXTENSION_PAYLOAD};
 use super::template::RELATIVE;
 use super::walk::typetexp::AnnotState;
 use super::walk::{ErrorKind, Walker};
@@ -393,7 +393,9 @@ impl<'a> Walker<'a> {
         }
         let row = self.annot.st.foreign.rows[run.row as usize];
         let segment = &*self.annot.scopes.units[row.unit as usize].segment;
-        segment.type_declarations[row.declaration as usize].flags & DECL_UNBOXED != 0
+        // `TypeDecl::flags` tells it of a type that is no variant only.
+        let layout = segment.signature.type_details[row.declaration as usize].representation;
+        run.kind == VARIANT && segment.signature.layouts[layout as usize].unboxed
     }
 
     /// The member of type `owner` at `position`, its row filled. O(1); the
