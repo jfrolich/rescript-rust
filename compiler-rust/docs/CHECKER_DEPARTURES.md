@@ -30536,3 +30536,30 @@ each number: 2,422 messages had numbers, and in all of them both were the unit's
 
   `k` asks for an `int`, which is what ours names. OCaml's `a` vs `a` tells the
   reader nothing. No fixture: the harnesses record OCaml's answer.
+
+## U — an optional field with a quantifier that says nothing
+
+- **U-1, today's checker accepts, until the switch (R8c).** An optional field of a
+  polymorphic type is `option<'b. p>`, and in OCaml no value but `None` and a type
+  variable fits it. When `'b` does not occur in `p`, today's checker accepts a value;
+  the program is sound and its JavaScript right. OCaml and the new checker refuse:
+
+  ```rescript
+  type p = {x: int}
+  type o = {h?: 'b. p}
+  let v = {h: {x: 1}}
+  ```
+
+  at 3:13-18, "This has type: p, but it's expected to have type: p". The same with a
+  variable, at 4:13:
+
+  ```rescript
+  type p = {x: int}
+  type o = {h?: 'b. p}
+  let q = {x: 1}
+  let v = {h: q}
+  ```
+
+  Where `'b` occurs, as in `{h?: 'b. 'b => 'b}`, all three refuse. Not repaired in
+  today's checker. With the switch such code is refused: it belongs in the
+  changelog of the switch. The quantifier can be left out.

@@ -2123,7 +2123,7 @@ fn a_record_without_an_expansion_does_not_read_the_memo() {
             todays_answer_opened(&library.registry, &[], &text).expect("a program");
         })
     };
-    for n in [100, 1_000] {
+    for n in [1_000, 100] {
         let steps = steps_of(n, n + 1) - steps_of(n, 1);
         println!("{n} records after {n} expansions: {steps} steps");
         assert!(steps <= (3 * n * n + 100 * n) as u64, "{n}: {steps}");
