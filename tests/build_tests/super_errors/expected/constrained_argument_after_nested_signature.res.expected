@@ -1,0 +1,11 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/constrained_argument_after_nested_signature.res[0m:[2m9:14[0m
+
+   7 [2m│[0m     type u = c<l>
+   8 [2m│[0m   }
+   [1;31m9[0m [2m│[0m   type u = c<[1;31ml[0m>
+  10 [2m│[0m }
+  11 [2m│[0m 
+
+  This type l = string should be an instance of type int

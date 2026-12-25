@@ -5,19 +5,20 @@
 //! A rule consumes its operands and returns what is left of them. It decides
 //! from the rows of the nodes in its hands and of their operands where those
 //! are, never from a flag of a node above them: a substitution writes the
-//! operand, not the facts of what holds it ([`Builder::substitute`]). What a
+//! operand, not the facts of what holds it ([`Builder::substitute_parameters`]). What a
 //! rule drops goes through [`Builder::release`], so that the lowering takes
 //! back the references it counted.
 //!
 //! Nothing here recurses. A plain constructor of `emit/builder.rs` has the
 //! name of the node; the rule over it has `_rule` behind it.
 #![cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
-use super::builder::{Builder, J, Kind, Reference, Row, flag, num, recycle};
+use super::builder::{Builder, J, Kind, Row, flag, num, recycle};
 use super::builder_copy::{Fresh, Released};
 use super::builder_program::is_same_import;
 use super::builder_seal::sides;
 use super::builder_shape::{argument_value, callee, element_value, is_row, property_value};
 use crate::js_ir::build::exp::{FoldedSum, fold_sum};
+use super::rules_m::RuntimeCall;
 use crate::js_ir::op::{BinOp, LengthObject};
 use oxc_ast::ast::*;
 use oxc_span::{GetSpan, GetSpanMut, SPAN, Span};
@@ -35,13 +36,21 @@ pub(crate) trait Ground: Fresh {
     /// Whether two variables are one: a variable and one made for a copy of
     /// its binder are (`Bir`'s `j_origin`). O(1).
     fn is_one_variable(&self, x: u32, y: u32) -> bool;
+    /// The text of that template as it is spelled. O(1).
+    fn source(&self, template: u32) -> &str;
+    /// The next segment of the template that is being made.
+    fn segment(&mut self, source: &str, semantic: &str);
+    /// The id of the template of the segments since the last one. O(1).
+    fn end_template(&mut self) -> u32;
+    /// The segments of a template as they are spelled.
+    fn sources(&self, template: u32) -> impl ExactSizeIterator<Item = &str>;
+    /// `Primitive_int.div`, or `mod_` with `modulo`: the import and a call of
+    /// it are the lowering's.
+    fn int_call(&mut self, modulo: bool) -> RuntimeCall;
     /// Whether two blocks have equal tag information. O(its size).
     fn is_one_tag(&self, x: u32, y: u32) -> bool;
     /// What the rule dropped.
     fn released(&mut self, given: Released);
-    /// A reference in a copy a rule made. What the copy binds is asked for as
-    /// [`Fresh`] says.
-    fn copied(&mut self, reference: Reference);
 }
 
 /// The comparison that holds when `op` does not. Of `<` and its like only the
@@ -112,8 +121,14 @@ fn object<'s, 'a>(expr: &'s Expression<'a>) -> &'s Expression<'a> {
 /// Taking a node apart.
 impl<'a> Builder<'a> {
     /// The handle of a node that is out of its parent. O(1).
-    fn held(&self, expr: Expression<'a>) -> J<'a> {
+    pub(super) fn held(&self, expr: Expression<'a>) -> J<'a> {
         J { row: self.row(&expr), expr }
+    }
+
+    /// [`Builder::hold`] of an operand that knew what it stood in.
+    fn hold_apart(&mut self, expr: Expression<'a>) {
+        self.rows.put(expr.node_id().index(), None);
+        self.hold(expr);
     }
 
     fn hold(&mut self, expr: Expression<'a>) {
@@ -157,9 +172,12 @@ impl<'a> Builder<'a> {
         self.operands.pop().expect("an operand")
     }
 
-    /// Operand `index` of `e`; the others are released (the lowering's
-    /// `Js::keep_operand`). One step per operand, and those of the releases.
+    /// Operand `index` of `e`; the others are released, and so is a `Some` that
+    /// prints as a call (the lowering's `Js::keep_operand`). One step per operand, and those of the releases.
     pub fn keep_operand(&mut self, e: J<'a>, index: usize, ground: &mut impl Ground) -> J<'a> {
+        if e.row.kind == Kind::Optional && e.row.aux == 0 {
+            ground.released(Released::Wrapped);
+        }
         let from = self.operands.len();
         let count = self.unpack_rev(e) as usize;
         assert!(index < count, "operand {index} of {count}");
@@ -199,7 +217,7 @@ impl<'a> Builder<'a> {
             }
             Expression::AssignmentExpression(node) => {
                 let node = node.unbox();
-                self.hold(match node.left {
+                self.hold_apart(match node.left {
                     AssignmentTarget::StaticMemberExpression(target) => Expression::StaticMemberExpression(target),
                     AssignmentTarget::ComputedMemberExpression(target) => Expression::ComputedMemberExpression(target),
                     AssignmentTarget::AssignmentTargetIdentifier(target) => Expression::Identifier(target),
@@ -215,10 +233,10 @@ impl<'a> Builder<'a> {
             }
             Expression::SequenceExpression(node) => node.unbox().expressions.into_iter().for_each(|part| self.hold(part)),
             _ if matches!(row.kind, Kind::Qualified | Kind::Json) => {}
-            Expression::StaticMemberExpression(node) => self.hold(node.unbox().object),
+            Expression::StaticMemberExpression(node) => self.hold_apart(node.unbox().object),
             Expression::ComputedMemberExpression(node) => {
                 let node = node.unbox();
-                self.hold(node.object);
+                self.hold_apart(node.object);
                 if row.kind == Kind::Index {
                     self.hold(node.expression);
                 }
@@ -875,4 +893,4 @@ impl<'a> Builder<'a> {
 
 #[cfg(test)]
 #[path = "rules_e_tests.rs"]
-mod tests;
+pub(super) mod tests;

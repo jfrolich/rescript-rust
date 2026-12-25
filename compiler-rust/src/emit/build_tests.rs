@@ -2,7 +2,7 @@
 //! printer on the builder"), against the legacy printer; and the copy of a unit
 //! that every file of a test is printed from too.
 use super::super::builder::Kind;
-use super::super::builder_copy::{Fresh, Released};
+use super::super::builder_copy::{Fresh, Named, Released};
 use super::*;
 use crate::js_ir::Number;
 use crate::name::Name;
@@ -17,6 +17,13 @@ struct Copies<'t, 'r> {
 }
 
 impl Fresh for Copies<'_, '_> {
+    fn enter(&mut self, _: u32) {}
+    fn leave(&mut self) {}
+    fn site(&mut self, _: Named, _: u32) -> u32 {
+        0
+    }
+    fn wrapped(&mut self) {}
+    fn counter(&mut self, _: u32) {}
     fn variable(&mut self, source: u32) -> u32 {
         self.asked.push(source);
         let name = Some(self.names.name(source)).filter(|name| !name.is_empty()).map(Name::new);
@@ -50,7 +57,7 @@ pub(in crate::emit) fn copied(b: &mut Builder<'_>, facts: &mut Facts<'_>, names:
     let bound = names.all().len();
     let mut copies = Copies { facts, names, asked: Vec::new() };
     let (nodes, rows) = (b.nodes(), |b: &Builder<'_>, from: usize| {
-        let mut kinds = b.rows[from + 1..].iter().map(|row| row.kind as u8).collect::<Vec<_>>();
+        let mut kinds = b.rows.iter().skip(from + 1).map(|row| row.kind as u8).collect::<Vec<_>>();
         kinds.sort_unstable();
         kinds
     });
@@ -65,7 +72,7 @@ pub(in crate::emit) fn copied(b: &mut Builder<'_>, facts: &mut Facts<'_>, names:
     // The names of a copy are its original's, so the text does not tell.
     let mut own = vec![true; bound];
     copies.asked.drain(..).for_each(|source| own[source as usize] = false);
-    for row in b.rows[nodes + 1..].iter().filter(|row| row.kind == Kind::Var) {
+    for row in b.rows.iter().skip(nodes + 1).filter(|row| row.kind == Kind::Var) {
         assert!(own.get(row.payload as usize) != Some(&false), "a reference of the copy to a variable its original binds");
     }
     assert_eq!(given.iter().filter(|given| matches!(given, Released::Function(_))).count(), of(&copy_rows, Kind::Fun));

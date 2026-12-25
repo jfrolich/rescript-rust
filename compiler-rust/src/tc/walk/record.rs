@@ -6,7 +6,9 @@ use super::super::expand::ExpandMode;
 use super::super::graph::{CONSTR, GENERIC, NONE, Node, Speculation, TUPLE, Ty, VAR};
 use super::super::members::Concrete;
 use super::super::pattern::{FIELD_OPTIONAL, constructor};
-use super::super::scope::{ARMED_MATCH, ARMED_OPEN, Binder, BinderKind, WarningKind};
+use super::super::scope::{
+    ARMED_IGNORED, ARMED_MATCH, ARMED_OPEN, Binder, BinderKind, WarningKind,
+};
 use super::super::segment::EXTENDED;
 use super::super::{Declined, Stop};
 use super::{
@@ -419,9 +421,10 @@ impl<'a> Walker<'a> {
             super::super::steps::tick();
             let entry = scopes.armed[at as usize];
             // A pattern typed again arms nothing (`Walker::arm_variables`).
-            if entry & (ARMED_OPEN | ARMED_MATCH) != 0
+            if entry & (ARMED_OPEN | ARMED_MATCH | ARMED_IGNORED) != 0
                 || scopes.binders.kind[entry as usize] == BinderKind::Let
             {
+                scopes.warning_sets.arm(scopes.armed.len() as u32);
                 scopes.armed.push(entry);
             }
         }

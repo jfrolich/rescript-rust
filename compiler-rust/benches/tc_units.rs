@@ -28,6 +28,7 @@ use rescript_compiler::tc::bridge::from_old::published_segment;
 use rescript_compiler::tc::scope::UnitSource;
 use rescript_compiler::tc::segment::Segment;
 use rescript_compiler::tc::unit::{Items, Opens, Unit, Worker};
+use rescript_compiler::tc::warnings::UNSET;
 use rescript_compiler::types::context::TypeContext;
 use rescript_compiler::types::env::initial_env;
 use rescript_compiler::types::typecore::{TypeCheckContext, prepare_typecheck_arena};
@@ -137,6 +138,8 @@ fn new(
         arena,
         items: Items::Implementation(structure),
         has_interface: false,
+        keep_locations: true,
+        warnings: &UNSET,
         opens: Opens {
             nopervasives: true,
             modules: &[],

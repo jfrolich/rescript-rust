@@ -15,6 +15,7 @@ use super::{Declined, Stop};
 use crate::cmi::cmi_format::read_cmi;
 use crate::cmi::sig_reader::SigReadContext;
 use crate::context::IdGenerator;
+use crate::diagnostics::WarningConfig;
 use crate::parse_arena::{LocIdx, ParseArena};
 use crate::parser::ast::StructureItem;
 use crate::parser::module;
@@ -1178,14 +1179,22 @@ let v = y => {g: (y, {let z = y; {f: mk(z.x)}}, mk(1))}",
         ),
     ] {
         let (arena, structure) = parse(text).expect("a program");
-        side.worker.decls.uses.warn_ambiguous = true;
         let result = side
             .worker
-            .walk(&unit_of(&arena, &structure), &mut side.units);
+            .walk(&every_warning(&arena, &structure), &mut side.units);
         assert!(result.is_ok(), "{result:?} {text}");
         let rows = walk_warnings(&arena, &side.worker.scopes.warnings);
         side.worker.reset();
         assert_eq!(rows, expected, "{text}");
+    }
+}
+
+/// [`unit_of`] with every warning on.
+fn every_warning<'a>(arena: &'a ParseArena, structure: &'a [StructureItem]) -> Unit<'a> {
+    const EVERY: WarningConfig = WarningConfig::everything();
+    Unit {
+        warnings: &EVERY,
+        ..unit_of(arena, structure)
     }
 }
 
@@ -1765,12 +1774,11 @@ fn what_is_not_typed_again_is_reported_again() {
         let (arena, structure) = parse(&text).expect("a program");
         let [again, once] = [true, false].map(|again| {
             side.worker.w.always_again = again;
-            side.worker.decls.uses.warn_ambiguous = true;
             let mut answer = Ok(());
             let steps = steps::scope(|| {
                 answer = side
                     .worker
-                    .walk(&unit_of(&arena, &structure), &mut side.units);
+                    .walk(&every_warning(&arena, &structure), &mut side.units);
             });
             let scopes = &side.worker.scopes;
             let armed: Vec<(u32, u32)> = scopes
@@ -1810,8 +1818,7 @@ fn write_nests_for_ocaml() {
         std::fs::write(path, &text).unwrap();
         let (arena, structure) = parse(&text).expect("a program");
         let worker = &mut both.side.worker;
-        worker.decls.uses.warn_ambiguous = true;
-        let result = worker.walk(&unit_of(&arena, &structure), &mut both.side.units);
+        let result = worker.walk(&every_warning(&arena, &structure), &mut both.side.units);
         let word = match result {
             Ok(()) => "accepted".to_string(),
             Err(Stop::Declined(reason)) => format!("{reason:?}"),

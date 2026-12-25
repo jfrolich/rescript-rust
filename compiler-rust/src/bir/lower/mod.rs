@@ -598,10 +598,14 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     inline_imports: usize,
     inline_reductions: usize,
     inline_scratch: crate::bir::l::beta::Scratch,
+    source_copy: call::SourceCopy,
     external_bindings: Vec<[Option<VarId>; 2]>,
     module_constants: Vec<ModuleConstants>,
     direct: bool,
     next_order: u32,
+    /// How many variables the unit has in Lambda: one from here on is made by the
+    /// lowering.
+    source_variables: u32,
     /// The lowering built a record rest (`State::record_rest`): the unit has
     /// a walk of `rest::materialize`.
     has_rest: bool,
@@ -707,6 +711,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             let made = arena.new_var_id(input.arena.vars.name(var), input.arena.vars.order(var));
             assert_eq!(made, var);
             arena.vars.flags[i] = input.arena.vars.flags[i];
+            arena.vars.j_origin[i] = input.arena.vars.origin(var);
             // A variable of the input that is a JavaScript global has the
             // flag from here on, as one the lowering makes has it where it
             // is made: a reference to it is one the external-shadow
@@ -729,6 +734,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
                 dynamic_import: false,
             })
             .collect();
+        let source_variables = input.arena.vars.len() as u32;
         let next_order = (0..input.arena.vars.len())
             .map(|i| input.arena.vars.order(VarId(i as u32)))
             .max().unwrap_or(0).checked_add(1).expect("identifier order capacity");
@@ -764,7 +770,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             external_values: Vec::new(),
             inline_globals: Vec::new(), inline_foreign: Vec::new(), inline_templates: Default::default(),
             inline_param_stats: Vec::new(), inline_engine: Default::default(), inline_imports: 0, inline_reductions: 0,
-            inline_scratch: Default::default(),
+            inline_scratch: Default::default(), source_copy: Default::default(),
             external_bindings: Vec::new(),
             module_constants: (0..arena.pools.j_modules.len()).map(|_| ModuleConstants::Unread).collect(),
             source: input.arena,
@@ -787,6 +793,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             direct: false,
             has_rest: false,
             next_order,
+            source_variables,
             resolver: None,
             cross_module_inline: false,
             check_div_by_zero: true,
@@ -995,10 +1002,19 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         let mut modules = self.modules();
         let mut asked_modules = std::mem::take(&mut self.registered_modules);
         asked_modules.truncate(self.asked_modules);
+        // In a unit where a binding can print with the name of a global, which
+        // references are qualified, before the free lists are made of what
+        // each reads. Almost no unit is one (`Globals::active`).
+        let mut replayed = names::Replayed::default();
+        if self.arena.js_scope.as_ref().expect("lowering scope").globals.active {
+            let global_this = self.global_variable("globalThis");
+            let names::Storage { tables, scratch, plan, shake, .. } = &mut self.names;
+            replayed = names::qualify(&mut self.js, &mut self.arena, &mut block, (&self.idents[..], &shake.removed[..], global_this), (tables, scratch, plan));
+        }
         names::settle(&self.js, &mut self.arena, &self.idents);
         self.names.reserve(&self.arena);
         let mut printed = crate::emit::Printed::default();
-        let replayed = self.replay_names(&mut block, &modules, &mut printed);
+        replayed += self.replay_names(&mut block, &modules, &mut printed);
         self.keep_first_named(&block, &mut modules, &mut printed);
         let sealed = self.names.sealed();
         debug_assert_eq!(self.js.stmt_id(&self.arena, &block), root.0, "the root keeps its id through the replay");

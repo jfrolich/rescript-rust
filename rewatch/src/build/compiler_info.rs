@@ -135,7 +135,6 @@ pub fn mismatched_packages<'a>(
         .collect()
 }
 
-/// Record the compiler identity of this build for every package.
 /// The compiler identity to record for each package of the build (see
 /// [`recorded_entries`]).
 pub fn source_map_args(build_state: &BuildCommandState) -> Vec<String> {
@@ -154,22 +153,6 @@ pub fn recorded_entries(
     let mut entries = current_entries(package, &build_state.compiler_info, source_map_args)?;
     entries.push((VERSION, env!("CARGO_PKG_VERSION").to_string()));
     Some(entries)
-}
-
-pub fn write_compiler_info(build_state: &BuildCommandState) {
-    let source_map_args = source_map_args(build_state);
-    build_state.packages.par_iter().for_each(|(_, package)| {
-        if let Some(entries) = recorded_entries(build_state, package, &source_map_args) {
-            // The record read at the start of the build holds the package's
-            // metadata, unless the package was cleaned since.
-            let recorded = build_state
-                .previous_in_process
-                .as_ref()
-                .and_then(|previous| previous.packages.get(&package.name))
-                .map(|record| &record.state.meta);
-            state_db::write_meta_over(package, recorded, &entries);
-        }
-    });
 }
 
 #[cfg(test)]

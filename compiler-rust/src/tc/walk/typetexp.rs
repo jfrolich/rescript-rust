@@ -541,7 +541,8 @@ impl Annot<'_> {
     fn use_type(&mut self, found: Found, last: Key, loc: u32) -> Result<(u32, u32), Stop> {
         // What the open hides is not read here: `find_type` reports
         // nothing of it (the shadowing warning is a row of `use_found`).
-        self.scopes.use_found(found, last, loc);
+        self.scopes
+            .use_path(&self.st.modules, found, last, loc);
         match found.item.kind() {
             ResolvedKind::Binder(binder)
                 if self.scopes.binders.kind[binder.0 as usize] == BinderKind::Type =>
@@ -625,16 +626,22 @@ impl Annot<'_> {
                     ..found
                 })
             }
-            Err(error) => Err(match error.kind {
-                PathErrorKind::Abstract
-                | PathErrorKind::Application
-                | PathErrorKind::Unsupported => Stop::Declined(foreign::declined(error.kind)),
-                PathErrorKind::Unbound
-                | PathErrorKind::UnboundModule
-                | PathErrorKind::Functor
-                | PathErrorKind::MissingAlias
-                | PathErrorKind::RecursiveModule => self.unbound(error, loc),
-            }),
+            Err(error) => {
+                // The modules before the failing one are used, and reported when
+                // deprecated, before the error.
+                self.scopes
+                    .use_modules(modules, &path[..modules.len()], loc);
+                Err(match error.kind {
+                    PathErrorKind::Abstract
+                    | PathErrorKind::Application
+                    | PathErrorKind::Unsupported => Stop::Declined(foreign::declined(error.kind)),
+                    PathErrorKind::Unbound
+                    | PathErrorKind::UnboundModule
+                    | PathErrorKind::Functor
+                    | PathErrorKind::MissingAlias
+                    | PathErrorKind::RecursiveModule => self.unbound(error, loc),
+                })
+            }
         }
     }
 

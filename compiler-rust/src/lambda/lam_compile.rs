@@ -931,6 +931,9 @@ impl LambdaCompiler {
                     let unsealed = coerced_program(unsealed.program.arena, unsealed.program.block, exports.clone(), reservations.clone(), None);
                     let mut new = coerced_program(j, block, exports, reservations, shadow_side_effect);
                     new.modules = names.imports;
+                    // Which references to JavaScript globals are shadowed,
+                    // written before anything is named.
+                    crate::bir::bridge_j::qualify(&mut new, &qualified);
                     // THREE_TREES 11.4, "T5 part B as redesigned" (d): the
                     // naming log's names against the pass on the same
                     // program. Counted in the report; the names are not
@@ -945,8 +948,6 @@ impl LambdaCompiler {
                         }
                         Err(_) => stats.names_uncompared = 1,
                     }
-                    // Which references to JavaScript globals are shadowed.
-                    crate::bir::bridge_j::qualify(&mut new, &qualified);
                     if new.side_effect.is_none() {
                         new.side_effect = required_module_side_effect_reason(self.module_path_resolver.as_ref(), &new.modules);
                     }
@@ -2007,7 +2008,8 @@ impl LambdaCompiler {
 
     /// `compile_ifthenelse` (lam_compile.ml:1579-1611) in a `NeedValue`
     /// continuation. Cost: both branches as values, and again as assignments
-    /// when one of them needs statements.
+    /// when one of them needs statements; then also a move of the statements of
+    /// the test, before which the result is declared.
     fn compile_if_value(
         &mut self,
         a: &mut LamArena,
@@ -2029,7 +2031,8 @@ impl LambdaCompiler {
         let tmp = self.fresh_tmp_ident();
         let then_block = self.compile_assign_to_target_block(a, &tmp, then_);
         let else_block = self.compile_assign_to_target_block(a, &tmp, else_);
-        prelude.push(JS::define(tmp, None, LetKind::Strict, &mut self.j));
+        // lam_compile.ml:1602: before the statements of the test.
+        prelude.insert(0, JS::define(tmp, None, LetKind::Strict, &mut self.j));
         prelude.push(JS::if_(cond.expr, &then_block, &else_block, &mut self.j));
         Compiled {
             prelude,
