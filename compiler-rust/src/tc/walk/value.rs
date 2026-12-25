@@ -96,6 +96,9 @@ impl<'a> Walker<'a> {
             rule = rules::of_primitive(primitive);
             let first = primitive.as_bytes().first();
             let arity = arity(self.annot.c, ty)?;
+            if primitive == "%makeref" && arity.is_some_and(|arity| arity >> 1 == 1) {
+                rule = rules::MAKE_REF;
+            }
             if arity.is_none() && intrinsic && !matches!(first, Some(b'%' | b'#')) {
                 return Err(Stop::Error);
             }

@@ -1,5 +1,6 @@
 //! J normalising constructors, indexed by BACKEND_LOWERING section 6.
 use crate::bir::{Bir, NodeFlags, NodeId};
+use crate::lambda::lam_tag_info::FieldAt;
 
 /// J-M14, O:339 push_effect_expression: discard a strictly pure effect value.
 /// All expression producers supported by S3.3a are strictly pure. Their
@@ -1319,39 +1320,25 @@ pub fn jm10_int_bnot(b: &mut Bir, value: NodeId) -> NodeId {
     }
 }
 
-/// J-M11, E:664/E:695/E:711 pure literal projections. `field` is authoritative
-/// on records; a missing named record field never falls back to the index. One
-/// that a sparse literal does not write is `undefined` (js_exp_make.ml:565).
+/// J-M11, E:664/E:695/E:711 pure literal projections: the element of the field
+/// `field` at position `index` of the type of the read, `undefined` for one that a sparse literal
+/// does not write (js_exp_make.ml:565).
 /// On success consumes the target and returns its retained element; on failure
 /// leaves the target unchanged for the caller's plain field-access constructor.
-pub fn jm11_projection(
-    b: &mut Bir,
-    target: NodeId,
-    field: Option<&str>,
-    index: Option<i32>,
-) -> Option<NodeId> {
+pub fn jm11_projection(b: &mut Bir, target: NodeId, field: Option<&str>, index: i32) -> Option<NodeId> {
     if !super::facts::strictly_pure(b, target) {
         return None;
     }
     let value = match b.view(target) {
-        View::JBlockLit { values, info } => {
-            let tag = b.block_tag(info);
-            if let (Some(field), Some(fields)) = (field, tag.record_fields()) {
-                let found = values
-                    .iter()
-                    .zip(fields)
-                    .find_map(|(&v, (name, _))| (name == field).then_some(v));
-                let unwritten = index.is_some_and(|index| tag.is_sparse_at(index));
-                if found.is_none() && unwritten {
-                    b.release(target);
-                    return Some(p::node(b, View::JUndefined, 0));
-                }
-                found
-            } else {
-                values.get(usize::try_from(index?).ok()?).copied()
+        View::JBlockLit { values, info } => match b.block_tag(info).field_at(index, field, values.len()) {
+            FieldAt::Written(at) => values.get(at).copied(),
+            FieldAt::NotWritten => {
+                b.release(target);
+                return Some(p::node(b, View::JUndefined, 0));
             }
-        }
-        View::JArray { values } => values.get(usize::try_from(index?).ok()?).copied(),
+            FieldAt::Missing => None,
+        },
+        View::JArray { values } => values.get(usize::try_from(index).ok()?).copied(),
         _ => None,
     }?;
     p::retain(b, &[target], &[value]);
