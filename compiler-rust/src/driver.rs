@@ -592,11 +592,12 @@ where
         },
         |checked, deprecated| {
             if unit.options.checker == CheckerChoice::Both {
-                let published = checked.publish(&checked_unit, deprecated);
-                return Accepted { published: Some(published), typed: None };
+                // One with a module of its own publishes nothing yet, and is not compared.
+                let published = checked.publish(&checked_unit, deprecated).ok();
+                return Accepted { published, typed: None };
             }
             let kept = unit.whole_tree.map(|reader| format!("{reader:?}")).or_else(|| {
-                (!rows::has_tree(checked, &checked_unit)).then(|| "a warning or a derived item".to_string())
+                (!rows::has_tree(checked, &checked_unit)).then(|| "a warning, a derived item or a module".to_string())
             });
             if let Some(why) = kept {
                 log::debug!(target: "rescript_checker", "tc-kept {filename}: {why}");
@@ -608,7 +609,7 @@ where
             tctx.derived_census = syntax.arena.derived_census.clone();
             // It opens what the new checker has opened.
             let typed = env.ok().map(|env| {
-                let segment = checked.publish(&checked_unit, deprecated);
+                let segment = checked.publish(&checked_unit, deprecated).expect("`has_tree`");
                 let typed = rows::tree(checked, &checked_unit, &segment, &mut tctx, env.clone());
                 (tctx, typed, env, segment)
             });

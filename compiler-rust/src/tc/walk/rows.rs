@@ -88,6 +88,9 @@ pub struct Rows {
     /// The parameters whose pattern does not match every value, a function's in
     /// their order.
     pub partial: Vec<PatIdx>,
+    /// A coercion or a pattern `...t` was typed, which the typed tree is not built
+    /// for yet (`bridge::rows::has_tree`); a row or an object shows in its type.
+    pub formless: bool,
 }
 
 impl Rows {
@@ -151,6 +154,7 @@ impl Rows {
             call_args,
             fields,
             partial,
+            formless,
         } = self;
         exprs.clear();
         shared.clear();
@@ -159,5 +163,6 @@ impl Rows {
         call_args.clear();
         fields.clear();
         partial.clear();
+        *formless = false;
     }
 }

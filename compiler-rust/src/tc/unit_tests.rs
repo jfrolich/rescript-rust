@@ -54,7 +54,7 @@ const BOTH: &[(&str, Says)] = &[
     ("type tNN = ..", Scan(Declined::ExtensibleType)),
     ("exception ENN", Scan(Declined::Exception)),
     ("module type SNN = {}", Scan(Declined::ModuleType)),
-    ("open MNN", Scan(Declined::Open)),
+    ("open MNN", Walk(Stop::Error)),
     ("%%ext", Scan(Declined::ExtensionItem)),
     ("/** doc */\ntype tNN = int", Checked),
     (
@@ -85,14 +85,14 @@ const BOTH: &[(&str, Says)] = &[
     ("type tNN = | @as(1) A", Scan(Declined::VariantRuntime)),
     ("type tNN = int = A | B", Scan(Declined::Reexport)),
     ("type tNN = private int", Scan(Declined::PrivateType)),
-    ("type tNN = private [> #a]", Scan(Declined::PrivateRow)),
+    ("type tNN = private ([> #a] as 'r)", Scan(Declined::PrivateRow)),
     (
-        "type tNN = {\"o\": int}",
-        Walk(Stop::Declined(Declined::ObjectType)),
+        "type tNN = array<module(S)>",
+        Walk(Stop::Declined(Declined::PackageType)),
     ),
     (
-        "type tNN = int and uNN = [#a]",
-        Walk(Stop::Declined(Declined::PolyVariantType)),
+        "type tNN = int and uNN = module(S)",
+        Walk(Stop::Declined(Declined::PackageType)),
     ),
     (
         "type tNN = module(S)",
@@ -119,7 +119,7 @@ const IMPLEMENTATION: &[(&str, Says)] = &[
     ("let rec xNN = 1", Value),
     ("1", Nothing),
     ("nope", Walk(Stop::Error)),
-    ("module MNN = {}", Scan(Declined::Module)),
+    ("module MNN = {}", Nothing),
     ("module MNN = F(X)", Scan(Declined::Module)),
     ("module rec MNN: S = {}", Scan(Declined::RecursiveModule)),
     ("include MNN", Scan(Declined::Include)),
@@ -170,7 +170,7 @@ impl File {
 fn answer(worker: &mut Worker, unit: &Unit<'_>) -> Result<Vec<Group>, Stop> {
     let result = worker
         .check_unit(unit, &mut Published::default())
-        .map(|checked| checked.groups.clone());
+        .map(|checked| checked.w.groups.clone());
     assert_forgotten(worker);
     result
 }
@@ -178,12 +178,12 @@ fn answer(worker: &mut Worker, unit: &Unit<'_>) -> Result<Vec<Group>, Stop> {
 /// How many items of a unit that is checked to its end bind values.
 fn values(worker: &mut Worker, unit: &Unit<'_>) -> usize {
     let checked = worker.check_unit(unit, &mut Published::default());
-    checked.expect("checked to its end").values.len()
+    checked.expect("checked to its end").w.item_ends.len()
 }
 
 fn assert_forgotten(worker: &Worker) {
-    assert!(worker.values.is_empty());
-    assert!(worker.groups.is_empty());
+    assert!(worker.w.item_ends.is_empty());
+    assert!(worker.w.groups.is_empty());
     assert_eq!(worker.decls.rows.len(), worker.decls.first as usize);
     assert_eq!(worker.c.types.rows.len(), worker.decls.first as usize);
     assert_eq!(worker.scopes.entered.len(), 1);
@@ -268,7 +268,7 @@ fn a_declaration_declines_for_what_is_written_first() {
             Declined::Unboxed,
         ),
         (
-            "type t = {\"o\": int}\ntype u = private int".into(),
+            "type t = module(S)\ntype u = private int".into(),
             Declined::PrivateType,
         ),
         ("type t = nothing\n%%ext".into(), Declined::ExtensionItem),
@@ -725,20 +725,21 @@ fn lines(n: usize, line: impl Fn(usize) -> String) -> String {
 #[test]
 fn a_unit_is_linear() {
     let declined = |reason| Err(Stop::Declined(reason));
-    linear("attributes", |n| lines(n, |_| "@@note".into()), Ok(()), 1);
+    linear("attributes", |n| lines(n, |_| "@@note".into()), Ok(()), 2);
     linear(
         "groups",
         |n| lines(n, |at| format!("type t{at} = int")),
         Ok(()),
-        // 2 of them the end of the unit: the type marked and asked.
-        31 + 2,
+        // 3 of them the end of the unit: the type marked, asked, and asked for a name in
+        // JavaScript; 1 the item.
+        31 + 4,
     );
     linear(
         "one group",
         |n| "type rec z = int\n".to_string() + &lines(n, |at| format!("and t{at} = int")),
         Ok(()),
-        // 2 of them the end of the unit: the type marked and asked.
-        34 + 2,
+        // 3 of them the end of the unit: as above.
+        34 + 3,
     );
     linear(
         "members of one type",
@@ -779,7 +780,7 @@ fn a_deep_item_that_declines_is_not_entered() {
         nested("module M = {let x = ", "[", "]")
             .trim_end()
             .to_string()
-            + "}",
+            + "}\n%%ext",
     ] {
         let (arena, structure) = on_a_deep_stack(move || parsed(&text));
         let thread = std::thread::Builder::new().stack_size(128 << 10);
@@ -787,10 +788,7 @@ fn a_deep_item_that_declines_is_not_entered() {
             .spawn(move || {
                 let steps = steps::scope(|| {
                     let result = scan_unit(&unit_of(&arena, &structure));
-                    assert!(matches!(
-                        result,
-                        Err(Declined::ExtensionItem | Declined::Module)
-                    ));
+                    assert_eq!(result, Err(Declined::ExtensionItem));
                 });
                 assert!(steps <= 2, "{steps}");
                 (arena, structure)
@@ -819,6 +817,9 @@ fn kept(worker: &Worker) -> Vec<usize> {
         c.g.params.len(),
         c.g.forward.len(),
         c.g.template_nodes.len(),
+        c.extras.descriptors.len(),
+        c.extras.variants.len(),
+        c.extras.row_fields.len(),
         c.types.rows.len(),
         c.types.occurs.len(),
         c.types.manifests.len(),
@@ -870,12 +871,13 @@ fn a_thousand_units_leave_one_worker_as_it_was() {
         "type a = Missing.t",
         "type rec a = {f: b, g: Dep.u} and b = array<a>\ntype c = {f: a, g: nothing}",
         "type rec a = array<b> and b = (a, Dep.t<int>)",
-        "type a = Dep.u\ntype b = (a, {\"o\": int})",
+        "type a = Dep.u\ntype b = (a, module(S))",
         "type t = int\n%%ext",
         "let id = x => x\nlet a = {let b = id(1); (y, z) => id(z(b, y))}\nlet w = id(id)",
-        "let id = x => x\nlet a = (x, y) => {let b = id(1); let c = id(y); c(b, {\"o\": x})}",
+        "let id = x => x\nlet a = (x, y) => {let b = id(1); let c = id(y); c(b, dict{\"o\": x})}",
         "type r = {f: int, g: string}\nlet a = r => switch r { | {f, g: _} => (f, r.g) | _ => (Missing, 1) }",
         "let a = x => {let y = {f: x}; switch y.f { | Dep.A(z) | Dep.B(z) => [z, Dep.A(1)] }}",
+        "type p = private [> #a(int)]\nlet a = x => (x[\"o\"], #b(x))\nlet b = ({\"o\": 1, \"p\": #a} :> {\"o\": int})",
         "let a = (Dep.A(x), {Dep.f: y}) => switch (x, y) { | (Some(1 | 2), [_, z]) => {f: z} | _ => {f: ?1} }",
     ];
     let units: Vec<_> = texts.iter().map(|text| parsed(text)).collect();
@@ -893,7 +895,7 @@ fn a_thousand_units_leave_one_worker_as_it_was() {
         let accepted = side.worker.check_unit(&unit, &mut side.units).is_ok();
         assert_eq!(
             accepted,
-            matches!(at % units.len(), 0),
+            matches!(at % units.len(), 0 | 10),
             "{}",
             texts[at % units.len()]
         );

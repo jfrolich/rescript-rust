@@ -250,6 +250,13 @@ pub struct Scope {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TableId(pub u32);
 
+impl Default for TableId {
+    /// No table.
+    fn default() -> Self {
+        TableId(NONE)
+    }
+}
+
 /// [`TableId`] bit of an imported table.
 pub const IMPORTED: u32 = 1 << 31;
 
@@ -492,7 +499,8 @@ pub struct Warning {
     /// It is configured as an error.
     pub error: bool,
     /// Where it is reported: the use (deprecation), the `open` (shadowing,
-    /// unused open), the declaration (unused binder).
+    /// unused open), the declaration (unused binder). [`NONE`]: no place, for what the
+    /// check of a match reports of a pattern it made.
     pub loc: u32,
     /// `Deprecated`: the [`Resolved`] used. `OpenShadows`: the [`Key`]
     /// shadowed. `Unused`: the [`Binder`]. `UnusedOpen`: the open's index.

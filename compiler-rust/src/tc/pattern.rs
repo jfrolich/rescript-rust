@@ -11,6 +11,7 @@ use super::expand::ExpandMode;
 use super::graph::{CONSTR, GENERIC, Graph, NONE, Node, TUPLE, Ty, VAR};
 use super::scope::{Binder, BinderKind, Key, Namespace, PATTERN, WarningKind};
 use super::segment::EXTENDED;
+use super::tag_pattern::{RowIndexes, TagPattern, Tagged};
 use super::unify::Clash;
 use super::walk::rows::PatRow;
 use super::walk::{ErrorKind, Scheme, UNUSED, Walker};
@@ -50,7 +51,8 @@ pub enum PatKind {
     /// `a`: the member, which gives the declaration and the position in it.
     /// `first`: the arguments, one word each.
     Construct,
-    /// `a`: the name of the tag. `first`: the argument, when `len` is 1.
+    /// `a`: the name of the tag. `first`: the argument, when `len` is 1; with
+    /// [`TAGGED`] the word before it is a row of [`Pats::tags`].
     Variant,
     /// `first`: two words a field, by position in the declaration: the
     /// member with [`FIELD_OPTIONAL`], and the pattern. With [`REST`] one
@@ -61,7 +63,8 @@ pub enum PatKind {
     /// `first`: three words an entry: the key (a `StrIdx`), 1 for `?`, the
     /// pattern.
     Dict,
-    /// `first`: the two sides. A variable both have is one binder.
+    /// `first`: the two sides. A variable both have is one binder. With
+    /// [`TYPE_SPREAD`] `a` is the type `as` gives it.
     Or,
 }
 
@@ -75,6 +78,10 @@ pub const REST: u8 = 4;
 /// [`Pat::flags`]: the `Some` an optional field written without `?` stands
 /// for (`wrap_some`, compiler/ml/typecore.ml:1337).
 pub const IMPLICIT_OPTION: u8 = 8;
+/// [`Pat::flags`]: a tag of the source, or of the `#...t` in it.
+pub const TAGGED: u8 = 16;
+/// [`Pat::flags`]: an or-pattern that is `#...t`.
+pub const TYPE_SPREAD: u8 = 32;
 /// The bit of a record field's member word: `?` is written.
 pub const FIELD_OPTIONAL: u32 = 1 << 31;
 /// [`Pat::len`]: the count is the word of [`Pats::lists`] before `first`.
@@ -85,7 +92,8 @@ pub const LONG: u16 = u16::MAX;
 #[repr(C)]
 pub struct Pat {
     pub kind: PatKind,
-    /// [`FROM_SPREAD`], [`EXTENSION`], [`REST`], [`IMPLICIT_OPTION`].
+    /// [`FROM_SPREAD`], [`EXTENSION`], [`REST`], [`IMPLICIT_OPTION`], [`TAGGED`],
+    /// [`TYPE_SPREAD`].
     pub flags: u8,
     /// How many children it has (fields and entries, not words), or
     /// [`LONG`].
@@ -168,7 +176,7 @@ struct PatFrame {
 
 /// What an arm of the pattern walk did: 12 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PatFlow {
+pub(super) enum PatFlow {
     /// It asks for this part, against this type.
     Child(PatIdx, Ty),
     /// The pattern is typed: its pool index.
@@ -186,6 +194,12 @@ pub struct Pats {
     /// By row: its location. A pattern the checker made has a ghost one.
     pub locs: Vec<u32>,
     pub constants: Vec<PatConstant>,
+    /// The tags of the patterns, a parent before the tags below it and those in
+    /// the order written: `iter_pattern`'s.
+    pub tags: Vec<TagPattern>,
+    /// The matches whose patterns name a tag, by their first pattern, ascending.
+    pub tagged: Vec<Tagged>,
+    pub indexes: RowIndexes,
     /// The type of each occurrence in `WalkState::variables`: that of its scheme
     /// but in the right part of an or-pattern.
     types: Vec<Ty>,
@@ -198,7 +212,7 @@ pub struct Pats {
     again: bool,
     frames: Vec<PatFrame>,
     /// Scratch of [`Walker::as_type`]: patterns to look at, and in order.
-    work: Vec<u32>,
+    pub work: Vec<u32>,
     order: Vec<u32>,
 }
 
@@ -230,6 +244,9 @@ impl Pats {
             lists,
             locs,
             constants,
+            tags,
+            tagged,
+            indexes,
             types,
             left: _,
             again,
@@ -241,6 +258,9 @@ impl Pats {
         lists.clear();
         locs.clear();
         constants.clear();
+        tags.clear();
+        tagged.clear();
+        indexes.reset();
         types.clear();
         *again = false;
         frames.clear();
@@ -384,7 +404,13 @@ impl<'a> Walker<'a> {
             PatternDesc::Ppat_interval(bounds) => {
                 return self.interval(node, bounds.0, bounds.1, loc, expected);
             }
-            PatternDesc::Ppat_alias(inner, _) => {
+            PatternDesc::Ppat_alias(inner, name) => {
+                // 1436-1442: `...t as x` gives `x` the type `t`.
+                if let PatternDesc::Ppat_variant_spread(lid) = &arena.get_pat(*inner).ppat_desc {
+                    let (part, ty) = self.spread_pattern(lid, expected)?;
+                    self.written(*inner, part, expected, NONE);
+                    return self.alias(node, name, part, ty, binds);
+                }
                 self.w.pats.frames.push(frame);
                 return Ok(PatFlow::Child(*inner, expected));
             }
@@ -429,12 +455,19 @@ impl<'a> Walker<'a> {
                 let fields = arena.pat_field_list(record.0);
                 return self.enter_record_pattern(fields, expected, loc);
             }
-            // The constructors of the type must be a subtype of the expected
-            // type (`extract_type_from_pat_variant_spread`, 738): R6b has
-            // `Ctype.subtype`.
-            PatternDesc::Ppat_variant_spread(_) => Declined::Coercion,
+            PatternDesc::Ppat_variant(tag) => {
+                self.w.pats.frames.push(frame);
+                return self.enter_tag_pattern(tag, expected, loc);
+            }
+            PatternDesc::Ppat_type(lid) => {
+                let (pat, resolved) = self.type_pattern(lid, expected, loc)?;
+                return Ok(self.written(node, pat, expected, resolved));
+            }
+            PatternDesc::Ppat_variant_spread(lid) => {
+                let (pat, _) = self.spread_pattern(lid, expected)?;
+                return Ok(self.written(node, pat, expected, NONE));
+            }
             PatternDesc::Ppat_dict(_) => Declined::Dict,
-            PatternDesc::Ppat_variant(_) | PatternDesc::Ppat_type(_) => Declined::VariantExpression,
             PatternDesc::Ppat_unpack(_) => Declined::Pack,
             PatternDesc::Ppat_exception(_) => Declined::Try,
             PatternDesc::Ppat_extension(_) => Declined::ExtensionItem,
@@ -451,7 +484,6 @@ impl<'a> Walker<'a> {
         let pattern = arena.get_pat(frame.node);
         match &pattern.ppat_desc {
             PatternDesc::Ppat_alias(_, name) => {
-                let loc = pattern.ppat_loc.0;
                 // `build_as_type`, 1450-1456; a type that is given later is
                 // the variable's too.
                 let mut ty = frame.expected;
@@ -461,14 +493,8 @@ impl<'a> Walker<'a> {
                     self.annot.c.g.end_def();
                     self.annot.c.generalize(ty);
                 }
-                let kind = match binds {
-                    BinderKind::Let => BinderKind::Let,
-                    _ => BinderKind::Alias,
-                };
-                let binder = self.variable(frame.node, name, loc, ty, kind)?;
                 self.w.pats.frames.pop();
-                let expected = self.w.pats.rows[part as usize].ty;
-                Ok(self.typed(frame.node, PatKind::Alias, binder.0, part, 0, expected))
+                self.alias(frame.node, name, part, ty, binds)
             }
             PatternDesc::Ppat_or(_, right) => {
                 if frame.state == 0 {
@@ -486,13 +512,36 @@ impl<'a> Walker<'a> {
             PatternDesc::Ppat_record(..) => self.resume_record_pattern(at, part),
             PatternDesc::Ppat_constraint(parts) => Ok(self.resume_annotated(frame, parts.0, part)),
             _ => {
-                let construct = matches!(pattern.ppat_desc, PatternDesc::Ppat_construct(..));
-                let slot = frame.base as usize + CONSTRUCT_PARTS * usize::from(construct);
+                let named = matches!(
+                    pattern.ppat_desc,
+                    PatternDesc::Ppat_construct(..) | PatternDesc::Ppat_variant(_)
+                );
+                let slot = frame.base as usize + CONSTRUCT_PARTS * usize::from(named);
                 self.w.values[slot + frame.state as usize] = part;
                 self.w.pats.frames[at].state += 1;
                 self.next_part()
             }
         }
+    }
+
+    /// The pattern `part` of the alias `node` is typed, and `ty` is what `as`
+    /// gives `name` (1455-1469). O(1).
+    fn alias(
+        &mut self,
+        node: PatIdx,
+        name: &StringLoc,
+        part: u32,
+        ty: Ty,
+        binds: BinderKind,
+    ) -> Result<PatFlow, Stop> {
+        let kind = match binds {
+            BinderKind::Let => BinderKind::Let,
+            _ => BinderKind::Alias,
+        };
+        let loc = self.annot.arena.get_pat(node).ppat_loc.0;
+        let binder = self.variable(node, name, loc, ty, kind)?;
+        let expected = self.w.pats.rows[part as usize].ty;
+        Ok(self.typed(node, PatKind::Alias, binder.0, part, 0, expected))
     }
 
     /// `Ppat_constraint` (compiler/ml/typecore.ml:1859-1873) up to the pattern in
@@ -621,11 +670,11 @@ impl<'a> Walker<'a> {
         }
     }
 
-    /// The next part of the innermost frame, a tuple, an array or a constructor,
+    /// The next part of the innermost frame, a tuple, an array, a constructor or a tag,
     /// or its row when there is none left. The slots of the frame hold the type of
     /// each part, and its pool index once it is typed. O(1); the last time O(parts),
     /// no step.
-    fn next_part(&mut self) -> Result<PatFlow, Stop> {
+    pub(super) fn next_part(&mut self) -> Result<PatFlow, Stop> {
         let arena = self.annot.arena;
         let frame = *self.w.pats.frames.last().expect("a frame is open");
         let (state, base) = (frame.state as usize, frame.base as usize);
@@ -636,6 +685,10 @@ impl<'a> Walker<'a> {
                 let parts = arena.pat_list(parts.txt);
                 let slots = base + CONSTRUCT_PARTS;
                 (PatKind::Construct, slots, parts)
+            }
+            PatternDesc::Ppat_variant(tag) => {
+                let parts = arena.pat_list(tag.1.txt);
+                (PatKind::Variant, base + CONSTRUCT_PARTS, parts)
             }
             _ => unreachable!("a pattern with a list of parts"),
         };
@@ -655,15 +708,17 @@ impl<'a> Walker<'a> {
         let mut first = self.children(slots);
         let mut len = count;
         let mut member = NONE;
-        if kind == PatKind::Construct {
+        if matches!(kind, PatKind::Construct | PatKind::Variant) {
             member = self.w.values[base];
             let tuple = self.w.values[base + 1];
             if tuple != NONE {
-                // `C(a, b)` where the one argument is a tuple (1321): the row of
-                // the tuple nobody wrote.
+                // `C(a, b)` where the one argument is a tuple (1321), and
+                // `#a(b, c)`, where it always is (1630): the row of the tuple
+                // nobody wrote.
                 let loc = match &arena.get_pat(frame.node).ppat_desc {
                     PatternDesc::Ppat_construct(_, parts) => parts.loc.0,
-                    _ => unreachable!("a constructor"),
+                    PatternDesc::Ppat_variant(tag) => tag.1.loc.0,
+                    _ => unreachable!("a constructor or a tag"),
                 };
                 let pat = self.row(PatKind::Tuple, 0, NONE, first, len, Ty(tuple), loc);
                 first = self.w.pats.lists.len() as u32;
@@ -673,13 +728,21 @@ impl<'a> Walker<'a> {
         }
         self.leave_pattern();
         let loc = arena.get_pat(frame.node).ppat_loc.0;
+        if kind == PatKind::Variant {
+            let part = match len {
+                0 => NONE,
+                _ => self.w.pats.lists[first as usize],
+            };
+            let pat = self.tagged_row(member, part, frame.expected, loc);
+            return Ok(self.written(frame.node, pat, frame.expected, NONE));
+        }
         let pat = self.row(kind, 0, member, first, len, frame.expected, loc);
         Ok(self.written(frame.node, pat, frame.expected, member))
     }
 
     /// The slots from `slots` on become a run of [`Pats::lists`], after its
     /// length when that is [`LONG`]. O(parts), no step.
-    fn children(&mut self, slots: usize) -> u32 {
+    pub(super) fn children(&mut self, slots: usize) -> u32 {
         let parts = &self.w.values[slots..];
         if parts.is_empty() {
             return NONE;
@@ -701,7 +764,7 @@ impl<'a> Walker<'a> {
 
     /// Amortized O(1): a row of the pool.
     #[allow(clippy::too_many_arguments)]
-    fn row(
+    pub(super) fn row(
         &mut self,
         kind: PatKind,
         flags: u8,
@@ -745,7 +808,7 @@ impl<'a> Walker<'a> {
 
     /// `Pattern_type_clash` at `loc`. O(1).
     #[cold]
-    fn pattern_clash(&mut self, loc: u32) -> Stop {
+    pub(super) fn pattern_clash(&mut self, loc: u32) -> Stop {
         self.refuse(ErrorKind::PatternTypeClash, loc, NONE)
     }
 
@@ -1407,8 +1470,8 @@ impl<'a> Walker<'a> {
             let pat = pats.rows[at as usize];
             let (first, len) = pats.children(pat);
             match pat.kind {
-                PatKind::Tuple | PatKind::Construct | PatKind::Or => {
-                    if self.keeps_type(at) {
+                PatKind::Tuple | PatKind::Construct | PatKind::Variant | PatKind::Or => {
+                    if pat.flags & TYPE_SPREAD != 0 || self.keeps_type(at) {
                         continue;
                     }
                     let pats = &mut self.w.pats;
@@ -1434,7 +1497,6 @@ impl<'a> Walker<'a> {
                 | PatKind::Interval
                 | PatKind::Array
                 | PatKind::Dict => {}
-                PatKind::Variant => return Err(Stop::Declined(Declined::VariantExpression)),
             }
         }
         // Parts after their pattern in `order`: taken from its end, each finds
@@ -1519,6 +1581,16 @@ impl<'a> Walker<'a> {
                     None => Ok(result),
                 }
             }
+            // 625-635.
+            PatKind::Variant => {
+                let payload = match len {
+                    0 => NONE,
+                    _ => self.w.values.pop().expect("a part"),
+                };
+                Ok(self.annot.c.tag_row(pat.a, Ty(payload)))
+            }
+            // 673-675.
+            PatKind::Or if pat.flags & TYPE_SPREAD != 0 => Ok(self.annot.c.open_copy(Ty(pat.a))),
             PatKind::Or => {
                 let left = Ty(self.w.values.pop().expect("a part"));
                 let right = Ty(self.w.values.pop().expect("a part"));
@@ -1545,7 +1617,6 @@ impl<'a> Walker<'a> {
             | PatKind::Constant
             | PatKind::Interval
             | PatKind::Array
-            | PatKind::Variant
             | PatKind::Dict => Ok(pat.ty),
         }
     }
@@ -1784,7 +1855,7 @@ pub fn constructor(g: &mut Graph, type_index: u32, arguments: &[Ty]) -> Ty {
     })
 }
 
-/// The slots of a constructor's frame before its parts.
+/// The slots of a constructor's or a tag's frame before its parts.
 const CONSTRUCT_PARTS: usize = 2;
 /// The slots of a record's frame before its fields.
 const RECORD_FIELDS: usize = 2;
