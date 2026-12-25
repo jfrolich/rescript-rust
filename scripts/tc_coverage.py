@@ -44,7 +44,6 @@ REASONS = [
     "Labels",
     "Jsx",
     "Exhaustiveness",
-    "Dict",
     "VariantExpression",
     "ObjectExpression",
     "Coercion",

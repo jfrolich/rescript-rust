@@ -3,7 +3,11 @@
 
 use super::decl_oracle::{Library, NewSide, Verdict, old_judge_in, parsed, unit_of};
 use super::member_oracle::PROMISES;
+use super::pattern::{PatKind, PossibleMode};
 use super::scope::{ARMED_MATCH, BinderKind, Warning, WarningKind};
+use super::unit::Worker;
+use super::walk::Walker;
+use super::walk::typetexp::Annot;
 use super::walk_oracle::{WAYS, new_values, new_values_of, old_values, values_of};
 use super::walk_tests::{linear, linear_over};
 use crate::parse_arena::{LocIdx, ParseArena};
@@ -1209,6 +1213,379 @@ fn a_module_like_that_of_raw_code_is_none() {
         let error = side.worker.w.error.expect("a named error");
         assert_eq!(error.kind, super::walk::ErrorKind::Uninterpreted, "{text}");
     }
+}
+
+/// Dicts and literals with spreads, built and matched: accepted, with the types
+/// today's checker gives.
+#[test]
+fn dicts_and_spreads_are_accepted() {
+    let mut side = NewSide::new();
+    for text in [
+        "let f = d => switch d { | dict{\"a\": dict{\"a\": 1}} => 1 | _ => 0 }",
+        "let f = d => switch d { | dict{\"a\": 1, \"\\x61\": 2} => 1 | _ => 0 }",
+        "let f = d => switch d { | dict{\"a\": 1} | dict{\"b\": ?Some(1)} => 1 | _ => 0 }",
+        "let f = d => switch d { | dict{\"a\": ?x} => x | _ => None }\nlet a = f(dict{\"a\": 1})\nlet b = f(dict{\"a\": \"\"})",
+        "let f = d => switch d { | dict{} => 1 }\nlet a = f(dict{\"a\": 1})\nlet b = f(dict{\"a\": \"\"})",
+        "let f = (dict{\"a\": x}) => x\nlet a = f(dict{\"a\": 1})",
+        "let d = dict{\"a\": 1, \"a\": 2}",
+        "type a = {y: int}\ntype b = {y: string}\ntype r = {k: dict<a>}\nlet e = r => dict{...r.k, \"a\": {y: 1}}",
+        "type a = {y: int}\ntype b = {y: string}\ntype r = {k: array<a>}\nlet f = r => [...r.k, {y: 1}]",
+        "let f = a => [...a]\nlet g = f([1])\nlet h = f([\"\"])",
+        "let f = a => list{...a}\nlet g = f([1])",
+        "let f = a => { let g = [...a]; g }\nlet b = (f([1]), f([\"\"]))",
+        "type t = array<int>\ntype r = {k: t}\nlet f = r => {k: [...r.k, 1]}",
+    ] {
+        for ways in WAYS {
+            let new = new_values(&mut side, text, ways);
+            assert_eq!(new, old_values(text), "{text} {ways:?}");
+            assert!(matches!(new, Verdict::Accepted(_)), "{text}");
+        }
+    }
+}
+
+/// The kind of the first error and the text of its place. Wrong bodies: the key after
+/// the patterns before it; the first of two equal keys; the expected type given to
+/// the entries of a pattern; the parts of a literal with its spreads first; an empty
+/// literal that is not expansive.
+#[test]
+fn the_errors_of_dicts_and_spreads_have_ocamls_place() {
+    use super::walk::ErrorKind::*;
+    let mut side = NewSide::new();
+    for (text, kind, place) in [
+        (
+            "let f = d => switch d { | dict{\"a\": 1, \"a\": 2} => 1 | _ => 0 }",
+            DictKeyMultiplyDefined,
+            "\"a\"",
+        ),
+        (
+            "let f = d => switch d { | dict{\"b\": 1, \"a\": 1, \"b\": 2, \"a\": 3} => 1 | _ => 0 }",
+            DictKeyMultiplyDefined,
+            "\"b\"",
+        ),
+        (
+            "let f = d => switch d { | dict{\"a\": Nope, \"a\": 1} => 1 | _ => 0 }",
+            DictKeyMultiplyDefined,
+            "\"a\"",
+        ),
+        (
+            "let f = d => switch d { | dict{\"a\": 1, \"b\": \"\"} => 1 | _ => 0 }",
+            PatternTypeClash,
+            "\"\"",
+        ),
+        (
+            "let f = d => switch d { | dict{\"a\": x, \"b\": x} => 1 | _ => 0 }",
+            MultiplyBoundVariable,
+            "x",
+        ),
+        (
+            "type r = {k: dict<int>}\nlet f = r => switch r.k { | dict{\"a\": \"\"} => 1 | _ => 0 }",
+            PatternTypeClash,
+            "dict{\"a\": \"\"}",
+        ),
+        (
+            "type r = {k: int}\nlet f = r => switch r.k { | dict{\"a\": 1} => 1 | _ => 0 }",
+            PatternTypeClash,
+            "dict{\"a\": 1}",
+        ),
+        (
+            "type a = {y: int}\ntype b = {y: string}\ntype r = {k: dict<a>}\nlet f = r => switch r.k { | dict{\"k\": {y: 1}} => 1 | _ => 0 }",
+            PatternTypeClash,
+            "1",
+        ),
+        (
+            "type a = {y: int}\ntype b = {y: string}\ntype r = {k: dict<a>}\nlet f = r => switch r.k { | dict{\"k\": {y}} => y | _ => 0 }",
+            PatternTypeClash,
+            "dict{\"k\": {y}}",
+        ),
+        (
+            "let f = d => switch d { | dict{\"a\": ?1} => 1 | _ => 0 }",
+            PatternTypeClash,
+            "1",
+        ),
+        (
+            "let f = d => switch d { | dict{} => 1 }\nlet a = f([1])",
+            ExprTypeClash,
+            "[1]",
+        ),
+        (
+            "let f = d => switch d { | dict{\"a\": 1} as x => x | y => y }\nlet g = f(dict{\"b\": \"\"})",
+            ExprTypeClash,
+            "\"\"",
+        ),
+        ("let d = dict{\"a\": 1, \"b\": \"\"}", ExprTypeClash, "\"\""),
+        (
+            "let e = d => dict{...d, \"b\": \"\"}\nlet g = e(dict{\"a\": 1})",
+            ExprTypeClash,
+            "1",
+        ),
+        (
+            "let e = d => dict{\"b\": \"\", ...d}\nlet g = e(1)",
+            ExprTypeClash,
+            "1",
+        ),
+        (
+            "type r = {k: int}\nlet e = r => dict{\"a\": 1, ...r.k}",
+            ExprTypeClash,
+            "r.k",
+        ),
+        (
+            "type r = {k: dict<int>}\nlet e = r => {k: dict{\"a\": \"\", ...r.k}}",
+            ExprTypeClash,
+            "\"\"",
+        ),
+        (
+            "type r = {k: int}\nlet e = r => {k: dict{\"a\": \"\"}}",
+            ExprTypeClash,
+            "dict{\"a\": \"\"}",
+        ),
+        (
+            "type r = {k: dict<int>, l: dict<string>}\nlet e = r => {...r, k: dict{...r.l}}",
+            ExprTypeClash,
+            "r.l",
+        ),
+        (
+            "type a = {y: int}\ntype b = {y: string}\ntype r = {k: dict<a>}\nlet e = r => dict{\"a\": {y: \"\"}, ...r.k}",
+            ExprTypeClash,
+            "r.k",
+        ),
+        (
+            "let d = dict{}\nlet e = (dict{...d, \"a\": 1}, dict{...d, \"a\": \"\"})",
+            ExprTypeClash,
+            "\"\"",
+        ),
+        (
+            "let f = () => { let d = dict{}; (dict{...d, \"a\": 1}, dict{...d, \"a\": \"\"}) }",
+            ExprTypeClash,
+            "\"\"",
+        ),
+        ("let f = a => [1, ...a, \"\"]", ExprTypeClash, "\"\""),
+        (
+            "type r = {k: array<string>}\nlet f = r => [1, ...r.k]",
+            ExprTypeClash,
+            "r.k",
+        ),
+        (
+            "type r = {k: list<string>}\nlet f = r => list{1, ...r.k}",
+            ExprTypeClash,
+            "r.k",
+        ),
+        (
+            "type r = {k: list<string>}\nlet f = r => list{...r.k, 1}",
+            ExprTypeClash,
+            "1",
+        ),
+        (
+            "let f = (a, b) => list{...a, 1, ...b, \"\"}",
+            ExprTypeClash,
+            "\"\"",
+        ),
+        (
+            "type r = {k: int}\nlet f = r => [...r.k]",
+            ExprTypeClash,
+            "r.k",
+        ),
+        (
+            "type r = {k: int}\nlet f = r => {k: [...[1], 1]}",
+            ExprTypeClash,
+            "[...[1], 1]",
+        ),
+        (
+            "type r = {k: array<int>}\nlet f = r => {k: [...[\"\"], 1]}",
+            ExprTypeClash,
+            "\"\"",
+        ),
+        (
+            "type r = {k: array<int>}\nlet f = r => {k: [...r.k, \"\"]}",
+            ExprTypeClash,
+            "\"\"",
+        ),
+        (
+            "type a = {y: int}\ntype b = {y: string}\ntype r = {k: array<a>}\nlet f = r => [{y: \"\"}, ...r.k]",
+            ExprTypeClash,
+            "r.k",
+        ),
+        (
+            "let g = [...[], x => x]\nlet b = [g, [x => 1]]\nlet c = [g, [x => \"\"]]",
+            ExprTypeClash,
+            "\"\"",
+        ),
+        (
+            "type t = private array<int>\ntype r = {k: t}\nlet f = r => [...r.k]",
+            ExprTypeClash,
+            "r.k",
+        ),
+        ("let f = a => [Nope, ...Nada]", UnboundConstructor, "Nope"),
+        ("let f = a => [...Nada, Nope]", UnboundConstructor, "Nada"),
+        (
+            "let f = a => list{Nope, 1, ...a}",
+            UnboundConstructor,
+            "Nope",
+        ),
+    ] {
+        for ways in WAYS {
+            let new = new_values(&mut side, text, ways);
+            assert_eq!(new, Verdict::Rejected, "{text}");
+            assert_eq!(old_values(text), Verdict::Rejected, "{text}");
+        }
+        let (arena, _) = parsed(text);
+        let error = side.worker.w.error.expect("a named error");
+        let found = (error.kind, written(&arena, text, error.loc));
+        assert_eq!(found, (kind, place), "{text}");
+    }
+    // Two equal keys: the one written second, of the keys the first that is.
+    let text =
+        "let f = d => switch d { | dict{\"b\": 1, \"a\": 1, \"b\": 2, \"a\": 3} => 1 | _ => 0 }";
+    assert_eq!(new_values(&mut side, text, WAYS[0]), Verdict::Rejected);
+    let (arena, _) = parsed(text);
+    let loc = LocIdx(side.worker.w.error.expect("a named error").loc);
+    let second = text.rfind("\"b\"").expect("a key");
+    assert_eq!(arena.loc_start(loc).cnum as usize, second);
+}
+
+/// Typing a case again warns again (decision 139): warnings 3 and 52 of the pattern of
+/// the last case but one. A place only for the pattern itself, the case's. Wrong
+/// bodies: no second warning; the place of the source for a part.
+#[test]
+fn a_case_typed_again_warns_again() {
+    const T: &str = "type t = A | @deprecated(\"no\") B(int) | C\n";
+    for (text, warnings) in [
+        (
+            "let f = x => switch x { | A => 0 | B(1) => 1 | _ => 2 }",
+            &[(3, "the case")][..],
+        ),
+        (
+            "let f = x => switch x { | A => 0 | B(1) as y => {let _ = y; 1} | _ => 2 }",
+            &[(3, "the case")][..],
+        ),
+        (
+            "let f = x => switch x { | None => 0 | Some(B(1)) => 1 | _ => 2 }",
+            &[(3, "none")][..],
+        ),
+        // The first side that can be is enough.
+        (
+            "let f = x => switch x { | A => 0 | B(1) | B(2) => 1 | _ => 2 }",
+            &[(3, "none")][..],
+        ),
+        (
+            "let f = x => switch x { | A => 0 | C => 1 | _ => 2 }",
+            &[][..],
+        ),
+        (
+            "let f = x => switch x { | Failure(\"y\") => 0 | Failure(\"x\") => 1 | _ => 2 }",
+            &[(52, "none")][..],
+        ),
+        (
+            "let f = x => switch x { | Failure(\"y\") => 0 | Failure(_) => 1 | _ => 2 }",
+            &[][..],
+        ),
+        (
+            "let f = x => switch x { | (0, _) => 0 | (1, Failure(\"x\")) => 1 | _ => 2 }",
+            &[(52, "none")][..],
+        ),
+        // `check_partial` asks this of a dict; `check_unused` makes it a `_` first.
+        (
+            "let f = x => switch x { | None => 0 | Some(dict{\"a\": B(1), \"b\": ?Some(B(2))}) => 1 | _ => 2 }",
+            &[(3, "none"), (3, "none")][..],
+        ),
+    ] {
+        let text = format!("{T}{text}");
+        let (arena, structure) = parsed(&text);
+        let mut side = NewSide::new();
+        side.worker.w.assume_total = true;
+        let result = side
+            .worker
+            .walk(&unit_of(&arena, &structure), &mut side.units);
+        assert_eq!(result, Ok(()), "{text}");
+        let Worker {
+            c,
+            scopes,
+            decls,
+            st,
+            w,
+            ..
+        } = &mut side.worker;
+        scopes.warnings.clear();
+        let case = w.cases[w.cases.len() - 2];
+        let annot = Annot {
+            c,
+            scopes,
+            arena: &arena,
+            st,
+            units: &mut side.units,
+        };
+        let mut walker = Walker { annot, decls, w };
+        let expected = walker.w.pats.rows[case.pat as usize].ty;
+        let expected = walker.instance_of(expected);
+        let mode = PossibleMode::SplitOr;
+        // The root is the pattern under its `as`, as the check makes it.
+        let mut pat = case.pat;
+        while walker.w.pats.rows[pat as usize].kind == PatKind::Alias {
+            pat = walker.w.pats.rows[pat as usize].first;
+        }
+        let possible = walker.possible(pat, expected, 5, mode, case.loc);
+        assert!(matches!(possible, Ok(Some(_))), "{text}: {possible:?}");
+        let found: Vec<(u32, &str)> = side
+            .worker
+            .scopes
+            .warnings
+            .iter()
+            .map(|warning| {
+                let number = match warning.kind {
+                    WarningKind::DeprecatedMember => 3,
+                    WarningKind::FragileLiteral => 52,
+                    kind => panic!("{text}: {kind:?}"),
+                };
+                let place = match warning.loc {
+                    loc if loc == case.loc => "the case",
+                    loc if loc == LocIdx::none().0 => "none",
+                    _ => "another",
+                };
+                (number, place)
+            })
+            .collect();
+        assert_eq!(found, warnings, "{text}");
+    }
+}
+
+#[test]
+fn dicts_and_spreads_are_linear() {
+    let lines = |n: usize, line: &dyn Fn(usize) -> String| (0..n).map(line).collect::<String>();
+    linear(
+        "entries of a dict",
+        |n| {
+            format!(
+                "let f = d => dict{{{}}}",
+                lines(n, &|i| format!("\"k{i}\": {i}, ...d, "))
+            )
+        },
+        30,
+    );
+    linear(
+        "elements between spreads",
+        |n| format!("let f = a => [{}]", "1, ...a, ".repeat(n)),
+        30,
+    );
+    linear(
+        "nested spreads",
+        |n| format!("let f = a => {}a{}", "list{1, ...".repeat(n), "}".repeat(n)),
+        30,
+    );
+    linear(
+        "entries of a dict pattern",
+        |n| {
+            let entries = lines(n, &|i| format!("\"k{}\": 1, ", n - i));
+            format!("let f = d => switch d {{ | dict{{{entries}}} => 1 | _ => 0 }}")
+        },
+        30,
+    );
+    linear(
+        "nested dict patterns",
+        |n| {
+            let (open, close) = ("dict{\"a\": ".repeat(n), "}".repeat(n));
+            format!("let f = d => switch d {{ | {open}x{close} => x | _ => 0 }}")
+        },
+        40,
+    );
 }
 
 #[test]

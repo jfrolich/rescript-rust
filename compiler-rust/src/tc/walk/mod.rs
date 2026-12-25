@@ -277,6 +277,8 @@ pub enum ErrorKind {
     RecordSyntaxOnDict,
     FieldAccessOnDict,
     // The small constructs. (R5b-6)
+    /// The second of two equal keys of a dict pattern. `a`: its `Name`.
+    DictKeyMultiplyDefined,
     BreakOutsideLoop,
     ContinueOutsideLoop,
     BreakOutOfFinally,
@@ -606,7 +608,10 @@ impl<'a> Walker<'a> {
             ExpressionDesc::Pexp_tagged_template(template) => {
                 return Ok(self.enter_tagged(node, template, walk));
             }
-            ExpressionDesc::Pexp_dict(_) | ExpressionDesc::Pexp_spread(..) => Declined::Dict,
+            ExpressionDesc::Pexp_dict(entries) => return self.enter_dict(node, entries, walk),
+            ExpressionDesc::Pexp_spread(kind, elements) => {
+                return self.enter_spread(node, *kind, arena.spread_element_list(*elements), walk);
+            }
             ExpressionDesc::Pexp_await(operand) => return self.enter_await(node, *operand, walk),
             ExpressionDesc::Pexp_break => {
                 let (outside, finally) =

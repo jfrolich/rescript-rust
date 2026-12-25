@@ -15456,8 +15456,8 @@ Line numbers without a file are compiler/ml/typecore.ml's of this commit. Nothin
 135. **Dicts and spreads** (3246, 3268). `element_type` gets the container as a parameter; the frame is `Parts`. The parts OCaml groups the items of a spread into have ghost places that no error shows: an item is typed against the
     element's type, a spread against the container's, in the order written, and no node is made. All are expansive, `dict{}` too.
 136. **A dict pattern** (1666). All its keys first: the second of two equal ones is an error before anything in the pattern is typed. Then the entries against `option<'v>` of ONE NEW variable, `Some` around one without `?` as decision 99 has it, then
-    `dict<'v>` with the expected type. So the expected type does not reach the entries: that is OCaml's order, and it refuses a program. Keys are compared as the parser keeps them (`"\x61"` is not `"a"`), by a mark at the key's `Name`.
-    In `possible` an entry is a goal, as a field is.
+    `dict<'v>` with the expected type. So the expected type does not reach the entries: that is OCaml's order, and it refuses a program. Keys are compared as the parser keeps them (`"\x61"` is not `"a"`), by a sort of their `Name`s: the marks by `Name` are those of the variables, which may have the same names.
+    In `possible` an entry is a goal, as a field is; one without `?` that is no constructor gets the `Some` first (1326, 1683), so `_` there is `Some(_)`.
 137. **`%raw`** arrives rewritten: `let module J = {external unsafe_expr: _ => _ = "#raw_expr"}; J.unsafe_expr("..")`. The walk asks at a `let module` for the primitive's name and the whole shape: one item, that
     external of type `_ => _`, and below it nothing but its call with a text. The names must be the same twice; which they are is not asked, so a program's own module `J`, in or around it, changes nothing, and a program that
     writes the same has the same type. The answer is the expected type, or a new variable: no
@@ -15466,8 +15466,8 @@ Line numbers without a file are compiler/ml/typecore.ml's of this commit. Nothin
 138. **`assert`** (3774): `bool`, then `unit`; of the literal `false`, looked for as `break` is in 126, any type. Expansive when its argument is.
 
 139. **`check_unused` types a pattern again and warns again.** Each case after the first that is not unused goes through `partial_pred` (parmatch.ml:2465), whose warnings OCaml does not take back: 3 for a
-    deprecated constructor, a second time at the case, and 52 for `Failure("x")`, a second time without a place. The first case has none. So `possible` in the mode `SplitOr` raises these two. It holds for the
-    constructors of any variant; `possible.rs` has neither, and this slice adds both.
+    deprecated constructor, a second time at the case, and 52 for `Failure("x")`, a second time without a place. The first case has none. `check_partial` does it too for the value it prints. So `possible` raises these two, in both modes, for the constructors of any variant.
+    Its caller gives it the place of the pattern itself: the case's, or none for `check_partial`. Nothing below that has a place.
 
 **Frames.** One child at a time; slots in `WalkState::values`. None holds a speculation. A scope or level that is open on `Err` is given back by `expression`, as before.
 

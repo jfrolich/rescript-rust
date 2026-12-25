@@ -122,6 +122,8 @@ enum Of {
     Array(Box<Of>),
     Option(Box<Of>),
     List(Box<Of>),
+    /// (R5b-6)
+    Dict(Box<Of>),
     /// `'b. 'b => 'b`.
     Identity,
     /// `exn`. (R5b-6)
@@ -369,6 +371,7 @@ fn applied(ty: &Of, args: &[Of]) -> Of {
         Of::Array(part) => Of::Array(one(part)),
         Of::Option(part) => Of::Option(one(part)),
         Of::List(part) => Of::List(one(part)),
+        Of::Dict(part) => Of::Dict(one(part)),
         Of::Promise(part) => Of::Promise(one(part)),
         Of::Named(row, from, parts) => Of::Named(*row, *from, all(parts)),
         Of::Int | Of::Text | Of::Float | Of::Bool | Of::Identity | Of::Exception => ty.clone(),
@@ -453,7 +456,7 @@ impl Maker {
     }
 
     fn any_type(&mut self, depth: u32) -> Of {
-        match self.rng.below(if depth == 0 { 5 } else { 19 }) {
+        match self.rng.below(if depth == 0 { 5 } else { 20 }) {
             0 => Of::Int,
             1 => Of::Text,
             2 => Of::Bool,
@@ -465,6 +468,7 @@ impl Maker {
             }
             6 => Of::Array(Box::new(self.any_type(depth - 1))),
             7 | 8 => Of::Option(Box::new(self.any_type(depth - 1))),
+            19 => Of::Dict(Box::new(self.any_type(depth - 1))),
             18 => Of::Promise(Box::new(self.any_type(depth - 1))),
             9 => Of::List(Box::new(self.any_type(depth - 1))),
             _ => self.named(depth),
@@ -668,14 +672,16 @@ impl Maker {
                 tree(Expression, "(", ", ", ")", 2, parts)
             }
             Of::Array(part) => {
-                let count = self.pick(3);
-                let parts = (0..count).map(|_| self.value(part, less)).collect();
+                let parts = self.elements(ty, part, "", less);
                 tree(Expression, "[", ", ", "]", 0, parts)
             }
             Of::List(part) => {
-                let count = self.pick(3);
-                let parts = (0..count).map(|_| self.value(part, less)).collect();
+                let parts = self.elements(ty, part, "", less);
                 tree(Expression, "list{", ", ", "}", 0, parts)
+            }
+            Of::Dict(part) => {
+                let parts = self.elements(ty, part, "\"k\": ", less);
+                tree(Expression, "dict{", ", ", "}", 0, parts)
             }
             Of::Option(part) => match self.one_in(3) {
                 true => leaf(Expression, "None"),
@@ -707,6 +713,25 @@ impl Maker {
                 Body::Record(labels) => self.record(ty, *from, &labels, args, less),
             },
         }
+    }
+
+    /// The parts of a literal of type `whole`: elements of type `ty` after `key`, and
+    /// some a spread of another. (R5b-6)
+    fn elements(&mut self, whole: &Of, ty: &Of, key: &str, depth: u32) -> Vec<Tree> {
+        let mut parts = Vec::new();
+        for _ in 0..self.pick(3) {
+            if depth > 0 && self.one_in(4) {
+                let spread = self.value(whole, depth);
+                parts.push(tree(Part, "...", "", "", 1, vec![spread]));
+                continue;
+            }
+            let part = self.value(ty, depth);
+            parts.push(match key {
+                "" => part,
+                key => tree(Part, key, "", "", 1, vec![part]),
+            });
+        }
+        parts
     }
 
     /// `{l: e, ..}` in any order, or `{...e, l: e, ..}`.
@@ -916,6 +941,23 @@ impl Maker {
                 };
                 let close = if open == "[" { "]" } else { "}" };
                 tree(Pattern, open, ", ", close, 0, patterns)
+            }
+            Of::Dict(part) => {
+                let mut entries = Vec::new();
+                for key in ["a", "b"] {
+                    if self.one_in(3) {
+                        continue;
+                    }
+                    let key = if self.fault() { "a" } else { key };
+                    let (mark, ty) = match self.one_in(3) {
+                        true => ("?", Of::Option(part.clone())),
+                        false => ("", (**part).clone()),
+                    };
+                    let pattern = self.pattern(&ty, less, bound);
+                    let open = format!("\"{key}\": {mark}");
+                    entries.push(tree(Part, open, "", "", 1, vec![pattern]));
+                }
+                tree(Pattern, "dict{", ", ", "}", 0, entries)
             }
             Of::Option(part) => match self.one_in(3) {
                 true => leaf(Pattern, "None"),

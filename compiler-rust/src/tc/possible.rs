@@ -8,14 +8,23 @@
 //! So what is still to be typed is a chain of [`Goal`]s and what is typed a chain
 //! too, and a [`Choice`] keeps the heads of both.
 
-use super::decl::{MEMBER_ARGS_SHIFT, MEMBER_RESULT, RECORD, VARIANT};
+use super::decl::{
+    MEMBER_ARGS_SHIFT, MEMBER_LITERAL, MEMBER_RESULT, MEMBER_WARNS, RECORD, VARIANT,
+    predefined_index, variable,
+};
 use super::graph::{CONSTR, GENERIC, NONE, Speculation, TUPLE, Ty, VAR};
 use super::pattern::{
-    FIELD_OPTIONAL, LONG, Pat, PatConstant, PatKind, PossibleMode, constant_index,
+    FIELD_OPTIONAL, LONG, Pat, PatConstant, PatKind, PossibleMode, constant_index, constructor,
 };
+use super::scope::WarningKind;
 use super::unify::Clash;
 use super::walk::Walker;
 use super::{Declined, Stop};
+use crate::parse_arena::LocIdx;
+
+const ARRAY: u32 = predefined_index("array");
+const DICT: u32 = predefined_index("dict");
+const OPTION: u32 = predefined_index("option");
 
 /// `mode` of `type_pat` (compiler/ml/typecore.ml:1295-1300).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,8 +53,8 @@ enum Step {
     /// The label at `a` of `Pats::lists`, two words: its record against `b`, a type,
     /// then its pattern.
     Field,
-    /// The record `b`, a type, against `ty`: after the fields.
-    Record,
+    /// The record or dict `b`, a type, against `ty`: after its parts.
+    Whole,
     /// A part of the or-pattern was typed whole: its [`Part`] is closed.
     Leave,
     /// The first part of the or-pattern `a` is done: type the second.
@@ -111,6 +120,9 @@ pub struct Possible {
     vars: Vec<Ty>,
     parts: Vec<Part>,
     choices: Vec<Choice>,
+    /// The pattern asked for, and its place; no pattern below it has one
+    /// (`Conv.mkpat`, compiler/ml/parmatch.ml:1952).
+    root: [u32; 2],
 }
 
 impl Possible {
@@ -134,6 +146,7 @@ impl Possible {
             vars,
             parts,
             choices,
+            root: _,
         } = self;
         goals.clear();
         done.clear();
@@ -190,6 +203,10 @@ impl<'a> Walker<'a> {
     /// its type. A variable is a `_`, and `P as x` is `P` (`Conv.conv`,
     /// compiler/ml/parmatch.ml:2005-2011).
     ///
+    /// The warnings of the constructors it types stay, whatever comes of it: 3 for a
+    /// deprecated one, at `loc` for the pattern itself and without a place below it,
+    /// and 52 (1561-1583). (R5b-6, decision 139)
+    ///
     /// Cost: 1 step a goal, two or three goals a pattern, and what a pattern asks
     /// of its type; as many times as OCaml tries the parts of the or-patterns it
     /// splits, which is at most the product of those side by side. No function
@@ -200,7 +217,9 @@ impl<'a> Walker<'a> {
         expected: Ty,
         explode: u32,
         mode: PossibleMode,
+        loc: u32,
     ) -> Result<Option<u32>, Stop> {
+        self.w.possible.root = [pat, loc];
         let passive = std::mem::replace(&mut self.annot.c.extras.passive_variants, true);
         let level = self.annot.c.g.level;
         let mut at = At {
@@ -340,7 +359,7 @@ impl<'a> Walker<'a> {
                 Ok(Outcome::On)
             }
             Step::Label => Ok(self.label_done(goal)),
-            Step::Record => Ok(self.annot.c.unify(Ty(goal.b), goal.ty).into()),
+            Step::Whole => Ok(self.annot.c.unify(Ty(goal.b), goal.ty).into()),
             Step::Leave => {
                 self.w.possible.parts.pop();
                 Ok(Outcome::On)
@@ -393,7 +412,11 @@ impl<'a> Walker<'a> {
         let pats = &mut self.w.pats;
         let row = pats.rows[pat as usize];
         let (first, len) = pats.children(row);
-        let words = if row.kind == PatKind::Record { 2 } else { 1 };
+        let words = match row.kind {
+            PatKind::Record => 2,
+            PatKind::Dict => 3,
+            _ => 1,
+        };
         if row.len == LONG {
             pats.lists.push(len as u32);
         }
@@ -481,7 +504,7 @@ impl<'a> Walker<'a> {
                 let level = self.annot.c.g.level;
                 let typed = match row.kind {
                     PatKind::Tuple => self.tuple_types(len, ty, level),
-                    PatKind::Array => match self.element_type(ty, level) {
+                    PatKind::Array => match self.element_type(ARRAY, ty, level) {
                         Ok(element) => {
                             self.w.values.resize(slots + len, element.0);
                             Ok(())
@@ -489,8 +512,12 @@ impl<'a> Walker<'a> {
                         Err(clash) => Err(clash),
                     },
                     _ => {
-                        if self.decls.members[row.a as usize].flags & MEMBER_RESULT != 0 {
+                        let flags = self.decls.members[row.a as usize].flags;
+                        if flags & MEMBER_RESULT != 0 {
                             return Err(Stop::Declined(Declined::GadtConstructor));
+                        }
+                        if flags & (MEMBER_WARNS | MEMBER_LITERAL) != 0 {
+                            self.warn_again(goal.a, row, flags);
                         }
                         self.construct_types(row.a, ty).map(|_ty| ())
                     }
@@ -519,7 +546,7 @@ impl<'a> Walker<'a> {
                 };
                 let record = match known {
                     true => ty,
-                    false => super::decl::variable(&mut self.annot.c.g),
+                    false => variable(&mut self.annot.c.g),
                 };
                 at.goal = self.w.possible.goal(Goal {
                     step: Step::Row,
@@ -527,7 +554,7 @@ impl<'a> Walker<'a> {
                     ..goal
                 });
                 at.goal = self.w.possible.goal(Goal {
-                    step: Step::Record,
+                    step: Step::Whole,
                     b: record.0,
                     next: at.goal,
                     ..goal
@@ -548,7 +575,67 @@ impl<'a> Walker<'a> {
                 Ok(Outcome::On)
             }
             PatKind::Variant => Err(Stop::Declined(Declined::VariantExpression)),
-            PatKind::Dict => Err(Stop::Declined(Declined::Dict)),
+            PatKind::Dict => {
+                // 1677-1692. The keys differ: those of a counterexample are the
+                // labels of the match.
+                let value = variable(&mut self.annot.c.g);
+                let option = constructor(&mut self.annot.c.g, OPTION, &[value]);
+                let dict = constructor(&mut self.annot.c.g, DICT, &[value]);
+                for (step, b) in [(Step::Row, NONE), (Step::Whole, dict.0)] {
+                    at.goal = self.w.possible.goal(Goal {
+                        step,
+                        b,
+                        next: at.goal,
+                        ..goal
+                    });
+                }
+                for entry in (0..len).rev() {
+                    let word = first + 3 * entry;
+                    let [optional, part] =
+                        [self.w.pats.lists[word + 1], self.w.pats.lists[word + 2]];
+                    // `is_from_parmatch` (1326): only a constructor is known to
+                    // be the option itself.
+                    let kind = self.w.pats.rows[self.converted(part) as usize].kind;
+                    let part = match optional == 0 && kind != PatKind::Construct {
+                        true => self.implicit_some(part, option, NONE),
+                        false => part,
+                    };
+                    self.type_next(part, option, below, at);
+                }
+                Ok(Outcome::On)
+            }
+        }
+    }
+
+    /// The pattern `Conv.conv` makes of `pat`: the one under any `as`. 1 step an
+    /// `as`.
+    fn converted(&self, mut pat: u32) -> u32 {
+        loop {
+            let row = self.w.pats.rows[pat as usize];
+            if row.kind != PatKind::Alias {
+                return pat;
+            }
+            #[cfg(test)]
+            super::steps::tick();
+            pat = row.first;
+        }
+    }
+
+    /// What typing the constructor pattern `pat` once more says of its member
+    /// (1561, 1579-1583). O(1).
+    #[cold]
+    fn warn_again(&mut self, pat: u32, row: Pat, flags: u32) {
+        let none = LocIdx::none().0;
+        if flags & MEMBER_WARNS != 0 {
+            let [root, loc] = self.w.possible.root;
+            let loc = if pat == root { loc } else { none };
+            self.warn(WarningKind::DeprecatedMember, loc, row.a);
+        }
+        if flags & MEMBER_LITERAL != 0 && row.len == 1 {
+            let argument = self.converted(self.w.pats.lists[row.first as usize]);
+            if self.w.pats.rows[argument as usize].kind == PatKind::Constant {
+                self.warn(WarningKind::FragileLiteral, none, NONE);
+            }
         }
     }
 

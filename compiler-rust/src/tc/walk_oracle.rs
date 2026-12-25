@@ -53,7 +53,7 @@ const fn small(name: SmallName, text: &'static [&'static str]) -> Small {
     Small { text, name }
 }
 
-const SMALL: [Small; 20] = [
+const SMALL: [Small; 26] = [
     small(SmallName::None, &["{", "; ", "}"]),
     small(SmallName::None, &["{", "; ", "; ", "}"]),
     small(SmallName::None, &["(while ", " {", "})"]),
@@ -84,6 +84,18 @@ const SMALL: [Small; 20] = [
     small(
         SmallName::None,
         &["{exception E(int); try ", " catch {| E(_) => ", "}}"],
+    ),
+    small(SmallName::None, &["dict{\"a\": ", ", \"b\": ", "}"]),
+    small(SmallName::None, &["dict{...", ", \"b\": ", "}"]),
+    small(SmallName::None, &["[", ", ...", "]"]),
+    small(SmallName::None, &["list{...", ", ", "}"]),
+    small(
+        SmallName::Bound,
+        &["(switch ", " {| dict{\"a\": @} => ", "})"],
+    ),
+    small(
+        SmallName::Bound,
+        &["(switch ", " {| dict{\"a\": ?@, \"b\": 1} => ", "})"],
     ),
     small(SmallName::None, &["{break; ", "}"]),
 ];

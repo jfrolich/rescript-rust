@@ -68,6 +68,7 @@ fn word(kind: ErrorKind) -> &'static str {
         ErrorKind::OrPatternTypeClash => "or-clash",
         ErrorKind::FieldNotOptional => "optional",
         ErrorKind::LabelMultiplyDefined => "label twice",
+        ErrorKind::DictKeyMultiplyDefined => "key twice",
         ErrorKind::PolymorphicLabel => "polymorphic",
         ErrorKind::LabelNotMutable => "mutable",
         ErrorKind::LabelsMissing => "missing",

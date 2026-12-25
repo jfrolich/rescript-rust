@@ -26,8 +26,6 @@ pub enum Declined {
     Jsx,
     /// A match whose cases must be checked. (R5b-4)
     Exhaustiveness,
-    /// `dict{..}`, built or matched, and a literal with a spread. (R5b-6)
-    Dict,
     /// A polymorphic variant, built or matched. (R6b)
     VariantExpression,
     /// An object, a member of one read or written. (R6b)

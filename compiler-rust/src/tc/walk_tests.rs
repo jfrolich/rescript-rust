@@ -339,7 +339,6 @@ fn a_construct_that_is_not_built_declines() {
     for (text, reason) in [
         ("let a = M.x", Declined::ForeignValue),
         ("let a = (~x) => x", Declined::Labels),
-        ("let a = dict{\"a\": 1}", Declined::Dict),
         // No unit has the runtime's functions here.
         ("let a = async () => 1", Declined::ForeignValue),
         (
