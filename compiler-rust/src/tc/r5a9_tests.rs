@@ -403,6 +403,9 @@ const PROGRAMS: &[&str] = &[
     "type t = A(int)\nexception A(t, array<string>)\n@foo exception B\nlet x = 1\n@deprecated exception C(int)",
     "exception E(int)\nexception F = E\nexception G = Failure\nexception H = Not_found\nlet f = x => F(x)",
     "exception A(int)\ntype t = A\nlet x: t = A",
+    // The rows and objects of an exception keep the order of the annotation, as a
+    // declaration's do.
+    "exception E([#zebra | #a(int)], {\"z\": int, \"a\": string})\nexception F = E\nlet x = E(#a(1), {\"z\": 1, \"a\": \"\"})",
     // Rows and objects: a declaration keeps the order of its annotation, a value
     // has names in order (R6b).
     "type t = [#zebra | #a(int) | #\"b c\"(int, string) | #\"1\"]\nexternal v: [#zebra | #a(int) | #m] = \"%v\"",

@@ -700,8 +700,8 @@ fn module_row(out: &mut Out<'_>, segment: &Segment, module: u32, parent: u32) ->
     )
 }
 
-/// What a type is of: `normalize_signature` changes those of values only
-/// (compiler/ml/typemod.ml:1732-1735).
+/// What a type is of: `normalize_signature` changes those of values only, not those of
+/// types and exceptions (compiler/ml/typemod.ml:1732-1735).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Of {
     Value,
@@ -945,10 +945,10 @@ pub(super) fn publish_unit(
                 let member = decls.members[member as usize];
                 let first = out.w.root_count();
                 for &ty in &decls.types[member.types()] {
-                    let ty = publisher.node(source.g, &mut out.graph, ty);
+                    let ty = publisher.node(&mut source.c.g, &mut out.graph, ty);
                     out.w.root(ty);
                 }
-                publisher.fill(&mut filled, &mut source, &mut out);
+                publisher.fill(&mut filled, Of::Declaration, &mut source, &mut out);
                 out.w.close_scheme(first);
                 let path = publisher.path(&source, &mut out, EXN);
                 let order = out.w.rows.ordered_items.len() as u32;
