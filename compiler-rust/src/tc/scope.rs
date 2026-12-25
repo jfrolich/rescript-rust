@@ -34,14 +34,16 @@
 use std::sync::Arc;
 
 use super::name_table::{Name, NameTable};
-use super::segment::{AttributePayloadRow, ExportItem, ExportKind, Segment, SemanticStringValue};
+use super::segment::{
+    AttributePayloadRow, EXTENSION_PAYLOAD, ExportItem, ExportKind, Segment, SemanticStringValue,
+};
 
 pub use super::graph::NONE;
 
 /// The table a name is looked up in (compiler/ml/env.ml:416-431). A unit is
 /// not a namespace: units are looked up in `Scopes::unit_heads`. The
 /// discriminants are `segment::ExportKind`'s, so an export item's kind is
-/// its namespace.
+/// its namespace; [`Namespace::Extension`] has none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Namespace {
@@ -51,6 +53,12 @@ pub enum Namespace {
     Label = 3,
     Module = 4,
     ModuleType = 5,
+    /// The constructors of extensible types, a second time: each is bound as a
+    /// `Constructor` and here. When such a type is expected the answer is the
+    /// innermost of its own, past the constructors of variants
+    /// (`disambiguate_by_type`, compiler/ml/typecore.ml:1011-1016), which are not
+    /// here. (R5b-6)
+    Extension = 6,
 }
 
 /// An interned name with its namespace: `name << 3 | namespace`. Indexes the
@@ -104,8 +112,11 @@ pub enum BinderKind {
     Type,
     /// A constructor of a variant. Payload: its member row.
     Constructor,
-    /// An extension constructor or exception. Payload: its row.
+    /// An extension constructor or exception. Payload: its member row.
     Extension,
+    /// The same under [`Namespace::Extension`]. Payload: the binder of kind
+    /// [`BinderKind::Extension`], which is the one that is marked and armed.
+    ExtensionName,
     /// A record label. Payload: its member row.
     Label,
     /// A module with members. Payload: its [`TableId`], or [`NONE`] for a
@@ -130,6 +141,7 @@ impl BinderKind {
             | BinderKind::External => Namespace::Value,
             BinderKind::Type => Namespace::Type,
             BinderKind::Constructor | BinderKind::Extension => Namespace::Constructor,
+            BinderKind::ExtensionName => Namespace::Extension,
             BinderKind::Label => Namespace::Label,
             BinderKind::Module | BinderKind::ModuleAlias | BinderKind::FunctorParameter => {
                 Namespace::Module
@@ -697,13 +709,29 @@ impl Scopes {
         self.log.push(binder.0);
         let numbered = match self.binders.kind[binder.0 as usize].namespace() {
             Namespace::Type | Namespace::Module | Namespace::ModuleType => true,
-            Namespace::Value | Namespace::Constructor | Namespace::Label => false,
+            Namespace::Value | Namespace::Constructor | Namespace::Label | Namespace::Extension => {
+                false
+            }
         };
         #[cfg(test)]
         let numbered = numbered || self.number_values;
         if numbered {
             self.new_environment();
         }
+    }
+
+    /// A new exception `name` with the member row `row` in the current scope,
+    /// under both its keys: its binder. 4 steps. (R5b-6)
+    pub fn bind_extension(&mut self, name: Name, row: u32, loc: u32) -> Binder {
+        let key = Key::new(name, Namespace::Constructor);
+        let binder = self.binders.push(key, row, loc, BinderKind::Extension);
+        self.bind(binder);
+        let key = Key::new(name, Namespace::Extension);
+        let second = self
+            .binders
+            .push(key, binder.0, loc, BinderKind::ExtensionName);
+        self.bind(second);
+        binder
     }
 
     /// 1 step, one load: the innermost binder of `key`, ignoring opened
@@ -836,6 +864,7 @@ impl Scopes {
             // later binding of its name in the structure replaced it.
             let member = ns == Namespace::Constructor as u32
                 || ns == Namespace::Label as u32
+                || ns == Namespace::Extension as u32
                 || self.heads[key as usize] == binder;
             if member {
                 self.members.push(Member {
@@ -1193,8 +1222,9 @@ impl Scopes {
     /// steps, n interns of the items' names (one hash each), a stable sort
     /// by key (O(n log n) comparisons), and for each item a scan of its
     /// declaration's attributes for `@deprecated` (`MEMBER_DEPRECATED`).
-    /// An item's namespace is its `ExportKind`; items of one key keep the
-    /// segment's order.
+    /// An item's namespace is its `ExportKind`, and an extension constructor
+    /// has a second row in [`Namespace::Extension`], 1 step more; items of one key
+    /// keep the segment's order.
     pub fn import_table(&mut self, unit: u32, signature: u32) -> TableId {
         let slot = (self.units[unit as usize].tables + signature) as usize;
         let known = self.table_index[slot];
@@ -1227,6 +1257,15 @@ impl Scopes {
                 target: index,
                 origin: unit | deprecated_bit(segment, item),
             });
+            if item.kind == ExportKind::Constructor && item.payload & EXTENSION_PAYLOAD != 0 {
+                #[cfg(test)]
+                super::steps::tick();
+                imported_members.push(Member {
+                    key: Key::new(name, Namespace::Extension).0,
+                    target: index,
+                    origin: unit,
+                });
+            }
         }
         // Stable: items of one key keep the segment's order.
         imported_members[first as usize..].sort_by_key(|member| member.key);
@@ -1234,7 +1273,7 @@ impl Scopes {
         debug_assert!(id < IMPORTED, "more than 2^31 imported tables");
         imported_tables.push(Table {
             first,
-            len: range.len,
+            len: imported_members.len() as u32 - first,
             unit,
         });
         imported_signatures.push(signature);

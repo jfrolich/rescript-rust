@@ -421,6 +421,7 @@ fn kind_of(ns: Namespace) -> BinderKind {
         Namespace::ModuleType => BinderKind::ModuleType,
         Namespace::Constructor => BinderKind::Constructor,
         Namespace::Label => BinderKind::Label,
+        Namespace::Extension => BinderKind::ExtensionName,
     }
 }
 

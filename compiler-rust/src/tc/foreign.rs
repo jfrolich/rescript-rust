@@ -238,6 +238,20 @@ pub struct ForeignType {
     pub spelling: u32,
 }
 
+/// An exception of another unit that this unit names: 12 bytes. Two are the
+/// same when their paths are (`compiler/ml/types.ml:297`), so one has a row a
+/// spelling, as a type has. (R5b-6)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(C)]
+pub struct ForeignException {
+    /// An index of `Scopes::units`.
+    pub unit: u32,
+    /// A row of its segment's `extensions`.
+    pub extension: u32,
+    /// The spelling of its module, [`NONE`] without an alias on the way.
+    pub spelling: u32,
+}
+
 /// The table of a worker: which declarations of the units it knows this unit
 /// has entered.
 #[derive(Default)]
@@ -274,6 +288,11 @@ pub struct ForeignTypes {
     /// component of a path that has an alias and never by an expansion. Its
     /// keys are those of `spellings` and `rows`, which empty it.
     spelled: AHashMap<u64, u32>,
+    /// The exceptions of other units this unit names, in the order met, and by
+    /// exception its row in `Decls::members`. A hash map for the reason of
+    /// `spelled`; asked once an exception written. (R5b-6)
+    pub exceptions: Vec<ForeignException>,
+    exception_rows: AHashMap<ForeignException, u32>,
     /// Scratch of `Scopes::published_type`.
     walk: PathWalk,
 }
@@ -295,8 +314,15 @@ impl ForeignTypes {
             params,
             spellings,
             spelled,
+            exceptions,
+            exception_rows,
             walk: _,
         } = self;
+        for exception in exceptions.drain(..) {
+            #[cfg(test)]
+            super::steps::tick();
+            exception_rows.remove(&exception);
+        }
         for row in rows.drain(..) {
             #[cfg(test)]
             super::steps::tick();
@@ -319,7 +345,9 @@ impl ForeignTypes {
     /// reset leaves 0.
     #[cfg(test)]
     pub fn live(&self) -> usize {
-        self.slots.iter().filter(|&&slot| slot != NONE).count() + self.spelled.len()
+        self.slots.iter().filter(|&&slot| slot != NONE).count()
+            + self.spelled.len()
+            + self.exception_rows.len()
     }
 
     /// Amortized O(1), once a predefined type and worker: `name` is the
@@ -591,6 +619,76 @@ impl ForeignTypes {
             types: first,
             flags,
         })
+    }
+
+    /// The row in `Decls::members` of an exception of another unit, and whether
+    /// this unit names it for the first time: then `new` is the one it gets, and
+    /// its index in `ForeignTypes::exceptions` is the last. One hash. (R5b-6)
+    pub fn exception(&mut self, exception: ForeignException, new: u32) -> (u32, bool) {
+        let row = *self.exception_rows.entry(exception).or_insert(new);
+        if row == new {
+            self.exceptions.push(exception);
+        }
+        (row, row == new)
+    }
+
+    /// An exception of another unit translated for this one, as
+    /// [`ForeignTypes::member`] does a constructor: its name, the first of its types
+    /// in `types` and its flags. An inline record declines (R6e).
+    ///
+    /// Cost: 1 step, 1 a node of its types and the entry of the types they name.
+    /// (R5b-6)
+    pub fn exception_member(
+        &mut self,
+        c: &mut Checker,
+        declared: &mut DeclaredParams,
+        scopes: &mut Scopes,
+        source: &mut dyn UnitSource,
+        exception: ForeignException,
+        name: u32,
+        types: &mut Vec<Ty>,
+    ) -> Result<(Name, u32, u32), Declined> {
+        #[cfg(test)]
+        super::steps::tick();
+        let at = self.rows.len();
+        let first_row = c.types.rows.len();
+        let Scopes { names, units, .. } = &mut *scopes;
+        let segment = &*units[exception.unit as usize].segment;
+        let pools = &segment.signature;
+        let row = pools.extensions[exception.extension as usize];
+        let ConstructorArgumentsRow::Tuple(roots) =
+            pools.constructor_arguments[row.arguments as usize]
+        else {
+            return Err(Declined::InlineRecord);
+        };
+        let mut flags = roots.len << MEMBER_ARGS_SHIFT;
+        let attributes = row.attributes.start as usize..;
+        for attribute in &pools.attributes[attributes][..row.attributes.len as usize] {
+            flags |= attribute_flag(segment.text(attribute.name));
+        }
+        let name = names.intern(segment.text(name));
+        self.begin();
+        let first = types.len() as u32;
+        let mut template = None;
+        for root in roots.start..roots.start + roots.len {
+            let root = pools.roots[root as usize];
+            template = Some(root.template);
+            let ty = self.reference(c, root.ty);
+            types.push(ty);
+        }
+        if let Some(template) = template {
+            let template = segment.templates[template as usize];
+            // What its types name has its spelling before it; it declares none.
+            let row = ForeignType {
+                unit: exception.unit,
+                declaration: NONE,
+                type_index: NONE,
+                spelling: exception.spelling,
+            };
+            self.drain(c, scopes, source, row, template)?;
+        }
+        self.close(c, declared, scopes, source, at, first_row)?;
+        Ok((name, first, flags))
     }
 
     /// The type index of a type, with a new row, still without its manifest,

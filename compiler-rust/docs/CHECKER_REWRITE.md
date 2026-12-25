@@ -15428,9 +15428,12 @@ Line numbers without a file are compiler/ml/typecore.ml's of this commit. Nothin
     the row. Binder kind `Extension`, payload the row. The nine predefined ones get rows with `MEMBER_LITERAL` (predef.ml:393).
     - *Two are the same when their PATHS are* (types.ml:297): `E` and `F` after `exception F = E` are two, and so are `M.E` and `N.E` after `module N = M`;
       `M.E` and `E` after `open M` are one. So one of another unit has a row a spelling, kept as `ForeignTypes` keeps the spellings of types. R5b-5 gives those of a local alias one each.
-    - *The choice*: when `exn` is expected, the innermost candidate that belongs to it, past variants of the same name (1033). None: `Wrong_name` for a plain name;
-      for a path `Name_type_mismatch`, or unbound when the module has no such name. `of_type` does this for a path already; a plain name at an `OPEN` type takes the same road.
-130. **`exception E(..)`** (typedecl.ml:1898): the name first when it is an item (`Multiple definition`, by structure: R5b-5's table), then the arguments with
+    - *The choice*: when `exn` is expected, the innermost candidate that belongs to it, past variants of the same name (1011-1016). The members of `exn` cannot answer this: exceptions
+      that are hidden or no longer in scope are among them. So an extension constructor is bound twice, as a `Constructor` and in a namespace of its own, `Extension`, where no
+      variant is. The first there is the answer: 1 step, however many variants have the name. What an open hides is still asked of the `Constructor` key, so warnings 44 and 45 are OCaml's.
+      None: `Wrong_name` for a plain name; for a path `Name_type_mismatch`, or unbound when the module has no such name.
+    - *Of another unit*: resolving a name makes an empty row, and only the chosen one is translated. So an exception with an inline record that is passed over does not decline.
+130. **`exception E(..)`** (typedecl.ml:1898): the name first when it is an item (`Multiple definition`: `Worker::unique_exception`, of a unit; of another structure R5b-5's table), then the arguments with
     `Policy::Fixed`, so `'a` and `_` are errors there. It EMPTIES the named type variables (1899), also in a function: after a local exception `'a` is a new variable.
     A local one is a scope around the body. Its warning 38 is armed at the declaration; an item of a unit without interface is exported and never warns.
     - *`exception F = E`* (typedecl.ml:1697-1772): `E` is chosen without a type and marked positive; not an exception is `Rebind_wrong_type` at `E`. `F` gets the nodes of `E`'s arguments and
@@ -15532,7 +15535,7 @@ value of another unit: R5b-1. An exception of an interface is typed as an item; 
 | dict or spread, and a part; dict pattern, and an entry | 300, 40; 500, 250 |
 | `%raw`; `assert` | 60; 100 |
 
-**Steps** at 1,000 and 10,000: sequences and loops one after the other and nested; templates of n values and nested ones; exceptions declared, and one name among n types that have it, chosen by type (n a use, as OCaml's list: the test says so);
+**Steps** at 1,000 and 10,000: sequences and loops one after the other and nested; templates of n values and nested ones; exceptions declared, and one name among n types that have it, chosen by type (constant a use, where OCaml walks its list);
 cases of exceptions, alone and mixed with values; `try` nested in the body, in a handler and in `finally`; `await` nested; dicts and spreads of n parts, dict patterns of n keys and nested; `final_subexpression` n deep below n statements, which without a warning costs nothing.
 
 #### R6b as designed: polymorphic variants, objects, coercions

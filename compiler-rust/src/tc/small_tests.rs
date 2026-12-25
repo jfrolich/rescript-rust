@@ -412,6 +412,293 @@ fn the_text_of_a_template_is_read_before_its_values() {
     }
 }
 
+/// Exceptions declared, rebound, built and matched: accepted, with the types
+/// today's checker gives.
+#[test]
+fn exceptions_are_accepted() {
+    let mut side = NewSide::new();
+    for text in [
+        "exception E\nlet a = E",
+        "exception E(int)\nlet a = E(1)",
+        "exception E(int, string)\nlet a = E(1, \"\")\nlet f = x => switch x { | E(i, s) => (i, s) | _ => (0, \"\") }",
+        "exception E((int, string))\nlet a = E(1, \"\")\nlet f = x => switch x { | E(i, s) => (i, s) | _ => (0, \"\") }",
+        "exception E(int)\nlet f = x => switch x { | E(i) as y => (i, y) | _ => (0, x) }",
+        "exception E(array<int>)\nlet a = E([])\nlet f = x => switch x { | E([]) => 1 | E([1]) => 2 | E(_) => 3 | _ => 4 }",
+        "type e = exn\ntype r = {a: e}\nexception E(int)\nlet a = {a: E(1)}\nlet f = x => switch x.a { | E(i) => i | Failure(_) => 1 | _ => 0 }",
+        "let f = x => switch x { | Not_found => 1 | End_of_file => 2 | Failure(s) => 3 | _ => 0 }\nlet a = Not_found",
+        "let f = x => switch x { | JsExn(e) => (e, x) | _ => assert(false) }",
+        "let a = [Failure(\"\"), Invalid_argument(\"x\"), Not_found, End_of_file, Division_by_zero]",
+        "let f = x => switch x { | Match_failure(a, b, c) => (a, b, c) | Assert_failure(t) => t | _ => (\"\", 0, 0) }\nlet a = Match_failure(\"\", 1, 2)\nlet b = Undefined_recursive_module((\"\", 1, 2))",
+        "let f = x => switch x { | Failure(\"a\") => 1 | _ => 0 }",
+        "exception E(string)\nlet a = E(\"\")\nlet f = x => switch x { | E(\"a\") => 1 | _ => 0 }",
+        "type r = {a: exn}\ntype t = E(string)\nexception E(int)\ntype u = E(bool)\nlet a = {a: E(1)}\nlet b = E(true)\nlet f = x => switch x.a { | E(i) => i | _ => 0 }",
+        "exception E(int)\nexception F = E\nlet a = F(1)\nlet f = x => switch x { | F(i) => i | E(i) => i | _ => 0 }\nlet b = E(1)",
+        "exception F = Failure\nlet a = [F(\"\"), Failure(\"\")]",
+        "exception E(int)\nexception F = E\nexception G = F\nlet a = [G(1), F(2), E(3), Not_found]",
+        "type e = E\nexception E\nlet a = E\nlet f = x => switch x { | E => 1 | _ => 2 }",
+        "exception E\ntype e = E\nlet a = E\nlet f = x => switch x { | E => 1 }",
+        "exception E(int)\nlet f = () => { exception E(string); E(\"x\") }\nlet a = E(1)",
+        "let f = x => { exception E(int, string); switch x { | E(i, _) => i | _ => 0 } }\nlet a = f(Not_found)",
+        "let g = {exception E; x => x}\nlet a = g(1)",
+        "let f = x => { exception E(int); exception F = E; switch x { | F(i) => i | E(i) => i | _ => 0 } }",
+        "let f = () => { exception E(int); exception E(string); E(\"\") }",
+        "let f = c => while c { exception E; let _ = E; break }",
+        "let f = x => switch x { | Not_found => 1 }",
+        "let f = x => switch x { | Not_found => 1 | Not_found => 2 | _ => 3 }",
+        "exception E(int)\nexception F = E\nlet a = [E(1), F(1)]\nlet f = x => switch x { | E(_) => 1 | F(_) => 2 | _ => 3 }",
+        "exception E(option<int>)\nlet a = E(None)\nlet f = x => switch x { | E(None) => 1 | E(Some(_)) => 2 | _ => 3 }",
+        "exception E(int)\nlet a = E(1)\nlet f = x => switch x { | E(1) => 1 | E(2) => 1 }",
+        "let f = (x, y) => switch (x, y) { | (Not_found, Some(_)) => 1 | (_, None) => 2 }",
+        "exception E(option<int>)\nlet a = E(None)\nlet f = x => switch x { | E(Some(_)) => 1 | _ => 2 }",
+        "type rec t = {e: exn, n: option<t>}\nlet f = x => switch x { | {e: Not_found, n: None} => 1 | {e: Failure(_)} => 2 | {n: Some({e: _})} => 3 | _ => 4 }",
+        "let f = (Not_found) => 1",
+        "exception E(int => int)\nlet a = E(x => x)\nlet f = x => switch x { | E(g) => g(1) | _ => 0 }",
+        "type rec a = {f: b} and b = exn\nexception E(a)\nlet f = x => switch x { | E({f: E({f})}) => f | y => y }\nlet b = E({f: Not_found})",
+        "@deprecated(\"no\") exception E(int)\nlet a = E(1)",
+        "@deprecated(\"no\") exception E(int)\nexception F = E\nlet a = F(1)",
+    ] {
+        for ways in WAYS {
+            let new = new_values(&mut side, text, ways);
+            assert_eq!(new, old_values(text), "{text} {ways:?}");
+            assert!(matches!(new, Verdict::Accepted(_)), "{text}");
+        }
+    }
+}
+
+/// The kind of the first error and the text of its place. Wrong bodies: the first
+/// constructor of the name where `exn` is expected, an exception that takes the
+/// type variables of the function around it, and one name for all of a unit's
+/// scopes.
+#[test]
+fn the_errors_of_exceptions_have_ocamls_place() {
+    use super::walk::ErrorKind::*;
+    let mut side = NewSide::new();
+    for (text, kind, place) in [
+        ("exception E(int)\nlet a = E", ConstructorArityMismatch, "E"),
+        ("exception E(int)\nlet a = E(1, 2)", ExprTypeClash, "(1, 2)"),
+        (
+            "exception E(int, string)\nlet a = E(1)",
+            ConstructorArityMismatch,
+            "E(1)",
+        ),
+        ("let a = Failure(1)", ExprTypeClash, "1"),
+        ("let a = Match_failure(\"\", 1)", ExprTypeClash, "(\"\", 1)"),
+        (
+            "let f = x => switch x { | Failure(1) => 1 | _ => 0 }",
+            PatternTypeClash,
+            "1",
+        ),
+        (
+            "type r = {a: exn}\ntype t = E(string)\nlet a = {a: E(\"\")}",
+            WrongName,
+            "E",
+        ),
+        ("type r = {a: exn}\nlet a = {a: Nope(1)}", WrongName, "Nope"),
+        (
+            "type r = {a: exn}\nlet f = x => switch x.a { | Nope => 1 | _ => 0 }",
+            WrongName,
+            "Nope",
+        ),
+        ("let a = Nope(1)", UnboundConstructor, "Nope"),
+        ("type r = {a: exn}\nlet a = {a: Some(1)}", WrongName, "Some"),
+        (
+            "type t = E(string)\nexception E(int)\ntype u = E(bool)\nexception F = E",
+            RebindWrongType,
+            "E",
+        ),
+        ("exception F = Some", RebindWrongType, "Some"),
+        ("exception F = Nope", UnboundConstructor, "Nope"),
+        ("exception F = M.E", UnboundModule, "M.E"),
+        (
+            "exception E(int)\nlet a = 1\nexception E",
+            RepeatedExtension,
+            "E",
+        ),
+        (
+            "exception E\nexception F = E\nexception F",
+            RepeatedExtension,
+            "F",
+        ),
+        (
+            "let g = {exception E; x => x}\nlet a = g(1)\nlet b = g(\"\")",
+            ExprTypeClash,
+            "\"\"",
+        ),
+        (
+            "let f = () => { exception E(int); E(1) }\nlet a = E(1)",
+            UnboundConstructor,
+            "E",
+        ),
+        (
+            "let f = x => { exception E(int); E(x) }\nlet a = f(\"\")",
+            ExprTypeClash,
+            "\"\"",
+        ),
+        (
+            "exception E(int => int)\nlet a = E(x => { x == \"\"; 1 })",
+            ExprTypeClash,
+            "\"\"",
+        ),
+    ] {
+        for ways in WAYS {
+            assert_eq!(
+                new_values(&mut side, text, ways),
+                Verdict::Rejected,
+                "{text}"
+            );
+            assert_eq!(old_values(text), Verdict::Rejected, "{text}");
+        }
+        let (arena, _) = parsed(text);
+        let error = side.worker.w.error.expect("a named error");
+        let found = (error.kind, written(&arena, text, error.loc));
+        assert_eq!(found, (kind, place), "{text}");
+    }
+    // Of an annotation: the walk names no error.
+    for text in [
+        "exception E(nope)",
+        "exception E('a)",
+        "exception E(_)",
+        "let f = x => { exception E('a); x }",
+        "exception E(array<int, int>)",
+    ] {
+        assert_eq!(new_values(&mut side, text, WAYS[0]), Verdict::Rejected);
+        assert_eq!(old_values(text), Verdict::Rejected, "{text}");
+    }
+}
+
+/// Warnings 3 and 52 where OCaml raises them, then 38 of the exceptions that no
+/// `exception` item of the unit declares. A rebinding builds the exception it names
+/// and is not told that it is deprecated.
+#[test]
+fn exceptions_warn_where_ocaml_does() {
+    for (text, warnings) in [
+        (
+            "let f = x => switch x { | Failure(\"a\") => 1 | _ => 0 }",
+            &[(52, "\"a\"")][..],
+        ),
+        (
+            "exception E(string)\nlet a = E(\"\")\nlet f = x => switch x { | E(\"a\") => 1 | _ => 0 }",
+            &[][..],
+        ),
+        (
+            "exception E(int)\nexception F = E\nlet a = F(1)\nlet f = x => switch x { | F(i) => i | E(i) => i | _ => 0 }\nlet b = E(1)",
+            &[][..],
+        ),
+        (
+            "let f = x => { exception E(int, string); switch x { | E(i, _) => i | _ => 0 } }\nlet a = f(Not_found)",
+            &[(38, "exception E(int, string)")][..],
+        ),
+        (
+            "let g = {exception E; x => x}\nlet a = g(1)",
+            &[(38, "exception E")][..],
+        ),
+        (
+            "let f = x => { exception E(int); exception F = E; switch x { | F(i) => i | E(i) => i | _ => 0 } }",
+            &[(38, "exception F = E")][..],
+        ),
+        (
+            "let f = () => { exception E(int); exception E(string); E(\"\") }",
+            &[(38, "exception E(int)")][..],
+        ),
+        (
+            "let f = c => while c { exception E; let _ = E; break }",
+            &[][..],
+        ),
+        (
+            "@deprecated(\"no\") exception E(int)\nlet a = E(1)",
+            &[(3, "E(1)")][..],
+        ),
+        (
+            "@deprecated(\"no\") exception E(int)\nexception F = E\nlet a = F(1)",
+            &[][..],
+        ),
+    ] {
+        let (arena, structure) = parsed(text);
+        let mut side = NewSide::new();
+        side.worker.w.assume_total = true;
+        let result = side
+            .worker
+            .walk(&unit_of(&arena, &structure), &mut side.units);
+        assert_eq!(result, Ok(()), "{text}");
+        let scopes = &mut side.worker.scopes;
+        for at in 0..scopes.armed.len() {
+            // The walk checks a match.
+            if scopes.armed[at] & ARMED_MATCH == 0 {
+                scopes.finish_entry(scopes.armed[at]);
+            }
+        }
+        let found: Vec<(u32, &str)> = scopes
+            .warnings
+            .iter()
+            .filter_map(|warning| {
+                let number = match warning.kind {
+                    WarningKind::DeprecatedMember => 3,
+                    WarningKind::FragileLiteral => 52,
+                    WarningKind::Unused => {
+                        // One of an item can be used by another unit.
+                        let start = arena.loc_start(LocIdx(warning.loc)).cnum as usize;
+                        let item = start == 0 || text.as_bytes()[start - 1] == b'\n';
+                        let kind = scopes.binders.kind[warning.a as usize];
+                        if item || kind != BinderKind::Extension {
+                            return None;
+                        }
+                        38
+                    }
+                    _ => return None,
+                };
+                Some((number, written(&arena, text, warning.loc)))
+            })
+            .collect();
+        assert_eq!(found, warnings, "{text}");
+    }
+}
+
+#[test]
+fn exceptions_are_linear() {
+    let lines = |n: usize, line: &dyn Fn(usize) -> String| (0..n).map(line).collect::<String>();
+    linear(
+        "exceptions declared, built and matched",
+        |n| {
+            let declared = lines(n, &|i| format!("exception E{i}(int)\nlet v{i} = E{i}(1)\n"));
+            let cases = lines(n, &|i| format!("| E{i}(x) => x "));
+            format!("{declared}let f = x => switch x {{ {cases}| _ => 0 }}")
+        },
+        200,
+    );
+    linear(
+        "exceptions that are the one before",
+        |n| {
+            let declared = lines(n, &|i| format!("exception E{} = E{i}\n", i + 1));
+            format!("exception E0(int)\n{declared}")
+        },
+        30,
+    );
+    // `E` is found at once where `exn` is expected, however many variants have an
+    // `E` later.
+    linear(
+        "an exception below variants of its name",
+        |n| {
+            let variants = lines(n, &|i| format!("type t{i} = E\n"));
+            let uses = "r.a = E; ".repeat(n);
+            format!(
+                "type r = {{mutable a: exn}}\nexception E\n{variants}let f = r => {{ {uses} () }}"
+            )
+        },
+        120,
+    );
+    linear(
+        "nested local exceptions",
+        |n| {
+            format!(
+                "let f = () => {}(){}",
+                "{exception E; let _ = E; ".repeat(n),
+                "}".repeat(n)
+            )
+        },
+        80,
+    );
+}
+
 #[test]
 fn small_constructs_are_linear() {
     let lines = |n: usize, line: &dyn Fn(usize) -> String| (0..n).map(line).collect::<String>();

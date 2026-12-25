@@ -58,7 +58,6 @@ REASONS = [
     "ModuleType",
     "Open",
     "Include",
-    "Exception",
     "ExtensionItem",
     "WarningAttribute",
     "IntrinsicExternal",

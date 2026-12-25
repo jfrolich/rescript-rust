@@ -37,17 +37,32 @@ use crate::parser::ast::{
 
 /// The exceptions every unit starts with (`common_initial_env`,
 /// compiler/ml/predef.ml:442-458).
-const PREDEFINED_EXCEPTIONS: [&str; 9] = [
-    "Match_failure",
-    "Invalid_argument",
-    "Failure",
-    "JsExn",
-    "Not_found",
-    "End_of_file",
-    "Division_by_zero",
-    "Assert_failure",
-    "Undefined_recursive_module",
+const PREDEFINED_EXCEPTIONS: [(&str, ExceptionArgument); 9] = [
+    ("Match_failure", ExceptionArgument::Place),
+    ("Invalid_argument", ExceptionArgument::Text),
+    ("Failure", ExceptionArgument::Text),
+    ("JsExn", ExceptionArgument::Unknown),
+    ("Not_found", ExceptionArgument::Nothing),
+    ("End_of_file", ExceptionArgument::Nothing),
+    ("Division_by_zero", ExceptionArgument::Nothing),
+    ("Assert_failure", ExceptionArgument::Place),
+    ("Undefined_recursive_module", ExceptionArgument::Place),
 ];
+
+/// What a predefined exception carries.
+#[derive(Clone, Copy)]
+enum ExceptionArgument {
+    Nothing,
+    /// A `string`.
+    Text,
+    /// An `unknown`.
+    Unknown,
+    /// One argument, the tuple `(string, int, int)`.
+    Place,
+}
+
+/// The type of exceptions.
+pub const EXN: u32 = predefined_index("exn");
 
 /// [`DeclRow::kind`].
 pub const ABSTRACT: u8 = 0;
@@ -349,6 +364,10 @@ pub struct Decls {
     /// [`Decls::row_of`] and no second table.
     pub rows: Vec<DeclRow>,
     pub members: Vec<MemberRow>,
+    /// The generic node of `exn`, which is the [`MemberRow::result`] of every
+    /// exception: their rows are its members, from row 0 on, at their own index.
+    /// Written once a worker. (R5b-6)
+    pub exn: u32,
     /// How a written name finds a member. (R5b-2)
     pub uses: Members,
     /// The nodes of the types of every member, in order. (R5a-4)
@@ -509,14 +528,7 @@ impl Decls {
                 st.option_name = name.0;
             }
         }
-        // A use declines until exceptions are built. (R5b-6)
-        for name in PREDEFINED_EXCEPTIONS {
-            let key = Key::new(scopes.names.intern(name), Namespace::Constructor);
-            let binder = scopes
-                .binders
-                .push(key, NONE, NONE, BinderKind::Extension);
-            scopes.bind(binder);
-        }
+        self.predefined_exceptions(c, scopes);
         st.underscore = scopes.names.intern("_").0;
         self.first = PREDEFINED.len() as u32;
         self.prefix = c.prefix();
@@ -525,6 +537,51 @@ impl Decls {
             types: self.types.len() as u32,
         };
         self.reset_checker(c);
+    }
+
+    /// The exceptions every unit starts with: `add_exception`
+    /// (compiler/ml/predef.ml:393-408, 422-433), each with
+    /// `@warn_on_literal_pattern`. O(9): 4 steps each. (R5b-6)
+    fn predefined_exceptions(&mut self, c: &mut Checker, scopes: &mut Scopes) {
+        let exn = &mut self.rows[EXN as usize];
+        exn.kind = OPEN;
+        exn.members = 0;
+        self.exn = own_type(&mut c.g, EXN, &[]).0;
+        let [string, int, unknown] = ["string", "int", "unknown"]
+            .map(|name| own_type(&mut c.g, predefined_index(name), &[]));
+        let b = c.g.lists.len() as u32;
+        c.g.lists.extend([string, int, int]);
+        let place = tuple_from(&mut c.g, b);
+        for (name, argument) in PREDEFINED_EXCEPTIONS {
+            let types = self.types.len() as u32;
+            let argument = match argument {
+                ExceptionArgument::Nothing => None,
+                ExceptionArgument::Text => Some(string),
+                ExceptionArgument::Unknown => Some(unknown),
+                ExceptionArgument::Place => Some(place),
+            };
+            self.types.extend(argument);
+            let flags = MEMBER_LITERAL | u32::from(argument.is_some()) << MEMBER_ARGS_SHIFT;
+            let name = scopes.names.intern(name);
+            let row = self.exception(name, types, flags);
+            scopes.bind_extension(name, row, NONE);
+        }
+    }
+
+    /// Amortized O(1), no step: the row of an exception. (R5b-6)
+    pub fn exception(&mut self, name: Name, types: u32, flags: u32) -> u32 {
+        self.members.push(MemberRow {
+            name,
+            result: Ty(self.exn),
+            types,
+            flags,
+        });
+        self.members.len() as u32 - 1
+    }
+
+    /// Whether a member is a constructor of an extensible type. One load. (R5b-6)
+    pub fn is_extension(&self, member: u32) -> bool {
+        self.members[member as usize].result.0 == self.exn
     }
 
     /// The row of a predefined type in [`Decls::rows`], and for a variant
@@ -613,6 +670,7 @@ impl Decls {
             members,
             uses,
             types,
+            exn: _,
             params,
             stubs,
             group,

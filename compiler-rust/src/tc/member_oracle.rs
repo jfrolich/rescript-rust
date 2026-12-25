@@ -124,6 +124,8 @@ enum Of {
     List(Box<Of>),
     /// `'b. 'b => 'b`.
     Identity,
+    /// `exn`. (R5b-6)
+    Exception,
     /// A row of [`DECLARED`], where it comes from, its arguments.
     Named(usize, From, Vec<Of>),
 }
@@ -198,6 +200,49 @@ const DECLARED: [Declared; 27] = [
     ),
 ];
 
+/// The exceptions of the library, and of a unit that declares its own by these
+/// names: a name, its arguments or the exception it is, and the type it names.
+/// `B`, `D` and `Q` are constructors of variants too. (R5b-6)
+const EXCEPTIONS: [(&str, &str, Option<usize>); 8] = [
+    ("B", "(string)", None),
+    ("Stop", "", None),
+    ("D", "(int, string)", None),
+    ("Q", "((int, string))", None),
+    ("Held", "(r1)", Some(10)),
+    ("Cause", "(exn, option<int>)", None),
+    ("Other", " = Failure", None),
+    ("Halt", " = Stop", None),
+];
+
+/// Those of every unit that have a value to be made.
+const PREDEFINED_EXCEPTIONS: [(&str, &str); 6] = [
+    ("Not_found", ""),
+    ("Failure", "(string)"),
+    ("End_of_file", ""),
+    ("Invalid_argument", "(string)"),
+    ("Division_by_zero", ""),
+    ("Match_failure", "((string, int, int))"),
+];
+
+/// The types of the arguments of an exception written as in [`EXCEPTIONS`].
+fn exception_arguments(text: &str, from: From) -> Vec<Of> {
+    if let Some(other) = text.strip_prefix(" = ") {
+        let predefined = PREDEFINED_EXCEPTIONS.iter().find(|row| row.0 == other);
+        let own = EXCEPTIONS.iter().find(|row| row.0 == other);
+        let text = match (predefined, own) {
+            (Some(row), _) => row.1,
+            (None, row) => row.expect("an exception").1,
+        };
+        return exception_arguments(text, from);
+    }
+    let Some(inner) = text.strip_prefix('(') else {
+        return vec![];
+    };
+    let arguments = split(&inner[..inner.len() - 1], ',');
+    let arguments = arguments.iter().map(|part| read_type(part, from));
+    arguments.collect()
+}
+
 /// What a declaration is, read from its text.
 #[derive(Clone, Debug)]
 enum Body {
@@ -257,6 +302,7 @@ fn read_type(text: &str, from: From) -> Of {
         "int" => Of::Int,
         "string" => Of::Text,
         "float" => Of::Float,
+        "exn" => Of::Exception,
         "bool" => Of::Bool,
         "array" => Of::Array(one()),
         "option" => Of::Option(one()),
@@ -323,7 +369,7 @@ fn applied(ty: &Of, args: &[Of]) -> Of {
         Of::Option(part) => Of::Option(one(part)),
         Of::List(part) => Of::List(one(part)),
         Of::Named(row, from, parts) => Of::Named(*row, *from, all(parts)),
-        Of::Int | Of::Text | Of::Float | Of::Bool | Of::Identity => ty.clone(),
+        Of::Int | Of::Text | Of::Float | Of::Bool | Of::Identity | Of::Exception => ty.clone(),
     }
 }
 
@@ -333,6 +379,9 @@ pub(crate) fn library() -> String {
     for row in 0..DECLARED.len() {
         out += &declaration(row);
         out.push('\n');
+    }
+    for (name, arguments, _) in EXCEPTIONS {
+        out += &format!("exception {name}{arguments}\n");
     }
     out
 }
@@ -362,6 +411,8 @@ struct Maker {
     known: Vec<(String, Of)>,
     /// The rows the unit has declared.
     own: Vec<usize>,
+    /// The rows of [`EXCEPTIONS`] it has declared.
+    own_exceptions: Vec<usize>,
     opened: bool,
     /// One in how many choices is a fault; 0: none.
     faults: u64,
@@ -393,18 +444,19 @@ impl Maker {
     }
 
     fn any_type(&mut self, depth: u32) -> Of {
-        match self.rng.below(if depth == 0 { 4 } else { 16 }) {
+        match self.rng.below(if depth == 0 { 5 } else { 18 }) {
             0 => Of::Int,
             1 => Of::Text,
             2 => Of::Bool,
             3 => Of::Float,
-            4 => {
+            4 => Of::Exception,
+            5 => {
                 let count = 2 + self.pick(2);
                 Of::Tuple((0..count).map(|_| self.any_type(depth - 1)).collect())
             }
-            5 => Of::Array(Box::new(self.any_type(depth - 1))),
-            6 | 7 => Of::Option(Box::new(self.any_type(depth - 1))),
-            8 => Of::List(Box::new(self.any_type(depth - 1))),
+            6 => Of::Array(Box::new(self.any_type(depth - 1))),
+            7 | 8 => Of::Option(Box::new(self.any_type(depth - 1))),
+            9 => Of::List(Box::new(self.any_type(depth - 1))),
             _ => self.named(depth),
         }
     }
@@ -427,6 +479,30 @@ impl Maker {
             false => vec![],
         };
         Of::Named(row, from, args)
+    }
+
+    /// An exception of the unit, of the library or of every unit: its name, where it
+    /// comes from and its arguments. With `ends` one that has none.
+    fn exception(&mut self, ends: bool) -> (&'static str, From, Vec<Of>) {
+        if ends {
+            return ("Not_found", From::Unit, vec![]);
+        }
+        let own = self.own_exceptions.len();
+        match self.rng.below(4) {
+            0 => {
+                let (name, text) = PREDEFINED_EXCEPTIONS[self.pick(PREDEFINED_EXCEPTIONS.len())];
+                (name, From::Unit, exception_arguments(text, From::Unit))
+            }
+            1 | 2 if own != 0 => {
+                let (name, text, _) = EXCEPTIONS[self.own_exceptions[self.pick(own)]];
+                (name, From::Unit, exception_arguments(text, From::Unit))
+            }
+            by => {
+                let from = if by == 1 { From::Alias } else { From::Library };
+                let (name, text, _) = EXCEPTIONS[self.pick(EXCEPTIONS.len())];
+                (name, from, exception_arguments(text, from))
+            }
+        }
     }
 
     /// The name of a member as written: by its module, or without it, which is
@@ -541,6 +617,15 @@ impl Maker {
                 1 => leaf(Expression, "{let i = y => y; i}"),
                 _ => leaf(Expression, "x => x"),
             },
+            Of::Exception => {
+                let (name, from, types) = self.exception(depth == 0);
+                let name = self.member(name, from);
+                let mut parts: Vec<Tree> = types.iter().map(|ty| self.value(ty, less)).collect();
+                if self.fault() {
+                    parts.push(leaf(Expression, "1"));
+                }
+                constructed(Expression, name, parts, self.one_in(6))
+            }
             Of::Tuple(parts) => {
                 let mut parts: Vec<Tree> =
                     parts.iter().map(|part| self.value(part, less)).collect();
@@ -752,6 +837,22 @@ impl Maker {
             Of::Float => leaf(Pattern, ["1.5", "2."][self.pick(2)]),
             Of::Bool => leaf(Pattern, ["true", "false"][self.pick(2)]),
             Of::Identity => self.variable(ty, bound),
+            Of::Exception => {
+                let (name, from, types) = self.exception(depth == 0);
+                let name = self.member(name, from);
+                if self.one_in(8) {
+                    let any = vec![leaf(Pattern, "_")];
+                    return constructed(Pattern, name, any, false);
+                }
+                let mut parts = Vec::new();
+                for ty in &types {
+                    parts.push(self.pattern(ty, less, bound));
+                }
+                if self.fault() {
+                    parts.push(leaf(Pattern, "_"));
+                }
+                constructed(Pattern, name, parts, self.one_in(6))
+            }
             Of::Tuple(parts) => {
                 let mut patterns = Vec::new();
                 for part in parts {
@@ -854,6 +955,26 @@ impl Maker {
         Some(leaf(Part, declaration(row)))
     }
 
+    /// `exception E(..)` or `exception F = E`, seldom one the unit has.
+    fn declare_exception(&mut self) -> Option<Tree> {
+        let row = self.pick(EXCEPTIONS.len());
+        let (name, arguments, need) = EXCEPTIONS[row];
+        let known = self.own_exceptions.contains(&row) && !self.fault();
+        if known || need.is_some_and(|need| !self.own.contains(&need)) {
+            return None;
+        }
+        let arguments = match arguments.strip_prefix(" = ") {
+            Some("Stop") if !self.own_exceptions.contains(&1) => {
+                format!(" = {}Stop", From::Library.prefix())
+            }
+            // A constructor that is no exception, or one of any name.
+            Some(_) if self.fault() => [" = Some", " = B", " = Nope"][self.pick(3)].to_string(),
+            _ => arguments.to_string(),
+        };
+        self.own_exceptions.push(row);
+        Some(leaf(Part, format!("exception {name}{arguments}")))
+    }
+
     /// `v.l = e`, bound to `_`.
     fn assignment(&mut self) -> Option<Tree> {
         let ty = self.named(1);
@@ -933,6 +1054,7 @@ pub(crate) fn generate(seed: u64) -> Case {
         rng,
         known: Vec::new(),
         own: Vec::new(),
+        own_exceptions: Vec::new(),
         opened,
         faults,
         names: 0,
@@ -940,10 +1062,16 @@ pub(crate) fn generate(seed: u64) -> Case {
     let mut items = Vec::new();
     for _ in 0..maker.pick(24) {
         items.extend(maker.declare());
+        if maker.one_in(4) {
+            items.extend(maker.declare_exception());
+        }
     }
     for _ in 0..1 + maker.pick(6) {
         if maker.one_in(8) {
             items.extend(maker.declare());
+        }
+        if maker.one_in(8) {
+            items.extend(maker.declare_exception());
         }
         items.push(maker.item());
     }
@@ -980,7 +1108,7 @@ pub(crate) struct Report {
 
 /// Words of a report (`report_error`, compiler/ml/typecore.ml and
 /// typetexp.ml), and the one that stands for them. The first that fits.
-pub(crate) const KINDS: [(&str, &str); 29] = [
+pub(crate) const KINDS: [(&str, &str); 31] = [
     // The walk writes no error for a declaration (`Stop::Error` of
     // walk/typetexp.rs): only that one is refused is compared.
     ("This type constructor,", "declaration"),
@@ -992,6 +1120,8 @@ pub(crate) const KINDS: [(&str, &str); 29] = [
     ("does not belong to type", "name"),
     ("but is mixed here with fields", "clash"),
     ("belongs to", "name"),
+    ("Multiple definition of the extension", "repeated"),
+    ("but was expected to be of type", "rebind"),
     ("can't be found", "unbound"),
     ("trying to access the record field", "unbound"),
     ("refers to a record field", "unbound"),

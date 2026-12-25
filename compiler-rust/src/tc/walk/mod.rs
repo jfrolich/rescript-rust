@@ -33,6 +33,7 @@ mod apply;
 mod bind;
 mod cases;
 mod construct;
+mod exception;
 mod expr;
 mod loops;
 mod record;
@@ -162,6 +163,7 @@ pub enum FrameKind {
     Template,
     Tagged,
     Assert,
+    LetException,
 }
 
 /// A construct whose children are being typed: 32 bytes.
@@ -268,6 +270,10 @@ pub enum ErrorKind {
     InvalidStringEscape,
     /// At the tag of a tagged template.
     TaggedTemplateNonTag,
+    /// `exception F = C` where `C` is no exception; at `C`.
+    RebindWrongType,
+    /// A second exception of one name among the items of a unit; `a`: the `Name`.
+    RepeatedExtension,
 }
 
 /// Why the walk refused the unit: 12 bytes. What the error says of the types
@@ -433,7 +439,8 @@ impl<'a> Walker<'a> {
                 | FrameKind::ForOf
                 | FrameKind::Template
                 | FrameKind::Tagged
-                | FrameKind::Assert => {}
+                | FrameKind::Assert
+                | FrameKind::LetException => {}
                 // An assignment has its slots once its record is typed.
                 FrameKind::SetField if frame.state == 0 => {}
                 FrameKind::Record | FrameKind::SetField => {
@@ -592,7 +599,9 @@ impl<'a> Walker<'a> {
             ExpressionDesc::Pexp_assert(condition) => {
                 return Ok(self.enter_assert(node, *condition, walk));
             }
-            ExpressionDesc::Pexp_letexception(_) => Declined::Exception,
+            ExpressionDesc::Pexp_letexception(parts) => {
+                return self.enter_let_exception(node, &parts.0, parts.1, walk);
+            }
             ExpressionDesc::Pexp_variant(_) => Declined::VariantExpression,
             ExpressionDesc::Pexp_object_get(_)
             | ExpressionDesc::Pexp_object_set(_)
@@ -634,6 +643,7 @@ impl<'a> Walker<'a> {
             FrameKind::Template => self.resume_template(frame),
             FrameKind::Tagged => self.resume_tagged(frame, child),
             FrameKind::Assert => self.resume_assert(child),
+            FrameKind::LetException => Ok(self.resume_let_exception(child)),
         }
     }
 

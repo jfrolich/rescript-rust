@@ -54,8 +54,6 @@ pub enum Declined {
     Open,
     /// `include`. (R6d)
     Include,
-    /// `exception`. (R6e)
-    Exception,
     /// `%%ext` that no ppx took: today's checker refuses it. (R8c)
     ExtensionItem,
     /// `warning`, `warnerror` or `ppwarning`, by itself, on a declaration or

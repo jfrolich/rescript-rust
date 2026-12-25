@@ -489,8 +489,12 @@ impl<'a> Walker<'a> {
         let mut first = self.children(slots);
         let mut len = count;
         let mut member = NONE;
+        let mut flags = 0;
         if kind == PatKind::Construct {
             member = self.w.values[base];
+            if self.decls.is_extension(member) {
+                flags = EXTENSION;
+            }
             let tuple = self.w.values[base + 1];
             if tuple != NONE {
                 // `C(a, b)` where the one argument is a tuple (1321): the row of
@@ -507,7 +511,7 @@ impl<'a> Walker<'a> {
         }
         self.leave_pattern();
         let loc = arena.get_pat(frame.node).ppat_loc.0;
-        let pat = self.row(kind, 0, member, first, len, frame.expected, loc);
+        let pat = self.row(kind, flags, member, first, len, frame.expected, loc);
         Ok(self.written(frame.node, pat, frame.expected, member))
     }
 

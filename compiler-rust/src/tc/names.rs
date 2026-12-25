@@ -1161,6 +1161,7 @@ impl Scopes {
                 | BinderKind::Index
                 | BinderKind::External
                 | BinderKind::Type
+                | BinderKind::ExtensionName
                 | BinderKind::Label
                 | BinderKind::Module
                 | BinderKind::ModuleAlias

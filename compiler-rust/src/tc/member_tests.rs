@@ -86,6 +86,8 @@ fn word(kind: ErrorKind) -> &'static str {
         | ErrorKind::InvalidForLoopIndex
         | ErrorKind::InvalidStringEscape
         | ErrorKind::TaggedTemplateNonTag => "other",
+        ErrorKind::RebindWrongType => "rebind",
+        ErrorKind::RepeatedExtension => "repeated",
     }
 }
 
@@ -193,6 +195,80 @@ fn members_of_one_name_in_another_unit() {
             (Answer::Refused(_), None) => {}
             _ => panic!("{text}: {today:?}"),
         }
+    }
+}
+
+/// Exceptions of another unit: found by a path and through an open, past a variant's
+/// constructor of the name when `exn` is expected, one by each path it has. One with
+/// an inline record declines only when it is used. The verdicts are OCaml's. Wrong
+/// bodies: the latest constructor of the name whatever its type, and a row filled
+/// when its name is resolved.
+#[test]
+fn exceptions_of_another_unit() {
+    let library = Library::new(&[
+        (
+            "Two",
+            "type t = {x: int}\nexception E(t)\nexception R({y: int})\nexception F = E\n\
+             exception Pair(int, string)\ntype v = E(string) | N\nexception S(string)",
+        ),
+        ("Again", "module T = Two"),
+    ]);
+    let side = library.worker();
+    let mut both = Both { library, side };
+    let opens = ["Two".to_string()];
+    let any = "| _ => 0 }";
+    for (text, accepted) in [
+        (
+            "type r = {a: exn}\nlet v = {a: E({x: 1})}".to_string(),
+            true,
+        ),
+        ("type r = {a: exn}\nlet v = {a: Two.E({x: 1})}".into(), true),
+        ("type r = {a: exn}\nlet v = {a: E(\"\")}".into(), false),
+        ("let v = E(\"\")".into(), true),
+        ("let v = E({x: 1})".into(), false),
+        (
+            "let v = [F({x: 1}), Again.T.F({x: 1}), Two.S(\"\"), Not_found]".into(),
+            true,
+        ),
+        ("let v = [Pair(1, \"\"), Pair((1, \"\"))]".into(), true),
+        (
+            format!("let v = x => switch x {{ | F({{x}}) => x | Two.Pair(x, _) => x {any}"),
+            true,
+        ),
+        (format!("let v = x => switch x {{ | S(1) => 1 {any}"), false),
+        (
+            format!("let v = x => switch x {{ | Again.T.S(_) => 1 | S(_) => 2 {any}"),
+            true,
+        ),
+        (
+            "exception E = Two.F\nlet v = [E({x: 1}), Two.F({x: 1})]".into(),
+            true,
+        ),
+        ("exception G = Two.E".into(), false),
+        ("exception E(int)\nlet v = [E(1), F({x: 1})]".into(), true),
+        ("let v = Two.Nope".into(), false),
+        ("type r = {a: exn}\nlet v = {a: Two.N}".into(), false),
+    ] {
+        let today = both.today(&text, &opens);
+        assert_eq!(
+            matches!(today, Answer::Values(_)),
+            accepted,
+            "{text}: {today:?}"
+        );
+        for ways in WAYS {
+            assert_eq!(both.new_answer(&text, &opens, ways), today, "{text}");
+        }
+    }
+    for text in [
+        "let v = R({y: 1})",
+        "let v = x => switch x { | R(_) => 1 | _ => 2 }",
+    ] {
+        let declined = Answer::Declined("InlineRecord".to_string());
+        assert_eq!(
+            both.new_answer(text, &opens, Ways::default()),
+            declined,
+            "{text}"
+        );
     }
 }
 

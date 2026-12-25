@@ -79,6 +79,9 @@ pub struct Rows {
     /// The entries of [`Rows::calls`]: an argument, [`DEFAULTED`] or [`OMITTED`],
     /// then the label of the parameter as `graph::Param` has it.
     pub call_args: Vec<u32>,
+    /// The exceptions that are another one (`exception F = E`): the member row of
+    /// `F`, that of `E` and where `E` is written (`Text_rebind`). (R5b-6)
+    pub rebinds: Vec<[u32; 3]>,
 }
 
 impl Rows {
@@ -122,11 +125,13 @@ impl Rows {
             pats,
             calls,
             call_args,
+            rebinds,
         } = self;
         exprs.clear();
         shared.clear();
         pats.clear();
         calls.clear();
         call_args.clear();
+        rebinds.clear();
     }
 }

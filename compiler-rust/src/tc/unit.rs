@@ -22,9 +22,9 @@ use crate::js_ir::printer::convert_ident_cow;
 use crate::parse_arena::{CoreTypeIdx, ParseArena};
 use crate::parser::ast::{
     Attribute, ClosedFlag, ConstructorArguments, ConstructorDeclaration, CoreTypeDesc,
-    PrimitiveRepr, PrivateFlag, RecFlag, SignatureItem, SignatureItemDesc, StructureItem,
-    StructureItemDesc, TypeDeclaration, TypeDeclarationOrigin, TypeKind, ValueBinding,
-    ValueDescription,
+    ExtensionConstructor, PrimitiveRepr, PrivateFlag, RecFlag, SignatureItem, SignatureItemDesc,
+    StructureItem, StructureItemDesc, TypeDeclaration, TypeDeclarationOrigin, TypeKind,
+    ValueBinding, ValueDescription,
 };
 
 /// The parse tree of a unit: 24 bytes, passed once a unit and once an item.
@@ -52,6 +52,8 @@ enum Item<'a> {
     Types(bool, &'a [TypeDeclaration]),
     /// A `let` that is not recursive.
     Values(&'a [ValueBinding]),
+    /// `exception E(..)`, `exception F = E`.
+    Exception(&'a ExtensionConstructor),
     /// An attribute that says nothing to a checker of types.
     Nothing,
     Declined(Declined),
@@ -100,7 +102,7 @@ impl<'a> Items<'a> {
                 | StructureItemDesc::Pstr_value((RecFlag::Recursive, _)) => Declined::Expression,
                 StructureItemDesc::Pstr_primitive(value) => value_reason(arena, value),
                 StructureItemDesc::Pstr_typext(_) => Declined::ExtensibleType,
-                StructureItemDesc::Pstr_exception(_) => Declined::Exception,
+                StructureItemDesc::Pstr_exception(declared) => return Item::Exception(declared),
                 StructureItemDesc::Pstr_module(_) => Declined::Module,
                 StructureItemDesc::Pstr_recmodule(_) => Declined::RecursiveModule,
                 StructureItemDesc::Pstr_modtype(_) => Declined::ModuleType,
@@ -118,7 +120,7 @@ impl<'a> Items<'a> {
                 SignatureItemDesc::Psig_attribute(attribute) => return floating(arena, attribute),
                 SignatureItemDesc::Psig_value(value) => value_reason(arena, value),
                 SignatureItemDesc::Psig_typext(_) => Declined::ExtensibleType,
-                SignatureItemDesc::Psig_exception(_) => Declined::Exception,
+                SignatureItemDesc::Psig_exception(declared) => return Item::Exception(declared),
                 SignatureItemDesc::Psig_module(_) => Declined::Module,
                 SignatureItemDesc::Psig_recmodule(_) => Declined::RecursiveModule,
                 SignatureItemDesc::Psig_modtype(_) => Declined::ModuleType,
@@ -189,7 +191,7 @@ pub fn scan_unit(unit: &Unit<'_>) -> Result<(), Declined> {
         super::steps::tick();
         match unit.items.item(unit.arena, at) {
             Item::Types(_, declarations) => scan_group(unit.arena, declarations)?,
-            Item::Values(_) | Item::Nothing => {}
+            Item::Values(_) | Item::Exception(_) | Item::Nothing => {}
             Item::Declined(reason) => return Err(reason),
         }
     }
@@ -393,6 +395,8 @@ pub struct Worker {
     /// The same for the values a unit exports, by the name JavaScript gives
     /// them.
     js_names: Vec<u32>,
+    /// The same for its exceptions. (R5b-6)
+    exceptions: Vec<u32>,
     generation: u32,
 }
 
@@ -442,6 +446,7 @@ impl Worker {
             groups: Vec::new(),
             named: Vec::new(),
             js_names: Vec::new(),
+            exceptions: Vec::new(),
             generation: 0,
         };
         worker.scopes.enter();
@@ -504,6 +509,7 @@ impl Worker {
             None => {
                 self.named.clear();
                 self.js_names.clear();
+                self.exceptions.clear();
                 1
             }
         };
@@ -567,6 +573,26 @@ impl Worker {
                         units: source,
                     };
                     Walker { annot, decls, w }.value_item(bindings)?;
+                }
+                Item::Exception(declared) => {
+                    self.unique_exception(unit.arena, declared)?;
+                    let Worker {
+                        c,
+                        scopes,
+                        decls,
+                        st,
+                        w,
+                        ..
+                    } = self;
+                    let annot = Annot {
+                        c,
+                        scopes,
+                        arena: unit.arena,
+                        st,
+                        units: source,
+                    };
+                    let arms = matches!(unit.items, Items::Implementation(_));
+                    Walker { annot, decls, w }.exception_item(declared, arms)?;
                 }
                 Item::Nothing => {}
                 Item::Declined(reason) => return Err(Stop::Declined(reason)),
@@ -667,6 +693,34 @@ impl Worker {
         Ok(())
     }
 
+    /// `check_name check_typext` (compiler/ml/typemod.ml:1541): a unit has one
+    /// exception of a name, else `Repeated_name` at the second one's, before its
+    /// arguments are read. O(1), no step. (R5b-6)
+    fn unique_exception(
+        &mut self,
+        arena: &ParseArena,
+        declared: &ExtensionConstructor,
+    ) -> Result<(), Stop> {
+        let written = &declared.pext_name;
+        let name = self
+            .st
+            .strs
+            .name(arena, &mut self.scopes.names, written.txt);
+        let at = name.0 as usize;
+        if at >= self.exceptions.len() {
+            self.exceptions.resize(self.scopes.names.len() as usize, 0);
+        }
+        if std::mem::replace(&mut self.exceptions[at], self.generation) == self.generation {
+            self.w.error = Some(Error {
+                kind: ErrorKind::RepeatedExtension,
+                loc: written.loc.0,
+                a: name.0,
+            });
+            return Err(Stop::Error);
+        }
+        Ok(())
+    }
+
     /// The modules a unit starts with, opened in the current scope.
     /// `Pervasives` and `Stdlib` are passed over when there is no such unit,
     /// a module of an `-open` is an error then. It is looked up as any path is
@@ -757,6 +811,7 @@ impl Worker {
             groups,
             named: _,
             js_names: _,
+            exceptions: _,
             generation: _,
         } = self;
         decls.reset(c, scopes, st);
