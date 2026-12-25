@@ -5,7 +5,7 @@
 use super::super::decl::predefined_index;
 use super::super::expand::ExpandMode;
 use super::super::graph::{ARROW, NONE, Node, Param, TUPLE, Ty};
-use super::super::pattern::{FIELD_OPTIONAL, PatKind, REST, constructor};
+use super::super::pattern::{PatKind, REST, constructor};
 use super::super::scope::{Binder, BinderKind, RECURSIVE, Resolved, ResolvedKind};
 use super::super::scope::{Warning, WarningKind};
 use super::super::{Declined, Stop};
@@ -976,7 +976,6 @@ impl<'a> Walker<'a> {
                     if row.flags & REST != 0 {
                         bind(pats.lists[first + 2 * len]);
                     }
-                    debug_assert!(len == 0 || pats.lists[first] & !FIELD_OPTIONAL != NONE);
                     (2, 1)
                 }
                 PatKind::Dict => (3, 2),

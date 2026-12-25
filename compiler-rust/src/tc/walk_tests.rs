@@ -1316,8 +1316,8 @@ fn uses_in_a_recursive_binding_wait_for_it() {
         assert_eq!(answer, Ok(()), "{text}");
         let scopes = &mut side.worker.scopes;
         // A value the unit exports is used; what is in it was armed before.
-        for at in 0..side.worker.w.exports.len() {
-            scopes.mark_used(side.worker.w.exports[at]);
+        for &binder in &side.worker.w.exports {
+            scopes.mark_used(binder);
         }
         scopes.finish();
         let found: Vec<_> = scopes
