@@ -1193,6 +1193,7 @@ mod tests {
         PersStruct {
             ps_name: name.into(),
             ps_sig: Arc::new(vec![]),
+            ps_stamps: crate::cmi::persistent_env::UnitStamps::Published,
             ps_filename: format!("{name}.res"),
             ps_deprecated: None,
             ps_crcs: vec![],

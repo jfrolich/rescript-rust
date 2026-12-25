@@ -982,6 +982,18 @@ fn type_expr_is_immediate(
     }
 }
 
+/// `compute_immediacy` of an unboxed type (compiler/ml/typedecl.ml:1371-1374):
+/// whether its content, through the unboxed types that is made of, is immediate.
+/// The cost of `get_unboxed_type_representation`.
+fn content_is_immediate(
+    ctx: &crate::types::context::TypeContext,
+    env: &Env,
+    content: TypeExprRef,
+) -> bool {
+    crate::raw_lambda::typeopt::get_unboxed_type_representation(ctx, env, content)
+        .is_some_and(|ty| type_expr_is_immediate(ctx, env, ty))
+}
+
 fn compute_type_immediacy(
     ctx: &crate::types::context::TypeContext,
     env: &Env,
@@ -1002,12 +1014,12 @@ fn compute_type_immediacy(
         {
             match &cstrs[0].cd_args {
                 crate::types::decl::ConstructorArguments::CstrTuple(args) if args.len() == 1 => {
-                    type_expr_is_immediate(ctx, env, args[0])
+                    content_is_immediate(ctx, env, args[0])
                 }
                 crate::types::decl::ConstructorArguments::CstrRecord(labels)
                     if labels.len() == 1 =>
                 {
-                    type_expr_is_immediate(ctx, env, labels[0].ld_type)
+                    content_is_immediate(ctx, env, labels[0].ld_type)
                 }
                 _ => {
                     !cstrs.is_empty()
@@ -1027,7 +1039,7 @@ fn compute_type_immediacy(
             labels
                 .first()
                 .filter(|_| labels.len() == 1)
-                .is_some_and(|label| type_expr_is_immediate(ctx, env, label.ld_type))
+                .is_some_and(|label| content_is_immediate(ctx, env, label.ld_type))
         }
         (crate::types::TypeKind::TypeVariant(cstrs, _), _) => {
             !cstrs.is_empty()
@@ -6309,10 +6321,11 @@ struct GroupProperties {
 /// Only the final values leave the loop, and a round is a function of the
 /// previous one's values, so no program sees the missing round.
 ///
-/// Of the other declarations, `compute_immediacy` reads only their immediacy,
-/// through `maybe_pointer_type` on a manifest or an unboxed argument naming
-/// them (ctype.ml:4559: `not type_decl.type_immediate`, no expansion); their
-/// kinds and representations do not change between rounds. So it is monotone
+/// Of the other declarations, `compute_immediacy` reads the immediacy, through
+/// `maybe_pointer_type` on a manifest or on the content of an unboxed type
+/// (ctype.ml:4559: `not type_decl.type_immediate`), and to find that content
+/// (ctype.ml:4593) their kinds, manifests and representations. Only the
+/// immediacy changes between rounds, so the content does not. So it is monotone
 /// in the group's immediacies, and from a start below `f(false)` each round
 /// turns an immediacy only from `false` to `true`: the round assigns, as OCaml does,
 /// and asserts that in debug builds.
@@ -6323,8 +6336,9 @@ struct GroupProperties {
 /// all ends within `7p + n + 1` rounds, whatever its size or order.
 ///
 /// Cost: a round clones `env`, stores the `n` declarations and computes each
-/// one's variance and immediacy (a walk of its body); `k + 1` rounds for a
-/// group that converges after `k` changing rounds. The rows and the
+/// one's variance and immediacy (a walk of its body, and for an unboxed type
+/// the expansions down to its content); `k + 1` rounds for a group that
+/// converges after `k` changing rounds. The rows and the
 /// immediacies are allocated once and updated in place.
 fn compute_type_properties_fixpoint(
     ctx: &crate::types::context::TypeContext,

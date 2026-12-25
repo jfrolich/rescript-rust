@@ -15,6 +15,7 @@ use crate::js_ir::arena::{
 };
 use crate::js_ir::build::{exp as JE, stmt as JS};
 use crate::js_ir::op::{IdentInfo, Number};
+use crate::js_ir::walk::{Mapper, map_expression_children, map_statement_children};
 use crate::js_ir::{BinOp, CallInfo};
 use crate::lambda::arena::{Lam, LamArena, SwitchPayload};
 use crate::lambda::lam_compat::LetKind;
@@ -57,6 +58,48 @@ pub(crate) struct UntaggedEmit<'m, 'e> {
     fallback: Option<Lam>,
     plan: &'e Plan<Lam>,
     fallback_blocks: Vec<(bool, Block)>,
+}
+
+/// Copies statements, with another identity, `(old, new)`, for some variables in
+/// declarations and references. No node of the copy is one of the original, as
+/// JS IR is a tree. Cost: one step and one new node per node, and one step per
+/// pair at each variable.
+struct OwnVariables(Vec<(Ident, Ident)>);
+
+impl OwnVariables {
+    fn own(&self, id: &Ident) -> Option<Ident> {
+        self.0.iter().find(|(old, _)| old.same(id)).map(|&(_, new)| new)
+    }
+}
+
+impl Mapper for OwnVariables {
+    fn expression(&mut self, j: &mut JsArena, e: Expr) -> Expr {
+        if let ExprKind::Var(id) = j.ek(e) {
+            let Some(new) = self.own(&j.ident(id)) else { return j.copy_expr(e) };
+            let new = j.ident_id(new);
+            return j.rekind_expr(e, ExprKind::Var(new));
+        }
+        let copy = map_expression_children(self, j, e);
+        if copy == e { j.copy_expr(e) } else { copy }
+    }
+
+    fn statement(&mut self, j: &mut JsArena, s: Stmt) -> Stmt {
+        let copy = map_statement_children(self, j, s);
+        let s = if copy == s { j.copy_stmt(s) } else { copy };
+        if let StmtKind::Variable(declaration) = j.sk(s)
+            && let Some(ident) = self.own(&j.var(declaration).ident)
+        {
+            let declaration = VarDecl { ident, ..j.var(declaration).clone() };
+            let declaration = j.var_id(declaration);
+            return j.rekind_stmt(s, StmtKind::Variable(declaration));
+        }
+        s
+    }
+}
+
+/// Whether the clause is the default action. O(1).
+fn is_fallback(plan: &Plan<Lam>, clause: &UntaggedClause<Lam>) -> bool {
+    matches!(clause, UntaggedClause::Body(body) if matches!(plan.tree(*body), Tree::Fallback))
 }
 
 fn block_last_is_return_throw_or_continue(j: &JsArena, block: &[Stmt]) -> bool {
@@ -377,6 +420,8 @@ impl LambdaCompiler {
             }
             Tree::SwitchValue(clauses, default) => self.with_switch_depth(|this| {
                 let default = this.emit_untagged_tree(a, emit, *default);
+                let shares = plan.value_clauses(*clauses).iter().any(|(_, clause)| is_fallback(plan, clause));
+                let default = this.default_beside_fallback(emit, default, shares);
                 let default = (!default.is_empty()).then(|| this.j.stmt_list(&default));
                 let clauses = plan
                     .value_clauses(*clauses)
@@ -400,6 +445,8 @@ impl LambdaCompiler {
             }
             Tree::SwitchTypeof(clauses, default) => self.with_switch_depth(|this| {
                 let default = this.emit_untagged_tree(a, emit, *default);
+                let shares = plan.typeof_clauses(*clauses).iter().any(|(_, clause)| is_fallback(plan, clause));
+                let default = this.default_beside_fallback(emit, default, shares);
                 let clauses = plan
                     .typeof_clauses(*clauses)
                     .iter()
@@ -415,6 +462,52 @@ impl LambdaCompiler {
                 vec![JS::string_switch(expr, clauses, Some(default), &mut this.j)]
             }),
         }
+    }
+
+    /// The variables `block` declares in the scope it is printed in: a block
+    /// in it has no braces. One step per statement.
+    fn declared_in_scope(&self, block: &[Stmt]) -> Vec<Ident> {
+        let mut declared = Vec::new();
+        let mut work: Vec<Stmt> = block.to_vec();
+        while let Some(statement) = work.pop() {
+            match self.j.sk(statement) {
+                StmtKind::Variable(id) => declared.push(self.j.var(id).ident),
+                StmtKind::Block(inner) => work.extend_from_slice(self.j.stmts(inner)),
+                _ => {}
+            }
+        }
+        declared
+    }
+
+    /// The default of a `switch`, of which another clause is the default
+    /// action when `shares`. All clauses are one scope, so a variable that the
+    /// action and the default both declare there would be declared twice, and
+    /// the module would not load, as OCaml's does not (THREE_TREES 11.4, item
+    /// 16). The one of the default becomes a variable of its own, also in a copy
+    /// of the action deeper in the default. The rest of the default is a copy
+    /// too, since the action is compiled once for all its clauses. Where a later
+    /// pass drops or splits the declarations, the text is OCaml's; a function is
+    /// not inlined, as OCaml counts the uses of both (`twice`). O(1) unless
+    /// `shares`; then one step per statement of the default and of the action,
+    /// one per pair of variables they declare, and a copy of the default, which
+    /// is printed a second time.
+    fn default_beside_fallback(&mut self, emit: &UntaggedEmit<'_, '_>, default: Block, shares: bool) -> Block {
+        let Some((_, action)) = emit.fallback_blocks.iter().find(|(in_switch, _)| shares && *in_switch) else {
+            return default;
+        };
+        let of_action = self.declared_in_scope(action);
+        let mut own = Vec::new();
+        for id in self.declared_in_scope(&default) {
+            if of_action.iter().any(|other| other.same(&id)) {
+                let new = self.fresh_ident(id.name());
+                if self.assignable.contains(&id) {
+                    self.assignable.insert(new);
+                }
+                self.twice.extend([id, new]);
+                own.push((id, new));
+            }
+        }
+        OwnVariables(own).block_items(&mut self.j, &default)
     }
 
     fn emit_untagged_clause(

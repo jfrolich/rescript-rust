@@ -1,0 +1,1 @@
+- An interface that holds a signature copied from another unit (`module type S = module type of A.Sub`) no longer mixes up its items with those of a nested module; `module V: module type of B = B` was refused for a valid `B`.

@@ -490,11 +490,9 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         if let Some(value) = plan.value.take() {
             self.js.release(&mut self.arena, value);
         }
-        // `append_output` opens an output that is one block
-        // (compiler/core/js_output.ml:131-137).
-        if matches!(cx.cont, Cont::Effect(_)) {
-            self.unnest(plan.start.start);
-        }
+        // `append_output` opens an output that is one block, whatever the
+        // continuation (compiler/core/js_output.ml:131-137).
+        self.unnest(plan.start.start);
         let value = match cx.cont {
             Cont::Value(_) => Some(self.js.var(&mut self.arena, plan.target.unwrap())),
             _ => None,
