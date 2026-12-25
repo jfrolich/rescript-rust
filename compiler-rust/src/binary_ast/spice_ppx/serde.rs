@@ -786,18 +786,22 @@ fn generate_decoder(
         }
     };
 
-    // [(name, decoded)] for every JSON name a case reads, its aliases too.
-    let mut units = Vec::new();
-    for case in &cases {
-        if matches!(case.payload, CasePayload::Unit) {
-            for name in std::iter::once(&case.name).chain(case.aliases.iter()) {
-                units.push((name.clone(), ok_construct_none(case, arena)));
+    // [(name, decoded)] for every JSON name a unit case reads, its aliases too: made for
+    // each place that reads them, on nodes of its own.
+    let units = |arena: &mut ParseArena| {
+        let mut units = Vec::new();
+        for case in &cases {
+            if matches!(case.payload, CasePayload::Unit) {
+                for name in std::iter::once(&case.name).chain(case.aliases.iter()) {
+                    units.push((name.clone(), ok_construct_none(case, arena)));
+                }
             }
         }
-    }
+        units
+    };
     // As serde: a bare string naming a constructor with a payload is an
     // error, not the `@spice.other` constructor.
-    let mut names = units.clone();
+    let mut names = units(arena);
     if other.is_some() {
         for case in &cases {
             if !matches!(case.payload, CasePayload::Unit) {
@@ -836,45 +840,45 @@ fn generate_decoder(
         None => {
             let mut with_payload = Vec::new();
             for case in &cases {
-                let decoded = match &case.payload {
-                    // serde also reads a unit variant written as a map.
-                    CasePayload::Unit => {
-                        let null_pat = json_pattern(arena, "Null", None);
-                        let ok = ok_construct_none(case, arena);
-                        let payload = ident(arena, "payload");
-                        let error = spice_error(arena, "Expected null", payload);
-                        let match_cases = vec![
-                            super::case(null_pat, ok, arena),
-                            super::case(pat_any(arena), error, arena),
-                        ];
-                        let payload = ident(arena, "payload");
-                        expr_match(payload, match_cases, arena)
-                    }
-                    CasePayload::Args(args) => decode_args(settings, case, args, arena)?,
-                    CasePayload::Record(fields) => {
-                        let object_pat = {
-                            let dict = pat_var_dummy(arena, "dict");
-                            json_pattern(arena, "Object", Some(dict))
-                        };
-                        let record = records_generate_inline_decoder_expr(
-                            settings,
-                            fields,
-                            case.constructor,
-                            arena,
-                        )?;
-                        let payload = ident(arena, "payload");
-                        let error = spice_error(arena, "Not an object", payload);
-                        let match_cases = vec![
-                            super::case(object_pat, record, arena),
-                            super::case(pat_any(arena), error, arena),
-                        ];
-                        let payload = ident(arena, "payload");
-                        expr_match(payload, match_cases, arena)
-                    }
-                };
                 for name in std::iter::once(&case.name).chain(case.aliases.iter()) {
-                    let prefix = format!(".{name}");
-                    with_payload.push((name.clone(), with_path(&prefix, decoded.clone(), arena)));
+                    let decoded = match &case.payload {
+                        // serde also reads a unit variant written as a map.
+                        CasePayload::Unit => {
+                            let null_pat = json_pattern(arena, "Null", None);
+                            let ok = ok_construct_none(case, arena);
+                            let payload = ident(arena, "payload");
+                            let error = spice_error(arena, "Expected null", payload);
+                            let match_cases = vec![
+                                super::case(null_pat, ok, arena),
+                                super::case(pat_any(arena), error, arena),
+                            ];
+                            let payload = ident(arena, "payload");
+                            expr_match(payload, match_cases, arena)
+                        }
+                        CasePayload::Args(args) => decode_args(settings, case, args, arena)?,
+                        CasePayload::Record(fields) => {
+                            let object_pat = {
+                                let dict = pat_var_dummy(arena, "dict");
+                                json_pattern(arena, "Object", Some(dict))
+                            };
+                            let record = records_generate_inline_decoder_expr(
+                                settings,
+                                fields,
+                                case.constructor,
+                                arena,
+                            )?;
+                            let payload = ident(arena, "payload");
+                            let error = spice_error(arena, "Not an object", payload);
+                            let match_cases = vec![
+                                super::case(object_pat, record, arena),
+                                super::case(pat_any(arena), error, arena),
+                            ];
+                            let payload = ident(arena, "payload");
+                            expr_match(payload, match_cases, arena)
+                        }
+                    };
+                    let decoded = with_path(&format!(".{name}"), decoded, arena);
+                    with_payload.push((name.clone(), decoded));
                 }
             }
             let otherwise = unknown_key(arena);
@@ -938,7 +942,7 @@ fn generate_decoder(
                     }
                 }
             }
-            let mut by_names = units.clone();
+            let mut by_names = units(arena);
             by_names.extend(records);
             let otherwise = invalid(arena);
             let by_name = decode_by_name(by_names, otherwise, arena);
