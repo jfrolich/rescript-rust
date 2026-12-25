@@ -44,7 +44,7 @@
 //! The deep-nesting test counts this work, including environment preparation.
 use super::{Unsupported, walk};
 use crate::ident::Ident;
-use crate::js_ir::printer::convert_ident_atom;
+use crate::js_ir::printer::{convert_ident_atom, finish_name};
 use crate::js_ir::walk::{Visitor, walk_block};
 use crate::js_ir::{
     ModulePathResolver,
@@ -658,9 +658,9 @@ impl Names {
                         let StmtKind::ForRange(id) = a.sk(s) else {
                             unreachable!()
                         };
-                        let base = self.base(a.ident(a.for_range(id).ident));
+                        let base = finish_name(a.ident(a.for_range(id).ident).name_atom().as_str(), &mut String::new());
                         let stamp = -1 - self.finishes.len() as i32;
-                        let name = self.assign(Name::new(&format!("{base}_finish")), stamp)?;
+                        let name = self.assign(base, stamp)?;
                         if self.finishes.insert(s, name).is_some_and(|old| old != name) {
                             return Err(Unsupported(
                                 "range finish spelling differs between occurrences",
@@ -874,12 +874,20 @@ impl Tables {
     }
 
     /// `Names::add` for an imported module: as `add`, but stamp zero is
-    /// named like any other stamp. Cost: as `add`.
+    /// named like any other stamp. Each slot is a module of its own, so a
+    /// second one of the same spelling gets the next name, where the pass,
+    /// which keys names by `Ident`, gives both the first one's (THREE_TREES
+    /// 11.4, "forms where OCaml's program does not run", 12). Cost: as `add`.
     pub(crate) fn add_module(&mut self, subject: Subject) -> Name {
         self.steps += 1;
         match self.visible[subject.slot as usize] {
             Some(name) => name,
-            None => self.name_visible(subject),
+            None => {
+                let group = self.slot_group(subject);
+                let row = self.groups[group as usize];
+                let first = row.scope != self.depth() || row.zero.is_none();
+                self.name_slot(subject, group, subject.stamp == 0 && first)
+            }
         }
     }
 
@@ -981,7 +989,14 @@ impl Tables {
     /// plus `assign`.
     fn name_visible(&mut self, subject: Subject) -> Name {
         let group = self.slot_group(subject);
-        let name = self.assign(group, subject.stamp == 0);
+        self.name_slot(subject, group, subject.stamp == 0)
+    }
+
+    /// `name_visible` with the slot's `group` in hand; with `zero` it is the
+    /// name of stamp zero in this scope. One push to `assigned` plus
+    /// `assign`.
+    fn name_slot(&mut self, subject: Subject, group: u32, zero: bool) -> Name {
+        let name = self.assign(group, zero);
         self.visible[subject.slot as usize] = Some(name);
         self.assigned.push(subject.slot);
         name
@@ -2014,6 +2029,13 @@ mod counterexample_tests {
         let declare_later = define(&mut a, later, one);
         let names = collect(a, vec![declare_n, loop_, declare_later], vec![n, later]);
         assert_eq!((names.get(&i), names.finish(loop_), names.get(&later)), ("i", Some(Name::new("i_finish")), "i_finish$1"));
+    }
+
+    #[test]
+    fn the_name_of_a_cached_bound_is_converted_after_its_suffix() {
+        for (name, finish) in [("i", "i_finish"), ("default", "default_finish"), ("a-b", "a$b_finish")] {
+            assert_eq!(finish_name(name, &mut "scratch".to_owned()).as_str(), finish);
+        }
     }
 
     #[test]

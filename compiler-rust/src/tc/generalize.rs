@@ -1,0 +1,164 @@
+//! What the end of a `let` and of a unit ask of a type besides
+//! `Checker::generalize`: the value restriction, and whether a variable is left
+//! that is not generic. (R5b-1)
+
+use super::expand::{ABBREV, ALIAS, ExpandMode};
+use super::graph::{ARROW, CONSTR, GENERIC, NONE, Ty, VAR};
+use super::segment::EXTENDED;
+use super::unify::Checker;
+use crate::fast_hash::AHashSet;
+
+impl Checker {
+    /// `generalize_expansive` (compiler/ml/ctype.ml:642-670), run after the
+    /// level of the definition was left: a variable that may stand in a
+    /// position that is written to (`May_weak`, the parameters of an arrow) is
+    /// lowered to the current level, which is OCaml's `nongen_level`, and the
+    /// structure above it generalized. The others are left for the
+    /// `generalize` that follows. The nullary memo is forgotten, and the memo
+    /// of each constructor on the way.
+    ///
+    /// Cost: each node once (marks), and `Graph::generalize_structure` of the
+    /// parts in such a position, 1 step a node it changes. Explicit stack.
+    pub fn generalize_expansive(&mut self, root: Ty) {
+        self.forget_simple_memo();
+        let level = self.g.level;
+        let generation = self.fresh_marks();
+        let base = self.frames.len();
+        self.push_lowering(root);
+        while self.frames.len() > base {
+            let ty = self.frames.pop().expect("above the base").left;
+            let ty = self.g.repr(ty);
+            let node = self.g.nodes[ty.0 as usize];
+            if node.level == GENERIC
+                || node.level <= level
+                || self.marks[ty.0 as usize] == generation
+            {
+                continue;
+            }
+            #[cfg(test)]
+            super::steps::tick();
+            self.marks[ty.0 as usize] = generation;
+            match node.tag() {
+                CONSTR if node.head & EXTENDED == 0 => {
+                    self.forget_expansion(node.b);
+                    for at in 0..node.arity() {
+                        let child = self.g.lists[(node.b + 1 + at) as usize];
+                        if self.types.weak(node.a, at) {
+                            self.g.generalize_structure(child, level);
+                        } else {
+                            self.push_lowering(child);
+                        }
+                    }
+                }
+                ARROW => {
+                    for at in 0..node.arity() {
+                        let child = self.g.params[(node.b + at) as usize].ty;
+                        self.g.generalize_structure(child, level);
+                    }
+                    self.push_lowering(Ty(node.a));
+                }
+                // A package's types are structure (661); R6d has them.
+                _ => self.push_lowering_children(node),
+            }
+        }
+    }
+
+    /// `closed_schema` (compiler/ml/ctype.ml:4281-4314): every variable of
+    /// the type is generic, or belongs to an argument that the type's
+    /// expansion drops.
+    ///
+    /// Cost: each node once (marks), 1 step each. Only when a variable is not
+    /// generic and there is an abbreviation with arguments,
+    /// [`Checker::closed_expanding`].
+    pub fn closed_schema(&mut self, root: Ty) -> bool {
+        let generation = self.fresh_marks();
+        let base = self.frames.len();
+        let (mut open, mut expands) = (false, false);
+        self.push_lowering(root);
+        while self.frames.len() > base {
+            let ty = self.frames.pop().expect("above the base").left;
+            let ty = self.g.repr(ty);
+            if self.marks[ty.0 as usize] == generation {
+                continue;
+            }
+            #[cfg(test)]
+            super::steps::tick();
+            self.marks[ty.0 as usize] = generation;
+            let node = self.g.nodes[ty.0 as usize];
+            open = open || node.tag() == VAR && node.level != GENERIC;
+            if node.tag() == CONSTR && node.arity() != 0 && node.head & EXTENDED == 0 {
+                expands = expands || self.types.info(node.a).flags & (ABBREV | ALIAS) != 0;
+            }
+            self.push_lowering_children(node);
+        }
+        !open || expands && self.closed_expanding(root)
+    }
+
+    /// [`Checker::closed_schema`] with OCaml's second try: a constructor whose
+    /// arguments are not closed is, when its expansion is (4288-4295). What was
+    /// visited in the try that failed is forgotten.
+    ///
+    /// A constructor with an expansion leaves a [`Choice`] below its arguments:
+    /// a variable met above it goes back to it. O(nodes) but for nested abbreviations
+    /// that fail, which are tried twice a level, as in OCaml.
+    #[cold]
+    fn closed_expanding(&mut self, root: Ty) -> bool {
+        /// Where a second try starts again.
+        struct Choice {
+            ty: Ty,
+            work: usize,
+            visited: usize,
+        }
+        /// The bit of an entry of `work` that ends the innermost choice.
+        const END: Ty = Ty(NONE);
+        let mut work = vec![root];
+        let mut choices: Vec<Choice> = Vec::new();
+        let mut seen: AHashSet<u32> = AHashSet::default();
+        let mut visited = Vec::new();
+        while let Some(ty) = work.pop() {
+            if ty == END {
+                choices.pop();
+                continue;
+            }
+            let ty = self.g.repr(ty);
+            if !seen.insert(ty.0) {
+                continue;
+            }
+            #[cfg(test)]
+            super::steps::tick();
+            visited.push(ty.0);
+            let node = self.g.nodes[ty.0 as usize];
+            if node.tag() == VAR && node.level != GENERIC {
+                loop {
+                    let Some(choice) = choices.pop() else {
+                        return false;
+                    };
+                    work.truncate(choice.work);
+                    for ty in visited.drain(choice.visited..) {
+                        seen.remove(&ty);
+                    }
+                    let head = self.expand_head(choice.ty, ExpandMode::Safe);
+                    if let Ok(head) = head
+                        && head != choice.ty
+                    {
+                        work.push(head);
+                        break;
+                    }
+                }
+                continue;
+            }
+            if node.tag() == CONSTR && node.arity() != 0 {
+                choices.push(Choice {
+                    ty,
+                    work: work.len(),
+                    visited: visited.len(),
+                });
+                work.push(END);
+            }
+            let base = self.frames.len();
+            self.push_lowering_children(node);
+            work.extend(self.frames.drain(base..).map(|frame| frame.left));
+        }
+        true
+    }
+}

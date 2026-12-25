@@ -1666,7 +1666,19 @@ impl PersistentEnv {
             .flatten()
     }
 
+    /// The unit `name` as the build's registry has it. The unit being compiled
+    /// is not there under its own name: OCaml never looks for the current unit
+    /// (compiler/ml/env.ml:1094, 1134), and what the registry has of it is its
+    /// interface or, in a build that watches, what it was before.
+    /// [`Self::load_own_interface`] reads that entry.
     fn portable_cache_entry(&self, name: &str) -> Option<(String, Arc<PortablePersStruct>)> {
+        if self.is_compiling_module(name) {
+            return None;
+        }
+        self.registry_entry(name)
+    }
+
+    fn registry_entry(&self, name: &str) -> Option<(String, Arc<PortablePersStruct>)> {
         if self.outside_load_path(name) {
             return None;
         }
@@ -2051,6 +2063,42 @@ impl PersistentEnv {
             .collect()
     }
 
+    /// Load the interface of the unit being compiled, which its own code cannot
+    /// name ([`Self::portable_cache_entry`]), for the inclusion of the
+    /// implementation in it: from here on the unit is loaded. Nothing happens
+    /// when the registry has none.
+    pub(crate) fn load_own_interface(&mut self, name: &str, ctx: &TypeContext) {
+        if self.cache_lookup(name).flatten().is_none()
+            && let Some((key, portable)) = self.registry_entry(name)
+            && !self.view.overrides.hidden_modules.contains(&key)
+        {
+            let ps = self.load_registry_entry(key, portable, ctx);
+            self.record_import(&ps);
+        }
+    }
+
+    /// Internalize a unit of the registry into this compilation's cache.
+    fn load_registry_entry(
+        &mut self,
+        key: String,
+        portable: Arc<PortablePersStruct>,
+        ctx: &TypeContext,
+    ) -> Arc<PersStruct> {
+        ctx.poison_store_build_for("find_pers_struct:load");
+        let ps = portable_types::internalize_pers_struct(portable, ctx);
+        self.record_alias_rewrites(&key, &ps);
+        if should_register_lazy_raw_sig(&key, &self.view.alias_prefix_rewrites)
+            && !ctx.has_raw_module_sig(&key)
+        {
+            ctx.register_raw_module_sig(&key, ps.ps_sig.clone());
+        }
+        self.view_mut()
+            .prepared_cached_alias_rewrites
+            .insert(Name::new(&key));
+        self.cache_insert(key, Some(ps.clone()));
+        ps
+    }
+
     fn find_pers_struct_unrecorded(
         &mut self,
         name: &str,
@@ -2102,28 +2150,14 @@ impl PersistentEnv {
             if self.view.overrides.hidden_modules.contains(&portable_key) {
                 return None;
             }
-            ctx.poison_store_build_for("find_pers_struct:load");
-            let ps = portable_types::internalize_pers_struct(portable, ctx);
-            self.record_alias_rewrites(&portable_key, &ps);
-            if should_register_lazy_raw_sig(&portable_key, &self.view.alias_prefix_rewrites)
-                && !ctx.has_raw_module_sig(&portable_key)
-            {
-                ctx.register_raw_module_sig(&portable_key, ps.ps_sig.clone());
-            }
-            self.view_mut()
-                .prepared_cached_alias_rewrites
-                .insert(Name::new(&portable_key));
-            self.cache_insert(portable_key, Some(ps.clone()));
-            return Some(ps);
+            return Some(self.load_registry_entry(portable_key, portable, ctx));
         }
 
         // OCaml compiler/core/res_compmisc.ml:48-66 filters the current unit
         // from implicit opens, and compiler/ml/typemod.ml:1732-1788 only saves
         // an implementation's inferred signature after type-checking it. In
         // --in-process source fallback, do not recursively type-check the current
-        // implementation as if a persistent `.cmi` already existed; if an
-        // interface was published above, the portable-cache branch has already
-        // returned it.
+        // implementation as if a persistent `.cmi` already existed.
         if self
             .view
             .compiling_module

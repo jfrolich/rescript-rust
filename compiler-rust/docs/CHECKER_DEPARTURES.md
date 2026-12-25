@@ -30165,3 +30165,44 @@ OCaml answers, the answer is the same, in `super_errors/fixtures`:
   compiler here never had it.
 
   No fixture: the harnesses record OCaml's answer, which has the wrong warning.
+
+## L — the unit's own name
+
+- **L-1, kept.** `-open Own.M`, where `Own` is the unit being compiled. In a
+  clean build OCaml refuses it: "The module or file Own can't be found." With
+  an `Own.cmi` of an earlier build on the load path it opens that one, because
+  the name of the unit is not set yet when the flags are read. The unit is then
+  accepted when it uses nothing of `M`, and OCaml ends with an uncaught
+  `Not_found` when it does. Both checkers refuse it here whatever was built
+  before, so a build that watches answers as a clean one does. Found by 999
+  generated combinations of flags and modules, the only difference among them (4
+  units, all of this form); `tc::driver_tests::a_unit_does_not_find_what_it_was`.
+
+## M — a line OCaml prints for an error it catches
+
+A missing case, a guard on some case, and a dict pattern in the example of the
+missing case:
+
+```rescript
+let f = (x: dict<int>, n: int) =>
+  switch x {
+  | dict{"k": _} if n == 1 => 0
+  | dict{"k": _} => 1
+  }
+```
+
+To say whether a guarded case matches the example, OCaml's `do_match`
+normalizes it, and `normalize_pat` refuses a dict pattern (parmatch.ml:660-661).
+The text of warning 8 is built under `try .. with _ -> ""`
+(parmatch.ml:2109-2136), so the warning reads "though we don't have more
+information on the value". Ours gives the same warning. OCaml's compiler prints
+a line before it, which ours does not:
+
+```
+>> Fatal error: Parmatch.normalize_pat: dict pattern
+```
+
+A library test in `src/driver.rs`, since the harnesses compare that line too:
+`a_dict_pattern_in_a_missing_case_beside_a_guard_gives_no_example`. Where OCaml
+does not come to the dict pattern, both give the example:
+`super_errors/fixtures/dict_missing_case_example.res`.

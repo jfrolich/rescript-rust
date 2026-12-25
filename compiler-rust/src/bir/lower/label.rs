@@ -1,6 +1,6 @@
 //! Symbolic label scheduling for discarded conditional probes (§4.5).
 //! Only the retained lowering builds J. This pooled program records control
-//! events and their six continuation costs during that same source traversal.
+//! events and their costs in seven continuations during that same source traversal.
 use super::*;
 use crate::bir::{NodeFlags, StrId};
 
@@ -11,6 +11,27 @@ const E: usize = 2;
 const R: usize = 3;
 const T: usize = 4;
 const D: usize = 5;
+/// The value asked of a branch in a return position (`NeedValue should_return`):
+/// `V`, except that a short circuit is a conditional
+/// (compiler/core/lam_compile.ml:1257-1260 and 1296-1299).
+const W: usize = 6;
+const CLASSES: usize = 7;
+
+/// The continuation in which the branches of a conditional are asked for a
+/// value first. O(1).
+fn probe(c: usize) -> usize {
+    if matches!(c, R | T | W) { W } else { V }
+}
+/// Whether a branch or case in this continuation assigns a result. O(1).
+fn assigns(c: usize) -> bool {
+    matches!(c, V | D | W)
+}
+
+/// Labels wrap around at 31 bits: a discarded pass can use up twice as many
+/// for each level of a conditional. `NONE` is never a sum. O(1).
+fn sum(a: u32, b: u32) -> u32 {
+    a.wrapping_add(b) & (u32::MAX >> 1)
+}
 
 /// Internal allocations and the first request for the enclosing loop. An
 /// enclosing request is counted once across all passes, not once per pass.
@@ -27,16 +48,11 @@ impl Cost {
     /// O(1): compose events sharing one enclosing loop frame.
     fn then(self, next: Self) -> Self {
         Self {
-            internal: self
-                .internal
-                .checked_add(next.internal)
-                .expect("label count capacity"),
+            internal: sum(self.internal, next.internal),
             first: if self.first != NONE {
                 self.first
             } else if next.first != NONE {
-                self.internal
-                    .checked_add(next.first)
-                    .expect("label offset capacity")
+                sum(self.internal, next.first)
             } else {
                 NONE
             },
@@ -51,6 +67,7 @@ enum Kind {
     If,
     Short,
     Switch,
+    Catch,
     Try,
     Finally,
     Loop,
@@ -116,7 +133,7 @@ pub(super) struct Schedule {
     values: Vec<Edge>,
     edges: Vec<Edge>,
     steps: Vec<Step>,
-    costs: Vec<[Cost; 6]>,
+    costs: Vec<[Cost; CLASSES]>,
     numbers: Vec<Option<u32>>,
     work: Vec<Work>,
     resolved_loops: usize,
@@ -157,20 +174,23 @@ impl Schedule {
     fn child_class(kind: Kind, index: usize, len: usize, requested: usize, actual: usize) -> usize {
         match kind {
             Kind::Forward | Kind::Group if index + 1 == len => requested,
-            Kind::Switch if index != 0 => {
-                if requested == V || requested == D {
+            // The body of a static catch and its handlers assign one result
+            // (compiler/core/lam_compile.ml:1216-1256).
+            Kind::Switch if index == 0 => actual,
+            Kind::Switch | Kind::Catch => {
+                if assigns(requested) {
                     A
                 } else {
                     requested
                 }
             }
             Kind::Try | Kind::Finally if index == 0 => match requested {
-                V | D => A,
+                V | D | W => A,
                 T => R,
                 c => c,
             },
             Kind::Try if index == 1 => {
-                if requested == V || requested == D {
+                if assigns(requested) {
                     A
                 } else {
                     requested
@@ -189,25 +209,25 @@ impl Schedule {
         if requested == A {
             Some(A)
         } else if both_free {
-            Some(V)
+            Some(probe(requested))
         } else if requested == E && edge.free && edge.pure {
             None
         } else {
-            Some(if requested == V || requested == D {
+            Some(if assigns(requested) {
                 A
             } else {
                 requested
             })
         }
     }
-    /// O(arity): compute all six costs while source children complete. The
-    /// number of continuation classes is fixed; no source body is revisited.
+    /// O(arity): compute the cost of each class while source children complete.
+    /// The number of classes is fixed; no source body is revisited.
     fn complete(&mut self, free: bool) {
         let frame = self.frames.pop().expect("label frame");
         let start = self.edges.len();
         self.edges.extend(self.values.drain(frame.base as usize..));
         let len = self.edges.len() - start;
-        let mut costs = [Cost::EMPTY; 6];
+        let mut costs = [Cost::EMPTY; CLASSES];
         for (c, cost) in costs.iter_mut().enumerate() {
             let mut total = Cost::EMPTY;
             if frame.kind == Kind::Request {
@@ -217,14 +237,14 @@ impl Schedule {
                 total = self.cost(test, V);
                 let branches = &self.edges[start + 1..start + len];
                 let both_free = branches.iter().all(|b| b.free);
-                if frame.kind == Kind::Short && c != R && c != T {
+                if frame.kind == Kind::Short && probe(c) == V {
                     for &b in branches {
                         total = total.then(self.cost(b, V));
                     }
                 } else {
                     if c != A && !both_free {
                         for &b in branches {
-                            total = total.then(self.cost(b, V));
+                            total = total.then(self.cost(b, probe(c)));
                         }
                     }
                     for &b in branches {
@@ -241,7 +261,7 @@ impl Schedule {
                     let k = Self::child_class(frame.kind, i, len, c, b.class as usize);
                     let mut cost = self.cost(b, k);
                     if frame.kind == Kind::Loop && i + 1 == len {
-                        cost.internal += u32::from(cost.first != NONE);
+                        cost.internal = sum(cost.internal, u32::from(cost.first != NONE));
                         cost.first = NONE;
                     }
                     total = total.then(cost);
@@ -280,13 +300,13 @@ impl Schedule {
             && edge.outer != 0
             && self.numbers[edge.outer as usize - 1].is_none();
         if new_request {
-            self.numbers[edge.outer as usize - 1] = Some(*counter + cost.first);
+            self.numbers[edge.outer as usize - 1] = Some(sum(*counter, cost.first));
         }
-        *counter += cost.internal + u32::from(new_request);
+        *counter = sum(*counter, sum(cost.internal, u32::from(new_request)));
     }
 
     /// O(retained events): render only retained paths. Skipped passes use the
-    /// six cached costs; an explicit stack handles 10,000 nested loops.
+    /// cached costs; an explicit stack handles 10,000 nested loops.
     fn number(&mut self, counter: &mut u32, loops: usize) {
         self.numbers.resize(loops, None);
         let Some(root) = self.values.pop() else {
@@ -318,7 +338,7 @@ impl Schedule {
                 self.skip(edge, c, counter);
             } else if matches!(step.kind, Kind::If | Kind::Short) && len > 1 {
                 let both_free = self.edges[start + 1..start + len].iter().all(|e| e.free);
-                if step.kind == Kind::Short && c != R && c != T {
+                if step.kind == Kind::Short && probe(c) == V {
                     for i in (0..len).rev() {
                         work.push(Work::new(self.edges[start + i], V, false));
                     }
@@ -331,7 +351,7 @@ impl Schedule {
                     }
                     if c != A && !both_free {
                         for i in (1..len).rev() {
-                            work.push(Work::new(self.edges[start + i], V, true));
+                            work.push(Work::new(self.edges[start + i], probe(c), true));
                         }
                     }
                     work.push(Work::new(self.edges[start], V, false));
@@ -368,18 +388,10 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             }
             _ => None,
         };
-        let group = cx.loops.0 == 0
-            && group_body.is_some_and(|body| match self.source.view(body) {
-                View::Let { .. } | View::LetRec { .. } | View::Seq { .. } => true,
-                View::Prim { primitive, .. } => matches!(
-                    self.arena.primitive(primitive).primitive,
-                    crate::lambda::lam_primitive::Primitive::Pmakeblock(
-                        crate::lambda::TagInfo::ModuleExport(_),
-                        _
-                    )
-                ),
-                _ => false,
-            });
+        let group = self.next_group == Some(node);
+        if group {
+            self.next_group = group_body;
+        }
         let kind = match self.source.view(node) {
             View::If { .. } => Kind::If,
             View::Prim { primitive, .. }
@@ -399,6 +411,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 }
             }
             View::Switch { .. } | View::StrSwitch { .. } => Kind::Switch,
+            View::Catch { .. } => Kind::Catch,
             View::Try { .. } => Kind::Try,
             View::TryFinally { .. } => Kind::Finally,
             View::While { .. }
@@ -557,20 +570,37 @@ mod tests {
         a.while_(x, body)
     }
 
+    /// `let rec g = () => 0; { let result = labelled; labelled; 0 }`, or the same as the
+    /// body of a function: only the top-level groups number from 0.
     #[test]
-    fn top_level_group_counter_is_restored() {
-        let mut a = LamArena::new();
-        let first = labelled(&mut a);
-        let second = labelled(&mut a);
-        let zero = a.const_(Constant::int(0));
-        let body = a.seq_raw(second, zero);
-        let root = a.let_(
-            LetKind::Strict,
-            Ident::new("result", 4, IdentFlags::NONE),
-            first,
-            body,
-        );
-        super::super::oracle_tests::compare(a, root);
+    fn only_a_top_level_group_restarts_the_label_counter() {
+        use crate::lambda::{FunctionAttribute, LamLoc};
+        for in_function in [false, true] {
+            let mut a = LamArena::new();
+            let first = labelled(&mut a);
+            let second = labelled(&mut a);
+            let zero = a.const_(Constant::int(0));
+            let body = a.seq_raw(second, zero);
+            let result = Ident::new("result", 4, IdentFlags::NONE);
+            let mut root = a.let_(LetKind::Strict, result, first, body);
+            if in_function {
+                root = a.function_(0, &[], root, FunctionAttribute::default(), LamLoc::NONE);
+            }
+            let zero = a.const_(Constant::int(0));
+            let g = a.function_(0, &[], zero, FunctionAttribute::default(), LamLoc::NONE);
+            let root = a.letrec(&[(Ident::new("g", 5, IdentFlags::NONE), g)], root);
+            let input = crate::bir::bridge::import_lambda(&a, root).unwrap();
+            let node = input.root;
+            let mut state = State::new(input);
+            state.next_group = Some(node);
+            let output = state.probe(Cx::value(), node).unwrap();
+            let _ = state.realize(Cx::value(), output);
+            let labels: Vec<_> = state.loops.iter().map(|frame| {
+                state.arena.text(frame.label.expect("a labelled loop")).to_owned()
+            }).collect();
+            let expected = if in_function { ["loop_0", "loop_1"] } else { ["loop_0", "loop_0"] };
+            assert_eq!(labels, expected);
+        }
     }
 
     #[test]

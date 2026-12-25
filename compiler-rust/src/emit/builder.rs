@@ -29,7 +29,7 @@
 //! | `Number`, `Str` | yes | yes | yes | yes |
 //! | `Bool`, `Undefined` | yes | yes | no | yes |
 //! | `Null` | yes | yes | no | no |
-//! | `Bin` | not `=`, and both. `STRICT` reads the right operand of `**`, `/` and `%` as a literal instead (E:15): an integer that is not zero (any integer for `**`); any float; a bigint whose digits are not `0` (for `**`: with the positive sign); nothing else | not `=`, the node is `PURE`, and both | no | no |
+//! | `Bin` | not `=`, and both; the right operand of `**`, `/` and `%` is read as a literal instead (js_analyzer.ml:134): an integer that is not zero (any integer for `**`); any float; a bigint whose digits are not `0` (for `**`: with the positive sign); nothing else | not `=`, the node is `PURE`, and both | no | no |
 //! | `Not`, `Bnot`, `Typeof`, `IsNullish` | operand | operand | no | no |
 //! | `In` | both | no | no | no |
 //! | `StrAppend` | both | both | no | no |
@@ -81,7 +81,7 @@ const LITERAL: u16 =
 const FLOAT_ZERO_TEXT: u32 = 1;
 
 /// `PURE` and `STRICT`, which a node of the table takes from its operands
-/// alike (except `Bin`'s `STRICT`).
+/// alike.
 pub(super) const PURITY: u16 = flag::PURE | flag::STRICT;
 
 /// `HAS_FUN`, `SEAL`, `HAS_GLOBAL` and `JSX`: what a node holds when an
@@ -138,9 +138,9 @@ pub(super) fn nests(parent: Row, operand: Row) -> bool {
     }
 }
 
-/// E:15 `js_expr_no_side_effects` of `**`, `/` and `%`: the right operand
-/// read as a literal (the table in the header). O(1).
-fn strict_divisor(op: BinOp, right: Row) -> bool {
+/// Whether `**`, `/` or `%` cannot throw on a bigint (js_analyzer.ml:134): the
+/// right operand read as a literal (the table in the header). O(1).
+fn safe_divisor(op: BinOp, right: Row) -> bool {
     if right.kind != Kind::Number {
         return false;
     }
@@ -159,20 +159,16 @@ fn bin_flags(op: BinOp, left: Row, right: Row) -> u16 {
     if op == BinOp::Eq {
         return flags;
     }
-    let pure = left.has(flag::PURE) && right.has(flag::PURE);
-    if pure {
-        flags |= flag::PURE;
+    let right_is_pure = if matches!(op, BinOp::Pow | BinOp::Div | BinOp::Mod) {
+        safe_divisor(op, right)
+    } else {
+        right.has(flag::PURE)
+    };
+    if left.has(flag::PURE) && right_is_pure {
+        flags |= PURITY;
         if left.has(flag::DELAY_SAFE) && right.has(flag::DELAY_SAFE) {
             flags |= flag::DELAY_SAFE;
         }
-    }
-    let strict_right = if matches!(op, BinOp::Pow | BinOp::Div | BinOp::Mod) {
-        strict_divisor(op, right)
-    } else {
-        right.has(flag::STRICT)
-    };
-    if left.has(flag::STRICT) && strict_right {
-        flags |= flag::STRICT;
     }
     flags
 }
@@ -1542,7 +1538,8 @@ impl<'a> Builder<'a> {
     /// rows of the nodes above a replaced reference the facts the rules
     /// read are not written again: the lowering replaces a strictly pure
     /// reference by a strictly pure expression after the last rule that
-    /// reads them ran. The flags a node holds when an operand holds them
+    /// reads them ran. (One can be out of date then, to the safe side: a
+    /// division is pure once its divisor is a literal.) The flags a node holds when an operand holds them
     /// (`HAS_FUN`, `SEAL`, `HAS_GLOBAL`) are written: what replaces a
     /// reference can be a reference to a JavaScript global, and the
     /// replay's descent, which runs after the fold, is pruned by the flag

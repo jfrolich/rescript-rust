@@ -213,6 +213,18 @@ impl ModulePathResolver {
         }
     }
 
+    /// Where the module `module` of a package stands; a runtime module of the
+    /// same name keeps its own path.
+    #[cfg(test)]
+    pub(crate) fn set_bir_test_path(&self, module: &str, path: &str) {
+        self.module_path_cache.borrow_mut().insert(module.to_string(), Some(path.to_string()));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_bir_test_pure(&self, module: &str) {
+        self.pure_module_cache.borrow_mut().insert(module.to_string(), true);
+    }
+
     #[cfg(test)]
     pub(crate) fn set_bir_test_constant(&self, module: &str, field: &str, constant: CmjExportConstant) {
         self.cmj_export_constants_cache.borrow_mut().insert(module.to_owned(),
