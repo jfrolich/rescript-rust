@@ -5067,7 +5067,7 @@ pub(crate) fn freshened_signature_bound_idents_from_kind(
     let (new_idents, local_maps, has_nested_module_types) =
         freshened_signature_ident_plan(sig_items, ctx);
     let maps_empty = local_maps.is_empty();
-    let rewrite_type_path = |path: &Path| {
+    let rewrite_type_path = |path: &Path, _| {
         if maps_empty {
             *path
         } else {

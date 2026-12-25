@@ -21224,7 +21224,17 @@ pub fn type_binding<'a>(
     Ok((typed_bindings, new_env))
 }
 
-fn clone_copy_lookup_path(path: &Path) -> Path {
+/// What a path in a signature names: OCaml looks each up in a table of its own
+/// (`Subst.type_path`, `module_path`, `modtype_path`, compiler/ml/subst.ml:69-95),
+/// so a type, a module and a module type may have one name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PathUse {
+    Type,
+    ModuleType,
+    Value,
+}
+
+fn clone_copy_lookup_path(path: &Path, _: PathUse) -> Path {
     *path
 }
 
@@ -21251,7 +21261,7 @@ pub(crate) fn copy_type_expr_mapping_paths<TP: Fn(&Path) -> Path>(
             copy_type_expr_mapping_paths(ctx, ty, cache, map_path)
         });
     }
-    copy_lookup_type_expr_with_paths(ctx, ty, cache, map_path)
+    copy_lookup_type_expr_with_paths(ctx, ty, cache, &|path: &Path, _| map_path(path))
 }
 
 fn copy_lookup_type_expr_with_paths<TP>(
@@ -21261,7 +21271,7 @@ fn copy_lookup_type_expr_with_paths<TP>(
     type_path: &TP,
 ) -> TypeExprRef
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathUse) -> Path,
 {
     use crate::types::type_expr::{MutabilityRef, RowDesc, RowField};
 
@@ -21361,7 +21371,7 @@ where
 
                 ..
             } => {
-                let new_path = type_path(path);
+                let new_path = type_path(path, PathUse::Type);
                 CopyTypeExprPlan::Tconstr {
                     path: new_path,
                     args: *args,
@@ -21421,7 +21431,7 @@ where
                 vars: *vars,
             },
             TypeDesc::Tpackage { path, lids, args } => CopyTypeExprPlan::Tpackage {
-                path: type_path(path),
+                path: type_path(path, PathUse::ModuleType),
                 lids: ctx.package_lids(*lids).to_vec(),
                 args: *args,
             },
@@ -21544,7 +21554,7 @@ where
                     // `Tconstr` path (compiler/ml/subst.ml:226-231).
                     row_name: row_name.as_ref().map(|(path, args)| {
                         (
-                            type_path(path),
+                            type_path(path, PathUse::Type),
                             args.iter()
                                 .map(|t| {
                                     copy_lookup_type_expr_with_paths(ctx, *t, cache, type_path)
@@ -21602,7 +21612,7 @@ fn copy_lookup_constructor_args_with_paths<TP>(
     type_path: &TP,
 ) -> crate::types::decl::ConstructorArguments
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathUse) -> Path,
 {
     match args {
         crate::types::decl::ConstructorArguments::CstrTuple(items) => {
@@ -21652,7 +21662,7 @@ fn copy_lookup_type_kind_with_paths<TP>(
     type_path: &TP,
 ) -> crate::types::decl::TypeKind
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathUse) -> Path,
 {
     match kind {
         crate::types::decl::TypeKind::TypeAbstract => crate::types::decl::TypeKind::TypeAbstract,
@@ -21720,7 +21730,7 @@ fn copy_lookup_type_inlined_with_paths<TP>(
     type_path: &TP,
 ) -> crate::types::decl::TypeInlinedType
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathUse) -> Path,
 {
     match inlined {
         crate::types::decl::TypeInlinedType::Record { type_name, labels } => {
@@ -21763,7 +21773,7 @@ fn copy_lookup_type_decl_with_paths<TP>(
     type_path: &TP,
 ) -> crate::types::decl::TypeDeclaration
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathUse) -> Path,
 {
     crate::types::decl::TypeDeclaration {
         type_params: decl
@@ -21789,7 +21799,10 @@ where
             .iter()
             .map(|inlined| copy_lookup_type_inlined_with_paths(inlined, ctx, cache, type_path))
             .collect(),
-        type_path: decl.type_path.as_ref().map(type_path),
+        type_path: decl
+            .type_path
+            .as_ref()
+            .map(|path| type_path(path, PathUse::Type)),
     }
 }
 
@@ -21821,14 +21834,17 @@ fn copy_lookup_value_description_with_paths<TP>(
     type_path: &TP,
 ) -> crate::types::decl::ValueDescription
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathUse) -> Path,
 {
     crate::types::decl::ValueDescription {
         val_type: copy_lookup_type_expr_with_paths(ctx, desc.val_type, cache, type_path),
         val_kind: desc.val_kind.clone(),
         val_loc: desc.val_loc,
         val_attributes: desc.val_attributes.clone(),
-        val_path: desc.val_path.as_ref().map(type_path),
+        val_path: desc
+            .val_path
+            .as_ref()
+            .map(|path| type_path(path, PathUse::Value)),
     }
 }
 
@@ -21854,10 +21870,10 @@ fn copy_lookup_extension_constructor_with_paths<TP>(
     type_path: &TP,
 ) -> crate::types::decl::ExtensionConstructor
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathUse) -> Path,
 {
     crate::types::decl::ExtensionConstructor {
-        ext_type_path: type_path(&ext.ext_type_path),
+        ext_type_path: type_path(&ext.ext_type_path, PathUse::Type),
         ext_type_params: ext
             .ext_type_params
             .iter()
@@ -21889,12 +21905,12 @@ fn copy_lookup_module_type_with_paths<TP, MP>(
     module_path: &MP,
 ) -> crate::types::decl::ModuleType
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathUse) -> Path,
     MP: Fn(&std::sync::Arc<Path>) -> std::sync::Arc<Path>,
 {
     match module_type {
         crate::types::decl::ModuleType::MtyIdent(path) => {
-            crate::types::decl::ModuleType::MtyIdent(type_path(path))
+            crate::types::decl::ModuleType::MtyIdent(type_path(path, PathUse::ModuleType))
         }
         crate::types::decl::ModuleType::MtyAlias(alias, path) => {
             crate::types::decl::ModuleType::MtyAlias(*alias, module_path(path))
@@ -21960,7 +21976,7 @@ fn copy_lookup_signature_with_paths<TP, MP>(
     module_path: &MP,
 ) -> crate::types::decl::Signature
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathUse) -> Path,
     MP: Fn(&std::sync::Arc<Path>) -> std::sync::Arc<Path>,
 {
     copy_lookup_signature_with_paths_and_idents(
@@ -21982,7 +21998,7 @@ fn copy_lookup_signature_with_paths_and_idents<TP, MP, I>(
     mut new_idents: Option<I>,
 ) -> crate::types::decl::Signature
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathUse) -> Path,
     MP: Fn(&std::sync::Arc<Path>) -> std::sync::Arc<Path>,
     I: Iterator<Item = Option<Ident>>,
 {
@@ -22258,7 +22274,7 @@ pub(crate) fn copy_lookup_signature_for_subst_with_paths<TP, MP>(
     module_path: &MP,
 ) -> crate::types::decl::Signature
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathUse) -> Path,
     MP: Fn(&std::sync::Arc<Path>) -> std::sync::Arc<Path>,
 {
     if ctx.counts_this_call() {
@@ -22288,7 +22304,7 @@ pub(crate) fn copy_lookup_signature_for_subst_with_paths_and_idents<TP, MP>(
     new_idents: Vec<Option<Ident>>,
 ) -> crate::types::decl::Signature
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathUse) -> Path,
     MP: Fn(&std::sync::Arc<Path>) -> std::sync::Arc<Path>,
 {
     if ctx.counts_this_call() {

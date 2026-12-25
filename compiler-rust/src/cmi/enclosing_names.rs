@@ -415,6 +415,87 @@ impl Binders {
     }
 }
 
+/// The items of one module by the paths they have outside it: the inverse of
+/// `prefix_idents` (compiler/ml/env.ml:1506-1539).
+///
+/// `Env.find_module` of a unit gives its own signature (env.ml:865-875), whose
+/// items name each other by their identifiers. A loaded unit's signature names
+/// them by path here (`Unit.t`, and `Unit.M.t` in the module `M`). A name of
+/// one of these paths can be nothing else: inside a module its own path is not
+/// bound.
+pub(crate) struct OwnNames {
+    /// The paths of the module: its own, and a flat unit name (`Stdlib_JSON`)
+    /// that a namespace makes an alias of it.
+    module: smallvec::SmallVec<[Path; 2]>,
+    types: AHashMap<Name, Ident>,
+    modules: AHashMap<Name, Ident>,
+    modtypes: AHashMap<Name, Ident>,
+}
+
+impl OwnNames {
+    /// One pass over the items of `sig`, the signature of the module at every
+    /// path of `module`.
+    pub(crate) fn new(sig: &[SignatureItem], module: smallvec::SmallVec<[Path; 2]>) -> Self {
+        let mut own = OwnNames {
+            module,
+            types: AHashMap::default(),
+            modules: AHashMap::default(),
+            modtypes: AHashMap::default(),
+        };
+        for item in sig {
+            match item {
+                SignatureItem::SigType(id, ..) => own.types.insert(id.name_atom(), *id),
+                SignatureItem::SigModule(id, ..) => own.modules.insert(id.name_atom(), *id),
+                SignatureItem::SigModtype(id, _) => own.modtypes.insert(id.name_atom(), *id),
+                _ => None,
+            };
+        }
+        own
+    }
+
+    /// The name inside the module of the type at `path`.
+    pub(crate) fn type_path(&self, path: &Path) -> Option<Path> {
+        self.place(path, &self.types)
+    }
+
+    /// [`Self::type_path`] of a module type.
+    pub(crate) fn modtype_path(&self, path: &Path) -> Option<Path> {
+        self.place(path, &self.modtypes)
+    }
+
+    /// [`Self::type_path`] of a module.
+    pub(crate) fn module_path(&self, path: &Path) -> Option<Path> {
+        self.place(path, &self.modules)
+    }
+
+    /// `items` are those of the kind `path` names; what stands before a dot,
+    /// and both parts of an application, are modules. No path is built when
+    /// none of it is an item. One comparison a component, and one probe for
+    /// an item of the module.
+    fn place(&self, path: &Path, items: &AHashMap<Name, Ident>) -> Option<Path> {
+        match path.view() {
+            PathView::Pident(_) => None,
+            PathView::Pdot(module, name, position) => {
+                if self.module.iter().any(|own| own.same(module)) {
+                    return items.get(name).map(|id| Path::pident(*id));
+                }
+                Some(Path::pdot_pos(self.module_path(module)?, *name, *position))
+            }
+            PathView::Papply(function, argument) => {
+                let own_function = self.module_path(function);
+                let own_argument = self.module_path(argument);
+                if own_function.is_none() && own_argument.is_none() {
+                    return None;
+                }
+                Some(Path::papply(
+                    own_function.unwrap_or(*function),
+                    own_argument.unwrap_or(*argument),
+                ))
+            }
+        }
+    }
+}
+
 /// A module around a nested one, with the modules around it. Shared by the
 /// components of the modules it holds.
 #[derive(Debug)]
