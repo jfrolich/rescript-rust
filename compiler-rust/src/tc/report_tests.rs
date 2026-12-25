@@ -9,14 +9,18 @@ use super::unit::{Opens, Unit};
 use crate::diagnostics::WarningConfig;
 use crate::driver::{CompilerOptions, compile_source_in_process};
 use crate::parse_arena::{LocIdx, ParseArena};
+use crate::parser::code_frame::has_printable_range;
 
 /// The warnings whose rows `Worker::check_unit` makes. Those of unused items
 /// come at the end of a unit, which is not built.
 pub(super) const RAISED: &str = "-a+3+8+9+11+12+20+23+28+30+39+43+44+45+52+56+57+111";
 
-/// `line:first-last` as both compilers print it.
+/// `line:first-last` as both compilers print it; nothing for a place that is none.
 fn place(arena: &ParseArena, loc: u32) -> String {
     let (start, end) = (arena.loc_start(LocIdx(loc)), arena.loc_end(LocIdx(loc)));
+    if !has_printable_range(start, end) {
+        return String::new();
+    }
     let (first, last) = (start.cnum - start.bol + 1, end.cnum - end.bol);
     match (start.line == end.line, first == last) {
         (true, true) => format!("{}:{first}", start.line),
@@ -55,7 +59,11 @@ pub(super) fn reports_of(side: &mut NewSide, unit: &Unit<'_>, text: &str) -> Vec
         .iter()
         .map(|report| {
             let message = report.warning.message();
-            format!("{} {}", place(unit.arena, report.loc), said(message.lines()))
+            format!(
+                "{} {}",
+                place(unit.arena, report.loc),
+                said(message.lines())
+            )
         })
         .collect()
 }
@@ -91,8 +99,9 @@ pub(super) fn todays_reports_with(
         .split("Warning number")
         .skip(1)
         .map(|report| {
-            let (_, report) = report.split_once("Case.res:").unwrap();
+            let (_, report) = report.split_once("Case.res").unwrap();
             let (place, message) = report.split_once('\n').unwrap();
+            let place = place.trim_start_matches(':');
             let message = message.lines().filter(|line| !line.contains(['│', '┆']));
             format!("{place} {}", said(message))
         })

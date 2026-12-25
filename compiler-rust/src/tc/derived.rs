@@ -70,6 +70,9 @@ pub struct DerivedRows {
     /// The types of the skeletons being made; what the last ones stand for is on
     /// top, the first of them last.
     stack: Vec<Part>,
+    /// The last obligation met: of a unit that stopped, the one that did not hold.
+    #[cfg(test)]
+    pub last: Option<ObligationIdx>,
 }
 
 impl DerivedRows {
@@ -78,6 +81,10 @@ impl DerivedRows {
     fn begin(&mut self, plans: &Plans) {
         self.bindings.resize(plans.binding_count(), Binder(NONE));
         self.obligations.resize(plans.obligation_count(), NO_ROW);
+        #[cfg(test)]
+        {
+            self.last = None;
+        }
     }
 
     /// Forget the unit. O(1). The pattern names every field.
@@ -88,6 +95,8 @@ impl DerivedRows {
             types,
             vars,
             stack,
+            #[cfg(test)]
+                last: _,
         } = self;
         bindings.clear();
         obligations.clear();
@@ -315,6 +324,10 @@ impl<'a> Walker<'a> {
         for at in binding.obligations.range() {
             let idx = ObligationIdx(at as u32);
             let obligation = plans.obligation(idx);
+            #[cfg(test)]
+            {
+                self.w.derived.last = Some(idx);
+            }
             let in_record = matches!(
                 obligation,
                 Obligation::Label {

@@ -9,9 +9,11 @@ use super::unit::{Opens, Unit};
 use super::walk_oracle::{Ways, new_values_of, values_of};
 use super::{Stop, steps};
 use crate::binary_ast::derive::fixtures::{DECLARATIONS, FAILING, LIBRARY, RECORD_LIBRARY};
+use crate::binary_ast::derive::plan::ObligationIdx;
 use crate::driver::{CompilerOptions, DerivedPath, run_implementation_frontend};
 use crate::parse_arena::ParseArena;
-use crate::parser::ast::StructureItem;
+use crate::parser::ast::{StructureItem, StructureItemDesc};
+use crate::parser::longident::Longident;
 use crate::parser::{Parser, module};
 
 /// The options of a unit that derives, with its items as plans or as syntax.
@@ -40,10 +42,45 @@ let n_decode = Spice.intFromJson
 type old = int
 @deprecated(\"encoder gone\") let old_encodeJson = Spice.intToJson
 @deprecated(\"decoder gone\") let old_decode = Spice.intFromJson
+type r = {base: int}
+let r_encodeJson = (_: r): JSON.t => JSON.Null
+let r_decode = (_: JSON.t): Spice.result<r> => Ok({base: 0})
+module A = {
+  type t = int
+  let t_encodeJson = Spice.intToJson
+  let t_decode = Spice.intFromJson
+}
+module B = {
+  type t = r
+  let t_encodeJson = r_encodeJson
+  let t_decode = r_decode
+}
 ";
 
-/// `text` after the front end.
+/// `RECORD_LIBRARY` with tagged variants for the JSON type and `Null.t`. A codec has
+/// the same types and the same body over it, and the new checker does not know a match
+/// on an untagged variant yet, which every body has.
+fn tagged_library() -> String {
+    RECORD_LIBRARY
+        .replace("@unboxed", "")
+        .replace("@as(null) ", "")
+}
+
+/// A library that takes the arguments of one codec one at a time.
+const CURRIED: &str = "open Lib
+module Spice = {
+  include Spice
+  let arrayToJson = (e: 'a => JSON.t) => (v: array<'a>): JSON.t => Spice.arrayToJson(e, v)
+}
+";
+
+/// `text` after the front end, which accepts it.
 fn front(text: &str, plans: bool) -> (ParseArena, Vec<StructureItem>) {
+    try_front(text, plans).unwrap_or_else(|error| panic!("{error}\n{text}"))
+}
+
+/// `text` after the front end, or its error.
+fn try_front(text: &str, plans: bool) -> Result<(ParseArena, Vec<StructureItem>), String> {
     let mut parser = Parser::new("Case.res", text);
     let structure = module::parse_structure(&mut parser);
     assert!(!parser.has_errors(), "{text}");
@@ -56,10 +93,23 @@ fn front(text: &str, plans: bool) -> (ParseArena, Vec<StructureItem>) {
         &options(&[], plans),
         &mut out,
     );
-    let structure = frontend
-        .unwrap_or_else(|error| panic!("{error}\n{text}"))
-        .structure;
-    (parser.into_arena(), structure)
+    let structure = frontend.map_err(|error| error.to_string())?.structure;
+    Ok((parser.into_arena(), structure))
+}
+
+/// The bindings of items without their attributes. The derive puts
+/// `@warning("-32")` on each, for which the new checker declines a unit still; it
+/// changes no type and no verdict.
+fn without_attributes(arena: &ParseArena, structure: &mut [StructureItem]) {
+    for item in structure {
+        if let StructureItemDesc::Pstr_value((_, list)) = &mut item.pstr_desc {
+            let mut bindings = arena.vb_list(*list).to_vec();
+            for binding in &mut bindings {
+                binding.pvb_attributes = Default::default();
+            }
+            *list = arena.push_shared_vb_list(&bindings);
+        }
+    }
 }
 
 /// A library whose last unit every unit opens.
@@ -83,7 +133,10 @@ impl Around {
         text: &str,
         plans: bool,
     ) -> (Result<String, Stop>, usize) {
-        let (arena, structure) = front(text, plans);
+        let (arena, mut structure) = front(text, plans);
+        if !plans {
+            without_attributes(&arena, &mut structure);
+        }
         let unit = Unit {
             opens: Opens {
                 nopervasives: true,
@@ -137,7 +190,9 @@ fn an_application_of_a_constructor_has_the_types_of_its_general_form() {
 #[test]
 fn a_record_and_a_variant_have_the_types_of_their_general_form() {
     let around = Around::new(&[("Lib", RECORD_LIBRARY), ("Owner", OWNER)]);
-    let mut side = around.library.worker();
+    let library = tagged_library();
+    let tagged = Around::new(&[("Lib", &library), ("Owner", OWNER)]);
+    let mut sides = (around.library.worker(), tagged.library.worker());
     for text in [
         "@spice type t = {x: int}",
         "@spice type t = {label: string, value: array<option<int>>}",
@@ -152,7 +207,10 @@ fn a_record_and_a_variant_have_the_types_of_their_general_form() {
         "@spice type rows = array<Owner.n>",
         "@spice type t = {a: Owner.n, b: option<Owner.j>}",
     ] {
-        around.agrees(&mut side, text);
+        around.agrees(&mut sides.0, text);
+        tagged.agrees(&mut sides.1, text);
+        let (general, _) = tagged.new_checker(&mut sides.1, text, false);
+        assert!(general.is_ok(), "{text}: {general:?}");
     }
 }
 
@@ -167,11 +225,17 @@ fn a_plan_that_does_not_hold_asks_for_the_general_form() {
         ("Curried", &format!("open Lib\n{curried}")),
     ]);
     let records = Around::new(&[("Lib", RECORD_LIBRARY), ("Owner", OWNER)]);
-    let mut cases = vec![(&curried, "@spice.encode type t = array<A.t>")];
+    let shadowed = Around::new(&[
+        ("Lib", RECORD_LIBRARY),
+        ("Shadow", "type mine = Ok(int) | Bad"),
+    ]);
+    let mut cases = vec![
+        (&curried, "@spice.encode type t = array<A.t>"),
+        (&shadowed, "@spice type r = {a: int}"),
+    ];
     cases.extend(FAILING.map(|text| (&plain, text)));
     cases.extend(
         [
-            "type mine = Ok(int) | Bad\n@spice type r = {a: int}",
             "@spice type t = {@spice.default(\"x\") b: int}",
             "type plain = {p: int}\n@spice type t = {a: plain}",
             "@spice type rows = array<Owner.j>",
@@ -230,120 +294,344 @@ fn an_obligation_reports_what_is_deprecated() {
     }
 }
 
-/// A type a codec exists for, or now and then one without.
-fn some_type(random: &mut Rng, known: &[String], depth: u32) -> String {
-    let count = if depth == 0 { 6 } else { 10 };
-    match random.below(count) {
-        0 => "int".into(),
-        1 => "string".into(),
-        2 => "bool".into(),
-        3 => "float".into(),
-        4 | 5 => match known.len() as u64 {
+/// A type of a generated unit that has codecs: its name and which.
+#[derive(Clone)]
+struct Coded {
+    name: String,
+    encoder: bool,
+    decoder: bool,
+    parameter: bool,
+}
+
+/// A generated unit. The new checker does not know `@as` yet, which changes no type
+/// of a codec: `plain` is `text` without it, what the new checker is given when it
+/// declines `text`.
+struct Case {
+    text: String,
+    plain: String,
+}
+
+const AS: &str = "@as(\"other\") ";
+const SPREAD: &str = "...Owner.r, ";
+
+struct Generator {
+    random: Rng,
+    known: Vec<Coded>,
+    /// Which codecs the declaration being written derives.
+    encoder: bool,
+    decoder: bool,
+}
+
+impl Generator {
+    fn one_in(&mut self, n: u64) -> bool {
+        self.random.below(n) == 0
+    }
+
+    /// A type that has the codecs asked for, or now and then one that does not.
+    fn ty(&mut self, depth: u32) -> String {
+        if self.one_in(60) {
+            return "plain".into();
+        }
+        let inner = |this: &mut Self| this.ty(depth - 1);
+        match self.random.below(if depth == 0 { 10 } else { 16 }) {
             0 => "int".into(),
-            len => known[random.below(len) as usize].clone(),
-        },
-        6 => match random.below(4) {
-            0 => "plain".into(),
-            _ => "JSON.t".into(),
-        },
-        7 => format!("array<{}>", some_type(random, known, depth - 1)),
-        8 => format!("option<{}>", some_type(random, known, depth - 1)),
-        _ => format!("Null.t<{}>", some_type(random, known, depth - 1)),
-    }
-}
-
-/// One to four declarations with codecs, each able to name those before it, with
-/// something between them that takes a name a body uses.
-fn generate(seed: u64) -> String {
-    let random = &mut Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-    let mut text = String::from("type plain = {p: int}\n");
-    let mut known: Vec<String> = Vec::new();
-    for at in 0..1 + random.below(4) {
-        if random.below(12) == 0 {
-            text.push_str(match random.below(5) {
-                0 => "type mine = Ok(int) | Bad\n",
-                1 => "type mine = Some(int) | Bad\n",
-                2 => "module Other = Spice\n",
-                3 => "let t0_encodeJson = 1\n",
-                _ => "type labels = {f0: string, f1: int}\n",
-            });
-        }
-        text.push_str(
-            ["@spice ", "@spice ", "@spice.encode ", "@spice.decode "][random.below(4) as usize],
-        );
-        text.push_str(&format!("type t{at} = "));
-        match random.below(3) {
-            0 => text.push_str(&some_type(random, &known, 3)),
-            1 => {
-                let fields: Vec<String> = (0..1 + random.below(4))
-                    .map(|at| {
-                        let before = ["", "", "@spice.key(\"k\") ", "@spice.default(0) "]
-                            [random.below(4) as usize];
-                        let optional = if random.below(5) == 0 { "?" } else { "" };
-                        format!("{before}f{at}{optional}: {}", some_type(random, &known, 2))
-                    })
+            1 => "string".into(),
+            2 => "bool".into(),
+            3 => "float".into(),
+            4 => "JSON.t".into(),
+            5 | 6 => {
+                let of = ["Owner.n", "Owner.r", "Owner.A.t", "Owner.B.t", "Owner.j"];
+                of[self.random.below(5) as usize].into()
+            }
+            7..=9 => {
+                let any = self.one_in(30);
+                let fits: Vec<Coded> = self
+                    .known
+                    .iter()
+                    .filter(|ty| any || ty.encoder >= self.encoder && ty.decoder >= self.decoder)
+                    .cloned()
                     .collect();
-                text.push_str(&format!("{{{}}}", fields.join(", ")));
-            }
-            _ => {
-                let constructors: Vec<String> = (0..1 + random.below(4))
-                    .map(|at| {
-                        let arguments: Vec<String> = (0..random.below(3))
-                            .map(|_| some_type(random, &known, 2))
-                            .collect();
-                        match arguments.is_empty() {
-                            true => format!("C{at}"),
-                            false => format!("C{at}({})", arguments.join(", ")),
-                        }
-                    })
-                    .collect();
-                text.push_str(&constructors.join(" | "));
-            }
-        }
-        text.push('\n');
-        known.push(format!("t{at}"));
-    }
-    text
-}
-
-/// What a plan answers is what today's checker answers for the general form; a plan
-/// that does not hold hands the unit to its general form, which has today's verdict.
-#[test]
-fn generated_items_agree_with_their_general_form() {
-    let around = Around::new(&[("Lib", RECORD_LIBRARY)]);
-    let mut side = around.library.worker();
-    let (mut planned, mut fell_back, mut declined, mut refused) = (0, 0, 0, 0);
-    for seed in 0..3_000 {
-        let text = generate(seed);
-        let (new, _) = around.new_checker(&mut side, &text, true);
-        let today = around.today(&text);
-        match new {
-            Ok(values) => {
-                assert_eq!(Ok(&values), today.as_ref(), "seed {seed}\n{text}");
-                planned += 1;
-            }
-            Err(Stop::Declined(_)) => declined += 1,
-            Err(Stop::Error) => {
-                assert!(today.is_err(), "seed {seed}: refused\n{text}");
-                refused += 1;
-            }
-            Err(Stop::General) => {
-                fell_back += 1;
-                match around.new_checker(&mut side, &text, false).0 {
-                    Ok(values) => assert_eq!(Ok(&values), today.as_ref(), "seed {seed}\n{text}"),
-                    Err(Stop::Error) => assert!(today.is_err(), "seed {seed}: refused\n{text}"),
-                    Err(Stop::Declined(_)) => {}
-                    Err(Stop::General) => panic!("seed {seed}: a general form has no plan\n{text}"),
+                if fits.is_empty() {
+                    return "int".into();
+                }
+                let ty = &fits[self.random.below(fits.len() as u64) as usize];
+                match ty.parameter {
+                    true if depth > 0 => format!("{}<{}>", ty.name, inner(self)),
+                    true => format!("{}<int>", ty.name),
+                    false => ty.name.clone(),
                 }
             }
+            10 | 11 => format!("array<{}>", inner(self)),
+            12 | 13 => format!("option<{}>", inner(self)),
+            14 => format!("dict<{}>", inner(self)),
+            _ => format!("Null.t<{}>", inner(self)),
         }
     }
-    println!(
-        "{planned} by plan, {fell_back} by general form, {declined} declined, {refused} refused"
-    );
+
+    fn fields(&mut self, spread: bool) -> String {
+        let mut text = String::from("{");
+        if spread {
+            text.push_str(SPREAD);
+        }
+        for at in 0..1 + self.random.below(4) {
+            if self.one_in(12) {
+                text.push_str(AS);
+            }
+            let field = match self.random.below(8) {
+                0 => format!("@spice.key(\"k{at}\") f{at}: {}", self.ty(1)),
+                1 => format!("@spice.default(0) f{at}: int"),
+                2 => format!("@spice.default(\"d\") f{at}: string"),
+                3 if self.one_in(6) => format!("@spice.default(\"d\") f{at}: int"),
+                3 | 4 => format!("f{at}?: {}", self.ty(1)),
+                _ => format!("f{at}: {}", self.ty(2)),
+            };
+            text.push_str(&field);
+            text.push_str(", ");
+        }
+        text.truncate(text.len() - 2);
+        text.push('}');
+        text
+    }
+
+    fn constructors(&mut self, prefix: &str) -> String {
+        let count = 1 + self.random.below(4);
+        let mut all = Vec::new();
+        for at in 0..count {
+            let renamed = if self.one_in(12) { AS } else { "" };
+            let arguments: Vec<String> = (0..self.random.below(3)).map(|_| self.ty(2)).collect();
+            let arguments = match arguments.is_empty() {
+                true => String::new(),
+                false => format!("({})", arguments.join(", ")),
+            };
+            all.push(format!("| {renamed}{prefix}{at}{arguments}"));
+        }
+        all.join(" ")
+    }
+
+    /// One to four declarations with codecs, which can name those before them, with
+    /// something between them that takes a name a body uses.
+    fn case(seed: u64) -> Case {
+        let mut this = Generator {
+            random: Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1),
+            known: Vec::new(),
+            encoder: true,
+            decoder: true,
+        };
+        let mut text = String::from("type plain = {p: int}\n");
+        for at in 0..1 + this.random.below(4) {
+            if this.one_in(12) {
+                text.push_str(match this.random.below(5) {
+                    0 => "type mine = Ok(int) | Bad\n",
+                    1 => "type mine = Some(int) | Bad\n",
+                    2 => "type mine = None | Bad\n",
+                    3 => "let t0_encodeJson = 1\n",
+                    _ => "type labels = {f0: string, f1: int}\n",
+                });
+            }
+            (this.encoder, this.decoder) = match this.random.below(6) {
+                0 => (true, false),
+                1 => (false, true),
+                _ => (true, true),
+            };
+            text.push_str(match (this.encoder, this.decoder) {
+                (true, false) => "@spice.encode ",
+                (false, true) => "@spice.decode ",
+                _ => "@spice ",
+            });
+            let coded = |name: String, parameter: bool, this: &Generator| Coded {
+                name,
+                encoder: this.encoder,
+                decoder: this.decoder,
+                parameter,
+            };
+            let shape = this.random.below(16);
+            let parameter = shape == 0;
+            match shape {
+                0 => {
+                    let rest = this.ty(1);
+                    text.push_str(&format!(
+                        "type t{at}<'a> = {{v: 'a, w: array<'a>, x: {rest}}}\n"
+                    ));
+                }
+                1 => {
+                    let rest = this.ty(1);
+                    text.push_str(&format!(
+                        "type rec t{at} = {{v: {rest}, next: option<t{at}>}}\n"
+                    ));
+                }
+                2 => {
+                    let rest = this.ty(1);
+                    let body = format!("type rec t{at} = Leaf{at} | Node{at}(u{at}, {rest})");
+                    let mark = match (this.encoder, this.decoder) {
+                        (true, false) => "@spice.encode ",
+                        (false, true) => "@spice.decode ",
+                        _ => "@spice ",
+                    };
+                    text.push_str(&format!("{body}\n{mark}and u{at} = {{all: array<t{at}>}}\n"));
+                    let other = coded(format!("u{at}"), false, &this);
+                    this.known.push(other);
+                }
+                // Both compilers refuse the codec of a record with a spread.
+                3 => {
+                    let spread = this.one_in(8);
+                    let fields = this.fields(spread);
+                    text.push_str(&format!("type t{at} = {fields}\n"));
+                }
+                4..=7 => {
+                    let ty = this.ty(3);
+                    text.push_str(&format!("type t{at} = {ty}\n"));
+                }
+                8..=11 => {
+                    let fields = this.fields(false);
+                    text.push_str(&format!("type t{at} = {fields}\n"));
+                }
+                _ => {
+                    let constructors = this.constructors(&format!("C{at}"));
+                    text.push_str(&format!("type t{at} = {constructors}\n"));
+                }
+            }
+            let own = coded(format!("t{at}"), parameter, &this);
+            this.known.push(own);
+        }
+        let plain = text.replace(AS, "");
+        Case { text, plain }
+    }
+}
+
+/// What became of the generated units: how many of each fate, and the first one.
+#[derive(Default)]
+struct Fates(std::collections::BTreeMap<String, (u32, String)>);
+
+impl Fates {
+    fn count(&mut self, fate: String, text: &str) {
+        let row = self.0.entry(fate).or_insert_with(|| (0, text.to_string()));
+        row.0 += 1;
+    }
+
+    /// How many units have a fate with every one of `parts` in it.
+    fn of(&self, parts: &[&str]) -> u32 {
+        let rows = self.0.iter();
+        rows.filter(|(fate, _)| parts.iter().all(|part| fate.contains(part)))
+            .map(|(_, (count, _))| count)
+            .sum()
+    }
+}
+
+/// The obligation that did not hold, by its kind and the last name in it.
+fn named(arena: &ParseArena, idx: ObligationIdx) -> String {
+    use crate::binary_ast::derive::plan::Obligation;
+    let obligation = arena.plans().obligation(idx);
+    let kind = match obligation {
+        Obligation::Value { .. } => "value",
+        Obligation::Type { .. } => "type",
+        Obligation::Label { .. } => "label",
+        Obligation::Constructor { .. } => "constructor",
+        Obligation::Literal { .. } => "literal",
+        Obligation::Equal { .. } => "equal types",
+        Obligation::NotJsonIdentity { .. } => "alias of JSON",
+    };
+    let name = obligation
+        .name()
+        .map(|name| match arena.get_longident(name) {
+            Longident::Lident(text) => arena.get_string(*text).to_string(),
+            Longident::Ldot(_, text) => format!("_.{}", arena.get_string(*text)),
+            Longident::Lapply(..) => "applied".to_string(),
+        });
+    let own = |name: &String| name.starts_with(['t', 'u', 'C', 'f']) && !name.contains('.');
+    match name {
+        Some(name) if own(&name) => format!("{kind} of the unit"),
+        Some(name) => format!("{kind} {name}"),
+        None => kind.to_string(),
+    }
+}
+
+impl Around {
+    /// Check a generated unit every way there is, and say what was compared.
+    ///
+    /// Its values have the types today's checker gives those of the general form:
+    /// from the plans when they hold, and from the general form always.
+    fn fate(&self, side: &mut NewSide, seed: u64, fates: &mut Fates) {
+        let Case { text, plain } = Generator::case(seed);
+        if let Err(error) = try_front(&text, true) {
+            assert!(self.today(&text).is_err(), "seed {seed}: {error}\n{text}");
+            fates.count("the front end refuses".into(), &text);
+            return;
+        }
+        let today = self.today(&text);
+        let compare = |answer: &Result<String, Stop>, way: &str| match answer {
+            Ok(values) => {
+                assert_eq!(Ok(values), today.as_ref(), "seed {seed}, {way}\n{text}");
+                "accepted".to_string()
+            }
+            Err(Stop::Error) => {
+                assert!(today.is_err(), "seed {seed}, {way}: refused\n{text}");
+                "refused".to_string()
+            }
+            Err(Stop::Declined(reason)) => format!("declined {reason:?}"),
+            Err(Stop::General) => "falls back".to_string(),
+        };
+        let (mut given, mut without) = (&text, "");
+        let (mut planned, mut items) = self.new_checker(side, given, true);
+        if matches!(planned, Err(Stop::Declined(_))) && plain != text {
+            (given, without) = (&plain, ", without @as");
+            (planned, items) = self.new_checker(side, given, true);
+        }
+        let mut plan = match items {
+            0 => "no plan".to_string(),
+            _ => format!("plan {}", compare(&planned, "plan")),
+        };
+        if planned == Err(Stop::General) {
+            let (arena, _) = front(given, true);
+            let last = side.worker.w.derived.last.expect("an obligation failed");
+            plan = format!("{plan} at {}", named(&arena, last));
+        }
+        let (general, _) = self.new_checker(side, given, false);
+        assert_ne!(general, Err(Stop::General), "seed {seed}: no plan\n{text}");
+        let general = compare(&general, "general form");
+        let verdict = if today.is_ok() { "accepts" } else { "refuses" };
+        let fate = format!("{plan}; general form {general}; today {verdict}{without}");
+        fates.count(fate, &text);
+    }
+}
+
+/// Every generated unit is compared with today's checker: from its plans, and from
+/// its general form. `TC_COUNT` units from seed `TC_FROM` on; the fates are printed.
+#[test]
+fn generated_items_agree_with_their_general_form() {
+    let number = |name, or| std::env::var(name).map_or(or, |text| text.parse().unwrap());
+    let (from, count): (u64, u64) = (number("TC_FROM", 0), number("TC_COUNT", 2_000));
+    let library = tagged_library();
+    let units = [("Lib", library.as_str()), ("Owner", OWNER)];
+    let around = Around::new(&units);
+    let curried = Around::new(&[units[0], units[1], ("Curried", CURRIED)]);
+    let mut sides = (around.library.worker(), curried.library.worker());
+    let mut fates = Fates::default();
+    for seed in from..from + count {
+        match seed % 20 {
+            0 => curried.fate(&mut sides.1, seed, &mut fates),
+            _ => around.fate(&mut sides.0, seed, &mut fates),
+        }
+    }
+    let mut rows: Vec<_> = fates.0.iter().collect();
+    rows.sort_by_key(|(_, (count, _))| std::cmp::Reverse(*count));
+    for (fate, (count, _)) in &rows {
+        println!("fate {count:6}  {fate}");
+    }
+    for (fate, (_, text)) in &rows {
+        println!("first of {fate}:\n{text}");
+    }
+    let least = |parts: &[&str], share: u64| {
+        let found = u64::from(fates.of(parts));
+        assert!(found * share >= count, "{found} units: {parts:?}");
+    };
+    least(&["plan accepted; general form accepted"], 4);
+    least(&["no plan; general form accepted"], 40);
+    least(&["falls back", "general form accepted"], 200);
+    least(&["falls back", "general form refused"], 40);
+    let compared = fates.of(&["accepted"]) + fates.of(&["general form refused"]);
     assert!(
-        planned >= 1_000 && fell_back >= 100,
-        "{planned} {fell_back} {declined}"
+        u64::from(compared) * 20 >= count * 19,
+        "{compared} of {count} units compared something"
     );
 }
 
