@@ -809,70 +809,10 @@ pub struct Attribute {
     pub attr_loc: DeclLoc,
 }
 
-/// Attribute payload.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum AttributePayload {
-    /// Empty payload
-    Empty,
-    /// String payload
-    Str(String),
-    /// Integer payload
-    Int(i64),
-    /// Unparsed integer payload from source attributes.
-    IntLiteral(String),
-    /// Float payload
-    Float(String),
-    /// BigInt payload
-    BigInt(String),
-    /// Boolean payload
-    Bool(bool),
-    /// Identifier payload
-    Ident(String),
-    /// Record-form `@deprecated({reason, migrate})` payload with optional
-    /// migration metadata (the plain string form is `Str`).
-    Deprecated {
-        /// The first `reason` field that is a semantic string
-        /// (builtin_attributes.ml:72-78 `List.find_map`): `Ok(None)` when
-        /// there is none, which `deprecated_of_attrs_with_migrate` reads as
-        /// not deprecated; `Err` the location of a template with an invalid
-        /// escape met first, where reading it raises.
-        reason: Result<Option<String>, DeclLoc>,
-        /// Whether the migration can be applied automatically.
-        can_be_automigrated: bool,
-        /// The `migrate` template expression, marshalled in the current
-        /// parsetree layout (`Cmt_utils.deprecated_used.migration_template`).
-        migrate: Option<crate::binary_ast::marshal::MarshalFragment>,
-        /// The `migrateInPipeChain` template expression, marshalled likewise.
-        migrate_in_pipe_chain: Option<crate::binary_ast::marshal::MarshalFragment>,
-    },
-    /// Structure payload (list of string pairs)
-    Structure(Vec<(String, String)>),
-    /// A string payload that is not a bare string constant but that
-    /// `Ast_payload.semantic_string_of_payload` reads: one in braces, or a
-    /// backquoted string without interpolation.
-    SemanticString(Box<SemanticStringPayload>),
-    /// A tuple of string constants, such as the `("./module", "Name")` of
-    /// `@genType.import`, which genType reads back from a stored signature
-    /// (compiler/gentype/annotation.ml:136-148).
-    StrTuple(Vec<String>),
-}
-
-/// The expression of an [`AttributePayload::SemanticString`]: `braces`
-/// `Pexp_braces` around a string constant, or around `Pexp_template
-/// {source_segments = [_]; values = []}` when `template`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SemanticStringPayload {
-    /// `Ast_payload.semantic_string_of_expression`: what JavaScript
-    /// evaluates the string to; or, for a backquoted string with an invalid
-    /// escape (only a PPX makes one: the parser rejects them), the
-    /// template's `pexp_loc`, where reading it raises "Invalid string escape
-    /// sequence" (compiler/ml/ast_payload.ml:39-51).
-    pub semantic: Result<String, DeclLoc>,
-    /// The `Pexp_braces` around it.
-    pub braces: u32,
-    /// A backquoted string rather than a string constant.
-    pub template: bool,
-}
+/// Attribute payload of a declaration.
+pub type AttributePayload = crate::attribute_payload::AttributePayload<DeclLoc>;
+/// See [`crate::attribute_payload::SemanticStringPayload`].
+pub type SemanticStringPayload = crate::attribute_payload::SemanticStringPayload<DeclLoc>;
 
 impl AttributePayload {
     /// `Ast_payload.semantic_string_of_payload`; `Err` is the location of

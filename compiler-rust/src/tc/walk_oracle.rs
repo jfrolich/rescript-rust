@@ -16,6 +16,18 @@ use super::unit::{Opens, Unit};
 use crate::cmi::persistent_env::ModuleRegistry;
 use std::fmt::Write;
 
+/// A pattern of a generated unit: a name or `_`, and its annotation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct P {
+    name: Option<u8>,
+    of: Option<&'static str>,
+}
+
+/// A pattern without annotation.
+const fn bare(name: Option<u8>) -> P {
+    P { name, of: None }
+}
+
 /// An expression of a generated unit. `x<i>` are the names of values.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum E {
@@ -23,8 +35,10 @@ pub(crate) enum E {
     Constant(&'static str),
     Name(u8),
     /// `{let p0 = e0 and p1 = e1; below}`. `None` is `_`.
-    Let(Vec<(Option<u8>, E)>, Box<E>),
-    Function(Vec<Option<u8>>, Box<E>),
+    Let(Vec<(P, E)>, Box<E>),
+    Function(Vec<P>, Box<E>),
+    /// `(e: t)`.
+    Typed(Box<E>, &'static str),
     /// The callee, the arguments, and whether the call is partial (`f(1, ...)`).
     Call(Box<E>, Vec<(L, E)>, bool),
     Braces(Box<E>),
@@ -32,6 +46,9 @@ pub(crate) enum E {
     If(bool, Box<[E; 3]>),
     /// `if c {a}`.
     When(Box<[E; 2]>),
+    /// `{Vals.f2: Vals.mk(a, b)}`: a field of polymorphic type, whose value is
+    /// typed twice (compiler/ml/typecore.ml:4327-4357).
+    Field(Box<[E; 2]>),
     /// A value of another unit, as written: a row of [`OUTSIDE`].
     Outside(&'static str),
 }
@@ -53,6 +70,10 @@ pub(crate) const LIBRARY: [(&str, &str); 2] = [
          let pair: ('a, 'b) => pair<'a, 'b> = (x, y) => (x, y)\n\
          let both: 'a => both<'a> = x => (x, {it: x})\n\
          let first: pair<'a, 'b> => 'a = ((x, _)) => x\n\
+         type of_array<'a> = list<'b> constraint 'a = array<'b>\n\
+         type field = {f2: 'b. of_array<array<'b>>}\n\
+         let mk = (x, y) => list{}\nlet nil = () => []\n\
+         let eq = (x, y) => pick(yes, x, y)\nlet two = (x, y) => x\n\
          let later = {at: Nil}\nlet given = later.at = One(shape)\n\
          let nested = x => put(put(x))\n\
          module Sub = {\n  type t = string\n  type s<'a> = array<('a, t)>\n\
@@ -172,7 +193,7 @@ pub(crate) enum L {
 /// An item of a generated unit.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Item {
-    Let(Vec<(Option<u8>, E)>),
+    Let(Vec<(P, E)>),
     /// `type t<n> = body`, `n` its place in the unit.
     Type(&'static str),
 }
@@ -200,9 +221,28 @@ impl std::ops::DerefMut for Known {
 
 const NAMES: u64 = 8;
 
-/// The names of the patterns of one `let` or function: `_`, or a name none of
-/// the others has, but for one time in 200.
-fn patterns(rng: &mut Rng, count: usize) -> Vec<Option<u8>> {
+/// The annotations. `'a` and `'b` are the same type in the whole item.
+const ANNOTATIONS: [&str; 20] = [
+    "int", "string", "'a", "'a", "'b", "_", "'a => 'a", "'a => 'b", "int => int", "int => 'a",
+    "(int, 'a) => 'b", "(_, _) => _", "array<'a>", "option<int>", "('a, 'b)", "('a => 'b) => 'a",
+    "int as 'a", "bool", "missing", "array<int, int>",
+];
+
+/// The polymorphic ones, of a `let` only.
+const POLYMORPHIC: [&str; 9] = [
+    "'a. 'a => 'a", "'a. 'a => int", "'a. 'a => 'b", "'a 'b. ('a, 'b) => 'a", "'c. int",
+    "'a 'b. ('a => 'b, 'a) => 'b", "'a. ('a, 'a) => 'a", "'c. 'c => _", "'a. ('a => 'a) => 'a => 'a",
+];
+
+/// The last two of [`ANNOTATIONS`], which are errors, are rare.
+fn annotation(rng: &mut Rng) -> &'static str {
+    let count = if rng.below(12) == 0 { 20 } else { 18 };
+    ANNOTATIONS[rng.below(count) as usize]
+}
+
+/// The patterns of one `let` or function: `_`, or a name none of the others has,
+/// but for one time in 200. One in eight has an annotation.
+fn patterns(rng: &mut Rng, count: usize) -> Vec<P> {
     let mut out: Vec<Option<u8>> = Vec::new();
     while out.len() < count {
         let name = (rng.below(12) != 0).then(|| rng.below(NAMES) as u8);
@@ -210,7 +250,11 @@ fn patterns(rng: &mut Rng, count: usize) -> Vec<Option<u8>> {
             out.push(name);
         }
     }
-    out
+    let annotated = |name| P {
+        name,
+        of: (rng.below(8) == 0).then(|| annotation(rng)),
+    };
+    out.into_iter().map(annotated).collect()
 }
 
 /// The parameters of the value of `e`, when its form says it.
@@ -218,13 +262,13 @@ fn arity(e: &E, known: &Known) -> Option<Vec<L>> {
     match e {
         E::Function(params, _) => Some(vec![L::Plain; params.len()]),
         E::Name(name) => known.iter().rev().find(|row| row.0 == *name)?.1.clone(),
-        E::Let(_, below) | E::Braces(below) => arity(below, known),
+        E::Let(_, below) | E::Braces(below) | E::Typed(below, _) => arity(below, known),
         E::If(_, parts) => arity(&parts[1], known),
         E::Outside(path) => {
             let count = known.outside.iter().find(|row| row.0 == *path)?.1?;
             Some(vec![L::Plain; count])
         }
-        E::Constant(_) | E::Call(..) | E::When(_) => None,
+        E::Constant(_) | E::Call(..) | E::When(_) | E::Field(_) => None,
     }
 }
 
@@ -232,7 +276,7 @@ fn expression(rng: &mut Rng, known: &mut Known, depth: u32) -> E {
     let kind = if depth == 0 {
         rng.below(5)
     } else {
-        rng.below(19)
+        rng.below(21)
     };
     let outside = known.outside;
     if !outside.is_empty() && kind <= 4 && rng.below(3) == 0 {
@@ -254,7 +298,7 @@ fn expression(rng: &mut Rng, known: &mut Known, depth: u32) -> E {
             let count = 1 + rng.below(3) as usize;
             let params = patterns(rng, count);
             let mark = known.len();
-            known.extend(params.iter().flatten().map(|&name| (name, None)));
+            known.extend(params.iter().filter_map(|param| Some((param.name?, None))));
             let body = expression(rng, known, depth - 1);
             known.truncate(mark);
             E::Function(params, Box::new(body))
@@ -275,6 +319,10 @@ fn expression(rng: &mut Rng, known: &mut Known, depth: u32) -> E {
             condition(rng, known, depth - 1),
             condition(rng, known, depth - 1),
         ])),
+        19 => {
+            let inner = expression(rng, known, depth - 1);
+            E::Typed(Box::new(inner), annotation(rng))
+        }
         _ => {
             let functions: Vec<_> = known.iter().filter(|row| row.1.is_some()).collect();
             let callee = match functions.len() as u64 {
@@ -415,24 +463,63 @@ fn protocol(rng: &mut Rng) -> E {
         true => E::Name(3),
         false => call(3, left, rng.below(4) == 0),
     };
-    let second = vec![(Some(3), call(1, given, partial))];
-    let below = E::Let(vec![(None, first)], Box::new(E::Let(second, Box::new(below))));
-    E::Function(vec![Some(1), Some(2)], Box::new(below))
+    let second = vec![(bare(Some(3)), call(1, given, partial))];
+    let below = E::Let(vec![(bare(None), first)], Box::new(E::Let(second, Box::new(below))));
+    E::Function(vec![bare(Some(1)), bare(Some(2))], Box::new(below))
 }
 
-fn bindings(rng: &mut Rng, known: &mut Known, depth: u32) -> Vec<(Option<u8>, E)> {
+/// `x1 => {let x2 = x3 => Vals.two(x1, x3); ..}`: `x2` has a generic part and one
+/// of the function around it. It is used before a field of polymorphic type, in it
+/// and after it, none to twice each, among uses that say what `x1` is.
+fn around_a_field(rng: &mut Rng) -> E {
+    let call = |name, args: Vec<E>| {
+        let args = args.into_iter().map(|arg| (L::Plain, arg));
+        E::Call(Box::new(name), args.collect(), false)
+    };
+    let constant = |rng: &mut Rng| {
+        E::Constant(["1", "\"s\"", "[1]", "[\"s\"]", "[[2.5]]"][rng.below(5) as usize])
+    };
+    let used = |rng: &mut Rng| call(E::Name(2), vec![constant(rng)]);
+    let part = |rng: &mut Rng| {
+        let left = if rng.below(2) == 0 { E::Name(1) } else { used(rng) };
+        let right = match rng.below(3) {
+            0 => constant(rng),
+            1 => return used(rng),
+            _ => call(E::Outside("Vals.nil"), vec![E::Constant("()")]),
+        };
+        call(E::Outside("Vals.eq"), vec![left, right])
+    };
+    let two = call(E::Outside("Vals.two"), vec![E::Name(1), E::Name(3)]);
+    let mut lets = vec![(Some(2), E::Function(vec![bare(Some(3))], Box::new(two)))];
+    lets.extend((0..rng.below(3)).map(|_| (None, used(rng))));
+    let field = E::Field(Box::new([part(rng), part(rng)]));
+    lets.push((Some(4), field));
+    lets.extend((0..rng.below(3)).map(|_| (None, part(rng))));
+    let mut below = used(rng);
+    for (name, body) in lets.into_iter().rev() {
+        below = E::Let(vec![(bare(name), body)], Box::new(below));
+    }
+    E::Function(vec![bare(Some(1))], Box::new(below))
+}
+
+fn bindings(rng: &mut Rng, known: &mut Known, depth: u32) -> Vec<(P, E)> {
     let count = 1 + usize::from(rng.below(4) == 0);
-    let names = patterns(rng, count);
+    let mut names = patterns(rng, count);
+    for name in &mut names {
+        if rng.below(12) == 0 {
+            name.of = Some(POLYMORPHIC[rng.below(9) as usize]);
+        }
+    }
     names
         .into_iter()
         .map(|name| (name, expression(rng, known, depth)))
         .collect()
 }
 
-fn enter(known: &mut Known, bindings: &[(Option<u8>, E)]) {
+fn enter(known: &mut Known, bindings: &[(P, E)]) {
     let new: Vec<_> = bindings
         .iter()
-        .filter_map(|(name, body)| Some(((*name)?, arity(body, known))))
+        .filter_map(|(pattern, body)| Some((pattern.name?, arity(body, known))))
         .collect();
     known.extend(new);
 }
@@ -448,8 +535,8 @@ pub(crate) fn generate(seed: u64, around: Around) -> Vec<Item> {
     };
     let mut items = Vec::new();
     if rng.below(2) == 0 {
-        let identity = E::Function(vec![Some(1)], Box::new(E::Name(1)));
-        items.push(Item::Let(vec![(Some(0), identity)]));
+        let identity = E::Function(vec![bare(Some(1))], Box::new(E::Name(1)));
+        items.push(Item::Let(vec![(bare(Some(0)), identity)]));
         known.push((0, Some(vec![L::Plain])));
     }
     for _ in 0..1 + rng.below(7) {
@@ -459,7 +546,11 @@ pub(crate) fn generate(seed: u64, around: Around) -> Vec<Item> {
             continue;
         }
         if rng.below(4) == 0 {
-            items.push(Item::Let(vec![(Some(5), protocol(&mut rng))]));
+            let body = match around {
+                Around::Library | Around::Opened if rng.below(2) == 0 => around_a_field(&mut rng),
+                _ => protocol(&mut rng),
+            };
+            items.push(Item::Let(vec![(bare(Some(5)), body)]));
             known.push((5, None));
             continue;
         }
@@ -471,16 +562,19 @@ pub(crate) fn generate(seed: u64, around: Around) -> Vec<Item> {
     items
 }
 
-fn write_pattern(out: &mut String, name: Option<u8>) {
-    match name {
+fn write_pattern(out: &mut String, pattern: P) {
+    match pattern.name {
         Some(name) => {
             let _ = write!(out, "x{name}");
         }
         None => out.push('_'),
     }
+    if let Some(of) = pattern.of {
+        let _ = write!(out, ": {of}");
+    }
 }
 
-fn write_bindings(out: &mut String, bindings: &[(Option<u8>, E)]) {
+fn write_bindings(out: &mut String, bindings: &[(P, E)]) {
     for (at, (name, body)) in bindings.iter().enumerate() {
         out.push_str(if at == 0 { "let " } else { " and " });
         write_pattern(out, *name);
@@ -492,7 +586,7 @@ fn write_bindings(out: &mut String, bindings: &[(Option<u8>, E)]) {
 fn write_expression(out: &mut String, e: &E) {
     match e {
         E::Constant(text) | E::Outside(text) => out.push_str(text),
-        E::Name(name) => write_pattern(out, Some(*name)),
+        E::Name(name) => write_pattern(out, bare(Some(*name))),
         E::Let(bindings, below) => {
             out.push('{');
             write_bindings(out, bindings);
@@ -522,6 +616,26 @@ fn write_expression(out: &mut String, e: &E) {
                 write_expression(out, arg);
             }
             out.push_str(if *partial { ", ...)" } else { ")" });
+        }
+        E::Typed(inner, of) => {
+            // What is written in parentheses of its own cannot stand here:
+            // `((e: t): t)` is no syntax.
+            let braces = match &**inner {
+                E::Function(..) | E::Typed(..) | E::If(..) | E::When(_) => true,
+                E::Call(callee, ..) => !matches!(**callee, E::Name(_) | E::Outside(_)),
+                E::Constant(_) | E::Name(_) | E::Outside(_) => false,
+                E::Let(..) | E::Braces(_) | E::Field(_) => false,
+            };
+            out.push_str(if braces { "({" } else { "(" });
+            write_expression(out, inner);
+            let _ = write!(out, "{}: {of})", if braces { "}" } else { "" });
+        }
+        E::Field(parts) => {
+            for (before, part) in ["{Vals.f2: Vals.mk(", ", "].into_iter().zip(&**parts) {
+                out.push_str(before);
+                write_expression(out, part);
+            }
+            out.push_str(")}");
         }
         E::Braces(inner) => {
             out.push('{');
@@ -582,6 +696,7 @@ fn smaller(e: &E) -> Vec<E> {
     match e {
         E::Constant(_) | E::Name(_) | E::Outside(_) => {}
         E::Braces(inner) => out.extend(boxed(inner, &E::Braces)),
+        E::Typed(inner, of) => out.extend(boxed(inner, &|inner| E::Typed(inner, of))),
         E::If(form, parts) => {
             out.extend(parts.iter().cloned());
             for at in 0..parts.len() {
@@ -589,6 +704,16 @@ fn smaller(e: &E) -> Vec<E> {
                     let mut parts = parts.clone();
                     parts[at] = part;
                     out.push(E::If(*form, parts));
+                }
+            }
+        }
+        E::Field(parts) => {
+            out.extend(parts.iter().cloned());
+            for at in 0..parts.len() {
+                for part in smaller(&parts[at]) {
+                    let mut parts = parts.clone();
+                    parts[at] = part;
+                    out.push(E::Field(parts));
                 }
             }
         }
@@ -608,6 +733,13 @@ fn smaller(e: &E) -> Vec<E> {
                 let mut params = params.clone();
                 params.remove(at);
                 out.push(E::Function(params, body.clone()));
+            }
+            for at in 0..params.len() {
+                if params[at].of.is_some() {
+                    let mut params = params.clone();
+                    params[at].of = None;
+                    out.push(E::Function(params, body.clone()));
+                }
             }
         }
         E::Let(bindings, below) => {
@@ -637,12 +769,17 @@ fn smaller(e: &E) -> Vec<E> {
     out
 }
 
-fn smaller_bindings(bindings: &[(Option<u8>, E)]) -> Vec<Vec<(Option<u8>, E)>> {
+fn smaller_bindings(bindings: &[(P, E)]) -> Vec<Vec<(P, E)>> {
     let mut out = Vec::new();
     for at in 0..bindings.len() {
         if bindings.len() > 1 {
             let mut bindings = bindings.to_vec();
             bindings.remove(at);
+            out.push(bindings);
+        }
+        if bindings[at].0.of.is_some() {
+            let mut bindings = bindings.to_vec();
+            bindings[at].0.of = None;
             out.push(bindings);
         }
         for body in smaller(&bindings[at].1) {
@@ -737,6 +874,7 @@ pub(crate) fn new_values_opening(
 /// The same of a unit, which the worker has forgotten afterwards but for
 /// `WalkState::error`.
 pub(crate) fn new_values_of(side: &mut NewSide, unit: &Unit<'_>, ways: Ways) -> Verdict {
+    side.worker.w.error = None;
     side.worker.w.always_expect = ways.always_expect;
     side.worker.w.assume_total = true;
     side.worker.scopes.number_values = ways.number_values;
