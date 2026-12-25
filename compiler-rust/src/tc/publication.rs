@@ -609,7 +609,7 @@ pub(super) fn publish_unit(
                     publisher.fill(&mut filled, &mut source, &mut out);
                     out.w.close_scheme(first);
                     let let_attributes = match (&item, deprecated.peek()) {
-                        (Item::Values(bindings), Some(run)) if run.start <= place => {
+                        (Item::Values(_, bindings), Some(run)) if run.start <= place => {
                             let binding = &bindings[run.binding as usize];
                             let attributes = binding.pvb_attributes.iter();
                             let named = |name| unit.arena.get_string(name) == "deprecated";
