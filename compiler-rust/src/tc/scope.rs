@@ -300,7 +300,7 @@ pub const OPEN_USED: u32 = 1;
 /// (compiler/ml/env.ml:1884, `ovf = Fresh`).
 pub const OPEN_OVERRIDE: u32 = 2;
 
-/// One `open`: 16 bytes.
+/// One `open`: 20 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct Open {
@@ -315,6 +315,29 @@ pub struct Open {
     pub shadowed: u32,
     /// [`OPEN_USED`], [`OPEN_OVERRIDE`].
     pub flags: u32,
+    /// The opened path, a row of `Scopes::paths`, or [`NONE`]: what a warning
+    /// says before a name found through the open.
+    pub path: u32,
+}
+
+/// A path as a warning says it, one component a row: 8 bytes. Made for an
+/// `open`, and for a use that is reported. (R5b-5)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct PathStep {
+    /// The path before it, or [`NONE`].
+    pub parent: u32,
+    pub name: Name,
+}
+
+/// What `@deprecated` says on a declaration of this unit. Few units have one.
+/// (R5b-5)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Deprecation {
+    pub binder: Binder,
+    pub text: Box<str>,
+    /// It has a template to migrate a use with.
+    pub migrates: bool,
 }
 
 /// One name an open was already reported to shadow: 8 bytes. The list of an
@@ -453,7 +476,7 @@ pub struct Frozen {
 }
 
 /// One warning a lookup raised or the end of the unit found: 16 bytes, in
-/// the order raised; [`Scopes::warn`] makes the rows. Text and printing are the reporter's (R5c).
+/// the order raised; [`Scopes::warn`] makes the rows. The text is made by `tc::report`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct Warning {
@@ -466,7 +489,9 @@ pub struct Warning {
     /// `Deprecated`: the [`Resolved`] used. `OpenShadows`: the [`Key`]
     /// shadowed. `Unused`: the [`Binder`]. `UnusedOpen`: the open's index.
     pub a: u32,
-    /// `OpenShadows`: the open's index. Otherwise 0.
+    /// `OpenShadows`: the open's index. `Deprecated`: the path used, a row of
+    /// `Scopes::paths`. `DeprecatedMember`: the type of the constructor.
+    /// `MissingFields`: the type of the record. Otherwise 0.
     pub b: u32,
 }
 
@@ -495,7 +520,7 @@ pub enum WarningKind {
     /// Warning 3 for a constructor. `a`: its member row.
     DeprecatedMember,
     /// Warning 9. `a`: the record's row in `Pats::rows`, which says what it
-    /// lacks.
+    /// has.
     MissingFields,
     /// Warning 23.
     UselessSpread,
@@ -507,6 +532,9 @@ pub enum WarningKind {
     FragileLiteral,
     /// Warning 111. `a`: the label's `Name`.
     PrivateMutation,
+    /// Warning 30, two declarations of a group with a member of one name. `a`:
+    /// its row in `Decls::warnings`.
+    DuplicateMember,
     // Raised by attributes. (R5b-5)
     /// Warning 47, at the attribute's name. `a`: 0 for a list that is ill
     /// formed, 1 for a payload that is no string.
@@ -576,6 +604,10 @@ pub struct Scopes {
     pub layers: Vec<Layer>,
     pub opens: Vec<Open>,
     pub notes: Vec<ShadowNote>,
+    /// Per unit.
+    pub paths: Vec<PathStep>,
+    /// By binder, ascending. Per unit.
+    pub deprecations: Vec<Deprecation>,
     /// Runs of layers without a key. Per unit.
     pub passed: Vec<Passed>,
     /// By [`Key`]: the newest row of `passed`, or [`NONE`]; a key beyond the
@@ -812,6 +844,8 @@ impl Scopes {
         self.layers.truncate(frozen.layers as usize);
         self.opens.truncate(frozen.opens as usize);
         self.notes.clear();
+        self.paths.clear();
+        self.deprecations.clear();
         for row in self.passed.drain(..) {
             self.passed_heads[row.key as usize] = NONE;
         }
@@ -891,6 +925,22 @@ impl Scopes {
         self.close_table(first)
     }
 
+    /// Amortized O(1): a use of `binder` is reported with `text`, the newest
+    /// binder that is.
+    pub fn deprecate(&mut self, binder: Binder, text: &str, migrates: bool) {
+        self.binders.used[binder.0 as usize] |= DEPRECATED;
+        debug_assert!(
+            self.deprecations
+                .last()
+                .is_none_or(|row| row.binder.0 < binder.0)
+        );
+        self.deprecations.push(Deprecation {
+            binder,
+            text: text.into(),
+            migrates,
+        });
+    }
+
     /// O(1), no step: open `table` in the current scope. Pushes one
     /// [`Open`] and one [`Layer`] (at the same index) with
     /// `mark = Binders::len()` and makes it the scope's innermost layer.
@@ -913,6 +963,7 @@ impl Scopes {
             root,
             shadowed: NONE,
             flags,
+            path: NONE,
         });
         index
     }
@@ -1413,8 +1464,11 @@ fn deprecated_bit(segment: &Segment, item: ExportItem) -> u32 {
         return 0;
     };
     match pools.attribute_payloads[attribute.payload as usize] {
+        // A module is deprecated without a reason too (`deprecated_of_attrs`,
+        // compiler/ml/builtin_attributes.ml:59-62).
         AttributePayloadRow::Deprecated(row)
-            if pools.deprecations[row as usize].reason == SemanticStringValue::Missing =>
+            if item.kind != ExportKind::Module
+                && pools.deprecations[row as usize].reason == SemanticStringValue::Missing =>
         {
             0
         }
@@ -1440,7 +1494,7 @@ mod tests {
         }
         sizes!(
             Namespace => 1, Key => 4, Binder => 4, BinderKind => 1, Scope => 12,
-            TableId => 4, Table => 12, Member => 12, Layer => 12, Open => 16,
+            TableId => 4, Table => 12, Member => 12, Layer => 12, Open => 20, PathStep => 8,
             ShadowNote => 8, Passed => 16, Resolved => 4, Found => 8, UnitSlot => 16,
             Warning => 16, WarningKind => 1, Frozen => 32, GroupUse => 8,
         );

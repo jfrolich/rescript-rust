@@ -1118,7 +1118,9 @@ impl<'a> Walker<'a> {
             if (state as u32) < self.members_of(owner).len && self.is_closed(frame.node) {
                 // The pattern that will be pushed says which are missing.
                 let pat = self.w.pats.rows.len() as u32;
-                self.warn(WarningKind::MissingFields, loc, pat);
+                self.annot
+                    .scopes
+                    .warn(WarningKind::MissingFields, loc, pat, owner);
             }
         }
         self.annot

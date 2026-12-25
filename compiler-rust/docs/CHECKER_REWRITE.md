@@ -15609,8 +15609,13 @@ verdicts of decision 93 (a unit that names itself, `-open` of a unit before a mo
       An `external`, a type and a module warn inside too. `u` in `type rec t = .. and u = t` warns.
     - An alias has its own attributes: `module N = M` warns for `M`, `N.x` does not.
     - The modules of a path that fails are reported up to the failing one: `M.nope` warns for `M`, then is the error. `Annot::find_path` uses them on `Err` too.
-    - *The row* has the item and, in `b`, its spelling: the text says `N.x`, `module N.I`, `t`. The text and the migration are read from the attribute by the reporter.
-    `DeprecatedType` and `WarningAttribute` go from `Declined`.
+    - *The row* has the item and, in `b`, its path, a row of `Scopes::paths`: the path of the open it was found through, then the names as written, an alias by its own.
+      So `v` below `open K`, `open K2` is `K.K2.v`, and a value of `%%private(..)` is `local_3.v`. An open keeps its path for this and for 33. A path is made for an open and for a use that is reported, never for another.
+    - *The reporter* is `src/tc/report.rs`, `Checked::report`: rows to `diagnostics::Warning`, in order, with place and error bit. The text of a declaration of the unit is kept
+      in `Scopes::deprecations` when it is bound, that of another unit is read from its segment. A module's text has no indentation, and a record says nothing of a module.
+      Not built: 41, whose text prints types, and the warnings of attributes (`Err`).
+    - *Still to do*: OCaml types the constant constructors of a `switch` again when it checks the match at the end, and reports a deprecated one a second time there.
+    `DeprecatedType` is gone from `Declined`; `WarningAttribute` goes with the reading of `@warning`.
 119. **Scopes of types in a module.** A type of a module declared before a variable was left weak can fill it, a later one cannot (`init_def`, 1696), as for items (82).
     At the end of a module with a weak variable OCaml lowers those below the module's own time (`lower_nongen`, 1561): `module M = {type t = A; let r = ref(None)}`, `M.r := Some(M.A)` is refused and
     `Some(1)` accepted, while `let r2 = ref(None)` after `M` takes `M.A`. So, only when a module leaves one: its types get the scope `entry + 1`, the types of its
@@ -16001,10 +16006,8 @@ Decisions:
     `WalkState::arities`.
 107. **`@deprecated` on an external or on a value of an interface is no reason to
     decline**, against 10.20: it is read where the value is used
-    (`check_deprecated`, compiler/ml/typetexp.ml:105). An expression that uses a
-    deprecated value, of the unit or of another one, or a value of a deprecated
-    module, declines as `WarningAttribute`: `Scopes::use_found` records the
-    warning, but nothing reports it. R5b-5 brings the reporter and removes this.
+    (`check_deprecated`, compiler/ml/typetexp.ml:105). The use is a warning
+    (`tc::report`, R5b-5).
 108. **The canonical text of the new segment is compared whole** under `both`:
     with the printed signature, attributes and layouts, but for the positions in
     paths (`without_positions`): today's checker has one when a path came by a

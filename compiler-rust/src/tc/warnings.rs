@@ -136,6 +136,7 @@ impl Scopes {
             WarningKind::Preprocessor => 22,
             WarningKind::UselessSpread => 23,
             WarningKind::WildcardOfConstant => 28,
+            WarningKind::DuplicateMember => 30,
             WarningKind::UnusedOpen => 33,
             WarningKind::AmbiguousName => 41,
             WarningKind::NonoptionalLabel => 43,
@@ -172,7 +173,7 @@ impl Scopes {
 
     /// End of the unit: 1 step per armed entry, in the order armed, each under
     /// the set it was armed in. A binder without `USED` (a constructor: without
-    /// `POSITIVE`, `PATTERN` and `PRIVATIZE`) raises `Unused` at its location;
+    /// `POSITIVE`) raises `Unused` at its location;
     /// an open without `OPEN_USED` raises `UnusedOpen` at its location. Not
     /// called when the unit has an error: the warnings of a failing unit are
     /// those raised before the error (CHECKER_REWRITE 2.1, O15).
@@ -364,7 +365,7 @@ mod tests {
             };
             s.change_warnings(false, Some(at_open), 0);
             for loc in [4, 5] {
-                let shape = s.open_module(found, loc, NONE, true, &mut NoUnits);
+                let shape = s.open_module(&[found], loc, NONE, true, &mut NoUnits);
                 assert!(matches!(shape, Ok(ModuleShape::Structure(_))));
             }
             s.change_warnings(false, Some(at_use), 0);

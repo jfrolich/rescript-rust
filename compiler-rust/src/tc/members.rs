@@ -871,7 +871,7 @@ impl<'a> Walker<'a> {
         }
         if self.decls.members[member as usize].flags & MEMBER_WARNS != 0 {
             let scopes = &mut *self.annot.scopes;
-            scopes.warn(WarningKind::DeprecatedMember, loc, member, 0);
+            scopes.warn(WarningKind::DeprecatedMember, loc, member, owner);
         }
         Ok(member)
     }

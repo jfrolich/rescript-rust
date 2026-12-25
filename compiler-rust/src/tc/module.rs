@@ -26,7 +26,8 @@ pub struct Structure {
 pub struct ModuleItem {
     pub name: Name,
     pub loc: u32,
-    /// Its own attributes have `@deprecated`.
+    /// Its own attributes have `@deprecated`, whose text the caller gives to
+    /// [`Scopes::deprecate`].
     pub deprecated: bool,
     /// Its place is not ghost, so it is reported when nobody uses it.
     pub arm: bool,
@@ -116,19 +117,20 @@ impl Scopes {
 
     /// `open M` or `open! M` after [`Scopes::use_module`] (`open_signature`,
     /// compiler/ml/env.ml:2018-2048): what `M` is, and when it has members a
-    /// layer of them. `root` is `ForeignTypes::module_spelling`'s. `report`
+    /// layer of them. `modules` ends with `M`. `root` is `ForeignTypes::module_spelling`'s. `report`
     /// says that the open is not `open!` and has a place. It can warn, now or
     /// later, when also one of 33, 44 and 45 is on.
     ///
     /// Answers the shape; a functor and an abstract module are not opened.
     pub fn open_module(
         &mut self,
-        found: Found,
+        modules: &[Found],
         loc: u32,
         root: u32,
         report: bool,
         source: &mut dyn UnitSource,
     ) -> Result<ModuleShape, PathError> {
+        let (&found, before) = modules.split_last().expect("a path has a component");
         let shape = self.module_shape(found.item, source)?;
         if let ModuleShape::Structure(table) = shape {
             let report = report
@@ -136,7 +138,9 @@ impl Scopes {
                     .iter()
                     .any(|&number| self.warning_sets.on(number));
             let flags = if report { 0 } else { OPEN_OVERRIDE };
+            let path = self.path_row(before, found);
             let open = self.open(table, loc, root, flags);
+            self.opens[open as usize].path = path;
             if report {
                 self.arm_open(open);
             }
@@ -347,8 +351,10 @@ mod tests {
 
     fn open(s: &mut Scopes, text: &str, loc: u32, report: bool) {
         let path = path(s, text);
-        let found = s.use_module(&path, loc, &mut Vec::new(), &mut NoUnits);
-        let shape = s.open_module(found.unwrap(), loc, NONE, report, &mut NoUnits);
+        let mut modules = Vec::new();
+        s.use_module(&path, loc, &mut modules, &mut NoUnits)
+            .unwrap();
+        let shape = s.open_module(&modules, loc, NONE, report, &mut NoUnits);
         assert!(matches!(shape, Ok(ModuleShape::Structure(_))));
     }
 
@@ -644,6 +650,51 @@ mod tests {
         s.finish();
         let warned: Vec<_> = s.warnings.iter().map(|w| w.a).collect();
         assert_eq!(warned, [private.0, inner.0]);
+    }
+
+    /// `f08.res` of the slice's OCaml programs: `K.K2.v` for a name that two
+    /// opens lead to, `Al.v` through an alias, whichever way it is found.
+    #[test]
+    fn a_warning_has_the_path_of_the_opens() {
+        let (mut s, _) = unit();
+        let k = s.enter_structure();
+        let k2 = s.enter_structure();
+        let v = value(&mut s, "v");
+        s.deprecate(v, "deep", false);
+        let table = s.leave_structure(k2);
+        let made = item(&mut s, "K2", 0, false);
+        s.bind_module(made, table);
+        let table = s.leave_structure(k);
+        let made = item(&mut s, "K", 0, false);
+        s.bind_module(made, table);
+        let mut said = Vec::new();
+        let mut says = |s: &mut Scopes, text: &str| {
+            let names = path(s, text);
+            let mut modules = Vec::new();
+            let found = s
+                .lookup_path(Namespace::Value, &names, &mut modules, &mut NoUnits)
+                .unwrap();
+            let key = key(s, "v", Namespace::Value);
+            s.use_path(&modules, found, key, 0);
+            let mut at = s.warnings.last().expect("deprecated").b;
+            let mut names = Vec::new();
+            while at != NONE {
+                let row = s.paths[at as usize];
+                names.insert(0, s.names.text(row.name).to_string());
+                at = row.parent;
+            }
+            said.push(names.join("."));
+        };
+        says(&mut s, "K.K2.v");
+        open(&mut s, "K", 1, false);
+        open(&mut s, "K2", 2, false);
+        says(&mut s, "v");
+        says(&mut s, "K2.v");
+        alias(&mut s, "Al", "K2").unwrap();
+        says(&mut s, "Al.v");
+        open(&mut s, "Al", 3, false);
+        says(&mut s, "v");
+        assert_eq!(said, ["K.K2.v", "K.K2.v", "K.K2.v", "Al.v", "Al.v"]);
     }
 
     /// Modules one in another, each with a name of the one around it.
