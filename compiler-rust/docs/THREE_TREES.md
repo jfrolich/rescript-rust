@@ -6498,14 +6498,14 @@ statements out of the node's vector into the pool of lists in flight,
 each with its row from the table, and `set_body` moves them back into
 the same vector, which kept its capacity (nothing is allocated in the
 arena): one step and one move a statement in each direction, 2 + 2n
-steps a list (`a_list_taken_and_put_back_costs_two_steps_a_statement_at_any_width`).
+steps a list (`a_list_taken_and_put_back_costs_two_steps_at_any_width` now holds what replaced it).
 The pool is cleared a unit and not before, so a replay that takes
 every list once leaves each statement in it three times (as built, as
 taken, as listed again) unless T6v changes the form: either a compound
 statement keeps its lists as lists until the seal, as a function
 literal does, or the pool reuses the slots of a list that was put
-back. That is T6v's decision, with the application's measurement; this
-turn states the cost and tests it. `bodies` of a `switch` is the
+back. That is T6v's decision; this turn states the cost and tests it.
+(T6v took the first: "What T6v needs", (c). Both are O(1) now.) `bodies` of a `switch` is the
 number of its actions and `body` takes the list of one, so an action
 has to be a block: `JsStmt::switch` says so and a debug build of rows
 asserts it; every test of the lowering passes with the assertion (592).
@@ -8725,25 +8725,26 @@ first.** The builder has no row to give it, so generic tests cannot pass it.
 
 **(c) Bodies in `emit/` that are not complete.**
 
-- `Builder::substitute` (`emit/builder.rs`) panics at a function literal. Rows
-  enter it, so it has to walk the body by header.
+- `Builder::substitute` (`emit/builder.rs`) replaces in the expressions of the
+  statement itself, not in its lists or in a function literal. That is the reach
+  of `JsStmt::substitute_parameters`, which takes its place; the export fold, the
+  caller of `JsStmt::substitute`, goes.
 - `S::value` (`emit/builder.rs`) gives `None` for a labelled `while`; `value_of`
   gives its test.
-- `Builder::take_body` twice gives an empty list the second time and says
-  nothing; `set_body` accepts an empty list that was never taken. It needs a mark,
-  as `List::TAKEN` is for a literal.
-- `take_body` and `set_body` move every statement into the pool and back. A
-  compound statement that keeps its lists as lists until the seal would not
-  ("T6r: the naming replay behind the interface", decision 15). Decide it with a
-  measurement.
+- *Done.* A compound statement keeps its lists as lists until the seal:
+  `Builder::nested` holds them, and the block or the clause names its entry
+  (`block_at`). `take_body` and `set_body` are O(1) and leave `List::TAKEN`, so a
+  list taken twice, or put back without being taken, panics. Measured on the 1,087
+  outputs of `tests/tests` and the runtime without a source map: the lowering takes
+  101,926 statements out of such lists and puts 102,604 back, moves that are gone;
+  the one move into the node is the seal's instead of the constructor's.
 - `Builder::optional` (`emit/builder_shape.rs`) writes the name
   `Primitive_option`. In a unit with a module of its own of that name the import
   is `Primitive_option$1`: the name has to come from the entry of
   `Lowered::modules` (`lower/mod.rs`, `State::modules`), through
   `Printed::modules`.
-- `Builder::reserve` reserves neither `members` nor `aliases`. `Builder::declare`
-  pushes an alias for every declaration of a variable by a variable, and one
-  reader asks (`JsStmt::alias_at`, `lower/export.rs`): measure what it costs.
+- `Builder::reserve` does not reserve `members`. (The table of aliases is
+  deleted: only the export fold read it.)
 - `Builder::while_`, `break_`, `continue_`, `for_range` and `for_of` take a label by
   id. The text of the lowering's label is known only at the end
   (`lower/label.rs`, `symbolic_label`, `finish_labels`): give the seal the id and
@@ -9744,7 +9745,7 @@ without an allocation in a warm builder
 | sequences nested left, and right | 3,007 | 30,007 |
 | chains nested left | 5 | 5 |
 | chains nested right | 1,006 | 10,006 |
-| `else if` | 5,006 | 50,006 |
+| `else if` | 6,007 | 60,007 |
 | blocks nested | 1,005 | 10,005 |
 | dead declarations that are their value | 5,000 | 50,000 |
 | functions nested, two statements each | 8,996 | 89,996 |

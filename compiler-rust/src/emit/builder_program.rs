@@ -22,7 +22,7 @@
 //! The functions named `write_*` replace what a constructor wrote by its
 //! print form. The seal calls them, once a node, with the decision it took;
 //! no walk of the builder enters a node after that.
-use super::builder::{Builder, INHERITED, J, Kind, List, PURITY, Row, S, flag};
+use super::builder::{Builder, INHERITED, J, Kind, List, PURITY, Row, S, block_at, flag};
 use super::builder_shape::{Scalar, is_row, property_key};
 use super::raw::{RawClass, RawContext};
 use super::{Unsupported, literal, raw};
@@ -136,12 +136,6 @@ pub(super) fn is_same_import(left: &Expression<'_>, right: &Expression<'_>) -> b
         }
         _ => false,
     }
-}
-
-/// Whether `statement` is the `break` a clause ends with: no statement of
-/// the lowering's list. O(1).
-pub(super) fn ends_case(statement: &Statement<'_>) -> bool {
-    matches!(statement, Statement::BreakStatement(node) if node.node_id.get() == NodeId::DUMMY)
 }
 
 /// Statements.
@@ -388,7 +382,7 @@ impl<'a> Builder<'a> {
     }
 
     /// `switch (scrutinee) { ... }`. Each clause has one block of `actions`,
-    /// whose statements become the clause's; an empty one without a `break`
+    /// whose list becomes the clause's; an empty one without a `break`
     /// falls into the next clause. `header` is the lowering's id of the
     /// clauses, `string` the `aux` of [`Kind::Switch`]. One step, one per
     /// clause, and the bytes of its literal. Panics when an action is no block or there are not as
@@ -407,13 +401,18 @@ impl<'a> Builder<'a> {
         for (index, case) in cases.enumerate() {
             let action = self.take(actions, index);
             flags |= action.row.flags;
-            let Statement::BlockStatement(block) = action.stmt else { panic!("an action of a switch that is no block") };
+            assert!(action.row.kind == Kind::Block, "an action of a switch that is no block");
+            let list = block_at(&action.stmt, 0).expect("the list of a block");
+            let Statement::BlockStatement(block) = action.stmt else { unreachable!("a block") };
+            // The `break` alone: the seal puts the statements before it.
             let mut body = block.unbox().body;
             if case.breaks {
                 body.push(Statement::new_break_statement(SPAN, None, &self.ast));
             }
             let test = case.test.map(|test| self.scalar(test));
-            clauses.push(SwitchCase::new(SPAN, test, body, &self.ast));
+            let clause = SwitchCase::new(SPAN, test, body, &self.ast);
+            clause.node_id.set(NodeId::from_usize(list as usize));
+            clauses.push(clause);
         }
         self.steps += clauses.len() as u64;
         let stmt = Statement::new_switch_statement(SPAN, scrutinee.expr, clauses, &self.ast);
@@ -428,9 +427,9 @@ impl<'a> Builder<'a> {
         assert!(handler.is_some() || finaliser.is_some(), "a try without a handler or a finaliser");
         let mut flags = 0;
         let mut block = |b: &mut Self, list| {
-            let (body, of_list) = b.drain(list);
+            let (block, of_list) = b.block_node(list);
             flags |= of_list;
-            ArenaBox::new_in(BlockStatement::new(SPAN, body, &b.ast), &b.ast)
+            ArenaBox::new_in(block, &b.ast)
         };
         let body = block(self, body);
         let payload = handler.map_or(0, |(exception, _)| exception + 1);
@@ -631,7 +630,7 @@ impl<'a> Builder<'a> {
             let binding = self.let_(Some(self.declarator(this, Some(value))), 1);
             body.statements.push(Statement::VariableDeclaration(ArenaBox::new_in(binding, &self.ast)));
         }
-        let (statements, _) = self.drain(list);
+        let statements = self.statements_of(list);
         if body.statements.is_empty() {
             body.statements = statements;
         } else {
