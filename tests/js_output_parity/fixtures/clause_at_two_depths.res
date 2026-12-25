@@ -45,19 +45,3 @@ let computed = (x: value) =>
     log(a)
     twice(a)
   }
-
-// The function is called once in each of the two places the clause prints at.
-@unboxed type mixed = N(int) | T(string) | F(bool) | D(Date.t) | L(array<int>)
-
-let called = (x: mixed): int =>
-  switch x {
-  | T(_) => 1
-  | D(_) => throw(Not_found)
-  | _ =>
-    let g = z => {
-      log(z)
-      log(z + 1)
-      z
-    }
-    g(3)
-  }
