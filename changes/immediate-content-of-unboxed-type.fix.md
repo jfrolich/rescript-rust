@@ -1,0 +1,1 @@
+- Compare values of an unboxed type whose content is another unboxed type of an `int`, a `bool` or a variant of constants with `===`, and accept `@immediate` on it, as the OCaml compiler does.

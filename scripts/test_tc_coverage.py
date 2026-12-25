@@ -2,7 +2,8 @@
 import tempfile
 import unittest
 from pathlib import Path
-from tc_coverage import CHECKED, answers, compare, counts, read_counts, read_units
+from tc_coverage import (CHECKED, COMPILED, answers, compare, counts, differing, outputs,
+                         read_counts, read_units)
 
 
 def declined(reason, *units):
@@ -18,6 +19,40 @@ class CoverageTests(unittest.TestCase):
         units = answers("debug: tc-checked a.res\n" + declined("Open", "b.res"))
         self.assertEqual(units, {"a.res": CHECKED, "b.res": "Open"})
         self.assertEqual(counts(units), {"Open": 1})
+
+    def test_a_compiled_unit_was_checked(self):
+        units = answers("debug: tc-checked a.res\ndebug: tc-compiled a.res\ndebug: tc-checked b.res")
+        self.assertEqual(units, {"a.res": COMPILED, "b.res": CHECKED})
+        self.assertEqual(counts(units), {})
+        self.assertRaises(ValueError, answers, "debug: tc-compiled a.res\n" + declined("Open", "a.res"))
+
+    def test_a_unit_the_rest_refuses_fails(self):
+        self.assertRaisesRegex(ValueError, "refused by the rest: a.res why", answers,
+                               "debug: tc-checked a.res\ndebug: tc-left a.res why")
+
+    def test_a_unit_that_is_no_longer_compiled_fails(self):
+        for now in (CHECKED, "Open"):
+            self.assertEqual(compare(self.BEFORE, {"d": COMPILED}, "test", {"d": now}),
+                             ([("d", COMPILED, now)], []))
+        self.assertEqual(self.compare({**self.UNITS, "d": COMPILED}), ([], ["Checked -> Compiled: 1"]))
+
+    def test_the_javascript_of_a_unit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory).resolve()
+            (project / "rescript.json").write_text(
+                '{"package-specs": [{"module": "commonjs", "suffix": ".cjs", "in-source": false},'
+                ' {"module": "esmodule", "suffix": ".mjs", "in-source": true}]}')
+            files = outputs(project, project / "src/A.res")
+            self.assertEqual(files, [project / "lib/js/src/A.cjs", project / "src/A.mjs"])
+            for path in files:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"1")
+            ours = {path: path.read_bytes() for path in files}
+            self.assertEqual(differing(ours), [])
+            files[1].write_bytes(b"2")
+            self.assertEqual(differing(ours), files[1:])
+            files[0].unlink()
+            self.assertEqual(differing(ours), files)
 
     def test_reruns_count_once(self):
         self.assertEqual(counts(answers(declined("Open", "a.res", "a.res"))), {"Open": 1})

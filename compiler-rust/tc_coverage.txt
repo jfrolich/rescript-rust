@@ -21,10 +21,10 @@ tests/tests Include 31
 tests/tests InlineRecord 7
 tests/tests Interface 22
 tests/tests Loop 10
-tests/tests Module 206
-tests/tests ModuleType 48
+tests/tests Module 211
+tests/tests ModuleType 49
 tests/tests ObjectType 1
-tests/tests Open 240
+tests/tests Open 247
 tests/tests PolyType 1
 tests/tests PrivateType 3
 tests/tests Raw 2

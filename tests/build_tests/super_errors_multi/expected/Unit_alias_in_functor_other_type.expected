@@ -1,0 +1,16 @@
+We've found a bug for you!
+  /.../fixtures/Unit_alias_in_functor_other_type/Alias_user.res:2:18-4:1
+
+  1 │ module type Of_m = module type of Alias_holder.M
+  2 │ module X: Of_m = {
+  3 │   type t = Named(string)
+  4 │ }
+  5 │ 
+
+  Signature mismatch:
+  
+  Actual declaration (/.../fixtures/Unit_alias_in_functor_other_type/Alias_user.res:3:3-24):
+    type t = Named(string)
+  
+  Expected declaration (/.../fixtures/Unit_alias_in_functor_other_type/Alias_target.res:1:1-22):
+    type t = Alias_target.t = Named(string)

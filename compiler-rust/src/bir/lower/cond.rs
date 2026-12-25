@@ -183,6 +183,12 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         let Probed::Out(mut out) = child else {
             return child;
         };
+        // compiler/core/js_output.ml:82-86 output_as_block: a branch that is
+        // one block is opened. The right operand of a short circuit is not
+        // (compiler/core/lam_compile.ml:1291).
+        if !matches!(cx.cont, Cont::Value(_)) {
+            self.unnest(out.stmts.start);
+        }
         match cx.cont {
             // 3.7: the value of the right operand is assigned by the rule.
             Cont::Value(_) => {}
@@ -490,8 +496,9 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         Probed::Out(self.output(start, value, Finished::False))
     }
 
-    /// Rows R1 to R3 on the two runs that assign `target`. Cost:
-    /// `if_statement`'s, or O(1) when both branches are one assignment.
+    /// Rows R1 to R3 on the two runs that assign `target`. Cost: O(1) when
+    /// both branches are one assignment, else `if_output`'s in R3, which
+    /// leaves what follows a guard in place, and `if_statement`'s in R1, R2.
     fn assigning_conditional(
         &mut self,
         cont: Cont,
@@ -532,10 +539,11 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 self.statements.fill(parts.head - 1, declaration);
             }
             // R3, C:5018 compile_test_assignment_block.
-            (_, merged) => {
-                let statement = self.assignment_statement(target, merged);
+            (_, Ok(value)) => {
+                let statement = self.js.assign(&mut self.arena, target, value);
                 self.place(parts.head, statement);
             }
+            (_, Err((test, yes, no))) => self.if_output(parts, test, yes, no),
         }
         Probed::Out(self.output(parts.start, None, Finished::False))
     }
@@ -630,8 +638,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// nodes of a strict value released.
     fn effect_run(&mut self, cx: Cx, branch: Probed<B>) -> Option<Span> {
         match branch {
-            // B:1565 unnest_block has nothing to do here: no producer of an
-            // effect output leaves one block as its only statement.
+            // `conditional_child` opened a block that is the only statement.
             Probed::Out(out) => Some(out.stmts),
             Probed::Free(free) => {
                 // The other branch has statements. A branch whose value has no

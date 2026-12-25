@@ -9571,6 +9571,29 @@ compiler from the source shown; `ext` and `later` are externals.
    type r = {a: int, b: bool}
    let f = (x: r) => switch x { | {a: 2, b: true} => 1 | {a: 1, ...s as z} => 0 }
    ```
+16. *The default action of an unboxed variant in two clauses of one `switch`.*
+   One clause is the action, the default is an `if` that ends in a jump and then
+   the action again. Both are one scope, so OCaml declares a variable of the
+   action twice ("Identifier 'match' has already been declared"). Both lowerings
+   make the one of the default a variable of its own, printed `match$1`. The
+   text differs only where both declarations are printed: when a later pass
+   drops them or splits a record into its fields, it is OCaml's. A function
+   declared twice so is not inlined, as in OCaml, which counts the uses of both;
+   inlined, both would declare its parameters in the one scope
+   (`tests/build_tests/untagged_default_scope`,
+   `tests/js_output_parity/fixtures/branch_blocks.res`).
+
+   ```rescript
+   @unboxed type v = N(int) | T(string) | B(bool) | D(Date.t) | A(array<int>)
+   let f = (x, y: unit => v) => {
+     let r = switch x {
+     | T(_) => 1
+     | D(_) => throw(Not_found)
+     | _ => switch y() { | T(_) => 3 | N(_) => 4 | _ => 5 }
+     }
+     r + 1
+   }
+   ```
 
 One form is OCaml's own wrong answer and is kept: every printer and both
 lowerings write OCaml's text. *A field matched with `?` in one case and without
@@ -9755,6 +9778,18 @@ but for the three cases at the end of 8
 
     ```rescript
     let f = () => { let param = (call(), 2, 3); let (p, _, _) = param; let (_, q, r) = param; [p, q, r] }
+    ```
+17. *Two cases that return the same number, one as an `int` and one as a
+    constructor with that `@as`.* OCaml tests `x === "b" || x === "a"` below, both
+    printers here `x === "a" || x === "b"`. The value is the same. The two cases
+    need one type, so it takes an `%identity` cast; with two plain integers the
+    text is OCaml's.
+
+    ```rescript
+    external cast: 'a => 'b = "%identity"
+    type n = | @as(1) N1 | @as(0) N0
+    let f = (x: [#a | #b | #c | #d]) =>
+      switch x { | #c => 1 | #b => 0 | #a => (cast(N0): int) | _ => 2 }
     ```
 
 #### T6d: statements, functions, JSX and the program

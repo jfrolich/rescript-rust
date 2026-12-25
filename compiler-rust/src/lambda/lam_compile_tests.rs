@@ -20,7 +20,7 @@ pub(super) use crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pa
 
 /// The tail-call inlining pass on a module that assigns no variable.
 pub(super) fn apply_js_tailcall_inline_pass(deps: DepsProgram) -> DepsProgram {
-    crate::lambda::js_pass_tailcall_inline::apply_js_tailcall_inline_pass(deps, &Default::default())
+    crate::lambda::js_pass_tailcall_inline::apply_js_tailcall_inline_pass(deps, &Default::default(), &Default::default())
 }
 
 /// The substitution and dead-mark pass on a module that assigns no variable.
@@ -4796,7 +4796,7 @@ fn lassign_expression_lowers_to_statement_prelude_and_unit_value() {
         print_stmts(&compiler.j, &compiled.prelude),
         "cell = cell + 1 | 0;"
     );
-    expect_dump!(dump::expr(&compiler.j, compiled.expr), "undefined");
+    expect_dump!(dump::expr(&compiler.j, compiled.expr), "unit");
 }
 
 #[test]
