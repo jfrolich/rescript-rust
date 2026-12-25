@@ -6,34 +6,46 @@
 //! closures capture bindings, so accesses from nested functions remain
 //! eligible. Analysis is separate from rewriting so a failed eligibility
 //! check cannot partially transform the term.
+//!
+//! An access names a field by its position in the type. OCaml's block has an
+//! element for each; a sparse record is written out to that first.
 
 use crate::context::IdGenerator;
 use crate::ident::Ident;
 use crate::lambda::TagInfo;
 use crate::lambda::arena::{Lam, LamArena, Node};
 use crate::lambda::lam_analysis::no_side_effects;
-use crate::lambda::lam_compat::LetKind;
+use crate::lambda::lam_compat::{FieldDbgInfo, LetKind};
+use crate::lambda::lam_constant::Constant;
 use crate::lambda::lam_primitive::Primitive;
+use crate::lambda::lam_tag_info::SparseFields;
 use crate::lambda::lam_util::refine_let;
+use crate::name::Name;
 use crate::parser::ast::MutableFlag;
 
 #[derive(Clone, Copy, Default)]
 struct FieldUse {
     read: bool,
     written: bool,
+    /// The field's name in a record, from a read.
+    name: Option<Name>,
 }
 
 /// The direct field access `lam` makes of `block`.
 enum Access {
-    Read(i32),
+    Read(i32, Option<Name>),
     Write(i32, Lam),
 }
 
 fn access_of(a: &LamArena, block: &Ident, lam: Lam) -> Option<Access> {
     let (primitive, args, _) = a.as_prim(lam)?;
     match (primitive, args) {
-        (Primitive::Pfield(index, _), [v]) if a.as_var(*v).is_some_and(|v| v == *block) => {
-            Some(Access::Read(*index))
+        (Primitive::Pfield(index, info), [v]) if a.as_var(*v).is_some_and(|v| v == *block) => {
+            let name = match info {
+                FieldDbgInfo::Record { name } => Some(*name),
+                _ => None,
+            };
+            Some(Access::Read(*index, name))
         }
         (Primitive::Psetfield(index, _), [v, value])
             if a.as_var(*v).is_some_and(|v| v == *block) =>
@@ -55,9 +67,10 @@ fn analyze(a: &LamArena, block: &Ident, uses: &mut [FieldUse], lam: Lam) -> bool
         Node::Var(id) => a.ident(id) != *block,
         Node::Assign { id, value } => a.ident(id) != *block && analyze(a, block, uses, value),
         _ => match access_of(a, block, lam) {
-            Some(Access::Read(index)) => {
+            Some(Access::Read(index, name)) => {
                 if valid_field(uses, index) {
                     uses[index as usize].read = true;
+                    uses[index as usize].name = name;
                     true
                 } else {
                     false
@@ -101,7 +114,7 @@ fn discard_value(a: &mut LamArena, value: Lam, body: Lam) -> Lam {
 
 fn rewrite(a: &mut LamArena, block: &Ident, fields: &[Ident], uses: &[FieldUse], lam: Lam) -> Lam {
     match access_of(a, block, lam) {
-        Some(Access::Read(index)) => a.var(fields[index as usize]),
+        Some(Access::Read(index, _)) => a.var(fields[index as usize]),
         Some(Access::Write(index, value)) => {
             let value = rewrite(a, block, fields, uses, value);
             let index = index as usize;
@@ -149,8 +162,38 @@ fn fields_for_block(
         .collect()
 }
 
+/// The initializers and the variables of a sparse record by position in the
+/// type, as [`fields_for_block`] has them for OCaml's block: `None` for a field
+/// that is not written, with a variable of its own only when it is read. One
+/// step per field of the type.
+fn write_out(
+    a: &mut LamArena,
+    id_gen: &IdGenerator,
+    block: &Ident,
+    info: &TagInfo,
+    sparse: &SparseFields,
+    initializers: &[Lam],
+    uses: &[FieldUse],
+) -> (Vec<Lam>, Vec<Ident>) {
+    let names = info.record_fields().expect("a sparse block is a record");
+    let mut written = sparse.positions.iter().zip(names).zip(initializers).peekable();
+    let none = a.const_(Constant::none());
+    uses.iter()
+        .enumerate()
+        .map(|(position, use_)| {
+            let (init, name) = match written.next_if(|((at, _), _)| **at as usize == position) {
+                Some(((_, (name, _)), &init)) => (init, Some(name.as_str())),
+                None => (none, use_.name.map(Name::as_str)),
+            };
+            let field = name.map_or(*block, |name| id_gen.create(format!("{}_{}", block.name(), name)));
+            (init, field)
+        })
+        .unzip()
+}
+
 /// `Lam_pass_sroa.replace`: `None` when the block is used other than by
-/// direct field access.
+/// direct field access. Cost: one step per node of `body`, read once, and one
+/// per field of the type.
 fn replace(
     a: &mut LamArena,
     id_gen: &IdGenerator,
@@ -159,14 +202,18 @@ fn replace(
     initializers: &[Lam],
     body: Lam,
 ) -> Option<Lam> {
-    if initializers.is_empty() {
+    let count = info.sparse().map_or(initializers.len(), |sparse| sparse.count);
+    if count == 0 {
         return None;
     }
-    let mut uses = vec![FieldUse::default(); initializers.len()];
+    let mut uses = vec![FieldUse::default(); count];
     if !analyze(a, block, &mut uses, body) {
         return None;
     }
-    let fields = fields_for_block(id_gen, block, info, initializers.len());
+    let (initializers, fields) = match info.sparse() {
+        Some(sparse) => write_out(a, id_gen, block, info, sparse, initializers, &uses),
+        None => (initializers.to_vec(), fields_for_block(id_gen, block, info, count)),
+    };
     let mut body = rewrite(a, block, &fields, &uses, body);
     // `bind_fields` recurses before binding: the last field is innermost.
     for (index, &init) in initializers.iter().enumerate().rev() {

@@ -10,7 +10,7 @@ use crate::lambda::lam_hit::hit_variable;
 use crate::lambda::lam_pass_collect::element_of_lambda;
 use crate::lambda::lam_primitive::Primitive;
 use crate::lambda::lam_stats::{Element, IdKind, IdentTable};
-use crate::lambda::lam_tag_info::TagInfo;
+use crate::lambda::lam_tag_info::{FieldAt, TagInfo};
 
 /// `is_safe_to_alias` (lam_util.ml:79-98).
 fn is_safe_to_alias(a: &LamArena, lam: Lam) -> bool {
@@ -148,15 +148,13 @@ pub fn field_flatten_get(
             let Some((Primitive::Pmakeblock(tag, _), args, _)) = a.as_prim(*block) else {
                 unreachable!("a sparse record is a block")
             };
-            let (Some(fields), FieldDbgInfo::Record { name }) = (tag.record_fields(), info) else {
-                return fallback(a);
-            };
-            match fields.iter().position(|(field, _)| field == name) {
-                Some(at) => match element_of_lambda(a, args[at]) {
+            match tag.field_at(i, args.len()) {
+                FieldAt::Written(at) => match element_of_lambda(a, args[at]) {
                     Element::SimpleForm(l) => l,
                     Element::Na => fallback(a),
                 },
-                None => a.const_(Constant::none()),
+                FieldAt::NotWritten => a.const_(Constant::none()),
+                FieldAt::Missing => fallback(a),
             }
         }
         Some(IdKind::Constant(c)) => {
@@ -177,7 +175,7 @@ pub fn field_flatten_get(
                                     .filter(|c| !c.is_allocating())
                                     .cloned(),
                                 // Not written, see `SparseRecord`.
-                                None => tag_info.is_sparse().then(Constant::none),
+                                None => tag_info.sparse().map(|_| Constant::none()),
                             }
                         }
                         _ => None,

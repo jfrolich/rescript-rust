@@ -3282,7 +3282,7 @@ fired. "After the flip" is the file of phase B.
 | J-M2 | `nullish_eq(a, neq, l, r)`, `int_eq` | `jm2_nullish_strict_comparison`, `jm2_int_equality` | `rules_m.rs` |
 | J-M3 to J-M8, J-M10, J-M13 | `to_int32`, `int_or`, `int_add(a, subtract, l, r)`, `int_mul`, `int_pow`, `int_lsl`, `int_lsr`, `int_xor`, `int_and`, `bnot`, `int_div(a, check, l, r)`, `int_mod` | the `jm*` function of the same row | `rules_m.rs` |
 | J-M9 | `typeof_` | `jm9_typeof` | `rules_m.rs` |
-| J-M11 | `project(a, e, field, index) -> Result<E, E>`, `poly_var(a, e, payload)` | `jm11_projection`, `jm11_poly_var_access` | `rules_m.rs` |
+| J-M11 | `project(a, e, index) -> Result<E, E>`, `poly_var(a, e, payload)` | `jm11_projection`, `jm11_poly_var_access` | `rules_m.rs` |
 | J-M12 | `template` | `jm12_interpolated_template` | `rules_m.rs` |
 | J-M14 | `effect(a, e)`: stages the one statement of a value used for its effect; the seal splits a comma | `jm14_push_effect_expression`; `jm14_push_s_exp` has no call in `bir/lower` and is not ported | `rules_s.rs` |
 
@@ -8364,11 +8364,11 @@ it marks the declarations nothing uses. The new side of check mode runs no
 **(b) The substitution** is one of a node by a leaf, so depth and kind make no
 difference: the site names the reference, its owner is the read. An element is
 found by position in a dense table (`Projections::elements`); no table is keyed
-by a variable. A sparse record is the exception the pass has too: its position
-is that of the field's *name* among the written ones, so its names are put in a
-table once, at the first read of a field; a field of the type that is not written
-is `undefined`, as OCaml's block has it. A read of the literal itself has the same
-rule where it is built (`jm11_projection`, js_exp_make.ml:565).
+by a variable. A sparse record keeps the position in the type of each field it
+writes: `TagInfo::field_at` answers which element a position names, that the field
+is not written, and then the read is `undefined`, as OCaml's block has it, or that
+there is no such field. Every reader by position asks it. A read of the literal
+itself has the same rule where it is built (`jm11_projection`, js_exp_make.ml:565).
 
 - *Every element is classified before any read is replaced.* The pass looks at
   an element as it was written: `y[0]` in `let x = [y[0], b]` is no variable,

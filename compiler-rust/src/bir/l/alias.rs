@@ -26,7 +26,7 @@ use crate::bir::*;
 use crate::lambda::LamLoc;
 use crate::lambda::lam_compat::{Comparison, FieldDbgInfo};
 use crate::lambda::lam_primitive::{Mutable, Primitive};
-use crate::lambda::lam_tag_info::TagInfo;
+use crate::lambda::lam_tag_info::{FieldAt, TagInfo};
 
 /// `simpl` has its own arms for applications, primitives, conditionals and
 /// string switches (lam_pass_remove_alias.rs:158-220); everything else is
@@ -115,7 +115,8 @@ pub(crate) enum Entry {
         len: u32,
     },
     /// `SparseRecord` (lam_stats.rs): the elements from `start` of the pool,
-    /// one per field of the `Pmakeblock` record `tag`, found by name.
+    /// one per written field of the `Pmakeblock` record `tag`, found by
+    /// `TagInfo::field_at`.
     Sparse {
         /// First element.
         start: u32,
@@ -267,7 +268,7 @@ impl Table {
     fn block(&mut self, b: &Bir, primitive: PrimId, args: &[NodeId]) -> Entry {
         let start = self.elems.len() as u32;
         self.elems.extend(args.iter().map(|x| element(b, *x)));
-        if matches!(&b.primitive(primitive).primitive, Primitive::Pmakeblock(tag, _) if tag.is_sparse()) {
+        if matches!(&b.primitive(primitive).primitive, Primitive::Pmakeblock(tag, _) if tag.sparse().is_some()) {
             return Entry::Sparse { start, tag: primitive };
         }
         Entry::Block {
@@ -668,15 +669,12 @@ impl Pass {
                         let Primitive::Pmakeblock(tag, _) = &e.bir().primitive(tag).primitive else {
                             unreachable!("a sparse record is a block")
                         };
-                        match (tag.record_fields(), info) {
-                            (Some(fields), FieldDbgInfo::Record { name }) => {
-                                match fields.iter().position(|(field, _)| *field == name) {
-                                    Some(at) => self.table.elements(start, fields.len() as u32).get(at).copied(),
-                                    // `None`, the element of OCaml's block.
-                                    None => Some(Elem::Const(optional_none(e))),
-                                }
-                            }
-                            _ => None,
+                        let len = tag.record_fields().map_or(0, <[_]>::len);
+                        match tag.field_at(i, len) {
+                            FieldAt::Written(at) => self.table.elements(start, len as u32).get(at).copied(),
+                            // `None`, the element of OCaml's block.
+                            FieldAt::NotWritten => Some(Elem::Const(optional_none(e))),
+                            FieldAt::Missing => None,
                         }
                     }
                     _ => unreachable!("matched above"),
@@ -716,7 +714,7 @@ impl Pass {
                 // A field that a sparse record does not write.
                 let absent = matches!((e.bir().constant(c), info),
                     (Constant::Block { tag, .. }, FieldDbgInfo::Record { name })
-                        if tag.is_sparse()
+                        if tag.sparse().is_some()
                             && tag.record_fields().is_some_and(|fields| fields.iter().all(|(field, _)| *field != name)));
                 let picked = match e.bir().constant(c) {
                     _ if absent => Some(optional_none(e)),
@@ -1296,17 +1294,17 @@ mod tests {
     }
 
     /// A record that holds two of its twenty fields: `last`, at position 19
-    /// of the type and 1 of the block, is found by its name, and the field at
+    /// of the type and 1 of the block, is found, and the field at
     /// position 1 of the type is `undefined`, not the block's element there.
     #[test]
-    fn a_field_of_a_sparse_record_is_found_by_its_name() {
+    fn a_field_of_a_sparse_record_is_found_by_its_position_in_the_type() {
         for constant in [false, true] {
             for (index, name) in [(0, "first"), (1, "absent"), (19, "last")] {
                 let mut a = LamArena::new();
                 let (b, y) = (id("b", 1), id("y", 2));
                 let tag = TagInfo::Record(Box::new(crate::lambda::lam_tag_info::RecordTag {
                     fields: vec![("first".into(), false), ("last".into(), false)],
-                    logical_field_count: Some(20),
+                    sparse: Some(crate::lambda::lam_tag_info::SparseFields { count: 20, positions: vec![0, 19] }),
                     mutable_flag: crate::parser::ast::MutableFlag::Immutable,
                     array: false,
                 }));

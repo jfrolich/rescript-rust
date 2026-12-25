@@ -15,7 +15,7 @@ use crate::lambda::lam_arity::Arity;
 use crate::lambda::lam_compat::{FieldDbgInfo, LetKind};
 use crate::lambda::lam_compile_context::RecFlag;
 use crate::lambda::lam_pass_alpha_conversion::alpha_conversion;
-use crate::lambda::lam_pass_collect::{ExternalArityResolver, Query, collect_info, get_arity};
+use crate::lambda::lam_pass_collect::{ExternalArityResolver, Query, collect_info, element_of_lambda, get_arity};
 use crate::lambda::lam_pass_deep_flatten::deep_flatten;
 use crate::lambda::lam_pass_exits::simplify_exits;
 use crate::lambda::lam_pass_lets_dce::simplify_lets;
@@ -750,6 +750,23 @@ fn append_aliases(a: &mut LamArena, lam: Lam, aliases: &[(Ident, Lam)]) -> Lam {
     }
 }
 
+/// `arity` of each element of the `Pmakeblock` `block`, by the position of its
+/// field in the type, which is what a reader has; a field that a sparse record
+/// does not write is the constant `None` in OCaml's block. One step per field
+/// of the type.
+fn arities_by_position(a: &LamArena, block: Lam, arity: impl FnMut(Lam) -> Arity) -> Vec<Arity> {
+    let Some((Primitive::Pmakeblock(tag, _), args, _)) = a.as_prim(block) else {
+        unreachable!("the arities of a term that is not a block")
+    };
+    let elements = args.iter().copied().map(arity);
+    let Some(sparse) = tag.sparse() else { return elements.collect() };
+    let mut arities = vec![Arity::non_function(); sparse.count];
+    for (&position, arity) in sparse.positions.iter().zip(elements) {
+        arities[position as usize] = arity;
+    }
+    arities
+}
+
 /// `.cmj` export arities, from `Lam_stats_export.values_of_export`
 /// (lam_stats_export.ml:32-49) over the final metadata.
 pub fn cmj_export_arities(
@@ -800,6 +817,17 @@ pub fn cmj_export_arities(
                     .collect();
                 arities.insert(name, CmjExportArity::Submodule(items));
             }
+            // An `ImmutableBlock` in OCaml, so an element that is no variable,
+            // constant or member of a module has no arity.
+            Some(IdKind::SparseRecord(block)) => {
+                let items = arities_by_position(a, *block, |lam| match element_of_lambda(a, lam) {
+                    Element::Na => Arity::na(),
+                    Element::SimpleForm(lam) => {
+                        get_arity(a, &meta.ident_tbl, lam, Query::Read, external_arity)
+                    }
+                });
+                arities.insert(name, CmjExportArity::Submodule(items));
+            }
             _ => {
                 let value = match a.as_var(arg) {
                     Some(id) => bindings
@@ -809,13 +837,10 @@ pub fn cmj_export_arities(
                         .unwrap_or(arg),
                     None => arg,
                 };
-                if let Some((Primitive::Pmakeblock(_, Mutable::Immutable), args, _)) =
-                    a.as_prim(value)
-                {
-                    let items = args
-                        .iter()
-                        .map(|lam| get_arity(a, &meta.ident_tbl, *lam, Query::Read, external_arity))
-                        .collect();
+                if let Some((Primitive::Pmakeblock(_, Mutable::Immutable), ..)) = a.as_prim(value) {
+                    let items = arities_by_position(a, value, |lam| {
+                        get_arity(a, &meta.ident_tbl, lam, Query::Read, external_arity)
+                    });
                     arities.insert(name, CmjExportArity::Submodule(items));
                 }
             }

@@ -1,0 +1,1 @@
+- A record type with 20 or more fields, some optional and not written by a literal: a function in an exported literal is called with the right arguments from another module, and a mutable field of a local record is read and written where the type has it, not a neighbour of it.

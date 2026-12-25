@@ -65,7 +65,7 @@ pub(crate) fn kind_of_lambda_block(a: &LamArena, block: Lam) -> IdKind {
     let Some((Primitive::Pmakeblock(tag, _), xs, _)) = a.as_prim(block) else {
         unreachable!("kind of a term that is not a block")
     };
-    if tag.is_sparse() {
+    if tag.sparse().is_some() {
         return IdKind::SparseRecord(block);
     }
     IdKind::ImmutableBlock(xs.iter().map(|x| element_of_lambda(a, *x)).collect())

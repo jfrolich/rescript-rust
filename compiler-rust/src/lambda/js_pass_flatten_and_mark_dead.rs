@@ -17,6 +17,7 @@ use crate::js_ir::build::{exp as E, expression_has_no_side_effects, stmt as S};
 use crate::js_ir::op::{IdentInfo, MutableFlag, UsedStats};
 use crate::js_ir::walk::{Mapper, map_expression_children, map_statement_children};
 use crate::lambda::TagInfo;
+use crate::lambda::lam_tag_info::FieldAt;
 use crate::lambda::lam_compat::LetKind;
 
 use super::js_exp_make::int_literal;
@@ -305,9 +306,8 @@ impl Substitute<'_> {
     /// The item of a literal in `substitution` that `x[i]` or `x.f` names, with
     /// `x` and the position; no item for a field the literal does not write,
     /// which is `undefined`. Cost: for any other object one node read, and one
-    /// lookup when it is a variable; the position and the field's name are read
-    /// only for a variable that is bound to a literal, and the name is compared
-    /// with the fields of one that holds only the written fields.
+    /// lookup when it is a variable; for one that is bound to a literal that of
+    /// `TagInfo::field_at`.
     fn item_of_literal(&self, j: &JsArena, kind: ExprKind) -> Option<(Option<Expr>, Ident, i32)> {
         let (ExprKind::ArrayIndex(object, _) | ExprKind::StaticIndex(object, ..)) = kind else {
             return None;
@@ -317,9 +317,9 @@ impl Substitute<'_> {
         };
         let id = j.ident(id);
         let literal = *self.substitution.get(&id)?;
-        let (field, index) = match kind {
-            ExprKind::ArrayIndex(_, index) => (None, int_literal(j, index)?),
-            ExprKind::StaticIndex(_, field, pos) => (Some(field), pos.get()?),
+        let index = match kind {
+            ExprKind::ArrayIndex(_, index) => int_literal(j, index)?,
+            ExprKind::StaticIndex(_, _, pos) => pos.get()?,
             _ => unreachable!("an item or a field"),
         };
         let ExprKind::CamlBlock(items, MutableFlag::Immutable, tag) = j.ek(literal) else {
@@ -328,22 +328,12 @@ impl Substitute<'_> {
         // OCaml takes the element at the position, whatever the field is
         // named: a switch arm may read a constructor of another shape
         // (js_pass_flatten_and_mark_dead.ml:297-317).
-        let at = usize::try_from(index).ok()?;
-        let position = match (j.tag(tag), field) {
-            // A block that holds only the written fields of a record: the
-            // position is that of the record type, and a field that is not
-            // written is the `undefined` OCaml's block holds there.
-            (TagInfo::Record(record), Some(field)) if record.logical_field_count.is_some() => {
-                let name = j.text(field);
-                match record.fields.iter().position(|(written, _)| written == name) {
-                    Some(position) => position,
-                    None if Some(at) < record.logical_field_count => return Some((None, id, index)),
-                    None => return None,
-                }
-            }
-            _ => at,
+        let position = match j.tag(tag).field_at(index, j.exprs(items).len()) {
+            FieldAt::Written(position) => position,
+            FieldAt::NotWritten => return Some((None, id, index)),
+            FieldAt::Missing => return None,
         };
-        let item = *j.exprs(items).get(position)?;
+        let item = j.exprs(items)[position];
         is_simple_substituted_index_value(j, item).then_some((Some(item), id, index))
     }
 }

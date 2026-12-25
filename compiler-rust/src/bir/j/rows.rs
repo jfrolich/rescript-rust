@@ -918,11 +918,10 @@ impl Js for Rows {
         &mut self,
         a: &mut Pools,
         value: E,
-        field: Option<&str>,
-        index: Option<i32>,
+        index: i32,
     ) -> Result<E, E> {
         self.steps += 1;
-        norm::jm11_projection(a, value.0, field, index)
+        norm::jm11_projection(a, value.0, index)
             .map(E)
             .ok_or(value)
     }

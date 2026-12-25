@@ -583,18 +583,18 @@ fn the_rules_that_may_decline_give_the_value_back() {
                 r.push(item);
             }
             let array = r.array(&mut u.b, mark, 0);
-            let field = r.project(&mut u.b, array, None, Some(1)).expect("a pure literal");
+            let field = r.project(&mut u.b, array, 1).expect("a pure literal");
             assert_eq!(r.int(&u.b, Rows::of(&field)), Some(2));
             let x = r.var(&mut u.b, u.x);
-            let x = r.project(&mut u.b, x, None, Some(0)).expect_err("a variable has no field");
+            let x = r.project(&mut u.b, x, 0).expect_err("a variable has no field");
             assert_eq!(r.var_of(&u.b, Rows::of(&x)), Some(u.x));
         },
         |u| {
             let items = [plain::int(&mut u.b, 1), plain::int(&mut u.b, 2)];
             let array = plain::node(&mut u.b, View::JArray { values: &items }, 0);
-            assert!(norm::jm11_projection(&mut u.b, array, None, Some(1)).is_some());
+            assert!(norm::jm11_projection(&mut u.b, array, 1).is_some());
             let x = var(&mut u.b, u.x);
-            assert!(norm::jm11_projection(&mut u.b, x, None, Some(0)).is_none());
+            assert!(norm::jm11_projection(&mut u.b, x, 0).is_none());
         },
     );
     // J-M0: a variable is dropped whole; a call is kept.

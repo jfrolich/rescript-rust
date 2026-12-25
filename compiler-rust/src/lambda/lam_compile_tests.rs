@@ -4532,7 +4532,7 @@ fn js_flatten_and_mark_dead_materializes_strictopt_identity_optional_record_fiel
                                             ("x".to_string(), true),
                                             ("y".to_string(), true),
                                         ],
-                                        logical_field_count: None,
+                                        sparse: None,
                                         mutable_flag: crate::parser::ast::MutableFlag::Immutable,
                                     },
                                 ))),
@@ -4555,7 +4555,7 @@ fn js_flatten_and_mark_dead_materializes_strictopt_identity_optional_record_fiel
 
     expect_dump!(
         dump::block(&deps.program.arena, &deps.program.block),
-        "Block{let[Strict] x_name = OptionalBlock[true](\"test\"); let[Strict] x_x = OptionalBlock[true](\"test\"); let[StrictOpt,DeadPure] x = CamlBlock[Immutable, Record(RecordTag { fields: [(\"id\", true), (\"name\", true), (\"title\", true), (\"className\", true), (\"x\", true), (\"y\", true)], logical_field_count: None, mutable_flag: Immutable, array: false })](undefined, x_name, undefined, undefined, x_x, undefined)}"
+        "Block{let[Strict] x_name = OptionalBlock[true](\"test\"); let[Strict] x_x = OptionalBlock[true](\"test\"); let[StrictOpt,DeadPure] x = CamlBlock[Immutable, Record(RecordTag { fields: [(\"id\", true), (\"name\", true), (\"title\", true), (\"className\", true), (\"x\", true), (\"y\", true)], sparse: None, mutable_flag: Immutable, array: false })](undefined, x_name, undefined, undefined, x_x, undefined)}"
     );
 }
 
@@ -4597,7 +4597,7 @@ fn js_flatten_and_mark_dead_materializes_strict_identity_optional_record_fields_
                                             ("exportStatus".to_string(), true),
                                             ("instantPlayerEligible".to_string(), true),
                                         ],
-                                        logical_field_count: None,
+                                        sparse: None,
                                         mutable_flag: crate::parser::ast::MutableFlag::Immutable,
                                     },
                                 ))),
@@ -4620,7 +4620,7 @@ fn js_flatten_and_mark_dead_materializes_strict_identity_optional_record_fields_
 
     expect_dump!(
         dump::block(&deps.program.arena, &deps.program.block),
-        "Block{let[Strict] story_exportStatus = OptionalBlock[true](\"IDLE\"); let[Strict] story_instantPlayerEligible = OptionalBlock[true](true); let[Strict,DeadPure] story = CamlBlock[Immutable, Record(RecordTag { fields: [(\"pk\", false), (\"exportStatus\", true), (\"instantPlayerEligible\", true)], logical_field_count: None, mutable_flag: Immutable, array: false })](\"STORY#id\", story_exportStatus, story_instantPlayerEligible)}"
+        "Block{let[Strict] story_exportStatus = OptionalBlock[true](\"IDLE\"); let[Strict] story_instantPlayerEligible = OptionalBlock[true](true); let[Strict,DeadPure] story = CamlBlock[Immutable, Record(RecordTag { fields: [(\"pk\", false), (\"exportStatus\", true), (\"instantPlayerEligible\", true)], sparse: None, mutable_flag: Immutable, array: false })](\"STORY#id\", story_exportStatus, story_instantPlayerEligible)}"
     );
 }
 
@@ -4647,7 +4647,7 @@ fn js_flatten_and_mark_dead_binds_the_elements_of_an_alias_of_constants_like_oca
                                             ("xx".to_string(), false),
                                             ("yy".to_string(), false),
                                         ],
-                                        logical_field_count: None,
+                                        sparse: None,
                                         mutable_flag: crate::parser::ast::MutableFlag::Immutable,
                                     },
                                 )))), &mut j),
@@ -4655,7 +4655,7 @@ fn js_flatten_and_mark_dead_binds_the_elements_of_an_alias_of_constants_like_oca
                             crate::lambda::lam_tag_info::RecordTag {
                                 array: false,
                                 fields: vec![("a".to_string(), false), ("b".to_string(), false)],
-                                logical_field_count: None,
+                                sparse: None,
                                 mutable_flag: crate::parser::ast::MutableFlag::Immutable,
                             },
                         )))), &mut j)),
@@ -4670,7 +4670,7 @@ fn js_flatten_and_mark_dead_binds_the_elements_of_an_alias_of_constants_like_oca
 
     expect_dump!(
         dump::block(&deps.program.arena, &deps.program.block),
-        "Block{let[Strict] v_a = OptionalBlock[true](3); let[Strict] v_b = CamlBlock[Immutable, Record(RecordTag { fields: [(\"xx\", false), (\"yy\", false)], logical_field_count: None, mutable_flag: Immutable, array: false })](2, 3); let[Alias,DeadPure] v = CamlBlock[Immutable, Record(RecordTag { fields: [(\"a\", false), (\"b\", false)], logical_field_count: None, mutable_flag: Immutable, array: false })](v_a, v_b)}"
+        "Block{let[Strict] v_a = OptionalBlock[true](3); let[Strict] v_b = CamlBlock[Immutable, Record(RecordTag { fields: [(\"xx\", false), (\"yy\", false)], sparse: None, mutable_flag: Immutable, array: false })](2, 3); let[Alias,DeadPure] v = CamlBlock[Immutable, Record(RecordTag { fields: [(\"a\", false), (\"b\", false)], sparse: None, mutable_flag: Immutable, array: false })](v_a, v_b)}"
     );
 }
 
@@ -4747,7 +4747,7 @@ fn top_level_record_field_assignments_on_pure_fresh_literals_collapse_to_rhs_eff
                         TagInfo::Record(Box::new(crate::lambda::lam_tag_info::RecordTag {
                             array: false,
                             fields: vec![("x".to_string(), false)],
-                            logical_field_count: None,
+                            sparse: None,
                             mutable_flag: crate::parser::ast::MutableFlag::Mutable,
                         })),
                         Mutable::Immutable,
@@ -5220,7 +5220,7 @@ fn lowers_record_pfield_from_pure_caml_block_directly_like_ocaml() {
                     crate::lambda::lam_tag_info::RecordTag {
                         array: false,
                         fields: vec![("d".to_string(), false)],
-                        logical_field_count: None,
+                        sparse: None,
                         mutable_flag: crate::parser::ast::MutableFlag::Immutable,
                     },
                 ))),
@@ -5780,7 +5780,7 @@ fn recursive_array_record_binding_starts_as_an_empty_array() {
                 Primitive::Pmakeblock(
                     TagInfo::Record(Box::new(crate::lambda::lam_tag_info::RecordTag {
                         fields: vec![("0".to_string(), false), ("1".to_string(), false)],
-                        logical_field_count: None,
+                        sparse: None,
                         mutable_flag: crate::parser::ast::MutableFlag::Immutable,
                         array: true,
                     })),

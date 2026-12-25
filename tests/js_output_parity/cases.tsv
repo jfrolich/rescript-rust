@@ -120,3 +120,4 @@ tests/js_output_parity/fixtures/last_loops_three.res
 tests/js_output_parity/fixtures/last_loops_and_expression.res	
 tests/js_output_parity/fixtures/last_loops_in_try.res	
 tests/js_output_parity/fixtures/nullable_arguments.res	
+tests/js_output_parity/fixtures/sparse_records	

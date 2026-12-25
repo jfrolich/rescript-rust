@@ -22,6 +22,7 @@ use crate::bir::{JsPayload, NodeId, VarFlags, VarId};
 use crate::emit::row::{Kind, flag};
 use crate::js_ir::op::UsedStats;
 use crate::lambda::TagInfo;
+use crate::lambda::lam_tag_info::FieldAt;
 use crate::name::Name;
 
 /// The declaration of an immutable block literal. 16 bytes.
@@ -59,8 +60,7 @@ pub(crate) struct Projected {
     /// References to their variables, one step each.
     pub projected_sites: usize,
     /// Functions passed to find where a read stands, nodes passed to find
-    /// the JSX tag around it, and fields put in the table of a sparse
-    /// record: one step each.
+    /// the JSX tag around it: one step each.
     pub projected_climbed: usize,
     /// Reads that became an element.
     pub projected_reads: usize,
@@ -93,10 +93,6 @@ pub(crate) struct Projections {
     /// Per position of the block in hand whether an assignment writes it. Empty
     /// for a block nothing writes to, almost every one.
     written: Vec<bool>,
-    /// The elements of one sparse record by the name of the field: a name has
-    /// no index in it, and its position is that of the type.
-    fields: hashbrown::HashTable<u32>,
-    hasher: ahash::RandomState,
     spelling: String,
     pub(crate) done: Projected,
 }
@@ -220,11 +216,10 @@ impl Projections {
     /// where OCaml's program does not run"). So the targets are found first.
     ///
     /// Cost: one step per reference, which is read twice, and what [`project`]
-    /// states for a recursive block, for a sparse record and for JSX.
+    /// states for a recursive block and for JSX.
     fn replace<B: JsStmt>(&mut self, js: &mut B, a: &mut Pools, at: usize, last: u32) {
         let Block { var, first, .. } = self.blocks[at];
         let head = a.js_scope.as_ref().expect("lowering scope").site_heads[var.index()];
-        let mut sparse = Sparse::Unread;
         self.written.clear();
         let mut next = head;
         while next != 0 {
@@ -232,7 +227,7 @@ impl Projections {
             let Some(row) = row else { continue };
             let reference = row.node.0;
             if js.read_is_target(a, reference)
-                && let Some((position, _)) = self.read(js, a, at, &mut sparse, reference)
+                && let Some((position, _)) = self.read(js, a, at, reference)
                 && !self.stays(js, a, at, site, row)
             {
                 let position = position as usize;
@@ -248,7 +243,7 @@ impl Projections {
             self.done.projected_sites += 1;
             let Some(row) = row else { continue };
             let reference = row.node.0;
-            let Some((position, element)) = self.read(js, a, at, &mut sparse, reference) else { continue };
+            let Some((position, element)) = self.read(js, a, at, reference) else { continue };
             if self.written.get(position as usize) == Some(&true) || js.read_is_target(a, reference) {
                 continue;
             }
@@ -267,35 +262,27 @@ impl Projections {
 
     /// The position that the read around `reference` names in the block `at`,
     /// and the element there: none for a field a sparse record does not write.
-    /// `None` when it reads nothing the block has. Cost: O(1), [`sparse`] at
-    /// the first read of a field, and [`field`] per read of one of a sparse
-    /// record.
-    ///
-    /// [`sparse`]: Projections::sparse
-    /// [`field`]: Projections::field
-    fn read<B: JsStmt>(&mut self, js: &B, a: &Pools, at: usize, sparse: &mut Sparse, reference: u32) -> Option<(u32, Option<u32>)> {
+    /// `None` when it reads nothing the block has. Cost: that of
+    /// [`TagInfo::field_at`].
+    fn read<B: JsStmt>(&self, js: &B, a: &Pools, at: usize, reference: u32) -> Option<(u32, Option<u32>)> {
         let Block { var, len, .. } = self.blocks[at];
-        let read = js.read_of(a, reference)?;
         // The position, whatever the name: a `switch` can read a constructor
         // of another shape (ml:297-317).
-        let position = match read {
+        let position = match js.read_of(a, reference)? {
             Read::Index(index) => index,
             Read::Field(_, position) => position.get()?,
         };
+        let field = js
+            .declared_block(a, var, |js, a, block| {
+                a.block_tag(js.info_of(a, block).expect("a block literal has a tag")).field_at(position, len as usize)
+            })
+            .expect("the declaration of a block with elements");
         let position = u32::try_from(position).ok()?;
-        let mut element = position;
-        if let Read::Field(label, _) = read {
-            if *sparse == Sparse::Unread {
-                *sparse = self.sparse(js, a, var);
-            }
-            if let Sparse::Of(count) = *sparse {
-                match self.field(js, a, var, label) {
-                    None if position < count => return Some((position, None)),
-                    found => element = found?,
-                }
-            }
+        match field {
+            FieldAt::Written(element) => Some((position, Some(index(element)))),
+            FieldAt::NotWritten => Some((position, None)),
+            FieldAt::Missing => None,
         }
-        (element < len).then_some((position, Some(element)))
     }
 
     /// Whether the read around the reference `row` is one the pass does not replace:
@@ -400,35 +387,6 @@ impl Projections {
         }
         found == IN_TAG
     }
-
-    /// Whether the block of `var` holds only the written fields of a record,
-    /// and its fields by name then (`TagInfo::is_sparse`). Cost: O(1), one
-    /// step per field of a sparse one.
-    fn sparse<B: JsStmt>(&mut self, js: &B, a: &Pools, var: VarId) -> Sparse {
-        let Projections { fields, hasher, done, .. } = self;
-        js.declared_block(a, var, |js, a, block| {
-            let TagInfo::Record(record) = a.block_tag(js.info_of(a, block).expect("a block literal has a tag")) else { return Sparse::Full };
-            let Some(count) = record.logical_field_count else { return Sparse::Full };
-            fields.clear();
-            for (at, (name, _)) in record.fields.iter().enumerate() {
-                done.projected_climbed += 1;
-                let hash = hasher.hash_one(name.as_str());
-                fields.insert_unique(hash, index(at), |&at| hasher.hash_one(record.fields[at as usize].0.as_str()));
-            }
-            Sparse::Of(index(count))
-        })
-        .expect("the declaration of a block with elements")
-    }
-
-    /// The position of the field `label` in the sparse record of `var`, which
-    /// [`Projections::sparse`] read last. Cost: one lookup of the name.
-    fn field<B: JsStmt>(&self, js: &B, a: &Pools, var: VarId, label: crate::bir::StrId) -> Option<u32> {
-        js.declared_block(a, var, |js, a, block| {
-            let TagInfo::Record(record) = a.block_tag(js.info_of(a, block)?) else { return None };
-            let text = a.text(label);
-            self.fields.find(self.hasher.hash_one(text), |&at| record.fields[at as usize].0 == text).copied()
-        })?
-    }
 }
 
 /// The site at `next` in the chain of its variable, and its row when it is a
@@ -438,16 +396,6 @@ fn site(a: &Pools, next: &mut u32, last: u32) -> (u32, Option<Site>) {
     let row = a.js_scope.as_ref().expect("lowering scope").sites[site as usize];
     *next = row.next;
     (site, (site < last && row.node != NodeId(u32::MAX)).then_some(row))
-}
-
-/// What the block in hand is as a record.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Sparse {
-    Unread,
-    /// Every element stands at the position of its field.
-    Full,
-    /// The written fields of a type of so many.
-    Of(u32),
 }
 
 /// What a read of the element `item` becomes (`is_simple_block_binding_item`,
