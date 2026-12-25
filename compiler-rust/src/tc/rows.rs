@@ -1741,6 +1741,30 @@ impl Checker {
         found
     }
 
+    /// What the row of `ty` ends in (`row_of_type`, compiler/ml/btype.ml:199-210): of a
+    /// variant its row variable, of an object what is after its fields, now.
+    /// `None` for any other type, which is not expanded. 1 step a tag or a field.
+    pub fn row_end(&mut self, ty: Ty) -> Option<Ty> {
+        let ty = self.g.repr(ty);
+        let node = self.g.nodes[ty.0 as usize];
+        if let Some((_, more)) = self.read_row(node, |_, _| {}) {
+            return Some(more);
+        }
+        if self.field_descriptor(node) != ExtraDescriptor::Object {
+            return None;
+        }
+        let mut rest = self.g.repr(self.g.lists[node.b as usize]);
+        loop {
+            #[cfg(test)]
+            super::steps::tick();
+            let node = self.g.nodes[rest.0 as usize];
+            let ExtraDescriptor::Field { .. } = self.field_descriptor(node) else {
+                return Some(rest);
+            };
+            rest = self.g.repr(self.g.lists[node.b as usize + 1]);
+        }
+    }
+
     /// The object or the polymorphic variant `node` is, as the reason a
     /// declaration declines for that has one below a parameter: its parts have no
     /// place of their own, so none is found again by its index (R6b). O(1).

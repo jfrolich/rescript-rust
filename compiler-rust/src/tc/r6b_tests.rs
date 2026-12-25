@@ -18,6 +18,16 @@ use super::walk_tests::linear as walk_linear;
 
 /// Whether OCaml accepts each.
 const PROGRAMS: &[(&str, bool)] = &[
+    // Bounded static.
+    ("type t = private [< #a > #a]", false),
+    // Parameter variance none.
+    ("type t<'a> = private [> #a('a)]\ntype u<+'a> = array<t<'a>>", false),
+    // Covariant use of unannotated.
+    ("type t<'a> = private [> #a('a)]\ntype u<+'a> = {x: t<'a>}", false),
+    // Plus but contra.
+    ("type t<+'a> = private [> #a('a => int)]", false),
+    // Free variable.
+    ("type t = private [> #a('b)]", false),
     // Rec object.
     ("type rec t = {\"x\": t}", true),
     // Rec variant.
@@ -549,6 +559,66 @@ const PATTERNS: &[(&str, Option<(ErrorKind, &str)>)] = &[
     ("type p = {x: int}\nlet f = x => switch x { | #a({x: 1}) => 1 | #a({x: _}) => 2 | #b => 3 }", None),
 ];
 
+/// Fixed types (decision 143) and the values made of them, as [`EXPRESSIONS`].
+const FIXED: &[(&str, Option<(ErrorKind, &str)>)] = &[
+    // Name used.
+    ("type t = private [> #a | #b(int)]\ntype r = {s: t}\nlet f = r => switch r.s { | #a => 1 | _ => 2 }\nlet g = r => r.s", None),
+    // Match two.
+    ("type t = private [> #a | #b(int)]\ntype r = {s: t}\nlet f = r => switch r.s { | #a => 1 | #z => 3 | _ => 2 }", Some((ErrorKind::PatternTypeClash, "3:39-40"))),
+    // Make one.
+    ("type t = private [> #a]\ntype r = {s: t}\nlet f = {s: #a}", None),
+    // Object.
+    ("type t = private {..\"x\": int}\ntype r = {s: t}\nlet f = r => r.s[\"x\"]", None),
+    // Object missing.
+    ("type t = private {..\"x\": int}\ntype r = {s: t}\nlet f = r => r.s[\"y\"]", Some((ErrorKind::UndefinedMethod, "3:14-16"))),
+    // Bounded.
+    ("type t = private [< #a | #b > #a]\ntype r = {s: t}\nlet f = r => switch r.s { | #a => 1 | #b => 2 }", None),
+    // Upper only.
+    ("type t = private [< #a | #b]\ntype r = {s: t}\nlet f = r => switch r.s { | #a => 1 }", None),
+    // Parameter.
+    ("type t<'a> = private [> #a('a)]\ntype r = {s: t<int>}\nlet f = r => switch r.s { | #a(x) => x | _ => 2 }", None),
+    // Parameter variance plus.
+    ("type t<+'a> = private [> #a('a)]", None),
+    // Covariant use of annotated.
+    ("type t<+'a> = private [> #a('a)]\ntype u<+'a> = {x: t<'a>}", None),
+    // Recursive.
+    ("type rec t = private [> #a(t)]\ntype r = {s: t}\nlet f = r => r.s", None),
+    // Recursive group.
+    ("type rec t = private [> #a(u)] and u = {\"k\": t}\ntype r = {s: t}\nlet f = r => switch r.s { | #a(u) => u[\"k\"] | _ => r.s }", None),
+    // Inherited.
+    ("type s = [#a | #b]\ntype t = private [> s | #c]\ntype r = {s: t}\nlet f = r => switch r.s { | #a => 1 | _ => 2 }", None),
+    // Two private.
+    ("type t = private [> #a]\ntype u = private [> #a]\ntype r = {t: t, u: u}\nlet f = r => {t: r.u, u: r.u}", Some((ErrorKind::ExprTypeClash, "4:18-20"))),
+    // Same private.
+    ("type t = private [> #a]\ntype r = {t: t, u: t}\nlet f = r => {t: r.u, u: r.t}", None),
+    // A coercion from.
+    ("type t = private [> #a]\ntype r = {t: t}\nlet f = r => switch (r.t :> [> #a | #b]) { | #a => 1 | _ => 2 }", Some((ErrorKind::NotSubtype, "3:22-39"))),
+    // Name of a row type.
+    ("type t = private [> #a]\ntype u = t\ntype r = {u: u}\nlet f = r => switch r.u { | #a => 1 | _ => 2 }", None),
+    // Object write.
+    ("type t = private {..@set \"x\": int}\ntype r = {s: t}\nlet f = r => r.s[\"x\"] = 1", None),
+    // Object write read only.
+    ("type t = private {..\"x\": int}\ntype r = {s: t}\nlet f = r => r.s[\"x\"] = 1", Some((ErrorKind::ObjectFieldNotMutable, "3:14-25"))),
+    // Unused.
+    ("type t0 = private [> #a]\nlet x = 1", None),
+    // A row type, coerced out.
+    ("type t = private [> #a]\ntype r = {s: t}\nlet f = r => (r.s :> [> #a])", Some((ErrorKind::RowTypeInSignature, "3:5"))),
+    // A row type, coerced inside.
+    ("type t = private [> #a]\ntype r = {s: t}\nlet f = r => { let y = (r.s :> [> #a]); 1 }", None),
+    // A row type, as.
+    ("type t = private [> #a]\ntype r = {s: t}\nlet f = r => switch r.s { | #a as y => y | _ => #a }", None),
+    // A row type, object.
+    ("type t = private {..\"x\": int}\ntype r = {s: t}\nlet f = r => (r.s :> {..\"x\": int})", Some((ErrorKind::RowTypeInSignature, "3:5"))),
+    // A row type, two values.
+    ("type t = private [> #a]\ntype r = {s: t}\nlet g = r => (r.s :> [> #a])\nlet f = r => (r.s :> [> #a])", Some((ErrorKind::RowTypeInSignature, "3:5"))),
+    // A row type, shadowed value.
+    ("type t = private [> #a]\ntype r = {s: t}\nlet f = r => (r.s :> [> #a])\nlet f = 1", None),
+    // A row type, with a weak one.
+    ("type t = private [> #a]\ntype r = {s: t}\nlet f = r => (r.s :> [> #a])\nlet g = {contents: []}", Some((ErrorKind::RowTypeInSignature, "3:5"))),
+    // A row type, weak first.
+    ("type t = private [> #a]\ntype r = {s: t}\nlet g = {contents: []}\nlet f = r => (r.s :> [> #a])", Some((ErrorKind::RowTypeInSignature, "4:5"))),
+];
+
 /// OCaml's verdict, error and place, and today's types, with and without a
 /// variable for each type nothing is known of.
 fn as_ocaml(programs: &[(&str, Option<(ErrorKind, &str)>)]) {
@@ -577,6 +647,11 @@ fn expressions_have_ocamls_verdict_and_todays_types() {
 #[test]
 fn patterns_have_ocamls_verdict_and_todays_types() {
     as_ocaml(PATTERNS);
+}
+
+#[test]
+fn fixed_types_have_ocamls_verdict_and_todays_types() {
+    as_ocaml(FIXED);
 }
 
 /// Every seed alike by today's checker and by the new one, as

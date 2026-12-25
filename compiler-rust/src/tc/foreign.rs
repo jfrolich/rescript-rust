@@ -856,6 +856,17 @@ impl ForeignTypes {
         if body.0 == NONE {
             return Ok(());
         }
+        // A private type whose row ends in its `t#row` expands like a public one
+        // (`has_constr_row`, compiler/ml/env.ml:1038-1042). (R6b)
+        if info.flags & PRIVATE != 0
+            && let Some(end) = c.row_end(body)
+            && let end = c.g.nodes[end.0 as usize]
+            && end.tag() == CONSTR
+        {
+            c.types.set_row_owner(end.a, row.type_index);
+            let flags = &mut c.types.rows[row.type_index as usize].flags;
+            *flags = *flags & !PRIVATE | ABBREV;
+        }
         let manifest = capture_manifest(c, &self.params, body, NONE);
         c.types.rows[row.type_index as usize].manifest = manifest;
         Ok(())

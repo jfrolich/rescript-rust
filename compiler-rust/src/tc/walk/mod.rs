@@ -243,6 +243,8 @@ pub enum ErrorKind {
     /// `#...t` and `...t`.
     NotAVariantType,
     TypeParamsNotSupported,
+    /// A value has the `t#row` of a fixed type in its type. `a`: its binder.
+    RowTypeInSignature,
 }
 
 /// Why the walk refused the unit: 12 bytes. What the error says of the types

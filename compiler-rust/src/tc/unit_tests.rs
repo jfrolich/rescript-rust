@@ -94,7 +94,7 @@ const BOTH: &[(&str, Says)] = &[
     ("type tNN = | @as(1) A", Scan(Declined::VariantRuntime)),
     ("type tNN = int = A | B", Scan(Declined::Reexport)),
     ("type tNN = private int", Scan(Declined::PrivateType)),
-    ("type tNN = private [> #a]", Scan(Declined::PrivateRow)),
+    ("type tNN = private ([> #a] as 'r)", Scan(Declined::PrivateRow)),
     (
         "type tNN = array<module(S)>",
         Walk(Stop::Declined(Declined::PackageType)),

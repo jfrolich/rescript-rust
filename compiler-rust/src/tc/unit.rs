@@ -7,10 +7,10 @@
 //! annotation meets comes back from the walk with a reason of the same enum.
 //! No reason has both as its judge: 10.19 has the table.
 
-use super::decl::Decls;
+use super::decl::{Decls, ROW_OF, is_fixed};
 use super::expand::TypeTable;
 use super::foreign;
-use super::graph::{Graph, NONE};
+use super::graph::{CONSTR, Graph, NONE, Ty};
 use super::name_table::Name;
 use super::names::{ModuleShape, PathError, PathErrorKind};
 use super::scope::{Binder, Found, Key, Namespace, Resolved, Scopes, UnitSource};
@@ -19,9 +19,9 @@ use super::walk::typetexp::{Annot, AnnotState};
 use super::walk::{Error, ErrorKind, WalkState, Walker};
 use super::{Declined, Stop};
 use crate::js_ir::printer::convert_ident_cow;
-use crate::parse_arena::{CoreTypeIdx, ParseArena};
+use crate::parse_arena::ParseArena;
 use crate::parser::ast::{
-    Attribute, ClosedFlag, ConstructorArguments, ConstructorDeclaration, CoreTypeDesc,
+    Attribute, ConstructorArguments, ConstructorDeclaration, CoreTypeDesc,
     PrimitiveRepr, PrivateFlag, RecFlag, SignatureItem, SignatureItemDesc, StructureItem,
     StructureItemDesc, TypeDeclaration, TypeDeclarationOrigin, TypeKind, ValueBinding,
     ValueDescription,
@@ -244,15 +244,18 @@ fn unbuilt(arena: &ParseArena, declaration: &TypeDeclaration) -> Result<(), Decl
         return Err(Declined::Reexport);
     }
     if declaration.ptype_private == PrivateFlag::Private {
-        let row = abstract_kind
-            && declaration
-                .ptype_manifest
-                .is_some_and(|root| has_row_variable(arena, root));
-        return Err(if row {
-            Declined::PrivateRow
-        } else {
-            Declined::PrivateType
+        if !is_fixed(arena, declaration) {
+            return Err(Declined::PrivateType);
+        }
+        // `t#row` would need the constraint too (typedecl.ml:1490), and a type
+        // that holds itself through its alias a name (`name_recursion`,
+        // 1474-1486).
+        let aliased = declaration.ptype_manifest.is_some_and(|root| {
+            matches!(arena.get_core_type(root).ptyp_desc, CoreTypeDesc::Ptyp_alias(_))
         });
+        if aliased || !declaration.ptype_cstrs.is_empty() {
+            return Err(Declined::PrivateRow);
+        }
     }
     match &declaration.ptype_kind {
         TypeKind::Ptype_abstract => {}
@@ -337,22 +340,6 @@ pub(super) fn changes_warnings_any(arena: &ParseArena, attributes: &[Attribute])
     attributes
         .iter()
         .any(|(name, _)| changes_warnings(arena.get_string(name.txt)))
-}
-
-/// `has_row_var` of `is_fixed_type` (compiler/ml/typedecl.ml:123-131):
-/// below its aliases the type is an open object, an open variant, or a
-/// variant with a lower bound. O(aliases), a loop.
-fn has_row_variable(arena: &ParseArena, mut root: CoreTypeIdx) -> bool {
-    loop {
-        match &arena.get_core_type(root).ptyp_desc {
-            CoreTypeDesc::Ptyp_alias(alias) => root = alias.0,
-            CoreTypeDesc::Ptyp_object(object) => return object.1 == ClosedFlag::Open,
-            CoreTypeDesc::Ptyp_variant(variant) => {
-                return variant.1 == ClosedFlag::Open || variant.2.is_some();
-            }
-            _ => return false,
-        }
-    }
 }
 
 /// What a unit is opened with (`Res_compmisc.initial_env`,
@@ -540,10 +527,12 @@ impl Worker {
                     let first = self.decls.group;
                     if self.w.weak {
                         let scope = self.c.g.level;
-                        for type_index in first..first + self.decls.group_len {
+                        // The `t#row` of the group too.
+                        let rows = self.decls.group_rows..first + self.decls.group_len;
+                        self.c.types.scoped += rows.len() as u32;
+                        for type_index in rows {
                             self.c.types.rows[type_index as usize].scope = scope;
                         }
-                        self.c.types.scoped += self.decls.group_len;
                     }
                     self.groups.push(Group {
                         item: at as u32,
@@ -591,9 +580,11 @@ impl Worker {
     /// `check_js_names ~toplevel:true` and `check_nongen_schemes` of what the
     /// unit exports (compiler/ml/typemod.ml:1860-1864): two values with one name in
     /// JavaScript are an error (`Js_name_clash`), and so is one whose type has a
-    /// variable that is not generic (`Non_generalizable`).
+    /// variable that is not generic (`Non_generalizable`). Before that one,
+    /// [`Worker::shows_row_type`].
     ///
-    /// Cost: 1 step a value, O(the names' bytes); when an item left such a
+    /// Cost: 1 step a value, O(the names' bytes); in a unit with a fixed type a
+    /// walk of each type; when an item left such a
     /// variable `Checker::closed_schema` of each. A name JavaScript cannot
     /// have, and only that, is spelled anew, which allocates.
     fn check_values(&mut self) -> Result<(), Stop> {
@@ -611,7 +602,26 @@ impl Worker {
                 return Err(self.refuse(ErrorKind::JsNameClash, binder));
             }
             *last = self.generation;
-            if self.w.weak {
+        }
+        // The inclusion in the inferred signature comes before the variables.
+        if self.decls.row_types != 0 {
+            for at in 0..self.w.exports.len() {
+                let Some(binder) = self.exported(at) else {
+                    continue;
+                };
+                let scheme = self.scopes.binders.payload[binder.0 as usize];
+                let ty = self.w.schemes[scheme as usize].ty;
+                if self.shows_row_type(ty) {
+                    return Err(self.refuse(ErrorKind::RowTypeInSignature, binder.0 as usize));
+                }
+            }
+        }
+        if self.w.weak {
+            for at in 0..self.w.exports.len() {
+                let Some(binder) = self.exported(at) else {
+                    continue;
+                };
+                let binder = binder.0 as usize;
                 let scheme = self.scopes.binders.payload[binder];
                 let ty = self.w.schemes[scheme as usize].ty;
                 if !self.c.closed_schema(ty) {
@@ -620,6 +630,37 @@ impl Worker {
             }
         }
         Ok(())
+    }
+
+    /// Whether the type of a value has a `t#row` of this unit in it, outside of `t`
+    /// itself: OCaml's inclusion of the unit in the signature inferred for it
+    /// refuses the value, whatever an interface shows (CHECKER_REWRITE.md, "R6b as
+    /// designed"). One of another unit is accepted. 1 step a node.
+    fn shows_row_type(&mut self, root: Ty) -> bool {
+        let c = &mut self.c;
+        let generation = c.fresh_marks();
+        let base = c.g.work.len();
+        c.g.work.push(root);
+        while c.g.work.len() > base {
+            let ty = c.g.work.pop().expect("above the base");
+            let ty = c.g.repr(ty);
+            if std::mem::replace(&mut c.marks[ty.0 as usize], generation) == generation {
+                continue;
+            }
+            #[cfg(test)]
+            super::steps::tick();
+            let node = c.g.nodes[ty.0 as usize];
+            if node.tag() == CONSTR && self.decls.row_of(node.a).flags & ROW_OF != 0 {
+                c.g.work.truncate(base);
+                return true;
+            }
+            let mut at = 0;
+            while let Some(child) = c.child(node, at) {
+                c.g.work.push(child);
+                at += 1;
+            }
+        }
+        false
     }
 
     /// The error `kind` of a value the unit exports. O(1).

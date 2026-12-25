@@ -84,7 +84,8 @@ fn word(kind: ErrorKind) -> &'static str {
         | ErrorKind::UncurriedArityMismatch
         | ErrorKind::JsNameClash
         | ErrorKind::UndefinedMethod
-        | ErrorKind::TypeParamsNotSupported => "other",
+        | ErrorKind::TypeParamsNotSupported
+        | ErrorKind::RowTypeInSignature => "other",
         ErrorKind::NotSubtype => "subtype",
         ErrorKind::NotAVariantType => "no variant",
     }
