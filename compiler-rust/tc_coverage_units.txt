@@ -371,9 +371,13 @@ tests/tests Checked tests/tests/src/escape_esmodule.res
 tests/tests Try tests/tests/src/esmodule_ref.res
 tests/tests Checked tests/tests/src/event_ffi.res
 tests/tests Module tests/tests/src/exception_alias.res
+tests/tests Include tests/tests/src/exception_module_named_as_unit.res
+tests/tests Open tests/tests/src/exception_module_named_as_unit_test.res
 tests/tests Open tests/tests/src/exception_raise_test.res
 tests/tests Module tests/tests/src/exception_rebind_module_path_test.res
 tests/tests Open tests/tests/src/exception_rebound_err_test.res
+tests/tests Module tests/tests/src/exception_unit.res
+tests/tests Exception tests/tests/src/exception_unit_target.res
 tests/tests Exception tests/tests/src/exception_value_test.res
 tests/tests WarningAttribute tests/tests/src/exhausted_default_test.res
 tests/tests Exception tests/tests/src/exn_rebind_unknown_test.res

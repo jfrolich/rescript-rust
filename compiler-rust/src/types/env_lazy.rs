@@ -1820,34 +1820,9 @@ impl QualifiedModuleComponents {
                 // above: do not let a TypeContext-level self-alias placeholder hide
                 // the raw component module-declaration thunk.
             }
-            for source_prefix in ctx.alias_sources_for_component_path(self.access_path.as_ref()) {
-                if let Some((id, md)) = ctx.find_qualified_module_decl(&source_prefix, name) {
-                    let selected_path =
-                        submodule_lookup_path(self.access_path.as_ref(), name, runtime_pos, &md);
-                    if module_decl_is_self_alias_for_access_path(&md, &selected_path) {
-                        continue;
-                    }
-                    // OCaml compiler/ml/env.ml:1513-1519 creates one component
-                    // table after `scrape_alias`; env.ml:1568-1578 stores both
-                    // `comp_modules` and `comp_components` thunks under that table.
-                    // A selected namespace path such as `Layout.Types` and its
-                    // flattened backing unit `Layout__Types` therefore share the
-                    // same forced env.ml:1568 module-declaration thunk. Rust has
-                    // separate component views, so reuse the backing declaration
-                    // instead of running compiler/ml/subst.ml:351-364 again.
-                    self.tables
-                        .qualified_modules
-                        .borrow_mut()
-                        .insert(name.to_string(), (id, md.clone()));
-                    ctx.register_qualified_module_decl(
-                        self.access_path.as_ref(),
-                        name,
-                        id,
-                        md.clone(),
-                    );
-                    return Some((runtime_pos, id, md));
-                }
-            }
+            // The components of a module this one is an alias of have
+            // declarations of their own: after `module type of X` an item `In`
+            // that is `module In = A.N` in `X` is written out as a signature.
         }
 
         let (id, md) = match &self.signature[idx] {
