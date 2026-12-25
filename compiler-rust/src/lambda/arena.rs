@@ -1959,7 +1959,7 @@ impl LamArena {
         )
     }
 
-    fn has_boolean_type(&self, lam: Lam) -> Option<LamLoc> {
+    pub(crate) fn has_boolean_type(&self, lam: Lam) -> Option<LamLoc> {
         let (primitive, _, loc) = self.as_prim(lam)?;
         matches!(
             primitive,
