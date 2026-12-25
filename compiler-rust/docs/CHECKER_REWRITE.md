@@ -14595,9 +14595,8 @@ The numbers follow 10.18's and 10.17's. The code: `Decls::translate`
     or a use that OCaml's own unification has changed before it is compared.
 
 **Evidence.** The oracle on the whole item text: 5,000 seeds of
-`generate_constrained` against today's checker, 1,976 accepted by both and
-3,014 refused by both. The others are counted by shape: 3
-where it is wrong (G-4, G-6), 1 and 6 that differ in which nodes are shared and
+`generate_constrained` against today's checker, 1,980 accepted by both and
+2,986 refused by both. It declines 28 that both compilers refuse, and 6 differ
 in how the argument of a constrained abbreviation is spelled.
 
 OCaml, asked once, on units with their verdicts:

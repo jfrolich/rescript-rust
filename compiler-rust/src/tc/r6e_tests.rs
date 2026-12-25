@@ -49,6 +49,7 @@ impl File {
                 File::Interface(items) => Items::from(items),
             },
             has_interface: false,
+            keep_locations: true,
             opens: Opens {
                 nopervasives: true,
                 modules: &[],

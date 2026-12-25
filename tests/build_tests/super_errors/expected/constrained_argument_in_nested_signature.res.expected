@@ -1,0 +1,11 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/constrained_argument_in_nested_signature.res[0m:[2m7:16[0m
+
+  5 [2m┆[0m module N: {
+  6 [2m┆[0m   type l = string
+  [1;31m7[0m [2m┆[0m   type u = c<[1;31ml[0m>
+  8 [2m┆[0m }
+  9 [2m┆[0m type u = c<l>
+
+  This type l = string should be an instance of type int

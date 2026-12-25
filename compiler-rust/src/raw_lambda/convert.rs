@@ -1731,6 +1731,10 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         }
     }
 
+    /// `builtins_table` (translcore.ml:251-394), and the `#` names of the
+    /// runtime. A `%` name it lacks, and that is no comparison or unified
+    /// operator, is an unknown primitive: OCaml has a string comparison, say,
+    /// only as what `%equal` becomes at that type.
     fn find_raw_primitive(&self, prim_name: &str) -> Option<Primitive> {
         match prim_name {
             "%makeref" => Some(Primitive::Pmakeblock(TagInfo::ref_tag(), Mutable::Mutable)),
@@ -1738,6 +1742,8 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                 0,
                 crate::lambda::lam_compat::SetFieldDbgInfo::RecordSet(crate::name::Name::new("contents")),
             )),
+            "%field0" => Some(Primitive::Pfield(0, FieldDbgInfo::Tuple)),
+            "%field1" => Some(Primitive::Pfield(1, FieldDbgInfo::Tuple)),
             "%identity" | "%component_identity" => Some(Primitive::Pidentity),
             "%ignore" => Some(Primitive::Pignore),
             // Direct bigint primitives (used by Js.BigInt externals)
@@ -1791,7 +1797,6 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             "%mulfloat" => Some(Primitive::Pmulfloat),
             "%divfloat" => Some(Primitive::Pdivfloat),
             "%modfloat" => Some(Primitive::Pmodfloat),
-            "%powfloat" => Some(Primitive::Ppowfloat),
             // Type-specialized int comparison primitives
             "%eq" => Some(Primitive::Pintcomp(crate::lambda::Comparison::Eq)),
             "%noteq" => Some(Primitive::Pintcomp(crate::lambda::Comparison::Neq)),
@@ -1806,16 +1811,6 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             "%lefloat" => Some(Primitive::Pfloatcomp(crate::lambda::Comparison::Le)),
             "%gtfloat" => Some(Primitive::Pfloatcomp(crate::lambda::Comparison::Gt)),
             "%gefloat" => Some(Primitive::Pfloatcomp(crate::lambda::Comparison::Ge)),
-            // Type-specialized string comparison primitives
-            "%eqstring" => Some(Primitive::Pstringcomp(crate::lambda::Comparison::Eq)),
-            "%noteqstring" => Some(Primitive::Pstringcomp(crate::lambda::Comparison::Neq)),
-            "%ltstring" => Some(Primitive::Pstringcomp(crate::lambda::Comparison::Lt)),
-            "%lestring" => Some(Primitive::Pstringcomp(crate::lambda::Comparison::Le)),
-            "%gtstring" => Some(Primitive::Pstringcomp(crate::lambda::Comparison::Gt)),
-            "%gestring" => Some(Primitive::Pstringcomp(crate::lambda::Comparison::Ge)),
-            // Type-specialized bool comparison primitives
-            "%eqbool" => Some(Primitive::Pboolcomp(crate::lambda::Comparison::Eq)),
-            "%noteqbool" => Some(Primitive::Pboolcomp(crate::lambda::Comparison::Neq)),
             // Order/min/max primitives
             "%intorder" => Some(Primitive::Pintorder),
             "%intmin" => Some(Primitive::Pintmin),
@@ -1860,18 +1855,6 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             "%unsafe_gt" => Some(Primitive::Pjscomp(crate::lambda::Comparison::Gt)),
             "%unsafe_ge" => Some(Primitive::Pjscomp(crate::lambda::Comparison::Ge)),
             "%is_nullable" => Some(Primitive::PisNullUndefined),
-            "%powint" => Some(Primitive::Ppowint),
-            // OCaml translcore.ml:377-387 maps these runtime externals to
-            // dedicated primitives before lambda conversion.
-            "%function_arity" => Some(Primitive::PfnArity),
-            "%curry_apply1" => Some(Primitive::PjsApply),
-            "%curry_apply2" => Some(Primitive::PjsApply),
-            "%curry_apply3" => Some(Primitive::PjsApply),
-            "%curry_apply4" => Some(Primitive::PjsApply),
-            "%curry_apply5" => Some(Primitive::PjsApply),
-            "%curry_apply6" => Some(Primitive::PjsApply),
-            "%curry_apply7" => Some(Primitive::PjsApply),
-            "%curry_apply8" => Some(Primitive::PjsApply),
             "%makemutablelist" => Some(Primitive::Pmakelist),
             // #-prefixed primitives (from OCaml's translcore.ml prim_table)
             "#typeof" => Some(Primitive::Ptypeof),
@@ -1879,24 +1862,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             "#null_to_opt" => Some(Primitive::PnullToOpt),
             "#nullable_to_opt" => Some(Primitive::PnullUndefinedToOpt),
             "#makemutablelist" => Some(Primitive::Pmakelist),
-            _ => {
-                // %fieldN -> Pfield(N, Fld_tuple)
-                if let Some(n_str) = prim_name.strip_prefix("%field") {
-                    if let Ok(n) = n_str.parse::<i32>() {
-                        return Some(Primitive::Pfield(n, FieldDbgInfo::Tuple));
-                    }
-                }
-                // %setfieldN -> Psetfield(N, ...)
-                if let Some(n_str) = prim_name.strip_prefix("%setfield") {
-                    if let Ok(n) = n_str.parse::<i32>() {
-                        return Some(Primitive::Psetfield(
-                            n,
-                            crate::lambda::lam_compat::SetFieldDbgInfo::RecordSet(crate::name::Name::new("")),
-                        ));
-                    }
-                }
-                None
-            }
+            _ => None,
         }
     }
 
