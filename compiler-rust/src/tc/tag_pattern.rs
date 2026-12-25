@@ -9,8 +9,8 @@
 use super::decl::{MEMBER_ARGS_SHIFT, MEMBER_RESULT, VARIANT, variable};
 use super::exhaust::matrix::{RowIs, Tag};
 use super::exhaust::{Case, close_variants};
-use super::expand::ExpandMode;
-use super::graph::{GENERIC, NONE, Node, Ty, VAR};
+use super::expand::{ABBREV, ExpandMode};
+use super::graph::{CONSTR, GENERIC, NONE, Node, TUPLE, Ty, VAR};
 use super::name_table::Name;
 use super::pattern::{
     FROM_SPREAD, Pat, PatFlow, PatKind, TAGGED, TYPE_SPREAD, constructor, is_var,
@@ -70,6 +70,33 @@ pub struct RowIndexes {
     rows: [RowIndex; 4],
     next: usize,
     generation: u32,
+    /// The last abbreviations whose uses were not expanded.
+    expanded: [Expanded; 4],
+    next_expanded: usize,
+    /// A use of an abbreviation that is not in `expanded` was met in a speculation.
+    wanted: Option<Node>,
+}
+
+/// One use `t<'a, ..>` of an abbreviation with new variables, generic, and the row
+/// it expands to. Nothing is unified with either.
+#[derive(Clone, Copy)]
+struct Expanded {
+    type_index: u32,
+    of: Node,
+    /// `Ty(NONE)`: the type is no row whose tags are all given and there.
+    row: Ty,
+}
+
+const NOT_EXPANDED: Expanded = Expanded {
+    type_index: NONE,
+    of: Node { head: 0, level: 0, a: 0, b: 0 },
+    row: Ty(NONE),
+};
+
+impl Default for Expanded {
+    fn default() -> Expanded {
+        NOT_EXPANDED
+    }
 }
 
 struct RowIndex {
@@ -119,6 +146,8 @@ impl RowIndexes {
         for row in &mut self.rows {
             row.head = Ty(NONE);
         }
+        self.expanded = [NOT_EXPANDED; 4];
+        self.wanted = None;
     }
 
     /// The index of the variant `head` as it is now. 1 step a tag not read before,
@@ -360,7 +389,8 @@ impl Checker {
     /// general way has the answer, a clash among others.
     ///
     /// O(1), the index and the lowering of a type of the tag, where `unify_row` reads
-    /// and sorts both rows.
+    /// and sorts both rows; [`Checker::tag_of_use`] for a type that was not
+    /// expanded yet.
     fn unify_tag(
         &mut self,
         indexes: &mut RowIndexes,
@@ -371,6 +401,21 @@ impl Checker {
         // An index is not told what a speculation takes back.
         if self.gadt != 0 || self.g.speculation_depth != 0 {
             return None;
+        }
+        let constant = payload.0 == NONE;
+        let expected = self.g.repr(expected);
+        if self.g.nodes[expected.0 as usize].level <= self.g.level
+            && let Some(argument) = self.tag_of_use(indexes, name, constant, expected)
+        {
+            let own = self.tag_at(slot).end;
+            let holders = self.resolve(own, RES_PRESENT, argument);
+            if !constant {
+                if let Err(clash) = self.unify(payload, argument) {
+                    return Some(Err(clash));
+                }
+                self.settle(holders, RES_PRESENT);
+            }
+            return Some(Ok(()));
         }
         let head = self.variant_of(expected)?;
         if self.g.nodes[head.0 as usize].level > self.g.level {
@@ -406,7 +451,6 @@ impl Checker {
         let node = self.g.nodes[tag.home as usize];
         let field = field_repr(&self.g, node.b, node.arity(), self.extras.row_fields[tag.field as usize]);
         let own = self.tag_at(slot).end;
-        let constant = payload.0 == NONE;
         match field.kind {
             RowFieldKind::Absent => None,
             // The end of a closed row that is all there would become `Tnil`
@@ -459,7 +503,14 @@ impl Checker {
         (name, variable): (u32, Ty),
         ty: Ty,
     ) -> Option<Ty> {
-        if self.gadt != 0 || !self.g.trail.is_empty() {
+        if self.gadt != 0 {
+            return None;
+        }
+        // What it reads is never written, so that no speculation matters.
+        if let Some(argument) = self.tag_of_use(indexes, name, variable.0 == NONE, ty) {
+            return Some(argument);
+        }
+        if !self.g.trail.is_empty() {
             return None;
         }
         let head = self.variant_of(ty)?;
@@ -478,6 +529,182 @@ impl Checker {
             RowFieldKind::Either { constant: false, .. } if !constant && !fixed => Some(variable),
             _ => None,
         }
+    }
+
+    /// The argument that the tag `name` has in `ty`, a use `t<..>` of an abbreviation
+    /// of a closed row that nothing expanded yet; `Ty(NONE)` for a `constant` one.
+    /// `None`: the general way has the answer.
+    ///
+    /// Each case of a match on a generic `t<'a>` has an instance of its own (4850),
+    /// a node; its expansion has all the tags. So the tag is looked up in one
+    /// expansion, and its argument alone is copied, with the parameters of that
+    /// expansion: they are bound to the arguments of `ty`, as `subst` does
+    /// (compiler/ml/ctype.ml:1121-1132), whatever a constraint makes of them.
+    ///
+    /// 1 step, one a parameter, and the copy of one argument; the first time for
+    /// a type, its expansion and index.
+    fn tag_of_use(
+        &mut self,
+        indexes: &mut RowIndexes,
+        name: u32,
+        constant: bool,
+        ty: Ty,
+    ) -> Option<Ty> {
+        #[cfg(test)]
+        super::steps::tick();
+        let ty = self.g.repr(ty);
+        let node = self.g.nodes[ty.0 as usize];
+        if node.tag() != CONSTR
+            || node.arity() == 0
+            || self.types.info(node.a).flags & ABBREV == 0
+            || self.find_expansion(ty, false).0 != NONE
+        {
+            return None;
+        }
+        let known = indexes.expanded.iter().find(|known| known.type_index == node.a);
+        let known = match known {
+            Some(&known) => known,
+            // An undone speculation would take its nodes back.
+            None if self.g.speculation_depth != 0 => {
+                indexes.wanted = Some(node);
+                return None;
+            }
+            None => self.expand_one_use(indexes, node),
+        };
+        if known.row.0 == NONE {
+            return None;
+        }
+        let index = indexes.of(self, known.row);
+        let tag = *index.tags.get(name as usize)?;
+        if tag.generation != index.generation {
+            return None;
+        }
+        let home = self.g.nodes[tag.home as usize];
+        let row = self.extras.row_fields[tag.field as usize];
+        let argument = field_repr(&self.g, home.b, home.arity(), row).first;
+        if constant != (argument.0 == NONE) {
+            return None;
+        }
+        if constant {
+            return Some(argument);
+        }
+        // One node of all of them, so that they are one copy.
+        let b = self.g.lists.len() as u32;
+        self.g.lists.push(argument);
+        for at in 1..=node.arity() {
+            #[cfg(test)]
+            super::steps::tick();
+            let parameter = self.g.lists[(known.of.b + at) as usize];
+            self.g.lists.push(parameter);
+        }
+        let head = TUPLE | (node.arity() + 1) << 8;
+        let all = self.g.push(Node { head, level: GENERIC, a: NONE, b });
+        let level = std::mem::replace(&mut self.g.level, node.level);
+        let copy = self.copy(all);
+        self.g.level = level;
+        let first = self.g.nodes[copy.0 as usize].b;
+        for at in 1..=node.arity() {
+            let parameter = self.g.repr(self.g.lists[(first + at) as usize]);
+            let given = self.g.repr(self.g.lists[(node.b + at) as usize]);
+            if self.g.nodes[parameter.0 as usize].tag() == VAR {
+                self.g.link(parameter, given);
+            } else if self.unify(parameter, given).is_err() {
+                return None;
+            }
+        }
+        Some(self.g.lists[first as usize])
+    }
+
+    /// After a speculation: what it had to expand is expanded once more, for the
+    /// next one. O(1), or [`Checker::expand_one_use`].
+    pub fn expand_wanted(&mut self, indexes: &mut RowIndexes) {
+        if self.g.speculation_depth == 0
+            && let Some(node) = indexes.wanted.take()
+        {
+            self.expand_one_use(indexes, node);
+        }
+    }
+
+    /// The [`Expanded`] of the type of `node`, kept in `indexes`. One expansion, its
+    /// generalization and its index.
+    #[cold]
+    fn expand_one_use(&mut self, indexes: &mut RowIndexes, node: Node) -> Expanded {
+        self.g.begin_def();
+        let b = self.g.lists.len() as u32;
+        self.g.lists.push(Ty(NONE));
+        for _ in 0..node.arity() {
+            #[cfg(test)]
+            super::steps::tick();
+            let parameter = variable(&mut self.g);
+            self.g.lists.push(parameter);
+        }
+        let of = Node { head: CONSTR | node.arity() << 8, level: self.g.level, a: node.a, b };
+        let ty = self.g.push(of);
+        let row = self.variant_of(ty);
+        self.g.end_def();
+        let mut known = Expanded { type_index: node.a, of, row: Ty(NONE) };
+        if let Some(row) = row {
+            let index = indexes.of(self, row);
+            let (more, last) = (index.more, index.last);
+            let end = self.g.nodes[more.0 as usize];
+            let mut given = last.closed && !last.fixed && self.is_nil(end);
+            let head = self.g.nodes[row.0 as usize];
+            self.read_row(head, |_, field| given &= field.kind == RowFieldKind::Present);
+            if given {
+                self.generalize(ty);
+                self.generalize(row);
+                known.row = row;
+            }
+        }
+        indexes.expanded[indexes.next_expanded] = known;
+        indexes.next_expanded = (indexes.next_expanded + 1) % indexes.expanded.len();
+        known
+    }
+
+    /// Whether `left` and `right`, two uses of one abbreviation, are the same now:
+    /// the arguments that its expansion has are unified, and it is not expanded.
+    /// `false`, with nothing written: `Checker::unify` has the answer. An argument
+    /// that the expansion does not have can differ (`type t<'a> = [#p(int)]`); of one
+    /// with a constraint a part can, so that such a type is expanded.
+    ///
+    /// One unification an argument, where OCaml unifies the expansions.
+    pub fn unify_uses(&mut self, left: Ty, right: Ty) -> bool {
+        if self.gadt != 0 {
+            return false;
+        }
+        let nodes = [left, right].map(|ty| {
+            let ty = self.g.repr(ty);
+            self.g.nodes[ty.0 as usize]
+        });
+        let [left, right] = nodes;
+        let same = left.tag() == CONSTR && (left.a, left.arity()) == (right.a, right.arity());
+        if !same
+            || !(1..=32).contains(&left.arity())
+            || self.types.info(left.a).flags & ABBREV == 0
+        {
+            return false;
+        }
+        let trace = self.trace.len();
+        let token = self.g.speculate();
+        for at in 0..left.arity() {
+            #[cfg(test)]
+            super::steps::tick();
+            if self.types.constrained(left.a, at) {
+                self.restore(token);
+                return false;
+            }
+            if !self.types.may_occur(left.a, at) && !self.types.injective(left.a, at) {
+                continue;
+            }
+            let [left, right] = nodes.map(|node| self.g.lists[(node.b + 1 + at) as usize]);
+            if self.unify(left, right).is_err() {
+                self.restore(token);
+                self.trace.truncate(trace);
+                return false;
+            }
+        }
+        self.g.keep(token);
+        true
     }
 
     /// What two instances of `ty` can differ in: with nothing, one is as good as
@@ -821,7 +1048,7 @@ impl<'a> Walker<'a> {
     ///
     /// One load for a unit without a variant; else 1 step a pattern, and for
     /// patterns that name a tag `Checker::contains_variant_either`.
-    pub fn taken(&mut self, patterns: impl Iterator<Item = PatIdx>, matched: Ty) -> (Ty, Taken) {
+    pub fn type_to_take(&mut self, patterns: impl Iterator<Item = PatIdx>, matched: Ty) -> (Ty, Taken) {
         if self.annot.c.extras.variants.is_empty()
             || !any_pattern(self.annot.arena, patterns, &mut self.w.pats.work, |pattern| {
                 matches!(pattern, PatternDesc::Ppat_variant(_) | PatternDesc::Ppat_type(_))
@@ -835,8 +1062,14 @@ impl<'a> Walker<'a> {
 
     /// One type for all of `patterns` where OCaml takes one each (4850): when two
     /// instances can differ in nothing, or in the tags their rows gain and no tag
-    /// has an argument that another could clash with. They are made one after the
-    /// patterns are typed (4860-4869). `None`: one each.
+    /// has an argument. They are made one after the patterns are typed (4860-4869).
+    /// `None`: one each.
+    ///
+    /// Else a pattern would see what the cases before it say of its type. With
+    /// `type u = A | B`, `type w = A | C` and `t<'a> = [#p('a) | #q('a)]` the cases
+    /// `#p(B)` and `#q(A)` on a generic `t<'a>` are refused: nothing says what the
+    /// type of `A` is, which is then of `w`. In the instance of the first case it
+    /// would be of `u`, and the match accepted.
     ///
     /// `Checker::varies`, and 1 step a pattern when rows are open.
     pub fn take_once(

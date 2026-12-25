@@ -690,6 +690,77 @@ const RECURSIVE: &[(&str, Option<(ErrorKind, &str)>)] = &[
     ("type s = {@set \"x\": int}\nlet rec f = (o: s) => {let _ = o[\"x\"] = 1; f(o)}", None),
 ];
 
+/// Matches on a type with parameters. A case has an instance of its own, so that
+/// what one says of a parameter does not say which `A` another means. Wrong
+/// bodies: `Walker::take_once` always one; `Checker::tag_of_use` without the
+/// parameters; `Checker::unify_uses` that unifies all or no arguments.
+const INSTANCES: &[(&str, Option<(ErrorKind, &str)>)] = &[
+    // Constructor by type.
+    ("type u = A | B\ntype w = A | C\ntype t<'a> = [#p('a) | #q('a)]\ntype r<'a> = {s: t<'a>}\nlet f = r => switch r.s { | #p(B) => 1 | #q(A) => 2 | _ => 3 }", None),
+    // Constructor by type, generic.
+    ("type u = A | B\ntype w = A | C\ntype t<'a> = [#p('a) | #q('a) | #z]\nlet v: t<'a> = #z\nlet f = switch v { | #p(B) => 1 | #q(A) => 2 | _ => 3 }", Some((ErrorKind::PatternTypeClash, "5:35-39"))),
+    // Record by type, generic.
+    ("type u = {a: int, b: int}\ntype w = {a: int}\ntype t<'a> = [#p('a) | #q('a) | #z]\nlet v: t<'a> = #z\nlet f = switch v { | #p({b: _}) => 1 | #q({a: _}) => 2 | _ => 3 }", Some((ErrorKind::PatternTypeClash, "5:40-49"))),
+    // Different types, generic.
+    ("type t<'a> = [#p('a) | #q('a) | #z]\nlet v: t<'a> = #z\nlet f = switch v { | #p(1) => 1 | #q(\"s\") => 2 | _ => 3 }", Some((ErrorKind::PatternTypeClash, "3:35-41"))),
+    // Different types, field.
+    ("type t<'a> = [#p('a) | #q('a)]\ntype r<'a> = {s: t<'a>}\nlet f = r => switch r.s { | #p(1) => 1 | #q(\"s\") => 2 | _ => 3 }", Some((ErrorKind::PatternTypeClash, "3:45-47"))),
+    // Same type.
+    ("type t<'a> = [#p('a) | #q('a) | #z]\nlet v: t<'a> = #z\nlet f = switch v { | #p(1) => 1 | #q(x) => x | _ => 3 }", None),
+    // Two parameters.
+    ("type t<'a, 'b> = [#p('a) | #q('b, 'a) | #r | #z]\nlet v: t<'a, 'b> = #z\nlet f = switch v { | #p(1) => 1 | #q(\"s\", x) => x | _ => 3 }", None),
+    // Open row.
+    ("type u = A | B\ntype w = A | C\nlet v: [> #p('a) | #q('a) | #z] = #z\nlet f = switch v { | #p(B) => 1 | #q(A) => 2 | _ => 3 }", Some((ErrorKind::PatternTypeClash, "4:35-39"))),
+    // Phantom.
+    ("type t<'a> = [#p(int) | #q(int) | #z]\nlet v: t<'a> = #z\nlet f = switch v { | (#p(1): t<int>) => 1 | (#q(2): t<string>) => 2 | _ => 3 }", None),
+    // Constructors.
+    ("type u = A | B\ntype w = A | C\ntype t<'a> = P('a) | Q('a) | Z\nlet v: t<'a> = Z\nlet f = switch v { | P(B) => 1 | Q(A) => 2 | _ => 3 }", Some((ErrorKind::PatternTypeClash, "5:34-37"))),
+    // Twice in one tag.
+    ("type t<'a> = [#p('a, 'a) | #q('a) | #z]\nlet v: t<'a> = #z\nlet f = switch v { | #p(1, \"s\") => 1 | _ => 3 }", Some((ErrorKind::PatternTypeClash, "3:28-30"))),
+    // Twice, one type.
+    ("type t<'a> = [#p('a, 'a) | #q('a) | #z]\nlet v: t<'a> = #z\nlet f = switch v { | #p(1, x) => x | #q(y) => y | _ => 3 }", None),
+    // Twice, type directed.
+    ("type u = A | B\ntype w = A | C\ntype t<'a> = [#p('a, 'a) | #q('a) | #z]\nlet v: t<'a> = #z\nlet f = switch v { | #p(B, A) => 1 | #q(_) => 2 | _ => 3 }", None),
+    // Constrained.
+    ("type t<'a> = [#p('a) | #q('b) | #z] constraint 'a = array<'b>\nlet v: t<'a> = #z\nlet f = switch v { | #p([x]) => x | #q(y) => y | _ => 3 }", None),
+    // Constrained, clash.
+    ("type t<'a> = [#p('a) | #q('b) | #z] constraint 'a = array<'b>\nlet v: t<'a> = #z\nlet f = switch v { | #p([\"s\"]) => 1 | #q(1) => 2 | _ => 3 }", Some((ErrorKind::PatternTypeClash, "3:39-43"))),
+    // Constrained, own clash.
+    ("type t<'a> = [#p('a) | #q('b) | #z] constraint 'a = array<'b>\nlet v: t<'a> = #z\nlet f = switch v { | #p(1) => 1 | _ => 3 }", Some((ErrorKind::PatternTypeClash, "3:25"))),
+    // Constrained to a row.
+    ("type t<'a> = [#p('a) | #q | #z] constraint 'a = [> #x]\nlet v: t<'a> = #z\nlet f = switch v { | #p(#x) => 1 | #p(#y) => 2 | #p(_) => 4 | #q => 3 }", None),
+    // Abbreviation between.
+    ("type s<'x, 'y> = [#p('y) | #q('x) | #z]\ntype t<'a> = s<int, 'a>\nlet v: t<'a> = #z\nlet f = switch v { | #p(\"s\") => 1 | #q(n) => n | _ => 3 }", None),
+    // Abbreviation between, swapped clash.
+    ("type s<'x, 'y> = [#p('y) | #q('x) | #z]\ntype t<'a, 'b> = s<'b, 'a>\nlet v: t<'a, 'b> = #z\nlet f = switch v { | #p(\"s\") => 1 | #q(1) => 2 | #p(2) => 4 | _ => 3 }", Some((ErrorKind::PatternTypeClash, "4:50-54"))),
+    // Phantom abbreviation in the argument.
+    ("type ph<'x> = int\ntype t<'a> = [#p(ph<'a>) | #q(ph<'a>) | #z]\nlet v: t<'a> = #z\nlet f = switch v { | (#p(1): t<int>) => 1 | (#q(2): t<string>) => 2 | _ => 3 }", None),
+    // Phantom variable stays.
+    ("type t<'a> = [#p(int) | #q(int) | #z]\nlet v: t<'a> = #z\nlet f = switch v { | (#p(1): t<int>) as x => Some(x) | (#q(2) as x) => Some(x) | _ => None }", None),
+    // Alias binds.
+    ("type t<'a> = [#p('a) | #q('a) | #z]\nlet v: t<'a> = #z\nlet f = switch v { | #p(1) as x => x | #q(_) as y => y | z => z }", None),
+    // Missing tag.
+    ("type t<'a> = [#p('a) | #q('a) | #z]\nlet v: t<'a> = #z\nlet f = switch v { | #p(1) => 1 | #y(1) => 2 | _ => 3 }", Some((ErrorKind::PatternTypeClash, "3:35-39"))),
+    // Missing argument.
+    ("type t<'a> = [#p('a) | #q('a) | #z]\nlet v: t<'a> = #z\nlet f = switch v { | #p(1) => 1 | #q => 2 | _ => 3 }", Some((ErrorKind::PatternTypeClash, "3:35-36"))),
+    // Argument of a constant.
+    ("type t<'a> = [#p('a) | #q | #z]\nlet v: t<'a> = #z\nlet f = switch v { | #p(1) => 1 | #q(1) => 2 | _ => 3 }", Some((ErrorKind::PatternTypeClash, "3:35-39"))),
+    // Recursive.
+    ("type rec t<'a> = [#nil | #cons('a, t<'a>)]\nlet v: t<'a> = #nil\nlet f = switch v { | #nil => 0 | #cons(x, #nil) => x | #cons(x, #cons(y, _)) => x }", None),
+    // Recursive clash below.
+    ("type rec t<'a> = [#nil | #cons('a, t<'a>)]\nlet v: t<'a> = #nil\nlet f = switch v { | #nil => 0 | #cons(1, #cons(\"s\", _)) => 1 | _ => 2 }", Some((ErrorKind::PatternTypeClash, "3:49-51"))),
+    // Warnings.
+    ("type t<'a> = [#p('a) | #q('a) | #r | #z]\nlet v: t<'a> = #z\nlet f = switch v { | #p(1) => 1 | #q(_) => 2 | #q(1) => 3 }", None),
+    // Nested in tuple.
+    ("type t<'a> = [#p('a) | #q('a) | #z]\nlet v: (t<'a>, t<'a>) = (#z, #z)\nlet f = switch v { | (#p(1), #q(\"s\")) => 1 | _ => 3 }", Some((ErrorKind::PatternTypeClash, "3:33-35"))),
+    // Or pattern.
+    ("type t<'a> = [#p('a) | #q('a) | #z]\nlet v: t<'a> = #z\nlet f = switch v { | #p(x) | #q(x) => x }", None),
+    // Spread.
+    ("type s<'a> = [#p('a) | #q('a)]\ntype t<'a> = [s<'a> | #r('a) | #z]\nlet v: t<'a> = #z\nlet f = switch v { | #p(1) => 1 | #r(\"s\") => 2 | _ => 3 }", Some((ErrorKind::PatternTypeClash, "4:35-41"))),
+    // Object argument.
+    ("type t<'a> = [#p({\"x\": 'a}) | #q('a) | #z]\nlet v: t<'a> = #z\nlet f = switch v { | #p(o) => o[\"x\"] | #q(1) => 1 | #q(_) => 2 }", None),
+];
+
 /// OCaml's verdict, error and place, and today's types, with and without a
 /// variable for each type nothing is known of.
 fn as_ocaml(programs: &[(&str, Option<(ErrorKind, &str)>)]) {
@@ -718,6 +789,11 @@ fn expressions_have_ocamls_verdict_and_todays_types() {
 #[test]
 fn recursive_bindings_have_ocamls_verdict_and_todays_types() {
     as_ocaml(RECURSIVE);
+}
+
+#[test]
+fn each_case_has_an_instance_of_its_own() {
+    as_ocaml(INSTANCES);
 }
 
 #[test]
@@ -1041,4 +1117,67 @@ fn coercions_are_linear() {
         },
         200,
     );
+}
+
+/// Matches of a case a tag with an argument, on a type with a parameter and without:
+/// linear in the tags, as those on constructors (`Checker::tag_of_use`). A row
+/// that is generic and has no name is copied a case, so it is quadratic. Wrong
+/// body: `tag_of_use` always `None`; without `Checker::expand_wanted` only the
+/// types an annotation expanded are quadratic.
+#[test]
+fn matches_on_tags_with_arguments_are_linear() {
+    /// What the match is on: a name, the types and values before it with `TAGS`,
+    /// the match with `CASES`, the argument of a tag and its pattern.
+    const SHAPES: [[&str; 5]; 9] = [
+        ["inferred", "", "let f = x => switch x { CASES }", "", "_"],
+        ["no parameter", "type t = [TAGS]", "let f = (x: t) => switch x { CASES }", "int", "_"],
+        ["a parameter", "type t<'a> = [TAGS]", "let f = (x: t<'b>) => switch x { CASES }", "'a", "_"],
+        ["a field", "type t<'a> = [TAGS]\ntype r<'a> = {s: t<'a>}", "let f = r => switch r.s { CASES }", "'a", "_"],
+        ["a field, 1", "type t<'a> = [TAGS]\ntype r<'a> = {s: t<'a>}", "let f = r => switch r.s { CASES }", "'a", "1"],
+        ["generic", "type t<'a> = [TAGS]\nlet v: t<'a> = #z", "let f = switch v { CASES }", "'a", "_"],
+        ["generic, 1", "type t<'a> = [TAGS]\nlet v: t<'a> = #z", "let f = switch v { CASES }", "'a", "1"],
+        ["generic, no name", "let v: [TAGS] = #z", "let f = switch v { CASES }", "'a", "_"],
+        ["generic, open", "let v: [> TAGS] = #z", "let f = switch v { CASES | _ => 2 }", "int", "_"],
+    ];
+    let steps_at = |n: usize, [shape, types, body, argument, pattern]: [&str; 5], constructors: bool| {
+        let of = |what: &str| (0..n).map(|at| format!("#t{at}({what})")).collect::<Vec<_>>();
+        let mut tags = of(argument).join(" | ");
+        if body.contains("switch v") {
+            tags.push_str(" | #z");
+        }
+        let cases = of(pattern).iter().map(|case| format!("| {case} => 1 ")).collect::<String>();
+        let rest = if pattern == "1" { "| _ => 2" } else { "" };
+        let mut text = format!("{types}\n{}{rest} }}", body.trim_end_matches('}'));
+        if constructors {
+            text = text.replace("[TAGS]", "TAGS");
+        }
+        text = text.replace("TAGS", &tags).replace("CASES", &cases);
+        if constructors {
+            text = text.replace('#', "T");
+        }
+        let (arena, structure) = parsed(&text);
+        let mut side = NewSide::new();
+        steps::scope(|| {
+            let result = side.worker.walk(&unit_of(&arena, &structure), &mut side.units);
+            assert_eq!(result, Ok(()), "{shape}");
+        })
+    };
+    let mut over = Vec::new();
+    for shape in SHAPES {
+        for constructors in [false, true] {
+            if constructors && !shape[1].starts_with("type") {
+                continue;
+            }
+            let steps = [100, 1_000].map(|n| steps_at(n, shape, constructors));
+            println!("{}, constructors {constructors}: {steps:?} steps at 100 and 1,000", shape[0]);
+            if steps[1] > 11 * steps[0] {
+                over.push(shape[0]);
+                continue;
+            }
+            let last = steps_at(10_000, shape, constructors);
+            println!("{}, constructors {constructors}: {last} steps at 10,000", shape[0]);
+            assert!(last <= 11 * steps[1], "{}", shape[0]);
+        }
+    }
+    assert_eq!(over, ["generic, no name", "generic, open"]);
 }

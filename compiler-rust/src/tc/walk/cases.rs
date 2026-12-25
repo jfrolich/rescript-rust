@@ -117,7 +117,7 @@ impl<'a> Walker<'a> {
     /// `type_cases` up to the bodies (4783-4872): every pattern against an instance
     /// of the type matched, then all against each other, then against one more
     /// instance; then the types of all rows are generalized. Patterns that name
-    /// a tag can take a copy of the type (`Walker::taken`), and settle their tags
+    /// a tag can take a copy of the type (`Walker::type_to_take`), and settle their tags
     /// before that last instance (`Walker::close_tags`).
     ///
     /// The instances of a type that is not generic are the type itself, and then
@@ -128,7 +128,7 @@ impl<'a> Walker<'a> {
     /// instance when the type is generic, each quadratic in the DEPTH of the type
     /// (`Checker::occur` once a pair, as in OCaml); the generalization of each row.
     fn match_patterns(&mut self, cases: &[ast::Case], matched: Ty) -> Result<(), Stop> {
-        let (matched, taken) = self.taken(cases.iter().map(|case| case.pc_lhs), matched);
+        let (matched, taken) = self.type_to_take(cases.iter().map(|case| case.pc_lhs), matched);
         let generic = self.node_of(matched).level == GENERIC;
         let propagate = generic || !self.one_variable(cases);
         let tags = self.w.pats.tags.len() as u32;
@@ -166,7 +166,7 @@ impl<'a> Walker<'a> {
         let one = type_of(self.w, 0);
         for (at, case) in cases.iter().enumerate().skip(1) {
             let ty = type_of(self.w, at);
-            if ty != one {
+            if ty != one && !self.annot.c.unify_uses(ty, one) {
                 self.unify_pat(case.pc_lhs, ty, one)?;
             }
         }
@@ -212,7 +212,7 @@ impl<'a> Walker<'a> {
                 return Ok(());
             }
         }
-        let (ty, taken) = self.taken(std::iter::once(pattern), ty);
+        let (ty, taken) = self.type_to_take(std::iter::once(pattern), ty);
         let generic = generic || taken == Taken::Opened;
         self.annot.c.g.begin_def();
         let rows = self.w.pats.rows.len();

@@ -15945,6 +15945,17 @@ The decisions start at 140, so that R5b-5 and R5b-6 can count on from 109.
     `Reither` field. Before both stands one load: has the unit a variant at all. The first is a walk of the syntax, in OCaml too: the
     answer is needed before the first pattern is typed. A yes to both: `correct_levels`, `instance_partial` a case, and the last unification
     with a full instance also when nothing is propagated (4869).
+     **An instance a case** (4850). One instance serves all cases only when two could not differ: the type has no generic variable, or only its open rows
+     are generic and no tag pattern has an argument (`Walker::take_once`). Sharing more is a wrong ACCEPT, not only another place of the error: a constructor
+     or a field in a pattern is looked up in the type expected there, and in a shared instance the cases before have said what that is. With
+     `type u = A | B`, `type w = A | C`, `type t<'a> = [#p('a) | #q('a)]` and a generic `v: t<'a>`, the cases `#p(B)` and `#q(A)` are refused by OCaml: alone, the `A` of the
+     second is the last one declared, of `w`. Shared, it is of `u` and the match is accepted. (When `'a` is not generic, as below a field of a parameter,
+     OCaml's instances are the type itself, and it accepts too.)
+     So that n cases of n tags are not n expansions of n tags, an instance `t<..>` of an abbreviation stays what it is, a node: the tag is found in ONE expansion of
+     `t` with new variables, and its argument alone is copied, together with the parameters of that expansion, which are bound to the arguments of the instance as
+     `subst` binds them (ctype.ml:1121-1132). That holds for a parameter written twice, for one a `constraint` gives a structure, and for abbreviations in between
+     (`Checker::tag_of_use`). The instances are made one by their arguments, those the expansion has: `t<int>` and `t<string>` are one type when
+     `t<'a> = [#p(int)]`; with a constrained parameter they are expanded (`Checker::unify_uses`). A generic row that is written without a name is still copied a case.
 148. **`check_absent_variant`** (2390-2419) runs with the delayed checks, before `check_unused` of its match. It is an ERROR, not a warning, and it is
     what refuses a tag that a later use of the scrutinee has excluded. So a match with tags is
     always delayed, a single one too.

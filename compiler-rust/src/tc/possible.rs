@@ -229,6 +229,7 @@ impl<'a> Walker<'a> {
         }
         self.annot.c.g.level = level;
         self.annot.c.extras.passive_variants = passive;
+        self.annot.c.expand_wanted(&mut self.w.pats.indexes);
         self.w.possible.reset();
         Ok(result?.then_some(at.typed))
     }
