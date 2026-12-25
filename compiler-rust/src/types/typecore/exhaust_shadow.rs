@@ -90,7 +90,7 @@ pub(super) struct Shadow<'t, 'c> {
     binders: Vec<Ident>,
     absent: Vec<bool>,
     found: Vec<(LocIdx, Found)>,
-    closed: Vec<LocIdx>,
+    closed: u32,
     /// The pattern is one `partial_pred` typed: its types are undone.
     again: bool,
 }
@@ -116,7 +116,7 @@ impl<'t, 'c> Shadow<'t, 'c> {
             binders: Vec::new(),
             absent: Vec::new(),
             found: Vec::new(),
-            closed: Vec::new(),
+            closed: 0,
             again: false,
         };
         let bool = shadow.tctx.type_ctx.predef_bool();
@@ -551,7 +551,7 @@ impl Types for Shadow<'_, '_> {
     fn close(&mut self, node: Node) {
         let at = node.source as usize;
         let ty = self.types[self.pats.rows[at].ty.0 as usize].0;
-        self.closed.push(LocIdx(self.pats.locs[at]));
+        self.closed += 1;
         pressure_matrix_close_variant_type(self.tctx, self.env, ty);
     }
 }
@@ -879,4 +879,76 @@ pub(super) fn after_unused(new: Option<Vec<(LocIdx, Found)>>) {
     count(&new);
     COUNTS.with_borrow_mut(|counts| counts.unused += 1);
     compare("unused", new, today());
+}
+
+/// The tags of the patterns, and what the new `close_variants` made of their
+/// rows.
+pub(super) struct Closing {
+    tags: Vec<(TypeExprRef, EnvRef)>,
+    new: Vec<String>,
+}
+
+/// The new `close_variants`, undone again.
+pub(super) fn closing(
+    tctx: &mut TypeCheckContext<'_>,
+    env: &Env,
+    patterns: &[&Pattern],
+) -> Option<Closing> {
+    if !is_on() {
+        return None;
+    }
+    let types = tctx.type_ctx.snapshot_type_state();
+    let pairs = tctx.unify_state.snapshot_backtrack_state();
+    let mut ta = std::mem::take(&mut tctx.typed);
+    let patterns: Vec<TPatIdx> = patterns
+        .iter()
+        .map(|pattern| ta.push_pattern((*pattern).clone()))
+        .collect();
+    let mut shadow = Shadow::new(tctx, env, 0, ta.pattern(patterns[0]).pat_type);
+    let cases = shadow.cases(&ta, patterns.iter().map(|&pattern| (pattern, false, None)));
+    let tags: Vec<_> = shadow
+        .pats
+        .rows
+        .iter()
+        .filter(|row| row.kind == PatKind::Variant)
+        .map(|row| shadow.types[row.ty.0 as usize])
+        .collect();
+    CHECKS.with_borrow_mut(|checks| checks.close_variants(&mut shadow, &cases));
+    let closed = shadow.closed;
+    COUNTS.with_borrow_mut(|counts| counts.closed += closed);
+    tctx.typed = ta;
+    let new = rows_of(tctx.type_ctx, &tags);
+    tctx.type_ctx.restore_type_state(types);
+    tctx.unify_state.restore_backtrack_state(pairs);
+    Some(Closing { tags, new })
+}
+
+pub(super) fn after_closing(ctx: &TypeContext, closing: Option<Closing>) {
+    let Some(Closing { tags, new }) = closing else {
+        return;
+    };
+    compare("closed", new, rows_of(ctx, &tags));
+}
+
+/// Each row: whether it is closed and named, and what each tag is.
+fn rows_of(ctx: &TypeContext, tags: &[(TypeExprRef, EnvRef)]) -> Vec<String> {
+    let row = |&(ty, env): &(TypeExprRef, EnvRef)| {
+        let row = pm_row_of(ctx, &pm_pattern_env(ctx, env), ty);
+        let mut text = format!(
+            "closed {} named {}:",
+            row.row_closed,
+            row.row_name.is_some()
+        );
+        for (name, field) in row.row_fields.iter() {
+            let is = match crate::types::btype::row_field_repr(ctx, field) {
+                RowField::Rabsent => "absent",
+                RowField::Rpresent(_) => "present",
+                RowField::Reither { matched: true, .. } => "matched",
+                RowField::Reither { matched: false, .. } => "unmatched",
+            };
+            text.push_str(&format!(" {} {is}", name.as_str()));
+        }
+        text
+    };
+    tags.iter().map(row).collect()
 }

@@ -86,8 +86,8 @@ fn compile(
 
 fn assert_same(what: &str, counts: &Counts) {
     println!(
-        "{what}: {} partial checks of {} cases, {} unused checks, {:?}",
-        counts.partial, counts.cases, counts.unused, counts.warnings
+        "{what}: {} partial checks of {} cases, {} unused checks, {} rows closed, {:?}",
+        counts.partial, counts.cases, counts.unused, counts.closed, counts.warnings
     );
     let shown: Vec<&str> = counts
         .different
@@ -212,6 +212,7 @@ fn generated_matches() {
     assert_eq!(refused(&warnings), [""; 0]);
     let counts = shadow::take();
     assert_same("generated", &counts);
+    assert!(counts.closed > 0);
     for warning in ["4", "8", "11", "12", "25", "56", "57"] {
         assert!(
             counts.warnings.get(warning).is_some_and(|count| *count > 0),
@@ -289,7 +290,10 @@ let h = (value: (option<t>, float)) =>
     let units = BTreeMap::from([("Once".to_string(), unit)]);
     let warnings = compile(&mut registry_of_runtime(), &units, &options());
     let text = warnings[0].1.as_deref().expect("it compiles");
-    assert!(text.contains("always matched as Nb, never as Nest"), "{text}");
+    assert!(
+        text.contains("always matched as Nb, never as Nest"),
+        "{text}"
+    );
     assert!(!text.contains("always matched as Ua"), "{text}");
     assert!(text.contains("| (Some(Ans(true)), 0.)"), "{text}");
     assert_same("once", &shadow::take());
