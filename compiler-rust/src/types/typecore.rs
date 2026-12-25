@@ -8627,12 +8627,16 @@ fn type_expect_with_recarg_unscoped<'a>(
         let ty = type_constant(ctx, env, &constant);
         match expected_ty {
             Expected::Known(expected) => rue_unify(tctx, env, loc, ty, expected, context)?,
-            Expected::Infer { level, .. } => {
-                // type_constant instances a nullary predefined constructor at
-                // current_level. No scope or universal variable can escape, and
-                // unifying with a fresh variable at this level only links that
-                // variable to this exact node (ctype.ml:2280-2286).
-                debug_assert_eq!(ctx.get_level(ctx.repr(ty)), level);
+            Expected::Infer { .. } => {
+                // Unifying with a fresh variable at the current level would
+                // link that variable to this node and lower the node to the
+                // level (ctype.ml:2280-2286). The node of a `char`, an
+                // abbreviation of `int`, can be the one remembered from its
+                // last expansion (ctype.ml:720), at a level above or below
+                // this one. That decides nothing: the type is a constructor
+                // without arguments, so it holds no variable to generalize.
+                debug_assert!(matches!(&*ctx.borrow_desc(ctx.repr(ty)),
+                    TypeDesc::Tconstr { args, .. } if args.is_empty()));
             }
         }
         let node = Expression::new(

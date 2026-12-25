@@ -13919,6 +13919,23 @@ let value: M.t = {M.x: 3, y: 4}
         assert!(output.contains("value"));
     }
 
+    /// The type of a `char` is the node remembered from its last expansion to
+    /// `int` within the expression, at a level above the constant's in `higher`
+    /// and below it in `lower`. A debug build stopped at both.
+    #[test]
+    fn a_char_constant_can_stand_at_the_level_of_its_last_expansion() {
+        let source = r#"
+type num = int
+let of_num = (x: num) => x
+let id = x => x
+let higher = x => (x / {let _ = of_num(x); 'c'}) / 'c'
+let lower = x => id((_ => 'c')('f' + id(x)))
+"#;
+        let output = super::compile_source_to_js(source, "char_constant_level.res")
+            .expect("a char is an int");
+        assert!(output.contains("(x / /* 'c' */99 | 0) / /* 'c' */99 | 0"), "{output}");
+    }
+
     #[test]
     fn extract_file_directives_preserves_source_order() {
         let mut parser = Parser::new(
