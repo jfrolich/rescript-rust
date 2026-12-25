@@ -1016,6 +1016,17 @@ fn the_errors_of_promises_have_ocamls_place() {
     let mut side = library.worker();
     for (text, kind, place) in [
         ("let f = async () => await 1", ExprTypeClash, "1"),
+        // `for await` takes an `asyncIterable` only, `for .. of` an array too.
+        (
+            "let f = async () => for await x of [1] { let _ = x }",
+            ExprTypeClash,
+            "[1]",
+        ),
+        (
+            "let f = async (a: array<int>) => for await x of a { let _ = x }",
+            ExprTypeClash,
+            "a",
+        ),
         (
             "let g = async () => 1\nlet f = async () => { let x = await g(); [x, \"\"] }",
             ExprTypeClash,
