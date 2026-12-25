@@ -880,8 +880,10 @@ pub(super) fn linear_among(
         let (arena, structure) = on_a_deep_stack(move || parsed(&text));
         let shape = shape.to_string();
         let thread = std::thread::Builder::new().stack_size(256 << 10);
-        let mut units = Published::default();
-        units.list = list.to_vec();
+        let mut units = Published {
+            list: list.to_vec(),
+            ..Default::default()
+        };
         let (steps, arena, structure) = thread
             .spawn(move || {
                 let mut worker = Worker::new();

@@ -414,7 +414,7 @@ fn the_text_of_a_template_is_read_before_its_values() {
             unreachable!("a function");
         };
         let template = arena.nary_fun_body(fun);
-        let text = arena.push_string(segment.to_string());
+        let text = arena.push_string(segment);
         let ExpressionDesc::Pexp_template(parts) = &mut arena.get_expr_mut(template).pexp_desc
         else {
             unreachable!("a template");

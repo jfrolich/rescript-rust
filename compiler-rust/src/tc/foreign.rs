@@ -769,6 +769,7 @@ impl ForeignTypes {
     ///
     /// Cost: 1 step, 1 a node of its types and the entry of the types they name.
     /// (R5b-6)
+    #[allow(clippy::too_many_arguments)]
     pub fn exception_member(
         &mut self,
         c: &mut Checker,
