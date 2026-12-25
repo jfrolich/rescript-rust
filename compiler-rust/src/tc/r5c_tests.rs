@@ -5,7 +5,7 @@ use super::bridge::types::Types;
 use super::decl_oracle::{
     Library, NewSide, parsed, todays_answer_opened, unit_of, without_positions,
 };
-use super::graph::Ty;
+use super::graph::{ARROW, CONSTR, Ty, VAR};
 use super::scope::Binder;
 use super::unit::{Opens, Unit};
 use super::walk_oracle::{self, Around, values_of};
@@ -15,6 +15,7 @@ use crate::types::context::TypeContext;
 use crate::types::decl::{SignatureItem, ValueDescription, ValueKind};
 use crate::types::decl_loc::DeclLoc;
 use crate::types::type_expr::{TypeDesc, TypeExprRef};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 fn context() -> TypeContext {
@@ -82,6 +83,97 @@ fn converted(side: &mut NewSide) -> String {
     ))
 }
 
+/// What [`same_nodes`] met.
+#[derive(Default)]
+struct Met {
+    /// Pairs of two nodes that are constructors of one type without parameters:
+    /// equal text, and not one node.
+    twins: usize,
+    /// Edges back to a node on the way from the root.
+    cycles: usize,
+}
+
+/// The nodes reached from `roots` in the worker and in `ctx`, walked side by side:
+/// each node of one graph is met with one node of the other and with no second.
+fn same_nodes(side: &mut NewSide, ctx: &TypeContext, roots: &[(Ty, TypeExprRef)]) -> Met {
+    let g = &mut side.worker.c.g;
+    let mut made: BTreeMap<u32, TypeExprRef> = BTreeMap::new();
+    let mut from: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut constant: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut met = Met::default();
+    // A node to enter, or one whose children are done.
+    let mut way: Vec<u32> = Vec::new();
+    let mut work: Vec<Option<(Ty, TypeExprRef)>> = roots.iter().copied().map(Some).collect();
+    while let Some(next) = work.pop() {
+        let Some((ty, new)) = next else {
+            way.pop();
+            continue;
+        };
+        let ty = g.repr(ty);
+        met.cycles += usize::from(way.contains(&ty.0));
+        let known = made.insert(ty.0, new);
+        assert!(
+            known.is_none_or(|known| known == new),
+            "one node became two"
+        );
+        let source = from.insert(new.0, ty.0);
+        assert!(
+            source.is_none_or(|source| source == ty.0),
+            "two nodes became one"
+        );
+        if known.is_some() {
+            continue;
+        }
+        let node = g.nodes[ty.0 as usize];
+        let (first, len) = (node.b as usize, node.arity() as usize);
+        let old: Vec<Ty> = match node.tag() {
+            VAR => Vec::new(),
+            ARROW => {
+                let params = g.params[first..first + len].iter().map(|param| param.ty);
+                params.chain([Ty(node.a)]).collect()
+            }
+            CONSTR => g.lists[first + 1..first + 1 + len].to_vec(),
+            _ => g.lists[first..first + len].to_vec(),
+        };
+        if node.tag() == CONSTR && len == 0 {
+            let seen = constant.entry(node.a).or_default();
+            met.twins += *seen;
+            *seen += 1;
+        }
+        let children: Vec<TypeExprRef> = match ctx.get_desc(new).into_desc() {
+            TypeDesc::Tvar(_) | TypeDesc::Tunivar(_) => Vec::new(),
+            TypeDesc::Tarrow { args, ret } => {
+                let args = ctx.type_args(args);
+                args.iter().map(|arg| arg.typ).chain([ret]).collect()
+            }
+            TypeDesc::Tconstr { args, .. } => ctx.type_list(args).iter().collect(),
+            TypeDesc::Ttuple(parts) => ctx.type_list(parts).iter().collect(),
+            TypeDesc::Tpoly { body, vars } => [body]
+                .into_iter()
+                .chain(ctx.type_list(vars).iter())
+                .collect(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(old.len(), children.len());
+        way.push(ty.0);
+        work.push(None);
+        work.extend(old.into_iter().zip(children).map(Some));
+    }
+    met
+}
+
+/// Convert every exported value of the unit held, and compare the nodes.
+fn compared_nodes(side: &mut NewSide) -> Met {
+    let values = exported(side);
+    let ctx = context();
+    let mut types = Types::new(&mut side.worker, &ctx);
+    let roots: Vec<_> = values
+        .into_iter()
+        .map(|(_, ty)| (ty, types.convert(ty)))
+        .collect();
+    same_nodes(side, &ctx, &roots)
+}
+
 /// Of `texts`, how many units the new checker accepts: the converted types of
 /// their values print as today's checker prints its own.
 fn agreed(library: &Library, opens: &[String], texts: impl Iterator<Item = String>) -> u32 {
@@ -145,6 +237,59 @@ fn written_types_print_as_todays() {
             1,
             "{text}"
         );
+    }
+}
+
+/// Two uses of one node stay one node, two nodes of one type stay two, and a cycle
+/// stays a cycle, in every generated unit.
+#[test]
+fn a_conversion_keeps_the_nodes() {
+    let library = Library::new(&walk_oracle::LIBRARY);
+    let mut side = library.worker();
+    let (mut units, mut twins) = (0, 0);
+    for around in [Around::Nothing, Around::Library, Around::Opened] {
+        for seed in 0..3_000 {
+            let text = walk_oracle::source(&walk_oracle::generate(seed, around));
+            let met = walked(&mut side, &around.opens(), &text, compared_nodes);
+            if let Ok(met) = met {
+                units += 1;
+                twins += usize::from(met.twins > 0);
+            }
+        }
+    }
+    println!("{units} units, {twins} with two nodes of one type");
+    assert!(units >= 1_000 && twins >= 100, "{units} {twins}");
+
+    let cyclic = "type p<'a> = int\nlet f = (x: (p<('b, 'c)> as 'b), y: 'c) => (x, y)";
+    let met = walked(&mut side, &[], cyclic, compared_nodes).expect("accepted");
+    assert!(met.cycles > 0);
+}
+
+/// A type nobody asks for costs nothing: of a unit with `n` values only the one
+/// asked for is converted, and what is done before is one step a binder.
+#[test]
+fn a_type_that_is_not_asked_for_costs_nothing() {
+    let mut side = Library::new(&[]).worker();
+    for n in [10, 1_000, 10_000] {
+        let others: String = (0..n)
+            .map(|at| format!("let x{at} = (a, b) => (b, [a])\n"))
+            .collect();
+        let text = format!("{others}let last = x => (x, 1)");
+        let steps = walked(&mut side, &[], &text, |side| {
+            let (_, last) = *exported(side).last().expect("a value");
+            let scopes = &side.worker.scopes;
+            let binders = scopes.binders.kind.len() - scopes.frozen.binders as usize;
+            let ctx = context();
+            let mut types = None;
+            let before = steps::scope(|| types = Some(Types::new(&mut side.worker, &ctx)));
+            assert_eq!(before, binders as u64);
+            steps::scope(|| {
+                types.expect("made").convert(last);
+            })
+        });
+        // An arrow, its parameter, a pair and `int`: 4 nodes and 3 children, the
+        // result of an arrow being no step.
+        assert_eq!(steps, Ok(7), "{n}");
     }
 }
 
