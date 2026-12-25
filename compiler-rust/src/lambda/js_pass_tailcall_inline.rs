@@ -379,7 +379,7 @@ impl<'a> TailcallInlineState<'a> {
             return None;
         };
         match j.ek(func) {
-            ExprKind::Var(id) => self.inline_named_call(j, &j.ident(id), args),
+            ExprKind::Var(id) => self.inline_named_call(j, &j.ident(id), args, stmt),
             ExprKind::Fun(f) => {
                 let function = InlineFunctionDecl::of(j.fun(f))?;
                 (j.ident_slice(function.params).len() == j.exprs(args).len())
@@ -389,33 +389,34 @@ impl<'a> TailcallInlineState<'a> {
         }
     }
 
+    /// What the pass makes of `stmt`, `return ident(args)`; `None` when it
+    /// takes no function there. Cost: that of mapping the function's body.
     fn inline_named_call(
         &mut self,
         j: &mut JsArena,
         ident: &Ident,
         args: crate::js_ir::arena::ExprList,
+        stmt: Stmt,
     ) -> Option<Block> {
         if self.statuses.get(ident).copied() != Some(UsedStats::OncePure) {
             return None;
         }
-        // OCaml keeps the transformed declaration in the stats table while
-        // walking blocks, which avoids consuming a recursive function while
-        // traversing its own body (`compiler/core/js_pass_tailcall_inline.ml:81-105`,
-        // `compiler/core/js_pass_tailcall_inline.ml:120-129`). Only inline the
-        // stored declaration at an outer tail-call site (`compiler/core/js_pass_tailcall_inline.ml:150-192`).
-        if self.active_decls.iter().any(|active| active.same(ident)) {
-            return None;
-        }
-
         // `when Ext_list.same_length params args` (js_pass_tailcall_inline.ml:185)
         // is checked against the stored declaration without consuming it.
         let decl = *self.inline_decls.get(ident)?;
         if j.ident_slice(decl.params).len() != j.exprs(args).len() {
             return None;
         }
-        self.inline_decls.remove(ident);
-
         self.statuses.insert(*ident, UsedStats::DeadPure);
+        // The only call of the function stands in the function itself, or in
+        // others that are taken into it: nothing else calls it. OCaml takes it
+        // there too, from its table, and marks the declaration it is mapping
+        // (js_pass_tailcall_inline.ml:262), which the next pass removes. So
+        // does this mark; the arguments are not mapped, as in OCaml.
+        if self.active_decls.iter().any(|active| active.same(ident)) {
+            return Some(vec![stmt]);
+        }
+        self.inline_decls.remove(ident);
         Some(self.inline_function_call(j, decl, args))
     }
 

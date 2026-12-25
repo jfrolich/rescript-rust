@@ -47,6 +47,7 @@ use crate::js_ir::BinOp;
 use crate::js_ir::arena::FieldPos;
 use crate::js_ir::op::LengthObject;
 use crate::lambda::LamLoc;
+use crate::lambda::lam_compat::FieldRef;
 
 /// The lowering's pools and variables.
 pub type Pools = Bir;
@@ -538,10 +539,9 @@ pub trait Js {
     fn typeof_(&mut self, a: &mut Pools, value: Self::E) -> Self::E;
     /// J-M10 `int_bnot`.
     fn bnot(&mut self, a: &mut Pools, value: Self::E) -> Self::E;
-    /// J-M11: the field `field`, a record's, at position `index` of the type
-    /// of the read, of a strictly pure
+    /// J-M11: the field `field` of the type of the read, of a strictly pure
     /// literal; `Err` gives the value back when the rule does not apply.
-    fn project(&mut self, a: &mut Pools, value: Self::E, field: Option<&str>, index: i32) -> Result<Self::E, Self::E>;
+    fn project(&mut self, a: &mut Pools, value: Self::E, field: FieldRef<'_>) -> Result<Self::E, Self::E>;
     /// J-M11 `poly_var_tag_access`, or `poly_var_value_access` with
     /// `payload`.
     fn poly_var(&mut self, a: &mut Pools, value: Self::E, payload: bool) -> Self::E;

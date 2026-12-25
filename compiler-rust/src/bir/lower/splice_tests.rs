@@ -79,7 +79,7 @@ impl Shape {
             Shape::Constructor => FieldDbgInfo::Variant,
             Shape::Record | Shape::Sparse => FieldDbgInfo::Record { name },
             Shape::Module => FieldDbgInfo::Module { name },
-            Shape::Inlined => FieldDbgInfo::RecordInline { name },
+            Shape::Inlined => FieldDbgInfo::RecordInline { name, constructor: crate::lambda::lam_compat::ArmConstructor::UNKNOWN },
         };
         a.prim_raw(Primitive::Pfield(index as i32, field), &[block], LamLoc::NONE)
     }
@@ -1258,7 +1258,8 @@ fn an_exported_function_is_not_spliced() {
 #[test]
 fn a_function_that_calls_itself_is_not_spliced_into_itself() {
     // `let rec f = p => ext(() => f(p))`, read once more outside: two uses.
-    // And read nowhere else: its one use is a tail call in its own body.
+    // And read nowhere else: its one use is a tail call in its own body, so it
+    // is dead, and OCaml drops it (`own` in `unused_recursive_functions.res`).
     for outside in [true, false] {
         let (text, spliced) = rule(|a| {
             let (f, p) = (id("f", 100), id("p", 101));
@@ -1272,7 +1273,7 @@ fn a_function_that_calls_itself_is_not_spliced_into_itself() {
             lambda(a, &[], body)
         });
         assert_eq!(spliced, 0, "{text}");
-        assert!(text.contains("f(p)"), "{text}");
+        assert_eq!(text.contains("f(p)"), outside, "{text}");
     }
 }
 
@@ -1306,6 +1307,41 @@ fn a_function_called_above_its_declaration_is_spliced_with_what_it_passes_on() {
     };
     let (text, spliced) = rule(build);
     assert_eq!((text.as_str(), spliced), ("function run() {\n  let f = x => {\n    let k = () => ext(x);\n    return ext(k, k);\n  };\n  return ext(f, f);\n}", 3));
+}
+
+#[test]
+fn a_group_that_only_calls_itself_goes() {
+    // `let rec f_0 = x => { ext(x, x); f_1(x) } and .. f_n = x => ..f_0(x)`,
+    // `n` functions in a ring that nothing else calls, then `ext(a, b)`; with
+    // `closure` each call stands in a function of its own, an argument. With
+    // `outside`, `ext(f_0, f_0)`: they stay. A ring of one without a closure
+    // is a loop, and calls nothing.
+    let (x, a_, b_) = (id("x", 60), id("a", 1), id("b", 2));
+    for (count, closure, outside) in [(1, false, false), (1, true, false), (2, true, false), (2, false, false), (3, false, false), (2, false, true)] {
+        let ring: Vec<_> = (0..count).map(|at| id("f", 50 + at as i32)).collect();
+        let build = |a: &mut LamArena| {
+            let functions: Vec<_> = (0..count).map(|at| {
+                let read = a.var(x);
+                let mut call = call_of(a, ring[(at + 1) % count], &[read]);
+                if closure {
+                    let inner = lambda(a, &[], call);
+                    call = ext_call(a, &[inner]);
+                }
+                let effect = ext_of(a, &[x, x]);
+                let body = a.seq_raw(effect, call);
+                (ring[at], lambda(a, &[x], body))
+            }).collect();
+            let rest = if outside { ext_of(a, &[ring[0], ring[0]]) } else { ext_of(a, &[a_, b_]) };
+            let rest = a.letrec(&functions, rest);
+            lambda(a, &[a_, b_], rest)
+        };
+        let (text, _) = rule(build);
+        if outside {
+            assert!(text.contains("let f = "), "{text}");
+        } else {
+            assert_eq!(text, "function run(a, b) {\n  return ext(a, b);\n}", "{count} {closure}");
+        }
+    }
 }
 
 #[test]

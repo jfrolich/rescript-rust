@@ -80,7 +80,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     operands.push(*value);
                     use crate::lambda::SetFieldDbgInfo::*;
                     let name = match field {
-                        RecordSet(name) | RecordInlineSet(name) | RecordExtensionSet(name) => *name,
+                        RecordSet(name) | RecordInlineSet(name, _) | RecordExtensionSet(name) => *name,
                     };
                     keys.push(PropertyKey::Literal(self.arena.intern_text(name.as_str())));
                     body = second;
