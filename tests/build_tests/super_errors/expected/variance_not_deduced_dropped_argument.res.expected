@@ -1,0 +1,12 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/variance_not_deduced_dropped_argument.res[0m:[2m3:1-40[0m
+
+  1 [2m│[0m // `fst2` drops its second argument, so the result does not determine 'b
+    [2m│[0m .
+  2 [2m│[0m type fst2<'a, 'b> = 'a
+  [1;31m3[0m [2m│[0m [1;31mtype rec t<'p> = G('b): t<fst2<int, 'b>>[0m
+  4 [2m│[0m 
+
+  In this definition, a type variable cannot be deduced
+  from the type parameters.
