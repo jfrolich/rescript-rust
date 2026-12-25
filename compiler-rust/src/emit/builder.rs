@@ -339,7 +339,9 @@ pub(crate) struct Builder<'a> {
     /// and kept: they allocate only when a statement is deeper or wider
     /// than any before it.
     pub(super) path: Vec<u32>,
-    depths: Vec<u32>,
+    /// The vectors of a try of J-E9.
+    pub(super) attempts: super::rules_logic::Attempts,
+    pub(super) depths: Vec<u32>,
     /// The body of each function literal, a list in flight, dense by the
     /// header [`Builder::function`] is given (the lowering's `FuncId`):
     /// the body stays a list until the print form of the literal is
@@ -381,6 +383,8 @@ pub(crate) struct Storage {
     seen: Vec<bool>,
     aliases: Vec<(u32, u32)>,
     pub(super) path: Vec<u32>,
+    /// The vectors of a try of J-E9.
+    pub(super) attempts: super::rules_logic::Attempts,
     depths: Vec<u32>,
     literals: Vec<List>,
     spare: Vec<usize>,
@@ -474,6 +478,7 @@ impl<'a> Builder<'a> {
             seen: storage.seen,
             aliases: storage.aliases,
             path: storage.path,
+            attempts: storage.attempts,
             depths: storage.depths,
             literals: storage.literals,
             spare: storage.spare,
@@ -504,6 +509,7 @@ impl<'a> Builder<'a> {
             seen: self.seen,
             aliases: self.aliases,
             path: self.path,
+            attempts: self.attempts,
             depths: self.depths,
             literals: self.literals,
             spare: self.spare,
@@ -632,11 +638,12 @@ impl<'a> Builder<'a> {
     /// `isArray`, without position, not a tag, on a `Named` JavaScript
     /// identifier `Array`. O(1): the callee's row, its node and the table
     /// row of its object.
-    fn is_array_is_array(&self, callee: &J<'a>) -> bool {
-        if callee.row.kind != Kind::Dot || callee.row.payload != 0 || callee.row.aux != 0 {
+    pub(super) fn is_array_is_array(&self, callee: &Expression<'a>) -> bool {
+        let row = self.row(callee);
+        if row.kind != Kind::Dot || row.payload != 0 || row.aux != 0 {
             return false;
         }
-        let Expression::StaticMemberExpression(member) = &callee.expr else {
+        let Expression::StaticMemberExpression(member) = callee else {
             return false;
         };
         if member.property.name != "isArray" {
@@ -1160,7 +1167,7 @@ impl<'a> Builder<'a> {
     pub fn call(&mut self, callee: J<'a>, mark: Mark, info: u32, pure: bool) -> J<'a> {
         let start = mark.0 as usize;
         let count = self.operands.len() - start;
-        let is_array = self.is_array_is_array(&callee);
+        let is_array = self.is_array_is_array(&callee.expr);
         // A call whose only argument is the unit value prints `f()`.
         let unit = count == 1 && {
             let row = self.operands[start].row;

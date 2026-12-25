@@ -86,6 +86,7 @@ REASONS = [
     "AliasedLocalType",
     "MissingType",
     "ModulePath",
+    "ExpansionLimit",
     "RecordAttribute",
     "OptionalField",
     "DeprecatedType",

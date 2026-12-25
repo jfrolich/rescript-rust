@@ -6478,8 +6478,7 @@ rows of `instance`, `copy` and `expand_head`, by 107 and 111), 100
      old side does (`ctype::record_trace_expansions`); the new side
      expands no trace yet (item 5 of "Corrections after the review of
      the ninth turn", at the end of 8.11);
-     one (4,000,069, corrected since: today's checker expands both heads
-     before it lowers) is the chain of `try_expand_head`, which makes
+     one (4,000,069) is the chain of `try_expand_head`, which makes
      the unexpanded abbreviation a member before unify2 lowers it
      (ctype.ml:1271-1276 then 587-589): the new side refuses the
      abbreviation itself, the old side lowers it and reports a node
@@ -9603,15 +9602,14 @@ beside its OCaml function, then the final review).
    Against the prototype the test passed: all 77 seeds fit, the four
    `NIL` seeds not read before (69000217, 84000296, 12000099,
    14000052) included, each differing only in `nil` nodes the old side
-   shares. Still unseen: the `Equal` class takes a new side that
-   answers `equal = true` wrongly on a listed seed, since that is what
-   the class expects there; a `FreeUnivar` seed is judged on its first
+   shares. The `Equal` class and its two lists are
+   gone (item 5). Still unseen: a `FreeUnivar` seed is judged on its first
    difference only; and a fault of the new side that makes a listed
    seed agree is seen by the set of seeds, not by the class (a
    `duplicate_type` that keeps `nil` failed the existing assertion).
 5. OWED, today's checker, each with a source program first (decision
    20): `equal` on a row that a unification extended
-   (`equal_rows_without_renaming` expands the field `row_more` where
+   (`eqtype_row` expands the field `row_more` where
    OCaml follows the chain, ctype.ml:3323 and btype.ml:148-151; 68
    seeds); the copy of `moregeneral` keeps `Tnil` (subst.ml:135-143; 7
    seeds, sharing only); `moregen_occur` asks `occur_univar` only with
@@ -11978,6 +11976,7 @@ the two judges finds a reason, and in what order, is in 10.19.
 | `FunctorApplication` | a path of a type that applies a functor | R6d |
 | `MissingType` | a type of another unit whose manifest names a type that is not there | R6d (10.18, F9) |
 | `ModulePath` | a published alias with more than 16 components waiting (`Scopes::module_shape`) | stays |
+| `ExpansionLimit` | expansions of a group's types that need more than 1 << 18 steps, or parameters with more than 1 << 14 parts (10.21, decision 74) | stays |
 | `AliasedLocalType` | a type of this unit through an alias of a module of this unit | R6d |
 | `RecordAttribute` | `@as("name")` on a field | R6e |
 | `OptionalField` | `x?: int` | R6e |
@@ -14511,9 +14510,23 @@ The numbers follow 10.18's and 10.17's. The code: `Decls::translate`
     what is met later has to be equal to it, which step 18 asks. So `un<s, t>`
     is `s`, and `un<t, s>` in the definition of `t` is `t`: cyclic. The checks
     of 10.16 read this from the templates, without making a type
-    (`Decls::evaluate`), with one budget of 1 << 20 steps for the parts of a
-    type; what needs more has no end. After the checks the kernel expands by
-    the same rule (`Checker::project`).
+    (`Decls::evaluate`). After the checks the kernel expands by the same rule
+    (`Checker::project`).
+    *Limits.* A structure has its parts once, however many ways of the
+    parameters lead to it, so `p40<'x>` with `type p1<'a> = p0<('a, 'a)>` and
+    so on has 80 parts. Two uses of one abbreviation are two types, and a chain
+    of `(p<'a>, p<'a>)` makes 2 to the n, in OCaml too. A unit whose parameters
+    need more than 1 << 14 parts, or an evaluation of more than 1 << 18 steps,
+    is declined (`ExpansionLimit`): today's checker answers. No limit refuses.
+    An evaluation without an end is found by a cycle test (`Repeats`): the same
+    use at the same place, or a use without a variable anywhere, with no
+    demand answered in between.
+    *Open.* A parameter that holds itself with new arguments each time has
+    parts without end, and only the limit sees it: `type rec t0<'a> =
+    (t2<t1<'a, 'a>> as 'x, t0<t2<'a>> as 'x) and t1<'a, 'b> =
+    t0<t0<list<int>>> and t2<'a> = 'a`. 28 of the 5,000 seeds of
+    `generate_constrained` decline for it. OCaml and today's checker refuse
+    every one.
     *Where this departs from OCaml*, all found by the oracle:
     - OCaml unifies while it walks, so a type can be a cycle because an
       earlier walk linked its nodes. Accepted here, refused there, each with
@@ -14542,12 +14555,23 @@ The numbers follow 10.18's and 10.17's. The code: `Decls::translate`
     expanded by OCaml's checks, which binds the variables of the constraint
     too: with `constraint 'p = t1<'q>` and `t1<'p> = int constraint 'p = int`,
     `'q` is `int`. `Decls::settle_parameters` does that once, after
-    step 18: before it a member that is such a use has to be refused.
+    step 18: before it a member that is such a use has to be refused. It comes
+    after the variances too: whether a variable can be deduced (75) is asked
+    while it is one. The manifest was captured before all of them, so that of a
+    declaration with a variable bound here is captured again and its parts are
+    built again; with the first one, `type rec t<'p> = array<'y> constraint 'p
+    = s<'y>` had a `'y` that no argument gives, and was equal to every array.
 75. **"A type variable cannot be deduced from the type parameters"**
     (decision 53). A variable a parameter holds without being one is allowed
     when a type of the parameters it is in is equal to the type it is used in
     (1187-1234). `held_variables` gives equal types one class, and nothing is
     done for a declaration without such a variable.
+    OCaml expands both types to compare them, which can bind the variable, and
+    takes that back after each type of the parameters (`eqtype_list`). With
+    `constraint 'p = s<'y>` and `s<'q> constraint 'q = int`, a body `'y` is
+    deduced when `s` is `int`, and is not when `s` is `string`, nor when an
+    `int` stands elsewhere in the parameters. So the types of the parameters
+    that hold such a use are compared one by one, with what each binds.
 76. **A use that is an instance as it stands is not unified.** The
     annotation compares the arguments with the declared parameters
     (`Annot::fits`), and unifies only when they do not have that structure. A
@@ -15030,7 +15054,7 @@ of the head in front of a tail that is shared. So here:
 **A head is compared by a number.** `key` is a constructor's or tag's `Name`, an
 array's or tuple's length, a constant's number. The numbers of constants come
 from one sort of the constants of the match by `const_compare` (int and char are
-equal, `0.0` and `-0.0` too), an interval's from its two bounds. No text is
+equal, `0.0` and `-0.0` too, and `1e400` and `1e500`; `0n` and `-0n` are not), an interval's from its two bounds. No text is
 compared or hashed in a column.
 
 *Groups* (`filter_all`, 799). The group of a constructor is found by its
@@ -15075,7 +15099,8 @@ the pattern as typed again. That one is printed, and the pool is cut back.
 - A record is printed open, unless an optional field in it was rewritten
   (compiler/common/pattern_printer.ml:100-126).
 
-**`possible` and the second part of an or-pattern** (typecore.ml:1810-1818). The second part
+**`possible` and the second part of an or-pattern** (typecore.ml:1810-1818, the
+retry at 1851-1862). The second part
 is tried when the first fails or anything typed AFTER it does, because
 the continuation is inside the `try`. Frames that have been left cannot be
 resumed. So `possible` keeps what is still to be typed as a chain of goals in a
@@ -15105,18 +15130,31 @@ the parts of the or-patterns side by side. The same attempts are made here, in t
 | fragile types: in the order met | 2162, 2194 | `(A, C)` of two types | `t`, then `u` |
 | **the 1,000 calls** | 1335-1337, 1345 | `C0(bool) .. C399(bool)`, one `(false)` missing | spent from the LAST constructor, since OCaml evaluates `rappend (f x) (try_many_gadt f rest)` from the right. Missing `C399(false)` is reported, missing `C0(false)` is not |
 
-*Today's checker departs in the last row*: it spends them from the first
-constructor (`exhaust_gadt_aux` in `src/types/parmatch.rs`), so it reports `C0(false)` and is silent for
-`C399(false)`. With 200 constructors both are reported by both.
+*Today's checker departed in the last row*: it spent them from the first
+constructor (`exhaust_gadt_aux` in `src/types/parmatch.rs`), so it reported `C0(false)` and was silent for
+`C399(false)`. With 200 constructors both are reported by both. Repaired there;
+`super_errors/fixtures/exhaustiveness_limit_{first,last}.res` have OCaml's text.
 
 **Cost of comparing cases with each other.** `get_mins` (1775) asks `le_pats` for
 every pair and `check_unused` asks `compats` for every pair: OCaml is quadratic in the cases.
-Here a case is entered in a chain for the head of each of its parts, and
-one for those that match anything. A pair is asked only when it shares a head or
-one side matches anything; for every other pair the answer is no by the head.
-Linear for n constructors or literals, quadratic in cases that share the first
-head, as `(A, 1)`, `(A, 2)`. A tuple or record is entered under its first
-part that is no wildcard.
+Here the cases are put in classes first (`Matrix::classify`), a tree: a class is split by
+head at the first part in which its cases differ, however deep that part is. Parts in which all
+have the same head are passed, so `(A, 1), (A, 2), ..` split at the second part and
+`Ok(X), Ok(Y), ..` below `Ok`. A case with a wildcard, an or-pattern or a range at the
+split stays at that node. A case is compared with those of its own class, those below the node it stays at
+and those that stay above it. The tree costs each case's own parts once.
+
+- *Why not a chain by the first head, or by the first two*: cases of a tuple of
+  three, or of `Ok(Some(X))`, share more than two heads, and the first part that
+  differs is found by the column code that is there anyway.
+- *Linear*: constructors, literals and tuples that differ somewhere, with any number of
+  shared heads before it, and a last `_`. *Still quadratic*: cases that stay at a
+  split, `(_, 1), (A, 2), (_, 3)`, and or-patterns of the first head,
+  `A | B`, `C | D`. OCaml is quadratic in all of them.
+- *A pair that is not asked has no other effect in OCaml*: `compat` (348) and `le_pat`
+  (1743) return a bool and raise nothing, `satisfiable` (1236), which `le_pat` falls back to,
+  only expands the type of a pattern (199, 906), and the 1,000 is counted in
+  `exhaust_gadt_aux` (1347) alone.
 
 **What has no counterpart, and why**
 
