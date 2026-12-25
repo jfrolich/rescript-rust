@@ -770,6 +770,10 @@ pub(crate) struct ExportValues<'a> {
     /// For each of `ids`, the value of the last top-level binding of the
     /// variable the export names; the export argument itself when it is no
     /// variable or nothing binds it.
+    ///
+    /// OCaml's `export_map` keeps the first binding and none of a `let rec`
+    /// (lam_coercion.ml:161-172). An identifier is bound once, so first and
+    /// last are the same.
     pub(crate) values: Vec<Lam>,
 }
 
@@ -788,8 +792,11 @@ impl<'a> ExportValues<'a> {
         let mut slots: AHashMap<Ident, usize> = AHashMap::with_capacity(args.len());
         for (slot, &arg) in args.iter().enumerate() {
             if let Some(id) = a.as_var(arg) {
+                // `bind_exports` keeps the variable of an export that has the
+                // variable's name and makes a new one for any other, and the
+                // names of a unit's exports differ.
                 let twice = slots.insert(id, slot);
-                debug_assert!(twice.is_none(), "{id:?} is exported twice");
+                debug_assert!(twice.is_none(), "{id:?} is exported under two names");
             }
         }
         // Bindings come in program order, so the last one of an identifier
@@ -947,6 +954,24 @@ mod regression_tests {
         assert_eq!(exports.values[..2], [other, second]);
         assert_eq!(a.as_var(exports.values[2]), Some(unbound));
         assert!(ExportValues::of(&a, first).is_none());
+    }
+
+    /// The walk goes on behind a sequence and a `let rec`, and reads the
+    /// bindings of the latter.
+    #[test]
+    fn an_export_is_found_behind_a_sequence_and_in_a_let_rec() {
+        let mut a = LamArena::with_capacity(16);
+        let [first, second, third, fourth] = [1, 2, 3, 4].map(|n| {
+            let constant = Lambda::const_(crate::lambda::Constant::string(n.to_string()));
+            a.import(&constant)
+        });
+        let (x, f, g, y) = (id("x", 1), id("f", 2), id("g", 3), id("y", 4));
+        let lam = program(&mut a, &[(y, fourth)], &[x, f, g, y]);
+        let lam = a.letrec(&[(f, second), (g, third)], lam);
+        let lam = a.seq_raw(first, lam);
+        let lam = a.let_(LetKind::Strict, x, first, lam);
+        let exports = ExportValues::of(&a, lam).unwrap();
+        assert_eq!(exports.values, [first, second, third, fourth]);
     }
 
     #[test]
