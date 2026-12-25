@@ -291,7 +291,7 @@ impl<'a> Walker<'a> {
     /// `check_univars` (2249-2275) of the variables from slot `vars` on: each is
     /// still a variable of its own, and is universal from now on. One head
     /// expansion and one generalization each.
-    fn stay_general(&mut self, vars: usize) -> bool {
+    pub(super) fn stay_general(&mut self, vars: usize) -> bool {
         let c = &mut *self.annot.c;
         for at in vars..self.w.values.len() {
             let var = Ty(self.w.values[at]);
@@ -330,7 +330,7 @@ impl<'a> Walker<'a> {
             && self.w.values[base + SOURCE] == NONE
         {
             self.w.values[base + SOURCE] = child.ty.0;
-            self.w.values[base + FLAGS] = child.flags;
+            self.w.values[base + FLAGS] = child.flags & NONEXPANSIVE;
             let loc = self.location(open.node);
             // 3111, with the place of the whole.
             self.no_record_on_dict(child.ty, loc)?;
@@ -479,7 +479,7 @@ impl<'a> Walker<'a> {
         let (member, _) = self.accessed(lid, record.ty)?;
         let (ty, own) = self.plain_label(member);
         self.unify_exp(*source, record.ty, own)?;
-        let flags = record.flags;
+        let flags = record.flags & NONEXPANSIVE;
         self.result(frame.node, frame.walk, Typed { ty, flags }, member)
     }
 

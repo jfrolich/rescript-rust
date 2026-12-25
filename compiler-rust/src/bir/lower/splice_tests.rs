@@ -1657,6 +1657,7 @@ pub(super) fn warm_end(a: &LamArena, root: Lam) -> [[u64; 6]; 2] {
                 allocation_counter::measure(|| shake::shake(&mut js, &mut state.arena, &mut block, plan, shaken))
             },
         ].map(|info| info.count_total);
+        assert!(shaken.is_clear(), "the next unit has other rows");
     }
     allocations
 }

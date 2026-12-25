@@ -2559,7 +2559,16 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         args: &[&Expression],
     ) -> RawLambda {
         let rb = self.b;
-        if cstr.cstr_inlined.is_some() {
+        if let Some(inlined) = &cstr.cstr_inlined {
+            // `E({})`: no written label leads to the path of the constructor,
+            // which is where OCaml's compiler stops (translcore.ml:1897).
+            if let crate::types::ConstructorKind::Extension(path) = &cstr.cstr_kind
+                && let [arg] = args
+                && let ExpressionDesc::Texp_record { fields, .. } = &arg.exp_desc
+                && self.ta.record_fields(*fields).is_empty()
+            {
+                return self.extension_of_no_field(env, path, inlined, loc);
+            }
             let elem = match args {
                 [arg] => match &arg.exp_desc {
                     ExpressionDesc::Texp_record { fields, extended_expression, .. } => {
@@ -2607,6 +2616,33 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                 )
             }
         }
+    }
+
+    /// The value of an extension constructor whose inline record has optional
+    /// fields only, none of them written: the constructor alone. The fields
+    /// are left out, as those of an ordinary constructor are for `{}`.
+    /// Cost: O(labels of the record), two nodes at most besides the path.
+    fn extension_of_no_field(
+        &mut self,
+        env: EnvRef,
+        path: &crate::types::Path,
+        inlined: &crate::types::TypeDeclaration,
+        loc: SrcLoc,
+    ) -> RawLambda {
+        let mutable = matches!(&inlined.type_kind,
+            crate::types::decl::TypeKind::TypeRecord(labels, _)
+                if labels.iter().any(|label| label.ld_mutable == TypeMutableFlag::Mutable));
+        let (mutable_flag, mutable) = if mutable {
+            (ParserMutableFlag::Mutable, Mutable::Mutable)
+        } else {
+            (ParserMutableFlag::Immutable, Mutable::Immutable)
+        };
+        let slot = self.translate_extension_path_raw(env, path, loc);
+        self.b.prim(
+            Primitive::Pmakeblock(TagInfo::RecordExt { fields: Vec::new(), mutable_flag }, mutable),
+            &[slot],
+            self.lam_loc(loc),
+        )
     }
 
     /// An inline record already carries its constructor representation,
@@ -2894,12 +2930,11 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                 }
                 RecordRepresentation::RecordExtension => {
                     // translcore.ml:1870-1876 reads the path of `lbl_all.(0)`.
-                    let Some(first_lbl) = first_lbl.or(all_labels.first()) else {
-                        return rb.unit();
-                    };
-                    let path = match self.type_desc(first_lbl.lbl_res) {
-                        TypeDesc::Tconstr { path, .. } => path,
-                        _ => return rb.unit(),
+                    // A literal without a written label is made in
+                    // `extension_of_no_field`.
+                    let first_lbl = first_lbl.expect("an extension record has a written label");
+                    let TypeDesc::Tconstr { path, .. } = self.type_desc(first_lbl.lbl_res) else {
+                        unreachable!("the label of an extension record belongs to its constructor")
                     };
                     let mut args = Vec::with_capacity(elems.len() + 1);
                     args.push(self.translate_extension_path_raw(env, &path, loc));

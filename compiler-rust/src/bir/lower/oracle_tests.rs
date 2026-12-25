@@ -2032,7 +2032,7 @@ fn compared_names(arena: LamArena, root: Lam, resolver: Option<&crate::js_ir::Mo
         .map(|var| lowered.program.idents[bir.vars.j_origin[var].index()])
         .collect();
     let modules: Vec<Ident> = bir.pools.j_modules.iter().map(|module| module.id).collect();
-    let free = names::free_lists(bir, &lowered.program.idents);
+    let free = names::free_lists(&crate::bir::j::rows::Rows::default(), bir, &lowered.program.idents);
     let exported = bridge_j::export_lowered(&lowered.program).expect("lowered program exports").program;
     let mut program = LambdaCompiler::bir_coerced_program(
         exported.program.arena,

@@ -178,7 +178,9 @@ pub trait Js {
     /// The number of operands. O(1).
     fn arity(&self, a: &Pools, r: Self::Ref<'_>) -> u32;
     /// Operand `index`, in the order of the node's fields in
-    /// `bir/node.rs` (a call: the callee, then the arguments). O(1).
+    /// `bir/node.rs` (a call: the callee, then the arguments). O(1) on rows;
+    /// on the builder an operand of a block of fields costs the logarithm of
+    /// the fields the block leaves out, any other O(1).
     /// Panics when `index` is not below [`Js::arity`].
     fn operand<'r>(&self, a: &'r Pools, r: Self::Ref<'r>, index: u32) -> Self::Ref<'r>;
     /// Whether the node has a source location. O(1).
