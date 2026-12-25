@@ -4185,7 +4185,7 @@ fn decode_cmj_list<T>(
 #[derive(Clone, Debug)]
 struct ModuleStampSubstMap {
     stamps: HashMap<IdentKey, Arc<Path>>,
-    paths: HashMap<crate::types::context::SamePathKey, Arc<Path>>,
+    paths: HashMap<SubstPathKey, Arc<Path>>,
 }
 
 impl Default for ModuleStampSubstMap {
@@ -4218,7 +4218,7 @@ impl ModuleStampSubstMap {
             return None;
         }
         self.paths
-            .get(&crate::types::context::SamePathKey::new(*path))
+            .get(&SubstPathKey::new(*path))
     }
 }
 
@@ -4271,6 +4271,52 @@ impl std::hash::Hash for IdentKey {
     }
 }
 
+/// What a path that is no identifier is looked up by (`Path_map`,
+/// compiler/ml/subst.ml:27: `Path.compare`, whose identifiers compare by stamp
+/// and name). `Path::same` compares the stamp alone, which two heads read from
+/// two units can share.
+#[derive(Clone, Debug)]
+struct SubstPathKey(Path);
+
+impl SubstPathKey {
+    fn new(path: Path) -> Self {
+        SubstPathKey(path)
+    }
+}
+
+impl PartialEq for SubstPathKey {
+    /// One word for two paths that differ, one walk of the path otherwise.
+    fn eq(&self, other: &Self) -> bool {
+        fn same_heads(mut a: Path, mut b: Path) -> bool {
+            loop {
+                match (a.view(), b.view()) {
+                    (PathView::Pident(x), PathView::Pident(y)) => {
+                        return x.name_atom() == y.name_atom();
+                    }
+                    (PathView::Pdot(x, ..), PathView::Pdot(y, ..)) => (a, b) = (*x, *y),
+                    (PathView::Papply(f, x), PathView::Papply(g, y)) => {
+                        if !same_heads(*f, *g) {
+                            return false;
+                        }
+                        (a, b) = (*x, *y);
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        self.0.same(&other.0) && same_heads(self.0, other.0)
+    }
+}
+
+impl Eq for SubstPathKey {}
+
+impl std::hash::Hash for SubstPathKey {
+    /// The hash of `Path::same`: one word.
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.0.same_hash());
+    }
+}
+
 /// The type-path domain of a component substitution. In-process signatures
 /// retain qualified declaration paths as well as their original binders.
 /// Both denote the same explicit substitution entry, not equivalent spellings.
@@ -4279,11 +4325,11 @@ impl std::hash::Hash for IdentKey {
 struct TypeSubstPaths {
     /// The types and the module types; a module type also without a stamp.
     stamps: HashMap<IdentKey, Path>,
-    qualified: HashMap<crate::types::context::SamePathKey, Path>,
+    qualified: HashMap<SubstPathKey, Path>,
     /// `Type_function {params; body}` replacements (subst.ml:23-25, 47-48):
     /// a constructor with this path becomes `Ctype.apply Env.empty params
     /// body args` (subst.ml:165-172).
-    functions: HashMap<crate::types::context::SamePathKey, (Vec<TypeExprRef>, TypeExprRef)>,
+    functions: HashMap<SubstPathKey, (Vec<TypeExprRef>, TypeExprRef)>,
 }
 
 impl Default for TypeSubstPaths {
@@ -4307,7 +4353,7 @@ impl TypeSubstPaths {
             return None;
         }
         self.functions
-            .get(&crate::types::context::SamePathKey::new(*path))
+            .get(&SubstPathKey::new(*path))
     }
 }
 
@@ -4418,7 +4464,7 @@ fn build_subst_maps(
                     && matches!(source.view(), PathView::Pdot(..))
                 {
                     maps.type_stamp_map.qualified.insert(
-                        crate::types::context::SamePathKey::new(*source),
+                        SubstPathKey::new(*source),
                         qualified_path,
                     );
                 }
@@ -4834,7 +4880,7 @@ mod tests {
         assert_eq!(source, target);
         let mut types = TypeSubstPaths::default();
         types.qualified.insert(
-            crate::types::context::SamePathKey::new(source),
+            SubstPathKey::new(source),
             target,
         );
         let names = HashMap::new();
@@ -5327,14 +5373,14 @@ pub(crate) fn substitute_signature_with_path_subst(
                 }
                 _ => {
                     maps.type_stamp_map.qualified.insert(
-                        crate::types::context::SamePathKey::new(*key),
+                        SubstPathKey::new(*key),
                         *target,
                     );
                 }
             },
             TypeReplacement::Function { params, body } => {
                 maps.type_stamp_map.functions.insert(
-                    crate::types::context::SamePathKey::new(*key),
+                    SubstPathKey::new(*key),
                     (params.clone(), *body),
                 );
             }
@@ -5351,7 +5397,7 @@ pub(crate) fn substitute_signature_with_path_subst(
             }
             _ => {
                 maps.module_stamp_map.paths.insert(
-                    crate::types::context::SamePathKey::new(*key),
+                    SubstPathKey::new(*key),
                     Arc::new(*target),
                 );
             }
@@ -6827,7 +6873,7 @@ fn substitute_type_path(
     if !type_stamp_map.qualified.is_empty()
         && let Some(target) = type_stamp_map
             .qualified
-            .get(&crate::types::context::SamePathKey::new(*path))
+            .get(&SubstPathKey::new(*path))
     {
         return *target;
     }
