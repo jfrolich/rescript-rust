@@ -577,6 +577,7 @@ impl Walk<'_> {
         match result {
             Ok(()) => {}
             Err(Stop::Declined(reason)) => return stop(Ok(reason)),
+            Err(Stop::General) => unreachable!("no derived item"),
             Err(Stop::Error) => {
                 // A name something passed over brings, below a module.
                 let passed = self.side.st.unbound.is_some_and(|unbound| {

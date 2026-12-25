@@ -98,6 +98,10 @@ pub enum BinderKind {
     Alias,
     /// An `external`. Payload: its type.
     External,
+    /// An `external` with a path relative to its unit: a value to the items after
+    /// it and to other units (compiler/ml/typemod.ml:1476), but one that is
+    /// deprecated in its own structure too. Payload: its type.
+    RelativeExternal,
     /// A type declaration. Payload: its index in `expand::TypeTable`.
     Type,
     /// A constructor of a variant. Payload: its member row.
@@ -126,9 +130,11 @@ impl BinderKind {
     /// O(1): the namespace a binder of this kind is bound in.
     pub const fn namespace(self) -> Namespace {
         match self {
-            BinderKind::Let | BinderKind::Variable | BinderKind::Alias | BinderKind::External => {
-                Namespace::Value
-            }
+            BinderKind::Let
+            | BinderKind::Variable
+            | BinderKind::Alias
+            | BinderKind::External
+            | BinderKind::RelativeExternal => Namespace::Value,
             BinderKind::Type => Namespace::Type,
             BinderKind::Constructor | BinderKind::Extension => Namespace::Constructor,
             BinderKind::Label => Namespace::Label,
@@ -550,6 +556,10 @@ pub enum WarningKind {
     /// Warnings 4, 8, 11, 12, 25, 56 and 57, of a match. `a`: its text in
     /// `WalkState::found`. (R5b-4)
     Match,
+    /// What the frontend found in an external, and warning 101 for its
+    /// attributes. `a`: its row in `WalkState::external`, `b`: its
+    /// number. (R6e)
+    External,
     // Raised by attributes. (R5b-5)
     /// Warning 47, at the attribute's name. `a`: 0 for a list that is ill
     /// formed, 1 for a payload that is no string.
@@ -665,7 +675,8 @@ pub struct Scopes {
     /// Which warnings are on. (R5b-5)
     pub warning_sets: WarningSets,
     /// The first and the last binder of each pattern with several variables in a
-    /// `let` inside an expression, in the order made ([`Scopes::local_values`]).
+    /// `let` inside an expression, in the order made ([`Scopes::local_values`]);
+    /// at the end of the unit those with a used one (`Scopes::keep_used_patterns`).
     pub local_patterns: Vec<(u32, u32)>,
 
     /// The recursive group whose declarations are being translated: its

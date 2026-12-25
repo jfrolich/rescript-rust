@@ -108,6 +108,8 @@ fn compare_oracle(mut arena: LamArena, root: Lam, resolver: Option<&crate::js_ir
             compiler.check_div_by_zero = checks;
             compiler.awaited_units = crate::lambda::lam_compile_main::awaited_units(&arena, root);
             let compiled = compiler.bir_lower_oracle(&mut arena, root, cx.cont, target);
+            let expected_error = compiler.take_diagnostic().map(|error| error.message);
+            assert_eq!(lowered.error.map(|(_, error)| error.message()), expected_error, "the first error, context {cx:?}");
             use crate::lambda::lam_compile::OutputFinished;
             let expected_finished = match compiled.finished {
                 OutputFinished::True => Finished::True,
@@ -808,6 +810,43 @@ fn a_return_conditional_does_not_fold_over_a_statement_form() {
     compare(a, root);
 }
 
+/// `x && throw 1`, `x || throw 1`: the value of a throw is `undefined`, which is
+/// assigned behind it (compiler/core/lam_compile.ml:1856).
+#[test]
+fn a_throw_on_the_right_of_a_short_circuit_assigns_undefined() {
+    use crate::lambda::LamLoc;
+    use crate::lambda::lam_primitive::Primitive as P;
+    for kind in [P::Psequand, P::Psequor] {
+        let mut a = LamArena::new();
+        let x = a.var(Ident::new("x", 10, IdentFlags::NONE));
+        let one = a.const_(C::Int { i: 1, comment: None });
+        let thrown = a.prim_raw(P::Praise, &[one], LamLoc::NONE);
+        let root = a.prim_raw(kind, &[x, thrown], LamLoc::NONE);
+        compare(a, root);
+    }
+}
+
+/// `f({init(1); {let q = throw 2; init(q)}; 5})`: the sequence ends in the
+/// binding, which has no value of its own, and the call takes one.
+#[test]
+fn a_sequence_that_ends_in_a_binding_that_throws_has_a_value() {
+    use crate::lambda::lam_primitive::Primitive as P;
+    use crate::lambda::{ApInfo, LamLoc};
+    let mut a = LamArena::new();
+    let q = Ident::new("q", 10, IdentFlags::NONE);
+    let [one, two, five] = [1, 2, 5].map(|i| a.const_(C::Int { i, comment: None }));
+    let first = a.prim_raw(P::PinitMod, &[one], LamLoc::NONE);
+    let thrown = a.prim_raw(P::Praise, &[two], LamLoc::NONE);
+    let read = a.var(q);
+    let used = a.prim_raw(P::PinitMod, &[read], LamLoc::NONE);
+    let bound = a.let_(LetKind::Strict, q, thrown, used);
+    let tail = a.seq_raw(bound, five);
+    let argument = a.seq_raw(first, tail);
+    let f = a.var(Ident::new("f", 30, IdentFlags::NONE));
+    let root = a.apply_raw(f, &[argument], ApInfo { loc: LamLoc::NONE });
+    compare(a, root);
+}
+
 #[test]
 fn a_result_the_lowering_assigns_is_not_held_before_a_statement_argument() {
     // A:28 delay_safe reads C:404 `assignable`, the targets of level-L
@@ -985,9 +1024,7 @@ fn legacy_text_assigning(build: impl Fn(&mut LamArena) -> Lam, order: &[u8], ass
 /// The text of `program` after the passes `order` of the backend in use, by
 /// their numbers in THREE_TREES 11.4; 7 empties the declarations pass 3 left
 /// dead, as check mode does before it compares (`before`); 8 makes a dead
-/// declaration with an effect the statement of its value, as pass 3 does where
-/// it maps one: it does not map the function literals among the arguments of a
-/// call it inlines; 10 is pass 5 in a unit that preserves JSX.
+/// record rest the statement of its value; 10 is pass 5 in a unit that preserves JSX.
 fn legacy_passes(mut program: JsDepsProgram, order: &[u8], assignable: &ahash::AHashSet<Ident>) -> String {
     use crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass as flatten;
     use crate::lambda::js_shake::apply_js_shake_pass as shake;
@@ -1005,7 +1042,7 @@ fn legacy_passes(mut program: JsDepsProgram, order: &[u8], assignable: &ahash::A
                 program
             }
             8 => {
-                crate::lambda::js_pass_tailcall_inline::state_dead_effects(&mut program.program);
+                crate::lambda::js_pass_tailcall_inline::state_dead_rests(&mut program.program);
                 program
             }
             _ => unreachable!("pass number"),
@@ -3431,4 +3468,93 @@ fn an_unused_value_leaves_what_it_leaves_in_ocaml() {
     let value = a.seq_raw(head, last);
     let root = call(&mut a, "h", &[value]);
     assert_eq!(effect_text(a, root), "h((c() ? (f(), undefined) : undefined, g()));");
+}
+
+#[test]
+fn the_first_error_is_the_legacy_one() {
+    use crate::lambda::{ApInfo, LamLoc, SwitchDispatch, SwitchKey, lam_primitive::Primitive};
+    // OCaml stops at the first error it compiles, so of two in one term the
+    // order of lowering decides which is reported. `compare` compares the
+    // errors in every context.
+    fn import(a: &mut LamArena) -> Lam {
+        // No resolver finds the module.
+        let source = crate::lambda::lam_primitive::ImportSource::ImportModule { module_: Ident::create_persistent("Other"), path: vec!["Inner".into(), "value".into()] };
+        a.prim_raw(Primitive::Pimport(Box::new(source)), &[], LamLoc::NONE)
+    }
+    fn has(a: &mut LamArena) -> Lam {
+        let dict = a.var(Ident::new("dict", 30, IdentFlags::NONE));
+        a.prim_raw(Primitive::PdictHas, &[dict], LamLoc::NONE)
+    }
+    let id = |name: &str, stamp| Ident::new(name, stamp, IdentFlags::NONE);
+    type Form<'a> = dyn Fn(&mut LamArena, Lam, Lam) -> Lam + 'a;
+    let forms: &[(&str, &Form<'_>)] = &[
+        ("sequence", &|a, x, y| a.seq_raw(x, y)),
+        ("declaration", &|a, x, y| a.let_(LetKind::Strict, id("b", 31), x, y)),
+        ("alias", &|a, x, y| a.let_(LetKind::Alias, id("b", 31), x, y)),
+        ("mutable", &|a, x, y| a.let_(LetKind::Variable, id("b", 31), x, y)),
+        ("arguments", &|a, x, y| { let f = a.var(id("f", 32)); a.apply_raw(f, &[x, y], ApInfo { loc: LamLoc::NONE }) }),
+        ("callee", &|a, x, y| a.apply_raw(x, &[y], ApInfo { loc: LamLoc::NONE })),
+        ("block", &|a, x, y| a.prim_raw(Primitive::Pmakeblock(crate::lambda::TagInfo::Tuple, crate::lambda::lam_primitive::Mutable::Immutable), &[x, y], LamLoc::NONE)),
+        ("comparison", &|a, x, y| a.prim_raw(Primitive::Pjscomp(crate::lambda::Comparison::Eq), &[x, y], LamLoc::NONE)),
+        ("and", &|a, x, y| a.prim_raw(Primitive::Psequand, &[x, y], LamLoc::NONE)),
+        ("or", &|a, x, y| a.prim_raw(Primitive::Psequor, &[x, y], LamLoc::NONE)),
+        ("test and branch", &|a, x, y| { let z = a.const_(C::JsTrue); a.if_raw(x, y, z) }),
+        ("test and other branch", &|a, x, y| { let z = a.const_(C::JsTrue); a.if_raw(x, z, y) }),
+        ("branches", &|a, x, y| { let c = a.var(id("c", 33)); a.if_raw(c, x, y) }),
+        ("branches with statements", &|a, x, y| {
+            let c = a.var(id("c", 33));
+            let f = a.var(id("f", 32));
+            let call = a.apply_raw(f, &[], ApInfo { loc: LamLoc::NONE });
+            let x = a.let_(LetKind::Strict, id("b", 31), call, x);
+            a.if_raw(c, x, y)
+        }),
+        ("while", &|a, x, y| a.while_(x, y)),
+        ("bounds of a loop", &|a, x, y| { let z = a.const_(C::JsTrue); a.for_(id("i", 36), x, y, crate::lambda::DirectionFlag::Upto, z) }),
+        ("bound and body of a loop", &|a, x, y| { let z = a.const_(C::Int { i: 1, comment: None }); a.for_(id("i", 36), z, x, crate::lambda::DirectionFlag::Upto, y) }),
+        ("for of", &|a, x, y| a.for_of(id("i", 36), x, y)),
+        ("cases", &|a, x, y| {
+            let c = a.var(id("c", 33));
+            let actions = a.add_list(&[x, y]);
+            let info = a.add_switch(true, (0..2).map(SwitchKey::Int), false, std::iter::empty(), false, SwitchDispatch::Direct);
+            a.switch_raw(c, actions, info)
+        }),
+        ("string cases", &|a, x, y| { let c = a.var(id("c", 33)); a.string_switch(c, &[("k", x)], Some(y)) }),
+        ("string scrutinee", &|a, x, y| { let z = a.const_(C::JsTrue); a.string_switch(x, &[("k", y)], Some(z)) }),
+        ("handler", &|a, x, y| a.try_(x, id("e", 34), y)),
+        ("catch", &|a, x, y| {
+            let c = a.var(id("c", 33));
+            let exit = a.static_raise(1, &[]);
+            let body = a.if_raw(c, exit, x);
+            a.static_catch(body, 1, &[], y)
+        }),
+        ("function", &|a, x, y| { let f = a.function_(0, &[], x, Default::default(), LamLoc::NONE); a.seq_raw(f, y) }),
+        ("recursive", &|a, x, y| {
+            let x = a.function_(0, &[], x, Default::default(), LamLoc::NONE);
+            let y = a.function_(0, &[], y, Default::default(), LamLoc::NONE);
+            let end = a.var(id("f", 32));
+            a.letrec(&[(id("f", 32), x), (id("g", 35), y)], end)
+        }),
+        ("dropped value", &|a, x, y| { let x = a.prim_raw(Primitive::Pignore, &[x], LamLoc::NONE); a.seq_raw(x, y) }),
+    ];
+    for (name, form) in forms {
+        println!("{name}");
+        for flipped in [false, true] {
+            let mut a = LamArena::new();
+            let (x, y) = if flipped { (has(&mut a), import(&mut a)) } else { (import(&mut a), has(&mut a)) };
+            let root = form(&mut a, x, y);
+            compare(a, root);
+        }
+    }
+}
+
+#[test]
+fn a_function_of_more_than_65535_parameters_is_lowered() {
+    let count = usize::from(u16::MAX) + 2;
+    let params: Vec<_> = (0..count).map(|i| Ident::new("p", 100 + i as i32, IdentFlags::NONE)).collect();
+    let mut a = LamArena::new();
+    let body = a.var(params[count - 1]);
+    let function = a.function_(count as i32, &params, body, Default::default(), crate::lambda::LamLoc::NONE);
+    let input = bridge::import_for_lowering(&a, function).unwrap().into_imported();
+    let View::Fun { header, .. } = input.arena.view(input.root) else { panic!("a function") };
+    assert_eq!(input.arena.function(header).params.iter().count(), count);
 }

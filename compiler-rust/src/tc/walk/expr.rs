@@ -1,14 +1,14 @@
 //! Identifiers, constants and functions (CHECKER_REWRITE.md 10.22).
 
 use super::super::decl::{predefined_index, variable};
-use super::super::exhaust::Case;
+use super::super::exhaust::{Case, Partial};
 use super::super::expand::ExpandMode;
 use super::super::foreign::Origin;
 use super::super::graph::{ARROW, CONSTR, NONE, Node, Param, Ty, VAR};
 use super::super::name_table::Name;
 use super::super::names::PathErrorKind;
 use super::super::pattern::{constructor, is_var, literal};
-use super::super::scope::{Binder, BinderKind, Key, Namespace, RECURSIVE, ResolvedKind};
+use super::super::scope::{Binder, BinderKind, Key, Namespace, RECURSIVE, Resolved, ResolvedKind};
 use super::super::{Declined, Stop};
 use super::typetexp::AnnotState;
 use super::{
@@ -41,8 +41,26 @@ impl<'a> Walker<'a> {
         lid: &Loc<LidentIdx>,
         walk: Walk,
     ) -> Result<Flow, Stop> {
-        let loc = lid.loc.0;
-        let path = self.annot.arena.get_longident(lid.txt);
+        let (item, scheme) = self.used_value(lid.txt, lid.loc.0, walk.flags)?;
+        let rule = self.w.rules.get(scheme as usize).copied().unwrap_or(0);
+        let typed = Typed {
+            ty: self.use_scheme(scheme),
+            flags: NONEXPANSIVE | rules::flags(rule),
+        };
+        self.result(node, walk, typed, item.0)
+    }
+
+    /// The value a name or a path stands for, its uses at `loc`, and its row of
+    /// [`super::WalkState::schemes`]; the errors and the declines of
+    /// [`Walker::enter_ident`], with its cost but the instance. `flags` are
+    /// `Walk::flags`.
+    pub fn used_value(
+        &mut self,
+        lid: LidentIdx,
+        loc: u32,
+        flags: u32,
+    ) -> Result<(Resolved, u32), Stop> {
+        let path = self.annot.arena.get_longident(lid);
         let (Longident::Lident(text) | Longident::Ldot(_, text)) = path else {
             return Err(Stop::Declined(Declined::FunctorApplication));
         };
@@ -56,7 +74,7 @@ impl<'a> Walker<'a> {
         } else {
             match self.annot.find_path(Namespace::Value, path, loc) {
                 Ok(found) => found,
-                Err(Stop::Error) => return Err(self.unbound_path(loc, key, walk)),
+                Err(Stop::Error) => return Err(self.unbound_path(loc, key, flags)),
                 Err(declined) => return Err(declined),
             }
         };
@@ -86,23 +104,18 @@ impl<'a> Walker<'a> {
             ResolvedKind::Import(member) => self.foreign_scheme(member, key.name(), found.layer)?,
             ResolvedKind::Unit(_) => unreachable!("a unit is no value"),
         };
-        let rule = self.w.rules.get(scheme as usize).copied().unwrap_or(0);
-        let typed = Typed {
-            ty: self.use_scheme(scheme),
-            flags: NONEXPANSIVE | rules::flags(rule),
-        };
-        self.result(node, walk, typed, found.item.0)
+        Ok((found.item, scheme))
     }
 
     /// The error of a path to a value that `Annot::find_path` refused. That a
     /// module has no `make` is an error of its own for the component of a JSX
     /// element (compiler/ml/typecore.ml:2636-2642). O(1).
     #[cold]
-    fn unbound_path(&mut self, loc: u32, key: Key, walk: Walk) -> Stop {
+    fn unbound_path(&mut self, loc: u32, key: Key, flags: u32) -> Stop {
         let unbound = self.annot.st.unbound.expect("written with the error");
         match unbound.error.kind {
             PathErrorKind::Unbound
-                if walk.flags & JSX_COMPONENT != 0
+                if flags & JSX_COMPONENT != 0
                     && self.annot.scopes.names.text(key.name()) == "make" =>
             {
                 self.refuse(ErrorKind::JsxWithoutMake, loc, NONE)
@@ -401,7 +414,6 @@ impl<'a> Walker<'a> {
             // The pattern has an `option` of its own around the same part (4003), which
             // the published type of a function that returns it shows.
             let ty = if param.p_lbl.is_optional() {
-                let ty = self.instance_of(ty);
                 let part = self.option_part(open.node, ty)?;
                 constructor(&mut self.annot.c.g, OPTION, &[part])
             } else {
@@ -435,7 +447,6 @@ impl<'a> Walker<'a> {
     /// Slots pushed: those of `Walker::open_bindings` for one binding. Cost:
     /// [`Walker::pattern`] and one unification.
     fn open_default(&mut self, pattern: PatIdx, default: ExprIdx, ty: Ty) -> Result<Ty, Stop> {
-        let ty = self.instance_of(ty);
         let given = self.option_part(default, ty)?;
         self.annot.c.g.begin_def();
         self.begin_patterns();
@@ -562,14 +573,16 @@ impl<'a> Walker<'a> {
 
     /// The checks of the parameters that are no variables, each a match of one
     /// case (4205-4240), after the body. One with a default is the variable of its
-    /// option. `types` is the slot of the first one's type. 1 step a parameter and
+    /// option. `types` is the slot of the first one's type. The first of those that can
+    /// fail in `Rows::partial`, or [`NONE`]. 1 step a parameter and
     /// [`Walker::check_cases`].
     fn check_parameters(
         &mut self,
         node: ExprIdx,
         params: &[FunParam],
         types: usize,
-    ) -> Result<(), Stop> {
+    ) -> Result<u32, Stop> {
+        let mut partial = NONE;
         for (at, param) in params.iter().enumerate() {
             let pat = self.w.rows.pats[param.p_pat.0 as usize].pat;
             if param.p_default.is_some() || self.matches_all(pat) {
@@ -582,9 +595,12 @@ impl<'a> Walker<'a> {
                 loc: self.w.pats.locs[pat as usize],
             });
             let ty = Ty(self.w.values[types + at]);
-            self.check_cases(node, ty, first..first + 1, true)?;
+            if self.check_cases(node, ty, first..first + 1, true)? == Partial::Partial {
+                partial = partial.min(self.w.rows.partial.len() as u32);
+                self.w.rows.partial.push(param.p_pat);
+            }
         }
-        Ok(())
+        Ok(partial)
     }
 
     /// A default is typed: the end of its `let`, and its pattern is in scope for the
@@ -603,19 +619,19 @@ impl<'a> Walker<'a> {
         if frame.state != 0 {
             let slots = types + params.len();
             let mark = self.w.values[slots];
-            self.close_binding(slots, child)?;
+            self.close_default(slots)?;
             self.w.values.truncate(slots);
             self.bind_variables(mark);
             return self.parameters(fun, &params, frame.state as usize);
         }
         self.leave_scope();
-        self.check_parameters(frame.node, &params, types)?;
+        let partial = self.check_parameters(frame.node, &params, types)?;
         let ty = match self.w.values[base] {
             NONE => self.arrow(&params, types, child.ty),
             arrow => Ty(arrow),
         };
         self.pop_frame();
         let flags = NONEXPANSIVE;
-        Ok(self.done(frame.node, Typed { ty, flags }, NONE))
+        Ok(self.done(frame.node, Typed { ty, flags }, partial))
     }
 }

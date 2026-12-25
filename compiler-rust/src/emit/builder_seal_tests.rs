@@ -642,7 +642,7 @@ fn seal<'a>(b: &mut Builder<'a>, statements: impl IntoIterator<Item = S<'a>>) ->
 
 fn seal_with<'a>(b: &mut Builder<'a>, statements: impl IntoIterator<Item = S<'a>>, names: &Names) -> String {
     let statements = list(b, statements);
-    let sealed = b.seal(statements, names).unwrap();
+    let sealed = b.seal(statements, names);
     let (text, _) = b.print(sealed, &File::default(), names.0.iter().map(String::as_str), None, None).unwrap();
     text.trim_end().trim_end_matches("/* No side effect */").trim().split('\n').map(str::trim).collect::<Vec<_>>().join(" ")
 }
@@ -1716,7 +1716,7 @@ fn an_element_stands_in_an_element() {
             let declared = let_(&mut b, 9, literal);
             let names = Names::new();
             let statements = list(&mut b, [declared]);
-            let sealed = b.seal(statements, &names).unwrap();
+            let sealed = b.seal(statements, &names);
             let (text, _) = b.print(sealed, &File::default(), names.0.iter().map(String::as_str), None, None).unwrap();
             assert!(text.contains("  return <p>\n    <p>\n      {1}\n    </p>\n  </p>;\n"), "{text}");
         }
@@ -2069,7 +2069,7 @@ fn the_seal_costs_its_parts_however_they_nest() {
                             b.copy_list(unit, &mut fresh);
                         }
                         _ => {
-                            b.seal(unit, &names).unwrap();
+                            b.seal(unit, &names);
                         }
                     });
                     cost = b.steps - before;

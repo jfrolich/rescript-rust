@@ -1,0 +1,13 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/record_parts_leave_a_module.res[0m:[2m12:6[0m
+
+  10 [2m│[0m   pass(first ? ({M.x: 0}, {M.x: 0}) : ({M.x: 0}, {M.x: 0}), ((a, b)) =>
+     [2m│[0m  {
+  11 [2m│[0m     ignore(keep(a))
+  [1;31m12[0m [2m│[0m     ([1;31mb[0m: string)
+  13 [2m│[0m   })
+  14 [2m│[0m }
+
+  This has type: [1;31mpoint[0m
+  But it's expected to have type: [1;33mstring[0m

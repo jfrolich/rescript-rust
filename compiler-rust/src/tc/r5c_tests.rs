@@ -2,8 +2,8 @@
 //! CHECKER_REWRITE.md 10.24).
 
 use super::bridge::members::{Descriptions, external};
-use super::bridge::to_old::to_old;
-use super::bridge::types::Types;
+use super::bridge::to_old::own_signature;
+use super::bridge::types::{Types, next_stamp};
 use super::decl::{MEMBER_ARGS_SHIFT, MEMBER_MUTABLE, MEMBER_OPTIONAL, NOT_LOCAL, RECORD};
 use super::decl_oracle::{
     Library, NewSide, parsed, todays_answer_opened, unit_of, without_positions,
@@ -15,7 +15,6 @@ use super::unit::{Item, Opens, Unit};
 use super::walk_oracle::{self, Around, values_of};
 use super::{Stop, member_oracle, steps};
 use crate::cmi::persistent_env::{ModuleRegistry, PersistentEnv};
-use crate::cmi::portable_types::import_checker_publication;
 use crate::context::IdGenerator;
 use crate::ident::Ident;
 use crate::types::asttypes::MutableFlag;
@@ -80,13 +79,14 @@ fn exported(side: &NewSide) -> Vec<(Binder, Ty)> {
 fn converted(side: &mut NewSide) -> String {
     let values = exported(side);
     let ctx = context();
+    let next = next_stamp(&side.worker);
     let mut types = Types::new(&mut side.worker, &ctx);
     let mut last = 0;
     let signature: Vec<_> = values
         .into_iter()
         .map(|(binder, ty)| {
             let ident = types.ident(binder);
-            assert!(ident.stamp() > last && ident.stamp() < types.next_stamp());
+            assert!(ident.stamp() > last && ident.stamp() < next);
             last = ident.stamp();
             let value = ValueDescription {
                 val_type: types.convert(ty),
@@ -391,16 +391,13 @@ fn a_conversion_is_linear() {
 /// Units with records, constructors, patterns and `switch`, over a library.
 #[test]
 fn converted_types_of_members_print_as_todays() {
-    let library = Library::new(&[
-        ("Shapes", &member_oracle::library()),
-        ("Thin", &member_oracle::thin()),
-        ("Again", member_oracle::AGAIN),
-    ]);
+    let units = member_oracle::units();
+    let library = Library::new(&units.each_ref().map(|(name, text)| (*name, text.as_str())));
     let mut compared = 0;
-    for opened in [false, true] {
+    for opens in [&[][..], &["Shapes"], &["Shapes", "Over"]] {
+        let opens: Vec<_> = opens.iter().map(|name| name.to_string()).collect();
         let cases = (0..1_500).map(member_oracle::generate);
-        let texts = cases.filter(|case| case.opened == opened);
-        let opens = vec!["Shapes".to_string(); usize::from(opened)];
+        let texts = cases.filter(|case| case.opens() == opens);
         compared += agreed(&library, &opens, texts.map(|case| case.items.text()));
     }
     println!("{compared} of 1500 compared");
@@ -419,9 +416,7 @@ fn with_environment<T>(
     let ctx = context();
     let mut check = TypeCheckContext::new(&ctx, unit.arena);
     check.set_persistent_env(PersistentEnv::from_registry(registry));
-    let pool = ctx.thread_store().shared_pool();
-    let mut published = to_old(&segment).into_pool(pool);
-    let signature = import_checker_publication(&mut published, unit.name, &ctx).expect("read");
+    let signature = own_signature(&segment, &ctx);
     let mut env = initial_env(&ctx);
     for item in signature.iter() {
         if let SignatureItem::SigType(ident, declaration, _) = item {
@@ -519,19 +514,18 @@ fn compared_members(side: &mut NewSide, unit: &Unit<'_>, registry: &ModuleRegist
 /// another unit.
 #[test]
 fn a_member_has_the_description_of_its_row() {
-    let library = Library::new(&[
-        ("Shapes", &member_oracle::library()),
-        ("Thin", &member_oracle::thin()),
-        ("Again", member_oracle::AGAIN),
-    ]);
+    let units = member_oracle::units();
+    let library = Library::new(&units.each_ref().map(|(name, text)| (*name, text.as_str())));
     let mut side = library.worker();
     let mut compared = [0; 2];
     for seed in 0..1_500 {
         let case = member_oracle::generate(seed);
-        let opens = vec!["Shapes".to_string(); usize::from(case.opened)];
-        let unit = held(&mut side, &opens, &case.items.text(), |side, unit| {
-            compared_members(side, unit, &library.registry)
-        });
+        let unit = held(
+            &mut side,
+            &case.opens(),
+            &case.items.text(),
+            |side, unit| compared_members(side, unit, &library.registry),
+        );
         if let Ok([own, foreign]) = unit {
             compared[0] += own;
             compared[1] += foreign;

@@ -324,11 +324,6 @@ pub(crate) struct Builder<'a> {
     /// The unit prints JSX as JSX, set as
     /// [`Builder::debug`] is.
     pub preserve: bool,
-    /// The unit is printed with a source map, set as [`Builder::debug`] is: a
-    /// span is a position, and one on a node no token is written for is refused.
-    /// Without one a span is what the caller makes of it (the index of a
-    /// location, which rules compare and move) and is not printed.
-    pub mapped: bool,
     /// What each `Qualified` names, by the payload of its row. 8 bytes a
     /// reference to an import.
     pub(super) imported: Vec<Imported>,
@@ -533,7 +528,6 @@ impl<'a> Builder<'a> {
             steps: 0,
             debug: false,
             preserve: false,
-            mapped: true,
             bells: 0,
             qualified: false,
             indentation: "",

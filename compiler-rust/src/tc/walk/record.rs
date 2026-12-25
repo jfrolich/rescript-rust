@@ -228,7 +228,9 @@ impl<'a> Walker<'a> {
         self.next_written(fields)
     }
 
-    /// The type `type_index` of new variables, at the current level. O(arity).
+    /// The type `type_index` of new variables at the current level, generic but for
+    /// those (`generalize_structure`, 3127), so that each field meets a copy: one
+    /// written as `M.l` does not give the record the spelling of `M`. O(arity).
     fn unknown_instance(&mut self, type_index: u32) -> Ty {
         let c = &mut *self.annot.c;
         let arity = c.types.info(type_index).arity as usize;
@@ -238,6 +240,7 @@ impl<'a> Walker<'a> {
             arguments.push(variable(&mut c.g));
         }
         let ty = constructor(&mut c.g, type_index, &arguments);
+        c.g.nodes[ty.0 as usize].level = GENERIC;
         self.decls.uses.copies = arguments;
         ty
     }
@@ -255,7 +258,7 @@ impl<'a> Walker<'a> {
         let frame = self.pop_frame();
         let ty = self.instance_of(frame.walk.expected);
         let flags = if labels.mutable { 0 } else { NONEXPANSIVE };
-        Ok(self.done(node, Typed { ty, flags }, NONE))
+        Ok(self.done(node, Typed { ty, flags }, known.declaration))
     }
 
     /// The field of the innermost frame's state, a record's, or its end.
@@ -592,17 +595,19 @@ impl<'a> Walker<'a> {
         let loc = self.location(node);
         let record = Ty(self.w.values[base + RECORD_TYPE]);
         let whole = match frame.walk.expected.0 {
-            NONE => record,
+            NONE => self.instance_of(record),
             _ => self.instance_of(frame.walk.expected),
         };
         self.unify_exp(node, record, whole)?;
         // `check_duplicates` (2433-2446): at the second of them.
         let first = base + FIELDS;
         let mut mandatory = 0;
+        let mut before = NONE;
         for at in 0..fields.len() {
             let slot = first + 2 * at;
             let member = self.w.values[slot] & !FIELD_OPTIONAL;
-            if at != 0 && self.w.values[slot - 2] & !FIELD_OPTIONAL == member {
+            let position = self.label_position(member);
+            if std::mem::replace(&mut before, position) == position {
                 let label = &fields[self.w.values[slot + 1] as usize];
                 let name = self.decls.members[member as usize].name;
                 return Err(self.refuse(ErrorKind::LabelMultiplyDefined, label.lid.loc.0, name.0));
@@ -630,8 +635,12 @@ impl<'a> Walker<'a> {
         if labels.mutable || flags & SPREAD_EXPANSIVE != 0 {
             flags = 0;
         }
+        let row = self.w.rows.fields.len() as u32;
+        let written = self.w.values[first..first + 2 * fields.len()].iter();
+        let written = written.map(|word| word & !FIELD_OPTIONAL);
+        self.w.rows.fields.extend(written);
         self.pop_frame();
-        Ok(self.done(node, Typed { ty: whole, flags }, NONE))
+        Ok(self.done(node, Typed { ty: whole, flags }, row))
     }
 
     /// `unify_kept` (3150-3161) for each label of the type: the record spread has
@@ -639,7 +648,7 @@ impl<'a> Walker<'a> {
     ///
     /// 1 step a label and one instance or two of it; a type without parameters
     /// has the same instance for every label, whose parts have no variable, so the
-    /// first says it all.
+    /// first label that is not written says it all.
     fn unify_kept(
         &mut self,
         node: ExprIdx,
@@ -649,25 +658,25 @@ impl<'a> Walker<'a> {
     ) -> Result<(), Stop> {
         let base = self.w.frames.last().expect("a frame is open").base as usize;
         let from = self.instance_of(Ty(self.w.values[base + SOURCE]));
-        let count = match self.annot.c.types.info(owner).arity {
-            0 => 1,
-            _ => self.members_of(owner).len,
-        };
+        let same_instance = self.annot.c.types.info(owner).arity == 0;
         let mut slot = base + FIELDS;
-        for position in 0..count {
+        for position in 0..self.members_of(owner).len {
             #[cfg(test)]
             super::super::steps::tick();
             let member = self.member(owner, position)?;
             let (argument, record) = self.plain_label(member);
             self.unify_exp(source, from, record)?;
             let written = self.w.values.get(slot).copied().unwrap_or(NONE);
-            if written != NONE && written & !FIELD_OPTIONAL == member {
+            if written != NONE && self.label_position(written) == position {
                 slot += 2;
                 continue;
             }
             let (kept, record) = self.plain_label(member);
             self.unify_exp(node, argument, kept)?;
             self.unify_exp(node, whole, record)?;
+            if same_instance {
+                break;
+            }
         }
         Ok(())
     }
@@ -692,7 +701,7 @@ impl<'a> Walker<'a> {
     }
 
     /// `type_label_access` (4246-4274) after the record. [`Walker::label`].
-    fn accessed(&mut self, lid: &Loc<LidentIdx>, record: Ty) -> Result<(u32, bool), Stop> {
+    pub fn accessed(&mut self, lid: &Loc<LidentIdx>, record: Ty) -> Result<(u32, bool), Stop> {
         let node = self.head_of(record);
         if node.tag() == CONSTR && node.a == DICT {
             return Err(self.refuse(ErrorKind::FieldAccessOnDict, lid.loc.0, NONE));

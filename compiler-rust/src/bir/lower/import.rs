@@ -3,6 +3,7 @@ use super::*;
 use crate::bir::{ImportId, VarSpan};
 use crate::lambda::{
     LamLoc,
+    lam_compile::ProgramError,
     lam_primitive::{ImportSource, Primitive},
 };
 use crate::types::external_ffi_types::{ExternalModuleName, ModuleBindName};
@@ -303,9 +304,9 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     }
 
     /// X: compile_import. O(module inventory + path segments + spelling bytes).
-    /// Invalid paths yield undefined as in the legacy emitter; diagnostics are
-    /// still emitted by the legacy side of the shared check-mode pipeline.
-    pub(super) fn compile_import(&mut self, source: &ImportSource) -> B::E {
+    /// An invalid path reports an error at `loc` (`State::report`) and yields
+    /// undefined.
+    pub(super) fn compile_import(&mut self, source: &ImportSource, loc: LamLoc) -> B::E {
         match source {
             ImportSource::ImportModule { module_, path } => {
                 let resolved = if let Some(&cached) = self.import_storage.resolved.get(module_) { cached } else {
@@ -319,7 +320,10 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     self.import_storage.resolved.insert(*module_, resolved);
                     resolved
                 };
-                let Some(resolved) = resolved else { return self.js.undefined(&mut self.arena, false) };
+                let Some(resolved) = resolved else {
+                    self.report(loc, ProgramError::DynamicImport);
+                    return self.js.undefined(&mut self.arena, false);
+                };
                 let import = self.import_of_path(resolved);
                 if path.is_empty() { return import; }
                 let mut flat = std::mem::take(&mut self.import_storage.flat);
@@ -337,6 +341,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     else { crate::js_ir::printer::convert_ident_into(name, &mut export); }
                     self.wrap_then_path(import, std::iter::once(export.as_str()))
                 } else {
+                    self.report(loc, ProgramError::DynamicImport);
                     self.js.release(&mut self.arena, import);
                     self.js.undefined(&mut self.arena, false)
                 };
@@ -682,8 +687,7 @@ mod tests {
 
     #[test]
     fn awaited_unit_flat_make_and_invalid_import_match_legacy() {
-        // No resolver: both lowerings emit undefined and the legacy side owns
-        // the diagnostic. The syntactic awaited-unit fact still holds.
+        // No resolver: both lowerings emit undefined and report it. The syntactic awaited-unit fact still holds.
         for field in ["make", "other"] {
             let mut a = LamArena::new();
             let id = Ident::new("unit", 10, IdentFlags::NONE);

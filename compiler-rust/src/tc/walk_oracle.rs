@@ -91,8 +91,9 @@ pub(crate) enum E {
 /// The other units of a generated unit, in the order to compile them. `Vals`
 /// has each way a published type is made of nodes: closed and generic, with
 /// types of its own, of a module in it, abbreviations, a type shared with
-/// another item because that item gave it (`later`). `Via` names them through
-/// aliases, and publishes types that do.
+/// another item because that item gave it (`later`), and such a type in a generic
+/// one: in a list (`near`, `far`), a parameter (`hold`) and a result (`fetch`).
+/// `Via` names them through aliases, and publishes types that do.
 pub(crate) const LIBRARY: [(&str, &str); 2] = [
     (
         "Vals",
@@ -110,6 +111,9 @@ pub(crate) const LIBRARY: [(&str, &str); 2] = [
          let mk = (x, y) => list{}\nlet nil = () => []\n\
          let eq = (x, y) => pick(yes, x, y)\nlet two = (x, y) => x\n\
          let later = {at: Nil}\nlet given = later.at = One(shape)\n\
+         let other = {at: Nil}\nlet near = x => (x, later)\nlet far = x => (x, other)\n\
+         let hold = (x, v) => {let _ = other.at = v; x}\n\
+         let fetch = x => {let _ = x; other}\nlet gave = other.at = One(yes)\n\
          let nested = x => put(put(x))\n\
          module Sub = {\n  type t = string\n  type s<'a> = array<('a, t)>\n\
          \x20 let text: t = \"s\"\n  let many: 'a => s<'a> = x => [(x, text)]\n\
@@ -126,7 +130,7 @@ pub(crate) const LIBRARY: [(&str, &str); 2] = [
 
 /// The paths to them that a generated unit uses, and how many arguments each
 /// takes. The last ones name nothing.
-const OUTSIDE: [(&str, Option<usize>); 35] = [
+const OUTSIDE: [(&str, Option<usize>); 40] = [
     ("Vals.num", None),
     ("Vals.yes", None),
     ("Vals.shape", None),
@@ -140,6 +144,11 @@ const OUTSIDE: [(&str, Option<usize>); 35] = [
     ("Vals.both", Some(1)),
     ("Vals.first", Some(1)),
     ("Vals.later", None),
+    ("Vals.other", None),
+    ("Vals.near", Some(1)),
+    ("Vals.far", Some(1)),
+    ("Vals.hold", Some(2)),
+    ("Vals.fetch", Some(1)),
     ("Vals.nested", Some(1)),
     ("Vals.Sub.text", None),
     ("Vals.Sub.many", Some(1)),
@@ -166,7 +175,7 @@ const OUTSIDE: [(&str, Option<usize>); 35] = [
 
 /// Those a unit names that is compiled with `-open Vals -open Via`: `num`,
 /// `put` and `many` are `Via`'s.
-const OPENED: [(&str, Option<usize>); 16] = [
+const OPENED: [(&str, Option<usize>); 18] = [
     ("num", None),
     ("put", Some(1)),
     ("many", Some(1)),
@@ -176,6 +185,8 @@ const OPENED: [(&str, Option<usize>); 16] = [
     ("take", Some(1)),
     ("pick", Some(3)),
     ("later", None),
+    ("far", Some(1)),
+    ("fetch", Some(1)),
     ("nested", Some(1)),
     ("Sub.many", Some(1)),
     ("V.put", Some(1)),
@@ -1194,6 +1205,7 @@ pub(crate) fn new_values_of(side: &mut NewSide, unit: &Unit<'_>, ways: Ways) -> 
         }
         Err(Stop::Error) => Verdict::Rejected,
         Err(Stop::Declined(reason)) => Verdict::Declined(reason),
+        Err(Stop::General) => unreachable!("a plan is tried by `derived_tests`"),
     };
     let error = side.worker.w.error;
     side.worker.reset();

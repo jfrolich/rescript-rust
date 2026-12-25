@@ -49,6 +49,14 @@ struct Declaration {
     /// `Fate::Block` its row of `Projections::blocks`.
     callee: u32,
     fate: Fate,
+    /// Dead, and left as it is by the tail-call pass, which did not come to it
+    /// or came to it before it was dead: it stands in an argument of a spliced
+    /// call, in the value of a dead declaration, or is a function called above
+    /// it or in itself. The next pass takes it out (js_pass_flatten_and_mark_dead.ml:178-191):
+    /// that one keeps the location of the declaration, and does not map the
+    /// value of one with an effect, so the reads and the blocks in it stay
+    /// (`project.rs`).
+    left: bool,
 }
 
 /// What a declaration becomes in its list.
@@ -61,7 +69,8 @@ enum Fate {
     Block,
     /// Dead with an effect: its value as a new statement, without the
     /// location of the declaration and without a trivial side of a sequence
-    /// (`DeadNonPure`, `S.exp` in js_pass_tailcall_inline.ml:190-192).
+    /// (`DeadNonPure`, `S.exp` in js_pass_tailcall_inline.ml:190-192). With
+    /// `Declaration::left` both stay.
     Effect,
     /// Dead: an empty block. The printer writes nothing for it, but a
     /// function body that holds one keeps its braces
@@ -246,6 +255,9 @@ pub(crate) struct Plan<B: JsStmt> {
     moved_literals: isize,
     /// A list of the unit changes.
     changes: bool,
+    /// The statements that [`open_list`] made of the values the next pass does
+    /// not map (`Declaration::left`), by id.
+    pub(super) unmapped: Vec<u32>,
     pub(crate) done: Spliced,
 }
 impl<B: JsStmt> Default for Plan<B> {
@@ -276,6 +288,7 @@ impl<B: JsStmt> Default for Plan<B> {
             entered_literals: 0,
             moved_literals: 0,
             changes: false,
+            unmapped: Vec::new(),
             done: Spliced::default(),
         }
     }
@@ -336,7 +349,7 @@ impl<B: JsStmt> Rules<B> for Record<'_, B> {
                 let lexical = kind != LetKind::Variable as u16;
                 let header = js.value_of(a, statement).and_then(|value| can_splice(js, a, value)).filter(|_| lexical);
                 let callee = header.map_or(NONE, |header| self.callee(header, declaration, start + 1));
-                self.plan.declarations.push(Declaration { var, callee, fate: Fate::Live });
+                self.plan.declarations.push(Declaration { var, callee, fate: Fate::Live, left: false });
                 a.js_scope.as_mut().expect("lowering scope").facts[var.index()].declaration = declaration;
                 row = declaration;
             }
@@ -439,7 +452,8 @@ impl<B: JsStmt> Rules<B> for Record<'_, B> {
                 _ => Fate::Live,
             };
             let declaration = scope.facts[var.index()].declaration;
-            self.plan.declarations[declaration as usize].fate = fate;
+            let row = &mut self.plan.declarations[declaration as usize];
+            (row.fate, row.left) = (fate, fate != Fate::Live);
             // An immutable block literal (`aux` 0): its reads can become its
             // elements (`project.rs`).
             let kind = js.stmt_aux(a, statement);
@@ -546,6 +560,7 @@ pub(crate) fn seal<B: JsStmt>(
     plan.literals.clear();
     plan.lists.clear();
     plan.entered_literals = 0;
+    plan.unmapped.clear();
     plan.projections.blocks.clear();
     plan.variables = index(a.vars.len());
     plan.done = Spliced::default();
@@ -726,15 +741,16 @@ impl<B: JsStmt> Plan<B> {
     /// something waiting. Nothing recurses and
     /// nothing is allocated once the tables have their capacity.
     pub(crate) fn decide(&mut self, a: &Pools) {
-        self.visit_all(a);
-        self.changes = self.done.spliced != 0 || self.declarations.iter().any(|declaration| declaration.fate != Fate::Live);
+        self.changes = self.declarations.iter().any(|declaration| declaration.fate != Fate::Live);
+        if self.changes || self.calls.iter().any(|call| call.arguments != NONE) {
+            self.visit_all(a);
+        }
+        // The visit also drops functions that only call each other.
+        self.changes |= self.done.spliced != 0 || !self.unreached.is_empty();
     }
 
     /// The visit of [`Plan::decide`]. Cost: stated there.
     fn visit_all(&mut self, a: &Pools) {
-        if !self.calls.iter().any(|call| call.arguments != NONE) {
-            return;
-        }
         self.waiting.clear();
         self.visits.clear();
         self.visits.extend(self.callees.iter().map(|_| Visit { first: NONE, last: NONE, visited: false, open: false }));
@@ -789,6 +805,7 @@ impl<B: JsStmt> Plan<B> {
             // A dead declaration is not mapped (js_pass_tailcall_inline.ml:188-192).
             // The entries of a callee spliced below it were visited there; the
             // value of one with an effect is a statement from now on.
+            self.declarations[row as usize].left = false;
             if fate == Fate::Hole {
                 return;
             }
@@ -832,7 +849,7 @@ impl<B: JsStmt> Plan<B> {
         if taken && self.visits[callee as usize].open {
             let declaration = &mut self.declarations[self.callees[callee as usize].declaration as usize];
             if declaration.fate != Fate::Hole {
-                declaration.fate = Fate::Hole;
+                (declaration.fate, declaration.left) = (Fate::Hole, true);
                 self.unreached.push(callee);
             }
             return;
@@ -854,7 +871,9 @@ impl<B: JsStmt> Plan<B> {
             self.tasks.push(Task::Visit { at: first, end: last, body });
             return;
         }
-        self.declarations[declaration as usize].fate = Fate::Hole;
+        // Until its declaration is reached: one called above it was.
+        let row = &mut self.declarations[declaration as usize];
+        (row.fate, row.left) = (Fate::Hole, true);
         if self.visits[callee as usize].visited {
             self.again(callee, body, false);
         } else {
@@ -1080,11 +1099,22 @@ pub(crate) fn open_list<B: JsStmt>(js: &mut B, a: &mut Pools, plan: &mut Plan<B>
                 continue;
             }
             js.own(a, &mut statement);
+            let left = plan.left(js, a, &statement);
+            let location = if left { js.stmt_location(a, &statement) } else { None };
             if fate == Fate::Effect {
-                let value = js.take_initialiser(a, &mut statement).expect("a value with an effect");
+                let mut value = js.take_initialiser(a, &mut statement).expect("a value with an effect");
                 js.release_stmt(a, statement);
-                let value = seal::strip(js, a, value);
-                out.push(js.exp(a, value));
+                if !left {
+                    value = seal::strip(js, a, value);
+                }
+                let mut value = js.exp(a, value);
+                if left {
+                    plan.unmapped.push(js.stmt_id(a, &value));
+                }
+                if let Some(location) = location {
+                    js.locate_stmt(a, &mut value, location);
+                }
+                out.push(value);
                 continue;
             }
             if fate == Fate::Block {
@@ -1103,7 +1133,11 @@ pub(crate) fn open_list<B: JsStmt>(js: &mut B, a: &mut Pools, plan: &mut Plan<B>
             js.release_stmt(a, statement);
             if fate == Fate::Hole {
                 let empty = js.list(a, 0, std::iter::empty());
-                out.push(js.explicit_block(a, empty));
+                let mut empty = js.explicit_block(a, empty);
+                if let Some(location) = location {
+                    js.locate_stmt(a, &mut empty, location);
+                }
+                out.push(empty);
             }
         }
         match next {
@@ -1155,6 +1189,30 @@ impl<B: JsStmt> Plan<B> {
         }
         let Declaration { fate, callee, .. } = self.declarations[declaration as usize];
         (fate, if fate != Fate::Block && callee != NONE && self.callees[callee as usize].call != NONE { callee } else { NONE })
+    }
+
+    /// `Declaration::left` of the declaration `statement`. O(1).
+    fn left(&self, js: &B, a: &Pools, statement: &B::S) -> bool {
+        let var = js.declared(a, statement).expect("a declaration declares");
+        let declaration = a.js_scope.as_ref().expect("lowering scope").facts[var.index()].declaration;
+        self.declarations[declaration as usize].left
+    }
+
+    /// The nodes whose reads and blocks stay as they are, given to `node` by
+    /// id: the values that the pass which replaces them does not map
+    /// (`Declaration::left`), by their declaration, or by the statement in the
+    /// lists that are open. Cost: one read per declaration of a unit that has a
+    /// list that changes.
+    pub(super) fn unmapped(&self, a: &Pools, mut node: impl FnMut(u32)) {
+        if !self.changes {
+            return;
+        }
+        for declaration in &self.declarations {
+            if declaration.left && declaration.fate == Fate::Effect && let Some(binder) = a.vars.binder(declaration.var) {
+                node(binder.0);
+            }
+        }
+        self.unmapped.iter().copied().for_each(node);
     }
 
     /// The callee that is spliced at `statement`, `NONE` when none is. The

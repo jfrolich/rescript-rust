@@ -12,6 +12,7 @@
 //! kind of node; one that no slice has built declines with its family's reason.
 
 use super::decl::Decls;
+use super::derived::DerivedRows;
 use super::exhaust::check::{Exhaust, Found};
 use super::exhaust::{Case, DelayedMatch};
 use super::graph::{GENERIC, NONE, Ty};
@@ -24,6 +25,7 @@ use super::template::Template;
 use super::unify::GADT_MEMBER;
 use super::unit::changes_warnings;
 use super::{Declined, Stop};
+use crate::binary_ast::ppx::PpxWarning;
 use crate::intern::StrIdx;
 use crate::parse_arena::{ExprIdx, PatIdx};
 use crate::parser::ast::{Attributes, ExpressionDesc};
@@ -296,6 +298,8 @@ pub struct WalkState {
     /// says.
     pub values: Vec<u32>,
     pub rows: Rows,
+    /// What its derived items left.
+    pub derived: DerivedRows,
     pub pats: Pats,
     /// The cases of every match (`exhaust::Case`).
     pub cases: Vec<Case>,
@@ -350,6 +354,8 @@ pub struct WalkState {
     pub exhaust: Option<Box<Exhaust>>,
     /// What rows of `WarningKind::Match` say.
     pub found: Vec<Found>,
+    /// What rows of `WarningKind::External` say.
+    pub external: Vec<PpxWarning>,
     /// `let?` may be used (`Experimental_features.LetUnwrap`). The unit's to set.
     pub let_unwrap: bool,
     /// The child asked for.
@@ -380,6 +386,7 @@ impl WalkState {
             frames,
             values,
             rows,
+            derived,
             pats,
             cases,
             variables,
@@ -404,6 +411,7 @@ impl WalkState {
             possible,
             exhaust: _,
             found,
+            external,
             let_unwrap,
             next,
             #[cfg(test)]
@@ -414,6 +422,7 @@ impl WalkState {
         frames.clear();
         values.clear();
         rows.reset();
+        derived.reset();
         pats.reset();
         cases.clear();
         variables.clear();
@@ -434,6 +443,7 @@ impl WalkState {
         repeats.reset();
         possible.reset();
         found.clear();
+        external.clear();
         *let_unwrap = false;
         *next = None;
     }

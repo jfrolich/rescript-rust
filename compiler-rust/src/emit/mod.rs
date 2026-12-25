@@ -25,6 +25,9 @@ pub(crate) mod rules_m;
 pub(crate) mod rules_s;
 pub use raw::RawSegment;
 pub mod sourcemap;
+#[cfg(test)]
+mod sourcemap_compare;
+mod start;
 mod walk;
 
 use crate::js_ir::{ModulePathResolver, arena::JsDepsProgram};
@@ -216,6 +219,7 @@ pub(crate) fn emit_audited(
 pub fn emit_with_source_map(
     program: &JsDepsProgram, resolver: &ModulePathResolver, directives: &[String],
     debug: bool, jsx_preserve: bool, header: bool, options: &sourcemap::Options<'_>,
+    audit: Option<&mut Vec<RawSegment>>,
 ) -> Result<(String, Option<String>), Unsupported> {
     program::emit(
         program,
@@ -223,7 +227,7 @@ pub fn emit_with_source_map(
         directives,
         program::FileOptions { debug, jsx_preserve, header },
         Some(options),
-        None,
+        audit,
     )
 }
 
@@ -336,6 +340,21 @@ mod oracle_tests {
         assert_eq!(stats.snapshot().supported, 1, "{source}");
         options.js_printer = PrinterMode::Legacy;
         [oxc, compile_source_to_js_with_options(source, "Emitter.res", &options).unwrap()]
+    }
+
+    /// The module or variable that makes a file impure is named as it is
+    /// written, as the OCaml compiler writes it.
+    #[test]
+    fn the_last_comment_names_what_is_not_ascii() {
+        for (source, reason) in [
+            ("@module external x: int => int = \"\u{e9}\"\nlet f = y => x(y)", "\u{e9}"),
+            ("@val external x: int => int = \"x\"\nlet \\\"\u{e9}\" = x(1)", "\u{e9}"),
+        ] {
+            for text in both_texts(source, false) {
+                let last = format!("/* {reason} Not a pure module */\n");
+                assert!(text.ends_with(&last), "{text}");
+            }
+        }
     }
 
     /// Comments of raw JavaScript that lead a file stand before its directive
