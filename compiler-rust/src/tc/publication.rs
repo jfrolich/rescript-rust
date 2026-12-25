@@ -14,6 +14,7 @@ use super::decl::{
     ABSTRACT, DeclRow, IMMEDIATE, MEMBER_MUTABLE, MEMBER_OPTIONAL, PREDEFINED, RECORD,
     RECORD_ARRAY, VARIANT,
 };
+use super::expand::MEMO_PRIVATE;
 use super::foreign::ForeignTypes;
 use super::graph::{ARROW, CONSTR, Graph, NONE, Param, TUPLE, Ty, VAR};
 use super::name_table::Name;
@@ -202,6 +203,9 @@ impl Publisher {
                 CONSTR | TUPLE => {
                     let first = node.b + u32::from(node.tag() == CONSTR);
                     if node.tag() == CONSTR {
+                        // It says of the worker's memo what the slot below, empty
+                        // here, held.
+                        node.head &= !MEMO_PRIVATE;
                         node.a = self.path(worker, out, node.a);
                     } else if node.head & EXTENDED != 0 {
                         let extra = match worker.extras.descriptors[node.a as usize] {
@@ -558,6 +562,7 @@ pub(super) fn publish_unit(
     // The exports of the items before this one.
     let mut bound = 0;
     let mut arities = w.arities.iter().copied();
+    let mut deprecated = w.deprecated.iter().peekable();
     for at in 0..unit.items.len() {
         #[cfg(test)]
         super::steps::tick();
@@ -567,7 +572,9 @@ pub(super) fn publish_unit(
             item @ (Item::Values(_) | Item::Declared(..)) => {
                 let end = values[next_value];
                 next_value += 1;
-                for &binder in &w.exports[bound as usize..end as usize] {
+                for place in bound..end {
+                    let binder = w.exports[place as usize];
+                    while deprecated.next_if(|run| run.end <= place).is_some() {}
                     let binders = &source.scopes.binders;
                     let at = binder.0 as usize;
                     let external = binders.kind[at] == BinderKind::External;
@@ -583,7 +590,20 @@ pub(super) fn publish_unit(
                     let ty = out.w.root(ty);
                     publisher.fill(&mut filled, &mut source, &mut out);
                     out.w.close_scheme(first);
+                    let let_attributes = match (&item, deprecated.peek()) {
+                        (Item::Values(bindings), Some(run)) if run.start <= place => {
+                            let binding = &bindings[run.binding as usize];
+                            let attributes = binding.pvb_attributes.iter();
+                            let named = |name| unit.arena.get_string(name) == "deprecated";
+                            attributes
+                                .filter(|(name, _)| named(name.txt))
+                                .cloned()
+                                .collect()
+                        }
+                        _ => Vec::new(),
+                    };
                     let value = Value {
+                        let_attributes: &let_attributes,
                         name: source.scopes.names.text(Key(binders.key[at]).name()),
                         loc: binders.loc[at],
                         ty,
@@ -686,8 +706,11 @@ struct Value<'a> {
     loc: u32,
     /// The root of its type.
     ty: u32,
-    /// Its declaration; `None` for the variable of a `let`, which carries no
-    /// attribute (compiler/ml/typecore.ml:1971).
+    /// The `@deprecated` of the `let` it is a variable of, which only other units
+    /// see (compiler/ml/typemod.ml:1444-1469): no other attribute of a `let` is
+    /// its variables'.
+    let_attributes: &'a [Attribute],
+    /// Its declaration; `None` for the variable of a `let`.
     tree: Option<&'a ValueDescription>,
     /// Of an external: its row of `WalkState::arities`.
     arity: Option<u32>,
@@ -721,7 +744,7 @@ impl Value<'_> {
         // The component annotation the parser took out goes back
         // (`Ast_helper.Val.description_attributes`).
         let attributes = match self.tree {
-            None => out.attributes(&[]),
+            None => out.attributes(self.let_attributes),
             Some(tree) if tree.pval_jsx_component.is_none() => {
                 out.attributes(&tree.pval_attributes)
             }

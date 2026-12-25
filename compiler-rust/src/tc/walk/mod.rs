@@ -26,8 +26,8 @@ use super::unit::changes_warnings;
 use super::{Declined, Stop};
 use crate::intern::StrIdx;
 use crate::parse_arena::{ExprIdx, PatIdx};
-use crate::parser::parsetree_viewer::boolean_match_arms;
 use crate::parser::ast::{Attributes, ExpressionDesc, RecFlag};
+use crate::parser::parsetree_viewer::boolean_match_arms;
 use apply::Matching;
 use record::{FirstAttempt, Repeats};
 use rows::{ExprRow, Rows};
@@ -259,6 +259,16 @@ pub struct Error {
 
 /// What the walk keeps for a worker. The pools are emptied between units and
 /// keep their capacity.
+/// A binding of a `let` item that has a `@deprecated`: 12 bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct DeprecatedLet {
+    /// Its variables: `WalkState::exports[start..end]`.
+    pub start: u32,
+    pub end: u32,
+    /// Its place in the item.
+    pub binding: u32,
+}
+
 #[derive(Default)]
 pub struct WalkState {
     /// The explicit stack of [`Walker::expression`].
@@ -276,6 +286,8 @@ pub struct WalkState {
     pub matching: Matching,
     /// The values the items of the unit bound, in order.
     pub exports: Vec<Binder>,
+    /// The bindings of items that are `@deprecated`, in order.
+    pub deprecated: Vec<DeprecatedLet>,
     /// By external of `exports`, in order: `prim_arity`, shifted by one, and
     /// `prim_from_constructor` ([`value::arity`]).
     pub arities: Vec<u32>,
@@ -351,6 +363,7 @@ impl WalkState {
             variables,
             matching: _,
             exports,
+            deprecated,
             arities,
             schemes,
             rules,
@@ -382,6 +395,7 @@ impl WalkState {
         cases.clear();
         variables.clear();
         exports.clear();
+        deprecated.clear();
         arities.clear();
         schemes.clear();
         rules.clear();

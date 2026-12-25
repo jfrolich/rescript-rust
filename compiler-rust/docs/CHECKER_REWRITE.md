@@ -16040,11 +16040,14 @@ Decisions:
     unit, or anything of a deprecated module, declines as `WarningAttribute`
     (`Worker::check_unit`): `Scopes::use_found` records the
     warning, but nothing reports it. R5b-5 brings the reporter and removes this.
-108. **The canonical text of the new segment is compared whole** under `both`:
-    with the printed signature, attributes and layouts, but for the positions in
-    paths (`without_positions`): today's checker has one when a path came by a
-    signature and none when it came by a lookup. The locations of rows are in no
-    canonical text and are not compared.
+108. **`both` compares what a reader of the segment reads**
+    (`canonical::exact_signature` of the two segments): the canonical text with the
+    printed signature, attributes and layouts; `^` before a type of the unit itself,
+    so that its `array` is not the predefined one; the export tables; the places of
+    values, types, members and attributes. Not compared, because the two may differ:
+    the position of a module in a path (today's checker has one when the path came by
+    a signature and none when it came by a lookup), the numbers of identifiers, the
+    place of a label (109a) and the digest.
 
 *Labels have no location (109a).* A label in a published type is published without
 one. Today's publication has that of the unit the label was written in, which for a type
@@ -16055,6 +16058,13 @@ Everything else `publication.rs` reads by an index of this unit is of this unit:
 names, the variables' names and the bound variables of a foreign type are interned as it is
 translated, a type index says itself where its type is from, and all other locations and
 attributes are of the unit's own syntax.
+
+*The `@deprecated` of a `let` is published for each variable of its pattern*
+(typemod.ml:1444-1469; `WalkState::deprecated`), and no other attribute of it: the
+unit itself is not warned, every other is.
+
+*A published node says nothing of the worker*: `MEMO_PRIVATE`, which describes the memo
+slot of a node, is taken off, as the slot is emptied.
 
 `IntrinsicExternal` and `ValueDeclaration` are no reasons any more. With the
 values of other units 74 units are checked to the end (runtime 17 of 158,

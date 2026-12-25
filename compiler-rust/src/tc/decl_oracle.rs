@@ -25,7 +25,7 @@ use super::unit::{Checked, Items, Opens, Unit, Worker};
 use super::walk::typetexp::Annot;
 use super::{Declined, Stop};
 use crate::cmi::persistent_env::{InMemoryModuleInfo, ModuleRegistry};
-use crate::cmi::portable_types::internalize_pers_struct;
+use crate::cmi::portable_types::{PortablePersStruct, internalize_pers_struct};
 use crate::context::IdGenerator;
 use crate::driver::{CompilerOptions, compile_source_in_process};
 use crate::parse_arena::ParseArena;
@@ -967,12 +967,15 @@ pub(crate) fn todays_answer(registry: &ModuleRegistry, text: &str) -> Result<Str
     todays_answer_opened(registry, &[], text)
 }
 
-/// The same with an `-open` for each of `opens`.
-pub(crate) fn todays_answer_opened(
+/// The unit today's checker publishes for `text`, compiled with an `-open` of each
+/// of `opens`. It is not shareable: read into a context, a shareable unit takes a
+/// page of the pool every test of the process shares, for good, and the pool has
+/// 65,536.
+fn todays_unit(
     registry: &ModuleRegistry,
     opens: &[String],
     text: &str,
-) -> Result<String, String> {
+) -> Result<Arc<PortablePersStruct>, String> {
     let options = CompilerOptions {
         open_modules: opens.to_vec(),
         ..old_options()
@@ -981,23 +984,41 @@ pub(crate) fn todays_answer_opened(
         Err(error) => Err(error.to_string()),
         Ok(compiled) => {
             let mut unit = compiled.pers_struct.expect("published signature");
-            // Read into a context of its own. A shareable unit takes a page
-            // of the pool every test of the process shares, for good, and
-            // the pool has 65,536.
             Arc::get_mut(&mut unit)
                 .expect("nothing else holds the unit")
                 .shareable = false;
-            let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
-            let old = internalize_pers_struct(unit, &ctx);
-            Ok(crate::types::canonical_sig::canonical_signature(
-                &ctx,
-                "Case",
-                &old.ps_sig,
-                None,
-                None,
-            ))
+            Ok(unit)
         }
     }
+}
+
+/// `tc::canonical::exact_signature` of what today's checker publishes for `text`.
+pub(crate) fn todays_exact(
+    registry: &ModuleRegistry,
+    opens: &[String],
+    text: &str,
+) -> Result<String, String> {
+    let unit = todays_unit(registry, opens, text)?;
+    let segment = segment_of("Case", &unit);
+    Ok(super::canonical::exact_signature(&segment))
+}
+
+/// The same with an `-open` for each of `opens`.
+pub(crate) fn todays_answer_opened(
+    registry: &ModuleRegistry,
+    opens: &[String],
+    text: &str,
+) -> Result<String, String> {
+    let unit = todays_unit(registry, opens, text)?;
+    let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
+    let old = internalize_pers_struct(unit, &ctx);
+    Ok(crate::types::canonical_sig::canonical_signature(
+        &ctx,
+        "Case",
+        &old.ps_sig,
+        None,
+        None,
+    ))
 }
 
 fn replace_refs(ty: &mut T, removed: usize) {
