@@ -829,6 +829,17 @@ fn get_expression_from_payload(attr: &Attribute, arena: &ParseArena) -> Result<E
     }
 }
 
+/// The expression the user gave in `attr`, on nodes of its own: a codec has it in each
+/// function that needs it, and the new checker has one row a node. O(its nodes).
+fn user_expression(attr: &Attribute, arena: &mut ParseArena) -> SpiceResult<Expression> {
+    let expr = get_expression_from_payload(attr, arena)?;
+    if matches!(expr.pexp_desc, ExpressionDesc::Pexp_ident(_) | ExpressionDesc::Pexp_constant(_)) {
+        return Ok(expr);
+    }
+    crate::binary_ast::mapper_from0::copy_expression(arena, &expr)
+        .map_err(|error| error.to_string())
+}
+
 fn get_param_names(
     params: &[(CoreTypeIdx, crate::parser::ast::Variance)],
     arena: &ParseArena,
@@ -1639,15 +1650,15 @@ fn codecs_generate_codecs_for(
             }
             let (encode, decode) = match custom_codec {
                 Ok(Some(attr)) => {
-                    let expr = get_expression_from_payload(attr, arena)?;
                     let encode_expr = if settings.do_encode {
+                        let expr = user_expression(attr, arena)?;
                         let e_loc = arena.dummy_loc();
                         let e_pat = pat_var(arena, "e", e_loc);
                         let pat = pat_tuple(vec![e_pat, pat_any(arena)], arena);
                         let vb = ValueBinding {
                             pvb_jsx_component: None,
                             pvb_pat: arena.push_pat(pat),
-                            pvb_expr: arena.push_expr(expr.clone()),
+                            pvb_expr: arena.push_expr(expr),
                             pvb_attributes: Attributes::new(),
                             pvb_loc: arena.dummy_loc(),
                         };
@@ -1657,6 +1668,7 @@ fn codecs_generate_codecs_for(
                         None
                     };
                     let decode_expr = if settings.do_decode {
+                        let expr = user_expression(attr, arena)?;
                         let d_loc = arena.dummy_loc();
                         let d_pat = pat_var(arena, "d", d_loc);
                         let pat = pat_tuple(vec![pat_any(arena), d_pat], arena);
@@ -1736,13 +1748,13 @@ fn records_parse_decl(
     arena: &mut ParseArena,
 ) -> SpiceResult<ParsedRecordField> {
     let default = match get_attribute_by_name(&decl.pld_attributes, "spice.default", arena) {
-        Ok(Some(attr)) => Some(get_expression_from_payload(attr, arena)?),
+        Ok(Some(attr)) => Some(user_expression(attr, arena)?),
         Ok(None) => None,
         Err(e) => return Err(e),
     };
 
     let key = match get_attribute_by_name(&decl.pld_attributes, "spice.key", arena) {
-        Ok(Some(attr)) => get_expression_from_payload(attr, arena)?,
+        Ok(Some(attr)) => user_expression(attr, arena)?,
         Ok(None) => {
             let name_idx = decl.pld_name.txt;
             let name = extend_cow_lifetime(Cow::Borrowed(arena.get_string(name_idx)));
@@ -2464,7 +2476,7 @@ fn variants_parse_decl(
     let name_literal = name;
     let (alias, has_attr_as) = match get_attribute_by_name(&decl.pcd_attributes, "spice.as", arena)
     {
-        Ok(Some(attr)) => (get_expression_from_payload(attr, arena)?, true),
+        Ok(Some(attr)) => (user_expression(attr, arena)?, true),
         Ok(None) => {
             let name_str = extend_cow_lifetime(Cow::Borrowed(arena.get_string(name_literal)));
             (
@@ -3335,7 +3347,7 @@ fn polyvars_parse_decl(
 
     let (alias, has_attr_as) = match row_field {
         RowField::Rtag(_, attrs, _, _) => match get_attribute_by_name(attrs, "spice.as", arena) {
-            Ok(Some(attr)) => (get_expression_from_payload(attr, arena)?, true),
+            Ok(Some(attr)) => (user_expression(attr, arena)?, true),
             Ok(None) => (expr_constant(arena.string_constant(&name), arena), false),
             Err(e) => return Err(e),
         },
@@ -4013,7 +4025,7 @@ fn generate_codec_decls(
     type_name: &str,
     locs: CodecLocs,
     param_names: &[String],
-    mut value_encoder: Option<Expression>,
+    value_encoder: Option<Expression>,
     codecs: (Option<Expression>, Option<Expression>),
     arena: &mut ParseArena,
 ) -> Vec<ValueBinding> {
@@ -4021,14 +4033,10 @@ fn generate_codec_decls(
     let mut vbs = Vec::with_capacity(count);
 
     if let Some(encoder) = codecs.0 {
-        let mut encoder = Some(encoder);
-        for suffix in [ENCODER_FUNC_SUFFIX, VALUE_ENCODER_FUNC_SUFFIX] {
+        let value_encoder = value_encoder.expect("generated with the encoder");
+        let encoders = [(ENCODER_FUNC_SUFFIX, encoder), (VALUE_ENCODER_FUNC_SUFFIX, value_encoder)];
+        for (suffix, selected_encoder) in encoders {
             let runtime_v_idx = arena.spice_runtime_v();
-            let selected_encoder = if suffix == VALUE_ENCODER_FUNC_SUFFIX {
-                value_encoder.take().unwrap_or_else(|| encoder.take().expect("encoder consumed once"))
-            } else {
-                encoder.as_ref().expect("encoder retained for value encoder").clone()
-            };
             let applied = expr_apply(
                 selected_encoder,
                 vec![(ArgLabel::Nolabel, expr_ident_path(arena, &["v"]))],
@@ -4154,7 +4162,7 @@ fn with_fallback(
     let Some(attribute) = get_attribute_by_name(attributes, "spice.fallback", arena)? else {
         return Ok(codecs);
     };
-    let fallback = get_expression_from_payload(attribute, arena)?;
+    let fallback = user_expression(attribute, arena)?;
     let (encoder, decoder) = codecs;
     let Some(decoder) = decoder else {
         return Ok((encoder, None));
@@ -4234,78 +4242,55 @@ fn map_type_decl_structure(
     let param_names = get_param_names(&decl.ptype_params, arena)?;
     let locs = CodecLocs::of(decl, arena);
 
+    let codecs = generate_type_codecs(decl, is_unboxed, settings, arena)?;
+    let codecs = with_fallback(&decl.ptype_attributes, codecs, arena)?;
+    // The value encoder is generated too, not copied from the encoder: a copy would share
+    // the nodes below its root, and the new checker has one row a node, with the parameter
+    // the last of the two functions binds.
+    let value_encoder = match &decl.ptype_manifest {
+        _ if !settings.do_encode => None,
+        Some(manifest) => {
+            let manifest = arena.get_core_type(*manifest).clone();
+            manifest_value_encoder(settings, &manifest, arena)?
+        }
+        None => None,
+    };
+    let value_encoder = match value_encoder {
+        None if settings.do_encode => {
+            let encode = GeneratorSettings { do_decode: false, ..settings };
+            generate_type_codecs(decl, is_unboxed, encode, arena)?.0
+        }
+        made => made,
+    };
+    Ok(generate_codec_decls(&type_name, locs, &param_names, value_encoder, codecs, arena))
+}
+
+/// The encoder and the decoder of a type declaration, as `settings` asks for them.
+/// Cost: that of the generator of its shape.
+fn generate_type_codecs(
+    decl: &TypeDeclaration,
+    is_unboxed: bool,
+    settings: GeneratorSettings,
+    arena: &mut ParseArena,
+) -> SpiceResult<(Option<Expression>, Option<Expression>)> {
     match (&decl.ptype_manifest, &decl.ptype_kind) {
         (None, TypeKind::Ptype_abstract) => {
             Err("Can't generate codecs for unspecified type".to_string())
         }
-        (Some(manifest_idx), TypeKind::Ptype_abstract) => {
-            let manifest = arena.get_core_type(*manifest_idx).clone();
-            match &manifest.ptyp_desc {
-                CoreTypeDesc::Ptyp_variant(inner) => {
-                    let (ref row_fields, _, _) = **inner;
-                    let codecs = polyvars_generate_codecs(settings, row_fields, is_unboxed, arena)?;
-                    let codecs = with_fallback(&decl.ptype_attributes, codecs, arena)?;
-                    Ok(generate_codec_decls(
-                        &type_name,
-                        locs,
-                        &param_names,
-                        None,
-                        codecs,
-                        arena,
-                    ))
+        (Some(manifest), kind) => {
+            let manifest = arena.get_core_type(*manifest).clone();
+            match (&manifest.ptyp_desc, kind) {
+                (CoreTypeDesc::Ptyp_variant(inner), TypeKind::Ptype_abstract) => {
+                    polyvars_generate_codecs(settings, &inner.0, is_unboxed, arena)
                 }
-                _ => {
-                    let value_encoder = manifest_value_encoder(settings, &manifest, arena)?;
-                    let codecs = codecs_generate_codecs(settings, &manifest, arena)?;
-                    let codecs = with_fallback(&decl.ptype_attributes, codecs, arena)?;
-                    Ok(generate_codec_decls(
-                        &type_name,
-                        locs,
-                        &param_names,
-                        value_encoder,
-                        codecs,
-                        arena,
-                    ))
-                }
+                _ => codecs_generate_codecs(settings, &manifest, arena),
             }
         }
-        (Some(manifest_idx), _) => {
-            let manifest = arena.get_core_type(*manifest_idx).clone();
-            let value_encoder = manifest_value_encoder(settings, &manifest, arena)?;
-            let codecs = codecs_generate_codecs(settings, &manifest, arena)?;
-            let codecs = with_fallback(&decl.ptype_attributes, codecs, arena)?;
-            Ok(generate_codec_decls(
-                &type_name,
-                locs,
-                &param_names,
-                value_encoder,
-                codecs,
-                arena,
-            ))
-        }
         (None, TypeKind::Ptype_variant(constructors)) => {
-            let codecs = variants_generate_codecs(settings, constructors, is_unboxed, arena)?;
-            let codecs = with_fallback(&decl.ptype_attributes, codecs, arena)?;
-            Ok(generate_codec_decls(
-                &type_name,
-                locs,
-                &param_names,
-                None,
-                codecs,
-                arena,
-            ))
+            variants_generate_codecs(settings, constructors, is_unboxed, arena)
         }
         (None, TypeKind::Ptype_record(labels)) => {
-            let codecs = records_generate_codecs(settings, labels, is_unboxed, arena)?;
-            let codecs = with_fallback(&decl.ptype_attributes, codecs, arena)?;
-            Ok(generate_codec_decls(
-                &type_name,
-                locs,
-                &param_names,
-                None,
-                codecs,
-                arena,
-            ))
+            records_generate_codecs(settings, labels, is_unboxed, arena)
         }
         _ => Err("This type is not handled by spice".to_string()),
     }
