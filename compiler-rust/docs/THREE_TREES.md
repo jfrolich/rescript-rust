@@ -3281,7 +3281,7 @@ fired. "After the flip" is the file of phase B.
 | J-M2 | `nullish_eq(a, neq, l, r)`, `int_eq` | `jm2_nullish_strict_comparison`, `jm2_int_equality` | `rules_m.rs` |
 | J-M3 to J-M8, J-M10, J-M13 | `to_int32`, `int_or`, `int_add(a, subtract, l, r)`, `int_mul`, `int_pow`, `int_lsl`, `int_lsr`, `int_xor`, `int_and`, `bnot`, `int_div(a, check, l, r)`, `int_mod` | the `jm*` function of the same row | `rules_m.rs` |
 | J-M9 | `typeof_` | `jm9_typeof` | `rules_m.rs` |
-| J-M11 | `project(a, e, field, index) -> Result<E, E>`, `poly_var(a, e, payload)` | `jm11_projection`, `jm11_poly_var_access` | `rules_m.rs` |
+| J-M11 | `project(a, e, index) -> Result<E, E>`, `poly_var(a, e, payload)` | `jm11_projection`, `jm11_poly_var_access` | `rules_m.rs` |
 | J-M12 | `template` | `jm12_interpolated_template` | `rules_m.rs` |
 | J-M14 | `effect(a, e)`: stages the one statement of a value used for its effect; the seal splits a comma | `jm14_push_effect_expression`; `jm14_push_s_exp` has no call in `bir/lower` and is not ported | `rules_s.rs` |
 
@@ -8363,11 +8363,11 @@ it marks the declarations nothing uses. The new side of check mode runs no
 **(b) The substitution** is one of a node by a leaf, so depth and kind make no
 difference: the site names the reference, its owner is the read. An element is
 found by position in a dense table (`Projections::elements`); no table is keyed
-by a variable. A sparse record is the exception the pass has too: its position
-is that of the field's *name* among the written ones, so its names are put in a
-table once, at the first read of a field; a field of the type that is not written
-is `undefined`, as OCaml's block has it. A read of the literal itself has the same
-rule where it is built (`jm11_projection`, js_exp_make.ml:565).
+by a variable. A sparse record keeps the position in the type of each field it
+writes: `TagInfo::field_at` answers which element a read means, that the field
+is not written, and then the read is `undefined`, as OCaml's block has it, or that
+there is no such field. Every reader asks it, with the position and the name. A read of the literal
+itself has the same rule where it is built (`jm11_projection`, js_exp_make.ml:565).
 
 - *Every element is classified before any read is replaced.* The pass looks at
   an element as it was written: `y[0]` in `let x = [y[0], b]` is no variable,
@@ -9473,6 +9473,32 @@ compiler from the source shown; `ext` and `later` are externals.
    let e = E({})
    ```
 
+One form is OCaml's own wrong answer and is kept: every printer and both
+lowerings write OCaml's text. *A field matched with `?` in one case and without
+in another, before a guarded or-pattern.* `record_lubs`
+(`compiler/ml/parmatch.ml:1830`) calls two patterns of one field incompatible
+when only one is written with `?`, and the match compiler then forgets a value
+that can still come. Without a warning, `f((false, {e: 1}), false)` is 3 and not
+2, and `h((dict{}, 0), false, false)` is 2 and not 99. With `?` on every field
+both are right.
+
+```rescript
+type ro = {d?: bool, e?: int}
+let f = (v: (bool, ro), g) => switch v {
+  | (_, {d: _}) => 0
+  | (false, {e: ?Some(_)} | {e: ?Some(_)}) if g => 1
+  | (false, {e: ?Some(_)}) => 2
+  | (false, _) => 3
+  | _ => 99
+}
+let h = (v: (dict<int>, int), g, h) => switch v {
+  | (dict{"k": _}, _) | (dict{"l": _, "k": _}, _) if g => 0
+  | (dict{"k": ?None}, _) | (dict{"k": _}, _) if h => 1
+  | (dict{"k": _}, _) => 2
+  | _ => 99
+}
+```
+
 #### T6: accepted departures where OCaml's program runs
 
 Here OCaml's text is JavaScript and its program does what the source says, or
@@ -9538,17 +9564,37 @@ without a decision of its own; a difference that is in neither list is a defect.
 
 In 8 to 11 OCaml's program computes another value than the source, but for the
 `int` of 10. The new side and the compiler in use agree, and compute the source's
+but for the inline records of 8
 (`where_ocaml_computes_another_value_the_source_s_is_kept`).
 
-8. *A field of a coerced record literal.* OCaml reads a literal by the position of
-   the field (`js_exp_make.ml:565`), and a coercion can give the fields other
-   positions. Here it writes 1; ours reads by name and writes 3. A field the
-   literal leaves out is `undefined`.
+8. *A field of a record that was coerced to a type with its fields in another
+   order.* A coercion moves nothing, so in JavaScript a field is what has its
+   name. OCaml reads a literal it can see, and a local record it takes apart,
+   at the position in the type of the read, and returns `x` below; for the
+   record of another unit it takes the arity of another field, and for a
+   position past the literal its compiler stops. `TagInfo::field_at` looks at
+   the position first and by name when the name there differs, for reads and
+   writes, both backends, and the exported arities. A read through an
+   `%identity` cast to such a type, or to a module type, goes by name too. An
+   exception cannot be coerced. The values are tested in
+   `tests/build_tests/coerced_record_fields`.
 
    ```rescript
-   type r1 = {x: int, y: int, z: int}
-   type r2 = {z: int, x: int}
-   let z = (({x: 1, y: 2, z: 3} :> r2)).z
+   type t = {a: int, b: int}
+   type u = {b: int, a: int}
+   let f = (x, y) => { let r: t = {a: x, b: y}; (r :> u).b }
+   ```
+
+   *Still wrong, as in OCaml:* the inline record of a constructor, below, which
+   returns `x`. It goes by position, because a read does not say which
+   constructor its arm is for: in an arm for another constructor, which never
+   runs, OCaml's text has the element at the position. The repair is to let the
+   read carry that constructor.
+
+   ```rescript
+   type v = A({a: int, b: int}) | C(int)
+   type w = A({b: int, a: int}) | C(int)
+   let g = (x, y) => { let r: v = A({a: x, b: y}); switch (r :> w) { | A({b}) => b | C(n) => n } }
    ```
 9. *A sum of floats whose integer literals overflow.* OCaml adds the literals as
    `int32` (`js_exp_make.ml:1598-1618`): -2147483648 for the first, `x +

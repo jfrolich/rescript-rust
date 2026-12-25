@@ -16,7 +16,7 @@ use super::scope::{
     Binder, BinderKind, Candidates, Found, Key, Namespace, OPEN_OVERRIDE, ResolvedKind, TableId,
     UNIT_MASK, Warning, WarningKind,
 };
-use super::segment::{DECL_PRIVATE, DeclarationKind, EXTENSION_PAYLOAD};
+use super::segment::{DECL_PRIVATE, DECL_UNBOXED, DeclarationKind, EXTENSION_PAYLOAD};
 use super::template::RELATIVE;
 use super::walk::typetexp::AnnotState;
 use super::walk::{ErrorKind, Walker};
@@ -52,6 +52,8 @@ pub struct Run {
     pub kind: u8,
     /// `type_private = Private`.
     pub private: bool,
+    /// `Record_unboxed`. A type of this unit declines with `Declined::Unboxed`.
+    pub unboxed: bool,
 }
 
 const NO_RUN: Run = Run {
@@ -60,6 +62,7 @@ const NO_RUN: Run = Run {
     row: NONE,
     kind: NOT_LOCAL,
     private: false,
+    unboxed: false,
 };
 
 /// The row of a member of another unit that no use has filled. Its name says
@@ -361,6 +364,7 @@ impl<'a> Walker<'a> {
                 DeclarationKind::Open => OPEN,
             },
             private: declared.flags & DECL_PRIVATE != 0,
+            unboxed: declared.flags & DECL_UNBOXED != 0,
         };
         let runs = &mut self.decls.uses.runs;
         if at >= runs.len() {
@@ -382,6 +386,7 @@ impl<'a> Walker<'a> {
             row: NONE,
             kind: row.kind,
             private: row.flags & super::decl::PRIVATE != 0,
+            unboxed: false,
         }
     }
 
