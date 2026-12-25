@@ -92,7 +92,6 @@ impl Worker {
             && program.side_effect.is_none()
             && p.block.is_empty()
             && p.exports.is_empty()
-            && p.name_reservations.is_empty()
         {
             return Ok(empty(preamble(directives, options.header), source_map));
         }
@@ -241,7 +240,8 @@ pub(super) fn write(
         None => text.push_str("/* No side effect */\n"),
         Some(reason) => {
             text.push_str("/* ");
-            text.push_str(reason);
+            // The name of a module or a variable, one `char` a byte.
+            text.push_str(&crate::source_text::decode_internal_utf8(reason));
             text.push_str(" Not a pure module */\n");
         }
     }

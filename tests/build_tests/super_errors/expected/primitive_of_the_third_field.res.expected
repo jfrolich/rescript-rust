@@ -1,0 +1,9 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/primitive_of_the_third_field.res[0m:[2m2:9-24[0m
+
+  1 [2m│[0m external third: ((int, int, int)) => int = "%field2"
+  [1;31m2[0m [2m│[0m let x = [1;31mthird((1, 2, 3))[0m
+  3 [2m│[0m 
+
+  Unknown builtin primitive "%field2"

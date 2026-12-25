@@ -2,12 +2,13 @@
 
 use super::super::decl::variable;
 use super::super::exhaust::{Case, check_binding};
-use super::super::graph::{NONE, Ty};
-use super::super::scope::BinderKind;
+use super::super::graph::{CONSTR, NONE, Ty, VAR};
+use super::super::scope::{BinderKind, WarningKind};
 use super::super::{Declined, Stop};
-use super::{ErrorKind, Flow, FrameKind, NONEXPANSIVE, START, Typed, Walk, Walker};
+use super::expr::UNIT;
+use super::{DeprecatedLet, ErrorKind, Flow, FrameKind, NONEXPANSIVE, START, Typed, Walk, Walker};
 use crate::parse_arena::ExprIdx;
-use crate::parser::ast::{ExpressionDesc, RecFlag, ValueBinding};
+use crate::parser::ast::{Attributes, ExpressionDesc, RecFlag, ValueBinding};
 
 /// The bit of a binding's slot: its body is expansive.
 const EXPANSIVE: u32 = 1 << 31;
@@ -29,7 +30,7 @@ impl<'a> Walker<'a> {
     ) -> Result<Flow, Stop> {
         self.push_frame(node, FrameKind::Let, walk);
         let base = self.w.values.len();
-        self.open_bindings(recursive, bindings)?;
+        self.open_bindings(recursive, bindings, None)?;
         if recursive == RecFlag::Recursive {
             self.annot.scopes.enter();
             self.begin_group(self.w.values[base]);
@@ -77,7 +78,7 @@ impl<'a> Walker<'a> {
         if recursive {
             self.end_group(variables, bindings[0].pvb_pat);
         }
-        self.check_bindings(base, bindings)?;
+        self.check_bindings(base, bindings.len())?;
         let flags = self.close_bindings(base, bindings.len());
         self.w.values.truncate(base);
         self.w.values.push(flags);
@@ -105,7 +106,8 @@ impl<'a> Walker<'a> {
         self.annot.st.vars.reset(self.annot.c.g.level);
         let base = self.w.values.len();
         let pool = self.w.pats.rows.len();
-        self.open_bindings(recursive, bindings)?;
+        let exported = self.w.exports.len() as u32;
+        self.open_bindings(recursive, bindings, Some(exported))?;
         let end = self.w.pats.rows.len();
         let variables = self.w.values[base];
         if recursive_item {
@@ -122,7 +124,7 @@ impl<'a> Walker<'a> {
         if recursive_item {
             self.end_group(variables, bindings[0].pvb_pat);
         }
-        self.check_bindings(base, bindings)?;
+        self.check_bindings(base, bindings.len())?;
         let flags = self.close_bindings(base, bindings.len());
         self.w.values.truncate(base);
         // Every variable was generalized but those `generalize_expansive`
@@ -143,6 +145,56 @@ impl<'a> Walker<'a> {
         Ok(())
     }
 
+    /// `type_expression` (compiler/ml/typecore.ml:5184-5209): an expression that is
+    /// an item. While warning 109 is on its type is unified with `unit`, which is no
+    /// error when it fails, and which settles a variable of an earlier item when it
+    /// does not (`let r = ref(None)`, then `Option.getOrThrow(r.contents)`).
+    ///
+    /// OCaml gives an identifier the type of its declaration again (5204), for the
+    /// typed tree. Its row has the declaration, and the type stays the instance.
+    ///
+    /// `unit` has no parts, so only the head can clash, and OCaml then puts the type
+    /// back (compiler/ml/ctype.ml:2437): the head is asked, and a variable alone
+    /// is unified. A unification that failed would leave the type linked to `unit`.
+    ///
+    /// Cost: that of the expression, a head expansion, and for a variable one node and
+    /// one unification.
+    pub fn expression_item(
+        &mut self,
+        node: ExprIdx,
+        attributes: &'a Attributes,
+    ) -> Result<(), Stop> {
+        self.no_warning_scope(attributes)?;
+        self.annot.st.vars.reset(self.annot.c.g.level);
+        self.annot.c.g.begin_def();
+        let typed = self.expression(node, START)?;
+        if self.annot.scopes.warning_sets.on(109) {
+            let head = self.head_of(typed.ty);
+            if head.tag() == VAR {
+                let unit = self.nullary(UNIT);
+                self.unify_exp(node, typed.ty, unit)?;
+            } else if head.tag() != CONSTR || head.a != UNIT {
+                let arena = self.annot.arena;
+                let desc = &arena.get_expanded_expr(node).pexp_desc;
+                let called = matches!(desc, ExpressionDesc::Pexp_apply(_));
+                let loc = self.location(node);
+                let scopes = &mut *self.annot.scopes;
+                scopes.warn(
+                    WarningKind::ToplevelExpression,
+                    loc,
+                    typed.ty.0,
+                    called as u32,
+                );
+            }
+        }
+        self.annot.c.g.end_def();
+        if typed.flags & NONEXPANSIVE == 0 {
+            self.annot.c.generalize_expansive(typed.ty);
+        }
+        self.annot.c.generalize(typed.ty);
+        Ok(())
+    }
+
     /// `type_let` up to the bodies (compiler/ml/typecore.ml:4943-5062): one level
     /// more, then every pattern. The variables are made and armed, not bound.
     ///
@@ -153,9 +205,17 @@ impl<'a> Walker<'a> {
     /// The pattern of a recursive binding has a variable for its type, unified with
     /// an approximation of the body (4976-4991).
     ///
-    /// Cost: 1 step a binding and [`Walker::pattern`]; when recursive
-    /// [`Walker::approximate_bodies`].
-    fn open_bindings(&mut self, recursive: RecFlag, bindings: &[ValueBinding]) -> Result<(), Stop> {
+    /// Of an item, whose variables will stand from `exported` on in
+    /// `WalkState::exports`, the bindings that are `@deprecated` are kept.
+    ///
+    /// Cost: 1 step a binding, one comparison an attribute, and
+    /// [`Walker::pattern`]; when recursive [`Walker::approximate_bodies`].
+    fn open_bindings(
+        &mut self,
+        recursive: RecFlag,
+        bindings: &[ValueBinding],
+        exported: Option<u32>,
+    ) -> Result<(), Stop> {
         // 4963.
         self.annot.c.g.begin_def();
         self.begin_patterns();
@@ -163,9 +223,10 @@ impl<'a> Walker<'a> {
         let base = self.w.values.len();
         self.w.values.push(variables);
         self.w.values.push(self.w.pats.rows.len() as u32);
-        for binding in bindings {
+        for (at, binding) in bindings.iter().enumerate() {
             #[cfg(test)]
             super::super::steps::tick();
+            let first = self.w.variables.len() as u32;
             self.no_warning_scope(&binding.pvb_attributes)?;
             if binding.pvb_jsx_component.is_some() {
                 return Err(Stop::Declined(Declined::Jsx));
@@ -177,8 +238,27 @@ impl<'a> Walker<'a> {
                 RecFlag::Recursive => variable(&mut self.annot.c.g),
                 RecFlag::Nonrecursive => Ty(NONE),
             };
+            let again = recursive == RecFlag::Recursive && self.w.again_at != NONE;
+            let before = if again { self.named_before(binding.pvb_pat) } else { None };
             let pat = self.pattern(binding.pvb_pat, ty, BinderKind::Let)?;
+            self.named_again(before, pat);
             self.w.values.push(pat);
+            if exported.is_none() {
+                let own = &self.w.variables[first as usize..];
+                self.annot.scopes.local_values(own);
+            }
+            self.arm_binding(first);
+            let arena = self.annot.arena;
+            let mut attributes = binding.pvb_attributes.iter();
+            if let Some(exported) = exported
+                && attributes.any(|(name, _)| arena.get_string(name.txt) == "deprecated")
+            {
+                self.w.deprecated.push(DeprecatedLet {
+                    start: exported + first - variables,
+                    end: exported + self.w.variables.len() as u32 - variables,
+                    binding: at as u32,
+                });
+            }
         }
         if recursive == RecFlag::Recursive {
             self.approximate_bodies(base, bindings)?;
@@ -186,7 +266,6 @@ impl<'a> Walker<'a> {
         // 5000.
         let forced = self.annot.force();
         self.annotated(forced)?;
-        self.arm_variables(variables);
         Ok(())
     }
 
@@ -247,10 +326,23 @@ impl<'a> Walker<'a> {
         self.instance_poly(true, poly)
     }
 
+    /// The end of the `let` of a default (`Walker::open_default`), whose slots start at
+    /// `base` and whose body is typed. [`Walker::check_bindings`] and
+    /// [`Walker::close_bindings`].
+    ///
+    /// Whether the default is expansive does not matter: what is generalized here is a
+    /// variable that the parameter's type does not hold, an argument that an
+    /// abbreviation drops. Its variance says so, and OCaml generalizes it either way.
+    pub(super) fn close_default(&mut self, base: usize) -> Result<(), Stop> {
+        self.check_bindings(base, 1)?;
+        self.close_bindings(base, 1);
+        Ok(())
+    }
+
     /// `check_binding` of each pattern that is no variable (5118-5137), at the
     /// pattern. O(1) for a variable, whose value matches.
-    fn check_bindings(&mut self, base: usize, bindings: &[ValueBinding]) -> Result<(), Stop> {
-        for at in 0..bindings.len() {
+    fn check_bindings(&mut self, base: usize, count: usize) -> Result<(), Stop> {
+        for at in 0..count {
             let pat = self.w.values[base + 2 + at] & !EXPANSIVE;
             if self.matches_all(pat) {
                 continue;

@@ -38,7 +38,6 @@ fn generated_variants_agree_with_todays_checker() {
             accepted: 422,
             refused: 358,
             refused_later: 0,
-            tied: 0,
             shared: 0,
             spelled: 0,
             declined: 20,
@@ -68,7 +67,6 @@ fn an_abbreviation_and_a_variant_that_name_each_other() {
             accepted: 160,
             refused: 329,
             refused_later: 0,
-            tied: 0,
             shared: 0,
             spelled: 0,
             declined: 11,
@@ -276,17 +274,9 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
     ),
 ];
 
-/// The programs of [`PROGRAMS`] that OCaml accepts and today's checker
-/// refuses: it unifies no stub (`r5a3_tests::old_differs_from_ocaml`).
-const OLD_DIFFERS_FROM_OCAML: &[&str] = &[
-    "type rec v = A((int as 'x, b as 'x)) and b = int",
-    "type rec v<'p> = A(list<'p> as 'x, b<'p> as 'x) and b<'q> = list<'q>",
-    "type rec b<'q> = array<'q> and v<'p> = A(b<int> as 'x) | B(array<int> as 'x)",
-];
-
 #[test]
 fn fixed_programs_have_ocamls_answers() {
-    answers(PROGRAMS, OLD_DIFFERS_FROM_OCAML);
+    answers(PROGRAMS);
 }
 
 /// What declines, each with its own reason (CHECKER_REWRITE 10.5), in a
@@ -603,13 +593,16 @@ fn groups_of_variants_are_linear() {
         "variants with one constructor",
         |n| group(n, &|_| "X".to_string()),
         true,
-        30,
+        // 5 of them the end of the unit: the type, its use and the constructor
+        // marked, the two binders asked.
+        30 + 5,
     );
     linear(
         "variants with a constructor each",
         |n| group(n, &|at| format!("X{at}")),
         true,
-        30,
+        // 5 of them the end of the unit: as above.
+        30 + 5,
     );
     let mut side = NewSide::new();
     side.check(&group(1_000, &|_| "X".to_string())).unwrap();

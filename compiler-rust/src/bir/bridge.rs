@@ -30,9 +30,9 @@ pub struct Imported {
     pub root: NodeId,
     pub(super) idents: Vec<Ident>,
     pub(super) globals: Vec<Ident>,
-    /// The variables the export blocks name, block after block, each block
-    /// preceded by its length. Filled for the lowering only (T4a).
-    pub(super) export_vars: Vec<u32>,
+    /// The variables the unit's export block names, in export order. Filled
+    /// for the lowering only (T4a).
+    pub(super) exports: Vec<VarId>,
     /// `LamArena::joined_statements`.
     pub(super) joined_statements: u32,
     /// The legacy name of each static label a round created.
@@ -47,28 +47,186 @@ pub(super) struct Importer {
     vars: AHashMap<Ident, VarId>,
     idents: Vec<Ident>,
     globals: Vec<Ident>,
-    /// `Some` for the lowering: see `Imported::export_vars`.
-    export_vars: Option<Vec<u32>>,
+    /// `Some` for the lowering: see `Imported::exports`.
+    exports: Option<Vec<VarId>>,
+    /// The first variable of this import, and whether a binder has been met for
+    /// each from there on.
+    first_var: usize,
+    bound: Vec<bool>,
+    /// What each legacy label is where the walk stands, for the labels whose own
+    /// number an earlier catch has.
+    renamed: AHashMap<i32, u32>,
+    /// What an identifier stood for outside the binders the walk is in.
+    outer: Vec<(Ident, Option<VarId>)>,
+    /// The binders the walk is in ([`Importer::enter`]).
+    open: Vec<Open>,
+    /// `Imported::labels`.
+    labels: std::collections::BTreeMap<u32, u32>,
     #[cfg(test)]
     identifier_lookups: usize,
 }
+
+/// A binder the walk is in: the length of `Importer::outer` before it, and of a
+/// catch its header and what its label was outside.
+struct Open {
+    outer: usize,
+    catch: Option<(CatchId, Option<u32>)>,
+}
+
 impl Importer {
-    /// The lowering compares exports with variables (T4a): give every
-    /// identifier of an export block its variable. One lookup per export in
-    /// the identifier table.
-    fn export_block(&mut self, tag: &crate::lambda::TagInfo) {
-        if self.export_vars.is_none() {
+    /// The number of the legacy label where the walk stands. O(1).
+    fn label(&self, label: i32) -> u32 {
+        self.renamed.get(&label).copied().unwrap_or_else(|| label_in(label))
+    }
+
+    /// A run of binders. An identifier that is bound a second time gets a
+    /// variable of its own, which prints as the first (`VarTable::j_origin`), up
+    /// to [`Importer::leave`]. O(ids).
+    fn bind(&mut self, ids: &[Ident]) -> Result<VarSpan, Unsupported> {
+        let first = self.first_var;
+        let is_bound = |s: &Self, id| s.vars.get(id).is_some_and(|var| s.bound.get(var.index() - first) == Some(&true));
+        let again = !ids.is_empty() && ids.iter().any(|id| is_bound(self, id));
+        let span = if again {
+            let start = index(self.bir.vars.len());
+            for &id in ids {
+                let var = self.bir.new_var_id(id.name_atom(), id.stamp() as u32);
+                self.idents.push(id);
+                let old = self.vars.insert(id, var);
+                if let Some(old) = old {
+                    self.bir.vars.j_origin[var.index()] = self.bir.vars.origin(old);
+                }
+                self.outer.push((id, old));
+            }
+            VarSpan { start, len: index(ids.len()) }
+        } else {
+            self.span(ids)?
+        };
+        let end = (span.start + span.len) as usize;
+        if end > first {
+            self.bound.resize(self.bound.len().max(end - first), false);
+            self.bound[span.start as usize - first..end - first].fill(true);
+        }
+        Ok(span)
+    }
+
+    /// The walk goes into `node`: what it binds is bound from here to
+    /// [`Importer::leave`], and its variables and its label are its own, also
+    /// where `node` is reached a second time or another binds the same. OCaml's
+    /// inlining renames the variables of a copy and not its labels
+    /// (`lam_bounded_vars.ml`, `rewrite`), which are scoped there. O(what it
+    /// binds).
+    fn enter(&mut self, arena: &LamArena, node: L) -> Result<(), Unsupported> {
+        let outer = self.outer.len();
+        let mut catch = None;
+        match node {
+            L::Function { info, .. } => {
+                self.bind(arena.params(info))?;
+            }
+            L::LetRec { ids, values, .. } => {
+                self.bind(arena.ident_run(ids, arena.list_len(values)))?;
+            }
+            L::StaticCatch { info, .. } => {
+                let h = arena.catch_payload(info);
+                let params = self.bind(arena.idents(h.params))?;
+                let mut label = label_in(h.label);
+                let outside = self.renamed.get(&h.label).copied();
+                if self.bir.pools.catch_labels.contains_key(&label) {
+                    let source = label;
+                    label = self.bir.fresh_label(source);
+                    self.labels.insert(label, source);
+                    self.renamed.insert(h.label, label);
+                }
+                catch = Some((self.bir.catch_header(label, params), outside));
+            }
+            L::Let { id, .. }
+            | L::TryWith { id, .. }
+            | L::For { id, .. }
+            | L::ForOf { id, .. }
+            | L::ForAwaitOf { id, .. } => {
+                self.bind(&[arena.ident(id)])?;
+            }
+            _ => return Ok(()),
+        }
+        self.open.push(Open { outer, catch });
+        Ok(())
+    }
+
+    /// The body of the catch `label` is done: in its handler the label is that
+    /// of a catch around it. O(1).
+    fn enter_handler(&mut self, label: i32) {
+        let Some(Open { catch: Some((_, outside)), .. }) = self.open.last() else { unreachable!("a catch") };
+        match *outside {
+            Some(outside) => self.renamed.insert(label, outside),
+            None => self.renamed.remove(&label),
+        };
+    }
+
+    /// `node` is built. O(what it binds).
+    fn leave(&mut self, node: L) {
+        if !matches!(
+            node,
+            L::Function { .. } | L::LetRec { .. } | L::StaticCatch { .. } | L::Let { .. } | L::TryWith { .. }
+                | L::For { .. } | L::ForOf { .. } | L::ForAwaitOf { .. }
+        ) {
             return;
         }
+        let open = self.open.pop().expect("an open binder");
+        for (id, var) in self.outer.drain(open.outer..).rev() {
+            match var {
+                Some(var) => self.vars.insert(id, var),
+                None => self.vars.remove(&id),
+            };
+        }
+    }
+
+    /// Every node under `root`, once for each place it is reached from, as the
+    /// lowering in use visits them. One step per node made; no recursion.
+    fn tree(&mut self, arena: &LamArena, root: Lam) -> Result<NodeId, Unsupported> {
+        enum Work {
+            Enter(Lam),
+            Handler(i32),
+            Finish(L, usize),
+        }
+        let mut work = vec![Work::Enter(root)];
+        let mut values = Vec::new();
+        while let Some(task) = work.pop() {
+            match task {
+                Work::Enter(id) => {
+                    let node = arena.node(id);
+                    self.enter(arena, node)?;
+                    let children = children(arena, node);
+                    work.push(Work::Finish(node, children.len()));
+                    if let L::StaticCatch { info, body, handler } = node {
+                        let label = arena.catch_payload(info).label;
+                        work.extend([Work::Enter(handler), Work::Handler(label), Work::Enter(body)]);
+                    } else {
+                        work.extend(children.into_iter().rev().map(Work::Enter));
+                    }
+                }
+                Work::Handler(label) => self.enter_handler(label),
+                Work::Finish(node, count) => {
+                    let start = values.len() - count;
+                    let built = self.node(arena, node, &values[start..])?;
+                    self.leave(node);
+                    values.truncate(start);
+                    values.push(built);
+                }
+            }
+        }
+        Ok(values[0])
+    }
+
+    /// The lowering takes the exports of the unit from here (T4a): the
+    /// variable of every identifier of its export block. A unit has one, at
+    /// the end of its top level. One lookup per export in the identifier
+    /// table.
+    fn export_block(&mut self, tag: &crate::lambda::TagInfo) {
         let crate::lambda::TagInfo::ModuleExport(ids) = tag else {
             return;
         };
-        let mut vars = self.export_vars.take().unwrap_or_default();
-        vars.push(index(ids.len()));
-        for &id in ids {
-            vars.push(self.var(id).0);
+        if self.exports.is_some() {
+            self.exports = Some(ids.iter().map(|&id| self.var(id)).collect());
         }
-        self.export_vars = Some(vars);
     }
     fn var(&mut self, ident: Ident) -> VarId {
         #[cfg(test)]
@@ -103,9 +261,9 @@ impl Importer {
             root,
             idents: self.idents,
             globals: self.globals,
-            export_vars: self.export_vars.unwrap_or_default(),
+            exports: self.exports.unwrap_or_default(),
             joined_statements: 0,
-            labels: Default::default(),
+            labels: self.labels,
             #[cfg(test)]
             identifier_lookups: self.identifier_lookups,
         }
@@ -326,17 +484,21 @@ impl Importer {
                 }
             }
             L::StaticRaise { label, .. } => {
-                if !self.bir.pools.catch_labels.contains_key(&label_in(label)) {
+                let label = self.label(label);
+                if !self.bir.pools.catch_labels.contains_key(&label) {
                     return Err(Unsupported("unbound static exit label"));
                 }
                 View::Exit {
-                    label: label_in(label),
+                    label,
                     args: c,
                 }
             }
             L::StaticCatch { info, .. } => {
-                let label = label_in(a.catch_payload(info).label);
-                let header = self.bir.pools.catch_labels[&label];
+                // `replay.rs` enters no node: there a label is one catch's.
+                let header = match self.open.last() {
+                    Some(open) => open.catch.expect("the catch the walk is in").0,
+                    None => self.bir.pools.catch_labels[&label_in(a.catch_payload(info).label)],
+                };
                 View::Catch {
                     body: c[0],
                     handler: c[1],
@@ -443,53 +605,10 @@ pub(super) fn children(a: &LamArena, node: L) -> SmallVec<[Lam; 4]> {
     }
 }
 
-/// Memoized bottom-up binder facts. Each reachable source node is decoded
-/// once; the expansion walk only reads these facts, never scans a subtree.
-fn sharing_facts(arena: &LamArena, root: Lam) -> (Vec<u8>, usize, u8) {
-    enum Work { Enter(Lam), Finish(Lam, L) }
-    let mut state = vec![0u8; arena.node_count()];
-    let mut binder = vec![0u8; arena.node_count()];
-    let mut shared = 0u8;
-    let mut labels = crate::fast_hash::AHashSet::new();
-    let mut reachable = 0;
-    let mut work = vec![Work::Enter(root)];
-    while let Some(task) = work.pop() {
-        match task {
-            Work::Enter(id) => {
-                if state[id.index()] == 2 { shared |= binder[id.index()]; continue; }
-                assert_eq!(state[id.index()], 0, "cyclic Lambda arena");
-                state[id.index()] = 1;
-                reachable += 1;
-                let node = arena.node(id);
-                if let L::StaticCatch { info, .. } = node {
-                    if !labels.insert(arena.catch_payload(info).label) { shared |= 4; }
-                }
-                work.push(Work::Finish(id, node));
-                work.extend(children(arena, node).into_iter().rev().map(Work::Enter));
-            }
-            Work::Finish(id, node) => {
-                let local = match node {
-                    L::Let { .. } | L::LetRec { .. } | L::TryWith { .. }
-                    | L::For { .. } | L::ForOf { .. } | L::ForAwaitOf { .. } => 1,
-                    L::Function { info, .. } => u8::from(!arena.params(info).is_empty()),
-                    L::StaticCatch { info, .. } => 2 | u8::from(!arena.idents(arena.catch_payload(info).params).is_empty()),
-                    L::Var(_) | L::GlobalModule(_) | L::Const(_) | L::Break | L::Continue
-                    | L::Apply { .. } | L::Prim { .. } | L::Switch { .. } | L::StringSwitch { .. }
-                    | L::StaticRaise { .. } | L::TryFinally { .. } | L::If { .. }
-                    | L::Sequence(..) | L::While(..) | L::Assign { .. } => 0,
-                };
-                binder[id.index()] = children(arena, node).into_iter().fold(local, |bits, c| bits | binder[c.index()]);
-                state[id.index()] = 2;
-            }
-        }
-    }
-    (binder, reachable, shared)
-}
-
-/// An import that recorded the variables of every export block: what the
+/// An import that recorded the variables of the export block: what the
 /// unit lowering (`lower::lower_with`) reads its exports from. Only
 /// `import_for_lowering` makes one, so a unit imported without the records
-/// cannot reach the export coercion.
+/// cannot lose its exports without a word.
 pub(crate) struct ForLowering(Imported);
 impl ForLowering {
     #[cfg(test)]
@@ -503,94 +622,32 @@ impl ForLowering {
     }
 }
 
-/// Import occurrences, as the legacy lowering does. Binder-free shared
-/// subtrees are copied per edge, with a hard budget of four times the reachable
-/// source nodes. Repeated binder subtrees cannot retain unique Bir binders.
+/// Import a unit. A node reached from two places is two nodes, each with binders
+/// of its own (`Importer::enter`). Cost: one step per node made, as many as the
+/// lowering in use visits.
 pub fn import_lambda(arena: &LamArena, root: Lam) -> Result<Imported, Unsupported> {
-    import_with_sharing(arena, root, false).0
+    import_unit(arena, root, Importer::default())
 }
 
-/// Same import, with the subset of binder fallbacks due solely to catch labels.
-/// The binder analysis runs once, also when the import is unsupported.
-pub(crate) fn import_for_lowering(arena: &LamArena, root: Lam) -> (Result<ForLowering, Unsupported>, bool) {
-    let (imported, catch_only) = import_with_sharing(arena, root, true);
-    (imported.map(ForLowering), catch_only)
+/// The same import with the variables of the export blocks.
+pub(crate) fn import_for_lowering(arena: &LamArena, root: Lam) -> Result<ForLowering, Unsupported> {
+    let importer = Importer { exports: Some(Vec::new()), ..Importer::default() };
+    import_unit(arena, root, importer).map(ForLowering)
 }
 
-fn import_with_sharing(arena: &LamArena, root: Lam, lowering: bool) -> (Result<Imported, Unsupported>, bool) {
-    let (binders, reachable, shared) = sharing_facts(arena, root);
-    let catch_only = shared != 0 && shared & 1 == 0;
-    let result = if shared == 4 && !lowering {
-        // Earlier round oracles retain their established label-shadowing reason.
-        Err(Unsupported("reused static catch label"))
-    } else if shared != 0 {
-        Err(Unsupported("shared Lambda subtree with binder"))
-    } else {
-        import_with_facts(arena, root, &binders, reachable, lowering)
-    };
-    (result, catch_only)
-}
-
-fn import_with_facts(arena: &LamArena, root: Lam, has_binder: &[u8], reachable: usize, lowering: bool) -> Result<Imported, Unsupported> {
-    enum Work {
-        Enter(Lam),
-        Finish(L, usize),
-    }
-    let mut importer = Importer {
-        export_vars: lowering.then(Vec::new),
-        ..Importer::default()
-    };
+fn import_unit(arena: &LamArena, root: Lam, mut importer: Importer) -> Result<Imported, Unsupported> {
     importer.bir.begin_bulk();
-    let mut work = vec![Work::Enter(root)];
-    let mut values = Vec::new();
-    let mut seen = vec![false; arena.node_count()];
-    let budget = reachable.saturating_mul(4);
-    let mut occurrences = 0;
-    while let Some(task) = work.pop() {
-        match task {
-            Work::Enter(id) => {
-                if std::mem::replace(&mut seen[id.index()], true) && has_binder[id.index()] != 0 {
-                    return Err(Unsupported("shared Lambda subtree with binder"));
-                }
-                occurrences += 1;
-                if occurrences > budget {
-                    return Err(Unsupported("shared Lambda expansion"));
-                }
-                let node = arena.node(id);
-                importer.binders(arena, node)?;
-                let children = children(arena, node);
-                let count = children.len();
-                work.push(Work::Finish(node, count));
-                work.extend(children.into_iter().rev().map(Work::Enter));
-            }
-            Work::Finish(node, count) => {
-                let start = values.len() - count;
-                let result = importer.node(arena, node, &values[start..])?;
-                values.truncate(start);
-                values.push(result);
-            }
-        }
-    }
-    let root = values[0];
+    let root = importer.tree(arena, root)?;
     importer.bir.try_finish_bulk(root)?;
-    Ok(Imported {
-        arena: importer.bir,
-        root,
-        idents: importer.idents,
-        globals: importer.globals,
-        export_vars: importer.export_vars.unwrap_or_default(),
-        joined_statements: arena.joined_statements(),
-        labels: Default::default(),
-        #[cfg(test)]
-        identifier_lookups: importer.identifier_lookups,
-    })
+    Ok(Imported { joined_statements: arena.joined_statements(), ..importer.finish(root) })
 }
 
 /// Import a Lambda fragment (a function inlined from another module) into an
 /// arena that already holds a unit. Its identifiers get fresh variables,
 /// appended to `foreign` in allocation order; `globals` is the unit's module
 /// table, extended in step with the arena's imports. The fragment is a
-/// detached tree. Cost: one visit and one allocation per source node.
+/// detached tree, its labels are its own ([`Importer::enter`]). Cost: one step per
+/// node made.
 pub(super) fn import_fragment(
     bir: &mut Bir,
     globals: &mut Vec<Ident>,
@@ -598,49 +655,18 @@ pub(super) fn import_fragment(
     arena: &LamArena,
     root: Lam,
 ) -> Result<NodeId, Unsupported> {
-    enum Work {
-        Enter(Lam),
-        Finish(L, usize),
-    }
+    let first_var = bir.vars.len();
     let mut importer = Importer {
         bir: std::mem::take(bir),
         globals: std::mem::take(globals),
+        first_var,
         ..Importer::default()
     };
-    let mut work = vec![Work::Enter(root)];
-    let mut values = Vec::new();
-    let mut result = Ok(());
-    while let Some(task) = work.pop() {
-        match task {
-            Work::Enter(id) => {
-                let node = arena.node(id);
-                if let Err(reason) = importer.binders(arena, node) {
-                    result = Err(reason);
-                    break;
-                }
-                let children = children(arena, node);
-                work.push(Work::Finish(node, children.len()));
-                work.extend(children.into_iter().rev().map(Work::Enter));
-            }
-            Work::Finish(node, count) => {
-                let start = values.len() - count;
-                match importer.node(arena, node, &values[start..]) {
-                    Ok(built) => {
-                        values.truncate(start);
-                        values.push(built);
-                    }
-                    Err(reason) => {
-                        result = Err(reason);
-                        break;
-                    }
-                }
-            }
-        }
-    }
+    let result = importer.tree(arena, root);
     *bir = importer.bir;
     *globals = importer.globals;
     foreign.extend(importer.idents);
-    result.map(|()| values[0])
+    result
 }
 
 #[cfg(test)]
@@ -723,22 +749,10 @@ mod tests {
         let c = a.const_(C::JsNull);
         let mut root = a.const_(C::JsNull);
         for _ in 0..10_000 { root = a.seq_raw(c, root); }
-        let (_, visits, _) = sharing_facts(&a, root);
-        assert_eq!(visits, 10_002);
         let imported = import_lambda(&a, root).unwrap();
         assert_eq!(imported.arena.nodes.len(), 20_001);
         assert!(imported.arena.steps.get() < 40 * 20_001);
         imported.arena.validate(Some(imported.root)).unwrap();
-    }
-
-    #[test]
-    fn exponential_shared_chain_hits_expansion_budget() {
-        let mut a = LamArena::new();
-        let mut root = a.const_(C::JsNull);
-        for _ in 0..30 { root = a.seq_raw(root, root); }
-        let (_, visits, _) = sharing_facts(&a, root);
-        assert_eq!(visits, 31);
-        assert!(matches!(import_lambda(&a, root), Err(Unsupported("shared Lambda expansion"))));
     }
 
     #[test]
@@ -760,21 +774,6 @@ mod tests {
     }
 
     #[test]
-    fn shared_parameterless_catch_is_a_binder_fallback() {
-        let mut a = LamArena::new();
-        let body = a.static_raise(1, &[]);
-        let handler = a.const_(C::JsNull);
-        let catch = a.static_catch(body, 1, &[], handler);
-        let root = a.seq_raw(catch, catch);
-        let (binders, _, shared) = sharing_facts(&a, root);
-        assert_eq!(binders[catch.index()], 2, "catch label, no handler parameters");
-        assert_eq!(shared, 2);
-        let (result, catch_only) = import_for_lowering(&a, root);
-        assert!(catch_only);
-        assert!(matches!(result, Err(Unsupported("shared Lambda subtree with binder"))));
-    }
-
-    #[test]
     fn every_label_has_a_number_of_its_own_and_comes_back() {
         let labels = [0, 1, 2, 500_000_000, i32::MAX, -1, -2, -500_000_000, i32::MIN];
         let mut numbers: Vec<_> = labels.iter().map(|&label| label_in(label)).collect();
@@ -793,30 +792,75 @@ mod tests {
         }
     }
 
-    #[test]
-    fn rebuilt_catches_sharing_a_label_are_catch_only_binders() {
-        let mut a = LamArena::new();
-        let body = a.static_raise(1, &[]);
-        let handler = a.const_(C::JsNull);
-        let first = a.static_catch(body, 1, &[], handler);
-        let body = a.static_raise(1, &[]);
-        let handler = a.const_(C::JsNull);
-        let second = a.static_catch(body, 1, &[], handler);
-        let root = a.seq_raw(first, second);
-        let (result, catch_only) = import_for_lowering(&a, root);
-        assert!(catch_only);
-        assert!(matches!(result, Err(Unsupported("shared Lambda subtree with binder"))));
+    /// `let x = null in catch (exit 1 x) with (1 y) -> y`.
+    fn bound(a: &mut LamArena) -> Lam {
+        let id = |name: &str, stamp| Ident::new(name, stamp, crate::ident::IdentFlags::NONE);
+        let (x, y) = (id("x", 1), id("y", 2));
+        let (value, use_, handler) = (a.const_(C::JsNull), a.var(x), a.var(y));
+        let exit = a.static_raise(1, &[use_]);
+        let catch = a.static_catch(exit, 1, &[y], handler);
+        a.let_(LetKind::Strict, x, value, catch)
     }
 
+    fn assert_comes_back(a: &LamArena, root: Lam) -> Imported {
+        let imported = import_lambda(a, root).unwrap();
+        imported.arena.validate(Some(imported.root)).unwrap();
+        let text = |tree: &crate::lambda::Lambda| {
+            let mut text = Vec::new();
+            crate::lambda::sexp_lambda::print_lambda(tree, &mut text).unwrap();
+            String::from_utf8(text).unwrap()
+        };
+        assert_eq!(text(&a.export(root)), text(&export_lambda(&imported).unwrap().to_tree()));
+        imported
+    }
+
+    /// Each place has variables and a label of its own, the variables with the
+    /// first ones as their origin; the export gives the names back.
     #[test]
-    fn shared_subtree_with_let_is_unsupported() {
+    fn a_binder_reached_from_two_places_is_two_binders() {
         let mut a = LamArena::new();
-        let id = Ident::new("x", 1, crate::ident::IdentFlags::NONE);
-        let value = a.const_(C::JsNull);
-        let body = a.var(id);
-        let binding = a.let_(LetKind::Strict, id, value, body);
-        let root = a.seq_raw(binding, binding);
-        assert!(matches!(import_lambda(&a, root), Err(Unsupported("shared Lambda subtree with binder"))));
+        let (one, other) = (bound(&mut a), bound(&mut a));
+        for places in [[one, one], [one, other]] {
+            let root = a.seq_raw(places[0], places[1]);
+            let b = assert_comes_back(&a, root).arena;
+            assert_eq!((b.vars.len(), b.pools.catches.len()), (4, 2));
+            assert_eq!((0..4).map(|var| b.vars.origin(VarId(var)).0).collect::<Vec<_>>(), [0, 1, 0, 1]);
+            assert!((0..4).all(|var| b.vars.uses(VarId(var)) == 1 && b.vars.binder(VarId(var)).is_some()));
+            assert!(b.pools.catches.iter().all(|catch| catch.uses == 1));
+        }
+    }
+
+    /// A label is bound in the body of its catch, not in its handler, and is the
+    /// outer one again behind the inner catch.
+    #[test]
+    fn a_label_is_that_of_the_nearest_catch_whose_body_it_is_in() {
+        let mut a = LamArena::new();
+        let [in_body, in_handler, behind] = [(); 3].map(|()| a.static_raise(1, &[]));
+        let inner = a.static_catch(in_body, 1, &[], in_handler);
+        let both = a.seq_raw(inner, behind);
+        let null = a.const_(C::JsNull);
+        let root = a.static_catch(both, 1, &[], null);
+        let imported = assert_comes_back(&a, root);
+        let uses: Vec<_> = imported.arena.pools.catches.iter().map(|catch| catch.uses).collect();
+        assert_eq!(uses, [2, 1], "the outer catch, then the inner one");
+    }
+
+    /// The import costs the nodes it makes, however deep binders are shared in
+    /// shared binders. They double at each level, as the text does that the
+    /// lowering in use prints of them; no level is walked again for another.
+    #[test]
+    fn binders_shared_in_shared_binders_cost_the_nodes_they_become() {
+        let mut a = LamArena::new();
+        let (mut root, mut nodes) = (bound(&mut a), 6);
+        for depth in 1..=12 {
+            root = a.seq_raw(root, root);
+            nodes = 2 * nodes + 1;
+            let imported = import_lambda(&a, root).unwrap();
+            assert_eq!(imported.arena.nodes.len(), nodes);
+            let steps = imported.arena.steps.get();
+            println!("shared {depth} deep: {nodes} nodes, {steps} steps");
+            assert!(steps < 40 * nodes as u64, "{depth}: {steps}");
+        }
     }
 
     #[test]

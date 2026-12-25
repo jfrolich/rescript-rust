@@ -305,7 +305,7 @@ impl KeyEncode for crate::lambda::lam_compat::FieldDbgInfo {
                 out.tag(1);
                 name.encode(out);
             }
-            Self::RecordInline { name } => {
+            Self::RecordInline { name, .. } => {
                 out.tag(2);
                 name.encode(out);
             }
@@ -341,7 +341,7 @@ impl KeyEncode for crate::lambda::lam_compat::SetFieldDbgInfo {
                 out.tag(0);
                 f0.encode(out);
             }
-            Self::RecordInlineSet(f0) => {
+            Self::RecordInlineSet(f0, _) => {
                 out.tag(1);
                 f0.encode(out);
             }
@@ -747,7 +747,10 @@ impl KeyEncode for crate::lambda::lam_tag_info::RecordInlinedTag {
 impl KeyEncode for crate::lambda::lam_tag_info::RecordTag {
     fn encode(&self, out: &mut KeyOut<'_>) {
         self.fields.encode(out);
-        self.sparse.as_ref().map(|sparse| (sparse.count, &sparse.positions)).encode(out);
+        // The number stands for the names of the labels `fields` leaves out,
+        // which are in OCaml's key, and so for the count and the positions.
+        // Every tag here is of this unit: nothing is inlined yet.
+        self.sparse.as_ref().map(|sparse| sparse.labels.number).encode(out);
         self.mutable_flag.encode(out);
     }
 }

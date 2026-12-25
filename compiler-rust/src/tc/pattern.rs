@@ -9,7 +9,7 @@ use super::decl::{
 use super::decl_constraints::is_polymorphic;
 use super::expand::ExpandMode;
 use super::graph::{CONSTR, GENERIC, Graph, NONE, Node, TUPLE, Ty, VAR};
-use super::scope::{Binder, BinderKind, Key, Namespace, PATTERN, Warning, WarningKind};
+use super::scope::{Binder, BinderKind, Key, Namespace, PATTERN, WarningKind};
 use super::segment::EXTENDED;
 use super::unify::Clash;
 use super::walk::rows::PatRow;
@@ -1010,10 +1010,7 @@ impl<'a> Walker<'a> {
 
     /// A warning at `loc`. O(1).
     pub fn warn(&mut self, kind: WarningKind, loc: u32, a: u32) {
-        self.annot
-            .scopes
-            .warnings
-            .push(Warning { kind, loc, a, b: 0 });
+        self.annot.scopes.warn(kind, loc, a, 0);
     }
 
     // ----- Records -----
@@ -1151,7 +1148,7 @@ impl<'a> Walker<'a> {
         for at in 1..state {
             let slot = base + RECORD_FIELDS + 2 * at;
             let (this, before) = (self.w.values[slot], self.w.values[slot - 2]);
-            if (this ^ before) & !FIELD_OPTIONAL == 0 {
+            if self.label_position(this) == self.label_position(before) {
                 let member = this & !FIELD_OPTIONAL;
                 let first = self.first_label(fields);
                 return Err(self.refuse(ErrorKind::LabelMultiplyDefined, first, member));
@@ -1163,7 +1160,9 @@ impl<'a> Walker<'a> {
             if (state as u32) < self.members_of(owner).len && self.is_closed(frame.node) {
                 // The pattern that will be pushed says which are missing.
                 let pat = self.w.pats.rows.len() as u32;
-                self.warn(WarningKind::MissingFields, loc, pat);
+                self.annot
+                    .scopes
+                    .warn(WarningKind::MissingFields, loc, pat, owner);
             }
         }
         self.annot
@@ -1569,7 +1568,7 @@ impl<'a> Walker<'a> {
                 return Err(self.pattern_clash(loc));
             }
             let slot = first + 2 * field;
-            if field < len && self.w.pats.lists[slot] & !FIELD_OPTIONAL == member {
+            if field < len && self.label_position(self.w.pats.lists[slot]) == position {
                 field += 1;
                 if self.refinable(member) {
                     let part = Ty(self.w.values.pop().expect("a part"));
@@ -1727,16 +1726,32 @@ impl<'a> Walker<'a> {
         if self.w.pats.again {
             return;
         }
-        for &binder in &self.w.variables[mark as usize..] {
-            let scopes = &mut *self.annot.scopes;
-            let at = binder.0 as usize;
-            let written = scopes.binders.kind[at] == BinderKind::Let || {
-                let loc = crate::parse_arena::LocIdx(scopes.binders.loc[at]);
-                !self.annot.arena.loc_ghost(loc)
-            };
-            if written {
-                scopes.arm(binder);
-            }
+        for at in mark as usize..self.w.variables.len() {
+            self.arm_variable(self.w.variables[at]);
+        }
+    }
+
+    /// [`Walker::arm_variables`] of one pattern of a `let`: the last variable first
+    /// (`pat_bound_idents`, compiler/ml/typedtree.ml, puts each before those it has).
+    pub fn arm_binding(&mut self, mark: u32) {
+        if self.w.pats.again {
+            return;
+        }
+        for at in (mark as usize..self.w.variables.len()).rev() {
+            self.arm_variable(self.w.variables[at]);
+        }
+    }
+
+    /// One variable of [`Walker::arm_variables`]. O(1).
+    fn arm_variable(&mut self, binder: Binder) {
+        let scopes = &mut *self.annot.scopes;
+        let at = binder.0 as usize;
+        let written = scopes.binders.kind[at] == BinderKind::Let || {
+            let loc = crate::parse_arena::LocIdx(scopes.binders.loc[at]);
+            !self.annot.arena.loc_ghost(loc)
+        };
+        if written {
+            scopes.arm(binder);
         }
     }
 }

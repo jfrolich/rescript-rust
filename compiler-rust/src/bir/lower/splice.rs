@@ -49,6 +49,14 @@ struct Declaration {
     /// `Fate::Block` its row of `Projections::blocks`.
     callee: u32,
     fate: Fate,
+    /// Dead, and left as it is by the tail-call pass, which did not come to it
+    /// or came to it before it was dead: it stands in an argument of a spliced
+    /// call, in the value of a dead declaration, or is a function called above
+    /// it or in itself. The next pass takes it out (js_pass_flatten_and_mark_dead.ml:178-191):
+    /// that one keeps the location of the declaration, and does not map the
+    /// value of one with an effect, so the reads and the blocks in it stay
+    /// (`project.rs`).
+    left: bool,
 }
 
 /// What a declaration becomes in its list.
@@ -61,7 +69,8 @@ enum Fate {
     Block,
     /// Dead with an effect: its value as a new statement, without the
     /// location of the declaration and without a trivial side of a sequence
-    /// (`DeadNonPure`, `S.exp` in js_pass_tailcall_inline.ml:190-192).
+    /// (`DeadNonPure`, `S.exp` in js_pass_tailcall_inline.ml:190-192). With
+    /// `Declaration::left` both stay.
     Effect,
     /// Dead: an empty block. The printer writes nothing for it, but a
     /// function body that holds one keeps its braces
@@ -160,8 +169,11 @@ enum Wait {
 /// The step of [`Plan::decide`]'s visit. 16 bytes.
 #[derive(Clone, Copy, Debug)]
 enum Task {
-    /// The entries `[at, end)`, which stand in the body of `body`.
+    /// The entries `[at, end)`, which stand in the body of `body`, from the
+    /// last to the first.
     Visit { at: u32, end: u32, body: u32 },
+    /// The entry `at` and what is below it.
+    Entry { at: u32, body: u32 },
     /// What waits from `first` on, now in the body of `body`.
     Waiting { first: u32, body: u32 },
     /// The visit of the declaration of `callee`, in the body of `body`.
@@ -213,6 +225,9 @@ pub(crate) struct Plan<B: JsStmt> {
     visits: Vec<Visit>,
     waiting: Vec<(Wait, u32)>,
     tasks: Vec<Task>,
+    /// The callees whose only call stands in themselves, or in others that are
+    /// taken into them: dead ([`Plan::visit`]).
+    unreached: Vec<u32>,
     /// Uses built, by origin, for a unit with copies.
     totals: Vec<u32>,
     /// A variable of the unit prints as another.
@@ -240,6 +255,9 @@ pub(crate) struct Plan<B: JsStmt> {
     moved_literals: isize,
     /// A list of the unit changes.
     changes: bool,
+    /// The statements that [`open_list`] made of the values the next pass does
+    /// not map (`Declaration::left`), by id.
+    pub(super) unmapped: Vec<u32>,
     pub(crate) done: Spliced,
 }
 impl<B: JsStmt> Default for Plan<B> {
@@ -257,6 +275,7 @@ impl<B: JsStmt> Default for Plan<B> {
             visits: Vec::new(),
             waiting: Vec::new(),
             tasks: Vec::new(),
+            unreached: Vec::new(),
             totals: Vec::new(),
             copied: false,
             variables: 0,
@@ -269,6 +288,7 @@ impl<B: JsStmt> Default for Plan<B> {
             entered_literals: 0,
             moved_literals: 0,
             changes: false,
+            unmapped: Vec::new(),
             done: Spliced::default(),
         }
     }
@@ -329,7 +349,7 @@ impl<B: JsStmt> Rules<B> for Record<'_, B> {
                 let lexical = kind != LetKind::Variable as u16;
                 let header = js.value_of(a, statement).and_then(|value| can_splice(js, a, value)).filter(|_| lexical);
                 let callee = header.map_or(NONE, |header| self.callee(header, declaration, start + 1));
-                self.plan.declarations.push(Declaration { var, callee, fate: Fate::Live });
+                self.plan.declarations.push(Declaration { var, callee, fate: Fate::Live, left: false });
                 a.js_scope.as_mut().expect("lowering scope").facts[var.index()].declaration = declaration;
                 row = declaration;
             }
@@ -432,7 +452,8 @@ impl<B: JsStmt> Rules<B> for Record<'_, B> {
                 _ => Fate::Live,
             };
             let declaration = scope.facts[var.index()].declaration;
-            self.plan.declarations[declaration as usize].fate = fate;
+            let row = &mut self.plan.declarations[declaration as usize];
+            (row.fate, row.left) = (fate, fate != Fate::Live);
             // An immutable block literal (`aux` 0): its reads can become its
             // elements (`project.rs`).
             let kind = js.stmt_aux(a, statement);
@@ -531,6 +552,7 @@ pub(crate) fn seal<B: JsStmt>(
     plan.declarations.clear();
     plan.callees.clear();
     plan.calls.clear();
+    plan.unreached.clear();
     plan.substitution.of_var.clear();
     plan.of_header.clear();
     plan.parked.clear();
@@ -538,6 +560,7 @@ pub(crate) fn seal<B: JsStmt>(
     plan.literals.clear();
     plan.lists.clear();
     plan.entered_literals = 0;
+    plan.unmapped.clear();
     plan.projections.blocks.clear();
     plan.variables = index(a.vars.len());
     plan.done = Spliced::default();
@@ -663,10 +686,7 @@ impl<B: JsStmt> Plan<B> {
     /// Release the statements of the spliced `callee`. One step per node.
     fn release_body(&mut self, js: &mut B, a: &mut Pools, callee: u32) {
         let list = self.statements(js, a, callee);
-        for at in 0..js.len(a, list) {
-            let statement = js.take_at(a, list, at);
-            js.release_stmt(a, statement);
-        }
+        release_list(js, a, list);
     }
 
     /// What the reads of the elements of the block `row` became. O(1).
@@ -703,27 +723,34 @@ impl<B: JsStmt> Plan<B> {
     /// each declaration: the pass's walk (`TailcallInlineState`) over the
     /// entries.
     ///
+    /// The pass maps a list from its last statement to its first
+    /// (js_pass_tailcall_inline.ml:306), so a call takes a function declared
+    /// above it before the declaration is reached. The entries of one list
+    /// and those of the lists in one statement are visited from the last to
+    /// the first alike: the order matters only between a declaration and the
+    /// statement that holds its call, and those are of one list.
+    ///
     /// The pass maps a spliced body again at the call and binds the
-    /// arguments as they are (js_pass_tailcall_inline.ml:261-266): a tail
+    /// arguments as they are (js_pass_tailcall_inline.ml:262-266): a tail
     /// call inside a function that is an argument waits until a body around
-    /// it is mapped again. A declaration spliced before it was mapped (the
-    /// call stands above it) is not mapped again here; the pass maps its
-    /// old statements once more before it drops them.
+    /// it is mapped again, which happens when that body was mapped before it
+    /// is spliced: when its call stands above it.
     ///
     /// Cost: one step per entry and one per link of `waiting`; a link is
     /// read once, and each is made by an entry or by a visit that left
     /// something waiting. Nothing recurses and
     /// nothing is allocated once the tables have their capacity.
     pub(crate) fn decide(&mut self, a: &Pools) {
-        self.visit_all(a);
-        self.changes = self.done.spliced != 0 || self.declarations.iter().any(|declaration| declaration.fate != Fate::Live);
+        self.changes = self.declarations.iter().any(|declaration| declaration.fate != Fate::Live);
+        if self.changes || self.calls.iter().any(|call| call.arguments != NONE) {
+            self.visit_all(a);
+        }
+        // The visit also drops functions that only call each other.
+        self.changes |= self.done.spliced != 0 || !self.unreached.is_empty();
     }
 
     /// The visit of [`Plan::decide`]. Cost: stated there.
     fn visit_all(&mut self, a: &Pools) {
-        if !self.calls.iter().any(|call| call.arguments != NONE) {
-            return;
-        }
         self.waiting.clear();
         self.visits.clear();
         self.visits.extend(self.callees.iter().map(|_| Visit { first: NONE, last: NONE, visited: false, open: false }));
@@ -731,13 +758,15 @@ impl<B: JsStmt> Plan<B> {
         self.tasks.push(Task::Visit { at: 0, end: index(self.entries.len()), body: NONE });
         while let Some(task) = self.tasks.pop() {
             match task {
-                Task::Visit { at, end, body } => {
-                    if at < end {
-                        let next = self.entries[at as usize].end;
-                        self.tasks.push(Task::Visit { at: next, end, body });
-                        self.done.splice_steps += 1;
-                        self.visit(a, at, body);
+                Task::Visit { mut at, end, body } => {
+                    while at < end {
+                        self.tasks.push(Task::Entry { at, body });
+                        at = self.entries[at as usize].end;
                     }
+                }
+                Task::Entry { at, body } => {
+                    self.done.splice_steps += 1;
+                    self.visit(a, at, body);
                 }
                 Task::Waiting { first, body } => {
                     if first != NONE {
@@ -757,7 +786,9 @@ impl<B: JsStmt> Plan<B> {
                 }
                 Task::Close { callee, body } => {
                     self.visits[callee as usize].open = false;
-                    if self.callees[callee as usize].call == NONE && self.visits[callee as usize].first != NONE {
+                    let row = self.callees[callee as usize];
+                    let dead = self.declarations[row.declaration as usize].fate == Fate::Hole;
+                    if row.call == NONE && !dead && self.visits[callee as usize].first != NONE {
                         self.wait(body, Wait::Inside(callee));
                     }
                 }
@@ -766,14 +797,22 @@ impl<B: JsStmt> Plan<B> {
     }
 
     /// The first visit of the entry `at`, in the body of `body`. Cost: O(1),
-    /// three pushes at most.
+    /// two pushes at most.
     fn visit(&mut self, a: &Pools, at: u32, body: u32) {
         let Entry { row, end } = self.entries[at as usize];
         if row & CALL == 0 {
             let Declaration { callee, fate, .. } = self.declarations[row as usize];
-            // A callee spliced at a call above it: its entries were visited
-            // there.
-            if fate == Fate::Hole && callee != NONE && self.callees[callee as usize].call != NONE {
+            // A dead declaration is not mapped (js_pass_tailcall_inline.ml:188-192).
+            // The entries of a callee spliced below it were visited there; the
+            // value of one with an effect is a statement from now on.
+            self.declarations[row as usize].left = false;
+            if fate == Fate::Hole {
+                return;
+            }
+            if fate == Fate::Effect {
+                if at + 1 < end {
+                    self.wait(body, Wait::Entries(at + 1, end));
+                }
                 return;
             }
             if callee == NONE {
@@ -800,8 +839,21 @@ impl<B: JsStmt> Plan<B> {
         };
         let taken = callee != NONE && {
             let row = self.callees[callee as usize];
-            row.call == NONE && !self.visits[callee as usize].open && a.function(row.header).params.len() == call.arguments as usize
+            row.call == NONE && a.function(row.header).params.len() == call.arguments as usize
         };
+        // The one call of a function whose body is being visited: it stands in
+        // that function, or in others that are taken into it, so nothing else
+        // calls it. The pass takes the function there and so marks its
+        // declaration dead (js_pass_tailcall_inline.ml:262); the arguments are
+        // not mapped.
+        if taken && self.visits[callee as usize].open {
+            let declaration = &mut self.declarations[self.callees[callee as usize].declaration as usize];
+            if declaration.fate != Fate::Hole {
+                (declaration.fate, declaration.left) = (Fate::Hole, true);
+                self.unreached.push(callee);
+            }
+            return;
+        }
         if !taken {
             self.tasks.push(Task::Visit { at: at + 1, end, body });
             return;
@@ -819,7 +871,9 @@ impl<B: JsStmt> Plan<B> {
             self.tasks.push(Task::Visit { at: first, end: last, body });
             return;
         }
-        self.declarations[declaration as usize].fate = Fate::Hole;
+        // Until its declaration is reached: one called above it was.
+        let row = &mut self.declarations[declaration as usize];
+        (row.fate, row.left) = (Fate::Hole, true);
         if self.visits[callee as usize].visited {
             self.again(callee, body, false);
         } else {
@@ -864,12 +918,22 @@ impl<B: JsStmt> Plan<B> {
 /// ([`open_list`]) by the walk of the outermost one, so a statement of a
 /// spliced body is walked once however deep the splices nest. Then what is
 /// spliced nowhere, at a call that went with a branch or a dead value, is
-/// released.
+/// released, and before all the bodies of the functions nothing calls but
+/// they themselves.
 ///
 /// Cost: one step per callee and per parameter; `walk::run` over the bodies
 /// of the outermost spliced functions, with one step per node of their
 /// statements (`JsStmt::substitute_parameters`). No other list is read.
 pub(crate) fn substitute<B: JsStmt>(js: &mut B, a: &mut Pools, plan: &mut Plan<B>, stacks: (&mut Stacks<B>, &mut Vec<B::S>)) {
+    // First, so that no call in them is reached. One that stands in another is
+    // gone with it.
+    for callee in std::mem::take(&mut plan.unreached) {
+        let header = plan.callees[callee as usize].header;
+        if js.literal(a, header).is_some() {
+            let list = js.take_function(a, header);
+            release_list(js, a, list);
+        }
+    }
     if plan.done.spliced != 0 {
         plan.bind(js, a);
         for callee in 0..plan.callees.len() {
@@ -902,6 +966,14 @@ pub(crate) fn substitute<B: JsStmt>(js: &mut B, a: &mut Pools, plan: &mut Plan<B
         if let Argument::Constant(value) = argument {
             js.release(a, value);
         }
+    }
+}
+
+/// Release the statements of `list`. One step per node.
+fn release_list<B: JsStmt>(js: &mut B, a: &mut Pools, list: B::L) {
+    for at in 0..js.len(a, list) {
+        let statement = js.take_at(a, list, at);
+        js.release_stmt(a, statement);
     }
 }
 
@@ -1027,11 +1099,22 @@ pub(crate) fn open_list<B: JsStmt>(js: &mut B, a: &mut Pools, plan: &mut Plan<B>
                 continue;
             }
             js.own(a, &mut statement);
+            let left = plan.left(js, a, &statement);
+            let location = if left { js.stmt_location(a, &statement) } else { None };
             if fate == Fate::Effect {
-                let value = js.take_initialiser(a, &mut statement).expect("a value with an effect");
+                let mut value = js.take_initialiser(a, &mut statement).expect("a value with an effect");
                 js.release_stmt(a, statement);
-                let value = seal::strip(js, a, value);
-                out.push(js.exp(a, value));
+                if !left {
+                    value = seal::strip(js, a, value);
+                }
+                let mut value = js.exp(a, value);
+                if left {
+                    plan.unmapped.push(js.stmt_id(a, &value));
+                }
+                if let Some(location) = location {
+                    js.locate_stmt(a, &mut value, location);
+                }
+                out.push(value);
                 continue;
             }
             if fate == Fate::Block {
@@ -1050,7 +1133,11 @@ pub(crate) fn open_list<B: JsStmt>(js: &mut B, a: &mut Pools, plan: &mut Plan<B>
             js.release_stmt(a, statement);
             if fate == Fate::Hole {
                 let empty = js.list(a, 0, std::iter::empty());
-                out.push(js.explicit_block(a, empty));
+                let mut empty = js.explicit_block(a, empty);
+                if let Some(location) = location {
+                    js.locate_stmt(a, &mut empty, location);
+                }
+                out.push(empty);
             }
         }
         match next {
@@ -1102,6 +1189,30 @@ impl<B: JsStmt> Plan<B> {
         }
         let Declaration { fate, callee, .. } = self.declarations[declaration as usize];
         (fate, if fate != Fate::Block && callee != NONE && self.callees[callee as usize].call != NONE { callee } else { NONE })
+    }
+
+    /// `Declaration::left` of the declaration `statement`. O(1).
+    fn left(&self, js: &B, a: &Pools, statement: &B::S) -> bool {
+        let var = js.declared(a, statement).expect("a declaration declares");
+        let declaration = a.js_scope.as_ref().expect("lowering scope").facts[var.index()].declaration;
+        self.declarations[declaration as usize].left
+    }
+
+    /// The nodes whose reads and blocks stay as they are, given to `node` by
+    /// id: the values that the pass which replaces them does not map
+    /// (`Declaration::left`), by their declaration, or by the statement in the
+    /// lists that are open. Cost: one read per declaration of a unit that has a
+    /// list that changes.
+    pub(super) fn unmapped(&self, a: &Pools, mut node: impl FnMut(u32)) {
+        if !self.changes {
+            return;
+        }
+        for declaration in &self.declarations {
+            if declaration.left && declaration.fate == Fate::Effect && let Some(binder) = a.vars.binder(declaration.var) {
+                node(binder.0);
+            }
+        }
+        self.unmapped.iter().copied().for_each(node);
     }
 
     /// The callee that is spliced at `statement`, `NONE` when none is. The

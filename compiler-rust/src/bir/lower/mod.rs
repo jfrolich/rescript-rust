@@ -409,8 +409,8 @@ pub(crate) struct Lowered {
     /// Read by the rule tests against the legacy output's flag.
     #[cfg(test)]
     pub finished: Finished,
-    /// The exports after coercion and the names they reserve (`export.rs`).
-    pub coerced: export::Coerced,
+    /// The exported identifiers, in export order (`export.rs`).
+    pub exports: Vec<Ident>,
     /// The modules of the program, in the order they are imported in
     /// (`State::modules`).
     pub modules: Vec<crate::bir::ImportId>,
@@ -598,10 +598,14 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     inline_imports: usize,
     inline_reductions: usize,
     inline_scratch: crate::bir::l::beta::Scratch,
+    source_copy: call::SourceCopy,
     external_bindings: Vec<[Option<VarId>; 2]>,
     module_constants: Vec<ModuleConstants>,
     direct: bool,
     next_order: u32,
+    /// How many variables the unit has in Lambda: one from here on is made by the
+    /// lowering.
+    source_variables: u32,
     /// The lowering built a record rest (`State::record_rest`): the unit has
     /// a walk of `rest::materialize`.
     has_rest: bool,
@@ -642,10 +646,9 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     catch_flag_reads: usize,
     /// Handler nodes read to find the label of an exit (4.1 step 1).
     catch_walk_steps: usize,
-    /// The variables of the export blocks, as the importer recorded them.
-    export_vars: Vec<u32>,
-    /// The tables of the export fold (`export.rs`).
-    coercion: export::Tables<B::E, B::S>,
+    /// The variable of each export, in export order, as the importer recorded
+    /// them (`export.rs`).
+    exported: Vec<VarId>,
 }
 impl<B: js_stmt::JsStmt> State<'_, B> {
     /// N1: C:481 new, with the implementation `js` of the interface. Transfer cold pools, while source hot nodes/list operands
@@ -691,7 +694,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         arena.pools.js.reserve_exact(arena.pools.apply.len());
         arena.cover_headers();
         // Imported binders, export bindings and one result binding per switch.
-        let output_vars = input.arena.vars.len() + input.export_vars.len() + arena.pools.switches.len();
+        let output_vars = input.arena.vars.len() + input.exports.len() + arena.pools.switches.len();
         arena.capture_binders.reserve_exact(output_vars);
         arena.bulk_binders.reserve_exact(output_vars);
         arena.vars.j_origin.reserve_exact(output_vars);
@@ -707,6 +710,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             let made = arena.new_var_id(input.arena.vars.name(var), input.arena.vars.order(var));
             assert_eq!(made, var);
             arena.vars.flags[i] = input.arena.vars.flags[i];
+            arena.vars.j_origin[i] = input.arena.vars.origin(var);
             // A variable of the input that is a JavaScript global has the
             // flag from here on, as one the lowering makes has it where it
             // is made: a reference to it is one the external-shadow
@@ -729,6 +733,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
                 dynamic_import: false,
             })
             .collect();
+        let source_variables = input.arena.vars.len() as u32;
         let next_order = (0..input.arena.vars.len())
             .map(|i| input.arena.vars.order(VarId(i as u32)))
             .max().unwrap_or(0).checked_add(1).expect("identifier order capacity");
@@ -764,7 +769,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             external_values: Vec::new(),
             inline_globals: Vec::new(), inline_foreign: Vec::new(), inline_templates: Default::default(),
             inline_param_stats: Vec::new(), inline_engine: Default::default(), inline_imports: 0, inline_reductions: 0,
-            inline_scratch: Default::default(),
+            inline_scratch: Default::default(), source_copy: Default::default(),
             external_bindings: Vec::new(),
             module_constants: (0..arena.pools.j_modules.len()).map(|_| ModuleConstants::Unread).collect(),
             source: input.arena,
@@ -787,6 +792,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             direct: false,
             has_rest: false,
             next_order,
+            source_variables,
             resolver: None,
             cross_module_inline: false,
             check_div_by_zero: true,
@@ -809,8 +815,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             catch_work: Vec::new(),
             catch_flag_reads: 0,
             catch_walk_steps: 0,
-            export_vars: input.export_vars,
-            coercion: Default::default(),
+            exported: input.exports,
             names: names::Storage::default(),
         }
     }
@@ -887,28 +892,18 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         self.statements.append(first, second, value)
     }
 
-    /// N1: C:663 compile_deps_program_in_arena, the unit: the last value is
-    /// read for the exports (`export.rs`). Cost: that of `extract_exports`
-    /// and of `finish`.
+    /// N1: C:663 compile_deps_program_in_arena, the unit: what its
+    /// last value does, then its exports (`export.rs`). Cost: that of
+    /// `end_value`, `export` and `finish`.
     fn complete_unit(mut self, probed: Probed<B>) -> Lowered {
         let out = self.realize(Cx::value(), probed);
-        let exports = self.extract_exports(out.value, out.finished);
-        let run = self.statements.since(Span {
-            start: out.stmts.start,
-            len: 0,
-        });
-        let (list, coerced) = match exports {
-            Some(exports) if !exports.is_empty() => {
-                let coerced = self.coerce_exports(run, exports, out.finished);
-                let list = self.coerced_list(run);
-                (list, coerced)
-            }
-            _ => (
-                self.statements.take_list(&mut self.js, &mut self.arena, run),
-                export::Coerced::default(),
-            ),
-        };
-        self.finish(list, out.finished, coerced)
+        self.end_value(out.value);
+        let start = Span { start: out.stmts.start, len: 0 };
+        let run = self.statements.since(start);
+        let exports = self.export(run, out.finished);
+        let run = self.statements.since(start);
+        let list = self.statements.take_list(&mut self.js, &mut self.arena, run);
+        self.finish(list, out.finished, exports)
     }
 
     /// The output of one construct in `cx`, for the rule tests: the value is
@@ -936,19 +931,13 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             len: 0,
         });
         let list = self.statements.take_list(&mut self.js, &mut self.arena, run);
-        self.finish(list, out.finished, export::Coerced::default())
+        self.finish(list, out.finished, Vec::new())
     }
 
     /// The root block over the top-level list in flight, which is consumed.
     /// One step per statement of the list and one write per catch of the
     /// unit.
-    fn finish(mut self, list: B::L, _finished: Finished, coerced: export::Coerced) -> Lowered {
-        #[cfg(test)]
-        let coerced = export::Coerced {
-            steps: self.coercion.steps,
-            site_visits: self.coercion.site_visits,
-            ..coerced
-        };
+    fn finish(mut self, list: B::L, _finished: Finished, exports: Vec<Ident>) -> Lowered {
         // The rest of the unit's finish reads the root by its id: the bulk
         // finish and the importer take a row until T6s, the replay of the
         // names until T6r.
@@ -995,10 +984,19 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         let mut modules = self.modules();
         let mut asked_modules = std::mem::take(&mut self.registered_modules);
         asked_modules.truncate(self.asked_modules);
+        // In a unit where a binding can print with the name of a global, which
+        // references are qualified, before the free lists are made of what
+        // each reads. Almost no unit is one (`Globals::active`).
+        let mut replayed = names::Replayed::default();
+        if self.arena.js_scope.as_ref().expect("lowering scope").globals.active {
+            let global_this = self.global_variable("globalThis");
+            let names::Storage { tables, scratch, plan, shake, .. } = &mut self.names;
+            replayed = names::qualify(&mut self.js, &mut self.arena, &mut block, (&self.idents[..], &shake.removed[..], global_this), (tables, scratch, plan));
+        }
         names::settle(&self.js, &mut self.arena, &self.idents);
         self.names.reserve(&self.arena);
         let mut printed = crate::emit::Printed::default();
-        let replayed = self.replay_names(&mut block, &modules, &mut printed);
+        replayed += self.replay_names(&mut block, &modules, &mut printed);
         self.keep_first_named(&block, &mut modules, &mut printed);
         let sealed = self.names.sealed();
         debug_assert_eq!(self.js.stmt_id(&self.arena, &block), root.0, "the root keeps its id through the replay");
@@ -1010,7 +1008,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             program: super::bridge_j::Imported::from_lowering(self.arena, root, self.idents),
             #[cfg(test)]
             finished: _finished,
-            coerced,
+            exports,
             modules,
             asked_modules,
             switch_stats: SwitchStats {
@@ -1131,8 +1129,8 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
     /// those of `modules` that are neither dynamic nor unresolved. The replay's
     /// storage is the
     /// state's (`names::Storage`), sized by `State::finish` once per
-    /// unit (`names::Storage::reserve`). Cost: one step per import, one per
-    /// reservation, and `names::replay`.
+    /// unit (`names::Storage::reserve`). Cost: one step per import, and
+    /// `names::replay`.
     fn replay_names(&mut self, root: &mut B::S, modules: &[crate::bir::ImportId], printed: &mut crate::emit::Printed) -> names::Replayed {
         let mut storage = std::mem::take(&mut self.names);
         let all = &self.arena.pools.j_modules;
@@ -1147,11 +1145,10 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         scope.globals.raw_names(&self.arena, &scope.uses, &self.idents);
         let raw = std::mem::take(&mut scope.globals.raw);
         self.arena.js_scope = Some(scope);
-        let names::Storage { tables, scratch, plan, imports, reservations, shake, .. } = &mut storage;
+        let names::Storage { tables, scratch, plan, imports, shake, .. } = &mut storage;
         let program = names::Program {
             imports,
-            reservations,
-            exports: &self.coercion.selected,
+            exports: &self.exported,
             raw: &raw,
             removed: &shake.removed,
         };

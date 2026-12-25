@@ -131,7 +131,7 @@ pub(in crate::bir::j) fn chain(r: &mut Rows, u: &mut Unit, depth: u32) -> E {
     value
 }
 
-/// The copy of `export.rs::copy_replacement` and `jsx.rs::duplicate_jsx_key`
+/// The copy of `jsx.rs::duplicate_jsx_key`
 /// on trunk, over the rows themselves: the reads pushed from the top, the
 /// leaf copied with its cold data, then each read from the innermost out.
 pub(in crate::bir::j) fn copy_on_rows(r: &mut Rows, a: &mut Bir, node: NodeId, made: &mut Vec<u32>) -> E {

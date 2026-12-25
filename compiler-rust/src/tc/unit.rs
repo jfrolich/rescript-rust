@@ -21,12 +21,14 @@ use super::unify::Checker;
 use super::walk::typetexp::{Annot, AnnotState};
 use super::walk::{Error, ErrorKind, WalkState, Walker};
 use super::{Declined, Stop};
+use crate::binary_ast::derive::plan::DerivedIdx;
+use crate::diagnostics::WarningConfig;
 use crate::js_ir::printer::convert_ident_cow;
-use crate::parse_arena::{CoreTypeIdx, ParseArena};
+use crate::parse_arena::{CoreTypeIdx, ExprIdx, ParseArena};
 use crate::parser::ast::{
-    Attribute, ClosedFlag, ConstructorArguments, ConstructorDeclaration, CoreTypeDesc, PrivateFlag,
-    RecFlag, SignatureItem, SignatureItemDesc, StructureItem, StructureItemDesc, TypeDeclaration,
-    TypeDeclarationOrigin, TypeKind, ValueBinding, ValueDescription,
+    Attribute, Attributes, ClosedFlag, ConstructorArguments, ConstructorDeclaration, CoreTypeDesc,
+    PrivateFlag, RecFlag, SignatureItem, SignatureItemDesc, StructureItem, StructureItemDesc,
+    TypeDeclaration, TypeDeclarationOrigin, TypeKind, ValueBinding, ValueDescription,
 };
 
 /// The parse tree of a unit: 24 bytes, passed once a unit and once an item.
@@ -52,10 +54,14 @@ impl<'a> From<&'a Vec<SignatureItem>> for Items<'a> {
 pub(super) enum Item<'a> {
     /// A group, and whether it is recursive.
     Types(bool, &'a [TypeDeclaration]),
-    /// The bindings of a `let`, and whether it is recursive.
+    /// A `let`.
     Values(RecFlag, &'a [ValueBinding]),
+    /// An expression that is an item, and the attributes of the item.
+    Evaluated(ExprIdx, &'a Attributes),
     /// An external, or a value of an interface, and the location of the item (`val_loc`).
     Declared(&'a ValueDescription, u32),
+    /// A derived item, which has a plan and no syntax.
+    Derived(DerivedIdx),
     /// An attribute that says nothing to a checker of types.
     Nothing,
     Declined(Declined),
@@ -72,7 +78,6 @@ impl<'a> Items<'a> {
 
     /// O(1): the group of type declarations at `item`, and whether it is
     /// recursive; `None` for an item of another kind.
-    #[cfg(test)]
     pub fn group(self, item: u32) -> Option<(bool, &'a [TypeDeclaration])> {
         let types = match self {
             Items::Implementation(items) => match &items[item as usize].pstr_desc {
@@ -100,7 +105,9 @@ impl<'a> Items<'a> {
                 StructureItemDesc::Pstr_value((recursive, bindings)) => {
                     return Item::Values(*recursive, arena.vb_list(*bindings));
                 }
-                StructureItemDesc::Pstr_eval(_) => Declined::Expression,
+                StructureItemDesc::Pstr_eval(evaluated) => {
+                    return Item::Evaluated(evaluated.0, &evaluated.1);
+                }
                 StructureItemDesc::Pstr_primitive(value) => {
                     return value_item(arena, value, items[at].pstr_loc.0);
                 }
@@ -114,7 +121,7 @@ impl<'a> Items<'a> {
                 StructureItemDesc::Pstr_extension(_) | StructureItemDesc::Pstr_raw(_) => {
                     Declined::ExtensionItem
                 }
-                StructureItemDesc::Pstr_derived(_) => Declined::DerivedItem,
+                StructureItemDesc::Pstr_derived(idx) => return Item::Derived(*idx),
             },
             Items::Interface(items) => match &items[at].psig_desc {
                 SignatureItemDesc::Psig_type(types) => {
@@ -184,7 +191,11 @@ pub fn scan_unit(unit: &Unit<'_>) -> Result<(), Declined> {
         super::steps::tick();
         match unit.items.item(unit.arena, at) {
             Item::Types(_, declarations) => scan_group(unit.arena, declarations)?,
-            Item::Values(..) | Item::Declared(..) | Item::Nothing => {}
+            Item::Values(..)
+            | Item::Evaluated(..)
+            | Item::Declared(..)
+            | Item::Derived(_)
+            | Item::Nothing => {}
             Item::Declined(reason) => return Err(reason),
         }
     }
@@ -214,7 +225,6 @@ fn unbuilt(arena: &ParseArena, declaration: &TypeDeclaration) -> Result<(), Decl
     for (name, _) in &declaration.ptype_attributes {
         let reason = match arena.get_string(name.txt) {
             name if changes_warnings(name) => Declined::WarningAttribute,
-            "deprecated" => Declined::DeprecatedType,
             _ => continue,
         };
         return Err(reason);
@@ -348,6 +358,10 @@ pub struct Unit<'a> {
     pub items: Items<'a>,
     /// It is an implementation and there is an interface of it.
     pub has_interface: bool,
+    /// `Clflags.keep_locs`: what it publishes says where it is written.
+    pub keep_locations: bool,
+    /// Which warnings are on when it begins; its attributes change them.
+    pub warnings: &'a WarningConfig,
     pub opens: Opens<'a>,
 }
 
@@ -456,7 +470,8 @@ impl Worker {
     /// Nothing is printed, published or kept: a warning is a row that goes
     /// with the unit. An implementation with an interface, and any unit with
     /// an item that [`Item`] declines, is
-    /// `Stop::Declined`, so `Ok` says that every item was checked. The
+    /// `Stop::Declined`; one with a derived item whose plan does not hold is
+    /// `Stop::General`, and is to be offered from its general form. So `Ok` says that every item was checked. The
     /// interface itself is a unit like any other.
     ///
     /// Cost: [`scan_unit`]; the opens, a few steps each; then
@@ -504,11 +519,13 @@ impl Worker {
     ) -> Result<(), Stop> {
         debug_assert!(self.groups.is_empty(), "the unit before is forgotten");
         scan_unit(unit).map_err(Stop::Declined)?;
+        self.scopes.warning_sets.start(unit.warnings.clone());
         self.scopes.enter();
         let own = self.scopes.names.intern(unit.name);
         self.scopes.hide_unit(own);
         self.open_initial(unit, source)?;
         self.scopes.enter();
+        let bound = self.scopes.log.len() as u32;
         self.generation = match self.generation.checked_add(1) {
             Some(generation) => generation,
             None => {
@@ -580,6 +597,25 @@ impl Worker {
                     Walker { annot, decls, w }.value_item(recursive, bindings)?;
                     self.values.push(self.w.exports.len() as u32);
                 }
+                Item::Evaluated(expression, attributes) => {
+                    self.w.rows.begin(unit.arena);
+                    let Worker {
+                        c,
+                        scopes,
+                        decls,
+                        st,
+                        w,
+                        ..
+                    } = self;
+                    let annot = Annot {
+                        c,
+                        scopes,
+                        arena: unit.arena,
+                        st,
+                        units: source,
+                    };
+                    Walker { annot, decls, w }.expression_item(expression, attributes)?;
+                }
                 Item::Declared(value, loc) => {
                     let Worker {
                         c,
@@ -599,16 +635,32 @@ impl Worker {
                     Walker { annot, decls, w }.declared_value(value, loc)?;
                     self.values.push(self.w.exports.len() as u32);
                 }
+                Item::Derived(idx) => {
+                    let Worker {
+                        c,
+                        scopes,
+                        decls,
+                        st,
+                        w,
+                        ..
+                    } = self;
+                    let annot = Annot {
+                        c,
+                        scopes,
+                        arena: unit.arena,
+                        st,
+                        units: source,
+                    };
+                    Walker { annot, decls, w }.derived_item(idx)?;
+                    self.values.push(self.w.exports.len() as u32);
+                }
                 Item::Nothing => {}
                 Item::Declined(reason) => return Err(Stop::Declined(reason)),
             }
         }
         self.c.set_env(self.scopes.environment);
-        match unit.items {
-            Items::Implementation(_) => self.check_values()?,
-            // An interface says every type, and its values make no code.
-            Items::Interface(_) => return Ok(()),
-        }
+        self.check_values()?;
+        self.scopes.mark_exported(bound);
         let Worker {
             c,
             scopes,
@@ -635,13 +687,16 @@ impl Worker {
     }
 
     /// `check_js_names ~toplevel:true` and `check_nongen_schemes` of what the
-    /// unit exports (compiler/ml/typemod.ml:1860-1864): two values with one name in
+    /// unit exports (compiler/ml/typemod.ml:1859-1864; the names of an interface too,
+    /// compiler/core/js_implementation.ml:55): two values with one name in
     /// JavaScript are an error (`Js_name_clash`), but for an external, which has
     /// none (655), and so is one whose type has a variable that is not generic
     /// (`Non_generalizable`).
     ///
+    /// All names are asked before the first type.
+    ///
     /// Cost: 1 step a value, O(the names' bytes); when an item left such a
-    /// variable `Checker::closed_schema` of each. A name JavaScript cannot
+    /// variable 1 step more and `Checker::closed_schema` of each. A name JavaScript cannot
     /// have, and only that, is spelled anew, which allocates.
     fn check_values(&mut self) -> Result<(), Stop> {
         for at in 0..self.w.exports.len() {
@@ -661,12 +716,19 @@ impl Worker {
                 return Err(self.refuse(ErrorKind::JsNameClash, binder));
             }
             *last = self.generation;
-            if self.w.weak {
-                let scheme = self.scopes.binders.payload[binder];
-                let ty = self.w.schemes[scheme as usize].ty;
-                if !self.c.closed_schema([ty]) {
-                    return Err(self.refuse(ErrorKind::NonGeneralizable, binder));
-                }
+        }
+        if !self.w.weak {
+            return Ok(());
+        }
+        for at in 0..self.w.exports.len() {
+            let Some(binder) = self.exported(at) else {
+                continue;
+            };
+            let binder = binder.0 as usize;
+            let scheme = self.scopes.binders.payload[binder];
+            let ty = self.w.schemes[scheme as usize].ty;
+            if !self.c.closed_schema([ty]) {
+                return Err(self.refuse(ErrorKind::NonGeneralizable, binder));
             }
         }
         Ok(())
@@ -779,6 +841,7 @@ impl Worker {
         let AnnotState {
             foreign, modules, ..
         } = &mut self.st;
+        let path = self.scopes.path_row(modules, found);
         modules.push(found);
         let root = foreign.module_spelling(&mut self.scopes, source, modules, NONE);
         match self
@@ -787,7 +850,8 @@ impl Worker {
             .map_err(stop_of)?
         {
             ModuleShape::Structure(table) => {
-                self.scopes.open(table, NONE, root, 0);
+                let open = self.scopes.open(table, NONE, root, 0);
+                self.scopes.opens[open as usize].path = path;
                 Ok(())
             }
             ModuleShape::Abstract(_) => Err(Stop::Declined(Declined::AbstractModule)),

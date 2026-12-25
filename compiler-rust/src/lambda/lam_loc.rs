@@ -18,10 +18,11 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 
 use crate::intern::StrIdx;
-use crate::lambda::Lambda;
+use crate::lambda::lam_tag_info::{LabelList, TagInfo};
+use crate::lambda::{Constant, Lambda, Primitive};
 use crate::location::Location;
 
 /// A location handle; resolve it through the [`LamLocTable`] that owns the
@@ -381,13 +382,71 @@ impl<'de> serde::Deserialize<'de> for CmjExportLambdas {
             lambdas: Vec<(String, Lambda)>,
             locs: LamLocTable,
         }
-        let stored = Stored::deserialize(deserializer)?;
+        let mut stored = Stored::deserialize(deserializer)?;
+        let mut lists = AHashSet::default();
+        for (_, lam) in &mut stored.lambdas {
+            share_label_lists(lam, &mut lists);
+        }
         Ok(Self::new(stored.lambdas.into_iter().collect(), stored.locs))
     }
 }
 
-/// Visit every location handle stored in `lam`.
+/// Visit every location handle stored in `lam`. One step per node.
 pub fn for_each_loc_mut(lam: &mut Lambda, f: &mut impl FnMut(&mut LamLoc)) {
+    match lam {
+        Lambda::Lapply(ap) => f(&mut ap.ap_info.loc),
+        Lambda::Lfunction(func) => f(&mut func.loc),
+        Lambda::Lprim(prim) => f(&mut prim.loc),
+        _ => {}
+    }
+    for_each_child_mut(lam, &mut |child| for_each_loc_mut(child, f));
+}
+
+/// Make the equal label lists in the records `lam` builds one list, that of
+/// `lists`: one that was read from a file is one per block. One step per node
+/// of `lam` and of its constants, and one step per label of each list.
+fn share_label_lists(lam: &mut Lambda, lists: &mut AHashSet<Arc<LabelList>>) {
+    match lam {
+        Lambda::Lconst(constant) => share_label_lists_of_constant(constant, lists),
+        Lambda::Lprim(prim) => {
+            if let Primitive::Pmakeblock(tag, _) = &mut prim.primitive {
+                share_label_list(tag, lists);
+            }
+        }
+        _ => {}
+    }
+    for_each_child_mut(lam, &mut |child| share_label_lists(child, lists));
+}
+
+/// [`share_label_lists`] for a constant.
+fn share_label_lists_of_constant(constant: &mut Constant, lists: &mut AHashSet<Arc<LabelList>>) {
+    match constant {
+        Constant::Some(inner) => share_label_lists_of_constant(inner, lists),
+        Constant::Block { tag_info, elements } => {
+            share_label_list(tag_info, lists);
+            for element in elements {
+                share_label_lists_of_constant(element, lists);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// [`share_label_lists`] for the tag of a block. O(1) but for a record that
+/// omits fields.
+fn share_label_list(tag: &mut TagInfo, lists: &mut AHashSet<Arc<LabelList>>) {
+    let TagInfo::Record(record) = tag else { return };
+    let Some(sparse) = &mut record.sparse else { return };
+    match lists.get(&sparse.labels) {
+        Some(list) => sparse.labels = list.clone(),
+        None => {
+            lists.insert(sparse.labels.clone());
+        }
+    }
+}
+
+/// Visit the terms directly below `lam`, in the order they are written.
+fn for_each_child_mut(lam: &mut Lambda, f: &mut impl FnMut(&mut Lambda)) {
     match lam {
         Lambda::Lvar(_)
         | Lambda::LglobalModule(_)
@@ -395,56 +454,53 @@ pub fn for_each_loc_mut(lam: &mut Lambda, f: &mut impl FnMut(&mut LamLoc)) {
         | Lambda::Lbreak
         | Lambda::Lcontinue => {}
         Lambda::Lapply(ap) => {
-            f(&mut ap.ap_info.loc);
-            for_each_loc_mut(&mut ap.ap_func, f);
+            f(&mut ap.ap_func);
             for arg in &mut ap.ap_args {
-                for_each_loc_mut(arg, f);
+                f(arg);
             }
         }
         Lambda::Lfunction(func) => {
-            f(&mut func.loc);
-            for_each_loc_mut(&mut func.body, f);
+            f(&mut func.body);
         }
         Lambda::Llet(_, _, arg, body) => {
-            for_each_loc_mut(arg, f);
-            for_each_loc_mut(body, f);
+            f(arg);
+            f(body);
         }
         Lambda::Lletrec(decl, body) => {
             for (_, e) in decl {
-                for_each_loc_mut(e, f);
+                f(e);
             }
-            for_each_loc_mut(body, f);
+            f(body);
         }
         Lambda::Lprim(prim) => {
-            f(&mut prim.loc);
             for arg in &mut prim.args {
-                for_each_loc_mut(arg, f);
+                f(arg);
             }
         }
         Lambda::Lswitch(arg, sw) => {
-            for_each_loc_mut(arg, f);
+            f(arg);
             for (_, e) in &mut sw.sw_consts {
-                for_each_loc_mut(e, f);
+                f(e);
             }
             for (_, e) in &mut sw.sw_blocks {
-                for_each_loc_mut(e, f);
+                f(e);
             }
             if let Some(e) = &mut sw.sw_failaction {
-                for_each_loc_mut(e, f);
+                f(e);
             }
         }
         Lambda::LstringSwitch(arg, cases, default) => {
-            for_each_loc_mut(arg, f);
+            f(arg);
             for (_, e) in cases {
-                for_each_loc_mut(e, f);
+                f(e);
             }
             if let Some(e) = default {
-                for_each_loc_mut(e, f);
+                f(e);
             }
         }
         Lambda::LstaticRaise(_, args) => {
             for e in args {
-                for_each_loc_mut(e, f);
+                f(e);
             }
         }
         Lambda::LstaticCatch(e1, _, e2)
@@ -454,15 +510,15 @@ pub fn for_each_loc_mut(lam: &mut Lambda, f: &mut impl FnMut(&mut LamLoc)) {
         | Lambda::Lwhile(e1, e2)
         | Lambda::LforOf(_, e1, e2)
         | Lambda::LforAwaitOf(_, e1, e2) => {
-            for_each_loc_mut(e1, f);
-            for_each_loc_mut(e2, f);
+            f(e1);
+            f(e2);
         }
         Lambda::LifThenElse(e1, e2, e3) | Lambda::Lfor(_, e1, e2, _, e3) => {
-            for_each_loc_mut(e1, f);
-            for_each_loc_mut(e2, f);
-            for_each_loc_mut(e3, f);
+            f(e1);
+            f(e2);
+            f(e3);
         }
-        Lambda::Lassign(_, e) => for_each_loc_mut(e, f),
+        Lambda::Lassign(_, e) => f(e),
     }
 }
 

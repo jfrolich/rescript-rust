@@ -6,6 +6,7 @@ use super::decl_oracle::{NewSide, Rng};
 use super::scope::WarningKind;
 use super::segment::PrimitiveKindRow;
 use super::unit::{Items, Opens, Unit};
+use super::warnings::UNSET;
 use super::{Declined, Stop, steps};
 use crate::binary_ast::ppx;
 use crate::cmi::persistent_env::ModuleRegistry;
@@ -49,6 +50,8 @@ impl File {
                 File::Interface(items) => Items::from(items),
             },
             has_interface: false,
+            keep_locations: true,
+            warnings: &UNSET,
             opens: Opens {
                 nopervasives: true,
                 modules: &[],
@@ -93,11 +96,18 @@ fn compiled(registry: &ModuleRegistry, text: &str) -> Says {
     }
 }
 
-/// `line:column` of each warning of an external, in order, by the new checker.
-fn places(side: &mut NewSide, text: &str) -> Vec<String> {
+/// `line:column` of each warning of an external, in order, by the new checker,
+/// which reports each with a text of `todays`.
+fn places(side: &mut NewSide, text: &str, todays: &str) -> Vec<String> {
     let (arena, file) = resolved(text, false);
-    let checked = side.worker.check_unit(&file.unit(&arena), &mut side.units);
+    let unit = file.unit(&arena);
+    let checked = side.worker.check_unit(&unit, &mut side.units);
     let checked = checked.expect(text);
+    for report in checked.report(&unit).expect(text) {
+        let message = report.warning.message();
+        let first = message.lines().next().expect("a text");
+        assert!(todays.contains(first.trim()), "{text}\n{first}\n{todays}");
+    }
     let rows = checked.scopes.warnings.iter();
     rows.filter(|row| row.kind == WarningKind::External)
         .map(|row| {
@@ -177,6 +187,32 @@ const PROGRAMS: &[(&str, bool)] = &[
     ),
     ("external a: int = \"?a\"", false),
     ("external a: int => int = \"#rescript-inline\"", false),
+    // The name before the attributes, whatever these say.
+    ("@send external a: int => int = \"#rescript-inline\"", false),
+    ("@module external a: int = \"#rescript-inline\"", false),
+    ("@get @set external a: int = \"#rescript-inline\"", false),
+    // `@taggedTemplate` makes no external of an intrinsic; it is refused on one
+    // (compiler/frontend/ast_attributes.ml:36).
+    (
+        "@taggedTemplate external a: int => option<int> = \"%identity\"",
+        true,
+    ),
+    ("@taggedTemplate external a: int => int = \"a\"", false),
+    // An attribute that no external may have.
+    (
+        "@val @ocaml.deprecated(\"d\") external a: int => int = \"a\"",
+        false,
+    ),
+    // The rule of `%raise` is by the name, also with an attribute
+    // (compiler/ml/typecore.ml:2020): what it gives is generalized.
+    (
+        "@get external a: 'a => array<'b> = \"%raise\"\nlet r = a(1)\nlet b: array<int> = r\nlet c: array<string> = r",
+        true,
+    ),
+    (
+        "@get external a: 'a => array<'b> = \"a\"\nlet r = a(1)\nlet b: array<int> = r\nlet c: array<string> = r",
+        false,
+    ),
     // The name before the type.
     ("@val external a: int => int = \"1x\"", false),
     (
@@ -216,6 +252,50 @@ fn externals_have_the_verdict_of_ocaml() {
             Says::Refused(_) if !accepted => {}
             _ => panic!("{text}: {says:?}"),
         }
+    }
+}
+
+/// A deprecated external warns where it is used, also one with a relative path,
+/// which is a value to the items after it.
+#[test]
+fn a_deprecated_external_warns_at_its_uses() {
+    for path in ["m", "./m"] {
+        let text = format!(
+            "@deprecated(\"gone\") @module(\"{path}\") external a: int => int = \"a\"\nlet b = a(1)"
+        );
+        let mut side = NewSide::new();
+        let (arena, file) = resolved(&text, false);
+        let unit = file.unit(&arena);
+        let checked = side.worker.check_unit(&unit, &mut side.units).expect(&text);
+        let reports = checked.report(&unit).expect(&text);
+        let said: Vec<_> = reports
+            .iter()
+            .map(|report| {
+                let line = arena.to_location(LocIdx(report.loc)).loc_start.line;
+                (line, report.warning.number(), report.warning.message())
+            })
+            .collect();
+        let [(2, 3, message)] = &said[..] else {
+            panic!("{text}: {said:?}");
+        };
+        assert!(message.contains("gone"), "{message}");
+    }
+}
+
+/// An external that a later value of its name replaces is unused, but not one with
+/// a relative path: the inclusion that makes a value of it uses it
+/// (compiler/ml/includemod.ml:61).
+#[test]
+fn a_relative_external_is_never_unused() {
+    for (path, unused) in [("m", 1), ("./m", 0)] {
+        let text = format!("@module(\"{path}\") external a: int => int = \"a\"\nlet a = 1");
+        let mut side = NewSide::new();
+        let (arena, file) = resolved(&text, false);
+        let unit = file.unit(&arena);
+        let checked = side.worker.check_unit(&unit, &mut side.units);
+        let reports = checked.expect(&text).report(&unit).expect(&text);
+        let numbers: Vec<_> = reports.iter().map(|row| row.warning.number()).collect();
+        assert_eq!(numbers, vec![32; unused], "{text}");
     }
 }
 
@@ -428,7 +508,11 @@ fn generated_externals_are_todays() {
                 accepted += 1;
                 let todays = todays_places(&warnings);
                 warned += todays.len();
-                assert_eq!(places(&mut side, &text), todays, "{text}\n{warnings}");
+                assert_eq!(
+                    places(&mut side, &text, &warnings),
+                    todays,
+                    "{text}\n{warnings}"
+                );
             }
         }
     }

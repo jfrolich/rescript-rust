@@ -41,7 +41,6 @@ REASONS = [
     "Expression",
     "RecordRest",
     "RepeatedField",
-    "Labels",
     "Jsx",
     "Template",
     "Dict",
@@ -83,8 +82,6 @@ REASONS = [
     "MissingType",
     "ModulePath",
     "ExpansionLimit",
-    "DeprecatedType",
-    "DerivedItem",
 ]
 
 
@@ -116,21 +113,28 @@ def counts(units):
     return Counter(reason for reason in units.values() if reason != CHECKED)
 
 
-def read_counts(path):
+def read_counts(path, writing=False):
+    """The counts by corpus and reason. A reason the checker no longer has is an
+    error, but not when `writing` the new counts: its line is what they replace."""
     result = {}
     for line in path.read_text().splitlines():
         corpus, reason, count = line.split()
+        if writing and reason not in REASONS:
+            continue
         if (corpus, reason) in result or reason not in REASONS or int(count) < 1:
             raise ValueError("invalid coverage baseline")
         result[corpus, reason] = int(count)
     return result
 
 
-def read_units(path):
-    """The units that were there, by corpus: path to answer."""
+def read_units(path, writing=False):
+    """The units that were there, by corpus: path to answer; `writing` as in
+    `read_counts`."""
     result = {}
     for line in path.read_text().splitlines():
         corpus, reason, unit = line.split(" ", 2)
+        if writing and reason not in (*REASONS, CHECKED):
+            continue
         units = result.setdefault(corpus, {})
         if unit in units or reason not in (*REASONS, CHECKED):
             raise ValueError("invalid list of units")
@@ -202,9 +206,9 @@ def main():
             units = {Path(unit).resolve().relative_to(ROOT).as_posix(): reason
                      for unit, reason in units.items()}
         measured[label] = units
-    before = read_counts(args.file) if args.file.exists() else {}
+    before = read_counts(args.file, args.write) if args.file.exists() else {}
     listed = args.file.with_name(args.file.stem + "_units.txt")
-    before_units = read_units(listed) if listed.exists() else {}
+    before_units = read_units(listed, args.write) if listed.exists() else {}
     if args.write:
         # Updating one corpus preserves the others, including an unavailable private corpus.
         before = {key: n for key, n in before.items() if key[0] not in measured}

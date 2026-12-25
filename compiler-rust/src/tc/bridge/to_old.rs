@@ -870,7 +870,12 @@ impl<'s> Rebuild<'s> {
             return TypeArg::unlabeled(typ);
         }
         let name = self.name(param.label >> 1);
-        let label = TypeArgLabel::from_name(name, param.label & 1 != 0, self.loc(param.loc));
+        // A unit the new checker published has none (tc/publication.rs, `fill`).
+        let loc = match param.loc {
+            NONE => DeclLoc::none(),
+            loc => self.loc(loc),
+        };
+        let label = TypeArgLabel::from_name(name, param.label & 1 != 0, loc);
         TypeArg::with_label(label, typ)
     }
 

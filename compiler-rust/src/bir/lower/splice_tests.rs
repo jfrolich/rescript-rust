@@ -53,7 +53,7 @@ impl Shape {
             Shape::Sparse => {
                 let mut tag = TagInfo::record(fields, MutableFlag::Immutable);
                 let TagInfo::Record(record) = &mut tag else { unreachable!() };
-                record.sparse = Some(crate::lambda::lam_tag_info::SparseFields { count: 4, positions: self.written(count).iter().map(|&at| at as u32).collect() });
+                record.sparse = Some(crate::lambda::lam_tag_info::SparseFields::for_test(4, self.written(count).iter().map(|&at| at as u32).collect()));
                 tag
             }
             Shape::Module => TagInfo::module(fields.into_iter().map(|(field, _)| field).collect()),
@@ -79,7 +79,7 @@ impl Shape {
             Shape::Constructor => FieldDbgInfo::Variant,
             Shape::Record | Shape::Sparse => FieldDbgInfo::Record { name },
             Shape::Module => FieldDbgInfo::Module { name },
-            Shape::Inlined => FieldDbgInfo::RecordInline { name },
+            Shape::Inlined => FieldDbgInfo::RecordInline { name, constructor: crate::lambda::lam_compat::ArmConstructor::UNKNOWN },
         };
         a.prim_raw(Primitive::Pfield(index as i32, field), &[block], LamLoc::NONE)
     }
@@ -641,28 +641,24 @@ fn unit_of_function(mut a: LamArena, root: Lam) -> (LamArena, Lam) {
 pub(super) struct Compared {
     spliced: bool,
     rested: bool,
-    dead_rest: bool,
+    left_dead: bool,
     /// What the rule of the block projections did, and whether a declaration
     /// is dead at the end that was not when the lists were closed.
     pub(super) projected: super::super::project::Projected,
 }
 
 /// Whether `new` is the text of the backend in use, `legacy(order)`: false
-/// in the one form in which it is not (THREE_TREES 11.4, "T4d: the record
-/// rest", what differs). There a rest that is dead captures reads in the
-/// backend in use, so the unit reads a variable of a field that nothing
-/// declares (pass 9 finds the read, also where a later pass drops it or it is
-/// spelled as a variable around it); without that capture (pass 8 before pass
-/// 4) the text is `new`.
+/// where a declaration is dead in an argument of a spliced call. The pass does
+/// not map the argument and leaves the declaration, and what it reads counts
+/// for the passes that follow (THREE_TREES 11.4, "T4g", what differs). Without
+/// such declarations (passes 7 and 8 before pass 4) the text is `new`.
 fn as_in_use(what: &str, new: &str, order: &[u8], legacy: impl Fn(&[u8]) -> String) -> bool {
-    let in_use = legacy(order);
-    if new == in_use {
+    if new == legacy(order) {
         return true;
     }
-    let mut captures_nothing = order.to_vec();
-    captures_nothing.insert(order.iter().position(|&pass| pass == 4).expect("the record-rest pass"), 8);
-    assert_eq!(new, legacy(&captures_nothing), "{what}");
-    assert!(legacy(&[1, 3, 4, 9]).contains("undeclared"), "{what}\n--- new\n{new}\n--- in use\n{in_use}");
+    let at = order.iter().position(|&pass| pass == 4).expect("the record-rest pass");
+    let without_dead = [&order[..at], &[7, 8], &order[at..]].concat();
+    assert_eq!(new, legacy(&without_dead), "{what}");
     false
 }
 
@@ -693,7 +689,7 @@ pub(super) fn random_unit(seed: u64, copied: bool, projections: bool) -> Option<
         let (unit, root) = unit_of_function(a, root);
         names_agree(unit, root, None, false);
     }
-    Some(Compared { spliced: legacy(&[1, 3, 8, 7]) != raw, rested: before != legacy(&[1, 3, 8, 7]), dead_rest: !(as_before && as_after), projected: lowered_by(build).switch_stats.projected })
+    Some(Compared { spliced: legacy(&[1, 3, 8, 7]) != raw, rested: before != legacy(&[1, 3, 8, 7]), left_dead: !(as_before && as_after), projected: lowered_by(build).switch_stats.projected })
 }
 
 /// `f; f;` for the function `build` gives, one literal the backend in use
@@ -776,10 +772,9 @@ fn a_target_that_prints_once_names_nothing_more() {
 /// an expression stands. Every eighth is compared once more with its
 /// function copied, and every fourth has pairs of a null and an undefined test.
 ///
-/// One form is not made: a function called above its declaration. There the
-/// pass maps the function's old statements again after it spliced them and
-/// can drop a declaration the live copy still calls
-/// (`a_function_called_above_its_declaration_keeps_what_it_calls`).
+/// One form is not made: a function called above its declaration
+/// (`a_function_called_above_its_declaration_is_spliced_with_what_it_passes_on`,
+/// `a_body_that_is_mapped_three_times_takes_the_functions_as_they_are`).
 #[test]
 fn random_units_print_as_the_backend_in_use_prints_them() {
     let (mut changed, mut rested, mut dead) = (0, 0, 0);
@@ -790,14 +785,14 @@ fn random_units_print_as_the_backend_in_use_prints_them() {
         if let Some(unit) = random_unit(seed, false, false) {
             changed += usize::from(unit.spliced);
             rested += usize::from(unit.rested);
-            dead += usize::from(unit.dead_rest);
+            dead += usize::from(unit.left_dead);
         }
         if seed % 8 == 0 {
             random_unit(seed, true, false);
         }
     }
-    println!("{seeds} units: {changed} spliced, {rested} with a rest, {dead} with a dead rest that captures a read in the backend in use");
-    assert!(changed * 2 > seeds as usize && rested * 5 > seeds as usize, "{changed} {rested}");
+    println!("{seeds} units: {changed} spliced, {rested} with a rest, {dead} that differ by what is left dead");
+    assert!(changed * 2 > seeds as usize && rested * 5 > seeds as usize && dead * 100 <= seeds as usize, "{changed} {rested} {dead}");
 }
 
 pub(super) fn id(name: &str, stamp: i32) -> Ident {
@@ -1263,7 +1258,8 @@ fn an_exported_function_is_not_spliced() {
 #[test]
 fn a_function_that_calls_itself_is_not_spliced_into_itself() {
     // `let rec f = p => ext(() => f(p))`, read once more outside: two uses.
-    // And read nowhere else: its one use is a tail call in its own body.
+    // And read nowhere else: its one use is a tail call in its own body, so it
+    // is dead, and OCaml drops it (`own` in `unused_recursive_functions.res`).
     for outside in [true, false] {
         let (text, spliced) = rule(|a| {
             let (f, p) = (id("f", 100), id("p", 101));
@@ -1277,18 +1273,18 @@ fn a_function_that_calls_itself_is_not_spliced_into_itself() {
             lambda(a, &[], body)
         });
         assert_eq!(spliced, 0, "{text}");
-        assert!(text.contains("f(p)"), "{text}");
+        assert_eq!(text.contains("f(p)"), outside, "{text}");
     }
 }
 
 #[test]
-fn a_function_called_above_its_declaration_keeps_what_it_calls() {
+fn a_function_called_above_its_declaration_is_spliced_with_what_it_passes_on() {
     // `let m = y => ext(y); let h = k => ext(k, k); let rec f = x => g(x) and
-    // g = y => h(() => m(y)); ext(f, f)`. `g` is spliced at the call above it.
-    // The pass then maps the old statements of `g` once more, inlines `m`
-    // into the closure of that dead copy and drops `m`, which the live copy
-    // still calls: the backend in use prints a program that fails when it
-    // calls `m`. The splice makes no second copy, so `m` stays.
+    // g = y => h(() => m(y)); ext(f, f)`. `h` is spliced into `g`, and `g` at
+    // the call above it, where its statements are mapped again: `m` is
+    // spliced into the closure then. The old `g` is dead and is not mapped, so
+    // it takes nothing the live copy calls. OCaml loses the closure there
+    // (THREE_TREES 11.4, "forms where OCaml's program does not run", 1).
     let build = |a: &mut LamArena| {
         let (m, h, f, g, k, x, y, z) = (id("m", 50), id("h", 51), id("f", 52), id("g", 53), id("k", 54), id("x", 55), id("y", 56), id("z", 57));
         let read = a.var(x);
@@ -1309,11 +1305,80 @@ fn a_function_called_above_its_declaration_keeps_what_it_calls() {
         let rest = a.let_(LetKind::Strict, m, function, rest);
         lambda(a, &[], rest)
     };
-    let legacy = legacy_text(build, &[1, 3, 4, 5, 2, 6]);
-    assert!(legacy.contains("() => m(x)") && !legacy.contains("let m = "), "{legacy}");
-    let (text, _) = new_text(build, None, &[2, 6]);
-    assert_eq!(spliced_by(build).spliced, 2);
-    assert!(text.contains("() => m(x)") && text.contains("let m = "), "{text}");
+    let (text, spliced) = rule(build);
+    assert_eq!((text.as_str(), spliced), ("function run() {\n  let f = x => {\n    let k = () => ext(x);\n    return ext(k, k);\n  };\n  return ext(f, f);\n}", 3));
+}
+
+#[test]
+fn a_group_that_only_calls_itself_goes() {
+    // `let rec f_0 = x => { ext(x, x); f_1(x) } and .. f_n = x => ..f_0(x)`,
+    // `n` functions in a ring that nothing else calls, then `ext(a, b)`; with
+    // `closure` each call stands in a function of its own, an argument. With
+    // `outside`, `ext(f_0, f_0)`: they stay. A ring of one without a closure
+    // is a loop, and calls nothing.
+    let (x, a_, b_) = (id("x", 60), id("a", 1), id("b", 2));
+    for (count, closure, outside) in [(1, false, false), (1, true, false), (2, true, false), (2, false, false), (3, false, false), (2, false, true)] {
+        let ring: Vec<_> = (0..count).map(|at| id("f", 50 + at as i32)).collect();
+        let build = |a: &mut LamArena| {
+            let functions: Vec<_> = (0..count).map(|at| {
+                let read = a.var(x);
+                let mut call = call_of(a, ring[(at + 1) % count], &[read]);
+                if closure {
+                    let inner = lambda(a, &[], call);
+                    call = ext_call(a, &[inner]);
+                }
+                let effect = ext_of(a, &[x, x]);
+                let body = a.seq_raw(effect, call);
+                (ring[at], lambda(a, &[x], body))
+            }).collect();
+            let rest = if outside { ext_of(a, &[ring[0], ring[0]]) } else { ext_of(a, &[a_, b_]) };
+            let rest = a.letrec(&functions, rest);
+            lambda(a, &[a_, b_], rest)
+        };
+        let (text, _) = rule(build);
+        if outside {
+            assert!(text.contains("let f = "), "{text}");
+        } else {
+            assert_eq!(text, "function run(a, b) {\n  return ext(a, b);\n}", "{count} {closure}");
+        }
+    }
+}
+
+#[test]
+fn a_body_that_is_mapped_three_times_takes_the_functions_as_they_are() {
+    // `let h = q => ext(q, q); let i = r => ext(r, r); let rec c = x => d(x)
+    // and d = y => e(y) and e = p => { let f = k => ext(k, p); return h(() =>
+    // i(() => f(1))) }; ext(c, c)`. The body of `e` is mapped where it stands,
+    // in `d` and in `c`, and each time one closure deeper. `f` is spliced the
+    // third time, when its `p` is `y`, and then `x`.
+    let (c, d, e, f, h, i) = (id("c", 50), id("d", 51), id("e", 52), id("f", 53), id("h", 54), id("i", 55));
+    let (k, p, q, r, x, y) = (id("k", 60), id("p", 61), id("q", 62), id("r", 63), id("x", 64), id("y", 65));
+    let (text, spliced) = rule(|a| {
+        let one = int(a, 1);
+        let applied = call_of(a, f, &[one]);
+        let inner = lambda(a, &[], applied);
+        let applied = call_of(a, i, &[inner]);
+        let outer = lambda(a, &[], applied);
+        let applied = call_of(a, h, &[outer]);
+        let result = ext_of(a, &[k, p]);
+        let function = lambda(a, &[k], result);
+        let body = a.let_(LetKind::Strict, f, function, applied);
+        let third = lambda(a, &[p], body);
+        let [first, second] = [(d, x), (e, y)].map(|(callee, parameter)| {
+            let read = a.var(parameter);
+            let applied = call_of(a, callee, &[read]);
+            lambda(a, &[parameter], applied)
+        });
+        let rest = ext_of(a, &[c, c]);
+        let mut body = a.letrec(&[(c, first), (d, second), (e, third)], rest);
+        for (callee, parameter) in [(i, r), (h, q)] {
+            let result = ext_of(a, &[parameter, parameter]);
+            let function = lambda(a, &[parameter], result);
+            body = a.let_(LetKind::Strict, callee, function, body);
+        }
+        lambda(a, &[], body)
+    });
+    assert_eq!((text.as_str(), spliced), ("function run() {\n  let c = x => {\n    let q = () => {\n      let r = () => ext(1, x);\n      return ext(r, r);\n    };\n    return ext(q, q);\n  };\n  return ext(c, c);\n}", 5));
 }
 
 #[test]
@@ -1376,10 +1441,13 @@ fn a_function_that_declares_names_of_the_list_it_is_spliced_into_is_renumbered()
 fn a_tail_call_in_an_argument_is_spliced_only_when_the_list_is_visited_again() {
     // `let m = z => ext(z); return f(a, () => m(b))`: the pass binds the
     // arguments of a call it inlines without visiting them, so `m` stays.
-    // Below `let g = () => { ...; return f(a, () => m(b)) }; return g()` the
-    // body is visited again at the call of `g`, and `m` is spliced.
-    let (g, m, z) = (id("g", 41), id("m", 42), id("z", 43));
-    for again in [false, true] {
+    // Below `let g = () => { ...; return f(a, () => m(b)) }; return g()` too:
+    // a list is mapped from its end, so the call takes `g` before the pass
+    // came to its declaration. In `let rec h = () => g() and g = ..` the
+    // declaration comes first. The body is mapped again at the call, and `m`
+    // is spliced.
+    let (g, h, m, z) = (id("g", 41), id("h", 44), id("m", 42), id("z", 43));
+    for (form, count) in [1, 2, 3].into_iter().enumerate() {
         let (text, spliced) = rule(|a| {
             let read = a.var(id("b", 2));
             let body = call_of(a, m, &[read]);
@@ -1387,10 +1455,16 @@ fn a_tail_call_in_an_argument_is_spliced_only_when_the_list_is_visited_again() {
             let (f, p, q) = (id("f", 100), id("p", 101), id("q", 102));
             let first = a.var(id("a", 1));
             let mut body = call_of(a, f, &[first, closure]);
-            if again {
+            if form != 0 {
                 let function = lambda(a, &[], body);
                 let applied = call_of(a, g, &[]);
-                body = a.let_(LetKind::Strict, g, function, applied);
+                body = if form == 1 {
+                    a.let_(LetKind::Strict, g, function, applied)
+                } else {
+                    let caller = lambda(a, &[], applied);
+                    let rest = ext_of(a, &[h, h]);
+                    a.letrec(&[(h, caller), (g, function)], rest)
+                };
             }
             let result = ext_of(a, &[p, q, q]);
             let function = lambda(a, &[p, q], result);
@@ -1400,8 +1474,8 @@ fn a_tail_call_in_an_argument_is_spliced_only_when_the_list_is_visited_again() {
             let body = a.let_(LetKind::Strict, m, function, body);
             lambda(a, &[id("a", 1), id("b", 2)], body)
         });
-        assert_eq!(spliced, if again { 3 } else { 1 }, "{text}");
-        assert_eq!(text.contains("let m = "), !again, "{text}");
+        assert_eq!(spliced, count, "{text}");
+        assert_eq!(text.contains("let m = "), form != 2, "{text}");
     }
 }
 
@@ -1550,21 +1624,24 @@ fn ten_thousand_scopes_that_splice_into_each_other_are_rewritten_once() {
 
 #[test]
 fn ten_thousand_arguments_that_wait_are_visited_in_linear_steps() {
-    // `body_n = { let f_n = () => { let g_n = q => ext(q, q); return g_n(() =>
-    // body_(n-1)) }; return f_n() }`: the calls below the argument of `g_n`
-    // wait until the call of `f_n` visits its body again.
+    // `body_n = { let g_n = q => ext(q, q); let rec h_n = () => f_n() and f_n =
+    // () => g_n(() => body_(n-1)); ext(h_n, h_n) }`: the calls below the
+    // argument of `g_n` wait until the call of `f_n`, above its declaration,
+    // visits its body again.
     let [small, large] = at_two_sizes(|a, count| {
         let mut body = ext_call(a, &[]);
         for i in 0..count as i32 {
-            let (f, g, q) = (id("f", 3 * i + 100), id("g", 3 * i + 101), id("q", 3 * i + 102));
+            let (f, g, h, q) = (id("f", 4 * i + 100), id("g", 4 * i + 101), id("h", 4 * i + 102), id("q", 4 * i + 103));
             let closure = lambda(a, &[], body);
             let applied = call_of(a, g, &[closure]);
+            let callee = lambda(a, &[], applied);
+            let applied = call_of(a, f, &[]);
+            let caller = lambda(a, &[], applied);
+            let rest = ext_of(a, &[h, h]);
+            let rest = a.letrec(&[(h, caller), (f, callee)], rest);
             let result = ext_of(a, &[q, q]);
             let function = lambda(a, &[q], result);
-            let inner = a.let_(LetKind::Strict, g, function, applied);
-            let function = lambda(a, &[], inner);
-            let applied = call_of(a, f, &[]);
-            body = a.let_(LetKind::Strict, f, function, applied);
+            body = a.let_(LetKind::Strict, g, function, rest);
         }
         lambda(a, &[], body)
     });

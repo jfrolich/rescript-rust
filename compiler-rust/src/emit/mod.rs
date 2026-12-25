@@ -10,6 +10,7 @@ pub(crate) mod builder_jsx;
 pub(crate) mod builder_program;
 pub(crate) mod builder_seal;
 pub(crate) mod builder_shape;
+mod entry;
 mod literal;
 mod naming;
 pub(crate) use naming::{FreeLists, NameStats, Printed, Subject, Tables, compare_with_pass};
@@ -335,6 +336,21 @@ mod oracle_tests {
         assert_eq!(stats.snapshot().supported, 1, "{source}");
         options.js_printer = PrinterMode::Legacy;
         [oxc, compile_source_to_js_with_options(source, "Emitter.res", &options).unwrap()]
+    }
+
+    /// The module or variable that makes a file impure is named as it is
+    /// written, as the OCaml compiler writes it.
+    #[test]
+    fn the_last_comment_names_what_is_not_ascii() {
+        for (source, reason) in [
+            ("@module external x: int => int = \"\u{e9}\"\nlet f = y => x(y)", "\u{e9}"),
+            ("@val external x: int => int = \"x\"\nlet \\\"\u{e9}\" = x(1)", "\u{e9}"),
+        ] {
+            for text in both_texts(source, false) {
+                let last = format!("/* {reason} Not a pure module */\n");
+                assert!(text.ends_with(&last), "{text}");
+            }
+        }
     }
 
     /// Comments of raw JavaScript that lead a file stand before its directive

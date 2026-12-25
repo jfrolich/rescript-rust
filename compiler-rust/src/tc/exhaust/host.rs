@@ -1,6 +1,6 @@
 //! What the checks of a match ask, answered by the tables of the walk.
 
-use super::check::{Found, Host, Literal, On, OnSet, Runtime};
+use super::check::{Found, Host, Literal, On, Runtime};
 use super::matrix::{Node, RowIs, Tag, Types};
 use super::print;
 use crate::parse_arena::{LocIdx, ParseArena};
@@ -9,7 +9,7 @@ use crate::tc::expand::ExpandMode;
 use crate::tc::graph::{CONSTR, NONE, Ty};
 use crate::tc::members::Run;
 use crate::tc::pattern::{Pats, PossibleMode};
-use crate::tc::scope::{Key, Warning, WarningKind};
+use crate::tc::scope::{Key, WarningKind};
 use crate::tc::segment::{LiteralRow, RuntimeConstructorRow, Segment};
 use crate::tc::walk::Walker;
 use crate::tc::{Declined, Stop};
@@ -53,12 +53,10 @@ impl<'w, 'a> Asked<'w, 'a> {
     }
 
     /// The type of a member that a pattern has, and the member's position in
-    /// it. O(1): the result of a member is its declaration's own node.
+    /// it. O(1).
     fn owner(&self, member: u32) -> (u32, u32) {
-        let result = self.walker.decls.members[member as usize].result;
-        let node = self.walker.annot.c.g.nodes[result.0 as usize];
-        debug_assert_eq!(node.tag(), CONSTR);
-        (node.a, member - self.run(node.a).first)
+        let walker = &*self.walker;
+        walker.decls.place_of(&walker.annot.c.g, member)
     }
 
     fn run(&self, owner: u32) -> Run {
@@ -146,10 +144,8 @@ impl Host for Asked<'_, '_> {
         loc == NONE || self.walker.annot.arena.loc_ghost(LocIdx(loc))
     }
     fn constructor(&mut self, member: u32) -> (u32, u32) {
-        let (owner, position) = self.owner(member);
-        let c = &mut *self.walker.annot.c;
         // `A` of `type a = b = A | B` is `b`'s, also when `a` is private.
-        let owner = c.types.end_of(&mut c.g, owner);
+        let (owner, position) = self.walker.identity(member);
         self.walker.members_of(owner);
         (owner, position)
     }
@@ -294,18 +290,23 @@ impl Host for Asked<'_, '_> {
         .contains(&owner)
     }
     fn is_on(&self, warning: On) -> bool {
-        let OnSet(set) = self.walker.w.match_warnings;
-        set & 1 << warning as u8 != 0
+        self.walker.annot.scopes.warning_sets.on(warning.number())
     }
     fn warn(&mut self, loc: u32, found: Found) {
+        let number = match found {
+            Found::Fragile(_) => 4,
+            Found::Partial(_) | Found::AllGuarded => 8,
+            Found::UnusedMatch(_) => 11,
+            Found::UnusedPattern(_) => 12,
+            Found::Unreachable => 56,
+            Found::Ambiguous(_) => 57,
+        };
         let a = self.walker.w.found.len() as u32;
         self.walker.w.found.push(found);
-        self.walker.annot.scopes.warnings.push(Warning {
-            kind: WarningKind::Match,
-            loc,
-            a,
-            b: 0,
-        });
+        self.walker
+            .annot
+            .scopes
+            .warn(WarningKind::Match, loc, a, number);
     }
     fn possible(
         &mut self,

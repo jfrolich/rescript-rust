@@ -8,7 +8,7 @@ use super::steps;
 use super::unit::{Group, Items, Opens, Unit, Worker, scan_unit};
 use super::{Declined, Stop};
 use crate::parse_arena::ParseArena;
-use crate::parser::ast::{SignatureItem, StructureItem, StructureItemDesc};
+use crate::parser::ast::{SignatureItem, StructureItem};
 use crate::parser::{Parser, module};
 
 /// What a snippet says of the unit it stands in, by the simple definition the
@@ -62,7 +62,7 @@ const BOTH: &[(&str, Says)] = &[
         Checked,
     ),
     ("type tNN = | @foo A | @deprecated B(int)", Checked),
-    ("@deprecated type tNN = int", Scan(Declined::DeprecatedType)),
+    ("@deprecated type tNN = int", Checked),
     ("@notUndefined type tNN", Checked),
     (
         "type tNN = int\n@foo @warning(\"-3\") and uNN = int",
@@ -111,7 +111,8 @@ const BOTH: &[(&str, Says)] = &[
 const IMPLEMENTATION: &[(&str, Says)] = &[
     ("let xNN = 1", Value),
     ("let rec xNN = 1", Value),
-    ("Js.log(1)", Scan(Declined::Expression)),
+    ("1", Nothing),
+    ("nope", Walk(Stop::Error)),
     ("module MNN = {}", Scan(Declined::Module)),
     ("module MNN = F(X)", Scan(Declined::Module)),
     ("module rec MNN: S = {}", Scan(Declined::RecursiveModule)),
@@ -207,16 +208,6 @@ fn every_kind_of_item_has_its_answer() {
     }
 }
 
-/// A derived item has no syntax of its own: it is put into the tree.
-#[test]
-fn a_derived_item_declines() {
-    let (arena, mut structure) = parsed("type t = int\ntype u = int\nlet x = 1");
-    structure[1].pstr_desc =
-        StructureItemDesc::Pstr_derived(crate::binary_ast::derive::plan::DerivedIdx(0));
-    let result = answer(&mut Worker::new(), &unit_of(&arena, &structure));
-    assert_eq!(result, Err(Stop::Declined(Declined::DerivedItem)));
-}
-
 /// Inside a declaration the reason is the first in the text: what an
 /// annotation has comes after everything the tree says, wherever it stands.
 #[test]
@@ -229,18 +220,10 @@ fn a_declaration_declines_for_what_is_written_first() {
     };
     let mut worker = Worker::new();
     for (text, reason) in [
-        (
-            "@deprecated type t = private int".into(),
-            Declined::DeprecatedType,
-        ),
         ("@foo type t = private int".into(), Declined::PrivateType),
         (
-            "@unboxed @deprecated type t = A(int)".into(),
-            Declined::DeprecatedType,
-        ),
-        (
-            "@deprecated @unboxed type t = A(int)".into(),
-            Declined::DeprecatedType,
+            "@unboxed @warning(\"-3\") type t = A(int)".into(),
+            Declined::WarningAttribute,
         ),
         ("type t = int = private A".into(), Declined::Reexport),
         ("type t = private A | ...int".into(), Declined::PrivateType),
@@ -267,15 +250,15 @@ fn a_declaration_declines_for_what_is_written_first() {
             Declined::Arity,
         ),
         (
-            format!("@deprecated type t<{}>", many(65_536)),
-            Declined::DeprecatedType,
+            format!("@warning(\"-3\") type t<{}>", many(65_536)),
+            Declined::WarningAttribute,
         ),
         (
             "type t = {\"o\": int}\ntype u = private int".into(),
             Declined::PrivateType,
         ),
         ("type t = nothing\n%%ext".into(), Declined::ExtensionItem),
-    ] as [(String, Declined); 16]
+    ] as [(String, Declined); 14]
     {
         let (arena, structure) = parsed(&text);
         let result = answer(&mut worker, &unit_of(&arena, &structure));
@@ -290,10 +273,11 @@ fn a_declaration_declines_for_what_is_written_first() {
 /// than for the same program without the attribute. What its frontend does with
 /// one is left out (warning 101 for `as`, `string` and others where they have
 /// no effect, the refused `ocaml.` names, `@deriving`, `@this`): it runs before
-/// the checker, and nothing of it is left for one to read.
+/// the checker, and nothing of it is left for one to read. `@deprecated` on a type
+/// is read where the type is used, and changes no verdict.
 #[test]
 fn an_attribute_that_ocamls_checker_does_not_read_is_no_reason() {
-    use Declined::{DeprecatedType, WarningAttribute};
+    use Declined::WarningAttribute;
     // `DECLARATION`s come first, then the members, then the annotations.
     const PLACES: [&str; 12] = [
         "@A type t\ntype u = t",
@@ -354,8 +338,7 @@ fn an_attribute_that_ocamls_checker_does_not_read_is_no_reason() {
     ];
     // The places that read the name: `None` in the last column is an error of
     // the attribute that the new checker finds itself.
-    const READ: [(&str, &[usize], Option<Declined>); 14] = [
-        ("deprecated", &[0, 1, 2, 3], Some(DeprecatedType)),
+    const READ: [(&str, &[usize], Option<Declined>); 13] = [
         (
             "warning",
             &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
@@ -499,6 +482,7 @@ fn generated_files_stop_at_the_first_reason() {
                     (Some(_), _) => 0,
                     (None, Stop::Declined(_)) => 1,
                     (None, Stop::Error) => 2,
+                    (None, Stop::General) => unreachable!("no derived item"),
                 };
                 tally[row] += 1;
                 *reasons.entry(format!("{stop:?}")).or_insert(0u32) += 1;
@@ -559,6 +543,35 @@ fn a_unit_with_an_interface_is_not_checked_to_its_end() {
     );
     let (arena, file) = File::parse("type t = int\ntype u = array<t>", true);
     assert_eq!(answer(&mut worker, &file.unit(&arena)).unwrap().len(), 2);
+}
+
+/// Two values with one name in JavaScript are an error in an implementation and in
+/// an interface (`check_js_names`, compiler/ml/typemod.ml:1859,
+/// compiler/core/js_implementation.ml:55). An external has no such name, and of
+/// the values of one name only the last counts. OCaml was asked for each.
+#[test]
+fn two_values_of_one_name_in_javascript_are_refused() {
+    let mut worker = Worker::new();
+    for (interface, implementation, accepted) in [
+        (
+            "let delete: int\nlet \\\"$$delete\": int",
+            "let delete = 1\nlet \\\"$$delete\" = 1",
+            false,
+        ),
+        ("let x: int\nlet x: string", "let x = 1\nlet x = \"\"", true),
+        (
+            "external delete: int = \"%n\"\nlet \\\"$$delete\": int",
+            "external delete: int = \"%n\"\nlet \\\"$$delete\" = 1",
+            true,
+        ),
+    ] {
+        for (text, interface) in [(interface, true), (implementation, false)] {
+            let (arena, file) = File::parse(text, interface);
+            let result = answer(&mut worker, &file.unit(&arena));
+            let expected = if accepted { None } else { Some(Stop::Error) };
+            assert_eq!(result.err(), expected, "{text}");
+        }
+    }
 }
 
 /// A type name stands once in a unit (compiler/ml/typemod.ml:1523, 801), in
@@ -709,13 +722,15 @@ fn a_unit_is_linear() {
         "groups",
         |n| lines(n, |at| format!("type t{at} = int")),
         Ok(()),
-        31,
+        // 2 of them the end of the unit: the type marked and asked.
+        31 + 2,
     );
     linear(
         "one group",
         |n| "type rec z = int\n".to_string() + &lines(n, |at| format!("and t{at} = int")),
         Ok(()),
-        34,
+        // 2 of them the end of the unit: the type marked and asked.
+        34 + 2,
     );
     linear(
         "members of one type",
@@ -752,7 +767,7 @@ fn a_deep_item_that_declines_is_not_entered() {
     };
     for text in [
         nested("type t = ", "array<", ">") + "%%ext",
-        nested("", "[", "]"),
+        nested("", "[", "]") + "%%ext",
         nested("module M = {let x = ", "[", "]")
             .trim_end()
             .to_string()
@@ -766,7 +781,7 @@ fn a_deep_item_that_declines_is_not_entered() {
                     let result = scan_unit(&unit_of(&arena, &structure));
                     assert!(matches!(
                         result,
-                        Err(Declined::ExtensionItem | Declined::Expression | Declined::Module)
+                        Err(Declined::ExtensionItem | Declined::Module)
                     ));
                 });
                 assert!(steps <= 2, "{steps}");

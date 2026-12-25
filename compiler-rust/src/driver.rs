@@ -556,6 +556,8 @@ where
             items,
             has_interface: matches!(items, Items::Implementation(_))
                 && unit.has_interface.unwrap_or_else(|| source_has_interface(unit.options, filename)),
+            keep_locations: options.keep_locs,
+            warnings: &unit_warning_config(unit, &options),
             opens: Opens {
                 nopervasives: file_config.nopervasives(unit.options),
                 modules: &file_config.open_modules(unit.options),
@@ -570,6 +572,9 @@ where
     match &answer {
         Ok(Ok(_)) => log::debug!(target: "rescript_checker", "tc-checked {filename}"),
         Ok(Err(Stop::Error)) => log::debug!(target: "rescript_checker", "tc-refused {filename}"),
+        // Until the driver offers it again from its general form (10.26, decision
+        // 221) the unit takes the old road; the coverage has no line for it.
+        Ok(Err(Stop::General)) => log::debug!(target: "rescript_checker", "tc-general {filename}"),
         Ok(Err(Stop::Declined(reason))) => {
             log::debug!(target: "rescript_checker", "tc-declined {reason:?} {filename}");
         }
@@ -1148,6 +1153,17 @@ fn warning_config_for_options_file_config_and_leading_attrs(
     let mut config = warning_config_for_options_and_leading_attrs(options, leading_specs);
     apply_file_config_warning_ops(&mut config, file_config);
     config
+}
+
+/// The warnings a unit begins with in the new checker: those
+/// [`in_process_type_check_context`] sets for today's, from the same operations
+/// in the same order. `options` are the unit's effective ones. O(their text).
+fn unit_warning_config(unit: &CheckUnit<'_>, options: &CompilerOptions) -> WarningConfig {
+    let leading = match options.frontend_already_reported {
+        true => &[],
+        false => unit.frontend_warning_specs,
+    };
+    warning_config_for_options_file_config_and_leading_attrs(options, unit.file_config, leading)
 }
 
 fn apply_file_config_warning_ops(config: &mut WarningConfig, file_config: &FileConfigOverrides) {
@@ -5123,7 +5139,8 @@ fn format_compiler_warning_report(
             // `Builtin_attributes.cat` and warnings.ml:263-278 carry the
             // indentation of every later line in the message itself.
             crate::diagnostics::Warning::Deprecated { .. } => idx == 0,
-            crate::diagnostics::Warning::FragileLiteralPattern => idx == 0,
+            crate::diagnostics::Warning::FragileLiteralPattern
+            | crate::diagnostics::Warning::PartialApplication => idx == 0,
             crate::diagnostics::Warning::UnreachableCase => idx == 0,
             // warnings.ml:412-438 carries its own indentation after the
             // first line; the printed return type keeps Format's layout.
@@ -12323,6 +12340,48 @@ mod tests {
             assert_eq!(finishes.get(), 1);
         }
     }
+    /// The new checker begins a unit with the warnings today's begins it with:
+    /// options, then the leading attributes unless the frontend applied them,
+    /// then the file's own flags.
+    #[test]
+    fn both_checkers_begin_with_the_same_warnings() {
+        let leading = [("-27+4", false), ("+32", true)].map(|(spec, as_error)| {
+            super::ppx::WarningAttributeSpec { spec: spec.into(), as_error }
+        });
+        let file_config = super::FileConfigOverrides {
+            warning_ops: vec![(false, "+27-33".into()), (true, "-5".into())],
+            ..Default::default()
+        };
+        let mut seen = Vec::new();
+        for frontend_already_reported in [false, true] {
+            let options = super::CompilerOptions {
+                nopervasives: true, frontend_already_reported,
+                warning_specs: vec!["-a+27+32+33".into(), "+nonsense".into()],
+                warning_error_specs: vec!["+27".into()],
+                ..Default::default()
+            };
+            let mut parser = super::Parser::new("Warnings.res", "let x = 1");
+            let structure = super::module::parse_structure(&mut parser);
+            crate::types::typecore::prepare_typecheck_arena(parser.arena_mut());
+            let unit = super::CheckUnit {
+                filename: "Warnings.res", options: &options, registry: None, module_name: None,
+                file_config: &file_config, frontend_warning_specs: &leading, derived_plans: true,
+                mode: crate::types::context::CheckMode::Success, has_interface: Some(false),
+            };
+            let (_, result) = super::type_structure_two_modes(
+                unit, super::UnitSyntax::new(parser.arena(), &structure, &options), None,
+                |tctx, env, syntax| {
+                    let new = super::unit_warning_config(&unit, &file_config.apply(&options));
+                    assert_eq!(new, tctx.warning_config);
+                    super::type_structure(tctx, env, syntax.arena, syntax.tree)
+                },
+                |_, _, _, _, _| Ok(()),
+            );
+            result.unwrap();
+            seen.push(super::unit_warning_config(&unit, &options));
+        }
+        assert_ne!(seen[0], seen[1], "the leading attributes make a difference");
+    }
     #[test]
     fn a_unit_of_ten_thousand_items_that_fails_in_its_last_item_is_checked_exactly_twice() {
         std::thread::Builder::new().stack_size(64 * 1024 * 1024).spawn(|| {
@@ -13060,6 +13119,59 @@ let written = () => switch F({}) { | F(r) => { r.p = Some(2); r.p } | _ => None 
         assert!(!text.contains("throw undefined") && !text.contains("let e;"), "{js}");
     }
 
+    /// The blocks of one type, constant or not, share the list of its labels,
+    /// also in a unit that is read back, and so do two types with the same
+    /// labels. `R` has 100 labels, and `make` builds 1,000 records.
+    #[test]
+    fn a_unit_has_one_list_of_labels_per_type() {
+        use crate::lambda::{CmjExportLambdas, Constant, Lambda, Primitive, lam_tag_info::{LabelList, TagInfo}};
+        fn tag(tag: &TagInfo, out: &mut Vec<*const LabelList>) {
+            out.extend(tag.sparse().map(|sparse| std::sync::Arc::as_ptr(&sparse.labels)));
+        }
+        fn constant(value: &Constant, out: &mut Vec<*const LabelList>) {
+            if let Constant::Block { tag_info, elements } = value {
+                tag(tag_info, out);
+                elements.iter().for_each(|element| constant(element, out));
+            }
+        }
+        fn lists(lam: &Lambda, out: &mut Vec<*const LabelList>) {
+            match lam {
+                Lambda::Lconst(value) => constant(value, out),
+                Lambda::Lprim(prim) => {
+                    if let Primitive::Pmakeblock(info, _) = &prim.primitive {
+                        tag(info, out);
+                    }
+                    prim.args.iter().for_each(|arg| lists(arg, out));
+                }
+                Lambda::Lfunction(function) => lists(&function.body, out),
+                _ => {}
+            }
+        }
+        let labels = |last: &str| (0..99).map(|at| format!("l{at}?: int, ")).collect::<String>() + last;
+        let mut source = format!("type r = {{{0}}}\ntype same = {{{0}}}\ntype other = {{{1}}}\n@inline let make = x => (", labels("a: int"), labels("b: int"));
+        for at in 0..1_000 {
+            source += match at % 4 {
+                0 => "({a: x}: r), ",
+                1 => "({a: 1}: r), ",
+                2 => "({a: x, l3: 2}: same), ",
+                _ => "({b: x}: other), ",
+            };
+        }
+        source += ")\n";
+        let options = super::CompilerOptions { nopervasives: true, cross_module_inline: true, ..Default::default() };
+        let unit = super::compile_source_in_process(&source, "Lists.res", "Lists", &options, &Default::default(), false, None).expect("compiles");
+        let bytes = crate::binser::to_vec(&unit.cmj_export_lambdas).unwrap();
+        let read: CmjExportLambdas = crate::binser::from_slice(&bytes).unwrap();
+        for lambdas in [&unit.cmj_export_lambdas, &read] {
+            let mut found = Vec::new();
+            lists(&lambdas["make"], &mut found);
+            assert_eq!(found.len(), 1_000);
+            found.sort_unstable();
+            found.dedup();
+            assert_eq!(found.len(), 2);
+        }
+    }
+
     /// CHECKER_DEPARTURES K-2. `W2` with one count and `W` with another had one
     /// name in the example of a missing case, and the match was taken for
     /// complete. The matches in front move the count, so every distance between
@@ -13093,6 +13205,8 @@ let written = () => switch F({}) { | F(r) => { r.p = Some(2); r.p } | _ => None 
             // A field of the rest, named by another case.
             ("let f = (x: r) => switch x { | {a: 2, b: true} => 1 | {a: 1, ...s as z} => 0 }", "| {a: 2, b: false, _}"),
             ("let f = (x: r2) => switch x { | {a: 2, b: 1} => 1 | {a: 1, ...s2 as z} => 0 }", "| {a: 2, b: Some(0), _}"),
+            // A field with `?` beside the rest keeps it.
+            ("let f = (x: r2) => switch x { | {a: 1, b: ?Some(2), ...s2 as z} => z.c }", "| {a: 1, b: ?None, ...z}"),
             // Two rests of one name.
             ("let f = (x: (r, r)) => switch x { | ({a: 1, ...s as z}, _) => 0 | (_, {a: 1, ...s as z}) => 1 }", "({a: 0, ...z}, {a: 0, ...z})"),
             // The type of the rest has another name, or none.
@@ -13261,6 +13375,70 @@ let f = (d: dict<bool>, x: [#x | #y(bool) | #z], n: bool) => switch (d, x) {
         (place.to_string(), message.join("\n"))
     }
 
+    /// The type of a GADT constructor is built for an expected type that does
+    /// not have its head yet, and for no other (`unify_head_only`).
+    #[test]
+    fn a_head_the_expected_type_has_is_not_built() {
+        let built = |parameter: &str, cases: &str| {
+            let source = format!(
+                "type rec g<_> = I(int): g<int> | L(g<'c>): g<option<'c>>\ntype rec c<'a> = C(int): c<array<int>> constraint 'a = array<'b>\ntype a<'a> = g<'a>\nlet f = (type b, {parameter}) => switch x {{ {cases} | _ => 0 }}"
+            );
+            let options = super::CompilerOptions {
+                nopervasives: true,
+                ..Default::default()
+            };
+            let before = crate::types::typecore::HEADS_BUILT.get();
+            super::compile_source_in_process(
+                &source,
+                "Heads.res",
+                "Heads",
+                &options,
+                &crate::cmi::persistent_env::ModuleRegistry::new(),
+                false,
+                None,
+            )
+            .map(|_| ())
+            .unwrap_or_else(|error| panic!("{source}: {error:#}"));
+            crate::types::typecore::HEADS_BUILT.get() - before
+        };
+        let hundred = |case: fn(usize) -> String| (0..100).map(case).collect::<String>();
+        assert_eq!(built("x: g<b>", &hundred(|n| format!("| I({n}) => 1 "))), 0);
+        assert_eq!(built("x: g<b>", &hundred(|n| format!("| L(I({n})) => 1 "))), 0);
+        assert_eq!(built("x: c<array<b>>", &hundred(|n| format!("| C({n}) => 1 "))), 0);
+        // An abbreviation has another head.
+        assert!(built("x: a<b>", &hundred(|n| format!("| I({n}) => 1 "))) >= 100);
+    }
+
+    /// A pattern reads the equations of those before it from the environment
+    /// they were added to: with n constructors side by side that each add one,
+    /// none is read or copied again.
+    #[test]
+    fn equations_side_by_side_are_not_merged_again() {
+        let read = |n: usize| {
+            let source = format!(
+                "type rec eq<_, _> = Refl: eq<'a, 'a>\ntype rec e = E(eq<'b, int>, 'b): e\nlet f = (x: array<e>) => switch x {{ | [{}] => 1 | _ => 2 }}",
+                vec!["E(Refl, 0)"; n].join(", ")
+            );
+            let run = move || {
+                let options = super::CompilerOptions {
+                    nopervasives: true,
+                    ..Default::default()
+                };
+                super::compile_source_to_js_with_options(&source, "Equations.res", &options).expect("compiles");
+                crate::types::typecore::EQUATIONS_READ.get()
+            };
+            // The match compiler goes one level deeper for each column.
+            std::thread::Builder::new()
+                .stack_size(256 << 20)
+                .spawn(run)
+                .expect("a thread")
+                .join()
+                .expect("compiles")
+        };
+        let (small, large) = (read(100), read(1_000));
+        assert!(small >= 100 && large <= 11 * small, "{small} {large}");
+    }
+
     /// CHECKER_DEPARTURES I: to compare `int` with the constraint `t2` is to
     /// expand `t2`, which is `t1<int>`. OCaml's compiler overflows its stack
     /// (ctype.ml:1267-1285), so no fixture can hold these.
@@ -13284,19 +13462,54 @@ let f = (d: dict<bool>, x: [#x | #y(bool) | #z], n: bool) => switch (d, x) {
 
     /// The same with a cycle longer than any fixed number of heads.
     #[test]
-    fn a_cycle_through_a_constraint_and_25_aliases_is_refused() {
-        let mut source = "type rec t1<'p0> = 'p0 constraint 'p0 = a0\n".to_string();
-        for alias in 0..25 {
-            source.push_str(&format!("and a{alias} = a{}\n", alias + 1));
+    fn a_cycle_through_a_constraint_and_many_aliases_is_refused() {
+        for aliases in [25, 130] {
+            let mut source = "type rec t1<'p0> = 'p0 constraint 'p0 = a0\n".to_string();
+            for alias in 0..aliases {
+                source.push_str(&format!("and a{alias} = a{}\n", alias + 1));
+            }
+            source.push_str(&format!("and a{aliases} = t1<int>\n"));
+            assert_eq!(
+                refusal(&source),
+                (
+                    "1:1-42".to_string(),
+                    "The definition of t1 contains a cycle:\na0".to_string()
+                )
+            );
         }
-        source.push_str("and a25 = t1<int>\n");
-        assert_eq!(
-            refusal(&source),
-            (
-                "1:1-42".to_string(),
-                "The definition of t1 contains a cycle:\na0".to_string()
+    }
+
+    /// A valid group whose expansions memorize 260 abbreviations in one chain:
+    /// each `g` is expanded in the one before it.
+    #[test]
+    fn a_group_of_260_types_with_constraints_is_accepted() {
+        let mut source = String::from("type rec ");
+        for i in 0..130 {
+            let next = (i + 1) % 130;
+            let and = if i == 0 { "" } else { "and " };
+            source.push_str(&format!(
+                "{and}g{i}<'p> = {{\"x\": h{next}, \"v\": 'p}} constraint 'p = int\nand h{i} = g{i}<int>\n"
+            ));
+        }
+        let compile = move || {
+            let options = super::CompilerOptions {
+                nopervasives: true,
+                ..Default::default()
+            };
+            super::compile_source_in_process(
+                &source,
+                "Group.res",
+                "Group",
+                &options,
+                &crate::cmi::persistent_env::ModuleRegistry::new(),
+                false,
+                None,
             )
-        );
+            .expect("compiles");
+        };
+        // The stack of a build worker: each expansion runs in the one before it.
+        let worker = std::thread::Builder::new().stack_size(256 * 1024 * 1024);
+        worker.spawn(compile).unwrap().join().unwrap();
     }
 
     /// ctype.ml `constructor_coercion`: a variant coercion that fails on an

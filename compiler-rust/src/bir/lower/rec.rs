@@ -2,6 +2,7 @@
 use super::*;
 use crate::bir::Op;
 use crate::emit::row::Kind;
+use crate::lambda::lam_compat::{ArmConstructor, FieldRef};
 use crate::lambda::{lam_primitive::Primitive, TagInfo};
 
 /// A group's source handle and pooled member slice; no per-group allocation.
@@ -142,7 +143,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 let field_value = self.js.pop();
                 let target = self.js.var(&mut self.arena, var);
                 let mut numbered = [0u8; 24];
-                let field = match tag {
+                let name = match tag {
                     TagInfo::Record(r) => r.fields[index].0.as_str(),
                     TagInfo::RecordInlined(r) => r.fields[index].0.as_str(),
                     TagInfo::Constructor(c) if c.name == "::" && index < 2 => if index == 0 { "hd" } else { "tl" },
@@ -155,7 +156,12 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     }
                     _ => unreachable!("self-init classification"),
                 };
-                let set = self.primitive_set_field(index as i32, field, target, field_value);
+                let constructor = match tag {
+                    TagInfo::RecordInlined(r) => ArmConstructor::new(&r.name),
+                    _ => ArmConstructor::UNKNOWN,
+                };
+                let field = FieldRef { position: index as i32, name: Some(name), constructor };
+                let set = self.primitive_set_field(field, target, field_value);
                 self.push_effect_value(set);
             }
             self.js.release(&mut self.arena, shell);
