@@ -6,7 +6,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 import tc_coverage
-from tc_coverage import (CHECKED, COMPILED, answers, compare, counts, differing, kept, outputs,
+from tc_coverage import (CHECKED, COMPILED, answers, compare, counts, differing,
+                         fallen_back, kept, outputs,
                          read_counts, read_units)
 
 
@@ -36,6 +37,14 @@ class CoverageTests(unittest.TestCase):
         units = {"a.res": CHECKED, "b.res": CHECKED, "c.res": COMPILED}
         self.assertEqual(kept(output, units),
                          {"GenType": {"a.res"}, "Warning": {"b.res"}})
+
+    def test_a_unit_that_falls_back(self):
+        output = ("debug: tc-general a.res\ndebug: tc-checked a.res\ndebug: tc-general b.res\n"
+                  "debug: tc-general c.res\n" + declined("Raw", "b.res", "d.res"))
+        units = answers(output)
+        self.assertEqual(units, {"a.res": CHECKED, "b.res": "Raw", "c.res": "General", "d.res": "Raw"})
+        self.assertEqual(counts(units), {"Raw": 2, "General": 1})
+        self.assertEqual(fallen_back(output, units), 3)
 
     def test_a_unit_the_rest_refuses_fails(self):
         self.assertRaisesRegex(ValueError, "refused by the rest: a.res why", answers,
