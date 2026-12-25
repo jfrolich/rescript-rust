@@ -14980,7 +14980,7 @@ generated ones. Its units, as sources, decide.
 Three rows are above twice their estimate, and were profiled:
 
 - *Frames.* The 60 a node was too low, and the cost is flat: no source line has more
-  than 3% of the row. It is bounds checks of the arena, the slots and the frames, the
+  than 5% of the row. It is bounds checks of the arena, the slots and the frames, the
   moves of `Result<Flow, Stop>`, the call of `Walker::resume`, and reading the
   expression again when its frame is resumed. No one change halves it.
 - *Names.* A string of the parser is one place in the source and not one text, so
@@ -14993,8 +14993,9 @@ Three rows are above twice their estimate, and were profiled:
 Patterns took 361 before R5b-2 and take 692 since, on units that have only variables.
 
 *Links* (`Graph::compress`): none comes from `Walker::lower` or `Walker::result`. 1.29
-links are made a line, 0.86 of them by `Checker::bind_leaf` and 0.29 by unifying two
-variables, so by unification binding a variable, as it must. They are followed 4.3 times a
+links are made a line, all by unification: 0.86 when `Checker::bind_leaf` binds a
+variable, 0.29 between two equal types without parameters (`int` with `int`,
+compiler/ml/ctype.ml:2252-2256), 0.14 by the other bindings. They are followed 4.3 times a
 line, nine times in ten over one link, by the lowering, the generalization and the copy of
 the type that holds them. A single link now ends without a write and out of the long
 path: 90 a line in place of 224.
