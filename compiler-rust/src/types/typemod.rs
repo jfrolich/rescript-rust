@@ -10269,6 +10269,11 @@ fn specialize_functor_result_value_types(
 
 /// Resolve a module path to its (anchored) module type, following module
 /// aliases; the helper behind `scrape_alias_module_type` for `Mty_alias`.
+///
+/// The module type is the DECLARED one, never strengthened, and the path is
+/// that of the module declaring it: for `module In = A` asked for as `Al.In`
+/// it is `A`. `Env.scrape_alias` strengthens with that last path
+/// (env.ml:1488-1499), so a type of `A` stays equal to `A.t`.
 fn scrape_resolve_module_path(
     path: &Path,
     env: &Env,
@@ -10276,7 +10281,7 @@ fn scrape_resolve_module_path(
     ctx: &crate::types::context::TypeContext,
     visiting: &mut HashSet<Path>,
     force_component_subst: bool,
-) -> Option<crate::types::decl::ModuleType> {
+) -> Option<(Path, crate::types::decl::ModuleType)> {
     use crate::types::decl::ModuleType as DeclMty;
     if !visiting.insert(*path) {
         return None;
@@ -10297,15 +10302,20 @@ fn scrape_resolve_module_path(
                     ),
                     // `Env.scrape_alias` expands a module type path with
                     // `find_modtype_expansion` (env.ml:1396-1400).
-                    DeclMty::MtyIdent(mty_path) => {
-                        match find_modtype_expansion(mty_path, env, pers_env, ctx) {
-                            Some(expansion) => {
-                                scrape_alias_module_type(&expansion, env, pers_env, ctx)
-                            }
-                            None => Some(md.md_type.clone()),
+                    DeclMty::MtyIdent(_) => {
+                        match expand_modtype_names(&md.md_type, env, pers_env, ctx) {
+                            DeclMty::MtyAlias(_, alias_path) => scrape_resolve_module_path(
+                                &alias_path,
+                                env,
+                                pers_env,
+                                ctx,
+                                visiting,
+                                force_component_subst,
+                            ),
+                            declared => Some((*path, declared)),
                         }
                     }
-                    other => Some(anchored_module_type(&Path::pident(*id), other)),
+                    other => Some((*path, anchored_module_type(&Path::pident(*id), other))),
                 }
             } else {
                 let persistent_path = Path::pident(Ident::create_persistent(name));
@@ -10313,9 +10323,12 @@ fn scrape_resolve_module_path(
                     .as_mut()
                     .and_then(|pers| pers.get_renamed_sig(name, ctx))
                     .map(|sig| {
-                        anchored_module_type(
-                            &persistent_path,
-                            &DeclMty::MtySignature(std::sync::Arc::new(sig)),
+                        (
+                            *path,
+                            anchored_module_type(
+                                &persistent_path,
+                                &DeclMty::MtySignature(std::sync::Arc::new(sig)),
+                            ),
                         )
                     })
             }
@@ -10363,15 +10376,20 @@ fn scrape_resolve_module_path(
                         force_component_subst,
                     ),
                     // env.ml:1396-1400.
-                    DeclMty::MtyIdent(mty_path) => {
-                        match find_modtype_expansion(mty_path, env, pers_env, ctx) {
-                            Some(expansion) => {
-                                scrape_alias_module_type(&expansion, env, pers_env, ctx)
-                            }
-                            None => Some(md.md_type.clone()),
+                    DeclMty::MtyIdent(_) => {
+                        match expand_modtype_names(&md.md_type, env, pers_env, ctx) {
+                            DeclMty::MtyAlias(_, alias_path) => scrape_resolve_module_path(
+                                &alias_path,
+                                env,
+                                pers_env,
+                                ctx,
+                                visiting,
+                                force_component_subst,
+                            ),
+                            declared => Some((*path, declared)),
                         }
                     }
-                    other => Some(anchored_module_type(&owner_path, other)),
+                    other => Some((*path, anchored_module_type(&owner_path, other))),
                 }
             } else {
                 None
@@ -10382,6 +10400,24 @@ fn scrape_resolve_module_path(
 
     visiting.remove(path);
     resolved
+}
+
+/// `mty` with module type names replaced by what they stand for, as long as
+/// there is one (`Env.scrape_alias`, env.ml:1488-1492). An alias is returned
+/// as it is. Cost: one lookup for each name.
+fn expand_modtype_names(
+    mty: &crate::types::decl::ModuleType,
+    env: &Env,
+    pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
+    ctx: &crate::types::context::TypeContext,
+) -> crate::types::decl::ModuleType {
+    let mut mty = mty.clone();
+    while let crate::types::decl::ModuleType::MtyIdent(path) = &mty
+        && let Some(expansion) = find_modtype_expansion(path, env, pers_env, ctx)
+    {
+        mty = expansion;
+    }
+    mty
 }
 
 /// The module type of the module at `path`, resolved through module aliases
@@ -10396,14 +10432,19 @@ pub(crate) fn resolve_module_path_module_type(
     // `Env.find_module path env` (env.ml:865-882, via
     // includemod.ml `expand_module_alias`): the declaration's own module
     // type, whose items refer to each other locally.
-    match scrape_resolve_module_path(path, env, pers_env, ctx, &mut visiting, false)? {
+    let (declared_at, declared) =
+        scrape_resolve_module_path(path, env, pers_env, ctx, &mut visiting, false)?;
+    Some(match declared {
         crate::types::decl::ModuleType::MtySignature(sig) => {
-            Some(crate::types::decl::ModuleType::MtySignature(
-                localize_scraped_signature(ctx, pers_env.as_ref(), &sig, path),
+            crate::types::decl::ModuleType::MtySignature(localize_scraped_signature(
+                ctx,
+                pers_env.as_ref(),
+                &sig,
+                &declared_at,
             ))
         }
-        other => Some(other),
-    }
+        other => other,
+    })
 }
 
 /// Mirror OCaml `Env.scrape_alias` enough for functor-application typing:
@@ -10420,8 +10461,9 @@ pub(crate) fn scrape_alias_module_type(
     match mty {
         DeclMty::MtyAlias(_, path) => {
             let mut visiting = HashSet::new();
-            let resolved =
+            let (declared_at, resolved) =
                 scrape_resolve_module_path(path, env, pers_env, ctx, &mut visiting, true)?;
+            let path = &declared_at;
             // `find_module path env` (env.ml:865-882) is the declaration's own
             // module type, whose items refer to each other locally.
             let resolved =
@@ -10698,13 +10740,8 @@ fn localize_scraped_signature_vec(
                 .map(|head| Path::pident(Ident::create_persistent(head))),
         );
     }
-    for alias_source in ctx.alias_sources_for_component_path(root) {
-        if let PathView::Pident(id) = alias_source.view()
-            && (id.is_persistent() || id.stamp() == 0)
-        {
-            paths.push(alias_source);
-        }
-    }
+    // What `root` is an alias of is no name of it: its types are `A.t`, also
+    // inside `module In = A` (mtype.ml:98-102 leaves an alias as it is).
     let own = crate::cmi::enclosing_names::OwnNames::new(sig, paths);
     let mut sig = crate::types::typecore::copy_lookup_signature_for_subst_with_paths(
         sig,
