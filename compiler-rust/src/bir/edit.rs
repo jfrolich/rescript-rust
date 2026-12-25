@@ -107,6 +107,38 @@ impl BinderRun {
 }
 
 impl Bir {
+    /// Experiment: a row and its operand lists, without parents, counts or
+    /// repair. Sets what is known of the variables it binds or assigns. O(1),
+    /// and one step per operand and parameter.
+    #[inline(never)]
+    pub(super) fn plain_node(&mut self, view: View<'_>, aux: u16) -> NodeId {
+        let node = Node::pack(view, aux, &mut self.lists);
+        let id = NodeId(index(self.nodes.len()));
+        self.nodes.push(node);
+        let params = match view {
+            View::Fun { header, .. } => self.vars.funcs[header.index()].params,
+            View::Catch { header, .. } => self.pools.catches[header.index()].params,
+            View::Assign { var, .. } => {
+                self.vars.flags[var.index()].0 |= VarFlags::ASSIGNED;
+                return id;
+            }
+            _ => return id,
+        };
+        for var in params.iter() {
+            self.vars.flags[var.index()].0 |= VarFlags::PARAM;
+        }
+        id
+    }
+
+    /// Experiment: rows of the tables beside the nodes for those `plain_node`
+    /// made, before nodes are copied. O(nodes), once a unit that copies.
+    pub(super) fn cover_plain(&mut self) {
+        let nodes = self.nodes.len();
+        self.parents.resize(nodes, None);
+        self.weights.resize(nodes, 0);
+        self.capture_chain.resize(nodes, (0, false));
+    }
+
     /// Construct an operation without rewrite rules. Children must be distinct,
     /// detached live roots. `aux` carries the operation's small enum/arity payload.
     /// No child handles may be shared, including through different list entries.

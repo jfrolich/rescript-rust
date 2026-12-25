@@ -160,6 +160,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         let mut fresh = std::mem::take(&mut self.source_copy.vars);
         self.swap_fragment_tables();
         self.source.cover_headers();
+        self.source.cover_plain();
         let copy = self.source.copy_subtree_with_scratch(root, &[], &mut fresh, &mut self.source_copy.labels, &mut self.source_copy.nodes);
         self.swap_fragment_tables();
         self.source_copy.labels.clear();

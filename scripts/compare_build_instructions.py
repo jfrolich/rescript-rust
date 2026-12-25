@@ -84,6 +84,67 @@ class Side:
         return min(self.counts)
 
 
+GENERATED = {
+    "fun": "let v{0} = (x: int) => x + {0}",
+    "const": "let v{0} = {0}",
+    "rec": "let v{0} = {{contents: {0}}}",
+}
+
+
+def generated(side, kind, items):
+    """Measurement only: a project of one file with `items` top-level items."""
+    root = side.checkout.parent / "generated" / f"project-{side.name}-{kind}-{items}"
+    (root / "src").mkdir(parents=True)
+    (root / "node_modules" / "@rescript").mkdir(parents=True)
+    (root / "node_modules" / "@rescript" / "runtime").symlink_to(side.runtime)
+    (root / "package.json").write_text('{"name": "generated"}')
+    (root / "rescript.json").write_text(
+        '{"name": "generated", "sources": ["src"], "suffix": ".mjs",'
+        ' "package-specs": {"module": "esmodule", "in-source": true}}'
+    )
+    lines = [GENERATED[kind].format(i) for i in range(items)]
+    (root / "src" / "Z.res").write_text("\n".join(lines) + "\n")
+    return root
+
+
+def callgrind(side, project, name, **more):
+    env = dict(side.env, **more)
+    run([side.exe, "clean", str(project)], env)
+    out = side.work_dir / f"{name}.callgrind"
+    try:
+        run(["valgrind", "--tool=callgrind",
+             f"--callgrind-out-file={out}", side.exe, "build", str(project)], env)
+    except SystemExit as error:
+        print(name, error, flush=True)
+    if out.exists():
+        for inclusive in ("yes", "no"):
+            text = subprocess.run(["callgrind_annotate", f"--inclusive={inclusive}", "--threshold=99", str(out)],
+                                  capture_output=True, text=True).stdout
+            (side.work_dir / f"{name}.{inclusive}.txt").write_text(text)
+    print("done", name, flush=True)
+
+
+def measure_more(base, head):
+    callgrind(head, head.project, "head-tests")
+    for items in (1000, 10000):
+        for kind in ("fun", "const"):
+            callgrind(head, generated(head, kind, items), f"head-{kind}-{items}")
+    callgrind(head, generated(head, "rec", 1000), "head-rec-1000")
+    # Check mode: the facts of both imports, and the texts of both roads.
+    texts = head.work_dir / "texts"
+    texts.mkdir()
+    env = dict(head.env, RESCRIPT_BACKEND="check", RESCRIPT_BACKEND_OXC=str(texts))
+    subprocess.run([head.exe, "clean", str(head.project)], env=env)
+    result = subprocess.run([head.exe, "build", str(head.project)], env=env, capture_output=True, text=True)
+    print("CHECK", result.returncode, (result.stdout + result.stderr)[-1500:], flush=True)
+    count = {kind: sum(f.is_file() for f in (texts / kind).rglob("*")) for kind in ("old", "new", "given-up")}
+    print("TEXTS", count, flush=True)
+    for f in sorted((texts / "given-up").rglob("*")):
+        if f.is_file():
+            print("GIVEN-UP", f.name, f.read_text()[:300], flush=True)
+    subprocess.run(["tar", "czf", str(head.work_dir / "texts.tgz"), "-C", str(texts), "."])
+
+
 def function_diff(base_file, head_file, limit):
     """The functions whose counts moved most, from cg_annotate --diff."""
     result = subprocess.run(
@@ -129,10 +190,11 @@ def main():
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=1 if args.sequential else 2) as pool:
         list(pool.map(Side.prepare, (base, head)))
-        for index in range(args.runs):
+        for index in range(1):
             base_count, head_count = pool.map(lambda side: side.measure(index), (base, head))
             print(f"run {index + 1}: base {base_count:,}  head {head_count:,}", file=sys.stderr)
 
+    measure_more(base, head)
     (base_count, base_file), (head_count, head_file) = base.best(), head.best()
     delta = head_count - base_count
     percent = 100.0 * delta / base_count

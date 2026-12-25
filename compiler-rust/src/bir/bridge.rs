@@ -54,6 +54,12 @@ pub(super) struct Importer {
     /// The import is for the lowering, which does not read the arity a function
     /// node carries; the rounds do (`l/arity.rs`).
     for_lowering: bool,
+    /// Experiment: rows without upkeep, the facts of `plain_tree`.
+    plain: bool,
+    /// Experiment: how many functions and loops are around the binder that is
+    /// entered, and around that of each variable.
+    binder_depth: u32,
+    depths: Vec<u32>,
     /// The first variable of this import, and whether a binder has been met for
     /// each from there on.
     first_var: usize,
@@ -110,6 +116,10 @@ impl Importer {
         if end > first {
             self.bound.resize(self.bound.len().max(end - first), false);
             self.bound[span.start as usize - first..end - first].fill(true);
+        }
+        if self.plain {
+            self.depths.resize(self.depths.len().max(end), 0);
+            self.depths[span.start as usize..end].fill(self.binder_depth);
         }
         Ok(span)
     }
@@ -221,6 +231,154 @@ impl Importer {
         Ok(values[0])
     }
 
+    /// Experiment: [`Importer::tree`] with rows and operand lists only. The facts
+    /// the lowering reads are set on the way: an exit inside, a self tail call,
+    /// which loops need a label, what is assigned, captured, a parameter, used.
+    /// One step per node made; no recursion.
+    fn plain_tree(&mut self, arena: &LamArena, root: Lam) -> Result<NodeId, Unsupported> {
+        use crate::lambda::lam_primitive::Primitive;
+        const NONE: u32 = u32::MAX;
+        /// The node is the function of the frame, and not in its tail position.
+        const OWN: u32 = 1 << 31;
+        #[derive(Clone, Copy)]
+        enum Work {
+            /// The node, the functions and loops around it, and the frame of the
+            /// recursive function in whose tail position it is.
+            Enter(Lam, u32, u32),
+            Handler(i32),
+            Finish(L, u32, u32),
+        }
+        let jumps = arena.has_loop_jumps();
+        let mut exits = false;
+        let mut frames: Vec<(VarId, bool)> = Vec::new();
+        let mut work = vec![Work::Enter(root, 0, NONE)];
+        let mut values: Vec<NodeId> = Vec::new();
+        while let Some(task) = work.pop() {
+            match task {
+                Work::Enter(id, depth, tail) => {
+                    let node = arena.node(id);
+                    if matches!(node, L::Var(_) | L::GlobalModule(_) | L::Const(_) | L::Break | L::Continue) {
+                        let built = self.node(arena, node, &[])?;
+                        if let L::Var(_) = node {
+                            let View::Var { var } = self.bir.nodes[built.index()].view(&self.bir.lists) else { unreachable!() };
+                            self.bir.vars.uses[var.index()] += 1;
+                            if depth != 0 && self.depths.get(var.index()).copied().unwrap_or(0) < depth {
+                                self.bir.vars.flags[var.index()].0 |= VarFlags::CAPTURED;
+                            }
+                        }
+                        if jumps { self.plain_loop_facts(built); }
+                        values.push(built);
+                        continue;
+                    }
+                    self.binder_depth = depth + u32::from(matches!(node, L::Function { .. } | L::While(..) | L::For { .. }));
+                    self.enter(arena, node)?;
+                    let at = work.len();
+                    work.push(Work::Finish(node, 0, tail));
+                    let own = tail;
+                    let tail = if tail != NONE && tail & OWN != 0 { NONE } else { tail };
+                    let enter = |child: Lam, tail: u32| Work::Enter(child, depth, tail);
+                    match node {
+                        L::Function { body, .. } => {
+                            let inside = if own != NONE && own & OWN != 0 { own & !OWN } else { NONE };
+                            work.push(Work::Enter(body, depth + 1, inside));
+                        }
+                        L::Apply { func, args, .. } => {
+                            work.extend(arena.list(args).iter().rev().map(|&arg| enter(arg, NONE)));
+                            work.push(enter(func, NONE));
+                        }
+                        L::Let { value, body, .. } => work.extend([enter(body, tail), enter(value, NONE)]),
+                        L::LetRec { ids, values, body } => {
+                            work.push(enter(body, tail));
+                            let bound = arena.ident_run(ids, arena.list_len(values));
+                            for (&id, &value) in bound.iter().zip(arena.list(values)).rev() {
+                                let mut frame = NONE;
+                                if let L::Function { .. } = arena.node(value) {
+                                    frame = index(frames.len()) | OWN;
+                                    let var = self.var(id);
+                                    frames.push((var, false));
+                                }
+                                work.push(enter(value, frame));
+                            }
+                        }
+                        L::Prim { info, args } => {
+                            let short = matches!(arena.prim_payload(info).primitive, Primitive::Psequand | Primitive::Psequor);
+                            work.extend(arena.list(args).iter().rev().map(|&arg| enter(arg, if short { tail } else { NONE })));
+                        }
+                        L::StaticRaise { args, .. } => work.extend(arena.list(args).iter().rev().map(|&arg| enter(arg, NONE))),
+                        L::Switch { scrut, actions, .. } | L::StringSwitch { scrut, actions, .. } => {
+                            work.extend(arena.list(actions).iter().rev().map(|&action| enter(action, tail)));
+                            work.push(enter(scrut, NONE));
+                        }
+                        L::StaticCatch { info, body, handler } => {
+                            let label = arena.catch_payload(info).label;
+                            work.extend([enter(handler, tail), Work::Handler(label), enter(body, tail)]);
+                        }
+                        L::TryWith { body, handler, .. } => work.extend([enter(handler, tail), enter(body, NONE)]),
+                        L::TryFinally { body, finally } => work.extend([enter(finally, NONE), enter(body, NONE)]),
+                        L::If { cond, then_, else_ } => work.extend([enter(else_, tail), enter(then_, tail), enter(cond, NONE)]),
+                        L::Sequence(first, second) => work.extend([enter(second, tail), enter(first, NONE)]),
+                        L::While(cond, body) => work.extend([Work::Enter(body, depth + 1, NONE), Work::Enter(cond, depth + 1, NONE)]),
+                        L::For { kids, .. } => {
+                            let kids = arena.list(kids);
+                            for (at, &kid) in kids.iter().enumerate().rev() {
+                                work.push(Work::Enter(kid, depth + u32::from(at + 1 == kids.len()), NONE));
+                            }
+                        }
+                        L::ForOf { iter, body, .. } | L::ForAwaitOf { iter, body, .. } => work.extend([enter(body, NONE), enter(iter, NONE)]),
+                        L::Assign { value, .. } => work.push(enter(value, NONE)),
+                        L::Var(_) | L::GlobalModule(_) | L::Const(_) | L::Break | L::Continue => unreachable!("a leaf"),
+                    }
+                    let handler = usize::from(matches!(node, L::StaticCatch { .. }));
+                    let count = index(work.len() - at - 1 - handler);
+                    work[at] = Work::Finish(node, count, own);
+                }
+                Work::Handler(label) => self.enter_handler(label),
+                Work::Finish(node, count, tail) => {
+                    let start = values.len() - count as usize;
+                    let built = self.node(arena, node, &values[start..])?;
+                    self.leave(node);
+                    let has_exit = match node {
+                        L::StaticRaise { .. } => {
+                            exits = true;
+                            true
+                        }
+                        L::Function { .. } => false,
+                        _ => exits && values[start..].iter().any(|child| {
+                            let child = self.bir.nodes[child.index()];
+                            child.op() != Op::Var && child.flags().contains(NodeFlags::HAS_EXIT)
+                        }),
+                    };
+                    if has_exit { self.bir.nodes[built.index()].set_flags(NodeFlags(NodeFlags::HAS_EXIT)); }
+                    if jumps { self.plain_loop_facts(built); }
+                    if tail != NONE {
+                        if tail & OWN != 0 {
+                            if frames[(tail & !OWN) as usize].1 {
+                                self.bir.self_tail.resize(self.bir.nodes.len(), false);
+                                self.bir.self_tail[built.index()] = true;
+                            }
+                        } else if let L::Apply { .. } = node
+                            && let View::Var { var } = self.bir.nodes[values[start].index()].view(&self.bir.lists)
+                        {
+                            let frame = &mut frames[tail as usize];
+                            frame.1 |= frame.0 == var;
+                        }
+                    }
+                    values.truncate(start);
+                    values.push(built);
+                }
+            }
+        }
+        Ok(values[0])
+    }
+
+    /// The loop facts of a node just made, in a unit with a jump. One step per
+    /// child.
+    fn plain_loop_facts(&mut self, id: NodeId) {
+        let facts = self.bir.control_facts(self.bir.nodes[id.index()], |child| (NodeFlags::default(), self.bir.loop_facts[child.index()])).1;
+        self.bir.loop_facts.resize(self.bir.nodes.len(), Default::default());
+        self.bir.loop_facts[id.index()] = facts;
+    }
+
     /// The lowering takes the exports of the unit from here (T4a): the
     /// variable of every identifier of its export block. A unit has one, at
     /// the end of its top level. One lookup per export in the identifier
@@ -306,8 +464,9 @@ impl Importer {
             Enter(&'a C),
             Finish(&'a C, usize),
         }
-        let mut work = vec![Work::Enter(value)];
-        let mut values = Vec::new();
+        let mut work = SmallVec::<[Work<'_>; 8]>::new();
+        work.push(Work::Enter(value));
+        let mut values = SmallVec::<[ConstId; 8]>::new();
         while let Some(task) = work.pop() {
             let (c, count) = match task {
                 Work::Enter(c) => {
@@ -561,6 +720,9 @@ impl Importer {
                 value: c[0],
             },
         };
+        if self.plain {
+            return Ok(self.bir.plain_node(view, aux));
+        }
         // A legacy DAG can bind an identifier in more than one branch. Bir has
         // one binder per variable; do not turn that representational gap into a panic.
         let bound: SmallVec<[VarId; 4]> = match view {
@@ -637,6 +799,53 @@ impl ForLowering {
 /// lowering in use visits.
 pub fn import_lambda(arena: &LamArena, root: Lam) -> Result<Imported, Unsupported> {
     import_unit(arena, root, Importer::default())
+}
+
+/// Experiment: the import for a unit without inlining between modules, see
+/// [`Importer::plain_tree`]. Cost: one step per node made.
+#[inline(never)]
+pub(crate) fn import_plain(arena: &LamArena, root: Lam) -> Result<ForLowering, Unsupported> {
+    let mut importer = Importer { exports: Some(Vec::new()), for_lowering: true, plain: true, ..Importer::default() };
+    let root = importer.plain_tree(arena, root)?;
+    Ok(ForLowering(Imported {
+        joined_statements: arena.joined_statements(),
+        loop_jumps: arena.has_loop_jumps(),
+        ..importer.finish(root)
+    }))
+}
+
+/// Experiment: whether the plain import says of each node and variable what the
+/// import in use says, as far as the lowering reads it. Check mode only.
+pub(crate) fn compare_plain(arena: &LamArena, root: Lam) -> Result<(), String> {
+    let error = |why: Unsupported| why.to_string();
+    let (full, plain) = (import_for_lowering(arena, root).map_err(error)?.0, import_plain(arena, root).map_err(error)?.0);
+    let (a, b) = (&full.arena, &plain.arena);
+    let same = |what: &str, same: bool| if same { Ok(()) } else { Err(format!("facts: {what}")) };
+    same("root", full.root == plain.root)?;
+    same("node count", a.nodes.len() == b.nodes.len())?;
+    same("identifiers", full.idents == plain.idents && full.globals == plain.globals && full.exports == plain.exports)?;
+    same("pools", [a.pools.consts.len(), a.pools.prims.len(), a.pools.switches.len(), a.pools.catches.len(), a.vars.funcs.len()]
+        == [b.pools.consts.len(), b.pools.prims.len(), b.pools.switches.len(), b.pools.catches.len(), b.vars.funcs.len()])?;
+    for at in 0..a.nodes.len() {
+        let id = NodeId(index(at));
+        let (x, y) = (a.nodes[at], b.nodes[at]);
+        same(&format!("row {at}"), x.op() == y.op() && x.aux() == y.aux() && format!("{:?}", x.view(&a.lists)) == format!("{:?}", y.view(&b.lists)))?;
+        let exit = |node: Node| node.op() != Op::Var && node.flags().contains(NodeFlags::HAS_EXIT);
+        same(&format!("exit in {at} {:?}", x.op()), exit(x) == exit(y))?;
+        same(&format!("self tail call of {at}"), a.has_self_tail_call(id) == b.has_self_tail_call(id))?;
+        for inside in [false, true] {
+            same(&format!("label of loop {at}"), a.loop_needs_label_in_context(id, inside) == b.loop_needs_label_in_context(id, inside))?;
+        }
+    }
+    let read = VarFlags::ASSIGNED | VarFlags::CAPTURED | VarFlags::PARAM | VarFlags::JS_GLOBAL | VarFlags::JS_IDENT;
+    same("variable count", a.vars.len() == b.vars.len())?;
+    for at in 0..a.vars.len() {
+        let var = VarId(index(at));
+        same(&format!("flags of variable {at}: {} {}", a.vars.flags(var).0, b.vars.flags(var).0), a.vars.flags(var).0 & read == b.vars.flags(var).0 & read)?;
+        same(&format!("use of variable {at}"), (a.vars.uses(var) == 0) == (b.vars.uses(var) == 0))?;
+        same(&format!("origin of variable {at}"), a.vars.origin(var) == b.vars.origin(var) && a.vars.order(var) == b.vars.order(var))?;
+    }
+    Ok(())
 }
 
 /// The same import with the variables of the export blocks.

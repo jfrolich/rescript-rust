@@ -26,7 +26,16 @@ pub(crate) fn run(arena: &LamArena, root: Lam, options: Options<'_>) -> Option<O
     if !cfg!(test) && directory().is_none() {
         return None;
     }
+    if !options.cross_module_inline && let Err(why) = super::bridge::compare_plain(arena, root) {
+        return Some(Err(why));
+    }
     Some(outcome(arena, root, options, None))
+}
+
+/// Measurement only: one call per unit on the import with its upkeep.
+#[inline(never)]
+fn mark_full_import() {
+    std::hint::black_box(4099u32);
 }
 
 /// Measurement only: one call per unit that is given up, seen in the profile.
@@ -36,6 +45,7 @@ pub(crate) fn mark_given_up() {
 }
 
 /// Measurement only, never merged: one more unit on the new road, dropped.
+#[inline(never)]
 pub(crate) fn once_more(arena: &LamArena, root: Lam, options: Options<'_>) {
     if std::hint::black_box(outcome(arena, root, options, None)).is_err() {
         mark_given_up();
@@ -50,7 +60,13 @@ fn outcome(arena: &LamArena, root: Lam, options: Options<'_>, source_map: Option
         let resolver = options.resolver.unwrap_or(&fallback);
         let allocator = oxc_allocator::Allocator::default();
         let js = super::lower::js_oxc::Oxc::new(&allocator, Style { jsx_preserve: options.jsx_preserve, ..Style::default() });
-        let input = super::bridge::import_for_lowering(arena, root).map_err(|why| format!("import: {why}"))?;
+        let input = if options.cross_module_inline {
+            mark_full_import();
+            super::bridge::import_for_lowering(arena, root)
+        } else {
+            super::bridge::import_plain(arena, root)
+        };
+        let input = input.map_err(|why| format!("import: {why}"))?;
         // With the locations of a unit that has a source map: the text depends on
         // them, for a pair of tests is one only at one position.
         let options = Options { keep_unsealed: false, ..options };

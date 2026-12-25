@@ -917,9 +917,20 @@ impl LambdaCompiler {
             Default::default()
         };
         let root = drop_toplevel_pure_sequence_heads(&mut a, root);
-        // Measurement only, never merged: the state for one more run.
+        // Measurement only, never merged: each road once more, in one binary.
         {
             let stamp = crate::ident::Ident::current_local_stamp();
+            crate::bir::shadow_oxc::once_more(&a, root, crate::bir::lower::Options {
+                locations: None,
+                resolver: self.module_path_resolver.as_ref(),
+                cross_module_inline: self.cross_module_inline,
+                check_div_by_zero: self.check_div_by_zero,
+                jsx_preserve: self.jsx_preserve,
+                registered: &self.asked.log,
+                ident_tbl: Some(&self.ident_tbl),
+                mentioned: Some(&possible_required_modules),
+                ..Default::default()
+            });
             let mut other = LambdaCompiler::with_module_path_resolver_and_options(
                 self.module_path_resolver.take(),
                 self.jsx_preserve,
@@ -935,7 +946,7 @@ impl LambdaCompiler {
             other.lam_locs = self.lam_locs.clone();
             let term = std::hint::black_box(a.clone());
             let possible = std::hint::black_box(possible_required_modules.clone());
-            drop((term, possible));
+            old_road_once_more(&mut other, term, root, possible);
             self.module_path_resolver = other.module_path_resolver.take();
             drop(std::hint::black_box(other));
             crate::ident::Ident::set_current_time(stamp);
@@ -962,17 +973,6 @@ impl LambdaCompiler {
             .max(crate::ident::Ident::current_local_stamp());
         self.id_gen.set_current_stamp(js_lowering_start_stamp);
         crate::ident::Ident::set_current_time(js_lowering_start_stamp);
-        crate::bir::shadow_oxc::once_more(&a, root, crate::bir::lower::Options {
-            locations: None,
-            resolver: self.module_path_resolver.as_ref(),
-            cross_module_inline: self.cross_module_inline,
-            check_div_by_zero: self.check_div_by_zero,
-            jsx_preserve: self.jsx_preserve,
-            registered: &self.asked.log,
-            ident_tbl: Some(&self.ident_tbl),
-            mentioned: Some(&possible_required_modules),
-            ..Default::default()
-        });
         let candidate = if CHECK {
             Some(crate::bir::shadow::prepare_lower(&a, root, crate::bir::lower::Options {
                 locations: self.source_map_enabled.then_some(&mut self.lam_locs),
@@ -6788,4 +6788,19 @@ mod tail_conditional_oracle_tests {
             assert!(matches!(compiler.j.sk(output.block[0]), StmtKind::Return(_)));
         }
     }
+}
+
+/// Measurement only, never merged: the lowering in use, its passes and its
+/// printer. The state is made outside.
+#[inline(never)]
+fn old_road_once_more(other: &mut LambdaCompiler, term: LamArena, root: Lam, possible: AHashSet<ModuleId>) {
+    let (program, _) = std::hint::black_box(other.compile_simplified::<false>(term, root, possible));
+    drop(std::hint::black_box(crate::js_ir::print_deps_program_with_directives_and_options(
+        &program,
+        other.module_path_resolver.as_ref(),
+        &[],
+        false,
+        other.jsx_preserve,
+        true,
+    )));
 }
