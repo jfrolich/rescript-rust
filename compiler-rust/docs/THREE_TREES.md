@@ -3487,7 +3487,7 @@ files and end state fixed here; each gets its skeleton and tests from a
 design turn, T6l first. T6u, T6v and the T4 slices need a design turn
 each.
 
-**T6y: what is known.** Not designed. Measured before T6f, with the emitter that
+**T6y: what is known.** Measured before T6f, with the emitter that
 slice replaced ("the emitter" below), on the 920 sources of `tests/tests` and the
 runtime, one output each with a source map, with every refusal counted instead of
 taken; an output can have several.
@@ -3542,6 +3542,30 @@ fixtures of the JavaScript parity test. The new lowering gives the same
 mappings as the lowering in use on the runtime, `tests/tests` and the fixtures
 (check mode with source maps on). The fixture `source_map_positions` has one
 form per kind of place that differed before; check mode compares it in CI.
+
+*Decision: positions are computed from the tokens `oxc_codegen` maps.* A located
+node without a token of its own begins at a known number of bytes before the first
+mapped token in it. That number is the parentheses `oxc_codegen` writes between
+them, and for an arrow function its `(` or `() => `. It depends on the nodes from
+the located one down to the token and on the place of the first, not on the text.
+
+| Considered | Why not |
+| --- | --- |
+| A mark in the text, removed afterwards | A mark needs a node, and a node around an operand changes which parentheses are written |
+| A patched `oxc_codegen` | A copy to keep up with each release, for what can be computed |
+
+Evidence: `emit/start.rs` compares the rule with `oxc_codegen` for up to three of
+54 forms in each other in 53 places, 1,182,642 texts, by the exact offset of the
+token. A form or place that is not in its tables is not covered.
+
+*Which side of a parenthesis.* One that the precedence of the node asks for belongs
+to it, so its position is before: `x * |(y + z)`, `-|(x + y)` (OCaml, compiled and
+decoded). One its context adds, for an object or a function at the start of a
+statement or as the body of an arrow, comes before the position (read from
+`js_dump.ml`, not yet compiled).
+
+Not covered by the rule, each with a way of its own: the clauses of a `switch`, raw
+JavaScript, which goes in after printing, and a node printed as another.
 
 *Accepted difference.* With an output directory of `.` OCaml counts the dot as a
 directory and writes `../A.res` for a source beside its output, a file that does
