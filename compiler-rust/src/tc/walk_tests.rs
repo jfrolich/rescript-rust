@@ -179,7 +179,8 @@ fn pervasives() -> String {
     text
 }
 
-/// A call whose callee has a rule of its own declines: by its declared type
+/// A call whose callee has a rule of its own declines, but for `%raise` and
+/// `%component_identity`, whose rule is built: by its declared type
 /// each of the first texts would be accepted, and OCaml refuses it. The same
 /// value is an ordinary function as an argument, under a new name, through an
 /// alias of its module, and so is another value of its name.
@@ -235,11 +236,8 @@ fn a_callee_with_a_rule_of_its_own_declines() {
     }
     for text in [
         "let a = (x, y) => x + y",
-        "let a = e => throw(e)",
         "let a = x => ignore(x)",
-        "let a = e => Other.fail(e)",
         "let a = x => Other.drop(x)",
-        "let a = Other.same(x => x)",
         "let a = Primitive_promise.unsafe_async(1)",
     ] {
         let (new, old) = answers(&mut side, text);
@@ -247,6 +245,9 @@ fn a_callee_with_a_rule_of_its_own_declines() {
         assert!(matches!(old, Verdict::Accepted(_)), "{text}");
     }
     for text in [
+        "let a = e => throw(e)",
+        "let a = e => Other.fail(e)",
+        "let a = Other.same(x => x)",
         "let a = Other.P.\\\"+\"([1], [2])",
         "let a = Other.\\\"+\"([1], 2)",
         "let a = Other.plus([1], [2])",
@@ -516,6 +517,19 @@ fn programs_have_their_verdict() {
             "let f = (c, y) => {let g = if c { x => y } else { x => x }; let a = g(1); g(\"\")}",
             false,
         ),
+        // Externals whose call is not expansive when its arguments are not (2068,
+        // 2119-2129), found through braces and nothing else.
+        ("external c: 'a => 'a = \"%component_identity\"\nlet f = c(x => x)\nlet a = f(1)\nlet b = f(\"\")", true),
+        ("external c: 'a => 'a = \"%component_identity\"\nlet g = x => x\nlet f = c(g(g))", false),
+        ("external c: 'a => 'a = \"%identity\"\nlet f = c(x => x)", false),
+        ("external c: 'a => 'a = \"%component_identity\"\nlet f = {c}(x => x)", true),
+        ("external c: 'a => 'a = \"%component_identity\"\nlet f = (true ? c : c)(x => x)", false),
+        ("external c: 'a => 'a = \"%component_identity\"\nlet f = {let _ = 1; c}(x => x)", false),
+        ("external c: (~x: 'a) => 'a = \"%component_identity\"\nlet f = c(~x=x => x)", true),
+        ("external r: 'e => ('a => 'a) = \"%raise\"\nlet f = r(1)", true),
+        ("external r: 'e => ('a => 'a) = \"%raise\"\nlet g = x => x\nlet f = r(g(1))", false),
+        ("external r: (~e: 'e) => ('a => 'a) = \"%raise\"\nlet f = r(~e=1)", false),
+        ("external r: 'e => ('a => 'a) = \"%id\"\nlet f = r(1)", false),
         // Two names that are one in JavaScript.
         ("let delete = 1\nlet \\\"$$delete\" = 2", false),
         ("let default = 1\nlet \\\"$$default\" = 2", true),

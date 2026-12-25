@@ -1604,7 +1604,7 @@ pub(super) fn shape_of_params(c: &mut Checker, params: &[Ty]) -> (bool, Option<u
 /// `check_usage`, compiler/ml/env.ml:1774-1788): not for a ghost location,
 /// and not for a name that starts with `_` or `#`. Whether warning 34 is on
 /// is the reporter's to ask (R5c). O(1), 1 step.
-fn bind_declaration(arena: &ParseArena, scopes: &mut Scopes, binder: Binder) {
+pub(super) fn bind_declaration(arena: &ParseArena, scopes: &mut Scopes, binder: Binder) {
     scopes.bind(binder);
     let at = binder.0 as usize;
     let name = scopes.names.text(Key(scopes.binders.key[at]).name());

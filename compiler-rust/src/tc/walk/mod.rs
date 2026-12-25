@@ -39,6 +39,7 @@ mod record;
 pub mod rows;
 pub mod rules;
 pub mod typetexp;
+pub mod value;
 
 /// [`Walk::flags`]: `recarg = Allowed`: an inline record may stand here.
 pub const RECORD_ALLOWED: u32 = 1;
@@ -272,9 +273,12 @@ pub struct WalkState {
     pub matching: Matching,
     /// The values the items of the unit bound, in order.
     pub exports: Vec<Binder>,
+    /// By external of `exports`, in order: `prim_arity`, shifted by one, and
+    /// `prim_from_constructor` ([`value::arity`]).
+    pub arities: Vec<u32>,
     pub schemes: Vec<Scheme>,
-    /// By index into `schemes`: the rule of a value of another unit
-    /// ([`rules`]). A scheme beyond the end has none.
+    /// By index into `schemes`: the rule of an external ([`rules`]). A scheme
+    /// beyond the end has none.
     pub rules: Vec<u8>,
     pub templates: Vec<Template>,
     /// By [`Name`]: the group of patterns that last had a variable of the
@@ -309,6 +313,15 @@ pub struct WalkState {
 }
 
 impl WalkState {
+    /// Give the last scheme its rule. Amortized O(1).
+    fn set_rule(&mut self, scheme: u32, rule: u8) {
+        debug_assert_eq!(scheme as usize + 1, self.schemes.len());
+        if rule != 0 {
+            self.rules.resize(scheme as usize, 0);
+            self.rules.push(rule);
+        }
+    }
+
     /// Forget the unit. O(1) a pool. The pattern names every field.
     pub fn reset(&mut self) {
         let WalkState {
@@ -320,6 +333,7 @@ impl WalkState {
             variables,
             matching: _,
             exports,
+            arities,
             schemes,
             rules,
             templates,
@@ -343,6 +357,7 @@ impl WalkState {
         cases.clear();
         variables.clear();
         exports.clear();
+        arities.clear();
         schemes.clear();
         rules.clear();
         templates.clear();
