@@ -1,0 +1,1 @@
+- Refuse a group of type declarations whose expansions go on without end, instead of ending the whole build with a stack overflow.
