@@ -1,0 +1,1 @@
+- Pick the constructor or field of the expected type also after several branches gave the same abbreviated type, such as `type outcome<'a> = result<'a, string>`. A valid program was refused when a later type had the same name in it.
