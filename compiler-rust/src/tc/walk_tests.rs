@@ -757,7 +757,7 @@ fn a_construct_that_is_not_built_declines() {
             "let a = x => if x { #a } else { 2 }",
             Declined::VariantExpression,
         ),
-        ("let a = {let rec f = x => f(x); f}", Declined::Expression),
+        ("let a = {let f = (~x=1) => x; f}", Declined::Labels),
     ] {
         assert_eq!(check(text), Err(Stop::Declined(reason)), "{text}");
     }
@@ -891,6 +891,32 @@ fn the_walk_is_linear() {
                 "id".to_string() + &")".repeat(n)
             )
         },
+        60,
+    );
+    linear(
+        "bindings of one let rec",
+        |n| {
+            let calls = lines(n, &|at| format!(" and f{} = x => f{at}(x)", at + 1));
+            format!("let rec f0 = x => f{n}(x){calls}")
+        },
+        100,
+    );
+    linear(
+        "nested let rec",
+        |n| {
+            let open = lines(n, &|at| format!("{{let rec f{at} = x => f{at}(x); "));
+            format!("let a = {open}1{}", "}".repeat(n))
+        },
+        60,
+    );
+    linear(
+        "nested bodies of let rec",
+        |n| format!("let a = {}1{}", "{let rec f = x => ".repeat(n), "; f(1)}".repeat(n)),
+        100,
+    );
+    linear(
+        "a recursive value of lets",
+        |n| format!("let rec a = {}z => a(z){}", "{let x = 1; ".repeat(n), "}".repeat(n)),
         60,
     );
     linear(
@@ -1058,12 +1084,144 @@ fn the_type_of_a_call_is_lowered() {
     }
 }
 
+/// A spread that every field replaces is dropped, so it does not make the record
+/// expansive (compiler/ml/typecore.ml:3172-3177).
+#[test]
+fn a_spread_that_is_replaced_does_not_count() {
+    let library = Library::new(&[(
+        "Dep",
+        "type one<'a> = {v: option<array<'a>>}\ntype two<'a> = {w: option<array<'a>>, n: int}\n\
+         external one: unit => one<'a> = \"one\"\nexternal two: unit => two<'a> = \"two\"",
+    )]);
+    let mut side = library.worker();
+    for (text, accepted) in [
+        ("let y = {...Dep.one(), Dep.v: None}", true),
+        ("let y = {...Dep.two(), Dep.w: None, n: 1}", true),
+        ("let y = {...Dep.two(), Dep.w: None}", false),
+        ("let y = {...Dep.two(), Dep.n: 1}", false),
+        ("let y = {...Dep.one(), Dep.v: Dep.one().v}", false),
+    ] {
+        for ways in WAYS {
+            let new = new_values(&mut side, text, ways);
+            assert_eq!(new, old_values_in(&library.registry, &[], text), "{text}");
+            assert_eq!(matches!(new, Verdict::Accepted(_)), accepted, "{text}");
+        }
+    }
+}
+
+/// `let rec`: verdicts of OCaml, and of today's checker with its types.
+#[test]
+fn recursive_bindings_have_their_verdict() {
+    let library = Library::new(&[(
+        "Dep",
+        "type ref<'a> = {mutable contents: 'a}\nexternal ref: 'a => ref<'a> = \"%makeref\"\nexternal id: 'a => 'a = \"id\"\n\
+         let lazy = f => f()",
+    )]);
+    let mut side = library.worker();
+    let types = "type rec t = {next: option<t>}\ntype f = {call: unit => int}\n\
+         type two = {one: unit => int, other: int}\ntype rec l = End | More(int, l)\n\
+         type ref<'a> = {mutable contents: 'a}\n\
+         external own: 'a => ref<'a> = \"%makeref\"\nexternal other: 'a => 'a = \"%identity\"\n";
+    for (text, accepted) in [
+        ("let rec f = x => f(x)", true),
+        ("let rec f = (x, y) => g(x) and g = x => f(x, x)", true),
+        ("let rec f = x => g(x) and g = x => 1 and h = (x, y) => f(y)", true),
+        ("let rec f = x => {let _ = f(1); f(\"\")}", false),
+        ("let rec f: 'a. 'a => int = x => {let _ = f(1); f(\"\")}", true),
+        ("let rec f: 'a. 'a => int = x => f(x) and g = () => (f(1), f(\"\"))", true),
+        ("let rec f: 'a => int = x => {let _ = f(1); f(\"\")}", false),
+        ("let rec f: int => int = x => f(x)", true),
+        ("let rec f = (x => x: int)", false),
+        ("let rec f = (x => x: missing => int)", false),
+        ("let rec f = (x => f(x): int => int)", true),
+        ("let rec f = (x => y => f(x)(y): int => string => int)", true),
+        ("let a = {let rec f = x => f(x); f}", true),
+        ("let rec f = (x, y) => (x: array<'a>)", true),
+        ("let rec f = (x, y) => (x: (array<int>, ref<t>))", true),
+        ("let rec f = x => (g(x): array<int>) and g = x => f(x)", true),
+        ("let rec f = x => (g(x): array<int>) and g = x => {let _ = f(x); \"\"}", false),
+        ("let rec g = x => f(x).next and f = x => ({next: None}: t)\ntype u = {next: int}", true),
+        ("type u = {next: int}\nlet rec g = x => f(x).next and f = x => ({next: None}: t)", true),
+        ("type u = {next: int}\nlet rec g = x => f(x).next and f = x => {next: 1}", true),
+        ("let a = y => {let rec f = x => c(x) ? y : f(x) and c = x => c(x); f}", true),
+        // What the group has in common is copied once the group is generalized.
+        (
+            "let rec g: 'a. 'a => 'b = x => {let _ = g(1); let _ = g(\"\"); g(x)}\n\
+             let a: int = g(1)\nlet b: string = g(1)\nlet c: array<int> = g(\"\")",
+            true,
+        ),
+        // Patterns.
+        ("let rec _ = 1", false),
+        ("let rec (a, b) = (1, 2)", false),
+        ("let rec (f as g) = x => f(x)", false),
+        ("let rec (_ as g) = x => g(x)", true),
+        ("let rec f = x => x and f = 1", false),
+        // Values.
+        ("let rec x = x", false),
+        ("let rec x = {x}", false),
+        ("let rec x = 1", true),
+        ("let rec x = {let y = x; y}", false),
+        ("let rec x = {let y = z => x(z); y}", true),
+        ("let rec x = {let y = z => x(z); y(1)}", false),
+        ("let rec x = {let y = z => x(z); let _ = y(1); z => z}", false),
+        ("let rec x = {let t = (z => x(z), 1); let (y, _) = t; y}", false),
+        ("let rec x = {let rec y = z => x(y(z)) and v = 1; y}", true),
+        ("let rec x = {next: Some(x)}", true),
+        ("let rec x = {next: Some({next: Some(x)})}", true),
+        ("let rec x = {next: x.next}", false),
+        ("let rec x = {...x, next: None}", true),
+        ("let rec x = {next: Some(y)} and y = {next: Some(x)}", true),
+        ("let rec x = {next: Some(y)} and y = x", false),
+        ("let rec x = true ? {next: Some(x)} : {next: None}", false),
+        ("let rec x = true ? {next: None} : {next: None}", true),
+        ("let rec x = if true {z => x(z)} else {z => z}", false),
+        ("let rec x = {call: () => x.call()}", true),
+        ("let rec x = {one: () => x.other, other: 1}", true),
+        ("let rec x = {one: () => 1, other: x.other}", false),
+        ("let rec x = More(1, x)", true),
+        ("let rec x = switch x { | true => x | false => x }", false),
+        ("let rec x = switch true { | true => {next: Some(x)} | false => {next: None} }", false),
+        ("let rec x = switch true { | false => {next: None} | true => {next: None} }", true),
+        ("let rec x = More(1, {let y = x; y})", true),
+        ("let rec x = switch 1 { | 1 => More(1, x) | _ => End }", false),
+        ("let rec x = {let y = switch 1 { | 1 => 2 | _ => 3 }; More(y, x)}", true),
+        ("let rec x = {let y = switch x { | End => 2 | _ => 3 }; More(y, x)}", false),
+        ("let rec x = {let y = switch x { | v => 3 }; More(y, x)}", true),
+        ("let rec x = (1, y) and y = [x]", false),
+        ("let rec f = z => {let _ = a; (z: int)} and a = [f]", true),
+        ("let rec a = [z => {let _ = a; (z: int)}]", true),
+        ("let rec f = Dep.id(x => f(x))", false),
+        ("let rec f = Dep.id(1)", true),
+        ("let rec f = z => a and a = Dep.ref(f)", false),
+        ("let rec f = z => {let _ = a; (z: int)} and a = Dep.ref(f)", true),
+        ("let rec f = z => {let _ = a; (z: int)} and a = own(f)", true),
+        ("let rec f = z => {let _ = a; (z: int)} and a = other(f)", false),
+        ("let rec f = z => {let _ = a; (z: int)} and a = Dep.id(f)", false),
+        ("let rec f = z => {let _ = a; (z: int)} and a = (f(1), 2)", false),
+        ("let rec f = z => {let _ = a; (z: int)} and a = {contents: f}", true),
+        ("let rec f = z => {let _ = a; (z: int)} and a = {let b = own(f); let _ = b.contents = f; b}", false),
+    ] {
+        let text = format!("{types}{text}");
+        for ways in WAYS {
+            let new = new_values(&mut side, &text, ways);
+            assert_eq!(new, old_values_in(&library.registry, &[], &text), "{text}");
+            assert_eq!(matches!(new, Verdict::Accepted(_)), accepted, "{text}");
+        }
+    }
+    // OCaml refuses this one too, and today's checker takes it.
+    let text = format!("{types}let rec x = {{...x, other: 1}}");
+    for ways in WAYS {
+        assert_eq!(new_values(&mut side, &text, ways), Verdict::Rejected);
+    }
+}
+
 /// A local `let` of one record pattern is a `switch` of one case, and a `switch` on
 /// `true` and `false` an `if` (compiler/frontend/bs_builtin_ppx.ml:210-243, 373-400).
 #[test]
 fn what_the_front_end_rewrites_is_typed_as_rewritten() {
     let records = "type b = {p: int, q: string}\ntype a = {p: int}\n";
     let variants = "type u = A | B\ntype w = A | C\ntype o<'a> = {v: 'a}\n";
+    let next = "type rec t = {next: option<t>}\n";
     let mut side = NewSide::new();
     for (types, text, accepted) in [
         // The value is typed first, without an expected type.
@@ -1084,6 +1242,12 @@ fn what_the_front_end_rewrites_is_typed_as_rewritten() {
         (records, "let f = _ => {let ({p}, _) = {({p: 1, q: \"\"}, 1)}; p}", false),
         (variants, "let {v: B | A} = {v: A}", true),
         (variants, "let f = _ => {let {v: B | A} = {v: A} and z = 1; z}", true),
+        // The size of a `switch` is not known (compiler/ml/rec_check.ml:170-196).
+        (next, "let rec x = {let {next: _} = {next: None}; {next: Some(x)}}", false),
+        (next, "let rec x = {let _ = {next: None}; {next: Some(x)}}", true),
+        (next, "let rec x = {let {next: _} = {next: Some(x)}; {next: None}}", false),
+        (next, "let rec x = {let {next: _} = {next: None}; {next: None}}", true),
+        (next, "let rec x = z => {let {next} = {next: None}; let _ = next; x(z)}", true),
     ] {
         let text = format!("{types}{text}");
         for ways in WAYS {
@@ -1107,6 +1271,75 @@ fn what_the_front_end_rewrites_is_typed_as_rewritten() {
         assert_eq!(answer, Err(Stop::Error), "{text}");
         let error = side.worker.w.error.expect("an error of the walk");
         assert_eq!(text_at(&arena, text, error.loc), place, "{text}");
+        side.worker.reset();
+    }
+}
+
+/// The kind and the place of what `let rec` alone refuses.
+#[test]
+fn the_errors_of_a_recursive_binding_have_ocamls_place() {
+    let mut side = NewSide::new();
+    side.worker.w.assume_total = true;
+    for (text, kind, place) in [
+        ("let rec _ = 1", ErrorKind::RecursivePattern, "_"),
+        ("let rec (a, b) = (1, 2)", ErrorKind::RecursivePattern, "(a, b)"),
+        ("let rec x = {let y = x; y}", ErrorKind::RecursiveValue, "let y = x; y"),
+        ("let rec f = (x => x: int)", ErrorKind::ExprTypeClash, "x => x: int"),
+        ("let rec f = x => {let _ = f(1); f(\"s\")}", ErrorKind::ExprTypeClash, "\"s\""),
+        ("let rec f: int = x => f(x)", ErrorKind::PatternTypeClash, "f"),
+    ] {
+        let (arena, structure) = parsed(text);
+        let answer = side
+            .worker
+            .walk(&unit_of(&arena, &structure), &mut side.units);
+        assert_eq!(answer, Err(Stop::Error), "{text}");
+        let error = side.worker.w.error.expect("an error of the walk");
+        assert_eq!((error.kind, text_at(&arena, text, error.loc)), (kind, place), "{text}");
+        side.worker.reset();
+    }
+}
+
+/// Warnings 39 and 26: OCaml's, asked for each of these. A use in a body of the
+/// group counts when the binding it is in is used.
+#[test]
+fn uses_in_a_recursive_binding_wait_for_it() {
+    let mut side = NewSide::new();
+    for (text, expected) in [
+        ("let rec f = _ => 1", &["rec f"][..]),
+        ("let a = {let rec f = _ => 1; f}", &["rec f"]),
+        ("let a = {let rec f = _ => f(1); f}", &[]),
+        ("let a = {let rec f = _ => f(1); 1}", &["f"]),
+        ("let a = {let rec f = _ => g(1) and g = _ => f(1); 1}", &["f", "g"]),
+        ("let a = {let rec f = _ => g(1) and g = _ => f(1); g}", &[]),
+        ("let a = {let rec f = _ => g(1) and g = _ => 1; g}", &["f"]),
+        ("let a = {let rec f = _ => g(1) and g = _ => h(1) and h = _ => 1; f}", &[]),
+        ("let a = {let rec f = _ => {let rec k = _ => f(1); 1}; f}", &["rec k", "k"]),
+        ("let a = {let rec f = _ => {let rec k = _ => {let _ = k; f(1)}; k(1)}; 1}", &["f"]),
+    ] {
+        let (arena, structure) = parsed(text);
+        let answer = side
+            .worker
+            .walk(&unit_of(&arena, &structure), &mut side.units);
+        assert_eq!(answer, Ok(()), "{text}");
+        let scopes = &mut side.worker.scopes;
+        // A value the unit exports is used; what is in it was armed before.
+        for at in 0..side.worker.w.exports.len() {
+            scopes.mark_used(side.worker.w.exports[at]);
+        }
+        scopes.finish();
+        let found: Vec<_> = scopes
+            .warnings
+            .iter()
+            .map(|warning| {
+                let rec = match warning.kind {
+                    WarningKind::UnusedRecFlag => "rec ",
+                    WarningKind::Unused => "",
+                    other => panic!("{other:?}: {text}"),
+                };
+                format!("{rec}{}", text_at(&arena, text, warning.loc))
+            })
+            .collect();
+        assert_eq!(found, expected, "{text}");
         side.worker.reset();
     }
 }

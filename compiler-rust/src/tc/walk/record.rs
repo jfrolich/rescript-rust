@@ -21,6 +21,9 @@ const UNIT: u32 = predefined_index("unit");
 // The slots of the frame of a record and of an assignment.
 /// The flags of the answer so far.
 const FLAGS: usize = 0;
+/// The bit of [`FLAGS`]: what is spread is expansive. A spread whose every field is
+/// written too is dropped (compiler/ml/typecore.ml:3172-3177), and then it is not.
+const SPREAD_EXPANSIVE: u32 = 2;
 /// The type of the record.
 const RECORD_TYPE: usize = 1;
 /// The type of the field being typed.
@@ -249,7 +252,7 @@ impl<'a> Walker<'a> {
         value: ExprIdx,
         typed: Typed,
     ) -> Result<Option<Flow>, Stop> {
-        self.w.values[base + FLAGS] &= typed.flags;
+        self.w.values[base + FLAGS] &= typed.flags | SPREAD_EXPANSIVE;
         let attempt = Attempt::of(self.w.values[base + ATTEMPT]);
         if attempt == Attempt::Only {
             return Ok(None);
@@ -330,7 +333,10 @@ impl<'a> Walker<'a> {
             && self.w.values[base + SOURCE] == NONE
         {
             self.w.values[base + SOURCE] = child.ty.0;
-            self.w.values[base + FLAGS] = child.flags & NONEXPANSIVE;
+            self.w.values[base + FLAGS] = match child.flags & NONEXPANSIVE {
+                0 => NONEXPANSIVE | SPREAD_EXPANSIVE,
+                _ => NONEXPANSIVE,
+            };
             let loc = self.location(open.node);
             // 3111, with the place of the whole.
             self.no_record_on_dict(child.ty, loc)?;
@@ -389,11 +395,12 @@ impl<'a> Walker<'a> {
                 self.unify_kept(node, source, owner, whole)?;
                 if fields.len() as u32 == self.members_of(owner).len {
                     self.warn(WarningKind::UselessSpread, loc, NONE);
+                    self.w.values[base + FLAGS] &= !SPREAD_EXPANSIVE;
                 }
             }
         }
         let mut flags = self.w.values[base + FLAGS];
-        if labels.mutable {
+        if labels.mutable || flags & SPREAD_EXPANSIVE != 0 {
             flags = 0;
         }
         self.pop_frame();

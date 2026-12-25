@@ -561,7 +561,7 @@ pub(super) fn publish_unit(
         let (recursive, declarations) = match unit.items.item(unit.arena, at) {
             Item::Types(recursive, declarations) => (recursive, declarations),
             Item::Nothing => continue,
-            item @ (Item::Values(_) | Item::Declared(..)) => {
+            item @ (Item::Values(..) | Item::Declared(..)) => {
                 let end = values[next_value];
                 next_value += 1;
                 for &binder in &w.exports[bound as usize..end as usize] {
