@@ -21,7 +21,7 @@
 
 use super::name_table::Name;
 use super::scope::{
-    ARMED_OPEN, Binder, BinderKind, DEPRECATED, Found, GroupUse, IMPORTED, Key, MEMBER_DEPRECATED,
+    ARMED_MATCH, ARMED_OPEN, Binder, BinderKind, DEPRECATED, Found, GroupUse, IMPORTED, Key, MEMBER_DEPRECATED,
     NONE, Namespace, OPEN_OVERRIDE, OPEN_USED, PATTERN, POSITIVE, PRIVATIZE, Resolved,
     ResolvedKind, Scopes, ShadowNote, TableId, UNIT_MASK, USED, UnitSource, Warning, WarningKind,
 };
@@ -155,6 +155,56 @@ enum At {
     },
 }
 
+/// Finds a cycle in the aliases [`Scopes::follow`] follows (Brent's
+/// algorithm): where the walk is, with the components it still has to read,
+/// is compared with one earlier place, the mark, which moves up after 1, 2,
+/// 4, ... aliases. What follows depends on nothing else, so the walk ends if
+/// and only if no place comes back, and a chain of any length is followed to
+/// its end. A cycle of `c` aliases entered after `t` is found within
+/// `2 * max(t + 1, c) + c` of them.
+///
+/// Only a damaged interface has one: a module is declared after the module it
+/// names.
+struct AliasCycle {
+    mark: Option<At>,
+    /// The components waiting at the mark.
+    pending: [Pending; PENDING],
+    depth: usize,
+    /// Aliases since the mark, and how many move it.
+    since: u32,
+    until: u32,
+}
+
+impl AliasCycle {
+    fn new() -> Self {
+        Self {
+            mark: None,
+            pending: [Pending { unit: 0, name: 0 }; PENDING],
+            depth: 0,
+            since: 0,
+            until: 1,
+        }
+    }
+
+    /// Whether the walk was at `at` with `pending` before. One comparison of
+    /// 12 bytes; the components are read only when the place is the mark's,
+    /// and copied when the mark moves.
+    fn closes_at(&mut self, at: At, pending: &[Pending]) -> bool {
+        if self.mark == Some(at) && self.pending[..self.depth] == *pending {
+            return true;
+        }
+        self.since += 1;
+        if self.since == self.until {
+            self.mark = Some(at);
+            self.pending[..pending.len()].copy_from_slice(pending);
+            self.depth = pending.len();
+            self.since = 0;
+            self.until = self.until.saturating_mul(2);
+        }
+        false
+    }
+}
+
 /// One module of a path, below its unit: 12 bytes. (R5a-2b)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ModuleStep {
@@ -224,6 +274,7 @@ impl Scopes {
     ///   signature; `Functor` gives `Functor`.
     ///
     /// An alias whose target is not there is [`PathErrorKind::MissingAlias`],
+    /// and so is one that comes back to itself ([`AliasCycle`]);
     /// a module of a recursive group that has no module type yet
     /// [`PathErrorKind::RecursiveModule`]; the other errors are
     /// [`PathErrorKind`]'s. All have component 0.
@@ -249,6 +300,7 @@ impl Scopes {
         // pushes `C` then `B` and continues with `A`.
         let mut pending = [Pending { unit: 0, name: 0 }; PENDING];
         let mut depth = 0;
+        let mut cycle = AliasCycle::new();
         loop {
             let shape = match at {
                 At::Resolved(resolved) => match resolved.kind() {
@@ -342,6 +394,9 @@ impl Scopes {
                     path,
                     module_type,
                 } => {
+                    if cycle.closes_at(at, &pending[..depth]) {
+                        return Err(MISSING);
+                    }
                     at =
                         self.path_root(unit, path, module_type, &mut pending, &mut depth, source)?;
                     continue;
@@ -844,6 +899,11 @@ impl Scopes {
         self.armed.push(open | ARMED_OPEN);
     }
 
+    /// O(1): the same for a match, row `row` of `WalkState::delayed`. (R5b)
+    pub fn arm_match(&mut self, row: u32) {
+        self.armed.push(row | ARMED_MATCH);
+    }
+
     /// O(1): the length of `armed`, for [`Scopes::disarm`].
     pub fn armed_mark(&self) -> u32 {
         self.armed.len() as u32
@@ -1112,39 +1172,39 @@ impl Scopes {
     /// unit has an error: the warnings of a failing unit are those raised
     /// before the error (CHECKER_REWRITE 2.1, O15).
     pub fn finish(&mut self) {
-        let Scopes {
-            binders,
-            opens,
-            armed,
-            warnings,
-            ..
-        } = self;
-        for &entry in armed.iter() {
-            #[cfg(test)]
-            super::steps::tick();
-            let warning = if entry & ARMED_OPEN != 0 {
-                let index = entry & !ARMED_OPEN;
-                let open = opens[index as usize];
-                (open.flags & OPEN_USED == 0).then_some(Warning {
-                    kind: WarningKind::UnusedOpen,
-                    loc: open.loc,
-                    a: index,
-                    b: 0,
-                })
-            } else {
-                // A constructor is used by any of its three usages
-                // (`constructor_usages`, compiler/ml/env.ml:38-47); every
-                // other binder has only `USED`.
-                (binders.used[entry as usize] & (USED | POSITIVE | PATTERN | PRIVATIZE) == 0)
-                    .then_some(Warning {
-                        kind: WarningKind::Unused,
-                        loc: binders.loc[entry as usize],
-                        a: entry,
-                        b: 0,
-                    })
-            };
-            warnings.extend(warning);
+        for at in 0..self.armed.len() {
+            self.finish_entry(self.armed[at]);
         }
+    }
+
+    /// [`Scopes::finish`] of one entry that is a binder or an open; the walk
+    /// checks a match ([`ARMED_MATCH`]) itself. 1 step.
+    pub fn finish_entry(&mut self, entry: u32) {
+        #[cfg(test)]
+        super::steps::tick();
+        let warning = if entry & ARMED_OPEN != 0 {
+            let index = entry & !ARMED_OPEN;
+            let open = self.opens[index as usize];
+            (open.flags & OPEN_USED == 0).then_some(Warning {
+                kind: WarningKind::UnusedOpen,
+                loc: open.loc,
+                a: index,
+                b: 0,
+            })
+        } else {
+            debug_assert_eq!(entry & ARMED_MATCH, 0, "the walk checks a match");
+            // A constructor is used by any of its three usages
+            // (`constructor_usages`, compiler/ml/env.ml:38-47); every
+            // other binder has only `USED`.
+            let used = self.binders.used[entry as usize];
+            (used & (USED | POSITIVE | PATTERN | PRIVATIZE) == 0).then_some(Warning {
+                kind: WarningKind::Unused,
+                loc: self.binders.loc[entry as usize],
+                a: entry,
+                b: 0,
+            })
+        };
+        self.warnings.extend(warning);
     }
 
     // ----- R4g: reads of other units -----

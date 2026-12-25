@@ -8,8 +8,7 @@ use crate::lambda::arena::{Lam, LamArena, LamList, Node};
 use crate::lambda::lam_arity::Arity;
 use crate::lambda::lam_compat::{FieldDbgInfo, LetKind};
 use crate::lambda::lam_constant::Constant;
-use crate::lambda::lam_pass_collect::ExternalArityResolver;
-use crate::lambda::lam_pass_collect::get_arity_with_external_arity;
+use crate::lambda::lam_pass_collect::{ExternalArityResolver, Query, get_arity};
 use crate::lambda::lam_primitive::Primitive;
 use crate::lambda::lam_stats::LamStats;
 use crate::lambda::{ApInfo, ApplyStatus, FunctionAttribute};
@@ -35,8 +34,11 @@ struct Alpha<'a, 'r> {
 }
 
 impl Alpha<'_, '_> {
+    /// The arity of a callee, read and not asked for: OCaml no longer has this
+    /// pass and asks where it lowers the call (`call_info_of_apply`,
+    /// lam_compile.ml:97-109). Cost: `get_arity`'s.
     fn arity(&mut self, a: &LamArena, lam: Lam) -> Arity {
-        get_arity_with_external_arity(a, self.meta, lam, self.external_arity)
+        get_arity(a, &self.meta.ident_tbl, lam, Query::Read, self.external_arity)
     }
 
     fn simpl_list(&mut self, a: &mut LamArena, xs: &[Lam]) -> smallvec::SmallVec<[Lam; 8]> {

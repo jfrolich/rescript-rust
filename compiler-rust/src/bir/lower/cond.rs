@@ -23,12 +23,17 @@ pub(super) enum Kind {
 /// The variable the branches of a conditional assign.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Target {
-    /// Rows R4 and R5, and a short circuit that is not declared or assigned.
+    /// Rows R4 and R5, and an `||` that is not declared or assigned.
     None,
     /// Row R1: the result the conditional creates.
     Result(VarId),
     /// Rows R2 and R3: the variable of the continuation.
     Given(VarId),
+    /// The result of an `&&`, created after the operands. This slot holds its
+    /// declaration, before the statements of the left operand
+    /// (compiler/core/lam_compile.ml:1293). The result of an `||` is declared
+    /// after them (1331-1336).
+    First(u32),
 }
 
 /// The operands of a conditional or short circuit, saved while its children
@@ -46,7 +51,8 @@ pub(super) struct Conditional {
 }
 
 /// Where the output of a conditional starts and where its head slot is. The
-/// declaration slot, when there is one, is the slot before the head.
+/// declaration slot, when there is one, is the slot before the head, or that of
+/// `Target::First`.
 #[derive(Clone, Copy)]
 struct Parts {
     start: u32,
@@ -74,6 +80,9 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             (_, Cont::Assign(target)) => (Target::Given(target), false),
             (Kind::If, Cont::Effect(_)) => (Target::None, false),
             // 3.7: the result of a short circuit is created after its operands.
+            (Kind::And, Cont::Value(_) | Cont::Effect(_)) if !returns => {
+                (Target::First(self.statements.reserve()), false)
+            }
             (Kind::And | Kind::Or, Cont::Value(_) | Cont::Effect(_)) => (Target::None, !returns),
         };
         Ok(Conditional {
@@ -87,12 +96,12 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     }
 
     /// The continuation the branches are probed in (3.6, "The new lowering";
-    /// 3.7 for the right operand of a short circuit). Constant.
+    /// 3.7 for the right operand of a short circuit). Cost: O(1), one match.
     fn branch_cx(cx: Cx, conditional: &Conditional) -> Cx {
         let cont = match (conditional.kind, conditional.target, cx.cont) {
             (_, _, Cont::Effect(Tail::Return(_))) => cx.cont,
             (Kind::If, Target::Result(target) | Target::Given(target), _) => Cont::Assign(target),
-            (Kind::If, Target::None, _) => Cont::Effect(Tail::No),
+            (Kind::If, Target::None | Target::First(_), _) => Cont::Effect(Tail::No),
             (Kind::And | Kind::Or, _, _) => Cont::Value(Tail::No),
         };
         Cx {
@@ -147,10 +156,11 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 self.statements.reserve();
             }
             self.statements.reserve();
-            out.stmts = self.statements.since(Span {
-                start: out.stmts.start,
-                len: 0,
-            });
+            let start = match conditional.target {
+                Target::First(slot) => slot,
+                _ => out.stmts.start,
+            };
+            out.stmts = self.statements.since(Self::from(start));
             return Probed::Out(out);
         }
         let Probed::Out(mut out) = child else {
@@ -207,7 +217,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         }
         let and = conditional.kind == Kind::And;
         if !matches!(cx.cont, Cont::Effect(Tail::Return(_))) {
-            return self.short_circuit(cx, and, parts, test, yes);
+            return self.short_circuit(cx, conditional.target, and, parts, test, yes);
         }
         // 3.7, C:3187 compile_short_circuit_return_output: the If rule with
         // a constant branch; no L node is built.
@@ -265,7 +275,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 let no = self.run(assign, no);
                 self.assigning_conditional(cx.cont, parts, test, target, yes, no)
             }
-            (_, Target::None) => {
+            (_, Target::None | Target::First(_)) => {
                 unreachable!("a value, declared or assigned conditional has a target")
             }
         }
@@ -597,7 +607,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     }
 
     /// `E(branch)` as a run (C:4875 compiled_to_effect_block), or nothing for
-    /// a free branch whose value has no effect (E:15). Cost: one step per
+    /// a free branch whose value has no effect (B:102). Cost: one step per
     /// deferred part of the branch, which is consumed here, plus J-M14 or the
     /// nodes of a strict value released.
     fn effect_run(&mut self, cx: Cx, branch: Probed<B>) -> Option<Span> {
@@ -669,70 +679,8 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     ) -> Probed<B> {
         let yes = self.run(cx, yes);
         let no = self.run(cx, no);
-        if matches!(cx.cont, Cont::Effect(Tail::Return(Ret::Named { loop_: Some(_), .. }))) {
-            return self.tail_return_conditional(parts, test, yes, no);
-        }
         self.if_output(parts, test, yes, no);
         Probed::Out(self.output(parts.start, None, Finished::False))
-    }
-
-    /// R6: O(consumed statements), with the fallthrough run kept in place.
-    /// Unlike R5, do not discard unit returns or fold non-free return tails.
-    /// A unit return exits the loop; falling through repeats it.
-    fn tail_return_conditional(&mut self, parts: Parts, test: B::E, yes: Span, no: Span) -> Probed<B> {
-        let conjunction = self.js.kind(&self.arena, B::of(&test)) == row::Kind::Bin
-            && self.js.aux(&self.arena, B::of(&test)) == BinOp::And as u8;
-        let continues = self.statements.last(yes).is_some_and(|s| self.js.stmt_kind(&self.arena, s) == row::Kind::Continue);
-        let terminal = self.statements.last(no).is_some_and(|s| matches!(self.js.stmt_kind(&self.arena, s), row::Kind::Return | row::Kind::Throw | row::Kind::Break));
-        if conjunction && continues && terminal {
-            let then_ = self.merge_tail_guard(no);
-            let empty = self.js.list(&mut self.arena, 0, std::iter::empty());
-            let else_ = self.js.block_of(&mut self.arena, empty);
-            let condition = self.js.not(&mut self.arena, test);
-            let statement = self.js.if_blocks(&mut self.arena, condition, then_, else_);
-            self.place(parts.head, statement);
-        } else {
-            self.if_in_place(parts.head, test, yes, no);
-            let prelude = Span { start: parts.start, len: parts.head - parts.start };
-            if self.statements.first(prelude).is_some() { self.block_statement(parts.head); }
-        }
-        self.unnest(parts.start);
-        Probed::Out(self.output(parts.start, None, Finished::False))
-    }
-
-    /// R6 guard merge (legacy merge_terminal_guard_fallthrough_else): O(s)
-    /// consumed statements; inspect the leading guard and terminal endpoints.
-    fn merge_tail_guard(&mut self, run: Span) -> B::S {
-        let merge = match self.statements.first_single_slot(run) {
-            Some((slot, guard)) => {
-                let merges = self.js.stmt_kind(&self.arena, guard) == row::Kind::If
-                    && self.js.branch_last_kind(&self.arena, guard, true).is_none()
-                    && matches!(
-                        self.js.branch_last_kind(&self.arena, guard, false),
-                        Some(row::Kind::Return | row::Kind::Throw | row::Kind::Break | row::Kind::Continue)
-                    );
-                merges.then_some(slot)
-            }
-            None => None,
-        };
-        // The guard is not the last statement of the run: its slot holds one
-        // statement, so the slots tell.
-        let merge = merge.filter(|&slot| self.statements.last_slot(run) != Some(slot));
-        if let Some(slot) = merge {
-            let guard = self.statements.take(slot);
-            let (condition, then_, empty) = self.js.take_if(&mut self.arena, guard);
-            if let Some(empty) = empty {
-                self.js.release_stmt(&mut self.arena, empty);
-            }
-            let rest = self.statements.take_list(&mut self.js, &mut self.arena, run);
-            let else_ = self.js.block_of(&mut self.arena, rest);
-            let statement = self.js.if_blocks(&mut self.arena, condition, then_, else_);
-            let list = self.js.list(&mut self.arena, 1, std::iter::once(statement));
-            self.js.block_of(&mut self.arena, list)
-        } else {
-            let list = self.statements.take_list(&mut self.js, &mut self.arena, run);
-            self.js.block_of(&mut self.arena, list)
-        }
     }
 
     /// Section 3.7 outside a return continuation: C:2918
@@ -742,6 +690,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     fn short_circuit(
         &mut self,
         cx: Cx,
+        declared: Target,
         and: bool,
         parts: Parts,
         left: B::E,
@@ -793,7 +742,11 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     LetKind::Strict
                 };
                 let statement = self.js.declare(&mut self.arena, kind, target, Some(default));
-                self.statements.fill(parts.head - 1, statement);
+                let slot = match declared {
+                    Target::First(slot) => slot,
+                    _ => parts.head - 1,
+                };
+                self.statements.fill(slot, statement);
                 EMPTY
             }
         };

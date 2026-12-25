@@ -103,5 +103,13 @@ tests/js_output_parity/fixtures/recursive_modules.res
 tests/js_output_parity/fixtures/dead_declarations_in_tests.res	
 tests/js_output_parity/fixtures/relative_external_exports.res	
 tests/js_output_parity/fixtures/required_modules	
+tests/js_output_parity/fixtures/imports_of_unread_elements.res
+tests/js_output_parity/fixtures/tail_conditionals.res	
+tests/js_output_parity/fixtures/loop_labels_in_functions.res	
+tests/js_output_parity/fixtures/recursive_group_heads.res	
+tests/js_output_parity/fixtures/exception_arm_labels.res	
 tests/js_output_parity/fixtures/abbreviated_external_types.res	
 tests/js_output_parity/fixtures/external_of_unit_in_an_interface	
+tests/js_output_parity/fixtures/compile_order.res	
+tests/js_output_parity/fixtures/reserved_names.res	
+tests/js_output_parity/fixtures/called_function_literal.res	

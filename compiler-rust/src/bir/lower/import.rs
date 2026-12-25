@@ -22,6 +22,15 @@ pub(super) struct Storage {
     asked: Vec<bool>,
     /// The same modules by name: a dynamic import has an import of its own.
     asked_names: std::collections::HashSet<Ident>,
+    /// The entries of the module list that a runtime module and a module the
+    /// source names share, both referenced: the kept one and the other
+    /// (`State::modules`, `State::keep_first_named`).
+    pub(super) shared: Vec<[ImportId; 2]>,
+    /// The nodes `State::keep_first_named` has yet to pass.
+    pending: Vec<crate::bir::NodeId>,
+    /// Steps of `State::register` and `State::note_asked`.
+    #[cfg(test)]
+    steps: usize,
 }
 
 impl<B: super::js_stmt::JsStmt> State<'_, B> {
@@ -178,6 +187,10 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// unless a dynamic import did before. O(1), with a hash of the name only
     /// the first time.
     pub(super) fn note_asked(&mut self, module: ImportId) {
+        #[cfg(test)]
+        {
+            self.import_storage.steps += 1;
+        }
         let asked = &mut self.import_storage.asked;
         if asked.len() <= module.index() {
             asked.resize(self.arena.pools.j_modules.len(), false);
@@ -200,19 +213,94 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         if modules.peek().is_none() {
             return;
         }
-        let mut known: std::collections::HashMap<Ident, ImportId> = self.arena.pools.j_modules.iter()
+        // By name and by whether the compiler asks for it: a module of the
+        // unit's own can have the name of a runtime module.
+        let key = |module: &crate::js_ir::ModuleId| (module.id, matches!(module.kind, crate::js_ir::Kind::Runtime));
+        let mut known: std::collections::HashMap<(Ident, bool), ImportId> = self.arena.pools.j_modules.iter()
             .enumerate()
-            .map(|(at, module)| (module.id, ImportId(at as u32)))
+            .map(|(at, module)| (key(module), ImportId(at as u32)))
             .collect();
+        #[cfg(test)]
+        {
+            self.import_storage.steps += known.len();
+        }
         for module in modules {
-            let import = *known.entry(module.id).or_insert_with(|| self.add_import_module(module.clone()));
+            let import = *known.entry(key(module)).or_insert_with(|| self.add_import_module(module.clone()));
             self.note_asked(import);
         }
     }
 
+    /// Of two entries that are one file, the module as the source names it and
+    /// as the compiler asks for it, the one the program refers to first stays
+    /// in the list `modules` (js_fold_basic.ml:31-49 adds to a set that keeps
+    /// the first). They print alike, under the name the replay gave, but a
+    /// runtime module counts as pure and any other as its `.cmj` says
+    /// (lam_compile_env.ml:131-145); the ones the compiler asks for are pure.
+    ///
+    /// Cost: nothing in a unit without such a pair (`Storage::shared`); per
+    /// pair, one step per node of the finished program up to the first
+    /// reference, and one per imported module when the entry changes.
+    pub(super) fn keep_first_named(&mut self, root: crate::bir::NodeId, modules: &mut [ImportId], printed: &mut crate::emit::Printed) {
+        for at in 0..self.import_storage.shared.len() {
+            let [kept, other] = self.import_storage.shared[at];
+            if self.first_named(root, kept) == self.arena.pools.j_modules[kept.index()].kind {
+                continue;
+            }
+            *modules.iter_mut().find(|import| **import == kept).expect("the kept entry is in the list") = other;
+            printed.modules[other.index()] = printed.modules[kept.index()];
+            for import in &mut self.arena.js_scope.as_mut().expect("lowering scope").printed_import {
+                if *import == kept {
+                    *import = other;
+                }
+            }
+        }
+        self.import_storage.shared.clear();
+    }
+
+    /// The kind of the first static reference in the program `root` to a module
+    /// of the name of `import`, itself no external module, in the order it is
+    /// printed in; `Some(value)` is one to `Primitive_option`
+    /// (js_fold_basic.ml:44). Cost: one step per node up to it.
+    fn first_named(&mut self, root: crate::bir::NodeId, import: ImportId) -> crate::js_ir::Kind {
+        use crate::js_ir::Kind;
+        let id = self.arena.pools.j_modules[import.index()].id;
+        let is_option = id.name() == "Primitive_option";
+        let mut pending = std::mem::take(&mut self.import_storage.pending);
+        pending.push(root);
+        let found = loop {
+            let node = pending.pop().expect("both entries are referenced");
+            #[cfg(test)]
+            {
+                self.import_storage.steps += 1;
+            }
+            let view = self.arena.view(node);
+            match view {
+                crate::bir::View::JQualified { module, .. } => {
+                    let module = &self.arena.pools.j_modules[module.index()];
+                    if module.id == id && !module.dynamic_import && !matches!(module.kind, Kind::External { .. }) {
+                        break module.kind.clone();
+                    }
+                }
+                crate::bir::View::JOptional { .. } if is_option && self.arena.nodes[node.index()].aux() == 0 => break Kind::Runtime,
+                _ => {}
+            }
+            pending.extend((0..view.child_count()).rev().map(|child| view.child_at(child)));
+        };
+        pending.clear();
+        self.import_storage.pending = pending;
+        found
+    }
+
+    /// Register the modules that the source names, after every module that was
+    /// asked for. Cost: `register`'s.
+    pub(super) fn register_mentioned(&mut self, modules: Option<&ahash::AHashSet<crate::js_ir::ModuleId>>) {
+        self.asked_modules = self.registered_modules.len();
+        self.register(modules.into_iter().flatten());
+    }
+
     /// X: external_module_id / compile_import. O(1) amortized plus module
     /// spelling bytes; source imports and J module metadata stay index-aligned.
-    fn add_import_module(&mut self, module: crate::js_ir::ModuleId) -> ImportId {
+    pub(super) fn add_import_module(&mut self, module: crate::js_ir::ModuleId) -> ImportId {
         let id = ImportId(self.arena.pools.imports.len() as u32);
         let path = self.arena.intern_text(module.id.name());
         self.arena.pools.imports.push(crate::bir::Import {
@@ -447,18 +535,24 @@ mod tests {
     /// The first to ask for a module decides whether its import is static
     /// (compiler/core/lam_compile_env.ml:86-100), a pass before the lowering
     /// included. The module is `M`, and `x` a member of it whose value is
-    /// dropped.
+    /// dropped, or the function of a call in a function that is dropped.
     #[test]
     fn the_first_to_ask_for_a_module_decides_how_it_is_imported() {
         use crate::lambda::lam_compat::FieldDbgInfo;
         let id = Ident::create_persistent("M");
         let of_passes = [crate::js_ir::ModuleId { id, kind: crate::js_ir::Kind::Ml, dynamic_import: false }];
-        for (member_first, registered, dynamic) in [(true, &[][..], false), (false, &[], true), (false, &of_passes, false), (true, &of_passes, false)] {
+        let orders = [(true, &[][..], false), (false, &[], true), (false, &of_passes, false), (true, &of_passes, false)];
+        for (called, (member_first, registered, dynamic)) in [false, true].into_iter().flat_map(|called| orders.map(|order| (called, order))) {
             let mut resolver = crate::js_ir::ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
             resolver.set_module_path_override("M", "./M.res.js".into());
             let mut a = LamArena::new();
             let module = a.global_module(id);
-            let member = a.prim_raw(Primitive::Pfield(0, FieldDbgInfo::Module { name: "x".into() }), &[module], LamLoc::NONE);
+            let mut member = a.prim_raw(Primitive::Pfield(0, FieldDbgInfo::Module { name: "x".into() }), &[module], LamLoc::NONE);
+            if called {
+                let argument = a.unit();
+                let call = a.apply_raw(member, &[argument], crate::lambda::ApInfo { loc: LamLoc::NONE, status: crate::lambda::ApplyStatus::Na });
+                member = a.function_(1, &[Ident::new("p", 7, crate::ident::IdentFlags::NONE)], call, Default::default(), LamLoc::NONE);
+            }
             let import = a.prim_raw(Primitive::Pimport(Box::new(ImportSource::ImportModule { module_: id, path: vec!["y".into()] })), &[], LamLoc::NONE);
             let (first, second) = if member_first { (member, import) } else { (import, member) };
             let (again, end) = (a.prim_raw(Primitive::Pimport(Box::new(ImportSource::ImportModule { module_: id, path: vec![] })), &[], LamLoc::NONE), a.unit());
@@ -467,9 +561,66 @@ mod tests {
             let root = a.seq_raw(first, rest);
             let input = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
             let lowered = crate::bir::lower::lower_with(input, crate::bir::lower::Options { resolver: Some(&resolver), registered, ..Default::default() }).unwrap();
-            let found: Vec<_> = lowered.registered_modules.iter().map(|module| (module.id.name().to_owned(), module.dynamic_import)).collect();
-            assert_eq!(found, [("M".to_owned(), dynamic)], "member_first={member_first} registered={}", registered.len());
-            assert_eq!(lowered.name_imports.len(), usize::from(!dynamic));
+            let found: Vec<_> = lowered.modules.iter().map(|import| &lowered.program.arena.pools.j_modules[import.index()]).map(|module| (module.id.name().to_owned(), module.dynamic_import)).collect();
+            assert_eq!(found, [("M".to_owned(), dynamic)], "called={called} member_first={member_first} registered={}", registered.len());
+        }
+    }
+
+    #[test]
+    fn registering_a_module_takes_a_constant_number_of_steps() {
+        let steps = |n: usize| {
+            let mut a = LamArena::new();
+            let root = a.unit();
+            let input = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
+            let mut state: State<'_> = State::new(input.into_imported());
+            let modules: Vec<_> = (0..n).map(|i| crate::js_ir::ModuleId {
+                id: Ident::create_persistent(format!("M{i}")), kind: crate::js_ir::Kind::Ml, dynamic_import: false,
+            }).collect();
+            state.register(&modules);
+            state.register(&modules);
+            assert_eq!(state.registered_modules.len(), n);
+            state.import_storage.steps
+        };
+        // Twice one step per module, and one per module known at the second.
+        assert_eq!((steps(1_000), steps(10_000)), (3_000, 30_000));
+    }
+
+    /// A program ten thousand deep, to the left and to the right, with the
+    /// first reference at the start (few steps) or at the end (one per node).
+    #[test]
+    fn the_first_reference_to_a_module_is_found_in_one_step_per_node_before_it() {
+        use super::super::js::Js;
+        use crate::js_ir::{Kind, ModuleId};
+        let steps = |depth: usize, left: bool, early: bool| {
+            let mut a = LamArena::new();
+            let root = a.unit();
+            let input = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
+            let mut state: State<'_> = State::new(input.into_imported());
+            let id = Ident::create_persistent("M");
+            let [own, runtime] = [Kind::Ml, Kind::Runtime].map(|kind| state.add_import_module(ModuleId { id, kind, dynamic_import: false }));
+            let (first, last) = if early { (own, runtime) } else { (runtime, own) };
+            let node = |state: &mut State<'_>, at: usize| {
+                if at == 0 && early { state.js.qualified(&mut state.arena, first, None) }
+                else if at + 1 == depth { state.js.qualified(&mut state.arena, if early { last } else { first }, None) }
+                else { state.js.undefined(&mut state.arena, false) }
+            };
+            let order: Vec<usize> = if left { (0..depth).collect() } else { (0..depth).rev().collect() };
+            let mut whole = node(&mut state, order[0]);
+            for &at in &order[1..] {
+                let next = node(&mut state, at);
+                whole = if left { state.js.seq(&mut state.arena, whole, next) } else { state.js.seq(&mut state.arena, next, whole) };
+            }
+            let root = crate::bir::NodeId(state.js.id(&state.arena, crate::bir::j::rows::Rows::of(&whole)));
+            let found = state.first_named(root, own);
+            assert_eq!(found, if early { Kind::Ml } else { Kind::Runtime });
+            state.js.release(&mut state.arena, whole);
+            state.import_storage.steps
+        };
+        for depth in [1_000, 10_000] {
+            assert_eq!(steps(depth, false, true), 2);
+            assert_eq!(steps(depth, true, true), depth);
+            assert_eq!(steps(depth, false, false), 2 * depth - 1);
+            assert_eq!(steps(depth, true, false), 2 * depth - 1);
         }
     }
 
@@ -504,8 +655,9 @@ mod tests {
             let root = a.let_(LetKind::Strict, local, value, exports);
             let input = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
             let lowered = crate::bir::lower::lower_with(input, crate::bir::lower::Options { resolver: Some(&resolver), mentioned: Some(&mentioned), ..Default::default() }).unwrap();
-            assert_eq!(lowered.registered_modules.len(), 1, "{form}");
-            assert_eq!(lowered.name_imports.len(), usize::from(!matches!(form, "import" | "pure")), "{form}");
+            let modules = &lowered.program.arena.pools.j_modules;
+            let named = |dynamic| lowered.modules.iter().filter(|import| modules[import.index()].id == id && modules[import.index()].dynamic_import == dynamic).count();
+            assert_eq!((named(true), named(false)), match form { "pure" => (0, 0), "import" => (1, 0), _ => (0, 1) }, "{form}");
             let names: Vec<_> = lowered.program.arena.vars.printed.iter().flatten().map(|name| name.to_string()).collect();
             assert!(names.contains(&name.to_owned()), "{form}: {names:?}");
         }
@@ -530,7 +682,7 @@ mod tests {
         assert_eq!(state.source_steps, 1);
         assert_eq!(state.primitive_steps, 10_001);
         let lowered = state.complete(Cx::value(), out);
-        assert_eq!(lowered.registered_modules.len(), 1);
+        assert_eq!(lowered.modules.len(), 1);
         lowered
             .program
             .arena

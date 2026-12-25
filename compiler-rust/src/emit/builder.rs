@@ -29,7 +29,7 @@
 //! | `Number`, `Str` | yes | yes | yes | yes |
 //! | `Bool`, `Undefined` | yes | yes | no | yes |
 //! | `Null` | yes | yes | no | no |
-//! | `Bin` | not `=`, and both. `STRICT` reads the right operand of `**`, `/` and `%` as a literal instead (E:15): an integer that is not zero (any integer for `**`); any float; a bigint whose digits are not `0` (for `**`: with the positive sign); nothing else | not `=`, the node is `PURE`, and both | no | no |
+//! | `Bin` | not `=`, and both; the right operand of `**`, `/` and `%` is read as a literal instead (js_analyzer.ml:134): an integer that is not zero (any integer for `**`); any float; a bigint whose digits are not `0` (for `**`: with the positive sign); nothing else | not `=`, the node is `PURE`, and both | no | no |
 //! | `Not`, `Bnot`, `Typeof`, `IsNullish` | operand | operand | no | no |
 //! | `In` | both | no | no | no |
 //! | `StrAppend` | both | both | no | no |
@@ -81,7 +81,7 @@ const LITERAL: u16 =
 const FLOAT_ZERO_TEXT: u32 = 1;
 
 /// `PURE` and `STRICT`, which a node of the table takes from its operands
-/// alike (except `Bin`'s `STRICT`).
+/// alike.
 pub(super) const PURITY: u16 = flag::PURE | flag::STRICT;
 
 /// `HAS_FUN`, `SEAL`, `HAS_GLOBAL` and `JSX`: what a node holds when an
@@ -138,9 +138,9 @@ pub(super) fn nests(parent: Row, operand: Row) -> bool {
     }
 }
 
-/// E:15 `js_expr_no_side_effects` of `**`, `/` and `%`: the right operand
-/// read as a literal (the table in the header). O(1).
-fn strict_divisor(op: BinOp, right: Row) -> bool {
+/// Whether `**`, `/` or `%` cannot throw on a bigint (js_analyzer.ml:134): the
+/// right operand read as a literal (the table in the header). O(1).
+fn safe_divisor(op: BinOp, right: Row) -> bool {
     if right.kind != Kind::Number {
         return false;
     }
@@ -159,20 +159,16 @@ fn bin_flags(op: BinOp, left: Row, right: Row) -> u16 {
     if op == BinOp::Eq {
         return flags;
     }
-    let pure = left.has(flag::PURE) && right.has(flag::PURE);
-    if pure {
-        flags |= flag::PURE;
+    let right_is_pure = if matches!(op, BinOp::Pow | BinOp::Div | BinOp::Mod) {
+        safe_divisor(op, right)
+    } else {
+        right.has(flag::PURE)
+    };
+    if left.has(flag::PURE) && right_is_pure {
+        flags |= PURITY;
         if left.has(flag::DELAY_SAFE) && right.has(flag::DELAY_SAFE) {
             flags |= flag::DELAY_SAFE;
         }
-    }
-    let strict_right = if matches!(op, BinOp::Pow | BinOp::Div | BinOp::Mod) {
-        strict_divisor(op, right)
-    } else {
-        right.has(flag::STRICT)
-    };
-    if left.has(flag::STRICT) && strict_right {
-        flags |= flag::STRICT;
     }
     flags
 }
@@ -318,6 +314,9 @@ pub(crate) struct Builder<'a> {
     pub(super) raws: Vec<Raw<'a>>,
     /// The spelling of each float literal, by its row's payload less two.
     floats: Vec<&'a str>,
+    /// The numbers with a comment, as (`node_id`, the lowering's id of the
+    /// comment), sorted by the first, since ids ascend.
+    pub(super) comments: Vec<(u32, u32)>,
     /// Whether the hole of each piece was printed. Written by the text pass and
     /// kept.
     pub(super) seen: Vec<bool>,
@@ -391,6 +390,7 @@ pub(crate) struct Storage {
     pool: Vec<Option<S<'static>>>,
     raws: Vec<Raw<'static>>,
     floats: Vec<&'static str>,
+    comments: Vec<(u32, u32)>,
     members: Vec<(Property<'static>, u8, u32)>,
     spliced: Vec<Statement<'static>>,
     parts: Vec<Expression<'static>>,
@@ -483,6 +483,7 @@ impl<'a> Builder<'a> {
             pool: recycle(storage.pool),
             raws: recycle(storage.raws),
             floats: recycle(storage.floats),
+            comments: storage.comments,
             members: recycle(storage.members),
             spliced: recycle(storage.spliced),
             parts: recycle(storage.parts),
@@ -512,6 +513,7 @@ impl<'a> Builder<'a> {
             pool: recycle(self.pool),
             raws: recycle(self.raws),
             floats: recycle(self.floats),
+            comments: self.comments,
             members: recycle(self.members),
             spliced: recycle(self.spliced),
             parts: recycle(self.parts),
@@ -540,6 +542,7 @@ impl<'a> Builder<'a> {
         self.omitted.clear();
         self.raws.clear();
         self.floats.clear();
+        self.comments.clear();
         self.bells = 0;
         self.qualified = false;
         self.spliced.clear();
@@ -760,6 +763,25 @@ impl<'a> Builder<'a> {
                 self.attach(expr, row(num::FLOAT, payload))
             }
         }
+    }
+
+    /// `number`, which was just made, with the comment `id`: `/* A */0` is not
+    /// `0` to OCaml's `=`, and prints as it. O(1).
+    pub fn commented(&mut self, mut number: J<'a>, id: u32) -> J<'a> {
+        let node = number.expr.node_id().index();
+        assert!(number.row.kind == Kind::Number && node + 1 == self.rows.len(), "a comment of no new number");
+        number.row.flags |= flag::COMMENT;
+        self.rows[node] = number.row;
+        self.comments.push((node as u32, id));
+        number
+    }
+
+    /// The id of the comment of a number that has one. O(log of the numbers
+    /// with one).
+    pub(super) fn comment_of(&self, number: &Expression<'a>) -> u32 {
+        let node = number.node_id().index() as u32;
+        let at = self.comments.binary_search_by_key(&node, |comment| comment.0).expect("the comment of a number");
+        self.comments[at].1
     }
 
     /// The spelling of the float literal `row`: `1.50` is not `1.5` to OCaml's
@@ -1033,7 +1055,8 @@ impl<'a> Builder<'a> {
         // With its semantic ids: a reference is printed through its
         // reference id, which a plain clone leaves out.
         let expr = leaf.clone_in_with_semantic_ids(self.ast.allocator());
-        self.attach(expr, row)
+        let copy = self.attach(expr, row);
+        if row.has(flag::COMMENT) { self.commented(copy, self.comment_of(leaf)) } else { copy }
     }
 
     /// A copy of a chain of member reads (the lowering's
@@ -1515,7 +1538,8 @@ impl<'a> Builder<'a> {
     /// rows of the nodes above a replaced reference the facts the rules
     /// read are not written again: the lowering replaces a strictly pure
     /// reference by a strictly pure expression after the last rule that
-    /// reads them ran. The flags a node holds when an operand holds them
+    /// reads them ran. (One can be out of date then, to the safe side: a
+    /// division is pure once its divisor is a literal.) The flags a node holds when an operand holds them
     /// (`HAS_FUN`, `SEAL`, `HAS_GLOBAL`) are written: what replaces a
     /// reference can be a reference to a JavaScript global, and the
     /// replay's descent, which runs after the fold, is pruned by the flag

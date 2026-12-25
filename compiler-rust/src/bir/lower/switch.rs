@@ -59,7 +59,7 @@ pub(super) struct Plan<E> {
 
 impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// C: compile_switch_*_block_inner. O(c + compared nodes), apart from
-    /// fingerprint indexing. General string switches queue their default first.
+    /// fingerprint indexing. The children come in the order of `switch_bodies`.
     pub(super) fn integer_switch(
         &mut self,
         cx: Cx,
@@ -619,8 +619,19 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         }
     }
 
-    /// C: compile_switch_*_block_inner: scrutinee V, then default/groups in
-    /// reference order.
+    /// The place of the body that is child `index` of the walk among the cases
+    /// from 1 on, the default after them: `switch_bodies` turned round. O(1).
+    fn switch_place(plan: &Plan<B::E>, index: usize) -> usize {
+        let cases = plan.groups.bodies.len as usize;
+        let at = match (plan.default, index) {
+            (Some(_), 1) => return cases + 1,
+            (Some(_), _) => index - 1,
+            (None, _) => index,
+        };
+        if plan.form == Form::General { at } else { cases + 1 - at }
+    }
+
+    /// C: compile_switch_*_block_inner: scrutinee V, then `switch_bodies`.
     /// O(number of groups); no body is offered to the traversal twice.
     pub(super) fn switch_children(&self, cx: Cx, frame: Switch, into: &mut Vec<(Cx, NodeId)>) {
         let plan = self.switch_plan(frame);
@@ -639,15 +650,18 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         self.switch_bodies(plan, body_cx, into);
     }
 
-    /// The default, then the groups, of a printed `switch`; the groups, then
-    /// the default, of an `if` (compiler/core/lam_compile.ml:792-799). Only a
-    /// printed `switch` is a switch context. O(number of groups).
+    /// The bodies in the order OCaml compiles them, which numbers loop labels
+    /// and decides which question for a module is the first: the default, then
+    /// the groups, in an `if` from the last (compiler/core/lam_compile.ml:747,
+    /// 756, 793-796). Only a printed `switch` is a switch context. O(number of
+    /// groups).
     pub(super) fn switch_bodies(&self, plan: &Plan<B::E>, body_cx: Cx, into: &mut Vec<(Cx, NodeId)>) {
         let bodies = self.grouped_bodies(&plan.groups);
+        into.extend(plan.default.map(|n| (body_cx, n)));
         if plan.form == Form::General {
-            into.extend(plan.default.iter().chain(bodies.iter()).map(|&n| (body_cx, n)));
+            into.extend(bodies.iter().map(|&n| (body_cx, n)));
         } else {
-            into.extend(bodies.iter().chain(plan.default.iter()).map(|&n| (body_cx, n)));
+            into.extend(bodies.iter().rev().map(|&n| (body_cx, n)));
         }
     }
 
@@ -683,10 +697,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 self.push_effect_value(value);
             }
             let p = self.switch_plan(frame);
-            // O(1): default-first traversal still writes stable pooled case slots.
-            let index = if p.form == Form::General && p.default.is_some() {
-                if index == 1 { p.groups.bodies.len as usize + 1 } else { index - 1 }
-            } else { index };
+            let index = Self::switch_place(p, index);
             let is_default = index > p.groups.bodies.len as usize;
             let source = if is_default {
                 p.default.unwrap()
@@ -752,7 +763,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         let mut plan = self.switches[frame.0 as usize]
             .take()
             .expect("live switch frame");
-        // switch_child writes stable case slots even for default-first traversal.
+        // switch_child writes the slot of each case, whatever the order of the walk.
         while self.switches.last().is_some_and(Option::is_none) {
             self.switches.pop();
         }
@@ -878,7 +889,9 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 self.statements.fill(slot, declaration);
             }
         }
-        if plan.kind != Kind::Named && matches!(cx.cont, Cont::Effect(Tail::Return(_))) {
+        // `append_output` opens an output that is one block
+        // (compiler/core/js_output.ml:131-137).
+        if plan.kind != Kind::Named && matches!(cx.cont, Cont::Effect(_)) {
             self.unnest(plan.start.start);
         }
         let value = match cx.cont {

@@ -443,7 +443,11 @@ pub(crate) fn type_command_line_open(
     name: &str,
 ) -> TypeModResult<()> {
     let ctx = tctx.type_ctx;
+    // `Env.lookup_module` asks the environment before it looks for a unit
+    // (compiler/ml/env.ml:1114-1136): a module of an earlier open, `Array` of
+    // the Stdlib too, comes before a unit of its name.
     if !name.contains('.')
+        && env.find_module(name).is_err()
         && let Some(pers) = tctx.persistent_env.as_mut()
         && pers.open_module(
             name,
@@ -15193,9 +15197,22 @@ fn type_module_expr_with_alias_inner<'a>(
                             if generative {
                                 (**result).clone()
                             } else {
+                                // A stamp names one module: what was found
+                                // through the parameter while its functor was
+                                // checked is about the parameter's type, so
+                                // the argument is bound under a stamp of its
+                                // own.
+                                let argument = tctx.type_ctx.create_ident(param.name());
+                                let result =
+                                    crate::cmi::persistent_env::substitute_functor_result_module_path(
+                                        result,
+                                        param,
+                                        &Path::pident(argument),
+                                        tctx.type_ctx,
+                                    );
                                 let mut nondep_env = env.clone();
                                 nondep_env.add_module_arg(
-                                    *param,
+                                    argument,
                                     crate::types::decl::ModuleDeclaration {
                                         md_type: arg_mty.clone(),
                                         md_attributes: vec![],
@@ -15203,7 +15220,7 @@ fn type_module_expr_with_alias_inner<'a>(
                                         md_path: None,
                                     },
                                 );
-                                nondep_supertype(tctx.type_ctx, &nondep_env, param, result)
+                                nondep_supertype(tctx.type_ctx, &nondep_env, &argument, &result)
                                     .ok_or_else(|| TypeModError::CannotEliminateDependency {
                                         loc,
                                         mty: functor_mty.clone(),
@@ -16802,7 +16819,7 @@ fn transl_type_extension<'a>(
 
     // OCaml typedecl.ml transl_type_extension rejects incompatible
     // targets before translating any extension constructors.
-    let target_type_decl = Some(env.lookup_type(&path).ok().cloned().unwrap_or_else(|| (*found_decl).clone()));
+    let target_type_decl = Some((*found_decl).clone());
     if let Some(type_decl) = &target_type_decl {
         if !matches!(type_decl.type_kind, crate::types::TypeKind::TypeOpen) {
             return Err(TypeModError::NotExtensibleType { loc, path });

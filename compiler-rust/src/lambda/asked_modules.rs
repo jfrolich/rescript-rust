@@ -15,6 +15,8 @@ type Read<T> = Option<Option<Arc<T>>>;
 /// What the unit read of another module.
 pub(crate) struct AskedModule {
     name: Name,
+    /// `ask` was called for it. A module that was only read is not imported.
+    asked: bool,
     /// The constants it exports.
     pub(crate) constants: Read<AHashMap<String, CmjExportConstant>>,
     /// The arities of its exports.
@@ -47,48 +49,57 @@ pub(crate) struct AskedModules {
 
 impl AskedModules {
     /// `cmj_table_of_module_id ~dynamic_import:false` (lam_compile_env.ml:
-    /// 91-100) for an ML module: the first time, `module` joins `log`. Cost:
-    /// one comparison when `module` is the one asked for last, else `find`'s.
+    /// 91-100) for an ML module: the first time, `module` joins `log`. Called
+    /// where OCaml calls it and nowhere else, see "Where a module is asked for"
+    /// in docs/BACKEND_LOWERING.md. Cost: that of `read`, the first time a push.
     #[inline]
     pub(crate) fn ask(&mut self, module: &Ident) -> &mut AskedModule {
+        self.read(module);
+        let entry = &mut self.modules[self.last as usize];
+        if !entry.asked {
+            entry.asked = true;
+            self.log.push(ModuleId {
+                id: *module,
+                kind: Kind::Ml,
+                dynamic_import: false,
+            });
+        }
+        entry
+    }
+
+    /// What is known of `module`, for a reader that OCaml does not have: it
+    /// imports nothing. Cost: one comparison when `module` is the one read or
+    /// asked for last, else `find`'s.
+    #[inline]
+    pub(crate) fn read(&mut self, module: &Ident) -> &mut AskedModule {
         let name = module.name_atom();
         if self
             .modules
             .get(self.last as usize)
             .is_none_or(|last| last.name != name)
         {
-            self.last = self.find(module, name);
+            self.last = self.find(name);
         }
         &mut self.modules[self.last as usize]
     }
 
     /// Cost: one search by an interned name, whose hash is stored; the first
-    /// time an insertion and two pushes.
-    fn find(&mut self, module: &Ident, name: Name) -> u32 {
+    /// time an insertion and a push.
+    fn find(&mut self, name: Name) -> u32 {
         #[cfg(test)]
         {
             self.searches += 1;
         }
         *self.places.entry(name).or_insert_with(|| {
-            self.log.push(ModuleId {
-                id: *module,
-                kind: Kind::Ml,
-                dynamic_import: false,
-            });
             self.modules.push(AskedModule {
                 name,
+                asked: false,
                 constants: None,
                 arities: None,
                 lambdas: None,
             });
             self.modules.len() as u32 - 1
         })
-    }
-
-    /// Whether `ask` was called for the ML module `module`, which is then in
-    /// `log`. Cost: one search by an interned name.
-    pub(crate) fn has(&self, module: &Ident) -> bool {
-        self.places.contains_key(&module.name_atom())
     }
 }
 
@@ -116,5 +127,19 @@ mod tests {
             let log: Vec<_> = asked.log.iter().map(|module| module.id.name()).collect();
             assert_eq!(log, ["A", "B"]);
         }
+    }
+
+    #[test]
+    fn a_module_that_is_only_read_is_not_logged_until_it_is_asked_for() {
+        let (a, b) = (Ident::create_persistent("A"), Ident::create_persistent("B"));
+        let mut asked = AskedModules::default();
+        asked.read(&a).constants = Some(None);
+        assert!(asked.log.is_empty());
+        asked.ask(&b);
+        assert!(asked.ask(&a).constants.is_some(), "what was read is kept");
+        asked.read(&b);
+        asked.ask(&a);
+        let log: Vec<_> = asked.log.iter().map(|module| module.id.name()).collect();
+        assert_eq!(log, ["B", "A"], "in the order of the questions, not of the reads");
     }
 }

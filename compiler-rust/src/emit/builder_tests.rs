@@ -269,7 +269,7 @@ fn oracle(t: &T) {
     );
     assert_eq!(
         j.row.has(flag::STRICT),
-        crate::lambda::js_exp_make::js_expr_no_side_effects(&a, e),
+        crate::js_ir::build::expression_has_no_side_effects(&a, e),
         "{text}: STRICT"
     );
     let value = sealed(&mut b, j).unwrap();
@@ -372,7 +372,7 @@ fn every_binary_operator_prints_as_the_legacy_printer_prints_it() {
 }
 
 #[test]
-fn the_strict_flag_of_a_division_follows_its_right_operand() {
+fn the_purity_of_a_division_follows_its_right_operand() {
     use BinOp::*;
     for op in [Div, Mod, Pow] {
         for right in [T::Int(0), T::Int(2), T::Float("0."), T::Float("2.5"), n("y")] {
@@ -669,13 +669,16 @@ fn a_warm_builder_allocates_nothing_outside_the_arena() {
 
 #[test]
 fn a_warm_builder_builds_float_literals_without_allocating() {
-    // Warm: the arena chunk, and the tables as a unit like this one left them.
-    let texts = ["1.5", "0.25", "1_000.125", "3.", "1e21", "-0.5", "007.75", "0."];
-    let literals: Vec<Number> =
-        (0..10_000).map(|i| Number::Float(FloatLit { f: texts[i % texts.len()].into() })).collect();
+    // Warm: the arena chunk, and the tables as a unit of as many other
+    // literals, with a text as long, left them.
+    let literals = |texts: [&str; 8]| -> Vec<Number> {
+        (0..10_000).map(|i| Number::Float(FloatLit { f: texts[i % texts.len()].into() })).collect()
+    };
+    let first = literals(["2.5", "9.", "2_000.375", "0.", "1e22", "-0.75", "4.5", "008.5"]);
+    let literals = literals(["1.5", "0.25", "1_000.125", "3.", "1e21", "-0.5", "007.75", "0."]);
     let allocator = Allocator::with_capacity(64 << 20);
     let mut b = Builder::new(&allocator);
-    for literal in &literals {
+    for literal in &first {
         b.number(literal);
     }
     b.clear();

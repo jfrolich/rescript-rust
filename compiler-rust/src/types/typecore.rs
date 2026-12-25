@@ -28983,7 +28983,7 @@ fn pm_is_block_that_cannot_be_undefined(
     }
 }
 
-fn pm_variant_length(ctx: &TypeContext, cstr: &crate::types::ConstructorDescription) -> usize {
+pub(crate) fn pm_variant_length(ctx: &TypeContext, cstr: &crate::types::ConstructorDescription) -> usize {
     match cstr.cstr_kind {
         crate::types::ConstructorKind::Ordinary(reference) => {
             ctx.with_variant_layout(reference.variant, |layout| layout.constructors.len())
@@ -29157,27 +29157,24 @@ impl crate::types::parmatch::Oracle for TypecoreParmatchOracle<'_, '_> {
     }
 }
 
-/// A Parmatch oracle for the translation phase, where only the
-/// environment queries of `le_pat`/`satisfiable` are needed
-/// (translmod.ml:391 `Parmatch.irrefutable`).
+/// A Parmatch oracle for the translation phase: the queries of `le_pat` and
+/// `satisfiable`, which build no pattern of a missing case and warn nothing.
 struct TranslParmatchOracle<'t> {
     ctx: &'t TypeContext,
-    ta: &'t TypedArena,
-    arena: &'t ParseArena,
-    env: &'t Env,
-    persistent_env: &'t mut PersistentEnvSlot,
-    none_type: Option<TypeExprRef>,
-    /// Counter-examples; `irrefutable` builds none.
-    scratch: TypedArena,
+}
+
+/// The oracle queries that only the checks of a match make.
+fn not_in_translation(query: &str) -> ! {
+    crate::misc::fatal_error(&format!("Parmatch.{query} during translation"))
 }
 
 impl crate::types::parmatch::Oracle for TranslParmatchOracle<'_> {
     fn scratch(&self) -> &TypedArena {
-        &self.scratch
+        not_in_translation("scratch")
     }
 
     fn scratch_mut(&mut self) -> &mut TypedArena {
-        &mut self.scratch
+        not_in_translation("scratch")
     }
 
     fn ctx(&self) -> &TypeContext {
@@ -29192,75 +29189,72 @@ impl crate::types::parmatch::Oracle for TranslParmatchOracle<'_> {
 
     fn variant_constructors(
         &mut self,
-        env: EnvRef,
-        ty: TypeExprRef,
+        _env: EnvRef,
+        _ty: TypeExprRef,
     ) -> Vec<crate::types::ConstructorDescription> {
-        let env = pm_pattern_env(self.ctx, env);
-        pm_variant_constructors(self.ctx, &env, self.persistent_env, ty)
+        not_in_translation("variant_constructors")
     }
 
     fn type_shape(
         &mut self,
-        env: EnvRef,
-        ty: TypeExprRef,
-        always: bool,
+        _env: EnvRef,
+        _ty: TypeExprRef,
+        _always: bool,
     ) -> crate::types::parmatch::TypeShape {
-        let env = pm_pattern_env(self.ctx, env);
-        pm_type_shape(self.ctx, &env, self.persistent_env, ty, always)
+        not_in_translation("type_shape")
     }
 
-    fn create_ident(&mut self, name: &str) -> Ident {
-        self.ctx.create_ident(name)
+    fn create_ident(&mut self, _name: &str) -> Ident {
+        not_in_translation("create_ident")
     }
 
     fn close_variant(&mut self, _env: EnvRef, _pat_env: EnvRef, _ty: TypeExprRef) {
-        crate::misc::fatal_error("Parmatch.close_variant during translation")
+        not_in_translation("close_variant")
     }
 
-    fn warn(&mut self, _loc: LocIdx, _warning: crate::types::parmatch::ParmatchWarning) {}
+    fn warn(&mut self, _loc: LocIdx, _warning: crate::types::parmatch::ParmatchWarning) {
+        not_in_translation("warn")
+    }
 
     fn is_active(&self, _warning: &crate::types::parmatch::ParmatchWarning) -> bool {
-        false
+        not_in_translation("is_active")
     }
 
-    fn is_ghost(&self, loc: LocIdx) -> bool {
-        self.arena.loc_ghost(loc)
+    fn is_ghost(&self, _loc: LocIdx) -> bool {
+        not_in_translation("is_ghost")
     }
 
-    fn print_pattern(&mut self, v: &Pattern) -> String {
-        print_counter_example(&self.scratch, self.arena, v)
+    fn print_pattern(&mut self, _v: &Pattern) -> String {
+        not_in_translation("print_pattern")
     }
 
     fn pred(
         &mut self,
         _kind: crate::types::parmatch::PredKind,
-        u: Pattern,
+        _u: Pattern,
         _loc: Option<LocIdx>,
     ) -> Option<Pattern> {
-        Some(u)
+        not_in_translation("pred")
     }
 
     fn wildcard_may_reach_gadt(&mut self, _ty: Option<TypeExprRef>) -> bool {
-        true
+        not_in_translation("wildcard_may_reach_gadt")
     }
 
-    fn is_non_extendable_predef_path(&self, path: &Path) -> bool {
-        !extendable_fragile_match_path(path)
+    fn is_non_extendable_predef_path(&self, _path: &Path) -> bool {
+        not_in_translation("is_non_extendable_predef_path")
     }
 
     fn placeholder_lid(&self) -> LidentIdx {
-        self.arena.push_typecheck_lident("?temp?")
+        not_in_translation("placeholder_lid")
     }
 
     fn none_type(&mut self) -> TypeExprRef {
-        let ctx = self.ctx;
-        *self
-            .none_type
-            .get_or_insert_with(|| ctx.new_type(TypeDesc::Ttuple(Default::default())))
+        not_in_translation("none_type")
     }
 
-    fn is_pat_from_variant_spread(&self, pat: &Attributes) -> bool {
-        pattern_from_variant_spread_attr(self.arena, pat)
+    fn is_pat_from_variant_spread(&self, _attrs: &Attributes) -> bool {
+        not_in_translation("is_pat_from_variant_spread")
     }
 
     fn variant_length(&self, cstr: &crate::types::ConstructorDescription) -> usize {
@@ -29279,14 +29273,7 @@ impl crate::types::parmatch::Oracle for TranslParmatchOracle<'_> {
 }
 
 /// `Parmatch.irrefutable pat` (parmatch.ml:2260), as used by translmod.ml:391.
-pub(crate) fn parmatch_irrefutable(
-    ta: &TypedArena,
-    ctx: &TypeContext,
-    arena: &ParseArena,
-    env: &Env,
-    persistent_env: &mut PersistentEnvSlot,
-    pat: &Pattern,
-) -> bool {
+pub(crate) fn parmatch_irrefutable(ta: &TypedArena, ctx: &TypeContext, pat: &Pattern) -> bool {
     let lowering = crate::types::dict_pattern::Lowering::new(ctx, ta, &[pat]);
     let mut lowered_arena;
     let (ta, pat) = if lowering.is_identity() {
@@ -29297,17 +29284,20 @@ pub(crate) fn parmatch_irrefutable(
         let id = lowering.lower(&mut lowered_arena, id);
         (&lowered_arena, lowered_arena.pattern(id))
     };
-    let oracle = TranslParmatchOracle {
-        ctx,
-        ta,
-        arena,
-        env,
-        persistent_env,
-        none_type: None,
-        scratch: TypedArena::new(),
-    };
-    let mut pm = crate::types::parmatch::Parmatch::new(oracle, ta);
-    pm.irrefutable(pat)
+    crate::types::parmatch::Parmatch::new(TranslParmatchOracle { ctx }, ta).irrefutable(pat)
+}
+
+/// `satisfiable [[p]] [q]` for the match compiler, whose patterns are partly
+/// its own (`source`). Cost: one matrix node per node of both patterns, then
+/// the search, exponential in the nested or-patterns as in OCaml.
+pub(crate) fn parmatch_satisfiable<'a>(
+    ctx: &'a TypeContext,
+    ta: &'a TypedArena,
+    source: &impl crate::types::parmatch::PatSource<'a>,
+    p: &'a Pattern,
+    q: &'a Pattern,
+) -> bool {
+    crate::types::parmatch::Parmatch::new(TranslParmatchOracle { ctx }, ta).satisfiable_beside(source, p, q)
 }
 
 /// Patterns that match every value of their type: wildcards, variables,

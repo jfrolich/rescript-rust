@@ -13,13 +13,13 @@ use crate::js_ir::arena::{
     Block, Expr, ExprKind, JsArena, JsDepsProgram as DepsProgram, JsProgram as Program, Stmt,
     StmtKind, StmtList, VarDecl,
 };
-use crate::js_ir::build::{exp as E, stmt as S};
+use crate::js_ir::build::{exp as E, expression_has_no_side_effects, stmt as S};
 use crate::js_ir::op::{IdentInfo, MutableFlag, UsedStats};
 use crate::js_ir::walk::{Mapper, map_expression_children, map_statement_children};
 use crate::lambda::TagInfo;
 use crate::lambda::lam_compat::LetKind;
 
-use super::js_exp_make::{int_literal, js_expr_no_side_effects};
+use super::js_exp_make::int_literal;
 use super::js_pass_external_shadow::var_may_change;
 
 pub(crate) fn apply_js_flatten_pass(mut deps: DepsProgram) -> DepsProgram {
@@ -60,6 +60,7 @@ fn flatten_and_mark_dead_program(
         id_gen,
         assignable,
         substitution: HashMap::new(),
+        known: Vec::new(),
         written: HashSet::new(),
         jsx_preserve,
     };
@@ -73,6 +74,7 @@ fn flatten_and_mark_dead_program(
     // is not reachable from the second result.
     if !subst.written.is_empty() {
         subst.substitution.clear();
+        subst.known.clear();
         substituted = subst.block_items(&mut program.arena, &block);
     }
     program.block = substituted;
@@ -85,6 +87,9 @@ struct Substitute<'g> {
     /// The variables some `Lassign` assigns (`Lam_stats.assignable`).
     assignable: &'g HashSet<Ident>,
     substitution: HashMap<Ident, Expr>,
+    /// The keys of `substitution`, in the order they were entered: those of a
+    /// function literal are taken out where it ends.
+    known: Vec<Ident>,
     /// The items `x[i]` and `x.f` some assignment writes, for `x` in
     /// `substitution`: not the value they were built with any more. Empty but
     /// for a program that writes to an immutable value through an external.
@@ -121,7 +126,7 @@ impl Mapper for Substitute<'_> {
             && let ExprKind::CamlBlock(items, MutableFlag::Immutable, tag) = j.ek(value)
         {
             let items = j.expr_vec(items);
-            if should_materialize_block_binding_items(j, decl.property, &items, j.tag(tag)) {
+            if should_materialize_block_binding_items(&items, j.tag(tag)) {
                 let mut rewritten_items = Vec::with_capacity(items.len());
                 let mut bindings = Vec::new();
 
@@ -146,6 +151,7 @@ impl Mapper for Substitute<'_> {
                     ExprKind::CamlBlock(rewritten_items, MutableFlag::Immutable, tag),
                 );
                 self.substitution.insert(decl.ident, rewritten_value);
+                self.known.push(decl.ident);
 
                 let new_var = j.var_id(VarDecl {
                     value: Some(rewritten_value),
@@ -235,6 +241,20 @@ impl Mapper for Substitute<'_> {
                 };
                 let id = j.jsx_id(mapped);
                 j.rekind_expr(expr, ExprKind::Jsx(id))
+            }
+            // A block is known inside the function that declares it. OCaml keeps
+            // it (js_pass_flatten_and_mark_dead.ml:176), and a literal that
+            // stands twice (`simplify_and_`, js_exp_make.ml:893-901) then
+            // reads, above its own block, the elements of the other one, which
+            // are not in scope: that program does not run
+            // (`copied_function_blocks`, tests/build_tests).
+            ExprKind::Fun(_) => {
+                let outer = self.known.len();
+                let mapped = map_expression_children(self, j, expr);
+                for ident in self.known.drain(outer..) {
+                    self.substitution.remove(&ident);
+                }
+                mapped
             }
             _ => map_expression_children(self, j, expr),
         }
@@ -328,47 +348,17 @@ impl Substitute<'_> {
     }
 }
 
-fn should_materialize_block_binding_items(
-    j: &JsArena,
-    property: LetKind,
-    items: &[Expr],
-    tag_info: &TagInfo,
-) -> bool {
+fn should_materialize_block_binding_items(items: &[Expr], tag_info: &TagInfo) -> bool {
     // OCaml's substitution pass matches every immutable `Caml_block`
     // with at least two elements, including `Blk_poly_var`, before
     // splitting complex payload fields
-    // (`compiler/core/js_pass_flatten_and_mark_dead.ml:174-221`).
+    // (`compiler/core/js_pass_flatten_and_mark_dead.ml:174-221`), an alias
+    // like any other binding.
     let item_count = match tag_info {
         TagInfo::Record(_) | TagInfo::RecordInlined(_) => tag_info.logical_field_count(),
         _ => items.len(),
     };
-    if item_count < 2 {
-        return false;
-    }
-
-    // Checked-in OCaml snapshots keep alias-bound deep constants inline, while
-    // still materializing Strict/StrictOpt bindings and alias blocks with
-    // computed payloads.
-    !(property == LetKind::Alias
-        && items
-            .iter()
-            .all(|item| is_deep_constant_block_binding_item(j, *item)))
-}
-
-fn is_deep_constant_block_binding_item(j: &JsArena, expr: Expr) -> bool {
-    match j.ek(expr) {
-        ExprKind::Number(_)
-        | ExprKind::Str(_)
-        | ExprKind::TemplateLiteral(_)
-        | ExprKind::Bool(_)
-        | ExprKind::Undefined { .. } => true,
-        ExprKind::OptionalBlock(inner, _) => is_deep_constant_block_binding_item(j, inner),
-        ExprKind::CamlBlock(items, MutableFlag::Immutable, _) => j
-            .exprs(items)
-            .iter()
-            .all(|item| is_deep_constant_block_binding_item(j, *item)),
-        _ => false,
-    }
+    item_count >= 2
 }
 
 fn is_simple_block_binding_item(j: &JsArena, assignable: &HashSet<Ident>, expr: Expr) -> bool {
@@ -571,7 +561,7 @@ fn collect_mark_dead_states_variable(
         None => true,
         Some(value) => {
             collect_mark_dead_states_expression(a, value, states);
-            js_expr_no_side_effects(a, value)
+            expression_has_no_side_effects(a, value)
         }
     };
     let exported = export_set.contains(&decl.ident);
@@ -943,7 +933,7 @@ impl Mapper for Flatten {
                     // are re-entered as statements. A branch whose value is
                     // pure leaves nothing to run.
                     let branch = |this: &mut Self, j: &mut JsArena, e: Expr| {
-                        if crate::js_ir::build::expression_has_no_side_effects(j, e) {
+                        if expression_has_no_side_effects(j, e) {
                             vec![]
                         } else {
                             let s = S::exp(e, j);
@@ -954,7 +944,7 @@ impl Mapper for Flatten {
                     let ifnot = branch(self, j, alternate);
                     let kind = match (ifso.is_empty(), ifnot.is_empty()) {
                         (true, true) => {
-                            if crate::js_ir::build::expression_has_no_side_effects(j, test) {
+                            if expression_has_no_side_effects(j, test) {
                                 StmtKind::Block(j.empty_block())
                             } else {
                                 StmtKind::Exp(test)

@@ -698,6 +698,12 @@ impl Bir {
                 }
             }
         }
+        // `Primitive_option.some(value)`; one that is its value names nothing.
+        if node.op() == Op::JOptional && node.aux() == 0 {
+            if let Some(scope) = &mut self.js_scope {
+                scope.wrapped_option(add);
+            }
+        }
         if self.is_weighted_switch(node) {
             if add {
                 self.weighted_switches += 1;
@@ -810,7 +816,7 @@ impl Bir {
         child_effects: impl Fn(NodeId) -> (bool, bool),
     ) -> (bool, bool) {
         let view = self.view(id);
-        let j_pure = j::facts::purity(self, id, false, |c| child_effects(c).0);
+        let j_pure = j::facts::purity(self, id, |c| child_effects(c).0);
         let all_pure = (0..view.child_count()).all(|i| child_effects(view.child_at(i)).0);
         let no_alloc = (0..view.child_count()).all(|i| child_effects(view.child_at(i)).1);
         let effects = match view {
@@ -964,7 +970,7 @@ impl Bir {
                 flags.0 |= NodeFlags::NO_ALLOC;
             }
             if !matches!(old_node.view(&self.lists), View::Var { .. }) {
-                if let Some(strict) = j::facts::purity(self, id, true, |c| {
+                if let Some(strict) = j::facts::purity(self, id, |c| {
                     matches!(self.view(c), View::Var { .. }) || j::facts::strictly_pure(self, c)
                 }) {
                     flags.0 &= !NodeFlags::STRICT;
@@ -1483,8 +1489,7 @@ impl Bir {
                 }
                 View::Catch { header, .. } => {
                     let old = *self.catch(header);
-                    let label =
-                        u32::try_from(self.pools.next_label).expect("static label overflow");
+                    let label = self.fresh_label(old.label);
                     let params = VarSpan {
                         start: old.params.iter().next().map_or(0, |v| vars[&v].0),
                         len: old.params.len,
