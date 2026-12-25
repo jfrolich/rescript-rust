@@ -749,7 +749,8 @@ impl KeyEncode for crate::lambda::lam_tag_info::RecordTag {
         self.fields.encode(out);
         // The number stands for the names of the labels `fields` leaves out,
         // which are in OCaml's key, and so for the count and the positions.
-        self.sparse.as_ref().map(|sparse| sparse.list).encode(out);
+        // Every tag here is of this unit: nothing is inlined yet.
+        self.sparse.as_ref().map(|sparse| sparse.labels.number).encode(out);
         self.mutable_flag.encode(out);
     }
 }
