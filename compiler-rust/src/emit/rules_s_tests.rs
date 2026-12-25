@@ -466,8 +466,8 @@ fn jm14_an_effect_is_that_of_the_rule_in_use() {
         assert_eq!(new_text(&mut b, &mut pool, list), old_text(block, a), "{t:?}");
     }
     assert!(none > 30, "{none}");
-    // A store without a place of its own takes the pair's; one that has keeps it.
-    for (own, expected) in [(SPAN, Span::new(7, 8)), (Span::new(3, 4), Span::new(3, 4))] {
+    // The place of the pair goes with the pair; a store keeps its own.
+    for own in [SPAN, Span::new(3, 4)] {
         let allocator = Allocator::default();
         let (mut b, mut pool) = (Builder::new(&allocator), Pool::default());
         let mut store = built(&bin(BinOp::Eq, v(1), Int(1)), &mut b, &mut pool);
@@ -477,7 +477,7 @@ fn jm14_an_effect_is_that_of_the_rule_in_use() {
         *pair.expr.span_mut() = Span::new(7, 8);
         let statement = b.effect_rule(pair, &mut pool).expect("a statement");
         let Statement::ExpressionStatement(node) = &statement.stmt else { panic!("a store") };
-        assert_eq!(node.expression.span(), expected);
+        assert_eq!(node.expression.span(), own);
     }
 }
 

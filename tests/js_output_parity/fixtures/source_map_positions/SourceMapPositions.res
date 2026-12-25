@@ -241,3 +241,41 @@ let namedInAlternatives = (a, b) =>
   | (1, _) as whole | (_, 2) as whole => call(whole)
   | _ => call(0)
   }
+
+// A store in a constant `switch` loses its position with the unit it gives,
+// unless the other case needs a statement.
+let cell = ref(0)
+let constantStore = () => {
+  switch 3n {
+  | 3n => cell := 2
+  | _ => ignore(roll())
+  }
+  roll()
+}
+let constantStoreBesideLoop = () => {
+  switch 3n {
+  | 3n => cell := 2
+  | _ =>
+    for _ in 0 to 4 {
+      ignore(roll())
+    }
+  }
+  roll()
+}
+
+// The case a constant `switch` takes keeps the position of its assignment.
+exception Failed(int)
+let constantAssignment = (flag, x) => {
+  let held = if flag {
+    switch call(1) {
+    | _ => call(2)
+    | exception Failed(n) => n
+    }
+  } else {
+    switch `t` {
+    | "" => 2
+    | _ => call(x)
+    }
+  }
+  held + held
+}

@@ -4401,7 +4401,6 @@ impl LambdaCompiler {
 
         let mut block = cond_compiled.prelude;
         block.extend(self.compile_test_assignment_block(
-            result,
             cond_compiled.expr,
             then_block,
             else_block,
@@ -4409,25 +4408,16 @@ impl LambdaCompiler {
         block
     }
 
+    /// `S.if_ cond then_ ~else_` (js_stmt_make.ml:245) of two branches that
+    /// assign one variable: a constant condition is one of the branches as it
+    /// is, with the location its statement carries. Cost: that of `JS::if_`.
     pub(crate) fn compile_test_assignment_block(
         &mut self,
-        result: &Ident,
         cond: Expr,
         then_block: Block,
         else_block: Block,
     ) -> Block {
-        let (cond, then_block, else_block) =
-            normalize_if_assignment_merge_order(&self.j, cond, then_block, else_block);
-        match (
-            self.single_result_assignment(result, &then_block),
-            self.single_result_assignment(result, &else_block),
-        ) {
-            (Some(then_expr), Some(else_expr)) => {
-                let value = JE::cond(cond, then_expr, else_expr, &mut self.j);
-                vec![self.result_assignment(result, value)]
-            }
-            _ => vec![JS::if_(cond, &then_block, &else_block, &mut self.j)],
-        }
+        vec![JS::if_(cond, &then_block, &else_block, &mut self.j)]
     }
 
     /// `S.if_ ~declaration:(kind, id)` (js_stmt_make.ml:245-333) of two
