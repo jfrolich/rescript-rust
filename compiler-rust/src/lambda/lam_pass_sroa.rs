@@ -6,6 +6,9 @@
 //! closures capture bindings, so accesses from nested functions remain
 //! eligible. Analysis is separate from rewriting so a failed eligibility
 //! check cannot partially transform the term.
+//!
+//! `TagInfo::field_at` says which element an access means, for a read and a
+//! write alike. A mutable record always holds all its fields (`SparseFields`).
 
 use crate::context::IdGenerator;
 use crate::ident::Ident;
@@ -14,6 +17,7 @@ use crate::lambda::arena::{Lam, LamArena, Node};
 use crate::lambda::lam_analysis::no_side_effects;
 use crate::lambda::lam_compat::LetKind;
 use crate::lambda::lam_primitive::Primitive;
+use crate::lambda::lam_tag_info::FieldAt;
 use crate::lambda::lam_util::refine_let;
 use crate::parser::ast::MutableFlag;
 
@@ -23,55 +27,49 @@ struct FieldUse {
     written: bool,
 }
 
-/// The direct field access `lam` makes of `block`.
+/// The variable of the block to replace, its tag and the number of elements.
+type Target<'a> = (&'a Ident, &'a TagInfo, usize);
+
+/// A direct field access of the block.
 enum Access {
-    Read(i32),
-    Write(i32, Lam),
+    Read(FieldAt),
+    Write(FieldAt, Lam),
 }
 
-fn access_of(a: &LamArena, block: &Ident, lam: Lam) -> Option<Access> {
+/// The access `lam` makes of the block `block` with the tag `info` and `len`
+/// elements. Cost: that of `TagInfo::field_at`.
+fn access_of(a: &LamArena, (block, info, len): Target<'_>, lam: Lam) -> Option<Access> {
     let (primitive, args, _) = a.as_prim(lam)?;
     match (primitive, args) {
-        (Primitive::Pfield(index, _), [v]) if a.as_var(*v).is_some_and(|v| v == *block) => {
-            Some(Access::Read(*index))
+        (Primitive::Pfield(index, field), [v]) if a.as_var(*v).is_some_and(|v| v == *block) => {
+            Some(Access::Read(info.field_at(*index, field.name(), len)))
         }
-        (Primitive::Psetfield(index, _), [v, value])
+        (Primitive::Psetfield(index, field), [v, value])
             if a.as_var(*v).is_some_and(|v| v == *block) =>
         {
-            Some(Access::Write(*index, *value))
+            Some(Access::Write(info.field_at(*index, Some(field.name()), len), *value))
         }
         _ => None,
     }
 }
 
-fn valid_field(uses: &[FieldUse], index: i32) -> bool {
-    index >= 0 && (index as usize) < uses.len()
-}
-
 /// Is `block` used only as direct, in-range field reads and writes? Records
 /// how each field is used.
-fn analyze(a: &LamArena, block: &Ident, uses: &mut [FieldUse], lam: Lam) -> bool {
+fn analyze(a: &LamArena, target: Target<'_>, uses: &mut [FieldUse], lam: Lam) -> bool {
     match a.node(lam) {
-        Node::Var(id) => a.ident(id) != *block,
-        Node::Assign { id, value } => a.ident(id) != *block && analyze(a, block, uses, value),
-        _ => match access_of(a, block, lam) {
-            Some(Access::Read(index)) => {
-                if valid_field(uses, index) {
-                    uses[index as usize].read = true;
-                    true
-                } else {
-                    false
-                }
+        Node::Var(id) => a.ident(id) != *target.0,
+        Node::Assign { id, value } => a.ident(id) != *target.0 && analyze(a, target, uses, value),
+        _ => match access_of(a, target, lam) {
+            Some(Access::Read(FieldAt::Written(index))) => {
+                uses[index].read = true;
+                true
             }
-            Some(Access::Write(index, value)) => {
-                if valid_field(uses, index) {
-                    uses[index as usize].written = true;
-                    analyze(a, block, uses, value)
-                } else {
-                    false
-                }
+            Some(Access::Write(FieldAt::Written(index), value)) => {
+                uses[index].written = true;
+                analyze(a, target, uses, value)
             }
-            None => !shallow_exists(a, lam, &mut |a, x| !analyze(a, block, uses, x)),
+            Some(_) => false,
+            None => !shallow_exists(a, lam, &mut |a, x| !analyze(a, target, uses, x)),
         },
     }
 }
@@ -99,12 +97,11 @@ fn discard_value(a: &mut LamArena, value: Lam, body: Lam) -> Lam {
     }
 }
 
-fn rewrite(a: &mut LamArena, block: &Ident, fields: &[Ident], uses: &[FieldUse], lam: Lam) -> Lam {
-    match access_of(a, block, lam) {
-        Some(Access::Read(index)) => a.var(fields[index as usize]),
-        Some(Access::Write(index, value)) => {
-            let value = rewrite(a, block, fields, uses, value);
-            let index = index as usize;
+fn rewrite(a: &mut LamArena, target: Target<'_>, fields: &[Ident], uses: &[FieldUse], lam: Lam) -> Lam {
+    match access_of(a, target, lam) {
+        Some(Access::Read(FieldAt::Written(index))) => a.var(fields[index]),
+        Some(Access::Write(FieldAt::Written(index), value)) => {
+            let value = rewrite(a, target, fields, uses, value);
             if !uses[index].read {
                 let unit = a.unit();
                 discard_value(a, value, unit)
@@ -112,7 +109,8 @@ fn rewrite(a: &mut LamArena, block: &Ident, fields: &[Ident], uses: &[FieldUse],
                 a.assign(fields[index], value)
             }
         }
-        None => a.shallow_map(lam, &mut |a, x| rewrite(a, block, fields, uses, x)),
+        Some(_) => unreachable!("`analyze` declined the block"),
+        None => a.shallow_map(lam, &mut |a, x| rewrite(a, target, fields, uses, x)),
     }
 }
 
@@ -162,12 +160,14 @@ fn replace(
     if initializers.is_empty() {
         return None;
     }
+    debug_assert!(info.sparse().is_none(), "a mutable record holds all its fields");
     let mut uses = vec![FieldUse::default(); initializers.len()];
-    if !analyze(a, block, &mut uses, body) {
+    let target = (block, info, initializers.len());
+    if !analyze(a, target, &mut uses, body) {
         return None;
     }
     let fields = fields_for_block(id_gen, block, info, initializers.len());
-    let mut body = rewrite(a, block, &fields, &uses, body);
+    let mut body = rewrite(a, target, &fields, &uses, body);
     // `bind_fields` recurses before binding: the last field is innermost.
     for (index, &init) in initializers.iter().enumerate().rev() {
         let use_ = uses[index];

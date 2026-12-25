@@ -1,0 +1,12 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/gadt_against_abstract_below_tag.res[0m:[2m5:8-11[0m
+
+  3 [2m│[0m let f = (type b, v: [#T(b)]) =>
+  4 [2m│[0m   switch v {
+  [1;31m5[0m [2m│[0m   | #T([1;31mS(q)[0m) => q
+  6 [2m│[0m   | _ => "other"
+  7 [2m│[0m   }
+
+  This pattern matches values of type [1;31mg<'a>[0m
+  but a pattern was expected which matches values of type [1;33mb[0m

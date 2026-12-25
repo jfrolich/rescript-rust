@@ -2823,11 +2823,10 @@ impl<'b, B: RawLambdaBuilder> MakeKeyWriter<'b, B> {
                 write_ident_key(out, &id);
                 Some(())
             }
-            View::Apply { func, args, info } => {
+            View::Apply { func, args, .. } => {
                 out.byte(key_tag::APPLY);
                 self.write_raw(a, func, out)?;
                 self.write_raw_list(a, args, out)?;
-                info.status.encode(out);
                 Some(())
             }
             View::Let(kind, x, ex, body) => {
@@ -9345,30 +9344,6 @@ fn check_partial_single(
     }
 }
 
-/// Downgrade Total to Partial when needed (list of patterns version).
-/// Equivalent to OCaml's `check_partial_list`.
-fn check_partial_list<'p>(
-    pa: &PatArena<'p>,
-    pat_act_list: &[Clause<'p>],
-    partial: Partial,
-) -> Partial {
-    match partial {
-        Partial::Partial => Partial::Partial,
-        Partial::Total => {
-            if pat_act_list.is_empty()
-                || (pat_act_list.iter().any(|(_, lam)| lam.is_guarded())
-                    && pat_act_list
-                        .iter()
-                        .any(|(pats, _)| pats.iter().any(|p| is_mutable(pa, p))))
-            {
-                Partial::Partial
-            } else {
-                Partial::Total
-            }
-        }
-    }
-}
-
 /// Create a starting context of n wildcards.
 /// Equivalent to OCaml's `start_ctx`.
 fn start_ctx<'p>(n: usize) -> Vec<Ctx<'p>> {
@@ -9668,76 +9643,6 @@ pub fn for_let<B: RawLambdaBuilder>(
             };
             simple_for_let(env, loc, param, pat, body)
         }
-    }
-}
-
-/// Compile a tupled function match.
-/// Equivalent to OCaml's `for_tupled_function`.
-pub fn for_tupled_function<'p, B: RawLambdaBuilder>(
-    env: MatchEnv<'p, '_, B>,
-    loc: Location,
-    paraml: &[Ident],
-    pats_act_list: Vec<(Vec<&'p Pattern>, CaseAction)>,
-    partial: Partial,
-) -> RawLambda {
-    let MatchEnv {
-        pa,
-        arena,
-        next_raise_count,
-    } = env;
-    let ctx_ref = pa.ctx;
-    for_tupled_function_unresolved(
-        MatchCx {
-            ctx_ref,
-            pa,
-            arena,
-            cp: &CtxPool::default(),
-        },
-        loc,
-        paraml,
-        pats_act_list,
-        partial,
-        next_raise_count,
-    )
-}
-
-fn for_tupled_function_unresolved<'p, B: RawLambdaBuilder>(
-    cx: MatchCx<'p, '_, B>,
-    loc: Location,
-    paraml: &[Ident],
-    pats_act_list: Vec<(Vec<&'p Pattern>, CaseAction)>,
-    partial: Partial,
-    next_raise_count: &mut i32,
-) -> RawLambda {
-    let MatchCx { pa, arena, cp, .. } = cx;
-    let b = arena.b;
-    let pats_act_list: Vec<Clause<'p>> = pats_act_list
-        .into_iter()
-        .map(|(pats, act)| (pats, MatchAction::from_case(act)))
-        .collect();
-    let partial = check_partial_list(pa, &pats_act_list, partial);
-    let raise_num = bump_raise_count(next_raise_count);
-    let omegas_row: Vec<Vec<&'p Pattern>> = vec![omegas(paraml.len())];
-    let pm = PatternMatching {
-        cases: pats_act_list,
-        args: MatchArgs::new(paraml.iter().map(|id| (b.var(*id), LetKind::Strict))),
-        default: vec![(omegas_row, raise_num)],
-    };
-    match compile_match_owned(
-        cx,
-        &partial,
-        cp.built(start_ctx(paraml.len())),
-        pm,
-        next_raise_count,
-    ) {
-        Ok((lambda, total)) => {
-            let loc_clone = loc;
-            check_total(b, &total, lambda, raise_num, || {
-                partial_function(arena, loc_clone)
-            })
-        }
-        Err(Stop::Unused) => partial_function(arena, loc),
-        Err(Stop::NoExit) => panic!("for_tupled_function: its default is an exit"),
     }
 }
 

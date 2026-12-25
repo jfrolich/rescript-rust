@@ -8,6 +8,7 @@
 //! No reason has both as its judge: 10.19 has the table.
 
 use super::decl::Decls;
+use super::exhaust::check_delayed;
 use super::expand::TypeTable;
 use super::foreign;
 use super::graph::{Graph, NONE};
@@ -53,7 +54,7 @@ pub(super) enum Item<'a> {
     /// A group, and whether it is recursive.
     Types(bool, &'a [TypeDeclaration]),
     /// A `let` that is not recursive.
-    Values(&'a [ValueBinding]),
+    Values(RecFlag, &'a [ValueBinding]),
     /// An external the resolver leaves as written, or a value of an interface,
     /// and the location of the item (`val_loc`).
     Declared(&'a ValueDescription, u32),
@@ -73,7 +74,6 @@ impl<'a> Items<'a> {
 
     /// O(1): the group of type declarations at `item`, and whether it is
     /// recursive; `None` for an item of another kind.
-    #[cfg(test)]
     pub fn group(self, item: u32) -> Option<(bool, &'a [TypeDeclaration])> {
         let types = match self {
             Items::Implementation(items) => match &items[item as usize].pstr_desc {
@@ -98,11 +98,10 @@ impl<'a> Items<'a> {
                     return Item::Types(types.0 == RecFlag::Recursive, &types.1);
                 }
                 StructureItemDesc::Pstr_attribute(attribute) => return floating(arena, attribute),
-                StructureItemDesc::Pstr_value((RecFlag::Nonrecursive, bindings)) => {
-                    return Item::Values(arena.vb_list(*bindings));
+                StructureItemDesc::Pstr_value((recursive, bindings)) => {
+                    return Item::Values(*recursive, arena.vb_list(*bindings));
                 }
-                StructureItemDesc::Pstr_eval(_)
-                | StructureItemDesc::Pstr_value((RecFlag::Recursive, _)) => Declined::Expression,
+                StructureItemDesc::Pstr_eval(_) => Declined::Expression,
                 StructureItemDesc::Pstr_primitive(value) => {
                     return value_item(arena, value, items[at].pstr_loc.0);
                 }
@@ -207,7 +206,7 @@ pub fn scan_unit(unit: &Unit<'_>) -> Result<(), Declined> {
         super::steps::tick();
         match unit.items.item(unit.arena, at) {
             Item::Types(_, declarations) => scan_group(unit.arena, declarations)?,
-            Item::Values(_) | Item::Declared(..) | Item::Nothing => {}
+            Item::Values(..) | Item::Declared(..) | Item::Nothing => {}
             Item::Declined(reason) => return Err(reason),
         }
     }
@@ -237,7 +236,6 @@ fn unbuilt(arena: &ParseArena, declaration: &TypeDeclaration) -> Result<(), Decl
     for (name, _) in &declaration.ptype_attributes {
         let reason = match arena.get_string(name.txt) {
             name if changes_warnings(name) => Declined::WarningAttribute,
-            "deprecated" => Declined::DeprecatedType,
             "unboxed" => Declined::Unboxed,
             // `process_tag_name` is asked for a variant only (typedecl.ml:515,
             // 1638).
@@ -392,6 +390,8 @@ pub struct Unit<'a> {
     pub items: Items<'a>,
     /// It is an implementation and there is an interface of it.
     pub has_interface: bool,
+    /// `Clflags.keep_locs`: what it publishes says where it is written.
+    pub keep_locations: bool,
     pub opens: Opens<'a>,
 }
 
@@ -479,6 +479,7 @@ impl Worker {
             generation: 0,
             publisher: Publisher::default(),
         };
+        worker.w.reset();
         worker.scopes.enter();
         let Worker {
             c,
@@ -506,7 +507,7 @@ impl Worker {
     /// `Decls::check_group` of each group and 1 step a declaration, and
     /// `Walker::value_item` of each `let` and
     /// `Walker::declared_value` of each external and value of an interface; at the end 1
-    /// step a value. A unit
+    /// step a value and [`check_delayed`]. A unit
     /// that the scan declines makes no node. No allocation but the growth of
     /// the worker's pools.
     pub fn check_unit(
@@ -587,7 +588,7 @@ impl Worker {
                         first,
                     });
                 }
-                Item::Values(bindings) => {
+                Item::Values(recursive, bindings) => {
                     self.w.rows.begin(unit.arena);
                     let Worker {
                         c,
@@ -604,7 +605,7 @@ impl Worker {
                         st,
                         units: source,
                     };
-                    Walker { annot, decls, w }.value_item(bindings)?;
+                    Walker { annot, decls, w }.value_item(recursive, bindings)?;
                     self.values.push(self.w.exports.len() as u32);
                 }
                 Item::Declared(value, loc) => {
@@ -631,11 +632,23 @@ impl Worker {
             }
         }
         self.c.set_env(self.scopes.environment);
-        match unit.items {
-            Items::Implementation(_) => self.check_values(),
-            // An interface says every type, and its values make no code.
-            Items::Interface(_) => Ok(()),
-        }
+        self.check_values()?;
+        let Worker {
+            c,
+            scopes,
+            decls,
+            st,
+            w,
+            ..
+        } = self;
+        let annot = Annot {
+            c,
+            scopes,
+            arena: unit.arena,
+            st,
+            units: source,
+        };
+        check_delayed(&mut Walker { annot, decls, w })
     }
 
     /// Value `at` of `WalkState::exports` when the unit exports it: no later
@@ -646,13 +659,16 @@ impl Worker {
     }
 
     /// `check_js_names ~toplevel:true` and `check_nongen_schemes` of what the
-    /// unit exports (compiler/ml/typemod.ml:1860-1864): two values with one name in
+    /// unit exports (compiler/ml/typemod.ml:1859-1864; the names of an interface too,
+    /// compiler/core/js_implementation.ml:55): two values with one name in
     /// JavaScript are an error (`Js_name_clash`), but for an external, which has
     /// none (655), and so is one whose type has a variable that is not generic
     /// (`Non_generalizable`).
     ///
+    /// All names are asked before the first type.
+    ///
     /// Cost: 1 step a value, O(the names' bytes); when an item left such a
-    /// variable `Checker::closed_schema` of each. A name JavaScript cannot
+    /// variable 1 step more and `Checker::closed_schema` of each. A name JavaScript cannot
     /// have, and only that, is spelled anew, which allocates.
     fn check_values(&mut self) -> Result<(), Stop> {
         for at in 0..self.w.exports.len() {
@@ -672,12 +688,19 @@ impl Worker {
                 return Err(self.refuse(ErrorKind::JsNameClash, binder));
             }
             *last = self.generation;
-            if self.w.weak {
-                let scheme = self.scopes.binders.payload[binder];
-                let ty = self.w.schemes[scheme as usize].ty;
-                if !self.c.closed_schema([ty]) {
-                    return Err(self.refuse(ErrorKind::NonGeneralizable, binder));
-                }
+        }
+        if !self.w.weak {
+            return Ok(());
+        }
+        for at in 0..self.w.exports.len() {
+            let Some(binder) = self.exported(at) else {
+                continue;
+            };
+            let binder = binder.0 as usize;
+            let scheme = self.scopes.binders.payload[binder];
+            let ty = self.w.schemes[scheme as usize].ty;
+            if !self.c.closed_schema([ty]) {
+                return Err(self.refuse(ErrorKind::NonGeneralizable, binder));
             }
         }
         Ok(())
@@ -790,6 +813,7 @@ impl Worker {
         let AnnotState {
             foreign, modules, ..
         } = &mut self.st;
+        let path = self.scopes.path_row(modules, found);
         modules.push(found);
         let root = foreign.module_spelling(&mut self.scopes, source, modules, NONE);
         match self
@@ -798,7 +822,8 @@ impl Worker {
             .map_err(stop_of)?
         {
             ModuleShape::Structure(table) => {
-                self.scopes.open(table, NONE, root, 0);
+                let open = self.scopes.open(table, NONE, root, 0);
+                self.scopes.opens[open as usize].path = path;
                 Ok(())
             }
             ModuleShape::Abstract(_) => Err(Stop::Declined(Declined::AbstractModule)),

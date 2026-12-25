@@ -1,0 +1,2 @@
+- A call through a cast with more or fewer arguments than the function takes is written as in the source, as with the OCaml compiler. It was split in two calls, of which the second threw, or became a function.
+- A function or functor that only calls another one with its own parameters is bound to it in more places, as with the OCaml compiler.

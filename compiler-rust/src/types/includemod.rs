@@ -1311,9 +1311,10 @@ fn modtypes_inner(
                                     &mut persistent_env,
                                     type_ctx,
                                 )?;
-                            crate::types::typemod::own_module_type(
+                            crate::types::typemod::own_module_signature(
                                 type_ctx,
-                                persistent_env.as_ref(),
+                                env,
+                                &mut persistent_env,
                                 path,
                                 module.md_type,
                             )
@@ -1340,7 +1341,16 @@ fn modtypes_inner(
             }
         }
 
-        if matches!(path.view(), PathView::Pident(id) if id.is_persistent() || id.stamp() == 0)
+        // A dotted path is read by `expand_local`. A module there is OCaml
+        // `expand_module_alias`, `(Env.find_module path env).md_type`
+        // (compiler/ml/includemod.ml:99-101): the declaration its parent's
+        // components hold, under the parent's substitution only
+        // (compiler/ml/env.ml:1555-1557). Its own items keep their identifiers
+        // (`type ext` of `Outer.R` is `ext`, not `Outer.R.ext`); the components
+        // view of the path itself prefixes them. A module type is not a module
+        // of its name, which is what that view would give.
+        if let PathView::Pident(id) = path.view()
+            && (id.is_persistent() || id.stamp() == 0)
             && let Some(resolved) =
                 crate::types::ctype::resolve_module_type_through_env(type_ctx, env, path)
         {

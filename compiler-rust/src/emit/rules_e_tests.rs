@@ -28,6 +28,10 @@ use std::cell::Cell;
 #[path = "rules_logic_tests.rs"]
 mod logic;
 
+/// The rules of the primitives, over the same values.
+#[path = "rules_m_tests.rs"]
+mod primitives;
+
 /// The rules on statements, over the same values.
 #[path = "rules_s_tests.rs"]
 mod statements;
@@ -61,6 +65,8 @@ enum T {
     Constant(Vec<T>),
     /// A record whose fields `f0`, `f1`, ... are optional.
     Record(Vec<T>),
+    /// The tag of a variant.
+    Tag(Box<T>),
     /// `Some(value)` that prints as its value.
     Some(Box<T>),
     /// A function of so many parameters.
@@ -78,12 +84,18 @@ use T::*;
 #[derive(Default)]
 struct Pool {
     texts: Vec<String>,
+    /// The segments of each template, as they are spelled and what they stand
+    /// for, the last of the one being made.
+    templates: Vec<Vec<(String, String)>>,
+    open: Vec<(String, String)>,
     tags: Vec<TagInfo>,
     released: Vec<Released>,
     copied: Vec<Released>,
     functions: u32,
 }
 
+/// The variable the runtime's integers are imported as.
+const INTEGERS: u32 = 49;
 /// The first id of a variable that is a copy of `id - COPIES`.
 const COPIES: u32 = 50;
 
@@ -96,7 +108,23 @@ impl Ground for Pool {
         self.texts.len() as u32 - 1
     }
     fn cooked(&self, template: u32) -> &str {
-        &self.texts[template as usize]
+        &self.templates[template as usize][0].1
+    }
+    fn source(&self, template: u32) -> &str {
+        &self.templates[template as usize][0].0
+    }
+    fn segment(&mut self, source: &str, semantic: &str) {
+        self.open.push((source.into(), semantic.into()));
+    }
+    fn end_template(&mut self) -> u32 {
+        self.templates.push(std::mem::take(&mut self.open));
+        self.templates.len() as u32 - 1
+    }
+    fn sources(&self, template: u32) -> impl ExactSizeIterator<Item = &str> {
+        self.templates[template as usize].iter().map(|segment| segment.0.as_str())
+    }
+    fn int_call(&mut self, _: bool) -> RuntimeCall {
+        RuntimeCall { module: INTEGERS, import: 9, info: 0 }
     }
     fn is_one_variable(&self, x: u32, y: u32) -> bool {
         x % COPIES == y % COPIES
@@ -195,6 +223,11 @@ fn record(fields: usize) -> TagInfo {
     TagInfo::record((0..fields).map(|i| (format!("f{i}"), true)).collect(), crate::parser::ast::MutableFlag::Immutable)
 }
 
+/// What the text of a [`T::Template`] stands for.
+fn cooked(source: &str) -> String {
+    source.replace("\\n", "\n")
+}
+
 fn number(t: &T) -> Number {
     match t {
         Float(f) => Number::Float(FloatLit { f: (*f).into() }),
@@ -214,7 +247,7 @@ fn legacy(t: &T, a: &mut JsArena) -> Expr {
         Float(_) | Big(..) => ExprKind::Number(a.number_id(number(t))),
         Str(s) => ExprKind::Str(a.str(s)),
         Template(s) => {
-            ExprKind::TemplateLiteral(a.template_id(StringLiteral::Valid { source: (*s).into(), semantic: (*s).into() }))
+            ExprKind::TemplateLiteral(a.template_id(StringLiteral::Valid { source: (*s).into(), semantic: cooked(s).into() }))
         }
         Bool(value) => ExprKind::Bool(*value),
         Null => ExprKind::Null,
@@ -248,6 +281,10 @@ fn legacy(t: &T, a: &mut JsArena) -> Expr {
         Record(items) => {
             let tag = a.tag_id(record(items.len()));
             ExprKind::CamlBlock(list(items, a), MutableFlag::Immutable, tag)
+        }
+        Tag(x) => {
+            let x = legacy(x, a);
+            ExprKind::CamlBlockTag(x, a.str("TAG"))
         }
         Some(x) => ExprKind::OptionalBlock(legacy(x, a), true),
         Fun(count) => {
@@ -328,7 +365,8 @@ fn built_plain<'a>(t: &T, b: &mut Builder<'a>, pool: &mut Pool) -> J<'a> {
             b.string(s, id)
         }
         Template(s) => {
-            let (id, mark) = (pool.intern(s), b.mark());
+            pool.segment(s, &cooked(s));
+            let (id, mark) = (pool.end_template(), b.mark());
             b.template([*s].into_iter(), mark, id)
         }
         Bool(value) => b.boolean(*value),
@@ -390,6 +428,10 @@ fn built_plain<'a>(t: &T, b: &mut Builder<'a>, pool: &mut Pool) -> J<'a> {
             pool.tags.push(tag.clone());
             b.block_literal(mark, &tag, pool.tags.len() as u32 - 1, if matches!(t, Constant(_)) { 2 } else { 0 })
         }
+        Tag(x) => {
+            let x = built(x, b, pool);
+            b.dot(x, "TAG", Option::None, true)
+        }
         Some(x) => {
             let x = built(x, b, pool);
             b.optional(x, Option::None)
@@ -432,7 +474,7 @@ fn text<'a>(b: &mut Builder<'a>, value: J<'a>) -> String {
     let list = b.list(mark);
     let list = b.seal(list, &Names::new()).unwrap();
     let body = b.statements_of(list);
-    print_with_copies(b, body, 2 * COPIES, COPIES)
+    print_with_copies(b, body, 2 * COPIES, COPIES).replace(&format!("v{INTEGERS}."), "Primitive_int.")
 }
 
 fn legacy_text(a: &JsArena, value: Expr) -> String {
@@ -467,6 +509,7 @@ fn without_leaves(t: &T, leaves: &mut Vec<T>) -> T {
         Tuple(items) => Tuple(items.iter().map(|x| *each(x)).collect()),
         Constant(items) => Constant(items.iter().map(|x| *each(x)).collect()),
         Record(items) => Record(items.iter().map(|x| *each(x)).collect()),
+        Tag(x) => Tag(each(x)),
         Some(x) => Some(each(x)),
         // A substitution does not walk past a function.
         Fun(_) | Import(..) => t.clone(),
@@ -574,6 +617,7 @@ fn values() -> Vec<T> {
         Int(1),
         Int(-1),
         Int(i32::MIN),
+        Int(i32::MAX),
         Float("0."),
         Float("1.5"),
         Big(true, "0"),
@@ -642,6 +686,9 @@ fn values() -> Vec<T> {
         bin(BinOp::Ge, v(1), v(2)),
         bin(BinOp::FloatLt, v(1), v(2)),
         bin(BinOp::Plus, v(1), v(2)),
+        bin(BinOp::Plus, effect(), Int(2)),
+        bin(BinOp::Plus, v(1), Int(i32::MAX)),
+        bin(BinOp::Minus, v(1), Int(2)),
         bin(BinOp::Div, v(1), Int(0)),
         bin(BinOp::Div, v(1), Int(2)),
         bin(BinOp::Eq, v(1), v(2)),
@@ -704,13 +751,13 @@ fn je3_a_nullish_test_is_that_of_the_rule_in_use() {
 #[test]
 fn je4_an_operation_is_that_of_the_rule_in_use() {
     use BinOp::*;
-    for op in [Plus, Ge, Gt, EqEqEq] {
+    for op in [Plus, Minus, Ge, Gt, EqEqEq] {
         pairs(|x, y| {
             bin_oracle(op, x, y);
         });
     }
     // Nothing is decided about these.
-    for op in [Minus, Lt, Le, NotEqEq, FloatLt, FloatGe] {
+    for op in [Lt, Le, NotEqEq, FloatLt, FloatGe] {
         for x in &values() {
             for y in [Int(0), Int(-1), Null, x.clone()] {
                 bin_oracle(op, x, &y);

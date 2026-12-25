@@ -556,6 +556,7 @@ where
             items,
             has_interface: matches!(items, Items::Implementation(_))
                 && unit.has_interface.unwrap_or_else(|| source_has_interface(unit.options, filename)),
+            keep_locations: options.keep_locs,
             opens: Opens {
                 nopervasives: file_config.nopervasives(unit.options),
                 modules: &file_config.open_modules(unit.options),
@@ -13060,6 +13061,62 @@ let written = () => switch F({}) { | F(r) => { r.p = Some(2); r.p } | _ => None 
         assert!(!text.contains("throw undefined") && !text.contains("let e;"), "{js}");
     }
 
+    /// CHECKER_DEPARTURES K-2. `W2` with one count and `W` with another had one
+    /// name in the example of a missing case, and the match was taken for
+    /// complete. The matches in front move the count, so every distance between
+    /// the two constructors comes by.
+    #[test]
+    fn a_missing_constructor_is_not_taken_for_another() {
+        let options = super::CompilerOptions { nopervasives: true, ..Default::default() };
+        for (first, last) in [("W: g<string>", "W2: g<int>"), ("W2: g<int>", "W: g<string>")] {
+            for between in [0, 8, 9, 10, 18, 19, 20, 21, 29] {
+                let mut source = format!("type rec g<_> = | S: g<int> | {first}");
+                for n in 0..between {
+                    source.push_str(&format!(" | F{}: g<string>", char::from(b'A' + n / 26).to_string() + &char::from(b'a' + n % 26).to_string()));
+                }
+                source.push_str(&format!(" | {last}\n"));
+                for n in 0..12 {
+                    source.push_str(&format!("let f{n} = (x: g<int>) => switch x {{ | S => 0 }}\n"));
+                }
+                let js = super::compile_source_to_js_with_options(&source, "Clash.res", &options).expect("compiles");
+                assert_eq!(js.matches("Match_failure").count(), 12, "{first}, {between} between, {last}: {js}");
+            }
+        }
+    }
+
+    /// CHECKER_DEPARTURES K-3: OCaml takes each of these for complete, so no
+    /// fixture can hold them.
+    #[test]
+    fn a_rest_does_not_hide_a_missing_case() {
+        let options = super::CompilerOptions { nopervasives: true, ..Default::default() };
+        let types = "type s = {b: bool}\ntype r = {a: int, b: bool}\ntype s2 = {b?: int, c: int}\ntype r2 = {a: int, b?: int, c: int}\n";
+        for (source, example) in [
+            // A field of the rest, named by another case.
+            ("let f = (x: r) => switch x { | {a: 2, b: true} => 1 | {a: 1, ...s as z} => 0 }", "| {a: 2, b: false, _}"),
+            ("let f = (x: r2) => switch x { | {a: 2, b: 1} => 1 | {a: 1, ...s2 as z} => 0 }", "| {a: 2, b: Some(0), _}"),
+            // A field with `?` beside the rest keeps it.
+            ("let f = (x: r2) => switch x { | {a: 1, b: ?Some(2), ...s2 as z} => z.c }", "| {a: 1, b: ?None, ...z}"),
+            // Two rests of one name.
+            ("let f = (x: (r, r)) => switch x { | ({a: 1, ...s as z}, _) => 0 | (_, {a: 1, ...s as z}) => 1 }", "({a: 0, ...z}, {a: 0, ...z})"),
+            // The type of the rest has another name, or none.
+            ("module M = { type t = {b: bool} }\nopen M\nmodule N = { module M = { type t = int }\nlet f = (x: r) => switch x { | {a: 1, ...t as z} => 0 } }", "| {a: 0, ...z}"),
+            ("module M = { type t = {b: bool} }\nopen M\nmodule N = { module M = {}\nlet f = (x: r) => switch x { | {a: 1, ...t as z} => 0 } }", "| {a: 0, ...z}"),
+        ] {
+            let compiled = super::compile_source_in_process(
+                &format!("{types}{source}\n"),
+                "Rest.res",
+                "Rest",
+                &options,
+                &crate::cmi::persistent_env::ModuleRegistry::new(),
+                false,
+                None,
+            )
+            .expect("compiles");
+            assert!(compiled.warnings.contains("You forgot to handle"), "{source}: {}", compiled.warnings);
+            assert!(compiled.warnings.contains(example), "{example} for {source}: {}", compiled.warnings);
+        }
+    }
+
     /// CHECKER_DEPARTURES O-1: OCaml's compiler stops on both
     /// (`Matching.comp_exit`), so no fixture can hold them.
     #[test]
@@ -13230,19 +13287,54 @@ let f = (d: dict<bool>, x: [#x | #y(bool) | #z], n: bool) => switch (d, x) {
 
     /// The same with a cycle longer than any fixed number of heads.
     #[test]
-    fn a_cycle_through_a_constraint_and_25_aliases_is_refused() {
-        let mut source = "type rec t1<'p0> = 'p0 constraint 'p0 = a0\n".to_string();
-        for alias in 0..25 {
-            source.push_str(&format!("and a{alias} = a{}\n", alias + 1));
+    fn a_cycle_through_a_constraint_and_many_aliases_is_refused() {
+        for aliases in [25, 130] {
+            let mut source = "type rec t1<'p0> = 'p0 constraint 'p0 = a0\n".to_string();
+            for alias in 0..aliases {
+                source.push_str(&format!("and a{alias} = a{}\n", alias + 1));
+            }
+            source.push_str(&format!("and a{aliases} = t1<int>\n"));
+            assert_eq!(
+                refusal(&source),
+                (
+                    "1:1-42".to_string(),
+                    "The definition of t1 contains a cycle:\na0".to_string()
+                )
+            );
         }
-        source.push_str("and a25 = t1<int>\n");
-        assert_eq!(
-            refusal(&source),
-            (
-                "1:1-42".to_string(),
-                "The definition of t1 contains a cycle:\na0".to_string()
+    }
+
+    /// A valid group whose expansions memorize 260 abbreviations in one chain:
+    /// each `g` is expanded in the one before it.
+    #[test]
+    fn a_group_of_260_types_with_constraints_is_accepted() {
+        let mut source = String::from("type rec ");
+        for i in 0..130 {
+            let next = (i + 1) % 130;
+            let and = if i == 0 { "" } else { "and " };
+            source.push_str(&format!(
+                "{and}g{i}<'p> = {{\"x\": h{next}, \"v\": 'p}} constraint 'p = int\nand h{i} = g{i}<int>\n"
+            ));
+        }
+        let compile = move || {
+            let options = super::CompilerOptions {
+                nopervasives: true,
+                ..Default::default()
+            };
+            super::compile_source_in_process(
+                &source,
+                "Group.res",
+                "Group",
+                &options,
+                &crate::cmi::persistent_env::ModuleRegistry::new(),
+                false,
+                None,
             )
-        );
+            .expect("compiles");
+        };
+        // The stack of a build worker: each expansion runs in the one before it.
+        let worker = std::thread::Builder::new().stack_size(256 * 1024 * 1024);
+        worker.spawn(compile).unwrap().join().unwrap();
     }
 
     /// ctype.ml `constructor_coercion`: a variant coercion that fails on an

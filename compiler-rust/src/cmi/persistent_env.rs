@@ -29,7 +29,7 @@ use crate::lambda::lam_compat::{Comparison, FieldDbgInfo};
 use crate::lambda::lam_constant::{Constant as LambdaConstant, PointerInfo};
 use crate::lambda::lam_primitive::{Mutable, Primitive};
 use crate::lambda::{
-    ApInfo, Apply, ApplyStatus, FunctionAttribute, InlineAttribute, LFunction, Lambda, PrimInfo,
+    ApInfo, Apply, FunctionAttribute, InlineAttribute, LFunction, Lambda, PrimInfo,
     TagInfo,
 };
 use crate::name::Name;
@@ -398,6 +398,10 @@ pub enum CmjExportArity {
     Single(Arity),
     /// A submodule (an immutable block): the arity of each of its fields.
     Submodule(Vec<Arity>),
+    /// A record (an immutable block): its tag, which has the names of the
+    /// fields, and the arity of each element. A `.cmj` has a `Submodule` here
+    /// and no names; one that OCaml wrote is read by position.
+    Record(Box<crate::lambda::TagInfo>, Vec<Arity>),
 }
 
 /// The module-level facts of a decoded `.cmj` file.
@@ -3693,7 +3697,6 @@ fn decode_cmj_ap_info(value: &OcamlValue) -> Option<ApInfo> {
     value.as_block_opt()?;
     Some(ApInfo {
         loc: crate::lambda::LamLoc::NONE,
-        status: ApplyStatus::Na,
     })
 }
 
@@ -3875,7 +3878,6 @@ fn decode_cmj_tag_info(value: &OcamlValue) -> Option<TagInfo> {
                 name: fields[0].as_string().to_string(),
                 num_nonconst: fields[1].as_int() as i32,
                 fields: record_fields(&fields[2])?,
-                logical_field_count: None,
                 mutable_flag: mutable_flag(&fields[3])?,
                 runtime: Box::new(block(&fields[4])?),
             }),
@@ -3884,7 +3886,7 @@ fn decode_cmj_tag_info(value: &OcamlValue) -> Option<TagInfo> {
         OcamlValue::Block(2, fields) if fields.len() == 3 => Some(TagInfo::Record(Box::new(
             crate::lambda::lam_tag_info::RecordTag {
                 fields: record_fields(&fields[0])?,
-                logical_field_count: None,
+                sparse: None,
                 mutable_flag: mutable_flag(&fields[1])?,
                 array: fields[2].as_bool(),
             },
@@ -5374,6 +5376,24 @@ impl ComponentSubst {
             &self.0.module_name_map,
             self.0.protected_module_head.as_ref(),
         )
+    }
+
+    /// `Subst.type_declaration sub decl` of the type item `id` (env.ml:1542):
+    /// a copy of the declaration whose types name the module's items by the
+    /// module's path. One walk of the declaration's type nodes.
+    pub(crate) fn type_declaration(
+        &self,
+        id: Ident,
+        decl: &Arc<crate::types::decl::TypeDeclaration>,
+        ctx: &TypeContext,
+    ) -> Arc<crate::types::decl::TypeDeclaration> {
+        let item = SignatureItem::SigType(id, decl.clone(), RecStatus::TrecNot);
+        let copy = crate::types::typecore::copy_lookup_signature_for_subst(&[item], ctx);
+        substitute_type_paths_in_sig_with_maps(&copy, &self.0, ctx);
+        match copy.into_iter().next() {
+            Some(SignatureItem::SigType(_, decl, _)) => decl,
+            _ => unreachable!("the copy of a type item is a type item"),
+        }
     }
 
     /// [`freshen_component_modtype_declaration_bound_idents`]: one copy of

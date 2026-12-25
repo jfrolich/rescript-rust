@@ -540,7 +540,7 @@ mod tests {
             let mut member = a.prim_raw(Primitive::Pfield(0, FieldDbgInfo::Module { name: "x".into() }), &[module], LamLoc::NONE);
             if called {
                 let argument = a.unit();
-                let call = a.apply_raw(member, &[argument], crate::lambda::ApInfo { loc: LamLoc::NONE, status: crate::lambda::ApplyStatus::Na });
+                let call = a.apply_raw(member, &[argument], crate::lambda::ApInfo { loc: LamLoc::NONE });
                 member = a.function_(1, &[Ident::new("p", 7, crate::ident::IdentFlags::NONE)], call, Default::default(), LamLoc::NONE);
             }
             let import = a.prim_raw(Primitive::Pimport(Box::new(ImportSource::ImportModule { module_: id, path: vec!["y".into()] })), &[], LamLoc::NONE);
@@ -549,7 +549,7 @@ mod tests {
             let rest = a.seq_raw(again, end);
             let rest = a.seq_raw(second, rest);
             let root = a.seq_raw(first, rest);
-            let input = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
+            let input = crate::bir::bridge::import_for_lowering(&a, root).unwrap();
             let lowered = crate::bir::lower::lower_with(input, crate::bir::lower::Options { resolver: Some(&resolver), registered, ..Default::default() }).unwrap();
             let found: Vec<_> = lowered.modules.iter().map(|import| &lowered.program.arena.pools.j_modules[import.index()]).map(|module| (module.id.name().to_owned(), module.dynamic_import)).collect();
             assert_eq!(found, [("M".to_owned(), dynamic)], "called={called} member_first={member_first} registered={}", registered.len());
@@ -561,7 +561,7 @@ mod tests {
         let steps = |n: usize| {
             let mut a = LamArena::new();
             let root = a.unit();
-            let input = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
+            let input = crate::bir::bridge::import_for_lowering(&a, root).unwrap();
             let mut state: State<'_> = State::new(input.into_imported());
             let modules: Vec<_> = (0..n).map(|i| crate::js_ir::ModuleId {
                 id: Ident::create_persistent(format!("M{i}")), kind: crate::js_ir::Kind::Ml, dynamic_import: false,
@@ -584,7 +584,7 @@ mod tests {
         let steps = |depth: usize, left: bool, early: bool| {
             let mut a = LamArena::new();
             let root = a.unit();
-            let input = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
+            let input = crate::bir::bridge::import_for_lowering(&a, root).unwrap();
             let mut state: State<'_> = State::new(input.into_imported());
             let id = Ident::create_persistent("M");
             let [own, runtime] = [Kind::Ml, Kind::Runtime].map(|kind| state.add_import_module(ModuleId { id, kind, dynamic_import: false }));
@@ -643,7 +643,7 @@ mod tests {
             let read = a.var(local);
             let exports = a.prim_raw(Primitive::Pmakeblock(crate::lambda::lam_tag_info::TagInfo::ModuleExport(vec![local]), crate::lambda::lam_primitive::Mutable::Immutable), &[read], LamLoc::NONE);
             let root = a.let_(LetKind::Strict, local, value, exports);
-            let input = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
+            let input = crate::bir::bridge::import_for_lowering(&a, root).unwrap();
             let lowered = crate::bir::lower::lower_with(input, crate::bir::lower::Options { resolver: Some(&resolver), mentioned: Some(&mentioned), ..Default::default() }).unwrap();
             let modules = &lowered.program.arena.pools.j_modules;
             let named = |dynamic| lowered.modules.iter().filter(|import| modules[import.index()].id == id && modules[import.index()].dynamic_import == dynamic).count();

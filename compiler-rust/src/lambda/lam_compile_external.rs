@@ -846,11 +846,18 @@ impl LambdaCompiler {
         )
     }
 
+    /// Drop the omitted optional arguments at the end. As in OCaml
+    /// (lam_compile_external_call.ml:175) nothing is dropped when an argument
+    /// gave no value (`@ignore`, `unit`) or two (an event with a payload):
+    /// the callee can see the number of arguments.
     pub(crate) fn keep_non_undefined_external_args(
         &self,
         arg_types: &[Param],
         mut args: Vec<Expr>,
     ) -> Vec<Expr> {
+        if arg_types.len() != args.len() {
+            return args;
+        }
         let trailing_optional_undefined_count = arg_types
             .iter()
             .rev()
