@@ -132,7 +132,7 @@ impl<'a> Builder<'a> {
     }
 
     /// J-M3 (`js_exp_make.ml:1492`, `to_int32`): `value | 0`.
-    pub fn to_int32_rule(&mut self, value: J<'a>, ground: &mut impl Ground) -> J<'a> {
+    pub fn int32_rule(&mut self, value: J<'a>, ground: &mut impl Ground) -> J<'a> {
         let zero = self.int(0);
         self.int_or_rule(value, zero, ground)
     }
@@ -167,7 +167,7 @@ impl<'a> Builder<'a> {
             return self.folded(left, right, value, ground);
         }
         let value = self.bin_rule(if subtract { BinOp::Minus } else { BinOp::Plus }, left, right, ground);
-        self.to_int32_rule(value, ground)
+        self.int32_rule(value, ground)
     }
 
     /// J-M5 (`js_exp_make.ml:1671`, `int32_mul`): by a power of two it is a shift.
@@ -181,7 +181,7 @@ impl<'a> Builder<'a> {
         }
         let Some(by) = r.or(l).filter(|by| *by > 0 && by.count_ones() == 1) else {
             let value = self.bin_rule(BinOp::Mul, left, right, ground);
-            return self.to_int32_rule(value, ground);
+            return self.int32_rule(value, ground);
         };
         let (value, literal) = if r.is_some() { (left, right) } else { (right, left) };
         self.drop_value(literal, ground);
@@ -195,7 +195,7 @@ impl<'a> Builder<'a> {
             return self.folded(left, right, ocaml_int32_pow(l, r), ground);
         }
         let value = self.bin_rule(BinOp::Pow, left, right, ground);
-        self.to_int32_rule(value, ground)
+        self.int32_rule(value, ground)
     }
 
     /// J-M7 (`js_exp_make.ml:1653`, `int32_lsl`). A count is taken modulo 32, as
@@ -342,7 +342,7 @@ impl<'a> Builder<'a> {
             _ => {}
         }
         let value = self.bin_rule(BinOp::Div, left, right, ground);
-        self.to_int32_rule(value, ground)
+        self.int32_rule(value, ground)
     }
 
     /// J-M13 (`js_exp_make.ml:1642`, `int32_mod`): two literals stay.

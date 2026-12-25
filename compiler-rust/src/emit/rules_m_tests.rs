@@ -78,7 +78,7 @@ fn integers() -> Vec<T> {
 fn jm3_to_jm8_jm13_integers_are_those_of_the_rules_in_use() {
     let integers = integers();
     for x in &integers {
-        one_oracle(x, old::to_int32, |b, x, pool| b.to_int32_rule(x, pool));
+        one_oracle(x, old::to_int32, |b, x, pool| b.int32_rule(x, pool));
         one_oracle(x, old::int_bnot, |b, x, pool| b.int_bnot_rule(x, pool));
         for y in &integers {
             for (rule, new) in RULES {
