@@ -21,6 +21,7 @@ use crate::types::decl::{
     ConstructorArguments, Signature, SignatureItem, TypeDeclaration, TypeKind, ValueDescription,
 };
 use crate::types::env::Env;
+use crate::types::path::Path;
 use crate::types::type_expr::TypeExprRef;
 use crate::types::typecore::TypeCheckContext;
 use crate::types::typedtree::{
@@ -90,7 +91,12 @@ impl Tree for TypedSignature {
         for item in items {
             typed.push(TypedSignatureItem {
                 sig_desc: match item.desc {
-                    ItemDesc::Types(recursive, types) => {
+                    ItemDesc::Types(recursive, mut types) => {
+                        // Today's checker writes the path of a type an interface declares,
+                        // and none for one of an implementation; it is in the fingerprint.
+                        for declared in &mut types {
+                            declared.typ_type.type_path = Some(Path::pident(declared.typ_id));
+                        }
                         TypedSignatureItemDesc::Tsig_type(recursive, types)
                     }
                     ItemDesc::Value(value) => {

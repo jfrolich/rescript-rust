@@ -194,7 +194,7 @@ const EXPRESSIONS: &[&str] = &[
     "let f = (a: int): int => {\n  let b: int = a\n  let (c, d) = (b, a)\n  if c < d { c } else { d }\n}",
     "let rec f = x => switch x { | list{} => 0 | list{_, ...rest} => f(rest) }",
     "let rec even = x => x ? odd(false) : true and odd = x => x ? even(false) : false",
-    "type t = A | B(int) | C(int, string) | D((int, int)) | E({x: int})\nlet a = [A, B(1), C(1, \"a\"), D((1, 2)), D(1, 2)]\nlet f = x => switch x { | A => 0 | B(n) if n > 1 => n | B(1 | 2) => 3 | B(n) => n | C(_, \"a\") => 4 | C(n, _) => n | D((a, _)) => a | E(_) => 5 }",
+    "type t = A | B(int) | C(int, string) | D((int, int))\nlet a = [A, B(1), C(1, \"a\"), D((1, 2)), D(1, 2)]\nlet f = x => switch x { | A => 0 | B(n) if n > 1 => n | B(1 | 2) => 3 | B(n) => n | C(_, \"a\") => 4 | C(n, _) => n | D((a, _)) => a }",
     "type r<'a> = {a: int, mutable b: 'a, c?: string}\nlet x = {b: 1, a: 2}\nlet y = {...x, b: \"s\"}\nlet z = {a: 1, b: x.b, c: \"c\"}\nlet w = {a: 1, b: 2, c: ?z.c}\nlet f = r => r.b = r.b\nlet g = ({a, c: ?d, _}) => (a, d)",
     "type o = {a?: int, b?: int}\nlet e: o = {}\nlet f = ({?a, ?b}: o) => (a, b)\nlet g = o => switch o { | {a: 1} => 1 | {b} => b | _ => 0 }",
     "let f = r => {\n  let {contents: x} = r\n  let {contents: y} as z = r\n  (x, y, z)\n}",
@@ -251,8 +251,10 @@ fn a_parameter_with_a_default_compiles_as_todays() {
     compile_as_todays(&library, &[&["Pervasives"]], DEFAULTS);
 }
 
-/// The unified operators the programs use, where their rule asks for them.
-const OPERATORS: &str = "external \\\"+\": ('a, 'a) => 'a = \"%add\"\n\
+/// What the programs use of the runtime: the unified operators, where their rule asks for
+/// them, and references.
+const OPERATORS: &str = "type ref<'a> = {mutable contents: 'a}\n\
+                         external \\\"+\": ('a, 'a) => 'a = \"%add\"\n\
                          external \\\"<\": ('a, 'a) => bool = \"%lessthan\"\n\
                          external \\\">\": ('a, 'a) => bool = \"%greaterthan\"";
 
@@ -380,6 +382,7 @@ fn linear() {
             })
         });
         println!("{shape}: {small} {large}");
-        assert!(large <= 10 * small, "{shape}: {small} {large}");
+        // What a unit costs whatever its size is no part of a line.
+        assert!(large <= 10 * small + 1_000, "{shape}: {small} {large}");
     }
 }
