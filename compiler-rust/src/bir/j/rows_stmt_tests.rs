@@ -1873,7 +1873,7 @@ mod replay {
             let mut expressions = Vec::new();
             for member in [None, Some("make")] {
                 let id = member.map(|member| u.b.intern_text(member));
-                expressions.push((b.qualified(3, &crate::js_ir::Kind::Ml, member, 0), r.qualified(&mut u.b, ImportId(0), id)));
+                expressions.push((b.qualified(3, &crate::js_ir::Kind::Ml, member, crate::emit::builder_program::Imported { import: 0, member: id.map_or(0, |id| id.0 + 1) }, 0), r.qualified(&mut u.b, ImportId(0), id)));
             }
             for statement in [false, true] {
                 expressions.push((b.raw("a + b", 0, statement, 99), r.raw(&mut u.b, text_id, statement)));

@@ -5,10 +5,11 @@
 //! use (`js_ir::build`) and to the rule here. The texts must be one after a
 //! reformat, the purity one, and the references the rule gave back those that
 //! are gone. Every case runs a second time with the leaves of its operands put
-//! there by [`Builder::substitute`]. No expected text is written down.
-use super::super::builder::tests::{mode, statements::print_with_copies};
+//! there by [`Builder::substitute_parameters`]. No expected text is written down.
+use super::super::builder::tests::{mode, statements::{print_with_copies, substitute}};
 use super::super::builder::{Reference, S};
-use super::super::builder_program::fun;
+use super::super::builder_copy::Named;
+use super::super::builder_program::{Imported, fun};
 use super::super::builder_seal::Unit;
 use super::super::builder_shape::Operand;
 use super::*;
@@ -70,7 +71,7 @@ use T::*;
 
 /// What the builder's side has of the lowering's tables.
 #[derive(Default)]
-struct Pool {
+pub(in crate::emit) struct Pool {
     texts: Vec<String>,
     tags: Vec<TagInfo>,
     released: Vec<Released>,
@@ -101,14 +102,19 @@ impl Ground for Pool {
     fn released(&mut self, given: Released) {
         self.released.push(given);
     }
-    fn copied(&mut self, reference: Reference) {
-        if let Reference::Var { variable, .. } = reference {
-            self.copied.push(variable);
-        }
-    }
 }
 
 impl Fresh for Pool {
+    fn enter(&mut self, _: u32) {}
+    fn leave(&mut self) {}
+    fn site(&mut self, named: Named, _: u32) -> u32 {
+        if let Named::Var(variable) = named {
+            self.copied.push(variable);
+        }
+        0
+    }
+    fn wrapped(&mut self) {}
+    fn counter(&mut self, _: u32) {}
     fn variable(&mut self, source: u32) -> u32 {
         source + COPIES
     }
@@ -394,7 +400,7 @@ fn built_plain<'a>(t: &T, b: &mut Builder<'a>, pool: &mut Pool) -> J<'a> {
         }
         Import(module, member) => {
             let kind = Module::External { name: format!("m{module}"), default: false, import_attributes: Option::None };
-            b.qualified(*module, &kind, Option::Some(member), 0)
+            b.qualified(*module, &kind, Option::Some(member), Imported { import: 0, member: 0 }, 0)
         }
     }
 }
@@ -433,7 +439,7 @@ fn legacy_text(a: &JsArena, value: Expr) -> String {
 /// `t` with a reference for each leaf that a substitution can bring, which are
 /// taken out in order. A literal to the right of `/`, `%` or `**` stays: put
 /// there later it would make the operation pure, a fact of the nodes above,
-/// which [`Builder::substitute`] does not write and no rule reads after it.
+/// which [`Builder::substitute_parameters`] does not write and no rule reads after it.
 fn without_leaves(t: &T, leaves: &mut Vec<T>) -> T {
     let mut each = |t: &T| Box::new(without_leaves(t, leaves));
     match t {
@@ -482,7 +488,7 @@ fn substituted<'a>(t: &T, b: &mut Builder<'a>, pool: &mut Pool) -> J<'a> {
     let value = built(&shell, b, pool);
     let mut statement: S<'a> = b.exp(value);
     for (index, leaf) in leaves.iter().enumerate() {
-        let replaced = b.substitute(&mut statement, LATER + index as u32, 1, |b| built(leaf, b, pool));
+        let replaced = substitute(b, &mut statement, LATER + index as u32, 1, |b| built(leaf, b, pool));
         assert_eq!(replaced, 1, "{t:?}");
     }
     let Statement::ExpressionStatement(node) = statement.stmt else { unreachable!("an expression") };
@@ -798,6 +804,22 @@ fn plain(t: &T) -> String {
     let mut a = JsArena::default();
     let value = legacy(t, &mut a);
     legacy_text(&a, value)
+}
+
+/// `===` reads through two `Some` that print as calls: they are gone, and the
+/// lowering counts them.
+#[test]
+fn an_equality_gives_back_the_calls_it_reads_through() {
+    let allocator = Allocator::default();
+    let mut b = Builder::new(&allocator);
+    let mut pool = Pool::default();
+    let [left, right] = [1, 2].map(|variable| {
+        let value = b.reference(variable, 0);
+        b.optional(value, Option::Some(9))
+    });
+    let equal = b.bin_rule(BinOp::EqEqEq, left, right, &mut pool);
+    assert_eq!(equal.row.kind, Kind::Bin);
+    assert_eq!(pool.released, [Released::Wrapped, Released::Wrapped]);
 }
 
 /// The equality of the rules is the one in use, on every pair of values and on

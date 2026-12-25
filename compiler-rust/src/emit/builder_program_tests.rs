@@ -3,12 +3,12 @@
 //! `builder_file_tests.rs`; here is what a program of the JS IR does not
 //! show: a form an operand gets later, the walks, the marks and the costs.
 use super::super::builder::tests::replay::{Operands, effects, found, inherited_by, listed, referenced, up_to, walk};
-use super::super::builder::tests::statements::{open_lists, substitute_below};
+use super::super::builder::tests::statements::{open_lists, substitute, substitute_below};
 use super::super::builder::{Below, Builder, J, Kind, List, MISPLACED_SPREAD, Row, S, flag, var};
 use super::super::builder_file::File;
 use super::super::builder_seal::Unit;
 use super::super::builder_jsx::{Element, jsx};
-use super::super::builder_program::{Arrow, Bound, Case, Raw, fun};
+use super::super::builder_program::{Arrow, Bound, Case, Imported, Raw, fun};
 use super::super::builder_shape::{Key, Scalar};
 use super::super::{Unsupported, raw::RawContext};
 use crate::js_ir::ForDirection;
@@ -68,8 +68,8 @@ fn value<'a>(b: &mut Builder<'a>, v: V) -> J<'a> {
             let object = b.reference(1, 0);
             b.dot(object, "Item", None, false)
         }
-        V::Imported => b.qualified(3, &Module::Ml, Some("make"), 5),
-        V::Module => b.qualified(3, &Module::Ml, None, 6),
+        V::Imported => b.qualified(3, &Module::Ml, Some("make"), Imported { import: 5, member: 0 }, 0),
+        V::Module => b.qualified(3, &Module::Ml, None, Imported { import: 6, member: 0 }, 0),
         V::Seq => {
             let (first, second) = (b.reference(1, 0), b.reference(1, 0));
             b.seq(first, second)
@@ -421,7 +421,7 @@ fn a_substitution_stops_at_its_uses_inside_a_loop() {
     let allocator = Allocator::default();
     let mut b = Builder::new(&allocator);
     let mut statement = FORMS.iter().find(|(name, _)| *name == "range: both").unwrap().1(&mut b, later, V::Dot);
-    assert_eq!(b.substitute(&mut statement, LATER, 1, |b| value(b, V::Dot)), 1);
+    assert_eq!(substitute(&mut b, &mut statement, LATER, 1, |b| value(b, V::Dot)), 1);
     assert_eq!(b.range_of(&statement), Some((Some(5), Kind::Var)));
     assert_eq!(text(&mut b, statement).unwrap(), "for (let v5 = v1.Item; v5 <= v40; ++v5) {}");
 }
@@ -446,10 +446,10 @@ fn a_sequence_before_a_simple_bound_is_one_value_computed_once() {
         let end = if bound.is_some() { b.reference(LATER + 1, 0) } else { b.reference(2, 0) };
         let mut statement = b.for_range(None, 5, Some(init), up_to(end), List::EMPTY);
         if init_later {
-            assert_eq!(b.substitute(&mut statement, LATER, 1, sequence), 1);
+            assert_eq!(substitute(&mut b, &mut statement, LATER, 1, sequence), 1);
         }
         if bound.is_some() {
-            assert_eq!(b.substitute(&mut statement, LATER + 1, 1, |b| b.reference(2, 0)), 1);
+            assert_eq!(substitute(&mut b, &mut statement, LATER + 1, 1, |b| b.reference(2, 0)), 1);
         }
         let text = text(&mut b, statement).unwrap();
         assert_eq!(text, "for (let v5 = (v1(), 1); v5 <= v2; ++v5) {}");
@@ -831,6 +831,19 @@ fn spans_go_to_what_has_a_token() {
         let mut value = value(&mut b, v);
         assert_eq!(b.locate(&mut value, span), Err(Unsupported("source map: located compound expression")));
     }
+    // Without a source map a span is the caller's: any node takes it, and what
+    // has one is printed as what has none.
+    b.mapped = false;
+    let mut call = value(&mut b, V::Dot);
+    b.locate(&mut call, span).unwrap();
+    assert_eq!(call.expr.span(), span);
+    let mut arrow = b.plain(1, List::EMPTY);
+    b.locate(&mut arrow, span).unwrap();
+    b.write_arrow(&mut arrow.expr, Arrow::Block(List::EMPTY)).unwrap();
+    let mut statement = b.exp(call);
+    b.locate_statement(&mut statement, span).unwrap();
+    assert_eq!(statement.stmt.span(), span);
+    b.mapped = true;
     let mut literal = b.plain(0, List::EMPTY);
     b.locate(&mut literal, span).unwrap();
     let written = b.write_arrow(&mut literal.expr, Arrow::Block(List::EMPTY));
@@ -904,10 +917,10 @@ fn a_nullish_test_of_an_imported_value_is_one_test() {
         ("a-b", "a-c", 3, false),
     ] {
         let mut b = Builder::new(&allocator);
-        let (x, null) = (b.qualified(3, &external(), Some(member), 5), b.null());
+        let (x, null) = (b.qualified(3, &external(), Some(member), Imported { import: 5, member: 0 }, 0), b.null());
         let left = b.bin(BinOp::EqEqEq, x, null);
         // Another id of the lowering for the same value.
-        let (x, undefined) = (b.qualified(module, &external(), Some(other), 6), b.undefined(false));
+        let (x, undefined) = (b.qualified(module, &external(), Some(other), Imported { import: 6, member: 0 }, 0), b.undefined(false));
         let right = b.bin(BinOp::EqEqEq, x, undefined);
         let test = b.bin(BinOp::Or, left, right);
         assert_eq!(referenced(&mut b, &test), [] as [u32; 0], "leaves");
@@ -924,10 +937,10 @@ fn an_imported_value_is_a_leaf() {
     let allocator = Allocator::default();
     let mut b = Builder::new(&allocator);
     let imported = value(&mut b, V::Imported);
-    let copy = b.copy_leaf(&imported.expr);
-    assert_eq!((copy.row, copy.row.payload), (imported.row, 5));
+    let copy = b.copy_leaf(&imported.expr, 0);
+    assert_eq!((copy.row, b.imported(copy.row).import), (imported.row, 5));
     let chain = b.dot(copy, "field", Some(0), false);
-    let copy = b.copy_members(&chain.expr, |_| {});
+    let copy = b.copy_members(&chain.expr, 0, |_| {});
     assert_eq!(copy.row, chain.row);
     let all = flag::PURE | flag::STRICT | flag::DELAY_SAFE | flag::SUBEXPR | flag::DUPLICABLE;
     assert_eq!(imported.row.flags, all);
@@ -936,10 +949,10 @@ fn an_imported_value_is_a_leaf() {
     assert_eq!(referenced(&mut b, &assignment), [3]);
     let mut statement = b.exp(assignment);
     // The module under the member is no reference to variable 3.
-    assert_eq!(b.substitute(&mut statement, 3, u32::MAX, |b| b.int(1)), 1);
+    assert_eq!(substitute(&mut b, &mut statement, 3, u32::MAX, |b| b.int(1)), 1);
     assert_eq!(text(&mut b, statement).unwrap(), "v3.make = 1;");
     let default = Module::External { name: "m".into(), default: true, import_attributes: None };
-    let (value, right) = (b.qualified(3, &default, Some("x"), 0), b.int(1));
+    let (value, right) = (b.qualified(3, &default, Some("x"), Imported { import: 0, member: 0 }, 0), b.int(1));
     let assignment = b.bin(BinOp::Eq, value, right);
     assert_eq!(referenced(&mut b, &assignment), [] as [u32; 0]);
     let statement = b.exp(assignment);
@@ -1105,7 +1118,7 @@ fn a_deep_nest_costs_its_levels() {
                 }
             };
             let before = b.steps;
-            uses += b.substitute(&mut statement, LATER, u32::MAX, |b| value(b, V::Dot));
+            uses += substitute(&mut b, &mut statement, LATER, u32::MAX, |b| value(b, V::Dot));
             substituted += b.steps - before;
             b.stage(statement);
             inner = b.list(mark);

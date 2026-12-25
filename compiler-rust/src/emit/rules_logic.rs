@@ -673,11 +673,7 @@ impl<'a> Builder<'a> {
                     wanted[at] |= TAKEN;
                     Step::Take(at as u32)
                 }
-                _ => {
-                    let copy = self.copy(expr, ground);
-                    self.references(&copy, |_, reference| ground.copied(reference));
-                    Step::Copied(copy)
-                }
+                _ => Step::Copied(self.copy(expr, ground)),
             };
         }
         wanted.iter_mut().for_each(|id| *id &= !TAKEN);
