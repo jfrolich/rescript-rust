@@ -1,0 +1,1 @@
+- Rust compiler: type the value of an optional record field as an argument of the predefined `Some`, also when the program has a type called `option` of its own. Such a field was accepted where OCaml refuses it.

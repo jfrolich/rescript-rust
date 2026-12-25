@@ -1002,18 +1002,6 @@ fn scan_child_component_from_signature(
     (found, scanned_items)
 }
 
-/// `path` with its head identifier replaced by the path `head`. Cost: one
-/// step per component of `path`.
-fn replace_path_head(path: &Path, head: Path) -> Path {
-    match path.view() {
-        PathView::Pident(_) => head,
-        PathView::Pdot(parent, name, pos) => {
-            Path::pdot_pos(replace_path_head(parent, head), *name, *pos)
-        }
-        PathView::Papply(functor, arg) => Path::papply(replace_path_head(functor, head), *arg),
-    }
-}
-
 impl QualifiedModuleComponents {
     pub(crate) fn new(
         access_path: Path,
@@ -1167,33 +1155,26 @@ impl QualifiedModuleComponents {
                     // at this path (`O.R`, compiler/ml/env.ml:1369-1410,
                     // 1519) before env.ml:1504 scrapes the alias. Bare, `R` would
                     // name whatever identifier of the compiling unit has its
-                    // stamp. Cost: one name probe of the index per alias
-                    // of a module that is not a unit.
-                    let head = alias_source.head();
-                    let sibling = if head.is_persistent() {
-                        None
-                    } else {
-                        index.module(head.name())
-                    };
-                    let alias_source = match sibling {
-                        Some((sibling, sibling_pos))
-                            if matches!(
+                    // stamp, and so it is for the functor and the argument of
+                    // an application (`module J = F(Arg).I`). Cost: one name
+                    // probe of the index per identifier of the target that is
+                    // not a unit.
+                    let alias_source =
+                        crate::cmi::enclosing_names::qualify(alias_source, &mut |id| {
+                            if id.is_persistent() {
+                                return None;
+                            }
+                            let (sibling, pos) = index.module(id.name())?;
+                            matches!(
                                 &signature[sibling],
                                 SignatureItem::SigModule(sibling_id, _, _)
-                                    if sibling_id.same(head) && sibling_id.equal(head)
-                            ) =>
-                        {
-                            replace_path_head(
-                                alias_source,
-                                ctx.dotted_from_ident(
-                                    shared_access_path.clone(),
-                                    *head,
-                                    sibling_pos as i32,
-                                ),
+                                    if sibling_id.same(id) && sibling_id.equal(id)
                             )
-                        }
-                        _ => **alias_source,
-                    };
+                            .then(|| {
+                                ctx.dotted_from_ident(shared_access_path.clone(), *id, pos as i32)
+                            })
+                        })
+                        .unwrap_or(**alias_source);
                     let component_path =
                         ctx.dotted_from_ident(shared_access_path.clone(), *id, runtime_pos as i32);
                     // OCaml compiler/ml/env.ml:1517 `scrape_alias` follows
@@ -2105,6 +2086,28 @@ fn access_path_is_direct_opened_component(env: &super::env::Env, access_path: &P
         && env.path_starts_with_opened_component(access_path)
 }
 
+/// The declaration of an alias in a loaded unit with its target at the path the
+/// modules around it give it (`prefix_idents`, compiler/ml/env.ml:1530, before
+/// `scrape_alias`, env.ml:1517). As declared the target starts at an identifier
+/// only the unit binds: another unit of the same shape has the same stamps, and
+/// the components kept under that path are of whichever unit asked first.
+/// `None` when there is nothing to place. Cost: one probe a module out to the
+/// one that binds the target.
+fn placed_alias_decl(stored: &StoredModuleComponents) -> Option<ModuleDeclaration> {
+    let ModuleType::MtyAlias(presence, target) = &stored.module_decl.md_type else {
+        return None;
+    };
+    let around = stored.parent_context.as_ref()?;
+    if !around.path().head_opt().is_some_and(|head| head.is_persistent()) {
+        return None;
+    }
+    let placed = crate::cmi::enclosing_names::qualify(target, &mut |id| around.place(id))?;
+    Some(ModuleDeclaration {
+        md_type: ModuleType::MtyAlias(*presence, Arc::new(placed)),
+        ..stored.module_decl.clone()
+    })
+}
+
 fn build_local_module_components(
     stored: &StoredModuleComponents,
     pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
@@ -2113,7 +2116,8 @@ fn build_local_module_components(
 ) -> Option<QualifiedModuleComponents> {
     let env = stored.seed_env.as_ref();
     let access_path = &stored.access_path;
-    let md = &stored.module_decl;
+    let placed = placed_alias_decl(stored);
+    let md = placed.as_ref().unwrap_or(&stored.module_decl);
     let parent_substitution_context = stored
         .parent_context
         .as_ref()
@@ -2471,6 +2475,20 @@ fn build_local_module_components(
     )
 }
 
+/// Identity of one binding of a module in an environment. An identifier does
+/// not have one: `module type of M` and a signature that is compared with
+/// itself bind the identifiers of `M` again, to other modules. Only equality
+/// and hashing matter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ModuleBindingId(u64);
+
+impl ModuleBindingId {
+    fn fresh() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        ModuleBindingId(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct StoredModuleComponents {
     seed_env: Box<super::env::Env>,
@@ -2493,9 +2511,10 @@ pub(crate) struct StoredModuleComponents {
     of_view: std::cell::Cell<bool>,
     /// Built during a store build (see `StructureComponentTables::in_store`).
     in_store: bool,
-    /// Key of this module's compilation-private components (see
+    /// Which binding of a module this is. Also the key of its
+    /// compilation-private components (see
     /// `TypeContext::local_stored_components`).
-    local_id: u64,
+    binding: ModuleBindingId,
     cached_piece: OnceCell<Rc<super::context::StorePiece>>,
     functor_component_result: OnceCell<ModuleType>,
     functor_component_piece: OnceCell<Rc<super::context::StorePiece>>,
@@ -2527,10 +2546,7 @@ impl StoredModuleComponents {
             world_child: OnceCell::new(),
             of_view: std::cell::Cell::new(false),
             in_store: super::thread_store::store_build_active(),
-            local_id: {
-                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            },
+            binding: ModuleBindingId::fresh(),
             cached_piece: OnceCell::new(),
             functor_component_result: OnceCell::new(),
             functor_component_piece: OnceCell::new(),
@@ -2559,6 +2575,11 @@ impl StoredModuleComponents {
         })
     }
 
+    /// Which binding of a module this is. O(1).
+    pub(crate) fn binding(&self) -> ModuleBindingId {
+        self.binding
+    }
+
     /// The seed environment of this module's tables: what the scan of its
     /// parent had installed when it reached the module.
     pub(crate) fn seed_env(&self) -> &super::env::Env {
@@ -2577,11 +2598,11 @@ impl StoredModuleComponents {
         if self.of_view.get() {
             // One probe of the compilation's table; the build is once per
             // compilation.
-            if let Some(components) = ctx.local_stored_components(self.local_id) {
+            if let Some(components) = ctx.local_stored_components(self.binding) {
                 return Some(f(components.as_ref()));
             }
             let components = Rc::new(self.build_components(pers_env, ctx, cache_mode)?);
-            ctx.set_local_stored_components(self.local_id, components.clone());
+            ctx.set_local_stored_components(self.binding, components.clone());
             return Some(f(components.as_ref()));
         }
         if let Some(components) = self.cached.get().cloned() {
@@ -2595,7 +2616,7 @@ impl StoredModuleComponents {
         }
 
         if self.in_store {
-            if let Some(components) = ctx.local_stored_components(self.local_id) {
+            if let Some(components) = ctx.local_stored_components(self.binding) {
                 // Compilation-private, like the build that produced it.
                 ctx.poison_store_build_for("local-stored-components");
                 return Some(f(components.as_ref()));
@@ -2613,7 +2634,7 @@ impl StoredModuleComponents {
                 // Built from this compilation's private state (such as a
                 // renamed persistent signature): keep it for this compilation
                 // only.
-                None => ctx.set_local_stored_components(self.local_id, components.clone()),
+                None => ctx.set_local_stored_components(self.binding, components.clone()),
             }
             return Some(f(components.as_ref()));
         }
@@ -2676,7 +2697,7 @@ impl StoredModuleComponents {
                 ctx,
             );
             if let Some(enclosing) = &self.parent_context {
-                crate::cmi::enclosing_names::qualify_enclosing_names_of_result(
+                crate::cmi::enclosing_names::qualify_enclosing_names_around(
                     &mut result,
                     enclosing,
                     ctx,

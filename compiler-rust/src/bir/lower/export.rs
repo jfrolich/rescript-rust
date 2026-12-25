@@ -1917,7 +1917,7 @@ mod tests {
     use crate::lambda::lam_compile::LambdaCompiler;
     use crate::lambda::lam_constant::Constant as C;
     use crate::lambda::lam_primitive::{Mutable, Primitive as P};
-    use crate::lambda::{ApInfo, ApplyStatus, LamLoc, TagInfo};
+    use crate::lambda::{ApInfo, LamLoc, TagInfo};
 
     fn id(name: &str, stamp: i32) -> Ident {
         Ident::new(name, stamp, IdentFlags::NONE)
@@ -1936,7 +1936,6 @@ mod tests {
             callee,
             &[unit],
             ApInfo {
-                status: ApplyStatus::InferFull,
                 loc: LamLoc::NONE,
             },
         )
@@ -2029,7 +2028,6 @@ mod tests {
             callee,
             &[arg],
             ApInfo {
-                status: ApplyStatus::InferFull,
                 loc: LamLoc::NONE,
             },
         )
@@ -2149,7 +2147,6 @@ mod tests {
                 callee,
                 &[unit],
                 ApInfo {
-                    status: ApplyStatus::InferFull,
                     loc: LamLoc::NONE,
                 },
             ))
@@ -2278,7 +2275,7 @@ mod tests {
         }
         let callee = a.var(used);
         let unit = a.const_(C::JsUndefined { is_unit: true });
-        let mut body = a.apply_raw(callee, &[unit], ApInfo { status: ApplyStatus::InferFull, loc: LamLoc::NONE });
+        let mut body = a.apply_raw(callee, &[unit], ApInfo { loc: LamLoc::NONE });
         for level in 0..depth {
             body = guarded(a, body);
             if level + 1 < depth {
@@ -2717,7 +2714,6 @@ mod tests {
                     read,
                     &[unit],
                     ApInfo {
-                        status: ApplyStatus::InferFull,
                         loc: LamLoc::NONE,
                     },
                 )

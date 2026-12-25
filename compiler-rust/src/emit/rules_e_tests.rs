@@ -28,6 +28,14 @@ use std::cell::Cell;
 #[path = "rules_logic_tests.rs"]
 mod logic;
 
+/// The rules of the primitives, over the same values.
+#[path = "rules_m_tests.rs"]
+mod primitives;
+
+/// The rules on statements, over the same values.
+#[path = "rules_s_tests.rs"]
+mod statements;
+
 /// An expression, described once. Variable `i` is named `v<i>`.
 #[derive(Clone, Debug)]
 enum T {
@@ -57,6 +65,8 @@ enum T {
     Constant(Vec<T>),
     /// A record whose fields `f0`, `f1`, ... are optional.
     Record(Vec<T>),
+    /// The tag of a variant.
+    Tag(Box<T>),
     /// `Some(value)` that prints as its value.
     Some(Box<T>),
     /// A function of so many parameters.
@@ -65,6 +75,8 @@ enum T {
     IsArray(Box<T>),
     /// A member of the module `v40` or `v41`.
     Import(u32, &'static str),
+    /// A name the unit does not bind.
+    Global(&'static str),
 }
 use T::*;
 
@@ -72,12 +84,18 @@ use T::*;
 #[derive(Default)]
 struct Pool {
     texts: Vec<String>,
+    /// The segments of each template, as they are spelled and what they stand
+    /// for, the last of the one being made.
+    templates: Vec<Vec<(String, String)>>,
+    open: Vec<(String, String)>,
     tags: Vec<TagInfo>,
     released: Vec<Released>,
-    copied: Vec<u32>,
+    copied: Vec<Released>,
     functions: u32,
 }
 
+/// The variable the runtime's integers are imported as.
+const INTEGERS: u32 = 49;
 /// The first id of a variable that is a copy of `id - COPIES`.
 const COPIES: u32 = 50;
 
@@ -90,7 +108,23 @@ impl Ground for Pool {
         self.texts.len() as u32 - 1
     }
     fn cooked(&self, template: u32) -> &str {
-        &self.texts[template as usize]
+        &self.templates[template as usize][0].1
+    }
+    fn source(&self, template: u32) -> &str {
+        &self.templates[template as usize][0].0
+    }
+    fn segment(&mut self, source: &str, semantic: &str) {
+        self.open.push((source.into(), semantic.into()));
+    }
+    fn end_template(&mut self) -> u32 {
+        self.templates.push(std::mem::take(&mut self.open));
+        self.templates.len() as u32 - 1
+    }
+    fn sources(&self, template: u32) -> impl ExactSizeIterator<Item = &str> {
+        self.templates[template as usize].iter().map(|segment| segment.0.as_str())
+    }
+    fn int_call(&mut self, _: bool) -> RuntimeCall {
+        RuntimeCall { module: INTEGERS, import: 9, info: 0 }
     }
     fn is_one_variable(&self, x: u32, y: u32) -> bool {
         x % COPIES == y % COPIES
@@ -102,9 +136,16 @@ impl Ground for Pool {
         self.released.push(given);
     }
     fn copied(&mut self, reference: Reference) {
-        if let Reference::Var { variable, .. } = reference {
-            self.copied.push(variable);
-        }
+        self.copied.push(as_released(reference));
+    }
+}
+
+/// What is told when `reference` goes.
+fn as_released(reference: Reference) -> Released {
+    match reference {
+        Reference::Var { variable, id } => Released::Var { variable, id },
+        Reference::Named { id } => Released::Named { id },
+        Reference::Function(header) => Released::Function(header),
     }
 }
 
@@ -236,6 +277,10 @@ fn legacy(t: &T, a: &mut JsArena) -> Expr {
             let tag = a.tag_id(record(items.len()));
             ExprKind::CamlBlock(list(items, a), MutableFlag::Immutable, tag)
         }
+        Tag(x) => {
+            let x = legacy(x, a);
+            ExprKind::CamlBlockTag(x, a.str("TAG"))
+        }
         Some(x) => ExprKind::OptionalBlock(legacy(x, a), true),
         Fun(count) => {
             let params: Vec<_> = (0..*count).map(|i| ident(20 + i)).collect();
@@ -264,6 +309,7 @@ fn legacy(t: &T, a: &mut JsArena) -> Expr {
             let module = ModuleId { id, kind, dynamic_import: false };
             ExprKind::Qualified(a.qual_id(module, Option::Some((*member).into())))
         }
+        Global(name) => ExprKind::Var(a.ident_id(Ident::new(*name, 0, IdentFlags::JS))),
     };
     let value = a.expr(kind);
     match next_place() {
@@ -314,7 +360,8 @@ fn built_plain<'a>(t: &T, b: &mut Builder<'a>, pool: &mut Pool) -> J<'a> {
             b.string(s, id)
         }
         Template(s) => {
-            let (id, mark) = (pool.intern(s), b.mark());
+            pool.segment(s, s);
+            let (id, mark) = (pool.end_template(), b.mark());
             b.template([*s].into_iter(), mark, id)
         }
         Bool(value) => b.boolean(*value),
@@ -376,9 +423,13 @@ fn built_plain<'a>(t: &T, b: &mut Builder<'a>, pool: &mut Pool) -> J<'a> {
             pool.tags.push(tag.clone());
             b.block_literal(mark, &tag, pool.tags.len() as u32 - 1, if matches!(t, Constant(_)) { 2 } else { 0 })
         }
+        Tag(x) => {
+            let x = built(x, b, pool);
+            b.dot(x, "TAG", Option::None, true)
+        }
         Some(x) => {
             let x = built(x, b, pool);
-            b.optional(x, true)
+            b.optional(x, Option::None)
         }
         Fun(count) => {
             let (mark, header) = (b.stage_mark(), pool.functions);
@@ -396,20 +447,16 @@ fn built_plain<'a>(t: &T, b: &mut Builder<'a>, pool: &mut Pool) -> J<'a> {
             let kind = Module::External { name: format!("m{module}"), default: false, import_attributes: Option::None };
             b.qualified(*module, &kind, Option::Some(member), 0)
         }
+        Global(name) => b.named(name, true),
     }
 }
 
 const _: () = assert!(fun::METHOD != 0);
 
-/// The variables referred to at or below `value`, sorted.
-fn variables<'a>(b: &mut Builder<'a>, value: &J<'a>) -> Vec<u32> {
+/// The references and function literals at or below `value`.
+fn references<'a>(b: &mut Builder<'a>, value: &J<'a>) -> Vec<Released> {
     let mut found = Vec::new();
-    b.references(value, |_, reference| {
-        if let Reference::Var { variable, .. } = reference {
-            found.push(variable);
-        }
-    });
-    found.sort_unstable();
+    b.references(value, |_, reference| found.push(as_released(reference)));
     found
 }
 
@@ -422,7 +469,7 @@ fn text<'a>(b: &mut Builder<'a>, value: J<'a>) -> String {
     let list = b.list(mark);
     let list = b.seal(list, &Names::new()).unwrap();
     let body = b.statements_of(list);
-    print_with_copies(b, body, 2 * COPIES, COPIES)
+    print_with_copies(b, body, 2 * COPIES, COPIES).replace(&format!("v{INTEGERS}."), "Primitive_int.")
 }
 
 fn legacy_text(a: &JsArena, value: Expr) -> String {
@@ -457,6 +504,7 @@ fn without_leaves(t: &T, leaves: &mut Vec<T>) -> T {
         Tuple(items) => Tuple(items.iter().map(|x| *each(x)).collect()),
         Constant(items) => Constant(items.iter().map(|x| *each(x)).collect()),
         Record(items) => Record(items.iter().map(|x| *each(x)).collect()),
+        Tag(x) => Tag(each(x)),
         Some(x) => Some(each(x)),
         // A substitution does not walk past a function.
         Fun(_) | Import(..) => t.clone(),
@@ -507,7 +555,7 @@ fn oracle(operands: &[T], old: Old<'_>, new: New<'_>) -> String {
         let (mut b, mut pool) = (Builder::new(&allocator), Pool::default());
         let make = if substitution { substituted } else { built };
         let values: Vec<J<'_>> = operands.iter().map(|t| make(t, &mut b, &mut pool)).collect();
-        let mut before: Vec<u32> = values.iter().flat_map(|value| variables(&mut b, value)).collect();
+        let mut before: Vec<Released> = values.iter().flat_map(|value| references(&mut b, value)).collect();
         let result = new(&mut b, values, &mut pool);
         assert_eq!(b.row(&result.expr), result.row, "{operands:?}: the table row is the handle's");
         assert_eq!(b.operands.len(), 0, "{operands:?}: the operand stack is as it was");
@@ -520,11 +568,8 @@ fn oracle(operands: &[T], old: Old<'_>, new: New<'_>) -> String {
                 "{operands:?}: STRICT"
             );
         }
-        let mut after = variables(&mut b, &result);
-        after.extend(pool.released.iter().filter_map(|given| match given {
-            Released::Var { variable, .. } => Option::Some(*variable),
-            _ => Option::None,
-        }));
+        let mut after = references(&mut b, &result);
+        after.append(&mut pool.released);
         before.append(&mut pool.copied);
         before.sort_unstable();
         after.sort_unstable();
@@ -561,10 +606,13 @@ fn values() -> Vec<T> {
     vec![
         v(1),
         v(2),
+        Global("a"),
+        Global("b"),
         Int(0),
         Int(1),
         Int(-1),
         Int(i32::MIN),
+        Int(i32::MAX),
         Float("0."),
         Float("1.5"),
         Big(true, "0"),
@@ -633,6 +681,9 @@ fn values() -> Vec<T> {
         bin(BinOp::Ge, v(1), v(2)),
         bin(BinOp::FloatLt, v(1), v(2)),
         bin(BinOp::Plus, v(1), v(2)),
+        bin(BinOp::Plus, effect(), Int(2)),
+        bin(BinOp::Plus, v(1), Int(i32::MAX)),
+        bin(BinOp::Minus, v(1), Int(2)),
         bin(BinOp::Div, v(1), Int(0)),
         bin(BinOp::Div, v(1), Int(2)),
         bin(BinOp::Eq, v(1), v(2)),
@@ -695,13 +746,13 @@ fn je3_a_nullish_test_is_that_of_the_rule_in_use() {
 #[test]
 fn je4_an_operation_is_that_of_the_rule_in_use() {
     use BinOp::*;
-    for op in [Plus, Ge, Gt, EqEqEq] {
+    for op in [Plus, Minus, Ge, Gt, EqEqEq] {
         pairs(|x, y| {
             bin_oracle(op, x, y);
         });
     }
     // Nothing is decided about these.
-    for op in [Minus, Lt, Le, NotEqEq, FloatLt, FloatGe] {
+    for op in [Lt, Le, NotEqEq, FloatLt, FloatGe] {
         for x in &values() {
             for y in [Int(0), Int(-1), Null, x.clone()] {
                 bin_oracle(op, x, &y);
@@ -874,8 +925,8 @@ fn a_node_taken_apart_gives_back_its_operands() {
             ("length", 1, &|b, mut e, _| b.length(e.pop().unwrap())),
             ("dot", 1, &|b, mut e, _| b.dot(e.pop().unwrap(), "a", Option::None, false)),
             ("dot by key", 1, &|b, mut e, _| b.dot(e.pop().unwrap(), "a-b", Option::Some(1), false)),
-            ("some", 1, &|b, mut e, _| b.optional(e.pop().unwrap(), true)),
-            ("some of the runtime", 1, &|b, mut e, _| b.optional(e.pop().unwrap(), false)),
+            ("some", 1, &|b, mut e, _| b.optional(e.pop().unwrap(), Option::None)),
+            ("some of the runtime", 1, &|b, mut e, _| b.optional(e.pop().unwrap(), Option::Some(9))),
             ("await", 1, &|b, mut e, _| b.await_(e.pop().unwrap())),
             ("spread", 1, &|b, mut e, _| b.spread(e.pop().unwrap())),
             ("bin", 2, &|b, e, _| {
@@ -1104,8 +1155,8 @@ fn chains() {
             steps as u64
         }),
         ("strict equality of options", |b, pool, n| {
-            let x = chain(b, n, |b, value| b.optional(value, true));
-            let y = chain(b, n, |b, value| b.optional(value, true));
+            let x = chain(b, n, |b, value| b.optional(value, Option::None));
+            let y = chain(b, n, |b, value| b.optional(value, Option::None));
             let from = b.steps;
             let value = b.bin_rule(BinOp::EqEqEq, x, y, pool);
             assert!(matches!(b.operand(&value.expr, 0), Operand::Node(expr) if b.row(expr).kind == Kind::Var));

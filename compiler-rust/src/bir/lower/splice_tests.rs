@@ -53,7 +53,7 @@ impl Shape {
             Shape::Sparse => {
                 let mut tag = TagInfo::record(fields, MutableFlag::Immutable);
                 let TagInfo::Record(record) = &mut tag else { unreachable!() };
-                record.logical_field_count = Some(4);
+                record.sparse = Some(crate::lambda::lam_tag_info::SparseFields { count: 4, positions: self.written(count).iter().map(|&at| at as u32).collect() });
                 tag
             }
             Shape::Module => TagInfo::module(fields.into_iter().map(|(field, _)| field).collect()),
@@ -63,7 +63,6 @@ impl Shape {
                     name: "I".to_string(),
                     num_nonconst: 2,
                     fields,
-                    logical_field_count: None,
                     mutable_flag: MutableFlag::Immutable,
                     runtime: Box::new(crate::types::VariantBlock::Tagged(*tag.runtime)),
                 }))
@@ -1658,6 +1657,7 @@ pub(super) fn warm_end(a: &LamArena, root: Lam) -> [[u64; 6]; 2] {
                 allocation_counter::measure(|| shake::shake(&mut js, &mut state.arena, &mut block, plan, shaken))
             },
         ].map(|info| info.count_total);
+        assert!(shaken.is_clear(), "the next unit has other rows");
     }
     allocations
 }

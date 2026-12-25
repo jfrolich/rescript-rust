@@ -8911,9 +8911,8 @@ backtrack, as OCaml's `set_typeset` logs them (`btype.ml:80`, `706`,
 A difference without a program: Rust adds no scope where OCaml's
 `type_cases` adds one for a `switch` without a generalized constructor
 that gets an exhaustiveness check (`typecore.ml:4913-4914`, `if do_init &&
-not has_gadts then init_env ()`); Rust's `type_match` and
-`finish_non_gadt_type_cases` raise the level there but call no
-`add_gadt_instance_level`. It cannot be seen: a member is only ever added
+not has_gadts then init_env ()`); Rust's `type_cases` raises the level
+there but calls no `add_gadt_instance_level`. It cannot be seen: a member is only ever added
 at the expansion level of an equation, or at the level of a set that
 already holds the type. The patterns of that `switch` have no
 generalized constructor and add no equation, so OCaml's inner set stays
@@ -8995,7 +8994,7 @@ scope in two places: `type_function_nary`'s `init_env`, for a function
 whose parameters contain a generalized constructor (`has_gadts`) and for
 one with a parameter that is not a plain variable, such as `()`, whose
 patterns get an exhaustiveness check (`do_init && !has_gadts`,
-`typecore.ml:4196-4197`); and `type_match`, for a `switch` with a
+`typecore.ml:4196-4197`); and `type_cases`, for a `switch` with a
 generalized constructor only (`typecore.ml:4819-4828`). Most of the 434
 are the second kind of function. 7 of the 788 units add an instance.
 
@@ -9531,7 +9530,7 @@ fixes):
 | 4363 | `type_argument` | function arguments (10634); record fields (15998); `r.f = v` (16967) | yes, except `r.f = v`: no, not reached (below) |
 | 4738, 4750 | `type_construct` (the context is `None` except for the `Some` an optional field injects) | `type_construct` (14640, 14659) | no, not reached (below) |
 | 4789 | `type_statement` | `type_statement_with` (7890) | yes |
-| 4912 | `type_cases`, `~context:None` | `type_match` (12116, 12148) | yes (None in both) |
+| 4912 | `type_cases`, `~context:None` | `type_cases` (its last unification of the cases) | yes (None in both) |
 | 5092 | `type_let` with a constraint | binding typing | yes (every caller passes `~context:None`: 2703, 4091, typemod.ml:1438) |
 
 There is no Rust counterpart of a separate `Pexp_newtype` arm in OCaml's
@@ -30189,6 +30188,93 @@ OCaml answers, the answer is the same, in `super_errors/fixtures`:
 
   No fixture: the harnesses record OCaml's answer, which has the wrong warning.
 
+- **K-2, kept: OCaml's answer is wrong, and can change the JavaScript.** OCaml
+  gives each constructor of an example of a missing case a name of its own, the
+  constructor's name followed by a counter (`Conv.fresh`,
+  parmatch.ml:1953-1958), and finds the constructor again by that name. `W` with
+  21 and `W2` with 1 are one name. Here the counter stands in front and ends at
+  a colon, so no two names are equal. It takes a constructor whose name is
+  another's followed by digits.
+
+  *A missing case that is not reported.* The example `W2` is read as `W`, which
+  has another type, so OCaml takes the match for complete:
+
+  ```rescript
+  type rec g<_> =
+    | S: g<int> | W: g<string>
+    | FA: g<string> | FB: g<string> | FC: g<string> | FD: g<string>
+    | FE: g<string> | FF: g<string> | FG: g<string> | FH: g<string>
+    | FI: g<string> | FJ: g<string> | FK: g<string> | FL: g<string>
+    | FM: g<string> | FN: g<string> | FO: g<string> | FP: g<string>
+    | FQ: g<string> | FR: g<string> | FS: g<string> | W2: g<int>
+  let f = (x: g<int>) => switch x { | S => 0 }
+  ```
+
+  OCaml: no warning, and `f(W2)` is 0. Here: warning 8 with `W2`, and the
+  JavaScript throws `Match_failure`.
+
+  *An example with the wrong constructor.*
+
+  ```rescript
+  type t = A(bool) | A1(bool) | A2(bool) | A3(bool)
+  let f = (x: t, y1: t) => switch (x, y1) {
+    | (A(true), A(true)) => 0
+  }
+  ```
+
+  Both give warning 8. The last line of the example is
+  `| (A(_) | A2(_) | A3(_), _)` in OCaml and `| (A1(_) | A2(_) | A3(_), _)` here;
+  the constructor that is missing is `A1`.
+
+  No fixture: the harnesses record OCaml's answer
+  (`a_missing_constructor_is_not_taken_for_another`).
+
+- **K-3, kept: OCaml's answer is wrong, and can change the JavaScript.** An
+  example of a missing case is typed again to see whether it can occur. OCaml
+  types a record's rest again too, by the name of its type, and takes a failure
+  for "cannot occur" (`conv_record_rest`, parmatch.ml:1960-1972). Then the match
+  counts as complete: no warning 8, and one of the cases is taken for the
+  missing value. Here a rest keeps the type it has in its case. Each of these
+  matches is incomplete, and only OCaml is silent:
+
+  ```rescript
+  type s = {b: bool}
+  type r = {a: int, b: bool}
+  // a case names a field of the rest, and the rest comes later
+  let f1 = (x: r) => switch x { | {a: 2, b: true} => 1 | {a: 1, ...s as z} => 0 }
+  // two rests of one name
+  let f2 = (x: (r, r)) => switch x {
+    | ({a: 1, ...s as z}, _) => 0
+    | (_, {a: 1, ...s as z}) => 1
+  }
+  // an example of several patterns that do not bind the same rests
+  let f3 = (x: array<r>) => switch x {
+    | [{a: 1, ...s as z}, _] => 1
+    | [_, {a: 2, ...s as y}] => 2
+  }
+  // the name of the type has another meaning after an `open`
+  module M = { type t = {b: bool} }
+  open M
+  module N = {
+    module M = { type t = int }
+    let f4 = (x: r) => switch x { | {a: 1, ...t as z} => 0 }
+  }
+  ```
+
+  With `module M = {}` in `N`, OCaml refuses the program: "This type
+  constructor, `M.t`, can't be found."
+
+  An example that names a field of the rest without `?` is written without the
+  rest, `{a: 2, b: false, _}`: with it, it would be no pattern. Where OCaml
+  writes an example its text is the same.
+
+  *Warning 112 is given once.* A field bound with `?` that is also in the rest
+  is reported at the pattern. OCaml reports it at the same place again each time
+  it types an example, so two or three times in all.
+
+  No fixture for these: the harnesses record OCaml's answer
+  (`a_rest_does_not_hide_a_missing_case`).
+
 ## L — the unit's own name
 
 - **L-1, kept.** `-open Own.M`, where `Own` is the unit being compiled. In a
@@ -30246,3 +30332,177 @@ does not come to the dict pattern, both give the example:
   (`extract_option_type`, typecore.ml:418-421), so there is no answer to agree
   with. The new checker reports a type clash at the argument
   (`the_errors_of_a_call_have_ocamls_place`). Today's accepts the program.
+
+- **N-2, no assertion but an accident; both checkers accept.** An operator
+  whose left operand is a variable that the right operand gives a type:
+
+  ```rescript
+  let f = (g, x) => x + g(x +. 2.0)
+  let h = (g, x) => {
+    let _ = x +. 1.0
+    x + g(x +. 2.0)
+  }
+  ```
+
+  OCaml refuses both at `x`, and accepts `g(x +. 2.0) + x`, and `h` with
+  `g(2.0)`. `translate_unified_ops` (typecore.ml:4405-4407) keeps the node of the
+  left operand's type while it types the right one. When that links the node to
+  another, the kept one is no `float`, the operator falls back to `int`, and
+  `x` clashes. The new checker looks at both types after both operands
+  are typed: `float`. The same with `string`, `bigint` and the other
+  operators. When the right operand makes the variable an abbreviation of a base
+  type, today's checker refuses as OCaml does and the new one accepts. What
+  OCaml accepts has the same type in the new checker: the left operand's type
+  only becomes known, never another one.
+- **N-3, warnings once.** OCaml and today's checker type an operand again to give
+  it the other one's type, so what is warned of in it is warned of twice, and
+  2^n times below `n` operators nested to the right. The new checker types it once
+  and warns once. `1 + (1 + (1 + switch x { | Some(_) => 1 }))` gives warning 8
+  eight times in OCaml.
+
+## O — a match the compiler takes for complete
+
+The check for missing cases gives up after 1,000 questions and then answers that
+the match is complete (`exhaust_gadt_limit`, parmatch.ml:1375). A match is also
+compiled with less knowledge of the value than the check had.
+
+- **O-1, repaired here.** When a match taken for complete comes to a place where
+  no case is left, OCaml's compiler ends with
+
+  ```
+  >> Fatal error: Matching.comp_exit
+  Fatal error: exception Misc.Fatal_error
+  ```
+
+  This happens for a match that misses a case the check gave up on, and also for
+  one that misses none:
+
+  ```rescript
+  let f = (d: dict<bool>, x: [#x | #y(bool) | #z], n: int) => switch (d, x) {
+    | (_, #y(true | false)) => 0
+    | (dict{"k": ?Some(_)}, (#x | #z)) if n == 1 => 1
+    | (dict{"k": ?None}, (#x | #z)) => 2
+    | (_, (#x | #z)) => 3
+    | (dict{"k": ?None}, #y(true | false)) => 4
+    | (dict{"k": ?Some(true | false)}, #y(true | false)) if n == 5 => 5
+  }
+  ```
+
+  Here such a match, and only such a match, is compiled again as one that may
+  miss a case: a value no case matches raises `Match_failure` with the place of
+  the match. The warnings are OCaml's. Library test
+  `a_match_with_an_exit_and_no_target_is_compiled_as_partial`.
+
+- **O-2, OCaml's, kept.** Where the match compiler meets no such place, the last
+  case takes the missing values, without a warning:
+
+  ```rescript
+  type k3 = K3_0x | K3_1x | K3_2x
+  type pv = [#a | #b | #c(int) | #d(bool)]
+  let f = (d: dict<int>, y: (bool, k3), x: pv) => switch (d, y, x) {
+    | (dict{"k": (1 | 5 | -1 | 2)}, ((true | false), (K3_0x | K3_1x | K3_2x)), (#c(_) | #d((true | false)))) => 0
+    | (dict{"k": _}, ((true | false), (K3_0x | K3_1x | K3_2x)), #c(_)) => 1
+    | (dict{"k": _}, ((true | false), (K3_0x | K3_1x | K3_2x)), #d((true | false))) => 2
+    | (dict{"l": 0, "k": _}, _, _) => 3
+    | (dict{"l": 5, "k": _}, ((true | false), _), (#c(_) | #a | #b)) => 4
+    | (_, ((true | false), (K3_0x | K3_1x | K3_2x)), (#a | #b)) => 5
+  }
+  ```
+
+  `f(dict{}, (true, K3_0x), #c(1))` matches no case and gives 5, in OCaml and
+  here. The JavaScript is the same.
+
+## P — a recursive module that only names itself
+
+```rescript
+module type S = {}
+module rec A: S = {
+  module B = A
+}
+let a: module(S) = module(A)
+Console.log(a)
+```
+
+OCaml writes `let A;` and never assigns it, so this logs nothing:
+
+```js
+console.log();
+
+let A;
+```
+
+Here `A` is the empty module it was declared as, and `{}` is logged:
+
+```js
+let A = {};
+
+console.log(A);
+```
+
+`scripts/test_error_output_parity.sh` lists the fixture
+`super_errors/fixtures/unused_module_in_recursive_module_body.res`, of this form,
+in `KNOWN_JAVASCRIPT_DIFFERENCES`.
+
+## Q — the numbers of two types with one name
+
+Where the two types of a clash print under one name, the message adds a number to
+each. OCaml's is the stamp, and its count includes identifiers it numbers for the
+signatures of other units. Ours does not, so with a signature of another unit the
+numbers can differ. They only tell the two types apart, and the order of stamps is
+not part of the contract.
+
+```rescript
+// Sg.res
+module Hid: {
+  type t
+  let v: t
+} = {
+  type t = int
+  let v = 1
+}
+
+// User.res
+include Sg.Hid
+module Z = {
+  type t = One
+  let a: t = v
+}
+```
+
+| | This has type | Expected |
+| --- | --- | --- |
+| OCaml | `t/1003` | `t/1006` |
+| Ours | `t/1001` | `t/1004` |
+
+**Two types never have the same number in one message.** An identifier of a loaded
+interface keeps the stamp it was published with, and one of the unit itself is
+printed without `UNIT_STAMP_OFFSET` (`ident::published_stamp`), so `1001` of the one
+could meet `1001` of the other. It would take a loaded type that is printed as a bare
+identifier, and there is none:
+
+- a type of a loaded signature is named by its path from the unit, `Sg.Hid.t`
+  (`prefix_idents`, compiler/ml/env.ml:1506-1540), which prints without a number;
+- what brings its items into the unit, `include`, the result of a functor, an
+  unpacked module, `module type of`, gives them new identifiers of the unit
+  (`Subst.signature`, compiler/ml/subst.ml:352-364).
+
+This is read from the code and searched for, not proved. The search: 14,714 generated
+programs with a type of another unit in 30 ways against a type `t` of the unit, with 0
+to 13 bindings between them so that the stamps meet, and 15 forms of inclusion and
+constraint. They ran on a compiler that printed the offset, which shows the origin of
+each number: 2,422 messages had numbers, and in all of them both were the unit's own.
+
+## R — a cyclic array that throws when its module loads
+
+- **R-1, OCaml's, kept.** A recursive value that is an array literal:
+
+  ```rescript
+  type rec t = {next: array<t>}
+  let rec y: array<t> = [{next: y}]
+  ```
+
+  Both compilers accept it: the check of `let rec` guards the elements of an array as
+  it does the fields of a record (compiler/ml/rec_check.ml:275). A recursive record is
+  allocated first and filled in after (`Primitive_object.updateDummy`), an array is
+  not: both print `let y = [{next: y}]`, which stops with "Cannot access 'y' before
+  initialization".
