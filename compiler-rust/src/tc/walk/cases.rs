@@ -98,7 +98,8 @@ impl<'a> Walker<'a> {
     /// variable (4872) changes no level that is read again and is left out.
     ///
     /// Cost: 1 step a case and [`Walker::pattern`]; a unification a case and an
-    /// instance when the type is generic; the generalization of each row.
+    /// instance when the type is generic, each quadratic in the DEPTH of the type
+    /// (`Checker::occur` once a pair, as in OCaml); the generalization of each row.
     fn match_patterns(&mut self, cases: &[ast::Case], matched: Ty) -> Result<(), Stop> {
         let generic = self.node_of(matched).level == GENERIC;
         let propagate = generic || !self.one_variable(cases);

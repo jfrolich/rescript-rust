@@ -5,8 +5,8 @@
 //! A use is resolved once, when the walk reaches it (CHECKER_REWRITE 2.4,
 //! idea 5), in three calls the walk makes in this order:
 //!
-//! 1. find: [`Scopes::find`], [`Scopes::candidates`], [`Scopes::lookup_path`]
-//!    or [`Scopes::candidates_in`]. Nothing is written: a lookup that is
+//! 1. find: [`Scopes::find`], [`Scopes::lookup_path`]
+//!    or [`Scopes::next_candidate`]. Nothing is written: a lookup that is
 //!    tried and abandoned (disambiguation, a speculative typing) leaves no
 //!    mark and no warning.
 //! 2. use: [`Scopes::use_found`] for the item that was chosen, and
@@ -511,7 +511,7 @@ impl Scopes {
             Namespace::Module
         };
         let row = self.search(table, Key::new(name, ns)).ok_or(MISSING)?;
-        let item = self.row_item(table, row);
+        let item = self.resolved(table, row);
         if !module_type {
             return Ok(At::Resolved(item));
         }
@@ -635,7 +635,7 @@ impl Scopes {
             };
             current = match self.search(table, Key::new(name, key_ns)) {
                 Some(row) => Found {
-                    item: self.row_item(table, row),
+                    item: self.resolved(table, row),
                     layer: NONE,
                 },
                 None if key_ns == Namespace::Module => {
@@ -766,7 +766,7 @@ impl Scopes {
             let text = self.units[unit as usize].segment.text(name);
             let name = self.names.find(text).ok_or(MISSING)?;
             let row = self.search(table, Key::new(name, ns)).ok_or(MISSING)?;
-            let item = self.row_item(table, row);
+            let item = self.resolved(table, row);
             let ResolvedKind::Import(row) = item.kind() else {
                 return Err(UNSUPPORTED);
             };
@@ -835,49 +835,6 @@ impl Scopes {
             unit: self.imported_members[row as usize].origin & UNIT_MASK,
             declaration: item.payload,
         }
-    }
-
-    /// Every member of `key` in a module's table, in candidate order,
-    /// appended to `out` with `layer` `NONE` (the qualified case of
-    /// `lookup_all_simple`, compiler/ml/env.ml:1039-1045): one
-    /// [`Scopes::search`] and 1 step a candidate.
-    pub fn candidates_in(&self, table: TableId, key: Key, out: &mut Vec<Found>) {
-        let Some(first) = self.search(table, key) else {
-            return;
-        };
-        let end = self.table_end(table);
-        for row in first..end {
-            if self.member(table, row).key != key.0 {
-                break;
-            }
-            #[cfg(test)]
-            super::steps::tick();
-            out.push(Found {
-                item: self.row_item(table, row),
-                layer: NONE,
-            });
-        }
-    }
-
-    /// O(1), no step: what row `row` of `table` names, the binder of a
-    /// local member or the imported row itself.
-    fn row_item(&self, table: TableId, row: u32) -> Resolved {
-        if table.0 & IMPORTED != 0 {
-            Resolved::import(row)
-        } else {
-            Resolved::binder(Binder(self.member(table, row).target))
-        }
-    }
-
-    /// O(1), no step: the row after the last of `table`, in the pool its
-    /// rows live in.
-    fn table_end(&self, table: TableId) -> u32 {
-        let row = if table.0 & IMPORTED != 0 {
-            self.imported_tables[(table.0 & !IMPORTED) as usize]
-        } else {
-            self.tables[table.0 as usize]
-        };
-        row.first + row.len
     }
 
     // ----- R4f: usage and the warnings of a lookup -----
