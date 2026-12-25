@@ -10,11 +10,11 @@ use super::super::segment::ExtraDescriptor;
 use super::super::unit::Item;
 use crate::parse_arena::{
     CaseList, CoreTypeIdx, ExprFieldList, ExprIdx, ExprList, LidentIdx, Located, ParseArena,
-    StrIdx, VbList,
+    StrIdx, TypeList, VbList,
 };
 use crate::parser::ast::{
     Attributes, Constant, CoreTypeDesc, ExpressionDesc as Parsed, PexpApply, PexpBraces, PexpFun,
-    RecFlag, StringLoc, TypeArg, TypeDeclaration, TypeList, ValueBinding, ValueDescription,
+    RecFlag, StringLoc, TypeArg, TypeDeclaration, ValueBinding, ValueDescription,
 };
 
 /// Why a unit the checker accepts is not compiled from its rows. It is the reason the

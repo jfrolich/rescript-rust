@@ -741,7 +741,7 @@ fn gentype_reads_the_declarations_as_they_are_written() {
         ),
         (
             "type f<'a, 'r> = (~x: int, ~y: string=?, 'a) => 'r",
-            "OptLabel",
+            "\"r\"",
         ),
         (
             "type f = (@as(\"other\") ~x: int) => ((int, string)) => unit",
@@ -803,8 +803,8 @@ fn gentype_reads_the_declarations_as_they_are_written() {
 /// 1 step a node of a written type and what `Types::convert` costs, on a list.
 #[test]
 fn written_types_are_linear() {
-    let library = Library::new(&[]);
     let cost = |count: usize| {
+        let library = Library::new(&[]);
         let wide = vec!["int"; count].join(", ");
         let deep = format!("{}int{}", "array<".repeat(count), ">".repeat(count));
         [format!("type t = ({wide})"), format!("type t = {deep}")].map(|text| {
