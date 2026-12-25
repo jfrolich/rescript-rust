@@ -573,6 +573,35 @@ fn a_unit_with_an_interface_is_not_checked_to_its_end() {
     assert_eq!(answer(&mut worker, &file.unit(&arena)).unwrap().len(), 2);
 }
 
+/// Two values with one name in JavaScript are an error in an implementation and in
+/// an interface (`check_js_names`, compiler/ml/typemod.ml:1859,
+/// compiler/core/js_implementation.ml:55). An external has no such name, and of
+/// the values of one name only the last counts. OCaml was asked for each.
+#[test]
+fn two_values_of_one_name_in_javascript_are_refused() {
+    let mut worker = Worker::new();
+    for (interface, implementation, accepted) in [
+        (
+            "let delete: int\nlet \\\"$$delete\": int",
+            "let delete = 1\nlet \\\"$$delete\" = 1",
+            false,
+        ),
+        ("let x: int\nlet x: string", "let x = 1\nlet x = \"\"", true),
+        (
+            "external delete: int = \"%n\"\nlet \\\"$$delete\": int",
+            "external delete: int = \"%n\"\nlet \\\"$$delete\" = 1",
+            true,
+        ),
+    ] {
+        for (text, interface) in [(interface, true), (implementation, false)] {
+            let (arena, file) = File::parse(text, interface);
+            let result = answer(&mut worker, &file.unit(&arena));
+            let expected = if accepted { None } else { Some(Stop::Error) };
+            assert_eq!(result.err(), expected, "{text}");
+        }
+    }
+}
+
 /// A type name stands once in a unit (compiler/ml/typemod.ml:1523, 801), in
 /// one group or two. OCaml refuses the first three with "Multiple definition
 /// of the type name t".
@@ -850,7 +879,10 @@ fn kept(worker: &Worker) -> Vec<usize> {
 /// is checked as by a new worker.
 #[test]
 fn a_thousand_units_leave_one_worker_as_it_was() {
-    let library = Library::new(&[("Dep", "type t<'a> = {f: 'a}\ntype u = t<int>\ntype v = A(int) | B(int)")]);
+    let library = Library::new(&[(
+        "Dep",
+        "type t<'a> = {f: 'a}\ntype u = t<int>\ntype v = A(int) | B(int)",
+    )]);
     let texts = [
         "type a<'p> = array<Dep.t<'p>>\ntype rec b = {x: c, y: Dep.u} and c = A(b) | B(a<int>)",
         "type a = Missing.t",

@@ -12,7 +12,7 @@ use super::decl_oracle::{
     todays_answer_opened, unit_of,
 };
 use super::r5a2b_tests::{LIBRARY, generate_named};
-use super::segment::Segment;
+use super::segment::{ExportKind, Segment};
 use super::unit::{Opens, Unit, Worker};
 use super::walk_oracle::{self, Around};
 use super::{Declined, Stop, member_oracle, steps};
@@ -180,6 +180,18 @@ fn a_published_unit_exports_what_the_bridge_does() {
             .collect()
     };
     assert_eq!(exports(&new), exports(old));
+    // One writer makes both, so the numbers are said here too: a type-directed
+    // lookup needs every member of a name.
+    let named = |name: &str, kind: ExportKind| {
+        let exports = exports(&new);
+        exports
+            .iter()
+            .filter(|(n, k, _)| n == name && *k == kind)
+            .count()
+    };
+    assert_eq!(named("P", ExportKind::Constructor), 3);
+    assert_eq!(named("x", ExportKind::Label), 2);
+    assert_eq!(named("x", ExportKind::Value), 1);
     let flags = |segment: &Segment| -> Vec<_> {
         let members = segment.members.iter();
         members.map(|row| (row.tag_or_pos, row.flags)).collect()
@@ -287,14 +299,14 @@ fn written_programs_publish_todays_text() {
 }
 
 /// The use of a deprecated value declines wherever the value is from, and so
-/// does a value of a deprecated module: the warning is not reported yet. The
+/// does that of a type of another unit, and of a deprecated module: the warning is not reported yet. The
 /// declaration alone, and the values beside it, are published.
 #[test]
-fn a_use_of_a_deprecated_value_declines() {
+fn a_use_of_a_deprecated_item_declines() {
     let library = Library::new(&[(
         "Old",
         "@deprecated(\"d\") let v = 1\n@deprecated external e: int => int = \"%a\"\nlet w = 1\n\
-         @deprecated(\"m\")\nmodule Dm = {\n  let u = 1\n}",
+         @deprecated(\"m\")\nmodule Dm = {\n  let u = 1\n  type t = int\n}\n@deprecated type d = int\ntype via = d",
     )]);
     let opens = ["Old".to_string()];
     let mut side = library.worker();
@@ -305,6 +317,10 @@ fn a_use_of_a_deprecated_value_declines() {
         "let a = Old.Dm.u",
         "let a = Dm.u",
         "let f = x => (x, Old.v)",
+        "type a = Old.d",
+        "type a = array<d>",
+        "type a = {x: Old.Dm.t}",
+        "external f: Old.d => int = \"%a\"",
         "@deprecated external own: int => int = \"%a\"\nlet a = own(1)",
     ] {
         let new = published_opening(&mut side, &opens, text);
@@ -314,6 +330,7 @@ fn a_use_of_a_deprecated_value_declines() {
     for text in [
         "let a = Old.w",
         "let a = w",
+        "type a = Old.via",
         "@deprecated external own: int => int = \"%a\"\nlet a = w",
     ] {
         let new = published_opening(&mut side, &opens, text).expect(text);

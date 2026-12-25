@@ -8,7 +8,7 @@ use super::super::graph::{ARROW, CONSTR, NONE, Node, Param, Ty};
 use super::super::name_table::Name;
 use super::super::names::PathErrorKind;
 use super::super::pattern::{is_var, literal};
-use super::super::scope::{Key, Namespace, ResolvedKind, USED, WarningKind};
+use super::super::scope::{Key, Namespace, ResolvedKind, USED};
 use super::super::{Declined, Stop};
 use super::typetexp::AnnotState;
 use super::{ErrorKind, Flow, FrameKind, NONEXPANSIVE, Scheme, Typed, UNUSED, Walk, Walker, rules};
@@ -22,9 +22,7 @@ const UNIT: u32 = predefined_index("unit");
 impl<'a> Walker<'a> {
     /// `Pexp_ident` (compiler/ml/typecore.ml:2633-2683): the value found, its
     /// uses, and an instance of its type. No value is `Stop::Error`
-    /// (`Unbound_value`, or the module of the path that is not there). A value
-    /// that is deprecated, or in a deprecated module, declines, for the unit's
-    /// warnings are not reported yet (R5b-5).
+    /// (`Unbound_value`, or the module of the path that is not there).
     ///
     /// Cost: 3 steps (`Scopes::find`, `use_found`, `mark`) for a name of the
     /// unit; for a path `Annot::find_path`; for a value of another unit
@@ -41,7 +39,6 @@ impl<'a> Walker<'a> {
             return Err(Stop::Declined(Declined::FunctorApplication));
         };
         let key = Key::new(self.name(*text), Namespace::Value);
-        let reported = self.annot.scopes.warnings.len();
         let found = if let Longident::Lident(_) = path {
             self.annot.st.modules.clear();
             match self.annot.scopes.find(key) {
@@ -56,13 +53,6 @@ impl<'a> Walker<'a> {
             }
         };
         self.annot.scopes.use_found(found, key, loc);
-        // `check_deprecated` (compiler/ml/typetexp.ml:98-123).
-        if self.annot.scopes.warnings[reported..]
-            .iter()
-            .any(|warning| warning.kind == WarningKind::Deprecated)
-        {
-            return Err(Stop::Declined(Declined::WarningAttribute));
-        }
         let scheme = match found.item.kind() {
             ResolvedKind::Binder(binder) => {
                 self.annot.scopes.mark(binder, USED);

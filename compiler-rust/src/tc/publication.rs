@@ -121,7 +121,9 @@ pub struct Publisher {
     paths: Vec<u32>,
     /// By spelling (`ForeignTypes::spellings`): its path row, or `NONE`.
     spelled: Vec<u32>,
-    /// By unit of the worker (`Scopes::units`).
+    /// By unit of the worker (`Scopes::units`). A row is never stale: `add_unit`
+    /// only appends, no slot gets another segment, and a new build has a new worker
+    /// (`bridge::units::Kept`).
     places: Vec<Option<Places>>,
     /// The modules of a path that have no row yet, innermost first.
     chain: Vec<u32>,
