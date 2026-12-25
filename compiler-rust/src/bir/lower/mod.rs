@@ -706,7 +706,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
     /// and globals, plus untagged::prepare and variant::prepare metadata work. Reserves
     /// output node/list/switch domains from imported counts; moves cold pools rather than
     /// cloning them.
-    fn with(mut input: super::bridge::Imported, mut js: B) -> Self {
+    fn with(mut input: super::bridge::Imported, mut js: B) -> Box<Self> {
         let source_nodes = input.arena.nodes.len();
         let source_operands = input.arena.lists.slot_count();
         // The operand stack holds the operands of the list constructors that
@@ -789,7 +789,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         let (untagged_storage, untagged_dispatch) = untagged::prepare(&mut arena);
         let named_metadata = variant::prepare(&mut arena);
         let needs_hashes = switch_arms != 0 || !arena.pools.catches.is_empty();
-        Self {
+        Box::new(Self {
             js,
             evaluation: args::Evaluation::default(),
             object_scratch: record::Scratch::default(),
@@ -867,13 +867,13 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             catch_walk_steps: 0,
             exported: input.exports,
             names: names::Storage::default(),
-        }
+        })
     }
 }
 #[cfg(test)]
 impl<'a> State<'a> {
     /// [`State::with`] on J rows. Cost: that of `with`.
-    fn new(input: super::bridge::Imported) -> Self {
+    fn new(input: super::bridge::Imported) -> Box<Self> {
         Self::with(input, crate::bir::j::rows::Rows::default())
     }
 }
@@ -946,7 +946,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
     /// N1: C:663 compile_deps_program_in_arena, the unit: what its
     /// last value does, then its exports (`export.rs`). Cost: that of
     /// `end_value`, `export` and `finish`.
-    fn complete_unit(mut self, probed: Probed<B>) -> Lowered<B> {
+    fn complete_unit(mut self: Box<Self>, probed: Probed<B>) -> Lowered<B> {
         let out = self.realize(Cx::value(), probed);
         self.end_value(out.value);
         let start = Span { start: out.stmts.start, len: 0 };
@@ -968,14 +968,14 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
     /// carried by a plain sentinel SExp after the statements.
     /// Nothing is exported, so the shake keeps what it would remove.
     #[cfg(test)]
-    fn complete(mut self, cx: Cx, probed: Probed<B>) -> Lowered<B> {
+    fn complete(mut self: Box<Self>, cx: Cx, probed: Probed<B>) -> Lowered<B> {
         self.names.shake.keep = true;
         self.complete_shaken(cx, probed)
     }
 
     /// As `complete`, of what the shake leaves.
     #[cfg(test)]
-    fn complete_shaken(mut self, cx: Cx, probed: Probed<B>) -> Lowered<B> {
+    fn complete_shaken(mut self: Box<Self>, cx: Cx, probed: Probed<B>) -> Lowered<B> {
         let out = self.realize(cx, probed);
         let value = out.value.unwrap_or_else(|| {
             let mut undefined = self.js.undefined(&mut self.arena, false);
@@ -995,7 +995,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
     /// The root block over the top-level list in flight, which is consumed.
     /// One step per statement of the list and one write per catch of the
     /// unit.
-    fn finish(mut self, list: B::L, _finished: Finished) -> Lowered<B> {
+    fn finish(mut self: Box<Self>, list: B::L, _finished: Finished) -> Lowered<B> {
         // The rest of the unit's finish reads the root by its id: the bulk
         // finish and the importer take a row until T6s, the replay of the
         // names until T6r.

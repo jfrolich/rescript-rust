@@ -115,13 +115,13 @@ impl Unit for Names<'_> {
 
 /// The text of the file of `lowered`, `Err` with the first reason for which the
 /// builder gives it up (decision 7), and for a unit that wants a source map. O(size of the unit).
-pub(crate) fn text(lowered: Lowered<Oxc<'_>>, resolver: &ModulePathResolver, directives: &[String], side_effect: Option<&str>, source_map: Option<&sourcemap::Options<'_>>) -> Result<String, Unsupported> {
+pub(crate) fn text(lowered: &mut Lowered<Oxc<'_>>, resolver: &ModulePathResolver, directives: &[String], side_effect: Option<&str>, source_map: Option<&sourcemap::Options<'_>>) -> Result<String, Unsupported> {
     // The spans here are indices of `Oxc::locations`, those of `emit/sourcemap.rs`
     // rows of its own: nothing converts them yet (THREE_TREES 11.4, "T6v").
     if source_map.is_some() {
         return Err(Unsupported("source map: the positions of the lowering are not connected"));
     }
-    let Lowered { mut js, mut root, program, exports: exported, modules, printed, .. } = lowered;
+    let Lowered { js, root, program, exports: exported, modules, printed, .. } = lowered;
     let a = &program.arena;
     let named = &a.pools.j_modules;
     let scope = a.js_scope.as_ref().expect("lowering scope");
@@ -179,7 +179,7 @@ pub(crate) fn text(lowered: Lowered<Oxc<'_>>, resolver: &ModulePathResolver, dir
             name: program.idents[variable.index()].name(),
         })
         .collect();
-    let body = js.b.take_body(&mut root, 0);
+    let body = js.b.take_body(root, 0);
     if modules.is_empty() && body.len() == 0 && exports.is_empty() && side_effect.is_none() {
         return Ok(empty(preamble(directives, false), None).0);
     }

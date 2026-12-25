@@ -54,10 +54,10 @@ fn outcome(arena: &LamArena, root: Lam, options: Options<'_>, source_map: Option
         // With the locations of a unit that has a source map: the text depends on
         // them, for a pair of tests is one only at one position.
         let options = Options { keep_unsealed: false, ..options };
-        let lowered = lower_on(js, input, options).map_err(|why| format!("lowering: {why}"))?;
+        let mut lowered = lower_on(js, input, options).map_err(|why| format!("lowering: {why}"))?;
         let listed: Vec<_> = lowered.modules.iter().map(|import| lowered.program.arena.pools.j_modules[import.0 as usize].clone()).collect();
         let effect = side_effect(arena, root, options_resolver, &listed);
-        text(lowered, resolver, &[], effect.as_deref(), source_map).map_err(|why| format!("builder: {}", why.0))
+        text(&mut lowered, resolver, &[], effect.as_deref(), source_map).map_err(|why| format!("builder: {}", why.0))
     };
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|panic| {
         let why = panic.downcast_ref::<String>().cloned();
