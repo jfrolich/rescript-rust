@@ -15351,9 +15351,8 @@ or at the end of the unit (`check_delayed`), after the errors of its signature
 (compiler/ml/typemod.ml:1860-1866).
 - A warning is one row of `Scopes::warnings`, `WarningKind::Match`, and its text a row of
   `WalkState::found`. Its place among other warnings is that of the row.
-- Which are on is `WalkState::match_warnings`, for the unit: 4 is off as in OCaml
-  and is not looked for then. A set of its own for a subtree is R5b-5's, with the
-  attributes. Whether `let?` may be used is `WalkState::let_unwrap`, for the hint of a `let`.
+- Which are on is `Scopes::warning_sets`, as for every warning (10.22, decision 115): 4
+  is off as in OCaml unless it is asked for, and is not looked for then. Whether `let?` may be used is `WalkState::let_unwrap`, for the hint of a `let`.
 - The unused binders and opens between the delayed matches are not told yet: what a unit
   exports is not marked as used (R6f).
 - *Whose constructor*: the end of the re-exports of the member's type, private ones too

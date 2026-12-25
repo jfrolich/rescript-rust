@@ -156,9 +156,6 @@ pub struct Members {
     /// The labels of the record being chosen: names, and paths with places.
     written: Vec<Name>,
     written_at: Vec<Loc<LidentIdx>>,
-    /// Warning 41 is on: then every candidate of a name is read. By default it
-    /// is not (compiler/ext/bsc_warnings.ml:47). The unit's to set.
-    pub warn_ambiguous: bool,
     /// What rows of `WarningKind::AmbiguousName` say: a count and the names, a
     /// count and the type indices, and 1 when it is one warning for a record.
     pub ambiguous: Vec<u32>,
@@ -198,7 +195,6 @@ impl Members {
             copies,
             written,
             written_at,
-            warn_ambiguous,
             ambiguous,
         } = self;
         binders.truncate(first as usize);
@@ -213,7 +209,6 @@ impl Members {
         copies.clear();
         written.clear();
         written_at.clear();
-        *warn_ambiguous = false;
         ambiguous.clear();
     }
 
@@ -912,7 +907,7 @@ impl<'a> Walker<'a> {
             return Err(self.unbound(key, loc));
         };
         let (owner, position) = self.resolve(found)?;
-        if self.decls.uses.warn_ambiguous {
+        if self.annot.scopes.warning_sets.on(41) {
             self.collect(found, &mut candidates);
             let row = self.other_types(owner, 0, false, Fit::No)?;
             self.warn_ambiguous(&[key.name()], row, loc, false);
@@ -1103,7 +1098,7 @@ impl<'a> Walker<'a> {
             };
             let (owner, position) = self.resolve(found)?;
             if fit == Fit::Whole {
-                if self.decls.uses.warn_ambiguous {
+                if self.annot.scopes.warning_sets.on(41) {
                     // The candidates before this one do not fit.
                     self.collect(found, &mut candidates);
                     let types = self.other_types(owner, first, closed, Fit::Whole)?;
@@ -1113,7 +1108,7 @@ impl<'a> Walker<'a> {
                     }
                 }
                 self.use_member(found, key, owner, place)?;
-                if uniform && !self.decls.uses.warn_ambiguous {
+                if uniform && !self.annot.scopes.warning_sets.on(41) {
                     fitting = Some(owner);
                 }
             }

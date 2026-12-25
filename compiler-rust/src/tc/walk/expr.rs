@@ -468,8 +468,7 @@ impl<'a> Walker<'a> {
                 loc: self.w.pats.locs[pat as usize],
             });
             let ty = Ty(self.w.values[types + at]);
-            let warnings = self.w.frames.last().expect("a frame is open").walk.warnings;
-            self.check_cases(node, ty, first..first + 1, true, warnings)?;
+            self.check_cases(node, ty, first..first + 1, true)?;
         }
         Ok(())
     }

@@ -27,10 +27,15 @@ pub struct WarningSets {
     pub fatal: bool,
 }
 
+/// What is on in a unit whose driver says nothing: all but 4 and 41, which are
+/// off in OCaml too (compiler/ext/bsc_warnings.ml:47) and are the two that cost
+/// work of their own when they are on.
+pub const UNSET: WarningConfig = WarningConfig::all_but(&[4, 41]);
+
 impl Default for WarningSets {
     fn default() -> WarningSets {
         WarningSets {
-            sets: vec![WarningConfig::everything()],
+            sets: vec![UNSET],
             current: 0,
             armed: Vec::new(),
             fatal: false,

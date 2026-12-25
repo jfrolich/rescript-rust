@@ -35,8 +35,7 @@ use std::sync::Arc;
 
 use super::name_table::{Name, NameTable};
 use super::segment::{AttributePayloadRow, ExportItem, ExportKind, Segment, SemanticStringValue};
-use super::warnings::WarningSets;
-use crate::diagnostics::WarningConfig;
+use super::warnings::{UNSET, WarningSets};
 
 pub use super::graph::NONE;
 
@@ -862,7 +861,7 @@ impl Scopes {
         self.members.truncate(frozen.members as usize);
         self.armed.clear();
         self.warnings.clear();
-        self.warning_sets.start(WarningConfig::everything());
+        self.warning_sets.start(UNSET);
         self.group = NONE;
         self.declaring = NONE;
         self.group_uses.clear();

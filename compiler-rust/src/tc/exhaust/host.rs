@@ -1,6 +1,6 @@
 //! What the checks of a match ask, answered by the tables of the walk.
 
-use super::check::{Found, Host, On, OnSet, Runtime};
+use super::check::{Found, Host, On, Runtime};
 use super::matrix::{Node, RowIs, Tag, Types};
 use super::print;
 use crate::parse_arena::{LocIdx, ParseArena};
@@ -183,8 +183,7 @@ impl Host for Asked<'_, '_> {
         .contains(&owner)
     }
     fn is_on(&self, warning: On) -> bool {
-        let OnSet(set) = self.walker.w.match_warnings;
-        set & 1 << warning as u8 != 0
+        self.walker.annot.scopes.warning_sets.on(warning.number())
     }
     fn warn(&mut self, loc: u32, found: Found) {
         let number = match found {
