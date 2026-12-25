@@ -531,7 +531,8 @@ fn a_body_that_waits_for_its_call_goes_with_it() {
 fn an_argument_of_a_spliced_call_in_a_closed_list_is_no_reference() {
     // `let f = (p, q) => ext(p, q); let rec g = () => f(x, g)`: the list of
     // `g` is opened after the shake, so the call still stands in it, and its
-    // `x` and `g` are read by the statements of `f` (`ScopeRow::GONE`).
+    // `x` and `g` are read by the statements of `f` (`ScopeRow::GONE`). `ext`,
+    // which only `f` calls, leaves with them.
     let [f, g, _, x, y] = F();
     let (p, q) = (id("p", 60), id("q", 61));
     for live in [false, true] {
@@ -544,7 +545,7 @@ fn an_argument_of_a_spliced_call_in_a_closed_list_is_no_reference() {
             let items = vec![declare(x, value), declare(f, callee), Rec(vec![(g, caller)]), declare(y, one)];
             (items, if live { vec![g, y] } else { vec![y] })
         }, "an argument");
-        assert_eq!((has(&text, "g"), has(&text, "x"), removed), (live, live, if live { 0 } else { 2 }), "{text}");
+        assert_eq!((has(&text, "g"), has(&text, "x"), removed), (live, live, if live { 0 } else { 3 }), "{text}");
         assert!(!has(&text, "f"), "{text}");
     }
 }
