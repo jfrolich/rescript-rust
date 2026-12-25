@@ -30246,3 +30246,52 @@ does not come to the dict pattern, both give the example:
   (`extract_option_type`, typecore.ml:418-421), so there is no answer to agree
   with. The new checker reports a type clash at the argument
   (`the_errors_of_a_call_have_ocamls_place`). Today's accepts the program.
+
+## O — the numbers of two types with one name
+
+Where the two types of a clash print under one name, the message adds a number to
+each. OCaml's is the stamp, and its count includes identifiers it numbers for the
+signatures of other units. Ours does not, so with a signature of another unit the
+numbers can differ. They only tell the two types apart, and the order of stamps is
+not part of the contract.
+
+```rescript
+// Sg.res
+module Hid: {
+  type t
+  let v: t
+} = {
+  type t = int
+  let v = 1
+}
+
+// User.res
+include Sg.Hid
+module Z = {
+  type t = One
+  let a: t = v
+}
+```
+
+| | This has type | Expected |
+| --- | --- | --- |
+| OCaml | `t/1003` | `t/1006` |
+| Ours | `t/1001` | `t/1004` |
+
+**Two types never have the same number in one message.** An identifier of a loaded
+interface keeps the stamp it was published with, and one of the unit itself is
+printed without `UNIT_STAMP_OFFSET` (`ident::published_stamp`), so `1001` of the one
+could meet `1001` of the other. It would take a loaded type that is printed as a bare
+identifier, and there is none:
+
+- a type of a loaded signature is named by its path from the unit, `Sg.Hid.t`
+  (`prefix_idents`, compiler/ml/env.ml:1506-1540), which prints without a number;
+- what brings its items into the unit, `include`, the result of a functor, an
+  unpacked module, `module type of`, gives them new identifiers of the unit
+  (`Subst.signature`, compiler/ml/subst.ml:352-364).
+
+This is read from the code and searched for, not proved. The search: 14,714 generated
+programs with a type of another unit in 30 ways against a type `t` of the unit, with 0
+to 13 bindings between them so that the stamps meet, and 15 forms of inclusion and
+constraint. They ran on a compiler that printed the offset, which shows the origin of
+each number: 2,422 messages had numbers, and in all of them both were the unit's own.
