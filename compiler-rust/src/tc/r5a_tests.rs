@@ -460,7 +460,7 @@ fn unbuilt_annotations_decline() {
 fn the_predefined_types_are_rows_and_binders() {
     use super::expand::{DATATYPE, PREDEF};
     // The binders are bound in the scope that is current at the call
-    // (scope 0 here), and no scope is entered or left: 18 log entries in
+    // (scope 0 here), and no scope is entered or left: the log entries are in
     // one active scope. A body that enters a scope of its own fails
     // (seen: 2 active scopes).
     let mut c = Checker::new(Graph::default(), TypeTable::default());
@@ -470,9 +470,44 @@ fn the_predefined_types_are_rows_and_binders() {
     Decls::default().predefine(&mut c, &mut scopes, &mut st);
     assert_eq!(scopes.current, scope);
     assert_eq!(scopes.entered.len(), 1);
-    assert_eq!(scopes.log.len(), super::decl::PREDEFINED.len());
-    assert_eq!(scopes.binders.len() as usize, super::decl::PREDEFINED.len());
+    let constructors: Vec<_> = super::decl::PREDEFINED
+        .iter()
+        .enumerate()
+        .flat_map(|(at, declared)| declared.constructors.iter().map(move |(name, _)| (at, *name)))
+        .collect();
+    let bound = super::decl::PREDEFINED.len() + constructors.len() + 9;
+    assert_eq!(scopes.log.len(), bound);
+    assert_eq!(scopes.binders.len() as usize, bound);
     let mut w = world();
+    // Each constructor is the member of its type, and the nine exceptions
+    // (compiler/ml/predef.ml:442-458) are no member.
+    for (owner, name) in constructors {
+        let key = Key::new(w.scopes.names.intern(name), Namespace::Constructor);
+        let ResolvedKind::Binder(binder) = w.scopes.find(key).expect(name).item.kind() else {
+            panic!("a binder")
+        };
+        let member = w.scopes.binders.payload[binder.0 as usize];
+        let row = w.decls.rows[owner];
+        assert!((row.members..row.members + row.member_len).contains(&member), "{name}");
+        assert_eq!(w.decls.members[member as usize].name, key.name(), "{name}");
+    }
+    for name in [
+        "Match_failure",
+        "Invalid_argument",
+        "Failure",
+        "JsExn",
+        "Not_found",
+        "End_of_file",
+        "Division_by_zero",
+        "Assert_failure",
+        "Undefined_recursive_module",
+    ] {
+        let key = Key::new(w.scopes.names.intern(name), Namespace::Constructor);
+        let ResolvedKind::Binder(binder) = w.scopes.find(key).expect(name).item.kind() else {
+            panic!("a binder")
+        };
+        assert_eq!(w.scopes.binders.kind[binder.0 as usize], super::scope::BinderKind::Extension);
+    }
     assert_eq!(w.decls.first, super::decl::PREDEFINED.len() as u32);
     for (index, declared) in super::decl::PREDEFINED.iter().enumerate() {
         let name = declared.name;
