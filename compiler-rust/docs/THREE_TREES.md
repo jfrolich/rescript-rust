@@ -9266,7 +9266,8 @@ without a decision of its own; a difference that is in neither list is a defect.
    record of another unit it takes the arity of another field, and for a
    position past the literal its compiler stops. `TagInfo::field_at` looks at
    the position first and by name when the name there differs, for reads and
-   writes, both backends, and the exported arities. An exception cannot be
+   writes, both backends, and the exported arities. A read through an
+   `%identity` cast to such a type goes by name too. An exception cannot be
    coerced. The values are tested in `tests/build_tests/coerced_record_fields`.
 
    ```rescript
