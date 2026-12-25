@@ -16582,6 +16582,11 @@ source map. The output is today's.
     publication (163), the reads of the bridge, the warnings. If the initial
     environment is too much it is made once a worker, not once a unit, and stays in the figure.
 
+172. **The context that reads other units ends before the tree's begins.** A thread has one store of
+    tables that lives from unit to unit (`thread_store::current`); a context has it while it lives, and one made
+    meanwhile gets an empty store. The bridge's own context lived until the tree was built, so every unit opened
+    `Pervasives` and `Stdlib` from nothing. `check_unit` drops it before it calls `read`; a test counts the stores.
+
 **Order of building.** A: the fork, units with types and externals and interfaces
 first, since they need no tree, then the core of R5b-1. B: JavaScript of both corpora.
 C: warnings. D: `both`. E: digest, incremental, watch. The meter gets its third row with A.
