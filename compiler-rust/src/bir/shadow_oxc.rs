@@ -47,9 +47,25 @@ pub(crate) fn mark_given_up() {
 /// Measurement only, never merged: one more unit on the new road, dropped.
 #[inline(never)]
 pub(crate) fn once_more(arena: &LamArena, root: Lam, options: Options<'_>) {
-    if std::hint::black_box(outcome(arena, root, options, None)).is_err() {
+    if let Err(why) = std::hint::black_box(outcome(arena, root, options, None)) {
         mark_given_up();
+        if let Some(path) = std::env::var_os("RESCRIPT_ROAD_LOG") {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+            writeln!(file, "{} nodes\t{}", arena.node_count(), why.replace('\n', " ")).unwrap();
+        }
     }
+}
+
+/// Measurement only, never merged: `new`, `old` (without positions), `oldmap`
+/// (with those of the unit), `state` (only what `old` copies), or nothing.
+pub(crate) fn road() -> &'static str {
+    static ROAD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ROAD.get_or_init(|| {
+        let road = std::env::var("RESCRIPT_ROAD").unwrap_or_default();
+        assert!(matches!(road.as_str(), "" | "new" | "old" | "oldmap" | "state"), "RESCRIPT_ROAD={road}");
+        road
+    })
 }
 
 /// The text of the unit `root`, or why there is none, a panic included.

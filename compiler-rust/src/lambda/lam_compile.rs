@@ -917,10 +917,11 @@ impl LambdaCompiler {
             Default::default()
         };
         let root = drop_toplevel_pure_sequence_heads(&mut a, root);
-        // Measurement only, never merged: each road once more, in one binary.
-        {
+        // Measurement only, never merged: the road `RESCRIPT_ROAD` names once more.
+        let road = crate::bir::shadow_oxc::road();
+        if road != "" {
             let stamp = crate::ident::Ident::current_local_stamp();
-            crate::bir::shadow_oxc::once_more(&a, root, crate::bir::lower::Options {
+            if road == "new" { crate::bir::shadow_oxc::once_more(&a, root, crate::bir::lower::Options {
                 locations: None,
                 resolver: self.module_path_resolver.as_ref(),
                 cross_module_inline: self.cross_module_inline,
@@ -930,14 +931,15 @@ impl LambdaCompiler {
                 ident_tbl: Some(&self.ident_tbl),
                 mentioned: Some(&possible_required_modules),
                 ..Default::default()
-            });
+            }); } else {
             let mut other = LambdaCompiler::with_module_path_resolver_and_options(
                 self.module_path_resolver.take(),
                 self.jsx_preserve,
                 self.check_div_by_zero,
                 self.cross_module_inline,
             );
-            other.source_map_enabled = self.source_map_enabled;
+            // The new road has no positions, so `old` has none either.
+            other.source_map_enabled = self.source_map_enabled && road != "old";
             other.asked = self.asked.clone();
             other.ident_tbl = self.ident_tbl.clone();
             other.flat_make_paths = self.flat_make_paths.clone();
@@ -946,9 +948,10 @@ impl LambdaCompiler {
             other.lam_locs = self.lam_locs.clone();
             let term = std::hint::black_box(a.clone());
             let possible = std::hint::black_box(possible_required_modules.clone());
-            old_road_once_more(&mut other, term, root, possible);
+            if road == "state" { drop((term, possible)); } else { old_road_once_more(&mut other, term, root, possible); }
             self.module_path_resolver = other.module_path_resolver.take();
             drop(std::hint::black_box(other));
+            }
             crate::ident::Ident::set_current_time(stamp);
         }
         self.compile_simplified::<CHECK>(a, root, possible_required_modules)
