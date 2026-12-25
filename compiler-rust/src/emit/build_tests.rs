@@ -814,6 +814,8 @@ mod one_tree {
     use crate::js_ir::op::{BigIntLit, FloatLit, MutableFlag, Property, UsedStats};
     use crate::js_ir::{CallInfo, CallKind, ForDirection, JsRawInfo, RecordRestField};
     use crate::lambda::{LamLoc, SwitchCaseTag, TagInfo};
+    use oxc_span::{GetSpan, GetSpanMut};
+    use std::sync::Arc;
 
     /// The tree without a difference for 0, else with the difference of that
     /// number.
