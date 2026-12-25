@@ -103,8 +103,11 @@ pub struct TypeDeclaration {
     pub type_shape: super::variant_runtime::ValueShape,
     /// Inlined types (for record printing)
     pub type_inlined_types: Vec<TypeInlinedType>,
-    /// Qualified path for this type (e.g., Pdot(Pident "Pervasives") "ref").
-    /// Set when loading types from modules; None for locally defined types.
+    /// The path of this item where the declaration is read: `Unit.M.t` in the
+    /// components of `Unit.M`, its identifier in a signature it is bound in,
+    /// `None` when nothing has placed it. Always the item itself. What a type
+    /// comes from (`F(Arg).t` for `N.t` of `module N = F(Arg)`) is only in
+    /// `type_manifest`, as in OCaml (compiler/ml/mtype.ml:54-71).
     pub type_path: Option<super::path::Path>,
 }
 

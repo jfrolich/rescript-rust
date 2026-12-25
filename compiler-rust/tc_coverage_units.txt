@@ -313,6 +313,11 @@ tests/tests Exception tests/tests/src/exn_rebind_unknown_test.res
 tests/tests Checked tests/tests/src/exotic_labels_test.res
 tests/tests Open tests/tests/src/expected_type_of_abbreviation_test.res
 tests/tests Open tests/tests/src/exponentiation_test.res
+tests/tests Module tests/tests/src/export_chain_assigned.res
+tests/tests Expression tests/tests/src/export_chain_function.res
+tests/tests Module tests/tests/src/export_chain_global.res
+tests/tests Module tests/tests/src/export_chain_module.res
+tests/tests Open tests/tests/src/export_chain_test.res
 tests/tests Checked tests/tests/src/export_keyword.res
 tests/tests Loop tests/tests/src/ext_array_test.res
 tests/tests Module tests/tests/src/ext_pervasives_test.res
@@ -557,6 +562,8 @@ tests/tests Open tests/tests/src/inline_map2_test.res
 tests/tests Include tests/tests/src/inline_map_demo_test.res
 tests/tests Open tests/tests/src/inline_map_test.res
 tests/tests Checked tests/tests/src/inline_map_test.resi
+tests/tests InlineRecord tests/tests/src/inline_record_equal_arms_lib.res
+tests/tests Open tests/tests/src/inline_record_equal_arms_test.res
 tests/tests Exception tests/tests/src/inline_record_extension_lib.res
 tests/tests Module tests/tests/src/inline_record_extension_open.res
 tests/tests Module tests/tests/src/inline_record_extension_path.res
@@ -625,6 +632,10 @@ tests/tests Open tests/tests/src/module_alias_test.res
 tests/tests Checked tests/tests/src/module_as_class_ffi.res
 tests/tests ObjectType tests/tests/src/module_as_function.res
 tests/tests Module tests/tests/src/module_await_noop.res
+tests/tests Module tests/tests/src/module_lookup_order.res
+tests/tests Module tests/tests/src/module_lookup_order_items.res
+tests/tests Module tests/tests/src/module_lookup_order_target.res
+tests/tests Open tests/tests/src/module_lookup_order_test.res
 tests/tests ModuleType tests/tests/src/module_missing_conversion.res
 tests/tests Open tests/tests/src/module_parameter_test.res
 tests/tests Module tests/tests/src/module_shared_signature.res
@@ -957,6 +968,7 @@ tests/tests Async tests/tests/src/this_directive.res
 tests/tests Expression tests/tests/src/this_unit.res
 tests/tests Open tests/tests/src/to_string_test.res
 tests/tests Open tests/tests/src/todo_shadowing_test.res
+tests/tests Module tests/tests/src/toplevel_throw_statement.res
 tests/tests Exception tests/tests/src/topsort_test.res
 tests/tests Open tests/tests/src/tramp_fib_test.res
 tests/tests Open tests/tests/src/try_finally_test.res

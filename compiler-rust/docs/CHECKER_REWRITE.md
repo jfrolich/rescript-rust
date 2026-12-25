@@ -14991,7 +14991,17 @@ Three rows are above twice their estimate, and were profiled:
 - *Instances.* A template of the generated unit is a function of three parameters. The
   estimate assumes 6 nodes a type; the count of the application's is not known.
 
-Patterns took 361 before R5b-2 and take 692 since, on units that have only variables.
+Patterns took 361 a line before R5b-2 and 692 with it, on units that have only variables. Two cuts since
+took off about 185 and 87. What is left of a variable in the functions `leaf`, `variable`, `Binders::push`, `arm_variable`
+and `bind` is 350 a line, 17 variables in 14 lines: about 290 a variable, where 150 was estimated:
+
+| `leaf` | `variable` | `Binders::push` | `bind` | `arm_variable` |
+|---:|---:|---:|---:|---:|
+| 96 | 88 | 60 | 23 | 18 |
+
+An idea for the tuning pass of the core, not measured: `Binders::push` writes six arrays, each with
+its own test for room and its own length; one reservation for all six, or a row of the fields that are written
+together, does it once.
 
 *Decided on these figures.*
 
@@ -15487,9 +15497,9 @@ OCaml was asked for each; `f` gets its type from the first call.
 Expected instructions a call, estimated: 40 a parameter and 60 an argument with a
 label. Not measured.
 
-#### R5b-2 as designed: patterns, `switch`, constructors, records, tuples, arrays
+#### R5b-2 as built: patterns, `switch`, constructors, records, tuples, arrays
 
-Line numbers are compiler/ml/typecore.ml's. Nothing is built. Files: `pattern.rs`,
+Line numbers are compiler/ml/typecore.ml's. Files: `pattern.rs`,
 `members.rs`, `walk/{cases,construct,record}.rs`, the optional field of `decl.rs`.
 
 94. **Two drivers, one set of rules.** `pattern` reads syntax: it chooses members, makes
@@ -15551,8 +15561,13 @@ Line numbers are compiler/ml/typecore.ml's. Nothing is built. Files: `pattern.rs
     `ForeignType` gets its signature, one word, for the search by name.
     A reader that knows a declaration and a position (R5b-4) asks `members.rs` for the number of
     members, the arity, the name and the member itself, which fills its row. It never reads the run.
-    A spelling (F2) has its own type index and the member rows of its declaration row, with the
-    result type under the spelling's index.
+    A spelling (F2: `M.t`, by an alias of `M`, a re-export) has its own type index and a run of its own,
+    so two rows can be one member. Rows are never compared by number: `Decls::place_of` gives the type and
+    the position, `Walker::label_position` the position alone, which is all OCaml compares in one record
+    (`lbl_pos`, typecore.ml:1233, 2440, 3155), and `Walker::identity` the declaration at the end of the
+    manifests with the position, for the check of the cases.
+    A label written by a path is looked up in that module only, also when it takes the path from
+    another label of the record (1210-1223).
 98. **Members of this unit in scope.** After `install` each type binds its constructors, then its labels
     (`store_type`, env.ml:1801), 1 step each. Constructors are armed for warning
     37 after their type. A choice marks the type and the open; a constructor also
@@ -15593,8 +15608,11 @@ Line numbers are compiler/ml/typecore.ml's. Nothing is built. Files: `pattern.rs
     attempt used has a type without a variable that can be bound, now and when the outermost attempt began
     (`Checker::settled`: the trail tells what was written since), and none was bound since then. Any other value is typed again, at most 64
     times, and the reports repeated are at most 65,536 a unit; past either the unit declines
-    (`RepeatedField`), it is never refused. Steps at 5, 10 and 15 deep: 2,632, 6,757, 13,282. 6,000 generated nests, up to seven deep, have OCaml's verdict,
+    (`RepeatedField`), it is never refused. Steps at 5, 10 and 15 deep: 2,647, 6,882, 13,617. 6,000 generated nests, up to seven deep, have OCaml's verdict,
     kind, place and warnings, and none declined.
+
+    Which types of a value are one node can be seen: `interfaces_of_ocaml_agree` compares with the `.cmi`
+    files OCaml wrote, to the node, and so do the tests with today's checker.
 
     An optional polymorphic field is `option<'b. t>`: no value and no pattern but `None` and a variable has
     that type, so OCaml refuses `{h: list{}}` for `{h?: 'b. list<'b>}`.
@@ -15643,7 +15661,7 @@ Line numbers are compiler/ml/typecore.ml's. Nothing is built. Files: `pattern.rs
 Warnings 9, 23, 28, 41, 52, 111 here. 40 and 42 do not exist in this compiler (compiler/ext/warnings.ml).
 
 **Expected instructions**, estimated from 2.2 and 3.3 (instance 62 + 27 a node, unification 250, lookup 120, frame 60),
-without the children; to be contradicted by measuring.
+without the children. Of these only the variable is measured since: about 290.
 
 | Construct | Each |
 |---|---:|
@@ -16196,6 +16214,17 @@ offer_unit_to_checker
 160. **The bridge gives the value `check` gives**, and `finish` is one for both. On the new
     road `finish` skips what the new checker has done itself: `check_js_names`,
     `check_nongen_schemes`, the usage checks, and freezing the signature.
+
+    *Built so far* (`driver::take_new_road`, `bridge/rows.rs`): a unit whose every
+    construct the new checker covers, and an interface. Two are left to the old road by
+    `rows::has_tree`: a unit with a derived item (231), and an implementation with an external of a
+    relative path, whose `include` (182) is not made yet. `finish` skips nothing yet: it does those checks again, on the
+    signature that `to_old::own_signature` reads back from the segment, and publishes it by
+    today's road. So the segment is made and is not yet what the registry gets (163).
+    A unit `finish` refuses before its output is visible goes down the old road, which writes
+    the text; it is logged as `tc-left`, one compiled this way as `tc-compiled`. Not offered are
+    the callers that write a typed tree or give it to a tool, and a compile that reads one
+    (`driver::reads_whole_tree`).
 161. **The worker holds the unit until its rows are read.** `bridge::units::check_unit`
     gets a continuation with the `Checked` and the `Segment`. It ends before
     `finish` starts, so no worker is borrowed while a unit is lowered.
@@ -16229,6 +16258,12 @@ offer_unit_to_checker
     `World::unit_slot` has a place for each form: the new checker fills both,
     and a reader on either road converts nothing. A unit of the old road is
     converted by its first reader of the new one, as now.
+
+    One difference is known. Today's road publishes the parameters of a type in an interface
+    as links (`Tlink`), and the fingerprint counts a link as a node. A segment has no links, so
+    such an interface has another fingerprint on each road; the declarations are the same.
+    With its links followed, today's graph has the nodes, the sharing and the order of the
+    segment's: the fork test compares that fingerprint for these, the exact one for all others.
 
     *Sharing is part of the hash*, of closed nodes too: every node has its number at first
     visit, as `cmi/graph_hash.rs` has it (`sharing_is_hashed`). A reader can see it, in OCaml
@@ -16289,13 +16324,21 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
     puts new nodes after the one that holds them. No recursion, 1 step a node and 1 a child.
     Syntax (constants, labels, attributes, locations) comes from the parse tree by the
     node's index, facts from `Rows`: `resolved`, `call_args`, partiality.
+    Built: `bridge/rows/expressions.rs` and `patterns.rs`, over the tables of `builder.rs`.
+    Every node gets its type, since the item reads are made of all of them (165). Patterns come
+    from the walk's pool, which has the splits and the implicit `Some`, by the root of each
+    parse node. A value of another unit has the path and the description that the lookup of its
+    written name finds in the environment of 164. The variable `<l>Opt` of a parameter with a
+    default gets its number after every binder of the unit, where today's gets it between them.
 167. **Identifiers.** An exported item has the identifier of the publication, so that types,
     signature and tree name one thing. The number is that of the binding: stamps rise in the
     order of `Binder`, exported or not, and the rows of the publication take them (its
     `FIRST_STAMP` plus the place in the signature goes). For order by stamp is seen by:
     `Ord for Ident`, so `IdentSet` in `matching.rs` (the variables of an or-pattern become the
     parameters of its exit) and every `BTreeSet<Ident>` of free variables;
-    `ext_ident_cmp` in `lam_compile.rs`. Numbering the exports first would turn `let x = 1; let x = 2`
+    `ext_ident_cmp` in `lam_compile.rs`. In the unit's own compile they are in the range of the
+    unit being compiled (`ident::UNIT_STAMP_OFFSET`), or a loaded unit's own `t` would be the
+    same identifier; the declarations read back from the segment get it as well. Numbering the exports first would turn `let x = 1; let x = 2`
     round. A generator with shadowed names, exported and not, is part of step B.
 168. **A type is converted when the table above names it**, once a node of the unit's
     graph, by a queue, into the context of `finish`. Two readers of one node get one

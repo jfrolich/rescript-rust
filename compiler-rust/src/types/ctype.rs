@@ -3550,8 +3550,7 @@ fn resolve_module_type_through_env_path(
     visiting: &mut HashSet<Path>,
 ) -> Option<super::decl::ModuleType> {
     // Keep visited paths for the entire alias-resolution chain; this mirrors
-    // OCaml's cycle-safe alias scraping and prevents re-entering `Mty_ident`
-    // loops through `resolve_signature_through_env_module_type`.
+    // OCaml's cycle-safe alias scraping.
     if !visiting.insert(*path) {
         return None;
     }
@@ -3730,37 +3729,6 @@ pub fn resolve_module_type_through_env(
 ) -> Option<super::decl::ModuleType> {
     let mut visiting = HashSet::new();
     resolve_module_type_through_env_path(ctx, env, path, &mut visiting)
-}
-
-fn resolve_signature_through_env_module_type(
-    ctx: &TypeContext,
-    env: &super::env::Env,
-    mty: &super::decl::ModuleType,
-    visiting: &mut HashSet<Path>,
-) -> Option<super::decl::Signature> {
-    use super::decl::ModuleType;
-
-    match mty {
-        // The env_lazy-backed signature view is already the qualified source of
-        // truth for this access path. Reusing it preserves the same sharing
-        // shape OCaml keeps in components_of_module_maker.
-        ModuleType::MtySignature(sig) => Some((**sig).clone()),
-        ModuleType::MtyAlias(..) | ModuleType::MtyIdent(_) => {
-            let path = mty.ident_or_alias_path().unwrap();
-            let mut no_persistent_env = None;
-            if let Some((_, sig)) = crate::types::typecore::resolve_module_signature_for_path(
-                path,
-                env,
-                &mut no_persistent_env,
-                ctx,
-            ) {
-                return Some(sig);
-            }
-            let resolved = resolve_module_type_through_env_path(ctx, env, path, visiting)?;
-            resolve_signature_through_env_module_type(ctx, env, &resolved, visiting)
-        }
-        _ => None,
-    }
 }
 
 fn qualify_type_decl_for_module_access_path(
@@ -3997,170 +3965,6 @@ fn strengthen_signature_for_module_access_path(
     strengthened
 }
 
-/// Resolve a type through local environment modules.
-/// For paths like Pdot(Pident(Ord), "t"), look up module Ord in env,
-/// follow aliases (MtyAlias/MtyIdent), and then find type t in its signature.
-fn lookup_component_module_sig_type(
-    ctx: &TypeContext,
-    env: &super::env::Env,
-    module_path: &Path,
-    type_name: &str,
-) -> Option<(crate::ident::Ident, Arc<super::decl::TypeDeclaration>)> {
-    use super::decl::SignatureItem;
-
-    if matches!(
-        module_path.view(),
-        PathView::Pdot(..) | PathView::Papply(..)
-    ) {
-        let mut persistent_env = in_process_module_resolution_env(ctx);
-        // OCaml compiler/ml/env.ml:781-793 resolves dotted module descriptors
-        // through `comp_components`, and env.ml:800-813 then reads `comp_types`.
-        // That path may reach persistent `ps_comps` at env.ml:786-788, but it
-        // still does not force env.ml:865-882's `comp_modules` declaration
-        // thunk. Use the in-process persistent env so dotted persistent paths
-        // such as `Layout__Types.Name.t` can be found through component tables
-        // instead of falling back to module-declaration lookup.
-        return crate::types::typecore::with_resolved_module_components_for_path_with_cache_mode(
-            module_path,
-            env,
-            &mut persistent_env,
-            ctx,
-            crate::types::typecore::ComponentLookupApi::FindType,
-            |components| {
-                components
-                    .lookup_type(type_name, ctx)
-                    .map(|(id, decl)| (*id, decl.clone()))
-            },
-        )
-        .flatten();
-    }
-
-    let raw_sig = match module_path.view() {
-        PathView::Pident(id) => {
-            // OCaml compiler/ml/env.ml:781-788 path lookup uses exact
-            // `IdTbl.find_same` for persistent `Pident`s; only source
-            // Longident lookup uses name fallback before persistent lookup
-            // (compiler/ml/env.ml:1000-1007).
-            let module_decl = if id.is_persistent() {
-                env.lookup_module_ident_exact(id).ok()
-            } else {
-                env.find_module_same(id).ok()
-            };
-            module_decl.and_then(|md| match &md.md_type {
-                super::decl::ModuleType::MtySignature(sig) => Some(sig.clone()),
-                _ => None,
-            })
-        }
-        PathView::Pdot(..) | PathView::Papply(..) => None,
-    }?;
-    raw_sig.iter().find_map(|item| match item {
-        SignatureItem::SigType(id, decl, _) if id.name() == type_name => Some((*id, decl.clone())),
-        _ => None,
-    })
-}
-
-/// The declaration of a type of `module_path` as the module's signature has it,
-/// not strengthened, and with the module's other types at the module's path, as
-/// a component has them (`prefix_idents`, compiler/ml/env.ml:1530-1542): a
-/// parameter `constraint 'a = k` is `M.k` for `M.t`, or no use of `M.t` fits it.
-///
-/// Cost: two passes over the signature and one copy of the declaration; the
-/// caller keeps the answer for the scope.
-fn lookup_raw_module_sig_type(
-    ctx: &TypeContext,
-    env: &super::env::Env,
-    module_path: &Path,
-    type_name: &str,
-) -> Option<(crate::ident::Ident, Arc<super::decl::TypeDeclaration>)> {
-    use super::decl::SignatureItem;
-
-    if let Some((id, decl)) = lookup_component_module_sig_type(ctx, env, module_path, type_name) {
-        let queried_type_path = Path::pdot(*module_path, type_name.to_string());
-        let is_self_manifest = decl.type_manifest.is_some_and(|manifest| {
-            matches!(
-                &*ctx.get_desc(ctx.repr(manifest)),
-                TypeDesc::Tconstr { path, .. } if path.same(&queried_type_path)
-            )
-        });
-        // The components of a dotted path are at the path already.
-        let is_local_signature =
-            matches!(module_path.view(), PathView::Pident(id) if !id.is_persistent());
-        if !is_self_manifest && !is_local_signature {
-            return Some((id, decl));
-        }
-    }
-
-    if let PathView::Pident(id) = module_path.view()
-        && id.is_persistent()
-    {
-        // OCaml compiler/ml/env.ml:800-813 `find_type_full` reaches persistent
-        // roots through env.ml:781-788 `find_module_descr`, then reads the
-        // already-built `comp_types` table. It does not force env.ml:865-882
-        // `find_module` just to check whether a raw persistent parent has a
-        // direct type item. Mirror that by scanning the raw signature and
-        // returning `None` when the type is absent.
-        return ctx
-            .with_raw_module_sig(id.name(), |raw_sig| {
-                raw_sig.iter().find_map(|item| match item {
-                    SignatureItem::SigType(raw_id, raw_decl, _) if raw_id.name() == type_name => {
-                        Some((*raw_id, raw_decl.clone()))
-                    }
-                    _ => None,
-                })
-            })
-            .flatten();
-    }
-
-    let mut visiting = HashSet::new();
-    let raw_sig = resolve_module_type_through_env_path(ctx, env, module_path, &mut visiting)
-        .and_then(|resolved| {
-            resolve_signature_through_env_module_type(ctx, env, &resolved, &mut visiting)
-        })?;
-    let (id, decl) = raw_sig.iter().find_map(|item| match item {
-        SignatureItem::SigType(id, decl, _) if id.name() == type_name => Some((*id, decl)),
-        _ => None,
-    })?;
-    let prefix =
-        crate::cmi::persistent_env::ComponentSubst::of_identifiers(&raw_sig, module_path, ctx);
-    Some((id, prefix.type_declaration(id, decl, ctx)))
-}
-
-/// `prefixed`, a component's declaration whose manifest names the component
-/// itself, with the manifest of `raw`, the same declaration in the signature
-/// of its module.
-///
-/// `module N = F(Arg)` declares `c<'a> = F(Arg).c<'a>` (compiler/ml/mtype.ml:54-71),
-/// and placing the items of `N` at their paths turns that manifest into
-/// `N.c<'a>`. OCaml prefixes the names the signature binds in the whole
-/// declaration with one substitution and leaves the path `F(Arg).c` alone
-/// (compiler/ml/env.ml:1530-1552). So only the constructor of the manifest
-/// comes from `raw`: the names in the rest of `raw` are those its signature
-/// binds, which mean nothing outside it.
-///
-/// Cost: one copy of the declaration and one type node, for each path once per
-/// module scope (`resolve_type_item_through_env`).
-fn with_source_manifest(
-    ctx: &TypeContext,
-    prefixed: &super::decl::TypeDeclaration,
-    raw: &super::decl::TypeDeclaration,
-) -> super::decl::TypeDeclaration {
-    let mut decl = prefixed.clone();
-    decl.type_private = raw.type_private;
-    decl.type_manifest = raw.type_manifest.map(|source| {
-        let source = ctx.get_desc(ctx.repr(source));
-        let own = prefixed
-            .type_manifest
-            .map(|own| ctx.get_desc(ctx.repr(own)));
-        match (&*source, own.as_deref()) {
-            (TypeDesc::Tconstr { path, .. }, Some(TypeDesc::Tconstr { args, .. })) => {
-                ctx.new_generic_constr(*path, ctx.type_list(args).to_vec())
-            }
-            _ => unreachable!("placing a declaration keeps the shape of its manifest"),
-        }
-    });
-    decl
-}
-
 /// Resolve a dotted type path to its declaration, memoized per module scope.
 ///
 /// OCaml `Env.find_type` (compiler/ml/env.ml:800-813) reads the declaration
@@ -4268,21 +4072,13 @@ fn resolve_type_item_through_env_uncached<'a>(
                 }
                 return Some((id, super::decl::TypeDeclarationRef::owned(target_decl)));
             }
-            let raw_module_path = alias_target_for_strengthening
-                .as_ref()
-                .unwrap_or(module_path);
-            if let Some((raw_id, raw_decl)) =
-                lookup_raw_module_sig_type(ctx, env, raw_module_path, type_name)
-            {
-                return Some((
-                    raw_id,
-                    super::decl::TypeDeclarationRef::owned(with_source_manifest(
-                        ctx,
-                        &resolved_decl,
-                        &raw_decl,
-                    )),
-                ));
-            }
+            // Only strengthening makes a declaration its own manifest, with
+            // the path of the alias it goes through.
+            debug_assert!(
+                !strengthen_alias_types,
+                "{} is its own manifest and no alias",
+                queried_type_path.name()
+            );
         }
         if let Some(target_path) = alias_target_for_strengthening.as_ref() {
             return Some((
@@ -14099,6 +13895,8 @@ pub(crate) struct LabelParamSubst {
     record_ty: TypeExprRef,
     params: smallvec::SmallVec<[TypeExprRef; 8]>,
     args: super::type_expr::TypeRefList,
+    /// Of a type without parameters.
+    memo: Option<MemoOfRecord>,
 }
 
 impl LabelParamSubst {
@@ -14110,12 +13908,67 @@ impl LabelParamSubst {
         lbl_res: TypeExprRef,
         record_ty: TypeExprRef,
     ) -> bool {
-        self.lbl_res == ctx.repr(lbl_res) && self.record_ty == ctx.repr(record_ty)
+        self.lbl_res == ctx.repr(lbl_res)
+            && self.record_ty == ctx.repr(record_ty)
+            && !(self.memo.as_ref()).is_some_and(|memo| memo.names_another(ctx, self.record_ty))
     }
 
     fn arg_for(&self, ctx: &TypeContext, param: TypeExprRef) -> Option<TypeExprRef> {
         let index = self.params.iter().position(|p| *p == param)?;
         Some(ctx.type_list_at(self.args, index))
+    }
+}
+
+/// The first entry of a memo when it was last read: its type and what follows it.
+type MemoHead = (TypeExprRef, AbbrevMemoRef);
+
+/// What is asked of the memo for a record type without parameters. `copy` makes no
+/// new node of such a type when an expansion of it is memorized, but links to the
+/// one expanded (compiler/ml/ctype.ml:779-782). When that is not the type of the
+/// record, unifying a label's type with it makes the two one node, so that what
+/// expands one of them where it leaves a module expands the other.
+struct MemoOfRecord {
+    path: Path,
+    read: std::cell::Cell<Option<MemoHead>>,
+}
+
+impl MemoOfRecord {
+    /// Whether an entry since the last call, or any the first time, is of another
+    /// node than `record_ty`. The typing of a field's value can add entries, so
+    /// each field asks. Entries are put in front, so one that was read is not
+    /// read again: 1 step a call and 1 an entry, for all the fields of a record.
+    fn names_another(&self, ctx: &TypeContext, record_ty: TypeExprRef) -> bool {
+        let args = super::type_expr::TypeSlice::EMPTY;
+        let mut memo = proper_abbrevs(ctx, &self.path, args, ctx.current_abbreviations());
+        let read = self.read.get();
+        let mut first = None;
+        loop {
+            #[cfg(test)]
+            crate::tc::steps::tick();
+            match ctx.get_abbrev_memo(memo) {
+                AbbrevMemo::Mnil => break,
+                AbbrevMemo::Mlink(next) => memo = next,
+                AbbrevMemo::Mcons {
+                    private_flag,
+                    path,
+                    abbrev,
+                    next,
+                    ..
+                } => {
+                    first.get_or_insert((abbrev, next));
+                    if read == Some((abbrev, next)) {
+                        break;
+                    }
+                    if private_flag == PrivateFlag::Public && path.same(&self.path) {
+                        self.read.set(first);
+                        return ctx.repr(abbrev) != record_ty;
+                    }
+                    memo = next;
+                }
+            }
+        }
+        self.read.set(first);
+        false
     }
 }
 
@@ -14148,6 +14001,8 @@ impl LabelParamSubst {
 ///   the current level, so unification would lower it;
 /// - the two types are not applications of the same constructor with the same
 ///   arity (unification expands abbreviations or fails);
+/// - the copy of a constructor without parameters is another node
+///   ([`MemoOfRecord`]);
 /// - a parameter is not a distinct generic type variable (constrained
 ///   parameters unify structurally);
 /// - an argument has a higher level than `record_ty` (unification lowers it)
@@ -14164,7 +14019,7 @@ pub(crate) fn record_label_param_subst(
     if lbl_res == record_ty || record_level > ctx.current_level() {
         return None;
     }
-    let (params, args) = match (&*ctx.borrow_desc(lbl_res), &*ctx.borrow_desc(record_ty)) {
+    let (path, params, args) = match (&*ctx.borrow_desc(lbl_res), &*ctx.borrow_desc(record_ty)) {
         (
             TypeDesc::Tconstr {
                 path: lbl_path,
@@ -14172,10 +14027,20 @@ pub(crate) fn record_label_param_subst(
                 ..
             },
             TypeDesc::Tconstr { path, args, .. },
-        ) if lbl_path.same(path) && params.len() == args.len() => (*params, *args),
+        ) if lbl_path.same(path) && params.len() == args.len() => (*path, *params, *args),
         _ => return None,
     };
 
+    let memo = params.is_empty().then(|| MemoOfRecord {
+        path,
+        read: Default::default(),
+    });
+    if memo
+        .as_ref()
+        .is_some_and(|memo| memo.names_another(ctx, record_ty))
+    {
+        return None;
+    }
     let params: smallvec::SmallVec<[TypeExprRef; 8]> =
         ctx.type_list(params).iter().map(|p| ctx.repr(p)).collect();
     for (index, param) in params.iter().enumerate() {
@@ -14200,6 +14065,7 @@ pub(crate) fn record_label_param_subst(
         record_ty,
         params,
         args,
+        memo,
     })
 }
 
@@ -17225,6 +17091,48 @@ mod tests {
         assert_eq!(steps, 1);
         assert!(has_cached_expansion(&ctx, &paths[9_998], memo));
         assert!(!has_cached_expansion(&ctx, &paths[9_999], memo));
+    }
+
+    /// 1,000 fields that each memorize ten expansions, over a memo of `length`: an entry
+    /// is read once. Then the record's type is expanded at another node. Wrong bodies:
+    /// the memo read whole for each field; only read for the first field.
+    #[test]
+    fn the_fields_of_a_record_read_the_memo_once() {
+        let named = |name: String| Path::pident(crate::ident::Ident::create_persistent(name));
+        for length in [0u64, 1_000, 10_000] {
+            let ctx = TypeContext::new(std::sync::Arc::new(IdGenerator::new()));
+            let record = |level| {
+                let ty = ctx.new_constr(named("r".into()), vec![]);
+                ctx.set_level(ty, level);
+                ty
+            };
+            let level = ctx.current_level();
+            let (label, record_ty, other) = (record(GENERIC_LEVEL), record(level), record(level));
+            let memo = ctx.simple_abbrevs_memo();
+            let expand = |path, ty| {
+                ctx.memorize_abbrev_expansion(memo, PrivateFlag::Public, path, ty, label);
+            };
+            for i in 0..length {
+                expand(named(format!("s{i}")), other);
+            }
+            let steps = crate::tc::steps::scope(|| {
+                let subst =
+                    record_label_param_subst(&ctx, label, record_ty).expect("no entry of `r`");
+                for i in 0..10_000 {
+                    expand(named(format!("t{i}")), other);
+                    if i % 10 == 9 {
+                        assert!(subst.is_for(&ctx, label, record_ty));
+                    }
+                }
+                expand(named("r".into()), other);
+                assert!(!subst.is_for(&ctx, label, record_ty));
+            });
+            println!("{length} entries: {steps} steps");
+            assert!(
+                steps <= length + 10_000 + 2 * 1_000 + 10,
+                "{length}: {steps}"
+            );
+        }
     }
 
     /// A lookup reaches the oldest entry of a chain of any length, one step a
