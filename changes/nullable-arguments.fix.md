@@ -1,0 +1,1 @@
+- `Null.toOption` or `Nullable.toOption` in an argument of an inlined function gives the same text as with the OCaml compiler.
