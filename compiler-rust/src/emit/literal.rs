@@ -95,7 +95,8 @@ pub(super) fn directive<'a>(text: &str, ast: &oxc_ast::builder::AstBuilder<'a>) 
     let allocator = ast.allocator();
     let mut source = StringBuilder::from_str_in(arena_string(text, allocator), allocator);
     source.push(';');
-    let parsed = oxc_parser::Parser::new(allocator, source.into_str(), oxc_span::SourceType::mjs()).parse();
+    let mut parsed =
+        oxc_parser::Parser::new(allocator, source.into_str(), oxc_span::SourceType::mjs()).parse();
     let empty = |s: &_| matches!(s, oxc_ast::ast::Statement::EmptyStatement(_));
     if !parsed.diagnostics.is_empty()
         || parsed.program.directives.len() != 1
@@ -104,6 +105,8 @@ pub(super) fn directive<'a>(text: &str, ast: &oxc_ast::builder::AstBuilder<'a>) 
     {
         return Err(super::Unsupported("non-string function directive"));
     }
+    // A span is a position of the source map: these are of `text`.
+    oxc_ast_visit::VisitMut::visit_program(&mut super::builder_shape::NoSpans, &mut parsed.program);
     Ok(Prologue { directives: parsed.program.directives, empty: parsed.program.body })
 }
 

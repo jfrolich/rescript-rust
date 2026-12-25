@@ -33,6 +33,9 @@ use crate::parser::ast::{Attribute, PrimitiveRepr, TypeDeclaration, TypeKind, Va
 /// and only the lowering of a value's path reads it.
 const NOPOS: i32 = -1;
 
+/// The stamp of the first identifier a unit binds.
+pub(crate) const FIRST_STAMP: i32 = 1000;
+
 /// The stamp of an identifier the unit binds: above those of the predefined types
 /// (`Ident.set_current_time 999`, compiler/ml/predef.ml), and rising in the order of
 /// binding, exported or not, since identifiers are ordered by it
@@ -41,7 +44,7 @@ pub(super) fn stamp_of(scopes: &Scopes, binder: u32) -> i32 {
     let at = binder
         .checked_sub(scopes.frozen.binders)
         .expect("a binder of the unit");
-    1000 + at as i32
+    FIRST_STAMP + at as i32
 }
 
 /// The digest of a segment that is not to be read: R5c computes one.

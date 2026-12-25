@@ -21,6 +21,7 @@ impl<'a> Walker<'a> {
         target: CoreTypeIdx,
         walk: Walk,
     ) -> Result<Flow, Stop> {
+        self.w.rows.formless = true;
         let target = self.annot.transl_delayed(target);
         let target = self.annotated(target)?;
         if self.w.speculations.len() > 1 {

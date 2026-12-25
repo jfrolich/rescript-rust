@@ -1,0 +1,1 @@
+- Type checker: two records of a re-exported type that were built against an expected type share it, as in OCaml, so an error message names the type of both alike after one of them leaves the module that declares it.

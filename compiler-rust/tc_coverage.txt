@@ -12,7 +12,7 @@ runtime Unboxed 7
 runtime VariantRuntime 5
 tests/tests Async 8
 tests/tests Coercion 1
-tests/tests Dict 6
+tests/tests Dict 7
 tests/tests Exception 24
 tests/tests Expression 57
 tests/tests ExtensibleType 2
@@ -24,7 +24,7 @@ tests/tests Loop 10
 tests/tests Module 206
 tests/tests ModuleType 48
 tests/tests ObjectType 1
-tests/tests Open 238
+tests/tests Open 240
 tests/tests PolyType 1
 tests/tests PrivateType 3
 tests/tests Raw 2
@@ -38,4 +38,4 @@ tests/tests Try 17
 tests/tests Unboxed 19
 tests/tests VariantRuntime 7
 tests/tests VariantSpread 2
-tests/tests WarningAttribute 24
+tests/tests WarningAttribute 25

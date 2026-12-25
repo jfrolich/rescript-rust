@@ -14099,6 +14099,8 @@ pub(crate) struct LabelParamSubst {
     record_ty: TypeExprRef,
     params: smallvec::SmallVec<[TypeExprRef; 8]>,
     args: super::type_expr::TypeRefList,
+    /// Of a type without parameters.
+    memo: Option<MemoOfRecord>,
 }
 
 impl LabelParamSubst {
@@ -14110,12 +14112,67 @@ impl LabelParamSubst {
         lbl_res: TypeExprRef,
         record_ty: TypeExprRef,
     ) -> bool {
-        self.lbl_res == ctx.repr(lbl_res) && self.record_ty == ctx.repr(record_ty)
+        self.lbl_res == ctx.repr(lbl_res)
+            && self.record_ty == ctx.repr(record_ty)
+            && !(self.memo.as_ref()).is_some_and(|memo| memo.names_another(ctx, self.record_ty))
     }
 
     fn arg_for(&self, ctx: &TypeContext, param: TypeExprRef) -> Option<TypeExprRef> {
         let index = self.params.iter().position(|p| *p == param)?;
         Some(ctx.type_list_at(self.args, index))
+    }
+}
+
+/// The first entry of a memo when it was last read: its type and what follows it.
+type MemoHead = (TypeExprRef, AbbrevMemoRef);
+
+/// What is asked of the memo for a record type without parameters. `copy` makes no
+/// new node of such a type when an expansion of it is memorized, but links to the
+/// one expanded (compiler/ml/ctype.ml:779-782). When that is not the type of the
+/// record, unifying a label's type with it makes the two one node, so that what
+/// expands one of them where it leaves a module expands the other.
+struct MemoOfRecord {
+    path: Path,
+    read: std::cell::Cell<Option<MemoHead>>,
+}
+
+impl MemoOfRecord {
+    /// Whether an entry since the last call, or any the first time, is of another
+    /// node than `record_ty`. The typing of a field's value can add entries, so
+    /// each field asks. Entries are put in front, so one that was read is not
+    /// read again: 1 step a call and 1 an entry, for all the fields of a record.
+    fn names_another(&self, ctx: &TypeContext, record_ty: TypeExprRef) -> bool {
+        let args = super::type_expr::TypeSlice::EMPTY;
+        let mut memo = proper_abbrevs(ctx, &self.path, args, ctx.current_abbreviations());
+        let read = self.read.get();
+        let mut first = None;
+        loop {
+            #[cfg(test)]
+            crate::tc::steps::tick();
+            match ctx.get_abbrev_memo(memo) {
+                AbbrevMemo::Mnil => break,
+                AbbrevMemo::Mlink(next) => memo = next,
+                AbbrevMemo::Mcons {
+                    private_flag,
+                    path,
+                    abbrev,
+                    next,
+                    ..
+                } => {
+                    first.get_or_insert((abbrev, next));
+                    if read == Some((abbrev, next)) {
+                        break;
+                    }
+                    if private_flag == PrivateFlag::Public && path.same(&self.path) {
+                        self.read.set(first);
+                        return ctx.repr(abbrev) != record_ty;
+                    }
+                    memo = next;
+                }
+            }
+        }
+        self.read.set(first);
+        false
     }
 }
 
@@ -14148,6 +14205,8 @@ impl LabelParamSubst {
 ///   the current level, so unification would lower it;
 /// - the two types are not applications of the same constructor with the same
 ///   arity (unification expands abbreviations or fails);
+/// - the copy of a constructor without parameters is another node
+///   ([`MemoOfRecord`]);
 /// - a parameter is not a distinct generic type variable (constrained
 ///   parameters unify structurally);
 /// - an argument has a higher level than `record_ty` (unification lowers it)
@@ -14164,7 +14223,7 @@ pub(crate) fn record_label_param_subst(
     if lbl_res == record_ty || record_level > ctx.current_level() {
         return None;
     }
-    let (params, args) = match (&*ctx.borrow_desc(lbl_res), &*ctx.borrow_desc(record_ty)) {
+    let (path, params, args) = match (&*ctx.borrow_desc(lbl_res), &*ctx.borrow_desc(record_ty)) {
         (
             TypeDesc::Tconstr {
                 path: lbl_path,
@@ -14172,10 +14231,20 @@ pub(crate) fn record_label_param_subst(
                 ..
             },
             TypeDesc::Tconstr { path, args, .. },
-        ) if lbl_path.same(path) && params.len() == args.len() => (*params, *args),
+        ) if lbl_path.same(path) && params.len() == args.len() => (*path, *params, *args),
         _ => return None,
     };
 
+    let memo = params.is_empty().then(|| MemoOfRecord {
+        path,
+        read: Default::default(),
+    });
+    if memo
+        .as_ref()
+        .is_some_and(|memo| memo.names_another(ctx, record_ty))
+    {
+        return None;
+    }
     let params: smallvec::SmallVec<[TypeExprRef; 8]> =
         ctx.type_list(params).iter().map(|p| ctx.repr(p)).collect();
     for (index, param) in params.iter().enumerate() {
@@ -14200,6 +14269,7 @@ pub(crate) fn record_label_param_subst(
         record_ty,
         params,
         args,
+        memo,
     })
 }
 
@@ -17225,6 +17295,48 @@ mod tests {
         assert_eq!(steps, 1);
         assert!(has_cached_expansion(&ctx, &paths[9_998], memo));
         assert!(!has_cached_expansion(&ctx, &paths[9_999], memo));
+    }
+
+    /// 1,000 fields that each memorize ten expansions, over a memo of `length`: an entry
+    /// is read once. Then the record's type is expanded at another node. Wrong bodies:
+    /// the memo read whole for each field; only read for the first field.
+    #[test]
+    fn the_fields_of_a_record_read_the_memo_once() {
+        let named = |name: String| Path::pident(crate::ident::Ident::create_persistent(name));
+        for length in [0u64, 1_000, 10_000] {
+            let ctx = TypeContext::new(std::sync::Arc::new(IdGenerator::new()));
+            let record = |level| {
+                let ty = ctx.new_constr(named("r".into()), vec![]);
+                ctx.set_level(ty, level);
+                ty
+            };
+            let level = ctx.current_level();
+            let (label, record_ty, other) = (record(GENERIC_LEVEL), record(level), record(level));
+            let memo = ctx.simple_abbrevs_memo();
+            let expand = |path, ty| {
+                ctx.memorize_abbrev_expansion(memo, PrivateFlag::Public, path, ty, label);
+            };
+            for i in 0..length {
+                expand(named(format!("s{i}")), other);
+            }
+            let steps = crate::tc::steps::scope(|| {
+                let subst =
+                    record_label_param_subst(&ctx, label, record_ty).expect("no entry of `r`");
+                for i in 0..10_000 {
+                    expand(named(format!("t{i}")), other);
+                    if i % 10 == 9 {
+                        assert!(subst.is_for(&ctx, label, record_ty));
+                    }
+                }
+                expand(named("r".into()), other);
+                assert!(!subst.is_for(&ctx, label, record_ty));
+            });
+            println!("{length} entries: {steps} steps");
+            assert!(
+                steps <= length + 10_000 + 2 * 1_000 + 10,
+                "{length}: {steps}"
+            );
+        }
     }
 
     /// A lookup reaches the oldest entry of a chain of any length, one step a

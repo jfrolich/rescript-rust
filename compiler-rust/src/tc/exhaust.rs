@@ -130,8 +130,9 @@ pub fn check_unused(w: &mut Walker<'_>, ty: Ty, cases: Range<u32>) -> Result<(),
 /// the set of warnings it was armed in. What the unit exports is marked before
 /// (`Scopes::mark_exported`).
 ///
-/// 1 step an entry, and [`check_unused`] of a match.
+/// 1 step an entry, [`check_unused`] of a match, and `Scopes::keep_used_patterns`.
 pub fn check_delayed(w: &mut Walker<'_>) -> Result<(), Stop> {
+    w.annot.scopes.keep_used_patterns();
     let mut run = 0;
     for at in 0..w.annot.scopes.armed.len() {
         let scopes = &mut *w.annot.scopes;

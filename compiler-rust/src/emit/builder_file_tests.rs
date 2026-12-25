@@ -4,7 +4,7 @@
 //! and the text.
 use super::super::build::tests::copied;
 use super::super::program::{FileOptions, Worker, emit};
-use super::super::{PrinterMode, PrinterStats};
+use super::super::{PrinterMode, PrinterStats, sourcemap_compare};
 use crate::driver::{CompilerOptions, compile_source_to_js_with_options};
 use crate::ident::Ident;
 use crate::js_ir::arena::{Expr, ExprKind, JsArena, JsDepsProgram, JsProgram, PropName, Stmt, StmtKind};
@@ -425,21 +425,13 @@ fn an_element_of_every_header_is_that_of_the_legacy_printer() {
     assert_eq!((kept, called), (2 * 5 * 4 * 8, 2 * (7 * 7 * 16 - 5 * 4 * 8)));
 }
 
-/// Why the opt-in printer refuses outputs of the corpora. Without a source map
-/// it refuses none.
-const REFUSED: [&str; 5] = [
-    "source map: located compound expression",
-    "source map: statement without start token",
-    "source map: string concatenation",
-    "source map: switch clause markers",
-    "source map: verbatim raw JavaScript",
-];
-
 /// Every source of `tests/tests` and of the runtime in three outputs: an ES
 /// module with JSX kept, CommonJS (of the runtime), and an ES module with a
 /// source map and JSX called. The text of each is the legacy printer's after
-/// `reformat`, or it is refused for its source map. Needs the reference build
-/// of both.
+/// `reformat`, and the mappings are its own. Needs the reference build of both.
+/// `RESCRIPT_MAP_CORPUS` names a directory of sources to compile instead, each
+/// alone, with a source map; `RESCRIPT_MAP_ORACLE` names the directory of the
+/// OCaml compiler's outputs of them, to compare with instead.
 #[test]
 fn the_outputs_of_the_corpora_are_those_of_the_legacy_printer() {
     use crate::driver::compile_file_to_js_with_options;
@@ -462,11 +454,18 @@ fn the_outputs_of_the_corpora_are_those_of_the_legacy_printer() {
         sources(&root.join("tests/tests/src"), &mut files);
         let library = std::fs::read_dir(&runtime).unwrap().map(|entry| entry.unwrap().path());
         files.extend(library.filter(|path| path.extension().is_some_and(|extension| extension == "res")));
+        let corpus = std::env::var_os("RESCRIPT_MAP_CORPUS");
+        let oracle = std::env::var_os("RESCRIPT_MAP_ORACLE");
+        if let Some(corpus) = &corpus {
+            files.clear();
+            sources(Path::new(corpus), &mut files);
+        }
         files.sort();
         let directories: std::collections::BTreeSet<_> = files.iter().map(|path| path.parent().unwrap().to_path_buf()).collect();
         let output = tempfile::tempdir().unwrap();
         let stats = Arc::new(PrinterStats::default());
-        let (mut outputs, mut mapped) = (0, 0);
+        let (mut outputs, mut mappings, mut skipped, mut wrong, mut joined) =
+            (0, 0, 0, Vec::new(), Vec::new());
         for path in &files {
             let library = path.parent() == Some(runtime.as_path());
             let module = path.file_stem().unwrap().to_str().unwrap();
@@ -477,11 +476,10 @@ fn the_outputs_of_the_corpora_are_those_of_the_legacy_printer() {
                 (ModuleFormat::CommonJs, false, SourceMapMode::None),
                 (ModuleFormat::EsModule, false, SourceMapMode::Hidden),
             ] {
-                if format == ModuleFormat::CommonJs && !library {
+                if format == ModuleFormat::CommonJs && !library || corpus.is_some() && map == SourceMapMode::None {
                     continue;
                 }
                 outputs += 1;
-                mapped += usize::from(map != SourceMapMode::None);
                 let options = CompilerOptions {
                     runtime_path: Some(runtime.clone()),
                     include_paths: [
@@ -507,11 +505,65 @@ fn the_outputs_of_the_corpora_are_those_of_the_legacy_printer() {
                     check_div_by_zero: !library,
                     ..CompilerOptions::default()
                 };
-                let [legacy, text] = [PrinterMode::Legacy, PrinterMode::Oxc(stats.clone())].map(|js_printer| {
+                // A program for another check may need a file that is not built.
+                if corpus.is_some()
+                    && let Err(error) = compile_file_to_js_with_options(path, &options)
+                {
+                    println!(
+                        "skipped {}: {}",
+                        path.display(),
+                        error.to_string().lines().next().unwrap_or_default()
+                    );
+                    outputs -= 1;
+                    skipped += 1;
+                    continue;
+                }
+                let map_path = output.path().join(module).with_extension("mjs.map");
+                let [(legacy, legacy_map), (text, text_map)] = [PrinterMode::Legacy, PrinterMode::Oxc(stats.clone())].map(|js_printer| {
                     let options = CompilerOptions { js_printer, ..options.clone() };
-                    compile_file_to_js_with_options(path, &options).unwrap_or_else(|error| panic!("{}: {error:#}", path.display()))
+                    let code = compile_file_to_js_with_options(path, &options).unwrap_or_else(|error| panic!("{}: {error:#}", path.display()));
+                    let map = (options.source_map != SourceMapMode::None).then(|| std::fs::read_to_string(&map_path).unwrap());
+                    (code, map)
                 });
-                // The text of a refused output is the legacy printer's itself.
+                if let (Some(mut legacy_map), Some(mut text_map)) = (legacy_map, text_map) {
+                    let mut expected = std::borrow::Cow::Borrowed(&legacy);
+                    if let Some(oracle) = &oracle {
+                        let file = Path::new(oracle).join(module).with_extension("mjs");
+                        let Ok(code) = std::fs::read_to_string(&file) else {
+                            skipped += 1;
+                            continue;
+                        };
+                        *expected.to_mut() = code;
+                        legacy_map =
+                            std::fs::read_to_string(file.with_extension("mjs.map")).unwrap();
+                        // The two were compiled in directories of their own.
+                        for map in [&mut legacy_map, &mut text_map] {
+                            let mut json: serde_json::Value = serde_json::from_str(map).unwrap();
+                            for source in json["sources"].as_array_mut().unwrap() {
+                                *source =
+                                    source.as_str().unwrap().rsplit('/').next().unwrap().into();
+                            }
+                            *map = json.to_string();
+                        }
+                    }
+                    match sourcemap_compare::compare([&expected, &legacy_map], [&text, &text_map]) {
+                        Ok(found) => {
+                            mappings += found.mappings;
+                            wrong.extend(
+                                found
+                                    .wrong
+                                    .into_iter()
+                                    .map(|line| format!("{}: {line}", path.display())),
+                            );
+                            joined.extend(found.joined);
+                        }
+                        // `directives.res`: neither is JavaScript.
+                        Err(_) if module == "directives" => {}
+                        Err(error) => {
+                            wrong.push(format!("{}: no JavaScript: {error}", path.display()))
+                        }
+                    }
+                }
                 if text != legacy {
                     let [text, legacy] = [text, legacy].map(|text| {
                         // The parser of `reformat` reads no member of an element,
@@ -525,9 +577,90 @@ fn the_outputs_of_the_corpora_are_those_of_the_legacy_printer() {
         }
         let coverage = stats.snapshot();
         println!("{} written, {:?} refused", coverage.supported, coverage.unsupported);
-        assert_eq!(coverage.unsupported.keys().copied().collect::<Vec<_>>(), REFUSED);
-        assert_eq!(coverage.supported + coverage.unsupported.values().sum::<usize>(), outputs);
-        assert!(coverage.supported > outputs - mapped, "an output without a source map is written");
+        assert_eq!(coverage.unsupported.len(), 0);
+        assert_eq!(coverage.supported, outputs);
+        println!(
+            "{mappings} mappings, {} joined, {} of them on two lines, {skipped} skipped, {} differences\n{}",
+            joined.len(),
+            joined
+                .iter()
+                .filter(|joined| joined.is_on_two_lines())
+                .count(),
+            wrong.len(),
+            wrong.join("\n")
+        );
+        assert!(wrong.is_empty(), "the mappings of the printer in use");
     };
     std::thread::Builder::new().stack_size(64 << 20).spawn(run).unwrap().join().unwrap();
+}
+
+/// The outputs with a source map in the directory `RESCRIPT_MAP_ORACLE`, of the
+/// OCaml compiler or of the printer in use, against those of the same names in
+/// `RESCRIPT_MAP_OURS`: for whole projects.
+#[test]
+#[ignore = "reads two directories of outputs"]
+fn the_outputs_of_two_directories_have_one_map() {
+    let directory = |name| std::path::PathBuf::from(std::env::var_os(name).expect(name));
+    let (oracle, ours) = (
+        directory("RESCRIPT_MAP_ORACLE"),
+        directory("RESCRIPT_MAP_OURS"),
+    );
+    let (mut work, mut maps) = (vec![oracle.clone()], Vec::new());
+    while let Some(at) = work.pop() {
+        for entry in std::fs::read_dir(at).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                work.push(path);
+            } else if path.extension().is_some_and(|extension| extension == "map") {
+                maps.push(path.strip_prefix(&oracle).unwrap().to_path_buf());
+            }
+        }
+    }
+    maps.sort();
+    let (mut mappings, mut wrong, mut joined) = (0, 0, Vec::new());
+    for name in &maps {
+        let read = |directory: &std::path::Path| {
+            let map = directory.join(name);
+            let text = std::fs::read_to_string(map.with_extension("")).ok()?;
+            let mut json: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(map).ok()?).unwrap();
+            for source in json["sources"].as_array_mut().unwrap() {
+                *source = source.as_str().unwrap().rsplit('/').next().unwrap().into();
+            }
+            Some((text, json.to_string()))
+        };
+        let (text, map) = read(&oracle).unwrap();
+        let Some((our_text, our_map)) = read(&ours) else {
+            println!("{}: lost: no map", name.display());
+            wrong += 1;
+            continue;
+        };
+        match sourcemap_compare::compare([&text, &map], [&our_text, &our_map]) {
+            Ok(found) => {
+                mappings += found.mappings;
+                wrong += found.wrong.len();
+                found
+                    .wrong
+                    .iter()
+                    .for_each(|line| println!("{}: {line}", name.display()));
+                let two = found
+                    .joined
+                    .iter()
+                    .filter(|joined| joined.is_on_two_lines());
+                two.for_each(|joined| println!("{}: two lines: {joined:?}", name.display()));
+                joined.extend(found.joined);
+            }
+            Err(error) => println!("{}: no JavaScript: {error}", name.display()),
+        }
+    }
+    println!(
+        "{} files, {mappings} mappings, {} joined, {} of them on two lines, {wrong} differences",
+        maps.len(),
+        joined.len(),
+        joined
+            .iter()
+            .filter(|joined| joined.is_on_two_lines())
+            .count()
+    );
+    assert!(!maps.is_empty() && wrong == 0);
 }

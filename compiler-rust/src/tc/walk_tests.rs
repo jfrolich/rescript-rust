@@ -78,6 +78,13 @@ fn generated_units_over_a_library_agree() {
     for around in [Around::Library, Around::Opened] {
         let (accepted, refused) = agree(0..4_000, around);
         assert!(accepted >= 400 && refused >= 400, "{accepted} {refused}");
+        // A tenth and more use a generic value that shares a part of its type.
+        let names = ["near", "far", "hold", "fetch"];
+        let units = (0..4_000).map(|seed| source(&generate(seed, around)));
+        let sharing = units
+            .filter(|text| names.iter().any(|name| text.contains(name)))
+            .count();
+        assert!(sharing >= 400, "{around:?}: {sharing}");
     }
 }
 
@@ -297,6 +304,62 @@ fn a_value_of_an_unbuilt_type_declines() {
     for text in ["let a = Row.fine", "let a = Row.o", "let a = Row.v"] {
         let fine = new_values(&mut side, text, Ways::default());
         assert!(matches!(fine, Verdict::Accepted(_)), "{text}");
+    }
+}
+
+/// A generic type of another unit that holds a type its unit shares, one of two:
+/// each value has its own, wherever it stands among the values and in the type,
+/// also when a third unit publishes it again. With the row of the shared type
+/// counted from the first of its template, the type of one value was accepted for
+/// another, and later ones left the table.
+#[test]
+fn a_shared_part_of_a_generic_value_is_its_own() {
+    // The function, its type but for `x`'s, and its arguments: a part of a
+    // tuple, a parameter, a result, below a record, below a variant.
+    let shapes = [
+        ("x => (x, ONE)", "(int, Weak.cell<Weak.opt<T>>)", "(1)"),
+        (
+            "(x, v) => {let _ = ONE.at = v; x}",
+            "int",
+            "(1, (Weak.Nil: Weak.opt<T>))",
+        ),
+        ("x => {let _ = x; ONE}", "Weak.cell<Weak.opt<T>>", "(1)"),
+        ("x => (x, {it: ONE})", "(int, Weak.box<Weak.cell<Weak.opt<T>>>)", "(1)"),
+        ("x => (x, One(ONE))", "(int, Weak.opt<Weak.cell<Weak.opt<T>>>)", "(1)"),
+    ];
+    let mut weak = String::from(
+        "type cell<'a> = {mutable at: 'a}\ntype box<'a> = {it: 'a}\n\
+         type opt<'a> = Nil | One('a)\nlet one = {at: Nil}\nlet two = {at: Nil}\n",
+    );
+    let mut again = String::from("open Weak\nlet own = {at: Nil}\n");
+    let mut uses = Vec::new();
+    for at in 0..20 {
+        let (body, ty, call) = shapes[at / 2 % 5];
+        let (cell, own) = [("one", "int"), ("two", "bool")][at % 2];
+        weak += &format!("let f{at} = {}\n", body.replace("ONE", cell));
+        again += &format!("let g{at} = f{at}\nlet h{at} = x => (own, x, f{at})\n");
+        for given in ["int", "bool"] {
+            for value in [format!("Weak.f{at}"), format!("Again.g{at}")] {
+                let text = format!("let v: {ty} = {value}{call}");
+                uses.push((text.replace('T', given), given == own));
+            }
+            let text = format!(
+                "let v: (Weak.cell<Weak.opt<string>>, int, {ty}) = {{\n  \
+                 let (own, x, f) = Again.h{at}(1)\n  (own, x, f{call})\n}}"
+            );
+            uses.push((text.replace('T', given), given == own));
+        }
+    }
+    weak += "let a = one.at = One(1)\nlet b = two.at = One(true)";
+    again += "let c = own.at = One(\"\")";
+    let library = Library::new(&[("Weak", &weak), ("Again", &again)]);
+    let mut side = library.worker();
+    for (text, accepted) in uses {
+        for ways in WAYS {
+            let new = new_values(&mut side, &text, ways);
+            assert_eq!(new, old_values_in(&library.registry, &[], &text), "{text}");
+            assert_eq!(matches!(new, Verdict::Accepted(_)), accepted, "{text}");
+        }
     }
 }
 
@@ -1203,7 +1266,7 @@ fn the_errors_of_a_call_have_ocamls_place() {
 /// (`walk::rows::CallRow`); the others have none.
 #[test]
 fn the_rows_of_a_call() {
-    use super::walk::rows::{DEFAULTED, OMITTED};
+    use super::walk::rows::{DEFAULTED, OMITTED, WRAPPED};
     for (body, rows) in [
         ("f => {let _ = f(~a=1, ~b=2); f(~a=1, ~b=2)}", vec![]),
         ("f => {let _ = f(~a=1, ~b=2); f(~b=1, ~a=2)}", vec![vec![1, 0]]),
@@ -1211,6 +1274,7 @@ fn the_rows_of_a_call() {
         ("f => {let _ = f(~a=1, ~b=2); f(~b=1, ...)}", vec![vec![OMITTED, 0]]),
         ("(f, y) => {let _ = f(~a=?y, 1); f(1)}", vec![vec![DEFAULTED, 0]]),
         ("(f, y) => {let _ = f(~a=?y, 1, ~c=?y); f(1)}", vec![vec![DEFAULTED, 0, DEFAULTED]]),
+        ("(f, y: option<int>) => {let _ = f(~a=?y, 1); f(~a=1, 1)}", vec![vec![WRAPPED, 1]]),
     ] {
         let text = format!("let h = {body}");
         let (arena, structure) = parsed(&text);
@@ -1426,6 +1490,16 @@ fn the_walk_is_linear() {
     linear(
         "a recursive value of lets",
         |n| format!("let rec a = {}z => a(z){}", "{let x = 1; ".repeat(n), "}".repeat(n)),
+        60,
+    );
+    linear(
+        "names of a let pattern nobody uses",
+        |n| format!("let f = t => {{let ({}z) = t; 1}}", lines(n, &|at| format!("x{at}, "))),
+        60,
+    );
+    linear(
+        "names of a let pattern, the last used",
+        |n| format!("let f = t => {{let ({}z) = t; z}}", lines(n, &|at| format!("x{at}, "))),
         60,
     );
     linear(
@@ -1933,6 +2007,11 @@ fn an_unused_variable_has_its_number() {
         ("let f = ((a, b)) => a", "27 b"),
         ("let f = (~b as (c, d)=(1, 2), ()) => c", "27 d"),
         ("let f = z => switch z { | (a, b) => a }", "27 b"),
+        ("let f = z => switch z { | (a, b) as t => a }", "27 b, 26 (a, b) as t"),
+        ("let f = z => {let (a, _) as t = z; a}", "27 (a, _) as t"),
+        ("let f = z => {let (a, b) as t = z; t}", "27 b, 27 a"),
+        // A record's pattern in a `let` is a `switch` (bs_builtin_ppx.ml:373-400).
+        ("type r = {x: int, y: int}\nlet f = (r: r) => {let {x, y} = r; 1}", "27 x, 27 y"),
     ] {
         let (arena, structure) = parsed(text);
         let answer = side

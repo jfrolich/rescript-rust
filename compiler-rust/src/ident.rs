@@ -67,6 +67,12 @@ pub fn published_stamp(stamp: i32) -> i32 {
     }
 }
 
+/// The stamp in the unit being compiled of an identifier it publishes with
+/// `stamp`: the inverse of [`published_stamp`] for a stamp the unit gave. O(1).
+pub fn unit_stamp(stamp: i32) -> i32 {
+    stamp + UNIT_STAMP_OFFSET
+}
+
 /// Flags for identifier properties.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct IdentFlags(u8);

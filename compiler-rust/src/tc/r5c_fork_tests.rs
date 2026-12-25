@@ -1,0 +1,545 @@
+//! The fork of the driver (R5c, CHECKER_REWRITE.md 10.24, decisions 160 to 165): a unit
+//! compiled from what the new checker made of it against the same unit compiled by
+//! today's.
+
+use super::bridge::from_old::published_segment;
+use super::canonical::exact_signature;
+use super::decl_oracle::{
+    self, Group, Library, generate, generate_abbreviations, generate_mutual,
+    generate_mutual_variants, generate_optional, generate_records, generate_ring, generate_signs,
+    generate_variants, generate_wild,
+};
+use super::report_tests::{OLD, PROGRAMS, RAISED};
+use super::steps;
+use crate::cmi::persistent_env::ModuleRegistry;
+use crate::cmi::portable_types::{
+    HashGraph, PortableSignature, PortableTypeDesc, PortableTypeEntry, SignatureRefMap,
+    remap_signature_refs, signature_fingerprint,
+};
+use crate::context::IdGenerator;
+use crate::driver::checker_probe::{compiled, last, read};
+use crate::driver::{
+    CheckerChoice, CompilerOptions, compile_source_in_process,
+    typecheck_interface_source_in_process,
+};
+use crate::js_ir::ModuleFormat;
+use crate::types::VariantLayoutRef;
+use crate::types::context::TypeContext;
+use crate::types::type_expr::TypeExprRef;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+/// What a build reads of a compiled unit.
+#[derive(Debug, PartialEq)]
+struct Outcome {
+    /// `exact_signature` of what the unit publishes.
+    signature: String,
+    fingerprint: u64,
+    javascript: String,
+    warnings: String,
+    loaded: Vec<String>,
+    reads: BTreeSet<String>,
+}
+
+/// Every reference of a published graph, by index of its node.
+fn references(desc: &mut PortableTypeDesc) -> Vec<&mut usize> {
+    match desc {
+        PortableTypeDesc::Tvar(_) | PortableTypeDesc::Tunivar(_) | PortableTypeDesc::Tnil => {
+            Vec::new()
+        }
+        PortableTypeDesc::Tarrow { args, ret } => {
+            args.iter_mut().map(|arg| &mut arg.1).chain([ret]).collect()
+        }
+        PortableTypeDesc::Ttuple(args)
+        | PortableTypeDesc::Tconstr { args, .. }
+        | PortableTypeDesc::Tpackage { args, .. } => args.iter_mut().collect(),
+        PortableTypeDesc::Tlink(to) | PortableTypeDesc::Tsubst(to) => vec![to],
+        PortableTypeDesc::Tpoly { body, vars } => vars.iter_mut().chain([body]).collect(),
+        PortableTypeDesc::Tobject { .. }
+        | PortableTypeDesc::Tfield { .. }
+        | PortableTypeDesc::Tvariant(_) => unreachable!("the new checker types none"),
+    }
+}
+
+/// A node by the node its links lead to.
+struct Followed(Vec<usize>);
+
+impl SignatureRefMap for Followed {
+    fn ty(&self, r: TypeExprRef) -> TypeExprRef {
+        TypeExprRef::from_usize(self.0[r.index()])
+    }
+    fn layout(&self, r: VariantLayoutRef) -> VariantLayoutRef {
+        r
+    }
+}
+
+/// The fingerprint `published` has when every reference to a `Tlink` names what the link
+/// leads to, `None` without a link: the same nodes, shared as they were, in the order of
+/// their first visit.
+fn followed_fingerprint(mut published: PortableSignature, fingerprint: u64) -> Option<u64> {
+    let graph = &mut published.type_graph;
+    // What is computed here is the fingerprint of the unit.
+    let whole = signature_fingerprint(&HashGraph::of(graph), &published.ps_sig);
+    assert_eq!(whole, fingerprint);
+    let links = |entry: &PortableTypeEntry| matches!(entry.desc, PortableTypeDesc::Tlink(_));
+    if !graph.entries.iter().any(links) {
+        return None;
+    }
+    let ends = (0..graph.entries.len()).map(|mut at| {
+        while let PortableTypeDesc::Tlink(to) = graph.entries[at].desc {
+            at = to;
+        }
+        at
+    });
+    let ends = Followed(ends.collect());
+    for entry in &mut graph.entries {
+        for to in references(&mut entry.desc) {
+            *to = ends.0[*to];
+        }
+    }
+    remap_signature_refs(&mut published.ps_sig, &ends);
+    Some(signature_fingerprint(
+        &HashGraph::of(&published.type_graph),
+        &published.ps_sig,
+    ))
+}
+
+/// Compile a unit on one road; the error is the text a user sees. And
+/// [`followed_fingerprint`] of what it publishes.
+fn outcome(
+    registry: &ModuleRegistry,
+    options: &CompilerOptions,
+    interface: bool,
+    text: &str,
+) -> Result<(Outcome, Option<u64>), String> {
+    let (unit, javascript, warnings, loaded, reads) = if interface {
+        let done =
+            typecheck_interface_source_in_process(text, "Case.resi", "Case", options, registry);
+        let done = done.map_err(|error| error.to_string())?;
+        let js = String::new();
+        (
+            done.pers_struct,
+            js,
+            done.warnings,
+            done.loaded_units,
+            done.unit_reads,
+        )
+    } else {
+        let done =
+            compile_source_in_process(text, "Case.res", "Case", options, registry, false, None);
+        let done = done.map_err(|error| error.to_string())?;
+        let (loaded, reads) = read();
+        (
+            done.pers_struct,
+            done.js_output,
+            done.warnings,
+            loaded,
+            reads,
+        )
+    };
+    let unit = unit.expect("published");
+    let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
+    let segment = published_segment(&unit, &ctx)?;
+    let published = unit.with_published_graph(&ctx, |published| published.portable())?;
+    let followed = followed_fingerprint(published, unit.fingerprint);
+    let outcome = Outcome {
+        signature: exact_signature(&segment),
+        fingerprint: unit.fingerprint,
+        javascript,
+        warnings,
+        loaded,
+        reads: reads.iter().map(|read| format!("{read:?}")).collect(),
+    };
+    Ok((outcome, followed))
+}
+
+fn options(checker: CheckerChoice, opens: &[&str], warnings: &str) -> CompilerOptions {
+    CompilerOptions {
+        checker,
+        nopervasives: true,
+        collect_unit_reads: true,
+        open_modules: opens.iter().map(|name| name.to_string()).collect(),
+        warning_specs: vec![warnings.to_string()],
+        ..Default::default()
+    }
+}
+
+/// The road a unit offered to the new checker took. `Unlinked`: the new one, and its
+/// fingerprint is that of today's publication without the links.
+#[derive(Clone, Copy, PartialEq)]
+enum Road {
+    Old,
+    New,
+    Unlinked,
+}
+
+/// The unit has one outcome on both roads. Which was taken.
+fn compared(
+    registry: &ModuleRegistry,
+    opens: &[&str],
+    warnings: &str,
+    interface: bool,
+    text: &str,
+) -> Road {
+    let options = options(CheckerChoice::Old, opens, warnings);
+    match both(registry, options, interface, text) {
+        Ok(road) => road,
+        Err(difference) => panic!("{difference}"),
+    }
+}
+
+/// The same, or what differs. The parameters of a type in an interface are links on
+/// today's road, which its fingerprint counts as nodes; the new road publishes none
+/// (decision 163). The fingerprint of such a unit is compared with the links followed.
+fn both(
+    registry: &ModuleRegistry,
+    mut options: CompilerOptions,
+    interface: bool,
+    text: &str,
+) -> Result<Road, String> {
+    options.checker = CheckerChoice::Old;
+    let mut old = outcome(registry, &options, interface, text);
+    let _ = (compiled(), last());
+    options.checker = CheckerChoice::New;
+    let new = outcome(registry, &options, interface, text);
+    let mut road = match compiled() {
+        true => Road::New,
+        false => Road::Old,
+    };
+    if let (Ok((old, Some(followed))), Ok((_, None))) = (&mut old, &new) {
+        assert!(interface && road == Road::New, "{text}");
+        old.fingerprint = *followed;
+        road = Road::Unlinked;
+    }
+    let (old, new) = (old.map(|old| old.0), new.map(|new| new.0));
+    match old == new {
+        true => Ok(road),
+        false => Err(format!("{text}\n--- old\n{old:#?}\n--- new\n{new:#?}")),
+    }
+}
+
+/// Every one of `texts` with values goes by the new road, in both kinds of module, and
+/// gives what today's gives. All that differ are told.
+fn compile_as_todays(library: &Library, opens: &[&[&str]], texts: &[&str]) {
+    let mut wrong = Vec::new();
+    for text in texts {
+        for opens in opens {
+            for format in [ModuleFormat::EsModule, ModuleFormat::CommonJs] {
+                let mut options = options(CheckerChoice::Old, opens, "-a");
+                options.output_module_format = Some(format);
+                match both(&library.registry, options, false, text) {
+                    Ok(Road::New) => {}
+                    Ok(_) => wrong.push(format!("{text}\n--- by the old road")),
+                    Err(difference) => wrong.push(difference),
+                }
+            }
+        }
+    }
+    let count = wrong.len();
+    assert!(count == 0, "{count} differ:\n{}", wrong.join("\n\n"));
+}
+
+/// What the typed tree has no form for yet: polymorphic variants, objects, coercions and
+/// `...t`, in an expression, a pattern, a declaration, or only in the type of a value of
+/// another unit. The new checker accepts each, and the unit goes by the old road.
+#[test]
+fn a_unit_with_a_row_goes_by_the_old_road() {
+    let library = Library::new(&[(
+        "Far",
+        "let tag = x => switch x { | #a(n) => n | #b => 1 }\nlet o = {\"x\": 1}\ntype t = [#a | #b]",
+    )]);
+    let texts = [
+        "let x = #a",
+        "let f = x => switch x { | #a(1) => 1 | _ => 2 }",
+        "let o = {\"x\": 1}\nlet y = o[\"x\"]",
+        "let f = (o: {@set \"x\": int}) => o[\"x\"] = 1",
+        "type t = [#a | #b(int)]",
+        "type t = private [> #a]",
+        "type t = {\"x\": int}\nexternal x: t = \"x\"",
+        "type t = int\nlet f = (x: t) => (x :> int)",
+        "type s = A | B\ntype t = | ...s | C\nlet f = (x: s) => switch x { | ...s => 1 }",
+        "type s = A | B\nlet f = (x: s) => switch x { | ...s as y => y }",
+        "let f = x => Far.tag(x)",
+        "let g = Far.tag",
+        "let y = Far.o",
+        "let f = (x: Far.t) => x",
+    ];
+    for text in texts {
+        let road = compared(&library.registry, &[], "-a", false, text);
+        assert!(road == Road::Old, "{text}");
+    }
+}
+
+/// Every class of declarations, as a unit and as an interface.
+#[test]
+fn a_unit_of_declarations_compiles_as_todays() {
+    let registry = ModuleRegistry::new();
+    let classes: [(&str, &dyn Fn(u64) -> Group); 10] = [
+        ("any", &generate),
+        ("abbreviations", &generate_abbreviations),
+        ("wild", &generate_wild),
+        ("records", &generate_records),
+        ("optional fields", &generate_optional),
+        ("variants", &generate_variants),
+        ("mutual", &generate_mutual),
+        ("mutual variants", &generate_mutual_variants),
+        ("rings", &generate_ring),
+        ("signs", &generate_signs),
+    ];
+    let mut all_unlinked = 0;
+    for (class, make) in classes {
+        let (mut taken, mut unlinked) = (0, 0);
+        for seed in 0..200 {
+            let text = decl_oracle::source(&make(seed));
+            let interface = seed % 2 == 1;
+            let road = compared(&registry, &[], "-a", interface, &text);
+            taken += usize::from(road != Road::Old);
+            unlinked += usize::from(road == Road::Unlinked);
+        }
+        println!("{class}: {taken} of 200 by the new road, {unlinked} with links followed");
+        assert!(taken >= 20, "{class}: {taken}");
+        all_unlinked += unlinked;
+    }
+    // Every other unit has exactly the fingerprint of today's.
+    println!("with links followed: {all_unlinked}");
+    assert!((250..=320).contains(&all_unlinked), "{all_unlinked}");
+}
+
+/// Externals, values of an interface, hidden values, types of other units through every
+/// spelling, attributes.
+const WRITTEN: [&str; 16] = [
+    "@module(\"m\") external f: Low.t => int = \"f\"\n@val external g: int = \"g\"\n@send external h: (Low.t, ~a: int=?) => int = \"h\"",
+    "@module(\"./m\") external f: Low.t => int = \"f\"\ntype t = int",
+    "",
+    "type t = int",
+    "@@doc(\"x\")\ntype t = Low.t\ntype u = Mid.L.t",
+    "external f: Low.t => Mid.K.u = \"%identity\"",
+    "external f: int => int = \"%identity\"\nexternal f: Low.M.u => Low.M.u = \"%identity\"",
+    "type t<'a> = {x: 'a, mutable y?: Low.M.N.v<'a>}\nexternal get: t<int> => int = \"%identity\"",
+    "type rec t = A | B(u, Low.t) and u = {t: t}\ntype v = Mid.K.N.v<t>",
+    "external f: (~x: Low.t, ~y: int=?, 'a) => array<'a> = \"%f\"",
+    "type e<'a> = array<'a>\ntype p<'a, 'b> = ('a, 'b)\ntype q = e<p<Low.t, Mid.K.u>>",
+    "@@config({flags: [\"-open\", \"Low\"]})\ntype a = t\ntype b = M.u",
+    "type t = Low.t = A",
+    "type low = Low.t\ntype t = option<low>",
+    "@deprecated(\"no\") external f: Low.t => int = \"%f\"",
+    "type a = int\nexternal a: a = \"%a\"\ntype b = a",
+];
+
+/// Every form of an expression and of a pattern the walk types, hidden values, and values
+/// of another unit.
+const EXPRESSIONS: &[&str] = &[
+    "let x = 1\nlet y = x\nlet x = \"a\"\nlet z = (x, y, 'c', 1.5, 12n, -3)",
+    "let f = x => x\nlet g = (x, _) => f(x)\nlet h = ((a, b), {contents: c}) => (a, b, c)",
+    "let f = (~a, ~b=1, ~c=?, d) => (a, b, c, d)\nlet g = f(~a=1, 2)\nlet h = f(~c=3, ~a=1, 2)\nlet i = (o: option<int>) => f(~b=?o, ~a=1, ~c=?o, 2)",
+    "let f = (~a=1, ~b=a, ()) => (a, b)\nlet x = f()\nlet p = f(~b=2, ...)",
+    "let f = (~a=?, ~b=?) => (a, b)\nlet x: (option<int>, option<int>) = f()",
+    "let f = (~x as (a, b)=(1, 2), ~y as {contents: z}={contents: 3}, w) => (a, b, z, w)",
+    "let f = (a, b, c) => (a, b, c)\nlet g = f(1, ...)\nlet h = g(2, 3)",
+    "let f = (a: int): int => {\n  let b: int = a\n  let (c, d) = (b, a)\n  if c < d { c } else { d }\n}",
+    "let rec f = x => switch x { | list{} => 0 | list{_, ...rest} => f(rest) }",
+    "let rec even = x => x ? odd(false) : true and odd = x => x ? even(false) : false",
+    "type t = A | B(int) | C(int, string) | D((int, int))\nlet a = [A, B(1), C(1, \"a\"), D((1, 2)), D(1, 2)]\nlet f = x => switch x { | A => 0 | B(n) if n > 1 => n | B(1 | 2) => 3 | B(n) => n | C(_, \"a\") => 4 | C(n, _) => n | D((a, _)) => a }",
+    "type r<'a> = {a: int, mutable b: 'a, c?: string}\nlet x = {b: 1, a: 2}\nlet y = {...x, b: \"s\"}\nlet z = {a: 1, b: x.b, c: \"c\"}\nlet w = {a: 1, b: 2, c: ?z.c}\nlet f = r => r.b = r.b\nlet g = ({a, c: ?d, _}) => (a, d)",
+    "type o = {a?: int, b?: int}\nlet e: o = {}\nlet f = ({?a, ?b}: o) => (a, b)\nlet g = o => switch o { | {a: 1} => 1 | {b} => b | _ => 0 }",
+    "let f = r => {\n  let {contents: x} = r\n  let {contents: y} as z = r\n  (x, y, z)\n}",
+    "external id: 'a => 'a = \"%identity\"\nexternal add: (int, int) => int = \"%addint\"\nlet f = id\nlet x = add(id(1), 2)\nexternal id: int => int = \"%negint\"\nlet y = id(1)",
+    "let x = Low.one\nlet y = Low.M.two(x)\nlet z = Mid.K.two(Mid.L.one)\nlet f = Low.M.two\nlet u: Low.t = A",
+    "let f = x => switch x { | Low.A => Low.one }\nlet g = (r: Low.r) => {...r, x: r.x}",
+    "let f = x => switch x { | (1 as a | a, 'a' .. 'f') => a | (a, _) as b => {\n  let (c, _) = b\n  c + a\n} }",
+    "let f = x => switch x { | true => 1 | false => 2 }\nlet g = x => switch x { | Some(Some(y)) => y | Some(None) | None => 0 }\nlet h = x => { x > 1 }",
+    "let f = x => switch x { | [] => 0 | [a] => a | [a, b] if a > b => b | _ => 1 }\nlet g = x => switch x { | \"a\" => 1 | \"b\" | \"c\" => 2 | _ => 3 }\nlet h = (x: float) => switch x { | 1. => 1 | _ => 2 }",
+    "let f = () => ()\nlet g = () => f()\nlet _ = g()\nlet () = f()",
+    "@val external f: int => int = \"f\"\nlet x = f(1)\nlet g = f\nlet h = y => f(y)\n@val external v: string = \"v\"\nlet w = v",
+    "@module(\"m\") external f: (~a: int=?, int) => string = \"f\"\n@send external g: (string, int) => int = \"g\"\n@new external n: int => string = \"N\"\n@get external p: string => int = \"p\"\n@set external q: (string, int) => unit = \"q\"\nlet x = f(1)\nlet y = f(~a=2, 3)\nlet z = g(x, p(n(1)))\nlet r = () => q(x, z)\nlet s = (o, t) => f(~a=?o, t)",
+    "@variadic @module(\"m\") @scope(\"s\") external j: array<string> => string = \"j\"\nlet x = j([\"a\", \"b\"])\nlet f = y => j(y)\n@val external j: int => int = \"k\"\nlet z = j(1)\n@return(nullable) @val external n: int => option<int> = \"n\"\nlet o = n(1)",
+    "@inline let a = 1\n@inline let b = \"b\"\nlet c = (a, b, true)",
+    "@inline let f = x => x\nlet g = @inline (x => x)\nlet h = {@inline x => x}",
+];
+
+/// [`EXPRESSIONS`] on both roads: the same JavaScript, publication and reads.
+#[test]
+fn an_expression_compiles_as_todays() {
+    let library = Library::new(&[
+        ("Pervasives", OPERATORS),
+        (
+            "Low",
+            "type t = A\ntype r = {x: int, y: t}\nlet one = 1\nmodule M = {\n  let two = x => x\n}",
+        ),
+        ("Mid", "module L = Low\nmodule K = Low.M"),
+    ]);
+    let opens = [&["Pervasives"][..], &["Pervasives", "Low"][..]];
+    compile_as_todays(&library, &opens, EXPRESSIONS);
+}
+
+/// Parameters with defaults, whose variable `<l>Opt` nobody wrote: where its number stands
+/// among those of the others, and its name beside others of the same text.
+const DEFAULTS: &[&str] = &[
+    "let f = (~a=1, ~b=2) => (a, b)",
+    "let f = (~a=1, ~b=a, ~c=(a, b), d) => (a, b, c, d)",
+    "let f = (x, ~a=x, y, ~b=(a, y), z) => (x, a, y, b, z)",
+    "let f = (~a=1, b) => (~c=(a, b), d) => (~e=(c, d), ()) => (a, b, c, d, e)",
+    "let f = (~a=1, b) => {\n  let g = (~a=(a, b), c) => (a, b, c)\n  let h = (~a=g(b), ~b=a, ()) => (a, b)\n  (g(~a=(2, b), 3), h())\n}",
+    "let f = (~a=(~a=1, ()) => a, b) => (a(), a(~a=b, ()))",
+    "let f = (~a=1, aOpt) => (a, aOpt)",
+    "let aOpt = 1\nlet f = (~a=aOpt, ~b=aOpt, ()) => (a, b, aOpt)",
+    "let f = (~aOpt=1, ~a=aOpt, ()) => (a, aOpt)",
+    "let f = (~opt=1, ~optOpt=opt, x) => {\n  let g = (~opt=optOpt, ()) => (opt, optOpt)\n  (opt, g(), x)\n}",
+    "let f = (~a=1, ~b=2, xs) => {\n  let rec g = xs => switch xs { | list{} => (a, b) | list{_, ...ys} => g(ys) }\n  g(xs)\n}",
+    "let f = (~a=1, ~b=2, xs) => {\n  let rec g = (xs, n) => switch xs { | list{} => list{} | list{x, ...ys} => {\n    let h = () => (a, x, b, n)\n    list{h, ...g(ys, x)}\n  } }\n  g(xs, a)\n}",
+    "let f = (~a=(1, 2), ~b=(3, 4), c) => switch (a, b, c) { | ((x, 1), (y, _), _) | ((_, x), (_, y), 1) => (x, y) | ((x, y), _, z) => (z, x + y) }",
+    "let f = (~a as (x, y)=(1, 2), ~b as {contents: z}={contents: x}, ()) => (x, y, z)",
+    "let f = (~a=1, ~b=?, ~c=a, d) => (a, b, c, d)\nlet g = f(~c=2, 3)\nlet h = f(~b=1, ...)\nlet i = f(~a=?None, ~b=?Some(1), 4)",
+    "let f = (~g=x => x, ~h=(~k=1, y) => (k, y), x) => (g(x), h(x), h(~k=2, g(x)))",
+    "let rec f = (~n=3, ~acc=list{}, ()) => n > 0 ? f(~n=n + -1, ~acc=list{n, ...acc}, ()) : acc",
+];
+
+#[test]
+fn a_parameter_with_a_default_compiles_as_todays() {
+    let library = Library::new(&[("Pervasives", OPERATORS)]);
+    compile_as_todays(&library, &[&["Pervasives"]], DEFAULTS);
+}
+
+/// What the programs use of the runtime: the unified operators, where their rule asks for
+/// them, and references.
+const OPERATORS: &str = "type ref<'a> = {mutable contents: 'a}\n\
+                         external \\\"+\": ('a, 'a) => 'a = \"%add\"\n\
+                         external \\\"<\": ('a, 'a) => bool = \"%lessthan\"\n\
+                         external \\\">\": ('a, 'a) => bool = \"%greaterthan\"";
+
+const INTERFACES: [&str; 7] = [
+    "let x: Low.t",
+    "let x: int\nlet x: Low.M.u\nlet y: Mid.K.N.v<int>",
+    "type t = A(Low.t)\nlet f: (~a: t, ~b: int=?) => Mid.L.t",
+    "@deprecated(\"no\") let x: int\n@@doc(\"y\")",
+    "type t\nlet x: t\nexternal e: t => 'a = \"%e\"",
+    // A node that is shared, beside one of the same text that is not.
+    "type t<'a> = {x: 'a}\nlet f: (array<Low.t> as 'b) => 'b\nlet g: array<Low.t> => array<Low.t>",
+    "type t<'a> = {x: 'a, y: ('a, array<int>)}\nlet f: ((t<int> as 'b), 'b) => array<'b>",
+];
+
+#[test]
+fn a_written_unit_compiles_as_todays() {
+    let library = Library::new(&[
+        (
+            "Low",
+            "type t = A\nmodule M = {\n  type u = B\n  module N = {\n    type v<'a> = C('a)\n  }\n}",
+        ),
+        ("Mid", "module L = Low\nmodule K = Low.M"),
+    ]);
+    let (mut old_road, mut unlinked) = (Vec::new(), 0);
+    let both = WRITTEN
+        .iter()
+        .flat_map(|text| [(false, text), (true, text)]);
+    let units = both.chain(INTERFACES.iter().map(|text| (true, text)));
+    for (interface, text) in units {
+        for opens in [&[][..], &["Low"][..]] {
+            match compared(&library.registry, opens, "-a", interface, text) {
+                Road::Old => old_road.push((interface, *text)),
+                Road::New => {}
+                Road::Unlinked => unlinked += 1,
+            }
+        }
+    }
+    println!("{old_road:#?}\nwith links followed: {unlinked}");
+    assert!((8..=14).contains(&unlinked), "{unlinked}");
+    // A repeated manifest is another slice's (`Declined::Reexport`); the `include` that
+    // an external of a relative path is in an implementation is not made yet.
+    let open = |&(interface, text): &(bool, &str)| {
+        text.contains("= A") || !interface && text.contains("\"./")
+    };
+    assert!(old_road.iter().all(open), "{old_road:#?}");
+}
+
+/// A unit with a warning is today's, and its text is printed once (decision 162).
+#[test]
+fn a_unit_with_a_warning_takes_the_old_road() {
+    let library = Library::new(&[("Old", OLD)]);
+    for &(text, count) in PROGRAMS {
+        let road = compared(&library.registry, &["Old"], RAISED, false, text);
+        assert!(count == 0 || road == Road::Old, "{text}");
+    }
+}
+
+/// A unit that is refused, and one that is declined: today's text, and nothing before.
+#[test]
+fn a_unit_that_is_not_accepted_takes_the_old_road() {
+    let library = Library::new(&[]);
+    for text in [
+        "type t = no",
+        "type t = int\ntype t = int",
+        "module M = {type t = int}",
+        "type t = private int",
+        "external f: No.t = \"%a\"",
+    ] {
+        assert!(
+            compared(&library.registry, &[], "-a", false, text) == Road::Old,
+            "{text}"
+        );
+    }
+}
+
+/// The steps of a whole compile are linear in the unit.
+#[test]
+fn the_new_road_is_linear() {
+    let thread = std::thread::Builder::new().stack_size(1 << 30);
+    thread.spawn(linear).unwrap().join().unwrap();
+}
+
+fn linear() {
+    let registry = ModuleRegistry::new();
+    let new = options(CheckerChoice::New, &[], "-a");
+    let shapes: [(&str, &dyn Fn(usize) -> String); 9] = [
+        ("declarations", &|at| format!("type t{at} = array<int>\n")),
+        ("members", &|at| match at {
+            0 => "type t =\n".to_string(),
+            _ => format!("  | A{at}(int, t)\n"),
+        }),
+        ("externals", &|at| {
+            format!("external f{at}: int => int = \"%f\"\n")
+        }),
+        ("hidden externals", &|_| {
+            "external f: int => array<int> = \"%f\"\n".to_string()
+        }),
+        ("values", &|at| format!("let x{at} = (1, [{at}])\n")),
+        ("functions", &|at| {
+            format!(
+                "let f{at} = (~a, ~b=1, (c, d)) => (a, b, c, d)\nlet y{at} = f{at}(~a=1, (2, 3))\n"
+            )
+        }),
+        ("records", &|at| match at {
+            0 => "type r = {a: int, b?: int}\n".to_string(),
+            _ => format!("let r{at} = {{b: 1, a: 2}}\nlet s{at} = {{...r{at}, a: r{at}.a}}\n"),
+        }),
+        ("cases", &|at| match at {
+            0 => "let f = x => switch x {\n| _ if false => 0\n".to_string(),
+            _ => format!("| {at} => {at}\n"),
+        }),
+        ("elements", &|at| match at {
+            0 => "let a = [0".to_string(),
+            _ => format!(", {at}"),
+        }),
+    ];
+    for (shape, line) in shapes {
+        let [small, large] = [1_000, 10_000].map(|n| {
+            let mut text: String = (0..n).map(line).collect();
+            if shape == "members" {
+                text = text.replace("type t =", "type rec t =");
+            }
+            match shape {
+                "cases" => text.push_str("| _ => 0\n}\n"),
+                "elements" => text.push(']'),
+                _ => {}
+            }
+            println!("{shape} {n}");
+            steps::scope(|| {
+                compile_source_in_process(&text, "Case.res", "Case", &new, &registry, false, None)
+                    .unwrap();
+                assert!(compiled(), "{shape}");
+            })
+        });
+        println!("{shape}: {small} {large}");
+        // What a unit costs whatever its size is no part of a line.
+        assert!(large <= 10 * small + 1_000, "{shape}: {small} {large}");
+    }
+}

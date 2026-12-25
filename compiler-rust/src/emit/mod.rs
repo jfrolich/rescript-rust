@@ -25,6 +25,9 @@ pub(crate) mod rules_m;
 pub(crate) mod rules_s;
 pub use raw::RawSegment;
 pub mod sourcemap;
+#[cfg(test)]
+mod sourcemap_compare;
+mod start;
 mod walk;
 
 use crate::js_ir::{ModulePathResolver, arena::JsDepsProgram};
@@ -216,6 +219,7 @@ pub(crate) fn emit_audited(
 pub fn emit_with_source_map(
     program: &JsDepsProgram, resolver: &ModulePathResolver, directives: &[String],
     debug: bool, jsx_preserve: bool, header: bool, options: &sourcemap::Options<'_>,
+    audit: Option<&mut Vec<RawSegment>>,
 ) -> Result<(String, Option<String>), Unsupported> {
     program::emit(
         program,
@@ -223,7 +227,7 @@ pub fn emit_with_source_map(
         directives,
         program::FileOptions { debug, jsx_preserve, header },
         Some(options),
-        None,
+        audit,
     )
 }
 

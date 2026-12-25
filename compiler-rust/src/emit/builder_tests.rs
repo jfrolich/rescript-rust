@@ -246,7 +246,7 @@ fn sealed<'a>(b: &mut Builder<'a>, value: J<'a>) -> Result<Expression<'a>, Unsup
     let (statement, mark) = (b.throw(value), b.stage_mark());
     b.stage(statement);
     let list = b.list(mark);
-    let list = b.seal(list, &Nameless)?;
+    let list = b.seal(list, &Nameless);
     let Statement::ThrowStatement(node) = b.take(list, 0).stmt else { unreachable!("a throw") };
     Ok(node.unbox().argument)
 }
