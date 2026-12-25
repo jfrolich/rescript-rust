@@ -10,7 +10,7 @@ pub(crate) mod steps;
 /// The driver logs the variant's name as `Debug` prints it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-pub(crate) enum Declined {
+pub enum Declined {
     /// More than 65,535 parameters, or arguments of one constructor.
     Arity,
     /// An expression that stands alone, `let rec`, a default, `if`, a sequence, an
@@ -128,7 +128,7 @@ pub(crate) enum Declined {
 /// takes the old road and today's checker reports (CHECKER_REWRITE.md
 /// 10.2, decision 1); nothing is kept for the error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Stop {
+pub enum Stop {
     Declined(Declined),
     Error,
 }
@@ -216,7 +216,7 @@ pub(crate) mod pattern;
 #[allow(dead_code)]
 pub(crate) mod exhaust;
 mod generalize;
-pub(crate) mod unit;
+pub mod unit;
 
 // The old environment's report of its bindings, opens and lookups, for the
 // R4 oracle. Not compiled without debug assertions.

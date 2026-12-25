@@ -19,6 +19,7 @@ mod program;
 pub mod row;
 mod raw;
 pub(crate) mod rules_e;
+pub(crate) mod rules_logic;
 pub use raw::RawSegment;
 pub mod sourcemap;
 mod walk;
