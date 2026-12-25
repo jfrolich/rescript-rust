@@ -864,7 +864,6 @@ fn watch_loop(
                             show_progress,
                             false,
                             plain_output,
-                            build::CompilerInfoWrite::AfterBuild,
                         );
                         clean::remove_obsolete_outputs_of_build(&build_state);
                         Ok(result.map_err(|e| e.to_string()))
@@ -1027,7 +1026,6 @@ pub fn start(
                 show_progress,
                 false,
                 plain_output,
-                build::CompilerInfoWrite::AfterBuild,
             )
             .ok()
             .map(|result| (timing_total, result));

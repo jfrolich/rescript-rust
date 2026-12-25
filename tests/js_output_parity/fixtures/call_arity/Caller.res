@@ -1,6 +1,8 @@
 // A call has the arguments as written, however many the callee takes. The
 // arity decides only whether a function that makes one call is that callee.
 let same = (x, y) => Callee.big(x, y)
+let stepped = x => Callee.steps(x)
+let both = (x, y) => (Obj.magic(Callee.steps): (int, int) => unit)(x, y)
 let swapped = (y, x) => Callee.big(x, y)
 let bound = {
   let z = Callee.big

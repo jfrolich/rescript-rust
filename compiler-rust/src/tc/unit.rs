@@ -390,6 +390,8 @@ pub struct Unit<'a> {
     pub items: Items<'a>,
     /// It is an implementation and there is an interface of it.
     pub has_interface: bool,
+    /// `Clflags.keep_locs`: what it publishes says where it is written.
+    pub keep_locations: bool,
     pub opens: Opens<'a>,
 }
 
@@ -630,11 +632,7 @@ impl Worker {
             }
         }
         self.c.set_env(self.scopes.environment);
-        match unit.items {
-            Items::Implementation(_) => self.check_values()?,
-            // An interface says every type, and its values make no code.
-            Items::Interface(_) => return Ok(()),
-        }
+        self.check_values()?;
         let Worker {
             c,
             scopes,
@@ -661,7 +659,8 @@ impl Worker {
     }
 
     /// `check_js_names ~toplevel:true` and `check_nongen_schemes` of what the
-    /// unit exports (compiler/ml/typemod.ml:1860-1864): two values with one name in
+    /// unit exports (compiler/ml/typemod.ml:1859-1864; the names of an interface too,
+    /// compiler/core/js_implementation.ml:55): two values with one name in
     /// JavaScript are an error (`Js_name_clash`), but for an external, which has
     /// none (655), and so is one whose type has a variable that is not generic
     /// (`Non_generalizable`).

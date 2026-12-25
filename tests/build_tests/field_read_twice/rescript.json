@@ -1,0 +1,9 @@
+{
+  "name": "field_read_twice",
+  "sources": ["src"],
+  "package-specs": {
+    "module": "esmodule",
+    "in-source": false,
+    "suffix": ".mjs"
+  }
+}

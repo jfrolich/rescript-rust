@@ -53,6 +53,68 @@ use crate::tc::segment::Segment;
 /// Space is O(dense node state + expanded documents + output + walk stacks).
 /// Panics on a segment without a unit row; never mutates the segment.
 pub fn canonical_signature(segment: &Segment) -> String {
+    signature_text(segment, Names::Canonical)
+}
+
+/// The text by which two segments of one unit are compared under
+/// `RESCRIPT_CHECKER=both` (CHECKER_REWRITE.md 10.23, decision 108): the canonical
+/// one with [`Names::Exact`], then what no canonical text has and a reader uses:
+/// the export tables, and the places of declarations and attributes. Cost:
+/// [`canonical_signature`]'s and one line a row of these.
+pub(crate) fn exact_signature(segment: &Segment) -> String {
+    let mut out = signature_text(segment, Names::Exact);
+    let v = view::View::new(segment);
+    out.push_str("== exports\n");
+    for (table, range) in segment.children.iter().enumerate() {
+        let rows = &segment.items[range.start as usize..][..range.len as usize];
+        let mut rows: Vec<_> = rows.iter().map(|row| (v.str(row.name), row)).collect();
+        // Names stand in the order of the string pool; those of one name and kind,
+        // which is the order of lookup, stay as they are.
+        rows.sort_by_key(|(name, row)| (*name, row.kind as u8));
+        for (name, row) in rows {
+            let _ = writeln!(out, "{table} {name:?} {:?} {}", row.kind, row.payload);
+        }
+    }
+    out.push_str("== places\n");
+    let place = |loc: u32| {
+        if loc == crate::tc::graph::NONE {
+            return String::from("none");
+        }
+        let row = segment.signature.locations[loc as usize];
+        let end = |position: crate::tc::segment::PositionRow| {
+            let file = v.opt_str(position.filename);
+            let (line, start) = (position.line, position.beginning_of_line);
+            format!("{file:?}:{line}:{start}:{}", position.offset)
+        };
+        let (start, stop) = (end(row.start), end(row.end));
+        format!("{start} {stop} {} {}", row.origin, row.ghost)
+    };
+    let pools = &segment.signature;
+    let places = (pools.values.iter().map(|row| ("value", row.loc)))
+        .chain((segment.type_declarations.iter()).map(|row| ("type", row.loc)))
+        .chain(pools.labels.iter().map(|row| ("label", row.loc)))
+        .chain((pools.constructors.iter()).map(|row| ("constructor", row.loc)))
+        .chain((pools.attributes.iter()).map(|row| ("attribute", row.loc)))
+        .chain((pools.attributes.iter()).map(|row| ("attribute name", row.name_loc)));
+    for (what, loc) in places {
+        let _ = writeln!(out, "{what} {}", place(loc));
+    }
+    out
+}
+
+/// How the items of a signature write the path of a type.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Names {
+    /// As types/canonical_sig.rs.
+    Canonical,
+    /// `^` before an item of the unit itself, so that its `array` is not the
+    /// predefined one, and no position: today's checker has a module's position in
+    /// a type's path when it came by the unit's own signature and none when it came
+    /// by a lookup, and `Path::same` ignores it.
+    Exact,
+}
+
+fn signature_text(segment: &Segment, names: Names) -> String {
     let unit = segment
         .signature
         .unit
@@ -67,7 +129,7 @@ pub fn canonical_signature(segment: &Segment) -> String {
     let printed = printed::Printed::new(&mut graph).run(unit.signature);
     out.push_str(&printed);
     out.push_str("\n== items\n");
-    items::Items::new(&mut graph, out).run(unit.signature)
+    items::Items::new(&mut graph, out, names).run(unit.signature)
 }
 
 #[cfg(test)]

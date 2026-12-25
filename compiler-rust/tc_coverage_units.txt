@@ -281,6 +281,7 @@ tests/tests Expression tests/tests/src/bs_rest_test.res
 tests/tests FfiExternal tests/tests/src/bs_splice_partial.res
 tests/tests Open tests/tests/src/bs_string_test.res
 tests/tests FfiExternal tests/tests/src/bs_unwrap_test.res
+tests/tests Open tests/tests/src/builtin_type_name_test.res
 tests/tests Open tests/tests/src/caml_compare_bigint_test.res
 tests/tests WarningAttribute tests/tests/src/caml_compare_test.res
 tests/tests Open tests/tests/src/case_opt_collision_test.res
@@ -842,6 +843,8 @@ tests/tests RecordSpread tests/tests/src/record_spread_cmi_labels_test.resi
 tests/tests RecordSpread tests/tests/src/record_type_spread.res
 tests/tests Open tests/tests/src/record_with_test.res
 tests/tests Open tests/tests/src/recursive_module2_test.res
+tests/tests RecursiveModule tests/tests/src/recursive_module_own_name.res
+tests/tests Open tests/tests/src/recursive_module_own_name_test.res
 tests/tests Open tests/tests/src/recursive_module_test.res
 tests/tests Module tests/tests/src/recursive_react_component.res
 tests/tests Open tests/tests/src/recursive_records_test.res
@@ -879,6 +882,8 @@ tests/tests Open tests/tests/src/shake_liveness_test.res
 tests/tests Expression tests/tests/src/side_effect.res
 tests/tests Checked tests/tests/src/side_effect2.res
 tests/tests Checked tests/tests/src/side_effect_free.res
+tests/tests ModuleType tests/tests/src/signature_constrained_argument.res
+tests/tests Open tests/tests/src/signature_constrained_argument_test.res
 tests/tests Checked tests/tests/src/simplify_lambda_632o.res
 tests/tests Checked tests/tests/src/singular_unit_test.res
 tests/tests Checked tests/tests/src/small_inline_test.res
