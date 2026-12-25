@@ -6,6 +6,7 @@ use super::decl_oracle::{NewSide, Rng};
 use super::scope::WarningKind;
 use super::segment::PrimitiveKindRow;
 use super::unit::{Items, Opens, Unit};
+use super::warnings::UNSET;
 use super::{Declined, Stop, steps};
 use crate::binary_ast::ppx;
 use crate::cmi::persistent_env::ModuleRegistry;
@@ -50,6 +51,7 @@ impl File {
             },
             has_interface: false,
             keep_locations: true,
+            warnings: &UNSET,
             opens: Opens {
                 nopervasives: true,
                 modules: &[],

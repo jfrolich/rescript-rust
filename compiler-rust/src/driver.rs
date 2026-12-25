@@ -557,6 +557,7 @@ where
             has_interface: matches!(items, Items::Implementation(_))
                 && unit.has_interface.unwrap_or_else(|| source_has_interface(unit.options, filename)),
             keep_locations: options.keep_locs,
+            warnings: &unit_warning_config(unit, &options),
             opens: Opens {
                 nopervasives: file_config.nopervasives(unit.options),
                 modules: &file_config.open_modules(unit.options),
@@ -1149,6 +1150,17 @@ fn warning_config_for_options_file_config_and_leading_attrs(
     let mut config = warning_config_for_options_and_leading_attrs(options, leading_specs);
     apply_file_config_warning_ops(&mut config, file_config);
     config
+}
+
+/// The warnings a unit begins with in the new checker: those
+/// [`in_process_type_check_context`] sets for today's, from the same operations
+/// in the same order. `options` are the unit's effective ones. O(their text).
+fn unit_warning_config(unit: &CheckUnit<'_>, options: &CompilerOptions) -> WarningConfig {
+    let leading = match options.frontend_already_reported {
+        true => &[],
+        false => unit.frontend_warning_specs,
+    };
+    warning_config_for_options_file_config_and_leading_attrs(options, unit.file_config, leading)
 }
 
 fn apply_file_config_warning_ops(config: &mut WarningConfig, file_config: &FileConfigOverrides) {
@@ -12323,6 +12335,48 @@ mod tests {
             assert_eq!(calls.get(), attempts);
             assert_eq!(finishes.get(), 1);
         }
+    }
+    /// The new checker begins a unit with the warnings today's begins it with:
+    /// options, then the leading attributes unless the frontend applied them,
+    /// then the file's own flags.
+    #[test]
+    fn both_checkers_begin_with_the_same_warnings() {
+        let leading = [("-27+4", false), ("+32", true)].map(|(spec, as_error)| {
+            super::ppx::WarningAttributeSpec { spec: spec.into(), as_error }
+        });
+        let file_config = super::FileConfigOverrides {
+            warning_ops: vec![(false, "+27-33".into()), (true, "-5".into())],
+            ..Default::default()
+        };
+        let mut seen = Vec::new();
+        for frontend_already_reported in [false, true] {
+            let options = super::CompilerOptions {
+                nopervasives: true, frontend_already_reported,
+                warning_specs: vec!["-a+27+32+33".into(), "+nonsense".into()],
+                warning_error_specs: vec!["+27".into()],
+                ..Default::default()
+            };
+            let mut parser = super::Parser::new("Warnings.res", "let x = 1");
+            let structure = super::module::parse_structure(&mut parser);
+            crate::types::typecore::prepare_typecheck_arena(parser.arena_mut());
+            let unit = super::CheckUnit {
+                filename: "Warnings.res", options: &options, registry: None, module_name: None,
+                file_config: &file_config, frontend_warning_specs: &leading, derived_plans: true,
+                mode: crate::types::context::CheckMode::Success, has_interface: Some(false),
+            };
+            let (_, result) = super::type_structure_two_modes(
+                unit, super::UnitSyntax::new(parser.arena(), &structure, &options), None,
+                |tctx, env, syntax| {
+                    let new = super::unit_warning_config(&unit, &file_config.apply(&options));
+                    assert_eq!(new, tctx.warning_config);
+                    super::type_structure(tctx, env, syntax.arena, syntax.tree)
+                },
+                |_, _, _, _, _| Ok(()),
+            );
+            result.unwrap();
+            seen.push(super::unit_warning_config(&unit, &options));
+        }
+        assert_ne!(seen[0], seen[1], "the leading attributes make a difference");
     }
     #[test]
     fn a_unit_of_ten_thousand_items_that_fails_in_its_last_item_is_checked_exactly_twice() {

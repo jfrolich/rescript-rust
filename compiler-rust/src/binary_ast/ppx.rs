@@ -8851,7 +8851,7 @@ fn is_config_attribute(attr: &Attribute, arena: &ParseArena) -> bool {
     arena.get_string(attr.0.txt) == "config"
 }
 
-fn is_builtin_rank0_type_name(name: &str) -> bool {
+pub(crate) fn is_builtin_rank0_type_name(name: &str) -> bool {
     matches!(
         name,
         "int" | "char" | "float" | "bool" | "unit" | "exn" | "string"

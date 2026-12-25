@@ -614,9 +614,10 @@ fn rest() {
 /// The warnings of the matches of `text`, in order.
 fn of_the_walk(side: &mut NewSide, text: &str) -> Vec<(LocIdx, Says)> {
     let (arena, structure) = parsed(text);
-    let unit = unit_of(&arena, &structure);
-    let sets = &mut side.worker.scopes.warning_sets;
-    sets.start(WarningConfig::all_but(&[41]));
+    let unit = crate::tc::unit::Unit {
+        warnings: &WarningConfig::all_but(&[41]),
+        ..unit_of(&arena, &structure)
+    };
     let walked = side.worker.walk(&unit, &mut side.units);
     assert_eq!(walked, Ok(()), "{text}");
     let worker = &side.worker;
