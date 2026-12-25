@@ -369,14 +369,15 @@ jobs:
         run: python3 -m unittest discover -s scripts -p test_check_modes_gate.py
 
       # Every lowering function a change adds or rewrites states its cost.
-      # The base is the pull request's, or the trunk commit before the push;
-      # the checkout has neither, so it is fetched first.
+      # The base is the pull request's, or the commit before the push. A new
+      # `try/` branch has none before it: its base is the branch it goes onto.
+      # The checkout has none of them, so the base is fetched first.
       - name: Check cost notes of changed lowering functions
         env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ github.event.pull_request.base.sha || (startsWith(github.ref, 'refs/heads/try/') && 'compiler-next') || github.event.before }}
         run: |
           git fetch --no-tags --depth=1 origin "$BASE"
-          python3 scripts/check_lowering_cost_docs.py --self-test --base "$BASE"
+          python3 scripts/check_lowering_cost_docs.py --self-test --base FETCH_HEAD
 
       # The count of transition calls is read by every slice of T6x: the
       # script must find the lowering's files and count their calls.
