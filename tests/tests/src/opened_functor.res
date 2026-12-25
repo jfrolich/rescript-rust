@@ -32,4 +32,5 @@ module OfOwn = (_: S) => {
     let one = Again.mk(Q.v)
   }
   include In(Own)
+  module Named = In(Own)
 }
