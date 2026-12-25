@@ -294,13 +294,28 @@ impl Graph {
         Self::compress(nodes, trail, depth, ty)
     }
 
-    /// O(links), at most two steps per link, out of line: follow the links
+    /// O(links), at most two steps per link, out of line: a link to the
+    /// representative, which nearly every one is, ends here with one load more
+    /// and nothing to write; a longer chain goes to [`Graph::compress_chain`].
+    #[cold]
+    #[inline(never)]
+    fn compress(nodes: &mut [Node], trail: &mut Vec<Change>, depth: usize, ty: Ty) -> Ty {
+        let next = Ty(nodes[ty.0 as usize].a);
+        if nodes[next.0 as usize].head != LINK {
+            #[cfg(test)]
+            super::steps::tick();
+            return next;
+        }
+        Self::compress_chain(nodes, trail, depth, ty)
+    }
+
+    /// O(links), at most two steps per link: follow the links
     /// from `ty` to the representative, then point every walked node that
     /// does not already point there at it, with an undo entry inside a
     /// speculation. Cold, so that the representative's path falls through.
     #[cold]
     #[inline(never)]
-    fn compress(nodes: &mut [Node], trail: &mut Vec<Change>, depth: usize, mut ty: Ty) -> Ty {
+    fn compress_chain(nodes: &mut [Node], trail: &mut Vec<Change>, depth: usize, mut ty: Ty) -> Ty {
         let mut root = ty;
         while nodes[root.0 as usize].tag() == LINK {
             #[cfg(test)]
