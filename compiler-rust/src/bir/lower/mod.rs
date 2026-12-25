@@ -629,6 +629,11 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     /// The top-level group that is entered next, when `unit::lower` hands the
     /// rest of the unit over in one piece.
     next_group: Option<NodeId>,
+    /// `Imported::joined_statements`.
+    joined_statements: u32,
+    /// The next of the statements that end the program as one group, and how
+    /// many times it is still joined.
+    joined: Option<(NodeId, u32)>,
     labels: label::Schedule,
     try_form_reads: usize,
     catch_work: Vec<NodeId>,
@@ -796,6 +801,8 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             loops: Vec::new(),
             next_loop_label: 0,
             next_group: None,
+            joined_statements: input.joined_statements,
+            joined: None,
             labels: label::Schedule::with_source_capacity(source_nodes),
             try_form_reads: 0,
             catch_work: Vec::new(),
