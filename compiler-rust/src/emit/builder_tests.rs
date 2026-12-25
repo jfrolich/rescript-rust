@@ -810,16 +810,16 @@ pub(crate) mod statements {
         b.list(mark)
     }
 
-    /// The name table `oxc_codegen` reads: symbol `i` is named `v<i>`, and
-    /// reference `i` resolves to symbol `i`. This is the mechanism of
+    /// The name table `oxc_codegen` reads: symbol `i` is named `v<i>`, from
+    /// `copies` on as the one `copies` before it, and reference `i` resolves to symbol `i`. This is the mechanism of
     /// "T6 design" (d), built by hand here; the program slice builds it
     /// from the replay's names.
-    fn names(variables: u32) -> oxc_semantic::Scoping {
+    fn names(variables: u32, copies: u32) -> oxc_semantic::Scoping {
         use oxc_syntax::{node::NodeId, reference::{Reference, ReferenceFlags}, scope::ScopeFlags, symbol::SymbolFlags};
         let mut scoping = oxc_semantic::Scoping::default();
         let scope = scoping.add_scope(None, NodeId::DUMMY, ScopeFlags::Top);
         for index in 0..variables {
-            let name = format!("v{index}");
+            let name = format!("v{}", index % copies);
             let symbol = scoping.create_symbol(
                 SPAN,
                 oxc_ast::ast::Ident::from(name.as_str()),
@@ -839,12 +839,18 @@ pub(crate) mod statements {
     }
 
     pub(crate) fn print_program<'a>(b: &Builder<'a>, body: ArenaVec<'a, Statement<'a>>, variables: u32) -> String {
+        print_with_copies(b, body, variables, variables.max(1))
+    }
+
+    /// [`print_program`] where variable `copies + i` is a copy of variable `i`
+    /// and prints as it.
+    pub(crate) fn print_with_copies<'a>(b: &Builder<'a>, body: ArenaVec<'a, Statement<'a>>, variables: u32, copies: u32) -> String {
         let ast = &b.ast;
         let program =
             Program::new(SPAN, oxc_span::SourceType::mjs(), "", ArenaVec::new_in(ast), None, ArenaVec::new_in(ast), body, ast);
         oxc_codegen::Codegen::new()
             .with_options(super::super::super::program::codegen_options())
-            .with_scoping(Some(names(variables)))
+            .with_scoping(Some(names(variables, copies)))
             .build(&program)
             .code
     }

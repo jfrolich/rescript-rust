@@ -6478,8 +6478,7 @@ rows of `instance`, `copy` and `expand_head`, by 107 and 111), 100
      old side does (`ctype::record_trace_expansions`); the new side
      expands no trace yet (item 5 of "Corrections after the review of
      the ninth turn", at the end of 8.11);
-     one (4,000,069, corrected since: today's checker expands both heads
-     before it lowers) is the chain of `try_expand_head`, which makes
+     one (4,000,069) is the chain of `try_expand_head`, which makes
      the unexpanded abbreviation a member before unify2 lowers it
      (ctype.ml:1271-1276 then 587-589): the new side refuses the
      abbreviation itself, the old side lowers it and reports a node
@@ -9603,15 +9602,14 @@ beside its OCaml function, then the final review).
    Against the prototype the test passed: all 77 seeds fit, the four
    `NIL` seeds not read before (69000217, 84000296, 12000099,
    14000052) included, each differing only in `nil` nodes the old side
-   shares. Still unseen: the `Equal` class takes a new side that
-   answers `equal = true` wrongly on a listed seed, since that is what
-   the class expects there; a `FreeUnivar` seed is judged on its first
+   shares. The `Equal` class and its two lists are
+   gone (item 5). Still unseen: a `FreeUnivar` seed is judged on its first
    difference only; and a fault of the new side that makes a listed
    seed agree is seen by the set of seeds, not by the class (a
    `duplicate_type` that keeps `nil` failed the existing assertion).
 5. OWED, today's checker, each with a source program first (decision
    20): `equal` on a row that a unification extended
-   (`equal_rows_without_renaming` expands the field `row_more` where
+   (`eqtype_row` expands the field `row_more` where
    OCaml follows the chain, ctype.ml:3323 and btype.ml:148-151; 68
    seeds); the copy of `moregeneral` keeps `Tnil` (subst.ml:135-143; 7
    seeds, sharing only); `moregen_occur` asks `occur_univar` only with
@@ -14950,7 +14948,7 @@ start on it and touch `walk/mod.rs` only at their own arms.
 | 1 | R5b-2 patterns, `switch`, constructors, records, optional fields, tuples, arrays, members of other units | `pattern.rs`, `members.rs`, `walk/{cases,construct,record}.rs`, the optional field of `decl.rs` | 3,000 | the skeleton | with R5b-1, 172 and 143 |
 | 1 | R5b-3 labels, optional arguments, partial application, `ignore`, unified operators, JSX | `walk/apply.rs` from the skeleton on | 1,500 | the skeleton | with both, 608 and 151 |
 | 1 | R5b-4 `Parmatch`: partial, unused, fragile, ambiguous | `exhaust.rs` | 2,800 | the skeleton's `Pat` | every match of both corpora through a pool filled from today's typed patterns, warnings equal to today's; then the units above without `Exhaustiveness` |
-| 2 | R5b-5 structures, aliases, opens, local modules, the warning scope, `@deprecated`, the review of R5a-10 | `module.rs`, `unit.rs` from R5b-1 on | 2,500 | R5b-1 | 911 and 256 |
+| 2 | R5b-5 structures, aliases, opens, local modules, the warning scope, `@deprecated`, notes 4 and 6 of the review of R5a-10 (names once a structure; a warning that is an error) | `module.rs`, `unit.rs` from R5b-1 on | 2,500 | R5b-1 | 911 and 256 |
 | 2 | R5b-6 async, templates, dicts, spreads, loops, `%raw`, `try`, exceptions | `walk/{small,loops,exception}.rs` | 2,000 | R5b-1, R5b-2 | 1,548 and 352 |
 | 2 | R6b polymorphic variants, objects, coercions | `walk/{variant,object}.rs`, their annotations | 3,000 | R5b-2, R5b-4; the open findings of the review of 8.14 | 2,134 and 408 |
 | 2 | R5c rows to the typed tree, publication of values, the driver | `bridge/rows.rs`, `driver.rs` | 2,500 | the rows of wave 1; the publication of R5a-9 | the JavaScript of the covered units under `new` equal to today's |
@@ -14977,6 +14975,10 @@ start on it and touch `walk/mod.rs` only at their own arms.
   real code, 26,021 lines of the application. It also reports the hash of
   names a line (9.7, decision 2). It does not count publication or the bridge: R5c's gate
   does (6.8).
+  It exists before the end of wave 1: a generated unit of functions, calls, `let` and
+  `if` that names no other unit, each checker run once and eleven times under cachegrind by
+  the job "Instructions a line of both checkers", so that the difference is the check calls
+  alone. `scripts/tc_meter.py` prints the table, with the peak memory of a check.
 
 **What was owed to R5b, and who has it.**
 
@@ -15047,7 +15049,7 @@ of the head in front of a tail that is shared. So here:
 **A head is compared by a number.** `key` is a constructor's or tag's `Name`, an
 array's or tuple's length, a constant's number. The numbers of constants come
 from one sort of the constants of the match by `const_compare` (int and char are
-equal, `0.0` and `-0.0` too), an interval's from its two bounds. No text is
+equal, `0.0` and `-0.0` too, and `1e400` and `1e500`; `0n` and `-0n` are not), an interval's from its two bounds. No text is
 compared or hashed in a column.
 
 *Groups* (`filter_all`, 799). The group of a constructor is found by its
@@ -15092,7 +15094,8 @@ the pattern as typed again. That one is printed, and the pool is cut back.
 - A record is printed open, unless an optional field in it was rewritten
   (compiler/common/pattern_printer.ml:100-126).
 
-**`possible` and the second part of an or-pattern** (typecore.ml:1810-1818). The second part
+**`possible` and the second part of an or-pattern** (typecore.ml:1810-1818, the
+retry at 1851-1862). The second part
 is tried when the first fails or anything typed AFTER it does, because
 the continuation is inside the `try`. Frames that have been left cannot be
 resumed. So `possible` keeps what is still to be typed as a chain of goals in a
@@ -15122,18 +15125,31 @@ the parts of the or-patterns side by side. The same attempts are made here, in t
 | fragile types: in the order met | 2162, 2194 | `(A, C)` of two types | `t`, then `u` |
 | **the 1,000 calls** | 1335-1337, 1345 | `C0(bool) .. C399(bool)`, one `(false)` missing | spent from the LAST constructor, since OCaml evaluates `rappend (f x) (try_many_gadt f rest)` from the right. Missing `C399(false)` is reported, missing `C0(false)` is not |
 
-*Today's checker departs in the last row*: it spends them from the first
-constructor (`exhaust_gadt_aux` in `src/types/parmatch.rs`), so it reports `C0(false)` and is silent for
-`C399(false)`. With 200 constructors both are reported by both.
+*Today's checker departed in the last row*: it spent them from the first
+constructor (`exhaust_gadt_aux` in `src/types/parmatch.rs`), so it reported `C0(false)` and was silent for
+`C399(false)`. With 200 constructors both are reported by both. Repaired there;
+`super_errors/fixtures/exhaustiveness_limit_{first,last}.res` have OCaml's text.
 
 **Cost of comparing cases with each other.** `get_mins` (1775) asks `le_pats` for
 every pair and `check_unused` asks `compats` for every pair: OCaml is quadratic in the cases.
-Here a case is entered in a chain for the head of each of its parts, and
-one for those that match anything. A pair is asked only when it shares a head or
-one side matches anything; for every other pair the answer is no by the head.
-Linear for n constructors or literals, quadratic in cases that share the first
-head, as `(A, 1)`, `(A, 2)`. A tuple or record is entered under its first
-part that is no wildcard.
+Here the cases are put in classes first (`Matrix::classify`), a tree: a class is split by
+head at the first part in which its cases differ, however deep that part is. Parts in which all
+have the same head are passed, so `(A, 1), (A, 2), ..` split at the second part and
+`Ok(X), Ok(Y), ..` below `Ok`. A case with a wildcard, an or-pattern or a range at the
+split stays at that node. A case is compared with those of its own class, those below the node it stays at
+and those that stay above it. The tree costs each case's own parts once.
+
+- *Why not a chain by the first head, or by the first two*: cases of a tuple of
+  three, or of `Ok(Some(X))`, share more than two heads, and the first part that
+  differs is found by the column code that is there anyway.
+- *Linear*: constructors, literals and tuples that differ somewhere, with any number of
+  shared heads before it, and a last `_`. *Still quadratic*: cases that stay at a
+  split, `(_, 1), (A, 2), (_, 3)`, and or-patterns of the first head,
+  `A | B`, `C | D`. OCaml is quadratic in all of them.
+- *A pair that is not asked has no other effect in OCaml*: `compat` (348) and `le_pat`
+  (1743) return a bool and raise nothing, `satisfiable` (1236), which `le_pat` falls back to,
+  only expands the type of a pattern (199, 906), and the 1,000 is counted in
+  `exhaust_gadt_aux` (1347) alone.
 
 **What has no counterpart, and why**
 

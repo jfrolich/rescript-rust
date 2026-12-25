@@ -54,6 +54,9 @@ pub const FROM_SPREAD: u8 = 1;
 pub const EXTENSION: u8 = 2;
 /// [`Pat::flags`]: a record pattern with `...rest`.
 pub const REST: u8 = 4;
+/// [`Pat::flags`]: the `Some` or `None` that typing put around the pattern of an
+/// optional field (`wrap_some`, compiler/ml/typecore.ml:1339).
+pub const IMPLICIT_OPTION: u8 = 8;
 /// The bit of a record field's member word: `?` is written.
 pub const FIELD_OPTIONAL: u32 = 1 << 31;
 /// [`Pat::len`]: the count is the word of [`Pats::lists`] before `first`.

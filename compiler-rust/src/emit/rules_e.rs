@@ -12,8 +12,8 @@
 //! Nothing here recurses. A plain constructor of `emit/builder.rs` has the
 //! name of the node; the rule over it has `_rule` behind it.
 #![cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
-use super::builder::{Builder, J, Kind, Row, flag, num, recycle};
-use super::builder_copy::Released;
+use super::builder::{Builder, J, Kind, Reference, Row, flag, num, recycle};
+use super::builder_copy::{Fresh, Released};
 use super::builder_program::is_same_import;
 use super::builder_seal::sides;
 use super::builder_shape::{argument_value, callee, element_value, is_row, property_value};
@@ -23,7 +23,7 @@ use oxc_span::{GetSpan, GetSpanMut, SPAN, Span};
 use oxc_syntax::operator::{BinaryOperator, LogicalOperator};
 
 /// What the rules ask of the lowering's tables, by the ids the rows hold.
-pub(crate) trait Ground {
+pub(crate) trait Ground: Fresh {
     /// The text of a string literal ([`Builder::string`]). O(1).
     fn text(&self, id: u32) -> &str;
     /// The id of `text`. O(length).
@@ -38,11 +38,14 @@ pub(crate) trait Ground {
     fn is_one_tag(&self, x: u32, y: u32) -> bool;
     /// What the rule dropped.
     fn released(&mut self, given: Released);
+    /// A reference in a copy a rule made. What the copy binds is asked for as
+    /// [`Fresh`] says.
+    fn copied(&mut self, reference: Reference);
 }
 
 /// The comparison that holds when `op` does not. Of `<` and its like only the
 /// integer ones: a float comparison is false for NaN both ways. O(1).
-fn opposite(op: u8) -> Option<(BinOp, BinaryOperator)> {
+pub(super) fn opposite(op: u8) -> Option<(BinOp, BinaryOperator)> {
     use BinaryOperator as B;
     const PAIRS: [(BinOp, BinOp, BinaryOperator); 6] = [
         (BinOp::EqEqEq, BinOp::NotEqEq, B::StrictInequality),
@@ -55,7 +58,7 @@ fn opposite(op: u8) -> Option<(BinOp, BinaryOperator)> {
     PAIRS.iter().find(|pair| pair.0 as u8 == op).map(|pair| (pair.1, pair.2))
 }
 
-fn is_op(row: Row, op: BinOp) -> bool {
+pub(super) fn is_op(row: Row, op: BinOp) -> bool {
     row.kind == Kind::Bin && row.aux == op as u8
 }
 
@@ -64,7 +67,7 @@ fn is_equality(row: Row) -> bool {
     is_op(row, BinOp::EqEqEq) || is_op(row, BinOp::NotEqEq)
 }
 
-fn is_junction(row: Row) -> bool {
+pub(super) fn is_junction(row: Row) -> bool {
     is_op(row, BinOp::And) || is_op(row, BinOp::Or)
 }
 
@@ -88,7 +91,7 @@ fn is_one_key(x: &Expression<'_>, y: &Expression<'_>) -> bool {
 }
 
 /// The digits of a bigint literal, whose sign its row has. O(1).
-fn digits<'s>(expr: &'s Expression<'_>) -> &'s str {
+pub(super) fn digits<'s>(expr: &'s Expression<'_>) -> &'s str {
     match expr {
         Expression::UnaryExpression(node) => digits(&node.argument),
         Expression::BigIntLiteral(node) => &node.value,
@@ -167,7 +170,7 @@ impl<'a> Builder<'a> {
         kept
     }
 
-    fn drop_value(&mut self, value: J<'a>, ground: &mut impl Ground) {
+    pub(super) fn drop_value(&mut self, value: J<'a>, ground: &mut impl Ground) {
         self.release(value, |given| ground.released(given));
     }
 
@@ -647,12 +650,13 @@ impl<'a> Builder<'a> {
     }
 
     /// J-E4 (`js_exp_make.ml:785`, `bin`, and the negative literal behind the
-    /// `+` of `float_add`, :1601), but for `&&` and `||`, which are J-E5 and
-    /// J-E6. O(1); of `===`, one step per `Some` around both operands, and the
-    /// release of what goes.
+    /// `+` of `float_add`, :1601). O(1); of `===`, one step per `Some` around
+    /// both operands, and the release of what goes; of `&&` and `||`, the cost
+    /// of J-E5 and J-E6 (`emit/rules_logic.rs`).
     pub fn bin_rule(&mut self, op: BinOp, left: J<'a>, right: J<'a>, ground: &mut impl Ground) -> J<'a> {
         match op {
-            BinOp::And | BinOp::Or => unreachable!("J-E5 and J-E6 have a rule of their own"),
+            BinOp::And => return self.and_rule(left, right, ground),
+            BinOp::Or => return self.or_rule(left, right, ground),
             BinOp::EqEqEq => return self.strict_equality_rule(left, right, ground),
             BinOp::Plus => {
                 if let Some(value) = right.row.int().filter(|value| *value < 0) {
@@ -738,7 +742,7 @@ impl<'a> Builder<'a> {
         self.not(J { expr, row })
     }
 
-    fn under_not(&self, expr: Expression<'a>) -> J<'a> {
+    pub(super) fn under_not(&self, expr: Expression<'a>) -> J<'a> {
         let Expression::UnaryExpression(node) = expr else { unreachable!("a negation") };
         self.held(node.unbox().argument)
     }

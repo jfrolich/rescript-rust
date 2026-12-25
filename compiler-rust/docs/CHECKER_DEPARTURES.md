@@ -3362,7 +3362,7 @@ of this report.
 | U3 | Immediately before surely_univar_free in occur_univar (2278). |
 | U4 | Start of the nonempty equal-binder-count Tpoly arm in moregen (10202). |
 | U5 | The successful name-equal Tunivar row-tail arm in moregen_row (9883). This marker does not cover the name-unequal rejection arm. |
-| U6 | Start of the nonempty equal-binder-count Tpoly arm in equal_type_exprs_without_renaming_rec (11409). |
+| U6 | Start of the nonempty equal-binder-count Tpoly arm in eqtype (11409). |
 | U7 | After successful occur and before update_level_checked in moregen_occur (9758). |
 | U8 | After both remq calls, before lowering in unify_row_field (9347). |
 | U9 | subtype_rec fallback (6372), guarded by both operands being Tpackage. |
@@ -4807,7 +4807,7 @@ stderr:
 
 ### U6 — WITNESS
 
-An implementation/interface record declaration comparison must require equality of a quantified field, reaching equal_type_exprs_without_renaming_rec (11401–11418) rather than only value inclusion. Comparing alpha-renamed field binders then tests Rust's name comparison against OCaml eqtype's scoped pairing (3268–3272).
+An implementation/interface record declaration comparison must require equality of a quantified field, reaching eqtype (11401–11418) rather than only value inclusion. Comparing alpha-renamed field binders then tests Rust's name comparison against OCaml eqtype's scoped pairing (3268–3272).
 
 All six candidates hit U6. U6-1 rejects alpha-renaming only in Rust; its interface prebuild succeeds on both invocations.
 
@@ -4815,7 +4815,7 @@ Smallest witness found: **U6-1** (full source and both outputs below).
 
 #### Fixed
 
-Cause: `equal_type_exprs_without_renaming_rec` compared binder counts and
+Cause: `eqtype` compared binder counts and
 universal-variable names (`ctype.rs:11401-11418` before the fix), where
 OCaml's `eqtype` enters the binders as pairs (`ctype.ml:3268-3272`, from an
 empty `univar_pairs`, 3362). `7a0be2705` gives `EqtypeState` a
@@ -9703,6 +9703,10 @@ only by types that hold the fields themselves, as in the programs above.
   compared an item (4659) and each polymorphic body restores at its exit.
   Fixtures: the super_errors_multi `package_univar_pairs_manifest` and
   `package_univar_pairs_manifest_inner_body`.
+  Superseded: `includemod` no longer has a walk of its own. It calls
+  `ctype::equal` where includecore.ml calls `Ctype.equal`, and the list of
+  universal pairs is that of `equal` (`EqtypeState::univars`). The walk,
+  `ManifestWalk` and `ForgottenUnivars` below are deleted; the fixtures stay.
 
 - `24f95b9af` (found in review): OCaml's coercion between two variant
   types probes each constructor's arguments with `subtype_list` on the
@@ -9749,7 +9753,7 @@ or put back:
 | expansion and constraint substitution (`unify_var`, `enforce_constraints`: `UnifyState::new()`) | a fresh unifier | `unify_var` (2748-2766) and `subst` (1109-1130) | NO: they link fresh variables (`Tvar` arm) and never reach a package arm | - | - |
 | `matches`, `moregeneral`, `equal` entries (fresh `UnifyState`, `MoregenState`, `EqtypeState`) | new states | 3163, 3089, 3358 set the list | NO: each starts from `[]` as OCaml's does; none is called while a walk is open except through `!package_subtype` (counted) | - | - |
 | `mcomp` (fresh `McompState`) | new state | 1959-1964 | NO: its package arm runs no check (1952) | - | - |
-| includemod `type_manifest_for_inclusion` retry (`while seen.insert(current)`) and `type_expr_lists_equal_for_inclusion` (`ManifestWalk::new()`) | a fresh walk per expansion tried | `check_super` calls `Ctype.equal` again (includecore.ml:155-160) | NO: each `Ctype.equal` starts from `[]` (3358) | same | - |
+| includemod `type_manifest`, one `equal` a step of a private manifest | new state per call | `check_super` calls `Ctype.equal` again (includecore.ml:155-168) | NO: each `Ctype.equal` starts from `[]` (3358) | same | - |
 
 Every row of OCaml's assignments of the global, and how it is reached from
 inside a body `enter_poly` has open:
