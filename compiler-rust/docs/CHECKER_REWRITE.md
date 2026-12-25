@@ -16218,6 +16218,17 @@ offer_unit_to_checker
 160. **The bridge gives the value `check` gives**, and `finish` is one for both. On the new
     road `finish` skips what the new checker has done itself: `check_js_names`,
     `check_nongen_schemes`, the usage checks, and freezing the signature.
+
+    *Built so far* (`driver::take_new_road`, `bridge/rows.rs`): a unit whose every
+    construct the new checker covers, and an interface. Two are left to the old road by
+    `rows::has_tree`: a unit with a derived item (231), and an implementation with an external of a
+    relative path, whose `include` (182) is not made yet. `finish` skips nothing yet: it does those checks again, on the
+    signature that `to_old::own_signature` reads back from the segment, and publishes it by
+    today's road. So the segment is made and is not yet what the registry gets (163).
+    A unit `finish` refuses before its output is visible goes down the old road, which writes
+    the text; it is logged as `tc-left`, one compiled this way as `tc-compiled`. Not offered are
+    the callers that write a typed tree or give it to a tool, and a compile that reads one
+    (`driver::reads_whole_tree`).
 161. **The worker holds the unit until its rows are read.** `bridge::units::check_unit`
     gets a continuation with the `Checked` and the `Segment`. It ends before
     `finish` starts, so no worker is borrowed while a unit is lowered.
@@ -16251,6 +16262,12 @@ offer_unit_to_checker
     `World::unit_slot` has a place for each form: the new checker fills both,
     and a reader on either road converts nothing. A unit of the old road is
     converted by its first reader of the new one, as now.
+
+    One difference is known. Today's road publishes the parameters of a type in an interface
+    as links (`Tlink`), and the fingerprint counts a link as a node. A segment has no links, so
+    such an interface has another fingerprint on each road; the declarations are the same.
+    With its links followed, today's graph has the nodes, the sharing and the order of the
+    segment's: the fork test compares that fingerprint for these, the exact one for all others.
 
     *Sharing is part of the hash*, of closed nodes too: every node has its number at first
     visit, as `cmi/graph_hash.rs` has it (`sharing_is_hashed`). A reader can see it, in OCaml
@@ -16311,13 +16328,21 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
     puts new nodes after the one that holds them. No recursion, 1 step a node and 1 a child.
     Syntax (constants, labels, attributes, locations) comes from the parse tree by the
     node's index, facts from `Rows`: `resolved`, `call_args`, partiality.
+    Built: `bridge/rows/expressions.rs` and `patterns.rs`, over the tables of `builder.rs`.
+    Every node gets its type, since the item reads are made of all of them (165). Patterns come
+    from the walk's pool, which has the splits and the implicit `Some`, by the root of each
+    parse node. A value of another unit has the path and the description that the lookup of its
+    written name finds in the environment of 164. The variable `<l>Opt` of a parameter with a
+    default gets its number after every binder of the unit, where today's gets it between them.
 167. **Identifiers.** An exported item has the identifier of the publication, so that types,
     signature and tree name one thing. The number is that of the binding: stamps rise in the
     order of `Binder`, exported or not, and the rows of the publication take them (its
     `FIRST_STAMP` plus the place in the signature goes). For order by stamp is seen by:
     `Ord for Ident`, so `IdentSet` in `matching.rs` (the variables of an or-pattern become the
     parameters of its exit) and every `BTreeSet<Ident>` of free variables;
-    `ext_ident_cmp` in `lam_compile.rs`. Numbering the exports first would turn `let x = 1; let x = 2`
+    `ext_ident_cmp` in `lam_compile.rs`. In the unit's own compile they are in the range of the
+    unit being compiled (`ident::UNIT_STAMP_OFFSET`), or a loaded unit's own `t` would be the
+    same identifier; the declarations read back from the segment get it as well. Numbering the exports first would turn `let x = 1; let x = 2`
     round. A generator with shadowed names, exported and not, is part of step B.
 168. **A type is converted when the table above names it**, once a node of the unit's
     graph, by a queue, into the context of `finish`. Two readers of one node get one

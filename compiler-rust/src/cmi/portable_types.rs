@@ -2258,6 +2258,21 @@ pub(crate) fn import_checker_publication(
         .ok_or_else(|| format!("checker bridge cannot publish rebuilt unit {unit}"))
 }
 
+/// The signature of a detached publication with nodes of its own in `ctx`, as a
+/// graph the pool has no room for is read: nothing of it outlives the
+/// compilation. Linear in the graph and the signature.
+pub(crate) fn import_private_publication(
+    graph: &super::shared_reader::PublishedGraph,
+    ctx: &TypeContext,
+) -> Signature {
+    let portable = graph.portable();
+    let intern = |name: &str| ctx.intern_cmi_longident_name(name);
+    let files = FileRemap::new(&portable.cmi_longident_names, &intern);
+    let map = |file| files.map(file);
+    let locs = ctx.import_portable_decl_locs(&portable.locations, &map);
+    internalize_signature(&portable.ps_sig, &portable.type_graph, &locs, ctx)
+}
+
 /// Load a PortablePersStruct for the current compilation.
 ///
 /// The dependency graph is internalized once per build into the world's

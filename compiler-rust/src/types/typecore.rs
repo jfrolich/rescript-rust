@@ -2629,7 +2629,7 @@ pub fn convert_constant(
 // ============================================================================
 
 /// Convert a parser ArgLabel to a types ArgLabel (for TypeContext methods).
-fn convert_arg_label_for_ctx(
+pub(crate) fn convert_arg_label_for_ctx(
     lbl: &crate::parser::ast::ArgLabel,
     arena: &ParseArena,
     ctx: &TypeContext,
@@ -7347,10 +7347,13 @@ impl RecordRestError {
     }
 }
 
-/// Ctype.extract_concrete_typedecl (compiler/ml/ctype.ml:1248-1261) followed by
+/// Ctype.extract_concrete_typedecl (compiler/ml/ctype.ml:1290-1303) followed by
 /// instance_declaration and param/arg unification
 /// (compiler/ml/typecore_record_rest.ml
 /// `extract_instantiated_concrete_typedecl`). Returns `None` on `Not_found`.
+///
+/// Cost: one declaration lookup and one expansion an abbreviation, then one
+/// copy of the declaration and one unification a parameter.
 fn record_rest_extract_instantiated_concrete_typedecl(
     tctx: &mut TypeCheckContext<'_>,
     env: &Env,
@@ -7358,58 +7361,34 @@ fn record_rest_extract_instantiated_concrete_typedecl(
     ty: TypeExprRef,
 ) -> TypeCoreResult<Option<crate::types::decl::TypeDeclaration>> {
     let ctx = tctx.type_ctx;
-    // OCaml matches on `repr ty`.desc; non-Tconstr raises Not_found.
-    let repr = ctx.repr(ty);
-    let mut current_path = match &*ctx.get_desc(repr) {
-        TypeDesc::Tconstr { path, .. } => *path,
-        _ => return Ok(None),
-    };
-
+    let mut head = ctx.repr(ty);
+    let mut cycle = crate::types::ctype::HeadCycle::starting_at(head);
     loop {
-        let decl = match lookup_type_decl_for_path(
-            &current_path,
-            env,
-            &mut tctx.persistent_env,
-            tctx.type_ctx,
-        ) {
-            Some(decl) => decl,
-            None => return Ok(None),
+        let (path, args) = match &*ctx.borrow_desc(head) {
+            TypeDesc::Tconstr { path, args, .. } => (*path, *args),
+            _ => return Ok(None),
+        };
+        let Some(decl) = lookup_type_decl_for_path(&path, env, &mut tctx.persistent_env, ctx) else {
+            return Ok(None);
         };
         if !matches!(decl.type_kind, crate::types::TypeKind::TypeAbstract) {
-            // Unify the instantiated declaration params against the head args.
-            let ctx = tctx.type_ctx;
-            let repr = ctx.repr(ty);
-            let args = match &*ctx.get_desc(repr) {
-                TypeDesc::Tconstr { args, .. } => ctx.type_list(args).to_vec(),
-                _ => Vec::new(),
-            };
-            let inst = crate::types::ctype::instance_declaration(tctx.type_ctx, &decl);
+            // `expand_head`: the arguments of the record itself, not of the
+            // abbreviation it was reached by (typecore_record_rest.ml:36-40).
+            let inst = crate::types::ctype::instance_declaration(ctx, &decl);
             if inst.type_params.len() == args.len() {
-                for (param, arg) in inst.type_params.iter().zip(args.iter()) {
-                    unify_pattern_types(tctx, unify_loc, *param, *arg)?;
+                for (param, arg) in inst.type_params.iter().zip(ctx.type_list(args).iter()) {
+                    unify_pattern_types(tctx, unify_loc, *param, arg)?;
                 }
             }
             return Ok(Some(inst));
         }
-        // Expand one step; Cannot_expand maps to Not_found.
-        let ctx = tctx.type_ctx;
-        let expanded = {
-            let repr = ctx.repr(ty);
-            match crate::types::ctype::expand_head_once(ctx, env, repr) {
-                Some(next) => next,
-                None => return Ok(None),
-            }
-        };
-        let ctx = tctx.type_ctx;
-        let next_repr = ctx.repr(expanded);
-        let next_path = match &*ctx.get_desc(next_repr) {
-            TypeDesc::Tconstr { path, .. } => *path,
-            _ => return Ok(None),
-        };
-        if next_path == current_path {
+        match expand_abstract_once(ctx, env, head, &decl) {
+            Some(next) => head = ctx.repr(next),
+            None => return Ok(None),
+        }
+        if cycle.closes_at(head) {
             return Ok(None);
         }
-        current_path = next_path;
     }
 }
 
@@ -23467,7 +23446,12 @@ fn extract_type_path_from_expected_with_persistent_env(
 /// constructor whose declaration `decl` is abstract. `None` where OCaml has
 /// `Cannot_expand`: a private abbreviation, unless its body has a constructor
 /// row (`Env.find_type_expansion`, env.ml:944-956), and no manifest. `None`
-/// too for a strengthened manifest, which is the type itself.
+/// too for a strengthened declaration, whose manifest is the type itself.
+///
+/// The next head can be the same constructor with the same arguments and still
+/// lead on: after `unify(rs<'a>, rs<'b>)` the expansion of the first is linked
+/// to the second (`unify3`, ctype.ml:2330-2331). So a strengthened manifest is
+/// told by the declaration, not by the two types.
 ///
 /// O(1) for a manifest without arguments, unless instances are traced; else an
 /// expansion, which the type memorizes.
@@ -23492,22 +23476,35 @@ fn expand_abstract_once(
         return Some(manifest);
     }
     let expanded = crate::types::ctype::expand_head_once(ctx, env, ty)?;
-    if let (
-        TypeDesc::Tconstr { path, args, .. },
-        TypeDesc::Tconstr {
-            path: next_path,
-            args: next_args,
-            ..
-        },
-    ) = (&*ctx.borrow_desc(ty), &*ctx.borrow_desc(expanded))
+    if let (TypeDesc::Tconstr { path, .. }, TypeDesc::Tconstr { path: next_path, .. }) =
+        (&*ctx.borrow_desc(ty), &*ctx.borrow_desc(expanded))
         && path.same(next_path)
+        && manifest_names_its_type(ctx, env, path, manifest)
     {
-        let (args, next_args) = (ctx.type_list(*args), ctx.type_list(*next_args));
-        if args.iter().zip(next_args.iter()).all(|(a, b)| ctx.repr(a) == ctx.repr(b)) {
-            return None;
-        }
+        return None;
     }
     Some(expanded)
+}
+
+/// Whether `manifest`, of the declaration at `path`, is the type at `path`
+/// itself: strengthening gives an abstract type such a manifest
+/// (`Mtype.strengthen_decl`, mtype.ml), under the path of the module or, for
+/// an alias of it, under the other one. Its arguments are then the parameters.
+/// No other declaration names itself: its group would be cyclic. Constant when
+/// the paths are the same, else two path normalizations.
+fn manifest_names_its_type(
+    ctx: &crate::types::context::TypeContext,
+    env: &Env,
+    path: &Path,
+    manifest: TypeExprRef,
+) -> bool {
+    use crate::types::ctype::normalize_path_full;
+    let named = match &*ctx.borrow_desc(ctx.repr(manifest)) {
+        TypeDesc::Tconstr { path, .. } => *path,
+        _ => return false,
+    };
+    named.same(path)
+        || normalize_path_full(ctx, env, &named).same(&normalize_path_full(ctx, env, path))
 }
 
 /// OCaml `extract_concrete_variant` (typecore.ml:434-438): the path of the
