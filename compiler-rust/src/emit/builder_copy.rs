@@ -134,10 +134,9 @@ pub(super) fn each_list<'s, 'a>(stmt: &'s Statement<'a>, mut each: impl FnMut(&'
     }
 }
 
-/// The statements of a list: not the hole a statement taken out of a block
-/// leaves ([`Builder::take_from_block`]), nor the `break` that ends a case.
+/// The statements of a list: not the `break` that ends a case.
 pub(super) fn statements<'s, 'a>(list: &'s [Statement<'a>]) -> impl Iterator<Item = &'s Statement<'a>> {
-    list.iter().filter(|stmt| !matches!(stmt, Statement::EmptyStatement(_)) && !ends_case(stmt))
+    list.iter().filter(|stmt| !ends_case(stmt))
 }
 
 pub(super) fn unlabelled<'s, 'a>(stmt: &'s Statement<'a>) -> &'s Statement<'a> {
@@ -167,8 +166,7 @@ impl<'a> Builder<'a> {
         count + self.release_bodies(0, &mut given)
     }
 
-    /// [`Builder::release`] of a statement. A declaration has no alias after
-    /// it ([`Builder::alias_at`]).
+    /// [`Builder::release`] of a statement.
     pub fn release_statement(&mut self, statement: S<'a>, mut given: impl FnMut(Released)) -> u32 {
         let count = self.release_node(Node::Statement(&statement.stmt), &mut given);
         count + self.release_bodies(0, &mut given)
@@ -254,7 +252,6 @@ impl<'a> Builder<'a> {
         let row = self.statement_row(stmt);
         match row.kind {
             Kind::Declare => {
-                self.forget_alias(stmt.node_id().index() as u32);
                 given(Released::Binder(row.payload));
             }
             Kind::Rest | Kind::ForRange | Kind::ForOf | Kind::ForAwaitOf => given(Released::Binder(row.payload)),

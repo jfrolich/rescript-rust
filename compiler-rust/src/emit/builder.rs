@@ -328,11 +328,6 @@ pub(crate) struct Builder<'a> {
     /// payload of its row. Empty between calls and kept, so that a copy
     /// allocates only when a chain is deeper than any before it.
     members: Vec<(Property<'a>, u8, u32)>,
-    /// The declarations whose initialiser is a reference, as (`node_id` of
-    /// the statement, variable of the reference), in the order they were
-    /// made: sorted by id, since ids ascend. What [`Builder::alias_at`]
-    /// reads.
-    pub(super) aliases: Vec<(u32, u32)>,
     /// The ids of the nodes from the statement [`Builder::substitute`]
     /// walks down to the node it has in hand, and the depth of each node
     /// it has still to read (beside its work stack). Empty between calls
@@ -381,7 +376,6 @@ pub(crate) struct Storage {
     shapes: Vec<Shape>,
     omitted: Vec<Omitted>,
     seen: Vec<bool>,
-    aliases: Vec<(u32, u32)>,
     pub(super) path: Vec<u32>,
     /// The vectors of a try of J-E9.
     pub(super) attempts: super::rules_logic::Attempts,
@@ -431,10 +425,6 @@ pub(crate) enum Below {
     Global(u32),
 }
 
-/// In `Builder::aliases`: a declaration whose value is no reference any more,
-/// or that was released.
-const NO_ALIAS: u32 = u32::MAX;
-
 /// What a debug build says of a [`Kind::Spread`] that is no element or
 /// argument.
 pub(super) const MISPLACED_SPREAD: &str = "a spread that is no element or argument";
@@ -476,7 +466,6 @@ impl<'a> Builder<'a> {
             shapes: storage.shapes,
             omitted: storage.omitted,
             seen: storage.seen,
-            aliases: storage.aliases,
             path: storage.path,
             attempts: storage.attempts,
             depths: storage.depths,
@@ -507,7 +496,6 @@ impl<'a> Builder<'a> {
             shapes: self.shapes,
             omitted: self.omitted,
             seen: self.seen,
-            aliases: self.aliases,
             path: self.path,
             attempts: self.attempts,
             depths: self.depths,
@@ -542,7 +530,6 @@ impl<'a> Builder<'a> {
         self.operands.clear();
         self.staged.clear();
         self.pool.clear();
-        self.aliases.clear();
         self.literals.clear();
         self.shapes.clear();
         self.omitted.clear();
@@ -1370,12 +1357,6 @@ impl<'a> Builder<'a> {
     /// and as what, is the seal's. O(1).
     pub fn declare(&mut self, variable: u32, kind: u8, value: Option<J<'a>>) -> S<'a> {
         let flags = value.as_ref().map_or(0, |value| value.row.flags);
-        if let Some(value) = &value {
-            if value.row.kind == Kind::Var {
-                // The id `attach_statement` gives this declaration.
-                self.aliases.push((self.rows.len() as u32, value.row.payload));
-            }
-        }
         let row = Row { aux: kind, payload: variable, ..Self::statement(Kind::Declare, flags) };
         let declarator = self.declarator(variable, value.map(|value| value.expr));
         let mut declarations = ArenaVec::with_capacity_in(1, &self.ast);
@@ -1440,102 +1421,11 @@ impl<'a> Builder<'a> {
     }
 }
 
-/// What the lowering's export fold reads and edits where its rows are
-/// (THREE_TREES 11.4, "T6x-e and T6x-f: the fold reads where its rows
-/// are"): the statements of a block the caller holds, the references to a
-/// variable in a statement, and the alias of a declaration.
-///
-/// A statement inside a block is the node alone: its row is in the table
-/// ([`Builder::statement_row`]). So the read by reference gives the node,
-/// and the lowering's `JsStmt::with_block_stmt`, which lends a statement
-/// handle, needs a handle that is the node (T6v, decision 3 there).
+/// Replacing references to a variable in a statement. The lowering's
+/// `JsStmt::substitute_parameters` takes its place (THREE_TREES 11.4, "What
+/// T6v needs").
 #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
 impl<'a> Builder<'a> {
-    /// The statements of the block statement `block`. O(1). Panics on a
-    /// statement that is not a block.
-    fn body<'s>(block: &'s S<'a>) -> &'s ArenaVec<'a, Statement<'a>> {
-        let Statement::BlockStatement(node) = &block.stmt else { panic!("not a block statement") };
-        &node.body
-    }
-
-    /// [`Builder::body`], to be changed. O(1).
-    fn body_mut<'s>(block: &'s mut S<'a>) -> &'s mut ArenaVec<'a, Statement<'a>> {
-        let Statement::BlockStatement(node) = &mut block.stmt else { panic!("not a block statement") };
-        &mut node.body
-    }
-
-    /// The number of statements of the block statement `block`, a hole
-    /// counted (the lowering's `JsStmt::block_len`). O(1); counts no step.
-    pub fn block_len(&self, block: &S<'a>) -> usize {
-        Self::body(block).len()
-    }
-
-    /// Statement `index` of the block statement `block`, read where it is
-    /// (the lowering's `JsStmt::with_block_stmt`): the node by reference;
-    /// its row is [`Builder::statement_row`] of it. O(1): one indexed
-    /// read; counts no step. Panics on an index outside the block and on a
-    /// hole.
-    pub fn block_statement<'s>(&self, block: &'s S<'a>, index: usize) -> &'s Statement<'a> {
-        let statement = &Self::body(block)[index];
-        assert!(!matches!(statement, Statement::EmptyStatement(_)), "a statement taken out of its block");
-        statement
-    }
-
-    /// Statement `index` of the block statement `block`, lent to be
-    /// changed where it is (the lowering's `JsStmt::lend_block_stmt`).
-    /// O(1); counts no step. Panics as [`Builder::block_statement`] does.
-    pub fn block_statement_mut<'s>(&mut self, block: &'s mut S<'a>, index: usize) -> &'s mut Statement<'a> {
-        let statement = &mut Self::body_mut(block)[index];
-        assert!(!matches!(statement, Statement::EmptyStatement(_)), "a statement taken out of its block");
-        statement
-    }
-
-    /// Statement `index` of the block statement `block` moved out (the
-    /// lowering's `JsStmt::take_block_stmt`). The slot keeps a hole: an
-    /// empty statement, which no constructor of the builder makes, so the
-    /// statements after it keep their indexes and a hole is told from a
-    /// statement. A block with a hole is read by the functions of this
-    /// block and released; it is not given to a list, so the hole is never
-    /// printed. One step; O(1): a move of 16 bytes and one node of the
-    /// arena for the hole. Panics on an index outside the block and on a
-    /// hole.
-    pub fn take_from_block(&mut self, block: &mut S<'a>, index: usize) -> S<'a> {
-        let hole = Statement::new_empty_statement(SPAN, &self.ast);
-        let slot = &mut Self::body_mut(block)[index];
-        assert!(!matches!(slot, Statement::EmptyStatement(_)), "a statement taken out of its block");
-        let stmt = std::mem::replace(slot, hole);
-        self.steps += 1;
-        let row = self.statement_row(&stmt);
-        S { stmt, row }
-    }
-
-    /// The variable the declaration with the id `id` binds its own to,
-    /// when its initialiser is a reference (the lowering's
-    /// `JsStmt::alias_at`). The id is a key: the node is not found. A
-    /// binary search among the declarations whose initialiser is a
-    /// reference: O(log of their number); counts no step.
-    pub fn alias_at(&self, id: u32) -> Option<u32> {
-        let at = self.aliases.binary_search_by_key(&id, |&(declaration, _)| declaration).ok()?;
-        Some(self.aliases[at].1).filter(|variable| *variable != NO_ALIAS)
-    }
-
-    /// The declaration `id` binds no alias any more. O(log of the alias
-    /// declarations): its entry stays, dead.
-    pub(super) fn forget_alias(&mut self, id: u32) {
-        if let Ok(at) = self.aliases.binary_search_by_key(&id, |&(declaration, _)| declaration) {
-            self.aliases[at].1 = NO_ALIAS;
-        }
-    }
-
-    /// Record that the initialiser of the declaration `id` is now `value`:
-    /// what [`Builder::substitute`] does when it replaces one. O(log of
-    /// the alias declarations).
-    fn realias(&mut self, id: u32, value: Row) {
-        if let Ok(at) = self.aliases.binary_search_by_key(&id, |&(declaration, _)| declaration) {
-            self.aliases[at].1 = if value.kind == Kind::Var { value.payload } else { NO_ALIAS };
-        }
-    }
-
     /// Replace references to `variable` inside the statement `statement`,
     /// which the caller holds, each by what `make` gives: at most `uses`,
     /// and the walk stops at the last (the lowering's
@@ -1618,11 +1508,8 @@ impl<'a> Builder<'a> {
                         Statement::VariableDeclaration(node) => {
                             for declarator in node.declarations.iter_mut() {
                                 let Some(init) = &mut declarator.init else { continue };
-                                // The initialiser itself: the alias table
-                                // names this declaration.
                                 if self.is_reference(init, variable) {
                                     let copy = make(self);
-                                    self.realias(id, copy.row);
                                     // The declaration is above it too.
                                     added |= self.inherit(&path, copy.row);
                                     *init = copy.expr;
@@ -1687,8 +1574,7 @@ impl<'a> Builder<'a> {
                         }
                         Statement::BreakStatement(_)
                         | Statement::ContinueStatement(_)
-                        | Statement::DebuggerStatement(_)
-                        | Statement::EmptyStatement(_) => {}
+                        | Statement::DebuggerStatement(_) => {}
                         _ => unreachable!("a statement no constructor of the builder makes"),
                     }
                     if replaced == uses {
@@ -2472,9 +2358,7 @@ impl<'a> Builder<'a> {
     /// list and of the block statements among its statements, to any
     /// depth of blocks in blocks, given to `visit` with its row, in the
     /// order of print. The lists of any other statement are not read,
-    /// and no expression is. A hole of a block
-    /// ([`Builder::take_from_block`]) is passed over. Returns the number
-    /// of statements read.
+    /// and no expression is. Returns the number of statements read.
     ///
     /// One read per statement of the list and of the blocks spliced into
     /// it: the row of a statement of the list is in its handle, that of
@@ -2497,7 +2381,7 @@ impl<'a> Builder<'a> {
             match (row.kind, stmt) {
                 (Kind::Declare | Kind::Rest, _) => visit(self, stmt, row),
                 (Kind::Block, Statement::BlockStatement(node)) => {
-                    work.extend(node.body.iter().rev().filter(|inner| !matches!(inner, Statement::EmptyStatement(_))));
+                    work.extend(node.body.iter().rev());
                 }
                 _ => {}
             }
