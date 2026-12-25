@@ -50,6 +50,15 @@ assert.equal(main.callSmallF(3), 3);
 assert.equal(main.callSmallG(3, 4), 7);
 assert.equal(main.callLargeF(3), 3);
 assert.equal(main.callLargeG(3, 4), 7);
+// With the arity of the right field, the wrapper is the function itself.
+for (const [wrapper, wrapped] of [
+  ["callSmallF", "smallF"],
+  ["callSmallG", "smallG"],
+  ["callLargeF", "largeF"],
+  ["callLargeG", "largeG"],
+]) {
+  assert.equal(main[wrapper], main[wrapped], wrapper);
+}
 
 // The new lowering prints the same.
 await execClean();
