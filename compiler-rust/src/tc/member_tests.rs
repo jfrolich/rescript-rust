@@ -75,6 +75,14 @@ fn word(kind: ErrorKind) -> &'static str {
         ErrorKind::LessGeneral => "general",
         ErrorKind::PrivateType => "private",
         ErrorKind::RecordSyntaxOnDict | ErrorKind::FieldAccessOnDict => "dict",
+        ErrorKind::UnboundType => "unbound",
+        ErrorKind::TypeArityMismatch
+        | ErrorKind::UnboundTypeVariable
+        | ErrorKind::InvalidVariableName
+        | ErrorKind::TypeMismatch
+        | ErrorKind::AliasTypeMismatch
+        | ErrorKind::CannotQuantify
+        | ErrorKind::FixedArgument => "annotation",
         ErrorKind::NonGeneralizable => "weak",
         ErrorKind::AbstractWrongLabel
         | ErrorKind::ApplyNonFunction
