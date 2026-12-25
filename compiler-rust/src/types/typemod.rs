@@ -9139,10 +9139,9 @@ fn transl_with_constraint<'a>(
         .iter()
         .map(|(_, variance)| parser_variance_requirement(*variance))
         .collect();
-    crate::types::ctype::check_gadt_results(ctx, &typed.typ_type, &required)
-        .and_then(|()| {
-            crate::types::ctype::check_variance_decl(ctx, env, &typed.typ_type, &required)
-        })
+    // A group asks the GADT results of all its declarations first, in the round
+    // that checks nothing else (typedecl.ml:1398); here there is one round.
+    crate::types::ctype::check_variance_decl(ctx, env, &typed.typ_type, &required)
         .map_err(|error| variance_error(sdecl.ptype_loc, error))?;
     let type_variance =
         crate::types::ctype::compute_variance_decl(ctx, env, &typed.typ_type, &required);

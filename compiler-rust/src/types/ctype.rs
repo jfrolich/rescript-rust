@@ -12194,11 +12194,11 @@ pub(crate) fn check_gadt_results(
 
 /// `compute_variance_decl env true` (typedecl.ml:1319-1358) without its
 /// result: whether the variances of `decl` in `env` are what `required`
-/// asks, a (positive, negative, injective) a parameter. The caller has
-/// asked [`check_gadt_results`]. Cost: for a declaration whose parameters
-/// are variables without a sign, and that has no GADT result, one test a
-/// parameter, since nothing can fail; else a variance walk of its body and
-/// [`check_variance_type`].
+/// asks, a (positive, negative, injective) a parameter: the manifest first,
+/// then each constructor, its result before its fields. Cost: for a declaration
+/// whose parameters are variables without a sign, and that has no GADT result,
+/// one test a parameter, since nothing can fail; else a variance walk of its
+/// body and [`check_variance_type`].
 pub(crate) fn check_variance_decl(
     ctx: &TypeContext,
     env: &Env,
@@ -12234,6 +12234,9 @@ pub(crate) fn check_variance_decl(
             for constructor in constructors {
                 let fields = constructor_fields(&constructor.cd_args);
                 let result = gadt_result_params(ctx, constructor.cd_res);
+                if let Some(params) = &result {
+                    check_gadt_result(ctx, params, required)?;
+                }
                 check_variance_type(
                     ctx,
                     env,
