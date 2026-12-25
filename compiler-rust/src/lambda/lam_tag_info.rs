@@ -4,6 +4,7 @@
 //! of heap-allocated blocks (variants, records, tuples, etc.).
 
 use crate::ident::Ident;
+use crate::lambda::lam_compat::FieldRef;
 use crate::parser::ast::MutableFlag;
 use std::sync::Arc;
 
@@ -258,8 +259,8 @@ impl TagInfo {
         }
     }
 
-    /// What a block of `len` elements with this tag holds for the field `name`
-    /// at `position` of the type a term reads or writes it through. The one
+    /// What a block of `len` elements with this tag holds for `field` of the
+    /// type a term reads or writes it through. The one
     /// place that knows how the elements of a block stand to such a field.
     ///
     /// The type can be another one than the block's: a coercion (`:>`) to a
@@ -271,21 +272,31 @@ impl TagInfo {
     /// marks and `@as` names of the fields and adds none
     /// (record_coercion.ml:15-58), so it always finds a written field.
     ///
-    /// The inline record of a constructor goes by position, as in OCaml: a
-    /// `switch` that is not decided here has arms for other constructors, whose
-    /// fields can have the same names at other positions, and a term does not
-    /// say which constructor it is for (js_pass_flatten_and_mark_dead.ml:297-317).
+    /// The inline record of a constructor goes by name for a term that is for
+    /// this constructor, else by position, as in OCaml: a `switch` that is not
+    /// decided here has arms for other constructors, whose fields can have the
+    /// same names at other positions (js_pass_flatten_and_mark_dead.ml:297-317).
+    /// Those arms do not run.
     ///
     /// Cost: one compare of names, and for a sparse record O(log of its
     /// elements). Only when the field at the position has another name, or is
-    /// not written, one compare per element of the block: the reads of one
+    /// not written, that of `ArmConstructor::is` and one compare per element of the block: the reads of one
     /// block can cost its size each.
-    pub fn field_at(&self, position: i32, name: Option<&str>, len: usize) -> FieldAt {
-        let at = self.element_at(position, len);
-        let (Some(name), TagInfo::Record(record)) = (name, self) else { return at };
-        let fields = &record.fields;
+    pub fn field_at(&self, field: FieldRef<'_>, len: usize) -> FieldAt {
+        let at = self.element_at(field.position, len);
+        let Some(name) = field.name else { return at };
+        let (fields, sparse) = match self {
+            TagInfo::Record(record) => (&record.fields, record.sparse.is_some()),
+            TagInfo::RecordInlined(record) => (&record.fields, false),
+            _ => return at,
+        };
         if let FieldAt::Written(element) = at
             && fields.get(element).is_some_and(|(field, _)| field == name)
+        {
+            return at;
+        }
+        if let TagInfo::RecordInlined(record) = self
+            && !field.constructor.is(&record.name)
         {
             return at;
         }
@@ -294,7 +305,7 @@ impl TagInfo {
         }
         // Only through a cast to another record type, unless the record is
         // sparse. The reader keeps the read, which gives `undefined`.
-        if record.sparse.is_none() || at == FieldAt::Missing {
+        if !sparse || at == FieldAt::Missing {
             return FieldAt::Missing;
         }
         FieldAt::NotWritten
@@ -363,7 +374,7 @@ mod tests {
     fn a_field_is_found_by_its_position_in_the_type() {
         use FieldAt::{Missing, NotWritten, Written};
         let mut tag = TagInfo::record(vec![("b".into(), false), ("d".into(), false)], MutableFlag::Immutable);
-        let at = |tag: &TagInfo| [-1, 0, 1, 2, 3, 4, 5].map(|position| tag.field_at(position, None, 2));
+        let at = |tag: &TagInfo| [-1, 0, 1, 2, 3, 4, 5].map(|position| tag.field_at(FieldRef::at(position), 2));
         assert_eq!(at(&tag), [Missing, Written(0), Written(1), Missing, Missing, Missing, Missing]);
         let TagInfo::Record(record) = &mut tag else { unreachable!() };
         record.sparse = Some(SparseFields::for_test(5, vec![1, 3]));
@@ -392,7 +403,7 @@ mod tests {
     fn a_name_decides_which_field_a_term_means() {
         use FieldAt::{Missing, NotWritten, Written};
         let fields = || vec![("b".to_string(), false), ("d".to_string(), false)];
-        let at = |tag: &TagInfo, position, name| tag.field_at(position, Some(name), 2);
+        let at = |tag: &TagInfo, position, name| tag.field_at(FieldRef::named(position, Some(name)), 2);
         let mut tag = TagInfo::record(fields(), MutableFlag::Immutable);
         for position in [-1, 0, 1, 7] {
             assert_eq!([at(&tag, position, "b"), at(&tag, position, "d")], [Written(0), Written(1)]);
@@ -405,7 +416,8 @@ mod tests {
             assert_eq!(at(&tag, position, "a"), NotWritten);
         }
         assert_eq!(at(&tag, 5, "a"), Missing);
-        // An inline record: the position, whatever the name.
+        // An inline record: by name for its own constructor, by position for
+        // a term of another one or of none that is known.
         let TagInfo::Constructor(constructor) = TagInfo::constructor("C", 2) else { unreachable!() };
         let tag = TagInfo::RecordInlined(Box::new(RecordInlinedTag {
             name: "C".into(),
@@ -415,6 +427,12 @@ mod tests {
             runtime: Box::new(crate::types::VariantBlock::Tagged(*constructor.runtime)),
         }));
         assert_eq!([at(&tag, 0, "d"), at(&tag, 0, "a"), at(&tag, 2, "b")], [Written(0), Written(0), Missing]);
+        let of = |constructor, position, name| {
+            let constructor = crate::lambda::lam_compat::ArmConstructor::new(constructor);
+            tag.field_at(FieldRef { position, name: Some(name), constructor }, 2)
+        };
+        assert_eq!([of("D", 0, "d"), of("D", 0, "a"), of("D", 2, "b")], [Written(0), Written(0), Missing]);
+        assert_eq!([of("C", 0, "d"), of("C", 0, "a"), of("C", 2, "b")], [Written(1), Missing, Written(0)]);
     }
 
     #[test]

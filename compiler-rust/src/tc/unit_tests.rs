@@ -126,7 +126,8 @@ const BOTH: &[(&str, Says)] = &[
 const IMPLEMENTATION: &[(&str, Says)] = &[
     ("let xNN = 1", Value),
     ("let rec xNN = 1", Value),
-    ("Js.log(1)", Scan(Declined::Expression)),
+    ("1", Nothing),
+    ("nope", Walk(Stop::Error)),
     ("module MNN = {}", Scan(Declined::Module)),
     ("module MNN = F(X)", Scan(Declined::Module)),
     ("module rec MNN: S = {}", Scan(Declined::RecursiveModule)),
@@ -747,13 +748,15 @@ fn a_unit_is_linear() {
         "groups",
         |n| lines(n, |at| format!("type t{at} = int")),
         Ok(()),
-        31,
+        // 2 of them the end of the unit: the type marked and asked.
+        31 + 2,
     );
     linear(
         "one group",
         |n| "type rec z = int\n".to_string() + &lines(n, |at| format!("and t{at} = int")),
         Ok(()),
-        34,
+        // 2 of them the end of the unit: the type marked and asked.
+        34 + 2,
     );
     linear(
         "members of one type",
@@ -790,7 +793,7 @@ fn a_deep_item_that_declines_is_not_entered() {
     };
     for text in [
         nested("type t = ", "array<", ">") + "%%ext",
-        nested("", "[", "]"),
+        nested("", "[", "]") + "%%ext",
         nested("module M = {let x = ", "[", "]")
             .trim_end()
             .to_string()
@@ -804,7 +807,7 @@ fn a_deep_item_that_declines_is_not_entered() {
                     let result = scan_unit(&unit_of(&arena, &structure));
                     assert!(matches!(
                         result,
-                        Err(Declined::ExtensionItem | Declined::Expression | Declined::Module)
+                        Err(Declined::ExtensionItem | Declined::Module)
                     ));
                 });
                 assert!(steps <= 2, "{steps}");

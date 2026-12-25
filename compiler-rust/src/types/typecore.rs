@@ -22807,20 +22807,20 @@ impl Env {
                 let mod_name = arena.get_string(*mod_idx);
                 // First try local environment
                 if let Ok((access_path_hint, md)) = self.find_module_with_path(mod_name) {
-                    let (module_cache_key, scope) = path_cache_key(&access_path_hint)
-                        .map(|key| {
-                            (
-                                format!("module::access::{}::subst{}", key, apply_subst as u8),
-                                (access_path_hint.head_opt()).and_then(|id| self.module_binding(id)),
-                            )
-                        })
-                        .unwrap_or_else(|| {
-                            (
-                                format!("module::lident::{}::subst{}", mod_name, apply_subst as u8),
-                                None,
-                            )
-                        });
-                    if let Some(cached) = ctx.find_resolved_module_sig(&module_cache_key, scope) {
+                    // As `module_components_cache_key`: a head that is no unit
+                    // and names no module here has nothing to be kept under.
+                    let cache_key = match access_path_hint.head_opt() {
+                        Some(id) if id.is_persistent() || id.stamp() == 0 => Some(None),
+                        Some(id) => self.module_binding(id).map(Some),
+                        None => None,
+                    }
+                    .and_then(|head| {
+                        let key = path_cache_key(&access_path_hint)?;
+                        Some((format!("module::access::{key}::subst{}", apply_subst as u8), head))
+                    });
+                    if let Some((key, head)) = &cache_key
+                        && let Some(cached) = ctx.find_resolved_module_sig(key, *head)
+                    {
                         return Some(cached);
                     }
                     if apply_subst {
@@ -22831,12 +22831,14 @@ impl Env {
                                 pers_env,
                                 ctx,
                             )?;
-                        ctx.register_resolved_module_sig(
-                            &module_cache_key,
-                            scope,
-                            resolved_path,
-                            resolved_sig.clone(),
-                        );
+                        if let Some((key, head)) = &cache_key {
+                            ctx.register_resolved_module_sig(
+                                key,
+                                *head,
+                                resolved_path,
+                                resolved_sig.clone(),
+                            );
+                        }
                         return Some((resolved_path, resolved_sig));
                     }
                     // Raw lookup: keep the declaration's signature as-is.
@@ -22848,12 +22850,9 @@ impl Env {
                     ) {
                         let path = access_path_hint;
                         let sig = Arc::new(sig);
-                        ctx.register_resolved_module_sig(
-                            &module_cache_key,
-                            scope,
-                            path,
-                            sig.clone(),
-                        );
+                        if let Some((key, head)) = &cache_key {
+                            ctx.register_resolved_module_sig(key, *head, path, sig.clone());
+                        }
                         return Some((path, sig));
                     }
                 }

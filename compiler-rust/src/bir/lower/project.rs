@@ -22,6 +22,7 @@ use crate::bir::{JsPayload, NodeId, VarFlags, VarId};
 use crate::emit::row::{Kind, flag};
 use crate::js_ir::op::UsedStats;
 use crate::lambda::TagInfo;
+use crate::lambda::lam_compat::FieldRef;
 use crate::lambda::lam_tag_info::FieldAt;
 use crate::name::Name;
 
@@ -285,18 +286,18 @@ impl Projections {
     fn read<B: JsStmt>(&self, js: &B, a: &Pools, at: usize, reference: u32) -> Option<(u32, bool)> {
         let Block { var, len, .. } = self.blocks[at];
         // OCaml goes by the position, whatever the name (ml:297-317).
-        let (name, position) = match js.read_of(a, reference)? {
-            Read::Index(index) => (None, index),
-            Read::Field(label, position) => (Some(a.text(label)), position.get()?),
+        let field = match js.read_of(a, reference)? {
+            Read::Index(index) => FieldRef::at(index),
+            Read::Field(label, position) => position.field(a.text(label))?,
         };
-        let field = js
+        let found = js
             .declared_block(a, var, |js, a, block| {
-                a.block_tag(js.info_of(a, block).expect("a block literal has a tag")).field_at(position, name, len as usize)
+                a.block_tag(js.info_of(a, block).expect("a block literal has a tag")).field_at(field, len as usize)
             })
             .expect("the declaration of a block with elements");
-        match field {
+        match found {
             FieldAt::Written(element) => Some((index(element), true)),
-            FieldAt::NotWritten => Some((len + u32::try_from(position).ok()?, false)),
+            FieldAt::NotWritten => Some((len + u32::try_from(field.position).ok()?, false)),
             FieldAt::Missing => None,
         }
     }
