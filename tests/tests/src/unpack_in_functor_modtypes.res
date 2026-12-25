@@ -12,3 +12,9 @@ module type Functor = (P: V) => V
 module One = {
   let v = 1
 }
+
+// This one has a type of its own.
+module type Abstract = {
+  type t
+  let v: int
+}

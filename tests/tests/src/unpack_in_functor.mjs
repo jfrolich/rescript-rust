@@ -87,6 +87,27 @@ let Applied = {
   v: v
 };
 
+function InExpression(P) {
+  let read = () => P.p.v;
+  return {
+    read: read,
+    packed: P.p
+  };
+}
+
+let p$3 = {
+  v: 5
+};
+
+function read() {
+  return 5;
+}
+
+let G = {
+  read: read,
+  packed: p$3
+};
+
 let T;
 
 export {
@@ -105,5 +126,7 @@ export {
   E,
   F,
   Applied,
+  InExpression,
+  G,
 }
 /* No side effect */

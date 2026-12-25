@@ -20,6 +20,16 @@ Mocha.describe("Unpack_in_functor", () => {
     5,
     1
   ]));
+  Mocha.test("an expression in a functor unpacks a module with a type of its own", () => {
+    let R = Unpack_in_functor.G.packed;
+    Test_utils.eq("File \"unpack_in_functor_test.res\", line 13, characters 7-14", [
+      Unpack_in_functor.G.read(),
+      R.v
+    ], [
+      5,
+      5
+    ]);
+  });
 });
 
 let U;

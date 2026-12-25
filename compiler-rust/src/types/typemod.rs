@@ -14720,13 +14720,15 @@ fn type_module_expr_with_alias_inner<'a>(
 
             // Type check the functor body with the extended environment
             let body = arena.get_mod_expr(*body_idx);
-            let previous_applicative_functor_body_depth = tctx.applicative_functor_body_depth;
-            if typed_param_type.is_some() {
-                tctx.applicative_functor_body_depth += 1;
-            }
+            // typemod.ml:1319-1322: the body of a generative functor may make
+            // types, also inside another functor.
+            let around = std::mem::replace(
+                &mut tctx.in_applicative_functor_body,
+                typed_param_type.is_some(),
+            );
             let typed_body_result =
                 type_module_expr_with_alias(tctx, &functor_env, arena, body, false, sttn);
-            tctx.applicative_functor_body_depth = previous_applicative_functor_body_depth;
+            tctx.in_applicative_functor_body = around;
             let typed_body = typed_body_result?;
             let functor_mty = crate::types::decl::ModuleType::MtyFunctor {
                 param: param_id,
@@ -14801,7 +14803,7 @@ fn type_module_expr_with_alias_inner<'a>(
                     param_type: None,
                     ..
                 }
-            ) && tctx.applicative_functor_body_depth > 0
+            ) && tctx.in_applicative_functor_body
                 && module_type_contains_type(
                     env,
                     &mut tctx.persistent_env,
@@ -14987,7 +14989,7 @@ fn type_module_expr_with_alias_inner<'a>(
                     return Err(TypeModError::NotAPackedModule { loc, ty: expanded });
                 }
             };
-            if tctx.applicative_functor_body_depth > 0
+            if tctx.in_applicative_functor_body
                 && module_type_contains_type(
                     env,
                     &mut tctx.persistent_env,
@@ -15175,7 +15177,10 @@ pub fn type_module_expr<'a>(
     type_module_expr_with_alias(tctx, env, arena, mod_expr, false, true)
 }
 
-/// Type check a module expression with explicit alias-preservation mode.
+/// Type check the module of an expression (`Typecore.type_module`), keeping an
+/// alias or not. The expression is no functor's body, also inside one, so it
+/// may make types (`type_module ~alias:true true false None`,
+/// typemod.ml:1719, 1814).
 pub fn type_module_expr_with_alias_mode<'a>(
     tctx: &mut TypeCheckContext<'a>,
     env: &Env,
@@ -15183,7 +15188,10 @@ pub fn type_module_expr_with_alias_mode<'a>(
     mod_expr: &ParsedModuleExpr,
     alias: bool,
 ) -> TypeModResult<ModuleExpr> {
-    type_module_expr_with_alias(tctx, env, arena, mod_expr, alias, true)
+    let around = std::mem::take(&mut tctx.in_applicative_functor_body);
+    let typed = type_module_expr_with_alias(tctx, env, arena, mod_expr, alias, true);
+    tctx.in_applicative_functor_body = around;
+    typed
 }
 
 /// Failure path of OCaml `type_open_` (compiler/ml/typemod.ml:88-95) once every

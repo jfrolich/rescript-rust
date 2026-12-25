@@ -60,3 +60,22 @@ module F = NearName({
   let p = module(T.One: Near.Again)
 })
 module Applied = E.R(T.One)
+
+// An expression in a functor is not its body: it may unpack a module that
+// has types of its own.
+module InExpression = (P: {let p: module(T.Abstract)}) => {
+  let read = () => {
+    module R = unpack(P.p)
+    R.v
+  }
+  let packed = module(unpack(P.p): T.Abstract)
+}
+
+module G = InExpression({
+  let p = module(
+    {
+      type t = int
+      let v = 5
+    }: T.Abstract
+  )
+})

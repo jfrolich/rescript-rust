@@ -1566,9 +1566,10 @@ pub struct TypeCheckContext<'a> {
     /// application reuses the types with correct path substitutions.
     pub(crate) module_expr_semantic_types:
         HashMap<crate::parse_arena::LocIdx, crate::types::decl::ModuleType>,
-    /// Depth inside applicative functor bodies.
-    /// Mirrors typemod.ml's `funct_body` flag for rejecting fresh module types.
-    pub(crate) applicative_functor_body_depth: usize,
+    /// Whether the module being typed is in the body of an applicative
+    /// functor, which may make no types of its own: `funct_body` of
+    /// `type_module` (typemod.ml:1256).
+    pub(crate) in_applicative_functor_body: bool,
 }
 
 /// A diagnostic from type checking.
@@ -1733,7 +1734,7 @@ impl<'a> TypeCheckContext<'a> {
             deprecated_function_call: false,
             transparent_modules: false,
             module_expr_semantic_types: HashMap::new(),
-            applicative_functor_body_depth: 0,
+            in_applicative_functor_body: false,
         }
     }
 
