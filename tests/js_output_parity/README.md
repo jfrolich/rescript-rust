@@ -194,3 +194,5 @@ Current focused coverage:
   constructors have the same names and other tags, which are not one case.
 - `nullable_arguments.res`: `Null.toOption` and `Nullable.toOption` in the
   arguments of a function that is inlined.
+- `exceptions_with_other_records.res`: a match on exceptions whose inline
+  records have different numbers of labels.

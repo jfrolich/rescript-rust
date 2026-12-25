@@ -1425,6 +1425,14 @@ fn pattern_label_family(ctx: &TypeContext, lbl: &LabelDescription) -> Vec<LabelD
     })
 }
 
+/// `Array.length lbl1.lbl_all = Array.length lbl2.lbl_all`
+/// (compiler/ml/matching.ml:242, :1608). The inline records of two exceptions
+/// stand in one column and can have different numbers of labels.
+fn same_label_count(ctx: &TypeContext, lbl1: &LabelDescription, lbl2: &LabelDescription) -> bool {
+    let count = |lbl: &LabelDescription| ctx.label_family(lbl.lbl_all).map(|labels| labels.len());
+    lbl1.lbl_all == lbl2.lbl_all || count(lbl1) == count(lbl2)
+}
+
 fn all_record_args(
     pa: &PatArena<'_>,
     ctx_ref: Option<&TypeContext>,
@@ -2004,7 +2012,10 @@ where
         }
         PatternDesc::Tpat_record(fields, _, _) if !fields.is_empty() => Box::new(
             move |q: &'p Pattern, rem: &[&'p Pattern]| match &q.pat_desc {
-                PatternDesc::Tpat_record(fields2, _, _) if !fields2.is_empty() => {
+                PatternDesc::Tpat_record(fields2, _, _)
+                    if !fields2.is_empty()
+                        && same_label_count(pa.ctx, &fields[0].1, &fields2[0].1) =>
+                {
                     let expanded = all_record_arg_pats(pa, ctx_ref, fields2);
                     Ok((p, prepend_row(expanded, rem)))
                 }
@@ -6219,34 +6230,25 @@ fn get_args_record<'p>(
 /// Equivalent to OCaml's `matcher_record`.
 fn matcher_record<'p>(
     pa: &PatArena<'p>,
-    num_fields: usize,
+    all_labels: &[LabelDescription],
     p: &'p Pattern,
     rem: &[&'p Pattern],
 ) -> Result<Vec<&'p Pattern>, MatchError> {
+    let line = |fields| {
+        let mut result = record_matching_line_from_fields(pa, all_labels.len(), fields);
+        result.extend_from_slice(rem);
+        Ok(result)
+    };
     match &p.pat_desc {
         PatternDesc::Tpat_or(_, _, _) => Err(MatchError::OrPat),
-        PatternDesc::Tpat_any | PatternDesc::Tpat_var(..) => {
-            let mut result = record_matching_line_from_fields(pa, num_fields, &[]);
-            result.extend(rem.iter().cloned());
-            Ok(result)
-        }
-        PatternDesc::Tpat_record(fields, _, _) if fields.is_empty() && num_fields == 0 => {
-            Ok(rem.to_vec())
-        }
-        PatternDesc::Tpat_record(lbl_pat_list, _, _) => {
-            // Check that the first label's lbl_all length matches num_fields.
-            // In OCaml: Array.length lbl.lbl_all = num_fields
-            // In Rust, lbl_all is a LabelArrayRef placeholder. We check using
-            // the all_labels array passed to divide_record instead.
-            // For the matcher, we trust the caller's num_fields is correct.
-            if !lbl_pat_list.is_empty() {
-                let mut result = record_matching_line_from_fields(pa, num_fields, lbl_pat_list);
-                result.extend(rem.iter().cloned());
-                Ok(result)
-            } else {
-                Err(MatchError::NoMatch)
+        PatternDesc::Tpat_any | PatternDesc::Tpat_var(..) => line(&[]),
+        PatternDesc::Tpat_record(fields, _, _) => match (all_labels.first(), fields.first()) {
+            (None, None) => Ok(rem.to_vec()),
+            (Some(lbl), Some((_, lbl2, _, _))) if same_label_count(pa.ctx, lbl, lbl2) => {
+                line(fields)
             }
-        }
+            _ => Err(MatchError::NoMatch),
+        },
         _ => Err(MatchError::NoMatch),
     }
 }
@@ -6288,8 +6290,7 @@ fn make_record_matching<'p, B: RawLambdaBuilder>(
                 new_args.push((access, str_kind));
             }
             new_args.extend(argl.iter().cloned());
-            let nfields = all_labels.len();
-            let def = make_default(pa, &|p2, rem| matcher_record(pa, nfields, p2, rem), def);
+            let def = make_default(pa, &|p2, rem| matcher_record(pa, all_labels, p2, rem), def);
             PatternMatching {
                 cases: Vec::new(),
                 args: MatchArgs::new(new_args),
