@@ -239,6 +239,37 @@ fn compile_as_todays(library: &Library, opens: &[&[&str]], texts: &[&str]) {
     assert!(count == 0, "{count} differ:\n{}", wrong.join("\n\n"));
 }
 
+/// What the typed tree has no form for yet: polymorphic variants, objects, coercions and
+/// `...t`, in an expression, a pattern, a declaration, or only in the type of a value of
+/// another unit. The new checker accepts each, and the unit goes by the old road.
+#[test]
+fn a_unit_with_a_row_goes_by_the_old_road() {
+    let library = Library::new(&[(
+        "Far",
+        "let tag = x => switch x { | #a(n) => n | #b => 1 }\nlet o = {\"x\": 1}\ntype t = [#a | #b]",
+    )]);
+    let texts = [
+        "let x = #a",
+        "let f = x => switch x { | #a(1) => 1 | _ => 2 }",
+        "let o = {\"x\": 1}\nlet y = o[\"x\"]",
+        "let f = (o: {@set \"x\": int}) => o[\"x\"] = 1",
+        "type t = [#a | #b(int)]",
+        "type t = private [> #a]",
+        "type t = {\"x\": int}\nexternal x: t = \"x\"",
+        "type t = int\nlet f = (x: t) => (x :> int)",
+        "type s = A | B\ntype t = | ...s | C\nlet f = (x: s) => switch x { | ...s => 1 }",
+        "type s = A | B\nlet f = (x: s) => switch x { | ...s as y => y }",
+        "let f = x => Far.tag(x)",
+        "let g = Far.tag",
+        "let y = Far.o",
+        "let f = (x: Far.t) => x",
+    ];
+    for text in texts {
+        let road = compared(&library.registry, &[], "-a", false, text);
+        assert!(road == Road::Old, "{text}");
+    }
+}
+
 /// Every class of declarations, as a unit and as an interface.
 #[test]
 fn a_unit_of_declarations_compiles_as_todays() {
