@@ -11,6 +11,7 @@ use super::expand::ExpandMode;
 use super::graph::{CONSTR, GENERIC, Graph, NONE, Node, TUPLE, Ty, VAR};
 use super::name_table::Name;
 use super::scope::{Binder, BinderKind, Key, Namespace, PATTERN, Warning, WarningKind};
+use super::segment::EXTENDED;
 use super::unify::Clash;
 use super::walk::rows::PatRow;
 use super::walk::{ErrorKind, Scheme, UNUSED, Walker};
@@ -696,7 +697,9 @@ impl<'a> Walker<'a> {
         let c = &mut *self.annot.c;
         let head = c.expand_head(expected, ExpandMode::Safe)?;
         let node = c.g.nodes[head.0 as usize];
-        if node.tag() == TUPLE && node.arity() as usize == arity {
+        // A polymorphic type is a node of the same tag, and no tuple.
+        let plain = node.tag() == TUPLE && node.head & EXTENDED == 0;
+        if plain && node.arity() as usize == arity {
             if level != GENERIC {
                 c.lower(expected, level)?;
                 c.lower(head, level)?;
