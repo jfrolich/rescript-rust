@@ -3511,3 +3511,15 @@ fn the_first_error_is_the_legacy_one() {
         }
     }
 }
+
+#[test]
+fn a_function_of_more_than_65535_parameters_is_lowered() {
+    let count = usize::from(u16::MAX) + 2;
+    let params: Vec<_> = (0..count).map(|i| Ident::new("p", 100 + i as i32, IdentFlags::NONE)).collect();
+    let mut a = LamArena::new();
+    let body = a.var(params[count - 1]);
+    let function = a.function_(count as i32, &params, body, Default::default(), crate::lambda::LamLoc::NONE);
+    let input = bridge::import_for_lowering(&a, function).unwrap().into_imported();
+    let View::Fun { header, .. } = input.arena.view(input.root) else { panic!("a function") };
+    assert_eq!(input.arena.function(header).params.iter().count(), count);
+}
