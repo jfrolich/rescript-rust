@@ -268,7 +268,9 @@ fn reroot_constructor_descriptions(
         }
         let mut cache = super::type_expr::TypeExprRefMap::new();
         let mut copy = |ty: super::type_expr::TypeExprRef| {
-            super::typecore::copy_type_expr_mapping_paths(ctx, ty, &mut cache, &map_path)
+            super::typecore::copy_type_expr_mapping_paths(ctx, ty, &mut cache, &|path: &Path, _| {
+                map_path(path)
+            })
         };
         desc.cstr_res = copy(desc.cstr_res);
         desc.cstr_existentials = desc.cstr_existentials.iter().map(|t| copy(*t)).collect();
