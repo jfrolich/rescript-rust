@@ -732,14 +732,17 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         copied
     }
 
-    /// Give each binder a copy freshened the identifier and order of its
-    /// source, and drain `vars`. O(fresh binders); no allocation once
+    /// Give each binder a copy freshened the identifier, order and origin of
+    /// its source, and drain `vars`: both copies print the same names, and a
+    /// function called once in each is called twice, as in the pass, where
+    /// they share the identifier. O(fresh binders); no allocation once
     /// `idents` has its capacity.
     pub(super) fn name_fresh(&mut self, vars: &mut Vec<(VarId, VarId)>) {
         for (new, old) in vars.drain(..) {
             assert_eq!(new.index(), self.idents.len());
             self.idents.push(self.idents[old.index()]);
             self.arena.vars.order[new.index()] = self.arena.vars.order(old);
+            self.arena.vars.j_origin[new.index()] = self.arena.vars.j_origin[old.index()];
         }
     }
 
