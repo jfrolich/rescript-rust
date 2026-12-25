@@ -12965,60 +12965,6 @@ fn module_expr_contains_unpack_for_sig_localization(
     }
 }
 
-fn localize_raw_unpack_module_type_family(
-    sig: &[crate::types::decl::SignatureItem],
-    local_id: &Ident,
-    type_ctx: &crate::types::context::TypeContext,
-) {
-    use crate::types::decl::SignatureItem;
-    use crate::types::type_expr::TypeDesc;
-
-    let mut rewrites = Vec::<(Path, Path)>::new();
-    for item in sig {
-        if let SignatureItem::SigType(id, decl, _) = item {
-            let new_path = Path::pdot(Path::pident(*local_id), id.name());
-            if let Some(old_path) = decl.type_path.as_ref() {
-                if !old_path.same(&new_path) {
-                    rewrites.push((*old_path, new_path));
-                }
-            }
-            if let Some(manifest) = decl.type_manifest {
-                let manifest = type_ctx.repr(manifest);
-                let manifest_desc = type_ctx.get_desc(manifest);
-                if let TypeDesc::Tconstr { path, args, .. } = &*manifest_desc {
-                    if path.last() == id.name()
-                        && args.len() == decl.type_params.len()
-                        && !path.same(&new_path)
-                    {
-                        rewrites.push((*path, new_path));
-                    }
-                }
-            }
-        }
-    }
-
-    rewrites.sort_by(|(left_old, left_new), (right_old, right_new)| {
-        left_old
-            .name()
-            .cmp(&right_old.name())
-            .then_with(|| left_new.name().cmp(&right_new.name()))
-    });
-    rewrites.dedup_by(|(left_old, left_new), (right_old, right_new)| {
-        left_old.same(right_old) && left_new.same(right_new)
-    });
-
-    for (old_path, new_path) in rewrites {
-        let rewrite_target = std::sync::Arc::new(new_path);
-        crate::cmi::persistent_env::rewrite_sig_by_path_prefix(
-            sig,
-            &old_path,
-            &rewrite_target,
-            type_ctx,
-        );
-    }
-    strip_self_module_prefix_in_sig(sig, local_id, type_ctx);
-}
-
 fn localize_raw_unpack_modules_in_structure_sig(
     ta: &TypedArena,
     sig: &[crate::types::decl::SignatureItem],
@@ -13045,7 +12991,7 @@ fn localize_raw_unpack_modules_in_structure_sig(
                             ta,
                             ta.module_expr(mb.mb_expr),
                         ) {
-                            localize_raw_unpack_module_type_family(sub_sig, &mb.mb_id, type_ctx);
+                            strip_self_module_prefix_in_sig(sub_sig, &mb.mb_id, type_ctx);
                         }
                         if let ModuleExprDesc::Tmod_structure(sub_structure) =
                             &ta.module_expr(mb.mb_expr).mod_desc
@@ -13077,9 +13023,7 @@ fn localize_raw_unpack_modules_in_structure_sig(
                                 ta,
                                 ta.module_expr(mb.mb_expr),
                             ) {
-                                localize_raw_unpack_module_type_family(
-                                    sub_sig, &mb.mb_id, type_ctx,
-                                );
+                                strip_self_module_prefix_in_sig(sub_sig, &mb.mb_id, type_ctx);
                             }
                             if let ModuleExprDesc::Tmod_structure(sub_structure) =
                                 &ta.module_expr(mb.mb_expr).mod_desc

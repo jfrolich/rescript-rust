@@ -23457,20 +23457,11 @@ fn expand_type_path_for_compare(
             };
             if let Some(manifest_path) = manifest_path {
                 if manifest_path.same(path) {
-                    if let Some(stored_path) = decl.type_path.as_ref() {
-                        if !stored_path.same(path) {
-                            let expanded = expand_type_path_for_compare(
-                                stored_path,
-                                env,
-                                pers_env,
-                                ctx,
-                                visiting,
-                                force_env_normalize,
-                            );
-                            visiting.remove(path);
-                            return expanded;
-                        }
-                    }
+                    debug_assert!(
+                        decl.type_path.is_none_or(|own| own.same(path)),
+                        "{} is its own manifest under another path",
+                        path.name()
+                    );
                     if let PathView::Pdot(parent, leaf_name, _) = path.view() {
                         if let Some(alias_target) =
                             module_alias_target_for_path(parent, env, pers_env, ctx)
@@ -28331,35 +28322,6 @@ fn lookup_type_decl_for_path_with_cache_mode(
     cache_mode: ComponentLookupApi,
     recovery: SameNameRecovery,
 ) -> Option<Arc<crate::types::decl::TypeDeclaration>> {
-    fn lookup_raw_type_decl_from_module_path(
-        module_path: &Path,
-        type_name: &str,
-        env: &Env,
-        ctx: &crate::types::context::TypeContext,
-        cache_mode: ComponentLookupApi,
-    ) -> Option<Arc<crate::types::decl::TypeDeclaration>> {
-        // OCaml compiler/ml/env.ml:1095-1105 and 1138-1143 resolve labels
-        // through descriptor component tables; env.ml:800-813 does the same
-        // for type lookup. Preserve the caller's descriptor/probe mode here
-        // instead of falling back to env.ml:865-882 `find_module`, otherwise a
-        // self-manifest fallback can force sibling module declarations while it
-        // is only checking raw component type presence.
-        let mut no_persistent_env = None;
-        with_resolved_module_components_for_path_with_cache_mode(
-            module_path,
-            env,
-            &mut no_persistent_env,
-            ctx,
-            cache_mode,
-            |components| {
-                components
-                    .lookup_type(type_name, ctx)
-                    .map(|(_, decl)| decl.clone())
-            },
-        )
-        .flatten()
-    }
-
     // Only use env.lookup_type directly for simple identifiers. For qualified
     // paths, env.lookup_type currently resolves by leaf name and can return an
     // unrelated declaration with the same type name.
@@ -28386,8 +28348,6 @@ fn lookup_type_decl_for_path_with_cache_mode(
 
     // Try path-based lookup for Pdot paths
     if let PathView::Pdot(parent, type_name, _) = type_path.view() {
-        let mut deferred_self_manifest_decl: Option<Arc<crate::types::decl::TypeDeclaration>> =
-            None;
         // Inline-record constructor paths are type paths whose parent is also a type path:
         // `<type_path>.<Constructor>`. Rebuild the synthetic record declaration from
         // the parent variant declaration so label disambiguation can recover field types.
@@ -28459,74 +28419,12 @@ fn lookup_type_decl_for_path_with_cache_mode(
             ctx,
             cache_mode,
             |components| {
-                let (_, decl) = match components.lookup_type(type_name.as_str(), ctx) {
-                    Some(found) => found,
-                    None => return None,
-                };
-                let decl = decl.clone();
-                let self_manifest = decl
-                    .type_manifest
-                    .and_then(|manifest| {
-                        let manifest_desc = ctx.get_desc(ctx.repr(manifest));
-                        match &*manifest_desc {
-                            TypeDesc::Tconstr { path, .. } => Some(path.same(type_path)),
-                            _ => None,
-                        }
-                    })
-                    .unwrap_or(false);
-
-                // Functor-application edge case: substituted signatures can expose
-                // `type t = M.t` self-manifests. Fall back to the module's raw
-                // signature declaration so manifest aliases (for example `Path.t`)
-                // remain visible to variant disambiguation.
-                if self_manifest {
-                    if let PathView::Pident(parent_id) = parent.view() {
-                        if let Some(md) = lookup_pident_module_for_path(env, parent_id) {
-                            // Preserve local alias access paths. For bindings like
-                            // `module Functions = WasmBindings__Functions`, deferring
-                            // here falls through to the alias target's global
-                            // declaration and loses the local path family.
-                            if !parent_id.is_persistent()
-                                && matches!(
-                                    md.md_type,
-                                    crate::types::decl::ModuleType::MtyAlias(..)
-                                        | crate::types::decl::ModuleType::MtyIdent(..)
-                                )
-                            {
-                                return Some(decl);
-                            }
-                        }
-                    }
-
-                    if let Some(raw_decl) = lookup_raw_type_decl_from_module_path(
-                        parent,
-                        type_name.as_str(),
-                        env,
-                        ctx,
-                        cache_mode,
-                    ) {
-                        return Some(raw_decl);
-                    }
-
-                    if decl
-                        .type_path
-                        .as_ref()
-                        .is_some_and(|stored_path| !stored_path.same(type_path))
-                    {
-                        return Some(decl);
-                    }
-
-                    // Keep the substituted declaration as a last-resort fallback,
-                    // but continue with alias/module resolution first so functor and
-                    // module-alias paths can expose their concrete manifest.
-                    deferred_self_manifest_decl = Some(decl);
-                    return None;
-                }
-
                 // Cache the resolved decl so subsequent lookups for the same
                 // Pdot path reuse the same type nodes (matching OCaml's
                 // components_of_module_maker lazy caching).
-                Some(decl)
+                components
+                    .lookup_type(type_name.as_str(), ctx)
+                    .map(|(_, decl)| decl.clone())
             },
         ) {
             return Some(decl);
@@ -28597,19 +28495,9 @@ fn lookup_type_decl_for_path_with_cache_mode(
             }
         }
 
-        // Prefer the substituted declaration we just resolved from the parent
-        // signature over global path caches when we hit a self-manifest type.
-        if let Some(decl) = deferred_self_manifest_decl.take() {
-            return Some(decl);
-        }
-
         // Try resolving through modules (loading CMI files on demand)
         if let Some(decl) = crate::types::ctype::resolve_type_through_modules(ctx, type_path) {
             return Some(Arc::new(decl));
-        }
-
-        if let Some(decl) = deferred_self_manifest_decl {
-            return Some(decl);
         }
     }
 
