@@ -14,7 +14,7 @@ use super::builder_shape::{self as shape, Key, argument_value, element_value, is
 use crate::js_ir::printer;
 use oxc_allocator::{Box as ArenaBox, GetAllocator, Vec as ArenaVec};
 use oxc_ast::ast::*;
-use oxc_span::SPAN;
+use oxc_span::{GetSpan, GetSpanMut, SPAN};
 use oxc_syntax::node::NodeId;
 
 /// [`Row::aux`] of a [`Kind::Jsx`] on the builder.
@@ -267,7 +267,7 @@ impl<'a> Builder<'a> {
         if !fragment && !self.is_tag(argument_value(&call.arguments[0]), named) {
             return false;
         }
-        let id = element.node_id();
+        let (id, span) = (element.node_id(), element.span());
         let taken = std::mem::replace(element, Expression::new_null_literal(SPAN, &self.ast));
         let Expression::CallExpression(call) = taken else { unreachable!("checked above") };
         let mut arguments = call.unbox().arguments;
@@ -321,6 +321,7 @@ impl<'a> Builder<'a> {
             Expression::new_jsx_element(SPAN, ArenaBox::new_in(opening, &self.ast), children, closing, &self.ast)
         };
         element.set_node_id(id);
+        *element.span_mut() = span;
         true
     }
 

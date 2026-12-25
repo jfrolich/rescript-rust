@@ -279,7 +279,7 @@ fn sealed_text<'a>(b: &mut Builder<'a>, statement: S<'a>) -> Result<String, Unsu
     let mark = b.stage_mark();
     b.stage(statement);
     let list = b.list(mark);
-    let list = b.seal(list, &Names)?;
+    let list = b.seal(list, &Names);
     printed(b, list)
 }
 
@@ -696,7 +696,7 @@ fn raw_javascript_is_wrapped_by_where_it_stands() {
             0 => b.exp(raw),
             1 => {
                 let mut literal = b.plain(0, List::EMPTY);
-                b.write_arrow(&mut literal.expr, Arrow::Value(raw)).unwrap();
+                b.write_arrow(&mut literal.expr, Arrow::Value(raw));
                 b.declare(5, 0, Some(literal))
             }
             _ => b.declare(5, 0, Some(raw)),
@@ -760,7 +760,7 @@ fn the_hole_of_raw_javascript_is_in_no_other_text() {
                         Directive => {
                             let directive = format!("'{held}'");
                             let mut literal = b.function(0, std::iter::empty(), 0, Some(&directive), List::EMPTY);
-                            b.write_arrow(&mut literal.expr, Arrow::Block(List::EMPTY)).unwrap();
+                            b.write_arrow(&mut literal.expr, Arrow::Block(List::EMPTY));
                             (literal, format!("() => {{\n  \"{held}\";\n}}"))
                         }
                         String => (b.string(&held, 0), format!("\"{}\"", held.replace('\u{7}', "\\x07"))),
@@ -791,57 +791,33 @@ fn a_variable_without_a_name_is_not_printed() {
     let _ = b.print(list, &File::default(), ["", ""].into_iter(), None, None);
 }
 
-/// Raw JavaScript moves the columns after it, which a source map is not told:
-/// the unit is given up, as today. A span goes to the node a token is written
-/// for, through a `Some` that prints as its value.
+/// A position goes through a `Some` that prints as its value, and stays with
+/// a node whose print form is another.
 #[test]
-fn spans_go_to_what_has_a_token() {
-    use super::super::sourcemap::{Options, Spans};
-    use crate::js_ir::source_map::SourceMapMode;
+fn a_position_stays_with_its_node() {
     use oxc_span::{GetSpan, Span};
     let allocator = Allocator::default();
     let mut b = Builder::new(&allocator);
-    let path = std::path::Path::new("a.res");
-    let options = Options {
-        target: path,
-        source: path,
-        mode: SourceMapMode::Hidden,
-        sources_content: false,
-        source_root: "",
-        locations: Default::default(),
-    };
-    let spans = Spans::new(options.locations.clone(), path);
-    for (v, printed) in [(V::Raw, false), (V::Var, true)] {
-        let value = value(&mut b, v);
-        let statement = b.exp(value);
-        let mark = b.stage_mark();
-        b.stage(statement);
-        let list = b.list(mark);
-        let result = b.print(list, &File::default(), ["v0", "v1"].into_iter(), Some((&options, &spans)), None);
-        assert_eq!(result.is_ok(), printed, "{v:?}");
-        b.clear();
-    }
-
     let span = Span::new(3, 4);
     let mut located = value(&mut b, V::Some);
-    b.locate(&mut located, span).unwrap();
+    b.locate(&mut located, span);
     let Expression::ParenthesizedExpression(node) = &located.expr else { panic!("a `Some`") };
     assert_eq!(node.expression.span(), span);
-    for v in [V::Dot, V::Seq] {
+    for v in [V::Dot, V::Seq, V::Raw] {
         let mut value = value(&mut b, v);
-        assert_eq!(b.locate(&mut value, span), Err(Unsupported("source map: located compound expression")));
+        b.locate(&mut value, span);
+        assert_eq!(value.expr.span(), span);
     }
     let mut literal = b.plain(0, List::EMPTY);
-    b.locate(&mut literal, span).unwrap();
-    let written = b.write_arrow(&mut literal.expr, Arrow::Block(List::EMPTY));
-    assert_eq!(written, Err(Unsupported("source map: located compound expression")), "an arrow has no token");
+    b.locate(&mut literal, span);
+    b.write_arrow(&mut literal.expr, Arrow::Block(List::EMPTY));
+    assert_eq!(literal.expr.span(), span);
+    let mut literal = b.plain(0, List::EMPTY);
+    b.locate(&mut literal, span);
     let mut statement = b.declare(5, 0, Some(literal));
-    b.locate_statement(&mut statement, span).unwrap();
+    b.locate_statement(&mut statement, Span::new(6, 8));
     b.write_declaration(&mut statement.stmt, None, List::EMPTY);
-    assert_eq!(statement.stmt.span(), span, "the declaration has the statement's");
-    let value = b.reference(1, 0);
-    let mut statement = b.exp(value);
-    assert_eq!(b.locate_statement(&mut statement, span), Err(Unsupported("source map: statement without start token")));
+    assert_eq!(statement.stmt.span(), Span::new(6, 8), "the declaration has the statement's");
 }
 
 /// The print forms of a function literal; the row and the id stay.
@@ -855,7 +831,7 @@ fn a_function_literal_is_written_in_the_form_it_is_given() {
     let (row, id) = (literal.row, literal.expr.node_id());
     assert_eq!((row.payload, row.aux), (4, all | fun::DIRECTIVE));
     let body = b.literal_body(4);
-    b.write_method(&mut literal.expr, Some(6), body).unwrap();
+    b.write_method(&mut literal.expr, Some(6), body);
     assert_eq!((b.row(&literal.expr), literal.expr.node_id()), (row, id));
     let statement = b.declare(5, 0, Some(literal));
     let inside = "(v7, v8) {\n  \"use x\";\n  let v6 = this;\n  v0;\n  v0;\n}";
@@ -876,7 +852,7 @@ fn a_function_literal_is_written_in_the_form_it_is_given() {
     let inner = b.plain(1, List::EMPTY);
     let inner = b.optional(inner, None);
     let mut literal = b.plain(0, List::EMPTY);
-    b.write_arrow(&mut literal.expr, Arrow::Value(inner)).unwrap();
+    b.write_arrow(&mut literal.expr, Arrow::Value(inner));
     let statement = b.declare(5, 0, Some(literal));
     assert_eq!(text(&mut b, statement).unwrap(), "let v5 = () => (() => {});");
 }
@@ -1003,7 +979,7 @@ fn wide<'a>(b: &mut Builder<'a>, form: u8, n: usize) -> u64 {
             let body = effects(b, n);
             let mut literal = b.plain(b.nodes() as u32, body);
             let body = b.literal_body(literal.row.payload);
-            b.write_arrow(&mut literal.expr, Arrow::Block(body)).unwrap();
+            b.write_arrow(&mut literal.expr, Arrow::Block(body));
         }
     }
     b.steps - before
@@ -1130,7 +1106,7 @@ fn a_deep_nest_costs_its_levels() {
             list = b.literal_body(level);
             // The body goes into the node when it is written itself; here the
             // form is what is measured.
-            b.write_arrow(node.argument.as_mut().unwrap(), Arrow::Block(List::EMPTY)).unwrap();
+            b.write_arrow(node.argument.as_mut().unwrap(), Arrow::Block(List::EMPTY));
             b.stage(statement);
             let taken = b.list(mark);
             b.take(taken, 0);
