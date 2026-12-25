@@ -1492,15 +1492,6 @@ pub(crate) enum PathNames {
     ModuleType,
 }
 
-/// Which path-bearing type nodes `rewrite_type_paths_in_place` rewrites,
-/// besides `Tconstr` and `Tpackage` paths (always rewritten).
-#[derive(Clone, Copy)]
-pub(crate) struct TypePathRewriteSites {
-    /// Rewrite a `Tvariant` row's `row_name` path and visit its arguments
-    /// (before `row_more`), as `Subst.typexp` does (compiler/ml/subst.ml:226-231).
-    pub(crate) row_name: bool,
-}
-
 /// Rewrite type paths in place over the graph rooted at `ty_ref`.
 ///
 /// `rewrite` returns `Some(new_path)` to replace a path, and is told what the
@@ -1509,7 +1500,6 @@ pub(crate) struct TypePathRewriteSites {
 pub(crate) fn rewrite_type_paths_in_place(
     ctx: &crate::types::context::TypeContext,
     ty_ref: TypeExprRef,
-    sites: TypePathRewriteSites,
     visited: &mut HashSet<TypeExprRef>,
     rewrite: &mut impl FnMut(&Path, PathNames) -> Option<Path>,
 ) {
@@ -1536,59 +1526,58 @@ pub(crate) fn rewrite_type_paths_in_place(
                 );
             }
             for arg in ctx.type_list(args).iter() {
-                rewrite_type_paths_in_place(ctx, arg, sites, visited, rewrite);
+                rewrite_type_paths_in_place(ctx, arg, visited, rewrite);
             }
         }
         TypeDesc::Tarrow { args, ret } => {
             for arg in ctx.type_args(args).iter() {
-                rewrite_type_paths_in_place(ctx, arg.typ, sites, visited, rewrite);
+                rewrite_type_paths_in_place(ctx, arg.typ, visited, rewrite);
             }
-            rewrite_type_paths_in_place(ctx, *ret, sites, visited, rewrite);
+            rewrite_type_paths_in_place(ctx, *ret, visited, rewrite);
         }
         TypeDesc::Ttuple(types) => {
             for ty in ctx.type_list(types).iter() {
-                rewrite_type_paths_in_place(ctx, ty, sites, visited, rewrite);
+                rewrite_type_paths_in_place(ctx, ty, visited, rewrite);
             }
         }
         TypeDesc::Tlink(ty) | TypeDesc::Tsubst(ty) => {
-            rewrite_type_paths_in_place(ctx, *ty, sites, visited, rewrite);
+            rewrite_type_paths_in_place(ctx, *ty, visited, rewrite);
         }
         TypeDesc::Tpoly { body, vars } => {
-            rewrite_type_paths_in_place(ctx, *body, sites, visited, rewrite);
+            rewrite_type_paths_in_place(ctx, *body, visited, rewrite);
             for var in ctx.type_list(vars).iter() {
-                rewrite_type_paths_in_place(ctx, var, sites, visited, rewrite);
+                rewrite_type_paths_in_place(ctx, var, visited, rewrite);
             }
         }
         TypeDesc::Tobject { fields, .. } => {
-            rewrite_type_paths_in_place(ctx, *fields, sites, visited, rewrite);
+            rewrite_type_paths_in_place(ctx, *fields, visited, rewrite);
         }
         TypeDesc::Tfield { typ, rest, .. } => {
-            rewrite_type_paths_in_place(ctx, *typ, sites, visited, rewrite);
-            rewrite_type_paths_in_place(ctx, *rest, sites, visited, rewrite);
+            rewrite_type_paths_in_place(ctx, *typ, visited, rewrite);
+            rewrite_type_paths_in_place(ctx, *rest, visited, rewrite);
         }
         TypeDesc::Tvariant(row) => {
             let row = &ctx.row_desc(row);
-            if sites.row_name
-                && let Some((name_path, name_args)) = &row.row_name
-            {
+            // subst.ml:226-231: the name of the row, then its arguments.
+            if let Some((name_path, name_args)) = &row.row_name {
                 if let Some(rewritten) = rewrite(name_path, PathNames::Type) {
                     let mut new_row = row.clone();
                     new_row.row_name = Some((rewritten, name_args.clone()));
                     ctx.set_desc(ty_ref, TypeDesc::Tvariant(ctx.new_row_desc(new_row)));
                 }
                 for arg in name_args {
-                    rewrite_type_paths_in_place(ctx, *arg, sites, visited, rewrite);
+                    rewrite_type_paths_in_place(ctx, *arg, visited, rewrite);
                 }
             }
-            rewrite_type_paths_in_place(ctx, row.row_more, sites, visited, rewrite);
+            rewrite_type_paths_in_place(ctx, row.row_more, visited, rewrite);
             for (_, field) in &row.row_fields {
                 match field {
                     RowField::Rpresent(Some(ty)) => {
-                        rewrite_type_paths_in_place(ctx, *ty, sites, visited, rewrite);
+                        rewrite_type_paths_in_place(ctx, *ty, visited, rewrite);
                     }
                     RowField::Reither { types, .. } => {
                         for ty in types {
-                            rewrite_type_paths_in_place(ctx, *ty, sites, visited, rewrite);
+                            rewrite_type_paths_in_place(ctx, *ty, visited, rewrite);
                         }
                     }
                     _ => {}
@@ -1607,7 +1596,7 @@ pub(crate) fn rewrite_type_paths_in_place(
                 );
             }
             for arg in ctx.type_list(args).iter() {
-                rewrite_type_paths_in_place(ctx, arg, sites, visited, rewrite);
+                rewrite_type_paths_in_place(ctx, arg, visited, rewrite);
             }
         }
         TypeDesc::Tvar(..) | TypeDesc::Tunivar(..) | TypeDesc::Tnil => {}
@@ -1640,9 +1629,6 @@ fn rewrite_module_prefix_in_type(
     rewrite_type_paths_in_place(
         ctx,
         ty_ref,
-        TypePathRewriteSites {
-            row_name: false,
-        },
         visited,
         &mut |path, _| {
             let rewritten = rewrite_module_path_prefix(path, old_param, new_prefix);
@@ -2198,9 +2184,6 @@ fn rewrite_module_aliases_in_type(
     rewrite_type_paths_in_place(
         ctx,
         ty_ref,
-        TypePathRewriteSites {
-            row_name: false,
-        },
         visited,
         &mut |path, _| {
             let rewritten = rewrite_module_path_prefix_with_aliases(path, old_param, arg_aliases);
