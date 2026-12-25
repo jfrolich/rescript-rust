@@ -6019,8 +6019,27 @@ fn check_well_founded_decl(
 
 /// The ill-formed abbreviation checks of `Typedecl.transl_type_decl`
 /// (typedecl.ml:1550-1570): all manifests, then all declarations, then
-/// `check_abbrev_recursion`.
+/// `check_abbrev_recursion`. When an expansion had no end, the group is cyclic,
+/// whatever these found: the types they compared are not expanded.
 fn check_type_declaration_abbrev_cycles(
+    ctx: &crate::types::context::TypeContext,
+    env: &Env,
+    ids: &[Ident],
+    parser_decls: &[crate::parser::ast::TypeDeclaration],
+    internal_decls: &[crate::types::TypeDeclaration],
+) -> TypeModResult<()> {
+    let checked = check_abbrev_cycles_of_group(ctx, env, ids, parser_decls, internal_decls);
+    match (ids, parser_decls) {
+        ([id, ..], [parser_decl, ..]) if ctx.expansion_has_no_end() => Err(TypeModError::RecursiveAbbrev {
+            loc: parser_decl.ptype_loc,
+            name: id.name().to_string(),
+        }),
+        _ => checked,
+    }
+}
+
+/// The checks of [`check_type_declaration_abbrev_cycles`].
+fn check_abbrev_cycles_of_group(
     ctx: &crate::types::context::TypeContext,
     env: &Env,
     ids: &[Ident],
@@ -6058,12 +6077,6 @@ fn check_type_declaration_abbrev_cycles(
             &should_check_path,
             &find_decl,
         )?;
-    }
-    if let (true, [id, ..], [parser_decl, ..]) = (ctx.expansion_has_no_end(), ids, parser_decls) {
-        return Err(TypeModError::RecursiveAbbrev {
-            loc: parser_decl.ptype_loc,
-            name: id.name().to_string(),
-        });
     }
     Ok(())
 }

@@ -13459,9 +13459,11 @@ let f = (d: dict<bool>, x: [#x | #y(bool) | #z], n: bool) => switch (d, x) {
 
     /// Expansions that need each other without a head that comes back: the
     /// group is refused where the stack of a build worker ends, and the build
-    /// goes on. OCaml's compiler ends with `Stack overflow`.
+    /// goes on. OCaml's compiler ends with `Stack overflow` after 8 s, so the
+    /// text is our own: that of a cycle, not of the types half expanded.
     #[test]
     fn expansions_inside_each_other_without_end_are_refused() {
+        let start = std::time::Instant::now();
         let (_, message) = std::thread::Builder::new()
             .stack_size(256 << 20)
             .spawn(|| {
@@ -13470,7 +13472,8 @@ let f = (d: dict<bool>, x: [#x | #y(bool) | #z], n: bool) => switch (d, x) {
             .unwrap()
             .join()
             .unwrap();
-        assert!(message.contains("cycl"), "{message}");
+        assert_eq!(message, "The type abbreviation t0 is cyclic");
+        assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
     }
 
     /// The same with a cycle longer than any fixed number of heads.
