@@ -812,7 +812,7 @@ fn a_position_stays_with_its_node() {
     let mut call = value(&mut b, V::Dot);
     b.locate(&mut call, span);
     assert_eq!(call.expr.span(), span);
-    let mut arrow = b.plain(1, List::EMPTY);
+    let mut arrow = b.plain(2, List::EMPTY);
     b.locate(&mut arrow, span);
     b.write_arrow(&mut arrow.expr, Arrow::Block(List::EMPTY));
     let mut statement = b.exp(call);
