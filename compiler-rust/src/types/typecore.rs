@@ -13577,7 +13577,7 @@ fn type_function_nary(
         }
         let mut opt_param = None;
         if let Some(default_binding) = default_binding {
-            let let_env = body_env.clone();
+            let let_env = ctx.store_typed_env(&body_env);
             // typecore.ml:4078-4080: `type_let ~optional_default:true`.
             let (typed_bindings, next_env, let_unpacks) = type_let_bindings(
                 tctx,
@@ -13662,7 +13662,8 @@ fn type_function_nary(
             None,
         )?;
     }
-    for (typed_bindings, _let_env) in default_lets.into_iter().rev() {
+    // typecore.ml:4178-4190. `exp_env` answers questions about the body's type.
+    for (typed_bindings, let_env) in default_lets.into_iter().rev() {
         let body_type = typed_body.exp_type;
         typed_body = Expression::new(
             ExpressionDesc::Texp_let(
@@ -13672,7 +13673,7 @@ fn type_function_nary(
             ),
             loc,
             body_type,
-            EnvRef(0),
+            let_env,
         );
     }
 
