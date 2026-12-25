@@ -17,7 +17,7 @@ use crate::js_ir::arena::{
     Stmt, StmtKind, StringClauseInfo, VarDecl,
 };
 use crate::js_ir::build::{exp as JE, expression_has_no_side_effects, stmt as JS};
-use crate::js_ir::op::{IdentInfo, Kind, MutableFlag, Number, PropertyName, UsedStats};
+use crate::js_ir::op::{IdentInfo, Kind, MutableFlag, Number, PropertyName};
 use crate::js_ir::{
     BinOp, CallArity, CallInfo, CallKind, ForDirection, ModuleId, ModulePathResolver,
 };
@@ -73,15 +73,6 @@ pub(crate) enum OutputFinished {
     True,
     False,
     Dummy,
-}
-
-/// Who reads the JS globals that bindings shadow through `globalThis`: the
-/// external-shadow pass after the binding passes (`Pass`), or the backend
-/// lowering, which decided it already (`Decided`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ExternalShadow {
-    Pass,
-    Decided,
 }
 
 /// A `Js_output.t` whose value is `None`: what OCaml's statement
@@ -684,7 +675,7 @@ impl LambdaCompiler {
     /// same tests: what both sides of the gate run.
     #[cfg(test)]
     pub(crate) fn bir_passes_oracle(&mut self, deps: DepsProgram) -> DepsProgram {
-        self.finish_spliced_output(deps, &AHashSet::new(), ExternalShadow::Pass)
+        self.finish_spliced_output(deps, &AHashSet::new())
     }
 
     /// The program the new lowering's coercion describes, for the same tests.
@@ -864,6 +855,18 @@ impl LambdaCompiler {
             Default::default()
         };
         let root = drop_toplevel_pure_sequence_heads(&mut a, root);
+        self.compile_simplified::<CHECK>(a, root, possible_required_modules)
+    }
+
+    /// The program of the simplified term `root`, and with `CHECK` that of the
+    /// new lowering beside it. `awaited_units` and `assignable` are those of
+    /// the term.
+    pub(crate) fn compile_simplified<const CHECK: bool>(
+        &mut self,
+        mut a: LamArena,
+        root: Lam,
+        possible_required_modules: AHashSet<ModuleId>,
+    ) -> (DepsProgram, Option<crate::bir::shadow::LowerCheck>) {
         // OCaml's `Ext_ident.create` allocations in lam_compile.ml share the
         // same global `Ident.currentstamp` as the Lambda identifiers entering
         // this phase. See compiler/core/lam_compile.ml:60, 771-782, 911 and
@@ -898,12 +901,10 @@ impl LambdaCompiler {
             drop(a);
             let shadow_side_effect = if CHECK { side_effect.clone() } else { None };
             let deps = self.coerce_lowered_output(j, compiled, side_effect);
-            // C:828: the flatten pass of the backend in use, then its
-            // tail-call pass, then its record-rest pass. The gate's `before`
-            // is its program after these and the pass that replaces the
-            // reads of blocks and marks the dead declarations: the lowering
-            // does all of it itself (`bir/lower/seal.rs`, `splice.rs`,
-            // `rest.rs`, `project.rs`).
+            // C:828: the passes of the backend in use. The lowering does
+            // all of it itself (`bir/lower/seal.rs`, `splice.rs`, `rest.rs`,
+            // `project.rs`, `globals.rs`, `shake.rs`): the gate compares the
+            // two programs that are printed.
             let deps = {
                 let _phase = info_span!("compiler.js_pass_flatten").entered();
                 apply_js_flatten_pass(deps)
@@ -920,59 +921,47 @@ impl LambdaCompiler {
                 let _phase = info_span!("compiler.js_pass_flatten_mark_dead").entered();
                 apply_js_flatten_and_mark_dead_pass(deps, &self.assignable, self.jsx_preserve)
             };
-            let before = CHECK.then(|| deps.clone());
             let asked = if CHECK {
                 crate::bir::shadow::first_entries(&self.asked.log)
             } else {
                 vec![]
             };
-            let deps = self.finish_spliced_output(deps, &possible_required_modules, ExternalShadow::Pass);
+            let deps = self.finish_spliced_output(deps, &possible_required_modules);
             let checked = candidate.map(|candidate| match candidate {
                 Ok(candidate) => {
-                    let crate::bir::shadow::LowerCandidate { arena: j, block, exports, reservations, registered_modules, asked_modules, mut stats, decisions, unsealed, qualified, names } = candidate;
+                    let crate::bir::shadow::LowerCandidate { arena: j, block, exports, reservations, asked_modules, mut stats, decisions, unsealed, qualified, names } = candidate;
                     // The lowering extracted, coerced and resolved the
                     // exports (bir/lower/export.rs): no legacy export code.
                     let unsealed = coerced_program(unsealed.program.arena, unsealed.program.block, exports.clone(), reservations.clone(), None);
-                    let mut new_before = coerced_program(j, block, exports, reservations, shadow_side_effect);
+                    let mut new = coerced_program(j, block, exports, reservations, shadow_side_effect);
+                    new.modules = names.imports;
                     // THREE_TREES 11.4, "T5 part B as redesigned" (d): the
                     // naming log's names against the pass on the same
-                    // program, its module list filled in. Counted in the
-                    // report; the names are not printed.
-                    new_before.modules = names.imports;
+                    // program. Counted in the report; the names are not
+                    // printed.
                     let resolver = self.module_path_resolver.clone().unwrap_or_else(|| {
                         ModulePathResolver::from_compile_options(None, None, None, None, None, None, false)
                     });
-                    match crate::emit::compare_with_pass(&names.printed, &names.idents, &names.modules, &names.free, &new_before, &resolver, self.jsx_preserve) {
+                    match crate::emit::compare_with_pass(&names.printed, &names.idents, &names.modules, &names.free, &new, &resolver, self.jsx_preserve) {
                         Ok(compared) => {
                             stats.names = compared;
                             stats.names_compared = 1;
                         }
                         Err(_) => stats.names_uncompared = 1,
                     }
-                    new_before.modules = vec![];
-                    let asked = [asked, registered_modules[..asked_modules].to_vec()];
-                    self.asked.log = registered_modules;
-                    // THREE_TREES 11.4, "T5 design": the lowering decided
-                    // which references to JavaScript globals are shadowed;
-                    // the new side writes them and runs no external-shadow
-                    // pass. "T6u: the seal": its statements are flattened
-                    // by the seal, and it runs no flatten pass.
-                    let mut spliced = new_before.clone();
-                    crate::bir::bridge_j::qualify(&mut spliced, &qualified);
+                    // Which references to JavaScript globals are shadowed.
+                    crate::bir::bridge_j::qualify(&mut new, &qualified);
+                    if new.side_effect.is_none() {
+                        new.side_effect = required_module_side_effect_reason(self.module_path_resolver.as_ref(), &new.modules);
+                    }
                     // The decisions of the splice against those of the
                     // tail-call pass on the program that pass would
                     // receive. Counted in the report.
                     stats.decisions = crate::bir::shadow::compare_decisions(&decisions, &apply_js_flatten_pass(unsealed).program);
-                    let new_after = self.finish_spliced_output(
-                        spliced,
-                        &possible_required_modules,
-                        ExternalShadow::Decided,
-                    );
                     crate::bir::shadow::LowerCheck::Supported(Box::new(crate::bir::shadow::LowerPair {
                         stats,
-                        before: [before.expect("check capture"), new_before],
-                        after: [deps.clone(), new_after],
-                        asked,
+                        programs: [deps.clone(), new],
+                        asked: [asked, asked_modules],
                         locations: self.source_map_enabled.then(|| std::sync::Arc::new(self.lam_locs.clone())),
                     }))
                 }
@@ -1061,19 +1050,16 @@ impl LambdaCompiler {
     }
 
     /// The passes after the one that marks the dead declarations, and the
-    /// dependency tail. The new
-    /// side of the gate enters here with `ExternalShadow::Decided`: its
-    /// references to shadowed globals were decided by the lowering.
+    /// dependency tail.
     fn finish_spliced_output(
         &mut self,
         mut deps: DepsProgram,
         possible_required_modules: &AHashSet<ModuleId>,
-        external_shadow: ExternalShadow,
     ) -> DepsProgram {
         // After the passes that add bindings, so that a JS global read in one
         // of them, as in `let t_0 = t_0`, is not captured by the binding
         // (lam_compile_main.ml, `compile`).
-        if external_shadow == ExternalShadow::Pass {
+        {
             let _phase = info_span!("compiler.js_pass_external_shadow").entered();
             deps = apply_external_shadow_pass(deps);
         }
@@ -6648,7 +6634,7 @@ fn module_side_effect_reason(a: &LamArena, lam: Lam) -> Option<String> {
         .or_else(|| (!lam_analysis::no_side_effects(a, result)).then(String::new))
 }
 
-fn required_module_side_effect_reason(
+pub(crate) fn required_module_side_effect_reason(
     module_path_resolver: Option<&ModulePathResolver>,
     modules: &[ModuleId],
 ) -> Option<String> {
@@ -6690,7 +6676,7 @@ pub(crate) fn lambda_has_exit(a: &LamArena, lam: Lam) -> bool {
 
 impl LambdaCompiler {}
 
-fn runtime_module_id(module_name: &str) -> ModuleId {
+pub(crate) fn runtime_module_id(module_name: &str) -> ModuleId {
     ModuleId {
         id: Ident::create_persistent(module_name),
         kind: Kind::Runtime,
@@ -6716,22 +6702,11 @@ fn collect_modules_from_js_statement(j: &JsArena, stmt: Stmt, modules: &mut Ocam
     let list = |b, m: &mut OcamlModuleSet| collect_modules_from_js_list(j, b, m);
     match j.sk(stmt) {
         StmtKind::Block(block) => list(block, modules),
+        // A declaration that is not printed counts too: OCaml imports what it
+        // names (js_fold_basic.ml:31-49 reads every declaration).
         StmtKind::Variable(v) => {
-            let decl = j.var(v);
-            match decl.ident_info.used_stats {
-                UsedStats::DeadPure => {}
-                UsedStats::DeadNonPure => {
-                    if let Some(value) = decl.value
-                        && !matches!(j.ek(value), ExprKind::Var(_) | ExprKind::Qualified(_))
-                    {
-                        collect_modules_from_js_expression(j, value, modules);
-                    }
-                }
-                _ => {
-                    if let Some(value) = decl.value {
-                        collect_modules_from_js_expression(j, value, modules);
-                    }
-                }
+            if let Some(value) = j.var(v).value {
+                collect_modules_from_js_expression(j, value, modules);
             }
         }
         StmtKind::Exp(expr) | StmtKind::Throw(expr) | StmtKind::Return(expr) => {

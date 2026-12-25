@@ -23,6 +23,7 @@ const LIMIT: u32 = 1 << 16;
 /// Which expansion a type was met in: the type that was expanded (`cpath`),
 /// and the expansion around that one (the rest of `prev_exp`).
 #[derive(Clone, Copy)]
+#[repr(C)]
 struct Expansion {
     of: u32,
     around: u32,
@@ -211,4 +212,12 @@ fn is_within(
         within = expansion.around;
     }
     Some(false)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn sizes() {
+        assert_eq!(std::mem::size_of::<super::Expansion>(), 8);
+    }
 }

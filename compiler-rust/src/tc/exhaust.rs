@@ -2,6 +2,17 @@
 //! 88): which values no case matches, and which cases match nothing. R5b-4 owns
 //! the file; until it is built both functions decline.
 
+pub(crate) mod check;
+pub(crate) mod matrix;
+pub(crate) mod print;
+
+#[cfg(test)]
+mod compare_tests;
+#[cfg(test)]
+mod generate;
+#[cfg(test)]
+mod matrix_tests;
+
 use super::graph::Ty;
 use super::walk::Walker;
 use super::{Declined, Stop};

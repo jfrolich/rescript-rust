@@ -912,7 +912,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             });
         }
         self.coercion.steps += 1;
-        !self.with_row_mut(row, |js, a, handle| js.effect_free(a, handle))
+        !self.with_row_mut(row, |js, a, handle| js.effect_free(a, handle, |_, _| false))
     }
 
     /// The last row plus one with a top-level effect, read once per unit
@@ -1987,8 +1987,8 @@ mod tests {
             .arena
             .validate(Some(lowered.program.root))
             .unwrap();
-        let exported = crate::bir::bridge_j::export_js(&lowered.program).unwrap();
-        let new_before = LambdaCompiler::bir_coerced_program(
+        let crate::bir::bridge_j::Exported { program: exported, qualified } = crate::bir::bridge_j::export_lowered(&lowered.program).unwrap();
+        let mut new = LambdaCompiler::bir_coerced_program(
             exported.program.arena,
             exported.program.block,
             lowered.coerced.exports.clone(),
@@ -1997,19 +1997,17 @@ mod tests {
         let mut a = a;
         let mut compiler = LambdaCompiler::new();
         let before = compiler.bir_export_oracle(&mut a, root);
-        // The lowering seals and splices its lists, replaces the reads of
-        // its blocks and marks its dead declarations: the legacy program is
-        // compared after its passes for those, and both run the passes after
-        // them, as the gate does.
+        crate::bir::bridge_j::qualify(&mut new, &qualified);
+        new.modules = lowered.modules.iter().map(|import| lowered.program.arena.pools.j_modules[import.index()].clone()).collect();
+        new.side_effect = crate::lambda::lam_compile::required_module_side_effect_reason(None, &new.modules);
+        // `text`, what the tests read, is the program before its unused
+        // statements are removed; the comparison is of what is printed.
         let before = crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass(before);
         let before = crate::lambda::js_pass_tailcall_inline::apply_js_tailcall_inline_pass(before, &Default::default());
         let before = crate::lambda::js_pass_record_rest::apply_js_record_rest_pass(before);
         let before = crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_and_mark_dead_pass(before, &Default::default(), false);
         let text = print(&before);
-        assert_eq!(print(&new_before), text, "before the passes");
-        let after = compiler.bir_passes_oracle(before);
-        let new_after = compiler.bir_passes_oracle(new_before);
-        assert_eq!(print(&new_after), print(&after), "after the passes");
+        assert_eq!(print(&new), print(&compiler.bir_passes_oracle(before)));
         (lowered.coerced.arms, text)
     }
     fn function(a: &mut LamArena, stamp: i32) -> Lam {

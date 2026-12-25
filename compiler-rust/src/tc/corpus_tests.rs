@@ -32,13 +32,13 @@ use std::sync::Arc;
 
 /// The texts of a unit: its implementation, its interface.
 #[derive(Clone, Default)]
-struct Unit {
-    implementation: Option<String>,
-    interface: Option<String>,
+pub(super) struct Unit {
+    pub implementation: Option<String>,
+    pub interface: Option<String>,
 }
 
 /// The `.res` and `.resi` files below `directory`, by module name.
-fn units_below(directory: &Path, units: &mut BTreeMap<String, Unit>) {
+pub(super) fn units_below(directory: &Path, units: &mut BTreeMap<String, Unit>) {
     let mut entries: Vec<_> = std::fs::read_dir(directory)
         .unwrap_or_else(|error| panic!("{}: {error}", directory.display()))
         .map(|entry| entry.unwrap().path())
@@ -70,7 +70,7 @@ fn units_below(directory: &Path, units: &mut BTreeMap<String, Unit>) {
 
 /// The units, each after those whose name its text has: a superset of what it
 /// reads. A cycle of such names is cut where it closes.
-fn in_order(units: &BTreeMap<String, Unit>) -> Vec<String> {
+pub(super) fn in_order(units: &BTreeMap<String, Unit>) -> Vec<String> {
     fn visit(
         name: &str,
         units: &BTreeMap<String, Unit>,
@@ -824,7 +824,7 @@ impl Corpus {
     }
 }
 
-fn repository() -> &'static Path {
+pub(super) fn repository() -> &'static Path {
     Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/.."))
 }
 
