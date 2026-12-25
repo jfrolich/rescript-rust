@@ -29991,6 +29991,19 @@ after 1, 2, 4, ... expansions (`HeadCycle`). There is no limit on the length of
 a chain: a cycle of `c` heads after `t` expansions is found within
 `2 * max(t + 1, c) + c`.
 
+In the walk of `check_regular` a use can bind its argument to a type with the
+next use, without a head that comes back:
+
+```rescript
+type rec t0<'p> = t1<'x> constraint 'p = 'x
+and t1<'p> = 'x constraint 'p = (int, t1<'x>)
+```
+
+OCaml's walk does not end, or ends with `Stack overflow`. Ours measures its
+stack and refuses the group as cyclic at 200 of a build worker's 256 MB, where
+it would end the whole build. No number of expansions is a limit: a group that
+ends within the stack is accepted.
+
 The new checker refuses the same group with "The type abbreviation t2 is
 cyclic", at `t2`, which is OCaml's answer for `t2 = t1<t2>`
 (`a_constraint_that_leads_back_is_cyclic` in `r5a8_tests.rs`). It also refuses
@@ -30359,9 +30372,11 @@ does not come to the dict pattern, both give the example:
   2^n times below `n` operators nested to the right. The new checker types it once
   and warns once. `1 + (1 + (1 + switch x { | Some(_) => 1 }))` gives warning 8
   eight times in OCaml.
-- **N-4, a deprecated constant constructor of a match warns once.** OCaml types a
-  constant constructor again when it checks which cases are unused, and reports its
-  deprecation a second time at the same place. With `Old.v` of `@deprecated B(int)`,
+- **N-4, a deprecated constructor of a case warns once at the case.** OCaml types the
+  pattern of a case again when it checks which cases are unused, and reports the
+  deprecation of its constructor a second time at the same place. What the new
+  checker does repeat, as OCaml, is what has no place there: a deprecated
+  constructor below that one, and a literal of an exception (warning 52). With `Old.v` of `@deprecated B(int)`,
   `@deprecated D` and others, `switch (x: Old.v) { | B(_) => 1 | D => 2 | _ => 3 }`
   gives 3 warnings in OCaml, 2 of them for `D`, and 2 in today's checker and in the
   new one.

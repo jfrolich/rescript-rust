@@ -953,7 +953,7 @@ pub(crate) fn old_judge_in(registry: &ModuleRegistry, text: &str) -> Verdict {
     }
 }
 
-fn old_options() -> CompilerOptions {
+pub(crate) fn old_options() -> CompilerOptions {
     CompilerOptions {
         check_only: true,
         nopervasives: true,
@@ -1014,7 +1014,16 @@ pub(crate) fn todays_answer_opened(
     opens: &[String],
     text: &str,
 ) -> Result<String, String> {
-    let unit = todays_unit(registry, &opening(opens), text)?;
+    todays_answer_with(registry, &opening(opens), text)
+}
+
+/// [`todays_answer`] with the options given.
+pub(crate) fn todays_answer_with(
+    registry: &ModuleRegistry,
+    options: &CompilerOptions,
+    text: &str,
+) -> Result<String, String> {
+    let unit = todays_unit(registry, options, text)?;
     let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
     let old = internalize_pers_struct(unit, &ctx);
     Ok(crate::types::canonical_sig::canonical_signature(
@@ -2385,6 +2394,7 @@ impl NewSide {
             Ok(()) => Verdict::Accepted(self.signature(unit.items)),
             Err(Stop::Error) => Verdict::Rejected,
             Err(Stop::Declined(reason)) => Verdict::Declined(reason),
+            Err(Stop::General) => unreachable!("no derived item"),
         };
         self.reset();
         verdict

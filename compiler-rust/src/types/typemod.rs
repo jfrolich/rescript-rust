@@ -1164,9 +1164,7 @@ fn primitive_description_from_value_decl(
 /// relative path through the value its module exports. O(1).
 fn no_cross_module_inline(prim: &crate::types::PrimitiveDescription) -> bool {
     use crate::types::decl::PrimKind;
-    use crate::types::external_ffi_types::{ExternalFfi, is_relative};
-    matches!(&prim.prim_kind, PrimKind::KindExternal(spec)
-        if matches!(&**spec, ExternalFfi::FfiBs(_, _, decl) if is_relative(decl, &prim.prim_name)))
+    matches!(&prim.prim_kind, PrimKind::KindExternal(spec) if spec.is_relative(&prim.prim_name))
 }
 
 /// The kind of an external declared in a signature (typedecl.ml
@@ -1292,7 +1290,7 @@ fn check_resolved_external(
         }
     };
     match &vd.pval_prim {
-        Some(PrimitiveRepr::PrimName(name)) if arena.get_string(*name) == INLINE_CONST_PRIM => {
+        Some(prim) if prim.has_reserved_name(arena) => {
             Err(TypeModError::ReservedInlinePrimitive { loc: vd.pval_loc })
         }
         Some(PrimitiveRepr::PrimFfi { warnings, .. }) => {
@@ -1313,10 +1311,6 @@ fn check_resolved_external(
         _ => Ok(()),
     }
 }
-
-/// `Ast_external_mk.inline_const_prim`: the primitive of an `@inline`
-/// constant's declaration.
-const INLINE_CONST_PRIM: &str = "#rescript-inline";
 
 fn decl_attrs_to_parser_attrs(
     arena: &ParseArena,
@@ -5630,8 +5624,15 @@ fn type_abbrev_path_to_check(path: &Path, ids: &[Ident]) -> bool {
     }
 }
 
+/// The stack [`check_type_abbrev_recursion_regular`] may take. A build worker has
+/// 256 MB (`pools::STACK_SIZE` in rewatch) and `bsc` 512; the rest is for the
+/// modules around the declaration, and for what the walk calls.
+const REGULAR_STACK: usize = 200 << 20;
+
 /// The declaration whose abbreviation recursion is checked for regularity.
 struct AbbrevRecursionCheck<'a> {
+    /// The address of a local of the function that starts the walk.
+    stack_start: usize,
     ctx: &'a crate::types::context::TypeContext,
     env: &'a Env,
     loc: LocIdx,
@@ -5647,6 +5648,10 @@ struct AbbrevRecursionCheck<'a> {
 /// the declared type below `ty` repeats its parameters. One visit a node, one
 /// [`crate::types::ctype::equal`] an occurrence and one instance of its
 /// declaration an expanded use.
+///
+/// The instance of a constraint can bind an argument to a type with a new use,
+/// which is walked next, without end: OCaml's walk does not end either, or
+/// overflows its stack. The group is refused as cyclic at [`REGULAR_STACK`].
 fn check_type_abbrev_recursion_regular(
     check: &AbbrevRecursionCheck<'_>,
     current_path: &Path,
@@ -5654,7 +5659,14 @@ fn check_type_abbrev_recursion_regular(
     ty: TypeExprRef,
     visited: &mut HashSet<TypeExprRef>,
 ) -> TypeModResult<()> {
+    if check.stack_start.abs_diff(std::ptr::from_ref(&ty).addr()) > REGULAR_STACK {
+        return Err(TypeModError::RecursiveAbbrev {
+            loc: check.loc,
+            name: check.target_path.name(),
+        });
+    }
     let AbbrevRecursionCheck {
+        stack_start: _,
         ctx,
         env,
         loc,
@@ -5772,6 +5784,7 @@ fn check_type_declaration_abbrev_recursion(
         manifest,
     );
     let check = AbbrevRecursionCheck {
+        stack_start: std::ptr::from_ref(&args).addr(),
         ctx,
         env,
         loc,

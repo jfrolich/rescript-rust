@@ -120,9 +120,10 @@ pub struct Possible {
     vars: Vec<Ty>,
     parts: Vec<Part>,
     choices: Vec<Choice>,
-    /// The pattern asked for, and its place; no pattern below it has one
-    /// (`Conv.mkpat`, compiler/ml/parmatch.ml:1952).
-    root: [u32; 2],
+    /// The pattern of a case, which is typed at the case's place, where it has said
+    /// already that its constructor is deprecated; else [`NONE`]. No other pattern has a
+    /// place (`Conv.mkpat`, compiler/ml/parmatch.ml:1952).
+    case: u32,
 }
 
 impl Possible {
@@ -146,7 +147,7 @@ impl Possible {
             vars,
             parts,
             choices,
-            root: _,
+            case: _,
         } = self;
         goals.clear();
         done.clear();
@@ -204,8 +205,8 @@ impl<'a> Walker<'a> {
     /// compiler/ml/parmatch.ml:2005-2011).
     ///
     /// The warnings of the constructors it types stay, whatever comes of it: 3 for a
-    /// deprecated one, at `loc` for the pattern itself and without a place below it,
-    /// and 52 (1561-1583). (R5b-6, decision 139)
+    /// deprecated one and 52 (1561-1583), without a place. OCaml's second 3 at the
+    /// place of a case is left out (CHECKER_DEPARTURES.md, N-4). (R5b-6, decision 139)
     ///
     /// Cost: 1 step a goal, two or three goals a pattern, and what a pattern asks
     /// of its type; as many times as OCaml tries the parts of the or-patterns it
@@ -217,9 +218,11 @@ impl<'a> Walker<'a> {
         expected: Ty,
         explode: u32,
         mode: PossibleMode,
-        loc: u32,
     ) -> Result<Option<u32>, Stop> {
-        self.w.possible.root = [pat, loc];
+        self.w.possible.case = match mode {
+            PossibleMode::Normal => NONE,
+            PossibleMode::SplitOr => pat,
+        };
         let passive = std::mem::replace(&mut self.annot.c.extras.passive_variants, true);
         let level = self.annot.c.g.level;
         let mut at = At {
@@ -644,10 +647,8 @@ impl<'a> Walker<'a> {
     #[cold]
     fn warn_again(&mut self, pat: u32, row: Pat, flags: u32) {
         let none = LocIdx::none().0;
-        if flags & MEMBER_WARNS != 0 {
-            let [root, loc] = self.w.possible.root;
-            let loc = if pat == root { loc } else { none };
-            self.warn(WarningKind::DeprecatedMember, loc, row.a);
+        if flags & MEMBER_WARNS != 0 && pat != self.w.possible.case {
+            self.warn(WarningKind::DeprecatedMember, none, row.a);
         }
         if flags & MEMBER_LITERAL != 0 && row.len == 1 {
             let argument = self.converted(self.w.pats.lists[row.first as usize]);

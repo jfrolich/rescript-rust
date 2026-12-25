@@ -784,6 +784,7 @@ impl<'a> Walker<'a> {
                     | BinderKind::Alias
                     | BinderKind::Index
                     | BinderKind::External
+                    | BinderKind::RelativeExternal
                     | BinderKind::Type
                     | BinderKind::Module
                     | BinderKind::ModuleAlias
@@ -1079,7 +1080,14 @@ impl<'a> Walker<'a> {
                 self.first(key, table, lid.loc.0, warns)?
             }
         };
-        let member = self.member(chosen.owner, chosen.position)?;
+        self.used_constructor(chosen, usage, loc)
+    }
+
+    /// The constructor chosen: its use and, at `loc`, its deprecation
+    /// ([`Walker::constructor`]). [`Walker::member`] and at most 1 step.
+    pub fn used_constructor(&mut self, chosen: Chosen, usage: u8, loc: u32) -> Result<u32, Stop> {
+        let owner = chosen.owner;
+        let member = self.member(owner, chosen.position)?;
         if chosen.binder != NONE {
             self.annot.scopes.mark(Binder(chosen.binder), usage);
         }
@@ -1124,7 +1132,7 @@ impl<'a> Walker<'a> {
 
     /// `disambiguate` without a known type (1018-1030) and no other labels to
     /// go by. `warns`: that it is ambiguous is said.
-    fn first(
+    pub fn first(
         &mut self,
         key: Key,
         table: Option<TableId>,

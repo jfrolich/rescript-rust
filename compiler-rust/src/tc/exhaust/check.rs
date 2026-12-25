@@ -118,13 +118,11 @@ pub trait Host: Types {
     fn is_on(&self, warning: On) -> bool;
     fn warn(&mut self, loc: u32, found: Found);
     /// `partial_pred` (compiler/ml/typecore.ml:1925).
-    /// `loc`: the place of the pattern itself.
     fn possible(
         &mut self,
         pat: u32,
         explode: u32,
         mode: PossibleMode,
-        loc: u32,
     ) -> Result<Option<u32>, Stop>;
     /// `Pattern_printer.print_pattern` of a counterexample.
     fn print(&mut self, pat: u32) -> String;
@@ -921,14 +919,10 @@ impl Exhaust {
         hint: Option<&str>,
     ) -> Result<Partial, Stop> {
         self.import(host, cases, How::Overlaps);
-        self.m.classify(&self.cases);
+        self.m
+            .classify(&self.cases, |case| cases[case].guard == NONE);
         self.rows.clear();
-        self.m.minimal(
-            host,
-            &self.cases,
-            |case| cases[case].guard == NONE,
-            &mut self.rows,
-        );
+        self.m.minimal(host, &self.cases, &mut self.rows);
         if self.rows.is_empty() {
             if !cases.is_empty() && host.is_on(On::AllGuarded) {
                 host.warn(loc, Found::AllGuarded);
@@ -941,7 +935,7 @@ impl Exhaust {
             let value = self.export(host, value);
             // compiler/ml/typecore.ml:1945-1949.
             let explode = if cases.len() == 1 { 5 } else { 0 };
-            let value = host.possible(value, explode, PossibleMode::Normal, LocIdx::none().0);
+            let value = host.possible(value, explode, PossibleMode::Normal);
             if let Ok(Some(value)) = value
                 && host.is_on(On::Partial)
             {
@@ -1096,7 +1090,9 @@ impl Exhaust {
         if !unused_match {
             return Ok(());
         }
-        self.m.classify(&self.cases);
+        let dead = &self.dead;
+        let counts = |case: usize| cases[case].guard == NONE && !dead[case];
+        self.m.classify(&self.cases, counts);
         let mut others = false;
         for case in 0..cases.len() {
             if self.dead[case] {
@@ -1120,11 +1116,9 @@ impl Exhaust {
     ) -> Result<(), Stop> {
         let node = self.cases[case];
         let loc = cases[case].loc;
-        let dead = &self.dead;
         self.rows.clear();
-        let counts = |case: usize| cases[case].guard == NONE && !dead[case];
         self.m
-            .minimal_before(host, &self.cases, case, counts, &mut self.rows);
+            .minimal_before(host, &self.cases, case, &mut self.rows);
         self.verdicts.clear();
         self.m.unused(host, &self.rows, node, &mut self.verdicts);
         if others && self.verdicts.first() != Some(&Verdict::Unused) && host.is_on(On::Unreachable)
@@ -1151,7 +1145,7 @@ impl Exhaust {
                     let pats = host.pats();
                     let lengths = (pats.rows.len(), pats.lists.len(), pats.constants.len());
                     let left = self.export(host, left);
-                    let possible = host.possible(left, 5, PossibleMode::SplitOr, loc);
+                    let possible = host.possible(left, 5, PossibleMode::SplitOr);
                     let pats = host.pats_mut();
                     pats.rows.truncate(lengths.0);
                     pats.locs.truncate(lengths.0);

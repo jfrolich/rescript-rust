@@ -98,6 +98,7 @@ pub(super) fn report(worker: &Worker, unit: &Unit<'_>) -> Result<Vec<Reported>, 
                 }
             }
             WarningKind::Match => worker.of_match(&worker.w.found[row.a as usize])?,
+            WarningKind::External => worker.w.external[row.a as usize].warning.clone(),
             WarningKind::AmbiguousName
             | WarningKind::ToplevelExpression
             | WarningKind::IllegalPayload
@@ -201,7 +202,9 @@ impl Scopes {
                 26 => Warning::UnusedVariable { name },
                 _ => Warning::UnusedVariableStrict { name },
             },
-            BinderKind::Let | BinderKind::External => Warning::UnusedValueDeclaration { name },
+            BinderKind::Let | BinderKind::External | BinderKind::RelativeExternal => {
+                Warning::UnusedValueDeclaration { name }
+            }
             BinderKind::Alias => Warning::UnusedVariable { name },
             BinderKind::Variable => Warning::UnusedVariableStrict { name },
             BinderKind::Type => Warning::UnusedTypeDeclaration { name },

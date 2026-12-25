@@ -21,14 +21,15 @@ use super::unify::Checker;
 use super::walk::typetexp::{Annot, AnnotState};
 use super::walk::{Error, ErrorKind, WalkState, Walker};
 use super::{Declined, Stop};
+use crate::binary_ast::derive::plan::DerivedIdx;
 use crate::diagnostics::WarningConfig;
 use crate::js_ir::printer::convert_ident_cow;
 use crate::parse_arena::{CoreTypeIdx, ExprIdx, ParseArena};
 use crate::parser::ast::{
     Attribute, Attributes, ClosedFlag, ConstructorArguments, ConstructorDeclaration, CoreTypeDesc,
-    ExtensionConstructor, PrimitiveRepr, PrivateFlag, RecFlag, SignatureItem, SignatureItemDesc,
-    StructureItem, StructureItemDesc, TypeDeclaration, TypeDeclarationOrigin, TypeKind,
-    ValueBinding, ValueDescription,
+    ExtensionConstructor, PrivateFlag, RecFlag, SignatureItem, SignatureItemDesc, StructureItem,
+    StructureItemDesc, TypeDeclaration, TypeDeclarationOrigin, TypeKind, ValueBinding,
+    ValueDescription,
 };
 
 /// The parse tree of a unit: 24 bytes, passed once a unit and once an item.
@@ -60,9 +61,10 @@ pub(super) enum Item<'a> {
     Exception(&'a ExtensionConstructor),
     /// An expression that is an item, and the attributes of the item.
     Evaluated(ExprIdx, &'a Attributes),
-    /// An external the resolver leaves as written, or a value of an interface,
-    /// and the location of the item (`val_loc`).
+    /// An external, or a value of an interface, and the location of the item (`val_loc`).
     Declared(&'a ValueDescription, u32),
+    /// A derived item, which has a plan and no syntax.
+    Derived(DerivedIdx),
     /// An attribute that says nothing to a checker of types.
     Nothing,
     Declined(Declined),
@@ -122,7 +124,7 @@ impl<'a> Items<'a> {
                 StructureItemDesc::Pstr_extension(_) | StructureItemDesc::Pstr_raw(_) => {
                     Declined::ExtensionItem
                 }
-                StructureItemDesc::Pstr_derived(_) => Declined::DerivedItem,
+                StructureItemDesc::Pstr_derived(idx) => return Item::Derived(*idx),
             },
             Items::Interface(items) => match &items[at].psig_desc {
                 SignatureItemDesc::Psig_type(types) => {
@@ -158,36 +160,15 @@ fn floating<'a>(arena: &ParseArena, attribute: &Attribute) -> Item<'a> {
     }
 }
 
-/// An external, or a value of an interface. The resolver leaves a primitive as
-/// written when its name starts with `%`, `#` or `?` (CHECKER_REWRITE 10.2,
-/// decision 11); the frontend has made any other a `PrimFfi`, and one with an
-/// attribute of the FFI too, whatever its name. `@deprecated` is read where a
-/// value is used (`Walker::enter_ident`), and is no reason here. O(1) plus one
-/// comparison an attribute.
+/// An external, or a value of an interface. `@deprecated` is read where a value is
+/// used (`Walker::enter_ident`), and is no reason here. One comparison an
+/// attribute.
 fn value_item<'a>(arena: &ParseArena, value: &'a ValueDescription, loc: u32) -> Item<'a> {
-    let reason = match &value.pval_prim {
-        Some(PrimitiveRepr::PrimName(name))
-            if !matches!(
-                arena.get_string(*name).as_bytes().first(),
-                Some(b'%' | b'#' | b'?')
-            ) =>
-        {
-            Declined::FfiExternal
-        }
-        None | Some(PrimitiveRepr::PrimName(_)) => {
-            if changes_warnings_any(arena, &value.pval_attributes) {
-                Declined::WarningAttribute
-            } else {
-                return Item::Declared(value, loc);
-            }
-        }
-        Some(
-            PrimitiveRepr::PrimFfi { .. }
-            | PrimitiveRepr::PrimRefused { .. }
-            | PrimitiveRepr::PrimInlineConst(_),
-        ) => Declined::FfiExternal,
-    };
-    Item::Declined(reason)
+    if changes_warnings_any(arena, &value.pval_attributes) {
+        Item::Declined(Declined::WarningAttribute)
+    } else {
+        Item::Declared(value, loc)
+    }
 }
 
 /// A group of type declarations of the unit. 8 bytes.
@@ -217,6 +198,7 @@ pub fn scan_unit(unit: &Unit<'_>) -> Result<(), Declined> {
             | Item::Evaluated(..)
             | Item::Declared(..)
             | Item::Exception(_)
+            | Item::Derived(_)
             | Item::Nothing => {}
             Item::Declined(reason) => return Err(reason),
         }
@@ -519,7 +501,8 @@ impl Worker {
     /// Nothing is printed, published or kept: a warning is a row that goes
     /// with the unit. An implementation with an interface, and any unit with
     /// an item that [`Item`] declines, is
-    /// `Stop::Declined`, so `Ok` says that every item was checked. The
+    /// `Stop::Declined`; one with a derived item whose plan does not hold is
+    /// `Stop::General`, and is to be offered from its general form. So `Ok` says that every item was checked. The
     /// interface itself is a unit like any other.
     ///
     /// Cost: [`scan_unit`]; the opens, a few steps each; then
@@ -688,6 +671,25 @@ impl Worker {
                     let arms = matches!(unit.items, Items::Implementation(_));
                     let binder = Walker { annot, decls, w }.exception_item(declared, arms)?;
                     self.extensions.push(binder);
+                }
+                Item::Derived(idx) => {
+                    let Worker {
+                        c,
+                        scopes,
+                        decls,
+                        st,
+                        w,
+                        ..
+                    } = self;
+                    let annot = Annot {
+                        c,
+                        scopes,
+                        arena: unit.arena,
+                        st,
+                        units: source,
+                    };
+                    Walker { annot, decls, w }.derived_item(idx)?;
+                    self.values.push(self.w.exports.len() as u32);
                 }
                 Item::Nothing => {}
                 Item::Declined(reason) => return Err(Stop::Declined(reason)),

@@ -1639,7 +1639,8 @@ fn the_errors_of_dicts_and_spreads_have_ocamls_place() {
 }
 
 /// The same warnings of a whole unit, in OCaml's order: the case, the missing case
-/// before warning 8, and the case once more. A place is that of the case or none.
+/// before warning 8, and the case once more. A place is that of the case or none; the
+/// second warning 3 at the case is left out (CHECKER_DEPARTURES.md, N-4).
 #[test]
 fn a_match_warns_as_often_as_ocaml() {
     let f = "let f = x => switch x { | G => 1 | F(\"a\") => 2 }";
@@ -1650,7 +1651,7 @@ fn a_match_warns_as_often_as_ocaml() {
         ),
         (
             format!("type e = | @deprecated(\"no\") F(string) | G\n{f}"),
-            &[(3, Some("F(\"a\")")), (3, None), (8, None), (3, Some("F(\"a\")"))][..],
+            &[(3, Some("F(\"a\")")), (3, None), (8, None)][..],
         ),
         (
             "let f = x => switch x { | None => 1 | Some(Failure(\"a\")) => 2 }".to_string(),
@@ -1687,11 +1688,11 @@ fn a_case_typed_again_warns_again() {
     for (text, warnings) in [
         (
             "let f = x => switch x { | A => 0 | B(1) => 1 | _ => 2 }",
-            &[(3, "the case")][..],
+            &[][..],
         ),
         (
             "let f = x => switch x { | A => 0 | B(1) as y => {let _ = y; 1} | _ => 2 }",
-            &[(3, "the case")][..],
+            &[][..],
         ),
         (
             "let f = x => switch x { | None => 0 | Some(B(1)) => 1 | _ => 2 }",
@@ -1757,7 +1758,7 @@ fn a_case_typed_again_warns_again() {
         while walker.w.pats.rows[pat as usize].kind == PatKind::Alias {
             pat = walker.w.pats.rows[pat as usize].first;
         }
-        let possible = walker.possible(pat, expected, 5, mode, case.loc);
+        let possible = walker.possible(pat, expected, 5, mode);
         assert!(matches!(possible, Ok(Some(_))), "{text}: {possible:?}");
         let found: Vec<(u32, &str)> = side
             .worker
