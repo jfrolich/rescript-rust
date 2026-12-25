@@ -13,7 +13,7 @@
 
 use super::decl::Decls;
 use super::exhaust::{Case, DelayedMatch};
-use super::graph::{GENERIC, NONE, Speculation, Ty};
+use super::graph::{GENERIC, NONE, Ty};
 use super::name_table::Name;
 use super::pattern::Pats;
 use super::possible::Possible;
@@ -26,6 +26,7 @@ use crate::intern::StrIdx;
 use crate::parse_arena::{ExprIdx, PatIdx};
 use crate::parser::ast::{Attributes, ExpressionDesc, RecFlag};
 use apply::Matching;
+use record::{FirstAttempt, Repeats};
 use rows::{ExprRow, Rows};
 use typetexp::Annot;
 
@@ -272,9 +273,16 @@ pub struct WalkState {
     /// The matches whose checks wait for the end of the unit, by the index in
     /// their entry of `Scopes::armed`.
     pub delayed: Vec<DelayedMatch>,
-    /// The speculations of the frames, innermost last: the first attempt at the
+    /// The speculations of the frames, innermost last: the first attempts at the
     /// value of a polymorphic field (decision 85).
-    pub speculations: Vec<Speculation>,
+    pub speculations: Vec<FirstAttempt>,
+    /// The first binder that a use met whose type is not closed, while a first
+    /// attempt is open; [`NONE`]: none.
+    pub outside: u32,
+    /// Where the value stands that is typed a second time, the innermost of them;
+    /// else [`NONE`]. An error there is reported as [`Walker::refuse`] says.
+    pub again_at: u32,
+    pub repeats: Repeats,
     /// Scratch of `Walker::possible`.
     pub possible: Possible,
     /// The child asked for.
@@ -283,6 +291,10 @@ pub struct WalkState {
     /// does (decision 79).
     #[cfg(test)]
     pub always_expect: bool,
+    /// Type each value of a polymorphic field as often as OCaml does, to compare
+    /// what `Repeats` reports without typing.
+    #[cfg(test)]
+    pub always_again: bool,
     /// Take every match for exhaustive, to compare what is typed before
     /// `exhaust::check_partial` is built (R5b-4).
     #[cfg(test)]
@@ -309,10 +321,15 @@ impl WalkState {
             error,
             delayed,
             speculations,
+            outside,
+            again_at,
+            repeats,
             possible,
             next,
             #[cfg(test)]
                 always_expect: _,
+            #[cfg(test)]
+                always_again: _,
             #[cfg(test)]
                 assume_total: _,
         } = self;
@@ -329,6 +346,9 @@ impl WalkState {
         *error = None;
         delayed.clear();
         debug_assert!(speculations.is_empty(), "each is closed by its frame");
+        *outside = NONE;
+        *again_at = NONE;
+        repeats.reset();
         possible.reset();
         *next = None;
     }
@@ -391,10 +411,21 @@ impl<'a> Walker<'a> {
         }
     }
 
-    /// `Stop::Error` with its [`Error`], unless one was written before. O(1).
+    /// `Stop::Error` with its [`Error`], unless one was written before. While the
+    /// value of a polymorphic field is typed a second time, the error is that of
+    /// the first, unless it is `Less_general` itself (compiler/ml/typecore.ml:
+    /// 4354-4357). O(1).
     #[cold]
     pub fn refuse(&mut self, kind: ErrorKind, loc: u32, a: u32) -> Stop {
-        self.w.error.get_or_insert(Error { kind, loc, a });
+        let error = match self.w.again_at {
+            again_at if again_at != NONE && kind != ErrorKind::LessGeneral => Error {
+                kind: ErrorKind::LessGeneral,
+                loc: again_at,
+                a: NONE,
+            },
+            _ => Error { kind, loc, a },
+        };
+        self.w.error.get_or_insert(error);
         Stop::Error
     }
 

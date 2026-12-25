@@ -40,6 +40,7 @@ REASONS = [
     "Arity",
     "Expression",
     "RecordRest",
+    "RepeatedField",
     "Labels",
     "Jsx",
     "Exhaustiveness",

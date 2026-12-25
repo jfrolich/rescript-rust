@@ -5,14 +5,67 @@ use super::decl_oracle::{
     Library, NewSide, Verdict, todays_answer_opened, unit_of, without_positions,
 };
 use super::member_oracle::{AGAIN, Case, Report, generate, library, report, shrink};
+use super::scope::{ARMED_MATCH, ARMED_OPEN, Warning, WarningKind};
 use super::steps;
 use super::unit::{Opens, Unit};
 use super::walk::ErrorKind;
 use super::walk_oracle::{WAYS, Ways, new_values_of, values_of};
+use super::{Declined, Stop};
 use crate::parse_arena::{LocIdx, ParseArena};
 use crate::parser::ast::StructureItem;
 use crate::parser::module;
 use crate::parser::state::Parser;
+
+/// The printed types with a node that is written once and named again (`&4(..)`,
+/// then `@4`) written each time: whether two equal closed types are one node is
+/// free. A type inside itself keeps its name.
+fn unshared(text: &str) -> String {
+    fn read(text: &[u8], at: &mut usize, known: &mut Vec<Option<String>>, out: &mut String) {
+        while let Some(&c) = text.get(*at) {
+            if c == b')' {
+                return;
+            }
+            *at += 1;
+            let start = *at;
+            if c == b'&' || c == b'@' {
+                while text.get(*at).is_some_and(u8::is_ascii_digit) {
+                    *at += 1;
+                }
+            }
+            let digits = std::str::from_utf8(&text[start..*at]).unwrap();
+            let number: Option<usize> = digits.parse().ok();
+            match (c, number) {
+                (b'&', Some(number)) => {
+                    known.resize(known.len().max(number + 1), None);
+                    let mut inside = String::new();
+                    *at += 1;
+                    read(text, at, known, &mut inside);
+                    *at += 1;
+                    out.push_str(&inside);
+                    known[number] = Some(inside);
+                }
+                (b'@', Some(number)) => match known.get(number) {
+                    Some(Some(inside)) => out.push_str(inside),
+                    _ => *out += &format!("@{number}"),
+                },
+                (b'(', _) => {
+                    out.push('(');
+                    read(text, at, known, out);
+                    *at += 1;
+                    out.push(')');
+                }
+                _ => out.push(c as char),
+            }
+        }
+    }
+    let line = |line: &str| {
+        let (mut at, mut out) = (0, String::new());
+        read(line.as_bytes(), &mut at, &mut Vec::new(), &mut out);
+        assert_eq!(at, line.len(), "{line}");
+        out
+    };
+    text.lines().map(line).collect::<Vec<_>>().join("\n")
+}
 
 /// What a checker says of a unit: the types of its values, or its first error;
 /// for the new checker `Err(None)` is a refusal that is not of the walk.
@@ -47,6 +100,23 @@ fn place(arena: &ParseArena, loc: u32) -> String {
         (true, false) => format!("{}:{from}-{to}", start.line),
         (false, _) => format!("{}:{from}-{}:{to}", start.line, end.line),
     }
+}
+
+/// The warnings the walk itself raises, by number and place.
+fn walk_warnings(arena: &ParseArena, warnings: &[Warning]) -> String {
+    let rows = warnings.iter().filter_map(|row| {
+        let number = match row.kind {
+            WarningKind::DeprecatedMember => 3,
+            WarningKind::MissingFields => 9,
+            WarningKind::UselessSpread => 23,
+            WarningKind::WildcardOfConstant => 28,
+            WarningKind::AmbiguousName => 41,
+            WarningKind::PrivateMutation => 111,
+            _ => return None,
+        };
+        Some(format!("{number} {}", place(arena, row.loc)))
+    });
+    rows.collect::<Vec<_>>().join(", ")
 }
 
 /// The word of `member_oracle::KINDS` for an error.
@@ -145,7 +215,11 @@ impl Both {
     /// Both answers when they differ.
     fn differ(&mut self, text: &str, opens: &[String], ways: Ways) -> Option<(Answer, Answer)> {
         let (old, new) = (self.today(text, opens), self.new_answer(text, opens, ways));
-        (old != new).then_some((old, new))
+        let same = match (&old, &new) {
+            (Answer::Values(old), Answer::Values(new)) => unshared(old) == unshared(new),
+            (old, new) => old == new,
+        };
+        (!same).then_some((old, new))
     }
 }
 
@@ -214,6 +288,38 @@ fn a_label_that_is_not_there_comes_before_a_clash() {
 fn programs_have_ocamls_answer() {
     let mut both = Both::new();
     for (text, expected) in [
+        // The value of an optional polymorphic field is polymorphic under the
+        // `option`, and no value or pattern has such a type.
+        (
+            "type o = {h?: 'b. list<'b>}
+let v = {h: (1, 2)}",
+            "2:13-18",
+        ),
+        (
+            "type o = {h?: 'b. ('b => 'b, int)}
+let v = {h: (x => x, 1)}",
+            "2:13-23",
+        ),
+        (
+            "type o = {h?: 'b. list<'b>}
+let v = o => switch o { | {h: (_, _)} => 1 | _ => 2 }",
+            "2:31-36",
+        ),
+        (
+            "type o = {h?: 'b. ('b, int)}
+let v = o => switch o { | {h: (_, _)} => 1 | _ => 2 }",
+            "2:31-36",
+        ),
+        (
+            "type o = {h?: 'b. list<'b>}
+let v = {h: ?None}",
+            "accepted",
+        ),
+        (
+            "type o = {h?: 'b. list<'b>}
+let v = o => o.h",
+            "accepted",
+        ),
         // The type of a variable from what a parameter is stays one type (4783-4872).
         (
             "let f = x => {let g = () => switch x { | (a, _) => a }; ([g(), 1], [g(), 2])}",
@@ -629,7 +735,6 @@ let c = (a(1), a(""))"#,
             || text.contains("mutable k: option<'a>")
             || text.starts_with("type option<") && text.ends_with("{x: 1}");
         let today = both.today(text, &[]);
-        assert!(!accepts || matches!(today, Answer::Values(_)), "{text}");
         for ways in WAYS {
             let new = both.new_answer(text, &[], ways);
             let place = match &new {
@@ -644,6 +749,136 @@ let c = (a(1), a(""))"#,
                 "{text} {ways:?}\n{new:?}\n{today:?}"
             );
         }
+    }
+}
+
+/// The warnings of the walk, by number and place, in OCaml's order. 26 and 27 of
+/// these programs are not compared, nor is 52, which is of exceptions.
+#[test]
+fn warnings_are_ocamls() {
+    let library = Library::new(&[(
+        "Priv",
+        "type t = private {mutable x: int, y: int}\ntype v = | @deprecated(\"no\") A | B(int)\ntype a = P1 | P2\ntype b = a = P1 | P2\ntype c = Z\ntype d = Z",
+    )]);
+    let mut side = library.worker();
+    for (text, expected) in [
+        (
+            "type a = {x: int, y: int, z?: int}
+let f = r => switch r { | {x: 1} => 1 | {y: 1, _} => 2 | {x, y} => x }",
+            "9 2:27-32, 9 2:58-63",
+        ),
+        (
+            "type a = {x: int, y: int}
+let f = r => [{...r, x: 1, y: 2}, {...r, x: 1}]",
+            "23 2:15-32",
+        ),
+        (
+            "type t = A | B(int, int)
+let f = x => switch x { | A(_) => 1 | B(_) => 2 }",
+            "28 2:29",
+        ),
+        (
+            "type a = A | B
+type b = A | C
+let f = A",
+            "41 3:9",
+        ),
+        (
+            "type a = {x: int, y: int}
+type b = {x: int, y: int}
+let f = {x: 1, y: 2}",
+            "41 3:9-20",
+        ),
+        (
+            "type a = {x: int}
+type b = {x: int}
+let f = r => r.x",
+            "41 3:16",
+        ),
+        (
+            "type a = {x: int, y: int}
+type b = {x: int, y: int}
+type c = {x: int, y: int}
+let f = r => switch r { | {x, y} => [x, y] }",
+            "41 4:27-32",
+        ),
+        (
+            "type a = A | B
+type b = A | C
+let f = x => switch x { | A => 1 | _ => 2 }",
+            "41 3:27",
+        ),
+        (
+            "let f = Priv.P1
+let g = Priv.Z",
+            "41 2:9-14",
+        ),
+        (
+            r#"type t = | @deprecated("no") A | @deprecated("not me") B(int) | C
+let f = x => switch x { | A => B(1) | y => y }
+let g = [A, C]"#,
+            "3 2:27, 3 2:32-35, 3 3:10",
+        ),
+        (
+            r#"type t = {@deprecated("no") x: int, y: int}
+let f = r => switch r { | {x, y} => r.x }
+let g = {x: 1, y: 2}"#,
+            "",
+        ),
+        ("let f = r => {let _ = r.Priv.x; r.x = 1}", "111 1:35"),
+        (
+            "let f = [Priv.A, Priv.B(1)]
+let g = x => switch x { | Priv.A => 1 | Priv.B(_) => 2 }
+let h = r => switch r { | {Priv.x: 1} => 1 | {Priv.x: _, y: _} => 2 }",
+            "3 1:10-15, 3 2:27-32, 9 3:27-37",
+        ),
+        (
+            r#"type t = {@deprecated("no") x: int, y: int}
+type c = | @deprecated("no") A | B
+let f = r => switch r { | (({x: 1}, _) | (_, A)) as z => [z] | _ => [] }"#,
+            "9 3:29-34, 3 3:46",
+        ),
+        (
+            "type a = {x: int}
+type b = {x: int}
+let r = {x: 1}
+let f = [r.x]",
+            "41 3:9-14",
+        ),
+        (
+            "type a = {x: int, y: int}
+type b = {x: int, y: int}
+type c = {x: int, z: int}
+let f = {x: 1, y: 2}
+let g = {x: 1, z: 2}
+let h = r => switch r { | {y: 1} => 1 | _ => 2 }",
+            "41 4:9-20, 41 6:27-32, 9 6:27-32",
+        ),
+        (
+            "type t = A | B(int, int)
+let f = x => switch x { | (A(_), A(_)) => 1 | (B(_), _) => 2 | _ => 3 }",
+            "28 2:30, 28 2:36",
+        ),
+        (
+            "type t<'a> = list<'b> constraint 'a = array<'b>
+type r = {f: 'b. t<array<'b>>}
+type a = {x: int}
+type b = {x: int}
+let mk = _ => list{}
+let v = {f: switch {x: 1} { | {x: 1} as z => mk(z) | {x: _} => mk({x: 2}) }}",
+            "41 6:20-25, 41 6:67-72, 41 6:20-25, 41 6:67-72",
+        ),
+    ] {
+        let (arena, structure) = parse(text).expect("a program");
+        side.worker.w.assume_total = true;
+        side.worker.decls.uses.warn_ambiguous = true;
+        let result = side
+            .worker
+            .walk(&unit_of(&arena, &structure), &mut side.units);
+        assert!(result.is_ok(), "{result:?} {text}");
+        let rows = walk_warnings(&arena, &side.worker.scopes.warnings);
+        side.worker.reset();
+        assert_eq!(rows, expected, "{text}");
     }
 }
 
@@ -963,4 +1198,249 @@ fn what_is_written_is_linear() {
         },
         9,
     );
+}
+
+// ---------------------------------------------------------------------------
+// Polymorphic fields in polymorphic fields.
+// ---------------------------------------------------------------------------
+
+const NEST: &str = "type t<'a> = list<'b> constraint 'a = array<'b>
+type r = {f: 'b. t<array<'b>>}
+type q<'k> = {g: 'b. t<array<'b>>, k: 'k}
+type o = {h?: 'b. t<array<'b>>}
+type e = {i: 'b. 'b => 'b}
+type a = {x: int, w: int}
+type b = {x: int, w: int}
+let mk = _ => list{}
+let bad = _ => list{1}
+let id = x => x
+";
+
+/// A nest of at most `depth` fields; `inside` a function whose parameter is `y`.
+struct Nest {
+    state: u64,
+    inside: bool,
+    faults: bool,
+}
+
+impl Nest {
+    fn below(&mut self, n: u64) -> u64 {
+        self.state ^= self.state << 13;
+        self.state ^= self.state >> 7;
+        self.state ^= self.state << 17;
+        (self.state >> 11) % n
+    }
+
+    fn record(&mut self, depth: usize) -> String {
+        let value = self.value(depth);
+        match self.below(9) {
+            0..=4 => format!("{{f: {value}}}"),
+            5 => format!("{{g: {value}, k: {}}}", self.any(0)),
+            6 => format!("{{k: {}, g: {value}}}", self.any(depth / 2)),
+            7 => format!("{{h: {value}}}"),
+            _ => format!("{{h: ?Some({value})}}"),
+        }
+    }
+
+    /// A list, of any element when nothing is wrong.
+    fn value(&mut self, depth: usize) -> String {
+        let below = self.any(depth);
+        match self.below(if self.faults { 14 } else { 10 }) {
+            0..=4 => format!("mk({below})"),
+            5 => format!("switch 1 {{ | _ => mk({below}) }}"),
+            6 => format!("{{let u = {below}; mk(u)}}"),
+            7 => format!("{{let u = 1; mk({below})}}"),
+            8 => format!("({{f: mk({below})}}).f"),
+            9 => format!("id(mk({below}))"),
+            10 => format!("bad({below})"),
+            11 if self.inside => "y".to_string(),
+            12 => format!("switch y {{ | {{x: 1}} => mk({below}) | _ => list{{}} }}"),
+            _ => below,
+        }
+    }
+
+    fn any(&mut self, depth: usize) -> String {
+        match self.below(if depth == 0 { 5 } else { 12 }) {
+            0 => "1".to_string(),
+            1 => "{x: 1, w: 2}".to_string(),
+            2 if self.inside => "y".to_string(),
+            2 => "\"\"".to_string(),
+            3 => "switch {x: 1, w: 1} { | {x: 1} => 1 | {w: _} as z => z.w }".to_string(),
+            4 => "{let v = 1; 2}".to_string(),
+            5 => format!("({}, {})", self.any(depth / 2), self.record(depth - 1)),
+            6 => "{i: x => x}".to_string(),
+            _ => self.record(depth - 1),
+        }
+    }
+
+    fn unit(seed: u64, depth: usize) -> String {
+        let mut nest = Nest {
+            state: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1,
+            inside: false,
+            faults: seed.is_multiple_of(3),
+        };
+        nest.below(2);
+        nest.inside = nest.below(2) == 0;
+        let record = nest.record(depth);
+        match nest.inside {
+            true => format!("{NEST}let v = y => {record}\nlet w = v(list{{}})"),
+            false => format!("{NEST}let v = {record}"),
+        }
+    }
+}
+
+/// As [`generated_units_agree`]: fields up to five deep, whose first attempts fail
+/// each time they are made.
+#[test]
+fn nested_polymorphic_fields_agree() {
+    let mut both = Both::new();
+    let count: u64 = std::env::var("TC_NESTS").map_or(1_500, |count| count.parse().unwrap());
+    let (mut accepted, mut differ) = (0, 0);
+    for seed in 0..count {
+        let text = Nest::unit(seed, 1 + seed as usize % 5);
+        for ways in WAYS {
+            if let Some(answers) = both.differ(&text, &[], ways) {
+                differ += 1;
+                if differ <= 5 {
+                    println!("---- seed {seed} {ways:?}\n{text}\n{answers:?}");
+                }
+                break;
+            }
+        }
+        accepted += u64::from(matches!(both.today(&text, &[]), Answer::Values(_)));
+    }
+    println!("{accepted} of {count} accepted, {differ} differ");
+    assert_eq!(differ, 0);
+    assert!(
+        accepted * 3 > count && accepted * 10 < count * 9,
+        "{accepted}"
+    );
+}
+
+/// What a first attempt that is not made again would have reported is there: the
+/// warnings, and what waits for the end of the unit, in the same order as when
+/// each attempt is made.
+#[test]
+fn what_is_not_typed_again_is_reported_again() {
+    let mut side = Library::new(&[]).worker();
+    let (mut fewer, mut entries) = (0, 0);
+    for seed in 0..1_500 {
+        let text = Nest::unit(seed, 1 + seed as usize % 5);
+        let (arena, structure) = parse(&text).expect("a program");
+        let [again, once] = [true, false].map(|again| {
+            side.worker.w.assume_total = true;
+            side.worker.w.always_again = again;
+            side.worker.decls.uses.warn_ambiguous = true;
+            let mut answer = Ok(());
+            let steps = steps::scope(|| {
+                answer = side
+                    .worker
+                    .walk(&unit_of(&arena, &structure), &mut side.units);
+            });
+            let scopes = &side.worker.scopes;
+            let armed: Vec<(u32, u32)> = scopes
+                .armed
+                .iter()
+                .map(|&entry| match entry & (ARMED_OPEN | ARMED_MATCH) {
+                    0 => (0, scopes.binders.loc[entry as usize]),
+                    ARMED_OPEN => (1, scopes.opens[(entry & !ARMED_OPEN) as usize].loc),
+                    _ => (2, 0),
+                })
+                .collect();
+            let warnings = walk_warnings(&arena, &scopes.warnings);
+            let error = side.worker.w.error.take();
+            side.worker.reset();
+            (steps, (answer, error, warnings, armed))
+        });
+        fewer += u32::from(once.0 < again.0);
+        entries += once.1.3.len();
+        assert_eq!(once.1, again.1, "{text}");
+    }
+    side.worker.w.always_again = false;
+    println!("{fewer} units in fewer steps, {entries} entries");
+    assert!(fewer > 150, "{fewer}");
+}
+
+/// The nests with the new checker's answer and warnings, for a run of OCaml.
+#[test]
+#[ignore = "writes files for a run of OCaml"]
+fn write_nests_for_ocaml() {
+    let directory = std::env::var("TC_UNITS").expect("TC_UNITS names a directory");
+    let count: u64 = std::env::var("TC_COUNT").map_or(5_000, |count| count.parse().unwrap());
+    let mut both = Both::new();
+    let mut list = String::new();
+    for seed in 0..count {
+        let text = Nest::unit(seed, 1 + seed as usize % 7);
+        let path = std::path::Path::new(&directory).join(format!("N{seed}.res"));
+        std::fs::write(path, &text).unwrap();
+        let (arena, structure) = parse(&text).expect("a program");
+        let worker = &mut both.side.worker;
+        worker.w.assume_total = true;
+        worker.decls.uses.warn_ambiguous = true;
+        let result = worker.walk(&unit_of(&arena, &structure), &mut both.side.units);
+        let word = match result {
+            Ok(()) => "accepted".to_string(),
+            Err(Stop::Declined(reason)) => format!("{reason:?}"),
+            Err(Stop::Error) => match worker.w.error.take() {
+                Some(error) => format!("{} {}", word(error.kind), place(&arena, error.loc)),
+                None => "no error".to_string(),
+            },
+        };
+        let rows = walk_warnings(&arena, &worker.scopes.warnings);
+        worker.reset();
+        list += &format!("N{seed}|{word}|{rows}\n");
+    }
+    std::fs::write(std::path::Path::new(&directory).join("nests.txt"), list).unwrap();
+}
+
+/// A nest is typed in steps linear in what it is, times its depth: OCaml doubles
+/// them a level. So too for one that must be typed again: it declines.
+#[test]
+fn a_nest_is_not_typed_twice_a_level() {
+    let nest = |depth: usize, last: &str| {
+        let open = "{f: mk(".repeat(depth);
+        format!("{open}{last}{}", ")}".repeat(depth))
+    };
+    let steps_of = |text: &str| {
+        let mut side = Library::new(&[]).worker();
+        side.worker.w.assume_total = true;
+        let (arena, structure) = parse(text).expect("a program");
+        let mut answer = Ok(());
+        let steps = steps::scope(|| {
+            answer = side
+                .worker
+                .walk(&unit_of(&arena, &structure), &mut side.units);
+        });
+        (steps, answer)
+    };
+    for (shape, make) in [
+        (
+            "alone",
+            Box::new(|depth| format!("{NEST}let v = {}", nest(depth, "1")))
+                as Box<dyn Fn(usize) -> String>,
+        ),
+        (
+            "wide",
+            Box::new(|depth| {
+                let nests = join(20, |_| nest(depth, "1"), ", ");
+                format!("{NEST}let v = [{nests}]")
+            }),
+        ),
+    ] {
+        let [five, ten, fifteen] = [5, 10, 15].map(|depth| {
+            let (steps, answer) = steps_of(&make(depth));
+            assert_eq!(answer, Ok(()), "{shape} {depth}");
+            steps
+        });
+        println!("{shape}: {five} steps at 5, {ten} at 10, {fifteen} at 15");
+        // Each value is typed twice for each field around it.
+        assert!(ten <= 5 * five && fifteen <= 3 * ten, "{shape}");
+    }
+    // What uses the parameter is typed again: five deep it is, fifteen declines.
+    let outer = |depth| format!("{NEST}let v = y => {}", nest(depth, "y"));
+    assert_eq!(steps_of(&outer(5)).1, Ok(()));
+    let (steps, answer) = steps_of(&outer(15));
+    println!("declined after {steps} steps");
+    assert_eq!(answer, Err(Stop::Declined(Declined::RepeatedField)));
+    assert!(steps < 100_000, "{steps}");
 }

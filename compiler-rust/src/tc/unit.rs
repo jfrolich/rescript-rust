@@ -444,6 +444,7 @@ impl Worker {
             js_names: Vec::new(),
             generation: 0,
         };
+        worker.w.reset();
         worker.scopes.enter();
         let Worker {
             c,

@@ -61,7 +61,11 @@ impl<'a> Walker<'a> {
                         return Err(Stop::Declined(Declined::AliasedLocalType));
                     }
                 }
-                self.annot.scopes.binders.payload[binder.0 as usize]
+                let scheme = self.annot.scopes.binders.payload[binder.0 as usize];
+                if !self.w.speculations.is_empty() {
+                    self.used_in_first_attempt(binder, scheme);
+                }
+                scheme
             }
             ResolvedKind::Import(member) => self.foreign_scheme(member, found.layer)?,
             ResolvedKind::Unit(_) => unreachable!("a unit is no value"),
