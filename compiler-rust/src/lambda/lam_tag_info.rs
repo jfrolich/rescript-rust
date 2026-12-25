@@ -81,7 +81,7 @@ pub struct RecordInlinedTag {
 }
 
 /// Where the fields of a block stand that holds only some fields of its
-/// record type. Terms name a field by its position in the type: ask
+/// record type, an immutable one. Terms name a field by its position in the type: ask
 /// [`TagInfo::field_at`] for the element, do not index the block with it.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SparseFields {

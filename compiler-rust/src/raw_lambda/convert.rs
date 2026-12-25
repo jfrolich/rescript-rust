@@ -2763,9 +2763,12 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             // out an optional field of a regular record that is statically
             // `None`, so for a large literal without a spread (JSX DOM props)
             // the block holds only the written fields that are not `None`,
-            // with the place of each in the type (`SparseFields`). Debug and
-            // captured Lambda keep OCaml's block over every label.
+            // with the place of each in the type (`SparseFields`). A mutable
+            // record keeps every field: `lam_pass_sroa` gives each a variable
+            // with the field's name. Debug and captured Lambda keep OCaml's
+            // block over every label.
             let compact = !self.preserve_expanded_sparse_records
+                && matches!(mutable_flag, ParserMutableFlag::Immutable)
                 && init_var.is_none()
                 && all_labels.len() >= 20
                 && repres == RecordRepresentation::RecordRegular
