@@ -395,12 +395,12 @@ Every function name of the files below, by row.
 | H7 | `compile_for_loop` 2074, `compile_for_of` 2154, `lower_ocaml_for_range_direction` 6717 |
 | H6 | `compile_recursive_bindings_output` 2215, `compile_recursive_binding` 2244, `compile_recursive_self_binding_makeblock` 2293, `recursive_dummy_object_expr` 2345, `recursive_self_binding_field_info` 2371, `letrec_bindings` 6625, `recursive_function_binding_value` 6692, `binding_is_ocaml_scc_function` 6696, `recursive_binding_group_is_function_only` 6700, `sort_recursive_binding_group` 6710 |
 | K4 | `compile_let_binding` 2400, `compile_let_binding_output` 2411, `compile_if_binding_block` 2699, `compile_switch_binding_block` 2750, `compile_string_switch_binding_block` 2775, `compile_short_circuit_binding_block` 2859, `compile_declared_if_block` 4926, `prepend_declaration_or_fold_final_assignment` 5070, `declare_compiled` 6648 |
-| K6 | `compile_return_block` 2917, `compile_return_output_inner` 2924, `compile_return_output` 3067, `compile_short_circuit_return_output` 3075, `reorder_fallthrough_return_clauses` 3835, `grouped_return_string_clauses` 3847, `compile_if_return_output` 5144, `compile_test_return_block` 5216, `compile_test_return_block_with_fallback` 5231, `compile_switch_return_block` 5652, `compile_switch_return_block_inner` 5666, `compile_string_switch_return_block` 5749, `compile_string_switch_return_block_inner` 5758, `return_case_needs_break` 6643, `return_compiled` 6658 |
+| K6 | `compile_return_block` 2917, `compile_return_output_inner` 2924, `compile_return_output` 3067, `reorder_fallthrough_return_clauses` 3835, `grouped_return_string_clauses` 3847, `compile_if_return_output` 5144, `compile_test_return_block` 5216, `compile_test_return_block_with_fallback` 5231, `compile_switch_return_block` 5652, `compile_switch_return_block_inner` 5666, `compile_string_switch_return_block` 5749, `compile_string_switch_return_block_inner` 5758, `return_case_needs_break` 6643, `return_compiled` 6658 |
 | K14 | `compile_staticcatch_in_return` 3091, `staticcatch_takes_pseudo_jump`, `any_child` 6614, `handler_has_static_raise_like_ocaml` 7509, `no_static_raise_in_handler_like_ocaml` 7520, `lambda_has_exit` 7524, `lambda_contains_static_raise_to_label` 7542. Deleted by S3.5 (4.6): `handler_returns_unit_undefined`, `staticcatch_handler_is_identity_binding`, `uses_fallthrough_staticcatch_return`, `uses_pseudo_fallthrough_staticcatch_return`, `return_staticcatch_requires_explicit_jump`, `handler_is_pure_outward_static_raise_forwarder`, `active_static_raise_target_exists`, `return_handler_requires_explicit_staticcatch_jump`, `handler_is_inlineable_pure_return_static_raise_dispatch`, `pure_return_static_raise_dispatch_has_terminal_value`, `lambda_requires_explicit_staticcatch_jump`, `lambda_contains_static_raise`, `lambda_contains_staticcatch`, `switch_cases_contain_static_raise_to_label`, `string_switch_cases_contain_static_raise_to_label`, `lambda_is_direct_static_raise_to_label`, `switch_cases_contain_nontrivial_static_raise_to_label`, `string_switch_cases_contain_nontrivial_static_raise_to_label`, `lambda_has_multiple_static_raises_to_label`, `lambda_static_raise_count_to_label`, `lambda_contains_static_raise_to_other_label` |
 | K13 | `compile_fallthrough_staticcatch_tail_loop_return_output` 3439, `compile_fallthrough_staticcatch_return_output` 3463, `compile_fallthrough_static_raise_return_output` 3485, `with_fallthrough_return_handler` 3516, `active_fallthrough_return_handler` 3831 |
 | K8 | `with_try_body_context` 3543 |
 | K15 | `should_hoist_grouped_named_string_return_tail` 3905, `compile_hoisted_named_string_return_tail` 3918, `compile_hoisted_static_raise_chain_return_tail` 3932, `with_static_handler` 6075, `resolve_static_raise` 6113 |
-| K7 | `compile_recursive_function_expr` 3989, `compile_tail_loop_return_block` 4073, `compile_tail_loop_if_return_output` 4086, `compile_short_circuit_tail_loop_return_output` 4155, `compile_tail_loop_return_output_inner` 4174, `compile_tail_loop_return_output` 4362, `compile_tail_loop_switch_return_block` 4375, `compile_tail_loop_switch_return_block_inner` 4399, `compile_tail_loop_string_switch_return_block` 4491, `compile_tail_loop_string_switch_return_block_inner` 4503, `try_compile_self_tailcall_block` 4558, `block_last_is_continue` 6735, `block_last_is_non_continue_terminal` 6741, `merge_terminal_guard_fallthrough_else` 6750, `function_has_self_tailcall` 6772, `ext_ident_cmp` 6854 |
+| K7 | `compile_recursive_function_expr` 3989, `compile_tail_loop_return_block` 4073, `compile_tail_loop_if_return_output` 4086, `compile_tail_loop_return_output_inner` 4174, `compile_tail_loop_return_output` 4362, `compile_tail_loop_switch_return_block` 4375, `compile_tail_loop_switch_return_block_inner` 4399, `compile_tail_loop_string_switch_return_block` 4491, `compile_tail_loop_string_switch_return_block_inner` 4503, `try_compile_self_tailcall_block` 4558, `block_last_is_continue` 6735, `block_last_is_non_continue_terminal` 6741, `merge_terminal_guard_fallthrough_else` 6750, `function_has_self_tailcall` 6772, `ext_ident_cmp` 6854 |
 | K2 | `compile_effect_output` 4603, `append_effect_output` 4715, `compiled_to_effect_block` 4752 |
 | K5 | `compile_if_assignment_block` 4873, `compile_test_assignment_block` 4895, `assignment_parts` 4978, `take_single_result_assignment` 4991, `result_assignment` 5005, `compile_switch_value_block` 5306, `compile_assign_to_target_block` 5320, `compile_assign_to_target_output` 5331, `compile_switch_assignment_block` 5485, `compile_switch_assignment_block_inner` 5509, `compile_string_switch_assignment_block` 5573, `compile_string_switch_assignment_block_inner` 5585, `normalize_if_assignment_merge_order` 6595, `assign_compiled` 6667 |
 | H14 | `compile_external_arg_const` 5975 |
@@ -1107,14 +1107,19 @@ branch.
 | **D** | `V(l)`, `V(r)` | `r` free: `let id = bin(op, l, r)`. Else: `let id = default` with kind **`Variable`** whatever `kind` is, then the same `if_` | `compile_short_circuit_binding_block` (C:2859) |
 | **A** | `V(l)`, `V(r)` | `r` free: `id = bin(op, l, r)`. Else: `if_(test, [r's statements; id = r], [id = default])` | C:5415-5444 |
 | **E** | as **V**, then the value for its effect | | default arm of `compile_effect_output` (C:4603) |
-| **R**, **VR** | as `If(l, r, false)` or `If(l, true, r)` in the same continuation | | `compile_short_circuit_return_output` (C:3075), `compile_short_circuit_tail_loop_return_output` (C:4155) |
+| **R**, **VR** | as `If(l, r, false)` or `If(l, true, r)` in the same continuation | | `ShortCircuitOp::conditional` |
 
 `r` is lowered once in every row, as a value in **V**, **D**, **A** and **E**
 and for **R** in **R**; whether it is free selects the form. A short circuit
 uses the traversal frame of a conditional, so nested short circuits do not
 nest calls of the lowering. In **R** the rewritten conditional is not built
-as an L node (the legacy code builds the constant with `default_lambda`,
-C:286); the `If` rule is called with a constant free branch.
+as an L node; the `If` rule is called with a constant free branch.
+
+In **R** the conditional is OCaml's `Lambda.if_` (`sequand` and `sequor`,
+lambda.ml:1238-1241), which simplifies: `(a && b) && true` is `a && b`, and
+`true && r` is `r`. `norm::in_return` says what is left, and `source_node` goes
+to that operand before a node is entered, so it is in tail position. The left
+operand counts as one in the facts of self tail calls for that reason.
 
 ### 3.8 Identifiers the lowering creates
 

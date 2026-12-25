@@ -60,8 +60,11 @@ impl Bir {
             View::Catch { .. } => true,
             View::Try { handler, .. } => child == handler,
             View::Switch { scrutinee, .. } | View::StrSwitch { scrutinee, .. } => child != scrutinee,
-            View::Prim { primitive, args } => matches!(self.primitive(primitive).primitive,
-                Primitive::Psequand | Primitive::Psequor) && args.get(1) == Some(&child),
+            // The left operand too: `l && true` can be `l` (`norm::in_return`).
+            // Which one is not asked here, for an operand can change in place
+            // without a repair of this node; the fact says "may".
+            View::Prim { primitive, .. } => matches!(self.primitive(primitive).primitive,
+                Primitive::Psequand | Primitive::Psequor),
             _ => false,
         }
     }
@@ -182,7 +185,7 @@ impl Bir {
                 View::Try { handler, .. } => work.push(handler),
                 View::Switch { actions, .. } | View::StrSwitch { actions, .. } => work.extend(actions),
                 View::Prim { primitive, args } if matches!(self.primitive(primitive).primitive,
-                    Primitive::Psequand | Primitive::Psequor) && args.len() == 2 => work.push(args[1]),
+                    Primitive::Psequand | Primitive::Psequor) && args.len() == 2 => work.extend(args),
                 _ => {}
             }
         }
