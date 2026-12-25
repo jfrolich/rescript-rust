@@ -41,18 +41,7 @@ pub(crate) fn remove_pure_subexpression(expr: Expr, j: &mut JsArena) -> Option<E
             match (left, right) {
                 (None, None) => None,
                 // `{x with expression_desc = Seq (u, v)}`.
-                (Some(left), Some(right)) => {
-                    let seq = js_seq(left, right, j);
-                    let mut cold = j.expr_cold(seq);
-                    let outer = j.expr_cold(expr);
-                    if cold.source_loc.is_none() {
-                        cold.source_loc = outer.source_loc;
-                    }
-                    if cold.comment.is_none() {
-                        cold.comment = outer.comment;
-                    }
-                    Some(j.with_expr_cold(seq, cold))
-                }
+                (Some(left), Some(right)) => Some(j.rekind_expr(expr, ExprKind::Seq(left, right))),
                 (None, Some(right)) => Some(right),
                 (Some(left), None) => Some(left),
             }

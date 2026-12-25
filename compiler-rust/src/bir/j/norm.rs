@@ -952,24 +952,16 @@ pub fn jm0_remove_pure_subexpression(b: &mut Bir, root: NodeId) -> Option<NodeId
                 let right = results.pop().unwrap();
                 let left = results.pop().unwrap();
                 let result = match (left, right) {
+                    // The comma with other parts (js_exp_make.ml:46), J-M1 is
+                    // not asked: an `undefined` stays in it.
                     (Some(l), Some(r)) => {
-                        let value = jm1_js_seq(b, l, r);
-                        let outer = b.cold(id);
-                        let own = b.cold(value);
-                        let own_loc = b.node(value).flags().contains(NodeFlags::JS_LOC_PRESENT);
-                        let outer_loc = b.node(id).flags().contains(NodeFlags::JS_LOC_PRESENT);
-                        if let Some(outer) = outer {
-                            let cold = crate::bir::Cold {
-                                comment: own.and_then(|c| c.comment).or(outer.comment),
-                                loc: if own_loc { own.unwrap().loc } else { outer.loc },
-                            };
-                            b.set_cold(value, cold);
-                            if own_loc || outer_loc {
-                                let mut flags = b.node(value).flags();
-                                flags.0 |= NodeFlags::JS_LOC_PRESENT;
-                                b.nodes[value.index()].set_flags(flags);
-                            }
+                        let value = p::seq(b, l, r);
+                        if let Some(outer) = b.cold(id) {
+                            b.set_cold(value, outer);
                         }
+                        let mut flags = b.node(value).flags();
+                        flags.0 |= b.node(id).flags().0 & NodeFlags::JS_LOC_PRESENT;
+                        b.nodes[value.index()].set_flags(flags);
                         Some(value)
                     }
                     (Some(v), None) | (None, Some(v)) => Some(v),
