@@ -15475,14 +15475,17 @@ Line numbers are compiler/ml/typecore.ml's. Nothing is built. Files: `pattern.rs
     and the second begins. An earlier failure proves the next one only when nothing the attempt read can have
     changed: the record has no parameters, so the field's type is closed, and each value from outside that the
     attempt used has a type without a variable that can be bound, now and when the outermost attempt began
-    (`Checker::settled`: the trail tells what was written since). Any other value is typed again, at most 64
+    (`Checker::settled`: the trail tells what was written since), and none was bound since then. Any other value is typed again, at most 64
     times, and the reports repeated are at most 65,536 a unit; past either the unit declines
     (`RepeatedField`), it is never refused. Steps at 5, 10 and 15 deep: 2,632, 6,757, 13,282. 6,000 generated nests, up to seven deep, have OCaml's verdict,
     kind, place and warnings, and none declined.
 
     An optional polymorphic field is `option<'b. t>`: no value and no pattern but `None` and a variable has
     that type, so OCaml refuses `{h: list{}}` for `{h?: 'b. list<'b>}`.
-101. **`switch`.** As decision 82; the slots of the frame are its cases and `WalkState::cases`. Every
+101. **`switch`.** Two rewrites of the front end are not in the tree, and the walk asks for them with the
+    functions today's checker asks: the cases `true` and `false` without a guard are an `if`
+    (`boolean_match_arms`; bs_builtin_ppx.ml:210-243), a local `let` of a record or dict pattern is a `switch`
+    of one case (`single_record_binding`, in `enter_let`; 373-400). The rest as decision 82; the slots of the frame are its cases and `WalkState::cases`. Every
     pattern, then every pattern against one new variable, then the annotations' waiting rows,
     then every pattern against an instance of the scrutinee, then `generalize` of every row, then a case
     at a time: scope, guard against `bool`, body. `unify_var t (newvar ())` (4872) changes no level and

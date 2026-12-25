@@ -25,6 +25,7 @@ use super::unit::changes_warnings;
 use super::{Declined, Stop};
 use crate::intern::StrIdx;
 use crate::parse_arena::{ExprIdx, PatIdx};
+use crate::parser::parsetree_viewer::boolean_match_arms;
 use crate::parser::ast::{Attributes, ExpressionDesc, RecFlag};
 use apply::Matching;
 use record::{FirstAttempt, Repeats};
@@ -559,6 +560,11 @@ impl<'a> Walker<'a> {
             | ExpressionDesc::Pexp_sequence(..) => Declined::Expression,
             ExpressionDesc::Pexp_constraint(parts) => {
                 return self.enter_constraint(node, parts.0, parts.1, walk);
+            }
+            ExpressionDesc::Pexp_match((condition, cases))
+                if boolean_match_arms(self.annot.arena, *cases).is_some() =>
+            {
+                return self.enter_if(node, *condition, walk);
             }
             ExpressionDesc::Pexp_match((matched, _)) => {
                 return Ok(self.enter_switch(node, *matched, walk));

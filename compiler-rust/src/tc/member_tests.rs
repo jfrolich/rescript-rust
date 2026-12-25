@@ -296,6 +296,18 @@ fn a_label_that_is_not_there_comes_before_a_clash() {
 fn programs_have_ocamls_answer() {
     let mut both = Both::new();
     for (text, expected) in [
+        // The front end makes an `if` of the cases `true` and `false`
+        // (compiler/frontend/bs_builtin_ppx.ml:210-243).
+        ("let f = switch 1 { | true => 1 | false => 2 }", "1:16"),
+        ("let f = switch 1 { | false => 1 | true => 2 }", "1:16"),
+        (
+            "let f = switch 1 { | true if true => 1 | false => 2 }",
+            "1:22-25",
+        ),
+        (
+            "let f = switch true { | false => \"\" | true => 2 }",
+            "1:34-35",
+        ),
         // The value of an optional polymorphic field is polymorphic under the
         // `option`, and no value or pattern has such a type.
         (
