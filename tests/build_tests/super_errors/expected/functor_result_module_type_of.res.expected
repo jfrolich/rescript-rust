@@ -1,0 +1,18 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/functor_result_module_type_of.res[0m:[2m10:16[0m
+
+   8 [2m│[0m module N = F(A2)
+   9 [2m│[0m module Ho = (F0: (X: E) => module type of N) => F0(B)
+  [1;31m10[0m [2m│[0m module HF = Ho([1;31mF[0m)
+  11 [2m│[0m 
+
+  Signature mismatch:
+  
+  At position (X) => <here>
+  
+  Actual declaration ([36m/.../fixtures/functor_result_module_type_of.res[0m:[2m4:3-21[0m):
+    type box = F(X).box = Box(X.t)
+  
+  Expected declaration ([36m/.../fixtures/functor_result_module_type_of.res[0m:[2m4:3-21[0m):
+    type box = F(A2).box = Box(A2.t)
