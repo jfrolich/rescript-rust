@@ -189,10 +189,10 @@ fn answers_are_those_of_all_values() {
             })
             .collect();
         let all = (1u128 << vs.len()) - 1;
-        m.classify(&cases);
+        m.classify(&cases, |i| !guard[i]);
         let cov = (0..n).filter(|&i| !guard[i]).fold(0, |s, i| s | sets[i]);
         let mut rows = vec![];
-        m.minimal(&mut T, &cases, |i| !guard[i], &mut rows);
+        m.minimal(&mut T, &cases, &mut rows);
         // get_mins with the pairs themselves
         let mut keep: Vec<usize> = (0..n).filter(|&i| !guard[i]).collect();
         let l = keep.clone();
@@ -227,7 +227,7 @@ fn answers_are_those_of_all_values() {
         }
         for q in 0..n {
             let mut rows = vec![];
-            m.minimal_before(&mut T, &cases, q, |i| !guard[i], &mut rows);
+            m.minimal_before(&mut T, &cases, q, &mut rows);
             let before = (0..q).filter(|&i| !guard[i]).fold(0, |s, i| s | sets[i]);
             let used = sets[q] & !before != 0;
             let mut v = vec![];
@@ -297,21 +297,26 @@ impl Types for Wide {
     fn close(&mut self, _: Node) {}
 }
 
-/// The steps of both checks of the cases `make` makes.
-fn steps_of(size: u32, make: impl Fn(&mut Matrix, u32) -> Vec<u32>) -> u64 {
+/// The steps of both checks of the cases `make` makes; those that `guarded` names
+/// have a guard.
+fn steps_of(
+    size: u32,
+    make: impl Fn(&mut Matrix, u32) -> Vec<u32>,
+    guarded: impl Fn(u32, u32) -> bool,
+) -> u64 {
     let mut m = Matrix::default();
     m.clear();
     let cases = make(&mut m, size);
     let mut types = Wide(size + 1);
     steps::scope(|| {
-        m.classify(&cases);
+        m.classify(&cases, |case| !guarded(size, case as u32));
         let mut rows = Vec::new();
-        m.minimal(&mut types, &cases, |_| true, &mut rows);
+        m.minimal(&mut types, &cases, &mut rows);
         // Of 1,000 questions and more OCaml leaves some, so either answer.
         m.exhaust(&mut types, &rows, NONE);
         for case in 0..cases.len() {
             rows.clear();
-            m.minimal_before(&mut types, &cases, case, |_| true, &mut rows);
+            m.minimal_before(&mut types, &cases, case, &mut rows);
             let mut verdicts = Vec::new();
             m.unused(&mut types, &rows, cases[case], &mut verdicts);
             assert!(verdicts.is_empty());
@@ -322,7 +327,19 @@ fn steps_of(size: u32, make: impl Fn(&mut Matrix, u32) -> Vec<u32>) -> u64 {
 /// Ten times the input costs at most eleven times the steps, and no more than
 /// `each` a unit of it.
 fn linear(what: &str, each: u64, make: impl Fn(&mut Matrix, u32) -> Vec<u32>) {
-    let (small, large) = (steps_of(1_000, &make), steps_of(10_000, &make));
+    linear_guarded(what, each, make, |_, _| false);
+}
+
+fn linear_guarded(
+    what: &str,
+    each: u64,
+    make: impl Fn(&mut Matrix, u32) -> Vec<u32>,
+    guarded: impl Fn(u32, u32) -> bool + Copy,
+) {
+    let (small, large) = (
+        steps_of(1_000, &make, guarded),
+        steps_of(10_000, &make, guarded),
+    );
     println!("{what}: {small} and {large}");
     assert!(large <= 11 * small, "{what}: {small} and {large}");
     assert!(small <= each * 1_000, "{what}: {small}");
@@ -369,6 +386,48 @@ fn cases_that_differ_are_not_compared() {
         cases.push(ANY);
         cases
     });
+}
+
+/// A case with a guard makes no later one unused (`do_rec`, 2485), so none is
+/// compared with it, however many have one head.
+#[test]
+fn no_case_is_compared_with_a_guarded_one() {
+    // `A(1) if .., A(2) if .., B2, A(4) if ..`: every third has no guard and a
+    // constructor of its own.
+    linear_guarded(
+        "guarded, one constructor, and others",
+        60,
+        |m, size| {
+            (0..size)
+                .map(|at| match at % 3 {
+                    2 => constructor(m, at, &[]),
+                    _ => constructor(m, 0, &[]),
+                })
+                .collect()
+        },
+        |_, case| case % 3 != 2,
+    );
+    linear_guarded(
+        "guarded, one constructor",
+        60,
+        |m, size| (0..size).map(|_| constructor(m, 0, &[])).collect(),
+        |_, _| true,
+    );
+    // `A, _ if .., _ if .., B, C ..`: a wildcard is compared with the one case
+    // before it that counts, not with those after it.
+    linear_guarded(
+        "guarded wildcards between",
+        60,
+        |m, size| {
+            (0..size)
+                .map(|at| match at {
+                    _ if 0 < at && at < size / 2 => ANY,
+                    _ => constructor(m, at, &[]),
+                })
+                .collect()
+        },
+        |size, case| 0 < case && case < size / 2,
+    );
 }
 
 #[test]

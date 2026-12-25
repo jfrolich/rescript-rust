@@ -487,7 +487,7 @@ fn text<'a>(b: &mut Builder<'a>, value: J<'a>) -> String {
     let statement = b.exp(assignment);
     b.stage(statement);
     let list = b.list(mark);
-    let list = b.seal(list, &Names::new()).unwrap();
+    let list = b.seal(list, &Names::new());
     let body = b.statements_of(list);
     print_with_copies(b, body, 2 * COPIES, COPIES).replace(&format!("v{INTEGERS}."), "Primitive_int.")
 }

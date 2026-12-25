@@ -1165,9 +1165,7 @@ fn primitive_description_from_value_decl(
 /// relative path through the value its module exports. O(1).
 fn no_cross_module_inline(prim: &crate::types::PrimitiveDescription) -> bool {
     use crate::types::decl::PrimKind;
-    use crate::types::external_ffi_types::{ExternalFfi, is_relative};
-    matches!(&prim.prim_kind, PrimKind::KindExternal(spec)
-        if matches!(&**spec, ExternalFfi::FfiBs(_, _, decl) if is_relative(decl, &prim.prim_name)))
+    matches!(&prim.prim_kind, PrimKind::KindExternal(spec) if spec.is_relative(&prim.prim_name))
 }
 
 /// The kind of an external declared in a signature (typedecl.ml
@@ -1293,7 +1291,7 @@ fn check_resolved_external(
         }
     };
     match &vd.pval_prim {
-        Some(PrimitiveRepr::PrimName(name)) if arena.get_string(*name) == INLINE_CONST_PRIM => {
+        Some(prim) if prim.has_reserved_name(arena) => {
             Err(TypeModError::ReservedInlinePrimitive { loc: vd.pval_loc })
         }
         Some(PrimitiveRepr::PrimFfi { warnings, .. }) => {
@@ -1314,10 +1312,6 @@ fn check_resolved_external(
         _ => Ok(()),
     }
 }
-
-/// `Ast_external_mk.inline_const_prim`: the primitive of an `@inline`
-/// constant's declaration.
-const INLINE_CONST_PRIM: &str = "#rescript-inline";
 
 fn decl_attrs_to_parser_attrs(
     arena: &ParseArena,

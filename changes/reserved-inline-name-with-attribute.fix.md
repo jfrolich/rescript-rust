@@ -1,0 +1,1 @@
+- Refuse the primitive name `#rescript-inline` also on an external with an attribute such as `@module` or `@send`, as the OCaml compiler does.
