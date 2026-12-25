@@ -3514,9 +3514,26 @@ What the comparison of the corpora found, each a rule now:
 
 *How it is compared.* The two printers lay a file out differently, so a position is
 the number of the JavaScript token it stands before (`emit/sourcemap_compare.rs`),
-with the parentheses between the two. Where `oxc_codegen` leaves out parentheses,
-positions that only they kept apart are one, the outermost: `x << 1 << 1` for
-`(x << 1) << 1`. That is the one accepted difference.
+with the parentheses between the two. The test of the corpora and
+`tests/oxc_sourcemap_oracle.rs` use this one comparison.
+
+*Accepted difference: joined positions.* The printer in use writes, as OCaml does,
+`(s.charCodeAt(j) << 8) | w`, with the position of the `<<` at the `(` and that of
+the call behind it. `oxc_codegen` leaves the parentheses out, so both are at one
+column, where OCaml's own rule keeps the first, the outermost
+(`js_source_map.ml:180`). A mapping may be missing only when no parenthesis is
+left between it and the one kept before it; the outermost always stays, and one
+more of ours is never accepted. This is about the new printer only.
+
+| Corpus, outputs with a source map | Joined | On two lines of the source |
+| --- | --- | --- |
+| The runtime, both module formats | 12 | 2 |
+| `tests/tests` | 20 | 10 |
+| `tests/build_tests/source_map`, both module formats | 0 | 0 |
+
+Of 33,613 mappings in all; the others are equal. The number per corpus is an exact
+figure in the test (`JOINED`). On two lines, an error in the inner part is reported
+at the line of the outer one.
 
 *Accepted difference.* With an output directory of `.` OCaml counts the dot as a
 directory and writes `../A.res` for a source beside its output, a file that does
