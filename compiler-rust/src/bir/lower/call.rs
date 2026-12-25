@@ -139,7 +139,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         self.swap_fragment_tables();
         // J lowering can append function headers before another L fragment is
         // imported. Its dense owner table must cover those header identities.
-        self.source.func_owners.resize(self.source.vars.funcs.len(), None);
+        self.source.cover_headers();
         let result = (|| {
             let template = if let Some(&template) = self.inline_templates.get(&key) { template } else {
                 // Import only once per immutable export. Beta reduction copies
@@ -207,7 +207,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             self.arena.pools.j_modules.push(crate::js_ir::ModuleId { id, kind: crate::js_ir::Kind::Ml, dynamic_import: false });
             self.module_constants.push(ModuleConstants::Unread);
         }
-        self.arena.func_owners.resize(self.arena.vars.funcs.len(), None);
+        self.arena.cover_headers();
         self.awaited_units.resize(self.arena.vars.len(), false);
         self.invalid_module_paths.resize(self.source.nodes.len(), false);
         self.switch_facts.resize(self.source.nodes.len(), super::switch::Facts::default());

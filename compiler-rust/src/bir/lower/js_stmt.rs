@@ -34,7 +34,7 @@
 //! Every function is O(1) unless its comment says otherwise. A constructor
 //! that consumes a list costs one step per statement of the list (it
 //! adopts each once). Nothing here allocates in a warm unit.
-use super::js::{Js, Pools};
+use super::js::{Found, Js, Pools};
 use crate::bir::{FuncId, StrId, SwitchId, VarId};
 use crate::emit::row::Kind;
 use crate::lambda::LamLoc;
@@ -101,6 +101,16 @@ pub enum Below {
     Function(FuncId),
     /// A reference to a variable that is a JavaScript global.
     Global(VarId),
+}
+
+/// What [`JsStmt::imports`] finds. 8 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Import {
+    /// A reference to an imported module or to a member of one.
+    Module(crate::bir::ImportId),
+    /// A `Some(value)` that prints as a call of `Primitive_option`
+    /// ([`Js::optional`]), which no reference names.
+    Option,
 }
 
 /// The statement half of the interface.
@@ -534,6 +544,38 @@ pub trait JsStmt: Js {
     /// T6r-e), and `globals.rs`, the references `decide` finds through
     /// the sites of each global (slice T6r-f).)
     fn below(&mut self, a: &mut Pools, s: &mut Self::S, want: u16, visit: impl FnMut(Below) -> bool) -> u32;
+    /// The function literal of `header`, by its id, while it is live: `None`
+    /// once it was released, and for a header no literal has. The id is a key
+    /// ([`Js::owner`] climbs from it). O(1); counts no step. (`shake.rs`, the
+    /// debug check of its walk; `names.rs`, whether a scope is still there.)
+    fn literal(&self, a: &Pools, header: FuncId) -> Option<u32>;
+    /// Every reference and every function literal of the statement `s`, in its
+    /// expressions and in the statements of its lists, each given to `visit`
+    /// once: [`Js::references`] of a whole statement. A function literal is
+    /// given by its header and not entered. The variable a statement binds is
+    /// no reference. The one a range loop over an existing variable writes
+    /// ([`Kind::ForRangeExisting`]) is; the one of a [`Kind::ForRange`] is not,
+    /// also when a declaration before the loop holds it (`shake.rs` adds that).
+    /// The order is the implementation's. Returns the nodes read, the
+    /// statement counted. The walk is the implementation's, over its own work
+    /// stack: no recursion, and nothing allocated once the stack has held a
+    /// statement as wide and as deep. Counts no step. (`shake.rs`: what a
+    /// statement that is no root refers to.)
+    fn references_in(&mut self, a: &Pools, s: &Self::S, visit: impl FnMut(Found)) -> u32;
+    /// What refers to an imported module in the statement `s`, in the order of
+    /// print, in its lists and in the bodies of its function literals too,
+    /// until `visit` returns true. Returns the nodes read. No list of `s` is
+    /// taken out. The walk is the implementation's, over its own work stack: no
+    /// recursion, and nothing allocated once the stack has held a statement as
+    /// wide and as deep. Counts no step. (`import.rs`, `State::first_named`: of
+    /// two entries of one file the one the program refers to first.)
+    fn imports(&mut self, a: &Pools, s: &Self::S, visit: impl FnMut(Import) -> bool) -> u32;
+    /// The program is built, `root` its root block: what the implementation
+    /// keeps beside the nodes for its own edits is computed here, once a unit
+    /// and before [`JsStmt::body`] of `root` is taken. On rows one step per node
+    /// (`Bir::finish_bulk`); an implementation that owns its nodes keeps
+    /// nothing. (`mod.rs`, `State::finish`.)
+    fn complete(&mut self, a: &mut Pools, root: &Self::S);
     /// Room for [`JsStmt::below`] of any statement of the unit as it is
     /// now, so that no descent of the replay grows the walk's stack: the
     /// caller asks once a unit, before its first descent, and only when

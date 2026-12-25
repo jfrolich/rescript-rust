@@ -687,7 +687,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         // Each imported apply header can produce one ordinary JS call payload.
         // Reserve that known count; primitives/inlining retain safe growth.
         arena.pools.js.reserve_exact(arena.pools.apply.len());
-        arena.func_owners.resize(arena.vars.funcs.len(), None);
+        arena.cover_headers();
         // Imported binders, export bindings and one result binding per switch.
         let output_vars = input.arena.vars.len() + input.export_vars.len() + arena.pools.switches.len();
         arena.capture_binders.reserve_exact(output_vars);
@@ -958,7 +958,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         for header in &mut self.arena.pools.catches {
             header.uses = 0;
         }
-        self.arena.finish_bulk(root);
+        self.js.complete(&mut self.arena, &block);
         // THREE_TREES 11.4, "T4g: the splice": the lists are sealed first,
         // so the bindings around a reference are final where the shadowed
         // globals are decided and the names given.
@@ -997,7 +997,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         self.names.reserve(&self.arena);
         let mut printed = crate::emit::Printed::default();
         let replayed = self.replay_names(&mut block, &modules, &mut printed);
-        self.keep_first_named(root, &mut modules, &mut printed);
+        self.keep_first_named(&block, &mut modules, &mut printed);
         let sealed = self.names.sealed();
         debug_assert_eq!(self.js.stmt_id(&self.arena, &block), root.0, "the root keeps its id through the replay");
         let (adopted_nodes, name_log_steps) = self.arena.js_scope.as_ref()
@@ -1109,14 +1109,10 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         list.dedup_by(|import, first| {
             let same = is_same(*import, *first);
             if same {
-                // The source's entry is sorted first; a reference decides.
-                let two_kinds = modules[import.index()].kind != modules[first.index()].kind;
-                if two_kinds && is_referenced(*import) && !is_referenced(*first) {
-                    for printed in printed.iter_mut().filter(|printed| **printed == *first) {
-                        *printed = *import;
-                    }
-                    *first = *import;
-                } else if two_kinds && is_referenced(*import) {
+                // The source's entry is sorted first; when the program refers
+                // to the other, the first reference decides
+                // (`State::keep_first_named`).
+                if modules[import.index()].kind != modules[first.index()].kind && is_referenced(*import) {
                     shared.push([*first, *import]);
                 }
                 printed[import.index()] = *first;

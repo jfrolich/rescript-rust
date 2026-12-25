@@ -82,7 +82,7 @@ impl FreeRef {
 pub(crate) struct ScopeRow {
     /// The header of the `JFun` (after a unit parameter was dropped and
     /// after the tail-call rewrite replaced the parameters). The node is
-    /// `Bir::func_owners[function]`; none when the literal was released.
+    /// `JsStmt::literal` of it; none when the literal was released.
     pub(crate) function: FuncId,
     /// Where the row's entries start in `Log::free`; they end where those
     /// of the next row start. Written by `settle`.
@@ -276,8 +276,8 @@ impl Log {
     }
 
     /// Whether the function of `row` is still there; the program is. O(1).
-    pub(crate) fn is_live(&self, bir: &Bir, row: ScopeId) -> bool {
-        row == ScopeId::PROGRAM || bir.func_owners[self.rows[row.0 as usize].function.index()].is_some()
+    pub(crate) fn is_live<B: JsStmt>(&self, js: &B, bir: &Bir, row: ScopeId) -> bool {
+        row == ScopeId::PROGRAM || js.literal(bir, self.rows[row.0 as usize].function).is_some()
     }
 
     /// The row of the function the statements of `row` stand in. Shortens
@@ -538,8 +538,8 @@ pub(crate) fn open(bir: &mut Bir) -> ScopeId {
 /// without the unit parameter was allocated), so that the function's
 /// parameters are the printed ones: they get this row as their home. Cost:
 /// one write per parameter and two for the row; `of_function` may grow.
-pub(crate) fn close(bir: &mut Pools, function: FuncId) -> ScopeId {
-    assert!(bir.func_owners[function.index()].is_some(), "close after the function literal is built");
+pub(crate) fn close<B: JsStmt>(js: &B, bir: &mut Pools, function: FuncId) -> ScopeId {
+    assert!(js.literal(bir, function).is_some(), "close after the function literal is built");
     let mut scope = bir.js_scope.take().expect("lowering scope");
     let log = &mut scope.names;
     let row = log.open.pop().expect("a function scope is open");
@@ -950,7 +950,7 @@ pub(crate) fn replay<B: JsStmt>(
     for (row, info) in log.rows.iter().enumerate().skip(1) {
         if info.flags & (ScopeRow::CLOSED | ScopeRow::MERGED) == ScopeRow::CLOSED
             && log.scope(info.function) == Some(ScopeId(row as u32))
-            && bir.func_owners.get(info.function.index()).copied().flatten().is_some()
+            && js.literal(bir, info.function).is_some()
         {
             unfound += 1;
         }
@@ -1597,14 +1597,14 @@ impl<B: JsStmt> Replay<'_, '_, B> {
 /// list per function literal, a copy included), as identifiers, for the
 /// comparison with the pass (`emit::naming::compare_with_pass`). Check mode
 /// only. Cost: one step per row and per entry; allocates the result.
-pub(crate) fn free_lists(bir: &Bir, idents: &[crate::ident::Ident]) -> crate::emit::FreeLists {
+pub(crate) fn free_lists<B: JsStmt>(js: &B, bir: &Bir, idents: &[crate::ident::Ident]) -> crate::emit::FreeLists {
     let log = &bir.js_scope.as_ref().expect("lowering scope").names;
     let mut lists = crate::emit::FreeLists::default();
     for (row, info) in log.rows.iter().enumerate().skip(1) {
         if info.flags & ScopeRow::CLOSED == 0 {
             continue;
         }
-        if bir.func_owners.get(info.function.index()).copied().flatten().is_none() {
+        if js.literal(bir, info.function).is_none() {
             continue;
         }
         for &entry in log.free(ScopeId(row as u32)) {
@@ -1782,7 +1782,7 @@ mod tests {
         fn function(&mut self, header: FuncId, statements: &[NodeId]) -> (NodeId, ScopeId) {
             let body = self.block(statements);
             let function = self.b.new_node(View::JFun { body, header }, 0);
-            (function, close(&mut self.b, header))
+            (function, close(&Rows::default(), &mut self.b, header))
         }
         fn log(&self) -> &Log {
             &self.b.js_scope.as_ref().unwrap().names
@@ -1835,7 +1835,7 @@ mod tests {
             let replayed = replay(&mut Rows::default(), &mut self.b, &mut Rows::stmt_from_node(root), &self.idents, &program, (&mut Tables::default(), &mut Scratch::default()), &mut printed);
             let idents: Vec<Ident> = (0..self.b.vars.len()).map(|var| self.idents[self.b.vars.j_origin[var].index()]).collect();
             let modules: Vec<Ident> = self.b.pools.j_modules.iter().map(|module| module.id).collect();
-            let free = free_lists(&self.b, &self.idents);
+            let free = free_lists(&Rows::default(), &self.b, &self.idents);
             let module_list: Vec<_> = imports.iter().map(|import| self.b.pools.j_modules[import.index()].clone()).collect();
             let export_idents = exports.iter().map(|var| self.idents[var.index()]).collect();
             let reservation_idents = reservations.iter().map(|var| self.idents[var.index()]).collect();
@@ -2226,7 +2226,7 @@ mod tests {
         // `f` (nothing free), then `g` (`v`).
         let (mut u, _, _, [v, _]) = nested(true);
         settle(&Rows::default(), &mut u.b, &u.idents);
-        let lists = free_lists(&u.b, &u.idents);
+        let lists = free_lists(&Rows::default(), &u.b, &u.idents);
         assert_eq!(lists.idents, [u.idents[v.index()]]);
         assert_eq!(lists.ends, [0, 1]);
     }

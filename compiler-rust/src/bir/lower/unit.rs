@@ -128,13 +128,16 @@ mod tests {
     // T4f: the shake's statements and rows, two more; in a unit with a
     // declaration that is no root also its tables of nodes and functions,
     // their paths, its edges, its work and what it removes, once a unit.
+    // T6v: one less in these two units, whose declaration that is no root holds
+    // no reference. The shake reads forward from such declarations; it climbed
+    // from each reference to them and noted the nodes it passed.
     #[test]
     fn full_unit_allocation_boundary_conditionals() {
         assert_unit_allocation_count("conditionals", 90);
     }
     #[test]
     fn full_unit_allocation_boundary_switches() {
-        assert_unit_allocation_count("switches", 116);
+        assert_unit_allocation_count("switches", 115);
     }
     #[test]
     fn full_unit_allocation_boundary_applications() {
@@ -151,7 +154,7 @@ mod tests {
     }
     #[test]
     fn full_unit_allocation_boundary_untagged() {
-        assert_unit_allocation_count("untagged", 168);
+        assert_unit_allocation_count("untagged", 167);
     }
 
     /// Import is outside measurement; fresh state construction, lowering,
