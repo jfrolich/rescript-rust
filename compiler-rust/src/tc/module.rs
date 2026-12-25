@@ -5,8 +5,8 @@
 use super::name_table::Name;
 use super::names::{ModuleShape, PathError};
 use super::scope::{
-    Binder, BinderKind, DEPRECATED, Found, Key, NONE, Namespace, OPEN_OVERRIDE, Scopes, TableId,
-    UnitSource,
+    Binder, BinderKind, DEPRECATED, Found, Key, NONE, Namespace, OPEN_OVERRIDE, POSITIVE, Scopes,
+    TableId, USED, UnitSource,
 };
 use crate::js_ir::printer::convert_ident_cow;
 
@@ -139,6 +139,53 @@ impl Scopes {
             }
         }
         Ok(shape)
+    }
+
+    /// What the unit exports is used: the members among what was bound since
+    /// `from`, and those of its modules, however deep. OCaml marks them when it
+    /// compares the signature of a unit with itself (compiler/ml/
+    /// typemod.ml:1860; includemod.ml:61, 70, 403; includecore.ml:639, 716): a
+    /// constructor and an exception as built. What an alias stands for is not
+    /// looked into. Called at the end of the unit, before [`Scopes::finish`]; a
+    /// value that a later one replaced is no member and stays unused.
+    ///
+    /// Cost: 1 step a binding and a member, and [`Scopes::mark_type`] of each
+    /// type.
+    pub fn mark_exported(&mut self, from: u32) {
+        let mut tables = Vec::new();
+        for at in from as usize..self.log.len() {
+            let binder = self.log[at];
+            let key = self.binders.key[binder as usize] as usize;
+            // Two constructors of one name are both members.
+            if self.heads[key] == binder || self.binders.kind[binder as usize].is_constructor() {
+                self.mark_member(Binder(binder), &mut tables);
+            }
+        }
+        while let Some(TableId(table)) = tables.pop() {
+            let row = self.tables[table as usize];
+            for at in row.first..row.first + row.len {
+                self.mark_member(Binder(self.members[at as usize].target), &mut tables);
+            }
+        }
+    }
+
+    /// One member of [`Scopes::mark_exported`]; the table of a module is left in
+    /// `tables`.
+    fn mark_member(&mut self, binder: Binder, tables: &mut Vec<TableId>) {
+        let at = binder.0 as usize;
+        match self.binders.kind[at] {
+            BinderKind::Type => return self.mark_type(binder),
+            BinderKind::Module if self.binders.payload[at] != NONE => {
+                tables.push(TableId(self.binders.payload[at]));
+            }
+            _ => {}
+        }
+        let bits = if self.binders.kind[at].is_constructor() {
+            POSITIVE
+        } else {
+            USED
+        };
+        self.mark(binder, bits);
     }
 
     /// 2 steps: a module pushed, armed for warning 60 and bound.
@@ -490,6 +537,63 @@ mod tests {
         assert_eq!(clash(&nested, true), None);
     }
 
+    /// `f01.res` of the slice's OCaml programs, by the names that warn.
+    #[test]
+    fn what_a_unit_exports_is_used() {
+        fn armed(s: &mut Scopes, text: &str, kind: BinderKind) -> Binder {
+            let key = key(s, text, kind.namespace());
+            let binder = s.binders.push(key, NONE, 0, kind);
+            s.bind(binder);
+            s.arm(binder);
+            binder
+        }
+        fn members(s: &mut Scopes, tag: &str) {
+            armed(s, &format!("v{tag}1"), BinderKind::Let);
+            for (text, kind) in [
+                ("t", BinderKind::Type),
+                ("C", BinderKind::Constructor),
+                ("C", BinderKind::Constructor),
+                ("E", BinderKind::Extension),
+                ("e", BinderKind::External),
+            ] {
+                armed(s, &format!("{text}{tag}"), kind);
+            }
+        }
+        let (mut s, unit) = unit();
+        members(&mut s, "0");
+        armed(&mut s, "twice", BinderKind::Let);
+        armed(&mut s, "twice", BinderKind::Let);
+        // `module M = {module N = {..}; let twice; let twice}`
+        let m = s.enter_structure();
+        let n = s.enter_structure();
+        members(&mut s, "N");
+        let table = s.leave_structure(n);
+        let i = item(&mut s, "N", 0, false);
+        s.bind_module(i, table);
+        armed(&mut s, "again", BinderKind::Let);
+        armed(&mut s, "again", BinderKind::Let);
+        let table = s.leave_structure(m);
+        let i = item(&mut s, "M", 0, false);
+        s.bind_module(i, table);
+        // `let f = () => {module L = {..}}`, and an alias of it nobody can name.
+        s.enter();
+        let l = s.enter_structure();
+        members(&mut s, "L");
+        let table = s.leave_structure(l);
+        let i = item(&mut s, "L", 0, false);
+        s.bind_module(i, table);
+        s.leave();
+        s.mark_exported(unit.log);
+        s.finish();
+        let mut warned: Vec<_> = (s.warnings.iter())
+            .map(|w| Key(s.binders.key[w.a as usize]).name())
+            .map(|name| s.names.text(name).to_string())
+            .collect();
+        warned.sort();
+        let expected = ["CL", "CL", "EL", "L", "again", "eL", "tL", "twice", "vL1"];
+        assert_eq!(warned, expected);
+    }
+
     /// Modules one in another, each with a name of the one around it.
     #[test]
     fn nested_structures_are_linear() {
@@ -510,6 +614,8 @@ mod tests {
                 }
             });
             assert!(count <= 12 * n, "{count}");
+            let count = steps::scope(|| s.mark_exported(0));
+            assert!(count <= 2 * n + 2, "{count}");
         }
     }
 }

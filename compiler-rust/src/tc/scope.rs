@@ -119,6 +119,11 @@ pub enum BinderKind {
 }
 
 impl BinderKind {
+    /// O(1): a constructor of a variant, or an exception.
+    pub const fn is_constructor(self) -> bool {
+        matches!(self, BinderKind::Constructor | BinderKind::Extension)
+    }
+
     /// O(1): the namespace a binder of this kind is bound in.
     pub const fn namespace(self) -> Namespace {
         match self {
