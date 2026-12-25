@@ -451,8 +451,10 @@ fn a_unit_of_the_new_road_is_read_without_a_conversion() {
         for ((name, text), road) in texts.iter().zip(roads) {
             let file = format!("{name}.res");
             let mut options = options(road, &[], "-a");
-            // Without a package for both, an import is an error.
+            // Without a package for both, an import is an error; without the file, no import
+            // is written.
             options.package_name = Some("chain".to_string());
+            options.source_filename = Some(file.clone());
             options.output_module_format = Some(ModuleFormat::EsModule);
             let _ = compiled();
             let done =
@@ -493,7 +495,7 @@ fn a_unit_of_the_new_road_is_read_without_a_conversion() {
     }
     let imports = &fingerprints[1][2].1;
     assert!(
-        imports.contains("First.mjs") && imports.contains("Second.mjs"),
+        imports.contains("import * as First from") && imports.contains("import * as Second from"),
         "{imports}"
     );
     assert_eq!(fingerprints[0], fingerprints[1]);
