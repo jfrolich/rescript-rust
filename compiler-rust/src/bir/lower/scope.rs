@@ -280,6 +280,20 @@ impl Scope {
         }
     }
 
+    /// The reference to the global `var` recorded at `site` prints as a member
+    /// of `globalThis`: it reads that variable from now on, in the function it
+    /// stands in. Cost: O(1), one push.
+    pub(super) fn reads_global_this(&mut self, var: VarId, site: u32, global_this: VarId) {
+        let Site { node, row, .. } = self.sites[site as usize];
+        debug_assert!(node != NodeId(u32::MAX) && row != super::names::ScopeRow::GONE, "a reference that is gone is qualified");
+        self.gone(var, site);
+        let index = u32::try_from(self.sites.len()).expect("site capacity");
+        let head = &mut self.site_heads[global_this.index()];
+        self.sites.push(Site { node, next: *head, row });
+        *head = index + 1;
+        self.uses[global_this.index()].remaining += 1;
+    }
+
     /// Release the reference to `var` recorded at `site`. Cost: O(1).
     pub(crate) fn released(&mut self, var: VarId, site: u32) {
         // What `gone` took is given back first: the count cannot pass zero.

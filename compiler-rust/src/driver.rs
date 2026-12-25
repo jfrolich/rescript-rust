@@ -13264,6 +13264,70 @@ let f = (d: dict<bool>, x: [#x | #y(bool) | #z], n: bool) => switch (d, x) {
         (place.to_string(), message.join("\n"))
     }
 
+    /// The type of a GADT constructor is built for an expected type that does
+    /// not have its head yet, and for no other (`unify_head_only`).
+    #[test]
+    fn a_head_the_expected_type_has_is_not_built() {
+        let built = |parameter: &str, cases: &str| {
+            let source = format!(
+                "type rec g<_> = I(int): g<int> | L(g<'c>): g<option<'c>>\ntype rec c<'a> = C(int): c<array<int>> constraint 'a = array<'b>\ntype a<'a> = g<'a>\nlet f = (type b, {parameter}) => switch x {{ {cases} | _ => 0 }}"
+            );
+            let options = super::CompilerOptions {
+                nopervasives: true,
+                ..Default::default()
+            };
+            let before = crate::types::typecore::HEADS_BUILT.get();
+            super::compile_source_in_process(
+                &source,
+                "Heads.res",
+                "Heads",
+                &options,
+                &crate::cmi::persistent_env::ModuleRegistry::new(),
+                false,
+                None,
+            )
+            .map(|_| ())
+            .unwrap_or_else(|error| panic!("{source}: {error:#}"));
+            crate::types::typecore::HEADS_BUILT.get() - before
+        };
+        let hundred = |case: fn(usize) -> String| (0..100).map(case).collect::<String>();
+        assert_eq!(built("x: g<b>", &hundred(|n| format!("| I({n}) => 1 "))), 0);
+        assert_eq!(built("x: g<b>", &hundred(|n| format!("| L(I({n})) => 1 "))), 0);
+        assert_eq!(built("x: c<array<b>>", &hundred(|n| format!("| C({n}) => 1 "))), 0);
+        // An abbreviation has another head.
+        assert!(built("x: a<b>", &hundred(|n| format!("| I({n}) => 1 "))) >= 100);
+    }
+
+    /// A pattern reads the equations of those before it from the environment
+    /// they were added to: with n constructors side by side that each add one,
+    /// none is read or copied again.
+    #[test]
+    fn equations_side_by_side_are_not_merged_again() {
+        let read = |n: usize| {
+            let source = format!(
+                "type rec eq<_, _> = Refl: eq<'a, 'a>\ntype rec e = E(eq<'b, int>, 'b): e\nlet f = (x: array<e>) => switch x {{ | [{}] => 1 | _ => 2 }}",
+                vec!["E(Refl, 0)"; n].join(", ")
+            );
+            let run = move || {
+                let options = super::CompilerOptions {
+                    nopervasives: true,
+                    ..Default::default()
+                };
+                super::compile_source_to_js_with_options(&source, "Equations.res", &options).expect("compiles");
+                crate::types::typecore::EQUATIONS_READ.get()
+            };
+            // The match compiler goes one level deeper for each column.
+            std::thread::Builder::new()
+                .stack_size(256 << 20)
+                .spawn(run)
+                .expect("a thread")
+                .join()
+                .expect("compiles")
+        };
+        let (small, large) = (read(100), read(1_000));
+        assert!(small >= 100 && large <= 11 * small, "{small} {large}");
+    }
+
     /// CHECKER_DEPARTURES I: to compare `int` with the constraint `t2` is to
     /// expand `t2`, which is `t1<int>`. OCaml's compiler overflows its stack
     /// (ctype.ml:1267-1285), so no fixture can hold these.
