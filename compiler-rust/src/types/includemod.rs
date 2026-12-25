@@ -1888,7 +1888,10 @@ fn register_paired_signature_substitution(
     subst: &mut InclusionSubst,
 ) {
     match (paired.impl_item, paired.sig_item) {
-        (SignatureItem::SigType(impl_id, _, _), SignatureItem::SigType(sig_id, sig_decl, _)) => {
+        (SignatureItem::SigType(impl_id, _, _), SignatureItem::SigType(sig_id, _, _)) => {
+            // The path an item came with is no name of it here: `Own` of
+            // `module type of A.M` came from `A.M.Own`, which in this
+            // signature still means that module.
             // OCaml compiler/ml/includemod.ml:348-359 registers paired
             // signature type components with `Subst.add_type id2 (Pident id1)`;
             // compiler/ml/subst.ml:87-95 then rewrites exact type paths before
@@ -1903,14 +1906,8 @@ fn register_paired_signature_substitution(
                     impl_path,
                 );
             }
-            if let Some(sig_path) = &sig_decl.type_path {
-                subst.type_paths.insert(*sig_path, impl_path);
-            }
         }
-        (
-            SignatureItem::SigModule(impl_id, _, _),
-            SignatureItem::SigModule(sig_id, sig_decl, _),
-        ) => {
+        (SignatureItem::SigModule(impl_id, _, _), SignatureItem::SigModule(sig_id, _, _)) => {
             // OCaml compiler/ml/includemod.ml:360-362 adds module and
             // module-type substitutions; compiler/ml/subst.ml:69-75 applies
             // them to exact paths before dotted-prefix recursion.
@@ -1923,9 +1920,6 @@ fn register_paired_signature_substitution(
                     Path::pdot(*access_path, sig_id.name()),
                     impl_path,
                 );
-            }
-            if let Some(sig_path) = &sig_decl.md_path {
-                subst.module_paths.insert(*sig_path, impl_path);
             }
         }
         (SignatureItem::SigModtype(impl_id, _), SignatureItem::SigModtype(sig_id, _)) => {
