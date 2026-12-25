@@ -11,6 +11,7 @@ use super::expand::ExpandMode;
 use super::graph::{CONSTR, GENERIC, Graph, NONE, Node, TUPLE, Ty, VAR};
 use super::name_table::Name;
 use super::scope::{Binder, BinderKind, Key, Namespace, PATTERN, WarningKind};
+use super::segment::EXTENDED;
 use super::unify::Clash;
 use super::walk::rows::PatRow;
 use super::walk::{ErrorKind, Scheme, UNUSED, Walker};
@@ -275,7 +276,47 @@ impl<'a> Walker<'a> {
     ///
     /// Cost: 1 step a node, and what each kind says. No function here calls
     /// itself.
+    #[inline]
     pub fn pattern(&mut self, node: PatIdx, expected: Ty, binds: BinderKind) -> Result<u32, Stop> {
+        match self.leaf(node, expected, binds)? {
+            Some(pat) => Ok(pat),
+            None => self.composite(node, expected, binds),
+        }
+    }
+
+    /// A variable or `_`: its pool index, 1 step and no frame. `None` for any other
+    /// pattern, of which nothing is read but its kind.
+    #[inline]
+    pub fn leaf(
+        &mut self,
+        node: PatIdx,
+        expected: Ty,
+        binds: BinderKind,
+    ) -> Result<Option<u32>, Stop> {
+        let pattern = self.annot.arena.get_pat(node);
+        let name = match &pattern.ppat_desc {
+            PatternDesc::Ppat_any => None,
+            PatternDesc::Ppat_var(name) => Some(name),
+            _ => return Ok(None),
+        };
+        #[cfg(test)]
+        super::steps::tick();
+        self.no_warning_scope(&pattern.ppat_attributes)?;
+        let loc = pattern.ppat_loc.0;
+        let (kind, binder) = match name {
+            Some(name) => {
+                let binder = self.variable(node, name, loc, expected, binds)?;
+                (PatKind::Var, binder.0)
+            }
+            None => (PatKind::Any, NONE),
+        };
+        let pat = self.row(kind, 0, binder, NONE, 0, expected, loc);
+        self.written(node, pat, expected, NONE);
+        Ok(Some(pat))
+    }
+
+    /// [`Walker::pattern`] of one that has parts or is a constant.
+    fn composite(&mut self, node: PatIdx, expected: Ty, binds: BinderKind) -> Result<u32, Stop> {
         let expected = if expected.0 == NONE && !is_var(self.annot.arena, node) {
             variable(&mut self.annot.c.g)
         } else {
@@ -289,7 +330,7 @@ impl<'a> Walker<'a> {
         result
     }
 
-    /// The loop of [`Walker::pattern`] over the frames above `bottom`.
+    /// The loop of [`Walker::composite`] over the frames above `bottom`.
     fn patterns(
         &mut self,
         bottom: usize,
@@ -315,6 +356,9 @@ impl<'a> Walker<'a> {
         expected: Ty,
         binds: BinderKind,
     ) -> Result<PatFlow, Stop> {
+        if let Some(pat) = self.leaf(node, expected, binds)? {
+            return Ok(PatFlow::Done(pat));
+        }
         #[cfg(test)]
         super::steps::tick();
         let arena = self.annot.arena;
@@ -329,13 +373,7 @@ impl<'a> Walker<'a> {
             base,
         };
         let reason = match &pattern.ppat_desc {
-            PatternDesc::Ppat_any => {
-                return Ok(self.typed(node, PatKind::Any, NONE, NONE, 0, expected));
-            }
-            PatternDesc::Ppat_var(name) => {
-                let binder = self.variable(node, name, loc, expected, binds)?;
-                return Ok(self.typed(node, PatKind::Var, binder.0, NONE, 0, expected));
-            }
+            PatternDesc::Ppat_any | PatternDesc::Ppat_var(_) => unreachable!("a leaf"),
             PatternDesc::Ppat_constant(constant) => {
                 let (type_index, value) = self.constant(*constant, loc)?;
                 self.constant_type(type_index, expected)
@@ -486,6 +524,9 @@ impl<'a> Walker<'a> {
             let ty = self.annotated(ty)?;
             if self.annot.c.unify(ty, frame.expected).is_err() {
                 return Err(self.pattern_clash(place));
+            }
+            if self.w.speculations.len() > 1 {
+                self.used_in_first_attempt(Binder(0), ty);
             }
             let slots = self.w.values.len();
             self.annot.c.g.begin_def();
@@ -785,7 +826,9 @@ impl<'a> Walker<'a> {
         let c = &mut *self.annot.c;
         let head = c.expand_head(expected, ExpandMode::Safe)?;
         let node = c.g.nodes[head.0 as usize];
-        if node.tag() == TUPLE && node.arity() as usize == arity {
+        // A polymorphic type is a node of the same tag, and no tuple.
+        let plain = node.tag() == TUPLE && node.head & EXTENDED == 0;
+        if plain && node.arity() as usize == arity {
             if level != GENERIC {
                 c.lower(expected, level)?;
                 c.lower(head, level)?;

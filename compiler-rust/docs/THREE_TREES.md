@@ -9205,9 +9205,12 @@ ends in.
    it.* The head is generic over where the branches are (`Runs`): lists in flight
    here, runs of the statement stack in the lowering. The branch behind a guard is
    given back where it was. Its statements are looked at once, for empty blocks.
-2. *An `if` that joins the one around it reads the statements of its branches
-   again*, so `n` ifs that join around two lists of `m` statements cost `n * m`.
-   OCaml compares the lists at each of them too.
+2. *An `if` that joins the one around it hands its lists on unread.* Their empty
+   blocks went when it was made and its row holds their flags, so `n` ifs that
+   join around `m` statements cost `n + m`. OCaml, and the rule in use, look for
+   empty blocks again at each of them. Where both have an `else`, the one around
+   compares its own with that of the inner `if`: at most the statements of its own,
+   which goes when they are equal.
 3. *Statements are equal as in OCaml's `eq_statement`*
    (`js_analyzer.ml:309`): a declaration, a loop, an `if`, a `throw` and a
    `continue` are unequal to themselves. Labels are compared by id; two loops have
