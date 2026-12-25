@@ -1908,6 +1908,11 @@ fn an_unused_variable_has_its_number() {
         ("let f = ((a, b)) => a", "27 b"),
         ("let f = (~b as (c, d)=(1, 2), ()) => c", "27 d"),
         ("let f = z => switch z { | (a, b) => a }", "27 b"),
+        ("let f = z => switch z { | (a, b) as t => a }", "27 b, 26 (a, b) as t"),
+        ("let f = z => {let (a, _) as t = z; a}", "27 (a, _) as t"),
+        ("let f = z => {let (a, b) as t = z; t}", "27 b, 27 a"),
+        // A record's pattern in a `let` is a `switch` (bs_builtin_ppx.ml:373-400).
+        ("type r = {x: int, y: int}\nlet f = (r: r) => {let {x, y} = r; 1}", "27 x, 27 y"),
     ] {
         let (arena, structure) = parsed(text);
         let answer = side

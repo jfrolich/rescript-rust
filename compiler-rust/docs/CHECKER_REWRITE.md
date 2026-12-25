@@ -14996,7 +14996,17 @@ Three rows are above twice their estimate, and were profiled:
 - *Instances.* A template of the generated unit is a function of three parameters. The
   estimate assumes 6 nodes a type; the count of the application's is not known.
 
-Patterns took 361 before R5b-2 and take 692 since, on units that have only variables.
+Patterns took 361 a line before R5b-2 and 692 with it, on units that have only variables. Two cuts since
+took off about 185 and 87. What is left of a variable in the functions `leaf`, `variable`, `Binders::push`, `arm_variable`
+and `bind` is 350 a line, 17 variables in 14 lines: about 290 a variable, where 150 was estimated:
+
+| `leaf` | `variable` | `Binders::push` | `bind` | `arm_variable` |
+|---:|---:|---:|---:|---:|
+| 96 | 88 | 60 | 23 | 18 |
+
+An idea for the tuning pass of the core, not measured: `Binders::push` writes six arrays, each with
+its own test for room and its own length; one reservation for all six, or a row of the fields that are written
+together, does it once.
 
 *Decided on these figures.*
 
@@ -15494,7 +15504,7 @@ label. Not measured.
 
 #### R5b-2 as built: patterns, `switch`, constructors, records, tuples, arrays
 
-Line numbers are compiler/ml/typecore.ml's. Nothing is built. Files: `pattern.rs`,
+Line numbers are compiler/ml/typecore.ml's. Files: `pattern.rs`,
 `members.rs`, `walk/{cases,construct,record}.rs`, the optional field of `decl.rs`.
 
 94. **Two drivers, one set of rules.** `pattern` reads syntax: it chooses members, makes
@@ -15656,7 +15666,7 @@ Line numbers are compiler/ml/typecore.ml's. Nothing is built. Files: `pattern.rs
 Warnings 9, 23, 28, 41, 52, 111 here. 40 and 42 do not exist in this compiler (compiler/ext/warnings.ml).
 
 **Expected instructions**, estimated from 2.2 and 3.3 (instance 62 + 27 a node, unification 250, lookup 120, frame 60),
-without the children; to be contradicted by measuring.
+without the children. Of these only the variable is measured since: about 290.
 
 | Construct | Each |
 |---|---:|

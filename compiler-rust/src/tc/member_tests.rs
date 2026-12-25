@@ -686,7 +686,7 @@ let f = () => switch mk(1) { | x => (list{1, ...x}, list{\"\", ...x}) }",
         (
             "let mk = _ => []
 let f = () => switch mk(1) { | x => ([x, [1]], [x, [\"\"]]) }",
-            "2:55",
+            "2:53-54",
         ),
         // The type of a variable from what a parameter is stays one type (4783-4872).
         (
