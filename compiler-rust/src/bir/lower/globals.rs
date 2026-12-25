@@ -94,6 +94,12 @@ pub(super) fn is_js_global(ident: &Ident) -> bool {
 }
 
 impl Globals {
+    /// The live references to the referenced globals. One read per variable of
+    /// a row.
+    fn references(&self, scope: &super::scope::Scope) -> usize {
+        self.links.iter().map(|link| scope.uses[link.item as usize].remaining as usize).sum()
+    }
+
     /// The references the walk qualified read `global_this`, whose spelling is
     /// a raw name of the unit then. Cost: one step per such reference.
     pub(super) fn move_sites(&mut self, scope: &mut super::scope::Scope, global_this: VarId) {
@@ -286,6 +292,10 @@ pub(crate) fn decide(bir: &mut Bir, idents: &[Ident]) {
             // Room for every binding the walk can have entered at once: a
             // variable is bound in one place.
             globals.covering.reserve_exact(bound);
+            // And for every reference to a global: the walk qualifies each at
+            // most once.
+            let references = globals.references(&scope);
+            globals.moved.reserve_exact(references);
         }
     }
     scope.globals = globals;
