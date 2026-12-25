@@ -11,7 +11,9 @@ use super::decl_oracle::{
 };
 use super::report_tests::{OLD, PROGRAMS, RAISED};
 use super::steps;
-use crate::cmi::persistent_env::{InMemoryModuleInfo, ModuleRegistry};
+use crate::cmi::persistent_env::{
+    CmjPackageInfo, CmjPackageModuleSystem, InMemoryModuleInfo, ModuleRegistry,
+};
 use crate::cmi::portable_types::{
     HashGraph, PortableSignature, PortableTypeDesc, PortableTypeEntry, SignatureRefMap,
     remap_signature_refs, signature_fingerprint,
@@ -448,14 +450,24 @@ fn a_unit_of_the_new_road_is_read_without_a_conversion() {
         let mut units = Vec::new();
         for ((name, text), road) in texts.iter().zip(roads) {
             let file = format!("{name}.res");
-            let options = options(road, &[], "-a");
+            let mut options = options(road, &[], "-a");
+            // Without a package for both, an import is an error.
+            options.package_name = Some("chain".to_string());
+            options.output_module_format = Some(ModuleFormat::EsModule);
             let _ = compiled();
             let done =
                 compile_source_in_process(text, &file, name, &options, &registry, false, None);
             let done = done.unwrap_or_else(|error| panic!("{name}: {error}"));
             assert_eq!(compiled(), road == CheckerChoice::New, "{name}");
             let unit = done.pers_struct.expect("published");
-            let info = InMemoryModuleInfo::new(file.into(), true, Default::default(), false);
+            let output = CmjPackageInfo {
+                module_system: CmjPackageModuleSystem::EsModule,
+                path: ".".to_string(),
+                suffix: ".mjs".to_string(),
+            };
+            let info = InMemoryModuleInfo::new(file.into(), true, Default::default(), false)
+                .with_package("chain".to_string(), "".into(), None)
+                .with_package_outputs(vec![output]);
             registry.register_module_arc(name, unit.clone(), info);
             units.push((unit, done.js_output));
         }
@@ -479,6 +491,11 @@ fn a_unit_of_the_new_road_is_read_without_a_conversion() {
         };
         fingerprints.push(units.into_iter().map(of).collect::<Vec<_>>());
     }
+    let imports = &fingerprints[1][2].1;
+    assert!(
+        imports.contains("First.mjs") && imports.contains("Second.mjs"),
+        "{imports}"
+    );
     assert_eq!(fingerprints[0], fingerprints[1]);
     assert_eq!(fingerprints[2], fingerprints[1]);
 }
