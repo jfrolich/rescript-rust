@@ -136,3 +136,4 @@ tests/js_output_parity/fixtures/call_arity
 tests/js_output_parity/fixtures/field_read_twice.res	
 tests/js_output_parity/fixtures/large_records_inlined	
 tests/js_output_parity/fixtures/unused_recursive_functions.res	
+tests/js_output_parity/fixtures/inline_record_equal_arms.res	
