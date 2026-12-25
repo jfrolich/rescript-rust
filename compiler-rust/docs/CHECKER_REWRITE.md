@@ -14923,7 +14923,7 @@ start on it and touch `walk/mod.rs` only at their own arms.
 | 1 | R5b-2 patterns, `switch`, constructors, records, optional fields, tuples, arrays, members of other units | `pattern.rs`, `members.rs`, `walk/{cases,construct,record}.rs`, the optional field of `decl.rs` | 3,000 | the skeleton | with R5b-1, 172 and 143 |
 | 1 | R5b-3 labels, optional arguments, partial application, `ignore`, unified operators, JSX | `walk/apply.rs` from the skeleton on | 1,500 | the skeleton | with both, 608 and 151 |
 | 1 | R5b-4 `Parmatch`: partial, unused, fragile, ambiguous | `exhaust.rs` | 2,800 | the skeleton's `Pat` | every match of both corpora through a pool filled from today's typed patterns, warnings equal to today's; then the units above without `Exhaustiveness` |
-| 2 | R5b-5 structures, aliases, opens, local modules, the warning scope, `@deprecated`, the review of R5a-10 | `module.rs`, `unit.rs` from R5b-1 on | 2,500 | R5b-1 | 911 and 256 |
+| 2 | R5b-5 structures, aliases, opens, local modules, the warning scope, `@deprecated`, notes 4 and 6 of the review of R5a-10 (names once a structure; a warning that is an error) | `module.rs`, `unit.rs` from R5b-1 on | 2,500 | R5b-1 | 911 and 256 |
 | 2 | R5b-6 async, templates, dicts, spreads, loops, `%raw`, `try`, exceptions | `walk/{small,loops,exception}.rs` | 2,000 | R5b-1, R5b-2 | 1,548 and 352 |
 | 2 | R6b polymorphic variants, objects, coercions | `walk/{variant,object}.rs`, their annotations | 3,000 | R5b-2, R5b-4; the open findings of the review of 8.14 | 2,134 and 408 |
 | 2 | R5c rows to the typed tree, publication of values, the driver | `bridge/rows.rs`, `driver.rs` | 2,500 | the rows of wave 1; the publication of R5a-9 | the JavaScript of the covered units under `new` equal to today's |
@@ -14950,6 +14950,10 @@ start on it and touch `walk/mod.rs` only at their own arms.
   real code, 26,021 lines of the application. It also reports the hash of
   names a line (9.7, decision 2). It does not count publication or the bridge: R5c's gate
   does (6.8).
+  It exists before the end of wave 1: a generated unit of functions, calls, `let` and
+  `if` that names no other unit, each checker run once and eleven times under cachegrind by
+  the job "Instructions a line of both checkers", so that the difference is the check calls
+  alone. `scripts/tc_meter.py` prints the table, with the peak memory of a check.
 
 **What was owed to R5b, and who has it.**
 

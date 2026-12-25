@@ -114,6 +114,7 @@ pub enum FrameKind {
     Function,
     Apply,
     Let,
+    If,
     /// A tuple, an array or a constructor.
     Parts,
     Record,
@@ -370,6 +371,7 @@ impl<'a> Walker<'a> {
                 | FrameKind::Function
                 | FrameKind::Apply
                 | FrameKind::Let
+                | FrameKind::If
                 | FrameKind::Parts
                 | FrameKind::Field
                 | FrameKind::Switch => {}
@@ -476,9 +478,9 @@ impl<'a> Walker<'a> {
             }
             ExpressionDesc::Pexp_fun(fun) => return self.enter_function(node, fun, walk),
             ExpressionDesc::Pexp_apply(apply) => return self.enter_apply(node, *apply, walk),
+            ExpressionDesc::Pexp_ifthenelse(parts) => return self.enter_if(node, parts.0, walk),
+            ExpressionDesc::Pexp_ternary(parts) => return self.enter_if(node, parts.0, walk),
             ExpressionDesc::Pexp_let((RecFlag::Recursive, ..))
-            | ExpressionDesc::Pexp_ifthenelse(_)
-            | ExpressionDesc::Pexp_ternary(_)
             | ExpressionDesc::Pexp_sequence(..)
             | ExpressionDesc::Pexp_constraint(_) => Declined::Expression,
             ExpressionDesc::Pexp_match((matched, _)) => {
@@ -545,6 +547,7 @@ impl<'a> Walker<'a> {
             FrameKind::Function => self.resume_function(child),
             FrameKind::Apply => self.resume_apply(frame, child),
             FrameKind::Let => self.resume_let(frame, child),
+            FrameKind::If => self.resume_if(frame, child),
             FrameKind::Parts => self.resume_parts(frame, child),
             FrameKind::Record => self.resume_record(frame, child),
             FrameKind::Field => self.resume_field(child),

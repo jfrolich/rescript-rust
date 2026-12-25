@@ -11,7 +11,7 @@ use super::{Declined, Stop, steps};
 fn generated_units_agree() {
     let mut side = NewSide::new();
     let (mut accepted, mut refused) = (0, 0);
-    for seed in 0..5_000 {
+    for seed in 0..7_000 {
         let unit = generate(seed);
         let text = source(&unit);
         let old = old_values(&text);
@@ -126,6 +126,34 @@ fn programs_have_their_verdict() {
         ("let a = 99999999999999999999", false),
         ("let a = 4611686018427387904", true),
         ("let a = 1n\nlet b = 'c'\nlet c = 1.5", true),
+        // `if` (3292-3331): the condition is a bool, the branches have one type,
+        // and `unit` is that of one without a second.
+        ("let f = (c, x) => if c { x } else { 1 }", true),
+        ("let f = c => if c { 1 } else { \"\" }", false),
+        ("let f = c => c ? 1 : 2\nlet a = f(1)", false),
+        ("let f = c => {let _ = c ? 1 : 2; c(1)}", false),
+        ("let f = (c, x) => if c { x }\nlet a = f(1, 2)", false),
+        (
+            "let f = (c, x) => {let _ = if c { x }; if x { 1 } else { 2 }}",
+            false,
+        ),
+        // A branch that is a function is expected to be the first one.
+        ("let f = c => if c { x => x } else { x => 1 }", true),
+        ("let f = c => if c { x => x } else { (x, y) => x }", false),
+        // Generalized when both branches are nonexpansive, and at the level
+        // around it only.
+        (
+            "let f = c => {let g = if c { x => x } else { x => x }; let a = g(1); g(\"\")}",
+            true,
+        ),
+        (
+            "let id = x => x\nlet f = c => {let g = if c { x => x } else { id(id) }; let a = g(1); g(\"\")}",
+            false,
+        ),
+        (
+            "let f = (c, y) => {let g = if c { x => y } else { x => x }; let a = g(1); g(\"\")}",
+            false,
+        ),
         // Two names that are one in JavaScript.
         ("let delete = 1\nlet \\\"$$delete\" = 2", false),
         ("let default = 1\nlet \\\"$$default\" = 2", true),
@@ -189,7 +217,8 @@ fn a_construct_that_is_not_built_declines() {
         ("@warning(\"-3\") let a = 1", Declined::WarningAttribute),
         ("let a = (x: int) => x", Declined::Expression),
         ("let a: int = 1", Declined::Expression),
-        ("let a = x => if x { 1 } else { 2 }", Declined::Expression),
+        ("let a = x => {x; x}", Declined::Expression),
+        ("let a = x => if x { #a } else { 2 }", Declined::VariantExpression),
         ("let a = {let rec f = x => f(x); f}", Declined::Expression),
     ] {
         assert_eq!(check(text), Err(Stop::Declined(reason)), "{text}");
@@ -216,6 +245,9 @@ fn a_unit_that_stopped_leaves_nothing() {
             "{let y = 1 and z = NN; y}",
             "{let y = z => z; y(NN)}",
             "{NN}",
+            "c => if NN {1} else {2}",
+            "c => if c {NN} else {2}",
+            "c => {let z = c ? 1 : NN; z}",
             "x => {let y = z => {let k = (a => x(a))(NN); k}; y}",
         ] {
             let text = format!(
@@ -314,6 +346,16 @@ fn the_walk_is_linear() {
         "nested braces",
         |n| format!("let a = {}1{}", "{".repeat(n), "}".repeat(n)),
         10,
+    );
+    linear(
+        "nested conditions",
+        |n| format!("let a = c => {}c{}", "(c ? ".repeat(n), " : c)".repeat(n)),
+        60,
+    );
+    linear(
+        "a chain of else",
+        |n| format!("let a = c => {}{{1}}", "if c {1} else ".repeat(n)),
+        60,
     );
     linear(
         "parameters",

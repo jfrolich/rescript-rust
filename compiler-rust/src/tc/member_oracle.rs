@@ -177,7 +177,11 @@ const DECLARED: [Declared; 27] = [
     declared("o1", "{x: int, y?: string, w?: option<int>}", &[]),
     declared("o2", "{a?: int, b?: string}", &[]),
     declared("e1", "v1 = A | B(int) | C(string, num)", &[7, 0]),
-    declared("e2<'a>", "r3<'a> = {x: 'a, y: string, mutable m: 'a}", &[12]),
+    declared(
+        "e2<'a>",
+        "r3<'a> = {x: 'a, y: string, mutable m: 'a}",
+        &[12],
+    ),
     declared("pv", "private A | F(int)", &[]),
     declared("pr", "private {x: int, y: string}", &[]),
     declared("ab1", "v2<int>", &[8]),
@@ -187,7 +191,11 @@ const DECLARED: [Declared; 27] = [
     declared("pairs", "P((int, string)) | Q(int, string)", &[]),
     declared("r4", "{x: int, y: string}", &[]),
     declared("free<'a>", "{n: int, z: bool}", &[]),
-    declared("holds<'a>", "{v: v2<'a>, r: r1, t: ('a, flag)}", &[8, 10, 3]),
+    declared(
+        "holds<'a>",
+        "{v: v2<'a>, r: r1, t: ('a, flag)}",
+        &[8, 10, 3],
+    ),
 ];
 
 /// What a declaration is, read from its text.
@@ -606,7 +614,14 @@ impl Maker {
                 name = ["x", "y", "n", "nowhere"][self.pick(4)].to_string();
             }
             let value = self.value(&ty, depth);
-            fields.push(tree(Part, format!("{name}: {mark}"), "", "", 1, vec![value]));
+            fields.push(tree(
+                Part,
+                format!("{name}: {mark}"),
+                "",
+                "",
+                1,
+                vec![value],
+            ));
             if self.fault() {
                 let again = fields[fields.len() - 1].clone();
                 fields.push(again);
@@ -729,9 +744,10 @@ impl Maker {
     fn pattern_of(&mut self, ty: &Of, depth: u32, bound: &mut Vec<(String, Of)>) -> Tree {
         let less = depth.saturating_sub(1);
         match ty {
-            Of::Int | Of::Var(_) => {
-                leaf(Pattern, ["0", "1", "-1", "2", "'a'..'c'", "7"][self.pick(6)])
-            }
+            Of::Int | Of::Var(_) => leaf(
+                Pattern,
+                ["0", "1", "-1", "2", "'a'..'c'", "7"][self.pick(6)],
+            ),
             Of::Text => leaf(Pattern, ["\"\"", "\"a\"", "\"b\""][self.pick(3)]),
             Of::Float => leaf(Pattern, ["1.5", "2."][self.pick(2)]),
             Of::Bool => leaf(Pattern, ["true", "false"][self.pick(2)]),
@@ -786,7 +802,9 @@ impl Maker {
                 Body::Record(labels) => {
                     let mut fields = Vec::new();
                     for label in &labels {
-                        if self.one_in(3) && !(fields.is_empty() && label.name == labels[labels.len() - 1].name) {
+                        if self.one_in(3)
+                            && !(fields.is_empty() && label.name == labels[labels.len() - 1].name)
+                        {
                             continue;
                         }
                         let mut ty = applied(&label.ty, args);
@@ -825,7 +843,10 @@ impl Maker {
         if DECLARED[row].body.starts_with("private ") || DECLARED[row].body.contains(" = ") {
             return None;
         }
-        let ready = DECLARED[row].needs.iter().all(|need| self.own.contains(need));
+        let ready = DECLARED[row]
+            .needs
+            .iter()
+            .all(|need| self.own.contains(need));
         if self.own.contains(&row) || !ready {
             return None;
         }
@@ -959,7 +980,7 @@ pub(crate) struct Report {
 
 /// Words of a report (`report_error`, compiler/ml/typecore.ml and
 /// typetexp.ml), and the one that stands for them. The first that fits.
-pub(crate) const KINDS: [(&str, &str); 28] = [
+pub(crate) const KINDS: [(&str, &str); 29] = [
     // The walk writes no error for a declaration (`Stop::Error` of
     // walk/typetexp.rs): only that one is refused is compared.
     ("This type constructor,", "declaration"),
@@ -989,6 +1010,7 @@ pub(crate) const KINDS: [(&str, &str); 28] = [
     ("expected to have", "clash"),
     ("is expected to return", "clash"),
     ("must always be of type", "clash"),
+    ("function argument is expecting", "clash"),
     ("pattern was expected", "clash"),
 ];
 
@@ -1008,7 +1030,11 @@ pub(crate) fn report(text: &str) -> Report {
     let place = text.lines().find_map(|line| {
         let at = line.find(".res:")? + 5;
         let end = line[at..].find(|c: char| !matches!(c, '0'..='9' | ':' | '-'));
-        Some(line[at..].get(..end.unwrap_or(line.len() - at))?.to_string())
+        Some(
+            line[at..]
+                .get(..end.unwrap_or(line.len() - at))?
+                .to_string(),
+        )
     });
     let kind = KINDS.iter().find(|(known, _)| words.contains(known));
     Report {

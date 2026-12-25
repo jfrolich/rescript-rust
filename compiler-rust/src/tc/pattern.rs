@@ -842,7 +842,10 @@ impl<'a> Walker<'a> {
 
     /// A warning at `loc`. O(1).
     pub fn warn(&mut self, kind: WarningKind, loc: u32, a: u32) {
-        self.annot.scopes.warnings.push(Warning { kind, loc, a, b: 0 });
+        self.annot
+            .scopes
+            .warnings
+            .push(Warning { kind, loc, a, b: 0 });
     }
 
     // ----- Records -----
@@ -951,11 +954,7 @@ impl<'a> Walker<'a> {
     }
 
     /// The field of the innermost frame's state, or the record's row (1713-1771).
-    fn next_field(
-        &mut self,
-        fields: &'a [PatternRecordField],
-        loc: u32,
-    ) -> Result<PatFlow, Stop> {
+    fn next_field(&mut self, fields: &'a [PatternRecordField], loc: u32) -> Result<PatFlow, Stop> {
         let arena = self.annot.arena;
         let frame = *self.w.pats.frames.last().expect("a frame is open");
         let (base, state) = (frame.base as usize, frame.state as usize);
@@ -1126,8 +1125,12 @@ impl<'a> Walker<'a> {
             #[cfg(test)]
             super::steps::tick();
             let binder = self.w.variables[at];
-            self.w.values.extend_from_slice(&[binder.0, self.w.pats.types[at].0]);
-            let name = Key(self.annot.scopes.binders.key[binder.0 as usize]).name().0 as usize;
+            self.w
+                .values
+                .extend_from_slice(&[binder.0, self.w.pats.types[at].0]);
+            let name = Key(self.annot.scopes.binders.key[binder.0 as usize])
+                .name()
+                .0 as usize;
             self.w.named[name] = self.w.pattern_group | LEFT_PART;
             let left = &mut self.w.pats.left;
             if name >= left.len() {
@@ -1191,7 +1194,11 @@ impl<'a> Walker<'a> {
                         continue;
                     }
                     let names = &self.annot.scopes.names;
-                    if names.text(left) < names.text(right) { left } else { right }
+                    if names.text(left) < names.text(right) {
+                        left
+                    } else {
+                        right
+                    }
                 }
                 (Some((only, _)), None) | (None, Some((only, _))) => name(only),
                 (None, None) => unreachable!("up to the longer list"),

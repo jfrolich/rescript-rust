@@ -1,15 +1,17 @@
 //! Tests of constructors, records, patterns and `switch` (CHECKER_REWRITE.md
 //! 10.22). (R5b-2)
 
-use super::decl_oracle::{Library, NewSide, Verdict, todays_answer_opened, unit_of, without_positions};
+use super::decl_oracle::{
+    Library, NewSide, Verdict, todays_answer_opened, unit_of, without_positions,
+};
 use super::member_oracle::{AGAIN, Case, Report, generate, library, report, shrink};
 use super::unit::{Opens, Unit};
 use super::walk::ErrorKind;
 use super::walk_oracle::{WAYS, Ways, new_values_of, values_of};
 use crate::parse_arena::{LocIdx, ParseArena};
 use crate::parser::ast::StructureItem;
-use crate::parser::state::Parser;
 use crate::parser::module;
+use crate::parser::state::Parser;
 
 /// What a checker says of a unit: the types of its values, or its first error;
 /// for the new checker `Err(None)` is a refusal that is not of the walk.
@@ -140,10 +142,7 @@ impl Both {
 
     /// Both answers when they differ.
     fn differ(&mut self, text: &str, opens: &[String], ways: Ways) -> Option<(Answer, Answer)> {
-        let (old, new) = (
-            self.today(text, opens),
-            self.new_answer(text, opens, ways),
-        );
+        let (old, new) = (self.today(text, opens), self.new_answer(text, opens, ways));
         (old != new).then_some((old, new))
     }
 }
@@ -177,13 +176,34 @@ fn members_of_one_name_in_another_unit() {
         ("let v = P(1)", None),
     ] {
         let today = both.today(text, &opens);
-        assert_eq!(both.new_answer(text, &opens, Ways::default()), today, "{text}");
+        assert_eq!(
+            both.new_answer(text, &opens, Ways::default()),
+            today,
+            "{text}"
+        );
         match (&today, values) {
             (Answer::Values(found), Some(values)) => assert_eq!(found.trim(), values, "{text}"),
             (Answer::Refused(_), None) => {}
             _ => panic!("{text}: {today:?}"),
         }
     }
+}
+
+/// Every label is looked up before the expression of any is typed, with the
+/// qualifier another one has (compiler/ml/typecore.ml:1210-1223). OCaml's answer;
+/// today's checker types `false` first and reports 1:45-49.
+#[test]
+fn a_label_that_is_not_there_comes_before_a_clash() {
+    let mut both = Both::new();
+    let text = "let v = {m: false, nowhere: \"a\", Shapes.x: false}";
+    let expected = Report {
+        kind: "unbound",
+        place: "1:20-26".to_string(),
+    };
+    assert_eq!(
+        both.new_answer(text, &[], Ways::default()),
+        Answer::Refused(expected)
+    );
 }
 
 /// Every seed alike by today's checker and by the new one: the verdict, the
@@ -253,4 +273,49 @@ fn answers_to_a_file() {
         let same = if old == new { "same" } else { "DIFFER" };
         println!("==== {name}: {same}\n{text}  today {old:?}\n  new   {new:?}");
     }
+}
+
+/// Leave the generated units, the library and what the two checkers say in the
+/// directory `TC_UNITS`, for a run of OCaml over them. `P*` is an accepted unit
+/// with a clash at its end that prints the type of every value.
+#[test]
+#[ignore = "writes files for a run of OCaml"]
+fn write_units_for_ocaml() {
+    let directory = std::env::var("TC_UNITS").expect("TC_UNITS names a directory");
+    let from: u64 = std::env::var("TC_FROM").map_or(0, |seed| seed.parse().unwrap());
+    let count: u64 = std::env::var("TC_COUNT").map_or(20_000, |count| count.parse().unwrap());
+    let directory = std::path::Path::new(&directory);
+    let write = |name: String, text: &str| std::fs::write(directory.join(name), text).unwrap();
+    let mut both = Both::new();
+    write("Shapes.res".to_string(), &library());
+    write("Again.res".to_string(), AGAIN);
+    let mut list = String::new();
+    for seed in from..from + count {
+        let case = generate(seed);
+        let (opens, text) = (opens(&case), case.items.text());
+        let new = both.new_answer(&text, &opens, Ways::default());
+        let same = both.today(&text, &opens) == new;
+        write(format!("U{seed}.res"), &text);
+        let mut texts = vec![(format!("U{seed}"), text)];
+        if let Answer::Values(values) = &new {
+            let names: Vec<&str> = values
+                .lines()
+                .filter_map(|line| line.strip_prefix("value ")?.split(':').next())
+                .collect();
+            if !names.is_empty() {
+                let probe = format!("{}\nlet probe: int = ({})\n", texts[0].1, names.join(", "));
+                write(format!("P{seed}.res"), &probe);
+                texts.push((format!("P{seed}"), probe));
+            }
+        }
+        for (name, text) in texts {
+            let said = todays_answer_opened(&both.library.registry, &opens, &text);
+            write(
+                format!("{name}.today"),
+                &said.map_or_else(|text| text, |_| String::new()),
+            );
+            list += &format!("{name} {} {}\n", u8::from(case.opened), u8::from(same));
+        }
+    }
+    write("list.txt".to_string(), &list);
 }

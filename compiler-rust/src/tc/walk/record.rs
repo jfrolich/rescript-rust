@@ -1,16 +1,14 @@
 //! Records: built, copied with changes, read and assigned (CHECKER_REWRITE.md
 //! 10.22, decisions 96, 99 and 100). (R5b-2)
 
-use super::super::decl::{
-    MEMBER_MUTABLE, MEMBER_OPTIONAL, RECORD, predefined_index, variable,
-};
+use super::super::Stop;
+use super::super::decl::{MEMBER_MUTABLE, MEMBER_OPTIONAL, RECORD, predefined_index, variable};
 use super::super::expand::ExpandMode;
 use super::super::graph::{CONSTR, GENERIC, NONE, Node, TUPLE, Ty, VAR};
 use super::super::members::Concrete;
 use super::super::pattern::{FIELD_OPTIONAL, constructor};
 use super::super::scope::WarningKind;
 use super::super::segment::EXTENDED;
-use super::super::Stop;
 use super::{
     ErrorKind, Flow, FrameKind, NONEXPANSIVE, RECORD_ALLOWED, RECORD_REQUIRED, Typed, Walk, Walker,
 };
@@ -491,8 +489,7 @@ impl<'a> Walker<'a> {
         let open = self.w.frames[frame];
         let base = open.base as usize;
         let arena = self.annot.arena;
-        let ExpressionDesc::Pexp_setfield(set) =
-            &arena.get_expanded_expr(open.node).pexp_desc
+        let ExpressionDesc::Pexp_setfield(set) = &arena.get_expanded_expr(open.node).pexp_desc
         else {
             unreachable!("an assignment");
         };

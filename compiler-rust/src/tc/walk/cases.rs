@@ -127,9 +127,8 @@ impl<'a> Walker<'a> {
             });
         }
         // 4860-4869. Every row of `cases` has the first one's type from here on.
-        let type_of = |w: &super::WalkState, at: usize| {
-            w.pats.rows[w.cases[first + at].pat as usize].ty
-        };
+        let type_of =
+            |w: &super::WalkState, at: usize| w.pats.rows[w.cases[first + at].pat as usize].ty;
         let one = type_of(self.w, 0);
         for (at, case) in cases.iter().enumerate().skip(1) {
             let ty = type_of(self.w, at);

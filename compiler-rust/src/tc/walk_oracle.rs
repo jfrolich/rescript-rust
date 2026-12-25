@@ -24,6 +24,10 @@ pub(crate) enum E {
     Function(Vec<Option<u8>>, Box<E>),
     Call(Box<E>, Vec<E>),
     Braces(Box<E>),
+    /// `(c ? a : b)`, or `if c {a} else {b}` when the flag is set.
+    If(bool, Box<[E; 3]>),
+    /// `if c {a}`.
+    When(Box<[E; 2]>),
 }
 
 /// An item of a generated unit.
@@ -58,7 +62,8 @@ fn arity(e: &E, known: &Known) -> Option<usize> {
         E::Function(params, _) => Some(params.len()),
         E::Name(name) => known.iter().rev().find(|row| row.0 == *name)?.1,
         E::Let(_, below) | E::Braces(below) => arity(below, known),
-        E::Constant(_) | E::Call(..) => None,
+        E::If(_, parts) => arity(&parts[1], known),
+        E::Constant(_) | E::Call(..) | E::When(_) => None,
     }
 }
 
@@ -66,7 +71,7 @@ fn expression(rng: &mut Rng, known: &mut Known, depth: u32) -> E {
     let kind = if depth == 0 {
         rng.below(5)
     } else {
-        rng.below(16)
+        rng.below(19)
     };
     match kind {
         0 => E::Constant(["1", "\"s\"", "2.5", "'c'", "3n"][rng.below(5) as usize]),
@@ -90,6 +95,21 @@ fn expression(rng: &mut Rng, known: &mut Known, depth: u32) -> E {
             E::Function(params, Box::new(body))
         }
         11 => E::Braces(Box::new(expression(rng, known, depth - 1))),
+        12..=13 => {
+            let condition = condition(rng, known, depth - 1);
+            let first = expression(rng, known, depth - 1);
+            // Two branches of one type are rare by chance.
+            let second = match rng.below(2) {
+                0 => first.clone(),
+                _ => expression(rng, known, depth - 1),
+            };
+            let parts = [condition, first, second];
+            E::If(rng.below(2) == 0, Box::new(parts))
+        }
+        14 if rng.below(3) == 0 => E::When(Box::new([
+            condition(rng, known, depth - 1),
+            condition(rng, known, depth - 1),
+        ])),
         _ => {
             let functions: Vec<_> = known.iter().filter(|row| row.1.is_some()).collect();
             let callee = match functions.len() as u64 {
@@ -104,6 +124,17 @@ fn expression(rng: &mut Rng, known: &mut Known, depth: u32) -> E {
             let args = (0..count).map(|_| expression(rng, known, depth - 1));
             E::Call(Box::new(callee), args.collect())
         }
+    }
+}
+
+/// An expression that may be a `bool`, or a `unit`: no constant is one, so
+/// mostly the name of a value that no form says anything of, a parameter.
+fn condition(rng: &mut Rng, known: &mut Known, depth: u32) -> E {
+    let free: Vec<_> = known.iter().filter(|row| row.1.is_none()).collect();
+    match free.len() as u64 {
+        0 => expression(rng, known, depth),
+        _ if rng.below(8) == 0 => expression(rng, known, depth),
+        count => E::Name(free[rng.below(count) as usize].0),
     }
 }
 
@@ -202,6 +233,27 @@ fn write_expression(out: &mut String, e: &E) {
             write_expression(out, inner);
             out.push('}');
         }
+        E::If(false, parts) => {
+            for (before, part) in ["((", ") ? (", ") : ("].into_iter().zip(&**parts) {
+                out.push_str(before);
+                write_expression(out, part);
+            }
+            out.push_str("))");
+        }
+        E::If(true, parts) => {
+            for (before, part) in ["(if ", " {", "} else {"].into_iter().zip(&**parts) {
+                out.push_str(before);
+                write_expression(out, part);
+            }
+            out.push_str("})");
+        }
+        E::When(parts) => {
+            for (before, part) in ["(if ", " {"].into_iter().zip(&**parts) {
+                out.push_str(before);
+                write_expression(out, part);
+            }
+            out.push_str("})");
+        }
     }
 }
 
@@ -235,6 +287,26 @@ fn smaller(e: &E) -> Vec<E> {
     match e {
         E::Constant(_) | E::Name(_) => {}
         E::Braces(inner) => out.extend(boxed(inner, &E::Braces)),
+        E::If(form, parts) => {
+            out.extend(parts.iter().cloned());
+            for at in 0..parts.len() {
+                for part in smaller(&parts[at]) {
+                    let mut parts = parts.clone();
+                    parts[at] = part;
+                    out.push(E::If(*form, parts));
+                }
+            }
+        }
+        E::When(parts) => {
+            out.extend(parts.iter().cloned());
+            for at in 0..parts.len() {
+                for part in smaller(&parts[at]) {
+                    let mut parts = parts.clone();
+                    parts[at] = part;
+                    out.push(E::When(parts));
+                }
+            }
+        }
         E::Function(params, body) => {
             out.extend(boxed(body, &|body| E::Function(params.clone(), body)));
             for at in 0..params.len() * usize::from(params.len() > 1) {

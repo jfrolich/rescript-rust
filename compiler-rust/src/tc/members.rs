@@ -4,7 +4,8 @@
 //! other units, translated one at a time. (R5b-2)
 
 use super::decl::{
-    MEMBER_ARGS_SHIFT, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_WARNS, MemberRow, NOT_LOCAL, OPEN, RECORD, VARIANT,
+    MEMBER_ARGS_SHIFT, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_WARNS, MemberRow, NOT_LOCAL, OPEN,
+    RECORD, VARIANT,
 };
 use super::expand::{ALIAS, DATATYPE, ExpandMode, TypeTable};
 use super::foreign::Named;
@@ -726,12 +727,7 @@ impl<'a> Walker<'a> {
     /// Cost: 2 loads an open layer; when one can say something, a
     /// `Scopes::search` a layer younger than the type, and the members of the name
     /// in it.
-    fn opened(
-        &mut self,
-        key: Key,
-        owner: u32,
-        loc: u32,
-    ) -> Result<Option<(u32, u32)>, Stop> {
+    fn opened(&mut self, key: Key, owner: u32, loc: u32) -> Result<Option<(u32, u32)>, Stop> {
         let scopes = &*self.annot.scopes;
         let first = scopes.scopes[scopes.current as usize].opens;
         let mut layer = first;
@@ -751,9 +747,7 @@ impl<'a> Walker<'a> {
             }
             let mut found = std::mem::take(&mut self.decls.uses.candidates);
             found.clear();
-            self.annot
-                .scopes
-                .candidates_in(row.table, key, &mut found);
+            self.annot.scopes.candidates_in(row.table, key, &mut found);
             let mut answer = None;
             for candidate in &found {
                 let candidate = Found {
@@ -900,12 +894,7 @@ impl<'a> Walker<'a> {
 
     /// `disambiguate` without a known type (1018-1030) and no other labels to
     /// go by.
-    fn first(
-        &mut self,
-        key: Key,
-        table: Option<TableId>,
-        loc: u32,
-    ) -> Result<(u32, u32), Stop> {
+    fn first(&mut self, key: Key, table: Option<TableId>, loc: u32) -> Result<(u32, u32), Stop> {
         let ambiguous = self.decls.uses.warn_ambiguous;
         let found = if table.is_none() && !ambiguous {
             self.annot.scopes.find(key)

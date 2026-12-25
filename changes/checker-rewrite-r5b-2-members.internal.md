@@ -1,0 +1,1 @@
+- The new checker types tuples, arrays, constructors, records, fields, patterns and `switch`, of the unit's types and of other units'. A match that is not one variable or `_` still declines until its exhaustiveness is checked.

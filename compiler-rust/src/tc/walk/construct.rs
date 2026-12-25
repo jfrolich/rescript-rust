@@ -114,9 +114,8 @@ impl<'a> Walker<'a> {
         if tuple {
             let ty = self.w.values.pop().expect("one argument");
             self.w.values[slot + 3] = ty;
-            self.tuple_types(provided, Ty(ty), GENERIC).map_err(|_clash| {
-                self.refuse(ErrorKind::ExprTypeClash, arguments.loc.0, NONE)
-            })?;
+            self.tuple_types(provided, Ty(ty), GENERIC)
+                .map_err(|_clash| self.refuse(ErrorKind::ExprTypeClash, arguments.loc.0, NONE))?;
         }
         self.next_expression()
     }

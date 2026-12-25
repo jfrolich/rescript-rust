@@ -1,6 +1,6 @@
 //! Identifiers, constants and functions (CHECKER_REWRITE.md 10.22).
 
-use super::super::decl::variable;
+use super::super::decl::{predefined_index, variable};
 use super::super::exhaust::Case;
 use super::super::expand::ExpandMode;
 use super::super::graph::{ARROW, CONSTR, NONE, Node, Param, Ty};
@@ -11,6 +11,9 @@ use super::{ErrorKind, Flow, FrameKind, NONEXPANSIVE, Typed, Walk, Walker};
 use crate::parse_arena::{ExprIdx, LidentIdx};
 use crate::parser::ast::{Constant, ExpressionDesc, Loc, PexpFun};
 use crate::parser::longident::Longident;
+
+const BOOL: u32 = predefined_index("bool");
+const UNIT: u32 = predefined_index("unit");
 
 impl<'a> Walker<'a> {
     /// `Pexp_ident` (compiler/ml/typecore.ml:2633-2683): the value found, its
@@ -84,17 +87,86 @@ impl<'a> Walker<'a> {
                 return Ok(self.done(node, Typed { ty, flags }, NONE));
             }
         }
+        let ty = self.nullary(type_index);
+        let flags = NONEXPANSIVE;
+        self.result(node, walk, Typed { ty, flags }, NONE)
+    }
+
+    /// A predefined type without parameters, at the current level. O(1).
+    fn nullary(&mut self, type_index: u32) -> Ty {
+        let g = &mut self.annot.c.g;
         let b = g.lists.len() as u32;
         g.lists.push(Ty(NONE));
         let level = g.level;
-        let ty = g.push(Node {
+        g.push(Node {
             head: CONSTR,
             level,
             a: type_index,
             b,
-        });
-        let flags = NONEXPANSIVE;
-        self.result(node, walk, Typed { ty, flags }, NONE)
+        })
+    }
+
+    /// `Pexp_ifthenelse` and `Pexp_ternary` (compiler/ml/typecore.ml:3292-3331).
+    ///
+    /// State 0 is the condition, 1 the first branch, 2 the second. Slots, from
+    /// state 2 on: the type and the flags of the first branch.
+    ///
+    /// Cost: 1 node for the condition and, without a second branch, 1 for
+    /// `unit`; with one, one unification.
+    pub(super) fn enter_if(
+        &mut self,
+        node: ExprIdx,
+        condition: ExprIdx,
+        walk: Walk,
+    ) -> Result<Flow, Stop> {
+        self.push_frame(node, FrameKind::If, walk);
+        let bool = self.nullary(BOOL);
+        Ok(self.child(condition, walk.expect(bool)))
+    }
+
+    /// The condition or a branch is typed.
+    ///
+    /// When no type is expected OCaml makes a variable for the branches. The
+    /// first one's type is linked to it, so that type, lowered as the variable
+    /// would lower it, is what the second is expected to have (decision 79).
+    pub(super) fn resume_if(&mut self, frame: usize, child: Typed) -> Result<Flow, Stop> {
+        let open = self.w.frames[frame];
+        let (first, second) = match &self.annot.arena.get_expanded_expr(open.node).pexp_desc {
+            ExpressionDesc::Pexp_ifthenelse(parts) => (parts.1, parts.2),
+            ExpressionDesc::Pexp_ternary(parts) => (parts.1, Some(parts.2)),
+            _ => unreachable!("the frame of an if"),
+        };
+        self.w.frames[frame].state += 1;
+        match (open.state, second) {
+            (0, Some(_)) => Ok(self.child(first, open.walk.expect(open.walk.expected))),
+            (0, None) => {
+                let unit = self.nullary(UNIT);
+                Ok(self.child(first, open.walk.expect(unit)))
+            }
+            (1, None) => {
+                self.pop_frame();
+                self.result(open.node, open.walk, child, NONE)
+            }
+            (1, Some(second)) => {
+                self.w.values.push(child.ty.0);
+                self.w.values.push(child.flags);
+                let expected = if open.walk.expected.0 == NONE {
+                    self.lower(first, child.ty)?;
+                    child.ty
+                } else {
+                    open.walk.expected
+                };
+                Ok(self.child(second, open.walk.expect(expected)))
+            }
+            (_, second) => {
+                let base = open.base as usize;
+                let ty = Ty(self.w.values[base]);
+                let flags = child.flags & self.w.values[base + 1];
+                self.unify_exp(second.expect("a second branch"), child.ty, ty)?;
+                self.pop_frame();
+                Ok(self.done(open.node, Typed { ty, flags }, NONE))
+            }
+        }
     }
 
     /// `type_function` (compiler/ml/typecore.ml:3888-4250) for parameters
