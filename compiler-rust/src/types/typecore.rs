@@ -13691,23 +13691,18 @@ fn type_function_nary(
         );
     }
 
+    /// `id_of_pattern` (typecore.ml:2469-2477): it looks below one constructor.
     fn parameter_ident(ta: &TypedArena, ctx: &TypeContext, pat: &Pattern) -> Option<Ident> {
-        match &pat.pat_desc {
+        let bound = |pat: &Pattern| match &pat.pat_desc {
             PatternDesc::Tpat_var(id, _) | PatternDesc::Tpat_alias(_, id, _) => Some(*id),
-            PatternDesc::Tpat_construct(_, _, args) if args.len() == 1 => {
-                parameter_ident(ta, ctx, ta.pattern(ta.pattern_list(*args)[0]))
-                    .map(|id| ctx.rename_ident(&id))
-            }
-            PatternDesc::Tpat_any
-            | PatternDesc::Tpat_constant(_)
-            | PatternDesc::Tpat_interval(..)
-            | PatternDesc::Tpat_tuple(_)
-            | PatternDesc::Tpat_construct(..)
-            | PatternDesc::Tpat_variant(..)
-            | PatternDesc::Tpat_record(..)
-            | PatternDesc::Tpat_dict(_)
-            | PatternDesc::Tpat_array(_)
-            | PatternDesc::Tpat_or(..) => None,
+            _ => None,
+        };
+        match &pat.pat_desc {
+            PatternDesc::Tpat_construct(_, _, args) => match ta.pattern_list(*args) {
+                [arg] => bound(ta.pattern(*arg)).map(|id| ctx.rename_ident(&id)),
+                _ => None,
+            },
+            _ => bound(pat),
         }
     }
 
