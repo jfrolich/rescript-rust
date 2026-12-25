@@ -1,0 +1,1 @@
+- Build the type of a GADT constructor for an expected type with another head only: a pattern whose type is known makes no types for the test.

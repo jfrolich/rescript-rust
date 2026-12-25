@@ -595,8 +595,12 @@ fn records_args_for_le_pats<'p>(
 /// Cost: one step per pair of nodes. Where the shapes differ, what [`missed`]
 /// costs, and a search
 /// ([`parmatch_satisfiable`](crate::types::typecore::parmatch_satisfiable))
-/// only where it says [`Missed::Ask`].
+/// only where it says [`Missed::Ask`]. O(1) for one pattern twice: the contexts
+/// of one match share theirs, and a pattern covers itself.
 fn le_pat<'a>(pa: &PatArena<'a>, p: &'a Pattern, q: &'a Pattern) -> bool {
+    if std::ptr::eq(p, q) {
+        return true;
+    }
     match (&p.pat_desc, &q.pat_desc) {
         (PatternDesc::Tpat_var(..) | PatternDesc::Tpat_any, _) => true,
         (PatternDesc::Tpat_alias(p, _, _), _) => le_pat(pa, pa.pat(*p), q),
@@ -692,6 +696,9 @@ enum Missed {
 /// is a single value.
 fn missed<'p>(pa: &PatArena<'p>, p: &'p Pattern, q: &Pattern) -> Missed {
     count_step();
+    if std::ptr::eq(p, q) {
+        return Missed::No;
+    }
     match (&p.pat_desc, &q.pat_desc) {
         (PatternDesc::Tpat_any | PatternDesc::Tpat_var(..), _) => Missed::No,
         (PatternDesc::Tpat_alias(p, _, _), _) => missed(pa, pa.pat(*p), q),

@@ -700,7 +700,7 @@ fn clearing_the_builder_keeps_its_capacity() {
     for _ in 0..1_000 {
         chain = b.dot(chain, "f", None, false);
     }
-    b.copy_members(&chain.expr, |_| {});
+    b.copy_members(&chain.expr, 0, |_| {});
     let nodes = b.nodes();
     b.clear();
     assert_eq!((b.nodes(), b.steps), (0, 0));
@@ -711,6 +711,7 @@ fn clearing_the_builder_keeps_its_capacity() {
 /// T6b: statements and statement lists.
 pub(crate) mod statements {
     use super::*;
+    use crate::emit::builder_copy::Released;
     use crate::js_ir::arena::{JsDepsProgram, JsProgram, Stmt, StmtKind, VarDecl};
     use crate::js_ir::op::IdentInfo;
     use crate::js_ir::ModulePathResolver;
@@ -1238,7 +1239,7 @@ pub(crate) mod statements {
             for (is_tag, text) in [(true, tag), (false, field)] {
                 let value = b.reference(0, 0);
                 let read = b.dot(value, name, None, is_tag);
-                let copy = b.copy_members(&read.expr, |_| {});
+                let copy = b.copy_members(&read.expr, 0, |_| {});
                 assert_eq!(printed(&b, read.expr), printed(&b, copy.expr));
                 let value = b.reference(0, 0);
                 let read = b.dot(value, name, None, is_tag);
@@ -1276,7 +1277,7 @@ pub(crate) mod statements {
             let mut made = Vec::with_capacity(depth + 1);
             let before = (b.steps, b.nodes());
             let mut copy = None;
-            let first = allocation_counter::measure(|| copy = Some(b.copy_members(&original.expr, |id| made.push(id))));
+            let first = allocation_counter::measure(|| copy = Some(b.copy_members(&original.expr, 0, |id| made.push(id))));
             assert_eq!(first.count_total, 0, "{depth}: {first:?}");
             let copy = copy.unwrap();
             counts[at] = b.steps - before.0;
@@ -1285,7 +1286,7 @@ pub(crate) mod statements {
             assert_eq!(chain_rows(&b, &copy.expr), chain_rows(&b, &original.expr));
             assert_eq!(copy.row, original.row);
             let again = allocation_counter::measure(|| {
-                b.copy_members(&original.expr, |_| {});
+                b.copy_members(&original.expr, 0, |_| {});
             });
             assert_eq!(again.count_total, 0, "{depth}: {again:?}");
             if depth == 1_000 {
@@ -1304,7 +1305,7 @@ pub(crate) mod statements {
         let mut b = Builder::new(&allocator);
         let value = chain(&mut b, 4);
         let declaration = b.declare(1, LetKind::Strict as u8, Some(value));
-        let copy = b.copy_members(declaration.value().expect("an initialiser"), |_| {});
+        let copy = b.copy_members(declaration.value().expect("an initialiser"), 0, |_| {});
         let second = b.declare(2, LetKind::Strict as u8, Some(copy));
         let (first, second) = (text(&mut b, declaration, 3), text(&mut b, second, 3));
         assert_eq!(first.replace("v1", "v2"), second);
@@ -1329,7 +1330,7 @@ pub(crate) mod statements {
         ];
         for leaf in leaves {
             let before = b.steps;
-            let copy = b.copy_leaf(&leaf.expr);
+            let copy = b.copy_leaf(&leaf.expr, 0);
             assert_eq!(b.steps, before + 1);
             assert_eq!(copy.row, leaf.row);
             assert_ne!(copy.expr.node_id(), leaf.expr.node_id());
@@ -1383,9 +1384,37 @@ pub(crate) mod statements {
         }
     }
 
-    /// [`Builder::substitute`] in the statement and in those of its lists.
+    /// One variable, at most `uses` of its references, and what `make` gives.
+    struct One<F> {
+        variable: u32,
+        uses: u32,
+        make: F,
+    }
+    impl<'a, F: FnMut(&mut Builder<'a>) -> J<'a>> Parameters<'a> for One<F> {
+        fn replaced(&mut self, b: &mut Builder<'a>, old: &Expression<'a>) -> Option<J<'a>> {
+            if self.uses == 0 || !b.is_reference(old, self.variable) {
+                return None;
+            }
+            self.uses -= 1;
+            Some((self.make)(b))
+        }
+        fn truth(&mut self, _: &Builder<'a>, _: &Expression<'a>) -> Option<bool> {
+            None
+        }
+        fn released(&mut self, _: Released) {
+            unreachable!("no test is decided")
+        }
+    }
+
+    /// [`Builder::substitute_parameters`] of one variable, for the first `uses`
+    /// of its references the walk meets. Returns the number replaced.
+    pub(crate) fn substitute<'a>(b: &mut Builder<'a>, statement: &mut S<'a>, variable: u32, uses: u32, make: impl FnMut(&mut Builder<'a>) -> J<'a>) -> u32 {
+        b.substitute_parameters(statement, &mut One { variable, uses, make })
+    }
+
+    /// [`Builder::substitute_parameters`] in the statement and in those of its lists.
     pub(crate) fn substitute_below<'a>(b: &mut Builder<'a>, statement: &mut S<'a>, variable: u32, make: &dyn Fn(&mut Builder<'a>) -> J<'a>) -> u32 {
-        let mut replaced = b.substitute(statement, variable, u32::MAX, make);
+        let mut replaced = substitute(b, statement, variable, u32::MAX, make);
         for index in 0..b.bodies(statement) as usize {
             let (list, mark) = (b.take_body(statement, index), b.stage_mark());
             for at in 0..list.len() {
@@ -1515,77 +1544,25 @@ pub(crate) mod statements {
             assert!(!after.contains("v0"), "{after}");
         }
         let mut statement = wide_call(&mut b, 0, 5);
-        assert_eq!(b.substitute(&mut statement, 0, 2, |b| b.reference(1, 0)), 2);
-        let before = b.steps;
-        assert_eq!(b.substitute(&mut statement, 0, 0, |b| b.reference(1, 0)), 0);
-        assert_eq!(b.steps, before);
+        assert_eq!(substitute(&mut b, &mut statement, 0, 2, |b| b.reference(1, 0)), 2);
         assert_eq!(text(&mut b, statement, 3).matches("v0").count(), 3);
     }
 
-    /// The stated cost of a substitution: one step a node read, linear
-    /// from 1,000 to 10,000 references, and a reference behind n other
-    /// nodes costs n.
+    /// The stated cost of a substitution: one step a node read, and the
+    /// statement and its call.
     #[test]
-    fn a_substitution_reads_the_statement_up_to_the_last_reference() {
-        let steps = |pad: usize, uses: usize| {
+    fn a_substitution_reads_each_node_of_the_statement_once() {
+        for (pad, uses) in [(0, 1_000), (0, 10_000), (10_000, 0), (10_000, 1), (1_000, 1_000)] {
             let allocator = Allocator::default();
             let mut b = Builder::new(&allocator);
-            // The walk reads the arguments from the last.
             let mut statement = wide_call(&mut b, pad, uses);
             let before = (b.steps, b.nodes());
-            assert_eq!(b.substitute(&mut statement, 0, uses as u32, |b| b.reference(1, 0)) as usize, uses);
+            assert_eq!(substitute(&mut b, &mut statement, 0, u32::MAX, |b| b.reference(1, 0)) as usize, uses);
             // What `make` builds is counted by its constructor.
-            b.steps - before.0 - (b.nodes() - before.1) as u64
-        };
-        let (one, ten) = (steps(0, 1_000), steps(0, 10_000));
-        assert_eq!(ten - 2, 10 * (one - 2));
-        assert_eq!(steps(10_000, 0), 0);
-        // One reference in front of the padding is found at once; the
-        // callee and the padding are not read.
-        assert_eq!(steps(10_000, 1), steps(1_000, 1));
-        // The padding behind a reference the walk is asked for is read.
-        let behind = |pad: usize| {
-            let allocator = Allocator::default();
-            let mut b = Builder::new(&allocator);
-            let callee = b.named("f", false);
-            let mark = b.mark();
-            let value = b.reference(0, 0);
-            b.push(value);
-            for _ in 0..pad {
-                let value = b.reference(2, 0);
-                b.push(value);
-            }
-            let call = b.call(callee, mark, 0, false);
-            let mut statement = b.exp(call);
-            let before = b.steps;
-            assert_eq!(b.substitute(&mut statement, 0, 1, |b| b.reference(1, 0)), 1);
-            b.steps - before
-        };
-        assert_eq!(behind(10_000) - behind(1_000), 9_000);
-    }
-
-    /// A substitution that is asked for fewer references than the
-    /// statement holds stops at the last it was asked for: asked for 100,
-    /// it reads the same with 1,000 and with 10,000 references, and each
-    /// further reference asked for costs one step (what `make` builds is
-    /// counted by its constructor and taken off). The references left are
-    /// still there.
-    #[test]
-    fn a_substitution_that_stops_with_references_left_reads_no_further() {
-        let steps = |uses: usize, asked: u32| {
-            let allocator = Allocator::default();
-            let mut b = Builder::new(&allocator);
-            let mut statement = wide_call(&mut b, 3, uses);
-            let before = (b.steps, b.nodes());
-            assert_eq!(b.substitute(&mut statement, 0, asked, |b| b.reference(1, 0)), asked);
             let steps = b.steps - before.0 - (b.nodes() - before.1) as u64;
-            // A second call finds exactly the references the first left.
-            assert_eq!(b.substitute(&mut statement, 0, u32::MAX, |b| b.reference(1, 0)) as usize, uses - asked as usize);
-            steps
-        };
-        assert_eq!(steps(10_000, 100), steps(1_000, 100));
-        assert_eq!(steps(10_000, 1_000) - steps(10_000, 100), 900);
-        assert_eq!(steps(10_000, 10_000) - steps(10_000, 1_000), 9_000);
+            // The statement, the call, its callee and its arguments.
+            assert_eq!(steps, 3 + (pad + uses) as u64);
+        }
     }
 
     /// A leaf constructor and a release leave the operand stack alone:
@@ -1741,7 +1718,7 @@ mod walks {
 /// T6r-c).
 pub(crate) mod replay {
     use super::*;
-    use super::statements::{block_len, substitute_below};
+    use super::statements::{block_len, substitute, substitute_below};
     use crate::emit::builder_program::Bound;
     use crate::js_ir::ForDirection;
     use crate::lambda::lam_compat::LetKind;
@@ -1839,7 +1816,7 @@ pub(crate) mod replay {
             match kind {
                 Kind::Number => b.int(9),
                 Kind::Var => b.reference(1, 0),
-                Kind::Qualified => b.qualified(1, &crate::js_ir::op::Kind::Ml, Some("size"), 0),
+                Kind::Qualified => b.qualified(1, &crate::js_ir::op::Kind::Ml, Some("size"), crate::emit::builder_program::Imported::default(), 0),
                 Kind::Dot => {
                     let object = b.reference(1, 0);
                     b.dot(object, "size", None, false)
@@ -2165,10 +2142,10 @@ pub(crate) mod replay {
         assert!(!b.named("window", true).row.has(flag::HAS_GLOBAL));
         // A copy of a leaf and of a chain of member reads over one.
         let global = b.reference(3, var::GLOBAL);
-        assert!(b.copy_leaf(&global.expr).row.has(flag::HAS_GLOBAL));
+        assert!(b.copy_leaf(&global.expr, 0).row.has(flag::HAS_GLOBAL));
         let chain = b.dot(global, "a", None, false);
         let chain = b.dot(chain, "b", Some(1), false);
-        assert!(b.copy_members(&chain.expr, |_| {}).row.has(flag::HAS_GLOBAL));
+        assert!(b.copy_members(&chain.expr, 0, |_| {}).row.has(flag::HAS_GLOBAL));
         // Every constructor, with the reference as each of its operands.
         let operands = inherited_by_every_constructor(|b| b.reference(3, var::GLOBAL), flag::HAS_GLOBAL);
         assert_eq!(operands, 50);
@@ -2295,7 +2272,7 @@ pub(crate) mod replay {
         let read = b.references(&call, |_, reference| found.push(reference));
         found.sort_by_key(|reference| match *reference {
             Reference::Var { variable, .. } => variable,
-            Reference::Named { .. } => u32::MAX - 1,
+            Reference::Named { .. } | Reference::Import { .. } => u32::MAX - 1,
             Reference::Function(header) => u32::MAX - header,
         });
         assert!(matches!(
@@ -2350,15 +2327,20 @@ pub(crate) mod replay {
         b.plain(0, second);
     }
 
+    /// The caller walks the bodies: a substitution does not enter one.
     #[test]
-    #[should_panic(expected = "a substitution in a statement with a function literal is not built (T6v)")]
-    fn a_substitution_does_not_pass_a_function_literal_silently() {
+    fn a_substitution_leaves_the_body_of_a_function_literal() {
         let allocator = Allocator::default();
         let mut b = Builder::new(&allocator);
         let body = effects(&mut b, 1);
         let literal = b.plain(0, body);
-        let mut statement = b.exp(literal);
-        b.substitute(&mut statement, 0, 1, |b| b.int(1));
+        let other = b.reference(0, 0);
+        let value = b.seq(literal, other);
+        let mut statement = b.exp(value);
+        assert_eq!(substitute(&mut b, &mut statement, 0, 2, |b| b.int(1)), 1);
+        let body = b.literal_body(0);
+        let left = b.statement_at(body, 0).value().expect("the effect");
+        assert!(b.is_reference(left, 0));
     }
 
     /// A function literal with the next free header over one `v0;`.
@@ -2384,7 +2366,7 @@ pub(crate) mod replay {
         let steps = b.steps;
         let read = b.below(statement, want, |below| {
             found.push(below);
-            matches!(below, Below::Global(variable) if qualify.contains(&variable))
+            matches!(below, Below::Global(variable, _) if qualify.contains(&variable))
         });
         assert_eq!(b.steps, steps, "a reader counts no step");
         (found, read)
@@ -2402,7 +2384,7 @@ pub(crate) mod replay {
 
     #[test]
     fn the_literals_and_the_global_references_of_a_statement_are_found_in_operand_order() {
-        assert_eq!(std::mem::size_of::<Below>(), 8);
+        assert_eq!(std::mem::size_of::<Below>(), 12);
         let allocator = Allocator::default();
         let mut b = Builder::new(&allocator);
         // `v1(g8, function 0 {..}, v1 + g9, function 1 {..}).name;`
@@ -2421,14 +2403,14 @@ pub(crate) mod replay {
         // operands of the sum.
         assert_eq!(
             found(&mut b, &statement, BOTH, &[]),
-            (vec![Below::Global(8), Below::Function(a), Below::Global(9), Below::Function(c)], 9)
+            (vec![Below::Global(8, 0), Below::Function(a), Below::Global(9, 0), Below::Function(c)], 9)
         );
         // With one flag wanted, an operand that has only the other is
         // read (its row) and not entered: the sum's operands are not read
         // for literals.
         assert_eq!(found(&mut b, &statement, flag::HAS_FUN, &[]), (vec![Below::Function(a), Below::Function(c)], 7));
         assert_eq!(b.rows[first_id].aux, var::GLOBAL);
-        assert_eq!(found(&mut b, &statement, flag::HAS_GLOBAL, &[9]), (vec![Below::Global(8), Below::Global(9)], 9));
+        assert_eq!(found(&mut b, &statement, flag::HAS_GLOBAL, &[9]), (vec![Below::Global(8, 0), Below::Global(9, 0)], 9));
         // The reference the visitor says is shadowed is marked in its
         // row, the other is not; nothing else of a row changes.
         assert_eq!(b.rows[first_id].aux, var::GLOBAL);
@@ -2466,7 +2448,7 @@ pub(crate) mod replay {
             assert!(statement.row.has(BOTH), "the flags of its lists");
             let kind = statement.row.kind;
             let (given, read) = found(&mut b, &statement, BOTH, &[]);
-            assert_eq!(given, vec![Below::Global(8); own], "{kind:?}");
+            assert_eq!(given, vec![Below::Global(8, 0); own], "{kind:?}");
             assert_eq!(read, u32::from(kind != Kind::Block), "{kind:?}: the row of its test");
         }
         let value = b.reference(8, var::GLOBAL);
@@ -2476,7 +2458,7 @@ pub(crate) mod replay {
         let value = b.reference(8, var::GLOBAL);
         let declaration = b.declare(2, 0, Some(value));
         for statement in [returned, thrown, declaration] {
-            assert_eq!(found(&mut b, &statement, BOTH, &[]), (vec![Below::Global(8)], 1));
+            assert_eq!(found(&mut b, &statement, BOTH, &[]), (vec![Below::Global(8, 0)], 1));
             // The other flag alone: the statement is not read.
             assert_eq!(found(&mut b, &statement, flag::HAS_FUN, &[]), (vec![], 0));
         }
@@ -2611,9 +2593,9 @@ pub(crate) mod replay {
         }
         // A replacement without a flag changes no row.
         let (mut plain, ..) = build(&mut b);
-        let rows = b.rows.clone();
+        let rows: Vec<Row> = b.rows.iter().copied().collect();
         assert_eq!(substitute_below(&mut b, &mut plain, 2, &|b| b.reference(4, 0)), 1);
-        assert_eq!(b.rows[..rows.len()], rows[..]);
+        assert!(b.rows.iter().take(rows.len()).eq(&rows));
         assert!(!plain.row.has(flag::HAS_GLOBAL));
         assert_eq!(found(&mut b, &plain, BOTH, &[]), (vec![], 0));
         // A global: the sum, the call, the statement in the list and the
@@ -2636,13 +2618,13 @@ pub(crate) mod replay {
         let inner = b.take(list, 0);
         // The call, its callee and two arguments, the two operands of
         // the sum.
-        assert_eq!(found(&mut b, &inner, flag::HAS_GLOBAL, &[]), (vec![Below::Global(8)], 6));
+        assert_eq!(found(&mut b, &inner, flag::HAS_GLOBAL, &[]), (vec![Below::Global(8, 0)], 6));
         // The initialiser of a declaration: the declaration is above it.
         let moved = b.reference(2, 0);
         let mut declaration = b.declare(3, 0, Some(moved));
-        assert_eq!(b.substitute(&mut declaration, 2, 1, |b| b.reference(8, var::GLOBAL)), 1);
+        assert_eq!(substitute(&mut b, &mut declaration, 2, 1, |b| b.reference(8, var::GLOBAL)), 1);
         assert!(declaration.row.has(flag::HAS_GLOBAL));
-        assert_eq!(found(&mut b, &declaration, flag::HAS_GLOBAL, &[]), (vec![Below::Global(8)], 1));
+        assert_eq!(found(&mut b, &declaration, flag::HAS_GLOBAL, &[]), (vec![Below::Global(8, 0)], 1));
         // The walk's path and depths are left empty.
         assert!(b.path.is_empty() && b.depths.is_empty());
     }
@@ -2797,7 +2779,7 @@ pub(crate) mod replay {
             .into_iter()
             .map(|below| match below {
                 Below::Function(header) => (true, header),
-                Below::Global(variable) => (false, variable),
+                Below::Global(variable, _) => (false, variable),
             })
             .collect()
     }
@@ -2835,7 +2817,7 @@ pub(crate) mod replay {
         // The assignment, its target, the sum and its two operands.
         assert_eq!(b.references(&assignment, |_, _| {}), 5);
         let statement = b.exp(assignment);
-        assert_eq!(found(&mut b, &statement, BOTH, &[8]), (vec![Below::Global(8), Below::Global(9)], 5));
+        assert_eq!(found(&mut b, &statement, BOTH, &[8]), (vec![Below::Global(8, 0), Below::Global(9, 0)], 5));
         assert_eq!(b.rows[target_id].aux, var::GLOBAL | var::QUALIFIED);
         // Asked for literals alone, nothing of the statement is read.
         assert_eq!(found(&mut b, &statement, flag::HAS_FUN, &[]), (vec![], 0));
@@ -2845,7 +2827,7 @@ pub(crate) mod replay {
         assert_eq!(referenced(&mut b, &assignment), [2, 8]);
         let statement = b.exp(assignment);
         // The assignment, its target's row and the value.
-        assert_eq!(found(&mut b, &statement, BOTH, &[]), (vec![Below::Global(8)], 3));
+        assert_eq!(found(&mut b, &statement, BOTH, &[]), (vec![Below::Global(8, 0)], 3));
     }
 
     /// `name = v1;`: the builder makes an assignment to any identifier,
@@ -2886,7 +2868,7 @@ pub(crate) mod replay {
         // The `||`, the two tests, and two operands of each.
         assert_eq!(b.references(&test, |_, _| {}), 7);
         let statement = b.exp(test);
-        assert_eq!(found(&mut b, &statement, BOTH, &[8]), (vec![Below::Global(8), Below::Global(8)], 7));
+        assert_eq!(found(&mut b, &statement, BOTH, &[8]), (vec![Below::Global(8, 0), Below::Global(8, 0)], 7));
         let marked = b.rows.iter().filter(|row| row.kind == Kind::Var && row.aux == var::GLOBAL | var::QUALIFIED);
         assert_eq!(marked.count(), 2);
         // A local variable tested: no flag, nothing read.
@@ -2898,7 +2880,7 @@ pub(crate) mod replay {
         let (left, right) = (b.reference(8, var::GLOBAL), b.reference(9, var::GLOBAL));
         let either = b.bin(BinOp::Or, left, right);
         let statement = b.exp(either);
-        assert_eq!(found(&mut b, &statement, BOTH, &[]), (vec![Below::Global(8), Below::Global(9)], 3));
+        assert_eq!(found(&mut b, &statement, BOTH, &[]), (vec![Below::Global(8, 0), Below::Global(9, 0)], 3));
     }
 
     /// The forms [`built_over`] leaves out: an assignment to an
@@ -2975,19 +2957,19 @@ pub(crate) mod replay {
         let sum_id = sum.expr.node_id().index();
         let mut statement = b.exp(sum);
         // The reference one level down: the path below `!` is not marked.
-        assert_eq!(b.substitute(&mut statement, 2, 1, |b| b.reference(8, var::GLOBAL)), 1);
+        assert_eq!(substitute(&mut b, &mut statement, 2, 1, |b| b.reference(8, var::GLOBAL)), 1);
         assert!(b.rows[sum_id].has(flag::HAS_GLOBAL) && statement.row.has(flag::HAS_GLOBAL));
         assert!(!b.rows[not_id].has(flag::HAS_GLOBAL) && !b.rows[kind_id].has(flag::HAS_GLOBAL));
         // The sum and its two operands.
-        assert_eq!(found(&mut b, &statement, flag::HAS_GLOBAL, &[]), (vec![Below::Global(8)], 3));
+        assert_eq!(found(&mut b, &statement, flag::HAS_GLOBAL, &[]), (vec![Below::Global(8, 0)], 3));
         // The reference three levels down.
-        assert_eq!(b.substitute(&mut statement, 2, 1, |b| b.reference(9, var::GLOBAL)), 1);
+        assert_eq!(substitute(&mut b, &mut statement, 2, 1, |b| b.reference(9, var::GLOBAL)), 1);
         for id in [sum_id, not_id, kind_id, statement.stmt.node_id().index()] {
             assert!(b.rows[id].has(flag::HAS_GLOBAL), "row {id}");
         }
         assert_eq!(statement.row, b.statement_row(&statement.stmt));
         // The sum, the `!`, the `typeof` and the two references.
-        assert_eq!(found(&mut b, &statement, flag::HAS_GLOBAL, &[]), (vec![Below::Global(9), Below::Global(8)], 5));
+        assert_eq!(found(&mut b, &statement, flag::HAS_GLOBAL, &[]), (vec![Below::Global(9, 0), Below::Global(8, 0)], 5));
         assert!(b.path.is_empty() && b.depths.is_empty());
     }
 
@@ -3026,7 +3008,7 @@ pub(crate) mod replay {
         assert!(matches!(&member.expr, Expression::ComputedMemberExpression(_)));
         let test = b.is_nullish(member);
         let statement = b.exp(test);
-        assert_eq!(found(&mut b, &statement, BOTH, &[]), (vec![Below::Global(8)], 5));
+        assert_eq!(found(&mut b, &statement, BOTH, &[]), (vec![Below::Global(8, 0)], 5));
     }
 
     /// A constructor that wrapped an operand in a node without a row

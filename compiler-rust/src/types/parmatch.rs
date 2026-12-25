@@ -199,6 +199,9 @@ pub(crate) enum Desc<'a> {
     Dict,
 }
 
+// Every clause row holds such nodes; an interval is the largest variant.
+const _: () = assert!(std::mem::size_of::<Desc<'_>>() <= 64);
+
 #[derive(Debug, Clone)]
 pub(crate) struct Node<'a> {
     pub desc: Desc<'a>,

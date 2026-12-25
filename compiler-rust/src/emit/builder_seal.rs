@@ -178,6 +178,8 @@ impl<'a> Builder<'a> {
     /// builder's: nothing is allocated outside the arena once they have held
     /// as much.
     pub fn seal(&mut self, list: List, unit: &impl Unit) -> List {
+        #[cfg(debug_assertions)]
+        self.assert_placed(list);
         let mut statements = self.statements_of(list);
         let global = if self.qualified { flag::HAS_GLOBAL } else { 0 };
         let mut walk = Walk { tasks: recycle(std::mem::take(&mut self.tasks)), mask: flag::HAS_FUN | flag::SEAL | flag::JSX | global };

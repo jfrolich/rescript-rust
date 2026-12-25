@@ -4,7 +4,7 @@
 //! the seal's; the text around the tree is `emit/program.rs`.
 use super::builder::{Builder, J, List, Mark, S, recycle, var};
 use super::builder_jsx::Element;
-use super::builder_program::{Bound, Case, fun};
+use super::builder_program::{Bound, Case, Imported, fun};
 use super::builder_equal::Shared;
 use super::builder_seal::Unit;
 use super::builder_shape::{Key, Scalar};
@@ -268,7 +268,7 @@ impl<'a, 'r> Build<'_, 'a, 'r> {
             ExprKind::Qualified(q) => {
                 let (module, member) = a.qual(q);
                 let variable = self.names.variable(&module.id);
-                self.b.qualified(variable, &module.kind, member, 0)
+                self.b.qualified(variable, &module.kind, member, Imported::default(), 0)
             }
             ExprKind::Number(n) => {
                 let number = self.b.number(a.number(n));

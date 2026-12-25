@@ -8198,9 +8198,16 @@ then compared exactly. The shadow decision is compared by `after`.
 
 **What the pass visits, and when.** The pass maps a spliced body again at the
 call, and binds the call's arguments as they are
-(`compiler/core/js_pass_tailcall_inline.ml:261-266`). So a tail call inside a
+(`compiler/core/js_pass_tailcall_inline.ml:262-266`). So a tail call inside a
 function that is an *argument* of a spliced call is not spliced, unless a
-later splice maps the body around it again. B is therefore a visit of the
+later splice maps the body around it again. A list is mapped from its last
+statement to its first: OCaml evaluates the tail of `self.statement self x ::
+self.block self xs` (`:306`) before the head. So a call takes a function
+declared above it before the pass came to the declaration, the body is mapped
+once, and the functions in its callbacks stay as they are written. Only a call
+above the declaration finds a body that was mapped. A dead declaration is not
+mapped: it is an empty block, or its value as a statement (`:188-192`).
+B is therefore a visit of the
 preorder of A in the pass's order, with one list per open body of what waits
 for its next visit: argument literals not yet visited. A declaration that
 goes leaves an empty block, as in OCaml
@@ -8208,21 +8215,57 @@ goes leaves an empty block, as in OCaml
 nothing for it, but a function body that holds one keeps its braces. Each entry and each link is read once, so B is linear.
 
 **What differs from the pass.** A function called *above* its declaration
-(only in a recursive group) is spliced there, and the pass then maps its old
-statements once more before it drops them. That can inline a second function
-into the dead copy and drop its declaration, while the live copy still calls
-it: `m` in `a_function_called_above_its_declaration_keeps_what_it_calls`. The
-backend in use then prints a call of a variable that is declared nowhere, and
-the OCaml compiler prints another program that fails on the same source. The
-splice makes no second copy and keeps the declaration, so such a unit differs
-in check mode. It is reachable from source, no unit of the corpora has it, and
-it is the one form in which the splice was found to
-differ. The backend in use stays as it is there: OCaml's program throws too,
-so there is no output to match. A second form is like it, found with T4d: a
+(only in a recursive group) is spliced there, and the pass maps its body a
+second time. A parameter the first mapping bound to a function literal is
+unknown to the table of the pass then, and it writes the literal as a statement
+instead of the declaration (`js_pass_tailcall_inline.ml:217-222`). When the
+body reads the parameter, OCaml's program reads a variable that is declared
+nowhere. The backend in use and the splice both keep the declaration, and map
+the literal, so they print the same text
+(`a_function_called_above_its_declaration_is_spliced_with_what_it_passes_on`).
+Until the lists were visited from the end, the backend in use mapped the dead
+copy of the function too, and could drop a declaration the live copy calls.
+
+One form differs in check mode, found with T4d: a
 record rest that is dead, in a function literal that is an argument of a spliced
 call. OCaml and the backend in use print a read of a variable that is declared
 nowhere, and the lowering prints the program that runs ("T4d: the record rest",
 "What differs from the backend in use").
+
+The cause is wider than that form: the pass does not map such an argument, so
+any declaration that is dead there stays in the tree for the passes that
+follow, and what it reads counts. The splice leaves none.
+
+*Owed before the flip:* a declaration without a use whose value has an effect.
+OCaml makes it a statement after the pass and does not map the value
+(`js_pass_flatten_and_mark_dead.ml:190`), so a read of a block stays a read in
+it, and the block stays declared. Both programs do the same, and the backend in
+use has OCaml's text:
+
+```rescript
+let g = (n, s: t) => {
+  let run = (k: unit => int) => { let x = later(k); let y = later(k); ext(x, y) }
+  switch n {
+  | 0 =>
+    run(() => {
+      let t = {x: s.a, y: later(1)}
+      let u = later(t.y)
+      ignore(u)
+      ext(t.y, t.x)
+    })
+  | _ => 0
+  }
+}
+```
+
+OCaml writes `later(t.y)` for `u`, and declares `t`; the lowering writes
+`later(t_y)` and no `t`. No unit of the corpora has it.
+
+A dead function that reads a field of a record rest makes the backend in use
+name the field `__rest_field0` instead of `__unused0`. Only units made by the
+tests have that: the passes on the Lambda term drop a dead function. The tests
+accept a difference when it is gone once the pass drops what is dead
+(`as_in_use`, `WITHOUT_DEAD`), and few units have one.
 
 The same second mapping
 removes a pair of functions that only call each other; the Lambda passes drop
@@ -8371,8 +8414,7 @@ switch n {
 OCaml and the backend in use print `ext(a, 1)`, with `a` declared nowhere. The
 splice (T4g) makes every dead rest a statement, so the lowering prints
 `ext(s.a, 1)`, and such a unit differs in check mode. Decided: the lowering keeps
-the program that runs, as in T4g's form of a function called above its
-declaration, and the comparison stays exact. No unit of the corpora has
+the program that runs, and the comparison stays exact. No unit of the corpora has
 it, and it is in no parity fixture; a test holds the text (`a_dead_rest_in_an_argument_of_a_spliced_call_captures_nothing`).
 
 **The interface** gets four functions of `JsStmt`: `replace_members`,
@@ -8383,9 +8425,8 @@ builder's bodies are T6v's.
 numbers exact), `after` both sides through P5 and P6. The random units of
 `splice_tests.rs` hold rests, member reads and writes; they are compared
 exactly with the plain order of the passes. Only a unit that differs there is
-compared with a dead rest made a statement first (pass 8 of `legacy_passes`), and
-the backend in use has to read a variable of a field there that nothing declares
-(`as_in_use`; pass 9 finds the read by its identifier).
+compared without what is dead in the arguments of a spliced call (passes 7 and 8
+of `legacy_passes`; `as_in_use`).
 
 #### T4e: block projections and dead declarations
 
@@ -8621,7 +8662,10 @@ count is asked: 1.4.
    are taken apart. Each declaration gets its status (`project::status`).
 3. Liveness; the variables the removed rows declare are noted; the removed
    rows are released, and so is a body that was to be spliced into one of them.
-4. `names::settle`, the import list, the raw names, `names::replay`. The replay
+4. In a unit where a binding can print with the name of a global,
+   `names::qualify` decides which references are written `globalThis.name`
+   (T6v, decision 10).
+5. The import list, `names::settle`, the raw names, `names::replay`. The replay
    opens every list but the top-level one, and leaves the statuses there as
    step 2 wrote them.
 
@@ -8869,7 +8913,7 @@ and none needs the owner of an ordinary operand:
 | --- | --- | --- |
 | `project.rs`: `read_of`, `read_is_target` | the read around a reference | `above`, and the row and fact of the read |
 | `names.rs` `unprinted`, `project.rs` `in_tag`; only in a unit that preserves JSX | the member chain up to a JSX element | `above`, one step per member. Below a tag that is no plain chain, an item by a computed key, the element marks the chains in it as it is built |
-| `project.rs`: `replace_read` | to write in place of the read | an owner's id gives no access to a node: the replacement is kept by the id of the read, its counts and sites are done at once, and the replay, which takes every statement of the unit, descends into all expressions of a unit that has one |
+| `project.rs`: `replace_read` | to write in place of the read | an owner's id gives no access to a node: the replacement is kept by the id of the read, its counts and sites are done at once, and `Js::write_reads`, right after the projection, writes all of them in one pass over the statements in flight, only in a unit that has one |
 | `shake.rs`: `row_of_node` | the top-level statement a reference stands in | the walk below |
 
 *The shake reads forward.* A reference matters to it only when its variable is
@@ -8885,7 +8929,12 @@ once, over `JsStmt::references_in`. `Js::id_bound` stays: it sizes the table of 
 marks, on the builder by the length of its entries. `Js::owner` and `kind_of` go
 once the export fold is gone and `unprinted` and `in_tag` ask for what is `above`.
 
-*Who keeps `above` right* (to build in cut 2). A constructor that consumes an operand writes the
+*Not in the replay*, as this decision first said: the shake runs before it and asks
+for the purity of a declaration and for the references in it, which must be those
+of the replacement. On rows, where a read is replaced at once, `Js::write_reads`
+does nothing.
+
+*Who keeps `above` right* (built). A constructor that consumes an operand writes the
 operand's `above` or finds it zero, and whoever takes a node out of its parent
 clears it. That holds where a rule moves a node without `unpack` too: the recipes of
 `rules_logic.rs` that move parts of a tree, `under_not` and the negation in place,
@@ -8999,7 +9048,8 @@ were drafted; each is a fact the row's constructor has.
   counts of the lowering need (`Bir::register_kind`): a reference to an imported
   module, a `Some(value)` that prints as a call, and the variable of a range loop,
   which the loop reads and writes. `Scope::released` and its like then serve both
-  implementations: they take ids, no rows.
+  implementations: they take ids, no rows. A name the unit does not bind is told
+  neither by a release nor by a copy: nothing counts it.
 - The payload of a `Qualified` is the index of a row `(import, member)` of the
   builder, 8 bytes per such reference, as a float's is of its spelling:
   `Js::qualified_of` gives the member, and `fact` holds the site.
@@ -9013,7 +9063,7 @@ were drafted; each is a fact the row's constructor has.
 *Rejected.* The member in `fact` and the site found by a search: a site is asked
 for once per reference.
 
-**Decision 9: a substitution writes the purity again** (to build in cut 2). `x / d`,
+**Decision 9: a substitution writes the purity again** (built). `x / d`,
 `x % d` and `x ** d` are impure until the right side is a literal that cannot
 throw, and the splice can put that literal there: in `let f = (x, d) => { let u = x /
 d; return g(x); }; return f(a, 2)`, `u` leaves in OCaml. The rule decides too early
@@ -9029,6 +9079,26 @@ Tests: the program above, on both implementations and against OCaml; the same wi
 `0`, which stays; 10,000 divisors under one node, counted.
 *Rejected.* No reader afterwards: there are two. The purity asked of the tree by
 these readers: a walk per declaration.
+
+**Decision 10: which globals are qualified is decided before the free lists are
+made** (built; it corrects T6r's decision 10 and T4c (f), which take the
+decision in the walk that names). OCaml qualifies in a pass before it names
+(`js_pass_external_shadow.ml`), so `globalThis.location` reserves `globalThis`
+and no longer `location`, and the local that shadows the global keeps its name:
+
+    let run = () => {
+      let location = p => later(() => globalThis.location.TAG + p);
+      ...
+
+The one walk named that local `location$1`: the reference stood in the free
+lists and among the raw names. Check mode did not see it, because it compared
+the names before it wrote the qualified references. Now a unit in which a
+binding can print with a global's name (`Globals::active`) is walked by
+`names::qualify` first, with the walk of the replay and without a name; a
+reference that is qualified reads a variable `globalThis` from then on
+(`Scope::reads_global_this`). Then the lists are settled and the names given.
+No other unit is walked twice. Check mode writes the qualified references and
+then compares the names.
 
 **Measurement (step 4).** Instructions of the lowering alone, both
 implementations over the same units of the runtime and `tests/tests`, one thread,
@@ -9312,15 +9382,17 @@ when fields are found by name. J-M1 is in `emit/rules_logic.rs`, J-M14 in
 OCaml's text is the reference except here: for these it is no JavaScript, or it
 reads a variable that is declared nowhere, or it is another program than the
 source. The new side writes the program that was meant, so the comparison at the
-flip differs in 1, 2 and 12; the printer in use writes the others as the new side
+flip differs in 2 and 12; the printer in use writes the others as the new side
 does. A difference that is
-not in this list, nor in the next one, is a defect. No unit of the corpora has one. The text of OCaml was made with the OCaml
+not in this list, nor in the next one, nor owed in T4g, is a defect. No unit of the corpora has one. The text of OCaml was made with the OCaml
 compiler from the source shown; `ext` and `later` are externals.
 
 1. *A function called above its declaration* (T4g, "What differs from the
-   pass"). OCaml writes `ext(k, 1)` in `f`, with `k` declared nowhere. The splice
-   drops no declaration that is read (its test holds another program of the
-   form).
+   pass"). At the call OCaml maps the statements of the function again, and
+   loses the declaration of a parameter that is bound to a function literal: it
+   writes the literal as a statement and `ext(k, 1)` in `f`, with `k` declared
+   nowhere. Both lowerings keep the declaration
+   (`a_function_called_above_its_declaration_is_spliced_with_what_it_passes_on`).
 
    ```rescript
    let run = () => {
@@ -9528,6 +9600,20 @@ compiler from the source shown; `ext` and `later` are externals.
    let a = 1 << 33
    let b = 8 >> 33
    ```
+15. *An incomplete match with the rest of a record.* OCaml types the example of
+   the missing case again, fails on the rest and takes the match for complete
+   (K-3 in CHECKER_DEPARTURES.md, with the other forms). It gives no warning 8
+   and writes `if (x.a >= 2) { return 1; } else { return 0; }`: `f` is 1 for
+   `{a: 2, b: false}` and 0 for `{a: 0, b: true}`, which no case matches. The
+   checker here gives the warning, and every printer writes the tests of both
+   cases and the `Match_failure`. The difference is the checker's, so the
+   comparison at the flip does not have it.
+
+   ```rescript
+   type s = {b: bool}
+   type r = {a: int, b: bool}
+   let f = (x: r) => switch x { | {a: 2, b: true} => 1 | {a: 1, ...s as z} => 0 }
+   ```
 
 One form is OCaml's own wrong answer and is kept: every printer and both
 lowerings write OCaml's text. *A field matched with `?` in one case and without
@@ -9608,7 +9694,20 @@ without a decision of its own; a difference that is in neither list is a defect.
    ```rescript
    let f = y => { Array.setUnsafe([y], 0, y); y }
    ```
-7. *A sequence inside a tagged template at the start of the head of a `for`.*
+7. *A callback nobody reads, below a call above its declaration.* As 1 of the
+   list above, but the function that is spliced does not read the parameter.
+   OCaml writes the callback as a statement, `(() => x);`, and its program
+   runs. Both lowerings declare the parameter, and the passes that follow
+   remove it.
+
+   ```rescript
+   let run = () => {
+     let h = _ => { let _ = ext(1, 2); ext(3, 4) }
+     let rec f = x => g(x) and g = y => { let _ = ext(f, y); h(() => y) }
+     ext(f, f)
+   }
+   ```
+8. *A sequence inside a tagged template at the start of the head of a `for`.*
    OCaml writes ``for (let i = sql`p${use(1), num()}q`; ...)``, the printer in use
    ``${(use(1), num())}``: it prints that start at the level of an operand,
    because of `in`. The builder writes OCaml's text. Both are the same program

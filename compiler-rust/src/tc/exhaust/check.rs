@@ -13,7 +13,7 @@ use crate::tc::steps;
 use crate::types::typecore::{hash_number_as_i32, is_valid_hash_number, parse_bigint_literal};
 use std::cmp::Ordering;
 
-/// The warnings of this file, each with a bit for [`Host::is_on`].
+/// The warnings of this file, for [`Host::is_on`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum On {
@@ -26,14 +26,17 @@ pub enum On {
     Ambiguous,
 }
 
-/// Which of them are on: a bit each, by [`On`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OnSet(pub u8);
-
-impl Default for OnSet {
-    /// All but warning 4 (compiler/ext/bsc_warnings.ml:47).
-    fn default() -> OnSet {
-        OnSet(!(1 << On::Fragile as u8))
+impl On {
+    /// O(1): its number (compiler/ext/warnings.ml:66-132).
+    pub fn number(self) -> u8 {
+        match self {
+            On::Fragile => 4,
+            On::Partial | On::AllGuarded => 8,
+            On::UnusedMatch => 11,
+            On::UnusedPattern => 12,
+            On::Unreachable => 56,
+            On::Ambiguous => 57,
+        }
     }
 }
 
@@ -47,7 +50,7 @@ pub enum Found {
     /// 11, 12: why, or nothing.
     UnusedMatch(String),
     UnusedPattern(String),
-    /// 25.
+    /// 8 too.
     AllGuarded,
     /// 56.
     Unreachable,

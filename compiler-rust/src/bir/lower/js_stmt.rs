@@ -93,14 +93,14 @@ pub struct IfHead<S, R> {
     pub tail: R,
 }
 
-/// What [`JsStmt::below`] finds among the expressions of a statement. 8
+/// What [`JsStmt::below`] finds among the expressions of a statement. 12
 /// bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Below {
     /// A function literal, by its header; it is not entered.
     Function(FuncId),
-    /// A reference to a variable that is a JavaScript global.
-    Global(VarId),
+    /// A reference to a variable that is a JavaScript global, and its site.
+    Global(VarId, u32),
 }
 
 /// What [`JsStmt::imports`] finds. 8 bytes.

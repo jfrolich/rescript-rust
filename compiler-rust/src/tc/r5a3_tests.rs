@@ -4,8 +4,7 @@
 //!
 //! The judge of generated groups is `decl_oracle`; the fixed programs here
 //! carry OCaml's own answers (the released OCaml-built compiler, each file
-//! alone), because today's checker differs from OCaml on some
-//! ([`OLD_DIFFERS_FROM_OCAML`]).
+//! alone).
 
 use super::decl::{PREDEFINED, STUB};
 use super::decl_oracle::*;
@@ -81,7 +80,6 @@ fn generated_groups_agree_with_todays_checker() {
             accepted: 1642,
             refused: 358,
             refused_later: 0,
-            tied: 0,
             shared: 0,
             spelled: 0,
             declined: 0,
@@ -168,7 +166,11 @@ fn expansions_that_come_back_end() {
             Verdict::Rejected => {}
             // Parts without end: today's checker answers (10.21, decision 74).
             Verdict::Declined(Declined::ExpansionLimit) => {
-                assert_eq!(old_judge(&source(&generate_wild(seed))), Verdict::Rejected, "seed {seed}");
+                assert_eq!(
+                    old_judge(&source(&generate_wild(seed))),
+                    Verdict::Rejected,
+                    "seed {seed}"
+                );
                 declined += 1;
             }
             Verdict::Declined(reason) => panic!("seed {seed}: {reason:?}"),
@@ -588,29 +590,9 @@ fn units_with_a_cycle_and_an_alias_have_ocamls_verdicts() {
     }
 }
 
-/// The programs of [`PROGRAMS`] that OCaml accepts and today's checker
-/// refuses, by their number of declarations tied through an alias: it
-/// unifies no stub (it gives `Type_clash` where the variable of the stub
-/// should have been bound). Each contains one of these. Owed to nobody:
-/// R5c removes it.
-fn old_differs_from_ocaml(text: &str) -> bool {
-    const OLD_DIFFERS_FROM_OCAML: [&str; 8] = [
-        "type rec a = (int as 'x, b as 'x) and b = int",
-        "type rec a<'p> = (list<'p> as 'x, b<'p> as 'x) and b<'q> = list<'q>",
-        "type rec a<'p> = (list<'p> as 'x, b<int> as 'x) and b<'q> = list<'q>",
-        "type rec b<'q, 'r> = ('q, 'r) and a<'p, 's> = (b<'p, 's> as 'x, ('s, 'p) as 'x)",
-        "type rec b<'q> = array<'q> and a<'p> = (b<int> as 'x, array<int> as 'x)",
-        "type rec b = c and a = (b as 'x, c as 'x) and c = int",
-        "type rec a = array<(b as 'x, int as 'x)> and b = c and c = int",
-        "type rec a = b and b = array<int> and c = (a as 'x, array<int> as 'x)",
-    ];
-    OLD_DIFFERS_FROM_OCAML.contains(&text)
-}
-
 /// Every program of [`PROGRAMS`] gets OCaml's answer from the new checker,
 /// alone on a new worker and in turn on one worker, and from a worker that
-/// explains; today's checker is
-/// asked too and gives the same, but for the eight programs named.
+/// explains; today's checker is asked too and gives the same.
 ///
 /// Wrong bodies seen to fail here: the second loop of `globalize` in
 /// forward order (the two programs of three uses); `close_stubs` that
@@ -621,7 +603,6 @@ fn fixed_programs_have_ocamls_answers() {
     let mut worker = NewSide::new();
     let mut explaining = NewSide::new();
     explaining.c.g.mode = Mode::Explain;
-    let mut differ = 0;
     for (text, ocaml) in PROGRAMS {
         let new = worker.judge(text);
         assert_eq!(new, NewSide::new().judge(text), "{text}");
@@ -648,16 +629,11 @@ fn fixed_programs_have_ocamls_answers() {
                     })
                     .collect();
                 assert_eq!(printed, *lines, "{text}");
-                if old_differs_from_ocaml(text) {
-                    differ += 1;
-                    assert_eq!(old, Verdict::Rejected, "{text}");
-                } else {
-                    assert_eq!(
-                        agree(STAGE, Refusals::OfTheSlice, &old, &new),
-                        Agreement::Same,
-                        "{text}"
-                    );
-                }
+                assert_eq!(
+                    agree(STAGE, Refusals::OfTheSlice, &old, &new),
+                    Agreement::Same,
+                    "{text}"
+                );
             }
             (Refuses, Verdict::Rejected) => {
                 assert_eq!(old, Verdict::Rejected, "{text}");
@@ -665,7 +641,6 @@ fn fixed_programs_have_ocamls_answers() {
             (_, new) => panic!("{text}: {new:?}"),
         }
     }
-    assert_eq!(differ, 8);
 }
 
 // ---------------------------------------------------------------------------
@@ -1005,7 +980,7 @@ pub(super) fn state(side: &NewSide) -> Vec<String> {
             .iter()
             .map(|row| {
                 let name = side.scopes.names.text(row.name);
-                format!("{name} {} {} {} {}", row.at, row.loc, row.first, row.second)
+                format!("{name} {} {}", row.first, row.second)
             })
             .collect(),
         format!(
@@ -1528,7 +1503,9 @@ pub(super) fn linear(
             .join()
             .unwrap();
         steps::scope(|| {
-            let result = side.worker.walk(&unit_of(&arena, &structure), &mut side.units);
+            let result = side
+                .worker
+                .walk(&unit_of(&arena, &structure), &mut side.units);
             assert_eq!(result.is_ok(), accepted, "{shape}: {result:?}");
         })
     };

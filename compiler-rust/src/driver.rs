@@ -13094,6 +13094,8 @@ let written = () => switch F({}) { | F(r) => { r.p = Some(2); r.p } | _ => None 
             // A field of the rest, named by another case.
             ("let f = (x: r) => switch x { | {a: 2, b: true} => 1 | {a: 1, ...s as z} => 0 }", "| {a: 2, b: false, _}"),
             ("let f = (x: r2) => switch x { | {a: 2, b: 1} => 1 | {a: 1, ...s2 as z} => 0 }", "| {a: 2, b: Some(0), _}"),
+            // A field with `?` beside the rest keeps it.
+            ("let f = (x: r2) => switch x { | {a: 1, b: ?Some(2), ...s2 as z} => z.c }", "| {a: 1, b: ?None, ...z}"),
             // Two rests of one name.
             ("let f = (x: (r, r)) => switch x { | ({a: 1, ...s as z}, _) => 0 | (_, {a: 1, ...s as z}) => 1 }", "({a: 0, ...z}, {a: 0, ...z})"),
             // The type of the rest has another name, or none.
@@ -13262,6 +13264,70 @@ let f = (d: dict<bool>, x: [#x | #y(bool) | #z], n: bool) => switch (d, x) {
         (place.to_string(), message.join("\n"))
     }
 
+    /// The type of a GADT constructor is built for an expected type that does
+    /// not have its head yet, and for no other (`unify_head_only`).
+    #[test]
+    fn a_head_the_expected_type_has_is_not_built() {
+        let built = |parameter: &str, cases: &str| {
+            let source = format!(
+                "type rec g<_> = I(int): g<int> | L(g<'c>): g<option<'c>>\ntype rec c<'a> = C(int): c<array<int>> constraint 'a = array<'b>\ntype a<'a> = g<'a>\nlet f = (type b, {parameter}) => switch x {{ {cases} | _ => 0 }}"
+            );
+            let options = super::CompilerOptions {
+                nopervasives: true,
+                ..Default::default()
+            };
+            let before = crate::types::typecore::HEADS_BUILT.get();
+            super::compile_source_in_process(
+                &source,
+                "Heads.res",
+                "Heads",
+                &options,
+                &crate::cmi::persistent_env::ModuleRegistry::new(),
+                false,
+                None,
+            )
+            .map(|_| ())
+            .unwrap_or_else(|error| panic!("{source}: {error:#}"));
+            crate::types::typecore::HEADS_BUILT.get() - before
+        };
+        let hundred = |case: fn(usize) -> String| (0..100).map(case).collect::<String>();
+        assert_eq!(built("x: g<b>", &hundred(|n| format!("| I({n}) => 1 "))), 0);
+        assert_eq!(built("x: g<b>", &hundred(|n| format!("| L(I({n})) => 1 "))), 0);
+        assert_eq!(built("x: c<array<b>>", &hundred(|n| format!("| C({n}) => 1 "))), 0);
+        // An abbreviation has another head.
+        assert!(built("x: a<b>", &hundred(|n| format!("| I({n}) => 1 "))) >= 100);
+    }
+
+    /// A pattern reads the equations of those before it from the environment
+    /// they were added to: with n constructors side by side that each add one,
+    /// none is read or copied again.
+    #[test]
+    fn equations_side_by_side_are_not_merged_again() {
+        let read = |n: usize| {
+            let source = format!(
+                "type rec eq<_, _> = Refl: eq<'a, 'a>\ntype rec e = E(eq<'b, int>, 'b): e\nlet f = (x: array<e>) => switch x {{ | [{}] => 1 | _ => 2 }}",
+                vec!["E(Refl, 0)"; n].join(", ")
+            );
+            let run = move || {
+                let options = super::CompilerOptions {
+                    nopervasives: true,
+                    ..Default::default()
+                };
+                super::compile_source_to_js_with_options(&source, "Equations.res", &options).expect("compiles");
+                crate::types::typecore::EQUATIONS_READ.get()
+            };
+            // The match compiler goes one level deeper for each column.
+            std::thread::Builder::new()
+                .stack_size(256 << 20)
+                .spawn(run)
+                .expect("a thread")
+                .join()
+                .expect("compiles")
+        };
+        let (small, large) = (read(100), read(1_000));
+        assert!(small >= 100 && large <= 11 * small, "{small} {large}");
+    }
+
     /// CHECKER_DEPARTURES I: to compare `int` with the constraint `t2` is to
     /// expand `t2`, which is `t1<int>`. OCaml's compiler overflows its stack
     /// (ctype.ml:1267-1285), so no fixture can hold these.
@@ -13285,19 +13351,54 @@ let f = (d: dict<bool>, x: [#x | #y(bool) | #z], n: bool) => switch (d, x) {
 
     /// The same with a cycle longer than any fixed number of heads.
     #[test]
-    fn a_cycle_through_a_constraint_and_25_aliases_is_refused() {
-        let mut source = "type rec t1<'p0> = 'p0 constraint 'p0 = a0\n".to_string();
-        for alias in 0..25 {
-            source.push_str(&format!("and a{alias} = a{}\n", alias + 1));
+    fn a_cycle_through_a_constraint_and_many_aliases_is_refused() {
+        for aliases in [25, 130] {
+            let mut source = "type rec t1<'p0> = 'p0 constraint 'p0 = a0\n".to_string();
+            for alias in 0..aliases {
+                source.push_str(&format!("and a{alias} = a{}\n", alias + 1));
+            }
+            source.push_str(&format!("and a{aliases} = t1<int>\n"));
+            assert_eq!(
+                refusal(&source),
+                (
+                    "1:1-42".to_string(),
+                    "The definition of t1 contains a cycle:\na0".to_string()
+                )
+            );
         }
-        source.push_str("and a25 = t1<int>\n");
-        assert_eq!(
-            refusal(&source),
-            (
-                "1:1-42".to_string(),
-                "The definition of t1 contains a cycle:\na0".to_string()
+    }
+
+    /// A valid group whose expansions memorize 260 abbreviations in one chain:
+    /// each `g` is expanded in the one before it.
+    #[test]
+    fn a_group_of_260_types_with_constraints_is_accepted() {
+        let mut source = String::from("type rec ");
+        for i in 0..130 {
+            let next = (i + 1) % 130;
+            let and = if i == 0 { "" } else { "and " };
+            source.push_str(&format!(
+                "{and}g{i}<'p> = {{\"x\": h{next}, \"v\": 'p}} constraint 'p = int\nand h{i} = g{i}<int>\n"
+            ));
+        }
+        let compile = move || {
+            let options = super::CompilerOptions {
+                nopervasives: true,
+                ..Default::default()
+            };
+            super::compile_source_in_process(
+                &source,
+                "Group.res",
+                "Group",
+                &options,
+                &crate::cmi::persistent_env::ModuleRegistry::new(),
+                false,
+                None,
             )
-        );
+            .expect("compiles");
+        };
+        // The stack of a build worker: each expansion runs in the one before it.
+        let worker = std::thread::Builder::new().stack_size(256 * 1024 * 1024);
+        worker.spawn(compile).unwrap().join().unwrap();
     }
 
     /// ctype.ml `constructor_coercion`: a variant coercion that fails on an

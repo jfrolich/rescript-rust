@@ -155,7 +155,9 @@ impl<'a> Builder<'a> {
             _ => unreachable!("an assignment target no constructor of the builder makes"),
         };
         let (l, r) = (row(&left.left), row(&right.left));
-        (l.kind, l.payload) == (r.kind, r.payload)
+        l.kind == r.kind
+            // What a `Qualified` names is told by the names below.
+            && (l.kind == Kind::Qualified || l.payload == r.payload)
             && unit.is_one_position(left.left.span(), right.left.span())
             && match (&left.left, &right.left) {
                 (AssignmentTargetIdentifier(left), AssignmentTargetIdentifier(right)) => {

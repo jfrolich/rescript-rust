@@ -1,0 +1,1 @@
+- Rust compiler: write source maps with the new JavaScript builder, with the mappings of the printer in use.
