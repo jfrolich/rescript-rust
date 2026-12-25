@@ -346,9 +346,11 @@ impl Log {
         // The rows of each entry in `Ident`'s order, so each list is
         // sorted as it is filled. Two entries of one identifier are one:
         // two imports of one module identifier (a module the source reads
-        // and the runtime module of that name), two variables the lowering
-        // made for one JavaScript name, or a variable and its copy. The
-        // pass keeps a set of identifiers. First the length of each list,
+        // and the runtime module of that name), a module and the JavaScript
+        // global of its name, two variables the lowering made for one
+        // JavaScript name, or a variable and its copy. The pass keeps a set
+        // of identifiers, and an entry of stamp zero reserves its spelling
+        // whichever of them it is (`Tables::reserve`). First the length of each list,
         // then where it starts, then the entries.
         self.seen.fill(u32::MAX);
         for row in &mut self.rows {
@@ -357,9 +359,7 @@ impl Log {
         let mut last = None;
         let mut group = 0;
         for (at, &Entry { entry, start, end }) in entries.iter().enumerate() {
-            // Two modules of one name are two.
-            let import = entry.as_import().map(|import| printed_import(bir, import));
-            let ident = ident_of(bir, idents, entry).map(|ident| (ident, import));
+            let ident = ident_of(bir, idents, entry);
             if at == 0 || ident.is_none() || ident != last {
                 group = index(at);
             }
@@ -493,8 +493,7 @@ fn ident_order(bir: &Bir, idents: &[crate::ident::Ident], a: FreeRef, b: FreeRef
     }
     // A variable without an identifier is never reserved
     // (`Replay::subject`); it sorts before the others.
-    let import = |entry: FreeRef| entry.as_import().map(|import| printed_import(bir, import).0);
-    ident_of(bir, idents, a).cmp(&ident_of(bir, idents, b)).then_with(|| import(a).cmp(&import(b))).then(a.cmp(&b))
+    ident_of(bir, idents, a).cmp(&ident_of(bir, idents, b)).then(a.cmp(&b))
 }
 
 /// The entry of the module list that a reference to `import` prints as

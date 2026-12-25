@@ -520,6 +520,81 @@ const USES_IN_CONSTRAINTS: &[(&str, Answer)] = &[
         "type fst<'p, 'q> = 'p\ntype t<'p> = 'y constraint 'p = array<fst<'y, int>>\ntype u = (t<array<int>> as 'k, bool as 'k)",
         Refuses,
     ),
+    // A variable of the body that a use in a parameter binds is one while the
+    // body is checked, and what it was bound to afterwards.
+    (
+        "type rec t<'p> = 'y constraint 'p = s<'y> and s<'p> = string constraint 'p = int",
+        Refuses,
+    ),
+    (
+        "type rec t<'p> = array<'y> constraint 'p = s<'y> and s<'p> = string constraint 'p = int",
+        Refuses,
+    ),
+    (
+        "type rec t<'p> = {q: 'y} constraint 'p = s<'y> and s<'p> = string constraint 'p = int",
+        Refuses,
+    ),
+    (
+        "type rec t<'p> = 'y constraint 'p = s<'y> and s<'p> = {m: int} constraint 'p = int",
+        Accepts,
+    ),
+    (
+        "type rec t<'p> = array<'y> constraint 'p = s<'y> and s<'p> = {m: int} constraint 'p = int",
+        Accepts,
+    ),
+    (
+        "type rec t<'p> = {q: 'y} constraint 'p = s<'y> and s<'p> = {m: int} constraint 'p = int",
+        Accepts,
+    ),
+    (
+        "type rec t<'p> = 'y constraint 'p = s<'y> and s<'p> = int constraint 'p = int",
+        Accepts,
+    ),
+    (
+        "type rec t<'p> = array<'y> constraint 'p = s<'y> and s<'p> = int constraint 'p = int",
+        Accepts,
+    ),
+    (
+        "type rec t<'p> = {q: 'y} constraint 'p = s<'y> and s<'p> = int constraint 'p = int",
+        Accepts,
+    ),
+    (
+        "type rec s<'p> = string constraint 'p = int and t<'p> = array<'y> constraint 'p = s<'y>",
+        Refuses,
+    ),
+    (
+        "type rec t<'p> = array<'y> constraint 'p = (s<'y>, int) and s<'p> = string constraint 'p = int",
+        Refuses,
+    ),
+    (
+        "type rec t<'p, 'q> = 'y constraint 'p = s<'y> constraint 'q = int and s<'p> = string constraint 'p = int",
+        Refuses,
+    ),
+    (
+        "type rec t<'p> = 'y constraint 'p = s<'y> and s<'p> = int constraint 'p = t<'z>",
+        Refuses,
+    ),
+    (
+        "type rec t<'p> = array<'y> constraint 'p = s<'y> and s<'p> = int constraint 'p = int\ntype u = (t<int> as 'k, array<int> as 'k)",
+        Accepts,
+    ),
+    (
+        "type rec t<'p> = array<'y> constraint 'p = s<'y> and s<'p> = int constraint 'p = int\ntype u = (t<int> as 'k, array<bool> as 'k)",
+        Refuses,
+    ),
+    (
+        "type rec t<'p> = array<'y> constraint 'p = (s<'y>, 'y) and s<'p> = string constraint 'p = int\ntype u = (t<(string, int)> as 'k, array<int> as 'k)",
+        Accepts,
+    ),
+    (
+        "type rec t<'p> = array<'y> constraint 'p = (s<'y>, 'y) and s<'p> = string constraint 'p = int\ntype u = (t<(string, int)> as 'k, array<bool> as 'k)",
+        Refuses,
+    ),
+    // A type that names itself in its constraint wants a type there.
+    (
+        "type rec t<'p> = {m: int} constraint 'p = t<'x>\ntype u<'q> = {a: t<'q>}",
+        Refuses,
+    ),
 ];
 
 #[test]
@@ -534,6 +609,29 @@ fn uses_in_constraints_have_ocamls_answers() {
 #[test]
 fn constraints_and_uses_have_ocamls_answers() {
     answers(PROGRAMS);
+}
+
+/// Abbreviations that double their argument: a type is a part once, however
+/// many ways lead to it.
+#[test]
+fn a_constraint_through_doubling_abbreviations() {
+    let chain = |n: usize, each: &dyn Fn(usize) -> String| {
+        let mut out = "type p0<'a> = ('a, 'a)\n".to_string();
+        for at in 1..n {
+            out.push_str(&format!("type p{at}<'a> = {}\n", each(at - 1)));
+        }
+        out + &format!("type t<'a> = 'x constraint 'a = p{}<'x>", n - 1)
+    };
+    let shared = chain(40, &|below| format!("p{below}<('a, 'a)>"));
+    let judged = NewSide::new().judge(&shared);
+    assert!(matches!(judged, Verdict::Accepted(_)), "{judged:?}");
+    // Two uses are two types, in OCaml too: 2 to the n. Below the limit the
+    // unit is accepted; above it today's checker answers, which accepts it.
+    let twice = |below: usize| format!("(p{below}<'a>, p{below}<'a>)");
+    let judged = NewSide::new().judge(&chain(10, &twice));
+    assert!(matches!(judged, Verdict::Accepted(_)), "{judged:?}");
+    let judged = NewSide::new().judge(&chain(24, &twice));
+    assert_eq!(judged, Verdict::Declined(super::Declined::ExpansionLimit));
 }
 
 /// "The type abbreviation t2 is cyclic", at its declaration
@@ -568,11 +666,14 @@ fn generated_constraints_agree_with_todays_checker() {
         tally,
         Tally {
             accepted: 1980,
-            refused: 3014,
+            refused: 2986,
             refused_later: 0,
             shared: 0,
             spelled: 6,
-            declined: 0,
+            // A parameter that holds itself, with new arguments each time:
+            // parts without end (10.21, decision 74). OCaml and today's checker
+            // refuse all of them.
+            declined: 28,
             mutual: 54,
             mutual_accepted: 18
         }
@@ -752,6 +853,34 @@ fn constraints_are_linear() {
         },
         true,
         205,
+    );
+    const S: &str = "s<'q> = int constraint 'q = array<'r>";
+    linear(
+        "n uses in the parameters",
+        |n| {
+            let uses = join(n, &|at| format!("s<array<'x{at}>>"), ", ");
+            format!("type rec t<'p> = {{x: int}} constraint 'p = ({uses}) and {S}")
+        },
+        true,
+        100,
+    );
+    linear(
+        "n uses in the parameters that bind a variable",
+        |n| {
+            let uses = join(n, &|at| format!("s<'x{at}>"), ", ");
+            format!("type rec t<'p> = {{x: int}} constraint 'p = ({uses}) and {S}")
+        },
+        true,
+        100,
+    );
+    linear(
+        "uses in a parameter nested n deep",
+        |n| {
+            let nested = format!("{}'x{}", "s<array<".repeat(n), ">>".repeat(n));
+            format!("type rec t<'p> = {{x: int}} constraint 'p = {nested} and {S}")
+        },
+        true,
+        100,
     );
     linear(
         "n variables below a parameter",
@@ -1025,13 +1154,16 @@ fn a_use_ocaml_refuses_one_declaration_later() {
 /// here"). Each has a use that shows its expansion.
 #[test]
 fn finite_expansions_ocaml_calls_a_cycle() {
-    const BEFORE: &str = "type g<'a> = int\ntype i<'a> = 'a\ntype m<'a, 'b> = g<('a as 'b)>\ntype un<'a, 'b> = ('a as 'b)\n";
+    const BEFORE: &str = "type g<'a> = int\ntype i<'a> = 'a\ntype m<'a, 'b> = g<('a as 'b)>\ntype un<'a, 'b> = ('a as 'b)\ntype f<'a, 'b> = 'b constraint 'a = ('b, option<'c>)\n";
     for (group, use_, same) in [
         ("type rec t<'a> = (m<t<'a>, g<'a>> as 'a)", "t<int>", "int"),
         ("type rec t<'a> = m<m<t<'a>, i<'a>>, t<'a>>", "t<int>", "int"),
         ("type rec t = un<int, t>", "t", "int"),
         ("type rec t<'a> = un<array<'a>, t<'a>>", "t<int>", "array<int>"),
         ("type rec t = un<int, u> and u = un<int, t>", "u", "int"),
+        ("type rec t<'a> = f<(int, option<int>), t<'a>>", "t<int>", "int"),
+        // "Constraints are not satisfied in this type."
+        ("type rec t<'a> = m<un<int, 'a>, u<'a>> and u<'a> = int", "t<int>", "int"),
         // "Type t<(t<'a, int> as 'a), string> should be an instance of
         // t<t<'b, int>, 'c>": the argument is `array<int>`, which is what
         // `t<'b, int>` is.
@@ -1072,5 +1204,45 @@ fn a_constraint_on_the_own_type_is_no_cyclic_type() {
         let mut side = NewSide::new();
         assert_eq!(side.check(text), Err(Stop::Error), "{text}");
         assert_eq!(side.decls.error, None, "{text}");
+    }
+}
+
+/// A use whose arguments give a variable to itself binds nothing: what an
+/// earlier parameter was unified with can hold the variable of a later one
+/// (`unify_var`, compiler/ml/ctype.ml:2757). OCaml's answers; the variable of the
+/// body cannot be deduced.
+#[test]
+fn a_use_that_gives_a_variable_to_itself_ends() {
+    for (text, accepted) in [
+        ("type rec t<'p> = option<'y> constraint 'p = s<'y, 'y>\nand s<'p, 'q> = string constraint 'p = option<'q>", false),
+        ("type rec s<'p, 'q> = string constraint 'p = option<'q>\nand t<'p> = {m: 'y} constraint 'p = s<'y, 'y>", false),
+        ("type rec s<'p, 'q> = string constraint 'p = array<'q>\nand t<'p> = V(array<'y>) constraint 'p = s<'y, 'y>", false),
+        ("type rec t<'p> = int constraint 'p = s<'y, 'y>\nand s<'p, 'q> = string constraint 'p = option<'q>", true),
+    ] {
+        let answer = NewSide::new().judge(text);
+        assert_eq!(matches!(answer, Verdict::Accepted(_)), accepted, "{text}: {answer:?}");
+    }
+}
+
+/// Two types of a polymorphic field that a constraint made one node are two in
+/// its copy when a bound variable is below: still equal.
+#[test]
+fn a_polymorphic_field_with_a_shared_type() {
+    let text = "type un<'a, 'b> = ('a as 'b)\ntype r = {m: 'u. un<array<'u>, array<'u>>}\ntype s<'x> = {f: 'u. un<('u, 'x) => option<'u>, ('u, 'x) => option<'u>>, g: 'x}";
+    let answer = NewSide::new().judge(text);
+    assert!(matches!(answer, Verdict::Accepted(_)), "{answer:?}");
+}
+
+/// Two arguments that are one constructor become one node also where the
+/// parameters are settled, when every node is generic. OCaml's answers.
+#[test]
+fn settled_arguments_of_one_type() {
+    for (text, accepted) in [
+        ("type rec s<'p, 'q> = option<'q> constraint 'p = array<('z, 'z)>\nand t<'p, 'q> = 'y => 'y constraint 'p = s<array<(int, int)>, ('y, int)>", true),
+        ("type rec s<'p> = string constraint 'p = 'z => 'z\nand t<'p> = array<int> => int constraint 'p = s<int => int>\ntype u = (t<string> as 'k, array<int> => int as 'k)", true),
+        ("type rec s<'p> = int constraint 'p = 'z => 'z\nand t<'p> = {m: int} constraint 'p = s<bool => int>", true),
+    ] {
+        let answer = NewSide::new().judge(text);
+        assert_eq!(matches!(answer, Verdict::Accepted(_)), accepted, "{text}: {answer:?}");
     }
 }

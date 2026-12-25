@@ -11976,6 +11976,7 @@ the two judges finds a reason, and in what order, is in 10.19.
 | `FunctorApplication` | a path of a type that applies a functor | R6d |
 | `MissingType` | a type of another unit whose manifest names a type that is not there | R6d (10.18, F9) |
 | `ModulePath` | a published alias with more than 16 components waiting (`Scopes::module_shape`) | stays |
+| `ExpansionLimit` | expansions of a group's types that need more than 1 << 18 steps, or parameters with more than 1 << 14 parts (10.21, decision 74) | stays |
 | `AliasedLocalType` | a type of this unit through an alias of a module of this unit | R6d |
 | `RecordAttribute` | `@as("name")` on a field | R6e |
 | `OptionalField` | `x?: int` | R6e |
@@ -14509,9 +14510,23 @@ The numbers follow 10.18's and 10.17's. The code: `Decls::translate`
     what is met later has to be equal to it, which step 18 asks. So `un<s, t>`
     is `s`, and `un<t, s>` in the definition of `t` is `t`: cyclic. The checks
     of 10.16 read this from the templates, without making a type
-    (`Decls::evaluate`), with one budget of 1 << 20 steps for the parts of a
-    type; what needs more has no end. After the checks the kernel expands by
-    the same rule (`Checker::project`).
+    (`Decls::evaluate`). After the checks the kernel expands by the same rule
+    (`Checker::project`).
+    *Limits.* A structure has its parts once, however many ways of the
+    parameters lead to it, so `p40<'x>` with `type p1<'a> = p0<('a, 'a)>` and
+    so on has 80 parts. Two uses of one abbreviation are two types, and a chain
+    of `(p<'a>, p<'a>)` makes 2 to the n, in OCaml too. A unit whose parameters
+    need more than 1 << 14 parts, or an evaluation of more than 1 << 18 steps,
+    is declined (`ExpansionLimit`): today's checker answers. No limit refuses.
+    An evaluation without an end is found by a cycle test (`Repeats`): the same
+    use at the same place, or a use without a variable anywhere, with no
+    demand answered in between.
+    *Open.* A parameter that holds itself with new arguments each time has
+    parts without end, and only the limit sees it: `type rec t0<'a> =
+    (t2<t1<'a, 'a>> as 'x, t0<t2<'a>> as 'x) and t1<'a, 'b> =
+    t0<t0<list<int>>> and t2<'a> = 'a`. 28 of the 5,000 seeds of
+    `generate_constrained` decline for it. OCaml and today's checker refuse
+    every one.
     *Where this departs from OCaml*, all found by the oracle:
     - OCaml unifies while it walks, so a type can be a cycle because an
       earlier walk linked its nodes. Accepted here, refused there, each with
@@ -14540,12 +14555,23 @@ The numbers follow 10.18's and 10.17's. The code: `Decls::translate`
     expanded by OCaml's checks, which binds the variables of the constraint
     too: with `constraint 'p = t1<'q>` and `t1<'p> = int constraint 'p = int`,
     `'q` is `int`. `Decls::settle_parameters` does that once, after
-    step 18: before it a member that is such a use has to be refused.
+    step 18: before it a member that is such a use has to be refused. It comes
+    after the variances too: whether a variable can be deduced (75) is asked
+    while it is one. The manifest was captured before all of them, so that of a
+    declaration with a variable bound here is captured again and its parts are
+    built again; with the first one, `type rec t<'p> = array<'y> constraint 'p
+    = s<'y>` had a `'y` that no argument gives, and was equal to every array.
 75. **"A type variable cannot be deduced from the type parameters"**
     (decision 53). A variable a parameter holds without being one is allowed
     when a type of the parameters it is in is equal to the type it is used in
     (1187-1234). `held_variables` gives equal types one class, and nothing is
     done for a declaration without such a variable.
+    OCaml expands both types to compare them, which can bind the variable, and
+    takes that back after each type of the parameters (`eqtype_list`). With
+    `constraint 'p = s<'y>` and `s<'q> constraint 'q = int`, a body `'y` is
+    deduced when `s` is `int`, and is not when `s` is `string`, nor when an
+    `int` stands elsewhere in the parameters. So the types of the parameters
+    that hold such a use are compared one by one, with what each binds.
 76. **A use that is an instance as it stands is not unified.** The
     annotation compares the arguments with the declared parameters
     (`Annot::fits`), and unifies only when they do not have that structure. A
