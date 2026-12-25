@@ -5,6 +5,7 @@ use super::decl_oracle::{
     Library, NewSide, Verdict, todays_answer_opened, unit_of, without_positions,
 };
 use super::exhaust::check::Found;
+use super::graph::NONE;
 use super::member_oracle::{self, Report, generate, report, shrink};
 use super::scope::{ARMED_MATCH, ARMED_OPEN, Key, Warning, WarningKind};
 use super::steps;
@@ -79,7 +80,7 @@ fn unshared(text: &str) -> String {
 /// What a checker says of a unit: the types of its values, or its first error;
 /// for the new checker `Err(None)` is a refusal that is not of the walk.
 #[derive(Clone, Debug, PartialEq)]
-enum Answer {
+pub(super) enum Answer {
     Values(String),
     Refused(Report),
     Declined(String),
@@ -88,9 +89,9 @@ enum Answer {
 }
 
 /// The two checkers over the library.
-struct Both {
+pub(super) struct Both {
     library: Library,
-    side: NewSide,
+    pub(super) side: NewSide,
 }
 
 fn parse(text: &str) -> Option<(ParseArena, Vec<StructureItem>)> {
@@ -123,7 +124,10 @@ fn walk_warnings(arena: &ParseArena, warnings: &[Warning]) -> String {
             WarningKind::PrivateMutation => 111,
             _ => return None,
         };
-        Some(format!("{number} {}", place(arena, row.loc)))
+        Some(match row.loc {
+            NONE => format!("{number} -"),
+            loc => format!("{number} {}", place(arena, loc)),
+        })
     });
     rows.collect::<Vec<_>>().join(", ")
 }
@@ -135,7 +139,9 @@ fn word(kind: ErrorKind) -> &'static str {
         | ErrorKind::UnboundModule
         | ErrorKind::UnboundConstructor
         | ErrorKind::UnboundLabel => "unbound",
-        ErrorKind::LiteralOverflow | ErrorKind::UnknownLiteral => "literal",
+        ErrorKind::LiteralOverflow
+        | ErrorKind::UnknownLiteral
+        | ErrorKind::PolyvarLiteralOverflow => "literal",
         ErrorKind::MultiplyBoundVariable => "bound twice",
         ErrorKind::ExprTypeClash | ErrorKind::PatternTypeClash | ErrorKind::LabelMismatch => {
             "clash"
@@ -148,7 +154,7 @@ fn word(kind: ErrorKind) -> &'static str {
         ErrorKind::FieldNotOptional => "optional",
         ErrorKind::LabelMultiplyDefined => "label twice",
         ErrorKind::PolymorphicLabel => "polymorphic",
-        ErrorKind::LabelNotMutable => "mutable",
+        ErrorKind::LabelNotMutable | ErrorKind::ObjectFieldNotMutable => "mutable",
         ErrorKind::LabelsMissing => "missing",
         ErrorKind::EmptyRecordLiteral => "empty",
         ErrorKind::LessGeneral => "general",
@@ -169,13 +175,18 @@ fn word(kind: ErrorKind) -> &'static str {
         | ErrorKind::ApplyWrongLabel
         | ErrorKind::UncurriedArityMismatch
         | ErrorKind::JsNameClash
+        | ErrorKind::UndefinedMethod
+        | ErrorKind::TypeParamsNotSupported
+        | ErrorKind::RowTypeInSignature
         | ErrorKind::JsxUnboxedProps
         | ErrorKind::JsxWithoutMake => "other",
+        ErrorKind::NotSubtype => "subtype",
+        ErrorKind::NotAVariantType => "no variant",
     }
 }
 
 impl Both {
-    fn new() -> Both {
+    pub(super) fn new() -> Both {
         let library = Library::new(
             &member_oracle::units()
                 .each_ref()
@@ -185,7 +196,7 @@ impl Both {
         Both { library, side }
     }
 
-    fn today(&self, text: &str, opens: &[String]) -> Answer {
+    pub(super) fn today(&self, text: &str, opens: &[String]) -> Answer {
         if parse(text).is_none() {
             return Answer::Unparsed;
         }
@@ -201,7 +212,7 @@ impl Both {
         }
     }
 
-    fn new_answer(&mut self, text: &str, opens: &[String], ways: Ways) -> Answer {
+    pub(super) fn new_answer(&mut self, text: &str, opens: &[String], ways: Ways) -> Answer {
         let Some((arena, structure)) = parse(text) else {
             return Answer::Unparsed;
         };
@@ -310,7 +321,7 @@ impl Both {
     }
 
     /// Both answers when they differ.
-    fn differ(&mut self, text: &str, opens: &[String], ways: Ways) -> Option<(Answer, Answer)> {
+    pub(super) fn differ(&mut self, text: &str, opens: &[String], ways: Ways) -> Option<(Answer, Answer)> {
         let (old, new) = (self.today(text, opens), self.new_answer(text, opens, ways));
         let same = match (&old, &new) {
             (Answer::Values(old), Answer::Values(new)) if ways.number_values => {
@@ -1096,12 +1107,6 @@ let c = (a(1), a(""))"#,
         (r#"let _ = [Some(1), Some("")]"#, "1:24-25"),
         ("let (Some(a) | None as a) = Some(1)", "1:34"),
     ] {
-        // Today's checker accepts these three: a pattern with `as` frees a
-        // parameter it must keep (compiler/ml/typecore.ml:598), and an
-        // `option` of the unit is taken for the predefined one.
-        let accepts = text.contains("{n: 1} as y")
-            || text.contains("mutable k: option<'a>")
-            || text.starts_with("type option<") && text.ends_with("{x: 1}");
         let today = both.today(text, &[]);
         for ways in WAYS {
             let new = both.new_answer(text, &[], ways);
@@ -1112,10 +1117,7 @@ let c = (a(1), a(""))"#,
                 other => panic!("{text}: {other:?}"),
             };
             assert_eq!(place, expected, "{text} {ways:?}");
-            assert!(
-                accepts || new == today,
-                "{text} {ways:?}\n{new:?}\n{today:?}"
-            );
+            assert_eq!(new, today, "{text} {ways:?}");
         }
     }
 }
@@ -1338,6 +1340,32 @@ let mk = _ => list{}
 let v = y => {g: (y, {let z = y; {f: mk(z.x)}}, mk(1))}",
             "41 9:43, 41 9:43",
         ),
+        // The check of a match types a pattern again and reports what is below the
+        // root of a case, and a missing case, without a place. OCaml reports the root a
+        // second time too, at its place (CHECKER_DEPARTURES.md, N-4).
+        (
+            "let f = x => switch x { | Priv.A => 1 | _ => 2 }",
+            "3 1:27-32",
+        ),
+        (
+            "let f = x => switch x { | Priv.B(_) => 1 | A => 2 }",
+            "3 1:44",
+        ),
+        (
+            "let f = x => switch x { | Priv.B(_) => 1 | A as y => { let _ = y; 2 } }",
+            "3 1:44",
+        ),
+        ("let f = x => switch x { | Priv.B(_) => 1 }", "3 -"),
+        (
+            "let f = x => switch x { | (Priv.B(_), 1) => 1 | (Priv.A, _) => 2 | _ => 3 }",
+            "3 1:50-55, 3 -",
+        ),
+        (
+            "type s = | @deprecated(\"one\") One(int)
+type t = | @deprecated(\"x\") X(s, bool) | Y
+let f = x => switch x { | X(One(1), true) => 1 }",
+            "3 3:27-41, 3 3:29-34, 3 -, 3 -, 3 -, 3 -",
+        ),
         // An annotation is a value from outside too: the outer record gives `'k`.
         (
             "type t<'a> = list<'b> constraint 'a = array<'b>
@@ -1367,6 +1395,31 @@ fn every_warning<'a>(arena: &'a ParseArena, structure: &'a [StructureItem]) -> U
     Unit {
         warnings: &EVERY,
         ..unit_of(arena, structure)
+    }
+}
+
+/// Which constructors warning 37 is asked of at the end: none of a type whose name
+/// starts with `_` (compiler/ml/env.ml:1825).
+#[test]
+fn constructors_of_an_underscored_type_may_be_unused() {
+    let mut side = Library::new(&[]).worker();
+    for (text, expected) in [
+        ("type _t = A | B", 0),
+        ("type t = A | B", 2),
+        ("type rec _t = A(u) | B and u = C(_t)", 1),
+    ] {
+        let (arena, structure) = parse(text).expect("a program");
+        let result = side
+            .worker
+            .walk(&unit_of(&arena, &structure), &mut side.units);
+        assert!(result.is_ok(), "{result:?} {text}");
+        let scopes = &side.worker.scopes;
+        let armed = scopes.armed.iter().filter(|&&entry| {
+            entry & (ARMED_MATCH | ARMED_OPEN) == 0
+                && scopes.binders.kind[entry as usize].is_constructor()
+        });
+        assert_eq!(armed.count(), expected, "{text}");
+        side.worker.reset();
     }
 }
 
@@ -2056,4 +2109,30 @@ fn a_nest_is_not_typed_twice_a_level() {
     println!("declined after {steps} steps");
     assert_eq!(answer, Err(Stop::Declined(Declined::RepeatedField)));
     assert!(steps < 100_000, "{steps}");
+}
+
+/// 1,000 records of a type without an expansion, where the memo has the expansions of
+/// 1,000 other types: three lookups of the memo for each record, as for every copy of
+/// a type, and none for the record itself. Wrong bodies: `never_expands` is false; the
+/// path of another type is asked.
+#[test]
+fn a_record_without_an_expansion_does_not_read_the_memo() {
+    let steps_of = |n: usize, records: usize| {
+        let mut text = "type s = {x: int}\ntype p = {p: int}\nexternal z: s = \"z\"\n".to_string();
+        for i in 0..n {
+            text += &format!("type t{i} = s\nexternal a{i}: t{i} = \"a\"\n");
+        }
+        let values: String = (0..n).map(|i| format!("a{i},\n")).collect();
+        let records = "{p: 1},\n".repeat(records);
+        text += &format!("let f = () => ([z, {values}], [{records}])\n");
+        let library = Library::new(&[]);
+        steps::scope(|| {
+            todays_answer_opened(&library.registry, &[], &text).expect("a program");
+        })
+    };
+    for n in [1_000, 100] {
+        let steps = steps_of(n, n + 1) - steps_of(n, 1);
+        println!("{n} records after {n} expansions: {steps} steps");
+        assert!(steps <= (3 * n * n + 100 * n) as u64, "{n}: {steps}");
+    }
 }

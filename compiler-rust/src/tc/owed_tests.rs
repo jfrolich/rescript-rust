@@ -20,8 +20,7 @@ const T_ROW: u32 = 11;
 /// copied as one. The row's end is found through a chain of two variant
 /// nodes, a link and two fields. A use of the variant twice is one copy.
 ///
-/// The table is made by hand: `TypeTable::set_row_owner` has no caller
-/// until R6b builds fixed row types.
+/// The table is made by hand; declarations make it in `r6b_tests`.
 #[test]
 fn a_type_with_a_fixed_row_is_copied_as_its_name() {
     for known in [true, false] {
