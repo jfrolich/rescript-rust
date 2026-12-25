@@ -38,7 +38,7 @@ pub(crate) fn apply_js_tailcall_inline_pass(
     tailcall_inline_program(&mut deps.program, assignable);
     #[cfg(test)]
     if WITHOUT_DEAD.get() {
-        state_dead_rests(&mut deps.program);
+        state_dead_effects(&mut deps.program);
         empty_dead_declarations(&mut deps.program);
     }
     deps
@@ -52,17 +52,16 @@ thread_local! {
     pub(crate) static WITHOUT_DEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Make a record rest that is dead the statement of its value, also where the
-/// pass left the declaration. For the tests. One walk of the program.
+/// Make a dead declaration with an effect the statement of its value, also
+/// where the pass left the declaration. For the tests. One walk of the program.
 #[cfg(test)]
-pub(crate) fn state_dead_rests(program: &mut Program) {
-    struct DeadRests;
-    impl Mapper for DeadRests {
+pub(crate) fn state_dead_effects(program: &mut Program) {
+    struct State;
+    impl Mapper for State {
         fn statement(&mut self, j: &mut JsArena, stmt: Stmt) -> Stmt {
             if let StmtKind::Variable(v) = j.sk(stmt)
                 && j.var(v).ident_info.used_stats == UsedStats::DeadNonPure
                 && let Some(value) = j.var(v).value
-                && matches!(j.ek(value), ExprKind::RecordRest(..))
             {
                 return j.rekind_stmt(stmt, StmtKind::Exp(value));
             }
@@ -70,7 +69,7 @@ pub(crate) fn state_dead_rests(program: &mut Program) {
         }
     }
     let block = std::mem::take(&mut program.block);
-    program.block = DeadRests.block_items(&mut program.arena, &block);
+    program.block = State.block_items(&mut program.arena, &block);
 }
 
 /// What the pass decides about `program` before it rewrites it, per

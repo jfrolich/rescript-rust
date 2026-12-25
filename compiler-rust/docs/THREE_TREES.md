@@ -8185,14 +8185,38 @@ nowhere, and the lowering prints the program that runs ("T4d: the record rest",
 
 The cause is wider than that form: the pass does not map such an argument, so
 any declaration that is dead there stays in the tree for the passes that
-follow, and what it reads counts. The splice leaves none. A dead function that
-reads a field of a record rest makes the backend in use name the field
-`__rest_field0` instead of `__unused0`, and a read of a block can stay a read
-(`t["b-c"]`) with the block declared. Only units made by the tests have these:
-the passes on the Lambda term drop a dead function and a dead block, and a
-record rest is the one declaration without a use that they keep. The tests
+follow, and what it reads counts. The splice leaves none.
+
+*Owed before the flip:* a declaration without a use whose value has an effect.
+OCaml makes it a statement after the pass and does not map the value
+(`js_pass_flatten_and_mark_dead.ml:190`), so a read of a block stays a read in
+it, and the block stays declared. Both programs do the same, and the backend in
+use has OCaml's text:
+
+```rescript
+let g = (n, s: t) => {
+  let run = (k: unit => int) => { let x = later(k); let y = later(k); ext(x, y) }
+  switch n {
+  | 0 =>
+    run(() => {
+      let t = {x: s.a, y: later(1)}
+      let u = later(t.y)
+      ignore(u)
+      ext(t.y, t.x)
+    })
+  | _ => 0
+  }
+}
+```
+
+OCaml writes `later(t.y)` for `u`, and declares `t`; the lowering writes
+`later(t_y)` and no `t`. No unit of the corpora has it.
+
+A dead function that reads a field of a record rest makes the backend in use
+name the field `__rest_field0` instead of `__unused0`. Only units made by the
+tests have that: the passes on the Lambda term drop a dead function. The tests
 accept a difference when it is gone once the pass drops what is dead
-(`as_in_use`, `WITHOUT_DEAD`).
+(`as_in_use`, `WITHOUT_DEAD`), and few units have one.
 
 The same second mapping
 removes a pair of functions that only call each other; the Lambda passes drop
@@ -8352,9 +8376,8 @@ builder's bodies are T6v's.
 numbers exact), `after` both sides through P5 and P6. The random units of
 `splice_tests.rs` hold rests, member reads and writes; they are compared
 exactly with the plain order of the passes. Only a unit that differs there is
-compared with a dead rest made a statement first (pass 8 of `legacy_passes`), and
-the backend in use has to read a variable of a field there that nothing declares
-(`as_in_use`; pass 9 finds the read by its identifier).
+compared without what is dead in the arguments of a spliced call (passes 7 and 8
+of `legacy_passes`; `as_in_use`).
 
 #### T4e: block projections and dead declarations
 
@@ -9249,7 +9272,7 @@ reads a variable that is declared nowhere, or it is another program than the
 source. The new side writes the program that was meant, so the comparison at the
 flip differs in 2 and 12; the printer in use writes the others as the new side
 does. A difference that is
-not in this list, nor in the next one, is a defect. No unit of the corpora has one. The text of OCaml was made with the OCaml
+not in this list, nor in the next one, nor owed in T4g, is a defect. No unit of the corpora has one. The text of OCaml was made with the OCaml
 compiler from the source shown; `ext` and `later` are externals.
 
 1. *A function called above its declaration* (T4g, "What differs from the

@@ -641,38 +641,24 @@ fn unit_of_function(mut a: LamArena, root: Lam) -> (LamArena, Lam) {
 pub(super) struct Compared {
     spliced: bool,
     rested: bool,
-    dead_rest: bool,
+    left_dead: bool,
     /// What the rule of the block projections did, and whether a declaration
     /// is dead at the end that was not when the lists were closed.
     pub(super) projected: super::super::project::Projected,
 }
 
 /// Whether `new` is the text of the backend in use, `legacy(order)`: false
-/// in the two forms in which it is not. Both are of a declaration that is dead
-/// in an argument of a spliced call, which the pass does not map and leaves
-/// (THREE_TREES 11.4, T4g). One that reads a field of a record rest gives the
-/// field another name, `__rest_field0` for `__unused0`; no source gives this
-/// form, as the passes on the Lambda term drop such a declaration. The other is (THREE_TREES 11.4, "T4d: the record
-/// rest", what differs). There a rest that is dead captures reads in the
-/// backend in use, so the unit reads a variable of a field that nothing
-/// declares (pass 9 finds the read, also where a later pass drops it or it is
-/// spelled as a variable around it); without that capture (pass 8 before pass
-/// 4) the text is `new`.
+/// where a declaration is dead in an argument of a spliced call. The pass does
+/// not map the argument and leaves the declaration, and what it reads counts
+/// for the passes that follow (THREE_TREES 11.4, "T4g", what differs). Without
+/// such declarations (passes 7 and 8 before pass 4) the text is `new`.
 fn as_in_use(what: &str, new: &str, order: &[u8], legacy: impl Fn(&[u8]) -> String) -> bool {
-    let in_use = legacy(order);
-    if new == in_use {
+    if new == legacy(order) {
         return true;
     }
-    let without_dead = |passes: &[u8]| {
-        let at = order.iter().position(|&pass| pass == 4).expect("the record-rest pass");
-        [&order[..at], passes, &order[at..]].concat()
-    };
-    if new == in_use.replace("__rest_field", "__unused") {
-        assert_eq!(new, legacy(&without_dead(&[7])), "{what}");
-        return false;
-    }
-    assert_eq!(new, legacy(&without_dead(&[8])), "{what}");
-    assert!(legacy(&[1, 3, 4, 9]).contains("undeclared"), "{what}\n--- new\n{new}\n--- in use\n{in_use}");
+    let at = order.iter().position(|&pass| pass == 4).expect("the record-rest pass");
+    let without_dead = [&order[..at], &[7, 8], &order[at..]].concat();
+    assert_eq!(new, legacy(&without_dead), "{what}");
     false
 }
 
@@ -703,7 +689,7 @@ pub(super) fn random_unit(seed: u64, copied: bool, projections: bool) -> Option<
         let (unit, root) = unit_of_function(a, root);
         names_agree(unit, root, None, false);
     }
-    Some(Compared { spliced: legacy(&[1, 3, 8, 7]) != raw, rested: before != legacy(&[1, 3, 8, 7]), dead_rest: !(as_before && as_after), projected: lowered_by(build).switch_stats.projected })
+    Some(Compared { spliced: legacy(&[1, 3, 8, 7]) != raw, rested: before != legacy(&[1, 3, 8, 7]), left_dead: !(as_before && as_after), projected: lowered_by(build).switch_stats.projected })
 }
 
 /// `f; f;` for the function `build` gives, one literal the backend in use
@@ -799,14 +785,14 @@ fn random_units_print_as_the_backend_in_use_prints_them() {
         if let Some(unit) = random_unit(seed, false, false) {
             changed += usize::from(unit.spliced);
             rested += usize::from(unit.rested);
-            dead += usize::from(unit.dead_rest);
+            dead += usize::from(unit.left_dead);
         }
         if seed % 8 == 0 {
             random_unit(seed, true, false);
         }
     }
-    println!("{seeds} units: {changed} spliced, {rested} with a rest, {dead} with a dead rest that captures a read in the backend in use");
-    assert!(changed * 2 > seeds as usize && rested * 5 > seeds as usize, "{changed} {rested}");
+    println!("{seeds} units: {changed} spliced, {rested} with a rest, {dead} that differ by what is left dead");
+    assert!(changed * 2 > seeds as usize && rested * 5 > seeds as usize && dead * 100 <= seeds as usize, "{changed} {rested} {dead}");
 }
 
 pub(super) fn id(name: &str, stamp: i32) -> Ident {
