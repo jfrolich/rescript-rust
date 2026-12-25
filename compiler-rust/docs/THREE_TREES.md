@@ -8837,6 +8837,19 @@ sites it has, and a unit without a candidate reads nothing. Both implementations
 do this; `row_of_node`, `Js::owner`, `kind_of` and `id_bound` go when the export
 fold does.
 
+*Who keeps `above` right.* A constructor that consumes an operand writes the
+operand's `above` or finds it zero, and whoever takes a node out of its parent
+clears it. That holds where a rule moves a node without `unpack` too: the recipes of
+`rules_logic.rs` that move parts of a tree, `under_not` and the negation in place,
+the operands a comparison swaps, a value that becomes a branch, a substitution and
+`copy`. A debug build asserts at `attach` and at the seal that `above` of every node
+is what the tree says. Each rule that can move a member read has a test with a
+read as the operand it moves, which asks `read_of` and `read_is_target` afterwards.
+
+*Both walks agree.* A debug build asserts before the shake, on both
+implementations, that the walk finds every live reference of the top level once,
+none in a function, and every function of the top level once.
+
 An owner per statement alone does not answer any of these: a site knows its node,
 and from a node inside an expression there is no way to its statement.
 

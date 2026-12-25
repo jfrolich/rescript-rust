@@ -634,9 +634,40 @@ fn the_elements_of_a_block_are_rows_of_their_own() {
 }
 
 #[test]
+fn a_reference_in_a_literal_of_a_statement_that_leaves_keeps_nothing() {
+    // `let x = [() => ext(f), .., () => ext(() => ext(g))]; let rec h = () =>
+    // ext(x, h)`: `f` is read in a literal of `x`, `g` in a literal of one.
+    // `y` is read in both, and by a statement with an effect. For each reader of
+    // `h`: none, the export.
+    let [f, g, h, x, y] = F();
+    for live in [false, true] {
+        let (text, removed) = shaken(|a| {
+            let functions = [reads(a, &[]), reads(a, &[]), reads(a, &[])];
+            let mut items: Vec<_> = [f, g, y].into_iter().zip(functions).map(|(var, value)| declare(var, value)).collect();
+            let inner = reads(a, &[g, g, y]);
+            let body = ext_call(a, &[inner]);
+            let elements = [reads(a, &[f, f, y]), lambda(a, &[], body)];
+            // Of a block each element would be a declaration.
+            let array = a.prim_raw(Primitive::Pmakearray, &elements, LamLoc::NONE);
+            items.push(declare(x, array));
+            let function = reads(a, &[x, h]);
+            items.push(Rec(vec![(h, function)]));
+            let used = ext_of(a, &[y, y]);
+            items.push(Do(used));
+            (items, if live { vec![h] } else { vec![] })
+        }, "references in literals");
+        assert_eq!([f, g, h, x].map(|var| has(&text, var.name())), [live; 4], "{text}");
+        assert!(has(&text, "y"), "{text}");
+        assert_eq!(removed, if live { 0 } else { 4 }, "{text}");
+    }
+}
+
+#[test]
 fn two_declarations_of_one_identifier_live_together() {
-    // No unit has a copy of a declaration at the top: written by hand. `let x
-    // = () => 1; let x' = () => 1; throw [x]; [x']`, where `x'` prints as `x`:
+    // No unit has a copy of a declaration at the top: written by hand. `let h
+    // = () => 1; let x = () => () => [h]; let x' = () => () => [h]; throw [x];
+    // [x']`, where `x'` prints as `x` and `h` is read in a copied literal of a
+    // copied one:
     // `live` are the variables a `throw` reads, `dead` those a statement
     // without an effect does.
     use super::super::{js::Js, js_stmt::JsStmt};
@@ -645,8 +676,14 @@ fn two_declarations_of_one_identifier_live_together() {
             let mut a = LamArena::new();
             let x = id("x", 23);
             let one = int(&mut a, 1);
-            let function = lambda(&mut a, &[], one);
+            let h = id("h", 22);
+            let held = lambda(&mut a, &[], one);
+            let read = a.var(h);
+            let block = Shape::Tuple.make(&mut a, &[read, one]);
+            let inner = lambda(&mut a, &[], block);
+            let function = lambda(&mut a, &[], inner);
             let root = a.let_(LetKind::Strict, x, function, one);
+            let root = a.let_(LetKind::Strict, h, held, root);
             let input = bridge::import_lambda(&a, root).unwrap();
             let source_root = input.root;
             let mut state = State::new(input);
@@ -656,9 +693,9 @@ fn two_declarations_of_one_identifier_live_together() {
             let run = state.statements.since(Span { start: out.stmts.start, len: 0 });
             let list = state.statements.take_list(&mut state.js, &mut state.arena, run);
             let mut statements: Vec<_> = (0..state.js.len(&state.arena, list)).map(|at| state.js.take_at(&mut state.arena, list, at)).collect();
-            let var = state.js.declared(&state.arena, &statements[0]).unwrap();
+            let var = state.js.declared(&state.arena, &statements[1]).unwrap();
             let mut fresh = Vec::new();
-            let copy = state.js.copy_stmt(&mut state.arena, &statements[0], &mut fresh);
+            let copy = state.js.copy_stmt(&mut state.arena, &statements[1], &mut fresh);
             let copied = fresh.iter().find(|(_, source)| *source == var).unwrap().0;
             // As the copy of a function has them (`logic::copy_j`).
             for &(new, old) in &fresh {
@@ -690,7 +727,7 @@ fn two_declarations_of_one_identifier_live_together() {
         };
         let (program, done) = build(false);
         assert_eq!(printed(&program), printed(&crate::lambda::js_shake::apply_js_shake_pass(build(true).0)));
-        assert_eq!(done.shaken_removed, dead.len() + if live.is_empty() && !exported { 2 } else { 0 });
+        assert_eq!(done.shaken_removed, dead.len() + if live.is_empty() && !exported { 3 } else { 0 });
     }
 }
 

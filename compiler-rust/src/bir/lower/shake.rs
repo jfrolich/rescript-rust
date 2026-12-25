@@ -6,7 +6,7 @@
 //! top-level list, writes the statuses of its declarations, finds what is
 //! live through the sites of the declared variables and releases the rest.
 //! The free lists, the imports and the names are then those of what is left.
-use super::js::Pools;
+use super::js::{Found, Pools};
 use super::js_stmt::JsStmt;
 use super::names::{ScopeId, ScopeRow};
 use super::scope::Site;
@@ -47,8 +47,9 @@ pub(crate) struct Shaken {
     /// References to the variables of declarations that are no roots, one
     /// step each.
     pub shaken_sites: usize,
-    /// Functions and nodes passed from a reference to its statement, one step
-    /// each.
+    /// Nodes of the statements that are no roots, outside their functions, and
+    /// functions passed from a reference to the outermost one around it, one
+    /// step each.
     pub shaken_climbed: usize,
     /// Edges followed from a live statement, one step each.
     pub shaken_edges: usize,
@@ -63,8 +64,11 @@ impl Shaken {
     }
 }
 
-/// The row a node or a function stands in plus one, by its id; zero while it is
-/// not known. Every entry is zero between two units: `passed` says which were
+/// No row: what stands in a root. The value of `Standing::row` for it.
+const ROOT: u32 = u32::MAX;
+
+/// The row a node or a function stands in plus one, by its id, or [`ROOT`]; zero
+/// while it is not known. Every entry is zero between two units: `passed` says which were
 /// written.
 #[derive(Default)]
 struct Standing {
@@ -122,6 +126,9 @@ pub(crate) struct Shake<B: JsStmt> {
     /// opened and nothing leaves it.
     #[cfg(test)]
     pub(crate) keep: bool,
+    /// How often [`Shake::check_found`] found each node and each function.
+    #[cfg(any(test, debug_assertions))]
+    found: [Vec<u8>; 2],
     pub(crate) done: Shaken,
 }
 impl<B: JsStmt> Default for Shake<B> {
@@ -142,6 +149,8 @@ impl<B: JsStmt> Default for Shake<B> {
             removed: Vec::new(),
             #[cfg(test)]
             keep: false,
+            #[cfg(any(test, debug_assertions))]
+            found: Default::default(),
             done: Shaken::default(),
         }
     }
@@ -159,8 +168,9 @@ impl<B: JsStmt> Default for Shake<B> {
 /// `splice::open_list` and `project::status`, and one per statement
 /// `JsStmt::effect_free` reads until the first effect. When a declaration is no
 /// root also one step per reference to such a declaration up to the first from
-/// a live statement, one per function and node between a reference and its
-/// statement, each once however deep they nest, and one per edge followed; one
+/// a live statement, one per function between a reference and the top
+/// level, each once however deep they nest, one per node of a statement that is
+/// no root, outside its functions, and one per edge followed; one
 /// per node released. In a unit with copies one write per variable. Nothing is
 /// allocated once the storage has held a unit of this size.
 pub(crate) fn shake<B: JsStmt>(js: &mut B, a: &mut Pools, root: &mut B::S, plan: &mut Plan<B>, storage: &mut Shake<B>) {
@@ -286,15 +296,32 @@ impl<B: JsStmt> Shake<B> {
     }
 
     /// Which rows live (`live_idents`, js_shake.ml:25-70): of each declaration
-    /// that is no root the references are read. One in a live row makes it
-    /// live; one in another row, not its own, is an edge that is followed when
-    /// that row becomes live. Cost: stated at [`shake`].
-    fn live(&mut self, js: &B, a: &mut Pools) {
+    /// that is no root the references are gone through. One in a live row makes
+    /// it live; one in another row, not its own, is an edge that is followed when
+    /// that row becomes live. The rows that are no roots are read first, each
+    /// once, for the references and the functions in them: any other stands in a
+    /// root. Cost: stated at [`shake`].
+    fn live(&mut self, js: &mut B, a: &mut Pools) {
         self.of_node.size(js.id_bound(a) as usize);
         self.of_scope.size(a.js_scope.as_ref().expect("lowering scope").names.rows.len());
-        for (row, statement) in self.statements.iter().enumerate() {
-            self.of_node.set(js.stmt_id(a, statement), index(row + 1));
+        let Self { statements, rows, of_node, of_scope, done, .. } = self;
+        let names = &a.js_scope.as_ref().expect("lowering scope").names;
+        for (row, statement) in statements.iter().enumerate() {
+            if rows[row].live {
+                continue;
+            }
+            let standing = index(row + 1);
+            done.shaken_climbed += js.references_in(a, statement, |found| match found {
+                Found::Var { id, .. } => of_node.set(id, standing),
+                Found::Module { .. } => {}
+                Found::Function(header) => of_scope.set(names.scope(header).expect("a function literal has a scope row").0, standing),
+            }) as usize;
         }
+        // After the walk, whose allocations a test counts; not its own.
+        #[cfg(test)]
+        allocation_counter::opt_out(|| self.check_found(js, a));
+        #[cfg(all(debug_assertions, not(test)))]
+        self.check_found(js, a);
         self.loop_variables(a);
         for row in 0..self.rows.len() {
             let Row { var, live, .. } = self.rows[row];
@@ -309,8 +336,10 @@ impl<B: JsStmt> Shake<B> {
                 if site.node == NodeId(u32::MAX) || site.row == ScopeRow::GONE {
                     continue;
                 }
-                let from = self.row_of(js, a, site) as usize;
-                self.edge(from, row);
+                match self.row_of(a, site) {
+                    Some(from) => self.edge(from as usize, row),
+                    None => self.mark(row),
+                }
                 if self.rows[row].live {
                     break;
                 }
@@ -324,6 +353,44 @@ impl<B: JsStmt> Shake<B> {
                 next = edge.next;
                 self.mark(edge.to as usize);
             }
+        }
+    }
+
+    /// What makes "not found, so in a root" right, asserted in debug builds:
+    /// over all the statements the walk finds each live reference of the top
+    /// level once, none that stands in a function, and each function of the
+    /// top level once and no other. A reference in a function has a row whose
+    /// parents end at one of those. Cost: one read per node of the list
+    /// outside its functions, per site and per function; no step.
+    #[cfg(any(test, debug_assertions))]
+    fn check_found(&mut self, js: &mut B, a: &Pools) {
+        let scope = a.js_scope.as_ref().expect("lowering scope");
+        let names = &scope.names;
+        let Self { statements, found: [nodes, functions], .. } = self;
+        nodes.clear();
+        nodes.resize(js.id_bound(a) as usize, 0);
+        functions.clear();
+        functions.resize(names.rows.len(), 0);
+        for statement in statements.iter() {
+            js.references_in(a, statement, |found| match found {
+                Found::Var { id, .. } | Found::Module { id, .. } => nodes[id as usize] += 1,
+                Found::Function(header) => functions[names.scope(header).expect("a function literal has a scope row").0 as usize] += 1,
+            });
+        }
+        for (at, site) in scope.sites.iter().enumerate() {
+            if site.node != NodeId(u32::MAX) && site.row != ScopeRow::GONE {
+                assert_eq!(nodes[site.node.0 as usize], u8::from(site.row == ScopeId::PROGRAM.0), "the reference of site {at}, in the function of row {}", site.row);
+            }
+        }
+        for (at, row) in names.rows.iter().enumerate().skip(1) {
+            if row.flags & ScopeRow::MERGED != 0 || names.scope(row.function) != Some(ScopeId(index(at))) || js.literal(a, row.function).is_none() {
+                continue;
+            }
+            let mut parent = row.parent;
+            while names.rows[parent as usize].flags & ScopeRow::MERGED != 0 {
+                parent = names.rows[parent as usize].parent;
+            }
+            assert_eq!(functions[at], u8::from(parent == ScopeId::PROGRAM.0), "the function of row {at}");
         }
     }
 
@@ -363,62 +430,44 @@ impl<B: JsStmt> Shake<B> {
         }
     }
 
-    /// The row a live reference stands in: through the functions around it,
-    /// as the splice merged them, a body that is not put in its place yet
-    /// being in that of its call. Cost: that of [`Shake::row_of_scope`] or
-    /// [`Shake::row_of_node`].
-    fn row_of(&mut self, js: &B, a: &mut Pools, site: Site) -> u32 {
-        if site.row == ScopeId::PROGRAM.0 { self.row_of_node(js, a, site.node.0) } else { self.row_of_scope(js, a, site.row) }
+    /// The row a live reference stands in, none for a root: through the
+    /// functions around it, as the splice merged them, a body that is not put in
+    /// its place yet being in that of its call. Cost: O(1), or that of
+    /// [`Shake::row_of_scope`].
+    fn row_of(&mut self, a: &mut Pools, site: Site) -> Option<u32> {
+        if site.row != ScopeId::PROGRAM.0 {
+            return self.row_of_scope(a, site.row);
+        }
+        match self.of_node.row[site.node.0 as usize] {
+            0 => None,
+            row => Some(row - 1),
+        }
     }
 
-    /// The row the function of the naming log's row `scope` stands in. Cost:
-    /// one step per function around it, each once a unit, and
-    /// [`Shake::row_of_node`] for the outermost one.
-    fn row_of_scope(&mut self, js: &B, a: &mut Pools, scope: u32) -> u32 {
+    /// The row the function of the naming log's row `scope` stands in, none for
+    /// a root. Cost: one step per function around it, each once a unit.
+    fn row_of_scope(&mut self, a: &mut Pools, scope: u32) -> Option<u32> {
         self.path.clear();
         let names = &mut a.js_scope.as_mut().expect("lowering scope").names;
         let mut at = names.resolve(scope);
-        let mut literal = None;
-        while self.of_scope.row[at as usize] == 0 {
+        let known = loop {
+            let known = self.of_scope.row[at as usize];
+            if known != 0 {
+                break known;
+            }
             self.done.shaken_climbed += 1;
             self.path.push(at);
-            let row = names.rows[at as usize];
-            at = names.resolve(row.parent);
+            let parent = names.rows[at as usize].parent;
+            at = names.resolve(parent);
             if at == ScopeId::PROGRAM.0 {
-                literal = Some(row.function);
-                break;
+                // The outermost function, in no statement that was read.
+                break ROOT;
             }
-        }
-        let passed = std::mem::take(&mut self.path);
-        let known = match literal {
-            Some(function) => {
-                let literal = a.func_owners[function.index()].expect("a function with a live reference");
-                self.row_of_node(js, a, literal.0) + 1
-            }
-            None => self.of_scope.row[at as usize],
         };
-        for &row in &passed {
+        for &row in &self.path {
             self.of_scope.set(row, known);
         }
-        self.path = passed;
-        known - 1
-    }
-
-    /// The row the node `node` stands in, outside every function that is
-    /// spliced. Cost: one step per owner of the node, each once a unit.
-    fn row_of_node(&mut self, js: &B, a: &Pools, node: u32) -> u32 {
-        let start = self.of_node.passed.len();
-        let mut at = node;
-        while self.of_node.row[at as usize] == 0 {
-            self.done.shaken_climbed += 1;
-            self.of_node.passed.push(at);
-            at = js.owner(a, at).expect("a live reference stands in a statement of the top level");
-        }
-        let known = self.of_node.row[at as usize];
-        for &passed in &self.of_node.passed[start..] {
-            self.of_node.row[passed as usize] = known;
-        }
-        known - 1
+        (known != ROOT).then(|| known - 1)
     }
 
     /// Release the statements that do not live, with the bodies that wait to be
@@ -429,10 +478,7 @@ impl<B: JsStmt> Shake<B> {
         if self.rows.iter().all(|row| row.live) {
             return false;
         }
-        plan.release_waiting(js, a, |js, a, scope| {
-            let row = self.row_of_scope(js, a, scope);
-            !self.rows[row as usize].live
-        });
+        plan.release_waiting(js, a, |a, scope| self.row_of_scope(a, scope).is_some_and(|row| !self.rows[row as usize].live));
         let mut kept = std::mem::take(&mut self.pending);
         for (row, mut statement) in self.statements.drain(..).enumerate() {
             let Row { var, live, .. } = self.rows[row];
