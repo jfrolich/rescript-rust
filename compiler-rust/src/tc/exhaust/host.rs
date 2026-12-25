@@ -202,10 +202,11 @@ impl Host for Asked<'_, '_> {
         pat: u32,
         explode: u32,
         mode: PossibleMode,
+        loc: u32,
     ) -> Result<Option<u32>, Stop> {
         match self.stopped.get() {
             Some(stop) => Err(stop),
-            None => self.walker.possible(pat, self.ty, explode, mode),
+            None => self.walker.possible(pat, self.ty, explode, mode, loc),
         }
     }
     fn print(&mut self, pat: u32) -> String {

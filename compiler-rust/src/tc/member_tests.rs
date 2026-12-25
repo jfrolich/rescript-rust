@@ -5,6 +5,7 @@ use super::decl_oracle::{
     Library, NewSide, Verdict, todays_answer_opened, unit_of, without_positions,
 };
 use super::exhaust::check::Found;
+use super::graph::NONE;
 use super::member_oracle::{self, Report, generate, report, shrink};
 use super::scope::{ARMED_MATCH, ARMED_OPEN, Key, Warning, WarningKind};
 use super::steps;
@@ -123,7 +124,10 @@ fn walk_warnings(arena: &ParseArena, warnings: &[Warning]) -> String {
             WarningKind::PrivateMutation => 111,
             _ => return None,
         };
-        Some(format!("{number} {}", place(arena, row.loc)))
+        Some(match row.loc {
+            NONE => format!("{number} -"),
+            loc => format!("{number} {}", place(arena, loc)),
+        })
     });
     rows.collect::<Vec<_>>().join(", ")
 }
@@ -1338,6 +1342,31 @@ let mk = _ => list{}
 let v = y => {g: (y, {let z = y; {f: mk(z.x)}}, mk(1))}",
             "41 9:43, 41 9:43",
         ),
+        // The check of a match types a pattern again: the root of a case after the
+        // first at its place, what is below it and a missing case without one.
+        (
+            "let f = x => switch x { | Priv.A => 1 | _ => 2 }",
+            "3 1:27-32",
+        ),
+        (
+            "let f = x => switch x { | Priv.B(_) => 1 | A => 2 }",
+            "3 1:44, 3 1:44",
+        ),
+        (
+            "let f = x => switch x { | Priv.B(_) => 1 | A as y => { let _ = y; 2 } }",
+            "3 1:44, 3 1:44-49",
+        ),
+        ("let f = x => switch x { | Priv.B(_) => 1 }", "3 -"),
+        (
+            "let f = x => switch x { | (Priv.B(_), 1) => 1 | (Priv.A, _) => 2 | _ => 3 }",
+            "3 1:50-55, 3 -",
+        ),
+        (
+            "type s = | @deprecated(\"one\") One(int)
+type t = | @deprecated(\"x\") X(s, bool) | Y
+let f = x => switch x { | X(One(1), true) => 1 }",
+            "3 3:27-41, 3 3:29-34, 3 -, 3 -, 3 -, 3 -",
+        ),
         // An annotation is a value from outside too: the outer record gives `'k`.
         (
             "type t<'a> = list<'b> constraint 'a = array<'b>
@@ -1367,6 +1396,31 @@ fn every_warning<'a>(arena: &'a ParseArena, structure: &'a [StructureItem]) -> U
     Unit {
         warnings: &EVERY,
         ..unit_of(arena, structure)
+    }
+}
+
+/// Which constructors warning 37 is asked of at the end: none of a type whose name
+/// starts with `_` (compiler/ml/env.ml:1825).
+#[test]
+fn constructors_of_an_underscored_type_may_be_unused() {
+    let mut side = Library::new(&[]).worker();
+    for (text, expected) in [
+        ("type _t = A | B", 0),
+        ("type t = A | B", 2),
+        ("type rec _t = A(u) | B and u = C(_t)", 1),
+    ] {
+        let (arena, structure) = parse(text).expect("a program");
+        let result = side
+            .worker
+            .walk(&unit_of(&arena, &structure), &mut side.units);
+        assert!(result.is_ok(), "{result:?} {text}");
+        let scopes = &side.worker.scopes;
+        let armed = scopes.armed.iter().filter(|&&entry| {
+            entry & (ARMED_MATCH | ARMED_OPEN) == 0
+                && scopes.binders.kind[entry as usize].is_constructor()
+        });
+        assert_eq!(armed.count(), expected, "{text}");
+        side.worker.reset();
     }
 }
 

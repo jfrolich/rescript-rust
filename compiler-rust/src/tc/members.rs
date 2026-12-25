@@ -944,11 +944,17 @@ impl<'a> Walker<'a> {
         {
             self.annot.scopes.mark(Binder(first + position), usage);
         }
+        self.warn_deprecated(member, owner, loc);
+        Ok(member)
+    }
+
+    /// `check_deprecated` of a constructor of `owner` (compiler/ml/typecore.ml:1559,
+    /// 4691). O(1).
+    pub fn warn_deprecated(&mut self, member: u32, owner: u32, loc: u32) {
         if self.decls.members[member as usize].flags & MEMBER_WARNS != 0 {
             let scopes = &mut *self.annot.scopes;
             scopes.warn(WarningKind::DeprecatedMember, loc, member, owner);
         }
-        Ok(member)
     }
 
     /// `disambiguate` without a known type (1018-1030) and no other labels to
