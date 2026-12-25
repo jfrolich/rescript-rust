@@ -1979,7 +1979,7 @@ mod tests {
                 false,
             )
         };
-        let input = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
+        let input = crate::bir::bridge::import_for_lowering(&a, root).unwrap();
         let lowered = super::super::lower(input, None, false).unwrap();
         lowered
             .program
@@ -2209,9 +2209,11 @@ mod tests {
         }
     }
 
-    /// An untagged dispatch over the variable `y` with two block cases:
+    /// An untagged dispatch over `{let y = k(); y}` with two block cases:
     /// an array, which raises, and an object, which runs `body`. The
-    /// lowering makes of it a guard and `body` in one block statement.
+    /// lowering makes of it the declaration, and a guard and `body` in one
+    /// block statement: only a dispatch without a statement before it is
+    /// opened (compiler/core/js_output.ml:131-137).
     fn guarded(a: &mut LamArena, body: Lam) -> Lam {
         use crate::lambda::{SwitchDispatch, SwitchKey};
         use crate::types::{
@@ -2250,7 +2252,9 @@ mod tests {
         let exception = a.const_(C::Int { i: 0, comment: None });
         let raise = a.prim_raw(P::Praise, &[exception], LamLoc::NONE);
         let actions = a.add_list(&[raise, body]);
-        let scrutinee = a.var(id("y", 3));
+        let y = id("y", 1_000 + a.node_count() as i32);
+        let (value, read) = (call(a, "k", 4), a.var(y));
+        let scrutinee = a.let_(LetKind::Strict, y, value, read);
         a.switch_raw(scrutinee, actions, info)
     }
 
@@ -2294,7 +2298,7 @@ mod tests {
     /// inside one, block statements inside one, and whether the block was
     /// flattened; and the arms.
     fn block_rows(a: &LamArena, root: Lam) -> ([usize; 4], Vec<(Arm, Resolved)>) {
-        let input = crate::bir::bridge::import_for_lowering(a, root).0.unwrap();
+        let input = crate::bir::bridge::import_for_lowering(a, root).unwrap();
         let lowered = super::super::lower(input, None, false).unwrap();
         lowered.program.arena.validate(Some(lowered.program.root)).unwrap();
         (lowered.coerced.blocks, lowered.coerced.arms)
@@ -2342,8 +2346,8 @@ mod tests {
             let root = unit_with_blocks(&mut a, true, depth, 1);
             let (blocks, arms) = block_rows(&a, root);
             // Each block holds its guard and what follows; each inner one
-            // also follows a call.
-            assert_eq!(blocks, [depth, 2 + 3 * (depth - 1), depth - 1, 1]);
+            // also follows a call and the declaration of its scrutinee.
+            assert_eq!(blocks, [depth, 2 + 4 * (depth - 1), depth - 1, 1]);
             assert_eq!(arms, [(Arm::MovedAlias, Resolved::Chain(false))]);
             let (_, text) = rule(a, root);
             assert_eq!(text.matches("throw 0;").count(), depth, "{text}");
@@ -2364,7 +2368,7 @@ mod tests {
         let measure = |rows: usize| {
             let mut a = LamArena::new();
             let root = unit_with_blocks(&mut a, true, 2, rows);
-            let input = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap().into_imported();
+            let input = crate::bir::bridge::import_for_lowering(&a, root).unwrap().into_imported();
             let root = input.root;
             let mut state = State::new(input);
             let probed = state.probe(Cx::value(), root).unwrap();
@@ -2373,14 +2377,14 @@ mod tests {
             let exports = state.extract_exports(out.value, finished).unwrap();
             let run = state.statements.since(Span { start: out.stmts.start, len: 0 });
             let coerced = state.coerce_exports(run, exports, finished);
-            assert_eq!(coerced.blocks, [2, 5, 1, 1]);
+            assert_eq!(coerced.blocks, [2, 6, 1, 1]);
             let before = (state.coercion.steps, state.statements.copied, state.js.steps());
             let mut list = None;
             let allocations = allocation_counter::measure(|| list = Some(state.coerced_list(run)));
             let list = list.expect("the final list");
-            // The function, the statements of the two blocks without the
-            // blocks, the tail's calls and the moved alias.
-            assert_eq!(state.js.len(&state.arena, list) as usize, rows + 6);
+            // The function, the two scrutinees, the statements of the two
+            // blocks without the blocks, the tail's calls and the moved alias.
+            assert_eq!(state.js.len(&state.arena, list) as usize, rows + 8);
             (
                 state.coercion.steps - before.0,
                 state.statements.copied - before.1,
@@ -2680,7 +2684,7 @@ mod tests {
             let value = call(&mut a, "ext", 1);
             root = a.let_(LetKind::Strict, x, value, root);
         }
-        let input = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
+        let input = crate::bir::bridge::import_for_lowering(&a, root).unwrap();
         let lowered = super::super::lower(input, None, false).unwrap();
         assert_eq!(lowered.coerced.exports, ids);
         assert!(lowered.coerced.arms.iter().all(|arm| arm.0 == Arm::DeclaredExport));
@@ -2727,7 +2731,7 @@ mod tests {
         const N: usize = 10_000;
         let mut a = LamArena::new();
         let root = alias_with_references(&mut a, N, false);
-        let input = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
+        let input = crate::bir::bridge::import_for_lowering(&a, root).unwrap();
         let lowered = super::super::lower(input, None, false).unwrap();
         lowered
             .program
@@ -2755,7 +2759,7 @@ mod tests {
         // Used as an argument before an effect: the alias stays, so the
         // pass can be repeated on the same tree.
         let root = alias_with_references(&mut a, N, true);
-        let input = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap().into_imported();
+        let input = crate::bir::bridge::import_for_lowering(&a, root).unwrap().into_imported();
         let root = input.root;
         let mut state = State::new(input);
         let probed = state.probe(Cx::value(), root).unwrap();

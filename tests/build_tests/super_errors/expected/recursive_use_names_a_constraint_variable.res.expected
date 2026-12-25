@@ -1,0 +1,11 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/recursive_use_names_a_constraint_variable.res[0m:[2m3:1-51[0m
+
+  1 [2m│[0m // The parameter is printed with the variables of its constraint by name
+    [2m│[0m .
+  2 [2m│[0m type rec a0 = t0<string>
+  [1;31m3[0m [2m│[0m [1;31mand t0<'p0> = (a0, 'p0) constraint 'p0 = array<'x0>[0m
+  4 [2m│[0m 
+
+  In the definition of a0, type t0<string> should be t0<array<'x0>>

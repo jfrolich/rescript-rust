@@ -314,7 +314,7 @@ fn translate_fixed_row_type_declaration<'a>(
                 let (right, _) = transl_type(tctx, env, arena.get_core_type(*right))?;
                 constraints.push((left, right, *loc));
             }
-            unify_type_declaration_constraints(tctx, &constraints)?;
+            unify_type_declaration_constraints(tctx, env, &constraints)?;
             Ok((typ_params, internal_type_params))
         },
     );
@@ -609,6 +609,7 @@ fn lookup_rebind_constructor<'a>(
 /// with the instanced record type's. The caller generalizes them.
 fn rebind_constructor_arguments(
     tctx: &mut TypeCheckContext<'_>,
+    env: &Env,
     desc: &crate::types::decl::ConstructorDescription,
     inst_args: &[TypeExprRef],
 ) -> crate::types::ConstructorArguments {
@@ -626,7 +627,9 @@ fn rebind_constructor_arguments(
         // escape; neither can happen for a well-formed inline record.
         debug_assert_eq!(decl.type_params.len(), tl.len());
         for (param, ty) in decl.type_params.iter().zip(tl.iter()) {
-            let unified = crate::types::ctype::unify(ctx, &mut tctx.unify_state, *param, *ty);
+            let unified = tctx.unify_state.in_env(env, |state| {
+                crate::types::ctype::unify(ctx, state, *param, *ty)
+            });
             debug_assert!(unified.is_ok(), "rebinding inline record parameters failed");
         }
         if let crate::types::TypeKind::TypeRecord(labels, _) = decl.type_kind {
@@ -2363,18 +2366,21 @@ fn nondep_mty(
                 let md_type = match path.view() {
                     PathView::Pident(_) => env.lookup_module(path).ok()?.md_type.clone(),
                     PathView::Pdot(parent, name, _) => {
-                        crate::types::typecore::lookup_module_in_resolved_path(
+                        let mut pers_env = ctx.persistent_env_clone();
+                        let (_, _, md) = crate::types::typecore::lookup_module_in_resolved_path(
                             parent,
                             name.as_str(),
                             env,
-                            &mut None,
+                            &mut pers_env,
                             ctx,
-                        )?
-                        .2
-                        .md_type
+                        )?;
+                        declared_module_type(ctx, env, path, md.md_type)
                     }
                     PathView::Papply(_, _) => return None,
                 };
+                if matches!(&md_type, DeclMty::MtyAlias(_, found) if found.same(path)) {
+                    return None;
+                }
                 nondep_mty(ctx, env, mid, va, &md_type)
             } else {
                 Some(mty.clone())
@@ -2405,7 +2411,7 @@ fn nondep_mty(
                     .as_ref()
                     .map(|pt| (**pt).clone())
                     .unwrap_or_else(|| DeclMty::MtySignature(std::sync::Arc::new(vec![])));
-                e.add_module(
+                e.add_module_arg(
                     *param,
                     crate::types::decl::ModuleDeclaration {
                         md_type: default_mty,
@@ -3907,17 +3913,15 @@ fn check_value_name_for_env(
 
 fn unify_type_declaration_constraints(
     tctx: &mut TypeCheckContext<'_>,
+    env: &Env,
     constraints: &[(TypedCoreType, TypedCoreType, LocIdx)],
 ) -> TypeModResult<()> {
     let ctx = tctx.type_ctx;
     for (cty, cty_prime, loc) in constraints {
-        crate::types::unify(
-            ctx,
-            &mut tctx.unify_state,
-            cty.ctyp_type,
-            cty_prime.ctyp_type,
-        )
-        .map_err(|err| match err {
+        let unified = tctx.unify_state.in_env(env, |state| {
+            crate::types::unify(ctx, state, cty.ctyp_type, cty_prime.ctyp_type)
+        });
+        unified.map_err(|err| match err {
             crate::types::TypeError::Unify(trace) => {
                 TypeModError::InconsistentConstraint { loc: *loc, trace }
             }
@@ -3932,6 +3936,7 @@ fn unify_type_declaration_constraints(
 
 fn unify_with_constraint_original_params(
     tctx: &mut TypeCheckContext<'_>,
+    env: &Env,
     loc: LocIdx,
     params: &[TypeExprRef],
     original_decl: &crate::types::decl::TypeDeclaration,
@@ -3944,10 +3949,13 @@ fn unify_with_constraint_original_params(
     // declaration, then unifies replacement params with the original params.
     // This makes constraints on the original parameters visible in the
     // replacement declaration before destructive-substitution checks run.
-    let original_params =
-        crate::types::ctype::instance_list(tctx.type_ctx, &original_decl.type_params);
+    let ctx = tctx.type_ctx;
+    let original_params = crate::types::ctype::instance_list(ctx, &original_decl.type_params);
     for (&param, original_param) in params.iter().zip(original_params) {
-        crate::types::unify_var(tctx.type_ctx, &mut tctx.unify_state, param, original_param)
+        tctx.unify_state
+            .in_env(env, |state| {
+                crate::types::unify_var(ctx, state, param, original_param)
+            })
             .map_err(|err| match err {
                 crate::types::TypeError::Unify(trace) => {
                     TypeModError::InconsistentConstraint { loc, trace }
@@ -5622,42 +5630,6 @@ fn type_abbrev_path_to_check(path: &Path, ids: &[Ident]) -> bool {
     }
 }
 
-fn type_var_name_for_abbrev_recursion(
-    ctx: &crate::types::context::TypeContext,
-    ty: TypeExprRef,
-) -> Option<crate::name::Name> {
-    match &*ctx.get_desc(ctx.repr(ty)) {
-        TypeDesc::Tvar(name) | TypeDesc::Tunivar(name) => *name,
-        _ => None,
-    }
-}
-
-fn instance_parameterized_type_keep_names_for_abbrev_recursion(
-    ctx: &crate::types::context::TypeContext,
-    params: &[TypeExprRef],
-    body: TypeExprRef,
-) -> (Vec<TypeExprRef>, TypeExprRef) {
-    let (fresh_params, fresh_body) =
-        crate::types::ctype::instance_parameterized_type(ctx, params, body);
-    for (param, fresh_param) in params.iter().zip(fresh_params.iter()) {
-        let Some(name) = type_var_name_for_abbrev_recursion(ctx, *param) else {
-            continue;
-        };
-        let fresh_param = ctx.repr(*fresh_param);
-        let replacement = match &*ctx.get_desc(fresh_param) {
-            TypeDesc::Tvar(..) => Some(TypeDesc::Tvar(
-                Some(name))),
-            TypeDesc::Tunivar(..) => Some(TypeDesc::Tunivar(
-                Some(name))),
-            _ => None,
-        };
-        if let Some(replacement) = replacement {
-            ctx.set_desc(fresh_param, replacement);
-        }
-    }
-    (fresh_params, fresh_body)
-}
-
 /// The declaration whose abbreviation recursion is checked for regularity.
 struct AbbrevRecursionCheck<'a> {
     ctx: &'a crate::types::context::TypeContext,
@@ -5794,7 +5766,7 @@ fn check_type_declaration_abbrev_recursion(
         return Ok(());
     };
 
-    let (args, body) = instance_parameterized_type_keep_names_for_abbrev_recursion(
+    let (args, body) = crate::types::ctype::instance_parameterized_type_keep_names(
         ctx,
         &internal_decl.type_params,
         manifest,
@@ -6328,6 +6300,10 @@ type RecModuleTypes = (Vec<crate::types::typedtree::TypedModuleDeclaration>, Env
 /// OCaml `Typemod.transl_recmodule_modtypes` (typemod.ml:914-981), shared by
 /// `module rec` structures and signatures. Returns the second transition's
 /// declarations and their environment (`env2`).
+///
+/// Every environment here has the modules of the group as OCaml's
+/// `add_module ~arg:true`: like a functor parameter they have no value yet, so
+/// none of them, nor a module inside, can be aliased by a body of the group.
 fn transl_recmodule_modtypes<'a>(
     tctx: &mut TypeCheckContext<'a>,
     env: &Env,
@@ -6347,7 +6323,7 @@ fn transl_recmodule_modtypes<'a>(
     for id in &mod_ids {
         let dummy =
             crate::types::decl::ModuleType::MtyIdent(Path::pident(ctx.create_ident("#recmod#")));
-        approx_env.add_module(*id, empty_module_decl(dummy));
+        approx_env.add_module_arg(*id, empty_module_decl(dummy));
     }
 
     ctx.init_def(ctx.current_stamp());
@@ -6360,7 +6336,7 @@ fn transl_recmodule_modtypes<'a>(
 
     let mut env0 = env.clone();
     for (id, mty) in &init_decls {
-        env0.add_module(*id, empty_module_decl(mty.clone()));
+        env0.add_module_arg(*id, empty_module_decl(mty.clone()));
     }
 
     // typemod.ml:957: `Warnings.without_warnings (fun () -> transition env0 init)`.
@@ -6383,7 +6359,7 @@ fn transl_recmodule_modtypes<'a>(
 
     let mut env1 = env.clone();
     for decl in &dcl1 {
-        env1.add_module(
+        env1.add_module_arg(
             decl.md_id,
             empty_module_decl(tctx.typed.module_type(decl.md_type).mty_type.clone()),
         );
@@ -6419,7 +6395,7 @@ fn transl_recmodule_modtypes<'a>(
 
     let mut rec_env = env.clone();
     for decl in &dcl2 {
-        rec_env.add_module(
+        rec_env.add_module_arg(
             decl.md_id,
             empty_module_decl(tctx.typed.module_type(decl.md_type).mty_type.clone()),
         );
@@ -6669,20 +6645,19 @@ struct GroupProperties {
 /// environment holding the previous round's values, until a round changes
 /// neither. `None` when a declaration of the group is not bound in `env`.
 ///
-/// The variance starts null and the immediacy at its value in `env`, the one
-/// the translation computed with the group's placeholders, which are not
-/// immediate: that is OCaml's first round from `false`
-/// (typedecl.ml:1669-1671), so the rounds reach OCaml's fixpoint, one round
-/// sooner for a group whose immediacy changes last. Only the final values
-/// leave the loop, and a round is a function of the previous one's values, so
-/// no program sees the missing round.
+/// The variance starts null and the immediacy at `immediate_in_every_round`,
+/// which is below what OCaml's first round from `false`
+/// (typedecl.ml:1669-1671) computes. So the rounds reach OCaml's fixpoint, one
+/// round sooner for a group of variants and of aliases of predefined types.
+/// Only the final values leave the loop, and a round is a function of the
+/// previous one's values, so no program sees the missing round.
 ///
 /// Of the other declarations, `compute_immediacy` reads only their immediacy,
 /// through `maybe_pointer_type` on a manifest or an unboxed argument naming
 /// them (ctype.ml:4559: `not type_decl.type_immediate`, no expansion); their
 /// kinds and representations do not change between rounds. So it is monotone
-/// in the group's immediacies, and from the start `f(false)` each round turns
-/// an immediacy only from `false` to `true`: the round assigns, as OCaml does,
+/// in the group's immediacies, and from a start below `f(false)` each round
+/// turns an immediacy only from `false` to `true`: the round assigns, as OCaml does,
 /// and asserts that in debug builds.
 ///
 /// Termination: a union only adds flags to a row, and a [`TypesVariance`] has
@@ -6700,9 +6675,41 @@ fn compute_type_properties_fixpoint(
     type_ids: &[Ident],
     required: &[Vec<(bool, bool, bool)>],
 ) -> Option<GroupProperties> {
-    let mut fixpoint = GroupFixpoint::new(env, type_ids, required)?;
+    let mut fixpoint = GroupFixpoint::new(ctx, env, type_ids, required)?;
     while fixpoint.round(ctx)? {}
     Some(fixpoint.properties)
+}
+
+/// Whether `decl`, translated as immediate, is so whatever the immediacies of
+/// its group are: its type is no alias, or one of a predefined type or a
+/// variant row.
+///
+/// The translation's answer alone is too high: a later member of the group can
+/// link the manifest to another type. In
+/// `type rec t0<'a> = m<t1<'a>, i<m<int, int>>> and t1<'a> = (int as 'x)`, with
+/// `type m<'a, 'b> = g<('a as 'b)>` and `type i<'a> = 'a`, the manifest `int` of
+/// `t1` becomes `i<m<int, int>>`, and `i` is not immediate.
+///
+/// Cost: one look at the head of one type.
+fn immediate_in_every_round(
+    ctx: &crate::types::context::TypeContext,
+    decl: &crate::types::TypeDeclaration,
+) -> bool {
+    use crate::types::{TypeKind, TypeRepresentation};
+    if !decl.type_immediate {
+        return false;
+    }
+    match (&decl.type_kind, decl.type_manifest) {
+        (TypeKind::TypeAbstract, Some(manifest)) => match &*ctx.get_desc(ctx.repr(manifest)) {
+            TypeDesc::Tconstr { path, .. } => matches!(
+                path.view(),
+                PathView::Pident(id) if crate::types::predef::is_predef_type_ident(id)
+            ),
+            _ => true,
+        },
+        // The type of the argument decides.
+        _ => decl.type_representation != TypeRepresentation::Unboxed,
+    }
 }
 
 /// The state of `compute_type_properties_fixpoint` between two rounds.
@@ -6718,11 +6725,12 @@ struct GroupFixpoint<'a> {
 }
 
 impl<'a> GroupFixpoint<'a> {
-    /// The state before the first round: null variances, the immediacy of
-    /// each declaration as bound in `env`. `None` when one is not bound.
+    /// The state before the first round: null variances, and the immediacies
+    /// every round computes. `None` when a declaration is not bound in `env`.
     ///
     /// Cost: one lookup and one copy of each declaration.
     fn new(
+        ctx: &crate::types::context::TypeContext,
         env: &'a Env,
         type_ids: &'a [Ident],
         required: &'a [Vec<(bool, bool, bool)>],
@@ -6737,7 +6745,10 @@ impl<'a> GroupFixpoint<'a> {
                 .iter()
                 .map(|decl| vec![TypesVariance::null(); decl.type_params.len()])
                 .collect(),
-            immediacies: templates.iter().map(|decl| decl.type_immediate).collect(),
+            immediacies: templates
+                .iter()
+                .map(|decl| immediate_in_every_round(ctx, decl))
+                .collect(),
         };
         Some(Self {
             env,
@@ -7614,7 +7625,16 @@ pub fn lookup_module_type_by_lid(
             )
             .flatten()
             {
-                if matches!(found, DeclMty::MtyAlias(..)) {
+                // The components of an alias of a unit name a child by the path
+                // it is read at (`P.N.Al`); that is no alias of its own.
+                let is_itself = |target: &Path, pers_env: &mut Option<_>| {
+                    target.last() == submod_name
+                        && lookup_module_path_by_lid(lid, arena, env, pers_env, ctx)
+                            .is_some_and(|path| path.same(target))
+                };
+                if let DeclMty::MtyAlias(_, target) = &found
+                    && !is_itself(target, pers_env)
+                {
                     return Some(found);
                 }
                 // OCaml compiler/ml/typemod.ml:1653-1659 obtains
@@ -7623,11 +7643,13 @@ pub fn lookup_module_type_by_lid(
                 // 865-880: dotted parents come from component tables (`ps_comps`)
                 // before any full persistent `ps_sig` force. Only fall back to a
                 // parent alias after the child component did not carry one itself.
-                if let Some((alias_presence, alias_path)) =
+                // It is a present alias (mtype.ml:96) whatever the parent's is: an
+                // absent one has no value of its own (translmod.ml:260-261).
+                if let Some((_, alias_path)) =
                     parent_alias_by_lid(prefix, arena, env, pers_env, ctx)
                 {
                     return Some(DeclMty::MtyAlias(
-                        alias_presence,
+                        crate::types::decl::AliasPresence::MtaPresent,
                         std::sync::Arc::new(Path::pdot_pos(
                             *alias_path,
                             submod_name,
@@ -8742,14 +8764,44 @@ fn mtype_remove_aliases(
     remove_aliases(tctx, env, &excl, mty)
 }
 
-/// `Typetexp.find_module env loc lid`: the module's path and declaration,
-/// whose module type is the declaration's own (env.ml:865-882).
+/// The module type `Env.find_module path env` gives a module whose components
+/// declare it as `declared`.
 ///
 /// A module found below an alias is itself declared as an alias, of the module
 /// it is below the target: the components of an alias are those of its target
 /// strengthened with `~aliasable:true` (`Env.scrape_alias`, env.ml:1488-1499;
 /// `Mtype.strengthen_decl`, mtype.ml:93-97). `Mtype.remove_aliases` then writes
 /// out the aliases inside it too, where it leaves a named module type as it is.
+/// The components of an alias of a unit name a child by the path it is read at;
+/// that is no alias of its own.
+///
+/// Cost: a lookup a step of the path's prefix, for a module that is no alias.
+fn declared_module_type(
+    ctx: &crate::types::context::TypeContext,
+    env: &Env,
+    path: &Path,
+    declared: crate::types::decl::ModuleType,
+) -> crate::types::decl::ModuleType {
+    use crate::types::decl::{AliasPresence, ModuleType};
+
+    let PathView::Pdot(parent, name, pos) = path.view() else {
+        return declared;
+    };
+    if matches!(&declared, ModuleType::MtyAlias(_, target) if !target.same(path)) {
+        return declared;
+    }
+    let target = crate::types::ctype::normalize_path_full(ctx, env, parent);
+    if target.same(parent) {
+        return declared;
+    }
+    ModuleType::MtyAlias(
+        AliasPresence::MtaPresent,
+        std::sync::Arc::new(Path::pdot_pos(target, *name, *pos)),
+    )
+}
+
+/// `Typetexp.find_module env loc lid`: the module's path and declaration,
+/// whose module type is the declaration's own (env.ml:865-882).
 ///
 /// Cost: the lookup of the path, and of its prefix without aliases, and
 /// [`own_module_signature`] of a signature another unit or a component table
@@ -8797,17 +8849,7 @@ fn find_module_declaration_for_lid<'a>(
     let Some(mut decl) = decl else {
         return Err(unbound(tctx));
     };
-    if let PathView::Pdot(parent, name, pos) = path.view()
-        && !matches!(decl.md_type, crate::types::decl::ModuleType::MtyAlias(..))
-    {
-        let target = crate::types::ctype::normalize_path_full(tctx.type_ctx, env, parent);
-        if !target.same(parent) {
-            decl.md_type = crate::types::decl::ModuleType::MtyAlias(
-                crate::types::decl::AliasPresence::MtaPresent,
-                std::sync::Arc::new(Path::pdot_pos(target, *name, *pos)),
-            );
-        }
-    }
+    decl.md_type = declared_module_type(tctx.type_ctx, env, &path, decl.md_type);
     // A loaded signature names its items from its unit (`A.Q.P`); the module's
     // own names them by their identifiers, as that of `module type of` does.
     if let crate::types::decl::ModuleType::MtySignature(sig) = &decl.md_type
@@ -8939,30 +8981,32 @@ fn transl_with_constraint<'a>(
     let arity_ok = params.len() == orig_decl.type_arity as usize;
     if arity_ok {
         for (&param, &orig_param) in params.iter().zip(orig_decl.type_params.iter()) {
-            crate::types::unify_var(ctx, &mut tctx.unify_state, param, orig_param).map_err(
-                |err| TypeModError::InconsistentConstraint {
+            tctx.unify_state
+                .in_env(env, |state| {
+                    crate::types::unify_var(ctx, state, param, orig_param)
+                })
+                .map_err(|err| TypeModError::InconsistentConstraint {
                     loc: sdecl.ptype_loc,
                     trace: match err {
                         crate::types::TypeError::Unify(trace) => trace,
                         _ => vec![(param, orig_param)],
                     },
-                },
-            )?;
+                })?;
         }
     }
     let mut constraints = Vec::with_capacity(sdecl.ptype_cstrs.len());
     for (sty, sty2, cstr_loc) in &sdecl.ptype_cstrs {
         let (cty, ty) = transl_type(tctx, env, arena.get_core_type(*sty))?;
         let (cty2, ty2) = transl_type(tctx, env, arena.get_core_type(*sty2))?;
-        crate::types::unify(ctx, &mut tctx.unify_state, ty, ty2).map_err(|err| {
-            TypeModError::InconsistentConstraint {
+        tctx.unify_state
+            .in_env(env, |state| crate::types::unify(ctx, state, ty, ty2))
+            .map_err(|err| TypeModError::InconsistentConstraint {
                 loc: *cstr_loc,
                 trace: match err {
                     crate::types::TypeError::Unify(trace) => trace,
                     _ => vec![(ty, ty2)],
                 },
-            }
-        })?;
+            })?;
         constraints.push((cty, cty2, *cstr_loc));
     }
     let is_fixed = sdecl_is_fixed_type(arena, sdecl);
@@ -16590,8 +16634,10 @@ pub(crate) fn transl_exception<'a>(
                     None,
                 )
             };
-            if let Err(err) = crate::types::ctype::unify(ctx, &mut tctx.unify_state, cstr_res, res)
-            {
+            let unified = tctx.unify_state.in_env(env, |state| {
+                crate::types::ctype::unify(ctx, state, cstr_res, res)
+            });
+            if let Err(err) = unified {
                 return Err(TypeModError::RebindWrongType {
                     loc: lid.loc,
                     lid: tctx.resolve_lid(lid.txt).clone(),
@@ -16608,7 +16654,7 @@ pub(crate) fn transl_exception<'a>(
                     lid: tctx.resolve_lid(lid.txt).clone(),
                 });
             }
-            let ext_args = rebind_constructor_arguments(tctx, &rebind_desc, &inst_args);
+            let ext_args = rebind_constructor_arguments(tctx, env, &rebind_desc, &inst_args);
             // `Datarepr.extension_descr` -> `constructor_args`
             // (compiler/ml/datarepr.ml:64-92): an inline record
             // becomes a record type at the new constructor's path.
@@ -16998,9 +17044,10 @@ fn transl_type_extension<'a>(
                 } else {
                     (ext_res_ty, None)
                 };
-                if let Err(err) =
-                    crate::types::ctype::unify(ctx, &mut tctx.unify_state, cstr_res, res)
-                {
+                let unified = tctx.unify_state.in_env(env, |state| {
+                    crate::types::ctype::unify(ctx, state, cstr_res, res)
+                });
+                if let Err(err) = unified {
                     return Err(TypeModError::RebindWrongType {
                         loc: lid.loc,
                         lid: tctx.resolve_lid(lid.txt).clone(),
@@ -17021,7 +17068,7 @@ fn transl_type_extension<'a>(
                         lid: tctx.resolve_lid(lid.txt).clone(),
                     });
                 }
-                let ext_args = rebind_constructor_arguments(tctx, &rebind_desc, &inst_args);
+                let ext_args = rebind_constructor_arguments(tctx, env, &rebind_desc, &inst_args);
                 // `Datarepr.extension_descr` -> `constructor_args`
                 // (compiler/ml/datarepr.ml:64-92).
                 let (cstr_args, cstr_inlined) =
@@ -18592,7 +18639,7 @@ fn type_structure_item<'a>(
                 // OCaml Typedecl.transl_declaration unifies declaration
                 // constraints before end_def/generalization, so constrained
                 // parameters are linked in the stored declaration.
-                unify_type_declaration_constraints(tctx, &typ_cstrs)?;
+                unify_type_declaration_constraints(tctx, &temp_env, &typ_cstrs)?;
                 // OCaml typedecl.ml:724-730: `Ctype.cyclic_abbrev env id ty`.
                 if let Some(manifest) = manifest_type_ref
                     && crate::types::ctype::cyclic_abbrev(ctx, &temp_env, &type_id, manifest)
@@ -20140,6 +20187,7 @@ fn transl_sig_type_declarations_with_ids_and_originals<'a>(
             {
                 unify_with_constraint_original_params(
                     tctx,
+                    &temp_env,
                     decl.ptype_loc,
                     &internal_type_params,
                     original_decl,
@@ -20603,7 +20651,7 @@ fn transl_sig_type_declarations_with_ids_and_originals<'a>(
             // OCaml Typedecl.transl_declaration unifies declaration
             // constraints before end_def/generalization, so constrained
             // parameters are linked in the stored declaration.
-            unify_type_declaration_constraints(tctx, &typ_cstrs)?;
+            unify_type_declaration_constraints(tctx, &temp_env, &typ_cstrs)?;
             // OCaml typedecl.ml:724-730: `Ctype.cyclic_abbrev env id ty`.
             if let Some(manifest) = manifest_type_ref
                 && crate::types::ctype::cyclic_abbrev(ctx, &temp_env, &type_id, manifest)
@@ -21371,7 +21419,8 @@ module M3: {
     /// of `env`, and the variance it gives the first one.
     fn fixpoint_rounds(ctx: &TypeContext, env: &Env, ids: &[Ident]) -> (usize, TypesVariance) {
         let required = vec![Vec::new(); ids.len()];
-        let mut fixpoint = GroupFixpoint::new(env, ids, &required).expect("the group is bound");
+        let mut fixpoint =
+            GroupFixpoint::new(ctx, env, ids, &required).expect("the group is bound");
         let mut rounds = 1;
         while fixpoint.round(ctx).expect("the group is bound") {
             rounds += 1;

@@ -962,7 +962,7 @@ value, it has no statements".
 
 | Row | Continuation | Legacy passes over `t` and `e` | Result |
 | --- | --- | --- | --- |
-| R1 | **V** (C:1812) | `V(t)`, `V(e)`. If not both free: a fresh `tmp`, then `A(tmp)(t)`, `A(tmp)(e)` | both free: value `cond(c, t, e)` (J-E7). Else: `let tmp` (kind `Strict`), `if_(c, T, E)` (J-S3), value `tmp` |
+| R1 | **V** (C:1812) | `V(t)`, `V(e)`. If not both free: a fresh `tmp`, then `A(tmp)(t)`, `A(tmp)(e)` | both free: value `cond(c, t, e)` (J-E7). Else: `let tmp` (kind `Strict`) before the statements of `c`, `if_(c, T, E)` (J-S3), value `tmp` |
 | R2 | **D** (`compile_if_binding_block` (C:2699)) | `V(t)`, `V(e)`. If not both free: `A(id)(t)`, `A(id)(e)` | both free: `let id = cond(c, t, e)`. Else `compile_declared_if_block` (C:4926): after the swap of row R3, if each branch is the single statement `id = x`: `let id = cond(c, x_t, x_e)`; else `let id;` and `if_(c, T, E)` |
 | R3 | **A** (`compile_if_assignment_block` (C:4873)) | `A(id)(t)`, `A(id)(e)`, once | `compile_test_assignment_block` (C:4895): if `c` is `!c'` and `E` is not empty, the branches are swapped and `c'` is the test (`normalize_if_assignment_merge_order` (C:6595)); if each branch is the single statement `id = x`: `id = cond(c, x_t, x_e)`; else `if_(c, T, E)` |
 | R4 | **E** (`compile_if_effect_output` (C:4761)) | `V(t)`, `V(e)`. Then, depending on the result, `E(e)`, or `E(t)`, or both | below |
@@ -3535,25 +3535,18 @@ backend can replace it; this slice does not activate application lowering there:
    (`bridge::import_lambda`, S2.2). Until S4 switches on, this is the only source of
    level L for the lowering, so both sides start from the same tree.
 
-   The simplified cut can share source handles. `import_lambda` treats
-   binder-free shared subtrees as occurrences, copying once per incoming edge,
-   as the legacy lowering does. One memoized bottom-up pass establishes
-   binder-freedom. The expansion is bounded to four times the reachable source
-   nodes. A repeated subtree containing a binder returns
-   `Unsupported("shared Lambda subtree with binder")`; exceeding the budget
-   returns `Unsupported("shared Lambda expansion")`. These two bridge reasons
-   are permitted for the `lower` stage and counted separately. Earlier stage
-   baselines are unchanged. A concrete sharing producer is
+   The simplified cut can share source handles, and can bind one identifier or
+   one static label at several places: inlining renames the variables of a copy
+   but keeps its labels (`lam_bounded_vars.ml`, `rewrite`; ours in
+   `lam_beta_reduce.rs`), which OCaml scopes where it compiles them.
+   `import_lambda` makes a node for each place a handle is reached from, as the
+   legacy lowering visits it, and gives each place variables and a label of its
+   own (`Importer::enter`). Such a variable prints as the first one
+   (`VarTable::j_origin`). Exits are not counted by label across copies here: the
+   passes that do have run. One step per node made. A producer of shared handles is
    `lam_pass_lets_dce::LetsState::simplif`: its Var arm reuses the replacement
-   handle installed by `simplif_alias`, demonstrated by the bridge regression
-   `simplify_lets_creates_shared_constant_occurrences`.
-
-   A static-catch label is itself a binder, including catches without handler
-   parameters. Shared catches therefore use the binder fallback; labels are
-   never freshened per occurrence. This also covers distinct rebuilt catch
-   nodes that retain the same label identity. The lower-stage report separately counts
-   units blocked only by shared catch labels, in addition to the total binder
-   fallback count. A catch-only share above 5% of a corpus is reported prominently.
+   handle installed by `simplif_alias`
+   (`simplify_lets_creates_shared_constant_occurrences`).
 2. **New side.** Lower to J; export the J program, not flattened, to a
    `JsArena` with plain constructors (`bridge_j::export_js`, added in S3.1a: no
    smart constructor, no `normalize`). The flattening of 1.3 is the legacy
