@@ -42,8 +42,8 @@ use super::name_table::Name;
 use super::names::{ModuleShape, ModuleStep, PathErrorKind, PathWalk, READ, TypeTarget};
 use super::scope::{Found, Scopes, UnitSource};
 use super::segment::{
-    ConstructorArgumentsRow, DECL_IMMEDIATE, DECL_PRIVATE, DeclarationKind, EXTENDED,
-    ExtraDescriptor, Segment, TypeDecl,
+    AttributePayloadRow, ConstructorArgumentsRow, DECL_IMMEDIATE, DECL_PRIVATE, DeclarationKind,
+    EXTENDED, ExtraDescriptor, Segment, SemanticStringValue, TypeDecl,
 };
 use super::template::{Forward, RELATIVE, Template, parameters, slots};
 use super::unify::Checker;
@@ -661,6 +661,9 @@ impl ForeignTypes {
                 for attribute in &pools.attributes[attributes] {
                     flags |= attribute_flag(segment.text(attribute.name));
                 }
+                if flags & MEMBER_WARNS != 0 && !has_reason(segment, constructor.attributes) {
+                    flags &= !MEMBER_WARNS;
+                }
                 (
                     roots.start..roots.start + roots.len,
                     constructor.result,
@@ -1104,6 +1107,25 @@ impl ForeignType {
             ConstructorArgumentsRow::Record(_) => 1,
         }
     }
+}
+
+/// Whether the `@deprecated` among `attributes` warns: a record without a
+/// `reason` does not (`deprecated_of_attrs_with_migrate`, compiler/ml/
+/// builtin_attributes.ml:68-112). O(attributes).
+fn has_reason(segment: &Segment, attributes: super::segment::Range) -> bool {
+    let pools = &segment.signature;
+    let range = attributes.start as usize..(attributes.start + attributes.len) as usize;
+    let found = pools.attributes[range]
+        .iter()
+        .find(|attribute| segment.text(attribute.name) == "deprecated");
+    found.is_some_and(
+        |attribute| match pools.attribute_payloads[attribute.payload as usize] {
+            AttributePayloadRow::Deprecated(row) => {
+                pools.deprecations[row as usize].reason != SemanticStringValue::Missing
+            }
+            _ => true,
+        },
+    )
 }
 
 /// The bit of `MemberRow::flags` an attribute of a constructor sets. O(1).
