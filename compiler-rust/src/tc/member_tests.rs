@@ -2103,3 +2103,29 @@ fn a_nest_is_not_typed_twice_a_level() {
     assert_eq!(answer, Err(Stop::Declined(Declined::RepeatedField)));
     assert!(steps < 100_000, "{steps}");
 }
+
+/// 1,000 records of a type without an expansion, where the memo has the expansions of
+/// 1,000 other types: three lookups of the memo for each record, as for every copy of
+/// a type, and none for the record itself. Wrong bodies: `never_expands` is false; the
+/// path of another type is asked.
+#[test]
+fn a_record_without_an_expansion_does_not_read_the_memo() {
+    let steps_of = |n: usize, records: usize| {
+        let mut text = "type s = {x: int}\ntype p = {p: int}\nexternal z: s = \"z\"\n".to_string();
+        for i in 0..n {
+            text += &format!("type t{i} = s\nexternal a{i}: t{i} = \"a\"\n");
+        }
+        let values: String = (0..n).map(|i| format!("a{i},\n")).collect();
+        let records = "{p: 1},\n".repeat(records);
+        text += &format!("let f = () => ([z, {values}], [{records}])\n");
+        let library = Library::new(&[]);
+        steps::scope(|| {
+            todays_answer_opened(&library.registry, &[], &text).expect("a program");
+        })
+    };
+    for n in [100, 1_000] {
+        let steps = steps_of(n, n + 1) - steps_of(n, 1);
+        println!("{n} records after {n} expansions: {steps} steps");
+        assert!(steps <= (3 * n * n + 100 * n) as u64, "{n}: {steps}");
+    }
+}
