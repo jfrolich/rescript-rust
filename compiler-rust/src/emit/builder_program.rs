@@ -22,10 +22,10 @@
 //! The functions named `write_*` replace what a constructor wrote by its
 //! print form. The seal calls them, once a node, with the decision it took;
 //! no walk of the builder enters a node after that.
-use super::builder::{Builder, INHERITED, J, Kind, List, PURITY, Row, S, block_at, flag};
+use super::builder::{Builder, INHERITED, J, Kind, List, PURITY, Row, S, block_at, flag, var};
 use super::builder_shape::{Scalar, is_row, property_key};
 use super::raw::{RawClass, RawContext};
-use super::{Unsupported, literal, raw};
+use super::{literal, raw};
 use crate::js_ir::op::Kind as Module;
 use crate::js_ir::{ForDirection, printer};
 use oxc_allocator::{Box as ArenaBox, GetAllocator, Vec as ArenaVec};
@@ -514,19 +514,15 @@ impl<'a> Builder<'a> {
         if statement.row.kind == Kind::Throw { self.without_stack(value) } else { value }
     }
 
-    /// Give `statement` the span `span` of the source map:
-    /// `Err` for a statement `oxc_codegen` writes no token for. O(1).
-    pub fn locate_statement(&mut self, statement: &mut S<'a>, span: Span) -> Result<(), Unsupported> {
-        match &mut statement.stmt {
-            Statement::VariableDeclaration(_)
-            | Statement::ReturnStatement(_)
-            | Statement::IfStatement(_)
-            | Statement::DebuggerStatement(_)
-            | Statement::FunctionDeclaration(_) => *statement.stmt.span_mut() = span,
-            _ if !self.mapped => *statement.stmt.span_mut() = span,
-            _ => return Err(Unsupported("source map: statement without start token")),
-        }
-        Ok(())
+    /// Give `statement` the span `span` of the source map. O(1).
+    pub fn locate_statement(&mut self, statement: &mut S<'a>, span: Span) {
+        *statement.stmt.span_mut() = span;
+    }
+
+    /// Give clause `index` of a `switch` the span `span`. O(1).
+    pub fn locate_clause(&mut self, statement: &mut S<'a>, index: usize, span: Span) {
+        let Statement::SwitchStatement(node) = &mut statement.stmt else { panic!("not a switch") };
+        node.cases[index].span = span;
     }
 }
 
@@ -645,16 +641,12 @@ impl<'a> Builder<'a> {
     /// of statements or of one expression. A function that is that
     /// expression, also under a `Some` that prints as its value, is put in
     /// parentheses (`printer::arrow_expr_needs_paren`), which `oxc_codegen`
-    /// reads on the function. `Err` for a literal that has a span: an arrow
-    /// has no token to map. One step per statement. Panics on another node, on
+    /// reads on the function. One step per statement. Panics on another node, on
     /// a literal written before, and on an expression for a literal with a
     /// directive.
-    pub fn write_arrow(&mut self, literal: &mut Expression<'a>, body: Arrow<'a>) -> Result<(), Unsupported> {
+    pub fn write_arrow(&mut self, literal: &mut Expression<'a>, body: Arrow<'a>) {
         let row = self.row(literal);
         let Expression::ArrowFunctionExpression(node) = literal else { panic!("not a function literal") };
-        if self.mapped && node.span != SPAN {
-            return Err(Unsupported("source map: located compound expression"));
-        }
         match body {
             Arrow::Block(list) => {
                 let ArrowFunctionBody::FunctionBody(body) = &mut node.body else { panic!("a function literal written twice") };
@@ -675,7 +667,6 @@ impl<'a> Builder<'a> {
                 node.body = ArrowFunctionBody::from(value.expr);
             }
         }
-        Ok(())
     }
 
     /// The function a literal is when it is no arrow. O(1), and one step per
@@ -694,16 +685,14 @@ impl<'a> Builder<'a> {
     /// The print form of a function literal as `function (...) { list }`: a
     /// method's. `this` is the method's first parameter when the body uses
     /// it. As [`Builder::write_arrow`].
-    pub fn write_method(&mut self, literal: &mut Expression<'a>, this: Option<u32>, list: List) -> Result<(), Unsupported> {
+    pub fn write_method(&mut self, literal: &mut Expression<'a>, this: Option<u32>, list: List) {
         let id = literal.node_id();
-        if self.mapped && matches!(literal, Expression::ArrowFunctionExpression(node) if node.span != SPAN) {
-            return Err(Unsupported("source map: located compound expression"));
-        }
+        let span = literal.span();
         let taken = std::mem::replace(literal, Expression::new_null_literal(SPAN, &self.ast));
         let function = self.as_function(taken, None, this, list);
         *literal = Expression::FunctionExpression(function);
+        *literal.span_mut() = span;
         literal.set_node_id(id);
-        Ok(())
     }
 
     /// The print form of `let name = literal;` as `function name(...) { list
@@ -865,7 +854,14 @@ impl<'a> Builder<'a> {
         let flags = PURITY | flag::DELAY_SAFE | flag::SUBEXPR | flag::DUPLICABLE;
         self.imported.push(imported);
         let payload = self.imported.len() as u32 - 1;
-        self.attach_with(expr, Row { flags, kind: Kind::Qualified, aux: 0, payload }, site)
+        let aux = if member.is_some() { var::LOCATED } else { 0 };
+        let row = Row {
+            flags,
+            kind: Kind::Qualified,
+            aux,
+            payload,
+        };
+        self.attach_with(expr, row, site)
     }
 
     /// What the `Qualified` of the row `row` names. O(1).
@@ -874,29 +870,39 @@ impl<'a> Builder<'a> {
         self.imported[row.payload as usize]
     }
 
-    /// Give the expression `value` the span `span` of the source map,
-    /// or the value inside a `Some` that prints as its
-    /// value. `Err` for an expression `oxc_codegen` writes no token for that
-    /// is its start; a function literal is refused when it is written as an
-    /// expression. In a unit without a source map any node takes the span
-    /// ([`Builder::mapped`]). O(1).
-    pub fn locate(&mut self, value: &mut J<'a>, span: Span) -> Result<(), Unsupported> {
+    /// Give the expression `value` the span `span` of the source map, or the
+    /// value inside a `Some` that prints as its value: `emit/start.rs` gives it
+    /// to the token the expression begins with. O(1).
+    pub fn locate(&mut self, value: &mut J<'a>, span: Span) {
         let mut expr = &mut value.expr;
         while let Expression::ParenthesizedExpression(node) = expr {
             expr = &mut node.expression;
         }
-        match expr {
-            Expression::Identifier(_)
-            | Expression::NumericLiteral(_)
-            | Expression::StringLiteral(_)
-            | Expression::BooleanLiteral(_)
-            | Expression::NullLiteral(_)
-            | Expression::BigIntLiteral(_)
-            | Expression::ArrowFunctionExpression(_) => *expr.span_mut() = span,
-            _ if !self.mapped => *expr.span_mut() = span,
-            _ => return Err(Unsupported("source map: located compound expression")),
+        *expr.span_mut() = span;
+    }
+
+    /// Whether the statement of `expr` is raw JavaScript of which the comment
+    /// is all that is printed, without `expression` (js_dump.ml:1237). O(1).
+    pub(super) fn prints_comment(&self, expr: &Expression<'a>) -> bool {
+        let row = self.row(expr);
+        row.kind == Kind::Raw
+            && matches!(
+                self.raws[row.payload as usize].class,
+                RawClass::Comment | RawClass::Literal
+            )
+    }
+
+    /// The columns between the start of the piece `expr` is and its position:
+    /// a parenthesis of the statement or arrow body it stands in comes before
+    /// the position (js_dump.ml:1254). O(1).
+    pub(super) fn columns_before_raw(&self, expr: &Expression<'a>) -> i32 {
+        let row = self.row(expr);
+        if row.kind != Kind::Raw {
+            return 0;
         }
-        Ok(())
+        let raw = &self.raws[row.payload as usize];
+        let outer = matches!(raw.place, RawContext::Arrow | RawContext::Statement);
+        i32::from(raw.own.is_none() && outer && matches!(raw.class, RawClass::Grouped | RawClass::Plain))
     }
 }
 

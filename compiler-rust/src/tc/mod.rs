@@ -253,6 +253,8 @@ mod driver_tests;
 #[cfg(test)]
 mod r5c_tests;
 #[cfg(test)]
+mod r5c_fork_tests;
+#[cfg(test)]
 mod partial_tests;
 #[cfg(test)]
 mod r3_tests;

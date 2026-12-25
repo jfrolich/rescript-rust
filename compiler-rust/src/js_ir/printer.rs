@@ -3478,7 +3478,7 @@ fn mangle_ident_char(c: char, op: bool) -> &'static str {
     }
 }
 
-fn advance_position(line: &mut usize, column: &mut usize, text: &str) {
+pub(crate) fn advance_position(line: &mut usize, column: &mut usize, text: &str) {
     for ch in text.chars() {
         if ch == '\n' {
             *line += 1;

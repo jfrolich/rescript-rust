@@ -1,0 +1,17 @@
+We've found a bug for you!
+  /.../fixtures/Include_same_name_nested_module/Same_name_nested_module_user.res:5:43
+
+  3 │   include Same_name_nested_module_items.H
+  4 │ }
+  5 │ module Y: {module Js: {let inner: int}} = X
+  6 │ 
+
+  Signature mismatch:
+  
+  In module Js:
+  
+  Actual declaration (/.../fixtures/Include_same_name_nested_module/Same_name_nested_module_items.res:42:9-13):
+    let inner: Js.t
+  
+  Expected declaration (/.../fixtures/Include_same_name_nested_module/Same_name_nested_module_user.res:5:24-37):
+    let inner: int
