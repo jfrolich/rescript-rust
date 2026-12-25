@@ -203,3 +203,13 @@ let sides = (x: (letter, bool)) =>
   | (L, _) | (M, true) | (_, true) => 0
   | _ => 1
   }
+
+// Of two reasons `null` comes first: OCaml's `compare` puts a constructor without an
+// argument before the others.
+@unboxed type below = | @as("a") Ba | @as(null) Bn | Bs(string)
+@unboxed type above = | @as("a") Aa | @as(null) An | Ab(below)
+let two_reasons = (x: above) =>
+  switch x {
+  | Ab(Ba | Bn) => 1
+  | _ => 0
+  }

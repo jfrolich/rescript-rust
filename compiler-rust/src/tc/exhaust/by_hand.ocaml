@@ -62,6 +62,14 @@ It will remain exhaustive when constructors are added to type index.
   by_hand.res:202:3-205:3
   this pattern-matching is fragile.
 It will remain exhaustive when constructors are added to type letter.
+  Warning number 4
+  by_hand.res:212:3-215:3
+  this pattern-matching is fragile.
+It will remain exhaustive when constructors are added to type above.
+  Warning number 4
+  by_hand.res:212:3-215:3
+  this pattern-matching is fragile.
+It will remain exhaustive when constructors are added to type below.
   Warning number 11
   by_hand.res:15:5-15
   this match case is unused.
@@ -109,3 +117,8 @@ variable z may match different arguments.
   Warning number 12
   by_hand.res:203:26-34
   this sub-pattern is unused.
+  Warning number 11
+  by_hand.res:213:5-15
+  this match case is unused.
+  null is the runtime value of constructor An, so it is always matched as An, never as Ab.
+  "a" is the runtime value of constructor Aa, so it is always matched as Aa, never as Ab.

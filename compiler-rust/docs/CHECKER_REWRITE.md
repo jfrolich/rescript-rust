@@ -15088,14 +15088,14 @@ module language, against the letters of 6.9.
 
 #### R5b-4 as designed: exhaustiveness (`src/tc/exhaust.rs`)
 
-Line numbers here are compiler/ml/parmatch.ml's. Nothing is built.
+Line numbers here are compiler/ml/parmatch.ml's. Built; what is left is under "Waits for".
 
 **The matrix.** OCaml's row is a list; to specialise it is to put the arguments
 of the head in front of a tail that is shared. So here:
 
 ```rust
 #[repr(C)] struct Row { at: u32, len: u32, next: u32 }              // 12
-#[repr(C)] struct Node { kind: Kind, flags: u8, len: u16, key: u32, first: u32, source: u32 } // 16
+#[repr(C)] struct Node { kind: Kind, flags: u8, len: u32, place: u32, owner: u32, first: u32, source: u32 } // 24
 ```
 
 - A `Row` is a run of `len` patterns at `at` in one list, then the row
@@ -15115,7 +15115,7 @@ of the head in front of a tail that is shared. So here:
   the pool row, for the type, the location and the text.
 - Every recursive function of OCaml's is a frame on one stack.
 
-**A head is compared by a number.** `key` is a constructor's or tag's `Name`, an
+**A head is compared by a number.** `place`, with `owner` the type of a constructor, is a constructor's or tag's `Name`, an
 array's or tuple's length, a constant's number. The numbers of constants come
 from one sort of the constants of the match by `const_compare` (int and char are
 equal, `0.0` and `-0.0` too, and `1e400` and `1e500`; `0n` and `-0n` are not), an interval's from its two bounds. No text is

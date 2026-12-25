@@ -55,16 +55,17 @@ pub enum Found {
     Ambiguous(Vec<String>),
 }
 
-/// `Variant_runtime.literal_tag`, in its order.
+/// `Variant_runtime.literal_tag`, in the order of OCaml's `compare`: a
+/// constructor without an argument comes before every one that has one.
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
 pub enum Literal<'a> {
+    Null,
+    Undefined,
     String(&'a str),
     Int(i32),
     Float(&'a str),
     Bigint(&'a str),
     Bool(bool),
-    Null,
-    Undefined,
 }
 
 /// What a constructor is at run time.
@@ -212,6 +213,10 @@ pub struct Exhaust {
     keys: Vec<(u32, u32)>,
     /// By key: its text.
     key_texts: Vec<u32>,
+    /// By dict entry: the first with its key.
+    firsts: Vec<u32>,
+    /// The fields of a dict, sorted.
+    fields: Vec<(u32, u32)>,
     order: Vec<u32>,
     /// The nodes of the cases, and of the rows a case is asked against.
     cases: Vec<u32>,
@@ -289,10 +294,12 @@ fn normal_bigint(host: &mut impl Host, text: u32) -> u32 {
 /// O(digits). Zero below 0 is another value than 0 (`Bigint_utils.compare`,
 /// compiler/ml/bigint_utils.ml:77).
 fn compare_bigints(left: &str, right: &str) -> Ordering {
-    let split = |text: &str| match text.strip_prefix('-') {
-        Some(digits) => (false, digits.len(), digits.to_owned()),
-        None => (true, text.len(), text.to_owned()),
-    };
+    fn split(text: &str) -> (bool, usize, &str) {
+        match text.strip_prefix('-') {
+            Some(digits) => (false, digits.len(), digits),
+            None => (true, text.len(), text),
+        }
+    }
     split(left).cmp(&split(right))
 }
 
@@ -687,7 +694,9 @@ impl Exhaust {
         self.order
             .sort_unstable_by(|&left, &right| text(left).cmp(text(right)).then(left.cmp(&right)));
         // By entry: the first one with its key.
-        let mut firsts = vec![0; keys.len()];
+        self.firsts.clear();
+        self.firsts.resize(keys.len(), 0);
+        let firsts = &mut self.firsts;
         let mut first = self.order[0];
         for &entry in &self.order {
             #[cfg(test)]
@@ -708,7 +717,7 @@ impl Exhaust {
             self.m.lists[at as usize] |= self.order[firsts[entry] as usize];
         }
         self.keys.clear();
-        let mut fields: Vec<(u32, u32)> = Vec::new();
+        let fields = &mut self.fields;
         for node in &self.m.nodes {
             if node.flags & DICT == 0 {
                 continue;
@@ -721,7 +730,7 @@ impl Exhaust {
                     .map(|field| (field[0], field[1])),
             );
             fields.sort_unstable_by_key(|field| field.0 & !OPTIONAL);
-            for (to, field) in self.m.lists[range].chunks_exact_mut(2).zip(&fields) {
+            for (to, field) in self.m.lists[range].chunks_exact_mut(2).zip(fields.iter()) {
                 #[cfg(test)]
                 steps::tick();
                 to.copy_from_slice(&[field.0, field.1]);

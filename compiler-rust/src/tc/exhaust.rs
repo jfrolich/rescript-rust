@@ -1,6 +1,5 @@
 //! `Parmatch` on the pool of patterns (CHECKER_REWRITE.md 10.22, decision
-//! 88): which values no case matches, and which cases match nothing. R5b-4 owns
-//! the file; until it is built both functions decline.
+//! 88): which values no case matches, and which cases match nothing. (R5b-4)
 
 pub(crate) mod check;
 mod host;
