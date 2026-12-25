@@ -782,6 +782,9 @@ impl<'a> ExportValues<'a> {
     pub(crate) fn of(a: &'a LamArena, mut lam: Lam) -> Option<Self> {
         let (ids, args) = module_export(a, lam)?;
         let mut values = args.to_vec();
+        // From a bound identifier to its place in the export list. A hash map:
+        // that list goes from place to identifier only, and an identifier
+        // carries no index but a stamp, which is sparse.
         let mut slots: AHashMap<Ident, usize> = AHashMap::with_capacity(args.len());
         for (slot, &arg) in args.iter().enumerate() {
             if let Some(id) = a.as_var(arg) {
