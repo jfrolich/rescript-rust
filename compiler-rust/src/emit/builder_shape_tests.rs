@@ -1614,7 +1614,10 @@ fn of_the_globals_of_a_form_only_the_one_that_is_shadowed_is_qualified() {
             b.stage(statement);
             let list = b.list(mark);
             let variables = 100 + count;
-            let list = b.seal(list, &Numbered((0..variables).map(|n| format!("v{n}")).collect())).expect("no source map");
+            let list = b.seal(
+                list,
+                &Numbered((0..variables).map(|n| format!("v{n}")).collect()),
+            );
             let body = b.statements_of(list);
             let written = print_program(&b, body, variables);
             for at in 0..count {
