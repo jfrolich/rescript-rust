@@ -1315,8 +1315,9 @@ which no unit needs the other format pays nothing. Both are deleted:
 
 A coverage ratchet keeps the direction: `compiler-rust/tc_coverage.txt`
 lists, per corpus (the test project, the runtime library, the application
-by count only), the number of units declined for each reason. CI fails if
-a count rises. It is the same instrument as the backend's ratchet file.
+by count only), the number of units declined for each reason. CI fails when
+a unit that was checked to its end declines, or for a reason the file does not
+have; other changes are printed, to be recorded (10.19, decision 69).
 
 ### 5.2 The end state
 
@@ -14298,13 +14299,13 @@ call. The numbers follow 10.17's.
     worker is made for the first unit offered, and the environment that finds
     other units for the first one named, so a unit the scan declines has none.
 69. **The ratchet knows a new file.** `tc_coverage.txt` has the counts,
-    `tc_coverage_units.txt` the answer of each unit when they were written. More
-    units that were there declining for a reason fail it, and so does a reason
-    a corpus did not have, whatever the unit; a new file alone does not, and it
-    cannot hide a unit that was lost. A corpus outside the repository has counts
-    only. A unit that was checked to its end and is not any more fails it by its
-    name, also when another was gained; one that goes from a reason to another
-    counts for the second. `tc::tests::the_ratchet_knows_every_reason` compares the script's
+    `tc_coverage_units.txt` the answer of each unit when they were written. It
+    fails for a unit that was checked to its end and is not any more, by its
+    name and also when another was gained, and for a reason that no line of the
+    file has. A unit that is checked now, one that goes from a reason to another
+    and a new file are printed, with the command that records them, and pass:
+    several slices gain units at once. A gain is held once it is recorded. A corpus
+    outside the repository has counts only, so only its reasons are held. `tc::tests::the_ratchet_knows_every_reason` compares the script's
     list with the enum.
 70. **An attribute declines where the checker reads it, and nowhere else.**
     Before, any attribute did, a doc comment (`res.doc`) too. The readers of
