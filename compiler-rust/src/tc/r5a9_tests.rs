@@ -14,7 +14,7 @@ use super::expand::MEMO_PRIVATE;
 use super::graph::CONSTR;
 use super::r5a2b_tests::{LIBRARY, generate_named, text_at};
 use super::scope::WarningKind;
-use super::segment::{ExportKind, Segment};
+use super::segment::{ExportKind, RowFieldRow, Segment};
 use super::unit::{Opens, Unit, Worker};
 use super::walk_oracle::{self, Around};
 use super::{Stop, member_oracle, steps};
@@ -435,6 +435,34 @@ fn written_programs_publish_todays_text() {
     }
     println!("{compared} of {} programs compared", PROGRAMS.len());
     assert!(compared >= PROGRAMS.len() - 2, "{compared}");
+}
+
+/// The type of a value is published as `Ctype.normalize_type`
+/// (compiler/ml/ctype.ml:4318-4377) leaves it: its tags by name, and of the types a
+/// tag that may be absent has each one once. The canonical text puts both in order
+/// itself, so that it does not tell.
+#[test]
+fn the_tags_of_a_value_are_published_in_order() {
+    let mut side = NewSide::new();
+    for (text, conjuncts) in [
+        ("let f = x => switch x { | #zebra => 1 | #b => 2 | #a(_) => 3 | #mm => 4 | #k => 5 | #y => 6 }", 1),
+        ("let f = (x: [< #a('a) & ('b) | #b], y: 'a, z: 'b) => {let _: int = y; let _: int = z; x}", 1),
+        ("let f = (x: [< #a('a) & ('b) | #b], y: 'a, z: 'b) => {let _: int = y; let _: string = z; x}", 2),
+    ] {
+        let segment = published(&mut side, text).unwrap_or_else(|stop| panic!("{text}: {stop:?}"));
+        assert!(!segment.variants.is_empty(), "{text}");
+        for row in &segment.variants {
+            let fields = row.fields.start as usize..(row.fields.start + row.fields.len) as usize;
+            let fields = &segment.row_fields[fields];
+            let name = |field: &RowFieldRow| {
+                let range = segment.strings[field.name as usize];
+                &segment.bytes[range.start as usize..(range.start + range.len) as usize]
+            };
+            assert!(fields.is_sorted_by(|left, right| name(left) < name(right)), "{text}");
+            let most = fields.iter().map(|field| field.types.len).max();
+            assert_eq!(most, Some(conjuncts), "{text}");
+        }
+    }
 }
 
 /// The use of a deprecated value, type or module is a warning, and changes nothing

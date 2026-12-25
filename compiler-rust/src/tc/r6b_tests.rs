@@ -415,6 +415,18 @@ const EXPRESSIONS: &[(&str, Option<(ErrorKind, &str)>)] = &[
     ("type a = {@set \"k\": [#a]}\ntype t = {a: a}\nlet f = r => (r.a :> {\"k\": [#a | #b]})", None),
     // Read to settable.
     ("type a = {\"k\": [#a]}\ntype t = {a: a}\ntype b = {@set \"k\": [#a]}\nlet f = r => (r.a :> b)", Some((ErrorKind::NotSubtype, "4:15-22"))),
+    // Coercion of an outer variable.
+    ("let f = (y: 'a, x: [#a(int)]) => (x :> [#a('a) | #b])", None),
+    // Coercion of an outer variable, old source.
+    ("let f = (y: 'a, x: [#a(int)]) => {let g = z => {let _ = y; (x :> [#a('a) | #b])}; g(1)}", None),
+    // Coercion of an outer variable, clash.
+    ("let f = (y: 'a, x: [#a(int)]) => {let z = (x :> [#a('a) | #b]); let _: string = y; z}", Some((ErrorKind::ExprTypeClash, "1:81"))),
+    // Coercion, new source.
+    ("let f = (y: 'a) => (#a(1) :> [#a('a) | #b])", None),
+    // Coercion, new source, clash.
+    ("let f = (y: 'a) => {let z = (#a(1) :> [#a('a) | #b]); let _: string = y; z}", Some((ErrorKind::ExprTypeClash, "1:71"))),
+    // Coercion object.
+    ("let f = (y: 'a, x: {\"p\": int, \"q\": int}) => (x :> {\"p\": 'a})", None),
 ];
 
 /// Tags in patterns and the end of a match (decisions 145 to 148), as
@@ -589,6 +601,26 @@ const USES: &[(&str, Option<(ErrorKind, &str)>)] = &[
     ("let g = (x: [> #A] as 'r, y: 'a) => (x, y)\nlet h = (z: 'r) => g(#A, z)", None),
     // Names: through a record.
     ("type t<'a> = {s: 'a}\nlet g = (x: t<[> #A] as 'r>) => x.s\nlet h = x => g(x)", None),
+    // Written twice.
+    ("let f = (x: [< #a(int) | #a(string) | #b]) => x", None),
+    // Written twice, used.
+    ("let f = (x: [< #a(int) | #a(string) | #b]) => switch x { | #b => 1 | #a(_) => 2 }", None),
+    // Written twice, used int.
+    ("let f = (x: [< #a(int) | #a(string) | #b]) => switch x { | #b => 1 | #a(1) => 2 | #a(_) => 3 }", None),
+    // Written twice, only b.
+    ("let f = (x: [< #a(int) | #a(string) | #b]) => switch x { | #b => 1 }", None),
+    // Written twice, applied.
+    ("let f = (x: [< #a(int) | #a(string) | #b]) => 1\nlet g = f(#a(1))", Some((ErrorKind::ExprTypeClash, "2:11-15"))),
+    // Written twice, applied string.
+    ("let f = (x: [< #a(int) | #a(string) | #b]) => 1\nlet g = f(#a(\"s\"))", Some((ErrorKind::ExprTypeClash, "2:11-17"))),
+    // Applied once more.
+    ("let f = (x: [< #a(int) | #a(string) | #b], g: [< #a(int) | #b] => int) => g(x)", None),
+    // Conj equal.
+    ("let f = (x: [< #a('a) & ('b) | #b], y: 'a, z: 'b) => {let _: int = y; let _: int = z; x}", None),
+    // Conj two vars.
+    ("let f = (x: [< #a('a) | #a('b) | #b], y: 'a, z: 'b) => {let _: int = y; let _: int = z; x}", None),
+    // Conj differ.
+    ("let f = (x: [< #a('a) | #a('b) | #b], y: 'a, z: 'b) => {let _: int = y; let _: string = z; x}", None),
 ];
 
 /// Fixed types (decision 143) and the values made of them, as [`EXPRESSIONS`].
@@ -760,6 +792,14 @@ const INSTANCES: &[(&str, Option<(ErrorKind, &str)>)] = &[
     ("type s<'a> = [#p('a) | #q('a)]\ntype t<'a> = [s<'a> | #r('a) | #z]\nlet v: t<'a> = #z\nlet f = switch v { | #p(1) => 1 | #r(\"s\") => 2 | _ => 3 }", Some((ErrorKind::PatternTypeClash, "4:35-41"))),
     // Object argument.
     ("type t<'a> = [#p({\"x\": 'a}) | #q('a) | #z]\nlet v: t<'a> = #z\nlet f = switch v { | #p(o) => o[\"x\"] | #q(1) => 1 | #q(_) => 2 }", None),
+    // Phantom, variable.
+    ("type t<'a> = [#p(int) | #q(int) | #z]\nlet v: t<'a> = #z\nlet f = switch v { | (#p(1): t<int>) => None | x => Some(x) }", None),
+    // Phantom, variable first.
+    ("type t<'a> = [#p(int) | #q(int) | #z]\nlet v: t<'a> = #z\nlet f = switch v { | x if false => Some(x) | (#p(1): t<int>) => None | _ => None }", None),
+    // Constraint, variable.
+    ("type t<'a> = [#p('b) | #q('b) | #z] constraint 'a = ('b, 'c)\nlet v: t<'a> = #z\nlet f = switch v { | (#p(1): t<(int, string)>) => None | x => Some(x) }", None),
+    // Constraint, variable, first.
+    ("type t<'a> = [#p('b) | #q('b) | #z] constraint 'a = ('b, 'c)\nlet v: t<'a> = #z\nlet f = switch v { | x if false => Some(x) | (#p(1): t<(int, string)>) => None | _ => None }", None),
 ];
 
 /// OCaml's verdict, error and place, and today's types, with and without a
@@ -1121,14 +1161,15 @@ fn coercions_are_linear() {
 
 /// Matches of a case a tag with an argument, on a type with a parameter and without:
 /// linear in the tags, as those on constructors (`Checker::tag_of_use`). A row
-/// that is generic and has no name is copied a case, so it is quadratic. Wrong
+/// that is generic and has no name is copied a case, and a type with a constraint
+/// expanded to unify two cases, so those are quadratic. Wrong
 /// body: `tag_of_use` always `None`; without `Checker::expand_wanted` only the
 /// types an annotation expanded are quadratic.
 #[test]
 fn matches_on_tags_with_arguments_are_linear() {
     /// What the match is on: a name, the types and values before it with `TAGS`,
     /// the match with `CASES`, the argument of a tag and its pattern.
-    const SHAPES: [[&str; 5]; 9] = [
+    const SHAPES: [[&str; 5]; 10] = [
         ["inferred", "", "let f = x => switch x { CASES }", "", "_"],
         ["no parameter", "type t = [TAGS]", "let f = (x: t) => switch x { CASES }", "int", "_"],
         ["a parameter", "type t<'a> = [TAGS]", "let f = (x: t<'b>) => switch x { CASES }", "'a", "_"],
@@ -1136,6 +1177,7 @@ fn matches_on_tags_with_arguments_are_linear() {
         ["a field, 1", "type t<'a> = [TAGS]\ntype r<'a> = {s: t<'a>}", "let f = r => switch r.s { CASES }", "'a", "1"],
         ["generic", "type t<'a> = [TAGS]\nlet v: t<'a> = #z", "let f = switch v { CASES }", "'a", "_"],
         ["generic, 1", "type t<'a> = [TAGS]\nlet v: t<'a> = #z", "let f = switch v { CASES }", "'a", "1"],
+        ["constrained", "type t<'a> = [TAGS] constraint 'a = array<'b>\nlet v: t<'a> = #z", "let f = switch v { CASES }", "'a", "_"],
         ["generic, no name", "let v: [TAGS] = #z", "let f = switch v { CASES }", "'a", "_"],
         ["generic, open", "let v: [> TAGS] = #z", "let f = switch v { CASES | _ => 2 }", "int", "_"],
     ];
@@ -1179,5 +1221,5 @@ fn matches_on_tags_with_arguments_are_linear() {
             assert!(last <= 11 * steps[1], "{}", shape[0]);
         }
     }
-    assert_eq!(over, ["generic, no name", "generic, open"]);
+    assert_eq!(over, ["constrained", "generic, no name", "generic, open"]);
 }
