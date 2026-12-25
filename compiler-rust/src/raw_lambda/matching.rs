@@ -2752,9 +2752,9 @@ impl<'b, B: RawLambdaBuilder> MakeKeyWriter<'b, B> {
                     Some((_, KeyBinding::Alias(replacement))) => {
                         out.bytes(&self.alias_keys[replacement.clone()])
                     }
-                    Some((bound, KeyBinding::Renamed(stamp))) => {
+                    Some((_, KeyBinding::Renamed(stamp))) => {
                         out.byte(key_tag::VAR);
-                        write_renamed_ident_key(out, bound.name_atom(), *stamp);
+                        write_renamed_ident_key(out, *stamp);
                     }
                     None => {
                         out.byte(key_tag::VAR);
@@ -2944,7 +2944,7 @@ impl<'b, B: RawLambdaBuilder> MakeKeyWriter<'b, B> {
         kind.encode(out);
         let renamed_stamp = self.next_id;
         self.next_id += 1;
-        write_renamed_ident_key(out, x.name_atom(), renamed_stamp);
+        write_renamed_ident_key(out, renamed_stamp);
         match a {
             Some(a) => self.write_raw(a, ex, out)?,
             None => self.write_raw(&*self.b.get(), ex, out)?,
@@ -2996,13 +2996,15 @@ fn same_var_body(a: &impl RawLambdaRead, body: &KeyBody<'_>, id: &Ident) -> bool
 }
 
 fn write_ident_key(out: &mut KeyOut<'_>, id: &Ident) {
-    write_ident_key_parts(out, id.name_atom(), id.stamp(), id.is_global());
+    write_ident_key_parts(out, id.name_atom().identity(), id.stamp(), id.is_global());
 }
 
-/// The identifier a kept `Llet` renames its variable to
-/// (`compiler/ml/lambda.ml:456`): never global.
-fn write_renamed_ident_key(out: &mut KeyOut<'_>, name: crate::name::Name, stamp: i32) {
-    write_ident_key_parts(out, name, stamp, false);
+/// The identifier a kept `Llet` renames its variable to: OCaml's
+/// `Ident.make_key_generator` (compiler/ext/ident.ml:247-254) drops the name,
+/// so terms that differ in the names of their variables have one key. No name
+/// has the identity 0, an address, so no free identifier has this key.
+fn write_renamed_ident_key(out: &mut KeyOut<'_>, stamp: i32) {
+    write_ident_key_parts(out, 0, stamp, false);
 }
 
 /// An identifier by name and stamp, as `Ident.unique_toplevel_name` printed
@@ -3011,12 +3013,12 @@ fn write_renamed_ident_key(out: &mut KeyOut<'_>, name: crate::name::Name, stamp:
 /// Thirteen bytes: the name's identity, the stamp, the flag.
 fn write_ident_key_parts(
     out: &mut KeyOut<'_>,
-    name: crate::name::Name,
+    name_identity: usize,
     stamp: i32,
     is_global: bool,
 ) {
     let mut bytes = [0u8; 13];
-    bytes[..8].copy_from_slice(&(name.identity() as u64).to_ne_bytes());
+    bytes[..8].copy_from_slice(&(name_identity as u64).to_ne_bytes());
     bytes[8..12].copy_from_slice(&stamp.to_ne_bytes());
     bytes[12] = u8::from(is_global && stamp != 0 && stamp != -1);
     out.bytes(&bytes);
@@ -10235,9 +10237,23 @@ mod tests {
         let mut key = KeyOut::new();
         write_key(&b, first, &mut key).expect("small term has a key");
         let key = key.buf;
-        // A let of another identifier with the same name keys the same.
-        let same_name = Ident::create_local("x");
-        assert!(make_key_equals(&b, key_term(same_name, one()), &key));
+        // A let of another identifier keys the same, whatever its name.
+        for name in ["x", "z", ""] {
+            let other = Ident::create_local(name);
+            assert!(make_key_equals(&b, key_term(other, one()), &key));
+        }
+        // A free identifier is not the renamed one.
+        let free = b.let_(
+            LetKind::Strict,
+            x,
+            one(),
+            b.prim(
+                Primitive::Paddint,
+                &[b.var(Ident::new("", 0, crate::ident::IdentFlags::NONE)), b.var(y)],
+                LamLoc::NONE,
+            ),
+        );
+        assert!(!make_key_equals(&b, free, &key));
         assert!(!make_key_equals(&b, key_term(x, b.var(y)), &key));
         assert!(!make_key_equals(&b, one(), &key));
         assert!(!make_key_equals(&b, b.var(y), &key));
@@ -10812,14 +10828,14 @@ mod tests {
             key(b.let_(LetKind::Strict, x, int(1), b.var(x))),
             key(int(1))
         );
-        // A kept let is renamed by position: the binder's stamp is dropped,
-        // its name and its kind are not.
+        // A kept let is renamed by position: the binder's stamp and name are
+        // dropped (compiler/ext/ident.ml:247-254), its kind is not.
         let kept = |kind: LetKind, id: Ident| b.let_(kind, id, int(1), add(b.var(id), b.var(y)));
         assert_eq!(
             key(kept(LetKind::Strict, x)),
             key(kept(LetKind::Strict, Ident::create_local("x")))
         );
-        assert_ne!(key(kept(LetKind::Strict, x)), key(kept(LetKind::Strict, z)));
+        assert_eq!(key(kept(LetKind::Strict, x)), key(kept(LetKind::Strict, z)));
         assert_ne!(
             key(kept(LetKind::Strict, x)),
             key(kept(LetKind::Variable, x))

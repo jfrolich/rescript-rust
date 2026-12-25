@@ -188,3 +188,5 @@ Current focused coverage:
   children, and spread props.
 - `called_function_literal.res`: a function literal called where it is written,
   as the action, the guard and the condition of a match.
+- `equal_cases_with_other_names.res`: cases that differ only in the name of a
+  variable, which are one case.
