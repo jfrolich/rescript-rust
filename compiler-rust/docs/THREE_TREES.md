@@ -8892,6 +8892,27 @@ JavaScript where it cannot stand.
 *Rejected.* `Result` in the interface: every call of the lowering would test it.
 A panic: check mode has to count the units given up and go on.
 
+**Decision 8: what a release tells, and three payloads.** Found while the readers
+were drafted; each is a fact the row's constructor has.
+
+- `Released` tells a reference by its site, not its id, and three more things the
+  counts of the lowering need (`Bir::register_kind`): a reference to an imported
+  module, a `Some(value)` that prints as a call, and the variable of a range loop,
+  which the loop reads and writes. `Scope::released` and its like then serve both
+  implementations: they take ids, no rows.
+- The payload of a `Qualified` is the index of a row `(import, member)` of the
+  builder, 8 bytes per such reference, as a float's is of its spelling:
+  `Js::qualified_of` gives the member, and `fact` holds the site.
+- The payload of a bigint is the `StrId` of its digits, zero today:
+  `Js::bigint` reads it.
+- `Js::located` and `Js::location` are asked in units without a source map too.
+  The span of a located node is the index of its location in a table of `Oxc`,
+  and the builder refuses one it cannot print only in a unit that has a source
+  map.
+
+*Rejected.* The member in `fact` and the site found by a search: a site is asked
+for once per reference.
+
 **Measurement (step 4).** Instructions of the lowering alone, both
 implementations over the same units of the runtime and `tests/tests`, one thread,
 in the environment of CI's `Instruction count`; and the size and count of
