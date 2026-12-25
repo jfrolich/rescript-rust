@@ -74,6 +74,8 @@ pub struct Node {
     pub flags: u8,
     /// Its parts; of a record its fields.
     pub len: u32,
+    /// Of an or-pattern: whether its sides are compatible, once they are
+    /// compared ([`Matrix::compare_sides`]).
     pub place: u32,
     pub owner: u32,
     /// The first of its parts in [`Matrix::lists`].
@@ -251,6 +253,35 @@ struct Class {
     end: u32,
 }
 
+/// Patterns in classes, by their place in a list.
+#[derive(Default)]
+struct Classes {
+    all: Vec<Class>,
+    /// The patterns, those of a class in a run.
+    order: Vec<u32>,
+    /// By pattern.
+    of: Vec<u32>,
+}
+
+/// What [`Matrix::compare_sides`] visits: a side, or an or-pattern (its row of
+/// `or_sides`) of which the first or second side was visited. 8 bytes.
+#[derive(Clone, Copy)]
+enum Visit {
+    Side(u32),
+    Between(u32),
+    After(u32),
+}
+
+/// An or-pattern, and the sides of its first part, `first..middle`, and of its
+/// second, `middle..end`, or-patterns in them taken apart: 16 bytes.
+#[derive(Clone, Copy)]
+struct OrSides {
+    or: u32,
+    first: u32,
+    middle: u32,
+    end: u32,
+}
+
 /// The pools of the check of a match, kept from match to match.
 #[derive(Default)]
 pub struct Matrix {
@@ -295,11 +326,19 @@ pub struct Matrix {
     kept: Vec<(u32, u32)>,
     pairs: Vec<(u32, u32)>,
     relations: Vec<Relating>,
-    classes: Vec<Class>,
-    /// The cases, those of a class in a run.
-    order: Vec<u32>,
-    /// By case.
-    class_of: Vec<u32>,
+    /// The cases of the match in classes.
+    classes: Classes,
+    /// The sides of an or-pattern in classes.
+    side_classes: Classes,
+    /// Whether the match has an or-pattern.
+    any_or: bool,
+    /// The sides of an or-pattern, and what is left to visit of it.
+    sides: Vec<u32>,
+    visits: Vec<Visit>,
+    /// The patterns whose or-patterns are still to be compared.
+    unvisited: Vec<u32>,
+    /// The or-patterns of one and where their sides are in `sides`.
+    or_sides: Vec<OrSides>,
     splits: Vec<Split>,
     stables: Vec<Stable>,
     /// By case: a stamp and its place in `set`.
@@ -545,6 +584,7 @@ impl Matrix {
         self.variables.clear();
         self.bound.clear();
         self.any_empty = false;
+        self.any_or = false;
         self.cut(Mark::default());
         self.nodes.push(Node {
             kind: Kind::Any,
@@ -596,6 +636,7 @@ impl Matrix {
 
     /// Amortized O(1).
     pub fn node(&mut self, node: Node) -> u32 {
+        self.any_or |= node.kind == Kind::Or;
         self.nodes.push(node);
         self.nodes.len() as u32 - 1
     }
@@ -730,6 +771,7 @@ impl Matrix {
         } = self.nodes[node as usize];
         match kind {
             Kind::Any => self.prepend(WILD, arity, rest),
+            Kind::Record if arity == 0 => rest,
             Kind::Record => {
                 let at = self.lists.len() as u32;
                 self.lists.resize((at + arity) as usize, ANY);
@@ -816,7 +858,8 @@ impl Matrix {
     /// groups of `filter_all` (799) of the first column of some rows. `q` is
     /// the head it is looked at for, or [`ANY`].
     ///
-    /// One step a row, one a side of an or-pattern, one a label.
+    /// One step a row, one a side of an or-pattern, one a label; for
+    /// [`Grouping::Covered`] a sort of the labels.
     fn column(&mut self, q: u32, rows: (u32, u32), grouping: Grouping) -> Column {
         let entries = self.entries.len() as u32;
         let groups = self.groups.len() as u32;
@@ -871,9 +914,20 @@ impl Matrix {
                 });
             }
         }
-        // A new label goes in front of those before it (678).
+        if grouping == Grouping::Covered {
+            // `filter_all` of the ambiguous variables expands the first record to all
+            // labels of its type (`all_record_args`, 602, 2691), so they are in the
+            // order declared. The first without a field (`dict{}`) says no type to
+            // expand to, and what the others have there is not looked at.
+            if self.nodes[first as usize].len == 0 {
+                self.lists.truncate(labels as usize);
+            }
+            self.lists[labels as usize..].sort_unstable_by_key(|label| label & !OPTIONAL);
+        } else {
+            // A new label goes in front of those before it (678).
+            self.lists[labels as usize..].reverse();
+        }
         let end = self.lists.len() as u32;
-        self.lists[labels as usize..].reverse();
         Column {
             entries: (entries, self.entries.len() as u32),
             groups: (groups, self.groups.len() as u32),
@@ -2051,8 +2105,12 @@ impl Matrix {
     /// `every_satisfiables` (1645) of `case` against `rows`: whether it has a
     /// use, and the sides of its or-patterns that have none.
     ///
-    /// The steps of the columns, and of two questions a side.
+    /// The steps of the columns, of two questions a side, and of
+    /// [`Matrix::compare_sides`].
     fn use_of(&mut self, types: &mut impl Types, rows: &[u32], case: u32) -> Use {
+        if self.any_or {
+            self.compare_sides(types, case);
+        }
         let start = self.mark();
         let first = self.use_rows.len() as u32;
         for &row in rows {
@@ -2114,7 +2172,7 @@ impl Matrix {
                         active: self.row_of(sides.1),
                         ..qs
                     };
-                    if !self.relate(types, Relation::Compatible, sides.0, sides.1) {
+                    if self.nodes[or as usize].place == 0 {
                         asked = Some((rows, right));
                         continue;
                     }
@@ -2605,10 +2663,10 @@ impl Matrix {
     /// other, and those with a wildcard before the head in which they differ.
     /// This costs the steps of each case's columns, once.
     pub fn classify(&mut self, cases: &[u32]) {
-        self.classes.clear();
-        self.order.clear();
-        self.class_of.clear();
-        self.class_of.resize(cases.len(), NONE);
+        self.classes.all.clear();
+        self.classes.order.clear();
+        self.classes.of.clear();
+        self.classes.of.resize(cases.len(), NONE);
         self.rank.resize(self.rank.len().max(cases.len()), (0, 0));
         debug_assert!(self.rows.is_empty());
         let start = self.mark();
@@ -2668,7 +2726,7 @@ impl Matrix {
             } else {
                 self.splits.pop();
                 if class != NONE {
-                    self.classes[class as usize].end = self.order.len() as u32;
+                    self.classes.all[class as usize].end = self.classes.order.len() as u32;
                 }
             }
         }
@@ -2677,16 +2735,16 @@ impl Matrix {
 
     /// A class of rows that are not split. One step a row.
     fn class(&mut self, rows: (u32, u32), up: u32) {
-        let first = self.order.len() as u32;
+        let first = self.classes.order.len() as u32;
         for row in rows.0..rows.1 {
             #[cfg(test)]
             steps::tick();
             let case = self.of_row[row as usize];
-            self.class_of[case as usize] = self.classes.len() as u32;
-            self.order.push(case);
+            self.classes.of[case as usize] = self.classes.all.len() as u32;
+            self.classes.order.push(case);
         }
-        let end = self.order.len() as u32;
-        self.classes.push(Class {
+        let end = self.classes.order.len() as u32;
+        self.classes.all.push(Class {
             up,
             first,
             own: end,
@@ -2696,8 +2754,8 @@ impl Matrix {
 
     /// The class of the cases with a wildcard in a column. One step each.
     fn class_of_wild(&mut self, column: &Column, up: u32) -> u32 {
-        let class = self.classes.len() as u32;
-        let first = self.order.len() as u32;
+        let class = self.classes.all.len() as u32;
+        let first = self.classes.order.len() as u32;
         let mut at = column.wild;
         while at != NONE {
             #[cfg(test)]
@@ -2705,12 +2763,12 @@ impl Matrix {
             let Entry {
                 before, row: case, ..
             } = self.entries[at as usize];
-            self.class_of[case as usize] = class;
-            self.order.push(case);
+            self.classes.of[case as usize] = class;
+            self.classes.order.push(case);
             at = before;
         }
-        let end = self.order.len() as u32;
-        self.classes.push(Class {
+        let end = self.classes.order.len() as u32;
+        self.classes.all.push(Class {
             up,
             first,
             own: end,
@@ -2742,8 +2800,133 @@ impl Matrix {
         (first, self.rows.len() as u32)
     }
 
+    /// Whether the two sides of each or-pattern of `case` are compatible
+    /// (`every_both`, 1728), in its `place`.
+    ///
+    /// The sides of `A | B | C ..` are put in classes as the cases of a match
+    /// are, so that one is compared with those that can be compatible: OCaml asks
+    /// every pair of sides. The sides of the shorter part of an or-pattern ask
+    /// those of the longer.
+    ///
+    /// One step a pattern of the case, the steps of [`Matrix::classify`], and
+    /// those of the pairs asked, up to the first that is compatible.
+    fn compare_sides(&mut self, types: &mut impl Types, case: u32) {
+        self.unvisited.push(case);
+        while let Some(pattern) = self.unvisited.pop() {
+            #[cfg(test)]
+            steps::tick();
+            let Node {
+                kind, len, first, ..
+            } = self.nodes[pattern as usize];
+            if kind != Kind::Or {
+                let words = if kind == Kind::Record { 2 } else { 1 };
+                for part in 0..len {
+                    let part = self.lists[(first + words * part + words - 1) as usize];
+                    if self.nodes[part as usize].len > 0 {
+                        self.unvisited.push(part);
+                    }
+                }
+                continue;
+            }
+            self.take_sides(pattern);
+            let sides = std::mem::take(&mut self.sides);
+            // Two sides are one pair.
+            let many = sides.len() > 2;
+            if many {
+                std::mem::swap(&mut self.classes, &mut self.side_classes);
+                self.classify(&sides);
+            }
+            for at in 0..self.or_sides.len() {
+                let or = self.or_sides[at];
+                let compatible = if many {
+                    self.are_compatible(types, &sides, or)
+                } else {
+                    self.relate(types, Relation::Compatible, sides[0], sides[1])
+                };
+                self.nodes[or.or as usize].place = u32::from(compatible);
+            }
+            if many {
+                std::mem::swap(&mut self.classes, &mut self.side_classes);
+            }
+            // An or-pattern inside a side.
+            for &side in &sides {
+                if self.nodes[side as usize].len > 0 {
+                    self.unvisited.push(side);
+                }
+            }
+            self.sides = sides;
+        }
+    }
+
+    /// The sides of `or` in `sides`, in order, and its or-patterns in
+    /// `or_sides`. Three steps a side.
+    fn take_sides(&mut self, or: u32) {
+        self.sides.clear();
+        self.or_sides.clear();
+        self.visits.push(Visit::Side(or));
+        while let Some(visit) = self.visits.pop() {
+            #[cfg(test)]
+            steps::tick();
+            let count = self.sides.len() as u32;
+            match visit {
+                Visit::Side(side) if self.nodes[side as usize].kind == Kind::Or => {
+                    let row = self.or_sides.len() as u32;
+                    self.or_sides.push(OrSides {
+                        or: side,
+                        first: count,
+                        middle: 0,
+                        end: 0,
+                    });
+                    self.visits.push(Visit::Between(row));
+                    self.visits.push(Visit::Side(self.sides(side).0));
+                }
+                Visit::Side(side) => self.sides.push(side),
+                Visit::Between(row) => {
+                    let or = &mut self.or_sides[row as usize];
+                    or.middle = count;
+                    let or = or.or;
+                    self.visits.push(Visit::After(row));
+                    self.visits.push(Visit::Side(self.sides(or).1));
+                }
+                Visit::After(row) => self.or_sides[row as usize].end = count,
+            }
+        }
+    }
+
+    /// Whether a side of the first part of `or` and one of the second are
+    /// compatible. One step a candidate, and those of [`Matrix::relate`].
+    fn are_compatible(&mut self, types: &mut impl Types, sides: &[u32], or: OrSides) -> bool {
+        let OrSides {
+            first, middle, end, ..
+        } = or;
+        let (few, others) = if middle - first < end - middle {
+            (first..middle, middle..end)
+        } else {
+            (middle..end, first..middle)
+        };
+        for side in few {
+            let mut candidates = self.candidates(side);
+            while let Some(other) = self.next_candidate(&mut candidates) {
+                #[cfg(test)]
+                steps::tick();
+                if others.contains(&other)
+                    && self.relate(
+                        types,
+                        Relation::Compatible,
+                        sides[side as usize],
+                        sides[other as usize],
+                    )
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn candidates(&self, case: u32) -> Candidates {
-        let Class { up, first, end, .. } = self.classes[self.class_of[case as usize] as usize];
+        let Class { up, first, end, .. } =
+            self.classes.all[self.classes.of[case as usize] as usize];
         Candidates { at: first, end, up }
     }
 
@@ -2753,7 +2936,7 @@ impl Matrix {
             if candidates.up == NONE {
                 return None;
             }
-            let Class { up, first, own, .. } = self.classes[candidates.up as usize];
+            let Class { up, first, own, .. } = self.classes.all[candidates.up as usize];
             *candidates = Candidates {
                 at: first,
                 end: own,
@@ -2761,7 +2944,7 @@ impl Matrix {
             };
         }
         candidates.at += 1;
-        Some(self.order[candidates.at as usize - 1])
+        Some(self.classes.order[candidates.at as usize - 1])
     }
 
     /// `get_mins le_pats` (1775) of the cases of `set`, which keep their
@@ -2982,13 +3165,17 @@ impl Matrix {
     /// it, that some place of the value gives in every way to match. The bits
     /// are by place in `asked`. Each `_` and variable of the case has a node of its own.
     ///
-    /// The steps of the columns it opens, and one a row and column at the
-    /// end of each matrix.
-    pub fn stable(&mut self, case: u32, asked: &[u32]) -> u64 {
+    /// The nodes of the case are those from `case` up to `end`.
+    ///
+    /// One step a node of the case, the steps of the columns it opens, and one a
+    /// row and column at the end of each matrix.
+    pub fn stable(&mut self, case: u32, end: u32, asked: &[u32]) -> u64 {
         debug_assert!(asked.len() <= 64 && self.rows.is_empty());
-        self.masks.clear();
-        self.masks.resize(self.nodes.len(), 0);
-        for node in 0..self.nodes.len() {
+        if self.masks.len() < self.nodes.len() {
+            self.masks.resize(self.nodes.len(), 0);
+        }
+        self.masks[case as usize..end as usize].fill(0);
+        for node in case as usize..end as usize {
             #[cfg(test)]
             steps::tick();
             let mut at = self.variables[node];
