@@ -771,6 +771,7 @@ impl Matrix {
     fn name_labels(&mut self, record: u32) {
         let Node { len, first, .. } = self.nodes[record as usize];
         if len == 0 {
+            Kind::Record if arity == 0 => rest,
             return;
         }
         let last = (self.lists[(first + 2 * len) as usize - 2] & !OPTIONAL) as usize;
@@ -816,7 +817,8 @@ impl Matrix {
     /// groups of `filter_all` (799) of the first column of some rows. `q` is
     /// the head it is looked at for, or [`ANY`].
     ///
-    /// One step a row, one a side of an or-pattern, one a label.
+    /// One step a row, one a side of an or-pattern, one a label; for
+    /// [`Grouping::Covered`] a sort of the labels.
     fn column(&mut self, q: u32, rows: (u32, u32), grouping: Grouping) -> Column {
         let entries = self.entries.len() as u32;
         let groups = self.groups.len() as u32;
@@ -871,7 +873,19 @@ impl Matrix {
                 });
             }
         }
-        // A new label goes in front of those before it (678).
+        if grouping == Grouping::Covered {
+            // `filter_all` of the ambiguous variables expands the first record to all
+            // labels of its type (`all_record_args`, 602, 2691), so they are in the
+            // order declared. The first without a field (`dict{}`) says no type to
+            // expand to, and what the others have there is not looked at.
+            if self.nodes[first as usize].len == 0 {
+                self.lists.truncate(labels as usize);
+            }
+            self.lists[labels as usize..].sort_unstable_by_key(|label| label & !OPTIONAL);
+        } else {
+            // A new label goes in front of those before it (678).
+            self.lists[labels as usize..].reverse();
+        }
         let end = self.lists.len() as u32;
         self.lists[labels as usize..].reverse();
         Column {
@@ -2982,13 +2996,17 @@ impl Matrix {
     /// it, that some place of the value gives in every way to match. The bits
     /// are by place in `asked`. Each `_` and variable of the case has a node of its own.
     ///
-    /// The steps of the columns it opens, and one a row and column at the
-    /// end of each matrix.
-    pub fn stable(&mut self, case: u32, asked: &[u32]) -> u64 {
+    /// The nodes of the case are those from `case` up to `end`.
+    ///
+    /// One step a node of the case, the steps of the columns it opens, and one a
+    /// row and column at the end of each matrix.
+    pub fn stable(&mut self, case: u32, end: u32, asked: &[u32]) -> u64 {
         debug_assert!(asked.len() <= 64 && self.rows.is_empty());
-        self.masks.clear();
-        self.masks.resize(self.nodes.len(), 0);
-        for node in 0..self.nodes.len() {
+        if self.masks.len() < self.nodes.len() {
+            self.masks.resize(self.nodes.len(), 0);
+        }
+        self.masks[case as usize..end as usize].fill(0);
+        for node in case as usize..end as usize {
             #[cfg(test)]
             steps::tick();
             let mut at = self.variables[node];

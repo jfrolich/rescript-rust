@@ -222,6 +222,8 @@ pub struct Exhaust {
     verdicts: Vec<Verdict>,
     owners: Vec<u32>,
     untagged: bool,
+    /// Whether the match has a dict pattern: `dict{}` has no key.
+    any_dict: bool,
     shadowed: Vec<Shadowed>,
     /// A side and why, linked: the pattern, the list, the next.
     sides: Vec<(u32, List, u32)>,
@@ -355,6 +357,7 @@ impl Exhaust {
     fn import(&mut self, host: &mut impl Host, cases: &[Case], how: How) {
         self.m.clear();
         self.untagged = false;
+        self.any_dict = false;
         self.cases.clear();
         self.m.lists.resize(cases.len(), ANY);
         for (slot, case) in cases.iter().enumerate() {
@@ -484,6 +487,7 @@ impl Exhaust {
                 (node.kind, node.len, words) = (Kind::Record, count, 2);
                 // Every key of the match is a label: the types agree.
                 (node.flags, node.place) = (DICT, NONE);
+                self.any_dict = true;
             }
             PatKind::Or => {
                 (node.kind, node.len) = (Kind::Or, 2);
@@ -1111,7 +1115,7 @@ impl Exhaust {
             // not count, and in this one it is `_` (2466-2480).
             let rows = self.rows.len();
             let mut value = node;
-            if !self.key_texts.is_empty() {
+            if self.any_dict {
                 let mut rows = std::mem::take(&mut self.rows);
                 rows.retain(|&row| !self.has_dict(row));
                 if self.has_dict(node) || rows.len() < self.rows.len() {
@@ -1447,30 +1451,36 @@ impl Exhaust {
 
     // ----- Ambiguous -----
 
-    /// `check_ambiguous_bindings` (2885): warning 57 for the guarded cases. The
-    /// steps of the matrices of each, once for every 64 variables of its guard.
+    /// `check_ambiguous_bindings` (2885): warning 57 for the guarded cases. The keys
+    /// of dicts have the order of the whole match (`lower_cases`), so all cases
+    /// are imported, once, when a guard uses a variable.
+    ///
+    /// The steps of the matrices of each guarded case, once for every 64 variables
+    /// of its guard.
     pub fn ambiguous(&mut self, host: &mut impl Host, cases: &[Case]) {
-        if !host.is_on(On::Ambiguous) {
+        let uses =
+            |pats: &Pats, case: &Case| case.guard != NONE && pats.lists[case.guard as usize] != 0;
+        if !host.is_on(On::Ambiguous) || !cases.iter().any(|case| uses(host.pats(), case)) {
             return;
         }
-        for case in cases {
-            if case.guard == NONE {
+        self.import(host, cases, How::Variables);
+        for (at, case) in cases.iter().enumerate() {
+            let pats = host.pats();
+            if !uses(pats, case) {
                 continue;
             }
-            let pats = host.pats();
             let count = pats.lists[case.guard as usize] as usize;
             let from = case.guard as usize + 1;
-            if count == 0 {
-                continue;
-            }
             self.owners.clear();
             self.owners
                 .extend_from_slice(&pats.lists[from..from + count]);
             self.owners.sort_unstable();
-            self.import(host, std::slice::from_ref(case), How::Variables);
+            // The nodes of a case are made one after the other, its own first.
+            let nodes = self.m.nodes.len() as u32;
+            let end = self.cases.get(at + 1).copied().unwrap_or(nodes);
             let mut names = Vec::new();
             for asked in self.owners.chunks(64) {
-                let stable = self.m.stable(self.cases[0], asked);
+                let stable = self.m.stable(self.cases[at], end, asked);
                 let unstable = asked
                     .iter()
                     .enumerate()

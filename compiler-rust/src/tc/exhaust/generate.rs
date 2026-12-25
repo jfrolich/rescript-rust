@@ -26,6 +26,7 @@ pub(super) const TYPES: &str = r#"type v = A | B(bool) | C(int, string) | D | E(
 type rec w = P(v) | Q | R(w2) and w2 = S | T(w)
 type rec many = M0 | M1 | M2 | M3 | M4(bool) | M5 | M6(many)
 type r = {a: bool, b: option<int>, c?: v, d?: option<bool>}
+type wide = {p: option<int>, q: int, s: bool, t: int}
 type num = int
 type flag = bool
 type pair = (flag, v)
@@ -130,6 +131,16 @@ fn constructors(name: &str) -> Vec<(&'static str, Vec<Type>)> {
     }
 }
 
+/// The fields of `wide`.
+fn wide() -> [(&'static str, Type); 4] {
+    [
+        ("p", Type::Option(Box::new(Type::Int))),
+        ("q", Type::Int),
+        ("s", Type::Bool),
+        ("t", Type::Int),
+    ]
+}
+
 struct Gen {
     random: Random,
     names: u32,
@@ -150,7 +161,13 @@ impl Gen {
             return flat[self.random.below(flat.len())].clone();
         }
         let maybe = |ty| Option(Box::new(ty));
-        match self.random.below(22) {
+        match self.random.below(28) {
+            22 => Named("wide"),
+            23 => Tuple(vec![Named("wide"), Int]),
+            24 => Tuple(vec![maybe(Named("wide")), Dict(Box::new(Int)), Int]),
+            25 => Dict(Box::new(Int)),
+            26 => Tuple(vec![Named("gi"), Dict(Box::new(Int))]),
+            27 => Tuple(vec![Dict(Box::new(Named("num"))), Named("gb")]),
             20 => Dict(Box::new(self.ty(2))),
             21 => Tuple(vec![Dict(Box::new(Int)), Named("flag")]),
             16 | 17 => Tuple(vec![maybe(Int), maybe(Int)]),
@@ -240,6 +257,8 @@ impl Gen {
                     "0XF",
                     "0o17",
                     "0b1111",
+                    "0 .. 1",
+                    "2 .. 5",
                     "0 .. 2",
                     "1 .. 5",
                     "-3 .. 1",
@@ -337,6 +356,10 @@ impl Gen {
             Type::Named("pair") => {
                 self.pattern(&Type::Tuple(vec![Type::Bool, Type::Named("v")]), depth)
             }
+            Type::Named("wide") => {
+                let fields = self.some_fields(&wide(), None, depth);
+                format!("{{{}}}", fields.join(", "))
+            }
             Type::Named("r") => {
                 let mut fields = Vec::new();
                 if self.random.below(2) == 0 {
@@ -395,6 +418,29 @@ impl Gen {
         }
     }
 
+    /// Some of the fields in any order, at least one; with `bound` that one has
+    /// the pattern given.
+    fn some_fields(
+        &mut self,
+        fields: &[(&str, Type)],
+        bound: Option<(usize, String)>,
+        depth: u32,
+    ) -> Vec<String> {
+        let least = self.random.below(fields.len());
+        let mut out = Vec::new();
+        for (at, (field, ty)) in fields.iter().enumerate() {
+            let pattern = match &bound {
+                Some((place, pattern)) if *place == at => pattern.clone(),
+                Some(_) if self.random.below(2) == 0 => continue,
+                None if at != least && self.random.below(2) == 0 => continue,
+                _ => self.pattern(ty, depth + 1),
+            };
+            let place = self.random.below(out.len() + 1);
+            out.insert(place, format!("{field}: {pattern}"));
+        }
+        out
+    }
+
     /// A pattern that binds `name`, an int, somewhere.
     fn binding(&mut self, ty: &Type, name: &str) -> Option<String> {
         Some(match ty {
@@ -405,7 +451,26 @@ impl Gen {
             Type::Option(ty) => format!("Some({})", self.binding(ty, name)?),
             Type::List(ty) => format!("list{{{}, ..._}}", self.binding(ty, name)?),
             Type::Array(ty) => format!("[_, {}]", self.binding(ty, name)?),
-            Type::Dict(ty) => format!("dict{{\"k\": {}}}", self.binding(ty, name)?),
+            Type::Dict(ty) => {
+                let around = std::mem::replace(&mut self.in_dict, true);
+                let value = self.binding(ty, name);
+                let keys = ["\"k\"", "\"l\"", "\"m\""];
+                let at = self.random.below(keys.len());
+                let bound = value.map(|value| match self.random.below(4) {
+                    0 => (at, format!("?Some({value})")),
+                    _ => (at, value),
+                });
+                let entries = keys.map(|key| (key, (**ty).clone()));
+                let entries = bound.map(|bound| self.some_fields(&entries, Some(bound), 3));
+                self.in_dict = around;
+                format!("dict{{{}}}", entries?.join(", "))
+            }
+            Type::Named("wide") => {
+                let at = [0, 1, 3][self.random.below(3)];
+                let value = self.binding(&wide()[at].1, name)?;
+                let fields = self.some_fields(&wide(), Some((at, value)), 3);
+                format!("{{{}}}", fields.join(", "))
+            }
             Type::Named("num") => self.binding(&Type::Int, name)?,
             Type::Named("r") => format!(
                 "{{b: {}}}",
@@ -423,7 +488,7 @@ impl Gen {
                 let (at, bound) = at
                     .into_iter()
                     .find_map(|at| Some((at, self.binding(&types[at], name)?)))?;
-                let mut parts = self.list(types, 4);
+                let mut parts = self.list(types, 3);
                 parts[at] = bound;
                 format!("({})", parts.join(", "))
             }
@@ -471,12 +536,14 @@ impl Gen {
         };
         for _ in 0..count {
             self.bound.clear();
-            let ambiguous = (self.random.below(5) == 0).then(|| {
+            let ambiguous = (self.random.below(3) == 0).then(|| {
                 let before = (self.names, self.bound.len());
-                let left = self.binding(&ty, "z")?;
-                let right = self.binding(&ty, "z")?;
+                let mut sides = Vec::new();
+                for _ in 0..2 + self.random.below(3) / 2 {
+                    sides.push(self.binding(&ty, "z")?);
+                }
                 // Nothing else is bound in one side only.
-                (before == (self.names, self.bound.len())).then(|| format!("{left} | {right}"))
+                (before == (self.names, self.bound.len())).then(|| sides.join(" | "))
             });
             let (pattern, variable) = match ambiguous.flatten() {
                 Some(pattern) => (pattern, true),
@@ -533,6 +600,7 @@ pub(super) fn unit(seed: u64, count: usize) -> String {
 const PLAIN_TYPES: &str = r#"type v = A | B(bool) | C(int, string) | D | E(bool, int)
 type rec w = P(v) | Q | R(w2) and w2 = S | T(w)
 type rec many = M0 | M1 | M2 | M3 | M4(bool) | M5 | M6(many)
+type wide = {p: option<int>, q: int, s: bool, t: int}
 type r = {a: bool, b: option<int>, c?: v, d?: option<bool>}
 type num = int
 type flag = bool
@@ -551,7 +619,7 @@ fn plain(ty: Type) -> Type {
         Type::Array(ty) | Type::Dict(ty) => Type::Array(Box::new(plain(*ty))),
         Type::Tuple(types) => Type::Tuple(types.into_iter().map(plain).collect()),
         Type::Tags(_) | Type::OpenTags => Type::Named("w"),
-        Type::Named("v" | "w" | "many" | "r" | "num" | "flag" | "pair") => ty,
+        Type::Named("v" | "w" | "many" | "wide" | "r" | "num" | "flag" | "pair") => ty,
         Type::Named(_) => Type::Named("many"),
         Type::Bool
         | Type::Int

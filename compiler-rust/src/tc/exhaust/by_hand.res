@@ -144,3 +144,62 @@ let bounded = (x, y: [< #A | #B]) =>
   | (#P, _) => 0
   | (_, #A) => 1
   }
+
+// The columns of a record are in the order declared when ambiguous variables are
+// looked for, whichever field is written first, and those of a dict in the order in
+// which the match names the keys.
+type fields = {a: option<int>, b: int, c: bool, d: int}
+@val external uses: 'a => bool = "uses"
+let last_field_first = (x: fields) =>
+  switch x {
+  | {a: Some(z), b: _, d: 0 .. 1} | {c: true, d: 0 as z} if uses(z) => 0
+  | _ => 2
+  }
+let first_field_last = (x: (fields, int)) =>
+  switch x {
+  | ({d: 0 .. 1, c: false | true}, z) | ({a: Some(1 as z), d: 0}, _) if uses(z) => 1
+  | _ => 2
+  }
+let key_of_an_earlier_case = (x: dict<int>) =>
+  switch x {
+  | dict{"b": 1} if uses(1) => 0
+  | dict{"a": 3, "b": z, "c": 2 .. 5}
+  | dict{"a": z, "b": 2, "c": 3}
+  | dict{"a": 0 .. 1, "b": z, "c": 0 .. 1} if uses(z) => 1
+  | _ => 4
+  }
+
+// The last side is the first row then, and when that is `dict{}` the entries of the
+// others are not looked at.
+type letter = L | M
+let no_key_first = (x: (dict<int>, letter, int, int)) =>
+  switch x {
+  | (dict{}, L, z, _) | (dict{"a": 1}, M, _, z) | (dict{"a": 2}, M, z, _) if uses(z) => 0
+  | _ => 1
+  }
+let no_key_last = (x: (dict<int>, letter, int, int)) =>
+  switch x {
+  | (dict{"a": 1}, M, _, z) | (dict{"a": 2}, M, z, _) | (dict{}, L, z, _) if uses(z) => 0
+  | _ => 1
+  }
+
+// A match whose only dict pattern has no key has a dict pattern.
+type rec index<_> = II: index<int> | IS: index<string>
+let no_key_and_unreachable = (x: (index<int>, dict<int>)) =>
+  switch x {
+  | (II, dict{}) => 0
+  | _ => 1
+  }
+let no_key_and_unused = (x: (dict<int>, index<string>)) =>
+  switch x {
+  | (dict{}, IS) => 0
+  | (_, IS) | _ => 1
+  }
+
+// Three sides, two of them compatible: `(_, true)` is of use only for what the side
+// before it leaves, and the last for nothing.
+let sides = (x: (letter, bool)) =>
+  switch x {
+  | (L, _) | (M, true) | (_, true) => 0
+  | _ => 1
+  }
