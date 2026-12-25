@@ -190,3 +190,4 @@ Current focused coverage:
   as the action, the guard and the condition of a match.
 - `nullable_arguments.res`: `Null.toOption` and `Nullable.toOption` in the
   arguments of a function that is inlined.
+- `float_sums.res`: integer literals in sums of floats, folded as OCaml does.

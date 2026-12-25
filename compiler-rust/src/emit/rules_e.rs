@@ -17,6 +17,7 @@ use super::builder_copy::Released;
 use super::builder_program::is_same_import;
 use super::builder_seal::sides;
 use super::builder_shape::{argument_value, callee, element_value, is_row, property_value};
+use crate::js_ir::build::exp::{FoldedSum, fold_sum};
 use crate::js_ir::op::{BinOp, LengthObject};
 use oxc_ast::ast::*;
 use oxc_span::{GetSpan, GetSpanMut, SPAN, Span};
@@ -646,19 +647,43 @@ impl<'a> Builder<'a> {
         self.boolean(nullish)
     }
 
-    /// J-E4 (`js_exp_make.ml:785`, `bin`, and the negative literal behind the
-    /// `+` of `float_add`, :1601), but for `&&` and `||`, which are J-E5 and
-    /// J-E6. O(1); of `===`, one step per `Some` around both operands, and the
-    /// release of what goes.
+    /// J-E4 (`js_exp_make.ml:785`, `bin`, and what `float_add` and `float_minus`
+    /// fold (`fold_sum`), but for `&&` and `||`, which are J-E5 and J-E6. O(1); of
+    /// `===`, one step per `Some` around both operands, and the release of what
+    /// goes.
     pub fn bin_rule(&mut self, op: BinOp, left: J<'a>, right: J<'a>, ground: &mut impl Ground) -> J<'a> {
         match op {
             BinOp::And | BinOp::Or => unreachable!("J-E5 and J-E6 have a rule of their own"),
             BinOp::EqEqEq => return self.strict_equality_rule(left, right, ground),
-            BinOp::Plus => {
-                if let Some(value) = right.row.int().filter(|value| *value < 0) {
-                    let mut positive = self.int(value.wrapping_neg());
-                    *positive.expr.span_mut() = right.expr.span();
-                    return self.bin(BinOp::Minus, left, positive);
+            BinOp::Plus | BinOp::Minus => {
+                if let Some(r) = right.row.int() {
+                    let behind = match &left.expr {
+                        Expression::BinaryExpression(node)
+                            if left.row.kind == Kind::Bin && left.row.aux == BinOp::Plus as u8 =>
+                        {
+                            self.row(&node.right).int()
+                        }
+                        _ => None,
+                    };
+                    match fold_sum(op, left.row.int(), behind, r) {
+                        Some(FoldedSum::Literal(sum)) => {
+                            self.drop_value(left, ground);
+                            self.drop_value(right, ground);
+                            return self.int(sum);
+                        }
+                        Some(FoldedSum::Less(positive)) => {
+                            let mut positive = self.int(positive);
+                            *positive.expr.span_mut() = right.expr.span();
+                            return self.bin(BinOp::Minus, left, positive);
+                        }
+                        Some(FoldedSum::More(sum)) => {
+                            let first = self.keep_operand(left, 0, ground);
+                            self.drop_value(right, ground);
+                            let sum = self.int(sum);
+                            return self.bin(BinOp::Plus, first, sum);
+                        }
+                        None => {}
+                    }
                 }
             }
             BinOp::Ge if self.is_length_and_zero(&left, &right) && self.row(object(&left.expr)).has(flag::PURE) => {

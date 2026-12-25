@@ -4484,10 +4484,10 @@ mod tests {
     #[test]
     fn test_print_binary() {
         let mut j = JsArena::new();
-        let left = JE::number(Number::int(1), &mut j);
+        let left = JE::var(Ident::create_local("x"), &mut j);
         let right = JE::number(Number::int(2), &mut j);
         let expr = JE::bin(BinOp::Plus, left, right, &mut j);
-        assert_eq!(print_expr(&j, expr), "1 + 2");
+        assert_eq!(print_expr(&j, expr), "x + 2");
     }
 
     #[test]

@@ -481,6 +481,7 @@ fn values() -> Vec<T> {
         Int(1),
         Int(-1),
         Int(i32::MIN),
+        Int(i32::MAX),
         Float("0."),
         Float("1.5"),
         Big(true, "0"),
@@ -549,6 +550,9 @@ fn values() -> Vec<T> {
         bin(BinOp::Ge, v(1), v(2)),
         bin(BinOp::FloatLt, v(1), v(2)),
         bin(BinOp::Plus, v(1), v(2)),
+        bin(BinOp::Plus, effect(), Int(2)),
+        bin(BinOp::Plus, v(1), Int(i32::MAX)),
+        bin(BinOp::Minus, v(1), Int(2)),
         bin(BinOp::Div, v(1), Int(0)),
         bin(BinOp::Div, v(1), Int(2)),
         bin(BinOp::Eq, v(1), v(2)),
@@ -611,13 +615,13 @@ fn je3_a_nullish_test_is_that_of_the_rule_in_use() {
 #[test]
 fn je4_an_operation_is_that_of_the_rule_in_use() {
     use BinOp::*;
-    for op in [Plus, Ge, Gt, EqEqEq] {
+    for op in [Plus, Minus, Ge, Gt, EqEqEq] {
         pairs(|x, y| {
             bin_oracle(op, x, y);
         });
     }
     // Nothing is decided about these.
-    for op in [Minus, Lt, Le, NotEqEq, FloatLt, FloatGe] {
+    for op in [Lt, Le, NotEqEq, FloatLt, FloatGe] {
         for x in &values() {
             for y in [Int(0), Int(-1), Null, x.clone()] {
                 bin_oracle(op, x, &y);

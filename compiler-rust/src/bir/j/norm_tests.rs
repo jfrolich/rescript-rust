@@ -157,6 +157,50 @@ fn je4_bin_literal_matrix() {
         }
     }
 }
+/// `float_add` and `float_minus`: what is folded, and the sums that overflow,
+/// which are not.
+#[test]
+fn je4_folds_the_integer_literals_of_a_float_sum() {
+    const MAX: i32 = i32::MAX;
+    const MIN: i32 = i32::MIN;
+    type Make = fn(&mut JsArena) -> Expr;
+    let x: Make = |a| var(a, "x");
+    let one: Make = |a| e::int(1, a);
+    let max: Make = |a| e::int(MAX, a);
+    let x_plus_one: Make = |a| { let (x, k) = (var(a, "x"), e::int(1, a)); e::bin(BinOp::Plus, x, k, a) };
+    let x_minus_one: Make = |a| { let (x, k) = (var(a, "x"), e::int(1, a)); e::bin(BinOp::Minus, x, k, a) };
+    for (left, op, right, text) in [
+        (one, BinOp::Plus, 2, "3"),
+        (one, BinOp::Minus, 2, "-1"),
+        (max, BinOp::Plus, 1, "2147483647 + 1"),
+        (max, BinOp::Plus, -1, "2147483646"),
+        (max, BinOp::Minus, -1, "2147483647 - -1"),
+        (one, BinOp::Plus, MIN, "-2147483647"),
+        (x, BinOp::Plus, 2, "x + 2"),
+        (x, BinOp::Plus, -2, "x - 2"),
+        (x, BinOp::Minus, -2, "x - -2"),
+        (x, BinOp::Plus, MIN, "x + -2147483648"),
+        (x, BinOp::Plus, MIN + 1, "x - 2147483647"),
+        (x, BinOp::Minus, MIN, "x - -2147483648"),
+        (x, BinOp::Minus, MIN + 1, "x - -2147483647"),
+        (x_plus_one, BinOp::Plus, MIN, "x + 1 + -2147483648"),
+        (x_plus_one, BinOp::Plus, 2, "x + 3"),
+        (x_plus_one, BinOp::Plus, -2, "x + 1 - 2"),
+        (x_plus_one, BinOp::Plus, MAX, "x + 1 + 2147483647"),
+        (x_plus_one, BinOp::Minus, 2, "x + 1 - 2"),
+        (x_minus_one, BinOp::Plus, 2, "x - 1 + 2"),
+    ] {
+        oracle(
+            |a| vec![left(a), e::int(right, a)],
+            |a, v| e::bin(op, v[0], v[1], a),
+            |b, v| n::je4_bin(b, op, v[0], v[1]),
+        );
+        let mut a = JsArena::new();
+        let (l, r) = (left(&mut a), e::int(right, &mut a));
+        let value = e::bin(op, l, r, &mut a);
+        assert_eq!(crate::js_ir::printer::print_expr(&a, value), text);
+    }
+}
 #[test]
 fn je7_cond_literal_matrix() {
     for i in 0..12 {

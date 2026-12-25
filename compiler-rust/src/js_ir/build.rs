@@ -511,7 +511,9 @@ pub mod exp {
 
     /// A binary operation (`Js_exp_make.bin`).
     pub fn bin(op: BinOp, left: Expr, right: Expr, j: &mut JsArena) -> Expr {
-        if let Some(expr) = rewrite_plus_negative_int_rhs(op, left, right, j) {
+        if matches!(op, BinOp::Plus | BinOp::Minus)
+            && let Some(expr) = folded_sum(op, left, right, j)
+        {
             return expr;
         }
         if let Some(expr) = rewrite_length_bin_comparison(op, left, right, j) {
@@ -750,30 +752,64 @@ pub mod exp {
         ) && expression_has_no_side_effects(j, expr)
     }
 
-    fn rewrite_plus_negative_int_rhs(
-        op: BinOp,
-        left: Expr,
-        right: Expr,
-        j: &mut JsArena,
-    ) -> Option<Expr> {
-        if op != BinOp::Plus {
+    /// What `left + right` or `left - right` folds to.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum FoldedSum {
+        /// This literal.
+        Literal(i32),
+        /// `left` less this literal.
+        Less(i32),
+        /// `a` and this literal, where `left` is `a + k`.
+        More(i32),
+    }
+
+    /// `float_add` and `float_minus` (js_exp_make.ml:1598-1618) for an integer
+    /// literal `right`: `left` is that operand if it is one too, `behind` is the
+    /// `k` of a left operand `a + k`. A sum or a negation that overflows is not
+    /// folded: OCaml wraps it, which is another number than the source means
+    /// (docs/THREE_TREES.md, "T6: accepted departures where OCaml's program
+    /// runs"). The rule of both lowerings and of the builder. Cost: O(1).
+    pub(crate) fn fold_sum(op: BinOp, left: Option<i32>, behind: Option<i32>, right: i32) -> Option<FoldedSum> {
+        let add = op == BinOp::Plus;
+        if let Some(l) = left {
+            let sum = if add { l.checked_add(right) } else { l.checked_sub(right) };
+            if let Some(sum) = sum {
+                return Some(FoldedSum::Literal(sum));
+            }
+        }
+        if !add {
             return None;
         }
+        if right < 0 {
+            return right.checked_neg().map(FoldedSum::Less);
+        }
+        behind?.checked_add(right).map(FoldedSum::More)
+    }
+
+    /// `fold_sum` over the tree in use. Cost: O(1).
+    fn folded_sum(op: BinOp, left: Expr, right: Expr, j: &mut JsArena) -> Option<Expr> {
         let ExprKind::Number(n) = j.ek(right) else {
             return None;
         };
-        let Number::Int { i, c } = j.number(n).clone() else {
+        let Number::Int { i, c } = *j.number(n) else {
             return None;
         };
-        if i >= 0 {
-            return None;
-        }
-        let positive_n = j.number_id(Number::Int {
-            i: i.wrapping_neg(),
-            c,
-        });
-        let positive = j.expr_with(ExprKind::Number(positive_n), j.expr_cold(right));
-        Some(j.expr(ExprKind::Bin(BinOp::Minus, left, positive)))
+        let inner = match j.ek(left) {
+            ExprKind::Bin(BinOp::Plus, a, k) => int_of(j, k).map(|k| (a, k)),
+            _ => None,
+        };
+        Some(match fold_sum(op, int_of(j, left), inner.map(|(_, k)| k), i)? {
+            FoldedSum::Literal(sum) => int(sum, j),
+            FoldedSum::Less(i) => {
+                let n = j.number_id(Number::Int { i, c });
+                let positive = j.expr_with(ExprKind::Number(n), j.expr_cold(right));
+                j.expr(ExprKind::Bin(BinOp::Minus, left, positive))
+            }
+            FoldedSum::More(sum) => {
+                let sum = int(sum, j);
+                j.expr(ExprKind::Bin(BinOp::Plus, inner?.0, sum))
+            }
+        })
     }
 
     fn expression_branch_is_not_empty(j: &JsArena, expr: Expr) -> bool {

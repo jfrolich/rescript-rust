@@ -39,7 +39,13 @@ fn test_binary_expression() {
     let right = JE::number(Number::int(2), &mut j);
     let expr = JE::bin(BinOp::Plus, left, right, &mut j);
 
-    expect_dump!(dump::expr(&j, expr), "Plus(1, 2)");
+    // `float_add` (js_exp_make.ml:1600).
+    expect_dump!(dump::expr(&j, expr), "3");
+
+    let left = JE::var(Ident::create_local("x"), &mut j);
+    let right = JE::number(Number::int(2), &mut j);
+    let expr = JE::bin(BinOp::Plus, left, right, &mut j);
+    expect_dump!(dump::expr(&j, expr), "Plus(x, 2)");
 }
 
 #[test]
