@@ -474,7 +474,7 @@ pub(super) fn callee<'s, 'a>(callee: &'s Expression<'a>) -> Option<&'s Expressio
 }
 
 /// Takes the span of every node away.
-struct NoSpans;
+pub(super) struct NoSpans;
 impl oxc_ast_visit::VisitMut<'_> for NoSpans {
     fn visit_span(&mut self, span: &mut oxc_span::Span) {
         *span = SPAN;

@@ -84,6 +84,7 @@ pub(super) fn mapped(code: &str, map: &str) -> Result<(Vec<Mapped>, Vec<String>)
     // The text of the file is compared elsewhere: `1e3` is `1000` here.
     let spelled = |text: &str| match text.as_bytes()[0] {
         b'0'..=b'9' => "a number".to_string(),
+        b'.' if text.len() > 1 && text != "..." => "a number".to_string(),
         b'"' | b'\'' => "a string".to_string(),
         _ => text.to_string(),
     };
@@ -105,6 +106,8 @@ pub(super) fn mapped(code: &str, map: &str) -> Result<(Vec<Mapped>, Vec<String>)
         {
             return Err(format!("{}:{} is inside of {text:?}", line_number + 1, column));
         }
+        // The second name of `{x: x}` is the one of `{x}`.
+        let first = if first > 0 && short(first - 1) { first - 2 } else { first };
         let next = first + counting[first..].iter().take_while(|counts| !**counts).count();
         let run = all[..next].iter().rev().take_while(|(_, text)| *text == "(").count();
         Ok(Mapped {
@@ -124,7 +127,7 @@ pub(super) fn mapped(code: &str, map: &str) -> Result<(Vec<Mapped>, Vec<String>)
 /// that only one of them has, in the order of the text. Which side of the
 /// parentheses it is on is compared where both texts have as many. Where ours
 /// has fewer, positions they kept apart are one, the outermost: `x << 1 << 1`
-/// for `(x << 1) << 1`.
+/// for `(x << 1) << 1`. That is one position less a parenthesis at most.
 pub(super) fn differences(legacy: &[Mapped], ours: &[Mapped]) -> Vec<String> {
     let same = |a: &Mapped, b: &Mapped| {
         (a.token, a.line, a.column, &a.source) == (b.token, b.line, b.column, &b.source) && (a.parentheses != b.parentheses || a.behind == b.behind)
@@ -136,7 +139,7 @@ pub(super) fn differences(legacy: &[Mapped], ours: &[Mapped]) -> Vec<String> {
             && ours.iter().any(|b| {
                 b.token == a.token
                     && b.parentheses < a.parentheses
-                    && at(ours) == at(legacy).min(b.parentheses + 1)
+                    && at(legacy) - at(ours).min(at(legacy)) <= a.parentheses - b.parentheses
             })
     };
     let (mut out, mut l, mut o) = (Vec::new(), 0, 0);

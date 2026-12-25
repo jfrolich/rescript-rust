@@ -100,6 +100,18 @@ impl Spans {
         let start = (rows.len() + joined.ends.len() - 1) as u32 * 3;
         Span::new(start, start + 2)
     }
+    /// Another span of the position `span` has: `oxc_codegen` leaves out a
+    /// mapping whose span is that of the one before. At most once a span, which
+    /// is then in no chain of [`Spans::join`]. O(1).
+    pub fn again(&self, span: Span) -> Span {
+        let rows = self.rows.borrow();
+        let mut joined = self.joined.borrow_mut();
+        joined.marks.push((rows[span.start as usize / 3], 0));
+        let end = joined.marks.len() as u32;
+        joined.ends.push(end);
+        let start = (rows.len() + joined.ends.len() - 1) as u32 * 3;
+        Span::new(start, start + 2)
+    }
     pub fn source_text(&self) -> String {
         "  \n".repeat(self.rows.borrow().len() + self.joined.borrow().ends.len())
     }

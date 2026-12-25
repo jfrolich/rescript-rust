@@ -204,6 +204,9 @@ impl<'a> Walk<'_, 'a> {
                     // Behind the comment (js_dump.ml:564).
                     Expression::CallExpression(e) if e.pure => bytes + PURE,
                     Expression::NewExpression(e) if e.pure => bytes + PURE,
+                    // As an operand it has its parentheses from its own
+                    // level (js_dump.ml:1012), and not from the statement.
+                    Expression::ObjectExpression(_) if place.precedence > Precedence::Comma => 0,
                     Expression::ObjectExpression(_) | Expression::FunctionExpression(_) | Expression::ArrowFunctionExpression(_) => bytes,
                     _ => 0,
                 };
@@ -370,6 +373,12 @@ impl<'a> Walk<'_, 'a> {
     }
 
     fn element(&mut self, element: &mut JSXElement<'a>) {
+        if let Some(closing) = &mut element.closing_element
+            && let Some(name) = first_name(&mut closing.name)
+            && name.span != SPAN
+        {
+            name.span = self.spans.again(name.span);
+        }
         for attribute in &mut element.opening_element.attributes {
             match attribute {
                 JSXAttributeItem::SpreadAttribute(spread) => self.value(&mut spread.argument, Precedence::Comma),
@@ -532,6 +541,22 @@ impl<'a> Walk<'_, 'a> {
 /// parentheses because of `by_in` or of its place: what [`step`] says of it.
 fn step_wraps(by_in: bool, place: Place, own: Precedence) -> bool {
     by_in || place.precedence >= own
+}
+
+/// The variable the name of an element begins with. One step per member.
+fn first_name<'e, 'a>(name: &'e mut JSXElementName<'a>) -> Option<&'e mut IdentifierReference<'a>> {
+    let mut member = match name {
+        JSXElementName::IdentifierReference(name) => return Some(name),
+        JSXElementName::MemberExpression(member) => member,
+        _ => return None,
+    };
+    loop {
+        match &mut member.object {
+            JSXMemberExpressionObject::IdentifierReference(name) => return Some(name),
+            JSXMemberExpressionObject::MemberExpression(inner) => member = inner,
+            JSXMemberExpressionObject::ThisExpression(_) => return None,
+        }
+    }
 }
 
 /// Where the position of a node is until it is given to its token. O(1).
