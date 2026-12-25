@@ -72,12 +72,14 @@ impl<'a> Walker<'a> {
     /// `type_binding` (compiler/ml/typecore.ml:5164-5175): a `let` that is an
     /// item. Its variables are bound in the current scope, and
     /// `WalkState::weak` is set when one of its types is not closed. The cost of
-    /// [`Walker::enter_let`], and one walk of the types of an expansive binding.
+    /// [`Walker::enter_let`], and when a body is expansive one walk of the types of
+    /// the item's patterns, each node once.
     pub fn value_item(&mut self, bindings: &'a [ValueBinding]) -> Result<(), Stop> {
         self.annot.st.vars.reset(self.annot.c.g.level);
         let base = self.w.values.len();
         let pool = self.w.pats.rows.len();
         self.open_bindings(bindings)?;
+        let end = self.w.pats.rows.len();
         for (at, binding) in bindings.iter().enumerate() {
             let ty = self.body_type(base, at);
             let body = self.expression(binding.pvb_expr, START.expect(ty))?;
@@ -90,10 +92,8 @@ impl<'a> Walker<'a> {
         // Every variable was generalized but those `generalize_expansive`
         // lowered.
         if flags & NONEXPANSIVE == 0 {
-            for at in pool..self.w.pats.rows.len() {
-                let ty = self.w.pats.rows[at].ty;
-                self.w.weak = self.w.weak || !self.annot.c.closed_schema(ty);
-            }
+            let types = self.w.pats.rows[pool..end].iter().map(|pat| pat.ty);
+            self.w.weak = self.w.weak || !self.annot.c.closed_schema(types);
         }
         let bound = &self.w.variables[variables as usize..];
         self.w.exports.extend_from_slice(bound);
@@ -222,19 +222,21 @@ impl<'a> Walker<'a> {
     /// is left, `generalize_expansive` of the patterns whose body is expansive,
     /// then `generalize` of all. Whether every body is [`NONEXPANSIVE`].
     ///
-    /// Cost: the walks over the types; no step of its own.
+    /// Cost: the walks over the types, a node of several patterns once; no step of
+    /// its own.
     fn close_bindings(&mut self, base: usize, count: usize) -> u32 {
         self.annot.c.g.end_def();
         let first = self.w.values[base + 1];
         let mut flags = NONEXPANSIVE;
         let mut start = first;
+        let generation = self.annot.c.begin_expansive();
         for at in base + 2..base + 2 + count {
             let end = (self.w.values[at] & !EXPANSIVE) + 1;
             if self.w.values[at] & EXPANSIVE != 0 {
                 flags = 0;
                 for pat in start..end {
                     let ty = self.w.pats.rows[pat as usize].ty;
-                    self.annot.c.generalize_expansive(ty);
+                    self.annot.c.generalize_expansive_in(generation, ty);
                 }
             }
             start = end;

@@ -711,6 +711,7 @@ impl<'a> Walker<'a> {
     /// (compiler/ml/typecore.ml:2676). A type that is not generic is itself. The
     /// first use of a generic one is a copy, 1 step a node; the second captures a
     /// template, and it and those after it are instances of that (decision 83).
+    /// No template is captured while a speculation is open: such a use is a copy.
     /// After a member entered a set of GADT instances a use is always a copy:
     /// the copy of a member is a member (compiler/ml/ctype.ml:747-760).
     pub fn use_scheme(&mut self, index: u32) -> Ty {
@@ -726,6 +727,9 @@ impl<'a> Walker<'a> {
                 self.w.schemes[index as usize].template = COPIED;
                 return c.copy(ty);
             }
+            // A template lives as long as the unit, what a speculation wrote
+            // does not: its external nodes would be those of the attempt.
+            COPIED if c.g.speculation_depth != 0 => return c.copy(ty),
             COPIED => {
                 let captured = c.g.capture(ty);
                 self.w.schemes[index as usize].template = self.w.templates.len() as u32;

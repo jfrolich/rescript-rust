@@ -222,7 +222,8 @@ impl<'a> Walker<'a> {
             }
             (1, None) => {
                 self.pop_frame();
-                self.result(open.node, open.walk, child, NONE)
+                let flags = child.flags & NONEXPANSIVE;
+                self.result(open.node, open.walk, Typed { flags, ..child }, NONE)
             }
             (1, Some(second)) => {
                 self.w.values.push(child.ty.0);
@@ -238,7 +239,7 @@ impl<'a> Walker<'a> {
             (_, second) => {
                 let base = open.base as usize;
                 let ty = Ty(self.w.values[base]);
-                let flags = child.flags & self.w.values[base + 1];
+                let flags = child.flags & self.w.values[base + 1] & NONEXPANSIVE;
                 self.unify_exp(second.expect("a second branch"), child.ty, ty)?;
                 self.pop_frame();
                 Ok(self.done(open.node, Typed { ty, flags }, NONE))
@@ -246,7 +247,6 @@ impl<'a> Walker<'a> {
         }
     }
 
-    /// `type_function` (compiler/ml/typecore.ml:3888-4250) for parameters
     /// `Pexp_constraint` (compiler/ml/typecore.ml:3541-3565): the annotation is
     /// translated one level up and its structure generalized. The expression is
     /// expected to have it, and is then unified with one instance; the answer is
@@ -298,6 +298,7 @@ impl<'a> Walker<'a> {
         self.result(frame.node, frame.walk, Typed { ty, flags }, NONE)
     }
 
+    /// `type_function` (compiler/ml/typecore.ml:3888-4250) for parameters
     /// without label and default.
     ///
     /// Slots: the arrow the expected type was committed to ([`NONE`] when none

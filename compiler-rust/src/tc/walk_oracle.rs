@@ -546,7 +546,11 @@ pub(crate) fn generate(seed: u64, around: Around) -> Vec<Item> {
             continue;
         }
         if rng.below(4) == 0 {
-            items.push(Item::Let(vec![(Some(5), protocol(&mut rng))]));
+            let body = match around {
+                Around::Library | Around::Opened if rng.below(2) == 0 => around_a_field(&mut rng),
+                _ => protocol(&mut rng),
+            };
+            items.push(Item::Let(vec![(bare(Some(5)), body)]));
             known.push((5, None));
             continue;
         }
@@ -565,13 +569,13 @@ fn write_pattern(out: &mut String, pattern: P) {
         }
         None => out.push('_'),
     }
+    if let Some(of) = pattern.of {
+        let _ = write!(out, ": {of}");
+    }
 }
 
 fn write_bindings(out: &mut String, bindings: &[(P, E)]) {
     for (at, (name, body)) in bindings.iter().enumerate() {
-    if let Some(of) = pattern.of {
-        let _ = write!(out, ": {of}");
-    }
         out.push_str(if at == 0 { "let " } else { " and " });
         write_pattern(out, *name);
         out.push_str(" = ");
@@ -613,10 +617,6 @@ fn write_expression(out: &mut String, e: &E) {
             }
             out.push_str(if *partial { ", ...)" } else { ")" });
         }
-        E::Braces(inner) => {
-            out.push('{');
-            write_expression(out, inner);
-            out.push('}');
         E::Typed(inner, of) => {
             // What is written in parentheses of its own cannot stand here:
             // `((e: t): t)` is no syntax.
@@ -637,6 +637,10 @@ fn write_expression(out: &mut String, e: &E) {
             }
             out.push_str(")}");
         }
+        E::Braces(inner) => {
+            out.push('{');
+            write_expression(out, inner);
+            out.push('}');
         }
         E::If(false, parts) => {
             for (before, part) in ["((", ") ? (", ") : ("].into_iter().zip(&**parts) {
@@ -692,21 +696,17 @@ fn smaller(e: &E) -> Vec<E> {
     match e {
         E::Constant(_) | E::Name(_) | E::Outside(_) => {}
         E::Braces(inner) => out.extend(boxed(inner, &E::Braces)),
+        E::Typed(inner, of) => out.extend(boxed(inner, &|inner| E::Typed(inner, of))),
         E::If(form, parts) => {
             out.extend(parts.iter().cloned());
             for at in 0..parts.len() {
                 for part in smaller(&parts[at]) {
-        E::Typed(inner, of) => out.extend(boxed(inner, &|inner| E::Typed(inner, of))),
                     let mut parts = parts.clone();
                     parts[at] = part;
                     out.push(E::If(*form, parts));
                 }
             }
         }
-        E::When(parts) => {
-            out.extend(parts.iter().cloned());
-            for at in 0..parts.len() {
-                for part in smaller(&parts[at]) {
         E::Field(parts) => {
             out.extend(parts.iter().cloned());
             for at in 0..parts.len() {
@@ -717,6 +717,10 @@ fn smaller(e: &E) -> Vec<E> {
                 }
             }
         }
+        E::When(parts) => {
+            out.extend(parts.iter().cloned());
+            for at in 0..parts.len() {
+                for part in smaller(&parts[at]) {
                     let mut parts = parts.clone();
                     parts[at] = part;
                     out.push(E::When(parts));
@@ -730,10 +734,6 @@ fn smaller(e: &E) -> Vec<E> {
                 params.remove(at);
                 out.push(E::Function(params, body.clone()));
             }
-        }
-        E::Let(bindings, below) => {
-            out.extend(boxed(below, &|below| E::Let(bindings.clone(), below)));
-            out.extend(bindings.iter().map(|(_, body)| body.clone()));
             for at in 0..params.len() {
                 if params[at].of.is_some() {
                     let mut params = params.clone();
@@ -741,6 +741,10 @@ fn smaller(e: &E) -> Vec<E> {
                     out.push(E::Function(params, body.clone()));
                 }
             }
+        }
+        E::Let(bindings, below) => {
+            out.extend(boxed(below, &|below| E::Let(bindings.clone(), below)));
+            out.extend(bindings.iter().map(|(_, body)| body.clone()));
             for bindings in smaller_bindings(bindings) {
                 out.push(E::Let(bindings, below.clone()));
             }
@@ -773,15 +777,15 @@ fn smaller_bindings(bindings: &[(P, E)]) -> Vec<Vec<(P, E)>> {
             bindings.remove(at);
             out.push(bindings);
         }
-        for body in smaller(&bindings[at].1) {
-            let mut bindings = bindings.to_vec();
-            bindings[at].1 = body;
-            out.push(bindings);
         if bindings[at].0.of.is_some() {
             let mut bindings = bindings.to_vec();
             bindings[at].0.of = None;
             out.push(bindings);
         }
+        for body in smaller(&bindings[at].1) {
+            let mut bindings = bindings.to_vec();
+            bindings[at].1 = body;
+            out.push(bindings);
         }
     }
     out
@@ -870,11 +874,11 @@ pub(crate) fn new_values_opening(
 /// The same of a unit, which the worker has forgotten afterwards but for
 /// `WalkState::error`.
 pub(crate) fn new_values_of(side: &mut NewSide, unit: &Unit<'_>, ways: Ways) -> Verdict {
+    side.worker.w.error = None;
     side.worker.w.always_expect = ways.always_expect;
     side.worker.w.assume_total = true;
     side.worker.scopes.number_values = ways.number_values;
     let result = side.worker.walk(unit, &mut side.units);
-    side.worker.w.error = None;
     let verdict = match result {
         Ok(()) => {
             let mut lines = Vec::new();
