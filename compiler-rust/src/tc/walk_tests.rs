@@ -1170,7 +1170,7 @@ fn the_errors_of_a_call_have_ocamls_place() {
 /// (`walk::rows::CallRow`); the others have none.
 #[test]
 fn the_rows_of_a_call() {
-    use super::walk::rows::{DEFAULTED, OMITTED};
+    use super::walk::rows::{DEFAULTED, OMITTED, WRAPPED};
     for (body, rows) in [
         ("f => {let _ = f(~a=1, ~b=2); f(~a=1, ~b=2)}", vec![]),
         ("f => {let _ = f(~a=1, ~b=2); f(~b=1, ~a=2)}", vec![vec![1, 0]]),
@@ -1178,6 +1178,7 @@ fn the_rows_of_a_call() {
         ("f => {let _ = f(~a=1, ~b=2); f(~b=1, ...)}", vec![vec![OMITTED, 0]]),
         ("(f, y) => {let _ = f(~a=?y, 1); f(1)}", vec![vec![DEFAULTED, 0]]),
         ("(f, y) => {let _ = f(~a=?y, 1, ~c=?y); f(1)}", vec![vec![DEFAULTED, 0, DEFAULTED]]),
+        ("(f, y) => {let _ = f(~a=?y, 1); f(~a=1, 1)}", vec![vec![WRAPPED, 1]]),
     ] {
         let text = format!("let h = {body}");
         let (arena, structure) = parsed(&text);
