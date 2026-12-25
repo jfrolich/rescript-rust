@@ -19,11 +19,12 @@
 //! is immutable, so those changes are recorded here, per node, and every
 //! read goes through [`Graph::desc`].
 
-use crate::tc::graph::{ARROW, CONSTR, NONE, Node, TUPLE, VAR};
+use crate::tc::graph::{ARROW, CONSTR, NONE, Node, TUPLE, Ty, VAR};
 use crate::tc::segment::{
     EXTENDED, ExtraDescriptor, IdentRow, LongidentRow, PathRow, Range, RowFieldKind, SchemeRoot,
     Segment, SignaturePools,
 };
+use crate::tc::template::{Child, child};
 
 /// Template reference flag of a node relative to its template's first node
 /// (tc/template.rs `Template`).
@@ -349,19 +350,18 @@ impl<'s> View<'s> {
         }
     }
 
-    /// O(1): resolve a child reference of a node of `owner`. In a template a
-    /// reference without bit 30 indexes `template_externals`, which hold
-    /// shared nodes; a shared node's references are shared nodes.
+    /// O(1): resolve a child reference of a node of `owner`
+    /// (tc/template.rs `child`); a shared node's references are shared nodes.
     fn resolve(&self, owner: u32, reference: u32) -> N {
-        if owner == NONE {
-            N(reference)
-        } else if reference & RELATIVE != 0 {
-            let template = self.seg.templates[owner as usize];
-            N(self.seg.publication_node(
-                self.shared + template.nodes + (reference & !RELATIVE),
-            ))
-        } else {
-            N(self.seg.template_externals[reference as usize].0)
+        match child(Ty(reference)) {
+            _ if owner == NONE => N(reference),
+            Child::Own(offset) => {
+                let template = self.seg.templates[owner as usize];
+                N(self
+                    .seg
+                    .publication_node(self.shared + template.nodes + offset))
+            }
+            Child::Shared(row) => N(row.node(&self.seg.template_externals).0),
         }
     }
 

@@ -6,9 +6,10 @@ pub mod from_old;
 
 pub mod to_old;
 
-// The fork of R5c calls it (CHECKER_REWRITE.md 10.24).
+// The expressions of a unit will ask for both (CHECKER_REWRITE.md 10.24).
 #[allow(dead_code)]
 pub(crate) mod members;
+pub(crate) mod rows;
 #[allow(dead_code)]
 pub(crate) mod types;
 
