@@ -15007,6 +15007,38 @@ An idea for the tuning pass of the core, not measured: `Binders::push` writes si
 its own test for room and its own length; one reservation for all six, or a row of the fields that are written
 together, does it once.
 
+*On units of the application* (25 December, commit 295cbfc12b). An optimized build runs both checkers over
+the application and counts the retired instructions of the thread round each stage, on units
+already read once. Each figure is the least of three runs of five rounds, less what the counter
+itself costs. The new checker checks 1,043 units to their end, with the runtime; all have today's verdict
+and today's published signature. 985 of them are the application's with its dependencies:
+25,981 lines, 4.19% of its lines. They are the simple units, and nothing here is extrapolated
+to the others.
+
+Instructions a line, weighted by lines. *Today* is contexts, check, and what waits for the end of the
+unit; *new* is check, end of the unit, and warnings.
+
+| Lines of the unit | units | lines | today | of it contexts | today, publication | new | new, publication | new / today | median unit, new | median ratio | 90th |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| all | 985 | 25,981 | 48,812 | 4,256 | 2,079 | 11,944 | 1,569 | 0.245 | 14,540 | 0.217 | 0.294 |
+| 1 to 9 | 384 | 1,582 | 150,592 | 27,243 | 8,444 | 39,879 | 7,256 | 0.265 | 46,930 | 0.279 | 0.304 |
+| 10 to 49 | 520 | 11,930 | 60,140 | 4,892 | 2,450 | 14,156 | 1,869 | 0.235 | 12,048 | 0.215 | 0.280 |
+| 50 to 99 | 59 | 3,991 | 41,144 | 1,666 | 1,751 | 10,284 | 1,101 | 0.250 | 7,212 | 0.244 | 0.283 |
+| 100 to 299 | 16 | 2,881 | 32,484 | 606 | 1,444 | 8,097 | 828 | 0.249 | 6,768 | 0.246 | 0.263 |
+| 300 and more | 6 | 5,597 | 9,769 | 128 | 50 | 2,496 | 40 | 0.255 | 2,476 | 0.263 | 0.272 |
+
+- *First use*, in neither column: today 2,724; new 1,800. The bridge converts the signatures of the
+  units read (2,387) and makes today's environment to find them (1,976, at every check).
+- *With everything a build pays once*: today 53,615; new 15,313, and 4,364 for the bridge. The
+  typed tree the bridge makes for the lowering is not in it, so this decides nothing about R5c.
+- *Derived items* are 19% of the lines and 51% of the new checker's instructions: 345 units with
+  them take 32,429 a line (today 116,101), the 640 others 7,162 (today 33,104).
+- The average hides the mix. Six long units with little in them are 22% of the lines. Without them
+  the others take about 14,500 a line.
+- The budget of these parts in 7.1 is 11,300 a line of the whole application. These units have another mix, so
+  7.1 keeps its figures.
+- Today's publication was counted once a unit and not repeated: it is less exact than the rest.
+
 *Decided on these figures.*
 
 - One string a text in the parser's arena is a candidate for after R8c, not before. It
