@@ -683,6 +683,12 @@ mod tests {
             let out = state.probe(Cx::returning(), root).unwrap();
             state.realize(Cx::returning(), out);
             made.push(((state.source.nodes.len() - before) as u32, 1 << depth));
+            // What is known of a variable is kept with the first of its copies.
+            let origins: std::collections::HashSet<_> = (0..state.idents.len())
+                .filter(|&var| state.idents[var] == y)
+                .map(|var| state.arena.vars.j_origin[var])
+                .collect();
+            assert_eq!(origins.len(), 1);
         }
         println!("source nodes copied, places of the innermost default: {made:?}");
         for (nodes, places) in made {
