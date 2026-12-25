@@ -886,6 +886,28 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         self.statements.append(first, second, value)
     }
 
+    /// `append_output` (compiler/core/js_output.ml:119) of the bindings
+    /// `first` and their body. Behind finished bindings the value is
+    /// `undefined`, but for the export block of a unit, which the exports are
+    /// read from. Cost: that of `append_outputs`, and of `export_block` behind
+    /// finished bindings.
+    fn append_body(&mut self, cx: Cx, first: Out<B>, mut body: Out<B>) -> Out<B> {
+        let value = body.value.take();
+        if first.finished != Finished::True || !matches!(cx.cont, Cont::Value(_)) {
+            return self.append_outputs(first, body, value);
+        }
+        let value = match value {
+            Some(value) if self.export_block(&value).is_some() => value,
+            value => {
+                if let Some(value) = value { self.js.release(&mut self.arena, value); }
+                self.js.undefined(&mut self.arena, false)
+            }
+        };
+        let mut out = self.append_outputs(first, body, None);
+        out.value = Some(value);
+        out
+    }
+
     /// N1: C:663 compile_deps_program_in_arena, the unit: the last value is
     /// read for the exports (`export.rs`). Cost: that of `extract_exports`
     /// and of `finish`.

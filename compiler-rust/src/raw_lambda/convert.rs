@@ -5434,13 +5434,17 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
     /// Structure:
     ///   Lstaticcatch(
     ///     Ltrywith(
-    ///       Lstaticraise(static_id, [scrut_value]),
+    ///       Lstaticraise(static_id, values),
     ///       exn_id,
     ///       for_trywith(exn_id, exn_cases)
     ///     ),
-    ///     (static_id, [val_id]),
-    ///     for_function(val_id, normal_cases)
+    ///     (static_id, val_ids),
+    ///     the match of normal_cases on val_ids
     ///   )
+    ///
+    /// The values are the components of a tuple, or the one scrutinee.
+    /// Cost: one conversion of the scrutinee and of each case, and the two
+    /// matches.
     fn compile_match_with_exceptions_raw(
         &mut self,
         loc: LocIdx,
@@ -5451,75 +5455,57 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         exn_id: Ident,
     ) -> RawLambda {
         let rb = self.b;
-        let val_id = self.name_pattern_ident("val", cases);
+        // translcore.ml:1956-1960: a tuple is no block, each component is a
+        // value of its own.
+        let components: &[_] = match &scrut.exp_desc {
+            ExpressionDesc::Texp_tuple(components) => self.ta.expr_list(*components),
+            _ => &[],
+        };
+        let val_ids: Vec<Ident> = if components.is_empty() {
+            vec![self.name_pattern_ident("val", cases)]
+        } else {
+            components.iter().map(|_| self.name_pattern_ident("val", &[])).collect()
+        };
 
         // OCaml evaluates the `static_catch [transl_exp arg] ...` scrutinee
         // before Matching.for_trywith builds the exception handler
         // (translcore.ml:1266-1271). In particular, value-path normalization
         // may force a persistent ps_sig and allocate its substituted binders
         // before Matching allocates extension-switch temporaries.
-        let scrut_lam = self.convert_expr_raw(scrut);
+        let values: Vec<RawLambda> = if components.is_empty() {
+            vec![self.convert_expr_raw(scrut)]
+        } else {
+            components.iter().map(|&component| self.convert_expr_raw(self.ta.expr(component))).collect()
+        };
 
         // Compile the exception handler: matching on the exception.
         let exn_handler = self.compile_trywith_handler_raw(&exn_id, exn_cases);
         let (exn_id, exn_handler) = self.pack_trywith_exn(exn_id, exn_handler);
 
-        // Compile normal cases with val_id as the scrutinee
-        let normal_handler = {
-            // Note: do NOT allocate a raise_count here for Partial matches.
-            // compile_matching allocates its own raise_num internally.
-            let pat_act_list = self.cases_to_pat_act_list(cases);
-            let loc_for_handler = self.loc(loc);
-            let node_loc = self.lam_loc(loc);
-            let fname = self.basename_for_loc(loc_for_handler);
-            let arena = self.arena;
-            let handler_fun = || {
-                arena.require_locations();
-                let line = loc_for_handler.loc_start.line;
-                let char_pos = loc_for_handler.loc_start.column();
-                let match_failure_ident =
-                    predef_exception_ident("Match_failure", PREDEF_MATCH_FAILURE_STAMP);
-                let exn = rb.global_module(match_failure_ident);
-                let payload = rb.const_(Constant::Block {
-                    tag_info: Box::new(TagInfo::Tuple),
-                    elements: vec![
-                        Constant::const_string(&fname),
-                        Constant::int(line),
-                        Constant::int(char_pos),
-                    ],
-                });
-                rb.prim(
-                    Primitive::Praise,
-                    &[rb.prim(
-                        Primitive::Pmakeblock(TagInfo::Extension, Mutable::Immutable),
-                        &[exn, payload],
-                        node_loc,
-                    )],
-                    node_loc,
-                )
-            };
+        // Compile normal cases with the values as the scrutinee. No exit is
+        // numbered here for a partial match: matching numbers its own.
+        let pat_act_list = self.cases_to_pat_act_list(cases);
+        let mut scrutinees: Vec<RawLambda> = val_ids.iter().map(|&id| rb.var(id)).collect();
+        let normal_handler = if components.is_empty() {
             let store = full_matching::PatStore::default();
             let pa = full_matching::PatArena::new(self.type_ctx, self.ta, &store);
-            self.compile_matching_with_synced_stamps(
-                &pa,
-                handler_fun,
-                rb.var(val_id),
-                pat_act_list,
-                partial,
-            )
+            let scrutinee = scrutinees.pop().expect("one value");
+            self.matching_of(&pa, loc, scrutinee, pat_act_list, partial)
+        } else {
+            self.for_multiple_match_with_synced_stamps(loc, scrutinees, pat_act_list, partial)
         };
 
         // Build the structure:
         // Lstaticcatch(
-        //   Ltrywith(Lstaticraise(id, [scrut_value]), exn_id, exn_handler),
-        //   (id, [val_id]),
+        //   Ltrywith(Lstaticraise(id, values), exn_id, exn_handler),
+        //   (id, val_ids),
         //   normal_handler
         // )
         let static_exception_id = self.next_negative_raise_count();
 
-        let try_body = rb.static_raise(static_exception_id, &[scrut_lam]);
+        let try_body = rb.static_raise(static_exception_id, &values);
         let try_with = rb.try_with(try_body, exn_id, exn_handler);
-        rb.static_catch(try_with, static_exception_id, &[val_id], normal_handler)
+        rb.static_catch(try_with, static_exception_id, &val_ids, normal_handler)
     }
 
     /// Compile try-with exception handler from exception cases.

@@ -59,6 +59,11 @@ pub(crate) struct UntaggedEmit<'m, 'e> {
     fallback_blocks: Vec<(bool, Block)>,
 }
 
+/// Whether the clause is the default action. O(1).
+fn is_fallback(plan: &Plan<Lam>, clause: &UntaggedClause<Lam>) -> bool {
+    matches!(clause, UntaggedClause::Body(body) if matches!(plan.tree(*body), Tree::Fallback))
+}
+
 fn block_last_is_return_throw_or_continue(j: &JsArena, block: &[Stmt]) -> bool {
     matches!(
         block.last().map(|stmt| j.sk(*stmt)),
@@ -377,6 +382,8 @@ impl LambdaCompiler {
             }
             Tree::SwitchValue(clauses, default) => self.with_switch_depth(|this| {
                 let default = this.emit_untagged_tree(a, emit, *default);
+                let shares = plan.value_clauses(*clauses).iter().any(|(_, clause)| is_fallback(plan, clause));
+                let default = this.default_beside_fallback(emit, default, shares);
                 let default = (!default.is_empty()).then(|| this.j.stmt_list(&default));
                 let clauses = plan
                     .value_clauses(*clauses)
@@ -400,6 +407,8 @@ impl LambdaCompiler {
             }
             Tree::SwitchTypeof(clauses, default) => self.with_switch_depth(|this| {
                 let default = this.emit_untagged_tree(a, emit, *default);
+                let shares = plan.typeof_clauses(*clauses).iter().any(|(_, clause)| is_fallback(plan, clause));
+                let default = this.default_beside_fallback(emit, default, shares);
                 let clauses = plan
                     .typeof_clauses(*clauses)
                     .iter()
@@ -415,6 +424,49 @@ impl LambdaCompiler {
                 vec![JS::string_switch(expr, clauses, Some(default), &mut this.j)]
             }),
         }
+    }
+
+    /// The variables `block` declares in the scope it is printed in: a block
+    /// in it has no braces. One step per statement.
+    fn declared_in_scope(&self, block: &[Stmt]) -> Vec<Ident> {
+        let mut declared = Vec::new();
+        let mut work: Vec<Stmt> = block.to_vec();
+        while let Some(statement) = work.pop() {
+            match self.j.sk(statement) {
+                StmtKind::Variable(id) => declared.push(self.j.var(id).ident),
+                StmtKind::Block(inner) => work.extend_from_slice(self.j.stmts(inner)),
+                _ => {}
+            }
+        }
+        declared
+    }
+
+    /// The default of a `switch`, of which another clause is the default
+    /// action when `shares`. All clauses are one scope: when that action
+    /// declares a variable and the default is `if (test) { ..; throw }` and
+    /// then the action again, the variable is declared twice and the module
+    /// does not load. The `else` is kept then. OCaml writes such a module
+    /// (THREE_TREES 11.4). O(1) unless `shares`; then one step per statement
+    /// of the default and of the action, and one per pair of variables they
+    /// declare.
+    fn default_beside_fallback(&mut self, emit: &UntaggedEmit<'_, '_>, default: Block, shares: bool) -> Block {
+        let Some((_, action)) = emit.fallback_blocks.iter().find(|(in_switch, _)| shares && *in_switch) else {
+            return default;
+        };
+        let opened = JS::unnest_block(default.clone(), &self.j);
+        let [guard, rest @ ..] = opened.as_slice() else { return default };
+        let StmtKind::If(test, then_, else_) = self.j.sk(*guard) else { return default };
+        let of_action = self.declared_in_scope(action);
+        if rest.is_empty()
+            || !self.j.stmts(else_).is_empty()
+            || !block_last_is_return_throw_or_continue(&self.j, self.j.stmts(then_))
+            || of_action.is_empty()
+            || !self.declared_in_scope(rest).iter().any(|id| of_action.iter().any(|other| other.same(id)))
+        {
+            return default;
+        }
+        let then_ = self.j.block_vec(then_);
+        vec![JS::raw_if(test, &then_, rest, &mut self.j)]
     }
 
     fn emit_untagged_clause(

@@ -9194,6 +9194,25 @@ compiler from the source shown; `ext` and `later` are externals.
    let x = Primitive_option.foo()
    let y = switch find() { | Some(v) => v | None => None }
    ```
+13. *The default action of an unboxed variant in two clauses of one `switch`.*
+   One clause is the action, the default is an `if` that ends in a jump and then
+   the action again. OCaml drops the `else` there, so a variable of the action
+   is declared twice in the scope of the `switch` ("Identifier 'match' has
+   already been declared"). Both lowerings keep the `else` when, and only when,
+   the two clauses declare the same variable
+   (`tests/tests/src/untagged_default_scope_test.res`).
+
+   ```rescript
+   @unboxed type v = N(int) | T(string) | B(bool) | D(Date.t) | A(array<int>)
+   let f = (x, y: unit => v) => {
+     let r = switch x {
+     | T(_) => 1
+     | D(_) => throw(Not_found)
+     | _ => switch y() { | T(_) => 3 | N(_) => 4 | _ => 5 }
+     }
+     r + 1
+   }
+   ```
 
 #### T6: accepted departures where OCaml's program runs
 

@@ -7,6 +7,7 @@ use crate::bir::{CaseKey, ClauseMeta};
 use crate::bir::untagged_plan::{self as dispatch, Clause, StoredTest as Test, TestId, Tree, TreeId};
 use crate::lambda::{SwitchCaseTag, SwitchDispatch, SwitchKey};
 use crate::types::VariantConstructorCase as Case;
+use smallvec::SmallVec;
 
 #[derive(Clone, Copy)]
 pub(super) struct Untagged(pub u32);
@@ -866,7 +867,14 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     }
 
     /// V: emit_untagged_clause. O(1) control/exit facts, plus one list transfer.
-    fn untagged_clause(&mut self, p: &Plan<B::S, B::E>, out: Output) -> (B::S, ClauseMeta) {
+    /// Adds the variables that a clause of the default action declares to
+    /// `declared`, when it is given: one read per statement of the clause.
+    fn untagged_clause(
+        &mut self,
+        p: &Plan<B::S, B::E>,
+        out: Output,
+        declared: Option<&mut SmallVec<[VarId; 4]>>,
+    ) -> (B::S, ClauseMeta) {
         let should_break = if out.action == NONE {
             false
         } else if self
@@ -908,6 +916,12 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             None
         };
         let list = self.statements.take_list(&mut self.js, &mut self.arena, out.run);
+        if let Some(declared) = declared
+            && out.action != NONE
+            && self.untagged_storage.actions.get(&p.actions, out.action as usize).fallback
+        {
+            self.js.declarations(&self.arena, list, |js, a, s| declared.extend(js.declared(a, s)));
+        }
         (
             self.js.block_of(&mut self.arena, list),
             ClauseMeta {
@@ -916,6 +930,47 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 loc,
             },
         )
+    }
+
+    /// V: default_beside_fallback, on `list`, the one block that is the
+    /// default of a `switch`; `declared` are the variables another clause
+    /// declares, a copy of the default action. A default of a guard that ends
+    /// in a jump and then that action keeps its `else`: all clauses are one
+    /// scope, so the module would declare a variable twice (THREE_TREES
+    /// 11.4). O(statements of the block), and one per pair of variables.
+    fn default_beside_fallback(&mut self, list: B::L, declared: &[VarId]) -> B::L {
+        let block = self.js.take_at(&mut self.arena, list, 0);
+        let mut statements = SmallVec::<[B::S; 8]>::new();
+        self.js.unblock(&mut self.arena, block, |s| statements.push(s));
+        let len = statements.len() as u32;
+        let all = self.js.list(&mut self.arena, len, statements.into_iter());
+        let idents = &self.idents;
+        let mut again = false;
+        self.js.declarations(&self.arena, all, |js, a, s| {
+            again |= js.declared(a, s).is_some_and(|var| {
+                declared.iter().any(|other| idents[other.index()] == idents[var.index()])
+            });
+        });
+        let statement = if again && len > 1 && self.js.kind_at(&self.arena, all, 0) == row::Kind::If {
+            // `S.if_` made the block: its `if` ends in a jump and has no else
+            // branch (compiler/core/js_stmt_make.ml:265-280).
+            let guard = self.js.take_at(&mut self.arena, all, 0);
+            let rest: SmallVec<[B::S; 8]> =
+                (1..len).map(|at| self.js.take_at(&mut self.arena, all, at)).collect();
+            let rest = self.js.list(&mut self.arena, len - 1, rest.into_iter());
+            let (test, then_, else_) = self.js.take_if(&mut self.arena, guard);
+            if let Some(else_) = else_ {
+                assert!(self.js.is_empty_block(&self.arena, &else_), "a guard has no else branch");
+                self.js.release_stmt(&mut self.arena, else_);
+            }
+            let mut yes = SmallVec::<[B::S; 8]>::new();
+            self.js.unblock(&mut self.arena, then_, |s| yes.push(s));
+            let yes = self.js.list(&mut self.arena, yes.len() as u32, yes.into_iter());
+            self.js.if_plain(&mut self.arena, test, yes, rest)
+        } else {
+            self.js.explicit_block(&mut self.arena, all)
+        };
+        self.js.list(&mut self.arena, 1, std::iter::once(statement))
     }
 
     /// V: emit_untagged_tree's value/typeof switch arms. O(clauses + statements
@@ -952,6 +1007,13 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         let default = self.untagged_storage.outputs.get(&p.outputs, base);
         let has_default = !value_switch || self.statements.has_statements(default.run);
         let action_count = count + usize::from(has_default);
+        // A default that is a block can be a guard and the default action.
+        let guarded = has_default && {
+            let js = &self.js;
+            let arena = &self.arena;
+            self.statements.only(default.run).is_some_and(|(_, s)| js.stmt_kind(arena, s) == row::Kind::Block)
+        };
+        let mut declared = SmallVec::<[VarId; 4]>::new();
         // The clause runs are taken below while the actions are assembled,
         // so the actions go into holes reserved above them, one per action.
         let mark = self.statements.mark();
@@ -977,6 +1039,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             let (body, mut meta) = self.untagged_clause(
                 p,
                 self.untagged_storage.outputs.get(&p.outputs, base + 1 + i),
+                guarded.then_some(&mut declared),
             );
             let clause = match dispatch.tree(tree) {
                 Tree::SwitchValue(c, _) => &dispatch.stored_value_clauses(*c)[i].1,
@@ -990,7 +1053,10 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             self.arena.pools.switch_clauses.push(meta);
         }
         if has_default {
-            let list = self.statements.take_list(&mut self.js, &mut self.arena, default.run);
+            let mut list = self.statements.take_list(&mut self.js, &mut self.arena, default.run);
+            if !declared.is_empty() {
+                list = self.default_beside_fallback(list, &declared);
+            }
             let body = self.js.block_of(&mut self.arena, list);
             self.statements.fill(mark.start + count as u32, body);
             self.arena.pools.switch_clauses.push(ClauseMeta {
@@ -1183,11 +1249,9 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         assert_eq!(p.pc, p.program.len as usize);
         assert_eq!(p.outputs.len as usize, 1);
         self.js.release(&mut self.arena, p.scrutinee.unwrap());
-        // `append_output` opens an output that is one block
-        // (compiler/core/js_output.ml:131-137).
-        if matches!(cx.cont, Cont::Effect(_)) {
-            self.unnest(p.start.start);
-        }
+        // `append_output` opens an output that is one block, whatever the
+        // continuation (compiler/core/js_output.ml:131-137).
+        self.unnest(p.start.start);
         let value = match cx.cont {
             Cont::Value(_) => Some(self.js.var(&mut self.arena, p.target.unwrap())),
             _ => None,

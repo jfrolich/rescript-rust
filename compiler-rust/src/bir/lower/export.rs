@@ -21,6 +21,7 @@
 //! binder of a variable no row declares is given to `JsStmt::alias_at`.
 use super::*;
 use super::js::Pools;
+use crate::bir::JsId;
 use crate::emit::row::{self, flag};
 use crate::lambda::TagInfo;
 use crate::name::Name;
@@ -298,6 +299,22 @@ pub(crate) enum Resolved {
 }
 
 impl<B: super::js_stmt::JsStmt> State<'_, B> {
+    /// The shape of the export block that `value`, or the comma `value`, ends
+    /// in. Cost: one step per comma on the right spine of `value`.
+    pub(super) fn export_block(&self, value: &B::E) -> Option<JsId> {
+        let mut end = B::of(value);
+        while self.js.kind(&self.arena, end) == row::Kind::Seq {
+            end = self.js.operand(&self.arena, end, 1);
+        }
+        match self.js.kind(&self.arena, end) {
+            row::Kind::BlockLit => self
+                .js
+                .info_of(&self.arena, end)
+                .filter(|&info| matches!(self.arena.block_tag(info), TagInfo::ModuleExport(_))),
+            _ => None,
+        }
+    }
+
     /// O:209 extract_toplevel_exports and the finished case of
     /// compile_main.ml:390-395. Reads the unit's last value: an export
     /// block gives the export identifiers and leaves its values, detached, in
@@ -318,20 +335,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             self.js.release(&mut self.arena, value);
             return None;
         }
-        let block = {
-            let mut end = B::of(&value);
-            while self.js.kind(&self.arena, end) == row::Kind::Seq {
-                end = self.js.operand(&self.arena, end, 1);
-            }
-            match self.js.kind(&self.arena, end) {
-                row::Kind::BlockLit => self
-                    .js
-                    .info_of(&self.arena, end)
-                    .filter(|&info| matches!(self.arena.block_tag(info), TagInfo::ModuleExport(_))),
-                _ => None,
-            }
-        };
-        let Some(info) = block else {
+        let Some(info) = self.export_block(&value) else {
             self.push_effect(value);
             return None;
         };

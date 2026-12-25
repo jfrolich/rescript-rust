@@ -177,7 +177,7 @@ pub(crate) struct ExtractedExports {
 
 /// Whether `extract_toplevel_exports` succeeds on `expr`: the right spine of
 /// `Seq`s ends in a module-export block.
-fn ends_in_module_export(a: &JsArena, mut expr: Expr) -> bool {
+pub(crate) fn ends_in_module_export(a: &JsArena, mut expr: Expr) -> bool {
     loop {
         match a.ek(expr) {
             ExprKind::CamlBlock(_, _, tag) => {

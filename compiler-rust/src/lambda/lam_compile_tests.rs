@@ -4902,7 +4902,7 @@ fn lassign_expression_lowers_to_statement_prelude_and_unit_value() {
         print_stmts(&compiler.j, &compiled.prelude),
         "cell = cell + 1 | 0;"
     );
-    expect_dump!(dump::expr(&compiler.j, compiled.expr), "undefined");
+    expect_dump!(dump::expr(&compiler.j, compiled.expr), "unit");
 }
 
 #[test]
