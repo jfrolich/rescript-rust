@@ -147,7 +147,7 @@ pub fn field_flatten_get(
             let Some((Primitive::Pmakeblock(tag, _), args, _)) = a.as_prim(*block) else {
                 unreachable!("a record is a block")
             };
-            match tag.field_at(i, info.name(), args.len()) {
+            match tag.field_at(info.field(i), args.len()) {
                 FieldAt::Written(at) => match element_of_lambda(a, args[at]) {
                     Element::SimpleForm(l) => l,
                     Element::Na => fallback(a),
@@ -163,7 +163,7 @@ pub fn field_flatten_get(
                 Constant::Block { tag_info, elements, .. }
                     if !matches!(**tag_info, TagInfo::Record(_)) || matches!(info, FieldDbgInfo::Record { .. }) =>
                 {
-                    match tag_info.field_at(i, info.name(), elements.len()) {
+                    match tag_info.field_at(info.field(i), elements.len()) {
                         FieldAt::Written(at) => Some(&elements[at]).filter(|c| !c.is_allocating()).cloned(),
                         FieldAt::NotWritten => Some(Constant::none()),
                         FieldAt::Missing => None,

@@ -18,7 +18,7 @@ use crate::js_ir::op::{IdentInfo, MutableFlag, UsedStats};
 use crate::js_ir::walk::{Mapper, map_expression_children, map_statement_children};
 use crate::lambda::TagInfo;
 use crate::lambda::lam_tag_info::FieldAt;
-use crate::lambda::lam_compat::LetKind;
+use crate::lambda::lam_compat::{FieldRef, LetKind};
 
 use super::js_exp_make::int_literal;
 use super::js_pass_external_shadow::var_may_change;
@@ -317,9 +317,9 @@ impl Substitute<'_> {
         };
         let id = j.ident(id);
         let literal = *self.substitution.get(&id)?;
-        let (field, index) = match kind {
-            ExprKind::ArrayIndex(_, index) => (None, int_literal(j, index)?),
-            ExprKind::StaticIndex(_, field, pos) => (Some(j.text(field)), pos.get()?),
+        let field = match kind {
+            ExprKind::ArrayIndex(_, index) => FieldRef::at(int_literal(j, index)?),
+            ExprKind::StaticIndex(_, field, pos) => pos.field(j.text(field))?,
             _ => unreachable!("an item or a field"),
         };
         let ExprKind::CamlBlock(items, MutableFlag::Immutable, tag) = j.ek(literal) else {
@@ -328,9 +328,9 @@ impl Substitute<'_> {
         // OCaml takes the element at the position, whatever the field is
         // named (js_pass_flatten_and_mark_dead.ml:297-317).
         let len = j.exprs(items).len();
-        let position = match j.tag(tag).field_at(index, field, len) {
+        let position = match j.tag(tag).field_at(field, len) {
             FieldAt::Written(position) => position,
-            FieldAt::NotWritten => return Some((None, id, len as i32 + index)),
+            FieldAt::NotWritten => return Some((None, id, len as i32 + field.position)),
             FieldAt::Missing => return None,
         };
         let item = j.exprs(items)[position];

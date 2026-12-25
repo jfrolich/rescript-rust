@@ -79,7 +79,7 @@ impl Shape {
             Shape::Constructor => FieldDbgInfo::Variant,
             Shape::Record | Shape::Sparse => FieldDbgInfo::Record { name },
             Shape::Module => FieldDbgInfo::Module { name },
-            Shape::Inlined => FieldDbgInfo::RecordInline { name },
+            Shape::Inlined => FieldDbgInfo::RecordInline { name, constructor: crate::lambda::lam_compat::ArmConstructor::UNKNOWN },
         };
         a.prim_raw(Primitive::Pfield(index as i32, field), &[block], LamLoc::NONE)
     }

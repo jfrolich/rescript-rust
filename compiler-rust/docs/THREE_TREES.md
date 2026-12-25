@@ -9676,7 +9676,7 @@ without a decision of its own; a difference that is in neither list is a defect.
 
 In 8 to 11 OCaml's program computes another value than the source, but for the
 `int` of 10. The new side and the compiler in use agree, and compute the source's
-but for the inline records of 8
+but for the two cases at the end of 8
 (`where_ocaml_computes_another_value_the_source_s_is_kept`).
 
 8. *A field of a record that was coerced to a type with its fields in another
@@ -9697,17 +9697,23 @@ but for the inline records of 8
    let f = (x, y) => { let r: t = {a: x, b: y}; (r :> u).b }
    ```
 
-   *Still wrong, as in OCaml:* the inline record of a constructor, below, which
-   returns `x`. It goes by position, because a read does not say which
-   constructor its arm is for: in an arm for another constructor, which never
-   runs, OCaml's text has the element at the position. The repair is to let the
-   read carry that constructor.
+   The inline record of a constructor needs one thing more. A `switch` that is
+   not decided has arms for other constructors, whose fields can have the same
+   names at other positions, and OCaml's text shows the element at the position
+   there. So a read says which constructor its arm is for
+   (`lam_compat::ArmConstructor`): it goes by name in a literal of that
+   constructor and by position in any other, where it does not run.
 
    ```rescript
    type v = A({a: int, b: int}) | C(int)
    type w = A({b: int, a: int}) | C(int)
    let g = (x, y) => { let r: v = A({a: x, b: y}); switch (r :> w) { | A({b}) => b | C(n) => n } }
    ```
+
+   *Still wrong, as in OCaml:* two arms that OCaml prints as one, `| A({b}) => b
+   | B({b}) => b` with `b` at one position in `w`, when `v` has it elsewhere in
+   `B`: the one arm that is left says `A`. And a read through an `%identity`
+   cast to a type that gives the constructor another name.
 9. *A sum of floats whose integer literals overflow.* OCaml adds the literals as
    `int32` (`js_exp_make.ml:1598-1618`): -2147483648 for the first, `x +
    -2147483648` for the second. Ours adds only what does not overflow, and writes
