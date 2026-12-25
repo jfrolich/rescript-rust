@@ -57,6 +57,19 @@ impl LamLoc {
         }
     }
 
+    /// The number of the handle, for a node of another tree to hold; `None`
+    /// for [`LamLoc::NONE`].
+    #[inline]
+    pub(crate) fn number(self) -> Option<NonZeroU32> {
+        (!self.is_none()).then_some(self.raw)
+    }
+
+    /// The handle [`LamLoc::number`] gave `number` for.
+    #[inline]
+    pub(crate) fn from_number(number: NonZeroU32) -> Self {
+        LamLoc { raw: number }
+    }
+
     /// A distinct handle for unit tests that only check handle propagation.
     #[cfg(test)]
     pub fn for_test(n: u32) -> Self {

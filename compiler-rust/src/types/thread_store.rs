@@ -137,8 +137,9 @@ pub(crate) struct ThreadTypeStore {
 
 impl ThreadTypeStore {
 
-
     fn new() -> Self {
+        #[cfg(test)]
+        STORES_MADE.set(STORES_MADE.get() + 1);
         Self::with_storage(
             TypeNodes::new(),
             super::type_expr::TypePayloadPool::with_tag(super::type_expr::STORE_REF_TAG),
@@ -538,6 +539,19 @@ pub(crate) fn scratch() -> StoreLease {
     ))))
 }
 
+#[cfg(test)]
+thread_local! {
+    static STORES_MADE: Cell<usize> = const { Cell::new(0) };
+}
+
+/// How many stores this thread made because its own was out or of another build.
+#[cfg(test)]
+pub(crate) fn stores_made() -> usize {
+    STORES_MADE.get()
+}
+
+/// The store of this thread, which knows what its compilations opened before. One made
+/// while the context of another is alive is empty, and is the one that is kept.
 pub(crate) fn current() -> StoreLease {
     let generation = build_generation();
     let fresh = fresh_store_per_compilation();
