@@ -274,7 +274,7 @@ impl<'a> Walker<'a> {
         let checked = !self.one_variable(cases);
         let mut partial = Partial::Total;
         if checked || cases[0].pc_guard.is_some() {
-            partial = self.check_cases(node, matched, first..end, checked, frame.walk.warnings)?;
+            partial = self.check_cases(node, matched, first..end, checked)?;
         }
         let flags = self.w.values[base + FLAGS];
         let ty = Ty(self.w.values[base + RESULT]);
@@ -294,7 +294,6 @@ impl<'a> Walker<'a> {
         ty: Ty,
         cases: Range<u32>,
         delayed: bool,
-        warnings: u32,
     ) -> Result<Partial, Stop> {
         if let [only] = self.w.cases[cases.start as usize..cases.end as usize]
             && only.guard == NONE
@@ -312,7 +311,6 @@ impl<'a> Walker<'a> {
                 ty,
                 first: cases.start,
                 len: cases.end - cases.start,
-                warnings,
             });
             self.annot.scopes.arm_match(row);
         }
