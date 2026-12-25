@@ -1,0 +1,1 @@
+- The new type checker checks derived codecs from their plans, without generating their syntax.
