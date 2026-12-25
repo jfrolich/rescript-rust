@@ -111,6 +111,7 @@ tests/js_output_parity/fixtures/tail_conditionals.res
 tests/js_output_parity/fixtures/loop_labels_in_functions.res	
 tests/js_output_parity/fixtures/recursive_group_heads.res	
 tests/js_output_parity/fixtures/branch_blocks.res	
+tests/js_output_parity/fixtures/toplevel_throw_value.res	
 tests/js_output_parity/fixtures/exception_arm_labels.res	
 tests/js_output_parity/fixtures/abbreviated_external_types.res	
 tests/js_output_parity/fixtures/external_of_unit_in_an_interface	
