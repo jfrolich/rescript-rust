@@ -6,7 +6,7 @@ use super::super::graph::{ARROW, CONSTR, NONE, Node, Param, Ty, VAR};
 use super::super::scope::WarningKind;
 use super::super::{Declined, Stop};
 use super::rows::{CallRow, DEFAULTED, OMITTED, WRAPPED};
-use super::{CALLEE, ErrorKind, Flow, FrameKind, NONEXPANSIVE, Typed, Walk, Walker};
+use super::{CALLEE, ErrorKind, Flow, FrameKind, NONEXPANSIVE, Typed, Walk, Walker, rules};
 use crate::parse_arena::ExprIdx;
 use crate::parser::ast::{ArgLabel, ExpressionDesc, PexpApply};
 use crate::parser::longident::Longident;
@@ -100,6 +100,9 @@ impl<'a> Walker<'a> {
         if open.state == 0 {
             // A partial application makes a function of what it is given
             // (`is_nonexpansive`, 2072-2077); a total one runs it.
+            if rules::applies(rules::of(child.flags), args) {
+                return Err(Stop::Declined(Declined::CalleeRule));
+            }
             let flags = if apply.partial { child.flags } else { 0 };
             self.commit_callee(open.node, apply, args, child.ty, flags)?;
         } else {
