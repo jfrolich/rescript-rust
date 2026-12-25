@@ -518,13 +518,18 @@ fn new_constructors(side: &mut NewSide) -> Vec<Vec<Constructor>> {
             let params = &side.c.g.lists[node.b as usize + 1..][..node.arity() as usize];
             let args = copies.iter().map(|&ty| {
                 if let Some(at) = params.iter().position(|&param| param == ty) {
-                    Param(at as u8)
-                } else if ty == result {
-                    Itself
-                } else {
-                    assert_eq!(side.c.g.nodes[ty.0 as usize].tag(), VAR);
-                    Existential
+                    return Param(at as u8);
                 }
+                let node = side.c.g.nodes[ty.0 as usize];
+                if node.tag() == VAR {
+                    return Existential;
+                }
+                // Its own type, by another node than the result's.
+                assert_ne!(ty, result);
+                assert_eq!((node.tag(), node.a), (CONSTR, index));
+                let own = &side.c.g.lists[node.b as usize + 1..][..node.arity() as usize];
+                assert_eq!(own, params);
+                Itself
             });
             (
                 side.scopes.names.text(member.name).to_string(),

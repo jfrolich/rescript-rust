@@ -618,14 +618,16 @@ impl Decls {
         row.arity = arity as u16;
         row.member_len = declared.constructors.len() as u32;
         let params: Vec<Ty> = (0..arity).map(|_| generic_variable(&mut c.g)).collect();
-        let itself = own_type(&mut c.g, type_index, &params);
+        let result = own_type(&mut c.g, type_index, &params);
         for &(name, args) in declared.constructors {
             let mut flags = (args.len() as u32) << MEMBER_ARGS_SHIFT;
             let types = self.types.len() as u32;
             for arg in args {
                 self.types.push(match *arg {
                     Param(at) => params[usize::from(at)],
-                    Itself => itself,
+                    // A node of its own (compiler/ml/predef.ml:313): what the tail is
+                    // called says nothing of the list.
+                    Itself => own_type(&mut c.g, type_index, &params),
                     Existential => {
                         flags |= MEMBER_RESULT;
                         generic_variable(&mut c.g)
@@ -634,7 +636,7 @@ impl Decls {
             }
             self.members.push(MemberRow {
                 name: scopes.names.intern(name),
-                result: itself,
+                result,
                 types,
                 flags,
             });

@@ -1139,6 +1139,49 @@ fn generated_units_agree() {
     assert!(accepted * 4 > count, "{accepted} accepted");
 }
 
+/// The tail of a list and the list are two nodes (compiler/ml/predef.ml:313), so the
+/// name of the one is not that of the other. OCaml prints these types. Wrong body: the
+/// predefined `::` with one node for its tail and its result.
+#[test]
+fn the_name_of_a_type_stays_with_its_node() {
+    let mut both = Both::new();
+    for (text, expected) in [
+        (
+            "let f = (x: il) => switch x { | list{_, ...l} => l | _ => list{} }",
+            "&0((&1(il)) => &2(list<&3(int)>))",
+        ),
+        (
+            "let f = (l: il) => list{1, ...l}",
+            "&0((&1(il)) => &2(list<&3(int)>))",
+        ),
+        (
+            "let t = x => switch x { | list{_, ...l} => l | _ => list{} }\nlet f = (y: il) => t(y)",
+            "&0((&1(il)) => &2(list<&3(int)>))",
+        ),
+        (
+            "external e: list<int> => list<int> = \"%identity\"\nlet f = (y: il) => e(y)",
+            "&0((&1(il)) => &2(list<&3(int)>))",
+        ),
+        (
+            "external e: (list<int> as 'a) => 'a = \"%identity\"\nlet f = (y: il) => e(y)",
+            "&0((&1(il)) => &2(il))",
+        ),
+    ] {
+        let text = format!(
+            "type il = list<int>\ntype ar = array<int>\ntype dc = dict<int>\ntype ex = exn\n{text}"
+        );
+        for ways in WAYS {
+            assert_eq!(both.differ(&text, &[], ways), None, "{text}");
+        }
+        let new = both.new_answer(&text, &[], Ways::default());
+        let line = format!("value f: {expected}");
+        assert!(
+            matches!(&new, Answer::Values(values) if values.lines().any(|row| row == line)),
+            "{text}\n{new:?}"
+        );
+    }
+}
+
 /// A record that spreads another has the name of the other's type, unless a field
 /// that is not written connects the two (compiler/ml/typecore.ml:3123-3161).
 /// `Again.S.r4` is `Shapes.r4`. Wrong bodies: a type that is not generic, which takes
