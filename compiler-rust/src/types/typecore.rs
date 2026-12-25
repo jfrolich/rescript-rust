@@ -24660,7 +24660,7 @@ fn qualified_label_name_type_mismatch(
         return None;
     }
 
-    let mut alternatives = Vec::new();
+    let mut candidate_paths = Vec::with_capacity(candidates.len());
     for candidate in &candidates {
         let Some(candidate_path) = label_result_path(ctx, candidate) else {
             continue;
@@ -24674,18 +24674,31 @@ fn qualified_label_name_type_mismatch(
         ) {
             return None;
         }
-        alternatives.push((candidate_path, candidate_path));
+        candidate_paths.push(candidate_path);
     }
 
-    if alternatives.is_empty() {
+    if candidate_paths.is_empty() {
         return None;
     }
+    // `NameChoice.disambiguate` (typecore.ml:1040-1057) expands each path for
+    // the report only.
+    let mut expand = |path: &Path| {
+        expand_type_path_for_compare(path, env, pers_env, ctx, &mut PathNameSet::default(), true)
+    };
+    let written = match &*ctx.get_desc(ctx.repr(expected_record_ty)) {
+        TypeDesc::Tconstr { path, .. } => *path,
+        _ => expected_path,
+    };
+    let expected = (written, expand(&expected_path));
+    let alternatives = (candidate_paths.iter())
+        .map(|path| (*path, expand(path)))
+        .collect();
 
     Some(TypeCoreError::NameTypeMismatch {
         loc,
         kind: "record".to_string(),
         lid: lid.clone(),
-        expected: (expected_path, expected_path),
+        expected,
         alternatives,
     })
 }
