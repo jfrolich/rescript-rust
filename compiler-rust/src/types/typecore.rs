@@ -29220,9 +29220,6 @@ fn partial_pred(
     let old_labels = std::mem::take(&mut tctx.generated_pattern_labels);
     let old_rests = std::mem::take(&mut tctx.generated_pattern_rests);
     let parsed = conv_counter_example(tctx, u, loc);
-    // Everything below is backtracked, so the module's unified pairs need not
-    // be copied into the snapshots.
-    let unified_pairs = tctx.unify_state.take_unified_pairs();
     let diagnostic_len = tctx.diagnostics.len();
     // `let env = ref env` (typecore.ml:1789): GADT equations added while
     // typing the counter-example go to a fresh env, not one left behind by
@@ -29263,7 +29260,6 @@ fn partial_pred(
             tctx.unify_state.take_env();
         }
     }
-    tctx.unify_state.put_back_unified_pairs(unified_pairs);
     tctx.generated_pattern_constructors = old_constructors;
     tctx.generated_pattern_labels = old_labels;
     tctx.generated_pattern_rests = old_rests;
