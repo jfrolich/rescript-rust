@@ -22,7 +22,6 @@ pub enum Declined {
     Labels,
     /// JSX, and a component. (R5b-3)
     Jsx,
-    /// A match whose cases must be checked. (R5b-4)
     /// A template, plain or tagged. (R5b-6)
     Template,
     /// `dict{..}`, built or matched, and a literal with a spread. (R5b-6)
@@ -35,10 +34,6 @@ pub enum Declined {
     Raw,
     /// `try`, `assert`, an exception pattern. (R5b-6)
     Try,
-    /// A polymorphic variant, built or matched. (R6b)
-    VariantExpression,
-    /// An object, a member of one read or written. (R6b)
-    ObjectExpression,
     /// `(e :> t)`. (R6b)
     Coercion,
     /// `(type t) => ..`. (R6c)

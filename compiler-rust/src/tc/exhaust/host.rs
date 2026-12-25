@@ -1,12 +1,13 @@
 //! What the checks of a match ask, answered by the tables of the walk.
 
 use super::check::{Found, Host, On, OnSet, Runtime};
-use super::matrix::{Node, RowIs, Tag, Types};
+use super::matrix::{Node, RowIs, SOME_OTHER_TAG, Tag, Types};
 use super::print;
 use crate::parse_arena::{LocIdx, ParseArena};
 use crate::tc::decl::{MEMBER_OPTIONAL, predefined_index};
 use crate::tc::graph::{CONSTR, NONE, Ty};
 use crate::tc::members::Run;
+use crate::tc::name_table::Name;
 use crate::tc::pattern::{Pats, PossibleMode};
 use crate::tc::scope::{Key, Warning, WarningKind};
 use crate::tc::walk::Walker;
@@ -67,16 +68,13 @@ impl Types for Asked<'_, '_> {
     fn arity(&self, owner: u32, position: u32) -> u32 {
         self.walker.arity_in(self.run(owner), position)
     }
-    /// No pattern has a tag yet. (R6b)
-    fn row(&mut self, _node: Node, _out: &mut Vec<Tag>) -> RowIs {
-        self.stop(Stop::Declined(Declined::VariantExpression));
-        RowIs {
-            closed: true,
-            fixed: true,
-        }
+    fn row(&mut self, node: Node, out: &mut Vec<Tag>) -> RowIs {
+        let ty = self.walker.w.pats.rows[node.source as usize].ty;
+        self.walker.annot.c.tags_of(ty, out)
     }
-    fn close(&mut self, _node: Node) {
-        self.stop(Stop::Declined(Declined::VariantExpression));
+    fn close(&mut self, node: Node) {
+        let ty = self.walker.w.pats.rows[node.source as usize].ty;
+        self.walker.annot.c.close_variant(ty);
     }
 }
 
@@ -145,19 +143,19 @@ impl Host for Asked<'_, '_> {
     fn constructor_at(&self, _owner: u32, _position: u32) -> &str {
         unreachable!("asked of an untagged variant only")
     }
-    /// No pattern has a tag yet. (R6b)
-    fn tag_name(&self, _tag: u32) -> &str {
-        self.stop(Stop::Declined(Declined::VariantExpression));
-        ""
+    fn tag_name(&self, tag: u32) -> &str {
+        match tag {
+            SOME_OTHER_TAG => "<some other tag>",
+            _ => self.walker.annot.scopes.names.text(Name(tag)),
+        }
     }
     fn binder_name(&self, binder: u32) -> &str {
         let scopes = &*self.walker.annot.scopes;
         let key = Key(scopes.binders.key[binder as usize]);
         scopes.names.text(key.name())
     }
-    fn is_absent(&self, _pat: u32) -> bool {
-        self.stop(Stop::Declined(Declined::VariantExpression));
-        false
+    fn is_absent(&self, pat: u32) -> bool {
+        self.walker.is_absent(pat)
     }
     /// A declaration of the unit that is untagged declines in the scan; one of
     /// another unit does here. (R6e)

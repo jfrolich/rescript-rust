@@ -17,7 +17,7 @@ use self::check::Exhaust;
 use self::host::Asked;
 use super::Stop;
 use super::decl::predefined_index;
-use super::graph::Ty;
+use super::graph::{NONE, Ty};
 use super::walk::Walker;
 use std::ops::Range;
 
@@ -104,8 +104,12 @@ fn partial(
 /// nothing out. (R6b)
 ///
 /// The steps of `Exhaust::close_variants`.
-pub fn close_variants(_w: &mut Walker<'_>, _cases: Range<u32>) -> Result<(), Stop> {
-    Err(Stop::Declined(Declined::Exhaustiveness))
+pub fn close_variants(w: &mut Walker<'_>, cases: Range<u32>) -> Result<(), Stop> {
+    // No counterexample is typed, so no type is asked for.
+    check(w, Ty(NONE), cases, |checks, host, cases| {
+        checks.close_variants(host, cases);
+        Ok(())
+    })
 }
 
 /// `check_unused` (compiler/ml/typecore.ml:1954-1959) and
@@ -135,6 +139,8 @@ pub fn check_delayed(w: &mut Walker<'_>) -> Result<(), Stop> {
         #[cfg(test)]
         super::steps::tick();
         let row = w.w.delayed[at];
+        // 4926: before the unused cases of the same match.
+        w.check_absent(w.w.cases[row.first as usize])?;
         check_unused(w, row.ty, row.first..row.first + row.len)?;
     }
     Ok(())
