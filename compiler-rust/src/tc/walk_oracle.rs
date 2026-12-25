@@ -183,6 +183,61 @@ const OPENED: [(&str, Option<usize>); 16] = [
     ("Vals.put", Some(1)),
 ];
 
+/// The unit of [`Around::Operators`] besides `Pervasives`: abbreviations of the
+/// base types, and primitives with a rule under other names.
+pub(crate) const KINDS: &str = "type num = int\ntype real = float\ntype text = string\n\
+     type big = bigint\ntype far = real\nlet num: num = 1\nlet real: real = 1.5\n\
+     let text: text = \"s\"\nlet big: big = 1n\nlet far: far = 2.5\nlet yes = true\n\
+     let of_num = (x: num) => x\nlet of_real = (x: real) => x\nlet of_text = (x: text) => x\n\
+     let of_big = (x: big) => x\nlet of_far = (x: far) => x\nlet same = x => x\n\
+     let less = (a: 'a, b: 'a) => {let _ = (a, b); yes}\n\
+     external keep: 'a => 'a = \"%component_identity\"\nexternal drop: 'a => unit = \"%ignore\"\n\
+     external drop_too: (~k: int=?, 'a) => unit = \"%ignore\"\n\
+     external drop_both: ('a, int) => unit = \"%ignore\"\n";
+
+const OPERATED: [(&str, Option<usize>); 40] = [
+    ("\\\"+\"", Some(2)),
+    ("\\\"+\"", Some(2)),
+    ("\\\"+\"", Some(2)),
+    ("\\\"+\"", Some(2)),
+    ("\\\"-\"", Some(2)),
+    ("\\\"-\"", Some(2)),
+    ("\\\"*\"", Some(2)),
+    ("\\\"/\"", Some(2)),
+    ("\\\"%\"", Some(2)),
+    ("\\\"mod\"", Some(2)),
+    ("\\\"**\"", Some(2)),
+    ("\\\"<<\"", Some(2)),
+    ("\\\">>\"", Some(2)),
+    ("\\\">>>\"", Some(2)),
+    ("\\\"|||\"", Some(2)),
+    ("\\\"^^^\"", Some(2)),
+    ("\\\"&&&\"", Some(2)),
+    ("\\\"~-\"", Some(1)),
+    ("\\\"~+\"", Some(1)),
+    ("\\\"~~~\"", Some(1)),
+    ("Pervasives.\\\"+\"", Some(2)),
+    ("ignore", Some(1)),
+    ("throw", Some(1)),
+    ("Kinds.keep", Some(1)),
+    ("Kinds.drop", Some(1)),
+    ("Kinds.num", None),
+    ("Kinds.real", None),
+    ("Kinds.real", None),
+    ("Kinds.text", None),
+    ("Kinds.big", None),
+    ("Kinds.far", None),
+    ("Kinds.yes", None),
+    ("Kinds.of_num", Some(1)),
+    ("Kinds.of_real", Some(1)),
+    ("Kinds.of_text", Some(1)),
+    ("Kinds.of_big", Some(1)),
+    ("Kinds.of_far", Some(1)),
+    ("Kinds.same", Some(1)),
+    ("Kinds.less", Some(2)),
+    ("missing", None),
+];
+
 /// What a generated unit can name besides its own values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Around {
@@ -191,6 +246,8 @@ pub(crate) enum Around {
     Library,
     /// The same, compiled with [`OPENS`].
     Opened,
+    /// `Pervasives`, opened, and [`KINDS`].
+    Operators,
 }
 
 /// The modules a unit [`Around::Opened`] is compiled with an `-open` of.
@@ -202,12 +259,14 @@ impl Around {
             Around::Nothing => &[],
             Around::Library => &OUTSIDE,
             Around::Opened => &OPENED,
+            Around::Operators => &OPERATED,
         }
     }
 
     pub fn opens(self) -> Vec<String> {
         match self {
             Around::Opened => OPENS.map(str::to_string).to_vec(),
+            Around::Operators => vec!["Pervasives".to_string()],
             Around::Nothing | Around::Library => Vec::new(),
         }
     }
@@ -396,10 +455,17 @@ fn expression(rng: &mut Rng, known: &mut Known, depth: u32) -> E {
                     (labels, false)
                 }
             };
+            let operator = matches!(callee, E::Outside(path) if path.contains('"'));
+            let kind = ["1", "2.5", "\"s\"", "3n"][rng.below(if operator { 4 } else { 1 }) as usize];
             let args = labels
                 .into_iter()
-                .map(|label| (label, expression(rng, known, depth - 1)));
-            E::Call(Box::new(callee), args.collect(), partial)
+                .map(|label| match if operator { rng.below(4) } else { 0 } {
+                    0 | 1 => (label, expression(rng, known, depth - 1)),
+                    2 => (label, E::Constant(kind)),
+                    _ => (label, condition(rng, known, 0)),
+                })
+                .collect();
+            E::Call(Box::new(callee), args, partial)
         }
     }
 }

@@ -18,6 +18,7 @@ use super::builder_program::is_same_import;
 use super::builder_seal::sides;
 use super::builder_shape::{argument_value, callee, element_value, is_row, property_value};
 use crate::js_ir::build::exp::{FoldedSum, fold_sum};
+use super::rules_m::RuntimeCall;
 use crate::js_ir::op::{BinOp, LengthObject};
 use oxc_ast::ast::*;
 use oxc_span::{GetSpan, GetSpanMut, SPAN, Span};
@@ -35,6 +36,17 @@ pub(crate) trait Ground: Fresh {
     /// Whether two variables are one: a variable and one made for a copy of
     /// its binder are (`Bir`'s `j_origin`). O(1).
     fn is_one_variable(&self, x: u32, y: u32) -> bool;
+    /// The text of that template as it is spelled. O(1).
+    fn source(&self, template: u32) -> &str;
+    /// The next segment of the template that is being made.
+    fn segment(&mut self, source: &str, semantic: &str);
+    /// The id of the template of the segments since the last one. O(1).
+    fn end_template(&mut self) -> u32;
+    /// The segments of a template as they are spelled.
+    fn sources(&self, template: u32) -> impl ExactSizeIterator<Item = &str>;
+    /// `Primitive_int.div`, or `mod_` with `modulo`: the import and a call of
+    /// it are the lowering's.
+    fn int_call(&mut self, modulo: bool) -> RuntimeCall;
     /// Whether two blocks have equal tag information. O(its size).
     fn is_one_tag(&self, x: u32, y: u32) -> bool;
     /// What the rule dropped.
@@ -112,7 +124,7 @@ fn object<'s, 'a>(expr: &'s Expression<'a>) -> &'s Expression<'a> {
 /// Taking a node apart.
 impl<'a> Builder<'a> {
     /// The handle of a node that is out of its parent. O(1).
-    fn held(&self, expr: Expression<'a>) -> J<'a> {
+    pub(super) fn held(&self, expr: Expression<'a>) -> J<'a> {
         J { row: self.row(&expr), expr }
     }
 

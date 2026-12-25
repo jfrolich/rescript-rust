@@ -88,9 +88,14 @@ fn compare_oracle(mut arena: LamArena, root: Lam, resolver: Option<&crate::js_ir
             let mut counts = crate::lambda::js_pass_tailcall_inline::UseCounts::default();
             crate::js_ir::walk::walk_block(&mut counts, &actual.program.arena, &actual.program.block);
             let scope = lowered.program.arena.js_scope.as_ref().unwrap();
+            // A copy of a source has variables of its own under the identifiers
+            // of the first (`State::copy_source`): one count for them all.
+            let mut remaining = std::collections::HashMap::<Ident, usize>::new();
             for (index, row) in scope.uses.iter().enumerate() {
-                let ident = lowered.program.idents[index];
-                assert_eq!(row.remaining as usize, counts.counts.get(&ident).copied().unwrap_or(0),
+                *remaining.entry(lowered.program.idents[index]).or_default() += row.remaining as usize;
+            }
+            for (ident, remaining) in remaining {
+                assert_eq!(remaining, counts.counts.get(&ident).copied().unwrap_or(0),
                     "occurrences of {ident:?}, context {cx:?}");
             }
             let mut compiler = LambdaCompiler::new();
@@ -1113,7 +1118,7 @@ fn export_coercion_consumes_the_export_tuple_occurrence() {
     let root = a.let_(LetKind::Strict, f, function, exports);
     // The lowering reads the variables the importer records for an export
     // block, so the unit is imported the way the gate imports it.
-    let input = bridge::import_for_lowering(&a, root).0.unwrap();
+    let input = bridge::import_for_lowering(&a, root).unwrap();
     let lowered = lower(input, None, false).unwrap();
     let var = lowered.program.idents.iter().position(|&id| id == f).unwrap();
     let built = lowered.program.arena.js_scope.as_ref().unwrap().uses[var].remaining;
@@ -1967,7 +1972,7 @@ fn compared_names(arena: LamArena, root: Lam, resolver: Option<&crate::js_ir::Mo
     let mut resolver = resolver.cloned().unwrap_or_else(|| {
         crate::js_ir::ModulePathResolver::from_compile_options(None, None, None, None, None, None, false)
     });
-    let globals = bridge::import_for_lowering(&arena, root).0.expect("lowering input").into_imported().globals;
+    let globals = bridge::import_for_lowering(&arena, root).expect("lowering input").into_imported().globals;
     for id in globals {
         let module = crate::js_ir::ModuleId { id, kind: crate::js_ir::op::Kind::Ml, dynamic_import: false };
         if resolver.resolve_module_path(&module).is_none() {
@@ -2058,7 +2063,7 @@ fn unit_of(mut arena: LamArena, root: Lam) -> (LamArena, Lam) {
 /// `root` lowered as a unit (`lower_with`), as `names_of` and
 /// `adopted_nodes_of` read it.
 fn lower_for_names(arena: &LamArena, root: Lam, resolver: &crate::js_ir::ModulePathResolver, inline: bool, jsx_preserve: bool) -> Lowered {
-    let input = bridge::import_for_lowering(arena, root).0.expect("lowering input");
+    let input = bridge::import_for_lowering(arena, root).expect("lowering input");
     lower_with(input, Options { resolver: Some(resolver), cross_module_inline: inline, jsx_preserve, ..Options::default() }).expect("the lowering supports the unit")
 }
 
@@ -2232,15 +2237,16 @@ fn a_dispatch_function_whose_scrutinee_reads_a_local_reaches_the_adoption() {
 fn the_naming_log_agrees_on_a_function_the_printer_eta_reduces() {
     // `let f = x => Other.g(x)` with `g` of arity 1 prints as
     // `let f = Other.g`: neither side names `x`, which still has a reference.
-    // With another arity the function stays, and `x` has a name.
+    // With another arity the function stays, and `x` has a name. Of a function
+    // that returns one, the first number counts.
     // Reduced from `inventory_tests::pintmax`
     // (`let unit = (arg0, arg1) => Primitive_int.max(arg0, arg1)`).
     use crate::lambda::{FieldDbgInfo, LamLoc, lam_arity::Arity, lam_primitive::Primitive};
-    for (arity, names) in [(1, 2), (2, 3)] {
+    for (arity, names) in [(vec![1], 2), (vec![2], 3), (vec![1, 2], 2), (vec![2, 1], 3)] {
         let mut a = LamArena::new();
         let (f, x) = (Ident::new("f", 1, IdentFlags::NONE), Ident::new("x", 2, IdentFlags::NONE));
         let resolver = crate::js_ir::ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
-        let arity = crate::cmi::persistent_env::CmjExportArity::Single(Arity::info(vec![arity], false));
+        let arity = crate::cmi::persistent_env::CmjExportArity::Single(Arity::info(arity, false));
         resolver.set_bir_test_export("Other", "g", arity, None);
         let other = a.global_module(Ident::create_persistent("Other"));
         let field = Primitive::Pfield(0, FieldDbgInfo::Module { name: crate::name::Name::new("g") });
@@ -3006,8 +3012,8 @@ fn the_decision_allocates_the_same_at_a_thousand_and_at_ten_thousand_bindings_an
         let root = a.let_(LetKind::Strict, run, function, end);
         let resolver = crate::js_ir::ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
         // Both imports are outside the interval, as in `unit.rs`.
-        let warm = bridge::import_for_lowering(&a, root).0.expect("lowering input");
-        let input = bridge::import_for_lowering(&a, root).0.expect("lowering input");
+        let warm = bridge::import_for_lowering(&a, root).expect("lowering input");
+        let input = bridge::import_for_lowering(&a, root).expect("lowering input");
         drop(lower_with(warm, Options { resolver: Some(&resolver), ..Options::default() }).expect("the lowering supports the unit"));
         let mut lowered = None;
         let allocations = allocation_counter::measure(|| {

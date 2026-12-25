@@ -139,11 +139,18 @@ struct Projected {
     /// The fields a sparse record does not write, ascending by position, with
     /// what the read says of the field.
     unwritten: Vec<(i32, FieldDbgInfo, VarId)>,
+    /// The earlier variables of the written fields that are read again, with
+    /// the element.
+    again: Vec<(VarId, usize)>,
+    /// All the earlier variables, each with the last one, which the field is
+    /// bound to.
+    earlier: Vec<(VarId, VarId)>,
 }
 
 /// Legacy `eliminate_tuple` (lam_pass_deep_flatten.rs;
 /// lam_pass_deep_flatten.ml:31-34) of a block `block` of `len` elements.
-/// Dense lookup by element; duplicate positions retain the last projection.
+/// Dense lookup by element; duplicate positions retain the last projection, and
+/// the variables of the others are aliases of its variable.
 /// O(projection spine + hit scan), and that of `TagInfo::field_at` per
 /// projection; scratch entries are cleared only when touched. A sort of the
 /// unwritten fields that are read.
@@ -160,6 +167,8 @@ fn eliminate_tuple(
     };
     projected.elements.clear();
     projected.unwritten.clear();
+    projected.again.clear();
+    projected.earlier.clear();
     loop {
         if let View::Let {
             var: field,
@@ -176,8 +185,11 @@ fn eliminate_tuple(
         {
             match tag.field_at(*index, info.name(), len) {
                 FieldAt::Written(element) => {
-                    if projected.elements.get(element).is_some_and(|(before, _)| before != *index) {
-                        return None;
+                    if let Some((before, first)) = projected.elements.get(element) {
+                        if before != *index {
+                            return None;
+                        }
+                        projected.again.push((first, element));
                     }
                     projected.elements.insert(element, (*index, field));
                 }
@@ -196,7 +208,16 @@ fn eliminate_tuple(
     if unwritten.windows(2).any(|pair| pair[0].0 == pair[1].0 && pair[0].1.name() != pair[1].1.name()) {
         return None;
     }
-    unwritten.dedup_by_key(|(at, ..)| *at);
+    let earlier = &mut projected.earlier;
+    for &(first, element) in &projected.again {
+        earlier.push((first, projected.elements.get(element).expect("an element that was read").1));
+    }
+    unwritten.dedup_by(|(at, _, first), (kept, _, last)| {
+        if at == kept {
+            earlier.push((*first, *last));
+        }
+        at == kept
+    });
     (!hit(e, body, var)).then_some(body)
 }
 
@@ -517,6 +538,10 @@ fn block_binding(
     for (.., var) in unwritten {
         none(e, groups, *var);
     }
+    for &(first, last) in &projected.earlier {
+        let last = e.node(View::Var { var: last }, 0, weight);
+        groups.push(Group::Single(1, first, last));
+    }
     e.release(value);
     if stripped != body {
         // The projections: their variables are the groups' now.
@@ -682,7 +707,7 @@ fn run(e: &mut Engine<'_>, root: NodeId) -> Changed {
     let mut beta = beta_table(e, root);
     // A block's arity is bounded by the original unit's node count. This
     // scratch table is reused for every candidate, clearing touched fields.
-    let mut projected = Projected { elements: DenseTable::new(e.bir().nodes.len()), unwritten: Vec::new() };
+    let mut projected = Projected { elements: DenseTable::new(e.bir().nodes.len()), unwritten: Vec::new(), again: Vec::new(), earlier: Vec::new() };
     let mut work = vec![Work::Aux(root)];
     let mut spines: Vec<Spine> = Vec::new();
     let mut groups = RecGroups::new();
@@ -1003,19 +1028,23 @@ mod tests {
     /// `let param = {b: call(), d: 7}`, a record of five fields that writes those
     /// at 1 and 3. The fields are bound in the order of the type, `None` for one
     /// that is not written. Two reads that give one variable to two fields leave
-    /// the block as it is.
+    /// the block as it is. A field that is read twice is bound once, whether or
+    /// not the first variable is `used`.
     #[test]
     fn named_block_of_a_sparse_record_binds_the_fields_by_name() {
         use crate::lambda::lam_tag_info::{SparseFields, TagInfo};
-        for (reads, eliminated) in [
-            (vec![(3, "d"), (4, "e"), (0, "a"), (1, "b")], true),
+        for (reads, used, eliminated) in [
+            (vec![(3, "d"), (4, "e"), (0, "a"), (1, "b")], true, true),
             // Through another type: `d` at 0.
-            (vec![(0, "d"), (1, "b")], true),
-            // One name twice at one position, the last read counts.
-            (vec![(0, "a"), (0, "a")], true),
+            (vec![(0, "d"), (1, "b")], true, true),
+            // One field twice, not written and written.
+            (vec![(0, "a"), (0, "a")], false, true),
+            (vec![(0, "a"), (0, "a")], true, true),
+            (vec![(1, "b"), (3, "d"), (1, "b")], false, true),
+            (vec![(1, "b"), (3, "d"), (1, "b"), (1, "b")], true, true),
             // One element, and one unwritten position, under two types.
-            (vec![(3, "d"), (0, "d")], false),
-            (vec![(0, "a"), (2, "c"), (0, "e")], false),
+            (vec![(3, "d"), (0, "d")], true, false),
+            (vec![(0, "a"), (2, "c"), (0, "e")], true, false),
         ] {
             let mut a = LamArena::new();
             let param = id("param", 1);
@@ -1025,7 +1054,7 @@ mod tests {
             let first = crate::bir::engine::testing::call(&mut a, "call", 20);
             let second = a.const_(C::int(7));
             let block = prim(&mut a, Primitive::Pmakeblock(tag, Mutable::Immutable), &[first, second]);
-            let vars: Vec<_> = (0..reads.len()).map(|at| a.var(id("field", 30 + at as i32))).collect();
+            let vars: Vec<_> = (usize::from(!used)..reads.len()).map(|at| a.var(id("field", 30 + at as i32))).collect();
             let mut root = prim(&mut a, Primitive::Pmakeblock(TagInfo::Tuple, Mutable::Immutable), &vars);
             for (at, &(position, name)) in reads.iter().enumerate().rev() {
                 let of = a.var(param);
@@ -1036,7 +1065,7 @@ mod tests {
             let root = a.let_(LetKind::Strict, param, block, root);
             let stats = compare(a, root);
             let fired = stats.rules.iter().any(|(rule, count)| *rule == "named-block" && *count != 0);
-            assert_eq!(fired, eliminated, "{reads:?}");
+            assert_eq!(fired, eliminated, "{reads:?}, the first used: {used}");
         }
     }
 

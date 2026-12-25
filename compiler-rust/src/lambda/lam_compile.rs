@@ -2007,7 +2007,8 @@ impl LambdaCompiler {
 
     /// `compile_ifthenelse` (lam_compile.ml:1579-1611) in a `NeedValue`
     /// continuation. Cost: both branches as values, and again as assignments
-    /// when one of them needs statements.
+    /// when one of them needs statements; then also a move of the statements of
+    /// the test, before which the result is declared.
     fn compile_if_value(
         &mut self,
         a: &mut LamArena,
@@ -2029,7 +2030,8 @@ impl LambdaCompiler {
         let tmp = self.fresh_tmp_ident();
         let then_block = self.compile_assign_to_target_block(a, &tmp, then_);
         let else_block = self.compile_assign_to_target_block(a, &tmp, else_);
-        prelude.push(JS::define(tmp, None, LetKind::Strict, &mut self.j));
+        // lam_compile.ml:1602: before the statements of the test.
+        prelude.insert(0, JS::define(tmp, None, LetKind::Strict, &mut self.j));
         prelude.push(JS::if_(cond.expr, &then_block, &else_block, &mut self.j));
         Compiled {
             prelude,
