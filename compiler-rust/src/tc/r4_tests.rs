@@ -935,7 +935,10 @@ fn an_open_without_the_name_is_searched_once() {
         // One that is hidden for a while.
         s.enter();
         let inner = bind(&mut s, "x", Namespace::Value, 0);
-        assert_eq!(steps::scope(|| assert_eq!(binder_of(s.find(x_key)), inner)), 1);
+        assert_eq!(
+            steps::scope(|| assert_eq!(binder_of(s.find(x_key)), inner)),
+            1
+        );
         s.leave();
         let last = steps::scope(|| assert_eq!(binder_of(s.find(x_key)), x));
         assert_eq!(last, 3, "the last function's run dropped, then the run");

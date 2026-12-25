@@ -1,0 +1,511 @@
+//! Modules of a unit (R5b-5, CHECKER_REWRITE.md 10.22, decisions 110 to 114):
+//! what a structure binds and leaves, `module N = M`, and `open`. Everything
+//! here is about names; the walk over the items is the caller's.
+
+use super::name_table::Name;
+use super::names::{ModuleShape, PathError};
+use super::scope::{
+    Binder, BinderKind, DEPRECATED, Found, Key, NONE, Namespace, OPEN_OVERRIDE, Scopes, TableId,
+    UnitSource,
+};
+use crate::js_ir::printer::convert_ident_cow;
+
+/// A structure being walked: 8 bytes, from [`Scopes::enter_structure`] to
+/// [`Scopes::leave_structure`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Structure {
+    /// `Scopes::log_mark` before its first binding.
+    pub log: u32,
+    /// The first binder an item of it can have.
+    pub first: u32,
+}
+
+/// How a module is bound: its place and what its attributes and its name ask
+/// for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModuleItem {
+    pub name: Name,
+    pub loc: u32,
+    /// Its own attributes have `@deprecated`.
+    pub deprecated: bool,
+    /// Warning 60 is wanted: it is on, and the place is not ghost.
+    pub arm: bool,
+}
+
+/// The names JavaScript gives the members of one structure after another.
+#[derive(Default)]
+pub struct JsNames {
+    /// By [`Name`]: the number of the structure that last had it.
+    seen: Vec<u32>,
+    structure: u32,
+}
+
+impl Scopes {
+    /// O(1): the scope of a structure's items.
+    pub fn enter_structure(&mut self) -> Structure {
+        let log = self.log_mark();
+        self.enter();
+        Structure {
+            log,
+            first: self.binders.len(),
+        }
+    }
+
+    /// The type or module of `key` that `structure` has already, for
+    /// `check_name` (compiler/ml/typemod.ml:612-645): asked before the item
+    /// that declares it again is read. Only while the scope of the structure
+    /// is the current one. An `open` declares nothing. 1 step.
+    pub fn declared_in(&self, structure: Structure, key: Key) -> Option<Binder> {
+        let head = self.head(key);
+        (head != NONE && head >= structure.first).then_some(Binder(head))
+    }
+
+    /// The end of a structure: its members, and its scope left. 2 steps a
+    /// binding, and the sort of the table.
+    pub fn leave_structure(&mut self, structure: Structure) -> TableId {
+        let table = self.seal(structure.log);
+        self.leave();
+        table
+    }
+
+    /// `module X = {..}`, whose members are `table`
+    /// (`Env.enter_module_declaration`, compiler/ml/env.ml:1876-1892). 2 steps.
+    pub fn bind_module(&mut self, item: ModuleItem, table: TableId) -> Binder {
+        self.enter_module(item, BinderKind::Module, table.0)
+    }
+
+    /// `module N = M`, where `path` is `M` (compiler/ml/typemod.ml:1262-1277).
+    /// The modules of the path are used and `N` stands for the last one; what
+    /// that is is asked when a member of `N` is. `modules` is scratch. The cost
+    /// of [`Scopes::lookup_path`] and [`Scopes::use_modules`], and 2 steps.
+    pub fn bind_alias(
+        &mut self,
+        item: ModuleItem,
+        path: &[Name],
+        loc: u32,
+        modules: &mut Vec<Found>,
+        source: &mut dyn UnitSource,
+    ) -> Result<Binder, PathError> {
+        let found = self.use_module(path, loc, modules, source)?;
+        Ok(self.enter_module(item, BinderKind::ModuleAlias, found.item.0))
+    }
+
+    /// The module `path` names, it and the modules before it used at `loc`
+    /// (`Typetexp.lookup_module`). `modules` is left with all of them, in
+    /// order. On `Err` those before the failing one are used, as OCaml reports
+    /// a deprecated one before the error; `modules` has only these.
+    pub fn use_module(
+        &mut self,
+        path: &[Name],
+        loc: u32,
+        modules: &mut Vec<Found>,
+        source: &mut dyn UnitSource,
+    ) -> Result<Found, PathError> {
+        let found = self.lookup_path(Namespace::Module, path, modules, source);
+        if let Ok(found) = found {
+            // The open the path starts in is used with its first module.
+            let layer = if path.len() == 1 { found.layer } else { NONE };
+            modules.push(Found { layer, ..found });
+        }
+        self.use_modules(modules, &path[..modules.len()], loc);
+        found
+    }
+
+    /// `open M` or `open! M` after [`Scopes::use_module`] (`open_signature`,
+    /// compiler/ml/env.ml:2018-2048): what `M` is, and when it has members a
+    /// layer of them. `root` is `ForeignTypes::module_spelling`'s. `report`
+    /// says that the open is not `open!`, has a place, and one of the warnings
+    /// 33, 44 and 45 is on: only then it can warn, now or later.
+    ///
+    /// Answers the shape; a functor and an abstract module are not opened.
+    pub fn open_module(
+        &mut self,
+        found: Found,
+        loc: u32,
+        root: u32,
+        report: bool,
+        source: &mut dyn UnitSource,
+    ) -> Result<ModuleShape, PathError> {
+        let shape = self.module_shape(found.item, source)?;
+        if let ModuleShape::Structure(table) = shape {
+            let flags = if report { 0 } else { OPEN_OVERRIDE };
+            let open = self.open(table, loc, root, flags);
+            if report {
+                self.arm_open(open);
+            }
+        }
+        Ok(shape)
+    }
+
+    /// 2 steps: a module pushed, armed for warning 60 and bound.
+    fn enter_module(&mut self, item: ModuleItem, kind: BinderKind, payload: u32) -> Binder {
+        let key = Key::new(item.name, Namespace::Module);
+        let binder = self.binders.push(key, payload, item.loc, kind);
+        if item.deprecated {
+            self.binders.used[binder.0 as usize] |= DEPRECATED;
+        }
+        let named = !matches!(
+            self.names.text(item.name).as_bytes().first(),
+            None | Some(b'_' | b'#')
+        );
+        if item.arm && named {
+            self.arm(binder);
+        }
+        self.bind(binder);
+        binder
+    }
+}
+
+impl JsNames {
+    /// `check_js_names` (compiler/ml/typemod.ml:649-679) of what was bound in
+    /// the current scope since `from`: the first value, extension or module,
+    /// in the order declared, whose name in JavaScript an earlier one has. A
+    /// value that a later one of its name replaced is no member, and an
+    /// `external` has no field. In the unit itself (`toplevel`) `default` keeps
+    /// its name.
+    ///
+    /// Cost: 1 step a binding, O(the names' bytes). A name JavaScript cannot
+    /// have, and only that, is spelled anew, which allocates.
+    pub fn clash(&mut self, scopes: &mut Scopes, from: u32, toplevel: bool) -> Option<Binder> {
+        self.structure = self.structure.checked_add(1).unwrap_or_else(|| {
+            self.seen.clear();
+            1
+        });
+        for at in from as usize..scopes.log.len() {
+            #[cfg(test)]
+            super::steps::tick();
+            let binder = scopes.log[at] as usize;
+            let key = scopes.binders.key[binder];
+            let field = match scopes.binders.kind[binder] {
+                BinderKind::Let
+                | BinderKind::Variable
+                | BinderKind::Alias
+                | BinderKind::Module
+                | BinderKind::ModuleAlias => scopes.heads[key as usize] == binder as u32,
+                BinderKind::Extension => true,
+                BinderKind::External
+                | BinderKind::Type
+                | BinderKind::Constructor
+                | BinderKind::Label
+                | BinderKind::FunctorParameter
+                | BinderKind::ModuleType => false,
+            };
+            if !field {
+                continue;
+            }
+            let name = js_name(scopes, Key(key).name(), toplevel);
+            if name.0 as usize >= self.seen.len() {
+                self.seen.resize(scopes.names.len() as usize, 0);
+            }
+            let last = &mut self.seen[name.0 as usize];
+            if *last == self.structure {
+                return Some(Binder(binder as u32));
+            }
+            *last = self.structure;
+        }
+        None
+    }
+}
+
+/// The name of a member in JavaScript (`Ext_ident.convert`). O(its bytes).
+fn js_name(scopes: &mut Scopes, name: Name, toplevel: bool) -> Name {
+    let text = scopes.names.text(name);
+    if toplevel && text == "default" {
+        return name;
+    }
+    match convert_ident_cow(text) {
+        std::borrow::Cow::Borrowed(same) if same.len() == text.len() => name,
+        other => {
+            let other = other.into_owned();
+            scopes.names.intern(&other)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::scope::{ResolvedKind, WarningKind};
+    use super::super::segment::Segment;
+    use super::super::steps;
+    use super::*;
+    use std::sync::Arc;
+
+    struct NoUnits;
+    impl UnitSource for NoUnits {
+        fn segment(&mut self, _: &str) -> Option<Arc<Segment>> {
+            None
+        }
+    }
+
+    fn unit() -> (Scopes, Structure) {
+        let mut s = Scopes::new();
+        s.enter();
+        let structure = s.enter_structure();
+        (s, structure)
+    }
+
+    fn key(s: &mut Scopes, text: &str, namespace: Namespace) -> Key {
+        Key::new(s.names.intern(text), namespace)
+    }
+
+    fn value(s: &mut Scopes, text: &str) -> Binder {
+        let key = key(s, text, Namespace::Value);
+        let binder = s.binders.push(key, 0, 0, BinderKind::Let);
+        s.bind(binder);
+        binder
+    }
+
+    fn item(s: &mut Scopes, text: &str, loc: u32, deprecated: bool) -> ModuleItem {
+        ModuleItem {
+            name: s.names.intern(text),
+            loc,
+            deprecated,
+            arm: true,
+        }
+    }
+
+    fn path(s: &mut Scopes, text: &str) -> Vec<Name> {
+        text.split('.').map(|name| s.names.intern(name)).collect()
+    }
+
+    /// `module text = {values}`.
+    fn module(s: &mut Scopes, text: &str, values: &[&str]) -> Binder {
+        let structure = s.enter_structure();
+        for name in values {
+            value(s, name);
+        }
+        let table = s.leave_structure(structure);
+        let item = item(s, text, 0, false);
+        s.bind_module(item, table)
+    }
+
+    fn alias(s: &mut Scopes, text: &str, target: &str) -> Result<Binder, PathError> {
+        let (item, path) = (item(s, text, 0, false), path(s, target));
+        s.bind_alias(item, &path, 0, &mut Vec::new(), &mut NoUnits)
+    }
+
+    fn open(s: &mut Scopes, text: &str, loc: u32, report: bool) {
+        let path = path(s, text);
+        let found = s.use_module(&path, loc, &mut Vec::new(), &mut NoUnits);
+        let shape = s.open_module(found.unwrap(), loc, NONE, report, &mut NoUnits);
+        assert!(matches!(shape, Ok(ModuleShape::Structure(_))));
+    }
+
+    fn find(s: &mut Scopes, text: &str) -> Option<Binder> {
+        let path = path(s, text);
+        let found = s.lookup_path(Namespace::Value, &path, &mut Vec::new(), &mut NoUnits);
+        found.ok().map(|found| match found.item.kind() {
+            ResolvedKind::Binder(binder) => binder,
+            other => panic!("{other:?}"),
+        })
+    }
+
+    #[test]
+    fn a_name_is_declared_once_a_structure() {
+        let (mut s, unit) = unit();
+        module(&mut s, "M", &["x"]);
+        let m = key(&mut s, "M", Namespace::Module);
+        assert!(s.declared_in(unit, m).is_some());
+        // `module N = {module M = {}}` may, before and after its own `M`.
+        let inner = s.enter_structure();
+        assert_eq!(s.declared_in(inner, m), None);
+        module(&mut s, "M", &[]);
+        assert!(s.declared_in(inner, m).is_some());
+        s.leave_structure(inner);
+        assert!(s.declared_in(unit, m).is_some(), "the outer one again");
+        // What an open brings is not declared, and a type is no module.
+        module(&mut s, "A", &["y"]);
+        open(&mut s, "A", 0, true);
+        let y = key(&mut s, "y", Namespace::Value);
+        assert_eq!(s.declared_in(unit, y), None);
+        let m = key(&mut s, "M", Namespace::Type);
+        assert_eq!(s.declared_in(unit, m), None);
+    }
+
+    /// `module B = {open A; let z = 1}`: `B.y` is not there, `A.y` is.
+    #[test]
+    fn an_open_brings_no_member() {
+        let (mut s, _) = unit();
+        module(&mut s, "A", &["y"]);
+        let b = s.enter_structure();
+        open(&mut s, "A", 0, true);
+        assert!(find(&mut s, "y").is_some());
+        value(&mut s, "z");
+        let table = s.leave_structure(b);
+        let b = item(&mut s, "B", 0, false);
+        s.bind_module(b, table);
+        assert_eq!(find(&mut s, "y"), None);
+        assert_eq!(find(&mut s, "B.y"), None);
+        assert!(find(&mut s, "B.z").is_some() && find(&mut s, "A.y").is_some());
+    }
+
+    /// Reached through an alias of an alias, a member is the binder itself;
+    /// an alias keeps the module it was made of when the name is bound again.
+    #[test]
+    fn an_alias_names_the_same_members() {
+        let (mut s, _) = unit();
+        let outer = s.enter_structure();
+        let m = module(&mut s, "M", &["x"]);
+        let table = s.leave_structure(outer);
+        let o = item(&mut s, "O", 0, false);
+        s.bind_module(o, table);
+        alias(&mut s, "N", "O.M").unwrap();
+        alias(&mut s, "P", "N").unwrap();
+        let x = find(&mut s, "O.M.x").unwrap();
+        assert_eq!(find(&mut s, "P.x"), Some(x));
+        s.enter();
+        module(&mut s, "N", &["other"]);
+        assert_eq!((find(&mut s, "N.x"), find(&mut s, "P.x")), (None, Some(x)));
+        s.leave();
+        assert_ne!(s.binders.used[m.0 as usize] & super::super::scope::USED, 0);
+        assert!(alias(&mut s, "Q", "O.Nope").is_err());
+        assert!(alias(&mut s, "Q", "Nope").is_err());
+        assert_eq!(find(&mut s, "Q.x"), None);
+    }
+
+    /// `module O = {@deprecated("m") module M = {}}`, then uses of `O.M`.
+    #[test]
+    fn a_deprecated_module_is_reported_where_it_is_named() {
+        let (mut s, _) = unit();
+        let outer = s.enter_structure();
+        let inner = s.enter_structure();
+        value(&mut s, "x");
+        let table = s.leave_structure(inner);
+        let m = item(&mut s, "M", 0, true);
+        s.bind_module(m, table);
+        let table = s.leave_structure(outer);
+        let o = item(&mut s, "O", 0, false);
+        s.bind_module(o, table);
+        let at = |s: &mut Scopes, text: &str, loc| {
+            let path = path(s, text);
+            let mut modules = Vec::new();
+            let found = s.use_module(&path, loc, &mut modules, &mut NoUnits);
+            (found.is_ok(), modules.len())
+        };
+        assert_eq!(at(&mut s, "O", 1), (true, 1));
+        assert_eq!(at(&mut s, "O.M", 2), (true, 2));
+        assert_eq!(
+            at(&mut s, "O.M.K", 3),
+            (false, 2),
+            "reported, then the error"
+        );
+        assert_eq!(at(&mut s, "O.K", 4), (false, 1));
+        alias(&mut s, "N", "O.M").unwrap();
+        assert_eq!(at(&mut s, "N", 5), (true, 1));
+        let warned: Vec<_> = s.warnings.iter().map(|w| (w.kind, w.loc)).collect();
+        let deprecated = |loc| (WarningKind::Deprecated, loc);
+        assert_eq!(warned, [deprecated(2), deprecated(3), deprecated(0)]);
+    }
+
+    /// Of two opens of one module the inner is used and the outer is not; an
+    /// open that may not report says nothing, now or at the end.
+    #[test]
+    fn what_opens_report() {
+        let (mut s, _) = unit();
+        value(&mut s, "x");
+        let unused = module(&mut s, "M", &["x"]);
+        open(&mut s, "M", 1, true);
+        open(&mut s, "M", 2, true);
+        let use_x = |s: &mut Scopes| {
+            let x = key(s, "x", Namespace::Value);
+            let found = s.find(x).unwrap();
+            s.use_found(found, x, 9);
+        };
+        use_x(&mut s);
+        use_x(&mut s);
+        open(&mut s, "M", 3, false);
+        use_x(&mut s);
+        open(&mut s, "M", 4, false);
+        s.finish();
+        let warned: Vec<_> = s.warnings.iter().map(|w| (w.kind, w.loc)).collect();
+        assert_eq!(warned.len(), 2, "{warned:?}");
+        assert_eq!(warned[0].1, 2, "`x` is shadowed, once");
+        assert_eq!(warned[1], (WarningKind::UnusedOpen, 1));
+        assert_ne!(s.binders.used[unused.0 as usize] & 1, 0);
+    }
+
+    /// `module A = {module I = {module K = {}}}`, a `K` of the unit, `open A`:
+    /// `I` and `I.K` use the open, for `I`; the `K` read from `I` is not
+    /// one the open brings, so it shadows nothing.
+    #[test]
+    fn a_module_found_through_an_open_uses_it() {
+        for target in ["I", "I.K"] {
+            let (mut s, _) = unit();
+            module(&mut s, "K", &[]);
+            let outer = s.enter_structure();
+            let inner = s.enter_structure();
+            module(&mut s, "K", &[]);
+            let table = s.leave_structure(inner);
+            let i = item(&mut s, "I", 0, false);
+            s.bind_module(i, table);
+            let table = s.leave_structure(outer);
+            let a = item(&mut s, "A", 0, false);
+            s.bind_module(a, table);
+            open(&mut s, "A", 1, true);
+            alias(&mut s, "N", target).unwrap();
+            assert_eq!(
+                s.opens[0].flags & super::super::scope::OPEN_USED,
+                1,
+                "{target}"
+            );
+            assert!(s.warnings.is_empty(), "{target}: {:?}", s.warnings);
+        }
+    }
+
+    #[test]
+    fn one_javascript_name_a_structure() {
+        let mut js = JsNames::default();
+        let mut clash = |make: &dyn Fn(&mut Scopes), toplevel| {
+            let (mut s, unit) = unit();
+            make(&mut s);
+            js.clash(&mut s, unit.log, toplevel)
+                .map(|binder| Key(s.binders.key[binder.0 as usize]).name())
+                .map(|name| s.names.text(name).to_string())
+        };
+        let two = |a: &'static str, b: &'static str| {
+            move |s: &mut Scopes| {
+                value(s, a);
+                value(s, b);
+            }
+        };
+        assert_eq!(clash(&two("delete", "$$delete"), true).unwrap(), "$$delete");
+        assert_eq!(clash(&two("$$delete", "delete"), true).unwrap(), "delete");
+        assert_eq!(clash(&two("x", "x"), true), None, "one replaces the other");
+        assert_eq!(clash(&two("default", "$$default"), true), None);
+        assert!(clash(&two("default", "$$default"), false).is_some());
+        let module_then_value = |s: &mut Scopes| {
+            module(s, "P", &["q"]);
+            value(s, "P");
+        };
+        assert_eq!(clash(&module_then_value, false).unwrap(), "P");
+        // Two structures have a name each.
+        let nested = |s: &mut Scopes| {
+            module(s, "P", &["q"]);
+            value(s, "q");
+        };
+        assert_eq!(clash(&nested, true), None);
+    }
+
+    /// Modules one in another, each with a name of the one around it.
+    #[test]
+    fn nested_structures_are_linear() {
+        for n in [1_000u64, 10_000] {
+            let (mut s, _) = unit();
+            let mut js = JsNames::default();
+            let count = steps::scope(|| {
+                let mut open = Vec::new();
+                for _ in 0..n {
+                    open.push(s.enter_structure());
+                    value(&mut s, "x");
+                }
+                while let Some(structure) = open.pop() {
+                    assert_eq!(js.clash(&mut s, structure.log, false), None);
+                    let table = s.leave_structure(structure);
+                    let m = item(&mut s, "M", 0, false);
+                    s.bind_module(m, table);
+                }
+            });
+            assert!(count <= 12 * n, "{count}");
+        }
+    }
+}

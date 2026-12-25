@@ -15497,8 +15497,8 @@ verdicts of decision 93 (a unit that names itself, `-open` of a unit before a mo
     `DeclRow`, a row of (parent, binder): the path printed and published (10.23) follows it. Nothing is copied: `prefix_idents` (env.ml:1506) has no counterpart.
 112. **A name once a structure** (612-645) needs no table: a type or module of the name is a repetition when `Scopes::head` of its key is
     a binder not older than the structure's first one. Asked for each declaration of a group before the first is bound (1523), for a module before its
-    body (1548): the error comes before any in the body. `Worker::named` and `unique_names` go. A type and a module have two namespaces. In one group the
-    second of two equal names is found when it is entered. Exceptions share a namespace with constructors and are R5b-6's (130).
+    body (1548): the error comes before any in the body. A type and a module have two namespaces. Two equal names in one group
+    are asked for before the group too, when nothing of it is bound: `Worker::named` stays for that, a generation a group of two or more, and is no longer asked of the unit. Exceptions share a namespace with constructors and are R5b-6's (130).
 113. **The path of `module N = M`** is looked up like any (`lookup_module`), so it uses and deprecates `M`; `N` is a `ModuleAlias` binder and
     nothing of `M` is read, but a missing unit or member is an error at the alias. Every module of the path is marked. `N` and `M` name the same
     declarations: `let f = (a: N.t): M.t => a` is accepted; `t` is printed `N.t`. A type of THIS unit through an alias gets an
@@ -15524,7 +15524,7 @@ verdicts of decision 93 (a unit that names itself, `-open` of a unit before a mo
       | of these, for a name asked before below the same number of opens | 77% | 94% |
 
       `int`, `string` and `unit` lead the list. So a key has *runs*, rows of 16 bytes (`scope::Passed`): no layer from `from` out to `to`, `to` excluded, has it, and `to` is the
-      next to look at. A lookup that meets `from` goes on at `to`; one that went past a layer in vain lengthens the run it met or adds one. A run says nothing of the binder in scope,
+      next to look at. A lookup that meets `from` goes on at `to`; one that went past a layer in vain adds a run. A run says nothing of the binder in scope,
       so `bind`, `open` and leaving a scope write nothing: a layer's index is not used again in a unit, and what is older than a layer never changes. The indices fall on the way out, so a run that starts
       above the layer looked at belongs to a scope that was left, and is dropped then. `reset` empties them by their rows. `find_below` and the candidates of constructors do not read them.
       A unit whose names are found at once writes nothing. (Built.)

@@ -211,6 +211,8 @@ pub(crate) mod pattern;
 pub(crate) mod possible;
 #[allow(dead_code)]
 pub(crate) mod exhaust;
+#[allow(dead_code)]
+pub(crate) mod module;
 mod generalize;
 pub mod unit;
 

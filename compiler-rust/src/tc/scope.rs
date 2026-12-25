@@ -120,10 +120,9 @@ impl BinderKind {
     /// O(1): the namespace a binder of this kind is bound in.
     pub const fn namespace(self) -> Namespace {
         match self {
-            BinderKind::Let
-            | BinderKind::Variable
-            | BinderKind::Alias
-            | BinderKind::External => Namespace::Value,
+            BinderKind::Let | BinderKind::Variable | BinderKind::Alias | BinderKind::External => {
+                Namespace::Value
+            }
             BinderKind::Type => Namespace::Type,
             BinderKind::Constructor | BinderKind::Extension => Namespace::Constructor,
             BinderKind::Label => Namespace::Label,
@@ -933,7 +932,10 @@ impl Scopes {
     #[cfg(test)]
     pub fn members_of(&self, table: TableId) -> Vec<(Key, u32)> {
         let (pool, first) = self.rows(table);
-        pool[first..].iter().map(|row| (Key(row.key), row.target)).collect()
+        pool[first..]
+            .iter()
+            .map(|row| (Key(row.key), row.target))
+            .collect()
     }
 
     /// The lookup of `key` among the binder `head` (or [`NONE`]) and the
@@ -1058,7 +1060,9 @@ impl Scopes {
             layer = row.older;
         }
         if missed {
-            self.remember(key, first, layer, run);
+            self.remember(key, first, layer);
+        } else {
+            debug_assert!(run == NONE || self.passed[run as usize].from == first);
         }
         found.or_else(|| {
             (head != NONE).then_some(Found {
@@ -1068,25 +1072,24 @@ impl Scopes {
         })
     }
 
-    /// Amortized O(1), no step: no layer from `from` out to `to` has `key`;
-    /// `run` is the run of the key the lookup met on the way, or [`NONE`].
-    fn remember(&mut self, key: Key, from: u32, to: u32, run: u32) {
+    /// Amortized O(1), no step: no layer from `from` out to `to` has `key`.
+    /// `from` is no layer of an older run: the lookup would have gone on from
+    /// that one's end, and there it stopped. For what ended that run, a layer
+    /// with the key or the binder in scope, is in scope while its layers are.
+    fn remember(&mut self, key: Key, from: u32, to: u32) {
         let at = key.0 as usize;
         if at >= self.passed_heads.len() {
             // Every key of a name below `names.len()` is below this.
-            self.passed_heads.resize(8 * self.names.len() as usize, NONE);
+            self.passed_heads
+                .resize(8 * self.names.len() as usize, NONE);
         }
-        if run != NONE {
-            self.passed[run as usize].to = to;
-            if self.passed[run as usize].from == from {
-                return;
-            }
-        }
+        let older = self.passed_heads[at];
+        debug_assert!(older == NONE || self.passed[older as usize].from < from);
         self.passed.push(Passed {
             key: key.0,
             from,
             to,
-            older: self.passed_heads[at],
+            older,
         });
         self.passed_heads[at] = self.passed.len() as u32 - 1;
     }
@@ -1187,7 +1190,11 @@ impl Scopes {
     /// [`Scopes::find`] without what it remembers.
     #[cfg(test)]
     pub fn find_in_every_layer(&self, key: Key) -> Option<Found> {
-        self.find_from(key, self.head(key), self.scopes[self.current as usize].opens)
+        self.find_from(
+            key,
+            self.head(key),
+            self.scopes[self.current as usize].opens,
+        )
     }
 
     /// Every candidate of the scope, appended to `out`.
