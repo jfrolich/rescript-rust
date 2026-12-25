@@ -15802,7 +15802,9 @@ The decisions start at 140, so that R5b-5 and R5b-6 can count on from 109.
     unit declines there, never clashes. The trace is in `Coercion`, its text R8c's.
 151. **Schemes with an open row.** A template keeps the settable-cell of a field and the reference of an opened `Reither` tag, which each use must have
     for itself. The second use of a value captures; when the template has such a field or tag (`Checker::copies_rows`), this use and all later ones are copies
-    (`Scheme::template` is `ROWS`), and so for an open row, whose variable keeps its name (ctype.ml:826) in a copy only: a copy and an instance both take 1 step a node. Members are always copied. Decided while coding, in place of a bit and `instance_open`.
+    (`Scheme::template` is `ROWS`), and so for an open row, whose variable keeps its name (ctype.ml:826) in a copy only. Cost, by reading and not measured: a copy takes the
+    steps of an instance and 1 more a node, for the pass over cells and references. A value used 1,000 times whose type has 10 nodes: about 10,000 steps more than with a
+    template, linear in the uses. The one capture that is thrown away takes 2 steps a node, once. Members are always copied. Decided while coding, in place of a bit and `instance_open`.
 152. **Declarations.** An object or variant below a parameter (`type t<'a> = [> #a] as 'a`, `constraint 'a = {"x": 'b}`) declines: the checks of 10.16 name a part
     by its index, which a tag does not have. Counted: none of the 3,811 files of the application and of the 158 of the runtime declares one, only tests do. It stays declined (owner: none yet). Well-foundedness starts again below an object or a variant (`rec_ok`, typedecl.ml:953). Variance: `Rpresent` as the row; `Reither` with the
     lower bits taken off; a settable field invariant (1127-1152). `flows_of` gets the three rules in place of its assertion.
