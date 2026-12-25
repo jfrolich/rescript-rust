@@ -21,10 +21,11 @@ use super::unify::Checker;
 use super::walk::typetexp::{Annot, AnnotState};
 use super::walk::{Error, ErrorKind, WalkState, Walker};
 use super::{Declined, Stop};
+use crate::diagnostics::WarningConfig;
 use crate::js_ir::printer::convert_ident_cow;
-use crate::parse_arena::{CoreTypeIdx, ParseArena};
+use crate::parse_arena::{CoreTypeIdx, ExprIdx, ParseArena};
 use crate::parser::ast::{
-    Attribute, ClosedFlag, ConstructorArguments, ConstructorDeclaration, CoreTypeDesc,
+    Attribute, Attributes, ClosedFlag, ConstructorArguments, ConstructorDeclaration, CoreTypeDesc,
     PrimitiveRepr, PrivateFlag, RecFlag, SignatureItem, SignatureItemDesc, StructureItem,
     StructureItemDesc, TypeDeclaration, TypeDeclarationOrigin, TypeKind, ValueBinding,
     ValueDescription,
@@ -53,8 +54,10 @@ impl<'a> From<&'a Vec<SignatureItem>> for Items<'a> {
 pub(super) enum Item<'a> {
     /// A group, and whether it is recursive.
     Types(bool, &'a [TypeDeclaration]),
-    /// A `let` that is not recursive.
+    /// A `let`.
     Values(RecFlag, &'a [ValueBinding]),
+    /// An expression that is an item, and the attributes of the item.
+    Evaluated(ExprIdx, &'a Attributes),
     /// An external the resolver leaves as written, or a value of an interface,
     /// and the location of the item (`val_loc`).
     Declared(&'a ValueDescription, u32),
@@ -101,7 +104,9 @@ impl<'a> Items<'a> {
                 StructureItemDesc::Pstr_value((recursive, bindings)) => {
                     return Item::Values(*recursive, arena.vb_list(*bindings));
                 }
-                StructureItemDesc::Pstr_eval(_) => Declined::Expression,
+                StructureItemDesc::Pstr_eval(evaluated) => {
+                    return Item::Evaluated(evaluated.0, &evaluated.1);
+                }
                 StructureItemDesc::Pstr_primitive(value) => {
                     return value_item(arena, value, items[at].pstr_loc.0);
                 }
@@ -206,7 +211,7 @@ pub fn scan_unit(unit: &Unit<'_>) -> Result<(), Declined> {
         super::steps::tick();
         match unit.items.item(unit.arena, at) {
             Item::Types(_, declarations) => scan_group(unit.arena, declarations)?,
-            Item::Values(..) | Item::Declared(..) | Item::Nothing => {}
+            Item::Values(..) | Item::Evaluated(..) | Item::Declared(..) | Item::Nothing => {}
             Item::Declined(reason) => return Err(reason),
         }
     }
@@ -392,6 +397,8 @@ pub struct Unit<'a> {
     pub has_interface: bool,
     /// `Clflags.keep_locs`: what it publishes says where it is written.
     pub keep_locations: bool,
+    /// Which warnings are on when it begins; its attributes change them.
+    pub warnings: &'a WarningConfig,
     pub opens: Opens<'a>,
 }
 
@@ -532,11 +539,13 @@ impl Worker {
     ) -> Result<(), Stop> {
         debug_assert!(self.groups.is_empty(), "the unit before is forgotten");
         scan_unit(unit).map_err(Stop::Declined)?;
+        self.scopes.warning_sets.start(unit.warnings.clone());
         self.scopes.enter();
         let own = self.scopes.names.intern(unit.name);
         self.scopes.hide_unit(own);
         self.open_initial(unit, source)?;
         self.scopes.enter();
+        let bound = self.scopes.log.len() as u32;
         self.generation = match self.generation.checked_add(1) {
             Some(generation) => generation,
             None => {
@@ -608,6 +617,25 @@ impl Worker {
                     Walker { annot, decls, w }.value_item(recursive, bindings)?;
                     self.values.push(self.w.exports.len() as u32);
                 }
+                Item::Evaluated(expression, attributes) => {
+                    self.w.rows.begin(unit.arena);
+                    let Worker {
+                        c,
+                        scopes,
+                        decls,
+                        st,
+                        w,
+                        ..
+                    } = self;
+                    let annot = Annot {
+                        c,
+                        scopes,
+                        arena: unit.arena,
+                        st,
+                        units: source,
+                    };
+                    Walker { annot, decls, w }.expression_item(expression, attributes)?;
+                }
                 Item::Declared(value, loc) => {
                     let Worker {
                         c,
@@ -633,6 +661,7 @@ impl Worker {
         }
         self.c.set_env(self.scopes.environment);
         self.check_values()?;
+        self.scopes.mark_exported(bound);
         let Worker {
             c,
             scopes,

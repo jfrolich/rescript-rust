@@ -1,0 +1,1 @@
+- Read the GADT equations of a pattern from the environment they were added to, instead of copying each into the environment of every later pattern.

@@ -595,8 +595,12 @@ fn records_args_for_le_pats<'p>(
 /// Cost: one step per pair of nodes. Where the shapes differ, what [`missed`]
 /// costs, and a search
 /// ([`parmatch_satisfiable`](crate::types::typecore::parmatch_satisfiable))
-/// only where it says [`Missed::Ask`].
+/// only where it says [`Missed::Ask`]. O(1) for one pattern twice: the contexts
+/// of one match share theirs, and a pattern covers itself.
 fn le_pat<'a>(pa: &PatArena<'a>, p: &'a Pattern, q: &'a Pattern) -> bool {
+    if std::ptr::eq(p, q) {
+        return true;
+    }
     match (&p.pat_desc, &q.pat_desc) {
         (PatternDesc::Tpat_var(..) | PatternDesc::Tpat_any, _) => true,
         (PatternDesc::Tpat_alias(p, _, _), _) => le_pat(pa, pa.pat(*p), q),
@@ -692,6 +696,9 @@ enum Missed {
 /// is a single value.
 fn missed<'p>(pa: &PatArena<'p>, p: &'p Pattern, q: &Pattern) -> Missed {
     count_step();
+    if std::ptr::eq(p, q) {
+        return Missed::No;
+    }
     match (&p.pat_desc, &q.pat_desc) {
         (PatternDesc::Tpat_any | PatternDesc::Tpat_var(..), _) => Missed::No,
         (PatternDesc::Tpat_alias(p, _, _), _) => missed(pa, pa.pat(*p), q),
@@ -7629,118 +7636,33 @@ fn transl_normal_path<B: RawLambdaBuilder>(b: &B, path: &crate::types::path::Pat
     }
 }
 
-/// Translate an extension path to a RawLambda.
-/// Equivalent to OCaml's `transl_extension_path`.
+/// `Transl_path.transl_extension_path env path` (compiler/ml/transl_path.ml:46):
+/// the path with the aliases of its prefix followed in `env`, the environment
+/// of the pattern. The environment follows those of local modules and keeps the
+/// positions of their fields; what it leaves starts at a unit, whose aliases
+/// are in its components. Cost: one module lookup a step of the path, and one
+/// probe of the compilation's table of normalized paths.
 fn transl_extension_path<B: RawLambdaBuilder>(
     b: &B,
     ctx_ref: &TypeContext,
     env: EnvRef,
     path: &crate::types::path::Path,
 ) -> RawLambda {
-    // OCaml: transl_extension_path = transl_value_path = fun env path ->
-    //   transl_normal_path (Env.normalize_path_prefix env path)
-    if let Some(typed_env) = ctx_ref.get_typed_env(env) {
-        let normalized = typed_env.normalize_path_prefix(ctx_ref, path);
-        // If normalization didn't resolve (still Pdot chain), try via type context's
-        // resolved module sig cache for persistent module aliases
-        let normalized = normalize_path_via_ctx(ctx_ref, &normalized);
-        transl_normal_path(b, &normalized)
-    } else {
-        let normalized = normalize_path_via_ctx(ctx_ref, path);
-        transl_normal_path(b, &normalized)
-    }
-}
-
-/// Normalize a value path's prefix through the type context's module sig cache.
-/// This handles persistent module aliases that Env::normalize_path can't resolve.
-fn normalize_path_via_ctx(
-    ctx_ref: &TypeContext,
-    path: &crate::types::path::Path,
-) -> crate::types::path::Path {
     use crate::types::path::Path;
 
-    match path.view() {
-        PathView::Pdot(prefix, name, pos) => {
-            // First normalize the prefix recursively
-            let norm_prefix = normalize_module_path_via_ctx(ctx_ref, prefix);
-            if norm_prefix == *prefix {
-                *path
-            } else {
-                Path::pdot_pos(norm_prefix, *name, *pos)
-            }
-        }
-        _ => *path,
-    }
-}
-
-/// Normalize a module path through the type context's module sig cache.
-fn normalize_module_path_via_ctx(
-    ctx_ref: &TypeContext,
-    path: &crate::types::path::Path,
-) -> crate::types::path::Path {
-    use crate::types::decl::{ModuleType, SignatureItem};
-    use crate::types::path::Path;
-
-    // First normalize prefix recursively for Pdot
-    let path = match path.view() {
-        PathView::Pdot(prefix, name, pos) => {
-            let norm_prefix = normalize_module_path_via_ctx(ctx_ref, prefix);
-            if norm_prefix == *prefix {
-                *path
-            } else {
-                Path::pdot_pos(norm_prefix, *name, *pos)
-            }
-        }
-        _ => *path,
+    let env = ctx_ref
+        .get_typed_env(env)
+        .expect("the environment of a pattern is stored");
+    let normalized = env.normalize_path_prefix(ctx_ref, path);
+    let normalized = match normalized.view() {
+        PathView::Pdot(prefix, name, pos) => Path::pdot_pos(
+            crate::types::ctype::normalize_path_full(ctx_ref, &env, prefix),
+            *name,
+            *pos,
+        ),
+        _ => normalized,
     };
-
-    // Check if this path resolves to a module alias via sig caches
-    match path.view() {
-        PathView::Pdot(prefix, name, _) => {
-            // Strategy 1: check the qualified module components cache.
-            // This covers persistent module aliases like Js.Exn → Stdlib_Exn
-            // that were resolved during type checking via with_resolved_module_components_for_path.
-            let key = crate::types::context::QualifiedModuleComponentsCacheKey::new(*prefix, None);
-            if let Some(alias_target) = ctx_ref.find_module_alias_in_components(&key, name) {
-                if !alias_target.same(&path) {
-                    return normalize_module_path_via_ctx(ctx_ref, &alias_target);
-                }
-            }
-
-            // Strategy 2: try to find the parent module's signature from sig caches.
-            let prefix_name = prefix.name();
-            if let Some((_, sig)) = ctx_ref.find_resolved_module_sig(&prefix_name, None) {
-                for item in sig.iter() {
-                    if let SignatureItem::SigModule(id, md, _) = item {
-                        if id.name() == name {
-                            if let ModuleType::MtyAlias(_, alias_path) = &md.md_type {
-                                return normalize_module_path_via_ctx(ctx_ref, alias_path);
-                            }
-                        }
-                    }
-                }
-            } else {
-                let alias_path = {
-                    ctx_ref.renamed_module_sig(&prefix_name).and_then(|sig| {
-                        sig.iter().find_map(|item| match item {
-                            SignatureItem::SigModule(id, md, _) if id.name() == name => {
-                                match &md.md_type {
-                                    ModuleType::MtyAlias(_, alias_path) => Some(alias_path.clone()),
-                                    _ => None,
-                                }
-                            }
-                            _ => None,
-                        })
-                    })
-                };
-                if let Some(alias_path) = alias_path {
-                    return normalize_module_path_via_ctx(ctx_ref, &alias_path);
-                }
-            }
-            path
-        }
-        _ => path,
-    }
+    transl_normal_path(b, &normalized)
 }
 
 /// Combine constructor matching results.
