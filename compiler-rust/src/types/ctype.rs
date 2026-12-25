@@ -679,24 +679,10 @@ pub(crate) fn lookup_type_decl_for_path<'a>(
         return Some(super::decl::TypeDeclarationRef::Borrowed(decl));
     }
 
-    // Try direct env lookup. For qualified paths, only accept exact
-    // identity matches (`Path.same`) to mirror OCaml's stamp-based lookup.
-    // Name-only equality can pick declarations from different scopes.
-    let exact_env_decl = match path.view() {
-        PathView::Pident(id) => env.find_type_by_ident(id),
-        _ => env.lookup_type(path),
-    };
-    if let Ok(decl) = exact_env_decl {
-        let exact_lookup = match path.view() {
-            PathView::Pident(_) => true,
-            _ => decl
-                .type_path
-                .as_ref()
-                .is_some_and(|decl_path| decl_path.same(path)),
-        };
-        if exact_lookup {
-            return Some(super::decl::TypeDeclarationRef::Borrowed(decl));
-        }
+    if let PathView::Pident(id) = path.view()
+        && let Ok(decl) = env.find_type_by_ident(id)
+    {
+        return Some(super::decl::TypeDeclarationRef::Borrowed(decl));
     }
 
     // OCaml compiler/ml/ctype.ml:759-762 asks `Env.find_type` for
@@ -5093,89 +5079,24 @@ fn try_expand_head_with_mode(
             // hits to unrelated declarations.
             let mut forbid_fallback_manifest_expansion = false;
             let mut local_env_type_is_authoritative = false;
-            let exact_env_decl = match path.view() {
-                PathView::Pident(id) => {
-                    // OCaml compiler/ml/env.ml:800-813 uses
-                    // `IdTbl.find_same` for Pident paths, and ctype.ml:1367-1372
-                    // falls through to normalization only after that exact
-                    // expansion lookup fails. Do not let a same-name local type
-                    // suppress stamp-based expansion for imported aliases.
-                    env.find_type_by_ident(id)
-                }
-                _ => env.lookup_type(&path),
-            };
-            if let Ok(env_decl) = exact_env_decl {
-                let exact_lookup = match path.view() {
-                    PathView::Pident(_) => {
-                        // OCaml abbreviation expansion calls `Env.find_type`,
-                        // whose `Pident` case is exact `IdTbl.find_same`;
-                        // do not use Rust's broader recovery fallback here
-                        // (compiler/ml/env.ml:800-813,862,
-                        // compiler/ml/ctype.ml:1395-1439).
-                        true
-                    }
-                    PathView::Pdot(_, _, _) => {
-                        // OCaml `Env.find_type` resolves every qualified path
-                        // through `find_module_descr` and the parent component
-                        // table (compiler/ml/env.ml:781-813). Even an exact
-                        // declaration cached in Rust's flat Env must take that
-                        // route: a `Papply` parent forces the functor component
-                        // and result substitutions in env.ml:1595-1602 and
-                        // env.ml:1699-1710 before exposing the type.
-                        false
-                    }
-                    PathView::Papply(_, _) => false,
-                };
-                local_env_type_is_authoritative = matches!(path.view(), crate::types::path::PathView::Pident(id) if !id.is_persistent() && id.stamp() != 0)
-                    && exact_lookup;
-                if exact_lookup {
-                    let self_manifest = env_decl.type_manifest.is_some_and(|manifest| {
-                        let manifest = ctx.repr(manifest);
-                        let manifest_desc = ctx.borrow_desc(manifest);
-                        matches!(
-                            &*manifest_desc,
-                            TypeDesc::Tconstr {
-                                path: manifest_path, ..
-                            } if manifest_path.same(&path)
-                        )
-                    });
-                    let alias_backed_parent = match path.view() {
-                        PathView::Pdot(parent, _, _) => {
-                            let mut persistent_env = in_process_module_resolution_env(ctx);
-                            // OCaml compiler/ml/env.ml:800-813 resolves type
-                            // expansions through `find_type_full`, whose
-                            // dotted case descends via env.ml:781-793
-                            // `find_module_descr` and `comp_components`.
-                            // Probe the alias from that component table instead
-                            // of forcing env.ml:865-882 `find_module`.
-                            crate::types::typecore::module_alias_target_for_path(
-                                parent,
-                                env,
-                                &mut persistent_env,
-                                ctx,
-                            )
-                            .is_some()
-                        }
-                        _ => false,
-                    };
-                    if self_manifest && alias_backed_parent {
-                    } else if let Some(manifest) = env_decl.type_manifest {
-                        if can_expand_decl_manifest(env_decl, manifest) {
-                            let params = &env_decl.type_params;
-                            if params.len() == args.len() {
-                                return expand_with_subst(params, manifest);
-                            } else {
-                                forbid_fallback_manifest_expansion = true;
-                            }
-                        } else {
-                            forbid_fallback_manifest_expansion = true;
-                        }
-                    } else {
-                        // Abstract type with no manifest found in env.
-                        // Don't fall through to stamp-based lookup — the env is
-                        // authoritative and this type should NOT be expanded.
-                        forbid_fallback_manifest_expansion = true;
-                    }
+            // OCaml compiler/ml/env.ml:800-813 uses `IdTbl.find_same` for
+            // Pident paths, and ctype.ml:1367-1372 falls through to
+            // normalization only after that exact expansion lookup fails. Do
+            // not let a same-name local type suppress stamp-based expansion
+            // for imported aliases. A qualified path goes through the
+            // components of its module (1b).
+            if let PathView::Pident(id) = path.view()
+                && let Ok(env_decl) = env.find_type_by_ident(id)
+            {
+                local_env_type_is_authoritative = !id.is_persistent() && id.stamp() != 0;
+                // An abstract type without a manifest is not expanded: the
+                // environment is authoritative.
+                forbid_fallback_manifest_expansion = true;
+                if let Some(manifest) = env_decl.type_manifest
+                    && can_expand_decl_manifest(env_decl, manifest)
+                    && env_decl.type_params.len() == args.len()
+                {
+                    return expand_with_subst(&env_decl.type_params, manifest);
                 }
             }
 
@@ -15993,12 +15914,7 @@ fn nondep_type_rec(
 
     let desc = ctx.get_desc(ty).into_desc();
     let new_desc = match &desc {
-        TypeDesc::Tconstr {
-            path,
-            args,
-            abbrev,
-
-        } => {
+        TypeDesc::Tconstr { path, args, .. } => {
             if path.is_free(mid) {
                 let normalized_path = env.normalize_path_prefix(ctx, path);
                 if normalized_path != *path && !normalized_path.is_free(mid) {
@@ -16017,59 +15933,11 @@ fn nondep_type_rec(
                     cache.insert(ty, result);
                     return Some(result);
                 }
-                // Expand the abbreviation — this is the key operation.
-                // OCaml: expand_abbrev env (newty2 ty.level ty.desc)
-                //
-                let expanded = {
-                    // Prefer direct env lookup for types through the functor
-                    // parameter. OCaml's expand_abbrev uses Env.find_type here;
-                    // using the generic abbreviation cache first can preserve a
-                    // stale self-manifest and fail to eliminate the dependency.
-                    let decl = env.lookup_type(path).ok()?;
-                    // `Env.find_type_expansion` (compiler/ml/env.ml:944-956):
-                    // a private abstract abbreviation without a constructor
-                    // row cannot be expanded, so the dependency stays.
-                    if decl.type_manifest.is_some_and(|body| {
-                        decl.type_private == PrivateFlag::Private
-                            && matches!(decl.type_kind, super::TypeKind::TypeAbstract)
-                            && !super::btype::has_constr_row(ctx, body)
-                    }) {
-                        return None;
-                    }
-                    if let Some(manifest) = decl.type_manifest {
-                        let params = &decl.type_params;
-                        if params.len() == args.len() {
-                            // Substitute params -> args in manifest
-                            let expanded = subst_with_memo(
-                                ctx,
-                                env,
-                                ty,
-                                proper_abbrevs(ctx, path, ctx.type_list(args), *abbrev),
-                                PrivateFlag::Public,
-                                AbbrevApplication {
-                                    params: params.into(),
-                                    body: manifest,
-                                    args: ctx.type_list(args),
-                                },
-                                Clash::Undo,
-                            );
-                            // `Cannot_expand | Unify _ -> raise Not_found`
-                            // (ctype.ml:4437).
-                            expanded.ok()
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                }
-                .or_else(|| {
-                    // Fall back to the general expand_head machinery for
-                    // aliases that are not directly represented in the local
-                    // module signature.
-                    let temp = ctx.new_generic_type(desc);
-                    try_expand_head(ctx, env, temp)
-                });
+                // `expand_abbrev env (newty2 ty.level ty.desc)`
+                // (compiler/ml/ctype.ml:4428-4437).
+                let copy = ctx.new_type(desc);
+                ctx.set_level(copy, ctx.get_level(ty));
+                let expanded = try_expand_head(ctx, env, copy);
                 match expanded {
                     Some(expanded) => {
                         let expanded = ctx.repr(expanded);
