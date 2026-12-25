@@ -1192,6 +1192,199 @@ mod replay {
         assert_eq!(r.work, [NodeId(7)]);
     }
 
+    use crate::bir::ImportId;
+    use crate::bir::lower::js::Found;
+    use crate::bir::lower::js_stmt::Import;
+
+    /// `if (x) { f; g(() => { x; }); } else { M1; }`: the references of the
+    /// condition and of both lists and the literal, but not what the literal
+    /// holds. The work stack keeps what it held.
+    #[test]
+    fn the_references_of_a_statement_are_those_of_its_lists_and_of_no_function() {
+        let mut u = unit();
+        let mut r = Rows::default();
+        let m = module(&mut u, 1);
+        let g = fresh(&mut u);
+        let test = r.var(&mut u.b, u.x);
+        let f = r.var(&mut u.b, u.f);
+        let imported = r.qualified(&mut u.b, m, None);
+        let callee = r.var(&mut u.b, g);
+        let ids = [&test, &f, &callee, &imported].map(|value| r.id(&u.b, Rows::of(value)));
+        let (literal, header) = function(&mut r, &mut u, None);
+        let value = call(&mut r, &mut u, callee, vec![literal]);
+        let (first, second) = (r.exp(&mut u.b, f), r.exp(&mut u.b, value));
+        let yes = r.list(&mut u.b, 2, [first, second].into_iter());
+        let other = r.exp(&mut u.b, imported);
+        let no = r.list(&mut u.b, 1, std::iter::once(other));
+        let statement = r.if_plain(&mut u.b, test, yes, no);
+        r.work.push(NodeId(7));
+        let steps = r.steps();
+        let mut found = Vec::new();
+        let read = r.references_in(&u.b, &statement, |at| found.push(at));
+        let expected = [
+            Found::Var { var: u.x, id: ids[0] },
+            Found::Var { var: u.f, id: ids[1] },
+            Found::Var { var: g, id: ids[2] },
+            Found::Module { module: m, id: ids[3] },
+            Found::Function(header),
+        ];
+        // The order of the visits is the implementation's.
+        assert_eq!(found.len(), expected.len());
+        assert!(expected.iter().all(|at| found.contains(at)), "{found:?}");
+        // The `if`, its blocks, the condition; two statements, `f`, the call
+        // with its callee and literal; a statement and `M1`.
+        assert_eq!(read, 4 + 6 + 2);
+        assert_eq!((r.steps(), &r.work[..]), (steps, &[NodeId(7)][..]));
+    }
+
+    #[test]
+    fn the_references_of_a_statement_cost_one_read_a_node_at_any_depth() {
+        for depth in [1_000u32, 10_000] {
+            let mut u = unit();
+            let mut r = Rows::default();
+            let last = r.var(&mut u.b, u.f);
+            let value = nested(&mut r, &mut u, depth, last);
+            let statement = r.exp(&mut u.b, value);
+            let mut found = 0;
+            let read = r.references_in(&u.b, &statement, |_| found += 1);
+            assert_eq!((found, read), (depth + 1, 2 * depth + 2));
+            let again = allocation_counter::measure(|| {
+                r.references_in(&u.b, &statement, |_| {});
+            });
+            assert_eq!(again.count_total, 0, "{again:?}");
+        }
+    }
+
+    /// The entry of an imported module `M<stamp>`.
+    fn module(u: &mut Unit, stamp: i32) -> ImportId {
+        u.b.pools.j_modules.push(crate::js_ir::ModuleId {
+            id: crate::ident::Ident::new("M", stamp, crate::ident::IdentFlags::NONE),
+            kind: crate::js_ir::Kind::Ml,
+            dynamic_import: false,
+        });
+        ImportId(u.b.pools.j_modules.len() as u32 - 1)
+    }
+
+    /// What `imports` gives for `s`, up to the first `stop`, and the nodes
+    /// it read.
+    fn imported(r: &mut Rows, u: &Unit, s: &S, stop: Option<Import>) -> (Vec<Import>, u32) {
+        let mut found = Vec::new();
+        let steps = r.steps();
+        let read = r.imports(&u.b, s, |import| {
+            found.push(import);
+            Some(import) == stop
+        });
+        assert_eq!(r.steps(), steps, "a reader counts no step");
+        (found, read)
+    }
+
+    /// `{ M1(Some(x), () => { M2; }); if (M3) { M4; } else { M5; } M1; }`
+    /// is given in the order of print, the body of the literal where the
+    /// literal stands and the lists after the condition. `Some(x)` that
+    /// prints as `x` is no import. A visitor that has seen enough ends the
+    /// walk, and what the work stack held stays.
+    #[test]
+    fn the_imports_of_a_statement_are_found_in_the_order_of_print() {
+        let mut u = unit();
+        let mut r = Rows::default();
+        let m: Vec<ImportId> = (1..=5).map(|stamp| module(&mut u, stamp)).collect();
+        let listed = |r: &mut Rows, u: &mut Unit, module: ImportId| {
+            let value = r.qualified(&mut u.b, module, None);
+            let statement = r.exp(&mut u.b, value);
+            r.list(&mut u.b, 1, std::iter::once(statement))
+        };
+        let callee = r.qualified(&mut u.b, m[0], None);
+        let x = r.var(&mut u.b, u.x);
+        let wrapped = r.optional(&mut u.b, x, false);
+        let x = r.var(&mut u.b, u.x);
+        let identity = r.optional(&mut u.b, x, true);
+        let header = u.b.function_header(crate::bir::VarSpan { start: 0, len: 0 }, Default::default(), LamLoc::NONE);
+        let body = listed(&mut r, &mut u, m[1]);
+        let function = r.function(&mut u.b, header, body);
+        let value = call(&mut r, &mut u, callee, vec![wrapped, identity, function]);
+        let first = r.exp(&mut u.b, value);
+        let test = r.qualified(&mut u.b, m[2], None);
+        let (yes, no) = (listed(&mut r, &mut u, m[3]), listed(&mut r, &mut u, m[4]));
+        let second = r.if_plain(&mut u.b, test, yes, no);
+        let last = r.qualified(&mut u.b, m[0], None);
+        let last = r.exp(&mut u.b, last);
+        let list = r.list(&mut u.b, 3, [first, second, last].into_iter());
+        let block = r.block_of(&mut u.b, list);
+
+        let module = |at: usize| Import::Module(m[at]);
+        let all = [module(0), Import::Option, module(1), module(2), module(3), module(4), module(0)];
+        r.work.push(NodeId(7));
+        let (found, whole) = imported(&mut r, &u, &block, None);
+        assert_eq!(found, all);
+        let mut before = 0;
+        for end in 1..all.len() {
+            let (found, read) = imported(&mut r, &u, &block, Some(all[end - 1]));
+            assert_eq!(found, all[..end]);
+            assert!(before < read && read < whole, "{before} {read} {whole}");
+            before = read;
+        }
+        assert_eq!(r.work, [NodeId(7)]);
+    }
+
+    /// One read a node at any depth, without recursion, and a second walk
+    /// as deep allocates nothing.
+    #[test]
+    fn the_imports_of_a_statement_cost_one_read_a_node_at_any_depth() {
+        for depth in [1_000u32, 10_000] {
+            let mut u = unit();
+            let mut r = Rows::default();
+            let m = module(&mut u, 1);
+            let last = r.qualified(&mut u.b, m, None);
+            let value = nested(&mut r, &mut u, depth, last);
+            let statement = r.exp(&mut u.b, value);
+            // The statement, and the sequences with their operands.
+            assert_eq!(imported(&mut r, &u, &statement, None), (vec![Import::Module(m)], 2 * depth + 2));
+            let again = allocation_counter::measure(|| {
+                r.imports(&u.b, &statement, |_| false);
+            });
+            assert_eq!(again.count_total, 0, "{again:?}");
+        }
+    }
+
+    /// A header has a literal from its construction to its release. The id
+    /// is that of the literal: its owner is the statement that holds it.
+    #[test]
+    fn a_live_literal_is_found_by_its_header() {
+        let mut u = unit();
+        let mut r = Rows::default();
+        let (function, header) = function(&mut r, &mut u, None);
+        let none = u.b.function_header(crate::bir::VarSpan { start: 0, len: 0 }, Default::default(), LamLoc::NONE);
+        let id = r.id(&u.b, Rows::of(&function));
+        assert_eq!(r.literal(&u.b, header), Some(id));
+        assert_eq!(r.literal(&u.b, none), None);
+        let statement = r.exp(&mut u.b, function);
+        assert_eq!(r.literal(&u.b, header), Some(id));
+        assert_eq!(r.owner(&u.b, id), Some(r.stmt_id(&u.b, &statement)));
+        r.release_stmt(&mut u.b, statement);
+        assert_eq!(r.literal(&u.b, header), None);
+    }
+
+    /// `complete` leaves the arena as `Bir::finish_bulk` does.
+    #[test]
+    fn a_complete_unit_is_the_one_bulk_construction_ends_with() {
+        let build = || {
+            let mut u = unit();
+            let mut r = Rows::default();
+            let inside = u.f;
+            let (function, _) = function(&mut r, &mut u, Some(inside));
+            let statement = r.exp(&mut u.b, function);
+            let list = r.list(&mut u.b, 1, std::iter::once(statement));
+            let block = r.block_of(&mut u.b, list);
+            (u, r, block)
+        };
+        let ((mut left, mut r, block), (mut right, _, root)) = (build(), build());
+        let bulk = left.b.dump();
+        r.complete(&mut left.b, &block);
+        right.b.finish_bulk(root.0);
+        assert_eq!(left.b.dump(), right.b.dump());
+        assert_ne!(left.b.dump(), bulk, "the pass has something to write");
+    }
+
     #[test]
     #[should_panic(expected = "a descent for a flag that is neither HAS_FUN nor HAS_GLOBAL")]
     fn the_descent_is_asked_for_literals_and_globals_only() {
@@ -2287,14 +2480,15 @@ mod replay {
             }
             let rebuilt = b.list(mark);
             b.set_body_adopting(&mut block, 0, rebuilt);
-            let on_builder: Vec<Kind> = (0..b.block_len(&block)).map(|at| b.statement_row(b.block_statement(&block, at)).kind).collect();
-            assert_eq!(b.block_statement(&block, 0).node_id(), kept);
+            let list = b.take_body(&mut block, 0);
+            let on_builder: Vec<Kind> = (0..list.len()).map(|at| b.row_at(list, at).kind).collect();
+            assert_eq!(b.statement_at(list, 0).stmt.node_id(), kept);
             assert_eq!((&on_rows[..], &on_builder[..]), (&[Kind::Exp, Kind::Return, Kind::Exp][..], &[Kind::Exp, Kind::Return, Kind::Exp][..]));
             // What each statement holds, and the block over them: on rows
             // what a descent finds, on the builder the flags a descent
             // follows. The second holds a global, the third a function
             // literal, the block both.
-            let builder_hold: Vec<u16> = (0..b.block_len(&block)).map(|at| b.statement_row(b.block_statement(&block, at)).flags & BOTH).collect();
+            let builder_hold: Vec<u16> = (0..list.len()).map(|at| b.row_at(list, at).flags & BOTH).collect();
             assert_eq!(rows_hold, [0, flag::HAS_GLOBAL, flag::HAS_FUN]);
             assert_eq!(builder_hold, rows_hold);
             assert_eq!(block.row.flags & BOTH, rows_hold.iter().fold(0, |all, held| all | held));

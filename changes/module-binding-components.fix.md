@@ -1,0 +1,1 @@
+- A nested module of a `module type of` is looked up where it stands. A valid unit was refused with "does not match the interface (inferred signature)" when the same module had been looked up in another place before.

@@ -22,7 +22,7 @@
 //! The functions named `write_*` replace what a constructor wrote by its
 //! print form. The seal calls them, once a node, with the decision it took;
 //! no walk of the builder enters a node after that.
-use super::builder::{Builder, INHERITED, J, Kind, List, PURITY, Row, S, flag};
+use super::builder::{Builder, INHERITED, J, Kind, List, PURITY, Row, S, block_at, flag};
 use super::builder_shape::{Scalar, is_row, property_key};
 use super::raw::{RawClass, RawContext};
 use super::{Unsupported, literal, raw};
@@ -138,12 +138,6 @@ pub(super) fn is_same_import(left: &Expression<'_>, right: &Expression<'_>) -> b
     }
 }
 
-/// Whether `statement` is the `break` a clause ends with: no statement of
-/// the lowering's list. O(1).
-pub(super) fn ends_case(statement: &Statement<'_>) -> bool {
-    matches!(statement, Statement::BreakStatement(node) if node.node_id.get() == NodeId::DUMMY)
-}
-
 /// Statements.
 impl<'a> Builder<'a> {
     /// A name of `variable` that is no operand: it has no row. O(1).
@@ -234,17 +228,16 @@ impl<'a> Builder<'a> {
     }
 
     /// `for (; target <= end; ++target) { body }`, over a variable declared
-    /// before the loop. As [`Builder::for_range`]. `Err` for a target that is
-    /// no identifier: it would be computed twice a turn.
-    pub fn for_range_existing(&mut self, label: Option<u32>, target: J<'a>, bound: Bound<'a>, body: List) -> Result<S<'a>, Unsupported> {
-        let Expression::Identifier(name) = &target.expr else {
-            return Err(Unsupported("non-variable existing range target"));
-        };
+    /// before the loop. As [`Builder::for_range`]. Panics on a target that is
+    /// no name, which would be computed twice a turn: the lowering counts in a
+    /// variable.
+    pub fn for_range_existing(&mut self, label: Option<u32>, target: J<'a>, bound: Bound<'a>, body: List) -> S<'a> {
+        let Expression::Identifier(name) = &target.expr else { panic!("a range loop over a target that is no name") };
         let step = self.again(name);
         let payload = if target.row.kind == Kind::Var { target.row.payload + 1 } else { 0 };
         let row = Row { flags: target.row.flags, kind: Kind::ForRangeExisting, aux: 0, payload };
         let counter = Counter { declared: None, test: target.expr, step };
-        Ok(self.range(label, row, counter, bound, body))
+        self.range(label, row, counter, bound, body)
     }
 
     /// The two range loops, from the parts that differ. The row of the test
@@ -388,7 +381,7 @@ impl<'a> Builder<'a> {
     }
 
     /// `switch (scrutinee) { ... }`. Each clause has one block of `actions`,
-    /// whose statements become the clause's; an empty one without a `break`
+    /// whose list becomes the clause's; an empty one without a `break`
     /// falls into the next clause. `header` is the lowering's id of the
     /// clauses, `string` the `aux` of [`Kind::Switch`]. One step, one per
     /// clause, and the bytes of its literal. Panics when an action is no block or there are not as
@@ -407,13 +400,18 @@ impl<'a> Builder<'a> {
         for (index, case) in cases.enumerate() {
             let action = self.take(actions, index);
             flags |= action.row.flags;
-            let Statement::BlockStatement(block) = action.stmt else { panic!("an action of a switch that is no block") };
+            assert!(action.row.kind == Kind::Block, "an action of a switch that is no block");
+            let list = block_at(&action.stmt, 0).expect("the list of a block");
+            let Statement::BlockStatement(block) = action.stmt else { unreachable!("a block") };
+            // The `break` alone: the seal puts the statements before it.
             let mut body = block.unbox().body;
             if case.breaks {
                 body.push(Statement::new_break_statement(SPAN, None, &self.ast));
             }
             let test = case.test.map(|test| self.scalar(test));
-            clauses.push(SwitchCase::new(SPAN, test, body, &self.ast));
+            let clause = SwitchCase::new(SPAN, test, body, &self.ast);
+            clause.node_id.set(NodeId::from_usize(list as usize));
+            clauses.push(clause);
         }
         self.steps += clauses.len() as u64;
         let stmt = Statement::new_switch_statement(SPAN, scrutinee.expr, clauses, &self.ast);
@@ -428,9 +426,9 @@ impl<'a> Builder<'a> {
         assert!(handler.is_some() || finaliser.is_some(), "a try without a handler or a finaliser");
         let mut flags = 0;
         let mut block = |b: &mut Self, list| {
-            let (body, of_list) = b.drain(list);
+            let (block, of_list) = b.block_node(list);
             flags |= of_list;
-            ArenaBox::new_in(BlockStatement::new(SPAN, body, &b.ast), &b.ast)
+            ArenaBox::new_in(block, &b.ast)
         };
         let body = block(self, body);
         let payload = handler.map_or(0, |(exception, _)| exception + 1);
@@ -631,7 +629,7 @@ impl<'a> Builder<'a> {
             let binding = self.let_(Some(self.declarator(this, Some(value))), 1);
             body.statements.push(Statement::VariableDeclaration(ArenaBox::new_in(binding, &self.ast)));
         }
-        let (statements, _) = self.drain(list);
+        let statements = self.statements_of(list);
         if body.statements.is_empty() {
             body.statements = statements;
         } else {
@@ -833,19 +831,18 @@ impl<'a> Builder<'a> {
         (raw.class == RawClass::Comment).then_some(raw.text)
     }
 
-    /// Piece `index` as the text pass writes it. `Err` for a statement that
-    /// stands where an expression does. O(1).
-    pub(super) fn piece(&self, index: usize) -> Result<raw::Piece<'a>, Unsupported> {
+    /// Piece `index` as the text pass writes it. O(1).
+    pub(super) fn piece(&self, index: usize) -> raw::Piece<'a> {
         let raw = &self.raws[index];
         if let Some(eats) = raw.own {
-            return Ok(raw::Piece { text: raw.text, before: "", after: "", eats });
+            return raw::Piece { text: raw.text, before: "", after: "", eats };
         }
-        let (text, wrapping) = if raw.class == RawClass::Literal && matches!(raw.place, RawContext::Statement) {
-            (raw.comment.unwrap_or(""), Ok(("", "", raw::Eats::Semicolon)))
+        let (text, (before, after, eats)) = if raw.class == RawClass::Literal && matches!(raw.place, RawContext::Statement) {
+            (raw.comment.unwrap_or(""), ("", "", raw::Eats::Semicolon))
         } else {
             (raw.text, raw.class.wrapping(raw.place))
         };
-        wrapping.map(|(before, after, eats)| raw::Piece { text, before, after, eats })
+        raw::Piece { text, before, after, eats }
     }
 
     /// The imported module `variable`, or its value `member`, `import` the

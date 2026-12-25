@@ -20,9 +20,22 @@ impl Checker {
     /// Cost: each node once (marks), and `Graph::generalize_structure` of the
     /// parts in such a position, 1 step a node it changes. Explicit stack.
     pub fn generalize_expansive(&mut self, root: Ty) {
+        let generation = self.begin_expansive();
+        self.generalize_expansive_in(generation, root);
+    }
+
+    /// The marks of [`Checker::generalize_expansive`] of several types at one
+    /// level, with no node made between them: a node of two of them is walked
+    /// once. O(1).
+    pub fn begin_expansive(&mut self) -> u32 {
         self.forget_simple_memo();
+        self.fresh_marks()
+    }
+
+    /// [`Checker::generalize_expansive`] of one of the types the marks
+    /// `generation` are for. The cost of that, for what no other of them reached.
+    pub fn generalize_expansive_in(&mut self, generation: u32, root: Ty) {
         let level = self.g.level;
-        let generation = self.fresh_marks();
         let base = self.frames.len();
         self.push_lowering(root);
         while self.frames.len() > base {
@@ -63,18 +76,21 @@ impl Checker {
         }
     }
 
-    /// `closed_schema` (compiler/ml/ctype.ml:4281-4314): every variable of
-    /// the type is generic, or belongs to an argument that the type's
+    /// `closed_schema` (compiler/ml/ctype.ml:4281-4314) of each of `roots`: every
+    /// variable of the type is generic, or belongs to an argument that the type's
     /// expansion drops.
     ///
     /// Cost: each node once (marks), 1 step each. Only when a variable is not
     /// generic and there is an abbreviation with arguments,
     /// [`Checker::closed_expanding`].
-    pub fn closed_schema(&mut self, root: Ty) -> bool {
+    pub fn closed_schema(&mut self, roots: impl IntoIterator<Item = Ty, IntoIter: Clone>) -> bool {
+        let roots = roots.into_iter();
         let generation = self.fresh_marks();
         let base = self.frames.len();
         let (mut open, mut expands) = (false, false);
-        self.push_lowering(root);
+        for root in roots.clone() {
+            self.push_lowering(root);
+        }
         while self.frames.len() > base {
             let ty = self.frames.pop().expect("above the base").left;
             let ty = self.g.repr(ty);
@@ -91,7 +107,7 @@ impl Checker {
             }
             self.push_lowering_children(node);
         }
-        !open || expands && self.closed_expanding(root)
+        !open || expands && self.closed_expanding(roots.collect())
     }
 
     /// Whether no later unification gives the type another form, and none did
@@ -130,15 +146,15 @@ impl Checker {
         settled
     }
 
-    /// [`Checker::closed_schema`] with OCaml's second try: a constructor whose
-    /// arguments are not closed is, when its expansion is (4288-4295). What was
-    /// visited in the try that failed is forgotten.
+    /// [`Checker::closed_schema`] of the types in `work`, with OCaml's second try:
+    /// a constructor whose arguments are not closed is, when its expansion is
+    /// (4288-4295). What was visited in the try that failed is forgotten.
     ///
     /// A constructor with an expansion leaves a [`Choice`] below its arguments:
     /// a variable met above it goes back to it. O(nodes) but for nested abbreviations
     /// that fail, which are tried twice a level, as in OCaml.
     #[cold]
-    fn closed_expanding(&mut self, root: Ty) -> bool {
+    fn closed_expanding(&mut self, mut work: Vec<Ty>) -> bool {
         /// Where a second try starts again.
         struct Choice {
             ty: Ty,
@@ -147,7 +163,6 @@ impl Checker {
         }
         /// The bit of an entry of `work` that ends the innermost choice.
         const END: Ty = Ty(NONE);
-        let mut work = vec![root];
         let mut choices: Vec<Choice> = Vec::new();
         let mut seen: AHashSet<u32> = AHashSet::default();
         let mut visited = Vec::new();
