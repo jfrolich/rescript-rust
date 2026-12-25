@@ -1579,6 +1579,10 @@ struct EnvData {
     /// Local constraints (for GADTs).
     local_constraints: PersistentHashMap<Path, Arc<TypeDeclaration>>,
 
+    /// The version local constraints alone were added to, and the version
+    /// that made ([`Env::only_adds_constraints_to`]).
+    constrained: [u64; 2],
+
     /// The innermost GADT instance scope (OCaml `gadt_instances`,
     /// compiler/ml/env.ml:368); its sets live in the [`TypeContext`].
     gadt_instances: super::context::GadtScopeRef,
@@ -1678,6 +1682,7 @@ impl Env {
                 functor_args: HashSet::new(),
                 implicit_open_roots: PersistentHashSet::default(),
                 local_constraints: PersistentHashMap::default(),
+                constrained: [u64::MAX; 2],
                 gadt_instances: super::context::GadtScopeRef::NONE,
                 type_label_families: PersistentHashMap::default(),
                 flags: EnvFlags::default(),
@@ -2709,10 +2714,24 @@ impl Env {
 
     /// Add a local constraint.
     pub fn add_local_constraint(&mut self, path: Path, decl: TypeDeclaration) {
+        self.add_shared_constraint(path, Arc::new(decl));
+    }
+
+    /// [`Env::add_local_constraint`] of a constraint another version has.
+    pub(crate) fn add_shared_constraint(&mut self, path: Path, decl: Arc<TypeDeclaration>) {
+        let [base, made] = self.data.constrained;
+        let base = if made == self.id { base } else { self.id };
         self.bump_scope();
-        self.data_mut()
-            .local_constraints
-            .insert(path, Arc::new(decl));
+        let made = self.id;
+        let data = self.data_mut();
+        data.local_constraints.insert(path, decl);
+        data.constrained = [base, made];
+    }
+
+    /// Whether this is `env` with local constraints added and nothing else.
+    /// O(1).
+    pub(crate) fn only_adds_constraints_to(&self, env: &Env) -> bool {
+        self.data.constrained == [env.id, self.id]
     }
 
     /// Find a local constraint.
@@ -2731,11 +2750,8 @@ impl Env {
     }
 
     /// Iterate over all local constraints.
-    pub fn iter_local_constraints(&self) -> impl Iterator<Item = (&Path, &TypeDeclaration)> {
-        self.data
-            .local_constraints
-            .iter()
-            .map(|(p, d)| (p, d.as_ref()))
+    pub(crate) fn iter_local_constraints(&self) -> impl Iterator<Item = (&Path, &Arc<TypeDeclaration>)> {
+        self.data.local_constraints.iter()
     }
 
     /// OCaml `Env.add_gadt_instance_level lv` (compiler/ml/env.ml:1307-1308):
