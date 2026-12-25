@@ -1,0 +1,1 @@
+- The new lowering reports the errors of a dynamic import and of `%dict_has` itself, and check mode compares them.

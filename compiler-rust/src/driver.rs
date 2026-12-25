@@ -7238,7 +7238,7 @@ fn compile_source_to_js_with_options_inner(
                 source,
                 filename,
                 &diagnostic_loc,
-                &diagnostic.message,
+                diagnostic.message,
             ),
             2,
         )
@@ -10086,7 +10086,7 @@ fn finish_js_backend(
                 &read_in_process_source(filename),
                 filename,
                 &diagnostic_loc,
-                &diagnostic.message,
+                diagnostic.message,
             ),
             2,
         )
