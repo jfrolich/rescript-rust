@@ -14725,13 +14725,32 @@ its families to those above it. Whole units, and their share of the lines:
     structure's scope after its bodies, before them when recursive. The kernel's
     memos are forgotten when the environment changes
     (compiler/ml/ctype.ml:1163): `Scopes::environment` numbers them, and the walk
-    hands the number to `Checker::set_env` when the scope changed. A type, a module, a
-    module type, an open and a local constraint give a new number, a scope that is
-    left gives the old one back. A value gives none: it cannot change an expansion, and
-    OCaml, which compares environments by address, says itself that it forgets more
-    than it must (ctype.ml:1153-1158). `Scopes::number_values` numbers every binding, for
-    a test that the verdicts and the types are the same both ways. That
+    hands the number to `Checker::set_env` when the scope changed. A binding gives the
+    number of its binder, an open and a local constraint a new one, a scope that is
+    left the old one. So the environment of a pattern has a number before its variables
+    are in scope: the patterns of a `switch` are unified each in its own (4861). That
     answers question 4 of 8.6.
+    *Corrected by R5b-6:* a value gave none, since no type means another after it, and
+    OCaml says itself that it forgets more than it must (ctype.ml:1153-1158). But a
+    program can tell. An expansion is a graph, a use can name a part of it, and the next
+    use that finds it in the memo has the name. With `type il = list<int>` and
+    `type fn = int => list<int>`:
+
+    | Program | OCaml |
+    |---|---|
+    | `(f: fn, g: fn) => ((f(1): il), g(1))` | `(fn, fn) => (il, il)` |
+    | `(f: fn, g: fn) => (switch 1 { \| a => (f(1): il) }, g(1))` | `(fn, fn) => (il, list<int>)` |
+    | the same with `_` for `a` | `(fn, fn) => (il, il)` |
+    | `let a = (f: fn) => (f(1): il)`, then `let b = (f: fn) => f(1)` | `b: fn => list<int>` |
+
+    The last was right before too, since a `let` ends with a generalization, which
+    forgets the memo of the types without parameters (519); a parameter, the variables of
+    a case, a loop's index and a local exception end with none.
+    Nor is the memo forgotten when the scope changes, but at the next expansion in
+    another environment (1188), of any constructor: a copy links to the node the memo
+    has (779) without a look at the environment. With `Again.S.r4` an alias of
+    `Shapes.r4`, `({Again.S.y: "", x: 1}, (_x => {Again.S.y: "", x: 1})(1))` has one
+    node for both records: nothing was expanded below `_x`.
 82. **Levels, exactly where OCaml has them.** `g` is `generalize`, `gs`
     `generalize_structure`, `ge` `generalize_expansive`.
 
@@ -15813,7 +15832,7 @@ Line numbers without a file are compiler/ml/typecore.ml's of this commit. Nothin
     - *The name* `Primitive_promise` is looked up as OCaml does: one `find`. No such unit is `Unbound_module` where the call would stand; a module of the program by that name declines (`Module`). It is the lookup that makes the unit a dependency.
     - `await` outside an async function is an error of the pass before the checker (`binary_ast/ppx/check.rs`), for `for await` too.
 135. **Dicts and spreads** (3246, 3268). `element_type` gets the container as a parameter; the frame is `Parts`. The parts OCaml groups the items of a spread into have ghost places that no error shows: an item is typed against the
-    element's type, a spread against the container's, in the order written, and no node is made. All are expansive, `dict{}` too.
+    element's type, a spread against the container's, in the order written. Each spread gets a container node of its own (3247, 3271, 3284), or one would get the name of another's type. All are expansive, `dict{}` too.
 136. **A dict pattern** (1666). All its keys first: the second of two equal ones is an error before anything in the pattern is typed. Then the entries against `option<'v>` of ONE NEW variable, `Some` around one without `?` as decision 99 has it, then
     `dict<'v>` with the expected type. So the expected type does not reach the entries: that is OCaml's order, and it refuses a program. Keys are compared as the parser keeps them (`"\x61"` is not `"a"`), by a sort of their `Name`s: the marks by `Name` are those of the variables, which may have the same names. As the dict comes last, `occur` walks all below it: patterns n deep cost O(n^2), as in OCaml (ctype.ml:2218, 2240).
     In `possible` an entry is a goal, as a field is; one without `?` that is no constructor gets the `Some` first (1326, 1683), so `_` there is `Some(_)`.

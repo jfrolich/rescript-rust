@@ -84,8 +84,9 @@ impl<'a> Walker<'a> {
         Ok((ty, element))
     }
 
-    /// The type a spread in such a literal must have: `container<element>`, not the
-    /// name the expected type may have. One node.
+    /// The type a spread in such a literal must have: `container<element>`, one of its
+    /// own for each (`container_type`, 3271 and 3284; `dict_type`, 3247), so that none has
+    /// the name of another's or of the expected type. One node.
     fn spread_type(&mut self, container: u32, element: Ty, walk: Walk) -> Ty {
         let g = &mut self.annot.c.g;
         let spread = constructor(g, container, &[element]);
@@ -97,7 +98,7 @@ impl<'a> Walker<'a> {
 
     /// `Pexp_dict` (3246-3267): an entry is an element, a spread a `dict`, in the
     /// order written. Keys may be repeated. Cost: [`Walker::enter_container`], one
-    /// node when there is a spread, and O(entries), no step. (R5b-6)
+    /// node a spread, and O(entries), no step. (R5b-6)
     pub(super) fn enter_dict(
         &mut self,
         node: ExprIdx,
@@ -105,16 +106,13 @@ impl<'a> Walker<'a> {
         walk: Walk,
     ) -> Result<Flow, Stop> {
         let types = self.enter_container(node, DICT, walk)?;
-        let is_spread = |entry: &DictEntry| matches!(entry, DictEntry::Pdict_spread(_));
-        let spread = match entries.iter().any(is_spread) {
-            true => self.spread_type(DICT, types.1, walk),
-            false => Ty(NONE),
-        };
-        let parts = entries.iter().map(|entry| match entry {
-            DictEntry::Pdict_entry(..) => types.1.0,
-            DictEntry::Pdict_spread(_) => spread.0,
-        });
-        self.w.values.extend(parts);
+        for entry in entries {
+            let ty = match entry {
+                DictEntry::Pdict_entry(..) => types.1,
+                DictEntry::Pdict_spread(_) => self.spread_type(DICT, types.1, walk),
+            };
+            self.w.values.push(ty.0);
+        }
         self.next_expression()
     }
 
@@ -122,7 +120,7 @@ impl<'a> Walker<'a> {
     /// items are grouped into (compiler/ml/ast_spread.ml:47), whose places are
     /// ghosts and which cannot fail themselves: what is left is an item against the
     /// type of the elements and a spread against the container, in the order written.
-    /// Cost: [`Walker::enter_container`], one node, and O(elements), no step.
+    /// Cost: [`Walker::enter_container`], one node a spread, and O(elements), no step.
     /// (R5b-6)
     pub(super) fn enter_spread(
         &mut self,
@@ -136,12 +134,13 @@ impl<'a> Walker<'a> {
             SpreadKind::Spread_list => LIST,
         };
         let types = self.enter_container(node, container, walk)?;
-        let spread = self.spread_type(container, types.1, walk);
-        let parts = elements.iter().map(|element| match element {
-            SpreadElement::Pspread_item(_) => types.1.0,
-            SpreadElement::Pspread(_) => spread.0,
-        });
-        self.w.values.extend(parts);
+        for element in elements {
+            let ty = match element {
+                SpreadElement::Pspread_item(_) => types.1,
+                SpreadElement::Pspread(_) => self.spread_type(container, types.1, walk),
+            };
+            self.w.values.push(ty.0);
+        }
         self.next_expression()
     }
 
