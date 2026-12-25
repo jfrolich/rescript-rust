@@ -35,8 +35,6 @@ struct Action {
     uses: u32,
     /// How many of the uses are the default.
     defaults: u32,
-    /// Another action has the same source, for the other in-switch state.
-    again: bool,
 }
 #[derive(Clone, Copy)]
 struct Output {
@@ -446,10 +444,13 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             self.untagged_program(&dispatch, operands, fallback, cx.switch_depth);
         // lam_compile.ml:983-1002: a clause that stands both outside and inside a
         // `switch` is compiled for each, so the second binds variables of its own.
-        for at in actions.range() {
-            let Action { source, again, .. } = self.untagged_storage.actions.values[at];
-            if again {
-                self.untagged_storage.actions.values[at].source = self.copy_source(source);
+        // One step per clause.
+        for arm in 0..self.untagged_storage.cache.len() {
+            let [outside, inside] = self.untagged_storage.cache[arm];
+            if outside != NONE && inside != NONE {
+                let second = actions.range().start + outside.max(inside) as usize;
+                let source = self.untagged_storage.actions.values[second].source;
+                self.untagged_storage.actions.values[second].source = self.copy_source(source);
             }
         }
         aliases.clear();
@@ -545,9 +546,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                             Tree::Run(arm) => (*arm, false),
                             _ => (fallback.unwrap(), true),
                         };
-                        let inside = usize::from(depth > 0);
-                        let again = cache[arm as usize][1 - inside] != NONE;
-                        let slot = &mut cache[arm as usize][inside];
+                        let slot = &mut cache[arm as usize][usize::from(depth > 0)];
                         if *slot == NONE {
                             *slot = (actions.len() - action_start) as u32;
                             actions.push(Action {
@@ -555,7 +554,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                                 depth,
                                 uses: 1,
                                 defaults: u32::from(shared),
-                                again,
                             });
                             program.push(Op::Run(*slot, shared));
                         } else {
