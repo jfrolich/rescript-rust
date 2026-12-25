@@ -324,6 +324,11 @@ fn a_unit_that_is_not_accepted_takes_the_old_road() {
 /// The steps of a whole compile are linear in the unit.
 #[test]
 fn the_new_road_is_linear() {
+    let thread = std::thread::Builder::new().stack_size(1 << 30);
+    thread.spawn(linear).unwrap().join().unwrap();
+}
+
+fn linear() {
     let registry = ModuleRegistry::new();
     let new = options(CheckerChoice::New, &[], "-a");
     let shapes: [(&str, &dyn Fn(usize) -> String); 9] = [
@@ -368,6 +373,7 @@ fn the_new_road_is_linear() {
                 "elements" => text.push(']'),
                 _ => {}
             }
+            println!("{shape} {n}");
             steps::scope(|| {
                 outcome(&registry, &new, false, &text).unwrap();
                 assert!(compiled(), "{shape}");
