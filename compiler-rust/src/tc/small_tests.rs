@@ -1090,6 +1090,89 @@ fn the_errors_of_promises_have_ocamls_place() {
     }
 }
 
+/// `Primitive_promise.unsafe_async(e)` in the source has its type before `e` is typed, as
+/// OCaml's checker does for the call it makes itself (compiler/ml/typecore.ml:2816). OCaml's
+/// verdicts and places. An alias of the unit makes it a call like any other. Wrong bodies:
+/// the argument first; the rule for an alias too; not for an open, or a partial call.
+#[test]
+fn a_written_async_call_has_its_type_before_its_argument() {
+    use super::walk::ErrorKind::*;
+    const TYPES: &str = "type r = {x: int}\ntype s = {x: string}\ntype p = {p: promise<r>}
+type n = {n: int}\ntype i = {i: promise<int>}\n";
+    let library = Library::new(&[
+        ("Primitive_promise", PROMISES),
+        ("Again", "module P = Primitive_promise\n"),
+    ]);
+    let mut side = library.worker();
+    for (text, error) in [
+        ("let f = {p: Primitive_promise.unsafe_async({x: 1})}", None),
+        (
+            "open Primitive_promise\nlet f = {p: unsafe_async({x: 1})}",
+            None,
+        ),
+        ("let f = Primitive_promise.unsafe_async({x: \"\"})", None),
+        (
+            "let f = {p: Again.P.unsafe_async({x: 1})}",
+            Some((ExprTypeClash, "1")),
+        ),
+        (
+            "open Again.P\nlet f = {p: unsafe_async({x: 1})}",
+            Some((ExprTypeClash, "1")),
+        ),
+        (
+            "let f = {i: Primitive_promise.unsafe_async(\"\")}",
+            Some((ExprTypeClash, "\"\"")),
+        ),
+        (
+            "open Primitive_promise\nlet f = {i: unsafe_async(\"\")}",
+            Some((ExprTypeClash, "\"\"")),
+        ),
+        (
+            "let f = {i: Again.P.unsafe_async(\"\")}",
+            Some((ExprTypeClash, "Again.P.unsafe_async(\"\")")),
+        ),
+        (
+            "let f = {n: Primitive_promise.unsafe_async(nope)}",
+            Some((ExprTypeClash, "Primitive_promise.unsafe_async(nope)")),
+        ),
+        (
+            "let f = {n: Primitive_promise.unsafe_async(nope, ...)}",
+            Some((ExprTypeClash, "Primitive_promise.unsafe_async(nope, ...)")),
+        ),
+        (
+            "let f = {n: Again.P.unsafe_async(nope)}",
+            Some((UnboundValue, "nope")),
+        ),
+        (
+            "let f = {n: Primitive_promise.unsafe_async(1, 2)}",
+            Some((UncurriedArityMismatch, "Primitive_promise.unsafe_async")),
+        ),
+        (
+            "let f = {n: Primitive_promise.unsafe_await(Primitive_promise.unsafe_async(\"\"))}",
+            Some((
+                ExprTypeClash,
+                "Primitive_promise.unsafe_await(Primitive_promise.unsafe_async(\"\"))",
+            )),
+        ),
+    ] {
+        let text = &format!("{TYPES}{text}");
+        let old = match old_judge_in(&library.registry, text) {
+            Verdict::Accepted(signature) => Verdict::Accepted(values_of(&signature)),
+            other => other,
+        };
+        assert_eq!(old == Verdict::Rejected, error.is_some(), "{text}");
+        for ways in WAYS {
+            assert_eq!(new_values(&mut side, text, ways), old, "{text} {ways:?}");
+        }
+        if let Some(error) = error {
+            let (arena, _) = parsed(text);
+            let found = side.worker.w.error.expect("a named error");
+            let found = (found.kind, written(&arena, text, found.loc));
+            assert_eq!(found, error, "{text}");
+        }
+    }
+}
+
 /// Without the unit there is no such module, at the first parameter of the function and
 /// at the operand of `await`.
 #[test]

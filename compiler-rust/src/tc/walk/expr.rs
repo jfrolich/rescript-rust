@@ -10,7 +10,10 @@ use super::super::pattern::{is_var, literal};
 use super::super::scope::{Key, Namespace, ResolvedKind, USED};
 use super::super::{Declined, Stop};
 use super::typetexp::AnnotState;
-use super::{ErrorKind, Flow, FrameKind, NONEXPANSIVE, Scheme, Typed, UNUSED, Walk, Walker};
+use super::{
+    ASYNC_CALLEE, CALLEE, ErrorKind, Flow, FrameKind, NONEXPANSIVE, Scheme, Typed, UNUSED, Walk,
+    Walker,
+};
 use crate::parse_arena::{ExprIdx, LidentIdx};
 use crate::parser::ast::{Constant, ExpressionDesc, Loc, PexpFun};
 use crate::parser::longident::Longident;
@@ -52,6 +55,7 @@ impl<'a> Walker<'a> {
             }
         };
         self.annot.scopes.use_found(found, key, loc);
+        let mut flags = NONEXPANSIVE;
         let scheme = match found.item.kind() {
             ResolvedKind::Binder(binder) => {
                 self.annot.scopes.mark(binder, USED);
@@ -63,12 +67,20 @@ impl<'a> Walker<'a> {
                 }
                 self.annot.scopes.binders.payload[binder.0 as usize]
             }
-            ResolvedKind::Import(member) => self.foreign_scheme(member, found.layer)?,
+            ResolvedKind::Import(member) => {
+                if walk.flags & CALLEE != 0
+                    && key.name().0 == self.annot.st.unsafe_async
+                    && self.is_promise_member(member, found.layer)
+                {
+                    flags |= ASYNC_CALLEE;
+                }
+                self.foreign_scheme(member, found.layer)?
+            }
             ResolvedKind::Unit(_) => unreachable!("a unit is no value"),
         };
         let typed = Typed {
             ty: self.use_scheme(scheme),
-            flags: NONEXPANSIVE,
+            flags,
         };
         self.result(node, walk, typed, found.item.0)
     }
@@ -85,7 +97,7 @@ impl<'a> Walker<'a> {
 
     /// `ForeignTypes::module_spelling` of the path just found, its modules in
     /// `AnnotState::modules`.
-    fn spelling(&mut self, layer: u32) -> u32 {
+    pub(super) fn spelling(&mut self, layer: u32) -> u32 {
         let AnnotState {
             foreign, modules, ..
         } = &mut *self.annot.st;

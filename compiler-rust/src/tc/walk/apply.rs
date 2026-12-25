@@ -6,7 +6,7 @@ use super::super::graph::{ARROW, CONSTR, NONE, Node, Param, Ty, VAR};
 use super::super::scope::WarningKind;
 use super::super::{Declined, Stop};
 use super::rows::{CallRow, DEFAULTED, OMITTED, WRAPPED};
-use super::{CALLEE, ErrorKind, Flow, FrameKind, NONEXPANSIVE, Typed, Walk, Walker};
+use super::{ASYNC_CALLEE, CALLEE, ErrorKind, Flow, FrameKind, NONEXPANSIVE, Typed, Walk, Walker};
 use crate::parse_arena::ExprIdx;
 use crate::parser::ast::{ArgLabel, ExpressionDesc, PexpApply};
 use crate::parser::longident::Longident;
@@ -43,7 +43,7 @@ impl<'a> Walker<'a> {
     /// `i`th of those arguments.
     ///
     /// Cost: O(arguments); of the children's answers, [`Walker::commit_callee`]
-    /// once, and at the end the lowering of the callee's type and one unification.
+    /// once, for one function [`Walker::async_call`], and at the end the lowering of the callee's type and one unification.
     pub(super) fn enter_apply(
         &mut self,
         node: ExprIdx,
@@ -73,6 +73,11 @@ impl<'a> Walker<'a> {
             // A partial application makes a function of what it is given
             // (`is_nonexpansive`, 2072-2077); a total one runs it.
             let flags = if apply.partial { child.flags } else { 0 };
+            if child.flags & ASYNC_CALLEE != 0
+                && let [(ArgLabel::Nolabel, _)] = args
+            {
+                self.async_call(open.node, child.ty, open.walk)?;
+            }
             self.commit_callee(open.node, apply, args, child.ty, flags)?;
         } else {
             self.w.values[base + 2] &= child.flags;

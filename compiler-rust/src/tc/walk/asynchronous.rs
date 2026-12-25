@@ -1,7 +1,7 @@
 //! `async` functions and `await` (CHECKER_REWRITE.md 10.22, decision 134). (R5b-6)
 
 use super::super::decl::{predefined_index, variable};
-use super::super::graph::{NONE, Ty};
+use super::super::graph::{ARROW, NONE, Ty};
 use super::super::name_table::Name;
 use super::super::names::{PathError, PathErrorKind};
 use super::super::pattern::constructor;
@@ -64,6 +64,46 @@ impl<'a> Walker<'a> {
             Ok(()) => Ok(body),
             Err(_clash) => Err(self.refuse(ErrorKind::ExprTypeClash, loc, NONE)),
         }
+    }
+
+    /// Whether `member`, a value named `unsafe_async`, is written
+    /// `Primitive_promise.unsafe_async` in OCaml's path of it (`extract_function_name`,
+    /// compiler/ml/typecore.ml:2516): it is a value of that unit, found by the unit's name or
+    /// an open of it and not by an alias, whose path has the alias's name. The modules of the
+    /// path are in `AnnotState::modules`. Two loads and [`Walker::spelling`].
+    pub(super) fn is_promise_member(&mut self, member: u32, layer: u32) -> bool {
+        let scopes = &self.annot.scopes;
+        let (unit, _) = scopes.imported_value(member);
+        scopes.units[unit as usize].name.0 == self.annot.st.promise_unit
+            && self.spelling(layer) == NONE
+    }
+
+    /// `should_unify_expected_result_before_typing_lowered_apply`
+    /// (compiler/ml/typecore.ml:2534) for a call the source writes: the result of
+    /// `function`, the type of `unsafe_async`, is unified with the type expected of the
+    /// call before its argument is typed, also when the call is partial. So the argument
+    /// knows its type, and a clash is at the whole call though the argument has an error
+    /// too. One unification, none when nothing is expected.
+    pub(super) fn async_call(
+        &mut self,
+        node: ExprIdx,
+        function: Ty,
+        walk: Walk,
+    ) -> Result<(), Stop> {
+        let g = &mut self.annot.c.g;
+        let function = g.repr(function);
+        let arrow = g.nodes[function.0 as usize];
+        // A unit by that name with another `unsafe_async`: `filter_arrow_n` stops OCaml
+        // (2821), and here the call is an ordinary one.
+        let expected = arrow.tag() == ARROW
+            && arrow.arity() == 1
+            && g.params[arrow.b as usize].label == NONE
+            && walk.expected.0 != NONE;
+        if !expected {
+            return Ok(());
+        }
+        let expected = self.instance_of(walk.expected);
+        self.unify_exp(node, Ty(arrow.a), expected)
     }
 
     /// `await e`: `e` is a promise. Slot: what it is a promise of.

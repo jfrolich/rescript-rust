@@ -139,13 +139,16 @@ pub const START: Walk = Walk {
 
 /// [`Typed::flags`]: `is_nonexpansive` (compiler/ml/typecore.ml:2036-2170).
 pub const NONEXPANSIVE: u32 = 1;
+/// [`Typed::flags`]: the function called is the `Primitive_promise.unsafe_async` of
+/// another unit, whose result is typed before its argument ([`Walker::async_call`]).
+pub const ASYNC_CALLEE: u32 = 2;
 
 /// The answer for a node: 8 bytes, by value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct Typed {
     pub ty: Ty,
-    /// [`NONEXPANSIVE`].
+    /// [`NONEXPANSIVE`], [`ASYNC_CALLEE`].
     pub flags: u32,
 }
 
