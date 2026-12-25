@@ -37,6 +37,7 @@ mod construct;
 mod exception;
 mod expr;
 mod loops;
+mod raw;
 mod record;
 pub mod rows;
 mod small;
@@ -284,6 +285,9 @@ pub enum ErrorKind {
     NoValueClauses,
     /// `exception p` but as a whole case of a `switch`.
     ExceptionPatternBelowToplevel,
+    /// `%raw`, `%todo` or a regular expression that no pass has rewritten; at its
+    /// name.
+    Uninterpreted,
     InvalidForLoopIndex,
     /// At the text between two values of a template.
     InvalidStringEscape,
@@ -550,7 +554,11 @@ impl<'a> Walker<'a> {
         super::steps::tick();
         let arena = self.annot.arena;
         let expression = arena.get_expanded_expr(node);
-        self.no_warning_scope(&expression.pexp_attributes)?;
+        let marked = self.no_warning_scope(&expression.pexp_attributes)?;
+        if marked && !matches!(expression.pexp_desc, ExpressionDesc::Pexp_letmodule(_)) {
+            // Written by hand: only the code of a `%raw` is marked by a rewrite.
+            return Err(Stop::Declined(Declined::WarningAttribute));
+        }
         let reason = match &expression.pexp_desc {
             ExpressionDesc::Pexp_braces(braces) => {
                 self.push_frame(node, FrameKind::Braces, walk);
@@ -616,9 +624,11 @@ impl<'a> Walker<'a> {
             ExpressionDesc::Pexp_for_of(parts) | ExpressionDesc::Pexp_for_await_of(parts) => {
                 return Ok(self.enter_for_of(node, parts.1, walk));
             }
-            ExpressionDesc::Pexp_raw(_)
-            | ExpressionDesc::Pexp_regexp(_)
-            | ExpressionDesc::Pexp_todo(_) => Declined::Raw,
+            ExpressionDesc::Pexp_raw(raw) => return Err(self.uninterpreted(raw.name_loc.0)),
+            ExpressionDesc::Pexp_todo(todo) => return Err(self.uninterpreted(todo.name_loc.0)),
+            ExpressionDesc::Pexp_regexp(_) => {
+                return Err(self.uninterpreted(expression.pexp_loc.0));
+            }
             ExpressionDesc::Pexp_try((body, _, _)) => return Ok(self.enter_try(node, *body, walk)),
             ExpressionDesc::Pexp_assert(condition) => {
                 return Ok(self.enter_assert(node, *condition, walk));
@@ -633,6 +643,9 @@ impl<'a> Walker<'a> {
             ExpressionDesc::Pexp_coerce(_) => Declined::Coercion,
             ExpressionDesc::Pexp_newtype(_) => Declined::Newtype,
             ExpressionDesc::Pexp_pack(_) => Declined::Pack,
+            ExpressionDesc::Pexp_letmodule(parts) if self.is_raw(&parts.0, parts.1, parts.2) => {
+                return Ok(self.raw(node, marked, walk));
+            }
             ExpressionDesc::Pexp_letmodule(_) => Declined::Module,
             ExpressionDesc::Pexp_open(_) => Declined::Open,
             // `error_of_extension`: today's checker refuses it.
@@ -806,24 +819,25 @@ impl<'a> Walker<'a> {
         self.set_environment();
     }
 
-    /// Decline a node whose attribute changes the warnings, and one that a
-    /// rewrite marked as expansive (compiler/ml/typecore.ml:2037-2041), which only the
-    /// code of a `%raw` has. One test without attributes.
+    /// Decline a node whose attribute changes the warnings. The answer is whether a
+    /// rewrite marked it with `internal.expansive` (compiler/ml/typecore.ml:2037-2041),
+    /// which only the code of a `%raw` has. One test without attributes.
     #[inline]
-    pub fn no_warning_scope(&self, attributes: &Attributes) -> Result<(), Stop> {
+    pub fn no_warning_scope(&self, attributes: &Attributes) -> Result<bool, Stop> {
         if attributes.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
+        let mut marked = false;
         for (name, _) in attributes {
             match self.annot.arena.get_string(name.txt) {
-                "internal.expansive" => return Err(Stop::Declined(Declined::Raw)),
+                "internal.expansive" => marked = true,
                 name if changes_warnings(name) => {
                     return Err(Stop::Declined(Declined::WarningAttribute));
                 }
                 _ => {}
             }
         }
-        Ok(())
+        Ok(marked)
     }
 }
 

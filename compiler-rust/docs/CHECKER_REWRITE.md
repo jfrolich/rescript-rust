@@ -15458,9 +15458,11 @@ Line numbers without a file are compiler/ml/typecore.ml's of this commit. Nothin
 136. **A dict pattern** (1666). All its keys first: the second of two equal ones is an error before anything in the pattern is typed. Then the entries against `option<'v>` of ONE NEW variable, `Some` around one without `?` as decision 99 has it, then
     `dict<'v>` with the expected type. So the expected type does not reach the entries: that is OCaml's order, and it refuses a program. Keys are compared as the parser keeps them (`"\x61"` is not `"a"`), by a mark at the key's `Name`.
     In `possible` an entry is a goal, as a field is.
-137. **`%raw`** arrives rewritten: `let module J = {external unsafe_expr: _ => _ = "#raw_expr"}; J.unsafe_expr("..")`. The walk knows that shape (one test of the primitive's name at a `let module`) and answers with the expected type, or a new variable: no
+137. **`%raw`** arrives rewritten: `let module J = {external unsafe_expr: _ => _ = "#raw_expr"}; J.unsafe_expr("..")`. The walk asks at a `let module` for the primitive's name and the whole shape: one item, that
+    external of type `_ => _`, and below it nothing but its call with a text. The names must be the same twice; which they are is not asked, so a program's own module `J`, in or around it, changes nothing, and a program that
+    writes the same has the same type. The answer is the expected type, or a new variable: no
     unification can fail in it. Not expansive when it has `internal.expansive`, whose name says the opposite (2037). `%ffi` is that under an annotation of the function's arity, a regular expression under `RegExp.t`, `%todo` a call of another unit: they need R5b-1's annotation and values,
-    nothing here. `Pexp_raw`, `Pexp_todo` that reach the walk are OCaml's `uninterpreted` error (3820).
+    nothing here. A `Pexp_raw`, `Pexp_todo` or `Pexp_regexp` that reaches the walk is OCaml's `uninterpreted` error (3820).
 138. **`assert`** (3774): `bool`, then `unit`; of the literal `false`, looked for as `break` is in 126, any type. Expansive when its argument is.
 
 139. **`check_unused` types a pattern again and warns again.** Each case after the first that is not unused goes through `partial_pred` (parmatch.ml:2465), whose warnings OCaml does not take back: 3 for a

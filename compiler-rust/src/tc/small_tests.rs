@@ -1,13 +1,13 @@
 //! Tests of the small constructs of expressions (CHECKER_REWRITE.md 10.22, "R5b-6
 //! as designed"). Every verdict, place and warning was OCaml's first.
 
-use super::Stop;
 use super::decl_oracle::{Library, NewSide, Verdict, old_judge_in, parsed, unit_of};
 use super::member_oracle::PROMISES;
 use super::scope::{ARMED_MATCH, BinderKind, Warning, WarningKind};
-use super::walk_oracle::{WAYS, new_values, old_values, values_of};
+use super::walk_oracle::{WAYS, new_values, new_values_of, old_values, values_of};
 use super::walk_tests::{linear, linear_over};
 use crate::parse_arena::{LocIdx, ParseArena};
+use crate::parser::ast::StructureItem;
 
 /// The text of `text` at a location of its tree.
 fn written<'t>(arena: &ParseArena, text: &'t str, loc: u32) -> &'t str {
@@ -1114,6 +1114,101 @@ fn promises_are_linear() {
         |n| format!("let f = {}1", "async () => ".repeat(n)),
         60,
     );
+}
+
+/// A text as the pass before the checker leaves it.
+fn rewritten(text: &str) -> (ParseArena, Vec<StructureItem>) {
+    let (mut arena, structure) = parsed(text);
+    let structure = crate::binary_ast::ppx::rewrite_structure(&structure, &mut arena, true);
+    (arena, structure.expect("nothing to refuse"))
+}
+
+/// `%raw` has any type, whatever module `J` there is; a program that writes what it
+/// stands for has it too. Its code is a function or not: only the first is no
+/// computation.
+#[test]
+fn raw_code_has_any_type() {
+    let library = Library::new(&[("J", "let x = 1")]);
+    let mut side = library.worker();
+    for text in [
+        "let x = %raw(\"1\")",
+        "let x = %raw(\"1\")\nlet f = (g, h) => (g(x), h(x))\ntype r = {a: int, b: string}\nlet y = {a: x, b: x}",
+        "type r = {a: int}\nlet x = {a: %raw(\"1\")}",
+        "let f = %raw(\"function(a, b){ return a }\")\nlet y = (f(1, 2), f(\"\"))",
+        "let f = x => { let y = %raw(\"x\"); [x, y] }\nlet a = f(1)\nlet b = f(\"\")",
+        "let f = () => { %raw(\"x\"); 1 }",
+        "let f = c => if c { 1 } else { %raw(\"x\") }",
+        "let f = c => if %raw(\"c\") { 1 } else { 2 }",
+        "let x = [%raw(\"1\"), 1, %raw(\"2\")]",
+        "let f = {let g = %raw(\"1\"); (g(1), g(\"\"))}",
+        "let f = () => while true { %raw(\"x\") }",
+        "let f = x => %raw(\"x\")(x)",
+        "type r = {f: array<int>}\nlet x = {f: %raw(\"[]\")}",
+        "let x = switch %raw(\"1\") { | 1 => 2 | _ => 3 }",
+        "type r = {g: 'a. 'a => 'a}\nlet x = {g: %raw(\"x => x\")}",
+        "let f = x => { let g = %raw(\"(a) => a\"); (g(x), g(1)) }",
+        "let f = {\n  module J = {external unsafe_expr: _ => _ = \"#raw_expr\"}\n  J.unsafe_expr(\"1\")\n}\nlet g = [f, 1]\nlet h = [f, \"\"]",
+        "let f = {\n  module Q = {external run: _ => _ = \"#raw_expr\"}\n  Q.run(\"1\")\n}\nlet g = [f, 1]\nlet h = [f, \"\"]",
+        "let p = (%raw(\"function(){}\"), x => x)\nlet a = switch p { | (_, f) => f(1) }\nlet b = switch p { | (_, f) => f(\"\") }",
+    ] {
+        let old = old_values(text);
+        assert!(matches!(old, Verdict::Accepted(_)), "{text}: {old:?}");
+        for ways in WAYS {
+            let (arena, structure) = rewritten(text);
+            let new = new_values_of(&mut side, &unit_of(&arena, &structure), ways);
+            assert_eq!(new, old, "{text} {ways:?}");
+        }
+    }
+    for text in [
+        "let p = (%raw(\"1\"), x => x)\nlet a = switch p { | (_, f) => f(1) }\nlet b = switch p { | (_, f) => f(\"\") }",
+        "let x = [%raw(\"function(){}\")]\nlet y = (x, x)",
+    ] {
+        let (arena, structure) = rewritten(text);
+        let new = new_values_of(&mut side, &unit_of(&arena, &structure), WAYS[0]);
+        assert_eq!(
+            (new, old_values(text)),
+            (Verdict::Rejected, Verdict::Rejected)
+        );
+    }
+}
+
+/// What looks like the code of a `%raw` is an ordinary `let module`, which waits for
+/// R5b-5. Wrong bodies: the module's name is asked for, or its first item only, or no
+/// more than the primitive.
+#[test]
+fn a_module_like_that_of_raw_code_is_none() {
+    let raw = "external unsafe_expr: _ => _ = \"#raw_expr\"";
+    let own = "external other: int => int = \"%identity\"";
+    let mut side = NewSide::new();
+    for (module, body) in [
+        (format!("{raw}; {own}"), "J.unsafe_expr(\"1\")"),
+        (format!("{own}; {raw}"), "J.unsafe_expr(\"1\")"),
+        (own.replace("other", "unsafe_expr"), "J.unsafe_expr(\"1\")"),
+        (
+            raw.replace("_ => _", "string => int"),
+            "J.unsafe_expr(\"1\")",
+        ),
+        (raw.replace("_ => _", "'a => 'a"), "J.unsafe_expr(\"1\")"),
+        (
+            raw.replace("_ => _", "(~x: _) => _"),
+            "J.unsafe_expr(\"1\")",
+        ),
+        (raw.into(), "J.unsafe_expr(1)"),
+        (raw.into(), "K.unsafe_expr(\"1\")"),
+        (raw.into(), "J.other(\"1\")"),
+        (raw.into(), "J.unsafe_expr"),
+        (raw.into(), "[J.unsafe_expr(\"1\")]"),
+    ] {
+        let text = format!("let f = {{\n  module J = {{{module}}}\n  {body}\n}}");
+        let declined = Verdict::Declined(Declined::Module);
+        assert_eq!(new_values(&mut side, &text, WAYS[0]), declined, "{text}");
+    }
+    // The checker does not see `%raw` itself.
+    for text in ["let x = %raw(\"1\")", "let x = %todo"] {
+        assert_eq!(new_values(&mut side, text, WAYS[0]), Verdict::Rejected);
+        let error = side.worker.w.error.expect("a named error");
+        assert_eq!(error.kind, super::walk::ErrorKind::Uninterpreted, "{text}");
+    }
 }
 
 #[test]

@@ -28,8 +28,6 @@ pub enum Declined {
     Exhaustiveness,
     /// `dict{..}`, built or matched, and a literal with a spread. (R5b-6)
     Dict,
-    /// `%raw`, `%ffi`, `%todo`, a regular expression. (R5b-6)
-    Raw,
     /// A polymorphic variant, built or matched. (R6b)
     VariantExpression,
     /// An object, a member of one read or written. (R6b)

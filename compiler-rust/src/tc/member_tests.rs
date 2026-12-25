@@ -87,6 +87,7 @@ fn word(kind: ErrorKind) -> &'static str {
         | ErrorKind::ContinueOutOfFinally
         | ErrorKind::NoValueClauses
         | ErrorKind::ExceptionPatternBelowToplevel
+        | ErrorKind::Uninterpreted
         | ErrorKind::InvalidForLoopIndex
         | ErrorKind::InvalidStringEscape
         | ErrorKind::TaggedTemplateNonTag => "other",
