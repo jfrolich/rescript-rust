@@ -691,10 +691,9 @@ struct Value<'a> {
 }
 
 impl Value<'_> {
-    /// Its rows and its export. O(1) plus its name and attributes. An external
-    /// is exported as the primitive it is: one the resolver left as written has
-    /// no path relative to its module (`no_cross_module_inline`,
-    /// compiler/ml/primitive.ml:72-77).
+    /// Its rows and its export. O(1) plus its name, its attributes and the
+    /// description of an external. An external without an arity is exported as a
+    /// value (`declared_value`).
     fn write(&self, out: &mut Out<'_>) {
         let order = out.w.rows.ordered_items.len() as u32;
         let ident = out.binder(self.name, order);
@@ -702,18 +701,33 @@ impl Value<'_> {
             self.tree.and_then(|tree| tree.pval_prim.as_ref()),
             self.arity,
         ) {
-            (Some(PrimitiveRepr::PrimName(primitive)), Some(arity)) => {
+            (Some(primitive), Some(arity)) => {
+                let (name, kind) = match primitive {
+                    PrimitiveRepr::PrimName(name) => {
+                        (out.arena.get_string(*name), PrimitiveKindRow::Intrinsic)
+                    }
+                    PrimitiveRepr::PrimFfi { name, spec, .. } => {
+                        (&**name, PrimitiveKindRow::External(out.w.ffi(spec)))
+                    }
+                    PrimitiveRepr::PrimInlineConst(constant) => (
+                        "",
+                        PrimitiveKindRow::Inline(out.w.inline_constant(constant)),
+                    ),
+                    PrimitiveRepr::PrimRefused { .. } => {
+                        unreachable!("a refused external refuses the unit")
+                    }
+                };
                 let row = PrimitiveRow {
-                    name: out.w.string(out.arena.get_string(*primitive)),
+                    name: out.w.string(name),
                     arity: (arity >> 1) as i32,
-                    kind: PrimitiveKindRow::Intrinsic,
+                    kind,
                     native_float: false,
                     from_constructor: arity & 1 != 0,
                 };
                 push(&mut out.w.rows.primitives, row)
             }
-            (None, None) => NONE,
-            _ => unreachable!("an external has an arity and nothing else has"),
+            (_, None) => NONE,
+            (None, Some(_)) => unreachable!("only an external has an arity"),
         };
         // The component annotation the parser took out goes back
         // (`Ast_helper.Val.description_attributes`).

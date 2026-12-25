@@ -108,7 +108,6 @@ pub enum Declined {
     /// `@notUndefined`, `@instanceOf` or `@typeOf` on a type, and the
     /// `@module` and `@scope` that go with them: they are checked. (R6e)
     RuntimeAnnotation,
-    FfiExternal,
     DerivedItem,
 }
 
@@ -274,3 +273,5 @@ mod r5a7_tests;
 mod r5a8_tests;
 #[cfg(test)]
 mod r5a9_tests;
+#[cfg(test)]
+mod r6e_tests;

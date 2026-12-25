@@ -1,15 +1,17 @@
-//! The values a unit declares without a body: an external the resolver leaves
-//! as written, and `let x: t` of an interface (R5a-9, CHECKER_REWRITE.md
-//! 10.23).
+//! The values a unit declares without a body: an external, as the frontend
+//! resolved it, and `let x: t` of an interface (CHECKER_REWRITE.md 10.23, and
+//! 10.25, decisions 180 to 183).
 
 use super::super::Stop;
 use super::super::decl::bind_declaration;
 use super::super::expand::ExpandMode;
 use super::super::graph::{ARROW, CONSTR, Ty};
-use super::super::scope::{BinderKind, DEPRECATED, Key, Namespace};
+use super::super::scope::{BinderKind, DEPRECATED, Key, Namespace, USED, WarningKind};
 use super::super::unify::Checker;
 use super::{Scheme, UNUSED, Walker, rules};
+use crate::binary_ast::ppx::check_resolved_attributes;
 use crate::parser::ast::{PrimitiveRepr, ValueDescription};
+use crate::types::typemod::INLINE_CONST_PRIM;
 
 /// A row of `WalkState::arities` for an external with the scheme `ty`:
 /// `Ctype.get_arity` (compiler/ml/ctype.ml:4582-4585), shifted by one, and in
@@ -33,25 +35,68 @@ impl<'a> Walker<'a> {
     /// the scheme of the type, and the binder with its unused warning
     /// (`enter_value ~check`, 1990). `loc` is the item's (`val_loc`).
     ///
-    /// `Null_arity_external` (1970-1975) is `Stop::Error`: an external whose
-    /// type is no arrow and whose name starts with neither `%` nor `#`.
+    /// An external is resolved first (1939): the frontend did it, and what it
+    /// found is reported here. `Stop::Error` is, in this order: the name kept for
+    /// `@inline` constants, an external the frontend refused, one with an
+    /// attribute it may not have, an error of the type, and `Null_arity_external`
+    /// (1970-1975): an intrinsic whose type is no arrow and whose name starts
+    /// with neither `%` nor `#`.
     ///
-    /// Cost: 2 steps, `Annot::transl_type_scheme`, [`arity`] of an external and
-    /// one comparison an attribute.
+    /// An external with a path relative to its unit is a value to the items
+    /// after it and to other units (1982; compiler/ml/typemod.ml:1476).
+    ///
+    /// Cost: 2 steps, `Annot::transl_type_scheme`, [`arity`] of an external, one
+    /// comparison an attribute, and of an external with a description
+    /// `check_resolved_attributes`: O(its attributes and its type).
     pub fn declared_value(&mut self, value: &'a ValueDescription, loc: u32) -> Result<(), Stop> {
         #[cfg(test)]
         super::super::steps::tick();
-        let ty = self.annot.transl_type_scheme(value.pval_type)?;
         let arena = self.annot.arena;
+        // The name of an external that is no value, and whether it is an
+        // intrinsic.
+        let mut external = None;
+        match &value.pval_prim {
+            None => {}
+            Some(PrimitiveRepr::PrimName(name)) => {
+                let name = arena.get_string(*name);
+                if name == INLINE_CONST_PRIM {
+                    return Err(Stop::Error);
+                }
+                external = Some((name, true));
+            }
+            Some(PrimitiveRepr::PrimRefused { .. }) => return Err(Stop::Error),
+            Some(PrimitiveRepr::PrimInlineConst(_)) => external = Some(("", false)),
+            Some(PrimitiveRepr::PrimFfi {
+                name,
+                spec,
+                warnings,
+            }) => {
+                let first = self.w.external.len();
+                self.w
+                    .external
+                    .extend(warnings.iter().flat_map(|list| list.iter().cloned()));
+                let refused = check_resolved_attributes(value, arena, &mut self.w.external);
+                for at in first..self.w.external.len() {
+                    let loc = self.w.external[at].loc.0;
+                    self.warn(WarningKind::External, loc, at as u32);
+                }
+                if refused.is_some() {
+                    return Err(Stop::Error);
+                }
+                if !spec.is_relative(name) {
+                    external = Some((name, false));
+                }
+            }
+        }
+        let ty = self.annot.transl_type_scheme(value.pval_type)?;
         let mut kind = BinderKind::Let;
         let mut rule = 0;
-        if let Some(PrimitiveRepr::PrimName(primitive)) = &value.pval_prim {
+        if let Some((primitive, intrinsic)) = external {
             kind = BinderKind::External;
-            let primitive = arena.get_string(*primitive);
             rule = rules::of_primitive(primitive);
             let first = primitive.as_bytes().first();
             let arity = arity(self.annot.c, ty)?;
-            if arity.is_none() && !matches!(first, Some(b'%' | b'#')) {
+            if arity.is_none() && intrinsic && !matches!(first, Some(b'%' | b'#')) {
                 return Err(Stop::Error);
             }
             self.w.arities.push(arity.unwrap_or(0));
@@ -72,6 +117,11 @@ impl<'a> Walker<'a> {
             .any(|(name, _)| arena.get_string(name.txt) == "deprecated")
         {
             scopes.binders.used[binder.0 as usize] |= DEPRECATED;
+        }
+        if external.is_none() && value.pval_prim.is_some() {
+            // The inclusion that makes a value of it uses it
+            // (compiler/ml/includemod.ml:61).
+            scopes.binders.used[binder.0 as usize] |= USED;
         }
         bind_declaration(arena, scopes, binder);
         self.w.exports.push(binder);

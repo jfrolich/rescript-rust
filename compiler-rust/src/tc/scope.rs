@@ -477,6 +477,9 @@ pub enum WarningKind {
     /// Warnings 4, 8, 11, 12, 25, 56 and 57, of a match. `a`: its text in
     /// `WalkState::found`. (R5b-4)
     Match,
+    /// What the frontend found in an external, and warning 101 for its
+    /// attributes. `a`: its row in `WalkState::external`. (R6e)
+    External,
 }
 
 /// One use of a type of a recursive group while a declaration of that

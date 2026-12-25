@@ -24,10 +24,9 @@ use super::{Declined, Stop};
 use crate::js_ir::printer::convert_ident_cow;
 use crate::parse_arena::{CoreTypeIdx, ParseArena};
 use crate::parser::ast::{
-    Attribute, ClosedFlag, ConstructorArguments, ConstructorDeclaration, CoreTypeDesc,
-    PrimitiveRepr, PrivateFlag, RecFlag, SignatureItem, SignatureItemDesc, StructureItem,
-    StructureItemDesc, TypeDeclaration, TypeDeclarationOrigin, TypeKind, ValueBinding,
-    ValueDescription,
+    Attribute, ClosedFlag, ConstructorArguments, ConstructorDeclaration, CoreTypeDesc, PrivateFlag,
+    RecFlag, SignatureItem, SignatureItemDesc, StructureItem, StructureItemDesc, TypeDeclaration,
+    TypeDeclarationOrigin, TypeKind, ValueBinding, ValueDescription,
 };
 
 /// The parse tree of a unit: 24 bytes, passed once a unit and once an item.
@@ -55,8 +54,7 @@ pub(super) enum Item<'a> {
     Types(bool, &'a [TypeDeclaration]),
     /// A `let` that is not recursive.
     Values(&'a [ValueBinding]),
-    /// An external the resolver leaves as written, or a value of an interface,
-    /// and the location of the item (`val_loc`).
+    /// An external, or a value of an interface, and the location of the item (`val_loc`).
     Declared(&'a ValueDescription, u32),
     /// An attribute that says nothing to a checker of types.
     Nothing,
@@ -153,36 +151,15 @@ fn floating<'a>(arena: &ParseArena, attribute: &Attribute) -> Item<'a> {
     }
 }
 
-/// An external, or a value of an interface. The resolver leaves a primitive as
-/// written when its name starts with `%`, `#` or `?` (CHECKER_REWRITE 10.2,
-/// decision 11); the frontend has made any other a `PrimFfi`, and one with an
-/// attribute of the FFI too, whatever its name. `@deprecated` is read where a
-/// value is used (`Walker::enter_ident`), and is no reason here. O(1) plus one
-/// comparison an attribute.
+/// An external, or a value of an interface. `@deprecated` is read where a value is
+/// used (`Walker::enter_ident`), and is no reason here. One comparison an
+/// attribute.
 fn value_item<'a>(arena: &ParseArena, value: &'a ValueDescription, loc: u32) -> Item<'a> {
-    let reason = match &value.pval_prim {
-        Some(PrimitiveRepr::PrimName(name))
-            if !matches!(
-                arena.get_string(*name).as_bytes().first(),
-                Some(b'%' | b'#' | b'?')
-            ) =>
-        {
-            Declined::FfiExternal
-        }
-        None | Some(PrimitiveRepr::PrimName(_)) => {
-            if changes_warnings_any(arena, &value.pval_attributes) {
-                Declined::WarningAttribute
-            } else {
-                return Item::Declared(value, loc);
-            }
-        }
-        Some(
-            PrimitiveRepr::PrimFfi { .. }
-            | PrimitiveRepr::PrimRefused { .. }
-            | PrimitiveRepr::PrimInlineConst(_),
-        ) => Declined::FfiExternal,
-    };
-    Item::Declined(reason)
+    if changes_warnings_any(arena, &value.pval_attributes) {
+        Item::Declined(Declined::WarningAttribute)
+    } else {
+        Item::Declared(value, loc)
+    }
 }
 
 /// A group of type declarations of the unit. 8 bytes.

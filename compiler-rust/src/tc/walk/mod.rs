@@ -24,6 +24,7 @@ use super::template::Template;
 use super::unify::GADT_MEMBER;
 use super::unit::changes_warnings;
 use super::{Declined, Stop};
+use crate::binary_ast::ppx::PpxWarning;
 use crate::intern::StrIdx;
 use crate::parse_arena::{ExprIdx, PatIdx};
 use crate::parser::ast::{Attributes, ExpressionDesc, RecFlag};
@@ -305,6 +306,8 @@ pub struct WalkState {
     pub exhaust: Option<Box<Exhaust>>,
     /// What rows of `WarningKind::Match` say.
     pub found: Vec<Found>,
+    /// What rows of `WarningKind::External` say.
+    pub external: Vec<PpxWarning>,
     /// Which of the warnings of a match are on. The unit's to set.
     pub match_warnings: OnSet,
     /// `let?` may be used (`Experimental_features.LetUnwrap`). The unit's to set.
@@ -351,6 +354,7 @@ impl WalkState {
             possible,
             exhaust: _,
             found,
+            external,
             match_warnings,
             let_unwrap,
             next,
@@ -374,6 +378,7 @@ impl WalkState {
         debug_assert!(speculations.is_empty(), "each is closed by its frame");
         possible.reset();
         found.clear();
+        external.clear();
         *match_warnings = OnSet::default();
         *let_unwrap = false;
         *next = None;
