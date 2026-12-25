@@ -395,6 +395,17 @@ pub struct GeneralSyntax<S> {
     pub warning_locations: Option<WarningLocations>,
 }
 
+impl<S> GeneralSyntax<S> {
+    /// O(1): the syntax as an attempt takes it.
+    fn borrowed(&self) -> UnitSyntax<'_, S> {
+        UnitSyntax {
+            arena: &self.arena,
+            tree: &self.tree,
+            warning_locations: self.warning_locations.as_ref(),
+        }
+    }
+}
+
 /// Borrowed general-syntax provider, called only after a derived plan fails.
 /// O(1) to pass; no ownership or allocation on the successful first attempt.
 pub type DerivedFallback<'a> = &'a dyn Fn() -> Result<GeneralSyntax<Structure>>;
@@ -607,8 +618,7 @@ where
     match &answer {
         Ok(Ok(_)) => log::debug!(target: "rescript_checker", "tc-checked {filename}"),
         Ok(Err(Stop::Error)) => log::debug!(target: "rescript_checker", "tc-refused {filename}"),
-        // Until the driver offers it again from its general form (10.26, decision
-        // 221) the unit takes the old road; the coverage has no line for it.
+        // It is offered again from its general form, whose answer the coverage counts.
         Ok(Err(Stop::General)) => log::debug!(target: "rescript_checker", "tc-general {filename}"),
         Ok(Err(Stop::Declined(reason))) => {
             log::debug!(target: "rescript_checker", "tc-declined {reason:?} {filename}");
@@ -632,6 +642,7 @@ pub(crate) mod checker_probe {
         static NEXT: RefCell<Option<Answer>> = const { RefCell::new(None) };
         static READ: RefCell<Read> = const { RefCell::new((Vec::new(), Vec::new())) };
         static COMPILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static UNMARKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     pub(super) fn pass<'a, T>(
@@ -675,6 +686,21 @@ pub(crate) mod checker_probe {
 
     pub(super) fn set_compiled() {
         COMPILED.set(true);
+    }
+
+    /// From now on general forms made on this thread lose the `@warning("-32")` of the
+    /// derive, for which the new checker declines a unit still (`WarningAttribute`).
+    pub(crate) fn unmark_general_forms() {
+        UNMARKED.set(true);
+    }
+
+    pub(super) fn general_form(
+        arena: &crate::parse_arena::ParseArena,
+        structure: &mut [crate::parser::ast::StructureItem],
+    ) {
+        if UNMARKED.get() {
+            crate::tc::derived_tests::without_attributes(arena, structure);
+        }
     }
 
     pub(crate) fn answer_next(answer: Answer) {
@@ -6567,8 +6593,11 @@ fn general_implementation_syntax(
     options.derived_path = DerivedPath::Fallback;
     let mut parser = Parser::new(filename, source);
     let structure = module::parse_structure(&mut parser);
-    let frontend =
+    #[cfg_attr(not(test), expect(unused_mut, reason = "the probe changes it"))]
+    let mut frontend =
         run_implementation_frontend(&mut parser, structure, source, filename, &options, &mut String::new())?;
+    #[cfg(test)]
+    checker_probe::general_form(parser.arena(), &mut frontend.structure);
     parser.arena_mut().reserve_typecheck_synthetic_capacity();
     crate::types::typecore::prepare_typecheck_arena(parser.arena_mut());
     Ok(GeneralSyntax { arena: parser.into_arena(), tree: frontend.structure, warning_locations: None })
@@ -10609,7 +10638,7 @@ fn attempt_type_context(unit: &CheckUnit<'_>, resume: Option<u32>) -> TypeContex
 }
 
 /// What became of a unit offered to the new checker.
-enum NewRoad<R> {
+enum NewRoad<S, R> {
     /// It is compiled from what the new checker made of it; today's checker did not run.
     Compiled(Box<TypeContext>, Result<R>),
     /// Today's checker takes it, with nothing done yet.
@@ -10619,33 +10648,83 @@ enum NewRoad<R> {
         published: Option<std::rc::Rc<crate::tc::segment::Segment>>,
         /// Where the location scopes of a context made here stopped.
         next_scope: Option<u32>,
+        /// The syntax of the unit without plans, when one of them did not hold.
+        general: Option<GeneralSyntax<S>>,
+    },
+}
+
+/// [`NewRoad`] before what the attempts borrowed is taken apart.
+enum NewAttempts<R> {
+    Compiled(Result<R>),
+    Old {
+        offered: CheckerAnswer<()>,
+        published: Option<crate::tc::segment::Segment>,
+        next_scope: Option<u32>,
     },
 }
 
 /// Offer a unit to the new checker, and finish it when the checker gives its typed tree
 /// (CHECKER_REWRITE.md 10.24, decisions 160 to 162). A unit the continuation refuses
 /// before its output is visible takes the old road whole, which writes the error; that is
-/// logged. Cost: [`offer_unit_to_checker`] and `finish`.
+/// logged. Cost: [`offer_unit_to_checker`] and `finish`; for a unit with a plan that does
+/// not hold the first twice, and `fallback`.
 #[cold]
 #[inline(never)]
 fn take_new_road<S, T: crate::tc::bridge::rows::Tree, R>(
     unit: &CheckUnit<'_>,
     syntax: UnitSyntax<'_, S>,
+    fallback: Option<&dyn Fn() -> Result<GeneralSyntax<S>>>,
     finish: &mut impl for<'a> FnMut(&'a TypeContext, TypeCheckContext<'a>,
         crate::types::typemod::TypeModResult<(T, Env)>, UnitSyntax<'a, S>, &mut AttemptOutput) -> Result<R>,
-) -> NewRoad<R>
+) -> NewRoad<S, R>
 where
     for<'b> crate::tc::unit::Items<'b>: From<&'b S>,
 {
-    let made = std::cell::OnceCell::new();
-    let (tctx, typed, env) = match offer_unit_to_checker(unit, syntax, &made) {
-        Ok(Ok(Accepted { typed: Some(typed), .. })) => typed,
-        Ok(Ok(Accepted { published, .. })) => {
-            let published = published.map(std::rc::Rc::new);
-            return NewRoad::Old { offered: Ok(Ok(())), published, next_scope: None };
+    let (general, made) = (std::cell::OnceCell::new(), std::cell::OnceCell::new());
+    match new_attempts(unit, syntax, fallback, finish, &general, &made) {
+        NewAttempts::Compiled(output) => {
+            NewRoad::Compiled(Box::new(made.into_inner().expect("the context of the tree")), output)
         }
-        Ok(Err(stop)) => return NewRoad::Old { offered: Ok(Err(stop)), published: None, next_scope: None },
-        Err(error) => return NewRoad::Old { offered: Err(error), published: None, next_scope: None },
+        NewAttempts::Old { offered, published, next_scope } => NewRoad::Old {
+            offered,
+            published: published.map(std::rc::Rc::new),
+            next_scope,
+            general: general.into_inner(),
+        },
+    }
+}
+
+/// The attempts of [`take_new_road`]: the unit as it is, and once more without plans when
+/// the checker asks for that (CHECKER_REWRITE.md 10.26, decision 221). Its general form
+/// is put in `general` and the context of its tree in `made`.
+fn new_attempts<'u, S, T: crate::tc::bridge::rows::Tree, R>(
+    unit: &CheckUnit<'u>,
+    first: UnitSyntax<'u, S>,
+    fallback: Option<&dyn Fn() -> Result<GeneralSyntax<S>>>,
+    finish: &mut impl for<'a> FnMut(&'a TypeContext, TypeCheckContext<'a>,
+        crate::types::typemod::TypeModResult<(T, Env)>, UnitSyntax<'a, S>, &mut AttemptOutput) -> Result<R>,
+    general: &'u std::cell::OnceCell<GeneralSyntax<S>>,
+    made: &'u std::cell::OnceCell<TypeContext>,
+) -> NewAttempts<R>
+where
+    for<'b> crate::tc::unit::Items<'b>: From<&'b S>,
+{
+    let mut syntax = first;
+    let mut answer = offer_unit_to_checker(unit, syntax, made);
+    // An error of the frontend is left to the old road, which meets it again.
+    if matches!(answer, Ok(Err(crate::tc::Stop::General)))
+        && unit.derived_plans
+        && let Some(Ok(without_plans)) = fallback.map(|fallback| fallback())
+    {
+        syntax = general.get_or_init(|| without_plans).borrowed();
+        answer = offer_unit_to_checker(unit, syntax, made);
+    }
+    let old = |offered, published| NewAttempts::Old { offered, published, next_scope: None };
+    let (tctx, typed, env) = match answer {
+        Ok(Ok(Accepted { typed: Some(typed), .. })) => typed,
+        Ok(Ok(Accepted { published, .. })) => return old(Ok(Ok(())), published),
+        Ok(Err(stop)) => return old(Ok(Err(stop)), None),
+        Err(error) => return old(Err(error), None),
     };
     let filename = unit.filename;
     let mut reports = AttemptOutput::new(unit.mode);
@@ -10659,7 +10738,7 @@ where
         } else if pending && (output.is_err() || type_ctx.unexplained_unify_failure()) {
             let error = output.err().map(|error| error.to_string()).unwrap_or_default();
             log::debug!(target: "rescript_checker", "tc-left {filename} {error}");
-            return NewRoad::Old {
+            return NewAttempts::Old {
                 offered: Ok(Ok(())),
                 published: None,
                 next_scope: Some(type_ctx.next_location_scope()),
@@ -10671,8 +10750,7 @@ where
             reports.publish(type_ctx).and(output)
         }
     };
-    let type_ctx = made.into_inner().expect("the context of the tree");
-    NewRoad::Compiled(Box::new(type_ctx), output)
+    NewAttempts::Compiled(output)
 }
 
 /// Whether the continuation of an in-process compile reads what only today's checker
@@ -10714,26 +10792,26 @@ where
 {
     use crate::types::context::CheckMode;
     let CheckUnit { filename, options, .. } = unit;
-    let (offered, published, mut resume_scopes) = match options.checker {
-        CheckerChoice::Old => (None, None, None),
+    let (offered, published, mut resume_scopes, without_plans) = match options.checker {
+        CheckerChoice::Old => (None, None, None, None),
         CheckerChoice::New | CheckerChoice::Both => {
-            match take_new_road(&unit, first, &mut finish) {
+            match take_new_road(&unit, first, fallback, &mut finish) {
                 NewRoad::Compiled(type_ctx, output) => return (*type_ctx, output),
-                NewRoad::Old { offered, published, next_scope } => (Some(offered), published, next_scope),
+                NewRoad::Old { offered, published, next_scope, general } => {
+                    (Some(offered), published, next_scope, general)
+                }
             }
         }
     };
-    let mut attempt = CheckAttempt { mode: unit.mode, derived_plans: unit.derived_plans };
+    // Under `Both` today's checker finds out by itself whether the plans hold.
     // Owned here once made, so every later attempt borrows it.
-    let mut general: Option<GeneralSyntax<S>> = None;
+    let mut general = without_plans.filter(|_| options.checker != CheckerChoice::Both);
+    let derived_plans = unit.derived_plans && general.is_none();
+    let mut attempt = CheckAttempt { mode: unit.mode, derived_plans };
     // `resume_scopes`: where the attempt before stopped numbering its location scopes.
     loop {
         let syntax = match &general {
-            Some(general) => UnitSyntax {
-                arena: &general.arena,
-                tree: &general.tree,
-                warning_locations: general.warning_locations.as_ref(),
-            },
+            Some(general) => general.borrowed(),
             None => first,
         };
         crate::perf_counters::record_check_attempt();

@@ -3,6 +3,7 @@
 //! parse tree, facts from the worker, declarations from the publication.
 
 mod builder;
+mod derived;
 mod expressions;
 mod patterns;
 
@@ -14,6 +15,7 @@ use super::super::unit::{Checked, Item, Items, Unit, exported};
 use super::members::external;
 use super::to_old::own_signature;
 use super::types::Types;
+use crate::binary_ast::derive::plan::DerivedIdx;
 use crate::parse_arena::{LocIdx, Located, ParseArena};
 use crate::parser::ast::{self, RecFlag};
 use crate::types::asttypes;
@@ -48,6 +50,7 @@ enum ItemDesc {
     Types(RecFlag, Vec<TypedTypeDeclaration>),
     Value(TypedValueDescription),
     Let(RecFlag, TVbList),
+    Derived(DerivedIdx),
     Evaluated(TExprIdx, ast::Attributes),
     Attribute(ast::Attribute),
 }
@@ -67,6 +70,7 @@ impl Tree for (Structure, Env) {
                     ItemDesc::Let(recursive, bindings) => {
                         StructureItemDesc::Tstr_value(recursive, bindings)
                     }
+                    ItemDesc::Derived(idx) => StructureItemDesc::Tstr_derived(idx),
                     ItemDesc::Evaluated(expression, attributes) => {
                         StructureItemDesc::Tstr_eval(expression, attributes)
                     }
@@ -105,7 +109,7 @@ impl Tree for TypedSignature {
                     ItemDesc::Attribute(attribute) => {
                         TypedSignatureItemDesc::Tsig_attribute(attribute)
                     }
-                    ItemDesc::Let(..) | ItemDesc::Evaluated(..) => {
+                    ItemDesc::Let(..) | ItemDesc::Derived(_) | ItemDesc::Evaluated(..) => {
                         unreachable!("an interface has no expression")
                     }
                 },
@@ -120,8 +124,7 @@ impl Tree for TypedSignature {
 }
 
 /// Whether the unit is compiled from its rows, asked before anything of it is made:
-/// [`tree`] cannot decline. A unit with a warning is not (decision 162), and one with a
-/// derived item not yet: its rows are in `WalkState::derived` (decision 231). Nor is an
+/// [`tree`] cannot decline. A unit with a warning is not (decision 162), nor is an
 /// implementation with an external of a relative path, whose item is an `include`
 /// (decision 182). `Checked::report`, and one comparison an exported value.
 pub(crate) fn has_tree(checked: &Checked<'_>, unit: &Unit<'_>) -> bool {
@@ -130,7 +133,6 @@ pub(crate) fn has_tree(checked: &Checked<'_>, unit: &Unit<'_>) -> bool {
     let included =
         matches!(unit.items, Items::Implementation(_)) && checked.w.exports.iter().any(relative);
     !included
-        && checked.w.derived.bindings.is_empty()
         && checked
             .report(unit)
             .is_ok_and(|warnings| warnings.is_empty())
@@ -233,7 +235,7 @@ pub(crate) fn tree<T: Tree>(
                 ItemDesc::Value(typed)
             }
             Item::Nothing => ItemDesc::Attribute(attribute(unit.items, at).clone()),
-            Item::Values(recursive, bindings) => {
+            item @ (Item::Values(..) | Item::Derived(_)) => {
                 let end = *ends.next().expect("a row an item") as usize;
                 for &binder in &held.w.exports[bound..end] {
                     signature.push(match exported(held.scopes, binder) {
@@ -247,12 +249,20 @@ pub(crate) fn tree<T: Tree>(
                     });
                 }
                 bound = end;
-                ItemDesc::Let(recursive, builder.items(bindings))
+                match item {
+                    Item::Values(recursive, bindings) => {
+                        ItemDesc::Let(recursive, builder.items(bindings))
+                    }
+                    Item::Derived(idx) => {
+                        builder.derived(idx);
+                        ItemDesc::Derived(idx)
+                    }
+                    _ => unreachable!("the arm's pattern"),
+                }
             }
             Item::Evaluated(expression, attributes) => {
                 ItemDesc::Evaluated(builder.expression(expression), attributes.clone())
             }
-            Item::Derived(_) => unreachable!("`has_tree`"),
             Item::Declined(reason) => unreachable!("{reason:?} declined the unit"),
         };
         items.push(TypedItem { desc, loc });

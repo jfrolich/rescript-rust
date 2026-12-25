@@ -1,0 +1,1 @@
+- A unit with derived codecs is compiled from what the new type checker made of it; one whose plan does not hold is offered to it again from the generated syntax.

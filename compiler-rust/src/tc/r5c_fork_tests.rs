@@ -153,21 +153,24 @@ fn outcome(
     Ok((outcome, followed))
 }
 
-fn options(checker: CheckerChoice, opens: &[&str], warnings: &str) -> CompilerOptions {
+pub(super) fn options(checker: CheckerChoice, opens: &[&str], warnings: &str) -> CompilerOptions {
     CompilerOptions {
         checker,
         nopervasives: true,
         collect_unit_reads: true,
         open_modules: opens.iter().map(|name| name.to_string()).collect(),
         warning_specs: vec![warnings.to_string()],
+        // Of a package, as the units it uses: `Library::new`.
+        package_name: Some("case".into()),
+        output_module_format: Some(ModuleFormat::EsModule),
         ..Default::default()
     }
 }
 
 /// The road a unit offered to the new checker took. `Unlinked`: the new one, and its
 /// fingerprint is that of today's publication without the links.
-#[derive(Clone, Copy, PartialEq)]
-enum Road {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Road {
     Old,
     New,
     Unlinked,
@@ -191,7 +194,7 @@ fn compared(
 /// The same, or what differs. The parameters of a type in an interface are links on
 /// today's road, which its fingerprint counts as nodes; the new road publishes none
 /// (decision 163). The fingerprint of such a unit is compared with the links followed.
-fn both(
+pub(super) fn both(
     registry: &ModuleRegistry,
     mut options: CompilerOptions,
     interface: bool,
@@ -210,6 +213,11 @@ fn both(
         assert!(interface && road == Road::New, "{text}");
         old.fingerprint = *followed;
         road = Road::Unlinked;
+    }
+    if let (true, Err(error)) = (road != Road::Old, &new) {
+        return Err(format!(
+            "{text}\n--- the new road ends without JavaScript\n{error}"
+        ));
     }
     let (old, new) = (old.map(|old| old.0), new.map(|new| new.0));
     match old == new {
