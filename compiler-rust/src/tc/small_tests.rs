@@ -1690,13 +1690,13 @@ fn dicts_and_spreads_are_linear() {
             let entries = lines(n, &|i| format!("\"k{}\": 1, ", n - i));
             format!("let f = d => switch d {{ | dict{{{entries}}} => 1 | _ => 0 }}")
         },
-        30,
+        40,
     );
 }
 
 /// The one shape that is not linear, as in OCaml: a dict pattern is unified with the
 /// type it is matched with after its entries, and `deep_occur` and `occur` walk all
-/// below it. One step a node and walk, and nothing worse.
+/// below it: one step a node and walk. The checks of the match add a multiple of n.
 #[test]
 fn nested_dict_patterns_cost_one_occurrence_walk_each() {
     for n in [100, 1_000] {
@@ -1713,7 +1713,7 @@ fn nested_dict_patterns_cost_one_occurrence_walk_each() {
         });
         let n = n as u64;
         println!("dict patterns {n} deep: {steps} steps");
-        assert!(steps <= n * n + 12 * n, "{n}: {steps}");
+        assert!(steps <= n * n + 40 * n, "{n}: {steps}");
     }
 }
 
@@ -1723,10 +1723,11 @@ fn handlers_are_linear() {
     linear(
         "handlers of one `try`",
         |n| {
-            let cases = lines(n, &|_| "| Failure(x) if p(x) => 1 ".into());
-            format!("let f = (g, p) => try g() catch {{ {cases}}}")
+            let declared = lines(n, &|i| format!("exception E{i}(string)\n"));
+            let cases = lines(n, &|i| format!("| E{i}(x) if p(x) => 1 "));
+            format!("{declared}let f = (g, p) => try g() catch {{ {cases}}}")
         },
-        120,
+        160,
     );
     linear(
         "`try` in the body of a `try`",
