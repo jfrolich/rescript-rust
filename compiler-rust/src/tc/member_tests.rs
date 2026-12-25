@@ -208,6 +208,445 @@ fn a_label_that_is_not_there_comes_before_a_clash() {
     );
 }
 
+/// Programs written for a rule, with OCaml's answer: accepted, or the place of
+/// its first error. The kind is compared with today's checker.
+#[test]
+fn programs_have_ocamls_answer() {
+    let mut both = Both::new();
+    for (text, expected) in [
+        // The type of a variable from what a parameter is stays one type (4783-4872).
+        (
+            "let f = x => {let g = () => switch x { | (a, _) => a }; ([g(), 1], [g(), 2])}",
+            "accepted",
+        ),
+        (
+            r#"let f = x => {let g = switch x { | (a, _) => () => a }; ([g(), 1], [g(), ""])}"#,
+            "1:74-75",
+        ),
+        (
+            r#"let f = x => {let g = switch x { | y => () => y }; ([g(), 1], [g(), ""])}"#,
+            "1:69-70",
+        ),
+        (
+            r#"type r<'a> = {v: 'a}
+let f = x => {let g = switch x { | {v} => () => v }; ([g(), 1], [g(), ""])}"#,
+            "2:71-72",
+        ),
+        (
+            r#"let f = x => {let g = switch x { | (a, _) as y => () => (a, y) }; ([g(), (1, (1, 1))], [g(), ("", ("", 1))])}"#,
+            "1:95-96",
+        ),
+        (
+            r#"let f = x => {let g = switch x { | Some(_) as y => () => y | None => () => None }; ([g(), Some(1)], [g(), Some("")])}"#,
+            "1:112-113",
+        ),
+        // Of a generalized value each use is an instance.
+        (
+            r#"let f = () => {let g = switch None { | y => () => y }; ([g(), Some(1)], [g(), Some("")])}"#,
+            "accepted",
+        ),
+        (
+            r#"let f = switch (x => x) { | g => (g(1), g("")) }"#,
+            "accepted",
+        ),
+        (
+            r#"let n = None
+let a = switch n { | Some(1) => 1 | _ => 2 }
+let b = switch n { | Some("") => 1 | _ => 2 }"#,
+            "accepted",
+        ),
+        // Two cases that clash: of a generic value at the whole pattern (4860-4869), else at the part.
+        (
+            r#"let f = () => switch None { | Some(1) => 1 | Some("a") => 2 | _ => 3 }"#,
+            "1:46-54",
+        ),
+        (
+            r#"let f = x => switch x { | Some(1) => 1 | Some("a") => 2 | _ => 3 }"#,
+            "1:47-49",
+        ),
+        (
+            r#"let f = switch (None, None) { | (Some(1), Some("")) => 1 | (Some(""), _) => 2 | _ => 3 }"#,
+            "1:60-72",
+        ),
+        // A polymorphic field in a pattern (1734-1743).
+        (
+            r#"type r = {id: 'a. 'a => 'a}
+let f = x => switch x { | {id} => (id(1), id("")) }"#,
+            "accepted",
+        ),
+        (
+            "type r = {o: 'a. option<'a>}
+let f = x => switch x { | {o: Some(1)} => 1 | _ => 2 }",
+            "2:28",
+        ),
+        (
+            "type r = {o: 'a. option<'a>}
+let f = x => switch x { | {o: None} => 1 | {o: Some(_)} => 2 }",
+            "accepted",
+        ),
+        (
+            "type r = {x?: 'a. 'a => 'a}
+let f = r => switch r { | {x} => x(1) | _ => 0 }",
+            "2:34",
+        ),
+        // One that is built: typed with the field's type, then without it (4342-4359, decision 100).
+        (
+            "type t<'a> = list<'b> constraint 'a = array<'b>
+type r = {f: 'b. t<array<'b>>}
+let mk = () => list{}
+let x = {f: mk()}",
+            "accepted",
+        ),
+        (
+            "type t<'a> = list<'b> constraint 'a = array<'b>
+type r = {f: 'b. t<array<'b>>}
+let mk = () => list{}
+let x = {f: switch 1 { | _ => {let u = mk(); u} }}",
+            "accepted",
+        ),
+        (
+            "type t<'a> = list<'b> constraint 'a = array<'b>
+type r = {f: 'b. t<array<'b>>}
+let mk = () => list{1}
+let x = {f: mk()}",
+            "4:13-16",
+        ),
+        (
+            "type r = {f: 'b. list<'b>}
+let mk = () => list{}
+let x = {f: mk()}",
+            "accepted",
+        ),
+        (
+            "type r = {f: 'b. list<'b>}
+let x = {f: switch 1 { | _ => 1 }}",
+            "2:31",
+        ),
+        (
+            "type r = {id: 'a. 'a => 'a}
+let a = {id: x => x}
+let b = {id: x => {let _ = [x, 1]; x}}",
+            "3:14-37",
+        ),
+        // The arguments of a constructor and a tuple (1306-1329).
+        (
+            "type t = B(int, int) | C((int, int))
+let a = (B((1, 2)), C(1, 2), B(1, 2), C((1, 2)))",
+            "accepted",
+        ),
+        (
+            "type t = B(int, int) | C((int, int))
+let f = x => switch x { | B((a, b)) => (a, b) | C(a, b) => (b, a) }",
+            "accepted",
+        ),
+        (
+            "type t = B(int, int)
+let f = x => switch x { | B(_, _, _) => 2 }",
+            "2:27-36",
+        ),
+        (
+            r#"type t = B(int, int) | C((int, int))
+let a = C(1, "")"#,
+            "2:14-15",
+        ),
+        (
+            "type t = B(int, int) | C((int, int))
+let a = C(1, 2, 3)",
+            "2:10-18",
+        ),
+        (
+            "type t = B(int, int)
+let p = (1, 2)
+let a = B(p)",
+            "3:9-12",
+        ),
+        (
+            "type t = B(int, int)
+let f = x => switch x { | B(_) => 1 }",
+            "accepted",
+        ),
+        // The variables of an or-pattern (1783-1826).
+        (
+            "type t = A(int) | B(int)
+let f = x => switch x { | A(n) | B(_) => 1 }",
+            "2:27-37",
+        ),
+        (
+            "type t = A(int) | B(int)
+let f = x => switch x { | A(_) | B(n) => 1 }",
+            "2:27-37",
+        ),
+        (
+            "type t = A(int) | B(string)
+let f = x => switch x { | A(n) | B(n) => 1 }",
+            "2:27-37",
+        ),
+        (
+            "type t = A(int, int) | B(int, int) | C(int, int)
+let f = x => switch x { | A(a, b) | (B(a, _) | C(b, _)) => 0 }",
+            "2:37-55",
+        ),
+        (
+            "type t = A(int, int) | B(string, string)
+let f = x => switch x { | A(b, a) | B(b, a) => 0 }",
+            "2:27-43",
+        ),
+        (
+            "type t = A(int) | B(int)
+let f = x => switch x { | (n, A(n) | B(n)) => 0 }",
+            "2:33",
+        ),
+        (
+            "let f = x => switch x { | (a, b) | (b, a) => [a, b] }",
+            "accepted",
+        ),
+        (
+            r#"let f = x => switch x { | (1, b) | (b, "") => b | _ => 0 }"#,
+            "1:27-42",
+        ),
+        // `as` (1631-1645): a constructor leaves the parameters it does not mention free.
+        (
+            r#"type t<'a> = A | B('a)
+let f = x => switch x { | A as y => (y, [x, B(1)]) | B(_) => (B(""), []) }"#,
+            "accepted",
+        ),
+        (
+            r#"type t<'a> = A | B('a)
+let f = x => switch x { | B(_) => (B(""), [x, B(1)]) | y => (y, []) }"#,
+            "2:62",
+        ),
+        (
+            r#"type t<'a> = A | C | B('a)
+let f = x => switch x { | (A | C) as y => (y, [x, B(1)]) | _ => (B(""), []) }"#,
+            "accepted",
+        ),
+        (
+            r#"let f = x => switch x { | [] as y => (y, [x, [1]]) | _ => ([""], []) }"#,
+            "1:61-62",
+        ),
+        (
+            r#"type t<'a> = {k: option<'a>, n: int}
+let f = x => switch x { | {k: None} as y => (y, [x, {k: Some(1), n: 1}]) | _ => ({k: Some(""), n: 1}, []) }"#,
+            "accepted",
+        ),
+        (
+            r#"type t<'a> = {k: option<'a>, n: int}
+let f = x => switch x { | {n: 1} as y => (y, [x, {k: Some(1), n: 1}]) | _ => ({k: Some(""), n: 1}, []) }"#,
+            "2:88-89",
+        ),
+        (
+            r#"type t<'a> = {mutable k: option<'a>, n: int}
+let f = x => switch x { | {k: None} as y => (y, [x, {k: Some(1), n: 1}]) | _ => ({k: Some(""), n: 1}, []) }"#,
+            "2:91-92",
+        ),
+        // Constants and intervals.
+        (
+            "let f = x => switch x { | 'a'..'c' | 'x' => 1 | _ => 2 }",
+            "accepted",
+        ),
+        (
+            "let f = x => switch x { | 1 .. 5 => 1 | _ => 2 }",
+            "accepted",
+        ),
+        (
+            r#"let f = x => switch x { | "a" .. "c" => 1 | _ => 2 }"#,
+            "1:27-36",
+        ),
+        (
+            "let f = x => switch x { | 1.5 .. 2.5 => 1 | _ => 2 }",
+            "1:27-36",
+        ),
+        (
+            "let f = x => switch x { | 'c'..'a' => 1 | _ => 2 }",
+            "accepted",
+        ),
+        (
+            "let f = x => switch x { | -1 | 2 => 1 | 99999999999999999999 => 3 | _ => 2 }",
+            "1:41-60",
+        ),
+        (
+            "let f = x => switch x { | 1n => 1 | -1n => 2 | _ => 3 }",
+            "accepted",
+        ),
+        ("let f = x => switch x { | (x, x) => 1 }", "1:31"),
+        ("let f = ((x, x)) => 1", "1:14"),
+        ("let f = (x, (x, y)) => 1", "accepted"),
+        // Records.
+        (
+            "type a = {x: int, y: int}
+let r = {...1, x: 1}",
+            "2:13",
+        ),
+        (
+            r#"type a<'p> = {x: 'p}
+let f = r => ([r, {x: 1}], {...r, x: ""})"#,
+            "accepted",
+        ),
+        (
+            r#"type a<'p> = {x: 'p, y: 'p}
+let f = r => ([r, {x: 1, y: 1}], {...r, x: ""})"#,
+            "2:34-46",
+        ),
+        (
+            "type a = {x: int, y: int}
+type b = {x: int, z: int}
+let f = r => ([r, {x: 1, z: 1}], [{...r, x: 1}, {x: 1, y: 1}])",
+            "3:56",
+        ),
+        (
+            r#"type a = {mutable l: int}
+let f = r => r.l = """#,
+            "2:20-21",
+        ),
+        (
+            "type a = {l: int}
+let f = r => r.l = 1",
+            "2:14-20",
+        ),
+        (
+            "type a = {l: int}
+let f = 1.l",
+            "2:9-11",
+        ),
+        (
+            "type a = {l: int}
+let x = {l: 1}
+let f = x.m",
+            "3:11",
+        ),
+        (
+            "type a = {l: int}
+type b = {m: int}
+let x = {l: 1}
+let f = x.m",
+            "4:11",
+        ),
+        (
+            "type a = {l: int}
+type b = {l: int, m: int}
+let x = {l: 1}
+let f = x.l",
+            "accepted",
+        ),
+        ("let f = {x: 1}", "1:10"),
+        ("let f = {}", "1:9-10"),
+        (
+            r#"type a<'p> = {x: 'p, y: int}
+let r = {x: x => x, y: 1}
+let b = (r.x(1), r.x(""))"#,
+            "accepted",
+        ),
+        (
+            r#"type a<'p> = {mutable x: 'p, y: int}
+let r = {x: x => x, y: 1}
+let b = (r.x(1), r.x(""))"#,
+            "3:22-23",
+        ),
+        (
+            "type a = {x: int, y: int}
+type b = {x: string, z: int}
+let r = {x: 1}",
+            "3:13",
+        ),
+        (
+            r#"type a<'p> = {mutable x?: 'p}
+type w<'p> = {v: a<'p>}
+let r = {v: {}}
+let b = ([r, {v: {x: 1}}], [r, {v: {x: ""}}])"#,
+            "4:40-41",
+        ),
+        (
+            r#"type a<'p> = {x?: 'p}
+type w<'p> = {v: a<'p>}
+let r = {v: {}}
+let b = ([r, {v: {x: 1}}], [r, {v: {x: ""}}])"#,
+            "accepted",
+        ),
+        (
+            "type a = {x: int, y: int}
+let f = ({x, y}) => (y, x)
+let g = f({y: 1, x: 2})",
+            "accepted",
+        ),
+        (
+            "type a = {x: int, y: int}
+let {x, y: z} = {y: 1, x: 2}
+let w = (x, z)",
+            "accepted",
+        ),
+        // Optional fields.
+        (
+            "type a = {x?: int}
+let b = [{x: 1}, {x: ?Some(1)}, {x: ?None}, {}]
+let f = r => r.x
+let g = r => switch r { | {x: 1} => 1 | {x: ?Some(y)} => y | {x: ?None} => 0 | _ => 2 }",
+            "accepted",
+        ),
+        (
+            "type a = {x?: option<int>}
+let b = [{x: 1}]",
+            "2:14",
+        ),
+        (
+            "type a = {x?: option<int>}
+let b = [{x: Some(1)}, {x: ?Some(None)}]",
+            "accepted",
+        ),
+        (
+            "type option<'a> = Mine('a)
+type a = {x?: int}
+let b = {x: ?Mine(1)}",
+            "accepted",
+        ),
+        (
+            "type option<'a> = Mine('a)
+type a = {x?: int}
+let b = {x: 1}",
+            "nowhere",
+        ),
+        // A `let` pattern (5052-5137).
+        (
+            r#"let (a, b) = (x => x, 1)
+let c = (a(1), a(""))"#,
+            "accepted",
+        ),
+        (
+            r#"let (a, b) = (x => x)((x => x, 1))
+let c = (a(1), a(""))"#,
+            "2:18-19",
+        ),
+        ("let (a, a) = (1, 2)", "1:9"),
+        ("let (a, b) = 1", "1:14"),
+        ("let {contents: a} = 1", "1:6-13"),
+        (r#"let (a, b) as c = (1, "")"#, "accepted"),
+        (r#"let _ = [Some(1), Some("")]"#, "1:24-25"),
+        ("let (Some(a) | None as a) = Some(1)", "1:34"),
+    ] {
+        // Today's checker accepts these three: a pattern with `as` frees a
+        // parameter it must keep (compiler/ml/typecore.ml:598), and an
+        // `option` of the unit is taken for the predefined one.
+        let accepts = text.contains("{n: 1} as y")
+            || text.contains("mutable k: option<'a>")
+            || text.starts_with("type option<") && text.ends_with("{x: 1}");
+        let today = both.today(text, &[]);
+        assert!(!accepts || matches!(today, Answer::Values(_)), "{text}");
+        for ways in WAYS {
+            let new = both.new_answer(text, &[], ways);
+            let place = match &new {
+                Answer::Values(_) => "accepted",
+                Answer::Refused(report) if report.place.is_empty() => "nowhere",
+                Answer::Refused(report) => &report.place,
+                other => panic!("{text}: {other:?}"),
+            };
+            assert_eq!(place, expected, "{text} {ways:?}");
+            assert!(
+                accepts || new == today,
+                "{text} {ways:?}\n{new:?}\n{today:?}"
+            );
+        }
+    }
+}
+
 /// Every seed alike by today's checker and by the new one: the verdict, the
 /// types of the values, and the kind and the place of the first error.
 #[test]
