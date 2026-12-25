@@ -10,12 +10,13 @@ let sameThere = (x: B.M.Again.r): N.r => x
 let included: N.r = B.Incl.one
 module OwnG = A.G(A.Own)
 let own: OwnG.r = B.O.one
+let ownNamed: OwnG.r = B.O.Named.one
 
 describe(__MODULE__, () => {
   test("a functor applied through an open", () => {
     eq(__LOC__, (sameThere(B.M.one).h, B.sameHere(B.M.one).h, included.h), (3, 3, 3))
     eq(__LOC__, (B.I.one.h, B.C.one.h, B.T.one.h, B.Applied.R.one.h), (3, 3, 3, 3))
     eq(__LOC__, (B.Unnamed.one.h, B.inFunction()), (5, 3))
-    eq(__LOC__, own.h, "own")
+    eq(__LOC__, (own.h, ownNamed.h), ("own", "own"))
   })
 })

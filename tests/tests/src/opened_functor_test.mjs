@@ -17,9 +17,11 @@ let OwnG = Opened_functor.G(Opened_functor.Own);
 
 let own = Opened_functor_user.O.one;
 
+let ownNamed = Opened_functor_user.O.Named.one;
+
 Mocha.describe("Opened_functor_test", () => {
   Mocha.test("a functor applied through an open", () => {
-    Test_utils.eq("File \"opened_functor_test.res\", line 16, characters 7-14", [
+    Test_utils.eq("File \"opened_functor_test.res\", line 17, characters 7-14", [
       Opened_functor_user.M.one.h,
       Opened_functor_user.sameHere(Opened_functor_user.M.one).h,
       included.h
@@ -28,7 +30,7 @@ Mocha.describe("Opened_functor_test", () => {
       3,
       3
     ]);
-    Test_utils.eq("File \"opened_functor_test.res\", line 17, characters 7-14", [
+    Test_utils.eq("File \"opened_functor_test.res\", line 18, characters 7-14", [
       Opened_functor_user.I.one.h,
       Opened_functor_user.C.one.h,
       Opened_functor_user.T.one.h,
@@ -39,14 +41,20 @@ Mocha.describe("Opened_functor_test", () => {
       3,
       3
     ]);
-    Test_utils.eq("File \"opened_functor_test.res\", line 18, characters 7-14", [
+    Test_utils.eq("File \"opened_functor_test.res\", line 19, characters 7-14", [
       Opened_functor_user.Unnamed.one.h,
       Opened_functor_user.inFunction()
     ], [
       5,
       3
     ]);
-    Test_utils.eq("File \"opened_functor_test.res\", line 19, characters 7-14", own.h, "own");
+    Test_utils.eq("File \"opened_functor_test.res\", line 20, characters 7-14", [
+      own.h,
+      ownNamed.h
+    ], [
+      "own",
+      "own"
+    ]);
   });
 });
 
@@ -62,5 +70,6 @@ export {
   included,
   OwnG,
   own,
+  ownNamed,
 }
 /* N Not a pure module */

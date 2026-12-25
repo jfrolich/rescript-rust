@@ -95,10 +95,24 @@ function OfOwn(_) {
   let one = {
     h: v
   };
+  let mk$1 = h => ({
+    h: h
+  });
+  let Again$1 = {
+    mk: mk$1
+  };
+  let one$1 = {
+    h: v
+  };
+  let Named = {
+    Again: Again$1,
+    one: one$1
+  };
   return {
     In: In,
     Again: Again,
-    one: one
+    one: one,
+    Named: Named
   };
 }
 
