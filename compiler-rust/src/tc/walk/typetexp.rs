@@ -895,11 +895,11 @@ impl Annot<'_> {
     pub fn transl_delayed(&mut self, root: CoreTypeIdx) -> Result<Ty, Stop> {
         self.st.vars.drop_univars();
         self.st.vars.forget_used();
-        let (first, univars) = (self.c.g.nodes.len(), self.c.extras.univars);
+        let before = self.sizes();
         let ty = self.transl_type(root, Policy::Extensible)?;
         self.delay(false)?;
-        if self.c.extras.univars != univars {
-            self.fix_univars(first);
+        if self.may_fix(before) {
+            self.fix_univars(before[0]);
         }
         Ok(ty)
     }
@@ -940,12 +940,12 @@ impl Annot<'_> {
         self.st.vars.drop_univars();
         self.st.vars.forget_used();
         let policy = if fixed { Policy::Fixed } else { Policy::Extensible };
-        let (first, univars) = (self.c.g.nodes.len(), self.c.extras.univars);
+        let before = self.sizes();
         let ty = self.transl_type(root, policy)?;
         self.globalize(fixed)?;
         // 741: only a binder makes a universal variable.
-        if self.c.extras.univars != univars {
-            self.fix_univars(first);
+        if self.may_fix(before) {
+            self.fix_univars(before[0]);
         }
         Ok(ty)
     }
@@ -973,15 +973,15 @@ impl Annot<'_> {
         if self.c.types.info(type_index).arity != 1 {
             return Err(Stop::Error);
         }
-        let (first, univars) = (self.c.g.nodes.len(), self.c.extras.univars);
+        let before = self.sizes();
         let ty = self.transl_type(root, Policy::Fixed)?;
         let base = self.st.values.len();
         self.st.values.push(ty);
         let result = self.constructor(type_index, base);
         self.st.values.truncate(base);
         self.globalize(true)?;
-        if self.c.extras.univars != univars {
-            self.fix_univars(first);
+        if self.may_fix(before) {
+            self.fix_univars(before[0]);
         }
         result
     }

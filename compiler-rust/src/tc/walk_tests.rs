@@ -151,15 +151,15 @@ fn a_value_of_an_unbuilt_type_declines() {
     ]);
     let mut side = library.worker();
     for (text, reason) in [
-        ("let a = Row.o", Declined::ObjectType),
-        ("let a = Row.v", Declined::PolyVariantType),
         ("let a = Mod.A.x", Declined::AbstractModule),
     ] {
         let answer = new_values(&mut side, text, Ways::default());
         assert_eq!(answer, Verdict::Declined(reason), "{text}");
     }
-    let fine = new_values(&mut side, "let a = Row.fine", Ways::default());
-    assert!(matches!(fine, Verdict::Accepted(_)));
+    for text in ["let a = Row.fine", "let a = Row.o", "let a = Row.v"] {
+        let fine = new_values(&mut side, text, Ways::default());
+        assert!(matches!(fine, Verdict::Accepted(_)), "{text}");
+    }
 }
 
 /// The declarations of `Pervasives` whose calls have a rule of their own.
@@ -748,8 +748,6 @@ fn a_construct_that_is_not_built_declines() {
         ),
         ("@warning(\"-3\") let a = 1", Declined::WarningAttribute),
         ("let a: type t. t => t = x => x", Declined::Newtype),
-        ("let a: {\"x\": int} = 1", Declined::ObjectType),
-        ("let a = (x: [#a]) => x", Declined::PolyVariantType),
         ("let a = x => {x; x}", Declined::Expression),
         ("let a = x => if x { (1 :> float) } else { 2. }", Declined::Coercion),
         ("let a = {let rec f = x => f(x); f}", Declined::Expression),
@@ -769,7 +767,7 @@ fn a_unit_that_stopped_leaves_nothing() {
     for (stop, kind) in [
         ("missing", Some(ErrorKind::UnboundValue)),
         ("1(2)", Some(ErrorKind::ApplyNonFunction)),
-        ("#a", None),
+        ("dict{\"a\": 1}", None),
         ("M.x", Some(ErrorKind::UnboundModule)),
         ("{(1: missing)}", Some(ErrorKind::UnboundType)),
     ] {
@@ -798,7 +796,7 @@ fn a_unit_that_stopped_leaves_nothing() {
                 around.replace("NN", stop)
             );
             let answer = new_values(&mut side, &text, Ways::default());
-            let declined = Verdict::Declined(Declined::VariantExpression);
+            let declined = Verdict::Declined(Declined::Dict);
             let expected_answer = kind.map_or(declined, |_| Verdict::Rejected);
             assert_eq!(answer, expected_answer, "{text}");
             assert_eq!(side.worker.w.error.map(|error| error.kind), kind, "{text}");

@@ -752,6 +752,19 @@ impl Annot<'_> {
         }
     }
 
+    /// The nodes, universal variables and variants made so far. O(1).
+    pub(super) fn sizes(&self) -> [usize; 3] {
+        let extras = &self.c.extras;
+        [self.c.g.nodes.len(), extras.univars as usize, extras.variants.len()]
+    }
+
+    /// Whether a row since `before` may end in a universal variable: it made one,
+    /// which only a binder does, and a variant. O(1).
+    pub(super) fn may_fix(&self, before: [usize; 3]) -> bool {
+        let now = self.sizes();
+        now[1] != before[1] && now[2] != before[2]
+    }
+
     /// `make_fixed_univars` (compiler/ml/typetexp.ml:677-703) for an annotation
     /// whose nodes are those from `first` on and that made universal variables:
     /// every row that ends in one is fixed, and its `Either` tags are matched.

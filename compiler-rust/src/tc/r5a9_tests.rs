@@ -264,6 +264,18 @@ const PROGRAMS: &[&str] = &[
     // A type that names itself (CHECKER_REWRITE 10.12, A6).
     "type p<'a> = int\ntype t = (p<'b> as 'b)",
     "type p<'a> = int\ntype t<'c> = ((p<('b, 'c)> as 'b), 'c)\ntype r = {f: (p<'b> as 'b)}",
+    // Rows and objects: a declaration keeps the order of its annotation, a value
+    // has names in order (R6b).
+    "type t = [#zebra | #a(int) | #\"b c\"(int, string) | #\"1\"]\nexternal v: [#zebra | #a(int) | #m] = \"%v\"",
+    "type o = {\"zebra\": int, \"a\": string, @set \"m\": float}\nexternal v: {\"z\": int, @set \"a\": o} = \"%v\"",
+    "type b = [< #a | #b(int) | #c > #a #c]\ntype rec t = {\"x\": t, \"y\": [#n(t)]}",
+    "type s = [#a | #b(int)]\ntype t = [s | #c]\ntype o = {\"a\": int}\ntype p = {...o, \"c\": s}",
+    "type t = {\"f\": 'a. 'a => 'a, \"g\": 'a. ([> #a] as 'a) => int}",
+    "external f: ([< #b | #a(int) > #b] as 'a) => 'a = \"%f\"\nexternal g: ({..\"x\": int} as 'a) => 'a = \"%g\"",
+    "type p = private [> #b | #a(int)]\ntype q<'a> = private {..\"x\": 'a}\ntype u = (p, q<int>)",
+    "type rec p = private [> #a(q)] and q = {f: p}\ntype after = q",
+    "let a = #b(1)\nlet o = {\"z\": 1, \"a\": #x}\nlet f = x => (x[\"b\"], x[\"a\"])\nlet g = c => c ? #z : #a(1)",
+    "type t = [#a | #b]\nlet f = (x: t) => (x :> [#a | #b | #c])\nlet g = x => (x :> t)",
 ];
 
 #[test]

@@ -296,7 +296,7 @@ impl Checker {
     /// the constructor `M.t<args>` at the generic level, with an empty memo
     /// and the ARGUMENTS THEMSELVES (`tl` is not substituted), else `None`.
     /// One step a field of an object, a node of a chain of variants.
-    fn fixed_row_name(&mut self, source: Ty) -> Option<Node> {
+    pub(super) fn fixed_row_name(&mut self, source: Ty) -> Option<Node> {
         let node = self.g.nodes[source.0 as usize];
         let mut end = match self.extras.descriptors[node.a as usize] {
             ExtraDescriptor::Object => self.g.repr(self.g.lists[node.b as usize]),

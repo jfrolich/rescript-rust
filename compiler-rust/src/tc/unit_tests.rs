@@ -808,6 +808,9 @@ fn kept(worker: &Worker) -> Vec<usize> {
         c.g.params.len(),
         c.g.forward.len(),
         c.g.template_nodes.len(),
+        c.extras.descriptors.len(),
+        c.extras.variants.len(),
+        c.extras.row_fields.len(),
         c.types.rows.len(),
         c.types.occurs.len(),
         c.types.manifests.len(),
@@ -859,9 +862,10 @@ fn a_thousand_units_leave_one_worker_as_it_was() {
         "type a = Dep.u\ntype b = (a, module(S))",
         "type t = int\n%%ext",
         "let id = x => x\nlet a = {let b = id(1); (y, z) => id(z(b, y))}\nlet w = id(id)",
-        "let id = x => x\nlet a = (x, y) => {let b = id(1); let c = id(y); c(b, {\"o\": x})}",
+        "let id = x => x\nlet a = (x, y) => {let b = id(1); let c = id(y); c(b, dict{\"o\": x})}",
         "type r = {f: int, g: string}\nlet a = r => switch r { | {f, g: _} => (f, r.g) | _ => (Missing, 1) }",
         "let a = x => {let y = {f: x}; switch y.f { | Dep.A(z) | Dep.B(z) => [z, Dep.A(1)] }}",
+        "type p = private [> #a(int)]\nlet a = x => (x[\"o\"], #b(x))\nlet b = ({\"o\": 1, \"p\": #a} :> {\"o\": int})",
         "let a = (Dep.A(x), {Dep.f: y}) => switch (x, y) { | (Some(1 | 2), [_, z]) => {f: z} | _ => {f: ?1} }",
     ];
     let units: Vec<_> = texts.iter().map(|text| parsed(text)).collect();
@@ -879,7 +883,7 @@ fn a_thousand_units_leave_one_worker_as_it_was() {
         let accepted = side.worker.check_unit(&unit, &mut side.units).is_ok();
         assert_eq!(
             accepted,
-            matches!(at % units.len(), 0),
+            matches!(at % units.len(), 0 | 10),
             "{}",
             texts[at % units.len()]
         );
