@@ -267,7 +267,7 @@ const PROGRAMS: &[&str] = &[
     // has names in order (R6b).
     "type t = [#zebra | #a(int) | #\"b c\"(int, string) | #\"1\"]\nexternal v: [#zebra | #a(int) | #m] = \"%v\"",
     "type o = {\"zebra\": int, \"a\": string, @set \"m\": float}\nexternal v: {\"z\": int, @set \"a\": o} = \"%v\"",
-    "type b = [< #a | #b(int) | #c > #a #c]\ntype rec t = {\"x\": t, \"y\": [#n(t)]}",
+    "type b = [< #a | #b(int) | #c > #a #b #c]\ntype rec t = {\"x\": t, \"y\": [#n(t)]}",
     "type s = [#a | #b(int)]\ntype t = [s | #c]\ntype o = {\"a\": int}\ntype p = {...o, \"c\": s}",
     "type t = {\"f\": 'a. 'a => 'a, \"g\": 'a. ([> #a] as 'a) => int}",
     "external f: ([< #b | #a(int) > #b] as 'a) => 'a = \"%f\"\nexternal g: ({..\"x\": int} as 'a) => 'a = \"%g\"",

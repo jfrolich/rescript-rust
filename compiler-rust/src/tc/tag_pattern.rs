@@ -262,13 +262,15 @@ impl Checker {
     }
 }
 
-/// A field read through the reference at the slot it is asked for with.
+/// A field read through the reference at the slot it is asked for with. While
+/// nothing is linked to a reference its tag has no argument: `Checker::open_row`
+/// puts the types of one that has in front of it.
 fn one_reference() -> RowFieldRow {
     RowFieldRow {
         name: NONE,
         types: Slots::default(),
         link: 0,
-        kind: RowFieldKind::Either { constant: false, matched: true },
+        kind: RowFieldKind::Either { constant: true, matched: true },
     }
 }
 

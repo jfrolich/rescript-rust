@@ -13,7 +13,7 @@
 
 use super::decl::{
     ABSTRACT, Decls, IMMEDIATE, MARKED_IMMEDIATE, MEMBER_MUTABLE, MEMBER_OPTIONAL, MemberRow,
-    PREDEFINED, PRIVATE, RECORD, RECORD_ARRAY, VARIANT,
+    PREDEFINED, PRIVATE, RECORD, RECORD_ARRAY, ROW_OF, VARIANT,
 };
 use super::expand::IMMEDIATE_TYPE;
 use super::graph::{ARROW, CONSTR, GENERIC, NONE, Node, TUPLE, Ty, VAR};
@@ -2762,6 +2762,27 @@ impl NewSide {
             return;
         }
         let _ = write!(out, "&{number}(");
+        // A row that ends in `t#row` is `t` to a reader of the unit
+        // (compiler/ml/ctype.ml:4323-4329).
+        if extra.is_some()
+            && let Some(end) = self.c.row_rest(ty)
+            && let end = self.c.g.nodes[end.0 as usize]
+            && end.tag() == CONSTR
+        {
+            let own = self.decls.row_of(end.a);
+            let owner = match own.flags & ROW_OF {
+                0 => self.c.types.row_owner(end.a),
+                _ => own.members,
+            };
+            self.write_name(out, owner);
+            for at in 0..end.arity() {
+                out.push_str(if at == 0 { "<" } else { ", " });
+                let argument = self.c.g.lists[(end.b + 1 + at) as usize];
+                self.write_type(out, argument, nodes, seen);
+            }
+            out.push_str(if end.arity() == 0 { ")" } else { ">)" });
+            return;
+        }
         let (open, close, first) = match node.tag() {
             CONSTR => {
                 self.write_name(out, node.a);
@@ -2933,6 +2954,13 @@ impl NewSide {
                     let _ = write!(out, " either constant={constant} matched={matched} (");
                     let mut types = Vec::new();
                     field_types(&self.c.g, node.b, node.arity(), field, &mut types);
+                    let mut kept: Vec<Ty> = Vec::new();
+                    for ty in types {
+                        if !kept.iter().any(|&before| self.c.equal(false, &[ty], &[before])) {
+                            kept.push(ty);
+                        }
+                    }
+                    let types = kept;
                     for (at, ty) in types.into_iter().enumerate() {
                         out.push_str(if at == 0 { "" } else { ", " });
                         self.write_type(out, ty, nodes, seen);

@@ -845,11 +845,25 @@ pub(super) fn publish_unit(
         let row_types = decls.rows[..group.first as usize].iter().rev();
         let row_types = row_types.take_while(|row| row.flags & ROW_OF != 0).count() as u32;
         let group_first = group.first - row_types;
+        let first_ident = out.w.rows.identifiers.len() as u32;
         for at in 0..row_types + declarations.len() as u32 {
             let type_index = group_first + at;
             let decl = decls.rows[type_index as usize];
-            let ident = out.binder(source.scopes.names.text(decl.name), first_item + at);
-            let path = push(&mut out.w.rows.paths, PathRow::Ident(ident));
+            let text = source.scopes.names.text(decl.name);
+            let ident = out.binder(text, first_item + at);
+            // `t#row` is named through the unit, as every reader sees it: only then
+            // is a row that ends in it `t` (`is_constr_row ~allow_ident:false`,
+            // compiler/ml/btype.ml:218-223).
+            let path = if at < row_types {
+                PathRow::Dot {
+                    parent: row.path,
+                    name: out.w.string(text),
+                    position: NOPOS,
+                }
+            } else {
+                PathRow::Ident(ident)
+            };
+            let path = push(&mut out.w.rows.paths, path);
             publisher.paths[type_index as usize] = path;
         }
         for at in 0..row_types as usize + declarations.len() {
@@ -863,9 +877,7 @@ pub(super) fn publish_unit(
             let owner = if row_type { decl.members } else { type_index };
             let tree = &declarations[(owner - group.first) as usize];
             let path = publisher.paths[type_index as usize];
-            let PathRow::Ident(ident) = out.w.rows.paths[path as usize] else {
-                unreachable!("a type of the unit is its identifier")
-            };
+            let ident = first_ident + at as u32;
             let order = first_item + at as u32;
             let roots = out.w.root_count();
             let mut root = |g: &mut Graph, out: &mut Out<'_>, ty: Ty| {

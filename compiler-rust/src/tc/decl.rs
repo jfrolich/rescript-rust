@@ -367,6 +367,8 @@ pub struct Decls {
     pub group_rows: u32,
     /// How many `t#row` the unit has. (R6b)
     pub row_types: u32,
+    /// Scratch of `enter_row_types`: the text of a name. (R6b)
+    row_name: String,
     /// The binder of the first declaration of that group; the others
     /// follow it.
     pub group_binder: u32,
@@ -623,6 +625,7 @@ impl Decls {
             group_len,
             group_rows,
             row_types,
+            row_name: _,
             group_binder,
             warnings,
             first_constructor: _,
@@ -871,7 +874,10 @@ impl Decls {
             super::steps::tick();
             if is_fixed(annot.arena, declaration) {
                 let name = annot.arena.get_string(declaration.ptype_name.txt);
-                let name = annot.scopes.names.intern(&format!("{name}#row"));
+                self.row_name.clear();
+                self.row_name.push_str(name);
+                self.row_name.push_str("#row");
+                let name = annot.scopes.names.intern(&self.row_name);
                 let arity = declaration.ptype_params.len() as u16;
                 let types = &mut annot.c.types;
                 let at = types.rows.len();
