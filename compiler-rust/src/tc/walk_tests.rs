@@ -1687,6 +1687,9 @@ fn parameters_have_their_verdict() {
         ("let rec f = (~a=f(~a=1, ()), ()) => (a: int)", true),
         ("let rec x = {let y = (~a=x, ()) => a; S(1)}", true),
         ("let rec x = {let y = (~a=x, ()) => a; y()}", false),
+        // The `let` of its pattern generalizes what the parameter does not hold.
+        ("type p<'a> = int\nlet f: (~a: int=?, unit) => 'r = (~a as (x: p<_>)=1, ()) => (x, x)", true),
+        ("type p<'a> = int\nlet f = (~a as (x: p<_>)=1, ()) => (x, x)", true),
     ] {
         let text = format!("{types}{text}");
         for ways in WAYS {

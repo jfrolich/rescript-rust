@@ -326,13 +326,14 @@ impl<'a> Walker<'a> {
         self.instance_poly(true, poly)
     }
 
-    /// The end of the one binding whose slots start at `base` and whose body is
-    /// `body`, already unified with its pattern. [`Walker::check_bindings`] and
+    /// The end of the `let` of a default (`Walker::open_default`), whose slots start at
+    /// `base` and whose body is typed. [`Walker::check_bindings`] and
     /// [`Walker::close_bindings`].
-    pub(super) fn close_binding(&mut self, base: usize, body: Typed) -> Result<(), Stop> {
-        if body.flags & NONEXPANSIVE == 0 {
-            self.w.values[base + 2] |= EXPANSIVE;
-        }
+    ///
+    /// Whether the default is expansive does not matter: what is generalized here is a
+    /// variable that the parameter's type does not hold, an argument that an
+    /// abbreviation drops. Its variance says so, and OCaml generalizes it either way.
+    pub(super) fn close_default(&mut self, base: usize) -> Result<(), Stop> {
         self.check_bindings(base, 1)?;
         self.close_bindings(base, 1);
         Ok(())
