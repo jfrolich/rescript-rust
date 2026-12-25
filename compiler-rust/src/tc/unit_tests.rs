@@ -830,6 +830,7 @@ fn kept(worker: &Worker) -> Vec<usize> {
         scopes.known_units.len(),
         scopes.missing_units.len(),
         scopes.imported_members.len(),
+        scopes.segment_names.slots(),
         scopes.unit_read.len(),
         scopes.warnings.len(),
         decls.rows.len(),

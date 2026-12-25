@@ -1204,8 +1204,8 @@ fn scopes_answer_what_the_old_environment_answered() {
 // ----- R4d: dependencies as member tables -----
 
 /// Reaches: R4a, R4c (`search`, `member`), R4d. Importing an export table
-/// of 10,000 items is 10,000 steps once and 1 step afterwards; a unit is
-/// asked for once per worker.
+/// of 10,000 items is 20,000 steps once, one an item and one for its name, and 1
+/// step afterwards; a unit is asked for once per worker.
 #[test]
 fn an_export_table_is_imported_once() {
     let mut s = unit_scopes();
@@ -1231,7 +1231,7 @@ fn an_export_table_is_imported_once() {
     assert_eq!((s.units.len(), s.units[unit as usize].name), (1, wide));
 
     let mut table = TableId(NONE);
-    assert_eq!(steps::scope(|| table = s.import_table(unit, 0)), 10_000);
+    assert_eq!(steps::scope(|| table = s.import_table(unit, 0)), 20_000);
     assert_ne!(table.0 & IMPORTED, 0);
     assert_eq!(
         steps::scope(|| assert_eq!(s.import_table(unit, 0), table)),
