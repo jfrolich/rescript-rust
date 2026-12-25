@@ -18662,7 +18662,7 @@ fn type_pack(
         None => {
             let temp_id = ctx.create_ident("%M");
             let mut package_env = env.clone();
-            package_env.add_module(
+            package_env.add_module_arg(
                 temp_id,
                 crate::types::decl::ModuleDeclaration {
                     md_type: typed_module.mod_type.clone(),
