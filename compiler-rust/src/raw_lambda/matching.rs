@@ -656,6 +656,15 @@ fn le_pat<'a>(pa: &PatArena<'a>, p: &'a Pattern, q: &'a Pattern) -> bool {
 thread_local! {
     /// The questions `le_pat` asked outside its own shapes, and the searches.
     static QUESTIONS: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+    /// The pairs of nodes read by `missed` and what it calls.
+    static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts one read of a pair of nodes, in tests.
+#[inline(always)]
+fn count_step() {
+    #[cfg(test)]
+    STEPS.set(STEPS.get() + 1);
 }
 
 /// Whether some value that a pattern matches is missed by another one.
@@ -671,10 +680,17 @@ enum Missed {
 /// whether `q` matches a value that `p` does not. `Yes` holds when `q` matches
 /// something at all, which only an absent tag prevents ([`contains_tag`]).
 ///
-/// No type is expanded and nothing is allocated. Cost: one step per pair of
-/// nodes; an or-pattern in `q` reads `p` once per alternative, one in `p` reads
-/// `q` as often, and once more per column of its tuples.
+/// No type is expanded, and only an or-pattern of tuples of more than four
+/// columns allocates.
+///
+/// Cost: at most `4 * |p| * |q|` steps, linear in `p` against a wildcard. A
+/// node of `p` meets a node of `q` in one way only: `q`'s alternatives are
+/// taken apart first, then `p`'s, then the columns. Such a pair is read once
+/// here and once by [`disjoint`], which stops at the next or-pattern of `p`.
+/// An or-pattern of `p` also asks at most twice whether each node below `q`
+/// is a single value.
 fn missed<'p>(pa: &PatArena<'p>, p: &'p Pattern, q: &Pattern) -> Missed {
+    count_step();
     match (&p.pat_desc, &q.pat_desc) {
         (PatternDesc::Tpat_any | PatternDesc::Tpat_var(..), _) => Missed::No,
         (PatternDesc::Tpat_alias(p, _, _), _) => missed(pa, pa.pat(*p), q),
@@ -698,9 +714,7 @@ fn missed<'p>(pa: &PatArena<'p>, p: &'p Pattern, q: &Pattern) -> Missed {
                 Missed::Yes
             }
         }
-        (PatternDesc::Tpat_tuple(ps), PatternDesc::Tpat_any | PatternDesc::Tpat_var(..)) => {
-            missed_in_columns(pa.pats(*ps).map(|p| missed(pa, p, q)))
-        }
+        (PatternDesc::Tpat_tuple(ps), _) => missed_in_tuple(pa, *ps, q).0,
         (PatternDesc::Tpat_record(fields, _, _), PatternDesc::Tpat_any | PatternDesc::Tpat_var(..)) => {
             missed_in_columns(fields.iter().map(|(_, _, p, _)| missed(pa, pa.pat(*p), q)))
         }
@@ -729,9 +743,6 @@ fn missed<'p>(pa: &PatArena<'p>, p: &'p Pattern, q: &Pattern) -> Missed {
             } else {
                 Missed::Yes
             }
-        }
-        (PatternDesc::Tpat_tuple(ps), PatternDesc::Tpat_tuple(qs)) if ps.len() == qs.len() => {
-            missed_in_columns(pa.pats(*ps).zip(pa.pats(*qs)).map(|(p, q)| missed(pa, p, q)))
         }
         (PatternDesc::Tpat_array(ps), PatternDesc::Tpat_array(qs)) => {
             if ps.len() == qs.len() {
@@ -766,6 +777,29 @@ fn missed_in_columns(columns: impl Iterator<Item = Missed>) -> Missed {
         }
     }
     Missed::No
+}
+
+/// [`missed`] of a tuple, with the column that decides.
+fn missed_in_tuple<'p>(pa: &PatArena<'p>, ps: TPatList, q: &Pattern) -> (Missed, usize) {
+    let is_tuple = matches!(q.pat_desc, PatternDesc::Tpat_tuple(qs) if qs.len() == ps.len());
+    if !is_tuple && !matches!(q.pat_desc, PatternDesc::Tpat_any | PatternDesc::Tpat_var(..)) {
+        return (Missed::Ask, 0);
+    }
+    for (column, p) in pa.pats(ps).enumerate() {
+        let answer = missed(pa, p, tuple_column(pa, q, column));
+        if answer != Missed::No {
+            return (answer, column);
+        }
+    }
+    (Missed::No, 0)
+}
+
+/// Column `column` of a tuple pattern, a wildcard of a wildcard.
+fn tuple_column<'p>(pa: &PatArena<'p>, q: &Pattern, column: usize) -> &'p Pattern {
+    match q.pat_desc {
+        PatternDesc::Tpat_tuple(qs) => pa.pat(pa.list(qs)[column]),
+        _ => omega(),
+    }
 }
 
 /// [`missed`] of two records, whose fields are sorted by position; a field one
@@ -814,40 +848,64 @@ fn same_constant_type(c1: &Constant, c2: &Constant) -> bool {
     )
 }
 
-/// What the alternatives of an or-pattern say together about one pattern.
-struct Alternatives<'p> {
-    /// The first alternative, where all are of its type.
-    first: Option<&'p Pattern>,
-    /// The number of alternatives, `None` where two may be of two types.
+/// Alternatives of one type.
+#[derive(Clone, Copy)]
+struct Group<'p> {
+    first: &'p Pattern,
     count: usize,
+}
+
+/// What the alternatives of an or-pattern say together about one pattern,
+/// each read once.
+struct Alternatives<'p> {
+    /// All of them; `None` before the first.
+    all: Option<Group<'p>>,
     /// How many can match a value the pattern matches.
     touching: usize,
+    /// For tuples: the touching alternatives by the first column in which they
+    /// miss the pattern, as their patterns of that column. A value that
+    /// escapes each of them there escapes all.
+    columns: smallvec::SmallVec<[Option<Group<'p>>; 4]>,
+    /// Two patterns of one column may be of two types.
+    mixed_column: bool,
 }
 
 /// [`missed`] for an or-pattern `p`: `No` when one alternative covers `q`.
 /// None does alone, but several can together, unless there are too few to do
-/// so.
+/// so, in all or in each column of a tuple.
 fn missed_by_alternatives<'p>(pa: &PatArena<'p>, p: &'p Pattern, q: &Pattern) -> Missed {
-    let mut seen = Alternatives { first: None, count: 0, touching: 0 };
+    let mut seen = Alternatives {
+        all: None,
+        touching: 0,
+        columns: smallvec::SmallVec::new(),
+        mixed_column: false,
+    };
     let alone = read_alternatives(pa, p, q, &mut seen);
     if alone != Missed::Yes {
         return alone;
     }
-    let first = seen.first.expect("an or-pattern has alternatives");
-    let too_few = seen.touching <= 1
-        || cannot_cover(pa, first, seen.count, q)
-        || match first.pat_desc {
-            PatternDesc::Tpat_tuple(ps) => escapes_by_column(pa, p, q, ps.len()),
-            _ => false,
-        };
-    if too_few { Missed::Yes } else { Missed::Ask }
+    let all = seen.all.expect("an or-pattern has alternatives");
+    let escapes_by_column = || {
+        matches!(all.first.pat_desc, PatternDesc::Tpat_tuple(_))
+            && !seen.mixed_column
+            && seen.columns.iter().enumerate().all(|(column, group)| {
+                group.is_none_or(|group| {
+                    group.count == 1 || cannot_cover(pa, group, tuple_column(pa, q, column))
+                })
+            })
+    };
+    if seen.touching <= 1 || cannot_cover(pa, all, q) || escapes_by_column() {
+        Missed::Yes
+    } else {
+        Missed::Ask
+    }
 }
 
-/// Whether `count` patterns like `first`, all of its type and none covering
-/// `q`, cannot cover it together: `q` is a single value, or a wildcard of a
-/// type with more heads than that.
-fn cannot_cover(pa: &PatArena<'_>, first: &Pattern, count: usize, q: &Pattern) -> bool {
-    match (&q.pat_desc, &first.pat_desc) {
+/// Whether the patterns of `group`, none covering `q`, cannot cover it
+/// together: `q` is a single value, or a wildcard of a type with more heads
+/// than there are patterns.
+fn cannot_cover(pa: &PatArena<'_>, group: Group<'_>, q: &Pattern) -> bool {
+    match (&q.pat_desc, &group.first.pat_desc) {
         (
             PatternDesc::Tpat_any | PatternDesc::Tpat_var(..),
             PatternDesc::Tpat_constant(_) | PatternDesc::Tpat_interval(..) | PatternDesc::Tpat_array(_),
@@ -855,57 +913,13 @@ fn cannot_cover(pa: &PatArena<'_>, first: &Pattern, count: usize, q: &Pattern) -
         (PatternDesc::Tpat_any | PatternDesc::Tpat_var(..), PatternDesc::Tpat_construct(_, c, _)) => {
             match c.cstr_kind {
                 ConstructorKind::Extension(_) => true,
-                ConstructorKind::Ordinary(_) => count < crate::types::typecore::pm_variant_length(pa.ctx, c),
+                ConstructorKind::Ordinary(_) => {
+                    group.count < crate::types::typecore::pm_variant_length(pa.ctx, c)
+                }
             }
         }
         _ => is_one_value(pa, q),
     }
-}
-
-/// Whether a tuple that `q` matches escapes each alternative of `p`, tuples of
-/// `len` columns: every alternative misses `q` in some column, and in no
-/// column do those it is left to cover `q`'s. `false` can also mean unknown.
-///
-/// Cost: `len` readings of `p` beside `q`.
-fn escapes_by_column<'p>(pa: &PatArena<'p>, p: &'p Pattern, q: &Pattern, len: usize) -> bool {
-    let q_column = |column: usize| match q.pat_desc {
-        PatternDesc::Tpat_tuple(qs) => pa.pat(pa.list(qs)[column]),
-        _ => omega(),
-    };
-    // Adds the alternatives of `p` left to `column`; `None` when one is left
-    // to no column, or two of one column may be of two types.
-    fn left_to<'p>(
-        pa: &PatArena<'p>,
-        p: &'p Pattern,
-        q: &Pattern,
-        q_column: &impl Fn(usize) -> &'p Pattern,
-        column: usize,
-        group: (Option<&'p Pattern>, usize),
-    ) -> Option<(Option<&'p Pattern>, usize)> {
-        match p.pat_desc {
-            PatternDesc::Tpat_alias(p, _, _) => left_to(pa, pa.pat(p), q, q_column, column, group),
-            PatternDesc::Tpat_or(p1, p2, _) => {
-                let group = left_to(pa, pa.pat(p1), q, q_column, column, group)?;
-                left_to(pa, pa.pat(p2), q, q_column, column, group)
-            }
-            _ if disjoint(pa, p, q) => Some(group),
-            PatternDesc::Tpat_tuple(ps) => {
-                let mut ps = pa.pats(ps).enumerate();
-                let (own, p) = ps.find(|(i, p)| missed(pa, p, q_column(*i)) == Missed::Yes)?;
-                if own != column {
-                    return Some(group);
-                }
-                let first = group.0.unwrap_or(p);
-                same_column(pa.ctx, first, p).then_some((Some(first), group.1 + 1))
-            }
-            _ => None,
-        }
-    }
-    (0..len).all(|column| match left_to(pa, p, q, &q_column, column, (None, 0)) {
-        Some((Some(first), count)) => count == 1 || cannot_cover(pa, first, count, q_column(column)),
-        Some((None, _)) => true,
-        None => false,
-    })
 }
 
 /// [`missed`] of the alternatives one by one: `No` at the first that covers
@@ -929,15 +943,37 @@ fn read_alternatives<'p>(
             }
         }
         _ => {
-            seen.count += 1;
-            seen.touching += usize::from(!disjoint(pa, p, q));
-            let answer = missed(pa, p, q);
-            if answer == Missed::Yes && !same_column(pa.ctx, seen.first.get_or_insert(p), p) {
+            let (answer, column) = match p.pat_desc {
+                PatternDesc::Tpat_tuple(ps) => missed_in_tuple(pa, ps, q),
+                _ => (missed(pa, p, q), 0),
+            };
+            if answer != Missed::Yes {
+                return answer;
+            }
+            if !add_to_group(pa.ctx, &mut seen.all, p) {
                 return Missed::Ask;
             }
-            answer
+            if !disjoint(pa, p, q) {
+                seen.touching += 1;
+                if let PatternDesc::Tpat_tuple(ps) = p.pat_desc {
+                    if seen.columns.len() <= column {
+                        seen.columns.resize(column + 1, None);
+                    }
+                    let own = pa.pat(pa.list(ps)[column]);
+                    seen.mixed_column |= !add_to_group(pa.ctx, &mut seen.columns[column], own);
+                }
+            }
+            Missed::Yes
         }
     }
+}
+
+/// Adds a pattern to a group; `false` when it may be of another type than the
+/// first.
+fn add_to_group<'p>(ctx: &TypeContext, group: &mut Option<Group<'p>>, p: &'p Pattern) -> bool {
+    let group = group.get_or_insert(Group { first: p, count: 0 });
+    group.count += 1;
+    group.count == 1 || same_column(ctx, group.first, p)
 }
 
 /// Whether two alternatives are certainly of one type.
@@ -965,8 +1001,10 @@ fn same_column(ctx: &TypeContext, p1: &Pattern, p2: &Pattern) -> bool {
 }
 
 /// Whether two patterns of one type match no common value; `false` can also
-/// mean unknown. Cost: one step per pair of nodes.
+/// mean unknown. Cost: one step per pair of nodes; it does not enter an
+/// or-pattern.
 fn disjoint(pa: &PatArena<'_>, p: &Pattern, q: &Pattern) -> bool {
+    count_step();
     let any = |ps: TPatList, qs: TPatList| pa.pats(ps).zip(pa.pats(qs)).any(|(p, q)| disjoint(pa, p, q));
     match (&p.pat_desc, &q.pat_desc) {
         (PatternDesc::Tpat_alias(p, _, _), _) => disjoint(pa, pa.pat(*p), q),
@@ -983,6 +1021,7 @@ fn disjoint(pa: &PatArena<'_>, p: &Pattern, q: &Pattern) -> bool {
 
 /// Whether `q` matches one value only.
 fn is_one_value(pa: &PatArena<'_>, q: &Pattern) -> bool {
+    count_step();
     match &q.pat_desc {
         PatternDesc::Tpat_constant(_) => true,
         PatternDesc::Tpat_alias(q, _, _) => is_one_value(pa, pa.pat(*q)),
@@ -10291,6 +10330,50 @@ mod tests {
             assert_eq!(nexts.len(), first.default.len());
         });
         (steps, default_rows)
+    }
+
+    /// An or-pattern in a tuple in an or-pattern, to any depth, is read once
+    /// against a wildcard, and once per node of `q` otherwise.
+    #[test]
+    fn nested_alternatives_are_read_once() {
+        let type_ctx = TypeContext::new(std::sync::Arc::new(crate::context::IdGenerator::new()));
+        let ta = crate::types::typedtree::TypedArena::new();
+        let store = PatStore::default();
+        let pa = &PatArena::new(&type_ctx, &ta, &store);
+        let make = |desc| pa.alloc(make_pat(desc, TypeExprRef(0), EnvRef(0)));
+        let constant = |i: i64| make(PatternDesc::Tpat_constant(Constant::Int(i)));
+        let tuple = |ps: &[&Pattern]| make(PatternDesc::Tpat_tuple(pa.refs_list(ps)));
+        // s(0) = 0, s(k + 1) = (s(k), 1) | (_, 2) | ... | (_, width)
+        let nested = |depth: usize, width: usize| {
+            let (mut p, mut nodes) = (constant(0), 1);
+            for _ in 0..depth {
+                p = tuple(&[p, constant(1)]);
+                nodes += 2;
+                for i in 2..=width {
+                    let other = tuple(&[omega(), constant(i as i64)]);
+                    p = make(PatternDesc::Tpat_or(pa.handle(p), pa.handle(other), None));
+                    nodes += 4;
+                }
+            }
+            (p, nodes)
+        };
+        let steps = |p, q| {
+            super::STEPS.set(0);
+            let answer = missed(pa, p, q);
+            (answer, super::STEPS.get())
+        };
+        for width in [2, 5, 10] {
+            for depth in [5, 10, 20] {
+                let (p, nodes) = nested(depth, width);
+                let (answer, wild) = steps(p, omega());
+                assert_eq!(answer, Missed::Yes);
+                assert!(wild <= 4 * nodes, "{depth} {width}: {wild} steps, {nodes} nodes");
+                let (q, q_nodes) = nested(5, width);
+                let (_, both) = steps(p, q);
+                assert!(both <= 4 * nodes * q_nodes, "{depth} {width}: {both} steps, {nodes} * {q_nodes} nodes");
+                println!("depth {depth} width {width}: {nodes} nodes, {wild} steps; against {q_nodes} nodes {both}");
+            }
+        }
     }
 
     /// How many questions of `le_pat` outside its own shapes each match asks,

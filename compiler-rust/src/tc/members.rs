@@ -11,7 +11,7 @@ use super::expand::{ALIAS, DATATYPE, ExpandMode, TypeTable};
 use super::foreign::Named;
 use super::graph::{CONSTR, Graph, NONE, Ty};
 use super::name_table::Name;
-use super::names::{ModuleShape, PathErrorKind, TypeTarget};
+use super::names::{ModuleShape, PathError, PathErrorKind, TypeTarget};
 use super::scope::{
     Binder, BinderKind, Candidates, Found, Key, Namespace, OPEN_OVERRIDE, ResolvedKind, TableId,
     UNIT_MASK, Warning, WarningKind,
@@ -636,7 +636,11 @@ impl<'a> Walker<'a> {
             }
             Ok(ModuleShape::Abstract(_)) => Err(Stop::Declined(Declined::AbstractModule)),
             Ok(ModuleShape::Functor) => {
-                Err(self.refuse(ErrorKind::UnboundModule, loc, PathErrorKind::Functor as u32))
+                let error = PathError {
+                    kind: PathErrorKind::Functor,
+                    component: (path.len() - 1).min(u16::MAX as usize) as u16,
+                };
+                Err(self.refuse(ErrorKind::UnboundModule, loc, error.word()))
             }
             Err(error) => Err(match error.kind {
                 PathErrorKind::Abstract
@@ -649,7 +653,7 @@ impl<'a> Walker<'a> {
                 | PathErrorKind::Functor
                 | PathErrorKind::MissingAlias
                 | PathErrorKind::RecursiveModule => {
-                    self.refuse(ErrorKind::UnboundModule, loc, error.kind as u32)
+                    self.refuse(ErrorKind::UnboundModule, loc, error.word())
                 }
             }),
         }
