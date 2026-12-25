@@ -208,7 +208,7 @@ impl<'a> Walker<'a> {
             let (value, answer) = (variable(g), variable(g));
             let wanted = constructor(g, TAGGED_TEMPLATE, &[value, answer]);
             if self.annot.c.unify(tag, wanted).is_err() {
-                let loc = self.location(template.tag);
+                let loc = self.typed_location(template.tag);
                 return Err(self.refuse(ErrorKind::TaggedTemplateNonTag, loc, NONE));
             }
             self.w.values.extend([child.ty.0, value.0, answer.0]);

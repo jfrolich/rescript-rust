@@ -656,7 +656,11 @@ impl<'a> Walker<'a> {
             super::super::steps::tick();
             let member = self.member(owner, position)?;
             let (argument, record) = self.plain_label(member);
-            self.unify_exp(source, from, record)?;
+            if self.annot.c.unify(from, record).is_err() {
+                // `exp.exp_loc` (3156): not that of an annotation around it.
+                let loc = self.typed_location(source);
+                return Err(self.refuse(ErrorKind::ExprTypeClash, loc, NONE));
+            }
             let written = self.w.values.get(slot).copied().unwrap_or(NONE);
             if written != NONE && written & !FIELD_OPTIONAL == member {
                 slot += 2;
