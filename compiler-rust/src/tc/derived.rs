@@ -566,8 +566,7 @@ impl<'a> Walker<'a> {
                 if self.members_of(owner).private {
                     return Err(Stop::General);
                 }
-                let member = self.member(owner, position)?;
-                member
+                self.member(owner, position)?
             }
         };
         let (own, result) = self.plain_label(member);

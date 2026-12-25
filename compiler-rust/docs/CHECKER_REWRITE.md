@@ -16638,6 +16638,19 @@ need no node are taken out of `enter_ident`; the others exist.
 | `Equal` | two skeletons, one unification | |
 | `NotJsonIdentity` | one expansion of the declaration, then the chains of manifests of the part and of the JSON type (`same_type`), without today's bound of 64: 1 step each, no write | the two ends are one type; the part or the JSON type has parameters |
 
+     Today's checker also asks what no plan of `spice_ppx/plan/` can break. These are not asked here, and a new kind of
+     plan that breaks one of the reasons needs the condition back, or a wrong plan is accepted:
+
+     - *A parameter of a `Type` is constrained.* Every `Type` is written with arity 0, which is still asked (and is a
+       debug assertion), so there is no parameter.
+     - *A label belongs to another record than the one before it.* The labels of a record share one variable for the
+       record (`record.rs`, `variant.rs`), so the unification with it fails.
+     - *A label is not at the field's position, or one is left over.* The plan writes one obligation for each label of
+       the declaration, in its order, and the item follows that declaration directly: no other record of these labels
+       can come between, and a recursive group has no plan. The names then give the positions.
+     - *The function left after the applied arguments has not one parameter more* (a debug assertion). The obligation
+       of that value has asked for its number of parameters.
+
 223. **Several candidates with warning 41 on** fall back, as today: only the general form says the warning.
      Something deprecated is reported as in an expression, at the place of the obligation.
 224. **What is not there yet declines by itself** (R6e, 10.25): `@as` on a field, tags and `@unboxed` stop the
