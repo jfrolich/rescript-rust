@@ -16513,10 +16513,10 @@ need no node are taken out of `enter_ident`; the others exist.
 | Obligation | Calls | Falls back beside that |
 |---|---|---|
 | `Value` | the lookup and uses of `enter_ident`, `use_scheme`, skeleton, `unify` with the instance on the left | the skeleton applies it and it is no arrow of that many parameters after `expand_head`; an external whose primitive reads its syntax, or with an optional parameter |
-| `Type` | `Annot::find_type`; with a variable, one unification | another arity; a parameter that is constrained |
+| `Type` | `Annot::find_type`; with a variable, one unification | it has parameters: a plan names no such type |
 | `Label`, read or updated | `Walker::label`, `plain_label`, two unifications | |
-| `Label`, built | `Scopes::find`, the owner of the first candidate | it is not the label at the field's position of the one record; that record is private; a label is left over |
-| `Label` of an inline record | `Walker::label` with the type of the record | as above |
+| `Label`, built | `Scopes::find`, the owner of the first candidate | that record is private. That the labels are all of one record, in order, is the plan's: it writes those of the declaration before it, with one variable for the record |
+| `Label` of an inline record | `Walker::label` with the type of the record | |
 | `Constructor` | `Scopes::find` for a plain name, `Walker::constructor` for a path; `construct_types` | not of the owner stated; another arity; a result of its own; private where it is built |
 | `Literal` | `pattern::literal`, one unification | |
 | `Equal` | two skeletons, one unification | |
