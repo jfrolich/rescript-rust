@@ -30199,9 +30199,26 @@ A library test in `src/driver.rs`, since the harnesses compare that line too:
 does not come to the dict pattern, both give the example:
 `super_errors/fixtures/dict_missing_case_example.res`.
 
-## N — a declaration OCaml refuses against itself
+## N — OCaml stops with an assertion, the new checker refuses
 
-- **N-1, kept.** OCaml checks a unit without an interface against the
+- **N-1.** An argument without `?` for an optional parameter that only a call of an
+  unknown function made:
+
+  ```rescript
+  let g = (f, x) => {
+    let _ = f(~a=?x)
+    f(~a=1)
+  }
+  ```
+
+  The parameter's type is a variable, and OCaml asserts that it is an `option`
+  (`extract_option_type`, typecore.ml:418-421), so there is no answer to agree
+  with. The new checker reports a type clash at the argument
+  (`the_errors_of_a_call_have_ocamls_place`). Today's accepts the program.
+
+## O — a declaration OCaml refuses against itself
+
+- **O-1, kept.** OCaml checks a unit without an interface against the
   signature it inferred for it. For this unit it finds that `t3` does not
   match, and prints the same declaration as the actual and as the expected
   one:

@@ -188,3 +188,5 @@ Current focused coverage:
   children, and spread props.
 - `called_function_literal.res`: a function literal called where it is written,
   as the action, the guard and the condition of a match.
+- `nullable_arguments.res`: `Null.toOption` and `Nullable.toOption` in the
+  arguments of a function that is inlined.

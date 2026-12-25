@@ -1,0 +1,1 @@
+- Accept a program that seals a module inside another module of the same name with a type of the outer one, instead of reporting that the implementation does not match its own interface.

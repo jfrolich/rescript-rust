@@ -727,7 +727,8 @@ fn constraints_are_linear() {
             format!("type rec r = {{{fields}}} and {C}")
         },
         true,
-        48,
+        // Two of them bind the label (`Decls::bind_members`).
+        50,
     );
     linear(
         "n uses and one that fails",
@@ -736,7 +737,7 @@ fn constraints_are_linear() {
             format!("type rec r = {{{fields}, last: c<int>}} and {C}")
         },
         false,
-        41,
+        42,
     );
     linear(
         "n variables, each in a use",
@@ -772,7 +773,7 @@ fn constraints_are_linear() {
             format!("type rec {}", join(n, &each, " and "))
         },
         true,
-        129,
+        131,
     );
     linear(
         "n later declarations",
@@ -787,7 +788,7 @@ fn constraints_are_linear() {
             )
         },
         true,
-        75,
+        77,
     );
     // The walk for the error of a refused group.
     linear(
@@ -822,7 +823,7 @@ fn constraints_are_linear() {
             format!("{E}\ntype r = {{{fields}}}")
         },
         true,
-        150,
+        152,
     );
     linear(
         "expansions nested n deep",

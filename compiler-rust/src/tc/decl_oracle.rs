@@ -12,8 +12,8 @@
 //! --check-only`: `driver::compile_source_in_process` on the text.
 
 use super::decl::{
-    ABSTRACT, Decls, IMMEDIATE, MARKED_IMMEDIATE, MEMBER_MUTABLE, MemberRow, PREDEFINED, PRIVATE,
-    RECORD, RECORD_ARRAY, VARIANT,
+    ABSTRACT, Decls, IMMEDIATE, MARKED_IMMEDIATE, MEMBER_MUTABLE, MEMBER_OPTIONAL, MemberRow,
+    PREDEFINED, PRIVATE, RECORD, RECORD_ARRAY, VARIANT,
 };
 use super::expand::IMMEDIATE_TYPE;
 use super::graph::{ARROW, CONSTR, GENERIC, NONE, TUPLE, Ty, VAR};
@@ -84,6 +84,8 @@ pub(crate) struct Field {
     /// name of its own.
     pub name: Option<u8>,
     pub mutable: bool,
+    /// Written with `?`.
+    pub optional: bool,
     /// The binder `'u0 .. 'u<n-1>.` before its type, when not 0.
     pub binders: u8,
     pub ty: T,
@@ -95,6 +97,7 @@ impl Field {
         Field {
             name: None,
             mutable: false,
+            optional: false,
             binders: 0,
             ty,
         }
@@ -394,6 +397,7 @@ fn gen_record(rng: &mut Rng, arities: &[u8], targets: &std::ops::Range<usize>, o
         Field {
             name: (rng.below(5) == 0).then(|| rng.below(7) as u8),
             mutable: rng.below(3) == 0,
+            optional: false,
             binders,
             ty,
         }
@@ -438,6 +442,20 @@ pub(crate) fn generate_records(seed: u64) -> Group {
     bind_variables(&mut Rng(seed), &mut group);
     if cyclic(&group) {
         without_aliases(&mut group);
+    }
+    group
+}
+
+/// [`generate_records`] with one field in two optional. (R5b-2)
+pub(crate) fn generate_optional(seed: u64) -> Group {
+    let mut rng = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) ^ 0x510E527FADE682D1);
+    let mut group = generate_records(seed);
+    for decl in &mut group.0 {
+        if let Body::Record(fields) = &mut decl.body {
+            for field in fields {
+                field.optional = rng.below(2) == 0;
+            }
+        }
     }
     group
 }
@@ -867,9 +885,10 @@ pub(crate) fn source(group: &Group) -> String {
                         out.push_str("mutable ");
                     }
                     let _ = match field.name {
-                        Some(name) => write!(out, "m{name}: "),
-                        None => write!(out, "f{index}_{at}: "),
+                        Some(name) => write!(out, "m{name}"),
+                        None => write!(out, "f{index}_{at}"),
                     };
+                    out.push_str(if field.optional { "?: " } else { ": " });
                     for binder in 0..field.binders {
                         let _ = write!(out, "'u{binder}");
                         out.push_str(if binder + 1 == field.binders {
@@ -945,7 +964,19 @@ fn old_options() -> CompilerOptions {
 
 /// The canonical signature today's checker gives a text, or its error.
 pub(crate) fn todays_answer(registry: &ModuleRegistry, text: &str) -> Result<String, String> {
-    let options = old_options();
+    todays_answer_opened(registry, &[], text)
+}
+
+/// The same with an `-open` for each of `opens`.
+pub(crate) fn todays_answer_opened(
+    registry: &ModuleRegistry,
+    opens: &[String],
+    text: &str,
+) -> Result<String, String> {
+    let options = CompilerOptions {
+        open_modules: opens.to_vec(),
+        ..old_options()
+    };
     match compile_source_in_process(text, "Case.res", "Case", &options, registry, false, None) {
         Err(error) => Err(error.to_string()),
         Ok(compiled) => {
@@ -1751,6 +1782,7 @@ pub(crate) fn generate_rounds(seed: u64) -> Group {
                     .into_iter()
                     .map(|ty| Field {
                         mutable: rng.below(8) == 0,
+                        optional: false,
                         ..Field::plain(ty)
                     })
                     .collect(),
@@ -2417,9 +2449,10 @@ impl NewSide {
                     } else {
                         "Immutable"
                     };
+                    let optional = member.flags & MEMBER_OPTIONAL != 0;
                     let _ = writeln!(
                         out,
-                        "    label {} runtime=None {mutability} optional=false: {}",
+                        "    label {} runtime=None {mutability} optional={optional}: {}",
                         self.scopes.names.text(member.name),
                         printed.next().unwrap()
                     );
