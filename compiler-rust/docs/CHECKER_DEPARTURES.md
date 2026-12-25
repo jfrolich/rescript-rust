@@ -30189,8 +30189,32 @@ OCaml answers, the answer is the same, in `super_errors/fixtures`:
 
   No fixture: the harnesses record OCaml's answer, which has the wrong warning.
 
-- **K-2, kept.** The example of a missing case can name the wrong constructor in
-  OCaml:
+- **K-2, kept: OCaml's answer is wrong, and can change the JavaScript.** OCaml
+  gives each constructor of an example of a missing case a name of its own, the
+  constructor's name followed by a counter (`Conv.fresh`,
+  parmatch.ml:1953-1958), and finds the constructor again by that name. `W` with
+  21 and `W2` with 1 are one name. Here the counter stands in front and ends at
+  a colon, so no two names are equal. It takes a constructor whose name is
+  another's followed by digits.
+
+  *A missing case that is not reported.* The example `W2` is read as `W`, which
+  has another type, so OCaml takes the match for complete:
+
+  ```rescript
+  type rec g<_> =
+    | S: g<int> | W: g<string>
+    | FA: g<string> | FB: g<string> | FC: g<string> | FD: g<string>
+    | FE: g<string> | FF: g<string> | FG: g<string> | FH: g<string>
+    | FI: g<string> | FJ: g<string> | FK: g<string> | FL: g<string>
+    | FM: g<string> | FN: g<string> | FO: g<string> | FP: g<string>
+    | FQ: g<string> | FR: g<string> | FS: g<string> | W2: g<int>
+  let f = (x: g<int>) => switch x { | S => 0 }
+  ```
+
+  OCaml: no warning, and `f(W2)` is 0. Here: warning 8 with `W2`, and the
+  JavaScript throws `Match_failure`.
+
+  *An example with the wrong constructor.*
 
   ```rescript
   type t = A(bool) | A1(bool) | A2(bool) | A3(bool)
@@ -30201,14 +30225,56 @@ OCaml answers, the answer is the same, in `super_errors/fixtures`:
 
   Both give warning 8. The last line of the example is
   `| (A(_) | A2(_) | A3(_), _)` in OCaml and `| (A1(_) | A2(_) | A3(_), _)` here;
-  the constructor that is missing is `A1`. OCaml gives each constructor of an
-  example a name of its own, the constructor's name followed by a counter
-  (`Conv.fresh`, parmatch.ml:1954-1958), and finds the constructor again by that
-  name. `A1` at one count and `A` at another give the same name. Here the
-  constructor itself is kept.
+  the constructor that is missing is `A1`.
 
-  No fixture: the harnesses record OCaml's answer, which has the wrong
-  constructor.
+  No fixture: the harnesses record OCaml's answer
+  (`a_missing_constructor_is_not_taken_for_another`).
+
+- **K-3, kept: OCaml's answer is wrong, and can change the JavaScript.** An
+  example of a missing case is typed again to see whether it can occur. OCaml
+  types a record's rest again too, by the name of its type, and takes a failure
+  for "cannot occur" (`conv_record_rest`, parmatch.ml:1960-1972). Then the match
+  counts as complete: no warning 8, and one of the cases is taken for the
+  missing value. Here a rest keeps the type it has in its case. Each of these
+  matches is incomplete, and only OCaml is silent:
+
+  ```rescript
+  type s = {b: bool}
+  type r = {a: int, b: bool}
+  // a case names a field of the rest, and the rest comes later
+  let f1 = (x: r) => switch x { | {a: 2, b: true} => 1 | {a: 1, ...s as z} => 0 }
+  // two rests of one name
+  let f2 = (x: (r, r)) => switch x {
+    | ({a: 1, ...s as z}, _) => 0
+    | (_, {a: 1, ...s as z}) => 1
+  }
+  // an example of several patterns that do not bind the same rests
+  let f3 = (x: array<r>) => switch x {
+    | [{a: 1, ...s as z}, _] => 1
+    | [_, {a: 2, ...s as y}] => 2
+  }
+  // the name of the type has another meaning after an `open`
+  module M = { type t = {b: bool} }
+  open M
+  module N = {
+    module M = { type t = int }
+    let f4 = (x: r) => switch x { | {a: 1, ...t as z} => 0 }
+  }
+  ```
+
+  With `module M = {}` in `N`, OCaml refuses the program: "This type
+  constructor, `M.t`, can't be found."
+
+  An example that names a field of the rest without `?` is written without the
+  rest, `{a: 2, b: false, _}`: with it, it would be no pattern. Where OCaml
+  writes an example its text is the same.
+
+  *Warning 112 is given once.* A field bound with `?` that is also in the rest
+  is reported at the pattern. OCaml reports it at the same place again each time
+  it types an example, so two or three times in all.
+
+  No fixture for these: the harnesses record OCaml's answer
+  (`a_rest_does_not_hide_a_missing_case`).
 
 ## L — the unit's own name
 

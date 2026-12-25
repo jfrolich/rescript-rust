@@ -9436,6 +9436,32 @@ compiler from the source shown; `ext` and `later` are externals.
    let e = E({})
    ```
 
+One form is OCaml's own wrong answer and is kept: every printer and both
+lowerings write OCaml's text. *A field matched with `?` in one case and without
+in another, before a guarded or-pattern.* `record_lubs`
+(`compiler/ml/parmatch.ml:1830`) calls two patterns of one field incompatible
+when only one is written with `?`, and the match compiler then forgets a value
+that can still come. Without a warning, `f((false, {e: 1}), false)` is 3 and not
+2, and `h((dict{}, 0), false, false)` is 2 and not 99. With `?` on every field
+both are right.
+
+```rescript
+type ro = {d?: bool, e?: int}
+let f = (v: (bool, ro), g) => switch v {
+  | (_, {d: _}) => 0
+  | (false, {e: ?Some(_)} | {e: ?Some(_)}) if g => 1
+  | (false, {e: ?Some(_)}) => 2
+  | (false, _) => 3
+  | _ => 99
+}
+let h = (v: (dict<int>, int), g, h) => switch v {
+  | (dict{"k": _}, _) | (dict{"l": _, "k": _}, _) if g => 0
+  | (dict{"k": ?None}, _) | (dict{"k": _}, _) if h => 1
+  | (dict{"k": _}, _) => 2
+  | _ => 99
+}
+```
+
 #### T6: accepted departures where OCaml's program runs
 
 Here OCaml's text is JavaScript and its program does what the source says, or
