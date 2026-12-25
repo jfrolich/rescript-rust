@@ -15469,6 +15469,113 @@ this one, in scope and not; n types with one label, the label used n times with 
 declared first as the one declared last: linear, where OCaml walks the candidates by age.
 The bytes of a type of thousands of constructors of which few are used are measured too.
 
+#### R5b-5 as designed: structures, aliases, opens, local modules, warnings, `@deprecated`
+
+Line numbers without a file are compiler/ml/typemod.ml's of this commit. Nothing is built. Files: `module.rs` (new),
+`unit.rs`, `scope.rs`, `names.rs`; arms in `walk/mod.rs`. Every rule below was put to OCaml. The two wrong
+verdicts of decision 93 (a unit that names itself, `-open` of a unit before a module) and the growing tables are repaired already.
+
+110. **A structure is a frame of the one loop.** `let x = {module M = {let y = {module N = ..}}}` nests items in
+    expressions in items, so an item loop that calls `Walker::expression` would be recursion in the input's depth. The unit's
+    items are the frame at the bottom. New `FrameKind`s, `Frame::node` being a row of the pool named:
+
+    | Frame | States | Its slots, or its row |
+    |---|---|---|
+    | `Structure` | the item to do next | row of `WalkState::structures`, 40 bytes: the module expression (`NONE`: the unit), `Scopes::log_mark`, first binder, level at entry, warning set at entry and now, start of its run in `exports`, `weak` outside |
+    | `Bindings` | binding `i`'s body | those of `enter_let`; the end is `value_item`'s |
+    | `LetModule` | 0 the module, 1 the body | level, mark of the saved type variables |
+    | `Open` | the body | none |
+
+    Items without an expression (types, an alias, an open, an attribute) are done in one loop inside `resume_structure`. A nested
+    `module X = {..}` pushes a `Structure`; its end answers `Flow::Done` without a type, and the frame below, a
+    `Structure` or a `LetModule`, binds the module. `Walker::value_item` and the loop of `Worker::walk` go; `Worker::groups` stays a result.
+    `Walk::flags` of a `LetModule` are given to the items of its structure (decision 125).
+111. **What a structure leaves.** Its bindings live in one scope. At its end, in this order: `check_js_names` over its values,
+    extensions and modules, in one list and in source order (1310; at the top `default` keeps its name, below it does not), `Scopes::seal`
+    from the mark, `Scopes::leave`. Then the enclosing item pushes a `Module` binder with the table, arms warning 60, binds it. Binders and type
+    indices of the inside stay valid, so a use through `M.x` is the binder itself. The module of a declaration is one word of
+    `DeclRow`, a row of (parent, binder): the path printed and published (10.23) follows it. Nothing is copied: `prefix_idents` (env.ml:1506) has no counterpart.
+112. **A name once a structure** (612-645) needs no table: a type or module of the name is a repetition when `Scopes::head` of its key is
+    a binder not older than the structure's first one. Asked for each declaration of a group before the first is bound (1523), for a module before its
+    body (1548): the error comes before any in the body. `Worker::named` and `unique_names` go. A type and a module have two namespaces. In one group the
+    second of two equal names is found when it is entered. Exceptions share a namespace with constructors and are R5b-6's (130).
+113. **The path of `module N = M`** is looked up like any (`lookup_module`), so it uses and deprecates `M`; `N` is a `ModuleAlias` binder and
+    nothing of `M` is read, but a missing unit or member is an error at the alias. Every module of the path is marked. `N` and `M` name the same
+    declarations: `let f = (a: N.t): M.t => a` is accepted; `t` is printed `N.t`. A type of THIS unit through an alias gets an
+    `expand::ALIAS` row under its `Spelling`, as one of another unit has, when it has no manifest or its manifest names no type of the aliased module. Any other keeps
+    `AliasedLocalType` (R6d), which so covers only `module M = {type t; type u = t}`, `N.u`. An alias of an alias is followed by `Scopes::module_shape`.
+114. **An open** (85-111; env.ml:1922): the path is used, its shape asked, `Scopes::open` with the current mark. It is armed for 33 when it is not `open!`, its
+    place is not ghost, and one of 33, 44, 45 is on, under the attributes of the open itself. If none is on it has no slot: `OPEN_OVERRIDE`, never reported.
+    - *44 and 45 have the set of the USE, not of the open*: `@warning("-44") open M` with `x` used below still warns; `@warning("-44") x` below `open M` does not.
+      33 has the set of the open. An open hides only what is older, one name is reported once an open, the innermost of two opens of one module is the used one and the outer is unused.
+    - The members an open brings are no items of the structure: `module B = {open A}` has none of them. `seal` reads the log and so does not see them.
+    - A constructor chosen by its type uses the open it is in scope by, not the innermost (96): with `open M`, `open K`, both with an `A`, `switch (x: M.t)` leaves `open K` unused.
+    - `Pexp_open`: a scope, the open at the place of the whole expression, the body with the expected type AND the answer of the body unchanged, expansive or not; no unification of its own.
+115. **The set of warnings that is on** is a row of `WalkState::sets`: two 128-bit sets (on, an error). `diagnostics::WarningConfig`
+    becomes these two words, so `parse_opt` stays the one reader of a list. Row 0 is the unit's. `Walk::warnings` is the set of an expression, `StructureRow` has that of the items: a floating
+    `@@warning` changes it for the items after it in the same structure only (`warning_scope []`, 1717).
+    - Attributes are read from the last to the first (builtin_attributes.ml:162): of `@warning("-26") @warning("+26")` the first written wins. Nothing is made without such an attribute, one test.
+    - Opened on: an expression, a pattern, an annotation, a binding, an item, a module and its expression, an open, a declaration, a constructor, a label, a parameter.
+    - *One place does work by a set*: an expression item is unified with `unit` when 109 is on (R5b-1).
+116. **A warning keeps its set.** `scope::Warning` gets a word, 20 bytes. An armed entry has the set of where it was armed: a run-length list (first entry, set),
+    since the set seldom changes. `finish` puts it into the row. Whether the warning is on is asked when the row is pushed, one bit test. So the rows are what OCaml prints, in its order.
+    - *An error among them decides the verdict, at the end*: OCaml goes on, then refuses (`check_fatal`, js_implementation.ml:58). `Checked::fatal` says so and
+      `both` compares it. A unit with both reports the warnings raised before the error, and no delayed one.
+    - 22 (`@ppwarning`) and 47 (a payload that is no list) are raised each time a scope is opened: a `let` with a bad list reports 47 five times, one of them by the frontend pass (bs_ast_invariant.ml:167), whose
+      copy is the driver's (R5c). `~ppwarning:false` is a flag of the call and keeps 22 to one. The count is compared.
+117. **What the exported items mark.** OCaml compares the signature with its simplified self (1860), which marks every item in it, below modules too. Here one
+    walk at the end of the unit from its exported binders through the tables of its modules, 1 step a member, before `finish`. A value hidden by a later one of its name is in no table and warns (32); so does what a
+    `%%private` module has and nothing uses. What a local module declares is not marked, and warns. The local module itself never does (its place is ghost), a module inside it does (60).
+118. **`@deprecated`** (typetexp.ml:98-123; env.ml:1077). At the use, after the open's report: the modules of the path in order, then the item.
+    - *A `let` is deprecated from outside only* (1441-1456): a use in its own structure says nothing, `M.v` and `v` after `open M` do. So the binder has a second bit, read when the item came through a table.
+      An `external`, a type and a module warn inside too. `u` in `type rec t = .. and u = t` warns.
+    - An alias has its own attributes: `module N = M` warns for `M`, `N.x` does not.
+    - The modules of a path that fails are reported up to the failing one: `M.nope` warns for `M`, then is the error. `Annot::find_path` uses them on `Err` too.
+    - *The row* has the item and, in `b`, its spelling: the text says `N.x`, `module N.I`, `t`. The text and the migration are read from the attribute by the reporter.
+    `DeprecatedType` and `WarningAttribute` go from `Declined`.
+119. **Scopes of types in a module.** A type of a module declared before a variable was left weak can fill it, a later one cannot (`init_def`, 1696), as for items (82).
+    At the end of a module with a weak variable OCaml lowers those below the module's own time (`lower_nongen`, 1561): `module M = {type t = A; let r = ref(None)}`, `M.r := Some(M.A)` is refused and
+    `Some(1)` accepted, while `let r2 = ref(None)` after `M` takes `M.A`. So, only when a module leaves one: its types get the scope `entry + 1`, the types of its
+    values are lowered to `entry`, and what follows is at `entry + 1`. A unit without one pays nothing (`TypeTable::scoped` stays 0).
+120. **`Pexp_letmodule`** (compiler/ml/typecore.ml:3729): `begin_def`; the module; the body at the level the module ended with; back to the entry level; the body's type lowered to it. Here the
+    outside always may have variables, so every type declared inside has a scope from the start. A type that leaves is refused by that lowering (`Scoping_let_module`), or at the inner node when
+    the expected type or a variable from outside meets it first: `let f = x => {module M = {type t = A; let y = x == A}; 1}` is a clash at `A`. An abbreviation that expands to an outer type may leave.
+121. **`narrow` and `widen`** (typetexp.ml:218): the items of the structure each start with no type variable (`reset_type_variables`), and after the module `'a` is what it was. `TypeVars::narrow`
+    takes `declared` and the used ones to a stack and `widen` puts them back, 1 step a variable twice, not at all without one. In `(x: 'a) => {module M = {let y: 'a = 1}; (x: 'a)}` the inner `'a` is another.
+122. **The end of a unit**: names (111) of the unit, then `check_nongen_schemes` over values AND modules in source order (a module is `Non_generalizable_module` at its whole item), the marks (117), the delayed checks.
+    A module of a unit is asked for closed types only when it left a weak variable.
+123. **What declines and whose it is.** `Module` keeps a module expression that is no path and no structure (functor, application, constraint, `unpack`) and is R6d's; so are `ModuleType`, `RecursiveModule`,
+    `Include`, `AbstractModule`, `AliasedLocalType` as said in 113. Items of an interface: R6f. `Open` goes. `-no-alias-deps` (env.ml:1136) is used for the map of a namespace only, which is no source a checker gets.
+124. **What is told to others.** Publication (10.23): the module rows of a unit are written from the tables of its exported modules; until its writer has them, a unit with a module is
+    checked and compared and not published. R5b-6: 126 and 129 meet the frames here. R5c: a row's `resolved` may be a member of a module of the unit; the import list follows `read_units`, where an alias that nobody reads through is `READ` too, as in OCaml.
+
+**The order that decides a message.** Names of the item; the path or the body; for a path its opens, marks and deprecations, module by module; the binding; at the end 111, then 122. For a `let` with attributes: each pattern under its own, each body under its own.
+
+| Rule | Line | Accepted | Refused, or warned |
+|---|---|---|---|
+| two modules of one shape are two | 1548 | | `(a: A.t): B.t => a` with `type t = X` in both; the same for two units |
+| a module hides the outer one inside only | env.ml:985 | `module N = {module M = {..}; M.x}; M.x` | |
+| a module is not in scope in itself | 1551 | | `module M = {type t = int; let x = M.y}` |
+| `open` reaches the last open | env.ml:1874 | `open A`, `open In` with `In` in `A` | |
+| a module of an open before a unit of its name | env.ml:985 | `open Dep`, `open Shape`, `Dep.Shape` meant | |
+| a JavaScript name twice | 649 | | `module N = {module P = {}; let \"P" = 2}`: at the value |
+| the types of one scope | 1696 | | `let r = ref(None); module M = {type t = A}; r := Some(M.A)` in a function |
+| the first of the end's errors | 1860 | | `Js_name_clash` before `Non_generalizable`, wherever they stand |
+
+**Expected instructions**, estimated from 3.3 (lookup 120, a step of a scope 15, a hash 40); to be contradicted by measuring.
+
+| Construct | Each |
+|---|---:|
+| an open of a unit read before; its report at the end | 450, 20 |
+| a name that is found through an open: the search of a table of `m` | 120 + 12 log2 m |
+| a structure, without its items; a member sealed | 500; 40 + sorting |
+| an alias; a local module without its items | 350; 800 |
+| an expression without attribute; with a warning attribute | 2; 400 |
+
+**Steps** at 1,000 and 10,000: items of a structure; modules nested in modules, in `let`s in modules, aliases of aliases, opens above one another with a name of the oldest (a search each: linear in the opens, as in OCaml), names an open hides
+(OCaml scans a list, `List.mem`: a mark by name and open here), warning attributes nested, type variables across a local module.
+**Shown by** generated units of one to three files with all of these, base-type abbreviations and stamps moved by unused `let`s, since OCaml itself confuses two identifiers of one name and stamp (CHECKER_DEPARTURES.md, J-1).
+
 #### R5b-6 as designed: loops, templates, exceptions, `try`, async, dicts, spreads, `%raw`
 
 Line numbers without a file are compiler/ml/typecore.ml's of this commit. Nothing is built. Files:
