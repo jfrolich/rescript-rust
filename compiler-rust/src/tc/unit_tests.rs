@@ -8,7 +8,7 @@ use super::steps;
 use super::unit::{Group, Items, Opens, Unit, Worker, scan_unit};
 use super::{Declined, Stop};
 use crate::parse_arena::ParseArena;
-use crate::parser::ast::{SignatureItem, StructureItem, StructureItemDesc};
+use crate::parser::ast::{SignatureItem, StructureItem};
 use crate::parser::{Parser, module};
 
 /// What a snippet says of the unit it stands in, by the simple definition the
