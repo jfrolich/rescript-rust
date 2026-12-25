@@ -227,6 +227,7 @@ fn calls_with_labels_have_their_verdict() {
         ("f => {let _ = f(~a=?Some(1), 1); f(~a=2, ...)}", true),
         ("f => {let _ = f(~a=?Some(1), ~b=?Some(\"\")); f()}", true),
         ("f => {let _ = f(~a=?Some(1), ~b=?Some(\"\")); f(1)}", false),
+        ("f => {let _ = f(~a=?Some(1), ~b=?Some(\"\")); f(~a=2, ())}", false),
         ("f => {let _ = f(~a=?Some(1), ()); f()}", true),
         ("f => {let _ = f(~a=?Some(1), 1); f()}", false),
         ("f => {let _ = f(~a=?Some(1)); f(~a=2, ())}", false),
@@ -246,6 +247,19 @@ fn calls_with_labels_have_their_verdict() {
             assert_eq!(new, old_values(&text), "{text} {ways:?}");
             assert_eq!(matches!(new, Verdict::Accepted(_)), accepted, "{text}");
         }
+    }
+}
+
+/// Warning 43 (4561-4563): `?` for a parameter that is not optional, and for no
+/// other.
+#[test]
+fn a_question_mark_for_a_plain_parameter_warns() {
+    for (body, warnings) in [
+        ("(f, x) => {let _ = f(~a=1); f(~a=?x)}", vec![WarningKind::NonoptionalLabel]),
+        ("(f, x) => {let _ = f(~a=?x, 1); f(~a=?x, 2)}", vec![]),
+        ("f => {let _ = f(~a=1); f(~a=2)}", vec![]),
+    ] {
+        assert_eq!(check(&format!("let h = {body}")), Ok(warnings), "{body}");
     }
 }
 
@@ -278,6 +292,11 @@ fn the_errors_of_a_call_have_ocamls_place() {
         ("f => {let _ = f(~a=1, ~b=2); f(~a=1, ~a=22)}", ApplyWrongLabel, "22"),
         ("f => {let _ = f(~a=1, ~b=2); f(~b=\"\", ~c=33)}", ApplyWrongLabel, "33"),
         ("f => {let _ = f(~a=1, ~b=2); f(~b=\"\")}", ExprTypeClash, "\"\""),
+        // The first parameter's argument first, whatever the order of the call.
+        ("f => {let _ = f(~a=1, ~b=2); f(~b=\"yy\", ~a=\"x\")}", ExprTypeClash, "\"x\""),
+        ("f => {let _ = f(~b=2, ~a=1); f(~a=\"x\", ~b=\"yy\")}", ExprTypeClash, "\"yy\""),
+        // The first argument left over.
+        ("f => {let _ = f(~a=1); f(~c=11, ~d=22, ...)}", ApplyWrongLabel, "11"),
         ("ff => {let _ = ff(~a=1, ~b=2); (ff)(~a=1)}", UncurriedArityMismatch, "ff"),
         ("ff => {let _ = ff(1); let y = 1; {ff}(1, 2, ...)}", ApplyNonFunction, "ff"),
         ("f => {let _ = f(1)(2); f(1, 22, ...)}", ApplyWrongLabel, "22"),
