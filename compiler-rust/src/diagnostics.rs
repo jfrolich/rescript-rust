@@ -589,17 +589,20 @@ impl fmt::Display for Warning {
 /// Warning configuration.
 ///
 /// Controls which warnings are active and which are treated as errors.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WarningConfig {
-    /// Which warnings are active (indexed by warning number).
-    active: [bool; MAX_WARNING_NUMBER],
-    /// Which warnings are errors (indexed by warning number).
-    errors: [bool; MAX_WARNING_NUMBER],
+    /// Which warnings are active: bit `n` is warning `n`.
+    active: u128,
+    /// Which warnings are errors: bit `n` is warning `n`.
+    errors: u128,
     /// Whether warnings are disabled globally.
     disabled: bool,
 }
 
 const MAX_WARNING_NUMBER: usize = 113;
+
+/// The bit of every warning.
+const ALL_BITS: u128 = (1 << MAX_WARNING_NUMBER) - 1;
 
 impl Default for WarningConfig {
     fn default() -> Self {
@@ -611,8 +614,8 @@ impl WarningConfig {
     /// Create a new warning configuration with defaults.
     pub fn new() -> Self {
         let mut config = Self {
-            active: [true; MAX_WARNING_NUMBER],
-            errors: [false; MAX_WARNING_NUMBER],
+            active: ALL_BITS,
+            errors: 0,
             disabled: false,
         };
         // Match OCaml compiler/ext/bsc_warnings.ml:46-48. ReScript starts
@@ -622,6 +625,25 @@ impl WarningConfig {
         config.parse("+a-4-9-20-41-102").ok();
         config.parse_as_error("-a+5+101+109").ok();
         config
+    }
+
+    /// Every warning on, none an error.
+    pub const fn everything() -> Self {
+        Self {
+            active: ALL_BITS,
+            errors: 0,
+            disabled: false,
+        }
+    }
+
+    /// O(1): whether warning `number` is active.
+    pub const fn is_on(&self, number: u8) -> bool {
+        !self.disabled && has(self.active, number as usize)
+    }
+
+    /// O(1): whether warning `number` is an error when it is raised.
+    pub const fn is_error_number(&self, number: u8) -> bool {
+        !self.disabled && has(self.errors, number as usize)
     }
 
     /// Disable all warnings.
@@ -634,8 +656,7 @@ impl WarningConfig {
         if self.disabled {
             return false;
         }
-        let n = warning.number() as usize;
-        n < self.active.len() && self.active[n]
+        has(self.active, warning.number() as usize)
     }
 
     /// Check if a warning is an error.
@@ -643,8 +664,7 @@ impl WarningConfig {
         if self.disabled {
             return false;
         }
-        let n = warning.number() as usize;
-        n < self.errors.len() && self.errors[n]
+        has(self.errors, warning.number() as usize)
     }
 
     /// OCaml `Warnings.parse_options false` (compiler/ext/warnings.ml:250-254):
@@ -671,17 +691,17 @@ impl WarningConfig {
     }
 }
 
+/// O(1): bit `n` of `set`; no warning beyond the last is in one.
+const fn has(set: u128, n: usize) -> bool {
+    n < MAX_WARNING_NUMBER && (set >> n) & 1 != 0
+}
+
 /// OCaml `Warnings.last_warning_number` (compiler/ext/warnings.ml:134).
 const LAST_WARNING_NUMBER: usize = MAX_WARNING_NUMBER - 1;
 
 /// OCaml `Warnings.parse_opt` (compiler/ext/warnings.ml:192-248). `flags` is
 /// `error` when `errflag` is set and `active` otherwise.
-fn parse_opt(
-    error: &mut [bool],
-    active: &mut [bool],
-    errflag: bool,
-    s: &[u8],
-) -> Result<(), String> {
+fn parse_opt(error: &mut u128, active: &mut u128, errflag: bool, s: &[u8]) -> Result<(), String> {
     #[derive(Clone, Copy)]
     enum Action {
         Set,
@@ -690,17 +710,18 @@ fn parse_opt(
     }
     let ill_formed = || Err("Ill-formed list of warnings".to_string());
     let mut apply = |action: Action, n: usize| {
-        if n >= active.len() {
+        if n >= MAX_WARNING_NUMBER {
             return;
         }
+        let bit = 1u128 << n;
         match action {
-            Action::Set if errflag => error[n] = true,
-            Action::Set => active[n] = true,
-            Action::Clear if errflag => error[n] = false,
-            Action::Clear => active[n] = false,
+            Action::Set if errflag => *error |= bit,
+            Action::Set => *active |= bit,
+            Action::Clear if errflag => *error &= !bit,
+            Action::Clear => *active &= !bit,
             Action::SetAll => {
-                active[n] = true;
-                error[n] = true;
+                *active |= bit;
+                *error |= bit;
             }
         }
     };
@@ -833,10 +854,10 @@ mod tests {
         let mut config = WarningConfig::new();
         config.parse("+1-2@3").unwrap();
 
-        assert!(config.active[1]);
-        assert!(!config.active[2]);
-        assert!(config.active[3]);
-        assert!(config.errors[3]);
+        assert!(has(config.active, 1));
+        assert!(!has(config.active, 2));
+        assert!(has(config.active, 3));
+        assert!(has(config.errors, 3));
     }
 
     #[test]
@@ -845,18 +866,18 @@ mod tests {
         config.parse("-26").unwrap();
         config.parse_as_error("+26").unwrap();
 
-        assert!(!config.active[26]);
-        assert!(config.errors[26]);
+        assert!(!has(config.active, 26));
+        assert!(has(config.errors, 26));
 
         config.parse_as_error("-26").unwrap();
 
-        assert!(!config.active[26]);
-        assert!(!config.errors[26]);
+        assert!(!has(config.active, 26));
+        assert!(!has(config.errors, 26));
 
         config.parse_as_error("@26").unwrap();
 
-        assert!(config.active[26]);
-        assert!(config.errors[26]);
+        assert!(has(config.active, 26));
+        assert!(has(config.errors, 26));
     }
 
     #[test]
@@ -864,6 +885,6 @@ mod tests {
         let mut config = WarningConfig::new();
         config.parse("-1..10").unwrap();
 
-        assert!(config.active[1..=10].iter().all(|active| !active));
+        assert!((1..=10).all(|n| !has(config.active, n)));
     }
 }

@@ -15528,15 +15528,16 @@ verdicts of decision 93 (a unit that names itself, `-open` of a unit before a mo
       so `bind`, `open` and leaving a scope write nothing: a layer's index is not used again in a unit, and what is older than a layer never changes. The indices fall on the way out, so a run that starts
       above the layer looked at belongs to a scope that was left, and is dropped then. `reset` empties them by their rows. `find_below` and the candidates of constructors do not read them.
       A unit whose names are found at once writes nothing. (Built.)
-115. **The set of warnings that is on** is a row of `WalkState::sets`: two 128-bit sets (on, an error). `diagnostics::WarningConfig`
-    becomes these two words, so `parse_opt` stays the one reader of a list. Row 0 is the unit's. `Walk::warnings` is the set of an expression, `StructureRow` has that of the items: a floating
+115. **The set of warnings that is on** is a row of `WarningSets::sets` (`src/tc/warnings.rs`): two 128-bit sets (on, an error). `diagnostics::WarningConfig`
+    is these two words, so `parse_opt` stays the one reader of a list. Row 0 is the unit's. The set in force is lexical state of `Scopes`, as the current scope is, and not a parameter of the walk (corrected): a warning is raised
+    from lookups, patterns and members, and each would have to be handed it. The frame that opens a construct's attributes puts the set before it back; an `Err` drops the unit. A floating
     `@@warning` changes it for the items after it in the same structure only (`warning_scope []`, 1717).
     - Attributes are read from the last to the first (builtin_attributes.ml:162): of `@warning("-26") @warning("+26")` the first written wins. Nothing is made without such an attribute, one test.
     - Opened on: an expression, a pattern, an annotation, a binding, an item, a module and its expression, an open, a declaration, a constructor, a label, a parameter.
     - *One place does work by a set*: an expression item is unified with `unit` when 109 is on (R5b-1).
-116. **A warning keeps its set.** `scope::Warning` gets a word, 20 bytes. An armed entry has the set of where it was armed: a run-length list (first entry, set),
-    since the set seldom changes. `finish` puts it into the row. Whether the warning is on is asked when the row is pushed, one bit test. So the rows are what OCaml prints, in its order.
-    - *An error among them decides the verdict, at the end*: OCaml goes on, then refuses (`check_fatal`, js_implementation.ml:58). `Checked::fatal` says so and
+116. **A warning keeps its set.** `scope::Warning` says whether it is an error, in a byte that was free: 16 bytes still. An armed entry has the set of where it was armed: a run-length list (first entry, set),
+    since the set seldom changes. `finish` puts it in force for the entry, and a match is checked under it. Whether the warning is on is asked in one place, `Scopes::warn`, one bit test. So the rows are what OCaml prints, in its order.
+    - *An error among them decides the verdict, at the end*: OCaml goes on, then refuses (`check_fatal`, js_implementation.ml:58). `WarningSets::fatal` says so and
       `both` compares it. A unit with both reports the warnings raised before the error, and no delayed one.
     - 22 (`@ppwarning`) and 47 (a payload that is no list) are raised each time a scope is opened: a `let` with a bad list reports 47 five times, one of them by the frontend pass (bs_ast_invariant.ml:167), whose
       copy is the driver's (R5c). `~ppwarning:false` is a flag of the call and keeps 22 to one. The count is compared.
@@ -15544,7 +15545,8 @@ verdicts of decision 93 (a unit that names itself, `-open` of a unit before a mo
     walk at the end of the unit from its exported binders through the tables of its modules, 1 step a member, before `finish`. A value hidden by a later one of its name is in no table and warns (32); so does what a
     `%%private` module has and nothing uses. What a local module declares is not marked, and warns. The local module itself never does (its place is ghost), a module inside it does (60).
 118. **`@deprecated`** (typetexp.ml:98-123; env.ml:1077). At the use, after the open's report: the modules of the path in order, then the item.
-    - *A `let` is deprecated from outside only* (1441-1456): a use in its own structure says nothing, `M.v` and `v` after `open M` do. So the binder has a second bit, read when the item came through a table.
+    - *A `let` is deprecated from outside only* (1441-1456): a use in its own structure says nothing, `M.v` and `v` after `open M` do. No second bit is needed: while the scope of the binder is not left it is the head of its name, and read from a table it never is; one load, for a deprecated `let` only.
+      `@deprecated({migrate: ..})` without a `reason` warns for no value and no type, but for a module (`deprecated_of_attrs`).
       An `external`, a type and a module warn inside too. `u` in `type rec t = .. and u = t` warns.
     - An alias has its own attributes: `module N = M` warns for `M`, `N.x` does not.
     - The modules of a path that fails are reported up to the failing one: `M.nope` warns for `M`, then is the error. `Annot::find_path` uses them on `Err` too.

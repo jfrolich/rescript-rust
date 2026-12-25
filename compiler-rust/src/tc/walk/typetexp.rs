@@ -603,16 +603,22 @@ impl Annot<'_> {
                     ..found
                 })
             }
-            Err(error) => Err(match error.kind {
-                PathErrorKind::Abstract
-                | PathErrorKind::Application
-                | PathErrorKind::Unsupported => Stop::Declined(foreign::declined(error.kind)),
-                PathErrorKind::Unbound
-                | PathErrorKind::UnboundModule
-                | PathErrorKind::Functor
-                | PathErrorKind::MissingAlias
-                | PathErrorKind::RecursiveModule => self.unbound(error, loc),
-            }),
+            Err(error) => {
+                // The modules before the failing one are used, and reported when
+                // deprecated, before the error.
+                self.scopes
+                    .use_modules(modules, &path[..modules.len()], loc);
+                Err(match error.kind {
+                    PathErrorKind::Abstract
+                    | PathErrorKind::Application
+                    | PathErrorKind::Unsupported => Stop::Declined(foreign::declined(error.kind)),
+                    PathErrorKind::Unbound
+                    | PathErrorKind::UnboundModule
+                    | PathErrorKind::Functor
+                    | PathErrorKind::MissingAlias
+                    | PathErrorKind::RecursiveModule => self.unbound(error, loc),
+                })
+            }
         }
     }
 

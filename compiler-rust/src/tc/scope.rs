@@ -35,6 +35,8 @@ use std::sync::Arc;
 
 use super::name_table::{Name, NameTable};
 use super::segment::{AttributePayloadRow, ExportItem, ExportKind, Segment, SemanticStringValue};
+use super::warnings::WarningSets;
+use crate::diagnostics::WarningConfig;
 
 pub use super::graph::NONE;
 
@@ -145,6 +147,9 @@ pub const PATTERN: u8 = 4;
 pub const PRIVATIZE: u8 = 8;
 /// `Binders::used` bit: the declaration carries `@deprecated`.
 pub const DEPRECATED: u8 = 16;
+/// `Binders::used` bit: a `let` inside an expression bound the value, so
+/// nobody using it is warning 26 and not 32. (R5b-5)
+pub const LOCAL_VALUE: u8 = 32;
 
 /// The bound names of one unit: parallel arrays indexed by [`Binder`], 18
 /// bytes a binder. Append-only while a unit is checked; truncated to the
@@ -439,11 +444,13 @@ pub struct Frozen {
 }
 
 /// One warning a lookup raised or the end of the unit found: 16 bytes, in
-/// the order raised. Text and printing are the reporter's (R5c).
+/// the order raised; [`Scopes::warn`] makes the rows. Text and printing are the reporter's (R5c).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct Warning {
     pub kind: WarningKind,
+    /// It is configured as an error.
+    pub error: bool,
     /// Where it is reported: the use (deprecation), the `open` (shadowing,
     /// unused open), the declaration (unused binder).
     pub loc: u32,
@@ -491,6 +498,12 @@ pub enum WarningKind {
     FragileLiteral,
     /// Warning 111. `a`: the label's `Name`.
     PrivateMutation,
+    // Raised by attributes. (R5b-5)
+    /// Warning 47, at the attribute's name. `a`: 0 for a list that is ill
+    /// formed, 1 for a payload that is no string.
+    IllegalPayload,
+    /// Warning 22, `@ppwarning`, at the payload.
+    Preprocessor,
 }
 
 /// One use of a type of a recursive group while a declaration of that
@@ -589,6 +602,8 @@ pub struct Scopes {
     pub armed: Vec<u32>,
     /// The warnings raised so far, in order.
     pub warnings: Vec<Warning>,
+    /// Which warnings are on. (R5b-5)
+    pub warning_sets: WarningSets,
 
     /// The recursive group whose declarations are being translated: its
     /// first binder, or [`NONE`]. (R5a-3)
@@ -795,6 +810,7 @@ impl Scopes {
         self.members.truncate(frozen.members as usize);
         self.armed.clear();
         self.warnings.clear();
+        self.warning_sets.start(WarningConfig::everything());
         self.group = NONE;
         self.declaring = NONE;
         self.group_uses.clear();

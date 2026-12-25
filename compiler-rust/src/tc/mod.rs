@@ -213,6 +213,7 @@ pub(crate) mod possible;
 pub(crate) mod exhaust;
 #[allow(dead_code)]
 pub(crate) mod module;
+pub mod warnings;
 mod generalize;
 pub mod unit;
 

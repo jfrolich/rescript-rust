@@ -23,8 +23,7 @@ use super::name_table::Name;
 use super::scope::{
     ARMED_MATCH, ARMED_OPEN, Binder, BinderKind, DEPRECATED, Found, GroupUse, IMPORTED, Key,
     MEMBER_DEPRECATED, NONE, Namespace, OPEN_OVERRIDE, OPEN_USED, PATTERN, POSITIVE, PRIVATIZE,
-    Resolved, ResolvedKind, Scopes, ShadowNote, TableId, UNIT_MASK, USED, UnitSource, Warning,
-    WarningKind,
+    Resolved, ResolvedKind, Scopes, ShadowNote, TableId, UNIT_MASK, USED, UnitSource, WarningKind,
 };
 use super::segment::{
     ExportKind, FUNCTOR_SCOPE, ModuleTypeRow, PathRow, SignatureKind, UNIT_SCOPE,
@@ -863,6 +862,7 @@ impl Scopes {
     /// delayed check when the declaration enters the environment). The
     /// order of the calls is the order of the warnings.
     pub fn arm(&mut self, binder: Binder) {
+        self.warning_sets.arm(self.armed.len() as u32);
         self.armed.push(binder.0);
     }
 
@@ -872,11 +872,13 @@ impl Scopes {
         // `open!` has no slot (compiler/ml/env.ml:1884, CHECKER_REWRITE 9.7
         // decision 7).
         debug_assert_eq!(self.opens[open as usize].flags & OPEN_OVERRIDE, 0);
+        self.warning_sets.arm(self.armed.len() as u32);
         self.armed.push(open | ARMED_OPEN);
     }
 
     /// O(1): the same for a match, row `row` of `WalkState::delayed`. (R5b)
     pub fn arm_match(&mut self, row: u32) {
+        self.warning_sets.arm(self.armed.len() as u32);
         self.armed.push(row | ARMED_MATCH);
     }
 
@@ -889,6 +891,7 @@ impl Scopes {
     /// was undone drops its delayed checks).
     pub fn disarm(&mut self, mark: u32) {
         self.armed.truncate(mark as usize);
+        self.warning_sets.disarm(mark);
     }
 
     /// 1 step, one load and one store: set used bits of a binder
@@ -1029,7 +1032,15 @@ impl Scopes {
     /// reporter.
     fn deprecated(&mut self, item: Resolved, loc: u32) {
         let deprecated = match item.kind() {
-            ResolvedKind::Binder(binder) => self.binders.used[binder.0 as usize] & DEPRECATED != 0,
+            ResolvedKind::Binder(binder) => {
+                let at = binder.0 as usize;
+                // A `let` is deprecated from outside its structure only
+                // (compiler/ml/typemod.ml:1441-1456). While its scope is not
+                // left it is the head of its name; read from a table it is not.
+                self.binders.used[at] & DEPRECATED != 0
+                    && !(self.binders.kind[at] == BinderKind::Let
+                        && self.heads[self.binders.key[at] as usize] == binder.0)
+            }
             ResolvedKind::Import(row) => {
                 self.imported_members[row as usize].origin & MEMBER_DEPRECATED != 0
             }
@@ -1040,12 +1051,7 @@ impl Scopes {
                 .is_some_and(|row| row.deprecated != NONE),
         };
         if deprecated {
-            self.warnings.push(Warning {
-                kind: WarningKind::Deprecated,
-                loc,
-                a: item.0,
-                b: 0,
-            });
+            self.warn(WarningKind::Deprecated, loc, item.0, 0);
         }
     }
 
@@ -1105,12 +1111,8 @@ impl Scopes {
             next: open.shadowed,
         });
         open.shadowed = note;
-        self.warnings.push(Warning {
-            kind: WarningKind::OpenShadows,
-            loc: open.loc,
-            a: key.0,
-            b: layer,
-        });
+        let loc = open.loc;
+        self.warn(WarningKind::OpenShadows, loc, key.0, layer);
     }
 
     /// The modules a path went through are used at `loc`
@@ -1141,46 +1143,28 @@ impl Scopes {
         }
     }
 
-    /// End of the unit: 1 step per armed entry, in the order armed. A
-    /// binder without `USED` (a constructor: without `POSITIVE`, `PATTERN`
-    /// and `PRIVATIZE`) pushes `Unused` at its location; an open without
-    /// `OPEN_USED` pushes `UnusedOpen` at its location. Not called when the
-    /// unit has an error: the warnings of a failing unit are those raised
-    /// before the error (CHECKER_REWRITE 2.1, O15).
-    pub fn finish(&mut self) {
-        for at in 0..self.armed.len() {
-            self.finish_entry(self.armed[at]);
-        }
-    }
-
     /// [`Scopes::finish`] of one entry that is a binder or an open; the walk
     /// checks a match ([`ARMED_MATCH`]) itself. 1 step.
     pub fn finish_entry(&mut self, entry: u32) {
         #[cfg(test)]
         super::steps::tick();
-        let warning = if entry & ARMED_OPEN != 0 {
+        if entry & ARMED_OPEN != 0 {
             let index = entry & !ARMED_OPEN;
             let open = self.opens[index as usize];
-            (open.flags & OPEN_USED == 0).then_some(Warning {
-                kind: WarningKind::UnusedOpen,
-                loc: open.loc,
-                a: index,
-                b: 0,
-            })
-        } else {
-            debug_assert_eq!(entry & ARMED_MATCH, 0, "the walk checks a match");
-            // A constructor is used by any of its three usages
-            // (`constructor_usages`, compiler/ml/env.ml:38-47); every
-            // other binder has only `USED`.
-            let used = self.binders.used[entry as usize];
-            (used & (USED | POSITIVE | PATTERN | PRIVATIZE) == 0).then_some(Warning {
-                kind: WarningKind::Unused,
-                loc: self.binders.loc[entry as usize],
-                a: entry,
-                b: 0,
-            })
-        };
-        self.warnings.extend(warning);
+            if open.flags & OPEN_USED == 0 {
+                self.warn(WarningKind::UnusedOpen, open.loc, index, 0);
+            }
+            return;
+        }
+        debug_assert_eq!(entry & ARMED_MATCH, 0, "the walk checks a match");
+        // A constructor is used by any of its three usages
+        // (`constructor_usages`, compiler/ml/env.ml:38-47); every other binder
+        // has only `USED`.
+        let used = self.binders.used[entry as usize];
+        if used & (USED | POSITIVE | PATTERN | PRIVATIZE) == 0 {
+            let loc = self.binders.loc[entry as usize];
+            self.warn(WarningKind::Unused, loc, entry, 0);
+        }
     }
 
     // ----- R4g: reads of other units -----

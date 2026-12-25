@@ -28,7 +28,7 @@ pub struct ModuleItem {
     pub loc: u32,
     /// Its own attributes have `@deprecated`.
     pub deprecated: bool,
-    /// Warning 60 is wanted: it is on, and the place is not ghost.
+    /// Its place is not ghost, so it is reported when nobody uses it.
     pub arm: bool,
 }
 
@@ -114,8 +114,8 @@ impl Scopes {
     /// `open M` or `open! M` after [`Scopes::use_module`] (`open_signature`,
     /// compiler/ml/env.ml:2018-2048): what `M` is, and when it has members a
     /// layer of them. `root` is `ForeignTypes::module_spelling`'s. `report`
-    /// says that the open is not `open!`, has a place, and one of the warnings
-    /// 33, 44 and 45 is on: only then it can warn, now or later.
+    /// says that the open is not `open!` and has a place. It can warn, now or
+    /// later, when also one of 33, 44 and 45 is on.
     ///
     /// Answers the shape; a functor and an abstract module are not opened.
     pub fn open_module(
@@ -128,6 +128,10 @@ impl Scopes {
     ) -> Result<ModuleShape, PathError> {
         let shape = self.module_shape(found.item, source)?;
         if let ModuleShape::Structure(table) = shape {
+            let report = report
+                && [33, 44, 45]
+                    .iter()
+                    .any(|&number| self.warning_sets.on(number));
             let flags = if report { 0 } else { OPEN_OVERRIDE };
             let open = self.open(table, loc, root, flags);
             if report {

@@ -10,7 +10,7 @@ use super::decl_constraints::is_polymorphic;
 use super::expand::ExpandMode;
 use super::graph::{CONSTR, GENERIC, Graph, NONE, Node, TUPLE, Ty, VAR};
 use super::name_table::Name;
-use super::scope::{Binder, BinderKind, Key, Namespace, PATTERN, Warning, WarningKind};
+use super::scope::{Binder, BinderKind, Key, Namespace, PATTERN, WarningKind};
 use super::unify::Clash;
 use super::walk::rows::PatRow;
 use super::walk::{ErrorKind, Scheme, UNUSED, Walker};
@@ -842,10 +842,7 @@ impl<'a> Walker<'a> {
 
     /// A warning at `loc`. O(1).
     pub fn warn(&mut self, kind: WarningKind, loc: u32, a: u32) {
-        self.annot
-            .scopes
-            .warnings
-            .push(Warning { kind, loc, a, b: 0 });
+        self.annot.scopes.warn(kind, loc, a, 0);
     }
 
     // ----- Records -----
