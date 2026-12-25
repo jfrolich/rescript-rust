@@ -8140,7 +8140,10 @@ fn type_statement_with<'a>(
 /// Where OCaml's checker finds `expr`: its front end has made every `await e` a
 /// call that stands where `e` does (compiler/ml/ast_await.ml:2). One step an
 /// `await` around another.
-fn source_loc(arena: &crate::parse_arena::ParseArena, mut expr: &ParsedExpression) -> LocIdx {
+fn source_loc<'e>(
+    arena: &'e crate::parse_arena::ParseArena,
+    mut expr: &'e ParsedExpression,
+) -> LocIdx {
     while let crate::parser::ast::ExpressionDesc::Pexp_await(operand) = &expr.pexp_desc {
         expr = arena.get_expanded_expr(*operand);
     }

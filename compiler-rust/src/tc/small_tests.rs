@@ -274,7 +274,7 @@ fn warnings_of(text: &str) -> Vec<(u32, String)> {
     warnings_in(&mut NewSide::new(), text)
 }
 
-/// [`warnings_of`] on a worker that has units to look up.
+/// [`warnings_of`] on a new worker that has units to look up.
 fn warnings_in(side: &mut NewSide, text: &str) -> Vec<(u32, String)> {
     let (arena, structure) = parsed(text);
     let result = side
@@ -1133,16 +1133,15 @@ fn the_errors_of_promises_have_ocamls_place() {
 #[test]
 fn an_await_that_does_not_return_is_named_at_its_operand() {
     let library = promise_unit();
-    let mut side = library.worker();
     for (text, place) in [
         ("let f = async p => { await assert(false); let _ = p; 1 }", "assert(false)"),
         ("let f = async () => { await (await assert(false)); 1 }", "assert(false)"),
         (
-            "let f = async (b, g: unit => promise<'a>) => { switch b { | false => assert(false) | true => await g() }; 1 }",
-            "g()",
+            "external boom: unit => promise<'a> = \"boom\"\nlet f = async b => { switch b { | false => assert(false) | true => await boom() }; 1 }",
+            "boom()",
         ),
     ] {
-        assert_eq!(warnings_in(&mut side, text), owned(&[(21, place)]), "{text}");
+        assert_eq!(warnings_in(&mut library.worker(), text), owned(&[(21, place)]), "{text}");
     }
 }
 
