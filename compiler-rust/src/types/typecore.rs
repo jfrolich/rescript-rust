@@ -27586,6 +27586,7 @@ fn qualify_resolved_signature_for_access_path_inner(
         rebind_direct_sig_type_family_to_access_path(ctx, access_path, &mut sig);
     }
     if let Some(old_name) = resolved_name {
+        let unit = Ident::create_persistent(old_name);
         let resolved_alias_to_persistent_root = matches!(
             mty.ident_or_alias_path().map(|p| p.view()),
             Some(PathView::Pident(alias_id))
@@ -27602,13 +27603,13 @@ fn qualify_resolved_signature_for_access_path_inner(
             let prefix_target = std::sync::Arc::new(*access_path);
             crate::cmi::persistent_env::rewrite_module_prefix_in_sig_shallow(
                 &sig,
-                old_name,
+                &unit,
                 &prefix_target,
                 ctx,
             );
             crate::cmi::persistent_env::rewrite_module_prefix_paths_in_sig_shallow(
                 &mut sig,
-                old_name,
+                &unit,
                 &prefix_target,
                 ctx,
             );
@@ -27616,13 +27617,13 @@ fn qualify_resolved_signature_for_access_path_inner(
             let prefix_target = std::sync::Arc::new(*access_path);
             crate::cmi::persistent_env::rewrite_module_prefix_in_sig(
                 &sig,
-                old_name,
+                &unit,
                 &prefix_target,
                 ctx,
             );
             crate::cmi::persistent_env::rewrite_module_prefix_paths_in_sig(
                 &mut sig,
-                old_name,
+                &unit,
                 &prefix_target,
                 ctx,
             );
@@ -27658,13 +27659,13 @@ fn qualify_resolved_signature_for_access_path_inner(
                 let prefix_target = std::sync::Arc::new(*access_path);
                 crate::cmi::persistent_env::rewrite_module_prefix_in_sig_shallow(
                     &sig,
-                    alias_id.name(),
+                    alias_id,
                     &prefix_target,
                     ctx,
                 );
                 crate::cmi::persistent_env::rewrite_module_prefix_paths_in_sig_shallow(
                     &mut sig,
-                    alias_id.name(),
+                    alias_id,
                     &prefix_target,
                     ctx,
                 );
@@ -27696,13 +27697,13 @@ fn qualify_resolved_signature_for_access_path_inner(
                 let prefix_target = std::sync::Arc::new(*access_path);
                 crate::cmi::persistent_env::rewrite_module_prefix_in_sig_shallow(
                     &sig,
-                    alias_id.name(),
+                    alias_id,
                     &prefix_target,
                     ctx,
                 );
                 crate::cmi::persistent_env::rewrite_module_prefix_paths_in_sig_shallow(
                     &mut sig,
-                    alias_id.name(),
+                    alias_id,
                     &prefix_target,
                     ctx,
                 );
@@ -28046,16 +28047,17 @@ fn build_module_signature_for_path(
             }
             if let Some(ref old_name) = resolved_name {
                 if should_rewrite_nested_alias_self_path(ctx, old_name, &resolved_parent_path) {
+                    let unit = Ident::create_persistent(old_name);
                     let prefix_target = std::sync::Arc::new(access_path);
                     crate::cmi::persistent_env::rewrite_module_prefix_in_sig(
                         &sig,
-                        old_name,
+                        &unit,
                         &prefix_target,
                         ctx,
                     );
                     crate::cmi::persistent_env::rewrite_module_prefix_paths_in_sig(
                         &mut sig,
-                        old_name,
+                        &unit,
                         &prefix_target,
                         ctx,
                     );
@@ -28090,13 +28092,13 @@ fn build_module_signature_for_path(
                             let prefix_target = std::sync::Arc::new(access_path);
                             crate::cmi::persistent_env::rewrite_module_prefix_in_sig(
                                 &sig,
-                                alias_id.name(),
+                                alias_id,
                                 &prefix_target,
                                 ctx,
                             );
                             crate::cmi::persistent_env::rewrite_module_prefix_paths_in_sig(
                                 &mut sig,
-                                alias_id.name(),
+                                alias_id,
                                 &prefix_target,
                                 ctx,
                             );

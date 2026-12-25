@@ -1,0 +1,1 @@
+- Resolve an alias in an interface read from disk within its own unit. A module of another unit with the same shape could be taken for it, and a valid program refused.
