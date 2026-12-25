@@ -2,6 +2,11 @@
 //! CHECKER_REWRITE.md 10.24, decisions 160 and 164 to 169). Syntax comes from the
 //! parse tree, facts from the worker, declarations from the publication.
 
+mod builder;
+mod expressions;
+mod patterns;
+
+use self::builder::Builder;
 use super::super::names::READ;
 use super::super::scope::{BinderKind, Scopes};
 use super::super::segment::Segment;
@@ -19,10 +24,10 @@ use crate::types::env::Env;
 use crate::types::type_expr::TypeExprRef;
 use crate::types::typecore::TypeCheckContext;
 use crate::types::typedtree::{
-    EnvRef, Structure, StructureItem, StructureItemDesc, TCoreTypeIdx, TypedArena,
-    TypedConstructorArguments, TypedConstructorDeclaration, TypedCoreType, TypedCoreTypeDesc,
-    TypedLabelDeclaration, TypedSignature, TypedSignatureItem, TypedSignatureItemDesc,
-    TypedTypeDeclaration, TypedTypeKind, TypedValueDescription,
+    EnvRef, Structure, StructureItem, StructureItemDesc, TCoreTypeIdx, TExprIdx, TVbList,
+    TypedArena, TypedConstructorArguments, TypedConstructorDeclaration, TypedCoreType,
+    TypedCoreTypeDesc, TypedLabelDeclaration, TypedSignature, TypedSignatureItem,
+    TypedSignatureItemDesc, TypedTypeDeclaration, TypedTypeKind, TypedValueDescription,
 };
 
 /// What today's checker gives for a unit.
@@ -41,6 +46,8 @@ pub(crate) struct TypedItem {
 enum ItemDesc {
     Types(RecFlag, Vec<TypedTypeDeclaration>),
     Value(TypedValueDescription),
+    Let(RecFlag, TVbList),
+    Evaluated(TExprIdx, ast::Attributes),
     Attribute(ast::Attribute),
 }
 
@@ -55,6 +62,12 @@ impl Tree for (Structure, Env) {
                     }
                     ItemDesc::Value(value) => {
                         StructureItemDesc::Tstr_primitive(arena.push_value_description(value))
+                    }
+                    ItemDesc::Let(recursive, bindings) => {
+                        StructureItemDesc::Tstr_value(recursive, bindings)
+                    }
+                    ItemDesc::Evaluated(expression, attributes) => {
+                        StructureItemDesc::Tstr_eval(expression, attributes)
                     }
                     ItemDesc::Attribute(attribute) => StructureItemDesc::Tstr_attribute(attribute),
                 },
@@ -86,6 +99,9 @@ impl Tree for TypedSignature {
                     ItemDesc::Attribute(attribute) => {
                         TypedSignatureItemDesc::Tsig_attribute(attribute)
                     }
+                    ItemDesc::Let(..) | ItemDesc::Evaluated(..) => {
+                        unreachable!("an interface has no expression")
+                    }
                 },
                 sig_env: EnvRef(0),
                 sig_loc: item.loc,
@@ -98,21 +114,12 @@ impl Tree for TypedSignature {
 }
 
 /// Whether the unit is compiled from its rows, asked before anything of it is made:
-/// [`tree`] cannot decline. A unit with a warning is not (decision 162), and one with an
-/// expression not yet. 1 step an item, and `Checked::report`.
+/// [`tree`] cannot decline. A unit with a warning is not (decision 162).
+/// `Checked::report`.
 pub(crate) fn has_tree(checked: &Checked<'_>, unit: &Unit<'_>) -> bool {
-    let without_expressions = (0..unit.items.len()).all(|at| {
-        #[cfg(test)]
-        crate::tc::steps::tick();
-        !matches!(
-            unit.items.item(unit.arena, at),
-            Item::Values(..) | Item::Evaluated(..)
-        )
-    });
-    without_expressions
-        && checked
-            .report(unit)
-            .is_ok_and(|warnings| warnings.is_empty())
+    checked
+        .report(unit)
+        .is_ok_and(|warnings| warnings.is_empty())
 }
 
 /// The tree of the unit held, for which [`has_tree`] said yes, and `segment` its
@@ -120,8 +127,8 @@ pub(crate) fn has_tree(checked: &Checked<'_>, unit: &Unit<'_>) -> bool {
 /// identifiers start at `types::next_stamp`. The units the unit read are loaded in it
 /// as well (decision 165).
 ///
-/// Cost: `own_signature`; 1 step an item, a declaration, a member and a type of one; a unit
-/// read is one lookup.
+/// Cost: `own_signature`; 1 step an item, a declaration, a member and a type of one, and a
+/// value; [`Builder::expression`] of each body; a unit read is one lookup.
 pub(crate) fn tree<T: Tree>(
     checked: &mut Checked<'_>,
     unit: &Unit<'_>,
@@ -131,11 +138,22 @@ pub(crate) fn tree<T: Tree>(
 ) -> T {
     let ctx = check.type_ctx;
     load_units(&checked.scopes, check);
-    let mut published = own_signature(segment, ctx).into_iter();
+    let published = own_signature(segment, ctx);
+    for item in &published {
+        if let SignatureItem::SigType(ident, declared, _) = item {
+            env.add_type(*ident, declared.clone());
+        }
+    }
+    let mut published = published.into_iter();
     let mut signature = Vec::with_capacity(published.len());
     let mut items = Vec::with_capacity(unit.items.len());
-    let (mut types, held) = Types::split(checked.worker(), ctx);
+    let split = Types::split(checked.worker(), ctx);
+    let held = split.1;
+    let (typed, loaded) = (&mut check.typed, &mut check.persistent_env);
+    let mut builder = Builder::new(split, ctx, typed, unit.arena, &env, loaded);
     let (mut ends, mut arities) = (held.values.iter(), held.w.arities.iter());
+    // The values of the items before, in `WalkState::exports`.
+    let mut bound = 0;
     for at in 0..unit.items.len() {
         #[cfg(test)]
         crate::tc::steps::tick();
@@ -148,8 +166,7 @@ pub(crate) fn tree<T: Tree>(
                     let SignatureItem::SigType(ident, declared, _) = &item else {
                         unreachable!("the items of a publication are in their order")
                     };
-                    env.add_type(*ident, declared.clone());
-                    let typed = declaration(&mut check.typed, unit.arena, tree, *ident, declared);
+                    let typed = declaration(builder.typed, unit.arena, tree, *ident, declared);
                     declarations.push(typed);
                     signature.push(item);
                 }
@@ -161,6 +178,7 @@ pub(crate) fn tree<T: Tree>(
             }
             Item::Declared(tree, _) => {
                 let end = *ends.next().expect("a row an item") as usize;
+                bound = end;
                 let binder = held.w.exports[end - 1];
                 let binders = &held.scopes.binders;
                 let at = binder.0 as usize;
@@ -172,19 +190,24 @@ pub(crate) fn tree<T: Tree>(
                     None => {
                         let ty = held.w.schemes[binders.payload[at] as usize].ty;
                         let value = match arity {
-                            Some(arity) => external(&mut types, unit.arena, tree, ty, arity),
-                            None => regular(types.convert(ty)),
+                            Some(arity) => {
+                                external(&mut builder.types, unit.arena, tree, ty, arity)
+                            }
+                            None => regular(builder.types.convert(ty)),
                         };
-                        SignatureItem::SigValue(types.ident(binder), value)
+                        SignatureItem::SigValue(builder.types.ident(binder), value)
                     }
                 };
                 let SignatureItem::SigValue(ident, value) = &item else {
                     unreachable!("the items of a publication are in their order")
                 };
+                if arity.is_some() {
+                    builder.declare(binder, value);
+                }
                 let typed = TypedValueDescription {
                     val_id: *ident,
                     val_name: text(unit.arena, tree.pval_name),
-                    val_desc: core_type(&mut check.typed, value.val_type),
+                    val_desc: core_type(builder.typed, value.val_type),
                     val_prim: tree.pval_prim.clone(),
                     val_kind: value.val_kind.clone(),
                     val_loc: tree.pval_loc,
@@ -196,7 +219,25 @@ pub(crate) fn tree<T: Tree>(
                 ItemDesc::Value(typed)
             }
             Item::Nothing => ItemDesc::Attribute(attribute(unit.items, at).clone()),
-            Item::Values(..) | Item::Evaluated(..) => unreachable!("`has_tree`"),
+            Item::Values(recursive, bindings) => {
+                let end = *ends.next().expect("a row an item") as usize;
+                for &binder in &held.w.exports[bound..end] {
+                    signature.push(match exported(held.scopes, binder) {
+                        Some(_) => published.next().expect("a value is published"),
+                        None => {
+                            let scheme = held.scopes.binders.payload[binder.0 as usize];
+                            let ty = held.w.schemes[scheme as usize].ty;
+                            let value = regular(builder.types.convert(ty));
+                            SignatureItem::SigValue(builder.types.ident(binder), value)
+                        }
+                    });
+                }
+                bound = end;
+                ItemDesc::Let(recursive, builder.items(bindings))
+            }
+            Item::Evaluated(expression, attributes) => {
+                ItemDesc::Evaluated(builder.expression(expression), attributes.clone())
+            }
             Item::Declined(reason) => unreachable!("{reason:?} declined the unit"),
         };
         items.push(TypedItem { desc, loc });
@@ -205,6 +246,7 @@ pub(crate) fn tree<T: Tree>(
         published.next().is_none(),
         "every published item has its own"
     );
+    drop(builder);
     T::new(&mut check.typed, items, signature, env)
 }
 

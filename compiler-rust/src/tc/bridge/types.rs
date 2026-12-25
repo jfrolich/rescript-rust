@@ -3,6 +3,7 @@
 //! graph is converted when somebody asks for a type that has it, once a unit,
 //! into the context the rest of the compile runs in.
 
+use super::super::decl::Decls;
 use super::super::foreign::ForeignTypes;
 use super::super::graph::{ARROW, CONSTR, Graph, NONE, Param, TUPLE, Ty, VAR};
 use super::super::name_table;
@@ -51,6 +52,7 @@ pub(crate) struct Types<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct Held<'a> {
     pub(crate) scopes: &'a Scopes,
+    pub(crate) decls: &'a Decls,
     pub(crate) w: &'a WalkState,
     /// `Worker::values`.
     pub(crate) values: &'a [u32],
@@ -82,7 +84,13 @@ impl<'a> Types<'a> {
             values,
             ..
         } = worker;
-        let held = Held { scopes, w, values };
+        let decls = &*decls;
+        let held = Held {
+            scopes,
+            decls,
+            w,
+            values,
+        };
         let types = Types {
             ctx,
             forward: vec![UNMADE; c.g.nodes.len()],
@@ -109,6 +117,19 @@ impl<'a> Types<'a> {
         let name = Key(self.scopes.binders.key[binder.0 as usize]).name();
         let stamp = unit_stamp(stamp_of(self.scopes, binder.0));
         Ident::new(self.name(name), stamp, IdentFlags::NONE)
+    }
+
+    /// How many type indices there are. O(1).
+    pub(crate) fn type_count(&self) -> usize {
+        self.paths.len()
+    }
+
+    /// The type index of a constructor's node: the type a member belongs to. O(1).
+    pub(crate) fn head(&mut self, ty: Ty) -> u32 {
+        let ty = self.g.repr(ty);
+        let node = self.g.nodes[ty.0 as usize];
+        debug_assert_eq!(node.tag(), CONSTR);
+        node.a
     }
 
     /// The type of a node of the worker. A node asked for before, or met below

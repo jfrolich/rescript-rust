@@ -290,6 +290,24 @@ impl TypeTable {
     }
 }
 
+impl Decls {
+    /// [`Walker::members_of`] of a type that a member in use belongs to. O(1).
+    pub fn known_members(&self, owner: u32) -> Run {
+        let row = self.row_of(owner);
+        if row.kind == NOT_LOCAL {
+            return self.uses.runs[owner as usize];
+        }
+        Run {
+            first: row.members,
+            len: row.member_len,
+            row: NONE,
+            kind: row.kind,
+            private: row.flags & super::decl::PRIVATE != 0,
+            unboxed: false,
+        }
+    }
+}
+
 impl<'a> Walker<'a> {
     /// `extract_concrete_typedecl` of a type (compiler/ml/ctype.ml:1290-1302):
     /// expanded one step at a time until a declaration has members, so a
@@ -378,20 +396,9 @@ impl<'a> Walker<'a> {
         run
     }
 
-    /// [`Walker::members_of`] of a type that a member in use belongs to. O(1).
+    /// [`Decls::known_members`].
     pub fn known_members(&self, owner: u32) -> Run {
-        let row = self.decls.row_of(owner);
-        if row.kind == NOT_LOCAL {
-            return self.decls.uses.runs[owner as usize];
-        }
-        Run {
-            first: row.members,
-            len: row.member_len,
-            row: NONE,
-            kind: row.kind,
-            private: row.flags & super::decl::PRIVATE != 0,
-            unboxed: false,
-        }
+        self.decls.known_members(owner)
     }
 
     /// Whether a type is a variant of another unit declared `@unboxed`. O(1).

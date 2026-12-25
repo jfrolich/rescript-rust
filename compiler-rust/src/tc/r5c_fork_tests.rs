@@ -143,6 +143,61 @@ const WRITTEN: [&str; 14] = [
     "type a = int\nexternal a: a = \"%a\"\ntype b = a",
 ];
 
+/// Every form of an expression and of a pattern the walk types, hidden values, and values
+/// of another unit.
+const EXPRESSIONS: &[&str] = &[
+    "let x = 1\nlet y = x\nlet x = \"a\"\nlet z = (x, y, 'c', 1.5, 12n, -3)",
+    "let f = x => x\nlet g = (x, _) => f(x)\nlet h = ((a, b), {contents: c}) => (a, b, c)",
+    "let f = (~a, ~b=1, ~c=?, d) => (a, b, c, d)\nlet g = f(~a=1, 2)\nlet h = f(~c=3, ~a=1, 2)\nlet i = (o: option<int>) => f(~b=?o, ~a=1, ~c=?o, 2)",
+    "let f = (~a=1, ~b=a, ()) => (a, b)\nlet x = f()\nlet p = f(~b=2, ...)",
+    "let f = (~a=?, ~b=?) => (a, b)\nlet x: (option<int>, option<int>) = f()",
+    "let f = (~x as (a, b)=(1, 2), ~y as {contents: z}={contents: 3}, w) => (a, b, z, w)",
+    "let f = (a, b, c) => (a, b, c)\nlet g = f(1, ...)\nlet h = g(2, 3)",
+    "let f = (a: int): int => {\n  let b: int = a\n  let (c, d) = (b, a)\n  if c < d { c } else { d }\n}",
+    "let rec f = x => switch x { | list{} => 0 | list{_, ...rest} => f(rest) }",
+    "let rec even = x => x ? odd(false) : true and odd = x => x ? even(false) : false",
+    "type t = A | B(int) | C(int, string) | D((int, int)) | E({x: int})\nlet a = [A, B(1), C(1, \"a\"), D((1, 2)), D(1, 2)]\nlet f = x => switch x { | A => 0 | B(n) if n > 1 => n | B(1 | 2) => 3 | B(n) => n | C(_, \"a\") => 4 | C(n, _) => n | D((a, _)) => a | E(_) => 5 }",
+    "type r<'a> = {a: int, mutable b: 'a, c?: string}\nlet x = {b: 1, a: 2}\nlet y = {...x, b: \"s\"}\nlet z = {a: 1, b: x.b, c: \"c\"}\nlet w = {a: 1, b: 2, c: ?z.c}\nlet f = r => r.b = r.b\nlet g = ({a, c: ?d, _}) => (a, d)",
+    "type o = {a?: int, b?: int}\nlet e: o = {}\nlet f = ({?a, ?b}: o) => (a, b)\nlet g = o => switch o { | {a: 1} => 1 | {b} => b | _ => 0 }",
+    "let f = r => {\n  let {contents: x} = r\n  let {contents: y} as z = r\n  (x, y, z)\n}",
+    "external id: 'a => 'a = \"%identity\"\nexternal add: (int, int) => int = \"%addint\"\nlet f = id\nlet x = add(id(1), 2)\nexternal id: int => int = \"%negint\"\nlet y = id(1)",
+    "let x = Low.one\nlet y = Low.M.two(x)\nlet z = Mid.K.two(Mid.L.one)\nlet f = Low.M.two\nlet u: Low.t = A",
+    "let f = x => switch x { | Low.A => Low.one }\nlet g = (r: Low.r) => {...r, x: r.x}",
+    "let f = x => switch x { | (1 as a | a, 'a' .. 'f') => a | (a, _) as b => {\n  let (c, _) = b\n  c + a\n} }",
+    "let f = x => switch x { | true => 1 | false => 2 }\nlet g = x => switch x { | Some(Some(y)) => y | Some(None) | None => 0 }\nlet h = x => { x > 1 }",
+    "let f = x => switch x { | [] => 0 | [a] => a | [a, b] if a > b => b | _ => 1 }\nlet g = x => switch x { | \"a\" => 1 | \"b\" | \"c\" => 2 | _ => 3 }\nlet h = (x: float) => switch x { | 1. => 1 | _ => 2 }",
+    "let f = () => ()\nlet g = () => f()\nlet _ = g()\nlet () = f()",
+    "@inline let f = x => x\nlet g = @inline (x => x)\nlet h = {@inline x => x}",
+];
+
+/// [`EXPRESSIONS`] on both roads: the same JavaScript, publication and reads.
+#[test]
+fn an_expression_compiles_as_todays() {
+    let library = Library::new(&[
+        (
+            "Pervasives",
+            "external \\\"+\": ('a, 'a) => 'a = \"%add\"\n\
+             external \\\"<\": ('a, 'a) => bool = \"%lessthan\"\n\
+             external \\\">\": ('a, 'a) => bool = \"%greaterthan\"",
+        ),
+        (
+            "Low",
+            "type t = A\ntype r = {x: int, y: t}\nlet one = 1\nmodule M = {\n  let two = x => x\n}",
+        ),
+        ("Mid", "module L = Low\nmodule K = Low.M"),
+    ]);
+    let mut old_road = Vec::new();
+    for text in EXPRESSIONS {
+        for opens in [&["Pervasives"][..], &["Pervasives", "Low"][..]] {
+            if !compared(&library.registry, opens, "-a", false, text) {
+                old_road.push(*text);
+            }
+        }
+    }
+    println!("{} by the old road: {old_road:#?}", old_road.len());
+    assert!(old_road.is_empty());
+}
+
 const INTERFACES: [&str; 5] = [
     "let x: Low.t",
     "let x: int\nlet x: Low.M.u\nlet y: Mid.K.N.v<int>",
@@ -213,7 +268,7 @@ fn a_unit_that_is_not_accepted_takes_the_old_road() {
 fn the_new_road_is_linear() {
     let registry = ModuleRegistry::new();
     let new = options(CheckerChoice::New, &[], "-a");
-    let shapes: [(&str, &dyn Fn(usize) -> String); 4] = [
+    let shapes: [(&str, &dyn Fn(usize) -> String); 9] = [
         ("declarations", &|at| format!("type t{at} = array<int>\n")),
         ("members", &|at| match at {
             0 => "type t =\n".to_string(),
@@ -225,12 +280,35 @@ fn the_new_road_is_linear() {
         ("hidden externals", &|_| {
             "external f: int => array<int> = \"%f\"\n".to_string()
         }),
+        ("values", &|at| format!("let x{at} = (1, [{at}])\n")),
+        ("functions", &|at| {
+            format!(
+                "let f{at} = (~a, ~b=1, (c, d)) => (a, b, c, d)\nlet y{at} = f{at}(~a=1, (2, 3))\n"
+            )
+        }),
+        ("records", &|at| match at {
+            0 => "type r = {a: int, b?: int}\n".to_string(),
+            _ => format!("let r{at} = {{b: 1, a: 2}}\nlet s{at} = {{...r{at}, a: r{at}.a}}\n"),
+        }),
+        ("cases", &|at| match at {
+            0 => "let f = x => switch x {\n| _ if false => 0\n".to_string(),
+            _ => format!("| {at} => {at}\n"),
+        }),
+        ("elements", &|at| match at {
+            0 => "let a = [0".to_string(),
+            _ => format!(", {at}"),
+        }),
     ];
     for (shape, line) in shapes {
         let [small, large] = [1_000, 10_000].map(|n| {
             let mut text: String = (0..n).map(line).collect();
             if shape == "members" {
                 text = text.replace("type t =", "type rec t =");
+            }
+            match shape {
+                "cases" => text.push_str("| _ => 0\n}\n"),
+                "elements" => text.push(']'),
+                _ => {}
             }
             steps::scope(|| {
                 outcome(&registry, &new, false, &text).unwrap();

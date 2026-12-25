@@ -7,8 +7,8 @@ use crate::parse_arena::ParseArena;
 use crate::parser::ast::{self, PrimitiveRepr};
 use crate::types::context::TypeContext;
 use crate::types::decl::{
-    ConstructorDescription, LabelDescription, PrimKind, PrimitiveDescription, TypeDeclarationRef,
-    ValueDescription, ValueKind,
+    ConstructorDescription, LabelDescription, PrimKind, PrimitiveDescription, RecordRepresentation,
+    TypeDeclarationRef, TypeKind, ValueDescription, ValueKind,
 };
 use crate::types::decl_loc::DeclLoc;
 use crate::types::env::Env;
@@ -87,6 +87,14 @@ impl<'a> Descriptions<'a> {
                 }));
         }
         &self.constructors[(*first + position) as usize]
+    }
+
+    /// The representation of the record type `path`, for `{}`. One lookup.
+    pub(crate) fn representation(&self, path: Path) -> RecordRepresentation {
+        match &declaration(self.ctx, self.env, path).type_kind {
+            TypeKind::TypeRecord(_, representation) => representation.clone(),
+            _ => unreachable!("`{{}}` is of a record"),
+        }
     }
 }
 
