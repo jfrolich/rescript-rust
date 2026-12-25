@@ -39,7 +39,7 @@ fn published_opening(side: &mut NewSide, opens: &[String], text: &str) -> Result
         ..unit_of(&arena, &structure)
     };
     let mut checked = side.worker.check_unit(&unit, &mut side.units)?;
-    Ok(checked.publish(&unit, None))
+    checked.publish(&unit, None).map_err(Stop::Declined)
 }
 
 /// The first line in which two texts differ, for a message.
@@ -541,7 +541,7 @@ fn a_unit_without_locations_names_no_file() {
     let NewSide { worker, units, .. } = &mut NewSide::new();
     let segment = worker
         .check_unit(&unit, units)
-        .map(|mut checked| checked.publish(&unit, None));
+        .map(|mut checked| checked.publish(&unit, None).expect("published"));
     let segment = segment.expect("checked");
     let options = crate::driver::CompilerOptions {
         keep_locs: false,
