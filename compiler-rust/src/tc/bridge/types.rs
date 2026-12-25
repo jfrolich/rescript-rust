@@ -1,0 +1,230 @@
+//! The types of a checked unit as today's lowering reads them (R5c,
+//! CHECKER_REWRITE.md 10.24, decisions 167 and 168): a node of the worker's
+//! graph is converted when somebody asks for a type that has it, once a unit,
+//! into the context the rest of the compile runs in.
+
+use super::super::foreign::ForeignTypes;
+use super::super::graph::{ARROW, CONSTR, Graph, NONE, Param, TUPLE, Ty, VAR};
+use super::super::name_table;
+use super::super::publication::{Publisher, stamp_of};
+use super::super::rows::Extras;
+use super::super::scope::{Binder, Key, Scopes};
+use super::super::segment::{EXTENDED, ExtraDescriptor};
+use super::super::unit::Worker;
+use crate::ident::{Ident, IdentFlags};
+use crate::name::Name;
+use crate::types::context::TypeContext;
+use crate::types::decl_loc::DeclLoc;
+use crate::types::path::Path;
+use crate::types::type_expr::{TypeArg, TypeArgLabel, TypeDesc, TypeExprRef};
+
+/// No node: the null reference of `TypeExprRef` is that of a real one.
+const UNMADE: TypeExprRef = TypeExprRef(NONE);
+
+/// The queue. Made once a unit, while the worker holds it.
+pub(crate) struct Types<'a> {
+    ctx: &'a TypeContext,
+    /// Written by path compression only.
+    g: &'a mut Graph,
+    extras: &'a Extras,
+    scopes: &'a Scopes,
+    foreign: &'a ForeignTypes,
+    publisher: &'a mut Publisher,
+    /// By node of the worker: its node in `ctx`, or [`UNMADE`].
+    forward: Vec<TypeExprRef>,
+    /// The nodes that have one and no descriptor yet.
+    queue: Vec<Ty>,
+    /// By type index: the binder of a type of the unit and of its first member
+    /// (`Members::binders`).
+    own: &'a [[u32; 2]],
+    /// By type index: the path, once a type named it.
+    paths: Vec<Option<Path>>,
+    /// Scratch of a path: its components, the last one first.
+    components: Vec<&'a str>,
+    /// Scratch of a node: its children, its parameters.
+    children: Vec<TypeExprRef>,
+    args: Vec<TypeArg>,
+}
+
+impl<'a> Types<'a> {
+    /// One fill of a table by node and of one by type index; no step.
+    pub(crate) fn new(worker: &'a mut Worker, ctx: &'a TypeContext) -> Types<'a> {
+        let Worker {
+            c,
+            scopes,
+            decls,
+            st,
+            publisher,
+            ..
+        } = worker;
+        Types {
+            ctx,
+            forward: vec![UNMADE; c.g.nodes.len()],
+            queue: Vec::new(),
+            paths: vec![None; c.types.rows.len()],
+            own: &decls.uses.binders,
+            g: &mut c.g,
+            extras: &c.extras,
+            scopes,
+            foreign: &st.foreign,
+            publisher,
+            components: Vec::new(),
+            children: Vec::new(),
+            args: Vec::new(),
+        }
+    }
+
+    /// The identifier of a binder of the unit, the same at every call: stamps
+    /// rise in the order of binding, exported or not (decision 167). Whoever
+    /// makes more identifiers in the context starts above
+    /// [`Types::next_stamp`]. O(1) and one lookup of the name.
+    pub(crate) fn ident(&self, binder: Binder) -> Ident {
+        let name = Key(self.scopes.binders.key[binder.0 as usize]).name();
+        let stamp = stamp_of(self.scopes, binder.0);
+        Ident::new(self.name(name), stamp, IdentFlags::NONE)
+    }
+
+    /// O(1): the first stamp no binder of the unit has.
+    pub(crate) fn next_stamp(&self) -> i32 {
+        stamp_of(self.scopes, self.scopes.binders.kind.len() as u32)
+    }
+
+    /// The type of a node of the worker. A node asked for before, or met below
+    /// another, is the same node: sharing and cycles stay. A loop, no recursion.
+    /// 1 step a node met first and 1 a child of it; the first use of a type of
+    /// another unit costs the components of its path.
+    pub(crate) fn convert(&mut self, ty: Ty) -> TypeExprRef {
+        let converted = self.node(ty);
+        while let Some(ty) = self.queue.pop() {
+            self.fill(ty);
+        }
+        converted
+    }
+
+    /// O(1): the node made for `ty`, whose descriptor [`Types::fill`] writes.
+    fn node(&mut self, ty: Ty) -> TypeExprRef {
+        let ty = self.g.repr(ty);
+        let at = ty.0 as usize;
+        if self.forward[at] == UNMADE {
+            #[cfg(test)]
+            crate::tc::steps::tick();
+            let level = i32::try_from(self.g.nodes[at].level).expect("a level fits");
+            self.forward[at] = self.ctx.alloc_type_at_level(TypeDesc::Tnil, level);
+            self.queue.push(ty);
+        }
+        self.forward[at]
+    }
+
+    /// The descriptor of a node. 1 step a child.
+    fn fill(&mut self, ty: Ty) {
+        let node = self.g.nodes[ty.0 as usize];
+        let arity = node.arity();
+        let desc = match node.tag() {
+            VAR => TypeDesc::Tvar(self.opt_name(node.a)),
+            CONSTR => {
+                let path = self.path(node.a);
+                // Slot 0 is the worker's memo.
+                self.children(node.b + 1, arity);
+                TypeDesc::Tconstr {
+                    path,
+                    args: self.ctx.new_type_list(&self.children),
+                    abbrev: self.ctx.alloc_abbrev_nil(),
+                }
+            }
+            TUPLE => {
+                self.children(node.b, arity);
+                match node.head & EXTENDED {
+                    0 => TypeDesc::Ttuple(self.ctx.new_type_list(&self.children)),
+                    _ => match self.extras.descriptors[node.a as usize] {
+                        ExtraDescriptor::Poly => TypeDesc::Tpoly {
+                            body: self.children[0],
+                            vars: self.ctx.new_type_list(&self.children[1..]),
+                        },
+                        ExtraDescriptor::Univar(name) => TypeDesc::Tunivar(self.opt_name(name)),
+                        other => unreachable!("a unit with {other:?} declines"),
+                    },
+                }
+            }
+            ARROW => {
+                self.args.clear();
+                for at in node.b..node.b + arity {
+                    #[cfg(test)]
+                    crate::tc::steps::tick();
+                    let param = self.g.params[at as usize];
+                    let arg = self.arg(param);
+                    self.args.push(arg);
+                }
+                TypeDesc::Tarrow {
+                    args: self.ctx.new_type_args(&self.args),
+                    ret: self.node(Ty(node.a)),
+                }
+            }
+            tag => unreachable!("a representative node of tag {tag}"),
+        };
+        self.ctx.set_desc(self.forward[ty.0 as usize], desc);
+    }
+
+    /// `len` list slots from `first` on, into `children`. 1 step each.
+    fn children(&mut self, first: u32, len: u32) {
+        self.children.clear();
+        for at in first..first + len {
+            #[cfg(test)]
+            crate::tc::steps::tick();
+            let child = self.node(self.g.lists[at as usize]);
+            self.children.push(child);
+        }
+    }
+
+    /// A parameter. Its label has no location, as in a publication (109a).
+    fn arg(&mut self, param: Param) -> TypeArg {
+        let ty = self.node(param.ty);
+        if param.label == NONE {
+            return TypeArg::unlabeled(ty);
+        }
+        let name = self.name(name_table::Name(param.label >> 1));
+        let label = TypeArgLabel::from_name(name, param.label & 1 != 0, DeclLoc::none());
+        TypeArg::with_label(label, ty)
+    }
+
+    fn opt_name(&self, name: u32) -> Option<Name> {
+        (name != NONE).then(|| self.name(name_table::Name(name)))
+    }
+
+    /// One hash of the text.
+    fn name(&self, name: name_table::Name) -> Name {
+        Name::new(self.scopes.names.text(name))
+    }
+
+    /// The path of a type: an identifier for one of the unit and a predefined one,
+    /// for one of another unit the path it has there or the alias it is spelled
+    /// through. O(1) once known, before that its components.
+    pub(crate) fn path(&mut self, type_index: u32) -> Path {
+        let at = type_index as usize;
+        if let Some(path) = self.paths[at] {
+            return path;
+        }
+        let path = match (
+            super::super::decl::PREDEFINED.get(at),
+            self.own.get(at).map_or(NONE, |own| own[0]),
+        ) {
+            (Some(declared), _) => {
+                let stamp = type_index as i32 + 1;
+                Path::pident(Ident::new(declared.name, stamp, IdentFlags::NONE))
+            }
+            (None, NONE) => {
+                self.components.clear();
+                let (scopes, foreign) = (self.scopes, self.foreign);
+                (self.publisher).components(scopes, foreign, type_index, &mut self.components);
+                let unit = self.components.pop().expect("the unit");
+                let mut path = Path::pident(Ident::create_persistent(unit));
+                while let Some(name) = self.components.pop() {
+                    path = Path::pdot(path, name);
+                }
+                path
+            }
+            (None, binder) => Path::pident(self.ident(Binder(binder))),
+        };
+        self.paths[at] = Some(path);
+        path
+    }
+}
