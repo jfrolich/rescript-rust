@@ -1183,7 +1183,9 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         assert_eq!(p.pc, p.program.len as usize);
         assert_eq!(p.outputs.len as usize, 1);
         self.js.release(&mut self.arena, p.scrutinee.unwrap());
-        if matches!(cx.cont, Cont::Effect(Tail::Return(_))) {
+        // `append_output` opens an output that is one block
+        // (compiler/core/js_output.ml:131-137).
+        if matches!(cx.cont, Cont::Effect(_)) {
             self.unnest(p.start.start);
         }
         let value = match cx.cont {

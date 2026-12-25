@@ -30233,13 +30233,27 @@ OCaml answers, the answer is the same, in `super_errors/fixtures`:
   With `module M = {}` in `N`, OCaml refuses the program: "This type
   constructor, `M.t`, can't be found."
 
+  From the same cause OCaml calls a case unreachable that is reached (warning
+  56), here the second one, beside a warning 8 with the text we have:
+
+  ```rescript
+  type o = {a: int, r: r}
+  type rs = {r: r}
+  let g = (x: o) => switch x {
+    | {a: 1, ...rs as z} => z.r.b
+    | {r: {a: 3, ...s as y}, a: _} => y.b
+  }
+  ```
+
   An example that names a field of the rest without `?` is written without the
-  rest, `{a: 2, b: false, _}`: with it, it would be no pattern. Where OCaml
-  writes an example its text is the same.
+  rest, `{a: 2, b: false, _}`: with it, it would be no pattern. Only this form is
+  changed: `({a: 0, ...z}, {a: 0, ...z})` and `Some({a: 0, ...z}) | None` are no
+  patterns either and are written so. Where OCaml writes an example its text is
+  the same.
 
   *Warning 112 is given once.* A field bound with `?` that is also in the rest
-  is reported at the pattern. OCaml reports it at the same place again each time
-  it types an example, so two or three times in all.
+  is reported at the pattern. OCaml reports it at the same place once more for
+  each example it types.
 
   No fixture for these: the harnesses record OCaml's answer
   (`a_rest_does_not_hide_a_missing_case`).
