@@ -382,6 +382,54 @@ impl Publisher {
         self.spelling_chain = chain;
         path
     }
+
+    /// The names in the path [`Publisher::foreign_path`] writes, the last one
+    /// first and the unit at the end. One binary search of the types entered, then
+    /// 1 step a name.
+    pub(super) fn components<'s>(
+        &mut self,
+        scopes: &'s Scopes,
+        foreign: &'s ForeignTypes,
+        type_index: u32,
+        names: &mut Vec<&'s str>,
+    ) {
+        let rows = &foreign.rows;
+        let row = rows[rows.partition_point(|row| row.type_index < type_index)];
+        debug_assert_eq!(row.type_index, type_index);
+        let module_name = |unit: u32, module: u32| {
+            let segment = &*scopes.units[unit as usize].segment;
+            declared_name(segment, segment.signature.modules[module as usize].path)
+        };
+        let slot = &scopes.units[row.unit as usize];
+        let declaration = &slot.segment.type_declarations[row.declaration as usize];
+        names.push(declared_name(&slot.segment, declaration.path));
+        let (unit, mut module) = if row.spelling == NONE {
+            let places = self.places(row.unit, slot);
+            let signature = places.types[row.declaration as usize];
+            (row.unit, places.owners[signature as usize])
+        } else {
+            let mut spelling = foreign.spellings[row.spelling as usize];
+            // `Item::Declined`: a unit with a module is not checked.
+            while spelling.parent != NONE {
+                #[cfg(test)]
+                super::steps::tick();
+                assert!(spelling.unit != NONE, "an alias declared in this unit");
+                names.push(module_name(spelling.unit, spelling.item));
+                spelling = foreign.spellings[spelling.parent as usize];
+            }
+            assert!(spelling.unit != NONE, "an alias declared in this unit");
+            (spelling.unit, spelling.item)
+        };
+        let slot = &scopes.units[unit as usize];
+        let places = self.places(unit, slot);
+        while module != NONE {
+            #[cfg(test)]
+            super::steps::tick();
+            names.push(module_name(unit, module));
+            module = places.owners[places.modules[module as usize].signature as usize];
+        }
+        names.push(scopes.names.text(slot.name));
+    }
 }
 
 /// The last component of a declaration's own path. O(1).

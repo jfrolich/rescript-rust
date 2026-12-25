@@ -16216,7 +16216,7 @@ offer_unit_to_checker
     ends, in steps linear in its nodes; one interface has different digests on the two roads.
 
 **What the lowering reads.** Found by reading `raw_lambda/{convert,matching,typeopt}.rs`.
-Everything else in a typed node is `TypeExprRef::null()`.
+Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and may be a real node: it says nothing.
 
 | Reader | Reads | Of which node |
 |---|---|---|
@@ -16264,6 +16264,9 @@ Everything else in a typed node is `TypeExprRef::null()`.
 168. **A type is converted when the table above names it**, once a node of the unit's
     graph, by a queue, into the context of `finish`. Two readers of one node get one
     reference. A declaration comes from the publication.
+    Built: `bridge/types.rs`, `Types::convert`, `Types::ident` and `Types::path`. 1 step a node,
+    1 a child, 1 a binder of the unit; the path of a type of another unit costs its
+    components, once a type.
 169. **A value that is not published**, because a later one has its name, is still an item of
     `str_type`: the coercion finds positions there.
 
