@@ -27,7 +27,7 @@ tests/tests Module 204
 tests/tests ModuleType 47
 tests/tests ObjectExpression 12
 tests/tests ObjectType 24
-tests/tests Open 238
+tests/tests Open 239
 tests/tests PolyVariantType 22
 tests/tests PrivateRow 1
 tests/tests PrivateType 3
