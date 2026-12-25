@@ -8911,9 +8911,8 @@ backtrack, as OCaml's `set_typeset` logs them (`btype.ml:80`, `706`,
 A difference without a program: Rust adds no scope where OCaml's
 `type_cases` adds one for a `switch` without a generalized constructor
 that gets an exhaustiveness check (`typecore.ml:4913-4914`, `if do_init &&
-not has_gadts then init_env ()`); Rust's `type_match` and
-`finish_non_gadt_type_cases` raise the level there but call no
-`add_gadt_instance_level`. It cannot be seen: a member is only ever added
+not has_gadts then init_env ()`); Rust's `type_cases` raises the level
+there but calls no `add_gadt_instance_level`. It cannot be seen: a member is only ever added
 at the expansion level of an equation, or at the level of a set that
 already holds the type. The patterns of that `switch` have no
 generalized constructor and add no equation, so OCaml's inner set stays
@@ -8995,7 +8994,7 @@ scope in two places: `type_function_nary`'s `init_env`, for a function
 whose parameters contain a generalized constructor (`has_gadts`) and for
 one with a parameter that is not a plain variable, such as `()`, whose
 patterns get an exhaustiveness check (`do_init && !has_gadts`,
-`typecore.ml:4196-4197`); and `type_match`, for a `switch` with a
+`typecore.ml:4196-4197`); and `type_cases`, for a `switch` with a
 generalized constructor only (`typecore.ml:4819-4828`). Most of the 434
 are the second kind of function. 7 of the 788 units add an instance.
 
@@ -9531,7 +9530,7 @@ fixes):
 | 4363 | `type_argument` | function arguments (10634); record fields (15998); `r.f = v` (16967) | yes, except `r.f = v`: no, not reached (below) |
 | 4738, 4750 | `type_construct` (the context is `None` except for the `Some` an optional field injects) | `type_construct` (14640, 14659) | no, not reached (below) |
 | 4789 | `type_statement` | `type_statement_with` (7890) | yes |
-| 4912 | `type_cases`, `~context:None` | `type_match` (12116, 12148) | yes (None in both) |
+| 4912 | `type_cases`, `~context:None` | `type_cases` (its last unification of the cases) | yes (None in both) |
 | 5092 | `type_let` with a constraint | binding typing | yes (every caller passes `~context:None`: 2703, 4091, typemod.ml:1438) |
 
 There is no Rust counterpart of a separate `Pexp_newtype` arm in OCaml's
@@ -30479,3 +30478,18 @@ programs with a type of another unit in 30 ways against a type `t` of the unit, 
 to 13 bindings between them so that the stamps meet, and 15 forms of inclusion and
 constraint. They ran on a compiler that printed the offset, which shows the origin of
 each number: 2,422 messages had numbers, and in all of them both were the unit's own.
+
+## R — a cyclic array that throws when its module loads
+
+- **R-1, OCaml's, kept.** A recursive value that is an array literal:
+
+  ```rescript
+  type rec t = {next: array<t>}
+  let rec y: array<t> = [{next: y}]
+  ```
+
+  Both compilers accept it: the check of `let rec` guards the elements of an array as
+  it does the fields of a record (compiler/ml/rec_check.ml:275). A recursive record is
+  allocated first and filled in after (`Primitive_object.updateDummy`), an array is
+  not: both print `let y = [{next: y}]`, which stops with "Cannot access 'y' before
+  initialization".

@@ -369,14 +369,20 @@ jobs:
         run: python3 -m unittest discover -s scripts -p test_check_modes_gate.py
 
       # Every lowering function a change adds or rewrites states its cost.
-      # The base is the pull request's, or the trunk commit before the push;
-      # the checkout has neither, so it is fetched first.
+      # The base is the pull request's, or the commit before the push. A new
+      # `try/` branch has none before it: its base is the last commit it shares
+      # with the branch it goes onto, whose tip may have moved on since.
+      # The checkout has none of them, so the base is fetched first.
       - name: Check cost notes of changed lowering functions
         env:
+          GH_TOKEN: ${{ github.token }}
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
+          if [[ "$GITHUB_REF" == refs/heads/try/* ]]; then
+            BASE=$(gh api "repos/$GITHUB_REPOSITORY/compare/compiler-next...$GITHUB_SHA" --jq .merge_base_commit.sha)
+          fi
           git fetch --no-tags --depth=1 origin "$BASE"
-          python3 scripts/check_lowering_cost_docs.py --self-test --base "$BASE"
+          python3 scripts/check_lowering_cost_docs.py --self-test --base FETCH_HEAD
 
       # The count of transition calls is read by every slice of T6x: the
       # script must find the lowering's files and count their calls.
@@ -499,6 +505,13 @@ jobs:
         run: |
           python3 scripts/test_tc_coverage.py
           python3 scripts/tc_coverage.py --rescript rewatch/target/release/rescript
+
+      # The log has what to commit: `git apply` takes it.
+      - name: Print the checker coverage to record
+        if: always()
+        run: |
+          python3 scripts/tc_coverage.py --rescript rewatch/target/release/rescript --write > /dev/null
+          git diff -- compiler-rust/tc_coverage.txt compiler-rust/tc_coverage_units.txt
 
   # Fingerprint, item digests and encoded bytes computed from the frozen
   # shared graph must equal those of the portable form, unit by unit.

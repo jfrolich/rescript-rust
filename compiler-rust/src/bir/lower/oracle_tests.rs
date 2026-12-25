@@ -2744,7 +2744,7 @@ fn a_record_element_the_substitution_pass_binds_takes_the_field_name() {
             let second = a.const_(C::Int { i: 1, comment: None });
             let tag = TagInfo::Record(Box::new(crate::lambda::lam_tag_info::RecordTag {
                 fields: vec![("a".into(), false), ("b".into(), false)],
-                logical_field_count: None,
+                sparse: None,
                 mutable_flag: crate::parser::ast::MutableFlag::Immutable,
                 array: false,
             }));

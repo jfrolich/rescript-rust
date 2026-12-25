@@ -5471,6 +5471,32 @@ fn unify_pattern_types(
     }
 }
 
+/// `unify_head_only` (typecore.ml:1285-1292): the expected type of a GADT
+/// constructor is the constructor's type, whatever the arguments. The
+/// unification that adds equations would make an abstract type equal to it.
+///
+/// Cost: a type node and a variable per parameter, and the unification of two
+/// types whose heads agree.
+fn unify_head_only(
+    tctx: &mut TypeCheckContext<'_>,
+    env: &Env,
+    loc: LocIdx,
+    expected_ty: TypeExprRef,
+    cstr: &crate::types::ConstructorDescription,
+) -> TypeCoreResult<()> {
+    let ctx = tctx.type_ctx;
+    let TypeDesc::Tconstr { path, args, .. } = *ctx.get_desc(ctx.repr(cstr.cstr_res)) else {
+        unreachable!("the result of a constructor is a type constructor");
+    };
+    let args = ctx.type_list(args).iter().map(|_| ctx.new_var(None)).collect();
+    let head = ctx.new_constr(path, args);
+    let pattern_env = tctx.unify_state.env().unwrap_or(env);
+    if let Some(decl) = crate::types::ctype::lookup_type_decl_for_path(ctx, pattern_env, &path) {
+        crate::types::ctype::enforce_constraints(ctx, pattern_env, head, &decl);
+    }
+    unify_pattern_types(tctx, loc, head, expected_ty)
+}
+
 /// Add the local constraints (GADT equations) of `from` that `env` lacks.
 /// Returns whether any were added.
 fn add_missing_local_constraints(env: &mut Env, from: &Env) -> bool {
@@ -6265,6 +6291,9 @@ fn type_pattern_construct(
     )?;
     if !allow_existentials && !cstr_desc.cstr_existentials.is_empty() {
         return Err(TypeCoreError::UnexpectedExistential { loc });
+    }
+    if cstr_desc.cstr_generalized {
+        unify_head_only(tctx, env, loc, expected_ty, &cstr_desc)?;
     }
 
     // typecore.ml Ppat_construct: resolve the syntactic argument grouping
@@ -13577,7 +13606,7 @@ fn type_function_nary(
         }
         let mut opt_param = None;
         if let Some(default_binding) = default_binding {
-            let let_env = body_env.clone();
+            let let_env = ctx.store_typed_env(&body_env);
             // typecore.ml:4078-4080: `type_let ~optional_default:true`.
             let (typed_bindings, next_env, let_unpacks) = type_let_bindings(
                 tctx,
@@ -13662,7 +13691,8 @@ fn type_function_nary(
             None,
         )?;
     }
-    for (typed_bindings, _let_env) in default_lets.into_iter().rev() {
+    // typecore.ml:4178-4190. `exp_env` answers questions about the body's type.
+    for (typed_bindings, let_env) in default_lets.into_iter().rev() {
         let body_type = typed_body.exp_type;
         typed_body = Expression::new(
             ExpressionDesc::Texp_let(
@@ -13672,27 +13702,22 @@ fn type_function_nary(
             ),
             loc,
             body_type,
-            EnvRef(0),
+            let_env,
         );
     }
 
+    /// `id_of_pattern` (typecore.ml:2469-2477): it looks below one constructor.
     fn parameter_ident(ta: &TypedArena, ctx: &TypeContext, pat: &Pattern) -> Option<Ident> {
-        match &pat.pat_desc {
+        let bound = |pat: &Pattern| match &pat.pat_desc {
             PatternDesc::Tpat_var(id, _) | PatternDesc::Tpat_alias(_, id, _) => Some(*id),
-            PatternDesc::Tpat_construct(_, _, args) if args.len() == 1 => {
-                parameter_ident(ta, ctx, ta.pattern(ta.pattern_list(*args)[0]))
-                    .map(|id| ctx.rename_ident(&id))
-            }
-            PatternDesc::Tpat_any
-            | PatternDesc::Tpat_constant(_)
-            | PatternDesc::Tpat_interval(..)
-            | PatternDesc::Tpat_tuple(_)
-            | PatternDesc::Tpat_construct(..)
-            | PatternDesc::Tpat_variant(..)
-            | PatternDesc::Tpat_record(..)
-            | PatternDesc::Tpat_dict(_)
-            | PatternDesc::Tpat_array(_)
-            | PatternDesc::Tpat_or(..) => None,
+            _ => None,
+        };
+        match &pat.pat_desc {
+            PatternDesc::Tpat_construct(_, _, args) => match ta.pattern_list(*args) {
+                [arg] => bound(ta.pattern(*arg)).map(|id| ctx.rename_ident(&id)),
+                _ => None,
+            },
+            _ => bound(pat),
         }
     }
 
