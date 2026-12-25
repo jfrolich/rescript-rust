@@ -1906,6 +1906,16 @@ fn exceptions_are_linear() {
 fn small_constructs_are_linear() {
     let lines = |n: usize, line: &dyn Fn(usize) -> String| (0..n).map(line).collect::<String>();
     linear(
+        "expansions, each in an environment of its own",
+        |n| {
+            format!(
+                "type fn = int => list<int>\nlet f = (f: fn) => [{}]",
+                "x => f(1), ".repeat(n)
+            )
+        },
+        100,
+    );
+    linear(
         "statements",
         |n| format!("let f = () => {{ {} 1 }}", "(); ".repeat(n)),
         30,

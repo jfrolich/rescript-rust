@@ -141,6 +141,7 @@ fn generated_values_publish_todays_text() {
 #[test]
 fn generated_members_publish_todays_text() {
     let library = Library::new(&[
+        ("Pervasives", member_oracle::OPERATORS),
         ("Shapes", &member_oracle::library()),
         ("Again", member_oracle::AGAIN),
     ]);

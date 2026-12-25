@@ -2,71 +2,28 @@
 //! 10.22). (R5b-2)
 
 use super::decl_oracle::{
-    Library, NewSide, Verdict, todays_answer_opened, unit_of, without_positions,
+    Library, NewSide, Verdict, opening, todays_answer_opened, unit_of, without_positions,
 };
-use super::member_oracle::{AGAIN, Case, PROMISES, Report, generate, library, report, shrink};
+use super::member_oracle::{
+    AGAIN, Case, OPERATORS, PROMISES, Report, generate, generate_pair, library, report, shrink,
+};
 use super::scope::{ARMED_MATCH, ARMED_OPEN, Key, Warning, WarningKind};
 use super::steps;
 use super::unit::{Opens, Unit};
 use super::walk::ErrorKind;
 use super::walk_oracle::{WAYS, Ways, new_values_of, values_of};
 use super::{Declined, Stop};
+use crate::cmi::cmi_format::read_cmi;
+use crate::cmi::sig_reader::SigReadContext;
+use crate::context::IdGenerator;
 use crate::diagnostics::WarningConfig;
 use crate::parse_arena::{LocIdx, ParseArena};
 use crate::parser::ast::StructureItem;
 use crate::parser::module;
 use crate::parser::state::Parser;
-
-/// The printed types with a node that is written once and named again (`&4(..)`,
-/// then `@4`) written each time: whether two equal closed types are one node is
-/// free. A type inside itself keeps its name.
-fn unshared(text: &str) -> String {
-    fn read(text: &[u8], at: &mut usize, known: &mut Vec<Option<String>>, out: &mut String) {
-        while let Some(&c) = text.get(*at) {
-            if c == b')' {
-                return;
-            }
-            *at += 1;
-            let start = *at;
-            if c == b'&' || c == b'@' {
-                while text.get(*at).is_some_and(u8::is_ascii_digit) {
-                    *at += 1;
-                }
-            }
-            let digits = std::str::from_utf8(&text[start..*at]).unwrap();
-            let number: Option<usize> = digits.parse().ok();
-            match (c, number) {
-                (b'&', Some(number)) => {
-                    known.resize(known.len().max(number + 1), None);
-                    let mut inside = String::new();
-                    *at += 1;
-                    read(text, at, known, &mut inside);
-                    *at += 1;
-                    out.push_str(&inside);
-                    known[number] = Some(inside);
-                }
-                (b'@', Some(number)) => match known.get(number) {
-                    Some(Some(inside)) => out.push_str(inside),
-                    _ => *out += &format!("@{number}"),
-                },
-                (b'(', _) => {
-                    out.push('(');
-                    read(text, at, known, out);
-                    *at += 1;
-                    out.push(')');
-                }
-                _ => out.push(c as char),
-            }
-        }
-    }
-    let line = |line: &str| {
-        let (mut at, mut out) = (0, String::new());
-        read(line.as_bytes(), &mut at, &mut Vec::new(), &mut out);
-        assert_eq!(at, line.len(), "{line}");
-        out
-    };
-    text.lines().map(line).collect::<Vec<_>>().join("\n")
-}
+use crate::types::canonical_sig::canonical_signature;
+use crate::types::context::TypeContext;
+use std::sync::Arc;
 
 /// What a checker says of a unit: the types of its values, or its first error;
 /// for the new checker `Err(None)` is a refusal that is not of the walk.
@@ -77,6 +34,21 @@ enum Answer {
     Declined(String),
     /// The text is no program: only a shrunk one can be.
     Unparsed,
+}
+
+impl Answer {
+    /// That of a unit whose declarations are all there: a shrunk one that has lost a
+    /// type it names is another difference.
+    fn is_whole(&self) -> bool {
+        !matches!(
+            self,
+            Answer::Unparsed
+                | Answer::Refused(Report {
+                    kind: "declaration",
+                    ..
+                })
+        )
+    }
 }
 
 /// The two checkers over the library.
@@ -182,6 +154,7 @@ fn word(kind: ErrorKind) -> &'static str {
 impl Both {
     fn new() -> Both {
         let library = Library::new(&[
+            ("Pervasives", OPERATORS),
             ("Primitive_promise", PROMISES),
             ("Shapes", &library()),
             ("Again", AGAIN),
@@ -241,14 +214,20 @@ impl Both {
         }
     }
 
-    /// Both answers when they differ.
+    /// The unit `text` can be named `name`, in place of the one of that name. `false`
+    /// when today's checker refuses it.
+    fn add(&mut self, name: &str, text: &str, opens: &[String]) -> bool {
+        let added = self.library.add(name, text, &opening(opens)).is_ok();
+        self.side = self.library.worker();
+        added
+    }
+
+    /// Both answers when they differ. Which types are one node counts: what a type
+    /// is called goes to the others of its node (`type il = list<int>`; `let g = (y:
+    /// il) => f(y)` is `il => il` or `il => list<int>` by the nodes of `f`).
     fn differ(&mut self, text: &str, opens: &[String], ways: Ways) -> Option<(Answer, Answer)> {
         let (old, new) = (self.today(text, opens), self.new_answer(text, opens, ways));
-        let same = match (&old, &new) {
-            (Answer::Values(old), Answer::Values(new)) => unshared(old) == unshared(new),
-            (old, new) => old == new,
-        };
-        (!same).then_some((old, new))
+        (old != new).then_some((old, new))
     }
 }
 
@@ -699,6 +678,11 @@ let r = {...1, x: 1}",
             "2:13",
         ),
         (
+            "type a = {x: int, y: int}
+let r = {...(1: int), x: 1}",
+            "2:14",
+        ),
+        (
             r#"type a<'p> = {x: 'p}
 let f = r => ([r, {x: 1}], {...r, x: ""})"#,
             "accepted",
@@ -1117,7 +1101,7 @@ fn generated_units_agree() {
             let small = shrink(&case, &|case| {
                 cell.borrow_mut()
                     .differ(&case.items.text(), &opens, ways)
-                    .is_some_and(|(old, _)| old != Answer::Unparsed)
+                    .is_some_and(|(old, _)| old.is_whole())
             });
             let text = small.items.text();
             let answers = both.differ(&text, &opens, ways);
@@ -1139,9 +1123,55 @@ fn generated_units_agree() {
     assert!(accepted * 4 > count, "{accepted} accepted");
 }
 
-/// The tail of a list and the list are two nodes (compiler/ml/predef.ml:313), so the
-/// name of the one is not that of the other. OCaml prints these types. Wrong body: the
-/// predefined `::` with one node for its tail and its result.
+/// A unit that uses the values another exports, which has types with names: what is
+/// one node there shows here.
+#[test]
+fn a_second_unit_agrees() {
+    let mut both = Both::new();
+    let from: u64 = std::env::var("TC_FROM").map_or(0, |seed| seed.parse().unwrap());
+    let count: u64 = std::env::var("TC_COUNT").map_or(600, |count| count.parse().unwrap());
+    let shown: usize = std::env::var("TC_SHOW").map_or(1, |shown| shown.parse().unwrap());
+    let (mut pairs, mut accepted, mut differ) = (0, 0, 0);
+    for seed in from..from + count {
+        let (first, second) = generate_pair(seed);
+        if !both.add("First", &first.items.text(), &opens(&first)) {
+            continue;
+        }
+        pairs += 1;
+        let opens = opens(&second);
+        let text = second.items.text();
+        accepted += u64::from(matches!(both.today(&text, &opens), Answer::Values(_)));
+        if both.differ(&text, &opens, Ways::default()).is_none() {
+            continue;
+        }
+        differ += 1;
+        if differ > shown {
+            continue;
+        }
+        let cell = std::cell::RefCell::new(&mut both);
+        let small = shrink(&second, &|case| {
+            cell.borrow_mut()
+                .differ(&case.items.text(), &opens, Ways::default())
+                .is_some_and(|(old, _)| old.is_whole())
+        });
+        let small = small.items.text();
+        let answers = both.differ(&small, &opens, Ways::default());
+        println!(
+            "---- seed {seed} opened {opens:?}\n{}----\n{small}\n{answers:?}",
+            first.items.text()
+        );
+    }
+    println!("{pairs} pairs, {accepted} accepted, {differ} differ");
+    assert_eq!(differ, 0);
+    assert!(pairs * 3 > count && accepted * 4 > pairs, "{pairs} {accepted}");
+}
+
+/// Two types are one node only where OCaml makes one: the tail of a list and the
+/// list are two (compiler/ml/predef.ml:313), and so are the uses of the exception a
+/// handler binds (typecore.ml:2912, 4847) and the spreads of a literal (3247, 3271), so
+/// the name of the one is not that of the other. OCaml prints these types. Wrong
+/// bodies: the predefined `::` with one node for its tail and its result; an `exn` for
+/// handlers that is not generic; one node for all spreads.
 #[test]
 fn the_name_of_a_type_stays_with_its_node() {
     let mut both = Both::new();
@@ -1166,6 +1196,28 @@ fn the_name_of_a_type_stays_with_its_node() {
             "external e: (list<int> as 'a) => 'a = \"%identity\"\nlet f = (y: il) => e(y)",
             "&0((&1(il)) => &2(il))",
         ),
+        (
+            "let h = ((a, b)) => z => {let _ = [z, a]; b}
+let f = (y: ex) => h((try ((Not_found, Not_found)) catch { | x => (x, x) }))(y)",
+            "&0((&1(ex)) => &2(exn))",
+        ),
+        (
+            "let h = ((a, b)) => z => {let _ = [z, a]; b}
+let f = (y: ex) => h(switch 1 { | exception (x) => (x, x) | _ => (Not_found, Not_found) })(y)",
+            "&0((&1(ex)) => &2(exn))",
+        ),
+        (
+            "let f = (x: il, y) => (list{...x, ...y}, y)",
+            "&0((&1(il), &2(list<&3(int)>)) => &4(tuple(&5(list<@3>), @2)))",
+        ),
+        (
+            "let f = (x: ar, y) => ([1, ...x, ...y], y)",
+            "&0((&1(ar), &2(array<&3(int)>)) => &4(tuple(&5(array<@3>), @2)))",
+        ),
+        (
+            "let f = (x: dc, y) => (dict{...x, \"a\": 1, ...y}, y)",
+            "&0((&1(dc), &2(dict<&3(int)>)) => &4(tuple(&5(dict<@3>), @2)))",
+        ),
     ] {
         let text = format!(
             "type il = list<int>\ntype ar = array<int>\ntype dc = dict<int>\ntype ex = exn\n{text}"
@@ -1175,6 +1227,186 @@ fn the_name_of_a_type_stays_with_its_node() {
         }
         let new = both.new_answer(&text, &[], Ways::default());
         let line = format!("value f: {expected}");
+        assert!(
+            matches!(&new, Answer::Values(values) if values.lines().any(|row| row == line)),
+            "{text}\n{new:?}"
+        );
+    }
+}
+
+/// The expansion of a type is made anew where a variable comes into scope or goes
+/// (compiler/ml/ctype.ml:1163), and is the same one elsewhere: a name that a use gives
+/// to a part of it is seen by the uses that share it. OCaml prints these types, but for
+/// the two of `Again.S.r4`, whose nodes are those of its .cmi. Wrong bodies: a value
+/// that makes no new environment; a memo that is forgotten with the scope, before
+/// anything is expanded in the next; patterns unified without their variables; a type
+/// without an expansion that does not look at the environment; a memo forgotten when
+/// the type matched is copied for the checks of a `switch`.
+#[test]
+fn the_name_of_a_part_stays_with_its_expansion() {
+    let mut both = Both::new();
+    for (text, expected) in [
+        (
+            "let a = (f: fn) => (f(1): il)
+let c = (f: fn) => f(1)",
+            "&0((&1(fn)) => &2(list<&3(int)>))",
+        ),
+        (
+            "let c = (f: fn, g: fn) => ((f(1): il), g(1))",
+            "&0((&1(fn), &2(fn)) => &3(tuple(&4(il), &5(il))))",
+        ),
+        (
+            "let c = (f: fn, g: fn) => (g(1), (f(1): il))",
+            "&0((&1(fn), &2(fn)) => &3(tuple(&4(list<&5(int)>), &6(il))))",
+        ),
+        (
+            "let c = (t: tu, u: tu) => { let (x, _) = t; let _ = (x: il); let (y, _) = u; y }",
+            "&0((&1(tu), &2(tu)) => &3(list<&4(int)>))",
+        ),
+        (
+            "let c = (t: tu) => { let (x, _) = t; let _ = (x: il); let (y, _) = t; y }",
+            "&0((&1(tu)) => &2(list<&3(int)>))",
+        ),
+        (
+            "let c = (f: fn, g: fn) => (switch 1 { | a => (f(1): il) }, g(1))",
+            "&0((&1(fn), &2(fn)) => &3(tuple(&4(il), &5(list<&6(int)>))))",
+        ),
+        (
+            "let c = (f: fn, g: fn) => ((f(1): il), switch 1 { | a => g(1) })",
+            "&0((&1(fn), &2(fn)) => &3(tuple(&4(il), &5(list<&6(int)>))))",
+        ),
+        (
+            "let c = (f: fn, g: fn) => switch 1 { | a => Ok((f(1): il)) | b => Error(g(1)) }",
+            "&0((&1(fn), &2(fn)) => &3(result<&4(il), &5(list<&6(int)>)>))",
+        ),
+        (
+            "let c = (f: fn, g: fn) => ((x: int) => (f(1): il), g(1))",
+            "&0((&1(fn), &2(fn)) => &3(tuple(&4((&5(int)) => &6(il)), &7(list<&8(int)>))))",
+        ),
+        (
+            "let c = (f: fn, g: fn) => ((x: int) => (f(1): il), (y: int) => g(1))",
+            "&0((&1(fn), &2(fn)) => &3(tuple(&4((&5(int)) => &6(il)), &7((&8(int)) => &9(list<&10(int)>)))))",
+        ),
+        (
+            "let c = ((x, _): tu, (y, _): tu) => ((x: il), y)",
+            "&0((&1(tu), &2(tu)) => &3(tuple(&4(il), &5(list<&6(int)>))))",
+        ),
+        (
+            "let c = (t: tu, u: tu) => (switch t { | (x, _) => (x: il) }, switch u { | (x, _) => x })",
+            "&0((&1(tu), &2(tu)) => &3(tuple(&4(il), &5(list<&6(int)>))))",
+        ),
+        (
+            "let c = (f: fn, g: fn) => (try ((f(1): il)) catch { | e => list{} }, g(1))",
+            "&0((&1(fn), &2(fn)) => &3(tuple(&4(il), &5(list<&6(int)>))))",
+        ),
+        (
+            "let c = (f: fn, g: fn) => ((f(1): il), (try (list{}) catch { | e => g(1) }))",
+            "&0((&1(fn), &2(fn)) => &3(tuple(&4(il), &5(list<&6(int)>))))",
+        ),
+        (
+            "let c = (f: fn, g: fn) => ((f(1): il), (try (g(1)) catch { | _ => list{} }))",
+            "&0((&1(fn), &2(fn)) => &3(tuple(&4(il), &5(il))))",
+        ),
+        (
+            "let c = (f: fn, g: fn) => ((f(1): il), if true { g(1) } else { g(1) })",
+            "&0((&1(fn), &2(fn)) => &3(tuple(&4(il), &5(il))))",
+        ),
+        (
+            "let c = (f: fn, g: fn) => ((f(1): il), {exception Foo; g(1)})",
+            "&0((&1(fn), &2(fn)) => &3(tuple(&4(il), &5(list<&6(int)>))))",
+        ),
+        (
+            "let c = (f: fn, g: fn, k: il => unit) => { for i in 0 to 1 { k(f(1)) }; g(1) }",
+            "&0((&1(fn), &2(fn), &3((&4(il)) => &5(unit))) => &6(list<&7(int)>))",
+        ),
+        (
+            "let c = (f: fn, g: fn, k: il => unit) => { for _ in 0 to 1 { k(f(1)) }; g(1) }",
+            "&0((&1(fn), &2(fn), &3((&4(il)) => &5(unit))) => &6(il))",
+        ),
+        (
+            "let c = (f: fn, g: fn, k: il => unit, r) => { k(f(1)); for i in 0 to 1 { r(g(1)) }; r }",
+            "&0((&1(fn), &2(fn), &3((&4(il)) => &5(unit)), &6((&7(list<&8(int)>)) => &9(unit))) => @6)",
+        ),
+        (
+            "let c = (f: fn, g: fn, k: il => unit, r) => { k(f(1)); for _ in 0 to 1 { r(g(1)) }; r }",
+            "&0((&1(fn), &2(fn), &3((&4(il)) => &5(unit)), &6((&7(il)) => &8(unit))) => @6)",
+        ),
+        (
+            "let c = (f: fn, g: fn, k: il => unit, r) => { k(f(1)); for i of [1] { r(g(1)) }; r }",
+            "&0((&1(fn), &2(fn), &3((&4(il)) => &5(unit)), &6((&7(list<&8(int)>)) => &9(unit))) => @6)",
+        ),
+        (
+            "let c = (f: fn, g: fn, k: il => unit, r) => { k(f(1)); while true { r(g(1)) }; r }",
+            "&0((&1(fn), &2(fn), &3((&4(il)) => &5(unit)), &6((&7(il)) => &8(unit))) => @6)",
+        ),
+        (
+            "let c = (t: tu) => switch t { | (x, 1) => Ok(x) | (y, _) => Error((y: il)) }",
+            "&0((&1(tu)) => &2(result<&3(list<&4(int)>), &5(il)>))",
+        ),
+        (
+            "let c = (t: (tu, int)) => switch t { | ((x, _), 1) => Ok(x) | ((y: il, _), _) => Error(y) }",
+            "&0((&1(tuple(&2(tu), &3(int)))) => &4(result<&5(il), &6(il)>))",
+        ),
+        (
+            "let c = (t: (tu, int)) => switch t { | ((y: il, _), 1) => Error(y) | ((x, _), _) => Ok(x) }",
+            "&0((&1(tuple(&2(tu), &3(int)))) => &4(result<&5(list<&6(int)>), &7(il)>))",
+        ),
+        (
+            "let c = (t: tu, u: tu) => switch (t, u) { | ((y: il, _), _) => y | (_, (x, _)) => x }",
+            "&0((&1(tu), &2(tu)) => &3(il))",
+        ),
+        (
+            "let c = (t: tu, u: tu) => switch (t, u) { | ((y: il, _), (x, _)) => (x, y) }",
+            "&0((&1(tu), &2(tu)) => &3(tuple(&4(list<&5(int)>), &6(il))))",
+        ),
+        (
+            "let c = ({Again.S.y: \"b\", Shapes.x: 1}, (_x => {Shapes.y: \"a\", Again.S.x: 1})(1))",
+            "&0(tuple(&1(Again.S.r4), @1))",
+        ),
+        (
+            "let c = ({Again.S.y: \"b\", Shapes.x: 1}, {let z = 1; {Shapes.y: \"a\", Again.S.x: z}})",
+            "&0(tuple(&1(Again.S.r4), &2(Again.S.r4)))",
+        ),
+        (
+            "let c = (f: fn, g: fn) => ((f(1): il), {let rec h = (x: int) => h(x); g(1)})",
+            "&0((&1(fn), &2(fn)) => &3(tuple(&4(il), &5(list<&6(int)>))))",
+        ),
+        (
+            "let c = (g, k: ff<int> => unit, m: (int => il) => unit, l: list<int>) => (k(g), m(g), switch l { | list{} => 1 | _ => 2 }, g(1))",
+            "&0((&1(ff<&2(int)>), &3((&4(ff<&5(int)>)) => &6(unit)), &7((&8((&9(int)) => &10(il))) => &11(unit)), &12(list<&13(int)>)) => &14(tuple(&15(unit), &16(unit), &17(int), &18(il))))",
+        ),
+        (
+            "let c = (g, k: ff<int> => unit, m: (int => il) => unit, l: list<int>) => (k(g), m(g), switch l { | list{} => 1 | z => 2 }, g(1))",
+            "&0((&1(ff<&2(int)>), &3((&4(ff<&5(int)>)) => &6(unit)), &7((&8((&9(int)) => &10(il))) => &11(unit)), &12(list<&13(int)>)) => &14(tuple(&15(unit), &16(unit), &17(int), &18(list<&19(int)>))))",
+        ),
+        (
+            "let c = (l: list<int>, m: list<int>) => ({Again.S.y: \"b\", Shapes.x: 1}, (_x => ([l, m], {Shapes.y: \"a\", Again.S.x: 1}))(1))",
+            "&0((&1(list<&2(int)>), &3(list<&4(int)>)) => &5(tuple(&6(Again.S.r4), &7(tuple(&8(array<&9(list<&10(int)>)>), &11(Again.S.r4))))))",
+        ),
+        (
+            "let c = (f: fn, l) => (switch l { | list{} => (f(1): il) | _ => f(1) }, f(1))",
+            "&0((&1(fn), &2(list<'0>)) => &3(tuple(&4(il), @4)))",
+        ),
+        (
+            "let c = (g, k: ff<int> => unit, l) => (k(g), (g(1): il), switch l { | list{1} => 1 | list{} => 3 | z => 2 }, g(1))",
+            "&0((&1(ff<&2(int)>), &3((&4(ff<&5(int)>)) => &6(unit)), &7(list<&8(int)>)) => &9(tuple(&10(unit), &11(il), &12(int), &13(il))))",
+        ),
+        (
+            "let c = (g, k: ff<int> => unit, l) => (k(g), (g(1): il), switch l { | list{} => 1 | z => 2 }, g(1))",
+            "&0((&1(ff<&2(int)>), &3((&4(ff<&5(int)>)) => &6(unit)), &7(list<'0>)) => &8(tuple(&9(unit), &10(il), &11(int), &12(il))))",
+        ),
+        (
+            "let c = (t, k: tp<int> => unit, l) => (k(t), (switch t { | (x, _) => x }: il), 0, switch t { | (x, _) => x })",
+            "&0((&1(tp<&2(int)>), &3((&4(tp<&5(int)>)) => &6(unit)), '0) => &7(tuple(&8(unit), &9(il), &10(int), &11(list<&12(int)>))))",
+        ),
+    ] {
+        let types = "type il = list<int>\ntype fn = int => list<int>\ntype tu = (list<int>, int)\ntype ff<'a> = 'a => list<int>\ntype tp<'a> = (list<int>, 'a)";
+        let text = format!("{types}\n{text}");
+        for ways in WAYS {
+            assert_eq!(both.differ(&text, &[], ways), None, "{text}");
+        }
+        let new = both.new_answer(&text, &[], Ways::default());
+        let line = format!("value c: {expected}");
         assert!(
             matches!(&new, Answer::Values(values) if values.lines().any(|row| row == line)),
             "{text}\n{new:?}"
@@ -1230,9 +1462,28 @@ fn answers_to_a_file() {
     }
 }
 
+/// `text`, which has these values, with a clash at its end that prints the type of
+/// every one.
+fn probe(text: &str, answer: &Answer) -> Option<String> {
+    let Answer::Values(values) = answer else {
+        return None;
+    };
+    let names: Vec<&str> = values
+        .lines()
+        .filter_map(|line| line.strip_prefix("value ")?.split(':').next())
+        .collect();
+    // Two items: a tuple that is written where an `int` is expected has the type
+    // `('a, 'b)` in the report.
+    (!names.is_empty()).then(|| {
+        let names = names.join(", ");
+        format!("{text}\nlet probe = ({names})\nlet probed: int = probe\n")
+    })
+}
+
 /// Leave the generated units, the library and what the two checkers say in the
 /// directory `TC_UNITS`, for a run of OCaml over them. `P*` is an accepted unit
-/// with a clash at its end that prints the type of every value.
+/// with a clash at its end that prints the type of every value. `S*` and `T*` are the
+/// same over a unit `F*`.
 #[test]
 #[ignore = "writes files for a run of OCaml"]
 fn write_units_for_ocaml() {
@@ -1243,6 +1494,34 @@ fn write_units_for_ocaml() {
     let write = |name: String, text: &str| std::fs::write(directory.join(name), text).unwrap();
     let mut both = Both::new();
     write("Shapes.res".to_string(), &library());
+    let mut pairs = String::new();
+    for seed in from..from + count / 4 {
+        let (first, second) = generate_pair(seed);
+        let text = first.items.text();
+        if !both.add("First", &text, &opens(&first)) {
+            continue;
+        }
+        write(format!("F{seed}.res"), &text);
+        let (opens, text) = (opens(&second), second.items.text());
+        let new = both.new_answer(&text, &opens, Ways::default());
+        let same = both.today(&text, &opens) == new;
+        let mut texts = vec![(format!("S{seed}"), text)];
+        texts.extend(probe(&texts[0].1, &new).map(|probe| (format!("T{seed}"), probe)));
+        for (name, text) in texts {
+            let own = |text: &str| text.replace("First.", &format!("F{seed}."));
+            write(format!("{name}.res"), &own(&text));
+            let said = todays_answer_opened(&both.library.registry, &opens, &text);
+            let said = said.map_or_else(|text| own(&text), |_| String::new());
+            write(format!("{name}.today"), &said);
+            pairs += &format!(
+                "{name} {} {} F{seed} {}\n",
+                u8::from(second.opened),
+                u8::from(same),
+                u8::from(first.opened)
+            );
+        }
+    }
+    write("pairs.txt".to_string(), &pairs);
     write("Again.res".to_string(), AGAIN);
     let mut list = String::new();
     for seed in from..from + count {
@@ -1252,22 +1531,9 @@ fn write_units_for_ocaml() {
         let same = both.today(&text, &opens) == new;
         write(format!("U{seed}.res"), &text);
         let mut texts = vec![(format!("U{seed}"), text)];
-        if let Answer::Values(values) = &new {
-            let names: Vec<&str> = values
-                .lines()
-                .filter_map(|line| line.strip_prefix("value ")?.split(':').next())
-                .collect();
-            if !names.is_empty() {
-                // Two items: a tuple that is written where an `int` is expected has
-                // the type `('a, 'b)` in the report.
-                let probe = format!(
-                    "{}\nlet probe = ({})\nlet probed: int = probe\n",
-                    texts[0].1,
-                    names.join(", ")
-                );
-                write(format!("P{seed}.res"), &probe);
-                texts.push((format!("P{seed}"), probe));
-            }
+        if let Some(probe) = probe(&texts[0].1, &new) {
+            write(format!("P{seed}.res"), &probe);
+            texts.push((format!("P{seed}"), probe));
         }
         for (name, text) in texts {
             let said = todays_answer_opened(&both.library.registry, &opens, &text);
@@ -1279,6 +1545,66 @@ fn write_units_for_ocaml() {
         }
     }
     write("list.txt".to_string(), &list);
+}
+
+/// The interfaces OCaml published for the units [`write_units_for_ocaml`] left in the
+/// directory `TC_UNITS`, against what each checker says of the unit's values, to the
+/// node: which types of a value are one node can be seen by a unit that uses it.
+#[test]
+#[ignore = "reads files of a run of OCaml"]
+fn interfaces_of_ocaml_agree() {
+    let directory = std::env::var("TC_UNITS").expect("TC_UNITS names a directory");
+    let shown: usize = std::env::var("TC_SHOW").map_or(3, |shown| shown.parse().unwrap());
+    let directory = std::path::Path::new(&directory);
+    let read = |name: String| std::fs::read_to_string(directory.join(name)).unwrap();
+    let opens = |word: &str| match word {
+        "1" => vec!["Shapes".to_string()],
+        _ => vec![],
+    };
+    let mut both = Both::new();
+    let (mut same, mut today, mut new) = (0, 0, 0);
+    for line in (read("list.txt".into()) + &read("pairs.txt".into())).lines() {
+        let words: Vec<&str> = line.split(' ').collect();
+        let (name, opened) = (words[0], opens(words[1]));
+        let file = directory.join(format!("{name}.cmi"));
+        if !name.starts_with(['U', 'S']) || !file.exists() {
+            continue;
+        }
+        let mut text = read(format!("{name}.res"));
+        let first = words.get(3).map(|first| format!("{first}."));
+        if let Some(first) = &first {
+            text = text.replace(first, "First.");
+            both.add("First", &read(format!("{first}res")), &opens(words[4]));
+        }
+        let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
+        let cmi = read_cmi(file.to_str().unwrap()).expect("an interface");
+        let cmi = SigReadContext::new(&ctx).read_signature(&cmi.cmi_sign);
+        let cmi = canonical_signature(&ctx, name, &cmi, None, None);
+        let mut ocaml = without_positions(&values_of(&cmi));
+        if let Some(first) = &first {
+            ocaml = ocaml.replace(first, "First.");
+        }
+        let ocaml = Answer::Values(ocaml);
+        let answers = [
+            both.today(&text, &opened),
+            both.new_answer(&text, &opened, Ways::default()),
+        ];
+        let agree = answers.each_ref().map(|answer| *answer == ocaml);
+        same += u32::from(agree == [true, true]);
+        today += u32::from(!agree[0]);
+        new += u32::from(!agree[1]);
+        if !agree[1] && new as usize <= shown {
+            println!(
+                "---- {name} {opened:?}\n{text}ocaml {ocaml:?}\ntoday {:?}\nnew   {:?}",
+                answers[0], answers[1]
+            );
+        }
+        if !agree[0] {
+            println!("today differs: {name}, new differs: {}", !agree[1]);
+        }
+    }
+    println!("{same} as OCaml, today differs in {today}, new in {new}");
+    assert_eq!(new, 0);
 }
 
 // ---------------------------------------------------------------------------
