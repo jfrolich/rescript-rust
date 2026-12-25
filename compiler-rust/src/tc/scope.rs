@@ -441,6 +441,9 @@ pub enum WarningKind {
     /// Warning 20, raised by the walk at an argument of a function that does
     /// not return. (R5b-1)
     UnusedArgument,
+    /// Warning 43, raised by the walk at an argument given with `?` to a
+    /// parameter that is not optional; `a` is its label.
+    NonoptionalLabel,
 }
 
 /// One use of a type of a recursive group while a declaration of that
