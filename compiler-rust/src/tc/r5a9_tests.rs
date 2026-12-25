@@ -7,13 +7,14 @@ use super::bridge::from_old::without_positions;
 use super::canonical::canonical_signature;
 use super::decl_oracle::{
     Group, Library, NewSide, Published, Verdict, generate, generate_abbreviations, generate_mutual,
-    generate_mutual_variants, generate_records, generate_ring, generate_signs, generate_variants,
-    generate_wild, parsed, source, tied_member, todays_answer, unit_of,
+    generate_mutual_variants, generate_optional, generate_records, generate_ring, generate_signs,
+    generate_variants, generate_wild, parsed, source, tied_member, todays_answer,
+    todays_answer_opened, unit_of,
 };
 use super::r5a2b_tests::{LIBRARY, generate_named};
 use super::segment::Segment;
-use super::unit::{Unit, Worker};
-use super::{Stop, steps, walk_oracle};
+use super::unit::{Opens, Unit, Worker};
+use super::{Stop, member_oracle, steps, walk_oracle};
 use crate::cmi::persistent_env::ModuleRegistry;
 use std::sync::Arc;
 
@@ -78,11 +79,12 @@ fn agreed(
 fn generated_units_publish_todays_text() {
     let registry = ModuleRegistry::new();
     let mut side = NewSide::new();
-    let classes: [(&str, &dyn Fn(u64) -> Group); 9] = [
+    let classes: [(&str, &dyn Fn(u64) -> Group); 10] = [
         ("any", &generate),
         ("abbreviations", &generate_abbreviations),
         ("wild", &generate_wild),
         ("records", &generate_records),
+        ("optional fields", &generate_optional),
         ("variants", &generate_variants),
         ("mutual", &generate_mutual),
         ("mutual variants", &generate_mutual_variants),
@@ -114,6 +116,69 @@ fn generated_values_publish_todays_text() {
     }
     println!("values: {agreed} of 5000 published");
     assert!(agreed >= 700, "{agreed}");
+}
+
+/// Units with records, constructors, patterns and `switch`, over a library.
+#[test]
+fn generated_members_publish_todays_text() {
+    let library = Library::new(&[
+        ("Shapes", &member_oracle::library()),
+        ("Again", member_oracle::AGAIN),
+    ]);
+    let mut side = library.worker();
+    // What a match lacks is a warning, and no part of what is published.
+    side.worker.w.assume_total = true;
+    let mut agreed = 0;
+    for seed in 0..3_000 {
+        let case = member_oracle::generate(seed);
+        let text = case.items.text();
+        let opens = match case.opened {
+            true => vec!["Shapes".to_string()],
+            false => vec![],
+        };
+        let (arena, structure) = parsed(&text);
+        let unit = Unit {
+            opens: Opens {
+                nopervasives: true,
+                modules: &opens,
+            },
+            ..unit_of(&arena, &structure)
+        };
+        let Ok(mut checked) = side.worker.check_unit(&unit, &mut side.units) else {
+            continue;
+        };
+        let new = checked.publish(&unit, None);
+        drop(checked);
+        let old = todays_answer_opened(&library.registry, &opens, &text)
+            .unwrap_or_else(|error| panic!("seed {seed}: {text}\n{error}"));
+        assert_same_text(&text, &old, &new);
+        agreed += 1;
+    }
+    println!("members: {agreed} of 3000 published");
+    assert!(agreed >= 500, "{agreed}");
+}
+
+/// The exports of a published unit, every member of one name among them, are
+/// those of the bridge: no canonical text has them.
+#[test]
+fn a_published_unit_exports_what_the_bridge_does() {
+    let text = "type a = {x: int}\ntype b = {x: int, y?: int}\ntype c = P(int) | Q\n\
+                type d = P(string)\ntype e = P\nlet x = 1\nlet x = 2\nexternal q: int = \"%q\"";
+    let library = Library::new(&[("Case", text)]);
+    let (_, old) = &library.segments[0];
+    let new = published(&mut NewSide::new(), text).unwrap();
+    let exports = |segment: &Segment| -> Vec<_> {
+        let items = segment.items.iter();
+        items
+            .map(|item| (segment.text(item.name).to_string(), item.kind, item.payload))
+            .collect()
+    };
+    assert_eq!(exports(&new), exports(old));
+    let flags = |segment: &Segment| -> Vec<_> {
+        let members = segment.members.iter();
+        members.map(|row| (row.tag_or_pos, row.flags)).collect()
+    };
+    assert_eq!(flags(&new), flags(old));
 }
 
 /// Types of other units, by their own path and through aliases.

@@ -144,10 +144,7 @@ impl SignatureIndex {
                     runtime_pos += 1;
                 }
                 SignatureItem::SigModule(id, md, _) => {
-                    if matches!(
-                        md.md_type,
-                        ModuleType::MtyAlias(_, _) | ModuleType::MtyIdent(_)
-                    ) {
+                    if matches!(md.md_type, ModuleType::MtyAlias(..)) {
                         index.alias_modules.push((idx, runtime_pos));
                     }
                     index.modules.insert(
@@ -760,7 +757,7 @@ type FunctorResultSubst = (ModuleType, Option<Rc<super::context::StorePiece>>);
 
 /// Each child module's substituted `Mty_alias`/`Mty_ident` target, whether
 /// it is an alias, by name; `None` for a child with neither.
-type ModuleAliasTargets = HashMap<String, Option<(bool, Arc<Path>)>>;
+type ModuleAliasTargets = HashMap<String, Option<Arc<Path>>>;
 
 #[derive(Debug, Clone)]
 struct StructureComponentTables {
@@ -1163,10 +1160,8 @@ impl QualifiedModuleComponents {
             if take_alias {
                 let (idx, runtime_pos) = *alias_items.next().expect("peeked alias item");
                 if let SignatureItem::SigModule(id, md, _) = &signature[idx]
-                    && let super::decl::ModuleType::MtyAlias(..)
-                    | super::decl::ModuleType::MtyIdent(_) = &md.md_type
+                    && let super::decl::ModuleType::MtyAlias(_, alias_source) = &md.md_type
                 {
-                    let alias_source = md.md_type.ident_or_alias_path().unwrap();
                     // A unit's own signature names a sibling target by its
                     // identifier (`module A = R`); `prefix_idents` puts it
                     // at this path (`O.R`, compiler/ml/env.ml:1369-1410,
@@ -1197,7 +1192,7 @@ impl QualifiedModuleComponents {
                                 ),
                             )
                         }
-                        _ => *alias_source,
+                        _ => **alias_source,
                     };
                     let component_path =
                         ctx.dotted_from_ident(shared_access_path.clone(), *id, runtime_pos as i32);
@@ -1698,27 +1693,22 @@ impl QualifiedModuleComponents {
         }
     }
 
-    /// The target of component module `name` when it is a module alias (or,
-    /// with `include_ident`, a module type path), as forcing its
-    /// `comp_modules` thunk (compiler/ml/env.ml:865-882, 446-448) returns
-    /// it: the raw declaration under this table's `prefix_idents`
+    /// The target of component module `name` when it is a module alias, as
+    /// forcing its `comp_modules` thunk (compiler/ml/env.ml:865-882, 446-448)
+    /// returns it: the raw declaration under this table's `prefix_idents`
     /// substitution. Reading it renames no binder, as `Subst.modtype` on a
     /// path renames none (compiler/ml/subst.ml:345-364).
     pub(crate) fn lookup_module_alias_target(
         &self,
         name: &str,
-        include_ident: bool,
         ctx: &super::context::TypeContext,
     ) -> Option<Arc<Path>> {
         let (_, _, md) = self.lookup_module(name, ctx)?;
-        if !include_ident && !matches!(md.md_type, ModuleType::MtyAlias(..)) {
+        if !matches!(md.md_type, ModuleType::MtyAlias(..)) {
             return None;
         }
         if let Some(cached) = self.tables.module_alias_targets.borrow().get(name) {
-            return cached
-                .as_ref()
-                .filter(|(alias, _)| include_ident || *alias)
-                .map(|(_, target)| target.clone());
+            return cached.clone();
         }
         let target = crate::cmi::persistent_env::substitute_component_module_type_path(
             &md.md_type,
@@ -1727,15 +1717,14 @@ impl QualifiedModuleComponents {
             ctx,
         )
         .and_then(|mty| match mty {
-            ModuleType::MtyAlias(_, target) => Some((true, target)),
-            ModuleType::MtyIdent(target) => Some((false, Arc::new(target))),
+            ModuleType::MtyAlias(_, target) => Some(target),
             _ => None,
         });
         self.tables
             .module_alias_targets
             .borrow_mut()
             .insert(name.to_string(), target.clone());
-        target.map(|(_, target)| target)
+        target
     }
 
     pub(crate) fn lookup_child_components(
@@ -2994,14 +2983,11 @@ impl<'a> Components<'a> {
     pub(crate) fn lookup_module_alias_target(
         self,
         name: &str,
-        include_ident: bool,
         ctx: &super::context::TypeContext,
     ) -> Option<Arc<Path>> {
         match self {
-            Components::World(view) => view.lookup_module_alias_target(name, include_ident),
-            Components::Local(components) => {
-                components.lookup_module_alias_target(name, include_ident, ctx)
-            }
+            Components::World(view) => view.lookup_module_alias_target(name),
+            Components::Local(components) => components.lookup_module_alias_target(name, ctx),
         }
     }
 

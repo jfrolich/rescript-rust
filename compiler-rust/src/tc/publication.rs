@@ -11,7 +11,8 @@
 //! path, is asked here only; an expansion never does.
 
 use super::decl::{
-    ABSTRACT, DeclRow, IMMEDIATE, MEMBER_MUTABLE, PREDEFINED, RECORD, RECORD_ARRAY, VARIANT,
+    ABSTRACT, DeclRow, IMMEDIATE, MEMBER_MUTABLE, MEMBER_OPTIONAL, PREDEFINED, RECORD,
+    RECORD_ARRAY, VARIANT,
 };
 use super::foreign::ForeignTypes;
 use super::graph::{ARROW, CONSTR, Graph, NONE, Param, TUPLE, Ty, VAR};
@@ -781,6 +782,7 @@ impl Declaration<'_> {
                     super::steps::tick();
                     let (name, roots, flags) = member(out, at);
                     let mutable = flags & MEMBER_MUTABLE != 0;
+                    let optional = flags & MEMBER_OPTIONAL != 0;
                     let row = LabelRow {
                         ident: out.binder(name, NONE),
                         runtime_name: NONE,
@@ -788,10 +790,11 @@ impl Declaration<'_> {
                         attributes: out.attributes(&label.pld_attributes),
                         loc: out.loc(label.pld_loc.0),
                         mutable,
-                        optional: false,
+                        optional,
                     };
                     let args = push(&mut out.w.rows.labels, row);
-                    self.member(out, name, args, at, u32::from(mutable), ExportKind::Label);
+                    let flags = u32::from(mutable) | u32::from(optional) << 1;
+                    self.member(out, name, args, at, flags, ExportKind::Label);
                 }
                 let representation = if decl.flags & RECORD_ARRAY != 0 {
                     RecordRepresentationRow::Array

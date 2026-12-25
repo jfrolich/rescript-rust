@@ -1,0 +1,1186 @@
+//! The choice of a constructor or a label (CHECKER_REWRITE.md 10.22, decisions
+//! 96 to 98): which declaration the expected type belongs to, when two types
+//! are one, the member a name stands for, and the members of the types of
+//! other units, translated one at a time. (R5b-2)
+
+use super::decl::{
+    MEMBER_ARGS_SHIFT, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_WARNS, MemberRow, NOT_LOCAL, OPEN,
+    RECORD, VARIANT,
+};
+use super::expand::{ALIAS, DATATYPE, ExpandMode, TypeTable};
+use super::foreign::Named;
+use super::graph::{CONSTR, Graph, NONE, Ty};
+use super::name_table::Name;
+use super::names::{ModuleShape, PathErrorKind, TypeTarget};
+use super::scope::{
+    Binder, BinderKind, Found, Key, Namespace, OPEN_OVERRIDE, ResolvedKind, TableId, UNIT_MASK,
+    Warning, WarningKind,
+};
+use super::segment::{DECL_PRIVATE, DeclarationKind, EXTENSION_PAYLOAD};
+use super::template::RELATIVE;
+use super::walk::typetexp::AnnotState;
+use super::walk::{ErrorKind, Walker};
+use super::{Declined, Stop};
+use crate::parse_arena::LidentIdx;
+use crate::parser::ast::Loc;
+use crate::parser::longident::Longident;
+
+/// What `extract_concrete_typedecl` answers (compiler/ml/ctype.ml:1290-1302):
+/// 8 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Concrete {
+    /// The type as it is written, a type index: what an error names.
+    pub written: u32,
+    /// The first type of its expansions that is a record, a variant or open.
+    pub declaration: u32,
+}
+
+/// The members of a type: 16 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Run {
+    /// Its first row in `Decls::members`; the row of the member at a position
+    /// is that many after it.
+    pub first: u32,
+    pub len: u32,
+    /// For a type of another unit its row in `ForeignTypes::rows`, else
+    /// [`NONE`].
+    pub row: u32,
+    /// `decl::{RECORD, VARIANT, OPEN}`, or [`NOT_LOCAL`] for a type without
+    /// members.
+    pub kind: u8,
+    /// `type_private = Private`.
+    pub private: bool,
+}
+
+const NO_RUN: Run = Run {
+    first: NONE,
+    len: 0,
+    row: NONE,
+    kind: NOT_LOCAL,
+    private: false,
+};
+
+/// The row of a member of another unit that no use has filled. Its name says
+/// so.
+pub const UNFILLED: MemberRow = MemberRow {
+    name: Name(NONE),
+    result: Ty(NONE),
+    types: 0,
+    flags: 0,
+};
+
+/// The members of a type by name: a run of pairs (name, position), sorted. 16
+/// bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+struct Index {
+    /// [`NONE`] when no use has asked for it.
+    start: u32,
+    len: u32,
+    labels: Labels,
+}
+
+/// What a record expression asks of all the labels of its type: 8 bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct Labels {
+    /// How many are not optional.
+    pub mandatory: u32,
+    /// One is mutable.
+    pub mutable: bool,
+}
+
+impl Labels {
+    /// O(1).
+    fn add(&mut self, optional: bool, mutable: bool) {
+        self.mandatory += u32::from(!optional);
+        self.mutable |= mutable;
+    }
+}
+
+const NO_INDEX: Index = Index {
+    start: NONE,
+    len: 0,
+    labels: Labels {
+        mandatory: 0,
+        mutable: false,
+    },
+};
+
+/// Up to this many members of a type of the unit are looked through one by one.
+const SCANNED: u32 = 8;
+
+/// Whether a candidate type fits the labels of a record
+/// (`disambiguate_label_by_ids`, compiler/ml/typecore.ml:1097-1130).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+enum Fit {
+    /// A label is not one of its.
+    No,
+    /// It has them all; in an expression some mandatory one is not written.
+    Labels,
+    Whole,
+}
+
+/// The tables of the choice of members, a part of `Decls`.
+#[derive(Default)]
+pub struct Members {
+    /// By type index: the binder of a type of the unit or a predefined one, and
+    /// the binder of its first member, which the others follow.
+    pub binders: Vec<[u32; 2]>,
+    /// By type index: the run of a type of another unit, once one of its
+    /// members was asked for.
+    runs: Vec<Run>,
+    /// By type index: the index of a type of the unit, in `names`.
+    indexes: Vec<Index>,
+    names: Vec<[u32; 2]>,
+    /// By `ForeignTypes::slot_of`: the index of a declaration of another unit,
+    /// in `foreign_names`. Both are kept for the worker: the names are interned
+    /// once a worker, as `Scopes::import_table` does.
+    foreign_indexes: Vec<Index>,
+    foreign_names: Vec<[u32; 2]>,
+    /// By type index: `generation << 2 | Fit` of the last record it was judged
+    /// for.
+    judged: Vec<u32>,
+    judgement: u32,
+    /// Scratch: the candidates of one name.
+    candidates: Vec<Found>,
+    /// The labels of the last record chosen, in the order written.
+    pub chosen: Vec<u32>,
+    /// Scratch of `Walker::sort_labels`: a position and an index in `chosen`.
+    pub order: Vec<[u32; 2]>,
+    /// The instances of a member's types: scratch of the walk.
+    pub copies: Vec<Ty>,
+    /// The labels of the record being chosen: names, and paths with places.
+    written: Vec<Name>,
+    written_at: Vec<Loc<LidentIdx>>,
+    /// Warning 41 is on: then every candidate of a name is read. By default it
+    /// is not (compiler/ext/bsc_warnings.ml:47). The unit's to set.
+    pub warn_ambiguous: bool,
+    /// What rows of `WarningKind::AmbiguousName` say: a count and the names, a
+    /// count and the type indices, and 1 when it is one warning for a record.
+    pub ambiguous: Vec<u32>,
+}
+
+impl Members {
+    /// The length of every pool but the marks and the scratch.
+    #[cfg(test)]
+    pub fn lengths(&self) -> [usize; 8] {
+        [
+            self.binders.len(),
+            self.runs.len(),
+            self.indexes.len(),
+            self.names.len(),
+            self.foreign_indexes.len(),
+            self.foreign_names.len(),
+            self.judged.len(),
+            self.ambiguous.len(),
+        ]
+    }
+
+    /// Forget the unit; `first` is the number of predefined types. O(1) a pool.
+    /// The pattern names every field.
+    pub fn reset(&mut self, first: u32) {
+        let Members {
+            binders,
+            runs,
+            indexes,
+            names,
+            foreign_indexes: _,
+            foreign_names: _,
+            judged,
+            judgement,
+            candidates,
+            chosen,
+            order,
+            copies,
+            written,
+            written_at,
+            warn_ambiguous,
+            ambiguous,
+        } = self;
+        binders.truncate(first as usize);
+        runs.clear();
+        indexes.clear();
+        names.clear();
+        judged.clear();
+        *judgement = 0;
+        candidates.clear();
+        chosen.clear();
+        order.clear();
+        copies.clear();
+        written.clear();
+        written_at.clear();
+        *warn_ambiguous = false;
+        ambiguous.clear();
+    }
+
+    /// The binders of a type of this worker's own tables. Amortized O(1).
+    pub fn bound(&mut self, type_index: u32, binder: Binder, members: u32) {
+        let at = type_index as usize;
+        if at >= self.binders.len() {
+            self.binders.resize(at + 1, [NONE; 2]);
+        }
+        self.binders[at] = [binder.0, members];
+    }
+}
+
+/// The position of `name` in a sorted index. 1 step a comparison, at most
+/// log2 of the members and one.
+fn search(pairs: &[[u32; 2]], name: Name) -> Option<u32> {
+    let (mut low, mut high) = (0, pairs.len());
+    while low < high {
+        #[cfg(test)]
+        super::steps::tick();
+        let middle = low + (high - low) / 2;
+        match pairs[middle][0].cmp(&name.0) {
+            std::cmp::Ordering::Equal => return Some(pairs[middle][1]),
+            std::cmp::Ordering::Less => low = middle + 1,
+            std::cmp::Ordering::Greater => high = middle,
+        }
+    }
+    None
+}
+
+impl TypeTable {
+    /// `expand_path` (compiler/ml/typecore.ml:810-819): the end of the chain of
+    /// manifests of a type, through private ones and re-exports. Two types
+    /// are one for the choice of a member when their ends are
+    /// (`compare_type_path`, 821). Not while a group is open: its manifests are
+    /// not captured yet.
+    ///
+    /// 1 step a manifest of the chain. No write, no instance.
+    pub fn end_of(&self, g: &mut Graph, mut type_index: u32) -> u32 {
+        debug_assert!(!self.open_group);
+        loop {
+            #[cfg(test)]
+            super::steps::tick();
+            let info = self.info(type_index);
+            if info.flags & ALIAS != 0 {
+                type_index = info.manifest;
+                continue;
+            }
+            if info.manifest == NONE {
+                return type_index;
+            }
+            let manifest = self.manifests[info.manifest as usize];
+            let body = manifest.body.0;
+            let node = if body & RELATIVE != 0 {
+                g.template_nodes[(manifest.template.nodes + (body & !RELATIVE)) as usize]
+            } else {
+                let body = g.repr(Ty(body));
+                g.nodes[body.0 as usize]
+            };
+            if node.tag() != CONSTR {
+                return type_index;
+            }
+            type_index = node.a;
+        }
+    }
+}
+
+impl<'a> Walker<'a> {
+    /// `extract_concrete_typedecl` of a type (compiler/ml/ctype.ml:1290-1302):
+    /// expanded one step at a time until a declaration has members, so a
+    /// re-export stops the walk and a private abbreviation gives `None`.
+    ///
+    /// 1 step a type of the chain, and `Checker::expand_once` for each that is
+    /// an abbreviation.
+    pub fn concrete(&mut self, ty: Ty) -> Option<Concrete> {
+        let c = &mut *self.annot.c;
+        let mut ty = c.g.repr(ty);
+        let mut written = NONE;
+        loop {
+            #[cfg(test)]
+            super::steps::tick();
+            let node = c.g.nodes[ty.0 as usize];
+            if node.tag() != CONSTR {
+                return None;
+            }
+            if written == NONE {
+                written = node.a;
+            }
+            if c.types.info(node.a).flags & DATATYPE != 0 {
+                return Some(Concrete {
+                    written,
+                    declaration: node.a,
+                });
+            }
+            // `Cannot_expand` is `Not_found` (1298).
+            match c.expand_once(ty, ExpandMode::Safe) {
+                Ok(next) if next.0 != NONE => ty = c.g.repr(next),
+                Ok(_) | Err(_) => return None,
+            }
+        }
+    }
+
+    /// Whether two types are one for the choice of a member: the two chains of
+    /// manifests.
+    pub fn same_type(&mut self, left: u32, right: u32) -> bool {
+        let c = &mut *self.annot.c;
+        left == right || c.types.end_of(&mut c.g, left) == c.types.end_of(&mut c.g, right)
+    }
+
+    // ----- The members of a type, by position -----
+
+    /// The members of a type. O(1); the first time for a type of another unit
+    /// one binary search of the unit's foreign types and a fill of 16 bytes a
+    /// member, no step a member.
+    pub fn members_of(&mut self, owner: u32) -> Run {
+        let row = self.decls.row_of(owner);
+        if row.kind != NOT_LOCAL {
+            return Run {
+                first: row.members,
+                len: row.member_len,
+                row: NONE,
+                kind: row.kind,
+                private: row.flags & super::decl::PRIVATE != 0,
+            };
+        }
+        let at = owner as usize;
+        if let Some(&run) = self.decls.uses.runs.get(at)
+            && run.first != NONE
+        {
+            return run;
+        }
+        let rows = &self.annot.st.foreign.rows;
+        let Ok(row) = rows.binary_search_by_key(&owner, |row| row.type_index) else {
+            return NO_RUN;
+        };
+        let named = rows[row];
+        let segment = &*self.annot.scopes.units[named.unit as usize].segment;
+        let declared = segment.type_declarations[named.declaration as usize];
+        let first = self.decls.members.len() as u32;
+        let len = declared.member_len;
+        self.decls.members.resize((first + len) as usize, UNFILLED);
+        let run = Run {
+            first,
+            len,
+            row: row as u32,
+            kind: match declared.kind {
+                DeclarationKind::Abstract => NOT_LOCAL,
+                DeclarationKind::Record => RECORD,
+                DeclarationKind::Variant => VARIANT,
+                DeclarationKind::Open => OPEN,
+            },
+            private: declared.flags & DECL_PRIVATE != 0,
+        };
+        let runs = &mut self.decls.uses.runs;
+        if at >= runs.len() {
+            runs.resize(at + 1, NO_RUN);
+        }
+        runs[at] = run;
+        run
+    }
+
+    /// The member of type `owner` at `position`, its row filled. O(1); the
+    /// first time for a member of another unit `ForeignTypes::member`.
+    pub fn member(&mut self, owner: u32, position: u32) -> Result<u32, Stop> {
+        let run = self.members_of(owner);
+        debug_assert!(position < run.len);
+        let at = run.first + position;
+        if self.decls.members[at as usize].name.0 == NONE {
+            let annot = &mut self.annot;
+            let AnnotState {
+                declared, foreign, ..
+            } = &mut *annot.st;
+            let row = foreign.rows[run.row as usize];
+            let types = &mut self.decls.types;
+            let filled = foreign
+                .member(
+                    annot.c,
+                    declared,
+                    annot.scopes,
+                    annot.units,
+                    row,
+                    position,
+                    types,
+                )
+                .map_err(Stop::Declined)?;
+            self.decls.members[at as usize] = filled;
+        }
+        Ok(at)
+    }
+
+    /// The type a member belongs to, and its position there. O(1).
+    pub fn owner(&mut self, member: u32) -> (u32, u32) {
+        let result = self.decls.members[member as usize].result;
+        let owner = self.node_of(result).a;
+        (owner, member - self.members_of(owner).first)
+    }
+
+    /// How many arguments the constructor of `owner` at `position` has, used or
+    /// not. O(1).
+    pub fn arity(&mut self, owner: u32, position: u32) -> u32 {
+        let run = self.members_of(owner);
+        let member = self.decls.members[(run.first + position) as usize];
+        if member.name.0 != NONE {
+            return member.flags >> MEMBER_ARGS_SHIFT;
+        }
+        let row = self.annot.st.foreign.rows[run.row as usize];
+        let segment = &*self.annot.scopes.units[row.unit as usize].segment;
+        row.arity(segment, position)
+    }
+
+    /// The name of the member of `owner` at `position`, used or not. One
+    /// `NameTable::intern` for one of another unit that is not.
+    pub fn member_name(&mut self, owner: u32, position: u32) -> Name {
+        let run = self.members_of(owner);
+        let name = self.decls.members[(run.first + position) as usize].name;
+        if name.0 != NONE {
+            return name;
+        }
+        let row = self.annot.st.foreign.rows[run.row as usize];
+        let scopes = &mut *self.annot.scopes;
+        let segment = &*scopes.units[row.unit as usize].segment;
+        let declared = segment.type_declarations[row.declaration as usize];
+        let member = segment.members[(declared.members + position) as usize];
+        scopes.names.intern(segment.text(member.name))
+    }
+
+    // ----- By name -----
+
+    /// The index by name of a type's members, made the first time: 1 step a
+    /// member and a sort, once a unit for a type of the unit and once a WORKER
+    /// for one of another, whose names are interned then.
+    fn index(&mut self, owner: u32, run: Run) -> (Index, bool) {
+        let uses = &mut self.decls.uses;
+        let foreign = run.row != NONE;
+        let slot = if foreign {
+            let st = &*self.annot.st;
+            st.foreign.slot_of(st.foreign.rows[run.row as usize])
+        } else {
+            owner as usize
+        };
+        let (indexes, pairs) = if foreign {
+            (&mut uses.foreign_indexes, &mut uses.foreign_names)
+        } else {
+            (&mut uses.indexes, &mut uses.names)
+        };
+        if slot >= indexes.len() {
+            indexes.resize(slot + 1, NO_INDEX);
+        }
+        if indexes[slot].start != NONE {
+            return (indexes[slot], foreign);
+        }
+        let start = pairs.len();
+        let mut labels = Labels::default();
+        if foreign {
+            let row = self.annot.st.foreign.rows[run.row as usize];
+            let scopes = &mut *self.annot.scopes;
+            let segment = &*scopes.units[row.unit as usize].segment;
+            let first = segment.type_declarations[row.declaration as usize].members as usize;
+            for (position, member) in segment.members[first..first + run.len as usize]
+                .iter()
+                .enumerate()
+            {
+                #[cfg(test)]
+                super::steps::tick();
+                let name = scopes.names.intern(segment.text(member.name));
+                pairs.push([name.0, position as u32]);
+                // Bits 0 and 1 of a label's flags (bridge/from_old.rs).
+                labels.add(member.flags & 2 != 0, member.flags & 1 != 0);
+            }
+        } else {
+            let members = run.first as usize..(run.first + run.len) as usize;
+            for (position, member) in self.decls.members[members].iter().enumerate() {
+                #[cfg(test)]
+                super::steps::tick();
+                pairs.push([member.name.0, position as u32]);
+                labels.add(
+                    member.flags & MEMBER_OPTIONAL != 0,
+                    member.flags & MEMBER_MUTABLE != 0,
+                );
+            }
+        }
+        pairs[start..].sort_unstable();
+        indexes[slot] = Index {
+            start: start as u32,
+            len: run.len,
+            labels,
+        };
+        (indexes[slot], foreign)
+    }
+
+    /// The position of the member `name` of type `owner`. At most 8 steps for a
+    /// small type of the unit, else [`Walker::index`] once and log2 of the
+    /// members.
+    fn position(&mut self, owner: u32, name: Name) -> Option<u32> {
+        let run = self.members_of(owner);
+        if run.row == NONE && run.len <= SCANNED {
+            let members = run.first as usize..(run.first + run.len) as usize;
+            return self.decls.members[members]
+                .iter()
+                .position(|member| {
+                    #[cfg(test)]
+                    super::steps::tick();
+                    member.name == name
+                })
+                .map(|position| position as u32);
+        }
+        let (index, foreign) = self.index(owner, run);
+        let pairs = index.start as usize..(index.start + index.len) as usize;
+        let uses = &self.decls.uses;
+        search(
+            if foreign {
+                &uses.foreign_names[pairs]
+            } else {
+                &uses.names[pairs]
+            },
+            name,
+        )
+    }
+
+    /// What all labels of the record `owner` are together. O(1) after
+    /// [`Walker::index`], at most 8 loads for a small type of the unit.
+    pub fn all_labels(&mut self, owner: u32) -> Labels {
+        let run = self.members_of(owner);
+        if run.row == NONE && run.len <= SCANNED {
+            let members = run.first as usize..(run.first + run.len) as usize;
+            let mut labels = Labels::default();
+            for member in &self.decls.members[members] {
+                labels.add(
+                    member.flags & MEMBER_OPTIONAL != 0,
+                    member.flags & MEMBER_MUTABLE != 0,
+                );
+            }
+            return labels;
+        }
+        self.index(owner, run).0.labels
+    }
+
+    // ----- What a written name stands for -----
+
+    /// The name of a member and, for a path, the module it is read from, whose
+    /// modules are then used at `lid.loc` and stay in `AnnotState::modules`
+    /// (`lookup_all_simple`, compiler/ml/env.ml:1165-1182). A module that is not
+    /// there is an error.
+    ///
+    /// O(1), and for a path 1 step a component and `Scopes::lookup_path`.
+    fn member_path(
+        &mut self,
+        lid: &Longident,
+        qualifier: Option<&Longident>,
+        loc: u32,
+    ) -> Result<(Name, Option<TableId>), Stop> {
+        let (prefix, last) = match lid {
+            Longident::Lident(last) => (qualifier, *last),
+            Longident::Ldot(prefix, last) => (Some(&**prefix), *last),
+            Longident::Lapply(..) => return Err(Stop::Declined(Declined::FunctorApplication)),
+        };
+        let name = self.name(last);
+        self.annot.st.modules.clear();
+        let Some(mut rest) = prefix else {
+            return Ok((name, None));
+        };
+        self.annot.st.path.clear();
+        loop {
+            #[cfg(test)]
+            super::steps::tick();
+            let (component, before) = match rest {
+                Longident::Lident(text) => (*text, None),
+                Longident::Ldot(before, text) => (*text, Some(&**before)),
+                Longident::Lapply(..) => return Err(Stop::Declined(Declined::FunctorApplication)),
+            };
+            let component = self.name(component);
+            self.annot.st.path.push(component);
+            match before {
+                Some(before) => rest = before,
+                None => break,
+            }
+        }
+        let annot = &mut self.annot;
+        let AnnotState { path, modules, .. } = &mut *annot.st;
+        path.reverse();
+        let shape = annot
+            .scopes
+            .lookup_path(Namespace::Module, path, modules, annot.units)
+            .and_then(|found| {
+                modules.push(found);
+                annot.scopes.module_shape(found.item, annot.units)
+            });
+        match shape {
+            Ok(ModuleShape::Structure(table)) => {
+                annot.scopes.use_modules(modules, path, loc);
+                Ok((name, Some(table)))
+            }
+            Ok(ModuleShape::Abstract(_)) => Err(Stop::Declined(Declined::AbstractModule)),
+            Ok(ModuleShape::Functor) => {
+                Err(self.refuse(ErrorKind::UnboundModule, loc, PathErrorKind::Functor as u32))
+            }
+            Err(error) => Err(match error.kind {
+                PathErrorKind::Abstract
+                | PathErrorKind::Application
+                | PathErrorKind::Unsupported => {
+                    Stop::Declined(super::foreign::declined(error.kind))
+                }
+                PathErrorKind::Unbound
+                | PathErrorKind::UnboundModule
+                | PathErrorKind::Functor
+                | PathErrorKind::MissingAlias
+                | PathErrorKind::RecursiveModule => {
+                    self.refuse(ErrorKind::UnboundModule, loc, error.kind as u32)
+                }
+            }),
+        }
+    }
+
+    /// The type and the position of what a candidate names, the type entered
+    /// in the unit with the spelling it is reached by: a member read through a
+    /// module alias belongs to the alias's type (`Mid.B.A` is a `Mid.B.t`). An
+    /// exception declines. (R5b-6)
+    ///
+    /// O(1) for a member of the unit, else a binary search of the unit's
+    /// declarations, `ForeignTypes::module_spelling` and
+    /// `ForeignTypes::enter`.
+    fn resolve(&mut self, found: Found) -> Result<(u32, u32), Stop> {
+        let annot = &mut self.annot;
+        match found.item.kind() {
+            ResolvedKind::Binder(binder) => {
+                let at = binder.0 as usize;
+                match annot.scopes.binders.kind[at] {
+                    BinderKind::Constructor | BinderKind::Label => {
+                        let member = annot.scopes.binders.payload[at];
+                        Ok(self.owner(member))
+                    }
+                    BinderKind::Extension => Err(Stop::Declined(Declined::Exception)),
+                    BinderKind::Let
+                    | BinderKind::Variable
+                    | BinderKind::Alias
+                    | BinderKind::External
+                    | BinderKind::Type
+                    | BinderKind::Module
+                    | BinderKind::ModuleAlias
+                    | BinderKind::FunctorParameter
+                    | BinderKind::ModuleType => unreachable!("{NOT_A_MEMBER}"),
+                }
+            }
+            ResolvedKind::Import(row) => {
+                let unit = annot.scopes.imported_members[row as usize].origin & UNIT_MASK;
+                let (segment, item) = annot.scopes.item(row);
+                let member = item.payload;
+                if member & EXTENSION_PAYLOAD != 0 {
+                    return Err(Stop::Declined(Declined::Exception));
+                }
+                // The runs of the declarations are in their order; one without
+                // members starts where the next one does and comes before it.
+                let after = segment
+                    .type_declarations
+                    .partition_point(|declared| declared.members <= member);
+                let declaration = after as u32 - 1;
+                let first = segment.type_declarations[declaration as usize].members;
+                let AnnotState {
+                    declared,
+                    foreign,
+                    modules,
+                    ..
+                } = &mut *annot.st;
+                let spelling =
+                    foreign.module_spelling(annot.scopes, annot.units, modules, found.layer);
+                let named = Named {
+                    target: TypeTarget::Declared { unit, declaration },
+                    spelling,
+                };
+                let owner = foreign
+                    .enter(annot.c, declared, annot.scopes, annot.units, named)
+                    .map_err(Stop::Declined)?;
+                Ok((owner, member - first))
+            }
+            ResolvedKind::Unit(_) => unreachable!("{NOT_A_MEMBER}"),
+        }
+    }
+
+    /// The uses of a member found in scope or by a path
+    /// (`lookup_all_constructors`, compiler/ml/env.ml:1295-1303): the open it came
+    /// through, with warning 45 when what the open hides belongs to another
+    /// type (`check_shadowing`, 415-418).
+    fn use_member(&mut self, found: Found, key: Key, owner: u32, loc: u32) -> Result<(), Stop> {
+        if let Some(hidden) = self.annot.scopes.use_found(found, key, loc) {
+            let (other, _) = self.resolve(hidden)?;
+            if !self.same_type(owner, other) {
+                self.annot.scopes.shadows(found.layer, key);
+            }
+        }
+        self.use_type(owner);
+        Ok(())
+    }
+
+    /// `mark_type_used` of a type (compiler/ml/env.ml:1222): one of the unit is
+    /// used. At most 1 step.
+    fn use_type(&mut self, owner: u32) {
+        if let Some(&[binder, _]) = self.decls.uses.binders.get(owner as usize)
+            && binder != NONE
+        {
+            self.annot.scopes.mark_type(Binder(binder));
+        }
+    }
+
+    /// A member of known type that is in scope through an open which can still
+    /// say something, an unused open or one that hides a name
+    /// (compiler/ml/typecore.ml:1005-1010, 1035): the innermost candidate of the type
+    /// is used, a re-export of it too, and answered. `None` when nothing was
+    /// opened that way: then nothing tells a member in scope from one that is
+    /// not, for there is no warning 40 (compiler/ext/warnings.ml).
+    ///
+    /// Cost: 2 loads an open layer; when one can say something, a
+    /// `Scopes::search` a layer younger than the type, and the members of the name
+    /// in it.
+    fn opened(&mut self, key: Key, owner: u32, loc: u32) -> Result<Option<(u32, u32)>, Stop> {
+        let scopes = &*self.annot.scopes;
+        let first = scopes.scopes[scopes.current as usize].opens;
+        let mut layer = first;
+        while layer != NONE && scopes.opens[layer as usize].flags & OPEN_OVERRIDE != 0 {
+            layer = scopes.layers[layer as usize].older;
+        }
+        if layer == NONE {
+            return Ok(None);
+        }
+        let bound = self.decls.uses.binders.get(owner as usize);
+        let bound = bound.map_or(NONE, |binders| binders[1]);
+        layer = first;
+        while layer != NONE {
+            let row = self.annot.scopes.layers[layer as usize];
+            if bound != NONE && row.mark <= bound {
+                break;
+            }
+            let mut found = std::mem::take(&mut self.decls.uses.candidates);
+            found.clear();
+            self.annot.scopes.candidates_in(row.table, key, &mut found);
+            let mut answer = None;
+            for candidate in &found {
+                let candidate = Found {
+                    layer,
+                    ..*candidate
+                };
+                let (other, position) = self.resolve(candidate)?;
+                if self.same_type(owner, other) {
+                    self.use_member(candidate, key, other, loc)?;
+                    answer = Some((other, position));
+                    break;
+                }
+            }
+            self.decls.uses.candidates = found;
+            if answer.is_some() {
+                return Ok(answer);
+            }
+            layer = row.older;
+        }
+        Ok(None)
+    }
+
+    /// `Name_choice.disambiguate` with the expected type known
+    /// (compiler/ml/typecore.ml:1032-1061): the member of the declaration, or of a
+    /// re-export of it. A path is looked up in its module only.
+    ///
+    /// Unqualified: [`Walker::position`] and [`Walker::opened`], whatever the
+    /// number of types that have a member of the name. By a path: 1 step a
+    /// member of the name in the module.
+    fn of_type(
+        &mut self,
+        key: Key,
+        table: Option<TableId>,
+        known: Concrete,
+        loc: u32,
+    ) -> Result<(u32, u32), Stop> {
+        let owner = known.declaration;
+        let Some(table) = table else {
+            let Some(position) = self.position(owner, key.name()) else {
+                // `lookup_from_type` (978-990).
+                self.use_type(owner);
+                return Err(self.refuse(ErrorKind::WrongName, loc, key.0));
+            };
+            if let Some(opened) = self.opened(key, owner, loc)? {
+                return Ok(opened);
+            }
+            self.use_type(owner);
+            return Ok((owner, position));
+        };
+        let mut found = std::mem::take(&mut self.decls.uses.candidates);
+        found.clear();
+        self.annot.scopes.candidates_in(table, key, &mut found);
+        let mut answer = None;
+        for &candidate in &found {
+            let (other, position) = self.resolve(candidate)?;
+            if self.same_type(owner, other) {
+                self.use_member(candidate, key, other, loc)?;
+                answer = Some((other, position));
+                break;
+            }
+        }
+        let none = found.is_empty();
+        self.decls.uses.candidates = found;
+        match answer {
+            Some(answer) => Ok(answer),
+            None if none => Err(self.unbound(key, loc)),
+            None => Err(self.refuse(ErrorKind::NameTypeMismatch, loc, key.0)),
+        }
+    }
+
+    /// `unbound_constructor_error`, `unbound_label_error`. O(1).
+    #[cold]
+    fn unbound(&mut self, key: Key, loc: u32) -> Stop {
+        let kind = if key.namespace() == Namespace::Label as u32 {
+            ErrorKind::UnboundLabel
+        } else {
+            ErrorKind::UnboundConstructor
+        };
+        self.refuse(kind, loc, key.0)
+    }
+
+    /// Every candidate of a name, innermost first, into `Members::candidates`:
+    /// of the scope, or of a module. 1 step a candidate, `Scopes::candidates`.
+    fn collect(&mut self, key: Key, table: Option<TableId>) {
+        let found = &mut self.decls.uses.candidates;
+        found.clear();
+        match table {
+            Some(table) => self.annot.scopes.candidates_in(table, key, found),
+            None => self.annot.scopes.candidates(key, found),
+        }
+    }
+
+    /// `Constructor.disambiguate` for a pattern or an expression
+    /// (compiler/ml/typecore.ml:1534-1556, 4680-4690), and the member filled. `usage`
+    /// is `scope::PATTERN` or `scope::POSITIVE`; `expected` can be `Ty(NONE)`.
+    /// `loc` is the node's, where a deprecated constructor is reported
+    /// (1559, 4691).
+    ///
+    /// Without a known type the first candidate is taken, one `Scopes::find`;
+    /// the others are read when warning 41 is on.
+    pub fn constructor(
+        &mut self,
+        lid: &Loc<LidentIdx>,
+        expected: Ty,
+        usage: u8,
+        loc: u32,
+    ) -> Result<u32, Stop> {
+        let known = match expected.0 {
+            NONE => None,
+            _ => self.concrete(expected),
+        };
+        // `extract_concrete_variant` (424-428).
+        let known = match known {
+            Some(known) => match self.members_of(known.declaration).kind {
+                VARIANT => Some(known),
+                OPEN => return Err(Stop::Declined(Declined::ExtensibleType)),
+                _ => None,
+            },
+            None => None,
+        };
+        let path = self.annot.arena.get_longident(lid.txt);
+        let (name, table) = self.member_path(path, None, lid.loc.0)?;
+        let key = Key::new(name, Namespace::Constructor);
+        let (owner, position) = match known {
+            Some(known) => self.of_type(key, table, known, lid.loc.0)?,
+            None => self.first(key, table, lid.loc.0)?,
+        };
+        let member = self.member(owner, position)?;
+        if let Some(&[_, first]) = self.decls.uses.binders.get(owner as usize)
+            && first != NONE
+        {
+            self.annot.scopes.mark(Binder(first + position), usage);
+        }
+        if self.decls.members[member as usize].flags & MEMBER_WARNS != 0 {
+            self.annot.scopes.warnings.push(Warning {
+                kind: WarningKind::DeprecatedMember,
+                loc,
+                a: member,
+                b: 0,
+            });
+        }
+        Ok(member)
+    }
+
+    /// `disambiguate` without a known type (1018-1030) and no other labels to
+    /// go by.
+    fn first(&mut self, key: Key, table: Option<TableId>, loc: u32) -> Result<(u32, u32), Stop> {
+        let ambiguous = self.decls.uses.warn_ambiguous;
+        let found = if table.is_none() && !ambiguous {
+            self.annot.scopes.find(key)
+        } else {
+            self.collect(key, table);
+            self.decls.uses.candidates.first().copied()
+        };
+        let Some(found) = found else {
+            return Err(self.unbound(key, loc));
+        };
+        let (owner, position) = self.resolve(found)?;
+        if ambiguous {
+            let row = self.other_types(owner, 0, Fit::No)?;
+            self.warn_ambiguous(&[key.name()], row, loc, false);
+        }
+        self.use_member(found, key, owner, loc)?;
+        Ok((owner, position))
+    }
+
+    /// `ambiguous_types` (compiler/ml/typecore.ml:996-1003): the types of the
+    /// candidates collected that fit at least `fit`, `owner` first and each
+    /// once, as a run of `Members::chosen` from the answer on; empty when there is
+    /// one. Only when warning 41 is on. 1 step a candidate and type found
+    /// before it, as in OCaml.
+    fn other_types(&mut self, owner: u32, written: usize, fit: Fit) -> Result<usize, Stop> {
+        let start = self.decls.uses.chosen.len();
+        self.decls.uses.chosen.push(owner);
+        let mut at = 1;
+        while let Some(&found) = self.decls.uses.candidates.get(at) {
+            at += 1;
+            let (other, _) = self.resolve(found)?;
+            if fit != Fit::No && self.fit(other, written, fit == Fit::Whole)? < fit {
+                continue;
+            }
+            let end = self.decls.uses.chosen.len();
+            if !(start..end).any(|at| self.same_type(self.decls.uses.chosen[at], other)) {
+                self.decls.uses.chosen.push(other);
+            }
+        }
+        if self.decls.uses.chosen.len() == start + 1 {
+            self.decls.uses.chosen.truncate(start);
+        }
+        Ok(start)
+    }
+
+    /// Warning 41 of `names` for the types from `types` on in
+    /// `Members::chosen`, which are taken off; none when there are none.
+    fn warn_ambiguous(&mut self, names: &[Name], types: usize, loc: u32, record: bool) {
+        let uses = &mut self.decls.uses;
+        if uses.chosen.len() == types {
+            return;
+        }
+        let a = uses.ambiguous.len() as u32;
+        uses.ambiguous.push(names.len() as u32);
+        uses.ambiguous.extend(names.iter().map(|name| name.0));
+        uses.ambiguous.push((uses.chosen.len() - types) as u32);
+        uses.ambiguous.extend_from_slice(&uses.chosen[types..]);
+        uses.ambiguous.push(u32::from(record));
+        uses.chosen.truncate(types);
+        self.annot.scopes.warnings.push(Warning {
+            kind: WarningKind::AmbiguousName,
+            loc,
+            a,
+            b: 0,
+        });
+    }
+
+    /// Whether the record `owner` has every label of the record being chosen
+    /// (`Members::written` from `written` on) and, when it is `closed`, whether
+    /// every mandatory one is written (compiler/ml/typecore.ml:1097-1115). The answer
+    /// is kept for the record. O(1), the first time one [`Walker::position`] a
+    /// label.
+    fn fit(&mut self, owner: u32, written: usize, closed: bool) -> Result<Fit, Stop> {
+        let at = owner as usize;
+        let uses = &mut self.decls.uses;
+        if at >= uses.judged.len() {
+            uses.judged.resize(at + 1, 0);
+        }
+        if uses.judged[at] >> 2 == uses.judgement {
+            return Ok(match uses.judged[at] & 3 {
+                0 => Fit::No,
+                1 => Fit::Labels,
+                _ => Fit::Whole,
+            });
+        }
+        let count = self.decls.uses.written.len() - written;
+        let mut fit = Fit::Whole;
+        for label in written..self.decls.uses.written.len() {
+            let name = self.decls.uses.written[label];
+            if self.position(owner, name).is_none() {
+                fit = Fit::No;
+                break;
+            }
+        }
+        if fit == Fit::Whole && closed {
+            let mandatory = self.all_labels(owner).mandatory;
+            let len = self.members_of(owner).len;
+            let whole = if mandatory == len {
+                count as u32 == len
+            } else {
+                count as u32 >= mandatory
+            };
+            if !whole {
+                fit = Fit::Labels;
+            }
+        }
+        let uses = &mut self.decls.uses;
+        uses.judged[at] = uses.judgement << 2 | fit as u32;
+        Ok(fit)
+    }
+
+    /// The labels of a record expression or pattern
+    /// (`disambiguate_record_elem_list`, compiler/ml/typecore.ml:1132-1184, with the
+    /// qualifier of `type_record_elem_list`, 1210-1223): the members are
+    /// `Members::chosen`, in the order written. `closed` is a record expression
+    /// without a spread; `known` the declaration of the record's type.
+    ///
+    /// Known: [`Walker::of_type`] a label. Else the candidates of the first
+    /// label are walked, innermost first, until a type fits; the other labels
+    /// are looked up in that type, by name, when they have the same qualifier.
+    pub fn labels(
+        &mut self,
+        lids: impl Iterator<Item = Loc<LidentIdx>>,
+        known: Option<Concrete>,
+        closed: bool,
+        loc: u32,
+    ) -> Result<(), Stop> {
+        let arena = self.annot.arena;
+        self.decls.uses.chosen.clear();
+        let first = self.decls.uses.written.len();
+        let mut qualifier = None;
+        let mut uniform = true;
+        for lid in lids {
+            #[cfg(test)]
+            super::steps::tick();
+            let last = match arena.get_longident(lid.txt) {
+                Longident::Lident(last) => *last,
+                Longident::Ldot(prefix, last) => {
+                    // Two paths can be one path; asking costs more than looking
+                    // each of the labels up.
+                    uniform = uniform && qualifier.is_none();
+                    qualifier.get_or_insert(&**prefix);
+                    *last
+                }
+                Longident::Lapply(..) => {
+                    return Err(Stop::Declined(Declined::FunctorApplication));
+                }
+            };
+            let name = self.name(last);
+            self.decls.uses.written.push(name);
+            self.decls.uses.written_at.push(lid);
+        }
+        self.decls.uses.judgement += 1;
+        let count = self.decls.uses.written.len() - first;
+        let mut fitting = None;
+        let mut ambiguous = Vec::new();
+        for at in first..first + count {
+            #[cfg(test)]
+            super::steps::tick();
+            let lid = self.decls.uses.written_at[at];
+            let place = lid.loc.0;
+            let name = self.decls.uses.written[at];
+            let key = Key::new(name, Namespace::Label);
+            if let Some(owner) = fitting {
+                // The type that fits the first label is, for a label with the
+                // same qualifier, the innermost that fits too.
+                let position = self.position(owner, name).expect("it has every label");
+                let (owner, position) = match self.opened(key, owner, place)? {
+                    Some(opened) => opened,
+                    None => (owner, position),
+                };
+                let member = self.member(owner, position)?;
+                self.decls.uses.chosen.push(member);
+                continue;
+            }
+            let (_, table) = self.member_path(arena.get_longident(lid.txt), qualifier, place)?;
+            if let Some(known) = known {
+                let (owner, position) = self.of_type(key, table, known, place)?;
+                let member = self.member(owner, position)?;
+                self.decls.uses.chosen.push(member);
+                continue;
+            }
+            self.collect(key, table);
+            let (mut best, mut fit) = (0, Fit::No);
+            for candidate in 0..self.decls.uses.candidates.len() {
+                let found = self.decls.uses.candidates[candidate];
+                let (owner, _) = self.resolve(found)?;
+                let this = self.fit(owner, first, closed)?;
+                if this > fit {
+                    (best, fit) = (candidate, this);
+                }
+                if fit == Fit::Whole {
+                    break;
+                }
+            }
+            let Some(&found) = self.decls.uses.candidates.get(best) else {
+                return Err(self.unbound(key, place));
+            };
+            let (owner, position) = self.resolve(found)?;
+            if fit == Fit::Whole {
+                if self.decls.uses.warn_ambiguous {
+                    // The candidates up to the best one do not fit.
+                    self.decls.uses.candidates.drain(..best);
+                    let types = self.other_types(owner, first, Fit::Whole)?;
+                    if self.decls.uses.chosen.len() > types {
+                        let types = self.decls.uses.chosen.split_off(types);
+                        ambiguous.push((name, types));
+                    }
+                }
+                self.use_member(found, key, owner, place)?;
+                if uniform && !self.decls.uses.warn_ambiguous {
+                    fitting = Some(owner);
+                }
+            }
+            let member = self.member(owner, position)?;
+            self.decls.uses.chosen.push(member);
+        }
+        self.decls.uses.written.truncate(first);
+        self.decls.uses.written_at.truncate(first);
+        if !ambiguous.is_empty() {
+            self.ambiguous_record(ambiguous, loc);
+        }
+        Ok(())
+    }
+
+    /// Warning 41 of a record, once when all its labels belong to one type
+    /// (1165-1183). Only when the warning is on.
+    #[cold]
+    fn ambiguous_record(&mut self, ambiguous: Vec<(Name, Vec<u32>)>, loc: u32) {
+        let chosen = self.decls.uses.chosen.clone();
+        let mut owners = chosen.iter().map(|&member| self.owner(member).0);
+        let first = owners.next().expect("an ambiguous label");
+        let owners: Vec<u32> = owners.collect();
+        let types = self.decls.uses.chosen.len();
+        if owners.iter().all(|&owner| self.same_type(first, owner)) {
+            let names: Vec<Name> = ambiguous.iter().map(|row| row.0).collect();
+            self.decls.uses.chosen.extend_from_slice(&ambiguous[0].1);
+            self.warn_ambiguous(&names, types, loc, true);
+        } else {
+            for (name, others) in ambiguous {
+                self.decls.uses.chosen.extend_from_slice(&others);
+                self.warn_ambiguous(&[name], types, loc, false);
+            }
+        }
+    }
+
+    /// The label of a field read or assigned (`type_label_access`,
+    /// compiler/ml/typecore.ml:4246-4274, without the record): the member, and whether
+    /// the type of the record was known.
+    pub fn label(&mut self, lid: &Loc<LidentIdx>, record: Ty) -> Result<(u32, bool), Stop> {
+        let known = match self.concrete(record) {
+            Some(known) if self.members_of(known.declaration).kind == RECORD => Some(known),
+            Some(_) | None => None,
+        };
+        let path = self.annot.arena.get_longident(lid.txt);
+        let (name, table) = self.member_path(path, None, lid.loc.0)?;
+        let key = Key::new(name, Namespace::Label);
+        let (owner, position) = match known {
+            Some(known) => self.of_type(key, table, known, lid.loc.0)?,
+            None => self.first(key, table, lid.loc.0)?,
+        };
+        Ok((self.member(owner, position)?, known.is_some()))
+    }
+}
+
+/// Why no other binder is met: the key is one of constructors or of labels.
+const NOT_A_MEMBER: &str = "a name of a constructor or a label is one";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes() {
+        assert_eq!(std::mem::size_of::<Concrete>(), 8);
+        assert_eq!(std::mem::size_of::<Run>(), 16);
+        assert_eq!(std::mem::size_of::<Index>(), 16);
+    }
+
+    #[test]
+    fn an_index_finds_each_of_its_names() {
+        let pairs: Vec<[u32; 2]> = (0..100).map(|at| [at * 2, 99 - at]).collect();
+        for name in 0..200 {
+            let found = (name % 2 == 0).then_some(99 - name / 2);
+            assert_eq!(search(&pairs, Name(name)), found);
+        }
+        assert_eq!(search(&[], Name(1)), None);
+    }
+}

@@ -18,15 +18,8 @@ pub enum Declined {
     Expression,
     /// A value of another unit, or one named by a path. (R5b-1)
     ForeignValue,
-    /// `switch`, and the patterns `P as x`, `P | Q`, a constant, an interval.
-    /// (R5b-2)
-    Match,
-    /// A constructor, built or matched. (R5b-2)
-    Constructor,
-    /// A record, a field read or written, a record pattern. (R5b-2)
-    RecordExpression,
-    /// A tuple or an array, built or matched. (R5b-2)
-    Collection,
+    /// `{a, ...R.t as rest}`, a record pattern that binds the rest.
+    RecordRest,
     /// A label, at a parameter or in a call, and a partial application. (R5b-3)
     Labels,
     /// JSX, and a component. (R5b-3)
@@ -110,8 +103,6 @@ pub enum Declined {
     ExpansionLimit,
     /// `@as("name")` on a field. (R6e)
     RecordAttribute,
-    /// `x?: t`. (R6e)
-    OptionalField,
     /// `@deprecated` on a type: each use of it warns. (R5b)
     DeprecatedType,
     /// `@notUndefined`, `@instanceOf` or `@typeOf` on a type, and the
@@ -212,7 +203,11 @@ pub(crate) mod foreign;
 // allowance is for what a later slice reads first; the slice that owns a file
 // takes it off.
 #[allow(dead_code)]
+pub(crate) mod members;
+#[allow(dead_code)]
 pub(crate) mod pattern;
+#[allow(dead_code)]
+pub(crate) mod possible;
 #[allow(dead_code)]
 pub(crate) mod exhaust;
 mod generalize;
@@ -238,6 +233,11 @@ mod unit_tests;
 mod walk_oracle;
 #[cfg(test)]
 mod walk_tests;
+// The same for constructors, records, patterns and `switch`. (R5b-2)
+#[cfg(test)]
+mod member_oracle;
+#[cfg(test)]
+mod member_tests;
 #[cfg(test)]
 mod driver_tests;
 #[cfg(test)]

@@ -298,9 +298,6 @@ fn unbuilt(arena: &ParseArena, declaration: &TypeDeclaration) -> Result<(), Decl
                 if label.pld_runtime_name.is_some() {
                     return Err(Declined::RecordAttribute);
                 }
-                if label.pld_optional {
-                    return Err(Declined::OptionalField);
-                }
             }
         }
     }
