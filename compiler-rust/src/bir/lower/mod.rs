@@ -192,8 +192,9 @@ pub trait ProbeRules {
     /// is entered next is below the node given back, so no short circuit is
     /// passed over twice.
     fn source_node(&self, _cx: Cx, node: NodeId) -> NodeId { node }
-    /// O(1): observe source entry for symbolic label scheduling.
-    fn source_enter(&mut self, _cx: Cx, _node: NodeId) {}
+    /// O(1): observe source entry for symbolic label scheduling. `passed`:
+    /// `source_node` gave this node for a short circuit around it.
+    fn source_enter(&mut self, _cx: Cx, _node: NodeId, _passed: bool) {}
     /// O(arity): compose symbolic events after one completed lowering.
     fn source_leave(&mut self, _output: &Probed<Self::Js>) {}
     /// K1: C:1529 compile_expr; inspect and lower a source node exactly once.
@@ -277,8 +278,9 @@ impl<R, B: js::Js> SourceProbe<R, B> {
                 ProbeWork::EnterChild(..) => unreachable!("resolved child context"),
                 ProbeWork::Enter(cx, node) => {
                     self.steps += 1;
-                    let node = rules.source_node(cx, node);
-                    rules.source_enter(cx, node);
+                    let entered = node;
+                    let node = rules.source_node(cx, entered);
+                    rules.source_enter(cx, node, node != entered);
                     match rules.enter(cx, node)? {
                         ProbePlan::Ready(value) => { rules.source_leave(&value); values.push(value); },
                         ProbePlan::Children(resume) => {
@@ -1180,7 +1182,8 @@ impl<B: js_stmt::JsStmt> ProbeRules for State<'_, B> {
         }
         node
     }
-    fn source_enter(&mut self, cx: Cx, node: NodeId) { self.label_enter(cx, node); }
+    /// O(1), as `label_enter`.
+    fn source_enter(&mut self, cx: Cx, node: NodeId, passed: bool) { self.label_enter(cx, node, passed); }
     /// O(arity), as `label_leave`.
     fn source_leave(&mut self, output: &Probed<B>) { self.label_leave(output); }
     type Resume = expr::Resume;
@@ -1254,6 +1257,10 @@ impl<B: js_stmt::JsStmt> ProbeRules for State<'_, B> {
                 if matches!(cx.cont, Cont::Effect(Tail::Return(_)))
                     && let Some((and, InReturn::Default)) = self.short_in_return(node)
                 {
+                    if self.drops_labels() {
+                        let loops = self.loops.len() as u32;
+                        return Ok(ProbePlan::Children(expr::Resume::Dropped { operand: right, value: !and, loops }));
+                    }
                     let value = self.js.boolean(&mut self.arena, !and);
                     return Ok(ProbePlan::Ready(self.probe_leaf(cx, value)));
                 }

@@ -356,7 +356,47 @@ pub fn path_undefined_recursive_module() -> Path {
 // Stamp-based predef detection (matches OCaml's type_is_builtin_path_but_option)
 // ============================================================================
 
-/// Check if a path refers to a builtin type (excluding option).
+/// The predefined types a question of the lowering or of the unified
+/// operators is about (`Path.same p Predef.path_*`, typeopt.ml:170 and
+/// typecore.ml:4369). A type of a program can have the same name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BaseType {
+    /// `int`
+    Int,
+    /// `float`
+    Float,
+    /// `bool`
+    Bool,
+    /// `unit`
+    Unit,
+    /// `bigint`
+    Bigint,
+    /// `string`
+    String,
+}
+
+impl BaseType {
+    /// Whether `path` is this predefined type. Cost: O(1).
+    pub fn is(self, path: &Path) -> bool {
+        let stamp = match self {
+            Self::Int => STAMP_INT,
+            Self::Float => STAMP_FLOAT,
+            Self::Bool => STAMP_BOOL,
+            Self::Unit => STAMP_UNIT,
+            Self::Bigint => STAMP_BIGINT,
+            Self::String => STAMP_STRING,
+        };
+        matches!(path.view(), PathView::Pident(id) if id.stamp() == stamp)
+    }
+}
+
+/// Whether `path` is the predefined `option`. Cost: O(1).
+pub fn is_option_path(path: &Path) -> bool {
+    matches!(path.view(), PathView::Pident(id) if id.stamp() == STAMP_OPTION)
+}
+
+/// Predef.type_is_builtin_path_but_option (predef.ml:70): whether a value of
+/// this predefined type cannot be `undefined`; `None` for any other type.
 pub fn type_is_builtin_path_but_option(p: &Path) -> Option<bool> {
     match p.view() {
         PathView::Pident(id) if id.stamp() == STAMP_OPTION => Some(false),

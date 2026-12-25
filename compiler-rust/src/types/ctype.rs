@@ -754,12 +754,16 @@ pub(crate) fn path_root_is_persistent(path: &Path) -> bool {
     }
 }
 
+/// `is_contractive` (ctype.ml:1371): a predefined type, none of which has a
+/// manifest, or a datatype.
 fn is_contractive(ctx: &TypeContext, env: &Env, path: &Path) -> bool {
     lookup_type_decl_for_path(ctx, env, path).is_some_and(|decl| {
         matches!(
             decl.type_kind,
-            super::decl::TypeKind::TypeRecord(..) | super::decl::TypeKind::TypeVariant(..)
-        ) || (is_predef_type_name(path.head_name()) && decl.type_manifest.is_none())
+            super::decl::TypeKind::TypeRecord(..)
+                | super::decl::TypeKind::TypeVariant(..)
+                | super::decl::TypeKind::TypeOpen
+        ) || matches!(path.view(), PathView::Pident(id) if super::predef::is_predef_type_ident(id))
     })
 }
 
@@ -3181,42 +3185,6 @@ fn update_level_children(
 }
 
 // ============================================================================
-// Predef Type Names
-// ============================================================================
-
-/// Check if a type name is a predef (builtin) type.
-/// Predef types may appear under different paths (e.g., `ref` vs `Pervasives.ref`)
-/// but should be treated as the same type during unification.
-fn is_predef_type_name(name: &str) -> bool {
-    matches!(
-        name,
-        "int"
-            | "char"
-            | "float"
-            | "bool"
-            | "unit"
-            | "exn"
-            | "array"
-            | "list"
-            | "option"
-            | "nativeint"
-            | "int32"
-            | "int64"
-            | "lazy_t"
-            | "bytes"
-            | "string"
-            | "ref"
-            | "result"
-            | "dict"
-            | "promise"
-            | "unknown"
-            | "bigint"
-            | "symbol"
-            | "regexp"
-    )
-}
-
-// ============================================================================
 // Type Alias Expansion
 // ============================================================================
 
@@ -3757,45 +3725,6 @@ fn resolve_signature_through_env_module_type(
     }
 }
 
-fn strengthen_type_decl_for_module_access_path(
-    ctx: &TypeContext,
-    module_access_path: &Arc<Path>,
-    id: &crate::ident::Ident,
-    decl: &super::decl::TypeDeclaration,
-) -> super::decl::TypeDeclaration {
-    // Match OCaml compiler/ml/mtype.ml:55-70 `strengthen_sig`:
-    // - Keep explicit manifests for public types
-    // - Keep explicit manifests for private record/variant types
-    // - Otherwise add `type t = <module_access_path>.t`
-    let keep_manifest = matches!(
-        (&decl.type_manifest, decl.type_private, &decl.type_kind),
-        (Some(_), PrivateFlag::Public, _)
-            | (
-                Some(_),
-                PrivateFlag::Private,
-                crate::types::TypeKind::TypeRecord(..) | crate::types::TypeKind::TypeVariant(..),
-            )
-    );
-    // `Pdot (p, Ident.name id, nopos)` around the one `p` of the signature.
-    let qualified_type_path =
-        ctx.dotted_from_ident(module_access_path.clone(), *id, crate::types::path::NOPOS);
-
-    if keep_manifest {
-        let mut strengthened = decl.clone();
-        strengthened.type_path = Some(qualified_type_path);
-        return strengthened;
-    }
-
-    let mut strengthened = decl.clone();
-    let manifest = ctx.new_generic_constr(qualified_type_path, decl.type_params.clone());
-    strengthened.type_manifest = Some(manifest);
-    strengthened.type_path = Some(qualified_type_path);
-    if matches!(decl.type_kind, crate::types::TypeKind::TypeAbstract) {
-        strengthened.type_private = PrivateFlag::Public;
-    }
-    strengthened
-}
-
 fn qualify_type_decl_for_module_access_path(
     ctx: &TypeContext,
     module_access_path: &std::sync::Arc<Path>,
@@ -3978,12 +3907,14 @@ fn strengthen_signature_for_module_access_path(
             }
             SignatureItem::SigType(id, decl, rec_status) => SignatureItem::SigType(
                 *id,
-                std::sync::Arc::new(strengthen_type_decl_for_module_access_path(
-                    ctx,
-                    module_access_path,
-                    id,
-                    decl,
-                )),
+                std::sync::Arc::new(
+                    crate::types::typecore::strengthen_type_decl_with_shared_prefix(
+                        ctx,
+                        module_access_path,
+                        id,
+                        decl,
+                    ),
+                ),
                 *rec_status,
             ),
             SignatureItem::SigTypext(id, ext, ext_status) => {
@@ -4306,7 +4237,7 @@ fn resolve_type_item_through_env_uncached<'a>(
             return Some((
                 id,
                 super::decl::TypeDeclarationRef::owned(
-                    strengthen_type_decl_for_module_access_path(
+                    crate::types::typecore::strengthen_type_decl_with_shared_prefix(
                         ctx,
                         &Arc::new(*target_path),
                         &id,
@@ -15463,7 +15394,7 @@ pub fn extract_option_type(ctx: &TypeContext, ty: TypeExprRef) -> Option<TypeExp
     let desc = ctx.borrow_desc(ty);
     match &*desc {
         TypeDesc::Tconstr { path, args, .. } => {
-            if path.head_name() == "option" && args.len() == 1 {
+            if super::predef::is_option_path(path) && args.len() == 1 {
                 Some(ctx.type_list_at(args, 0))
             } else {
                 None
