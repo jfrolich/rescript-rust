@@ -11,7 +11,7 @@ use super::decl_oracle::{
 };
 use super::report_tests::{OLD, PROGRAMS, RAISED};
 use super::steps;
-use crate::cmi::persistent_env::ModuleRegistry;
+use crate::cmi::persistent_env::{InMemoryModuleInfo, ModuleRegistry};
 use crate::cmi::portable_types::{
     HashGraph, PortableSignature, PortableTypeDesc, PortableTypeEntry, SignatureRefMap,
     remap_signature_refs, signature_fingerprint,
@@ -419,6 +419,68 @@ fn a_written_unit_compiles_as_todays() {
         old_road.iter().all(|(_, text)| text.contains("= A")),
         "{old_road:#?}"
     );
+}
+
+/// A unit of the new road is read by the next one as the checker published it: nothing is
+/// converted (decision 163). One that reads it by the old road gets the same.
+#[test]
+fn a_unit_of_the_new_road_is_read_without_a_conversion() {
+    let texts = [
+        (
+            "First",
+            "type t<'a> = {x: 'a, y?: int}\ntype u = A | B(t<int>)\nlet v = {x: 1}\nlet f = (r, ~k=1) => (r.x, k)",
+        ),
+        (
+            "Second",
+            "type w = First.u\nlet a = First.f(First.v, ~k=2)\nlet b = First.B(First.v)\nlet c = {...First.v, x: a}",
+        ),
+        (
+            "Third",
+            "let g = (x: Second.w) => switch x { | A => Second.c.x | B({x}) => First.f({x: x}) }",
+        ),
+    ];
+    let mut fingerprints = Vec::new();
+    for roads in [[CheckerChoice::New; 3], [CheckerChoice::Old; 3], {
+        use CheckerChoice::{New, Old};
+        [New, Old, New]
+    }] {
+        let registry = ModuleRegistry::new();
+        let mut units = Vec::new();
+        for ((name, text), road) in texts.iter().zip(roads) {
+            let file = format!("{name}.res");
+            let options = options(road, &[], "-a");
+            let _ = compiled();
+            let done =
+                compile_source_in_process(text, &file, name, &options, &registry, false, None);
+            let done = done.unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(compiled(), road == CheckerChoice::New, "{name}");
+            let unit = done.pers_struct.expect("published");
+            let info = InMemoryModuleInfo::new(file.into(), true, Default::default(), false);
+            registry.register_module_arc(name, unit.clone(), info);
+            units.push((unit, done.js_output));
+        }
+        let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
+        for ((unit, _), road) in units.iter().zip(roads) {
+            if road == CheckerChoice::New {
+                assert_eq!(
+                    ctx.world().conversion_counts(unit)[0],
+                    0,
+                    "{}",
+                    unit.ps_name
+                );
+            }
+            // Held once: what a reader gets is the checker's.
+            let held = published_segment(unit, &ctx).unwrap();
+            assert!(Arc::ptr_eq(&held, &published_segment(unit, &ctx).unwrap()));
+        }
+        let of = |(unit, js): (Arc<_>, String)| {
+            let unit: Arc<crate::cmi::portable_types::PortablePersStruct> = unit;
+            (unit.fingerprint, js)
+        };
+        fingerprints.push(units.into_iter().map(of).collect::<Vec<_>>());
+    }
+    assert_eq!(fingerprints[0], fingerprints[1]);
+    assert_eq!(fingerprints[2], fingerprints[1]);
 }
 
 /// A unit with a warning is today's, and its text is printed once (decision 162).
