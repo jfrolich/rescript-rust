@@ -693,6 +693,19 @@ impl Annot<'_> {
         result
     }
 
+    /// The label and the location `graph::Param` has for a label: the name
+    /// shifted left with the bit of an optional one, or [`NONE`]. One
+    /// `StrNames::name`.
+    pub fn label(&mut self, label: &ArgLabel) -> (u32, u32) {
+        let (label, optional) = match label {
+            ArgLabel::Nolabel => return (NONE, NONE),
+            ArgLabel::Labelled(label) => (label, 0),
+            ArgLabel::Optional(label) => (label, 1),
+        };
+        let name = self.st.strs.name(self.arena, &mut self.scopes.names, label.txt);
+        (name.0 << 1 | optional, label.loc.0)
+    }
+
     /// The arguments of `node` unified with an instance of the parameters of
     /// its type, for `Decls::settle_parameters`; undone, and `false`, when
     /// they clash. The cost of [`Annot::fits`]; for arguments that are no
@@ -1347,26 +1360,18 @@ impl Annot<'_> {
                 let b = self.c.g.params.len() as u32;
                 for (at, param) in params.iter().enumerate() {
                     let mut ty = self.st.values[base + at];
-                    let (label, loc) = match &param.lbl {
-                        ArgLabel::Nolabel => (NONE, NONE),
-                        ArgLabel::Labelled(label) => {
-                            let name = self.st.strs.name(arena, &mut self.scopes.names, label.txt);
-                            (name.0 << 1, label.loc.0)
-                        }
-                        ArgLabel::Optional(label) => {
-                            let name = self.st.strs.name(arena, &mut self.scopes.names, label.txt);
-                            let list = self.c.g.lists.len() as u32;
-                            self.c.g.lists.push(Ty(NONE));
-                            self.c.g.lists.push(ty);
-                            ty = self.c.g.push(Node {
-                                head: CONSTR | 1 << 8,
-                                level,
-                                a: self.st.option,
-                                b: list,
-                            });
-                            (name.0 << 1 | 1, label.loc.0)
-                        }
-                    };
+                    let (label, loc) = self.label(&param.lbl);
+                    if matches!(param.lbl, ArgLabel::Optional(_)) {
+                        let list = self.c.g.lists.len() as u32;
+                        self.c.g.lists.push(Ty(NONE));
+                        self.c.g.lists.push(ty);
+                        ty = self.c.g.push(Node {
+                            head: CONSTR | 1 << 8,
+                            level,
+                            a: self.st.option,
+                            b: list,
+                        });
+                    }
                     self.c.g.params.push(Param { ty, label, loc });
                 }
                 let result = self.st.values[base + params.len()];

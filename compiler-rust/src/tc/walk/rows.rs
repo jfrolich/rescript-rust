@@ -42,6 +42,28 @@ const NO_PAT: PatRow = PatRow {
     resolved: NONE,
 };
 
+/// A call whose arguments are not one for each parameter in the order written:
+/// 12 bytes. Any other call has none: its arguments are those of the node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct CallRow {
+    pub node: ExprIdx,
+    /// Its entries: a run of pairs of [`Rows::call_args`] from this word on, one
+    /// for each parameter that has an argument, that is `None`, or that a later
+    /// one with an argument follows (`rev_args`,
+    /// compiler/ml/typecore.ml:4547-4606).
+    pub first: u32,
+    pub len: u32,
+}
+
+/// First word of an entry, a bit beside the argument's place in the call: the
+/// argument stands in a `Some`.
+pub const WRAPPED: u32 = 1 << 31;
+/// First word of an entry: no argument, so `None`.
+pub const DEFAULTED: u32 = NONE - 1;
+/// First word of an entry: the partial application leaves the parameter.
+pub const OMITTED: u32 = NONE;
+
 /// The rows of a unit. Read by nobody when the unit is refused or declined.
 #[derive(Default)]
 pub struct Rows {
@@ -52,6 +74,11 @@ pub struct Rows {
     pub shared: Vec<ExprRow>,
     /// By `PatIdx`.
     pub pats: Vec<PatRow>,
+    /// In the order the calls were matched; of a call typed twice the last holds.
+    pub calls: Vec<CallRow>,
+    /// The entries of [`Rows::calls`]: an argument, [`DEFAULTED`] or [`OMITTED`],
+    /// then the label of the parameter as `graph::Param` has it.
+    pub call_args: Vec<u32>,
 }
 
 impl Rows {
@@ -103,9 +130,13 @@ impl Rows {
             exprs,
             shared,
             pats,
+            calls,
+            call_args,
         } = self;
         exprs.clear();
         shared.clear();
         pats.clear();
+        calls.clear();
+        call_args.clear();
     }
 }
