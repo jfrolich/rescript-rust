@@ -5501,12 +5501,37 @@ fn unify_pattern_types(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The heads [`unify_head_only`] built.
+    pub(crate) static HEADS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The equations and environments [`pattern_env`] read.
+    pub(crate) static EQUATIONS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// `unify_head_only` (typecore.ml:1285-1292): the expected type of a GADT
 /// constructor is the constructor's type, whatever the arguments. The
 /// unification that adds equations would make an abstract type equal to it.
 ///
-/// Cost: a type node and a variable per parameter, and the unification of two
-/// types whose heads agree.
+/// Nothing is built for an expected type that has the constructor's head
+/// already and is not above the current level, as long as no type is cyclic.
+/// Unified with new variables as arguments it would keep its shape, and what
+/// else a unification does is nothing there:
+/// - `occur` (ctype.ml:2217) fails for an argument that holds itself: a pattern
+///   before this one can have made one
+///   ([`TypeContext::may_have_cyclic_types`](crate::types::context::TypeContext::may_have_cyclic_types)).
+///   A new variable is in no other.
+/// - `update_level` (ctype.ml:2284-2285, 631-639) lowers what is above the
+///   level of the other side. The new head and its variables are at the current
+///   one, and an argument is never above the type that has it.
+/// - `enforce_constraints` (typecore.ml:1290) gives the new variables the
+///   structure of the declaration's constraints. The expected type got it when
+///   it was made (typetexp.ml:386-389), and so did the constructor's result,
+///   which is unified with it next (typecore.ml:1596-1598).
+///
+/// Cost: two node reads. For another expected type (a variable, an
+/// abbreviation, an abstract or local type) a type node and a variable per
+/// parameter, and a unification.
 fn unify_head_only(
     tctx: &mut TypeCheckContext<'_>,
     env: &Env,
@@ -5518,6 +5543,15 @@ fn unify_head_only(
     let TypeDesc::Tconstr { path, args, .. } = *ctx.get_desc(ctx.repr(cstr.cstr_res)) else {
         unreachable!("the result of a constructor is a type constructor");
     };
+    let expected = ctx.repr(expected_ty);
+    if !ctx.may_have_cyclic_types()
+        && ctx.get_level(expected) <= ctx.current_level()
+        && matches!(&*ctx.borrow_desc(expected), TypeDesc::Tconstr { path: head, .. } if head.same(&path))
+    {
+        return Ok(());
+    }
+    #[cfg(test)]
+    HEADS_BUILT.set(HEADS_BUILT.get() + 1);
     let args = ctx.type_list(args).iter().map(|_| ctx.new_var(None)).collect();
     let head = ctx.new_constr(path, args);
     let pattern_env = tctx.unify_state.env().unwrap_or(env);
@@ -5532,12 +5566,16 @@ fn unify_head_only(
 fn add_missing_local_constraints(env: &mut Env, from: &Env) -> bool {
     let missing: Vec<_> = from
         .iter_local_constraints()
-        .filter(|(path, _)| env.find_local_constraint(path).is_none())
+        .filter(|(path, _)| {
+            #[cfg(test)]
+            EQUATIONS_READ.set(EQUATIONS_READ.get() + 1);
+            env.find_local_constraint(path).is_none()
+        })
         .map(|(path, decl)| (*path, decl.clone()))
         .collect();
     let added = !missing.is_empty();
     for (path, decl) in missing {
-        env.add_local_constraint(path, decl);
+        env.add_shared_constraint(path, decl);
     }
     added
 }
@@ -5546,12 +5584,19 @@ fn add_missing_local_constraints(env: &mut Env, from: &Env) -> bool {
 /// equations `unify_pat_types_gadt` has added so far. OCaml types a pattern
 /// through one `env ref` (typecore.ml:1248-1720); Rust passes the outer `env`
 /// down and keeps those equations in the unify state's env.
-/// `None` when `env` has them all: without equations that is one comparison,
-/// with them one lookup an equation.
+/// `None` when `env` has them all. O(1) for the equations of the pattern
+/// around this one, which the unify state added to `env` or before it: that environment is
+/// the answer. For a unify state that comes from another environment, one
+/// lookup an equation.
 fn pattern_env(tctx: &TypeCheckContext<'_>, env: &Env) -> Option<Env> {
     let unify_env = tctx.unify_state.env()?;
     if unify_env.id() == env.id() || !unify_env.has_local_constraints() {
         return None;
+    }
+    if unify_env.only_adds_constraints_to(env) {
+        #[cfg(test)]
+        EQUATIONS_READ.set(EQUATIONS_READ.get() + 1);
+        return Some(unify_env.clone());
     }
     let mut refined = env.clone();
     add_missing_local_constraints(&mut refined, unify_env).then_some(refined)
@@ -23355,8 +23400,8 @@ fn extract_type_path_from_expected_with_persistent_env(
 /// row (`Env.find_type_expansion`, env.ml:944-956), and no manifest. `None`
 /// too for a strengthened manifest, which is the type itself.
 ///
-/// O(1) for a manifest without arguments; else an expansion, which the type
-/// memorizes.
+/// O(1) for a manifest without arguments, unless instances are traced; else an
+/// expansion, which the type memorizes.
 fn expand_abstract_once(
     ctx: &crate::types::context::TypeContext,
     env: &Env,
@@ -23369,7 +23414,10 @@ fn expand_abstract_once(
     {
         return None;
     }
-    if let TypeDesc::Tconstr { args, .. } = &*ctx.borrow_desc(manifest)
+    // An expansion of an equation can be refused, as an ambiguous instance
+    // (ctype.ml:1215-1227).
+    if !ctx.trace_gadt_instances()
+        && let TypeDesc::Tconstr { args, .. } = &*ctx.borrow_desc(manifest)
         && args.is_empty()
     {
         return Some(manifest);
