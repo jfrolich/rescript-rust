@@ -42,9 +42,10 @@
 //! [`Builder::clear`] may follow.
 use super::builder::{Builder, INHERITED, J, Kind, MISPLACED_SPREAD, Mark, PURITY, Row, flag, of_operand};
 use super::literal;
-use crate::lambda::{LamLoc, SwitchCaseTag, TagInfo};
+use crate::lambda::{SwitchCaseTag, TagInfo};
 use crate::types::{VariantBlock, VariantLiteralTag};
 use oxc_allocator::{Box as ArenaBox, GetAllocator, Vec as ArenaVec};
+use crate::lambda::LamLoc;
 use oxc_ast::{ast::*, builder::AstBuilder};
 use oxc_span::SPAN;
 use oxc_syntax::node::NodeId;
@@ -178,7 +179,7 @@ pub(crate) enum Operand<'r, 'a> {
     Written(&'r AssignmentTarget<'a>),
     /// The block literal of this number ([`Builder::declared_block`]).
     Block(u32),
-    /// An element of one, by its node ([`Builder::item`]).
+    /// An element of one, by its node, with its position ([`Builder::item`]).
     Item { id: u32, loc: Option<LamLoc> },
 }
 

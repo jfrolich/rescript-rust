@@ -162,20 +162,16 @@ pub(crate) fn text(lowered: Lowered<Oxc<'_>>, resolver: &ModulePathResolver, dir
     }
     let exports: Vec<_> = exported
         .iter()
-        .map(|id| {
-            let variable = program.idents.iter().position(|ident| ident == id).and_then(|at| js.variables.met(crate::bir::VarId(at as u32)));
-            Export { variable: variable.expect("an exported variable is declared"), name: id.name() }
+        .map(|&variable| Export {
+            variable: js.variables.met(variable).expect("an exported variable is declared"),
+            name: program.idents[variable.index()].name(),
         })
         .collect();
     let body = js.b.take_body(&mut root, 0);
-    if modules.is_empty() && body.len() == 0 && exports.is_empty() && side_effect.is_none() {
+    if modules.is_empty() && body.is_empty() && exports.is_empty() && side_effect.is_none() {
         return Ok(empty(preamble(directives, false), source_map));
     }
-    let unit = Names {
-        a,
-        variables: &js.variables,
-        names,
-    };
+    let unit = Names { a, variables: &js.variables, names };
     let body = js.b.seal(body, &unit);
     let commonjs = resolver.module_format() == ModuleFormat::CommonJs;
     let file = File { directives, commonjs, imports: &imports, exports: &exports, side_effect, ..File::default() };

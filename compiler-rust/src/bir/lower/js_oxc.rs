@@ -33,6 +33,7 @@ use crate::js_ir::arena::FieldPos;
 use crate::js_ir::op::{BigIntLit, BinOp, FloatLit, LengthObject, Number};
 use crate::lambda::LamLoc;
 use oxc_ast::ast::{AssignmentTarget, Expression};
+use oxc_span::{GetSpan, GetSpanMut, Span};
 
 /// What a variable of the builder is. 8 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -585,12 +586,17 @@ impl<'a> Js for Oxc<'a> {
         self.part(r, index)
     }
     /// Cost: O(1).
-    fn located(&self, _: &Pools, r: Operand<'_, 'a>) -> bool {
-        self.b.position_at(r).is_some()
+    fn located(&self, a: &Pools, r: Operand<'_, 'a>) -> bool {
+        self.location(a, r).is_some()
     }
     /// Cost: O(1).
     fn location(&self, _: &Pools, r: Operand<'_, 'a>) -> Option<LamLoc> {
-        self.b.position_at(r)
+        match r {
+            Operand::Node(expr) => self.b.position(expr),
+            Operand::Written(target) => self.b.position_of_target(target),
+            Operand::Item { loc, .. } => loc,
+            Operand::Block(_) | Operand::Undefined { .. } => None,
+        }
     }
     /// Cost: one step per read of a member in the chain, and the length of the
     /// name of a JavaScript global.
@@ -787,7 +793,7 @@ impl<'a> Js for Oxc<'a> {
         }
         e
     }
-    /// The node around the value has its location ([`Builder::position`]).
+    /// The node around the value has its position ([`Builder::position`]).
     /// Cost: that of `Builder::spread`.
     fn spread(&mut self, _: &mut Pools, value: J<'a>) -> J<'a> {
         self.b.spread(value)
@@ -879,7 +885,7 @@ impl<'a> Js for Oxc<'a> {
     /// Cost: that of the constructor of the kind again: one step per operand
     /// since `mark`.
     fn refill(&mut self, a: &mut Pools, e: J<'a>, mark: Mark) -> J<'a> {
-        let (row, loc) = (e.row, self.b.position(&e.expr));
+        let (row, span) = (e.row, e.expr.span());
         Self::unwrapped(a, row);
         let mut again = match row.kind {
             Kind::Optional => {
@@ -896,9 +902,7 @@ impl<'a> Js for Oxc<'a> {
             kind => panic!("refill of a {kind:?}"),
         };
         assert_eq!(self.b.mark().0, mark.0, "as many operands as were taken");
-        if let Some(loc) = loc {
-            self.b.locate(&mut again, loc);
-        }
+        *again.expr.span_mut() = span;
         again
     }
     /// Cost: that of `Builder::copy`.
@@ -925,7 +929,7 @@ impl<'a> Js for Oxc<'a> {
     /// Cost: O(1), and the length of a text.
     fn copy_leaf(&mut self, a: &mut Pools, r: Operand<'_, 'a>) -> J<'a> {
         let mut copy = self.copy_operand_at(a, r);
-        self.b.locate(&mut copy, LamLoc::NONE);
+        *copy.expr.span_mut() = Span::default();
         copy
     }
     /// Cost: O(1), and the length of a text; of a block O(log of the elements
@@ -1003,8 +1007,8 @@ impl<'a> Js for Oxc<'a> {
         }
     }
     /// Cost: O(1).
-    fn copy_cold(&mut self, _: &mut Pools, from: Operand<'_, 'a>, to: &mut J<'a>) {
-        if let Some(loc) = self.b.position_at(from) {
+    fn copy_cold(&mut self, a: &mut Pools, from: Operand<'_, 'a>, to: &mut J<'a>) {
+        if let Some(loc) = self.location(a, from) {
             self.b.locate(to, loc);
         }
         // A copied leaf has its comment (`Builder::copy_leaf`), and no caller

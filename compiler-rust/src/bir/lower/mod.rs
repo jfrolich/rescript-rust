@@ -416,8 +416,8 @@ pub(crate) struct Lowered<B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     /// Read by the rule tests against the legacy output's flag.
     #[cfg(test)]
     pub finished: Finished,
-    /// The exported identifiers, in export order (`export.rs`).
-    pub exports: Vec<Ident>,
+    /// The exported variables, in export order (`export.rs`).
+    pub exports: Vec<VarId>,
     /// The modules of the program, in the order they are imported in
     /// (`State::modules`).
     pub modules: Vec<crate::bir::ImportId>,
@@ -435,6 +435,14 @@ pub(crate) struct Lowered<B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     /// The unit before its lists were sealed and spliced
     /// (`Options::keep_unsealed`).
     pub unsealed: Option<Result<crate::js_ir::arena::JsDepsProgram, Unsupported>>,
+}
+
+impl<B: js_stmt::JsStmt> Lowered<B> {
+    /// The identifiers of `exports`, for check mode. Cost: one read per export
+    /// and the list.
+    pub(crate) fn exported_idents(&self) -> Vec<Ident> {
+        self.exports.iter().map(|var| self.program.idents[var.index()]).collect()
+    }
 }
 
 /// N1: C:663 compile_deps_program_in_arena; one fresh J arena for this migration cut.
@@ -910,6 +918,19 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         self.statements.append(first, second, value)
     }
 
+    /// `append_output` (compiler/core/js_output.ml:119) of the bindings
+    /// `first` and their body: behind finished bindings the value is
+    /// `undefined`. Cost: that of `append_outputs`.
+    fn append_body(&mut self, cx: Cx, first: Out<B>, mut body: Out<B>) -> Out<B> {
+        let value = body.value.take();
+        let finished = first.finished == Finished::True && matches!(cx.cont, Cont::Value(_));
+        let mut out = self.append_outputs(first, body, value);
+        if finished {
+            out.value = Some(self.js.undefined(&mut self.arena, false));
+        }
+        out
+    }
+
     /// N1: C:663 compile_deps_program_in_arena, the unit: what its
     /// last value does, then its exports (`export.rs`). Cost: that of
     /// `end_value`, `export` and `finish`.
@@ -918,10 +939,10 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         self.end_value(out.value);
         let start = Span { start: out.stmts.start, len: 0 };
         let run = self.statements.since(start);
-        let exports = self.export(run, out.finished);
+        self.export(run, out.finished);
         let run = self.statements.since(start);
         let list = self.statements.take_list(&mut self.js, &mut self.arena, run);
-        self.finish(list, out.finished, exports)
+        self.finish(list, out.finished)
     }
 
     /// Report `error` at `loc`. OCaml stops at the first error, so a later one
@@ -956,13 +977,13 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             len: 0,
         });
         let list = self.statements.take_list(&mut self.js, &mut self.arena, run);
-        self.finish(list, out.finished, Vec::new())
+        self.finish(list, out.finished)
     }
 
     /// The root block over the top-level list in flight, which is consumed.
     /// One step per statement of the list and one write per catch of the
     /// unit.
-    fn finish(mut self, list: B::L, _finished: Finished, exports: Vec<Ident>) -> Lowered<B> {
+    fn finish(mut self, list: B::L, _finished: Finished) -> Lowered<B> {
         // The rest of the unit's finish reads the root by its id: the bulk
         // finish and the importer take a row until T6s, the replay of the
         // names until T6r.
@@ -1036,7 +1057,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             program: super::bridge_j::Imported::from_lowering(self.arena, root, self.idents),
             #[cfg(test)]
             finished: _finished,
-            exports,
+            exports: self.exported,
             modules,
             asked_modules,
             error: self.error,

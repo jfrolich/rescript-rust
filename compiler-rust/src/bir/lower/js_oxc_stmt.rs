@@ -20,6 +20,7 @@ use crate::js_ir::{BinOp, ForDirection};
 use crate::lambda::lam_compat::LetKind;
 use crate::lambda::{LamLoc, SwitchKey};
 use oxc_ast::ast::{AssignmentTarget, Expression};
+use oxc_span::{GetSpan, GetSpanMut};
 
 /// Cost: O(1).
 fn scope(a: &mut Pools) -> &mut Scope {
@@ -211,7 +212,7 @@ impl<'a> JsStmt for Oxc<'a> {
         if !rules_s::is_known(scrutinee.row, string) {
             let mut statement = self.b.switch(scrutinee, cases, actions, header.0, string);
             for (at, clause) in clauses.iter().enumerate() {
-                if let Some(loc) = clause.loc.filter(|&loc| loc != LamLoc::NONE) {
+                if let Some(loc) = clause.loc {
                     self.b.locate_clause(&mut statement, at, loc);
                 }
             }
@@ -342,14 +343,12 @@ impl<'a> JsStmt for Oxc<'a> {
     /// Cost: O(1): two statements and one reference.
     fn declare_returned(&mut self, a: &mut Pools, s: S<'a>, kind: LetKind, var: VarId) -> (S<'a>, S<'a>) {
         assert!(s.row.kind == Kind::Return, "not a return");
-        let loc = self.b.position_of(&s);
+        let span = s.stmt.span();
         let value = self.b.take_value(s);
         let declaration = self.declare(a, kind, var, Some(value));
         let value = self.var(a, var);
         let mut returned = self.b.return_(value);
-        if let Some(loc) = loc {
-            self.b.locate_statement(&mut returned, loc);
-        }
+        *returned.stmt.span_mut() = span;
         (declaration, returned)
     }
     /// Cost: that of `Builder::copy`, one step per node, with the lists of the

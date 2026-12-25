@@ -237,14 +237,16 @@ pub struct TypeTable {
 }
 
 impl TypeTable {
-    /// O(1) amortized: `row` is the abstract type the fixed row type `owner`
-    /// ends in ([`ROW_TYPE`]). Called by ascending `row`, as types are
-    /// entered: a row type comes first in its group (compiler/ml/typedecl.ml:
-    /// 1490-1503).
+    /// `row` is the abstract type the fixed row type `owner` of another unit ends
+    /// in ([`ROW_TYPE`]). A program can name `t#row` before `t` through another
+    /// type that has it, so the rows need not come in order. O(1) for the
+    /// latest one, else a search and the rows after it.
     pub fn set_row_owner(&mut self, row: u32, owner: u32) {
-        debug_assert!(self.row_owners.last().is_none_or(|last| last[0] < row));
         self.rows[row as usize].reserved |= ROW_TYPE;
-        self.row_owners.push([row, owner]);
+        let at = self.row_owners.binary_search_by_key(&row, |pair| pair[0]);
+        if let Err(at) = at {
+            self.row_owners.insert(at, [row, owner]);
+        }
     }
 
     /// O(1) amortized: the row of [`TypeTable::constrained_bits`] of a type.
@@ -1780,6 +1782,7 @@ impl Checker {
             super::steps::tick();
             let root = self.types.roots[(manifest.params + index) as usize];
             let argument = self.g.lists[(node.b + 1 + index) as usize];
+            debug_assert_ne!(root.0 & RELATIVE, 0, "a parameter is a node of the template");
             self.projected.extend([argument, Ty(base + (root.0 & !RELATIVE))]);
         }
         let mut fits = true;
@@ -1834,6 +1837,7 @@ impl Checker {
             #[cfg(test)]
             super::steps::tick();
             let root = self.types.roots[(manifest.params + index) as usize];
+            debug_assert_ne!(root.0 & RELATIVE, 0, "a parameter is a node of the template");
             let param = Ty(base + (root.0 & !RELATIVE));
             let argument = self.g.lists[(node.b + 1 + index) as usize];
             self.unify(param, argument)?;
@@ -2160,6 +2164,7 @@ impl Checker {
                     }
                     // The references of a copied variant row (R3n).
                     super::segment::ExtraDescriptor::Variant(_) if self.extras.copying => {
+                        self.name_row_variable(node, first as u32);
                         self.copy_refs(Ty(index as u32), node, first as u32)
                     }
                     _ => {}

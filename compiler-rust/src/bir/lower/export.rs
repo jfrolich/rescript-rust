@@ -63,12 +63,11 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         self.arena.vars.j_origin[var.index()]
     }
 
-    /// The exported identifiers. Marks their variables, which the top-level
+    /// Marks the exported variables, which the top-level
     /// statuses read, and, after a top level that always throws, declares those
     /// that no statement of the top-level run `run` declares. Cost: one write
     /// and one read per export; `declare_undeclared` for a finished unit only.
-    /// One allocation, the list.
-    pub(super) fn export(&mut self, run: Span, finished: Finished) -> Vec<Ident> {
+    pub(super) fn export(&mut self, run: Span, finished: Finished) {
         if finished == Finished::True {
             self.declare_undeclared(run);
         }
@@ -77,7 +76,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             let origin = self.arena.vars.j_origin[var.index()];
             scope.facts[origin.index()].state |= super::scope::VarFacts::EXPORTED;
         }
-        self.exported.iter().map(|var| self.idents[var.index()]).collect()
     }
 
     /// lam_compile_main.ml `declare_undeclared_exports`: the groups after the
@@ -186,7 +184,7 @@ mod tests {
         let mut new = LambdaCompiler::bir_unit_program(
             exported.program.arena,
             exported.program.block,
-            lowered.exports.clone(),
+            lowered.exported_idents(),
         );
         let mut a = a;
         let mut compiler = LambdaCompiler::new();
@@ -197,7 +195,7 @@ mod tests {
         // `text`, what the tests read, is the program before its unused
         // statements are removed; the comparison is of what is printed.
         let before = crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass(before);
-        let before = crate::lambda::js_pass_tailcall_inline::apply_js_tailcall_inline_pass(before, &Default::default());
+        let before = crate::lambda::js_pass_tailcall_inline::apply_js_tailcall_inline_pass(before, &Default::default(), &Default::default());
         let before = crate::lambda::js_pass_record_rest::apply_js_record_rest_pass(before);
         let before = crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_and_mark_dead_pass(before, &Default::default(), false);
         let text = print(&before);

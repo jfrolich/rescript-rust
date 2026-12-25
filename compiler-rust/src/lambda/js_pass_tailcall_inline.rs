@@ -30,12 +30,14 @@ fn is_lexical_binding_kind(property: LetKind) -> bool {
 /// `assignable` are the variables some `Lassign` assigns: an argument that
 /// is one of them or a JS global is bound to the parameter instead of
 /// replacing it in the inlined body (js_pass_tailcall_inline.ml,
-/// `tailcall_inline ~assignable`).
+/// `tailcall_inline ~assignable`). A function that is one of `twice`
+/// (`LamCompiler::twice`) stays where it is.
 pub(crate) fn apply_js_tailcall_inline_pass(
     mut deps: DepsProgram,
     assignable: &HashSet<Ident>,
+    twice: &HashSet<Ident>,
 ) -> DepsProgram {
-    tailcall_inline_program(&mut deps.program, assignable);
+    tailcall_inline_program(&mut deps.program, assignable, twice);
     #[cfg(test)]
     if WITHOUT_DEAD.get() {
         state_dead_rests(&mut deps.program);
@@ -82,11 +84,11 @@ pub(crate) fn state_dead_rests(program: &mut Program) {
 /// comparison with the decisions of the backend lowering
 /// (`bir::shadow::compare_decisions`); the default build never calls it.
 /// Three walks of the program.
-pub(crate) fn decisions(program: &Program) -> HashMap<Ident, (UsedStats, usize, bool)> {
+pub(crate) fn decisions(program: &Program, twice: &HashSet<Ident>) -> HashMap<Ident, (UsedStats, usize, bool)> {
     let mut counter = UseCounts::default();
     walk_block(&mut counter, &program.arena, &program.block);
     let no_assignable = HashSet::default();
-    let state = TailcallInlineState::new(program, &no_assignable);
+    let state = TailcallInlineState::new(program, &no_assignable, twice);
     let mut kept = KeptFunctions { state: &state, idents: HashSet::new() };
     walk_block(&mut kept, &program.arena, &program.block);
     let kept = kept.idents;
@@ -124,8 +126,8 @@ pub(crate) fn empty_dead_declarations(program: &mut Program) {
     program.block = Empty.block_items(&mut program.arena, &program.block);
 }
 
-fn tailcall_inline_program(program: &mut Program, assignable: &HashSet<Ident>) {
-    let mut inliner = TailcallInlineState::new(program, assignable);
+fn tailcall_inline_program(program: &mut Program, assignable: &HashSet<Ident>, twice: &HashSet<Ident>) {
+    let mut inliner = TailcallInlineState::new(program, assignable, twice);
     let block = std::mem::take(&mut program.block);
     program.block = inliner.block_items(&mut program.arena, &block);
     let block = program.block.clone();
@@ -255,6 +257,9 @@ fn collect_outer_fun_bodies(a: &JsArena, e: Expr, out: &mut Vec<StmtList>) {
 struct TailcallInlineState<'a> {
     /// The variables some `Lassign` assigns (`Lam_stats.assignable`).
     assignable: &'a HashSet<Ident>,
+    /// The variables declared twice in one scope before each got its own
+    /// identity (`LamCompiler::twice`).
+    twice: &'a HashSet<Ident>,
     /// The functions of the lists the walk is in that a tail call can take,
     /// as they are in the tree now.
     inline_decls: HashMap<Ident, InlineFunctionDecl>,
@@ -284,7 +289,7 @@ impl InlineFunctionDecl {
 }
 
 impl<'a> TailcallInlineState<'a> {
-    fn new(program: &Program, assignable: &'a HashSet<Ident>) -> Self {
+    fn new(program: &Program, assignable: &'a HashSet<Ident>, twice: &'a HashSet<Ident>) -> Self {
         let a = &program.arena;
         let mut counter = UseCounts::default();
         walk_block(&mut counter, a, &program.block);
@@ -313,6 +318,7 @@ impl<'a> TailcallInlineState<'a> {
         let tail_callees = collect_tail_callees(a, &program.block);
         Self {
             assignable,
+            twice,
             inline_decls: HashMap::new(),
             tail_callees,
             statuses,
@@ -321,11 +327,14 @@ impl<'a> TailcallInlineState<'a> {
     }
 
     /// The function `decl` binds when a tail call can take it: used once,
-    /// the callee of a tail call, and a literal that can be inlined.
+    /// the callee of a tail call, and a literal that can be inlined. Not one
+    /// of `twice`: OCaml counts the uses of both, and the parameters of both
+    /// would be declared in the scope they share.
     fn inlinable(&self, a: &JsArena, decl: &VarDecl) -> Option<InlineFunctionDecl> {
         let function = inline_function_decl_from_variable(a, decl)?;
         (self.tail_callees.contains(&decl.ident)
-            && self.statuses.get(&decl.ident) == Some(&UsedStats::OncePure))
+            && self.statuses.get(&decl.ident) == Some(&UsedStats::OncePure)
+            && !self.twice.contains(&decl.ident))
         .then_some(function)
     }
 
@@ -835,7 +844,7 @@ mod source_loc_tests {
             export_set: Default::default(),
         };
 
-        tailcall_inline_program(&mut program, &HashSet::default());
+        tailcall_inline_program(&mut program, &HashSet::default(), &HashSet::default());
 
         let a = &program.arena;
         let StmtKind::IntSwitch(_, info) = a.sk(program.block[0]) else {
@@ -926,7 +935,7 @@ mod source_loc_tests {
     fn a_range_loop_uses_its_held_variable() {
         // js_pass_get_used.ml:70 counts the loop's `for_ident` visit.
         let mut program = held_range_loop(call_f);
-        tailcall_inline_program(&mut program, &HashSet::default());
+        tailcall_inline_program(&mut program, &HashSet::default(), &HashSet::default());
         let StmtKind::Variable(v) = program.arena.sk(program.block[0]) else { panic!("a declaration") };
         assert_eq!(program.arena.var(v).ident_info.used_stats, UsedStats::Used);
     }

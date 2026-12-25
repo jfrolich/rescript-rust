@@ -620,7 +620,7 @@ impl<B: JsStmt> Plan<B> {
             let facts = scope.facts[decision.var.index()];
             let callee = self.declarations[facts.declaration as usize].callee;
             if callee != NONE {
-                if decision.status() == UsedStats::OncePure as u32 && facts.state & VarFacts::TAIL_CALLED != 0 {
+                if decision.status() == UsedStats::OncePure as u32 && facts.state & (VarFacts::TAIL_CALLED | VarFacts::TWICE) == VarFacts::TAIL_CALLED {
                     decision.bits |= Decision::INLINE;
                 } else {
                     // Never spliced: no body of its own in the visit.

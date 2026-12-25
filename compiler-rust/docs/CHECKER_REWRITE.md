@@ -10557,9 +10557,15 @@ second variant over the row variable becomes a link to the first copy
 (806-812). Slot 0 of the copied variant is its row variable. The queue meets
 the first of two such variants breadth first and OCaml depth first: with the
 same references, which is how a copy makes such a pair, the answer is one.
-Programs make pairs: `(x: [< #A | #B]) => (x, x)`. OPEN: `duplicate_type`,
-`Checker::copy` and a template's instance do not merge a pair over a GENERIC
-row variable (subst.ml:183-189, ctype.ml:803-812).
+Programs make pairs: `(x: [< #A | #B]) => (x, x)`. `Checker::copy`, every other
+copy session and `duplicate_type` merge a pair too (subst.ml:183-189,
+ctype.ml:803-812), in `Checker::copy_refs`; `instance_poly` does not, as `copy_sep`
+(ctype.ml:1030). Without it the uses of
+`let same = (x: [< #b(string) | #k]) => x` lose the tie between the parameter and
+the result, and `let y = same(x)`, a match of `y` that returns `n` for `#b(n)` and
+`z` for `#k`, then `(x: [#b(string)])` is a wrong accept. A scheme with an open
+row, or with a tag that may be absent, never becomes a template: its captured form is dropped (`copies_rows`,
+`use_scheme`), and each use is a copy.
 
 *Freeness* costs one load of `Extras::univars` when the unit has no universal
 variable. Otherwise the first question of a call runs `mark_holders` over the
@@ -10647,8 +10653,8 @@ the reason under "The join".
   `newty more.desc` (826), which keeps `Some "r"`, where every other variable
   loses its name. `let g = (x: [< #A | #B] as 'r, y: 'r) => (x, y)` has type
   `(([< #A | #B] as 'r), 'r) => ('r, 'r)`; the kernel's instance has no `'r`.
-  This copy keeps it. `Graph::instance`, `Graph::copy`: owner R6b, the first
-  slice with a row in a scheme.
+  This copy keeps it, and so does `Checker::copy` since R6b
+  (`Checker::name_row_variable`).
 - *Today's shortcut for two nullary constructors of one path* accepted a member
   of a set above the other's level, where OCaml's `update_level` (2256) refuses
   it. Corrected (`gadt_instance_same_path_ambiguous.res`).
@@ -11535,9 +11541,9 @@ before it (typedecl.ml:1490-1503 puts the row types FIRST in the group),
 whose `members` field holds the type index of the declaration it is the
 row of. No slice of R5a builds a fixed type (`Declined::PrivateRow`); the
 bits are laid out now so that R6b does not change the row. "Has an opened
-row" (decision 36): bit `MEMBER_OPEN_ROW` of `MemberRow::flags` and, for a
-value's template, a bit beside the binder (R5b); for a manifest it is the
-`OPEN_ROW` of `TypeInfo`, which exists.
+row" (decision 36): a member needs no bit, a use copies it with its rows; a
+value is always copied when it has one (decision 151); for a manifest it is
+the `OPEN_ROW` of `TypeInfo`, which exists.
 
 **Row fields.** No slice of R5a builds, copies or templates a row: an
 annotation with an object or a polymorphic variant declines the unit
@@ -14768,7 +14774,7 @@ its families to those above it. Whole units, and their share of the lines:
     (`Checker::copy`); the second captures a template, which later uses
     instantiate. A scheme generalized while the unit has a member of an instance set
     is never captured (`copy_in`; 8.11). A value of another unit is its template. The
-    bit "has an opened row" (decision 36) is on the binder, set by R6b.
+    row that is told apart by copies alone makes every use a copy (decision 151).
     A value of another unit has such a row too, made at its first use:
     `ForeignTypes::value` translates the published type to generic nodes of this unit's graph
     as it does a manifest, and enters the types it names. One row a value and spelling:
@@ -15007,6 +15013,133 @@ An idea for the tuning pass of the core, not measured: `Binders::push` writes si
 its own test for room and its own length; one reservation for all six, or a row of the fields that are written
 together, does it once.
 
+*On units of the application* (25 December, commit 295cbfc12b). An optimized build runs both checkers over
+the application and counts the retired instructions of the thread round each stage, on units
+already read once. Each figure is the least of three runs of five rounds, less what the counter
+itself costs. The new checker checks 1,043 units to their end, with the runtime; all have today's verdict
+and today's published signature. 985 of them are the application's with its dependencies:
+25,981 lines, 4.19% of its lines. They are the simple units, and nothing here is extrapolated
+to the others.
+
+Instructions a line, weighted by lines. *Today* is contexts, check, and what waits for the end of the
+unit; *new* is check, end of the unit, and warnings.
+
+| Lines of the unit | units | lines | today | of it contexts | today, publication | new | new, publication | new / today | median unit, new | median ratio | 90th |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| all | 985 | 25,981 | 48,812 | 4,256 | 2,079 | 11,944 | 1,569 | 0.245 | 14,540 | 0.217 | 0.294 |
+| 1 to 9 | 384 | 1,582 | 150,592 | 27,243 | 8,444 | 39,879 | 7,256 | 0.265 | 46,930 | 0.279 | 0.304 |
+| 10 to 49 | 520 | 11,930 | 60,140 | 4,892 | 2,450 | 14,156 | 1,869 | 0.235 | 12,048 | 0.215 | 0.280 |
+| 50 to 99 | 59 | 3,991 | 41,144 | 1,666 | 1,751 | 10,284 | 1,101 | 0.250 | 7,212 | 0.244 | 0.283 |
+| 100 to 299 | 16 | 2,881 | 32,484 | 606 | 1,444 | 8,097 | 828 | 0.249 | 6,768 | 0.246 | 0.263 |
+| 300 and more | 6 | 5,597 | 9,769 | 128 | 50 | 2,496 | 40 | 0.255 | 2,476 | 0.263 | 0.272 |
+
+- *First use*, in neither column: today 2,724; new 1,800. The bridge converts the signatures of the
+  units read (2,387) and makes today's environment to find them (1,976, at every check).
+- *With everything a build pays once*: today 53,615; new 15,313, and 4,364 for the bridge. The
+  typed tree the bridge makes for the lowering is not in it; the next paragraph has it.
+- *Derived items* are 19% of the lines and 51% of the new checker's instructions: 345 units with
+  them take 32,429 a line (today 116,101), the 640 others 7,162 (today 33,104).
+- The average hides the mix. Six long units with little in them are 22% of the lines. Without them
+  the others take about 14,500 a line.
+- The budget of these parts in 7.1 is 11,300 a line of the whole application. These units have another mix, so
+  7.1 keeps its figures.
+- Today's publication was counted once a unit and not repeated: it is less exact than the rest.
+
+*With the road to JavaScript* (commit 6eaeb5364f, the same units). Everything a build pays once: today
+53,904 a line, new 20,920 (0.388): check 12,112, publication 1,559, first use 2,391, units read and
+environment 4,450, typed tree 409. The tree is made for 38 units of 791 lines only. Over those it costs
+13,447 a line, with the new check at 3,972 and today's at 19,684: there the new road is about as dear.
+Two corrections from a later build of the same commit. The check is 11,988: the other 124 were the counters
+for the next paragraph. *First use* is not a stable figure: it came out at 562 there, against 2,391. The total
+of the new checker is therefore between 18,512 and 20,920, 0.35 to 0.39 of today's.
+
+*What a derived unit costs.* 345 units, 468 plans, 1,242 fields, 264 constructors. A least squares fit of
+the check (R2 0.92, median residual 11%; weighted by 1/cost 0.89 and 7%) gives
+
+| | plain | weighted |
+|---|---:|---:|
+| a unit | 106,000 | 81,000 |
+| a plan | 27,000 | 16,000 |
+| a field | 81,000 | 91,000 |
+| a constructor | 47,000 | 25,000 |
+
+A field of a record has 13.2 value obligations, 5.3 of `Ok`, `Error`, `Some` and `Object`, 6.0 of labels
+and 1.9 of types. A further use of a value costs about 3,500: lookup 950, instance 370, skeleton 360,
+unification 1,700. Its first use in a unit costs 4,200 to 5,200 more, the translation of its type. One of those
+constructors costs 3,220. Of 17,141 value obligations 5,368 are a distinct value at a distinct skeleton.
+
+*Shares of time* (a sampled profile, no instruction counts; the reads of the bridge left out; about 4,500
+samples each, so half a point either way for the larger ones):
+
+| Part | without derived items | with |
+|---|---:|---:|
+| names, lookups | 24.1% | 29.8% |
+| declarations, annotations, members | 16.3% | 10.8% |
+| the walk; the loop over plans | 14.0% | 12.6% |
+| patterns, exhaustiveness | 12.6% | 2.7% |
+| types and values of other units | 7.0% | 7.0% |
+| unification | 6.2% | 17.7% |
+| instances, copies | 5.2% | 7.9% |
+| levels | 3.8% | 2.5% |
+| expansion | 3.2% | 1.7% |
+
+The largest functions without derived items are `Scopes::search` (6.3%), `Walker::resume` (3.9%) and
+`Walker::expression` (3.6%). 7.1 gives names 570 of 11,300, 5%.
+
+*What names cost* (commit 6eaeb5364f, the 985 units, one check of a unit already read; counted by a build
+with counters, whose prices are for one call, less the counter that is read. The counters that are not read slow that
+build too, 13,953 a line against 11,988, so the prices are too high, by up to about 16%; the counts are exact). A line of all units, and of those without derived items:
+
+| | all, a line | of them distinct | without derived | of them distinct | instructions each |
+|---|---:|---:|---:|---:|---:|
+| `Scopes::find` | 1.67 | 0.51 by (key, environment) | 0.83 | 0.41 | 250 |
+| paths of two names or more (`walk_path`) | 0.95 | 0.37 by (path, environment) | 0.27 | 0.17 | 966 |
+| paths in types of other units (`published_type`) | 1.15 | 0.50 by (unit, path) | 0.75 | 0.34 | 861 |
+| what a use hides (`find_below`) | 0.52 | 0.08 by (key, open) | 0.06 | 0.03 | 249 |
+| searches of a table | 5.10 | 1.96 by (table, key) | 2.44 | 1.49 | 126 |
+| source names turned into a `Name` | 2.37 | 1.10 by text | 2.00 | 0.78 | 212 |
+| texts read from a segment | 2.32 | 0.95 by (segment, string) | 1.25 | 0.66 | 123 |
+
+A search makes 5.3 comparisons in a table of 52 members on average. No unit has more than 3 layers open at once.
+
+- *A search in every open layer* is not the cause. `find` already passes over the layers it searched in vain, and
+  searches 0.65 layers a call. All searches of layers together, with `find_below` and the candidates of a
+  constructor or label, are 280 a line, 2.3% of the check.
+- *Text turned into a number at every use* is one, in two places. A string of a segment is checked as UTF-8 and
+  hashed at each use: at most 650 a line. A source name is hashed once an occurrence, since the
+  parser gives each occurrence its own string: 504 a line, of which 270 for texts the unit already had. That is the
+  candidate for after R8c, below.
+- The third cause is larger: the same path is walked again, with the same answer.
+
+*Proposed, not built.* Upper limits a line, from these counts and prices, with 40 instructions for a hit; the check is
+11,988 a line for all, 7,195 without derived items, 32,519 with.
+
+| | all | without derived | with |
+|---|---:|---:|---:|
+| 1. The `Name` of a string of a segment, by string index: a `Vec<u32>` a worker, as `table_index` | 650 | 340 | 1,950 |
+| 2. The type index of a path of another unit, by its row, for one checked unit | 530 | 300 | 1,560 |
+| 3. The answer of `walk_path` with its modules, by the last name, for one environment | 530 | 100 | 2,370 |
+| 4. The answer of `find`, by key, for one environment and head binder | 250 | 80 | 950 |
+| 5. The answer of `find_below`, by key, for one open | 90 | 10 | 460 |
+| together, less at least 160, 100 and 400 that 1 and 2 both count | 1,890 | 730 | 6,880 |
+
+All five are dense tables, without a hash. 2 to 5 end with the unit or the environment they were made in, so none can
+outlive an interface. The answer for 2 is kept only for a type read without an alias; how many are is not counted.
+4 may take the place of the runs of `Passed`; the step tests decide.
+
+What stays as it is: a memo gives only what was *found*. `use_modules`, `use_path`, `mark_used` and `read_item` still run at
+every use, with its own location. So the marks, the order of the warnings, deprecation at each use
+and the notes of an open do not change. 5 changes how `use_open` learns that nothing is hidden, not what it reports.
+The units a path reads are logged by its first walk in the unit, and a second log of them adds nothing. A key of 4
+includes the head binder because a new value gives no new environment. The payload of a recursive module's binder
+changes after its environment is made: the module slice has to give a new environment there, or 3 may not keep it.
+
+*Repeated obligations.* Of 17,141 value obligations 12,135 repeat a value (by its declaration) and a skeleton of their
+unit; by the written name it is 11,773. None is without a type variable on both sides: every skeleton has a variable of its
+binding. In 5,239 repeats the value's type has no variable, and in 555 of these the skeleton's variables were
+solved too by then. Of 7,836 obligations of `Ok`, `Error`, `Some` and `Object` 5,995 repeat, none without a
+variable; in 722 the variables were solved by then.
+
 *Decided on these figures.*
 
 - One string a text in the parser's arena is a candidate for after R8c, not before. It
@@ -15089,7 +15222,7 @@ start on it and touch `walk/mod.rs` only at their own arms.
 | `with_passive_variants` | 8.6, decision 34 | built: set for the call of `Walker::possible` (decision 94) |
 | schemes generalized with a member; the table of `instance env` sites, three of them without a copy in today's checker | 8.11, decisions 101 and 107 | rule: decision 83; R6c, with the scopes of instances and `add_local_type` |
 | the callers and programs of 8.14 | 8.14 | R6b |
-| the choice by expected type, warning 41 | 9.3 | built (decision 96); `Members::warn_ambiguous` is set by R5b-5's set of warnings |
+| the choice by expected type, warning 41 | 9.3 | built (decision 96); asked of the set of warnings in force |
 | paths and the choice are not replayed by the oracle | 9.3 | R5c's comparison of rows |
 | one hash a name, and its figure | 9.6, 9.7 | R5b-1 |
 | a scope for every binding construct | 9.6 question 5 | R5b-1, decision 81 |
@@ -15115,6 +15248,7 @@ start on it and touch `walk/mod.rs` only at their own arms.
 | `unsafe_async` | typecore.ml:2534, 2816 | R5b-6 |
 | `%identity` suppresses warning 20 | typecore.ml:2025, 4522 | listed; no program reaches it |
 | an inline record that escapes | typecore.ml:2646 | R6e |
+| `{x, ...rest}` in a pattern | typecore.ml:1702-1771 | declines (`RecordRest`); no slice has it yet |
 
 **What an undone attempt leaves.** `Checker::restore` puts back what was written to a
 node, and forgets the memorized expansions when something was. No pool is cut: a node
@@ -15522,6 +15656,9 @@ Line numbers are compiler/ml/typecore.ml's. Files: `pattern.rs`,
       part is dropped, and WHAT IT UNIFIED STAYS (1788-1798); with both dropped
       the or-pattern is split. An error in a part is an error of the whole, no reason to split.
       `Extras::passive_variants` is set for the call (1932).
+      Each constructor typed again is reported again when it is deprecated (1559), and a literal of an
+      exception too (1580), without a place; but not the constructor a case starts with (CHECKER_DEPARTURES.md, N-4). So
+      `switch x { | A => 1 | B(_) => 2 }`, with `B` and a missing `D` deprecated, gives `B`, `D` without a place, 8.
 95. **Variables.** `Pats::variables` is a list of (binder, type) in the order met, and
     `WalkState::named` tells by name: bound here, or bound in the left part of an
     or-pattern whose right part is being typed. In the second state an occurrence takes the
@@ -15876,8 +16013,8 @@ Line numbers without a file are compiler/ml/typecore.ml's of this commit. Nothin
 138. **`assert`** (3774): `bool`, then `unit`; of the literal `false`, looked for as `break` is in 126, any type. Expansive when its argument is.
 
 139. **`check_unused` types a pattern again and warns again.** Each case after the first that is not unused goes through `partial_pred` (parmatch.ml:2465), whose warnings OCaml does not take back: 3 for a
-    deprecated constructor, a second time at the case, and 52 for `Failure("x")`, a second time without a place. The first case has none. So `possible` in the mode `SplitOr` raises these two. It holds for the
-    constructors of any variant; `possible.rs` has neither, and this slice adds both.
+    deprecated constructor, a second time at the case, and 52 for `Failure("x")`, a second time without a place. The first case has none, but a missing case has both too, before warning 8. The one at the case is not reported (N-4). It holds for the
+    constructors of any variant. Built with decision 94 (`Walker::possible`), without the exceptions, which are this slice's.
 
 **Frames.** One child at a time; slots in `WalkState::values`. None holds a speculation. A scope or level that is open on `Err` is given back by `expression`, as before.
 
@@ -15981,8 +16118,7 @@ The decisions start at 140, so that R5b-5 and R5b-6 can count on from 109.
     string to its end. An object's fields have the same order (typetexp.ml:592, 656): the
     checker reads them sorted by name, but GenType reads them as stored
     (translate_type_expr_from_types.ml:518). (Corrected: this said the source's order.)
-142. **`make_fixed_univars`** (typetexp.ml:677-703) looks at the variant nodes this annotation made, a
-    range of `Extras::variants`, not at the type. Only when a binder was entered.
+142. **`make_fixed_univars`** (typetexp.ml:677-703) looks at the nodes this annotation made, not at the type. Only when a binder was entered.
 143. **Fixed rows.** `type t = private [> ..]` and `private {..}` enter `t#row` first (typedecl.ml:1490),
     abstract, with `t`'s parameters: `ROW_OF` and `FIXED` as 10.1 laid them out, and
     `TypeTable::set_row_owner`. After the manifest its row variable becomes `t#row<params>`
@@ -16008,6 +16144,36 @@ The decisions start at 140, so that R5b-5 and R5b-6 can count on from 109.
     `Reither` field. Before both stands one load: has the unit a variant at all. The first is a walk of the syntax, in OCaml too: the
     answer is needed before the first pattern is typed. A yes to both: `correct_levels`, `instance_partial` a case, and the last unification
     with a full instance also when nothing is propagated (4869).
+     **An instance a case** (4850). One instance serves all cases only when two could not differ: the type has no generic variable, or only its open rows
+     are generic and no tag pattern has an argument (`Walker::take_once`). Sharing more is a wrong ACCEPT, not only another place of the error: a constructor
+     or a field in a pattern is looked up in the type expected there, and in a shared instance the cases before have said what that is. With
+     `type u = A | B`, `type w = A | C`, `type t<'a> = [#p('a) | #q('a)]` and a generic `v: t<'a>`, the cases `#p(B)` and `#q(A)` are refused by OCaml: alone, the `A` of the
+     second is the last one declared, of `w`. Shared, it is of `u` and the match is accepted. (When `'a` is not generic, as below a field of a parameter,
+     OCaml's instances are the type itself, and it accepts too.)
+     So that n cases of n tags are not n expansions of n tags, an instance `t<..>` of an abbreviation stays what it is, a node: the tag is found in ONE expansion of
+     `t`, its declaration, and its argument alone is copied, together with the parameters of that expansion, which are bound to the arguments of the instance as
+     `subst` binds them (ctype.ml:1121-1132). That holds for a parameter written twice, for one a `constraint` gives a structure, and for abbreviations in between
+     (`Checker::tag_of_use`). The instances are made one by their arguments, those the expansion has: `t<int>` and `t<string>` are one type when
+     `t<'a> = [#p(int)]`; with a constrained parameter they are expanded (`Checker::unify_uses`).
+     Two shapes still cost n tags for each of n cases, where the tags have arguments. Steps at 100 and at 1,000 tags, and those of a type with a name:
+
+     | Matched type | 100 | 1,000 | Why it stays |
+     |---|---:|---:|---|
+     | a generic row without a name | 83,199 | 7,125,869 | each case needs an instance of its own, and there is no declaration to find the tag in; somebody wrote all n tags out |
+     | `t<..>` with a `constraint` on a parameter | 101,052 | 8,202,121 | the parts of the argument are variables of the declaration too, so equal arguments do not say equal instances: they are expanded |
+     | `t<'b>` | 12,720 | 123,220 | |
+
+     **Rows made from source for the first time.** What earlier slices tested on rows built by hand, and what of it a program reaches now:
+     - two variants over one row variable, in every copy (8.14): `r6b_tests::JOINED`, `GIVEN_BACK`, the same through two other units, and the generated matches;
+     - the same pair in `duplicate_type` and in the instance of a member: only `partial_tests::two_variants_over_one_row_variable_have_one_copy`, on built graphs. A match does
+       call `duplicate_type`, but each case copies the result again and joins the pair there. The first to read that copy itself are `moregeneral`, when interfaces are compared (R6d), and
+       the levels of a GADT match (R6c): the first of the two to land brings the program. For a member no program is known: a declaration writes a row variable once, as the name of the whole variant, so it cannot write two variants over it;
+     - a row copied fixed, matched and unmatched (decision 47): by the polymorphic fields of `JOINED` and by `FIXED`. A row `reify` fixes needs a GADT: hand-made until R6c;
+     - `instance_partial`: the programs of 8.14, by `programs_of_the_partial_instance_have_todays_types`;
+     - cells of an object's fields and references of a published row: `USES`, `rows_of_other_units_have_todays_types`;
+     - `mcomp` of rows and objects, and a row in a set of instances: hand-made until R6c;
+     - `moregen` and `eqtype` of rows, as an interface asks: hand-made and generated graphs only, until interfaces are compared (R6d);
+     - the merge of types that hold a universal variable (PR#6744, `split_univars`): no program is known here that reaches it; hand-made only.
 148. **`check_absent_variant`** (2390-2419) runs with the delayed checks, before `check_unused` of its match. It is an ERROR, not a warning, and it is
     what refuses a tag that a later use of the scrutinee has excluded. So a match with tags is
     always delayed, a single one too.
@@ -16021,13 +16187,20 @@ The decisions start at 140, so that R5b-5 and R5b-6 can count on from 109.
     below the outer level (`generalizable` false), the enlarged target is tried under a speculation: the waiting half, then unify. When that fails, or the source is general, `subtype`, the waiting half, `force_subtype`.
     Only the type of the target goes on. A pair of data types, `int` or `string` on one side, is an arm R6e owns (relate.rs, step 9): the
     unit declines there, never clashes. The trace is in `Coercion`, its text R8c's.
-151. **Schemes with an open row.** The bit "has an opened row" is bit 30 of `Scheme::template`, written at the capture
-    (`template_has_open_row`), and `MEMBER_OPEN_ROW` for a member: such a template is instantiated by `instance_open`, which gives each use its own
-    settable-cells. `Graph::copy` and `instance` keep the name of a row variable (ctype.ml:826).
-152. **Declarations.** An object or variant below a parameter (`type t<'a> = [> #a] as 'a`, `constraint 'a = {"x": 'b}`) declines at first: the checks of 10.16 name a part
-    by its index, which a tag does not have. R6b takes it up after the annotations, with parts named by `Name`. Well-foundedness starts again below an object or a variant (`rec_ok`, typedecl.ml:953). Variance: `Rpresent` as the row; `Reither` with the
+151. **Schemes with an open row.** A template keeps the settable-cell of a field and the reference of an opened `Reither` tag, which each use must have
+    for itself. The second use of a value captures; when the template has such a field or tag (`Checker::copies_rows`), this use and all later ones are copies
+    (`Scheme::template` is `ROWS`), and so for an open row, whose variable keeps its name (ctype.ml:826) in a copy only. Cost, by reading and not measured: a copy takes the
+    steps of an instance and 1 more a node, for the pass over cells and references. A value used 1,000 times whose type has 10 nodes: about 10,000 steps more than with a
+    template, linear in the uses. The one capture that is thrown away takes 2 steps a node, once. Members are always copied. Decided while coding, in place of a bit and `instance_open`.
+152. **Declarations.** An object or variant below a parameter declines where a check looks into it: the checks of 10.16 name a part
+    by its index, which a tag does not have. Counted: none of the 3,811 files of the application and of the 158 of the runtime declares one, only tests do. Owner: R6f. OCaml accepts all of these, and each declines:
+    `type t<'a> = [> #a] as 'a`; `type u<'a> = D('a) constraint 'a = [> #a]` with `type v = C(u<[#a | #b]>)`; `type rec t<'a> = C('a, t<'a>) constraint 'a = {"x": int}`.
+    The constraint alone is checked: `type t<'a> = C('a, 'a) constraint 'a = [> #a]`, built and matched too. Well-foundedness starts again below an object or a variant (`rec_ok`, typedecl.ml:953). Variance: `Rpresent` as the row; `Reither` with the
     lower bits taken off; a settable field invariant (1127-1152). `flows_of` gets the three rules in place of its assertion.
-153. **Publication** writes the rows with the pools `segment.rs` has. Who writes values is 10.23's; until it is there, manifests only.
+153. **Publication: nothing to build yet.** The only caller of `publish` is `bridge/from_old.rs`, which writes the rows of today's checker; the new checker has no writer,
+    of manifests or of values, before 10.23 has one. What that writer owes for rows: `publish` copies the `a` of an extended node as it is, so
+    `Extras::descriptors`, `variants`, `row_fields` and names go to the segment beside it; a settled `Reither` reference is written as what it
+    is settled to, for a published row has no reference slot; the cell of a field becomes a bit; `t#row` is a declaration of its own, before its group.
 
 **Frames.** One child at a time, slots in `WalkState::values`.
 
@@ -16037,7 +16210,7 @@ The decisions start at 140, so that R5b-5 and R5b-6 can count on from 109.
 | `ObjectLiteral` | field `n` | flags; the type of each field |
 | `ObjectGet` | the object | none |
 | `ObjectSet` | object, value | flags; the field's type; the variables of a polymorphic one |
-| `Coercion` | the source | target; its run of waiting rows |
+| `Coercion` | the source | target |
 
 A `Coercion` frame has raised the level and `ObjectSet` may have: `expression` puts it back on `Err`. None holds a speculation while a child is typed.
 
@@ -16078,9 +16251,10 @@ A `Coercion` frame has raised the level and `ObjectSet` may have: `expression` p
 
 **A `t#row` in a published value** (settled: as OCaml). `type t = private [> #a]`, `let f = (x: t) => (x :> [> #a])` is typed, and then the
 unit is refused at `f`, "does not match the interface (inferred signature)", since the type of `f` has `t#row` in it. An object the same.
-Put to OCaml: the refusal stands when an interface hides `f`, whether it shows `t` as it is or abstract; `array<..>` around the type changes nothing; a value
-of a submodule counts. Accepted: `t` itself in the type; the coercion inside a function whose type does not show it; a submodule with a
-written signature that hides `f`. So the question is asked of the values of the signature INFERRED for the unit, before an interface is compared.
+Put to OCaml, for a unit without an interface: `array<..>` around the type changes nothing; a value of a submodule counts. Accepted: `t` itself in the type; the coercion inside a function whose type does not show it; a submodule with a
+written signature that hides `f`. So the question is asked of the values of the signature inferred for the unit.
+With an interface it is not asked: only the written signature is compared with (typemod.ml:1831-1848). One that hides `f` is accepted, whether it shows `t` as it is or
+abstract, with warning 32 at `f`, also in a submodule; one that writes `let f: t => [> #a]` is refused at `f`. Units with an interface decline until R6f.
 
 **Finding a tag in a row.** `tests/tests` and the runtime write 343 rows: median 2 tags, 99th percentile 18, 12 rows above 8, one above 32, with 69. Of 580 object
 types and literals the median is 1 field, the largest 7. The tags of a row are one run of 20-byte `RowFieldRow`s, no chain of pointers, and a tag is
@@ -16091,7 +16265,17 @@ known, and cost a load and a test on every other: not built. An object's fields 
 at the most: not built either. These are estimates; the meter replaces them in step 4 with a unit that uses the last of 8, 69 and 1,000 tags and fields, and above 15 a tag or 40 a
 field the question is open again.
 
-**Declines, with an owner.** Coercions of data types, `int`, `string`: R6e. `private` without a row variable: R6f. A tag's or a field's warning attribute:
+**Built, not as first written.**
+- The annotations are `walk/rowtype.rs`. A tag or a field is a part as soon as its types are translated, not when the row is left: `['a | #b([#c] as 'a)]` asks when `'a` is
+  read, and of two errors the first written is OCaml's. A name of the lower bound no tag has met is the error at the end.
+- `Extras::names`, the text the kernel sorts by, is indexed by the worker's `Name` and survives `reset`; a text is copied when a tag or field first has the name.
+- A field without a binder gets its empty `Poly` without a level of its own: what `generalize` lifts there, `unify_var` lowers again (typetexp.ml:554-570).
+- A tag is a `Parts` frame, not one of its own. A name written again in a literal is found once, when the literal is entered.
+- A coercion whose target names a type variable declines until R5b-1 has the half of an annotation that waits. A pair R6e has to answer sets
+  `Checker::undecided`; the unit declines when the coercion comes to `subtype`. A coercion the enlarged target answers does not ask.
+
+**Declines, with an owner.** Coercions of data types, `int`, `string`: R6e. A type written `| ...a | C` declines (`VariantSpread`, R6e), so its pattern
+`...a` is reached by no program with such a type: R6e runs the pattern's programs too. `private` without a row variable: R6f. A tag's or a field's warning attribute:
 R5b-5. `check_partial` and `check_unused` still decline (R5b-4), so step 2 of the slice waits for them. `Policy::Univars`: as before.
 
 **Expected instructions**, estimated from 2.2 and 3.3, without children; to be contradicted by measuring.
@@ -16220,13 +16404,16 @@ offer_unit_to_checker
     `check_nongen_schemes`, the usage checks, and freezing the signature.
 
     *Built so far* (`driver::take_new_road`, `bridge/rows.rs`): a unit whose every
-    construct the new checker covers, and an interface. Two are left to the old road by
-    `rows::has_tree`: a unit with a derived item (231), and an implementation with an external of a
-    relative path, whose `include` (182) is not made yet. `finish` skips nothing yet: it does those checks again, on the
+    construct the new checker covers, and an interface. `rows::has_tree` leaves a unit
+    with a derived item (231) to the old road. An external of a relative path is an `include`
+    (182), which both roads make by `typemod::include_external_as_value`. `finish` skips nothing yet: it does those checks again, on the
     signature that `to_old::own_signature` reads back from the segment, and publishes it by
-    today's road. So the segment is made and is not yet what the registry gets (163).
+    today's road. A reader on the new road gets the segment itself, with the digest a converted one
+    has (`from_old::hold_segment`); one on the old road still reads what today's road froze (163).
     A unit `finish` refuses before its output is visible goes down the old road, which writes
-    the text; it is logged as `tc-left`, one compiled this way as `tc-compiled`. Not offered are
+    the text; it is logged as `tc-left`, one compiled this way as `tc-compiled`. `scripts/tc_coverage.py`
+    fails on any `tc-left`, counts the units compiled, and compares their JavaScript with the OCaml
+    compiler's. A unit accepted and not compiled this way is logged as `tc-kept`, with the reason. Not offered are
     the callers that write a typed tree or give it to a tool, and a compile that reads one
     (`driver::reads_whole_tree`).
 161. **The worker holds the unit until its rows are read.** `bridge::units::check_unit`
@@ -16255,6 +16442,10 @@ offer_unit_to_checker
     does: without it warning 8 of a `let` lacks its hint about `let?`.
     Test: one unit for each kind of warning, under `new`: the old road takes it and today's
     text is printed once.
+    Nor does a unit with a polymorphic variant, an object, a coercion or a pattern `...t` (R6b):
+    `bridge/rows` and `bridge/types` have no form for them yet, and `has_tree` says no when a descriptor
+    of the unit's types is one of a row or an object, or `Rows::formless` is set. Whoever writes those
+    forms takes both conditions out. `t#row` needs a path through the unit there, as in the publication.
 163. **A segment is the publication.** Its old form (`to_old`) is what the registry
     is given, through today's constructor of `PortablePersStruct`; so the
     fingerprint, the hashes by item and `published_digest` are the same functions over

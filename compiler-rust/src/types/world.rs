@@ -287,6 +287,16 @@ impl World {
             .clone()
     }
 
+    /// `segment` is the one of the unit, before anybody asked. One table probe.
+    pub(crate) fn hold_segment(
+        &self,
+        pps: &Arc<PortablePersStruct>,
+        segment: Arc<crate::tc::segment::Segment>,
+    ) {
+        let held = self.unit_slot(pps).segment.set(Ok(segment));
+        assert!(held.is_ok(), "a unit is published once");
+    }
+
     /// As above, for the inverse bridge. Holding the original old signature
     /// does not run an inverse conversion; callers must explicitly ask.
     pub(crate) fn converted_old(
@@ -1183,6 +1193,7 @@ mod tests {
         PersStruct {
             ps_name: name.into(),
             ps_sig: Arc::new(vec![]),
+            ps_stamps: crate::cmi::persistent_env::UnitStamps::Published,
             ps_filename: format!("{name}.res"),
             ps_deprecated: None,
             ps_crcs: vec![],

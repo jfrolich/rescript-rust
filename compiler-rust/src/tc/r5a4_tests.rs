@@ -437,7 +437,7 @@ fn what_is_not_built_declines_under_its_name() {
         ("private {x: int}", PrivateType),
         ("k = {x: int}", Reexport),
         ("{x: int, y: 'a. ('a as 'b) => 'b}", PolyType),
-        ("{x: int, y: {\"z\": int}}", ObjectType),
+        ("{x: int, y: module(S)}", PackageType),
         ("{x: int, y: @warning(\"-3\") int}", WarningAttribute),
     ] {
         for text in [
@@ -467,12 +467,12 @@ fn what_is_not_built_declines_under_its_name() {
 fn a_label_met_twice_is_refused_before_any_type_is_read() {
     let mut side = NewSide::new();
     assert_eq!(
-        side.judge("type t = {x: {\"o\": int}, x: int}"),
+        side.judge("type t = {x: module(S), x: int}"),
         Verdict::Rejected
     );
     assert_eq!(
-        side.judge("type t = {x: {\"o\": int}, y: int}"),
-        Verdict::Declined(Declined::ObjectType)
+        side.judge("type t = {x: module(S), y: int}"),
+        Verdict::Declined(Declined::PackageType)
     );
 }
 

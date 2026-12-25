@@ -941,6 +941,11 @@ impl<'a> Builder<'a> {
         held(expr.without_parentheses().span())
     }
 
+    /// The position of what an assignment writes. O(1).
+    pub fn position_of_target(&self, target: &AssignmentTarget<'a>) -> Option<LamLoc> {
+        held(target.span())
+    }
+
     /// The position of `statement`. O(1).
     pub fn position_of(&self, statement: &S<'a>) -> Option<LamLoc> {
         held(statement.stmt.span())

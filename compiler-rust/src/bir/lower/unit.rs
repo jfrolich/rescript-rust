@@ -74,16 +74,13 @@ pub(super) fn lower_on<B: super::js_stmt::JsStmt>(js: B, input: super::super::br
         }
         if out.finished == Finished::True {
             if let Some(next) = next {
-                // C: compile_expr Let keeps the body's value after a finished
-                // declaration. The exports are read from that block.
+                // What follows is compiled and dropped, its value too
+                // (compiler/core/js_output.ml:119).
                 let tail = state.probe(Cx::value(), next)?;
-                let mut tail = state.realize(Cx::value(), tail);
-                let value = if matches!(cx.cont, Cont::Declare(_, _)) { tail.value.take() } else { None };
+                let tail = state.realize(Cx::value(), tail);
                 out = state.append_outputs(out, tail, None);
-                out.value = value;
                 if let Some(first) = accumulated.take() {
-                    let value = out.value.take();
-                    out = state.append_outputs(first, out, value);
+                    out = state.append_outputs(first, out, None);
                 }
                 state.register_mentioned(mentioned);
                 return Ok(state.complete_unit(Probed::Out(out)));
@@ -134,17 +131,18 @@ mod tests {
     // from each reference to them and noted the nodes it passed.
     // T6v: 20 less, and 23 in the units with a switch: the exports are read
     // from the program and the fold over the top level is gone.
+    // T6v: one less, the exports are handed on as variables.
     #[test]
     fn full_unit_allocation_boundary_conditionals() {
-        assert_unit_allocation_count("conditionals", 70);
+        assert_unit_allocation_count("conditionals", 69);
     }
     #[test]
     fn full_unit_allocation_boundary_switches() {
-        assert_unit_allocation_count("switches", 92);
+        assert_unit_allocation_count("switches", 91);
     }
     #[test]
     fn full_unit_allocation_boundary_applications() {
-        assert_unit_allocation_count("applications", 70);
+        assert_unit_allocation_count("applications", 69);
     }
     #[test]
     fn full_unit_allocation_boundary_member_applications() {
@@ -157,7 +155,7 @@ mod tests {
     }
     #[test]
     fn full_unit_allocation_boundary_untagged() {
-        assert_unit_allocation_count("untagged", 144);
+        assert_unit_allocation_count("untagged", 143);
     }
 
     /// Import is outside measurement; fresh state construction, lowering

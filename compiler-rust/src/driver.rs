@@ -285,7 +285,8 @@ fn place_location_free_warnings(
 /// Publish the signature a compilation registered for `module_name`. In
 /// signature check mode the publication is also compared with the frozen
 /// shared graph and reported; a difference fails the compilation. `checked` is
-/// what the new checker published of the unit, compared under `Both`.
+/// what the new checker published of the unit: compared under `Both`, and under
+/// `New` what a reader of the unit on the new road gets.
 #[allow(clippy::too_many_arguments)]
 fn publish_signature(
     env: &PersistentEnv,
@@ -295,7 +296,7 @@ fn publish_signature(
     type_ctx: &TypeContext,
     arena: &ParseArena,
     publication: SignaturePublicationMode,
-    checked: Option<&crate::tc::segment::Segment>,
+    checked: Option<std::sync::Arc<crate::tc::segment::Segment>>,
 ) -> Result<(Option<std::sync::Arc<PortablePersStruct>>, Option<crate::cmi::signature_check::PreparedReport>)> {
     let (unit, report) = if let Some(check) = &options.signature_check {
         match env.extract_module_update_checked(module_name, type_ctx, Some(arena), publication) {
@@ -305,10 +306,15 @@ fn publish_signature(
     } else {
         (env.extract_module_update(module_name, type_ctx, Some(arena), publication), None)
     };
-    if options.checker == CheckerChoice::Both
-        && let Some(unit) = &unit
-    {
-        crate::tc::bridge::from_old::check_published(unit, checked).map_err(anyhow::Error::msg)?;
+    if let Some(unit) = &unit {
+        use crate::tc::bridge::from_old::{check_published, hold_segment};
+        match (options.checker, checked) {
+            (CheckerChoice::Both, checked) => {
+                check_published(unit, checked.as_deref()).map_err(anyhow::Error::msg)?;
+            }
+            (CheckerChoice::New, Some(segment)) => hold_segment(unit, segment, type_ctx),
+            _ => {}
+        }
     }
     Ok((unit, report))
 }
@@ -534,7 +540,8 @@ struct Accepted<'a, T> {
     published: Option<crate::tc::segment::Segment>,
     /// What [`type_structure_two_modes`] hands to its continuation, when the rest of
     /// the compile takes it from the new checker.
-    typed: Option<(TypeCheckContext<'a>, T, Env)>,
+    /// With its publication.
+    typed: Option<(TypeCheckContext<'a>, T, Env, crate::tc::segment::Segment)>,
 }
 
 /// What the new checker says of a unit, or why it did not
@@ -589,6 +596,8 @@ where
                 return Accepted { published: Some(published), typed: None };
             }
             if unit.whole_tree || !rows::has_tree(checked, &checked_unit) {
+                let why = if unit.whole_tree { "its tree is read" } else { "a warning or a derived item" };
+                log::debug!(target: "rescript_checker", "tc-kept {filename}: {why}");
                 return Accepted { published: None, typed: None };
             }
             let type_ctx = made.get_or_init(|| attempt_type_context(unit, None));
@@ -599,7 +608,7 @@ where
             let typed = env.ok().map(|env| {
                 let segment = checked.publish(&checked_unit, deprecated);
                 let typed = rows::tree(checked, &checked_unit, &segment, &mut tctx, env.clone());
-                (tctx, typed, env)
+                (tctx, typed, env, segment)
             });
             Accepted { published: None, typed }
         },
@@ -10504,8 +10513,9 @@ struct AttemptOutput {
     publication: AttemptPublication,
     mode: crate::types::context::CheckMode,
     signature_report: Option<Box<crate::cmi::signature_check::PreparedReport>>,
-    /// What the new checker published of the unit; `None` under `Old`.
-    checked: Option<std::rc::Rc<crate::tc::segment::Segment>>,
+    /// What the new checker published of the unit; `None` under `Old`, and for a unit it
+    /// did not accept.
+    checked: Option<std::sync::Arc<crate::tc::segment::Segment>>,
     #[cfg(feature = "test-hooks")]
     force_unexplained_failure: bool,
 }
@@ -10619,7 +10629,7 @@ enum NewRoad<R> {
     Old {
         offered: CheckerAnswer<()>,
         /// Shared by the attempts, each of which publishes today's signature anew.
-        published: Option<std::rc::Rc<crate::tc::segment::Segment>>,
+        published: Option<std::sync::Arc<crate::tc::segment::Segment>>,
         /// Where the location scopes of a context made here stopped.
         next_scope: Option<u32>,
     },
@@ -10641,10 +10651,10 @@ where
     for<'b> crate::tc::unit::Items<'b>: From<&'b S>,
 {
     let made = std::cell::OnceCell::new();
-    let (tctx, typed, env) = match offer_unit_to_checker(unit, syntax, &made) {
+    let (tctx, typed, env, segment) = match offer_unit_to_checker(unit, syntax, &made) {
         Ok(Ok(Accepted { typed: Some(typed), .. })) => typed,
         Ok(Ok(Accepted { published, .. })) => {
-            let published = published.map(std::rc::Rc::new);
+            let published = published.map(std::sync::Arc::new);
             return NewRoad::Old { offered: Ok(Ok(())), published, next_scope: None };
         }
         Ok(Err(stop)) => return NewRoad::Old { offered: Ok(Err(stop)), published: None, next_scope: None },
@@ -10652,6 +10662,7 @@ where
     };
     let filename = unit.filename;
     let mut reports = AttemptOutput::new(unit.mode);
+    reports.checked = Some(std::sync::Arc::new(segment));
     let output = {
         let type_ctx = made.get().expect("the context of the tree");
         let output = finish(type_ctx, tctx, Ok((typed, env)), syntax, &mut reports);
@@ -11411,7 +11422,7 @@ fn compile_until_js(
         // nodes, but keep the result private until all validation has passed.
         let pers_struct = if options.publish_in_process_signature {
             let _publication_guard = crate::perf_counters::SignaturePublication::begin();
-            let (signature, report) = publish_signature(&internal_env, options, module_name, filename, type_ctx, arena, publication, attempt_output.checked.as_deref())?;
+            let (signature, report) = publish_signature(&internal_env, options, module_name, filename, type_ctx, arena, publication, attempt_output.checked.take())?;
             attempt_output.signature_report(report)?;
             signature
         } else { None };
@@ -12434,7 +12445,7 @@ pub fn typecheck_preprocessed_signature_in_process(
         type_ctx,
         arena,
         SignaturePublicationMode::Eager,
-        attempt_output.checked.as_deref(),
+        attempt_output.checked.take(),
     )?;
     attempt_output.signature_report(signature_report)?;
 

@@ -1011,15 +1011,15 @@ fn an_imported_value_is_a_leaf() {
     let copy = b.copy_members(&chain.expr, 0, |_| {});
     assert_eq!(copy.row, chain.row);
     // Each read keeps its position, the inner one its own.
-    let (mut inner, mut outer) = (b.reference(3, 0), None);
-    for at in [1, 2].map(crate::lambda::LamLoc::for_test) {
+    let mut inner = b.reference(3, 0);
+    for at in [1, 2] {
         inner = b.dot(inner, "field", Some(0), false);
-        b.locate(&mut inner, at);
-        outer = Some(at);
+        b.locate(&mut inner, crate::lambda::LamLoc::for_test(at));
     }
     let copied = b.copy_members(&inner.expr, 0, |_| {});
     let Expression::StaticMemberExpression(read) = &copied.expr else { panic!("a member read") };
-    assert_eq!((b.position(&copied.expr), b.position(&read.object)), (outer, Some(crate::lambda::LamLoc::for_test(1))));
+    let held = [b.position(&copied.expr), b.position(&read.object)];
+    assert_eq!(held, [2, 1].map(|at| Some(crate::lambda::LamLoc::for_test(at))));
     let all = flag::PURE | flag::STRICT | flag::DELAY_SAFE | flag::SUBEXPR | flag::DUPLICABLE;
     assert_eq!(imported.row.flags, all);
     let right = b.reference(3, 0);

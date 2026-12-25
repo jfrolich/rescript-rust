@@ -46,6 +46,7 @@ use crate::lambda::lam_primitive::{Cst, Mutable, Primitive};
 use crate::lambda::lam_stats::IdentTable;
 use crate::lambda::{Lambda, SwitchCaseTag, SwitchKey, TagInfo};
 use crate::lambda::{LamLoc, LamLocTable};
+use crate::ocaml_hash::{ocaml_hash_final_mix, ocaml_hash_mix_uint32, ocaml_hashtbl_hash_string};
 use tracing::info_span;
 
 use super::js_exp_make::{
@@ -109,9 +110,11 @@ impl BlockOutput {
     /// `Js_output.append_output` (js_output.ml:118-138) of two outputs
     /// without a value: a finished first output is kept as it is, an empty
     /// `dummy` second one is dropped, an empty first one gives the second,
-    /// and otherwise the blocks are joined under the second's flag. Both
-    /// outputs are compiled before this is called, as in OCaml.
-    pub(crate) fn append(self, next: Self) -> Self {
+    /// and otherwise the blocks are joined under the second's flag, each
+    /// opened when it is one block (134-137). Both outputs are compiled
+    /// before this is called, as in OCaml. Cost: one move per statement of
+    /// `next`, and of an opened block.
+    pub(crate) fn append(self, j: &JsArena, next: Self) -> Self {
         if self.finished == OutputFinished::True
             || (next.block.is_empty() && next.finished == OutputFinished::Dummy)
         {
@@ -120,8 +123,8 @@ impl BlockOutput {
         if self.block.is_empty() {
             return next;
         }
-        let mut block = self.block;
-        block.extend(next.block);
+        let mut block = JS::unnest_block(self.block, j);
+        block.extend(JS::unnest_block(next.block, j));
         Self {
             block,
             finished: next.finished,
@@ -450,13 +453,54 @@ pub(crate) fn cmj_export_arity_to_external(info: CmjExportArity) -> ExternalArit
 }
 
 /// The continuation of a lowering whose output is not used.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy)]
 enum Discarded {
     /// `NeedValue should_return` of a tail.
     TailValue,
     /// `NeedValue Not_tail`.
     Value,
     Assign,
+}
+
+/// The labels that a lowering whose output is not used takes, for each node and
+/// continuation that was lowered so. Most are tails that take none, as all are in
+/// a unit without loops: those have one bit for each node of the arena.
+#[derive(Default)]
+struct DiscardedLabels {
+    /// The tails that take no label.
+    tails: Vec<u64>,
+    /// The others, a row for each node: `KNOWN` and the number modulo 2^31, as
+    /// labels are printed, or 0. Empty until there is one.
+    rows: Vec<[u32; 3]>,
+}
+
+impl DiscardedLabels {
+    const KNOWN: u32 = 1 << 31;
+
+    /// O(1).
+    fn get(&self, lam: Lam, how: Discarded) -> Option<Wrapping<u32>> {
+        let word = self.tails.get(lam.index() / 64).copied().unwrap_or(0);
+        if matches!(how, Discarded::TailValue) && word >> (lam.index() % 64) & 1 != 0 {
+            return Some(Wrapping(0));
+        }
+        let entry = self.rows.get(lam.index())?[how as usize];
+        (entry & Self::KNOWN != 0).then_some(Wrapping(entry & !Self::KNOWN))
+    }
+
+    /// O(1), and once in a while a table of zeros for the `nodes` of the arena.
+    fn insert(&mut self, nodes: usize, lam: Lam, how: Discarded, labels: Wrapping<u32>) {
+        if matches!(how, Discarded::TailValue) && labels.0 == 0 {
+            if self.tails.len() <= lam.index() / 64 {
+                self.tails.resize(nodes.div_ceil(64).max(self.tails.len() * 2), 0);
+            }
+            self.tails[lam.index() / 64] |= 1 << (lam.index() % 64);
+            return;
+        }
+        if self.rows.len() <= lam.index() {
+            self.rows.resize(nodes.max(self.rows.len() * 2), [0; 3]);
+        }
+        self.rows[lam.index()][how as usize] = labels.0 | Self::KNOWN;
+    }
 }
 
 struct SavedFunctionScope {
@@ -502,6 +546,9 @@ pub struct LambdaCompiler {
     flat_make_paths: Vec<crate::lambda::FlatMakePath>,
     pub(crate) awaited_units: AHashSet<Ident>,
     pub(crate) assignable: AHashSet<Ident>,
+    /// The variables that OCaml declares twice in one scope and that here
+    /// are two (`default_beside_fallback`), both of each pair.
+    pub(crate) twice: AHashSet<Ident>,
     /// Resolves the location handles of the Lambda being compiled and of the
     /// JS IR built from it; imported lambdas are rebased into it.
     lam_locs: LamLocTable,
@@ -531,13 +578,14 @@ pub struct LambdaCompiler {
     /// many times it is still joined (`LamArena::join_statements`).
     joined: Option<(Lam, u32)>,
     /// The labels that a lowering OCaml throws away uses up, for each branch
-    /// of a returned conditional that needs statements.
-    discarded_labels: AHashMap<(Lam, Discarded), Wrapping<u32>>,
+    /// of a returned conditional that needs statements. In a unit without
+    /// `break` and `continue` only that a tail is no expression.
+    discarded_labels: DiscardedLabels,
     /// The Lambda nodes compiled, each time one is compiled.
     #[cfg(test)]
     pub(crate) compiled_nodes: u64,
     /// The first error, which is the one OCaml raises.
-    diagnostic: Option<(LamLoc, ProgramError)>,
+    pub(crate) diagnostic: Option<(LamLoc, ProgramError)>,
     /// The unit to run the shadow rounds for before the Lambda passes
     /// (`RESCRIPT_BACKEND=check` only), and what they reported.
     shadow_unit: Option<String>,
@@ -625,6 +673,7 @@ impl LambdaCompiler {
             flat_make_paths: Vec::new(),
             awaited_units: AHashSet::new(),
             assignable: AHashSet::new(),
+            twice: AHashSet::new(),
             lam_locs: LamLocTable::opaque(),
             if_return_finished: AHashMap::new(),
             external_module_ids: AHashMap::new(),
@@ -636,7 +685,7 @@ impl LambdaCompiler {
             loop_label_counter: Wrapping(0),
             next_group: None,
             joined: None,
-            discarded_labels: AHashMap::new(),
+            discarded_labels: DiscardedLabels::default(),
             #[cfg(test)]
             compiled_nodes: 0,
             diagnostic: None,
@@ -889,6 +938,7 @@ impl LambdaCompiler {
             });
         self.awaited_units =
             crate::lambda::lam_compile_main::awaited_units(&simplified.arena, simplified.lam);
+        self.twice.clear();
         self.assignable = crate::lambda::lambda_traverse::arena_assigned_variables(
             &simplified.arena,
             simplified.lam,
@@ -976,7 +1026,7 @@ impl LambdaCompiler {
             };
             let deps = {
                 let _phase = info_span!("compiler.js_pass_tailcall_inline").entered();
-                apply_js_tailcall_inline_pass(deps, &self.assignable)
+                apply_js_tailcall_inline_pass(deps, &self.assignable, &self.twice)
             };
             let deps = {
                 let _phase = info_span!("compiler.js_pass_record_rest").entered();
@@ -994,7 +1044,7 @@ impl LambdaCompiler {
             let deps = self.finish_spliced_output(deps, &possible_required_modules);
             let checked = candidate.map(|candidate| match candidate {
                 Ok(candidate) => {
-                    let crate::bir::shadow::LowerCandidate { arena: j, block, exports, asked_modules, error, mut stats, decisions, unsealed, qualified, names, oxc } = candidate;
+                    let crate::bir::shadow::LowerCandidate { arena: j, block, exports, asked_modules, error, mut stats, decisions, twice, unsealed, qualified, names, oxc } = candidate;
                     // The exports are the lowering's (bir/lower/export.rs).
                     let unsealed = unit_program(unsealed.program.arena, unsealed.program.block, exports.clone(), None);
                     let mut new = unit_program(j, block, exports, shadow_side_effect);
@@ -1037,7 +1087,7 @@ impl LambdaCompiler {
                     // The decisions of the splice against those of the
                     // tail-call pass on the program that pass would
                     // receive. Counted in the report.
-                    stats.decisions = crate::bir::shadow::compare_decisions(&decisions, &apply_js_flatten_pass(unsealed).program);
+                    stats.decisions = crate::bir::shadow::compare_decisions(&decisions, &twice, &apply_js_flatten_pass(unsealed).program);
                     crate::bir::shadow::LowerCheck::Supported(Box::new(crate::bir::shadow::LowerPair {
                         stats,
                         programs: [deps.clone(), new],
@@ -1478,6 +1528,12 @@ impl LambdaCompiler {
         })
     }
 
+    /// `Js_output.append_output` (js_output.ml:119) after a finished `prelude`:
+    /// what follows is dropped and the value is `undefined`. O(1).
+    fn finished_output(&mut self, prelude: Block) -> Compiled {
+        Compiled { prelude, expr: JE::undefined(false, &mut self.j), finished: OutputFinished::True }
+    }
+
     /// Whether `lam`, which has the rest `body`, is a top-level group. OCaml
     /// compiles each with a fresh `loop_label_counter` (`Single`, `Recursive`
     /// and `Nop` in `lam_compile_main.ml:31-68`); a binding inside a group, in
@@ -1590,11 +1646,7 @@ impl LambdaCompiler {
                 let body_compiled = self.compile_expr(a, body);
                 let mut prelude = binding.block;
                 if binding.finished == OutputFinished::True {
-                    return Compiled {
-                        prelude,
-                        expr: body_compiled.expr,
-                        finished: OutputFinished::True,
-                    };
+                    return self.finished_output(prelude);
                 }
                 prelude.extend(body_compiled.prelude);
                 Compiled {
@@ -1617,11 +1669,7 @@ impl LambdaCompiler {
                 let body_compiled = self.compile_expr(a, body);
                 let mut prelude = recursive.block;
                 if recursive.finished == OutputFinished::True {
-                    return Compiled {
-                        prelude,
-                        expr: body_compiled.expr,
-                        finished: OutputFinished::True,
-                    };
+                    return self.finished_output(prelude);
                 }
                 prelude.extend(body_compiled.prelude);
                 Compiled {
@@ -1811,7 +1859,7 @@ impl LambdaCompiler {
                         &body_block,
                         &mut self.j,
                     )],
-                    expr: JE::undefined(false, &mut self.j),
+                    expr: JE::undefined(true, &mut self.j),
                     finished: OutputFinished::False,
                 }
             }
@@ -1879,7 +1927,7 @@ impl LambdaCompiler {
                 prelude.push(JS::exp(assign, &mut self.j));
                 Compiled {
                     prelude,
-                    expr: JE::undefined(false, &mut self.j),
+                    expr: JE::undefined(true, &mut self.j),
                     finished: OutputFinished::False,
                 }
             }
@@ -1943,7 +1991,7 @@ impl LambdaCompiler {
         {
             self.compiled_nodes += 1;
         }
-        if let Some(&labels) = self.discarded_labels.get(&(lam, Discarded::TailValue)) {
+        if let Some(labels) = self.discarded_labels.get(lam, Discarded::TailValue) {
             self.loop_label_counter += labels;
             return None;
         }
@@ -1953,7 +2001,9 @@ impl LambdaCompiler {
             let cond_start = self.loop_label_counter;
             let test = self.compile_expr(a, cond);
             let labels = self.loop_label_counter - cond_start;
-            self.discarded_labels.insert((cond, Discarded::Value), labels);
+            if a.has_loop_jumps() {
+                self.discarded_labels.insert(a.node_count(), cond, Discarded::Value, labels);
+            }
             let then_value = self.compile_tail_value(a, targets, then_);
             let else_value = self.compile_tail_value(a, targets, else_);
             match (then_value, else_value) {
@@ -2000,7 +2050,7 @@ impl LambdaCompiler {
         let output = output.filter(|output| output.prelude.is_empty());
         if output.is_none() {
             let labels = self.loop_label_counter - start;
-            self.discarded_labels.insert((lam, Discarded::TailValue), labels);
+            self.discarded_labels.insert(a.node_count(), lam, Discarded::TailValue, labels);
         }
         output
     }
@@ -2033,12 +2083,12 @@ impl LambdaCompiler {
         if !a.has_loop_jumps() {
             return Wrapping(0);
         }
-        if let Some(&labels) = self.discarded_labels.get(&(lam, Discarded::Assign)) {
+        if let Some(labels) = self.discarded_labels.get(lam, Discarded::Assign) {
             return labels;
         }
         let labels = if let Node::If { cond, then_, else_ } = a.node(lam) {
-            let test = match self.discarded_labels.get(&(cond, Discarded::Value)) {
-                Some(&labels) => labels,
+            let test = match self.discarded_labels.get(cond, Discarded::Value) {
+                Some(labels) => labels,
                 None => self.labels_of(|this| {
                     this.compile_expr(a, cond);
                 }),
@@ -2050,7 +2100,7 @@ impl LambdaCompiler {
                 this.compile_assign_to_target_output(a, &target, lam);
             })
         };
-        self.discarded_labels.insert((lam, Discarded::Assign), labels);
+        self.discarded_labels.insert(a.node_count(), lam, Discarded::Assign, labels);
         labels
     }
 
@@ -2234,7 +2284,7 @@ impl LambdaCompiler {
 
         Compiled {
             prelude,
-            expr: JE::undefined(false, &mut self.j),
+            expr: JE::undefined(true, &mut self.j),
             finished: OutputFinished::False,
         }
     }
@@ -2295,7 +2345,7 @@ impl LambdaCompiler {
 
         Compiled {
             prelude,
-            expr: JE::undefined(false, &mut self.j),
+            expr: JE::undefined(true, &mut self.j),
             finished: OutputFinished::False,
         }
     }
@@ -2323,7 +2373,7 @@ impl LambdaCompiler {
             let (id, expr) = bindings[index];
             let (code, binding_declarations) =
                 self.compile_recursive_binding(a, &id, expr, bindings, &group);
-            output = code.append(output);
+            output = code.append(&self.j, output);
             // `Ext_list.append declare_ids ids`.
             let mut later = std::mem::take(&mut declarations);
             declarations = binding_declarations;
@@ -2332,7 +2382,7 @@ impl LambdaCompiler {
         if declarations.is_empty() {
             output
         } else {
-            BlockOutput::make(declarations).append(output)
+            BlockOutput::make(declarations).append(&self.j, output)
         }
     }
 
@@ -2526,7 +2576,7 @@ impl LambdaCompiler {
                 let binding =
                     self.compile_let_binding_output(a, inner_kind, &inner_id, inner_value);
                 let body = self.compile_let_binding_output(a, kind, id, body);
-                binding.append(body)
+                binding.append(&self.j, body)
             }
             Node::StaticCatch {
                 body,
@@ -2555,7 +2605,7 @@ impl LambdaCompiler {
                         a, id, label, &bindings, body, handler,
                     )
                 };
-                declaration.append(catch)
+                declaration.append(&self.j, catch)
             }
             Node::If { cond, then_, else_ } => {
                 BlockOutput::make(self.compile_if_binding_block(a, kind, id, cond, then_, else_))
@@ -2594,7 +2644,7 @@ impl LambdaCompiler {
                 // lam_compile.ml:1905-1910: both parts are compiled first.
                 let first = self.compile_effect_block_output(a, first);
                 let second = self.compile_let_binding_output(a, kind, id, second);
-                first.append(second)
+                first.append(&self.j, second)
             }
             Node::Switch {
                 scrut,
@@ -2940,7 +2990,7 @@ impl LambdaCompiler {
                 // body, then `append_output`.
                 let binding = self.compile_let_binding_output(a, kind, &id, value);
                 let body = self.compile_return_output(a, body);
-                binding.append(body)
+                binding.append(&self.j, body)
             }
             Node::LetRec { ids, values, body } => {
                 // Mirror OCaml's `Lletrec` arm in `compile_lambda`
@@ -2956,7 +3006,7 @@ impl LambdaCompiler {
                 let bindings = letrec_bindings(a, ids, values);
                 let recursive = self.compile_recursive_bindings_output(a, &bindings);
                 let body = self.compile_return_output(a, body);
-                recursive.append(body)
+                recursive.append(&self.j, body)
             }
             Node::Apply { func, args, info } => {
                 let mut compiled = self.compile_apply_call(a, func, args, info);
@@ -2981,7 +3031,7 @@ impl LambdaCompiler {
                 // lam_compile.ml:1905-1910: both parts are compiled first.
                 let first = self.compile_effect_block_output(a, first);
                 let second = self.compile_return_output(a, second);
-                first.append(second)
+                first.append(&self.j, second)
             }
             Node::StaticRaise { label, args } => {
                 if let Some(output) = self.compile_static_raise_jump_output(a, label, args) {
@@ -3143,7 +3193,7 @@ impl LambdaCompiler {
                 .rev()
                 .fold(exit_assignment, |acc, (binding, arg)| {
                     let output = self.compile_assign_to_target_output(a, binding, arg);
-                    output.append(acc)
+                    output.append(&self.j, acc)
                 });
         Some(output)
     }
@@ -3171,7 +3221,7 @@ impl LambdaCompiler {
                 .into_iter()
                 .collect(),
         );
-        BlockOutput::make(declarations).append(body_output.append(cases))
+        BlockOutput::make(declarations).append(&self.j, body_output.append(&self.j, cases))
     }
 
     /// [`Self::compile_staticcatch_effect_output`] for a flattened code
@@ -3197,7 +3247,7 @@ impl LambdaCompiler {
                 .into_iter()
                 .collect(),
         );
-        BlockOutput::make(declarations).append(body_output.append(cases))
+        BlockOutput::make(declarations).append(&self.j, body_output.append(&self.j, cases))
     }
 
     /// [`Self::compile_staticcatch_effect_output`] for a flattened code
@@ -3222,7 +3272,7 @@ impl LambdaCompiler {
                 .into_iter()
                 .collect(),
         );
-        BlockOutput::make(declarations).append(body_output.append(cases))
+        BlockOutput::make(declarations).append(&self.j, body_output.append(&self.j, cases))
     }
 
     /// [`Self::compile_multi_staticcatch_effect_output`] in a return
@@ -3247,7 +3297,7 @@ impl LambdaCompiler {
                 .into_iter()
                 .collect(),
         );
-        BlockOutput::make(declarations).append(body_output.append(cases))
+        BlockOutput::make(declarations).append(&self.j, body_output.append(&self.j, cases))
     }
 
     /// [`Self::compile_staticcatch_effect_output`] in a return continuation
@@ -3277,7 +3327,7 @@ impl LambdaCompiler {
             let cond = self.staticcatch_exit_test(&exit_id, exit_code);
             BlockOutput::make(vec![JS::if_(cond, &handler_block, &[], &mut self.j)])
         };
-        BlockOutput::make(declarations).append(body_output.append(cases))
+        BlockOutput::make(declarations).append(&self.j, body_output.append(&self.j, cases))
     }
 
     /// [`Self::compile_staticcatch_effect_output`] in a return continuation
@@ -3305,7 +3355,7 @@ impl LambdaCompiler {
             let cond = self.staticcatch_exit_test(&exit_id, exit_code);
             BlockOutput::make(vec![JS::if_(cond, &handler_block, &[], &mut self.j)])
         };
-        BlockOutput::make(declarations).append(body_output.append(cases))
+        BlockOutput::make(declarations).append(&self.j, body_output.append(&self.j, cases))
     }
 
     /// lam_compile.ml:1063-1101 `compile_staticcatch`, explicit jumps: the
@@ -3335,7 +3385,7 @@ impl LambdaCompiler {
             let cond = self.staticcatch_exit_test(&exit_id, exit_code);
             BlockOutput::make(vec![JS::if_(cond, &handler_block, &[], &mut self.j)])
         };
-        BlockOutput::make(declarations).append(body_output.append(cases))
+        BlockOutput::make(declarations).append(&self.j, body_output.append(&self.j, cases))
     }
 
     /// lam_compile.ml:1063-1101 `compile_staticcatch`, explicit jumps: the
@@ -3367,7 +3417,7 @@ impl LambdaCompiler {
             let cond = self.staticcatch_exit_test(&exit_id, exit_code);
             BlockOutput::make(vec![JS::if_(cond, &handler_block, &[], &mut self.j)])
         };
-        BlockOutput::make(declarations).append(body_output.append(cases))
+        BlockOutput::make(declarations).append(&self.j, body_output.append(&self.j, cases))
     }
 
     /// lam_compile.ml:1022-1047, the pseudo-jump arm of
@@ -3391,7 +3441,7 @@ impl LambdaCompiler {
             this.compile_tail_loop_return_output(a, body, tail_loop)
         });
         let handler_output = self.compile_tail_loop_return_output(a, handler, tail_loop);
-        BlockOutput::make(declarations).append(body_output.append(handler_output))
+        BlockOutput::make(declarations).append(&self.j, body_output.append(&self.j, handler_output))
     }
 
     /// lam_compile.ml:1022-1047, the pseudo-jump arm of
@@ -3414,7 +3464,7 @@ impl LambdaCompiler {
             this.compile_return_output(a, body)
         });
         let handler_output = self.compile_return_output(a, handler);
-        BlockOutput::make(declarations).append(body_output.append(handler_output))
+        BlockOutput::make(declarations).append(&self.j, body_output.append(&self.j, handler_output))
     }
 
     /// lam_compile.ml:969-986 `compile_staticraise` to a pseudo jump
@@ -3445,7 +3495,7 @@ impl LambdaCompiler {
                     return acc;
                 }
                 self.compile_assign_to_target_output(a, binding, arg)
-                    .append(acc)
+                    .append(&self.j, acc)
             },
         );
         Some(output)
@@ -3692,7 +3742,7 @@ impl LambdaCompiler {
                 // lam_compile.ml:1867-1877.
                 let binding = self.compile_let_binding_output(a, kind, &id, value);
                 let body = self.compile_tail_loop_return_output(a, body, tail_loop);
-                binding.append(body)
+                binding.append(&self.j, body)
             }
             Node::LetRec { ids, values, body } => {
                 // compiler/core/lam_compile.ml:2046-2057 preserves the outer
@@ -3700,7 +3750,7 @@ impl LambdaCompiler {
                 let bindings = letrec_bindings(a, ids, values);
                 let recursive = self.compile_recursive_bindings_output(a, &bindings);
                 let body = self.compile_tail_loop_return_output(a, body, tail_loop);
-                recursive.append(body)
+                recursive.append(&self.j, body)
             }
             Node::Apply { func, args, info } => {
                 if let Some(block) = self.try_compile_self_tailcall_block(a, func, args, tail_loop)
@@ -3728,7 +3778,7 @@ impl LambdaCompiler {
                 // lam_compile.ml:1905-1910.
                 let first = self.compile_effect_block_output(a, first);
                 let second = self.compile_tail_loop_return_output(a, second, tail_loop);
-                first.append(second)
+                first.append(&self.j, second)
             }
             Node::StaticRaise { label, args } => {
                 if let Some(output) = self.compile_static_raise_jump_output(a, label, args) {
@@ -4404,6 +4454,10 @@ impl LambdaCompiler {
         }
     }
 
+    /// `S.if_ ~declaration:(kind, id)` (js_stmt_make.ml:245-333) of two
+    /// branches that assign `id`: one declaration with a conditional value, or
+    /// the declaration and the `if`. Cost: O(1) for the first, else that of
+    /// `JS::if_`.
     pub(crate) fn compile_declared_if_block(
         &mut self,
         kind: LetKind,
@@ -4486,7 +4540,8 @@ impl LambdaCompiler {
     /// Every earlier statement in `body` was produced BEFORE `id` was brought
     /// into scope (scrut prelude, switch dispatch, etc.), so none of them can
     /// reference `id`; moving the declaration past them preserves semantics
-    /// while matching OCaml's shape.
+    /// while matching OCaml's shape. Cost: O(1) when the last statement takes
+    /// the declaration, else one move per statement of `body`.
     pub(crate) fn prepend_declaration_or_fold_final_assignment(
         &mut self,
         kind: LetKind,
@@ -4564,13 +4619,17 @@ impl LambdaCompiler {
         vec![JS::if_(cond, &then_block, &else_block, &mut self.j)]
     }
 
+    /// `Js_output.output_as_block` (js_output.ml:82-86) of `lam` assigned to
+    /// `result`: a block that is the only statement is opened. Cost:
+    /// compiling `lam`, and one step per statement of an opened block.
     pub(crate) fn compile_assign_to_target_block(
         &mut self,
         a: &mut LamArena,
         result: &Ident,
         lam: Lam,
     ) -> Block {
-        self.compile_assign_to_target_output(a, result, lam).block
+        let block = self.compile_assign_to_target_output(a, result, lam).block;
+        JS::unnest_block(block, &self.j)
     }
 
     /// `compile_lambda {cxt with continuation = Assign result} lam`, with
@@ -4605,7 +4664,7 @@ impl LambdaCompiler {
                 // alone.
                 let binding = self.compile_let_binding_output(a, kind, &id, value);
                 let body = self.compile_assign_to_target_output(a, result, body);
-                binding.append(body)
+                binding.append(&self.j, body)
             }
             Node::LetRec { ids, values, body } => {
                 // lam_compile.ml:2048-2061: the body has the continuation of
@@ -4613,7 +4672,7 @@ impl LambdaCompiler {
                 let bindings = letrec_bindings(a, ids, values);
                 let bindings = self.compile_recursive_bindings_output(a, &bindings);
                 let body = self.compile_assign_to_target_output(a, result, body);
-                bindings.append(body)
+                bindings.append(&self.j, body)
             }
             Node::Apply { func, args, info } => {
                 let compiled = self.compile_apply_call(a, func, args, info);
@@ -4627,7 +4686,7 @@ impl LambdaCompiler {
                 // lam_compile.ml:1905-1910.
                 let first = self.compile_effect_block_output(a, first);
                 let second = self.compile_assign_to_target_output(a, result, second);
-                first.append(second)
+                first.append(&self.j, second)
             }
             Node::StaticCatch {
                 body,
@@ -5828,54 +5887,6 @@ fn ocaml_hashtbl_power_2_above(mut x: usize, n: usize) -> usize {
         x <<= 1;
     }
     x
-}
-
-fn ocaml_hash_mix_uint32(mut h: u32, mut d: u32) -> u32 {
-    d = d.wrapping_mul(0xcc9e2d51);
-    d = d.rotate_left(15);
-    d = d.wrapping_mul(0x1b873593);
-    h ^= d;
-    h = h.rotate_left(13);
-    h = h.wrapping_mul(5).wrapping_add(0xe6546b64);
-    h
-}
-
-fn ocaml_hash_final_mix(mut h: u32) -> u32 {
-    h ^= h >> 16;
-    h = h.wrapping_mul(0x85ebca6b);
-    h ^= h >> 13;
-    h = h.wrapping_mul(0xc2b2ae35);
-    h ^= h >> 16;
-    h
-}
-
-fn ocaml_hashtbl_hash_string(s: &str) -> u32 {
-    let bytes = s.as_bytes();
-    let len = bytes.len();
-    let mut h = 0u32;
-    let mut i = 0usize;
-
-    while i + 4 <= len {
-        let word = u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
-        h = ocaml_hash_mix_uint32(h, word);
-        i += 4;
-    }
-
-    let rem = len & 3;
-    if rem != 0 {
-        let mut word = 0u32;
-        if rem >= 3 {
-            word |= (bytes[i + 2] as u32) << 16;
-        }
-        if rem >= 2 {
-            word |= (bytes[i + 1] as u32) << 8;
-        }
-        word |= bytes[i] as u32;
-        h = ocaml_hash_mix_uint32(h, word);
-    }
-
-    h ^= len as u32;
-    ocaml_hash_final_mix(h) & 0x3fff_ffff
 }
 
 fn ocaml_hashtbl_hash_stamp_and_name(id: &Ident) -> u32 {
