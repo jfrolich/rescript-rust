@@ -162,7 +162,10 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         self.source.cover_headers();
         let copy = self.source.copy_subtree_with_scratch(root, &[], &mut fresh, &mut self.source_copy.labels, &mut self.source_copy.nodes);
         self.swap_fragment_tables();
-        self.source_copy.labels.clear();
+        for (label, origin) in self.source_copy.labels.drain(..) {
+            let source = self.source_labels.get(&origin).copied().unwrap_or(origin);
+            self.source_labels.insert(label, source);
+        }
         for (new, old) in fresh.drain(..) {
             assert_eq!(new.index(), self.idents.len());
             self.idents.push(self.idents[old.index()]);
@@ -218,7 +221,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 };
                 let body = lambda.import(&function.body);
                 let root = lambda.function_(function.arity, &function.params, body, function.attr.clone(), function.loc);
-                let function = bridge::import_fragment(&mut self.source, &mut globals, &mut foreign, &lambda, root)?;
+                let function = bridge::import_fragment(&mut self.source, &mut globals, &mut foreign, &mut self.source_labels, &lambda, root)?;
                 let View::Fun { body, header } = self.source.view(function) else { unreachable!("imported external function") };
                 let params = self.source.function(header).params;
                 let engine = Engine::new(&mut self.source);
@@ -255,7 +258,11 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             let old = self.idents[origin.index()];
             self.idents.push(Ident::new(old.name_atom(), self.source.vars.order(var) as i32, old.flags()));
         }
-        self.inline_engine.stats.labels.clear();
+        // In the order they were made, so that a copy of a copy finds its source.
+        for (label, origin) in self.inline_engine.stats.labels.drain(..) {
+            let source = self.source_labels.get(&origin).copied().unwrap_or(origin);
+            self.source_labels.insert(label, source);
+        }
         for &id in &self.inline_globals[self.arena.pools.j_modules.len()..] {
             self.arena.pools.j_modules.push(crate::js_ir::ModuleId { id, kind: crate::js_ir::Kind::Ml, dynamic_import: false });
             self.module_constants.push(ModuleConstants::Unread);

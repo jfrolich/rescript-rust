@@ -10128,11 +10128,20 @@ fn compile_with_lower_check(
     jsx_preserve: bool,
     unit: &str,
 ) -> Result<DepsProgram> {
-    if !options.backend.checks_lowering() {
-        return Ok(compiler.compile_deps_program_in_arena(arena, root, possible));
+    let program = if options.backend.checks_lowering() {
+        let (program, check) = compiler.compile_deps_program_with_lower_check::<true>(arena, root, possible);
+        crate::bir::shadow::check_lower(check.expect("opt-in capture"), unit, jsx_preserve)?;
+        program
+    } else {
+        compiler.compile_deps_program_in_arena(arena, root, possible)
+    };
+    // A pass that drops a declaration and keeps a use of it gives output that
+    // loads and then throws.
+    if cfg!(debug_assertions) || options.backend.checks_lowering() {
+        if let Some(name) = crate::js_ir::scope::undeclared(&program.program) {
+            anyhow::bail!("{unit}: the generated JavaScript uses {name}, which it does not declare");
+        }
     }
-    let (program, check) = compiler.compile_deps_program_with_lower_check::<true>(arena, root, possible);
-    crate::bir::shadow::check_lower(check.expect("opt-in capture"), unit, jsx_preserve)?;
     Ok(program)
 }
 

@@ -128,8 +128,45 @@ pub fn no_bounded_variables(a: &LamArena, lam: Lam) -> bool {
     }
 }
 
-/// `subst_tbl = (Ident.t list * lam_subst) Hash_int.t` (lam_pass_exits.ml:86).
+/// `subst_tbl = (Ident.t list * lam_subst) Hash_int.t` (lam_pass_exits.ml:86):
+/// the handlers to inline of the catches around the term being simplified.
+/// [`catch_body`] keeps it to those.
 type SubstTbl = HashMap<i32, (IdentSpan, Lam)>;
+
+/// Simplifies the body of a catch of `label`: its exits take `handler`, or
+/// stay when it is `None`.
+///
+/// Inlining a function copies a catch with its label, so several catches of
+/// one unit can have the same label. OCaml never removes an entry
+/// (lam_pass_exits.ml:161-180), and an exit can take the handler of another
+/// copy, with variables that are not in scope. Here the entry holds for the
+/// body alone. Two table operations per catch, beside the walk of the body.
+///
+/// `counts` stays one number per label for all copies, as in OCaml, so that a
+/// program without mixed copies keeps its text: a total is at least the count
+/// of one copy, so it can keep a catch that one copy would lose, never the
+/// reverse. At 0 no copy has an exit that is reached, and each catch is its
+/// body. A copy without exits beside one with exits keeps a dead handler.
+fn catch_body(
+    a: &mut LamArena,
+    subst: &mut SubstTbl,
+    counts: &Collection,
+    id_gen: &IdGenerator,
+    label: i32,
+    handler: Option<(IdentSpan, Lam)>,
+    body: Lam,
+) -> Lam {
+    let outer = match handler {
+        Some(handler) => subst.insert(label, handler),
+        None => subst.remove(&label),
+    };
+    let body = subst_helper(a, subst, counts, id_gen, body);
+    match outer {
+        Some(outer) => subst.insert(label, outer),
+        None => subst.remove(&label),
+    };
+    body
+}
 
 /// `Lam_pass_exits.subst_helper` (lam_pass_exits.ml:153-205).
 fn subst_helper(
@@ -155,8 +192,7 @@ fn subst_helper(
             if matches!(a.node(handler), Node::Var(_) | Node::Const(_)) || (i_occur == 1 && i >= 0)
             {
                 let handler = subst_helper(a, subst, counts, id_gen, handler);
-                subst.insert(i, (p.params, handler));
-                return subst_helper(a, subst, counts, id_gen, body);
+                return catch_body(a, subst, counts, id_gen, i, Some((p.params, handler)), body);
             }
             let handler2 = subst_helper(a, subst, counts, id_gen, handler);
             // ok_to_inline (lam_pass_exits.ml:173-179)
@@ -165,10 +201,9 @@ fn subst_helper(
                 (i_occur <= 2 && lam_size < EXIT_INLINE_SIZE) || lam_size < 5
             };
             if ok_to_inline {
-                subst.insert(i, (p.params, handler2));
-                subst_helper(a, subst, counts, id_gen, body)
+                catch_body(a, subst, counts, id_gen, i, Some((p.params, handler2)), body)
             } else {
-                let body2 = subst_helper(a, subst, counts, id_gen, body);
+                let body2 = catch_body(a, subst, counts, id_gen, i, None, body);
                 if body2 == body && handler2 == handler {
                     lam
                 } else {
@@ -228,4 +263,65 @@ pub fn simplify_exits(a: &mut LamArena, lam: Lam, id_gen: &IdGenerator) -> Lam {
     }
     let mut subst = SubstTbl::new();
     subst_helper(a, &mut subst, &result.exits, id_gen, lam)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lambda::lam_constant::Constant;
+
+    /// Runs the pass and returns the dump of the result.
+    fn simplified(a: &mut LamArena, root: Lam) -> String {
+        let ids = IdGenerator::new();
+        ids.set_current_stamp(a.ident_stamp_bound());
+        let root = simplify_exits(a, root, &ids);
+        let mut text = Vec::new();
+        crate::lambda::sexp_lambda::print_lambda(&a.export(root), &mut text).unwrap();
+        String::from_utf8(text).unwrap()
+    }
+
+    /// A handler too large to inline at three exits.
+    fn large(a: &mut LamArena, name: &str) -> Lam {
+        let f = a.var(Ident::create_local(name));
+        let mut call = a.unit();
+        for _ in 0..2 * EXIT_INLINE_SIZE {
+            call = a.apply(f, &[call], crate::lambda::ApInfo { loc: crate::lambda::LamLoc::NONE });
+        }
+        call
+    }
+
+    /// Two copies of a catch side by side: a small handler, and a large one
+    /// that stays. The exit of the second copy keeps its own handler, in
+    /// either order (OCaml gives it the small one).
+    #[test]
+    fn an_exit_does_not_take_the_handler_of_a_copy_beside_it() {
+        for small_first in [true, false] {
+            let mut a = LamArena::new();
+            let raise = a.static_raise(1, &[]);
+            let twice = a.seq_raw(raise, raise);
+            let small = a.const_(Constant::int(4711));
+            let small = a.static_catch(raise, 1, &[], small);
+            let handler = large(&mut a, "big");
+            let big = a.static_catch(twice, 1, &[], handler);
+            let root = if small_first { a.seq_raw(small, big) } else { a.seq_raw(big, small) };
+            let text = simplified(&mut a, root);
+            assert_eq!(text.matches("4711").count(), 1, "{text}");
+            assert_eq!(text.matches("Lstaticcatch").count(), 1, "{text}");
+        }
+    }
+
+    /// The same, one copy in the body of the other: the exit after the inner
+    /// copy belongs to the outer one again.
+    #[test]
+    fn an_exit_after_a_nested_copy_takes_the_outer_handler() {
+        let mut a = LamArena::new();
+        let raise = a.static_raise(1, &[]);
+        let inner = a.const_(Constant::int(4711));
+        let inner = a.static_catch(raise, 1, &[], inner);
+        let body = a.seq_raw(inner, raise);
+        let outer = a.const_(Constant::int(4712));
+        let root = a.static_catch(body, 1, &[], outer);
+        let text = simplified(&mut a, root);
+        assert_eq!((text.matches("4711").count(), text.matches("4712").count()), (1, 1), "{text}");
+    }
 }

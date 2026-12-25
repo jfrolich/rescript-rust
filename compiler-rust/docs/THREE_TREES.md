@@ -9791,6 +9791,41 @@ but for the three cases at the end of 8
     let f = (x: [#a | #b | #c | #d]) =>
       switch x { | #c => 1 | #b => 0 | #a => (cast(N0): int) | _ => 2 }
     ```
+18. *Copies of a function whose cases share an arm.* A shared arm is a catch
+    with a label, and inlining copies the label. OCaml keeps the handlers it
+    inlines in one table for the unit and never removes one
+    (`lam_pass_exits.ml:161-180`), so an exit of one copy can take the handler of
+    another. Below, `n(1, undefined, 5, undefined)` is `[0, 0]`: the second call
+    takes the `0` of the first. When the handler reads a variable that is not in
+    scope there, OCaml stops ("not found", `lam_dce.ml:33`). An exit takes the
+    handler of the catch around it here, in the pass and in the table of a
+    flattened catch (`lam_compile_context.ml:116-121`, where OCaml takes the
+    outermost; one copy directly in another, as `direct` in
+    `tests/build_tests/inlined_shared_arms`). The same holds in a handler: OCaml
+    compiles it with its own catch still in the table (`lam_compile.ml:1063-1101`),
+    so an exit in a handler can take a copy in the handler's own chain. No source
+    program was found where that exit is reached, which is no proof that there is
+    none; here a handler does not see its own chain. The text then differs in
+    code that never runs, as in the generated program K10363:
+    `a$1 = q._0; exit$1 = 2` in OCaml, `a = q._0; exit = 1` here.
+    The number of exits stays one per label for all copies, so the text differs
+    only where copies are mixed.
+
+    ```rescript
+    @val external ext: 'a => int = "ext"
+    @inline
+    let f = (x, y, wide) =>
+      switch (x, y) {
+      | (Some(a), None) | (None, Some(a)) =>
+        wide ? ext(a) + ext(a + 1) * ext(a + 2) + ext(a + 3) : 0
+      | _ => 7
+      }
+    let n = (p, q, r, s) => {
+      let first = f(p, q, false)
+      let second = f(r, s, true)
+      (first, second)
+    }
+    ```
 
 #### T6d: statements, functions, JSX and the program
 

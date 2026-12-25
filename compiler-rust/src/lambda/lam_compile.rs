@@ -344,6 +344,9 @@ pub(crate) struct StaticJumpHandler {
     pub(crate) exit_id: Ident,
     pub(crate) exit_code: i32,
     pub(crate) bindings: Vec<Ident>,
+    /// Whether the body of the catch is being compiled. Its handler is
+    /// outside it: an exit there with this label is that of another copy.
+    pub(crate) in_body: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -3152,7 +3155,7 @@ impl LambdaCompiler {
             .static_jump_handlers
             .iter()
             .rev()
-            .find(|handler| handler.label == label)?
+            .find(|handler| handler.in_body && handler.label == label)?
             .clone();
         if handler.bindings.len() != a.list_len(args) {
             return None;
@@ -3301,6 +3304,7 @@ impl LambdaCompiler {
         let (body_output, handler_block) =
             self.with_static_jump_handler(label, &exit_id, bindings, |this| {
                 let body_output = this.compile_tail_loop_return_output(a, body, tail_loop);
+                this.leave_staticcatch_bodies(1);
                 let cont = BranchCont::TailLoopReturn(tail_loop);
                 let handler_block = this.compile_switch_branch(a, cont, handler);
                 (body_output, handler_block)
@@ -3330,6 +3334,7 @@ impl LambdaCompiler {
         let (body_output, handler_block) =
             self.with_static_jump_handler(label, &exit_id, bindings, |this| {
                 let body_output = this.compile_return_output(a, body);
+                this.leave_staticcatch_bodies(1);
                 let handler_block = this.compile_switch_branch(a, BranchCont::Return, handler);
                 (body_output, handler_block)
             });
@@ -3360,6 +3365,7 @@ impl LambdaCompiler {
         let (body_output, handler_block) =
             self.with_static_jump_handler(label, &exit_id, bindings, |this| {
                 let body_output = this.compile_effect_block_output(a, body);
+                this.leave_staticcatch_bodies(1);
                 let handler_block = this.compile_switch_branch(a, BranchCont::Effect, handler);
                 (body_output, handler_block)
             });
@@ -3391,6 +3397,7 @@ impl LambdaCompiler {
         let (body_output, handler_block) =
             self.with_static_jump_handler(label, &exit_id, bindings, |this| {
                 let body_output = this.compile_assign_to_target_output(a, result, body);
+                this.leave_staticcatch_bodies(1);
                 let handler_block =
                     this.compile_switch_branch(a, BranchCont::Assign(result), handler);
                 (body_output, handler_block)
@@ -5274,6 +5281,7 @@ impl LambdaCompiler {
             exit_id: *exit_id,
             exit_code,
             bindings: bindings.to_vec(),
+            in_body: true,
         });
         let result = f(self);
         self.static_jump_handlers.pop();
@@ -5411,16 +5419,32 @@ impl LambdaCompiler {
                 ));
             }
         }
-        for (i, handler) in handlers.iter().enumerate() {
+        // The innermost last, where an exit looks first: copies of one catch
+        // have the same label, and OCaml takes the outermost
+        // (lam_compile_context.ml:116-121).
+        for (i, handler) in handlers.iter().enumerate().rev() {
             let exit_code = first_code + i32::try_from(i).expect("exit handler index fits in i32");
             self.static_jump_handlers.push(StaticJumpHandler {
                 label: handler.label,
                 exit_id,
                 exit_code,
                 bindings: handler.bindings.clone(),
+                in_body: true,
             });
         }
         (exit_id, first_code, block)
+    }
+
+    /// The bodies of the last `count` catches entered are compiled, their
+    /// handlers are next. The entries stay, because OCaml counts them for the
+    /// numbers of the catches in the handlers; it also resolves exits to them
+    /// (lam_compile.ml:1063-1101), which with two copies of a catch is the
+    /// wrong copy. O(`count`).
+    fn leave_staticcatch_bodies(&mut self, count: usize) {
+        let first = self.static_jump_handlers.len() - count;
+        for handler in &mut self.static_jump_handlers[first..] {
+            handler.in_body = false;
+        }
     }
 
     fn pop_multi_staticcatch_handlers(&mut self, count: usize) {
@@ -5441,6 +5465,7 @@ impl LambdaCompiler {
         first_code: i32,
         mut cont: BranchCont<'_>,
     ) -> Vec<(i32, BlockOutput, bool, Lam)> {
+        self.leave_staticcatch_bodies(handlers.len());
         let cases = handlers
             .iter()
             .enumerate()
