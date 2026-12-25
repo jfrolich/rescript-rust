@@ -1543,7 +1543,7 @@ pub struct Env {
 /// of them, one by one, after version `base`. The versions that share a `tip`
 /// come one after another, since only the last of them, the one with as many
 /// constraints as `tip` says, adds to it.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 struct ConstraintLine {
     base: u64,
     /// The version this is about; another change of the environment makes
