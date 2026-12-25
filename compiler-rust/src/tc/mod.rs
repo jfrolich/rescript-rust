@@ -102,7 +102,6 @@ pub enum Declined {
     /// `@notUndefined`, `@instanceOf` or `@typeOf` on a type, and the
     /// `@module` and `@scope` that go with them: they are checked. (R6e)
     RuntimeAnnotation,
-    FfiExternal,
 }
 
 /// Why a function of the new checker did not finish: the unit has a
@@ -288,5 +287,7 @@ mod r6b_oracle;
 mod r6b_tests;
 #[cfg(test)]
 mod r5a9_tests;
+#[cfg(test)]
+mod r6e_tests;
 #[cfg(test)]
 mod report_tests;

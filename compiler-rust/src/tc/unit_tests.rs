@@ -50,15 +50,6 @@ const BOTH: &[(&str, Says)] = &[
         "@warning(\"-3\") external fNN: int => int = \"%raw\"",
         Scan(Declined::WarningAttribute),
     ),
-    (
-        "@val external fNN: int => int = \"f\"",
-        Scan(Declined::FfiExternal),
-    ),
-    (
-        "external fNN: int => int = \"f\"",
-        Scan(Declined::FfiExternal),
-    ),
-    ("external fNN: int = \"\"", Scan(Declined::FfiExternal)),
     ("type tNN += CNN", Scan(Declined::ExtensibleType)),
     ("type tNN = ..", Scan(Declined::ExtensibleType)),
     ("exception ENN", Scan(Declined::Exception)),
