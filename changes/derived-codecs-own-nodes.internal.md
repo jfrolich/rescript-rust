@@ -1,0 +1,1 @@
+- Each function of a derived `@spice` codec has its own syntax nodes, also for the expressions the user wrote in its attributes.

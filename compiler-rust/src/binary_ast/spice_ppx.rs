@@ -829,6 +829,17 @@ fn get_expression_from_payload(attr: &Attribute, arena: &ParseArena) -> Result<E
     }
 }
 
+/// The expression the user gave in `attr`, on nodes of its own: a codec has it in each
+/// function that needs it, and the new checker has one row a node. O(its nodes).
+fn user_expression(attr: &Attribute, arena: &mut ParseArena) -> SpiceResult<Expression> {
+    let expr = get_expression_from_payload(attr, arena)?;
+    if matches!(expr.pexp_desc, ExpressionDesc::Pexp_ident(_) | ExpressionDesc::Pexp_constant(_)) {
+        return Ok(expr);
+    }
+    crate::binary_ast::mapper_from0::copy_expression(arena, &expr)
+        .map_err(|error| error.to_string())
+}
+
 fn get_param_names(
     params: &[(CoreTypeIdx, crate::parser::ast::Variance)],
     arena: &ParseArena,
@@ -1639,15 +1650,15 @@ fn codecs_generate_codecs_for(
             }
             let (encode, decode) = match custom_codec {
                 Ok(Some(attr)) => {
-                    let expr = get_expression_from_payload(attr, arena)?;
                     let encode_expr = if settings.do_encode {
+                        let expr = user_expression(attr, arena)?;
                         let e_loc = arena.dummy_loc();
                         let e_pat = pat_var(arena, "e", e_loc);
                         let pat = pat_tuple(vec![e_pat, pat_any(arena)], arena);
                         let vb = ValueBinding {
                             pvb_jsx_component: None,
                             pvb_pat: arena.push_pat(pat),
-                            pvb_expr: arena.push_expr(expr.clone()),
+                            pvb_expr: arena.push_expr(expr),
                             pvb_attributes: Attributes::new(),
                             pvb_loc: arena.dummy_loc(),
                         };
@@ -1657,6 +1668,7 @@ fn codecs_generate_codecs_for(
                         None
                     };
                     let decode_expr = if settings.do_decode {
+                        let expr = user_expression(attr, arena)?;
                         let d_loc = arena.dummy_loc();
                         let d_pat = pat_var(arena, "d", d_loc);
                         let pat = pat_tuple(vec![pat_any(arena), d_pat], arena);
@@ -1736,13 +1748,13 @@ fn records_parse_decl(
     arena: &mut ParseArena,
 ) -> SpiceResult<ParsedRecordField> {
     let default = match get_attribute_by_name(&decl.pld_attributes, "spice.default", arena) {
-        Ok(Some(attr)) => Some(get_expression_from_payload(attr, arena)?),
+        Ok(Some(attr)) => Some(user_expression(attr, arena)?),
         Ok(None) => None,
         Err(e) => return Err(e),
     };
 
     let key = match get_attribute_by_name(&decl.pld_attributes, "spice.key", arena) {
-        Ok(Some(attr)) => get_expression_from_payload(attr, arena)?,
+        Ok(Some(attr)) => user_expression(attr, arena)?,
         Ok(None) => {
             let name_idx = decl.pld_name.txt;
             let name = extend_cow_lifetime(Cow::Borrowed(arena.get_string(name_idx)));
@@ -2464,7 +2476,7 @@ fn variants_parse_decl(
     let name_literal = name;
     let (alias, has_attr_as) = match get_attribute_by_name(&decl.pcd_attributes, "spice.as", arena)
     {
-        Ok(Some(attr)) => (get_expression_from_payload(attr, arena)?, true),
+        Ok(Some(attr)) => (user_expression(attr, arena)?, true),
         Ok(None) => {
             let name_str = extend_cow_lifetime(Cow::Borrowed(arena.get_string(name_literal)));
             (
@@ -3335,7 +3347,7 @@ fn polyvars_parse_decl(
 
     let (alias, has_attr_as) = match row_field {
         RowField::Rtag(_, attrs, _, _) => match get_attribute_by_name(attrs, "spice.as", arena) {
-            Ok(Some(attr)) => (get_expression_from_payload(attr, arena)?, true),
+            Ok(Some(attr)) => (user_expression(attr, arena)?, true),
             Ok(None) => (expr_constant(arena.string_constant(&name), arena), false),
             Err(e) => return Err(e),
         },
@@ -4150,7 +4162,7 @@ fn with_fallback(
     let Some(attribute) = get_attribute_by_name(attributes, "spice.fallback", arena)? else {
         return Ok(codecs);
     };
-    let fallback = get_expression_from_payload(attribute, arena)?;
+    let fallback = user_expression(attribute, arena)?;
     let (encoder, decoder) = codecs;
     let Some(decoder) = decoder else {
         return Ok((encoder, None));
