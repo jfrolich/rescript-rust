@@ -16189,11 +16189,22 @@ offer_unit_to_checker
     *The hash is not today's after all.* `cmi/graph_hash.rs` numbers the nodes, so `(int, int)`
     with one `int` node and with two are two interfaces (`sharing_is_hashed`). The checkers
     may share closed nodes differently, and one checker may by the order of its work. So on
-    the new road a closed node, one without a variable or an open row below it, is hashed by
-    its content, once a node and bottom up; variables, open rows and what holds them keep
-    their numbers. The walk stays linear. Today's road keeps its hash, and a fingerprint of
-    one road is never compared with one of the other. Tests: a closed node shared and not
-    shared gives one digest, one variable and two give two. Step E.
+    the new road a closed node is hashed by its content, once a node and bottom up. Closed is
+    a node with no variable, no open row and no cycle below it. All others keep their number
+    at first visit, those on a cycle too: `[#a('t)] as 't` has no bottom to start from.
+    A cycle entered at two of its nodes may give two hashes, which is a rebuild too many. The
+    walk stays linear.
+
+    *The road is a seed of the hash.* An edited unit can change its road between two builds,
+    and so can every unit when the choice of the checker changes, which the recorded identity
+    of the compiler does not have. The old fingerprint is then compared with the new one, and
+    has to differ. Today's road keeps its hash without a seed. The version of the store
+    stays: the identity has the hash of the compiler (`BSC_HASH`, `build/compiler_info.rs`),
+    so a build by another compiler starts clean.
+
+    Tests, step E: a closed node shared and not shared gives one digest, one variable and two
+    give two; a row on a cycle, shared and not, ends, in steps linear in its nodes; one
+    interface has different digests on the two roads.
 
 **What the lowering reads.** Found by reading `raw_lambda/{convert,matching,typeopt}.rs`.
 Everything else in a typed node is `TypeExprRef::null()`.
