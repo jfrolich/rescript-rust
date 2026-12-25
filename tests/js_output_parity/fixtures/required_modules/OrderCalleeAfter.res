@@ -1,4 +1,4 @@
-// The arity of the callee is asked for after the arguments.
+// The same with the `import` in an argument: the pass is still the first.
 @val external log: 'a => unit = "console.log"
 let load = () => {
   let _unused = () => Effects.Sub.make(Obj.magic(import(Effects.other)))

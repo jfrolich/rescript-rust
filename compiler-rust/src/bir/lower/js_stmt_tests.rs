@@ -1403,28 +1403,33 @@ fn a_statement_is_effect_free_when_everything_below_it_is() {
     // The statements that never are, and an expression statement by its value.
     for (st, free) in [(St::Call, false), (St::Return, true), (St::Break, false), (St::Throw, false)] {
         let statement = statement(&mut r, &mut u, st);
-        assert_eq!(r.effect_free(&u.b, &statement), free, "{st:?}");
+        assert_eq!(r.effect_free(&u.b, &statement, |_, _| false), free, "{st:?}");
     }
     let x = r.var(&mut u.b, u.x);
     let declaration = r.declare(&mut u.b, LetKind::Strict, u.t, Some(x));
-    assert!(!r.effect_free(&u.b, &declaration));
+    assert!(!r.effect_free(&u.b, &declaration, |_, _| false));
+    // Not one that is gone, at any depth.
+    let gone = u.t;
+    assert!(r.effect_free(&u.b, &declaration, |_, var| var == gone));
+    let other = u.x;
+    assert!(!r.effect_free(&u.b, &declaration, |_, var| var == other));
     let debugger = r.debugger(&mut u.b);
-    assert!(!r.effect_free(&u.b, &debugger));
+    assert!(!r.effect_free(&u.b, &debugger, |_, _| false));
     // A compound statement is read until its first effect.
     for shape in SHAPES {
         let list = run(&mut r, &mut u, shape);
         let block = r.block_of(&mut u.b, list);
         let free = shape.iter().all(|st| matches!(st, St::Return));
-        assert_eq!(r.effect_free(&u.b, &block), free, "{shape:?}");
+        assert_eq!(r.effect_free(&u.b, &block, |_, _| false), free, "{shape:?}");
         let (yes, no) = (run(&mut r, &mut u, shape), run(&mut r, &mut u, &[]));
         let test = r.var(&mut u.b, u.x);
         let conditional = r.if_plain(&mut u.b, test, yes, no);
-        assert_eq!(r.effect_free(&u.b, &conditional), free, "if {shape:?}");
+        assert_eq!(r.effect_free(&u.b, &conditional, |_, _| false), free, "if {shape:?}");
         // The test of an `if` is read too.
         let (yes, no) = (run(&mut r, &mut u, &[]), run(&mut r, &mut u, &[]));
         let test = value(&mut r, &mut u, Value::Call);
         let conditional = r.if_plain(&mut u.b, test, yes, no);
-        assert!(!r.effect_free(&u.b, &conditional));
+        assert!(!r.effect_free(&u.b, &conditional, |_, _| false));
     }
     // One step per node read, linear in a nest that has no effect; a nest
     // whose outermost statement list starts with an effect is read no
@@ -1435,7 +1440,7 @@ fn a_statement_is_effect_free_when_everything_below_it_is() {
         let innermost = statement(&mut r, &mut u, if effect { St::Call } else { St::Return });
         let nest = quiet_nest(&mut r, &mut u, depth, innermost);
         let before = r.steps();
-        assert_eq!(r.effect_free(&u.b, &nest), !effect);
+        assert_eq!(r.effect_free(&u.b, &nest, |_, _| false), !effect);
         r.steps() - before
     };
     let (one, two, ten) = (steps(1_000, false), steps(2_000, false), steps(10_000, false));

@@ -154,6 +154,47 @@ jobs:
           path: executable/rescript
           retention-days: 3
 
+  # What a line costs in today's checker and in the new one, both in one
+  # executable built like a release. It reports and fails on nothing but a
+  # generated unit that one of them does not accept.
+  checkers:
+    name: Instructions a line of both checkers
+    if: ${{ github.event_name == 'push' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      # Which function an instruction belongs to; the code is the same.
+      CARGO_PROFILE_BENCH_DEBUG: line-tables-only
+      CARGO_PROFILE_BENCH_STRIP: "false"
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: compiler-rust -> target
+          shared-key: checker-meter
+      - name: Install Valgrind
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends valgrind
+      - name: Build
+        run: cargo bench --locked --no-run --manifest-path compiler-rust/Cargo.toml --bench tc_units
+      - name: Measure
+        run: |
+          bench=$(find compiler-rust/target/release -name 'tc_units-*' -type f -perm -u+x | xargs ls -t | head -1)
+          python3 scripts/tc_meter.py "$bench" 10000 --work-dir "$RUNNER_TEMP/meter" --summary "$GITHUB_STEP_SUMMARY"
+          for checker in old new; do
+            echo "::group::$checker by function"
+            cg_annotate --show-percs=yes --threshold=0.5 "$RUNNER_TEMP/meter/$checker-11.cachegrind" | head -120
+            echo "::endgroup::"
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: checker-meter
+          path: ${{ runner.temp }}/meter
+          retention-days: 7
+
   compare:
     needs: [head, base]
     runs-on: ubuntu-24.04
