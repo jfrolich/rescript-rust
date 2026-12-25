@@ -107,10 +107,9 @@ fn a_division_is_pure_once_its_divisor_is_a_literal_that_cannot_throw() {
 fn an_assumed_fact_stays() {
     let allocator = Allocator::default();
     let mut b = Builder::new(&allocator);
-    let (x, d, mut call) = (v(&mut b, 1), v(&mut b, 2), effect(&mut b));
+    // The call has no fact, so the array has its own only from the lowering.
+    let (x, d, call) = (v(&mut b, 1), v(&mut b, 2), effect(&mut b));
     let quotient = b.bin(BinOp::Div, x, d);
-    call.row.flags |= flag::STRICT;
-    b.rows[call.expr.node_id().index()] = call.row;
     let mark = b.mark();
     b.push(quotient);
     b.push(call);
