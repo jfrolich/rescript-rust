@@ -509,6 +509,43 @@ fn an_operator_gives_the_type_of_an_operand() {
     }
 }
 
+/// Today's checker: the type of a `char` is the node remembered from its last
+/// expansion to `int` within the expression, at a level above the constant's in
+/// `higher` and below it in `lower`. A debug build stopped at both.
+#[test]
+fn a_char_constant_can_stand_at_the_level_of_its_last_expansion() {
+    let library = library_of(Around::Operators);
+    let opens = Around::Operators.opens();
+    for text in [
+        "type num = int\nlet of_num = (x: num) => x\nlet higher = x => (x / {let _ = of_num(x); 'c'}) / 'c'",
+        "let id = x => x\nlet lower = x => id((_ => 'c')('f' + id(x)))",
+    ] {
+        let answer = old_values_in(&library.registry, &opens, text);
+        assert!(matches!(answer, Verdict::Accepted(_)), "{text}: {answer:?}");
+    }
+}
+
+/// The type in the row of an operator is lowered to the level the call stands at
+/// (compiler/ml/typecore.ml:2842), as that of any callee: nothing else reads it.
+#[test]
+fn the_type_of_an_operator_is_lowered() {
+    let text = "let p = Kinds.less(1, 1)\nlet q = 1 + 1\nlet r = -q";
+    over_operators(text, |worker, answer| {
+        assert_eq!(answer, Ok(()));
+        let (arena, _) = parsed(text);
+        let mut levels = Vec::new();
+        for at in 0..arena.expression_count() as u32 {
+            let node = arena.get_expanded_expr(crate::parse_arena::ExprIdx(at));
+            if let crate::parser::ast::ExpressionDesc::Pexp_apply(apply) = &node.pexp_desc {
+                let ty = worker.c.g.repr(worker.w.rows.expr(apply.funct).ty);
+                levels.push(worker.c.g.nodes[ty.0 as usize].level);
+            }
+        }
+        assert_eq!(levels.len(), 3);
+        assert!(levels.iter().all(|&level| level == levels[0]), "{levels:?}");
+    });
+}
+
 /// Warning 5 (compiler/ml/typecore.ml:2277, 4494-4507), and what an operand warns
 /// of, once.
 #[test]
@@ -1170,7 +1207,7 @@ fn the_errors_of_a_call_have_ocamls_place() {
 /// (`walk::rows::CallRow`); the others have none.
 #[test]
 fn the_rows_of_a_call() {
-    use super::walk::rows::{DEFAULTED, OMITTED};
+    use super::walk::rows::{DEFAULTED, OMITTED, WRAPPED};
     for (body, rows) in [
         ("f => {let _ = f(~a=1, ~b=2); f(~a=1, ~b=2)}", vec![]),
         ("f => {let _ = f(~a=1, ~b=2); f(~b=1, ~a=2)}", vec![vec![1, 0]]),
@@ -1178,6 +1215,7 @@ fn the_rows_of_a_call() {
         ("f => {let _ = f(~a=1, ~b=2); f(~b=1, ...)}", vec![vec![OMITTED, 0]]),
         ("(f, y) => {let _ = f(~a=?y, 1); f(1)}", vec![vec![DEFAULTED, 0]]),
         ("(f, y) => {let _ = f(~a=?y, 1, ~c=?y); f(1)}", vec![vec![DEFAULTED, 0, DEFAULTED]]),
+        ("(f, y: option<int>) => {let _ = f(~a=?y, 1); f(~a=1, 1)}", vec![vec![WRAPPED, 1]]),
     ] {
         let text = format!("let h = {body}");
         let (arena, structure) = parsed(&text);
@@ -1908,6 +1946,11 @@ fn an_unused_variable_has_its_number() {
         ("let f = ((a, b)) => a", "27 b"),
         ("let f = (~b as (c, d)=(1, 2), ()) => c", "27 d"),
         ("let f = z => switch z { | (a, b) => a }", "27 b"),
+        ("let f = z => switch z { | (a, b) as t => a }", "27 b, 26 (a, b) as t"),
+        ("let f = z => {let (a, _) as t = z; a}", "27 (a, _) as t"),
+        ("let f = z => {let (a, b) as t = z; t}", "27 b, 27 a"),
+        // A record's pattern in a `let` is a `switch` (bs_builtin_ppx.ml:373-400).
+        ("type r = {x: int, y: int}\nlet f = (r: r) => {let {x, y} = r; 1}", "27 x, 27 y"),
     ] {
         let (arena, structure) = parsed(text);
         let answer = side
