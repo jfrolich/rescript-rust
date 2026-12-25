@@ -284,7 +284,9 @@ fn place_location_free_warnings(
 
 /// Publish the signature a compilation registered for `module_name`. In
 /// signature check mode the publication is also compared with the frozen
-/// shared graph and reported; a difference fails the compilation.
+/// shared graph and reported; a difference fails the compilation. `checked` is
+/// what the new checker published of the unit, compared under `Both`.
+#[allow(clippy::too_many_arguments)]
 fn publish_signature(
     env: &PersistentEnv,
     options: &CompilerOptions,
@@ -293,6 +295,7 @@ fn publish_signature(
     type_ctx: &TypeContext,
     arena: &ParseArena,
     publication: SignaturePublicationMode,
+    checked: Option<&crate::tc::segment::Segment>,
 ) -> Result<(Option<std::sync::Arc<PortablePersStruct>>, Option<crate::cmi::signature_check::PreparedReport>)> {
     let (unit, report) = if let Some(check) = &options.signature_check {
         match env.extract_module_update_checked(module_name, type_ctx, Some(arena), publication) {
@@ -305,7 +308,7 @@ fn publish_signature(
     if options.checker == CheckerChoice::Both
         && let Some(unit) = &unit
     {
-        crate::tc::bridge::from_old::check_published(unit).map_err(anyhow::Error::msg)?;
+        crate::tc::bridge::from_old::check_published(unit, checked).map_err(anyhow::Error::msg)?;
     }
     Ok((unit, report))
 }
@@ -525,6 +528,11 @@ mod checker_choice_tests {
     }
 }
 
+/// What the new checker says of a unit: what it published, or why it did not
+/// check the unit to its end. The outer error is a fault of the bridge.
+type CheckerAnswer =
+    std::result::Result<std::result::Result<crate::tc::segment::Segment, crate::tc::Stop>, String>;
+
 /// Give a unit to the new checker, before today's checks it: its answer, or
 /// what stopped the bridge. Logged by name for `scripts/tc_coverage.py`.
 /// Under `Old` it is not called: that costs one load and one branch a unit.
@@ -532,7 +540,7 @@ mod checker_choice_tests {
 fn offer_unit_to_checker<'a, S>(
     unit: &CheckUnit<'a>,
     syntax: UnitSyntax<'a, S>,
-) -> std::result::Result<std::result::Result<(), crate::tc::Stop>, String>
+) -> CheckerAnswer
 where
     crate::tc::unit::Items<'a>: From<&'a S>,
 {
@@ -560,7 +568,7 @@ where
         },
     );
     match &answer {
-        Ok(Ok(())) => log::debug!(target: "rescript_checker", "tc-checked {filename}"),
+        Ok(Ok(_)) => log::debug!(target: "rescript_checker", "tc-checked {filename}"),
         Ok(Err(Stop::Error)) => log::debug!(target: "rescript_checker", "tc-refused {filename}"),
         Ok(Err(Stop::Declined(reason))) => {
             log::debug!(target: "rescript_checker", "tc-declined {reason:?} {filename}");
@@ -584,9 +592,17 @@ pub(crate) mod checker_probe {
         static NEXT: RefCell<Option<Answer>> = const { RefCell::new(None) };
     }
 
-    pub(super) fn pass(answer: Answer) -> Answer {
-        LAST.set(Some(answer.clone()));
-        NEXT.take().unwrap_or(answer)
+    pub(super) fn pass(answer: super::CheckerAnswer) -> super::CheckerAnswer {
+        let said = match &answer {
+            Ok(Ok(_)) => Ok(Ok(())),
+            Ok(Err(stop)) => Ok(Err(*stop)),
+            Err(error) => Err(error.clone()),
+        };
+        LAST.set(Some(said));
+        match NEXT.take() {
+            Some(next) => next.map(|next| next.map(|()| Default::default())),
+            None => answer,
+        }
     }
 
     /// The answer since the last call, `None` when the checker was not asked.
@@ -10401,6 +10417,8 @@ struct AttemptOutput {
     publication: AttemptPublication,
     mode: crate::types::context::CheckMode,
     signature_report: Option<Box<crate::cmi::signature_check::PreparedReport>>,
+    /// What the new checker published of the unit; `None` under `Old`.
+    checked: Option<std::rc::Rc<crate::tc::segment::Segment>>,
     #[cfg(feature = "test-hooks")]
     force_unexplained_failure: bool,
 }
@@ -10410,6 +10428,7 @@ impl AttemptOutput {
     fn new(mode: crate::types::context::CheckMode) -> Self {
         Self {
             stderr: Vec::new(), publication: AttemptPublication::Pending, mode, signature_report: None,
+            checked: None,
             #[cfg(feature = "test-hooks")]
             force_unexplained_failure: false,
         }
@@ -10524,6 +10543,13 @@ where
     use crate::types::context::CheckMode;
     let CheckUnit { filename, options, .. } = unit;
     let offered = (options.checker != CheckerChoice::Old).then(|| offer_unit_to_checker(&unit, first));
+    // Shared by the attempts, each of which publishes today's signature anew.
+    let (offered, published) = match offered {
+        Some(Ok(Ok(segment))) => (Some(Ok(Ok(()))), Some(std::rc::Rc::new(segment))),
+        Some(Ok(Err(stop))) => (Some(Ok(Err(stop))), None),
+        Some(Err(error)) => (Some(Err(error)), None),
+        None => (None, None),
+    };
     let mut attempt = CheckAttempt { mode: unit.mode, derived_plans: unit.derived_plans };
     // Owned here once made, so every later attempt borrows it.
     let mut general: Option<GeneralSyntax<S>> = None;
@@ -10607,6 +10633,7 @@ where
             return (type_ctx, Err(anyhow::Error::msg(difference)));
         }
         let mut reports = AttemptOutput::new(attempt.mode);
+        reports.checked.clone_from(&published);
         #[cfg(feature = "test-hooks")]
         {
             reports.force_unexplained_failure = attempt.mode == CheckMode::Success
@@ -11213,7 +11240,7 @@ fn compile_until_js(
         // nodes, but keep the result private until all validation has passed.
         let pers_struct = if options.publish_in_process_signature {
             let _publication_guard = crate::perf_counters::SignaturePublication::begin();
-            let (signature, report) = publish_signature(&internal_env, options, module_name, filename, type_ctx, arena, publication)?;
+            let (signature, report) = publish_signature(&internal_env, options, module_name, filename, type_ctx, arena, publication, attempt_output.checked.as_deref())?;
             attempt_output.signature_report(report)?;
             signature
         } else { None };
@@ -12235,6 +12262,7 @@ pub fn typecheck_preprocessed_signature_in_process(
         type_ctx,
         arena,
         SignaturePublicationMode::Eager,
+        attempt_output.checked.as_deref(),
     )?;
     attempt_output.signature_report(signature_report)?;
 
@@ -12263,7 +12291,7 @@ mod tests {
     #[test]
     fn two_mode_attempts_keep_only_the_final_check() {
         assert_eq!(std::mem::size_of::<super::CheckAttempt>(), 2);
-        assert_eq!(std::mem::size_of::<super::AttemptOutput>(), 5 * std::mem::size_of::<usize>());
+        assert_eq!(std::mem::size_of::<super::AttemptOutput>(), 6 * std::mem::size_of::<usize>());
         assert_eq!(std::mem::size_of::<super::CheckUnit<'_>>(), 10 * std::mem::size_of::<usize>());
         assert_eq!(std::mem::size_of::<super::UnitSyntax<'_, super::Structure>>(), 3 * std::mem::size_of::<usize>());
         for (source, attempts) in [("let x = 1", 1), ("let x: bool = 1", 2)] {
@@ -12992,6 +13020,130 @@ mod tests {
             let warnings = warnings(source);
             assert_eq!(warnings.matches("Warning number 8").count(), 1, "{source}{warnings}");
             assert!(warnings.contains(none), "{source}{warnings}");
+        }
+    }
+
+    /// THREE_TREES 11.4, "forms where OCaml's program does not run": OCaml's
+    /// compiler stops on each of these, so no fixture can hold them.
+    #[test]
+    fn an_exception_with_no_written_field_is_its_constructor() {
+        let options = super::CompilerOptions { nopervasives: true, ..Default::default() };
+        let js = super::compile_source_to_js_with_options(
+            r#"
+exception E({p?: int, q?: bool})
+exception F({mutable p?: int})
+module M = { exception G({p?: int}) }
+type ext = ..
+type ext += H({p?: int})
+external raise: exn => 'a = "%raise"
+let e = E({})
+let g = M.G({})
+let h = H({})
+let thrown = () => raise(E({}))
+let read = () => switch E({}) { | E({?p}) => p | _ => Some(1) }
+let written = () => switch F({}) { | F(r) => { r.p = Some(2); r.p } | _ => None }
+"#,
+            "Exn.res",
+            &options,
+        )
+        .expect("compiles");
+        let text: String = js.split_whitespace().collect::<Vec<_>>().join(" ");
+        for expected in [
+            "let e = { RE_EXN_ID: E };",
+            "let g = { RE_EXN_ID: G };",
+            "let h = { RE_EXN_ID: H };",
+            "throw { RE_EXN_ID: E, Error: new Error() };",
+            ".p = 2;",
+        ] {
+            assert!(text.contains(expected), "{expected} in {js}");
+        }
+        assert!(!text.contains("throw undefined") && !text.contains("let e;"), "{js}");
+    }
+
+    /// CHECKER_DEPARTURES O-1: OCaml's compiler stops on both
+    /// (`Matching.comp_exit`), so no fixture can hold them.
+    #[test]
+    fn a_match_with_an_exit_and_no_target_is_compiled_as_partial() {
+        let js = |source: &str| {
+            let options = super::CompilerOptions {
+                nopervasives: true,
+                ..Default::default()
+            };
+            super::compile_source_to_js_with_options(source, "Exit.res", &options)
+                .expect("compiles")
+        };
+        // The check gave up: `#c(_)` without the key "k" matches no case, and
+        // the last case has a guard.
+        let gave_up = js(r#"
+type k3 = K3_0x | K3_1x | K3_2x
+type pv = [#a | #b | #c(int) | #d(bool)]
+let f = (d: dict<int>, y: (bool, k3), x: pv, n: bool) => switch (d, y, x) {
+  | (dict{"k": (1 | 5 | -1 | 2)}, ((true | false), (K3_0x | K3_1x | K3_2x)), (#c(_) | #d((true | false)))) => 0
+  | (dict{"k": _}, ((true | false), (K3_0x | K3_1x | K3_2x)), #c(_)) => 1
+  | (dict{"k": _}, ((true | false), (K3_0x | K3_1x | K3_2x)), #d((true | false))) => 2
+  | (dict{"l": 0, "k": _}, _, _) => 3
+  | (dict{"l": 5, "k": _}, ((true | false), _), (#c(_) | #a | #b)) => 4
+  | (_, ((true | false), (K3_0x | K3_1x | K3_2x)), (#a | #b)) => 5
+  | (_, ((true | false), (K3_0x | K3_1x | K3_2x)), #d((true | false))) if n => 6
+}
+"#);
+        assert!(gave_up.contains("return 6"), "{gave_up}");
+        assert!(gave_up.contains("Match_failure"), "{gave_up}");
+        // Every value has a case, and the check knows it. The match compiler
+        // does not, so it leaves a `Match_failure` that no value comes to.
+        let complete = js(r#"
+let f = (d: dict<bool>, x: [#x | #y(bool) | #z], n: bool) => switch (d, x) {
+  | (_, #y(true | false)) => 0
+  | (dict{"k": ?Some(_)}, (#x | #z)) if n => 1
+  | (dict{"k": ?None}, (#x | #z)) => 2
+  | (_, (#x | #z)) => 3
+  | (dict{"k": ?None}, #y(true | false)) => 4
+  | (dict{"k": ?Some(true | false)}, #y(true | false)) if n => 5
+}
+"#);
+        assert!(complete.contains("return 3"), "{complete}");
+    }
+
+    /// Such a match is compiled twice, and the matches in its actions and
+    /// guards are not compiled again with it: they are terms by then.
+    #[test]
+    fn nested_matches_with_an_exit_and_no_target_are_compiled_twice_each() {
+        use crate::raw_lambda::matching::COMPILES;
+        let compiles = |levels: u32| {
+            let mut inner = "n".to_string();
+            for level in 0..levels {
+                let (guard, action) = if level % 2 == 0 { ("n", inner.as_str()) } else { (inner.as_str(), "n") };
+                inner = format!(
+                    r#"switch (d, x) {{
+  | (_, #y(true | false)) => n
+  | (dict{{"k": ?Some(_)}}, (#x | #z)) if {guard} => {action}
+  | (dict{{"k": ?None}}, (#x | #z)) => n
+  | (_, (#x | #z)) => n
+  | (dict{{"k": ?None}}, #y(true | false)) => n
+  | (dict{{"k": ?Some(true | false)}}, #y(true | false)) if n => n
+}}"#
+                );
+            }
+            let source = format!("let f = (d: dict<bool>, x: [#x | #y(bool) | #z], n: bool) => {inner}");
+            let run = move || {
+                let options = super::CompilerOptions {
+                    nopervasives: true,
+                    ..Default::default()
+                };
+                super::compile_source_to_js_with_options(&source, "Exit.res", &options).expect("compiles");
+                COMPILES.get()
+            };
+            std::thread::Builder::new()
+                .stack_size(256 << 20)
+                .spawn(run)
+                .expect("a thread")
+                .join()
+                .expect("compiles")
+        };
+        // The parameters of `f` are matches too.
+        let without = compiles(0);
+        for levels in [1, 2, 10, 20] {
+            assert_eq!(compiles(levels) - without, 2 * levels, "{levels} levels");
         }
     }
 

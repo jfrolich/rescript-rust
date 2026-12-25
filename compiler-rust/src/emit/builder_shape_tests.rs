@@ -7,7 +7,7 @@
 //! one reformat, and the opt-in printer's of the JS IR (`emit/build.rs`); its
 //! flags, kinds and operands must be those of the rows. No expected text is
 //! written down.
-use super::super::builder::tests::{mode, statements::print_program};
+use super::super::builder::tests::{mode, statements::{print_program, written}};
 use super::super::builder::{Below, Reference, S, var};
 use super::*;
 use crate::bir::j::plain;
@@ -256,7 +256,7 @@ fn built<'a>(t: &T, b: &mut Builder<'a>) -> J<'a> {
         }
         T::Some(x, identity) => {
             let x = built(x, b);
-            b.optional(x, *identity)
+            b.optional(x, (!identity).then_some(OPTION))
         }
         T::Spread(x) => {
             let x = built(x, b);
@@ -557,9 +557,12 @@ fn text<'a>(b: &mut Builder<'a>, statement: S<'a>) -> String {
     let mark = b.stage_mark();
     b.stage(statement);
     let list = b.list(mark);
-    let body = b.statements_of(list);
-    print_program(b, body, 10)
+    let body = written(b, list);
+    print_program(b, body, OPTION)
 }
+
+/// The variable of `Primitive_option`, after those of [`print_program`].
+const OPTION: u32 = 10;
 
 /// The kinds, `aux` and flags of the node, and of every operand below it that
 /// this file's readers reach, are those of the row built from the same
@@ -1770,26 +1773,28 @@ fn a_substitution_of_every_field_is_linear() {
     }
 }
 
+/// A copy that renames nothing.
+struct Same;
+impl super::super::builder_copy::Fresh for Same {
+    fn variable(&mut self, source: u32) -> u32 {
+        source
+    }
+    fn label(&mut self, source: u32) -> u32 {
+        source
+    }
+    fn this(&self, _: u32) -> Option<u32> {
+        None
+    }
+    fn function(&mut self, source: u32, _: Option<u32>) -> u32 {
+        source
+    }
+}
+
 /// A copy of a block keeps which fields are left out when they are
 /// `undefined`, and which were; the original is not touched by a substitution
 /// in the copy.
 #[test]
 fn a_copy_of_a_block_keeps_its_optional_fields() {
-    struct Same;
-    impl super::super::builder_copy::Fresh for Same {
-        fn variable(&mut self, source: u32) -> u32 {
-            source
-        }
-        fn label(&mut self, source: u32) -> u32 {
-            source
-        }
-        fn this(&self, _: u32) -> Option<u32> {
-            None
-        }
-        fn function(&mut self, source: u32, _: Option<u32>) -> u32 {
-            source
-        }
-    }
     let allocator = Allocator::default();
     let mut b = Builder::new(&allocator);
     let mark = b.mark();
@@ -1808,6 +1813,26 @@ fn a_copy_of_a_block_keeps_its_optional_fields() {
     let mut references = 0;
     assert_eq!(b.release(original, |_| references += 1), 3);
     assert_eq!(references, 1);
+}
+
+/// The module of a `Some` that is a call is a variable: it prints by the name
+/// the unit gives it, in a copy too.
+#[test]
+fn a_some_and_its_copy_name_the_module_they_are_given() {
+    let allocator = Allocator::default();
+    let mut b = Builder::new(&allocator);
+    let value = b.reference(1, 0);
+    let some = b.optional(value, Some(7));
+    let copy = b.copy(&some.expr, &mut Same);
+    assert_eq!(copy.row, some.row);
+    let unit = b.undefined(true);
+    let empty = b.optional(unit, Some(OPTION));
+    for (value, expected) in
+        [(some, "v7.some(v1);\n"), (copy, "v7.some(v1);\n"), (empty, "Primitive_option.some();\n")]
+    {
+        let statement = b.exp(value);
+        assert_eq!(text(&mut b, statement), expected);
+    }
 }
 
 /// A literal of `n` parts, and what it has beside them: how many operands a
@@ -1942,8 +1967,8 @@ const DEEP: [(&str, u64, Level); 9] = [
         b.push(value);
         b.array(mark, 0)
     }),
-    ("some", 1, |b, value| b.optional(value, true)),
-    ("runtime some", 1, |b, value| b.optional(value, false)),
+    ("some", 1, |b, value| b.optional(value, None)),
+    ("runtime some", 1, |b, value| b.optional(value, Some(OPTION))),
     ("await", 1, |b, value| b.await_(value)),
     ("record rest", 2, |b, value| {
         b.record_rest(value, ["a"].into_iter(), 0)

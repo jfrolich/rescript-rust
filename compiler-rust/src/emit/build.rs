@@ -11,9 +11,10 @@ use super::builder_shape::{Key, Scalar};
 use super::naming::Names;
 use super::sourcemap::Spans;
 use super::{Unsupported, walk};
+use crate::name::Name;
 use crate::js_ir::arena::{CallId, Clause, Expr, ExprKind, ExprList, FunId, JsArena, JsxId, PropList, PropName, RestId, Stmt, StmtKind, StmtList, StrId, TagId};
 use crate::js_ir::op::{BinOp, MutableFlag};
-use crate::js_ir::{CallArity, CallKind, printer};
+use crate::js_ir::{CallKind, printer};
 use crate::lambda::TagInfo;
 
 type Result<T> = std::result::Result<T, Unsupported>;
@@ -123,7 +124,7 @@ impl Unit for Printed<'_, '_> {
     }
     fn is_full_call(&self, info: u32) -> bool {
         let info = self.a.call_info(self.facts.calls[info as usize]);
-        matches!(info.kind, CallKind::MlCall | CallKind::BuiltinRuntime) && info.arity == CallArity::Full
+        matches!(info.kind, CallKind::MlCall | CallKind::BuiltinRuntime)
     }
     fn this(&self, header: u32) -> Option<u32> {
         self.facts.functions[header as usize].this
@@ -346,7 +347,9 @@ impl<'a, 'r> Build<'_, 'a, 'r> {
             }
             ExprKind::OptionalBlock(value, identity) => {
                 let value = self.expr(value)?;
-                self.b.optional(value, identity)
+                // Not named by the pass: the legacy printer writes this text.
+                let module = (!identity).then(|| self.names.unbound(Some(Name::new("Primitive_option"))));
+                self.b.optional(value, module)
             }
             ExprKind::CamlBlock(items, mutability, tag) => {
                 let info = self.facts.block(a, items, mutability, tag);
@@ -538,7 +541,7 @@ impl<'a, 'r> Build<'_, 'a, 'r> {
                     Some(init) => self.b.for_range(label, variable, Some(init), bound, body),
                     None => {
                         let target = self.b.reference(variable, var::ASSIGNED);
-                        self.b.for_range_existing(label, target, bound, body)?
+                        self.b.for_range_existing(label, target, bound, body)
                     }
                 }
             }

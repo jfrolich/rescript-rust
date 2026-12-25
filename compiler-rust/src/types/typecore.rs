@@ -5515,23 +5515,20 @@ fn add_missing_local_constraints(env: &mut Env, from: &Env) -> bool {
 /// equations `unify_pat_types_gadt` has added so far. OCaml types a pattern
 /// through one `env ref` (typecore.ml:1248-1720); Rust passes the outer `env`
 /// down and keeps those equations in the unify state's env.
-fn pattern_env<'e>(tctx: &TypeCheckContext<'_>, env: &'e Env) -> std::borrow::Cow<'e, Env> {
-    if let Some(unify_env) = tctx.unify_state.env()
-        && unify_env.id() != env.id()
-        && unify_env.has_local_constraints()
-    {
-        let mut refined = env.clone();
-        if add_missing_local_constraints(&mut refined, unify_env) {
-            return std::borrow::Cow::Owned(refined);
-        }
+/// `None` when `env` has them all: without equations that is one comparison,
+/// with them one lookup an equation.
+fn pattern_env(tctx: &TypeCheckContext<'_>, env: &Env) -> Option<Env> {
+    let unify_env = tctx.unify_state.env()?;
+    if unify_env.id() == env.id() || !unify_env.has_local_constraints() {
+        return None;
     }
-    std::borrow::Cow::Borrowed(env)
+    let mut refined = env.clone();
+    add_missing_local_constraints(&mut refined, unify_env).then_some(refined)
 }
 
-/// [`pattern_env`] as the environment of a node of the typed tree.
-fn pattern_env_ref(tctx: &mut TypeCheckContext<'_>, env: &Env) -> EnvRef {
-    let env = pattern_env(tctx, env);
-    tctx.type_ctx.store_typed_env(&env)
+fn pattern_env_ref(tctx: &TypeCheckContext<'_>, env: &Env) -> EnvRef {
+    let refined = pattern_env(tctx, env);
+    tctx.type_ctx.store_typed_env(refined.as_ref().unwrap_or(env))
 }
 
 /// `iter_pattern (fun p -> p.pat_env <- !env) r` (typecore.ml:1779): once
@@ -5691,6 +5688,10 @@ fn unify_pattern_types_gadt(
     }
 }
 
+/// `do_label` of `build_as_type` (typecore.ml:626-650): the type of one field
+/// in the type `record_ty` of an `as` variable. An immutable field the pattern
+/// takes apart has the type its pattern gives it; any other has its type in
+/// the matched value.
 fn refine_record_as_type_label(
     tctx: &mut TypeCheckContext<'_>,
     env: &Env,
@@ -5719,7 +5720,9 @@ fn refine_record_as_type_label(
         let (_poly_vars2, ty_arg2, ty_res2) =
             crate::types::ctype::instance_label(ctx, false, label_desc);
         unify_pattern_types(tctx, whole_pat.pat_loc, ty_arg, ty_arg2)?;
-        unify_pattern_types(tctx, whole_pat.pat_loc, record_ty, ty_res2)?;
+        // With the type of the pattern, not of the copy: a parameter of a
+        // field that is not taken apart stays the matched value's.
+        unify_pattern_types(tctx, whole_pat.pat_loc, whole_pat.pat_type, ty_res2)?;
     }
     Ok(())
 }
@@ -5770,13 +5773,11 @@ fn build_as_type(
                 Ok(ty_res)
             }
         }
-        PatternDesc::Tpat_record(fields, _closed, rest) => {
-            if fields.is_empty() && rest.is_some() {
+        PatternDesc::Tpat_record(fields, _closed, _rest) => {
+            let Some((_, first_label, _, _)) = fields.first() else {
                 return Ok(pat.pat_type);
-            }
-            let first_label = fields.first().map(|(_, lbl, _, _)| lbl);
-            if first_label.is_some_and(|lbl| lbl.lbl_private == crate::types::PrivateFlag::Private)
-            {
+            };
+            if first_label.lbl_private == crate::types::PrivateFlag::Private {
                 Ok(pat.pat_type)
             } else {
                 // OCaml build_as_type (typecore.ml:626-652): a fresh record
@@ -5789,7 +5790,6 @@ fn build_as_type(
                         (label_desc.lbl_pos, *field_pat)
                     })
                     .collect();
-                let first_label = first_label.expect("a record pattern with fields");
                 let family = ctx.label_family(first_label.lbl_all).unwrap_or_else(|| {
                     panic!(
                         "record pattern label `{}` carries no lbl_all array ({:?})",
@@ -6077,6 +6077,9 @@ fn type_pattern_construct(
         allow_existentials,
         ..
     } = options;
+    // The equations of the constructors typed before this pattern.
+    let refined = pattern_env(tctx, env);
+    let env = refined.as_ref().unwrap_or(env);
     let ctx = tctx.type_ctx;
 
     // Look up constructor with disambiguation following OCaml's approach:
@@ -6634,6 +6637,9 @@ fn type_pattern_record(
     explode: i32,
     pat: &ParsedPattern,
 ) -> TypeCoreResult<Pattern> {
+    // The equations of the constructors typed before this pattern.
+    let refined = pattern_env(tctx, env);
+    let env = refined.as_ref().unwrap_or(env);
     let ctx = tctx.type_ctx;
     check_no_record_syntax_on_dict(
         tctx,
@@ -7421,8 +7427,9 @@ fn type_record_pat_rest(
         let mut args_out = Vec::with_capacity(n_args);
         for sty_idx in &rest_type_args_syntax {
             let sty = tctx.arena.get_core_type(*sty_idx).clone();
-            let annotation_env = pattern_env(tctx, env);
-            let (_ctyp, cty_ty, force) = transl_type_delayed(tctx, &annotation_env, &sty, true)?;
+            let refined = pattern_env(tctx, env);
+            let annotation_env = refined.as_ref().unwrap_or(env);
+            let (_ctyp, cty_ty, force) = transl_type_delayed(tctx, annotation_env, &sty, true)?;
             // OCaml appends the returned force to `pattern_force`
             // (typecore_record_rest.ml:69-70); the Rust PatternState drains
             // deferred forces after binder allocation.
@@ -7665,15 +7672,16 @@ fn type_pattern_constraint(
     // begin_def; transl_simple_type_delayed; end_def; generalize_structure;
     // then use two independent instances (constraint ty and inner-pattern ty).
     ctx.begin_def();
-    let annotation_env = pattern_env(tctx, env);
+    let refined = pattern_env(tctx, env);
+    let annotation_env = refined.as_ref().unwrap_or(env);
     let (typed_ctype, ctype_ty, force) =
-        transl_type_delayed(tctx, &annotation_env, core_type, true)?;
+        transl_type_delayed(tctx, annotation_env, core_type, true)?;
     ctx.end_def();
     let var_level = ctx.current_level();
     crate::types::generalize_structure(ctx, var_level, ctype_ty);
 
-    let constraint_ty = crate::types::ctype::instance_in(ctx, &annotation_env, ctype_ty);
-    let inner_expected_ty = crate::types::ctype::instance_in(ctx, &annotation_env, ctype_ty);
+    let constraint_ty = crate::types::ctype::instance_in(ctx, annotation_env, ctype_ty);
+    let inner_expected_ty = crate::types::ctype::instance_in(ctx, annotation_env, ctype_ty);
 
     unify_pattern_types(tctx, loc, constraint_ty, expected_ty)?;
 
@@ -7761,9 +7769,10 @@ fn type_pattern_constraint_poly_var(
     let lloc = inner_pat.ppat_loc;
 
     // OCaml: let cty, force = Typetexp.transl_simple_type_delayed !env sty in
-    let annotation_env = pattern_env(tctx, env);
+    let refined = pattern_env(tctx, env);
+    let annotation_env = refined.as_ref().unwrap_or(env);
     let (typed_ctype, ctype_ty, force) =
-        transl_type_delayed(tctx, &annotation_env, core_type, true)?;
+        transl_type_delayed(tctx, annotation_env, core_type, true)?;
 
     // OCaml: unify_pat_types lloc !env ty expected_ty
     unify_pattern_types(tctx, lloc, ctype_ty, expected_ty)?;
@@ -11532,6 +11541,8 @@ fn parmatch_pressure_variants(tctx: &mut TypeCheckContext<'_>, env: &Env, patl: 
     let Some(first) = patl.first() else {
         return;
     };
+    #[cfg(test)]
+    let shadow = exhaust_shadow::closing(tctx, env, patl);
     let tdefs = tctx.type_ctx.store_typed_env(env);
     let expected_ty = first.pat_type;
     let mut ta = std::mem::take(&mut tctx.typed);
@@ -11553,6 +11564,8 @@ fn parmatch_pressure_variants(tctx: &mut TypeCheckContext<'_>, env: &Env, patl: 
     pm.pressure_variants(tdefs, &imported);
     drop(pm);
     tctx.typed = ta;
+    #[cfg(test)]
+    exhaust_shadow::after_closing(tctx.type_ctx, shadow);
 }
 
 fn add_pattern_variable_value(
@@ -20034,9 +20047,12 @@ fn rec_pattern_variables(ta: &TypedArena, pat: &Pattern) -> Vec<Ident> {
                 }
             }
             PatternDesc::Tpat_variant(_, Some(arg), _) => collect(ta, ta.pattern(*arg), vars),
-            PatternDesc::Tpat_record(fields, _, _) => {
+            PatternDesc::Tpat_record(fields, _, rest) => {
                 for (_, _, field_pat, _) in fields {
                     collect(ta, ta.pattern(*field_pat), vars);
+                }
+                if let Some(rest) = rest {
+                    vars.push(rest.rest_ident);
                 }
             }
             PatternDesc::Tpat_dict(entries) => {
@@ -20235,10 +20251,8 @@ fn rec_value_bindings(
         RecFlag::Nonrecursive => {
             let mut out_env = RecEnv::default();
             let mut use_ = RecUse::default();
-            let mut current_env = env.clone();
             for binding in bindings {
-                let (binding_env, binding_use) = rec_value_binding(ta, ctx, &current_env, binding);
-                current_env = rec_env_join(current_env, binding_env.clone());
+                let (binding_env, binding_use) = rec_value_binding(ta, ctx, env, binding);
                 out_env = rec_env_join(out_env, binding_env);
                 use_ = rec_use_join(use_, binding_use);
             }
@@ -20486,14 +20500,18 @@ fn rec_expression(ta: &TypedArena, ctx: &TypeContext, env: &RecEnv, expr: TExprI
                 .fold(RecUse::default(), |use_, item| {
                     rec_use_join(use_, rec_expression(ta, ctx, env, *item))
                 });
-            let payload_is_unboxed = match desc.cstr_kind {
-                crate::types::ConstructorKind::Ordinary(reference) => matches!(
-                    reference.representation(ctx),
-                    crate::types::VariantConstructorCase::Block(ref block) if block.is_untagged()
-                ),
+            // `Datarepr.constructor_is_unboxed` (datarepr.ml:136-141): the only
+            // constructor of its type.
+            let is_unboxed = match desc.cstr_kind {
+                crate::types::ConstructorKind::Ordinary(reference) => {
+                    matches!(
+                        reference.representation(ctx),
+                        crate::types::VariantConstructorCase::Block(ref block) if block.is_untagged()
+                    ) && pm_variant_length(ctx, desc) == 1
+                }
                 crate::types::ConstructorKind::Extension(_) => false,
             };
-            let args_use = if payload_is_unboxed {
+            let args_use = if is_unboxed {
                 args_use
             } else {
                 rec_use_guard(args_use)
@@ -20514,17 +20532,14 @@ fn rec_expression(ta: &TypedArena, ctx: &TypeContext, env: &RecEnv, expr: TExprI
             empty_representation,
             extended_expression,
         } => {
-            // rec_check.ml:291-300: each written field's use, joined.
+            // rec_check.ml:291-301: the fields are guarded. The spread is not:
+            // its own fields are read.
             let fields = ta.record_fields(*fields);
             let fields_use = fields
                 .iter()
                 .fold(RecUse::default(), |use_, (_, _, expr)| {
                     rec_use_join(use_, rec_expression(ta, ctx, env, *expr))
                 });
-            let record_use = rec_use_join(
-                fields_use,
-                rec_option_expression(ta, ctx, env, extended_expression.as_ref()),
-            );
             let unboxed = matches!(
                 crate::types::typedtree::record_representation(
                     fields,
@@ -20532,11 +20547,10 @@ fn rec_expression(ta: &TypedArena, ctx: &TypeContext, env: &RecEnv, expr: TExprI
                 ),
                 Some(crate::types::decl::RecordRepresentation::RecordUnboxed(_))
             );
-            if unboxed {
-                record_use
-            } else {
-                rec_use_guard(record_use)
-            }
+            rec_use_join(
+                if unboxed { fields_use } else { rec_use_guard(fields_use) },
+                rec_option_expression(ta, ctx, env, extended_expression.as_ref()),
+            )
         }
         ExpressionDesc::Texp_ifthenelse(cond, ifso, ifnot) => rec_use_join(
             rec_use_inspect(rec_expression(ta, ctx, env, *cond)),
@@ -22655,7 +22669,7 @@ impl Env {
                         .map(|key| {
                             (
                                 format!("module::access::{}::subst{}", key, apply_subst as u8),
-                                scope_local_module_cache_key(&access_path_hint, self),
+                                (access_path_hint.head_opt()).and_then(|id| self.module_binding(id)),
                             )
                         })
                         .unwrap_or_else(|| {
@@ -23274,162 +23288,91 @@ fn extract_type_path_from_expected_with_persistent_env(
     pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
     ctx: &crate::types::context::TypeContext,
 ) -> Option<Path> {
-    let mut visited_types = ChainVisited::default();
-    let mut visited_paths = ChainVisited::default();
-    extract_type_path_from_expected_inner(
-        expected_ty,
-        env,
-        pers_env,
-        ctx,
-        &mut visited_types,
-        &mut visited_paths,
-    )
-}
-
-/// A visited set for walks along a short manifest chain (a few steps at
-/// most): membership by linear scan, no hashing and no heap allocation for
-/// the common case.
-struct ChainVisited<T>(smallvec::SmallVec<[T; 4]>);
-
-impl<T> Default for ChainVisited<T> {
-    fn default() -> Self {
-        ChainVisited(smallvec::SmallVec::new())
-    }
-}
-
-impl<T: PartialEq> ChainVisited<T> {
-    /// Add `item`; false when it was already present (like `HashSet::insert`).
-    #[inline]
-    fn insert(&mut self, item: T) -> bool {
-        if self.0.contains(&item) {
-            return false;
+    let mut current = ctx.repr(expected_ty);
+    let mut cycle = crate::types::ctype::HeadCycle::starting_at(current);
+    loop {
+        let path = match &*ctx.borrow_desc(current) {
+            TypeDesc::Tconstr { path, .. } => *path,
+            _ => return None,
+        };
+        // A path without a declaration is kept, and compared by itself.
+        let Some(decl) = lookup_type_decl_for_path(&path, env, pers_env, ctx) else {
+            return Some(path);
+        };
+        if !matches!(decl.type_kind, crate::types::TypeKind::TypeAbstract) {
+            return Some(path);
         }
-        self.0.push(item);
-        true
-    }
-}
-
-fn extract_type_path_from_expected_inner(
-    expected_ty: TypeExprRef,
-    env: &Env,
-    pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
-    ctx: &crate::types::context::TypeContext,
-    visited_types: &mut ChainVisited<usize>,
-    visited_paths: &mut ChainVisited<Path>,
-) -> Option<Path> {
-    let ty = ctx.repr(expected_ty);
-    if !visited_types.insert(ty.key()) {
-        return None; // Already visited this type expression — break the cycle
-    }
-    let desc = ctx.borrow_desc(ty);
-    match &*desc {
-        TypeDesc::Tconstr { path, .. } => {
-            // Track visited paths to detect cycles through type declaration manifests.
-            // Different TypeExprRefs can point to the same path via manifests, so
-            // tracking type expression IDs alone is not sufficient.
-            if !visited_paths.insert(*path) {
-                return None; // Already expanded through this path — break the cycle
-            }
-            // Check if this is a concrete (non-abstract) type
-            if let Some(decl) = lookup_type_decl_for_path(path, env, pers_env, ctx) {
-                match &decl.type_kind {
-                    crate::types::TypeKind::TypeAbstract => {
-                        // Abstract type - try to expand through manifest
-                        if let Some(manifest) = decl.type_manifest {
-                            return extract_type_path_from_expected_inner(
-                                manifest,
-                                env,
-                                pers_env,
-                                ctx,
-                                visited_types,
-                                visited_paths,
-                            );
-                        }
-                        None
-                    }
-                    _ => Some(*path),
-                }
-            } else {
-                // Can't find decl, but the path might still work for matching
-                Some(*path)
-            }
+        current = expand_abstract_once(ctx, env, current, &decl)?;
+        if cycle.closes_at(current) {
+            return None;
         }
-        _ => None,
     }
 }
 
-/// Extract variant type path for constructor disambiguation.
+/// OCaml `try_expand_once` (compiler/ml/ctype.ml:1246-1250) as
+/// `extract_concrete_typedecl` uses it (1290-1303): one expansion of `ty`, a
+/// constructor whose declaration `decl` is abstract. `None` where OCaml has
+/// `Cannot_expand`: a private abbreviation, unless its body has a constructor
+/// row (`Env.find_type_expansion`, env.ml:944-956), and no manifest. `None`
+/// too for a strengthened manifest, which is the type itself.
 ///
-/// OCaml `extract_concrete_variant` first resolves through type abbreviations,
-/// then checks the resulting head is variant-like. Mirror that behavior here,
-/// while keeping label/path extraction logic unchanged.
+/// O(1) for a manifest without arguments; else an expansion, which the type
+/// memorizes.
+fn expand_abstract_once(
+    ctx: &crate::types::context::TypeContext,
+    env: &Env,
+    ty: TypeExprRef,
+    decl: &crate::types::TypeDeclaration,
+) -> Option<TypeExprRef> {
+    let manifest = ctx.repr(decl.type_manifest?);
+    if decl.type_private == crate::types::PrivateFlag::Private
+        && !crate::types::btype::has_constr_row(ctx, manifest)
+    {
+        return None;
+    }
+    if let TypeDesc::Tconstr { args, .. } = &*ctx.borrow_desc(manifest)
+        && args.is_empty()
+    {
+        return Some(manifest);
+    }
+    let expanded = crate::types::ctype::expand_head_once(ctx, env, ty)?;
+    if let (
+        TypeDesc::Tconstr { path, args, .. },
+        TypeDesc::Tconstr {
+            path: next_path,
+            args: next_args,
+            ..
+        },
+    ) = (&*ctx.borrow_desc(ty), &*ctx.borrow_desc(expanded))
+        && path.same(next_path)
+    {
+        let (args, next_args) = (ctx.type_list(*args), ctx.type_list(*next_args));
+        if args.iter().zip(next_args.iter()).all(|(a, b)| ctx.repr(a) == ctx.repr(b)) {
+            return None;
+        }
+    }
+    Some(expanded)
+}
+
+/// OCaml `extract_concrete_variant` (typecore.ml:434-438): the path of the
+/// variant or extensible type that `expected_ty` expands to. A path whose
+/// declaration is not found is kept, and compared by itself. Cost: one
+/// declaration lookup an abbreviation, and one for the result.
 fn extract_variant_type_path_from_expected_with_persistent_env(
     expected_ty: TypeExprRef,
     env: &Env,
     pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
     ctx: &crate::types::context::TypeContext,
 ) -> Option<Path> {
-    fn resolve_variant_type_path(
-        path: &Path,
-        env: &Env,
-        pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
-        ctx: &crate::types::context::TypeContext,
-    ) -> Option<Path> {
-        let mut current = *path;
-        let mut visited = PathNameSet::default();
-        loop {
-            // Don't normalize module aliases at the top of the loop — this would
-            // flatten qualified paths like Pdot(Pdot(Pident("Stdlib"), "JSON"), "t")
-            // into Pdot(Pident("Stdlib_JSON"), "t"), losing the module-qualified
-            // structure. lookup_type_decl_for_path handles module aliases internally
-            // via resolve_module_signature_for_path. Module alias normalization is
-            // only used as a fallback for self-manifest cycles (below).
-            if !visited.insert(current) {
-                return None;
-            }
-            let Some(decl) = lookup_type_decl_for_path(&current, env, pers_env, ctx) else {
-                // If the declaration is unavailable, keep the path for
-                // env-based constructor path comparison.
-                return Some(current);
-            };
-            match decl.type_kind {
-                crate::types::TypeKind::TypeVariant(_, _) | crate::types::TypeKind::TypeOpen => {
-                    return Some(current);
-                }
-                crate::types::TypeKind::TypeAbstract => {
-                    let manifest = decl.type_manifest?;
-                    let manifest_repr = ctx.repr(manifest);
-                    let manifest_desc = ctx.get_desc(manifest_repr);
-                    let next_path = match &*manifest_desc {
-                        TypeDesc::Tconstr { path, .. } => *path,
-                        _ => return None,
-                    };
-                    if next_path.same(&current) {
-                        // Self-manifest cycle: try normalize_path as fallback
-                        let normalized = env.normalize_path(ctx, &current);
-                        if normalized.same(&current) {
-                            return None;
-                        }
-                        current = normalized;
-                        continue;
-                    }
-                    current = next_path;
-                }
-                _ => {
-                    return None;
-                }
-            }
+    use crate::types::TypeKind;
+    let path =
+        extract_type_path_from_expected_with_persistent_env(expected_ty, env, pers_env, ctx)?;
+    match lookup_type_decl_for_path(&path, env, pers_env, ctx) {
+        Some(decl) => {
+            matches!(decl.type_kind, TypeKind::TypeVariant(..) | TypeKind::TypeOpen).then_some(path)
         }
+        None => Some(path),
     }
-
-    let opath =
-        extract_type_path_from_expected_with_persistent_env(expected_ty, env, pers_env, ctx);
-    if let Some(path) = opath {
-        if let Some(resolved) = resolve_variant_type_path(&path, env, pers_env, ctx) {
-            return Some(resolved);
-        }
-    }
-    None
 }
 
 /// Paths visited by a type-path expansion, compared by `Path.name` (the
@@ -24551,24 +24494,14 @@ fn extract_concrete_record_type_info(
     ctx: &crate::types::context::TypeContext,
 ) -> Option<(Path, Vec<TypeExprRef>, Arc<crate::types::TypeDeclaration>)> {
     let mut current = ctx.repr(record_ty);
-    let mut visited_types = ChainVisited::default();
-    let mut visited_paths = ChainVisited::default();
+    let mut cycle = crate::types::ctype::HeadCycle::starting_at(current);
 
     loop {
-        current = ctx.repr(current);
-        if !visited_types.insert(current.key()) {
-            return None;
-        }
-
         let desc = ctx.get_desc(current);
         match &*desc {
             TypeDesc::Tconstr { path, args, .. } => {
                 let path = *path;
                 let args = *args;
-
-                if !visited_paths.insert(path) {
-                    return None;
-                }
 
                 let decl = match lookup_type_decl_for_path(&path, env, pers_env, ctx) {
                     Some(decl) => decl,
@@ -24592,30 +24525,10 @@ fn extract_concrete_record_type_info(
                         return Some((path, ctx.type_list(args).to_vec(), decl));
                     }
                     crate::types::TypeKind::TypeAbstract => {
-                        // `try_expand_once` uses `Env.find_type_expansion`
-                        // (env.ml:944-956): a private abstract type expands
-                        // only when its body has a constructor row.
-                        if let Some(manifest) = decl.type_manifest
-                            && decl.type_private == crate::types::PrivateFlag::Private
-                            && !crate::types::btype::has_constr_row(ctx, manifest)
-                        {
+                        current = expand_abstract_once(ctx, env, current, &decl)?;
+                        if cycle.closes_at(current) {
                             return None;
                         }
-                        let expanded = if let Some(manifest) = decl.type_manifest {
-                            crate::types::ctype::subst_type_params(
-                                ctx,
-                                &decl.type_params,
-                                &ctx.type_list(args).to_smallvec::<4>(),
-                                manifest,
-                            )
-                        } else {
-                            crate::types::ctype::expand_head(ctx, env, current)
-                        };
-                        let expanded = ctx.repr(expanded);
-                        if expanded == current {
-                            return None;
-                        }
-                        current = expanded;
                     }
                     _ => return None,
                 }
@@ -26057,15 +25970,10 @@ fn path_cache_key(path: &Path) -> Option<String> {
     Some(key)
 }
 
-fn module_path_requires_env_scoped_cache(env: &Env, module_path: &Path) -> bool {
-    env.module_path_requires_env_scoped_cache(module_path)
-}
-
-fn scope_local_module_cache_key(module_path: &Path, env: &Env) -> Option<super::env::ScopeId> {
-    module_path_requires_env_scoped_cache(env, module_path).then_some(env.scope_id())
-}
-
-fn module_components_cache_key(
+/// The key of the components of `module_path` as looked up in `env`; `None`
+/// when they are not kept: below a functor application, and for a head that
+/// names no module here. One probe of the environment for a local head.
+pub(crate) fn module_components_cache_key(
     module_path: &Path,
     env: &Env,
 ) -> Option<crate::types::context::QualifiedModuleComponentsCacheKey> {
@@ -26087,16 +25995,13 @@ fn module_components_cache_key(
     if module_path.has_apply_prefix() {
         return None;
     }
-    let env_id = match module_path.view() {
-        // OCaml compiler/ml/path.ml:20-24 and env.ml:781-793 identify a local
-        // module path by its `Pident` stamp. Cloned Rust Env values can have
-        // different env ids while still pointing at the same local module
-        // identity, so do not env-scope this cache key for a stamped Pident.
-        PathView::Pident(id) if !id.is_persistent() && id.stamp() != 0 => None,
-        // Component resolution reads only module-level bindings.
-        _ => module_path_requires_env_scoped_cache(env, module_path).then_some(env.scope_id()),
+    let id = module_path.head();
+    let head = if id.is_persistent() || id.stamp() == 0 {
+        None
+    } else {
+        Some(env.module_binding(id)?)
     };
-    Some(crate::types::context::QualifiedModuleComponentsCacheKey::new(*module_path, env_id))
+    Some(crate::types::context::QualifiedModuleComponentsCacheKey::new(*module_path, head))
 }
 
 fn with_resolved_child_module_components<R>(
@@ -26125,20 +26030,16 @@ fn with_resolved_child_module_components<R>(
     // through env.ml:865-882 before the aliased component table is built.
     if let Some((runtime_pos, stored)) = parent_components.lookup_child_components(child_name, ctx)
     {
-        let access_path = if parent_components.access_path().head().is_persistent()
-            || parent_components.access_path().head().stamp() == 0
-        {
-            Path::pdot(
-                *parent_components.access_path(),
-                child_name.to_string(),
-            )
-        } else {
-            Path::pdot_pos(
-                *parent_components.access_path(),
-                child_name.to_string(),
-                runtime_pos as i32,
-            )
-        };
+        let access_path =
+            if path_non_apply_root_is_persistent_or_global(parent_components.access_path()) {
+                Path::pdot(*parent_components.access_path(), child_name.to_string())
+            } else {
+                Path::pdot_pos(
+                    *parent_components.access_path(),
+                    child_name.to_string(),
+                    runtime_pos as i32,
+                )
+            };
         let pos = step_pos(&access_path);
         ctx.register_resolved_child_module_path(
             parent_components.access_path(),
@@ -26828,6 +26729,11 @@ fn build_module_components_from_parent_path(
     .flatten()
 }
 
+/// The components of a functor application, `components_of_functor_appl`
+/// (compiler/ml/env.ml:1899-1910).
+///
+/// Cost: one copy of the result's signature an argument; the caller keeps the
+/// components by path.
 fn build_functor_application_components(
     module_path: &Path,
     env: &Env,
@@ -26835,11 +26741,17 @@ fn build_functor_application_components(
     ctx: &crate::types::context::TypeContext,
     cache_mode: ComponentLookupApi,
 ) -> Option<crate::types::env_lazy::QualifiedModuleComponents> {
-    let PathView::Papply(functor_path, arg_path) = module_path.view() else {
-        return None;
-    };
+    // `F(A)(B)` is applied from the inside: the components of `F(A)` are those
+    // of a functor again (`find_module_descr`, compiler/ml/env.ml:781-793).
+    let mut arguments = Vec::new();
+    let mut functor_path = module_path;
+    while let PathView::Papply(functor, argument) = functor_path.view() {
+        arguments.push(argument);
+        functor_path = functor;
+    }
+    let arg_path = arguments.pop()?;
 
-    let applied_mty = match functor_path.view() {
+    let mut applied_mty = match functor_path.view() {
         PathView::Pident(_) => {
             let stored = env.local_module_components_shared(functor_path)?;
             stored.instantiate_functor_result_for_application(arg_path, ctx)?
@@ -26866,8 +26778,23 @@ fn build_functor_application_components(
             .flatten()?;
             stored.instantiate_functor_result_for_application(arg_path, ctx)?
         }
-        PathView::Papply(_, _) => return None,
+        PathView::Papply(_, _) => unreachable!("every application was taken off"),
     };
+    let mut applied_path = Path::papply(*functor_path, *arg_path);
+    while let Some(arg_path) = arguments.pop() {
+        let functor = crate::types::env_lazy::StoredModuleComponents::new(
+            env.clone(),
+            applied_path,
+            crate::types::decl::ModuleDeclaration {
+                md_type: applied_mty,
+                md_attributes: vec![],
+                md_loc: crate::types::DeclLoc::none(),
+                md_path: None,
+            },
+        );
+        applied_mty = functor.instantiate_functor_result_for_application(arg_path, ctx)?;
+        applied_path = Path::papply(applied_path, *arg_path);
+    }
 
     let (raw_sig, resolved_name) = match &applied_mty {
         crate::types::decl::ModuleType::MtySignature(sig) => ((**sig).clone(), None),
@@ -27674,7 +27601,7 @@ fn qualify_resolved_signature_for_access_path_inner(
         (
             crate::types::decl::ModuleType::MtyAlias(_, _),
             PathView::Pdot(parent, _, _),
-        ) if parent.head().is_persistent()
+        ) if parent.has_persistent_head()
     );
     if let crate::types::decl::ModuleType::MtyAlias(_, target) = mty
         && !target.same(access_path)
@@ -28198,11 +28125,7 @@ fn build_module_signature_for_path(
         return resolved;
     }
 
-    if matches!(module_path.view(), PathView::Papply(_, _)) {
-        return None;
-    }
-
-    let head = module_path.head();
+    let head = module_path.head_opt()?;
     if !head.is_persistent() && head.stamp() != 0 {
         return None;
     }
@@ -28364,6 +28287,11 @@ fn lookup_type_decl_for_path_with_cache_mode(
             },
         )
         .flatten()
+    }
+
+    // The equation a GADT constructor gave the type, first (env.ml:890-894).
+    if let Some(decl) = env.find_local_constraint_arc(type_path) {
+        return Some(decl.clone());
     }
 
     // Only use env.lookup_type directly for simple identifiers. For qualified

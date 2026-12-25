@@ -1,5 +1,5 @@
 //! The decisions of the seal (THREE_TREES 11.4, "T6e: the print forms").
-use super::super::builder::tests::replay::up_to;
+use super::super::builder::tests::{replay::up_to, statements::substitute_below};
 use super::super::builder::{Builder, J, List, S, var};
 use super::super::builder_copy::{Fresh, Node, Released};
 use super::super::builder_file::File;
@@ -12,7 +12,7 @@ use super::{Task, Unit};
 use crate::ident::{Ident, IdentFlags};
 use crate::js_ir::arena::*;
 use crate::js_ir::op::{BinOp, IdentInfo, MutableFlag, Number, UsedStats};
-use crate::js_ir::{CallArity, CallInfo, CallKind, ForDirection, ModuleFormat, ModulePathResolver};
+use crate::js_ir::{CallInfo, CallKind, ForDirection, ModuleFormat, ModulePathResolver};
 use crate::lambda::SwitchCaseTag;
 use crate::lambda::lam_compat::LetKind;
 use oxc_allocator::Allocator;
@@ -93,7 +93,7 @@ impl Random {
     }
     fn call(&mut self, callee: Expr, args: &[Expr], full: bool) -> Expr {
         let info =
-            if full { CallInfo { kind: CallKind::MlCall, arity: CallArity::Full, ..CallInfo::default() } } else { CallInfo::default() };
+            if full { CallInfo { kind: CallKind::MlCall, ..CallInfo::default() } } else { CallInfo::default() };
         let info = self.a.call_id(info);
         let args = self.a.expr_list(args);
         self.a.expr(ExprKind::Call(callee, args, info))
@@ -589,7 +589,7 @@ impl When {
         }
         let hole = b.reference(LATER, 0);
         let mut statement = form(b, hole);
-        assert_eq!(b.substitute(&mut statement, LATER, 1, value), 1);
+        assert_eq!(substitute_below(b, &mut statement, LATER, &value), 1);
         statement
     }
 }
@@ -1156,14 +1156,14 @@ fn a_function_that_is_a_statement_stands_in_parentheses() {
                 function(b, 1..2, fun::METHOD, body)
             };
             [when.over(b, method, |b, value| {
-                let value = if some { b.optional(value, true) } else { value };
+                let value = if some { b.optional(value, None) } else { value };
                 b.exp(value)
             })]
         });
     }
     prints("() => v1();", |b, when| {
         [when.over(b, arrow, |b, value| {
-            let some = b.optional(value, true);
+            let some = b.optional(value, None);
             b.exp(some)
         })]
     });
@@ -1561,7 +1561,7 @@ fn chains_and_sequences_are_flat() {
             |b| {
                 let (l, r) = (call(b, 2), call(b, 3));
                 let value = b.bin(BinOp::Bor, l, r);
-                b.optional(value, true)
+                b.optional(value, None)
             },
             |b, inner| {
                 let one = call(b, 1);
@@ -1707,7 +1707,7 @@ fn an_element_stands_in_an_element() {
                 element(b, one)
             };
             let returned = when.over(&mut b, inner, |b, inner| {
-                let inner = if some { b.optional(inner, true) } else { inner };
+                let inner = if some { b.optional(inner, None) } else { inner };
                 let value = element(b, inner);
                 b.return_(value)
             });
@@ -1784,7 +1784,6 @@ fn a_copy_binds_its_own_variables() {
     // The last statement first, a node before its parts.
     assert_eq!(fresh.variables, [5, 90, 8, 9, 1, 2, 7]);
     assert_eq!(fresh.labels, [0]);
-    assert_eq!(b.alias_at(b.statement_at(copy, 1).stmt.node_id().index() as u32), Some(53), "the copy of an alias is one");
     let text = |b: &mut Builder<'_>, list: List| {
         let statements: Vec<_> = (0..list.len()).map(|at| b.take(list, at)).collect();
         // The literal of the copy is the second.
@@ -1857,24 +1856,14 @@ fn a_release_gives_back_what_the_tree_held() {
     b.release(test, |released| given.push(released));
     assert_eq!(given.iter().filter(|given| matches!(given, Released::Var { variable: 5, .. })).count(), 2);
 
-    // A statement taken out of its block leaves no trace, a declaration no
-    // alias.
+    // A block, the declaration in it and its value.
     let value = b.reference(6, 0);
-    let alias = let_(&mut b, 7, value);
-    let id = alias.stmt.node_id().index() as u32;
-    let inner = list(&mut b, [alias]);
-    let mut block = b.block(inner);
-    let first = run(&mut b, 1);
-    let two = list(&mut b, [first]);
-    let mut other = b.block(two);
-    b.take_from_block(&mut other, 0);
-    assert_eq!(b.release_statement(other, |released| panic!("{released:?}")), 1);
-    assert_eq!(b.alias_at(id), Some(6));
-    b.own_statement(&mut block);
+    let declared = let_(&mut b, 7, value);
+    let inner = list(&mut b, [declared]);
+    let block = b.block(inner);
     given.clear();
     assert_eq!(b.release_statement(block, |released| given.push(released)), 3);
     assert!(given.contains(&Released::Binder(7)));
-    assert_eq!(b.alias_at(id), None);
 
     let last = run(&mut b, 1);
     assert_eq!(seal(&mut b, [last]), "v1();", "the raw piece has no hole");
@@ -2038,7 +2027,7 @@ fn the_seal_costs_its_parts_however_they_nest() {
         // In print form.
         ("chains nested left", [5, 5]),
         ("chains nested right", [1_006, 10_006]),
-        ("else if", [5_006, 50_006]),
+        ("else if", [6_007, 60_007]),
         ("functions nested", [8_996, 89_996]),
         ("functions side by side", [9_000, 90_000]),
         // An expression nothing below needs is passed over whole.

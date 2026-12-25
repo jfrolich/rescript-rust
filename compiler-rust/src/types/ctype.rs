@@ -4566,7 +4566,8 @@ fn normalize_path_full_inner(
             env.path_starts_with_implicit_opened_component(path);
         if !force_module_lookup_side_effects
             && !path_starts_with_implicit_opened_component
-            && let Some(alias_path) = ctx.find_module_alias_in_components(parent, module_name)
+            && let Some(key) = crate::types::typecore::module_components_cache_key(parent, env)
+            && let Some(alias_path) = ctx.find_module_alias_in_components(&key, module_name)
             && !alias_path.same(path)
         {
             // OCaml compiler/ml/env.ml:781-793 lets `find_module_descr`
@@ -4655,7 +4656,8 @@ fn normalize_path_full_inner(
 
     if !force_module_lookup_side_effects
         && let PathView::Pdot(parent, module_name, _) = path.view()
-        && let Some(alias_path) = ctx.find_module_alias_in_components(parent, module_name)
+        && let Some(key) = crate::types::typecore::module_components_cache_key(parent, env)
+        && let Some(alias_path) = ctx.find_module_alias_in_components(&key, module_name)
         && !alias_path.same(&path)
     {
         // OCaml compiler/ml/ctype.ml:1367-1372 falls back to
@@ -7749,7 +7751,7 @@ fn expand_head_plain(
 ///
 /// Only a group of declarations that is still being checked has a cycle
 /// (`check_well_founded` refuses it); OCaml does not return from one.
-struct HeadCycle {
+pub(crate) struct HeadCycle {
     mark: TypeExprRef,
     /// Expansions since the mark, and how many move it.
     since: u32,
@@ -7757,7 +7759,7 @@ struct HeadCycle {
 }
 
 impl HeadCycle {
-    fn starting_at(head: TypeExprRef) -> Self {
+    pub(crate) fn starting_at(head: TypeExprRef) -> Self {
         Self {
             mark: head,
             since: 0,
@@ -7766,7 +7768,7 @@ impl HeadCycle {
     }
 
     /// Whether the next head of the chain is one it has met. Constant.
-    fn closes_at(&mut self, head: TypeExprRef) -> bool {
+    pub(crate) fn closes_at(&mut self, head: TypeExprRef) -> bool {
         #[cfg(test)]
         crate::tc::steps::tick();
         if head == self.mark {
@@ -8095,135 +8097,6 @@ pub fn filter_object_field_for_write(
             Ok(write_field(ctx, env, name, can_promote, fields))
         }
         None => Ok(Err(ObjectFieldWriteError::OwriteMissing)),
-    }
-}
-
-/// Substitute type parameters in a type expression.
-///
-/// Given a mapping from parameter type refs to argument type refs,
-/// create a copy of `ty` with all occurrences of parameters replaced by arguments.
-fn subst_type(
-    ctx: &TypeContext,
-    params: &[TypeExprRef],
-    args: &[TypeExprRef],
-    ty: TypeExprRef,
-) -> TypeExprRef {
-    let ty = ctx.repr(ty);
-
-    // Check if this type is one of the parameters
-    for (i, param) in params.iter().enumerate() {
-        if ctx.repr(*param) == ty {
-            return args[i];
-        }
-    }
-
-    let desc = ctx.get_desc(ty);
-    match &*desc {
-        TypeDesc::Tvar(..) | TypeDesc::Tunivar(..) => {
-            // Not a parameter, return as-is
-            ty
-        }
-        TypeDesc::Tconstr {
-            path,
-            args: inner_args,
-            ..
-        } => {
-            let new_args: Vec<TypeExprRef> = ctx
-                .type_list(inner_args)
-                .iter()
-                .map(|a| subst_type(ctx, params, args, a))
-                .collect();
-            if new_args
-                .iter()
-                .zip(ctx.type_list(inner_args).iter())
-                .all(|(a, b)| *a == b)
-            {
-                // No change
-                ty
-            } else {
-                let path = *path;
-                ctx.new_constr(path, new_args)
-            }
-        }
-        TypeDesc::Tarrow {
-            args: arrow_args,
-            ret,
-        } => {
-            // Map types in the original order, but only copy owned labels when
-            // rebuilding the arrow. A no-op substitution returns its original id.
-            let new_types = ctx
-                .type_args(arrow_args)
-                .iter()
-                .map(|arg| subst_type(ctx, params, args, arg.typ))
-                .collect::<Vec<_>>();
-            let new_ret = subst_type(ctx, params, args, *ret);
-            if new_types
-                .iter()
-                .zip(ctx.type_args(arrow_args).iter())
-                .all(|(a, b)| *a == b.typ)
-                && new_ret == *ret
-            {
-                ty
-            } else {
-                let new_args = ctx.new_type_args_from(
-                    ctx.type_args(arrow_args)
-                        .iter()
-                        .zip(new_types)
-                        .map(|(arg, typ)| super::TypeArg::with_label(arg.label(), typ)),
-                );
-                ctx.new_type(TypeDesc::Tarrow {
-                    args: new_args,
-                    ret: new_ret,
-                })
-            }
-        }
-        TypeDesc::Ttuple(tl) => {
-            let new_tl: Vec<TypeExprRef> = ctx
-                .type_list(tl)
-                .iter()
-                .map(|t| subst_type(ctx, params, args, t))
-                .collect();
-            if new_tl
-                .iter()
-                .zip(ctx.type_list(tl).iter())
-                .all(|(a, b)| *a == b)
-            {
-                ty
-            } else {
-                ctx.new_tuple(new_tl)
-            }
-        }
-        TypeDesc::Tpackage {
-            path,
-            lids,
-            args: package_args,
-        } => {
-            let new_args: Vec<TypeExprRef> = ctx
-                .type_list(package_args)
-                .iter()
-                .map(|arg| subst_type(ctx, params, args, arg))
-                .collect();
-            if new_args
-                .iter()
-                .zip(ctx.type_list(package_args).iter())
-                .all(|(new_arg, old_arg)| *new_arg == old_arg)
-            {
-                ty
-            } else {
-                let path = *path;
-                let lids = *lids;
-                ctx.new_type(TypeDesc::Tpackage {
-                    path,
-                    lids,
-                    args: ctx.new_type_list(&new_args),
-                })
-            }
-        }
-        _ => {
-            // For other cases (Tpoly, Tvariant, Tobject, etc.), return as-is for now.
-            // Full substitution would be more complex but these cases are rare for type aliases.
-            ty
-        }
     }
 }
 
@@ -14231,15 +14104,6 @@ pub fn remap_label_type_to_params(
     }
 }
 
-pub(crate) fn subst_type_params(
-    ctx: &TypeContext,
-    params: &[TypeExprRef],
-    args: &[TypeExprRef],
-    ty: TypeExprRef,
-) -> TypeExprRef {
-    subst_type(ctx, params, args, ty)
-}
-
 /// Instantiate a label description, creating fresh type variables for its
 /// result type (record type) and argument type (field type) while sharing
 /// the same variable substitutions between them.
@@ -16789,26 +16653,6 @@ mod tests {
             args: ctx.new_type_args_from(labels.iter().map(|l| TypeArg::new(l.clone(), shared))),
             ret: shared,
         });
-        let unused = ctx.new_generic_var(Some("unused".into()));
-        let replacement = ctx.new_generic_var(Some("replacement".into()));
-        assert_eq!(
-            subst_type_params(&ctx, &[unused], &[replacement], arrow),
-            arrow
-        );
-        let changed = subst_type_params(&ctx, &[shared], &[replacement], arrow);
-        assert_ne!(changed, arrow);
-        let changed_desc = ctx.get_desc(changed);
-        let TypeDesc::Tarrow { args, ret } = &*changed_desc else {
-            panic!("not arrow")
-        };
-        assert_eq!(*ret, replacement);
-        for (arg, expected) in ctx.type_args(args).iter().zip(&labels) {
-            assert_eq!(arg.typ, replacement);
-            assert_eq!(arg.label().to_arg_label(), *expected);
-            if let ArgLabel::Labelled(l) | ArgLabel::Optional(l) = arg.label().to_arg_label() {
-                assert_eq!(ctx.resolve_loc(l.loc), loc);
-            }
-        }
         let copied = copy_type_deep(&ctx, arrow, &mut HashMap::new());
         let desc = ctx.get_desc(copied);
         let TypeDesc::Tarrow { args, ret } = &*desc else {
