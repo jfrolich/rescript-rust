@@ -528,64 +528,67 @@ fn a_body_that_waits_for_its_call_goes_with_it() {
 }
 
 #[test]
-fn an_argument_of_a_spliced_call_in_a_body_that_waits_is_no_reference() {
-    // `let f = p => ext(p, p); let h = q => f(x); let g = () => h(1)`: `h`
-    // waits for its list in `g` with the call of `f` in it, whose `x` the
-    // statements of `f` have by then (`ScopeRow::GONE`).
-    let [f, g, h, x, y] = F();
+fn an_argument_of_a_spliced_call_in_a_closed_list_is_no_reference() {
+    // `let f = (p, q) => ext(p, q); let rec g = () => f(x, g)`: the list of
+    // `g` is opened after the shake, so the call still stands in it, and its
+    // `x` and `g` are read by the statements of `f` (`ScopeRow::GONE`).
+    let [f, g, _, x, y] = F();
     let (p, q) = (id("p", 60), id("q", 61));
     for live in [false, true] {
-        let (text, _) = shaken_unit(|a| {
+        let (text, removed) = shaken(|a| {
             let value = reads(a, &[]);
-            let callee = { let body = ext_of(a, &[p, p]); lambda(a, &[p], body) };
-            let middle = { let read = a.var(x); let call = call_of(a, f, &[read]); lambda(a, &[q], call) };
-            let (one, two) = (int(a, 1), int(a, 2));
-            let caller = { let call = call_of(a, h, &[one]); lambda(a, &[], call) };
-            let items = vec![declare(x, value), declare(f, callee), declare(h, middle), declare(g, caller), declare(y, two)];
-            program(a, items, &if live { vec![g, y] } else { vec![y] })
+            let callee = { let body = ext_of(a, &[p, q]); lambda(a, &[p, q], body) };
+            let args = [a.var(x), a.var(g)];
+            let caller = { let call = call_of(a, f, &args); lambda(a, &[], call) };
+            let one = int(a, 1);
+            let items = vec![declare(x, value), declare(f, callee), Rec(vec![(g, caller)]), declare(y, one)];
+            (items, if live { vec![g, y] } else { vec![y] })
         }, "an argument");
-        assert_eq!((has(&text, "g"), has(&text, "x")), (live, live), "{text}");
-        assert!(!has(&text, "f") && !has(&text, "h"), "{text}");
+        assert_eq!((has(&text, "g"), has(&text, "x"), removed), (live, live, if live { 0 } else { 2 }), "{text}");
+        assert!(!has(&text, "f"), "{text}");
     }
 }
 
 #[test]
 fn a_module_that_only_a_waiting_body_names_goes_with_it() {
-    // `let f = p => ext(p, p, Pure.m); let g = () => f(1)`, where nothing
-    // reads `g`: the statements of `f` stand in no list when `g` goes.
+    // `let f = p => ext(p, p, Pure.m); let rec g = () => f(g)`, where nothing
+    // else reads `g`: the statements of `f` stand in no list when `g` goes.
     let [f, g, _, x, _] = F();
     let p = id("p", 60);
     for live in [false, true] {
         let (text, _) = shaken(|a| {
-            let callee = {
-                let args = [a.var(p), a.var(p), module(a, "Pure")];
-                let body = ext_call(a, &args);
-                lambda(a, &[p], body)
-            };
+            let args = [a.var(p), a.var(p), module(a, "Pure")];
+            let callee = { let body = ext_call(a, &args); lambda(a, &[p], body) };
+            let own = a.var(g);
+            let caller = { let call = call_of(a, f, &[own]); lambda(a, &[], call) };
             let one = int(a, 1);
-            let caller = { let call = call_of(a, f, &[one]); lambda(a, &[], call) };
-            let two = int(a, 2);
-            (vec![declare(f, callee), declare(g, caller), declare(x, two)], if live { vec![g, x] } else { vec![x] })
+            (vec![declare(f, callee), Rec(vec![(g, caller)]), declare(x, one)], if live { vec![g, x] } else { vec![x] })
         }, "a module of a waiting body");
-        assert_eq!(text.contains("\"./Pure.js\""), live, "{text}");
+        assert_eq!((has(&text, "g"), text.contains("\"./Pure.js\"")), (live, live), "{text}");
+        assert!(!has(&text, "f"), "{text}");
     }
 }
 
 #[test]
 fn a_record_rest_is_a_call_and_stays() {
-    // `let {a, ...x} = y; let g = () => ext(x, x)`, where nothing reads `g`:
-    // js_shake.ml:42-59 keeps a declaration whose value has an effect, and
-    // OCaml's rest is a call. (One that nothing reads at all is a statement
-    // before the shake.)
+    // `let {a, ...x} = y`, read by nothing, and by `let rec g = () => ext(x,
+    // g)`, which nothing else reads: js_shake.ml:42-59 keeps a declaration
+    // whose value has an effect, and OCaml's rest is a call.
     let [f, g, _, x, y] = F();
-    let (text, removed) = shaken(|a| {
-        let value = ext_call(a, &[]);
-        let source = a.var(y);
-        let rest = super::splice_tests::rest_of(a, source, &["a"]);
-        let (read, one) = (reads(a, &[x, x]), int(a, 1));
-        (vec![declare(y, value), declare(x, rest), declare(g, read), declare(f, one)], vec![f])
-    }, "a rest");
-    assert!(removed == 1 && !has(&text, "g") && text.contains("...x}"), "{removed} {text}");
+    for read in [false, true] {
+        let (text, removed) = shaken(|a| {
+            let value = ext_call(a, &[]);
+            let source = a.var(y);
+            let rest = super::splice_tests::rest_of(a, source, &["a"]);
+            let mut items = vec![declare(y, value), declare(x, rest)];
+            if read { let function = reads(a, &[x, g]); items.push(Rec(vec![(g, function)])) }
+            let one = int(a, 1);
+            items.push(declare(f, one));
+            (items, vec![f])
+        }, "a rest");
+        assert_eq!(removed, usize::from(read), "{text}");
+        assert!(!has(&text, "g") && text.contains(if read { "...x}" } else { "...__rest}" }), "{text}");
+    }
 }
 
 #[test]
