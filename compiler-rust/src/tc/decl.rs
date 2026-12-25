@@ -734,15 +734,18 @@ impl Decls {
             self.irregular(annot, group);
             return Err(stop);
         }
-        self.settle_parameters(annot);
         if self.stopped_expansions() {
             debug_assert!(false, "a use that is no instance passed step 18");
             return Err(Stop::Error);
         }
+        // Before the parameters are settled: a variable of the body that a use
+        // in a parameter binds is still one there (`fvl`, typedecl.ml:1190).
+        self.properties(annot.c, annot.arena, group)?;
+        self.settle_parameters(annot)?;
         for type_index in self.group..self.group + self.group_len {
             self.install_projection(annot.c, type_index);
         }
-        self.properties(annot.c, annot.arena, group)
+        Ok(())
     }
 
     /// Steps 2 to 4 of CHECKER_REWRITE 10.3 (compiler/ml/typedecl.ml:

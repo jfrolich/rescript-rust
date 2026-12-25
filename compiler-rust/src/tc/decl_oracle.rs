@@ -15,7 +15,7 @@ use super::decl::{
     ABSTRACT, Decls, IMMEDIATE, MARKED_IMMEDIATE, MEMBER_MUTABLE, MEMBER_OPTIONAL, MemberRow,
     PREDEFINED, PRIVATE, RECORD, RECORD_ARRAY, VARIANT,
 };
-use super::expand::{IMMEDIATE_TYPE, PLAIN_PARAMS};
+use super::expand::IMMEDIATE_TYPE;
 use super::graph::{ARROW, CONSTR, GENERIC, NONE, TUPLE, Ty, VAR};
 use super::name_table::Name;
 use super::r4_tests::segment_of;
@@ -2466,11 +2466,10 @@ impl NewSide {
                 .map(|&root| node(root))
                 .collect();
             instance.push(node(manifest.body));
-            // `Decls::settle_parameters` binds the declaration's own nodes
-            // after its manifest was captured: the parameters can have a
-            // type where the manifest's have a variable no use can reach.
-            let (instance, roots) = (self.print(&instance, Nodes::Instance), self.print(&roots, Nodes::Instance));
-            assert!(instance == roots || info.reserved & PLAIN_PARAMS == 0, "{instance:?} {roots:?}");
+            assert_eq!(
+                self.print(&instance, Nodes::Instance),
+                self.print(&roots, Nodes::Instance)
+            );
         }
         for member in &members {
             self.used_member(type_index, row.kind, &roots[..arity], member);
@@ -2601,15 +2600,42 @@ impl NewSide {
         );
         // A universal variable the field does not bind stays one: it left
         // its binder through an argument an abbreviation drops.
-        let mut own = self.print(&own, Nodes::Instance);
+        let types = own;
+        let mut own = self.print(&types, Nodes::Instance);
         let bound = own.split_off(own.len() - bound);
+        let left = |text: &String| bound.iter().any(|variable| with_variable(text, variable) != *text);
+        if own[..params.len()].iter().any(left) {
+            // So can one the field binds: it stays one in the parameter and
+            // is new in the body, so the two share nothing it is below.
+            for at in 0..params.len() {
+                let [copy, param] = [instance[at], types[at]].map(|ty| self.print(&[ty], Nodes::Instance));
+                assert_eq!(copy, param);
+            }
+            let mut body = self.print(&types[params.len()..], Nodes::Instance);
+            let bound = body.split_off(1);
+            for variable in &bound {
+                body[0] = with_variable(&body[0], variable);
+            }
+            body.extend(bound.iter().map(|variable| variable.replace('!', "'")));
+            let copy = self.print(&instance[params.len()..], Nodes::Instance);
+            assert_eq!(trees(&copy), trees(&body));
+            return;
+        }
         for text in &mut own {
             for variable in &bound {
                 *text = with_variable(text, variable);
             }
         }
+        let polymorphic = !bound.is_empty();
         own.extend(bound.iter().map(|variable| variable.replace('!', "'")));
-        assert_eq!(self.print(&instance, Nodes::Instance), own);
+        let copy = self.print(&instance, Nodes::Instance);
+        if polymorphic {
+            // A node that holds a bound variable is copied once for each place it
+            // stands in (`copy_sep`, compiler/ml/ctype.ml:1033).
+            assert_eq!(trees(&copy), trees(&own));
+        } else {
+            assert_eq!(copy, own);
+        }
     }
 
     /// The path of a type of another unit, as its row spells it.
@@ -2863,9 +2889,73 @@ fn with_variable(text: &str, variable: &str) -> String {
     out
 }
 
+/// The types of [`NewSide::print`] without what they share: `@3` is written
+/// as the text of `&3(..)`, but for a type inside itself.
+fn trees(texts: &[String]) -> Vec<String> {
+    /// The text from `from` on to the parenthesis that closes the first one.
+    fn below(text: &str, from: usize) -> &str {
+        let mut depth = 0;
+        let end = text[from..].bytes().position(|byte| {
+            match byte {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                _ => {}
+            }
+            depth == 0 && byte == b')'
+        });
+        &text[from..from + end.expect("closed") + 1]
+    }
+    fn number(text: &str) -> usize {
+        text.bytes().take_while(u8::is_ascii_digit).count()
+    }
+    fn write<'a>(out: &mut String, text: &'a str, known: &mut Vec<(&'a str, &'a str)>, open: &mut Vec<&'a str>) {
+        let mut at = 0;
+        while let Some(next) = text[at..].find(['&', '@']) {
+            out.push_str(&text[at..at + next]);
+            let sign = at + next;
+            let name = &text[sign + 1..][..number(&text[sign + 1..])];
+            at = sign + 1 + name.len();
+            let body = if text.as_bytes()[sign] == b'&' {
+                let body = below(text, at);
+                at += body.len();
+                known.push((name, body));
+                body
+            } else {
+                known.iter().find(|row| row.0 == name).expect("met before").1
+            };
+            if open.contains(&name) {
+                out.push('@');
+                continue;
+            }
+            open.push(name);
+            write(out, body, known, open);
+            open.pop();
+        }
+        out.push_str(&text[at..]);
+    }
+    let mut known = Vec::new();
+    let mut open = Vec::new();
+    let mut out = Vec::new();
+    for text in texts {
+        let mut tree = String::new();
+        write(&mut tree, text, &mut known, &mut open);
+        out.push(tree);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tree_has_no_shared_node() {
+        let trees = |texts: [&str; 2]| super::trees(&texts.map(String::from));
+        let shared = trees(["&0(un<&1(t<'0>), @1>)", "@1"]);
+        assert_eq!(shared, trees(["&0(un<&1(t<'0>), &2(t<'0>)>)", "&3(t<'0>)"]));
+        assert_ne!(shared, trees(["&0(un<&1(t<'0>), &2(t<'1>)>)", "&3(t<'0>)"]));
+        assert_eq!(trees(["&0(t<@0>)", "'1"]), ["(t<@>)", "'1"]);
+    }
 
     /// A seed gives one group, always the same text.
     #[test]

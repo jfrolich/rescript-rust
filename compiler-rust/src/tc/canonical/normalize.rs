@@ -439,7 +439,7 @@ impl<'s> Graph<'s> {
     }
 
     /// O(left fields + right fields + field types) after normalization:
-    /// ctype.ml:3143-3176 / `equal_rows_without_renaming` merges label runs.
+    /// ctype.ml:3143-3176 / `eqtype_row` merges label runs.
     /// Before normalization only the temporary sorting above is non-linear.
     /// Unequal-length Reither conjunctions retain ctype's first-against-rest
     /// rule below; that rule also queues only a linear number of pairs.
@@ -522,7 +522,7 @@ impl<'s> Graph<'s> {
         true
     }
 
-    /// O(fields log fields): ctype.rs `equal_object_fields_without_renaming`.
+    /// O(fields log fields): ctype.rs `eqtype_fields`.
     fn equal_fields(
         &mut self,
         left: N,

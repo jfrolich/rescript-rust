@@ -923,11 +923,11 @@ fn constructed(sort: Sort, name: String, parts: Vec<Tree>, doubled: bool) -> Tre
     }
 }
 
-/// The unit of a seed. Two in three have faults, one in twelve choices to one
-/// in sixty; one in three is compiled with the library opened.
+/// The unit of a seed. Three in five have faults, one in 25 choices to one
+/// in 400; one in three is compiled with the library opened.
 pub(crate) fn generate(seed: u64) -> Case {
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-    let faults = [0, 60, 25][rng.below(3) as usize];
+    let faults = [0, 0, 400, 60, 25][rng.below(5) as usize];
     let opened = rng.below(3) == 0;
     let mut maker = Maker {
         rng,

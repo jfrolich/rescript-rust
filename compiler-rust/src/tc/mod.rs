@@ -103,6 +103,9 @@ pub enum Declined {
     /// A published alias has more components waiting than
     /// `names::Scopes::module_shape` keeps.
     ModulePath,
+    /// The expansions of a declaration's parameters need more steps or more
+    /// parts than the checks of a group take (`decl_checks::LIMIT`, `PARTS`).
+    ExpansionLimit,
     /// `@as("name")` on a field. (R6e)
     RecordAttribute,
     /// `@deprecated` on a type: each use of it warns. (R5b)

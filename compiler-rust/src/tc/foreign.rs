@@ -121,6 +121,14 @@ impl DeclaredParams {
         self.of[at] = first;
     }
 
+    /// O(1): a variable of the parameters was bound, so what
+    /// [`DeclaredParams::patterns`] read of them is read again.
+    pub(super) fn read_again(&mut self, type_index: u32) {
+        if let Some(rows) = self.patterns_of.get_mut(type_index as usize) {
+            *rows = UNREAD;
+        }
+    }
+
     /// The rows of [`DeclaredParams::patterns`] of a type of `arity`
     /// parameters; empty when a type below them is an abbreviation, which can
     /// stand for an argument of another structure, or no plain node. O(1),
@@ -1110,6 +1118,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<ForeignType>(), 16);
         assert_eq!(std::mem::size_of::<Spelling>(), 16);
         assert_eq!(std::mem::size_of::<Named>(), 16);
+        assert_eq!(std::mem::size_of::<Pattern>(), 16);
         assert_eq!(std::mem::size_of::<TypeTarget>(), 12);
     }
 }
