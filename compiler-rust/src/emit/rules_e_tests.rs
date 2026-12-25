@@ -29,6 +29,10 @@ use std::cell::Cell;
 #[path = "rules_logic_tests.rs"]
 mod logic;
 
+/// The rules of the primitives, over the same values.
+#[path = "rules_m_tests.rs"]
+mod primitives;
+
 /// The rules on statements, over the same values.
 #[path = "rules_s_tests.rs"]
 mod statements;
@@ -62,6 +66,8 @@ enum T {
     Constant(Vec<T>),
     /// A record whose fields `f0`, `f1`, ... are optional.
     Record(Vec<T>),
+    /// The tag of a variant.
+    Tag(Box<T>),
     /// `Some(value)` that prints as its value.
     Some(Box<T>),
     /// A function of so many parameters.
@@ -79,12 +85,18 @@ use T::*;
 #[derive(Default)]
 pub(in crate::emit) struct Pool {
     texts: Vec<String>,
+    /// The segments of each template, as they are spelled and what they stand
+    /// for, the last of the one being made.
+    templates: Vec<Vec<(String, String)>>,
+    open: Vec<(String, String)>,
     tags: Vec<TagInfo>,
     released: Vec<Released>,
     copied: Vec<Released>,
     functions: u32,
 }
 
+/// The variable the runtime's integers are imported as.
+const INTEGERS: u32 = 49;
 /// The first id of a variable that is a copy of `id - COPIES`.
 const COPIES: u32 = 50;
 /// The variable of the global `a` or `b`, which prints as `v42` or `v43`.
@@ -101,7 +113,23 @@ impl Ground for Pool {
         self.texts.len() as u32 - 1
     }
     fn cooked(&self, template: u32) -> &str {
-        &self.texts[template as usize]
+        &self.templates[template as usize][0].1
+    }
+    fn source(&self, template: u32) -> &str {
+        &self.templates[template as usize][0].0
+    }
+    fn segment(&mut self, source: &str, semantic: &str) {
+        self.open.push((source.into(), semantic.into()));
+    }
+    fn end_template(&mut self) -> u32 {
+        self.templates.push(std::mem::take(&mut self.open));
+        self.templates.len() as u32 - 1
+    }
+    fn sources(&self, template: u32) -> impl ExactSizeIterator<Item = &str> {
+        self.templates[template as usize].iter().map(|segment| segment.0.as_str())
+    }
+    fn int_call(&mut self, _: bool) -> RuntimeCall {
+        RuntimeCall { module: INTEGERS, import: Imported { import: 9, member: 0 }, info: 0 }
     }
     fn is_one_variable(&self, x: u32, y: u32) -> bool {
         x % COPIES == y % COPIES
@@ -264,6 +292,10 @@ fn legacy(t: &T, a: &mut JsArena) -> Expr {
             let tag = a.tag_id(record(items.len()));
             ExprKind::CamlBlock(list(items, a), MutableFlag::Immutable, tag)
         }
+        Tag(x) => {
+            let x = legacy(x, a);
+            ExprKind::CamlBlockTag(x, a.str("TAG"))
+        }
         Some(x) => ExprKind::OptionalBlock(legacy(x, a), true),
         Fun(count) => {
             let params: Vec<_> = (0..*count).map(|i| ident(20 + i)).collect();
@@ -343,7 +375,8 @@ fn built_plain<'a>(t: &T, b: &mut Builder<'a>, pool: &mut Pool) -> J<'a> {
             b.string(s, id)
         }
         Template(s) => {
-            let (id, mark) = (pool.intern(s), b.mark());
+            pool.segment(s, s);
+            let (id, mark) = (pool.end_template(), b.mark());
             b.template([*s].into_iter(), mark, id)
         }
         Bool(value) => b.boolean(*value),
@@ -405,6 +438,10 @@ fn built_plain<'a>(t: &T, b: &mut Builder<'a>, pool: &mut Pool) -> J<'a> {
             pool.tags.push(tag.clone());
             b.block_literal(mark, &tag, pool.tags.len() as u32 - 1, if matches!(t, Constant(_)) { 2 } else { 0 })
         }
+        Tag(x) => {
+            let x = built(x, b, pool);
+            b.dot(x, "TAG", Option::None, true)
+        }
         Some(x) => {
             let x = built(x, b, pool);
             b.optional(x, Option::None)
@@ -447,7 +484,7 @@ fn text<'a>(b: &mut Builder<'a>, value: J<'a>) -> String {
     let list = b.list(mark);
     let list = b.seal(list, &Names::new()).unwrap();
     let body = b.statements_of(list);
-    print_with_copies(b, body, 2 * COPIES, COPIES)
+    print_with_copies(b, body, 2 * COPIES, COPIES).replace(&format!("v{INTEGERS}."), "Primitive_int.")
 }
 
 fn legacy_text(a: &JsArena, value: Expr) -> String {
@@ -482,6 +519,7 @@ fn without_leaves(t: &T, leaves: &mut Vec<T>) -> T {
         Tuple(items) => Tuple(items.iter().map(|x| *each(x)).collect()),
         Constant(items) => Constant(items.iter().map(|x| *each(x)).collect()),
         Record(items) => Record(items.iter().map(|x| *each(x)).collect()),
+        Tag(x) => Tag(each(x)),
         Some(x) => Some(each(x)),
         // A substitution does not walk past a function.
         Fun(_) | Import(..) => t.clone(),
