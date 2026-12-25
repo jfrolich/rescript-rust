@@ -8810,16 +8810,15 @@ table of `Entry { row: Row, owner: u32, fact: u32 }`, 16 bytes, dense by
   entry: the site of a `Var` or a `Qualified`, the `StrId` of the name of a
   `Dot`, the value of the literal key of an `Index` (`aux` 1 says there is one).
 - `owner` is the id of the node or statement that holds it, with its place in
-  the upper three bits: operand, object of a read, callee, runtime callee of a
-  JSX element, tag of one, target of an assignment. An id has 29 bits; the
+  the upper three bits: operand, object of a read, runtime callee of a JSX element,
+  tag of one, target of an assignment. An id has 29 bits; the
   builder asserts it where it reserves. Zero is no owner (`NodeId::DUMMY`).
 - The store of `owner` is the one new store: where a constructor consumes an
   operand, and per statement where a list is given to a statement or a function
   literal. `unpack` clears it, so an operand taken out has no owner, as on rows.
 
 Then no reader looks at a neighbour's operands: `owner` and `kind_of` read one
-entry; `is_callee`, `jsx_head` and `read_is_target` the place, and `jsx_head` the
-payload of the owner's row; `read_of` the place, and the row and fact of the
+entry; `jsx_head` and `read_is_target` the place, and `jsx_head` the payload of the owner's row; `read_of` the place, and the row and fact of the
 owner. `id_bound` is the length of the table. A climb passes no block between an
 `if` and its statements where rows have one: no caller asks for it.
 
@@ -8836,15 +8835,15 @@ made. `Builder::reference` and `qualified` take the site as a parameter.
 `Ground::copied`, and the walk over a finished copy that calls it
 (`rules_logic.rs`), go: that walk is a second pass for a fact the copy had.
 
-**Decision 3: a statement of a block is an `S`.** A compound statement keeps its
-lists as lists in flight until the seal (part V2), so a statement in a block is a
-handle in the pool: `with_block_stmt` lends it, `lend_block_stmt` takes it, edits
-it and puts it back, `take_block_stmt` leaves a hole. `take_if` makes a block
-statement of a branch without moving its statements.
-*Rejected.* A handle type that is a node or an `S`: every reader would branch.
-Making the `S` from the node and the table for one read: a statement cannot be
-moved out from behind a shared reference. If V2's measurement refuses the lists,
-this decision is taken again.
+**Decision 3: nothing hands out a statement that stands in a block.** Only the
+export fold did, and it is being deleted in both lowerings. `is_callee`,
+`with_block_stmt`, `lend_block_stmt`, `take_block_stmt`, `block_len`, `substitute`
+and `alias_at` go with it, so they get no body on `Oxc`, and the builder's
+functions for them go too. A compound statement keeps its lists as lists in flight
+until the seal (part V2): `body`, `take_if` and `unblock` then give `S` handles
+that were never taken apart.
+*Rejected.* A handle that is a node or an `S`, for a caller that goes: every reader
+would branch.
 
 **Decision 4: a live literal is found through the interface.**
 `JsStmt::literal(&self, a, header) -> Option<u32>`: the id of the live function
@@ -8892,11 +8891,6 @@ what can refuse is a source location `oxc_codegen` has no token for (T6y) and ra
 JavaScript where it cannot stand.
 *Rejected.* `Result` in the interface: every call of the lowering would test it.
 A panic: check mode has to count the units given up and go on.
-
-**What only the export fold calls.** `is_callee`, `with_block_stmt`,
-`lend_block_stmt`, `take_block_stmt`, `block_len`, `substitute` and `alias_at` have
-no other caller in `bir/lower`. When the fold is deleted they go from the
-interface and from the builder, and get no body before that is settled.
 
 **Measurement (step 4).** Instructions of the lowering alone, both
 implementations over the same units of the runtime and `tests/tests`, one thread,
