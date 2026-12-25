@@ -957,7 +957,9 @@ pub(crate) fn old_options() -> CompilerOptions {
     CompilerOptions {
         check_only: true,
         nopervasives: true,
-        warning_specs: vec!["-a".to_string()],
+        // An expression that is an item is unified with `unit` when 109 is on.
+        warning_specs: vec!["-a+109".to_string()],
+        warning_error_specs: vec!["-a".to_string()],
         ..Default::default()
     }
 }

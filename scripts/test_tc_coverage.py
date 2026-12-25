@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
+import tempfile
 import unittest
 from pathlib import Path
-from tc_coverage import CHECKED, answers, compare, counts
+from tc_coverage import CHECKED, answers, compare, counts, read_counts, read_units
 
 
 def declined(reason, *units):
@@ -76,6 +77,15 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(self.compare({**self.UNITS, "new": "Open"}, known=False), ([], ["Open 2 -> 3"]))
         self.assertEqual(self.compare({**self.UNITS, "new": "Try"}, known=False),
                          ([("Try", 0, 1)], ["Try 0 -> 1"]))
+
+    def test_a_removed_reason_does_not_stop_the_new_counts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "listed"
+            for read, last, kept in ((read_counts, "2", {("test", "Open"): 2}),
+                                     (read_units, "a.res", {"test": {"a.res": "Open"}})):
+                path.write_text(f"test Open {last}\ntest Removed {last}\n")
+                self.assertRaises(ValueError, read, path)
+                self.assertEqual(read(path, writing=True), kept)
 
 
 if __name__ == "__main__":

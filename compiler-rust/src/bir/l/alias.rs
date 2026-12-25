@@ -670,7 +670,7 @@ impl Pass {
                             unreachable!("a record is a block")
                         };
                         let len = tag.record_fields().map_or(0, <[_]>::len);
-                        match tag.field_at(i, info.name(), len) {
+                        match tag.field_at(info.field(i), len) {
                             FieldAt::Written(at) => self.table.elements(start, len as u32).get(at).copied(),
                             // `None`, the element of OCaml's block.
                             FieldAt::NotWritten => Some(Elem::Const(optional_none(e))),
@@ -717,7 +717,7 @@ impl Pass {
                         if !matches!(tag, TagInfo::Record(_)) || matches!(info, FieldDbgInfo::Record { .. }) =>
                     {
                         let fields = e.bir().constant_fields(*fields);
-                        match tag.field_at(i, info.name(), fields.len()) {
+                        match tag.field_at(info.field(i), fields.len()) {
                             FieldAt::Written(at) => Some(Some(fields[at])),
                             FieldAt::NotWritten => Some(None),
                             FieldAt::Missing => None,
@@ -1296,7 +1296,7 @@ mod tests {
                 let (b, y) = (id("b", 1), id("y", 2));
                 let tag = TagInfo::Record(Box::new(crate::lambda::lam_tag_info::RecordTag {
                     fields: vec![("first".into(), false), ("last".into(), false)],
-                    sparse: Some(crate::lambda::lam_tag_info::SparseFields { count: 20, positions: vec![0, 19], list: 1 }),
+                    sparse: Some(crate::lambda::lam_tag_info::SparseFields::for_test(20, vec![0, 19])),
                     mutable_flag: crate::parser::ast::MutableFlag::Immutable,
                     array: false,
                 }));
