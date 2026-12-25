@@ -13261,6 +13261,39 @@ let f = (d: dict<bool>, x: [#x | #y(bool) | #z], n: bool) => switch (d, x) {
         (place.to_string(), message.join("\n"))
     }
 
+    /// A pattern reads the equations of those before it from the environment
+    /// they were added to: with n constructors side by side that each add one,
+    /// none is read or copied again.
+    #[test]
+    fn equations_side_by_side_are_not_merged_again() {
+        let steps = |n: usize| {
+            let source = format!(
+                "type rec eq<_, _> = Refl: eq<'a, 'a>\ntype rec e = E(eq<'b, int>, 'b): e\nlet f = (x: array<e>) => switch x {{ | [{}] => 1 | _ => 2 }}",
+                vec!["E(Refl, 0)"; n].join(", ")
+            );
+            let options = super::CompilerOptions {
+                nopervasives: true,
+                ..Default::default()
+            };
+            crate::tc::steps::scope(|| {
+                super::compile_source_in_process(
+                    &source,
+                    "Equations.res",
+                    "Equations",
+                    &options,
+                    &crate::cmi::persistent_env::ModuleRegistry::new(),
+                    false,
+                    None,
+                )
+                .map(|_| ())
+                .unwrap_or_else(|error| panic!("{error:#}"));
+            })
+        };
+        let (small, large) = (steps(100), steps(1_000));
+        println!("{small} {large}");
+        assert!(small >= 100 && large <= 11 * small, "{small} {large}");
+    }
+
     /// CHECKER_DEPARTURES I: to compare `int` with the constraint `t2` is to
     /// expand `t2`, which is `t1<int>`. OCaml's compiler overflows its stack
     /// (ctype.ml:1267-1285), so no fixture can hold these.

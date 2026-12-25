@@ -7697,7 +7697,11 @@ fn expand_head_plain(
 /// a cycle pays one comparison and one count an expansion.
 ///
 /// Only a group of declarations that is still being checked has a cycle
-/// (`check_well_founded` refuses it); OCaml does not return from one.
+/// (`check_well_founded` refuses it); OCaml does not return from one. Heads are
+/// compared by identity, so a cycle in which every expansion makes a new node
+/// is not seen. None reaches an expression, whose groups were all checked and
+/// whose equations are refused when they hold themselves
+/// ([`local_non_recursive_abbrev`]).
 pub(crate) struct HeadCycle {
     mark: TypeExprRef,
     /// Expansions since the mark, and how many move it.
