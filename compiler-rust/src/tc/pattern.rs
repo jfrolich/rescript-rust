@@ -189,7 +189,7 @@ pub struct Pats {
     /// The type of each occurrence in `WalkState::variables`: that of its scheme
     /// but in the right part of an or-pattern.
     types: Vec<Ty>,
-    /// By [`Name`]: the binder the left part of an or-pattern made, read when
+    /// By `Name`: the binder the left part of an or-pattern made, read when
     /// `WalkState::named` says that its right part is being typed. Kept for the
     /// worker, as `named` is.
     left: Vec<u32>,
