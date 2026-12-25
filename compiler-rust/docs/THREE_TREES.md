@@ -9779,6 +9779,18 @@ but for the three cases at the end of 8
     ```rescript
     let f = () => { let param = (call(), 2, 3); let (p, _, _) = param; let (_, q, r) = param; [p, q, r] }
     ```
+17. *Two cases that return the same number, one as an `int` and one as a
+    constructor with that `@as`.* OCaml tests `x === "b" || x === "a"` below, both
+    printers here `x === "a" || x === "b"`. The value is the same. The two cases
+    need one type, so it takes an `%identity` cast; with two plain integers the
+    text is OCaml's.
+
+    ```rescript
+    external cast: 'a => 'b = "%identity"
+    type n = | @as(1) N1 | @as(0) N0
+    let f = (x: [#a | #b | #c | #d]) =>
+      switch x { | #c => 1 | #b => 0 | #a => (cast(N0): int) | _ => 2 }
+    ```
 
 #### T6d: statements, functions, JSX and the program
 
