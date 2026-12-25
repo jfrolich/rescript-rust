@@ -5556,7 +5556,7 @@ fn add_missing_local_constraints(env: &mut Env, from: &Env) -> bool {
 /// through one `env ref` (typecore.ml:1248-1720); Rust passes the outer `env`
 /// down and keeps those equations in the unify state's env.
 /// `None` when `env` has them all. O(1) for the equations of the pattern
-/// around this one, which the unify state added to `env`: that environment is
+/// around this one, which the unify state added to `env` or before it: that environment is
 /// the answer. For a unify state that comes from another environment, one
 /// lookup an equation.
 fn pattern_env(tctx: &TypeCheckContext<'_>, env: &Env) -> Option<Env> {
