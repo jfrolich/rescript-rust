@@ -5,6 +5,7 @@
 //! checker's, whose text has the order of the tags and fields, what is settable
 //! and closed, the row's name and which nodes are shared.
 
+use super::Declined;
 use super::decl_oracle::*;
 use super::member_tests::place;
 use super::r5a3_tests::linear;
@@ -340,6 +341,63 @@ const EXPRESSIONS: &[(&str, Option<(ErrorKind, &str)>)] = &[
     ("let f = {\"x\": 1}[\"x\"] = 2", Some((ErrorKind::ObjectFieldNotMutable, "1:9-25"))),
     // Literal weak in tag.
     ("let f = #a({\"f\": x => x})", Some((ErrorKind::NonGeneralizable, "1:5"))),
+    // Coercions.
+    // Widen.
+    ("type s = [#a]\ntype w = [#a | #b]\ntype t = {s: s}\nlet f = r => (r.s :> w)", None),
+    // Widen used value.
+    ("type w = [#a | #b]\nlet f = (c, x) => {let y = (if c { x } else { #a } :> w); (x, y)}", None),
+    // Literal.
+    ("type w = [#a | #b]\nlet f = (#a :> w)", None),
+    // Literal of a tag that is not there.
+    ("type w = [#a | #b]\nlet f = (#c :> w)", Some((ErrorKind::NotSubtype, "2:10-16"))),
+    // Not a subtype.
+    ("type s = [#a | #c]\ntype w = [#a | #b]\ntype t = {s: s}\nlet f = r => (r.s :> w)", Some((ErrorKind::NotSubtype, "4:15-22"))),
+    // Object drops a field.
+    ("type o = {\"x\": int}\nlet f = ({\"x\": 1, \"y\": 2} :> o)", None),
+    // Object lacks a field.
+    ("type o = {\"x\": int, \"z\": int}\nlet f = ({\"x\": 1, \"y\": 2} :> o)", Some((ErrorKind::NotSubtype, "2:10-30"))),
+    // Invariant argument.
+    ("type s = {contents: [#a]}\ntype w<'a> = {mutable c: 'a}\ntype t = {s: w<[#a]>}\nlet f = r => (r.s :> w<[#a | #b]>)", Some((ErrorKind::NotSubtype, "4:15-33"))),
+    // Array.
+    ("type t = {s: array<[#a]>}\nlet f = r => (r.s :> array<[#a | #b]>)", Some((ErrorKind::NotSubtype, "2:15-37"))),
+    // Covariant.
+    ("type t = {s: option<[#a]>}\nlet f = r => (r.s :> option<[#a | #b]>)", None),
+    // Function.
+    ("type a = [#a]\ntype w = [#a | #b]\ntype t = {s: w => a}\nlet f = r => (r.s :> a => w)", None),
+    // Function wrong way.
+    ("type a = [#a]\ntype w = [#a | #b]\ntype t = {s: a => w}\nlet f = r => (r.s :> w => a)", Some((ErrorKind::NotSubtype, "4:15-27"))),
+    // Parameter.
+    ("let f = x => (x :> int)", None),
+    // Same.
+    ("let f = (1 :> int)", None),
+    // Clash of bases.
+    ("let f = (1 :> string)", Some((ErrorKind::NotSubtype, "1:10-20"))),
+    // Result unified.
+    ("type w = [#a | #b]\ntype t = {s: w}\nlet f = {s: (#a :> w)}", None),
+    // Result clash.
+    ("type w = [#a | #b]\ntype t = {s: int}\nlet f = {s: (#a :> w)}", Some((ErrorKind::ExprTypeClash, "3:14-20"))),
+    // Tuple lengths.
+    ("let f = ((1, 2) :> (int, int, int))", Some((ErrorKind::NotSubtype, "1:10-34"))),
+    // Tuple.
+    ("type w = [#a | #b]\nlet f = ((#a, #b) :> (w, w))", None),
+    // Tuple outer variable.
+    ("type w = [#a | #b]\nlet f = x => (((x, #b) :> (w, w)), x)", None),
+    // Private.
+    ("type p = private int\ntype t = {p: p}\nlet f = r => (r.p :> int)", None),
+    // Into private.
+    ("type p = private int\nlet f = (1 :> p)", Some((ErrorKind::NotSubtype, "2:10-15"))),
+    // Nonexpansive polymorphic.
+    ("let f = (_ => None :> int => option<int>)", None),
+    // Polymorphic target abbreviation.
+    ("type w = [#a | #b]\nlet f = _ => (#a :> w)\nlet g = (f(1), f(\"\"))", None),
+    // Recursive objects.
+    ("type rec a = {\"x\": int, \"next\": option<a>}\ntype rec b = {\"next\": option<b>}\ntype t = {a: a}\nlet f = r => (r.a :> b)", None),
+    // Recursive objects back.
+    ("type rec a = {\"x\": int, \"next\": option<a>}\ntype rec b = {\"next\": option<b>}\ntype t = {b: b}\nlet f = r => (r.b :> a)", Some((ErrorKind::NotSubtype, "4:15-22"))),
+    // Settable to read.
+    ("type a = {@set \"k\": [#a]}\ntype t = {a: a}\nlet f = r => (r.a :> {\"k\": [#a | #b]})", None),
+    // Read to settable.
+    ("type a = {\"k\": [#a]}\ntype t = {a: a}\ntype b = {@set \"k\": [#a]}\nlet f = r => (r.a :> b)", Some((ErrorKind::NotSubtype, "4:15-22"))),
 ];
 
 /// OCaml's verdict, error and place, and today's types, with and without a
@@ -413,5 +471,57 @@ fn expressions_are_linear() {
         "one read again",
         |n| format!("let f = o => [{}]", list(n, &|_| "o[\"a\"]".into(), ", ")),
         60,
+    );
+}
+
+/// Pairs OCaml answers from the declarations of the types, and a target with
+/// a type variable: no answer yet, and never a clash.
+#[test]
+fn a_coercion_that_is_not_built_declines() {
+    let mut worker = NewSide::new();
+    for text in [
+        // Int to float.
+        "let f = (1 :> float)",
+        // Records.
+        "type a = {x: int, y: int}\ntype b = {x: int}\ntype t = {a: a}\nlet f = r => (r.a :> b)",
+        // Variants.
+        "type a = A\ntype b = A | B\nlet f = (A :> b)",
+        // A tag and a string.
+        "let f = (#a :> string)",
+        // Below an invariant argument.
+        "type a = A\ntype b = A | B\ntype t = {s: array<a>}\nlet f = r => (r.s :> array<b>)",
+        // A type variable in the target.
+        "let f = x => (x :> array<'a>)",
+    ] {
+        let new = new_values(&mut worker, text, Ways::default());
+        assert_eq!(new, Verdict::Declined(Declined::Coercion), "{text}");
+    }
+    // The target is found before the source.
+    let text = "let f = (nowhere :> nothing)";
+    assert_eq!(new_values(&mut worker, text, Ways::default()), Verdict::Rejected);
+    assert!(worker.worker.w.error.is_none());
+}
+
+/// The walks of a coercion over its two types.
+#[test]
+fn coercions_are_linear() {
+    let list = |n: usize, item: &dyn Fn(usize) -> String| (0..n).map(item).collect::<Vec<_>>().join(", ");
+    walk_linear(
+        "a coercion of n fields",
+        |n| {
+            let fields = list(n, &|at| format!("\"f{at}\": int"));
+            let values = list(n + 1, &|at| format!("\"f{at}\": 1"));
+            format!("type o = {{{fields}}}\nlet a = ({{{values}}} :> o)")
+        },
+        200,
+    );
+    walk_linear(
+        "a coercion n deep",
+        |n| {
+            let (target, value) = ("{\"a\": ".repeat(n), "{\"b\": 1, \"a\": ".repeat(n));
+            let ends = "}".repeat(n);
+            format!("type o = {target}int{ends}\nlet a = ({value}1{ends} :> o)")
+        },
+        200,
     );
 }

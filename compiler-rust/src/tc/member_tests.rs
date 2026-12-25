@@ -83,7 +83,8 @@ fn word(kind: ErrorKind) -> &'static str {
         | ErrorKind::ApplyWrongLabel
         | ErrorKind::UncurriedArityMismatch
         | ErrorKind::JsNameClash
-        | ErrorKind::UndefinedMethod => "other",
+        | ErrorKind::UndefinedMethod
+        | ErrorKind::NotSubtype => "other",
     }
 }
 

@@ -15565,8 +15565,7 @@ The decisions start at 140, so that R5b-5 and R5b-6 can count on from 109.
     string to its end. An object's fields have the same order (typetexp.ml:592, 656): the
     checker reads them sorted by name, but GenType reads them as stored
     (translate_type_expr_from_types.ml:518). (Corrected: this said the source's order.)
-142. **`make_fixed_univars`** (typetexp.ml:677-703) looks at the variant nodes this annotation made, a
-    range of `Extras::variants`, not at the type. Only when a binder was entered.
+142. **`make_fixed_univars`** (typetexp.ml:677-703) looks at the nodes this annotation made, not at the type. Only when a binder was entered.
 143. **Fixed rows.** `type t = private [> ..]` and `private {..}` enter `t#row` first (typedecl.ml:1490),
     abstract, with `t`'s parameters: `ROW_OF` and `FIXED` as 10.1 laid them out, and
     `TypeTable::set_row_owner`. After the manifest its row variable becomes `t#row<params>`
@@ -15621,7 +15620,7 @@ The decisions start at 140, so that R5b-5 and R5b-6 can count on from 109.
 | `ObjectLiteral` | field `n` | flags; the type of each field |
 | `ObjectGet` | the object | none |
 | `ObjectSet` | object, value | flags; the field's type; the variables of a polymorphic one |
-| `Coercion` | the source | target; its run of waiting rows |
+| `Coercion` | the source | target |
 
 A `Coercion` frame has raised the level and `ObjectSet` may have: `expression` puts it back on `Err`. None holds a speculation while a child is typed.
 
@@ -15674,6 +15673,15 @@ out for both kinds of tag when the expected row is static, so a use is one searc
 known, and cost a load and a test on every other: not built. An object's fields ARE a chain (node, descriptor, list slot: an estimated 25 a field), 7
 at the most: not built either. These are estimates; the meter replaces them in step 4 with a unit that uses the last of 8, 69 and 1,000 tags and fields, and above 15 a tag or 40 a
 field the question is open again.
+
+**Built, not as first written.**
+- The annotations are `walk/rowtype.rs`. A tag or a field is a part as soon as its types are translated, not when the row is left: `['a | #b([#c] as 'a)]` asks when `'a` is
+  read, and of two errors the first written is OCaml's. A name of the lower bound no tag has met is the error at the end.
+- `Extras::names`, the text the kernel sorts by, is indexed by the worker's `Name` and survives `reset`; a text is copied when a tag or field first has the name.
+- A field without a binder gets its empty `Poly` without a level of its own: what `generalize` lifts there, `unify_var` lowers again (typetexp.ml:554-570).
+- A tag is a `Parts` frame, not one of its own. A name written again in a literal is found once, when the literal is entered.
+- A coercion whose target names a type variable declines until R5b-1 has the half of an annotation that waits. A pair R6e has to answer sets
+  `Checker::undecided`; the unit declines when the coercion comes to `subtype`. A coercion the enlarged target answers does not ask.
 
 **Declines, with an owner.** Coercions of data types, `int`, `string`: R6e. `private` without a row variable: R6f. A tag's or a field's warning attribute:
 R5b-5. `check_partial` and `check_unused` still decline (R5b-4), so step 2 of the slice waits for them. `Policy::Univars`: as before.

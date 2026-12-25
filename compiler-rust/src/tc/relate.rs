@@ -14,7 +14,8 @@
 
 use std::cmp::Ordering;
 
-use super::expand::ExpandMode;
+use super::decl::predefined_index;
+use super::expand::{DATATYPE, ExpandMode};
 use super::graph::{ARROW, CONSTR, GENERIC, LINK, NONE, Node, Ty, VAR};
 use super::rows::{RES_ABSENT, RES_PRESENT, cell_mutable, cell_repr, each_field_types, either_flags, field_repr};
 use super::segment::{EXTENDED, ExtraDescriptor, RowFieldKind, VariantRow};
@@ -1719,6 +1720,7 @@ impl Checker {
         (out.quiet, out.held, out.dirty) = (0, NONE, false);
         self.subtype_trace.clear();
         self.subtyped.empty();
+        self.undecided = false;
         let base = self.subtyping.len();
         let link = self.subtype_link(out, NONE, left, right);
         self.subtyping.push(SubFrame { left, right, link, kind: SubKind::Pair, dirty: false });
@@ -2114,7 +2116,7 @@ impl Checker {
     /// 9. R6e's arms go HERE (3707-4028: a private record or variant on
     ///    the right, `int` to `float`, a primitive and an unboxed
     ///    variant, two variants, two records): not built; such a pair
-    ///    goes on and ends in step 13.
+    ///    goes on, and step 13 sets [`Checker::undecided`] for it.
     /// 10. Two objects (4030-4034): when both field lists end in a
     ///     variable (`Checker::object_row`), `constrain`; otherwise
     ///     `Checker::subtype_fields`.
@@ -2219,8 +2221,28 @@ impl Checker {
                 _ => {}
             }
         }
+        self.undecided |= self.asks_declarations(d1, d2);
         self.constrain(out, link, t1, t2);
         Ok(())
+    }
+
+    /// Whether OCaml has an arm for this pair that reads the declarations of
+    /// its types and may accept it (compiler/ml/ctype.ml:3721-3726, 3728-4028,
+    /// 4039-4062): `int` and `float`; two constructors without arguments of
+    /// which one is a record or a variant; a polymorphic variant and a
+    /// constructor. One of a private record or variant on the right (3707) only
+    /// says why it is refused. O(1). (R6b, until R6e has the arms)
+    fn asks_declarations(&self, d1: Node, d2: Node) -> bool {
+        const INT: u32 = predefined_index("int");
+        const FLOAT: u32 = predefined_index("float");
+        if d2.tag() != CONSTR || d2.head & EXTENDED != 0 || d2.arity() != 0 {
+            return false;
+        }
+        if d1.tag() != CONSTR || d1.head & EXTENDED != 0 {
+            return self.is_variant(d1);
+        }
+        let datatype = |ty| self.types.info(ty).flags & DATATYPE != 0;
+        d1.arity() == 0 && ((d1.a, d2.a) == (INT, FLOAT) || datatype(d1.a) || datatype(d2.a))
     }
 
     /// `generic_abbrev env p` with `flag` [`super::expand::ABBREV`]

@@ -344,7 +344,7 @@ fn a_construct_that_is_not_built_declines() {
         ("let a = _ => assert(c)", Declined::Try),
         ("let a = _ => try 1 catch { | _ => 2 }", Declined::Try),
         ("let a = x => switch x { | #a => 1 }", Declined::VariantExpression),
-        ("let a = x => (x :> int)", Declined::Coercion),
+        ("let a = (1 :> float)", Declined::Coercion),
         ("let a = (type t, x) => x", Declined::Newtype),
         ("let a = x => {open M; x}", Declined::Open),
         ("let a = x => {module N = M; x}", Declined::Module),
@@ -357,7 +357,7 @@ fn a_construct_that_is_not_built_declines() {
         ("let a = (x: int) => x", Declined::Expression),
         ("let a: int = 1", Declined::Expression),
         ("let a = x => {x; x}", Declined::Expression),
-        ("let a = x => if x { (1 :> int) } else { 2. }", Declined::Coercion),
+        ("let a = x => if x { (1 :> float) } else { 2. }", Declined::Coercion),
         ("let a = {let rec f = x => f(x); f}", Declined::Expression),
     ] {
         assert_eq!(check(text), Err(Stop::Declined(reason)), "{text}");

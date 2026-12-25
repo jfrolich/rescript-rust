@@ -17,6 +17,7 @@ use super::graph::{GENERIC, NONE, Speculation, Ty};
 use super::name_table::Name;
 use super::pattern::Pats;
 use super::possible::Possible;
+use super::relate::Coercion;
 use super::scope::Binder;
 use super::template::Template;
 use super::unify::GADT_MEMBER;
@@ -32,6 +33,7 @@ use typetexp::Annot;
 mod apply;
 mod bind;
 mod cases;
+mod coerce;
 mod construct;
 mod expr;
 mod object;
@@ -132,6 +134,7 @@ pub enum FrameKind {
     ObjectGet,
     /// `e["l"] = e`.
     ObjectSet,
+    Coercion,
 }
 
 /// A construct whose children are being typed: 32 bytes.
@@ -235,6 +238,7 @@ pub enum ErrorKind {
     /// `a`: the `Name`, as of the next.
     UndefinedMethod,
     ObjectFieldNotMutable,
+    NotSubtype,
 }
 
 /// Why the walk refused the unit: 12 bytes. What the error says of the types
@@ -289,6 +293,8 @@ pub struct WalkState {
     pub speculations: Vec<Speculation>,
     /// Scratch of `Walker::possible`.
     pub possible: Possible,
+    /// Scratch of a coercion.
+    pub coercion: Coercion,
     /// The child asked for.
     next: Option<(ExprIdx, Walk)>,
     /// Make a variable for each expected type that is not known, as OCaml
@@ -312,6 +318,8 @@ impl WalkState {
             cases,
             variables,
             matching: _,
+            // `Checker::subtype` empties it.
+            coercion: _,
             exports,
             schemes,
             templates,
@@ -396,7 +404,8 @@ impl<'a> Walker<'a> {
                 | FrameKind::Switch
                 | FrameKind::ObjectLiteral
                 | FrameKind::ObjectGet
-                | FrameKind::ObjectSet => {}
+                | FrameKind::ObjectSet
+                | FrameKind::Coercion => {}
                 // An assignment has its slots once its record is typed.
                 FrameKind::SetField if frame.state == 0 => {}
                 FrameKind::Record | FrameKind::SetField => {
@@ -553,7 +562,13 @@ impl<'a> Walker<'a> {
             ExpressionDesc::Pexp_object_literal(fields) => {
                 return self.enter_object_literal(node, fields, walk);
             }
-            ExpressionDesc::Pexp_coerce(_) => Declined::Coercion,
+            ExpressionDesc::Pexp_coerce(coerce) => {
+                // The parser writes no source type.
+                let (source, None, target) = **coerce else {
+                    return Err(Stop::Declined(Declined::Coercion));
+                };
+                return self.enter_coercion(node, source, target, walk);
+            }
             ExpressionDesc::Pexp_newtype(_) => Declined::Newtype,
             ExpressionDesc::Pexp_pack(_) => Declined::Pack,
             ExpressionDesc::Pexp_letmodule(_) => Declined::Module,
@@ -586,6 +601,7 @@ impl<'a> Walker<'a> {
             FrameKind::ObjectLiteral => self.resume_object_literal(frame, child),
             FrameKind::ObjectGet => self.resume_object_get(child),
             FrameKind::ObjectSet => self.resume_object_set(frame, child),
+            FrameKind::Coercion => self.resume_coercion(child),
         }
     }
 

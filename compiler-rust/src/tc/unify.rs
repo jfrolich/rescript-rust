@@ -469,6 +469,10 @@ pub struct Checker {
     /// calls of `subtype`; a unit that never coerces never allocates it.
     /// (R3j; CHECKER_REWRITE 8.6, decision 128)
     pub subtyped: PairSet,
+    /// The last [`Checker::subtype`] met a pair whose answer OCaml takes from
+    /// the declarations of its types (compiler/ml/ctype.ml:3707-4062), which
+    /// is not built: it has no answer, whatever it collected. (R6e)
+    pub undecided: bool,
     /// After a failed [`Checker::subtype`] or
     /// [`Checker::force_subtype`] in `Mode::Explain`: the pairs
     /// `subtype_rec` went through down to the constraint that failed,
@@ -544,6 +548,7 @@ impl Checker {
             rigid_vars: Vec::new(),
             subtyping: Vec::new(),
             subtyped: PairSet::default(),
+            undecided: false,
             subtype_trace: Vec::new(),
             enlarging: Vec::new(),
             enlarged: Vec::new(),
@@ -629,6 +634,7 @@ impl Checker {
             rigid_vars,
             subtyping,
             subtyped,
+            undecided,
             subtype_trace,
             enlarging,
             enlarged,
@@ -670,6 +676,7 @@ impl Checker {
         rigid_vars.clear();
         subtyping.clear();
         subtyped.keys.clear();
+        *undecided = false;
         subtype_trace.clear();
         enlarging.clear();
         enlarged.clear();

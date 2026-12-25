@@ -63,6 +63,32 @@ impl Checker {
         }
     }
 
+    /// `generalizable level ty` (compiler/ml/typecore.ml:2285-2300): every node
+    /// of the type is above `level`, a constructor or an arrow too. Each node
+    /// once (marks), 1 step each, up to the first that is not.
+    pub fn generalizable(&mut self, root: Ty, level: u32) -> bool {
+        let generation = self.fresh_marks();
+        let base = self.frames.len();
+        self.push_lowering(root);
+        while self.frames.len() > base {
+            let ty = self.frames.pop().expect("above the base").left;
+            let ty = self.g.repr(ty);
+            if self.marks[ty.0 as usize] == generation {
+                continue;
+            }
+            #[cfg(test)]
+            super::steps::tick();
+            self.marks[ty.0 as usize] = generation;
+            let node = self.g.nodes[ty.0 as usize];
+            if node.level <= level {
+                self.frames.truncate(base);
+                return false;
+            }
+            self.push_lowering_children(node);
+        }
+        true
+    }
+
     /// `closed_schema` (compiler/ml/ctype.ml:4281-4314): every variable of
     /// the type is generic, or belongs to an argument that the type's
     /// expansion drops.

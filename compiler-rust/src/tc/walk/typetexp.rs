@@ -844,6 +844,24 @@ impl Annot<'_> {
         Ok(ty)
     }
 
+    /// `transl_simple_type_delayed env styp` (compiler/ml/typetexp.ml:744-749)
+    /// of an annotation that names no type variable: nothing of it waits, and it
+    /// is [`Annot::transl_simple_type`]. One that names a variable declines
+    /// until R5b-1 has the run that waits (decision 17).
+    pub fn transl_simple_type_delayed(&mut self, root: CoreTypeIdx) -> Result<Ty, Stop> {
+        self.st.vars.drop_univars();
+        self.st.vars.forget_used();
+        let (first, univars) = (self.c.g.nodes.len(), self.c.extras.univars);
+        let ty = self.transl_type(root, Policy::Extensible)?;
+        if !self.st.vars.used.is_empty() {
+            return Err(Stop::Declined(Declined::Coercion));
+        }
+        if self.c.extras.univars != univars {
+            self.fix_univars(first);
+        }
+        Ok(ty)
+    }
+
     /// The type of an optional field `x?: styp` of a declaration
     /// (compiler/ml/typedecl.ml:648-665, 1692): [`Annot::transl_simple_type`] of
     /// `option<styp>`, written by the compiler with the NAME `option`. So the
