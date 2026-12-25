@@ -4,7 +4,7 @@
 //! and the text.
 use super::super::build::tests::copied;
 use super::super::program::{FileOptions, Worker, emit};
-use super::super::{PrinterMode, PrinterStats};
+use super::super::{PrinterMode, PrinterStats, sourcemap_compare};
 use crate::driver::{CompilerOptions, compile_source_to_js_with_options};
 use crate::ident::Ident;
 use crate::js_ir::arena::{Expr, ExprKind, JsArena, JsDepsProgram, JsProgram, PropName, Stmt, StmtKind};
@@ -425,21 +425,12 @@ fn an_element_of_every_header_is_that_of_the_legacy_printer() {
     assert_eq!((kept, called), (2 * 5 * 4 * 8, 2 * (7 * 7 * 16 - 5 * 4 * 8)));
 }
 
-/// Why the opt-in printer refuses outputs of the corpora. Without a source map
-/// it refuses none.
-const REFUSED: [&str; 5] = [
-    "source map: located compound expression",
-    "source map: statement without start token",
-    "source map: string concatenation",
-    "source map: switch clause markers",
-    "source map: verbatim raw JavaScript",
-];
-
 /// Every source of `tests/tests` and of the runtime in three outputs: an ES
 /// module with JSX kept, CommonJS (of the runtime), and an ES module with a
 /// source map and JSX called. The text of each is the legacy printer's after
-/// `reformat`, or it is refused for its source map. Needs the reference build
-/// of both.
+/// `reformat`, and the mappings are its own. Needs the reference build of both.
+/// `RESCRIPT_MAP_CORPUS` names a directory of sources to compile instead, each
+/// alone, with a source map.
 #[test]
 fn the_outputs_of_the_corpora_are_those_of_the_legacy_printer() {
     use crate::driver::compile_file_to_js_with_options;
@@ -462,11 +453,16 @@ fn the_outputs_of_the_corpora_are_those_of_the_legacy_printer() {
         sources(&root.join("tests/tests/src"), &mut files);
         let library = std::fs::read_dir(&runtime).unwrap().map(|entry| entry.unwrap().path());
         files.extend(library.filter(|path| path.extension().is_some_and(|extension| extension == "res")));
+        let corpus = std::env::var_os("RESCRIPT_MAP_CORPUS");
+        if let Some(corpus) = &corpus {
+            files.clear();
+            sources(Path::new(corpus), &mut files);
+        }
         files.sort();
         let directories: std::collections::BTreeSet<_> = files.iter().map(|path| path.parent().unwrap().to_path_buf()).collect();
         let output = tempfile::tempdir().unwrap();
         let stats = Arc::new(PrinterStats::default());
-        let (mut outputs, mut mapped) = (0, 0);
+        let (mut outputs, mut mappings, mut wrong) = (0, 0, Vec::new());
         for path in &files {
             let library = path.parent() == Some(runtime.as_path());
             let module = path.file_stem().unwrap().to_str().unwrap();
@@ -477,11 +473,10 @@ fn the_outputs_of_the_corpora_are_those_of_the_legacy_printer() {
                 (ModuleFormat::CommonJs, false, SourceMapMode::None),
                 (ModuleFormat::EsModule, false, SourceMapMode::Hidden),
             ] {
-                if format == ModuleFormat::CommonJs && !library {
+                if format == ModuleFormat::CommonJs && !library || corpus.is_some() && map == SourceMapMode::None {
                     continue;
                 }
                 outputs += 1;
-                mapped += usize::from(map != SourceMapMode::None);
                 let options = CompilerOptions {
                     runtime_path: Some(runtime.clone()),
                     include_paths: [
@@ -507,11 +502,27 @@ fn the_outputs_of_the_corpora_are_those_of_the_legacy_printer() {
                     check_div_by_zero: !library,
                     ..CompilerOptions::default()
                 };
-                let [legacy, text] = [PrinterMode::Legacy, PrinterMode::Oxc(stats.clone())].map(|js_printer| {
+                let map_path = output.path().join(module).with_extension("mjs.map");
+                let [(legacy, legacy_map), (text, text_map)] = [PrinterMode::Legacy, PrinterMode::Oxc(stats.clone())].map(|js_printer| {
                     let options = CompilerOptions { js_printer, ..options.clone() };
-                    compile_file_to_js_with_options(path, &options).unwrap_or_else(|error| panic!("{}: {error:#}", path.display()))
+                    let code = compile_file_to_js_with_options(path, &options).unwrap_or_else(|error| panic!("{}: {error:#}", path.display()));
+                    let map = (options.source_map != SourceMapMode::None).then(|| std::fs::read_to_string(&map_path).unwrap());
+                    (code, map)
                 });
-                // The text of a refused output is the legacy printer's itself.
+                if let (Some(legacy_map), Some(text_map)) = (legacy_map, text_map) {
+                    match (sourcemap_compare::mapped(&legacy, &legacy_map), sourcemap_compare::mapped(&text, &text_map)) {
+                        (Ok((expected, tokens)), Ok((ours, our_tokens))) => {
+                            mappings += expected.len();
+                            if tokens != our_tokens {
+                                let at = tokens.iter().zip(&our_tokens).take_while(|(a, b)| a == b).count();
+                                wrong.push(format!("{}: token {at} is {:?}, not {:?}", path.display(), our_tokens.get(at), tokens.get(at)));
+                            } else {
+                                wrong.extend(sourcemap_compare::differences(&expected, &ours).into_iter().map(|line| format!("{}: {line}", path.display())));
+                            }
+                        }
+                        (legacy, ours) => wrong.push(format!("{}: legacy {:?}, ours {:?}", path.display(), legacy.err(), ours.err())),
+                    }
+                }
                 if text != legacy {
                     let [text, legacy] = [text, legacy].map(|text| {
                         // The parser of `reformat` reads no member of an element,
@@ -525,9 +536,10 @@ fn the_outputs_of_the_corpora_are_those_of_the_legacy_printer() {
         }
         let coverage = stats.snapshot();
         println!("{} written, {:?} refused", coverage.supported, coverage.unsupported);
-        assert_eq!(coverage.unsupported.keys().copied().collect::<Vec<_>>(), REFUSED);
-        assert_eq!(coverage.supported + coverage.unsupported.values().sum::<usize>(), outputs);
-        assert!(coverage.supported > outputs - mapped, "an output without a source map is written");
+        assert_eq!(coverage.unsupported.len(), 0);
+        assert_eq!(coverage.supported, outputs);
+        println!("{mappings} mappings, {} differences\n{}", wrong.len(), wrong.join("\n"));
+        assert!(wrong.is_empty(), "the mappings of the printer in use");
     };
     std::thread::Builder::new().stack_size(64 << 20).spawn(run).unwrap().join().unwrap();
 }
