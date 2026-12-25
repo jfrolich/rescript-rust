@@ -51,6 +51,7 @@ pub(super) fn lower(input: super::super::bridge::ForLowering, options: Options<'
             (Cx::declare(kind, var), value, Some(body))
         } else if let View::Seq { first, second } = view {
             state.source_steps += 1;
+            state.enter_last_statements(first, second);
             (Cx::effect(), first, Some(second))
         } else {
             (Cx::value(), node, None)

@@ -44,6 +44,7 @@ pub(crate) mod scope;
 use super::bridge::Unsupported;
 use super::{Bir, NodeId, VarId, View};
 use crate::ident::Ident;
+use crate::bir::l::norm::InReturn;
 use crate::emit::row;
 use crate::lambda::lam_compat::LetKind;
 pub use out::{Finished, Free, FreeId, FreePool, Out, Probed, Span, StatementStack};
@@ -182,6 +183,15 @@ pub trait ProbeRules {
     type Resume;
     /// The implementation of the interface whose expressions the outputs hold.
     type Js: js::Js;
+    /// The node that is lowered for `node` in `cx`: `node`, or a descendant
+    /// that alone is left of it. Cost: O(1) here, which gives `node` back. The
+    /// lowering takes one step for each short circuit it passes over, and one
+    /// for each `Some` around a constant left operand of one; a node that
+    /// stays costs O(1). It is asked once for each entry of the probe, and the probe
+    /// enters a tree by its edges: a node passed over is not entered, and what
+    /// is entered next is below the node given back, so no short circuit is
+    /// passed over twice.
+    fn source_node(&self, _cx: Cx, node: NodeId) -> NodeId { node }
     /// O(1): observe source entry for symbolic label scheduling.
     fn source_enter(&mut self, _cx: Cx, _node: NodeId) {}
     /// O(arity): compose symbolic events after one completed lowering.
@@ -267,6 +277,7 @@ impl<R, B: js::Js> SourceProbe<R, B> {
                 ProbeWork::EnterChild(..) => unreachable!("resolved child context"),
                 ProbeWork::Enter(cx, node) => {
                     self.steps += 1;
+                    let node = rules.source_node(cx, node);
                     rules.source_enter(cx, node);
                     match rules.enter(cx, node)? {
                         ProbePlan::Ready(value) => { rules.source_leave(&value); values.push(value); },
@@ -618,6 +629,11 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     /// The top-level group that is entered next, when `unit::lower` hands the
     /// rest of the unit over in one piece.
     next_group: Option<NodeId>,
+    /// `Imported::joined_statements`.
+    joined_statements: u32,
+    /// The next of the statements that end the program as one group, and how
+    /// many times it is still joined.
+    joined: Option<(NodeId, u32)>,
     labels: label::Schedule,
     try_form_reads: usize,
     catch_work: Vec<NodeId>,
@@ -785,6 +801,8 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             loops: Vec::new(),
             next_loop_label: 0,
             next_group: None,
+            joined_statements: input.joined_statements,
+            joined: None,
             labels: label::Schedule::with_source_capacity(source_nodes),
             try_form_reads: 0,
             catch_work: Vec::new(),
@@ -1153,6 +1171,18 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
 }
 
 impl<B: js_stmt::JsStmt> ProbeRules for State<'_, B> {
+    /// A short circuit in a return continuation whose other operand says
+    /// nothing is the operand that is left (`norm::in_return`). One step for
+    /// each such node, which is not entered, and O(1) for one that stays; a
+    /// `Some` around a constant left operand costs a step more.
+    fn source_node(&self, cx: Cx, mut node: NodeId) -> NodeId {
+        if matches!(cx.cont, Cont::Effect(Tail::Return(_))) {
+            while let Some((_, InReturn::Operand(operand))) = self.short_in_return(node) {
+                node = operand;
+            }
+        }
+        node
+    }
     fn source_enter(&mut self, cx: Cx, node: NodeId) { self.label_enter(cx, node); }
     /// O(arity), as `label_leave`.
     fn source_leave(&mut self, output: &Probed<B>) { self.label_leave(output); }
@@ -1224,6 +1254,12 @@ impl<B: js_stmt::JsStmt> ProbeRules for State<'_, B> {
                 let &[left, right] = args else {
                     unreachable!("a short circuit has two operands")
                 };
+                if matches!(cx.cont, Cont::Effect(Tail::Return(_)))
+                    && let Some((and, InReturn::Default)) = self.short_in_return(node)
+                {
+                    let value = self.js.boolean(&mut self.arena, !and);
+                    return Ok(ProbePlan::Ready(self.probe_leaf(cx, value)));
+                }
                 let conditional = self.conditional(cx, kind, left, right, right)?;
                 return Ok(ProbePlan::Children(expr::Resume::If(conditional)));
             }

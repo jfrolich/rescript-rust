@@ -1315,8 +1315,9 @@ which no unit needs the other format pays nothing. Both are deleted:
 
 A coverage ratchet keeps the direction: `compiler-rust/tc_coverage.txt`
 lists, per corpus (the test project, the runtime library, the application
-by count only), the number of units declined for each reason. CI fails if
-a count rises. It is the same instrument as the backend's ratchet file.
+by count only), the number of units declined for each reason. CI fails when
+a unit that was checked to its end declines, or for a reason the file does not
+have; other changes are printed, to be recorded (10.19, decision 69).
 
 ### 5.2 The end state
 
@@ -14298,13 +14299,13 @@ call. The numbers follow 10.17's.
     worker is made for the first unit offered, and the environment that finds
     other units for the first one named, so a unit the scan declines has none.
 69. **The ratchet knows a new file.** `tc_coverage.txt` has the counts,
-    `tc_coverage_units.txt` the answer of each unit when they were written. More
-    units that were there declining for a reason fail it, and so does a reason
-    a corpus did not have, whatever the unit; a new file alone does not, and it
-    cannot hide a unit that was lost. A corpus outside the repository has counts
-    only. A unit that was checked to its end and is not any more fails it by its
-    name, also when another was gained; one that goes from a reason to another
-    counts for the second. `tc::tests::the_ratchet_knows_every_reason` compares the script's
+    `tc_coverage_units.txt` the answer of each unit when they were written. It
+    fails for a unit that was checked to its end and is not any more, by its
+    name and also when another was gained, and for a reason that no line of the
+    file has. A unit that is checked now, one that goes from a reason to another
+    and a new file are printed, with the command that records them, and pass:
+    several slices gain units at once. A gain is held once it is recorded. A corpus
+    outside the repository has counts only, so only its reasons are held. `tc::tests::the_ratchet_knows_every_reason` compares the script's
     list with the enum.
 70. **An attribute declines where the checker reads it, and nowhere else.**
     Before, any attribute did, a doc comment (`res.doc`) too. The readers of
@@ -15189,6 +15190,73 @@ or at the end of the unit (`check_delayed`), after the errors of its signature
   one (`expand_head`). That is what warning 4 names, and what makes two columns' heads equal.
 - The pattern of an optional field is `Some` of it when a counterexample is typed again
   (`process_optional_label`, compiler/ml/typecore.ml:1714), which the message shows.
+
+#### R5b-3 as designed: calls, operators, JSX
+
+102. **Arguments find their parameter by label.** The callee's type is committed
+    to an arrow before (4509-4528); then each parameter, in order, takes the first
+    argument of its label that has none. OCaml scans the arguments for each parameter
+    (`extract_label`, compiler/ml/btype.ml:680). Here the arguments of a label are a
+    list whose head is in a table by the label's `Name`, with the number of the
+    call beside it, so nothing is cleared; those without a label are a cursor.
+    Everything is matched before the first argument is typed, as OCaml's thunks
+    have it, so one table serves nested calls. What is wrong with the labels is
+    found before what is wrong in an argument; that there are too few arguments
+    is found after (4629).
+103. **What the backend reads.** A call has a `CallRow` only when its arguments are not one
+    for each parameter in the order written: a run of (argument, label), with a
+    bit for "in a `Some`", a word for "`None`" and one for "left out, and another
+    follows". The parameters a partial application leaves behind the last argument
+    are in no row, as in OCaml (4602-4606).
+104. **Optional.** An argument without `?` for an optional parameter is typed
+    against what the parameter's `option` holds, read when it is that argument's
+    turn (4580): the arguments before it can have given the type. The `Some` is the bit of
+    the row and no node. An optional parameter without an argument is `None` in a
+    total call, and in a partial one when an argument without a label is left.
+    `f()` where all are optional drops the `()`, which is not typed.
+    With `?` for a parameter that is not optional: warning 43, and typed as any other.
+105. **A function of unknown type** becomes an arrow with the labels as written,
+    so `f(~a=?x)` makes an optional parameter whose type is a variable. A later
+    `f(~a=1)` stops OCaml with an assertion (421); it is a clash at the
+    argument here (CHECKER_DEPARTURES.md, N-1). Today's checker accepts it. A partial application of such
+    a function is `Apply_non_function`.
+106. **A partial application** has the type of an arrow of the parameters it
+    leaves, at the level of the function's type, or the result when it leaves
+    none. It is not expansive when the callee and the arguments are not (2072); a
+    total one is, but for `%component_identity` (2068).
+107. **Operators** (`translate_unified_ops`, 4366-4487) are chosen by what the callee
+    resolved to: the member of `Pervasives`, so not a value of this unit with the name,
+    nor `let f = \"+"`. The left operand's type is expanded, then the right
+    one's; the first that is a base type the operator takes decides, else `int`. An
+    abbreviation of a base type counts wherever it comes from: it is the same
+    head expansion. OCaml types the operand that did not decide a second
+    time, with the expected type, so `n` operands nested to the right cost 2^n.
+    Here it is typed once and unified. Only when that is a clash is it
+    typed again, to find the place OCaml reports.
+108. **`ignore`** with one plain argument is a call but for warning 5: when the
+    argument's type is a variable, a delayed check looks again at the end.
+109. **JSX** needs one rule: after the arguments, an unboxed record as the
+    props is `Jsx_unboxed_props` (2523). The parser made calls and records of the
+    rest.
+
+*Built:* 102 to 106, but for `%component_identity`. The others need the values
+of other units (`Declined::ForeignValue`, R5b-1). The function side of labels is
+R5b-1's.
+
+OCaml was asked for each; `f` gets its type from the first call.
+
+| Rule | Lines | Accepted | Refused |
+|---|---|---|---|
+| by label, in any order | 4549 | `f(~a=1, ~b=2)`, then `f(~b=3, ~a=4)` | then `f(~a=1, ~c=3)`: at `3` |
+| one label twice | btype.ml:680 | `f(~a=1, ~a="")`, then `f(~a=2, ...)(~a="")` | then `f(~a="", ~a=2)` |
+| left out | 4595 | `f(~a=?y, 1)`, then `f(2)` | `f(~a=1, ~b=2)`, then `f(~a=1)`: at `f` |
+| `None` or left | 4595 | `f(~a=?y, ~b=1, 2)`, then `f(~b=1, ...)(~a=?y, 2)` | then `f(2, ...)(~a=?y, ~b=1)` |
+| too many, partial | 4620 | | `f(1)`, then `f(1, 2, ...)`: at `f`; `f(1)(2)`, then the same: at `2` |
+| the call is generalized | 2072 | `let g = id(id, ...)`, `g(1)`, `g("")` | the same with `id(id)` |
+| operators | 4366 | `(a: t) => a + a` with `type t = float` | `true + true`: at the first `true` |
+
+Expected instructions a call, estimated: 40 a parameter and 60 an argument with a
+label. Not measured.
 
 #### R5b-2 as designed: patterns, `switch`, constructors, records, tuples, arrays
 
