@@ -1245,7 +1245,8 @@ fn what_is_written_is_linear() {
                 "\n",
             )
         },
-        112,
+        // 7 of them the end of the unit.
+        110 + 7,
     );
     linear(
         "a pattern n deep",

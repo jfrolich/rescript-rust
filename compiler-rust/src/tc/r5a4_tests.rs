@@ -724,7 +724,8 @@ fn groups_of_records_are_linear() {
         "records with a label each",
         |n| group(n, &|at| format!("f{at}")),
         true,
-        30,
+        // 4 of them the end of the unit: the type, its use and the label.
+        30 + 4,
     );
     let mut side = NewSide::new();
     side.check(&group(1_000, &|_| "x".to_string())).unwrap();

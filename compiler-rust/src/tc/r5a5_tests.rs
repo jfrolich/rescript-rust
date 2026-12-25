@@ -613,7 +613,8 @@ fn groups_of_variants_are_linear() {
         "variants with a constructor each",
         |n| group(n, &|at| format!("X{at}")),
         true,
-        30,
+        // 5 of them the end of the unit: as above.
+        30 + 5,
     );
     let mut side = NewSide::new();
     side.check(&group(1_000, &|_| "X".to_string())).unwrap();

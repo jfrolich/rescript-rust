@@ -755,7 +755,8 @@ fn a_unit_is_linear() {
         "one group",
         |n| "type rec z = int\n".to_string() + &lines(n, |at| format!("and t{at} = int")),
         Ok(()),
-        34,
+        // 2 of them the end of the unit: the type marked and asked.
+        34 + 2,
     );
     linear(
         "members of one type",
