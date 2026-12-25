@@ -116,6 +116,11 @@ const FALLING: &[&str] = &[
     "type mine = None | Bad\n@spice type t = {a: string, b?: option<int>}\nlet x = t_encode({a: \"\"})",
     "@spice type rows = array<Owner.j>",
     "@spice type rows = option<array<Owner.j>>\n@spice type t = {a: rows, b: int}",
+    // Items without a plan, whose codecs the user wrote are in both encoders.
+    "@spice type t<'a> = {v: 'a, w: array<'a>}",
+    "@spice type rec t = {v: int, next: option<t>}",
+    "@spice type t = {@spice.codec((Spice.intToJson, Spice.intFromJson)) a: int}",
+    "@spice type t = {@spice.codec((x => {\n  let y = x\n  Spice.intToJson(y)\n}, Spice.intFromJson)) a: int}",
 ];
 
 /// Offered again, such a unit is compiled from the rows of its general form; and while

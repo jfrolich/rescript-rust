@@ -698,11 +698,12 @@ pub(crate) mod checker_probe {
 
     pub(super) fn general_form(
         arena: &crate::parse_arena::ParseArena,
-        structure: &mut [crate::parser::ast::StructureItem],
-    ) {
+        mut structure: super::Structure,
+    ) -> super::Structure {
         if UNMARKED.get() {
-            crate::tc::derived_tests::without_attributes(arena, structure);
+            crate::tc::derived_tests::without_attributes(arena, &mut structure);
         }
+        structure
     }
 
     pub(crate) fn answer_next(answer: Answer) {
@@ -6595,11 +6596,8 @@ fn general_implementation_syntax(
     options.derived_path = DerivedPath::Fallback;
     let mut parser = Parser::new(filename, source);
     let structure = module::parse_structure(&mut parser);
-    #[cfg_attr(not(test), expect(unused_mut, reason = "the probe changes it"))]
-    let mut frontend =
+    let frontend =
         run_implementation_frontend(&mut parser, structure, source, filename, &options, &mut String::new())?;
-    #[cfg(test)]
-    checker_probe::general_form(parser.arena(), &mut frontend.structure);
     parser.arena_mut().reserve_typecheck_synthetic_capacity();
     crate::types::typecore::prepare_typecheck_arena(parser.arena_mut());
     Ok(GeneralSyntax { arena: parser.into_arena(), tree: frontend.structure, warning_locations: None })
@@ -6802,6 +6800,8 @@ pub fn run_implementation_frontend(
             parser.arena_mut().derived_census = Some(census);
         }
     }
+    #[cfg(test)]
+    let structure = checker_probe::general_form(parser.arena(), structure);
     Ok(ImplementationFrontend {
         structure,
         warnings_fatal: ppx_warnings_have_errors,
