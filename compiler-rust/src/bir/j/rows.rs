@@ -75,6 +75,7 @@ use crate::js_ir::BinOp;
 use crate::js_ir::arena::FieldPos;
 use crate::js_ir::op::LengthObject;
 use crate::lambda::LamLoc;
+use crate::lambda::lam_compat::FieldRef;
 
 /// An expression in flight on J rows: the row's id. 4 bytes; not `Copy`.
 #[derive(Debug, PartialEq, Eq)]
@@ -900,11 +901,10 @@ impl Js for Rows {
         &mut self,
         a: &mut Pools,
         value: E,
-        field: Option<&str>,
-        index: i32,
+        field: FieldRef<'_>,
     ) -> Result<E, E> {
         self.steps += 1;
-        norm::jm11_projection(a, value.0, field, index)
+        norm::jm11_projection(a, value.0, field)
             .map(E)
             .ok_or(value)
     }

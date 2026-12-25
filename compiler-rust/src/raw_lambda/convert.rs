@@ -19,7 +19,7 @@ use crate::js_ir::{Kind, ModuleId};
 use crate::lambda::Constant;
 use crate::lambda::LamLoc;
 use crate::lambda::arena::{Node, View};
-use crate::lambda::lam_compat::LetKind;
+use crate::lambda::lam_compat::{ArmConstructor, LetKind};
 use crate::lambda::lam_constant::{
     ConstructorRuntimeTag, ConstructorTag as PointerConstructorTag, PointerInfo,
 };
@@ -354,7 +354,9 @@ fn raw_record_field_access(lbl: &LabelDescription) -> (i32, FieldDbgInfo) {
             FieldDbgInfo::Record { name }
         }
         RecordRepresentation::RecordUnboxed(_) => FieldDbgInfo::Record { name },
-        RecordRepresentation::RecordInlined { .. } => FieldDbgInfo::RecordInline { name },
+        RecordRepresentation::RecordInlined { name: constructor, .. } => {
+            FieldDbgInfo::RecordInline { name, constructor: ArmConstructor::new(constructor) }
+        }
         RecordRepresentation::RecordExtension => FieldDbgInfo::RecordExtension { name },
     };
     let pos = match lbl.lbl_repres {
@@ -371,7 +373,9 @@ fn raw_record_setfield_access(lbl: &LabelDescription) -> Option<(i32, SetFieldDb
             SetFieldDbgInfo::RecordSet(name)
         }
         RecordRepresentation::RecordUnboxed(_) => return None,
-        RecordRepresentation::RecordInlined { .. } => SetFieldDbgInfo::RecordInlineSet(name),
+        RecordRepresentation::RecordInlined { name: constructor, .. } => {
+            SetFieldDbgInfo::RecordInlineSet(name, ArmConstructor::new(constructor))
+        }
         RecordRepresentation::RecordExtension => SetFieldDbgInfo::RecordExtensionSet(name),
     };
     let pos = match lbl.lbl_repres {

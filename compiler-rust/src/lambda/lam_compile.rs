@@ -38,7 +38,7 @@ use crate::lambda::lam_analysis;
 use crate::lambda::lam_analysis::{free_variables, has_exit_code};
 use crate::lambda::lam_arity::Arity;
 use crate::lambda::lam_closure::is_closed_with_map;
-use crate::lambda::lam_compat::{LetKind, SetFieldDbgInfo};
+use crate::lambda::lam_compat::{ArmConstructor, LetKind, SetFieldDbgInfo};
 use crate::lambda::lam_compile_context::ExternalArityInfo;
 use crate::lambda::lam_constant::{Constant, PointerInfo};
 use crate::lambda::lam_pass_collect::{KnownArities, Query, get_arity};
@@ -2441,7 +2441,9 @@ impl LambdaCompiler {
             TagInfo::RecordInlined(inlined) => inlined
                 .fields
                 .get(index)
-                .map(|(name, _)| SetFieldDbgInfo::RecordInlineSet(crate::name::Name::new(name))),
+                .map(|(name, _)| {
+                    SetFieldDbgInfo::RecordInlineSet(crate::name::Name::new(name), ArmConstructor::new(&inlined.name))
+                }),
             TagInfo::Constructor(constructor) => Some(SetFieldDbgInfo::RecordInlineSet(
                 crate::name::Name::new(&if constructor.name == "::" {
                     match index {
@@ -2452,6 +2454,7 @@ impl LambdaCompiler {
                 } else {
                     format!("_{}", index)
                 }),
+                ArmConstructor::UNKNOWN,
             )),
             _ => None,
         }
