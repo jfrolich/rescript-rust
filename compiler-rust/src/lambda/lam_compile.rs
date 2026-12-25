@@ -537,7 +537,7 @@ pub struct LambdaCompiler {
     #[cfg(test)]
     pub(crate) compiled_nodes: u64,
     /// The first error, which is the one OCaml raises.
-    diagnostic: Option<(LamLoc, ProgramError)>,
+    pub(crate) diagnostic: Option<(LamLoc, ProgramError)>,
     /// The unit to run the shadow rounds for before the Lambda passes
     /// (`RESCRIPT_BACKEND=check` only), and what they reported.
     shadow_unit: Option<String>,
