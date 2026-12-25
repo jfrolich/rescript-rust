@@ -478,6 +478,9 @@ pub enum WarningKind {
     FragileLiteral,
     /// Warning 111. `a`: the label's `Name`.
     PrivateMutation,
+    /// Warnings 4, 8, 11, 12, 25, 56 and 57, of a match. `a`: its text in
+    /// `WalkState::found`. (R5b-4)
+    Match,
 }
 
 /// One use of a type of a recursive group while a declaration of that

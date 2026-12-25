@@ -12,6 +12,7 @@
 //! kind of node; one that no slice has built declines with its family's reason.
 
 use super::decl::Decls;
+use super::exhaust::check::{Exhaust, Found, OnSet};
 use super::exhaust::{Case, DelayedMatch};
 use super::graph::{GENERIC, NONE, Speculation, Ty};
 use super::name_table::Name;
@@ -322,16 +323,20 @@ pub struct WalkState {
     pub speculations: Vec<Speculation>,
     /// Scratch of `Walker::possible`.
     pub possible: Possible,
+    /// `exhaust`'s tables; `None` while a match is checked and before the first.
+    pub exhaust: Option<Box<Exhaust>>,
+    /// What rows of `WarningKind::Match` say.
+    pub found: Vec<Found>,
+    /// Which of the warnings of a match are on. The unit's to set.
+    pub match_warnings: OnSet,
+    /// `let?` may be used (`Experimental_features.LetUnwrap`). The unit's to set.
+    pub let_unwrap: bool,
     /// The child asked for.
     next: Option<(ExprIdx, Walk)>,
     /// Make a variable for each expected type that is not known, as OCaml
     /// does (decision 79).
     #[cfg(test)]
     pub always_expect: bool,
-    /// Take every match for exhaustive, to compare what is typed before
-    /// `exhaust::check_partial` is built (R5b-4).
-    #[cfg(test)]
-    pub assume_total: bool,
 }
 
 impl WalkState {
@@ -367,11 +372,13 @@ impl WalkState {
             ignored,
             speculations,
             possible,
+            exhaust: _,
+            found,
+            match_warnings,
+            let_unwrap,
             next,
             #[cfg(test)]
                 always_expect: _,
-            #[cfg(test)]
-                assume_total: _,
         } = self;
         frames.clear();
         values.clear();
@@ -390,6 +397,9 @@ impl WalkState {
         ignored.clear();
         debug_assert!(speculations.is_empty(), "each is closed by its frame");
         possible.reset();
+        found.clear();
+        *match_warnings = OnSet::default();
+        *let_unwrap = false;
         *next = None;
     }
 }
@@ -703,14 +713,12 @@ impl<'a> Walker<'a> {
 
     /// `exp_loc` of what `node` is typed to: braces and an annotation leave the
     /// expression in them (compiler/ml/typecore.ml:2627, 3561).
-    #[cold]
     pub fn typed_location(&self, node: ExprIdx) -> u32 {
         self.location(self.unwrapped(node, true))
     }
 
     /// The expression in the braces around it, and with `annotations` in those
-    /// too. For an error only: O(those around it).
-    #[cold]
+    /// too. O(those around it).
     fn unwrapped(&self, mut node: ExprIdx, annotations: bool) -> ExprIdx {
         loop {
             node = match &self.annot.arena.get_expanded_expr(node).pexp_desc {

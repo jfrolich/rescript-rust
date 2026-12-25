@@ -2,9 +2,9 @@
 
 use super::super::decl::predefined_index;
 use super::super::expand::ExpandMode;
-use super::super::graph::{CONSTR, Node, Ty, VAR};
+use super::super::graph::{CONSTR, NONE, Node, Ty, VAR};
 use super::super::{Declined, Stop};
-use super::{Flow, FrameKind, NONEXPANSIVE, Typed, Walker, rules};
+use super::{ErrorKind, Flow, FrameKind, NONEXPANSIVE, Typed, Walker, rules};
 use crate::parser::ast::ExpressionDesc;
 
 const INT: u32 = predefined_index("int");
@@ -96,7 +96,8 @@ impl<'a> Walker<'a> {
             } else if head.tag() != CONSTR || head.a != ty {
                 if count == 1 {
                     // 4401: the operand is not typed again.
-                    return Err(self.clash(argument));
+                    let loc = self.typed_location(argument);
+                    return Err(self.refuse(ErrorKind::ExprTypeClash, loc, NONE));
                 }
                 self.w.frames[frame].state = AGAIN;
                 return Ok(self.child(argument, open.walk.expect(expected)));

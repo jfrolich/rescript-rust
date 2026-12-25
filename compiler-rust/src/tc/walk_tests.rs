@@ -339,6 +339,10 @@ fn the_errors_of_a_rule_have_ocamls_place() {
             ExprTypeClash,
             "x",
         ),
+        // An annotation leaves the place of what is in it, but to an operand that is
+        // typed again.
+        ("-(\"\" : string)", ExprTypeClash, "\"\""),
+        ("(1 : int) + (\"\" : string)", ExprTypeClash, "\"\" : string"),
         // The left operand is typed first, also when the right one decides.
         ("(1)(2) + (\"\")(2)", ApplyNonFunction, "1"),
     ] {
@@ -520,7 +524,6 @@ fn linear_over(
         let segments = on_a_deep_stack(move || Library::new(&[("Dep", &other)]).segments);
         let mut side = NewSide::new();
         side.units.list = segments;
-        side.worker.w.assume_total = true;
         let text = text(n);
         let (arena, structure) = on_a_deep_stack(move || parsed(&text));
         let NewSide { worker, units, .. } = &mut side;

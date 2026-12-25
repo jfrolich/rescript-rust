@@ -186,11 +186,11 @@ impl<'a> Walker<'a> {
 
     /// The argument of `ignore` is typed (compiler/ml/typecore.ml:4499-4506): a
     /// function gives warning 5 in a partial application, and a variable is looked
-    /// at again at the end of the unit (`Worker::check_ignored`). A head
+    /// at again at the end of the unit ([`Walker::check_ignored`]). A head
     /// expansion.
     fn ignored(&mut self, argument: ExprIdx, ty: Ty, partial: bool) {
         let head = self.annot.c.expand_head(ty, ExpandMode::Safe);
-        let loc = self.location(argument);
+        let loc = self.typed_location(argument);
         match self.annot.c.g.nodes[head.unwrap_or(ty).0 as usize].tag() {
             ARROW if partial => self.warn(WarningKind::PartialApplication, loc, 0),
             VAR => {
@@ -199,6 +199,17 @@ impl<'a> Walker<'a> {
                 self.annot.scopes.arm_ignored(row);
             }
             _ => {}
+        }
+    }
+
+    /// `check_application_result` (compiler/ml/typecore.ml:2277-2282) of row `row` of
+    /// `WalkState::ignored`, at the end of the unit: warning 5 when it is a
+    /// function now. A head expansion.
+    pub fn check_ignored(&mut self, row: u32) {
+        let Ignored { ty, loc } = self.w.ignored[row as usize];
+        let head = self.annot.c.expand_head(ty, ExpandMode::Safe);
+        if self.annot.c.g.nodes[head.unwrap_or(ty).0 as usize].tag() == ARROW {
+            self.warn(WarningKind::PartialApplication, loc, 0);
         }
     }
 
