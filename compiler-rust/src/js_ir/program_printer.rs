@@ -98,7 +98,8 @@ impl JsPrinter<'_> {
         match &program.side_effect {
             None => self.write("/* No side effect */"),
             Some(reason) => {
-                self.write(&format!("/* {} Not a pure module */", reason));
+                let reason = crate::source_text::decode_internal_utf8(reason);
+                self.write(&format!("/* {reason} Not a pure module */"));
             }
         }
         self.newline();
