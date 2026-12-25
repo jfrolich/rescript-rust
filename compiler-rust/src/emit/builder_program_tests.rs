@@ -80,7 +80,7 @@ fn value<'a>(b: &mut Builder<'a>, v: V) -> J<'a> {
         V::Raw => raw(b, "a + b", false),
         V::Some => {
             let inner = b.reference(1, 0);
-            b.optional(inner, true)
+            b.optional(inner, None)
         }
     }
 }
@@ -133,7 +133,7 @@ const FORMS: [(&str, Form); 22] = [
     ("range over a variable: bound", |b, operand, v| {
         let (target, end) = (b.reference(5, var::ASSIGNED), operand(b, v));
         let bound = Bound { end, direction: ForDirection::Downto, finish: 90 };
-        b.for_range_existing(Some(2), target, bound, List::EMPTY).unwrap()
+        b.for_range_existing(Some(2), target, bound, List::EMPTY)
     }),
     ("range: inside the bound and the body", |b, operand, v| {
         let (init, end) = (b.int(0), operand(b, v));
@@ -222,7 +222,7 @@ const FORMS: [(&str, Form); 22] = [
         b.push(tag);
         b.push(inner);
         let child = b.jsx(callee, mark, one_child(false, false), std::iter::empty(), |_| "", 0);
-        let child = b.optional(child, true);
+        let child = b.optional(child, None);
         let tag = b.string("p", 0);
         element(b, tag, |b| b.push(child), one_child(false, false))
     }),
@@ -520,7 +520,7 @@ fn built_over<'a>(b: &mut Builder<'a>, o: &mut Operands<'a>) -> Vec<(&'static st
             end = b.length(end);
         }
         let body = o.list(b, 1);
-        let node = b.for_range_existing(None, target, up_to(end), body).unwrap();
+        let node = b.for_range_existing(None, target, up_to(end), body);
         add("range over a variable", node.row.flags, o);
         let iterable = o.next(b);
         let body = o.list(b, 2);
@@ -576,7 +576,7 @@ fn the_inherited_flags_reach_every_form() {
     let allocator = Allocator::default();
     let mut b = Builder::new(&allocator);
     let (target, end) = (b.reference(3, var::GLOBAL), b.int(1));
-    let node = b.for_range_existing(None, target, up_to(end), List::EMPTY).unwrap();
+    let node = b.for_range_existing(None, target, up_to(end), List::EMPTY);
     assert!(node.row.has(flag::HAS_GLOBAL));
     assert_eq!(found(&mut b, &node, BOTH, &[3]).0, [Below::Global(3)]);
 }
@@ -593,7 +593,7 @@ fn the_lists_of_every_form_are_taken_and_put_back() {
         let (init, end, body) = (b.int(0), b.int(1), effects(&mut b, 2));
         statements.push((b.for_range(label, 5, Some(init), up_to(end), body), vec![2]));
         let (target, end, body) = (b.reference(5, 0), b.int(1), effects(&mut b, 3));
-        statements.push((b.for_range_existing(label, target, up_to(end), body).unwrap(), vec![3]));
+        statements.push((b.for_range_existing(label, target, up_to(end), body), vec![3]));
         let (iterable, body) = (b.reference(1, 0), effects(&mut b, 1));
         statements.push((b.for_of(label, 5, iterable, body, false), vec![1]));
     }
@@ -716,8 +716,9 @@ fn raw_javascript_is_wrapped_by_where_it_stands() {
     assert_eq!(printed("/* c */ 12", false, 2), "let v5 = /* c */ 12;");
     assert_eq!(printed("x();\n  y()", true, 0), "\nx();\n  y()\n;");
     assert_eq!(printed("// c", true, 0), "// c");
-    assert_eq!(build("x()", true, 2).0, Err(Unsupported("raw statement in expression position")));
-    assert_eq!(build("// c", true, 1).0, Err(Unsupported("raw statement in expression position")));
+    // No unit has one: written as OCaml writes it (`js_dump.ml:729-735`).
+    assert_eq!(printed("x()", true, 2), "let v5 = \nx()\n;");
+    assert_eq!(printed("/* c */", true, 1), "let v5 = () => /* c */;");
 }
 
 /// A hole is told from every text that is printed as it is written, in a
@@ -873,7 +874,7 @@ fn a_function_literal_is_written_in_the_form_it_is_given() {
     // A function that is an arrow's body has parentheses, also under a
     // `Some`; what is no function has none.
     let inner = b.plain(1, List::EMPTY);
-    let inner = b.optional(inner, true);
+    let inner = b.optional(inner, None);
     let mut literal = b.plain(0, List::EMPTY);
     b.write_arrow(&mut literal.expr, Arrow::Value(inner)).unwrap();
     let statement = b.declare(5, 0, Some(literal));
@@ -881,12 +882,12 @@ fn a_function_literal_is_written_in_the_form_it_is_given() {
 }
 
 #[test]
-fn what_a_form_has_no_place_for_is_refused() {
+#[should_panic(expected = "a range loop over a target that is no name")]
+fn a_range_loop_counts_in_a_name() {
     let allocator = Allocator::default();
     let mut b = Builder::new(&allocator);
     let (target, end) = (value(&mut b, V::Dot), b.int(1));
-    let refused = b.for_range_existing(None, target, up_to(end), List::EMPTY);
-    assert_eq!(refused.err(), Some(Unsupported("non-variable existing range target")));
+    b.for_range_existing(None, target, up_to(end), List::EMPTY);
 }
 
 /// `x === null || x === undefined` over imported values: one test when both
@@ -1100,7 +1101,7 @@ fn a_deep_nest_costs_its_levels() {
                 }
                 _ => {
                     let (target, end) = (b.reference(5, 0), b.reference(LATER, 0));
-                    b.for_range_existing(None, target, up_to(end), inner).unwrap()
+                    b.for_range_existing(None, target, up_to(end), inner)
                 }
             };
             let before = b.steps;
