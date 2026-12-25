@@ -14437,7 +14437,7 @@ says of constraints. R5c: the digest, and reading the answer.
 
 ### 10.20 R5a-9 as designed after R5a-10
 
-It starts from `Checked`: `Worker::groups` has the item and the first type
+It starts from `Checked`: `WalkState::groups` has the item and the first type
 index of each group, and the worker's tables have its declarations until
 `Checked` is dropped. Publication reads them there, under `both` and `new` only.
 
@@ -15838,8 +15838,11 @@ verdicts of decision 93 (a unit that names itself, `-open` of a unit before a mo
 
     Items without an expression (types, an alias, an open, an attribute) are done in one loop inside `resume_structure`. A nested
     `module X = {..}` pushes a `Structure`; its end answers `Flow::Done` without a type, and the frame below, a
-    `Structure` or a `LetModule`, binds the module. `Walker::value_item` and the loop of `Worker::walk` go; `Worker::groups` stays a result.
+    `Structure` or a `LetModule`, binds the module. `Walker::value_item` and the loop of `Worker::walk` go; `WalkState::groups` stays a result.
     `Walk::flags` of a `LetModule` are given to the items of its structure (decision 125).
+    *As built* (`walk/structure.rs`): the row has the module expression, the next item, the scope's marks, the level outside, whether the types get a scope, and `weak` outside. A module's items
+    are always one level up, so that a node made in it is above the level outside; without that, `w := M.p` with `p: (ref<opt<'_a>>, M.t)` would be accepted. The level is given back when the module left nothing weak and its types have no scope.
+    A `let module` declines (`RepeatedField`) where the value of a polymorphic field may be typed twice, and (`Module`) in a `let rec` when its module evaluates something: `Rec_check` asks for the use of the whole of `M` at `M.x`.
 111. **What a structure leaves.** Its bindings live in one scope. At its end, in this order: `check_js_names` over its values,
     extensions and modules, in one list and in source order (1310; at the top `default` keeps its name, below it does not), `Scopes::seal`
     from the mark, `Scopes::leave`. Then the enclosing item pushes a `Module` binder with the table, arms warning 60, binds it. Binders and type
@@ -15848,7 +15851,7 @@ verdicts of decision 93 (a unit that names itself, `-open` of a unit before a mo
 112. **A name once a structure** (612-645) needs no table: a type or module of the name is a repetition when `Scopes::head` of its key is
     a binder not older than the structure's first one. Asked for each declaration of a group before the first is bound (1523), for a module before its
     body (1548): the error comes before any in the body. A type and a module have two namespaces. Two equal names in one group
-    are asked for before the group too, when nothing of it is bound: `Worker::named` stays for that, a generation a group of two or more, and is no longer asked of the unit. Exceptions share a namespace with constructors and are R5b-6's (130).
+    are asked for before the group too, when nothing of it is bound: `WalkState::named`, the marks of the variables of patterns, serves that too, a generation a group of two or more. `Worker::named` is gone. Exceptions share a namespace with constructors and are R5b-6's (130).
 113. **The path of `module N = M`** is looked up like any (`lookup_module`), so it uses and deprecates `M`; `N` is a `ModuleAlias` binder and
     nothing of `M` is read, but a missing unit or member is an error at the alias. Every module of the path is marked. `N` and `M` name the same
     declarations: `let f = (a: N.t): M.t => a` is accepted; `t` is printed `N.t`. A type of THIS unit through an alias gets an
@@ -15905,7 +15908,9 @@ verdicts of decision 93 (a unit that names itself, `-open` of a unit before a mo
     - *The reporter* is `src/tc/report.rs`, `Checked::report`: rows to `diagnostics::Warning`, in order, with place and error bit. The text of a declaration of the unit is kept
       in `Scopes::deprecations` when it is bound, that of another unit is read from its segment. A module's text has no indentation, and a record says nothing of a module.
       Not built: 41, whose text prints types, and the warnings of attributes (`Err`).
-    - *Still to do*: OCaml types the constant constructors of a `switch` again when it checks the match at the end, and reports a deprecated one a second time there.
+    - *The check of a match reports again* (`partial_pred` types a pattern, and `type_pat` calls `check_deprecated` for each constructor, typecore.ml:1559), each attempt anew:
+      the constructor at the root of a case that is not the first, with arguments or without, a second time at the case's place; one in a part of a pattern or in a missing case without a place (`Reported::loc` is `NONE`), before warning 8.
+      `Walker::possible` raises these rows.
     `DeprecatedType` is gone from `Declined`; `WarningAttribute` goes with the reading of `@warning`.
 119. **Scopes of types in a module.** A type of a module declared before a variable was left weak can fill it, a later one cannot (`init_def`, 1696), as for items (82).
     At the end of a module with a weak variable OCaml lowers those below the module's own time (`lower_nongen`, 1561): `module M = {type t = A; let r = ref(None)}`, `M.r := Some(M.A)` is refused and
@@ -15917,10 +15922,12 @@ verdicts of decision 93 (a unit that names itself, `-open` of a unit before a mo
 120. **`Pexp_letmodule`** (compiler/ml/typecore.ml:3729): `begin_def`; the module; the body at the level the module ended with; back to the entry level; the body's type lowered to it. Here the
     outside always may have variables, so every type declared inside has a scope from the start. A type that leaves is refused by that lowering (`Scoping_let_module`), or at the inner node when
     the expected type or a variable from outside meets it first: `let f = x => {module M = {type t = A; let y = x == A}; 1}` is a clash at `A`. An abbreviation that expands to an outer type may leave.
+    A variable the module leaves weak follows 119 here too (corrected): `M`'s identifier is made after its body, so `{module M = {type t = A; let r = ref(None)}; M.r := Some(M.A)}` is refused, and a type of an earlier local module fills it.
 121. **`narrow` and `widen`** (typetexp.ml:218): the items of the structure each start with no type variable (`reset_type_variables`), and after the module `'a` is what it was. `TypeVars::narrow`
     takes `declared` and the used ones to a stack and `widen` puts them back, 1 step a variable twice, not at all without one. In `(x: 'a) => {module M = {let y: 'a = 1}; (x: 'a)}` the inner `'a` is another.
 122. **The end of a unit**: names (111) of the unit, then `check_nongen_schemes` over values AND modules in source order (a module is `Non_generalizable_module` at its whole item), the marks (117), the delayed checks.
     A module of a unit is asked for closed types only when it left a weak variable.
+    Between the names and `check_nongen_schemes` comes the inclusion in the inferred signature: a value, in a module too, that shows the `t#row` of a fixed type of a structure around it is refused (`RowTypeInSignature`); one that names it through a module is not. `FixedRow::end` tells the two apart.
 123. **What declines and whose it is.** `Module` keeps a module expression that is no path and no structure (functor, application, constraint, `unpack`) and is R6d's; so are `ModuleType`, `RecursiveModule`,
     `Include`, `AbstractModule`, `AliasedLocalType` as said in 113. Items of an interface: R6f. `Open` goes. `-no-alias-deps` (env.ml:1136) is used for the map of a namespace only, which is no source a checker gets.
 124. **What is told to others.** Publication (10.23): the module rows of a unit are written from the tables of its exported modules; until its writer has them, a unit with a module is
@@ -16339,7 +16346,7 @@ Decisions:
     compiler/ml/typemod.ml:684-697), in an interface as in an implementation.
     The variables of a `let`, externals and values of an interface are binders
     of one list (`WalkState::exports`), so a later `let` finds an external, and
-    `Worker::values` says where each item ends in it. An external's arity is
+    `WalkState::item_ends` says where each item ends in it. An external's arity is
     computed once, where it is checked (`walk/value.rs`), and kept in
     `WalkState::arities`.
 107. **`@deprecated` on an external or on a value of an interface is no reason to
@@ -16405,7 +16412,7 @@ offer_unit_to_checker
 
     *Built so far* (`driver::take_new_road`, `bridge/rows.rs`): a unit whose every
     construct the new checker covers, and an interface. `rows::has_tree` leaves a unit
-    with a derived item (231) to the old road. An external of a relative path is an `include`
+    with a derived item (231), and one with a module, an alias or an `open`, to the old road. An external of a relative path is an `include`
     (182), which both roads make by `typemod::include_external_as_value`. `finish` skips nothing yet: it does those checks again, on the
     signature that `to_old::own_signature` reads back from the segment, and publishes it by
     today's road. A reader on the new road gets the segment itself, with the digest a converted one
@@ -16415,7 +16422,7 @@ offer_unit_to_checker
     fails on any `tc-left`, counts the units compiled, and compares their JavaScript with the OCaml
     compiler's. A unit accepted and not compiled this way is logged as `tc-kept`, with the reason. Not offered are
     the callers that write a typed tree or give it to a tool, and a compile that reads one
-    (`driver::reads_whole_tree`).
+    (`driver::tree_reader`).
 161. **The worker holds the unit until its rows are read.** `bridge::units::check_unit`
     gets a continuation with the `Checked` and the `Segment`. It ends before
     `finish` starts, so no worker is borrowed while a unit is lowered.
@@ -16494,7 +16501,7 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
 | `matching.rs`, option and untagged tests | the same; the row of a polymorphic variant | patterns |
 | `ConstructorDescription`, `LabelDescription` | kind, position, layout, attributes, optional; no type | constructors, labels, record patterns |
 | coercion to the inferred signature | names and kinds of the items | the unit |
-| gentype, `-dtypedtree`, `typed_trees` | every type | all: the unit takes the old road when asked for one |
+| gentype, `-dtypedtree`, `typed_trees` | every type | all: the unit takes the old road when asked for one. GenType asks only for the units of the build's plan (`plan_gentype`): the annotated ones and those they reach |
 
 *Environment.* The lowering asks an `Env` for two things: the declaration of a type path
 (expansion, layouts, `value_shape`) and where a module path leads.
@@ -16752,14 +16759,27 @@ need no node are taken out of `enter_ident`; the others exist.
 | Obligation | Calls | Falls back beside that |
 |---|---|---|
 | `Value` | the lookup and uses of `enter_ident`, `use_scheme`, skeleton, `unify` with the instance on the left | the skeleton applies it and it is no arrow of that many parameters after `expand_head`; an external whose primitive reads its syntax, or with an optional parameter |
-| `Type` | `Annot::find_type`; with a variable, one unification | another arity; a parameter that is constrained |
+| `Type` | `Annot::find_type`; with a variable, one unification | it has parameters: a plan names no such type |
 | `Label`, read or updated | `Walker::label`, `plain_label`, two unifications | |
-| `Label`, built | `Scopes::find`, the owner of the first candidate | it is not the label at the field's position of the one record; that record is private; a label is left over |
-| `Label` of an inline record | `Walker::label` with the type of the record | as above |
+| `Label`, built | `Scopes::find`, the owner of the first candidate | that record is private. That the labels are all of one record, in order, is the plan's: it writes those of the declaration before it, with one variable for the record |
+| `Label` of an inline record | `Walker::label` with the type of the record | |
 | `Constructor` | `Scopes::find` for a plain name, `Walker::constructor` for a path; `construct_types` | not of the owner stated; another arity; a result of its own; private where it is built |
 | `Literal` | `pattern::literal`, one unification | |
 | `Equal` | two skeletons, one unification | |
 | `NotJsonIdentity` | one expansion of the declaration, then the chains of manifests of the part and of the JSON type (`same_type`), without today's bound of 64: 1 step each, no write | the two ends are one type; the part or the JSON type has parameters |
+
+     Today's checker also asks what no plan of `spice_ppx/plan/` can break. These are not asked here, and a new kind of
+     plan that breaks one of the reasons needs the condition back, or a wrong plan is accepted:
+
+     - *A parameter of a `Type` is constrained.* Every `Type` is written with arity 0, which is still asked (and is a
+       debug assertion), so there is no parameter.
+     - *A label belongs to another record than the one before it.* The labels of a record share one variable for the
+       record (`record.rs`, `variant.rs`), so the unification with it fails.
+     - *A label is not at the field's position, or one is left over.* The plan writes one obligation for each label of
+       the declaration, in its order, and the item follows that declaration directly: no other record of these labels
+       can come between, and a recursive group has no plan. The names then give the positions.
+     - *The function left after the applied arguments has not one parameter more* (a debug assertion). The obligation
+       of that value has asked for its number of parameters.
 
 223. **Several candidates with warning 41 on** fall back, as today: only the general form says the warning.
      Something deprecated is reported as in an expression, at the place of the obligation.
@@ -16861,6 +16881,19 @@ obligation.
   then `@spice type t = array<plain>`. R6g, under `RESCRIPT_CHECKER=both`, once the driver takes units with derived items.
 - *A record with a spread*, `@spice type t = {...r, x: int}`: declines as `RecordSpread` in the scan of declarations. R6e
   takes that away. Today's checker refuses its codec, so what is to come is a refusal.
+- *A constructor of the JSON type with an inline record*, a library with `String({s: string})`, `Object` or `Array` so, and
+  `@spice type t = {x: int}`: declines as `InlineRecord`. Today's checker takes such a constructor only when it is the
+  declaration's own (`cstr_inlined`, `of != Owner::Declared`, `types/derived.rs`) and refuses the unit.
+  `Walker::constructor_obligation` has no such condition, so it would be a wrong accept. The slice that takes inline
+  records adds the condition, `Stop::General`, and the program to `CONDITIONS`.
+- *A private type of the unit*, `@spice.encode type t = private A(int) | B`, which today's checker accepts, and the same with
+  `@spice.decode`, which it refuses: decline as `PrivateType`. The conditions are there
+  (`first_member` of a built label, `constructor_obligation`), untested for a type of the unit. The slice that takes private
+  types: `a_codec_of_a_private_type_waits_for_private_types` fails then and says what is to come.
+- *A name of the library that comes by an `include`*, or is a functor's parameter: `Spice`, `JSON`, `Option` or `Array`.
+  They decline as `Include` or `ModuleType`, so no plan is judged there yet. One that the unit declares in a module, by an
+  alias or by an `open` is judged: `a_unit_that_replaces_a_part_of_the_library`, plan against general form against today's
+  checker. The slices of `include` and functors add their programs to its table.
 
 **Unsure.** (1) Whether a member of another unit found by a path has the spelling of the alias in the instance as
 today's checker prints it; the printed types decide. (2) Whether `Walker::label` and today's `label_access` agree when the

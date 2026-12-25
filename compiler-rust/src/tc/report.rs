@@ -14,6 +14,7 @@ use super::scope::{
 use super::segment::{AttributePayloadRow, ExportKind, Range, Segment, SemanticStringValue};
 use super::unit::{Checked, Unit, Worker};
 use super::{Declined, Stop};
+use crate::attribute_payload::AttributePayload;
 use crate::diagnostics::Warning;
 use crate::location::Location;
 use crate::parse_arena::ParseArena;
@@ -22,7 +23,8 @@ use crate::parser::ast::{Attribute, ConstructorDeclaration, TypeKind};
 /// A warning of a unit, in the order printed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reported {
-    /// A `locations` handle of the unit.
+    /// A `locations` handle of the unit, or `NONE`: OCaml prints only the file, as for
+    /// a deprecated constructor of a case that a match misses.
     pub loc: u32,
     /// It is configured as an error.
     pub error: bool,
@@ -134,6 +136,28 @@ pub(super) fn read_deprecation(
     };
     if let Some((text, migrates)) = reason {
         scopes.deprecate(binder, text, migrates);
+    }
+    Ok(())
+}
+
+/// The `@deprecated` of a module of this unit (`deprecated_of_attrs`,
+/// compiler/ml/builtin_attributes.ml:60): a record says nothing, and warns.
+pub(super) fn read_module_deprecation(
+    arena: &ParseArena,
+    scopes: &mut Scopes,
+    binder: Binder,
+    attributes: &[Attribute],
+) -> Result<(), Stop> {
+    let mut attributes = attributes.iter();
+    if let Some(attribute) = attributes.find(|(name, _)| arena.get_string(name.txt) == "deprecated")
+    {
+        let payload = crate::attribute_payload::read(arena, attribute, |loc| loc);
+        let text = match &payload {
+            AttributePayload::Deprecated { .. } => Ok(""),
+            payload => payload.deprecated_string_of_opt_payload(),
+        };
+        let text = text.map_err(|_| Stop::Declined(Declined::WarningAttribute))?;
+        scopes.deprecate(binder, text, false);
     }
     Ok(())
 }
@@ -291,9 +315,10 @@ impl Worker {
             ));
         }
         // The last group that starts at or before the type.
-        let group = self.groups.partition_point(|group| group.first <= owner) - 1;
-        let group = self.groups[group];
-        let (_, declarations) = unit.items.group(group.item).expect("a group's item");
+        let group = self.w.groups.partition_point(|group| group.first <= owner) - 1;
+        let group = self.w.groups[group];
+        let items = unit.items.inside(unit.arena, group.structure);
+        let (_, declarations) = items.group(group.item).expect("a group's item");
         let TypeKind::Ptype_variant(constructors) =
             &declarations[(owner - group.first) as usize].ptype_kind
         else {

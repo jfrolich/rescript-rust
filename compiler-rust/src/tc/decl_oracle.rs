@@ -25,7 +25,9 @@ use super::segment::{EXTENDED, ExportKind, ExtraDescriptor, ModuleTypeRow, RowFi
 use super::unit::{Checked, Items, Opens, Unit, Worker};
 use super::walk::typetexp::Annot;
 use super::{Declined, Stop};
-use crate::cmi::persistent_env::{InMemoryModuleInfo, ModuleRegistry};
+use crate::cmi::persistent_env::{
+    CmjPackageInfo, CmjPackageModuleSystem, InMemoryModuleInfo, ModuleRegistry,
+};
 use crate::cmi::portable_types::{PortablePersStruct, internalize_pers_struct};
 use crate::context::IdGenerator;
 use crate::driver::{CompilerOptions, compile_source_in_process};
@@ -2248,6 +2250,22 @@ pub(crate) struct Library {
     pub segments: Vec<(String, Arc<Segment>)>,
 }
 
+/// A unit of a package with JavaScript, which a unit of another package can import: one of
+/// no package has to be a file, and the compile of a unit that uses it ends without
+/// JavaScript.
+fn in_package(info: InMemoryModuleInfo) -> InMemoryModuleInfo {
+    let output = |module_system| CmjPackageInfo {
+        module_system,
+        path: ".".into(),
+        suffix: ".js".into(),
+    };
+    info.with_package("library".into(), "library".into(), Some(".js".into()))
+        .with_package_outputs(vec![
+            output(CmjPackageModuleSystem::EsModule),
+            output(CmjPackageModuleSystem::CommonJs),
+        ])
+}
+
 impl Library {
     /// Compile `units`, name and source, in order: each can name those
     /// before it.
@@ -2273,7 +2291,7 @@ impl Library {
             library.registry.register_module_arc(
                 name,
                 unit,
-                InMemoryModuleInfo::new(file.into(), true, Default::default(), false),
+                in_package(InMemoryModuleInfo::new(file.into(), true, Default::default(), false)),
             );
         }
         library
@@ -2308,7 +2326,14 @@ pub(crate) fn parsed(text: &str) -> (ParseArena, Vec<StructureItem>) {
     let mut parser = Parser::new("Case.res", text);
     let structure = module::parse_structure(&mut parser);
     assert!(!parser.has_errors(), "a program of a test parses: {text}");
-    (parser.into_arena(), structure)
+    let mut arena = parser.into_arena();
+    // The frontend makes a module and an `open!` of it.
+    if text.contains("%%private") {
+        let mapped = crate::binary_ast::ppx::rewrite_structure(&structure, &mut arena, false);
+        let structure = mapped.unwrap_or_else(|_| panic!("the frontend refuses {text}"));
+        return (arena, structure);
+    }
+    (arena, structure)
 }
 
 /// An implementation without an interface that opens nothing.
@@ -2364,8 +2389,8 @@ impl NewSide {
     /// The declarations of the unit just checked, in order.
     fn signature(&mut self, items: Items<'_>) -> String {
         let mut out = String::new();
-        for at in 0..self.worker.groups.len() {
-            let group = self.worker.groups[at];
+        for at in 0..self.worker.w.groups.len() {
+            let group = self.worker.w.groups[at];
             let (recursive, declarations) = items.group(group.item).unwrap();
             for at in 0..declarations.len() as u32 {
                 let word = match (at, recursive) {
