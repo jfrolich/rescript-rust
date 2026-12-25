@@ -47,7 +47,6 @@ pub mod lam_compile_variant;
 pub mod lam_constant;
 pub mod lam_hit;
 pub mod lam_loc;
-pub mod lam_pass_alpha_conversion;
 pub mod lam_pass_collapse_var_aliases;
 pub mod lam_pass_collect;
 pub mod lam_pass_deep_flatten;
@@ -116,17 +115,6 @@ pub fn flat_make_name<S: AsRef<str>>(path: &[S]) -> Option<String> {
     }
 }
 
-/// Application status for function calls
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum ApplyStatus {
-    /// No special handling
-    Na,
-    /// Infer full application
-    InferFull,
-    /// Uncurried application
-    Uncurry,
-}
-
 /// Inline attribute for functions
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum InlineAttribute {
@@ -144,8 +132,6 @@ pub enum InlineAttribute {
 pub struct ApInfo {
     /// Source location handle (`ap_info.ap_loc`).
     pub loc: LamLoc,
-    /// Application status
-    pub status: ApplyStatus,
 }
 
 /// Function attributes
