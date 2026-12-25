@@ -239,6 +239,17 @@ pub enum ExternalFfi {
     FfiObjCreate(Vec<ObjParam>),
 }
 
+impl ExternalFfi {
+    /// `Primitive.no_cross_module_inline` (compiler/ml/primitive.ml:72-77) of an
+    /// external named `prim_name`. O(1).
+    pub fn is_relative(&self, prim_name: &str) -> bool {
+        match self {
+            ExternalFfi::FfiBs(_, _, decl) => is_relative(decl, prim_name),
+            ExternalFfi::FfiObjCreate(_) => false,
+        }
+    }
+}
+
 /// `External_ffi_types.is_package_relative_path`: a path that starts with
 /// `./` or `../`.
 pub fn is_package_relative_path(s: &str) -> bool {

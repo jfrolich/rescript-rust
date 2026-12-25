@@ -7,8 +7,8 @@ use crate::parse_arena::ParseArena;
 use crate::parser::ast::{self, PrimitiveRepr};
 use crate::types::context::TypeContext;
 use crate::types::decl::{
-    ConstructorDescription, LabelDescription, PrimKind, PrimitiveDescription, TypeDeclarationRef,
-    ValueDescription, ValueKind,
+    ConstructorDescription, LabelDescription, PrimKind, PrimitiveDescription, RecordRepresentation,
+    TypeDeclarationRef, TypeKind, ValueDescription, ValueKind,
 };
 use crate::types::decl_loc::DeclLoc;
 use crate::types::env::Env;
@@ -88,6 +88,14 @@ impl<'a> Descriptions<'a> {
         }
         &self.constructors[(*first + position) as usize]
     }
+
+    /// The representation of the record type `path`, for `{}`. One lookup.
+    pub(crate) fn representation(&self, path: Path) -> RecordRepresentation {
+        match &declaration(self.ctx, self.env, path).type_kind {
+            TypeKind::TypeRecord(_, representation) => representation.clone(),
+            _ => unreachable!("`{{}}` is of a record"),
+        }
+    }
 }
 
 /// The declaration of a type a member of the unit belongs to. One lookup by the
@@ -99,7 +107,7 @@ fn declaration<'a>(ctx: &'a TypeContext, env: &'a Env, path: Path) -> TypeDeclar
 
 /// An external of the unit: its declared type, and the primitive the publication
 /// writes for it (`publication::Value`). It may not be published, when a later
-/// value has its name. `arity` is its row of `WalkState::arities`. O(the name) and
+/// value has its name. `arity` is its row of `WalkState::arities`. O(its description) and
 /// [`Types::convert`].
 pub(crate) fn external(
     types: &mut Types<'_>,
@@ -108,13 +116,25 @@ pub(crate) fn external(
     ty: Ty,
     arity: u32,
 ) -> ValueDescription {
-    let Some(PrimitiveRepr::PrimName(name)) = &tree.pval_prim else {
-        unreachable!("a unit with another external declines")
+    let (prim_name, prim_kind) = match &tree.pval_prim {
+        Some(PrimitiveRepr::PrimName(name)) => {
+            (arena.get_string(*name).to_string(), PrimKind::KindIntrinsic)
+        }
+        Some(PrimitiveRepr::PrimFfi { name, spec, .. }) => (
+            name.clone(),
+            PrimKind::KindExternal(Arc::new((**spec).clone())),
+        ),
+        Some(PrimitiveRepr::PrimInlineConst(constant)) => {
+            (String::new(), PrimKind::KindInlineConst(constant.clone()))
+        }
+        None | Some(PrimitiveRepr::PrimRefused { .. }) => {
+            unreachable!("a value without an arity, or a unit that is refused")
+        }
     };
     let primitive = PrimitiveDescription {
-        prim_name: arena.get_string(*name).to_string(),
+        prim_name,
         prim_arity: (arity >> 1) as i32,
-        prim_kind: PrimKind::KindIntrinsic,
+        prim_kind,
         prim_native_float: false,
         prim_from_constructor: arity & 1 != 0,
     };

@@ -66,6 +66,8 @@ for (const [wrapper, wrapped] of [
   ["callSmallG", "smallG"],
   ["callLargeF", "largeF"],
   ["callLargeG", "largeG"],
+  // No value, as the record is an object, but the arity is that of `f`.
+  ["callAtPosition", "atPosition"],
 ]) {
   assert.equal(main[wrapper], main[wrapped], wrapper);
 }

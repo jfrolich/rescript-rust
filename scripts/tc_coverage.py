@@ -86,8 +86,6 @@ REASONS = [
     "ExpansionLimit",
     "RecordAttribute",
     "RuntimeAnnotation",
-    "FfiExternal",
-    "DerivedItem",
 ]
 
 

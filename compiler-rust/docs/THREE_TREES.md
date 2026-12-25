@@ -9610,7 +9610,7 @@ without a decision of its own; a difference that is in neither list is a defect.
 
 In 8 to 11 OCaml's program computes another value than the source, but for the
 `int` of 10. The new side and the compiler in use agree, and compute the source's
-but for the two cases at the end of 8
+but for the three cases at the end of 8
 (`where_ocaml_computes_another_value_the_source_s_is_kept`).
 
 8. *A field of a record that was coerced to a type with its fields in another
@@ -9646,8 +9646,10 @@ but for the two cases at the end of 8
 
    *Still wrong, as in OCaml:* two arms that OCaml prints as one, `| A({b}) => b
    | B({b}) => b` with `b` at one position in `w`, when `v` has it elsewhere in
-   `B`: the one arm that is left says `A`. And a read through an `%identity`
-   cast to a type that gives the constructor another name.
+   `B`: the one arm that is left says `A`. A read through an `%identity` cast to
+   a type that gives the constructor another name. And a read of an inline record
+   at position 1,024 or later in the type of the read: there is no room for the
+   constructor beside such a position (`FieldPos::of`).
 9. *A sum of floats whose integer literals overflow.* OCaml adds the literals as
    `int32` (`js_exp_make.ml:1598-1618`): -2147483648 for the first, `x +
    -2147483648` for the second. Ours adds only what does not overflow, and writes

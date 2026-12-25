@@ -258,7 +258,7 @@ impl<'a> Walker<'a> {
         let frame = self.pop_frame();
         let ty = self.instance_of(frame.walk.expected);
         let flags = if labels.mutable { 0 } else { NONEXPANSIVE };
-        Ok(self.done(node, Typed { ty, flags }, NONE))
+        Ok(self.done(node, Typed { ty, flags }, known.declaration))
     }
 
     /// The field of the innermost frame's state, a record's, or its end.
@@ -635,8 +635,12 @@ impl<'a> Walker<'a> {
         if labels.mutable || flags & SPREAD_EXPANSIVE != 0 {
             flags = 0;
         }
+        let row = self.w.rows.fields.len() as u32;
+        let written = self.w.values[first..first + 2 * fields.len()].iter();
+        let written = written.map(|word| word & !FIELD_OPTIONAL);
+        self.w.rows.fields.extend(written);
         self.pop_frame();
-        Ok(self.done(node, Typed { ty: whole, flags }, NONE))
+        Ok(self.done(node, Typed { ty: whole, flags }, row))
     }
 
     /// `unify_kept` (3150-3161) for each label of the type: the record spread has
@@ -697,7 +701,7 @@ impl<'a> Walker<'a> {
     }
 
     /// `type_label_access` (4246-4274) after the record. [`Walker::label`].
-    fn accessed(&mut self, lid: &Loc<LidentIdx>, record: Ty) -> Result<(u32, bool), Stop> {
+    pub fn accessed(&mut self, lid: &Loc<LidentIdx>, record: Ty) -> Result<(u32, bool), Stop> {
         let node = self.head_of(record);
         if node.tag() == CONSTR && node.a == DICT {
             return Err(self.refuse(ErrorKind::FieldAccessOnDict, lid.loc.0, NONE));

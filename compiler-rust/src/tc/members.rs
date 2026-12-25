@@ -292,6 +292,22 @@ impl TypeTable {
 }
 
 impl Decls {
+    /// [`Walker::members_of`] of a type that a member in use belongs to. O(1).
+    pub fn known_members(&self, owner: u32) -> Run {
+        let row = self.row_of(owner);
+        if row.kind == NOT_LOCAL {
+            return self.uses.runs[owner as usize];
+        }
+        Run {
+            first: row.members,
+            len: row.member_len,
+            row: NONE,
+            kind: row.kind,
+            private: row.flags & super::decl::PRIVATE != 0,
+            unboxed: false,
+        }
+    }
+
     /// The type a member in use belongs to and its position there, as
     /// [`Walker::owner`], once the types are made. O(1): the result of a member is its
     /// declaration's own node, and a use has made the run of the type.
@@ -395,20 +411,9 @@ impl<'a> Walker<'a> {
         run
     }
 
-    /// [`Walker::members_of`] of a type that a member in use belongs to. O(1).
+    /// [`Decls::known_members`].
     pub fn known_members(&self, owner: u32) -> Run {
-        let row = self.decls.row_of(owner);
-        if row.kind == NOT_LOCAL {
-            return self.decls.uses.runs[owner as usize];
-        }
-        Run {
-            first: row.members,
-            len: row.member_len,
-            row: NONE,
-            kind: row.kind,
-            private: row.flags & super::decl::PRIVATE != 0,
-            unboxed: false,
-        }
+        self.decls.known_members(owner)
     }
 
     /// Whether a type is a variant of another unit declared `@unboxed`. O(1).
@@ -729,6 +734,7 @@ impl<'a> Walker<'a> {
                     | BinderKind::Variable
                     | BinderKind::Alias
                     | BinderKind::External
+                    | BinderKind::RelativeExternal
                     | BinderKind::Type
                     | BinderKind::Module
                     | BinderKind::ModuleAlias
@@ -938,6 +944,18 @@ impl<'a> Walker<'a> {
             Some(known) => self.of_type(key, table, known, lid.loc.0)?,
             None => self.first(key, table, lid.loc.0)?,
         };
+        self.used_constructor(owner, position, usage, loc)
+    }
+
+    /// The constructor chosen: its use and, at `loc`, its deprecation
+    /// ([`Walker::constructor`]). [`Walker::member`] and at most 1 step.
+    pub fn used_constructor(
+        &mut self,
+        owner: u32,
+        position: u32,
+        usage: u8,
+        loc: u32,
+    ) -> Result<u32, Stop> {
         let member = self.member(owner, position)?;
         if let Some(&[_, first]) = self.decls.uses.binders.get(owner as usize)
             && first != NONE
@@ -953,7 +971,12 @@ impl<'a> Walker<'a> {
 
     /// `disambiguate` without a known type (1018-1030) and no other labels to
     /// go by.
-    fn first(&mut self, key: Key, table: Option<TableId>, loc: u32) -> Result<(u32, u32), Stop> {
+    pub fn first(
+        &mut self,
+        key: Key,
+        table: Option<TableId>,
+        loc: u32,
+    ) -> Result<(u32, u32), Stop> {
         let mut candidates = self.annot.scopes.candidates_of(table, key);
         let Some(found) = self.annot.scopes.next_candidate(&mut candidates) else {
             return Err(self.unbound(key, loc));
