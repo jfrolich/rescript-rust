@@ -254,6 +254,69 @@ fn limit() {
     assert_eq!(examples(0), ["| false"]);
     assert_eq!(examples(1), ["| C24(K7)"]);
     assert_same("limit", &shadow::take());
+
+    // One question more: with 333 constructors the first one gets the last
+    // question, and a constructor without an argument takes it away.
+    let unit = |constants: usize| {
+        let (mut ty, mut cases) = (String::new(), String::new());
+        for at in 0..333 {
+            ty += &format!("| C{at}(bool) ");
+            cases += &format!("| C{at}(true) => 0\n");
+            if at > 0 {
+                cases += &format!("| C{at}(false) => 0\n");
+            }
+        }
+        for at in 0..constants {
+            ty += &format!("| K{at} ");
+            cases += &format!("| K{at} => 0\n");
+        }
+        let text = format!("type t = {ty}\nlet f = (x: t) =>\n  switch x {{\n{cases}}}\n");
+        Unit {
+            implementation: Some(text),
+            interface: None,
+        }
+    };
+    let units = BTreeMap::from([("One".to_string(), unit(1)), ("Two".to_string(), unit(2))]);
+    let warnings = compile(&mut registry_of_runtime(), &units, &options());
+    let missing = |at: usize| {
+        warnings[at]
+            .1
+            .as_deref()
+            .expect("it compiles")
+            .contains("| C0(false)")
+    };
+    assert_eq!([missing(0), missing(1)], [true, false]);
+    assert_same("one question more", &shadow::take());
+}
+
+/// The programs of `by_hand.res`, each of which a wrong body answers
+/// otherwise. `by_hand.ocaml` is what OCaml says of them, without the lines of
+/// the source.
+#[test]
+fn matches_by_hand_have_the_warnings_of_ocaml() {
+    with_stack(by_hand);
+}
+
+fn by_hand() {
+    let unit = Unit {
+        implementation: Some(include_str!("by_hand.res").to_string()),
+        interface: None,
+    };
+    let units = BTreeMap::from([("by_hand".to_string(), unit)]);
+    let warnings = compile(&mut registry_of_runtime(), &units, &options());
+    let warnings = warnings[0].1.as_deref().expect("it compiles");
+    let said: Vec<&str> = warnings
+        .lines()
+        .filter(|line| !line.contains(['\u{2502}', '\u{2506}']))
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let ocaml: Vec<&str> = include_str!("by_hand.ocaml")
+        .lines()
+        .map(str::trim)
+        .collect();
+    assert_eq!(said, ocaml);
+    assert_same("by hand", &shadow::take());
 }
 
 /// Two matches of the 10,000 that a run by hand compares with OCaml, whose

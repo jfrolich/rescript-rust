@@ -15097,7 +15097,7 @@ the parts of the or-patterns side by side. The same attempts are made here, in t
 | an int: from 0 up, then from -1 down; a string by length, a float by 1.0, a bigint by the length of its text | 1115-1185 | `0 \| 1 \| 3`; `1n \| 22n` | `2`; `0n` |
 | which case is unused: the later one, against all before it without a guard | 2410-2500 | `(A, _)`, `(_, A)`, `(A, B)` | the third |
 | which part of an or-pattern: the right one when both are covered by each other | 1724 | `C \| C` | the second |
-| the names of warning 57 | 2840 | `(Some(b), Some(a)) \| (Some(a), Some(b)) if k(b, a)` | `a, b`: by the stamp of the variable, here by its binder. Both are made in the order the pattern is typed |
+| the names of warning 57 | 2840 | `(Some(b), Some(a)) \| (Some(a), Some(b)) if k(b, a)` | `a, b`: by their text; the printer of the warning sorts them (compiler/ext/warnings.ml:391), so the order of the check is not seen |
 | fragile types: in the order met | 2162, 2194 | `(A, C)` of two types | `t`, then `u` |
 | **the 1,000 calls** | 1335-1337, 1345 | `C0(bool) .. C399(bool)`, one `(false)` missing | spent from the LAST constructor, since OCaml evaluates `rappend (f x) (try_many_gadt f rest)` from the right. Missing `C399(false)` is reported, missing `C0(false)` is not |
 

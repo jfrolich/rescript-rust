@@ -41,6 +41,9 @@ type hb = h<bool>
 type gb = g<bool>
 type e = ..
 type e += X | Y(bool)
+type tags = [#a | #c]
+type sub = S0 | S1(bool)
+type sup = | ...sub | S2(int)
 "#;
 
 #[derive(Clone, Debug)]
@@ -59,9 +62,19 @@ enum Type {
     Tuple(Vec<Type>),
     /// A name, and what it stands for.
     Named(&'static str),
-    Tags,
+    /// How the type is written.
+    Tags(&'static str),
     OpenTags,
 }
+
+/// A polymorphic variant: closed, with tags that may be there, with some that
+/// must, and open.
+const TAGS: [&str; 4] = [
+    "[#a | #b(int) | #c | #1 | #d(bool)]",
+    "[< #a | #b(int) | #c | #1 | #d(bool)]",
+    "[< #a | #b(int) | #c | #1 | #d(bool) > #a #c]",
+    "[> #a | #b(int) | #c | #1 | #d(bool)]",
+];
 
 /// A constructor and its arguments; `{`: an inline record.
 fn constructors(name: &str) -> Vec<(&'static str, Vec<Type>)> {
@@ -107,6 +120,12 @@ fn constructors(name: &str) -> Vec<(&'static str, Vec<Type>)> {
         "hb" => vec![("Hb", vec![Bool]), ("Hs", vec![String])],
         "gb" => vec![("Gb", vec![Bool]), ("Ga", vec![])],
         "e" => vec![("X", vec![]), ("Y", vec![Bool])],
+        "sup" => vec![
+            ("S0", vec![]),
+            ("S1", vec![Bool]),
+            ("S2", vec![Int]),
+            ("...sub", vec![]),
+        ],
         _ => vec![],
     }
 }
@@ -114,6 +133,8 @@ fn constructors(name: &str) -> Vec<(&'static str, Vec<Type>)> {
 struct Gen {
     random: Random,
     names: u32,
+    /// Inside a dict pattern, where a spread of a variant is refused.
+    in_dict: bool,
     /// The variables of the case being written.
     bound: Vec<String>,
 }
@@ -121,7 +142,8 @@ struct Gen {
 impl Gen {
     fn ty(&mut self, depth: u32) -> Type {
         use Type::*;
-        let flat = [Bool, Int, Char, String, Float, Bigint, Unit, Tags];
+        let tags = Tags(self.random.pick(&TAGS));
+        let flat = [Bool, Int, Char, String, Float, Bigint, Unit, tags];
         if depth > 2 || self.random.below(4) == 0 {
             return flat[self.random.below(flat.len())].clone();
         }
@@ -143,7 +165,7 @@ impl Gen {
             8 if depth == 0 => OpenTags,
             _ => Named(self.random.pick(&[
                 "v", "w", "many", "r", "num", "flag", "pair", "rv", "u", "t", "n", "e", "v", "gi",
-                "gb", "hi", "hb",
+                "gb", "hi", "hb", "sup",
             ])),
         }
     }
@@ -278,6 +300,7 @@ impl Gen {
                 )
             }
             Type::Dict(ty) => {
+                let around = std::mem::replace(&mut self.in_dict, true);
                 let mut parts = Vec::new();
                 for key in ["k", "l", "m"] {
                     match self.random.below(5) {
@@ -292,6 +315,7 @@ impl Gen {
                 if self.random.below(2) == 0 {
                     parts.reverse();
                 }
+                self.in_dict = around;
                 format!("dict{{{}}}", parts.join(", "))
             }
             Type::Tuple(types) => format!("({})", self.list(types, depth).join(", ")),
@@ -334,7 +358,8 @@ impl Gen {
                 }
             }
             Type::Named(name) => {
-                let all = constructors(name);
+                let mut all = constructors(name);
+                all.retain(|(name, _)| !self.in_dict || !name.starts_with("..."));
                 let (name, types) = all[self.random.below(all.len())].clone();
                 let parts = self.list(&types, depth);
                 match name.strip_suffix('{') {
@@ -343,7 +368,8 @@ impl Gen {
                     None => format!("{name}({})", parts.join(", ")),
                 }
             }
-            Type::Tags | Type::OpenTags => match self.random.below(5) {
+            Type::Tags(_) | Type::OpenTags => match self.random.below(6) {
+                5 => "#...tags".to_string(),
                 0 => "#a".to_string(),
                 1 => format!("#b({})", self.pattern(&Type::Int, depth + 1)),
                 2 => "#c".to_string(),
@@ -373,7 +399,7 @@ impl Gen {
                 0 => format!("C({name}, {})", self.pattern(&Type::String, 5)),
                 _ => format!("E({{x: {}, y: {name}}})", self.head(&Type::Bool, 5)),
             },
-            Type::Tags | Type::OpenTags => format!("#b({name})"),
+            Type::Tags(_) | Type::OpenTags => format!("#b({name})"),
             Type::Tuple(types) => {
                 let start = self.random.below(types.len());
                 let at = (start..types.len()).chain(0..start);
@@ -406,7 +432,7 @@ impl Gen {
                 types.iter().map(Self::text).collect::<Vec<_>>().join(", ")
             ),
             Type::Named(name) => name.to_string(),
-            Type::Tags => "[#a | #b(int) | #c | #1 | #d(bool)]".to_string(),
+            Type::Tags(text) => text.to_string(),
             Type::OpenTags => "_".to_string(),
         }
     }
@@ -464,6 +490,7 @@ pub(super) fn unit(seed: u64, count: usize) -> String {
     let mut generator = Gen {
         random: Random::new(seed),
         names: 0,
+        in_dict: false,
         bound: Vec::new(),
     };
     let types = if seed % 2 == 0 {
