@@ -540,7 +540,11 @@ impl UnifyState {
     /// OCaml's `unify env`, which takes the environment as an argument. Cost:
     /// one comparison, and one clone of `env` when it is another.
     pub(crate) fn in_env<R>(&mut self, env: &Env, f: impl FnOnce(&mut Self) -> R) -> R {
-        if self.env.as_ref().is_some_and(|current| current.id() == env.id()) {
+        if self
+            .env
+            .as_ref()
+            .is_some_and(|current| current.id() == env.id())
+        {
             return f(self);
         }
         let before = self.env.replace(env.clone());
@@ -4187,11 +4191,8 @@ fn lookup_raw_module_sig_type(
         SignatureItem::SigType(id, decl, _) if id.name() == type_name => Some((*id, decl)),
         _ => None,
     })?;
-    let prefix = crate::cmi::persistent_env::ComponentSubst::of_identifiers(
-        &raw_sig,
-        module_path,
-        ctx,
-    );
+    let prefix =
+        crate::cmi::persistent_env::ComponentSubst::of_identifiers(&raw_sig, module_path, ctx);
     Some((id, prefix.type_declaration(id, decl, ctx)))
 }
 
@@ -17421,8 +17422,7 @@ mod tests {
         for length in [1_000usize, 10_000] {
             let ctx = TypeContext::new(std::sync::Arc::new(IdGenerator::new()));
             let memo = ctx.alloc_abbrev_nil();
-            let path =
-                |i| Path::pident(crate::ident::Ident::create_persistent(format!("t{i}")));
+            let path = |i| Path::pident(crate::ident::Ident::create_persistent(format!("t{i}")));
             let types: Vec<_> = (0..length).map(|_| ctx.new_var(None)).collect();
             for (i, &ty) in types.iter().enumerate() {
                 ctx.memorize_abbrev_expansion(memo, PrivateFlag::Public, path(i), ty, ty);
@@ -17438,6 +17438,33 @@ mod tests {
             let steps =
                 crate::tc::steps::scope(|| assert!(has_cached_expansion(&ctx, &oldest, memo)));
             assert_eq!(steps, length as u64);
+        }
+    }
+
+    /// `in_env` is `unify env` for one call: the environment before it is back
+    /// afterwards, also when the unification failed, and when there was none.
+    #[test]
+    fn a_unification_in_an_environment_leaves_the_one_before() {
+        let ctx = TypeContext::new(std::sync::Arc::new(IdGenerator::new()));
+        let outer = crate::types::initial_env(&ctx);
+        let mut inner = outer.clone();
+        let alias = ctx.create_ident("i");
+        let int = outer.find_type("int").expect("predef int").clone();
+        inner.store_type(&ctx, alias, int);
+        assert_ne!(outer.id(), inner.id());
+        for before in [None, Some(&outer), Some(&inner)] {
+            let mut state = UnifyState::new();
+            if let Some(env) = before {
+                state.set_env(env);
+            }
+            for fails in [false, true] {
+                let answer = state.in_env(&inner, |state| {
+                    assert_eq!(state.env().map(Env::id), Some(inner.id()));
+                    if fails { Err(()) } else { Ok(()) }
+                });
+                assert_eq!(answer.is_err(), fails);
+                assert_eq!(state.env().map(Env::id), before.map(Env::id));
+            }
         }
     }
 

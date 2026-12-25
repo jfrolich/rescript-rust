@@ -627,9 +627,9 @@ fn rebind_constructor_arguments(
         // escape; neither can happen for a well-formed inline record.
         debug_assert_eq!(decl.type_params.len(), tl.len());
         for (param, ty) in decl.type_params.iter().zip(tl.iter()) {
-            let unified = tctx
-                .unify_state
-                .in_env(env, |state| crate::types::ctype::unify(ctx, state, *param, *ty));
+            let unified = tctx.unify_state.in_env(env, |state| {
+                crate::types::ctype::unify(ctx, state, *param, *ty)
+            });
             debug_assert!(unified.is_ok(), "rebinding inline record parameters failed");
         }
         if let crate::types::TypeKind::TypeRecord(labels, _) = decl.type_kind {
@@ -4135,7 +4135,9 @@ fn unify_with_constraint_original_params(
     let original_params = crate::types::ctype::instance_list(ctx, &original_decl.type_params);
     for (&param, original_param) in params.iter().zip(original_params) {
         tctx.unify_state
-            .in_env(env, |state| crate::types::unify_var(ctx, state, param, original_param))
+            .in_env(env, |state| {
+                crate::types::unify_var(ctx, state, param, original_param)
+            })
             .map_err(|err| match err {
                 crate::types::TypeError::Unify(trace) => {
                     TypeModError::InconsistentConstraint { loc, trace }
@@ -9053,7 +9055,9 @@ fn transl_with_constraint<'a>(
     if arity_ok {
         for (&param, &orig_param) in params.iter().zip(orig_decl.type_params.iter()) {
             tctx.unify_state
-                .in_env(env, |state| crate::types::unify_var(ctx, state, param, orig_param))
+                .in_env(env, |state| {
+                    crate::types::unify_var(ctx, state, param, orig_param)
+                })
                 .map_err(|err| TypeModError::InconsistentConstraint {
                     loc: sdecl.ptype_loc,
                     trace: match err {
@@ -16644,9 +16648,9 @@ pub(crate) fn transl_exception<'a>(
                     None,
                 )
             };
-            let unified = tctx
-                .unify_state
-                .in_env(env, |state| crate::types::ctype::unify(ctx, state, cstr_res, res));
+            let unified = tctx.unify_state.in_env(env, |state| {
+                crate::types::ctype::unify(ctx, state, cstr_res, res)
+            });
             if let Err(err) = unified {
                 return Err(TypeModError::RebindWrongType {
                     loc: lid.loc,
@@ -17054,9 +17058,9 @@ fn transl_type_extension<'a>(
                 } else {
                     (ext_res_ty, None)
                 };
-                let unified = tctx
-                    .unify_state
-                    .in_env(env, |state| crate::types::ctype::unify(ctx, state, cstr_res, res));
+                let unified = tctx.unify_state.in_env(env, |state| {
+                    crate::types::ctype::unify(ctx, state, cstr_res, res)
+                });
                 if let Err(err) = unified {
                     return Err(TypeModError::RebindWrongType {
                         loc: lid.loc,
@@ -21419,7 +21423,8 @@ module M3: {
     /// of `env`, and the variance it gives the first one.
     fn fixpoint_rounds(ctx: &TypeContext, env: &Env, ids: &[Ident]) -> (usize, TypesVariance) {
         let required = vec![Vec::new(); ids.len()];
-        let mut fixpoint = GroupFixpoint::new(ctx, env, ids, &required).expect("the group is bound");
+        let mut fixpoint =
+            GroupFixpoint::new(ctx, env, ids, &required).expect("the group is bound");
         let mut rounds = 1;
         while fixpoint.round(ctx).expect("the group is bound") {
             rounds += 1;

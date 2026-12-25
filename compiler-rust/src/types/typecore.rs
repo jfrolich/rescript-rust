@@ -2850,9 +2850,9 @@ fn transl_type_globalized(
                 //   the returned force.
                 let lowered_ty = ctx.new_global_var(None);
                 let snapshot = ctx.snapshot_type_state();
-                let unified = tctx
-                    .unify_state
-                    .in_env(env, |state| crate::types::unify(ctx, state, lowered_ty, used_ty));
+                let unified = tctx.unify_state.in_env(env, |state| {
+                    crate::types::unify(ctx, state, lowered_ty, used_ty)
+                });
                 if unified.is_err() {
                     ctx.restore_type_state(snapshot);
                     continue;
@@ -3914,7 +3914,9 @@ fn transl_type_aux(
                         row_name: None,
                     });
                     tctx.unify_state
-                        .in_env(env, |state| crate::types::unify(ctx, state, actual, expected))
+                        .in_env(env, |state| {
+                            crate::types::unify(ctx, state, actual, expected)
+                        })
                         .map_err(|_| TypeCoreError::ConstructorMismatch {
                             loc,
                             actual,
