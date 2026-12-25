@@ -408,14 +408,14 @@ impl Projections {
         let Projections { fields, hasher, done, .. } = self;
         js.declared_block(a, var, |js, a, block| {
             let TagInfo::Record(record) = a.block_tag(js.info_of(a, block).expect("a block literal has a tag")) else { return Sparse::Full };
-            let Some(count) = record.logical_field_count else { return Sparse::Full };
+            let Some(all) = record.logical_field_count else { return Sparse::Full };
             fields.clear();
             for (at, (name, _)) in record.fields.iter().enumerate() {
                 done.projected_climbed += 1;
                 let hash = hasher.hash_one(name.as_str());
                 fields.insert_unique(hash, index(at), |&at| hasher.hash_one(record.fields[at as usize].0.as_str()));
             }
-            Sparse::Of(index(count))
+            Sparse::Of(index(all.count))
         })
         .expect("the declaration of a block with elements")
     }

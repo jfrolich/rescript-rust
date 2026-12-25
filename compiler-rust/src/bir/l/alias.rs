@@ -1306,7 +1306,7 @@ mod tests {
                 let (b, y) = (id("b", 1), id("y", 2));
                 let tag = TagInfo::Record(Box::new(crate::lambda::lam_tag_info::RecordTag {
                     fields: vec![("first".into(), false), ("last".into(), false)],
-                    logical_field_count: Some(20),
+                    logical_field_count: Some(crate::lambda::lam_tag_info::LogicalFieldCount { count: 20, list: 1 }),
                     mutable_flag: crate::parser::ast::MutableFlag::Immutable,
                     array: false,
                 }));

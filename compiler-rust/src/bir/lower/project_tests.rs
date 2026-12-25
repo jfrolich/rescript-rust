@@ -742,7 +742,7 @@ fn ten_thousand_fields_of_a_sparse_record_are_found_by_name_in_one_step_each() {
         let elements = vec![a.var(first()); count];
         let mut tag = crate::lambda::TagInfo::record((0..count).map(|at| (format!("f{}", 2 * at), false)).collect(), crate::parser::ast::MutableFlag::Immutable);
         let crate::lambda::TagInfo::Record(record) = &mut tag else { unreachable!() };
-        record.logical_field_count = Some(2 * count);
+        record.logical_field_count = Some(crate::lambda::lam_tag_info::LogicalFieldCount { count: 2 * count, list: 1 });
         let block = a.prim_raw(Primitive::Pmakeblock(tag, Mutable::Immutable), &elements, LamLoc::NONE);
         let reads: Vec<_> = (0..count).map(|at| {
             let object = a.var(t);

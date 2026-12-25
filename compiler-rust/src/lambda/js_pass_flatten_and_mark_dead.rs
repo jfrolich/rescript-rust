@@ -337,7 +337,7 @@ impl Substitute<'_> {
                 let name = j.text(field);
                 match record.fields.iter().position(|(written, _)| written == name) {
                     Some(position) => position,
-                    None if Some(at) < record.logical_field_count => return Some((None, id, index)),
+                    None if record.logical_field_count.is_some_and(|all| at < all.count) => return Some((None, id, index)),
                     None => return None,
                 }
             }

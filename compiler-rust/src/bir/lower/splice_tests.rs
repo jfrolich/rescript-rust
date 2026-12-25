@@ -53,7 +53,7 @@ impl Shape {
             Shape::Sparse => {
                 let mut tag = TagInfo::record(fields, MutableFlag::Immutable);
                 let TagInfo::Record(record) = &mut tag else { unreachable!() };
-                record.logical_field_count = Some(4);
+                record.logical_field_count = Some(crate::lambda::lam_tag_info::LogicalFieldCount { count: 4, list: 1 });
                 tag
             }
             Shape::Module => TagInfo::module(fields.into_iter().map(|(field, _)| field).collect()),

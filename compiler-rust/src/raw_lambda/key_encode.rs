@@ -748,7 +748,9 @@ impl KeyEncode for crate::lambda::lam_tag_info::RecordInlinedTag {
 impl KeyEncode for crate::lambda::lam_tag_info::RecordTag {
     fn encode(&self, out: &mut KeyOut<'_>) {
         self.fields.encode(out);
-        self.logical_field_count.encode(out);
+        // The number stands for the names of the labels `fields` leaves out,
+        // which are in OCaml's key.
+        self.logical_field_count.map(|all| all.list).encode(out);
         self.mutable_flag.encode(out);
     }
 }

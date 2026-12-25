@@ -83,14 +83,28 @@ pub struct RecordInlinedTag {
     pub runtime: Box<crate::types::VariantBlock>,
 }
 
+/// The labels of a record type, for a block that lists only some of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LogicalFieldCount {
+    /// How many labels the type has.
+    pub count: usize,
+    /// The number of the type's list of labels in the unit that built the
+    /// block: two types have one number exactly when their labels have the
+    /// same names, are optional alike and stand in the same order. OCaml's
+    /// block lists every label, so that is what makes two of its tags equal.
+    /// It has no meaning outside the unit and is not written to a file.
+    #[serde(skip)]
+    pub list: u32,
+}
+
 /// [`TagInfo::Record`] payload.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecordTag {
     /// `(name, optional)` per field.
     pub fields: Vec<(String, bool)>,
-    /// Field count of the record type when `fields` lists only some of them;
+    /// The labels of the record type when `fields` lists only some of them;
     /// `None` when `fields` is complete.
-    pub logical_field_count: Option<usize>,
+    pub logical_field_count: Option<LogicalFieldCount>,
     /// Whether the block may be mutated.
     pub mutable_flag: MutableFlag,
     /// `RecordArray`: the fields are the elements of a JavaScript array.
@@ -186,13 +200,13 @@ impl TagInfo {
     /// sparse block. O(1).
     pub fn is_sparse_at(&self, index: i32) -> bool {
         matches!(self, TagInfo::Record(record)
-            if record.logical_field_count.is_some_and(|count| usize::try_from(index).is_ok_and(|index| index < count)))
+            if record.logical_field_count.is_some_and(|all| usize::try_from(index).is_ok_and(|index| index < all.count)))
     }
 
     /// Number of fields visible to OCaml-shape optimization decisions.
     pub fn logical_field_count(&self) -> usize {
         match self {
-            TagInfo::Record(r) => r.logical_field_count.unwrap_or(r.fields.len()),
+            TagInfo::Record(r) => r.logical_field_count.map_or(r.fields.len(), |all| all.count),
             TagInfo::RecordInlined(r) => r.logical_field_count.unwrap_or(r.fields.len()),
             _ => 0,
         }
