@@ -1846,7 +1846,7 @@ fn the_walk_decides_whether_an_opened_constructor_shadows() {
 
 /// Reaches: R4a, R4b, R4f. The unused warnings of `UNUSED_DECLARATIONS`:
 /// at the end of the unit, in the order armed, for binders without a use;
-/// a constructor counts as used by any of its three usages; what was armed
+/// a constructor that is only matched counts as unused; what was armed
 /// under an undone speculation is forgotten; a unit with an error never
 /// calls `finish` and so has only the warnings its lookups raised.
 #[test]
@@ -1877,6 +1877,7 @@ fn unused_binders_are_reported_in_the_order_armed() {
         [
             (WarningKind::Unused, t.0),
             (WarningKind::Unused, a.0),
+            (WarningKind::Unused, b.0),
             (WarningKind::Unused, unused.0),
             (WarningKind::Unused, late.0),
         ]

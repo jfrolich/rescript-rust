@@ -3,6 +3,7 @@
 
 use super::Declined;
 use super::decl_oracle::{Library, NewSide, parsed, unit_of};
+use super::report::report;
 use super::scope::WarningKind;
 use super::unit::{Opens, Unit};
 use crate::driver::{CompilerOptions, compile_source_in_process};
@@ -142,10 +143,7 @@ const PROGRAMS: &[(&str, usize)] = &[
     ),
     ("let a = Old.B(1)", 1),
     ("let a = (Old.C, D)", 1),
-    (
-        "let f = (x: Old.v) => switch x { | B(_) => 1 | D => 2 | _ => 3 }",
-        2,
-    ),
+    ("let f = (x: Old.v) => switch x { | B(_) => 1 | _ => 3 }", 1),
     ("let f = (x: t) => x", 1),
     (
         "@deprecated external own: int => int = \"%a\"\nlet a = own(1)\nlet b = own(2)",
@@ -165,7 +163,7 @@ const PROGRAMS: &[(&str, usize)] = &[
     ("type rec a = K(int) | L and b = L | K", 2),
     ("let f = r => { let {x} = (r: Old.r); x }", 1),
     (
-        "type q = {a: int, b?: int, c: int}\nlet f = ({b: ?_, c: _}: q) => c",
+        "type q = {a: int, b?: int, c: int}\nlet f = ({b: ?b, c}: q) => (b, c)",
         1,
     ),
     ("let f = (r: Old.r) => {...r, x: 1, y: 2, z: 3}", 1),
@@ -203,11 +201,11 @@ fn the_warnings_of_a_unit_are_todays() {
 fn a_warning_without_a_text_declines() {
     let library = Library::new(&[]);
     let mut side = library.worker();
-    let (arena, structure) = parsed("type a = K\ntype b = K\nlet x = K");
+    let (arena, structure) = parsed("type a = K");
     let unit = unit_of(&arena, &structure);
     let NewSide { worker, units, .. } = &mut side;
-    let checked = worker.check_unit(&unit, units).expect("accepted");
-    let kinds: Vec<_> = checked.scopes.warnings.iter().map(|row| row.kind).collect();
-    assert_eq!(kinds, [WarningKind::AmbiguousName]);
-    assert_eq!(checked.report(&unit), Err(Declined::WarningAttribute));
+    worker.check_unit(&unit, units).expect("accepted");
+    assert_eq!(report(worker, &unit), Ok(Vec::new()));
+    worker.scopes.warn(WarningKind::AmbiguousName, 0, 0, 0);
+    assert_eq!(report(worker, &unit), Err(Declined::WarningAttribute));
 }

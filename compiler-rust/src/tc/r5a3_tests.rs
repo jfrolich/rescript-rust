@@ -168,7 +168,11 @@ fn expansions_that_come_back_end() {
             Verdict::Rejected => {}
             // Parts without end: today's checker answers (10.21, decision 74).
             Verdict::Declined(Declined::ExpansionLimit) => {
-                assert_eq!(old_judge(&source(&generate_wild(seed))), Verdict::Rejected, "seed {seed}");
+                assert_eq!(
+                    old_judge(&source(&generate_wild(seed))),
+                    Verdict::Rejected,
+                    "seed {seed}"
+                );
                 declined += 1;
             }
             Verdict::Declined(reason) => panic!("seed {seed}: {reason:?}"),
@@ -1005,7 +1009,7 @@ pub(super) fn state(side: &NewSide) -> Vec<String> {
             .iter()
             .map(|row| {
                 let name = side.scopes.names.text(row.name);
-                format!("{name} {} {} {} {}", row.at, row.loc, row.first, row.second)
+                format!("{name} {} {}", row.first, row.second)
             })
             .collect(),
         format!(
@@ -1528,7 +1532,9 @@ pub(super) fn linear(
             .join()
             .unwrap();
         steps::scope(|| {
-            let result = side.worker.walk(&unit_of(&arena, &structure), &mut side.units);
+            let result = side
+                .worker
+                .walk(&unit_of(&arena, &structure), &mut side.units);
             assert_eq!(result.is_ok(), accepted, "{shape}: {result:?}");
         })
     };

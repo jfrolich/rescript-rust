@@ -24,7 +24,7 @@ use super::graph::{CONSTR, GENERIC, Graph, NONE, Node, TUPLE, Ty, VAR};
 use super::members::Members;
 use super::name_table::Name;
 use super::report::{read_deprecation, reads_a_reason};
-use super::scope::{Binder, BinderKind, Key, Namespace, Scopes};
+use super::scope::{Binder, BinderKind, Key, Namespace, Scopes, WarningKind};
 use super::segment::{EXTENDED, ExtraDescriptor};
 use super::template::Template;
 use super::unify::{Checker, Prefix};

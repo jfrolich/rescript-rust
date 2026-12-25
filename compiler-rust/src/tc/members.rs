@@ -132,7 +132,7 @@ pub struct Members {
     pub binders: Vec<[u32; 2]>,
     /// By type index: the run of a type of another unit, once one of its
     /// members was asked for.
-    runs: Vec<Run>,
+    pub(super) runs: Vec<Run>,
     /// By type index: the index of a type of the unit, in `names`.
     indexes: Vec<Index>,
     names: Vec<[u32; 2]>,

@@ -816,8 +816,8 @@ impl<L: Copy> crate::attribute_payload::AttributePayload<L> {
     /// a template it raises on.
     pub fn semantic_string(&self) -> Result<Option<&str>, L> {
         match self {
-            AttributePayload::Str(semantic) => Ok(Some(semantic)),
-            AttributePayload::SemanticString(payload) => match &payload.semantic {
+            Self::Str(semantic) => Ok(Some(semantic)),
+            Self::SemanticString(payload) => match &payload.semantic {
                 Ok(semantic) => Ok(Some(semantic)),
                 Err(loc) => Err(*loc),
             },
@@ -829,8 +829,8 @@ impl<L: Copy> crate::attribute_payload::AttributePayload<L> {
     /// failed to decode, or a record-form `@deprecated`'s `reason`.
     pub fn invalid_escape_loc_mut(&mut self) -> Option<&mut L> {
         match self {
-            AttributePayload::SemanticString(payload) => payload.semantic.as_mut().err(),
-            AttributePayload::Deprecated { reason, .. } => reason.as_mut().err(),
+            Self::SemanticString(payload) => payload.semantic.as_mut().err(),
+            Self::Deprecated { reason, .. } => reason.as_mut().err(),
             _ => None,
         }
     }
@@ -849,7 +849,7 @@ impl<L: Copy> crate::attribute_payload::AttributePayload<L> {
     /// a record without a `reason`; `Err` where a reader raises.
     pub fn deprecated_with_migrate(&self) -> Result<Option<(&str, bool)>, L> {
         match self {
-            AttributePayload::Deprecated {
+            Self::Deprecated {
                 reason,
                 can_be_automigrated,
                 ..
