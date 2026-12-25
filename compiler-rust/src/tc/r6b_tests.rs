@@ -687,7 +687,7 @@ const RECURSIVE: &[(&str, Option<(ErrorKind, &str)>)] = &[
     // Nonrec tuple tags.
     ("let h = p => { let (#a(x), #b) = p; x }", None),
     // Set in rec.
-    ("type s = {@set \"x\": int}\nlet rec f = (o: s) => { o[\"x\"] = 1; f(o) }", None),
+    ("type s = {@set \"x\": int}\nlet rec f = (o: s) => {let _ = o[\"x\"] = 1; f(o)}", None),
 ];
 
 /// OCaml's verdict, error and place, and today's types, with and without a
