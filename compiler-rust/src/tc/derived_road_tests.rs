@@ -4,10 +4,10 @@
 
 use super::decl_oracle::Library;
 use super::derived_tests::{Generator, OWNER, tagged_library};
-use super::r5c_fork_tests::{Road, both, options};
+use super::r5c_fork_tests::{Road, Same, both, options};
 use super::{Declined, Stop, steps};
 use crate::binary_ast::derive::fixtures::RECORD_LIBRARY;
-use crate::driver::checker_probe::{compiled, last, unmark_general_forms};
+use crate::driver::checker_probe::{compiled, unmark_general_forms};
 use crate::driver::{CheckerChoice, CompilerOptions, compile_source_in_process};
 use crate::js_ir::ModuleFormat;
 
@@ -52,8 +52,16 @@ fn a_derived_item_compiles_as_todays() {
                 let mut options = deriving(CheckerChoice::Old);
                 options.output_module_format = Some(format);
                 match both(&library.registry, options, false, text) {
-                    Ok(Road::New) => {}
-                    Ok(_) => wrong.push(format!("{text}\n--- by the old road: {:?}", last())),
+                    Ok(Same {
+                        road: Road::New,
+                        error: None,
+                        ..
+                    }) => {}
+                    Ok(Same { answer, error, .. }) => {
+                        wrong.push(format!(
+                            "{text}\n--- expected the new road: {answer:?}, {error:?}"
+                        ));
+                    }
                     Err(difference) => wrong.push(difference),
                 }
             }
@@ -77,8 +85,17 @@ fn a_generated_derived_item_compiles_as_todays() {
         let text = Generator::case(seed).plain;
         let options = deriving(CheckerChoice::Old);
         match both(&library.registry, options, false, &text) {
-            Ok(road) => {
-                let fate = format!("{road:?}, {:?}", last());
+            Ok(Same {
+                answer: Some(Ok(Ok(()))),
+                error: Some(error),
+                ..
+            }) => {
+                wrong.push(format!(
+                    "seed {seed}\n{text}\n--- accepted, and does not compile\n{error}"
+                ));
+            }
+            Ok(Same { road, answer, .. }) => {
+                let fate = format!("{road:?}, {answer:?}");
                 *roads.entry(fate).or_insert(0) += 1;
             }
             Err(difference) => wrong.push(format!("seed {seed}\n{difference}")),
@@ -108,20 +125,24 @@ fn a_unit_whose_plan_does_not_hold_compiles_as_todays() {
     let library = Library::new(&[("Lib", &tagged_library()), ("Owner", OWNER)]);
     let both = |text: &str| match both(&library.registry, deriving(CheckerChoice::Old), false, text)
     {
-        Ok(road) => (road, last()),
+        Ok(Same {
+            road,
+            answer,
+            error,
+        }) => (road, answer, error.is_none()),
         Err(difference) => panic!("{difference}"),
     };
     let marked = Some(Ok(Err(Stop::Declined(Declined::WarningAttribute))));
     for text in FALLING {
-        assert_eq!(both(text), (Road::Old, marked.clone()), "{text}");
+        assert_eq!(both(text), (Road::Old, marked.clone(), true), "{text}");
     }
     unmark_general_forms();
     for text in FALLING {
-        assert_eq!(both(text), (Road::New, Some(Ok(Ok(())))), "{text}");
+        assert_eq!(both(text), (Road::New, Some(Ok(Ok(()))), true), "{text}");
     }
     // Refused by both, with today's text.
-    let (road, answer) = both("@spice type t = {@spice.default(\"x\") b: int}");
-    assert_eq!((road, answer), (Road::Old, Some(Ok(Err(Stop::Error)))));
+    let refused = both("@spice type t = {@spice.default(\"x\") b: int}");
+    assert_eq!(refused, (Road::Old, Some(Ok(Err(Stop::Error))), false));
     for text in UNITS.iter().chain(FALLING) {
         let options = deriving(CheckerChoice::Both);
         let done = compile_source_in_process(

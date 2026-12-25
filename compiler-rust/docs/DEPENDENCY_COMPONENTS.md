@@ -107,18 +107,11 @@ replay. Building views once per build needs:
   `collect_alias_rewrites` into a throwaway copy (-0.15% to -0.18% retired
   instructions). Skipping repeated replays of the same unit was tried
   earlier and reverted (no reproducible gain).
-* Guarded store builds. `flattened_alias_component_parent`'s read of the
-  alias-source table (`has_component_paths_for_alias_source`) is recorded as
-  a guard `(source, nonempty)` on the `StorePiece` instead of poisoning the
-  build. The two caches that hand out shared views (the worker's
-  persistent-root views in `with_resolved_module_components_for_path_with_cache_mode`
-  and `StoredModuleComponents::with_components`) reuse a piece only when
-  `store_guards_hold`; on a miss the compilation builds its own copy.
-  Exact because registrations are only ever added and the build's own
-  registrations are replayed before use. Other `build_in_store` callers
-  still treat a guarded read as poison. Tella: poisoned builds 1210 -> 4
-  (all `read:renamed_module_sig`), store builds 18024 -> 17189, no guard
-  misses, -0.1% retired instructions.
+* No question of the alias-source table in a store build. Whether a module is
+  the target of an alias depends on the consumer, and a build that asked was
+  poisoned, later guarded by the answer. The question was also wrong: once an
+  alias of `B` existed, `B.W` was read from another signature of `B`. It is
+  gone (`flattened_alias_component_parent`), and the guards with it.
 
 ## Remaining work: process-wide view core
 
@@ -218,11 +211,11 @@ what each slice must change:
 4. **Publication.** Add a process-wide map next to
    `ThreadTypeStore::shared_components` (same `QualifiedModuleComponentsCacheKey`,
    `is_worker_shareable` keys only, reset by `begin_build`), consulted after
-   the worker map, with `store_guards_hold` checked exactly as today.
+   the worker map.
    Visibility (`unit_visible`) stays a per-compilation check before the
    lookup.
 
 Each slice must keep typedtree, raw Lambda, Lambda, JS and error-output
 parity, and Tella output, byte-identical. Check `RESCRIPT_STORE_DEBUG=1`
-counts (store-build, store-hit, store-poison, store-guard-miss) before
+counts (store-build, store-hit, store-poison) before
 and after each slice.

@@ -2,7 +2,8 @@
 import tempfile
 import unittest
 from pathlib import Path
-from tc_coverage import (CHECKED, COMPILED, answers, compare, counts, differing, outputs,
+from tc_coverage import (CHECKED, COMPILED, answers, compare, counts, differing,
+                         fallen_back, outputs,
                          read_counts, read_units)
 
 
@@ -25,6 +26,14 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(units, {"a.res": COMPILED, "b.res": CHECKED})
         self.assertEqual(counts(units), {})
         self.assertRaises(ValueError, answers, "debug: tc-compiled a.res\n" + declined("Open", "a.res"))
+
+    def test_a_unit_that_falls_back(self):
+        output = ("debug: tc-general a.res\ndebug: tc-checked a.res\ndebug: tc-general b.res\n"
+                  "debug: tc-general c.res\n" + declined("Open", "b.res", "d.res"))
+        units = answers(output)
+        self.assertEqual(units, {"a.res": CHECKED, "b.res": "Open", "c.res": "General", "d.res": "Open"})
+        self.assertEqual(counts(units), {"Open": 2, "General": 1})
+        self.assertEqual(fallen_back(output, units), 3)
 
     def test_a_unit_the_rest_refuses_fails(self):
         self.assertRaisesRegex(ValueError, "refused by the rest: a.res why", answers,
