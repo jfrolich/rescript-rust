@@ -1,0 +1,1 @@
+- Keep the type of an `as` variable on a record pattern tied to the matched value in the fields the pattern leaves out. A program could change the type of such a field and fail when run.

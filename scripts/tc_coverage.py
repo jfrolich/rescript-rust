@@ -62,6 +62,7 @@ REASONS = [
     "ExtensionItem",
     "WarningAttribute",
     "IntrinsicExternal",
+    "CalleeRule",
     "ValueDeclaration",
     "Interface",
     "GadtConstructor",

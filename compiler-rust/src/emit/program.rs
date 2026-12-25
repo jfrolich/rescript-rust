@@ -207,8 +207,8 @@ pub(super) fn write(
     mut text: String,
     tail: Tail<'_>,
     source_map: Option<(&super::sourcemap::Options<'_>, &super::sourcemap::Spans)>,
-    fill: impl FnOnce(&str, &mut String) -> Result<(), Unsupported>,
-) -> Result<(String, Option<String>), Unsupported> {
+    fill: impl FnOnce(&str, &mut String),
+) -> (String, Option<String>) {
     let output = Codegen::new()
         .with_options(CodegenOptions {
             source_map_path: source_map.map(|(options, _)| options.source.to_path_buf()),
@@ -224,7 +224,7 @@ pub(super) fn write(
                 preamble_lines + token.get_dst_line() as usize, token.get_dst_col() as usize);
         }
     }
-    fill(output.code.trim_end_matches('\n'), &mut text)?;
+    fill(output.code.trim_end_matches('\n'), &mut text);
     // S0's split-file comparison preserves this gap, not just the comment.
     // With no exports the legacy printer ensures two newlines before the trailer.
     // After a program of no statement at all, not even an import, it is three
@@ -245,8 +245,8 @@ pub(super) fn write(
             text.push_str(" Not a pure module */\n");
         }
     }
-    Ok(match (source_map, map) {
+    match (source_map, map) {
         (Some((options, _)), Some(builder)) => options.attach(text, builder),
         _ => (text, None),
-    })
+    }
 }

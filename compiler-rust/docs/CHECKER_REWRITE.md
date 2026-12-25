@@ -15313,9 +15313,15 @@ or at the end of the unit (`check_delayed`), after the errors of its signature
     props is `Jsx_unboxed_props` (2523). The parser made calls and records of the
     rest.
 
-*Built:* 102 to 106, but for `%component_identity`. The others need the values
-of other units (`Declined::ForeignValue`, R5b-1). The function side of labels is
-R5b-1's.
+*Built:* 102 to 106, but for `%component_identity`. The function side of labels
+is R5b-1's.
+
+A call of a unified operator, `%raise`, `%ignore`, `%component_identity` or
+`Primitive_promise.unsafe_async` declines (`Declined::CalleeRule`) until its rule
+is built: the type it is declared with accepts what OCaml refuses
+(`true + false`). Which rule a value has is a byte beside its scheme, written at
+its first use, and eight bits of the answer for the callee, which braces pass on
+(`walk/rules.rs`).
 
 OCaml was asked for each; `f` gets its type from the first call.
 
