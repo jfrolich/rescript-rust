@@ -139,6 +139,10 @@ pub trait JsStmt: Js {
 
     /// Whether the statement has a source location. O(1). (T6o.)
     fn stmt_located(&self, a: &Pools, s: &Self::S) -> bool;
+    /// The source location of the statement, `None` when it has none. O(1);
+    /// counts no step. (`splice.rs`, `open_list`: what stands in the place of
+    /// a dead declaration.)
+    fn stmt_location(&self, a: &Pools, s: &Self::S) -> Option<LamLoc>;
     /// The id of the statement, read in place: what [`Js::owner`] gives for
     /// its value, the id it has once a block holds it, and a key for
     /// [`Js::kind_of`]. It does not change while

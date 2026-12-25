@@ -8193,30 +8193,34 @@ The cause is wider than that form: the pass does not map such an argument, so
 any declaration that is dead there stays in the tree for the passes that
 follow, and what it reads counts. The splice leaves none.
 
-*Owed before the flip:* a declaration without a use whose value has an effect.
-OCaml makes it a statement after the pass and does not map the value
-(`js_pass_flatten_and_mark_dead.ml:190`), so a read of a block stays a read in
-it, and the block stays declared. Both programs do the same, and the backend in
-use has OCaml's text:
+*What the pass leaves dead* (`Declaration::left`): a dead declaration that
+`Plan::decide` does not visit, in an argument of a spliced call or in the value
+of another dead declaration, and a function whose call stands above it or in
+itself. The next
+pass takes it out (`js_pass_flatten_and_mark_dead.ml:178-191`), and does two
+things otherwise. It keeps the location of the declaration. And it does not map
+the value of one with an effect, so in that value a read of a block stays a
+read, a block is not taken apart, and a sequence keeps its trivial side:
 
 ```rescript
-let g = (n, s: t) => {
-  let run = (k: unit => int) => { let x = later(k); let y = later(k); ext(x, y) }
-  switch n {
-  | 0 =>
-    run(() => {
-      let t = {x: s.a, y: later(1)}
-      let u = later(t.y)
-      ignore(u)
-      ext(t.y, t.x)
-    })
-  | _ => 0
-  }
+let g = (s: t) => {
+  let u = later(() => {
+    let t = {x: s.a, y: later(1)}
+    let w = later(t.y)
+    ignore(w)
+    ext(t.y, t.x)
+  })
+  ignore(u)
+  1
 }
 ```
 
-OCaml writes `later(t.y)` for `u`, and declares `t`; the lowering writes
-`later(t_y)` and no `t`. No unit of the corpora has it.
+Both write `later(t.y)` for `w` and keep `t`: `u` is visited and `w` is not.
+`project.rs` asks for a read and for a block whether it stands in such a value
+(`Plan::unmapped`), by the owners of the node, each passed once; O(1) in a unit
+without one. An assignment to an element in such a value counts for the other
+reads of it, which the pass does not see
+(`unused_values_in_callbacks.res`, `unused_value_source_map`).
 
 A dead function that reads a field of a record rest makes the backend in use
 name the field `__rest_field0` instead of `__unused0`. Only units made by the
@@ -8442,6 +8446,8 @@ itself has the same rule where it is built (`jm11_projection`, js_exp_make.ml:56
   every read of `t[0]` stays, before the assignment too ("forms where OCaml's
   program does not run", 8). `Projections::replace` goes over the references to
   `t` twice, first for the positions that are written.
+- *A read in a value the pass does not map stays*, and so does a block declared
+  there (T4g, "What the pass leaves dead").
 - *A replaced read can leave `undefined` as the value of a declaration*, which is
   written, `let q = undefined;`. The splice declares its parameters in the
   replay, after the rule, where the pass has declared them before
@@ -9341,7 +9347,7 @@ reads a variable that is declared nowhere, or it is another program than the
 source. The new side writes the program that was meant, so the comparison at the
 flip differs in 2 and 12; the printer in use writes the others as the new side
 does. A difference that is
-not in this list, nor in the next one, nor owed in T4g, is a defect. No unit of the corpora has one. The text of OCaml was made with the OCaml
+not in this list, nor in the next one, nor said in T4g, is a defect. No unit of the corpora has one. The text of OCaml was made with the OCaml
 compiler from the source shown; `ext` and `later` are externals.
 
 1. *A function called above its declaration* (T4g, "What differs from the

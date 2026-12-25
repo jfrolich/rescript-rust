@@ -48,6 +48,7 @@
 //! | `take_value` | T6n | the `value` of `SExp`, `SReturn` or `SThrow`: `Bir::detach` of it, `Bir::release` of the statement; a panic for any other; one step |
 //! | `unblock` | T6n | each statement of an `SBlock`, read by its index, `Bir::detach`ed and given to `sink`, in order; then `Bir::release` of the block; nothing is collected; one step and one per statement |
 //! | `stmt_located` | T6o | `NodeFlags::JS_LOC_PRESENT` |
+//! | `stmt_location` | T4g | the cold row, as `location` |
 //! | `stmt_id` | T6x-a | the `NodeId` of the row, as `Js::id` of an expression |
 //! | `is_empty_block` | T6n | an `SBlock` whose `statements` is empty |
 //! | `copy_stmt` | T6o | `Bir::copy_subtree_with_scratch(s, &[], fresh, ..)` with the copy storage and the label vector of `Rows`, as `copy_fresh` |
@@ -143,6 +144,11 @@ impl JsStmt for Rows {
     #[inline]
     fn stmt_located(&self, a: &Pools, s: &S) -> bool {
         a.node(s.0).flags().contains(NodeFlags::JS_LOC_PRESENT)
+    }
+
+    #[inline]
+    fn stmt_location(&self, a: &Pools, s: &S) -> Option<LamLoc> {
+        self.location(a, s.0)
     }
 
     #[inline]
