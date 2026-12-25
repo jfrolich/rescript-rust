@@ -207,6 +207,10 @@ pub(crate) mod possible;
 pub(crate) mod exhaust;
 #[allow(dead_code)]
 pub(crate) mod module;
+// R6d: modules made from a signature (CHECKER_REWRITE.md 10.28). Read first by the
+// inclusion of signatures (R6f).
+#[allow(dead_code)]
+pub(crate) mod instance;
 pub mod warnings;
 mod report;
 mod generalize;

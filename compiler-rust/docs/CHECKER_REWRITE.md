@@ -16935,14 +16935,19 @@ were put to OCaml. Code: `src/tc/instance.rs` (290 to 294), `walk/{modtype,funct
 297. **What inclusion asks of us.** `included` takes a signature on both sides: (table, instance) instead of `Structure` and `Wanted`. The wanted side is an instance `Read` whose entries are the pairs, so the ALIAS rows
     and the environment number that decision 261 proposes for a module type are not needed, nor a row to put back: that answers its question (3). The arms it does not have are ours, in `include.rs` beside the others:
     a module type in a signature (`check_modtype_equiv`, both ways, and both must be the identity, so the order counts); functors (parameter the other way, includemod.ml:247), with `How::Functor { argument, result }` for the coercion; an alias (includemod.ml:206: never of a parameter).
-    `included` must not need a `Walker`: 299 calls it from the kernel.
+    `included` needs no `Walker`: it has a struct of the checker, scopes, declarations, annotations, schemes and units. How a pair of packages reaches it: 299.
 298. **`module rec`** (`transl_recmodule_modtypes`, typemod.ml:950; `check_recmodule_inclusion`, 1091). Three steps, on ONE set of type rows.
     - *Shapes*: names, kinds and arities of the types of each module type, warnings off; every type abstract (`approx_modtype`). A module of the group reached before it has a shape is `RECURSIVE_MODULE`.
-    - *Two readings* of the module types: the first against abstract rows, which refuses `[A.t | #b]` for `A.t = [#a]` of the same group; the second against what the first found. Marks and warnings are the second's only. Then the cycles (`check_recmod_typedecls`).
+    - *Two readings* of the module types: the first against abstract rows, which refuses `[A.t | #b]` for `A.t = [#a]` of the same group; the second against what the first found. Marks and warnings are the second's only: a deprecated `Old.t` in a module type of a group warns once. That program goes into the oracle. Then the cycles (`check_recmod_typedecls`).
     - *The bodies*, each against its own module type; then the inclusions, after all bodies. The actual types name the declared ones, and ALIAS from declared to actual would run in a circle: `module rec A: {type t} = {type t = A.t}` is accepted. OCaml unrolls n times for n modules, and so does this:
-      n instances of the actual signatures, each over the one before. n modules of m types cost n * n * m, as in OCaml. 
+      n instances of the actual signatures, each over the one before. n modules of m types cost at most n * n * m.
+      A round is a function of the one before it, so one that gives every type of the group what it had ends the loop (by reading; its test compares with n rounds). Fewer is wrong: with `A: {type t = int} = {type t = B.t}` and `B: {type t} = {type t = A.t}`
+      each round exchanges the two, and OCaml refuses the group alone, accepts it with one more module beside it and refuses it with two more. Such a ring is the case that costs n rounds: to be measured at 100 modules.
 299. **Packages.** `module(S with type t = int)` is the kernel's `Package` node: a module type, its names in the order of `Longident.cmp`, its types. The annotation checks the constraints as a `with` would (typetexp.ml:572).
     - *The seam* is `PackageDecls`, whose methods have the checker and nothing else. So a module type that a package names is read WHOLE when the node is made, by an annotation or from another unit: the kernel can neither look a name up nor decline. Once a module type.
+      This holds for both sides of a pair: the kernel makes no package node itself, it copies them.
+    - *Open, to be settled before step 4 is built* (found while building): `included` takes the scopes, the declarations and the schemes, and the methods of the seam are handed the checker alone, so the kernel cannot call it. No second comparison is written
+      for that. The candidate: the kernel notes a pair of packages of two paths and goes on, and the walk compares it when the unification returns, before the next one and before a speculation is kept. To be shown first: that no link made in between changes the answer.
     - *Two module types of one normal path are equal*; two others when each includes the other without a coercion: `S` and `S2` with the same items in the same order are one type.
     - `module(M)` needs an expected package (`Cannot_infer_signature`, `Not_a_packed_module`): `type_package`, typemod.ml:1768. `unpack(e)`: `e` first, then a new instance with the constraints as manifests; a constraint with a variable is `Incomplete_packed_module`.
       A type of it that leaves the `let module` is 120's error.
@@ -16986,10 +16991,10 @@ were put to OCaml. Code: `src/tc/instance.rs` (290 to 294), `walk/{modtype,funct
 | Part | Each |
 |---|---:|
 | an instance; a type of it named; a value named, with owned types | 100; 250; 200 and 25 a node |
-| an application of a path made before | 120 |
+| an application of a path made before, without its inclusion (below) | 120 |
 | a member bound by `include` | 60 |
 
-**Steps** at 1,000 and 10,000: applications of one functor; `include` in a chain (each binds what it brings: the sum of the sizes, as in OCaml); one item used of a large signature; aliases of instances of aliases; module types nested; `with` in a chain (n * m, as in OCaml);
+**Steps** at 1,000 and 10,000: n applications of one functor whose parameter has m items (n * m: each compares the argument again, also `F(A)` a second time, because a deprecated item warns at each); `include` in a chain (each binds what it brings: the sum of the sizes, as in OCaml); one item used of a large signature; aliases of instances of aliases; module types nested; `with` in a chain (n * m, as in OCaml);
 a package used n times; modules of a group side by side.
 
 **Wrong bodies the tests must catch**: `New` for `Same` and the reverse; an application not found again; aliases not followed in its key; the scope of the functor alone; an outer prototype not looked for; a weak variable copied; `contains_type` false for a module type in the result;
