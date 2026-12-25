@@ -151,6 +151,7 @@ impl<'a> Walker<'a> {
         below: ExprIdx,
         walk: Walk,
     ) -> Result<Flow, Stop> {
+        self.w.rows.unbridged = true;
         let member = self.exception(declared)?;
         self.push_frame(node, FrameKind::LetException, walk);
         self.w.frames.last_mut().expect("just pushed").state = member;

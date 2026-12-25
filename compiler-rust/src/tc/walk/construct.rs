@@ -105,6 +105,7 @@ impl<'a> Walker<'a> {
         entries: &'a [DictEntry],
         walk: Walk,
     ) -> Result<Flow, Stop> {
+        self.w.rows.unbridged = true;
         let types = self.enter_container(node, DICT, walk)?;
         for entry in entries {
             let ty = match entry {
@@ -129,6 +130,7 @@ impl<'a> Walker<'a> {
         elements: &'a [SpreadElement],
         walk: Walk,
     ) -> Result<Flow, Stop> {
+        self.w.rows.unbridged = true;
         let container = match kind {
             SpreadKind::Spread_array => ARRAY,
             SpreadKind::Spread_list => LIST,

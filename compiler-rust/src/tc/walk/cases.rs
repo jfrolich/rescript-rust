@@ -124,6 +124,7 @@ impl<'a> Walker<'a> {
     /// `Pexp_try` (compiler/ml/typecore.ml:2909-2940): the body, the handlers, then
     /// `finally`. So the body says what the handlers are to be.
     pub(super) fn enter_try(&mut self, node: ExprIdx, body: ExprIdx, walk: Walk) -> Flow {
+        self.w.rows.unbridged = true;
         self.push_frame(node, FrameKind::Try, walk);
         self.child(body, walk.expect(walk.expected))
     }
@@ -245,6 +246,7 @@ impl<'a> Walker<'a> {
         self.w.values[base + POOLED] = first;
         self.match_patterns(cases, run, matched)?;
         if run == Run::Values {
+            self.w.rows.unbridged = true;
             // The row after the values says where the exceptions start.
             self.w.cases.push(Case {
                 pat: NONE,

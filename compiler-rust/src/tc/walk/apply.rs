@@ -157,7 +157,7 @@ impl<'a> Walker<'a> {
         self.unify_exp(node, Ty(head.a), expected)
     }
 
-    /// A call whose arguments are not one per parameter in order. `throw` with a
+    /// A call with a [`CallRow`]. `throw` with a
     /// parameter besides the exception is no `throw` to `is_nonexpansive`
     /// (compiler/ml/typecore.ml:2119-2129), nor such an `ignore` one to `is_ignore`
     /// (2493). The rules of JSX are about the first two parameters: a function of a
@@ -174,7 +174,7 @@ impl<'a> Walker<'a> {
             self.w.values[base + 2] = 0;
         }
         let words = &self.w.rows.call_args[row.first as usize..][..2 * row.len as usize];
-        let places = words.chunks(2).map(|entry| entry[0]);
+        let places = words.chunks(2).map(|entry| entry[0] & !WRAPPED);
         if apply.transformed_jsx && !places.take(2).eq([0, 1]) {
             return Err(Stop::Declined(Declined::Jsx));
         }
@@ -302,7 +302,7 @@ impl<'a> Walker<'a> {
 
     /// Each parameter of `arrow`, in order, with the first argument of its label
     /// that has none (compiler/ml/typecore.ml:4549-4650): the slots of the frame, and
-    /// a [`CallRow`] when that is not every argument in its place.
+    /// a [`CallRow`] when that is not every argument as written in its place.
     ///
     /// A parameter without an argument is `None` when it is optional and the
     /// call is total or has another argument without a label; else the call
@@ -369,7 +369,7 @@ impl<'a> Walker<'a> {
                 }
                 OMITTED
             };
-            in_place &= place & !WRAPPED == at;
+            in_place &= place == at;
             self.w.rows.call_args.extend([place, param.label]);
         }
         let entries = (self.w.rows.call_args.len() - words) / 2;

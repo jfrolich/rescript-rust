@@ -103,6 +103,7 @@ impl<'a> Walker<'a> {
     /// does nothing when it is made (`internal.expansive`, whose name says the
     /// opposite, compiler/ml/typecore.ml:2037). One node at most.
     pub(super) fn raw(&mut self, node: ExprIdx, function: bool, walk: Walk) -> Flow {
+        self.w.rows.unbridged = true;
         let ty = match walk.expected.0 {
             NONE => variable(&mut self.annot.c.g),
             _ => self.instance_of(walk.expected),

@@ -20,6 +20,7 @@ impl<'a> Walker<'a> {
     /// without such a unit that is an error at `loc`, where the call stands. A module
     /// of the program by that name declines. `Scopes::lookup_path` of one component.
     fn promise_unit(&mut self, loc: u32) -> Result<(), Stop> {
+        self.w.rows.unbridged = true;
         let annot = &mut self.annot;
         let name = [Name(annot.st.promise_unit)];
         let modules = &mut annot.st.modules;

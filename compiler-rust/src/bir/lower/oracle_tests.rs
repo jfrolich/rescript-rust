@@ -108,6 +108,8 @@ fn compare_oracle(mut arena: LamArena, root: Lam, resolver: Option<&crate::js_ir
             compiler.check_div_by_zero = checks;
             compiler.awaited_units = crate::lambda::lam_compile_main::awaited_units(&arena, root);
             let compiled = compiler.bir_lower_oracle(&mut arena, root, cx.cont, target);
+            let expected_error = compiler.take_diagnostic().map(|error| error.message);
+            assert_eq!(lowered.error.map(|(_, error)| error.message()), expected_error, "the first error, context {cx:?}");
             use crate::lambda::lam_compile::OutputFinished;
             let expected_finished = match compiled.finished {
                 OutputFinished::True => Finished::True,
@@ -3466,4 +3468,93 @@ fn an_unused_value_leaves_what_it_leaves_in_ocaml() {
     let value = a.seq_raw(head, last);
     let root = call(&mut a, "h", &[value]);
     assert_eq!(effect_text(a, root), "h((c() ? (f(), undefined) : undefined, g()));");
+}
+
+#[test]
+fn the_first_error_is_the_legacy_one() {
+    use crate::lambda::{ApInfo, LamLoc, SwitchDispatch, SwitchKey, lam_primitive::Primitive};
+    // OCaml stops at the first error it compiles, so of two in one term the
+    // order of lowering decides which is reported. `compare` compares the
+    // errors in every context.
+    fn import(a: &mut LamArena) -> Lam {
+        // No resolver finds the module.
+        let source = crate::lambda::lam_primitive::ImportSource::ImportModule { module_: Ident::create_persistent("Other"), path: vec!["Inner".into(), "value".into()] };
+        a.prim_raw(Primitive::Pimport(Box::new(source)), &[], LamLoc::NONE)
+    }
+    fn has(a: &mut LamArena) -> Lam {
+        let dict = a.var(Ident::new("dict", 30, IdentFlags::NONE));
+        a.prim_raw(Primitive::PdictHas, &[dict], LamLoc::NONE)
+    }
+    let id = |name: &str, stamp| Ident::new(name, stamp, IdentFlags::NONE);
+    type Form<'a> = dyn Fn(&mut LamArena, Lam, Lam) -> Lam + 'a;
+    let forms: &[(&str, &Form<'_>)] = &[
+        ("sequence", &|a, x, y| a.seq_raw(x, y)),
+        ("declaration", &|a, x, y| a.let_(LetKind::Strict, id("b", 31), x, y)),
+        ("alias", &|a, x, y| a.let_(LetKind::Alias, id("b", 31), x, y)),
+        ("mutable", &|a, x, y| a.let_(LetKind::Variable, id("b", 31), x, y)),
+        ("arguments", &|a, x, y| { let f = a.var(id("f", 32)); a.apply_raw(f, &[x, y], ApInfo { loc: LamLoc::NONE }) }),
+        ("callee", &|a, x, y| a.apply_raw(x, &[y], ApInfo { loc: LamLoc::NONE })),
+        ("block", &|a, x, y| a.prim_raw(Primitive::Pmakeblock(crate::lambda::TagInfo::Tuple, crate::lambda::lam_primitive::Mutable::Immutable), &[x, y], LamLoc::NONE)),
+        ("comparison", &|a, x, y| a.prim_raw(Primitive::Pjscomp(crate::lambda::Comparison::Eq), &[x, y], LamLoc::NONE)),
+        ("and", &|a, x, y| a.prim_raw(Primitive::Psequand, &[x, y], LamLoc::NONE)),
+        ("or", &|a, x, y| a.prim_raw(Primitive::Psequor, &[x, y], LamLoc::NONE)),
+        ("test and branch", &|a, x, y| { let z = a.const_(C::JsTrue); a.if_raw(x, y, z) }),
+        ("test and other branch", &|a, x, y| { let z = a.const_(C::JsTrue); a.if_raw(x, z, y) }),
+        ("branches", &|a, x, y| { let c = a.var(id("c", 33)); a.if_raw(c, x, y) }),
+        ("branches with statements", &|a, x, y| {
+            let c = a.var(id("c", 33));
+            let f = a.var(id("f", 32));
+            let call = a.apply_raw(f, &[], ApInfo { loc: LamLoc::NONE });
+            let x = a.let_(LetKind::Strict, id("b", 31), call, x);
+            a.if_raw(c, x, y)
+        }),
+        ("while", &|a, x, y| a.while_(x, y)),
+        ("bounds of a loop", &|a, x, y| { let z = a.const_(C::JsTrue); a.for_(id("i", 36), x, y, crate::lambda::DirectionFlag::Upto, z) }),
+        ("bound and body of a loop", &|a, x, y| { let z = a.const_(C::Int { i: 1, comment: None }); a.for_(id("i", 36), z, x, crate::lambda::DirectionFlag::Upto, y) }),
+        ("for of", &|a, x, y| a.for_of(id("i", 36), x, y)),
+        ("cases", &|a, x, y| {
+            let c = a.var(id("c", 33));
+            let actions = a.add_list(&[x, y]);
+            let info = a.add_switch(true, (0..2).map(SwitchKey::Int), false, std::iter::empty(), false, SwitchDispatch::Direct);
+            a.switch_raw(c, actions, info)
+        }),
+        ("string cases", &|a, x, y| { let c = a.var(id("c", 33)); a.string_switch(c, &[("k", x)], Some(y)) }),
+        ("string scrutinee", &|a, x, y| { let z = a.const_(C::JsTrue); a.string_switch(x, &[("k", y)], Some(z)) }),
+        ("handler", &|a, x, y| a.try_(x, id("e", 34), y)),
+        ("catch", &|a, x, y| {
+            let c = a.var(id("c", 33));
+            let exit = a.static_raise(1, &[]);
+            let body = a.if_raw(c, exit, x);
+            a.static_catch(body, 1, &[], y)
+        }),
+        ("function", &|a, x, y| { let f = a.function_(0, &[], x, Default::default(), LamLoc::NONE); a.seq_raw(f, y) }),
+        ("recursive", &|a, x, y| {
+            let x = a.function_(0, &[], x, Default::default(), LamLoc::NONE);
+            let y = a.function_(0, &[], y, Default::default(), LamLoc::NONE);
+            let end = a.var(id("f", 32));
+            a.letrec(&[(id("f", 32), x), (id("g", 35), y)], end)
+        }),
+        ("dropped value", &|a, x, y| { let x = a.prim_raw(Primitive::Pignore, &[x], LamLoc::NONE); a.seq_raw(x, y) }),
+    ];
+    for (name, form) in forms {
+        println!("{name}");
+        for flipped in [false, true] {
+            let mut a = LamArena::new();
+            let (x, y) = if flipped { (has(&mut a), import(&mut a)) } else { (import(&mut a), has(&mut a)) };
+            let root = form(&mut a, x, y);
+            compare(a, root);
+        }
+    }
+}
+
+#[test]
+fn a_function_of_more_than_65535_parameters_is_lowered() {
+    let count = usize::from(u16::MAX) + 2;
+    let params: Vec<_> = (0..count).map(|i| Ident::new("p", 100 + i as i32, IdentFlags::NONE)).collect();
+    let mut a = LamArena::new();
+    let body = a.var(params[count - 1]);
+    let function = a.function_(count as i32, &params, body, Default::default(), crate::lambda::LamLoc::NONE);
+    let input = bridge::import_for_lowering(&a, function).unwrap().into_imported();
+    let View::Fun { header, .. } = input.arena.view(input.root) else { panic!("a function") };
+    assert_eq!(input.arena.function(header).params.iter().count(), count);
 }

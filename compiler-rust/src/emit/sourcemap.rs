@@ -31,9 +31,24 @@ pub struct Options<'a> {
     pub locations: Arc<LamLocTable>,
 }
 
+/// The tokens that several located nodes begin with, or whose node begins
+/// before them. Their synthetic rows follow those of `Spans::rows`.
+#[derive(Default)]
+struct Joined {
+    /// Where the marks of a token end; they begin where those before it end.
+    ends: Vec<u32>,
+    /// A position, and the columns from it to the token, below zero when it is
+    /// behind the start of the token.
+    marks: Vec<(LamLoc, i32)>,
+}
+
 pub(super) struct Spans {
     locations: Arc<LamLocTable>,
     rows: RefCell<Vec<LamLoc>>,
+    joined: RefCell<Joined>,
+    /// Which synthetic rows have their token: `oxc_codegen` maps the `{` of a
+    /// `switch` with the span of its keyword again.
+    given: RefCell<Vec<bool>>,
     default_source: PathBuf,
     columns: RefCell<HashMap<StrIdx, Option<Vec<usize>>>>,
     #[cfg(test)]
@@ -44,6 +59,8 @@ impl Spans {
         Self {
             locations,
             rows: RefCell::new(Vec::new()),
+            joined: RefCell::default(),
+            given: RefCell::default(),
             default_source: default_source.into(),
             columns: RefCell::new(HashMap::new()),
             #[cfg(test)]
@@ -64,14 +81,55 @@ impl Spans {
         let start = u32::try_from(rows.len())
             .ok()
             .and_then(|n| n.checked_mul(3))
-            .filter(|n| *n <= u32::MAX - 3)
+            .filter(|n| *n <= u32::MAX / 3 - 3)
             .ok_or(Unsupported("source map: span capacity"))?;
         rows.push(loc.expect("located mapping"));
         Ok(Span::new(start, start + 2))
     }
-    pub fn source_text(&self) -> String {
-        "  \n".repeat(self.rows.borrow().len())
+    /// The span of a token that is `at` columns behind the start of what
+    /// begins with it, for the nodes `chain` that do, from the outermost: the
+    /// span of each and its own column from that start. A span is in at most one
+    /// chain, so with [`Spans::again`] there are at most three rows a node,
+    /// which [`Spans::span`] leaves room for. O(nodes).
+    pub fn join(&self, chain: &[(Span, i32)], at: i32) -> Span {
+        if let [(span, start)] = *chain
+            && start == at
+        {
+            return span;
+        }
+        let rows = self.rows.borrow();
+        let mut joined = self.joined.borrow_mut();
+        joined.marks.extend(chain.iter().map(|(span, start)| (rows[span.start as usize / 3], at - start)));
+        let end = joined.marks.len() as u32;
+        joined.ends.push(end);
+        let start = (rows.len() + joined.ends.len() - 1) as u32 * 3;
+        Span::new(start, start + 2)
     }
+    /// Whether two spans of [`Spans::span`] have one position. O(1).
+    pub fn is_one(&self, left: Span, right: Span) -> bool {
+        let rows = self.rows.borrow();
+        left == right
+            || left != SPAN
+                && right != SPAN
+                && rows[left.start as usize / 3] == rows[right.start as usize / 3]
+    }
+    /// Another span of the position `span` has: `oxc_codegen` leaves out a
+    /// mapping whose span is that of the one before. At most once a span, which
+    /// can be in a chain of [`Spans::join`] too. O(1).
+    pub fn again(&self, span: Span) -> Span {
+        let rows = self.rows.borrow();
+        let mut joined = self.joined.borrow_mut();
+        joined.marks.push((rows[span.start as usize / 3], 0));
+        let end = joined.marks.len() as u32;
+        joined.ends.push(end);
+        let start = (rows.len() + joined.ends.len() - 1) as u32 * 3;
+        Span::new(start, start + 2)
+    }
+    pub fn source_text(&self) -> String {
+        "  \n".repeat(self.rows.borrow().len() + self.joined.borrow().ends.len())
+    }
+    /// The mappings of the first token of a span, at its generated position.
+    /// O(its nodes).
     pub fn add_token(
         &self,
         builder: &mut SourceMapBuilder,
@@ -86,10 +144,31 @@ impl Spans {
             return;
         }
         let rows = self.rows.borrow();
-        let Some(handle) = rows.get(line as usize) else {
+        let mut given = self.given.borrow_mut();
+        if given.len() <= line as usize {
+            // All at once: the spans are made before the text is printed. The
+            // source text ends in a line of its own.
+            given.resize(
+                (rows.len() + self.joined.borrow().ends.len()).max(line as usize) + 1,
+                false,
+            );
+        }
+        if std::mem::replace(&mut given[line as usize], true) {
             return;
+        }
+        let Some(index) = (line as usize).checked_sub(rows.len()) else {
+            return self.add_mark(builder, rows[line as usize], generated_line, generated_column);
         };
-        let loc = self.locations.get(*handle).expect("located span").loc_start;
+        let joined = self.joined.borrow();
+        let Some(&end) = joined.ends.get(index) else { return };
+        let start = index.checked_sub(1).map_or(0, |before| joined.ends[before]);
+        for &(handle, columns) in &joined.marks[start as usize..end as usize] {
+            let column = generated_column as i64 - i64::from(columns);
+            self.add_mark(builder, handle, generated_line, usize::try_from(column).expect("a node begins on the line of its first token"));
+        }
+    }
+    fn add_mark(&self, builder: &mut SourceMapBuilder, handle: LamLoc, generated_line: usize, generated_column: usize) {
+        let loc = self.locations.get(handle).expect("located span").loc_start;
         let mut columns = self.columns.borrow_mut();
         let index = columns.entry(loc.file_name).or_insert_with(|| {
             let file = self

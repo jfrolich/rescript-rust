@@ -1,0 +1,11 @@
+We've found a bug for you!
+  /.../fixtures/Include_same_name_type/Same_name_type_user.res:3:17
+
+  1 │ module Z = {
+  2 │   include Same_name_type_items.M
+  3 │   let b: bool = x
+  4 │ }
+  5 │ 
+
+  This has type: \"T" (defined as int)
+  But it's expected to have type: bool
