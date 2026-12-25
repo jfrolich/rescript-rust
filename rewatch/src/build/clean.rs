@@ -79,31 +79,25 @@ fn in_process_source_paths(build_state: &BuildCommandState) -> AHashMap<String, 
 
 /// Record this in-process build in each package's database (see
 /// [`build::state_db`]): the sources it compiled, when each module's
-/// JavaScript was confirmed up to date, and the warnings to report again.
-pub fn write_in_process_record(
-    build_state: &BuildCommandState,
-    compiler_info_write: build::CompilerInfoWrite,
-) {
+/// JavaScript was confirmed up to date, and the warnings to report again. A
+/// failed build is recorded too, so every record names the compiler and the
+/// configuration that made it: another one must not go on from it.
+pub fn write_in_process_record(build_state: &BuildCommandState) {
     if build_state.build_run.stopped_at_parse() {
         return;
     }
     let digests = build::incremental::UnitDigests::of_compiled(build_state);
     crate::build::phase_mark("record-digests");
     let compiles = build::incremental::CompileRecords::lock(build_state);
-    // A successful one-shot build records the compiler identity with it
-    // (see `build::CompilerInfoWrite`).
     let source_map_args = build::compiler_info::source_map_args(build_state);
-    let with_compiler_info =
-        compiler_info_write == build::CompilerInfoWrite::WithRecord && build_state.build_run.succeeded();
     build_state
         .packages
         .par_iter()
         .for_each(|(package_name, package)| {
             let mut record =
                 build::incremental::current_record(build_state, &compiles, package_name, &digests);
-            if with_compiler_info
-                && let Some(entries) =
-                    build::compiler_info::recorded_entries(build_state, package, &source_map_args)
+            if let Some(entries) =
+                build::compiler_info::recorded_entries(build_state, package, &source_map_args)
             {
                 for (key, value) in entries {
                     record.meta.insert(key.to_string(), value);
@@ -301,10 +295,10 @@ pub fn read_previous_in_process_build(
     removed
 }
 
-pub fn cleanup_after_build(build_state: &BuildCommandState, compiler_info_write: build::CompilerInfoWrite) {
+pub fn cleanup_after_build(build_state: &BuildCommandState) {
     // Recording a large build encodes and hashes every module it compiled.
     build::pools::with_pool_for(build_state.compiled_modules.len(), || {
-        write_in_process_record(build_state, compiler_info_write)
+        write_in_process_record(build_state)
     });
     crate::build::phase_mark("record-written");
 }

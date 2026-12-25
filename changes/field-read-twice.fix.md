@@ -1,0 +1,1 @@
+- A tuple or record named `param` that several patterns take apart keeps every variable: one for a field that a later pattern reads again was read but not declared.
