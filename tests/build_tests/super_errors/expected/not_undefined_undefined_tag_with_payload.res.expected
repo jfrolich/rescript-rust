@@ -1,0 +1,9 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/not_undefined_undefined_tag_with_payload.res[0m:[2m2:15-24[0m
+
+  1 [2m│[0m type t = | @as(undefined) A(int) | B(int)
+  [1;31m2[0m [2m│[0m @notUndefined [1;31mtype u = t[0m
+  3 [2m│[0m 
+
+  @notUndefined on a type abbreviation must describe an abstract type, or a type with the same annotation. The abbreviated type already has a runtime representation the compiler knows, or can be undefined.

@@ -1,0 +1,1 @@
+- Keep an option wrapped when its type has a constructor with a payload whose tag is `@as(undefined)`, and refuse `@notUndefined` on such a type, as the OCaml compiler does.
