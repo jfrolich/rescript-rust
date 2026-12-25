@@ -6077,44 +6077,6 @@ fn restore_child_self_manifests_from_parent_scope(
     }
 }
 
-/// Apply parent-scope substitutions to an entire child module type.
-///
-/// OCaml's `Subst.modtype` keeps parent-defined type/module paths visible when
-/// descending into a nested module or functor result. A child module type can
-/// therefore reference parent items using bare names (for example
-/// `comparator<key>` inside `Comparable.Make`), and those names must be
-/// rewritten through the enclosing parent module path.
-pub fn substitute_type_paths_in_child_module_type(
-    child_mty: &mut ModuleType,
-    parent_sig: &[SignatureItem],
-    parent_module_path: &Path,
-    ctx: &TypeContext,
-) {
-    // Deep-copy the module type first to avoid modifying shared type expressions
-    // in-place. OCaml's lazy `components_of_module_maker` + `Subst.type_declaration`
-    // naturally deep-copies; we must do it explicitly.
-    *child_mty = crate::types::typecore::copy_lookup_module_type_for_subst(child_mty, ctx);
-    match child_mty {
-        ModuleType::MtySignature(sig) => {
-            substitute_type_paths_in_child_sig(sig, parent_sig, parent_module_path, ctx);
-        }
-        ModuleType::MtyFunctor {
-            param_type, result, ..
-        } => {
-            if let Some(param_type) = param_type.as_mut() {
-                substitute_type_paths_in_child_module_type(
-                    param_type,
-                    parent_sig,
-                    parent_module_path,
-                    ctx,
-                );
-            }
-            substitute_type_paths_in_child_module_type(result, parent_sig, parent_module_path, ctx);
-        }
-        ModuleType::MtyIdent(_) | ModuleType::MtyAlias(_, _) => {}
-    }
-}
-
 /// Qualify the paths in the type expressions of `sig_items` that name its
 /// own items by `module_path`.
 pub fn substitute_type_paths_in_sig(
