@@ -16427,7 +16427,7 @@ offer_unit_to_checker
     fails on any `tc-left`, counts the units compiled, and compares their JavaScript with the OCaml
     compiler's. A unit accepted and not compiled this way is logged as `tc-kept`, with the reason. Not offered are
     the callers that write a typed tree or give it to a tool, and a compile that reads one
-    (`driver::reads_whole_tree`).
+    (`driver::tree_reader`).
 161. **The worker holds the unit until its rows are read.** `bridge::units::check_unit`
     gets a continuation with the `Checked` and the `Segment`. It ends before
     `finish` starts, so no worker is borrowed while a unit is lowered.
@@ -16506,7 +16506,7 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
 | `matching.rs`, option and untagged tests | the same; the row of a polymorphic variant | patterns |
 | `ConstructorDescription`, `LabelDescription` | kind, position, layout, attributes, optional; no type | constructors, labels, record patterns |
 | coercion to the inferred signature | names and kinds of the items | the unit |
-| gentype, `-dtypedtree`, `typed_trees` | every type | all: the unit takes the old road when asked for one |
+| gentype, `-dtypedtree`, `typed_trees` | every type | all: the unit takes the old road when asked for one. GenType asks only for the units of the build's plan (`plan_gentype`): the annotated ones and those they reach |
 
 *Environment.* The lowering asks an `Env` for two things: the declaration of a type path
 (expansion, layouts, `value_shape`) and where a module path leads.
@@ -16895,10 +16895,10 @@ obligation.
   `@spice.decode`, which it refuses: decline as `PrivateType`. The conditions are there
   (`first_member` of a built label, `constructor_obligation`), untested for a type of the unit. The slice that takes private
   types: `a_codec_of_a_private_type_waits_for_private_types` fails then and says what is to come.
-- *A name of the library declared in the unit itself*: a local module `Spice`, `JSON`, `Option` or `Array`, one that comes by
-  an `open` or an `include`, and a functor's parameter of that name. They decline as `Module`, `Open`, `Include` or
-  `ModuleType`, so no plan is judged there yet. The programs of `CONDITIONS` cover the same through a unit that is
-  opened. The slice of modules repeats them inside the unit, plan against general form against today's checker.
+- *A name of the library that comes by an `include`*, or is a functor's parameter: `Spice`, `JSON`, `Option` or `Array`.
+  They decline as `Include` or `ModuleType`, so no plan is judged there yet. One that the unit declares in a module, by an
+  alias or by an `open` is judged: `a_unit_that_replaces_a_part_of_the_library`, plan against general form against today's
+  checker. The slices of `include` and functors add their programs to its table.
 
 **Unsure.** (1) Whether a member of another unit found by a path has the spelling of the alias in the instance as
 today's checker prints it; the printed types decide. (2) Whether `Walker::label` and today's `label_access` agree when the
