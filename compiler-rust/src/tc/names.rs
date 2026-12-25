@@ -21,9 +21,10 @@
 
 use super::name_table::Name;
 use super::scope::{
-    ARMED_MATCH, ARMED_OPEN, Binder, BinderKind, DEPRECATED, Found, GroupUse, IMPORTED, Key,
-    MEMBER_DEPRECATED, NONE, Namespace, OPEN_OVERRIDE, OPEN_USED, POSITIVE, PathStep, Resolved,
-    ResolvedKind, Scopes, ShadowNote, TableId, UNIT_MASK, USED, UnitSource, WarningKind,
+    ARMED_IGNORED, ARMED_MATCH, ARMED_OPEN, Binder, BinderKind, DEPRECATED, Found, GroupUse,
+    IMPORTED, Key, MEMBER_DEPRECATED, NONE, Namespace, OPEN_OVERRIDE, OPEN_USED, POSITIVE,
+    PathStep, Resolved, ResolvedKind, Scopes, ShadowNote, TableId, UNIT_MASK, USED, UnitSource,
+    WarningKind,
 };
 use super::segment::{
     ExportKind, FUNCTOR_SCOPE, ModuleTypeRow, PathRow, SignatureKind, UNIT_SCOPE,
@@ -882,6 +883,13 @@ impl Scopes {
         self.armed.push(row | ARMED_MATCH);
     }
 
+    /// O(1): the same for an argument of `ignore`, row `row` of
+    /// `WalkState::ignored`.
+    pub fn arm_ignored(&mut self, row: u32) {
+        self.warning_sets.arm(self.armed.len() as u32);
+        self.armed.push(row | ARMED_IGNORED);
+    }
+
     /// O(1): the length of `armed`, for [`Scopes::disarm`].
     pub fn armed_mark(&self) -> u32 {
         self.armed.len() as u32
@@ -1219,7 +1227,8 @@ impl Scopes {
     }
 
     /// [`Scopes::finish`] of one entry that is a binder or an open; the walk
-    /// checks a match ([`ARMED_MATCH`]) itself. 1 step.
+    /// checks a match ([`ARMED_MATCH`]) and an argument of `ignore`
+    /// ([`ARMED_IGNORED`]) itself. 1 step.
     pub fn finish_entry(&mut self, entry: u32) {
         #[cfg(test)]
         super::steps::tick();
@@ -1231,15 +1240,31 @@ impl Scopes {
             }
             return;
         }
-        debug_assert_eq!(entry & ARMED_MATCH, 0, "the walk checks a match");
+        debug_assert_eq!(entry & (ARMED_MATCH | ARMED_IGNORED), 0, "the walk's own");
         // Only what builds a constructor uses it (`cu_positive`, compiler/ml/
         // env.ml:1826); a pattern and a private type change the text. Every other
         // binder has only `USED`.
         let used = self.binders.used[entry as usize];
-        if used & (USED | POSITIVE) == 0 {
+        if used & (USED | POSITIVE) == 0 && !self.unused_by_name(entry) {
             let loc = self.binders.loc[entry as usize];
             self.warn(WarningKind::Unused, loc, entry, 0);
         }
+    }
+
+    /// O(1): a variable whose name starts with `_` or `#` may be unused
+    /// (compiler/ml/env.ml:1782, typecore.ml:5045).
+    fn unused_by_name(&self, binder: u32) -> bool {
+        let at = binder as usize;
+        matches!(
+            self.binders.kind[at],
+            BinderKind::Let | BinderKind::Variable | BinderKind::Alias
+        ) && matches!(
+            self.names
+                .text(Key(self.binders.key[at]).name())
+                .as_bytes()
+                .first(),
+            None | Some(b'_' | b'#')
+        )
     }
 
     // ----- R4g: reads of other units -----

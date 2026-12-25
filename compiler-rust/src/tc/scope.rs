@@ -521,6 +521,10 @@ pub enum WarningKind {
     /// Warning 43, raised by the walk at an argument given with `?` to a
     /// parameter that is not optional; `a` is its label.
     NonoptionalLabel,
+    /// Warning 5, raised by the walk at the argument of `ignore` that is a
+    /// function: in a partial application at once, else when its type was a variable
+    /// and is a function at the end of the unit.
+    PartialApplication,
     // Raised by the walk at constructors, records and their patterns. (R5b-2)
     /// Warning 3 for a constructor. `a`: its member row.
     DeprecatedMember,
@@ -566,8 +570,12 @@ pub struct GroupUse {
 /// `Scopes::armed` bit of an entry that is an open's index, not a binder.
 pub const ARMED_OPEN: u32 = 1 << 31;
 /// `Scopes::armed` bit of an entry that is a row of `WalkState::delayed`: a
-/// match whose cases are checked at the end. A binder is below it. (R5b)
+/// match whose cases are checked at the end. A binder is below
+/// [`ARMED_IGNORED`]. (R5b)
 pub const ARMED_MATCH: u32 = 1 << 30;
+/// `Scopes::armed` bit of an entry that is a row of `WalkState::ignored`, when
+/// the two above are not set.
+pub const ARMED_IGNORED: u32 = 1 << 29;
 
 /// Everything about names for one worker. One value per worker; a unit
 /// starts with [`Scopes::reset`].

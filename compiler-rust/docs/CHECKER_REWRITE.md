@@ -15410,16 +15410,32 @@ or at the end of the unit (`check_delayed`), after the errors of its signature
     props is `Jsx_unboxed_props` (2523). The parser made calls and records of the
     rest.
 
-*Built:* 102 to 106, `%component_identity` and `%raise` (2119-2129), whose call is as
-expansive as its arguments. The function side of labels is R5b-1's.
+*Built:* 102 to 109. The function side of labels is R5b-1's.
 
-A call of a unified operator, `%ignore` or `Primitive_promise.unsafe_async`
-declines (`Declined::CalleeRule`) until its rule
-is built: the type it is declared with accepts what OCaml refuses
-(`true + false`). Which rule a value has is a byte beside its scheme, written at
-the declaration of an external of the unit and at the first use of a value of
-another one, and eight bits of the answer for the callee, which braces pass on
-(`walk/rules.rs`).
+**Rules by the callee** (`walk/rules.rs`). Which rule a value has is a byte beside
+its scheme, written at the declaration of an external of the unit and at the first
+use of a value of another one, and eight bits of the answer for the callee, which
+braces pass on. An operator is a frame of its own (`walk/operators.rs`).
+`%raise` and `%component_identity` change only what is expansive (2068, 2119),
+`Primitive_promise.unsafe_async` unifies its result with the type expected before
+the argument is typed (2816). In JSX the first argument is walked with
+`JSX_COMPONENT`, for the error of a module without `make` (2637).
+
+**An operand is typed once** (107). Where OCaml's second typing could differ:
+
+| What | Here |
+|---|---|
+| place of a clash | a clash is told by the head of the type; then the operand is typed again with the type expected, and that walk ends in the error, so it is one a unit |
+| a constructor or label chosen by the expected type | a base type has none; an operand that could be typed only so would decline (`Declined::CalleeRule`), and none is known |
+| labels, optional arguments | the first typing has made the function's type, the second finds it |
+| warnings | once and not twice (CHECKER_DEPARTURES.md, N-3) |
+| the left type read before the right operand is typed | read after (N-2) |
+
+20,000 units with operators over each base type, abbreviations, annotations,
+variables and wrong operands: all have OCaml's verdict (2,937 accepted), and the
+first error has OCaml's place, but for `Abstract_wrong_label`, whose place the
+reporter makes. Steps are linear to the right, to the left, through
+calls, functions, blocks and branches, and for an error at either end.
 
 OCaml was asked for each; `f` gets its type from the first call.
 

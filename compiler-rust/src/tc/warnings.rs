@@ -136,6 +136,7 @@ impl Scopes {
     pub fn warning_number(&self, kind: WarningKind, a: u32, b: u32) -> u8 {
         match kind {
             WarningKind::Deprecated | WarningKind::DeprecatedMember => 3,
+            WarningKind::PartialApplication => 5,
             WarningKind::MissingFields => 9,
             WarningKind::UnusedArgument => 20,
             WarningKind::Preprocessor => 22,

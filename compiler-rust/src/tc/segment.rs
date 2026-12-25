@@ -100,6 +100,8 @@ pub struct Segment {
 pub(crate) const DECL_PRIVATE: u8 = 1;
 /// [`TypeDecl::flags`]: `type_immediate`.
 pub(crate) const DECL_IMMEDIATE: u8 = 2;
+/// [`TypeDecl::flags`]: `type_representation = Unboxed`.
+pub(crate) const DECL_UNBOXED: u8 = 4;
 
 impl Segment {
     /// O(length), no allocation: string `index` of the string pool. Names are

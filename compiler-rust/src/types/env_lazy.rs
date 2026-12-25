@@ -2697,7 +2697,7 @@ impl StoredModuleComponents {
                 ctx,
             );
             if let Some(enclosing) = &self.parent_context {
-                crate::cmi::enclosing_names::qualify_enclosing_names_of_result(
+                crate::cmi::enclosing_names::qualify_enclosing_names_around(
                     &mut result,
                     enclosing,
                     ctx,
