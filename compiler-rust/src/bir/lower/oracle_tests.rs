@@ -2282,15 +2282,16 @@ fn a_dispatch_function_whose_scrutinee_reads_a_local_reaches_the_adoption() {
 fn the_naming_log_agrees_on_a_function_the_printer_eta_reduces() {
     // `let f = x => Other.g(x)` with `g` of arity 1 prints as
     // `let f = Other.g`: neither side names `x`, which still has a reference.
-    // With another arity the function stays, and `x` has a name.
+    // With another arity the function stays, and `x` has a name. Of a function
+    // that returns one, the first number counts.
     // Reduced from `inventory_tests::pintmax`
     // (`let unit = (arg0, arg1) => Primitive_int.max(arg0, arg1)`).
     use crate::lambda::{FieldDbgInfo, LamLoc, lam_arity::Arity, lam_primitive::Primitive};
-    for (arity, names) in [(1, 2), (2, 3)] {
+    for (arity, names) in [(vec![1], 2), (vec![2], 3), (vec![1, 2], 2), (vec![2, 1], 3)] {
         let mut a = LamArena::new();
         let (f, x) = (Ident::new("f", 1, IdentFlags::NONE), Ident::new("x", 2, IdentFlags::NONE));
         let resolver = crate::js_ir::ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
-        let arity = crate::cmi::persistent_env::CmjExportArity::Single(Arity::info(vec![arity], false));
+        let arity = crate::cmi::persistent_env::CmjExportArity::Single(Arity::info(arity, false));
         resolver.set_bir_test_export("Other", "g", arity, None);
         let other = a.global_module(Ident::create_persistent("Other"));
         let field = Primitive::Pfield(0, FieldDbgInfo::Module { name: crate::name::Name::new("g") });
