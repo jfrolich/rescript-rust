@@ -5467,6 +5467,32 @@ fn unify_pattern_types(
     }
 }
 
+/// `unify_head_only` (typecore.ml:1285-1292): the expected type of a GADT
+/// constructor is the constructor's type, whatever the arguments. The
+/// unification that adds equations would make an abstract type equal to it.
+///
+/// Cost: a type node and a variable per parameter, and the unification of two
+/// types whose heads agree.
+fn unify_head_only(
+    tctx: &mut TypeCheckContext<'_>,
+    env: &Env,
+    loc: LocIdx,
+    expected_ty: TypeExprRef,
+    cstr: &crate::types::ConstructorDescription,
+) -> TypeCoreResult<()> {
+    let ctx = tctx.type_ctx;
+    let TypeDesc::Tconstr { path, args, .. } = *ctx.get_desc(ctx.repr(cstr.cstr_res)) else {
+        unreachable!("the result of a constructor is a type constructor");
+    };
+    let args = ctx.type_list(args).iter().map(|_| ctx.new_var(None)).collect();
+    let head = ctx.new_constr(path, args);
+    let pattern_env = tctx.unify_state.env().unwrap_or(env);
+    if let Some(decl) = crate::types::ctype::lookup_type_decl_for_path(ctx, pattern_env, &path) {
+        crate::types::ctype::enforce_constraints(ctx, pattern_env, head, &decl);
+    }
+    unify_pattern_types(tctx, loc, head, expected_ty)
+}
+
 /// Add the local constraints (GADT equations) of `from` that `env` lacks.
 /// Returns whether any were added.
 fn add_missing_local_constraints(env: &mut Env, from: &Env) -> bool {
@@ -6261,6 +6287,9 @@ fn type_pattern_construct(
     )?;
     if !allow_existentials && !cstr_desc.cstr_existentials.is_empty() {
         return Err(TypeCoreError::UnexpectedExistential { loc });
+    }
+    if cstr_desc.cstr_generalized {
+        unify_head_only(tctx, env, loc, expected_ty, &cstr_desc)?;
     }
 
     // typecore.ml Ppat_construct: resolve the syntactic argument grouping
