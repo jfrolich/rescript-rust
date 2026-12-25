@@ -80,7 +80,7 @@
 //! | `own` | T6u | `Bir::detach` of the row when it has a parent: the link to its block is cut and its use weight pinned; nothing for a row without a parent; no step |
 //! | `set_body_adopting` | T6u | the block that is list `index` written again over the pool list given, as `set_body`; then `Bir::adopt_block_list`: each entry without a parent gets the block as its parent (its uses recounted when it carries another weight than the block's slot), and the block is `repair`ed; one step and one per entry adopted |
 //! | `set_literal_body_adopting` | T6u | the same for the `SBlock` that is the `body` of the `JFun` of the header |
-//! | `effect_free` | T6q | the read `export.rs::has_toplevel_effect` made of a statement that is not a declaration row: a work stack (`Rows::work`) of the node's children for a compound statement, the `STRICT` flag of the value of `SExp` and `SReturn` and of every expression below a compound statement, `false` at `SThrow`, `SDebugger`, a jump, `SDecl`, `SRest`, `SForOf`, `SForAwaitOf`; one step per node read |
+//! | `effect_free` | T6q | the read `export.rs::has_toplevel_effect` made of a statement that is not a declaration row: a work stack (`Rows::work`) of the node's children for a compound statement, the `STRICT` flag of the value of `SExp` and `SReturn` and of every expression below a compound statement, `false` at `SThrow`, `SDebugger`, a jump, `SRest`, `SForOf`, `SForAwaitOf`, and at an `SDecl` whose variable is not `gone`; one step per node read |
 //! | `release_stmt` | T6n | `Bir::release`; one step per node it frees |
 //! | `take_if` | T6n | of an `SIf`: `Bir::detach` of `condition`, `then_` and of `else_` when there is one, `Bir::release` of the statement; one step |
 //!
@@ -741,7 +741,7 @@ impl JsStmt for Rows {
         let View::SRest { info, .. } = a.view(s.0) else { panic!("not a record rest") };
         info
     }
-    fn effect_free(&mut self, a: &Pools, s: &S) -> bool {
+    fn effect_free(&mut self, a: &Pools, s: &S, gone: impl Fn(&Pools, VarId) -> bool) -> bool {
         let mut work = std::mem::take(&mut self.work);
         debug_assert!(work.is_empty());
         work.push(s.0);
@@ -760,11 +760,11 @@ impl JsStmt for Rows {
                     a.view(node).children_into(&mut work);
                     true
                 }
+                View::SDecl { var, .. } => gone(a, var),
                 View::SThrow { .. }
                 | View::SDebugger
                 | View::SBreak { .. }
                 | View::SContinue { .. }
-                | View::SDecl { .. }
                 | View::SRest { .. }
                 | View::SForOf { .. }
                 | View::SForAwaitOf { .. } => false,
