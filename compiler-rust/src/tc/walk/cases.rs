@@ -6,6 +6,7 @@ use super::super::exhaust::{self, Case, DelayedMatch, Partial};
 use super::super::graph::{GENERIC, NONE, Ty};
 use super::super::pattern::{constructor, is_var};
 use super::super::scope::{BinderKind, USED};
+use super::super::unify::Checker;
 use super::{Flow, FrameKind, NONEXPANSIVE, Typed, Walk, Walker};
 use crate::parse_arena::{ExprIdx, PatIdx};
 use crate::parser::ast;
@@ -62,7 +63,7 @@ impl<'a> Walker<'a> {
             self.annot.c.generalize(child.ty);
             let first = self.w.cases.len() as u32;
             self.w.values.extend_from_slice(&[
-                child.flags,
+                child.flags & NONEXPANSIVE,
                 child.ty.0,
                 open.walk.expected.0,
                 first,
@@ -98,7 +99,8 @@ impl<'a> Walker<'a> {
     /// variable (4872) changes no level that is read again and is left out.
     ///
     /// Cost: 1 step a case and [`Walker::pattern`]; a unification a case and an
-    /// instance when the type is generic; the generalization of each row.
+    /// instance when the type is generic, each quadratic in the DEPTH of the type
+    /// (`Checker::occur` once a pair, as in OCaml); the generalization of each row.
     fn match_patterns(&mut self, cases: &[ast::Case], matched: Ty) -> Result<(), Stop> {
         let generic = self.node_of(matched).level == GENERIC;
         let propagate = generic || !self.one_variable(cases);
@@ -119,7 +121,7 @@ impl<'a> Walker<'a> {
             self.arm_variables(mark);
             let end = self.w.variables.len() as u32;
             self.w.values.push(end);
-            let loc = self.annot.arena.get_pat(case.pc_lhs).ppat_loc.0;
+            let loc = self.w.pats.locs[pat as usize];
             self.w.cases.push(Case {
                 pat,
                 guard: NONE,
@@ -136,6 +138,8 @@ impl<'a> Walker<'a> {
                 self.unify_pat(case.pc_lhs, ty, one)?;
             }
         }
+        let forced = self.annot.force();
+        self.annotated(forced)?;
         if generic {
             let instance = self.instance_of(matched);
             self.unify_pat(cases[0].pc_lhs, one, instance)?;
@@ -170,10 +174,13 @@ impl<'a> Walker<'a> {
         self.annot.c.g.begin_def();
         let rows = self.w.pats.rows.len();
         let expected = self.instance_of(ty);
-        self.pattern(pattern, expected, BinderKind::Variable)?;
+        let pat = self.pattern(pattern, expected, BinderKind::Variable)?;
+        let forced = self.annot.force();
+        self.annotated(forced)?;
         if generic {
             let instance = self.instance_of(ty);
-            self.unify_pat(pattern, expected, instance)?;
+            let own = self.w.pats.rows[pat as usize].ty;
+            self.unify_pat(pattern, own, instance)?;
         }
         self.leave_patterns(rows);
         Ok(())
@@ -252,7 +259,7 @@ impl<'a> Walker<'a> {
 
     /// The two checks of a match at `node` (4911-4934): are all values of `ty`
     /// matched, now; and with `delayed` whether every case is needed, at the end
-    /// of the unit. [`Walker::kept_type`] and `exhaust::check_partial`.
+    /// of the unit. [`kept_type`] and `exhaust::check_partial`.
     pub(super) fn check_cases(
         &mut self,
         node: ExprIdx,
@@ -265,8 +272,14 @@ impl<'a> Walker<'a> {
         if self.w.assume_total {
             return Ok(Partial::Total);
         }
+        if let [only] = self.w.cases[cases.start as usize..cases.end as usize]
+            && only.guard == NONE
+            && self.matches_all(only.pat)
+        {
+            return Ok(Partial::Total);
+        }
         self.annot.c.g.begin_def();
-        let ty = self.kept_type(ty);
+        let ty = kept_type(self.annot.c, ty);
         let loc = self.location(node);
         let partial = exhaust::check_partial(self, ty, loc, cases.clone())?;
         if delayed {
@@ -282,24 +295,24 @@ impl<'a> Walker<'a> {
         self.annot.c.g.end_def();
         Ok(partial)
     }
+}
 
-    /// The type matched as it is now (`Subst.for_saving`, 4908-4913): the check at
-    /// the end of the unit does not see what its variables become later. A type
-    /// without a variable that can be bound is itself. The walks over the
-    /// type.
-    fn kept_type(&mut self, ty: Ty) -> Ty {
-        let c = &mut *self.annot.c;
-        if c.closed_schema(ty) {
-            return ty;
-        }
-        let token = c.g.speculate();
-        let level = std::mem::replace(&mut c.g.level, 0);
-        c.generalize(ty);
-        c.g.level = level;
-        let kept = c.copy(ty);
-        c.restore(token);
-        kept
+/// The type matched as it is now (`Subst.for_saving`,
+/// compiler/ml/typecore.ml:4908-4913): the check at the end of the unit does not see
+/// what its variables become later. A type without a variable that can be bound is
+/// itself, but not while a speculation is open: undone, the type may have variables
+/// again. The walks over the type.
+fn kept_type(c: &mut Checker, ty: Ty) -> Ty {
+    if c.g.speculation_depth == 0 && c.closed_schema([ty]) {
+        return ty;
     }
+    let token = c.g.speculate();
+    let level = std::mem::replace(&mut c.g.level, 0);
+    c.generalize(ty);
+    c.g.level = level;
+    let kept = c.copy(ty);
+    c.restore(token);
+    kept
 }
 
 /// `ExprRow::resolved` of a `switch`: its first case in `WalkState::cases`, and
@@ -308,5 +321,28 @@ pub fn switch_row(first: u32, partial: Partial) -> u32 {
     match partial {
         Partial::Total => first,
         Partial::Partial => first | 1 << 31,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::graph::{Mode, VAR};
+    use super::super::super::r3_tests::{INT, checker, constr_at, var_at};
+    use super::*;
+
+    /// The type a `switch` matched in an attempt that was undone stays what it was,
+    /// for the check at the end of the unit.
+    #[test]
+    fn a_kept_type_outlives_an_attempt() {
+        let c = &mut checker(Mode::Success);
+        let matched = var_at(c, 1);
+        let int = constr_at(c, 1, INT, &[]);
+        let token = c.g.speculate();
+        c.unify(matched, int).unwrap();
+        let kept = kept_type(c, matched);
+        c.restore(token);
+        assert_eq!(c.g.nodes[matched.0 as usize].tag(), VAR);
+        let kept = c.g.repr(kept);
+        assert_eq!(c.g.nodes[kept.0 as usize].a, INT);
     }
 }

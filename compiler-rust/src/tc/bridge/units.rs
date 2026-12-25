@@ -8,9 +8,10 @@ use crate::fast_hash::AHashMap;
 use crate::tc::Stop;
 use crate::tc::scope::UnitSource;
 use crate::tc::segment::Segment;
-use crate::tc::unit::{Unit, Worker};
+use crate::tc::unit::{Items, Unit, Worker};
 use crate::types::context::TypeContext;
 use crate::types::thread_store::build_generation;
+use crate::types::typemod::{deprecated_of_sig, deprecated_of_str};
 use std::cell::RefCell;
 use std::sync::Arc;
 
@@ -84,13 +85,14 @@ impl<F: Fn() -> (TypeContext, PersistentEnv)> UnitSource for EnvUnits<'_, F> {
 /// outer error is a unit that could not be converted, which is a fault of the
 /// bridge and no answer.
 ///
-/// Cost: `Worker::check_unit`; for a unit that names another, one call of `env`,
+/// A unit checked to its end is published. Cost: `Worker::check_unit` and
+/// `Checked::publish`; for a unit that names another, one call of `env`,
 /// whose environment and type context are dropped with the answer; the load of
 /// each unit it names that is not in the registry.
 pub(crate) fn check_unit(
     unit: &Unit<'_>,
     env: impl Fn() -> (TypeContext, PersistentEnv),
-) -> Result<Result<(), Stop>, String> {
+) -> Result<Result<Segment, Stop>, String> {
     let generation = build_generation();
     // Taken out while it is used: a check that panics leaves no worker.
     let mut kept = match KEPT.take() {
@@ -108,7 +110,17 @@ pub(crate) fn check_unit(
         env: None,
         failed: None,
     };
-    let answer = worker.check_unit(unit, &mut units).map(drop);
+    // Where reading it raises, today's checker raises when it publishes
+    // (compiler/ml/typemod.ml:1825): the unit is accepted, and no text of it is
+    // made to compare with.
+    let deprecated = match unit.items {
+        Items::Implementation(items) => deprecated_of_str(unit.arena, items),
+        Items::Interface(items) => deprecated_of_sig(unit.arena, items),
+    };
+    let deprecated = deprecated.unwrap_or_default();
+    let answer = worker
+        .check_unit(unit, &mut units)
+        .map(|mut checked| checked.publish(unit, deprecated.as_deref()));
     let failed = units.failed.take();
     KEPT.set(Some(kept));
     match failed {

@@ -2,7 +2,7 @@
 //! own index (CHECKER_REWRITE.md 10.22, decision 80).
 
 use super::super::graph::{NONE, Ty};
-use crate::parse_arena::{ExprIdx, PatIdx, SHARED_EXPRESSION_BASE};
+use crate::parse_arena::{ExprIdx, ParseArena, PatIdx, SHARED_EXPRESSION_BASE};
 
 /// The row of an expression: 12 bytes, written once when the node is left. A
 /// node that is typed twice writes it twice.
@@ -42,19 +42,56 @@ const NO_PAT: PatRow = PatRow {
     resolved: NONE,
 };
 
+/// A call whose arguments are not one for each parameter in the order written:
+/// 12 bytes. Any other call has none: its arguments are those of the node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct CallRow {
+    pub node: ExprIdx,
+    /// Its entries: a run of pairs of [`Rows::call_args`] from this word on, one
+    /// for each parameter that has an argument, that is `None`, or that a later
+    /// one with an argument follows (`rev_args`,
+    /// compiler/ml/typecore.ml:4547-4606).
+    pub first: u32,
+    pub len: u32,
+}
+
+/// First word of an entry, a bit beside the argument's place in the call: the
+/// argument stands in a `Some`.
+pub const WRAPPED: u32 = 1 << 31;
+/// First word of an entry: no argument, so `None`.
+pub const DEFAULTED: u32 = NONE - 1;
+/// First word of an entry: the partial application leaves the parameter.
+pub const OMITTED: u32 = NONE;
+
 /// The rows of a unit. Read by nobody when the unit is refused or declined.
 #[derive(Default)]
 pub struct Rows {
-    /// By `ExprIdx`, up to the last node that was left.
+    /// By `ExprIdx`; [`NO_EXPR`] for a node that was not left.
     pub exprs: Vec<ExprRow>,
     /// By slot, of the expressions a rewrite made
     /// (`ParseArena::push_shared_expr`), whose indices start at 2^31.
     pub shared: Vec<ExprRow>,
     /// By `PatIdx`.
     pub pats: Vec<PatRow>,
+    /// In the order the calls were matched; of a call typed twice the last holds.
+    pub calls: Vec<CallRow>,
+    /// The entries of [`Rows::calls`]: an argument, [`DEFAULTED`] or [`OMITTED`],
+    /// then the label of the parameter as `graph::Param` has it.
+    pub call_args: Vec<u32>,
 }
 
 impl Rows {
+    /// Rows for the expressions and patterns of `arena`, before the first `let`
+    /// of a unit: one fill of 12 bytes a node, so that none is a push. A node
+    /// that is made while the unit is checked gets its row when it is left.
+    pub fn begin(&mut self, arena: &ParseArena) {
+        if self.exprs.is_empty() {
+            self.exprs.resize(arena.expression_count(), NO_EXPR);
+            self.pats.resize(arena.pattern_count(), NO_PAT);
+        }
+    }
+
     /// Amortized O(1), no step: one store of 12 bytes.
     #[inline]
     pub fn set_expr(&mut self, node: ExprIdx, row: ExprRow) {
@@ -93,9 +130,13 @@ impl Rows {
             exprs,
             shared,
             pats,
+            calls,
+            call_args,
         } = self;
         exprs.clear();
         shared.clear();
         pats.clear();
+        calls.clear();
+        call_args.clear();
     }
 }

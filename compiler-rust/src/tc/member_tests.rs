@@ -5,6 +5,7 @@ use super::decl_oracle::{
     Library, NewSide, Verdict, todays_answer_opened, unit_of, without_positions,
 };
 use super::member_oracle::{AGAIN, Case, Report, generate, library, report, shrink};
+use super::steps;
 use super::unit::{Opens, Unit};
 use super::walk::ErrorKind;
 use super::walk_oracle::{WAYS, Ways, new_values_of, values_of};
@@ -74,9 +75,18 @@ fn word(kind: ErrorKind) -> &'static str {
         ErrorKind::LessGeneral => "general",
         ErrorKind::PrivateType => "private",
         ErrorKind::RecordSyntaxOnDict | ErrorKind::FieldAccessOnDict => "dict",
+        ErrorKind::UnboundType => "unbound",
+        ErrorKind::TypeArityMismatch
+        | ErrorKind::UnboundTypeVariable
+        | ErrorKind::InvalidVariableName
+        | ErrorKind::TypeMismatch
+        | ErrorKind::AliasTypeMismatch
+        | ErrorKind::CannotQuantify
+        | ErrorKind::FixedArgument => "annotation",
         ErrorKind::NonGeneralizable => "weak",
         ErrorKind::AbstractWrongLabel
         | ErrorKind::ApplyNonFunction
+        | ErrorKind::ApplyWrongLabel
         | ErrorKind::UncurriedArityMismatch
         | ErrorKind::JsNameClash => "other",
     }
@@ -318,4 +328,208 @@ fn write_units_for_ocaml() {
         }
     }
     write("list.txt".to_string(), &list);
+}
+
+// ---------------------------------------------------------------------------
+// Cost.
+// ---------------------------------------------------------------------------
+
+fn join(n: usize, element: impl Fn(usize) -> String, between: &str) -> String {
+    (0..n).map(element).collect::<Vec<_>>().join(between)
+}
+
+/// The steps of a unit of `n` elements over the unit `Big` at 1,000 and 10,000,
+/// and that it is accepted: linear, counted, and at most `per_element` an
+/// element. It runs on a stack of 2 MB.
+fn linear(shape: &str, big: fn(usize) -> String, make: fn(usize) -> String, per_element: u64) {
+    let steps_at = |n: usize| {
+        std::thread::Builder::new()
+            .stack_size(1 << 30)
+            .spawn(move || {
+                // The parser is recursive, and so is today's checker, which
+                // publishes `Big`.
+                let library = Library::new(&[("Big", &big(n))]);
+                let (arena, structure) = parse(&make(n)).expect("a program");
+                let walk = move || {
+                    let mut side = library.worker();
+                    side.worker.w.assume_total = true;
+                    let steps = steps::scope(|| {
+                        let unit = unit_of(&arena, &structure);
+                        let result = side.worker.walk(&unit, &mut side.units);
+                        assert!(result.is_ok(), "{result:?} {:?}", side.worker.w.error);
+                    });
+                    drop(side);
+                    // Dropping the tree recurses.
+                    (steps, library, arena, structure)
+                };
+                let small = std::thread::Builder::new().stack_size(2 << 20);
+                small.spawn(walk).unwrap().join().unwrap().0
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    };
+    let (small, large) = (steps_at(1_000), steps_at(10_000));
+    println!("{shape}: {small} steps at 1,000, {large} at 10,000");
+    assert!(small >= 1_000, "{shape}: {small} steps at 1,000");
+    // A search among n members is log n.
+    assert!(
+        large <= 14 * small && large <= per_element * 10_000 + 1_000,
+        "{shape}: {small} at 1,000, {large} at 10,000"
+    );
+}
+
+fn no_library(_: usize) -> String {
+    String::new()
+}
+
+fn constructors(n: usize) -> String {
+    format!("type t = {}", join(n, |at| format!("A{at}(int)"), " | "))
+}
+
+fn fields(n: usize) -> String {
+    format!("type r = {{{}}}", join(n, |at| format!("f{at}: int"), ", "))
+}
+
+/// Cases, fields, parts, depths and uses.
+///
+/// Not here: a `switch` over a generic type n deep. Its patterns are typed
+/// against copies of the type, which are then unified, and that is quadratic in
+/// the depth of two equal types (R3, `occur` once a pair, as in OCaml).
+#[test]
+fn what_is_written_is_linear() {
+    linear(
+        "n cases of a type of n constructors",
+        no_library,
+        |n| {
+            format!(
+                "{}\nlet f = x => switch x {{ {} }}",
+                constructors(n),
+                join(n, |at| format!("| A{at}(y) => y"), " ")
+            )
+        },
+        52,
+    );
+    linear(
+        "n cases of another unit's type",
+        constructors,
+        |n| {
+            format!(
+                "let f = x => switch x {{ {} }}",
+                join(n, |at| format!("| Big.A{at}(y) => y"), " ")
+            )
+        },
+        48,
+    );
+    linear(
+        "n constructors built of another unit's type",
+        constructors,
+        |n| format!("let f = [{}]", join(n, |at| format!("Big.A{at}(1)"), ", ")),
+        37,
+    );
+    linear(
+        "n fields built, matched and read, the last first",
+        no_library,
+        |n| {
+            format!(
+                "{}\nlet r = {{{}}}\nlet f = x => switch x {{ | {{{}}} => 1 }}\nlet a = [{}]",
+                fields(n),
+                join(n, |at| format!("f{}: 1", n - 1 - at), ", "),
+                join(n, |at| format!("f{}: _", n - 1 - at), ", "),
+                join(n, |at| format!("r.f{}", n - 1 - at), ", ")
+            )
+        },
+        113,
+    );
+    linear(
+        "n fields of another unit's type built, matched and read",
+        fields,
+        |n| {
+            format!(
+                "let r = {{{}}}\nlet f = x => switch x {{ | {{{}}} => 1 }}\nlet a = [{}]",
+                join(n, |at| format!("Big.f{}: 1", n - 1 - at), ", "),
+                join(n, |at| format!("Big.f{}: _", n - 1 - at), ", "),
+                join(n, |at| format!("r.f{}", n - 1 - at), ", ")
+            )
+        },
+        125,
+    );
+    linear(
+        "n types with one label, each used by its known type",
+        no_library,
+        |n| {
+            join(
+                n,
+                |at| {
+                    let ty = format!("type t{at} = {{x: int, y{at}: int}}");
+                    let of = format!("let r{at} = {{x: 1, y{at}: 1}}");
+                    format!("{ty}\n{of}\nlet a{at} = r{at}.x")
+                },
+                "\n",
+            )
+        },
+        110,
+    );
+    linear(
+        "a pattern n deep",
+        no_library,
+        |n| {
+            format!(
+                "let f = x => switch x {{ | {}y{} => 1 }}",
+                "Some((_, [".repeat(n),
+                "]))".repeat(n)
+            )
+        },
+        33,
+    );
+    linear(
+        "an expression n deep",
+        no_library,
+        |n| format!("let f = {}1{}", "Some((1, [".repeat(n), "]))".repeat(n)),
+        43,
+    );
+    linear(
+        "n parts of an or-pattern with a variable",
+        no_library,
+        |n| {
+            format!(
+                "let f = x => switch x {{ | {} => y }}",
+                join(n, |at| format!("({at}, y)"), " | ")
+            )
+        },
+        15,
+    );
+    linear(
+        "n variables on both sides of an or-pattern",
+        no_library,
+        |n| {
+            let part = format!("[{}]", join(n, |at| format!("x{at}"), ", "));
+            format!("let f = x => switch x {{ | {part} | {part} => 1 }}")
+        },
+        7,
+    );
+    linear(
+        "n names for one pattern",
+        no_library,
+        |n| {
+            let names = join(n, |at| format!(" as x{at})"), "");
+            format!(
+                "let f = x => switch x {{ | {}_{names} => 1 }}",
+                "(".repeat(n)
+            )
+        },
+        8,
+    );
+    linear(
+        "n switches one in the other",
+        no_library,
+        |n| {
+            format!(
+                "let f = x => {}1{}",
+                "switch x { | _ => ".repeat(n),
+                " }".repeat(n)
+            )
+        },
+        9,
+    );
 }
