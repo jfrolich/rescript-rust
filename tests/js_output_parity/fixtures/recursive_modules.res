@@ -63,3 +63,50 @@ and Leaf: {
 }
 
 let used = (page, row) => join([Page.encode(page), Row.encode(row), arrayToJson(Leaf.encode, [])])
+
+// Modules of a group whose exported fields are constants: each field is bound
+// as any other.
+@val external count: 'a => int = "count"
+module rec Constants: {
+  let c: int
+  let d: int
+} = {
+  let h = () => Reader.f(1)
+  let () = ignore(count(h))
+  let c = 1
+  let d = 2
+}
+and Reader: {
+  let f: int => int
+  let g: int => int
+} = {
+  let f = x => Constants.c + x
+  let g = x => count(Constants.d) + x + Reader.f(x)
+}
+count(Reader.f(1))->ignore
+count(Constants.c)->ignore
+
+module rec First: {
+  let c: int
+  let d: string
+} = {
+  let h = () => Second.f(1)
+  let () = ignore(count(h))
+  let c = 1
+  let d = "d"
+}
+and Second: {
+  let f: int => int
+  let g: int => int
+} = {
+  let f = x => First.c + x + Third.k(x)
+  let g = x => count(First.d) + x + Second.f(x)
+}
+and Third: {
+  let k: int => int
+  let m: int
+} = {
+  let k = x => First.c + Second.f(x)
+  let m = 3
+}
+count(First.c + Third.m)->ignore

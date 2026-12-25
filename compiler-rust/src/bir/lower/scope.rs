@@ -3,10 +3,9 @@
 //! These are unweighted JS occurrences, not level-L switch-default use weights.
 use crate::bir::{NodeId, VarId};
 
-/// Two counts per variable; indexed by VarId, never by identifier or node.
+/// The references left of a variable; indexed by VarId, never by identifier or node.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Uses {
-    pub(crate) built: u32,
     pub(crate) remaining: u32,
 }
 
@@ -132,6 +131,14 @@ pub(crate) struct Scope {
     /// Live `JQualified` references per imported module. Dense by ImportId,
     /// grown where a module is first referenced.
     pub(crate) import_uses: Vec<u32>,
+    /// Live `Some(value)` that print as a call of the runtime module
+    /// `Primitive_option`, which no `JQualified` names.
+    pub(crate) wrapped_options: u32,
+    /// Per imported module the entry of `Pools::j_modules` that its references
+    /// print as, itself without an entry here: two entries of one file are one
+    /// import. Dense by ImportId, written with the module list
+    /// (`State::modules`).
+    pub(crate) printed_import: Vec<crate::bir::ImportId>,
     /// The tables of the external-shadow decision (`globals::decide`).
     pub(crate) globals: super::globals::Globals,
     /// The naming log (`names.rs`, THREE_TREES 11.4, "T5 part B as
@@ -192,6 +199,13 @@ impl Scope {
         }
         let uses = &mut self.import_uses[module.index()];
         *uses = if add { uses.checked_add(1) } else { uses.checked_sub(1) }.expect("import reference count");
+    }
+
+    /// Account for one constructed or released `Some(value)` that prints as a
+    /// call. Cost: O(1).
+    pub(crate) fn wrapped_option(&mut self, add: bool) {
+        let count = if add { self.wrapped_options.checked_add(1) } else { self.wrapped_options.checked_sub(1) };
+        self.wrapped_options = count.expect("wrapped option count");
     }
 
     /// Add a fresh variable's row. Cost: amortized O(1), no node walk.
@@ -276,17 +290,14 @@ impl Scope {
     }
 
     /// Account for one constructed or released Var occurrence. Cost: O(1).
-    /// Normalising away an occurrence changes both the pre-substitution JS
-    /// count and the remaining count; merely moving a node changes neither.
+    /// Merely moving a node does not change the count.
     pub(crate) fn occurrence(&mut self, var: VarId, add: bool) {
         #[cfg(test)]
         { self.updates += 1; }
         let row = &mut self.uses[var.index()];
         if add {
-            row.built = row.built.checked_add(1).expect("JS use count capacity");
             row.remaining = row.remaining.checked_add(1).expect("JS use count capacity");
         } else {
-            row.built = row.built.checked_sub(1).expect("released uncounted JS use");
             row.remaining = row.remaining.checked_sub(1).expect("released uncounted JS use");
         }
     }
@@ -300,7 +311,7 @@ mod tests {
 
     #[test]
     fn count_row_size() {
-        assert_eq!(std::mem::size_of::<Uses>(), 8);
+        assert_eq!(std::mem::size_of::<Uses>(), 4);
         assert_eq!(std::mem::size_of::<Site>(), 12);
         assert_eq!(std::mem::size_of::<VarFacts>(), 8);
         assert_eq!(std::mem::size_of::<Decision>(), 8);
@@ -319,7 +330,7 @@ mod tests {
         }
         let scope = b.js_scope.as_ref().unwrap();
         assert_eq!(scope.updates, 10_000);
-        assert_eq!(scope.uses[0], Uses { built: 10_000, remaining: 10_000 });
+        assert_eq!(scope.uses[0], Uses { remaining: 10_000 });
         for node in nodes { b.release(node); }
         let scope = b.js_scope.as_ref().unwrap();
         assert_eq!(scope.updates, 20_000);
