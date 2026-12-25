@@ -11,7 +11,8 @@
 use super::decl::{MEMBER_ARGS_SHIFT, MEMBER_OPTIONAL, MEMBER_RESULT, RECORD, VARIANT};
 use super::graph::{CONSTR, GENERIC, NONE, Speculation, TUPLE, Ty, VAR};
 use super::pattern::{
-    FIELD_OPTIONAL, IMPLICIT_OPTION, LONG, Pat, PatConstant, PatKind, PossibleMode, constant_index,
+    FIELD_OPTIONAL, IMPLICIT_OPTION, LONG, Pat, PatConstant, PatKind, PossibleMode, REST,
+    constant_index,
 };
 use super::unify::Clash;
 use super::walk::Walker;
@@ -423,14 +424,17 @@ impl<'a> Walker<'a> {
             pats.lists.push(len as u32);
         }
         let start = pats.lists.len();
-        pats.lists.extend_from_within(first..first + len * words);
+        // The variable of `...rest` is behind the fields.
+        let rest = usize::from(row.flags & REST != 0);
+        pats.lists
+            .extend_from_within(first..first + len * words + rest);
         for part in (0..len).rev() {
             let done = self.w.possible.done[at.typed as usize];
             pats.lists[start + part * words + words - 1] = done.pat;
             at.typed = done.before;
         }
         let row = Pat {
-            first: if len == 0 { NONE } else { start as u32 },
+            first: if len + rest == 0 { NONE } else { start as u32 },
             ty,
             ..row
         };

@@ -3,7 +3,7 @@
 //! OCaml.
 
 use super::check::{Found, OnSet};
-use super::generate;
+use super::{Case, Partial, check_partial, generate};
 use crate::cmi::persistent_env::{InMemoryModuleInfo, ModuleRegistry};
 use crate::driver::{
     CompilerOptions, compile_source_in_process, typecheck_interface_source_in_process,
@@ -13,7 +13,12 @@ use crate::source_text::latin1_bytes_to_string;
 use crate::tc::corpus_tests::{Unit, in_order, repository, units_below};
 use crate::tc::decl::NOT_LOCAL;
 use crate::tc::decl_oracle::{Library, NewSide, parsed, unit_of};
-use crate::tc::scope::{Warning, WarningKind};
+use crate::tc::graph::NONE;
+use crate::tc::name_table::Name;
+use crate::tc::pattern::{Pat, PatConstant, PatKind, REST, constructor};
+use crate::tc::scope::{Key, Warning, WarningKind};
+use crate::tc::walk::Walker;
+use crate::tc::walk::typetexp::Annot;
 use crate::tc::{Declined, Stop};
 use crate::types::typecore::exhaust_shadow::{self as shadow, Counts, Says};
 use std::collections::BTreeMap;
@@ -534,6 +539,75 @@ fn an_untagged_variant_declines() {
         side.worker.reset();
         assert!(of_the_walk(&mut side, "let f = x => switch x { | 1 => 0 | _ => 1 }").is_empty());
     });
+}
+
+/// A counterexample keeps the `...rest` of the record it was made after, through
+/// the typing of it too. The text is OCaml's for
+/// `(x: r) => switch x { | {a: 1, ...s as rest} => 0 }`. The walk declines such a
+/// pattern yet (`Declined::RecordRest`), so its rows are made here.
+#[test]
+fn a_counterexample_keeps_the_rest_of_a_record() {
+    with_stack(rest);
+}
+
+fn rest() {
+    let mut side = NewSide::new();
+    let (arena, structure) = parsed("type r = {a: int, b: bool}\nlet f = rest => rest");
+    let unit = unit_of(&arena, &structure);
+    assert_eq!(side.worker.walk(&unit, &mut side.units), Ok(()));
+    let NewSide { worker, units, .. } = &mut side;
+    let is = |name: Name, text| name.0 != NONE && worker.scopes.names.text(name) == text;
+    let record = worker.decls.rows.iter().position(|row| is(row.name, "r"));
+    let record = record.expect("the type") as u32;
+    let keys = &worker.scopes.binders.key;
+    let binder = keys.iter().position(|&key| is(Key(key).name(), "rest"));
+    let binder = binder.expect("the variable") as u32;
+    let ty = constructor(&mut worker.c.g, record, &[]);
+    let annot = Annot {
+        c: &mut worker.c,
+        scopes: &mut worker.scopes,
+        arena: &arena,
+        st: &mut worker.st,
+        units,
+    };
+    let mut walker = Walker {
+        annot,
+        decls: &mut worker.decls,
+        w: &mut worker.w,
+    };
+    let member = walker.member(record, 0).expect("a label");
+    let pats = &mut walker.w.pats;
+    let row = Pat {
+        kind: PatKind::Constant,
+        flags: 0,
+        len: 0,
+        a: pats.constants.len() as u32,
+        first: NONE,
+        ty,
+    };
+    pats.constants.push(PatConstant::Int(1));
+    let one = pats.push(row, 0);
+    let first = pats.lists.len() as u32;
+    pats.lists.extend([member, one, binder]);
+    let record = Pat {
+        kind: PatKind::Record,
+        flags: REST,
+        len: 1,
+        a: NONE,
+        first,
+        ty,
+    };
+    let pat = pats.push(record, 0);
+    let case = walker.w.cases.len() as u32;
+    walker.w.cases.push(Case {
+        pat,
+        guard: NONE,
+        loc: 0,
+    });
+    let partial = check_partial(&mut walker, ty, 0, case..case + 1);
+    assert_eq!(partial, Ok(Partial::Partial));
+    let text = "| {a: 0, ...rest}".to_string();
+    assert_eq!(walker.w.found, [Found::Partial(text)]);
 }
 
 /// The warnings of the matches of `text`, in order.
