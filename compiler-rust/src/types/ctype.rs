@@ -2540,7 +2540,9 @@ pub(crate) fn occur_check(
     occur_rec(ctx, env, allow_recursive, &mut visited, ty0, ty).map_err(|stop| match stop {
         OccurStop::Occur => TypeError::Unify(vec![]),
         OccurStop::Clash(clash) => clash.into(),
-    })
+    })?;
+    ctx.note_cyclic_type();
+    Ok(())
 }
 
 /// Match OCaml's `occur_univar` pass before linking a type variable.
@@ -5993,6 +5995,10 @@ impl BuildSubtype<'_, '_> {
     /// ctype.ml `build_subtype env visited loops posi level t`. Rust has no
     /// positive loops to reproduce (`loops` is always empty in
     /// `enlarge_type`).
+    ///
+    /// An abbreviation is expanded without entry in `visited`, as in OCaml
+    /// (ctype.ml:3427): that ends because a type that is its own manifest is
+    /// refused where it is declared (`cyclic_abbrev`, ctype.ml:4259).
     fn build(
         &mut self,
         visited: &[TypeExprRef],
@@ -7677,7 +7683,11 @@ fn expand_head_plain(
 /// a cycle pays one comparison and one count an expansion.
 ///
 /// Only a group of declarations that is still being checked has a cycle
-/// (`check_well_founded` refuses it); OCaml does not return from one.
+/// (`check_well_founded` refuses it); OCaml does not return from one. Heads are
+/// compared by identity, so a cycle in which every expansion makes a new node
+/// is not seen. None reaches an expression, whose groups were all checked and
+/// whose equations are refused when they hold themselves
+/// ([`local_non_recursive_abbrev`]).
 pub(crate) struct HeadCycle {
     mark: TypeExprRef,
     /// Expansions since the mark, and how many move it.

@@ -1,0 +1,1 @@
+- Compare a pattern with itself in one step when a match with nested or-patterns is split.
