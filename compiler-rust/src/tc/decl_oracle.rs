@@ -953,7 +953,7 @@ pub(crate) fn old_judge_in(registry: &ModuleRegistry, text: &str) -> Verdict {
     }
 }
 
-fn old_options() -> CompilerOptions {
+pub(crate) fn old_options() -> CompilerOptions {
     CompilerOptions {
         check_only: true,
         nopervasives: true,
@@ -977,7 +977,16 @@ pub(crate) fn todays_answer_opened(
         open_modules: opens.to_vec(),
         ..old_options()
     };
-    match compile_source_in_process(text, "Case.res", "Case", &options, registry, false, None) {
+    todays_answer_with(registry, &options, text)
+}
+
+/// [`todays_answer`] with the options given.
+pub(crate) fn todays_answer_with(
+    registry: &ModuleRegistry,
+    options: &CompilerOptions,
+    text: &str,
+) -> Result<String, String> {
+    match compile_source_in_process(text, "Case.res", "Case", options, registry, false, None) {
         Err(error) => Err(error.to_string()),
         Ok(compiled) => {
             let mut unit = compiled.pers_struct.expect("published signature");
@@ -2420,6 +2429,7 @@ impl NewSide {
             Ok(()) => Verdict::Accepted(self.signature(unit.items)),
             Err(Stop::Error) => Verdict::Rejected,
             Err(Stop::Declined(reason)) => Verdict::Declined(reason),
+            Err(Stop::General) => unreachable!("no derived item"),
         };
         self.reset();
         verdict

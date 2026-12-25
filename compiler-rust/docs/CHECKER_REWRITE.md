@@ -16390,7 +16390,7 @@ need no node are taken out of `enter_ident`; the others exist.
 | `Constructor` | `Scopes::find` for a plain name, `Walker::constructor` for a path; `construct_types` | not of the owner stated; another arity; a result of its own; private where it is built |
 | `Literal` | `pattern::literal`, one unification | |
 | `Equal` | two skeletons, one unification | |
-| `NotJsonIdentity` | the manifest of the declaration, then abbreviations without parameters, at most 64 | the two ends are one type (`same_type`); a parameter; the bound |
+| `NotJsonIdentity` | one expansion of the declaration, then the chains of manifests of the part and of the JSON type (`same_type`), without today's bound of 64: 1 step each, no write | the two ends are one type; the part or the JSON type has parameters |
 
 223. **Several candidates with warning 41 on** fall back, as today: only the general form says the warning.
      A deprecated value declines as `WarningAttribute` until R5b-5 reports it.
@@ -16399,10 +16399,11 @@ need no node are taken out of `enter_ident`; the others exist.
      cannot be read; the untagged `JSON.t` of another unit is a variant row, and what a match needs of
      its layout is read by the lowering, not by an obligation. So this slice adds no reason. The units it opens
      before R6e and R5b-5 are few, and the coverage says how many.
-225. **Attributes of a binding.** The derive puts `@warning("-32")` on some. It is opened as the set of R5b-5
-     (decision 115) around the obligations. Until that is there a plan's binding with it declines as
-     `WarningAttribute`, like any `let`. A binding of an item is not armed for warning 32, with or without it,
-     as today.
+225. **Attributes of a binding.** The derive puts `@warning("-32")` on some. They are not read until the sets of R5b-5
+     (decision 115) are there, and nothing can show it: of the warnings of an obligation that holds, a deprecation
+     declines (223), and 44 and 45 do not have the set of their place yet for any use. With R5b-5 the set is opened
+     around the obligations of the binding. A binding of an item is not armed for warning 32, with or without the
+     attribute, as today.
 
 **Skeletons.**
 

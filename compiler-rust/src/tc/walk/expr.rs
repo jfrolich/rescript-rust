@@ -8,7 +8,7 @@ use super::super::graph::{ARROW, CONSTR, NONE, Node, Param, Ty};
 use super::super::name_table::Name;
 use super::super::names::PathErrorKind;
 use super::super::pattern::literal;
-use super::super::scope::{Binder, Key, Namespace, RECURSIVE, ResolvedKind, WarningKind};
+use super::super::scope::{Binder, Key, Namespace, RECURSIVE, Resolved, ResolvedKind, WarningKind};
 use super::super::{Declined, Stop};
 use super::typetexp::AnnotState;
 use super::{
@@ -39,8 +39,26 @@ impl<'a> Walker<'a> {
         lid: &Loc<LidentIdx>,
         walk: Walk,
     ) -> Result<Flow, Stop> {
-        let loc = lid.loc.0;
-        let path = self.annot.arena.get_longident(lid.txt);
+        let (item, scheme) = self.used_value(lid.txt, lid.loc.0, walk.flags)?;
+        let rule = self.w.rules.get(scheme as usize).copied().unwrap_or(0);
+        let typed = Typed {
+            ty: self.use_scheme(scheme),
+            flags: NONEXPANSIVE | rules::flags(rule),
+        };
+        self.result(node, walk, typed, item.0)
+    }
+
+    /// The value a name or a path stands for, its uses at `loc`, and its row of
+    /// [`super::WalkState::schemes`]; the errors and the declines of
+    /// [`Walker::enter_ident`], with its cost but the instance. `flags` are
+    /// `Walk::flags`.
+    pub fn used_value(
+        &mut self,
+        lid: LidentIdx,
+        loc: u32,
+        flags: u32,
+    ) -> Result<(Resolved, u32), Stop> {
+        let path = self.annot.arena.get_longident(lid);
         let (Longident::Lident(text) | Longident::Ldot(_, text)) = path else {
             return Err(Stop::Declined(Declined::FunctorApplication));
         };
@@ -55,7 +73,7 @@ impl<'a> Walker<'a> {
         } else {
             match self.annot.find_path(Namespace::Value, path, loc) {
                 Ok(found) => found,
-                Err(Stop::Error) => return Err(self.unbound_path(loc, key, walk)),
+                Err(Stop::Error) => return Err(self.unbound_path(loc, key, flags)),
                 Err(declined) => return Err(declined),
             }
         };
@@ -90,23 +108,18 @@ impl<'a> Walker<'a> {
             ResolvedKind::Import(member) => self.foreign_scheme(member, key.name(), found.layer)?,
             ResolvedKind::Unit(_) => unreachable!("a unit is no value"),
         };
-        let rule = self.w.rules.get(scheme as usize).copied().unwrap_or(0);
-        let typed = Typed {
-            ty: self.use_scheme(scheme),
-            flags: NONEXPANSIVE | rules::flags(rule),
-        };
-        self.result(node, walk, typed, found.item.0)
+        Ok((found.item, scheme))
     }
 
     /// The error of a path to a value that `Annot::find_path` refused. That a
     /// module has no `make` is an error of its own for the component of a JSX
     /// element (compiler/ml/typecore.ml:2636-2642). O(1).
     #[cold]
-    fn unbound_path(&mut self, loc: u32, key: Key, walk: Walk) -> Stop {
+    fn unbound_path(&mut self, loc: u32, key: Key, flags: u32) -> Stop {
         let unbound = self.annot.st.unbound.expect("written with the error");
         match unbound.error.kind {
             PathErrorKind::Unbound
-                if walk.flags & JSX_COMPONENT != 0
+                if flags & JSX_COMPONENT != 0
                     && self.annot.scopes.names.text(key.name()) == "make" =>
             {
                 self.refuse(ErrorKind::JsxWithoutMake, loc, NONE)

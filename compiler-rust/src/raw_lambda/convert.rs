@@ -237,8 +237,7 @@ impl<B: RawLambdaBuilder> ArgLowering<B, ApplyArg> for TypedArgs {
 /// converter handles these on the typed arguments
 /// ([`RawLambdaConverter::convert_apply_raw`]), so a body without typed
 /// expressions cannot apply them. Cost: O(1) string comparisons.
-pub(crate) fn primitive_reads_syntax(prim: &crate::types::PrimitiveDescription) -> bool {
-    let name = prim.prim_name.as_str();
+pub(crate) fn primitive_reads_syntax(name: &str) -> bool {
     name.starts_with("%loc_")
         || matches!(name, "%import" | "#import" | "%raw" | "#raw_expr" | "#raw_stmt")
 }

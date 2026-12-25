@@ -12,6 +12,7 @@
 //! kind of node; one that no slice has built declines with its family's reason.
 
 use super::decl::Decls;
+use super::derived::DerivedRows;
 use super::exhaust::check::{Exhaust, Found, OnSet};
 use super::exhaust::{Case, DelayedMatch};
 use super::graph::{GENERIC, NONE, Ty};
@@ -291,6 +292,8 @@ pub struct WalkState {
     /// says.
     pub values: Vec<u32>,
     pub rows: Rows,
+    /// What its derived items left.
+    pub derived: DerivedRows,
     pub pats: Pats,
     /// The cases of every match (`exhaust::Case`).
     pub cases: Vec<Case>,
@@ -375,6 +378,7 @@ impl WalkState {
             frames,
             values,
             rows,
+            derived,
             pats,
             cases,
             variables,
@@ -409,6 +413,7 @@ impl WalkState {
         frames.clear();
         values.clear();
         rows.reset();
+        derived.reset();
         pats.reset();
         cases.clear();
         variables.clear();

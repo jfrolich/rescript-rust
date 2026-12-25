@@ -89,7 +89,6 @@ REASONS = [
     "DeprecatedType",
     "RuntimeAnnotation",
     "FfiExternal",
-    "DerivedItem",
 ]
 
 
