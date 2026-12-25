@@ -144,14 +144,14 @@ fn registry_of_runtime() -> ModuleRegistry {
     registry
 }
 
-/// 1,600 generated matches have today's warnings.
+/// 10,000 generated matches have today's warnings.
 #[test]
 fn generated_matches_have_todays_warnings() {
     with_stack(generated_matches);
 }
 
 fn generated_matches() {
-    let warnings = compile(&mut registry_of_runtime(), &generated(0..200), &options());
+    let warnings = compile(&mut registry_of_runtime(), &generated(0..1_250), &options());
     assert_eq!(refused(&warnings), [""; 0]);
     let counts = shadow::take();
     assert_same("generated", &counts);

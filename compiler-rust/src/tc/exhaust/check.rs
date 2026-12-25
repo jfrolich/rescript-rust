@@ -461,6 +461,8 @@ impl Exhaust {
         self.m.lists[slot as usize] = at;
         self.m.node(Node { kind: Kind::Or, len: 2, place: 0, owner: NONE, first, ..node });
         self.m.node(node);
+        // The row is that of `node`, so a counterexample has these two made.
+        let node = Node { flags: node.flags | CHANGED, ..node };
         self.m.node(Node { len: 1, place: payload, first: first + 2, ..node });
         self.m.node(Node { place: u32::from(value), owner: host.bool_owner(), ..node });
         true
