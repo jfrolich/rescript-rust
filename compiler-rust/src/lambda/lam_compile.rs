@@ -441,27 +441,43 @@ enum Discarded {
 }
 
 /// The labels that a lowering whose output is not used takes, for each node and
-/// continuation that was lowered so. A row for each node of the arena up to the
-/// last one entered: `KNOWN` and the number modulo 2^31, as labels are printed,
-/// or 0. A unit without such a lowering has no rows.
+/// continuation that was lowered so. Most are tails that take none, as all are in
+/// a unit without loops: those have one bit for each node of the arena.
 #[derive(Default)]
-struct DiscardedLabels(Vec<[u32; 3]>);
+struct DiscardedLabels {
+    /// The tails that take no label.
+    tails: Vec<u64>,
+    /// The others, a row for each node: `KNOWN` and the number modulo 2^31, as
+    /// labels are printed, or 0. Empty until there is one.
+    rows: Vec<[u32; 3]>,
+}
 
 impl DiscardedLabels {
     const KNOWN: u32 = 1 << 31;
 
     /// O(1).
     fn get(&self, lam: Lam, how: Discarded) -> Option<Wrapping<u32>> {
-        let entry = self.0.get(lam.index())?[how as usize];
+        let word = self.tails.get(lam.index() / 64).copied().unwrap_or(0);
+        if matches!(how, Discarded::TailValue) && word >> (lam.index() % 64) & 1 != 0 {
+            return Some(Wrapping(0));
+        }
+        let entry = self.rows.get(lam.index())?[how as usize];
         (entry & Self::KNOWN != 0).then_some(Wrapping(entry & !Self::KNOWN))
     }
 
     /// O(1), and once in a while a table of zeros for the `nodes` of the arena.
     fn insert(&mut self, nodes: usize, lam: Lam, how: Discarded, labels: Wrapping<u32>) {
-        if self.0.len() <= lam.index() {
-            self.0.resize(nodes.max(self.0.len() * 2), [0; 3]);
+        if matches!(how, Discarded::TailValue) && labels.0 == 0 {
+            if self.tails.len() <= lam.index() / 64 {
+                self.tails.resize(nodes.div_ceil(64).max(self.tails.len() * 2), 0);
+            }
+            self.tails[lam.index() / 64] |= 1 << (lam.index() % 64);
+            return;
         }
-        self.0[lam.index()][how as usize] = labels.0 | Self::KNOWN;
+        if self.rows.len() <= lam.index() {
+            self.rows.resize(nodes.max(self.rows.len() * 2), [0; 3]);
+        }
+        self.rows[lam.index()][how as usize] = labels.0 | Self::KNOWN;
     }
 }
 
