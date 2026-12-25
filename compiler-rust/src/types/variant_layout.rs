@@ -12,7 +12,7 @@
 
 use crate::ident::Ident;
 use crate::location::Location;
-use crate::raw_lambda::typeopt::{Abstractness, Undefinedness};
+use crate::raw_lambda::typeopt::Abstractness;
 use crate::types::PrivateFlag;
 use crate::types::context::TypeContext;
 use crate::types::decl::{
@@ -471,7 +471,7 @@ pub(crate) fn stated_runtime_annotation(
     }
 }
 
-fn annotation_error(err: impl Into<AnnotationError>) -> TypeModError {
+pub(crate) fn annotation_error(err: impl Into<AnnotationError>) -> TypeModError {
     match err.into() {
         AnnotationError::Untagged(loc, error) => {
             TypeModError::AstUntaggedVariantError { loc, error }
@@ -481,12 +481,13 @@ fn annotation_error(err: impl Into<AnnotationError>) -> TypeModError {
 }
 
 /// ast_untagged_variants.ml `check_runtime_annotation`: checks the runtime
-/// annotations of a declaration whose kind is `is_abstract_or_abbreviation`.
+/// annotations of a declaration whose kind is `is_abstract_or_abbreviation`,
+/// and gives the one it has.
 pub(crate) fn check_runtime_annotation<'a>(
     loc: Location,
     is_abstract_or_abbreviation: bool,
     attrs: impl IntoIterator<Item = AnnotationAttribute<'a>>,
-) -> TypeModResult<()> {
+) -> TypeModResult<Option<RuntimeAnnotation>> {
     let attrs: Vec<AnnotationAttribute<'a>> = attrs.into_iter().collect();
     // `@module` and `@scope` say where the class of an `@instanceOf` is
     // found, so they need one.
@@ -507,13 +508,13 @@ pub(crate) fn check_runtime_annotation<'a>(
         )));
     }
     let missing = match &annotation {
-        Some(RuntimeAnnotation::InstanceOf(_)) => return Ok(()),
+        Some(RuntimeAnnotation::InstanceOf(_)) => return Ok(annotation),
         Some(annotation) => MissingClass::OtherAnnotation(runtime_attribute_name(annotation)),
         None if is_abstract_or_abbreviation => MissingClass::NoAnnotation,
         None => MissingClass::RepresentedType,
     };
     match locations.into_iter().next() {
-        None => Ok(()),
+        None => Ok(annotation),
         Some((attribute, attr_loc)) => Err(annotation_error((
             if attr_loc.is_none() { loc } else { attr_loc },
             AstUntaggedVariantError::ClassLocationWithoutClass(attribute, missing),
@@ -541,7 +542,10 @@ pub(crate) trait RuntimeTypes {
     fn expand_once(&mut self, ty: Self::Type) -> Option<Self::Type>;
     /// The payload kind the structure of `ty`, expanded, gives.
     fn structure(&mut self, ty: Self::Type) -> Option<BlockType>;
-    fn undefinedness(&mut self, ty: Self::Type) -> Undefinedness;
+    /// typeopt.ml `type_cannot_contain_undefined`.
+    fn never_undefined(&mut self, ty: Self::Type) -> bool;
+    /// Whether `ty`, expanded, is a JavaScript object type.
+    fn is_object(&mut self, ty: Self::Type) -> bool;
     fn abstractness(&mut self, ty: Self::Type) -> Abstractness;
     /// The identity of a block that a new shape allocates.
     fn fresh_block(&mut self) -> ShapeAllocation;
@@ -603,8 +607,13 @@ impl RuntimeTypes for EnvTypes<'_> {
         }
     }
 
-    fn undefinedness(&mut self, ty: TypeExprRef) -> Undefinedness {
-        crate::raw_lambda::typeopt::undefinedness(self.ctx, self.env, ty)
+    fn never_undefined(&mut self, ty: TypeExprRef) -> bool {
+        crate::raw_lambda::typeopt::type_cannot_contain_undefined(self.ctx, self.env, ty)
+    }
+
+    fn is_object(&mut self, ty: TypeExprRef) -> bool {
+        let expanded = crate::types::ctype::expand_head_opt(self.ctx, self.env, ty);
+        matches!(&*self.ctx.get_desc(expanded), TypeDesc::Tobject { .. })
     }
 
     fn abstractness(&mut self, ty: TypeExprRef) -> Abstractness {
@@ -660,6 +669,31 @@ pub(crate) fn kind_of<R: RuntimeTypes>(types: &mut R, ty: R::Type) -> Option<Blo
 /// [`kind_of`] a type of `env`.
 pub(crate) fn payload_kind(ctx: &TypeContext, env: &Env, t: TypeExprRef) -> Option<BlockType> {
     kind_of(&mut EnvTypes { ctx, env }, t)
+}
+
+/// typeopt.ml `undefinedness`: whether a type can hold `undefined`, as far
+/// as the compiler sees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Undefinedness {
+    CannotBeUndefined,
+    Unseen,
+    StandsForAnother,
+    CanBeUndefined,
+}
+
+/// typeopt.ml `undefinedness`: an opaque abstract type or a JavaScript
+/// object type has a representation the compiler does not see. At most three
+/// questions.
+pub(crate) fn undefinedness<R: RuntimeTypes>(types: &mut R, ty: R::Type) -> Undefinedness {
+    if types.never_undefined(ty) {
+        return Undefinedness::CannotBeUndefined;
+    }
+    match types.abstractness(ty) {
+        Abstractness::Opaque => Undefinedness::Unseen,
+        Abstractness::StandsForAnother => Undefinedness::StandsForAnother,
+        Abstractness::NotAbstract if types.is_object(ty) => Undefinedness::Unseen,
+        Abstractness::NotAbstract => Undefinedness::CanBeUndefined,
+    }
 }
 
 /// variant_layout.ml `declaration_shape`: what `annotation` states of a
@@ -1068,7 +1102,7 @@ pub(crate) fn check_annotation_of<R: RuntimeTypes>(
         ))
     };
     match (outer, kind_of(types, manifest)) {
-        (RuntimeAnnotation::NotUndefined, _) => match types.undefinedness(manifest) {
+        (RuntimeAnnotation::NotUndefined, _) => match undefinedness(types, manifest) {
             Undefinedness::CannotBeUndefined | Undefinedness::Unseen => Ok(()),
             Undefinedness::StandsForAnother => stands_for_another(),
             Undefinedness::CanBeUndefined => unrelated(),

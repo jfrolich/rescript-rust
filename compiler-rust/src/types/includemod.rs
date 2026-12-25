@@ -3957,13 +3957,16 @@ fn compare_runtime_annotations(
     match &sig_decl.type_shape {
         crate::types::ValueShape::Unstated => None,
         crate::types::ValueShape::NeverUndefined => {
+            use crate::types::variant_layout::{EnvTypes, Undefinedness, undefinedness};
             let mut env = env.clone();
             let ty = first_type(&mut env);
-            match crate::raw_lambda::typeopt::undefinedness(type_ctx, &env, ty) {
-                crate::raw_lambda::typeopt::Undefinedness::CannotBeUndefined
-                | crate::raw_lambda::typeopt::Undefinedness::Unseen => None,
-                crate::raw_lambda::typeopt::Undefinedness::StandsForAnother
-                | crate::raw_lambda::typeopt::Undefinedness::CanBeUndefined => {
+            let mut types = EnvTypes {
+                ctx: type_ctx,
+                env: &env,
+            };
+            match undefinedness(&mut types, ty) {
+                Undefinedness::CannotBeUndefined | Undefinedness::Unseen => None,
+                Undefinedness::StandsForAnother | Undefinedness::CanBeUndefined => {
                     Some(TypeMismatch::NotUndefined)
                 }
             }

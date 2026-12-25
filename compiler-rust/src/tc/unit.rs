@@ -221,9 +221,6 @@ fn unbuilt(arena: &ParseArena, declaration: &TypeDeclaration) -> Result<(), Decl
             "tag" if matches!(declaration.ptype_kind, TypeKind::Ptype_variant(_)) => {
                 Declined::VariantRuntime
             }
-            "notUndefined" | "instanceOf" | "typeOf" | "module" | "scope" => {
-                Declined::RuntimeAnnotation
-            }
             _ => continue,
         };
         return Err(reason);
@@ -499,6 +496,22 @@ impl Worker {
                 Err(stop)
             }
         }
+    }
+
+    /// The error of an annotation that refuses the unit
+    /// (`decl::Decls::annotation_error`), which the reset forgets. Until the
+    /// reporter reads the worker. (R8c)
+    #[cfg(test)]
+    pub(super) fn check_unit_error(
+        &mut self,
+        unit: &Unit<'_>,
+        source: &mut dyn UnitSource,
+    ) -> Option<Box<crate::types::typemod::TypeModError>> {
+        let walked = self.walk(unit, source);
+        let error = self.decls.annotation_error.take();
+        assert!(error.is_none() || walked == Err(Stop::Error));
+        self.reset();
+        error
     }
 
     /// [`Worker::check_unit`] without the reset.

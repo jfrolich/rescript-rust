@@ -31,6 +31,7 @@ use crate::driver::{CompilerOptions, compile_source_in_process};
 use crate::parse_arena::ParseArena;
 use crate::parser::ast::StructureItem;
 use crate::parser::{Parser, module};
+use crate::types::variant_runtime::ValueShape;
 use crate::types::context::TypeContext;
 use std::fmt::Write;
 use std::sync::Arc;
@@ -2499,6 +2500,13 @@ impl NewSide {
                 .map(|&bits| crate::types::Variance::from_bits(bits))
                 .collect::<Vec<_>>()
         );
+        match self.decls.shape(type_index) {
+            ValueShape::Unstated => {}
+            ValueShape::NeverUndefined => out.push_str("  shape never-undefined\n"),
+            ValueShape::RecognizedAs(shape) => {
+                let _ = writeln!(out, "  shape {:?}", shape.block_type);
+            }
+        }
         if row.manifest.0 != NONE {
             let _ = writeln!(out, "  manifest {}", printed.next().unwrap());
         }

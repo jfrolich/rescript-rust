@@ -1,6 +1,9 @@
 //! Immutable publication pools. Names and paths are indices, never owned per item.
-use super::graph::{Node, Param, Ty};
+use super::graph::{NONE, Node, Param, Ty};
 use super::template::Template;
+use crate::types::variant_runtime::{
+    BlockType, ClassBlocks, ClassName, Instance, ShapeAllocation, ShapeBlocks, ValueShape,
+};
 
 /// A namespace tag occupies one byte in an export row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +103,8 @@ pub struct Segment {
 pub(crate) const DECL_PRIVATE: u8 = 1;
 /// [`TypeDecl::flags`]: `type_immediate`.
 pub(crate) const DECL_IMMEDIATE: u8 = 2;
+/// [`TypeDecl::flags`]: `type_representation = Unboxed`.
+pub(crate) const DECL_UNBOXED: u8 = 4;
 
 impl Segment {
     /// O(length), no allocation: string `index` of the string pool. Names are
@@ -108,6 +113,56 @@ impl Segment {
         let range = self.signature.strings[index as usize];
         let bytes = range.start as usize..(range.start + range.len) as usize;
         std::str::from_utf8(&self.signature.bytes[bytes]).expect("a segment string is UTF-8")
+    }
+
+    // ----- What a declaration states about its values -----
+
+    /// A class name from its module (`NONE` for a global) and path.
+    fn class_name(&self, module: u32, path: u32) -> ClassName {
+        ClassName {
+            module_: (module != NONE).then(|| self.text(module).to_owned()),
+            path: self.text(path).to_owned(),
+        }
+    }
+
+    /// O(ancestors): a kind. A class or array kind gets fresh block allocations:
+    /// `from_old` keeps no allocation identity.
+    pub(crate) fn block_type(&self, row: u32) -> BlockType {
+        match self.signature.block_types[row as usize] {
+            BlockTypeRow::Number => BlockType::Number,
+            BlockTypeRow::String => BlockType::String,
+            BlockTypeRow::Bigint => BlockType::Bigint,
+            BlockTypeRow::Boolean => BlockType::Boolean,
+            BlockTypeRow::Array => BlockType::Instance(Instance::Array(ShapeAllocation::fresh())),
+            BlockTypeRow::Class {
+                module,
+                name,
+                ancestors,
+            } => BlockType::Instance(Instance::Class {
+                name: self.class_name(module, name),
+                ancestors: self.signature.indices
+                    [ancestors.start as usize..(ancestors.start + ancestors.len) as usize]
+                    .chunks_exact(2)
+                    .map(|pair| self.class_name(pair[0], pair[1]))
+                    .collect(),
+                blocks: ClassBlocks::fresh(ancestors.len as usize / 2),
+            }),
+            BlockTypeRow::Symbol => BlockType::Symbol,
+            BlockTypeRow::Function => BlockType::Function,
+            BlockTypeRow::Object => BlockType::Object,
+            BlockTypeRow::Unknown => BlockType::Unknown,
+        }
+    }
+
+    /// O(ancestors): what a declaration states about its values.
+    pub(crate) fn value_shape(&self, row: u32) -> ValueShape {
+        match self.signature.shapes[row as usize] {
+            ShapeRow::Unstated => ValueShape::Unstated,
+            ShapeRow::NeverUndefined => ValueShape::NeverUndefined,
+            ShapeRow::Recognized(block_type) => {
+                ValueShape::recognized_as(self.block_type(block_type), ShapeBlocks::fresh())
+            }
+        }
     }
 
     /// O(1): source identity, without changing the instantiation representation.

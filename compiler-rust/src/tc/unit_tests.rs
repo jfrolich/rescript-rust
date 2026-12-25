@@ -63,7 +63,7 @@ const BOTH: &[(&str, Says)] = &[
     ),
     ("type tNN = | @foo A | @deprecated B(int)", Checked),
     ("@deprecated type tNN = int", Scan(Declined::DeprecatedType)),
-    ("@notUndefined type tNN", Scan(Declined::RuntimeAnnotation)),
+    ("@notUndefined type tNN", Checked),
     (
         "type tNN = int\n@foo @warning(\"-3\") and uNN = int",
         Scan(Declined::WarningAttribute),
@@ -299,10 +299,7 @@ fn a_declaration_declines_for_what_is_written_first() {
 /// the checker, and nothing of it is left for one to read.
 #[test]
 fn an_attribute_that_ocamls_checker_does_not_read_is_no_reason() {
-    use Declined::{
-        DeprecatedType, RecordAttribute, RuntimeAnnotation, Unboxed, VariantRuntime,
-        WarningAttribute,
-    };
+    use Declined::{DeprecatedType, RecordAttribute, Unboxed, VariantRuntime, WarningAttribute};
     // `DECLARATION`s come first, then the members, then the annotations.
     const PLACES: [&str; 12] = [
         "@A type t\ntype u = t",
@@ -385,11 +382,12 @@ fn an_attribute_that_ocamls_checker_does_not_read_is_no_reason() {
         ("as", &[4], Some(RecordAttribute)),
         ("as", &[5, 6], Some(VariantRuntime)),
         ("immediate", &[1, 2, 3], None),
-        ("notUndefined", &[0, 1, 2, 3], Some(RuntimeAnnotation)),
-        ("instanceOf", &[0, 1, 2, 3], Some(RuntimeAnnotation)),
-        ("typeOf", &[0, 1, 2, 3], Some(RuntimeAnnotation)),
-        ("module", &[0, 1, 2, 3], Some(RuntimeAnnotation)),
-        ("scope", &[0, 1, 2, 3], Some(RuntimeAnnotation)),
+        // On an abstract type and an abbreviation it is stated.
+        ("notUndefined", &[2, 3], None),
+        ("instanceOf", &[0, 1, 2, 3], None),
+        ("typeOf", &[0, 1, 2, 3], None),
+        ("module", &[0, 1, 2, 3], None),
+        ("scope", &[0, 1, 2, 3], None),
         ("foo", &[], None),
     ];
     let mut side = NewSide::new();
@@ -413,9 +411,11 @@ fn an_attribute_that_ocamls_checker_does_not_read_is_no_reason() {
                     (None, found) => {
                         unread += 1;
                         let found = match found {
-                            Verdict::Accepted(text) => {
-                                Verdict::Accepted(text.replace("  @immediate\n", ""))
-                            }
+                            Verdict::Accepted(text) => Verdict::Accepted(
+                                text.replace("  @immediate\n", "")
+                                    .replace("  shape never-undefined\n", "")
+                                    .replace("  shape String\n", ""),
+                            ),
                             other => other,
                         };
                         // An abstract type is immediate when it says so.
@@ -841,7 +841,10 @@ fn kept(worker: &Worker) -> Vec<usize> {
 /// is checked as by a new worker.
 #[test]
 fn a_thousand_units_leave_one_worker_as_it_was() {
-    let library = Library::new(&[("Dep", "type t<'a> = {f: 'a}\ntype u = t<int>\ntype v = A(int) | B(int)")]);
+    let library = Library::new(&[(
+        "Dep",
+        "type t<'a> = {f: 'a}\ntype u = t<int>\ntype v = A(int) | B(int)",
+    )]);
     let texts = [
         "type a<'p> = array<Dep.t<'p>>\ntype rec b = {x: c, y: Dep.u} and c = A(b) | B(a<int>)",
         "type a = Missing.t",

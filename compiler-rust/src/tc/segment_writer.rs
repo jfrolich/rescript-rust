@@ -12,6 +12,7 @@ use crate::attribute_payload::AttributePayload;
 use crate::binary_ast::marshal::MarshalFragment;
 use crate::fast_hash::FastState;
 use crate::types::external_ffi_types as ffi;
+use crate::types::variant_runtime::{BlockType, ClassName, Instance, ValueShape};
 use std::hash::BuildHasher;
 
 /// O(1): a node head; arities need 24 bits.
@@ -152,6 +153,54 @@ impl Writer {
             self.rows.indices.push(index);
         }
         tail(self.rows.indices.len(), start)
+    }
+
+    /// Amortized O(names): a contiguous range of `indices`, a module
+    /// (`NONE` for a global) and a path for each class name.
+    fn class_names(&mut self, names: &[ClassName]) -> Range {
+        let start = self.rows.indices.len() as u32;
+        for name in names {
+            let module = self.opt_string(name.module_.as_deref());
+            self.rows.indices.push(module);
+            let path = self.string(&name.path);
+            self.rows.indices.push(path);
+        }
+        tail(self.rows.indices.len(), start)
+    }
+
+    /// O(ancestors).
+    pub(crate) fn block_type(&mut self, block_type: &BlockType) -> u32 {
+        let row = match block_type {
+            BlockType::Number => BlockTypeRow::Number,
+            BlockType::String => BlockTypeRow::String,
+            BlockType::Bigint => BlockTypeRow::Bigint,
+            BlockType::Boolean => BlockTypeRow::Boolean,
+            BlockType::Instance(Instance::Array(_)) => BlockTypeRow::Array,
+            BlockType::Instance(Instance::Class {
+                name, ancestors, ..
+            }) => BlockTypeRow::Class {
+                module: self.opt_string(name.module_.as_deref()),
+                name: self.string(&name.path),
+                ancestors: self.class_names(ancestors),
+            },
+            BlockType::Symbol => BlockTypeRow::Symbol,
+            BlockType::Function => BlockTypeRow::Function,
+            BlockType::Object => BlockTypeRow::Object,
+            BlockType::Unknown => BlockTypeRow::Unknown,
+        };
+        push(&mut self.rows.block_types, row)
+    }
+
+    /// O(ancestors).
+    pub(crate) fn shape(&mut self, shape: &ValueShape) -> u32 {
+        let row = match shape {
+            ValueShape::Unstated => ShapeRow::Unstated,
+            ValueShape::NeverUndefined => ShapeRow::NeverUndefined,
+            ValueShape::RecognizedAs(shape) => {
+                ShapeRow::Recognized(self.block_type(&shape.block_type))
+            }
+        };
+        push(&mut self.rows.shapes, row)
     }
 
     /// Amortized O(pairs).

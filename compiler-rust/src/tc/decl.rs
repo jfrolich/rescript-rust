@@ -17,6 +17,7 @@ use super::Stop;
 use super::decl_checks::Checks;
 use super::decl_constraints::{Constraints, declared_instance};
 use super::decl_properties::{CONTRAVARIANT, COVARIANT, FULL, INJECTIVE, Properties, is_immediate};
+use super::decl_runtime::Stated;
 use super::expand::{
     ABBREV, DATATYPE, ExpandMode, IMMEDIATE_TYPE, LOCAL, Manifest, PLAIN_PARAMS, PREDEF, TypeInfo,
 };
@@ -34,6 +35,7 @@ use crate::parser::ast::{
     ConstructorArguments, ConstructorDeclaration, LabelDeclaration, MutableFlag, TypeDeclaration,
     TypeKind,
 };
+use crate::types::typemod::TypeModError;
 
 /// The exceptions every unit starts with (`common_initial_env`,
 /// compiler/ml/predef.ml:442-458).
@@ -77,6 +79,9 @@ pub const STUB: u8 = 16;
 /// `@immediate` is written on it: with [`IMMEDIATE`] after the fixpoint, or
 /// the declaration is refused. (R5a-7)
 pub const MARKED_IMMEDIATE: u8 = 64;
+/// It states what its values are at run time: it has a row of
+/// [`Decls::stated`]. (R6e)
+pub const STATED: u8 = 128;
 /// A record represented as a JavaScript array (`Record_array`,
 /// compiler/ml/record_runtime.ml:29-34); any other is `Record_regular`.
 /// (R5a-4)
@@ -196,8 +201,7 @@ pub struct DeclWarning {
 pub const LABEL_WARNING: u32 = 1 << 31;
 
 /// What `Predef` declares of one type (compiler/ml/predef.ml:215-445).
-/// Its shape (`type_shape`, `type_representation`) is not here: the slice
-/// that reads it adds it (R6e).
+/// Its `type_shape` is `decl_runtime::predefined_shape`.
 #[derive(Clone, Copy, Debug)]
 pub struct Predefined {
     pub name: &'static str,
@@ -395,6 +399,11 @@ pub struct Decls {
     pub error: Option<DeclError>,
     /// The scratch of the variances and immediacies of a group. (R5a-7)
     pub properties: Properties,
+    /// What the declarations with [`STATED`] state, in the order of their type
+    /// indices. (R6e)
+    pub stated: Vec<Stated>,
+    /// Written with the `Stop::Error` of [`DeclErrorKind::Annotation`]. (R6e)
+    pub annotation_error: Option<Box<TypeModError>>,
 }
 
 /// Which error of a group [`DeclError`] is.
@@ -417,6 +426,9 @@ pub enum DeclErrorKind {
     /// type, twice, at its declaration. The other cycles have no
     /// [`DeclError`] yet.
     RecursiveAbbrev,
+    /// A runtime annotation that is ill-formed or disagrees with the type it
+    /// abbreviates, at the declaration: [`Decls::annotation_error`]. (R6e)
+    Annotation,
 }
 
 /// What the reporter (R8c) is told of an error of a group.
@@ -630,6 +642,8 @@ impl Decls {
             constraints,
             error,
             properties,
+            stated,
+            annotation_error,
         } = self;
         rows.truncate(*first as usize);
         members.truncate(kept.members as usize);
@@ -646,6 +660,8 @@ impl Decls {
         constraints.reset();
         *error = None;
         properties.clear();
+        stated.clear();
+        *annotation_error = None;
     }
 
     /// `Stop::Error` with its [`DeclError`] written. O(1). (R5a-8)
@@ -722,13 +738,19 @@ impl Decls {
             let kind = DeclErrorKind::RecursiveAbbrev;
             return Err(self.refuse(kind, declaration.ptype_loc.0, ty, ty));
         }
-        // Steps 14, 15 and 18. Which of them refuses decides nothing but the
-        // error, so that is asked when one does.
+        // Steps 14 and 15, the annotations and step 18. Which of them refuses
+        // decides nothing but the error, so that is asked when one does.
         let regular = self.same_parameters(annot.c);
         self.stop_expansions(annot.c);
         let checked = match self.checks.unbound {
             true => Err(Stop::Error),
-            false => self.check_constraints(annot, group),
+            false => {
+                let annotations = match regular {
+                    Ok(()) => self.check_annotations(annot, group),
+                    Err(_) => Ok(()),
+                };
+                annotations.and_then(|()| self.check_constraints(annot, group))
+            }
         };
         if let Err(stop) = regular.and(checked) {
             self.irregular(annot, group);
@@ -924,6 +946,7 @@ impl Decls {
         #[cfg(test)]
         super::steps::tick();
         let type_index = self.group + at;
+        self.state(annot.arena, type_index, declaration)?;
         if recursive {
             annot
                 .scopes

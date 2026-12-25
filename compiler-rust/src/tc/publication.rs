@@ -25,6 +25,7 @@ use super::unit::{Item, Unit, Worker, exported};
 use crate::ident::IdentFlags;
 use crate::parse_arena::{LocIdx, ParseArena};
 use crate::parser::ast::{Attribute, PrimitiveRepr, TypeDeclaration, TypeKind, ValueDescription};
+use crate::types::variant_runtime::ValueShape;
 
 /// `Pdot`'s position when nobody says one (`nopos`, compiler/ml/path.ml). No
 /// path in a type needs one: two paths are the same without it (`Path.same`),
@@ -644,6 +645,7 @@ pub(super) fn publish_unit(
                     len: u32::from(decl.arity),
                 },
                 manifest,
+                shape: decls.shape(type_index),
             };
             let members = &decls.members[decl.members as usize..][..decl.member_len as usize];
             let row = declaration.write(&mut out, variances, members.len() as u32, |out, at| {
@@ -768,6 +770,7 @@ struct Declaration<'a> {
     path: u32,
     parameters: Range,
     manifest: u32,
+    shape: &'a ValueShape,
 }
 
 impl Declaration<'_> {
@@ -892,7 +895,7 @@ impl Declaration<'_> {
             attributes,
             inlined_records: Range::default(),
             representation,
-            shape: push(&mut out.w.rows.shapes, ShapeRow::Unstated),
+            shape: out.w.shape(self.shape),
             newtype_level: NONE,
             scope_level: NONE,
         };

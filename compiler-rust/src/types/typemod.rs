@@ -4351,11 +4351,11 @@ fn parser_attrs_have_unboxed(arena: &ParseArena, attrs: &Attributes) -> bool {
 
 /// typedecl.ml `transl_declaration`: `Ast_untagged_variants.
 /// check_runtime_annotation ~loc:ptype_loc ~is_abstract_or_abbreviation:
-/// (ptype_kind = Ptype_abstract) ptype_attributes`.
-fn check_declaration_runtime_annotation(
+/// (ptype_kind = Ptype_abstract) ptype_attributes`, and what it found.
+pub(crate) fn check_declaration_runtime_annotation(
     arena: &ParseArena,
     decl: &crate::parser::ast::TypeDeclaration,
-) -> TypeModResult<()> {
+) -> TypeModResult<Option<crate::types::variant_layout::RuntimeAnnotation>> {
     let attrs = decl.ptype_attributes.iter().map(|(name, payload)| {
         crate::types::variant_layout::AnnotationAttribute {
             name: arena.get_string(name.txt),

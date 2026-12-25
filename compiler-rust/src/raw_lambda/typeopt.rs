@@ -223,36 +223,6 @@ pub(crate) fn abstractness(ctx: &TypeContext, env: &Env, ty: TypeExprRef) -> Abs
     }
 }
 
-/// typeopt.ml `undefinedness`: whether a type can hold `undefined`, as far
-/// as the compiler sees.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Undefinedness {
-    CannotBeUndefined,
-    Unseen,
-    StandsForAnother,
-    CanBeUndefined,
-}
-
-/// typeopt.ml `undefinedness`: an opaque abstract type or a JavaScript
-/// object type has a representation the compiler does not see.
-pub(crate) fn undefinedness(ctx: &TypeContext, env: &Env, ty: TypeExprRef) -> Undefinedness {
-    if type_cannot_contain_undefined(ctx, env, ty) {
-        return Undefinedness::CannotBeUndefined;
-    }
-    match abstractness(ctx, env, ty) {
-        Abstractness::Opaque => Undefinedness::Unseen,
-        Abstractness::StandsForAnother => Undefinedness::StandsForAnother,
-        Abstractness::NotAbstract => {
-            let expanded = crate::types::ctype::expand_head_opt(ctx, env, ty);
-            if matches!(&*ctx.get_desc(expanded), TypeDesc::Tobject { .. }) {
-                Undefinedness::Unseen
-            } else {
-                Undefinedness::CanBeUndefined
-            }
-        }
-    }
-}
-
 pub(crate) fn type_cannot_contain_undefined_no_env(ctx: &TypeContext, ty: TypeExprRef) -> bool {
     fn rec(ctx: &TypeContext, ty: TypeExprRef, seen: &mut HashSet<TypeExprRef>) -> bool {
         let ty = ctx.repr(ty);

@@ -11980,7 +11980,6 @@ the two judges finds a reason, and in what order, is in 10.19.
 | `AliasedLocalType` | a type of this unit through an alias of a module of this unit | R6d |
 | `RecordAttribute` | `@as("name")` on a field | R6e |
 | `DeprecatedType` | `@deprecated` on a type | R5b |
-| `RuntimeAnnotation` | `@notUndefined`, `@instanceOf`, `@typeOf`, `@module` or `@scope` on a type | R6e |
 | `DerivedItem` | a derived item (3.9) | R6g |
 
 ### 10.6 The oracles
@@ -14226,7 +14225,7 @@ call. The numbers follow 10.17's.
     | Found by | Reasons | Why there |
     |---|---|---|
     | scan, by the kind of the item | `Expression`, `Module`, `RecursiveModule`, `ModuleType`, `Open`, `Include`, `Exception`, `ExtensionItem`, `DerivedItem`, `WarningAttribute` | the tree says it |
-    | scan, in a declaration | `RecordAttribute`, `DeprecatedType`, `RuntimeAnnotation`, `WarningAttribute`, `Unboxed`, `VariantRuntime`, `Arity`, `Reexport`, `PrivateRow`, `PrivateType`, `ExtensibleType` (`type t += A` is an item), `RecordSpread`, `VariantSpread`, `InlineRecord`, `GadtConstructor` | the declaration's own fields say it |
+    | scan, in a declaration | `RecordAttribute`, `DeprecatedType`, `WarningAttribute`, `Unboxed`, `VariantRuntime`, `Arity`, `Reexport`, `PrivateRow`, `PrivateType`, `ExtensibleType` (`type t += A` is an item), `RecordSpread`, `VariantSpread`, `InlineRecord`, `GadtConstructor` | the declaration's own fields say it |
     | scan, last | `Interface` | a fact of the unit |
     | walk, in an annotation | `ObjectType`, `PolyVariantType`, `PolyType`, `PackageType`, `ExtensionType`, `WarningAttribute` | the scan would walk every annotation a second time |
     | walk, by a name | `AbstractModule`, `FunctorApplication`, `ModulePath`, `AliasedLocalType`, `MissingType` | what a path names is known when it is looked up |
@@ -14318,7 +14317,7 @@ call. The numbers follow 10.17's.
     | `unboxed` | a type and a constructor (typedecl.ml:62, 496) | `Unboxed` | R6e |
     | `tag` | a variant and a constructor (typedecl.ml:515, 1638) | `VariantRuntime` | R6e |
     | `as` | a constructor; a field when it names it (record_runtime.ml:57) | `VariantRuntime`; `RecordAttribute` | R6e |
-    | `notUndefined`, `instanceOf`, `typeOf`, `module`, `scope` | a type (`check_runtime_annotation`, typedecl.ml:415) | `RuntimeAnnotation` | R6e |
+    | `notUndefined`, `instanceOf`, `typeOf`, `module`, `scope` | a type (`check_runtime_annotation`, typedecl.ml:415) | none: `decl_runtime.rs` | R6e |
     | `immediate` | a type, by its name only (builtin_attributes.ml:178) | built | - |
     | every other, and these elsewhere | nowhere | carried along: publication takes them from the parse tree | R5a-9 |
 
@@ -16208,7 +16207,8 @@ nodes by address where I read it; the JavaScript of step B is the test.
 ### 10.25 R6e as designed: externals, runtime representations, coercions of declared types
 
 Decisions are numbered from 180. Built: externals (180 to 184). No figure is measured. "Program" means
-that a program was put to the OCaml compiler; every other rule is from reading.
+that a program was put to the OCaml compiler; every other rule is from reading. Annotations on
+declarations are built too (185 for shapes, 186 for shapes, 187 to the annotation against the manifest).
 
 **Externals.** Where the FFI is decided:
 
@@ -16252,8 +16252,9 @@ that a program was put to the OCaml compiler; every other rule is from reading.
      parameters; `Bad_unboxed_attribute` after the constraints; shapes after the duplicate check, against
      the environment BEFORE the group plus the group; layouts after the check of free variables; then
      the annotation against the manifest; then the constraints. A shape needs as many rounds as the
-     group has levels. In dependency order one visit a declaration is enough, which is what is built;
-     a cycle keeps OCaml's bound of 100 expansions.
+     group has levels. Built: a shape has no error, so the shapes are resolved together with the check
+     against the manifest, when no cycle is left, each after the one its manifest leads to. A walk
+     along the expansions ends after 100, as OCaml's does.
 
 **Representations.**
 

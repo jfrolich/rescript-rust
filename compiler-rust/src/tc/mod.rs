@@ -107,9 +107,6 @@ pub enum Declined {
     RecordAttribute,
     /// `@deprecated` on a type: each use of it warns. (R5b)
     DeprecatedType,
-    /// `@notUndefined`, `@instanceOf` or `@typeOf` on a type, and the
-    /// `@module` and `@scope` that go with them: they are checked. (R6e)
-    RuntimeAnnotation,
     DerivedItem,
 }
 
@@ -196,6 +193,7 @@ pub(crate) mod decl_checks;
 pub(crate) mod decl_constraints;
 pub(crate) mod decl_properties;
 pub(crate) mod decl_regular;
+pub(crate) mod decl_runtime;
 #[allow(dead_code)]
 pub(crate) mod walk;
 #[allow(dead_code)]
@@ -277,3 +275,5 @@ mod r5a8_tests;
 mod r5a9_tests;
 #[cfg(test)]
 mod r6e_tests;
+#[cfg(test)]
+mod r6e_annotation_tests;
