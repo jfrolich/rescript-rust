@@ -6478,8 +6478,7 @@ rows of `instance`, `copy` and `expand_head`, by 107 and 111), 100
      old side does (`ctype::record_trace_expansions`); the new side
      expands no trace yet (item 5 of "Corrections after the review of
      the ninth turn", at the end of 8.11);
-     one (4,000,069, corrected since: today's checker expands both heads
-     before it lowers) is the chain of `try_expand_head`, which makes
+     one (4,000,069) is the chain of `try_expand_head`, which makes
      the unexpanded abbreviation a member before unify2 lowers it
      (ctype.ml:1271-1276 then 587-589): the new side refuses the
      abbreviation itself, the old side lowers it and reports a node
@@ -9603,15 +9602,14 @@ beside its OCaml function, then the final review).
    Against the prototype the test passed: all 77 seeds fit, the four
    `NIL` seeds not read before (69000217, 84000296, 12000099,
    14000052) included, each differing only in `nil` nodes the old side
-   shares. Still unseen: the `Equal` class takes a new side that
-   answers `equal = true` wrongly on a listed seed, since that is what
-   the class expects there; a `FreeUnivar` seed is judged on its first
+   shares. The `Equal` class and its two lists are
+   gone (item 5). Still unseen: a `FreeUnivar` seed is judged on its first
    difference only; and a fault of the new side that makes a listed
    seed agree is seen by the set of seeds, not by the class (a
    `duplicate_type` that keeps `nil` failed the existing assertion).
 5. OWED, today's checker, each with a source program first (decision
    20): `equal` on a row that a unification extended
-   (`equal_rows_without_renaming` expands the field `row_more` where
+   (`eqtype_row` expands the field `row_more` where
    OCaml follows the chain, ctype.ml:3323 and btype.ml:148-151; 68
    seeds); the copy of `moregeneral` keeps `Tnil` (subst.ml:135-143; 7
    seeds, sharing only); `moregen_occur` asks `occur_univar` only with

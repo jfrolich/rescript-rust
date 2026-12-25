@@ -21372,6 +21372,47 @@ module M3: {
         }
     }
 
+    /// `Ctype.equal` backtracks (ctype.ml:3357-3372). For `type c<'p> = 'x
+    /// constraint 'p = array<'x>` the expansion of `c<'v>` unifies `'v` with
+    /// `array<'x>`; `'v` is a variable again after the comparison, whatever
+    /// its answer. Fails when `equal` restores nothing.
+    #[test]
+    fn equal_leaves_the_argument_of_a_constrained_parameter() {
+        let ctx = TypeContext::new(std::sync::Arc::new(IdGenerator::new()));
+        let mut env = initial_env(&ctx);
+        let id = ctx.create_ident("c");
+        let body = ctx.new_generic_var(None);
+        let param = ctx.new_generic_constr(
+            Path::pident(crate::types::predef::ident_array()),
+            vec![body],
+        );
+        let decl = crate::types::decl::TypeDeclaration {
+            type_params: vec![param],
+            type_manifest: Some(body),
+            ..alias_decl(&ctx, &env, None)
+        };
+        env.store_type(&ctx, id, decl);
+        let int = || ctx.new_constr(Path::pident(crate::types::predef::ident_int()), vec![]);
+        for (rename, left) in [(false, true), (true, true), (true, false)] {
+            let argument = ctx.new_var(None);
+            let applied = ctx.new_constr(Path::pident(id), vec![argument]);
+            let (one, other) = if left {
+                (applied, int())
+            } else {
+                (int(), applied)
+            };
+            assert!(!crate::types::ctype::equal(
+                &ctx,
+                &env,
+                rename,
+                &[one],
+                &[other]
+            ));
+            assert_eq!(ctx.repr(argument), argument);
+            assert!(crate::types::btype::is_tvar(&ctx, argument));
+        }
+    }
+
     /// The rounds `compute_type_properties_fixpoint` runs on the group `ids`
     /// of `env`, and the variance it gives the first one.
     fn fixpoint_rounds(ctx: &TypeContext, env: &Env, ids: &[Ident]) -> (usize, TypesVariance) {
