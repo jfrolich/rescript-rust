@@ -27,6 +27,7 @@ use crate::driver::{
 use crate::js_ir::ModuleFormat;
 use crate::types::VariantLayoutRef;
 use crate::types::context::TypeContext;
+use crate::types::thread_store::stores_made;
 use crate::types::type_expr::TypeExprRef;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -500,6 +501,27 @@ fn a_unit_of_the_new_road_is_read_without_a_conversion() {
     );
     assert_eq!(fingerprints[0], fingerprints[1]);
     assert_eq!(fingerprints[2], fingerprints[1]);
+}
+
+/// The context of the tree gets the store of the thread, with what the units before opened
+/// (decision 172): the bridge's own context, which read `Low`, is gone by then.
+#[test]
+fn the_tree_gets_the_store_of_the_thread() {
+    let library = Library::new(&[("Low", "type t = A")]);
+    let compile = |name: &str, checker| {
+        let options = options(checker, &["Low"], "-a");
+        let (text, file) = ("type u = {x: Low.t}", format!("{name}.res"));
+        let _ = compiled();
+        compile_source_in_process(text, &file, name, &options, &library.registry, false, None)
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(compiled(), checker == CheckerChoice::New, "{name}");
+    };
+    compile("First", CheckerChoice::New);
+    let made = stores_made();
+    compile("Second", CheckerChoice::New);
+    compile("Third", CheckerChoice::Old);
+    compile("Fourth", CheckerChoice::New);
+    assert_eq!(stores_made(), made);
 }
 
 /// A unit with a warning is today's, and its text is printed once (decision 162).
