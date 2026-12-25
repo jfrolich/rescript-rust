@@ -30230,6 +30230,52 @@ OCaml answers, the answer is the same, in `super_errors/fixtures`:
   No fixture: the harnesses record OCaml's answer
   (`a_missing_constructor_is_not_taken_for_another`).
 
+- **K-3, kept: OCaml's answer is wrong, and can change the JavaScript.** An
+  example of a missing case is typed again to see whether it can occur. OCaml
+  types a record's rest again too, by the name of its type, and takes a failure
+  for "cannot occur" (`conv_record_rest`, parmatch.ml:1960-1972). Then the match
+  counts as complete: no warning 8, and one of the cases is taken for the
+  missing value. Here a rest keeps the type it has in its case. Each of these
+  matches is incomplete, and only OCaml is silent:
+
+  ```rescript
+  type s = {b: bool}
+  type r = {a: int, b: bool}
+  // a case names a field of the rest, and the rest comes later
+  let f1 = (x: r) => switch x { | {a: 2, b: true} => 1 | {a: 1, ...s as z} => 0 }
+  // two rests of one name
+  let f2 = (x: (r, r)) => switch x {
+    | ({a: 1, ...s as z}, _) => 0
+    | (_, {a: 1, ...s as z}) => 1
+  }
+  // an example of several patterns that do not bind the same rests
+  let f3 = (x: array<r>) => switch x {
+    | [{a: 1, ...s as z}, _] => 1
+    | [_, {a: 2, ...s as y}] => 2
+  }
+  // the name of the type has another meaning after an `open`
+  module M = { type t = {b: bool} }
+  open M
+  module N = {
+    module M = { type t = int }
+    let f4 = (x: r) => switch x { | {a: 1, ...t as z} => 0 }
+  }
+  ```
+
+  With `module M = {}` in `N`, OCaml refuses the program: "This type
+  constructor, `M.t`, can't be found."
+
+  An example that names a field of the rest without `?` is written without the
+  rest, `{a: 2, b: false, _}`: with it, it would be no pattern. Where OCaml
+  writes an example its text is the same.
+
+  *Warning 112 is given once.* A field bound with `?` that is also in the rest
+  is reported at the pattern. OCaml reports it at the same place again each time
+  it types an example, so two or three times in all.
+
+  No fixture for these: the harnesses record OCaml's answer
+  (`a_rest_does_not_hide_a_missing_case`).
+
 ## L — the unit's own name
 
 - **L-1, kept.** `-open Own.M`, where `Own` is the unit being compiled. In a

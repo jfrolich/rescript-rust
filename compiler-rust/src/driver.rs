@@ -13055,6 +13055,37 @@ let written = () => switch F({}) { | F(r) => { r.p = Some(2); r.p } | _ => None 
         }
     }
 
+    /// CHECKER_DEPARTURES K-3: OCaml takes each of these for complete, so no
+    /// fixture can hold them.
+    #[test]
+    fn a_rest_does_not_hide_a_missing_case() {
+        let options = super::CompilerOptions { nopervasives: true, ..Default::default() };
+        let types = "type s = {b: bool}\ntype r = {a: int, b: bool}\ntype s2 = {b?: int, c: int}\ntype r2 = {a: int, b?: int, c: int}\n";
+        for (source, example) in [
+            // A field of the rest, named by another case.
+            ("let f = (x: r) => switch x { | {a: 2, b: true} => 1 | {a: 1, ...s as z} => 0 }", "| {a: 2, b: false, _}"),
+            ("let f = (x: r2) => switch x { | {a: 2, b: 1} => 1 | {a: 1, ...s2 as z} => 0 }", "| {a: 2, b: Some(0), _}"),
+            // Two rests of one name.
+            ("let f = (x: (r, r)) => switch x { | ({a: 1, ...s as z}, _) => 0 | (_, {a: 1, ...s as z}) => 1 }", "({a: 0, ...z}, {a: 0, ...z})"),
+            // The type of the rest has another name, or none.
+            ("module M = { type t = {b: bool} }\nopen M\nmodule N = { module M = { type t = int }\nlet f = (x: r) => switch x { | {a: 1, ...t as z} => 0 } }", "| {a: 0, ...z}"),
+            ("module M = { type t = {b: bool} }\nopen M\nmodule N = { module M = {}\nlet f = (x: r) => switch x { | {a: 1, ...t as z} => 0 } }", "| {a: 0, ...z}"),
+        ] {
+            let compiled = super::compile_source_in_process(
+                &format!("{types}{source}\n"),
+                "Rest.res",
+                "Rest",
+                &options,
+                &crate::cmi::persistent_env::ModuleRegistry::new(),
+                false,
+                None,
+            )
+            .expect("compiles");
+            assert!(compiled.warnings.contains("You forgot to handle"), "{source}: {}", compiled.warnings);
+            assert!(compiled.warnings.contains(example), "{example} for {source}: {}", compiled.warnings);
+        }
+    }
+
     /// CHECKER_DEPARTURES O-1: OCaml's compiler stops on both
     /// (`Matching.comp_exit`), so no fixture can hold them.
     #[test]
