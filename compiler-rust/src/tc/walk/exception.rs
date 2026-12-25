@@ -1,8 +1,9 @@
 //! Exceptions: declared, rebound and local (CHECKER_REWRITE.md 10.22, decisions
 //! 129 and 130). (R5b-6)
 
-use super::super::decl::{MEMBER_ARGS_SHIFT, OPEN};
+use super::super::decl::{DeprecatedException, MEMBER_ARGS_SHIFT, MEMBER_WARNS, OPEN};
 use super::super::graph::NONE;
+use super::super::report::reason_of;
 use super::super::scope::Binder;
 use super::super::{Declined, Stop};
 use super::{ErrorKind, Flow, FrameKind, Typed, Walk, Walker};
@@ -27,7 +28,7 @@ impl<'a> Walker<'a> {
             ExtensionConstructorKind::Pext_rebind(lid) => {
                 let member = self.rebound(lid)?;
                 let row = self.decls.members[member as usize];
-                let exception = self.exception_row(declared, row.types, row.types().len());
+                let exception = self.exception_row(declared, row.types, row.types().len())?;
                 self.w.rows.rebinds.push([exception, member, lid.loc.0]);
                 return Ok(exception);
             }
@@ -59,19 +60,40 @@ impl<'a> Walker<'a> {
                 (types as u32, arguments.len())
             }
         };
-        Ok(self.exception_row(declared, types, len))
+        self.exception_row(declared, types, len)
     }
 
     /// The row of an exception whose `len` types start at `types`. An attribute is
-    /// its own: `F` of `exception F = E` has none of `E`'s. O(attributes).
-    fn exception_row(&mut self, declared: &ExtensionConstructor, types: u32, len: usize) -> u32 {
+    /// its own: `F` of `exception F = E` has none of `E`'s. A `@deprecated` that is a
+    /// record without a `reason` does not warn (`deprecated_of_attrs_with_migrate`,
+    /// compiler/ml/builtin_attributes.ml:68-112). O(attributes) and the payload.
+    fn exception_row(
+        &mut self,
+        declared: &ExtensionConstructor,
+        types: u32,
+        len: usize,
+    ) -> Result<u32, Stop> {
         let arena = self.annot.arena;
         let mut flags = (len as u32) << MEMBER_ARGS_SHIFT;
         for (attribute, _) in &declared.pext_attributes {
             flags |= super::super::foreign::attribute_flag(arena.get_string(attribute.txt));
         }
         let name = self.name(declared.pext_name.txt);
-        self.decls.exception(name, types, flags)
+        let member = self.decls.exception(name, types, flags);
+        if flags & MEMBER_WARNS != 0 {
+            match reason_of(arena, &declared.pext_attributes)? {
+                Some((text, migrates)) => {
+                    let row = DeprecatedException {
+                        member,
+                        text,
+                        migrates,
+                    };
+                    self.decls.deprecated_exceptions.push(row);
+                }
+                None => self.decls.members[member as usize].flags &= !MEMBER_WARNS,
+            }
+        }
+        Ok(member)
     }
 
     /// `Pext_rebind` (typedecl.ml:1697-1772): the exception the path names, which is

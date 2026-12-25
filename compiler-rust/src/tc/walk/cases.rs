@@ -453,7 +453,7 @@ impl<'a> Walker<'a> {
     /// all of them (`partial_flag`, 2898 and 2913).
     fn leave_run(&mut self, cases: &[ast::Case]) -> Result<Flow, Stop> {
         let frame = *self.w.frames.last().expect("a frame is open");
-        let (node, warnings, base) = (frame.node, frame.walk.warnings, frame.base as usize);
+        let (node, base) = (frame.node, frame.base as usize);
         let run = Run::of(frame);
         let (first, end) = (self.w.values[base + FIRST], self.w.values[base + POOLED]);
         let matched = Ty(self.w.values[base + MATCHED]);
@@ -461,7 +461,7 @@ impl<'a> Walker<'a> {
         let handlers = frame.kind == FrameKind::Try;
         if handlers || run == Run::Exceptions {
             if checked {
-                self.delay_check(matched, first..end, warnings);
+                self.delay_check(matched, first..end);
             }
             if handlers {
                 self.w.values[base + ROW] = first;
@@ -469,7 +469,7 @@ impl<'a> Walker<'a> {
         } else {
             let mut partial = Partial::Total;
             if checked || self.guarded(cases, run) {
-                partial = self.check_cases(node, matched, first..end, checked, warnings)?;
+                partial = self.check_cases(node, matched, first..end, checked)?;
             }
             self.w.values[base + ROW] = switch_row(first, partial);
         }
@@ -510,7 +510,6 @@ impl<'a> Walker<'a> {
         ty: Ty,
         cases: Range<u32>,
         delayed: bool,
-        warnings: u32,
     ) -> Result<Partial, Stop> {
         if let [only] = self.w.cases[cases.start as usize..cases.end as usize]
             && only.guard == NONE
@@ -523,7 +522,7 @@ impl<'a> Walker<'a> {
         let loc = self.location(node);
         let partial = exhaust::check_partial(self, ty, loc, cases.clone())?;
         if delayed {
-            self.delay_check(ty, cases, warnings);
+            self.delay_check(ty, cases);
         }
         self.annot.c.g.end_def();
         Ok(partial)
@@ -531,13 +530,12 @@ impl<'a> Walker<'a> {
 
     /// Whether every case of a match is needed is asked at the end of the unit
     /// (`Delayed_checks`, 4925-4931). O(1).
-    fn delay_check(&mut self, ty: Ty, cases: Range<u32>, warnings: u32) {
+    fn delay_check(&mut self, ty: Ty, cases: Range<u32>) {
         let row = self.w.delayed.len() as u32;
         self.w.delayed.push(DelayedMatch {
             ty,
             first: cases.start,
             len: cases.end - cases.start,
-            warnings,
         });
         self.annot.scopes.arm_match(row);
     }

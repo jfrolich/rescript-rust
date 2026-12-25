@@ -173,8 +173,14 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
     ("type t = {x?: _}", Refuses),
     ("type t = {x?: int, x: int}", Refuses),
     ("type option = int\ntype t = {x?: int}", Refuses),
-    ("type option<'a, 'b> = ('a, 'b)\ntype t = {x?: int}", Refuses),
-    ("type option<'a> = array<'a> constraint 'a = string\ntype t = {x?: int}", Refuses),
+    (
+        "type option<'a, 'b> = ('a, 'b)\ntype t = {x?: int}",
+        Refuses,
+    ),
+    (
+        "type option<'a> = array<'a> constraint 'a = string\ntype t = {x?: int}",
+        Refuses,
+    ),
     ("type t = {x: int, y: missing, x: int}", Refuses),
     (
         "type t<'a> = {f: 'a => 'a, g: array<'a>}",
@@ -444,8 +450,10 @@ fn what_is_not_built_declines_under_its_name() {
     for (text, reason) in [
         ("@unboxed type t = {x: int}", Unboxed),
         ("@foo @unboxed type t = {x: int}", Unboxed),
-        ("@foo @instanceOf(\"X\") type t = {x: int}", RuntimeAnnotation),
-        ("@foo @deprecated type t = {x: int}", DeprecatedType),
+        (
+            "@foo @instanceOf(\"X\") type t = {x: int}",
+            RuntimeAnnotation,
+        ),
         ("type t = {x: int, y: {z: int}}", InlineRecord),
         ("type rec t = {x: int, y: {z: t}}", InlineRecord),
     ] {
@@ -500,7 +508,7 @@ fn span(arena: &ParseArena, loc: u32) -> String {
 /// the rows of `Scopes::warnings` with those of `Decls::warnings` put in at
 /// their places, as OCaml prints them.
 fn reports(side: &NewSide, arena: &ParseArena) -> Vec<String> {
-    let member = |row: &DeclWarning| {
+    let member = |loc: u32, row: &DeclWarning| {
         let name = |name: Name| side.scopes.names.text(name);
         let owner = |index: u32| name(side.decls.row_of(index).name);
         let kind = match row.second & LABEL_WARNING {
@@ -509,22 +517,24 @@ fn reports(side: &NewSide, arena: &ParseArena) -> Vec<String> {
         };
         format!(
             "{} the {kind} {} is defined in both types {} and {}.",
-            span(arena, row.loc),
+            span(arena, loc),
             name(row.name),
             owner(row.first),
             owner(row.second & !LABEL_WARNING)
         )
     };
     let mut out = Vec::new();
-    let mut members = side.decls.warnings.iter().peekable();
-    for (at, warning) in side.scopes.warnings.iter().enumerate() {
-        while let Some(row) = members.next_if(|row| row.at <= at as u32) {
-            out.push(member(row));
+    for warning in &side.scopes.warnings {
+        if warning.kind == WarningKind::DuplicateMember {
+            out.push(member(
+                warning.loc,
+                &side.decls.warnings[warning.a as usize],
+            ));
+            continue;
         }
         assert_eq!(warning.kind, WarningKind::Deprecated);
         out.push(format!("{} deprecated: old", span(arena, warning.loc)));
     }
-    out.extend(members.map(member));
     out
 }
 

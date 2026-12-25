@@ -42,8 +42,8 @@ use super::name_table::Name;
 use super::names::{ModuleShape, ModuleStep, PathErrorKind, PathWalk, READ, TypeTarget};
 use super::scope::{Found, Scopes, UnitSource};
 use super::segment::{
-    ConstructorArgumentsRow, DECL_IMMEDIATE, DECL_PRIVATE, DeclarationKind, EXTENDED,
-    ExtraDescriptor, Segment, TypeDecl,
+    AttributePayloadRow, ConstructorArgumentsRow, DECL_IMMEDIATE, DECL_PRIVATE, DeclarationKind,
+    EXTENDED, ExtraDescriptor, Segment, SemanticStringValue, TypeDecl,
 };
 use super::template::{Forward, RELATIVE, Template, parameters, slots};
 use super::unify::Checker;
@@ -690,6 +690,9 @@ impl ForeignTypes {
                 for attribute in &pools.attributes[attributes] {
                     flags |= attribute_flag(segment.text(attribute.name));
                 }
+                if flags & MEMBER_WARNS != 0 && !has_reason(segment, constructor.attributes) {
+                    flags &= !MEMBER_WARNS;
+                }
                 (
                     roots.start..roots.start + roots.len,
                     constructor.result,
@@ -763,6 +766,15 @@ impl ForeignTypes {
         (row, row == new)
     }
 
+    /// The exception of another unit whose row in `Decls::members` is `member`;
+    /// `None` for one of this unit. The rows ascend: a binary search with a hash a
+    /// step. (R5b-6)
+    pub fn exception_of(&self, member: u32) -> Option<ForeignException> {
+        let rows = &self.exceptions;
+        let found = rows.binary_search_by_key(&member, |exception| self.exception_rows[exception]);
+        Some(rows[found.ok()?])
+    }
+
     /// An exception of another unit translated for this one, as
     /// [`ForeignTypes::member`] does a constructor: its name, the first of its types
     /// in `types` and its flags. An inline record declines (R6e).
@@ -797,6 +809,9 @@ impl ForeignTypes {
         let attributes = row.attributes.start as usize..;
         for attribute in &pools.attributes[attributes][..row.attributes.len as usize] {
             flags |= attribute_flag(segment.text(attribute.name));
+        }
+        if flags & MEMBER_WARNS != 0 && !has_reason(segment, row.attributes) {
+            flags &= !MEMBER_WARNS;
         }
         let name = names.intern(segment.text(name));
         self.begin();
@@ -1200,6 +1215,25 @@ impl ForeignType {
             ConstructorArgumentsRow::Record(_) => 1,
         }
     }
+}
+
+/// Whether the `@deprecated` among `attributes` warns: a record without a
+/// `reason` does not (`deprecated_of_attrs_with_migrate`, compiler/ml/
+/// builtin_attributes.ml:68-112). O(attributes).
+fn has_reason(segment: &Segment, attributes: super::segment::Range) -> bool {
+    let pools = &segment.signature;
+    let range = attributes.start as usize..(attributes.start + attributes.len) as usize;
+    let found = pools.attributes[range]
+        .iter()
+        .find(|attribute| segment.text(attribute.name) == "deprecated");
+    found.is_some_and(
+        |attribute| match pools.attribute_payloads[attribute.payload as usize] {
+            AttributePayloadRow::Deprecated(row) => {
+                pools.deprecations[row as usize].reason != SemanticStringValue::Missing
+            }
+            _ => true,
+        },
+    )
 }
 
 /// The bit of `MemberRow::flags` an attribute of a constructor sets. O(1).

@@ -23,7 +23,8 @@ use super::expand::{
 use super::graph::{CONSTR, GENERIC, Graph, NONE, Node, TUPLE, Ty, VAR};
 use super::members::Members;
 use super::name_table::Name;
-use super::scope::{Binder, BinderKind, Key, Namespace, Scopes};
+use super::report::{read_deprecation, reads_a_reason};
+use super::scope::{Binder, BinderKind, Key, Namespace, Scopes, WarningKind};
 use super::segment::{EXTENDED, ExtraDescriptor};
 use super::template::Template;
 use super::unify::{Checker, Prefix};
@@ -189,15 +190,12 @@ impl MemberRow {
 
 /// Warning 30 (`Warnings.Duplicate_definitions`, compiler/ml/typedecl.ml:
 /// 1451, 1463): two declarations of one group have a constructor, or a
-/// label, of one name. A row, printed by nobody before the unit's end.
+/// label, of one name. What a
+/// row of `Scopes::warnings` with `WarningKind::DuplicateMember` names, whose
+/// place is the second member's (`pcd_loc`, `pld_loc`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct DeclWarning {
-    /// `Scopes::warnings.len()` when it was raised: its place among the
-    /// unit's warnings.
-    pub at: u32,
-    /// The second member's location (`pcd_loc`, `pld_loc`).
-    pub loc: u32,
     /// The member's name.
     pub name: Name,
     /// The row of the declaration that had the name first.
@@ -205,6 +203,15 @@ pub struct DeclWarning {
     /// The row of the declaration that has it again; bit 31 is set for a
     /// label and clear for a constructor.
     pub second: u32,
+}
+
+/// A row of [`Decls::deprecated_exceptions`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeprecatedException {
+    pub member: u32,
+    pub text: Box<str>,
+    /// It has a template to migrate a use with.
+    pub migrates: bool,
 }
 
 /// [`DeclWarning::second`] bit of a label.
@@ -387,6 +394,9 @@ pub struct Decls {
     pub group_binder: u32,
     /// Warning 30 of the unit so far, in the order raised.
     pub warnings: Vec<DeclWarning>,
+    /// What `@deprecated` says of an exception of the unit, by member row,
+    /// ascending. (R5b-6)
+    pub deprecated_exceptions: Vec<DeprecatedException>,
     /// By [`Name`]: the row of the declaration of the group that first
     /// had a constructor of that name, or `NONE`; a name beyond the end
     /// has none. Empty of entries but inside [`Decls::duplicates`].
@@ -678,6 +688,7 @@ impl Decls {
             group_len,
             group_binder,
             warnings,
+            deprecated_exceptions,
             first_constructor: _,
             first_label: _,
             member_marks: _,
@@ -700,6 +711,7 @@ impl Decls {
         *group_len = 0;
         *group_binder = 0;
         warnings.clear();
+        deprecated_exceptions.clear();
         checks.reset();
         written.clear();
         constraints.reset();
@@ -890,6 +902,12 @@ impl Decls {
                 declaration.ptype_loc.0,
                 BinderKind::Type,
             );
+            read_deprecation(
+                annot.arena,
+                annot.scopes,
+                binder,
+                &declaration.ptype_attributes,
+            )?;
             if recursive {
                 bind_declaration(annot.arena, annot.scopes, binder);
             }
@@ -1065,7 +1083,11 @@ impl Decls {
                 MutableFlag::Immutable => 0,
             };
             let types = (self.types.len() + at) as u32;
-            let optional = if label.pld_optional { MEMBER_OPTIONAL } else { 0 };
+            let optional = if label.pld_optional {
+                MEMBER_OPTIONAL
+            } else {
+                0
+            };
             let flags = mutable | optional | 1 << MEMBER_ARGS_SHIFT;
             self.member(annot, label.pld_name.txt, types, flags)?;
             array = array && is_position(annot.arena.get_string(label.pld_name.txt), at);
@@ -1117,6 +1139,9 @@ impl Decls {
             let mut flags = len << MEMBER_ARGS_SHIFT;
             for (name, _) in &constructor.pcd_attributes {
                 flags |= super::foreign::attribute_flag(annot.arena.get_string(name.txt));
+            }
+            if flags & MEMBER_WARNS != 0 && !reads_a_reason(annot.arena, constructor)? {
+                flags &= !MEMBER_WARNS;
             }
             self.member(annot, constructor.pcd_name.txt, types, flags)?;
             types += len;
@@ -1193,7 +1218,7 @@ impl Decls {
     ///
     /// Cost: 2 steps a member: one to look and write, one to empty the
     /// table, by the group's own members. (R5a-4, R5a-5)
-    pub fn duplicates(&mut self, scopes: &Scopes, group: &[TypeDeclaration]) {
+    pub fn duplicates(&mut self, scopes: &mut Scopes, group: &[TypeDeclaration]) {
         for (index, declaration) in group.iter().enumerate() {
             let type_index = self.group + index as u32;
             let row = self.rows[type_index as usize];
@@ -1221,9 +1246,9 @@ impl Decls {
                     TypeKind::Ptype_variant(constructors) => (constructors[at].pcd_loc, type_index),
                     TypeKind::Ptype_abstract | TypeKind::Ptype_open => continue,
                 };
+                let warning = self.warnings.len() as u32;
+                scopes.warn(WarningKind::DuplicateMember, loc.0, warning, 0);
                 self.warnings.push(DeclWarning {
-                    at: scopes.warnings.len() as u32,
-                    loc: loc.0,
                     name: member.name,
                     first,
                     second,
@@ -1682,7 +1707,7 @@ mod tests {
     fn sizes() {
         assert_eq!(std::mem::size_of::<DeclRow>(), 28);
         assert_eq!(std::mem::size_of::<MemberRow>(), 16);
-        assert_eq!(std::mem::size_of::<DeclWarning>(), 20);
+        assert_eq!(std::mem::size_of::<DeclWarning>(), 12);
         assert_eq!(std::mem::size_of::<DeclError>(), 20);
     }
 

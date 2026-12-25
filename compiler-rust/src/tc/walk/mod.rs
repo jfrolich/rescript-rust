@@ -12,7 +12,7 @@
 //! kind of node; one that no slice has built declines with its family's reason.
 
 use super::decl::Decls;
-use super::exhaust::check::{Exhaust, Found, OnSet};
+use super::exhaust::check::{Exhaust, Found};
 use super::exhaust::{Case, DelayedMatch};
 use super::graph::{GENERIC, NONE, Ty};
 use super::name_table::Name;
@@ -70,7 +70,7 @@ pub const IN_FINALLY: u32 = 32;
 /// [`Walk::flags`]: the component of a JSX element (`context = JsxComponent`).
 pub const JSX_COMPONENT: u32 = 64;
 
-/// What a node is walked with: 16 bytes, by value.
+/// What a node is walked with: 12 bytes, by value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct Walk {
@@ -82,9 +82,6 @@ pub struct Walk {
     pub then: Ty,
     /// [`RECORD_ALLOWED`] and those after it.
     pub flags: u32,
-    /// Which warnings are on: 0 is the set the unit starts with. (R5b-5 has
-    /// the others)
-    pub warnings: u32,
 }
 
 impl Walk {
@@ -94,15 +91,14 @@ impl Walk {
         self.expect(Ty(NONE))
     }
 
-    /// O(1): the type is to be `ty`; the warnings are `self`'s, and so is
-    /// whether a loop or a `finally` is around it.
+    /// O(1): the type is to be `ty`; whether a loop or a `finally` is around it is
+    /// as for `self`.
     #[inline]
     pub fn expect(self, ty: Ty) -> Walk {
         Walk {
             expected: ty,
             then: Ty(NONE),
             flags: self.flags & (IN_LOOP | IN_FINALLY),
-            warnings: self.warnings,
         }
     }
 
@@ -144,7 +140,6 @@ pub const START: Walk = Walk {
     expected: Ty(NONE),
     then: Ty(NONE),
     flags: 0,
-    warnings: 0,
 };
 
 /// [`Typed::flags`]: `is_nonexpansive` (compiler/ml/typecore.ml:2036-2170).
@@ -195,7 +190,7 @@ pub enum FrameKind {
     Constraint,
 }
 
-/// A construct whose children are being typed: 32 bytes.
+/// A construct whose children are being typed: 28 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct Frame {
@@ -432,8 +427,6 @@ pub struct WalkState {
     pub exhaust: Option<Box<Exhaust>>,
     /// What rows of `WarningKind::Match` say.
     pub found: Vec<Found>,
-    /// Which of the warnings of a match are on. The unit's to set.
-    pub match_warnings: OnSet,
     /// `let?` may be used (`Experimental_features.LetUnwrap`). The unit's to set.
     pub let_unwrap: bool,
     /// The child asked for.
@@ -488,7 +481,6 @@ impl WalkState {
             possible,
             exhaust: _,
             found,
-            match_warnings,
             let_unwrap,
             next,
             #[cfg(test)]
@@ -519,7 +511,6 @@ impl WalkState {
         repeats.reset();
         possible.reset();
         found.clear();
-        *match_warnings = OnSet::default();
         *let_unwrap = false;
         *next = None;
     }
@@ -1042,9 +1033,9 @@ mod tests {
 
     #[test]
     fn sizes() {
-        assert_eq!(std::mem::size_of::<Walk>(), 16);
+        assert_eq!(std::mem::size_of::<Walk>(), 12);
         assert_eq!(std::mem::size_of::<Typed>(), 8);
-        assert_eq!(std::mem::size_of::<Frame>(), 32);
+        assert_eq!(std::mem::size_of::<Frame>(), 28);
         assert_eq!(std::mem::size_of::<Flow>(), 12);
         assert_eq!(std::mem::size_of::<Scheme>(), 8);
         assert_eq!(std::mem::size_of::<Error>(), 12);
