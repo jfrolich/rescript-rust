@@ -197,7 +197,8 @@ fn eliminate_tuple(
         }
         break;
     }
-    // The last projection of a position is the one that counts.
+    // As for a written field, the last variable of a position is kept and the
+    // others are its aliases. All are `undefined`: which one is kept shows nowhere.
     let unwritten = &mut projected.unwritten;
     unwritten.reverse();
     unwritten.sort_by_key(|(at, _)| *at);

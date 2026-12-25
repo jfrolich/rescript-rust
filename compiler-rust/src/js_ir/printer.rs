@@ -1358,10 +1358,11 @@ impl<'r> JsPrinter<'r> {
         let free = self
             .free_vars
             .free_variables_sorted(self.a, body, std::iter::empty());
+        // `this` is named after the arguments (js_dump.ml:443-456).
+        let rendered_params = args.iter().map(|param| self.ident_name(param)).collect();
         let this_binding = free
             .contains(this_param)
             .then(|| self.ident_name(this_param));
-        let rendered_params = args.iter().map(|param| self.ident_name(param)).collect();
         (this_binding, rendered_params)
     }
 

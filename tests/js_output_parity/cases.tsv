@@ -146,6 +146,7 @@ tests/js_output_parity/fixtures/unused_value_calls.res
 tests/js_output_parity/fixtures/large_records_inlined	
 tests/js_output_parity/fixtures/unused_recursive_functions.res	
 tests/js_output_parity/fixtures/inline_record_equal_arms.res	
+tests/js_output_parity/fixtures/this_named_after_arguments.res	
 tests/js_output_parity/fixtures/undefined_tag_with_payload.res	
 tests/js_output_parity/fixtures/compare_unboxed_content.res	
 tests/js_output_parity/fixtures/immediate_content_later_in_group.res	
