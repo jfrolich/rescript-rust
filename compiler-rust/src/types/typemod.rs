@@ -6721,6 +6721,22 @@ pub fn lookup_module_path_by_lid(
     lookup_module_paths_by_lid(lid, arena, env, pers_env, ctx).map(|(_, lookup)| lookup)
 }
 
+/// The path to read the components of a module at that was named without a
+/// prefix and found at `lookup`: its identifier when a scope binds it
+/// (`Env.find_module_descr`, compiler/ml/env.ml:781-793), and the path of its
+/// declaration when an `open` brought it in.
+///
+/// The declaration of a module a scope binds may have the path it had where it
+/// was declared: after `include X.A` with `module A: S` and
+/// `module type S = {module In = Y}`, that is the `In` of `S`, which is not
+/// bound here. O(1).
+fn named_module_access_path(lookup: &Path, md: &crate::types::decl::ModuleDeclaration) -> Path {
+    match lookup.view() {
+        PathView::Pident(_) => *lookup,
+        PathView::Pdot(..) | PathView::Papply(..) => md.md_path.unwrap_or(*lookup),
+    }
+}
+
 /// The access path whose components each step of [`lookup_module_path_by_lid`]
 /// reads, and the path that lookup returns.
 fn lookup_module_paths_by_lid(
@@ -6735,14 +6751,10 @@ fn lookup_module_paths_by_lid(
     match lid {
         Longident::Lident(mod_idx) => {
             let mod_name = arena.get_string(*mod_idx);
-            if let Ok((id, md)) = env.find_module_with_id(mod_name) {
-                let access = md.md_path.unwrap_or_else(|| Path::pident(*id));
-                // `IdTbl.find_name` (env.ml:284-301): `Pident id`, or
-                // `Pdot (root, s, pos)` around the root of an open.
-                let (lookup, _) = env
-                    .find_module_with_path(mod_name)
-                    .expect("a module find_module_with_id finds has a path");
-                return Some((access, lookup));
+            // `IdTbl.find_name` (env.ml:284-301): `Pident id`, or
+            // `Pdot (root, s, pos)` around the root of an open.
+            if let Ok((lookup, md)) = env.find_module_with_path(mod_name) {
+                return Some((named_module_access_path(&lookup, md), lookup));
             }
             if let Some(pers) = pers_env.as_mut() {
                 if pers.find_pers_struct(mod_name, ctx).is_some() {
@@ -6827,8 +6839,8 @@ fn lookup_module_path_for_module_expr<'a>(
         && let Longident::Lident(mod_idx) = lid
     {
         let mod_name = arena.get_string(*mod_idx);
-        if let Ok((id, md)) = env.find_module_with_id(mod_name) {
-            return Ok(md.md_path.unwrap_or_else(|| Path::pident(*id)));
+        if let Ok((lookup, md)) = env.find_module_with_path(mod_name) {
+            return Ok(named_module_access_path(&lookup, md));
         }
 
         if tctx
