@@ -337,7 +337,7 @@ impl<'a> Builder<'a> {
                 if value.kind == Kind::Undefined {
                     Stands::Out
                 } else if place & place::UNIT == 0 {
-                    return Stands::Here;
+                    Stands::Here
                 } else {
                     // `S.exp exp` has no position (js_dump.ml:1601).
                     let mut effect = node.argument.take().expect("a return with its value");
