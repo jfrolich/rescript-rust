@@ -238,8 +238,8 @@ mod tests {
             let root = a.prim_raw(P::Pmakeblock(TagInfo::ModuleExport(vec![export]), Mutable::Immutable), &[root], LamLoc::NONE);
             // Both imports are outside the interval. Each actual entry still
             // owns fresh state; process warmup cannot retain that state's pools.
-            let warm = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
-            let input = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
+            let warm = crate::bir::bridge::import_for_lowering(&a, root).unwrap();
+            let input = crate::bir::bridge::import_for_lowering(&a, root).unwrap();
             let source_counts = input.storage_counts();
             let warm = super::super::lower(warm, None, true).unwrap();
             let visits = warm.switch_stats.source_visits;
@@ -286,8 +286,8 @@ mod tests {
             let export = Ident::new("answer", 2, crate::ident::IdentFlags::NONE);
             let root = a.prim_raw(P::Pmakeblock(TagInfo::ModuleExport(vec![export]), Mutable::Immutable), &[root], LamLoc::NONE);
             for (lent, (mut l, r)) in [(None, None), (Some(&mut locations), Some(&resolver))].into_iter().enumerate() {
-                let warm = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
-                let input = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
+                let warm = crate::bir::bridge::import_for_lowering(&a, root).unwrap();
+                let input = crate::bir::bridge::import_for_lowering(&a, root).unwrap();
                 drop(
                     super::super::lower_with(
                         warm,
@@ -337,7 +337,7 @@ mod tests {
         let tag = TagInfo::ModuleExport(vec![name]);
         let value = source.const_(Constant::Int { i: 42, comment: None });
         let root = source.prim_raw(crate::lambda::lam_primitive::Primitive::Pmakeblock(tag.clone(), crate::lambda::lam_primitive::Mutable::Immutable), &[value], crate::lambda::LamLoc::NONE);
-        let input = crate::bir::bridge::import_for_lowering(&source, root).0.unwrap().into_imported(); let root = input.root;
+        let input = crate::bir::bridge::import_for_lowering(&source, root).unwrap().into_imported(); let root = input.root;
         let mut state = State::new(input);
         let probed = state.probe(Cx::value(), root).unwrap();
         let shared = state.arena.block_info(&tag);
@@ -394,9 +394,9 @@ mod tests {
         let tail = source.var(id);
         let body = source.seq_raw(head, tail);
         let root = source.let_(LetKind::Strict, id, value, body);
-        let input = crate::bir::bridge::import_for_lowering(&source, root).0.unwrap();
+        let input = crate::bir::bridge::import_for_lowering(&source, root).unwrap();
         let from_unit = lower(input, Options::default()).unwrap();
-        let input = crate::bir::bridge::import_for_lowering(&source, root).0.unwrap().into_imported();
+        let input = crate::bir::bridge::import_for_lowering(&source, root).unwrap().into_imported();
         let root = input.root;
         let mut state = State::new(input);
         let probed = state.probe(Cx::value(), root).unwrap();

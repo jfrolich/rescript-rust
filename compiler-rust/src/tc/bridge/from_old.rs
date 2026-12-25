@@ -173,8 +173,8 @@ pub fn published_segment(
 /// O(conversion + both canonical printers). Check mode explicitly requests
 /// this unit's new representation, even when it has no dependent. The normal
 /// old-checker path never calls this function. `checked` is what the new
-/// checker published of the same source, when it judged the unit: its text is
-/// the same, attributes and paths included.
+/// checker published of the same source, when it judged the unit: its
+/// `exact_signature` is that of the segment made of today's.
 pub(crate) fn check_published(
     unit: &std::sync::Arc<crate::cmi::portable_types::PortablePersStruct>,
     checked: Option<&Segment>,
@@ -199,37 +199,13 @@ pub(crate) fn check_published(
     let restored = rebuilt.canonical_text()?;
     compare_text(&unit.ps_name, "round-trip", &expected, &restored)?;
     if let Some(checked) = checked {
-        let text = crate::tc::canonical::canonical_signature(checked);
-        compare_text(
-            &unit.ps_name,
-            "new checker",
-            &without_positions(&expected),
-            &without_positions(&text),
-        )?;
+        let today = crate::tc::canonical::exact_signature(&segment);
+        let new = crate::tc::canonical::exact_signature(checked);
+        compare_text(&unit.ps_name, "new checker", &today, &new)?;
         log::debug!(target: "rescript_checker", "tc-published {}", unit.ps_name);
     }
     log::debug!(target: "rescript_checker", "tc-segment-canonical {}", unit.ps_name);
     Ok(())
-}
-
-/// A canonical text without the positions in its paths: `Dep.Sub@0.t` is
-/// `Dep.Sub.t`. Today's checker has a module's position in a type's path when it
-/// came by the unit's own signature and none when it came by a lookup, and
-/// `Path::same` ignores it. A reference to a shared type, `@1`, follows no
-/// name and stays. O(the text).
-pub(crate) fn without_positions(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    let mut named = false;
-    while let Some(c) = chars.next() {
-        if c == '@' && named && chars.peek().is_some_and(char::is_ascii_digit) {
-            while chars.next_if(char::is_ascii_digit).is_some() {}
-            continue;
-        }
-        named = c.is_alphanumeric() || c == '_' || c == '\'';
-        out.push(c);
-    }
-    out
 }
 
 /// O(the matching prefix in bytes); reports the unit and first differing line.

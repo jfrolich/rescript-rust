@@ -1979,7 +1979,7 @@ mod tests {
                 false,
             )
         };
-        let input = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
+        let input = crate::bir::bridge::import_for_lowering(&a, root).unwrap();
         let lowered = super::super::lower(input, None, false).unwrap();
         lowered
             .program
@@ -2294,7 +2294,7 @@ mod tests {
     /// inside one, block statements inside one, and whether the block was
     /// flattened; and the arms.
     fn block_rows(a: &LamArena, root: Lam) -> ([usize; 4], Vec<(Arm, Resolved)>) {
-        let input = crate::bir::bridge::import_for_lowering(a, root).0.unwrap();
+        let input = crate::bir::bridge::import_for_lowering(a, root).unwrap();
         let lowered = super::super::lower(input, None, false).unwrap();
         lowered.program.arena.validate(Some(lowered.program.root)).unwrap();
         (lowered.coerced.blocks, lowered.coerced.arms)
@@ -2364,7 +2364,7 @@ mod tests {
         let measure = |rows: usize| {
             let mut a = LamArena::new();
             let root = unit_with_blocks(&mut a, true, 2, rows);
-            let input = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap().into_imported();
+            let input = crate::bir::bridge::import_for_lowering(&a, root).unwrap().into_imported();
             let root = input.root;
             let mut state = State::new(input);
             let probed = state.probe(Cx::value(), root).unwrap();
@@ -2680,7 +2680,7 @@ mod tests {
             let value = call(&mut a, "ext", 1);
             root = a.let_(LetKind::Strict, x, value, root);
         }
-        let input = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
+        let input = crate::bir::bridge::import_for_lowering(&a, root).unwrap();
         let lowered = super::super::lower(input, None, false).unwrap();
         assert_eq!(lowered.coerced.exports, ids);
         assert!(lowered.coerced.arms.iter().all(|arm| arm.0 == Arm::DeclaredExport));
@@ -2727,7 +2727,7 @@ mod tests {
         const N: usize = 10_000;
         let mut a = LamArena::new();
         let root = alias_with_references(&mut a, N, false);
-        let input = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
+        let input = crate::bir::bridge::import_for_lowering(&a, root).unwrap();
         let lowered = super::super::lower(input, None, false).unwrap();
         lowered
             .program
@@ -2755,7 +2755,7 @@ mod tests {
         // Used as an argument before an effect: the alias stays, so the
         // pass can be repeated on the same tree.
         let root = alias_with_references(&mut a, N, true);
-        let input = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap().into_imported();
+        let input = crate::bir::bridge::import_for_lowering(&a, root).unwrap().into_imported();
         let root = input.root;
         let mut state = State::new(input);
         let probed = state.probe(Cx::value(), root).unwrap();

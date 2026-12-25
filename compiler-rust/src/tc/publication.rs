@@ -14,6 +14,7 @@ use super::decl::{
     ABSTRACT, DeclRow, IMMEDIATE, MEMBER_MUTABLE, MEMBER_OPTIONAL, PREDEFINED, RECORD,
     RECORD_ARRAY, VARIANT,
 };
+use super::expand::MEMO_PRIVATE;
 use super::foreign::ForeignTypes;
 use super::graph::{ARROW, CONSTR, Graph, NONE, Param, TUPLE, Ty, VAR};
 use super::name_table::Name;
@@ -121,7 +122,9 @@ pub struct Publisher {
     paths: Vec<u32>,
     /// By spelling (`ForeignTypes::spellings`): its path row, or `NONE`.
     spelled: Vec<u32>,
-    /// By unit of the worker (`Scopes::units`).
+    /// By unit of the worker (`Scopes::units`). A row is never stale: `add_unit`
+    /// only appends, no slot gets another segment, and a new build has a new worker
+    /// (`bridge::units::Kept`).
     places: Vec<Option<Places>>,
     /// The modules of a path that have no row yet, innermost first.
     chain: Vec<u32>,
@@ -186,19 +189,23 @@ impl Publisher {
                         super::steps::tick();
                         let param = worker.g.params[(first + at) as usize];
                         let ty = self.node(worker.g, &mut out.graph, param.ty);
-                        let (label, loc) = match param.label {
-                            NONE => (NONE, NONE),
-                            label => (
-                                out.name(worker.scopes, label >> 1) << 1 | label & 1,
-                                out.loc(param.loc),
-                            ),
+                        let label = match param.label {
+                            NONE => NONE,
+                            label => out.name(worker.scopes, label >> 1) << 1 | label & 1,
                         };
+                        // A label is published without its location, which may be
+                        // of another unit's source: nobody reads the location of a
+                        // label in a type (CHECKER_REWRITE 10.23, 109a).
+                        let loc = NONE;
                         out.graph.params.push(Param { ty, label, loc });
                     }
                 }
                 CONSTR | TUPLE => {
                     let first = node.b + u32::from(node.tag() == CONSTR);
                     if node.tag() == CONSTR {
+                        // It says of the worker's memo what the slot below, empty
+                        // here, held.
+                        node.head &= !MEMO_PRIVATE;
                         node.a = self.path(worker, out, node.a);
                     } else if node.head & EXTENDED != 0 {
                         let extra = match worker.extras.descriptors[node.a as usize] {
@@ -414,6 +421,7 @@ struct Out<'a> {
     graph: Graph,
     w: Writer,
     arena: &'a ParseArena,
+    keep_locations: bool,
     stamp: i32,
 }
 
@@ -450,8 +458,24 @@ impl Out<'_> {
         self.ident(name, self.stamp - 1, scope)
     }
 
-    /// The row of a location of the unit's own source. O(1).
+    /// The row of a location of the unit's own source, or of `Location.none`
+    /// when the unit keeps none ([`Unit::keep_locations`]). O(1).
     fn loc(&mut self, loc: u32) -> u32 {
+        if !self.keep_locations {
+            let none = PositionRow {
+                filename: NONE,
+                line: 0,
+                beginning_of_line: 0,
+                offset: 0,
+            };
+            let row = LocationRow {
+                start: none,
+                end: none,
+                origin: 0,
+                ghost: true,
+            };
+            return push(&mut self.w.rows.locations, row);
+        }
         let location = self.arena.to_location(LocIdx(loc));
         let arena = self.arena;
         let mut position = |position: crate::location::Position| PositionRow {
@@ -537,6 +561,7 @@ pub(super) fn publish_unit(
         graph: Graph::default(),
         w: Writer::default(),
         arena: unit.arena,
+        keep_locations: unit.keep_locations,
         stamp: FIRST_STAMP,
     };
     let name = out.w.string(unit.name);
@@ -555,6 +580,7 @@ pub(super) fn publish_unit(
     // The exports of the items before this one.
     let mut bound = 0;
     let mut arities = w.arities.iter().copied();
+    let mut deprecated = w.deprecated.iter().peekable();
     for at in 0..unit.items.len() {
         #[cfg(test)]
         super::steps::tick();
@@ -564,7 +590,9 @@ pub(super) fn publish_unit(
             item @ (Item::Values(..) | Item::Declared(..)) => {
                 let end = values[next_value];
                 next_value += 1;
-                for &binder in &w.exports[bound as usize..end as usize] {
+                for place in bound..end {
+                    let binder = w.exports[place as usize];
+                    while deprecated.next_if(|run| run.end <= place).is_some() {}
                     let binders = &source.scopes.binders;
                     let at = binder.0 as usize;
                     let external = binders.kind[at] == BinderKind::External;
@@ -580,7 +608,20 @@ pub(super) fn publish_unit(
                     let ty = out.w.root(ty);
                     publisher.fill(&mut filled, &mut source, &mut out);
                     out.w.close_scheme(first);
+                    let let_attributes = match (&item, deprecated.peek()) {
+                        (Item::Values(_, bindings), Some(run)) if run.start <= place => {
+                            let binding = &bindings[run.binding as usize];
+                            let attributes = binding.pvb_attributes.iter();
+                            let named = |name| unit.arena.get_string(name) == "deprecated";
+                            attributes
+                                .filter(|(name, _)| named(name.txt))
+                                .cloned()
+                                .collect()
+                        }
+                        _ => Vec::new(),
+                    };
                     let value = Value {
+                        let_attributes: &let_attributes,
                         name: source.scopes.names.text(Key(binders.key[at]).name()),
                         loc: binders.loc[at],
                         ty,
@@ -683,8 +724,11 @@ struct Value<'a> {
     loc: u32,
     /// The root of its type.
     ty: u32,
-    /// Its declaration; `None` for the variable of a `let`, which carries no
-    /// attribute (compiler/ml/typecore.ml:1971).
+    /// The `@deprecated` of the `let` it is a variable of, which only other units
+    /// see (compiler/ml/typemod.ml:1444-1469): no other attribute of a `let` is
+    /// its variables'.
+    let_attributes: &'a [Attribute],
+    /// Its declaration; `None` for the variable of a `let`.
     tree: Option<&'a ValueDescription>,
     /// Of an external: its row of `WalkState::arities`.
     arity: Option<u32>,
@@ -732,7 +776,7 @@ impl Value<'_> {
         // The component annotation the parser took out goes back
         // (`Ast_helper.Val.description_attributes`).
         let attributes = match self.tree {
-            None => out.attributes(&[]),
+            None => out.attributes(self.let_attributes),
             Some(tree) if tree.pval_jsx_component.is_none() => {
                 out.attributes(&tree.pval_attributes)
             }
