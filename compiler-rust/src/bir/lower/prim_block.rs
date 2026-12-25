@@ -191,6 +191,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lambda::lam_compat::ArmConstructor;
     use crate::lambda::{
         LamLoc, TagInfo,
         arena::LamArena,
