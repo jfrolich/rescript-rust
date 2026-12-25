@@ -420,7 +420,9 @@ impl<'a> Walker<'a> {
             #[cfg(test)]
             super::super::steps::tick();
             let name = (self.annot.label(label).0 >> 1) as usize;
-            let Matching { labels, pending, .. } = &mut self.w.matching;
+            let Matching {
+                labels, pending, ..
+            } = &mut self.w.matching;
             if name >= labels.len() {
                 labels.resize(name + 1, [0; 2]);
             }
@@ -436,7 +438,9 @@ impl<'a> Walker<'a> {
     /// The first argument of `call` with the name of `label` that has no
     /// parameter, which has one now. O(1).
     fn take_labelled(&mut self, call: u32, label: u32) -> Option<usize> {
-        let Matching { labels, pending, .. } = &mut self.w.matching;
+        let Matching {
+            labels, pending, ..
+        } = &mut self.w.matching;
         let first = labels.get_mut((label >> 1) as usize)?;
         if first[0] != call || first[1] == NONE {
             return None;
@@ -459,7 +463,12 @@ impl<'a> Walker<'a> {
                 return self.not_a_function(function);
             }
         }
-        let first = self.w.matching.pending.iter().position(|&next| next != TAKEN);
+        let first = self
+            .w
+            .matching
+            .pending
+            .iter()
+            .position(|&next| next != TAKEN);
         let (label, argument) = &args[first.expect("an argument is left")];
         let label = self.annot.label(label).0;
         let loc = self.annot.arena.get_expr(*argument).pexp_loc.0;
@@ -496,7 +505,7 @@ impl<'a> Walker<'a> {
     /// `Apply_non_function` at the function of a call. O(1).
     #[cold]
     fn not_a_function(&mut self, function: ExprIdx) -> Stop {
-        let loc = self.location(function);
+        let loc = self.typed_location(function);
         self.refuse(ErrorKind::ApplyNonFunction, loc, NONE)
     }
 
@@ -504,7 +513,7 @@ impl<'a> Walker<'a> {
     /// arguments. O(1).
     #[cold]
     fn wrong_count(&mut self, function: ExprIdx, count: usize) -> Stop {
-        let loc = self.location(function);
+        let loc = self.typed_location(function);
         self.refuse(ErrorKind::UncurriedArityMismatch, loc, count as u32)
     }
 }
@@ -512,6 +521,8 @@ impl<'a> Walker<'a> {
 /// The first argument without a label from place `from` on, or their number.
 /// Of all calls for one application, O(arguments).
 fn next_plain(args: Args<'_>, from: usize) -> usize {
-    let plain = args[from..].iter().position(|(label, _)| label.is_nolabel());
+    let plain = args[from..]
+        .iter()
+        .position(|(label, _)| label.is_nolabel());
     plain.map_or(args.len(), |at| from + at)
 }

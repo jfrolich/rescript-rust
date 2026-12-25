@@ -73,14 +73,9 @@ pub fn rule_of(scopes: &Scopes, unit: u32, value: u32, name: Name, own_path: boo
         return 0;
     }
     let primitive = slot.segment.signature.primitives[primitive as usize].name;
-    match slot.segment.text(primitive) {
-        "%raise" => return RAISE,
-        "%component_identity" => return COMPONENT_IDENTITY,
-        "%ignore" => return IGNORE,
-        _ => {}
-    }
-    if !own_path {
-        return 0;
+    let rule = of_primitive(slot.segment.text(primitive));
+    if rule != 0 || !own_path {
+        return rule;
     }
     let name = scopes.names.text(name);
     match scopes.names.text(slot.name) {
@@ -103,6 +98,17 @@ pub fn is_operator(rule: u8) -> bool {
 #[inline]
 pub fn takes(rule: u8) -> u8 {
     TAKES[rule as usize - 1]
+}
+
+/// The rule of an external by its primitive alone, or 0: all that one of the unit
+/// itself has. O(1).
+pub fn of_primitive(primitive: &str) -> u8 {
+    match primitive {
+        "%raise" => RAISE,
+        "%component_identity" => COMPONENT_IDENTITY,
+        "%ignore" => IGNORE,
+        _ => 0,
+    }
 }
 
 /// `rule` as bits of `Typed::flags`.

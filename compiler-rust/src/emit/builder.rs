@@ -227,11 +227,11 @@ impl<'a> S<'a> {
     /// The expression the statement evaluates first, read in place: the
     /// value of an expression statement, of a `return`, of a `throw` and of
     /// a declaration that has one; the test of an `if` and of a `while`; the
-    /// scrutinee of a `switch`. `None` for every other statement.
-    /// Its row is [`Builder::row`] of it.
-    /// O(1): the statement's node and one field of it.
+    /// scrutinee of a `switch`. `None` for every other statement. Of a
+    /// labelled loop it is that of the loop. Its row is [`Builder::row`] of
+    /// it. O(1): the statement's node and one field of it.
     pub fn value(&self) -> Option<&Expression<'a>> {
-        match &self.stmt {
+        match unlabelled(&self.stmt) {
             Statement::ExpressionStatement(statement) => Some(&statement.expression),
             Statement::ReturnStatement(statement) => statement.argument.as_ref(),
             Statement::ThrowStatement(statement) => Some(&statement.argument),
@@ -566,12 +566,14 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Room for `nodes` nodes and `operands` pending operands: at most two
-    /// allocations, none when the capacity is there.
+    /// Room for `nodes` nodes, `operands` pending operands and as many members
+    /// of a copied chain: at most three allocations, none when the capacity is
+    /// there.
     #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
     pub fn reserve(&mut self, nodes: usize, operands: usize) {
         self.rows.reserve(nodes);
         self.operands.reserve(operands);
+        self.members.reserve(operands);
     }
 
     /// Start a unit with the capacity of the last one. O(1); no allocation.
@@ -1392,6 +1394,14 @@ impl<'a> Builder<'a> {
     pub fn take(&mut self, list: List, index: usize) -> S<'a> {
         assert!(index < list.len(), "statement {index} of a list of {}", list.len());
         self.pool[list.start as usize + index].take().expect("a statement taken twice")
+    }
+
+    /// Put `statement` where statement `index` of `list` was taken. O(1).
+    /// Panics when it was not.
+    pub(super) fn put(&mut self, list: List, index: usize, statement: S<'a>) {
+        assert!(index < list.len(), "statement {index} of a list of {}", list.len());
+        let old = self.pool[list.start as usize + index].replace(statement);
+        assert!(old.is_none(), "a statement put where one is");
     }
 
     /// The statements of `list` as the body of a program or a function,

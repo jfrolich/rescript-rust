@@ -420,6 +420,12 @@ impl Bir {
         });
         id
     }
+    /// Room in the arena's own tables for the function headers that were moved
+    /// into it with `vars` and not made by it. Cost: one write per such
+    /// header.
+    pub(crate) fn cover_headers(&mut self) {
+        self.func_owners.resize(self.vars.funcs.len(), None);
+    }
     /// Allocate a fresh ordinary header while sharing immutable attributes.
     pub(crate) fn function_header_from(&mut self, source: FuncId, params: VarSpan) -> FuncId {
         let old = *self.function(source);

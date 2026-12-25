@@ -1,0 +1,1 @@
+- `with module Q = M` writes a copy of `M` again when `M` is a module inside an alias, as the OCaml compiler does.

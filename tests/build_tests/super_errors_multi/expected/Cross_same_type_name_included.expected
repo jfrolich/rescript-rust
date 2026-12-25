@@ -1,0 +1,11 @@
+We've found a bug for you!
+  /.../fixtures/Cross_same_type_name_included/User.res:4:14
+
+  2 │ module N = {
+  3 │   type t = One
+  4 │   let a: t = b
+  5 │ }
+  6 │ 
+
+  This has type: \"t/1008" (defined as Other.t)
+  But it's expected to have type: \"t/1014"

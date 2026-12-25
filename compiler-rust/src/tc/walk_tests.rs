@@ -250,12 +250,12 @@ fn a_callee_goes_by_its_rule() {
     }
     for text in [
         "let a = (x, y) => x + y",
-        "let a = e => throw(e)",
         "let a = x => ignore(x)",
-        "let a = e => Other.fail(e)",
         "let a = x => Other.drop(x)",
-        "let a = Other.same(x => x)",
         "let a = Primitive_promise.unsafe_async(1)",
+        "let a = e => throw(e)",
+        "let a = e => Other.fail(e)",
+        "let a = Other.same(x => x)",
         "let a = Other.P.\\\"+\"([1], [2])",
         "let a = Other.\\\"+\"([1], 2)",
         "let a = Other.plus([1], [2])",
@@ -520,7 +520,9 @@ fn linear_over(
         let segments = on_a_deep_stack(move || Library::new(&[("Dep", &other)]).segments);
         let mut side = NewSide::new();
         side.units.list = segments;
-        let (arena, structure) = parsed(&text(n));
+        side.worker.w.assume_total = true;
+        let text = text(n);
+        let (arena, structure) = on_a_deep_stack(move || parsed(&text));
         let NewSide { worker, units, .. } = &mut side;
         let steps = steps::scope(|| {
             let answer = worker
@@ -529,6 +531,7 @@ fn linear_over(
             assert_eq!(answer, Ok(()), "{shape}");
         });
         assert_eq!(worker.st.foreign.live(), 0, "{shape}");
+        on_a_deep_stack(move || drop((arena, structure)));
         steps
     };
     let (small, large) = (count(1_000), count(10_000));
@@ -536,6 +539,60 @@ fn linear_over(
     assert!(
         large <= 12 * small && large <= per_element * 10_000 + 400,
         "{shape}: {small}, {large}"
+    );
+}
+
+/// One part of a pattern has a variable that is not generic: the unit is refused,
+/// whichever part it is.
+#[test]
+fn a_part_of_a_pattern_that_is_not_closed_is_found() {
+    let library = Library::new(&[("Dep", FIELD)]);
+    let mut side = library.worker();
+    for text in [
+        "let (a, b) = (1, Dep.nil())",
+        "let (a, b) = (Dep.nil(), 1)",
+        "let (a, (b, c), d) = (1, (2, Dep.nil()), 3)",
+    ] {
+        assert_eq!(
+            new_values(&mut side, text, Ways::default()),
+            Verdict::Rejected
+        );
+        let kind = side.worker.w.error.map(|error| error.kind);
+        assert_eq!(kind, Some(ErrorKind::NonGeneralizable), "{text}");
+        assert_eq!(
+            old_values_in(&library.registry, &[], text),
+            Verdict::Rejected
+        );
+    }
+}
+
+/// The names of a pattern of an item that share one large type, and a pattern in a
+/// pattern, whose types are parts of each other: a node of theirs is walked once
+/// an item (compiler/ml/typecore.ml:5138-5145, typemod.ml:1696).
+#[test]
+fn the_types_of_the_patterns_of_an_item_are_walked_once() {
+    let library = |n: usize| {
+        format!(
+            "type many<'a> = ({})\nexternal many: 'a => many<'a> = \"many\"\n\
+             external any: unit => 'a = \"any\"",
+            "'a,".repeat(n)
+        )
+    };
+    linear_over(
+        "names of one type",
+        library,
+        |n| {
+            let names = (0..n).map(|at| format!("x{at},")).collect::<String>();
+            let ones = "1,".repeat(n);
+            format!("let ({names}): Dep.many<'a> = Dep.many(({ones}))")
+        },
+        100,
+    );
+    linear_over(
+        "nested patterns",
+        library,
+        |n| format!("let {}_{} = Dep.any()", "(_, ".repeat(n), ")".repeat(n)),
+        100,
     );
 }
 
@@ -707,6 +764,19 @@ fn programs_have_their_verdict() {
             "let f = (c, y) => {let g = if c { x => y } else { x => x }; let a = g(1); g(\"\")}",
             false,
         ),
+        // Externals whose call is not expansive when its arguments are not (2068,
+        // 2119-2129), found through braces and nothing else.
+        ("external c: 'a => 'a = \"%component_identity\"\nlet f = c(x => x)\nlet a = f(1)\nlet b = f(\"\")", true),
+        ("external c: 'a => 'a = \"%component_identity\"\nlet g = x => x\nlet f = c(g(g))", false),
+        ("external c: 'a => 'a = \"%identity\"\nlet f = c(x => x)", false),
+        ("external c: 'a => 'a = \"%component_identity\"\nlet f = {c}(x => x)", true),
+        ("external c: 'a => 'a = \"%component_identity\"\nlet f = (true ? c : c)(x => x)", false),
+        ("external c: 'a => 'a = \"%component_identity\"\nlet f = {let _ = 1; c}(x => x)", false),
+        ("external c: (~x: 'a) => 'a = \"%component_identity\"\nlet f = c(~x=x => x)", true),
+        ("external r: 'e => ('a => 'a) = \"%raise\"\nlet f = r(1)", true),
+        ("external r: 'e => ('a => 'a) = \"%raise\"\nlet g = x => x\nlet f = r(g(1))", false),
+        ("external r: (~e: 'e) => ('a => 'a) = \"%raise\"\nlet f = r(~e=1)", false),
+        ("external r: 'e => ('a => 'a) = \"%id\"\nlet f = r(1)", false),
         // Two names that are one in JavaScript.
         ("let delete = 1\nlet \\\"$$delete\" = 2", false),
         ("let default = 1\nlet \\\"$$default\" = 2", true),
@@ -926,8 +996,9 @@ fn a_construct_that_is_not_built_declines() {
             Declined::WarningAttribute,
         ),
         ("@warning(\"-3\") let a = 1", Declined::WarningAttribute),
-        ("let a = (x: int) => x", Declined::Expression),
-        ("let a: int = 1", Declined::Expression),
+        ("let a: type t. t => t = x => x", Declined::Newtype),
+        ("let a: {\"x\": int} = 1", Declined::ObjectType),
+        ("let a = (x: [#a]) => x", Declined::PolyVariantType),
         ("let a = x => {x; x}", Declined::Expression),
         (
             "let a = x => if x { #a } else { 2 }",
@@ -947,7 +1018,13 @@ fn a_unit_that_stopped_leaves_nothing() {
     let expected = new_values(&mut NewSide::new(), last, Ways::default());
     assert!(matches!(expected, Verdict::Accepted(_)));
     let mut side = NewSide::new();
-    for stop in ["missing", "1(2)", "[1]", "M.x"] {
+    for (stop, kind) in [
+        ("missing", Some(ErrorKind::UnboundValue)),
+        ("1(2)", Some(ErrorKind::ApplyNonFunction)),
+        ("#a", None),
+        ("M.x", Some(ErrorKind::UnboundModule)),
+        ("{(1: missing)}", Some(ErrorKind::UnboundType)),
+    ] {
         for around in [
             "NN",
             "x => NN",
@@ -959,17 +1036,24 @@ fn a_unit_that_stopped_leaves_nothing() {
             "{let y = 1 and z = NN; y}",
             "{let y = z => z; y(NN)}",
             "{NN}",
+            "(NN: int)",
+            "{let y: int = NN; y}",
+            "{let y: 'a. 'a => 'a = NN; y}",
+            "(x: int) => NN",
             "c => if NN {1} else {2}",
             "c => if c {NN} else {2}",
             "c => {let z = c ? 1 : NN; z}",
             "x => {let y = z => {let k = (a => x(a))(NN); k}; y}",
         ] {
             let text = format!(
-                "let p = x => x\nlet q = p(p)\ntype t = int\nlet u = {}",
+                "let p = x => x\nlet q = p(1)\ntype t = int\nlet u = {}",
                 around.replace("NN", stop)
             );
             let answer = new_values(&mut side, &text, Ways::default());
-            assert!(!matches!(answer, Verdict::Accepted(_)), "{text}");
+            let declined = Verdict::Declined(Declined::VariantExpression);
+            let expected_answer = kind.map_or(declined, |_| Verdict::Rejected);
+            assert_eq!(answer, expected_answer, "{text}");
+            assert_eq!(side.worker.w.error.map(|error| error.kind), kind, "{text}");
             assert_eq!(side.worker.c.g.level, 1);
             assert!(side.worker.w.frames.is_empty() && side.worker.w.values.is_empty());
             assert_eq!(side.worker.scopes.entered.len(), 1);
@@ -1120,4 +1204,246 @@ fn the_walk_is_linear() {
         },
         60,
     );
+}
+
+/// The value of a polymorphic field is typed under a speculation
+/// (compiler/ml/typecore.ml:4327-4357). What its first attempt left behind when it
+/// failed is not seen after it.
+const FIELD: &str = "type t<'a> = list<'b> constraint 'a = array<'b>
+type s = {f2: 'b. t<array<'b>>}
+external mk: ('a, 'b) => list<'c> = \"mk\"
+external mk0: unit => list<'c> = \"mk0\"
+external nil: unit => array<'a> = \"nil\"
+external same: ('a, 'a) => 'a = \"same\"
+external snd: (('a, 'b)) => 'b = \"snd\"
+external two: ('a, 'b) => 'a = \"two\"
+type box<'a> = {v: 'a}
+type boxes<'a> = box<array<'a>>";
+
+/// A value of the unit used before the field, in it and after it. OCaml's
+/// verdicts; the types are today's checker's too.
+#[test]
+fn an_attempt_that_failed_leaves_no_template() {
+    let library = Library::new(&[("Dep", FIELD)]);
+    let mut side = library.worker();
+    let accept = "let p = {Dep.f2: Dep.mk(Dep.same(x, Dep.nil()), g(\"\"))}
+  Dep.two(Dep.same(Dep.snd(g('c')), [1]), Dep.same(x, [\"\"]))";
+    let crash = "let p = {Dep.f2: {let q = Dep.same(x, Dep.nil()); let r = g(\"\"); Dep.mk0()}}
+  Dep.snd(g('c'))";
+    for (before, rest, last, accepted) in [
+        ("let a = g(1)", accept, "[\"\"]", false),
+        ("let a = g(1)", crash, "[\"\"]", true),
+        ("", crash, "[1]", false),
+        ("let a = g(1); let b = g(1)", crash, "[1]", false),
+        ("", crash, "[\"\"]", true),
+        ("let a = g(1); let b = g(1)", crash, "[\"\"]", true),
+    ] {
+        let text = format!(
+            "let h = x => {{\n  let g = z => (z, x)\n  {before}\n  {rest}\n}}\n\
+             let k = (c, x) => c ? h([\"\"]) : {last}"
+        );
+        for ways in WAYS {
+            let new = new_values(&mut side, &text, ways);
+            assert_eq!(new, old_values_in(&library.registry, &[], &text), "{text}");
+            assert_eq!(matches!(new, Verdict::Accepted(_)), accepted, "{text}");
+        }
+    }
+}
+
+/// A type of another unit and a type variable met first in the attempt that
+/// failed mean after it what they mean without it.
+#[test]
+fn an_attempt_that_failed_leaves_the_types_it_met() {
+    let library = Library::new(&[("Dep", FIELD)]);
+    let mut side = library.worker();
+    for (inside, after, accepted) in [
+        (
+            "({Dep.v: [1]}: Dep.boxes<int>)",
+            "({Dep.v: [2]}: Dep.boxes<int>)",
+            true,
+        ),
+        (
+            "({Dep.v: [1]}: Dep.boxes<int>)",
+            "({Dep.v: [2]}: Dep.boxes<string>)",
+            false,
+        ),
+        ("(Dep.nil(): array<'n>)", "([1]: array<'n>)", true),
+        ("(x: array<'n>)", "([1]: array<'n>)", true),
+        ("([\"\"]: array<'n>)", "([1]: array<'n>)", false),
+    ] {
+        let text = format!(
+            "let h = x => {{\n  let y = Dep.same(x, Dep.nil())\n  \
+             let p = {{Dep.f2: {{let q = {inside}; Dep.mk0()}}}}\n  \
+             let r = {after}\n  (y, r)\n}}"
+        );
+        for ways in WAYS {
+            let new = new_values(&mut side, &text, ways);
+            assert_eq!(new, old_values_in(&library.registry, &[], &text), "{text}");
+            assert_eq!(matches!(new, Verdict::Accepted(_)), accepted, "{text}");
+        }
+    }
+}
+
+/// A variable of the type a call answers with is not generalized by a `let` in what
+/// is typed next. The call lowers it, then the `if` or the call around it, then the
+/// function literal it is expected of; each is enough here, as in OCaml.
+#[test]
+fn the_type_of_a_call_is_lowered() {
+    let source = "external fn: unit => 'a => 'b = \"fn\"\nexternal same: ('a, 'a) => 'a = \"same\"";
+    let library = Library::new(&[("Lev", source)]);
+    let mut side = library.worker();
+    for around in ["c => if c {Lev.fn()} else {NN}", "() => Lev.fn()(NN)"] {
+        for (other, accepted) in [("2", true), ("\"\"", false)] {
+            let used = format!("y => {{let z = y; (Lev.same(z, 1), Lev.same(z, {other}))}}");
+            let text = format!("let a = {}", around.replace("NN", &used));
+            for ways in WAYS {
+                let new = new_values(&mut side, &text, ways);
+                assert_eq!(new, old_values_in(&library.registry, &[], &text), "{text}");
+                assert_eq!(matches!(new, Verdict::Accepted(_)), accepted, "{text}");
+            }
+        }
+    }
+}
+
+/// Annotations on expressions, parameters and bindings
+/// (compiler/ml/typecore.ml:1418, 1859, 3541, 4943-5103). OCaml's verdicts; the
+/// types are today's checker's too.
+#[test]
+fn annotations_have_their_verdict() {
+    let mut side = NewSide::new();
+    for (text, accepted) in [
+        ("let a: int = 1", true),
+        ("let a: string = 1", false),
+        ("let f = (x: int) => x", true),
+        ("let f = (x: 'a, y: 'a) => x", true),
+        ("let r = ((x: 'a, y: 'a) => x)(1, \"\")", false),
+        ("let f = (x): int => x\nlet g = f(\"\")", false),
+        ("let e = (1: 'a)\nlet g: 'a = \"\"", true),
+        ("let e = ((1: 'a), (\"\": 'a))", false),
+        ("let f = (x: 'a) => {let y: 'a = 1; x}", true),
+        (
+            "let f = (x: 'a) => {let g: 'a => 'a = z => z; (g(x), g(x))}",
+            true,
+        ),
+        (
+            "let f = x => {let g: 'b => 'b = z => z; (g(1), g(\"\"))}",
+            false,
+        ),
+        (
+            "let f = x => {let g = (z: 'b) => z; (g(1), g(\"\"))}",
+            false,
+        ),
+        (
+            "let d: 'a. 'a => 'a = x => x\nlet q = (d(1), d(\"\"))",
+            true,
+        ),
+        ("let d: 'a. 'a => 'a = x => 1", false),
+        ("let d: 'a. 'a => int = x => 1", true),
+        ("let d: 'a. 'a => 'b = x => 1", true),
+        ("let d: 'a. 'a => 'a = {let r = x => x; r(r)}", false),
+        ("let (f, g): (int, int) = (1, 2)", true),
+        ("let (f, g): (int, 'a) = (1, 2)", true),
+        ("let (f: int, g: 'a) = (1, 2)", true),
+        ("type t<'a> = {x: 'a}\nlet r: t<_> = {x: 1}", true),
+        ("let r: _ = 1", true),
+        ("let f = (x: Nope.t) => x", false),
+        ("let f = (x: nope) => x", false),
+        ("let i = (x => x : 'a => 'a)", true),
+        ("let i = (x => x : 'a => 'b)", true),
+        (
+            "let i = if true { (1: int) } else { (\"\": string) }",
+            false,
+        ),
+        ("let i = (x: 'a) => (x: 'b)", true),
+        ("let i = ((x: 'a), (y: 'b)) => (x: 'b)", true),
+        (
+            "type a = {y: int}\ntype b = {y: string}\nlet f = ({y: 1}: a)",
+            true,
+        ),
+        (
+            "type a = {y: int}\ntype b = {y: string}\nlet f = (p: a) => p.y",
+            true,
+        ),
+        (
+            "type a = {y: int}\ntype b = {y: string}\nlet f: a = {y: 1}",
+            true,
+        ),
+        ("let r: 'a = array => array\nlet z = (r(1), r(\"\"))", true),
+        ("let f = (_: int) => 1", true),
+        ("let f = ((x, y): (int, string)) => x", true),
+        ("let f = (x: int as 'a, y: 'a) => y", true),
+        ("let d: 'a 'b. ('a, 'b) => 'a = (x, y) => x", true),
+        ("let d: 'a 'b. ('a, 'b) => 'a = (x, y) => y", false),
+        ("let id = x => x\nlet d: 'a. 'a => 'a = id(id)", false),
+        ("let id = x => x\nlet d: 'a => 'a = id(id)", false),
+        ("let g = (h: int => 'a) => (h(1): 'a)", true),
+        ("let g = f => ((f: 'a => 'a) : int => int)", false),
+        ("let x: int = \"\" ", false),
+        ("let x: int => int = (y): string => y", false),
+    ] {
+        for ways in WAYS {
+            let new = new_values(&mut side, text, ways);
+            assert_eq!(new, old_values(text), "{text} {ways:?}");
+            assert_eq!(matches!(new, Verdict::Accepted(_)), accepted, "{text}");
+        }
+    }
+}
+
+/// The kind and the place of the error of an annotation and of what it is on.
+#[test]
+fn the_errors_of_an_annotation_have_ocamls_place() {
+    use super::walk::ErrorKind::*;
+    for (text, kind, place) in [
+        ("let a: string = 11", ExprTypeClash, "11"),
+        ("let a = ({(11: int)}: string)", ExprTypeClash, "11: int"),
+        (
+            "let a = (x => {let y = x; y}: int)",
+            ExprTypeClash,
+            "x => {let y = x; y}",
+        ),
+        (
+            "let a = x => {let y: int = {x}; (x: string)}",
+            ExprTypeClash,
+            "x",
+        ),
+        ("let f = (x: int) => x(1)", ApplyNonFunction, "x"),
+        ("let f = ({(1: int)}: int)(2)", ApplyNonFunction, "1"),
+        (
+            "let f: int => int = (yy: string) => 1",
+            PatternTypeClash,
+            "yy: string",
+        ),
+        ("let f = (x: nope) => x", UnboundType, "nope"),
+        ("let f = (x: Nope.t) => x", UnboundModule, "Nope.t"),
+        (
+            "let f = (x: array<int, int>) => x",
+            TypeArityMismatch,
+            "array<int, int>",
+        ),
+        ("let f = (x: '_a) => x", InvalidVariableName, "_a"),
+        (
+            "let f = (x: 'a, y: array<'a> as 'a) => x",
+            AliasTypeMismatch,
+            "array<'a> as 'a",
+        ),
+        (
+            "let f = (x: 'a) => {let y: array<'a> = [x]; let z: 'a = y; z}",
+            ExprTypeClash,
+            "y",
+        ),
+        ("let f: 'a. 'a => 'a = x => 1", LessGeneral, "x => 1"),
+    ] {
+        let (arena, structure) = parsed(text);
+        let mut side = NewSide::new();
+        let result = side
+            .worker
+            .walk(&unit_of(&arena, &structure), &mut side.units);
+        assert_eq!(result, Err(Stop::Error), "{text}");
+        let error = side.worker.w.error.expect("a named error");
+        assert_eq!(
+            (error.kind, text_at(&arena, text, error.loc)),
+            (kind, place),
+            "{text}"
+        );
+    }
 }

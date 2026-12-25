@@ -63,15 +63,10 @@ pub enum Declined {
     /// `warning`, `warnerror` or `ppwarning`, by itself, on a declaration or
     /// a member, or on an annotation: they change or raise warnings. (R5b)
     WarningAttribute,
-    /// An external the resolver leaves as written: `"%.."`, `"#.."`, `"?.."`.
-    /// (R5a-9)
-    IntrinsicExternal,
     /// An operand of a unified operator that has no base type by itself and has
     /// one when it is expected: not known to happen
     /// (`Walker::resume_operator`).
     CalleeRule,
-    /// `let x: t` of an interface. (R5a-9)
-    ValueDeclaration,
     /// The unit has an interface it must be included in; every item of it is
     /// built. (R6f)
     Interface,
@@ -168,6 +163,8 @@ pub mod level;
 pub mod template;
 
 pub mod segment;
+pub(crate) mod segment_writer;
+pub mod publication;
 pub mod publish;
 pub mod bridge;
 
@@ -277,3 +274,5 @@ mod r5a6_tests;
 mod r5a7_tests;
 #[cfg(all(test, debug_assertions))]
 mod r5a8_tests;
+#[cfg(test)]
+mod r5a9_tests;
