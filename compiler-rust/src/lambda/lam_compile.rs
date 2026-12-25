@@ -400,13 +400,38 @@ pub(crate) fn cmj_export_arity_to_external(info: CmjExportArity) -> ExternalArit
 }
 
 /// The continuation of a lowering whose output is not used.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy)]
 enum Discarded {
     /// `NeedValue should_return` of a tail.
     TailValue,
     /// `NeedValue Not_tail`.
     Value,
     Assign,
+}
+
+/// The labels that a lowering whose output is not used takes, for each node and
+/// continuation that was lowered so. A row for each node of the arena up to the
+/// last one entered: `KNOWN` and the number modulo 2^31, as labels are printed,
+/// or 0. A unit without such a lowering has no rows.
+#[derive(Default)]
+struct DiscardedLabels(Vec<[u32; 3]>);
+
+impl DiscardedLabels {
+    const KNOWN: u32 = 1 << 31;
+
+    /// O(1).
+    fn get(&self, lam: Lam, how: Discarded) -> Option<Wrapping<u32>> {
+        let entry = self.0.get(lam.index())?[how as usize];
+        (entry & Self::KNOWN != 0).then_some(Wrapping(entry & !Self::KNOWN))
+    }
+
+    /// O(1), and once in a while a table of zeros for the `nodes` of the arena.
+    fn insert(&mut self, nodes: usize, lam: Lam, how: Discarded, labels: Wrapping<u32>) {
+        if self.0.len() <= lam.index() {
+            self.0.resize(nodes.max(self.0.len() * 2), [0; 3]);
+        }
+        self.0[lam.index()][how as usize] = labels.0 | Self::KNOWN;
+    }
 }
 
 struct SavedFunctionScope {
@@ -479,8 +504,9 @@ pub struct LambdaCompiler {
     /// many times it is still joined (`LamArena::join_statements`).
     joined: Option<(Lam, u32)>,
     /// The labels that a lowering OCaml throws away uses up, for each branch
-    /// of a returned conditional that needs statements.
-    discarded_labels: AHashMap<(Lam, Discarded), Wrapping<u32>>,
+    /// of a returned conditional that needs statements. In a unit without
+    /// `break` and `continue` only that a tail is no expression.
+    discarded_labels: DiscardedLabels,
     /// The Lambda nodes compiled, each time one is compiled.
     #[cfg(test)]
     pub(crate) compiled_nodes: u64,
@@ -582,7 +608,7 @@ impl LambdaCompiler {
             loop_label_counter: Wrapping(0),
             next_group: None,
             joined: None,
-            discarded_labels: AHashMap::new(),
+            discarded_labels: DiscardedLabels::default(),
             #[cfg(test)]
             compiled_nodes: 0,
             diagnostic: None,
@@ -2174,7 +2200,7 @@ impl LambdaCompiler {
         {
             self.compiled_nodes += 1;
         }
-        if let Some(&labels) = self.discarded_labels.get(&(lam, Discarded::TailValue)) {
+        if let Some(labels) = self.discarded_labels.get(lam, Discarded::TailValue) {
             self.loop_label_counter += labels;
             return None;
         }
@@ -2184,7 +2210,9 @@ impl LambdaCompiler {
             let cond_start = self.loop_label_counter;
             let test = self.compile_expr(a, cond);
             let labels = self.loop_label_counter - cond_start;
-            self.discarded_labels.insert((cond, Discarded::Value), labels);
+            if a.has_loop_jumps() {
+                self.discarded_labels.insert(a.node_count(), cond, Discarded::Value, labels);
+            }
             let then_value = self.compile_tail_value(a, targets, then_);
             let else_value = self.compile_tail_value(a, targets, else_);
             match (then_value, else_value) {
@@ -2231,7 +2259,7 @@ impl LambdaCompiler {
         let output = output.filter(|output| output.prelude.is_empty());
         if output.is_none() {
             let labels = self.loop_label_counter - start;
-            self.discarded_labels.insert((lam, Discarded::TailValue), labels);
+            self.discarded_labels.insert(a.node_count(), lam, Discarded::TailValue, labels);
         }
         output
     }
@@ -2264,12 +2292,12 @@ impl LambdaCompiler {
         if !a.has_loop_jumps() {
             return Wrapping(0);
         }
-        if let Some(&labels) = self.discarded_labels.get(&(lam, Discarded::Assign)) {
+        if let Some(labels) = self.discarded_labels.get(lam, Discarded::Assign) {
             return labels;
         }
         let labels = if let Node::If { cond, then_, else_ } = a.node(lam) {
-            let test = match self.discarded_labels.get(&(cond, Discarded::Value)) {
-                Some(&labels) => labels,
+            let test = match self.discarded_labels.get(cond, Discarded::Value) {
+                Some(labels) => labels,
                 None => self.labels_of(|this| {
                     this.compile_expr(a, cond);
                 }),
@@ -2281,7 +2309,7 @@ impl LambdaCompiler {
                 this.compile_assign_to_target_output(a, &target, lam);
             })
         };
-        self.discarded_labels.insert((lam, Discarded::Assign), labels);
+        self.discarded_labels.insert(a.node_count(), lam, Discarded::Assign, labels);
         labels
     }
 
