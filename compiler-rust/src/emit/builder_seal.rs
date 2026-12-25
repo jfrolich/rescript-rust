@@ -20,7 +20,7 @@ use crate::js_ir::op::{BinOp, UsedStats};
 use crate::js_ir::printer;
 use oxc_allocator::Vec as ArenaVec;
 use oxc_ast::ast::*;
-use oxc_span::{GetSpan, GetSpanMut, SPAN, Span};
+use oxc_span::{GetSpan, GetSpanMut, SPAN};
 use oxc_syntax::{
     node::NodeId,
     operator::{BinaryOperator, LogicalOperator, UnaryOperator},
@@ -44,11 +44,6 @@ pub(crate) trait Unit {
     /// Whether two ids of the lowering stand for equal things, as OCaml's `=`
     /// compares them.
     fn is_one(&self, what: Shared, left: u32, right: u32) -> bool;
-    /// Whether two nodes, given by their spans, have one position in the
-    /// source, or both have none.
-    fn is_one_position(&self, left: Span, right: Span) -> bool {
-        left == right
-    }
 }
 
 /// Where a list stands, as bits.

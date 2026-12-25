@@ -9,7 +9,7 @@ use super::builder_equal::Shared;
 use super::builder_seal::Unit;
 use super::builder_shape::{Key, Scalar};
 use super::naming::Names;
-use super::sourcemap::Spans;
+use super::sourcemap::real;
 use super::{Unsupported, walk};
 use crate::name::Name;
 use crate::js_ir::arena::{CallId, Clause, Expr, ExprKind, ExprList, FunId, JsArena, JsxId, PropList, PropName, RestId, Stmt, StmtKind, StmtList, StrId, TagId};
@@ -113,8 +113,6 @@ pub(super) struct Printed<'u, 'r> {
     pub a: &'r JsArena,
     pub facts: &'u Facts<'r>,
     pub names: &'u Names,
-    /// With a source map.
-    pub spans: Option<&'u Spans>,
 }
 
 impl Unit for Printed<'_, '_> {
@@ -133,9 +131,6 @@ impl Unit for Printed<'_, '_> {
     }
     fn is_cons(&self, info: u32) -> bool {
         self.facts.blocks[info as usize].cons
-    }
-    fn is_one_position(&self, left: oxc_span::Span, right: oxc_span::Span) -> bool {
-        left == right || self.spans.is_some_and(|spans| spans.is_one(left, right))
     }
     fn is_one(&self, what: Shared, left: u32, right: u32) -> bool {
         let Self { a, facts, .. } = self;
@@ -182,7 +177,7 @@ pub(super) struct Build<'u, 'a, 'r> {
     pub a: &'r JsArena,
     pub names: &'u mut Names,
     pub facts: &'u mut Facts<'r>,
-    pub spans: Option<&'u Spans>,
+    pub locations: Option<&'u crate::lambda::LamLocTable>,
     /// The nodes of string chains still to read, and whether their parts are.
     pub chain: Vec<(Expr, bool)>,
     /// The parts of those chains that are built.
@@ -199,10 +194,11 @@ impl<'a, 'r> Build<'_, 'a, 'r> {
     }
 
     fn located(&mut self, mut value: J<'a>, e: Expr) -> Result<J<'a>> {
-        if let Some(spans) = self.spans
-            && spans.is_located(self.a.expr_loc(e))
+        if let Some(loc) = self
+            .locations
+            .and_then(|table| real(table, self.a.expr_loc(e)))
         {
-            self.b.locate(&mut value, spans.span(self.a.expr_loc(e))?);
+            self.b.locate(&mut value, loc);
         }
         Ok(value)
     }
@@ -450,10 +446,11 @@ impl<'a, 'r> Build<'_, 'a, 'r> {
             return Err(Unsupported("statement comment"));
         }
         let mut statement = self.bare_statement(s)?;
-        if let Some(spans) = self.spans
-            && spans.is_located(self.a.stmt_loc(s))
+        if let Some(loc) = self
+            .locations
+            .and_then(|table| real(table, self.a.stmt_loc(s)))
         {
-            self.b.locate_statement(&mut statement, spans.span(self.a.stmt_loc(s))?);
+            self.b.locate_statement(&mut statement, loc);
         }
         Ok(statement)
     }
@@ -488,9 +485,11 @@ impl<'a, 'r> Build<'_, 'a, 'r> {
             false => Case { test: None, breaks: false },
         });
         let mut statement = self.b.switch(scrutinee, cases, actions, self.facts.switch(switch), string);
-        if let Some(spans) = self.spans {
+        if let Some(table) = self.locations {
             for at in 0..count {
-                self.b.locate_clause(&mut statement, at, spans.span(clause(at).1.source_loc)?);
+                if let Some(loc) = real(table, clause(at).1.source_loc) {
+                    self.b.locate_clause(&mut statement, at, loc);
+                }
             }
         }
         Ok(statement)
