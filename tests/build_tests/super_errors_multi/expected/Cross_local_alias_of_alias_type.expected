@@ -1,0 +1,11 @@
+We've found a bug for you!
+  /.../fixtures/Cross_local_alias_of_alias_type/Main.res:3:14
+
+  1 │ // The types of `Length` have the path of the alias the name goes throug
+    │ h.
+  2 │ module S = Units.Size
+  3 │ let d: S.o = 1
+  4 │ 
+
+  This has type: int
+  But it's expected to have type: S.o (defined as option<S.t>)
