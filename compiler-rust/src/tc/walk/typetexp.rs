@@ -87,6 +87,9 @@ pub struct TypeVars {
     pub declared_heads: Vec<u32>,
     /// `type_variables`, in the order declared. (R5a-2)
     pub declared: Vec<UsedVar>,
+    /// The declared variables around the local modules being walked
+    /// ([`TypeVars::narrow`]), the outermost first. (R5b-5)
+    pub aside: Vec<UsedVar>,
     /// `univars`, innermost last. A row's `loc` is not a location: it
     /// is the entry of `univar_heads` the row replaced, put back when
     /// its binder is left. (R5a-2)
@@ -113,6 +116,7 @@ impl Default for TypeVars {
             used: Vec::new(),
             declared_heads: Vec::new(),
             declared: Vec::new(),
+            aside: Vec::new(),
             univars: Vec::new(),
             univar_heads: Vec::new(),
             global_level: 1,
@@ -173,14 +177,44 @@ impl TypeVars {
     /// the graph's current level. O(variables of the item). No
     /// allocation. (R5a-2)
     pub fn reset(&mut self, level: u32) {
-        for declared in &self.declared {
+        self.forget_declared(false);
+        self.forget_used();
+        self.global_level = level + 1;
+    }
+
+    /// `narrow` (compiler/ml/typetexp.ml:218): the declared variables are put aside,
+    /// for the items of a local module. The answer and `global_level` are for
+    /// [`TypeVars::widen`]. 1 step a variable. (R5b-5)
+    pub fn narrow(&mut self) -> u32 {
+        let mark = self.aside.len() as u32;
+        self.forget_declared(true);
+        mark
+    }
+
+    /// `widen`: the declared variables are what they were at the [`TypeVars::narrow`]
+    /// that answered `mark`. 1 step a variable of the last item inside and one put
+    /// back. (R5b-5)
+    pub fn widen(&mut self, global_level: u32, mark: u32) {
+        self.forget_declared(false);
+        for declared in self.aside.drain(mark as usize..) {
+            #[cfg(test)]
+            super::super::steps::tick();
+            self.declared_heads[declared.name.0 as usize] = self.declared.len() as u32;
+            self.declared.push(declared);
+        }
+        self.global_level = global_level;
+    }
+
+    /// `type_variables () := Tbl.empty`; the rows go to `aside` when they come back.
+    fn forget_declared(&mut self, aside: bool) {
+        for declared in self.declared.drain(..) {
             #[cfg(test)]
             super::super::steps::tick();
             self.declared_heads[declared.name.0 as usize] = NONE;
+            if aside {
+                self.aside.push(declared);
+            }
         }
-        self.declared.clear();
-        self.forget_used();
-        self.global_level = level + 1;
     }
 
     /// `univars () := []` (compiler/ml/typetexp.ml:737, 745): forget the
@@ -346,6 +380,7 @@ impl AnnotState {
             set_aside,
         } = self;
         vars.reset(0);
+        vars.aside.clear();
         strs.reset();
         rows.clear();
         frames.clear();
@@ -606,17 +641,9 @@ impl Annot<'_> {
         }
     }
 
-    /// The type or value a path of two or more components names, its modules used at
-    /// `loc`; the answer has no layer (the open the path starts in is used
-    /// with its first module). 1 step a component to spell the path into
-    /// [`AnnotState::path`], then `Scopes::type_path` and
-    /// `Scopes::use_modules`. A loop: a path of n components uses no stack.
-    pub(super) fn find_path(
-        &mut self,
-        ns: Namespace,
-        lid: &Longident,
-        loc: u32,
-    ) -> Result<Found, Stop> {
+    /// The components of `lid` into [`AnnotState::path`]. A loop, one
+    /// [`Annot::component`] each.
+    pub(super) fn spell(&mut self, lid: &Longident) -> Result<(), Stop> {
         self.st.path.clear();
         let mut rest = lid;
         loop {
@@ -628,6 +655,21 @@ impl Annot<'_> {
             }
         }
         self.st.path.reverse();
+        Ok(())
+    }
+
+    /// The type or value a path of two or more components names, its modules used at
+    /// `loc`; the answer has no layer (the open the path starts in is used
+    /// with its first module). 1 step a component to spell the path into
+    /// [`AnnotState::path`], then `Scopes::type_path` and
+    /// `Scopes::use_modules`. A loop: a path of n components uses no stack.
+    pub(super) fn find_path(
+        &mut self,
+        ns: Namespace,
+        lid: &Longident,
+        loc: u32,
+    ) -> Result<Found, Stop> {
+        self.spell(lid)?;
         let AnnotState { path, modules, .. } = &mut *self.st;
         match self.scopes.type_path(ns, path, modules, self.units) {
             Ok(found) => {

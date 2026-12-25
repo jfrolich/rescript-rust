@@ -31,12 +31,12 @@ impl SignatureSink for DirectSink {
     type Desc = TypeDesc;
     fn reserve(&mut self) -> usize {
         let index = self.nodes.len();
-        self.nodes.push((TypeDesc::Tnil, 0));
+        self.nodes.push((TypeDesc::Tnil, GENERIC_LEVEL));
         index
     }
-    fn write(&mut self, index: usize, desc: TypeDesc, level: i32) {
+    fn write(&mut self, index: usize, desc: TypeDesc) {
         self.nonshareable |= matches!(desc, TypeDesc::Tsubst(_));
-        self.nodes[index] = (desc, level);
+        self.nodes[index].0 = desc;
     }
     fn describe(ser: &mut TypeGraphSerializer<'_, '_, Self>, desc: &TypeDesc) -> TypeDesc {
         fn ty(ser: &mut TypeGraphSerializer<'_, '_, DirectSink>, r: TypeExprRef) -> TypeExprRef {
@@ -308,7 +308,7 @@ pub(super) fn promote(
             )
         };
         let locs = shared_decl_locs(base, &map_file);
-        for (i, (desc, level)) in sink.nodes.iter_mut().enumerate() {
+        for (i, (desc, _)) in sink.nodes.iter_mut().enumerate() {
             match desc {
                 TypeDesc::Tarrow { args, ret } => {
                     *args = TypeArgList::from_parts(
@@ -327,14 +327,7 @@ pub(super) fn promote(
                     ty(typ);
                     ty(rest);
                 }
-                TypeDesc::Tlink(r) => {
-                    ty(r);
-                    if *level != GENERIC_LEVEL {
-                        carried.link_levels.push((i as u32, *level));
-                    }
-                    *level = GENERIC_LEVEL;
-                }
-                TypeDesc::Tsubst(r) => ty(r),
+                TypeDesc::Tlink(r) | TypeDesc::Tsubst(r) => ty(r),
                 TypeDesc::Tvariant(row) => {
                     *row = RowDescRef::from_raw(
                         SHARED_REF_BITS | (base + sizes.rows_start() as u32 + row.raw()),
