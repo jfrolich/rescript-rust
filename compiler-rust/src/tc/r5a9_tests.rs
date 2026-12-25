@@ -601,10 +601,22 @@ fn an_own_type_is_not_the_predefined_one_of_its_name() {
         for (reader, accepted) in [
             (format!("let g = (x: Dep.u<'a>): Dep.{name}<'a> => x"), true),
             ("let g = (x: Dep.r<'a>): Dep.u<'a> => x.f".to_string(), true),
-            ("let g = (x: 'a): Dep.u<'a> => Dep.f(Dep.Own(x))".to_string(), true),
-            ("type t = Dep.u<string>\nlet g = (x: t): array<string> => x".to_string(), false),
-            ("type t = Dep.u<string>\nlet g = (x: t): list<string> => x".to_string(), false),
-            ("type t = Dep.u<string>\nlet g = (x: t): dict<string> => x".to_string(), false),
+            (
+                "let g = (x: 'a): Dep.u<'a> => Dep.f(Dep.Own(x))".to_string(),
+                true,
+            ),
+            (
+                "type t = Dep.u<string>\nlet g = (x: t): array<string> => x".to_string(),
+                false,
+            ),
+            (
+                "type t = Dep.u<string>\nlet g = (x: t): list<string> => x".to_string(),
+                false,
+            ),
+            (
+                "type t = Dep.u<string>\nlet g = (x: t): dict<string> => x".to_string(),
+                false,
+            ),
         ] {
             let answers = [old.judge(&reader), new.judge(&reader)];
             assert_eq!(answers[0], answers[1], "{text}\n{reader}");
