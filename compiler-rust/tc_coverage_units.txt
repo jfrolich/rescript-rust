@@ -327,6 +327,7 @@ tests/tests Checked tests/tests/src/debug_keep_test.res
 tests/tests Checked tests/tests/src/debug_mode_value.res
 tests/tests CalleeRule tests/tests/src/debugger_argument_test.res
 tests/tests Expression tests/tests/src/debugger_test.res
+tests/tests Open tests/tests/src/default_argument_unit_test.res
 tests/tests Checked tests/tests/src/default_export_test.res
 tests/tests Module tests/tests/src/defunctor_make_test.res
 tests/tests Expression tests/tests/src/demo_page.res
@@ -391,6 +392,7 @@ tests/tests FfiExternal tests/tests/src/external_ffi_inclusion.resi
 tests/tests FfiExternal tests/tests/src/external_ppx.res
 tests/tests FfiExternal tests/tests/src/external_ppx2.res
 tests/tests Open tests/tests/src/external_shadow_test.res
+tests/tests Open tests/tests/src/external_trailing_optional_test.res
 tests/tests Open tests/tests/src/ffi_arity_test.res
 tests/tests Open tests/tests/src/ffi_array_test.res
 tests/tests Expression tests/tests/src/ffi_js_test.res
