@@ -6,7 +6,7 @@ use super::graph::NONE;
 use super::member_oracle::PROMISES;
 use super::pattern::{PatKind, PossibleMode};
 use super::scope::{BinderKind, Warning, WarningKind};
-use super::unit::Worker;
+use super::unit::{Items, Worker};
 use super::walk::Walker;
 use super::walk::typetexp::Annot;
 use super::walk_oracle::{
@@ -1349,9 +1349,9 @@ fn raw_code_has_any_type() {
     }
 }
 
-/// What looks like the code of a `%raw` is an ordinary `let module`, which waits for
-/// R5b-5. Wrong bodies: the module's name is asked for, or its first item only, or no
-/// more than the primitive.
+/// What looks like the code of a `%raw` is an ordinary `let module`, with the verdict and
+/// types of today's checker. Wrong bodies: no more than the primitive is asked for; the
+/// body is not.
 #[test]
 fn a_module_like_that_of_raw_code_is_none() {
     let raw = "external unsafe_expr: _ => _ = \"#raw_expr\"";
@@ -1377,8 +1377,8 @@ fn a_module_like_that_of_raw_code_is_none() {
         (raw.into(), "[J.unsafe_expr(\"1\")]"),
     ] {
         let text = format!("let f = {{\n  module J = {{{module}}}\n  {body}\n}}");
-        let declined = Verdict::Declined(Declined::Module);
-        assert_eq!(new_values(&mut side, &text, WAYS[0]), declined, "{text}");
+        let new = new_values(&mut side, &text, WAYS[0]);
+        assert_eq!(new, old_values(&text), "{text}");
     }
     // The checker does not see `%raw` itself.
     for text in ["let x = %raw(\"1\")", "let x = %todo"] {
@@ -1847,7 +1847,12 @@ fn a_case_typed_again_warns_again() {
             st,
             units: &mut side.units,
         };
-        let mut walker = Walker { annot, decls, w };
+        let mut walker = Walker {
+            annot,
+            decls,
+            w,
+            unit: Items::Implementation(&structure),
+        };
         let expected = walker.w.pats.rows[case.pat as usize].ty;
         let expected = walker.instance_of(expected);
         let mode = PossibleMode::SplitOr;

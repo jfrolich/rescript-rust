@@ -57,7 +57,6 @@ REASONS = [
     "Module",
     "RecursiveModule",
     "ModuleType",
-    "Open",
     "Include",
     "ExtensionItem",
     "WarningAttribute",

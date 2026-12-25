@@ -613,7 +613,7 @@ impl Publisher {
         };
         while let Some(spelling) = chain.pop() {
             let row = worker.foreign.spellings[spelling as usize];
-            // `Item::Declined`: a unit with a module is not checked.
+            // `WalkState::unpublished`: a unit with an alias of its own is not published.
             assert!(row.unit != NONE, "an alias declared in this unit");
             path = if path == NONE {
                 self.module_path(worker, out, row.unit, row.item)
@@ -628,8 +628,9 @@ impl Publisher {
     }
 
     /// The names in the path [`Publisher::foreign_path`] writes, the last one
-    /// first and the unit at the end. One binary search of the types entered, then
-    /// 1 step a name.
+    /// first and the unit at the end. Of a unit with an alias of its own
+    /// (`WalkState::unpublished`) the names are not made yet. One binary search of the
+    /// types entered, then 1 step a name.
     pub(super) fn components<'s>(
         &mut self,
         scopes: &'s Scopes,
@@ -653,7 +654,7 @@ impl Publisher {
             (row.unit, places.owners[signature as usize])
         } else {
             let mut spelling = foreign.spellings[row.spelling as usize];
-            // `Item::Declined`: a unit with a module is not checked.
+            // The caller asks `WalkState::unpublished` first.
             while spelling.parent != NONE {
                 #[cfg(test)]
                 super::steps::tick();
@@ -842,9 +843,6 @@ pub(super) fn publish_unit(
         decls,
         st,
         w,
-        groups,
-        values,
-        extensions,
         publisher,
         ..
     } = worker;
@@ -878,7 +876,7 @@ pub(super) fn publish_unit(
     };
     let mut filled = 0;
     let (mut next_group, mut next_value) = (0, 0);
-    let mut extensions = extensions.iter();
+    let mut extensions = w.extensions.iter();
     // The exports of the items before this one.
     let mut bound = 0;
     let mut arities = w.arities.iter().copied();
@@ -888,9 +886,10 @@ pub(super) fn publish_unit(
         super::steps::tick();
         let (recursive, declarations) = match unit.items.item(unit.arena, at) {
             Item::Types(recursive, declarations) => (recursive, declarations),
-            Item::Nothing | Item::Evaluated(..) => continue,
+            Item::Nothing | Item::Evaluated(..) | Item::Open(_) => continue,
+            Item::Module(_) => unreachable!("`WalkState::unpublished`"),
             item @ (Item::Values(..) | Item::Declared(..) | Item::Derived(_)) => {
-                let end = values[next_value];
+                let end = w.item_ends[next_value];
                 next_value += 1;
                 for place in bound..end {
                     let binder = w.exports[place as usize];
@@ -959,7 +958,13 @@ pub(super) fn publish_unit(
             }
             Item::Declined(reason) => unreachable!("{reason:?} declined the unit"),
         };
-        let group = groups[next_group];
+        // Those of a local module are no items of the unit.
+        while w.groups[next_group].structure != NONE {
+            #[cfg(test)]
+            super::steps::tick();
+            next_group += 1;
+        }
+        let group = w.groups[next_group];
         next_group += 1;
         // Every type of the group has its path before one is read: they name
         // each other.

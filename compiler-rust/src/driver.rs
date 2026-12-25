@@ -592,8 +592,9 @@ where
         },
         |checked, deprecated| {
             if unit.options.checker == CheckerChoice::Both {
-                let published = checked.publish(&checked_unit, deprecated);
-                return Accepted { published: Some(published), typed: None };
+                // One with a module of its own publishes nothing yet, and is not compared.
+                let published = checked.publish(&checked_unit, deprecated).ok();
+                return Accepted { published, typed: None };
             }
             if unit.whole_tree || !rows::has_tree(checked, &checked_unit) {
                 let why = if unit.whole_tree { "its tree is read" } else { "a warning, or a construct the bridge does not make" };
@@ -606,7 +607,7 @@ where
             tctx.derived_census = syntax.arena.derived_census.clone();
             // It opens what the new checker has opened.
             let typed = env.ok().map(|env| {
-                let segment = checked.publish(&checked_unit, deprecated);
+                let segment = checked.publish(&checked_unit, deprecated).expect("`has_tree`");
                 let typed = rows::tree(checked, &checked_unit, &segment, &mut tctx, env.clone());
                 (tctx, typed, env, segment)
             });

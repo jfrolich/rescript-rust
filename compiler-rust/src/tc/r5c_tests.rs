@@ -11,7 +11,7 @@ use super::decl_oracle::{
 use super::graph::{ARROW, CONSTR, NONE, Ty, VAR};
 use super::publication::publish_unit;
 use super::scope::Binder;
-use super::unit::{Item, Opens, Unit};
+use super::unit::{self, Item, Opens, Unit};
 use super::walk_oracle::{self, Around, values_of};
 use super::{Stop, member_oracle, steps};
 use crate::cmi::persistent_env::{ModuleRegistry, PersistentEnv};
@@ -66,7 +66,7 @@ fn held<T>(
 fn exported(side: &NewSide) -> Vec<(Binder, Ty)> {
     let worker = &side.worker;
     (0..worker.w.exports.len())
-        .filter_map(|at| worker.exported(at))
+        .filter_map(|at| unit::exported(&worker.scopes, worker.w.exports[at]))
         .map(|binder| {
             let scheme = worker.scopes.binders.payload[binder.0 as usize];
             (binder, worker.w.schemes[scheme as usize].ty)

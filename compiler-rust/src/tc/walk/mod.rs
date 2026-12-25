@@ -16,15 +16,16 @@ use super::derived::DerivedRows;
 use super::exhaust::check::{Exhaust, Found};
 use super::exhaust::{Case, DelayedMatch};
 use super::graph::{GENERIC, NONE, Ty};
+use super::module::JsNames;
 use super::name_table::Name;
 use super::names::PathErrorKind;
 use super::pattern::Pats;
 use super::possible::Possible;
 use super::relate::Coercion;
-use super::scope::Binder;
+use super::scope::{Binder, TableId};
 use super::template::Template;
 use super::unify::GADT_MEMBER;
-use super::unit::changes_warnings;
+use super::unit::{Group, Items, changes_warnings};
 use super::{Declined, Stop};
 use crate::binary_ast::ppx::PpxWarning;
 use crate::intern::StrIdx;
@@ -34,6 +35,7 @@ use crate::parser::parsetree_viewer::{boolean_match_arms, single_record_binding}
 use apply::Matching;
 use record::{FirstAttempt, Repeats};
 use rows::{ExprRow, Rows};
+use structure::OpenStructure;
 use typetexp::Annot;
 
 mod apply;
@@ -54,6 +56,7 @@ pub mod rows;
 pub mod rowtype;
 pub mod rules;
 mod small;
+pub mod structure;
 pub mod typetexp;
 pub mod value;
 mod variant;
@@ -201,6 +204,15 @@ pub enum FrameKind {
     Coercion,
     /// `(e: t)`.
     Constraint,
+    /// The items of the unit or of a module; the row is the last of
+    /// [`WalkState::structures`] and `node` is none.
+    Structure,
+    /// The bindings of a `let` that is an item; `node` is none.
+    Bindings,
+    /// `let module`: its module, then its body.
+    LetModule,
+    /// A local `open`.
+    Open,
 }
 
 /// A construct whose children are being typed: 28 bytes.
@@ -283,8 +295,16 @@ pub enum ErrorKind {
     ApplyWrongLabel,
     /// `a`: the binder of the value.
     NonGeneralizable,
+    /// `a`: the binder of the module.
+    NonGeneralizableModule,
     /// `a`: the binder of the later value.
     JsNameClash,
+    /// A type or a module of a name its structure has already. `a`: the `Key`.
+    RepeatedName,
+    /// `open` of a functor.
+    StructureExpected,
+    /// `Scoping_let_module`: the answer has a type of the local module. `a`: the type.
+    ScopingLetModule,
     // Constructors, labels and what is built of them. (R5b-2)
     /// `a`: the `Key`, as of the next three.
     UnboundConstructor,
@@ -380,8 +400,6 @@ pub struct Ignored {
     pub loc: u32,
 }
 
-/// What the walk keeps for a worker. The pools are emptied between units and
-/// keep their capacity.
 /// A binding of a `let` item that has a `@deprecated`: 12 bytes.
 #[derive(Clone, Copy, Debug)]
 pub struct DeprecatedLet {
@@ -392,6 +410,29 @@ pub struct DeprecatedLet {
     pub binding: u32,
 }
 
+/// The buffers of what looks at the values a module or the unit leaves with a
+/// variable: `Walker::close_weak` and `Worker::check_exports`.
+#[derive(Default)]
+pub(super) struct Leaving {
+    /// The binders of values.
+    pub values: Vec<u32>,
+    /// A value or a module, and the end of its run in `values`.
+    pub runs: Vec<(u32, u32)>,
+    /// `Scopes::values_in`'s.
+    pub tables: Vec<TableId>,
+}
+
+/// The `t#row` of a fixed type of the unit. 8 bytes.
+pub struct FixedRow {
+    pub binder: u32,
+    /// The binders there were when the module that declares it ended, so that a value
+    /// from there on names it through the module; [`NONE`]: of the unit itself, or the
+    /// module is open.
+    pub end: u32,
+}
+
+/// What the walk keeps for a worker. The pools are emptied between units and
+/// keep their capacity.
 #[derive(Default)]
 pub struct WalkState {
     /// The explicit stack of [`Walker::expression`].
@@ -409,7 +450,30 @@ pub struct WalkState {
     pub variables: Vec<Binder>,
     /// Scratch of a call.
     pub matching: Matching,
-    /// The values the items of the unit bound, in order.
+    /// The structures being checked, that of the unit first.
+    pub structures: Vec<OpenStructure>,
+    /// The members of the structure left last.
+    pub table: TableId,
+    /// The groups of types of the unit and its modules, in the order checked.
+    pub groups: Vec<Group>,
+    /// For each item of the unit itself that binds values, in order: the length of
+    /// `exports` after it.
+    pub item_ends: Vec<u32>,
+    /// The binder of each exception of the unit itself, in the order of its items.
+    /// (R5b-6)
+    pub extensions: Vec<Binder>,
+    pub js_names: JsNames,
+    /// The `t#row` of the fixed types, their binders ascending. (R6b)
+    pub fixed_rows: Vec<FixedRow>,
+    /// Kept from one use to the next, its content for none.
+    pub(super) leaving: Leaving,
+    /// The unit has something no publication is built for: a module, or a type
+    /// spelled through one.
+    pub unpublished: bool,
+    /// The unit has a module, an alias or an `open`, in an expression too: no typed
+    /// tree is built from its rows (`bridge::rows::has_tree`).
+    pub modules: bool,
+    /// The values the items of the unit itself bound, in order.
     pub exports: Vec<Binder>,
     /// The bindings of items that are `@deprecated`, in order.
     pub deprecated: Vec<DeprecatedLet>,
@@ -495,6 +559,16 @@ impl WalkState {
             cases,
             variables,
             matching: _,
+            structures,
+            table: _,
+            groups,
+            item_ends,
+            extensions,
+            js_names: _,
+            fixed_rows,
+            leaving: _,
+            unpublished,
+            modules,
             // `Checker::subtype` empties it.
             coercion: _,
             exports,
@@ -532,6 +606,13 @@ impl WalkState {
         pats.reset();
         cases.clear();
         variables.clear();
+        structures.clear();
+        groups.clear();
+        item_ends.clear();
+        extensions.clear();
+        fixed_rows.clear();
+        *unpublished = false;
+        *modules = false;
         exports.clear();
         deprecated.clear();
         arities.clear();
@@ -555,11 +636,13 @@ impl WalkState {
     }
 }
 
-/// The walk over the expressions of an item, borrowed for it.
+/// The walk over a unit, borrowed for it.
 pub struct Walker<'a> {
     pub annot: Annot<'a>,
     pub decls: &'a mut Decls,
     pub w: &'a mut WalkState,
+    /// The items of the unit.
+    pub unit: Items<'a>,
 }
 
 impl<'a> Walker<'a> {
@@ -575,7 +658,8 @@ impl<'a> Walker<'a> {
         let bottom = self.w.frames.len();
         let values = self.w.values.len();
         let level = self.annot.c.g.level;
-        let result = self.run(bottom, root, walk);
+        let flow = self.child(root, walk);
+        let result = self.run(bottom, flow);
         if result.is_err() {
             self.give_back(bottom);
             self.w.values.truncate(values);
@@ -618,7 +702,11 @@ impl<'a> Walker<'a> {
                 | FrameKind::ObjectGet
                 | FrameKind::ObjectSet
                 | FrameKind::Coercion
-                | FrameKind::Constraint => {}
+                | FrameKind::Constraint
+                | FrameKind::Structure
+                | FrameKind::Bindings
+                | FrameKind::LetModule
+                | FrameKind::Open => {}
                 // An assignment has its slots once its record is typed.
                 FrameKind::SetField if frame.state == 0 => {}
                 FrameKind::Record | FrameKind::SetField => {
@@ -647,8 +735,7 @@ impl<'a> Walker<'a> {
     }
 
     /// The loop of [`Walker::expression`] over the frames above `bottom`.
-    fn run(&mut self, bottom: usize, root: ExprIdx, walk: Walk) -> Result<Typed, Stop> {
-        let mut flow = self.child(root, walk);
+    fn run(&mut self, bottom: usize, mut flow: Flow) -> Result<Typed, Stop> {
         loop {
             flow = match flow {
                 Flow::Child => {
@@ -835,11 +922,13 @@ impl<'a> Walker<'a> {
             }
             ExpressionDesc::Pexp_newtype(_) => Declined::Newtype,
             ExpressionDesc::Pexp_pack(_) => Declined::Pack,
-            ExpressionDesc::Pexp_letmodule(parts) if self.is_raw(&parts.0, parts.1, parts.2) => {
-                return Ok(self.raw(node, marked, walk));
+            ExpressionDesc::Pexp_letmodule(parts) => {
+                if self.is_raw(&parts.0, parts.1, parts.2) {
+                    return Ok(self.raw(node, marked, walk));
+                }
+                return self.enter_let_module(node, parts, walk);
             }
-            ExpressionDesc::Pexp_letmodule(_) => Declined::Module,
-            ExpressionDesc::Pexp_open(_) => Declined::Open,
+            ExpressionDesc::Pexp_open(parts) => return self.enter_open(node, parts, walk),
             // `error_of_extension`: today's checker refuses it.
             ExpressionDesc::Pexp_extension(_) => Declined::ExtensionItem,
         };
@@ -881,6 +970,10 @@ impl<'a> Walker<'a> {
             FrameKind::ObjectSet => self.resume_object_set(frame, child),
             FrameKind::Coercion => self.resume_coercion(child),
             FrameKind::Constraint => self.resume_constraint(child),
+            FrameKind::Structure => self.resume_structure(child),
+            FrameKind::Bindings => self.resume_bindings(frame, child),
+            FrameKind::LetModule => self.resume_let_module(frame, child),
+            FrameKind::Open => Ok(self.resume_open(child)),
         }
     }
 
@@ -963,18 +1056,19 @@ impl<'a> Walker<'a> {
         }
     }
 
-    /// `exp_loc` of what `node` is typed to: braces and an annotation leave the
-    /// expression in them (compiler/ml/typecore.ml:2627, 3561).
+    /// `exp_loc` of what `node` is typed to: braces, an annotation and a local `open`
+    /// leave the expression in them (compiler/ml/typecore.ml:2627, 3561, 3812).
     pub fn typed_location(&self, node: ExprIdx) -> u32 {
         self.location(self.unwrapped(node, true))
     }
 
-    /// The expression in the braces around it, and with `annotations` in those
-    /// too. O(those around it).
+    /// The expression in the braces and opens around it, and with `annotations` in
+    /// those too. O(those around it).
     fn unwrapped(&self, mut node: ExprIdx, annotations: bool) -> ExprIdx {
         loop {
             node = match &self.annot.arena.get_expanded_expr(node).pexp_desc {
                 ExpressionDesc::Pexp_braces(braces) => braces.expr,
+                ExpressionDesc::Pexp_open(parts) => parts.2,
                 ExpressionDesc::Pexp_constraint(parts) if annotations => parts.0,
                 ExpressionDesc::Pexp_coerce(parts) if annotations => parts.0,
                 _ => return node,

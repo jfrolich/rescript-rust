@@ -274,6 +274,13 @@ pub struct Scope {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TableId(pub u32);
 
+impl Default for TableId {
+    /// No table.
+    fn default() -> Self {
+        TableId(NONE)
+    }
+}
+
 /// [`TableId`] bit of an imported table.
 pub const IMPORTED: u32 = 1 << 31;
 

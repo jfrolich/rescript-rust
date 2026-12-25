@@ -121,7 +121,9 @@ impl Scopes {
     /// says that the open is not `open!` and has a place. It can warn, now or
     /// later, when also one of 33, 44 and 45 is on.
     ///
-    /// Answers the shape; a functor and an abstract module are not opened.
+    /// Answers the shape; a functor is not opened. Nor, yet, is a module whose type is
+    /// a named module type, which the caller declines: OCaml opens it, also when that
+    /// module type is abstract, and reports 33 for it.
     pub fn open_module(
         &mut self,
         modules: &[Found],
@@ -194,6 +196,26 @@ impl Scopes {
             true => self.mark(binder, POSITIVE),
             // With what the bodies of its `let rec` use.
             false => self.mark_used(binder),
+        }
+    }
+
+    /// The binders of the values that are members of `table` and of the modules in it,
+    /// however deep; of an external and through an alias none. 1 step a member.
+    pub fn values_in(&self, table: TableId, tables: &mut Vec<TableId>, values: &mut Vec<u32>) {
+        tables.clear();
+        tables.push(table);
+        while let Some(TableId(table)) = tables.pop() {
+            let row = self.tables[table as usize];
+            for at in row.first..row.first + row.len {
+                #[cfg(test)]
+                super::steps::tick();
+                let binder = self.members[at as usize].target as usize;
+                match self.binders.kind[binder] {
+                    BinderKind::Let => values.push(binder as u32),
+                    BinderKind::Module => tables.push(TableId(self.binders.payload[binder])),
+                    _ => {}
+                }
+            }
         }
     }
 

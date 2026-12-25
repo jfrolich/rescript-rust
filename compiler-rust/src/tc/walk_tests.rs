@@ -1334,8 +1334,8 @@ fn a_construct_that_is_not_built_declines() {
     for (text, reason) in [
         ("let a = (1 :> float)", Declined::Coercion),
         ("let a = (type t, x) => x", Declined::Newtype),
-        ("let a = x => {open M; x}", Declined::Open),
-        ("let a = x => {module N = M; x}", Declined::Module),
+        ("let a = x => {module N = M(M)\nx}", Declined::Module),
+        ("module N = M(M)", Declined::Module),
         ("let a = %ext", Declined::ExtensionItem),
         (
             "let a = x => {let y = @warning(\"-3\") x; y}",
@@ -1360,7 +1360,7 @@ fn a_unit_that_stopped_leaves_nothing() {
     for (stop, kind) in [
         ("missing", Some(ErrorKind::UnboundValue)),
         ("1(2)", Some(ErrorKind::ApplyNonFunction)),
-        ("{open M; 1}", None),
+        ("{module N = M(M); 1}", None),
         ("M.x", Some(ErrorKind::UnboundModule)),
         ("{(1: missing)}", Some(ErrorKind::UnboundType)),
     ] {
@@ -1401,7 +1401,7 @@ fn a_unit_that_stopped_leaves_nothing() {
                 around.replace("NN", stop)
             );
             let answer = new_values(&mut side, &text, Ways::default());
-            let declined = Verdict::Declined(Declined::Open);
+            let declined = Verdict::Declined(Declined::Module);
             let expected_answer = kind.map_or(declined, |_| Verdict::Rejected);
             assert_eq!(answer, expected_answer, "{text}");
             assert_eq!(side.worker.w.error.map(|error| error.kind), kind, "{text}");

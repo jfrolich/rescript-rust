@@ -1515,11 +1515,6 @@ pub struct TypeCheckContext<'a> {
     pub(crate) deprecated_function_call: bool,
     /// Mirrors OCaml's Clflags.transparent_modules from `-no-alias-deps`.
     pub transparent_modules: bool,
-    /// Cached semantic module types from Tmod_apply, keyed by parsed module
-    /// expression location.  Ensures that a second lookup for the same functor
-    /// application reuses the types with correct path substitutions.
-    pub(crate) module_expr_semantic_types:
-        HashMap<crate::parse_arena::LocIdx, crate::types::decl::ModuleType>,
     /// Depth inside applicative functor bodies.
     /// Mirrors typemod.ml's `funct_body` flag for rejecting fresh module types.
     pub(crate) applicative_functor_body_depth: usize,
@@ -1686,7 +1681,6 @@ impl<'a> TypeCheckContext<'a> {
             experimental_let_unwrap: false,
             deprecated_function_call: false,
             transparent_modules: false,
-            module_expr_semantic_types: HashMap::new(),
             applicative_functor_body_depth: 0,
         }
     }
@@ -18834,23 +18828,10 @@ fn type_pack(
         }
         package_mty
     };
-    let constraint_arg_mty =
+    let arg_mty =
         crate::types::typemod::decl_module_type_from_typed_module_expr_for_constraint_arg(
             &typed_module,
         );
-    let arg_mty = constraint_arg_mty
-        .clone()
-        .or_else(|| {
-            crate::types::typemod::extract_module_type_from_mod_expr_with_ctx(
-                &tctx.typed,
-                &typed_module,
-                Some(&package_env),
-                ctx,
-            )
-        })
-        .unwrap_or(crate::types::decl::ModuleType::MtySignature(
-            std::sync::Arc::new(vec![]),
-        ));
     // OCaml compiler/ml/typemod.ml:1710-1719 calls `wrap_constraint` for
     // every packed module.
     // typemod.ml `wrap_constraint`: an inclusion failure is `Not_included`
@@ -27407,27 +27388,6 @@ pub(crate) fn lookup_module_in_resolved_path(
         },
     )
     .flatten()
-}
-
-pub(crate) fn copy_resolved_module_signature_for_path(
-    module_path: &Path,
-    env: &Env,
-    pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
-    ctx: &crate::types::context::TypeContext,
-) -> Option<(Path, crate::types::decl::Signature)> {
-    with_resolved_module_components_for_path_with_cache_mode(
-        module_path,
-        env,
-        pers_env,
-        ctx,
-        ComponentLookupApi::FindModule,
-        |components| {
-            (
-                *components.access_path(),
-                copy_lookup_signature_for_subst(components.signature(), ctx),
-            )
-        },
-    )
 }
 
 pub(crate) fn lookup_modtype_in_resolved_path(
