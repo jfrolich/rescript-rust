@@ -10557,9 +10557,29 @@ second variant over the row variable becomes a link to the first copy
 (806-812). Slot 0 of the copied variant is its row variable. The queue meets
 the first of two such variants breadth first and OCaml depth first: with the
 same references, which is how a copy makes such a pair, the answer is one.
-Programs make pairs: `(x: [< #A | #B]) => (x, x)`. OPEN: `duplicate_type`,
-`Checker::copy` and a template's instance do not merge a pair over a GENERIC
-row variable (subst.ml:183-189, ctype.ml:803-812).
+A type of its own inside the chain of a copied variant is that variant's copy
+(809), and a chain is walked once however many variants lead into it.
+
+*A pair in the other copies.* Programs make pairs over a GENERIC row variable:
+in `let f = (x: [< #A | #B]) => (x, x)` each use of `x` copies the annotation
+while its row variable is not generic, and `f`'s scheme has two variants over
+it. OCaml's `copy` and `Subst` make one variant of them (ctype.ml:803-812,
+subst.ml:183-189), so `f(#A)` has `#A` present in both parts.
+`Checker::merge_row_pairs` runs before `Checker::copy`, `duplicate_type`, the
+session of `instance_poly` and the capture of a scheme (`use_scheme`): it makes
+the second variant a link to the first in the source, through the trail. A
+generic node is reached by copies alone and each makes one of the two, so the
+link changes no type that is used, and the copies need no rule of their own. A
+template therefore holds no pair. Pairs over a row variable that is not generic
+share their references and stay. A pair over a constructor or `Tnil` gains no
+tag and stays too.
+
+The walk runs once `Extras::row_pairs` is set, which happens where a copy keeps
+its source's row variable or a unification in pattern mode leaves two rows with
+one; a unit without that pays one load a copy. A segment that
+`bridge/from_old.rs` makes may hold a pair. Nothing builds a row of another unit
+yet (`Declined::PolyVariantType`, foreign.rs); the slice that does merges the
+pairs of a scheme there. Owner: R6b.
 
 *Freeness* costs one load of `Extras::univars` when the unit has no universal
 variable. Otherwise the first question of a call runs `mark_holders` over the

@@ -662,6 +662,8 @@ impl<'a> Walker<'a> {
                 return c.copy(ty);
             }
             COPIED => {
+                // The first use may have been in a speculation, restored since.
+                c.merge_row_pairs(&[ty], false);
                 let captured = c.g.capture(ty);
                 self.w.schemes[index as usize].template = self.w.templates.len() as u32;
                 self.w.templates.push(captured);
