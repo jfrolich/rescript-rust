@@ -678,10 +678,13 @@ tests/tests FfiExternal tests/tests/src/module_as_function.res
 tests/tests Module tests/tests/src/module_await_noop.res
 tests/tests ModuleType tests/tests/src/module_missing_conversion.res
 tests/tests Open tests/tests/src/module_parameter_test.res
+tests/tests Module tests/tests/src/module_shared_signature.res
 tests/tests Module tests/tests/src/module_sibling_alias.res
 tests/tests Module tests/tests/src/module_sibling_alias_use.res
 tests/tests Open tests/tests/src/module_splice_test.res
 tests/tests Open tests/tests/src/module_test.res
+tests/tests Module tests/tests/src/module_type_name_alias.res
+tests/tests Open tests/tests/src/module_type_name_alias_test.res
 tests/tests ModuleType tests/tests/src/module_type_of_nested_test.res
 tests/tests Module tests/tests/src/module_type_of_nested_types.res
 tests/tests Expression tests/tests/src/more_poly_variant_test.res
@@ -841,6 +844,9 @@ tests/tests Include tests/tests/src/same_name_export_include.res
 tests/tests Module tests/tests/src/same_name_export_lib.res
 tests/tests Module tests/tests/src/same_name_export_ref.res
 tests/tests Open tests/tests/src/same_name_export_test.res
+tests/tests Module tests/tests/src/same_shape_left.res
+tests/tests Module tests/tests/src/same_shape_right.res
+tests/tests Open tests/tests/src/same_shape_test.res
 tests/tests FfiExternal tests/tests/src/scope_default_import.res
 tests/tests Open tests/tests/src/semantic_string_constant_test.res
 tests/tests FfiExternal tests/tests/src/set_annotation.res
@@ -982,7 +988,7 @@ tests/tests Interface tests/tests/src/test_unsafe_obj_ffi.res
 tests/tests ValueDeclaration tests/tests/src/test_unsafe_obj_ffi.resi
 tests/tests Interface tests/tests/src/test_unsafe_obj_ffi_ppx.res
 tests/tests ValueDeclaration tests/tests/src/test_unsafe_obj_ffi_ppx.resi
-tests/tests Labels tests/tests/src/test_utils.res
+tests/tests ForeignValue tests/tests/src/test_utils.res
 tests/tests ForeignValue tests/tests/src/test_while_closure.res
 tests/tests Expression tests/tests/src/test_while_side_effect.res
 tests/tests Include tests/tests/src/then_mangle_test.res
