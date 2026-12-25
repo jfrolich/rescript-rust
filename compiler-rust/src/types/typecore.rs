@@ -21881,7 +21881,6 @@ fn copy_lookup_extension_constructor(
 fn copy_lookup_module_type_with_paths<TP, MP>(
     module_type: &crate::types::decl::ModuleType,
     ctx: &TypeContext,
-    cache: &mut TypeExprRefMap<TypeExprRef>,
     type_path: &TP,
     module_path: &MP,
 ) -> crate::types::decl::ModuleType
@@ -21906,7 +21905,6 @@ where
                 Box::new(copy_lookup_module_type_with_paths(
                     inner,
                     ctx,
-                    cache,
                     type_path,
                     module_path,
                 ))
@@ -21914,7 +21912,6 @@ where
             result: Box::new(copy_lookup_module_type_with_paths(
                 result,
                 ctx,
-                cache,
                 type_path,
                 module_path,
             )),
@@ -21942,12 +21939,10 @@ where
 fn copy_lookup_module_type(
     module_type: &crate::types::decl::ModuleType,
     ctx: &TypeContext,
-    cache: &mut TypeExprRefMap<TypeExprRef>,
 ) -> crate::types::decl::ModuleType {
     copy_lookup_module_type_with_paths(
         module_type,
         ctx,
-        cache,
         &clone_copy_lookup_path,
         &copy_alias_target,
     )
@@ -22024,7 +22019,6 @@ where
                             md_type: copy_lookup_module_type_with_paths(
                                 &md.md_type,
                                 ctx,
-                                cache,
                                 type_path,
                                 module_path,
                             ),
@@ -22045,7 +22039,6 @@ where
                                 copy_lookup_module_type_with_paths(
                                     mty,
                                     ctx,
-                                    cache,
                                     type_path,
                                     module_path,
                                 )
@@ -22338,8 +22331,7 @@ pub(crate) fn copy_lookup_module_type_for_subst(
             copy_lookup_module_type_for_subst(module_type, ctx)
         });
     }
-    let mut cache = TypeExprRefMap::new();
-    ctx.with_copy_session(|| copy_lookup_module_type(module_type, ctx, &mut cache))
+    ctx.with_copy_session(|| copy_lookup_module_type(module_type, ctx))
 }
 
 // ============================================================================
