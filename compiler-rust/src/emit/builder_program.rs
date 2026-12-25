@@ -25,9 +25,11 @@
 use super::builder::{Builder, INHERITED, J, Kind, List, PURITY, Row, S, block_at, flag, var};
 use super::builder_shape::{Scalar, is_row, property_key};
 use super::raw::{RawClass, RawContext};
+use super::sourcemap::{held, holding};
 use super::{literal, raw};
 use crate::js_ir::op::Kind as Module;
 use crate::js_ir::{ForDirection, printer};
+use crate::lambda::LamLoc;
 use oxc_allocator::{Box as ArenaBox, GetAllocator, Vec as ArenaVec};
 use oxc_ast::ast::*;
 use oxc_span::{GetSpan, GetSpanMut, SPAN};
