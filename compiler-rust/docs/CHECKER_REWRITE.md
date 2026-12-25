@@ -14942,6 +14942,69 @@ of 4.5. Arguments, record fields and expansions were not counted here, so the
 sum is a lower one. The first measurement (R5b-1, below) decides; a part more than twice
 its row here is profiled before more is built on it.
 
+**Measured.** The meter (`benches/tc_units.rs`, `scripts/tc_meter.py`, cachegrind,
+mimalloc as shipped) on generated units of functions, calls, `let` and `if`, after
+R5b-2's patterns and R5b-3's labels:
+
+| Unit | today's checker, a line | new checker, a line |
+|---|---:|---:|
+| 1,009 lines | 26,278 | 4,795 |
+| 10,011 lines | 27,679 | 4,797 |
+| 10,011 lines that call another unit | 28,185 | 4,876 |
+
+The new checker's cost a line does not grow with the unit; today's grows by 5%. The
+sides are not equal work: today's also builds the typed tree, counts uses for the
+warnings and makes its contexts for each check.
+
+The generated unit is denser than the application: 4.5 nodes a line against 2.51. So a
+row is measured there, divided by its count there, and that price is taken times the
+application's count. The division of the instructions over the rows goes by source
+function; what is inlined from the standard library into the loop counts as frames.
+
+| Part | measured a line | its count a line | price | application, projected | estimated | ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| frames, dispatch, rows | 1,484 | 4.5 nodes | 330 | 830 | 150 | 5.5 |
+| names | 963 | 2.86 | 337 | 405 | 145 | 2.8 |
+| instances | 337 | 0.71 | 475 | 520 | 245 | 2.1 |
+| unification | 559 | 3.29 expressions | 170 | 335 | 985 | 0.3 |
+| arguments | 186 | 0.57 calls | 326 | 130 | 120 | 1.1 |
+| levels and generalization | 401 | 4.5 nodes | 89 | 225 | 310 | 0.7 |
+| patterns | 692 | 1.21 | 572 | 265 | 140 | 1.9 |
+| **sum of these** | **4,622** | | | **2,710** | **2,095** | **1.3** |
+
+The end of the unit (105) and what has no row (70) are the rest of 4,797.
+Exhaustiveness and warnings (390 estimated) are not in these units. The projection
+is no measurement: the types and names of the application are not the
+generated ones. Its units, as sources, decide.
+
+Three rows are above twice their estimate, and were profiled:
+
+- *Frames.* The 60 a node was too low, and the cost is flat: no source line has more
+  than 3% of the row. It is bounds checks of the arena, the slots and the frames, the
+  moves of `Result<Flow, Stop>`, the call of `Walker::resume`, and reading the
+  expression again when its frame is resumed. No one change halves it.
+- *Names.* A string of the parser is one place in the source and not one text, so
+  each occurrence costs a read of the string, a hash, a probe and a compare, about 230
+  of the 337; the rest is the lookup and the binding. Only one string a text in
+  the parser's arena would remove that, and the parser would pay a hash for it.
+- *Instances.* A template of the generated unit is a function of three parameters. The
+  estimate assumes 6 nodes a type; the count of the application's is not known.
+
+Patterns took 361 before R5b-2 and take 692 since, on units that have only variables.
+
+*Links* (`Graph::compress`): none comes from `Walker::lower` or `Walker::result`. 1.29
+links are made a line, 0.86 of them by `Checker::bind_leaf` and 0.29 by unifying two
+variables, so by unification binding a variable, as it must. They are followed 4.3 times a
+line, nine times in ten over one link, by the lowering, the generalization and the copy of
+the type that holds them. A single link now ends without a write and out of the long
+path: 90 a line in place of 224.
+
+*Growth.* Two pushes had no reserve: the rows of the expressions (`Rows::add_expr`)
+and the names by string (`StrNames::name`). Both tables are now sized once a unit.
+No growth is left in the profile: what remains of `raw_vec` is the compare with the
+capacity in each push, about 130 a line over all functions. The slice checks in the loop
+are index bounds, not pushes.
+
 **The cut.** R5b-1's first commit is the skeleton: the types above, the loop, the rows,
 every arm declining, identifiers, constants and the plain call as the example,
 the items loop, and `tc_oracle` for generated units. The other three of the wave
