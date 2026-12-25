@@ -4144,6 +4144,13 @@ fn lookup_component_module_sig_type(
     })
 }
 
+/// The declaration of a type of `module_path` as the module's signature has it,
+/// not strengthened, and with the module's other types at the module's path, as
+/// a component has them (`prefix_idents`, compiler/ml/env.ml:1530-1542): a
+/// parameter `constraint 'a = k` is `M.k` for `M.t`, or no use of `M.t` fits it.
+///
+/// Cost: two passes over the signature and one copy of the declaration; the
+/// caller keeps the answer for the scope.
 fn lookup_raw_module_sig_type(
     ctx: &TypeContext,
     env: &super::env::Env,
@@ -4160,7 +4167,10 @@ fn lookup_raw_module_sig_type(
                 TypeDesc::Tconstr { path, .. } if path.same(&queried_type_path)
             )
         });
-        if !is_self_manifest {
+        // The components of a dotted path are at the path already.
+        let is_local_signature =
+            matches!(module_path.view(), PathView::Pident(id) if !id.is_persistent());
+        if !is_self_manifest && !is_local_signature {
             return Some((id, decl));
         }
     }
@@ -4191,10 +4201,16 @@ fn lookup_raw_module_sig_type(
         .and_then(|resolved| {
             resolve_signature_through_env_module_type(ctx, env, &resolved, &mut visiting)
         })?;
-    raw_sig.iter().find_map(|item| match item {
-        SignatureItem::SigType(id, decl, _) if id.name() == type_name => Some((*id, decl.clone())),
+    let (id, decl) = raw_sig.iter().find_map(|item| match item {
+        SignatureItem::SigType(id, decl, _) if id.name() == type_name => Some((*id, decl)),
         _ => None,
-    })
+    })?;
+    let prefix = crate::cmi::persistent_env::ComponentSubst::of_identifiers(
+        &raw_sig,
+        module_path,
+        ctx,
+    );
+    Some((id, prefix.type_declaration(id, decl, ctx)))
 }
 
 /// Resolve a dotted type path to its declaration, memoized per module scope.
