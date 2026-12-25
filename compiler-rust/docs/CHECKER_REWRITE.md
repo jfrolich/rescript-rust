@@ -16224,7 +16224,8 @@ offer_unit_to_checker
     with a derived item (231) to the old road. An external of a relative path is an `include`
     (182), which both roads make by `typemod::include_external_as_value`. `finish` skips nothing yet: it does those checks again, on the
     signature that `to_old::own_signature` reads back from the segment, and publishes it by
-    today's road. So the segment is made and is not yet what the registry gets (163).
+    today's road. A reader on the new road gets the segment itself, with the digest a converted one
+    has (`from_old::hold_segment`); one on the old road still reads what today's road froze (163).
     A unit `finish` refuses before its output is visible goes down the old road, which writes
     the text; it is logged as `tc-left`, one compiled this way as `tc-compiled`. `scripts/tc_coverage.py`
     fails on any `tc-left`, counts the units compiled, and compares their JavaScript with the OCaml
