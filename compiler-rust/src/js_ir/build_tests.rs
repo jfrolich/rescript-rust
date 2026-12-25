@@ -1575,13 +1575,34 @@ fn object_spread_purity_distinguishes_records_from_arbitrary_objects() {
     let spread_entries = j.prop_list(&[(PropName::Spread, source)]);
     let spread = j.expr(ExprKind::Object(spread_entries));
     assert!(super::expression_has_no_side_effects(&j, record));
-    assert!(crate::lambda::js_exp_make::js_expr_no_side_effects(
-        &j, record
-    ));
     assert!(!super::expression_has_no_side_effects(&j, spread));
-    assert!(!crate::lambda::js_exp_make::js_expr_no_side_effects(
-        &j, spread
-    ));
+}
+
+/// js_analyzer.ml:134: on bigints these throw, so the right operand decides.
+#[test]
+fn an_operation_that_may_throw_is_not_pure() {
+    use BinOp::{Div, Mod, Pow};
+    let mut j = JsArena::new();
+    let x = JE::var(Ident::create_local("x"), &mut j);
+    for (number, pure) in [
+        (Number::int(0), [true, false, false]),
+        (Number::int(-1), [true, true, true]),
+        (Number::float("0."), [true, true, true]),
+        (Number::bigint(true, "0"), [true, false, false]),
+        (Number::bigint(true, "2"), [true, true, true]),
+        (Number::bigint(false, "2"), [false, true, true]),
+    ] {
+        for (op, pure) in [Pow, Div, Mod].into_iter().zip(pure) {
+            let id = j.number_id(number.clone());
+            let right = j.expr(ExprKind::Number(id));
+            let e = j.expr(ExprKind::Bin(op, x, right));
+            assert_eq!(super::expression_has_no_side_effects(&j, e), pure, "{op:?} {number:?}");
+        }
+    }
+    for op in [Pow, Div, Mod] {
+        let e = j.expr(ExprKind::Bin(op, x, x));
+        assert!(!super::expression_has_no_side_effects(&j, e), "{op:?} of a variable");
+    }
 }
 
 #[test]
@@ -1602,9 +1623,6 @@ fn jsx_is_effectful_even_with_only_literal_arguments() {
     });
     let jsx = j.expr(ExprKind::Jsx(info));
     assert!(!super::expression_has_no_side_effects(&j, jsx));
-    assert!(!crate::lambda::js_exp_make::js_expr_no_side_effects(
-        &j, jsx
-    ));
 }
 
 #[test]

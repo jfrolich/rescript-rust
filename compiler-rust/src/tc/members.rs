@@ -148,6 +148,8 @@ pub struct Members {
     candidates: Vec<Found>,
     /// The labels of the last record chosen, in the order written.
     pub chosen: Vec<u32>,
+    /// Scratch of `Walker::sort_labels`: a position and an index in `chosen`.
+    pub order: Vec<[u32; 2]>,
     /// The instances of a member's types: scratch of the walk.
     pub copies: Vec<Ty>,
     /// The labels of the record being chosen: names, and paths with places.
@@ -162,6 +164,21 @@ pub struct Members {
 }
 
 impl Members {
+    /// The length of every pool but the marks and the scratch.
+    #[cfg(test)]
+    pub fn lengths(&self) -> [usize; 8] {
+        [
+            self.binders.len(),
+            self.runs.len(),
+            self.indexes.len(),
+            self.names.len(),
+            self.foreign_indexes.len(),
+            self.foreign_names.len(),
+            self.judged.len(),
+            self.ambiguous.len(),
+        ]
+    }
+
     /// Forget the unit; `first` is the number of predefined types. O(1) a pool.
     /// The pattern names every field.
     pub fn reset(&mut self, first: u32) {
@@ -176,6 +193,7 @@ impl Members {
             judgement,
             candidates,
             chosen,
+            order,
             copies,
             written,
             written_at,
@@ -190,6 +208,7 @@ impl Members {
         *judgement = 0;
         candidates.clear();
         chosen.clear();
+        order.clear();
         copies.clear();
         written.clear();
         written_at.clear();

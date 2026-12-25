@@ -18,15 +18,6 @@ pub(crate) enum Declined {
     Expression,
     /// A value of another unit, or one named by a path. (R5b-1)
     ForeignValue,
-    /// `switch`, and the patterns `P as x`, `P | Q`, a constant, an interval.
-    /// (R5b-2)
-    Match,
-    /// A constructor, built or matched. (R5b-2)
-    Constructor,
-    /// A record, a field read or written, a record pattern. (R5b-2)
-    RecordExpression,
-    /// A tuple or an array, built or matched. (R5b-2)
-    Collection,
     /// `{a, ...R.t as rest}`, a record pattern that binds the rest.
     RecordRest,
     /// A label, at a parameter or in a call, and a partial application. (R5b-3)

@@ -1,0 +1,1 @@
+- Fold comparisons and `Float.toInt` of float constants written with `_` or in hexadecimal (`1_000. < 2.`, `0x1p3 < 9.`), as OCaml does.

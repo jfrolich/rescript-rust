@@ -930,20 +930,24 @@ impl<'a> Walker<'a> {
             g.nodes[result.0 as usize].a
         };
         let in_order = chosen
-            .array_windows()
-            .all(|&[before, after]| before <= after && owner(before) == owner(after));
+            .windows(2)
+            .all(|pair| pair[0] <= pair[1] && owner(pair[0]) == owner(pair[1]));
         if in_order {
             return;
         }
-        let mut positions = std::mem::take(&mut self.decls.uses.copies);
-        positions.clear();
-        positions.extend(self.decls.uses.chosen.iter().map(|&member| Ty(member)));
-        for position in &mut positions {
-            position.0 = self.owner(position.0).1;
+        let mut order = std::mem::take(&mut self.decls.uses.order);
+        order.clear();
+        for at in 0..self.decls.uses.chosen.len() {
+            let member = self.decls.uses.chosen[at];
+            order.push([self.owner(member).1, at as u32]);
         }
-        let (pairs, _) = self.w.values[first..].as_chunks_mut::<2>();
-        pairs.sort_unstable_by_key(|pair| (positions[pair[1] as usize].0, pair[1]));
-        self.decls.uses.copies = positions;
+        order.sort_unstable();
+        self.w.values.truncate(first);
+        for &[_, at] in &order {
+            let member = self.decls.uses.chosen[at as usize];
+            self.w.values.extend_from_slice(&[member, at]);
+        }
+        self.decls.uses.order = order;
     }
 
     /// The field of the innermost frame's state, or the record's row (1713-1771).

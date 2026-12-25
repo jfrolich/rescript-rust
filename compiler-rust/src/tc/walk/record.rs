@@ -301,8 +301,8 @@ impl<'a> Walker<'a> {
             self.w.values[at] = c.g.repr(head).0;
         }
         let mut general = true;
-        for at in vars..self.w.values.len() {
-            let var = Ty(self.w.values[at]);
+        for &var in &self.w.values[vars..] {
+            let var = Ty(var);
             c.generalize(var);
             let node = c.g.nodes[var.0 as usize];
             if node.tag() != VAR || node.level != GENERIC {

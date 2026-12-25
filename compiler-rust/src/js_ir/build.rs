@@ -90,7 +90,17 @@ pub fn is_undefined(a: &JsArena, e: Expr) -> bool {
     matches!(a.ek(e), ExprKind::Undefined { .. })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The nodes `expression_has_no_side_effects` read, for the tests of its callers.
+    pub(crate) static PURITY_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `Js_analyzer.no_side_effect_expression` (js_analyzer.ml:105): evaluating
+/// `expr` runs no code and throws nothing. Cost: O(nodes of `expr`).
 pub(crate) fn expression_has_no_side_effects(a: &JsArena, expr: Expr) -> bool {
+    #[cfg(test)]
+    PURITY_STEPS.with(|steps| steps.set(steps.get() + 1));
     let pure = |e: Expr| expression_has_no_side_effects(a, e);
     match a.ek(expr) {
         ExprKind::Undefined { .. }
@@ -100,10 +110,9 @@ pub(crate) fn expression_has_no_side_effects(a: &JsArena, expr: Expr) -> bool {
         | ExprKind::Qualified(_)
         | ExprKind::Fun(_)
         | ExprKind::Number(_)
-        | ExprKind::JsonLiteral(_)
         | ExprKind::Str(_)
-        | ExprKind::TemplateLiteral(_) => true,
-        ExprKind::InterpolatedTemplate(_, values) => a.exprs(values).iter().all(|v| pure(*v)),
+        | ExprKind::TemplateLiteral(_)
+        | ExprKind::JsonLiteral(_) => true,
         ExprKind::StaticIndex(target, _, _) => pure(target),
         ExprKind::ArrayIndex(left, right)
         | ExprKind::In(left, right)
@@ -117,26 +126,48 @@ pub(crate) fn expression_has_no_side_effects(a: &JsArena, expr: Expr) -> bool {
         | ExprKind::CamlBlockTag(inner, _)
         | ExprKind::OptionalBlock(inner, _) => pure(inner),
         ExprKind::Array(items, _) | ExprKind::CamlBlock(items, _, _) => {
-            a.exprs(items).iter().all(|v| pure(*v))
+            a.exprs(items).iter().all(|e| pure(*e))
         }
-        // A `Spread` entry may run getters or proxy traps; a record spread
-        // reads plain data.
-        ExprKind::Object(props) => a
-            .props(props)
-            .iter()
-            .all(|&(name, value)| name != PropName::Spread && pure(value)),
         ExprKind::Jsx(_) => false,
+        ExprKind::Object(props) => a.props(props).iter().all(|(name, value)| match name {
+            PropName::Spread => false,
+            PropName::Lit(_) | PropName::Symbol | PropName::RecordSpread => pure(*value),
+        }),
         ExprKind::Cond(test, consequent, alternate) => {
             pure(test) && pure(consequent) && pure(alternate)
         }
-        ExprKind::Bin(op, left, right) => op != BinOp::Eq && pure(left) && pure(right),
-        ExprKind::TaggedTemplate(tag, _, values) => {
-            pure(tag) && a.exprs(values).iter().all(|v| pure(*v))
+        ExprKind::Bin(BinOp::Eq, _, _) => false,
+        ExprKind::Bin(op @ (BinOp::Pow | BinOp::Div | BinOp::Mod), left, right) => {
+            // js_analyzer.ml: on BigInt operands these throw (`**` on a
+            // negative exponent, `/` and `%` on a zero divisor). The operand
+            // types are not known here, so only a literal right operand that
+            // cannot throw is taken as pure.
+            let safe_literal = match a.ek(right) {
+                ExprKind::Number(n) => match a.number(n) {
+                    Number::BigInt(lit) => {
+                        if op == BinOp::Pow {
+                            lit.positive
+                        } else {
+                            lit.value != "0"
+                        }
+                    }
+                    Number::Int { i, .. } => op == BinOp::Pow || *i != 0,
+                    Number::Float(_) => true,
+                },
+                _ => false,
+            };
+            safe_literal && pure(left)
         }
+        ExprKind::Bin(_, left, right) => pure(left) && pure(right),
+        ExprKind::TaggedTemplate(tag, _, values) => {
+            pure(tag) && a.exprs(values).iter().all(|e| pure(*e))
+        }
+        ExprKind::InterpolatedTemplate(_, values) => a.exprs(values).iter().all(|e| pure(*e)),
         ExprKind::Call(func, args, _)
-            if is_array_is_array_callee(a, func) && a.exprs(args).len() == 1 =>
+            if a.exprs(args).len() == 1
+                && is_array_is_array_callee(a, func) =>
         {
-            a.exprs(args).iter().all(|v| pure(*v))
+            pure(a.exprs(args)[0])
         }
         ExprKind::FlatCall(_, _)
         | ExprKind::Call(_, _, _)

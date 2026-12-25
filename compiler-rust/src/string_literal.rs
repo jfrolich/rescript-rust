@@ -715,6 +715,32 @@ pub fn ocaml_escaped(s: &str) -> String {
     out
 }
 
+/// A character in quotes, as a comment beside its number and in a dump
+/// (`Ext_util.string_of_int_as_char`, compiler/ext/ext_util.ml:25): below 256
+/// as `%C`, with a decimal escape for what ASCII does not print; above it, the
+/// letter.
+pub(crate) fn string_of_int_as_char(i: i32) -> String {
+    if (0..=255).contains(&i) {
+        // `%C`: `Char.escaped` in single quotes.
+        let escaped = match i as u8 {
+            b'\'' => "\\'".to_string(),
+            b'\\' => "\\\\".to_string(),
+            b'\n' => "\\n".to_string(),
+            b'\t' => "\\t".to_string(),
+            b'\r' => "\\r".to_string(),
+            8 => "\\b".to_string(),
+            c @ b' '..=b'~' => (c as char).to_string(),
+            c => format!("\\{c:03}"),
+        };
+        return format!("'{escaped}'");
+    }
+    let s = match char::from_u32(i as u32) {
+        Some(c) => c.to_string(),
+        None => format!("\\u{{{i:X}}}"),
+    };
+    format!("'{s}'")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -789,5 +815,30 @@ mod tests {
         let emoji = string_of_bytes("a\u{1F600}".as_bytes().to_vec());
         assert_eq!(utf16_length(&emoji), Some(3));
         assert_eq!(code_point_at_utf16_index(&emoji, 2), Ok(Some(0xde00)));
+    }
+
+    /// Texts of the OCaml compiler.
+    #[test]
+    fn a_character_is_escaped_below_256_and_written_above() {
+        for (code, text) in [
+            (0, r"'\000'"),
+            (1, r"'\001'"),
+            (8, r"'\b'"),
+            (10, r"'\n'"),
+            (27, r"'\027'"),
+            (32, "' '"),
+            (34, "'\"'"),
+            (39, r"'\''"),
+            (92, r"'\\'"),
+            (126, "'~'"),
+            (127, r"'\127'"),
+            (128, r"'\128'"),
+            (233, r"'\233'"),
+            (255, r"'\255'"),
+            (256, "'\u{100}'"),
+            (0x1F600, "'\u{1F600}'"),
+        ] {
+            assert_eq!(string_of_int_as_char(code), text, "{code}");
+        }
     }
 }

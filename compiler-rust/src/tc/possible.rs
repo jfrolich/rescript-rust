@@ -54,7 +54,7 @@ enum Step {
     Or,
 }
 
-/// One step still to be made, and those after it: 24 bytes.
+/// One step still to be made, and those after it: 20 bytes.
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 struct Goal {
@@ -114,6 +114,18 @@ pub struct Possible {
 }
 
 impl Possible {
+    /// The length of every pool.
+    #[cfg(test)]
+    pub fn lengths(&self) -> [usize; 5] {
+        [
+            self.goals.len(),
+            self.done.len(),
+            self.vars.len(),
+            self.parts.len(),
+            self.choices.len(),
+        ]
+    }
+
     /// Forget everything. O(1) a pool. The pattern names every field.
     pub fn reset(&mut self) {
         let Possible {
@@ -216,7 +228,7 @@ impl<'a> Walker<'a> {
         self.annot.c.g.level = level;
         self.annot.c.extras.passive_variants = passive;
         self.w.possible.reset();
-        Ok(result?.then(|| at.typed))
+        Ok(result?.then_some(at.typed))
     }
 
     /// The loop of [`Walker::possible`]: whether the last goal was reached; then
@@ -731,7 +743,7 @@ mod tests {
 
     #[test]
     fn sizes() {
-        assert_eq!(std::mem::size_of::<Goal>(), 24);
+        assert_eq!(std::mem::size_of::<Goal>(), 20);
         assert_eq!(std::mem::size_of::<Typed>(), 8);
         assert_eq!(std::mem::size_of::<Part>(), 8);
     }
