@@ -720,7 +720,7 @@ fn write_expression(out: &mut String, e: &E) {
                 E::Call(callee, ..) => !matches!(**callee, E::Name(_) | E::Outside(_)),
                 E::Constant(_) | E::Name(_) | E::Outside(_) => false,
                 E::Let(..) | E::Braces(_) | E::Field(_) => false,
-                E::Small(form, ..) => SMALL[*form].text[0].starts_with('('),
+                E::Small(form, ..) => !SMALL[*form].text[0].starts_with('{'),
             };
             out.push_str(if braces { "({" } else { "(" });
             write_expression(out, inner);

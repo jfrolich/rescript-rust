@@ -1202,7 +1202,7 @@ pub(crate) struct Report {
 
 /// Words of a report (`report_error`, compiler/ml/typecore.ml and
 /// typetexp.ml), and the one that stands for them. The first that fits.
-pub(crate) const KINDS: [(&str, &str); 32] = [
+pub(crate) const KINDS: [(&str, &str); 33] = [
     // The walk writes no error for a declaration (`Stop::Error` of
     // walk/typetexp.rs): only that one is refused is compared.
     ("This type constructor,", "declaration"),
@@ -1236,6 +1236,7 @@ pub(crate) const KINDS: [(&str, &str); 32] = [
     ("is expected to return", "clash"),
     ("must always be of type", "clash"),
     ("function argument is expecting", "clash"),
+    ("But the record field is of type", "clash"),
     ("pattern was expected", "clash"),
 ];
 

@@ -265,7 +265,7 @@ const PROGRAMS: &[&str] = &[
     "type p<'a> = int\ntype t = (p<'b> as 'b)",
     "type p<'a> = int\ntype t<'c> = ((p<('b, 'c)> as 'b), 'c)\ntype r = {f: (p<'b> as 'b)}",
     // Exceptions among types and values, rebound, and named like a constructor.
-    "type t = A(int)\nexception A(t, array<string>)\nexception @foo B\nlet x = 1\n@deprecated exception C(int)",
+    "type t = A(int)\nexception A(t, array<string>)\n@foo exception B\nlet x = 1\n@deprecated exception C(int)",
     "exception E(int)\nexception F = E\nexception G = Failure\nexception H = Not_found\nlet f = x => F(x)",
     "exception A(int)\ntype t = A\nlet x: t = A",
 ];
