@@ -47,7 +47,8 @@ impl<'a> Walker<'a> {
         let general = self.annot.c.generalizable(source.ty, level);
         self.lower(coerce.0, source.ty)?;
         if general || !self.enlarges(source.ty, target) {
-            self.subtype(node, source.ty, target)?;
+            let loc = self.location(node);
+            self.is_subtype(loc, source.ty, target)?;
         }
         let flags = source.flags;
         self.result(node, frame.walk, Typed { ty: target, flags }, NONE)
@@ -67,8 +68,9 @@ impl<'a> Walker<'a> {
         fits
     }
 
-    /// The second way (3606-3613): `Not_subtype` at the coercion `node`.
-    fn subtype(&mut self, node: ExprIdx, source: Ty, target: Ty) -> Result<(), Stop> {
+    /// The second way (3606-3613), and what `...t` asks of its type (745-748):
+    /// `Not_subtype` at `loc`. `Checker::subtype` and what it makes unified.
+    pub(in super::super) fn is_subtype(&mut self, loc: u32, source: Ty, target: Ty) -> Result<(), Stop> {
         let c = &mut *self.annot.c;
         let coercion = &mut self.w.coercion;
         let result = c.subtype(source, target, coercion);
@@ -77,7 +79,6 @@ impl<'a> Walker<'a> {
             return Err(Stop::Declined(Declined::Coercion));
         }
         if result.and_then(|()| c.force_subtype(coercion)).is_err() {
-            let loc = self.location(node);
             return Err(self.refuse(ErrorKind::NotSubtype, loc, NONE));
         }
         Ok(())

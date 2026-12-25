@@ -17,7 +17,7 @@ use crate::parser::state::Parser;
 /// What a checker says of a unit: the types of its values, or its first error;
 /// for the new checker `Err(None)` is a refusal that is not of the walk.
 #[derive(Clone, Debug, PartialEq)]
-enum Answer {
+pub(super) enum Answer {
     Values(String),
     Refused(Report),
     Declined(String),
@@ -26,7 +26,7 @@ enum Answer {
 }
 
 /// The two checkers over the library.
-struct Both {
+pub(super) struct Both {
     library: Library,
     side: NewSide,
 }
@@ -84,18 +84,20 @@ fn word(kind: ErrorKind) -> &'static str {
         | ErrorKind::UncurriedArityMismatch
         | ErrorKind::JsNameClash
         | ErrorKind::UndefinedMethod
-        | ErrorKind::NotSubtype => "other",
+        | ErrorKind::TypeParamsNotSupported => "other",
+        ErrorKind::NotSubtype => "subtype",
+        ErrorKind::NotAVariantType => "no variant",
     }
 }
 
 impl Both {
-    fn new() -> Both {
+    pub(super) fn new() -> Both {
         let library = Library::new(&[("Shapes", &library()), ("Again", AGAIN)]);
         let side = library.worker();
         Both { library, side }
     }
 
-    fn today(&self, text: &str, opens: &[String]) -> Answer {
+    pub(super) fn today(&self, text: &str, opens: &[String]) -> Answer {
         if parse(text).is_none() {
             return Answer::Unparsed;
         }
@@ -147,7 +149,7 @@ impl Both {
     }
 
     /// Both answers when they differ.
-    fn differ(&mut self, text: &str, opens: &[String], ways: Ways) -> Option<(Answer, Answer)> {
+    pub(super) fn differ(&mut self, text: &str, opens: &[String], ways: Ways) -> Option<(Answer, Answer)> {
         let (old, new) = (self.today(text, opens), self.new_answer(text, opens, ways));
         (old != new).then_some((old, new))
     }

@@ -7,8 +7,10 @@
 
 use super::Declined;
 use super::decl_oracle::*;
-use super::member_tests::place;
+use super::member_oracle::shrink;
+use super::member_tests::{Answer, Both, place};
 use super::r5a3_tests::linear;
+use super::r6b_oracle::generate;
 use super::steps;
 use super::walk::ErrorKind;
 use super::walk_oracle::{WAYS, Ways, new_values, old_values};
@@ -400,12 +402,158 @@ const EXPRESSIONS: &[(&str, Option<(ErrorKind, &str)>)] = &[
     ("type a = {\"k\": [#a]}\ntype t = {a: a}\ntype b = {@set \"k\": [#a]}\nlet f = r => (r.a :> b)", Some((ErrorKind::NotSubtype, "4:15-22"))),
 ];
 
+/// Tags in patterns and the end of a match (decisions 145 to 148), as
+/// [`EXPRESSIONS`].
+const PATTERNS: &[(&str, Option<(ErrorKind, &str)>)] = &[
+    // Closed by its patterns.
+    ("let f = x => switch x { | #a => 1 | #b => 2 }", None),
+    // A wildcard keeps it open.
+    ("let f = x => switch x { | #a => 1 | _ => 2 }", None),
+    // Arguments.
+    ("let f = x => switch x { | #a(y) => y | #b(1, t) => t | #c((t, 2)) => t }", None),
+    // Tag not in closed.
+    ("type t = {s: [#a | #b]}\nlet f = r => switch r.s { | #a => 1 | #c => 2 | _ => 3 }", Some((ErrorKind::PatternTypeClash, "2:39-40"))),
+    // Argument clash.
+    ("type t = {s: [#a(int)]}\nlet f = r => switch r.s { | #a(\"\") => 1 | _ => 2 }", Some((ErrorKind::PatternTypeClash, "2:32-33"))),
+    // Arguments clash.
+    ("type t = {s: [#a(int)]}\nlet f = r => switch r.s { | #a(1, 2) => 1 | _ => 2 }", Some((ErrorKind::PatternTypeClash, "2:31-36"))),
+    // Argument where none.
+    ("type t = {s: [#a]}\nlet f = r => switch r.s { | #a(_) => 1 }", Some((ErrorKind::PatternTypeClash, "2:29-33"))),
+    // None where an argument.
+    ("type t = {s: [#a(int)]}\nlet f = r => switch r.s { | #a => 1 }", Some((ErrorKind::PatternTypeClash, "2:29-30"))),
+    // Clash across cases.
+    ("let f = x => switch x { | #a(1) => 1 | #a(\"\") => 2 | _ => 3 }", Some((ErrorKind::PatternTypeClash, "1:43-44"))),
+    // Constant and not.
+    ("let f = x => switch x { | #a => 1 | #a(_) => 2 | _ => 3 }", Some((ErrorKind::PatternTypeClash, "1:37-41"))),
+    // As widens.
+    ("let f = x => switch x { | #a as y => y | _ => #b }", None),
+    // As with argument.
+    ("let f = x => switch x { | #a(1 as z) as y => (y, #a(z)) | _ => (#b, #c) }", None),
+    // As of or.
+    ("let f = x => switch x { | (#a | #b(_)) as y => y | #c => #d }", None),
+    // As of the rest.
+    ("let f = x => switch x { | #a => #c | y => y }", None),
+    // A type.
+    ("type t = [#a | #b(int)]\nlet f = x => switch x { | #...t => 1 | #c => 2 }", None),
+    // A type under as.
+    ("type t = [#a | #b(int)]\nlet f = x => switch x { | #...t as y => y | #c => #d }", None),
+    // A type under two as.
+    ("type t = [#a | #b(int)]\nlet f = x => switch x { | (#...t as z, 1) as y => (y, z) | _ => ((#a, 1), #a) }", None),
+    // Not a variant.
+    ("type t = int\nlet f = x => switch x { | #...t => 1 | _ => 2 }", Some((ErrorKind::NotAVariantType, "2:31"))),
+    // Below a constructor.
+    ("type t = array<[#a]>\nlet f = x => switch x { | #...t => 1 | _ => 2 }", Some((ErrorKind::NotAVariantType, "2:31"))),
+    // A type with a parameter.
+    ("type t<'a> = [#a('a) | #b]\nlet f = x => switch x { | #...t => 1 | #a(3) => 2 | #c => 3 }", None),
+    // A type of one tag.
+    ("type t = [#a]\nlet f = x => switch x { | #...t as y => y | #b => #a }", None),
+    // A type clash.
+    ("type t = [#a(int)]\ntype r = {s: [#a(string) | #b]}\nlet f = r => switch r.s { | #...t => 1 | _ => 2 }", Some((ErrorKind::PatternTypeClash, "3:29-33"))),
+    // Spread.
+    ("type t = A | B(int) | D(int, int)\ntype u = | ...t | C\ntype r = {u: u}\nlet f = r => switch r.u { | ...t => 1 | C => 2 }", None),
+    // Spread, as.
+    ("type t = A | B(int)\ntype u = | ...t | C\ntype r = {u: u, t: t}\nlet f = r => switch r.u { | ...t as y => y | C => r.t }", None),
+    // Spread, no subtype.
+    ("type t = A | B(int)\ntype u = A | C\ntype r = {u: u}\nlet f = r => switch r.u { | ...t => 1 | C => 2 }", Some((ErrorKind::NotSubtype, "4:32"))),
+    // Spread of no variant.
+    ("type t = int\nlet f = x => switch x { | ...t => 1 | _ => 2 }", Some((ErrorKind::NotAVariantType, "2:30"))),
+    // Spread with a parameter.
+    ("type t<'a> = A | B('a)\nlet f = x => switch x { | ...t => 1 | _ => 2 }", Some((ErrorKind::TypeParamsNotSupported, "2:30"))),
+    // Spread of one.
+    ("type t = A\nlet f = x => switch x { | ...t as y => y }", None),
+    // Parameter.
+    ("let f = (#a(x)) => x", None),
+    // Parameters.
+    ("let f = (#a(x), {contents: #b(y)}) => (x, y)", None),
+    // Parameter wildcard.
+    ("let f = (#a(x) | #b(x)) => x", None),
+    // Let.
+    ("let #a(x) = #a(1)", None),
+    // Let clash.
+    ("type r = {s: [#a(int) | #b]}\nlet f = r => { let #a(x) = r.s; x }", Some((ErrorKind::ExprTypeClash, "2:28-30"))),
+    // Let of an inner.
+    ("let f = (x, y) => { let (#a(z), #b) = (x, y); z }", None),
+    // Tuple of tags.
+    ("let f = (x, y) => switch (x, y) { | (#a, #b) => 1 | (#c, _) => 2 | (_, #d) => 3 }", None),
+    // Tuple closes both.
+    ("let f = p => switch p { | (#a, #b) => 1 | (#a, #c) => 2 | (#d, _) => 3 }", None),
+    // Nested.
+    ("let f = x => switch x { | #a(#b) => 1 | #a(#c) => 2 | #d => 3 }", None),
+    // Nested wildcard.
+    ("let f = x => switch x { | #a(#b) => 1 | #a(_) => 2 | #d => 3 }", None),
+    // Under a constructor.
+    ("let f = x => switch x { | Some(#a) => 1 | Some(#b) => 2 | None => 3 }", None),
+    // Under an array.
+    ("let f = x => switch x { | [#a] => 1 | [#b, #c] => 2 | _ => 3 }", None),
+    // Under a record.
+    ("type r<'a> = {t: 'a}\nlet f = x => switch x { | {t: #a} => 1 | {t: #b(_)} => 2 }", None),
+    // Matched twice.
+    ("let f = (x, g) => { let a = switch x { | #a => 1 | _ => 2 }; let b = switch x { | #b => 1 | _ => 2 }; g(x, a, b) }", None),
+    // Upper bound.
+    ("let f = x => switch (x :> [< #a | #b | #c]) { | #a => 1 | #b => 2 }", None),
+    // Upper bound, rest.
+    ("let f = x => switch (x :> [< #a | #b | #c]) { | #a => #b | y => y }", None),
+    // Upper bound, all named.
+    ("let f = x => switch (x :> [< #a | #b]) { | #a => x | #b => x }", None),
+    // Absent later.
+    ("type r = {s: [#a]}\nlet f = x => { let a = switch x { | #a => 1 | #b => 2 }; ({s: x}, a) }", Some((ErrorKind::PatternTypeClash, "2:47-48"))),
+    // Absent later, open.
+    ("type r = {s: [#a]}\nlet f = x => { let a = switch x { | #a => 1 | #b => 2 | _ => 3 }; ({s: x}, a) }", Some((ErrorKind::ExprTypeClash, "2:72"))),
+    // Absent later, argument.
+    ("type r = {s: [#a]}\nlet f = x => { let a = switch x { | #a => 1 | #c | #b(_) => 2 }; ({s: x}, a) }", Some((ErrorKind::PatternTypeClash, "2:47-48"))),
+    // Absent later, a type.
+    ("type r = {s: [#a]}\ntype t = [#b | #c]\nlet f = x => { let a = switch x { | #a => 1 | #...t => 2 }; ({s: x}, a) }", Some((ErrorKind::PatternTypeClash, "3:47-51"))),
+    // Absent later, two matches.
+    ("type r = {s: [#a]}\nlet f = x => { let a = switch x { | #a => 1 | #b => 2 }; let b = switch x { | #a => 1 | #c => 2 | #b => 3 }; ({s: x}, a, b) }", Some((ErrorKind::PatternTypeClash, "2:47-48"))),
+    // Absent later, a parameter.
+    ("type r = {s: [#a] => int}\nlet f = {s: (#a | #b) => 1}", Some((ErrorKind::PatternTypeClash, "2:19-20"))),
+    // Absent later, inner match first.
+    ("type r = {s: [#a]}\nlet f = (x, y) => { let a = switch x { | #a => switch y { | #a => 1 | #c => 2 } | #b => 2 }; ({s: x}, {s: y}, a) }", Some((ErrorKind::PatternTypeClash, "2:71-72"))),
+    // Absent bounded.
+    ("type r = {s: [#a]}\nlet f = x => { let a = switch (x :> [< #a | #b]) { | #a => 1 | #b => 2 }; ({s: x}, a) }", Some((ErrorKind::PatternTypeClash, "2:64-65"))),
+    // Two types.
+    ("let f = x => switch (x :> [< #a(int) & (int)]) { | #a(y) => y }", None),
+    // Two types clash.
+    ("let f = x => switch (x :> [< #a(int) & (string)]) { | #a(y) => y }", None),
+    // Two types, wildcard.
+    ("let f = x => switch (x :> [< #a(int) & (string) | #b]) { | #a(_) => 1 | #b => 2 }", None),
+    // Open two types.
+    ("let f = x => switch (x :> [> #a] ) { | #a => 1 | #b => 2 | _ => 3 }", None),
+    // No value named.
+    ("let f = _ => switch [] { | [#a] => 1 | [#b] => 2 | _ => 3 }", None),
+    // A tag matched.
+    ("let f = _ => switch #a { | #a => 1 | #b => 2 }", None),
+    // A value matched.
+    ("let x = #a\nlet f = _ => switch x { | #a => 1 | #b => 2 }", None),
+    // Numbers.
+    ("let f = x => switch x { | #1 => 1 | #2 => 2 }", None),
+    // A number too large.
+    ("let f = x => switch x { | #99999999999 => 1 | _ => 2 }", Some((ErrorKind::PolyvarLiteralOverflow, "1:27-38"))),
+    // Guard.
+    ("let f = (x, b) => switch x { | #a if b => 1 | #b => 2 | #a => 3 }", None),
+    // Variable of or.
+    ("let f = x => switch x { | #a(y) | #b(y) => y | #c => 0 }", None),
+    // Tags as results.
+    ("let f = x => switch x { | #a => #b | #b => #a }", None),
+    // A use too many.
+    ("let f = x => switch x { | #a => 1 | #b => 2 }\nlet g = f(#a)\nlet h = f(#c)", Some((ErrorKind::ExprTypeClash, "3:11-12"))),
+    // A use of an open one.
+    ("let f = x => switch x { | #a => 1 | _ => 2 }\nlet g = f(#z(1))", None),
+    // An abbreviation.
+    ("type t = [#a | #b]\ntype u = t\ntype r = {u: u}\nlet f = r => switch r.u { | #a => 1 | #b => 2 }", None),
+    // A function in a tag.
+    ("let f = x => switch x { | #a(g) => g(1) | #b => 2 }", None),
+    // Objects in tags.
+    ("let f = x => switch x { | #a(o) => o[\"x\"] | #b => 2 }", None),
+    // A tag of a record.
+    ("type p = {x: int}\nlet f = x => switch x { | #a({x: 1}) => 1 | #a({x: _}) => 2 | #b => 3 }", None),
+];
+
 /// OCaml's verdict, error and place, and today's types, with and without a
 /// variable for each type nothing is known of.
-#[test]
-fn expressions_have_ocamls_verdict_and_todays_types() {
+fn as_ocaml(programs: &[(&str, Option<(ErrorKind, &str)>)]) {
     let mut worker = NewSide::new();
-    for &(text, error) in EXPRESSIONS {
+    for &(text, error) in programs {
         let today = old_values(text);
         for ways in WAYS {
             worker.worker.w.error = None;
@@ -419,6 +567,120 @@ fn expressions_have_ocamls_verdict_and_todays_types() {
             assert_eq!(matches!(new, Verdict::Accepted(_)), error.is_none(), "{text}");
         }
     }
+}
+
+#[test]
+fn expressions_have_ocamls_verdict_and_todays_types() {
+    as_ocaml(EXPRESSIONS);
+}
+
+#[test]
+fn patterns_have_ocamls_verdict_and_todays_types() {
+    as_ocaml(PATTERNS);
+}
+
+/// Every seed alike by today's checker and by the new one, as
+/// `member_tests::generated_units_agree`; a third of the units has a fault.
+#[test]
+fn generated_matches_agree() {
+    let mut both = Both::new();
+    let read = |name: &str, default: u64| {
+        std::env::var(name).map_or(default, |value| value.parse().unwrap())
+    };
+    let (from, count) = (read("TC_FROM", 0), read("TC_COUNT", 3_000));
+    let (mut accepted, mut differ) = (0, 0);
+    let mut refused = std::collections::BTreeMap::new();
+    for seed in from..from + count {
+        let case = generate(seed);
+        let text = case.items.text();
+        match both.today(&text, &[]) {
+            Answer::Refused(report) => *refused.entry(report.kind).or_insert(0) += 1,
+            Answer::Values(_) => accepted += 1,
+            other => panic!("seed {seed}: {other:?}\n{text}"),
+        }
+        let Some(ways) = WAYS.into_iter().find(|&ways| both.differ(&text, &[], ways).is_some())
+        else {
+            continue;
+        };
+        differ += 1;
+        if differ == 1 {
+            let cell = std::cell::RefCell::new(&mut both);
+            let small = shrink(&case, &|case| {
+                cell.borrow_mut()
+                    .differ(&case.items.text(), &[], ways)
+                    .is_some_and(|(old, _)| old != Answer::Unparsed)
+            });
+            let text = small.items.text();
+            println!("---- seed {seed} {ways:?}\n{text}\n{:?}", both.differ(&text, &[], ways));
+        }
+    }
+    println!("{accepted} accepted, refused {refused:?}, {differ} differ");
+    assert_eq!(differ, 0);
+    // Most faults find a place, and nothing else is refused.
+    assert!(accepted * 2 > count && accepted * 5 < count * 4, "{accepted} accepted");
+}
+
+/// Leave the generated units in the directory `TC_UNITS`, with today's answer to
+/// each, for a run of OCaml over them.
+#[test]
+#[ignore = "writes files for a run of OCaml"]
+fn write_matches_for_ocaml() {
+    let directory = std::env::var("TC_UNITS").expect("TC_UNITS names a directory");
+    let count: u64 = std::env::var("TC_COUNT").map_or(3_000, |count| count.parse().unwrap());
+    let both = Both::new();
+    for seed in 0..count {
+        let text = generate(seed).items.text();
+        let file = std::path::Path::new(&directory).join(format!("M{seed}"));
+        std::fs::write(file.with_extension("res"), &text).unwrap();
+        let today = format!("{:?}\n", both.today(&text, &[]));
+        std::fs::write(file.with_extension("today"), today).unwrap();
+    }
+}
+
+/// The loops of the end of a match over what is written: patterns inside others,
+/// `as` around them, a tuple of tags, and the tags of `#...t`.
+#[test]
+fn patterns_are_linear() {
+    let list = |n: usize, item: &dyn Fn(usize) -> String, by: &str| {
+        (0..n).map(item).collect::<Vec<_>>().join(by)
+    };
+    walk_linear(
+        "tags in tags",
+        |n| format!("let f = x => switch x {{ | {}_{} => 1 }}", "#a(".repeat(n), ")".repeat(n)),
+        120,
+    );
+    walk_linear(
+        "a tuple of tags",
+        |n| format!("let f = x => switch x {{ | ({}) => 1 }}", list(n, &|_| "#a".into(), ", ")),
+        120,
+    );
+    walk_linear(
+        "a type of n tags",
+        |n| {
+            let tags = list(n, &|at| format!("#t{at}"), " | ");
+            format!("type t = [{tags}]\nlet f = x => switch x {{ | #...t => 1 }}")
+        },
+        200,
+    );
+}
+
+/// A match of n tags costs n * n: the row the k-th is unified with has those
+/// before it, which OCaml reads too (`merge_row_fields`). The constant is
+/// what this holds.
+#[test]
+fn a_match_reads_the_row_once_a_case() {
+    let steps_at = |n: usize| {
+        let cases: Vec<String> = (0..n).map(|at| format!("| #t{at} => 1")).collect();
+        let text = format!("let f = x => switch x {{ {} }}", cases.join(" "));
+        let mut worker = NewSide::new();
+        steps::scope(|| {
+            let verdict = new_values(&mut worker, &text, Ways::default());
+            assert!(matches!(verdict, Verdict::Accepted(_)), "{verdict:?}");
+        })
+    };
+    let (small, large) = (steps_at(69), steps_at(1_000));
+    println!("a match: {small} steps at 69 tags, {large} at 1,000");
+    assert!(large <= 8 * 1_000 * 1_000, "{large}");
 }
 
 /// Uses of the last tag and field of a type of n, n times, cost n * n: the

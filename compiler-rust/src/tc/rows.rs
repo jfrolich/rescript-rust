@@ -940,6 +940,19 @@ impl Checker {
     /// for a constant tag: the type of a tag nothing was expected of
     /// (compiler/ml/typecore.ml:3001-3012). O(1), two nodes.
     pub fn tag_row(&mut self, name: u32, payload: Ty) -> Ty {
+        self.row_of_tag(name, payload, RowFieldKind::Present)
+    }
+
+    /// The type of the pattern `#name(payload)` at the current level (1637-1646):
+    /// an open row whose one tag is `Reither (_, _, true, ref None)`. The row is
+    /// not opened: its reference is held by nothing else. O(1), two nodes.
+    pub fn matched_tag_row(&mut self, name: u32, payload: Ty) -> Ty {
+        let constant = payload.0 == NONE;
+        self.row_of_tag(name, payload, RowFieldKind::Either { constant, matched: true })
+    }
+
+    /// O(1), two nodes: an open row of one tag.
+    fn row_of_tag(&mut self, name: u32, payload: Ty, kind: RowFieldKind) -> Ty {
         let level = self.g.level;
         let more = super::decl::variable(&mut self.g);
         let types = Range { start: 0, len: u32::from(payload.0 != NONE) };
@@ -947,8 +960,12 @@ impl Checker {
         self.extras.row_fields.push(RowFieldRow {
             name,
             types,
-            link: NONE,
-            kind: RowFieldKind::Present,
+            // The first slot after the published ones (`published_slots`).
+            link: match kind {
+                RowFieldKind::Either { .. } => types.len + 1,
+                RowFieldKind::Present | RowFieldKind::Absent => NONE,
+            },
+            kind,
         });
         let row = self.extras.variants.len() as u32;
         self.extras.variants.push(VariantRow {

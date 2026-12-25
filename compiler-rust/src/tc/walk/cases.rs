@@ -6,6 +6,7 @@ use super::super::exhaust::{self, Case, DelayedMatch, Partial};
 use super::super::graph::{GENERIC, NONE, Ty};
 use super::super::pattern::{constructor, is_var};
 use super::super::scope::{BinderKind, USED};
+use super::super::tag_pattern::Taken;
 use super::{Flow, FrameKind, NONEXPANSIVE, Typed, Walk, Walker};
 use crate::parse_arena::{ExprIdx, PatIdx};
 use crate::parser::ast;
@@ -91,7 +92,9 @@ impl<'a> Walker<'a> {
 
     /// `type_cases` up to the bodies (4783-4872): every pattern against an instance
     /// of the type matched, then all against each other, then against one more
-    /// instance; then the types of all rows are generalized.
+    /// instance; then the types of all rows are generalized. Patterns that name
+    /// a tag can take a copy of the type (`Walker::taken`), and settle their tags
+    /// before that last instance (`Walker::close_tags`).
     ///
     /// The instances of a type that is not generic are the type itself, and then
     /// the last two steps have nothing to do. OCaml's `unify_var` with a new
@@ -101,8 +104,10 @@ impl<'a> Walker<'a> {
     /// instance when the type is generic, each quadratic in the DEPTH of the type
     /// (`Checker::occur` once a pair, as in OCaml); the generalization of each row.
     fn match_patterns(&mut self, cases: &[ast::Case], matched: Ty) -> Result<(), Stop> {
+        let (matched, taken) = self.taken(cases.iter().map(|case| case.pc_lhs), matched);
         let generic = self.node_of(matched).level == GENERIC;
         let propagate = generic || !self.one_variable(cases);
+        let tags = self.w.pats.tags.len() as u32;
         if propagate {
             self.annot.c.g.begin_def();
         }
@@ -113,7 +118,7 @@ impl<'a> Walker<'a> {
         for case in cases {
             #[cfg(test)]
             super::super::steps::tick();
-            let expected = self.instance_of(matched);
+            let expected = self.take(matched, taken);
             self.begin_patterns();
             let mark = self.w.variables.len() as u32;
             let pat = self.pattern(case.pc_lhs, expected, BinderKind::Variable)?;
@@ -137,6 +142,9 @@ impl<'a> Walker<'a> {
                 self.unify_pat(case.pc_lhs, ty, one)?;
             }
         }
+        self.close_tags(first as u32..(first + cases.len()) as u32, tags)?;
+        self.keep_tags(self.w.cases[first].pat, tags, (matched, taken));
+        // The copy is generic, so that this is 4871's `erase_either` too.
         if generic {
             let instance = self.instance_of(matched);
             self.unify_pat(cases[0].pc_lhs, one, instance)?;
@@ -168,15 +176,37 @@ impl<'a> Walker<'a> {
             self.pattern(pattern, ty, BinderKind::Variable)?;
             return Ok(());
         }
+        let (ty, taken) = self.taken(std::iter::once(pattern), ty);
+        let generic = generic || taken == Taken::Opened;
         self.annot.c.g.begin_def();
         let rows = self.w.pats.rows.len();
-        let expected = self.instance_of(ty);
-        self.pattern(pattern, expected, BinderKind::Variable)?;
+        let tags = self.w.pats.tags.len() as u32;
+        let expected = self.take(ty, taken);
+        let pat = self.pattern(pattern, expected, BinderKind::Variable)?;
+        self.close_tags_of(pat, tags)?;
+        self.keep_tags(pat, tags, (ty, taken));
         if generic {
             let instance = self.instance_of(ty);
             self.unify_pat(pattern, expected, instance)?;
         }
         self.leave_patterns(rows);
+        Ok(())
+    }
+
+    /// [`Walker::close_tags`] for the one pattern `pat`, whose tags are those from
+    /// `tags` on.
+    pub(super) fn close_tags_of(&mut self, pat: u32, tags: u32) -> Result<(), Stop> {
+        if self.w.pats.tags.len() as u32 == tags {
+            return Ok(());
+        }
+        let first = self.w.cases.len() as u32;
+        self.w.cases.push(Case {
+            pat,
+            guard: NONE,
+            loc: self.w.pats.locs[pat as usize],
+        });
+        self.close_tags(first..first + 1, tags)?;
+        self.w.cases.pop();
         Ok(())
     }
 
@@ -267,6 +297,7 @@ impl<'a> Walker<'a> {
             return Ok(Partial::Total);
         }
         self.annot.c.g.begin_def();
+        let ty = self.checked_type(self.w.cases[cases.start as usize].pat, ty);
         let ty = self.kept_type(ty);
         let loc = self.location(node);
         let partial = exhaust::check_partial(self, ty, loc, cases.clone())?;

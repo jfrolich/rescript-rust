@@ -240,6 +240,9 @@ pub enum ErrorKind {
     UndefinedMethod,
     ObjectFieldNotMutable,
     NotSubtype,
+    /// `#...t` and `...t`.
+    NotAVariantType,
+    TypeParamsNotSupported,
 }
 
 /// Why the walk refused the unit: 12 bytes. What the error says of the types

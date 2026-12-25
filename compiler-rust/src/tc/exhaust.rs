@@ -69,6 +69,15 @@ pub fn check_partial(
     Err(Stop::Declined(Declined::Exhaustiveness))
 }
 
+/// `Parmatch.pressure_variants` (compiler/ml/parmatch.ml:1808) of the patterns of
+/// `cases`: their polymorphic variants are closed where the patterns leave
+/// nothing out. (R6b)
+///
+/// The steps of `Exhaust::close_variants`.
+pub fn close_variants(_w: &mut Walker<'_>, _cases: Range<u32>) -> Result<(), Stop> {
+    Err(Stop::Declined(Declined::Exhaustiveness))
+}
+
 /// `check_unused` (compiler/ml/typecore.ml:1954-1959) and
 /// `Parmatch.check_ambiguous_bindings` of a match, at once or from the list of
 /// delayed checks: warnings 11, 12 and 57. (R5b-4)

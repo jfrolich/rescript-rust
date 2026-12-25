@@ -560,7 +560,6 @@ fn a_construct_that_is_not_built_declines() {
         ("let a = _ => while c { 1 }", Declined::Loop),
         ("let a = _ => assert(c)", Declined::Try),
         ("let a = _ => try 1 catch { | _ => 2 }", Declined::Try),
-        ("let a = x => switch x { | #a => 1 }", Declined::VariantExpression),
         ("let a = (1 :> float)", Declined::Coercion),
         ("let a = (type t, x) => x", Declined::Newtype),
         ("let a = x => {open M; x}", Declined::Open),

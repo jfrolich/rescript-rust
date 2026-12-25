@@ -127,7 +127,11 @@ impl<'a> Walker<'a> {
             if self.annot.arena.value_constraint(binding.pvb_pat).is_some() {
                 return Err(Stop::Declined(Declined::Expression));
             }
+            let tags = self.w.pats.tags.len() as u32;
             let pat = self.pattern(binding.pvb_pat, Ty(NONE), BinderKind::Let)?;
+            // 4991-4998. OCaml does this after the last pattern: they share no
+            // type while the `let` is not recursive.
+            self.close_tags_of(pat, tags)?;
             self.w.values.push(pat);
         }
         self.arm_variables(variables);
