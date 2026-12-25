@@ -576,6 +576,39 @@ fn records_of_one_expanded_type_are_one_node() {
     }
 }
 
+/// The index by name of a type that only an alias reaches is its own, also when the
+/// declaration before it has one: with an entry counted from no base, wrapping as
+/// a release build does, the first program was accepted and the second refused.
+/// `r1` stands before `r2` in the library, and `v2` before `v3`.
+#[test]
+fn a_type_only_an_alias_reaches_has_its_own_members() {
+    let of = |name: &str, other: &str, use_other: &str, body: &str| {
+        format!(
+            "let a = (v: Aside.O.{name}) => 1\nlet b = (v: Shapes.{other}) => {use_other}\n\
+             let c = (v: Aside.O.{name}) => {body}"
+        )
+    };
+    let record = |body| of("r2", "r1", "v.y", body);
+    let variant = |body| of("v3", "v2<int>", "switch v { | D => 1 | _ => 2 }", body);
+    for (text, fine) in [
+        (record("v.y"), false),
+        (record("v.z"), true),
+        (variant("switch v { | E => 1 | _ => 2 }"), false),
+        (variant("switch v { | B => 1 | _ => 2 }"), true),
+    ] {
+        // Its own worker: another program gives the unit its entries.
+        let mut both = Both::new();
+        let today = both.today(&text, &[]);
+        assert_eq!(
+            matches!(today, Answer::Values(_)),
+            fine,
+            "{text}: {today:?}"
+        );
+        let differ = both.differ(&text, &[], Ways::default());
+        assert!(differ.is_none(), "{text}: {differ:?}");
+    }
+}
+
 /// Every label is looked up before the expression of any is typed, with the
 /// qualifier another one has (compiler/ml/typecore.ml:1210-1223). OCaml's answer;
 /// today's checker types `false` first and reports 1:45-49.
