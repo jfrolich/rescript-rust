@@ -62,7 +62,7 @@ impl<'a> Walker<'a> {
             self.annot.c.generalize(child.ty);
             let first = self.w.cases.len() as u32;
             self.w.values.extend_from_slice(&[
-                child.flags,
+                child.flags & NONEXPANSIVE,
                 child.ty.0,
                 open.walk.expected.0,
                 first,

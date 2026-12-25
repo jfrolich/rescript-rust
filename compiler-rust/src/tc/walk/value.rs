@@ -8,7 +8,7 @@ use super::super::expand::ExpandMode;
 use super::super::graph::{ARROW, CONSTR, Ty};
 use super::super::scope::{BinderKind, DEPRECATED, Key, Namespace};
 use super::super::unify::Checker;
-use super::{Scheme, UNUSED, Walker};
+use super::{Scheme, UNUSED, Walker, rules};
 use crate::parser::ast::{PrimitiveRepr, ValueDescription};
 
 /// A row of `WalkState::arities` for an external with the scheme `ty`:
@@ -44,11 +44,11 @@ impl<'a> Walker<'a> {
         let ty = self.annot.transl_type_scheme(value.pval_type)?;
         let arena = self.annot.arena;
         let mut kind = BinderKind::Let;
-        let mut bits = 0;
+        let mut rule = 0;
         if let Some(PrimitiveRepr::PrimName(primitive)) = &value.pval_prim {
             kind = BinderKind::External;
             let primitive = arena.get_string(*primitive);
-            bits = super::apply::call_bits(primitive);
+            rule = rules::of_primitive(primitive);
             let first = primitive.as_bytes().first();
             let arity = arity(self.annot.c, ty)?;
             if arity.is_none() && !matches!(first, Some(b'%' | b'#')) {
@@ -62,6 +62,7 @@ impl<'a> Walker<'a> {
             ty,
             template: UNUSED,
         });
+        self.w.set_rule(scheme, rule);
         let scopes = &mut *self.annot.scopes;
         let key = Key::new(name, Namespace::Value);
         let binder = scopes.binders.push(key, scheme, loc, kind);
@@ -70,9 +71,8 @@ impl<'a> Walker<'a> {
             .iter()
             .any(|(name, _)| arena.get_string(name.txt) == "deprecated")
         {
-            bits |= DEPRECATED;
+            scopes.binders.used[binder.0 as usize] |= DEPRECATED;
         }
-        scopes.binders.used[binder.0 as usize] |= bits;
         bind_declaration(arena, scopes, binder);
         self.w.exports.push(binder);
         self.set_environment();

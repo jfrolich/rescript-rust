@@ -3,10 +3,10 @@
 use super::super::decl::{predefined_index, variable};
 use super::super::expand::ExpandMode;
 use super::super::graph::{ARROW, CONSTR, NONE, Node, Param, Ty, VAR};
-use super::super::scope::{PASSES, RAISES, Resolved, ResolvedKind, WarningKind};
+use super::super::scope::WarningKind;
 use super::super::{Declined, Stop};
 use super::rows::{CallRow, DEFAULTED, OMITTED, WRAPPED};
-use super::{CALLEE, ErrorKind, Flow, FrameKind, NONEXPANSIVE, Typed, Walk, Walker};
+use super::{CALLEE, ErrorKind, Flow, FrameKind, NONEXPANSIVE, Typed, Walk, Walker, rules};
 use crate::parse_arena::ExprIdx;
 use crate::parser::ast::{ArgLabel, ExpressionDesc, PexpApply};
 use crate::parser::longident::Longident;
@@ -76,7 +76,13 @@ impl<'a> Walker<'a> {
         if open.state == 0 {
             // A partial application makes a function of what it is given
             // (`is_nonexpansive`, 2072-2077); a total one runs it.
-            let flags = if apply.partial || self.passes(apply.funct, args) {
+            let rule = rules::of(child.flags);
+            let applies = rules::applies(rule, args);
+            let passes = applies && matches!(rule, rules::RAISE | rules::COMPONENT_IDENTITY);
+            if applies && !passes {
+                return Err(Stop::Declined(Declined::CalleeRule));
+            }
+            let flags = if apply.partial || passes {
                 child.flags
             } else {
                 0
@@ -108,37 +114,6 @@ impl<'a> Walker<'a> {
         // new, so what remains is the lowering.
         self.lower(apply.funct, callee)?;
         self.result(open.node, open.walk, Typed { ty: result, flags }, NONE)
-    }
-
-    /// Whether a call of `function` with `args` is an external that evaluates its
-    /// arguments and nothing else (`PASSES`, `RAISES`). O(1) a brace.
-    fn passes(&self, mut function: ExprIdx, args: Args<'a>) -> bool {
-        let arena = self.annot.arena;
-        loop {
-            match &arena.get_expanded_expr(function).pexp_desc {
-                ExpressionDesc::Pexp_braces(braces) => function = braces.expr,
-                ExpressionDesc::Pexp_ident(_) => break,
-                _ => return false,
-            }
-        }
-        let scopes = &*self.annot.scopes;
-        let bits = match Resolved(self.w.rows.expr(function).resolved).kind() {
-            ResolvedKind::Binder(binder) => scopes.binders.used[binder.0 as usize],
-            ResolvedKind::Import(member) => {
-                let (unit, value) = scopes.imported_value(member);
-                let segment = &*scopes.units[unit as usize].segment;
-                match segment.signature.values[value as usize].primitive {
-                    NONE => 0,
-                    row => {
-                        let row = segment.signature.primitives[row as usize];
-                        call_bits(segment.text(row.name))
-                    }
-                }
-            }
-            ResolvedKind::Unit(_) => return false,
-        };
-        bits & PASSES != 0
-            || bits & RAISES != 0 && matches!(args, [(label, _)] if label.is_nolabel())
     }
 
     /// The type of the callee, committed to the call `node`
@@ -345,7 +320,9 @@ impl<'a> Walker<'a> {
             #[cfg(test)]
             super::super::steps::tick();
             let name = (self.annot.label(label).0 >> 1) as usize;
-            let Matching { labels, pending, .. } = &mut self.w.matching;
+            let Matching {
+                labels, pending, ..
+            } = &mut self.w.matching;
             if name >= labels.len() {
                 labels.resize(name + 1, [0; 2]);
             }
@@ -361,7 +338,9 @@ impl<'a> Walker<'a> {
     /// The first argument of `call` with the name of `label` that has no
     /// parameter, which has one now. O(1).
     fn take_labelled(&mut self, call: u32, label: u32) -> Option<usize> {
-        let Matching { labels, pending, .. } = &mut self.w.matching;
+        let Matching {
+            labels, pending, ..
+        } = &mut self.w.matching;
         let first = labels.get_mut((label >> 1) as usize)?;
         if first[0] != call || first[1] == NONE {
             return None;
@@ -384,7 +363,12 @@ impl<'a> Walker<'a> {
                 return self.not_a_function(function);
             }
         }
-        let first = self.w.matching.pending.iter().position(|&next| next != TAKEN);
+        let first = self
+            .w
+            .matching
+            .pending
+            .iter()
+            .position(|&next| next != TAKEN);
         let (label, argument) = &args[first.expect("an argument is left")];
         let label = self.annot.label(label).0;
         let loc = self.annot.arena.get_expr(*argument).pexp_loc.0;
@@ -434,19 +418,11 @@ impl<'a> Walker<'a> {
     }
 }
 
-/// The bits of `Binders::used` that say what a call of the external `primitive`
-/// does. O(1).
-pub(super) fn call_bits(primitive: &str) -> u8 {
-    match primitive {
-        "%component_identity" => PASSES,
-        "%raise" => RAISES,
-        _ => 0,
-    }
-}
-
 /// The first argument without a label from place `from` on, or their number.
 /// Of all calls for one application, O(arguments).
 fn next_plain(args: Args<'_>, from: usize) -> usize {
-    let plain = args[from..].iter().position(|(label, _)| label.is_nolabel());
+    let plain = args[from..]
+        .iter()
+        .position(|(label, _)| label.is_nolabel());
     plain.map_or(args.len(), |at| from + at)
 }

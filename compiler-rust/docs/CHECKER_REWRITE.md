@@ -15292,10 +15292,16 @@ answers; real units decline such a type until R6e. Tags: R6b. Exceptions: R5b-6.
     props is `Jsx_unboxed_props` (2523). The parser made calls and records of the
     rest.
 
-*Built:* 102 to 106; for an external of the unit itself also `%component_identity` and
-`%raise` (2119-2129), since R5a-9. The others need the values
-of other units (`Declined::ForeignValue`, R5b-1). The function side of labels is
-R5b-1's.
+*Built:* 102 to 106, `%component_identity` and `%raise` (2119-2129), whose call is as
+expansive as its arguments. The function side of labels is R5b-1's.
+
+A call of a unified operator, `%ignore` or `Primitive_promise.unsafe_async`
+declines (`Declined::CalleeRule`) until its rule
+is built: the type it is declared with accepts what OCaml refuses
+(`true + false`). Which rule a value has is a byte beside its scheme, written at
+the declaration of an external of the unit and at the first use of a value of
+another one, and eight bits of the answer for the callee, which braces pass on
+(`walk/rules.rs`).
 
 OCaml was asked for each; `f` gets its type from the first call.
 
@@ -15940,18 +15946,15 @@ Decisions:
     `WalkState::arities`.
 107. **`@deprecated` on an external or on a value of an interface is no reason to
     decline**, against 10.20: it is read where the value is used
-    (`check_deprecated`, compiler/ml/typetexp.ml:105). A `let` that uses such an
-    external declines there as `WarningAttribute`, because the new checker has
-    no warning scope yet.
+    (`check_deprecated`, compiler/ml/typetexp.ml:105). An expression that uses a
+    deprecated value, of the unit or of another one, or a value of a deprecated
+    module, declines as `WarningAttribute`: `Scopes::use_found` records the
+    warning, but nothing reports it. R5b-5 brings the reporter and removes this.
 108. **The canonical text of the new segment is compared whole** under `both`:
     with the printed signature, attributes and layouts, but for the positions in
     paths (`without_positions`): today's checker has one when a path came by a
     signature and none when it came by a lookup. The locations of rows are in no
     canonical text and are not compared.
-
-Owed: an external of the unit itself named `%ignore` is applied without warning 5
-(10.22, decision 108): the types are the same, and the new checker reports no warnings
-before R5c.
 
 `IntrinsicExternal` and `ValueDeclaration` are no reasons any more. Of
 the units in both baselines 47 are checked to the end instead of 18 (runtime 16

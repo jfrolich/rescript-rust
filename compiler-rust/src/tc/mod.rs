@@ -63,6 +63,9 @@ pub enum Declined {
     /// `warning`, `warnerror` or `ppwarning`, by itself, on a declaration or
     /// a member, or on an annotation: they change or raise warnings. (R5b)
     WarningAttribute,
+    /// A call of a value whose own rule is not built: a unified operator,
+    /// `%ignore` and `unsafe_async`. (R5b-3)
+    CalleeRule,
     /// The unit has an interface it must be included in; every item of it is
     /// built. (R6f)
     Interface,

@@ -36,6 +36,7 @@ mod construct;
 mod expr;
 mod record;
 pub mod rows;
+pub mod rules;
 pub mod typetexp;
 pub mod value;
 
@@ -104,7 +105,8 @@ pub const NONEXPANSIVE: u32 = 1;
 #[repr(C)]
 pub struct Typed {
     pub ty: Ty,
-    /// [`NONEXPANSIVE`].
+    /// [`NONEXPANSIVE`]; bits 8 to 15 are the rule of the value the node is
+    /// ([`rules`]).
     pub flags: u32,
 }
 
@@ -261,6 +263,9 @@ pub struct WalkState {
     /// `prim_from_constructor` ([`value::arity`]).
     pub arities: Vec<u32>,
     pub schemes: Vec<Scheme>,
+    /// By index into `schemes`: the rule of an external ([`rules`]). A scheme
+    /// beyond the end has none.
+    pub rules: Vec<u8>,
     pub templates: Vec<Template>,
     /// By [`Name`]: the group of patterns that last had a variable of the
     /// name. Kept for the worker with `pattern_group`, which only grows.
@@ -294,6 +299,15 @@ pub struct WalkState {
 }
 
 impl WalkState {
+    /// Give the last scheme its rule. Amortized O(1).
+    fn set_rule(&mut self, scheme: u32, rule: u8) {
+        debug_assert_eq!(scheme as usize + 1, self.schemes.len());
+        if rule != 0 {
+            self.rules.resize(scheme as usize, 0);
+            self.rules.push(rule);
+        }
+    }
+
     /// Forget the unit. O(1) a pool. The pattern names every field.
     pub fn reset(&mut self) {
         let WalkState {
@@ -307,6 +321,7 @@ impl WalkState {
             exports,
             arities,
             schemes,
+            rules,
             templates,
             named: _,
             pattern_group: _,
@@ -330,6 +345,7 @@ impl WalkState {
         exports.clear();
         arities.clear();
         schemes.clear();
+        rules.clear();
         templates.clear();
         *weak = false;
         *error = None;

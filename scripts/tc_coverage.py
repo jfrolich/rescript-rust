@@ -62,6 +62,7 @@ REASONS = [
     "Exception",
     "ExtensionItem",
     "WarningAttribute",
+    "CalleeRule",
     "Interface",
     "GadtConstructor",
     "PrivateRow",

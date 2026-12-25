@@ -15,7 +15,7 @@ use super::r5a2b_tests::{LIBRARY, generate_named};
 use super::segment::Segment;
 use super::unit::{Opens, Unit, Worker};
 use super::walk_oracle::{self, Around};
-use super::{Stop, member_oracle, steps};
+use super::{Declined, Stop, member_oracle, steps};
 use crate::cmi::persistent_env::ModuleRegistry;
 use std::sync::Arc;
 
@@ -284,6 +284,42 @@ fn written_programs_publish_todays_text() {
     }
     println!("{compared} of {} programs compared", PROGRAMS.len());
     assert!(compared >= PROGRAMS.len() - 2, "{compared}");
+}
+
+/// The use of a deprecated value declines wherever the value is from, and so
+/// does a value of a deprecated module: the warning is not reported yet. The
+/// declaration alone, and the values beside it, are published.
+#[test]
+fn a_use_of_a_deprecated_value_declines() {
+    let library = Library::new(&[(
+        "Old",
+        "@deprecated(\"d\") let v = 1\n@deprecated external e: int => int = \"%a\"\nlet w = 1\n\
+         @deprecated(\"m\")\nmodule Dm = {\n  let u = 1\n}",
+    )]);
+    let opens = ["Old".to_string()];
+    let mut side = library.worker();
+    for text in [
+        "let a = Old.v",
+        "let a = v",
+        "let a = Old.e(1)",
+        "let a = Old.Dm.u",
+        "let a = Dm.u",
+        "let f = x => (x, Old.v)",
+        "@deprecated external own: int => int = \"%a\"\nlet a = own(1)",
+    ] {
+        let new = published_opening(&mut side, &opens, text);
+        let warned = Stop::Declined(Declined::WarningAttribute);
+        assert_eq!(new.err(), Some(warned), "{text}");
+    }
+    for text in [
+        "let a = Old.w",
+        "let a = w",
+        "@deprecated external own: int => int = \"%a\"\nlet a = w",
+    ] {
+        let new = published_opening(&mut side, &opens, text).expect(text);
+        let old = todays_answer_opened(&library.registry, &opens, text).expect(text);
+        assert_same_text(text, &old, &new);
+    }
 }
 
 /// A second unit reads a published unit: every type is named, expanded and

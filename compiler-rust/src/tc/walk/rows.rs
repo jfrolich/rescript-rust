@@ -101,14 +101,6 @@ impl Rows {
         }
     }
 
-    /// The row of a node that was left. O(1).
-    pub fn expr(&self, node: ExprIdx) -> ExprRow {
-        match node.0.checked_sub(SHARED_EXPRESSION_BASE) {
-            Some(slot) => self.shared[slot as usize],
-            None => self.exprs[node.0 as usize],
-        }
-    }
-
     /// The row of a node beyond the end of its table, which grows to it.
     #[inline(never)]
     fn add_expr(&mut self, node: ExprIdx, row: ExprRow) {
