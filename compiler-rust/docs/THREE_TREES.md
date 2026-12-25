@@ -9206,6 +9206,20 @@ compiler from the source shown; `ext` and `later` are externals.
    exception E({p?: int, q?: bool})
    let e = E({})
    ```
+14. *An incomplete match with the rest of a record.* OCaml types the example of
+   the missing case again, fails on the rest and takes the match for complete
+   (K-3 in CHECKER_DEPARTURES.md, with the other forms). It gives no warning 8
+   and writes `if (x.a >= 2) { return 1; } else { return 0; }`: `f` is 1 for
+   `{a: 2, b: false}` and 0 for `{a: 0, b: true}`, which no case matches. The
+   checker here gives the warning, and every printer writes the tests of both
+   cases and the `Match_failure`. The difference is the checker's, so the
+   comparison at the flip does not have it.
+
+   ```rescript
+   type s = {b: bool}
+   type r = {a: int, b: bool}
+   let f = (x: r) => switch x { | {a: 2, b: true} => 1 | {a: 1, ...s as z} => 0 }
+   ```
 
 One form is OCaml's own wrong answer and is kept: every printer and both
 lowerings write OCaml's text. *A field matched with `?` in one case and without
