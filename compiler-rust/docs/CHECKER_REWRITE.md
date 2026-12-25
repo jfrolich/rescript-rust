@@ -16170,13 +16170,18 @@ offer_unit_to_checker
     `publish`. Those are, until their steps: a unit with any warning (step C), and
     one whose output needs every type (below).
 
-    *Any warning* is more than a row in `Scopes::warnings` after `check_unit`. That has the
-    rows of the uses and of the delayed matches (`WarningKind::Match`, text in
-    `WalkState::found`), but no `Unused` and no `UnusedOpen`: `check_delayed` passes over
-    the binders and opens in `Scopes::armed`, and only tests call `Scopes::finish`. The fork
-    would lose the warning of an unused variable. So it needs the marks of what the unit
-    exports (117) and then `finish_entry` for each such entry, in the order armed, before it
-    asks. Without the marks every exported type would count as unused.
+    *Any warning* is what `Checked::report` (118) says, asked before `publish`: a unit with a
+    warning in it takes the old road, and so does one for which it is `Err` (41, 4 for a type
+    of another unit, a `@deprecated` whose text does not decode). An empty report means that
+    there is none only when the end of a unit tells the unused items: the marks of what the
+    unit exports (117), then `finish_entry` for each binder and open in `Scopes::armed`, in
+    order. R5b-1 builds that, and the fork accepts no unit before it is in. A use of
+    something deprecated declines no unit any more, so nothing but the report stops one.
+
+    *The set a unit begins with* is `Unit::warnings`, the driver's: options, leading attributes
+    unless the frontend applied them, the file's flags
+    (`driver::unit_warning_config`). With another set the report would miss a warning that is
+    on, or send a unit down the old road for one that is off.
     Test: one unit for each kind of warning, under `new`: the old road takes it and today's
     text is printed once.
 163. **A segment is the publication.** Its old form (`to_old`) is what the registry
