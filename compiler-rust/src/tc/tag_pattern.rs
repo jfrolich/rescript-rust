@@ -867,19 +867,17 @@ impl<'a> Walker<'a> {
     }
 
     /// `pressure_variants` and `finalize_variant` (4070-4073, 4866-4869) for the
-    /// patterns of `cases`, whose tags are the rows of `Pats::tags` from `first`
-    /// on: the types are closed where the patterns leave nothing out, then every
+    /// patterns of `cases`, whose tags are the rows `tags` of `Pats::tags`: the types are closed where the patterns leave nothing out, then every
     /// tag named is there. O(1) without a tag.
     ///
     /// Cost: `Exhaust::close_variants`, and 1 step a tag with its chain.
-    pub fn close_tags(&mut self, cases: Range<u32>, first: u32) -> Result<(), Stop> {
-        let end = self.w.pats.tags.len() as u32;
-        if first == end {
+    pub fn close_tags(&mut self, cases: Range<u32>, tags: Range<u32>) -> Result<(), Stop> {
+        if tags.is_empty() {
             return Ok(());
         }
         close_variants(self, cases)?;
         let mut marks = self.annot.c.row_marks();
-        for at in first..end {
+        for at in tags {
             #[cfg(test)]
             super::steps::tick();
             let tag = self.w.pats.tags[at as usize];

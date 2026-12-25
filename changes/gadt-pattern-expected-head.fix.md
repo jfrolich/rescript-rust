@@ -1,0 +1,1 @@
+- Refuse a GADT constructor pattern where the matched value has an abstract or existential type; the program could fail when run.

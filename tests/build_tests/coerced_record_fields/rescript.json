@@ -1,0 +1,9 @@
+{
+  "name": "coerced_record_fields",
+  "sources": ["src"],
+  "package-specs": {
+    "module": "esmodule",
+    "in-source": false,
+    "suffix": ".mjs"
+  }
+}

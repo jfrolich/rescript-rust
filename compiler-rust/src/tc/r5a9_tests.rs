@@ -119,7 +119,7 @@ fn generated_values_publish_todays_text() {
     for around in [Around::Nothing, Around::Library, Around::Opened] {
         let opens = around.opens();
         let mut agreed = 0;
-        for seed in 0..5_000 {
+        for seed in 0..6_000 {
             let text = walk_oracle::source(&walk_oracle::generate(seed, around));
             let Ok(new) = published_opening(&mut side, &opens, &text) else {
                 continue;
@@ -129,7 +129,7 @@ fn generated_values_publish_todays_text() {
             assert_same_text(&text, &old, &new);
             agreed += 1;
         }
-        println!("values, {around:?}: {agreed} of 5000 published");
+        println!("values, {around:?}: {agreed} of 6000 published");
         assert!(agreed >= 700, "{around:?}: {agreed}");
     }
 }

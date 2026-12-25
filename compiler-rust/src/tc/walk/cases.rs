@@ -33,6 +33,22 @@ const VARIABLES: usize = 4;
 /// Below it, 0 is what is matched and `n` case `n - 1`.
 const GUARDED: u32 = 1 << 31;
 
+/// The cases of a `switch`.
+enum Cases<'a> {
+    Written(&'a [ast::Case]),
+    Let([ast::Case; 1]),
+}
+
+impl std::ops::Deref for Cases<'_> {
+    type Target = [ast::Case];
+    fn deref(&self) -> &[ast::Case] {
+        match self {
+            Cases::Written(cases) => cases,
+            Cases::Let(case) => case,
+        }
+    }
+}
+
 impl<'a> Walker<'a> {
     /// `Pexp_match` (compiler/ml/typecore.ml:2864-2870): what is matched is typed
     /// one level up.
@@ -42,11 +58,18 @@ impl<'a> Walker<'a> {
         self.child(matched, walk.infer())
     }
 
-    /// The cases of a `switch`. O(1).
-    fn cases_of(&self, node: ExprIdx) -> &'a [ast::Case] {
+    /// The cases of a `switch`, or the one that a `let` of a record is
+    /// (`parsetree_viewer::single_record_binding`). O(1).
+    fn cases_of(&self, node: ExprIdx) -> Cases<'a> {
         let arena = self.annot.arena;
         match &arena.get_expanded_expr(node).pexp_desc {
-            ExpressionDesc::Pexp_match((_, cases)) => arena.case_list(*cases),
+            ExpressionDesc::Pexp_match((_, cases)) => Cases::Written(arena.case_list(*cases)),
+            ExpressionDesc::Pexp_let((_, bindings, below)) => Cases::Let([ast::Case {
+                pc_bar: None,
+                pc_lhs: arena.vb_list(*bindings)[0].pvb_pat,
+                pc_guard: None,
+                pc_rhs: *below,
+            }]),
             _ => unreachable!("a switch"),
         }
     }
@@ -55,7 +78,7 @@ impl<'a> Walker<'a> {
     pub(super) fn resume_switch(&mut self, frame: usize, child: Typed) -> Result<Flow, Stop> {
         let open = self.w.frames[frame];
         let base = open.base as usize;
-        let cases = self.cases_of(open.node);
+        let cases = &*self.cases_of(open.node);
         if open.state == 0 {
             self.annot.c.g.end_def();
             if child.flags & NONEXPANSIVE == 0 {
@@ -147,7 +170,8 @@ impl<'a> Walker<'a> {
                 self.unify_pat(case.pc_lhs, ty, one)?;
             }
         }
-        self.close_tags(first as u32..(first + cases.len()) as u32, tags)?;
+        let end = self.w.pats.tags.len() as u32;
+        self.close_tags(first as u32..(first + cases.len()) as u32, tags..end)?;
         self.keep_tags(self.w.cases[first].pat, tags, (matched, taken));
         let forced = self.annot.force();
         self.annotated(forced)?;
@@ -195,7 +219,7 @@ impl<'a> Walker<'a> {
         let tags = self.w.pats.tags.len() as u32;
         let expected = self.take(ty, taken);
         let pat = self.pattern(pattern, expected, BinderKind::Variable)?;
-        self.close_tags_of(pat, tags)?;
+        self.close_tags_of(pat, tags..self.w.pats.tags.len() as u32)?;
         self.keep_tags(pat, tags, (ty, taken));
         let forced = self.annot.force();
         self.annotated(forced)?;
@@ -208,10 +232,10 @@ impl<'a> Walker<'a> {
         Ok(())
     }
 
-    /// [`Walker::close_tags`] for the one pattern `pat`, whose tags are those from
-    /// `tags` on.
-    pub(super) fn close_tags_of(&mut self, pat: u32, tags: u32) -> Result<(), Stop> {
-        if self.w.pats.tags.len() as u32 == tags {
+    /// [`Walker::close_tags`] for the one pattern `pat`, whose tags are
+    /// `tags`.
+    pub(super) fn close_tags_of(&mut self, pat: u32, tags: Range<u32>) -> Result<(), Stop> {
+        if tags.is_empty() {
             return Ok(());
         }
         let first = self.w.cases.len() as u32;

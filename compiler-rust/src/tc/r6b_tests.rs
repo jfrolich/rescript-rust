@@ -652,6 +652,44 @@ const FIXED: &[(&str, Option<(ErrorKind, &str)>)] = &[
     ("type t = private [> #a]\ntype r = {s: t}\ntype c<'a> = {mutable contents: 'a}\nlet g = {contents: []}\nlet f = r => (r.s :> [> #a])", Some((ErrorKind::RowTypeInSignature, "5:5"))),
 ];
 
+/// Rows, objects and coercions in `let rec`: what a body is taken for before it is
+/// typed, the tags of the patterns, and which uses of a name are refused
+/// (compiler/ml/rec_check.ml:292, 313-317).
+const RECURSIVE: &[(&str, Option<(ErrorKind, &str)>)] = &[
+    // Size.
+    ("type rec t = [#leaf | #node(t, t)]\nlet rec size = (t: t) => switch t { | #leaf => 1 | #node(a, b) => two(size(a), size(b)) } and two = (a: int, _: int) => a", None),
+    // Open.
+    ("let rec f = x => switch x { | #a(y) => f(y) | #b => 1 | _ => 2 }", None),
+    // Closed.
+    ("let rec f = x => switch x { | #a(y) => f(y) | #b => 1 }", None),
+    // Tag of itself in tag.
+    ("let h = () => { let rec x = #c(#d(x)); x }", None),
+    // Object literal.
+    ("let h = () => { let rec x = {\"a\": 1, \"f\": x}; x }", Some((ErrorKind::RecursiveValue, "1:29-44"))),
+    // Object literal delayed.
+    ("let h = () => { let rec x = {\"a\": 1, \"f\": () => x}; x }", Some((ErrorKind::RecursiveValue, "1:29-50"))),
+    // Object same name dropped.
+    ("let h = () => { let rec x = {\"a\": () => x, \"a\": 1}; x }", Some((ErrorKind::ExprTypeClash, "1:49"))),
+    // Object get delayed.
+    ("let rec f = o => o[\"next\"](f)", None),
+    // Coerce fun.
+    ("let rec f = (x => switch x { | #a => 1 | #b => f(#a) } :> [#a | #b] => int)", None),
+    // Coerce approx.
+    ("let rec f = x => (g(x) :> [#a | #b]) and g = x => switch x { | 1 => #a | _ => g(1) }", None),
+    // Coerce tag.
+    ("let h = () => { let rec x = (#c(x) :> [> #c('a)] as 'a); x }", None),
+    // Two groups.
+    ("let rec f = (#a(x)) => g(#b(x)) and g = (#b(x)) => f(#a(x))", None),
+    // Narrowed.
+    ("let rec f = x => switch x { | #a => 1 | #b => 2 } and g = () => f(#c)", Some((ErrorKind::ExprTypeClash, "1:67-68"))),
+    // Constraint row.
+    ("let rec f: [> #a] => int = x => switch x { | #a => 1 | _ => f(#b) }", None),
+    // Nonrec tuple tags.
+    ("let h = p => { let (#a(x), #b) = p; x }", None),
+    // Set in rec.
+    ("type s = {@set \"x\": int}\nlet rec f = (o: s) => { o[\"x\"] = 1; f(o) }", None),
+];
+
 /// OCaml's verdict, error and place, and today's types, with and without a
 /// variable for each type nothing is known of.
 fn as_ocaml(programs: &[(&str, Option<(ErrorKind, &str)>)]) {
@@ -675,6 +713,11 @@ fn as_ocaml(programs: &[(&str, Option<(ErrorKind, &str)>)]) {
 #[test]
 fn expressions_have_ocamls_verdict_and_todays_types() {
     as_ocaml(EXPRESSIONS);
+}
+
+#[test]
+fn recursive_bindings_have_ocamls_verdict_and_todays_types() {
+    as_ocaml(RECURSIVE);
 }
 
 #[test]
