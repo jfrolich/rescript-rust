@@ -2344,18 +2344,21 @@ fn nondep_mty(
                 let md_type = match path.view() {
                     PathView::Pident(_) => env.lookup_module(path).ok()?.md_type.clone(),
                     PathView::Pdot(parent, name, _) => {
-                        crate::types::typecore::lookup_module_in_resolved_path(
+                        let mut pers_env = ctx.persistent_env_clone();
+                        let (_, _, md) = crate::types::typecore::lookup_module_in_resolved_path(
                             parent,
                             name.as_str(),
                             env,
-                            &mut None,
+                            &mut pers_env,
                             ctx,
-                        )?
-                        .2
-                        .md_type
+                        )?;
+                        declared_module_type(ctx, env, path, md.md_type)
                     }
                     PathView::Papply(_, _) => return None,
                 };
+                if matches!(&md_type, DeclMty::MtyAlias(_, found) if found.same(path)) {
+                    return None;
+                }
                 nondep_mty(ctx, env, mid, va, &md_type)
             } else {
                 Some(mty.clone())
@@ -7572,7 +7575,16 @@ pub fn lookup_module_type_by_lid(
             )
             .flatten()
             {
-                if matches!(found, DeclMty::MtyAlias(..)) {
+                // The components of an alias of a unit name a child by the path
+                // it is read at (`P.N.Al`); that is no alias of its own.
+                let is_itself = |target: &Path, pers_env: &mut Option<_>| {
+                    target.last() == submod_name
+                        && lookup_module_path_by_lid(lid, arena, env, pers_env, ctx)
+                            .is_some_and(|path| path.same(target))
+                };
+                if let DeclMty::MtyAlias(_, target) = &found
+                    && !is_itself(target, pers_env)
+                {
                     return Some(found);
                 }
                 // OCaml compiler/ml/typemod.ml:1653-1659 obtains
@@ -7581,11 +7593,13 @@ pub fn lookup_module_type_by_lid(
                 // 865-880: dotted parents come from component tables (`ps_comps`)
                 // before any full persistent `ps_sig` force. Only fall back to a
                 // parent alias after the child component did not carry one itself.
-                if let Some((alias_presence, alias_path)) =
+                // It is a present alias (mtype.ml:96) whatever the parent's is: an
+                // absent one has no value of its own (translmod.ml:260-261).
+                if let Some((_, alias_path)) =
                     parent_alias_by_lid(prefix, arena, env, pers_env, ctx)
                 {
                     return Some(DeclMty::MtyAlias(
-                        alias_presence,
+                        crate::types::decl::AliasPresence::MtaPresent,
                         std::sync::Arc::new(Path::pdot_pos(
                             *alias_path,
                             submod_name,
@@ -8700,16 +8714,44 @@ fn mtype_remove_aliases(
     remove_aliases(tctx, env, &excl, mty)
 }
 
-/// `Typetexp.find_module env loc lid`: the module's path and declaration,
-/// whose module type is the declaration's own (env.ml:865-882).
+/// The module type `Env.find_module path env` gives a module whose components
+/// declare it as `declared`.
 ///
 /// A module found below an alias is itself declared as an alias, of the module
 /// it is below the target: the components of an alias are those of its target
 /// strengthened with `~aliasable:true` (`Env.scrape_alias`, env.ml:1488-1499;
 /// `Mtype.strengthen_decl`, mtype.ml:93-97). `Mtype.remove_aliases` then writes
 /// out the aliases inside it too, where it leaves a named module type as it is.
+/// The components of an alias of a unit name a child by the path it is read at;
+/// that is no alias of its own.
 ///
-/// Cost: the lookup of the path, and of its prefix without aliases.
+/// Cost: a lookup a step of the path's prefix, for a module that is no alias.
+fn declared_module_type(
+    ctx: &crate::types::context::TypeContext,
+    env: &Env,
+    path: &Path,
+    declared: crate::types::decl::ModuleType,
+) -> crate::types::decl::ModuleType {
+    use crate::types::decl::{AliasPresence, ModuleType};
+
+    let PathView::Pdot(parent, name, pos) = path.view() else {
+        return declared;
+    };
+    if matches!(&declared, ModuleType::MtyAlias(_, target) if !target.same(path)) {
+        return declared;
+    }
+    let target = crate::types::ctype::normalize_path_full(ctx, env, parent);
+    if target.same(parent) {
+        return declared;
+    }
+    ModuleType::MtyAlias(
+        AliasPresence::MtaPresent,
+        std::sync::Arc::new(Path::pdot_pos(target, *name, *pos)),
+    )
+}
+
+/// `Typetexp.find_module env loc lid`: the module's path and declaration,
+/// whose module type is the declaration's own (env.ml:865-882).
 fn find_module_declaration_for_lid<'a>(
     tctx: &mut TypeCheckContext<'a>,
     env: &Env,
@@ -8753,17 +8795,7 @@ fn find_module_declaration_for_lid<'a>(
     let Some(mut decl) = decl else {
         return Err(unbound(tctx));
     };
-    if let PathView::Pdot(parent, name, pos) = path.view()
-        && !matches!(decl.md_type, crate::types::decl::ModuleType::MtyAlias(..))
-    {
-        let target = crate::types::ctype::normalize_path_full(tctx.type_ctx, env, parent);
-        if !target.same(parent) {
-            decl.md_type = crate::types::decl::ModuleType::MtyAlias(
-                crate::types::decl::AliasPresence::MtaPresent,
-                std::sync::Arc::new(Path::pdot_pos(target, *name, *pos)),
-            );
-        }
-    }
+    decl.md_type = declared_module_type(tctx.type_ctx, env, &path, decl.md_type);
     Ok((path, decl))
 }
 

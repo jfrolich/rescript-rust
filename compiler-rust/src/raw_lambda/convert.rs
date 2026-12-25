@@ -4019,10 +4019,14 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         let rb = self.b;
         if matches!(
             module_expr.mod_type,
-            crate::types::decl::ModuleType::MtyAlias(_, _)
+            crate::types::decl::ModuleType::MtyAlias(
+                crate::types::decl::AliasPresence::MtaAbsent,
+                _
+            )
         ) {
-            // OCaml lowers plain module aliases to Const_module_alias here.
-            // They stay compile-time-only unless a later dynamic import/pack
+            // translmod.ml:260: an absent alias is Const_module_alias. A
+            // present one, as `P.N.Al` below an alias `N`, is its module.
+            // Absent ones stay compile-time-only unless a later dynamic import/pack
             // path reifies the module reference, so static aliases must not
             // contribute a required JS import on their own.
             return self.apply_coercion_raw(
@@ -4187,7 +4191,10 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                 if matches!(composed, ModuleCoercion::Tcoerce_alias(..))
                     && matches!(
                         self.ta.module_expr(*inner).mod_type,
-                        crate::types::decl::ModuleType::MtyAlias(_, _)
+                        crate::types::decl::ModuleType::MtyAlias(
+                            crate::types::decl::AliasPresence::MtaAbsent,
+                            _
+                        )
                     )
                 {
                     // OCaml recurses with `transl_module` into `inner` first,
@@ -4210,7 +4217,10 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                 if matches!(cc, ModuleCoercion::Tcoerce_alias(..))
                     && matches!(
                         module_expr.mod_type,
-                        crate::types::decl::ModuleType::MtyAlias(_, _)
+                        crate::types::decl::ModuleType::MtyAlias(
+                            crate::types::decl::AliasPresence::MtaAbsent,
+                            _
+                        )
                     )
                 {
                     self.note_possible_required_modules_from_module_expr(module_expr);
@@ -7201,38 +7211,48 @@ mod tests {
     }
 
     #[test]
-    fn plain_module_aliases_do_not_record_possible_required_modules() {
+    fn only_an_absent_module_alias_has_no_value() {
+        use crate::types::decl::AliasPresence;
         let typed_arena = crate::types::typedtree::TypedArena::new();
         let arena = ParseArena::new();
         let id_gen = IdGenerator::new();
         let ctx = TypeContext::new(std::sync::Arc::new(id_gen));
         let env = initial_env(&ctx);
         let side_effect = Ident::create_persistent("Side_effect");
-        let module_expr = crate::types::typedtree::ModuleExpr {
-            mod_desc: crate::types::typedtree::ModuleExprDesc::Tmod_ident(
-                crate::types::Path::pident(side_effect),
-                crate::parse_arena::Located::mknoloc(crate::parse_arena::LidentIdx(0)),
-            ),
-            mod_loc: crate::parse_arena::LocIdx::default(),
-            mod_type: crate::types::decl::ModuleType::MtyAlias(
-                crate::types::decl::AliasPresence::MtaPresent,
-                std::sync::Arc::new(crate::types::Path::pident(side_effect)),
-            ),
-            mod_env: EnvRef(0),
-            mod_attributes: Attributes::new(),
-        };
-
-        let rb = RawArena::new();
-
-        let mut converter = RawLambdaConverter::new(&arena, &typed_arena, &ctx, &env, &rb);
-        let lowered = converter.convert_module_expr_raw(&module_expr, &None);
-        let possible_required_modules = converter.take_possible_required_modules();
-
-        assert!(matches!(
-            rb.get().export(lowered),
-            Lambda::Lconst(Constant::ModuleAlias)
-        ));
-        assert!(possible_required_modules.is_empty());
+        // `module X = Side_effect` is `Mta_absent` (typemod.ml:1270); a module
+        // read below an alias of a functor's parameter is `Mta_present`
+        // (mtype.ml:96) and translates to the module (translmod.ml:259-264),
+        // which the unit then may require (`required_modules`,
+        // lam_compile_main.ml).
+        for presence in [AliasPresence::MtaAbsent, AliasPresence::MtaPresent] {
+            let module_expr = crate::types::typedtree::ModuleExpr {
+                mod_desc: crate::types::typedtree::ModuleExprDesc::Tmod_ident(
+                    crate::types::Path::pident(side_effect),
+                    crate::parse_arena::Located::mknoloc(crate::parse_arena::LidentIdx(0)),
+                ),
+                mod_loc: crate::parse_arena::LocIdx::default(),
+                mod_type: crate::types::decl::ModuleType::MtyAlias(
+                    presence,
+                    std::sync::Arc::new(crate::types::Path::pident(side_effect)),
+                ),
+                mod_env: EnvRef(0),
+                mod_attributes: Attributes::new(),
+            };
+            let rb = RawArena::new();
+            let mut converter = RawLambdaConverter::new(&arena, &typed_arena, &ctx, &env, &rb);
+            let lowered = converter.convert_module_expr_raw(&module_expr, &None);
+            let required = converter.take_possible_required_modules();
+            let lowered = rb.get().export(lowered);
+            match presence {
+                AliasPresence::MtaAbsent => {
+                    assert!(matches!(lowered, Lambda::Lconst(Constant::ModuleAlias)))
+                }
+                AliasPresence::MtaPresent => {
+                    assert!(matches!(lowered, Lambda::LglobalModule(id) if id.same(&side_effect)))
+                }
+            }
+            assert_eq!(required.len(), usize::from(presence == AliasPresence::MtaPresent));
+        }
     }
 
     #[test]
