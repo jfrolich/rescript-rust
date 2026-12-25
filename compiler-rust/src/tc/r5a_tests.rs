@@ -330,7 +330,7 @@ fn rows_levels_and_names() {
     let ty = translate(&mut w, &arena, root, Policy::Extensible).unwrap();
     assert!(w.c.g.nodes[first..].iter().all(|node| node.level == level));
     assert_eq!(w.st.rows[root.0 as usize].ty, ty);
-    assert_eq!(w.st.rows[root.0 as usize].resolved, NONE);
+    assert_eq!(w.st.rows[root.0 as usize].type_index, NONE);
     let arrow = w.c.g.nodes[ty.0 as usize];
     assert_eq!((arrow.tag(), arrow.arity()), (ARROW, 2));
     let result = w.c.g.nodes[arrow.a as usize];
@@ -342,13 +342,10 @@ fn rows_levels_and_names() {
     assert_eq!(w.scopes.names.text(super::name_table::Name(var.a)), "a");
     assert_eq!(var.b, a.0, "the serial of a variable is its index when made");
     // The rows: exactly one row holds the arrow's result, and it names
-    // the binder of `array`.
+    // the type `array`.
     let rows: Vec<_> = w.st.rows.iter().filter(|row| row.ty == Ty(arrow.a)).collect();
     assert_eq!(rows.len(), 1);
-    let ResolvedKind::Binder(binder) = Resolved(rows[0].resolved).kind() else {
-        panic!("a binder")
-    };
-    assert_eq!(w.scopes.binders.payload[binder.0 as usize], result.a);
+    assert_eq!(rows[0].type_index, result.a);
     // Two rows hold `'a`: its two uses.
     assert_eq!(w.st.rows.iter().filter(|row| row.ty == a).count(), 2);
     // The used variable is kept for the item, at the location of its

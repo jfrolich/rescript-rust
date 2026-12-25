@@ -9,11 +9,12 @@ use super::super::pattern::{IMPLICIT_OPTION, Pat, PatKind};
 use super::super::segment::ExtraDescriptor;
 use super::super::unit::Item;
 use crate::parse_arena::{
-    CaseList, ExprFieldList, ExprIdx, ExprList, LidentIdx, Located, ParseArena, VbList,
+    CaseList, CoreTypeIdx, ExprFieldList, ExprIdx, ExprList, LidentIdx, Located, ParseArena,
+    StrIdx, VbList,
 };
 use crate::parser::ast::{
-    Attributes, Constant, ExpressionDesc as Parsed, PexpApply, PexpBraces, PexpFun, RecFlag,
-    TypeDeclaration, ValueBinding, ValueDescription,
+    Attributes, Constant, CoreTypeDesc, ExpressionDesc as Parsed, PexpApply, PexpBraces, PexpFun,
+    RecFlag, StringLoc, TypeArg, TypeDeclaration, TypeList, ValueBinding, ValueDescription,
 };
 
 /// Why a unit the checker accepts is not compiled from its rows. It is the reason the
@@ -222,6 +223,35 @@ pub(super) fn descriptor(extra: ExtraDescriptor) -> Result<Extra, Missing> {
         ExtraDescriptor::Variant(_) => Missing::PolyVariant,
         ExtraDescriptor::Package(_) => Missing::Package,
         ExtraDescriptor::Substitution => Missing::Substitution,
+    })
+}
+
+/// A type as written that `Builder::written_type` makes.
+pub(super) enum Written<'a> {
+    /// `'a`, or `_`.
+    Variable(Option<StrIdx>),
+    Arrow(&'a TypeArg, CoreTypeIdx),
+    Tuple(TypeList),
+    Constructor(Located<LidentIdx>, TypeList),
+    Alias(CoreTypeIdx, &'a str),
+    Poly(&'a [StringLoc], CoreTypeIdx),
+}
+
+/// O(1). `rows::missing` does not ask it: a type without a form here has a descriptor
+/// without one ([`descriptor`]), or the checker declined the unit.
+pub(super) fn written(desc: &CoreTypeDesc) -> Result<Written<'_>, Missing> {
+    Err(match desc {
+        CoreTypeDesc::Ptyp_any => return Ok(Written::Variable(None)),
+        CoreTypeDesc::Ptyp_var(name) => return Ok(Written::Variable(Some(*name))),
+        CoreTypeDesc::Ptyp_arrow(arrow) => return Ok(Written::Arrow(&arrow.0, arrow.1)),
+        CoreTypeDesc::Ptyp_tuple(parts) => return Ok(Written::Tuple(*parts)),
+        CoreTypeDesc::Ptyp_constr((lid, parts)) => return Ok(Written::Constructor(*lid, *parts)),
+        CoreTypeDesc::Ptyp_alias(alias) => return Ok(Written::Alias(alias.0, &alias.1)),
+        CoreTypeDesc::Ptyp_poly(poly) => return Ok(Written::Poly(&poly.0, poly.1)),
+        CoreTypeDesc::Ptyp_object(_) => Missing::Object,
+        CoreTypeDesc::Ptyp_variant(_) => Missing::PolyVariant,
+        CoreTypeDesc::Ptyp_package(_) => Missing::Package,
+        CoreTypeDesc::Ptyp_extension(_) => Missing::Extension,
     })
 }
 

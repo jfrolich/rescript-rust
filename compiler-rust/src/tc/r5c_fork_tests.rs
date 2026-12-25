@@ -693,3 +693,135 @@ fn linear() {
         assert!(large <= 10 * small + 1_000, "{shape}: {small} {large}");
     }
 }
+
+/// What GenType keeps of the declarations of a unit without an annotation, for those that
+/// reach it, and the notes with it (decision 177).
+fn declarations(
+    registry: &ModuleRegistry,
+    road: CheckerChoice,
+    opens: &[&str],
+    text: &str,
+) -> String {
+    use crate::gentype::main::type_declarations_of_module;
+    // A directory that is not there: nothing is written.
+    let root = std::env::temp_dir().join("gentype-of-the-fork");
+    let file = root.join("src/GentypeOfTheFork.res");
+    let file = file.to_str().expect("a name");
+    let mut options = options(road, opens, "-a");
+    let root = root.to_str().expect("a name").to_string();
+    let flags = [
+        "-bs-project-root".to_string(),
+        root,
+        "-bs-gentype".to_string(),
+    ];
+    let config = crate::gentype::config::build_config_from_cli_args(None, &flags);
+    options.gentype_config = Some(Arc::new(config));
+    let name = "GentypeOfTheFork";
+    let done = compile_source_in_process(text, file, name, &options, registry, false, None);
+    done.unwrap_or_else(|error| panic!("{text}: {error}"));
+    let kept = type_declarations_of_module(name);
+    assert_eq!(kept.len(), 1, "{text}");
+    format!("{:#?}", kept[0].1.decode())
+}
+
+#[test]
+fn gentype_reads_the_declarations_as_they_are_written() {
+    let library = Library::new(&[(
+        "Far",
+        "type u<'x, 'y> = {x: 'x, y: 'y}\ntype t = A\ntype mine = int\ntype again<'k> = u<'k, 'k>\nmodule N = {\n  type d<'z> = array<'z>\n}\nmodule M = N",
+    )]);
+    // The text, and what has to be in the answer.
+    let texts = [
+        ("type t<'b> = Far.u<'b, 'b>", "\"b\""),
+        ("type t<'c> = Far.again<'c>", "again"),
+        ("type t = Far.mine", "mine"),
+        (
+            "type a<'v> = Far.N.d<'v>\ntype b<'w> = Far.M.d<'w>",
+            "\"w\"",
+        ),
+        (
+            "type f<'a, 'r> = (~x: int, ~y: string=?, 'a) => 'r",
+            "OptLabel",
+        ),
+        (
+            "type f = (@as(\"other\") ~x: int) => ((int, string)) => unit",
+            "Tuple",
+        ),
+        ("type t = (list<int> as 'l, 'l)", "\"l\""),
+        (
+            "type rec t<'a> = array<u<'a>> and u<'b> = {next: option<t<'b>>}",
+            "\"b\"",
+        ),
+        (
+            "type c<'p> = array<'p> constraint 'p = int\ntype d = c<Far.mine>",
+            "mine",
+        ),
+        ("type p<_, 'n> = array<'n>", "\"n\""),
+        // The name is that of a predefined type, for the second only.
+        (
+            "type a = string\ntype string = int\ntype b = string",
+            "TypeDeclaration",
+        ),
+        (
+            "/** said */ type t = {/** a field */ @as(\"b\") a: int, mutable c?: string}",
+            "a field",
+        ),
+        (
+            "@tag(\"kind\") type t = | @as(1) A | B({x: int}) | C(int, string)",
+            "kind",
+        ),
+        ("type t", "TypeDeclaration"),
+    ];
+    for (text, holds) in texts {
+        // Without the open and with it, where a type has the name of one of `Far`.
+        for opens in [&[][..], &["Far"][..]] {
+            let old = declarations(&library.registry, CheckerChoice::Old, opens, text);
+            let _ = (compiled(), kept());
+            let new = declarations(&library.registry, CheckerChoice::New, opens, text);
+            assert!(compiled(), "{text}: {:?}", kept());
+            assert_eq!(old, new, "{text}");
+            assert!(new.contains(holds), "{text}: {new}");
+        }
+    }
+    // `t` is that of `Far` in the first, that of the unit in the second.
+    let text = "type a = t\ntype t = string\ntype b = t";
+    let old = declarations(&library.registry, CheckerChoice::Old, &["Far"], text);
+    let _ = compiled();
+    let new = declarations(&library.registry, CheckerChoice::New, &["Far"], text);
+    assert!(compiled());
+    assert_eq!(old, new);
+    // An annotated unit needs its values as well.
+    declarations(
+        &library.registry,
+        CheckerChoice::New,
+        &[],
+        "@genType type t = int",
+    );
+    assert!(!compiled());
+}
+
+/// 1 step a node of a written type and what `Types::convert` costs, on a list.
+#[test]
+fn written_types_are_linear() {
+    let library = Library::new(&[]);
+    let cost = |count: usize| {
+        let wide = vec!["int"; count].join(", ");
+        let deep = format!("{}int{}", "array<".repeat(count), ">".repeat(count));
+        [format!("type t = ({wide})"), format!("type t = {deep}")].map(|text| {
+            steps::scope(|| {
+                let _ = compiled();
+                declarations(&library.registry, CheckerChoice::New, &[], &text);
+                assert!(compiled());
+            })
+        })
+    };
+    let run = move || {
+        let (small, large) = (cost(1_000), cost(10_000));
+        println!("written types: {small:?} {large:?}");
+        for (small, large) in small.into_iter().zip(large) {
+            assert!(large <= 10 * small + 1_000, "{small} {large}");
+        }
+    };
+    let thread = std::thread::Builder::new().stack_size(1 << 30).spawn(run);
+    thread.expect("a thread").join().expect("linear");
+}
