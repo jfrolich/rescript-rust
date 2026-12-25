@@ -168,6 +168,7 @@ const PROGRAMS: &[(&str, usize)] = &[
     ),
     ("let f = (r: Old.r) => {...r, x: 1, y: 2, z: 3}", 1),
     ("let f = () => {hide.w = 1}", 1),
+    ("let rec f = x => x\nlet rec g = x => g(x)", 1),
     // A partial match is told at once, a case that is not needed at the end.
     (
         "type s = P | Q\nlet f = (x: s) => switch x { | P => 1 }\nlet a = v\nlet g = (x: s) => switch x { | P => 1 | Q => 2 | _ => v }\nlet h = (x: s) => switch x { | Q => 1 }\nlet b = moved",

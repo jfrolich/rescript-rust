@@ -16,7 +16,7 @@ use super::scope::{
     Binder, BinderKind, Candidates, Found, Key, Namespace, OPEN_OVERRIDE, ResolvedKind, TableId,
     UNIT_MASK, WarningKind,
 };
-use super::segment::{DECL_PRIVATE, DeclarationKind, EXTENSION_PAYLOAD};
+use super::segment::{DECL_PRIVATE, DECL_UNBOXED, DeclarationKind, EXTENSION_PAYLOAD};
 use super::template::RELATIVE;
 use super::walk::typetexp::AnnotState;
 use super::walk::{ErrorKind, Walker};
@@ -52,6 +52,8 @@ pub struct Run {
     pub kind: u8,
     /// `type_private = Private`.
     pub private: bool,
+    /// `Record_unboxed`. A type of this unit declines with `Declined::Unboxed`.
+    pub unboxed: bool,
 }
 
 const NO_RUN: Run = Run {
@@ -60,6 +62,7 @@ const NO_RUN: Run = Run {
     row: NONE,
     kind: NOT_LOCAL,
     private: false,
+    unboxed: false,
 };
 
 /// The row of a member of another unit that no use has filled. Its name says
@@ -156,9 +159,6 @@ pub struct Members {
     /// The labels of the record being chosen: names, and paths with places.
     written: Vec<Name>,
     written_at: Vec<Loc<LidentIdx>>,
-    /// Warning 41 is on: then every candidate of a name is read. By default it
-    /// is not (compiler/ext/bsc_warnings.ml:47). The unit's to set.
-    pub warn_ambiguous: bool,
     /// What rows of `WarningKind::AmbiguousName` say: a count and the names, a
     /// count and the type indices, and 1 when it is one warning for a record.
     pub ambiguous: Vec<u32>,
@@ -198,7 +198,6 @@ impl Members {
             copies,
             written,
             written_at,
-            warn_ambiguous,
             ambiguous,
         } = self;
         binders.truncate(first as usize);
@@ -213,7 +212,6 @@ impl Members {
         copies.clear();
         written.clear();
         written_at.clear();
-        *warn_ambiguous = false;
         ambiguous.clear();
     }
 
@@ -361,6 +359,7 @@ impl<'a> Walker<'a> {
                 DeclarationKind::Open => OPEN,
             },
             private: declared.flags & DECL_PRIVATE != 0,
+            unboxed: declared.flags & DECL_UNBOXED != 0,
         };
         let runs = &mut self.decls.uses.runs;
         if at >= runs.len() {
@@ -382,6 +381,7 @@ impl<'a> Walker<'a> {
             row: NONE,
             kind: row.kind,
             private: row.flags & super::decl::PRIVATE != 0,
+            unboxed: false,
         }
     }
 
@@ -912,7 +912,7 @@ impl<'a> Walker<'a> {
             return Err(self.unbound(key, loc));
         };
         let (owner, position) = self.resolve(found)?;
-        if self.decls.uses.warn_ambiguous {
+        if self.annot.scopes.warning_sets.on(41) {
             self.collect(found, &mut candidates);
             let row = self.other_types(owner, 0, false, Fit::No)?;
             self.warn_ambiguous(&[key.name()], row, loc, false);
@@ -1103,7 +1103,7 @@ impl<'a> Walker<'a> {
             };
             let (owner, position) = self.resolve(found)?;
             if fit == Fit::Whole {
-                if self.decls.uses.warn_ambiguous {
+                if self.annot.scopes.warning_sets.on(41) {
                     // The candidates before this one do not fit.
                     self.collect(found, &mut candidates);
                     let types = self.other_types(owner, first, closed, Fit::Whole)?;
@@ -1113,7 +1113,7 @@ impl<'a> Walker<'a> {
                     }
                 }
                 self.use_member(found, key, owner, place)?;
-                if uniform && !self.decls.uses.warn_ambiguous {
+                if uniform && !self.annot.scopes.warning_sets.on(41) {
                     fitting = Some(owner);
                 }
             }

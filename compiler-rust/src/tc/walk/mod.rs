@@ -12,7 +12,7 @@
 //! kind of node; one that no slice has built declines with its family's reason.
 
 use super::decl::Decls;
-use super::exhaust::check::{Exhaust, Found, OnSet};
+use super::exhaust::check::{Exhaust, Found};
 use super::exhaust::{Case, DelayedMatch};
 use super::graph::{GENERIC, NONE, Ty};
 use super::name_table::Name;
@@ -38,6 +38,7 @@ mod bind;
 mod cases;
 mod construct;
 mod expr;
+mod operators;
 mod record;
 pub mod recursive;
 pub mod rows;
@@ -57,8 +58,10 @@ pub const CALLEE: u32 = 4;
 pub const FUNCTION_MATCH: u32 = 8;
 /// [`Walk::flags`]: a statement, whose value is dropped.
 pub const STATEMENT: u32 = 16;
+/// [`Walk::flags`]: the component of a JSX element (`context = JsxComponent`).
+pub const JSX_COMPONENT: u32 = 32;
 
-/// What a node is walked with: 16 bytes, by value.
+/// What a node is walked with: 12 bytes, by value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct Walk {
@@ -70,26 +73,22 @@ pub struct Walk {
     pub then: Ty,
     /// [`RECORD_ALLOWED`] and those after it.
     pub flags: u32,
-    /// Which warnings are on: 0 is the set the unit starts with. (R5b-5 has
-    /// the others)
-    pub warnings: u32,
 }
 
 impl Walk {
-    /// O(1): nothing is known of the type; the warnings are `self`'s.
+    /// O(1): nothing is known of the type.
     #[inline]
     pub fn infer(self) -> Walk {
         self.expect(Ty(NONE))
     }
 
-    /// O(1): the type is to be `ty`; the warnings are `self`'s.
+    /// O(1): the type is to be `ty`.
     #[inline]
     pub fn expect(self, ty: Ty) -> Walk {
         Walk {
             expected: ty,
             then: Ty(NONE),
             flags: 0,
-            warnings: self.warnings,
         }
     }
 }
@@ -99,7 +98,6 @@ pub const START: Walk = Walk {
     expected: Ty(NONE),
     then: Ty(NONE),
     flags: 0,
-    warnings: 0,
 };
 
 /// [`Typed::flags`]: `is_nonexpansive` (compiler/ml/typecore.ml:2036-2170).
@@ -122,6 +120,8 @@ pub enum FrameKind {
     Braces,
     Function,
     Apply,
+    /// A call of a unified operator, once its callee is typed.
+    Operator,
     Let,
     If,
     /// A tuple, an array or a constructor.
@@ -136,7 +136,7 @@ pub enum FrameKind {
     Constraint,
 }
 
-/// A construct whose children are being typed: 32 bytes.
+/// A construct whose children are being typed: 28 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct Frame {
@@ -248,6 +248,11 @@ pub enum ErrorKind {
     PrivateType,
     RecordSyntaxOnDict,
     FieldAccessOnDict,
+    /// `Jsx_unboxed_props`, at the element: its props are an unboxed record.
+    JsxUnboxedProps,
+    /// `Jsx_component_without_make`: the path of the element is a module without
+    /// `make`.
+    JsxWithoutMake,
 }
 
 /// Why the walk refused the unit: 12 bytes. What the error says of the types
@@ -260,6 +265,15 @@ pub struct Error {
     pub loc: u32,
     /// By [`ErrorKind`], else [`NONE`].
     pub a: u32,
+}
+
+/// An argument of `ignore` whose type was a variable: 8 bytes, a row of
+/// [`WalkState::ignored`] (compiler/ml/typecore.ml:4503-4505).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Ignored {
+    pub ty: Ty,
+    pub loc: u32,
 }
 
 /// What the walk keeps for a worker. The pools are emptied between units and
@@ -305,6 +319,9 @@ pub struct WalkState {
     /// The matches whose checks wait for the end of the unit, by the index in
     /// their entry of `Scopes::armed`.
     pub delayed: Vec<DelayedMatch>,
+    /// The arguments of `ignore` whose type was a variable, for warning 5 at the
+    /// end of the unit.
+    pub ignored: Vec<Ignored>,
     /// The speculations of the frames, innermost last: the first attempts at the
     /// value of a polymorphic field (decision 85).
     pub speculations: Vec<FirstAttempt>,
@@ -321,8 +338,6 @@ pub struct WalkState {
     pub exhaust: Option<Box<Exhaust>>,
     /// What rows of `WarningKind::Match` say.
     pub found: Vec<Found>,
-    /// Which of the warnings of a match are on. The unit's to set.
-    pub match_warnings: OnSet,
     /// `let?` may be used (`Experimental_features.LetUnwrap`). The unit's to set.
     pub let_unwrap: bool,
     /// The child asked for.
@@ -368,6 +383,7 @@ impl WalkState {
             weak,
             error,
             delayed,
+            ignored,
             speculations,
             outside,
             again_at,
@@ -375,7 +391,6 @@ impl WalkState {
             possible,
             exhaust: _,
             found,
-            match_warnings,
             let_unwrap,
             next,
             #[cfg(test)]
@@ -398,13 +413,13 @@ impl WalkState {
         *weak = false;
         *error = None;
         delayed.clear();
+        ignored.clear();
         debug_assert!(speculations.is_empty(), "each is closed by its frame");
         *outside = NONE;
         *again_at = NONE;
         repeats.reset();
         possible.reset();
         found.clear();
-        *match_warnings = OnSet::default();
         *let_unwrap = false;
         *next = None;
     }
@@ -453,6 +468,7 @@ impl<'a> Walker<'a> {
                 FrameKind::Braces
                 | FrameKind::Function
                 | FrameKind::Apply
+                | FrameKind::Operator
                 | FrameKind::Let
                 | FrameKind::If
                 | FrameKind::Parts
@@ -652,6 +668,7 @@ impl<'a> Walker<'a> {
             }
             FrameKind::Function => self.resume_function(child),
             FrameKind::Apply => self.resume_apply(frame, child),
+            FrameKind::Operator => self.resume_operator(frame, child),
             FrameKind::Let => self.resume_let(frame, child),
             FrameKind::If => self.resume_if(frame, child),
             FrameKind::Parts => self.resume_parts(frame, child),
@@ -737,14 +754,12 @@ impl<'a> Walker<'a> {
 
     /// `exp_loc` of what `node` is typed to: braces and an annotation leave the
     /// expression in them (compiler/ml/typecore.ml:2627, 3561).
-    #[cold]
     pub fn typed_location(&self, node: ExprIdx) -> u32 {
         self.location(self.unwrapped(node, true))
     }
 
     /// The expression in the braces around it, and with `annotations` in those
-    /// too. For an error only: O(those around it).
-    #[cold]
+    /// too. O(those around it).
     fn unwrapped(&self, mut node: ExprIdx, annotations: bool) -> ExprIdx {
         loop {
             node = match &self.annot.arena.get_expanded_expr(node).pexp_desc {
@@ -874,9 +889,9 @@ mod tests {
 
     #[test]
     fn sizes() {
-        assert_eq!(std::mem::size_of::<Walk>(), 16);
+        assert_eq!(std::mem::size_of::<Walk>(), 12);
         assert_eq!(std::mem::size_of::<Typed>(), 8);
-        assert_eq!(std::mem::size_of::<Frame>(), 32);
+        assert_eq!(std::mem::size_of::<Frame>(), 28);
         assert_eq!(std::mem::size_of::<Flow>(), 12);
         assert_eq!(std::mem::size_of::<Scheme>(), 8);
         assert_eq!(std::mem::size_of::<Error>(), 12);

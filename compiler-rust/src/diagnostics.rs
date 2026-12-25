@@ -629,8 +629,19 @@ impl WarningConfig {
 
     /// Every warning on, none an error.
     pub const fn everything() -> Self {
+        Self::all_but(&[])
+    }
+
+    /// Every warning on but those in `off`, none an error.
+    pub const fn all_but(off: &[u8]) -> Self {
+        let mut active = ALL_BITS;
+        let mut at = 0;
+        while at < off.len() {
+            active &= !(1 << off[at]);
+            at += 1;
+        }
         Self {
-            active: ALL_BITS,
+            active,
             errors: 0,
             disabled: false,
         }

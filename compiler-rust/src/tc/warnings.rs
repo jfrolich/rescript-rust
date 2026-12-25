@@ -2,9 +2,7 @@
 //! 116): the sets a unit's attributes make, and the set each warning is asked
 //! in. A warning that is off is no row of `Scopes::warnings`.
 
-use super::scope::{
-    ARMED_MATCH, ARMED_OPEN, Binder, BinderKind, Key, LOCAL_VALUE, Namespace, USED,
-};
+use super::scope::{Binder, BinderKind, Key, LOCAL_VALUE, Namespace, USED};
 use super::scope::{Scopes, Warning, WarningKind};
 use crate::diagnostics::WarningConfig;
 
@@ -29,10 +27,15 @@ pub struct WarningSets {
     pub fatal: bool,
 }
 
+/// What is on in a unit whose driver says nothing: all but 4 and 41, which are
+/// off in OCaml too (compiler/ext/bsc_warnings.ml:47) and are the two that cost
+/// work of their own when they are on.
+pub const UNSET: WarningConfig = WarningConfig::all_but(&[4, 41]);
+
 impl Default for WarningSets {
     fn default() -> WarningSets {
         WarningSets {
-            sets: vec![WarningConfig::everything()],
+            sets: vec![UNSET],
             current: 0,
             armed: Vec::new(),
             fatal: false,
@@ -173,6 +176,7 @@ impl Scopes {
     pub fn warning_number(&self, kind: WarningKind, a: u32, b: u32) -> u8 {
         match kind {
             WarningKind::Deprecated | WarningKind::DeprecatedMember => 3,
+            WarningKind::PartialApplication => 5,
             WarningKind::MissingFields => 9,
             WarningKind::UnusedArgument => 20,
             WarningKind::Preprocessor => 22,
@@ -180,8 +184,8 @@ impl Scopes {
             WarningKind::WildcardOfConstant => 28,
             WarningKind::DuplicateMember => 30,
             WarningKind::UnusedOpen => 33,
-            WarningKind::AmbiguousName => 41,
             WarningKind::UnusedRecFlag => 39,
+            WarningKind::AmbiguousName => 41,
             WarningKind::NonoptionalLabel => 43,
             WarningKind::OpenShadows => {
                 let ns = Key(a).namespace();
@@ -232,7 +236,6 @@ impl Scopes {
         for at in 0..self.armed.len() {
             self.warning_sets.enter_armed(at as u32, &mut run);
             let entry = self.armed[at];
-            debug_assert!(entry & ARMED_OPEN != 0 || entry & ARMED_MATCH == 0);
             self.finish_entry(entry);
         }
         self.warning_sets.current = 0;

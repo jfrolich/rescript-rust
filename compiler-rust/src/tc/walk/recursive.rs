@@ -6,8 +6,7 @@ use super::super::decl::predefined_index;
 use super::super::expand::ExpandMode;
 use super::super::graph::{ARROW, NONE, Node, Param, TUPLE, Ty};
 use super::super::pattern::{PatKind, REST, constructor};
-use super::super::scope::{Binder, BinderKind, RECURSIVE, Resolved, ResolvedKind};
-use super::super::scope::WarningKind;
+use super::super::scope::{Binder, BinderKind, RECURSIVE, Resolved, ResolvedKind, WarningKind};
 use super::super::{Declined, Stop};
 use super::typetexp::arrow_params;
 use super::{COPIED, ErrorKind, UNUSED, Walker, rules};
@@ -506,7 +505,7 @@ impl<'a> Walker<'a> {
         }
         if !group.needed {
             let loc = self.annot.arena.get_pat(first).ppat_loc.0;
-            self.warn(WarningKind::UnusedRecFlag, loc, 0);
+            self.warn(WarningKind::UnusedRecFlag, loc, NONE);
         }
     }
 
