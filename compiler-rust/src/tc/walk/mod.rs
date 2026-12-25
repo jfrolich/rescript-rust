@@ -111,6 +111,7 @@ pub enum FrameKind {
     Function,
     Apply,
     Let,
+    If,
 }
 
 /// A construct whose children are being typed: 32 bytes.
@@ -314,7 +315,11 @@ impl<'a> Walker<'a> {
         while self.w.frames.len() > bottom {
             let frame = self.w.frames.pop().expect("above the bottom");
             match frame.kind {
-                FrameKind::Braces | FrameKind::Function | FrameKind::Apply | FrameKind::Let => {}
+                FrameKind::Braces
+                | FrameKind::Function
+                | FrameKind::Apply
+                | FrameKind::Let
+                | FrameKind::If => {}
             }
         }
     }
@@ -413,9 +418,9 @@ impl<'a> Walker<'a> {
             }
             ExpressionDesc::Pexp_fun(fun) => return self.enter_function(node, fun, walk),
             ExpressionDesc::Pexp_apply(apply) => return self.enter_apply(node, *apply, walk),
+            ExpressionDesc::Pexp_ifthenelse(parts) => return self.enter_if(node, parts.0, walk),
+            ExpressionDesc::Pexp_ternary(parts) => return self.enter_if(node, parts.0, walk),
             ExpressionDesc::Pexp_let((RecFlag::Recursive, ..))
-            | ExpressionDesc::Pexp_ifthenelse(_)
-            | ExpressionDesc::Pexp_ternary(_)
             | ExpressionDesc::Pexp_sequence(..)
             | ExpressionDesc::Pexp_constraint(_) => Declined::Expression,
             ExpressionDesc::Pexp_match(_) => Declined::Match,
@@ -469,6 +474,7 @@ impl<'a> Walker<'a> {
             FrameKind::Function => self.resume_function(child),
             FrameKind::Apply => self.resume_apply(frame, child),
             FrameKind::Let => self.resume_let(frame, child),
+            FrameKind::If => self.resume_if(frame, child),
         }
     }
 

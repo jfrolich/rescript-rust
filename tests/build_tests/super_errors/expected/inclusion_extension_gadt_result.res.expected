@@ -1,0 +1,18 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/inclusion_extension_gadt_result.res[0m:[2m5:5-7:1[0m
+
+  3 [2m│[0m module M: {
+  4 [2m│[0m   type e<_> += A: e<int>
+  [1;31m5[0m [2m│[0m } = [1;31m{[0m
+  [1;31m6[0m [2m│[0m [1;31m  type e<_> += A: e<string>[0m
+  [1;31m7[0m [2m│[0m [1;31m}[0m
+  8 [2m│[0m 
+
+  Signature mismatch:
+  
+  Actual declaration ([36m/.../fixtures/inclusion_extension_gadt_result.res[0m:[2m6:16-27[0m):
+    type e<_> += A: e<string>
+  
+  Expected declaration ([36m/.../fixtures/inclusion_extension_gadt_result.res[0m:[2m4:16-24[0m):
+    type e<_> += A: e<int>

@@ -64,7 +64,7 @@ pub(super) enum Item<'a> {
 
 impl<'a> Items<'a> {
     /// O(1).
-    pub fn len(self) -> usize {
+    pub(super) fn len(self) -> usize {
         match self {
             Items::Implementation(items) => items.len(),
             Items::Interface(items) => items.len(),
@@ -218,7 +218,7 @@ pub fn scan_unit(unit: &Unit<'_>) -> Result<(), Declined> {
     Ok(())
 }
 
-/// [`unbuilt`] of the declarations of a group, in the order of the tree. The
+/// `unbuilt` of the declarations of a group, in the order of the tree. The
 /// parser puts the definitions it takes out of a record before the
 /// declaration they stand in.
 pub fn scan_group(arena: &ParseArena, group: &[TypeDeclaration]) -> Result<(), Declined> {
