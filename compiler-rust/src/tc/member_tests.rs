@@ -2033,6 +2033,7 @@ fn write_nests_for_ocaml() {
         let word = match result {
             Ok(()) => "accepted".to_string(),
             Err(Stop::Declined(reason)) => format!("{reason:?}"),
+            Err(Stop::General) => unreachable!("no derived item"),
             Err(Stop::Error) => match worker.w.error.take() {
                 Some(error) => format!("{} {}", word(error.kind), place(&arena, error.loc)),
                 None => "no error".to_string(),
