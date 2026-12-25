@@ -235,7 +235,7 @@ fn item_loc(items: Items<'_>, at: usize) -> LocIdx {
 
 /// The attribute that an item is.
 fn attribute(items: Items<'_>, at: usize) -> &ast::Attribute {
-    let attribute = match items {
+    match items {
         Items::Implementation(items) => match &items[at].pstr_desc {
             ast::StructureItemDesc::Pstr_attribute(attribute) => attribute,
             other => unreachable!("{other:?} says something"),
@@ -244,8 +244,7 @@ fn attribute(items: Items<'_>, at: usize) -> &ast::Attribute {
             ast::SignatureItemDesc::Psig_attribute(attribute) => attribute,
             other => unreachable!("{other:?} says something"),
         },
-    };
-    attribute
+    }
 }
 
 fn text(arena: &ParseArena, name: ast::StringLoc) -> Located<String> {
