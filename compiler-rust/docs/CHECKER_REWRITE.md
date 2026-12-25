@@ -14992,6 +14992,22 @@ Three rows are above twice their estimate, and were profiled:
 
 Patterns took 361 before R5b-2 and take 692 since, on units that have only variables.
 
+*Decided on these figures.*
+
+- One string a text in the parser's arena is a candidate for after R8c, not before. It
+  is worth at most about 230 x 1.2 = 280 instructions a line of the application, less
+  the hash the parser would pay. The parser gives each occurrence its own `StrIdx`
+  on purpose, and both checkers and the `.ast` read it.
+- The price of a frame is not accepted as final. Constructs come first. When the
+  first units of the application are the meter's sources, one pass over the loop tries,
+  with a count for each: (a) a child that is an identifier or a constant typed where it
+  is asked for, without `next`, `enter` and `resume`; (b) the request handed over
+  by value, or only its node kept; (c) `Result<Flow, Stop>` in a register, the
+  error being in `WalkState` already; (d) the kinds of frame that can keep in
+  `Frame::state` the index for which `resume` reads the expression again. What the
+  meter confirms stays, what it does not is written here.
+- The nodes of a type are counted in the application's units before the copy is tuned.
+
 *Links* (`Graph::compress`): none comes from `Walker::lower` or `Walker::result`. 1.29
 links are made a line, all by unification: 0.86 when `Checker::bind_leaf` binds a
 variable, 0.29 between two equal types without parameters (`int` with `int`,
