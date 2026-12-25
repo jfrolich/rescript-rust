@@ -1,0 +1,1 @@
+- Rust compiler: keep two cases apart that build records of different types with 20 or more labels, as the OCaml compiler does.

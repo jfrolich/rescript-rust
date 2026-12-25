@@ -7,8 +7,8 @@ use super::canonical::exact_signature;
 use super::decl_oracle::{
     Group, Library, NewSide, Published, Rng, Verdict, generate, generate_abbreviations,
     generate_mutual, generate_mutual_variants, generate_optional, generate_records, generate_ring,
-    generate_signs, generate_variants, generate_wild, opening, parsed, source, tied_member,
-    todays_exact, unit_of,
+    generate_signs, generate_variants, generate_wild, opening, parsed, source, todays_exact,
+    unit_of,
 };
 use super::expand::MEMO_PRIVATE;
 use super::graph::CONSTR;
@@ -17,7 +17,7 @@ use super::scope::WarningKind;
 use super::segment::{ExportKind, Segment};
 use super::unit::{Opens, Unit, Worker};
 use super::walk_oracle::{self, Around};
-use super::{Declined, Stop, member_oracle, steps};
+use super::{Stop, member_oracle, steps};
 use crate::cmi::persistent_env::ModuleRegistry;
 use std::sync::Arc;
 
@@ -63,16 +63,15 @@ fn todays_answer(registry: &ModuleRegistry, text: &str) -> Result<String, String
     todays_exact(registry, &opening(&[]), text)
 }
 
-/// How many of `seeds` both accept; every one of them has one text. Today's
-/// checker may refuse only what it is known to refuse wrongly (`tied_member`),
-/// counted aside.
+/// How many of `seeds` both accept; every one of them has one text, and
+/// today's checker refuses none that the new one accepts.
 fn agreed(
     registry: &ModuleRegistry,
     side: &mut NewSide,
     seeds: std::ops::Range<u64>,
     make: &dyn Fn(u64) -> Group,
 ) -> u32 {
-    let (mut agreed, mut tied) = (0, 0);
+    let mut agreed = 0;
     for seed in seeds {
         let group = make(seed);
         let text = source(&group);
@@ -81,17 +80,11 @@ fn agreed(
         };
         let old = match todays_answer(registry, &text) {
             Ok(old) => old,
-            Err(error) => {
-                assert!(tied_member(&group), "seed {seed}: {text}\n{error}");
-                tied += 1;
-                continue;
-            }
+            Err(error) => panic!("seed {seed}: {text}\n{error}"),
         };
         assert_same_text(&text, &old, &new);
         agreed += 1;
     }
-    println!("{tied} that today's checker refuses wrongly");
-    assert!(tied * 20 <= agreed, "{tied} of {agreed}");
     agreed
 }
 
@@ -432,11 +425,10 @@ fn written_programs_publish_todays_text() {
     assert!(compared >= PROGRAMS.len() - 2, "{compared}");
 }
 
-/// The use of a deprecated value declines wherever the value is from, and so
-/// does that of a type of another unit, and of a deprecated module: the warning is not reported yet. The
-/// declaration alone, and the values beside it, are published.
+/// The use of a deprecated value, type or module is a warning, and changes nothing
+/// that is published, wherever the item is from.
 #[test]
-fn a_use_of_a_deprecated_item_declines() {
+fn a_use_of_a_deprecated_item_publishes_todays_text() {
     let library = Library::new(&[(
         "Old",
         "@deprecated(\"d\") let v = 1\n@deprecated external e: int => int = \"%a\"\nlet w = 1\n\
@@ -457,12 +449,6 @@ fn a_use_of_a_deprecated_item_declines() {
         "external f: Old.d => int = \"%a\"",
         "let f = (x: Old.d) => x",
         "@deprecated external own: int => int = \"%a\"\nlet a = own(1)",
-    ] {
-        let new = published_opening(&mut side, &opens, text);
-        let warned = Stop::Declined(Declined::WarningAttribute);
-        assert_eq!(new.err(), Some(warned), "{text}");
-    }
-    for text in [
         "let a = Old.w",
         "let a = w",
         "type a = Old.via",
