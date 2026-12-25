@@ -33,6 +33,8 @@ pub struct Imported {
     /// The variables the export blocks name, block after block, each block
     /// preceded by its length. Filled for the lowering only (T4a).
     pub(super) export_vars: Vec<u32>,
+    /// `LamArena::joined_statements`.
+    pub(super) joined_statements: u32,
     /// The legacy name of each static label a round created.
     labels: std::collections::BTreeMap<u32, u32>,
     #[cfg(test)]
@@ -102,6 +104,7 @@ impl Importer {
             idents: self.idents,
             globals: self.globals,
             export_vars: self.export_vars.unwrap_or_default(),
+            joined_statements: 0,
             labels: Default::default(),
             #[cfg(test)]
             identifier_lookups: self.identifier_lookups,
@@ -576,6 +579,7 @@ fn import_with_facts(arena: &LamArena, root: Lam, has_binder: &[u8], reachable: 
         idents: importer.idents,
         globals: importer.globals,
         export_vars: importer.export_vars.unwrap_or_default(),
+        joined_statements: arena.joined_statements(),
         labels: Default::default(),
         #[cfg(test)]
         identifier_lookups: importer.identifier_lookups,

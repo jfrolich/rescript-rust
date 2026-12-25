@@ -114,3 +114,8 @@ tests/js_output_parity/fixtures/external_of_unit_in_an_interface
 tests/js_output_parity/fixtures/compile_order.res	
 tests/js_output_parity/fixtures/reserved_names.res	
 tests/js_output_parity/fixtures/called_function_literal.res	
+tests/js_output_parity/fixtures/last_loops_two.res	
+tests/js_output_parity/fixtures/last_loops_three.res	
+tests/js_output_parity/fixtures/last_loops_and_expression.res	
+tests/js_output_parity/fixtures/last_loops_in_try.res	
+tests/js_output_parity/fixtures/nullable_arguments.res	

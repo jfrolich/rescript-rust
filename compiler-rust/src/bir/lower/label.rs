@@ -64,6 +64,8 @@ enum Kind {
     Fixed,
     Forward,
     Group,
+    /// Two statements that end the program: groups of their own in OCaml.
+    Joined,
     If,
     Short,
     Switch,
@@ -173,7 +175,7 @@ impl Schedule {
     /// O(1): select the continuation of an immediate operand.
     fn child_class(kind: Kind, index: usize, len: usize, requested: usize, actual: usize) -> usize {
         match kind {
-            Kind::Forward | Kind::Group if index + 1 == len => requested,
+            Kind::Forward | Kind::Group | Kind::Joined if index + 1 == len => requested,
             // The body of a static catch and its handlers assign one result
             // (compiler/core/lam_compile.ml:1216-1256).
             Kind::Switch if index == 0 => actual,
@@ -364,6 +366,13 @@ impl Schedule {
                     work.push(Work::new(b, b.class as usize, false));
                 }
                 work.push(Work::reset(0));
+            } else if step.kind == Kind::Joined {
+                for i in (0..len).rev() {
+                    let b = self.edges[start + i];
+                    let k = Self::child_class(step.kind, i, len, c, b.class as usize);
+                    work.push(Work::new(b, k, false));
+                    work.push(Work::reset(0));
+                }
             } else {
                 for i in (0..len).rev() {
                     let b = self.edges[start + i];
@@ -380,6 +389,27 @@ impl Schedule {
 }
 
 impl<B: super::js_stmt::JsStmt> State<'_, B> {
+    /// The top-level group `first` is entered, with the rest `second`. The
+    /// last one can be statements joined to one group
+    /// (`lam_compile_main::join_last_expressions`). O(1).
+    pub(super) fn enter_last_statements(&mut self, first: NodeId, second: NodeId) {
+        if self.joined_statements != 0 && matches!(self.source.view(second), View::Prim { .. }) {
+            self.joined = Some((first, self.joined_statements));
+        }
+    }
+
+    /// Whether `node`, with the rest `second`, joins two statements: each has
+    /// its own label counter (compiler/core/lam_compile_main.ml:53-63). O(1).
+    fn enter_joined(&mut self, node: NodeId, second: NodeId) -> bool {
+        match self.joined {
+            Some((joined, left)) if joined == node => {
+                self.joined = (left > 1).then_some((second, left - 1));
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// O(1): capture a source control event before its one lowering visit.
     pub(super) fn label_enter(&mut self, cx: Cx, node: NodeId) {
         let group_body = match self.source.view(node) {
@@ -391,7 +421,14 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         let group = self.next_group == Some(node);
         if group {
             self.next_group = group_body;
+            if let View::Seq { first, second } = self.source.view(node) {
+                self.enter_last_statements(first, second);
+            }
         }
+        let joined = match self.source.view(node) {
+            View::Seq { second, .. } => self.enter_joined(node, second),
+            _ => false,
+        };
         let kind = match self.source.view(node) {
             View::If { .. } => Kind::If,
             View::Prim { primitive, .. }
@@ -403,6 +440,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             {
                 Kind::Short
             }
+            View::Seq { .. } if joined => Kind::Joined,
             View::Let { .. } | View::LetRec { .. } | View::Seq { .. } => {
                 if group {
                     Kind::Group

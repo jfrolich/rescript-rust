@@ -534,6 +534,10 @@ pub struct LamArena {
     /// Whether an `import(...)` primitive was ever added, as `has_assign`
     /// (see `lam_compile_main::awaited_units`).
     has_import: bool,
+    /// How many times two statements that end the program were joined: the
+    /// `Sequence` nodes at the head of the last group whose sides are groups of
+    /// their own in OCaml (see `lam_compile_main::join_last_expressions`).
+    joined_statements: u32,
 }
 
 /// A program: an arena and the root of its term.
@@ -590,6 +594,7 @@ impl LamArena {
             has_assign: false,
             has_loop_jumps: false,
             has_import: false,
+            joined_statements: 0,
         }
     }
 
@@ -608,6 +613,17 @@ impl LamArena {
     #[inline]
     pub fn may_import(&self) -> bool {
         self.has_import
+    }
+
+    /// Statements that end the program are joined to one more. O(1).
+    pub(crate) fn join_statements(&mut self, first: Lam, second: Lam) -> Lam {
+        self.joined_statements += 1;
+        self.seq_raw(first, second)
+    }
+
+    /// How many `Sequence` nodes `join_statements` made. O(1).
+    pub(crate) fn joined_statements(&self) -> u32 {
+        self.joined_statements
     }
 
     /// Number of nodes pushed so far, reachable or not.
