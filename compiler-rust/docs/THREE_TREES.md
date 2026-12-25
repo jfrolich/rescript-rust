@@ -1780,7 +1780,8 @@ Found while verifying, not in the list:
   `import.rs`: a `JFun` not lowered from a source `Fun`) had no `enter`.
 - G10 (found in review). **An expression built before the scope opened
   moves into the function.** Two of the three sites of G9 build a function
-  around expressions the caller lowered earlier: `apply_with_arity`
+  around expressions the caller lowered earlier: `apply_with_arity` (gone since:
+  a call has the arguments as written and is never expanded)
   (`bir/lower/call.rs`, the eta-expansion of a strictly pure partial
   application) returns `param => callee(remaining..., param)` with `callee`
   and `remaining` already built; `external_dispatch`
@@ -2327,7 +2328,7 @@ the comparison with the pass before the change.
   (`names_uncompared`): there is no oracle for it.
 - The parameters of a function the printer eta-reduces are not unnamed
   references (neither side names them).
-- Only `ApplyStatus::Na` reaches `apply_with_arity`; the other two build
+- (Gone with `ApplyStatus` and `apply_with_arity`.) Only `ApplyStatus::Na` reaches `apply_with_arity`; the other two build
   the call directly, so only `Na` reaches the adoption (pinned by
   `a_partial_application_whose_argument_reads_a_local_reaches_the_adoption`).
 - `Log::reserve_repeat` stays as a test helper, as every pool of the
@@ -2874,7 +2875,7 @@ interface, revisited".)
 | T6f (done, see "The opt-in printer on the builder") | `emit/build.rs` drives the builder: it walks the JS IR and calls constructors, then the seal; the node construction and the decisions of `walk.rs` that moved are deleted | `emit/build.rs`, `emit/walk.rs`, `emit/program.rs`, `emit/mod.rs` | T6e | T6g to T6j | 500, and 1,400 deleted |
 | T6g (the rules done, see "T6g: the rules on operands") | Taking a handle apart; `equal`; J-E1 to J-E4, J-E8 | `emit/rules_e.rs` | T6c | T6d to T6f, T6h | 600 |
 | T6h (done, see "T6h: the logical rules") | J-E5, J-E6, J-E7, J-E9, J-E10, J-M1 | `emit/rules_logic.rs` | T6g | T6i, T6j | 600 |
-| T6i | J-S1 to J-S5, J-M14 | `emit/rules_s.rs` | T6b, T6g | T6h, T6j | 500 |
+| T6i (done, see "T6i: the rules on statements") | J-S1 to J-S5, J-M14 | `emit/rules_s.rs` | T6b, T6g | T6h, T6j | 500 |
 | T6j | J-M0 to J-M13 | `emit/rules_m.rs` | T6g | T6h, T6i | 600 |
 | T6k to T6q | The interface, one group of files a slice: (k) the handle types and `prim.rs`, `prim_cmp.rs`, `prim_block.rs`; (l) `cond.rs`, `switch.rs`; (m) `ffi_args.rs`, `external.rs`, `args.rs`, `call.rs`; (n) `jsx.rs`, `variant.rs`, `untagged.rs`, `record.rs`, `konst.rs`; (o) `loops.rs`, `tail.rs`, `rec.rs`, `try_.rs`, `exit.rs`, `label.rs`, `assign.rs`, `import.rs`, `expr.rs`; (p) `out.rs`, `mod.rs`, `unit.rs`; (q) `export.rs`, `close.rs`, `scope.rs` | `bir/j/`, the files named | T6k first, then any order | each other, phases A and B | 600 each |
 | T6r | The interface for `names.rs` (the replay behind the statement interface of "(g)" point 2) and `globals.rs` (the decision in the replay's walk) | `bir/lower/names.rs`, `globals.rs` | T6q | phases A and B | 600 |
@@ -4916,7 +4917,7 @@ src/bir/lower`, 18 calls outside the trait):
 | --- | --- |
 | `qualified` | `mod.rs` `enter` (the global leaf); `call.rs` `finish_application` (an external callee) |
 | `copy_leaf` of a module member | `export.rs` `copy_replacement` |
-| `var` (the flag is already set: the mark writes the bit it has) | `args.rs` `evaluate_now`; `external.rs` `hold_external_receiver`, `compile_js_object_create` 3, `translate_scoped_global_value`; `ffi_args.rs` `hold_in_variable`; `call.rs` `apply_with_arity`; `jsx.rs` `jsx_callee`; `import.rs` `import_of_path`, `wrap_then_path` |
+| `var` (the flag is already set: the mark writes the bit it has) | `args.rs` `evaluate_now`; `external.rs` `hold_external_receiver`, `compile_js_object_create` 3, `translate_scoped_global_value`; `ffi_args.rs` `hold_in_variable`; `jsx.rs` `jsx_callee`; `import.rs` `import_of_path`, `wrap_then_path` |
 | a node that is not a leaf | `rec.rs` `recursive_dummy` (an array or an object); `args.rs` `evaluate_now` and `ffi_args.rs` `hold_external_arg` (a `refill`); `konst.rs` `strict` (a constant) |
 
 None can be reached with the flag missing: at each site the mark is
@@ -4964,7 +4965,7 @@ later slice, and the others the row leaves:
 
 | File, function | The call | Because | Removed by |
 | --- | --- | --- | --- |
-| `call.rs` `finish_application` | `B::from_node(value)` | `call_node` and `apply_with_arity` give rows | T6x-d |
+| `call.rs` `finish_application` | `B::from_node(value)` | `call_node` gives rows | T6x-d |
 | `cond.rs` `finish_if` | `B::node(test)` | the rows of 3.6 (`effect_conditional`, `return_conditional`, `assigning_conditional`) take a row | T6x-c3 |
 | `variant.rs` `bind_named_scrutinee` | `B::node(..)` twice | `Plan::value` holds a row | T6x-c3 |
 | `mod.rs` `enter` | `B::from_node(self.constant(value))` | `konst.rs::constant` gives a row | T6x-d |
@@ -9194,6 +9195,35 @@ ends in.
    `{e2 with ...}` (`js_exp_make.ml:1277`, `:1298`). The rule in use dropped it
    and is mended.
 
+#### T6i: the rules on statements
+
+`emit/rules_s.rs`: J-S1 (`exp_rule`), J-S2 (`block_rule`), J-S3 (`if_rule`,
+`if_head`), J-S4 (`switch_rule`), J-S5 (`unnest_rule`) and J-M14 (`effect_rule`,
+`effect_value`).
+
+1. *J-S3 has a head that reads the ends of a branch and a tail that reads all of
+   it.* The head is generic over where the branches are (`Runs`): lists in flight
+   here, runs of the statement stack in the lowering. The branch behind a guard is
+   given back where it was. Its statements are looked at once, for empty blocks.
+2. *An `if` that joins the one around it hands its lists on unread.* Their empty
+   blocks went when it was made and its row holds their flags, so `n` ifs that
+   join around `m` statements cost `n + m`. OCaml, and the rule in use, look for
+   empty blocks again at each of them. Where both have an `else`, the one around
+   compares its own with that of the inner `if`: at most the statements of its own,
+   which goes when they are equal.
+3. *Statements are equal as in OCaml's `eq_statement`*
+   (`js_analyzer.ml:309`): a declaration, a loop, an `if`, a `throw` and a
+   `continue` are unequal to themselves. Labels are compared by id; two loops have
+   two ids.
+4. *An `if` whose first branch is empty joins as OCaml's does*
+   (`js_stmt_make.ml:324`). The rule in use keeps it apart. No difference in
+   output: J-S3 turns such an `if` over, so none is ever given to it.
+5. *`Builder::switch` does not normalise; the lowering calls `switch_rule`*, which
+   takes the clauses as an iterator it can read twice.
+6. *A unit pair gives its location to the store in it* (`effect_value`), as the
+   rule in use does. Nothing can give a sequence a location yet
+   (`Builder::locate` refuses it); source maps in the builder decide on it.
+
 #### T6: forms where OCaml's program does not run
 
 OCaml's text is the reference except here: for these it is no JavaScript, or it
@@ -9469,6 +9499,11 @@ without a decision of its own; a difference that is in neither list is a defect.
    let f = n => for i in sql`p${{use(1); num()}}q` to n { use(i) }
    ```
 
+In 8 to 11 OCaml's program computes another value than the source, but for the
+`int` of 10. The new side and the compiler in use agree, and compute the source's
+but for the inline records of 8
+(`where_ocaml_computes_another_value_the_source_s_is_kept`).
+
 8. *A field of a record that was coerced to a type with its fields in another
    order.* A coercion moves nothing, so in JavaScript a field is what has its
    name. OCaml reads a literal it can see, and a local record it takes apart,
@@ -9498,6 +9533,35 @@ without a decision of its own; a difference that is in neither list is a defect.
    type w = A({b: int, a: int}) | C(int)
    let g = (x, y) => { let r: v = A({a: x, b: y}); switch (r :> w) { | A({b}) => b | C(n) => n } }
    ```
+9. *A sum of floats whose integer literals overflow.* OCaml adds the literals as
+   `int32` (`js_exp_make.ml:1598-1618`): -2147483648 for the first, `x +
+   -2147483648` for the second. Ours adds only what does not overflow, and writes
+   `2147483647 + 1` and `x + 2147483647 + 1`.
+
+   ```rescript
+   let a = Int.toFloat(2147483647) +. Int.toFloat(1)
+   let b = x => x +. Int.toFloat(2147483647) +. Int.toFloat(1)
+   ```
+10. *The smallest integer behind `+`.* OCaml writes `x + -k` as `x - k`
+    (`js_exp_make.ml:1601`), but -2147483648 is its own negation: it writes `x -
+    -2147483648`, which adds, and `x - -2147483648 | 0` for an `int`, which is
+    right after the wrap. Ours leaves a sign it cannot turn, and writes `x +
+    -2147483648` and `x + -2147483648 | 0`.
+
+    ```rescript
+    let a = x => x +. Int.toFloat(-2147483648)
+    let b = x => x + -2147483648
+    ```
+11. *A shift of constants by a count outside 0 to 31.* OCaml does not mask the
+    count (`lambda.ml:1067-1069`, `js_exp_make.ml:1657`) and writes 0 for the
+    first two and -1 for the third. Ours writes JavaScript's 2, -2147483648 and
+    -4.
+
+    ```rescript
+    let a = 1 << 33
+    let b = 1 << -1
+    let c = -8 >> 33
+    ```
 
 #### T6d: statements, functions, JSX and the program
 

@@ -16,7 +16,6 @@ fn equal_flattened_staticcatch_handlers_share_one_switch_body() {
             vec![Lambda::var(message)],
             ApInfo {
                 loc: LamLoc::NONE,
-                status: ApplyStatus::Na,
             },
         )),
         Box::new(Lambda::var(message)),
@@ -95,7 +94,6 @@ fn staticcatch_trywith_return_keeps_bound_exit_effects_outside_try_like_ocaml() 
                     ap_args: vec![],
                     ap_info: ApInfo {
                         loc: LamLoc::NONE,
-                        status: ApplyStatus::Na,
                     },
                 }))],
             )),
@@ -108,14 +106,13 @@ fn staticcatch_trywith_return_keeps_bound_exit_effects_outside_try_like_ocaml() 
             ap_args: vec![],
             ap_info: ApInfo {
                 loc: LamLoc::NONE,
-                status: ApplyStatus::Na,
             },
         }))),
     ));
 
     expect_dump!(
         dump::block(&compiler.j, &block),
-        "let[Variable] val; Try{Exp(Eq(val, Call(x; )))} catch(exn){Return(1)}; Return(Call(g; ))"
+        "let[Variable] val; Try{Exp(Eq(val, Call[Na](x; )))} catch(exn){Return(1)}; Return(Call[Na](g; ))"
     );
 }
 
@@ -142,7 +139,6 @@ fn staticcatch_trywith_tail_loop_keeps_bound_exit_effects_outside_try_like_ocaml
                                 ap_args: vec![Lambda::var(acc)],
                                 ap_info: ApInfo {
                                     loc: LamLoc::NONE,
-                                    status: ApplyStatus::Na,
                                 },
                             }))],
                         )),
@@ -155,7 +151,6 @@ fn staticcatch_trywith_tail_loop_keeps_bound_exit_effects_outside_try_like_ocaml
                         ap_args: vec![Lambda::var(next_acc)],
                         ap_info: ApInfo {
                             loc: LamLoc::NONE,
-                            status: ApplyStatus::Na,
                         },
                     }))),
                 ),
@@ -253,7 +248,6 @@ fn nested_wrapped_staticcatch_trywith_tail_loops_lower_like_gpr_1701() {
                                                     ap_args: vec![Lambda::var(inc)],
                                                     ap_info: ApInfo {
                                                         loc: LamLoc::NONE,
-                                                        status: ApplyStatus::Na,
                                                     },
                                                 }))],
                                             )),
@@ -295,7 +289,6 @@ fn nested_wrapped_staticcatch_trywith_tail_loops_lower_like_gpr_1701() {
                                                             )],
                                                             ap_info: ApInfo {
                                                                 loc: LamLoc::NONE,
-                                                                status: ApplyStatus::Na,
                                                             },
                                                         })),
                                                         Lambda::LstaticRaise(3, vec![]),
@@ -315,7 +308,6 @@ fn nested_wrapped_staticcatch_trywith_tail_loops_lower_like_gpr_1701() {
                                             ap_args: vec![cons],
                                             ap_info: ApInfo {
                                                 loc: LamLoc::NONE,
-                                                status: ApplyStatus::Na,
                                             },
                                         }))),
                                     ),
@@ -327,7 +319,6 @@ fn nested_wrapped_staticcatch_trywith_tail_loops_lower_like_gpr_1701() {
                             ap_args: vec![Lambda::const_(Constant::int(0))],
                             ap_info: ApInfo {
                                 loc: LamLoc::NONE,
-                                status: ApplyStatus::Na,
                             },
                         })),
                     ),
@@ -558,7 +549,6 @@ fn nested_staticcatch_switch_forwarders_keep_collapsed_shared_return_like_gpr_36
                 vec![Lambda::const_(Constant::int(0))],
                 ApInfo {
                     loc: LamLoc::NONE,
-                    status: ApplyStatus::Uncurry,
                 },
             ),
         )),
@@ -689,7 +679,6 @@ fn return_staticcatchs_keep_plain_handlers_inline_across_multiple_exit_sites() {
             vec![Lambda::var(kind)],
             ApInfo {
                 loc: LamLoc::NONE,
-                status: ApplyStatus::Na,
             },
         )),
     ));

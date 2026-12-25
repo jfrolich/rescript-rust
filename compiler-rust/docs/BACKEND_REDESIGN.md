@@ -229,8 +229,6 @@ whole-term traversals. Every pass reads and appends to the one `LamArena`;
 | 7 | `collect_info` | 1 | | | |
 | 8 | `simplify_alias` | 2 | | | P3 |
 | 9 | `deep_flatten` | 1 | | | P1 |
-| 10 | `collect_info` | 1 | | | |
-| 11 | `alpha_conversion` | 1 | term, arities | term, fresh ids | see P4 |
 | 12 | `simplify_exits` | 2 | | | P2 |
 | 13 | `collect_info` | 1 | | | |
 | 14 | `simplify_alias` | 2 | | | P3 |
@@ -240,9 +238,8 @@ whole-term traversals. Every pass reads and appends to the one `LamArena`;
 | 18 | `guard_raises` | 1 | term | term | `if a then raise e else c` becomes a guard followed by `c` |
 | 19 | `handle_exports` | spine | term, `meta` | term, export list | see P7 |
 
-About 25 whole-term walks, five of which only refill `ident_tbl`. OCaml's
-second `alpha_conversion` is not run (it rewrote nothing in 3,355 modules, as
-the comment in `simplify_in_arena` records).
+About 23 whole-term walks, four of which only refill `ident_tbl`. Rows 10 and 11
+were `alpha_conversion` and its `collect_info`, which are gone.
 
 Smart constructors (`LamArena::prim`, `if_`, `seq`, `switch_with`,
 `string_switch_with`, `apply`) fold at construction; `let_` and the others
@@ -301,13 +298,9 @@ Reads `ident_tbl` as collected before the pass.
   binder of the copied body (`rewrite_bounded_vars`).
 - In JSX preserve mode a JSX tag that is a module field is left alone.
 
-**P4 `alpha_conversion`** (`lam_pass_alpha_conversion.rs`:
-`populate_apply_info`, `transform_under_supply`). From the arity of the
-callee (`lam_pass_collect::get_arity_with_external_arity`): a full
-application is marked `InferFull` (it prints as a direct call instead of a
-curried helper call), an over-application is split in two calls, an
-under-application becomes a closure with fresh `param` identifiers, and
-operands that are not safe to share get `partial_arg` temporaries.
+**P4** was `alpha_conversion`, which marked, split or wrapped a call by the
+arity of its callee. OCaml deleted it, and so did we: a call is lowered with
+its arguments as written, and the arity decides its call information there.
 
 **P5 `simplify_lets`** (`lam_pass_lets_dce.rs`: `collect_occurs`, `count`,
 `LetsState::simplif`, `simplif_alias`). Counts uses, then: an unused `Alias`
@@ -378,7 +371,7 @@ Before `compile_expr`, on the simplified Lambda:
 | Variant and untagged-variant tests (`typeof`, `Array.isArray`, tag reads) | `untagged_dispatch.rs`, `Sw::untagged_plan` |
 | Each primitive's JS: operator, `\| 0`, helper call, division checks | `lam_compile_primitive.rs`, `js_exp_make.rs`, `int32_div_expr`, `runtime_call_expr` |
 | Folding in JS smart constructors (constant conditions, `!`, string append, sequences) | `js_ir/build.rs` (`exp`, `stmt`), `js_exp_make.rs` |
-| Call form: direct call or curried helper by arity; method calls; `new`; spread; externals | `compile_apply_call`, `apply_with_arity`, `compile_external_field_apply`, `lam_compile_external.rs`, `lam_compile_arguments.rs` |
+| Call form: one call with the arguments as written; method calls; `new`; spread; externals | `compile_apply_call`, `compile_external_field_apply`, `lam_compile_external.rs`, `lam_compile_arguments.rs` |
 | Reading a field of another module: inlined constant or `M.x` | `resolve_cmj_module_field_*` |
 | Loops, labels (`loop_N`, numbered per top-level group), labelled `break` inside a `switch` | `compile_for_loop`, `compile_for_of`, `ensure_current_loop_label`, `switch_depth` |
 | `let rec` of non-functions: dummy objects updated in place | `compile_recursive_binding`, `recursive_dummy_object_expr` |
@@ -488,7 +481,7 @@ A dependent module reads, through `ModulePathResolver` and the caches in
 
 | Datum | Type | Produced by | Read by |
 | --- | --- | --- | --- |
-| Arity of each export | `CmjExportArity` (`Single(Arity)` or `Submodule(Vec<Arity>)`) | `lam_compile_main::cmj_export_arities` from `LamStats` after simplification | `get_arity_with_external_arity` in passes 2, 4, 7, 10, 11, 13; `apply_with_arity` in `lam_compile.rs` |
+| Arity of each export | `CmjExportArity` (`Single(Arity)` or `Submodule(Vec<Arity>)`) | `lam_compile_main::cmj_export_arities` from `LamStats` after simplification | `get_arity_with_external_arity` in passes 2, 4, 7, 10, 11, 13; `call_info_of_apply` in `lam_compile.rs` |
 | Constant exports | `CmjExportConstant` (`true`, `false`, `null`, `undefined`) | `collect_cmj_export_constants_from_simplified_lambda` | `resolve_cmj_module_field_*` when compiling a field read |
 | Closed lambdas of exports (only with cross-module inlining, off by default) | `CmjExportLambdas`: a map from name to a boxed `Lambda` tree plus a location table | `collect_cmj_export_lambdas_from_simplified_lambda` (`safe_to_inline`, closed, `@inline` or functor or small) | `simplify_alias` through `ExternalInlineResolver`, imported with `LamArena::import` |
 | Purity | `is_pure` | `module_side_effect_reason` and the purity of imports | `required_module_side_effect_reason`, which decides whether an otherwise unused import is kept |
@@ -514,7 +507,6 @@ bucket order matters only for such ties.
 | Let regrouping and let kinds | `deep_flatten`, `refine_let` | pass rules, rounds 1, 3, 4 |
 | Exit inlining | `simplify_exits` | pass rules, rounds 1, 5, 7 |
 | Field folding, boolean folding, inlining, beta reduction | `simplify_alias`, `lam_beta_reduce` | pass rules, rounds 2, 3, 5 |
-| Uncurrying by arity | `alpha_conversion` | pass rule, round 4 |
 | Binding removal and substitution, string folding | `simplify_lets` | pass rules, round 6 |
 | Scalar replacement | `lam_pass_sroa` | pass rule, round 6 |
 | Guard raises, export rebinding, flat aliases | `guard_raises`, `handle_exports`, `add_flat_make_aliases` | round 7 |
@@ -604,7 +596,7 @@ Level L opcodes (one per `lambda::arena::Node` variant, same operands):
 | `Var` | `VarId` | |
 | `Global` | module index in `imports` | |
 | `Const` | `ConstId` | |
-| `Apply` | callee, args `ListId`, apply-info index | status (`InferFull`, ...) |
+| `Apply` | callee, args `ListId`, apply-info index | location |
 | `Fun` | body, `FuncId` | arity |
 | `Let` | `VarId`, value, body | kind (`Strict`, `Alias`, `StrictOpt`, `Variable`), `DEAD` bit |
 | `LetRec` | first `VarId` of a run, values `ListId`, body | count |
@@ -796,7 +788,7 @@ binding, in the order of a traversal that has not happened yet.
 `bir/l/arity.rs` therefore reproduces each `collect_info` as one ordered
 walk over a dense table carried between walks; it costs the nodes of the
 unit plus the tail of each bound function and exported value. The alias
-round does not read arities; the round that ports `alpha_conversion` does.
+round does not read arities; the lowering of a call does.
 This is the second exception, after the exit count of S4.3, to the goal of
 no recollection.
 
@@ -935,7 +927,6 @@ later).
 | 4 | `simplify_exits` runs at three fixed points and counts raises at the start of each. A handler that shrank, or lost a raise, between two runs is inlined by the later run. | R. Three rounds (1, 5, 7). S4.3 disproves the structural-count equality: raises in unused handlers count in Bir but not in the legacy query. The round takes an ordered count before editing and the shadow stage compares it directly with the legacy count. |
 | 5 | `simplify_lets` decides on a count taken once, with its own rules (B.4, invariant 2 and 3; uses inside dead bindings do not count). | R for the position (one round, 6). P for the count: the maintained count after dead bindings were released equals `collect_occurs`'s, because `release` cascades exactly along `count`'s rule "the value is counted only if the binding is used or strict". The applied-function case (`no_names_beta_reduce` inside `count`) is handled by reducing those applications at the start of round 6, before any decision reads a count. The harness checks the equality directly: in checking builds `collect_occurs` is run on an exported copy and compared with `uses`. Amended in S4.1: marking a binding dead the moment its last use disappears is wrong before round 6. An unused pure binding still has its size (`size_upto` in the inlining tests), its place in a `let` spine (`deep_flatten`) and its node in the Lambda the diagnostic comparison prints after each round. So deaths are deferred while an engine exists (`Bir::defer_deaths`) and `Engine::resume_deaths` at the start of round 6 marks every unused pure binding, cascading, in one scan of the variable table. Open for S4.7: the arena's test is "unused and `PURE`" for every `let` kind, while `simplify_lets` drops an unused `Alias` or `StrictOpt` binding whatever its value and keeps an unused `Strict` one unless `no_side_effects`; `PURE` implies `no_side_effects` but is not equal to it. |
 | 6 | `deep_flatten` runs three times, between the inlining sweeps. | R. Rounds 1, 3, 4 include its rules. |
-| 7 | `alpha_conversion` runs once, after the second inlining sweep, with arities as known then. | R. Round 4. |
 | 8 | `sroa` after `simplify_lets`, `guard_raises` last, `handle_exports` after everything. | R. Rounds 6 and 7. |
 | 9 | Fresh identifiers are numbered in the order passes create them, and the number orders same-named identifiers in the printer's reservation (A.7, point c). | S. See E.3: `order` is assigned at creation, and because rounds sweep in today's traversal order the creation order within a round is today's. A measurement in S1 decides whether the dependence can be replaced by a canonical order. |
 | 10 | Level J: flatten, shadow renaming, tail-call inline, record rest, substitution and dead marks, shake, in that order. | R for tail-call inline before block-field substitution before dead marks before shake. P for flatten: it is a normalising rule (statement lists are built flat); amended (S3 specification): not during lowering, where a block statement hides a trailing `return` from the rules of `S.if_`; lists are flattened once a unit is lowered (BACKEND_LOWERING.md 1.3). P for dead marks: `uses == 0` and `PURE` are maintained, and `mark_dead_code` is their fixpoint. Shadow renaming moves to naming. |
@@ -996,7 +987,7 @@ Level L rounds replace `simplify_in_arena`. "Sweeps" compares with A.4.
 | 1 | `deep_flatten`; then exits (`subst_helper`) | flatten: `Order::Stateful`, explicit `aux`/`flatten` continuations; exits: `Order::Stateful`, handler before body | flatten: no `Let` or `LetRec`; exits: no `Catch` |
 | 2 | `simplify_alias` | `Order::Stateful` (S4.4): a conditional is rewritten before the kept branch is visited, the arguments of an application before the decision, a field after its operand, an inlined body again with a nesting count | no application, primitive, conditional or string switch |
 | 3 | `deep_flatten`, then `simplify_alias` | two sweeps | |
-| 4 | `deep_flatten`, then `alpha_conversion` | two sweeps | flatten: no `Let` whose value is a `Let`, `Seq`, `LetRec` or named block |
+| 4 | `deep_flatten` | one sweep | flatten: no `Let` whose value is a `Let`, `Seq`, `LetRec` or named block |
 | 5 | exits, then `simplify_alias` | two sweeps | exits: no `Catch` |
 | 6 | `simplify_lets`, `sroa` | `simplif`'s recursion | sroa: no mutable block |
 | 7 | exits, `guard_raises`, `handle_exports`, flat `make` aliases | exits: stateful; guard raises: pre-order; exports: spine | exits: no `Catch` |
@@ -1043,7 +1034,6 @@ Level J rounds replace the JS passes:
 | `simplify_alias` field, option, boolean cases | `bir/l/alias.rs`: `field`, `unwrap_some`, `if_`, `truth`, `nullable`, `str_switch`, the JSX-preserve arm of `prim` | pass, rounds 2, 3, 5; first call checked in S4.4 |
 | `simplify_alias` inlining, `lam_beta_reduce` | `bir/l/alias.rs`: `apply`, `apply_known`, `inline`; `bir/l/beta.rs`: `simple`, `reduce`, `copy` and the analyses | pass, rounds 2, 3, 5; first call checked in S4.4 |
 | `collect_info`'s arities | `bir/l/arity.rs`: one ordered walk per legacy collection | explicit pass (B.4) |
-| `alpha_conversion`, `transform_under_supply` | `uncurry_apply` | pass, round 4 |
 | `simplify_lets` | `drop_let`, `subst_alias`, `reduce_applied_fun`, `fold_string_add` | pass, round 6 |
 | `lam_pass_sroa` | `scalarise_block` | pass, round 6 |
 | `guard_raises` | `guard_raise` | pass, round 7 |

@@ -1102,7 +1102,6 @@ mod tests {
                         &[use_],
                         crate::lambda::ApInfo {
                             loc: LamLoc::NONE,
-                            status: crate::lambda::ApplyStatus::Uncurry,
                         },
                     )
                 }

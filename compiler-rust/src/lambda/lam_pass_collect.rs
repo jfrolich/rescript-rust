@@ -85,8 +85,18 @@ fn alias_ident_or_global(meta: &mut LamStats, k: Ident, v: &Ident, v_kind: IdKin
     }
 }
 
+/// The arities of callees that were found before, so that a call of a call reads
+/// no node twice.
+pub(crate) type KnownArities = ahash::AHashMap<Lam, Arity>;
+
 /// `Lam_arity_analysis.get_arity` (lam_arity_analysis.ml:38-132).
-fn get_arity_impl<F>(a: &LamArena, ident_tbl: &IdentTable, lam: Lam, external: &mut F) -> Arity
+fn get_arity_impl<F>(
+    a: &LamArena,
+    ident_tbl: &IdentTable,
+    known: &KnownArities,
+    lam: Lam,
+    external: &mut F,
+) -> Arity
 where
     F: FnMut(&Ident, &str) -> Option<ExternalArityInfo>,
 {
@@ -98,7 +108,7 @@ where
         },
         Node::Const(_) => Arity::non_function(),
         Node::Let { body, .. } | Node::LetRec { body, .. } => {
-            get_arity_impl(a, ident_tbl, body, external)
+            get_arity_impl(a, ident_tbl, known, body, external)
         }
         Node::Prim { .. } => {
             let (primitive, args, _) = a.as_prim(lam).expect("checked primitive");
@@ -141,7 +151,11 @@ where
         }
         Node::GlobalModule(_) => Arity::na(),
         // lam_arity_analysis.ml:88-105
-        Node::Apply { func, args, .. } => match get_arity_impl(a, ident_tbl, func, external) {
+        Node::Apply { func, args, .. } => match known
+            .get(&func)
+            .cloned()
+            .unwrap_or_else(|| get_arity_impl(a, ident_tbl, known, func, external))
+        {
             Arity::Na => Arity::na(),
             Arity::Info {
                 mut arities,
@@ -175,7 +189,7 @@ where
         },
         // lam_arity_analysis.ml:106
         Node::Function { body, info } => {
-            get_arity_impl(a, ident_tbl, body, external).merge(a.func_payload(info).arity)
+            get_arity_impl(a, ident_tbl, known, body, external).merge(a.func_payload(info).arity)
         }
         // lam_arity_analysis.ml:107-122: the fail action comes first.
         Node::Switch { actions, info, .. } => {
@@ -186,7 +200,7 @@ where
                 .chain(acts.consts.iter().copied())
                 .chain(acts.blocks.iter().copied())
                 .collect();
-            all_lambdas(a, ident_tbl, &all, external)
+            all_lambdas(a, ident_tbl, known, &all, external)
         }
         // lam_arity_analysis.ml:123-126: the default comes first.
         Node::StringSwitch { actions, info, .. } => {
@@ -195,20 +209,20 @@ where
             let n = p.n_cases();
             let all: smallvec::SmallVec<[Lam; 8]> =
                 acts[n..].iter().chain(acts[..n].iter()).copied().collect();
-            all_lambdas(a, ident_tbl, &all, external)
+            all_lambdas(a, ident_tbl, known, &all, external)
         }
         // lam_arity_analysis.ml:127
-        Node::StaticCatch { handler, .. } => get_arity_impl(a, ident_tbl, handler, external),
+        Node::StaticCatch { handler, .. } => get_arity_impl(a, ident_tbl, known, handler, external),
         // lam_arity_analysis.ml:128
         Node::TryWith { body, handler, .. } => {
-            all_lambdas(a, ident_tbl, &[body, handler], external)
+            all_lambdas(a, ident_tbl, known, &[body, handler], external)
         }
         // lam_arity_analysis.ml: `Ltryfinally (body, _) -> get_arity meta body`
-        Node::TryFinally { body, .. } => get_arity_impl(a, ident_tbl, body, external),
+        Node::TryFinally { body, .. } => get_arity_impl(a, ident_tbl, known, body, external),
         // lam_arity_analysis.ml:129
-        Node::If { then_, else_, .. } => all_lambdas(a, ident_tbl, &[then_, else_], external),
+        Node::If { then_, else_, .. } => all_lambdas(a, ident_tbl, known, &[then_, else_], external),
         // lam_arity_analysis.ml:130
-        Node::Sequence(_, second) => get_arity_impl(a, ident_tbl, second, external),
+        Node::Sequence(_, second) => get_arity_impl(a, ident_tbl, known, second, external),
         // lam_arity_analysis.ml:131
         Node::StaticRaise { .. } => Arity::na(),
         // lam_arity_analysis.ml:132
@@ -223,19 +237,25 @@ where
 }
 
 /// `Lam_arity_analysis.all_lambdas` (lam_arity_analysis.ml:134-149).
-fn all_lambdas<F>(a: &LamArena, ident_tbl: &IdentTable, xs: &[Lam], external: &mut F) -> Arity
+fn all_lambdas<F>(
+    a: &LamArena,
+    ident_tbl: &IdentTable,
+    known: &KnownArities,
+    xs: &[Lam],
+    external: &mut F,
+) -> Arity
 where
     F: FnMut(&Ident, &str) -> Option<ExternalArityInfo>,
 {
     let Some((y, ys)) = xs.split_first() else {
         return Arity::na();
     };
-    let mut acc = get_arity_impl(a, ident_tbl, *y, external);
+    let mut acc = get_arity_impl(a, ident_tbl, known, *y, external);
     for x in ys {
         let Arity::Info { arities, variadic } = acc else {
             return Arity::na();
         };
-        match get_arity_impl(a, ident_tbl, *x, external) {
+        match get_arity_impl(a, ident_tbl, known, *x, external) {
             Arity::Na => return Arity::na(),
             Arity::Info {
                 arities: ya,
@@ -247,10 +267,12 @@ where
 }
 
 /// `Lam_arity_analysis.get_arity` of `lam`. Cost: the tail of `lam`, one step
-/// per node, and one question per export of another module in it.
+/// per node down to the callees in `known`, and one question per export of
+/// another module in it.
 pub(crate) fn get_arity(
     a: &LamArena,
     ident_tbl: &IdentTable,
+    known: &KnownArities,
     lam: Lam,
     query: Query,
     external: &mut ExternalArityResolver<'_>,
@@ -259,7 +281,7 @@ pub(crate) fn get_arity(
         Query::Ask => external.ask(module, field),
         Query::Read => external.read(module, field),
     };
-    get_arity_impl(a, ident_tbl, lam, &mut lookup)
+    get_arity_impl(a, ident_tbl, known, lam, &mut lookup)
 }
 
 struct Collector<'m, 'r, 's> {
@@ -270,7 +292,7 @@ struct Collector<'m, 'r, 's> {
 
 impl Collector<'_, '_, '_> {
     fn arity(&mut self, a: &LamArena, lam: Lam) -> Arity {
-        get_arity(a, &self.meta.ident_tbl, lam, self.query, self.external)
+        get_arity(a, &self.meta.ident_tbl, &KnownArities::new(), lam, self.query, self.external)
     }
 
     /// `Lam_pass_collect.annotate` (lam_pass_collect.ml:34-37).

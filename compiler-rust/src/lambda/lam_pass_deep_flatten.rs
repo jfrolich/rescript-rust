@@ -347,7 +347,7 @@ fn aux(a: &mut LamArena, lam: Lam, pass: &mut Pass<'_>) -> Lam {
 pub(crate) mod shapes {
     use super::*;
     use crate::lambda::lam_constant::Constant;
-    use crate::lambda::{ApInfo, ApplyStatus, FunctionAttribute};
+    use crate::lambda::{ApInfo, FunctionAttribute};
 
     /// What a value of a group may mention: nothing, itself, a sibling, the
     /// member of the enclosing group, or that member as the head of a
@@ -361,7 +361,7 @@ pub(crate) mod shapes {
 
     fn call(a: &mut LamArena, function: Ident) -> Lam {
         let function = a.var(function);
-        let info = ApInfo { status: ApplyStatus::Uncurry, loc: LamLoc::NONE };
+        let info = ApInfo { loc: LamLoc::NONE };
         a.apply_raw(function, &[], info)
     }
 

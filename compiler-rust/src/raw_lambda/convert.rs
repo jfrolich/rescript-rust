@@ -25,7 +25,7 @@ use crate::lambda::lam_constant::{
 use crate::lambda::lam_primitive::{ExternalModuleName, ImportSource, Mutable};
 use crate::lambda::lam_tag_info::{SparseFields, TagInfo};
 use crate::lambda::{
-    ApInfo, ApplyStatus, FieldDbgInfo, FunctionAttribute, InlineAttribute, Primitive,
+    ApInfo, FieldDbgInfo, FunctionAttribute, InlineAttribute, Primitive,
     SetFieldDbgInfo,
 };
 use crate::location::Location;
@@ -3762,7 +3762,6 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                     &[arg],
                     ApInfo {
                         loc: this.lam_loc(loc),
-                        status: ApplyStatus::Na,
                     },
                 ),
             );
@@ -4135,7 +4134,6 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                     )],
                     ApInfo {
                         loc: self.lam_loc(loc),
-                        status: ApplyStatus::Na,
                     },
                 );
                 self.apply_coercion_raw(loc, LetKind::Strict, cc, apply)
@@ -6071,7 +6069,6 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                 args,
                 ApInfo {
                     loc,
-                    status: ApplyStatus::Na,
                 },
             )
         }

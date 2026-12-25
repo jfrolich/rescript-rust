@@ -11,7 +11,7 @@ use crate::parser::ast::{
 use crate::tc::pattern::*;
 #[cfg(test)]
 use crate::tc::steps;
-use crate::types::typecore::untype_constant;
+use crate::types::typecore::{parse_bigint_literal, untype_constant};
 use crate::types::typedtree::Constant;
 
 /// `optional_field_state` (28).
@@ -182,9 +182,8 @@ fn constant(host: &impl Host, arena: &ParseArena, at: u32) -> crate::parser::ast
         PatConstant::String(text) => Constant::String(host.text(text).to_owned()),
         PatConstant::Float(text) => Constant::Float(host.text(text).to_owned()),
         PatConstant::Bigint(text) => {
-            let text = host.text(text);
-            let digits = text.strip_prefix('-');
-            Constant::BigInt(digits.is_none(), digits.unwrap_or(text).to_owned())
+            let (positive, digits) = parse_bigint_literal(host.text(text));
+            Constant::BigInt(positive, digits)
         }
     };
     untype_constant(&constant, arena)

@@ -795,16 +795,6 @@ impl KeyEncode for crate::lambda::lam_tag_info::TagInfo {
     }
 }
 
-impl KeyEncode for crate::lambda::ApplyStatus {
-    fn encode(&self, out: &mut KeyOut<'_>) {
-        match self {
-            Self::Na => out.tag(0),
-            Self::InferFull => out.tag(1),
-            Self::Uncurry => out.tag(2),
-        }
-    }
-}
-
 impl KeyEncode for crate::lambda::InlineAttribute {
     fn encode(&self, out: &mut KeyOut<'_>) {
         match self {

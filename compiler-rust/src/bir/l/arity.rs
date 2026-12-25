@@ -18,8 +18,8 @@
 //! Cost of one walk: the nodes of the unit, plus for each bound function and
 //! each exported binding the tail of its value (`get_arity` follows bodies,
 //! last sequence elements and every branch), as today. Size: one entry per
-//! variable. The alias round does not read arities; the round that ports
-//! `alpha_conversion` does.
+//! variable. The alias round does not read arities; the lowering of a call
+//! does.
 use crate::bir::engine::Engine;
 use crate::bir::*;
 use crate::lambda::lam_arity::Arity;
@@ -69,6 +69,7 @@ pub(crate) fn get_arity(
     known: Known<'_>,
     external: &mut External<'_>,
 ) -> Arity {
+    #[derive(Clone, Copy)]
     enum Task {
         Eval(NodeId),
         Merge(i32),
@@ -77,8 +78,9 @@ pub(crate) fn get_arity(
         Branch(NodeId),
         Join,
     }
-    let mut tasks = vec![Task::Eval(root)];
-    let mut values: Vec<Arity> = Vec::new();
+    // Room for a member of a module, or a call of one: nothing is allocated.
+    let mut tasks = smallvec::SmallVec::<[Task; 4]>::from_slice(&[Task::Eval(root)]);
+    let mut values = smallvec::SmallVec::<[Arity; 2]>::new();
     while let Some(task) = tasks.pop() {
         match task {
             // lam_arity_analysis.ml:106.
@@ -356,7 +358,7 @@ mod tests {
     use crate::lambda::arena::LamArena;
     use crate::lambda::lam_constant::Constant as C;
     use crate::lambda::lam_stats::{IdKind, LamStats};
-    use crate::lambda::{ApInfo, ApplyStatus, FunctionAttribute, LamLoc};
+    use crate::lambda::{ApInfo, FunctionAttribute, LamLoc};
 
     /// `let rec f = x => g(x) and g = (y, z) => 1`: `f` is visited first.
     /// The first collection knows nothing about `g` and records that `f`
@@ -371,7 +373,6 @@ mod tests {
         let vx = a.var(x);
         let info = ApInfo {
             loc: LamLoc::NONE,
-            status: ApplyStatus::Uncurry,
         };
         let call = a.apply_raw(vg, &[vx], info);
         let attr = FunctionAttribute::default;

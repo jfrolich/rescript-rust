@@ -29,7 +29,7 @@ use crate::lambda::lam_compat::{Comparison, FieldDbgInfo};
 use crate::lambda::lam_constant::{Constant as LambdaConstant, PointerInfo};
 use crate::lambda::lam_primitive::{Mutable, Primitive};
 use crate::lambda::{
-    ApInfo, Apply, ApplyStatus, FunctionAttribute, InlineAttribute, LFunction, Lambda, PrimInfo,
+    ApInfo, Apply, FunctionAttribute, InlineAttribute, LFunction, Lambda, PrimInfo,
     TagInfo,
 };
 use crate::name::Name;
@@ -3697,7 +3697,6 @@ fn decode_cmj_ap_info(value: &OcamlValue) -> Option<ApInfo> {
     value.as_block_opt()?;
     Some(ApInfo {
         loc: crate::lambda::LamLoc::NONE,
-        status: ApplyStatus::Na,
     })
 }
 
