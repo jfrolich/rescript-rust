@@ -40,7 +40,7 @@ pub(crate) fn apply_js_tailcall_inline_pass(
     tailcall_inline_program(&mut deps.program, assignable, twice);
     #[cfg(test)]
     if WITHOUT_DEAD.get() {
-        state_dead_effects(&mut deps.program);
+        state_dead_rests(&mut deps.program);
         empty_dead_declarations(&mut deps.program);
     }
     deps
@@ -54,16 +54,19 @@ thread_local! {
     pub(crate) static WITHOUT_DEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Make a dead declaration with an effect the statement of its value, also
-/// where the pass left the declaration. For the tests. One walk of the program.
+/// Make a dead record rest the statement of its value, also where the pass left
+/// the declaration: the record-rest pass takes its fields for declared then
+/// (THREE_TREES 11.4, "forms where OCaml's program does not run", 2). Every
+/// other dead value stays. For the tests. One walk of the program.
 #[cfg(test)]
-pub(crate) fn state_dead_effects(program: &mut Program) {
+pub(crate) fn state_dead_rests(program: &mut Program) {
     struct State;
     impl Mapper for State {
         fn statement(&mut self, j: &mut JsArena, stmt: Stmt) -> Stmt {
             if let StmtKind::Variable(v) = j.sk(stmt)
                 && j.var(v).ident_info.used_stats == UsedStats::DeadNonPure
                 && let Some(value) = j.var(v).value
+                && matches!(j.ek(value), ExprKind::RecordRest(..))
             {
                 return j.rekind_stmt(stmt, StmtKind::Exp(value));
             }

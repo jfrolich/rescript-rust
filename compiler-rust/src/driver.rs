@@ -572,6 +572,9 @@ where
     match &answer {
         Ok(Ok(_)) => log::debug!(target: "rescript_checker", "tc-checked {filename}"),
         Ok(Err(Stop::Error)) => log::debug!(target: "rescript_checker", "tc-refused {filename}"),
+        // Until the driver offers it again from its general form (10.26, decision
+        // 221) the unit takes the old road; the coverage has no line for it.
+        Ok(Err(Stop::General)) => log::debug!(target: "rescript_checker", "tc-general {filename}"),
         Ok(Err(Stop::Declined(reason))) => {
             log::debug!(target: "rescript_checker", "tc-declined {reason:?} {filename}");
         }

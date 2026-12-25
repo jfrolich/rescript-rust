@@ -1,7 +1,7 @@
 //! Shadow oracles. `lambda-bridge` (S2.2) checks the bridge; `lambda-norm`
 //! (S4.1) checks the normalising rules against `LamArena`'s constructors.
-//! Neither replaces a pipeline stage: both opt-in modes retain the legacy
-//! output until a later stage takes over.
+//! Neither replaces a pipeline stage: check mode retains the legacy output
+//! until a later stage takes over.
 use super::bridge::{export_lambda, import_lambda};
 use crate::lambda::arena::{Lam, LamArena};
 use std::hash::{Hash, Hasher};
@@ -13,27 +13,40 @@ pub enum BackendMode {
     /// No bridge, validation, comparison, or reporting work.
     #[default]
     Legacy,
-    /// Exercise supported bridges; lowering still uses the legacy backend in S2.2.
-    New,
     /// Compare the bridge round trip and retain legacy output.
     Check,
 }
 impl BackendMode {
-    /// Application lowering is an oracle only: New retains the legacy lowering
-    /// until the complete backend can replace it.
+    /// The lowering onto `Bir` is an oracle only: its program is compared and
+    /// not printed.
     pub(crate) fn checks_lowering(self) -> bool {
         matches!(self, Self::Check)
     }
 
-
-    /// Read `RESCRIPT_BACKEND` once when constructing compiler options. An absent
-    /// or unrecognized value leaves the legacy backend selected.
-    pub fn from_env() -> Self {
-        match std::env::var("RESCRIPT_BACKEND").as_deref() {
-            Ok("check") => Self::Check,
-            Ok("new") => Self::New,
-            _ => Self::Legacy,
+    /// The mode `value` of `RESCRIPT_BACKEND` names, or `None`.
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "" => Some(Self::Legacy),
+            "check" => Some(Self::Check),
+            _ => None,
         }
+    }
+
+    /// Read `RESCRIPT_BACKEND` once per process; later calls are O(1). A value
+    /// that names no mode ends the process with a message: what it printed
+    /// would be the legacy lowering's, and could be taken for another's.
+    pub fn from_env() -> Self {
+        static MODE: std::sync::OnceLock<BackendMode> = std::sync::OnceLock::new();
+        *MODE.get_or_init(|| {
+            let value = std::env::var_os("RESCRIPT_BACKEND").unwrap_or_default();
+            value.to_str().and_then(Self::parse).unwrap_or_else(|| {
+                eprintln!(
+                    "RESCRIPT_BACKEND is `{}`; it is unset or `check`",
+                    value.to_string_lossy()
+                );
+                std::process::exit(2)
+            })
+        })
     }
 }
 
@@ -137,8 +150,8 @@ fn write_report(
 /// dumps. Unsupported is a recorded legacy fallback; a difference is an error.
 #[cold]
 pub fn check_lambda(arena: &LamArena, root: Lam, unit: &str) -> anyhow::Result<()> {
-    // This hook already runs only off the default path. S4 rounds are Check
-    // only: New still exercises the bridges without running rewrite rounds.
+    // A test can ask for check mode in its options alone: without the variable
+    // it runs no rewrite rounds.
     if BackendMode::from_env() == BackendMode::Check {
         check_flatten(arena, root, unit)?;
         check_exits(arena, root, unit)?;
@@ -900,7 +913,7 @@ pub fn check_alias(
 mod tests {
     use super::*;
     #[test]
-    fn both_opt_in_modes_keep_legacy_javascript() {
+    fn check_mode_keeps_legacy_javascript() {
         let mut options = crate::driver::CompilerOptions {
             backend: BackendMode::Legacy,
             ..Default::default()
@@ -908,13 +921,10 @@ mod tests {
         let source = "let answer = 42";
         let expected =
             crate::driver::compile_source_to_js_with_options(source, "Mode.res", &options).unwrap();
-        for mode in [BackendMode::Check, BackendMode::New] {
-            options.backend = mode;
-            let actual =
-                crate::driver::compile_source_to_js_with_options(source, "Mode.res", &options)
-                    .unwrap();
-            assert_eq!(actual, expected);
-        }
+        options.backend = BackendMode::Check;
+        let actual =
+            crate::driver::compile_source_to_js_with_options(source, "Mode.res", &options).unwrap();
+        assert_eq!(actual, expected);
     }
 
     /// compiler/core/js_output.ml:131-137 opens the block of a guard after a
@@ -1335,7 +1345,12 @@ mod lower_mode_tests {
     #[test]
     fn lowering_is_only_enabled_in_check_mode() {
         assert!(!BackendMode::Legacy.checks_lowering());
-        assert!(!BackendMode::New.checks_lowering());
         assert!(BackendMode::Check.checks_lowering());
+    }
+
+    #[test]
+    fn a_value_that_names_no_mode_is_refused() {
+        let modes = ["", "check", "new", "legacy", "Check"].map(BackendMode::parse);
+        assert_eq!(modes, [Some(BackendMode::Legacy), Some(BackendMode::Check), None, None, None]);
     }
 }

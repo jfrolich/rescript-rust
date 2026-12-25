@@ -241,7 +241,13 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     if !keeps_value && let Some(value) = first.value.take() {
                         self.hold_effect(slot, value);
                     }
-                    return Probed::Out(self.append_outputs(first, second, None));
+                    let mut out = self.append_outputs(first, second, None);
+                    // A binding that throws has no value here; OCaml's has that
+                    // of the throw (js_output.ml:104, lam_compile.ml:1856).
+                    if matches!(cx.cont, Cont::Value(_)) && out.value.is_none() {
+                        out.value = Some(self.js.undefined(&mut self.arena, false));
+                    }
+                    return Probed::Out(out);
                 }
                 let mut head = first.value.take();
                 let tail = match tail {

@@ -107,17 +107,19 @@ pub enum Declined {
     /// `@module` and `@scope` that go with them: they are checked. (R6e)
     RuntimeAnnotation,
     FfiExternal,
-    DerivedItem,
 }
 
 /// Why a function of the new checker did not finish: the unit has a
 /// feature that is not built, or it has an error. Either way the unit
 /// takes the old road and today's checker reports (CHECKER_REWRITE.md
-/// 10.2, decision 1); nothing is kept for the error.
+/// 10.2, decision 1); nothing is kept for the error. `General`: the plan of a
+/// derived item does not hold, and the unit says something only with its derived
+/// items as syntax (10.26, decision 221).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {
     Declined(Declined),
     Error,
+    General,
 }
 
 #[cfg(test)]
@@ -214,6 +216,10 @@ pub mod warnings;
 mod report;
 mod generalize;
 pub mod unit;
+// R6g: derived items (CHECKER_REWRITE.md 10.26). What it leaves is read by the
+// bridge (R5c).
+#[allow(dead_code)]
+pub(crate) mod derived;
 
 // The old environment's report of its bindings, opens and lookups, for the
 // R4 oracle. Not compiled without debug assertions.
@@ -224,6 +230,8 @@ pub(crate) mod scope_trace;
 #[cfg(debug_assertions)]
 pub(crate) mod scope_oracle;
 
+#[cfg(test)]
+mod derived_tests;
 #[cfg(test)]
 mod differential;
 #[cfg(test)]
@@ -242,6 +250,9 @@ mod member_oracle;
 mod member_tests;
 #[cfg(test)]
 mod driver_tests;
+// The bridge from a checked unit to today's lowering. (R5c)
+#[cfg(test)]
+mod r5c_tests;
 #[cfg(test)]
 mod partial_tests;
 #[cfg(test)]

@@ -87,7 +87,6 @@ REASONS = [
     "RecordAttribute",
     "RuntimeAnnotation",
     "FfiExternal",
-    "DerivedItem",
 ]
 
 

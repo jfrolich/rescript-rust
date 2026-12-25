@@ -1,0 +1,129 @@
+//! The descriptions of labels, constructors and externals as today's lowering
+//! reads them (R5c, CHECKER_REWRITE.md 10.24).
+
+use super::super::graph::{NONE, Ty};
+use super::types::Types;
+use crate::parse_arena::ParseArena;
+use crate::parser::ast::{self, PrimitiveRepr};
+use crate::types::context::TypeContext;
+use crate::types::decl::{
+    ConstructorDescription, LabelDescription, PrimKind, PrimitiveDescription, TypeDeclarationRef,
+    ValueDescription, ValueKind,
+};
+use crate::types::decl_loc::DeclLoc;
+use crate::types::env::Env;
+use crate::types::env_lazy::{constructors_of_type_path, label_descrs};
+use crate::types::path::Path;
+use std::sync::Arc;
+
+/// The members of the types one unit builds, reads or matches, described by the
+/// functions today's environment uses, once a type.
+pub(crate) struct Descriptions<'a> {
+    ctx: &'a TypeContext,
+    /// The environment every node of the unit has (decision 164).
+    env: &'a Env,
+    /// By type index: where its members start in the table of their kind, or
+    /// [`NONE`].
+    first: Vec<u32>,
+    labels: Vec<Arc<LabelDescription>>,
+    constructors: Vec<Arc<ConstructorDescription>>,
+}
+
+impl<'a> Descriptions<'a> {
+    /// One fill of a table of `types` type indices.
+    pub(crate) fn new(ctx: &'a TypeContext, env: &'a Env, types: usize) -> Descriptions<'a> {
+        Descriptions {
+            ctx,
+            env,
+            first: vec![NONE; types],
+            labels: Vec::new(),
+            constructors: Vec::new(),
+        }
+    }
+
+    /// The label at `position` of record `owner`, a type index with the path
+    /// `path`. Its `lbl_res` and `lbl_arg` are those of the declaration: a caller
+    /// that needs the types of a use puts them in a copy. O(1); the first time for
+    /// a type 1 step a label.
+    pub(crate) fn label(
+        &mut self,
+        owner: u32,
+        path: Path,
+        position: u32,
+    ) -> &Arc<LabelDescription> {
+        let first = &mut self.first[owner as usize];
+        if *first == NONE {
+            *first = self.labels.len() as u32;
+            let (ctx, declared) = (self.ctx, declaration(self.ctx, self.env, path));
+            let result = ctx.new_generic_constr(path, declared.type_params.clone());
+            let labels = label_descrs(result, &declared, declared.type_private, ctx, |_| {});
+            self.labels.extend(labels.into_iter().map(|label| {
+                #[cfg(test)]
+                crate::tc::steps::tick();
+                Arc::new(label)
+            }));
+        }
+        &self.labels[(*first + position) as usize]
+    }
+
+    /// The same of a constructor of a variant, with `cstr_res` and `cstr_args` of
+    /// the declaration.
+    pub(crate) fn constructor(
+        &mut self,
+        owner: u32,
+        path: Path,
+        position: u32,
+    ) -> &Arc<ConstructorDescription> {
+        let first = &mut self.first[owner as usize];
+        if *first == NONE {
+            *first = self.constructors.len() as u32;
+            let declared = declaration(self.ctx, self.env, path);
+            let constructors = constructors_of_type_path(&path, &declared, self.ctx);
+            self.constructors
+                .extend(constructors.into_iter().map(|constructor| {
+                    #[cfg(test)]
+                    crate::tc::steps::tick();
+                    Arc::new(constructor)
+                }));
+        }
+        &self.constructors[(*first + position) as usize]
+    }
+}
+
+/// The declaration of a type a member of the unit belongs to. One lookup by the
+/// path's identifiers.
+fn declaration<'a>(ctx: &'a TypeContext, env: &'a Env, path: Path) -> TypeDeclarationRef<'a> {
+    crate::types::ctype::lookup_type_decl_for_path(ctx, env, &path)
+        .unwrap_or_else(|| panic!("no declaration of {}", path.name()))
+}
+
+/// An external of the unit: its declared type, and the primitive the publication
+/// writes for it (`publication::Value`). It may not be published, when a later
+/// value has its name. `arity` is its row of `WalkState::arities`. O(the name) and
+/// [`Types::convert`].
+pub(crate) fn external(
+    types: &mut Types<'_>,
+    arena: &ParseArena,
+    tree: &ast::ValueDescription,
+    ty: Ty,
+    arity: u32,
+) -> ValueDescription {
+    let Some(PrimitiveRepr::PrimName(name)) = &tree.pval_prim else {
+        unreachable!("a unit with another external declines")
+    };
+    let primitive = PrimitiveDescription {
+        prim_name: arena.get_string(*name).to_string(),
+        prim_arity: (arity >> 1) as i32,
+        prim_kind: PrimKind::KindIntrinsic,
+        prim_native_float: false,
+        prim_from_constructor: arity & 1 != 0,
+    };
+    ValueDescription {
+        val_type: types.convert(ty),
+        val_kind: ValueKind::ValPrim(Arc::new(primitive)),
+        // The lowering reads neither of the three.
+        val_loc: DeclLoc::none(),
+        val_attributes: Default::default(),
+        val_path: None,
+    }
+}
