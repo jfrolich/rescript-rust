@@ -134,3 +134,4 @@ tests/js_output_parity/fixtures/dropped_operand_labels.res
 tests/js_output_parity/fixtures/float_sums.res	
 tests/js_output_parity/fixtures/call_arity	
 tests/js_output_parity/fixtures/field_read_twice.res	
+tests/js_output_parity/fixtures/send_to_ignored_argument.res	

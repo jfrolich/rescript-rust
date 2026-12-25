@@ -2550,7 +2550,9 @@ fn validate_external_attribute_errors(
         }
 
         if external_desc_is_plain_send(&desc) {
-            if arity == 0 {
+            // An ignored argument, which `arity` does not count, can be the
+            // object (ast_external_process.ml:834).
+            if args.is_empty() {
                 return Err(PpxError::at_loc(
                     vd.pval_loc,
                     "Ill defined attribute @send(the external needs to be a regular function call with at least one argument)",
