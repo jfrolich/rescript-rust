@@ -73,7 +73,13 @@ pub(super) struct Attempts {
     terms: Vec<Term<'static, 'static>>,
     steps: Vec<Step<'static>>,
     moved: Vec<Option<J<'static>>>,
+    used: Vec<&'static Expression<'static>>,
 }
+
+const _: () = assert!(std::mem::size_of::<Term<'_, '_>>() == 16);
+const _: () = assert!(std::mem::size_of::<Recipe<'_, '_>>() == 48);
+const _: () = assert!(std::mem::size_of::<Stage<'_, '_>>() == 48);
+const _: () = assert!(std::mem::size_of::<Step<'_>>() == 24);
 
 /// `Bool _ | Null | Undefined _ | Number _ | Str _`.
 #[derive(Clone, Copy)]
@@ -476,7 +482,8 @@ fn is_variable(row: Row) -> bool {
     matches!(row.kind, Kind::Var | Kind::Named | Kind::Qualified)
 }
 
-fn is_trivial(row: Row) -> bool {
+/// A number or `undefined`, which says nothing where its value is not read.
+pub(super) fn is_trivial(row: Row) -> bool {
     matches!(row.kind, Kind::Number | Kind::Undefined)
 }
 
@@ -540,7 +547,7 @@ impl<'a> Builder<'a> {
         if !l.row.has(flag::PURE) || !r.row.has(flag::PURE) {
             return Err((l, r));
         }
-        let Attempts { recipes, stages, terms, steps, moved } = std::mem::take(&mut self.attempts);
+        let Attempts { recipes, stages, terms, steps, moved, used } = std::mem::take(&mut self.attempts);
         let mut attempt = Attempt { b: self, ground: &*ground, recipes: recycle(recipes), stages: recycle(stages), values: recycle(terms) };
         let (left, right) = (Term::Source(&l.expr), Term::Source(&r.expr));
         let result = match join {
@@ -554,12 +561,19 @@ impl<'a> Builder<'a> {
         let Attempt { recipes, mut stages, values, .. } = attempt;
         let mut steps: Vec<Step<'a>> = recycle(steps);
         let mut moved: Vec<Option<J<'a>>> = recycle(moved);
+        let mut used = recycle(used);
         let found = result.is_some();
         if let Some(result) = result {
             stages.push(Stage::Enter(result));
-            self.plan([&l.expr, &r.expr], &recipes, &mut stages, &mut steps, ground);
+            self.plan([&l.expr, &r.expr], &recipes, &mut stages, &mut steps, &mut used, ground);
         }
-        self.attempts = Attempts { recipes: recycle(recipes), stages: recycle(stages), terms: recycle(values), ..Attempts::default() };
+        self.attempts = Attempts {
+            recipes: recycle(recipes),
+            stages: recycle(stages),
+            terms: recycle(values),
+            used: recycle(used),
+            ..Attempts::default()
+        };
         if !found {
             (self.attempts.steps, self.attempts.moved) = (recycle(steps), recycle(moved));
             return Err((l, r));
@@ -607,15 +621,18 @@ impl<'a> Builder<'a> {
     /// move are left in `Builder::path` by id, in ascending order: those a
     /// recipe uses that are not below another it uses. The first use of each
     /// takes it, any other use is a copy, made here while the tree is whole.
+    /// `used` is no `Builder::spare`: a copy and its references are walked with
+    /// that one.
+    #[allow(clippy::too_many_arguments)]
     fn plan<'s>(
         &mut self,
         roots: [&'s Expression<'a>; 2],
         recipes: &[Recipe<'s, 'a>],
         stages: &mut Vec<Stage<'s, 'a>>,
         steps: &mut Vec<Step<'a>>,
+        used: &mut Vec<&'s Expression<'a>>,
         ground: &mut impl Ground,
     ) {
-        let mut used: Vec<&'s Expression<'a>> = recycle(std::mem::take(&mut self.spare));
         while let Some(stage) = stages.pop() {
             match stage {
                 // `Take` of the place among those used, for now.
@@ -682,7 +699,6 @@ impl<'a> Builder<'a> {
         }
         wanted.iter_mut().for_each(|id| *id &= !TAKEN);
         self.path = wanted;
-        self.spare = recycle(used);
     }
 
     /// Take the parts listed in `Builder::path` out of `root` into their places
@@ -872,7 +888,7 @@ impl<'a> Builder<'a> {
     }
 
     /// The rows of the two parts of a sequence before the seal. O(1).
-    fn parts_of_seq(&self, value: &J<'a>) -> Option<[Row; 2]> {
+    pub(super) fn parts_of_seq(&self, value: &J<'a>) -> Option<[Row; 2]> {
         let (Kind::Seq, Expression::SequenceExpression(node)) = (value.row.kind, &value.expr) else { return None };
         Some([self.row(&node.expressions[0]), self.row(&node.expressions[1])])
     }
