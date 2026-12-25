@@ -169,12 +169,15 @@ fn word(kind: ErrorKind) -> &'static str {
         | ErrorKind::AliasTypeMismatch
         | ErrorKind::CannotQuantify
         | ErrorKind::FixedArgument => "annotation",
-        ErrorKind::NonGeneralizable => "weak",
+        ErrorKind::NonGeneralizable | ErrorKind::NonGeneralizableModule => "weak",
         ErrorKind::AbstractWrongLabel
         | ErrorKind::ApplyNonFunction
         | ErrorKind::ApplyWrongLabel
         | ErrorKind::UncurriedArityMismatch
         | ErrorKind::JsNameClash
+        | ErrorKind::RepeatedName
+        | ErrorKind::StructureExpected
+        | ErrorKind::ScopingLetModule
         | ErrorKind::UndefinedMethod
         | ErrorKind::TypeParamsNotSupported
         | ErrorKind::RowTypeInSignature
@@ -1725,8 +1728,8 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("| A{at}(y) => y"), " ")
             )
         },
-        // 3 of them the end of the unit: the constructor bound, marked and asked.
-        100 + 3,
+        // 4 of them the end of the unit: the constructor bound, marked and asked twice.
+        100 + 4,
     );
     linear(
         "n cases of another unit's type",
@@ -1757,8 +1760,8 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("r.f{}", n - 1 - at), ", ")
             )
         },
-        // 1 of them the end of the unit.
-        127 + 1,
+        // 2 of them the end of the unit.
+        127 + 2,
     );
     linear(
         "n fields of another unit's type built, matched and read",
@@ -1787,8 +1790,8 @@ fn what_is_written_is_linear() {
                 "\n",
             )
         },
-        // 7 of them the end of the unit.
-        110 + 7,
+        // 10 of them the end of the unit.
+        110 + 10,
     );
     linear(
         "a pattern n deep",

@@ -136,6 +136,34 @@ impl Checker {
         !open || expands && self.closed_expanding(roots.collect())
     }
 
+    /// `Mtype.lower_nongen` (compiler/ml/mtype.ml:362): the variables of `roots` that
+    /// are not generic and above `level` get it; no other node changes. Each node once
+    /// (marks), 1 step each. (R5b-5)
+    pub fn lower_variables(&mut self, roots: impl IntoIterator<Item = Ty>, level: u32) {
+        debug_assert_eq!(self.g.speculation_depth, 0, "nothing puts the levels back");
+        let generation = self.fresh_marks();
+        let base = self.frames.len();
+        for root in roots {
+            self.push_lowering(root);
+        }
+        while self.frames.len() > base {
+            let ty = self.frames.pop().expect("above the base").left;
+            let ty = self.g.repr(ty);
+            if self.marks[ty.0 as usize] == generation {
+                continue;
+            }
+            #[cfg(test)]
+            super::steps::tick();
+            self.marks[ty.0 as usize] = generation;
+            let node = &mut self.g.nodes[ty.0 as usize];
+            if node.tag() == VAR && node.level != GENERIC && node.level > level {
+                node.level = level;
+            }
+            let node = *node;
+            self.push_lowering_children(node);
+        }
+    }
+
     /// Whether no later unification gives the type another form, and none did
     /// since `changed`, which tells the nodes written since then: each variable is
     /// generic, and no link or extended node on the way is a changed one. False
