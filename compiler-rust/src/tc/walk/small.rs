@@ -28,19 +28,27 @@ impl<'a> Walker<'a> {
     }
 
     /// The statement `node` is typed: its type is to be `unit`. One that can be
-    /// anything does not return, which is warning 21 at its last expression.
+    /// anything does not return, which with `warns` is warning 21 at its last
+    /// expression.
     ///
     /// O(1) for `unit` itself; else a head expansion, one node and one
     /// unification, and for the warning [`Walker::last_expression`].
-    pub(super) fn leave_statement(&mut self, node: ExprIdx, typed: Typed) -> Result<(), Stop> {
+    pub(super) fn leave_statement(
+        &mut self,
+        node: ExprIdx,
+        typed: Typed,
+        warns: bool,
+    ) -> Result<(), Stop> {
         self.annot.c.g.end_def();
         let known = self.node_of(typed.ty);
         if known.tag() == CONSTR && known.a == UNIT {
             return Ok(());
         }
-        let head = self.head_of(typed.ty);
-        if head.tag() == VAR && head.level > self.annot.c.g.level {
-            self.does_not_return(node);
+        if warns {
+            let head = self.head_of(typed.ty);
+            if head.tag() == VAR && head.level > self.annot.c.g.level {
+                self.does_not_return(node);
+            }
         }
         let unit = self.nullary(UNIT);
         self.unify_exp(node, typed.ty, unit)
@@ -112,7 +120,7 @@ impl<'a> Walker<'a> {
             self.pop_frame();
             return Ok(self.done(open.node, child, NONE));
         }
-        self.leave_statement(*first, child)?;
+        self.leave_statement(*first, child, true)?;
         if matches!(
             self.described(*first),
             ExpressionDesc::Pexp_break | ExpressionDesc::Pexp_continue

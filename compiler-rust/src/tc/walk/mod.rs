@@ -54,6 +54,9 @@ pub const FUNCTION_MATCH: u32 = 8;
 /// [`Walk::flags`]: a loop is around the node, inside the innermost function
 /// (`loop_depth`, compiler/ml/typecore.ml:179-202, is not 0).
 pub const IN_LOOP: u32 = 16;
+/// [`Walk::flags`]: a `finally` is around the node, inside the innermost function
+/// (`in_finally`).
+pub const IN_FINALLY: u32 = 32;
 
 /// What a node is walked with: 16 bytes, by value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,13 +83,13 @@ impl Walk {
     }
 
     /// O(1): the type is to be `ty`; the warnings are `self`'s, and so is
-    /// whether a loop is around it.
+    /// whether a loop or a `finally` is around it.
     #[inline]
     pub fn expect(self, ty: Ty) -> Walk {
         Walk {
             expected: ty,
             then: Ty(NONE),
-            flags: self.flags & IN_LOOP,
+            flags: self.flags & (IN_LOOP | IN_FINALLY),
             warnings: self.warnings,
         }
     }
@@ -111,9 +114,16 @@ impl Walk {
     #[inline]
     pub fn in_function(self) -> Walk {
         Walk {
-            flags: self.flags & !IN_LOOP,
+            flags: self.flags & !(IN_LOOP | IN_FINALLY),
             ..self
         }
+    }
+
+    /// O(1): for a `finally`, which starts outside of every loop too
+    /// (compiler/ml/typecore.ml:2923).
+    #[inline]
+    pub fn in_finally(self) -> Walk {
+        self.in_function().with(IN_FINALLY)
     }
 }
 
@@ -164,6 +174,7 @@ pub enum FrameKind {
     Tagged,
     Assert,
     LetException,
+    Try,
 }
 
 /// A construct whose children are being typed: 32 bytes.
@@ -265,6 +276,12 @@ pub enum ErrorKind {
     // The small constructs. (R5b-6)
     BreakOutsideLoop,
     ContinueOutsideLoop,
+    BreakOutOfFinally,
+    ContinueOutOfFinally,
+    /// A `switch` whose cases are all of exceptions; at the whole.
+    NoValueClauses,
+    /// `exception p` but as a whole case of a `switch`.
+    ExceptionPatternBelowToplevel,
     InvalidForLoopIndex,
     /// At the text between two values of a template.
     InvalidStringEscape,
@@ -440,7 +457,8 @@ impl<'a> Walker<'a> {
                 | FrameKind::Template
                 | FrameKind::Tagged
                 | FrameKind::Assert
-                | FrameKind::LetException => {}
+                | FrameKind::LetException
+                | FrameKind::Try => {}
                 // An assignment has its slots once its record is typed.
                 FrameKind::SetField if frame.state == 0 => {}
                 FrameKind::Record | FrameKind::SetField => {
@@ -580,10 +598,13 @@ impl<'a> Walker<'a> {
             ExpressionDesc::Pexp_dict(_) | ExpressionDesc::Pexp_spread(..) => Declined::Dict,
             ExpressionDesc::Pexp_await(_) => Declined::Async,
             ExpressionDesc::Pexp_break => {
-                return self.enter_jump(node, ErrorKind::BreakOutsideLoop, walk);
+                let (outside, finally) =
+                    (ErrorKind::BreakOutsideLoop, ErrorKind::BreakOutOfFinally);
+                return self.enter_jump(node, outside, finally, walk);
             }
             ExpressionDesc::Pexp_continue => {
-                return self.enter_jump(node, ErrorKind::ContinueOutsideLoop, walk);
+                let outside = ErrorKind::ContinueOutsideLoop;
+                return self.enter_jump(node, outside, ErrorKind::ContinueOutOfFinally, walk);
             }
             ExpressionDesc::Pexp_while(condition, _) => {
                 return Ok(self.enter_while(node, *condition, walk));
@@ -595,7 +616,7 @@ impl<'a> Walker<'a> {
             ExpressionDesc::Pexp_raw(_)
             | ExpressionDesc::Pexp_regexp(_)
             | ExpressionDesc::Pexp_todo(_) => Declined::Raw,
-            ExpressionDesc::Pexp_try(_) => Declined::Try,
+            ExpressionDesc::Pexp_try((body, _, _)) => return Ok(self.enter_try(node, *body, walk)),
             ExpressionDesc::Pexp_assert(condition) => {
                 return Ok(self.enter_assert(node, *condition, walk));
             }
@@ -636,6 +657,7 @@ impl<'a> Walker<'a> {
             FrameKind::Field => self.resume_field(child),
             FrameKind::SetField => self.resume_set_field(frame, child),
             FrameKind::Switch => self.resume_switch(frame, child),
+            FrameKind::Try => self.resume_try(frame, child),
             FrameKind::Sequence => self.resume_sequence(frame, child),
             FrameKind::While => self.resume_while(frame, child),
             FrameKind::For => self.resume_for(frame, child),

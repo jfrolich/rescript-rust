@@ -3,7 +3,7 @@
 
 use super::Stop;
 use super::decl_oracle::{NewSide, Verdict, parsed, unit_of};
-use super::scope::{ARMED_MATCH, BinderKind, WarningKind};
+use super::scope::{ARMED_MATCH, BinderKind, Warning, WarningKind};
 use super::walk_oracle::{WAYS, new_values, old_values};
 use super::walk_tests::linear;
 use crate::parse_arena::{LocIdx, ParseArena};
@@ -260,6 +260,53 @@ fn the_errors_of_small_constructs_have_ocamls_place() {
     }
 }
 
+/// The warnings of a unit that is accepted, with the text of their places: those the
+/// walk raises, then those of the binders at its end. Of an exception that is an
+/// item there is none: another unit can use it.
+fn warnings_of(text: &str) -> Vec<(u32, String)> {
+    let (arena, structure) = parsed(text);
+    let mut side = NewSide::new();
+    side.worker.w.assume_total = true;
+    let result = side
+        .worker
+        .walk(&unit_of(&arena, &structure), &mut side.units);
+    assert_eq!(result, Ok(()), "{text}");
+    let scopes = &mut side.worker.scopes;
+    for at in 0..scopes.armed.len() {
+        // The walk checks a match.
+        if scopes.armed[at] & ARMED_MATCH == 0 {
+            scopes.finish_entry(scopes.armed[at]);
+        }
+    }
+    let number = |warning: &Warning| match warning.kind {
+        WarningKind::DeprecatedMember => Some(3),
+        WarningKind::NonreturningStatement => Some(21),
+        WarningKind::FragileLiteral => Some(52),
+        WarningKind::Unused => match scopes.binders.kind[warning.a as usize] {
+            BinderKind::Index => Some(35),
+            BinderKind::Extension => {
+                let start = arena.loc_start(LocIdx(warning.loc)).cnum as usize;
+                let item = start == 0 || text.as_bytes()[start - 1] == b'\n';
+                (!item).then_some(38)
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let warnings = scopes.warnings.iter();
+    let warnings = warnings.filter_map(|warning| Some((number(warning)?, warning.loc)));
+    warnings
+        .map(|(number, loc)| (number, written(&arena, text, loc).to_string()))
+        .collect()
+}
+
+fn owned(warnings: &[(u32, &str)]) -> Vec<(u32, String)> {
+    warnings
+        .iter()
+        .map(|&(number, place)| (number, place.to_string()))
+        .collect()
+}
+
 /// Warnings 21, in the order raised, then 35, at the end of the unit.
 #[test]
 fn small_constructs_warn_where_ocaml_does() {
@@ -331,38 +378,7 @@ fn small_constructs_warn_where_ocaml_does() {
         ("let f = () => for _i in 0 to 1 { () }", &[]),
         ("let f = c => while c { let _ = 1; break }", &[]),
     ] {
-        let (arena, structure) = parsed(text);
-        let mut side = NewSide::new();
-        side.worker.w.assume_total = true;
-        let result = side
-            .worker
-            .walk(&unit_of(&arena, &structure), &mut side.units);
-        assert_eq!(result, Ok(()), "{text}");
-        let scopes = &mut side.worker.scopes;
-        for at in 0..scopes.armed.len() {
-            // The walk checks a match.
-            if scopes.armed[at] & ARMED_MATCH == 0 {
-                scopes.finish_entry(scopes.armed[at]);
-            }
-        }
-        let found: Vec<(u32, &str)> = scopes
-            .warnings
-            .iter()
-            .filter_map(|warning| {
-                let number = match warning.kind {
-                    WarningKind::NonreturningStatement => 21,
-                    WarningKind::Unused => {
-                        if scopes.binders.kind[warning.a as usize] != BinderKind::Index {
-                            return None;
-                        }
-                        35
-                    }
-                    _ => return None,
-                };
-                Some((number, written(&arena, text, warning.loc)))
-            })
-            .collect();
-        assert_eq!(found, warnings, "{text}");
+        assert_eq!(warnings_of(text), owned(warnings), "{text}");
     }
 }
 
@@ -535,7 +551,7 @@ fn the_errors_of_exceptions_have_ocamls_place() {
             "\"\"",
         ),
         (
-            "exception E(int => int)\nlet a = E(x => { x == \"\"; 1 })",
+            "exception E(int => int)\nlet a = E(x => \"\")",
             ExprTypeClash,
             "\"\"",
         ),
@@ -613,44 +629,353 @@ fn exceptions_warn_where_ocaml_does() {
             &[][..],
         ),
     ] {
+        assert_eq!(warnings_of(text), owned(warnings), "{text}");
+    }
+}
+
+/// `try`, and `exception` cases of a `switch`: accepted, with the types today's
+/// checker gives.
+#[test]
+fn handlers_are_accepted() {
+    let mut side = NewSide::new();
+    for text in [
+        "let f = g => try g() catch { | Not_found => 1 }",
+        "let f = (g, p) => try g() catch { | Not_found => 1 | Failure(s) if p(s) => 2 | _ => 3 }",
+        "let f = g => try 1 catch { | Not_found => g() }",
+        "let f = g => try g() catch { | e => (e, 1) }",
+        "let f = g => try 1 finally { g() }",
+        "let f = g => try g() catch { | Failure(s) => s } finally { () }",
+        "let f = () => try 1 finally { assert(false) }",
+        "let f = c => while c { try { break } catch { | _ => () } }",
+        "let f = c => while c { try { () } catch { | _ => break } }",
+        "let f = c => try { () } finally { while c { break } }",
+        "let h = try (x => x) finally { () }\nlet a = h(1)",
+        "let h = switch 1 { | _ => x => x }\nlet a = h(1)\nlet b = h(\"\")",
+        "let f = (g, k) => switch g() { | x => k(x) | exception Not_found => 0 }",
+        "let f = g => switch g() { | exception Not_found => \"\" | 1 => \"a\" | exception Failure(s) => s | _ => \"b\" }",
+        "let f = g => switch g() { | exception (Not_found | End_of_file) => 0 | _ => 1 }",
+        "let f = g => switch g() { | exception e => (e, 1) | x => x }",
+        "let f = (g, p) => switch g() { | (x, y) => [x, y] | exception Failure(_) => [] | exception Invalid_argument(x) if p(x) => [] }",
+        "let f = g => try g() catch { | Not_found => 1 | Not_found => 2 }",
+        "let f = g => switch g() { | exception Not_found => 1 | exception _ => 3 | exception Failure(_) => 2 | true => 4 }",
+        "let f = g => switch g() { | exception _ => 1 | exception _ => 3 | _ => 4 | _ => 5 }",
+        "let f = g => try g() catch { | _ => 1 | _ => 2 }",
+        "let f = g => try try g() catch { | Not_found => 1 } catch { | Failure(_) => 2 }",
+        "let f = (g, h) => { try g() catch { | _ => () }; h() }",
+        "let f = g => { try g() catch { | _ => assert(false) }; 1 }",
+        "let f = () => { try assert(false) catch { | _ => assert(false) }; 1 }",
+        "let f = () => { try assert(false) finally { () }; 1 }",
+        "let f = () => { switch 1 { | _ => assert(false) | exception _ => assert(false) }; 1 }",
+        "type a = {y: int}\ntype b = {y: string}\ntype r = {a: a}\nlet f = r => try r.a catch { | _ => {y: 2} }",
+        "type a = {y: int}\ntype b = {y: string}\ntype r = {a: a}\nlet f = r => switch 1 { | exception _ => {y: 2} | _ => r.a }",
+        "let f = (g, p, q) => switch g() { | Some(x) if p(x) => 1 | exception (Failure(x) | Invalid_argument(x)) if q(x) => 2 | Some(x) => x | None => 0 | exception _ => 3 }",
+        "exception E(int)\nlet f = g => try g() catch { | E(x) => x }\nlet a = f(() => 1)\nlet b = E(1)",
+        "let f = g => { exception E(int); try g(E(1)) catch { | E(x) => x } }",
+        "let f = x => (try x catch { | _ => x }, 1)\nlet a = f(\"\")\nlet b = f(1)",
+    ] {
+        for ways in WAYS {
+            let new = new_values(&mut side, text, ways);
+            assert_eq!(new, old_values(text), "{text} {ways:?}");
+            assert!(matches!(new, Verdict::Accepted(_)), "{text}");
+        }
+    }
+}
+
+/// The kind of the first error and the text of its place. Wrong bodies: the cases in
+/// the order written, the handlers of a `try` before its body, and a `finally` that
+/// is in the loop around it.
+#[test]
+fn the_errors_of_handlers_have_ocamls_place() {
+    use super::walk::ErrorKind::*;
+    let mut side = NewSide::new();
+    for (text, kind, place) in [
+        (
+            "let f = () => try 1 catch { | _ => \"\" }",
+            ExprTypeClash,
+            "\"\"",
+        ),
+        (
+            "let f = () => try \"\" catch { | _ => 1 }",
+            ExprTypeClash,
+            "1",
+        ),
+        ("let f = () => try 1 catch { | e => e }", ExprTypeClash, "e"),
+        ("let f = () => try 1 finally { 1 }", ExprTypeClash, "1"),
+        (
+            "let f = c => while c { try { () } finally { break } }",
+            BreakOutOfFinally,
+            "break",
+        ),
+        (
+            "let f = c => while c { try { () } finally { continue } }",
+            ContinueOutOfFinally,
+            "continue",
+        ),
+        (
+            "let f = () => try { () } finally { break }",
+            BreakOutOfFinally,
+            "break",
+        ),
+        (
+            "let f = c => while c { try { () } finally { let g = () => { break }; g() } }",
+            BreakOutsideLoop,
+            "break",
+        ),
+        (
+            "let f = c => while c { try { () } finally { try { () } catch { | _ => break } } }",
+            BreakOutOfFinally,
+            "break",
+        ),
+        (
+            "let h = try (x => x) catch { | _ => x => x }\nlet a = h(1)\nlet b = h(\"\")",
+            ExprTypeClash,
+            "\"\"",
+        ),
+        (
+            "let h = switch 1 { | _ => x => x | exception _ => x => x }\nlet a = h(1)\nlet b = h(\"\")",
+            ExprTypeClash,
+            "\"\"",
+        ),
+        (
+            "let f = g => switch g() { | exception Not_found => \"\" | x => [x] }",
+            ExprTypeClash,
+            "\"\"",
+        ),
+        (
+            "let f = g => switch g() { | exception Not_found => 0 }",
+            NoValueClauses,
+            "switch g() { | exception Not_found => 0 }",
+        ),
+        (
+            "let f = () => switch nope { | exception Not_found => 0 }",
+            UnboundValue,
+            "nope",
+        ),
+        (
+            "let f = g => switch g() { | Some(exception Not_found) => 0 | _ => 1 }",
+            ExceptionPatternBelowToplevel,
+            "exception Not_found",
+        ),
+        (
+            "let f = g => switch g() { | (exception Not_found) as y => 0 | _ => 1 }",
+            ExceptionPatternBelowToplevel,
+            "(exception Not_found)",
+        ),
+        (
+            "let f = g => switch g() { | exception Not_found | exception End_of_file => 0 | _ => 1 }",
+            ExceptionPatternBelowToplevel,
+            "exception Not_found",
+        ),
+        (
+            "let f = g => switch g() { | exception Not_found | 1 => 0 | _ => 1 }",
+            ExceptionPatternBelowToplevel,
+            "exception Not_found",
+        ),
+        (
+            "let f = (exception Not_found) => 0",
+            ExceptionPatternBelowToplevel,
+            "exception Not_found",
+        ),
+        (
+            "let f = () => { let exception Not_found = 1; 0 }",
+            ExceptionPatternBelowToplevel,
+            "exception Not_found",
+        ),
+        (
+            "let f = g => try g() catch { | exception Not_found => 0 }",
+            ExceptionPatternBelowToplevel,
+            "exception Not_found",
+        ),
+        (
+            "let f = g => switch g() { | exception 1 => 0 | _ => 1 }",
+            PatternTypeClash,
+            "1",
+        ),
+        (
+            "let f = g => try g() catch { | 1 => 0 }",
+            PatternTypeClash,
+            "1",
+        ),
+        (
+            "type a = {y: int}\ntype b = {y: string}\ntype r = {a: a}\nlet f = r => try {y: 2} catch { | _ => r.a }",
+            ExprTypeClash,
+            "2",
+        ),
+        (
+            "type a = {y: int}\ntype b = {y: string}\ntype r = {a: a}\nlet f = r => switch 1 { | exception _ => r.a | _ => {y: 2} }",
+            ExprTypeClash,
+            "2",
+        ),
+        (
+            "type r = {g: 'a. 'a => 'a}\nlet f = c => {g: try (x => x) catch { | _ => assert(false) }}",
+            LessGeneral,
+            "try (x => x) catch { | _ => assert(false) }",
+        ),
+        (
+            "let f = (g, p) => switch g() { | x if p(x) => 1 | exception Failure(x) if p(x) => 2 | x => x | exception Failure(x) | exception Invalid_argument(x) => 3 }",
+            ExceptionPatternBelowToplevel,
+            "exception Failure(x)",
+        ),
+        (
+            "let f = x => switch x { | exception _ => 1 | y => y }\nlet a = f(\"\")",
+            ExprTypeClash,
+            "\"\"",
+        ),
+        (
+            "let f = () => try { let x = 1; x } catch { | _ => x }",
+            UnboundValue,
+            "x",
+        ),
+        (
+            "let f = g => try g() catch { | Failure(x) => x } finally { let _ = x }",
+            UnboundValue,
+            "x",
+        ),
+        (
+            "let f = g => switch g() { | exception Failure(a) => a | b => a }",
+            UnboundValue,
+            "a",
+        ),
+    ] {
+        for ways in WAYS {
+            assert_eq!(
+                new_values(&mut side, text, ways),
+                Verdict::Rejected,
+                "{text}"
+            );
+            assert_eq!(old_values(text), Verdict::Rejected, "{text}");
+        }
+        let (arena, _) = parsed(text);
+        let error = side.worker.w.error.expect("a named error");
+        let found = (error.kind, written(&arena, text, error.loc));
+        assert_eq!(found, (kind, place), "{text}");
+    }
+}
+
+/// Warning 21 looks at the body of a `try` and at the first case written; a
+/// `finally` that throws has none.
+#[test]
+fn handlers_warn_where_ocaml_does() {
+    for (text, warnings) in [
+        ("let f = () => try 1 finally { assert(false) }", &[][..]),
+        (
+            "let f = g => { try g() catch { | _ => assert(false) }; 1 }",
+            &[][..],
+        ),
+        (
+            "let f = () => { try assert(false) catch { | _ => assert(false) }; 1 }",
+            &[(21, "assert(false)")][..],
+        ),
+        (
+            "let f = () => { try assert(false) finally { () }; 1 }",
+            &[(21, "assert(false)")][..],
+        ),
+        (
+            "let f = () => { switch 1 { | _ => assert(false) | exception _ => assert(false) }; 1 }",
+            &[(21, "assert(false)")][..],
+        ),
+    ] {
+        assert_eq!(warnings_of(text), owned(warnings), "{text}");
+    }
+}
+
+/// The rows the checks at the end of the unit and the backend read: the values,
+/// then the row that says where the exceptions start, then those. Wrong body: the
+/// rows in the order written.
+#[test]
+fn the_cases_of_exceptions_come_after_the_values() {
+    let mut side = NewSide::new();
+    let mut walk = |text: &str, total: bool| {
+        side.worker.reset();
+        side.worker.w.assume_total = total;
         let (arena, structure) = parsed(text);
-        let mut side = NewSide::new();
-        side.worker.w.assume_total = true;
         let result = side
             .worker
             .walk(&unit_of(&arena, &structure), &mut side.units);
         assert_eq!(result, Ok(()), "{text}");
-        let scopes = &mut side.worker.scopes;
-        for at in 0..scopes.armed.len() {
-            // The walk checks a match.
-            if scopes.armed[at] & ARMED_MATCH == 0 {
-                scopes.finish_entry(scopes.armed[at]);
-            }
-        }
-        let found: Vec<(u32, &str)> = scopes
-            .warnings
+        let w = &side.worker.w;
+        let rows: Vec<(String, u32)> = w
+            .cases
             .iter()
-            .filter_map(|warning| {
-                let number = match warning.kind {
-                    WarningKind::DeprecatedMember => 3,
-                    WarningKind::FragileLiteral => 52,
-                    WarningKind::Unused => {
-                        // One of an item can be used by another unit.
-                        let start = arena.loc_start(LocIdx(warning.loc)).cnum as usize;
-                        let item = start == 0 || text.as_bytes()[start - 1] == b'\n';
-                        let kind = scopes.binders.kind[warning.a as usize];
-                        if item || kind != BinderKind::Extension {
-                            return None;
-                        }
-                        38
-                    }
-                    _ => return None,
-                };
-                Some((number, written(&arena, text, warning.loc)))
+            .map(|case| match case.loc {
+                u32::MAX => ("exceptions".to_string(), case.pat),
+                loc => (written(&arena, text, loc).to_string(), 0),
             })
             .collect();
-        assert_eq!(found, warnings, "{text}");
-    }
+        let delayed: Vec<(u32, u32)> = w.delayed.iter().map(|row| (row.first, row.len)).collect();
+        (rows, delayed)
+    };
+    let row = |text: &str| (text.to_string(), 0);
+    let (rows, _) = walk(
+        "let f = g => switch g() { | exception Not_found => \"\" | 1 => \"a\" | exception Failure(s) => s | _ => \"b\" }",
+        true,
+    );
+    let exceptions = ("exceptions".to_string(), 3);
+    assert_eq!(
+        rows,
+        [
+            row("1"),
+            row("_"),
+            exceptions,
+            row("Not_found"),
+            row("Failure(s)")
+        ]
+    );
+    // Nobody asks of handlers whether they are all: only whether each is needed.
+    let text = "let f = g => try g() catch { | Not_found => 1 | _ => 2 }";
+    let (rows, delayed) = walk(text, false);
+    assert_eq!(
+        (rows, delayed),
+        (vec![row("Not_found"), row("_")], vec![(0, 2)])
+    );
+    let (rows, delayed) = walk("let f = g => try g() catch { | _ => 2 }", false);
+    assert_eq!((rows, delayed), (vec![row("_")], vec![]));
+}
+
+#[test]
+fn handlers_are_linear() {
+    let lines = |n: usize, line: &dyn Fn(usize) -> String| (0..n).map(line).collect::<String>();
+    linear(
+        "handlers of one `try`",
+        |n| {
+            let cases = lines(n, &|_| "| Failure(x) if p(x) => 1 ".into());
+            format!("let f = (g, p) => try g() catch {{ {cases}}}")
+        },
+        120,
+    );
+    linear(
+        "`try` in the body of a `try`",
+        |n| {
+            format!(
+                "let f = g => {}g(){}",
+                "try {".repeat(n),
+                "} catch { | _ => 1 }".repeat(n)
+            )
+        },
+        60,
+    );
+    linear(
+        "`try` in a handler",
+        |n| {
+            format!(
+                "let f = g => {}g(){}",
+                "try 1 catch { | _ => ".repeat(n),
+                "}".repeat(n)
+            )
+        },
+        60,
+    );
+    linear(
+        "`try` in a `finally`",
+        |n| {
+            format!(
+                "let f = () => {}(){}",
+                "try () finally {".repeat(n),
+                "}".repeat(n)
+            )
+        },
+        60,
+    );
 }
 
 #[test]

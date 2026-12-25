@@ -397,7 +397,10 @@ impl<'a> Walker<'a> {
             PatternDesc::Ppat_variant(_) | PatternDesc::Ppat_type(_) => Declined::VariantExpression,
             PatternDesc::Ppat_constraint(_) => Declined::Expression,
             PatternDesc::Ppat_unpack(_) => Declined::Pack,
-            PatternDesc::Ppat_exception(_) => Declined::Try,
+            // One at the top of a case of a `switch` is taken off there.
+            PatternDesc::Ppat_exception(_) => {
+                return Err(self.refuse(ErrorKind::ExceptionPatternBelowToplevel, loc, NONE));
+            }
             PatternDesc::Ppat_extension(_) => Declined::ExtensionItem,
         };
         Err(Stop::Declined(reason))

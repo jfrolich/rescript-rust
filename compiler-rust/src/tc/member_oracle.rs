@@ -539,8 +539,18 @@ impl Maker {
         if depth == 0 {
             return self.value_of(ty, 0);
         }
-        match self.rng.below(12) {
+        match self.rng.below(13) {
             0 | 1 => self.switch(ty, depth - 1),
+            12 => {
+                // `(try e catch { | p => e .. })`. What throws is of no interest.
+                let body = self.value(ty, depth - 1);
+                let mut cases = Vec::new();
+                for _ in 0..1 + self.pick(3) {
+                    cases.push(self.case(&Of::Exception, ty, depth - 1, false));
+                }
+                let cases = tree(Part, "", " ", "})", 1, cases);
+                tree(Expression, "(try ", " catch { ", "", 2, vec![body, cases])
+            }
             2 => {
                 let bound = self.any_type(2);
                 let body = self.value(&bound, depth - 1);
@@ -735,6 +745,15 @@ impl Maker {
         }
         if !self.one_in(4) {
             cases.push(self.case(&matched, ty, depth, true));
+        }
+        if self.one_in(6) {
+            let case = self.case(&Of::Exception, ty, depth, false);
+            let Tree { parts, least, .. } = case;
+            let at = self.pick(cases.len() + 1);
+            cases.insert(
+                at,
+                tree(Part, "| exception (", "", "", least, closed(parts)),
+            );
         }
         let cases = tree(Part, "", " ", "}", 1, cases);
         tree(Expression, "switch ", " { ", "", 2, vec![value, cases])
@@ -1030,6 +1049,13 @@ impl Maker {
         self.known.push((name.clone(), ty));
         tree(Part, format!("let {name} = "), "", "", 1, vec![value])
     }
+}
+
+/// The parts of a case with a parenthesis after its pattern.
+fn closed(mut parts: Vec<Tree>) -> Vec<Tree> {
+    let pattern = parts.remove(0);
+    parts.insert(0, tree(Part, "", "", ")", 1, vec![pattern]));
+    parts
 }
 
 /// `C`, `C(p, ..)`, and with `doubled` `C((p, ..))`.

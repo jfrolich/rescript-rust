@@ -47,7 +47,6 @@ REASONS = [
     "Dict",
     "Async",
     "Raw",
-    "Try",
     "VariantExpression",
     "ObjectExpression",
     "Coercion",

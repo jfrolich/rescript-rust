@@ -8,7 +8,7 @@ use super::super::graph::{CONSTR, NONE, Ty, VAR};
 use super::super::pattern::constructor;
 use super::super::scope::BinderKind;
 use super::expr::{BOOL, UNIT};
-use super::{ErrorKind, Flow, Frame, FrameKind, IN_LOOP, Typed, Walk, Walker};
+use super::{ErrorKind, Flow, Frame, FrameKind, IN_FINALLY, IN_LOOP, Typed, Walk, Walker};
 use crate::parse_arena::{ExprIdx, PatIdx};
 use crate::parser::ast::{ExpressionDesc, PatternDesc};
 
@@ -19,16 +19,23 @@ const ASYNC_ITERABLE: u32 = predefined_index("asyncIterable");
 
 impl<'a> Walker<'a> {
     /// `Pexp_break` and `Pexp_continue` (compiler/ml/typecore.ml:3354-3395): the
-    /// error `outside` when no loop is around the node. O(1).
+    /// error `outside` when no loop is around the node, and `finally` when one is,
+    /// but outside of the `finally` it is in. O(1).
     pub(super) fn enter_jump(
         &mut self,
         node: ExprIdx,
         outside: ErrorKind,
+        finally: ErrorKind,
         walk: Walk,
     ) -> Result<Flow, Stop> {
         if walk.flags & IN_LOOP == 0 {
             let loc = self.location(node);
-            return Err(self.refuse(outside, loc, NONE));
+            let kind = if walk.flags & IN_FINALLY == 0 {
+                outside
+            } else {
+                finally
+            };
+            return Err(self.refuse(kind, loc, NONE));
         }
         self.predefined(node, UNIT, 0, walk)
     }
@@ -57,7 +64,7 @@ impl<'a> Walker<'a> {
 
     /// The body of a loop is typed: the loop is `unit`, and it is expansive.
     fn leave_loop(&mut self, open: Frame, body: ExprIdx, child: Typed) -> Result<Flow, Stop> {
-        self.leave_statement(body, child)?;
+        self.leave_statement(body, child, true)?;
         if open.kind != FrameKind::While {
             self.leave_scope();
         }

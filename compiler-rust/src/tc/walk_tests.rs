@@ -339,7 +339,6 @@ fn a_construct_that_is_not_built_declines() {
         ("let a = (~x) => x", Declined::Labels),
         ("let a = dict{\"a\": 1}", Declined::Dict),
         ("let a = async () => 1", Declined::Async),
-        ("let a = _ => try 1 catch { | _ => 2 }", Declined::Try),
         ("let a = #a", Declined::VariantExpression),
         ("let a = {\"a\": 1}", Declined::ObjectExpression),
         ("let a = x => (x :> int)", Declined::Coercion),

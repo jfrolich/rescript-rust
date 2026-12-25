@@ -15346,7 +15346,7 @@ Line numbers are compiler/ml/typecore.ml's. Nothing is built. Files: `pattern.rs
     then every pattern against an instance of the scrutinee, then `generalize` of every row, then a case
     at a time: scope, guard against `bool`, body. `unify_var t (newvar ())` (4872) changes no level and
     no answer here and is left out; the test with today's checker covers it. A match with an
-    `exception` case declines as `Try` (R5b-6), a GADT constructor as `GadtConstructor` (R6c).
+    `exception` case is decision 132's, a GADT constructor declines as `GadtConstructor` (R6c).
 
 **The order of unification**, where it decides a message. Left side first.
 
@@ -15442,7 +15442,8 @@ Line numbers without a file are compiler/ml/typecore.ml's of this commit. Nothin
     for a use today, which loses these warnings. The repair is this slice's first commit.
 132. **The cases of exceptions are a second run of the same frame** (2870-2900). OCaml splits the cases: values first, all of them, their bodies and `check_partial`; then the exceptions. `try` has the second run only.
     One set of functions in `cases.rs`, told the run by a bit of the frame's state. The next case of a run is found by a scan forward, so a mixed list costs two loads a case and no list; a
-    `switch` without `exception` has one test a case, made once. A slot holds the pool row of the next case, since written and pooled places differ now.
+    `switch` without `exception` has one test a case, made once. A slot holds the pool row of the case that is typed, since written and pooled places differ now.
+    In `WalkState::cases` the values come first, then one row whose `pat` is the first row of the exceptions, then those: the reader knows from the syntax how many values there are.
     - The matched type of the second run is `exn`, with `partial_flag` false: `check_partial` is not asked, unused cases are (delayed). No value case at all is `No_value_clauses`, after the scrutinee.
     - The answer is expansive as soon as there is an exception case (2079), and for `try` always.
     - `exception` anywhere below the top of a case, in a `let` or a parameter is `Exception_pattern_below_toplevel`: an error, not a decline.

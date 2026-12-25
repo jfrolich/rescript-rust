@@ -53,7 +53,7 @@ const fn small(name: SmallName, text: &'static [&'static str]) -> Small {
     Small { text, name }
 }
 
-const SMALL: [Small; 15] = [
+const SMALL: [Small; 20] = [
     small(SmallName::None, &["{", "; ", "}"]),
     small(SmallName::None, &["{", "; ", "; ", "}"]),
     small(SmallName::None, &["(while ", " {", "})"]),
@@ -71,6 +71,20 @@ const SMALL: [Small; 15] = [
     small(SmallName::Used, &["@`a${", "}b${", "}`"]),
     small(SmallName::None, &["assert(", ")"]),
     small(SmallName::None, &["{assert(false); ", "}"]),
+    small(SmallName::None, &["(try ", " catch {| _ => ", "})"]),
+    small(SmallName::None, &["(try ", " finally {", "})"]),
+    small(
+        SmallName::Bound,
+        &["(switch ", " {| exception _ => ", " | @ => ", "})"],
+    ),
+    small(
+        SmallName::Bound,
+        &["(try ", " catch {| Failure(@) => ", "})"],
+    ),
+    small(
+        SmallName::None,
+        &["{exception E(int); try ", " catch {| E(_) => ", "}}"],
+    ),
     small(SmallName::None, &["{break; ", "}"]),
 ];
 

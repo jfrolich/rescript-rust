@@ -83,6 +83,10 @@ fn word(kind: ErrorKind) -> &'static str {
         | ErrorKind::JsNameClash
         | ErrorKind::BreakOutsideLoop
         | ErrorKind::ContinueOutsideLoop
+        | ErrorKind::BreakOutOfFinally
+        | ErrorKind::ContinueOutOfFinally
+        | ErrorKind::NoValueClauses
+        | ErrorKind::ExceptionPatternBelowToplevel
         | ErrorKind::InvalidForLoopIndex
         | ErrorKind::InvalidStringEscape
         | ErrorKind::TaggedTemplateNonTag => "other",

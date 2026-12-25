@@ -32,8 +32,6 @@ pub enum Declined {
     Async,
     /// `%raw`, `%ffi`, `%todo`, a regular expression. (R5b-6)
     Raw,
-    /// `try`, an exception pattern. (R5b-6)
-    Try,
     /// A polymorphic variant, built or matched. (R6b)
     VariantExpression,
     /// An object, a member of one read or written. (R6b)
