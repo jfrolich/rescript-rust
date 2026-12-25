@@ -30408,37 +30408,6 @@ compiled with less knowledge of the value than the check had.
   `f(dict{}, (true, K3_0x), #c(1))` matches no case and gives 5, in OCaml and
   here. The JavaScript is the same.
 
-## P — a recursive module that only names itself
-
-```rescript
-module type S = {}
-module rec A: S = {
-  module B = A
-}
-let a: module(S) = module(A)
-Console.log(a)
-```
-
-OCaml writes `let A;` and never assigns it, so this logs nothing:
-
-```js
-console.log();
-
-let A;
-```
-
-Here `A` is the empty module it was declared as, and `{}` is logged:
-
-```js
-let A = {};
-
-console.log(A);
-```
-
-`scripts/test_error_output_parity.sh` lists the fixture
-`super_errors/fixtures/unused_module_in_recursive_module_body.res`, of this form,
-in `KNOWN_JAVASCRIPT_DIFFERENCES`.
-
 ## Q — the numbers of two types with one name
 
 Where the two types of a clash print under one name, the message adds a number to

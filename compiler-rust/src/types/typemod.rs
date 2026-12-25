@@ -2366,18 +2366,21 @@ fn nondep_mty(
                 let md_type = match path.view() {
                     PathView::Pident(_) => env.lookup_module(path).ok()?.md_type.clone(),
                     PathView::Pdot(parent, name, _) => {
-                        crate::types::typecore::lookup_module_in_resolved_path(
+                        let mut pers_env = ctx.persistent_env_clone();
+                        let (_, _, md) = crate::types::typecore::lookup_module_in_resolved_path(
                             parent,
                             name.as_str(),
                             env,
-                            &mut None,
+                            &mut pers_env,
                             ctx,
-                        )?
-                        .2
-                        .md_type
+                        )?;
+                        declared_module_type(ctx, env, path, md.md_type)
                     }
                     PathView::Papply(_, _) => return None,
                 };
+                if matches!(&md_type, DeclMty::MtyAlias(_, found) if found.same(path)) {
+                    return None;
+                }
                 nondep_mty(ctx, env, mid, va, &md_type)
             } else {
                 Some(mty.clone())
@@ -2408,7 +2411,7 @@ fn nondep_mty(
                     .as_ref()
                     .map(|pt| (**pt).clone())
                     .unwrap_or_else(|| DeclMty::MtySignature(std::sync::Arc::new(vec![])));
-                e.add_module(
+                e.add_module_arg(
                     *param,
                     crate::types::decl::ModuleDeclaration {
                         md_type: default_mty,
@@ -6303,6 +6306,10 @@ type RecModuleTypes = (Vec<crate::types::typedtree::TypedModuleDeclaration>, Env
 /// OCaml `Typemod.transl_recmodule_modtypes` (typemod.ml:914-981), shared by
 /// `module rec` structures and signatures. Returns the second transition's
 /// declarations and their environment (`env2`).
+///
+/// Every environment here has the modules of the group as OCaml's
+/// `add_module ~arg:true`: like a functor parameter they have no value yet, so
+/// none of them, nor a module inside, can be aliased by a body of the group.
 fn transl_recmodule_modtypes<'a>(
     tctx: &mut TypeCheckContext<'a>,
     env: &Env,
@@ -6322,7 +6329,7 @@ fn transl_recmodule_modtypes<'a>(
     for id in &mod_ids {
         let dummy =
             crate::types::decl::ModuleType::MtyIdent(Path::pident(ctx.create_ident("#recmod#")));
-        approx_env.add_module(*id, empty_module_decl(dummy));
+        approx_env.add_module_arg(*id, empty_module_decl(dummy));
     }
 
     ctx.init_def(ctx.current_stamp());
@@ -6335,7 +6342,7 @@ fn transl_recmodule_modtypes<'a>(
 
     let mut env0 = env.clone();
     for (id, mty) in &init_decls {
-        env0.add_module(*id, empty_module_decl(mty.clone()));
+        env0.add_module_arg(*id, empty_module_decl(mty.clone()));
     }
 
     // typemod.ml:957: `Warnings.without_warnings (fun () -> transition env0 init)`.
@@ -6358,7 +6365,7 @@ fn transl_recmodule_modtypes<'a>(
 
     let mut env1 = env.clone();
     for decl in &dcl1 {
-        env1.add_module(
+        env1.add_module_arg(
             decl.md_id,
             empty_module_decl(tctx.typed.module_type(decl.md_type).mty_type.clone()),
         );
@@ -6394,7 +6401,7 @@ fn transl_recmodule_modtypes<'a>(
 
     let mut rec_env = env.clone();
     for decl in &dcl2 {
-        rec_env.add_module(
+        rec_env.add_module_arg(
             decl.md_id,
             empty_module_decl(tctx.typed.module_type(decl.md_type).mty_type.clone()),
         );
@@ -7628,7 +7635,16 @@ pub fn lookup_module_type_by_lid(
             )
             .flatten()
             {
-                if matches!(found, DeclMty::MtyAlias(..)) {
+                // The components of an alias of a unit name a child by the path
+                // it is read at (`P.N.Al`); that is no alias of its own.
+                let is_itself = |target: &Path, pers_env: &mut Option<_>| {
+                    target.last() == submod_name
+                        && lookup_module_path_by_lid(lid, arena, env, pers_env, ctx)
+                            .is_some_and(|path| path.same(target))
+                };
+                if let DeclMty::MtyAlias(_, target) = &found
+                    && !is_itself(target, pers_env)
+                {
                     return Some(found);
                 }
                 // OCaml compiler/ml/typemod.ml:1653-1659 obtains
@@ -7637,11 +7653,13 @@ pub fn lookup_module_type_by_lid(
                 // 865-880: dotted parents come from component tables (`ps_comps`)
                 // before any full persistent `ps_sig` force. Only fall back to a
                 // parent alias after the child component did not carry one itself.
-                if let Some((alias_presence, alias_path)) =
+                // It is a present alias (mtype.ml:96) whatever the parent's is: an
+                // absent one has no value of its own (translmod.ml:260-261).
+                if let Some((_, alias_path)) =
                     parent_alias_by_lid(prefix, arena, env, pers_env, ctx)
                 {
                     return Some(DeclMty::MtyAlias(
-                        alias_presence,
+                        crate::types::decl::AliasPresence::MtaPresent,
                         std::sync::Arc::new(Path::pdot_pos(
                             *alias_path,
                             submod_name,
@@ -8756,14 +8774,44 @@ fn mtype_remove_aliases(
     remove_aliases(tctx, env, &excl, mty)
 }
 
-/// `Typetexp.find_module env loc lid`: the module's path and declaration,
-/// whose module type is the declaration's own (env.ml:865-882).
+/// The module type `Env.find_module path env` gives a module whose components
+/// declare it as `declared`.
 ///
 /// A module found below an alias is itself declared as an alias, of the module
 /// it is below the target: the components of an alias are those of its target
 /// strengthened with `~aliasable:true` (`Env.scrape_alias`, env.ml:1488-1499;
 /// `Mtype.strengthen_decl`, mtype.ml:93-97). `Mtype.remove_aliases` then writes
 /// out the aliases inside it too, where it leaves a named module type as it is.
+/// The components of an alias of a unit name a child by the path it is read at;
+/// that is no alias of its own.
+///
+/// Cost: a lookup a step of the path's prefix, for a module that is no alias.
+fn declared_module_type(
+    ctx: &crate::types::context::TypeContext,
+    env: &Env,
+    path: &Path,
+    declared: crate::types::decl::ModuleType,
+) -> crate::types::decl::ModuleType {
+    use crate::types::decl::{AliasPresence, ModuleType};
+
+    let PathView::Pdot(parent, name, pos) = path.view() else {
+        return declared;
+    };
+    if matches!(&declared, ModuleType::MtyAlias(_, target) if !target.same(path)) {
+        return declared;
+    }
+    let target = crate::types::ctype::normalize_path_full(ctx, env, parent);
+    if target.same(parent) {
+        return declared;
+    }
+    ModuleType::MtyAlias(
+        AliasPresence::MtaPresent,
+        std::sync::Arc::new(Path::pdot_pos(target, *name, *pos)),
+    )
+}
+
+/// `Typetexp.find_module env loc lid`: the module's path and declaration,
+/// whose module type is the declaration's own (env.ml:865-882).
 ///
 /// Cost: the lookup of the path, and of its prefix without aliases, and
 /// [`own_module_signature`] of a signature another unit or a component table
@@ -8811,17 +8859,7 @@ fn find_module_declaration_for_lid<'a>(
     let Some(mut decl) = decl else {
         return Err(unbound(tctx));
     };
-    if let PathView::Pdot(parent, name, pos) = path.view()
-        && !matches!(decl.md_type, crate::types::decl::ModuleType::MtyAlias(..))
-    {
-        let target = crate::types::ctype::normalize_path_full(tctx.type_ctx, env, parent);
-        if !target.same(parent) {
-            decl.md_type = crate::types::decl::ModuleType::MtyAlias(
-                crate::types::decl::AliasPresence::MtaPresent,
-                std::sync::Arc::new(Path::pdot_pos(target, *name, *pos)),
-            );
-        }
-    }
+    decl.md_type = declared_module_type(tctx.type_ctx, env, &path, decl.md_type);
     // A loaded signature names its items from its unit (`A.Q.P`); the module's
     // own names them by their identifiers, as that of `module type of` does.
     if let crate::types::decl::ModuleType::MtySignature(sig) = &decl.md_type
@@ -11061,8 +11099,7 @@ fn localize_scraped_signature(
 /// `t` has the manifest `A.M.t`, which would become `type t = t`.
 ///
 /// Cost: that of [`recursive_module_signature`], or of
-/// [`localize_scraped_signature`], which copies each item once for each module
-/// it is nested in.
+/// [`localize_scraped_signature`], one copy and one walk of `sig`.
 fn own_module_signature(
     ctx: &crate::types::context::TypeContext,
     env: &Env,
@@ -11185,13 +11222,15 @@ fn recursive_module_signature(
     Some(own)
 }
 
+/// [`localize_scraped_signature`] of a signature its module declares, with
+/// the module's flat unit names. Cost: one copy of the signature and one walk
+/// ([`crate::cmi::enclosing_names::name_own_items`]), whatever the depth.
 fn localize_scraped_signature_vec(
     ctx: &crate::types::context::TypeContext,
     pers_env: Option<&crate::cmi::persistent_env::PersistentEnv>,
     sig: &[crate::types::decl::SignatureItem],
     root: &Path,
 ) -> Vec<crate::types::decl::SignatureItem> {
-    use crate::types::decl::SignatureItem as SigItem;
     // The flattened unit names registered as aliases of `root` (as for
     // `include`, include_module_alias_heads).
     let mut heads = pers_env
@@ -11205,49 +11244,14 @@ fn localize_scraped_signature_vec(
             heads.push(id.name().to_string());
         }
     }
-    let mut sig = crate::types::typecore::copy_lookup_signature_for_subst(sig, ctx);
-    let mut types = HashMap::new();
-    let mut modules = HashMap::new();
-    let mut modtypes = HashMap::new();
-    for item in &sig {
-        match item {
-            SigItem::SigType(id, _, _) => {
-                types.insert(id.name().to_string(), *id);
-            }
-            SigItem::SigModule(id, _, _) => {
-                modules.insert(id.name().to_string(), *id);
-            }
-            SigItem::SigModtype(id, _) => {
-                modtypes.insert(id.name().to_string(), *id);
-            }
-            _ => {}
-        }
-    }
-    let mut visited = HashSet::new();
-    rewrite_included_signature_paths_to_local(
-        ctx,
-        &mut sig,
-        &IncludeLocalization {
-            root_path: Some(root),
-            alias_heads: &heads,
-            types: &types,
-            modules: &modules,
-            modtypes: &modtypes,
-        },
-        &mut visited,
-        false,
+    let mut paths = smallvec::SmallVec::<[Path; 2]>::from_elem(*root, 1);
+    paths.extend(
+        heads
+            .iter()
+            .map(|head| Path::pident(Ident::create_persistent(head))),
     );
-    // The raw `ps_sig` (env.ml:719-721, 872-875) names members locally at
-    // every level: a nested module's items refer to each other by their own
-    // identifiers, not through the module (`chunk`, not `M.chunk`).
-    for item in sig.iter_mut() {
-        if let SigItem::SigModule(id, md, _) = item
-            && let crate::types::decl::ModuleType::MtySignature(nested) = &md.md_type
-        {
-            let localized = localize_scraped_signature(ctx, None, nested, &Path::pident(*id));
-            md.md_type = crate::types::decl::ModuleType::MtySignature(localized);
-        }
-    }
+    let mut sig = crate::types::typecore::copy_lookup_signature_for_subst(sig, ctx);
+    crate::cmi::enclosing_names::name_own_items(&mut sig, &paths, ctx);
     sig
 }
 

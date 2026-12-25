@@ -6000,6 +6000,10 @@ impl BuildSubtype<'_, '_> {
     /// ctype.ml `build_subtype env visited loops posi level t`. Rust has no
     /// positive loops to reproduce (`loops` is always empty in
     /// `enlarge_type`).
+    ///
+    /// An abbreviation is expanded without entry in `visited`, as in OCaml
+    /// (ctype.ml:3427): that ends because a type that is its own manifest is
+    /// refused where it is declared (`cyclic_abbrev`, ctype.ml:4259).
     fn build(
         &mut self,
         visited: &[TypeExprRef],
