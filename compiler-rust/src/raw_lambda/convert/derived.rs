@@ -1253,7 +1253,6 @@ let probe = r => switch r {
                 &[rb.var(binder)],
                 crate::lambda::ApInfo {
                     loc: LamLoc::NONE,
-                    status: crate::lambda::ApplyStatus::Na,
                 },
             );
             pat_act_list.push((pattern, CaseAction::unguarded(body)));

@@ -153,7 +153,7 @@ pub(crate) fn materialize<B: JsStmt>(
     storage.rests.clear();
     // A bound: the literal of a spliced function is among them and is never
     // found.
-    let literals = a.func_owners.iter().flatten().count();
+    let literals = splice::live_literals(js, a);
     if literals != 0 {
         js.reserve_below(a);
     }
