@@ -12,23 +12,25 @@ use super::exhaust::check_delayed;
 use super::expand::TypeTable;
 use super::foreign;
 use super::graph::{CONSTR, Graph, NONE, Ty};
-use super::name_table::Name;
+use super::module::Structure;
 use super::names::{ModuleShape, PathError, PathErrorKind};
 use super::publication::{Publisher, publish_unit};
-use super::scope::{Binder, BinderKind, Found, Key, Namespace, Resolved, Scopes, UnitSource};
+use super::scope::{
+    Binder, BinderKind, Found, HIDDEN, Namespace, Resolved, Scopes, TableId, UnitSource,
+};
 use super::segment::Segment;
 use super::unify::Checker;
 use super::walk::typetexp::{Annot, AnnotState};
-use super::walk::{Error, ErrorKind, WalkState, Walker};
+use super::walk::{Error, ErrorKind, Leaving, WalkState, Walker};
 use super::{Declined, Stop};
 use crate::binary_ast::derive::plan::DerivedIdx;
 use crate::diagnostics::WarningConfig;
-use crate::js_ir::printer::convert_ident_cow;
-use crate::parse_arena::{ExprIdx, ParseArena};
+use crate::parse_arena::{ExprIdx, LidentIdx, ModExprIdx, ParseArena};
 use crate::parser::ast::{
-    Attribute, Attributes, ConstructorArguments, ConstructorDeclaration, CoreTypeDesc, PrivateFlag,
-    RecFlag, SignatureItem, SignatureItemDesc, StructureItem, StructureItemDesc, TypeDeclaration,
-    TypeDeclarationOrigin, TypeKind, ValueBinding, ValueDescription,
+    Attribute, Attributes, ConstructorArguments, ConstructorDeclaration, CoreTypeDesc, Loc,
+    ModuleBinding, ModuleExprDesc, OpenDescription, PrivateFlag, RecFlag, SignatureItem,
+    SignatureItemDesc, StructureItem, StructureItemDesc, TypeDeclaration, TypeDeclarationOrigin,
+    TypeKind, ValueBinding, ValueDescription,
 };
 
 /// The parse tree of a unit: 24 bytes, passed once a unit and once an item.
@@ -60,6 +62,9 @@ pub(super) enum Item<'a> {
     Evaluated(ExprIdx, &'a Attributes),
     /// An external, or a value of an interface, and the location of the item (`val_loc`).
     Declared(&'a ValueDescription, u32),
+    /// `module M = ..` whose right side is a path or a structure ([`built_module`]).
+    Module(&'a ModuleBinding),
+    Open(&'a OpenDescription),
     /// A derived item, which has a plan and no syntax.
     Derived(DerivedIdx),
     /// An attribute that says nothing to a checker of types.
@@ -73,6 +78,18 @@ impl<'a> Items<'a> {
         match self {
             Items::Implementation(items) => items.len(),
             Items::Interface(items) => items.len(),
+        }
+    }
+
+    /// The items of the structure `node`, a module expression of the unit whose items
+    /// these are; themselves for [`NONE`]. O(1).
+    pub(super) fn inside(self, arena: &'a ParseArena, node: u32) -> Items<'a> {
+        if node == NONE {
+            return self;
+        }
+        match &arena.get_mod_expr(ModExprIdx(node)).pmod_desc {
+            ModuleExprDesc::Pmod_structure(items) => Items::Implementation(items),
+            _ => unreachable!("a structure"),
         }
     }
 
@@ -113,10 +130,10 @@ impl<'a> Items<'a> {
                 }
                 StructureItemDesc::Pstr_typext(_) => Declined::ExtensibleType,
                 StructureItemDesc::Pstr_exception(_) => Declined::Exception,
-                StructureItemDesc::Pstr_module(_) => Declined::Module,
+                StructureItemDesc::Pstr_module(binding) => return module_item(arena, binding),
                 StructureItemDesc::Pstr_recmodule(_) => Declined::RecursiveModule,
                 StructureItemDesc::Pstr_modtype(_) => Declined::ModuleType,
-                StructureItemDesc::Pstr_open(_) => Declined::Open,
+                StructureItemDesc::Pstr_open(open) => return open_item(arena, open),
                 StructureItemDesc::Pstr_include(_) => Declined::Include,
                 StructureItemDesc::Pstr_extension(_) | StructureItemDesc::Pstr_raw(_) => {
                     Declined::ExtensionItem
@@ -136,7 +153,7 @@ impl<'a> Items<'a> {
                 SignatureItemDesc::Psig_module(_) => Declined::Module,
                 SignatureItemDesc::Psig_recmodule(_) => Declined::RecursiveModule,
                 SignatureItemDesc::Psig_modtype(_) => Declined::ModuleType,
-                SignatureItemDesc::Psig_open(_) => Declined::Open,
+                SignatureItemDesc::Psig_open(open) => return open_item(arena, open),
                 SignatureItemDesc::Psig_include(_) => Declined::Include,
                 SignatureItemDesc::Psig_extension(_) => Declined::ExtensionItem,
             },
@@ -168,7 +185,48 @@ fn value_item<'a>(arena: &ParseArena, value: &'a ValueDescription, loc: u32) -> 
     }
 }
 
-/// A group of type declarations of the unit. 8 bytes.
+/// The right side of a module that is built.
+pub(super) enum Built<'a> {
+    Path(&'a Loc<LidentIdx>),
+    Structure,
+}
+
+/// What `node` is, or why it is not built. O(1) plus one comparison an attribute.
+pub(super) fn built_module(arena: &ParseArena, node: ModExprIdx) -> Result<Built<'_>, Declined> {
+    let module = arena.get_mod_expr(node);
+    if changes_warnings_any(arena, &module.pmod_attributes) {
+        return Err(Declined::WarningAttribute);
+    }
+    match &module.pmod_desc {
+        ModuleExprDesc::Pmod_ident(lid) => Ok(Built::Path(lid)),
+        ModuleExprDesc::Pmod_structure(_) => Ok(Built::Structure),
+        ModuleExprDesc::Pmod_functor(_)
+        | ModuleExprDesc::Pmod_apply(..)
+        | ModuleExprDesc::Pmod_constraint(..)
+        | ModuleExprDesc::Pmod_unpack(_)
+        | ModuleExprDesc::Pmod_extension(_)
+        | ModuleExprDesc::Pmod_await(_) => Err(Declined::Module),
+    }
+}
+
+fn module_item<'a>(arena: &ParseArena, binding: &'a ModuleBinding) -> Item<'a> {
+    if changes_warnings_any(arena, &binding.pmb_attributes) {
+        return Item::Declined(Declined::WarningAttribute);
+    }
+    match built_module(arena, binding.pmb_expr) {
+        Ok(_) => Item::Module(binding),
+        Err(reason) => Item::Declined(reason),
+    }
+}
+
+fn open_item<'a>(arena: &ParseArena, open: &'a OpenDescription) -> Item<'a> {
+    match changes_warnings_any(arena, &open.popen_attributes) {
+        true => Item::Declined(Declined::WarningAttribute),
+        false => Item::Open(open),
+    }
+}
+
+/// A group of type declarations of the unit. 12 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct Group {
@@ -176,13 +234,15 @@ pub struct Group {
     pub item: u32,
     /// The type index of its first declaration. The others follow it.
     pub first: u32,
+    /// The structure it is an item of (`Items::inside`); [`NONE`]: the unit.
+    pub structure: u32,
 }
 
 /// The first feature of the unit, in the order of its items, that no slice
 /// builds. A unit with an interface declines when nothing else does: its
 /// inclusion in the interface is a part of its check and is not built. No `let`
 /// is entered: what is in one declines where the walk meets it (CHECKER_REWRITE
-/// 10.22, decision 91).
+/// 10.22, decision 91), and no module either.
 ///
 /// Cost: 1 step an item and [`scan_group`]; nothing is allocated.
 pub fn scan_unit(unit: &Unit<'_>) -> Result<(), Declined> {
@@ -194,6 +254,8 @@ pub fn scan_unit(unit: &Unit<'_>) -> Result<(), Declined> {
             Item::Values(..)
             | Item::Evaluated(..)
             | Item::Declared(..)
+            | Item::Module(_)
+            | Item::Open(_)
             | Item::Derived(_)
             | Item::Nothing => {}
             Item::Declined(reason) => return Err(reason),
@@ -381,25 +443,13 @@ pub struct Worker {
     pub decls: Decls,
     pub st: AnnotState,
     pub w: WalkState,
-    /// The groups of the unit being checked, in the order of its items.
-    pub groups: Vec<Group>,
-    /// For each item that binds values, in order: the length of
-    /// `WalkState::exports` after it.
-    pub(super) values: Vec<u32>,
-    /// By [`Name`](super::name_table::Name): the generation of the unit that
-    /// last declared a type of that name; `generation` is one a unit.
-    named: Vec<u32>,
-    /// The same for the values a unit exports, by the name JavaScript gives
-    /// them.
-    js_names: Vec<u32>,
-    generation: u32,
     /// Scratch of [`Checked::publish`], and where the items of the units it
     /// named are declared.
     pub(super) publisher: Publisher,
 }
 
 /// The declarations of a unit checked to its end, in the worker that checked
-/// it: [`Worker::groups`] and the rows of [`Worker::decls`]. The worker forgets
+/// it: `WalkState::groups` and the rows of [`Worker::decls`]. The worker forgets
 /// the unit when this is dropped.
 pub struct Checked<'w>(&'w mut Worker);
 
@@ -419,9 +469,16 @@ impl Checked<'_> {
 
     /// The unit as other units read it: `publication::publish_unit` with its
     /// cost. `unit` is what was checked, `deprecated` the text of its
-    /// `@@deprecated`.
-    pub fn publish(&mut self, unit: &Unit<'_>, deprecated: Option<&str>) -> Segment {
-        publish_unit(self.0, unit, deprecated)
+    /// `@@deprecated`. `Err` for a unit with a module, whose rows are not built.
+    pub fn publish(
+        &mut self,
+        unit: &Unit<'_>,
+        deprecated: Option<&str>,
+    ) -> Result<Segment, Declined> {
+        match self.0.w.unpublished {
+            true => Err(Declined::Module),
+            false => Ok(publish_unit(self.0, unit, deprecated)),
+        }
     }
 }
 
@@ -455,11 +512,6 @@ impl Worker {
             decls: Decls::default(),
             st: AnnotState::default(),
             w: WalkState::default(),
-            groups: Vec::new(),
-            values: Vec::new(),
-            named: Vec::new(),
-            js_names: Vec::new(),
-            generation: 0,
             publisher: Publisher::default(),
         };
         worker.w.reset();
@@ -487,11 +539,8 @@ impl Worker {
     /// `Stop::General`, and is to be offered from its general form. So `Ok` says that every item was checked. The
     /// interface itself is a unit like any other.
     ///
-    /// Cost: [`scan_unit`]; the opens, a few steps each; then
-    /// `Decls::check_group` of each group and 1 step a declaration, and
-    /// `Walker::value_item` of each `let` and
-    /// `Walker::declared_value` of each external and value of an interface; at the end 1
-    /// step a value and [`check_delayed`]. A unit
+    /// Cost: [`scan_unit`]; the opens, a few steps each; then `Walker::unit`; at the
+    /// end [`Worker::check_exports`], `Scopes::mark_exported` and [`check_delayed`]. A unit
     /// that the scan declines makes no node. No allocation but the growth of
     /// the worker's pools.
     pub fn check_unit(
@@ -514,152 +563,27 @@ impl Worker {
         unit: &Unit<'_>,
         source: &mut dyn UnitSource,
     ) -> Result<(), Stop> {
-        debug_assert!(self.groups.is_empty(), "the unit before is forgotten");
+        debug_assert!(self.w.groups.is_empty(), "the unit before is forgotten");
         scan_unit(unit).map_err(Stop::Declined)?;
         self.scopes.warning_sets.start(unit.warnings.clone());
         self.scopes.enter();
         let own = self.scopes.names.intern(unit.name);
         self.scopes.hide_unit(own);
         self.open_initial(unit, source)?;
-        self.scopes.enter();
-        let bound = self.scopes.log.len() as u32;
-        self.generation = match self.generation.checked_add(1) {
-            Some(generation) => generation,
-            None => {
-                self.named.clear();
-                self.js_names.clear();
-                1
-            }
-        };
-        for at in 0..unit.items.len() {
-            // Of the module after `Pervasives`, an open, a group.
-            self.c.set_env(self.scopes.environment);
-            match unit.items.item(unit.arena, at) {
-                Item::Types(recursive, group) => {
-                    // The declarations are later than every type of a value so
-                    // far, so a variable left in one cannot become them
-                    // (`init_def (Ident.current_time ())`,
-                    // compiler/ml/typemod.ml:1696; `get_level`,
-                    // compiler/ml/ctype.ml:562). Without such a variable
-                    // nothing could, and they have no scope.
-                    if self.w.weak {
-                        self.c.g.begin_def();
-                    }
-                    let Worker {
-                        c,
-                        scopes,
-                        decls,
-                        st,
-                        ..
-                    } = self;
-                    let mut annot = Annot {
-                        c,
-                        scopes,
-                        arena: unit.arena,
-                        st,
-                        units: source,
-                    };
-                    decls.check_group(&mut annot, recursive, group)?;
-                    self.unique_names()?;
-                    let first = self.decls.group;
-                    if self.w.weak {
-                        let scope = self.c.g.level;
-                        // The `t#row` of the group too.
-                        let rows = self.decls.group_rows..first + self.decls.group_len;
-                        self.c.types.scoped += rows.len() as u32;
-                        for type_index in rows {
-                            self.c.types.rows[type_index as usize].scope = scope;
-                        }
-                    }
-                    self.groups.push(Group {
-                        item: at as u32,
-                        first,
-                    });
-                }
-                Item::Values(recursive, bindings) => {
-                    self.w.rows.begin(unit.arena);
-                    let Worker {
-                        c,
-                        scopes,
-                        decls,
-                        st,
-                        w,
-                        ..
-                    } = self;
-                    let annot = Annot {
-                        c,
-                        scopes,
-                        arena: unit.arena,
-                        st,
-                        units: source,
-                    };
-                    Walker { annot, decls, w }.value_item(recursive, bindings)?;
-                    self.values.push(self.w.exports.len() as u32);
-                }
-                Item::Evaluated(expression, attributes) => {
-                    self.w.rows.begin(unit.arena);
-                    let Worker {
-                        c,
-                        scopes,
-                        decls,
-                        st,
-                        w,
-                        ..
-                    } = self;
-                    let annot = Annot {
-                        c,
-                        scopes,
-                        arena: unit.arena,
-                        st,
-                        units: source,
-                    };
-                    Walker { annot, decls, w }.expression_item(expression, attributes)?;
-                }
-                Item::Declared(value, loc) => {
-                    let Worker {
-                        c,
-                        scopes,
-                        decls,
-                        st,
-                        w,
-                        ..
-                    } = self;
-                    let annot = Annot {
-                        c,
-                        scopes,
-                        arena: unit.arena,
-                        st,
-                        units: source,
-                    };
-                    Walker { annot, decls, w }.declared_value(value, loc)?;
-                    self.values.push(self.w.exports.len() as u32);
-                }
-                Item::Derived(idx) => {
-                    let Worker {
-                        c,
-                        scopes,
-                        decls,
-                        st,
-                        w,
-                        ..
-                    } = self;
-                    let annot = Annot {
-                        c,
-                        scopes,
-                        arena: unit.arena,
-                        st,
-                        units: source,
-                    };
-                    Walker { annot, decls, w }.derived_item(idx)?;
-                    self.values.push(self.w.exports.len() as u32);
-                }
-                Item::Nothing => {}
-                Item::Declined(reason) => return Err(Stop::Declined(reason)),
-            }
-        }
+        let mut walker = self.walker(unit, source);
+        let names = walker.unit()?;
         self.c.set_env(self.scopes.environment);
-        self.check_values()?;
-        self.scopes.mark_exported(bound);
+        self.check_exports(names)?;
+        self.scopes.mark_exported(names.log);
+        check_delayed(&mut self.walker(unit, source))?;
+        match self.w.rows.shared_node {
+            true => Err(Stop::Declined(Declined::SharedNode)),
+            false => Ok(()),
+        }
+    }
+
+    /// The walk over `unit`. O(1).
+    fn walker<'a>(&'a mut self, unit: &Unit<'a>, units: &'a mut dyn UnitSource) -> Walker<'a> {
         let Worker {
             c,
             scopes,
@@ -673,89 +597,148 @@ impl Worker {
             scopes,
             arena: unit.arena,
             st,
-            units: source,
+            units,
         };
-        check_delayed(&mut Walker { annot, decls, w })?;
-        match self.w.rows.shared_node {
-            true => Err(Stop::Declined(Declined::SharedNode)),
-            false => Ok(()),
+        Walker {
+            annot,
+            decls,
+            w,
+            unit: unit.items,
         }
-    }
-
-    /// Value `at` of `WalkState::exports` when the unit exports it: no later
-    /// value of the name replaced it (`simplify_signature`,
-    /// compiler/ml/typemod.ml:684-697). 1 step.
-    pub(super) fn exported(&self, at: usize) -> Option<Binder> {
-        exported(&self.scopes, self.w.exports[at])
     }
 
     /// `check_js_names ~toplevel:true` and `check_nongen_schemes` of what the
     /// unit exports (compiler/ml/typemod.ml:1859-1864; the names of an interface too,
-    /// compiler/core/js_implementation.ml:55): two values with one name in
+    /// compiler/core/js_implementation.ml:55): two values or modules with one name in
     /// JavaScript are an error (`Js_name_clash`), but for an external, which has
     /// none (655), and so is one whose type has a variable that is not generic
-    /// (`Non_generalizable`). Before that one, [`Worker::shows_row_type`].
+    /// (`Non_generalizable`, `Non_generalizable_module`). Before that one,
+    /// [`Worker::shows_row_type`]: the inclusion in the inferred signature, that of a
+    /// module's own values too.
     ///
     /// All names are asked before the first type.
     ///
-    /// Cost: 1 step a value, O(the names' bytes); in a unit with a fixed type a
-    /// walk of each type; when an item left such a
-    /// variable 1 step more and `Checker::closed_schema` of each. A name JavaScript cannot
-    /// have, and only that, is spelled anew, which allocates.
-    fn check_values(&mut self) -> Result<(), Stop> {
-        for at in 0..self.w.exports.len() {
-            let Some(binder) = self.exported(at) else {
-                continue;
-            };
-            let binder = binder.0 as usize;
-            if self.scopes.binders.kind[binder] == BinderKind::External {
-                continue;
-            }
-            let name = self.js_name(Key(self.scopes.binders.key[binder]).name());
-            if name.0 as usize >= self.js_names.len() {
-                self.js_names.resize(self.scopes.names.len() as usize, 0);
-            }
-            let last = &mut self.js_names[name.0 as usize];
-            if *last == self.generation {
-                return Err(self.refuse(ErrorKind::JsNameClash, binder));
-            }
-            *last = self.generation;
+    /// Cost: `JsNames::clash`; when an item left such a variable, or the unit has a
+    /// fixed type, 1 step a member of the unit and its modules. Then for a variable one
+    /// `Checker::closed_schema` of all, each node once, and only for the error of the
+    /// types one after another; for a fixed type a walk of each type.
+    fn check_exports(&mut self, names: Structure) -> Result<(), Stop> {
+        let clash = self.w.js_names.clash(&mut self.scopes, names.log, true);
+        if let Some(binder) = clash {
+            return Err(self.refuse(ErrorKind::JsNameClash, binder.0 as usize));
         }
-        // The inclusion in the inferred signature comes before the variables.
-        if self.decls.row_types != 0 {
-            for at in 0..self.w.exports.len() {
-                let Some(binder) = self.exported(at) else {
-                    continue;
-                };
-                let scheme = self.scopes.binders.payload[binder.0 as usize];
-                let ty = self.w.schemes[scheme as usize].ty;
-                if self.shows_row_type(ty) {
-                    return Err(self.refuse(ErrorKind::RowTypeInSignature, binder.0 as usize));
-                }
-            }
-        }
-        if !self.w.weak {
+        let fixed = !self.w.fixed_rows.is_empty();
+        if !self.w.weak && !fixed {
             return Ok(());
         }
-        for at in 0..self.w.exports.len() {
-            let Some(binder) = self.exported(at) else {
-                continue;
-            };
-            let binder = binder.0 as usize;
-            let scheme = self.scopes.binders.payload[binder];
-            let ty = self.w.schemes[scheme as usize].ty;
-            if !self.c.closed_schema([ty]) {
-                return Err(self.refuse(ErrorKind::NonGeneralizable, binder));
-            }
+        let mut leaving = std::mem::take(&mut self.w.leaving);
+        self.collect_exports(names, &mut leaving);
+        // The inclusion in the inferred signature comes before the variables.
+        let shown = if fixed { self.shown_row_type(&leaving) } else { None };
+        let not_general = match self.w.weak && shown.is_none() {
+            true => self.not_general(&leaving),
+            false => None,
+        };
+        self.w.leaving = leaving;
+        if let Some(value) = shown {
+            return Err(self.refuse(ErrorKind::RowTypeInSignature, value as usize));
         }
-        Ok(())
+        match not_general {
+            Some(binder) => {
+                let kind = match self.scopes.binders.kind[binder] {
+                    BinderKind::Module => ErrorKind::NonGeneralizableModule,
+                    _ => ErrorKind::NonGeneralizable,
+                };
+                Err(self.refuse(kind, binder))
+            }
+            None => Ok(()),
+        }
     }
 
-    /// Whether the type of a value has a `t#row` of this unit in it, outside of `t`
-    /// itself: OCaml's inclusion of the unit in the signature inferred for it
-    /// refuses the value, whatever an interface shows (CHECKER_REWRITE.md, "R6b as
-    /// designed"). One of another unit is accepted. 1 step a node.
-    fn shows_row_type(&mut self, root: Ty) -> bool {
+    /// The values the unit exports, those of a module as one run.
+    fn collect_exports(&self, names: Structure, leaving: &mut Leaving) {
+        let Leaving {
+            values,
+            runs,
+            tables,
+        } = leaving;
+        values.clear();
+        runs.clear();
+        for at in names.log as usize..self.scopes.log.len() {
+            #[cfg(test)]
+            super::steps::tick();
+            let binder = self.scopes.log[at] as usize;
+            let binders = &self.scopes.binders;
+            if self.scopes.heads[binders.key[binder] as usize] != binder as u32
+                || binders.used[binder] & HIDDEN != 0
+            {
+                continue;
+            }
+            match binders.kind[binder] {
+                BinderKind::Let => values.push(binder as u32),
+                BinderKind::Module => {
+                    let table = TableId(binders.payload[binder]);
+                    self.scopes.values_in(table, tables, values);
+                }
+                _ => continue,
+            }
+            runs.push((binder as u32, values.len() as u32));
+        }
+    }
+
+    /// The type of a value of the unit. O(1).
+    fn type_of(&self, value: u32) -> Ty {
+        self.w.schemes[self.scopes.binders.payload[value as usize] as usize].ty
+    }
+
+    /// The first value or module the unit exports with a variable that is not generic.
+    fn not_general(&mut self, leaving: &Leaving) -> Option<usize> {
+        let Leaving { values, runs, .. } = leaving;
+        let (rows, payloads) = (&self.w.schemes, &self.scopes.binders.payload);
+        let ty = |&value: &u32| rows[payloads[value as usize] as usize].ty;
+        if self.c.closed_schema(values.iter().map(ty)) {
+            return None;
+        }
+        let mut start = 0;
+        for &(binder, end) in runs {
+            let end = end as usize;
+            if !self.c.closed_schema(values[start..end].iter().map(ty)) {
+                return Some(binder as usize);
+            }
+            start = end;
+        }
+        None
+    }
+
+    /// The first value whose type shows the `t#row` of a fixed type; of a module the
+    /// first in it.
+    #[cold]
+    fn shown_row_type(&mut self, leaving: &Leaving) -> Option<u32> {
+        let mut start = 0;
+        for &(_, end) in &leaving.runs {
+            let mut first = None;
+            for &value in &leaving.values[start..end as usize] {
+                if first.is_none_or(|first| value < first)
+                    && self.shows_row_type(self.type_of(value), value)
+                {
+                    first = Some(value);
+                }
+            }
+            if first.is_some() {
+                return first;
+            }
+            start = end as usize;
+        }
+        None
+    }
+
+    /// Whether the type of a value has a `t#row` in it, outside of `t` itself, that is
+    /// declared in a structure around the value: OCaml's inclusion of the unit in the
+    /// signature inferred for it refuses the value, whatever an interface shows
+    /// (CHECKER_REWRITE.md, "R6b as designed"). One of another unit, and one the value
+    /// names through a module, is accepted (`is_constr_row ~allow_ident:false`,
+    /// compiler/ml/btype.ml:218-223). 1 step a node, a binary search a `t#row`.
+    fn shows_row_type(&mut self, root: Ty, value: u32) -> bool {
         let c = &mut self.c;
         let generation = c.fresh_marks();
         let base = c.g.work.len();
@@ -770,8 +753,13 @@ impl Worker {
             super::steps::tick();
             let node = c.g.nodes[ty.0 as usize];
             if node.tag() == CONSTR && self.decls.row_of(node.a).flags & ROW_OF != 0 {
-                c.g.work.truncate(base);
-                return true;
+                let binder = self.decls.uses.binders[node.a as usize][0];
+                let rows = &self.w.fixed_rows;
+                let at = rows.binary_search_by_key(&binder, |row| row.binder);
+                if value < rows[at.expect("a row of the unit")].end {
+                    c.g.work.truncate(base);
+                    return true;
+                }
             }
             let mut at = 0;
             while let Some(child) = c.child(node, at) {
@@ -782,7 +770,7 @@ impl Worker {
         false
     }
 
-    /// The error `kind` of a value the unit exports. O(1).
+    /// The error `kind` of a value or module the unit exports. O(1).
     #[cold]
     fn refuse(&mut self, kind: ErrorKind, binder: usize) -> Stop {
         self.w.error = Some(Error {
@@ -791,41 +779,6 @@ impl Worker {
             a: binder as u32,
         });
         Stop::Error
-    }
-
-    /// The name of a value of the unit in JavaScript (`Ext_ident.convert`;
-    /// `default` stays, compiler/ml/typemod.ml:666-668). O(its bytes).
-    fn js_name(&mut self, name: Name) -> Name {
-        let text = self.scopes.names.text(name);
-        if text == "default" {
-            return name;
-        }
-        match convert_ident_cow(text) {
-            std::borrow::Cow::Borrowed(same) if same.len() == text.len() => name,
-            other => {
-                let other = other.into_owned();
-                self.scopes.names.intern(&other)
-            }
-        }
-    }
-
-    /// `check_name check_type` of the declarations of the last group
-    /// (compiler/ml/typemod.ml:1523 and, for an interface, 801): a unit
-    /// declares a type name once, else `Repeated_name`. OCaml asks before it
-    /// checks the group; both are `Stop::Error`. 1 step a declaration.
-    fn unique_names(&mut self) -> Result<(), Stop> {
-        self.named.resize(self.scopes.names.len() as usize, 0);
-        let group = self.decls.group as usize;
-        for row in &self.decls.rows[group..group + self.decls.group_len as usize] {
-            #[cfg(test)]
-            super::steps::tick();
-            let last = &mut self.named[row.name.0 as usize];
-            if *last == self.generation {
-                return Err(Stop::Error);
-            }
-            *last = self.generation;
-        }
-        Ok(())
     }
 
     /// The modules a unit starts with, opened in the current scope.
@@ -917,17 +870,10 @@ impl Worker {
             decls,
             st,
             w,
-            groups,
-            values,
-            named: _,
-            js_names: _,
-            generation: _,
             publisher: _,
         } = self;
         decls.reset(c, scopes, st);
         w.reset();
-        groups.clear();
-        values.clear();
     }
 }
 
@@ -962,7 +908,7 @@ mod tests {
     #[test]
     fn sizes() {
         assert_eq!(std::mem::size_of::<Items<'_>>(), 24);
-        assert_eq!(std::mem::size_of::<Group>(), 8);
+        assert_eq!(std::mem::size_of::<Group>(), 12);
         assert_eq!(std::mem::size_of::<Checked<'_>>(), 8);
         assert_eq!(std::mem::size_of::<Opens<'_>>(), 24);
     }

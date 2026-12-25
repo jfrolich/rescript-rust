@@ -232,6 +232,40 @@ fn a_record_and_a_variant_have_the_types_of_their_general_form() {
     }
 }
 
+/// A derived item is one of its module: a member of it, and no value of the unit
+/// around it.
+/// The derive leaves a module in an expression as it is, so there is none in one.
+#[test]
+fn a_derived_item_in_a_module_is_a_member_of_it() {
+    let around = Around::new(&[("Lib", RECORD_LIBRARY)]);
+    let mut side = around.library.worker();
+    let inside = "@spice type t = {x: int}";
+    for (text, accepted) in [
+        (
+            format!("module M = {{\n{inside}\n}}\nlet f = M.t_encode\nlet g = M.t_decode"),
+            true,
+        ),
+        (
+            format!("module M = {{\n{inside}\n}}\nlet f = t_encode"),
+            false,
+        ),
+    ] {
+        assert_eq!(around.today(&text).is_ok(), accepted, "{text}");
+        let (arena, structure) = front(&text, true);
+        assert!(arena.plans().item_count() > 0, "{text}: no plan");
+        let unit = Unit {
+            opens: Opens {
+                nopervasives: true,
+                modules: &around.opens,
+            },
+            ..unit_of(&arena, &structure)
+        };
+        let checked = side.worker.check_unit(&unit, &mut side.units).map(drop);
+        let expected = if accepted { Ok(()) } else { Err(Stop::Error) };
+        assert_eq!(checked, expected, "{text}");
+    }
+}
+
 /// A plan that does not hold: the unit is not judged by it, and the worker is as
 /// before.
 #[test]
@@ -276,6 +310,219 @@ fn a_plan_that_does_not_hold_asks_for_the_general_form() {
             "after {text}"
         );
     }
+}
+
+const HOLDS: Result<(), Stop> = Ok(());
+const GENERAL: Result<(), Stop> = Err(Stop::General);
+
+/// What a unit declares itself before a derived item, which names the library by its
+/// written path: the unit's first lines, the item, and what the new checker answers from
+/// its plan. A value of another type is used as it is, by the general form too.
+const REPLACED: &[(&str, &str, Result<(), Stop>)] = &[
+    // The library's own values, in a module of the unit, by an alias and by an `open`.
+    (
+        "module Spice = {let intToJson = Spice.intToJson}",
+        "@spice.encode type t = int",
+        HOLDS,
+    ),
+    (
+        "module Spice = Spice",
+        "@spice type t = {x: int, y?: string}",
+        HOLDS,
+    ),
+    (
+        "module Spice = Lib.Spice\nmodule JSON = Lib.JSON",
+        "@spice type t = A | B(int)",
+        HOLDS,
+    ),
+    ("open Lib", "@spice type t = {x: int}", HOLDS),
+    (
+        "module Own = {module Spice = Spice}\nopen Own",
+        "@spice type t = {x: int}",
+        HOLDS,
+    ),
+    (
+        "module Own = {module JSON = JSON\nmodule Array = Array}\nopen Own",
+        "@spice type t = A | B(int)",
+        HOLDS,
+    ),
+    // One replaced: another arity, a label, too general, another argument or result, none.
+    (
+        "module Spice = {let intToJson = (_: int, _: int) => JSON.Null}",
+        "@spice.encode type t = int",
+        GENERAL,
+    ),
+    (
+        "module Spice = {let intToJson = (~v: int) => {let _ = v\nJSON.Null}}",
+        "@spice.encode type t = int",
+        GENERAL,
+    ),
+    (
+        "module Spice = {let intToJson = (_: int) => (_: int) => JSON.Null}",
+        "@spice.encode type t = int",
+        HOLDS,
+    ),
+    (
+        "module Spice = {let intToJson = _ => JSON.Null}",
+        "@spice.encode type t = int",
+        HOLDS,
+    ),
+    (
+        "module Spice = {let intToJson = (_: string) => JSON.Null}",
+        "@spice.encode type t = int",
+        HOLDS,
+    ),
+    (
+        "module Spice = {let intToJson = (_: int) => 1}",
+        "@spice.encode type t = int",
+        HOLDS,
+    ),
+    (
+        "module Spice = {external intToJson: int => JSON.t = \"%raw\"}",
+        "@spice.encode type t = int",
+        GENERAL,
+    ),
+    (
+        "module Spice = {let stringToJson = 1}",
+        "@spice.encode type t = int",
+        GENERAL,
+    ),
+    (
+        "module Spice = {let intToJson = Spice.intToJson\nlet arrayToJson = (f: 'a => JSON.t) => (_: array<'a>) => {let _ = f\nJSON.Null}}",
+        "@spice.encode type t = array<int>",
+        GENERAL,
+    ),
+    (
+        "module Own = {module Spice = {let intToJson = (_: int) => 1}}\nopen Own",
+        "@spice.encode type t = int",
+        HOLDS,
+    ),
+    (
+        "module Own = {module Spice = {let intToJson = Spice.intToJson}}\nopen Own",
+        "@spice.encode type t = int",
+        HOLDS,
+    ),
+    // The JSON type: another one, one with a parameter, without a constructor, private.
+    (
+        "module JSON = {type rec t = Null | Object(dict<t>) | String(string)}",
+        "@spice.encode type t = {x: int}",
+        GENERAL,
+    ),
+    (
+        "module JSON = {type t<'a> = Object(dict<'a>)}",
+        "@spice.encode type t = {x: int}",
+        GENERAL,
+    ),
+    (
+        "module JSON = {type t = JSON.t}",
+        "@spice.encode type t = {x: int}",
+        GENERAL,
+    ),
+    (
+        "module JSON = {type t = JSON.t}",
+        "@spice.encode type t = int",
+        HOLDS,
+    ),
+    (
+        "module JSON = {type t = int}",
+        "@spice.encode type t = int",
+        HOLDS,
+    ),
+    (
+        "module JSON = {type t = int}\nmodule Spice = {let intToJson = (v: int) => v}",
+        "@spice.encode type t = int",
+        HOLDS,
+    ),
+    (
+        "module JSON = {type rec t = private Object(dict<t>) | Null}",
+        "@spice.encode type t = {x: int}",
+        Err(Stop::Declined(Declined::PrivateType)),
+    ),
+    // What a record and a variant read.
+    (
+        "module Array = {let length = 1}",
+        "@spice.decode type t = A(int) | B",
+        GENERAL,
+    ),
+    (
+        "module Array = {let length = (_: array<int>) => 1}",
+        "@spice.decode type t = A(int) | B",
+        GENERAL,
+    ),
+    (
+        "module Option = {let map = 1\nlet getOr = 2}",
+        "@spice.decode type t = {@spice.default(0) x: int}",
+        GENERAL,
+    ),
+    (
+        "module Dict = {let get = (_: int) => 1}",
+        "@spice.decode type t = {x: int}",
+        GENERAL,
+    ),
+    // A constructor and a type of the unit itself.
+    (
+        "type result<'a, 'b> = int",
+        "@spice.decode type t = {x: int}",
+        HOLDS,
+    ),
+];
+
+/// A plan that holds in such a unit gives the types and the warnings of the general form
+/// in today's checker; one that does not asks for the general form.
+#[test]
+fn a_unit_that_replaces_a_part_of_the_library() {
+    let library = tagged_library();
+    let mut wrong = Vec::new();
+    for library in [RECORD_LIBRARY, &library] {
+        let around = Around::new(&[("Lib", library)]);
+        let mut side = around.library.worker();
+        for (own, item, expected) in REPLACED {
+            let text = format!("{own}\n{item}");
+            // The new checker names a type by the path below `Own`; it publishes no such unit.
+            let today = around.today(&text).map(|values| values.replace("Own.", ""));
+            let (plan, items) = around.new_checker(&mut side, &text, true);
+            let (general, _) = around.new_checker(&mut side, &text, false);
+            let right = match &plan {
+                Ok(values) => today.as_ref() == Ok(values),
+                Err(Stop::General | Stop::Declined(_)) => true,
+                Err(Stop::Error) => false,
+            };
+            let same = match &general {
+                Err(Stop::Declined(_)) => true,
+                Ok(values) => today.as_ref() == Ok(values),
+                Err(_) => today.is_err(),
+            };
+            if items == 0
+                || !right
+                || !same
+                || plan.as_ref().map(|_| ()) != expected.as_ref().map(|_| ())
+            {
+                wrong.push(format!(
+                    "{text}\n  plan {plan:?}\n  general {general:?}\n  today {today:?}"
+                ));
+            }
+            if plan.is_ok() && today.is_ok() {
+                let options = CompilerOptions {
+                    warning_specs: vec![RAISED.to_string()],
+                    ..options(&around.opens, false)
+                };
+                let (arena, structure) = front(&text, true);
+                let unit = Unit {
+                    opens: Opens {
+                        nopervasives: true,
+                        modules: &around.opens,
+                    },
+                    ..unit_of(&arena, &structure)
+                };
+                let new = reports_of(&mut side, &unit, &text);
+                let old = todays_reports_with(&around.library, &options, &text);
+                if new != old {
+                    wrong.push(format!("{text}\n  warnings {new:?}\n  today {old:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
 }
 
 /// Each condition of an obligation: a unit that is opened last, a unit, and the

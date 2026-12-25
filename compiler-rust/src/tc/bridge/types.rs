@@ -54,8 +54,6 @@ pub(crate) struct Held<'a> {
     pub(crate) scopes: &'a Scopes,
     pub(crate) decls: &'a Decls,
     pub(crate) w: &'a WalkState,
-    /// `Worker::values`.
-    pub(crate) values: &'a [u32],
 }
 
 /// O(1): the first stamp no binder of the unit held has.
@@ -81,16 +79,9 @@ impl<'a> Types<'a> {
             st,
             publisher,
             w,
-            values,
-            ..
         } = worker;
         let decls = &*decls;
-        let held = Held {
-            scopes,
-            decls,
-            w,
-            values,
-        };
+        let held = Held { scopes, decls, w };
         let types = Types {
             ctx,
             forward: vec![UNMADE; c.g.nodes.len()],

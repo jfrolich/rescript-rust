@@ -1,0 +1,595 @@
+//! Tests of structures, aliases, opens and local modules (R5b-5, CHECKER_REWRITE.md
+//! 10.22, decisions 110 to 122): the verdict and the warnings of today's checker.
+//! Each verdict of the tables was OCaml's too.
+
+use super::bridge::rows::has_tree;
+use super::decl_oracle::{Library, NewSide, Published, parsed, unit_of};
+use super::report_tests::{new_reports, todays_reports};
+use super::unit::Worker;
+use super::walk::ErrorKind;
+use super::{Declined, Stop, steps};
+use crate::driver::{CompilerOptions, compile_source_in_process};
+
+const DEP: &str = "\
+type t = A | B(int)
+type r = {x: int, y: string}
+let v = 1
+module Sub = {
+  type s = int
+  let u = \"\"
+  module Deep = {let d = 1.5}
+}
+module Again = Sub
+@deprecated(\"gone\") module Old = {let o = 1}";
+
+const CELL: &str = "type cell<'a> = {mutable contents: 'a}\nexternal ref: 'a => cell<'a> = \"%makeref\"\ntype opt<'a> = N | S('a)\n";
+
+/// What today's checker says of `text`.
+fn today(library: &Library, text: &str) -> bool {
+    let options = CompilerOptions {
+        check_only: true,
+        nopervasives: true,
+        warning_specs: vec!["-a".to_string()],
+        ..Default::default()
+    };
+    let registry = &library.registry;
+    compile_source_in_process(text, "Case.res", "Case", &options, registry, false, None).is_ok()
+}
+
+fn new(side: &mut NewSide, text: &str) -> Result<(), Stop> {
+    let (arena, structure) = parsed(text);
+    let NewSide { worker, units, .. } = side;
+    worker
+        .check_unit(&unit_of(&arena, &structure), units)
+        .map(drop)
+}
+
+/// Whether each program is accepted, by its text and by both checkers.
+fn judged(programs: &[(&str, bool)], before: &str) {
+    let library = Library::new(&[("Dep", DEP)]);
+    let mut side = library.worker();
+    let mut wrong = Vec::new();
+    for &(program, accepted) in programs {
+        let text = format!("{before}{program}");
+        let (old, new) = (today(&library, &text), new(&mut side, &text));
+        let expected = if accepted { Ok(()) } else { Err(Stop::Error) };
+        if old != accepted || new != expected {
+            wrong.push(format!(
+                "{program}\n  expected {accepted}, today {old}, new {new:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+#[test]
+fn structures_aliases_and_opens() {
+    judged(
+        &[
+            ("module M = {let x = 1}\nlet y: int = M.x", true),
+            ("module M = {let x = 1}\nlet y: string = M.x", false),
+            (
+                "module M = {module N = {let x = 1}}\nlet y: int = M.N.x",
+                true,
+            ),
+            ("module M = {type t = int\nlet x = M.y}", false),
+            (
+                "module N = {module M = {let x = 1}\nlet y = M.x}\nlet z = M.x",
+                false,
+            ),
+            // Two of one shape are two.
+            (
+                "module A = {type t = X}\nmodule B = {type t = X}\nlet f = (a: A.t): B.t => a",
+                false,
+            ),
+            (
+                "module A = {type t = X}\nmodule B = A\nlet f = (a: A.t): A.t => a\nlet g = A.X",
+                true,
+            ),
+            // A name once a structure, and once more in another.
+            ("module M = {}\nmodule M = {}", false),
+            ("module M = {}\nmodule M = Dep", false),
+            ("module M = {module M = {let x = 1}\nlet y = M.x}", true),
+            ("module M = {type t = int\ntype t = string}", false),
+            ("module M = {type t = int and t = string}", false),
+            ("type t = int\nmodule M = {type t = string}", true),
+            ("open Dep\ntype t = int\nmodule Sub = {}", true),
+            (
+                "module M = {let x = 1\nlet x = \"\"}\nlet y: string = M.x",
+                true,
+            ),
+            // Names of JavaScript.
+            ("module M = {let \\\"a-b\" = 1\nlet \\\"a$b\" = 2}", false),
+            ("module M = {let delete = 1\nlet \\\"$$delete\" = 2}", false),
+            // An external has no field in JavaScript.
+            (
+                "module M = {external delete: int = \"%n\"\nlet \\\"$$delete\" = 1}",
+                true,
+            ),
+            ("module N = {module P = {}\nlet \\\"P\" = 2}", false),
+            ("module Q = {}\nlet \\\"Q\" = 2", false),
+            (
+                "module N = {let default = 1\nlet \\\"$$default\" = 2}",
+                false,
+            ),
+            ("let default = 1\nlet \\\"$$default\" = 2", true),
+            // Aliases.
+            ("module N = Dep\nlet x: int = N.v", true),
+            (
+                "module N = Dep.Sub\nlet x: string = N.u\nlet y = N.Deep.d",
+                true,
+            ),
+            ("module N = Dep.Nope", false),
+            ("module N = Nope", false),
+            (
+                "module N = Dep\nmodule P = N.Again\nlet x: string = P.u",
+                true,
+            ),
+            (
+                "module M = {let x = 1}\nmodule N = M\nmodule P = N\nlet y: int = M.x",
+                true,
+            ),
+            // Opens.
+            ("open Dep\nlet x: int = v\nlet y: t = B(1)", true),
+            ("open Dep.Sub\nlet x = v", false),
+            ("open Dep\nopen Sub\nlet x: string = u", true),
+            ("open Dep\nopen Again\nlet x: s = 1", true),
+            ("open Nope", false),
+            (
+                "module A = {let y = 1}\nmodule B = {open A\nlet z = y}\nlet w = B.y",
+                false,
+            ),
+            (
+                "module A = {let y = 1}\nmodule B = {open A\nlet z = y}\nlet w = B.z",
+                true,
+            ),
+            (
+                "module A = {let y = 1}\nmodule B = {open A}\nlet w = y",
+                false,
+            ),
+            ("let f = () => {open Dep\nv}\nlet g: unit => int = f", true),
+            ("let f = () => {open Dep\nv}\nlet g = v", false),
+            ("let f = (): string => {open Dep\nv}", false),
+            ("let f = () => {open Nope\n1}", false),
+            ("%%private(let a = 1)\nlet b = a", true),
+            ("%%private(let a = 1)\nlet a = \"\"", true),
+            // An expression that is an item of a module.
+            ("module M = {let f = x => x\nf(1)}", true),
+            ("module M = {nope}", false),
+        ],
+        "",
+    );
+}
+
+#[test]
+fn a_local_module() {
+    judged(
+        &[
+            (
+                "let f = () => {module M = {let x = 1}\nM.x}\nlet g: unit => int = f",
+                true,
+            ),
+            (
+                "let f = () => {module M = {let x = 1}\nM.x}\nlet g = M.x",
+                false,
+            ),
+            ("let f = () => {module M = {type t = A}\nM.A}", false),
+            (
+                "let f = () => {module M = {type t = int\nlet x: t = 1}\nM.x}\nlet g: unit => int = f",
+                true,
+            ),
+            (
+                "let f = () => {module M = {type t = A\nlet x = 1}\n(M.A, 1)}",
+                false,
+            ),
+            (
+                "let f = () => {module M = {type t = A\nlet g = a => switch a {| A => 1}}\nM.g(M.A)}",
+                true,
+            ),
+            (
+                "let f = x => {module M = {type t = A\nlet y = (z => z)(x == A)}\n1}",
+                false,
+            ),
+            (
+                "let f = x => {module M = {let y = x}\nM.y}\nlet g: int => int = f",
+                true,
+            ),
+            // It is as general as its values.
+            (
+                "let f = {module M = {let id = x => x}\nM.id}\nlet g = (f(1), f(\"\"))",
+                true,
+            ),
+            (
+                "let f = {module M = {let c = (x => x)(1)}\nx => x}\nlet g = (f(1), f(\"\"))",
+                false,
+            ),
+            (
+                "let f = {module M = Dep\nx => x}\nlet g = (f(1), f(\"\"))",
+                true,
+            ),
+            ("let f = {open Dep\nx => x}\nlet g = (f(1), f(\"\"))", true),
+            // The variables of an annotation.
+            (
+                "let f = (x: 'a) => {module M = {let y: 'a = 1}\n(x: 'a)}\nlet g = (f(1), f(\"\"))",
+                true,
+            ),
+            (
+                "let f = (x: 'a) => {module M = {let y: 'a = 1\nlet z: 'a = \"\"}\n(x: 'a)}",
+                true,
+            ),
+            (
+                "let f = (x: 'a) => {module M = {module N = {let y: 'a = 1}}\nlet z: 'a = 1\nx}\nlet g = f(\"\")",
+                false,
+            ),
+            // Aliases, and modules in modules in bodies.
+            (
+                "let f = () => {module N = Dep.Sub\nN.u}\nlet g: unit => string = f",
+                true,
+            ),
+            ("let f = () => {module N = Nope\n1}", false),
+            (
+                "let f = () => {module M = {let y = {module N = {let z = 1}\nN.z}}\nM.y}\nlet g: unit => int = f",
+                true,
+            ),
+            (
+                "let rec f = x => {module M = {type t = int}\nopen Dep\nf(x)}",
+                true,
+            ),
+        ],
+        "external \\\"==\": ('a, 'a) => bool = \"%equal\"\n",
+    );
+}
+
+/// Decisions 119 and 120: who may fill a variable that a value was left with.
+#[test]
+fn a_variable_left_weak_is_not_filled_by_a_later_type() {
+    judged(
+        &[
+            (
+                "module M = {type t = A\nlet r = ref(N)\nlet () = r.contents = S(A)}",
+                true,
+            ),
+            (
+                "module M = {type t = A\nlet r = ref(N)}\nlet () = M.r.contents = S(M.A)",
+                false,
+            ),
+            (
+                "module M = {type t = A\nlet r = ref(N)}\nlet () = M.r.contents = S(1)",
+                true,
+            ),
+            ("module M = {type t = A\nlet r = ref(N)}", false),
+            (
+                "type z = Z\nmodule M = {let r = ref(N)}\nlet () = M.r.contents = S(Z)",
+                true,
+            ),
+            (
+                "module M = {let r = ref(N)}\ntype z = Z\nlet () = M.r.contents = S(Z)",
+                false,
+            ),
+            (
+                "let r = ref(N)\nmodule M = {type t = A}\nlet () = r.contents = S(M.A)",
+                false,
+            ),
+            (
+                "module M = {type t = A}\nlet r = ref(N)\nlet () = r.contents = S(M.A)",
+                true,
+            ),
+            // After a module that leaves one, its types are older again.
+            (
+                "module M = {type t = A\nlet r = ref(N)}\nlet q = ref(N)\nlet () = q.contents = S(M.A)\nlet () = M.r.contents = S(1)",
+                true,
+            ),
+            (
+                "module M = {let r = ref(N)\ntype t = A}\nlet q = ref(N)\nlet () = q.contents = S(M.A)\nlet () = M.r.contents = S(1)",
+                true,
+            ),
+            // A module in a module.
+            (
+                "module M = {module I = {type t = A}\nlet r = ref(N)\nlet () = r.contents = S(I.A)}",
+                true,
+            ),
+            (
+                "module M = {module I = {type t = A}\nlet r = ref(N)}\nlet () = M.r.contents = S(M.I.A)",
+                false,
+            ),
+            (
+                "module M = {module I = {type t = A\nlet r = ref(N)}\nlet () = I.r.contents = S(I.A)}",
+                false,
+            ),
+            (
+                "let q = ref(N)\nmodule M = {module I = {type t = A}\nlet r = ref(N)\nlet () = r.contents = S(I.A)}\nlet () = q.contents = S(1)",
+                true,
+            ),
+            // A type with a type of the module in it, beside the variable.
+            (
+                "module M = {type t = A\nlet p = (x => x)((ref(N), A))}\nlet w = ref(N)\nlet () = w.contents = S(M.p)\nlet () = switch M.p {| (r, _) => r.contents = S(1)}",
+                true,
+            ),
+            (
+                "let w = ref(N)\nmodule M = {type t = A\nlet p = (x => x)((ref(N), A))}\nlet () = w.contents = S(M.p)\nlet () = switch M.p {| (r, _) => r.contents = S(1)}",
+                false,
+            ),
+            // An abbreviation of an older type is that.
+            (
+                "type z = Z\nlet r = ref(N)\nmodule M = {type t = z}\nlet () = r.contents = S((Z: M.t))",
+                true,
+            ),
+            (
+                "let r = ref(N)\nmodule M = {type a = A\ntype t = a}\nlet () = r.contents = S((A: M.t))",
+                false,
+            ),
+            // In a function.
+            (
+                "let f = () => {let r = ref(N)\nmodule M = {type t = A}\nr.contents = S(M.A)}",
+                false,
+            ),
+            (
+                "let f = () => {module M = {type t = A}\nlet r = ref(N)\nr.contents = S(M.A)}",
+                true,
+            ),
+            (
+                "let f = () => {module M = {type t = A\nlet r = ref(N)}\nM.r.contents = S(M.A)}",
+                false,
+            ),
+            (
+                "let f = () => {module M = {type t = A\nlet r = ref(N)}\nM.r.contents = S(1)}",
+                true,
+            ),
+            (
+                "let f = () => {module K = {type k = D}\nmodule M = {let r = ref(N)}\nM.r.contents = S(K.D)}",
+                true,
+            ),
+            (
+                "let f = () => {module M = {let r = ref(N)}\nmodule K = {type k = D}\nM.r.contents = S(K.D)}",
+                false,
+            ),
+            (
+                "let f = () => {let r = ref(N)\nmodule M = {type t = A}\nmodule K = {type k = D}\nr.contents = S(1)}",
+                true,
+            ),
+            // Hidden by a later value of the name, it is no member.
+            ("module M = {let r = ref(N)\nlet r = 1}", true),
+            ("module M = {module I = {let r = ref(N)}}", false),
+            ("%%private(let r = ref(N))\nlet x = 1", true),
+            ("let f = {module M = {let r = ref(N)}\n1}", true),
+        ],
+        CELL,
+    );
+}
+
+/// The warnings of modules and opens: place, text and order.
+#[test]
+fn the_warnings_of_modules_and_opens() {
+    let library = Library::new(&[("Dep", DEP)]);
+    let mut side = library.worker();
+    let mut wrong = Vec::new();
+    for text in [
+        // Exported, however deep; what a later value hides, and what nobody sees.
+        "module M = {let a = 1\ntype t = A\nmodule N = {let b = 2}}",
+        "module M = {let a = 1\nlet a = 2}",
+        "let f = () => {module M = {let a = 1\ntype t = A | B\nmodule N = {let b = 2}}\n1}",
+        "let f = () => {module M = {let a = 1}\nM.a}",
+        "%%private(let a = 1)\nlet b = 2",
+        "%%private(let a = 1)\nlet b = a",
+        "module N = Dep",
+        "let f = () => {module N = Dep\n1}",
+        "open Dep",
+        "open! Dep",
+        "open Dep\nlet a = v",
+        "open Dep\nopen Dep\nlet a = v",
+        "let v = 2\nopen Dep\nlet a = v",
+        "let f = v => {open Dep\nv}",
+        "let f = () => {open Dep.Sub\n1}",
+        "open Dep\nlet a = A",
+        "type u = A\nopen Dep\nlet a = A",
+        "module K = {type k = A}\nopen Dep\nopen K\nlet f = (x: Dep.t) => switch x {| A => 1 | B(_) => 2}",
+        // Deprecated: from outside only for a `let`.
+        "module M = {@deprecated(\"no\") let a = 1\nlet b = a}\nlet c = M.a\nopen M\nlet d = a",
+        "module M = {@deprecated(\"no\") type t = int\ntype u = t}\ntype v = M.t",
+        "module M = {@deprecated(\"no\") type t = int}\nmodule P = {open M\ntype v = t}",
+        "@deprecated(\"mod\ngone\") module M = {let a = 1}\nlet b = M.a\nopen M\nmodule N = M",
+        "@deprecated({reason: \"r\", migrate: 1}) module M = {let a = 1}\nlet b = M.a",
+        "@deprecated module M = {module N = {let a = 1}}\nlet b = M.N.a",
+        "module N = Dep.Old\nlet a = N.o",
+        "module M = {type t = | @deprecated(\"c\") A(int) | B}\nlet a = M.A(1)",
+        "let f = () => {module M = {type t = | @deprecated(\"c\") A(int) | B}\nlet x = M.A(1)\n1}",
+        "module M = {let f = (x: Dep.t) => switch x {| A => 1}}",
+        "module M = {let f = (x: Dep.t) => {let y = 1\nswitch x {| _ => 1 | A => 2}}\nlet g = x => 1}",
+        "module M = {let rec f = x => x}",
+    ] {
+        let old = todays_reports(&library, &[], text);
+        let new = new_reports(&mut side, &[], text);
+        if new != old {
+            wrong.push(format!("{text}\n  today {old:#?}\n  new   {new:#?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+/// The error of each rule, and its place.
+#[test]
+fn the_errors_of_modules() {
+    let library = Library::new(&[("Dep", DEP)]);
+    let mut side = library.worker();
+    for (text, kind, place) in [
+        (
+            "module M = {}\nmodule M = {nope}",
+            ErrorKind::RepeatedName,
+            "M",
+        ),
+        (
+            "module M = {type t\ntype t = nope}",
+            ErrorKind::RepeatedName,
+            "t",
+        ),
+        (
+            "module M = {type t = nope and t = int}",
+            ErrorKind::RepeatedName,
+            "t",
+        ),
+        ("module N = Dep.Nope", ErrorKind::UnboundModule, "Dep.Nope"),
+        ("open Dep.Nope", ErrorKind::UnboundModule, "Dep.Nope"),
+        (
+            "module N = {let delete = 1\nlet \\\"$$delete\" = 2}",
+            ErrorKind::JsNameClash,
+            "\\\"$$delete\"",
+        ),
+        (
+            "let f = () => {module M = {type t = A}\nM.A}",
+            ErrorKind::ScopingLetModule,
+            "module M = {type t = A}\nM.A",
+        ),
+    ] {
+        let (arena, structure) = parsed(text);
+        let NewSide { worker, units, .. } = &mut side;
+        let answer = worker.walk(&unit_of(&arena, &structure), units);
+        assert_eq!(answer, Err(Stop::Error), "{text}");
+        let error = worker.w.error.expect(text);
+        assert_eq!(error.kind, kind, "{text}");
+        let at = super::r5a2b_tests::text_at(&arena, text, error.loc);
+        assert_eq!(at, place, "{text}");
+        worker.reset();
+    }
+}
+
+/// A unit with a module is checked and not published; one with a local module is.
+/// A value that shows the row of a fixed type of a structure around it is refused, in a
+/// module too; one that names the type through its module is not, and nor is one that no
+/// inclusion of the unit meets.
+#[test]
+fn the_row_of_a_fixed_type_in_modules() {
+    const T: &str = "type t = private [> #a]\ntype r = {s: t}\n";
+    const F: &str = "let f = r => (r.s :> [> #a])\n";
+    let programs = [
+        (format!("module M = {{{T}{F}}}"), false),
+        (format!("{T}module M = {{{F}}}"), false),
+        (format!("{T}module M = {{module N = {{{F}}}}}"), false),
+        (format!("module M = {{{T}module N = {{{F}}}}}"), false),
+        (format!("{T}module M = {{{F}}}\nmodule N = M"), false),
+        (
+            format!("module M = {{{T}}}\nlet f = (r: M.r) => (r.s :> [> #a])"),
+            true,
+        ),
+        (format!("module M = {{{T}}}\nopen M\n{F}"), true),
+        (
+            format!("module M = {{{T}}}\nmodule N = {{open M\n{F}}}"),
+            true,
+        ),
+        (
+            format!("module M = {{module N = {{{T}}}\nlet f = (r: N.r) => (r.s :> [> #a])}}"),
+            true,
+        ),
+        (format!("module M = {{{T}{F}let f = 1}}"), true),
+        (format!("module M = {{{T}let a = {{{F}1}}}}"), true),
+        (format!("let h = () => {{module M = {{{T}{F}}}\n1}}"), true),
+        (format!("{T}let h = () => {{module M = {{{F}}}\n1}}"), true),
+    ];
+    let programs = programs
+        .each_ref()
+        .map(|(text, accepted)| (text.as_str(), *accepted));
+    judged(&programs, "");
+}
+
+#[test]
+fn what_is_published() {
+    // Nothing with a module or an `open` has a typed tree, whatever is published.
+    for (text, published) in [
+        ("open Dep\ntype a = int\nlet b = v\ntype c = int", true),
+        ("type a = int\nlet b = {open Dep\nv}\ntype c = int", true),
+        ("module M = {let x = 1}\nlet y = 1", false),
+        ("%%private(let x = 1)", false),
+        ("let f = () => {module N = Dep\n1}", false),
+        (
+            "type a = int\nlet f = () => {module M = {type t = A\nlet x = 1}\nM.x}\ntype b = string",
+            true,
+        ),
+    ] {
+        let library = Library::new(&[("Dep", DEP)]);
+        let mut side = library.worker();
+        let (arena, structure) = parsed(text);
+        let unit = unit_of(&arena, &structure);
+        let NewSide { worker, units, .. } = &mut side;
+        let mut checked = worker.check_unit(&unit, units).expect(text);
+        assert!(checked.w.modules && !has_tree(&checked, &unit), "{text}");
+        let segment = checked.publish(&unit, None).map(|segment| {
+            let items = &segment.signature.ordered_items;
+            items.len()
+        });
+        let expected = if published {
+            Ok(3)
+        } else {
+            Err(Declined::Module)
+        };
+        assert_eq!(segment, expected, "{text}");
+    }
+}
+
+fn nested(n: usize, before: &str, inside: &str, after: &str) -> String {
+    before.repeat(n) + inside + &after.repeat(n)
+}
+
+/// A program by its size, its name, and the most steps one of its size costs.
+type Shape = (&'static str, u64, fn(usize) -> String);
+
+/// At 1,000 and 10,000: the steps are linear and the stack is not used.
+#[test]
+fn structures_cost_what_they_have() {
+    let shapes: [Shape; 8] = [
+        ("modules one after another", 60, |n| {
+            (0..n)
+                .map(|i| format!("module M{i} = {{let x = 1}}\n"))
+                .collect()
+        }),
+        ("items of a module", 60, |n| {
+            let items: String = (0..n).map(|i| format!("let x{i} = 1\n")).collect();
+            format!("module M = {{{items}}}")
+        }),
+        ("modules in modules", 60, |n| {
+            nested(n, "module M = {", "let x = 1", "}")
+        }),
+        ("modules in values in modules", 90, |n| {
+            nested(n, "module M = {let x = {", "", "\n1}}").replace("{module", "{\nmodule")
+        }),
+        ("aliases of aliases", 60, |n| {
+            let aliases: String = (1..n)
+                .map(|i| format!("module M{i} = M{}\n", i - 1))
+                .collect();
+            format!("module M0 = {{let x = 1}}\n{aliases}module N = M{}", n - 1)
+        }),
+        ("opens in expressions", 60, |n| {
+            format!(
+                "module M = {{let x = 1}}\nlet y = {}",
+                nested(n, "{open M\n", "x", "}")
+            )
+        }),
+        ("local modules", 90, |n| {
+            format!(
+                "let y = {}",
+                nested(n, "{module M = {let x = 1}\n", "M.x", "}")
+            )
+        }),
+        ("a variable around local modules", 60, |n| {
+            let inner: String = (0..n)
+                .map(|i| format!("module M{i} = {{let y: 'a = 1}}\n"))
+                .collect();
+            format!("let f = (x: 'a) => {{{inner}(x: 'a)}}")
+        }),
+    ];
+    for (shape, bound, make) in shapes {
+        let steps_at = |n: usize| {
+            let text = make(n);
+            let thread = std::thread::Builder::new().stack_size(1 << 30);
+            let (arena, structure) = thread.spawn(move || parsed(&text)).unwrap().join().unwrap();
+            let mut worker = Worker::new();
+            steps::scope(|| {
+                let unit = unit_of(&arena, &structure);
+                let answer = worker.check_unit(&unit, &mut Published::default());
+                assert_eq!(answer.map(drop), Ok(()), "{shape}");
+            })
+        };
+        let (small, large) = (steps_at(1_000), steps_at(10_000));
+        println!("{shape}: {small} steps at 1,000, {large} at 10,000");
+        assert!(large <= 11 * small, "{shape}: {small}, {large}");
+        assert!(large <= bound * 10_000, "{shape}: {large}");
+    }
+}

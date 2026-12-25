@@ -17,22 +17,22 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(counts(answers(output)), {"Expression": 10000})
 
     def test_a_checked_unit_has_no_reason(self):
-        units = answers("debug: tc-checked a.res\n" + declined("Open", "b.res"))
-        self.assertEqual(units, {"a.res": CHECKED, "b.res": "Open"})
-        self.assertEqual(counts(units), {"Open": 1})
+        units = answers("debug: tc-checked a.res\n" + declined("Raw", "b.res"))
+        self.assertEqual(units, {"a.res": CHECKED, "b.res": "Raw"})
+        self.assertEqual(counts(units), {"Raw": 1})
 
     def test_a_compiled_unit_was_checked(self):
         units = answers("debug: tc-checked a.res\ndebug: tc-compiled a.res\ndebug: tc-checked b.res")
         self.assertEqual(units, {"a.res": COMPILED, "b.res": CHECKED})
         self.assertEqual(counts(units), {})
-        self.assertRaises(ValueError, answers, "debug: tc-compiled a.res\n" + declined("Open", "a.res"))
+        self.assertRaises(ValueError, answers, "debug: tc-compiled a.res\n" + declined("Raw", "a.res"))
 
     def test_a_unit_that_falls_back(self):
         output = ("debug: tc-general a.res\ndebug: tc-checked a.res\ndebug: tc-general b.res\n"
-                  "debug: tc-general c.res\n" + declined("Open", "b.res", "d.res"))
+                  "debug: tc-general c.res\n" + declined("Raw", "b.res", "d.res"))
         units = answers(output)
-        self.assertEqual(units, {"a.res": CHECKED, "b.res": "Open", "c.res": "General", "d.res": "Open"})
-        self.assertEqual(counts(units), {"Open": 2, "General": 1})
+        self.assertEqual(units, {"a.res": CHECKED, "b.res": "Raw", "c.res": "General", "d.res": "Raw"})
+        self.assertEqual(counts(units), {"Raw": 2, "General": 1})
         self.assertEqual(fallen_back(output, units), 3)
 
     def test_a_unit_the_rest_refuses_fails(self):
@@ -40,7 +40,7 @@ class CoverageTests(unittest.TestCase):
                                "debug: tc-checked a.res\ndebug: tc-left a.res why")
 
     def test_a_unit_that_is_no_longer_compiled_fails(self):
-        for now in (CHECKED, "Open"):
+        for now in (CHECKED, "Raw"):
             self.assertEqual(compare(self.BEFORE, {"d": COMPILED}, "test", {"d": now}),
                              ([("d", COMPILED, now)], []))
         self.assertEqual(self.compare({**self.UNITS, "d": COMPILED}), ([], ["Checked -> Compiled: 1"]))
@@ -64,25 +64,25 @@ class CoverageTests(unittest.TestCase):
             self.assertEqual(differing(ours), files)
 
     def test_reruns_count_once(self):
-        self.assertEqual(counts(answers(declined("Open", "a.res", "a.res"))), {"Open": 1})
+        self.assertEqual(counts(answers(declined("Raw", "a.res", "a.res"))), {"Raw": 1})
 
     def test_runtime_snapshot_does_not_change_project_count(self):
-        project = declined("Open", "/project/A.res")
-        runtime = declined("Open", "/runtime/Int.res")
+        project = declined("Raw", "/project/A.res")
+        runtime = declined("Raw", "/runtime/Int.res")
         self.assertEqual(answers(project, Path("/runtime")),
                          answers(project + "\n" + runtime, Path("/runtime")))
-        self.assertEqual(counts(answers(runtime)), {"Open": 1})
+        self.assertEqual(counts(answers(runtime)), {"Raw": 1})
 
     def test_fail_closed(self):
         for output in ("", declined("Unknown", "a.res"), "debug: tc-refused a.res",
                        "debug: tc-failed a.res why",
-                       declined("Open", "a.res") + "\n" + declined("Include", "a.res"),
-                       declined("Open", "a.res") + "\ndebug: tc-checked a.res"):
+                       declined("Raw", "a.res") + "\n" + declined("Include", "a.res"),
+                       declined("Raw", "a.res") + "\ndebug: tc-checked a.res"):
             with self.assertRaises(ValueError, msg=output):
                 answers(output)
 
-    BEFORE = {("test", "Open"): 2, ("test", "Include"): 1, ("other", "Module"): 9}
-    UNITS = {"a": "Open", "b": "Open", "c": "Include", "d": CHECKED}
+    BEFORE = {("test", "Raw"): 2, ("test", "Include"): 1, ("other", "Module"): 9}
+    UNITS = {"a": "Raw", "b": "Raw", "c": "Include", "d": CHECKED}
 
     def compare(self, units, known=True):
         return compare(self.BEFORE, self.UNITS if known else None, "test", units)
@@ -91,25 +91,25 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(self.compare(self.UNITS), ([], []))
 
     def test_a_lost_unit_fails(self):
-        lost = [("d", CHECKED, "Open")]
-        self.assertEqual(self.compare({**self.UNITS, "d": "Open"}), (lost, []))
+        lost = [("d", CHECKED, "Raw")]
+        self.assertEqual(self.compare({**self.UNITS, "d": "Raw"}), (lost, []))
         # Neither a gain nor a unit that is gone hides it.
-        self.assertEqual(self.compare({**self.UNITS, "a": CHECKED, "d": "Open"}),
-                         (lost, ["Open -> Checked: 1"]))
-        self.assertEqual(self.compare({"b": "Open", "c": "Include", "d": "Open"}), (lost, []))
+        self.assertEqual(self.compare({**self.UNITS, "a": CHECKED, "d": "Raw"}),
+                         (lost, ["Raw -> Checked: 1"]))
+        self.assertEqual(self.compare({"b": "Raw", "c": "Include", "d": "Raw"}), (lost, []))
 
     def test_a_gained_unit_is_to_be_recorded(self):
         self.assertEqual(self.compare({**self.UNITS, "a": CHECKED, "b": CHECKED}),
-                         ([], ["Open -> Checked: 2"]))
+                         ([], ["Raw -> Checked: 2"]))
 
     def test_a_moved_unit_is_to_be_recorded(self):
-        self.assertEqual(self.compare({**self.UNITS, "b": "Include"}), ([], ["Open -> Include: 1"]))
+        self.assertEqual(self.compare({**self.UNITS, "b": "Include"}), ([], ["Raw -> Include: 1"]))
         # Known, though not of this corpus.
-        self.assertEqual(self.compare({**self.UNITS, "b": "Module"}), ([], ["Open -> Module: 1"]))
+        self.assertEqual(self.compare({**self.UNITS, "b": "Module"}), ([], ["Raw -> Module: 1"]))
 
     def test_a_new_file_is_to_be_recorded(self):
-        self.assertEqual(self.compare({**self.UNITS, "new": "Open", "newer": CHECKED}),
-                         ([], ["new -> Checked: 1", "new -> Open: 1"]))
+        self.assertEqual(self.compare({**self.UNITS, "new": "Raw", "newer": CHECKED}),
+                         ([], ["new -> Checked: 1", "new -> Raw: 1"]))
 
     def test_an_unknown_reason_fails_whatever_the_unit(self):
         for unit in ("new", "a"):
@@ -118,16 +118,16 @@ class CoverageTests(unittest.TestCase):
 
     def test_a_corpus_without_paths_has_its_reasons_held(self):
         self.assertEqual(self.compare(self.UNITS, known=False), ([], []))
-        self.assertEqual(self.compare({**self.UNITS, "new": "Open"}, known=False), ([], ["Open 2 -> 3"]))
+        self.assertEqual(self.compare({**self.UNITS, "new": "Raw"}, known=False), ([], ["Raw 2 -> 3"]))
         self.assertEqual(self.compare({**self.UNITS, "new": "Try"}, known=False),
                          ([("Try", 0, 1)], ["Try 0 -> 1"]))
 
     def test_a_removed_reason_does_not_stop_the_new_counts(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "listed"
-            for read, last, kept in ((read_counts, "2", {("test", "Open"): 2}),
-                                     (read_units, "a.res", {"test": {"a.res": "Open"}})):
-                path.write_text(f"test Open {last}\ntest Removed {last}\n")
+            for read, last, kept in ((read_counts, "2", {("test", "Raw"): 2}),
+                                     (read_units, "a.res", {"test": {"a.res": "Raw"}})):
+                path.write_text(f"test Raw {last}\ntest Removed {last}\n")
                 self.assertRaises(ValueError, read, path)
                 self.assertEqual(read(path, writing=True), kept)
 

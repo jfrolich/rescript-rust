@@ -33,7 +33,7 @@ use crate::types::decl::Signature;
 use crate::types::decl_loc::{DeclLoc, DeclLocKind};
 use crate::types::shared_store::{SharedGraph, SharedTypePool};
 use crate::types::type_expr::{
-    GENERIC_LEVEL, MutabilityRef, RowDesc, RowField, TypeArg, TypeDesc, TypeExprRef,
+    MutabilityRef, RowDesc, RowField, TypeArg, TypeDesc, TypeExprRef,
 };
 use crate::types::variant_runtime::{ShapeAllocation, ShapeImport};
 use crate::types::{VariantLayout, VariantLayoutRef};
@@ -278,33 +278,12 @@ pub(crate) struct Carried {
     /// The producer's allocation of each shape allocation of the import,
     /// replaced the same way.
     pub(crate) allocations: AHashMap<ShapeAllocation, ShapeAllocation>,
-    /// The level of every `Tlink` entry that is not at the generic level,
-    /// by entry index. The import stores every link at the generic level.
-    pub(crate) link_levels: Vec<(u32, i32)>,
 }
 
 impl Carried {
-    /// Record what importing `graph` rewrote: `scopes` is the map the
-    /// location table's import returned, `shapes` the shape import after
-    /// the layouts and the signature went through it.
-    pub(crate) fn record_import(
-        &mut self,
-        graph: &PortableTypeGraph,
-        scopes: &AHashMap<u64, u64>,
-        shapes: ShapeImport<'_>,
-    ) {
-        self.record_maps(scopes, shapes);
-        self.link_levels = graph
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| {
-                matches!(entry.desc, PortableTypeDesc::Tlink(_)) && entry.level != GENERIC_LEVEL
-            })
-            .map(|(index, entry)| (index as u32, entry.level))
-            .collect();
-    }
-
+    /// Record what an import rewrote: `scopes` is the map the location table's
+    /// import returned, `shapes` the shape import after the layouts and the
+    /// signature went through it.
     pub(crate) fn record_maps(&mut self, scopes: &AHashMap<u64, u64>, shapes: ShapeImport<'_>) {
         let (other_scopes, allocations) = shapes.into_maps();
         for (producer, imported) in scopes.iter().chain(other_scopes.iter()) {
@@ -335,9 +314,6 @@ impl Carried {
         }
         if !self.allocations.is_empty() {
             needed.push("shape allocations");
-        }
-        if !self.link_levels.is_empty() {
-            needed.push("link levels");
         }
         needed
     }
@@ -444,9 +420,8 @@ fn portable_export<'a>(frozen: &'a FrozenGraph<'_>, sig: &'a Signature, nodes: b
     let mut mutabilities: Vec<MutableFlag> = Vec::new();
     let mut cells: AHashMap<MutabilityRef, usize> = AHashMap::default();
 
-    let mut link_levels = carried.link_levels.iter().copied().peekable();
     let mut entries = Vec::with_capacity(if nodes { graph.nodes().len() } else { 0 });
-    for (i, node) in graph.nodes().iter().enumerate().take(if nodes { graph.nodes().len() } else { 0 }) {
+    for node in graph.nodes().iter().take(if nodes { graph.nodes().len() } else { 0 }) {
         let desc = match &node.desc {
             TypeDesc::Tvar(name) => PortableTypeDesc::Tvar(*name),
             TypeDesc::Tarrow { args, ret } => PortableTypeDesc::Tarrow {
@@ -535,11 +510,7 @@ fn portable_export<'a>(frozen: &'a FrozenGraph<'_>, sig: &'a Signature, nodes: b
                 args: indices(graph.list(*args)),
             },
         };
-        let level = match link_levels.next_if(|(index, _)| *index as usize == i) {
-            Some((_, level)) => level,
-            None => node.level,
-        };
-        entries.push(PortableTypeEntry { desc, level });
+        entries.push(PortableTypeEntry { desc, level: node.level });
     }
 
     // Shapes: back to the producer's allocations and scopes.
