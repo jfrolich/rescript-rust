@@ -450,13 +450,13 @@ fn the_tags_of_a_value_are_published_in_order() {
         ("let f = (x: [< #a('a) & ('b) | #b], y: 'a, z: 'b) => {let _: int = y; let _: string = z; x}", 2),
     ] {
         let segment = published(&mut side, text).unwrap_or_else(|stop| panic!("{text}: {stop:?}"));
-        assert!(!segment.variants.is_empty(), "{text}");
-        for row in &segment.variants {
+        assert!(!segment.signature.variants.is_empty(), "{text}");
+        for row in &segment.signature.variants {
             let fields = row.fields.start as usize..(row.fields.start + row.fields.len) as usize;
-            let fields = &segment.row_fields[fields];
+            let fields = &segment.signature.row_fields[fields];
             let name = |field: &RowFieldRow| {
-                let range = segment.strings[field.name as usize];
-                &segment.bytes[range.start as usize..(range.start + range.len) as usize]
+                let range = segment.signature.strings[field.name as usize];
+                &segment.signature.bytes[range.start as usize..(range.start + range.len) as usize]
             };
             assert!(fields.is_sorted_by(|left, right| name(left) < name(right)), "{text}");
             let most = fields.iter().map(|field| field.types.len).max();
