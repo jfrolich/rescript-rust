@@ -15161,6 +15161,47 @@ today's checker asks, never a copy of the rule.
 | `@react.component` on a binding | the JSX transform | kept beside the binding (`ast_jsx_component`): `Jsx`, R5b-3 |
 | a `let` whose pattern has a GADT constructor is a `switch` | typecore.ml:2675-2699, the checker's own | such a pattern declines, R6c, which adds the rule to `Walker::enter` |
 
+**Parameters with a label or a default** (typecore.ml:3888-4250), as built. A label is
+a name beside the parameter's type, and the type of an optional parameter is an
+`option` before its pattern is typed. An expected arrow with the same labels is taken as
+it is; with another label it is `Abstract_wrong_label`. A default is
+
+```rescript
+let pattern = switch opt { | Some(sth) => sth | None => default }
+```
+
+in OCaml, one `let` around the rest of the function for each. No node of it is made
+here: that `switch` cannot fail, and nobody can name `opt` or `sth`. What is left of it:
+
+- the levels of the `let`, so the pattern of a default is generalized as that of a
+  `let` is, and an expansive default is not;
+- the part of the `option` is unified with the pattern's type at the default, and
+  a clash is there;
+- a default sees the parameters before it only;
+- a pattern that can fail is checked as that of a `let`, before the parameters after it;
+- its variables warn as those of a parameter do (27), not as those of a `let` (26);
+- in `Rec_check` a use in a default is one inside the function.
+
+**An expression that is an item** (typecore.ml:5184-5209), as built. It is typed one level
+up and generalized as the body of a `let` is, but nothing of it is exported. While
+warning 109 is on, its type is unified with `unit`. That is no error when it fails, but it
+is no check either: it settles a variable an earlier item left, so the set of warnings
+decides the verdict. With `type box<'a> = {mutable v: 'a}` and `external make: int => box<'a>`:
+
+| Unit | 109 on | 109 off |
+|---|---|---|
+| `let r = make(1)`, `r.v` | accepted, `r: box<unit>` | refused, `r` is not closed |
+| `let r = make(1)`, `r.v`, `let n: int = r.v` | refused | accepted |
+
+**The end of a unit** (122), as built: the names, the types that must be closed, the marks
+of what is exported, then every entry of `Scopes::armed` in order, a match or a name,
+under its set. A mark of a value of a `let rec` marks what its body uses
+(`Scopes::mark_used`). The variables of one
+pattern of a `let` come last first, those of a parameter and a case first first. A
+variable nobody uses is 26 in a `let` inside an expression,
+and 27 when another variable of its pattern is used (typecore.ml:5018-5051): a pattern
+of several variables there has a row, `Scopes::local_patterns`, read for a warning only.
+
 **Three lowerings that no test needs.** Each was left out alone, and all three at once,
 and nothing failed: a program that shows one is not known, and that there is none is
 not proved. A slice that builds a construct which hands an expected type on, or binds a

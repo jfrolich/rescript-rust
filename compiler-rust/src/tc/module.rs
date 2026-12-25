@@ -6,7 +6,7 @@ use super::name_table::Name;
 use super::names::{ModuleShape, PathError};
 use super::scope::{
     Binder, BinderKind, DEPRECATED, Found, HIDDEN, Key, NONE, Namespace, OPEN_OVERRIDE, POSITIVE,
-    Scopes, TableId, USED, UnitSource,
+    Scopes, TableId, UnitSource,
 };
 use crate::js_ir::printer::convert_ident_cow;
 
@@ -153,7 +153,7 @@ impl Scopes {
     /// compares the signature of a unit with itself (compiler/ml/
     /// typemod.ml:1860; includemod.ml:61, 70, 403; includecore.ml:639, 716): a
     /// constructor and an exception as built. What an alias stands for is not
-    /// looked into. Called at the end of the unit, before [`Scopes::finish`]; a
+    /// looked into. Called at the end of the unit, before what was armed is asked; a
     /// value that a later one replaced is no member and stays unused, and so does
     /// what is `%%private`.
     ///
@@ -190,12 +190,11 @@ impl Scopes {
             }
             _ => {}
         }
-        let bits = if self.binders.kind[at].is_constructor() {
-            POSITIVE
-        } else {
-            USED
-        };
-        self.mark(binder, bits);
+        match self.binders.kind[at].is_constructor() {
+            true => self.mark(binder, POSITIVE),
+            // With what the bodies of its `let rec` use.
+            false => self.mark_used(binder),
+        }
     }
 
     /// 2 steps: a module pushed, armed for warning 60 and bound.

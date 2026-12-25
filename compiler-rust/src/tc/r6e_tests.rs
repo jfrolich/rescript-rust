@@ -282,6 +282,23 @@ fn a_deprecated_external_warns_at_its_uses() {
     }
 }
 
+/// An external that a later value of its name replaces is unused, but not one with
+/// a relative path: the inclusion that makes a value of it uses it
+/// (compiler/ml/includemod.ml:61).
+#[test]
+fn a_relative_external_is_never_unused() {
+    for (path, unused) in [("m", 1), ("./m", 0)] {
+        let text = format!("@module(\"{path}\") external a: int => int = \"a\"\nlet a = 1");
+        let mut side = NewSide::new();
+        let (arena, file) = resolved(&text, false);
+        let unit = file.unit(&arena);
+        let checked = side.worker.check_unit(&unit, &mut side.units);
+        let reports = checked.expect(&text).report(&unit).expect(&text);
+        let numbers: Vec<_> = reports.iter().map(|row| row.warning.number()).collect();
+        assert_eq!(numbers, vec![32; unused], "{text}");
+    }
+}
+
 /// A unit's published values by name, with the kind of the primitive.
 fn kinds(text: &str, interface: bool) -> Vec<(String, Option<PrimitiveKindRow>, i32)> {
     let mut side = NewSide::new();

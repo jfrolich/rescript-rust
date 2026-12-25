@@ -56,6 +56,15 @@ pub struct Run {
     pub unboxed: bool,
 }
 
+impl Run {
+    /// The row of the member at `position` in `Decls::members`. O(1). A type
+    /// without members has none: its `first` is no row to count from.
+    fn at(self, position: u32) -> u32 {
+        assert!(position < self.len, "a member of the type");
+        self.first + position
+    }
+}
+
 const NO_RUN: Run = Run {
     first: NONE,
     len: 0,
@@ -402,8 +411,7 @@ impl<'a> Walker<'a> {
     /// first time for a member of another unit `ForeignTypes::member`.
     pub fn member(&mut self, owner: u32, position: u32) -> Result<u32, Stop> {
         let run = self.members_of(owner);
-        debug_assert!(position < run.len);
-        let at = run.first + position;
+        let at = run.at(position);
         if self.decls.members[at as usize].name.0 == NONE {
             let annot = &mut self.annot;
             let AnnotState {
@@ -431,7 +439,10 @@ impl<'a> Walker<'a> {
     pub fn owner(&mut self, member: u32) -> (u32, u32) {
         let result = self.decls.members[member as usize].result;
         let owner = self.node_of(result).a;
-        (owner, member - self.members_of(owner).first)
+        let run = self.members_of(owner);
+        let position = member.wrapping_sub(run.first);
+        assert!(position < run.len, "a member of its result");
+        (owner, position)
     }
 
     /// How many arguments the constructor of `owner` at `position` has, used or
@@ -443,7 +454,7 @@ impl<'a> Walker<'a> {
 
     /// [`Walker::arity`] of a member of `run`. O(1).
     pub fn arity_in(&self, run: Run, position: u32) -> u32 {
-        let member = self.decls.members[(run.first + position) as usize];
+        let member = self.decls.members[run.at(position) as usize];
         if member.name.0 != NONE {
             return member.flags >> MEMBER_ARGS_SHIFT;
         }
@@ -456,7 +467,7 @@ impl<'a> Walker<'a> {
     /// `NameTable::intern` for one of another unit that is not.
     pub fn member_name(&mut self, owner: u32, position: u32) -> Name {
         let run = self.members_of(owner);
-        let name = self.decls.members[(run.first + position) as usize].name;
+        let name = self.decls.members[run.at(position) as usize].name;
         if name.0 != NONE {
             return name;
         }
