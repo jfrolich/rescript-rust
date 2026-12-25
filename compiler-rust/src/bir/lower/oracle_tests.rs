@@ -2478,6 +2478,29 @@ fn the_naming_log_agrees_on_a_function_that_reads_one_module_through_two_imports
 }
 
 #[test]
+fn the_naming_log_agrees_on_a_function_that_reads_a_module_and_the_global_of_its_name() {
+    // `let run = () => ext(Other.run, <global Other>)`: the module and the
+    // global have one identifier, so the free list of `run` has one entry
+    // for both. Reduced from tests/tests/src/external_shadow_test.res
+    // (`[Test_utils, Test_utils]`, `free_differences: 4`).
+    use crate::cmi::persistent_env::CmjExportArity;
+    use crate::js_ir::ModulePathResolver;
+    use crate::lambda::{FieldDbgInfo, LamLoc, lam_arity::Arity, lam_primitive::Primitive as P};
+    let resolver = ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
+    resolver.set_bir_test_export("Other", "run", CmjExportArity::Single(Arity::info(vec![1], false)), None);
+    let mut a = LamArena::new();
+    let run = Ident::new("run", 1, IdentFlags::NONE);
+    let module = a.global_module(Ident::create_persistent("Other"));
+    let field = a.prim_raw(P::Pfield(0, FieldDbgInfo::Module { name: crate::name::Name::new("run") }), &[module], LamLoc::NONE);
+    let global = js_global(&mut a, "Other");
+    let body = ext_call(&mut a, &[field, global]);
+    let function = a.function_(0, &[], body, Default::default(), LamLoc::NONE);
+    let end = export_of(&mut a, run);
+    let root = a.let_(LetKind::Strict, run, function, end);
+    names_agree(a, root, Some(&resolver), false);
+}
+
+#[test]
 fn the_naming_log_agrees_on_a_preserved_element_whose_runtime_callee_is_not_printed() {
     // `let f = label => <div title={label} />` in a unit that preserves
     // JSX: the lowering builds `JsxRuntime.jsx("div", {title: label})`, and

@@ -12,7 +12,7 @@
 //! meets again. No instance is made and nothing is bound.
 
 use super::Stop;
-use super::decl::{DeclErrorKind, Decls, shape_of_params, variable};
+use super::decl::{DeclErrorKind, Decls, capture_manifest, shape_of_params, variable};
 use super::expand::{ABBREV, ExpandMode, PLAIN_PARAMS, PRIVATE};
 use super::graph::{ARROW, CONSTR, GENERIC, NONE, Node, Ty, VAR};
 use super::segment::{EXTENDED, ExtraDescriptor};
@@ -45,6 +45,8 @@ pub struct Constraints {
     univars: Vec<Ty>,
     /// The declaration under way has a universal variable outside its binder.
     escaped: bool,
+    /// The declarations of the group whose parameters were settled.
+    settled: Vec<u32>,
 }
 
 impl Constraints {
@@ -52,8 +54,8 @@ impl Constraints {
     #[cfg(test)]
     pub(super) fn contents(&self) -> String {
         format!(
-            "{:?} {:?} {:?} {:?} {:?} {}",
-            self.uses, self.work, self.pairs, self.bound, self.univars, self.escaped
+            "{:?} {:?} {:?} {:?} {:?} {} {:?}",
+            self.uses, self.work, self.pairs, self.bound, self.univars, self.escaped, self.settled
         )
     }
 
@@ -67,6 +69,7 @@ impl Constraints {
             bound,
             univars,
             escaped,
+            settled,
         } = self;
         uses.clear();
         work.clear();
@@ -74,6 +77,7 @@ impl Constraints {
         bound.clear();
         univars.clear();
         *escaped = false;
+        settled.clear();
     }
 }
 
@@ -88,12 +92,21 @@ impl Decls {
     /// instance before. A use that clashes stays as it is, and one of a type in
     /// its own parameters too.
     ///
+    /// The manifest was read before ([`Decls::install`]), for the checks. A
+    /// variable that is bound here stands in it too, so that of a declaration
+    /// with one is read again, and its parts are built again; else the body
+    /// would have a variable that no argument gives, and a use would be equal
+    /// to every type. `Stop::Error` when what is bound leads back to the type.
+    ///
     /// Two loads for a unit without a constrained declaration. Else 1 step a
-    /// node of the parameters, and [`Annot::unify_params`] a use.
-    pub(super) fn settle_parameters(&mut self, annot: &mut Annot<'_>) {
+    /// node of the parameters, and [`Annot::settle`] a use; and for a
+    /// declaration with one the cost of [`super::decl::capture_manifest`] and
+    /// [`Decls::rebuild_parts`].
+    pub(super) fn settle_parameters(&mut self, annot: &mut Annot<'_>) -> Result<(), Stop> {
         if annot.st.declared.nodes.is_empty() {
-            return;
+            return Ok(());
         }
+        self.constraints.settled.clear();
         let group = self.group..self.group + self.group_len;
         let level = std::mem::replace(&mut annot.c.g.level, GENERIC);
         for type_index in group.clone() {
@@ -129,11 +142,34 @@ impl Decls {
                     at += 1;
                 }
             }
-            if settled && let (_, Some(bits)) = shape_of_params(annot.c, &self.params[params]) {
-                annot.c.types.set_constrained(type_index, bits);
+            if settled {
+                if let (_, Some(bits)) = shape_of_params(annot.c, &self.params[params]) {
+                    annot.c.types.set_constrained(type_index, bits);
+                }
+                annot.st.declared.read_again(type_index);
+                self.constraints.settled.push(type_index);
             }
         }
         annot.c.g.level = level;
+        if self.constraints.settled.is_empty() {
+            return Ok(());
+        }
+        // The memos have what the manifests were.
+        annot.c.cleanup_abbrev();
+        for at in 0..self.constraints.settled.len() {
+            let type_index = self.constraints.settled[at];
+            let row = self.rows[type_index as usize];
+            if row.manifest.0 != NONE {
+                let params = row.params as usize..row.params as usize + usize::from(row.arity);
+                let slot = annot.c.types.info(type_index).manifest;
+                capture_manifest(annot.c, &self.params[params], row.manifest, slot);
+            }
+        }
+        self.mark_group(annot.c);
+        let settled = std::mem::take(&mut self.constraints.settled);
+        let rebuilt = self.rebuild_parts(annot.c, &settled);
+        self.constraints.settled = settled;
+        rebuilt
     }
 
     /// `check_constraints` of each declaration of the group in order

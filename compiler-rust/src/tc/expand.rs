@@ -1583,8 +1583,11 @@ impl Checker {
                 // The occurrence test of `unify_var` (ctype.ml:2757) finds
                 // nothing in a new variable; but in an open group it expands
                 // a type that holds itself, which binds what that needs. Of
-                // uses nested n deep only the outermost is walked.
-                if open && !acyclic {
+                // uses nested n deep only the outermost is walked. After an
+                // earlier parameter was unified it is not new: that can have
+                // put it into the argument (`'p = option<'q>`, used as
+                // `s<'y, 'y>`).
+                if unified || (open && !acyclic) {
                     result = self.occur(param, argument);
                     if result.is_err() {
                         break;
@@ -3311,6 +3314,8 @@ type unused<'a> = Unused
         // by such an expansion (CHECKER_REWRITE 8.6, decisions 100, 109).
         assert_eq!(std::mem::size_of::<OwnMemo>(), 16);
         assert_eq!(std::mem::size_of::<Manifest>(), 24);
+        assert_eq!(std::mem::size_of::<Projected>(), 16);
+        assert_eq!(std::mem::size_of::<Projection>(), 16);
         assert_eq!(std::mem::size_of::<Newtype>(), 8);
         assert_eq!(std::mem::size_of::<SimpleMemo>(), 16);
         assert_eq!(std::mem::size_of::<ChainRow>(), 16);
