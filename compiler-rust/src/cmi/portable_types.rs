@@ -1206,16 +1206,14 @@ fn serialize_pers_struct_inner(
 /// either shared nodes or bytes are produced. Graph indices are untouched.
 ///
 /// A stamp of the unit being compiled leaves that unit's range
-/// ([`crate::ident::UNIT_STAMP_OFFSET`]).
+/// ([`crate::ident::published_stamp`]).
 fn remap_saved_ident(id: &mut crate::ident::Ident, stamps: &dyn Fn(i32) -> Option<i32>) {
-    use crate::ident::{STORE_STAMP_BASE, UNIT_STAMP_OFFSET};
+    use crate::ident::{STORE_STAMP_BASE, published_stamp};
     let mut stamp = id.stamp();
     if stamp >= STORE_STAMP_BASE {
         stamp = stamps(stamp).unwrap_or(stamp);
     }
-    if (UNIT_STAMP_OFFSET..STORE_STAMP_BASE).contains(&stamp) {
-        stamp -= UNIT_STAMP_OFFSET;
-    }
+    stamp = published_stamp(stamp);
     if stamp != id.stamp() {
         *id = id.with_stamp(stamp);
     }
