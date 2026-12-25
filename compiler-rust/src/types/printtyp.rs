@@ -894,8 +894,50 @@ impl<'a> Printtyp<'a> {
         print_out_type(&OutType::Otyp_tuple(tys))
     }
 
-    /// `type_expr ppf ty`: print without resetting the naming state.
+    /// Whether printing `ty` with the marks set now would never end: whether
+    /// it contains itself other than through a type marked to be named.
+    /// `ending` holds the types known to end, `inside` those being visited.
+    /// Cost: one visit a node of the printed type.
+    fn prints_forever(
+        &self,
+        ty: TypeExprRef,
+        inside: &mut Vec<TypeExprRef>,
+        ending: &mut super::type_marks::TypeVisitSet,
+    ) -> bool {
+        let ty = self.ctx.repr(ty);
+        let px = self.proxy(ty);
+        if inside.contains(&px) && self.aliasable(ty) {
+            return true;
+        }
+        if self.is_aliased(px) || !ending.visit(ty) {
+            return false;
+        }
+        let mut children = Vec::new();
+        match *self.ctx.get_desc(ty) {
+            TypeDesc::Tvariant(row) => {
+                let row = btype::row_repr(self.ctx, &self.ctx.row_desc(row));
+                match &row.row_name {
+                    Some((_, args)) if self.namable_row(&row) => children.clone_from(args),
+                    _ => btype::iter_row(self.ctx, &row, |child| children.push(child)),
+                }
+            }
+            _ => btype::iter_type_expr(self.ctx, ty, |child| children.push(child)),
+        }
+        inside.push(px);
+        let forever = children
+            .iter()
+            .any(|&child| self.prints_forever(child, inside, ending));
+        inside.pop();
+        forever
+    }
+
+    /// `type_expr ppf ty`: print without resetting the naming state. OCaml
+    /// does not end when `ty` contains itself and its loops are not marked
+    /// (`print_arguments`, typecore.ml:897-907); they are marked here.
     pub(crate) fn type_expr(&mut self, ty: TypeExprRef) -> String {
+        if self.prints_forever(ty, &mut Vec::new(), &mut super::type_marks::visit_set()) {
+            self.mark_loops(ty);
+        }
         let tree = self.tree_of_typexp(false, ty);
         print_out_type(&tree)
     }

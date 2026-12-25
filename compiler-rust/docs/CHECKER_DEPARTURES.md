@@ -29998,9 +29998,24 @@ cyclic", at `t2`, which is OCaml's answer for `t2 = t1<t2>`
 `type rec t0<'p0> = t1 constraint 'p0 = int and t1 = t0<t1>`, on which OCaml
 overflows its stack too.
 
+A report can print without end too. The variant that `M.c` constrains its
+parameter to is named `M.c<itself>`:
+
+```rescript
+module M = {type c<'a> = 'a constraint 'a = [#a]}
+external x: M.c<[#a]> => M.c<[#a]> = "x"
+let y: M.c<[#a]> = x
+```
+
+OCaml prints the arguments a call is missing without marking their loops
+(`print_arguments`, typecore.ml:897-907) and its compiler does not end. Ours
+marks them when the type would not end: "This call is missing an argument of
+type M.c<(M.c<'a> as 'a)>", the form of every other report of such a type.
+
 Library tests in `src/driver.rs`, since OCaml has no answer to compare a fixture
 with: `a_cycle_met_while_a_constraint_is_expanded_is_refused`,
-`a_cycle_through_a_constraint_and_many_aliases_is_refused`. Where
+`a_cycle_through_a_constraint_and_many_aliases_is_refused`,
+`a_missing_argument_that_contains_itself_prints_its_loop`. Where
 OCaml answers, the answer is the same, in `super_errors/fixtures`:
 `cyclic_constraint_names_its_user.res`,
 `cyclic_constraint_dropped_structured.res`,

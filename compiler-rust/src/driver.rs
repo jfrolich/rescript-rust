@@ -13717,6 +13717,25 @@ let f = (x: {head}<int>) => switch x {{ | Mine => 1 | _ => 2 }} }}"
         }
     }
 
+    /// The variant that `M.c` constrains its parameter to is named
+    /// `M.c<itself>`, and OCaml prints the missing argument without its loops
+    /// marked (typecore.ml:897-907): its compiler does not end, so the text is
+    /// our own.
+    #[test]
+    fn a_missing_argument_that_contains_itself_prints_its_loop() {
+        assert_eq!(
+            refusal(
+                "module M = {type c<'a> = 'a constraint 'a = [#a]}\n\
+                 external x: M.c<[#a]> => M.c<[#a]> = \"x\"\n\
+                 let y: M.c<[#a]> = x\n"
+            ),
+            (
+                "3:20".to_string(),
+                "This call is missing an argument of type M.c<(M.c<'a> as 'a)>".to_string()
+            )
+        );
+    }
+
     /// The same with a cycle longer than any fixed number of heads.
     #[test]
     fn a_cycle_through_a_constraint_and_many_aliases_is_refused() {
