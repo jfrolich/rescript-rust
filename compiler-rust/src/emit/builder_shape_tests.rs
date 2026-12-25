@@ -914,7 +914,6 @@ fn inlined(
         name: "Inline".into(),
         num_nonconst: 1,
         fields: fields(names),
-        logical_field_count: None,
         mutable_flag: Mutable::Immutable,
         runtime: Box::new(runtime),
     }))
@@ -930,7 +929,7 @@ fn exception(names: &[&str]) -> TagInfo {
 fn array_record() -> TagInfo {
     TagInfo::Record(Box::new(RecordTag {
         fields: fields(&[("a", true), ("b", false)]),
-        logical_field_count: None,
+        sparse: None,
         mutable_flag: Mutable::Immutable,
         array: true,
     }))

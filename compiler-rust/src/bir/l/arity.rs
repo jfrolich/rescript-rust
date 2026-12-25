@@ -194,8 +194,8 @@ pub(crate) fn get_arity(
     values.pop().expect("arity")
 }
 
-/// The primitive arm (lam_arity_analysis.ml:43-74). Cost: O(1) and one question
-/// to `external`.
+/// The primitive arm (lam_arity_analysis.ml:43-74). Cost: one question to
+/// `external`, and that of `ExternalArityInfo::field`.
 fn primitive_arity(
     b: &Bir,
     tables: &Bir,
@@ -224,18 +224,12 @@ fn primitive_arity(
             };
             match external(module, name.as_str()) {
                 Some(ExternalArityInfo::Single(arity)) => arity,
-                Some(ExternalArityInfo::Submodule(_)) | None => Arity::na(),
+                Some(ExternalArityInfo::Submodule(_) | ExternalArityInfo::Record(..)) | None => Arity::na(),
             }
         }
-        (Primitive::Pfield(index, _), [inner]) if module_field(*inner).is_some() => {
+        (Primitive::Pfield(index, info), [inner]) if module_field(*inner).is_some() => {
             let (module, name) = module_field(*inner).expect("checked");
-            match external(module, name.as_str()) {
-                Some(ExternalArityInfo::Submodule(arities)) => arities
-                    .get(*index as usize)
-                    .cloned()
-                    .unwrap_or_else(Arity::na),
-                Some(ExternalArityInfo::Single(_)) | None => Arity::na(),
-            }
+            external(module, name.as_str()).map_or_else(Arity::na, |known| known.field(*index, info.name()))
         }
         (Primitive::Praise, _) => Arity::raise(),
         _ => Arity::na(),

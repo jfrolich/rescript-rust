@@ -216,7 +216,6 @@ mod block_tests {
             name: "Inline".into(),
             num_nonconst: 1,
             fields: vec![("gone".into(), true), ("kept".into(), false)],
-            logical_field_count: None,
             mutable_flag: crate::parser::ast::MutableFlag::Immutable,
             runtime: Box::new(runtime),
         }))
