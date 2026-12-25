@@ -118,6 +118,44 @@ fn todays_places(warnings: &str) -> Vec<String> {
         .collect()
 }
 
+/// Warning 103 of a redundant `@string`, which the frontend finds, where OCaml
+/// has it. Its argument is a polymorphic variant, a type that still declines;
+/// the row is there before.
+#[test]
+fn a_warning_of_the_frontend_is_kept() {
+    for (text, column) in [
+        (
+            "@val external a: (@foo int, @string [#a | #b]) => int = \"a\"",
+            37,
+        ),
+        (
+            "@val external a: (@string [#a | #b], @foo int) => int = \"a\"",
+            27,
+        ),
+    ] {
+        let mut side = NewSide::new();
+        let (arena, file) = resolved(text, false);
+        let walked = side.worker.walk(&file.unit(&arena), &mut side.units);
+        assert!(
+            matches!(walked, Err(Stop::Declined(Declined::PolyVariantType))),
+            "{walked:?}"
+        );
+        let rows = side.worker.scopes.warnings.iter();
+        let columns: Vec<_> = rows
+            .filter(|row| row.kind == WarningKind::External)
+            .map(|row| {
+                let start = arena.to_location(LocIdx(row.loc)).loc_start;
+                (
+                    side.worker.w.external[row.a as usize].warning.number(),
+                    start.cnum - start.bol + 1,
+                )
+            })
+            .collect();
+        assert_eq!(columns, [(103, column)], "{text}");
+        side.worker.reset();
+    }
+}
+
 /// Programs put to the OCaml compiler, and whether it takes them.
 const PROGRAMS: &[(&str, bool)] = &[
     ("@val external a: int => int = \"a\"", true),
