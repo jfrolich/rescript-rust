@@ -8968,6 +8968,23 @@ were drafted; each is a fact the row's constructor has.
 *Rejected.* The member in `fact` and the site found by a search: a site is asked
 for once per reference.
 
+**Decision 9: a substitution writes the purity again** (to build in cut 2). `x / d`,
+`x % d` and `x ** d` are impure until the right side is a literal that cannot
+throw, and the splice can put that literal there: in `let f = (x, d) => { let u = x /
+d; return g(x); }; return f(a, 2)`, `u` leaves in OCaml. The rule decides too early
+on the builder, whose rows are written when the node is built. Two readers come
+after the substitution, the dead status of a declaration (`project::status`) and
+the roots of the shake, so the row must be right then; on J rows
+`Bir::replace_local` repairs it. `Builder::substitute_parameters` does so for the
+flags that say what all operands have: when a right side of one of the three
+operators became a literal, that node and the nodes above it in the statement are
+computed again from their operands, each once and after its operands, however many
+divisors changed below it. A statement without such a divisor pays nothing.
+Tests: the program above, on both implementations and against OCaml; the same with
+`0`, which stays; 10,000 divisors under one node, counted.
+*Rejected.* No reader afterwards: there are two. The purity asked of the tree by
+these readers: a walk per declaration.
+
 **Measurement (step 4).** Instructions of the lowering alone, both
 implementations over the same units of the runtime and `tests/tests`, one thread,
 in the environment of CI's `Instruction count`; and the size and count of

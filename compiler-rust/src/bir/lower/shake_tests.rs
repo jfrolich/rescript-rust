@@ -959,7 +959,7 @@ fn a_reference_at_each_of_ten_thousand_levels_passes_each_level_once() {
                 (items, if live { vec![f] } else { vec![] })
             });
             let [_, large] = linear(steps);
-            assert!(large.shaken_climbed <= 30_010, "{functions} {live} {}", large.shaken_climbed);
+            assert!(large.shaken_passed <= 30_010, "{functions} {live} {}", large.shaken_passed);
         }
     }
     // And in a statement of the top level, in no function.
@@ -973,7 +973,7 @@ fn a_reference_at_each_of_ten_thousand_levels_passes_each_level_once() {
         items.push(Do(deep));
         (items, vec![])
     }));
-    assert!(large.shaken_climbed <= 30_010, "{}", large.shaken_climbed);
+    assert!(large.shaken_passed <= 30_010, "{}", large.shaken_passed);
 }
 
 #[test]
@@ -998,7 +998,7 @@ fn a_large_unit_pays_for_the_one_declaration_that_is_no_root() {
         items.extend((0..count).map(|at| if at == count / 2 { Do(ext_of(a, &[f, f])) } else { Do(ext_call(a, &[])) }));
         (items, vec![])
     }));
-    assert!(large.shaken_sites <= 2 && large.shaken_climbed <= 8, "{large:?}");
+    assert!(large.shaken_sites <= 2 && large.shaken_passed <= 8, "{large:?}");
 }
 
 #[test]

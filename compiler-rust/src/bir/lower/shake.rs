@@ -50,7 +50,7 @@ pub(crate) struct Shaken {
     /// Nodes of the statements that are no roots, outside their functions, and
     /// functions passed from a reference to the outermost one around it, one
     /// step each.
-    pub shaken_climbed: usize,
+    pub shaken_passed: usize,
     /// Edges followed from a live statement, one step each.
     pub shaken_edges: usize,
     /// Statements that left.
@@ -60,7 +60,7 @@ impl Shaken {
     /// All steps. O(1).
     #[cfg(test)]
     pub(crate) fn steps(&self) -> usize {
-        self.shaken_rows + self.shaken_sites + self.shaken_climbed + self.shaken_edges
+        self.shaken_rows + self.shaken_sites + self.shaken_passed + self.shaken_edges
     }
 }
 
@@ -311,7 +311,7 @@ impl<B: JsStmt> Shake<B> {
                 continue;
             }
             let standing = index(row + 1);
-            done.shaken_climbed += js.references_in(a, statement, |found| match found {
+            done.shaken_passed += js.references_in(a, statement, |found| match found {
                 Found::Var { id, .. } => of_node.set(id, standing),
                 Found::Module { .. } => {}
                 Found::Function(header) => of_scope.set(names.scope(header).expect("a function literal has a scope row").0, standing),
@@ -455,7 +455,7 @@ impl<B: JsStmt> Shake<B> {
             if known != 0 {
                 break known;
             }
-            self.done.shaken_climbed += 1;
+            self.done.shaken_passed += 1;
             self.path.push(at);
             let parent = names.rows[at as usize].parent;
             at = names.resolve(parent);
