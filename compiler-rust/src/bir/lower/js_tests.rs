@@ -81,7 +81,7 @@ fn sizes() {
     assert_eq!(std::mem::size_of::<Option<E>>(), 8);
     assert_eq!(std::mem::size_of::<Mark>(), 4);
     // The operand stack (24), the step count (8), the copy storage (336),
-    // the label vector (24) and the work stack of `effect_free` (24): one
+    // the label vector (24) and the work stack of `references` (24): one
     // per unit, never passed down a walk.
     assert_eq!(std::mem::size_of::<Rows>(), 416);
     assert_eq!(std::mem::size_of::<<Rows as Js>::Ref<'_>>(), 4);
@@ -837,8 +837,7 @@ fn a_node_is_read_by_its_id() {
     let mut u = unit();
     let mut r = Rows::default();
     let a = &mut u.b;
-    // `f(x, "s")`, `new f(y)` and a flat call: the callee is what its owner
-    // calls, an argument is not.
+    // `f(x, "s")`, `new f(y)` and a flat call own their callee and arguments.
     let f = r.var(a, u.f);
     let callee = r.id(a, Rows::of(&f));
     let mark = r.mark();
@@ -848,11 +847,10 @@ fn a_node_is_read_by_its_id() {
     let text = r.str(a, u.name);
     assert_eq!(r.str_of(a, Rows::of(&text)), Some(u.name));
     r.push(text);
-    assert_eq!((r.owner(a, callee), r.is_callee(a, callee)), (None, false));
+    assert_eq!(r.owner(a, callee), None);
     let call = r.call(a, f, mark, u.call);
     let id = r.id(a, Rows::of(&call));
     assert_eq!((r.owner(a, callee), r.owner(a, argument), r.owner(a, id)), (Some(id), Some(id), None));
-    assert!(r.is_callee(a, callee) && !r.is_callee(a, argument));
     assert_eq!((r.kind_of(a, id), r.kind_of(a, callee)), (Kind::Call, Kind::Var));
     for flat in [false, true] {
         let f = r.var(a, u.f);
@@ -866,14 +864,12 @@ fn a_node_is_read_by_its_id() {
             r.push(y);
             r.new_(a, f, mark)
         };
-        assert!(r.is_callee(a, callee) && !r.is_callee(a, argument));
-        assert_eq!(r.owner(a, argument), Some(r.id(a, Rows::of(&built))));
+        let id = r.id(a, Rows::of(&built));
+        assert_eq!((r.owner(a, callee), r.owner(a, argument)), (Some(id), Some(id)));
     }
-    // An operand of anything else is not a callee, the first one neither.
     let (l, right) = (r.var(a, u.x), r.var(a, u.y));
     let first = r.id(a, Rows::of(&l));
     let sum = r.bin_plain(a, BinOp::Plus, l, right);
-    assert!(!r.is_callee(a, first));
     assert_eq!(r.owner(a, first), Some(r.id(a, Rows::of(&sum))));
     // Only a string literal has an interned text to give.
     let template = r.mark();
@@ -1176,28 +1172,18 @@ fn a_jsx_element_without_the_operands_of_its_header_is_refused() {
 /// ten times the nodes, ten times the steps, and one step when the roots
 /// differ.
 #[test]
-fn equal_compares_as_the_rules_do_and_counts_its_pairs() {
-    let mut u = unit();
-    let mut r = Rows::default();
-    let a = &mut u.b;
-    let (x, y, one, other) = (r.var(a, u.x), r.var(a, u.y), r.int_literal(a, 1), r.int_literal(a, 1));
-    let string = r.string(a, "text");
-    for (left, right) in [(&x, &x), (&x, &y), (&one, &other), (&one, &string), (&string, &string)] {
-        let (mut steps, mut expected) = (0, 0);
-        let (l, rr) = (Rows::of(left), Rows::of(right));
-        assert_eq!(r.equal(a, l, rr, &mut steps), crate::bir::j::equal::equal(a, l, rr, &mut expected));
-        assert_eq!(steps, expected);
-    }
+fn equal_counts_its_pairs() {
+    use crate::bir::j::equal::equal;
     let pairs = |calls: usize| {
         let mut u = unit();
         let mut r = Rows::default();
         let (left, right) = (nest(&mut r, &mut u, calls), nest(&mut r, &mut u, calls));
         let mut steps = 0;
-        assert!(r.equal(&u.b, Rows::of(&left), Rows::of(&right), &mut steps));
+        assert!(equal(&u.b, Rows::of(&left), Rows::of(&right), &mut steps));
         // Unequal at the root: one pair, whatever the size.
         let other = r.var(&mut u.b, u.x);
         let mut first = 0;
-        assert!(!r.equal(&u.b, Rows::of(&left), Rows::of(&other), &mut first));
+        assert!(!equal(&u.b, Rows::of(&left), Rows::of(&other), &mut first));
         assert_eq!(first, 1);
         steps
     };

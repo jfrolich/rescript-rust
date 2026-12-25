@@ -243,7 +243,10 @@ mod tests {
 
     #[test]
     fn top_level_copy_matches_shared_tail() {
-        let (a, root) = copy(3);
+        let (mut a, root) = copy(3);
+        let block = Primitive::Pmakeblock(crate::lambda::TagInfo::ModuleExport(vec![]), crate::lambda::lam_primitive::Mutable::Immutable);
+        let block = a.prim_raw(block, &[], LamLoc::NONE);
+        let root = a.seq_raw(root, block);
         let mut compiler = crate::lambda::lam_compile::LambdaCompiler::new();
         let (_, check) =
             compiler.compile_deps_program_with_lower_check::<true>(a, root, Default::default());

@@ -414,7 +414,6 @@ impl<'a> Walker<'a> {
             // The pattern has an `option` of its own around the same part (4003), which
             // the published type of a function that returns it shows.
             let ty = if param.p_lbl.is_optional() {
-                let ty = self.instance_of(ty);
                 let part = self.option_part(open.node, ty)?;
                 constructor(&mut self.annot.c.g, OPTION, &[part])
             } else {
@@ -448,7 +447,6 @@ impl<'a> Walker<'a> {
     /// Slots pushed: those of `Walker::open_bindings` for one binding. Cost:
     /// [`Walker::pattern`] and one unification.
     fn open_default(&mut self, pattern: PatIdx, default: ExprIdx, ty: Ty) -> Result<Ty, Stop> {
-        let ty = self.instance_of(ty);
         let given = self.option_part(default, ty)?;
         self.annot.c.g.begin_def();
         self.begin_patterns();
@@ -616,7 +614,7 @@ impl<'a> Walker<'a> {
         if frame.state != 0 {
             let slots = types + params.len();
             let mark = self.w.values[slots];
-            self.close_binding(slots, child)?;
+            self.close_default(slots)?;
             self.w.values.truncate(slots);
             self.bind_variables(mark);
             return self.parameters(fun, &params, frame.state as usize);
