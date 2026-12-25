@@ -49,6 +49,22 @@ fn generated_records_agree_with_todays_checker() {
     }
 }
 
+/// The same units with optional fields (R5b-2). They decline for what the
+/// units above decline for, and an option of a binder's variable is judged.
+#[test]
+fn generated_optional_fields_agree_with_todays_checker() {
+    let tally = run(0..2_000, &generate_optional, Refusals::OfAnySlice);
+    println!("optional: {tally:?} judged {}", tally.judged());
+    assert!(tally.accepted >= 1_000 && tally.refused >= 500, "{tally:?}");
+    let mut side = NewSide::new();
+    for seed in 0..2_000 {
+        let text = source(&generate_optional(seed));
+        if let Verdict::Declined(reason) = side.judge(&text) {
+            assert_eq!(reason, Declined::PolyType, "{text}");
+        }
+    }
+}
+
 /// An abbreviation and a record that name each other (CHECKER_REWRITE 10.7:
 /// at least 200 judged and 100 accepted by both).
 #[test]
@@ -145,6 +161,22 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
         "type t = {\\\"0\": int, x: int}",
         Accepts(&[" | record; 0: &0(int); x: &1(int)"]),
     ),
+    // An optional field: the `option` in scope, by its name
+    // (compiler/ml/typedecl.ml:648-665).
+    (
+        "type t = {x?: int, mutable y?: string}",
+        Accepts(&[" | record; x?: &0(option<&1(int)>); mutable y?: &2(option<&3(string)>)"]),
+    ),
+    (
+        "type t = {\\\"0\": int, \\\"1\"?: int}",
+        Accepts(&[" | array; 0: &0(int); 1?: &1(option<&2(int)>)"]),
+    ),
+    ("type t = {x?: 'a}", Refuses),
+    ("type t = {x?: _}", Refuses),
+    ("type t = {x?: int, x: int}", Refuses),
+    ("type option = int\ntype t = {x?: int}", Refuses),
+    ("type option<'a, 'b> = ('a, 'b)\ntype t = {x?: int}", Refuses),
+    ("type option<'a> = array<'a> constraint 'a = string\ntype t = {x?: int}", Refuses),
     ("type t = {x: int, y: missing, x: int}", Refuses),
     (
         "type t<'a> = {f: 'a => 'a, g: array<'a>}",
@@ -342,13 +374,15 @@ pub(super) fn compact(signature: &str) -> Vec<String> {
             };
         } else if let Some(label) = line.strip_prefix("label ") {
             let (name, rest) = label.split_once(" runtime=None ").unwrap();
-            let (mutability, ty) = rest.split_once(" optional=false: ").unwrap();
+            let (mutability, rest) = rest.split_once(" optional=").unwrap();
+            let (optional, ty) = rest.split_once(": ").unwrap();
+            let optional = if optional == "true" { "?" } else { "" };
             let mutable = if mutability == "Mutable" {
                 "mutable "
             } else {
                 ""
             };
-            *last.unwrap() += &format!("; {mutable}{name}: {ty}");
+            *last.unwrap() += &format!("; {mutable}{name}{optional}: {ty}");
         } else if line.starts_with("variant ") {
             *last.unwrap() += " variant";
         } else if let Some(constructor) = line.strip_prefix("constructor ") {
@@ -408,7 +442,6 @@ fn what_is_not_built_declines_under_its_name() {
     use Declined::*;
     let mut side = NewSide::new();
     for (body, reason) in [
-        ("{x: int, y?: int}", OptionalField),
         ("{x: int, @as(\"z\") y: int}", RecordAttribute),
         ("{x: int, @as(\"z\") @as(\"w\") y: int}", RecordAttribute),
         ("{x: int, @foo @warning(\"-30\") y: int}", WarningAttribute),

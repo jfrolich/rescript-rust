@@ -11976,9 +11976,9 @@ the two judges finds a reason, and in what order, is in 10.19.
 | `FunctorApplication` | a path of a type that applies a functor | R6d |
 | `MissingType` | a type of another unit whose manifest names a type that is not there | R6d (10.18, F9) |
 | `ModulePath` | a published alias with more than 16 components waiting (`Scopes::module_shape`) | stays |
+| `ExpansionLimit` | expansions of a group's types that need more than 1 << 18 steps, or parameters with more than 1 << 14 parts (10.21, decision 74) | stays |
 | `AliasedLocalType` | a type of this unit through an alias of a module of this unit | R6d |
 | `RecordAttribute` | `@as("name")` on a field | R6e |
-| `OptionalField` | `x?: int` | R6e |
 | `DeprecatedType` | `@deprecated` on a type | R5b |
 | `RuntimeAnnotation` | `@notUndefined`, `@instanceOf`, `@typeOf`, `@module` or `@scope` on a type | R6e |
 | `FfiExternal` | an external the resolver does not leave as written (decision 11): `@val`, `@module`, `@send`, `@get`, `@new` and the other external attributes; a primitive name that does not start with `%`, `#` or `?` (`external f: int => int = "f"`); the inline-constant primitive | R6e |
@@ -14227,7 +14227,7 @@ call. The numbers follow 10.17's.
     | Found by | Reasons | Why there |
     |---|---|---|
     | scan, by the kind of the item | `Expression`, `Module`, `RecursiveModule`, `ModuleType`, `Open`, `Include`, `Exception`, `ExtensionItem`, `DerivedItem`, `WarningAttribute`, `IntrinsicExternal`, `FfiExternal`, `ValueDeclaration` | the tree says it |
-    | scan, in a declaration | `RecordAttribute`, `OptionalField`, `DeprecatedType`, `RuntimeAnnotation`, `WarningAttribute`, `Unboxed`, `VariantRuntime`, `Arity`, `Reexport`, `PrivateRow`, `PrivateType`, `ExtensibleType` (`type t += A` is an item), `RecordSpread`, `VariantSpread`, `InlineRecord`, `GadtConstructor` | the declaration's own fields say it |
+    | scan, in a declaration | `RecordAttribute`, `DeprecatedType`, `RuntimeAnnotation`, `WarningAttribute`, `Unboxed`, `VariantRuntime`, `Arity`, `Reexport`, `PrivateRow`, `PrivateType`, `ExtensibleType` (`type t += A` is an item), `RecordSpread`, `VariantSpread`, `InlineRecord`, `GadtConstructor` | the declaration's own fields say it |
     | scan, last | `Interface` | a fact of the unit |
     | walk, in an annotation | `ObjectType`, `PolyVariantType`, `PolyType`, `PackageType`, `ExtensionType`, `WarningAttribute` | the scan would walk every annotation a second time |
     | walk, by a name | `AbstractModule`, `FunctorApplication`, `ModulePath`, `AliasedLocalType`, `MissingType` | what a path names is known when it is looked up |
@@ -14328,8 +14328,8 @@ call. The numbers follow 10.17's.
     arrow's parameter keeps its attributes unread (typetexp.ml:326-332). What
     the frontend does with an attribute (`@deriving`, `@this`, warning 101 for
     one without effect, the refused `ocaml.` names) comes before the checker.
-    `RecordAttribute` was four features: it is a field's `@as` alone now, an
-    optional field is `OptionalField`. `TypeAttribute` is gone.
+    `RecordAttribute` was four features: it is a field's `@as` alone now; an
+    optional field is built (10.22, decision 99). `TypeAttribute` is gone.
 
     OCaml was asked: 41 names, with a payload and without, in 12 places. A name
     counts as read when the verdict, a warning or the JavaScript is not that of
@@ -14509,9 +14509,23 @@ The numbers follow 10.18's and 10.17's. The code: `Decls::translate`
     what is met later has to be equal to it, which step 18 asks. So `un<s, t>`
     is `s`, and `un<t, s>` in the definition of `t` is `t`: cyclic. The checks
     of 10.16 read this from the templates, without making a type
-    (`Decls::evaluate`), with one budget of 1 << 20 steps for the parts of a
-    type; what needs more has no end. After the checks the kernel expands by
-    the same rule (`Checker::project`).
+    (`Decls::evaluate`). After the checks the kernel expands by the same rule
+    (`Checker::project`).
+    *Limits.* A structure has its parts once, however many ways of the
+    parameters lead to it, so `p40<'x>` with `type p1<'a> = p0<('a, 'a)>` and
+    so on has 80 parts. Two uses of one abbreviation are two types, and a chain
+    of `(p<'a>, p<'a>)` makes 2 to the n, in OCaml too. A unit whose parameters
+    need more than 1 << 14 parts, or an evaluation of more than 1 << 18 steps,
+    is declined (`ExpansionLimit`): today's checker answers. No limit refuses.
+    An evaluation without an end is found by a cycle test (`Repeats`): the same
+    use at the same place, or a use without a variable anywhere, with no
+    demand answered in between.
+    *Open.* A parameter that holds itself with new arguments each time has
+    parts without end, and only the limit sees it: `type rec t0<'a> =
+    (t2<t1<'a, 'a>> as 'x, t0<t2<'a>> as 'x) and t1<'a, 'b> =
+    t0<t0<list<int>>> and t2<'a> = 'a`. 28 of the 5,000 seeds of
+    `generate_constrained` decline for it. OCaml and today's checker refuse
+    every one.
     *Where this departs from OCaml*, all found by the oracle:
     - OCaml unifies while it walks, so a type can be a cycle because an
       earlier walk linked its nodes. Accepted here, refused there, each with
@@ -14540,12 +14554,23 @@ The numbers follow 10.18's and 10.17's. The code: `Decls::translate`
     expanded by OCaml's checks, which binds the variables of the constraint
     too: with `constraint 'p = t1<'q>` and `t1<'p> = int constraint 'p = int`,
     `'q` is `int`. `Decls::settle_parameters` does that once, after
-    step 18: before it a member that is such a use has to be refused.
+    step 18: before it a member that is such a use has to be refused. It comes
+    after the variances too: whether a variable can be deduced (75) is asked
+    while it is one. The manifest was captured before all of them, so that of a
+    declaration with a variable bound here is captured again and its parts are
+    built again; with the first one, `type rec t<'p> = array<'y> constraint 'p
+    = s<'y>` had a `'y` that no argument gives, and was equal to every array.
 75. **"A type variable cannot be deduced from the type parameters"**
     (decision 53). A variable a parameter holds without being one is allowed
     when a type of the parameters it is in is equal to the type it is used in
     (1187-1234). `held_variables` gives equal types one class, and nothing is
     done for a declaration without such a variable.
+    OCaml expands both types to compare them, which can bind the variable, and
+    takes that back after each type of the parameters (`eqtype_list`). With
+    `constraint 'p = s<'y>` and `s<'q> constraint 'q = int`, a body `'y` is
+    deduced when `s` is `int`, and is not when `s` is `string`, nor when an
+    `int` stands elsewhere in the parameters. So the types of the parameters
+    that hold such a use are compared one by one, with what each binds.
 76. **A use that is an instance as it stands is not unified.** The
     annotation compares the arguments with the declared parameters
     (`Annot::fits`), and unifies only when they do not have that structure. A
@@ -15187,10 +15212,13 @@ Line numbers are compiler/ml/typecore.ml's. Nothing is built. Files: `pattern.rs
       a step at a time to the first one with members. Not through a private abbreviation.
     - *Same type* (`compare_type_path`): the ends of the two chains of manifests are one
       type index (`expand_path`, 810, private ones too). Cost: the chain.
-    - *Known type*: the candidates in scope, innermost first, to the first of that type, which
-      is marked with its open. `Scopes::candidates` collects all of them: a cursor that stops takes its place.
-      No candidate: the member by name in the declaration (`lookup_from_type`, 979),
-      unless the name is qualified. A name the type does not have is an error there.
+    - *Known type*: the member by name in the declaration (`lookup_from_type`, 979), whatever the
+      number of types with that name. Is it in scope, and through which open: read from its binder and the
+      opened layers, one search a layer; OCaml walks the candidates to the first of the type, which is
+      marked with its open. A re-export is another candidate of the SAME type and the
+      innermost counts: with `module K = {type u = M.t = {a: int}}`, `open M`, `open K`, a use at `M.t` leaves
+      `open M` unused. So a type has a list of its re-exports, almost always empty, and the youngest in scope is taken.
+      Not in scope: the member itself, unless the name is qualified. A name the type does not have is an error there.
     - *No known type*: the first candidate. The others are looked at only
       when warning 41 is on, which by default it is not; the types already seen are marked by index.
     - *A record* (1090-1183): each written label once in `named`, each candidate type
@@ -15209,6 +15237,8 @@ Line numbers are compiler/ml/typecore.ml's. Nothing is built. Files: `pattern.rs
     read that (10.18, F10). The reservation is a fill of 16 bytes a member and no
     step; it is measured with 10,000 members, and if it shows, the run is by blocks.
     `ForeignType` gets its signature, one word, for the search by name.
+    A reader that knows a declaration and a position (R5b-4) asks `members.rs` for the number of
+    members, the arity, the name and the member itself, which fills its row. It never reads the run.
     A spelling (F2) has its own type index and the member rows of its declaration row, with the
     result type under the spelling's index.
 98. **Members of this unit in scope.** After `install` each type binds its constructors, then its labels
@@ -15219,7 +15249,9 @@ Line numbers are compiler/ml/typecore.ml's. Nothing is built. Files: `pattern.rs
     The attribute of an `option`-like variant (datarepr.ml:194) is no fact of checking. It is read
     by translcore.ml and matching.ml only: a function of the two rows, for R9.
 99. **An optional field is a state.** `MEMBER_OPTIONAL` on the row; its type is `option<t>`, as
-    typedecl.ml:648 makes it. Written without `?`, the frame of the field takes `t` from that node and
+    typedecl.ml:648 makes it: with the NAME `option`, found in scope. After `type option<'a> = Mine('a)`
+    the field is a `Mine`, `{x: ?Mine(1)}` is accepted and `{x: 1}` refused; after `type option = int` the
+    declaration is refused. The `Some` around a value or a pattern is the predefined one. Written without `?`, the frame of the field takes `t` from that node and
     asks for the child with it: OCaml's `Some(e)` unifies a new `option<'a>` with it, which gives the
     same `t`. In a pattern the frame pushes the pool row of the `Some` after its child, with
     `IMPLICIT_OPTION`. With `?` the type is the field's own. No node of the tree is made and no name looked up.
@@ -15296,5 +15328,6 @@ without the children; to be contradicted by measuring.
 
 **Steps** at 1,000 and 10,000: cases; fields of a record, written, matched, spread; nested constructors, tuples, `as`
 and or-patterns, left and right, in both drivers; one use, and n uses, of a type of n members of another unit and of
-this one, in scope and not; n types with one label, the label used n times with a known type: linear for the type declared last, n
-steps a use for the one declared first, as in OCaml, since the candidates are a list by age.
+this one, in scope and not; n types with one label, the label used n times with a known type, the one
+declared first as the one declared last: linear, where OCaml walks the candidates by age.
+The bytes of a type of thousands of constructors of which few are used are measured too.

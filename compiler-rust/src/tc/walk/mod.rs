@@ -13,9 +13,10 @@
 
 use super::decl::Decls;
 use super::exhaust::{Case, DelayedMatch};
-use super::graph::{GENERIC, NONE, Ty};
+use super::graph::{GENERIC, NONE, Speculation, Ty};
 use super::name_table::Name;
 use super::pattern::Pats;
+use super::possible::Possible;
 use super::scope::Binder;
 use super::template::Template;
 use super::unify::GADT_MEMBER;
@@ -29,7 +30,10 @@ use typetexp::Annot;
 
 mod apply;
 mod bind;
+mod cases;
+mod construct;
 mod expr;
+mod record;
 pub mod rows;
 pub mod typetexp;
 
@@ -111,6 +115,14 @@ pub enum FrameKind {
     Apply,
     Let,
     If,
+    /// A tuple, an array or a constructor.
+    Parts,
+    Record,
+    /// `e.l`.
+    Field,
+    /// `e.l = e`.
+    SetField,
+    Switch,
 }
 
 /// A construct whose children are being typed: 32 bytes.
@@ -176,6 +188,37 @@ pub enum ErrorKind {
     NonGeneralizable,
     /// `a`: the binder of the later value.
     JsNameClash,
+    // Constructors, labels and what is built of them. (R5b-2)
+    /// `a`: the `names::PathErrorKind`.
+    UnboundModule,
+    /// `a`: the `Key`, as of the next three.
+    UnboundConstructor,
+    UnboundLabel,
+    /// The type that is expected has no such member.
+    WrongName,
+    /// The path names a member of another type; [`NONE`] for the `Some` of an
+    /// optional field (decision 99), which has no place either.
+    NameTypeMismatch,
+    /// `a`: how many arguments are written.
+    ConstructorArityMismatch,
+    InvalidInterval,
+    /// `a`: the `Name`, as of the next.
+    OrPatternVariables,
+    OrPatternTypeClash,
+    /// `a`: the member row.
+    FieldNotOptional,
+    /// `a`: the member row in a pattern, the `Name` in an expression.
+    LabelMultiplyDefined,
+    /// `a`: the `Name`, as of the next two.
+    PolymorphicLabel,
+    LabelMismatch,
+    LabelNotMutable,
+    LabelsMissing,
+    EmptyRecordLiteral,
+    LessGeneral,
+    PrivateType,
+    RecordSyntaxOnDict,
+    FieldAccessOnDict,
 }
 
 /// Why the walk refused the unit: 12 bytes. What the error says of the types
@@ -223,12 +266,21 @@ pub struct WalkState {
     /// The matches whose checks wait for the end of the unit, by the index in
     /// their entry of `Scopes::armed`.
     pub delayed: Vec<DelayedMatch>,
+    /// The speculations of the frames, innermost last: the first attempt at the
+    /// value of a polymorphic field (decision 85).
+    pub speculations: Vec<Speculation>,
+    /// Scratch of `Walker::possible`.
+    pub possible: Possible,
     /// The child asked for.
     next: Option<(ExprIdx, Walk)>,
     /// Make a variable for each expected type that is not known, as OCaml
     /// does (decision 79).
     #[cfg(test)]
     pub always_expect: bool,
+    /// Take every match for exhaustive, to compare what is typed before
+    /// `exhaust::check_partial` is built (R5b-4).
+    #[cfg(test)]
+    pub assume_total: bool,
 }
 
 impl WalkState {
@@ -249,9 +301,13 @@ impl WalkState {
             weak,
             error,
             delayed,
+            speculations,
+            possible,
             next,
             #[cfg(test)]
                 always_expect: _,
+            #[cfg(test)]
+                assume_total: _,
         } = self;
         frames.clear();
         values.clear();
@@ -265,6 +321,8 @@ impl WalkState {
         *weak = false;
         *error = None;
         delayed.clear();
+        debug_assert!(speculations.is_empty(), "each is closed by its frame");
+        possible.reset();
         *next = None;
     }
 }
@@ -313,7 +371,15 @@ impl<'a> Walker<'a> {
                 | FrameKind::Function
                 | FrameKind::Apply
                 | FrameKind::Let
-                | FrameKind::If => {}
+                | FrameKind::If
+                | FrameKind::Parts
+                | FrameKind::Field
+                | FrameKind::Switch => {}
+                // An assignment has its slots once its record is typed.
+                FrameKind::SetField if frame.state == 0 => {}
+                FrameKind::Record | FrameKind::SetField => {
+                    self.give_back_value(frame.base as usize);
+                }
             }
         }
     }
@@ -417,12 +483,25 @@ impl<'a> Walker<'a> {
             ExpressionDesc::Pexp_let((RecFlag::Recursive, ..))
             | ExpressionDesc::Pexp_sequence(..)
             | ExpressionDesc::Pexp_constraint(_) => Declined::Expression,
-            ExpressionDesc::Pexp_match(_) => Declined::Match,
-            ExpressionDesc::Pexp_construct(..) => Declined::Constructor,
-            ExpressionDesc::Pexp_record(_)
-            | ExpressionDesc::Pexp_field(..)
-            | ExpressionDesc::Pexp_setfield(_) => Declined::RecordExpression,
-            ExpressionDesc::Pexp_tuple(_) | ExpressionDesc::Pexp_array(_) => Declined::Collection,
+            ExpressionDesc::Pexp_match((matched, _)) => {
+                return Ok(self.enter_switch(node, *matched, walk));
+            }
+            ExpressionDesc::Pexp_construct(..) => return self.enter_construct(node, walk),
+            ExpressionDesc::Pexp_record((_, spread)) => {
+                return self.enter_record(node, *spread, walk);
+            }
+            ExpressionDesc::Pexp_field(record, _) => {
+                return Ok(self.enter_access(node, FrameKind::Field, *record, walk));
+            }
+            ExpressionDesc::Pexp_setfield(set) => {
+                return Ok(self.enter_access(node, FrameKind::SetField, set.0, walk));
+            }
+            ExpressionDesc::Pexp_tuple(parts) => {
+                return self.enter_tuple(node, arena.expr_list(*parts), walk);
+            }
+            ExpressionDesc::Pexp_array(parts) => {
+                return self.enter_array(node, arena.expr_list(*parts), walk);
+            }
             ExpressionDesc::Pexp_jsx_element(_) => Declined::Jsx,
             ExpressionDesc::Pexp_template(_) | ExpressionDesc::Pexp_tagged_template(_) => {
                 Declined::Template
@@ -469,6 +548,11 @@ impl<'a> Walker<'a> {
             FrameKind::Apply => self.resume_apply(frame, child),
             FrameKind::Let => self.resume_let(frame, child),
             FrameKind::If => self.resume_if(frame, child),
+            FrameKind::Parts => self.resume_parts(frame, child),
+            FrameKind::Record => self.resume_record(frame, child),
+            FrameKind::Field => self.resume_field(child),
+            FrameKind::SetField => self.resume_set_field(frame, child),
+            FrameKind::Switch => self.resume_switch(frame, child),
         }
     }
 
