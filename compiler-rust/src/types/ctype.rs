@@ -2500,7 +2500,9 @@ pub(crate) fn occur_check(
     occur_rec(ctx, env, allow_recursive, &mut visited, ty0, ty).map_err(|stop| match stop {
         OccurStop::Occur => TypeError::Unify(vec![]),
         OccurStop::Clash(clash) => clash.into(),
-    })
+    })?;
+    ctx.note_cyclic_type();
+    Ok(())
 }
 
 /// Match OCaml's `occur_univar` pass before linking a type variable.

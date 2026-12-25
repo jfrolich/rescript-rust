@@ -919,6 +919,9 @@ pub struct TypeContext {
     existential_constructors: RefCell<crate::fast_hash::AHashMap<i32, crate::name::Name>>,
     /// Previous env ID for check_abbrev_env (OCaml ctype.ml:1272)
     previous_env_id: Cell<Option<EnvId>>,
+    /// Whether a variable was linked to a type that holds it, or to one that
+    /// holds itself ([`Self::note_cyclic_type`]).
+    cyclic_types: Cell<bool>,
 
     /// Current abbreviation context during subst (OCaml: abbreviations = ref (ref Mnil)).
     /// Set during subst_with_memo so copy_type_cached can use find_repr to detect
@@ -1464,6 +1467,7 @@ impl TypeContext {
             reified_var_counters: RefCell::new(ReifiedNames::default()),
             existential_constructors: RefCell::new(crate::fast_hash::AHashMap::new()),
             previous_env_id: Cell::new(None),
+            cyclic_types: Cell::new(false),
             current_abbreviations: Cell::new(AbbrevMemoRef::nil()),
             types: OwnTypeNodes(types, Cell::new(true)),
             frozen_writes: FrozenWrites::default(),
@@ -3877,6 +3881,19 @@ impl TypeContext {
     // ========================================================================
     // Simple Abbreviations (cross-instance sharing for nullary Tconstr)
     // ========================================================================
+
+    /// An occurrence check let a type pass that holds the variable, or itself,
+    /// below a constructor: a pattern of a GADT may do that
+    /// (`allow_recursive`, compiler/ml/ctype.ml:1384-1408). O(1).
+    pub(crate) fn note_cyclic_type(&self) {
+        self.cyclic_types.set(true);
+    }
+
+    /// Whether some type of this unit may be cyclic without an object or a
+    /// variant on the way. O(1).
+    pub(crate) fn may_have_cyclic_types(&self) -> bool {
+        self.cyclic_types.get()
+    }
 
     /// OCaml's check_abbrev_env: clear abbreviation cache when environment changes.
     /// OCaml calls cleanup_abbrev() which clears ALL registered memo refs including

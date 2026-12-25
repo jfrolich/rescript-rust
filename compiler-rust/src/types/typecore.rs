@@ -5482,9 +5482,13 @@ thread_local! {
 /// unification that adds equations would make an abstract type equal to it.
 ///
 /// Nothing is built for an expected type that has the constructor's head
-/// already and is not above the current level. Unified with new variables as
-/// arguments it would keep its shape, and what else a unification does is
-/// nothing there:
+/// already and is not above the current level, as long as no type is cyclic.
+/// Unified with new variables as arguments it would keep its shape, and what
+/// else a unification does is nothing there:
+/// - `occur` (ctype.ml:2217) fails for an argument that holds itself: a pattern
+///   before this one can have made one
+///   ([`TypeContext::may_have_cyclic_types`](crate::types::context::TypeContext::may_have_cyclic_types)).
+///   A new variable is in no other.
 /// - `update_level` (ctype.ml:2284-2285, 631-639) lowers what is above the
 ///   level of the other side. The new head and its variables are at the current
 ///   one, and an argument is never above the type that has it.
@@ -5508,7 +5512,8 @@ fn unify_head_only(
         unreachable!("the result of a constructor is a type constructor");
     };
     let expected = ctx.repr(expected_ty);
-    if ctx.get_level(expected) <= ctx.current_level()
+    if !ctx.may_have_cyclic_types()
+        && ctx.get_level(expected) <= ctx.current_level()
         && matches!(&*ctx.borrow_desc(expected), TypeDesc::Tconstr { path: head, .. } if head.same(&path))
     {
         return Ok(());
