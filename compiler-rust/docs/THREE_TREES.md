@@ -8177,6 +8177,12 @@ the literal, so they print the same text
 Until the lists were visited from the end, the backend in use mapped the dead
 copy of the function too, and could drop a declaration the live copy calls.
 
+A function whose one call is a tail call in its own body, or in others that are
+taken into it, is dead: nothing outside the group calls it. OCaml takes the
+function into itself there, which marks its declaration dead (`:262`), and the
+next pass removes it. Both lowerings mark it and take nothing
+(`a_group_that_only_calls_itself_goes`, `unused_recursive_functions.res`).
+
 One form differs in check mode, found with T4d: a
 record rest that is dead, in a function literal that is an argument of a spliced
 call. OCaml and the backend in use print a read of a variable that is declared

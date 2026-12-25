@@ -202,6 +202,8 @@ Current focused coverage:
   module builds, which is inlined.
 - `callbacks_of_inlined_functions.res`: callbacks with helper functions of their
   own, passed to functions that are inlined at their only call.
+- `unused_recursive_functions.res`: local functions that call only each other,
+  beside a recursive value.
 - `float_sums.res`: integer literals in sums of floats, folded as OCaml does.
 - `call_arity/`: calls with more or fewer arguments than the callee takes, which
   only a cast can make, functions and functors that make one call, functors

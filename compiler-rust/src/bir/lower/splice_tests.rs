@@ -1309,6 +1309,41 @@ fn a_function_called_above_its_declaration_is_spliced_with_what_it_passes_on() {
 }
 
 #[test]
+fn a_group_that_only_calls_itself_goes() {
+    // `let rec f_0 = x => { ext(x, x); f_1(x) } and .. f_n = x => ..f_0(x)`,
+    // `n` functions in a ring that nothing else calls, then `ext(a, b)`; with
+    // `closure` each call stands in a function of its own, an argument. With
+    // `outside`, `ext(f_0, f_0)`: they stay. A ring of one without a closure
+    // is a loop, and calls nothing.
+    let (x, a_, b_) = (id("x", 60), id("a", 1), id("b", 2));
+    for (count, closure, outside) in [(1, false, false), (1, true, false), (2, true, false), (2, false, false), (3, false, false), (2, false, true)] {
+        let ring: Vec<_> = (0..count).map(|at| id("f", 50 + at as i32)).collect();
+        let build = |a: &mut LamArena| {
+            let functions: Vec<_> = (0..count).map(|at| {
+                let read = a.var(x);
+                let mut call = call_of(a, ring[(at + 1) % count], &[read]);
+                if closure {
+                    let inner = lambda(a, &[], call);
+                    call = ext_call(a, &[inner]);
+                }
+                let effect = ext_of(a, &[x, x]);
+                let body = a.seq_raw(effect, call);
+                (ring[at], lambda(a, &[x], body))
+            }).collect();
+            let rest = if outside { ext_of(a, &[ring[0], ring[0]]) } else { ext_of(a, &[a_, b_]) };
+            let rest = a.letrec(&functions, rest);
+            lambda(a, &[a_, b_], rest)
+        };
+        let (text, _) = rule(build);
+        if outside {
+            assert!(text.contains("let f = "), "{text}");
+        } else {
+            assert_eq!(text, "function run(a, b) {\n  return ext(a, b);\n}", "{count} {closure}");
+        }
+    }
+}
+
+#[test]
 fn a_body_that_is_mapped_three_times_takes_the_functions_as_they_are() {
     // `let h = q => ext(q, q); let i = r => ext(r, r); let rec c = x => d(x)
     // and d = y => e(y) and e = p => { let f = k => ext(k, p); return h(() =>
