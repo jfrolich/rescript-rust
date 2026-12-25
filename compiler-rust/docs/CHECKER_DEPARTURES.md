@@ -30022,6 +30022,19 @@ after 1, 2, 4, ... expansions (`HeadCycle`). There is no limit on the length of
 a chain: a cycle of `c` heads after `t` expansions is found within
 `2 * max(t + 1, c) + c`.
 
+Expansions can also need each other without a head that comes back, one inside
+the other:
+
+```rescript
+type rec t0<'q> = 'x constraint 'q = t1<'x>
+and t1<'p> = t0<t0<'x>> constraint 'p = t0<t0<'x>>
+```
+
+OCaml's compiler ends with `Stack overflow` here too. Ours counts the stack they
+take (`TypeContext::enter_expansion`) and refuses the group as cyclic at 200 of a
+build worker's 256 MB, where it would end the whole build. No number of
+expansions is a limit: a group that ends within the stack is accepted.
+
 The new checker refuses the same group with "The type abbreviation t2 is
 cyclic", at `t2`, which is OCaml's answer for `t2 = t1<t2>`
 (`a_constraint_that_leads_back_is_cyclic` in `r5a8_tests.rs`). It also refuses

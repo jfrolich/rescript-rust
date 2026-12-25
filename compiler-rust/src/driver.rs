@@ -13347,6 +13347,22 @@ let f = (d: dict<bool>, x: [#x | #y(bool) | #z], n: bool) => switch (d, x) {
         );
     }
 
+    /// Expansions that need each other without a head that comes back: the
+    /// group is refused where the stack of a build worker ends, and the build
+    /// goes on. OCaml's compiler ends with `Stack overflow`.
+    #[test]
+    fn expansions_inside_each_other_without_end_are_refused() {
+        let (_, message) = std::thread::Builder::new()
+            .stack_size(256 << 20)
+            .spawn(|| {
+                refusal("type rec t0<'q> = 'x constraint 'q = t1<'x>\nand t1<'p> = t0<t0<'x>> constraint 'p = t0<t0<'x>>\n")
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(message.contains("cycl"), "{message}");
+    }
+
     /// The same with a cycle longer than any fixed number of heads.
     #[test]
     fn a_cycle_through_a_constraint_and_25_aliases_is_refused() {
