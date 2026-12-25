@@ -86,6 +86,29 @@ pub enum ExternalArityInfo {
     Single(Arity),
     /// The field is a submodule; one arity per submodule field.
     Submodule(Vec<Arity>),
+    /// The field is a record: its block, one arity per element.
+    Record(Box<crate::lambda::TagInfo>, Vec<Arity>),
+}
+
+impl ExternalArityInfo {
+    /// The arity of the field `name` at `index` (lam_arity_analysis.ml:57-71).
+    /// Cost: that of `TagInfo::field_at`.
+    pub(crate) fn field(&self, index: i32, name: Option<&str>) -> Arity {
+        use crate::lambda::lam_tag_info::FieldAt;
+        match self {
+            Self::Single(_) => Arity::na(),
+            Self::Submodule(arities) => usize::try_from(index)
+                .ok()
+                .and_then(|index| arities.get(index).cloned())
+                .unwrap_or_else(Arity::na),
+            Self::Record(tag, arities) => match tag.field_at(index, name, arities.len()) {
+                FieldAt::Written(element) => arities[element].clone(),
+                // The constant `None` in OCaml's block.
+                FieldAt::NotWritten => Arity::non_function(),
+                FieldAt::Missing => Arity::na(),
+            },
+        }
+    }
 }
 
 /// Lambda compilation statistics and metadata.
