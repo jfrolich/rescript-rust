@@ -2400,7 +2400,6 @@ store binder; how the 4.6% splits between the steps.
 | `implicit_open_roots` | persistent set of names | `Pervasives`, `Stdlib` |
 | `flags` | `EnvFlags` | `in_signature`, `implicit_coercion` |
 | `pending_open_slot` | `Option<u32>` | armed before an open, cleared after it |
-| `scope_caches` | `Rc<ScopeCaches>` | memo tables, replaced when `scope_id` changes |
 
 The API is a mutable value: callers clone an `Env` and call `add_*` on the
 clone. There is no call that enters or leaves a scope. `Clone` gives the
@@ -2962,10 +2961,11 @@ owned by the forced table, because the base is the seed's log. So:
   open chain by index; the hidden candidate of an open's block is the
   item after it, also when that item comes from the base log.
 - *Base logs.* `base` is strong and always names a frozen log. Lookups,
-  candidates, iteration, folds and identity fall through to it. The memo
-  tables of `ScopeCaches` are a map keyed by `scope_ver` in the log.
-- *Not in H.2.2 but in the API:* `with_current_local_module_aliases` and
-  `module_path_requires_env_scoped_cache`; both are provided.
+  candidates, iteration, folds and identity fall through to it.
+- *Not in H.2.2 but in the API:* `module_binding`, which module an
+  identifier is bound to at this version. The components of a path that
+  starts at a local module are kept under it: an identifier alone does not
+  say which, since `module type of M` binds those of `M` again.
 
 **Measured: the traffic on the application.** A temporary counter (not
 committed) simulated the version tree on today's `Env` during a clean build

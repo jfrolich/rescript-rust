@@ -3,6 +3,7 @@
 //! `builder_file_tests.rs`; here is what a program of the JS IR does not
 //! show: a form an operand gets later, the walks, the marks and the costs.
 use super::super::builder::tests::replay::{Operands, effects, found, inherited_by, listed, referenced, up_to, walk};
+use super::super::builder::tests::statements::{open_lists, substitute_below};
 use super::super::builder::{Below, Builder, J, Kind, List, MISPLACED_SPREAD, Row, S, flag, var};
 use super::super::builder_file::File;
 use super::super::builder_seal::Unit;
@@ -22,6 +23,7 @@ const BOTH: u16 = flag::HAS_FUN | flag::HAS_GLOBAL;
 /// the end. A label is named `l<id>`.
 fn text<'a>(b: &mut Builder<'a>, mut statement: S<'a>) -> Result<String, Unsupported> {
     b.write_label(&mut statement.stmt, |id| Names.label(id));
+    open_lists(b, &mut statement.stmt);
     let mark = b.stage_mark();
     b.stage(statement);
     let list = b.list(mark);
@@ -320,7 +322,7 @@ fn a_form_is_the_same_when_its_operand_comes_later() {
                 let mut b = Builder::new(&allocator);
                 b.preserve = preserve;
                 let mut statement = form(&mut b, later, v);
-                let replaced = b.substitute(&mut statement, LATER, u32::MAX, |b| value(b, v));
+                let replaced = substitute_below(&mut b, &mut statement, LATER, &|b| value(b, v));
                 assert!(replaced > 0, "{name}");
                 assert_eq!(sealed(&mut b, statement), expected, "{name}: {v:?}, preserve {preserve}");
                 texts.insert(expected.0.expect("nothing is refused"));
@@ -616,10 +618,10 @@ fn the_lists_of_every_form_are_taken_and_put_back() {
         assert_eq!(b.bodies(&statement) as usize, lens.len());
         let id = statement.stmt.node_id();
         for (index, len) in lens.into_iter().enumerate() {
-            let before = listed(&mut statement, index);
+            let before = listed(&b, &statement, index);
             let taken = walk(&mut b, &mut statement, index);
             assert_eq!(taken.len(), len);
-            assert_eq!(listed(&mut statement, index), before, "the list with its `break`");
+            assert_eq!(listed(&b, &statement, index), before, "the list with its `break`");
         }
         assert_eq!(statement.stmt.node_id(), id);
         if statement.row.kind == Kind::Switch {
@@ -1075,9 +1077,10 @@ fn a_deep_nest_costs_its_levels() {
         let allocator = Allocator::default();
         let mut b = Builder::new(&allocator);
         let mut inner = effects(&mut b, 1);
+        let (mut uses, mut substituted) = (0, 0);
         for level in 0..depth {
             let mark = b.stage_mark();
-            let statement = match level % 6 {
+            let mut statement = match level % 6 {
                 0 => {
                     let (init, end) = (b.reference(LATER, 0), b.reference(LATER, 0));
                     b.for_range(Some(1), 5, Some(init), up_to(end), inner)
@@ -1100,14 +1103,14 @@ fn a_deep_nest_costs_its_levels() {
                     b.for_range_existing(None, target, up_to(end), inner).unwrap()
                 }
             };
+            let before = b.steps;
+            uses += b.substitute(&mut statement, LATER, u32::MAX, |b| value(b, V::Dot));
+            substituted += b.steps - before;
             b.stage(statement);
             inner = b.list(mark);
         }
-        let mut statement = b.take(inner, 0);
-        let built = b.steps;
-        let uses = b.substitute(&mut statement, LATER, u32::MAX, |b| value(b, V::Dot));
+        let built = b.steps - substituted;
         assert_eq!(uses, (0..depth).map(|level| [2, 0, 0, 1, 1, 1][level as usize % 6]).sum::<u32>());
-        let substituted = b.steps - built;
         // Functions, whose bodies are lists by header.
         let mut body = List::EMPTY;
         for level in 0..depth {
