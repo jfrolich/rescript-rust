@@ -13112,8 +13112,10 @@ let f = (d: dict<bool>, x: [#x | #y(bool) | #z], n: bool) => switch (d, x) {
                 .join()
                 .expect("compiles")
         };
+        // The parameters of `f` are matches too.
+        let without = compiles(0);
         for levels in [1, 2, 10, 20] {
-            assert_eq!(compiles(levels), 2 * levels, "{levels} levels");
+            assert_eq!(compiles(levels) - without, 2 * levels, "{levels} levels");
         }
     }
 
