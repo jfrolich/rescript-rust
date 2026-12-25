@@ -74,6 +74,9 @@ enum Kind {
     Finally,
     Loop,
     Request,
+    /// `false && X` or `true || X` in a return continuation, which is the
+    /// constant there (`Lambda.sequand`). Its child is `X`.
+    Dropped,
 }
 #[derive(Clone, Copy)]
 struct Edge {
@@ -89,13 +92,31 @@ struct Step {
     len: u32,
     kind: Kind,
 }
+/// The node has no effect.
+const PURE: u8 = 1;
+/// The node is the operand that is left of a short circuit in a return.
+const PASSED: u8 = 2;
+/// How OCaml compiles a node in a return before it does so for the output, in
+/// passes whose output it drops (compiler/core/lam_compile.ml:1637-1643).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    /// Not at all, or the node does not return.
+    No,
+    /// For its value, as a branch of a conditional: still as in a return.
+    Value,
+    /// Also for an assignment, as a branch or a case in one asked for its
+    /// value: `&&` and `||` then compile both operands.
+    Assigned,
+}
 #[derive(Clone, Copy)]
 struct Frame {
     base: u32,
     outer: u32,
     class: u8,
     kind: Kind,
-    pure: bool,
+    /// [`PURE`] and [`PASSED`].
+    marks: u8,
+    asked: Asked,
 }
 
 /// A scheduling task stays within the 16-byte traversal budget.
@@ -234,6 +255,8 @@ impl Schedule {
             let mut total = Cost::EMPTY;
             if frame.kind == Kind::Request {
                 total.first = 0;
+            } else if frame.kind == Kind::Dropped && probe(c) == W {
+                // Not compiled.
             } else if matches!(frame.kind, Kind::If | Kind::Short) && len > 1 {
                 let test = self.edges[start];
                 total = self.cost(test, V);
@@ -271,6 +294,13 @@ impl Schedule {
             }
             *cost = total;
         }
+        if frame.marks & PASSED != 0 {
+            // `false || X` is `X` in a return only. Elsewhere OCaml asks `X`
+            // for its value (compiler/core/lam_compile.ml:1257-1299).
+            for c in [A, D, E] {
+                costs[c] = costs[V];
+            }
+        }
         let step = if costs.iter().all(|c| c.internal == 0 && c.first == NONE) {
             self.edges.truncate(start);
             NONE
@@ -289,7 +319,7 @@ impl Schedule {
             outer: frame.outer,
             class: frame.class,
             free,
-            pure: frame.pure,
+            pure: frame.marks & PURE != 0,
         });
         self.visits += 1;
     }
@@ -336,7 +366,9 @@ impl Schedule {
             let step = self.steps[edge.step as usize];
             let start = step.start as usize;
             let len = step.len as usize;
-            if step.kind == Kind::Request {
+            if step.kind == Kind::Dropped && probe(c) == W {
+                // Not compiled.
+            } else if step.kind == Kind::Request {
                 self.skip(edge, c, counter);
             } else if matches!(step.kind, Kind::If | Kind::Short) && len > 1 {
                 let both_free = self.edges[start + 1..start + len].iter().all(|e| e.free);
@@ -411,7 +443,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     }
 
     /// O(1): capture a source control event before its one lowering visit.
-    pub(super) fn label_enter(&mut self, cx: Cx, node: NodeId) {
+    pub(super) fn label_enter(&mut self, cx: Cx, node: NodeId, passed: bool) {
         let group_body = match self.source.view(node) {
             View::Let { body, .. } | View::LetRec { body, .. } | View::Seq { second: body, .. } => {
                 Some(body)
@@ -429,8 +461,25 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             View::Seq { second, .. } => self.enter_joined(node, second),
             _ => false,
         };
+        let class = class(cx.cont);
+        let asked = match self.labels.frames.last() {
+            Some(parent) if matches!(class, R | T) => match (parent.kind, parent.asked) {
+                // The body of a function.
+                (Kind::Fixed, _) => Asked::No,
+                (Kind::If | Kind::Short, Asked::No) => Asked::Value,
+                (
+                    Kind::If | Kind::Short | Kind::Switch | Kind::Catch | Kind::Try | Kind::Finally,
+                    Asked::Value,
+                ) => Asked::Assigned,
+                (_, asked) => asked,
+            },
+            _ => Asked::No,
+        };
         let kind = match self.source.view(node) {
             View::If { .. } => Kind::If,
+            View::Prim { .. } if asked == Asked::Assigned && matches!(self.short_in_return(node), Some((_, InReturn::Default))) => {
+                Kind::Dropped
+            }
             View::Prim { primitive, .. }
                 if matches!(
                     self.arena.primitive(primitive).primitive,
@@ -459,13 +508,29 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             View::Break | View::Continue if cx.switch_depth != 0 => Kind::Request,
             _ => Kind::Fixed,
         };
+        let pure = self.source.node(node).flags().contains(NodeFlags::PURE);
+        let marks = if pure { PURE } else { 0 } | if passed { PASSED } else { 0 };
         self.labels.frames.push(Frame {
             base: self.labels.values.len() as u32,
             outer: cx.loops.0,
-            class: class(cx.cont) as u8,
+            class: class as u8,
             kind,
-            pure: self.source.node(node).flags().contains(NodeFlags::PURE),
+            marks,
+            asked,
         });
+    }
+    /// Whether the loops of the operand that the node just entered drops can
+    /// count: OCaml compiles that operand in a pass for an assignment
+    /// (compiler/core/lam_compile.ml:1257-1299), and in no other. O(1).
+    pub(super) fn drops_labels(&self) -> bool {
+        self.labels.frames.last().is_some_and(|frame| frame.kind == Kind::Dropped)
+    }
+    /// The loops from `first` on are not printed, so their labels need no
+    /// number. One step per loop.
+    pub(super) fn drop_labels(&mut self, first: u32) {
+        for frame in &mut self.loops[first as usize..] {
+            frame.label = None;
+        }
     }
     /// O(arity): finish this event with already-computed child costs.
     pub(super) fn label_leave(&mut self, output: &Probed<B>) {
@@ -641,9 +706,71 @@ mod tests {
         }
     }
 
+    /// `false && (false && ... labelled)`, `depth` deep.
+    fn dropped(a: &mut LamArena, depth: usize) -> Lam {
+        let no = a.const_(Constant::JsFalse);
+        let mut root = labelled(a);
+        for _ in 0..depth {
+            root = a.prim_raw(
+                crate::lambda::lam_primitive::Primitive::Psequand,
+                &[no, root],
+                crate::lambda::LamLoc::NONE,
+            );
+        }
+        root
+    }
+
+    /// `if condition { inner } else { 0 }` in a return, `inner` being
+    /// `if condition { false && ... } else { labelled }`: the labels of the
+    /// dropped operand count once, in the pass that assigns. It is entered once
+    /// at any depth, and not at all where no such pass is, as in `inner` alone.
+    #[test]
+    fn a_dropped_operand_is_lowered_once_for_its_labels() {
+        let build = |depth: usize, conditionals: usize| {
+            let mut a = LamArena::new();
+            let mut root = dropped(&mut a, depth);
+            for at in 0..conditionals {
+                let condition = a.var(Ident::new("condition", 1, IdentFlags::NONE));
+                let other = if at == 0 { labelled(&mut a) } else { a.const_(Constant::int(0)) };
+                root = a.if_raw(condition, root, other);
+            }
+            (a, root)
+        };
+        for conditionals in 0..4 {
+            let (mut a, body) = build(3, conditionals);
+            let attribute = crate::lambda::FunctionAttribute::default();
+            let root = a.function_(0, &[], body, attribute, crate::lambda::LamLoc::NONE);
+            super::super::oracle_tests::compare(a, root);
+        }
+        let run = |depth: usize, conditionals: usize| {
+            let (a, root) = build(depth, conditionals);
+            let input = crate::bir::bridge::import_lambda(&a, root).unwrap();
+            let node = input.root;
+            let mut state = State::new(input);
+            let output = state.probe(Cx::returning(), node).unwrap();
+            let labels: Vec<_> = state
+                .loops
+                .iter()
+                .map(|frame| frame.label.map(|label| state.arena.text(label).to_owned()))
+                .collect();
+            let steps = (state.source_steps, state.labels.visits);
+            let lowered = state.complete(Cx::returning(), output);
+            lowered.program.arena.validate(Some(lowered.program.root)).unwrap();
+            (steps, labels)
+        };
+        let (short, labels) = run(1_000, 2);
+        assert_eq!(labels, [None, Some("loop_4".to_owned())]);
+        let (long, _) = run(10_000, 2);
+        assert_eq!((long.0 - short.0, long.1 - short.1), (2 * 9_000, 2 * 9_000));
+        let ((steps, _), labels) = run(10_000, 0);
+        assert_eq!((steps, labels.len()), (1, 0));
+        let ((steps, _), labels) = run(10_000, 1);
+        assert_eq!((steps, labels), (run(1_000, 1).0.0, vec![Some("loop_1".to_owned())]));
+    }
+
     #[test]
     fn recursive_function_label_schedule() {
-        use crate::lambda::{ApInfo, ApplyStatus, FunctionAttribute, LamLoc};
+        use crate::lambda::{ApInfo, FunctionAttribute, LamLoc};
         let mut a = LamArena::new();
         let f = Ident::new("f", 10, IdentFlags::NONE);
         let condition = a.var(Ident::new("condition", 1, IdentFlags::NONE));
@@ -652,7 +779,6 @@ mod tests {
             callee,
             &[],
             ApInfo {
-                status: ApplyStatus::InferFull,
                 loc: LamLoc::NONE,
             },
         );
@@ -665,7 +791,7 @@ mod tests {
 
     #[test]
     fn labelled_loops_with_captured_iteration_variables() {
-        use crate::lambda::{ApInfo, ApplyStatus, DirectionFlag, FunctionAttribute, LamLoc};
+        use crate::lambda::{ApInfo, DirectionFlag, FunctionAttribute, LamLoc};
         for form in 0..3 {
             let mut a = LamArena::new();
             let id = Ident::new("index", 20, IdentFlags::NONE);
@@ -684,7 +810,6 @@ mod tests {
                 sink,
                 &[closure],
                 ApInfo {
-                    status: ApplyStatus::InferFull,
                     loc: LamLoc::NONE,
                 },
             );

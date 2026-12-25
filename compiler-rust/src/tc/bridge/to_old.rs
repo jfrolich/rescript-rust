@@ -66,6 +66,7 @@ use crate::intern::StrIdx;
 use crate::location::{Location, LocationOrigin, Position};
 use crate::name::Name;
 use crate::parser::longident::Longident;
+use crate::tc::publication::NO_DIGEST;
 use crate::tc::graph::{ARROW, CONSTR, GENERIC, LINK, NONE, Node, Param, TUPLE, Ty, VAR};
 use crate::tc::segment::*;
 use crate::types::Variance;
@@ -125,8 +126,10 @@ impl Output {
         self.deprecated.as_deref()
     }
 
-    /// O(1): the digest the segment's producer supplied.
+    /// O(1): the digest the segment's producer supplied. The new checker
+    /// supplies none before R5c.
     pub fn digest(&self) -> [u8; 32] {
+        debug_assert_ne!(self.digest, NO_DIGEST, "a digest nobody computed");
         self.digest
     }
 
@@ -915,7 +918,12 @@ impl<'s> Rebuild<'s> {
             return TypeArg::unlabeled(typ);
         }
         let name = self.name(param.label >> 1);
-        let label = TypeArgLabel::from_name(name, param.label & 1 != 0, self.loc(param.loc));
+        // A unit the new checker published has none (tc/publication.rs, `fill`).
+        let loc = match param.loc {
+            NONE => DeclLoc::none(),
+            loc => self.loc(loc),
+        };
+        let label = TypeArgLabel::from_name(name, param.label & 1 != 0, loc);
         TypeArg::with_label(label, typ)
     }
 
@@ -4267,7 +4275,7 @@ mod round_trip {
             )
             .unwrap_or_else(|error| panic!("seed {seed}: {error}\nSOURCE:\n{source}"));
             let unit = result.pers_struct.expect("generated published signature");
-            super::super::from_old::check_published(&unit)
+            super::super::from_old::check_published(&unit, None)
                 .unwrap_or_else(|error| panic!("seed {seed}: {error}\nSOURCE:\n{source}"));
         }
     }

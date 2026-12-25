@@ -128,28 +128,48 @@ mod tests {
     // T4f: the shake's statements and rows, two more; in a unit with a
     // declaration that is no root also its tables of nodes and functions,
     // their paths, its edges, its work and what it removes, once a unit.
+    // T6v: one less in these two units, whose declaration that is no root holds
+    // no reference. The shake reads forward from such declarations; it climbed
+    // from each reference to them and noted the nodes it passed.
     #[test]
     fn full_unit_allocation_boundary_conditionals() {
         assert_unit_allocation_count("conditionals", 90);
     }
     #[test]
     fn full_unit_allocation_boundary_switches() {
-        assert_unit_allocation_count("switches", 116);
+        assert_unit_allocation_count("switches", 115);
     }
     #[test]
     fn full_unit_allocation_boundary_applications() {
         assert_unit_allocation_count("applications", 90);
     }
     #[test]
+    fn full_unit_allocation_boundary_member_applications() {
+        // What a unit with calls has beside one without, once for the unit: the
+        // plans of the calls, the payloads of the JavaScript calls, and one
+        // growth of the operand lists (the smaller unit). Asking what a member
+        // takes allocates nothing.
+        let [members, calls] = ["members", "member applications"].map(unit_allocation_counts);
+        assert_eq!(calls, [members[0] + 3, members[1] + 2]);
+    }
+    #[test]
     fn full_unit_allocation_boundary_untagged() {
-        assert_unit_allocation_count("untagged", 168);
+        assert_unit_allocation_count("untagged", 167);
     }
 
     /// Import is outside measurement; fresh state construction, lowering,
     /// export coercion and owned completion are inside it. Warm the entry once
     /// per size, then pin the per-unit count, not zero bytes or zero allocations.
     fn assert_unit_allocation_count(shape: &str, expected: u64) {
-        use crate::lambda::{LamLoc, ApInfo, ApplyStatus};
+        let counts = unit_allocation_counts(shape);
+        // Release builds omit the debug-only child-uniqueness table.
+        let expected = expected - u64::from(!cfg!(debug_assertions));
+        assert_eq!(counts, [expected; 2], "{shape}: per-unit allocation budget changed");
+    }
+
+    /// The allocations of a unit with 1,000 and with 10,000 of `shape`.
+    fn unit_allocation_counts(shape: &str) -> [u64; 2] {
+        use crate::lambda::{LamLoc, ApInfo};
         use crate::lambda::lam_primitive::{Primitive as P, Mutable};
         use crate::lambda::{SwitchDispatch, SwitchKey};
         use crate::types::{VariantBlock, VariantBlockType, VariantConstructorCase as Case,
@@ -172,7 +192,16 @@ mod tests {
                 "applications" => {
                     let values: Vec<_> = (0..width).map(|_| {
                         let callee = a.var(x);
-                        a.apply_raw(callee, &[], ApInfo { loc: LamLoc::NONE, status: ApplyStatus::Na })
+                        a.apply_raw(callee, &[], ApInfo { loc: LamLoc::NONE })
+                    }).collect();
+                    a.prim_raw(P::Pmakearray, &values, LamLoc::NONE)
+                }
+                "members" | "member applications" => {
+                    let values: Vec<_> = (0..width).map(|_| {
+                        let object = a.var(x);
+                        let member = P::Pfield(0, crate::lambda::FieldDbgInfo::Record { name: crate::name::Name::new("run") });
+                        let callee = a.prim_raw(member, &[object], LamLoc::NONE);
+                        if shape == "members" { callee } else { a.apply_raw(callee, &[], ApInfo { loc: LamLoc::NONE }) }
                     }).collect();
                     a.prim_raw(P::Pmakearray, &values, LamLoc::NONE)
                 }
@@ -209,8 +238,8 @@ mod tests {
             let root = a.prim_raw(P::Pmakeblock(TagInfo::ModuleExport(vec![export]), Mutable::Immutable), &[root], LamLoc::NONE);
             // Both imports are outside the interval. Each actual entry still
             // owns fresh state; process warmup cannot retain that state's pools.
-            let warm = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
-            let input = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
+            let warm = crate::bir::bridge::import_for_lowering(&a, root).unwrap();
+            let input = crate::bir::bridge::import_for_lowering(&a, root).unwrap();
             let source_counts = input.storage_counts();
             let warm = super::super::lower(warm, None, true).unwrap();
             let visits = warm.switch_stats.source_visits;
@@ -229,10 +258,7 @@ mod tests {
             counts[run] = allocations.count_total;
             println!("full-unit {shape} width={width}: source={source_counts:?}, output_nodes={}, visits={visits}, {allocations:?}", result.program.arena.nodes.len());
         }
-        assert_eq!(counts[0], counts[1], "{shape}: allocation count must not scale with visited nodes");
-        // Release builds omit the debug-only child-uniqueness table.
-        let expected = expected - u64::from(!cfg!(debug_assertions));
-        assert_eq!(counts, [expected; 2], "{shape}: per-unit allocation budget changed");
+        counts
     }
 
     /// The unit borrows the caller's location table and module resolver and
@@ -260,8 +286,8 @@ mod tests {
             let export = Ident::new("answer", 2, crate::ident::IdentFlags::NONE);
             let root = a.prim_raw(P::Pmakeblock(TagInfo::ModuleExport(vec![export]), Mutable::Immutable), &[root], LamLoc::NONE);
             for (lent, (mut l, r)) in [(None, None), (Some(&mut locations), Some(&resolver))].into_iter().enumerate() {
-                let warm = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
-                let input = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
+                let warm = crate::bir::bridge::import_for_lowering(&a, root).unwrap();
+                let input = crate::bir::bridge::import_for_lowering(&a, root).unwrap();
                 drop(
                     super::super::lower_with(
                         warm,
@@ -311,7 +337,7 @@ mod tests {
         let tag = TagInfo::ModuleExport(vec![name]);
         let value = source.const_(Constant::Int { i: 42, comment: None });
         let root = source.prim_raw(crate::lambda::lam_primitive::Primitive::Pmakeblock(tag.clone(), crate::lambda::lam_primitive::Mutable::Immutable), &[value], crate::lambda::LamLoc::NONE);
-        let input = crate::bir::bridge::import_for_lowering(&source, root).0.unwrap().into_imported(); let root = input.root;
+        let input = crate::bir::bridge::import_for_lowering(&source, root).unwrap().into_imported(); let root = input.root;
         let mut state = State::new(input);
         let probed = state.probe(Cx::value(), root).unwrap();
         let shared = state.arena.block_info(&tag);
@@ -368,9 +394,9 @@ mod tests {
         let tail = source.var(id);
         let body = source.seq_raw(head, tail);
         let root = source.let_(LetKind::Strict, id, value, body);
-        let input = crate::bir::bridge::import_for_lowering(&source, root).0.unwrap();
+        let input = crate::bir::bridge::import_for_lowering(&source, root).unwrap();
         let from_unit = lower(input, Options::default()).unwrap();
-        let input = crate::bir::bridge::import_for_lowering(&source, root).0.unwrap().into_imported();
+        let input = crate::bir::bridge::import_for_lowering(&source, root).unwrap().into_imported();
         let root = input.root;
         let mut state = State::new(input);
         let probed = state.probe(Cx::value(), root).unwrap();

@@ -51,8 +51,6 @@ struct UnitReport<'a> {
     /// per kind of fact.
     #[serde(skip_serializing_if = "Option::is_none")]
     facts: Option<std::collections::BTreeMap<&'static str, u64>>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    shared_catch_only: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     lower: Option<super::lower::SwitchStats>,
 }
@@ -73,7 +71,7 @@ fn report(
     unsupported: Option<&'static str>,
     norm: Option<NormReport>,
 ) -> anyhow::Result<()> {
-    write_report(unit, stage, unsupported, norm, None, false, None)
+    write_report(unit, stage, unsupported, norm, None, None)
 }
 
 fn report_with_facts(
@@ -83,14 +81,7 @@ fn report_with_facts(
     norm: Option<NormReport>,
     facts: Option<std::collections::BTreeMap<&'static str, u64>>,
 ) -> anyhow::Result<()> {
-    write_report(unit, stage, unsupported, norm, facts, false, None)
-}
-
-fn report_with_sharing(
-    unit: &str, stage: &'static str, unsupported: Option<&'static str>,
-    norm: Option<NormReport>, shared_catch_only: bool,
-) -> anyhow::Result<()> {
-    write_report(unit, stage, unsupported, norm, None, shared_catch_only, None)
+    write_report(unit, stage, unsupported, norm, facts, None)
 }
 
 fn write_report(
@@ -99,7 +90,6 @@ fn write_report(
     unsupported: Option<&'static str>,
     norm: Option<NormReport>,
     facts: Option<std::collections::BTreeMap<&'static str, u64>>,
-    shared_catch_only: bool,
     lower: Option<super::lower::SwitchStats>,
 ) -> anyhow::Result<()> {
     let Some(directory) = std::env::var_os("RESCRIPT_BACKEND_STATS") else {
@@ -137,7 +127,6 @@ fn write_report(
         unsupported,
         norm,
         facts,
-        shared_catch_only,
         lower,
     })?;
     file.write_all(&data)?;
@@ -471,13 +460,13 @@ fn legacy_fact(a: &LamArena, kind: Option<&crate::lambda::lam_stats::IdKind>) ->
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
-        Some(IdKind::SparseRecord(block)) => {
-            let (_, args, _) = a.as_prim(*block).expect("a sparse record is a block");
+        Some(IdKind::Record(block)) => {
+            let (_, args, _) = a.as_prim(*block).expect("a record is a block");
             let elements = args.iter().map(|x| match crate::lambda::lam_pass_collect::element_of_lambda(a, *x) {
                 Element::Na => "na".to_string(),
                 Element::SimpleForm(l) => simple(l),
             });
-            format!("sparse [{}]", elements.collect::<Vec<_>>().join(", "))
+            format!("record [{}]", elements.collect::<Vec<_>>().join(", "))
         }
         Some(IdKind::FunctionId { lambda, arity }) => {
             let kind = match lambda {
@@ -561,14 +550,14 @@ fn bir_entry(
                 BoxedNullable::Both => "both",
             }
         ),
-        Entry::Sparse { start, tag } => {
+        Entry::Record { start, tag } => {
             let crate::lambda::lam_primitive::Primitive::Pmakeblock(tag, _) = &b.primitive(tag).primitive else {
-                unreachable!("a sparse record is a block")
+                unreachable!("a record is a block")
             };
             let len = tag.record_fields().map_or(0, |fields| fields.len());
             let elements: Vec<Elem> = table.elements(start, len as u32).to_vec();
             let elements = elements.into_iter().map(simple).collect::<Result<Vec<_>, _>>()?;
-            format!("sparse [{}]", elements.join(", "))
+            format!("record [{}]", elements.join(", "))
         }
         Entry::Block { start, len } => {
             let elements: Vec<Elem> = table.elements(start, len).to_vec();
@@ -999,7 +988,7 @@ mod tests {
 /// Failure classification is preserved through the compiler's infallible IR API.
 /// Only Unsupported becomes a fallback; export/validation failures remain errors.
 pub(crate) enum LowerFailure {
-    Unsupported(super::bridge::Unsupported, bool),
+    Unsupported(super::bridge::Unsupported),
     Error(anyhow::Error),
 }
 
@@ -1105,11 +1094,8 @@ pub(crate) fn prepare_lower(
     mut options: super::lower::Options<'_>,
 ) -> Result<LowerCandidate, LowerFailure> {
     use super::lower::Options;
-    let (input, catch_only) = super::bridge::import_for_lowering(arena, root);
-    let input = input.map_err(|reason| match reason.0 {
-        "shared Lambda subtree with binder" | "shared Lambda expansion" => LowerFailure::Unsupported(reason, catch_only),
-        _ => LowerFailure::Error(anyhow::anyhow!("lower input import: {reason}")),
-    })?;
+    let input = super::bridge::import_for_lowering(arena, root)
+        .map_err(|reason| LowerFailure::Error(anyhow::anyhow!("lower input import: {reason}")))?;
     let lowered = super::lower::lower_with(
         input,
         Options {
@@ -1117,7 +1103,7 @@ pub(crate) fn prepare_lower(
             ..options.reborrow()
         },
     )
-    .map_err(|reason| LowerFailure::Unsupported(reason, false))?;
+    .map_err(LowerFailure::Unsupported)?;
     lowered
         .program
         .arena
@@ -1131,7 +1117,7 @@ pub(crate) fn prepare_lower(
         .map_err(|error| LowerFailure::Error(anyhow::anyhow!("J normalisation stats: {error}")))?;
     #[cfg(debug_assertions)]
     if arena.node_count() <= 128 {
-        let (direct, _) = super::bridge::import_for_lowering(arena, root);
+        let direct = super::bridge::import_for_lowering(arena, root);
         let direct = direct.map_err(|e| LowerFailure::Error(anyhow::anyhow!("direct import: {e}")))?;
         let direct = super::lower::lower_with(direct, Options { direct: true, ..options })
             .map_err(|e| LowerFailure::Error(anyhow::anyhow!("direct lower: {e}")))?;
@@ -1163,7 +1149,7 @@ pub(crate) fn prepare_lower(
             .map(|var| lowered.program.idents[bir.vars.j_origin[var].index()])
             .collect(),
         modules: bir.pools.j_modules.iter().map(|module| module.id).collect(),
-        free: super::lower::names::free_lists(bir, &lowered.program.idents),
+        free: super::lower::names::free_lists(&super::j::rows::Rows::default(), bir, &lowered.program.idents),
         imports: modules_of(&lowered.modules),
         // The variables' names are in the arena's column.
         printed: crate::emit::Printed { names: bir.vars.printed.clone(), ..lowered.printed },
@@ -1186,8 +1172,8 @@ pub(crate) fn prepare_lower(
 /// also compare source-map mappings. Mismatches never become Unsupported.
 pub(crate) fn check_lower(check: LowerCheck, unit: &str, jsx_preserve: bool) -> anyhow::Result<()> {
     match check {
-        LowerCheck::Failed(LowerFailure::Unsupported(reason, catch_only)) => {
-            report_with_sharing(unit, "lower", Some(reason.0), None, catch_only)
+        LowerCheck::Failed(LowerFailure::Unsupported(reason)) => {
+            report(unit, "lower", Some(reason.0), None)
         }
         LowerCheck::Failed(LowerFailure::Error(error)) => {
             Err(anyhow::anyhow!("{unit}: lower: {error:#}"))
@@ -1219,7 +1205,7 @@ pub(crate) fn check_lower(check: LowerCheck, unit: &str, jsx_preserve: bool) -> 
                 compare_lower_text(unit, text, &left_text, &right_text)?;
                 compare_lower_text(unit, &format!("{text} mappings"), &left_map.unwrap_or_default(), &right_map.unwrap_or_default())?;
             }
-            write_report(unit, "lower", None, None, None, false, Some(stats))
+            write_report(unit, "lower", None, None, None, Some(stats))
         }
     }
 }
@@ -1327,19 +1313,6 @@ mod lower_tests {
         let log = [module("A", true), module("B", false), module("A", false), module("A", true)];
         let first: Vec<_> = first_entries(&log).iter().map(|m| (m.id.name().to_owned(), m.dynamic_import)).collect();
         assert_eq!(first, [("A".to_owned(), true), ("B".to_owned(), false)]);
-    }
-    #[test]
-    fn shared_binder_is_the_explicit_bridge_fallback() {
-        let mut arena = LamArena::new();
-        let constant = arena.const_(crate::lambda::lam_constant::Constant::JsNull);
-        let id = crate::ident::Ident::new("x", 1, crate::ident::IdentFlags::NONE);
-        let body = arena.var(id);
-        let binding = arena.let_(crate::lambda::lam_compat::LetKind::Strict, id, constant, body);
-        let root = arena.seq_raw(binding, binding);
-        let result = prepare_lower(&arena, root, Default::default());
-        assert!(matches!(result, Err(LowerFailure::Unsupported(
-            super::super::bridge::Unsupported("shared Lambda subtree with binder"), false
-        ))));
     }
     #[test]
     fn export_errors_are_not_fallbacks() {

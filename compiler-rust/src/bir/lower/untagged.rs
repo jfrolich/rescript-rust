@@ -721,10 +721,10 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
 
     /// A copy made by `copy` with the reused vector of the binders it
     /// freshens, which are then named (`name_fresh`) and the vector given
-    /// back; counts one copy. Cost: what `copy` costs, plus
+    /// back; counts one copied output. Cost: what `copy` costs, plus
     /// `name_fresh`'s O(fresh binders); allocates nothing once the vector
     /// has its capacity.
-    pub(super) fn copy_named<R>(&mut self, copy: impl FnOnce(&mut Self, &mut Vec<(VarId, VarId)>) -> R) -> R {
+    fn copy_named<R>(&mut self, copy: impl FnOnce(&mut Self, &mut Vec<(VarId, VarId)>) -> R) -> R {
         self.untagged_storage.copied_outputs += 1;
         let mut vars = std::mem::take(&mut self.untagged_storage.copied_vars);
         let copied = copy(self, &mut vars);

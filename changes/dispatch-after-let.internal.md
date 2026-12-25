@@ -1,1 +1,1 @@
-- The new lowering opens a dispatch that is one block after any statement, and copies the default action of a variant that is compiled for both of its sides, which stopped check mode with "variable already bound".
+- The new lowering opens a dispatch that is one block after any statement, as the compiler does.

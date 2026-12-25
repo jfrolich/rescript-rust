@@ -1,14 +1,16 @@
 //! Records: built, copied with changes, read and assigned (CHECKER_REWRITE.md
 //! 10.22, decisions 96, 99 and 100). (R5b-2)
 
-use super::super::Stop;
 use super::super::decl::{MEMBER_MUTABLE, MEMBER_OPTIONAL, RECORD, predefined_index, variable};
 use super::super::expand::ExpandMode;
-use super::super::graph::{CONSTR, GENERIC, NONE, Node, TUPLE, Ty, VAR};
+use super::super::graph::{CONSTR, GENERIC, NONE, Node, Speculation, TUPLE, Ty, VAR};
 use super::super::members::Concrete;
 use super::super::pattern::{FIELD_OPTIONAL, constructor};
-use super::super::scope::WarningKind;
+use super::super::scope::{
+    ARMED_IGNORED, ARMED_MATCH, ARMED_OPEN, Binder, BinderKind, WarningKind,
+};
 use super::super::segment::EXTENDED;
+use super::super::{Declined, Stop};
 use super::{
     ErrorKind, Flow, FrameKind, NONEXPANSIVE, RECORD_ALLOWED, RECORD_REQUIRED, Typed, Walk, Walker,
 };
@@ -21,6 +23,9 @@ const UNIT: u32 = predefined_index("unit");
 // The slots of the frame of a record and of an assignment.
 /// The flags of the answer so far.
 const FLAGS: usize = 0;
+/// The bit of [`FLAGS`]: what is spread is expansive. A spread whose every field is
+/// written too is dropped (compiler/ml/typecore.ml:3172-3177), and then it is not.
+const SPREAD_EXPANSIVE: u32 = 2;
 /// The type of the record.
 const RECORD_TYPE: usize = 1;
 /// The type of the field being typed.
@@ -30,9 +35,11 @@ const FIELD: usize = 2;
 const SOURCE: usize = 3;
 /// [`Attempt`].
 const ATTEMPT: usize = 4;
+/// `WalkState::again_at` as it was before the field's second attempt.
+const AGAIN: usize = 5;
 /// Two a field, in the order of the declaration: the member with
 /// [`FIELD_OPTIONAL`], and its place among the fields written.
-const FIELDS: usize = 5;
+const FIELDS: usize = 6;
 
 /// How often the value of a field is being typed (compiler/ml/typecore.ml:
 /// 4327-4357), kept in slot [`ATTEMPT`].
@@ -57,6 +64,80 @@ impl Attempt {
     }
 }
 
+/// The first attempt at the value of a polymorphic field: what takes it back,
+/// and what tells whether another would answer the same.
+pub struct FirstAttempt {
+    token: Speculation,
+    /// The lengths of `Scopes::{binders, warnings, armed}` when it began.
+    binders: u32,
+    warnings: u32,
+    armed: u32,
+    /// `WalkState::outside` then.
+    outside: u32,
+}
+
+/// The values of polymorphic fields whose first attempt failed inside the first
+/// attempt of an outer one, so that they are typed again (decision 100).
+///
+/// A field in a field, d deep, would be typed 2^d times, as OCaml does: each first
+/// attempt that fails is made again in both attempts of the one around it. The
+/// second time a value is met here its first attempt is not made: what it
+/// reported is reported again, and the second begins. That is right when the first
+/// read nothing that can have changed since: the field's type is closed, for the
+/// record has no parameters, and each value from outside it that was used has a type
+/// that is settled (`Checker::settled`) and was when the outermost attempt began: a
+/// type that an outer attempt gave a parameter is gone with that attempt. So is
+/// that of a value the outer attempt bound. The type variables of an annotation count as values from outside. Any other
+/// value is typed again, at most [`REPEATS`] times.
+#[derive(Default)]
+pub struct Repeats {
+    /// By `ExprIdx`: a row, or [`NONE`]. Only as long as such a value needs.
+    by_value: Vec<u32>,
+    rows: Vec<Repeat>,
+    /// The rows of warnings reported again.
+    reported: u32,
+    /// By node: the outermost attempt, by number, in which it was written, as far as
+    /// `Graph::trail` was read. Kept for the worker.
+    changed: Vec<u32>,
+    outermost: u32,
+    read: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Repeat {
+    member: u32,
+    /// Its answer stands.
+    alone: bool,
+    count: u32,
+    /// What the first attempt left in `Scopes::warnings` and `Scopes::armed`.
+    warnings: [u32; 2],
+    armed: [u32; 2],
+}
+
+/// How often one value is typed again. OCaml has no limit, and takes twice the time
+/// for one field more; a unit past it declines.
+const REPEATS: u32 = 64;
+/// How many warnings are reported again in a unit: OCaml reports each 2^d times.
+const REPORTED: u32 = 1 << 16;
+
+impl Repeats {
+    /// O(1) a pool.
+    pub fn reset(&mut self) {
+        let Repeats {
+            by_value,
+            rows,
+            reported,
+            changed: _,
+            outermost: _,
+            read,
+        } = self;
+        by_value.clear();
+        rows.clear();
+        *reported = 0;
+        *read = 0;
+    }
+}
+
 impl<'a> Walker<'a> {
     // ----- `{l: e, ..}` and `{...e, l: e, ..}` -----
 
@@ -74,9 +155,14 @@ impl<'a> Walker<'a> {
             self.no_record_on_dict(walk.expected, loc)?;
         }
         self.push_frame(node, FrameKind::Record, walk);
-        self.w
-            .values
-            .extend_from_slice(&[NONEXPANSIVE, NONE, NONE, NONE, Attempt::Only as u32]);
+        self.w.values.extend_from_slice(&[
+            NONEXPANSIVE,
+            NONE,
+            NONE,
+            NONE,
+            Attempt::Only as u32,
+            NONE,
+        ]);
         match spread {
             Some(source) => {
                 let walk = Walk {
@@ -217,14 +303,6 @@ impl<'a> Walker<'a> {
             let loc = self.location(frame.node);
             return Err(self.refuse(ErrorKind::PrivateType, loc, NONE));
         }
-        self.w.values[base + FIELD] = ty.0;
-        self.w.values[base + ATTEMPT] = if self.w.values.len() == vars {
-            Attempt::Only as u32
-        } else {
-            let token = self.annot.c.g.speculate();
-            self.w.speculations.push(token);
-            Attempt::First as u32
-        };
         let expected = match some {
             true => {
                 let loc = self.location(value);
@@ -232,13 +310,159 @@ impl<'a> Walker<'a> {
             }
             false => ty,
         };
+        self.w.values[base + FIELD] = expected.0;
+        if self.w.values.len() == vars {
+            self.w.values[base + ATTEMPT] = Attempt::Only as u32;
+        } else if self.repeats(member, value)? {
+            return Ok(self.second_attempt(base, value));
+        } else {
+            self.w.values[base + ATTEMPT] = Attempt::First as u32;
+            let token = self.annot.c.g.speculate();
+            if self.w.speculations.is_empty() {
+                self.w.repeats.outermost += 1;
+                self.w.repeats.read = token.mark;
+            }
+            let scopes = &*self.annot.scopes;
+            self.w.speculations.push(FirstAttempt {
+                token,
+                binders: scopes.binders.len(),
+                warnings: scopes.warnings.len() as u32,
+                armed: scopes.armed.len() as u32,
+                outside: std::mem::replace(&mut self.w.outside, NONE),
+            });
+        }
         Ok(self.child(value, frame.walk.expect(expected)))
     }
 
-    /// `type_label_exp` after the value (4342-4359). `None` when the field is done;
-    /// else the value is typed again without its type, which only a
-    /// polymorphic field given an expansive value asks for (decision 100). `vars`
-    /// is the slot of the first of its variables.
+    /// A use of `binder`, whose type is `ty`, in a first attempt inside another
+    /// ([`Repeats`]).
+    /// `Checker::settled` of its type when it is older than those before, and 1 step
+    /// a node written since the last such use.
+    pub fn used_in_first_attempt(&mut self, binder: Binder, ty: Ty) {
+        if binder.0 >= self.w.outside {
+            return;
+        }
+        if binder.0 >= self.w.speculations[0].binders {
+            // Made in the outermost attempt: its type can be a copy of one that
+            // the attempt gave, which no link tells.
+            self.w.outside = binder.0;
+            return;
+        }
+        let c = &mut *self.annot.c;
+        let Repeats {
+            changed,
+            outermost,
+            read,
+            ..
+        } = &mut self.w.repeats;
+        changed.resize(changed.len().max(c.g.nodes.len()), 0);
+        for change in &c.g.trail[*read..] {
+            #[cfg(test)]
+            super::super::steps::tick();
+            changed[change.ty.0 as usize] = *outermost;
+        }
+        *read = c.g.trail.len();
+        if !c.settled(ty, |ty| changed[ty.0 as usize] == *outermost) {
+            self.w.outside = binder.0;
+        }
+    }
+
+    /// The writes of an attempt are undone. O(1) and the undoing.
+    fn take_back(&mut self, attempt: FirstAttempt) {
+        self.annot.c.restore(attempt.token);
+        let written = self.annot.c.g.trail.len();
+        self.w.repeats.read = self.w.repeats.read.min(written);
+    }
+
+    /// The value of the field is typed without its type, one level up. O(1).
+    fn second_attempt(&mut self, base: usize, value: ExprIdx) -> Flow {
+        self.w.values[base + ATTEMPT] = Attempt::Second as u32;
+        self.w.values[base + AGAIN] = self.w.again_at;
+        self.w.again_at = self.location(value);
+        let walk = self.w.frames.last().expect("a frame is open").walk;
+        self.child(value, walk.infer())
+    }
+
+    /// Whether the first attempt at `value` for the label `member` failed before and
+    /// would again ([`Repeats`]): then what it reported is reported again. 1 step a
+    /// row reported.
+    fn repeats(&mut self, member: u32, value: ExprIdx) -> Result<bool, Stop> {
+        let row = self.w.repeats.by_value.get(value.0 as usize).copied();
+        let Some(row) = row.filter(|&row| row != NONE) else {
+            return Ok(false);
+        };
+        let row = &mut self.w.repeats.rows[row as usize];
+        if !row.alone || row.member != member {
+            row.count += 1;
+            return match row.count > REPEATS {
+                true => Err(Stop::Declined(Declined::RepeatedField)),
+                false => Ok(false),
+            };
+        }
+        let Repeat {
+            warnings, armed, ..
+        } = *row;
+        self.w.repeats.reported += warnings[1] - warnings[0] + armed[1] - armed[0];
+        if self.w.repeats.reported > REPORTED {
+            return Err(Stop::Declined(Declined::RepeatedField));
+        }
+        let scopes = &mut *self.annot.scopes;
+        for at in warnings[0]..warnings[1] {
+            #[cfg(test)]
+            super::super::steps::tick();
+            let warning = scopes.warnings[at as usize];
+            scopes.warnings.push(warning);
+        }
+        for at in armed[0]..armed[1] {
+            #[cfg(test)]
+            super::super::steps::tick();
+            let entry = scopes.armed[at as usize];
+            // A pattern typed again arms nothing (`Walker::arm_variables`).
+            if entry & (ARMED_OPEN | ARMED_MATCH | ARMED_IGNORED) != 0
+                || scopes.binders.kind[entry as usize] == BinderKind::Let
+            {
+                scopes.warning_sets.arm(scopes.armed.len() as u32);
+                scopes.armed.push(entry);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The first attempt at `value` failed with `attempt` taken off the list. When
+    /// an outer first attempt is open, `value` can be met again. Amortized O(1).
+    fn failed_once(&mut self, attempt: &FirstAttempt, member: u32, value: ExprIdx) {
+        if self.w.speculations.is_empty() {
+            return;
+        }
+        #[cfg(test)]
+        if self.w.always_again {
+            return;
+        }
+        let (owner, _) = self.owner(member);
+        let closed = self.annot.c.types.info(owner).arity == 0;
+        let scopes = &*self.annot.scopes;
+        let Repeats { by_value, rows, .. } = &mut self.w.repeats;
+        let at = value.0 as usize;
+        if at >= by_value.len() {
+            by_value.resize(at + 1, NONE);
+        }
+        if by_value[at] != NONE {
+            return;
+        }
+        by_value[at] = rows.len() as u32;
+        rows.push(Repeat {
+            member,
+            alone: closed && self.w.outside >= attempt.binders,
+            count: 0,
+            warnings: [attempt.warnings, scopes.warnings.len() as u32],
+            armed: [attempt.armed, scopes.armed.len() as u32],
+        });
+    }
+
+    /// `type_label_exp` of `member` after the value (4342-4359). `None` when the
+    /// field is done; else the value is typed again without its type, which only
+    /// a polymorphic field given an expansive value asks for (decision 100).
+    /// `vars` is the slot of the first of its variables.
     ///
     /// O(1) for a field that is not polymorphic, else the walks over the value's
     /// type.
@@ -246,10 +470,11 @@ impl<'a> Walker<'a> {
         &mut self,
         base: usize,
         vars: usize,
+        member: u32,
         value: ExprIdx,
         typed: Typed,
     ) -> Result<Option<Flow>, Stop> {
-        self.w.values[base + FLAGS] &= typed.flags;
+        self.w.values[base + FLAGS] &= typed.flags | SPREAD_EXPANSIVE;
         let attempt = Attempt::of(self.w.values[base + ATTEMPT]);
         if attempt == Attempt::Only {
             return Ok(None);
@@ -262,26 +487,30 @@ impl<'a> Walker<'a> {
         }
         if attempt == Attempt::Second {
             let ty = Ty(self.w.values[base + FIELD]);
-            // The first attempt's error stands for each of the second
-            // (4354-4357): `Less_general` has its place and its kind.
+            // A clash is reported as the first attempt's error, which has the
+            // place and the kind of this one.
             if self.annot.c.unify(typed.ty, ty).is_err() || !self.stay_general(vars) {
-                return Err(Stop::Error);
+                return Err(self.refuse(ErrorKind::LessGeneral, loc, NONE));
             }
-            self.w.error = None;
-        } else if self.stay_general(vars) {
-            let token = self.w.speculations.pop().expect("the first attempt's");
-            self.annot.c.g.keep(token);
+            self.w.again_at = self.w.values[base + AGAIN];
         } else {
-            let first = self.refuse(ErrorKind::LessGeneral, loc, NONE);
-            let token = self.w.speculations.pop().expect("the first attempt's");
-            self.annot.c.restore(token);
-            self.w.values[base + ATTEMPT] = Attempt::Second as u32;
-            if !expansive {
-                return Err(first);
+            let general = self.stay_general(vars);
+            let attempt = self.w.speculations.pop().expect("the first attempt's");
+            if !general {
+                self.failed_once(&attempt, member, value);
             }
-            self.annot.c.g.begin_def();
-            let walk = self.w.frames.last().expect("a frame is open").walk;
-            return Ok(Some(self.child(value, walk.infer())));
+            self.w.outside = self.w.outside.min(attempt.outside);
+            if general {
+                self.annot.c.g.keep(attempt.token);
+            } else {
+                self.take_back(attempt);
+                self.w.values[base + ATTEMPT] = Attempt::Second as u32;
+                if !expansive {
+                    return Err(self.refuse(ErrorKind::LessGeneral, loc, NONE));
+                }
+                self.annot.c.g.begin_def();
+                return Ok(Some(self.second_attempt(base, value)));
+            }
         }
         self.w.values[base + ATTEMPT] = Attempt::Only as u32;
         self.w.values.truncate(vars);
@@ -291,7 +520,7 @@ impl<'a> Walker<'a> {
     /// `check_univars` (2249-2275) of the variables from slot `vars` on: each is
     /// still a variable of its own, and is universal from now on. One head
     /// expansion and one generalization each.
-    fn stay_general(&mut self, vars: usize) -> bool {
+    pub(super) fn stay_general(&mut self, vars: usize) -> bool {
         let c = &mut *self.annot.c;
         for at in vars..self.w.values.len() {
             let var = Ty(self.w.values[at]);
@@ -330,7 +559,10 @@ impl<'a> Walker<'a> {
             && self.w.values[base + SOURCE] == NONE
         {
             self.w.values[base + SOURCE] = child.ty.0;
-            self.w.values[base + FLAGS] = child.flags;
+            self.w.values[base + FLAGS] = match child.flags & NONEXPANSIVE {
+                0 => NONEXPANSIVE | SPREAD_EXPANSIVE,
+                _ => NONEXPANSIVE,
+            };
             let loc = self.location(open.node);
             // 3111, with the place of the whole.
             self.no_record_on_dict(child.ty, loc)?;
@@ -338,9 +570,10 @@ impl<'a> Walker<'a> {
             return self.choose_labels(open.node, false);
         }
         let slot = base + FIELDS + 2 * open.state as usize;
+        let member = self.w.values[slot] & !FIELD_OPTIONAL;
         let value = fields[self.w.values[slot + 1] as usize].expr;
         let vars = base + FIELDS + 2 * fields.len();
-        if let Some(again) = self.leave_value(base, vars, value, child)? {
+        if let Some(again) = self.leave_value(base, vars, member, value, child)? {
             return Ok(again);
         }
         self.w.frames[frame].state += 1;
@@ -389,11 +622,12 @@ impl<'a> Walker<'a> {
                 self.unify_kept(node, source, owner, whole)?;
                 if fields.len() as u32 == self.members_of(owner).len {
                     self.warn(WarningKind::UselessSpread, loc, NONE);
+                    self.w.values[base + FLAGS] &= !SPREAD_EXPANSIVE;
                 }
             }
         }
         let mut flags = self.w.values[base + FLAGS];
-        if labels.mutable {
+        if labels.mutable || flags & SPREAD_EXPANSIVE != 0 {
             flags = 0;
         }
         self.pop_frame();
@@ -479,7 +713,7 @@ impl<'a> Walker<'a> {
         let (member, _) = self.accessed(lid, record.ty)?;
         let (ty, own) = self.plain_label(member);
         self.unify_exp(*source, record.ty, own)?;
-        let flags = record.flags;
+        let flags = record.flags & NONEXPANSIVE;
         self.result(frame.node, frame.walk, Typed { ty, flags }, member)
     }
 
@@ -504,16 +738,16 @@ impl<'a> Walker<'a> {
             let only = Attempt::Only as u32;
             self.w
                 .values
-                .extend_from_slice(&[0, record.0, NONE, child.ty.0, only, member, 0]);
+                .extend_from_slice(&[0, record.0, NONE, child.ty.0, only, NONE, member, 0]);
             return self.enter_value(member, lid, *value, false, false);
         }
-        if let Some(again) = self.leave_value(base, base + FIELDS + 2, *value, child)? {
+        let member = self.w.values[base + FIELDS];
+        if let Some(again) = self.leave_value(base, base + FIELDS + 2, member, *value, child)? {
             return Ok(again);
         }
         let source_type = Ty(self.w.values[base + SOURCE]);
         let record = Ty(self.w.values[base + RECORD_TYPE]);
         self.unify_exp(*source, source_type, record)?;
-        let member = self.w.values[base + FIELDS];
         let row = self.decls.members[member as usize];
         if row.flags & MEMBER_MUTABLE == 0 {
             let loc = self.location(open.node);
@@ -534,8 +768,8 @@ impl<'a> Walker<'a> {
     pub(super) fn give_back_value(&mut self, base: usize) {
         let attempt = self.w.values.get(base + ATTEMPT).copied();
         if attempt.map(Attempt::of) == Some(Attempt::First) {
-            let token = self.w.speculations.pop().expect("the first attempt's");
-            self.annot.c.restore(token);
+            let attempt = self.w.speculations.pop().expect("the first attempt's");
+            self.take_back(attempt);
         }
     }
 }

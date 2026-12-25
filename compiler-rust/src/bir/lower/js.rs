@@ -178,7 +178,9 @@ pub trait Js {
     /// The number of operands. O(1).
     fn arity(&self, a: &Pools, r: Self::Ref<'_>) -> u32;
     /// Operand `index`, in the order of the node's fields in
-    /// `bir/node.rs` (a call: the callee, then the arguments). O(1).
+    /// `bir/node.rs` (a call: the callee, then the arguments). O(1) on rows;
+    /// on the builder an operand of a block of fields costs the logarithm of
+    /// the fields the block leaves out, any other O(1).
     /// Panics when `index` is not below [`Js::arity`].
     fn operand<'r>(&self, a: &'r Pools, r: Self::Ref<'r>, index: u32) -> Self::Ref<'r>;
     /// Whether the node has a source location. O(1).
@@ -536,9 +538,10 @@ pub trait Js {
     fn typeof_(&mut self, a: &mut Pools, value: Self::E) -> Self::E;
     /// J-M10 `int_bnot`.
     fn bnot(&mut self, a: &mut Pools, value: Self::E) -> Self::E;
-    /// J-M11: field `index` (named `field` in a record) of a strictly pure
+    /// J-M11: the field `field`, a record's, at position `index` of the type
+    /// of the read, of a strictly pure
     /// literal; `Err` gives the value back when the rule does not apply.
-    fn project(&mut self, a: &mut Pools, value: Self::E, field: Option<&str>, index: Option<i32>) -> Result<Self::E, Self::E>;
+    fn project(&mut self, a: &mut Pools, value: Self::E, field: Option<&str>, index: i32) -> Result<Self::E, Self::E>;
     /// J-M11 `poly_var_tag_access`, or `poly_var_value_access` with
     /// `payload`.
     fn poly_var(&mut self, a: &mut Pools, value: Self::E, payload: bool) -> Self::E;

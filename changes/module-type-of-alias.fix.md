@@ -1,0 +1,1 @@
+- `module type of` a module alias keeps the types of the aliased module. A valid program that used its constructors was refused, and a module with a type of its own was accepted in its place.

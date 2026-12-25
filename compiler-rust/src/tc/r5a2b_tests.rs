@@ -352,7 +352,7 @@ fn rewrite(rng: &mut Rng, ty: &mut T) {
 /// name the library and the groups before, so none is cyclic. One type in two
 /// is a pair of two types tied by an alias, which are one type written twice
 /// in three of four, and else two drawn apart.
-fn generate_named(seed: u64) -> Group {
+pub(super) fn generate_named(seed: u64) -> Group {
     let mut rng = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) ^ 0x2B5A_2B5A_0101_F00D);
     let mut decls: Vec<Decl> = Vec::new();
     let mut arities: Vec<u8> = Vec::new();
@@ -697,7 +697,7 @@ fn broken_library() -> Library {
 }
 
 /// The text of the source at a location of an arena.
-fn text_at<'a>(arena: &ParseArena, text: &'a str, loc: u32) -> &'a str {
+pub(super) fn text_at<'a>(arena: &ParseArena, text: &'a str, loc: u32) -> &'a str {
     let (start, end) = (arena.loc_start(LocIdx(loc)), arena.loc_end(LocIdx(loc)));
     &text[start.cnum as usize..end.cnum as usize]
 }
@@ -1621,6 +1621,8 @@ fn constrained_types_of_another_unit() {
         ("type rec a = Con.elem<array<a>>", false),
         ("type rec a = Con.k<array<a>>", true),
         ("type rec a = Con.box<b> and b = int", false),
+        // An instance once the group is closed (step 18).
+        ("type rec a = Con.box<b> and b = array<int>", true),
     ] {
         let new = worker.judge(text);
         assert_eq!(matches!(new, Verdict::Accepted(_)), accepted, "{text}: {new:?}");
@@ -1628,10 +1630,4 @@ fn constrained_types_of_another_unit() {
         let agrees = agree(Stage::Properties, Refusals::OfAnySlice, &old, &new) == Agreement::Same;
         assert!(agrees || shares(Stage::Properties, &old, &new), "{text}: {old:?} {new:?}");
     }
-    // A member of the group that is an instance once the group is closed
-    // (step 18): OCaml accepts it, today's checker refuses it
-    // (docs/CHECKER_DEPARTURES.md, G-4).
-    let text = "type rec a = Con.box<b> and b = array<int>";
-    assert!(matches!(worker.judge(text), Verdict::Accepted(_)));
-    assert_eq!(old_side(&library, text), Verdict::Rejected);
 }

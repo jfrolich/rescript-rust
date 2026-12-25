@@ -104,23 +104,18 @@
   "lower": {
     "fixtures": {
       "identical": 609,
-      "shared_catch_only": 0,
       "units": 609,
       "unsupported": {}
     },
     "runtime": {
       "identical": 113,
-      "shared_catch_only": 0,
       "units": 113,
       "unsupported": {}
     },
     "tests/tests": {
-      "identical": 735,
-      "shared_catch_only": 1,
+      "identical": 736,
       "units": 736,
-      "unsupported": {
-        "shared Lambda subtree with binder": 1
-      }
+      "unsupported": {}
     }
   },
   "names-uncompared": {

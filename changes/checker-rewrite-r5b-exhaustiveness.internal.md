@@ -1,0 +1,1 @@
+Check matches in the rewritten type checker: missing and unused cases, fragile matches and ambiguous variables, with the warnings of the current checker. The cost of comparing cases and the sides of an or-pattern is linear where they differ in a constructor or a constant.

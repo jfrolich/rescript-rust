@@ -1,12 +1,15 @@
 //! Applications (CHECKER_REWRITE.md 10.22, "R5b-3 as designed").
 
-use super::super::decl::{predefined_index, variable};
+use super::super::decl::{RECORD, predefined_index, variable};
 use super::super::expand::ExpandMode;
 use super::super::graph::{ARROW, CONSTR, NONE, Node, Param, Ty, VAR};
 use super::super::scope::WarningKind;
 use super::super::{Declined, Stop};
 use super::rows::{CallRow, DEFAULTED, OMITTED, WRAPPED};
-use super::{CALLEE, ErrorKind, Flow, FrameKind, NONEXPANSIVE, Typed, Walk, Walker};
+use super::{
+    CALLEE, ErrorKind, Flow, FrameKind, Ignored, JSX_COMPONENT, NONEXPANSIVE, Typed, Walk, Walker,
+    rules,
+};
 use crate::parse_arena::ExprIdx;
 use crate::parser::ast::{ArgLabel, ExpressionDesc, PexpApply};
 use crate::parser::longident::Longident;
@@ -36,7 +39,8 @@ impl<'a> Walker<'a> {
     /// `Pexp_apply` (compiler/ml/typecore.ml:2808-2901).
     ///
     /// Slots: the callee's type; the type of the call, or [`NONE`] when it has
-    /// too few arguments; the flags of its answer; then two for each argument, in the order of the
+    /// too few arguments; the flags of its answer, with the rule of the callee when
+    /// the call goes by one; then two for each argument, in the order of the
     /// parameters: its place in the call, with [`WRAPPED`], and the type of its
     /// parameter. A unification may link the arrow to an abbreviation of it, so
     /// its parts are kept and not the arrow. State 0 is the callee, state `i` the
@@ -50,9 +54,6 @@ impl<'a> Walker<'a> {
         apply: PexpApply,
         walk: Walk,
     ) -> Result<Flow, Stop> {
-        if apply.transformed_jsx {
-            return Err(Stop::Declined(Declined::Jsx));
-        }
         self.push_frame(node, FrameKind::Apply, walk);
         // 2811: one more level, for a function that does not return.
         self.annot.c.g.begin_def();
@@ -74,12 +75,37 @@ impl<'a> Walker<'a> {
         let args = arena.apply_args(apply.args);
         let base = open.base as usize;
         if open.state == 0 {
+            let rule = rules::of(child.flags);
+            let rule = if rules::applies(rule, args) { rule } else { 0 };
+            if rules::is_operator(rule) {
+                return Ok(self.enter_operator(frame, child.ty, rule));
+            }
+            if rule == rules::UNSAFE_ASYNC {
+                self.expect_promise(open.node, child.ty, open.walk)?;
+            }
             // A partial application makes a function of what it is given
-            // (`is_nonexpansive`, 2072-2077); a total one runs it.
-            let flags = if apply.partial { child.flags } else { 0 };
-            self.commit_callee(open.node, apply, args, child.ty, flags)?;
+            // (`is_nonexpansive`, 2072-2077); a total one runs it, but for the two
+            // whose rule this is.
+            let flags = match rule {
+                rules::RAISE | rules::COMPONENT_IDENTITY => NONEXPANSIVE,
+                _ if apply.partial => child.flags & NONEXPANSIVE,
+                _ => 0,
+            };
+            let rows = self.w.rows.calls.len();
+            self.commit_callee(open.node, apply, args, child.ty, flags | rules::flags(rule))?;
+            let row = self.w.rows.calls.get(rows).copied();
+            if let Some(row) = row {
+                self.arguments_moved(base, rule, apply, row)?;
+            } else if apply.partial && !self.w.matching.omitted.is_empty() {
+                // `is_ignore` (2493) asks for one parameter.
+                self.w.values[base + 2] &= NONEXPANSIVE;
+            }
         } else {
-            self.w.values[base + 2] &= child.flags;
+            let flags = self.w.values[base + 2];
+            if rules::of(flags) == rules::IGNORE {
+                self.ignored(args[0].1, child.ty, apply.partial);
+            }
+            self.w.values[base + 2] = flags & (child.flags | !NONEXPANSIVE);
         }
         let slot = base + 3 + 2 * open.state as usize;
         if let Some(&place) = self.w.values.get(slot) {
@@ -89,7 +115,11 @@ impl<'a> Walker<'a> {
             if place & WRAPPED != 0 {
                 expected = self.option_part(argument, expected)?;
             }
-            return Ok(self.child(argument, open.walk.expect(expected)));
+            let mut walk = open.walk.expect(expected);
+            if apply.transformed_jsx && open.state == 0 && place & WRAPPED == 0 {
+                walk.flags = JSX_COMPONENT;
+            }
+            return Ok(self.child(argument, walk));
         }
         let callee = Ty(self.w.values[base]);
         let result = Ty(self.w.values[base + 1]);
@@ -98,12 +128,103 @@ impl<'a> Walker<'a> {
         if result.0 == NONE {
             return Err(self.wrong_count(apply.funct, args.len()));
         }
+        // The second argument, when it is one and has no label.
+        let props = match args.get(1) {
+            Some((ArgLabel::Nolabel, _)) if apply.transformed_jsx => Ty(self.w.values[base + 6]),
+            _ => Ty(NONE),
+        };
         self.pop_frame();
         self.annot.c.g.end_def();
+        if props.0 != NONE {
+            self.check_jsx_props(open.node, props)?;
+        }
         // `unify_var env (newvar ()) funct.exp_type` (2842): the variable is
         // new, so what remains is the lowering.
         self.lower(apply.funct, callee)?;
         self.result(open.node, open.walk, Typed { ty: result, flags }, NONE)
+    }
+
+    /// The call of `Primitive_promise.unsafe_async` at `node`: its result has the
+    /// type that is expected before its argument is typed
+    /// (compiler/ml/typecore.ml:2816-2826). A head expansion and one unification.
+    fn expect_promise(&mut self, node: ExprIdx, callee: Ty, walk: Walk) -> Result<(), Stop> {
+        if walk.expected.0 == NONE {
+            return Ok(());
+        }
+        let head = self.annot.c.expand_head(callee, ExpandMode::Safe);
+        let head = self.annot.c.g.nodes[head.unwrap_or(callee).0 as usize];
+        if head.tag() != ARROW {
+            return Ok(());
+        }
+        let expected = self.instance_of(walk.expected);
+        self.unify_exp(node, Ty(head.a), expected)
+    }
+
+    /// A call whose arguments are not one per parameter in order. `throw` with a
+    /// parameter besides the exception is no `throw` to `is_nonexpansive`
+    /// (compiler/ml/typecore.ml:2119-2129), nor such an `ignore` one to `is_ignore`
+    /// (2493). The rules of JSX are about the first two parameters: a function of a
+    /// JSX module that has others before them declines. O(1).
+    #[cold]
+    fn arguments_moved(
+        &mut self,
+        base: usize,
+        rule: u8,
+        apply: &PexpApply,
+        row: CallRow,
+    ) -> Result<(), Stop> {
+        if matches!(rule, rules::RAISE | rules::IGNORE) {
+            self.w.values[base + 2] = 0;
+        }
+        let words = &self.w.rows.call_args[row.first as usize..][..2 * row.len as usize];
+        let places = words.chunks(2).map(|entry| entry[0]);
+        if apply.transformed_jsx && !places.take(2).eq([0, 1]) {
+            return Err(Stop::Declined(Declined::Jsx));
+        }
+        Ok(())
+    }
+
+    /// The argument of `ignore` is typed (compiler/ml/typecore.ml:4499-4506): a
+    /// function gives warning 5 in a partial application, and a variable is looked
+    /// at again at the end of the unit ([`Walker::check_ignored`]). A head
+    /// expansion.
+    fn ignored(&mut self, argument: ExprIdx, ty: Ty, partial: bool) {
+        let head = self.annot.c.expand_head(ty, ExpandMode::Safe);
+        let loc = self.typed_location(argument);
+        match self.annot.c.g.nodes[head.unwrap_or(ty).0 as usize].tag() {
+            ARROW if partial => self.warn(WarningKind::PartialApplication, loc, 0),
+            VAR => {
+                let row = self.w.ignored.len() as u32;
+                self.w.ignored.push(Ignored { ty, loc });
+                self.annot.scopes.arm_ignored(row);
+            }
+            _ => {}
+        }
+    }
+
+    /// `check_application_result` (compiler/ml/typecore.ml:2277-2282) of row `row` of
+    /// `WalkState::ignored`, at the end of the unit: warning 5 when it is a
+    /// function now. A head expansion.
+    pub fn check_ignored(&mut self, row: u32) {
+        let Ignored { ty, loc } = self.w.ignored[row as usize];
+        let head = self.annot.c.expand_head(ty, ExpandMode::Safe);
+        if self.annot.c.g.nodes[head.unwrap_or(ty).0 as usize].tag() == ARROW {
+            self.warn(WarningKind::PartialApplication, loc, 0);
+        }
+    }
+
+    /// `check_jsx_props` (compiler/ml/typecore.ml:2523-2532): the props of the JSX
+    /// element `node` are not an unboxed record, which is the value of its
+    /// field. [`Walker::concrete`].
+    fn check_jsx_props(&mut self, node: ExprIdx, props: Ty) -> Result<(), Stop> {
+        if let Some(concrete) = self.concrete(props) {
+            let run = self.members_of(concrete.declaration);
+            if run.kind == RECORD && run.unboxed {
+                let loc = self.location(node);
+                return Err(self.refuse(ErrorKind::JsxUnboxedProps, loc, NONE));
+            }
+        }
+        Ok(())
     }
 
     /// The type of the callee, committed to the call `node`
@@ -310,7 +431,9 @@ impl<'a> Walker<'a> {
             #[cfg(test)]
             super::super::steps::tick();
             let name = (self.annot.label(label).0 >> 1) as usize;
-            let Matching { labels, pending, .. } = &mut self.w.matching;
+            let Matching {
+                labels, pending, ..
+            } = &mut self.w.matching;
             if name >= labels.len() {
                 labels.resize(name + 1, [0; 2]);
             }
@@ -326,7 +449,9 @@ impl<'a> Walker<'a> {
     /// The first argument of `call` with the name of `label` that has no
     /// parameter, which has one now. O(1).
     fn take_labelled(&mut self, call: u32, label: u32) -> Option<usize> {
-        let Matching { labels, pending, .. } = &mut self.w.matching;
+        let Matching {
+            labels, pending, ..
+        } = &mut self.w.matching;
         let first = labels.get_mut((label >> 1) as usize)?;
         if first[0] != call || first[1] == NONE {
             return None;
@@ -349,7 +474,12 @@ impl<'a> Walker<'a> {
                 return self.not_a_function(function);
             }
         }
-        let first = self.w.matching.pending.iter().position(|&next| next != TAKEN);
+        let first = self
+            .w
+            .matching
+            .pending
+            .iter()
+            .position(|&next| next != TAKEN);
         let (label, argument) = &args[first.expect("an argument is left")];
         let label = self.annot.label(label).0;
         let loc = self.annot.arena.get_expr(*argument).pexp_loc.0;
@@ -386,7 +516,7 @@ impl<'a> Walker<'a> {
     /// `Apply_non_function` at the function of a call. O(1).
     #[cold]
     fn not_a_function(&mut self, function: ExprIdx) -> Stop {
-        let loc = self.location(function);
+        let loc = self.typed_location(function);
         self.refuse(ErrorKind::ApplyNonFunction, loc, NONE)
     }
 
@@ -394,7 +524,7 @@ impl<'a> Walker<'a> {
     /// arguments. O(1).
     #[cold]
     fn wrong_count(&mut self, function: ExprIdx, count: usize) -> Stop {
-        let loc = self.location(function);
+        let loc = self.typed_location(function);
         self.refuse(ErrorKind::UncurriedArityMismatch, loc, count as u32)
     }
 }
@@ -402,6 +532,8 @@ impl<'a> Walker<'a> {
 /// The first argument without a label from place `from` on, or their number.
 /// Of all calls for one application, O(arguments).
 fn next_plain(args: Args<'_>, from: usize) -> usize {
-    let plain = args[from..].iter().position(|(label, _)| label.is_nolabel());
+    let plain = args[from..]
+        .iter()
+        .position(|(label, _)| label.is_nolabel());
     plain.map_or(args.len(), |at| from + at)
 }

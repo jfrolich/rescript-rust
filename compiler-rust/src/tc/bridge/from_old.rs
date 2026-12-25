@@ -72,15 +72,14 @@
 
 use std::sync::RwLock;
 
-use crate::binary_ast::marshal::MarshalFragment;
 use crate::fast_hash::AHashMap;
 use crate::ident::Ident;
 use crate::intern::StrIdx;
 use crate::location::Position;
 use crate::parser::longident::Longident;
 use crate::tc::graph::{ARROW, CONSTR, GENERIC, Graph, LINK, NONE, Node, Param, TUPLE, Ty, VAR};
-use crate::tc::publish::publish;
 use crate::tc::segment::*;
+use crate::tc::segment_writer::{Writer, head, push, tail};
 use crate::types::asttypes::{MutableFlag, PrivateFlag};
 use crate::types::decl::{
     AliasPresence, Attribute, AttributePayload, ConstructorArguments, ConstructorDeclaration,
@@ -99,10 +98,6 @@ use crate::types::variant_runtime::{
 };
 
 const _: () = assert!(GENERIC_LEVEL as u32 == GENERIC);
-
-/// Template reference flag of a node relative to an instance's first node
-/// (tc/template.rs, `Template`).
-const RELATIVE: u32 = 1 << 30;
 
 /// One old published unit: its frozen graph, the signature whose types are
 /// nodes of that graph, and what the graph does not hold.
@@ -158,7 +153,7 @@ fn published_digest(unit: &crate::cmi::portable_types::PortablePersStruct) -> [u
 /// request costs stored-graph materialization (if needed) plus [`from_old`],
 /// and hashes the unit name/deprecation bytes. It allocates one cached Arc;
 /// ordinary old-checker registration and loading never request conversion.
-pub(crate) fn published_segment(
+pub fn published_segment(
     unit: &std::sync::Arc<crate::cmi::portable_types::PortablePersStruct>,
     ctx: &crate::types::context::TypeContext,
 ) -> Result<std::sync::Arc<Segment>, String> {
@@ -178,9 +173,12 @@ pub(crate) fn published_segment(
 
 /// O(conversion + both canonical printers). Check mode explicitly requests
 /// this unit's new representation, even when it has no dependent. The normal
-/// old-checker path never calls this function.
+/// old-checker path never calls this function. `checked` is what the new
+/// checker published of the same source, when it judged the unit: its
+/// `exact_signature` is that of the segment made of today's.
 pub(crate) fn check_published(
     unit: &std::sync::Arc<crate::cmi::portable_types::PortablePersStruct>,
+    checked: Option<&Segment>,
 ) -> Result<(), String> {
     // Reference printing must not fill caches or overlays in the compiling
     // worker's context. This reader borrows the same immutable world.
@@ -201,6 +199,12 @@ pub(crate) fn check_published(
     let rebuilt = ctx.world().converted_old(unit, || super::to_old::to_old(&segment));
     let restored = rebuilt.canonical_text()?;
     compare_text(&unit.ps_name, "round-trip", &expected, &restored)?;
+    if let Some(checked) = checked {
+        let today = crate::tc::canonical::exact_signature(&segment);
+        let new = crate::tc::canonical::exact_signature(checked);
+        compare_text(&unit.ps_name, "new checker", &today, &new)?;
+        log::debug!(target: "rescript_checker", "tc-published {}", unit.ps_name);
+    }
     log::debug!(target: "rescript_checker", "tc-segment-canonical {}", unit.ps_name);
     Ok(())
 }
@@ -233,7 +237,7 @@ fn compare_text(
 }
 
 /// O(old nodes + edges + signature metadata + exports·log exports + fields·log fields), plus
-/// [`publish`]'s cost. Reads each old node once in one linear pass; the
+/// `publish`'s cost. Reads each old node once in one linear pass; the
 /// signature is walked once with an explicit stack; the name table's lock is
 /// taken once. Panics on a handle that is not of the unit's graph, a level
 /// below zero, or a row-field link, none of which a frozen graph holds.
@@ -258,7 +262,7 @@ struct OldVisits {
 /// lookup. Returns the test-only old-source visit count alongside the segment.
 fn run(input: Input<'_>) -> (Segment, OldVisits) {
     // The name table's lock is held for the conversion only, not publication.
-    let (mut tc, rows, roots, schemes, unit, items, children, visits) = {
+    let (tc, writer, unit, visits) = {
         let names = input.names.read().unwrap();
         let mut convert = Convert::new(input.graph, &names);
         convert.nodes();
@@ -266,122 +270,14 @@ fn run(input: Input<'_>) -> (Segment, OldVisits) {
         let unit = convert.unit(input.unit, input.deprecated);
         convert.signatures(input.signature);
         convert.resolve_scopes();
-        let (items, children) = convert.export_tables();
         let visits = OldVisits {
             #[cfg(test)]
             count: convert.old_visits,
         };
-        let Convert {
-            tc,
-            rows,
-            roots,
-            schemes,
-            ..
-        } = convert;
-        (tc, rows, roots, schemes, unit, items, children, visits)
+        (convert.tc, convert.w, unit, visits)
     };
-    let publish_roots = scheme_roots(&mut tc, &roots, &schemes);
-    let (signature, type_declarations, members) = rows.into_pools(unit);
-    let segment = Segment {
-        type_declarations,
-        members,
-        items: items.into_boxed_slice(),
-        children: children.into_boxed_slice(),
-        digest: input.digest,
-        signature,
-        ..Segment::default()
-    };
-    let mut segment = publish(tc, &publish_roots, segment);
-    segment.signature.roots = resolve_roots(&segment, &schemes, roots.len());
+    let segment = writer.finish(tc, unit, input.digest);
     (segment, visits)
-}
-
-/// O(schemes + roots of multi-root schemes). One publication root per item:
-/// the item's only root, or a new generic tuple of its roots.
-fn scheme_roots(graph: &mut Graph, roots: &[Ty], schemes: &[Range]) -> Vec<Ty> {
-    let mut out = Vec::with_capacity(schemes.len());
-    for scheme in schemes {
-        let item = &roots[scheme.start as usize..(scheme.start + scheme.len) as usize];
-        if let [root] = item {
-            out.push(*root);
-            continue;
-        }
-        let b = graph.lists.len() as u32;
-        graph.lists.extend_from_slice(item);
-        out.push(graph.push(Node {
-            head: head(TUPLE, item.len()),
-            level: GENERIC,
-            a: 0,
-            b,
-        }));
-    }
-    out
-}
-
-/// O(templates + roots). Name every root by its item's template: a
-/// synthetic tuple is captured first, so its list is the first of its
-/// template's lists, which follow each other in template order.
-fn resolve_roots(segment: &Segment, schemes: &[Range], count: usize) -> Box<[SchemeRoot]> {
-    let mut out = vec![
-        SchemeRoot {
-            template: NONE,
-            ty: Ty(NONE)
-        };
-        count
-    ];
-    let mut lists = 0usize;
-    for (index, scheme) in schemes.iter().enumerate() {
-        let template = segment.templates[index];
-        let target = &mut out[scheme.start as usize..(scheme.start + scheme.len) as usize];
-        let template_index = index as u32;
-        if scheme.len == 1 {
-            let ty = if template.node_len == 0 {
-                Ty(template.nodes)
-            } else {
-                Ty(RELATIVE)
-            };
-            target[0] = SchemeRoot {
-                template: template_index,
-                ty,
-            };
-        } else {
-            let root = segment.template_nodes[template.nodes as usize];
-            assert!(template.node_len != 0 && root.b == 0 && root.arity() == scheme.len);
-            for (k, slot) in target.iter_mut().enumerate() {
-                let reference = segment.template_lists[lists + k];
-                let ty = if reference.0 & RELATIVE != 0 {
-                    reference
-                } else {
-                    segment.template_externals[reference.0 as usize]
-                };
-                *slot = SchemeRoot {
-                    template: template_index,
-                    ty,
-                };
-            }
-        }
-        lists += template.list_len as usize;
-    }
-    debug_assert_eq!(lists, segment.template_lists.len());
-    out.into_boxed_slice()
-}
-
-/// O(1): a node head; arities need 24 bits.
-fn head(tag: u32, arity: usize) -> u32 {
-    let arity = u32::try_from(arity)
-        .ok()
-        .filter(|arity| *arity < 1 << 24)
-        .expect("descriptor arity limit");
-    tag | arity << 8
-}
-
-/// Amortized O(1): append a row and return its index. Indices stay below
-/// bit 31, which `FUNCTOR_SCOPE` and `EXTENSION_PAYLOAD` use.
-fn push<T>(pool: &mut Vec<T>, row: T) -> u32 {
-    let index = pool.len();
-    assert!(index < 1 << 31, "segment row limit");
-    pool.push(row);
-    index as u32
 }
 
 /// O(1): the graph node of an old node of `graph`.
@@ -392,76 +288,11 @@ fn offset(graph: &SharedGraph, r: TypeExprRef) -> Ty {
     Ty(offset as u32)
 }
 
-/// O(1): the length of a pool tail as a range length.
-fn tail(len: usize, start: u32) -> Range {
-    Range {
-        start,
-        len: len as u32 - start,
-    }
-}
-
-macro_rules! rows {
-    ($($field:ident: $ty:ty),* $(,)?) => {
-        /// The segment's cold pools while they are written.
-        #[derive(Default)]
-        struct Rows {
-            $($field: Vec<$ty>,)*
-            type_declarations: Vec<TypeDecl>,
-            members: Vec<MemberDecl>,
-        }
-
-        impl Rows {
-            /// O(total pool bytes) in the worst case: at most one shrink per pool.
-            fn into_pools(self, unit: UnitRow) -> (SignaturePools, Box<[TypeDecl]>, Box<[MemberDecl]>) {
-                (
-                    SignaturePools {
-                        unit: Some(unit),
-                        $($field: self.$field.into_boxed_slice(),)*
-                        roots: Box::default(),
-                    },
-                    self.type_declarations.into_boxed_slice(),
-                    self.members.into_boxed_slice(),
-                )
-            }
-        }
-    };
-}
-
-rows!(
-    bytes: u8, strings: Range, ranges: Range, indices: u32, identifiers: IdentRow,
-    paths: PathRow, longidents: LongidentRow, ordered_items: SignatureItemRow,
-    signatures: Range, values: ValueRow, modules: ModuleRow, module_types: ModuleTypeRow,
-    type_details: TypeDetailsRow, inlined_records: InlinedRecordRow,
-    record_representations: RecordRepresentationRow, labels: LabelRow,
-    constructor_arguments: ConstructorArgumentsRow, constructors: ConstructorRow,
-    extensions: ExtensionRow, block_types: BlockTypeRow, shapes: ShapeRow,
-    literals: LiteralRow, layouts: LayoutRow, runtime_constructors: RuntimeConstructorRow,
-    attributes: AttributeRow, attribute_payloads: AttributePayloadRow,
-    semantic_strings: SemanticStringRow, deprecations: DeprecatedRow,
-    string_pairs: StringPair, string_int_pairs: StringIntPair,
-    marshal_fragments: MarshalFragmentRow, primitives: PrimitiveRow,
-    constant_arguments: ConstantArgumentRow, ffi_attributes: FfiAttributeRow,
-    ffi_params: FfiParamRow, ffi: FfiRow, external_declarations: ExternalDeclRow,
-    external_modules: ExternalModuleRow, inline_constants: InlineConstantRow,
-    variants: VariantRow, row_fields: RowFieldRow, packages: PackageRow, variance: u8,
-    locations: LocationRow, descriptor_extras: ExtraDescriptor, mutabilities: bool,
-);
-
 /// An identifier that binds a name in the signature, for scope resolution.
 #[derive(Clone, Copy)]
 struct Binder {
     stamp: i32,
     scope: u32,
-}
-
-/// One name of a signature's export table before sorting.
-#[derive(Clone, Copy)]
-struct Export {
-    table: u32,
-    name: u32,
-    payload: u32,
-    order: u32,
-    kind: ExportKind,
 }
 
 /// Signature walk work: a signature to write into a `signatures` slot, or a
@@ -485,9 +316,7 @@ struct Convert<'g> {
     /// A detached graph's portable file keys and names, sorted by key.
     files: Vec<(u32, &'g str)>,
     tc: Graph,
-    rows: Rows,
-    /// Distinct strings by content: names have no dense index here.
-    strings: AHashMap<&'g str, u32>,
+    w: Writer,
     /// Path rows by interned path node: paths have no dense index.
     path_rows: AHashMap<usize, u32>,
     path_work: Vec<Path>,
@@ -498,11 +327,6 @@ struct Convert<'g> {
     /// (old persistent cell identity, extra-descriptor row), once per field.
     mutability_work: Vec<(u32, u32)>,
     binders: Vec<Binder>,
-    /// Every scheme root, numbered as `SignaturePools::roots`.
-    roots: Vec<Ty>,
-    /// Each item's range of `roots`, for items with at least one root.
-    schemes: Vec<Range>,
-    exports: Vec<Export>,
     unit_name: u32,
     #[cfg(test)]
     old_visits: u64,
@@ -534,8 +358,7 @@ impl<'g> Convert<'g> {
             names,
             files,
             tc,
-            rows: Rows::default(),
-            strings: AHashMap::default(),
+            w: Writer::default(),
             path_rows: AHashMap::default(),
             path_work: Vec::new(),
             lid_work: Vec::new(),
@@ -543,77 +366,30 @@ impl<'g> Convert<'g> {
             layout_rows: vec![NONE; graph.layouts().len()],
             mutability_work: Vec::new(),
             binders: Vec::new(),
-            roots: Vec::new(),
-            schemes: Vec::new(),
-            exports: Vec::new(),
             unit_name: NONE,
             #[cfg(test)]
             old_visits: 0,
         }
     }
 
-    /// Amortized O(length): the index of a distinct string.
-    fn string(&mut self, text: &'g str) -> u32 {
-        if let Some(&index) = self.strings.get(text) {
-            return index;
-        }
-        let start = u32::try_from(self.rows.bytes.len()).expect("segment string bytes limit");
-        self.rows.bytes.extend_from_slice(text.as_bytes());
-        let len = u32::try_from(text.len()).expect("segment string length limit");
-        let index = push(&mut self.rows.strings, Range { start, len });
-        self.strings.insert(text, index);
-        index
-    }
-
-    /// Amortized O(length); NONE for none.
-    fn opt_string(&mut self, text: Option<&'g str>) -> u32 {
-        match text {
-            Some(text) => self.string(text),
-            None => NONE,
-        }
-    }
-
     /// Amortized O(names): a contiguous range of `indices`, a module
     /// (`NONE` for a global) and a path for each class name.
     fn class_names(&mut self, names: &'g [ClassName]) -> Range {
-        let start = self.rows.indices.len() as u32;
+        let start = self.w.rows.indices.len() as u32;
         for name in names {
-            let module = self.opt_string(name.module_.as_deref());
-            self.rows.indices.push(module);
-            let path = self.string(&name.path);
-            self.rows.indices.push(path);
+            let module = self.w.opt_string(name.module_.as_deref());
+            self.w.rows.indices.push(module);
+            let path = self.w.string(&name.path);
+            self.w.rows.indices.push(path);
         }
-        tail(self.rows.indices.len(), start)
-    }
-
-    /// Amortized O(strings): a contiguous range of `indices`, each a string.
-    fn string_list(&mut self, texts: &'g [String]) -> Range {
-        let start = self.rows.indices.len() as u32;
-        for text in texts {
-            let index = self.string(text);
-            self.rows.indices.push(index);
-        }
-        tail(self.rows.indices.len(), start)
-    }
-
-    /// Amortized O(pairs).
-    fn string_pairs(&mut self, pairs: &'g [(String, String)]) -> Range {
-        let start = self.rows.string_pairs.len() as u32;
-        for (first, second) in pairs {
-            let row = StringPair {
-                first: self.string(first),
-                second: self.string(second),
-            };
-            self.rows.string_pairs.push(row);
-        }
-        tail(self.rows.string_pairs.len(), start)
+        tail(self.w.rows.indices.len(), start)
     }
 
     /// Amortized O(1): a name the pool's table holds, as a string.
     fn component(&mut self, name: StrIdx) -> Option<u32> {
         let names = self.names;
         let text = names.get(&name.raw())?;
-        Some(self.string(text.as_str()))
+        Some(self.w.string(text.as_str()))
     }
 
     /// One step per old node, O(nodes + edges + path and row metadata). A
@@ -634,7 +410,7 @@ impl<'g> Convert<'g> {
                 TypeDesc::Tvar(name) => Node {
                     head: VAR,
                     level,
-                    a: self.opt_string(name.map(|name| name.as_str())),
+                    a: self.w.opt_string(name.map(|name| name.as_str())),
                     b: 0,
                 },
                 TypeDesc::Tlink(target) => Node {
@@ -651,7 +427,7 @@ impl<'g> Convert<'g> {
                         let (name, loc) = match label.label_name() {
                             None => (NONE, NONE),
                             Some(name) => {
-                                let name = self.string(name);
+                                let name = self.w.string(name);
                                 assert!(name < 1 << 31, "label string limit");
                                 (
                                     name << 1 | u32::from(label.is_optional()),
@@ -710,7 +486,7 @@ impl<'g> Convert<'g> {
                         "a published field cell is persistent"
                     );
                     let extra = ExtraDescriptor::Field {
-                        name: self.string(name.as_str()),
+                        name: self.w.string(name.as_str()),
                         mutability: NONE,
                     };
                     self.slot(typ);
@@ -725,7 +501,7 @@ impl<'g> Convert<'g> {
                     self.extended(level, ExtraDescriptor::Substitution, b)
                 }
                 TypeDesc::Tunivar(name) => {
-                    let name = self.opt_string(name.map(|name| name.as_str()));
+                    let name = self.w.opt_string(name.map(|name| name.as_str()));
                     self.extended(level, ExtraDescriptor::Univar(name), b)
                 }
                 TypeDesc::Tpoly { body, vars } => {
@@ -739,12 +515,12 @@ impl<'g> Convert<'g> {
                 }
                 TypeDesc::Tpackage { path, lids, args } => {
                     let path = self.path(path);
-                    let start = self.rows.indices.len() as u32;
+                    let start = self.w.rows.indices.len() as u32;
                     for lid in graph.lids(lids) {
                         let row = self.longident(lid);
-                        self.rows.indices.push(row);
+                        self.w.rows.indices.push(row);
                     }
-                    let longidents = tail(self.rows.indices.len(), start);
+                    let longidents = tail(self.w.rows.indices.len(), start);
                     let args = graph.list(args);
                     self.slots(args);
                     let row = PackageRow {
@@ -755,7 +531,7 @@ impl<'g> Convert<'g> {
                             len: args.len() as u32,
                         },
                     };
-                    let row = push(&mut self.rows.packages, row);
+                    let row = push(&mut self.w.rows.packages, row);
                     self.extended(level, ExtraDescriptor::Package(row), b)
                 }
             };
@@ -777,13 +553,13 @@ impl<'g> Convert<'g> {
             if previous != Some(raw) {
                 let cell = crate::types::type_expr::MutabilityRef(raw);
                 index = push(
-                    &mut self.rows.mutabilities,
+                    &mut self.w.rows.mutabilities,
                     cell.persistent_value() == MutableFlag::Mutable,
                 );
                 previous = Some(raw);
             }
             let ExtraDescriptor::Field { mutability, .. } =
-                &mut self.rows.descriptor_extras[extra as usize]
+                &mut self.w.rows.descriptor_extras[extra as usize]
             else {
                 unreachable!("only field descriptors carry cells")
             };
@@ -807,7 +583,7 @@ impl<'g> Convert<'g> {
 
     /// Amortized O(1): an extended descriptor whose slots start at `b`.
     fn extended(&mut self, level: u32, extra: ExtraDescriptor, b: u32) -> Node {
-        let a = push(&mut self.rows.descriptor_extras, extra);
+        let a = push(&mut self.w.rows.descriptor_extras, extra);
         Node {
             head: head(TUPLE, self.tc.lists.len() - b as usize) | EXTENDED,
             level,
@@ -818,7 +594,7 @@ impl<'g> Convert<'g> {
 
     /// O(fields + their types + name arguments): a row's slots and rows.
     fn variant(&mut self, row: &'g crate::types::type_expr::RowDesc, b: u32) -> u32 {
-        let fields = self.rows.row_fields.len() as u32;
+        let fields = self.w.rows.row_fields.len() as u32;
         for (label, field) in row.row_fields.iter() {
             let first = self.tc.lists.len() as u32 - b;
             let kind = match field {
@@ -845,14 +621,14 @@ impl<'g> Convert<'g> {
             };
             let types = tail(self.tc.lists.len() - b as usize, first);
             let row = RowFieldRow {
-                name: self.string(label.as_str()),
+                name: self.w.string(label.as_str()),
                 types,
                 link: NONE,
                 kind,
             };
-            self.rows.row_fields.push(row);
+            self.w.rows.row_fields.push(row);
         }
-        let fields = tail(self.rows.row_fields.len(), fields);
+        let fields = tail(self.w.rows.row_fields.len(), fields);
         let more = self.tc.lists.len() as u32 - b;
         self.slot(row.row_more);
         let (name, name_arguments) = match &row.row_name {
@@ -872,7 +648,7 @@ impl<'g> Convert<'g> {
             closed: row.row_closed,
             fixed: row.row_fixed,
         };
-        push(&mut self.rows.variants, row)
+        push(&mut self.w.rows.variants, row)
     }
 
     /// O(components), explicit post-order, reused buffers.
@@ -915,7 +691,7 @@ impl<'g> Convert<'g> {
                     Longident::Lident(_) => unreachable!("an identifier is never exited"),
                 },
             };
-            let row = push(&mut self.rows.longidents, row);
+            let row = push(&mut self.w.rows.longidents, row);
             self.lid_results.push(row);
         }
         self.lid_results.pop().expect("a longident row")
@@ -940,7 +716,7 @@ impl<'g> Convert<'g> {
                     match self.path_rows.get(&parent.node_addr()).copied() {
                         Some(parent) => Some(PathRow::Dot {
                             parent,
-                            name: self.string(name.as_str()),
+                            name: self.w.string(name.as_str()),
                             position,
                         }),
                         None => {
@@ -970,7 +746,7 @@ impl<'g> Convert<'g> {
             };
             if let Some(row) = row {
                 self.path_work.pop();
-                let index = push(&mut self.rows.paths, row);
+                let index = push(&mut self.w.rows.paths, row);
                 self.path_rows.insert(top.node_addr(), index);
             }
         }
@@ -984,19 +760,19 @@ impl<'g> Convert<'g> {
     fn declared_path(&mut self, path: Option<Path>, ident: u32) -> u32 {
         match path {
             Some(path) => self.path(path),
-            None => push(&mut self.rows.paths, PathRow::Ident(ident)),
+            None => push(&mut self.w.rows.paths, PathRow::Ident(ident)),
         }
     }
 
     /// Amortized O(1): an identifier row.
     fn ident(&mut self, id: Ident, scope: u32) -> u32 {
         let row = IdentRow {
-            name: self.string(id.name()),
+            name: self.w.string(id.name()),
             stamp: id.stamp(),
             flags: u32::from(id.flags().bits()),
             scope,
         };
-        push(&mut self.rows.identifiers, row)
+        push(&mut self.w.rows.identifiers, row)
     }
 
     /// Amortized O(1): the identifier of a binder whose scope is `scope`.
@@ -1017,7 +793,7 @@ impl<'g> Convert<'g> {
         let mut binders = std::mem::take(&mut self.binders);
         binders.sort_unstable_by_key(|binder| binder.stamp);
         let unit = self.unit_name;
-        for row in self.rows.identifiers.iter_mut() {
+        for row in self.w.rows.identifiers.iter_mut() {
             if row.scope != NONE {
                 continue;
             }
@@ -1059,7 +835,7 @@ impl<'g> Convert<'g> {
             origin: location.origin.raw(),
             ghost: location.loc_ghost,
         };
-        push(&mut self.rows.locations, row)
+        push(&mut self.w.rows.locations, row)
     }
 
     /// O(log file names) for a detached graph, else one name-table probe.
@@ -1075,7 +851,7 @@ impl<'g> Convert<'g> {
             names.get(&raw).map(String::as_str)
         };
         PositionRow {
-            filename: self.opt_string(name),
+            filename: self.w.opt_string(name),
             line: position.line,
             beginning_of_line: position.bol,
             offset: position.cnum,
@@ -1084,12 +860,12 @@ impl<'g> Convert<'g> {
 
     /// O(1): the unit's row; its signature is `signatures[0]`.
     fn unit(&mut self, unit: &'g str, deprecated: Option<&'g str>) -> UnitRow {
-        let name = self.string(unit);
+        let name = self.w.string(unit);
         self.unit_name = name;
         let path = self.path(Path::pident(Ident::create_persistent(unit)));
         UnitRow {
             name,
-            deprecated: self.opt_string(deprecated),
+            deprecated: self.w.opt_string(deprecated),
             signature: 0,
             path,
         }
@@ -1099,22 +875,22 @@ impl<'g> Convert<'g> {
     /// whatever the nesting of modules and functors.
     fn signatures(&mut self, top: &'g Signature) {
         let mut work = Vec::new();
-        let slot = push(&mut self.rows.signatures, Range::default());
+        let slot = push(&mut self.w.rows.signatures, Range::default());
         work.push(Task::Signature(top, slot));
         while let Some(task) = work.pop() {
             match task {
                 Task::Signature(signature, slot) => {
-                    let start = self.rows.ordered_items.len() as u32;
+                    let start = self.w.rows.ordered_items.len() as u32;
                     for item in signature.iter() {
                         let row = self.item(item, slot, &mut work);
-                        push(&mut self.rows.ordered_items, row);
+                        push(&mut self.w.rows.ordered_items, row);
                     }
-                    self.rows.signatures[slot as usize] =
-                        tail(self.rows.ordered_items.len(), start);
+                    self.w.rows.signatures[slot as usize] =
+                        tail(self.w.rows.ordered_items.len(), start);
                 }
                 Task::ModuleType(module_type, slot) => {
                     let row = self.module_type(module_type, slot, &mut work);
-                    self.rows.module_types[slot as usize] = row;
+                    self.w.rows.module_types[slot as usize] = row;
                 }
             }
         }
@@ -1128,13 +904,13 @@ impl<'g> Convert<'g> {
         table: u32,
         work: &mut Vec<Task<'g>>,
     ) -> SignatureItemRow {
-        let index = self.rows.ordered_items.len() as u32;
-        let first = self.roots.len() as u32;
+        let index = self.w.rows.ordered_items.len() as u32;
+        let first = self.w.root_count();
         let row = match item {
             SignatureItem::SigValue(id, decl) => {
                 let ident = self.binder(*id, index);
                 let declaration = self.value(decl, ident);
-                self.export(table, id.name(), ExportKind::Value, declaration, index);
+                self.w.export(table, id.name(), ExportKind::Value, declaration, index);
                 SignatureItemRow {
                     ident,
                     declaration,
@@ -1145,7 +921,7 @@ impl<'g> Convert<'g> {
             SignatureItem::SigType(id, decl, rec) => {
                 let ident = self.binder(*id, index);
                 let declaration = self.type_declaration(decl, table, index, ident);
-                self.export(table, id.name(), ExportKind::Type, declaration, index);
+                self.w.export(table, id.name(), ExportKind::Type, declaration, index);
                 SignatureItemRow {
                     ident,
                     declaration,
@@ -1157,7 +933,7 @@ impl<'g> Convert<'g> {
                 let ident = self.binder(*id, index);
                 let declaration = self.extension(ext);
                 let payload = declaration | EXTENSION_PAYLOAD;
-                self.export(table, id.name(), ExportKind::Constructor, payload, index);
+                self.w.export(table, id.name(), ExportKind::Constructor, payload, index);
                 SignatureItemRow {
                     ident,
                     declaration,
@@ -1181,8 +957,8 @@ impl<'g> Convert<'g> {
                     loc,
                     path,
                 };
-                let declaration = push(&mut self.rows.modules, row);
-                self.export(table, id.name(), ExportKind::Module, declaration, index);
+                let declaration = push(&mut self.w.rows.modules, row);
+                self.w.export(table, id.name(), ExportKind::Module, declaration, index);
                 SignatureItemRow {
                     ident,
                     declaration,
@@ -1204,8 +980,8 @@ impl<'g> Convert<'g> {
                     loc,
                     path: self.declared_path(None, ident),
                 };
-                let declaration = push(&mut self.rows.modules, row);
-                self.export(table, id.name(), ExportKind::ModuleType, declaration, index);
+                let declaration = push(&mut self.w.rows.modules, row);
+                self.w.export(table, id.name(), ExportKind::ModuleType, declaration, index);
                 SignatureItemRow {
                     ident,
                     declaration,
@@ -1226,64 +1002,13 @@ impl<'g> Convert<'g> {
                 status: ItemStatus::Ordinary,
             },
         };
-        let len = self.roots.len() as u32 - first;
-        if len != 0 {
-            self.schemes.push(Range { start: first, len });
-        }
+        self.w.close_scheme(first);
         row
-    }
-
-    /// Amortized O(1).
-    fn export(&mut self, table: u32, name: &'g str, kind: ExportKind, payload: u32, order: u32) {
-        let name = self.string(name);
-        self.exports.push(Export {
-            table,
-            name,
-            payload,
-            order,
-            kind,
-        });
-    }
-
-    /// O(exports · log exports): each signature's table sorted by name and
-    /// namespace, the latest of one name and namespace kept. Of constructors
-    /// and labels all are, the latest first (`add_to_tbl`,
-    /// compiler/ml/env.ml:1633-1635): the type picks among them.
-    fn export_tables(&mut self) -> (Vec<ExportItem>, Vec<ChildTable>) {
-        let mut exports = std::mem::take(&mut self.exports);
-        exports.sort_unstable_by_key(|export| {
-            (
-                export.table,
-                export.name,
-                export.kind as u8,
-                std::cmp::Reverse(export.order),
-            )
-        });
-        exports.dedup_by(|export, kept| {
-            let member = matches!(export.kind, ExportKind::Constructor | ExportKind::Label);
-            let key = |export: &Export| (export.table, export.name, export.kind as u8);
-            !member && key(export) == key(kept)
-        });
-        let mut children = vec![ChildTable::default(); self.rows.signatures.len()];
-        let mut items = Vec::with_capacity(exports.len());
-        for export in &exports {
-            let table = &mut children[export.table as usize];
-            if table.len == 0 {
-                table.start = items.len() as u32;
-            }
-            table.len += 1;
-            items.push(ExportItem {
-                name: export.name,
-                payload: export.payload,
-                kind: export.kind,
-            });
-        }
-        (items, children)
     }
 
     /// Amortized O(1): reserve a module type's row and queue it.
     fn defer(&mut self, module_type: &'g ModuleType, work: &mut Vec<Task<'g>>) -> u32 {
-        let slot = push(&mut self.rows.module_types, ModuleTypeRow::Ident(NONE));
+        let slot = push(&mut self.w.rows.module_types, ModuleTypeRow::Ident(NONE));
         work.push(Task::ModuleType(module_type, slot));
         slot
     }
@@ -1302,7 +1027,7 @@ impl<'g> Convert<'g> {
                 present: *presence == AliasPresence::MtaPresent,
             },
             ModuleType::MtySignature(signature) => {
-                let signatures = push(&mut self.rows.signatures, Range::default());
+                let signatures = push(&mut self.w.rows.signatures, Range::default());
                 work.push(Task::Signature(signature, signatures));
                 ModuleTypeRow::Signature(signatures)
             }
@@ -1328,8 +1053,7 @@ impl<'g> Convert<'g> {
 
     /// Amortized O(1): a root of the current item.
     fn root(&mut self, r: TypeExprRef) -> u32 {
-        let ty = offset(self.graph, r);
-        push(&mut self.roots, ty)
+        self.w.root(offset(self.graph, r))
     }
 
     /// Amortized O(1) or O(None).
@@ -1342,11 +1066,11 @@ impl<'g> Convert<'g> {
 
     /// Amortized O(types): consecutive roots.
     fn root_list(&mut self, types: &[TypeExprRef]) -> Range {
-        let start = self.roots.len() as u32;
+        let start = self.w.root_count();
         for &ty in types {
             self.root(ty);
         }
-        tail(self.roots.len(), start)
+        tail(self.w.root_count() as usize, start)
     }
 
     /// O(its attributes and primitive).
@@ -1363,7 +1087,7 @@ impl<'g> Convert<'g> {
             loc: self.loc(decl.val_loc),
             path: self.declared_path(decl.val_path, ident),
         };
-        push(&mut self.rows.values, row)
+        push(&mut self.w.rows.values, row)
     }
 
     /// O(the declaration's metadata): the hot and cold rows of a type and
@@ -1377,15 +1101,15 @@ impl<'g> Convert<'g> {
     ) -> u32 {
         let parameter_roots = self.root_list(&decl.type_params);
         let manifest = self.opt_root(decl.type_manifest);
-        let variance_start = self.rows.variance.len() as u32;
-        self.rows
+        let variance_start = self.w.rows.variance.len() as u32;
+        self.w.rows
             .variance
             .extend(decl.type_variance.iter().map(|variance| variance.bits()));
-        let variance = tail(self.rows.variance.len(), variance_start);
+        let variance = tail(self.w.rows.variance.len(), variance_start);
         let attributes = self.attributes(&decl.type_attributes);
         let loc = self.loc(decl.type_loc);
         let path = self.declared_path(decl.type_path, ident);
-        let members = self.rows.members.len() as u32;
+        let members = self.w.rows.members.len() as u32;
         let (kind, representation) = match &decl.type_kind {
             TypeKind::TypeAbstract => (DeclarationKind::Abstract, NONE),
             TypeKind::TypeOpen => (DeclarationKind::Open, NONE),
@@ -1395,13 +1119,13 @@ impl<'g> Convert<'g> {
                     let flags = u32::from(label.ld_mutable == MutableFlag::Mutable)
                         | u32::from(label.ld_optional) << 1;
                     let member = MemberDecl {
-                        name: self.string(label.ld_id.name()),
+                        name: self.w.string(label.ld_id.name()),
                         args,
                         tag_or_pos: position as u32,
                         flags,
                     };
-                    let member = push(&mut self.rows.members, member);
-                    self.export(table, label.ld_id.name(), ExportKind::Label, member, order);
+                    let member = push(&mut self.w.rows.members, member);
+                    self.w.export(table, label.ld_id.name(), ExportKind::Label, member, order);
                 }
                 (
                     DeclarationKind::Record,
@@ -1414,29 +1138,29 @@ impl<'g> Convert<'g> {
                     let flags = u32::from(constructor.cd_runtime_tag.is_some())
                         | u32::from(constructor.cd_res.is_some()) << 1;
                     let member = MemberDecl {
-                        name: self.string(constructor.cd_id.name()),
+                        name: self.w.string(constructor.cd_id.name()),
                         args,
                         tag_or_pos: position as u32,
                         flags,
                     };
-                    let member = push(&mut self.rows.members, member);
+                    let member = push(&mut self.w.rows.members, member);
                     let name = constructor.cd_id.name();
-                    self.export(table, name, ExportKind::Constructor, member, order);
+                    self.w.export(table, name, ExportKind::Constructor, member, order);
                 }
                 (DeclarationKind::Variant, self.layout(*layout))
             }
         };
-        let member_len = self.rows.members.len() as u32 - members;
-        let inlined_start = self.rows.inlined_records.len() as u32;
+        let member_len = self.w.rows.members.len() as u32 - members;
+        let inlined_start = self.w.rows.inlined_records.len() as u32;
         for inlined in &decl.type_inlined_types {
             let TypeInlinedType::Record { type_name, labels } = inlined;
             let row = InlinedRecordRow {
-                name: self.string(type_name),
+                name: self.w.string(type_name),
                 labels: self.labels(labels),
             };
-            self.rows.inlined_records.push(row);
+            self.w.rows.inlined_records.push(row);
         }
-        let inlined_records = tail(self.rows.inlined_records.len(), inlined_start);
+        let inlined_records = tail(self.w.rows.inlined_records.len(), inlined_start);
         let shape = self.shape(&decl.type_shape);
         let (newtype_level, scope_level) = match decl.type_newtype_level {
             Some((newtype, scope)) => (newtype as u32, scope as u32),
@@ -1459,7 +1183,7 @@ impl<'g> Convert<'g> {
             loc,
             variance: variance_start,
         };
-        let index = push(&mut self.rows.type_declarations, hot);
+        let index = push(&mut self.w.rows.type_declarations, hot);
         let cold = TypeDetailsRow {
             parameter_roots,
             variance,
@@ -1470,17 +1194,17 @@ impl<'g> Convert<'g> {
             newtype_level,
             scope_level,
         };
-        assert_eq!(push(&mut self.rows.type_details, cold), index);
+        assert_eq!(push(&mut self.w.rows.type_details, cold), index);
         index
     }
 
     /// O(labels and their attributes): one contiguous range of label rows.
     fn labels(&mut self, labels: &'g [LabelDeclaration]) -> Range {
-        let start = self.rows.labels.len() as u32;
+        let start = self.w.rows.labels.len() as u32;
         for label in labels {
             self.label(label);
         }
-        tail(self.rows.labels.len(), start)
+        tail(self.w.rows.labels.len(), start)
     }
 
     /// O(the label's attributes), amortized O(1) otherwise. The ordinary
@@ -1488,14 +1212,14 @@ impl<'g> Convert<'g> {
     fn label(&mut self, label: &'g LabelDeclaration) -> u32 {
         let row = LabelRow {
             ident: self.ident(label.ld_id, NONE),
-            runtime_name: self.opt_string(label.ld_runtime_name.as_deref()),
+            runtime_name: self.w.opt_string(label.ld_runtime_name.as_deref()),
             ty: self.root(label.ld_type),
             attributes: self.attributes(&label.ld_attributes),
             loc: self.loc(label.ld_loc),
             mutable: label.ld_mutable == MutableFlag::Mutable,
             optional: label.ld_optional,
         };
-        push(&mut self.rows.labels, row)
+        push(&mut self.w.rows.labels, row)
     }
 
     /// O(the constructor's metadata).
@@ -1513,7 +1237,7 @@ impl<'g> Convert<'g> {
             attributes: self.attributes(&constructor.cd_attributes),
             loc: self.loc(constructor.cd_loc),
         };
-        push(&mut self.rows.constructors, row)
+        push(&mut self.w.rows.constructors, row)
     }
 
     /// O(arguments).
@@ -1526,7 +1250,7 @@ impl<'g> Convert<'g> {
                 ConstructorArgumentsRow::Record(self.labels(labels))
             }
         };
-        push(&mut self.rows.constructor_arguments, row)
+        push(&mut self.w.rows.constructor_arguments, row)
     }
 
     /// O(the extension's metadata).
@@ -1542,7 +1266,7 @@ impl<'g> Convert<'g> {
             private: ext.ext_private == PrivateFlag::Private,
             exception: ext.ext_is_exception,
         };
-        push(&mut self.rows.extensions, row)
+        push(&mut self.w.rows.extensions, row)
     }
 
     /// O(1).
@@ -1556,12 +1280,12 @@ impl<'g> Convert<'g> {
                 name,
                 representation,
             } => RecordRepresentationRow::Inlined {
-                name: self.string(name),
+                name: self.w.string(name),
                 position: u32::try_from(representation.position).expect("constructor position"),
                 layout: self.layout(representation.variant),
             },
         };
-        push(&mut self.rows.record_representations, row)
+        push(&mut self.w.rows.record_representations, row)
     }
 
     /// O(constructors) the first time, then O(1): a layout row per layout
@@ -1578,36 +1302,36 @@ impl<'g> Convert<'g> {
             return self.layout_rows[offset];
         }
         let source = &graph.layouts()[offset];
-        let start = self.rows.runtime_constructors.len() as u32;
+        let start = self.w.rows.runtime_constructors.len() as u32;
         for case in &source.constructors {
             let row = match case {
                 ConstructorCase::Constant(tag) => RuntimeConstructorRow::Constant {
-                    name: self.string(tag.name.as_str()),
+                    name: self.w.string(tag.name.as_str()),
                     literal: self.literal(&tag.literal),
                 },
                 ConstructorCase::Block(Block::Tagged(TaggedBlock { tag, tag_name })) => {
                     RuntimeConstructorRow::Tagged {
-                        name: self.string(tag.name.as_str()),
+                        name: self.w.string(tag.name.as_str()),
                         literal: self.literal(&tag.literal),
-                        tag_name: self.opt_string(tag_name.as_deref()),
+                        tag_name: self.w.opt_string(tag_name.as_deref()),
                     }
                 }
                 ConstructorCase::Block(Block::Untagged { tag, block_type }) => {
                     RuntimeConstructorRow::Untagged {
-                        name: self.string(tag.name.as_str()),
+                        name: self.w.string(tag.name.as_str()),
                         literal: self.literal(&tag.literal),
                         block_type: self.block_type(block_type),
                     }
                 }
             };
-            self.rows.runtime_constructors.push(row);
+            self.w.rows.runtime_constructors.push(row);
         }
         let row = LayoutRow {
-            constructors: tail(self.rows.runtime_constructors.len(), start),
-            tag_name: self.opt_string(source.matching_facts.tag_name.as_deref()),
+            constructors: tail(self.w.rows.runtime_constructors.len(), start),
+            tag_name: self.w.opt_string(source.matching_facts.tag_name.as_deref()),
             unboxed: source.unboxed,
         };
-        let row = push(&mut self.rows.layouts, row);
+        let row = push(&mut self.w.rows.layouts, row);
         self.layout_rows[offset] = row;
         row
     }
@@ -1615,15 +1339,15 @@ impl<'g> Convert<'g> {
     /// O(1).
     fn literal(&mut self, literal: &'g LiteralTag) -> u32 {
         let row = match literal {
-            LiteralTag::String(text) => LiteralRow::String(self.string(text)),
+            LiteralTag::String(text) => LiteralRow::String(self.w.string(text)),
             LiteralTag::Int(value) => LiteralRow::Int(*value),
-            LiteralTag::Float(text) => LiteralRow::Float(self.string(text)),
-            LiteralTag::BigInt(text) => LiteralRow::BigInt(self.string(text)),
+            LiteralTag::Float(text) => LiteralRow::Float(self.w.string(text)),
+            LiteralTag::BigInt(text) => LiteralRow::BigInt(self.w.string(text)),
             LiteralTag::Bool(value) => LiteralRow::Bool(*value),
             LiteralTag::Null => LiteralRow::Null,
             LiteralTag::Undefined => LiteralRow::Undefined,
         };
-        push(&mut self.rows.literals, row)
+        push(&mut self.w.rows.literals, row)
     }
 
     /// O(ancestors).
@@ -1637,8 +1361,8 @@ impl<'g> Convert<'g> {
             BlockType::Instance(Instance::Class {
                 name, ancestors, ..
             }) => BlockTypeRow::Class {
-                module: self.opt_string(name.module_.as_deref()),
-                name: self.string(&name.path),
+                module: self.w.opt_string(name.module_.as_deref()),
+                name: self.w.string(&name.path),
                 ancestors: self.class_names(ancestors),
             },
             BlockType::Symbol => BlockTypeRow::Symbol,
@@ -1646,7 +1370,7 @@ impl<'g> Convert<'g> {
             BlockType::Object => BlockTypeRow::Object,
             BlockType::Unknown => BlockTypeRow::Unknown,
         };
-        push(&mut self.rows.block_types, row)
+        push(&mut self.w.rows.block_types, row)
     }
 
     /// O(ancestors).
@@ -1658,92 +1382,37 @@ impl<'g> Convert<'g> {
                 ShapeRow::Recognized(self.block_type(&shape.block_type))
             }
         };
-        push(&mut self.rows.shapes, row)
+        push(&mut self.w.rows.shapes, row)
+    }
+
+    /// O(payload size): a payload with its location, if it has one.
+    fn payload(&mut self, payload: &'g AttributePayload) -> u32 {
+        let loc = match payload {
+            AttributePayload::Deprecated {
+                reason: Err(loc), ..
+            } => self.loc(*loc),
+            AttributePayload::SemanticString(payload) => match payload.semantic {
+                Err(loc) => self.loc(loc),
+                Ok(_) => NONE,
+            },
+            _ => NONE,
+        };
+        self.w.attribute_payload(payload, loc)
     }
 
     /// O(attributes and payloads): one contiguous range of attribute rows.
     fn attributes(&mut self, attributes: &'g [Attribute]) -> Range {
-        let start = self.rows.attributes.len() as u32;
+        let start = self.w.rows.attributes.len() as u32;
         for attribute in attributes {
             let row = AttributeRow {
-                name: self.string(&attribute.attr_name.txt),
-                payload: self.attribute_payload(&attribute.attr_payload),
+                name: self.w.string(&attribute.attr_name.txt),
+                payload: self.payload(&attribute.attr_payload),
                 name_loc: self.loc(attribute.attr_name.loc),
                 loc: self.loc(attribute.attr_loc),
             };
-            self.rows.attributes.push(row);
+            self.w.rows.attributes.push(row);
         }
-        tail(self.rows.attributes.len(), start)
-    }
-
-    /// O(payload size).
-    fn attribute_payload(&mut self, payload: &'g AttributePayload) -> u32 {
-        let row = match payload {
-            AttributePayload::Empty => AttributePayloadRow::Empty,
-            AttributePayload::Str(text) => AttributePayloadRow::Str(self.string(text)),
-            AttributePayload::Int(value) => AttributePayloadRow::Int(*value),
-            AttributePayload::IntLiteral(text) => {
-                AttributePayloadRow::IntLiteral(self.string(text))
-            }
-            AttributePayload::Float(text) => AttributePayloadRow::Float(self.string(text)),
-            AttributePayload::BigInt(text) => AttributePayloadRow::BigInt(self.string(text)),
-            AttributePayload::Bool(value) => AttributePayloadRow::Bool(*value),
-            AttributePayload::Ident(text) => AttributePayloadRow::Ident(self.string(text)),
-            AttributePayload::Deprecated {
-                reason,
-                can_be_automigrated,
-                migrate,
-                migrate_in_pipe_chain,
-            } => {
-                let reason = match reason {
-                    Ok(None) => SemanticStringValue::Missing,
-                    Ok(Some(text)) => SemanticStringValue::Valid(self.string(text)),
-                    Err(loc) => SemanticStringValue::Invalid(self.loc(*loc)),
-                };
-                let row = DeprecatedRow {
-                    reason,
-                    migrate: self.fragment(migrate.as_ref()),
-                    migrate_in_pipe_chain: self.fragment(migrate_in_pipe_chain.as_ref()),
-                    can_be_automigrated: *can_be_automigrated,
-                };
-                AttributePayloadRow::Deprecated(push(&mut self.rows.deprecations, row))
-            }
-            AttributePayload::Structure(pairs) => {
-                AttributePayloadRow::Structure(self.string_pairs(pairs))
-            }
-            AttributePayload::SemanticString(payload) => {
-                let value = match &payload.semantic {
-                    Ok(text) => SemanticStringValue::Valid(self.string(text)),
-                    Err(loc) => SemanticStringValue::Invalid(self.loc(*loc)),
-                };
-                let row = SemanticStringRow {
-                    value,
-                    braces: payload.braces,
-                    template: payload.template,
-                };
-                AttributePayloadRow::SemanticString(push(&mut self.rows.semantic_strings, row))
-            }
-            AttributePayload::StrTuple(texts) => {
-                AttributePayloadRow::StrTuple(self.string_list(texts))
-            }
-        };
-        push(&mut self.rows.attribute_payloads, row)
-    }
-
-    /// O(fragment bytes); NONE for none.
-    fn fragment(&mut self, fragment: Option<&'g MarshalFragment>) -> u32 {
-        let Some(fragment) = fragment else {
-            return NONE;
-        };
-        let start = u32::try_from(self.rows.bytes.len()).expect("segment byte limit");
-        self.rows.bytes.extend_from_slice(&fragment.bytes);
-        let row = MarshalFragmentRow {
-            bytes: tail(self.rows.bytes.len(), start),
-            objects: fragment.objects,
-            size_32: fragment.size_32,
-            size_64: fragment.size_64,
-        };
-        push(&mut self.rows.marshal_fragments, row)
+        tail(self.w.rows.attributes.len(), start)
     }
 
     /// O(the primitive's FFI description).
@@ -1756,18 +1425,18 @@ impl<'g> Convert<'g> {
             }
         };
         let row = PrimitiveRow {
-            name: self.string(&primitive.prim_name),
+            name: self.w.string(&primitive.prim_name),
             arity: primitive.prim_arity,
             kind,
             native_float: primitive.prim_native_float,
             from_constructor: primitive.prim_from_constructor,
         };
-        push(&mut self.rows.primitives, row)
+        push(&mut self.w.rows.primitives, row)
     }
 
     /// O(parameters and their descriptions).
     fn ffi(&mut self, external: &'g ffi::ExternalFfi) -> u32 {
-        let start = self.rows.ffi_params.len() as u32;
+        let start = self.w.rows.ffi_params.len() as u32;
         let row = match external {
             ffi::ExternalFfi::FfiBs(params, return_wrapper, declaration) => {
                 for param in params {
@@ -1779,9 +1448,9 @@ impl<'g> Convert<'g> {
                             ffi::LabelNoname::ArgOptional => FfiLabelRow::Optional,
                         },
                     };
-                    self.rows.ffi_params.push(row);
+                    self.w.rows.ffi_params.push(row);
                 }
-                let params = tail(self.rows.ffi_params.len(), start);
+                let params = tail(self.w.rows.ffi_params.len(), start);
                 FfiRow::Call {
                     params,
                     declaration: self.external_declaration(declaration),
@@ -1800,13 +1469,13 @@ impl<'g> Convert<'g> {
                     let label = match &param.obj_arg_label {
                         ffi::Label::ObjEmpty => FfiLabelRow::ObjectEmpty,
                         ffi::Label::ObjLabel { name } => {
-                            FfiLabelRow::ObjectLabel(self.string(name))
+                            FfiLabelRow::ObjectLabel(self.w.string(name))
                         }
                         ffi::Label::ObjOptional {
                             name,
                             for_sure_no_nested_option,
                         } => FfiLabelRow::ObjectOptional {
-                            name: self.string(name),
+                            name: self.w.string(name),
                             no_nested_option: *for_sure_no_nested_option,
                         },
                     };
@@ -1814,62 +1483,62 @@ impl<'g> Convert<'g> {
                         attribute: self.ffi_attribute(&param.obj_arg_type),
                         label,
                     };
-                    self.rows.ffi_params.push(row);
+                    self.w.rows.ffi_params.push(row);
                 }
-                FfiRow::Object(tail(self.rows.ffi_params.len(), start))
+                FfiRow::Object(tail(self.w.rows.ffi_params.len(), start))
             }
         };
-        push(&mut self.rows.ffi, row)
+        push(&mut self.w.rows.ffi, row)
     }
 
     /// O(the description's pairs).
     fn ffi_attribute(&mut self, attribute: &'g ffi::Attr) -> u32 {
         let row = match attribute {
             ffi::Attr::PolyVarString { descr } => {
-                FfiAttributeRow::PolyVarString(self.string_pairs(descr))
+                FfiAttributeRow::PolyVarString(self.w.string_pairs(descr))
             }
             ffi::Attr::PolyVar { descr } => FfiAttributeRow::PolyVar(match descr {
                 Some(descr) => {
-                    let range = self.string_pairs(descr);
-                    push(&mut self.rows.ranges, range)
+                    let range = self.w.string_pairs(descr);
+                    push(&mut self.w.rows.ranges, range)
                 }
                 None => NONE,
             }),
             ffi::Attr::Int(cases) => {
-                let start = self.rows.string_int_pairs.len() as u32;
+                let start = self.w.rows.string_int_pairs.len() as u32;
                 for (name, value) in cases {
                     let row = StringIntPair {
-                        name: self.string(name),
+                        name: self.w.string(name),
                         value: *value,
                     };
-                    self.rows.string_int_pairs.push(row);
+                    self.w.rows.string_int_pairs.push(row);
                 }
-                FfiAttributeRow::Int(tail(self.rows.string_int_pairs.len(), start))
+                FfiAttributeRow::Int(tail(self.w.rows.string_int_pairs.len(), start))
             }
             ffi::Attr::ArgCst(constant) => {
                 let row = match constant {
                     ffi::Cst::ArgIntLit(value) => ConstantArgumentRow::Int(*value),
-                    ffi::Cst::ArgStringLit(text) => ConstantArgumentRow::String(self.string(text)),
-                    ffi::Cst::ArgJsonLit(text) => ConstantArgumentRow::Json(self.string(text)),
+                    ffi::Cst::ArgStringLit(text) => ConstantArgumentRow::String(self.w.string(text)),
+                    ffi::Cst::ArgJsonLit(text) => ConstantArgumentRow::Json(self.w.string(text)),
                 };
-                FfiAttributeRow::Constant(push(&mut self.rows.constant_arguments, row))
+                FfiAttributeRow::Constant(push(&mut self.w.rows.constant_arguments, row))
             }
             ffi::Attr::ExternUnit => FfiAttributeRow::Unit,
             ffi::Attr::Nothing => FfiAttributeRow::Nothing,
             ffi::Attr::Ignore => FfiAttributeRow::Ignore,
             ffi::Attr::Unwrap => FfiAttributeRow::Unwrap,
         };
-        push(&mut self.rows.ffi_attributes, row)
+        push(&mut self.w.rows.ffi_attributes, row)
     }
 
     /// O(scopes and import attributes).
     fn external_declaration(&mut self, declaration: &'g ffi::ExternalDecl) -> u32 {
         let kind = match &declaration.kind {
-            ffi::DeclKind::DeclVal { name } => ExternalKindRow::Value(self.string(name)),
-            ffi::DeclKind::DeclSend { name } => ExternalKindRow::Send(self.string(name)),
-            ffi::DeclKind::DeclNew { name } => ExternalKindRow::New(self.string(name)),
-            ffi::DeclKind::DeclGet { name } => ExternalKindRow::Get(self.string(name)),
-            ffi::DeclKind::DeclSet { name } => ExternalKindRow::Set(self.string(name)),
+            ffi::DeclKind::DeclVal { name } => ExternalKindRow::Value(self.w.string(name)),
+            ffi::DeclKind::DeclSend { name } => ExternalKindRow::Send(self.w.string(name)),
+            ffi::DeclKind::DeclNew { name } => ExternalKindRow::New(self.w.string(name)),
+            ffi::DeclKind::DeclGet { name } => ExternalKindRow::Get(self.w.string(name)),
+            ffi::DeclKind::DeclSet { name } => ExternalKindRow::Set(self.w.string(name)),
             ffi::DeclKind::DeclGetIndex => ExternalKindRow::GetIndex,
             ffi::DeclKind::DeclSetIndex => ExternalKindRow::SetIndex,
         };
@@ -1879,45 +1548,45 @@ impl<'g> Convert<'g> {
             Some(ffi::ModuleSource::ModuleNamed(module)) => {
                 let import_attributes = match &module.import_attributes {
                     Some(pairs) => {
-                        let range = self.string_pairs(pairs);
-                        push(&mut self.rows.ranges, range)
+                        let range = self.w.string_pairs(pairs);
+                        push(&mut self.w.rows.ranges, range)
                     }
                     None => NONE,
                 };
                 let row = ExternalModuleRow {
-                    bundle: self.string(&module.bundle),
+                    bundle: self.w.string(&module.bundle),
                     binding_hint: match &module.module_bind_name {
-                        ffi::ModuleBindName::PhintName(name) => self.string(name),
+                        ffi::ModuleBindName::PhintName(name) => self.w.string(name),
                         ffi::ModuleBindName::PhintNothing => NONE,
                     },
                     import_attributes,
                 };
-                ModuleSourceRow::Named(push(&mut self.rows.external_modules, row))
+                ModuleSourceRow::Named(push(&mut self.w.rows.external_modules, row))
             }
         };
         let row = ExternalDeclRow {
             kind,
             module,
-            scopes: self.string_list(&declaration.scopes),
+            scopes: self.w.string_list(&declaration.scopes),
             effective_arity: declaration.effective_arity,
             variadic: declaration.variadic,
         };
-        push(&mut self.rows.external_declarations, row)
+        push(&mut self.w.rows.external_declarations, row)
     }
 
     /// O(1).
     fn inline_constant(&mut self, constant: &'g ffi::InlineConst) -> u32 {
         let row = match constant {
-            ffi::InlineConst::ConstString(text) => InlineConstantRow::String(self.string(text)),
+            ffi::InlineConst::ConstString(text) => InlineConstantRow::String(self.w.string(text)),
             ffi::InlineConst::ConstBool(value) => InlineConstantRow::Bool(*value),
             ffi::InlineConst::ConstInt(value) => InlineConstantRow::Int(*value),
             ffi::InlineConst::ConstBigint { positive, digits } => InlineConstantRow::Bigint {
                 positive: *positive,
-                digits: self.string(digits),
+                digits: self.w.string(digits),
             },
-            ffi::InlineConst::ConstFloat(text) => InlineConstantRow::Float(self.string(text)),
+            ffi::InlineConst::ConstFloat(text) => InlineConstantRow::Float(self.w.string(text)),
         };
-        push(&mut self.rows.inline_constants, row)
+        push(&mut self.w.rows.inline_constants, row)
     }
 }
 
@@ -1935,6 +1604,7 @@ mod tests {
     use super::*;
     use crate::ident::IdentFlags;
     use crate::tc::steps;
+    use crate::tc::template::RELATIVE;
     use crate::types::decl_loc::DeclLocTable;
     use crate::types::shared_store::{SharedGraphParts, SharedGraphPayloads};
     use crate::types::type_expr::TypeRefList;
@@ -1946,7 +1616,6 @@ mod tests {
         assert_eq!(std::mem::size_of::<LidStep<'static>>(), 16);
         assert_eq!(std::mem::size_of::<Binder>(), 8);
         assert_eq!(std::mem::size_of::<(u32, u32)>(), 8);
-        assert_eq!(std::mem::size_of::<Export>(), 20);
     }
 
     fn value(name: &str, stamp: i32, ty: usize) -> SignatureItem {
@@ -2232,8 +1901,8 @@ external \"==": ('a, 'a) => bool = "%equal"
             assert!(Arc::ptr_eq(segment, &results[0].0));
             assert!(Arc::ptr_eq(restored, &results[0].1));
         }
-        check_published(&used).expect("cached conversions match the old text");
-        check_published(&used).expect("repeated requests reuse both conversions");
+        check_published(&used, None).expect("cached conversions match the old text");
+        check_published(&used, None).expect("repeated requests reuse both conversions");
         assert_eq!(world.conversion_counts(&used), [1, 1]);
         assert_eq!(world.conversion_counts(&unused), [0, 0]);
     }
@@ -2292,8 +1961,8 @@ external \"==": ('a, 'a) => bool = "%equal"
             StrIdx::from_raw(9),
         );
         let last = convert.longident(&lid);
-        assert_eq!(convert.rows.longidents[0], LongidentRow::Unresolved(7));
-        assert_eq!(convert.rows.longidents[last as usize],
+        assert_eq!(convert.w.rows.longidents[0], LongidentRow::Unresolved(7));
+        assert_eq!(convert.w.rows.longidents[last as usize],
             LongidentRow::UnresolvedDot { parent: 0, raw: 9 });
     }
 
@@ -2308,11 +1977,11 @@ external \"==": ('a, 'a) => bool = "%equal"
                 stamp as u32,
             );
             let path = convert.declared_path(None, bound);
-            assert_eq!(convert.rows.paths[path as usize], PathRow::Ident(bound));
+            assert_eq!(convert.w.rows.paths[path as usize], PathRow::Ident(bound));
             convert.ident(Ident::new("renamed", stamp, IdentFlags::NONE), NONE);
         }
         convert.resolve_scopes();
-        for (index, pair) in convert.rows.identifiers.chunks_exact(2).enumerate() {
+        for (index, pair) in convert.w.rows.identifiers.chunks_exact(2).enumerate() {
             assert_eq!(pair[0].scope, index as u32 + 1);
             assert_eq!(pair[1].scope, pair[0].scope);
         }
@@ -2441,7 +2110,7 @@ module Nested = {
             None,
         )
         .expect("compiles");
-        check_published(&result.pers_struct.expect("published signature"))
+        check_published(&result.pers_struct.expect("published signature"), None)
             .expect("constraint parameter names match");
     }
 
@@ -2471,7 +2140,7 @@ module Nested = {
                 None,
             )
             .expect("compiles");
-            if let Err(error) = check_published(&result.pers_struct.expect("published signature")) {
+            if let Err(error) = check_published(&result.pers_struct.expect("published signature"), None) {
                 mismatches.push(format!("{source}: {error}"));
             }
         }
@@ -2505,7 +2174,7 @@ module Nested = {
         )
         .expect("compiles");
         let unit = result.pers_struct.expect("published signature");
-        check_published(&unit).expect("both printers agree");
+        check_published(&unit, None).expect("both printers agree");
         let ctx = crate::types::context::TypeContext::new(std::sync::Arc::new(
             crate::context::IdGenerator::new(),
         ));
@@ -2535,7 +2204,7 @@ module Nested = {
         )
         .expect("compiles");
         let unit = result.pers_struct.expect("the published signature");
-        check_published(&unit).expect("independent canonical parity");
+        check_published(&unit, None).expect("independent canonical parity");
         unit.with_shared_graph(|published| {
             let segment = from_old(Input {
                 graph: &published.graph,

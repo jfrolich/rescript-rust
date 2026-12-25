@@ -2266,7 +2266,7 @@ mod tests {
 #[cfg(test)]
 mod constructor_tests {
     use super::*;
-    use crate::lambda::{ApplyStatus, SwitchDispatch};
+    use crate::lambda::{SwitchDispatch};
     use crate::name::Name;
     fn leaf(b: &mut Bir) -> NodeId {
         b.new_node(View::JNull, 0)
@@ -2331,7 +2331,6 @@ mod constructor_tests {
             let args = [leaf(&mut b), leaf(&mut b)];
             let info = b.apply_info(crate::lambda::ApInfo {
                 loc: LamLoc::NONE,
-                status: ApplyStatus::Na,
             });
             b.new_node(
                 View::Apply {

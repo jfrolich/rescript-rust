@@ -806,78 +806,18 @@ pub struct Attribute {
     pub attr_loc: DeclLoc,
 }
 
-/// Attribute payload.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum AttributePayload {
-    /// Empty payload
-    Empty,
-    /// String payload
-    Str(String),
-    /// Integer payload
-    Int(i64),
-    /// Unparsed integer payload from source attributes.
-    IntLiteral(String),
-    /// Float payload
-    Float(String),
-    /// BigInt payload
-    BigInt(String),
-    /// Boolean payload
-    Bool(bool),
-    /// Identifier payload
-    Ident(String),
-    /// Record-form `@deprecated({reason, migrate})` payload with optional
-    /// migration metadata (the plain string form is `Str`).
-    Deprecated {
-        /// The first `reason` field that is a semantic string
-        /// (builtin_attributes.ml:72-78 `List.find_map`): `Ok(None)` when
-        /// there is none, which `deprecated_of_attrs_with_migrate` reads as
-        /// not deprecated; `Err` the location of a template with an invalid
-        /// escape met first, where reading it raises.
-        reason: Result<Option<String>, DeclLoc>,
-        /// Whether the migration can be applied automatically.
-        can_be_automigrated: bool,
-        /// The `migrate` template expression, marshalled in the current
-        /// parsetree layout (`Cmt_utils.deprecated_used.migration_template`).
-        migrate: Option<crate::binary_ast::marshal::MarshalFragment>,
-        /// The `migrateInPipeChain` template expression, marshalled likewise.
-        migrate_in_pipe_chain: Option<crate::binary_ast::marshal::MarshalFragment>,
-    },
-    /// Structure payload (list of string pairs)
-    Structure(Vec<(String, String)>),
-    /// A string payload that is not a bare string constant but that
-    /// `Ast_payload.semantic_string_of_payload` reads: one in braces, or a
-    /// backquoted string without interpolation.
-    SemanticString(Box<SemanticStringPayload>),
-    /// A tuple of string constants, such as the `("./module", "Name")` of
-    /// `@genType.import`, which genType reads back from a stored signature
-    /// (compiler/gentype/annotation.ml:136-148).
-    StrTuple(Vec<String>),
-}
+/// Attribute payload of a declaration.
+pub type AttributePayload = crate::attribute_payload::AttributePayload<DeclLoc>;
+/// See [`crate::attribute_payload::SemanticStringPayload`].
+pub type SemanticStringPayload = crate::attribute_payload::SemanticStringPayload<DeclLoc>;
 
-/// The expression of an [`AttributePayload::SemanticString`]: `braces`
-/// `Pexp_braces` around a string constant, or around `Pexp_template
-/// {source_segments = [_]; values = []}` when `template`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SemanticStringPayload {
-    /// `Ast_payload.semantic_string_of_expression`: what JavaScript
-    /// evaluates the string to; or, for a backquoted string with an invalid
-    /// escape (only a PPX makes one: the parser rejects them), the
-    /// template's `pexp_loc`, where reading it raises "Invalid string escape
-    /// sequence" (compiler/ml/ast_payload.ml:39-51).
-    pub semantic: Result<String, DeclLoc>,
-    /// The `Pexp_braces` around it.
-    pub braces: u32,
-    /// A backquoted string rather than a string constant.
-    pub template: bool,
-}
-
-impl AttributePayload {
+impl<L: Copy> crate::attribute_payload::AttributePayload<L> {
     /// `Ast_payload.semantic_string_of_payload`; `Err` is the location of
     /// a template it raises on.
-    pub fn semantic_string(&self) -> Result<Option<&str>, DeclLoc> {
+    pub fn semantic_string(&self) -> Result<Option<&str>, L> {
         match self {
-            AttributePayload::Str(semantic) => Ok(Some(semantic)),
-            AttributePayload::SemanticString(payload) => match &payload.semantic {
+            Self::Str(semantic) => Ok(Some(semantic)),
+            Self::SemanticString(payload) => match &payload.semantic {
                 Ok(semantic) => Ok(Some(semantic)),
                 Err(loc) => Err(*loc),
             },
@@ -887,10 +827,10 @@ impl AttributePayload {
 
     /// The location of the template a [`Self::SemanticString`] payload
     /// failed to decode, or a record-form `@deprecated`'s `reason`.
-    pub fn invalid_escape_loc_mut(&mut self) -> Option<&mut DeclLoc> {
+    pub fn invalid_escape_loc_mut(&mut self) -> Option<&mut L> {
         match self {
-            AttributePayload::SemanticString(payload) => payload.semantic.as_mut().err(),
-            AttributePayload::Deprecated { reason, .. } => reason.as_mut().err(),
+            Self::SemanticString(payload) => payload.semantic.as_mut().err(),
+            Self::Deprecated { reason, .. } => reason.as_mut().err(),
             _ => None,
         }
     }
@@ -899,7 +839,7 @@ impl AttributePayload {
     /// of a `@deprecated` payload, as `deprecated_of_attrs` reads it: the
     /// semantic string, or `""` (the record form included); `Err` where
     /// `string_of_payload` raises.
-    pub fn deprecated_string_of_opt_payload(&self) -> Result<&str, DeclLoc> {
+    pub fn deprecated_string_of_opt_payload(&self) -> Result<&str, L> {
         Ok(self.semantic_string()?.unwrap_or(""))
     }
 
@@ -907,9 +847,9 @@ impl AttributePayload {
     /// (builtin_attributes.ml:68-112) of a `@deprecated` payload: the reason
     /// and whether a migration template makes it automigratable, `None` for
     /// a record without a `reason`; `Err` where a reader raises.
-    pub fn deprecated_with_migrate(&self) -> Result<Option<(&str, bool)>, DeclLoc> {
+    pub fn deprecated_with_migrate(&self) -> Result<Option<(&str, bool)>, L> {
         match self {
-            AttributePayload::Deprecated {
+            Self::Deprecated {
                 reason,
                 can_be_automigrated,
                 ..
@@ -1165,7 +1105,9 @@ pub(crate) fn read_ocaml_int(s: &str) -> Option<(bool, u32, u64)> {
     for &byte in digits {
         if byte != b'_' {
             let digit = char::from(byte).to_digit(base)?;
-            magnitude = magnitude.checked_mul(base.into())?.checked_add(digit.into())?;
+            magnitude = magnitude
+                .checked_mul(base.into())?
+                .checked_add(digit.into())?;
         }
     }
     Some((negative, base, magnitude))
@@ -1227,10 +1169,19 @@ mod tests {
     #[test]
     fn parse_ocaml_int_literal_has_63_bits() {
         assert_eq!(parse_ocaml_int_literal("0xFFFF_FFFF"), Some(0xFFFF_FFFF));
-        assert_eq!(parse_ocaml_int_literal("4611686018427387903"), Some((1 << 62) - 1));
+        assert_eq!(
+            parse_ocaml_int_literal("4611686018427387903"),
+            Some((1 << 62) - 1)
+        );
         assert_eq!(parse_ocaml_int_literal("4611686018427387904"), None);
-        assert_eq!(parse_ocaml_int_literal("-4611686018427387904"), Some(-(1 << 62)));
-        assert_eq!(parse_ocaml_int_literal("0x4000000000000000"), Some(-(1 << 62)));
+        assert_eq!(
+            parse_ocaml_int_literal("-4611686018427387904"),
+            Some(-(1 << 62))
+        );
+        assert_eq!(
+            parse_ocaml_int_literal("0x4000000000000000"),
+            Some(-(1 << 62))
+        );
         assert_eq!(parse_ocaml_int_literal("0x7FFF_FFFF_FFFF_FFFF"), Some(-1));
         assert_eq!(parse_ocaml_int_literal("-0x7FFFFFFFFFFFFFFF"), Some(1));
         assert_eq!(parse_ocaml_int_literal("0x8000000000000000"), None);
@@ -1262,7 +1213,9 @@ mod tests {
 
     #[test]
     fn parse_ocaml_int_literal_needs_a_digit_before_a_separator() {
-        for literal in ["0x_10", "-0x_10", "0b_1", "0o_7", "_1", "-_1", "0x", "0b2", "0o8", ""] {
+        for literal in [
+            "0x_10", "-0x_10", "0b_1", "0o_7", "_1", "-_1", "0x", "0b2", "0o8", "",
+        ] {
             assert_eq!(parse_ocaml_int_literal(literal), None, "{literal}");
         }
         assert_eq!(parse_ocaml_int_literal("0x1_0_"), Some(16));

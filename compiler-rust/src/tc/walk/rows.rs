@@ -2,7 +2,7 @@
 //! own index (CHECKER_REWRITE.md 10.22, decision 80).
 
 use super::super::graph::{NONE, Ty};
-use crate::parse_arena::{ExprIdx, PatIdx, SHARED_EXPRESSION_BASE};
+use crate::parse_arena::{ExprIdx, ParseArena, PatIdx, SHARED_EXPRESSION_BASE};
 
 /// The row of an expression: 12 bytes, written once when the node is left. A
 /// node that is typed twice writes it twice.
@@ -67,7 +67,7 @@ pub const OMITTED: u32 = NONE;
 /// The rows of a unit. Read by nobody when the unit is refused or declined.
 #[derive(Default)]
 pub struct Rows {
-    /// By `ExprIdx`, up to the last node that was left.
+    /// By `ExprIdx`; [`NO_EXPR`] for a node that was not left.
     pub exprs: Vec<ExprRow>,
     /// By slot, of the expressions a rewrite made
     /// (`ParseArena::push_shared_expr`), whose indices start at 2^31.
@@ -82,6 +82,16 @@ pub struct Rows {
 }
 
 impl Rows {
+    /// Rows for the expressions and patterns of `arena`, before the first `let`
+    /// of a unit: one fill of 12 bytes a node, so that none is a push. A node
+    /// that is made while the unit is checked gets its row when it is left.
+    pub fn begin(&mut self, arena: &ParseArena) {
+        if self.exprs.is_empty() {
+            self.exprs.resize(arena.expression_count(), NO_EXPR);
+            self.pats.resize(arena.pattern_count(), NO_PAT);
+        }
+    }
+
     /// Amortized O(1), no step: one store of 12 bytes.
     #[inline]
     pub fn set_expr(&mut self, node: ExprIdx, row: ExprRow) {
@@ -102,6 +112,14 @@ impl Rows {
             rows.resize(at + 1, NO_EXPR);
         }
         rows[at] = row;
+    }
+
+    /// The row of a node that was left. O(1).
+    pub fn expr(&self, node: ExprIdx) -> ExprRow {
+        match node.0.checked_sub(SHARED_EXPRESSION_BASE) {
+            Some(slot) => self.shared[slot as usize],
+            None => self.exprs[node.0 as usize],
+        }
     }
 
     /// Amortized O(1), no step.

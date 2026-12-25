@@ -314,7 +314,7 @@ fn translate_fixed_row_type_declaration<'a>(
                 let (right, _) = transl_type(tctx, env, arena.get_core_type(*right))?;
                 constraints.push((left, right, *loc));
             }
-            unify_type_declaration_constraints(tctx, &constraints)?;
+            unify_type_declaration_constraints(tctx, env, &constraints)?;
             Ok((typ_params, internal_type_params))
         },
     );
@@ -609,6 +609,7 @@ fn lookup_rebind_constructor<'a>(
 /// with the instanced record type's. The caller generalizes them.
 fn rebind_constructor_arguments(
     tctx: &mut TypeCheckContext<'_>,
+    env: &Env,
     desc: &crate::types::decl::ConstructorDescription,
     inst_args: &[TypeExprRef],
 ) -> crate::types::ConstructorArguments {
@@ -626,7 +627,9 @@ fn rebind_constructor_arguments(
         // escape; neither can happen for a well-formed inline record.
         debug_assert_eq!(decl.type_params.len(), tl.len());
         for (param, ty) in decl.type_params.iter().zip(tl.iter()) {
-            let unified = crate::types::ctype::unify(ctx, &mut tctx.unify_state, *param, *ty);
+            let unified = tctx.unify_state.in_env(env, |state| {
+                crate::types::ctype::unify(ctx, state, *param, *ty)
+            });
             debug_assert!(unified.is_ok(), "rebinding inline record parameters failed");
         }
         if let crate::types::TypeKind::TypeRecord(labels, _) = decl.type_kind {
@@ -686,144 +689,14 @@ fn parser_private_to_type_private(
     }
 }
 
-/// A payload expression that `Ast_payload.semantic_string_of_expression`
-/// reads (compiler/ml/ast_payload.ml:39-51) other than a bare string
-/// constant: braces around a string, or a backquoted string without
-/// interpolation.
-fn semantic_string_payload(
-    arena: &ParseArena,
-    ctx: &crate::types::context::TypeContext,
-    expr: &crate::parser::ast::Expression,
-) -> Option<crate::types::decl::SemanticStringPayload> {
-    let mut braces = 0;
-    let mut inner = expr;
-    while let crate::parser::ast::ExpressionDesc::Pexp_braces(b) = &inner.pexp_desc {
-        braces += 1;
-        inner = arena.get_expanded_expr(b.expr);
-    }
-    let template = matches!(
-        inner.pexp_desc,
-        crate::parser::ast::ExpressionDesc::Pexp_template(_)
-    );
-    if braces == 0 && !template {
-        return None;
-    }
-    // The parser rejects an invalid escape, but a PPX's template reaches
-    // here undecoded; readers raise on it.
-    let semantic = match crate::ast_payload::semantic_string_of_expression(arena, inner) {
-        Ok(semantic) => Ok(semantic?),
-        Err(error) => Err(ctx.intern_ast_loc(arena, error.loc)),
-    };
-    Some(crate::types::decl::SemanticStringPayload {
-        semantic,
-        braces,
-        template,
-    })
-}
-
 fn parser_attr_to_decl_attr(
     arena: &ParseArena,
     ctx: &crate::types::context::TypeContext,
     attr: &ParsedAttribute,
 ) -> crate::types::decl::Attribute {
-    let (name, payload) = attr;
-    let attr_name = arena.get_string(name.txt);
-    let attr_payload = match payload {
-        ParsedPayload::PStr(items) => {
-            if attr_name == "deprecated"
-                && let Some(payload) = parser_deprecated_payload_to_decl_payload(arena, ctx, items)
-            {
-                let loc = ctx.intern_ast_loc(arena, name.loc);
-                return crate::types::decl::Attribute {
-                    attr_name: crate::types::asttypes::Located {
-                        txt: attr_name.to_string(),
-                        loc,
-                    },
-                    attr_payload: payload,
-                    attr_loc: loc,
-                };
-            }
-            // OCaml's Lambda.find_name: extract string from @as("name") payloads.
-            // PStr with a single Pstr_eval(Pexp_constant(String(value, _)), _) → Str(value)
-            if let [item] = items.as_slice() {
-                if let crate::parser::ast::StructureItemDesc::Pstr_eval(eval_box) = &item.pstr_desc
-                {
-                    let (expr_idx, _attrs) = eval_box.as_ref();
-                    let expr = arena.get_expanded_expr(*expr_idx);
-                    if let Some(payload) = semantic_string_payload(arena, ctx, expr) {
-                        crate::types::decl::AttributePayload::SemanticString(Box::new(payload))
-                    } else if let crate::parser::ast::ExpressionDesc::Pexp_constant(c) =
-                        &expr.pexp_desc
-                    {
-                        match c {
-                            crate::parser::ast::Constant::String(value) => {
-                                crate::types::decl::AttributePayload::Str(
-                                    value.semantic(arena).to_string(),
-                                )
-                            }
-                            crate::parser::ast::Constant::Integer(value, suffix) => match suffix {
-                                Some('n') => crate::types::decl::AttributePayload::BigInt(
-                                    arena.get_string(*value).to_string(),
-                                ),
-                                Some(_) => crate::types::decl::AttributePayload::Structure(vec![]),
-                                None => crate::types::decl::AttributePayload::IntLiteral(
-                                    arena.get_string(*value).to_string(),
-                                ),
-                            },
-                            crate::parser::ast::Constant::Float(value, _) => {
-                                crate::types::decl::AttributePayload::Float(
-                                    arena.get_string(*value).to_string(),
-                                )
-                            }
-                            _ => crate::types::decl::AttributePayload::Structure(vec![]),
-                        }
-                    } else if let crate::parser::ast::ExpressionDesc::Pexp_ident(lid) =
-                        &expr.pexp_desc
-                    {
-                        // @as(undefined), @as(null) — identifier payloads
-                        let name = arena.lident_last(lid.txt);
-                        match name {
-                            "true" => crate::types::decl::AttributePayload::Bool(true),
-                            "false" => crate::types::decl::AttributePayload::Bool(false),
-                            _ => crate::types::decl::AttributePayload::Ident(name.to_string()),
-                        }
-                    } else if let crate::parser::ast::ExpressionDesc::Pexp_tuple(elements) =
-                        &expr.pexp_desc
-                        && let Some(strings) = arena
-                            .expr_list(*elements)
-                            .iter()
-                            .map(|element| match &arena.get_expanded_expr(*element).pexp_desc {
-                                crate::parser::ast::ExpressionDesc::Pexp_constant(
-                                    crate::parser::ast::Constant::String(value),
-                                ) => Some(value.semantic(arena).to_string()),
-                                _ => None,
-                            })
-                            .collect::<Option<Vec<_>>>()
-                    {
-                        crate::types::decl::AttributePayload::StrTuple(strings)
-                    } else if let crate::parser::ast::ExpressionDesc::Pexp_construct(lid, args) =
-                        &expr.pexp_desc
-                        && args.txt.is_empty()
-                    {
-                        match arena.lident_last(lid.txt) {
-                            "true" => crate::types::decl::AttributePayload::Bool(true),
-                            "false" => crate::types::decl::AttributePayload::Bool(false),
-                            _ => crate::types::decl::AttributePayload::Structure(vec![]),
-                        }
-                    } else {
-                        crate::types::decl::AttributePayload::Structure(vec![])
-                    }
-                } else {
-                    crate::types::decl::AttributePayload::Structure(vec![])
-                }
-            } else {
-                crate::types::decl::AttributePayload::Structure(vec![])
-            }
-        }
-        ParsedPayload::PSig(_) => crate::types::decl::AttributePayload::Structure(vec![]),
-        ParsedPayload::PTyp(_) => crate::types::decl::AttributePayload::Ident("<core_type>".into()),
-        ParsedPayload::PPat(_) => crate::types::decl::AttributePayload::Ident("<pattern>".into()),
-    };
+    let attr_payload =
+        crate::attribute_payload::read(arena, attr, |loc| ctx.intern_ast_loc(arena, loc));
+    let (name, _) = attr;
     let loc = ctx.intern_ast_loc(arena, name.loc);
     crate::types::decl::Attribute {
         attr_name: crate::types::asttypes::Located {
@@ -1068,79 +941,6 @@ pub(crate) fn deprecated_of_sig(
         }
     }
     Ok(None)
-}
-
-fn parser_deprecated_payload_to_decl_payload(
-    arena: &ParseArena,
-    ctx: &crate::types::context::TypeContext,
-    items: &[ParsedStructureItem],
-) -> Option<crate::types::decl::AttributePayload> {
-    let [item] = items else {
-        return None;
-    };
-    let ParsedStructureItemDesc::Pstr_eval(eval_box) = &item.pstr_desc else {
-        return None;
-    };
-    let (expr_idx, _attrs) = eval_box.as_ref();
-    // builtin_attributes.ml: `Ast_payload.unwrap_payload_expression payload`.
-    let expr = crate::ast_payload::unwrap_braces(arena, arena.get_expanded_expr(*expr_idx));
-
-    // The plain `string_of_payload` form (builtin_attributes.ml
-    // `string_of_payload`); `Deprecated` is kept for the record form. A
-    // template that does not decode is left to the general payload, a
-    // `SemanticString` keeping the location its readers raise at.
-    match crate::ast_payload::semantic_string_of_expression(arena, expr) {
-        Ok(Some(reason)) => return Some(crate::types::decl::AttributePayload::Str(reason)),
-        Ok(None) => {}
-        Err(_) => return None,
-    }
-    match &expr.pexp_desc {
-        crate::parser::ast::ExpressionDesc::Pexp_constant(_) => None,
-        crate::parser::ast::ExpressionDesc::Pexp_record(record) => {
-            let fields = arena.expr_field_list(record.0);
-            let mut reason = Ok(None);
-            let mut can_be_automigrated = false;
-            let mut migrate = None;
-            let mut migrate_in_pipe_chain = None;
-            // builtin_attributes.ml:82-124 `deprecated_of_attrs_with_migrate`
-            // keeps the template expressions for `Cmt_utils.deprecated_used`.
-            let marshal_template = |expr_idx| {
-                let mut writer = crate::binary_ast::MarshalWriter::new();
-                writer.set_arena(arena);
-                crate::binary_ast::Marshal::marshal(arena.get_expanded_expr(expr_idx), &mut writer);
-                writer.fragment()
-            };
-            for field in fields {
-                // builtin_attributes.ml:75-96 match `Lident` field names.
-                let is_field = |name| arena.is_lident(field.lid.txt, name);
-                if is_field("reason") && matches!(reason, Ok(None)) {
-                    // builtin_attributes.ml:72-78: the first `reason` field
-                    // that is a string; reading one raises on a template
-                    // with an invalid escape.
-                    let field_expr = arena.get_expanded_expr(field.expr);
-                    reason = crate::ast_payload::semantic_string_of_expression(arena, field_expr)
-                        .map_err(|error| ctx.intern_ast_loc(arena, error.loc));
-                } else if is_field("migrate") {
-                    can_be_automigrated = true;
-                    if migrate.is_none() {
-                        migrate = Some(marshal_template(field.expr));
-                    }
-                } else if is_field("migrateInPipeChain") {
-                    can_be_automigrated = true;
-                    if migrate_in_pipe_chain.is_none() {
-                        migrate_in_pipe_chain = Some(marshal_template(field.expr));
-                    }
-                }
-            }
-            Some(crate::types::decl::AttributePayload::Deprecated {
-                reason,
-                can_be_automigrated,
-                migrate,
-                migrate_in_pipe_chain,
-            })
-        }
-        _ => None,
-    }
 }
 
 fn decl_attrs_mark_immediate(attrs: &[crate::types::decl::Attribute]) -> bool {
@@ -1713,8 +1513,22 @@ struct IncludeLocalization<'a> {
     modtypes: &'a HashMap<String, Ident>,
 }
 
+/// What the last name of a path is. A module and a module type of one name are
+/// two items (`Subst.type_path`, `module_path` and `modtype_path`,
+/// compiler/ml/subst.ml:69-86).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PathNames {
+    /// A type.
+    Type,
+    /// A module.
+    Module,
+    /// A module type.
+    ModuleType,
+}
+
 fn rewrite_included_path_to_local(
     path: &Path,
+    names: PathNames,
     localization: &IncludeLocalization<'_>,
 ) -> Option<Path> {
     let IncludeLocalization {
@@ -1725,11 +1539,15 @@ fn rewrite_included_path_to_local(
         modtypes: local_modtype_ids,
     } = *localization;
     let rewrite_direct_child = |name: &str| {
-        local_type_ids
-            .get(name)
-            .or_else(|| local_module_ids.get(name))
-            .or_else(|| local_modtype_ids.get(name))
-            .map(|id| Path::pident(*id))
+        match names {
+            PathNames::Type => local_type_ids.get(name),
+            // The prefix of an inlined record's path is a type (`t.C`).
+            PathNames::Module => local_module_ids
+                .get(name)
+                .or_else(|| local_type_ids.get(name)),
+            PathNames::ModuleType => local_modtype_ids.get(name),
+        }
+        .map(|id| Path::pident(*id))
     };
 
     match path.view() {
@@ -1752,12 +1570,13 @@ fn rewrite_included_path_to_local(
                 }
             }
 
-            rewrite_included_path_to_local(prefix, localization)
+            rewrite_included_path_to_local(prefix, PathNames::Module, localization)
                 .map(|rewritten_prefix| Path::pdot_pos(rewritten_prefix, *name, *pos))
         }
         PathView::Papply(functor, arg) => {
-            let rewritten_functor = rewrite_included_path_to_local(functor, localization);
-            let rewritten_arg = rewrite_included_path_to_local(arg, localization);
+            let rewritten_functor =
+                rewrite_included_path_to_local(functor, PathNames::Module, localization);
+            let rewritten_arg = rewrite_included_path_to_local(arg, PathNames::Module, localization);
             if rewritten_functor.is_none() && rewritten_arg.is_none() {
                 None
             } else {
@@ -1788,11 +1607,9 @@ fn included_path_is_direct_child(
 }
 
 /// Which path-bearing type nodes `rewrite_type_paths_in_place` rewrites,
-/// besides `Tconstr` paths (always rewritten).
+/// besides `Tconstr` and `Tpackage` paths (always rewritten).
 #[derive(Clone, Copy)]
 pub(crate) struct TypePathRewriteSites {
-    /// Rewrite `Tpackage` paths.
-    pub(crate) package_path: bool,
     /// Rewrite a `Tvariant` row's `row_name` path and visit its arguments
     /// (before `row_more`), as `Subst.typexp` does (compiler/ml/subst.ml:226-231).
     pub(crate) row_name: bool,
@@ -1800,15 +1617,15 @@ pub(crate) struct TypePathRewriteSites {
 
 /// Rewrite type paths in place over the graph rooted at `ty_ref`.
 ///
-/// `rewrite` returns `Some(new_path)` to replace a path. Each node is visited
-/// once (tracked in `visited`); a node is rewritten before its children, and
-/// children are visited in descriptor order.
+/// `rewrite` returns `Some(new_path)` to replace a path, and is told what the
+/// path names. Each node is visited once (tracked in `visited`); a node is
+/// rewritten before its children, and children are visited in descriptor order.
 pub(crate) fn rewrite_type_paths_in_place(
     ctx: &crate::types::context::TypeContext,
     ty_ref: TypeExprRef,
     sites: TypePathRewriteSites,
     visited: &mut HashSet<TypeExprRef>,
-    rewrite: &mut impl FnMut(&Path) -> Option<Path>,
+    rewrite: &mut impl FnMut(&Path, PathNames) -> Option<Path>,
 ) {
     use crate::types::type_expr::{RowField, TypeDesc};
 
@@ -1822,7 +1639,7 @@ pub(crate) fn rewrite_type_paths_in_place(
         TypeDesc::Tconstr {
             path, args, abbrev, ..
         } => {
-            if let Some(rewritten) = rewrite(path) {
+            if let Some(rewritten) = rewrite(path, PathNames::Type) {
                 ctx.set_desc(
                     ty_ref,
                     TypeDesc::Tconstr {
@@ -1868,7 +1685,7 @@ pub(crate) fn rewrite_type_paths_in_place(
             if sites.row_name
                 && let Some((name_path, name_args)) = &row.row_name
             {
-                if let Some(rewritten) = rewrite(name_path) {
+                if let Some(rewritten) = rewrite(name_path, PathNames::Type) {
                     let mut new_row = row.clone();
                     new_row.row_name = Some((rewritten, name_args.clone()));
                     ctx.set_desc(ty_ref, TypeDesc::Tvariant(ctx.new_row_desc(new_row)));
@@ -1893,9 +1710,7 @@ pub(crate) fn rewrite_type_paths_in_place(
             }
         }
         TypeDesc::Tpackage { path, args, lids } => {
-            if sites.package_path
-                && let Some(rewritten) = rewrite(path)
-            {
+            if let Some(rewritten) = rewrite(path, PathNames::ModuleType) {
                 ctx.set_desc(
                     ty_ref,
                     TypeDesc::Tpackage {
@@ -1923,11 +1738,10 @@ fn rewrite_included_type_paths_to_local(
         ctx,
         ty_ref,
         TypePathRewriteSites {
-            package_path: false,
             row_name: true,
         },
         visited,
-        &mut |path| rewrite_included_path_to_local(path, localization),
+        &mut |path, names| rewrite_included_path_to_local(path, names, localization),
     );
 }
 
@@ -1949,7 +1763,7 @@ fn rewrite_included_type_decl_paths_to_local(
         let manifest = ctx.repr(manifest);
         let self_strengthened_args = match &*ctx.get_desc(manifest) {
             crate::types::TypeDesc::Tconstr { path, args, .. }
-                if rewrite_included_path_to_local(path, localization).is_some_and(
+                if rewrite_included_path_to_local(path, PathNames::Type, localization).is_some_and(
                     |local| matches!(local.view(), PathView::Pident(local_id) if local_id.same(id)),
                 ) =>
             {
@@ -2009,12 +1823,16 @@ fn rewrite_included_module_type_paths_to_local(
 ) {
     match mty {
         crate::types::decl::ModuleType::MtyIdent(path) => {
-            if let Some(rewritten) = rewrite_included_path_to_local(path, localization) {
+            if let Some(rewritten) =
+                rewrite_included_path_to_local(path, PathNames::ModuleType, localization)
+            {
                 *path = rewritten;
             }
         }
         crate::types::decl::ModuleType::MtyAlias(_, path) => {
-            if let Some(rewritten) = rewrite_included_path_to_local(path, localization) {
+            if let Some(rewritten) =
+                rewrite_included_path_to_local(path, PathNames::Module, localization)
+            {
                 *path = std::sync::Arc::new(rewritten);
             }
         }
@@ -2061,9 +1879,11 @@ fn rewrite_included_signature_paths_to_local(
                 );
             }
             crate::types::decl::SignatureItem::SigTypext(_, ext, _) => {
-                if let Some(rewritten) =
-                    rewrite_included_path_to_local(&ext.ext_type_path, localization)
-                {
+                if let Some(rewritten) = rewrite_included_path_to_local(
+                    &ext.ext_type_path,
+                    PathNames::Type,
+                    localization,
+                ) {
                     ext.ext_type_path = rewritten;
                 }
                 for param in &ext.ext_type_params {
@@ -2171,11 +1991,10 @@ fn rewrite_module_prefix_in_type(
         ctx,
         ty_ref,
         TypePathRewriteSites {
-            package_path: true,
             row_name: false,
         },
         visited,
-        &mut |path| {
+        &mut |path, _| {
             let rewritten = rewrite_module_path_prefix(path, old_param, new_prefix);
             (rewritten != *path).then_some(rewritten)
         },
@@ -2727,11 +2546,10 @@ fn rewrite_module_aliases_in_type(
         ctx,
         ty_ref,
         TypePathRewriteSites {
-            package_path: true,
             row_name: false,
         },
         visited,
-        &mut |path| {
+        &mut |path, _| {
             let rewritten = rewrite_module_path_prefix_with_aliases(path, old_param, arg_aliases);
             (rewritten != *path).then_some(rewritten)
         },
@@ -4092,17 +3910,15 @@ fn check_value_name_for_env(
 
 fn unify_type_declaration_constraints(
     tctx: &mut TypeCheckContext<'_>,
+    env: &Env,
     constraints: &[(TypedCoreType, TypedCoreType, LocIdx)],
 ) -> TypeModResult<()> {
     let ctx = tctx.type_ctx;
     for (cty, cty_prime, loc) in constraints {
-        crate::types::unify(
-            ctx,
-            &mut tctx.unify_state,
-            cty.ctyp_type,
-            cty_prime.ctyp_type,
-        )
-        .map_err(|err| match err {
+        let unified = tctx.unify_state.in_env(env, |state| {
+            crate::types::unify(ctx, state, cty.ctyp_type, cty_prime.ctyp_type)
+        });
+        unified.map_err(|err| match err {
             crate::types::TypeError::Unify(trace) => {
                 TypeModError::InconsistentConstraint { loc: *loc, trace }
             }
@@ -4117,6 +3933,7 @@ fn unify_type_declaration_constraints(
 
 fn unify_with_constraint_original_params(
     tctx: &mut TypeCheckContext<'_>,
+    env: &Env,
     loc: LocIdx,
     params: &[TypeExprRef],
     original_decl: &crate::types::decl::TypeDeclaration,
@@ -4129,10 +3946,13 @@ fn unify_with_constraint_original_params(
     // declaration, then unifies replacement params with the original params.
     // This makes constraints on the original parameters visible in the
     // replacement declaration before destructive-substitution checks run.
-    let original_params =
-        crate::types::ctype::instance_list(tctx.type_ctx, &original_decl.type_params);
+    let ctx = tctx.type_ctx;
+    let original_params = crate::types::ctype::instance_list(ctx, &original_decl.type_params);
     for (&param, original_param) in params.iter().zip(original_params) {
-        crate::types::unify_var(tctx.type_ctx, &mut tctx.unify_state, param, original_param)
+        tctx.unify_state
+            .in_env(env, |state| {
+                crate::types::unify_var(ctx, state, param, original_param)
+            })
             .map_err(|err| match err {
                 crate::types::TypeError::Unify(trace) => {
                     TypeModError::InconsistentConstraint { loc, trace }
@@ -5807,42 +5627,6 @@ fn type_abbrev_path_to_check(path: &Path, ids: &[Ident]) -> bool {
     }
 }
 
-fn type_var_name_for_abbrev_recursion(
-    ctx: &crate::types::context::TypeContext,
-    ty: TypeExprRef,
-) -> Option<crate::name::Name> {
-    match &*ctx.get_desc(ctx.repr(ty)) {
-        TypeDesc::Tvar(name) | TypeDesc::Tunivar(name) => *name,
-        _ => None,
-    }
-}
-
-fn instance_parameterized_type_keep_names_for_abbrev_recursion(
-    ctx: &crate::types::context::TypeContext,
-    params: &[TypeExprRef],
-    body: TypeExprRef,
-) -> (Vec<TypeExprRef>, TypeExprRef) {
-    let (fresh_params, fresh_body) =
-        crate::types::ctype::instance_parameterized_type(ctx, params, body);
-    for (param, fresh_param) in params.iter().zip(fresh_params.iter()) {
-        let Some(name) = type_var_name_for_abbrev_recursion(ctx, *param) else {
-            continue;
-        };
-        let fresh_param = ctx.repr(*fresh_param);
-        let replacement = match &*ctx.get_desc(fresh_param) {
-            TypeDesc::Tvar(..) => Some(TypeDesc::Tvar(
-                Some(name))),
-            TypeDesc::Tunivar(..) => Some(TypeDesc::Tunivar(
-                Some(name))),
-            _ => None,
-        };
-        if let Some(replacement) = replacement {
-            ctx.set_desc(fresh_param, replacement);
-        }
-    }
-    (fresh_params, fresh_body)
-}
-
 /// The declaration whose abbreviation recursion is checked for regularity.
 struct AbbrevRecursionCheck<'a> {
     ctx: &'a crate::types::context::TypeContext,
@@ -5979,7 +5763,7 @@ fn check_type_declaration_abbrev_recursion(
         return Ok(());
     };
 
-    let (args, body) = instance_parameterized_type_keep_names_for_abbrev_recursion(
+    let (args, body) = crate::types::ctype::instance_parameterized_type_keep_names(
         ctx,
         &internal_decl.type_params,
         manifest,
@@ -6854,20 +6638,19 @@ struct GroupProperties {
 /// environment holding the previous round's values, until a round changes
 /// neither. `None` when a declaration of the group is not bound in `env`.
 ///
-/// The variance starts null and the immediacy at its value in `env`, the one
-/// the translation computed with the group's placeholders, which are not
-/// immediate: that is OCaml's first round from `false`
-/// (typedecl.ml:1669-1671), so the rounds reach OCaml's fixpoint, one round
-/// sooner for a group whose immediacy changes last. Only the final values
-/// leave the loop, and a round is a function of the previous one's values, so
-/// no program sees the missing round.
+/// The variance starts null and the immediacy at `immediate_in_every_round`,
+/// which is below what OCaml's first round from `false`
+/// (typedecl.ml:1669-1671) computes. So the rounds reach OCaml's fixpoint, one
+/// round sooner for a group of variants and of aliases of predefined types.
+/// Only the final values leave the loop, and a round is a function of the
+/// previous one's values, so no program sees the missing round.
 ///
 /// Of the other declarations, `compute_immediacy` reads only their immediacy,
 /// through `maybe_pointer_type` on a manifest or an unboxed argument naming
 /// them (ctype.ml:4559: `not type_decl.type_immediate`, no expansion); their
 /// kinds and representations do not change between rounds. So it is monotone
-/// in the group's immediacies, and from the start `f(false)` each round turns
-/// an immediacy only from `false` to `true`: the round assigns, as OCaml does,
+/// in the group's immediacies, and from a start below `f(false)` each round
+/// turns an immediacy only from `false` to `true`: the round assigns, as OCaml does,
 /// and asserts that in debug builds.
 ///
 /// Termination: a union only adds flags to a row, and a [`TypesVariance`] has
@@ -6885,9 +6668,41 @@ fn compute_type_properties_fixpoint(
     type_ids: &[Ident],
     required: &[Vec<(bool, bool, bool)>],
 ) -> Option<GroupProperties> {
-    let mut fixpoint = GroupFixpoint::new(env, type_ids, required)?;
+    let mut fixpoint = GroupFixpoint::new(ctx, env, type_ids, required)?;
     while fixpoint.round(ctx)? {}
     Some(fixpoint.properties)
+}
+
+/// Whether `decl`, translated as immediate, is so whatever the immediacies of
+/// its group are: its type is no alias, or one of a predefined type or a
+/// variant row.
+///
+/// The translation's answer alone is too high: a later member of the group can
+/// link the manifest to another type. In
+/// `type rec t0<'a> = m<t1<'a>, i<m<int, int>>> and t1<'a> = (int as 'x)`, with
+/// `type m<'a, 'b> = g<('a as 'b)>` and `type i<'a> = 'a`, the manifest `int` of
+/// `t1` becomes `i<m<int, int>>`, and `i` is not immediate.
+///
+/// Cost: one look at the head of one type.
+fn immediate_in_every_round(
+    ctx: &crate::types::context::TypeContext,
+    decl: &crate::types::TypeDeclaration,
+) -> bool {
+    use crate::types::{TypeKind, TypeRepresentation};
+    if !decl.type_immediate {
+        return false;
+    }
+    match (&decl.type_kind, decl.type_manifest) {
+        (TypeKind::TypeAbstract, Some(manifest)) => match &*ctx.get_desc(ctx.repr(manifest)) {
+            TypeDesc::Tconstr { path, .. } => matches!(
+                path.view(),
+                PathView::Pident(id) if crate::types::predef::is_predef_type_ident(id)
+            ),
+            _ => true,
+        },
+        // The type of the argument decides.
+        _ => decl.type_representation != TypeRepresentation::Unboxed,
+    }
 }
 
 /// The state of `compute_type_properties_fixpoint` between two rounds.
@@ -6903,11 +6718,12 @@ struct GroupFixpoint<'a> {
 }
 
 impl<'a> GroupFixpoint<'a> {
-    /// The state before the first round: null variances, the immediacy of
-    /// each declaration as bound in `env`. `None` when one is not bound.
+    /// The state before the first round: null variances, and the immediacies
+    /// every round computes. `None` when a declaration is not bound in `env`.
     ///
     /// Cost: one lookup and one copy of each declaration.
     fn new(
+        ctx: &crate::types::context::TypeContext,
         env: &'a Env,
         type_ids: &'a [Ident],
         required: &'a [Vec<(bool, bool, bool)>],
@@ -6922,7 +6738,10 @@ impl<'a> GroupFixpoint<'a> {
                 .iter()
                 .map(|decl| vec![TypesVariance::null(); decl.type_params.len()])
                 .collect(),
-            immediacies: templates.iter().map(|decl| decl.type_immediate).collect(),
+            immediacies: templates
+                .iter()
+                .map(|decl| immediate_in_every_round(ctx, decl))
+                .collect(),
         };
         Some(Self {
             env,
@@ -7733,6 +7552,34 @@ pub fn lookup_module_type_by_lid(
                     if let Some(pers) = pers_env.as_mut() {
                         pers.force_lazy_signature_rename(mod_name, ctx);
                     }
+                }
+                if matches!(md.md_type, DeclMty::MtyFunctor { .. })
+                    && let Ok((path, _)) = env.find_module_with_path(mod_name)
+                    && let PathView::Pdot(opened, _, _) = path.view()
+                {
+                    // An opened functor. `Env.find_module` reads it from the
+                    // components of the opened module, whose names have that
+                    // module's path (`prefix_idents`, env.ml:865-882,
+                    // 1530-1552); the declaration the open holds names its
+                    // siblings by the identifiers of their unit. Cost: one
+                    // component lookup each time such a functor is named.
+                    let placed = crate::types::typecore::with_resolved_module_components_for_path(
+                        opened,
+                        env,
+                        pers_env,
+                        ctx,
+                        |components| components.lookup_qualified_module_shared(mod_name, ctx),
+                    );
+                    if let Some(Some((_, _, placed))) = placed {
+                        return Some(placed.md_type.clone());
+                    }
+                    // The path comes from the open, which holds what these
+                    // components do.
+                    debug_assert!(
+                        false,
+                        "{} was opened with a functor {mod_name} it does not have",
+                        opened.name()
+                    );
                 }
                 return Some(md.md_type.clone());
             }
@@ -8811,6 +8658,14 @@ fn mtype_collect_arg_paths(
 }
 
 /// `Mtype.remove_aliases env mty` (mtype.ml:330-358).
+///
+/// The result is a module type of its own: each item is at its own
+/// identifier, and only a manifest names the module it was read from. The
+/// inclusion check takes the path a declaration is at for that identifier
+/// (`register_paired_signature_substitution`), so an item left at `A.e` with
+/// the manifest `A.e` would be a new type `e = e`.
+///
+/// Cost: one pass over the items, and those of each alias expanded.
 fn mtype_remove_aliases(
     tctx: &mut TypeCheckContext<'_>,
     env: &Env,
@@ -8860,6 +8715,7 @@ fn mtype_remove_aliases(
                         *id,
                         crate::types::decl::ModuleDeclaration {
                             md_type,
+                            md_path: Some(Path::pident(*id)),
                             ..md.clone()
                         },
                         *rs,
@@ -8871,6 +8727,14 @@ fn mtype_remove_aliases(
                 SignatureItem::SigModtype(..) => {
                     crate::types::includemod::add_sig_item_to_env(tctx.type_ctx, item, &mut env);
                     out.push(item.clone());
+                }
+                SignatureItem::SigType(id, decl, rs) => {
+                    let mut decl = decl.clone();
+                    let own = Path::pident(*id);
+                    if !decl.type_path.is_some_and(|path| path.same(&own)) {
+                        std::sync::Arc::make_mut(&mut decl).type_path = Some(own);
+                    }
+                    out.push(SignatureItem::SigType(*id, decl, *rs));
                 }
                 _ => out.push(item.clone()),
             }
@@ -8884,6 +8748,16 @@ fn mtype_remove_aliases(
 
 /// `Typetexp.find_module env loc lid`: the module's path and declaration,
 /// whose module type is the declaration's own (env.ml:865-882).
+///
+/// A module found below an alias is itself declared as an alias, of the module
+/// it is below the target: the components of an alias are those of its target
+/// strengthened with `~aliasable:true` (`Env.scrape_alias`, env.ml:1488-1499;
+/// `Mtype.strengthen_decl`, mtype.ml:93-97). `Mtype.remove_aliases` then writes
+/// out the aliases inside it too, where it leaves a named module type as it is.
+///
+/// Cost: the lookup of the path, and of its prefix without aliases, and
+/// [`own_module_signature`] of a signature another unit or a component table
+/// holds.
 fn find_module_declaration_for_lid<'a>(
     tctx: &mut TypeCheckContext<'a>,
     env: &Env,
@@ -8924,10 +8798,29 @@ fn find_module_declaration_for_lid<'a>(
         .map(|(_, _, md)| md),
         PathView::Papply(..) => None,
     };
-    match decl {
-        Some(decl) => Ok((path, decl)),
-        None => Err(unbound(tctx)),
+    let Some(mut decl) = decl else {
+        return Err(unbound(tctx));
+    };
+    if let PathView::Pdot(parent, name, pos) = path.view()
+        && !matches!(decl.md_type, crate::types::decl::ModuleType::MtyAlias(..))
+    {
+        let target = crate::types::ctype::normalize_path_full(tctx.type_ctx, env, parent);
+        if !target.same(parent) {
+            decl.md_type = crate::types::decl::ModuleType::MtyAlias(
+                crate::types::decl::AliasPresence::MtaPresent,
+                std::sync::Arc::new(Path::pdot_pos(target, *name, *pos)),
+            );
+        }
     }
+    // A loaded signature names its items from its unit (`A.Q.P`); the module's
+    // own names them by their identifiers, as that of `module type of` does.
+    if let crate::types::decl::ModuleType::MtySignature(sig) = &decl.md_type
+        && !matches!(path.view(), PathView::Pident(id) if !id.is_persistent())
+    {
+        decl.md_type =
+            own_module_signature(tctx.type_ctx, env, &mut tctx.persistent_env, &path, sig);
+    }
+    Ok((path, decl))
 }
 
 /// `Mtype.strengthen_decl ~aliasable:false env md p` (mtype.ml:93-97).
@@ -9050,30 +8943,32 @@ fn transl_with_constraint<'a>(
     let arity_ok = params.len() == orig_decl.type_arity as usize;
     if arity_ok {
         for (&param, &orig_param) in params.iter().zip(orig_decl.type_params.iter()) {
-            crate::types::unify_var(ctx, &mut tctx.unify_state, param, orig_param).map_err(
-                |err| TypeModError::InconsistentConstraint {
+            tctx.unify_state
+                .in_env(env, |state| {
+                    crate::types::unify_var(ctx, state, param, orig_param)
+                })
+                .map_err(|err| TypeModError::InconsistentConstraint {
                     loc: sdecl.ptype_loc,
                     trace: match err {
                         crate::types::TypeError::Unify(trace) => trace,
                         _ => vec![(param, orig_param)],
                     },
-                },
-            )?;
+                })?;
         }
     }
     let mut constraints = Vec::with_capacity(sdecl.ptype_cstrs.len());
     for (sty, sty2, cstr_loc) in &sdecl.ptype_cstrs {
         let (cty, ty) = transl_type(tctx, env, arena.get_core_type(*sty))?;
         let (cty2, ty2) = transl_type(tctx, env, arena.get_core_type(*sty2))?;
-        crate::types::unify(ctx, &mut tctx.unify_state, ty, ty2).map_err(|err| {
-            TypeModError::InconsistentConstraint {
+        tctx.unify_state
+            .in_env(env, |state| crate::types::unify(ctx, state, ty, ty2))
+            .map_err(|err| TypeModError::InconsistentConstraint {
                 loc: *cstr_loc,
                 trace: match err {
                     crate::types::TypeError::Unify(trace) => trace,
                     _ => vec![(ty, ty2)],
                 },
-            }
-        })?;
+            })?;
         constraints.push((cty, cty2, *cstr_loc));
     }
     let is_fixed = sdecl_is_fixed_type(arena, sdecl);
@@ -10866,9 +10761,7 @@ pub(crate) fn resolve_module_path_module_type(
     // type, whose items refer to each other locally.
     match scrape_resolve_module_path(path, env, pers_env, ctx, &mut visiting, false)? {
         crate::types::decl::ModuleType::MtySignature(sig) => {
-            Some(crate::types::decl::ModuleType::MtySignature(
-                localize_scraped_signature(ctx, pers_env.as_ref(), &sig, path),
-            ))
+            Some(own_module_signature(ctx, env, pers_env, path, &sig))
         }
         other => Some(other),
     }
@@ -11134,66 +11027,6 @@ fn lookup_module_type_from_unpack_expr<'a>(
     module_type_from_typed_unpack_expr(tctx, env, arena, &typed_expr)
 }
 
-fn remove_module_type_aliases_for_typeof(
-    mty: &crate::types::decl::ModuleType,
-    env: &Env,
-    pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
-    ctx: &crate::types::context::TypeContext,
-) -> crate::types::decl::ModuleType {
-    use crate::types::decl::ModuleType as DeclMty;
-    use crate::types::decl::SignatureItem as SigItem;
-
-    match mty {
-        DeclMty::MtySignature(sig) => {
-            let mut env = env.clone();
-            let mut out = Vec::with_capacity(sig.len());
-            for item in sig.iter() {
-                match item {
-                    SigItem::SigModule(id, md, rs) => {
-                        let child_mty = match &md.md_type {
-                            DeclMty::MtyAlias(_, _) => {
-                                match scrape_alias_module_type(&md.md_type, &env, pers_env, ctx) {
-                                    Some(scraped @ DeclMty::MtyAlias(_, _))
-                                    | Some(scraped @ DeclMty::MtyIdent(_)) => scraped,
-                                    Some(scraped) => remove_module_type_aliases_for_typeof(
-                                        &scraped, &env, pers_env, ctx,
-                                    ),
-                                    None => md.md_type.clone(),
-                                }
-                            }
-                            DeclMty::MtyIdent(_) => md.md_type.clone(),
-                            other => {
-                                remove_module_type_aliases_for_typeof(other, &env, pers_env, ctx)
-                            }
-                        };
-                        let md = crate::types::decl::ModuleDeclaration {
-                            md_type: child_mty.clone(),
-                            ..md.clone()
-                        };
-                        env.add_module(*id, md.clone());
-                        out.push(SigItem::SigModule(*id, md, *rs));
-                    }
-                    SigItem::SigModtype(id, mtd) => {
-                        env.add_modtype(*id, mtd.clone());
-                        out.push(item.clone());
-                    }
-                    _ => out.push(item.clone()),
-                }
-            }
-            DeclMty::MtySignature(std::sync::Arc::new(out))
-        }
-        DeclMty::MtyAlias(_, _) => match scrape_alias_module_type(mty, env, pers_env, ctx) {
-            Some(scraped @ DeclMty::MtyAlias(_, _)) | Some(scraped @ DeclMty::MtyIdent(_)) => {
-                scraped
-            }
-            Some(scraped) => remove_module_type_aliases_for_typeof(&scraped, env, pers_env, ctx),
-            None => mty.clone(),
-        },
-        DeclMty::MtyIdent(_) => mty.clone(),
-        _ => mty.clone(),
-    }
-}
-
 /// `Env.scrape_alias` (env.ml:865-882, mtype.ml:356-364) returns the module
 /// declaration's own signature, whose items refer to each other by their
 /// local idents; for a persistent unit that is the saved `ps_sig`
@@ -11207,6 +11040,139 @@ fn localize_scraped_signature(
     root: &Path,
 ) -> std::sync::Arc<Vec<crate::types::decl::SignatureItem>> {
     std::sync::Arc::new(localize_scraped_signature_vec(ctx, pers_env, sig, root))
+}
+
+/// The signature `sig` of the module at `path` as the module's own
+/// declaration has it (`Env.find_module`, compiler/ml/env.ml:865-882): its
+/// items name each other by their identifiers, where a loaded signature names
+/// them from its unit (`A.M.t`).
+///
+/// `sig` is the declared signature, not one strengthened with `path`: there
+/// `t` has the manifest `A.M.t`, which would become `type t = t`.
+///
+/// Cost: that of [`recursive_module_signature`], or of
+/// [`localize_scraped_signature`], which copies each item once for each module
+/// it is nested in.
+fn own_module_signature(
+    ctx: &crate::types::context::TypeContext,
+    env: &Env,
+    pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
+    path: &Path,
+    sig: &[crate::types::decl::SignatureItem],
+) -> crate::types::decl::ModuleType {
+    recursive_module_signature(ctx, env, pers_env, path).unwrap_or_else(|| {
+        crate::types::decl::ModuleType::MtySignature(localize_scraped_signature(
+            ctx,
+            pers_env.as_ref(),
+            sig,
+            path,
+        ))
+    })
+}
+
+/// The signature of the module at `path`, one of a `module rec` group or
+/// inside one, as `Env.find_module` gives it (compiler/ml/env.ml:865-882).
+///
+/// In `module rec M: {type t = Leaf | Node(M.t)}` the module names an item of
+/// its own in two ways: `t`, and `M.t` through the binder of the group. For
+/// `module type of A.M` the first is the item of the new module and the
+/// second stays `A.M.t`. A loaded signature has `A.M.t` for both, so the
+/// module is read from the signature as it was written, and only the names
+/// the modules around it bind get their paths.
+///
+/// `None` when no module of `path` is in a recursive group: nothing else can
+/// name a module inside itself, and [`localize_scraped_signature`] is right.
+/// `None` too when `path` goes through an alias, a named module type or an
+/// application: what is read there is strengthened, or was written where the
+/// module had no name yet.
+///
+/// Cost: one pass over the items of each module of `path`. In a recursive
+/// group also a copy of the module, and once for each unit the import of the
+/// unit's written signature.
+fn recursive_module_signature(
+    ctx: &crate::types::context::TypeContext,
+    env: &Env,
+    pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
+    path: &Path,
+) -> Option<crate::types::decl::ModuleType> {
+    use crate::cmi::enclosing_names::{
+        EnclosingModule, place_in_signature, qualify_enclosing_names_around,
+    };
+    use crate::types::decl::{ModuleType as DeclMty, RecStatus, Signature, SignatureItem};
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    fn child(
+        sig: &Signature,
+        name: crate::name::Name,
+    ) -> Option<(&Ident, &Arc<Signature>, RecStatus)> {
+        sig.iter().find_map(|item| match item {
+            SignatureItem::SigModule(id, module, status) if id.name_atom() == name => {
+                match &module.md_type {
+                    DeclMty::MtySignature(nested) => Some((id, nested, *status)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+    }
+
+    let mut names = smallvec::SmallVec::<[crate::name::Name; 4]>::new();
+    let mut root = *path;
+    while let PathView::Pdot(parent, name, _) = root.view() {
+        names.push(*name);
+        root = *parent;
+    }
+    names.reverse();
+    let PathView::Pident(root_id) = root.view() else {
+        return None;
+    };
+    let loaded = if root_id.is_persistent() {
+        pers_env
+            .as_mut()?
+            .find_pers_struct(root_id.name(), ctx)?
+            .ps_sig
+            .clone()
+    } else {
+        match &env.find_module_same(root_id).ok()?.md_type {
+            DeclMty::MtySignature(sig) => sig.clone(),
+            _ => return None,
+        }
+    };
+    let mut module = &loaded;
+    let mut recursive = false;
+    for name in &names {
+        let (_, nested, status) = child(module, *name)?;
+        recursive |= status != RecStatus::TrecNot;
+        module = nested;
+    }
+    if !recursive {
+        return None;
+    }
+
+    let mut written = if !root_id.is_persistent() {
+        loaded.clone()
+    } else if ctx.persistent_env_is_in_process() {
+        ctx.get_gentype_raw_module_sig(root_id.name())?
+    } else {
+        pers_env
+            .as_mut()?
+            .read_raw_sig_shared(root_id.name(), ctx)?
+    };
+    let mut around = Rc::new(EnclosingModule::new(root, written.clone(), None));
+    let (last, outer) = names.split_last()?;
+    for name in outer {
+        let (id, nested, _) = child(&written, *name)?;
+        let place = place_in_signature(id, around.path(), &written)?;
+        let nested = nested.clone();
+        around = Rc::new(EnclosingModule::new(place, nested.clone(), Some(around)));
+        written = nested;
+    }
+    let (_, nested, _) = child(&written, *last)?;
+    let own = crate::types::typecore::copy_lookup_signature_for_subst(nested, ctx);
+    let mut own = DeclMty::MtySignature(Arc::new(own));
+    qualify_enclosing_names_around(&mut own, &around, ctx);
+    Some(own)
 }
 
 fn localize_scraped_signature_vec(
@@ -15642,12 +15608,13 @@ fn type_module_type_of_ident<'a>(
                 crate::types::decl::ModuleType::MtySignature(sig)
                     if matches!(path.view(), PathView::Pdot(..)) =>
                 {
-                    crate::types::decl::ModuleType::MtySignature(localize_scraped_signature(
+                    own_module_signature(
                         tctx.type_ctx,
-                        tctx.persistent_env.as_ref(),
-                        &sig,
+                        env,
+                        &mut tctx.persistent_env,
                         &path,
-                    ))
+                        &sig,
+                    )
                 }
                 other => other,
             };
@@ -15670,12 +15637,7 @@ fn module_type_of_typed_module_expr<'a>(
     mod_expr: &ParsedModuleExpr,
     typed_mod_type: &crate::types::decl::ModuleType,
 ) -> TypeModResult<crate::types::decl::ModuleType> {
-    let module_type = remove_module_type_aliases_for_typeof(
-        typed_mod_type,
-        env,
-        &mut tctx.persistent_env,
-        tctx.type_ctx,
-    );
+    let module_type = mtype_remove_aliases(tctx, env, typed_mod_type);
     if !closed_modtype(tctx.type_ctx, env, &module_type) {
         return Err(TypeModError::NonGeneralizableModule {
             loc: arena.to_location(mod_expr.pmod_loc),
@@ -15860,7 +15822,32 @@ fn transl_modtype<'a>(
 }
 
 /// Translate a parsed signature into a typed signature.
+///
+/// Each item is translated in the environment of the items before it, and so
+/// are the unifications it makes: `c<l>` with `c<'p> constraint 'p = int` has
+/// to expand `type l = int` of this signature (`transl_type` gives
+/// `unify_param` its `env`, compiler/ml/typetexp.ml:376). What stands after
+/// the signature gets the environment before it back.
+///
+/// Cost: one environment handle a signature and one an item.
 pub fn transl_signature<'a>(
+    tctx: &mut TypeCheckContext<'a>,
+    env: &Env,
+    arena: &'a ParseArena,
+    items: &[crate::parser::ast::SignatureItem],
+) -> TypeModResult<crate::types::typedtree::TypedSignature> {
+    let outer = tctx.unify_state.env().cloned();
+    let result = transl_signature_items(tctx, env, arena, items);
+    match outer {
+        Some(outer) => tctx.unify_state.set_env(&outer),
+        None => {
+            tctx.unify_state.take_env();
+        }
+    }
+    result
+}
+
+fn transl_signature_items<'a>(
     tctx: &mut TypeCheckContext<'a>,
     env: &Env,
     arena: &'a ParseArena,
@@ -15880,6 +15867,7 @@ pub fn transl_signature<'a>(
 
     for item in items {
         check_signature_item_names(&mut names, arena, item)?;
+        tctx.set_unify_env(&sig_env);
         let ctx = tctx.type_ctx;
         ctx.init_def(ctx.current_stamp());
         let mut loc = item.psig_loc;
@@ -16642,8 +16630,10 @@ pub(crate) fn transl_exception<'a>(
                     None,
                 )
             };
-            if let Err(err) = crate::types::ctype::unify(ctx, &mut tctx.unify_state, cstr_res, res)
-            {
+            let unified = tctx.unify_state.in_env(env, |state| {
+                crate::types::ctype::unify(ctx, state, cstr_res, res)
+            });
+            if let Err(err) = unified {
                 return Err(TypeModError::RebindWrongType {
                     loc: lid.loc,
                     lid: tctx.resolve_lid(lid.txt).clone(),
@@ -16660,7 +16650,7 @@ pub(crate) fn transl_exception<'a>(
                     lid: tctx.resolve_lid(lid.txt).clone(),
                 });
             }
-            let ext_args = rebind_constructor_arguments(tctx, &rebind_desc, &inst_args);
+            let ext_args = rebind_constructor_arguments(tctx, env, &rebind_desc, &inst_args);
             // `Datarepr.extension_descr` -> `constructor_args`
             // (compiler/ml/datarepr.ml:64-92): an inline record
             // becomes a record type at the new constructor's path.
@@ -17050,9 +17040,10 @@ fn transl_type_extension<'a>(
                 } else {
                     (ext_res_ty, None)
                 };
-                if let Err(err) =
-                    crate::types::ctype::unify(ctx, &mut tctx.unify_state, cstr_res, res)
-                {
+                let unified = tctx.unify_state.in_env(env, |state| {
+                    crate::types::ctype::unify(ctx, state, cstr_res, res)
+                });
+                if let Err(err) = unified {
                     return Err(TypeModError::RebindWrongType {
                         loc: lid.loc,
                         lid: tctx.resolve_lid(lid.txt).clone(),
@@ -17073,7 +17064,7 @@ fn transl_type_extension<'a>(
                         lid: tctx.resolve_lid(lid.txt).clone(),
                     });
                 }
-                let ext_args = rebind_constructor_arguments(tctx, &rebind_desc, &inst_args);
+                let ext_args = rebind_constructor_arguments(tctx, env, &rebind_desc, &inst_args);
                 // `Datarepr.extension_descr` -> `constructor_args`
                 // (compiler/ml/datarepr.ml:64-92).
                 let (cstr_args, cstr_inlined) =
@@ -18644,7 +18635,7 @@ fn type_structure_item<'a>(
                 // OCaml Typedecl.transl_declaration unifies declaration
                 // constraints before end_def/generalization, so constrained
                 // parameters are linked in the stored declaration.
-                unify_type_declaration_constraints(tctx, &typ_cstrs)?;
+                unify_type_declaration_constraints(tctx, &temp_env, &typ_cstrs)?;
                 // OCaml typedecl.ml:724-730: `Ctype.cyclic_abbrev env id ty`.
                 if let Some(manifest) = manifest_type_ref
                     && crate::types::ctype::cyclic_abbrev(ctx, &temp_env, &type_id, manifest)
@@ -19645,13 +19636,23 @@ fn type_structure_item<'a>(
                     sig_items,
                     tctx.type_ctx,
                 );
+                // OCaml renames the identifiers the signature binds and leaves
+                // the other paths (typemod.ml:1664-1685). Strengthening gives
+                // `s` of the parameter's `I` the manifest `P.I.s`; read as an
+                // item of the include it would name itself.
                 let include_root_path = include_module_root_path(&tctx.typed, &typed_mod);
-                let include_alias_heads = include_module_alias_heads(
-                    &tctx.typed,
-                    &typed_mod,
-                    tctx.persistent_env.as_ref(),
-                    tctx.type_ctx,
-                );
+                let (include_root_path, include_alias_heads) = match include_root_path {
+                    Some(root) if env.is_functor_arg_path(&root) => (None, Vec::new()),
+                    root => {
+                        let heads = include_module_alias_heads(
+                            &tctx.typed,
+                            &typed_mod,
+                            tctx.persistent_env.as_ref(),
+                            tctx.type_ctx,
+                        );
+                        (root, heads)
+                    }
+                };
                 let local_include_types: HashMap<String, Ident> = sig
                     .iter()
                     .filter_map(|item| match item {
@@ -20182,6 +20183,7 @@ fn transl_sig_type_declarations_with_ids_and_originals<'a>(
             {
                 unify_with_constraint_original_params(
                     tctx,
+                    &temp_env,
                     decl.ptype_loc,
                     &internal_type_params,
                     original_decl,
@@ -20645,7 +20647,7 @@ fn transl_sig_type_declarations_with_ids_and_originals<'a>(
             // OCaml Typedecl.transl_declaration unifies declaration
             // constraints before end_def/generalization, so constrained
             // parameters are linked in the stored declaration.
-            unify_type_declaration_constraints(tctx, &typ_cstrs)?;
+            unify_type_declaration_constraints(tctx, &temp_env, &typ_cstrs)?;
             // OCaml typedecl.ml:724-730: `Ctype.cyclic_abbrev env id ty`.
             if let Some(manifest) = manifest_type_ref
                 && crate::types::ctype::cyclic_abbrev(ctx, &temp_env, &type_id, manifest)
@@ -21413,7 +21415,8 @@ module M3: {
     /// of `env`, and the variance it gives the first one.
     fn fixpoint_rounds(ctx: &TypeContext, env: &Env, ids: &[Ident]) -> (usize, TypesVariance) {
         let required = vec![Vec::new(); ids.len()];
-        let mut fixpoint = GroupFixpoint::new(env, ids, &required).expect("the group is bound");
+        let mut fixpoint =
+            GroupFixpoint::new(ctx, env, ids, &required).expect("the group is bound");
         let mut rounds = 1;
         while fixpoint.round(ctx).expect("the group is bound") {
             rounds += 1;

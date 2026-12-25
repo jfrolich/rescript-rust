@@ -13,19 +13,18 @@ pub(crate) mod steps;
 pub enum Declined {
     /// More than 65,535 parameters, or arguments of one constructor.
     Arity,
-    /// An expression that stands alone, `let rec`, a default, `if`, a sequence, an
-    /// annotation in an expression. (R5b-1)
+    /// An expression that stands alone, a default, a sequence. (R5b-1)
     Expression,
-    /// A value of another unit, or one named by a path. (R5b-1)
-    ForeignValue,
     /// `{a, ...R.t as rest}`, a record pattern that binds the rest.
     RecordRest,
+    /// The value of a polymorphic field that would be typed again too often
+    /// (`walk::record::Repeats`).
+    RepeatedField,
     /// A label, at a parameter or in a call, and a partial application. (R5b-3)
     Labels,
     /// JSX, and a component. (R5b-3)
     Jsx,
     /// A match whose cases must be checked. (R5b-4)
-    Exhaustiveness,
     /// A template, plain or tagged. (R5b-6)
     Template,
     /// `dict{..}`, built or matched, and a literal with a spread. (R5b-6)
@@ -65,11 +64,10 @@ pub enum Declined {
     /// `warning`, `warnerror` or `ppwarning`, by itself, on a declaration or
     /// a member, or on an annotation: they change or raise warnings. (R5b)
     WarningAttribute,
-    /// An external the resolver leaves as written: `"%.."`, `"#.."`, `"?.."`.
-    /// (R5a-9)
-    IntrinsicExternal,
-    /// `let x: t` of an interface. (R5a-9)
-    ValueDeclaration,
+    /// An operand of a unified operator that has no base type by itself and has
+    /// one when it is expected: not known to happen
+    /// (`Walker::resume_operator`).
+    CalleeRule,
     /// The unit has an interface it must be included in; every item of it is
     /// built. (R6f)
     Interface,
@@ -108,8 +106,6 @@ pub enum Declined {
     ExpansionLimit,
     /// `@as("name")` on a field. (R6e)
     RecordAttribute,
-    /// `@deprecated` on a type: each use of it warns. (R5b)
-    DeprecatedType,
     /// `@notUndefined`, `@instanceOf` or `@typeOf` on a type, and the
     /// `@module` and `@scope` that go with them: they are checked. (R6e)
     RuntimeAnnotation,
@@ -166,6 +162,8 @@ pub mod level;
 pub mod template;
 
 pub mod segment;
+pub(crate) mod segment_writer;
+pub mod publication;
 pub mod publish;
 pub mod bridge;
 
@@ -213,6 +211,10 @@ pub(crate) mod pattern;
 pub(crate) mod possible;
 #[allow(dead_code)]
 pub(crate) mod exhaust;
+#[allow(dead_code)]
+pub(crate) mod module;
+pub mod warnings;
+mod report;
 mod generalize;
 pub mod unit;
 
@@ -275,3 +277,7 @@ mod r5a6_tests;
 mod r5a7_tests;
 #[cfg(all(test, debug_assertions))]
 mod r5a8_tests;
+#[cfg(test)]
+mod r5a9_tests;
+#[cfg(test)]
+mod report_tests;

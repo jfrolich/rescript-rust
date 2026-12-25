@@ -69,7 +69,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     }
 
     /// K: resolve_cmj_module_field_constant / compile_field_access.
-    /// O(record arity + discarded nodes + field-name bytes) for literal
+    /// O(log of the record's elements + discarded nodes + field-name bytes) for literal
     /// projection; otherwise O(field-name bytes) and one summary lookup.
     pub(super) fn primitive_field(&mut self, idx: i32, info: &FieldDbgInfo, target: B::E) -> B::E {
         if let FieldDbgInfo::Module { name } = info {
@@ -108,12 +108,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 return self.js.qualified(&mut self.arena, module, member);
             }
         }
-        let record = matches!(
-            info,
-            FieldDbgInfo::Record { .. }
-                | FieldDbgInfo::RecordInline { .. }
-                | FieldDbgInfo::RecordExtension { .. }
-        );
         match info {
             FieldDbgInfo::PolyVarTag => {
                 return self.js.poly_var(&mut self.arena, target, false);
@@ -123,12 +117,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             }
             _ => {}
         }
-        let target = match self.js.project(
-            &mut self.arena,
-            target,
-            if record { info.name() } else { None },
-            Some(idx),
-        ) {
+        let target = match self.js.project(&mut self.arena, target, info.name(), idx) {
             Ok(value) => return value,
             Err(target) => target,
         };
@@ -477,7 +466,7 @@ mod tests {
             };
             let callee = a.var(f);
             let body = a.apply_raw(callee, &[argument], crate::lambda::ApInfo {
-                status: crate::lambda::ApplyStatus::InferFull, loc: LamLoc::NONE,
+                loc: LamLoc::NONE,
             });
             let function = a.function_(1, &[x], body, Default::default(), LamLoc::NONE);
             let end = a.var(f);
