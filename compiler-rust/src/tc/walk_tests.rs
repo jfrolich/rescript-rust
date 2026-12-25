@@ -1058,6 +1058,59 @@ fn the_type_of_a_call_is_lowered() {
     }
 }
 
+/// A local `let` of one record pattern is a `switch` of one case, and a `switch` on
+/// `true` and `false` an `if` (compiler/frontend/bs_builtin_ppx.ml:210-243, 373-400).
+#[test]
+fn what_the_front_end_rewrites_is_typed_as_rewritten() {
+    let records = "type b = {p: int, q: string}\ntype a = {p: int}\n";
+    let variants = "type u = A | B\ntype w = A | C\ntype o<'a> = {v: 'a}\n";
+    let mut side = NewSide::new();
+    for (types, text, accepted) in [
+        // The value is typed first, without an expected type.
+        (records, "let f = _ => {let {p} = {p: 1, q: \"\"}; p}", true),
+        (records, "let f = _ => {let {p} as r = {p: 1, q: \"\"}; r}", true),
+        (records, "let f = (x: b) => {let {p} = x; p}", true),
+        (records, "let f = _ => {let {p} = {{p: 1, q: \"\"}}; p}", true),
+        (records, "let f = _ => {let {p} = ({p: 1, q: \"\"}: b); p}", true),
+        (variants, "let f = _ => {let {v: B | A} = {v: A}; 1}", false),
+        (variants, "let f = _ => {let {v: C | A} = {v: A}; 1}", true),
+        (variants, "let f = _ => {let {v} = {v: x => x}; (v(1), v(\"\"))}", true),
+        // These are none.
+        (records, "let {p} = {p: 1, q: \"\"}", false),
+        (records, "let f = _ => {let {p} = {p: 1, q: \"\"} and z = 1; p}", false),
+        (records, "let f = _ => {let {p}: a = {p: 1, q: \"\"}; p}", false),
+        (records, "let f = _ => {let {p}: b = {p: 1, q: \"\"}; p}", true),
+        (records, "let f = _ => {let ({p}: b) = {p: 1, q: \"\"}; p}", true),
+        (records, "let f = _ => {let ({p}, _) = {({p: 1, q: \"\"}, 1)}; p}", false),
+        (variants, "let {v: B | A} = {v: A}", true),
+        (variants, "let f = _ => {let {v: B | A} = {v: A} and z = 1; z}", true),
+    ] {
+        let text = format!("{types}{text}");
+        for ways in WAYS {
+            let new = new_values(&mut side, &text, ways);
+            assert_eq!(new, old_values(&text), "{text}");
+            assert_eq!(matches!(new, Verdict::Accepted(_)), accepted, "{text}");
+        }
+    }
+    side.worker.w.assume_total = true;
+    for (text, place) in [
+        ("let a = switch 1 { | true => 1 | false => 2 }", "1"),
+        ("let a = switch true { | false => \"a\" | true => 1 }", "\"a\""),
+        ("let a = switch true { | false => 1 | true if true => \"b\" }", "\"b\""),
+        ("type a = {p: int}\nlet f = _ => {let {p} = 1; p}", "{p}"),
+        ("type a = {p: int}\nlet f = _ => {let {p} = 1 and z = 1; p}", "1"),
+    ] {
+        let (arena, structure) = parsed(text);
+        let answer = side
+            .worker
+            .walk(&unit_of(&arena, &structure), &mut side.units);
+        assert_eq!(answer, Err(Stop::Error), "{text}");
+        let error = side.worker.w.error.expect("an error of the walk");
+        assert_eq!(text_at(&arena, text, error.loc), place, "{text}");
+        side.worker.reset();
+    }
+}
+
 /// Annotations on expressions, parameters and bindings
 /// (compiler/ml/typecore.ml:1418, 1859, 3541, 4943-5103). OCaml's verdicts; the
 /// types are today's checker's too.

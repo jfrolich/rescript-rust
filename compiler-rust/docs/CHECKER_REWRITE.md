@@ -15128,6 +15128,35 @@ still there:
 | `named`, `pattern_group` | The group only grows |
 | `WalkState::error` | The first attempt's, which stands for the second's (4354) |
 
+**What the front end rewrites, and where the walk learns of it.** OCaml's checker gets a
+tree that `bs_builtin_ppx.ml` rewrote. Here most of it is rewritten in the tree too
+(`binary_ast/ppx.rs`; `ParseArena::get_expanded_expr` gives the result), and the walk has
+nothing to do. The rest is kept as written, for the printer and to save the copy, and
+a checker has to ask. Read off that file arm by arm, and off every call from
+`src/types` to a function about the shape of the tree. *Asked*: the same function as
+today's checker asks, never a copy of the rule.
+
+| Rewrite | OCaml | Where |
+|---|---|---|
+| a `switch` on `true` and `false` is an `if` | 210-243 | asked, `boolean_match_arms`: `Walker::enter`, `resume_if` |
+| a local `let` of one record or dict pattern, also with `as`, is a `switch` | 373-400 | asked, `single_record_binding`: `Walker::enter`, `cases_of`. A dict pattern declines itself, R5b-6 |
+| the suffix `l` of an integer | 93-98, 147 | asked, `integer_suffix_kept`, in a pattern and an expression |
+| `let? Ok(x) = e` | 244-363 | in the tree, a `switch` with the attribute `let.unwrap`, which only the text of a clash reads (R8c) |
+| `let (a, b) = (x, y)`, and a record pattern of a module | ast_tuple_pattern_flatten.ml | in the tree: several bindings, so neither of them is a `switch` |
+| `a->f(b)` | ast_exp_apply.ml:75-208 | in the tree |
+| `@this` on a function, a braced one, an arrow type | 77-91, 148-206; ast_core_type_class_type.ml | in the tree |
+| a regular expression | 110-131 | in the tree, a constraint over `%raw`: `Raw`, R5b-6 |
+| `%raw`, `%todo`, other extensions | 132-139 | nodes of their own: `Raw`, `ExtensionItem` |
+| `await e`; whether it may stand there | 411-433 | the node stays: `Async`, R5b-6. The place is checked before the checker (`ppx/check.rs`) |
+| `module M = await List` | 401-428, 722-795 | in the tree, with its module type: `Module`, R6d |
+| `@inline let x = 1`, also in an interface | 450-470, 575-622 | in the tree, an external |
+| other externals | 446-449 | kept as written for the checker: `value_item` declines them, R6e |
+| `%%private` | 700-717 | in the tree, a module and an open |
+| `@deriving` | ast_tdcls.ml | a derived item, no syntax: `DerivedItem`, R6g |
+| `[...a, b]`, `list{...a, b}`, `dict{...}` | made by the parser in OCaml | kept; today's checker asks `ast_spread::parts`: `Dict`, R5b-6 |
+| `@react.component` on a binding | the JSX transform | kept beside the binding (`ast_jsx_component`): `Jsx`, R5b-3 |
+| a `let` whose pattern has a GADT constructor is a `switch` | typecore.ml:2675-2699, the checker's own | such a pattern declines, R6c, which adds the rule to `Walker::enter` |
+
 Open, with what is done unless decided otherwise. (1) The first wave covers
 only 4.2% of the application's lines, but gives the speed on 608 real units. R5b-5 in
 place of R5b-4 would allow opens and decline each unit with a `switch` or another pattern

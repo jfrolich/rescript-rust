@@ -26,6 +26,7 @@ use super::{Declined, Stop};
 use crate::intern::StrIdx;
 use crate::parse_arena::{ExprIdx, PatIdx};
 use crate::parser::ast::{Attributes, ExpressionDesc, RecFlag};
+use crate::parser::parsetree_viewer::{boolean_match_arms, single_record_binding};
 use apply::Matching;
 use rows::{ExprRow, Rows};
 use typetexp::Annot;
@@ -517,7 +518,12 @@ impl<'a> Walker<'a> {
             ExpressionDesc::Pexp_constant(constant) => {
                 return self.enter_constant(node, *constant, walk);
             }
-            ExpressionDesc::Pexp_let((RecFlag::Nonrecursive, bindings, _)) => {
+            ExpressionDesc::Pexp_let((recursive @ RecFlag::Nonrecursive, bindings, _)) => {
+                // compiler/frontend/bs_builtin_ppx.ml:373-400.
+                if let Some(binding) = single_record_binding(arena, *recursive, *bindings) {
+                    self.no_warning_scope(&binding.pvb_attributes)?;
+                    return Ok(self.enter_switch(node, binding.pvb_expr, walk));
+                }
                 return self.enter_let(node, arena.vb_list(*bindings), walk);
             }
             ExpressionDesc::Pexp_fun(fun) => return self.enter_function(node, fun, walk),
@@ -529,7 +535,11 @@ impl<'a> Walker<'a> {
             ExpressionDesc::Pexp_constraint(parts) => {
                 return self.enter_constraint(node, parts.0, parts.1, walk);
             }
-            ExpressionDesc::Pexp_match((matched, _)) => {
+            ExpressionDesc::Pexp_match((matched, cases)) => {
+                // compiler/frontend/bs_builtin_ppx.ml:210-243.
+                if boolean_match_arms(arena, *cases).is_some() {
+                    return self.enter_if(node, *matched, walk);
+                }
                 return Ok(self.enter_switch(node, *matched, walk));
             }
             ExpressionDesc::Pexp_construct(..) => return self.enter_construct(node, walk),

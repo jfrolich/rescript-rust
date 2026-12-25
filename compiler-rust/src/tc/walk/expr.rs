@@ -15,6 +15,7 @@ use super::{ErrorKind, Flow, FrameKind, NONEXPANSIVE, Scheme, Typed, UNUSED, Wal
 use crate::parse_arena::{CoreTypeIdx, ExprIdx, LidentIdx};
 use crate::parser::ast::{Constant, ExpressionDesc, Loc, PexpFun};
 use crate::parser::longident::Longident;
+use crate::parser::parsetree_viewer::boolean_match_arms;
 
 const BOOL: u32 = predefined_index("bool");
 const UNIT: u32 = predefined_index("unit");
@@ -198,7 +199,8 @@ impl<'a> Walker<'a> {
         })
     }
 
-    /// `Pexp_ifthenelse` and `Pexp_ternary` (compiler/ml/typecore.ml:3292-3331).
+    /// `Pexp_ifthenelse` and `Pexp_ternary` (compiler/ml/typecore.ml:3292-3331), and
+    /// the `switch` whose two cases are `true` and `false`, which is one.
     ///
     /// State 0 is the condition, 1 the first branch, 2 the second. Slots, from
     /// state 2 on: the type and the flags of the first branch.
@@ -226,6 +228,11 @@ impl<'a> Walker<'a> {
         let (first, second) = match &self.annot.arena.get_expanded_expr(open.node).pexp_desc {
             ExpressionDesc::Pexp_ifthenelse(parts) => (parts.1, parts.2),
             ExpressionDesc::Pexp_ternary(parts) => (parts.1, Some(parts.2)),
+            ExpressionDesc::Pexp_match((_, cases)) => {
+                let arms = boolean_match_arms(self.annot.arena, *cases);
+                let (first, second) = arms.expect("a switch that is an if");
+                (first, Some(second))
+            }
             _ => unreachable!("the frame of an if"),
         };
         self.w.frames[frame].state += 1;
