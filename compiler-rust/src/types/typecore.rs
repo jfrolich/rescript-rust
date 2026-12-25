@@ -15326,6 +15326,8 @@ fn type_record(
     let expected_record_info =
         extract_concrete_record_type_info(expected_ty, env, &mut tctx.persistent_env, ctx);
     let mut record_opath_ty = expected_record_info.as_ref().map(|_| expected_ty);
+    // The type a report names: `p0` of `opath` (3114), as it was written.
+    let mut written_record_ty = expected_ty;
     // OCaml Pexp_record(None) (typecore.ml:2740-2746): `ty_record` is the
     // expected type only when it is a concrete record, else `newvar ()`; it is
     // unified with `instance env ty_expected` after the labels are typed.
@@ -15363,6 +15365,7 @@ fn type_record(
                 crate::types::generalize_structure(ctx, ctx.current_level(), ty);
                 record_ty = ty;
                 record_opath_ty = Some(record_ty);
+                written_record_ty = base_expr.exp_type;
             } else {
                 record_ty = ctx.new_var(None);
             }
@@ -15485,7 +15488,7 @@ fn type_record(
         // `Label.disambiguate` with the expected record path: a qualified
         // label of another type raises `Name_type_mismatch`
         // (typecore.ml:919-939).
-        if let Some(record_opath_ty) = record_opath_ty
+        if record_opath_ty.is_some()
             && let Some(err) = qualified_label_name_type_mismatch(
                 field.lid.loc,
                 resolved_lid,
@@ -15493,7 +15496,7 @@ fn type_record(
                 env,
                 &mut tctx.persistent_env,
                 ctx,
-                record_opath_ty,
+                written_record_ty,
             )
         {
             return Err(err);
