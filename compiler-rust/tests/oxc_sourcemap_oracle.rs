@@ -24,6 +24,11 @@ use std::{
 /// corpus is added or changed, look at what the test prints and put it here.
 const JOINED: [(&str, usize); 3] = [("runtime", 12), ("source_map", 0), ("tests/tests", 20)];
 
+/// The outputs per corpus that hold raw JavaScript, of which the text is
+/// compared by the rule for raw pieces (`text_oracle`) and the mappings as those
+/// of any other. An exact figure, so that no other file gets that rule unseen.
+const RAW: [(&str, usize); 3] = [("runtime", 0), ("source_map", 0), ("tests/tests", 0)];
+
 fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
@@ -81,6 +86,7 @@ fn run() {
     let mut failures = Vec::new();
     let mut mappings = 0;
     let mut joined = BTreeMap::new();
+    let mut raw_outputs = BTreeMap::new();
     for path in &files {
         let is_runtime = path.parent() == Some(runtime.as_path());
         // tests/tests publishes only ESM dependency metadata. Runtime publishes
@@ -202,11 +208,13 @@ fn run() {
             } else {
                 supported += 1;
                 mapped_outputs += usize::from(!mapping_sequence::sequence(&actual_map).is_empty());
+                let raw = stats.take_raw_segments();
+                *raw_outputs.entry(corpus).or_insert(0) += usize::from(!raw.is_empty());
                 failures.extend(text_oracle::differences(
                     &format!("{} {format:?}", path.strip_prefix(root).unwrap().display()),
                     &legacy,
                     &actual,
-                    &stats.take_raw_segments(),
+                    &raw,
                     mode,
                 ));
             }
@@ -227,7 +235,13 @@ fn run() {
     println!(
         "{mappings} mappings; joined and of those on two source lines, per corpus: {joined:?}"
     );
+    println!("Outputs with raw JavaScript, per corpus: {raw_outputs:?}");
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+    assert_eq!(
+        raw_outputs.into_iter().collect::<Vec<_>>(),
+        RAW,
+        "outputs with raw JavaScript per corpus, left what is and right what `RAW` says"
+    );
     let joined: Vec<_> = joined
         .into_iter()
         .map(|(corpus, (joined, _))| (corpus, joined))
@@ -276,4 +290,40 @@ fn attachment_modes_keep_metadata_and_nonempty_sequences() {
     assert_eq!(inline, format!("{hidden}{}", inline_comment(&actual)));
     assert!(!map_path.exists());
     assert_eq!(stats.snapshot().supported, 3);
+}
+
+/// The rule for raw JavaScript is no looser than it has to be: another byte in
+/// a raw piece is a difference, and so is one outside of it.
+#[test]
+fn a_changed_byte_in_or_outside_raw_javascript_is_a_difference() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("Raw.res");
+    std::fs::write(
+        &source,
+        "let raw = %raw(`function (a,b) { return a  +  b }`)\nlet other = 41\n",
+    )
+    .unwrap();
+    let stats = Arc::new(PrinterStats::with_raw_audit());
+    let mut options = CompilerOptions {
+        source_filename: Some(source.to_string_lossy().into_owned()),
+        ..CompilerOptions::default()
+    };
+    let legacy = compile_file_to_js_with_options(&source, &options).unwrap();
+    options.js_printer = PrinterMode::Oxc(stats.clone());
+    let actual = compile_file_to_js_with_options(&source, &options).unwrap();
+    let raw = stats.take_raw_segments();
+    assert_eq!(raw.len(), 1);
+    let mode = ReformatOptions {
+        split_file: true,
+        drop_decoration_comments: true,
+        ..Default::default()
+    };
+    let differences = |text: &str| text_oracle::differences("Raw", &legacy, text, &raw, mode);
+    assert_eq!(differences(&actual), Vec::<String>::new());
+    // Of the same length, so that the ranges of the piece stay. The second is
+    // a space only, which `reformat` does not see.
+    for (from, to) in [("a  +  b", "a  -  b"), ("a  +  b", "a +   b"), ("41", "42")] {
+        assert_eq!(actual.matches(from).count(), 1, "{from}");
+        assert_ne!(differences(&actual.replace(from, to)), Vec::<String>::new(), "{to}");
+    }
 }

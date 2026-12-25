@@ -3,8 +3,7 @@
 use js_reformat::{ReformatOptions, reformat};
 use rescript_compiler::emit::RawSegment;
 
-/// `actual` with a placeholder for each piece of raw JavaScript, which is
-/// asserted to be the text of the IR.
+/// `actual` with a placeholder for each piece of raw JavaScript.
 fn mask_raw(actual: &str, segments: &[RawSegment]) -> String {
     let mut masked = String::new();
     let mut cursor = 0;
@@ -12,11 +11,6 @@ fn mask_raw(actual: &str, segments: &[RawSegment]) -> String {
         let range = &segment.replacement_range;
         assert!(range.start >= cursor && range.end <= actual.len());
         assert!(segment.text_range.start >= range.start && segment.text_range.end <= range.end);
-        assert_eq!(
-            &actual[segment.text_range.clone()],
-            segment.text,
-            "verbatim IR payload"
-        );
         masked.push_str(&actual[cursor..range.start]);
         masked.push_str(&segment.placeholder);
         cursor = range.end;
@@ -53,6 +47,15 @@ pub fn differences(
         failures.push(format!(
             "{name}: reference differs\nEXPECTED:\n{expected}\nACTUAL:\n{actual}"
         ));
+    }
+    for segment in raw {
+        let written = &actual[segment.text_range.clone()];
+        if written != segment.text {
+            failures.push(format!(
+                "{name}: raw piece differs\nEXPECTED:\n{}\nACTUAL:\n{written}",
+                segment.text
+            ));
+        }
     }
     let masked = mask_raw(actual, raw);
     let masked_normalized = canonical("masked candidate", &masked);

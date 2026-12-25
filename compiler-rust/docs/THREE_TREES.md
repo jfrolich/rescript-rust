@@ -3531,7 +3531,7 @@ more of ours is never accepted. This is about the new printer only.
 | `tests/tests` | 20 | 10 |
 | `tests/build_tests/source_map`, both module formats | 0 | 0 |
 
-Of 33,613 mappings in all; the others are equal. The number per corpus is an exact
+Of 33,678 mappings in all; the others are equal. The number per corpus is an exact
 figure in the test (`JOINED`). On two lines, an error in the inner part is reported
 at the line of the outer one.
 
