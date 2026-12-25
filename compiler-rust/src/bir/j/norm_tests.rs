@@ -1080,6 +1080,34 @@ fn je5_je6_variable_and_guard_triggers() {
         }
     }
 }
+/// `x && (l && x)` is `x && l` in the node of the right operand: with its
+/// location and its comment (`{e2 with ...}`, js_exp_make.ml:1277).
+#[test]
+fn je5_je6_turned_junction_keeps_its_location() {
+    let loc = crate::lambda::LamLoc::for_test(19);
+    let make = |op: BinOp, a: &mut JsArena| {
+        let (left, other, again) = (var(a, "x"), atom(a, 11), var(a, "x"));
+        let comment = Some(a.str("turned"));
+        let kind = ExprKind::Bin(op, other, again);
+        vec![left, a.expr_with(kind, Cold { comment, source_loc: Some(loc) })]
+    };
+    for op in [BinOp::And, BinOp::Or] {
+        let mut a = JsArena::new();
+        let v = make(op, &mut a);
+        let turned = e::bin(op, v[0], v[1], &mut a);
+        assert_eq!(a.expr_loc(turned), Some(loc));
+        assert_eq!(a.expr_cold(turned).comment, a.expr_cold(v[1]).comment);
+        oracle(
+            |a| make(op, a),
+            |a, v| e::bin(op, v[0], v[1], a),
+            |b, v| {
+                let turned = n::je4_bin(b, op, v[0], v[1]);
+                assert_eq!(b.cold(turned).unwrap().loc, loc);
+                turned
+            },
+        );
+    }
+}
 #[test]
 fn je7_nested_conditionals_negations_and_unit_suffixes() {
     for nested_then in [false, true] {
