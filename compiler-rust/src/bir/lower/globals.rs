@@ -94,8 +94,8 @@ pub(super) fn is_js_global(ident: &Ident) -> bool {
 }
 
 impl Globals {
-    /// The live references to the referenced globals. One read per variable of
-    /// a row.
+    /// The live references to the referenced globals. Cost: one read per
+    /// variable of a row.
     fn references(&self, scope: &super::scope::Scope) -> usize {
         self.links.iter().map(|link| scope.uses[link.item as usize].remaining as usize).sum()
     }
