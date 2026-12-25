@@ -98,17 +98,19 @@ impl<'a> Walker<'a> {
         }
     }
 
-    /// `exception E(..)` as an item. `arms`: it is one of an implementation.
+    /// `exception E(..)` as an item: its member row. `arms`: it is one of an
+    /// implementation.
     pub fn exception_item(
         &mut self,
         declared: &ExtensionConstructor,
         arms: bool,
-    ) -> Result<(), Stop> {
+    ) -> Result<u32, Stop> {
         let level = self.annot.c.g.level;
         let result = self.exception(declared);
         self.annot.c.g.level = level;
-        self.bind_exception(declared, result?, arms);
-        Ok(())
+        let member = result?;
+        self.bind_exception(declared, member, arms);
+        Ok(member)
     }
 
     /// `Pexp_letexception` (compiler/ml/typecore.ml:3762-3773): the exception is in

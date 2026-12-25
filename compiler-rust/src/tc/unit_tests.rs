@@ -17,6 +17,8 @@ use crate::parser::{Parser, module};
 enum Says {
     /// A group that is checked.
     Checked,
+    /// An item that binds values, and is checked.
+    Value,
     /// Nothing: an attribute.
     Nothing,
     /// The tree says that the unit declines.
@@ -24,7 +26,7 @@ enum Says {
     /// The translation says it.
     Walk(Stop),
 }
-use Says::{Checked, Nothing, Scan, Walk};
+use Says::{Checked, Nothing, Scan, Value, Walk};
 
 /// The items of a unit: `NN` stands for a number of its own in each item.
 const BOTH: &[(&str, Says)] = &[
@@ -38,17 +40,15 @@ const BOTH: &[(&str, Says)] = &[
     ("@@warning(\"-27\")", Scan(Declined::WarningAttribute)),
     ("@@warnerror(\"+a\")", Scan(Declined::WarningAttribute)),
     ("@@ppwarning(\"x\")", Scan(Declined::WarningAttribute)),
+    ("external fNN: int => int = \"%identity\"", Value),
+    ("external fNN: int => int = \"#raw\"", Value),
+    ("external fNN: int => int = \"?raw\"", Value),
+    ("external fNN: int = \"%raw\"", Value),
+    ("external fNN: int = \"?raw\"", Walk(Stop::Error)),
+    ("external fNN: nothing => int = \"%raw\"", Walk(Stop::Error)),
     (
-        "external fNN: int => int = \"%identity\"",
-        Scan(Declined::IntrinsicExternal),
-    ),
-    (
-        "external fNN: int => int = \"#raw\"",
-        Scan(Declined::IntrinsicExternal),
-    ),
-    (
-        "external fNN: int => int = \"?raw\"",
-        Scan(Declined::IntrinsicExternal),
+        "@warning(\"-3\") external fNN: int => int = \"%raw\"",
+        Scan(Declined::WarningAttribute),
     ),
     (
         "@val external fNN: int => int = \"f\"",
@@ -132,7 +132,7 @@ const BOTH: &[(&str, Says)] = &[
 ];
 
 const IMPLEMENTATION: &[(&str, Says)] = &[
-    ("let xNN = 1", Nothing),
+    ("let xNN = 1", Value),
     ("let rec xNN = 1", Scan(Declined::Expression)),
     ("Js.log(1)", Scan(Declined::Expression)),
     ("module MNN = {}", Scan(Declined::Module)),
@@ -143,7 +143,8 @@ const IMPLEMENTATION: &[(&str, Says)] = &[
 ];
 
 const INTERFACE: &[(&str, Says)] = &[
-    ("let xNN: int", Scan(Declined::ValueDeclaration)),
+    ("let xNN: int", Value),
+    ("let twice: int", Value),
     ("module MNN: {}", Scan(Declined::Module)),
     ("module MNN = N", Scan(Declined::Module)),
     ("module rec MNN: S", Scan(Declined::RecursiveModule)),
@@ -190,7 +191,14 @@ fn answer(worker: &mut Worker, unit: &Unit<'_>) -> Result<Vec<Group>, Stop> {
     result
 }
 
+/// How many items of a unit that is checked to its end bind values.
+fn values(worker: &mut Worker, unit: &Unit<'_>) -> usize {
+    let checked = worker.check_unit(unit, &mut Published::default());
+    checked.expect("checked to its end").values.len()
+}
+
 fn assert_forgotten(worker: &Worker) {
+    assert!(worker.values.is_empty());
     assert!(worker.groups.is_empty());
     assert_eq!(worker.decls.rows.len(), worker.decls.first as usize);
     assert_eq!(worker.c.types.rows.len(), worker.decls.first as usize);
@@ -207,14 +215,17 @@ fn every_kind_of_item_has_its_answer() {
         for &(snippet, says) in BOTH.iter().chain(own) {
             let text = snippet.replace("NN", "0");
             let (arena, file) = File::parse(&text, interface);
-            let result = answer(&mut worker, &file.unit(&arena));
+            let unit = file.unit(&arena);
+            let result = answer(&mut worker, &unit);
+            let result = result.map(|groups| (groups.len(), values(&mut worker, &unit)));
             let expected = match says {
-                Checked => Ok(1),
-                Nothing => Ok(0),
+                Checked => Ok((1, 0)),
+                Value => Ok((0, 1)),
+                Nothing => Ok((0, 0)),
                 Scan(reason) => Err(Stop::Declined(reason)),
                 Walk(stop) => Err(stop),
             };
-            assert_eq!(result.map(|groups| groups.len()), expected, "{text}");
+            assert_eq!(result, expected, "{text}");
         }
     }
 }
@@ -463,7 +474,7 @@ fn generated_files_stop_at_the_first_reason() {
             .iter()
             .chain(own)
             .filter(|(_, says)| match file % 6 / 2 {
-                0 => matches!(says, Checked | Nothing),
+                0 => matches!(says, Checked | Value | Nothing),
                 1 => !matches!(says, Scan(_)),
                 _ => true,
             })
@@ -475,7 +486,7 @@ fn generated_files_stop_at_the_first_reason() {
             // Mostly items without a reason, so that one stands late.
             let (snippet, says) = loop {
                 let found = pool[below(pool.len())];
-                if !quiet || matches!(found.1, Checked | Nothing) || below(12) == 0 {
+                if !quiet || matches!(found.1, Checked | Value | Nothing) || below(12) == 0 {
                     break *found;
                 }
             };
@@ -515,6 +526,8 @@ fn generated_files_stop_at_the_first_reason() {
             (None, Ok(found)) => {
                 let found: Vec<u32> = found.iter().map(|group| group.item).collect();
                 assert_eq!(found, groups, "{text}");
+                let bound = items.iter().filter(|&&says| says == Value).count();
+                assert_eq!(values(&mut worker, &unit), bound, "{text}");
                 tally[3] += 1;
             }
             (expected, found) => panic!("{expected:?} and {found:?}\n{text}"),

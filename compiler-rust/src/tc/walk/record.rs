@@ -288,7 +288,7 @@ impl<'a> Walker<'a> {
     /// `check_univars` (2249-2275) of the variables from slot `vars` on: each is
     /// still a variable of its own, and is universal from now on. One head
     /// expansion and one generalization each.
-    fn stay_general(&mut self, vars: usize) -> bool {
+    pub(super) fn stay_general(&mut self, vars: usize) -> bool {
         let c = &mut *self.annot.c;
         for at in vars..self.w.values.len() {
             let var = Ty(self.w.values[at]);

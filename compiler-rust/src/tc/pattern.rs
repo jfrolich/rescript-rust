@@ -15,9 +15,9 @@ use super::unify::Clash;
 use super::walk::rows::PatRow;
 use super::walk::{ErrorKind, Scheme, UNUSED, Walker};
 use super::{Declined, Stop};
-use crate::parse_arena::{ParseArena, PatIdx};
+use crate::parse_arena::{CoreTypeIdx, ParseArena, PatIdx};
 use crate::parser::ast::{
-    ClosedFlag, Constant, DictPatternEntry, PatternDesc, PatternRecordField, StringConst, StringLoc,
+    ClosedFlag, Constant, CoreTypeDesc, DictPatternEntry, PatternDesc, PatternRecordField, StringConst, StringLoc,
 };
 use crate::types::decl::parse_ocaml_int_constant;
 
@@ -377,6 +377,9 @@ impl<'a> Walker<'a> {
                 }
                 return self.next_part();
             }
+            PatternDesc::Ppat_constraint(parts) => {
+                return self.enter_annotated(frame, parts.0, parts.1, loc, binds);
+            }
             PatternDesc::Ppat_construct(..) => {
                 self.w.pats.frames.push(frame);
                 return self.enter_construct_pattern(node, expected, loc);
@@ -398,7 +401,6 @@ impl<'a> Walker<'a> {
                 return self.enter_dict_pattern(entries, loc);
             }
             PatternDesc::Ppat_variant(_) | PatternDesc::Ppat_type(_) => Declined::VariantExpression,
-            PatternDesc::Ppat_constraint(_) => Declined::Expression,
             PatternDesc::Ppat_unpack(_) => Declined::Pack,
             // One at the top of a case of a `switch` is taken off there.
             PatternDesc::Ppat_exception(_) => {
@@ -452,12 +454,136 @@ impl<'a> Walker<'a> {
             }
             PatternDesc::Ppat_record(..) => self.resume_record_pattern(at, part),
             PatternDesc::Ppat_dict(entries) => self.resume_dict_pattern(at, entries, part),
+            PatternDesc::Ppat_constraint(parts) => Ok(self.resume_annotated(frame, parts.0, part)),
             _ => {
                 let construct = matches!(pattern.ppat_desc, PatternDesc::Ppat_construct(..));
                 let slot = frame.base as usize + CONSTRUCT_PARTS * usize::from(construct);
                 self.w.values[slot + frame.state as usize] = part;
                 self.w.pats.frames[at].state += 1;
                 self.next_part()
+            }
+        }
+    }
+
+    /// `Ppat_constraint` (compiler/ml/typecore.ml:1859-1873) up to the pattern in
+    /// it: one instance of the annotation is the pattern's type, another is
+    /// expected of what is in it. Slot: the first. A variable with a polymorphic
+    /// annotation (1418-1443) is typed at once: its scheme is an instance of the
+    /// type, generalized; the pattern has the type itself.
+    ///
+    /// Cost: `Annot::transl_delayed`, one unification, and 1 step a node for the
+    /// generalization and each instance.
+    fn enter_annotated(
+        &mut self,
+        frame: PatFrame,
+        inner: PatIdx,
+        annotation: CoreTypeIdx,
+        loc: u32,
+        binds: BinderKind,
+    ) -> Result<PatFlow, Stop> {
+        let arena = self.annot.arena;
+        let pattern = arena.get_pat(inner);
+        let quantified = matches!(
+            arena.get_core_type(annotation).ptyp_desc,
+            CoreTypeDesc::Ptyp_poly(_)
+        );
+        if let (PatternDesc::Ppat_var(name), true) = (&pattern.ppat_desc, quantified) {
+            let place = pattern.ppat_loc.0;
+            let ty = self.annot.transl_delayed(annotation);
+            let ty = self.annotated(ty)?;
+            if self.annot.c.unify(ty, frame.expected).is_err() {
+                return Err(self.pattern_clash(place));
+            }
+            let slots = self.w.values.len();
+            self.annot.c.g.begin_def();
+            let poly = self.polymorphic(ty).expect("a quantified annotation");
+            let scheme = self.instance_poly(false, poly);
+            self.annot.c.g.end_def();
+            self.w.values.truncate(slots);
+            self.annot.c.generalize(scheme);
+            let binder = self.variable(inner, name, place, scheme, binds)?;
+            let pat = self.row(PatKind::Var, 0, binder.0, NONE, 0, ty, place);
+            self.written(inner, pat, ty, NONE);
+            return Ok(self.written(frame.node, pat, ty, NONE));
+        }
+        self.annot.c.g.begin_def();
+        let ty = self.annot.transl_delayed(annotation);
+        let ty = self.annotated(ty)?;
+        let ty = self.leave_annotation(ty);
+        let own = self.instance_of(ty);
+        let expected = self.instance_of(ty);
+        if self.annot.c.unify(own, frame.expected).is_err() {
+            return Err(self.pattern_clash(loc));
+        }
+        self.w.pats.frames.push(frame);
+        self.w.values.push(own.0);
+        Ok(PatFlow::Child(inner, expected))
+    }
+
+    /// The pattern of an annotation is typed (1873-1891): it gets the type of the
+    /// annotation. A variable becomes `_ as x`, the `_` with the type that was
+    /// expected, which is what [`Walker::as_type`] reads. O(1), and 1 step an
+    /// annotation right around that variable.
+    fn resume_annotated(&mut self, frame: PatFrame, inner: PatIdx, part: u32) -> PatFlow {
+        let own = Ty(self.w.values[frame.base as usize]);
+        self.leave_pattern();
+        let mut pat = part;
+        let row = &mut self.w.pats.rows[part as usize];
+        if row.kind == PatKind::Var {
+            let binder = std::mem::replace(&mut row.a, NONE);
+            row.kind = PatKind::Any;
+            let loc = self.w.pats.locs[part as usize];
+            pat = self.row(PatKind::Alias, 0, binder, part, 0, own, loc);
+            // The variable's node finds its binder when it is typed again.
+            let mut node = inner;
+            loop {
+                #[cfg(test)]
+                super::steps::tick();
+                self.w.rows.pats[node.0 as usize].pat = pat;
+                match &self.annot.arena.get_pat(node).ppat_desc {
+                    PatternDesc::Ppat_constraint(parts) => node = parts.0,
+                    _ => break,
+                }
+            }
+        } else {
+            row.ty = own;
+        }
+        self.written(frame.node, pat, own, NONE)
+    }
+
+    /// The node of `ty` when it is a polymorphic type (`Tpoly`). O(1).
+    pub fn polymorphic(&mut self, ty: Ty) -> Option<Ty> {
+        if ty.0 == NONE {
+            return None;
+        }
+        let ty = self.annot.c.g.repr(ty);
+        let node = self.annot.c.g.nodes[ty.0 as usize];
+        is_polymorphic(self.annot.c, node).then_some(ty)
+    }
+
+    /// `Checker::instance_poly`, the new variables, with the names of the old
+    /// ones, pushed on `WalkState::values`.
+    pub fn instance_poly(&mut self, fixed: bool, poly: Ty) -> Ty {
+        let mut vars = std::mem::take(&mut self.decls.uses.copies);
+        vars.clear();
+        let ty = self.annot.c.instance_poly(fixed, true, poly, &mut vars);
+        self.w.values.extend(vars.iter().map(|ty| ty.0));
+        self.decls.uses.copies = vars;
+        ty
+    }
+
+    /// Whether a typed pattern is a variable or `_` under `as` and annotations:
+    /// it matches every value, and as the only case it is needed. 1 step an
+    /// `as`.
+    pub fn matches_all(&self, mut pat: u32) -> bool {
+        loop {
+            #[cfg(test)]
+            super::steps::tick();
+            let row = self.w.pats.rows[pat as usize];
+            match row.kind {
+                PatKind::Any | PatKind::Var => return true,
+                PatKind::Alias => pat = row.first,
+                _ => return false,
             }
         }
     }

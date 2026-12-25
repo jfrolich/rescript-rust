@@ -1,7 +1,7 @@
 //! Tests of the small constructs of expressions (CHECKER_REWRITE.md 10.22, "R5b-6
 //! as designed"). Every verdict, place and warning was OCaml's first.
 
-use super::decl_oracle::{Library, NewSide, Verdict, old_judge_in, parsed, unit_of};
+use super::decl_oracle::{Library, NewSide, Published, Verdict, old_judge_in, parsed, unit_of};
 use super::member_oracle::PROMISES;
 use super::pattern::{PatKind, PossibleMode};
 use super::scope::{ARMED_MATCH, BinderKind, Warning, WarningKind};
@@ -12,7 +12,7 @@ use super::walk_oracle::{
     WAYS, new_values, new_values_of, new_values_opening, old_values, old_values_in, values_of,
 };
 use super::walk_tests::{linear, linear_among, on_a_deep_stack};
-use super::{Declined, Published, Stop, steps};
+use super::{Declined, Stop, steps};
 use crate::parse_arena::{LocIdx, ParseArena};
 use crate::parser::ast::StructureItem;
 
