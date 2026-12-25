@@ -4914,7 +4914,9 @@ impl TypeContext {
     }
 
     /// Retain parser allocation identity alongside interned coordinates.
-    /// The arena's lazily assigned scope survives moves and later contexts.
+    /// The arena's lazily assigned scope survives moves and later contexts; a
+    /// later context of the same unit resumes the numbering of the earlier one
+    /// ([`Self::resume_location_scopes`]).
     pub fn intern_ast_loc(
         &self,
         arena: &crate::parse_arena::ParseArena,
@@ -4975,6 +4977,21 @@ impl TypeContext {
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         ("source unit", unit).hash(&mut hash);
         self.location_namespace.set(Some(hash.finish()));
+    }
+
+    /// Number the scopes of this context from `next` on, where the discarded
+    /// attempt at the same unit stopped ([`Self::next_location_scope`]). The
+    /// syntax both attempts check keeps the scope it was given in the first
+    /// ([`Self::intern_ast_loc`]); numbered from the start, a decoded interface
+    /// would be given that scope again. O(1), once per retry.
+    pub(crate) fn resume_location_scopes(&self, next: u32) {
+        assert_eq!(self.next_identity_scope.get(), 1);
+        self.next_identity_scope.set(next);
+    }
+
+    /// The number of the next scope of this context.
+    pub(crate) fn next_location_scope(&self) -> u32 {
+        self.next_identity_scope.get()
     }
 
     /// A scope for one parser arena or decoded interface. Named compilations
