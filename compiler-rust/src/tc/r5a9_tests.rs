@@ -7,8 +7,8 @@ use super::canonical::exact_signature;
 use super::decl_oracle::{
     Group, Library, NewSide, Published, Rng, Verdict, generate, generate_abbreviations,
     generate_mutual, generate_mutual_variants, generate_optional, generate_records, generate_ring,
-    generate_signs, generate_variants, generate_wild, parsed, source, tied_member, todays_exact,
-    unit_of,
+    generate_signs, generate_variants, generate_wild, opening, parsed, source, tied_member,
+    todays_exact, unit_of,
 };
 use super::expand::MEMO_PRIVATE;
 use super::graph::CONSTR;
@@ -60,7 +60,7 @@ fn assert_same_text(text: &str, old: &str, new: &Segment) {
 
 /// What today's checker publishes for `text`, as [`exact_signature`].
 fn todays_answer(registry: &ModuleRegistry, text: &str) -> Result<String, String> {
-    todays_exact(registry, &[], text)
+    todays_exact(registry, &opening(&[]), text)
 }
 
 /// How many of `seeds` both accept; every one of them has one text. Today's
@@ -134,7 +134,7 @@ fn generated_values_publish_todays_text() {
             let Ok(new) = published_opening(&mut side, &opens, &text) else {
                 continue;
             };
-            let old = todays_exact(&library.registry, &opens, &text)
+            let old = todays_exact(&library.registry, &opening(&opens), &text)
                 .unwrap_or_else(|error| panic!("seed {seed}: {text}\n{error}"));
             assert_same_text(&text, &old, &new);
             agreed += 1;
@@ -164,7 +164,7 @@ fn generated_members_publish_todays_text() {
         let Ok(new) = published_opening(&mut side, &opens, &text) else {
             continue;
         };
-        let old = todays_exact(&library.registry, &opens, &text)
+        let old = todays_exact(&library.registry, &opening(&opens), &text)
             .unwrap_or_else(|error| panic!("seed {seed}: {text}\n{error}"));
         assert_same_text(&text, &old, &new);
         agreed += 1;
@@ -469,7 +469,7 @@ fn a_use_of_a_deprecated_item_declines() {
         "@deprecated external own: int => int = \"%a\"\nlet a = w",
     ] {
         let new = published_opening(&mut side, &opens, text).expect(text);
-        let old = todays_exact(&library.registry, &opens, text).expect(text);
+        let old = todays_exact(&library.registry, &opening(&opens), text).expect(text);
         assert_same_text(text, &old, &new);
     }
 }
@@ -499,6 +499,30 @@ fn a_deprecated_let_is_published_for_every_variable() {
         text_at(&arena, use_all, warning.loc)
     });
     assert_eq!(warned.collect::<Vec<_>>(), ["Old.x", "Old.p", "Old.q"]);
+}
+
+/// The runtime package is compiled with `-no-keep-locs`
+/// (compiler/ml/subst.ml:57-67): what it publishes is the same in every checkout.
+#[test]
+fn a_unit_without_locations_names_no_file() {
+    let text = "@foo type t = {x: int}\ntype u = @bar A | B(t)\n@deprecated(\"no\") let v = 1";
+    let (arena, structure) = parsed(text);
+    let unit = Unit {
+        keep_locations: false,
+        ..unit_of(&arena, &structure)
+    };
+    let NewSide { worker, units, .. } = &mut NewSide::new();
+    let segment = worker
+        .check_unit(&unit, units)
+        .map(|mut checked| checked.publish(&unit, None));
+    let segment = segment.ok().expect("checked");
+    let options = crate::driver::CompilerOptions {
+        keep_locs: false,
+        ..opening(&[])
+    };
+    let today = todays_exact(&ModuleRegistry::new(), &options, text).expect("accepted");
+    assert_same_text(text, &today, &segment);
+    assert!(!today.contains("Case.res"), "{today}");
 }
 
 /// Two units of today's that differ in one thing the canonical text does not

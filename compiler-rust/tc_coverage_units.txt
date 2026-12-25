@@ -374,6 +374,7 @@ tests/tests Exception tests/tests/src/exception_value_test.res
 tests/tests WarningAttribute tests/tests/src/exhausted_default_test.res
 tests/tests Exception tests/tests/src/exn_rebind_unknown_test.res
 tests/tests Checked tests/tests/src/exotic_labels_test.res
+tests/tests Open tests/tests/src/expected_type_of_abbreviation_test.res
 tests/tests Open tests/tests/src/exponentiation_test.res
 tests/tests Checked tests/tests/src/export_keyword.res
 tests/tests Expression tests/tests/src/ext_array_test.res
@@ -746,6 +747,10 @@ tests/tests ObjectType tests/tests/src/object_poly_field.resi
 tests/tests InlineRecord tests/tests/src/object_type_spreads.res
 tests/tests Module tests/tests/src/offset.res
 tests/tests FfiExternal tests/tests/src/omit_trailing_undefined_in_external_calls.res
+tests/tests ModuleType tests/tests/src/opened_functor.res
+tests/tests Module tests/tests/src/opened_functor_by_path.res
+tests/tests Open tests/tests/src/opened_functor_test.res
+tests/tests Open tests/tests/src/opened_functor_user.res
 tests/tests Module tests/tests/src/option_encoding_test.res
 tests/tests Open tests/tests/src/option_known_some_test.res
 tests/tests Open tests/tests/src/option_nested_marker_test.res
@@ -838,6 +843,7 @@ tests/tests Open tests/tests/src/recursive_module_test.res
 tests/tests Expression tests/tests/src/recursive_react_component.res
 tests/tests Open tests/tests/src/recursive_records_test.res
 tests/tests ModuleType tests/tests/src/recursive_unbound_module_test.res
+tests/tests Open tests/tests/src/recursive_unboxed_constructor_test.res
 tests/tests Open tests/tests/src/refutable_param_test.res
 tests/tests Open tests/tests/src/regexp_literal_test.res
 tests/tests Include tests/tests/src/regression_print.res

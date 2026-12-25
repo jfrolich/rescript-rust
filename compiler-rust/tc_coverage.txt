@@ -26,11 +26,11 @@ tests/tests Interface 13
 tests/tests Jsx 2
 tests/tests Labels 5
 tests/tests Loop 6
-tests/tests Module 166
-tests/tests ModuleType 42
+tests/tests Module 167
+tests/tests ModuleType 43
 tests/tests ObjectExpression 8
 tests/tests ObjectType 10
-tests/tests Open 210
+tests/tests Open 214
 tests/tests PolyVariantType 2
 tests/tests PrivateRow 1
 tests/tests PrivateType 3

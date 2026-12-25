@@ -967,20 +967,15 @@ pub(crate) fn todays_answer(registry: &ModuleRegistry, text: &str) -> Result<Str
     todays_answer_opened(registry, &[], text)
 }
 
-/// The unit today's checker publishes for `text`, compiled with an `-open` of each
-/// of `opens`. It is not shareable: read into a context, a shareable unit takes a
+/// The unit today's checker publishes for `text`. It is not shareable: read into a context, a shareable unit takes a
 /// page of the pool every test of the process shares, for good, and the pool has
 /// 65,536.
 fn todays_unit(
     registry: &ModuleRegistry,
-    opens: &[String],
+    options: &CompilerOptions,
     text: &str,
 ) -> Result<Arc<PortablePersStruct>, String> {
-    let options = CompilerOptions {
-        open_modules: opens.to_vec(),
-        ..old_options()
-    };
-    match compile_source_in_process(text, "Case.res", "Case", &options, registry, false, None) {
+    match compile_source_in_process(text, "Case.res", "Case", options, registry, false, None) {
         Err(error) => Err(error.to_string()),
         Ok(compiled) => {
             let mut unit = compiled.pers_struct.expect("published signature");
@@ -992,13 +987,21 @@ fn todays_unit(
     }
 }
 
+/// [`old_options`] with an `-open` for each of `opens`.
+pub(crate) fn opening(opens: &[String]) -> CompilerOptions {
+    CompilerOptions {
+        open_modules: opens.to_vec(),
+        ..old_options()
+    }
+}
+
 /// `tc::canonical::exact_signature` of what today's checker publishes for `text`.
 pub(crate) fn todays_exact(
     registry: &ModuleRegistry,
-    opens: &[String],
+    options: &CompilerOptions,
     text: &str,
 ) -> Result<String, String> {
-    let unit = todays_unit(registry, opens, text)?;
+    let unit = todays_unit(registry, options, text)?;
     let segment = segment_of("Case", &unit);
     Ok(super::canonical::exact_signature(&segment))
 }
@@ -1009,7 +1012,7 @@ pub(crate) fn todays_answer_opened(
     opens: &[String],
     text: &str,
 ) -> Result<String, String> {
-    let unit = todays_unit(registry, opens, text)?;
+    let unit = todays_unit(registry, &opening(opens), text)?;
     let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
     let old = internalize_pers_struct(unit, &ctx);
     Ok(crate::types::canonical_sig::canonical_signature(
@@ -2373,6 +2376,7 @@ pub(crate) fn unit_of<'a>(arena: &'a ParseArena, structure: &'a [StructureItem])
         arena,
         items: Items::Implementation(structure),
         has_interface: false,
+        keep_locations: true,
         opens: Opens {
             nopervasives: true,
             modules: &[],

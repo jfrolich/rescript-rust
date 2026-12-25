@@ -16063,6 +16063,10 @@ attributes are of the unit's own syntax.
 (typemod.ml:1444-1469; `WalkState::deprecated`), and no other attribute of it: the
 unit itself is not warned, every other is.
 
+*Without `-keep-locs`* (`Unit::keep_locations`; subst.ml:57-67) every place is
+`Location.none`. The runtime package is compiled so: its segment is shared, and names no
+file of the checkout it was made in.
+
 *A published node says nothing of the worker*: `MEMO_PRIVATE`, which describes the memo
 slot of a node, is taken off, as the slot is emptied.
 

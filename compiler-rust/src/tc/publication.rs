@@ -421,6 +421,7 @@ struct Out<'a> {
     graph: Graph,
     w: Writer,
     arena: &'a ParseArena,
+    keep_locations: bool,
     stamp: i32,
 }
 
@@ -457,8 +458,24 @@ impl Out<'_> {
         self.ident(name, self.stamp - 1, scope)
     }
 
-    /// The row of a location of the unit's own source. O(1).
+    /// The row of a location of the unit's own source, or of `Location.none`
+    /// when the unit keeps none ([`Unit::keep_locations`]). O(1).
     fn loc(&mut self, loc: u32) -> u32 {
+        if !self.keep_locations {
+            let none = PositionRow {
+                filename: NONE,
+                line: 0,
+                beginning_of_line: 0,
+                offset: 0,
+            };
+            let row = LocationRow {
+                start: none,
+                end: none,
+                origin: 0,
+                ghost: true,
+            };
+            return push(&mut self.w.rows.locations, row);
+        }
         let location = self.arena.to_location(LocIdx(loc));
         let arena = self.arena;
         let mut position = |position: crate::location::Position| PositionRow {
@@ -544,6 +561,7 @@ pub(super) fn publish_unit(
         graph: Graph::default(),
         w: Writer::default(),
         arena: unit.arena,
+        keep_locations: unit.keep_locations,
         stamp: FIRST_STAMP,
     };
     let name = out.w.string(unit.name);
