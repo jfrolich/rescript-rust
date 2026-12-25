@@ -18,7 +18,7 @@ use crate::parser::longident::Longident;
 use crate::parser::parsetree_viewer::boolean_match_arms;
 
 const BOOL: u32 = predefined_index("bool");
-const UNIT: u32 = predefined_index("unit");
+pub(super) const UNIT: u32 = predefined_index("unit");
 const OPTION: u32 = predefined_index("option");
 
 /// The slots of a function's frame before the types of its parameters.
@@ -191,7 +191,7 @@ impl<'a> Walker<'a> {
     }
 
     /// A predefined type without parameters, at the current level. O(1).
-    fn nullary(&mut self, type_index: u32) -> Ty {
+    pub(super) fn nullary(&mut self, type_index: u32) -> Ty {
         let g = &mut self.annot.c.g;
         let b = g.lists.len() as u32;
         g.lists.push(Ty(NONE));
@@ -436,7 +436,7 @@ impl<'a> Walker<'a> {
         let pat = self.pattern(pattern, expected, BinderKind::Let)?;
         let forced = self.annot.force();
         self.annotated(forced)?;
-        self.arm_variables(mark);
+        self.arm_binding(mark);
         for binder in &self.w.variables[mark as usize..] {
             self.annot.scopes.binders.kind[binder.0 as usize] = BinderKind::Variable;
         }

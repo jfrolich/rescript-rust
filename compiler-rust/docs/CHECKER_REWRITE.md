@@ -15184,6 +15184,26 @@ here: that `switch` cannot fail, and nobody can name `opt` or `sth`. What is lef
 - its variables warn as those of a parameter do (27), not as those of a `let` (26);
 - in `Rec_check` a use in a default is one inside the function.
 
+**An expression that is an item** (typecore.ml:5184-5209), as built. It is typed one level
+up and generalized as the body of a `let` is, but nothing of it is exported. While
+warning 109 is on, its type is unified with `unit`. That is no error when it fails, but it
+is no check either: it settles a variable an earlier item left, so the set of warnings
+decides the verdict. With `type box<'a> = {mutable v: 'a}` and `external make: int => box<'a>`:
+
+| Unit | 109 on | 109 off |
+|---|---|---|
+| `let r = make(1)`, `r.v` | accepted, `r: box<unit>` | refused, `r` is not closed |
+| `let r = make(1)`, `r.v`, `let n: int = r.v` | refused | accepted |
+
+**The end of a unit** (122), as built: the names, the types that must be closed, the marks
+of what is exported, then every entry of `Scopes::armed` in order, a match or a name,
+under its set. A mark of a value of a `let rec` marks what its body uses
+(`Scopes::mark_used`). The variables of one
+pattern of a `let` come last first, those of a parameter and a case first first. A
+variable nobody uses is 26 in a `let` inside an expression,
+and 27 when another variable of its pattern is used (typecore.ml:5018-5051): a pattern
+of several variables there has a row, `Scopes::local_patterns`, read for a warning only.
+
 **Three lowerings that no test needs.** Each was left out alone, and all three at once,
 and nothing failed: a program that shows one is not known, and that there is none is
 not proved. A slice that builds a construct which hands an expected type on, or binds a

@@ -34,7 +34,7 @@ type Reason<'a> = (&'a str, bool);
 
 impl Checked<'_> {
     /// What the driver prints for the unit, in order. `unit` is what was checked.
-    /// `Err` for a warning whose text is not built: 41, which prints types, and
+    /// `Err` for a warning whose text is not built: 41 and 109, which print types, and
     /// those of an attribute; and for a `@deprecated` whose text does not decode,
     /// which only a PPX writes.
     ///
@@ -97,6 +97,7 @@ pub(super) fn report(worker: &Worker, unit: &Unit<'_>) -> Result<Vec<Reported>, 
             }
             WarningKind::Match => worker.of_match(&worker.w.found[row.a as usize])?,
             WarningKind::AmbiguousName
+            | WarningKind::ToplevelExpression
             | WarningKind::IllegalPayload
             | WarningKind::Preprocessor => return Err(Declined::WarningAttribute),
         };
@@ -178,7 +179,10 @@ impl Scopes {
         let used_in_pattern = used & PATTERN != 0;
         let is_private = used & PRIVATIZE != 0;
         match self.binders.kind[at] {
-            BinderKind::Let if used & LOCAL_VALUE != 0 => Warning::UnusedVariable { name },
+            BinderKind::Let if used & LOCAL_VALUE != 0 => match self.unused_local(binder) {
+                26 => Warning::UnusedVariable { name },
+                _ => Warning::UnusedVariableStrict { name },
+            },
             BinderKind::Let | BinderKind::External => Warning::UnusedValueDeclaration { name },
             BinderKind::Alias => Warning::UnusedVariable { name },
             BinderKind::Variable => Warning::UnusedVariableStrict { name },

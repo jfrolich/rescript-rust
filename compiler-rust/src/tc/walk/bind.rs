@@ -2,12 +2,13 @@
 
 use super::super::decl::variable;
 use super::super::exhaust::{Case, check_binding};
-use super::super::graph::{NONE, Ty};
-use super::super::scope::BinderKind;
+use super::super::graph::{CONSTR, NONE, Ty, VAR};
+use super::super::scope::{BinderKind, LOCAL_VALUE, WarningKind};
 use super::super::{Declined, Stop};
+use super::expr::UNIT;
 use super::{ErrorKind, Flow, FrameKind, NONEXPANSIVE, START, Typed, Walk, Walker};
 use crate::parse_arena::ExprIdx;
-use crate::parser::ast::{ExpressionDesc, RecFlag, ValueBinding};
+use crate::parser::ast::{Attributes, ExpressionDesc, RecFlag, ValueBinding};
 
 /// The bit of a binding's slot: its body is expansive.
 const EXPANSIVE: u32 = 1 << 31;
@@ -29,7 +30,7 @@ impl<'a> Walker<'a> {
     ) -> Result<Flow, Stop> {
         self.push_frame(node, FrameKind::Let, walk);
         let base = self.w.values.len();
-        self.open_bindings(recursive, bindings)?;
+        self.open_bindings(recursive, bindings, LOCAL_VALUE)?;
         if recursive == RecFlag::Recursive {
             self.annot.scopes.enter();
             self.begin_group(self.w.values[base]);
@@ -105,7 +106,7 @@ impl<'a> Walker<'a> {
         self.annot.st.vars.reset(self.annot.c.g.level);
         let base = self.w.values.len();
         let pool = self.w.pats.rows.len();
-        self.open_bindings(recursive, bindings)?;
+        self.open_bindings(recursive, bindings, 0)?;
         let end = self.w.pats.rows.len();
         let variables = self.w.values[base];
         if recursive_item {
@@ -143,6 +144,56 @@ impl<'a> Walker<'a> {
         Ok(())
     }
 
+    /// `type_expression` (compiler/ml/typecore.ml:5184-5209): an expression that is
+    /// an item. While warning 109 is on its type is unified with `unit`, which is no
+    /// error when it fails, and which settles a variable of an earlier item when it
+    /// does not (`let r = ref(None)`, then `Option.getOrThrow(r.contents)`).
+    ///
+    /// OCaml gives an identifier the type of its declaration again (5204), for the
+    /// typed tree. Its row has the declaration, and the type stays the instance.
+    ///
+    /// `unit` has no parts, so only the head can clash, and OCaml then puts the type
+    /// back (compiler/ml/ctype.ml:2437): the head is asked, and a variable alone
+    /// is unified. A unification that failed would leave the type linked to `unit`.
+    ///
+    /// Cost: that of the expression, a head expansion, and for a variable one node and
+    /// one unification.
+    pub fn expression_item(
+        &mut self,
+        node: ExprIdx,
+        attributes: &'a Attributes,
+    ) -> Result<(), Stop> {
+        self.no_warning_scope(attributes)?;
+        self.annot.st.vars.reset(self.annot.c.g.level);
+        self.annot.c.g.begin_def();
+        let typed = self.expression(node, START)?;
+        if self.annot.scopes.warning_sets.on(109) {
+            let head = self.head_of(typed.ty);
+            if head.tag() == VAR {
+                let unit = self.nullary(UNIT);
+                self.unify_exp(node, typed.ty, unit)?;
+            } else if head.tag() != CONSTR || head.a != UNIT {
+                let arena = self.annot.arena;
+                let desc = &arena.get_expanded_expr(node).pexp_desc;
+                let called = matches!(desc, ExpressionDesc::Pexp_apply(_));
+                let loc = self.location(node);
+                let scopes = &mut *self.annot.scopes;
+                scopes.warn(
+                    WarningKind::ToplevelExpression,
+                    loc,
+                    typed.ty.0,
+                    called as u32,
+                );
+            }
+        }
+        self.annot.c.g.end_def();
+        if typed.flags & NONEXPANSIVE == 0 {
+            self.annot.c.generalize_expansive(typed.ty);
+        }
+        self.annot.c.generalize(typed.ty);
+        Ok(())
+    }
+
     /// `type_let` up to the bodies (compiler/ml/typecore.ml:4943-5062): one level
     /// more, then every pattern. The variables are made and armed, not bound.
     ///
@@ -150,12 +201,19 @@ impl<'a> Walker<'a> {
     /// and a binding's pattern, to which [`Walker::bound`] adds
     /// [`EXPANSIVE`].
     ///
+    /// `local` is [`LOCAL_VALUE`] for a `let` in an expression, else 0.
+    ///
     /// The pattern of a recursive binding has a variable for its type, unified with
     /// an approximation of the body (4976-4991).
     ///
     /// Cost: 1 step a binding and [`Walker::pattern`]; when recursive
     /// [`Walker::approximate_bodies`].
-    fn open_bindings(&mut self, recursive: RecFlag, bindings: &[ValueBinding]) -> Result<(), Stop> {
+    fn open_bindings(
+        &mut self,
+        recursive: RecFlag,
+        bindings: &[ValueBinding],
+        local: u8,
+    ) -> Result<(), Stop> {
         // 4963.
         self.annot.c.g.begin_def();
         self.begin_patterns();
@@ -177,8 +235,13 @@ impl<'a> Walker<'a> {
                 RecFlag::Recursive => variable(&mut self.annot.c.g),
                 RecFlag::Nonrecursive => Ty(NONE),
             };
+            let first = self.w.variables.len();
             let pat = self.pattern(binding.pvb_pat, ty, BinderKind::Let)?;
             self.w.values.push(pat);
+            if local != 0 {
+                self.annot.scopes.local_values(&self.w.variables[first..]);
+            }
+            self.arm_binding(first as u32);
         }
         if recursive == RecFlag::Recursive {
             self.approximate_bodies(base, bindings)?;
@@ -186,7 +249,6 @@ impl<'a> Walker<'a> {
         // 5000.
         let forced = self.annot.force();
         self.annotated(forced)?;
-        self.arm_variables(variables);
         Ok(())
     }
 

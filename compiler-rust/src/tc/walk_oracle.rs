@@ -234,6 +234,8 @@ pub(crate) enum Item {
     Let(Vec<(P, E)>),
     /// `type t<n> = body`, `n` its place in the unit.
     Type(&'static str),
+    /// An expression alone.
+    Evaluated(E),
 }
 
 /// What the generator knows of each name in scope, the labels of its parameters
@@ -716,6 +718,11 @@ pub(crate) fn generate(seed: u64, around: Around) -> Vec<Item> {
             known.push((5, None));
             continue;
         }
+        if rng.below(10) == 0 {
+            let depth = rng.below(3) as u32;
+            items.push(Item::Evaluated(expression(&mut rng, &mut known, depth)));
+            continue;
+        }
         let depth = 1 + rng.below(4) as u32;
         let new = bindings(&mut rng, &mut known, depth);
         enter(&mut known, &new);
@@ -853,8 +860,11 @@ pub(crate) fn source(items: &[Item]) -> String {
     for (at, item) in items.iter().enumerate() {
         match item {
             Item::Let(bindings) => write_bindings(&mut out, bindings),
+            Item::Evaluated(e) => write_expression(&mut out, e),
             Item::Type(body) => {
-                let _ = write!(out, "type t{at} = {body}");
+                // Ended, or `int` takes the parenthesis of the next item for its
+                // arguments.
+                let _ = write!(out, "type t{at} = {body};");
             }
         }
         out.push('\n');
@@ -1016,12 +1026,17 @@ pub(crate) fn shrink(items: &[Item], differs: &dyn Fn(&[Item]) -> bool) -> Vec<I
                 items = fewer;
                 continue 'again;
             }
-            let Item::Let(bindings) = &items[at] else {
-                continue;
+            let smaller_items: Vec<Item> = match &items[at] {
+                Item::Let(bindings) => {
+                    let smaller = smaller_bindings(bindings);
+                    smaller.into_iter().map(Item::Let).collect()
+                }
+                Item::Evaluated(e) => smaller(e).into_iter().map(Item::Evaluated).collect(),
+                Item::Type(_) => continue,
             };
-            for bindings in smaller_bindings(bindings) {
+            for item in smaller_items {
                 let mut smaller = items.clone();
-                smaller[at] = Item::Let(bindings);
+                smaller[at] = item;
                 if differs(&smaller) {
                     items = smaller;
                     continue 'again;

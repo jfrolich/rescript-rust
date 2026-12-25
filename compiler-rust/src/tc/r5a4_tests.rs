@@ -736,7 +736,8 @@ fn groups_of_records_are_linear() {
         "records with one label",
         |n| group(n, &|_| "x".to_string()),
         true,
-        30,
+        // 3 of them the end of the unit: the type and its use marked, the type asked.
+        30 + 3,
     );
     linear(
         "records with a label each",

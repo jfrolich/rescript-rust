@@ -560,7 +560,7 @@ pub(super) fn publish_unit(
         super::steps::tick();
         let (recursive, declarations) = match unit.items.item(unit.arena, at) {
             Item::Types(recursive, declarations) => (recursive, declarations),
-            Item::Nothing => continue,
+            Item::Nothing | Item::Evaluated(..) => continue,
             item @ (Item::Values(..) | Item::Declared(..)) => {
                 let end = values[next_value];
                 next_value += 1;

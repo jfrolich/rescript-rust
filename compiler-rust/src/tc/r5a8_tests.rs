@@ -719,7 +719,8 @@ fn constraints_are_linear() {
             )
         },
         true,
-        43,
+        // 1 of them the end of the unit: the use marked with the type `r`.
+        43 + 1,
     );
     linear(
         "n uses in n fields",

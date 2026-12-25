@@ -1155,7 +1155,8 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("| A{at}(y) => y"), " ")
             )
         },
-        100,
+        // 3 of them the end of the unit: the constructor bound, marked and asked.
+        100 + 3,
     );
     linear(
         "n cases of another unit's type",

@@ -615,7 +615,9 @@ fn groups_of_variants_are_linear() {
         "variants with one constructor",
         |n| group(n, &|_| "X".to_string()),
         true,
-        30,
+        // 5 of them the end of the unit: the type, its use and the constructor
+        // marked, the two binders asked.
+        30 + 5,
     );
     linear(
         "variants with a constructor each",

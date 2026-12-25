@@ -17,7 +17,7 @@ use super::scope::{Key, WarningKind};
 use super::steps;
 use super::walk::typetexp::TypeVars;
 use super::{Declined, Stop};
-use crate::parser::ast::StructureItemDesc;
+use crate::parser::ast::{RecFlag, StructureItemDesc};
 use crate::parser::{Parser, module};
 use std::cell::RefCell;
 
@@ -896,7 +896,19 @@ const USAGE: [(&str, &[&str]); 12] = [
 fn unused_types_are_reported_as_ocaml_does() {
     let mut side = NewSide::new();
     for (text, expected) in USAGE {
-        side.check(text).expect(text);
+        // Not by `Worker::walk`, which marks what the unit exports.
+        let (arena, structure) = parsed(text);
+        side.scopes.enter();
+        for item in &structure {
+            let StructureItemDesc::Pstr_type(types) = &item.pstr_desc else {
+                unreachable!("{text}");
+            };
+            let (decls, mut annot) = side.parts(&arena);
+            let recursive = types.0 == RecFlag::Recursive;
+            decls
+                .check_group(&mut annot, recursive, &types.1)
+                .expect(text);
+        }
         side.scopes.finish();
         let reported: Vec<&str> = side
             .scopes
@@ -1236,7 +1248,6 @@ fn a_unit_after_any_other_is_checked_as_by_a_new_worker() {
     for mode in [Mode::Success, Mode::Explain] {
         let fresh = |side: &mut NewSide| {
             let signature = side.check(second).unwrap();
-            side.scopes.finish();
             (signature, state(side))
         };
         let mut new = NewSide::new();

@@ -534,6 +534,9 @@ pub enum WarningKind {
     WildcardOfConstant,
     /// Warning 41. `a`: its run in `Members::ambiguous`.
     AmbiguousName,
+    /// Warning 109, raised at an expression that is an item. `a`: its type; `b`:
+    /// 1 when it is a call. (R5b-1)
+    ToplevelExpression,
     /// Warning 52.
     FragileLiteral,
     /// Warning 111. `a`: the label's `Name`.
@@ -654,6 +657,9 @@ pub struct Scopes {
     pub warnings: Vec<Warning>,
     /// Which warnings are on. (R5b-5)
     pub warning_sets: WarningSets,
+    /// The first and the last binder of each pattern with several variables in a
+    /// `let` inside an expression, in the order made ([`Scopes::local_values`]).
+    pub local_patterns: Vec<(u32, u32)>,
 
     /// The recursive group whose declarations are being translated: its
     /// first binder, or [`NONE`]. (R5a-3)
@@ -862,6 +868,7 @@ impl Scopes {
         self.members.truncate(frozen.members as usize);
         self.armed.clear();
         self.warnings.clear();
+        self.local_patterns.clear();
         self.warning_sets.start(WarningConfig::everything());
         self.group = NONE;
         self.declaring = NONE;

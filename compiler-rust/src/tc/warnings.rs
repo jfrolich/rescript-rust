@@ -2,7 +2,9 @@
 //! 116): the sets a unit's attributes make, and the set each warning is asked
 //! in. A warning that is off is no row of `Scopes::warnings`.
 
-use super::scope::{ARMED_MATCH, ARMED_OPEN, Binder, BinderKind, Key, LOCAL_VALUE, Namespace};
+use super::scope::{
+    ARMED_MATCH, ARMED_OPEN, Binder, BinderKind, Key, LOCAL_VALUE, Namespace, USED,
+};
 use super::scope::{Scopes, Warning, WarningKind};
 use crate::diagnostics::WarningConfig;
 
@@ -127,6 +129,46 @@ impl Scopes {
         });
     }
 
+    /// The variables of one pattern of a `let` inside an expression: one that nobody
+    /// uses is warning 26 when all of them are unused, else 27
+    /// (compiler/ml/typecore.ml:5018-5051). O(variables), no step; a pattern of
+    /// several has a row of 8 bytes.
+    pub fn local_values(&mut self, variables: &[Binder]) {
+        for binder in variables {
+            self.binders.used[binder.0 as usize] |= LOCAL_VALUE;
+        }
+        if let [first, .., last] = variables {
+            debug_assert!(first.0 < last.0, "made in this order");
+            self.local_patterns.push((first.0, last.0));
+        }
+    }
+
+    /// Whether another variable of the pattern of `binder`, a [`LOCAL_VALUE`], is
+    /// used. Asked at the end of the unit of one that is not: a binary search and
+    /// O(the variables of the pattern).
+    fn is_beside_a_used_one(&self, binder: Binder) -> bool {
+        let at = binder.0;
+        let after = self.local_patterns.partition_point(|row| row.0 <= at);
+        // The rows do not overlap: a pattern is typed at once.
+        let Some(&(first, last)) = self.local_patterns[..after].last() else {
+            return false;
+        };
+        at <= last
+            && (first as usize..=last as usize).any(|other| {
+                #[cfg(test)]
+                super::steps::tick();
+                self.binders.kind[other] == BinderKind::Let && self.binders.used[other] & USED != 0
+            })
+    }
+
+    /// The number of a [`LOCAL_VALUE`] that nobody uses.
+    pub(super) fn unused_local(&self, binder: Binder) -> u8 {
+        match self.is_beside_a_used_one(binder) {
+            true => 27,
+            false => 26,
+        }
+    }
+
     /// O(1): `Warnings.number` (compiler/ext/warnings.ml:66-132) of a row.
     pub fn warning_number(&self, kind: WarningKind, a: u32, b: u32) -> u8 {
         match kind {
@@ -148,6 +190,7 @@ impl Scopes {
             }
             WarningKind::IllegalPayload => 47,
             WarningKind::FragileLiteral => 52,
+            WarningKind::ToplevelExpression => 109,
             WarningKind::PrivateMutation => 111,
             WarningKind::Match => b as u8,
             WarningKind::Unused => self.unused_number(Binder(a)),
@@ -156,10 +199,13 @@ impl Scopes {
 
     /// The warning of a binder nobody uses. A value bound by a `let` inside an
     /// expression ([`LOCAL_VALUE`]) is a variable, one of a structure a declaration.
+    /// O(1), or [`Scopes::unused_local`].
     fn unused_number(&self, binder: Binder) -> u8 {
         let at = binder.0 as usize;
         match self.binders.kind[at] {
-            BinderKind::Let if self.binders.used[at] & LOCAL_VALUE != 0 => 26,
+            BinderKind::Let if self.binders.used[at] & LOCAL_VALUE != 0 => {
+                self.unused_local(binder)
+            }
             BinderKind::Let | BinderKind::External => 32,
             BinderKind::Alias => 26,
             BinderKind::Variable => 27,
@@ -173,12 +219,14 @@ impl Scopes {
         }
     }
 
-    /// End of the unit: 1 step per armed entry, in the order armed, each under
-    /// the set it was armed in. A binder without `USED` (a constructor: without
+    /// What `exhaust::check_delayed` does at the end of a unit, for names without a
+    /// walk, and so without a match: 1 step per armed entry, in the order armed,
+    /// each under the set it was armed in. A binder without `USED` (a constructor: without
     /// `POSITIVE`) raises `Unused` at its location;
     /// an open without `OPEN_USED` raises `UnusedOpen` at its location. Not
     /// called when the unit has an error: the warnings of a failing unit are
     /// those raised before the error (CHECKER_REWRITE 2.1, O15).
+    #[cfg(test)]
     pub fn finish(&mut self) {
         let mut run = 0;
         for at in 0..self.armed.len() {
