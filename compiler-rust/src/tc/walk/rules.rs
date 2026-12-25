@@ -10,6 +10,7 @@
 use super::super::graph::NONE;
 use super::super::name_table::Name;
 use super::super::scope::Scopes;
+use super::super::segment::Segment;
 use crate::parse_arena::ExprIdx;
 use crate::parser::ast::ArgLabel;
 
@@ -55,6 +56,10 @@ pub const IGNORE: u8 = 19;
 /// `Primitive_promise.unsafe_async`: the result is unified with the expected type
 /// before the argument is typed (2534, 2816).
 pub const UNSAFE_ASYNC: u8 = 20;
+/// `%makeref` with one parameter: an ordinary call, but `Rec_check` knows that it
+/// makes a `ref` of its argument (compiler/ml/rec_check.ml:156-162). Only an
+/// external of the unit has it as a rule; [`makes_ref`] asks one of another unit.
+pub const MAKE_REF: u8 = 21;
 
 /// The rule of row `value` of the values of `unit`, found as `name`, or 0.
 ///
@@ -111,6 +116,16 @@ pub fn of_primitive(primitive: &str) -> u8 {
     }
 }
 
+/// Whether row `value` of the values of a unit is an external `%makeref` of one
+/// parameter. One comparison.
+pub fn makes_ref(segment: &Segment, value: u32) -> bool {
+    let primitive = segment.signature.values[value as usize].primitive;
+    primitive != NONE && {
+        let row = segment.signature.primitives[primitive as usize];
+        row.arity == 1 && segment.text(row.name) == "%makeref"
+    }
+}
+
 /// `rule` as bits of `Typed::flags`.
 #[inline]
 pub fn flags(rule: u8) -> u32 {
@@ -128,6 +143,7 @@ pub fn of(flags: u32) -> u8 {
 pub fn applies(rule: u8, args: &[(ArgLabel, ExprIdx)]) -> bool {
     match rule {
         0 => false,
+        MAKE_REF => false,
         COMPONENT_IDENTITY => true,
         RAISE | IGNORE | UNSAFE_ASYNC => matches!(args, [(ArgLabel::Nolabel, _)]),
         operator => args.len() == if operator <= UNARY { 1 } else { 2 },

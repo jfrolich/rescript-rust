@@ -16,16 +16,49 @@ use super::unit::{Opens, Unit};
 use crate::cmi::persistent_env::ModuleRegistry;
 use std::fmt::Write;
 
-/// A pattern of a generated unit: a name or `_`, and its annotation.
+/// A pattern of a generated unit: a name or `_`, and its annotation. Its `let` is
+/// `let rec` when the first one says so.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct P {
     name: Option<u8>,
     of: Option<&'static str>,
+    recursive: bool,
+    /// A pattern of [`SHAPES`] with the name in it.
+    shape: Option<&'static str>,
 }
+
+/// The types of the patterns with a shape, in two orders: the last one of a
+/// field or a constructor is what it is taken for without an expected type.
+const RECORDS: [&str; 2] = [
+    "int\ntype rb = {p: int, q: string}\ntype ra = {p: int}\ntype u = A | B\ntype w = A | C\n\
+     type o<'a> = {v: 'a}",
+    "int\ntype o<'a> = {v: 'a}\ntype w = A | C\ntype u = A | B\ntype ra = {p: int}\n\
+     type rb = {p: int, q: string}",
+];
+
+/// The patterns over [`RECORDS`]. `@` is the name, or `_`. A local `let` of one is a
+/// `switch` (compiler/frontend/bs_builtin_ppx.ml:373-400), and not one at the top of
+/// the unit or beside another. None can fail: at the top of a unit the
+/// lowering refuses that (compiler/ml/translmod.ml:534), and no checker.
+const SHAPES: [&str; 9] = [
+    "{p: @}", "{p: @, q: _}", "{p: _, q: @}", "{v: @}", "{v: {p: @}}", "{p: _} as @",
+    "{v: B | A} as @", "{v: A | C} as @", "{v: A | B} as @",
+];
+
+/// Values for them.
+const RECORD_VALUES: [&str; 9] = [
+    "{p: 1, q: \"s\"}", "{p: 1}", "{v: A}", "{v: B}", "{v: C}", "{v: {p: 1}}", "{v: {p: 1, q: \"s\"}}",
+    "{v: x => x}", "{{p: 1, q: \"s\"}}",
+];
 
 /// A pattern without annotation.
 const fn bare(name: Option<u8>) -> P {
-    P { name, of: None }
+    P {
+        name,
+        of: None,
+        recursive: false,
+        shape: None,
+    }
 }
 
 /// An expression of a generated unit. `x<i>` are the names of values.
@@ -42,8 +75,8 @@ pub(crate) enum E {
     /// The callee, the arguments, and whether the call is partial (`f(1, ...)`).
     Call(Box<E>, Vec<(L, E)>, bool),
     Braces(Box<E>),
-    /// `(c ? a : b)`, or `if c {a} else {b}` when the flag is set.
-    If(bool, Box<[E; 3]>),
+    /// The condition and both branches in a form of [`CONDITIONALS`].
+    If(usize, Box<[E; 3]>),
     /// `if c {a}`.
     When(Box<[E; 2]>),
     /// `{Vals.f2: Vals.mk(a, b)}`: a field of polymorphic type, whose value is
@@ -263,6 +296,8 @@ pub(crate) enum Item {
 struct Known {
     rows: Vec<(u8, Option<Vec<L>>)>,
     outside: &'static [(&'static str, Option<usize>)],
+    /// The unit has [`RECORDS`].
+    records: bool,
 }
 
 impl std::ops::Deref for Known {
@@ -279,6 +314,16 @@ impl std::ops::DerefMut for Known {
 }
 
 const NAMES: u64 = 8;
+
+/// What stands before each part of a conditional, and after the last. The last two
+/// are one too (compiler/frontend/bs_builtin_ppx.ml:210-243), the parts of the last in the
+/// other order.
+const CONDITIONALS: [([&str; 3], &str); 4] = [
+    (["((", ") ? (", ") : ("], "))"),
+    (["(if ", " {", "} else {"], "})"),
+    (["(switch {", "} { | true => ", " | false => "], "})"),
+    (["(switch {", "} { | false => ", " | true => "], "})"),
+];
 
 /// The annotations. `'a` and `'b` are the same type in the whole item.
 const ANNOTATIONS: [&str; 20] = [
@@ -312,6 +357,8 @@ fn patterns(rng: &mut Rng, count: usize) -> Vec<P> {
     let annotated = |name| P {
         name,
         of: (rng.below(8) == 0).then(|| annotation(rng)),
+        recursive: false,
+        shape: None,
     };
     out.into_iter().map(annotated).collect()
 }
@@ -355,7 +402,10 @@ fn expression(rng: &mut Rng, known: &mut Known, depth: u32) -> E {
         }
         8..=10 => {
             let count = 1 + rng.below(3) as usize;
-            let params = patterns(rng, count);
+            let mut params = patterns(rng, count);
+            if known.records && rng.below(6) == 0 {
+                shaped(rng, &mut params[0]);
+            }
             let mark = known.len();
             known.extend(params.iter().filter_map(|param| Some((param.name?, None))));
             let body = expression(rng, known, depth - 1);
@@ -372,7 +422,7 @@ fn expression(rng: &mut Rng, known: &mut Known, depth: u32) -> E {
                 _ => expression(rng, known, depth - 1),
             };
             let parts = [condition, first, second];
-            E::If(rng.below(2) == 0, Box::new(parts))
+            E::If(rng.below(4) as usize, Box::new(parts))
         }
         14 if rng.below(3) == 0 => E::When(Box::new([
             condition(rng, known, depth - 1),
@@ -576,16 +626,72 @@ fn bindings(rng: &mut Rng, known: &mut Known, depth: u32) -> Vec<(P, E)> {
             name.of = Some(POLYMORPHIC[rng.below(9) as usize]);
         }
     }
-    names
-        .into_iter()
-        .map(|name| (name, expression(rng, known, depth)))
-        .collect()
+    if known.records && rng.below(3) == 0 {
+        shaped(rng, &mut names[0]);
+        let bodies = names.into_iter().map(|name| {
+            let body = match name.shape {
+                Some(_) if rng.below(6) != 0 => {
+                    E::Constant(RECORD_VALUES[rng.below(RECORD_VALUES.len() as u64) as usize])
+                }
+                _ => expression(rng, known, depth),
+            };
+            (name, body)
+        });
+        return bodies.collect();
+    }
+    if rng.below(4) != 0 {
+        return names
+            .into_iter()
+            .map(|name| (name, expression(rng, known, depth)))
+            .collect();
+    }
+    // Most bodies are functions, which know each other's parameters.
+    names[0].recursive = true;
+    let counts: Vec<_> = names
+        .iter()
+        .map(|_| (rng.below(5) != 0).then(|| 1 + rng.below(2) as usize))
+        .collect();
+    let mark = known.len();
+    for (name, count) in names.iter().zip(&counts) {
+        let labels = count.map(|count| vec![L::Plain; count]);
+        known.extend(name.name.map(|name| (name, labels)));
+    }
+    let bodies = names.into_iter().zip(counts).map(|(name, count)| {
+        let Some(count) = count else {
+            return (name, expression(rng, known, depth));
+        };
+        let params = patterns(rng, count);
+        let mark = known.len();
+        known.extend(params.iter().filter_map(|param| Some((param.name?, None))));
+        let body = expression(rng, known, depth);
+        known.truncate(mark);
+        (name, E::Function(params, Box::new(body)))
+    });
+    let bodies = bodies.collect();
+    known.truncate(mark);
+    bodies
+}
+
+/// `pattern` with a shape, and no annotation but sometimes a record's.
+fn shaped(rng: &mut Rng, pattern: &mut P) {
+    pattern.shape = Some(SHAPES[rng.below(SHAPES.len() as u64) as usize]);
+    pattern.of = match rng.below(12) {
+        0 => Some("ra"),
+        1 => Some("rb"),
+        _ => None,
+    };
 }
 
 fn enter(known: &mut Known, bindings: &[(P, E)]) {
     let new: Vec<_> = bindings
         .iter()
-        .filter_map(|(pattern, body)| Some((pattern.name?, arity(body, known))))
+        .filter_map(|(pattern, body)| {
+            let labels = match pattern.shape {
+                Some(_) => None,
+                None => arity(body, known),
+            };
+            Some((pattern.name?, labels))
+        })
         .collect();
     known.extend(new);
 }
@@ -598,8 +704,12 @@ pub(crate) fn generate(seed: u64, around: Around) -> Vec<Item> {
     let mut known = Known {
         rows: Vec::new(),
         outside: around.values(),
+        records: rng.below(3) == 0,
     };
     let mut items = Vec::new();
+    if known.records {
+        items.push(Item::Type(RECORDS[rng.below(2) as usize]));
+    }
     if rng.below(2) == 0 {
         let identity = E::Function(vec![bare(Some(1))], Box::new(E::Name(1)));
         items.push(Item::Let(vec![(bare(Some(0)), identity)]));
@@ -629,12 +739,12 @@ pub(crate) fn generate(seed: u64, around: Around) -> Vec<Item> {
 }
 
 fn write_pattern(out: &mut String, pattern: P) {
-    match pattern.name {
-        Some(name) => {
-            let _ = write!(out, "x{name}");
-        }
-        None => out.push('_'),
-    }
+    let name = pattern.name.map(|name| format!("x{name}"));
+    let _ = match (pattern.shape, &name) {
+        (Some(shape), Some(name)) => write!(out, "{}", shape.replace('@', name)),
+        (Some(shape), None) => write!(out, "{}", shape.replace(" as @", "").replace('@', "_")),
+        (None, name) => write!(out, "{}", name.as_deref().unwrap_or("_")),
+    };
     if let Some(of) = pattern.of {
         let _ = write!(out, ": {of}");
     }
@@ -642,7 +752,11 @@ fn write_pattern(out: &mut String, pattern: P) {
 
 fn write_bindings(out: &mut String, bindings: &[(P, E)]) {
     for (at, (name, body)) in bindings.iter().enumerate() {
-        out.push_str(if at == 0 { "let " } else { " and " });
+        out.push_str(match at {
+            0 if name.recursive => "let rec ",
+            0 => "let ",
+            _ => " and ",
+        });
         write_pattern(out, *name);
         out.push_str(" = ");
         write_expression(out, body);
@@ -708,19 +822,13 @@ fn write_expression(out: &mut String, e: &E) {
             write_expression(out, inner);
             out.push('}');
         }
-        E::If(false, parts) => {
-            for (before, part) in ["((", ") ? (", ") : ("].into_iter().zip(&**parts) {
+        E::If(form, parts) => {
+            let (before, end) = CONDITIONALS[*form];
+            for (before, part) in before.into_iter().zip(&**parts) {
                 out.push_str(before);
                 write_expression(out, part);
             }
-            out.push_str("))");
-        }
-        E::If(true, parts) => {
-            for (before, part) in ["(if ", " {", "} else {"].into_iter().zip(&**parts) {
-                out.push_str(before);
-                write_expression(out, part);
-            }
-            out.push_str("})");
+            out.push_str(end);
         }
         E::When(parts) => {
             for (before, part) in ["(if ", " {"].into_iter().zip(&**parts) {
@@ -841,6 +949,16 @@ fn smaller_bindings(bindings: &[(P, E)]) -> Vec<Vec<(P, E)>> {
         if bindings.len() > 1 {
             let mut bindings = bindings.to_vec();
             bindings.remove(at);
+            out.push(bindings);
+        }
+        if bindings[at].0.recursive {
+            let mut bindings = bindings.to_vec();
+            bindings[at].0.recursive = false;
+            out.push(bindings);
+        }
+        if bindings[at].0.shape.is_some() {
+            let mut bindings = bindings.to_vec();
+            bindings[at].0.shape = None;
             out.push(bindings);
         }
         if bindings[at].0.of.is_some() {

@@ -23,7 +23,7 @@ use crate::lambda::lam_constant::{
     ConstructorRuntimeTag, ConstructorTag as PointerConstructorTag, PointerInfo,
 };
 use crate::lambda::lam_primitive::{ExternalModuleName, ImportSource, Mutable};
-use crate::lambda::lam_tag_info::TagInfo;
+use crate::lambda::lam_tag_info::{SparseFields, TagInfo};
 use crate::lambda::{
     ApInfo, FieldDbgInfo, FunctionAttribute, InlineAttribute, Primitive,
     SetFieldDbgInfo,
@@ -2799,16 +2799,18 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             // out an optional field of a regular record that is statically
             // `None`, so for a large literal without a spread (JSX DOM props)
             // the block holds only the written fields that are not `None`,
-            // with `logical_field_count` keeping the record's arity. Debug and
-            // captured Lambda keep OCaml's block over every label.
+            // with the place of each in the type (`SparseFields`). A mutable
+            // record keeps every field: `lam_pass_sroa` gives each a variable
+            // with the field's name. Debug and captured Lambda keep OCaml's
+            // block over every label.
             let compact = !self.preserve_expanded_sparse_records
+                && matches!(mutable_flag, ParserMutableFlag::Immutable)
                 && init_var.is_none()
                 && all_labels.len() >= 20
                 && repres == RecordRepresentation::RecordRegular
                 && all_labels
                     .iter()
                     .all(|lbl| lbl.lbl_repres == RecordRepresentation::RecordRegular);
-            let logical_field_count = compact.then_some(all_labels.len());
 
             // `fields_by_position` (translcore.ml:1030-1035): each label
             // with the field the literal writes for it, in position order.
@@ -2821,7 +2823,11 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             let slots = if compact { fields.len() } else { all_labels.len() };
             let mut elems = Vec::with_capacity(slots);
             let mut fields_info = Vec::with_capacity(slots);
-            for (lbl, field) in all_labels.iter().zip(written) {
+            let mut sparse = compact.then(|| SparseFields {
+                count: all_labels.len(),
+                positions: Vec::with_capacity(slots),
+            });
+            for (position, (lbl, field)) in all_labels.iter().zip(written).enumerate() {
                 let (lbl, value) = match (field, &init_var) {
                     (Some(field), _) if compact && how.static_optional_none(self, field) => {
                         continue;
@@ -2850,6 +2856,9 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                 };
                 elems.push(value);
                 fields_info.push((label_runtime_name(lbl), lbl.lbl_optional));
+                if let Some(sparse) = &mut sparse {
+                    sparse.positions.push(position as u32);
+                }
             }
 
             let result = match repres {
@@ -2862,7 +2871,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                             Primitive::Pmakeblock(
                                 TagInfo::Record(Box::new(crate::lambda::lam_tag_info::RecordTag {
                                     fields: fields_info,
-                                    logical_field_count,
+                                    sparse,
                                     mutable_flag,
                                     array,
                                 })),
@@ -2876,7 +2885,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                             0,
                             TagInfo::Record(Box::new(crate::lambda::lam_tag_info::RecordTag {
                                 fields: fields_info,
-                                logical_field_count,
+                                sparse,
                                 mutable_flag,
                                 array,
                             })),
@@ -2904,7 +2913,6 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                             name,
                             num_nonconst: representation.num_blocks(self.type_ctx) as i32,
                             fields: fields_info,
-                            logical_field_count,
                             mutable_flag,
                             runtime: Box::new(block),
                         },
