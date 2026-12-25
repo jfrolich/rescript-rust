@@ -905,9 +905,9 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 self.statements.fill(slot, declaration);
             }
         }
-        // `append_output` opens an output that is one block
-        // (compiler/core/js_output.ml:131-137).
-        if plan.kind != Kind::Named && matches!(cx.cont, Cont::Effect(_)) {
+        // `append_output` opens an output that is one block, whatever the
+        // continuation (compiler/core/js_output.ml:131-137).
+        if plan.kind != Kind::Named {
             self.unnest(plan.start.start);
         }
         let value = match cx.cont {

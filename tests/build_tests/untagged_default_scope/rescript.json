@@ -1,0 +1,9 @@
+{
+  "name": "untagged_default_scope",
+  "sources": ["src"],
+  "package-specs": {
+    "module": "esmodule",
+    "in-source": false,
+    "suffix": ".mjs"
+  }
+}

@@ -197,7 +197,7 @@ mod tests {
         // `text`, what the tests read, is the program before its unused
         // statements are removed; the comparison is of what is printed.
         let before = crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass(before);
-        let before = crate::lambda::js_pass_tailcall_inline::apply_js_tailcall_inline_pass(before, &Default::default());
+        let before = crate::lambda::js_pass_tailcall_inline::apply_js_tailcall_inline_pass(before, &Default::default(), &Default::default());
         let before = crate::lambda::js_pass_record_rest::apply_js_record_rest_pass(before);
         let before = crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_and_mark_dead_pass(before, &Default::default(), false);
         let text = print(&before);
