@@ -649,7 +649,11 @@ pub(super) struct Compared {
 }
 
 /// Whether `new` is the text of the backend in use, `legacy(order)`: false
-/// in the one form in which it is not (THREE_TREES 11.4, "T4d: the record
+/// in the two forms in which it is not. Both are of a declaration that is dead
+/// in an argument of a spliced call, which the pass does not map and leaves
+/// (THREE_TREES 11.4, T4g). One that reads a field of a record rest gives the
+/// field another name, `__rest_field0` for `__unused0`; no source gives this
+/// form, as the passes on the Lambda term drop such a declaration. The other is (THREE_TREES 11.4, "T4d: the record
 /// rest", what differs). There a rest that is dead captures reads in the
 /// backend in use, so the unit reads a variable of a field that nothing
 /// declares (pass 9 finds the read, also where a later pass drops it or it is
@@ -660,9 +664,15 @@ fn as_in_use(what: &str, new: &str, order: &[u8], legacy: impl Fn(&[u8]) -> Stri
     if new == in_use {
         return true;
     }
-    let mut captures_nothing = order.to_vec();
-    captures_nothing.insert(order.iter().position(|&pass| pass == 4).expect("the record-rest pass"), 8);
-    assert_eq!(new, legacy(&captures_nothing), "{what}");
+    let without_dead = |passes: &[u8]| {
+        let at = order.iter().position(|&pass| pass == 4).expect("the record-rest pass");
+        [&order[..at], passes, &order[at..]].concat()
+    };
+    if new == in_use.replace("__rest_field", "__unused") {
+        assert_eq!(new, legacy(&without_dead(&[7])), "{what}");
+        return false;
+    }
+    assert_eq!(new, legacy(&without_dead(&[8])), "{what}");
     assert!(legacy(&[1, 3, 4, 9]).contains("undeclared"), "{what}\n--- new\n{new}\n--- in use\n{in_use}");
     false
 }

@@ -47,6 +47,10 @@ fn resolver() -> crate::js_ir::ModulePathResolver {
 /// check mode: equal texts, imports, names and free lists. Returns the text and
 /// what the shake did.
 fn shaken_unit(build: impl Fn(&mut LamArena) -> Lam, what: &str) -> (String, Shaken) {
+    shaken_pair(build, what).unwrap_or_else(|[text, in_use]| panic!("{what}\n--- new\n{text}\n--- in use\n{in_use}"))
+}
+/// `shaken_unit`, or the two texts when they differ: that of the lowering first.
+fn shaken_pair(build: impl Fn(&mut LamArena) -> Lam, what: &str) -> Result<(String, Shaken), [String; 2]> {
     let mut a = LamArena::new();
     let root = build(&mut a);
     let required = crate::lambda::lam_compile::collect_possible_required_modules_in_arena(&a, root);
@@ -64,7 +68,9 @@ fn shaken_unit(build: impl Fn(&mut LamArena) -> Lam, what: &str) -> (String, Sha
     let resolver = resolver();
     let print = |p: &JsDepsProgram| crate::js_ir::print_deps_program_with_directives_and_options(p, Some(&resolver), &[], false, false, false);
     let (in_use, text) = (print(&pair.programs[0]), print(&pair.programs[1]));
-    assert_eq!(text, in_use, "{what}");
+    if text != in_use {
+        return Err([text, in_use]);
+    }
     let modules = |at: usize| pair.programs[at].modules.iter().map(|module| (module.id.name().to_owned(), module.dynamic_import)).collect::<Vec<_>>();
     assert_eq!(modules(1), modules(0), "{what}");
     let names = pair.stats.names;
@@ -72,7 +78,7 @@ fn shaken_unit(build: impl Fn(&mut LamArena) -> Lam, what: &str) -> (String, Sha
     assert_eq!(pair.stats.replayed.unnamed_references, 0, "{what}\n{text}");
     let shaken = pair.stats.shaken;
     crate::bir::shadow::check_lower(check, "Program.res", false).unwrap_or_else(|error| panic!("{what}: {error:#}"));
-    (text, shaken)
+    Ok((text, shaken))
 }
 /// `shaken_unit` of `program`.
 fn shaken(build: impl Fn(&mut LamArena) -> (Vec<Top>, Vec<Ident>), what: &str) -> (String, usize) {
@@ -489,9 +495,11 @@ fn what_is_removed_shadows_a_global_all_the_same() {
 
 #[test]
 fn a_body_that_waits_for_its_call_goes_with_it() {
-    // `let f = p => ext(p, p, x); let g = () => f(1)`, and once more around
+    // `let f = p => ext(p, p, x); let rec g = () => f(g)`, and once more around
     // it: the statements of `f` are taken out of the list of the top level
-    // and stand in `g` only when its list is opened.
+    // and stand in `g` only when its list is opened. `g` reads itself: a
+    // function nothing reads is not mapped, and takes no other. `ext`, which
+    // only `f` and `g` read, leaves with them.
     let [f, g, h, x, y] = F();
     let (p, q) = (id("p", 60), id("q", 61));
     for depth in 0..3 {
@@ -500,21 +508,23 @@ fn a_body_that_waits_for_its_call_goes_with_it() {
                 let value = reads(a, &[]);
                 let callee = { let body = ext_of(a, &[p, p, x]); lambda(a, &[p], body) };
                 let mut items = vec![declare(x, value), declare(f, callee)];
-                let one = int(a, 1);
-                let mut call = call_of(a, f, &[one]);
-                if depth == 2 {
+                let itself = a.var(g);
+                let mut call = if depth == 2 {
+                    let read = a.var(q);
+                    let call = call_of(a, f, &[read]);
                     let middle = lambda(a, &[q], call);
                     items.push(declare(h, middle));
-                    let two = int(a, 2);
-                    call = call_of(a, h, &[two]);
-                }
+                    call_of(a, h, &[itself])
+                } else {
+                    call_of(a, f, &[itself])
+                };
                 let mut caller = lambda(a, &[], call);
                 if depth == 1 {
                     // In a function of `g`.
                     let body = ext_call(a, &[caller]);
                     caller = lambda(a, &[], body);
                 }
-                items.push(declare(g, caller));
+                items.push(Rec(vec![(g, caller)]));
                 let one = int(a, 1);
                 items.push(declare(y, one));
                 let exports = if live { vec![g, y] } else { vec![y] };
@@ -522,7 +532,7 @@ fn a_body_that_waits_for_its_call_goes_with_it() {
             }, "a spliced body");
             assert!(!has(&text, "f") && !has(&text, "h"), "{text}");
             assert_eq!((has(&text, "g"), has(&text, "x")), (live, live), "{text}");
-            assert_eq!(done.shaken_removed, if live { 0 } else { 2 }, "{text}");
+            assert_eq!(done.shaken_removed, if live { 0 } else { 3 }, "{text}");
         }
     }
 }
@@ -857,20 +867,30 @@ fn random_program(a: &mut LamArena, seed: u64) -> Lam {
     program(a, items, &exports)
 }
 
-/// `SHAKE_SEEDS` and `SHAKE_FROM` give another range.
+/// `SHAKE_SEEDS` and `SHAKE_FROM` give another range. A program that differs
+/// has to be alike once the tail-call pass leaves nothing dead in the arguments
+/// of a call it inlines (`WITHOUT_DEAD`), and few differ.
 #[test]
 fn random_programs_print_as_the_backend_in_use_prints_them() {
     let read = |name: &str, default: u64| std::env::var(name).ok().and_then(|value| value.parse().ok()).unwrap_or(default);
     let (seeds, from) = (read("SHAKE_SEEDS", 1_000), read("SHAKE_FROM", 0));
-    let (mut removing, mut statements, mut edges) = (0, 0, 0);
+    use crate::lambda::js_pass_tailcall_inline::WITHOUT_DEAD;
+    let (mut removing, mut statements, mut edges, mut differ) = (0, 0, 0, 0);
     for seed in from..from + seeds {
-        let (_, done) = shaken_unit(|a| random_program(a, seed), &format!("seed {seed}"));
+        let (build, what) = (|a: &mut LamArena| random_program(a, seed), format!("seed {seed}"));
+        let (_, done) = shaken_pair(build, &what).unwrap_or_else(|_| {
+            differ += 1;
+            WITHOUT_DEAD.set(true);
+            let alike = shaken_unit(build, &what);
+            WITHOUT_DEAD.set(false);
+            alike
+        });
         removing += usize::from(done.shaken_removed != 0);
         statements += done.shaken_removed;
         edges += usize::from(done.shaken_edges != 0);
     }
-    println!("{seeds} programs: {removing} lose a statement, {statements} in all, {edges} with an edge followed");
-    assert!(removing * 2 > seeds as usize && edges * 8 > seeds as usize, "{removing} {edges}");
+    println!("{seeds} programs: {removing} lose a statement, {statements} in all, {edges} with an edge followed, {differ} differ by what is left dead");
+    assert!(removing * 2 > seeds as usize && edges * 8 > seeds as usize && differ * 100 <= seeds as usize, "{removing} {edges} {differ}");
 }
 
 /// The steps of the shake of a program at 1,000 and at 10,000, and how many

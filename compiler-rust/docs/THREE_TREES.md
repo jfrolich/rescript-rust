@@ -8183,6 +8183,17 @@ call. OCaml and the backend in use print a read of a variable that is declared
 nowhere, and the lowering prints the program that runs ("T4d: the record rest",
 "What differs from the backend in use").
 
+The cause is wider than that form: the pass does not map such an argument, so
+any declaration that is dead there stays in the tree for the passes that
+follow, and what it reads counts. The splice leaves none. A dead function that
+reads a field of a record rest makes the backend in use name the field
+`__rest_field0` instead of `__unused0`, and a read of a block can stay a read
+(`t["b-c"]`) with the block declared. Only units made by the tests have these:
+the passes on the Lambda term drop a dead function and a dead block, and a
+record rest is the one declaration without a use that they keep. The tests
+accept a difference when it is gone once the pass drops what is dead
+(`as_in_use`, `WITHOUT_DEAD`).
+
 The same second mapping
 removes a pair of functions that only call each other; the Lambda passes drop
 such a group before the lowering.

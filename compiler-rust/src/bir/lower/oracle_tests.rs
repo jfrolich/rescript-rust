@@ -981,21 +981,7 @@ fn legacy_passes(mut program: JsDepsProgram, order: &[u8], assignable: &ahash::A
                 program
             }
             8 => {
-                struct DeadRests;
-                impl crate::js_ir::walk::Mapper for DeadRests {
-                    fn statement(&mut self, j: &mut crate::js_ir::arena::JsArena, statement: crate::js_ir::arena::Stmt) -> crate::js_ir::arena::Stmt {
-                        if let StmtKind::Variable(v) = j.sk(statement)
-                            && j.var(v).ident_info.used_stats == crate::js_ir::op::UsedStats::DeadNonPure
-                            && let Some(value) = j.var(v).value
-                            && matches!(j.ek(value), crate::js_ir::arena::ExprKind::RecordRest(..))
-                        {
-                            return j.rekind_stmt(statement, StmtKind::Exp(value));
-                        }
-                        crate::js_ir::walk::map_statement_children(self, j, statement)
-                    }
-                }
-                let block = std::mem::take(&mut program.program.block);
-                program.program.block = crate::js_ir::walk::Mapper::block_items(&mut DeadRests, &mut program.program.arena, &block);
+                crate::lambda::js_pass_tailcall_inline::state_dead_rests(&mut program.program);
                 program
             }
             9 => {
