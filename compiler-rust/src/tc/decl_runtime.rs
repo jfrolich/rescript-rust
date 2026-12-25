@@ -1,39 +1,48 @@
 //! What a declaration states about its values at run time: `@notUndefined`,
-//! `@instanceOf` and `@typeOf` (CHECKER_REWRITE 10.25, decisions 185 to 187).
+//! `@instanceOf` and `@typeOf`; `@unboxed`, `@tag` and `@as` (CHECKER_REWRITE
+//! 10.25, decisions 185 to 190).
 //!
 //! The rules are those of `types/variant_layout.rs`, which today's checker has
 //! too. Here is what they ask of a type of this checker.
 //!
 //! Almost no declaration states anything, so what one does is a row of
-//! [`Decls::stated`], and the declaration has [`STATED`].
+//! [`Decls::stated`] or of [`Decls::represented`], and the declaration has
+//! [`STATED`].
 
+use super::Stop;
 use super::decl::{
-    ABSTRACT, DeclErrorKind, DeclRow, Decls, NOT_LOCAL, OPEN, PRIVATE, RECORD, RECORD_ARRAY,
-    STATED, VARIANT, predefined_index,
+    ABSTRACT, DeclErrorKind, DeclRow, Decls, MEMBER_RESULT, MemberRow, NOT_LOCAL, OPEN, PRIVATE,
+    RECORD, RECORD_ARRAY, STATED, VARIANT, predefined_index,
 };
 use super::expand::ExpandMode;
 use super::graph::{ARROW, CONSTR, NONE, TUPLE, Ty};
 use super::scope::Scopes;
 use super::segment::{
     ConstructorArgumentsRow, DECL_UNBOXED, DeclarationKind, EXTENDED, ExtraDescriptor, LiteralRow,
-    RecordRepresentationRow, RuntimeConstructorRow, Segment, TypeDecl,
+    RecordRepresentationRow, RuntimeConstructorRow, Segment,
 };
 use super::walk::typetexp::Annot;
-use super::{Declined, Stop};
 use crate::parse_arena::ParseArena;
-use crate::parser::ast::TypeDeclaration;
+use crate::parser::ast::{
+    Attribute, ConstructorArguments, ConstructorDeclaration, MutableFlag, TypeDeclaration, TypeKind,
+};
 use crate::raw_lambda::typeopt::Abstractness;
 use crate::types::PrivateFlag;
-use crate::types::typemod::{TypeModError, check_declaration_runtime_annotation};
+use crate::types::typemod::{
+    TypeModError, ast_untagged_variant_error, check_declaration_runtime_annotation,
+    check_unboxed_on_constructors, check_unboxed_type_attributes, parsed_tag_name,
+    process_constructor_tag,
+};
 use crate::types::variant_layout::{
-    RuntimeAnnotation, RuntimeTypes, annotated_shape, annotation_error, check_annotation_of,
-    is_annotation_attribute,
+    Case, Payload, RuntimeAnnotation, RuntimeTypes, annotated_shape, annotation_error,
+    check_annotation_of, is_annotation_attribute, layout_of, shape_of,
 };
 use crate::types::variant_runtime::{
-    BlockType, ClassName, Instance, ShapeAllocation, ShapeBlocks, ValueShape,
+    BlockType, ClassName, Configuration, ConstructorCase, Instance, Layout, LiteralTag,
+    ShapeAllocation, ShapeBlocks, Tag, ValueShape,
 };
 
-/// What one declaration of the unit states.
+/// What an abstract type or an abbreviation of the unit states.
 pub struct Stated {
     pub type_index: u32,
     annotation: RuntimeAnnotation,
@@ -42,6 +51,33 @@ pub struct Stated {
     /// [`Decls::resolve_shapes`] has met it.
     met: bool,
 }
+
+/// How the values of a variant with `@unboxed`, `@tag` or `@as` are
+/// represented, or those of a record with `@unboxed`.
+pub struct Represented {
+    pub type_index: u32,
+    /// `type_representation = Unboxed` (compiler/ml/typedecl.ml:451-461): a value
+    /// is that of its one field or argument.
+    pub unboxed: bool,
+    /// `cd_runtime_tag` of each constructor; empty for a record.
+    pub tags: Vec<Option<LiteralTag>>,
+    /// Of a variant, once the group is closed ([`Decls::lay_out`]).
+    pub layout: Option<Layout>,
+    /// Of an unboxed type, the constructor of the type its values have in the end,
+    /// or [`NONE`]: the type is immediate when that is.
+    pub content: u32,
+}
+
+/// Whether `@tag` is one of the attributes. One comparison an attribute.
+pub fn has_tag_name(arena: &ParseArena, attributes: &[Attribute]) -> bool {
+    attributes
+        .iter()
+        .any(|(name, _)| arena.get_string(name.txt) == "tag")
+}
+
+/// How many contents of unboxed types are looked into
+/// (`get_unboxed_type_representation`, compiler/ml/ctype.ml:4619).
+const CONTENTS: u32 = 100;
 
 /// A block of a shape. Which shapes are one value is not kept here:
 /// a segment does not have it either.
@@ -83,13 +119,21 @@ enum Declared<'a> {
 
 /// The types of this checker, as the rules ask about them.
 struct Types<'a, 'b> {
-    decls: &'a Decls,
+    decls: &'a mut Decls,
     annot: &'a mut Annot<'b>,
     /// A question no slice answers yet was asked, and answered with anything.
-    stop: Option<Declined>,
+    stop: Option<Stop>,
 }
 
-impl Types<'_, '_> {
+impl<'a, 'b> Types<'a, 'b> {
+    fn new(decls: &'a mut Decls, annot: &'a mut Annot<'b>) -> Self {
+        Types {
+            decls,
+            annot,
+            stop: None,
+        }
+    }
+
     /// O(1): the type index of a constructor, not expanded.
     fn constructor(&mut self, ty: Ty) -> Option<u32> {
         #[cfg(test)]
@@ -132,51 +176,219 @@ impl Types<'_, '_> {
             .then(|| self.annot.c.extras.descriptors[node.a as usize])
     }
 
-    /// The last cases of `cannot_contain_undefined` (compiler/ml/typeopt.ml)
-    /// for a variant of another unit. 1 step a constructor.
-    fn variant_never_undefined(
-        segment: &Segment,
-        decl: TypeDecl,
-        layout: u32,
-    ) -> Result<bool, Declined> {
-        let pools = &segment.signature;
-        let members = &segment.members[decl.members as usize..][..decl.member_len as usize];
-        let layout = pools.layouts[layout as usize].constructors;
-        let layout = &pools.runtime_constructors
-            [layout.start as usize..(layout.start + layout.len) as usize];
-        let arguments = |at: usize| {
-            let constructor = pools.constructors[members[at].args as usize];
-            match pools.constructor_arguments[constructor.arguments as usize] {
-                ConstructorArgumentsRow::Tuple(types) => Some(types.len as usize),
-                ConstructorArgumentsRow::Record(_) => None,
+    /// The argument of the constructor at `position` of `owner`, or the field of a
+    /// record, as declared. `Decls::member_at`, whose decline is kept.
+    fn argument(&mut self, owner: u32, position: u32) -> Option<(MemberRow, Ty)> {
+        match self.decls.member_at(self.annot, owner, position) {
+            Ok(member) => {
+                let member = self.decls.members[member as usize];
+                Some((member, self.decls.types[member.types().start]))
+            }
+            Err(stop) => {
+                self.stop = Some(stop);
+                None
+            }
+        }
+    }
+
+    /// Whether the type is `Unboxed` (`type_representation`). O(1), and a binary
+    /// search.
+    fn is_unboxed(&self, type_index: u32) -> bool {
+        match self.declared(type_index) {
+            // `unknown` is, around a type that is nowhere declared.
+            Declared::Predefined(_) => false,
+            Declared::Own(_) => self
+                .decls
+                .representation(type_index)
+                .is_some_and(|row| row.unboxed),
+            Declared::Foreign(segment, declaration) => {
+                let decl = segment.type_declarations[declaration as usize];
+                decl.flags & DECL_UNBOXED != 0
+            }
+        }
+    }
+
+    /// `get_unboxed_type_representation` (compiler/ml/ctype.ml:4593): the type
+    /// whose values those of `ty` are, expanded; `None` after [`CONTENTS`].
+    /// For each an expansion of the head, an instance of the argument and a
+    /// unification with the parameters.
+    fn content(&mut self, ty: Ty) -> Option<Ty> {
+        let (mut head, mut constructor) = self.head(ty);
+        let mut left = CONTENTS;
+        while let Some(owner) = constructor
+            && self.is_unboxed(owner)
+        {
+            if left == 0 {
+                return None;
+            }
+            left -= 1;
+            let (member, argument) = self.argument(owner, 0)?;
+            let c = &mut *self.annot.c;
+            let node = c.g.nodes[argument.0 as usize];
+            let poly = node.head & EXTENDED != 0
+                && c.extras.descriptors[node.a as usize] == ExtraDescriptor::Poly;
+            if poly {
+                return Some(argument);
+            }
+            let mut copies = Vec::with_capacity(1);
+            let result = c.instance_constructor(&[argument], member.result, &mut copies);
+            // The variables of a constructor with a result are not the parameters.
+            if member.flags & MEMBER_RESULT == 0 && c.unify(result, head).is_err() {
+                return None;
+            }
+            (head, constructor) = self.head(copies[0]);
+        }
+        Some(head)
+    }
+
+    /// One type of [`RuntimeTypes::never_undefined`]: whether its values are not
+    /// `undefined` by themselves. The arguments whose values are its values too are
+    /// pushed on `waiting`. [`shape_of`], [`Types::content`], and 1 step a
+    /// constructor of a variant that is met for the first time.
+    fn is_defined(&mut self, ty: Ty, waiting: &mut Vec<Ty>, met: &mut Vec<u32>) -> bool {
+        if shape_of(self, ty) != ValueShape::Unstated {
+            return true;
+        }
+        let (mut head, mut constructor) = self.head(ty);
+        if constructor.is_some_and(|owner| self.is_unboxed(owner))
+            && let Some(content) = self.content(head)
+        {
+            head = content;
+            constructor = self.constructor(content);
+        }
+        let Some(type_index) = constructor else {
+            return match (
+                self.annot.c.g.nodes[head.0 as usize].tag(),
+                self.extra(head),
+            ) {
+                (TUPLE, None) | (ARROW, _) => true,
+                (_, Some(ExtraDescriptor::Variant(_) | ExtraDescriptor::Package(_))) => true,
+                _ => false,
+            };
+        };
+        if shape_of(self, head) != ValueShape::Unstated {
+            return true;
+        }
+        let at = type_index as usize;
+        if self.decls.defined.get(at) == Some(&true) {
+            return true;
+        }
+        // The positions of the constructors that are their arguments.
+        let mut payloads = Vec::new();
+        let defined = match self.declared(type_index) {
+            // `unknown` is unboxed, around a type nobody knows.
+            Declared::Predefined(at) => ![
+                predefined_index("option"),
+                predefined_index("unit"),
+                predefined_index("unknown"),
+            ]
+            .contains(&at),
+            Declared::Own(row) => match row.kind {
+                RECORD => true,
+                VARIANT => self.is_defined_variant(type_index, row, &mut payloads),
+                _ => {
+                    debug_assert!([ABSTRACT, OPEN].contains(&row.kind));
+                    false
+                }
+            },
+            Declared::Foreign(segment, declaration) => {
+                let decl = segment.type_declarations[declaration as usize];
+                match decl.kind {
+                    DeclarationKind::Record => true,
+                    DeclarationKind::Variant => {
+                        is_defined_foreign(segment, declaration, &mut payloads)
+                    }
+                    DeclarationKind::Abstract | DeclarationKind::Open => false,
+                }
             }
         };
-        let names = members.iter().map(|member| segment.text(member.name));
-        if is_option_or_unit(names, arguments) {
-            return Ok(false);
+        if !defined {
+            return false;
         }
-        let mut untagged = false;
-        for constructor in layout {
-            #[cfg(test)]
-            super::steps::tick();
-            let literal = match *constructor {
-                RuntimeConstructorRow::Constant { literal, .. }
-                | RuntimeConstructorRow::Tagged { literal, .. } => literal,
-                RuntimeConstructorRow::Untagged { literal, .. } => {
-                    untagged = true;
-                    literal
-                }
-            };
-            if pools.literals[literal as usize] == LiteralRow::Undefined {
-                return Ok(false);
+        if at >= self.decls.defined.len() {
+            self.decls.defined.resize(at + 1, false);
+        }
+        self.decls.defined[at] = true;
+        met.push(type_index);
+        for position in payloads {
+            match self.argument(type_index, position) {
+                Some((_, argument)) => waiting.push(argument),
+                None => return false,
             }
         }
-        // The payloads are to be asked. (R6e, step 4)
-        if untagged {
-            return Err(Declined::VariantRuntime);
-        }
-        Ok(true)
+        true
     }
+
+    /// The last cases of `cannot_contain_undefined` (compiler/ml/typeopt.ml) for a
+    /// variant of the unit. 1 step a constructor of one with a layout of its own.
+    fn is_defined_variant(&self, type_index: u32, row: DeclRow, payloads: &mut Vec<u32>) -> bool {
+        let members = &self.decls.members[row.members as usize..][..row.member_len as usize];
+        let names = members.iter();
+        let names = names.map(|member| self.annot.scopes.names.text(member.name));
+        if is_option_or_unit(names, |at| Some(members[at].types().len())) {
+            return false;
+        }
+        let Some(layout) = self.decls.layout(type_index) else {
+            return true;
+        };
+        for (at, case) in layout.constructors.iter().enumerate() {
+            #[cfg(test)]
+            super::steps::tick();
+            let tag = match case {
+                ConstructorCase::Constant(tag) => tag,
+                ConstructorCase::Block(block) => {
+                    if block.is_untagged() {
+                        payloads.push(at as u32);
+                    }
+                    block.tag()
+                }
+            };
+            if tag.literal == LiteralTag::Undefined {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// [`Types::is_defined_variant`] of a variant of another unit. 1 step a
+/// constructor.
+fn is_defined_foreign(segment: &Segment, declaration: u32, payloads: &mut Vec<u32>) -> bool {
+    let pools = &segment.signature;
+    let decl = segment.type_declarations[declaration as usize];
+    let members = &segment.members[decl.members as usize..][..decl.member_len as usize];
+    let arguments = |at: usize| {
+        let constructor = pools.constructors[members[at].args as usize];
+        pools.constructor_arguments[constructor.arguments as usize]
+    };
+    let names = members.iter().map(|member| segment.text(member.name));
+    let len = |at| match arguments(at) {
+        ConstructorArgumentsRow::Tuple(types) => Some(types.len as usize),
+        ConstructorArgumentsRow::Record(_) => None,
+    };
+    if is_option_or_unit(names, len) {
+        return false;
+    }
+    for (at, case) in segment.cases(declaration).iter().enumerate() {
+        #[cfg(test)]
+        super::steps::tick();
+        let literal = match *case {
+            RuntimeConstructorRow::Constant { literal, .. }
+            | RuntimeConstructorRow::Tagged { literal, .. } => literal,
+            RuntimeConstructorRow::Untagged { literal, .. } => {
+                // Only a record of one field is that field.
+                if !matches!(arguments(at), ConstructorArgumentsRow::Record(fields) if fields.len != 1)
+                {
+                    payloads.push(at as u32);
+                }
+                literal
+            }
+        };
+        if pools.literals[literal as usize] == LiteralRow::Undefined {
+            return false;
+        }
+    }
+    true
 }
 
 /// The three variants `cannot_contain_undefined` knows by their constructors:
@@ -234,9 +446,10 @@ impl RuntimeTypes for Types<'_, '_> {
             };
         };
         match self.declared(type_index) {
-            Declared::Own(row) if row.kind == RECORD => match row.flags & RECORD_ARRAY {
+            Declared::Own(row) if row.kind == RECORD => match row.flags & (RECORD_ARRAY | STATED) {
                 0 => Some(BlockType::Object),
-                _ => array,
+                RECORD_ARRAY => array,
+                _ => None,
             },
             Declared::Foreign(segment, declaration) => {
                 let decl = segment.type_declarations[declaration as usize];
@@ -256,70 +469,21 @@ impl RuntimeTypes for Types<'_, '_> {
         }
     }
 
-    /// `cannot_contain_undefined` (compiler/ml/typeopt.ml). The shape of `ty`,
-    /// `Checker::expand_head`, and of a variant 1 step a constructor. A type of
-    /// another unit that is unboxed or untagged stops the unit.
+    /// `cannot_contain_undefined` (compiler/ml/typeopt.ml:47): no type that is
+    /// reached through the arguments of untagged constructors holds `undefined`. A
+    /// variant that is met again adds nothing. [`Types::is_defined`] of each,
+    /// and a variant found so once in a unit is not asked again.
     fn never_undefined(&mut self, ty: Ty) -> bool {
-        use crate::types::variant_layout::shape_of;
-        if shape_of(self, ty) != ValueShape::Unstated {
-            return true;
-        }
-        let (head, constructor) = self.head(ty);
-        let Some(type_index) = constructor else {
-            return match (
-                self.annot.c.g.nodes[head.0 as usize].tag(),
-                self.extra(head),
-            ) {
-                (TUPLE, None) | (ARROW, _) => true,
-                (_, Some(ExtraDescriptor::Variant(_) | ExtraDescriptor::Package(_))) => true,
-                _ => false,
-            };
-        };
-        if shape_of(self, head) != ValueShape::Unstated {
-            return true;
-        }
-        let answer = match self.declared(type_index) {
-            Declared::Predefined(at) => {
-                // `unknown` is unboxed, around a type nobody knows.
-                Ok(![
-                    predefined_index("option"),
-                    predefined_index("unit"),
-                    predefined_index("unknown"),
-                ]
-                .contains(&at))
+        let (mut waiting, mut met) = (vec![ty], Vec::new());
+        while let Some(ty) = waiting.pop() {
+            if !self.is_defined(ty, &mut waiting, &mut met) {
+                for type_index in met {
+                    self.decls.defined[type_index as usize] = false;
+                }
+                return false;
             }
-            Declared::Own(row) => Ok(match row.kind {
-                RECORD => true,
-                VARIANT => {
-                    let members =
-                        &self.decls.members[row.members as usize..][..row.member_len as usize];
-                    let names = &self.annot.scopes.names;
-                    !is_option_or_unit(members.iter().map(|member| names.text(member.name)), |at| {
-                        Some(members[at].types().len())
-                    })
-                }
-                _ => {
-                    debug_assert!([ABSTRACT, OPEN].contains(&row.kind));
-                    false
-                }
-            }),
-            Declared::Foreign(segment, declaration) => {
-                let decl = segment.type_declarations[declaration as usize];
-                let details = segment.signature.type_details[declaration as usize];
-                match decl.kind {
-                    _ if decl.flags & DECL_UNBOXED != 0 => Err(Declined::Unboxed),
-                    DeclarationKind::Record => Ok(true),
-                    DeclarationKind::Variant => {
-                        Types::variant_never_undefined(segment, decl, details.representation)
-                    }
-                    DeclarationKind::Abstract | DeclarationKind::Open => Ok(false),
-                }
-            }
-        };
-        answer.unwrap_or_else(|reason| {
-            self.stop = Some(reason);
-            false
-        })
+        }
+        true
     }
 
     fn is_object(&mut self, ty: Ty) -> bool {
@@ -360,7 +524,8 @@ impl Decls {
     /// What a declaration of the unit states. O(1) for one that states nothing;
     /// else a binary search of those that do.
     pub fn shape(&self, type_index: u32) -> &ValueShape {
-        if self.rows[type_index as usize].flags & STATED == 0 {
+        let row = self.rows[type_index as usize];
+        if row.flags & STATED == 0 || row.kind != ABSTRACT {
             return &ValueShape::Unstated;
         }
         let at = self
@@ -368,6 +533,192 @@ impl Decls {
             .binary_search_by_key(&type_index, |row| row.type_index)
             .expect("a row for each flag");
         &self.stated[at].shape
+    }
+
+    /// The row of a record or a variant of the unit that says how its values are
+    /// represented. O(1) for one that does not; else a binary search.
+    pub fn representation(&self, type_index: u32) -> Option<&Represented> {
+        let row = self.rows[type_index as usize];
+        if row.flags & STATED == 0 || row.kind == ABSTRACT {
+            return None;
+        }
+        let at = self
+            .represented
+            .binary_search_by_key(&type_index, |row| row.type_index)
+            .expect("a row for each flag");
+        Some(&self.represented[at])
+    }
+
+    /// The layout of a variant of the unit, `None` for the plain one. The cost of
+    /// [`Decls::representation`].
+    pub fn layout(&self, type_index: u32) -> Option<&Layout> {
+        self.representation(type_index)?.layout.as_ref()
+    }
+
+    /// Whether the declaration has `@unboxed`, or the error of one that cannot
+    /// (compiler/ml/typedecl.ml:432-450). One comparison an attribute.
+    pub(super) fn says_unboxed(
+        &mut self,
+        arena: &ParseArena,
+        declaration: &TypeDeclaration,
+    ) -> Result<bool, Stop> {
+        check_unboxed_type_attributes(arena, declaration)
+            .map_err(|error| self.refuse_annotation(declaration.ptype_loc.0, error))
+    }
+
+    /// A row of [`Decls::represented`]. O(1).
+    pub(super) fn represent(&mut self, type_index: u32, unboxed: bool) {
+        self.rows[type_index as usize].flags |= STATED;
+        self.represented.push(Represented {
+            type_index,
+            unboxed,
+            tags: Vec::new(),
+            layout: None,
+            content: NONE,
+        });
+    }
+
+    /// The same for a variant, whose constructors have no `@unboxed` of their own
+    /// (compiler/ml/typedecl.ml:451-461, 491-513). One comparison an attribute.
+    pub(super) fn represent_variant(
+        &mut self,
+        arena: &ParseArena,
+        type_index: u32,
+        constructors: &[ConstructorDeclaration],
+        unboxed: bool,
+    ) -> Result<(), Stop> {
+        if let Err(error) = check_unboxed_on_constructors(arena, constructors) {
+            let loc = self.rows[type_index as usize].loc;
+            return Err(self.refuse_annotation(loc, error));
+        }
+        let content = match constructors {
+            [constructor] => match &constructor.pcd_args {
+                ConstructorArguments::Pcstr_tuple(arguments) => !arguments.is_empty(),
+                ConstructorArguments::Pcstr_record(labels) => {
+                    matches!(labels.as_slice(), [label] if label.pld_mutable == MutableFlag::Immutable)
+                }
+            },
+            _ => false,
+        };
+        self.represent(type_index, unboxed && content);
+        Ok(())
+    }
+
+    /// `process_constructor_tag` (compiler/ml/ast_untagged_variants.ml), before the
+    /// arguments of the constructor are translated. One comparison an attribute.
+    pub(super) fn constructor_tag(
+        &mut self,
+        arena: &ParseArena,
+        constructor: &ConstructorDeclaration,
+    ) -> Result<(), Stop> {
+        match process_constructor_tag(arena, constructor) {
+            Ok(tag) => {
+                let row = self.represented.last_mut().expect("the variant's row");
+                row.tags.push(tag);
+                Ok(())
+            }
+            Err((loc, error)) => {
+                let error = ast_untagged_variant_error(arena.to_location(loc), error);
+                Err(self.refuse_annotation(loc.0, error))
+            }
+        }
+    }
+
+    /// The layouts of the variants of the group that have none by their names
+    /// alone (compiler/ml/typedecl.ml:1625-1649), and the contents of the unboxed
+    /// types. `layout_of`, 1 step a constructor, and [`Types::content`].
+    fn lay_out(
+        &mut self,
+        annot: &mut Annot<'_>,
+        group: &[TypeDeclaration],
+        rows: std::ops::Range<usize>,
+    ) -> Result<(), Stop> {
+        let arena = annot.arena;
+        for at in rows {
+            let Represented {
+                type_index,
+                unboxed,
+                ref tags,
+                ..
+            } = self.represented[at];
+            let row = self.rows[type_index as usize];
+            let declaration = &group[(type_index - self.group) as usize];
+            if let TypeKind::Ptype_variant(constructors) = &declaration.ptype_kind {
+                // They are put before those of each constructor (515-520).
+                let declared: Vec<&Attribute> = declaration
+                    .ptype_attributes
+                    .iter()
+                    .filter(|(name, _)| arena.get_string(name.txt) == "tag")
+                    .collect();
+                let mut cases = Vec::with_capacity(constructors.len());
+                let mut failed = None;
+                for ((constructor, literal), member) in
+                    constructors.iter().zip(tags).zip(row.members..)
+                {
+                    #[cfg(test)]
+                    super::steps::tick();
+                    let own = constructor.pcd_attributes.iter();
+                    let tag_name = match parsed_tag_name(arena, declared.iter().copied().chain(own))
+                    {
+                        Ok(tag_name) => tag_name,
+                        Err(error) => {
+                            failed = Some(error);
+                            break;
+                        }
+                    };
+                    let name = arena.get_string(constructor.pcd_name.txt);
+                    let types = self.members[member as usize].types();
+                    cases.push(Case {
+                        tag: Tag {
+                            name: crate::name::Name::new(name),
+                            literal: match literal {
+                                Some(literal) => literal.clone(),
+                                None => LiteralTag::String(name.to_owned()),
+                            },
+                        },
+                        tag_name,
+                        payload: match types.len() {
+                            0 => Payload::None,
+                            1 => Payload::One(self.types[types.start]),
+                            _ => Payload::Many,
+                        },
+                    });
+                }
+                if let Some(error) = failed {
+                    return Err(self.refuse_annotation(row.loc, error));
+                }
+                let says_unboxed = declaration
+                    .ptype_attributes
+                    .iter()
+                    .any(|(name, _)| arena.get_string(name.txt) == "unboxed");
+                let configuration = Configuration {
+                    unboxed: says_unboxed,
+                    tag_name: parsed_tag_name(arena, declared.into_iter())
+                        .map_err(|error| self.refuse_annotation(row.loc, error))?,
+                };
+                let mut types = Types::new(self, annot);
+                match layout_of(&mut types, configuration, cases.into_iter()) {
+                    Ok(layout) => self.represented[at].layout = Some(layout),
+                    Err(error) => {
+                        let loc = arena.to_location(constructors[error.at].pcd_loc);
+                        let reason = error.reason;
+                        let error = TypeModError::InvalidUntaggedVariantDefinition { loc, reason };
+                        return Err(self.refuse_annotation(row.loc, error));
+                    }
+                }
+            }
+            if unboxed {
+                let argument = self.types[self.members[row.members as usize].types().start];
+                let mut types = Types::new(self, annot);
+                let content = types.content(argument);
+                let content = content.and_then(|content| types.constructor(content));
+                if let Some(stop) = types.stop {
+                    return Err(stop);
+                }
+                self.represented[at].content = content.unwrap_or(NONE);
+            }
+        }
+        Ok(())
     }
 
     /// The error of an annotation, for the reporter. Cold.
@@ -406,46 +757,46 @@ impl Decls {
         Ok(())
     }
 
-    /// The rows of [`Decls::stated`] of the last group. A binary search.
-    fn stated_of_group(&self) -> std::ops::Range<usize> {
-        let first = self.group;
-        self.stated.partition_point(|row| row.type_index < first)..self.stated.len()
-    }
-
     /// `resolve_shapes` (compiler/ml/variant_layout.ml) and
-    /// `check_manifest_annotation` (typedecl.ml:1650) of the group.
+    /// `check_manifest_annotation` (typedecl.ml:1650) of the group, and between them
+    /// [`Decls::lay_out`].
     ///
     /// OCaml resolves the shapes in rounds, one more level of the group's
     /// abbreviations each, and does so before it looks for cycles. Here no cycle
     /// is left, so a declaration is resolved after the one its manifest leads to.
     /// A shape has no error, so when it is computed cannot be seen.
     ///
-    /// Cost: one test for a unit that states nothing. Else, for each declaration
-    /// that does, two walks of its manifest's expansions up to the next that
+    /// Cost: two tests for a unit that states nothing. Else two binary searches; the
+    /// cost of [`Decls::lay_out`]; and for each annotated declaration
+    /// two walks of its manifest's expansions up to the next that
     /// states a shape, at most 100 (`shape_of`), and the check.
     pub(super) fn check_annotations(
         &mut self,
         annot: &mut Annot<'_>,
         group: &[TypeDeclaration],
     ) -> Result<(), Stop> {
-        let stated = self.stated_of_group();
-        if stated.is_empty() {
+        let first = self.group;
+        let stated = self.stated.partition_point(|row| row.type_index < first)..self.stated.len();
+        let rows = &self.represented;
+        let represented = rows.partition_point(|row| row.type_index < first)..rows.len();
+        if stated.is_empty() && represented.is_empty() {
             return Ok(());
         }
         // An expansion can bind a variable of a use, as in `check_constraints`.
         let token = annot.c.g.speculate();
-        let checked = self.annotations_of(annot, group, stated);
+        let checked = self.annotations_of(annot, group, stated, represented);
         annot.c.restore(token);
         annot.c.cleanup_abbrev();
         checked
     }
 
-    /// [`Decls::check_annotations`] of the rows `stated`.
+    /// [`Decls::check_annotations`] of the rows `stated` and `represented`.
     fn annotations_of(
         &mut self,
         annot: &mut Annot<'_>,
         group: &[TypeDeclaration],
         stated: std::ops::Range<usize>,
+        represented: std::ops::Range<usize>,
     ) -> Result<(), Stop> {
         let mut waiting = Vec::new();
         for row in stated.clone() {
@@ -461,6 +812,7 @@ impl Decls {
                 self.resolve(annot, row);
             }
         }
+        self.lay_out(annot, group, represented)?;
         for row in stated {
             #[cfg(test)]
             super::steps::tick();
@@ -469,6 +821,7 @@ impl Decls {
                 ref annotation,
                 ..
             } = self.stated[row];
+            let annotation = annotation.clone();
             let decl = self.rows[type_index as usize];
             if decl.manifest.0 == NONE {
                 continue;
@@ -477,14 +830,10 @@ impl Decls {
                 0 => PrivateFlag::Public,
                 _ => PrivateFlag::Private,
             };
-            let mut types = Types {
-                decls: self,
-                annot,
-                stop: None,
-            };
-            let checked = check_annotation_of(&mut types, annotation, decl.manifest, private);
-            if let Some(reason) = types.stop {
-                return Err(Stop::Declined(reason));
+            let mut types = Types::new(self, annot);
+            let checked = check_annotation_of(&mut types, &annotation, decl.manifest, private);
+            if let Some(stop) = types.stop {
+                return Err(stop);
             }
             if let Err(error) = checked {
                 let loc = group[(type_index - self.group) as usize].ptype_loc;
@@ -497,20 +846,19 @@ impl Decls {
 
     /// The first declaration of the group that states a shape, on the expansions of
     /// the manifest of `row`, when it is not resolved. At most 100 expansions.
-    fn leads_to(&self, annot: &mut Annot<'_>, row: usize) -> Option<usize> {
-        let mut types = Types {
-            decls: self,
-            annot,
-            stop: None,
-        };
+    fn leads_to(&mut self, annot: &mut Annot<'_>, row: usize) -> Option<usize> {
         let mut ty = self.rows[self.stated[row].type_index as usize].manifest;
         if ty.0 == NONE {
             return None;
         }
+        let group = self.group;
+        let mut types = Types::new(self, annot);
         for _ in 0..100 {
             let type_index = types.constructor(ty)?;
-            if type_index >= self.group && self.row_of(type_index).flags & STATED != 0 {
-                let rows = &self.stated;
+            let decls = &*types.decls;
+            let next = decls.row_of(type_index);
+            if type_index >= group && next.kind == ABSTRACT && next.flags & STATED != 0 {
+                let rows = &decls.stated;
                 let next = rows
                     .binary_search_by_key(&type_index, |row| row.type_index)
                     .expect("a row for each flag");
@@ -529,15 +877,11 @@ impl Decls {
             ref annotation,
             ..
         } = self.stated[row];
+        let annotation = annotation.clone();
         let manifest = self.rows[type_index as usize].manifest;
-        let mut types = Types {
-            decls: self,
-            annot,
-            stop: None,
-        };
         let shape = annotated_shape(
-            &mut types,
-            Some(annotation.clone()),
+            &mut Types::new(self, annot),
+            Some(annotation),
             (manifest.0 != NONE).then_some(manifest),
         );
         self.stated[row].shape = shape;

@@ -4389,14 +4389,16 @@ pub(crate) fn check_declaration_runtime_annotation(
     )
 }
 
-fn check_unboxed_type_attributes(
+/// typedecl.ml:432-450 (`Bad_unboxed_attribute`): whether the declaration has
+/// `@unboxed`, which it can have. One comparison an attribute.
+pub(crate) fn check_unboxed_type_attributes(
     arena: &ParseArena,
     decl: &crate::parser::ast::TypeDeclaration,
-) -> TypeModResult<()> {
+) -> TypeModResult<bool> {
     let has_unboxed = parser_attrs_have_unboxed(arena, &decl.ptype_attributes);
 
     if !has_unboxed {
-        return Ok(());
+        return Ok(false);
     }
 
     // typedecl.ml: an untagged variant's constructors are checked when its
@@ -4414,7 +4416,7 @@ fn check_unboxed_type_attributes(
                     crate::parser::ast::MutableFlag::Immutable
                 ) =>
             {
-                Ok(())
+                Ok(true)
             }
             [label] if matches!(label.pld_mutable, crate::parser::ast::MutableFlag::Mutable) => {
                 Err(TypeModError::BadUnboxedAttribute {
@@ -4431,7 +4433,7 @@ fn check_unboxed_type_attributes(
             loc: decl.ptype_loc,
             message: "extensible variant types cannot be unboxed".to_string(),
         }),
-        crate::parser::ast::TypeKind::Ptype_variant(_) => Ok(()),
+        crate::parser::ast::TypeKind::Ptype_variant(_) => Ok(true),
     }
 }
 
@@ -4824,7 +4826,7 @@ fn check_duplicate_constructor_declarations(
 
 /// typedecl.ml `transl_declaration`: `@unboxed` applies to the whole
 /// variant, so a constructor cannot have its own.
-fn check_unboxed_on_constructors(
+pub(crate) fn check_unboxed_on_constructors(
     arena: &ParseArena,
     constructors: &[crate::parser::ast::ConstructorDeclaration],
 ) -> TypeModResult<()> {
@@ -5377,7 +5379,10 @@ impl AstUntaggedVariantError {
     }
 }
 
-fn ast_untagged_variant_error(loc: Location, error: AstUntaggedVariantError) -> TypeModError {
+pub(crate) fn ast_untagged_variant_error(
+    loc: Location,
+    error: AstUntaggedVariantError,
+) -> TypeModError {
     TypeModError::AstUntaggedVariantError { loc, error }
 }
 
@@ -5437,35 +5442,23 @@ pub(crate) fn process_constructor_tag(
 }
 
 /// `Ast_untagged_variants.process_tag_name`: the name a `@tag` annotation
-/// gives the tag field.
-pub(crate) fn process_variant_tag_name(
-    ctx: &crate::types::context::TypeContext,
-    attrs: &[crate::types::decl::Attribute],
+/// gives the tag field. `tags`: of each `@tag`, its place and the string of its
+/// payload. O(1) a tag.
+fn process_tag_name(
+    tags: impl Iterator<Item = (Location, Result<Option<String>, Location>)>,
 ) -> TypeModResult<Option<String>> {
     let mut tag_name = None;
-    for attr in attrs {
-        if attr.attr_name.txt != "tag" {
-            continue;
-        }
+    for (loc, payload) in tags {
         if tag_name.is_some() {
             return Err(ast_untagged_variant_error(
-                ctx.resolve_loc(attr.attr_name.loc),
+                loc,
                 AstUntaggedVariantError::DuplicatedBsAs,
             ));
         }
-        // `Ast_payload.semantic_string_of_payload`.
-        match attr.attr_payload.semantic_string() {
-            Ok(Some(value)) => tag_name = Some(value.to_string()),
-            Ok(None) => {}
-            Err(loc) => {
-                return Err(TypeModError::InvalidStringEscape {
-                    loc: ctx.resolve_loc(loc),
-                });
-            }
-        }
+        tag_name = payload.map_err(|loc| TypeModError::InvalidStringEscape { loc })?;
         if tag_name.is_none() {
             return Err(ast_untagged_variant_error(
-                ctx.resolve_loc(attr.attr_name.loc),
+                loc,
                 AstUntaggedVariantError::InvalidVariantTagAnnotation,
             ));
         }
@@ -5473,17 +5466,58 @@ pub(crate) fn process_variant_tag_name(
     Ok(tag_name)
 }
 
+/// [`process_tag_name`] of the attributes of a declaration or a constructor.
+/// One comparison an attribute.
+pub(crate) fn process_variant_tag_name(
+    ctx: &crate::types::context::TypeContext,
+    attrs: &[crate::types::decl::Attribute],
+) -> TypeModResult<Option<String>> {
+    let tags = attrs.iter().filter(|attr| attr.attr_name.txt == "tag");
+    process_tag_name(tags.map(|attr| {
+        // `Ast_payload.semantic_string_of_payload`.
+        let payload = attr.attr_payload.semantic_string();
+        (
+            ctx.resolve_loc(attr.attr_name.loc),
+            payload
+                .map(|name| name.map(|name| name.to_string()))
+                .map_err(|loc| ctx.resolve_loc(loc)),
+        )
+    }))
+}
+
+/// [`process_variant_tag_name`] of attributes as they are parsed.
+pub(crate) fn parsed_tag_name<'a>(
+    arena: &ParseArena,
+    attributes: impl Iterator<Item = &'a crate::parser::ast::Attribute>,
+) -> TypeModResult<Option<String>> {
+    let tags = attributes.filter(|(name, _)| arena.get_string(name.txt) == "tag");
+    process_tag_name(tags.map(|(name, payload)| {
+        let payload = crate::ast_payload::semantic_string_of_payload(arena, payload);
+        (
+            arena.to_location(name.loc),
+            payload.map_err(|error| arena.to_location(error.loc)),
+        )
+    }))
+}
+
+/// ast_untagged_variants.ml `check_tag_field_conflicts`. The `@tag` of each
+/// constructor.
 fn check_variant_tag_field_conflicts(
     ctx: &crate::types::context::TypeContext,
     constructors: &[crate::types::decl::ConstructorDeclaration],
-) -> TypeModResult<()> {
+) -> TypeModResult<Vec<Option<String>>> {
+    let mut tag_names = Vec::with_capacity(constructors.len());
     for constructor in constructors {
-        let constructor_name = constructor.cd_id.name().to_string();
-        let effective_tag_name = process_variant_tag_name(ctx, &constructor.cd_attributes)?
-            .unwrap_or_else(|| constructor_name.clone());
+        let tag_name = process_variant_tag_name(ctx, &constructor.cd_attributes)?;
+        tag_names.push(tag_name);
         let crate::types::decl::ConstructorArguments::CstrRecord(fields) = &constructor.cd_args
         else {
             continue;
+        };
+        let constructor_name = constructor.cd_id.name().to_string();
+        let effective_tag_name = match tag_names.last() {
+            Some(Some(tag_name)) => tag_name.clone(),
+            Some(None) | None => constructor_name.clone(),
         };
         for field in fields {
             let field_name = field.ld_id.name().to_string();
@@ -5501,7 +5535,7 @@ fn check_variant_tag_field_conflicts(
             }
         }
     }
-    Ok(())
+    Ok(tag_names)
 }
 
 /// typedecl.ml `transl_type_decl`: compute the canonical runtime layout of a
@@ -5516,7 +5550,7 @@ fn check_variant_declaration_well_formed(
     let crate::types::decl::TypeKind::TypeVariant(constructors, _) = &decl.type_kind else {
         return Ok(());
     };
-    check_variant_tag_field_conflicts(ctx, constructors)?;
+    let tag_names = check_variant_tag_field_conflicts(ctx, constructors)?;
     let configuration = crate::types::VariantConfiguration {
         unboxed: has_decl_attr(&decl.type_attributes, "unboxed"),
         tag_name: process_variant_tag_name(ctx, &decl.type_attributes)?,
@@ -5526,7 +5560,7 @@ fn check_variant_declaration_well_formed(
         env,
         configuration,
         constructors,
-        |cstr| process_variant_tag_name(ctx, &cstr.cd_attributes),
+        tag_names,
     )?;
     if let Some(layout_ref) = decl.variant_layout_ref() {
         ctx.complete_variant_layout(layout_ref, layout);

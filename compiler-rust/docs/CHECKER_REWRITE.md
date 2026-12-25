@@ -11959,8 +11959,6 @@ the two judges finds a reason, and in what order, is in 10.19.
 | `GadtConstructor` | `type t = A: t` (`pcd_res`) | R6c |
 | `PrivateRow` | `type t = private [> #a]`, `private {..}` (`is_fixed_type`) | R6b |
 | `ExtensibleType` | `type t = ..`, `type t += A` | R6e |
-| `Unboxed` | `@unboxed` on a declaration or a constructor | R6e |
-| `VariantRuntime` | `@tag` on a variant, `@as` or `@tag` on a constructor | R6e |
 | `InlineRecord` | `A({x: int})`, an inline record definition (`ptype_origin`) | R6e |
 | `RecordSpread` | `{...a, x: int}` in a record type | R6e |
 | `VariantSpread` | `A | ...b` in a variant type | R6e |
@@ -11978,7 +11976,6 @@ the two judges finds a reason, and in what order, is in 10.19.
 | `ModulePath` | a published alias with more than 16 components waiting (`Scopes::module_shape`) | stays |
 | `ExpansionLimit` | expansions of a group's types that need more than 1 << 18 steps, or parameters with more than 1 << 14 parts (10.21, decision 74) | stays |
 | `AliasedLocalType` | a type of this unit through an alias of a module of this unit | R6d |
-| `RecordAttribute` | `@as("name")` on a field | R6e |
 | `DeprecatedType` | `@deprecated` on a type | R5b |
 | `DerivedItem` | a derived item (3.9) | R6g |
 
@@ -14225,7 +14222,7 @@ call. The numbers follow 10.17's.
     | Found by | Reasons | Why there |
     |---|---|---|
     | scan, by the kind of the item | `Expression`, `Module`, `RecursiveModule`, `ModuleType`, `Open`, `Include`, `Exception`, `ExtensionItem`, `DerivedItem`, `WarningAttribute` | the tree says it |
-    | scan, in a declaration | `RecordAttribute`, `DeprecatedType`, `WarningAttribute`, `Unboxed`, `VariantRuntime`, `Arity`, `Reexport`, `PrivateRow`, `PrivateType`, `ExtensibleType` (`type t += A` is an item), `RecordSpread`, `VariantSpread`, `InlineRecord`, `GadtConstructor` | the declaration's own fields say it |
+    | scan, in a declaration | `DeprecatedType`, `WarningAttribute`, `Arity`, `Reexport`, `PrivateRow`, `PrivateType`, `ExtensibleType` (`type t += A` is an item), `RecordSpread`, `VariantSpread`, `InlineRecord`, `GadtConstructor` | the declaration's own fields say it |
     | scan, last | `Interface` | a fact of the unit |
     | walk, in an annotation | `ObjectType`, `PolyVariantType`, `PolyType`, `PackageType`, `ExtensionType`, `WarningAttribute` | the scan would walk every annotation a second time |
     | walk, by a name | `AbstractModule`, `FunctorApplication`, `ModulePath`, `AliasedLocalType`, `MissingType` | what a path names is known when it is looked up |
@@ -14314,9 +14311,9 @@ call. The numbers follow 10.17's.
     |---|---|---|---|
     | `warning`, `warnerror`, `ppwarning` | a declaration, a member, an annotation (`warning_scope`, builtin_attributes.ml:141-170) | `WarningAttribute` | R5b |
     | `deprecated` | a type, at each use (`check_deprecated`, typetexp.ml:105) | `DeprecatedType` | R5b |
-    | `unboxed` | a type and a constructor (typedecl.ml:62, 496) | `Unboxed` | R6e |
-    | `tag` | a variant and a constructor (typedecl.ml:515, 1638) | `VariantRuntime` | R6e |
-    | `as` | a constructor; a field when it names it (record_runtime.ml:57) | `VariantRuntime`; `RecordAttribute` | R6e |
+    | `unboxed` | a type and a constructor (typedecl.ml:62, 496) | none (`Decls::represented`) | R6e |
+    | `tag` | a variant and a constructor (typedecl.ml:515, 1638) | none (`Decls::represented`) | R6e |
+    | `as` | a constructor; a field when it names it (record_runtime.ml:57) | none (`Decls::represented`; on a field `Decls::renamed`) | R6e |
     | `notUndefined`, `instanceOf`, `typeOf`, `module`, `scope` | a type (`check_runtime_annotation`, typedecl.ml:415) | none: `decl_runtime.rs` | R6e |
     | `immediate` | a type, by its name only (builtin_attributes.ml:178) | built | - |
     | every other, and these elsewhere | nowhere | carried along: publication takes them from the parse tree | R5a-9 |
@@ -16224,7 +16221,10 @@ nodes by address where I read it; the JavaScript of step B is the test.
 
 Decisions are numbered from 180. Built: externals (180 to 184). No figure is measured. "Program" means
 that a program was put to the OCaml compiler; every other rule is from reading. Annotations on
-declarations are built too (185 for shapes, 186 for shapes, 187 to the annotation against the manifest).
+declarations are built too, with `@as` on a field, `@unboxed`, `@tag` and `@as` on a constructor (185 to
+191; a field's name is in `Decls::renamed`, a row for each `@as`). A record or a variant that says how its
+values are represented has a row in `Decls::represented`, an abstract type or an abbreviation one in
+`Decls::stated`; one flag says that there is a row, and the kind says which.
 
 **Externals.** Where the FFI is decided:
 
@@ -16278,9 +16278,12 @@ declarations are built too (185 for shapes, 186 for shapes, 187 to the annotatio
      constructor with one payload, or one immutable field. A coercion asks for either
      (`runtime_configuration`), immediacy and an inline record for the first alone.
 189. **Immediacy of an unboxed type** is that of its content (1370), at most 100 types deep
-     (`get_unboxed_type_representation`), and unknown for one of the group that is still abstract.
+     (`get_unboxed_type_representation`). Built: the constructor of the content is found with the layouts,
+     when the group is closed, so no type of the group is abstract. The content is no abbreviation and not
+     unboxed, so its immediacy is known before that of any unboxed type.
 190. **A match reads the layout.** `Host::runtime` gives the constructor's literal and block kind from
-     the row or the segment; the decline of a foreign untagged variant goes.
+     the row or the segment; the decline of a foreign untagged variant goes. An `@as` integer is compared
+     as a number of 32 bits (program: `@as(3000000000)` is `-1294967296.`).
 191. **`@as` on a field** is `LabelRow::runtime_name`. Whether a record is an array
      (`Record_runtime.is_array`) and whether two labels are one (`check_duplicated_labels`) are asked of
      that name. Program: `{@as("a") x: int, a: int}` is refused at `a`.

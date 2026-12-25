@@ -91,9 +91,7 @@ use crate::types::decl_loc::{DeclLoc, DeclLocKind};
 use crate::types::path::{Path, PathView};
 use crate::types::shared_store::SharedGraph;
 use crate::types::type_expr::{GENERIC_LEVEL, RowField, TypeDesc, TypeExprRef};
-use crate::types::variant_runtime::{
-    Block, ConstructorCase, LayoutRef, LiteralTag, TaggedBlock,
-};
+use crate::types::variant_runtime::LayoutRef;
 
 const _: () = assert!(GENERIC_LEVEL as u32 == GENERIC);
 
@@ -1235,7 +1233,7 @@ impl<'g> Convert<'g> {
     fn constructor(&mut self, constructor: &'g ConstructorDeclaration) -> u32 {
         let ident = self.ident(constructor.cd_id, NONE);
         let runtime_tag = match &constructor.cd_runtime_tag {
-            Some(tag) => self.literal(tag),
+            Some(tag) => self.w.literal(tag),
             None => NONE,
         };
         let row = ConstructorRow {
@@ -1310,53 +1308,9 @@ impl<'g> Convert<'g> {
         if self.layout_rows[offset] != NONE {
             return self.layout_rows[offset];
         }
-        let source = &graph.layouts()[offset];
-        let start = self.w.rows.runtime_constructors.len() as u32;
-        for case in &source.constructors {
-            let row = match case {
-                ConstructorCase::Constant(tag) => RuntimeConstructorRow::Constant {
-                    name: self.w.string(tag.name.as_str()),
-                    literal: self.literal(&tag.literal),
-                },
-                ConstructorCase::Block(Block::Tagged(TaggedBlock { tag, tag_name })) => {
-                    RuntimeConstructorRow::Tagged {
-                        name: self.w.string(tag.name.as_str()),
-                        literal: self.literal(&tag.literal),
-                        tag_name: self.w.opt_string(tag_name.as_deref()),
-                    }
-                }
-                ConstructorCase::Block(Block::Untagged { tag, block_type }) => {
-                    RuntimeConstructorRow::Untagged {
-                        name: self.w.string(tag.name.as_str()),
-                        literal: self.literal(&tag.literal),
-                        block_type: self.w.block_type(block_type),
-                    }
-                }
-            };
-            self.w.rows.runtime_constructors.push(row);
-        }
-        let row = LayoutRow {
-            constructors: tail(self.w.rows.runtime_constructors.len(), start),
-            tag_name: self.w.opt_string(source.matching_facts.tag_name.as_deref()),
-            unboxed: source.unboxed,
-        };
-        let row = push(&mut self.w.rows.layouts, row);
+        let row = self.w.layout(&graph.layouts()[offset]);
         self.layout_rows[offset] = row;
         row
-    }
-
-    /// O(1).
-    fn literal(&mut self, literal: &'g LiteralTag) -> u32 {
-        let row = match literal {
-            LiteralTag::String(text) => LiteralRow::String(self.w.string(text)),
-            LiteralTag::Int(value) => LiteralRow::Int(*value),
-            LiteralTag::Float(text) => LiteralRow::Float(self.w.string(text)),
-            LiteralTag::BigInt(text) => LiteralRow::BigInt(self.w.string(text)),
-            LiteralTag::Bool(value) => LiteralRow::Bool(*value),
-            LiteralTag::Null => LiteralRow::Null,
-            LiteralTag::Undefined => LiteralRow::Undefined,
-        };
-        push(&mut self.w.rows.literals, row)
     }
 
     /// O(payload size): a payload with its location, if it has one.

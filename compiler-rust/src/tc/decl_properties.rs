@@ -833,7 +833,8 @@ impl Decls {
     /// when it says so; an abbreviation when the type its manifest names is,
     /// and that one is done before it ([`super::decl_checks::Checks::finished`]).
     /// `type t = |` is no syntax, so no variant without constructors gets here;
-    /// OCaml's `_ :: _` (1373) does not take one either. 3 steps a declaration.
+    /// OCaml's `_ :: _` (1373) does not take one either. 3 steps a declaration, and
+    /// a binary search of the declarations that say what they are at run time.
     fn immediacies(&mut self, c: &mut Checker) -> Result<(), Stop> {
         let group = self.group..self.group + self.group_len;
         for type_index in group.clone() {
@@ -847,6 +848,20 @@ impl Decls {
             };
             if immediate {
                 self.set_immediate(c, type_index);
+            }
+        }
+        // An unboxed type is what its content is (1368-1372), which is no
+        // abbreviation and not unboxed: it is known by now.
+        let first = group.start;
+        let rows = self
+            .represented
+            .partition_point(|row| row.type_index < first);
+        for at in rows..self.represented.len() {
+            #[cfg(test)]
+            super::steps::tick();
+            let row = &self.represented[at];
+            if row.content != NONE && c.types.info(row.content).reserved & IMMEDIATE_TYPE != 0 {
+                self.set_immediate(c, row.type_index);
             }
         }
         for at in 0..self.checks.finished.len() {

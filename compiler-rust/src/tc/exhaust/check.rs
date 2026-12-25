@@ -62,7 +62,7 @@ pub enum Literal<'a> {
     Null,
     Undefined,
     String(&'a str),
-    Int(i32),
+    Int(i64),
     Float(&'a str),
     Bigint(&'a str),
     Bool(bool),
@@ -72,10 +72,8 @@ pub enum Literal<'a> {
 #[derive(Clone, Copy, Debug)]
 pub enum Runtime<'a> {
     Constant(Literal<'a>),
-    /// Its argument itself. `bool`: that is the predefined `bool`.
-    Untagged {
-        bool: bool,
-    },
+    /// Its argument itself.
+    Untagged,
     Tagged,
 }
 
@@ -107,7 +105,10 @@ pub trait Host: Types {
     fn is_absent(&self, pat: u32) -> bool;
     /// Whether the declaration is an untagged variant.
     fn is_untagged(&self, owner: u32) -> bool;
+    /// O(log declarations).
     fn runtime(&self, owner: u32, position: u32) -> Runtime<'_>;
+    /// Whether the argument of an untagged constructor is `bool`, expanded.
+    fn holds_bool(&mut self, owner: u32, position: u32) -> bool;
     /// The declaration of `bool`: `false`, then `true`.
     fn bool_owner(&self) -> u32;
     /// `extendable_path` (2165).
@@ -323,7 +324,8 @@ fn compare_floats(
 /// `Variant_runtime.same_literal_value` (compiler/ml/variant_runtime.ml:102).
 fn same_value(left: Literal<'_>, right: Literal<'_>) -> bool {
     let number = |literal| match literal {
-        Literal::Int(value) => Some(f64::from(value)),
+        // An int is emitted as a number of 32 bits.
+        Literal::Int(value) => Some(f64::from(value as i32)),
         Literal::Float(text) => float_of_string(text),
         _ => None,
     };
@@ -569,17 +571,15 @@ impl Exhaust {
     /// `with_bool_payload_overlaps` (2519): `node`, a constant constructor
     /// whose literal is a `bool`, or the payload of that value. One step a
     /// constructor of the type.
-    fn import_overlap(&mut self, host: &impl Host, node: Node, slot: u32) -> bool {
+    fn import_overlap(&mut self, host: &mut impl Host, node: Node, slot: u32) -> bool {
         let Runtime::Constant(Literal::Bool(value)) = host.runtime(node.owner, node.place) else {
             return false;
         };
         let payload = (0..host.constructors(node.owner)).find(|&position| {
             #[cfg(test)]
             steps::tick();
-            matches!(
-                host.runtime(node.owner, position),
-                Runtime::Untagged { bool: true }
-            )
+            matches!(host.runtime(node.owner, position), Runtime::Untagged)
+                && host.holds_bool(node.owner, position)
         });
         let Some(payload) = payload else { return false };
         let first = self.m.lists.len() as u32;
@@ -1296,7 +1296,7 @@ impl Exhaust {
                 }
                 if kind == Kind::Construct
                     && len == 1
-                    && let Runtime::Untagged { .. } = host.runtime(owner, place)
+                    && let Runtime::Untagged = host.runtime(owner, place)
                 {
                     self.around.push((owner, place, around));
                     asked = Some((self.m.lists[first as usize], self.around.len() as u32 - 1));
@@ -1527,7 +1527,7 @@ fn join(left: List, right: List, link: impl FnOnce(u32, u32)) -> List {
 fn pattern_literal(host: &impl Host, node: Node, row: Pat) -> Option<Literal<'_>> {
     match row.kind {
         PatKind::Constant => Some(match host.pats().constants[row.a as usize] {
-            PatConstant::Int(value) | PatConstant::Char(value) => Literal::Int(value),
+            PatConstant::Int(value) | PatConstant::Char(value) => Literal::Int(i64::from(value)),
             PatConstant::String(text) => Literal::String(host.text(text)),
             PatConstant::Float(text) => Literal::Float(host.text(text)),
             PatConstant::Bigint(text) => Literal::Bigint(host.text(text)),
@@ -1538,12 +1538,14 @@ fn pattern_literal(host: &impl Host, node: Node, row: Pat) -> Option<Literal<'_>
             let number = is_valid_hash_number(name)
                 .then(|| hash_number_as_i32(name))
                 .flatten();
-            Some(number.map_or(Literal::String(name), Literal::Int))
+            Some(number.map_or(Literal::String(name), |number| {
+                Literal::Int(i64::from(number))
+            }))
         }
         PatKind::Construct if row.flags & EXTENSION == 0 && row.len == 0 => {
             match host.runtime(node.owner, node.place) {
                 Runtime::Constant(literal) => Some(literal),
-                Runtime::Untagged { .. } | Runtime::Tagged => None,
+                Runtime::Untagged | Runtime::Tagged => None,
             }
         }
         PatKind::Construct

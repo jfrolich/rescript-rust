@@ -67,8 +67,6 @@ REASONS = [
     "GadtConstructor",
     "PrivateRow",
     "ExtensibleType",
-    "Unboxed",
-    "VariantRuntime",
     "InlineRecord",
     "RecordSpread",
     "VariantSpread",
@@ -85,7 +83,6 @@ REASONS = [
     "MissingType",
     "ModulePath",
     "ExpansionLimit",
-    "RecordAttribute",
     "DeprecatedType",
     "DerivedItem",
 ]

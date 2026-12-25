@@ -12,7 +12,10 @@ use crate::attribute_payload::AttributePayload;
 use crate::binary_ast::marshal::MarshalFragment;
 use crate::fast_hash::FastState;
 use crate::types::external_ffi_types as ffi;
-use crate::types::variant_runtime::{BlockType, ClassName, Instance, ValueShape};
+use crate::types::variant_runtime::{
+    Block, BlockType, ClassName, ConstructorCase, Instance, Layout, LiteralTag, TaggedBlock,
+    ValueShape,
+};
 use std::hash::BuildHasher;
 
 /// O(1): a node head; arities need 24 bits.
@@ -201,6 +204,54 @@ impl Writer {
             }
         };
         push(&mut self.rows.shapes, row)
+    }
+
+    /// O(1).
+    pub(crate) fn literal(&mut self, literal: &LiteralTag) -> u32 {
+        let row = match literal {
+            LiteralTag::String(text) => LiteralRow::String(self.string(text)),
+            LiteralTag::Int(value) => LiteralRow::Int(*value),
+            LiteralTag::Float(text) => LiteralRow::Float(self.string(text)),
+            LiteralTag::BigInt(text) => LiteralRow::BigInt(self.string(text)),
+            LiteralTag::Bool(value) => LiteralRow::Bool(*value),
+            LiteralTag::Null => LiteralRow::Null,
+            LiteralTag::Undefined => LiteralRow::Undefined,
+        };
+        push(&mut self.rows.literals, row)
+    }
+
+    /// O(constructors): the layout of a variant.
+    pub(crate) fn layout(&mut self, layout: &Layout) -> u32 {
+        let start = self.rows.runtime_constructors.len() as u32;
+        for case in &layout.constructors {
+            let row = match case {
+                ConstructorCase::Constant(tag) => RuntimeConstructorRow::Constant {
+                    name: self.string(tag.name.as_str()),
+                    literal: self.literal(&tag.literal),
+                },
+                ConstructorCase::Block(Block::Tagged(TaggedBlock { tag, tag_name })) => {
+                    RuntimeConstructorRow::Tagged {
+                        name: self.string(tag.name.as_str()),
+                        literal: self.literal(&tag.literal),
+                        tag_name: self.opt_string(tag_name.as_deref()),
+                    }
+                }
+                ConstructorCase::Block(Block::Untagged { tag, block_type }) => {
+                    RuntimeConstructorRow::Untagged {
+                        name: self.string(tag.name.as_str()),
+                        literal: self.literal(&tag.literal),
+                        block_type: self.block_type(block_type),
+                    }
+                }
+            };
+            self.rows.runtime_constructors.push(row);
+        }
+        let row = LayoutRow {
+            constructors: tail(self.rows.runtime_constructors.len(), start),
+            tag_name: self.opt_string(layout.matching_facts.tag_name.as_deref()),
+            unboxed: layout.unboxed,
+        };
+        push(&mut self.rows.layouts, row)
     }
 
     /// Amortized O(pairs).

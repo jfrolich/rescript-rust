@@ -442,8 +442,6 @@ fn what_is_not_built_declines_under_its_name() {
     use Declined::*;
     let mut side = NewSide::new();
     for (body, reason) in [
-        ("{x: int, @as(\"z\") y: int}", RecordAttribute),
-        ("{x: int, @as(\"z\") @as(\"w\") y: int}", RecordAttribute),
         ("{x: int, @foo @warning(\"-30\") y: int}", WarningAttribute),
         ("{...k, x: int}", RecordSpread),
         ("{x: int, ...k}", RecordSpread),
@@ -461,8 +459,6 @@ fn what_is_not_built_declines_under_its_name() {
         }
     }
     for (text, reason) in [
-        ("@unboxed type t = {x: int}", Unboxed),
-        ("@foo @unboxed type t = {x: int}", Unboxed),
         ("@foo @deprecated type t = {x: int}", DeprecatedType),
         ("type t = {x: int, y: {z: int}}", InlineRecord),
         ("type rec t = {x: int, y: {z: t}}", InlineRecord),

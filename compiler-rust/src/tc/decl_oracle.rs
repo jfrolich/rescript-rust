@@ -12,8 +12,8 @@
 //! --check-only`: `driver::compile_source_in_process` on the text.
 
 use super::decl::{
-    ABSTRACT, Decls, IMMEDIATE, MARKED_IMMEDIATE, MEMBER_MUTABLE, MEMBER_OPTIONAL, MemberRow,
-    PREDEFINED, PRIVATE, RECORD, RECORD_ARRAY, VARIANT,
+    ABSTRACT, Decls, IMMEDIATE, MARKED_IMMEDIATE, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_RENAMED,
+    MemberRow, PREDEFINED, PRIVATE, RECORD, RECORD_ARRAY, VARIANT,
 };
 use super::expand::IMMEDIATE_TYPE;
 use super::graph::{ARROW, CONSTR, GENERIC, NONE, TUPLE, Ty, VAR};
@@ -2487,8 +2487,12 @@ impl NewSide {
         assert_eq!(info.reserved & IMMEDIATE_TYPE != 0, immediate);
         let _ = writeln!(
             out,
-            "  params [{}] arity={arity} {private} immediate={immediate} Boxed",
-            params.join(", ")
+            "  params [{}] arity={arity} {private} immediate={immediate} {}",
+            params.join(", "),
+            match self.decls.representation(type_index) {
+                Some(row) if row.unboxed => "Unboxed",
+                _ => "Boxed",
+            }
         );
         let variances = self.c.types.variances[type_index as usize] as usize;
         let variances = &self.c.types.occurs[variances..variances + arity];
@@ -2504,7 +2508,8 @@ impl NewSide {
             ValueShape::Unstated => {}
             ValueShape::NeverUndefined => out.push_str("  shape never-undefined\n"),
             ValueShape::RecognizedAs(shape) => {
-                let _ = writeln!(out, "  shape {:?}", shape.block_type);
+                let text = crate::types::canonical_sig::block_type_text(&shape.block_type);
+                let _ = writeln!(out, "  shape {text}");
             }
         }
         if row.manifest.0 != NONE {
@@ -2516,12 +2521,18 @@ impl NewSide {
         match row.kind {
             ABSTRACT => out.push_str("  abstract\n"),
             RECORD => {
-                out.push_str(if row.flags & RECORD_ARRAY != 0 {
+                out.push_str(if self.decls.representation(type_index).is_some() {
+                    "  record RecordUnboxed(false)\n"
+                } else if row.flags & RECORD_ARRAY != 0 {
                     "  record RecordArray\n"
                 } else {
                     "  record RecordRegular\n"
                 });
-                for member in members {
+                for (at, member) in members.into_iter().enumerate() {
+                    let runtime = (member.flags & MEMBER_RENAMED != 0).then(|| {
+                        let name = self.decls.runtime_name(row.members + at as u32);
+                        self.scopes.names.text(name)
+                    });
                     let mutability = if member.flags & MEMBER_MUTABLE != 0 {
                         "Mutable"
                     } else {
@@ -2530,7 +2541,7 @@ impl NewSide {
                     let optional = member.flags & MEMBER_OPTIONAL != 0;
                     let _ = writeln!(
                         out,
-                        "    label {} runtime=None {mutability} optional={optional}: {}",
+                        "    label {} runtime={runtime:?} {mutability} optional={optional}: {}",
                         self.scopes.names.text(member.name),
                         printed.next().unwrap()
                     );
@@ -2546,9 +2557,15 @@ impl NewSide {
                         )
                     })
                     .collect();
-                let _ = writeln!(out, "  variant {}", plain_layout(&named));
-                for (member, (name, _)) in members.iter().zip(named) {
-                    let _ = writeln!(out, "    constructor {name} tag=None");
+                let represented = self.decls.representation(type_index);
+                let layout = match represented.and_then(|row| row.layout.as_ref()) {
+                    Some(layout) => crate::types::canonical_sig::layout_text(layout),
+                    None => plain_layout(&named),
+                };
+                let _ = writeln!(out, "  variant {layout}");
+                for (at, (member, (name, _))) in members.iter().zip(named).enumerate() {
+                    let tag = represented.and_then(|row| row.tags[at].as_ref());
+                    let _ = writeln!(out, "    constructor {name} tag={tag:?}");
                     let args: Vec<String> = printed.by_ref().take(member.types().len()).collect();
                     if !args.is_empty() {
                         let _ = writeln!(out, "      args ({})", args.join(", "));

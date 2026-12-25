@@ -814,34 +814,34 @@ pub(crate) fn resolve_shapes(
     }
 }
 
-fn invalid_untagged(ctx: &TypeContext, loc: crate::types::DeclLoc, reason: String) -> TypeModError {
-    TypeModError::InvalidUntaggedVariantDefinition {
-        loc: ctx.resolve_loc(loc),
-        reason,
-    }
+/// The cold path of [`check_invariant`]. O(1).
+fn invalid(at: usize, reason: String) -> InvalidLayout {
+    InvalidLayout { at, reason }
 }
 
-/// variant_layout.ml `get_block_type`.
-fn get_block_type(
-    ctx: &TypeContext,
-    env: &Env,
-    cstr: &ConstructorDeclaration,
-) -> TypeModResult<BlockType> {
-    match &cstr.cd_args {
-        ConstructorArguments::CstrTuple(args) => match args.as_slice() {
-            [ty] => Ok(payload_kind(ctx, env, *ty).unwrap_or(BlockType::Unknown)),
-            [_, _, ..] => Err(invalid_untagged(
-                ctx,
-                cstr.cd_loc,
-                format!(
-                    "Constructor {} has more than one argument.",
-                    cstr.cd_id.name()
-                ),
-            )),
-            [] => unreachable!("nullary constructors have no payload shape"),
-        },
-        ConstructorArguments::CstrRecord(_) => Ok(BlockType::Object),
-    }
+/// The payload of a constructor.
+pub(crate) enum Payload<T> {
+    None,
+    One(T),
+    /// More than one argument.
+    Many,
+    /// An inline record.
+    Record,
+}
+
+/// A constructor of a variant that gets a layout.
+pub(crate) struct Case<T> {
+    pub tag: Tag,
+    /// Its `@tag`, with that of the declaration (`process_tag_name`).
+    pub tag_name: Option<String>,
+    pub payload: Payload<T>,
+}
+
+/// `InvalidUntaggedVariantDefinition`, at a constructor.
+pub(crate) struct InvalidLayout {
+    /// The position of the constructor.
+    pub at: usize,
+    pub reason: String,
 }
 
 /// ast_untagged_variants.ml `report_error` of `AtMostOneOfKind`.
@@ -865,19 +865,15 @@ fn at_most_one_of_kind(kind: &BlockType) -> String {
 
 /// variant_layout.ml `check_invariant`: the cases of a variant must be told
 /// apart at run time: nullary cases and tagged blocks by distinct literals,
-/// the untagged payloads of an `@unboxed` variant by distinct kinds.
-fn check_invariant(
-    ctx: &TypeContext,
-    consts: &[(crate::types::DeclLoc, &Tag)],
-    blocks: &[(crate::types::DeclLoc, &Block)],
-) -> TypeModResult<()> {
+/// the untagged payloads of an `@unboxed` variant by distinct kinds. O(cases).
+fn check_invariant(cases: &[ConstructorCase]) -> Result<(), InvalidLayout> {
     use std::collections::{HashMap, HashSet};
     let mut string_literals_consts: HashSet<String> = HashSet::new();
     let mut string_literals_blocks: HashSet<String> = HashSet::new();
     // Keyed by `literal_value_key`, with the spelling of the literal.
     let mut nonstring_literals_consts: HashMap<String, String> = HashMap::new();
     let mut nonstring_literals_blocks: HashMap<String, String> = HashMap::new();
-    let mut check_literal = |is_const: bool, loc: crate::types::DeclLoc, tag: &Tag| {
+    let mut check_literal = |is_const: bool, at: usize, tag: &Tag| {
         let (key, spelling) = match &tag.literal {
             LiteralTag::String(s) => {
                 let set = if is_const {
@@ -886,11 +882,7 @@ fn check_invariant(
                     &mut string_literals_blocks
                 };
                 if !set.insert(s.clone()) {
-                    return Err(invalid_untagged(
-                        ctx,
-                        loc,
-                        format!("Duplicate literal {s}."),
-                    ));
+                    return Err(invalid(at, format!("Duplicate literal {s}.")));
                 }
                 return Ok(());
             }
@@ -908,16 +900,11 @@ fn check_invariant(
         };
         match map.get(&key) {
             Some(earlier) if *earlier == spelling => {
-                return Err(invalid_untagged(
-                    ctx,
-                    loc,
-                    format!("Duplicate literal {spelling}."),
-                ));
+                return Err(invalid(at, format!("Duplicate literal {spelling}.")));
             }
             Some(earlier) => {
-                return Err(invalid_untagged(
-                    ctx,
-                    loc,
+                return Err(invalid(
+                    at,
                     format!("The literal {spelling} is the same JavaScript value as {earlier}."),
                 ));
             }
@@ -926,21 +913,23 @@ fn check_invariant(
         map.insert(key, spelling);
         Ok(())
     };
-    for (loc, tag) in consts {
-        check_literal(true, *loc, tag)?;
+    // The booleans that are cases, as bits.
+    let mut booleans = 0u8;
+    let mut payloads = 0;
+    for (at, case) in cases.iter().enumerate() {
+        match case {
+            ConstructorCase::Constant(tag) => {
+                check_literal(true, at, tag)?;
+                if let LiteralTag::Bool(value) = tag.literal {
+                    booleans |= 1 << u8::from(value);
+                }
+            }
+            ConstructorCase::Block(_) => payloads += 1,
+        }
     }
-    let true_and_false_are_cases = {
-        let key = |b| LiteralTag::Bool(b).value_key();
-        consts
-            .iter()
-            .any(|(_, tag)| tag.literal.value_key() == key(true))
-            && consts
-                .iter()
-                .any(|(_, tag)| tag.literal.value_key() == key(false))
-    };
     // The kinds of the untagged payloads seen so far. A class is identified
     // by its name.
-    let mut kinds: Vec<BlockType> = Vec::new();
+    let mut kinds: HashSet<BlockType> = HashSet::new();
     let kind_key = |kind: &BlockType| match kind {
         BlockType::Instance(Instance::Class { name, blocks, .. }) => {
             BlockType::Instance(Instance::Class {
@@ -954,18 +943,20 @@ fn check_invariant(
         }
         kind => kind.clone(),
     };
-    for (loc, block) in blocks {
+    for (at, case) in cases.iter().enumerate() {
+        let ConstructorCase::Block(block) = case else {
+            continue;
+        };
         match block {
-            Block::Tagged(TaggedBlock { tag, .. }) => check_literal(false, *loc, tag)?,
+            Block::Tagged(TaggedBlock { tag, .. }) => check_literal(false, at, tag)?,
             Block::Untagged {
                 tag,
                 block_type: BlockType::Unknown,
             } => {
                 // No check tells an unknown payload apart from another payload.
-                if blocks.len() != 1 {
-                    return Err(invalid_untagged(
-                        ctx,
-                        *loc,
+                if payloads != 1 {
+                    return Err(invalid(
+                        at,
                         format!(
                             "Case {} has a payload that is not of one of the recognized shapes (object, array, etc). Then it must be the only case with payloads.",
                             tag.name
@@ -977,21 +968,18 @@ fn check_invariant(
                 // Literal cases are matched before payload cases, so a boolean
                 // payload only receives the booleans that are not literal
                 // cases. A partial overlap is allowed.
-                if *block_type == BlockType::Boolean && true_and_false_are_cases {
-                    return Err(invalid_untagged(
-                        ctx,
-                        *loc,
+                if *block_type == BlockType::Boolean && booleans == 0b11 {
+                    return Err(invalid(
+                        at,
                         format!(
                             "Case {} can never match: both true and false are already cases of this variant.",
                             tag.name
                         ),
                     ));
                 }
-                let key = kind_key(block_type);
-                if kinds.contains(&key) {
-                    return Err(invalid_untagged(ctx, *loc, at_most_one_of_kind(block_type)));
+                if !kinds.insert(kind_key(block_type)) {
+                    return Err(invalid(at, at_most_one_of_kind(block_type)));
                 }
-                kinds.push(key);
             }
         }
     }
@@ -1011,56 +999,72 @@ pub(crate) fn declared_tag(cstr: &ConstructorDeclaration) -> Tag {
     }
 }
 
-/// variant_layout.ml `layout_from_type_variant`. `process_tag_name` reads a
-/// constructor's `@tag`.
+/// variant_layout.ml `layout_from_type_variant`. For an untagged variant one
+/// question a payload ([`kind_of`]); O(cases) beside.
+pub(crate) fn layout_of<R: RuntimeTypes>(
+    types: &mut R,
+    configuration: Configuration,
+    cases: impl ExactSizeIterator<Item = Case<R::Type>>,
+) -> Result<Layout, InvalidLayout> {
+    let mut constructors = Vec::with_capacity(cases.len());
+    for (at, case) in cases.enumerate() {
+        let Case {
+            tag,
+            tag_name,
+            payload,
+        } = case;
+        let block = match payload {
+            Payload::None => {
+                constructors.push(ConstructorCase::Constant(tag));
+                continue;
+            }
+            _ if !configuration.unboxed => Block::Tagged(TaggedBlock { tag, tag_name }),
+            Payload::One(ty) => Block::Untagged {
+                tag,
+                block_type: kind_of(types, ty).unwrap_or(BlockType::Unknown),
+            },
+            Payload::Record => Block::Untagged {
+                tag,
+                block_type: BlockType::Object,
+            },
+            Payload::Many => {
+                let reason = format!("Constructor {} has more than one argument.", tag.name);
+                return Err(invalid(at, reason));
+            }
+        };
+        constructors.push(ConstructorCase::Block(block));
+    }
+    check_invariant(&constructors)?;
+    Ok(Layout::new(configuration, constructors))
+}
+
+/// [`layout_of`] a declaration of `env`. `tag_names`: the `@tag` of each
+/// constructor.
 pub(crate) fn layout_from_type_variant(
     ctx: &TypeContext,
     env: &Env,
     configuration: Configuration,
     cstrs: &[ConstructorDeclaration],
-    mut process_tag_name: impl FnMut(&ConstructorDeclaration) -> TypeModResult<Option<String>>,
+    tag_names: Vec<Option<String>>,
 ) -> TypeModResult<Layout> {
-    let mut located = Vec::with_capacity(cstrs.len());
-    for cstr in cstrs {
-        let is_nullary =
-            matches!(&cstr.cd_args, ConstructorArguments::CstrTuple(args) if args.is_empty());
-        if is_nullary {
-            located.push((cstr.cd_loc, ConstructorCase::Constant(declared_tag(cstr))));
-        } else {
-            let tag = declared_tag(cstr);
-            let tag_name = process_tag_name(cstr)?;
-            let block = if configuration.unboxed {
-                Block::Untagged {
-                    tag,
-                    block_type: get_block_type(ctx, env, cstr)?,
-                }
-            } else {
-                Block::Tagged(TaggedBlock { tag, tag_name })
-            };
-            located.push((cstr.cd_loc, ConstructorCase::Block(block)));
+    let cases = cstrs.iter().zip(tag_names).map(|(cstr, tag_name)| Case {
+        tag: declared_tag(cstr),
+        tag_name,
+        payload: match &cstr.cd_args {
+            ConstructorArguments::CstrTuple(args) => match args.as_slice() {
+                [] => Payload::None,
+                [ty] => Payload::One(*ty),
+                [_, _, ..] => Payload::Many,
+            },
+            ConstructorArguments::CstrRecord(_) => Payload::Record,
+        },
+    });
+    layout_of(&mut EnvTypes { ctx, env }, configuration, cases).map_err(|error| {
+        TypeModError::InvalidUntaggedVariantDefinition {
+            loc: ctx.resolve_loc(cstrs[error.at].cd_loc),
+            reason: error.reason,
         }
-    }
-    {
-        let consts: Vec<_> = located
-            .iter()
-            .filter_map(|(loc, case)| match case {
-                ConstructorCase::Constant(tag) => Some((*loc, tag)),
-                ConstructorCase::Block(_) => None,
-            })
-            .collect();
-        let blocks: Vec<_> = located
-            .iter()
-            .filter_map(|(loc, case)| match case {
-                ConstructorCase::Block(block) => Some((*loc, block)),
-                ConstructorCase::Constant(_) => None,
-            })
-            .collect();
-        check_invariant(ctx, &consts, &blocks)?;
-    }
-    Ok(Layout::new(
-        configuration,
-        located.into_iter().map(|(_, case)| case).collect(),
-    ))
+    })
 }
 
 /// typedecl.ml `check_manifest_annotation`: an annotation on an abbreviation

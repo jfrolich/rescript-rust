@@ -1046,7 +1046,7 @@ pub(super) fn state(side: &NewSide) -> Vec<String> {
 /// `Scopes::mark_type`.
 #[test]
 fn a_unit_after_any_other_is_checked_as_by_a_new_worker() {
-    use Declined::{ExtensionItem, ObjectType, PolyType, RecordAttribute, VariantRuntime};
+    use Declined::{ExtensionItem, ObjectType, PolyType};
     let first: [(&str, Option<Stop>); 39] = [
         (
             "type rec a<'p> = array<b<'p>> and b<'p> = (int as 'x, 'x)\ntype c = b<int>",
@@ -1055,7 +1055,7 @@ fn a_unit_after_any_other_is_checked_as_by_a_new_worker() {
         // `enter`, before a row is made, in a second group.
         (
             "type rec k<'a> = array<k2<'a>> and k2<'a>\ntype rec a = int and b = @as(\"b\") B",
-            Some(Stop::Declined(VariantRuntime)),
+            None,
         ),
         // Parameters of the second declaration.
         (
@@ -1120,7 +1120,7 @@ fn a_unit_after_any_other_is_checked_as_by_a_new_worker() {
         ),
         (
             "type rec k = {x: int} and l = {y: k, x: k}\ntype rec a = {x: int} and b = {x: int, @as(\"k\") y: a}",
-            Some(Stop::Declined(RecordAttribute)),
+            None,
         ),
         // Constructors: a name met twice, in the second variant of a group
         // whose first has it too; an error and two declines, of an argument

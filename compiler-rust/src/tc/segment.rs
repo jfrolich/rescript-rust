@@ -154,6 +154,13 @@ impl Segment {
         }
     }
 
+    /// O(1): the constructors of a variant as they are at run time.
+    pub(crate) fn cases(&self, declaration: u32) -> &[RuntimeConstructorRow] {
+        let layout = self.signature.type_details[declaration as usize].representation;
+        let cases = self.signature.layouts[layout as usize].constructors;
+        &self.signature.runtime_constructors[cases.start as usize..][..cases.len as usize]
+    }
+
     /// O(ancestors): what a declaration states about its values.
     pub(crate) fn value_shape(&self, row: u32) -> ValueShape {
         match self.signature.shapes[row as usize] {

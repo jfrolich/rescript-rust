@@ -68,21 +68,15 @@ const BOTH: &[(&str, Says)] = &[
         "type tNN = int\n@foo @warning(\"-3\") and uNN = int",
         Scan(Declined::WarningAttribute),
     ),
-    (
-        "type tNN = {@as(\"g\") f: int}",
-        Scan(Declined::RecordAttribute),
-    ),
+    ("type tNN = {@as(\"g\") f: int}", Checked),
     ("type tNN = {...int, f: int}", Scan(Declined::RecordSpread)),
     ("type tNN = {f: {g: int}}", Scan(Declined::InlineRecord)),
     ("type tNN = A({x: int})", Scan(Declined::InlineRecord)),
     ("type tNN = A | ...int", Scan(Declined::VariantSpread)),
     ("type tNN = | A: tNN", Scan(Declined::GadtConstructor)),
-    ("@unboxed type tNN = A(int)", Scan(Declined::Unboxed)),
-    (
-        "@tag(\"k\") type tNN = A(int)",
-        Scan(Declined::VariantRuntime),
-    ),
-    ("type tNN = | @as(1) A", Scan(Declined::VariantRuntime)),
+    ("@unboxed type tNN = A(int)", Checked),
+    ("@tag(\"k\") type tNN = A(int)", Checked),
+    ("type tNN = | @as(1) A", Checked),
     ("type tNN = int = A | B", Scan(Declined::Reexport)),
     ("type tNN = private int", Scan(Declined::PrivateType)),
     ("type tNN = private [> #a]", Scan(Declined::PrivateRow)),
@@ -242,7 +236,7 @@ fn a_declaration_declines_for_what_is_written_first() {
         ("@foo type t = private int".into(), Declined::PrivateType),
         (
             "@unboxed @deprecated type t = A(int)".into(),
-            Declined::Unboxed,
+            Declined::DeprecatedType,
         ),
         (
             "@deprecated @unboxed type t = A(int)".into(),
@@ -260,7 +254,7 @@ fn a_declaration_declines_for_what_is_written_first() {
         ),
         (
             "type t = | @as(1) A | B: t".into(),
-            Declined::VariantRuntime,
+            Declined::GadtConstructor,
         ),
         (
             "type t<'a> = A | ...int constraint 'a = int".into(),
@@ -299,7 +293,7 @@ fn a_declaration_declines_for_what_is_written_first() {
 /// the checker, and nothing of it is left for one to read.
 #[test]
 fn an_attribute_that_ocamls_checker_does_not_read_is_no_reason() {
-    use Declined::{DeprecatedType, RecordAttribute, Unboxed, VariantRuntime, WarningAttribute};
+    use Declined::{DeprecatedType, WarningAttribute};
     // `DECLARATION`s come first, then the members, then the annotations.
     const PLACES: [&str; 12] = [
         "@A type t\ntype u = t",
@@ -360,7 +354,7 @@ fn an_attribute_that_ocamls_checker_does_not_read_is_no_reason() {
     ];
     // The places that read the name: `None` in the last column is an error of
     // the attribute that the new checker finds itself.
-    const READ: [(&str, &[usize], Option<Declined>); 15] = [
+    const READ: [(&str, &[usize], Option<Declined>); 14] = [
         ("deprecated", &[0, 1, 2, 3], Some(DeprecatedType)),
         (
             "warning",
@@ -377,10 +371,9 @@ fn an_attribute_that_ocamls_checker_does_not_read_is_no_reason() {
             &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
             Some(WarningAttribute),
         ),
-        ("unboxed", &[0, 1, 2, 3, 5, 6], Some(Unboxed)),
-        ("tag", &[3, 5, 6], Some(VariantRuntime)),
-        ("as", &[4], Some(RecordAttribute)),
-        ("as", &[5, 6], Some(VariantRuntime)),
+        ("unboxed", &[0, 1, 2, 3, 5, 6], None),
+        ("tag", &[3, 5, 6], None),
+        ("as", &[5, 6], None),
         ("immediate", &[1, 2, 3], None),
         // On an abstract type and an abbreviation it is stated.
         ("notUndefined", &[2, 3], None),
@@ -400,21 +393,25 @@ fn an_attribute_that_ocamls_checker_does_not_read_is_no_reason() {
                 let read = READ
                     .iter()
                     .find(|(read, places, _)| *read == name && places.contains(&at));
-                // `@as` without a name on a field is not read
-                // (compiler/ml/record_runtime.ml:57-63).
-                let read = read.filter(|_| (name, at, payload) != ("as", 4, ""));
                 match (read, side.judge(&text)) {
                     (Some((_, _, Some(reason))), Verdict::Declined(found)) => {
                         assert_eq!(found, *reason, "{text}");
                     }
                     (Some((_, _, None)), Verdict::Rejected) => {}
+                    // One that is right changes the layout.
+                    (Some(("unboxed", ..)), Verdict::Accepted(_)) => assert_eq!(at, 3),
+                    (Some(("tag" | "as", ..)), Verdict::Accepted(_)) => {
+                        assert_ne!(payload, "", "{text}");
+                    }
                     (None, found) => {
                         unread += 1;
                         let found = match found {
                             Verdict::Accepted(text) => Verdict::Accepted(
                                 text.replace("  @immediate\n", "")
                                     .replace("  shape never-undefined\n", "")
-                                    .replace("  shape String\n", ""),
+                                    .replace("  shape String\n", "")
+                                    // `@as` on a field says its name.
+                                    .replace("runtime=Some(\"~\")", "runtime=None"),
                             ),
                             other => other,
                         };
@@ -841,7 +838,10 @@ fn kept(worker: &Worker) -> Vec<usize> {
 /// is checked as by a new worker.
 #[test]
 fn a_thousand_units_leave_one_worker_as_it_was() {
-    let library = Library::new(&[("Dep", "type t<'a> = {f: 'a}\ntype u = t<int>\ntype v = A(int) | B(int)")]);
+    let library = Library::new(&[(
+        "Dep",
+        "type t<'a> = {f: 'a}\ntype u = t<int>\ntype v = A(int) | B(int)",
+    )]);
     let texts = [
         "type a<'p> = array<Dep.t<'p>>\ntype rec b = {x: c, y: Dep.u} and c = A(b) | B(a<int>)",
         "type a = Missing.t",

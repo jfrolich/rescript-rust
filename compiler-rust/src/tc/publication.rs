@@ -11,9 +11,10 @@
 //! path, is asked here only; an expansion never does.
 
 use super::decl::{
-    ABSTRACT, DeclRow, IMMEDIATE, MEMBER_MUTABLE, MEMBER_OPTIONAL, PREDEFINED, RECORD,
-    RECORD_ARRAY, VARIANT,
+    ABSTRACT, DeclRow, IMMEDIATE, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_RENAMED, PREDEFINED,
+    RECORD, RECORD_ARRAY, VARIANT,
 };
+use super::decl_runtime::Represented;
 use super::foreign::ForeignTypes;
 use super::graph::{ARROW, CONSTR, Graph, NONE, Param, TUPLE, Ty, VAR};
 use super::name_table::Name;
@@ -646,9 +647,16 @@ pub(super) fn publish_unit(
                 },
                 manifest,
                 shape: decls.shape(type_index),
+                represented: decls.representation(type_index),
             };
             let members = &decls.members[decl.members as usize..][..decl.member_len as usize];
-            let row = declaration.write(&mut out, variances, members.len() as u32, |out, at| {
+            let runtime_name = |at: usize| {
+                let member = decl.members + at as u32;
+                let renamed = members[at].flags & MEMBER_RENAMED != 0;
+                renamed.then(|| source.scopes.names.text(decls.runtime_name(member)))
+            };
+            let len = members.len() as u32;
+            let row = declaration.write(&mut out, variances, len, runtime_name, |out, at| {
                 let member = members[at];
                 let first = out.w.root_count();
                 for &ty in &decls.types[member.types()] {
@@ -771,17 +779,21 @@ struct Declaration<'a> {
     parameters: Range,
     manifest: u32,
     shape: &'a ValueShape,
+    /// What a record or a variant says of its values.
+    represented: Option<&'a Represented>,
 }
 
 impl Declaration<'_> {
     /// Its rows and the exports of its members; `member` gives a member's
-    /// name, the roots of its types and its flags. 1 step a member, plus the
+    /// name, the roots of its types and its flags, `runtime_name` the name `@as`
+    /// gives a label. 1 step a member, plus the
     /// attributes. The row of `type_declarations`.
     fn write<'n>(
         &self,
         out: &mut Out<'_>,
         variances: &[u8],
         member_len: u32,
+        runtime_name: impl Fn(usize) -> Option<&'n str>,
         mut member: impl FnMut(&mut Out<'_>, usize) -> (&'n str, Range, u32),
     ) -> u32 {
         let Declaration { decl, tree, .. } = *self;
@@ -802,7 +814,7 @@ impl Declaration<'_> {
                     let optional = flags & MEMBER_OPTIONAL != 0;
                     let row = LabelRow {
                         ident: out.binder(name, NONE),
-                        runtime_name: NONE,
+                        runtime_name: out.w.opt_string(runtime_name(at)),
                         ty: roots.start,
                         attributes: out.attributes(&label.pld_attributes),
                         loc: out.loc(label.pld_loc.0),
@@ -813,7 +825,9 @@ impl Declaration<'_> {
                     let flags = u32::from(mutable) | u32::from(optional) << 1;
                     self.member(out, name, args, at, flags, ExportKind::Label);
                 }
-                let representation = if decl.flags & RECORD_ARRAY != 0 {
+                let representation = if self.represented.is_some() {
+                    RecordRepresentationRow::Unboxed(false)
+                } else if decl.flags & RECORD_ARRAY != 0 {
                     RecordRepresentationRow::Array
                 } else {
                     RecordRepresentationRow::Regular
@@ -825,6 +839,19 @@ impl Declaration<'_> {
             }
             (TypeKind::Ptype_variant(constructors), VARIANT) => {
                 debug_assert_eq!(constructors.len(), member_len as usize);
+                let tags = self.represented.map(|row| &row.tags);
+                // The `@tag` of the declaration goes to each constructor
+                // (compiler/ml/typedecl.ml:515-520).
+                let of_all: Vec<Attribute> = match self.represented {
+                    Some(_) => {
+                        let all = tree.ptype_attributes.iter();
+                        let is_tag =
+                            |(name, _): &&Attribute| out.arena.get_string(name.txt) == "tag";
+                        all.filter(is_tag).cloned().collect()
+                    }
+                    None => Vec::new(),
+                };
+                let stated = self.represented.and_then(|row| row.layout.as_ref());
                 // `Variant_runtime.plain_layout` (compiler/ml/variant_runtime.ml)
                 // follows from the names and from which have no argument.
                 let first = out.w.rows.runtime_constructors.len() as u32;
@@ -832,41 +859,56 @@ impl Declaration<'_> {
                     #[cfg(test)]
                     super::steps::tick();
                     let (name, roots, _) = member(out, at);
-                    let text = out.w.string(name);
-                    let literal = push(&mut out.w.rows.literals, LiteralRow::String(text));
-                    out.w.rows.runtime_constructors.push(if roots.len == 0 {
-                        RuntimeConstructorRow::Constant {
-                            name: text,
-                            literal,
-                        }
-                    } else {
-                        RuntimeConstructorRow::Tagged {
-                            name: text,
-                            literal,
-                            tag_name: NONE,
-                        }
-                    });
+                    if stated.is_none() {
+                        let text = out.w.string(name);
+                        let literal = push(&mut out.w.rows.literals, LiteralRow::String(text));
+                        out.w.rows.runtime_constructors.push(if roots.len == 0 {
+                            RuntimeConstructorRow::Constant {
+                                name: text,
+                                literal,
+                            }
+                        } else {
+                            RuntimeConstructorRow::Tagged {
+                                name: text,
+                                literal,
+                                tag_name: NONE,
+                            }
+                        });
+                    }
                     let arguments = ConstructorArgumentsRow::Tuple(roots);
                     let row = ConstructorRow {
                         ident: out.binder(name, NONE),
-                        runtime_tag: NONE,
+                        runtime_tag: match tags.and_then(|tags| tags[at].as_ref()) {
+                            Some(tag) => out.w.literal(tag),
+                            None => NONE,
+                        },
                         arguments: push(&mut out.w.rows.constructor_arguments, arguments),
                         result: NONE,
-                        attributes: out.attributes(&constructor.pcd_attributes),
+                        attributes: match of_all.is_empty() {
+                            true => out.attributes(&constructor.pcd_attributes),
+                            false => {
+                                let own = constructor.pcd_attributes.iter().cloned();
+                                let all: Vec<_> = of_all.iter().cloned().chain(own).collect();
+                                out.attributes(&all)
+                            }
+                        },
                         loc: out.loc(constructor.pcd_loc.0),
                     };
                     let args = push(&mut out.w.rows.constructors, row);
                     self.member(out, name, args, at, 0, ExportKind::Constructor);
                 }
-                let layout = LayoutRow {
-                    constructors: tail(out.w.rows.runtime_constructors.len(), first),
-                    tag_name: NONE,
-                    unboxed: false,
+                let layout = match stated {
+                    Some(layout) => out.w.layout(layout),
+                    None => {
+                        let layout = LayoutRow {
+                            constructors: tail(out.w.rows.runtime_constructors.len(), first),
+                            tag_name: NONE,
+                            unboxed: false,
+                        };
+                        push(&mut out.w.rows.layouts, layout)
+                    }
                 };
-                (
-                    DeclarationKind::Variant,
-                    push(&mut out.w.rows.layouts, layout),
-                )
+                (DeclarationKind::Variant, layout)
             }
             (_, kind) => unreachable!("a declaration of kind {kind} is not its syntax's"),
         };
@@ -874,6 +916,10 @@ impl Declaration<'_> {
             kind,
             flags: if decl.flags & IMMEDIATE != 0 {
                 DECL_IMMEDIATE
+            } else {
+                0
+            } | if self.represented.is_some_and(|row| row.unboxed) {
+                DECL_UNBOXED
             } else {
                 0
             } | u8::from(self.manifest != NONE) << 4,

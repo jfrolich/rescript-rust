@@ -74,8 +74,6 @@ pub enum Declined {
     GadtConstructor,
     PrivateRow,
     ExtensibleType,
-    Unboxed,
-    VariantRuntime,
     InlineRecord,
     RecordSpread,
     VariantSpread,
@@ -104,8 +102,6 @@ pub enum Declined {
     /// The expansions of a declaration's parameters need more steps or more
     /// parts than the checks of a group take (`decl_checks::LIMIT`, `PARTS`).
     ExpansionLimit,
-    /// `@as("name")` on a field. (R6e)
-    RecordAttribute,
     /// `@deprecated` on a type: each use of it warns. (R5b)
     DeprecatedType,
     DerivedItem,

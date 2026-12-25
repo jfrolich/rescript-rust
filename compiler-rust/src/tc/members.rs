@@ -4,8 +4,8 @@
 //! other units, translated one at a time. (R5b-2)
 
 use super::decl::{
-    MEMBER_ARGS_SHIFT, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_WARNS, MemberRow, NOT_LOCAL, OPEN,
-    RECORD, VARIANT,
+    Decls, MEMBER_ARGS_SHIFT, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_WARNS, MemberRow, NOT_LOCAL,
+    OPEN, RECORD, STATED, VARIANT,
 };
 use super::expand::{ALIAS, DATATYPE, ExpandMode, TypeTable};
 use super::foreign::Named;
@@ -18,7 +18,7 @@ use super::scope::{
 };
 use super::segment::{DECL_PRIVATE, DECL_UNBOXED, DeclarationKind, EXTENSION_PAYLOAD};
 use super::template::RELATIVE;
-use super::walk::typetexp::AnnotState;
+use super::walk::typetexp::{Annot, AnnotState};
 use super::walk::{ErrorKind, Walker};
 use super::{Declined, Stop};
 use crate::parse_arena::LidentIdx;
@@ -52,7 +52,7 @@ pub struct Run {
     pub kind: u8,
     /// `type_private = Private`.
     pub private: bool,
-    /// `Record_unboxed`. A type of this unit declines with `Declined::Unboxed`.
+    /// `Record_unboxed`.
     pub unboxed: bool,
 }
 
@@ -286,6 +286,101 @@ impl TypeTable {
     }
 }
 
+impl Decls {
+    /// The members of a type. O(1); the first time for a type of another unit
+    /// one binary search of the unit's foreign types and a fill of 16 bytes a
+    /// member, no step a member.
+    pub fn members_of(&mut self, annot: &Annot<'_>, owner: u32) -> Run {
+        if self.row_of(owner).kind != NOT_LOCAL {
+            return self.known_members(owner);
+        }
+        let at = owner as usize;
+        if let Some(&run) = self.uses.runs.get(at)
+            && run.first != NONE
+        {
+            return run;
+        }
+        let rows = &annot.st.foreign.rows;
+        let Ok(row) = rows.binary_search_by_key(&owner, |row| row.type_index) else {
+            return NO_RUN;
+        };
+        let named = rows[row];
+        let segment = &*annot.scopes.units[named.unit as usize].segment;
+        let declared = segment.type_declarations[named.declaration as usize];
+        let first = self.members.len() as u32;
+        let len = declared.member_len;
+        self.members.resize((first + len) as usize, UNFILLED);
+        let run = Run {
+            first,
+            len,
+            row: row as u32,
+            kind: match declared.kind {
+                DeclarationKind::Abstract => NOT_LOCAL,
+                DeclarationKind::Record => RECORD,
+                DeclarationKind::Variant => VARIANT,
+                DeclarationKind::Open => OPEN,
+            },
+            private: declared.flags & DECL_PRIVATE != 0,
+            unboxed: declared.flags & DECL_UNBOXED != 0,
+        };
+        let runs = &mut self.uses.runs;
+        if at >= runs.len() {
+            runs.resize(at + 1, NO_RUN);
+        }
+        runs[at] = run;
+        run
+    }
+
+    /// [`Decls::members_of`] of a type that a member in use belongs to. O(1).
+    pub fn known_members(&self, owner: u32) -> Run {
+        let row = self.row_of(owner);
+        if row.kind == NOT_LOCAL {
+            return self.uses.runs[owner as usize];
+        }
+        Run {
+            first: row.members,
+            len: row.member_len,
+            row: NONE,
+            kind: row.kind,
+            private: row.flags & super::decl::PRIVATE != 0,
+            unboxed: row.kind == RECORD && row.flags & STATED != 0,
+        }
+    }
+
+    /// The member of type `owner` at `position`, its row filled. O(1); the
+    /// first time for a member of another unit `ForeignTypes::member`.
+    pub fn member_at(
+        &mut self,
+        annot: &mut Annot<'_>,
+        owner: u32,
+        position: u32,
+    ) -> Result<u32, Stop> {
+        let run = self.members_of(annot, owner);
+        debug_assert!(position < run.len);
+        let at = run.first + position;
+        if self.members[at as usize].name.0 == NONE {
+            let AnnotState {
+                declared, foreign, ..
+            } = &mut *annot.st;
+            let row = foreign.rows[run.row as usize];
+            let types = &mut self.types;
+            let filled = foreign
+                .member(
+                    annot.c,
+                    declared,
+                    annot.scopes,
+                    annot.units,
+                    row,
+                    position,
+                    types,
+                )
+                .map_err(Stop::Declined)?;
+            self.members[at as usize] = filled;
+        }
+        Ok(at)
+    }
+}
+
 impl<'a> Walker<'a> {
     /// `extract_concrete_typedecl` of a type (compiler/ml/ctype.ml:1290-1302):
     /// expanded one step at a time until a declaration has members, so a
@@ -330,106 +425,19 @@ impl<'a> Walker<'a> {
 
     // ----- The members of a type, by position -----
 
-    /// The members of a type. O(1); the first time for a type of another unit
-    /// one binary search of the unit's foreign types and a fill of 16 bytes a
-    /// member, no step a member.
+    /// [`Decls::members_of`].
     pub fn members_of(&mut self, owner: u32) -> Run {
-        if self.decls.row_of(owner).kind != NOT_LOCAL {
-            return self.known_members(owner);
-        }
-        let at = owner as usize;
-        if let Some(&run) = self.decls.uses.runs.get(at)
-            && run.first != NONE
-        {
-            return run;
-        }
-        let rows = &self.annot.st.foreign.rows;
-        let Ok(row) = rows.binary_search_by_key(&owner, |row| row.type_index) else {
-            return NO_RUN;
-        };
-        let named = rows[row];
-        let segment = &*self.annot.scopes.units[named.unit as usize].segment;
-        let declared = segment.type_declarations[named.declaration as usize];
-        let first = self.decls.members.len() as u32;
-        let len = declared.member_len;
-        self.decls.members.resize((first + len) as usize, UNFILLED);
-        let run = Run {
-            first,
-            len,
-            row: row as u32,
-            kind: match declared.kind {
-                DeclarationKind::Abstract => NOT_LOCAL,
-                DeclarationKind::Record => RECORD,
-                DeclarationKind::Variant => VARIANT,
-                DeclarationKind::Open => OPEN,
-            },
-            private: declared.flags & DECL_PRIVATE != 0,
-            unboxed: declared.flags & DECL_UNBOXED != 0,
-        };
-        let runs = &mut self.decls.uses.runs;
-        if at >= runs.len() {
-            runs.resize(at + 1, NO_RUN);
-        }
-        runs[at] = run;
-        run
+        self.decls.members_of(&self.annot, owner)
     }
 
-    /// [`Walker::members_of`] of a type that a member in use belongs to. O(1).
+    /// [`Decls::known_members`].
     pub fn known_members(&self, owner: u32) -> Run {
-        let row = self.decls.row_of(owner);
-        if row.kind == NOT_LOCAL {
-            return self.decls.uses.runs[owner as usize];
-        }
-        Run {
-            first: row.members,
-            len: row.member_len,
-            row: NONE,
-            kind: row.kind,
-            private: row.flags & super::decl::PRIVATE != 0,
-            unboxed: false,
-        }
+        self.decls.known_members(owner)
     }
 
-    /// Whether a type is a variant of another unit declared `@unboxed`. O(1).
-    pub fn is_foreign_untagged(&self, owner: u32) -> bool {
-        let run = self.known_members(owner);
-        if run.row == NONE {
-            return false;
-        }
-        let row = self.annot.st.foreign.rows[run.row as usize];
-        let segment = &*self.annot.scopes.units[row.unit as usize].segment;
-        // `TypeDecl::flags` tells it of a type that is no variant only.
-        let layout = segment.signature.type_details[row.declaration as usize].representation;
-        run.kind == VARIANT && segment.signature.layouts[layout as usize].unboxed
-    }
-
-    /// The member of type `owner` at `position`, its row filled. O(1); the
-    /// first time for a member of another unit `ForeignTypes::member`.
+    /// [`Decls::member_at`].
     pub fn member(&mut self, owner: u32, position: u32) -> Result<u32, Stop> {
-        let run = self.members_of(owner);
-        debug_assert!(position < run.len);
-        let at = run.first + position;
-        if self.decls.members[at as usize].name.0 == NONE {
-            let annot = &mut self.annot;
-            let AnnotState {
-                declared, foreign, ..
-            } = &mut *annot.st;
-            let row = foreign.rows[run.row as usize];
-            let types = &mut self.decls.types;
-            let filled = foreign
-                .member(
-                    annot.c,
-                    declared,
-                    annot.scopes,
-                    annot.units,
-                    row,
-                    position,
-                    types,
-                )
-                .map_err(Stop::Declined)?;
-            self.decls.members[at as usize] = filled;
-        }
-        Ok(at)
+        self.decls.member_at(&mut self.annot, owner, position)
     }
 
     /// The type a member belongs to, and its position there. O(1).
