@@ -11089,8 +11089,7 @@ fn localize_scraped_signature(
 /// `t` has the manifest `A.M.t`, which would become `type t = t`.
 ///
 /// Cost: that of [`recursive_module_signature`], or of
-/// [`localize_scraped_signature`], which copies each item once for each module
-/// it is nested in.
+/// [`localize_scraped_signature`], one copy and one walk of `sig`.
 fn own_module_signature(
     ctx: &crate::types::context::TypeContext,
     env: &Env,
@@ -11213,13 +11212,15 @@ fn recursive_module_signature(
     Some(own)
 }
 
+/// [`localize_scraped_signature`] of a signature its module declares, with
+/// the module's flat unit names. Cost: one copy of the signature and one walk
+/// ([`crate::cmi::enclosing_names::name_own_items`]), whatever the depth.
 fn localize_scraped_signature_vec(
     ctx: &crate::types::context::TypeContext,
     pers_env: Option<&crate::cmi::persistent_env::PersistentEnv>,
     sig: &[crate::types::decl::SignatureItem],
     root: &Path,
 ) -> Vec<crate::types::decl::SignatureItem> {
-    use crate::types::decl::SignatureItem as SigItem;
     // The flattened unit names registered as aliases of `root` (as for
     // `include`, include_module_alias_heads).
     let mut heads = pers_env
@@ -11233,49 +11234,14 @@ fn localize_scraped_signature_vec(
             heads.push(id.name().to_string());
         }
     }
-    let mut sig = crate::types::typecore::copy_lookup_signature_for_subst(sig, ctx);
-    let mut types = HashMap::new();
-    let mut modules = HashMap::new();
-    let mut modtypes = HashMap::new();
-    for item in &sig {
-        match item {
-            SigItem::SigType(id, _, _) => {
-                types.insert(id.name().to_string(), *id);
-            }
-            SigItem::SigModule(id, _, _) => {
-                modules.insert(id.name().to_string(), *id);
-            }
-            SigItem::SigModtype(id, _) => {
-                modtypes.insert(id.name().to_string(), *id);
-            }
-            _ => {}
-        }
-    }
-    let mut visited = HashSet::new();
-    rewrite_included_signature_paths_to_local(
-        ctx,
-        &mut sig,
-        &IncludeLocalization {
-            root_path: Some(root),
-            alias_heads: &heads,
-            types: &types,
-            modules: &modules,
-            modtypes: &modtypes,
-        },
-        &mut visited,
-        false,
+    let mut paths = smallvec::SmallVec::<[Path; 2]>::from_elem(*root, 1);
+    paths.extend(
+        heads
+            .iter()
+            .map(|head| Path::pident(Ident::create_persistent(head))),
     );
-    // The raw `ps_sig` (env.ml:719-721, 872-875) names members locally at
-    // every level: a nested module's items refer to each other by their own
-    // identifiers, not through the module (`chunk`, not `M.chunk`).
-    for item in sig.iter_mut() {
-        if let SigItem::SigModule(id, md, _) = item
-            && let crate::types::decl::ModuleType::MtySignature(nested) = &md.md_type
-        {
-            let localized = localize_scraped_signature(ctx, None, nested, &Path::pident(*id));
-            md.md_type = crate::types::decl::ModuleType::MtySignature(localized);
-        }
-    }
+    let mut sig = crate::types::typecore::copy_lookup_signature_for_subst(sig, ctx);
+    crate::cmi::enclosing_names::name_own_items(&mut sig, &paths, ctx);
     sig
 }
 
