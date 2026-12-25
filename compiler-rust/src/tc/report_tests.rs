@@ -3,6 +3,7 @@
 
 use super::Declined;
 use super::decl_oracle::{Library, NewSide, parsed, unit_of};
+use super::graph::NONE;
 use super::report::report;
 use super::scope::WarningKind;
 use super::unit::{Opens, Unit};
@@ -17,6 +18,9 @@ pub(super) const RAISED: &str =
 
 /// `line:first-last` as both compilers print it; nothing for a place that is none.
 fn place(arena: &ParseArena, loc: u32) -> String {
+    if loc == NONE {
+        return String::new();
+    }
     let (start, end) = (arena.loc_start(LocIdx(loc)), arena.loc_end(LocIdx(loc)));
     if !has_printable_range(start, end) {
         return String::new();
@@ -36,7 +40,7 @@ fn said<'a>(lines: impl Iterator<Item = &'a str>) -> String {
     lines.collect::<Vec<_>>().join("\n")
 }
 
-fn new_reports(side: &mut NewSide, opens: &[String], text: &str) -> Vec<String> {
+pub(super) fn new_reports(side: &mut NewSide, opens: &[String], text: &str) -> Vec<String> {
     let (arena, structure) = parsed(text);
     let unit = Unit {
         opens: Opens {
@@ -68,7 +72,7 @@ pub(super) fn reports_of(side: &mut NewSide, unit: &Unit<'_>, text: &str) -> Vec
         .collect()
 }
 
-fn todays_reports(library: &Library, opens: &[String], text: &str) -> Vec<String> {
+pub(super) fn todays_reports(library: &Library, opens: &[String], text: &str) -> Vec<String> {
     let options = CompilerOptions {
         check_only: true,
         nopervasives: true,
@@ -210,12 +214,30 @@ pub(super) const PROGRAMS: &[(&str, usize)] = &[
     ("let rec f = x => (f(x): (Old.Dm.s, Old.t))", 3),
     // A value that is typed twice: what nobody uses is told twice, but for the name of
     // a `let rec` that its own group uses.
-    ("type t<'a> = list<'b> constraint 'a = array<'b>\ntype r = {k: 'b. t<array<'b>>}\nlet mk = _ => list{}\nlet x = {k: mk({let g = 1; 1})}", 2),
-    ("type t<'a> = list<'b> constraint 'a = array<'b>\ntype r = {k: 'b. t<array<'b>>}\nlet mk = _ => list{}\nlet x = {k: mk({let rec g = x => g(x); 1})}", 1),
-    ("type t<'a> = list<'b> constraint 'a = array<'b>\ntype r = {k: 'b. t<array<'b>>}\nlet mk = _ => list{}\nlet x = {k: mk({let rec g = x => h(x) and h = x => g(x); 1})}", 2),
-    ("type t<'a> = list<'b> constraint 'a = array<'b>\ntype r = {k: 'b. t<array<'b>>}\nlet mk = _ => list{}\nlet x = {k: mk({let rec g = x => g(x) and h = x => g(x); 1})}", 3),
-    ("type t<'a> = list<'b> constraint 'a = array<'b>\ntype r = {k: 'b. t<array<'b>>}\nlet mk = _ => list{}\nlet x = {k: mk({let rec g = x => g(x); {k: mk({let rec h = x => h(x); 1})}})}", 2),
-    ("type t<'a> = list<'b> constraint 'a = array<'b>\ntype r = {k: 'b. t<array<'b>>}\nlet mk = _ => list{}\nlet x = {k: mk({k: mk({k: mk({let rec g = x => g(x); 1})})})}", 1),
+    (
+        "type t<'a> = list<'b> constraint 'a = array<'b>\ntype r = {k: 'b. t<array<'b>>}\nlet mk = _ => list{}\nlet x = {k: mk({let g = 1; 1})}",
+        2,
+    ),
+    (
+        "type t<'a> = list<'b> constraint 'a = array<'b>\ntype r = {k: 'b. t<array<'b>>}\nlet mk = _ => list{}\nlet x = {k: mk({let rec g = x => g(x); 1})}",
+        1,
+    ),
+    (
+        "type t<'a> = list<'b> constraint 'a = array<'b>\ntype r = {k: 'b. t<array<'b>>}\nlet mk = _ => list{}\nlet x = {k: mk({let rec g = x => h(x) and h = x => g(x); 1})}",
+        2,
+    ),
+    (
+        "type t<'a> = list<'b> constraint 'a = array<'b>\ntype r = {k: 'b. t<array<'b>>}\nlet mk = _ => list{}\nlet x = {k: mk({let rec g = x => g(x) and h = x => g(x); 1})}",
+        3,
+    ),
+    (
+        "type t<'a> = list<'b> constraint 'a = array<'b>\ntype r = {k: 'b. t<array<'b>>}\nlet mk = _ => list{}\nlet x = {k: mk({let rec g = x => g(x); {k: mk({let rec h = x => h(x); 1})}})}",
+        2,
+    ),
+    (
+        "type t<'a> = list<'b> constraint 'a = array<'b>\ntype r = {k: 'b. t<array<'b>>}\nlet mk = _ => list{}\nlet x = {k: mk({k: mk({k: mk({let rec g = x => g(x); 1})})})}",
+        1,
+    ),
     // One partial match and no other: a default is in no parameter's own match.
     ("type o = N | S(int)\nlet f = (~a as S(x)=N, ()) => x", 1),
     // This one would fit the option of the parameter too.
@@ -249,8 +271,14 @@ pub(super) const PROGRAMS: &[(&str, usize)] = &[
     ("let rec x = () => y() and y = () => 1\nlet y = 2", 0),
     ("let rec x = () => y() and y = () => 1\nlet x = 2", 1),
     ("let rec x = () => 1\nlet x = 2", 2),
-    ("let f = () => {let rec g = () => h() and h = () => g(); 1}", 2),
-    ("let f = () => {let rec g = () => {let (a, b) = (g(), 1); b}; g}", 1),
+    (
+        "let f = () => {let rec g = () => h() and h = () => g(); 1}",
+        2,
+    ),
+    (
+        "let f = () => {let rec g = () => {let (a, b) = (g(), 1); b}; g}",
+        1,
+    ),
     ("external e: int = \"%a\"\nlet e = 1", 1),
     (
         "type s = P | Q\nlet f = (x: s) => {let a = 1; switch x { | P => 1 | P => 2 | Q => 3 }}\nlet g = b => 1",

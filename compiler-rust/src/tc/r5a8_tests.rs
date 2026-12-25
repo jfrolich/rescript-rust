@@ -734,8 +734,8 @@ fn constraints_are_linear() {
         },
         true,
         // Two of them bind the label (`Decls::bind_members`).
-        // 2 of them the end of the unit: the use and the label.
-        50 + 2,
+        // 3 of them the end of the unit: the use, and the label twice.
+        50 + 3,
     );
     linear(
         "n uses and one that fails",
@@ -781,8 +781,9 @@ fn constraints_are_linear() {
             format!("type rec {}", join(n, &each, " and "))
         },
         true,
-        // 3 of them the end of the unit: the type and its use marked, the type asked.
-        134 + 3,
+        // 5 of them the end of the unit: the type and its use marked, the type asked,
+        // and it and the label for a name in JavaScript.
+        134 + 5,
     );
     linear(
         "n later declarations",
@@ -797,8 +798,8 @@ fn constraints_are_linear() {
             )
         },
         true,
-        // One asks `Decls::leads_back`, and 2 are the end of the unit.
-        77 + 2,
+        // One asks `Decls::leads_back`, 4 are the end of the unit and 1 the item.
+        77 + 5,
     );
     // The walk for the error of a refused group.
     linear(
@@ -833,7 +834,8 @@ fn constraints_are_linear() {
             format!("{E}\ntype r = {{{fields}}}")
         },
         true,
-        156,
+        // 1 of them the end of the unit.
+        156 + 1,
     );
     linear(
         "expansions nested n deep",
@@ -863,8 +865,8 @@ fn constraints_are_linear() {
             format!("type rec {}", join(n, &each, " and "))
         },
         true,
-        // 3 of them the end of the unit, as for a group.
-        215 + 3,
+        // 5 of them the end of the unit, as for a group.
+        215 + 5,
     );
     const S: &str = "s<'q> = int constraint 'q = array<'r>";
     linear(

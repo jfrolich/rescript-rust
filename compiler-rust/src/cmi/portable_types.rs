@@ -62,7 +62,7 @@ pub struct PortableTypeGraph {
 pub struct PortableTypeEntry {
     /// What the type is.
     pub desc: PortableTypeDesc,
-    /// The type's binding level (`GENERIC_LEVEL` for generalized types).
+    /// `GENERIC_LEVEL`, as OCaml saves every node (compiler/ml/subst.ml:119).
     pub level: i32,
 }
 
@@ -1389,7 +1389,11 @@ fn serialize_signature(
 trait SignatureSink: Default + Sized {
     type Desc;
     fn reserve(&mut self) -> usize;
-    fn write(&mut self, index: usize, desc: Self::Desc, level: i32);
+    /// The entry reserved at `index`. It is generic whatever the node's level is:
+    /// OCaml saves every node at `generic_level` (`newpersty`,
+    /// compiler/ml/subst.ml:116-119). One at a lower level would be the same node at
+    /// every use of the unit that reads it, and one use would name it for the others.
+    fn write(&mut self, index: usize, desc: Self::Desc);
     fn describe(ser: &mut TypeGraphSerializer<'_, '_, Self>, desc: &TypeDesc) -> Self::Desc;
 }
 
@@ -1400,11 +1404,11 @@ impl SignatureSink for PortableSink {
     type Desc = PortableTypeDesc;
     fn reserve(&mut self) -> usize {
         let index = self.entries.len();
-        self.entries.push(PortableTypeEntry { desc: PortableTypeDesc::Tvar(None), level: 0 });
+        self.entries.push(PortableTypeEntry { desc: PortableTypeDesc::Tvar(None), level: GENERIC_LEVEL });
         index
     }
-    fn write(&mut self, index: usize, desc: Self::Desc, level: i32) {
-        self.entries[index] = PortableTypeEntry { desc, level };
+    fn write(&mut self, index: usize, desc: Self::Desc) {
+        self.entries[index].desc = desc;
     }
     fn describe(ser: &mut TypeGraphSerializer<'_, '_, Self>, desc: &TypeDesc) -> PortableTypeDesc {
         match desc {
@@ -1629,9 +1633,8 @@ impl<'a, 'f, S: SignatureSink> TypeGraphSerializer<'a, 'f, S> {
         #[cfg(test)]
         { self.visits += 1; }
         let desc_snapshot = self.ctx.get_desc(r);
-        let level = self.ctx.get_level(r);
         let portable_desc = self.serialize_desc(&desc_snapshot);
-        self.sink.write(idx, portable_desc, level);
+        self.sink.write(idx, portable_desc);
         idx
     }
 
@@ -1962,25 +1965,16 @@ impl TypeNodeSink for ThreadTypeStore {
     }
 }
 
-/// Whether a portable graph entry keeps the store's generic-level invariant.
-///
-/// OCaml saves every persistent node at `generic_level` (`Subst.typexp
-/// ~for_saving`, `compiler/ml/subst.ml:160-163`) and never leaves `Tsubst`
-/// markers behind. `Tlink` nodes carry whatever level they had before
-/// `link_type` (`compiler/ml/btype.ml:107-115` reads through them and
-/// `compiler/ml/ctype.ml:488-503` generalizes only representatives), so their
-/// level is dead state and does not disqualify a graph.
+/// Whether a portable graph entry can live in the store: OCaml never leaves a
+/// `Tsubst` marker behind (`Subst.typexp ~for_saving`,
+/// `compiler/ml/subst.ml:160-163`).
 fn entry_is_shareable(entry: &PortableTypeEntry) -> bool {
-    // A non-generic entry is shareable too: every level and descriptor write
-    // to a store node goes to the reading compilation's overlay, so each
-    // compilation sees the published level and its own later changes, as
-    // with a private copy.
     !matches!(entry.desc, PortableTypeDesc::Tsubst(_))
 }
 
 /// Whether a portable graph can live in the worker store; a graph that does
-/// not satisfy the generic-level invariant is internalized locally so the
-/// exclusive-mutation invariant of the store holds trivially.
+/// not is internalized locally so the exclusive-mutation invariant of the store
+/// holds trivially.
 fn graph_is_shareable(graph: &PortableTypeGraph) -> bool {
     graph.entries.iter().all(entry_is_shareable)
 }
@@ -2364,11 +2358,7 @@ fn internalize_signature_into_store(
     let mremap = internalize_mutabilities(graph, store);
     for (i, entry) in graph.entries.iter().enumerate() {
         let desc = internalize_desc(&entry.desc, &remap, &mremap, locs, store);
-        let level = match entry.desc {
-            PortableTypeDesc::Tlink(_) => GENERIC_LEVEL,
-            _ => entry.level,
-        };
-        let allocated = store.alloc_type(desc, level);
+        let allocated = store.alloc_type(desc, entry.level);
         assert_eq!(
             allocated, remap[i],
             "thread store arena grew during internalization"
@@ -2537,11 +2527,7 @@ fn internalize_signature_into_shared(
                 sink.current.set(base + i as u32);
                 let desc =
                     internalize_desc(&entry.desc, &remap, &mremap, &locs, &sink);
-                let level = match entry.desc {
-                    PortableTypeDesc::Tlink(_) => GENERIC_LEVEL,
-                    _ => entry.level,
-                };
-                (desc, level)
+                (desc, entry.level)
             })
             .collect();
         let mut table = locations.clone();
@@ -2570,7 +2556,7 @@ fn internalize_signature_into_shared(
             file_names: files.original.to_vec(),
             ..Default::default()
         };
-        carried.record_import(graph, &scopes, shapes);
+        carried.record_maps(&scopes, shapes);
         crate::types::shared_store::SharedGraphParts {
             nodes,
             payloads: sink.payloads.into_inner(),
@@ -2695,15 +2681,7 @@ fn internalize_signature(
         .entries
         .iter()
         .map(|entry| {
-            let level = if entry.level >= GENERIC_LEVEL {
-                GENERIC_LEVEL
-            } else {
-                entry.level
-            };
-            ctx.alloc_type_at_level(
-                TypeDesc::Tvar(None),
-                level,
-            )
+            ctx.alloc_type_at_level(TypeDesc::Tvar(None), entry.level)
         })
         .collect();
 
@@ -3577,14 +3555,14 @@ mod identity_tests {
         use crate::types::asttypes::MutableFlag;
         let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
         let pool = ctx.thread_store().shared_pool();
-        let entry = |desc, level| PortableTypeEntry { desc, level };
+        let entry = |desc| PortableTypeEntry { desc, level: GENERIC_LEVEL };
         let field = |name: &str, mutability, rest| PortableTypeDesc::Tfield {
             name: name.into(),
             mutability,
             typ: 1,
             rest,
         };
-        // A link below the generic level, and three object fields of which
+        // A link, and three object fields of which
         // the first and the last share a mutability cell.
         let portable = PortableSignature {
             ps_sig: vec![],
@@ -3593,12 +3571,12 @@ mod identity_tests {
             cmi_longident_names: vec![(17, "Raw.res".into()), (4, "Unit.res".into())],
             type_graph: PortableTypeGraph {
                 entries: vec![
-                    entry(PortableTypeDesc::Tlink(1), 3),
-                    entry(PortableTypeDesc::Tvar(Some("a".into())), GENERIC_LEVEL),
-                    entry(field("x", 0, 3), GENERIC_LEVEL),
-                    entry(field("y", 1, 4), GENERIC_LEVEL),
-                    entry(field("z", 0, 5), GENERIC_LEVEL),
-                    entry(PortableTypeDesc::Tnil, GENERIC_LEVEL),
+                    entry(PortableTypeDesc::Tlink(1)),
+                    entry(PortableTypeDesc::Tvar(Some("a".into()))),
+                    entry(field("x", 0, 3)),
+                    entry(field("y", 1, 4)),
+                    entry(field("z", 0, 5)),
+                    entry(PortableTypeDesc::Tnil),
                 ],
                 variant_layouts: vec![],
                 mutabilities: vec![MutableFlag::Mutable, MutableFlag::Immutable],
@@ -3621,16 +3599,11 @@ mod identity_tests {
         let bytes = |sig: &PortableSignature| crate::binser::to_vec(sig).unwrap();
         assert_eq!(
             crate::types::shared_store::graph_at(&pages, base).carried.needed(),
-            ["file names", "link levels"]
+            ["file names"]
         );
         assert_eq!(
             bytes(&portable_signature(&frozen, &sig)),
             bytes(&portable)
-        );
-        // Type readers still see the normalized link level.
-        assert_eq!(
-            crate::types::shared_store::graph_at(&pages, base).nodes()[0].level,
-            GENERIC_LEVEL
         );
         // Both forms hash alike.
         assert_eq!(
