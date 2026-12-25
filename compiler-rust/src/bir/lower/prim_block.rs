@@ -477,7 +477,7 @@ mod tests {
             };
             let callee = a.var(f);
             let body = a.apply_raw(callee, &[argument], crate::lambda::ApInfo {
-                status: crate::lambda::ApplyStatus::InferFull, loc: LamLoc::NONE,
+                loc: LamLoc::NONE,
             });
             let function = a.function_(1, &[x], body, Default::default(), LamLoc::NONE);
             let end = a.var(f);

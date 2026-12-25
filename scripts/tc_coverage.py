@@ -42,7 +42,6 @@ REASONS = [
     "RecordRest",
     "Labels",
     "Jsx",
-    "Exhaustiveness",
     "Template",
     "Dict",
     "Async",
