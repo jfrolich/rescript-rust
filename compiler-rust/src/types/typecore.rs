@@ -2629,7 +2629,7 @@ pub fn convert_constant(
 // ============================================================================
 
 /// Convert a parser ArgLabel to a types ArgLabel (for TypeContext methods).
-fn convert_arg_label_for_ctx(
+pub(crate) fn convert_arg_label_for_ctx(
     lbl: &crate::parser::ast::ArgLabel,
     arena: &ParseArena,
     ctx: &TypeContext,

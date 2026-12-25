@@ -817,10 +817,11 @@ mod one_tree {
     use super::*;
     use crate::ident::{Ident, IdentFlags};
     use crate::js_ir::arena::*;
-    use oxc_span::GetSpanMut;
     use crate::js_ir::op::{BigIntLit, FloatLit, MutableFlag, Property, UsedStats};
     use crate::js_ir::{CallInfo, CallKind, ForDirection, JsRawInfo, RecordRestField};
     use crate::lambda::{LamLoc, SwitchCaseTag, TagInfo};
+    use oxc_span::{GetSpan, GetSpanMut};
+    use std::sync::Arc;
 
     /// The tree without a difference for 0, else with the difference of that
     /// number.
@@ -1126,8 +1127,69 @@ mod one_tree {
         let values = [false, true].map(|below| [None, Some(1), Some(1), Some(2)].map(|span| test(span, below)));
         for [none, one, other, two] in &values {
             for (x, y, same) in [(one, other, true), (none, one, false), (one, two, false)] {
-                assert_eq!(b.is_one_tree(&x.expr, &y.expr, &Printed { a: &a, facts: &facts, names: &names }), same);
+                assert_eq!(
+                    b.is_one_tree(
+                        &x.expr,
+                        &y.expr,
+                        &Printed {
+                            a: &a,
+                            facts: &facts,
+                            names: &names,
+                            spans: None
+                        }
+                    ),
+                    same
+                );
             }
+        }
+    }
+
+    /// Each located node has a span of its own: two of one position are one.
+    #[test]
+    fn a_position_counts_and_not_its_span() {
+        use crate::{
+            intern::StrIdx,
+            lambda::LamLocTable,
+            location::{Location, Position},
+        };
+        let mut locations = LamLocTable::located(Arc::new(Default::default()));
+        let [first, second] = [0, 5].map(|at| {
+            locations.intern(Location::from_positions(
+                Position::new(StrIdx(0), 1, 0, at),
+                Position::new(StrIdx(0), 1, 0, at + 1),
+            ))
+        });
+        let spans = Spans::new(Arc::new(locations), std::path::Path::new("missing.res"));
+        let allocator = oxc_allocator::Allocator::default();
+        let mut b = Builder::new(&allocator);
+        let (names, facts, a) = (Names::default(), Facts::default(), JsArena::new());
+        let [none, one, other, two] = [None, Some(first), Some(first), Some(second)].map(|loc| {
+            let mut value = b.reference(1, 0);
+            if loc.is_some() {
+                b.locate(&mut value, spans.span(loc).unwrap());
+            }
+            value
+        });
+        assert_ne!(one.expr.span(), other.expr.span());
+        for (x, y, same) in [
+            (&one, &other, true),
+            (&none, &one, false),
+            (&one, &two, false),
+            (&none, &none, true),
+        ] {
+            assert_eq!(
+                b.is_one_tree(
+                    &x.expr,
+                    &y.expr,
+                    &Printed {
+                        a: &a,
+                        facts: &facts,
+                        names: &names,
+                        spans: Some(&spans)
+                    }
+                ),
+                same
+            );
         }
     }
 
@@ -1147,7 +1209,16 @@ mod one_tree {
             let [x, y] = chains.map(Option::unwrap);
             let (names, facts) = (Names::default(), Facts::default());
             let from = b.steps;
-            assert!(b.is_one_tree(&x.expr, &y.expr, &Printed { a: &JsArena::new(), facts: &facts, names: &names }));
+            assert!(b.is_one_tree(
+                &x.expr,
+                &y.expr,
+                &Printed {
+                    a: &JsArena::new(),
+                    facts: &facts,
+                    names: &names,
+                    spans: None
+                }
+            ));
             b.steps - from
         };
         let run = move || assert_eq!([steps(1_000), steps(10_000)], [1_001, 10_001]);

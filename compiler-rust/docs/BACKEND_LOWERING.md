@@ -3268,6 +3268,10 @@ preserve flag/attribute distinctions and first-binding naming.
 | import flat-make and export-name callbacks | temporary joined/mangled strings and singleton owned arrays | removed: retained spellings and borrowed iterator |
 | final dependency compatibility records | one owned ModuleId per output occurrence | final export boundary, outside lowering allocation claim; order and duplicates preserved |
 
+(The export fold is gone since 2026-12-24; what this section and its tables say
+of `export.rs` is the record of that time. See THREE_TREES 11.4, "The exports of
+a unit".)
+
 Trunk export-fold integration preserves `export.rs` unchanged. Its new occurrence
 site pool and variable site-head pool are append-only; warmed allocation proofs now
 reserve their repeat growth and assert all three scope capacities are unchanged.
