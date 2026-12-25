@@ -16417,7 +16417,7 @@ offer_unit_to_checker
 
     *Built so far* (`driver::take_new_road`, `bridge/rows.rs`): a unit whose every
     construct the new checker covers, and an interface. `rows::has_tree` leaves a unit
-    with a derived item (231), and one with a module, an alias or an `open`, to the old road. An external of a relative path is an `include`
+    with a module, an alias or an `open` to the old road. An external of a relative path is an `include`
     (182), which both roads make by `typemod::include_external_as_value`. `finish` skips nothing yet: it does those checks again, on the
     signature that `to_old::own_signature` reads back from the segment, and publishes it by
     today's road. A reader on the new road gets the segment itself, with the digest a converted one
