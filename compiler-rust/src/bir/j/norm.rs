@@ -1460,7 +1460,6 @@ fn integer_runtime_call(b: &mut Bir, modulo: bool, left: NodeId, right: NodeId) 
     let callee = p::node(b, View::JQualified { module, member }, 0);
     let info = b.js_info(crate::bir::JsPayload::Call(crate::js_ir::CallInfo {
         kind: crate::js_ir::CallKind::BuiltinRuntime,
-        arity: crate::js_ir::CallArity::Full,
         ..Default::default()
     }));
     p::node(

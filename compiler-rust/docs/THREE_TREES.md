@@ -1780,7 +1780,8 @@ Found while verifying, not in the list:
   `import.rs`: a `JFun` not lowered from a source `Fun`) had no `enter`.
 - G10 (found in review). **An expression built before the scope opened
   moves into the function.** Two of the three sites of G9 build a function
-  around expressions the caller lowered earlier: `apply_with_arity`
+  around expressions the caller lowered earlier: `apply_with_arity` (gone since:
+  a call has the arguments as written and is never expanded)
   (`bir/lower/call.rs`, the eta-expansion of a strictly pure partial
   application) returns `param => callee(remaining..., param)` with `callee`
   and `remaining` already built; `external_dispatch`
@@ -2327,7 +2328,7 @@ the comparison with the pass before the change.
   (`names_uncompared`): there is no oracle for it.
 - The parameters of a function the printer eta-reduces are not unnamed
   references (neither side names them).
-- Only `ApplyStatus::Na` reaches `apply_with_arity`; the other two build
+- (Gone with `ApplyStatus` and `apply_with_arity`.) Only `ApplyStatus::Na` reaches `apply_with_arity`; the other two build
   the call directly, so only `Na` reaches the adoption (pinned by
   `a_partial_application_whose_argument_reads_a_local_reaches_the_adoption`).
 - `Log::reserve_repeat` stays as a test helper, as every pool of the
@@ -4918,7 +4919,7 @@ src/bir/lower`, 18 calls outside the trait):
 | --- | --- |
 | `qualified` | `mod.rs` `enter` (the global leaf); `call.rs` `finish_application` (an external callee) |
 | `copy_leaf` of a module member | `export.rs` `copy_replacement` |
-| `var` (the flag is already set: the mark writes the bit it has) | `args.rs` `evaluate_now`; `external.rs` `hold_external_receiver`, `compile_js_object_create` 3, `translate_scoped_global_value`; `ffi_args.rs` `hold_in_variable`; `call.rs` `apply_with_arity`; `jsx.rs` `jsx_callee`; `import.rs` `import_of_path`, `wrap_then_path` |
+| `var` (the flag is already set: the mark writes the bit it has) | `args.rs` `evaluate_now`; `external.rs` `hold_external_receiver`, `compile_js_object_create` 3, `translate_scoped_global_value`; `ffi_args.rs` `hold_in_variable`; `jsx.rs` `jsx_callee`; `import.rs` `import_of_path`, `wrap_then_path` |
 | a node that is not a leaf | `rec.rs` `recursive_dummy` (an array or an object); `args.rs` `evaluate_now` and `ffi_args.rs` `hold_external_arg` (a `refill`); `konst.rs` `strict` (a constant) |
 
 None can be reached with the flag missing: at each site the mark is
@@ -4966,7 +4967,7 @@ later slice, and the others the row leaves:
 
 | File, function | The call | Because | Removed by |
 | --- | --- | --- | --- |
-| `call.rs` `finish_application` | `B::from_node(value)` | `call_node` and `apply_with_arity` give rows | T6x-d |
+| `call.rs` `finish_application` | `B::from_node(value)` | `call_node` gives rows | T6x-d |
 | `cond.rs` `finish_if` | `B::node(test)` | the rows of 3.6 (`effect_conditional`, `return_conditional`, `assigning_conditional`) take a row | T6x-c3 |
 | `variant.rs` `bind_named_scrutinee` | `B::node(..)` twice | `Plan::value` holds a row | T6x-c3 |
 | `mod.rs` `enter` | `B::from_node(self.constant(value))` | `konst.rs::constant` gives a row | T6x-d |
