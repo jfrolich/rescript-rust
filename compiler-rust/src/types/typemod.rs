@@ -1123,7 +1123,7 @@ fn is_type_constructor(ctx: &crate::types::context::TypeContext, ty: TypeExprRef
     )
 }
 
-fn primitive_description_from_value_decl(
+pub(crate) fn primitive_description_from_value_decl(
     arena: &ParseArena,
     ctx: &crate::types::context::TypeContext,
     env: &Env,
@@ -1193,7 +1193,7 @@ fn export_external<'a>(
     env: &Env,
     typed: TypedStructureItem,
 ) -> TypeModResult<TypedStructureItem> {
-    use crate::types::decl::{ModuleType, SignatureItem, ValueDescription, ValueKind};
+    use crate::types::decl::{SignatureItem, ValueDescription, ValueKind};
     let (item, signature, new_env) = typed;
     let [SignatureItem::SigValue(id, external)] = signature.as_slice() else {
         unreachable!("an external declares one value")
@@ -1201,17 +1201,39 @@ fn export_external<'a>(
     if !matches!(&external.val_kind, ValueKind::ValPrim(prim) if no_cross_module_inline(prim)) {
         return Ok((item, signature, new_env));
     }
-    let loc = item.str_loc;
     let value = ValueDescription {
         val_kind: ValueKind::ValReg,
         ..external.clone()
     };
+    // Rename the identifier, as an `include` does.
+    let exported_id = tctx.type_ctx.create_ident(id.name());
+    let mut new_env = env.clone();
+    new_env.add_value(exported_id, value.clone());
+    let exported = SignatureItem::SigValue(exported_id, value);
+    let include = include_external_as_value(tctx, env, item, signature, exported.clone())?;
+    Ok((include, vec![exported], new_env))
+}
+
+/// The `include` of [`export_external`]: `item` declares the external of `signature`, which
+/// the structure around it has as the value `exported`. One inclusion check of a value.
+pub(crate) fn include_external_as_value<'a>(
+    tctx: &mut TypeCheckContext<'a>,
+    env: &Env,
+    item: StructureItem,
+    signature: Vec<crate::types::decl::SignatureItem>,
+    exported: crate::types::decl::SignatureItem,
+) -> TypeModResult<StructureItem> {
+    use crate::types::decl::{ModuleType, SignatureItem};
+    let ([SignatureItem::SigValue(id, _)], SignatureItem::SigValue(_, value)) =
+        (signature.as_slice(), &exported)
+    else {
+        unreachable!("an external declares one value")
+    };
+    let loc = item.str_loc;
     let value_mty = ModuleType::MtySignature(std::sync::Arc::new(vec![SignatureItem::SigValue(
         *id,
         value.clone(),
     )]));
-    // Rename the identifier, as an `include` does.
-    let exported_id = tctx.type_ctx.create_ident(id.name());
     let structure_mty = ModuleType::MtySignature(std::sync::Arc::new(signature.clone()));
     let structure = ModuleExpr {
         mod_desc: ModuleExprDesc::Tmod_structure(Structure {
@@ -1237,24 +1259,17 @@ fn export_external<'a>(
             attributes: Attributes::new(),
         },
     )?;
-    let mut new_env = env.clone();
-    new_env.add_value(exported_id, value.clone());
-    let signature = vec![SignatureItem::SigValue(exported_id, value)];
     let include = StructureItemDesc::Tstr_include(IncludeDeclaration {
         incl_mod: tctx.typed.push_module_expr(module),
-        incl_type: signature.clone(),
+        incl_type: vec![exported],
         incl_attributes: Attributes::new(),
         incl_loc: loc,
     });
-    Ok((
-        StructureItem {
-            str_desc: include,
-            str_loc: loc,
-            str_env: EnvRef(0),
-        },
-        signature,
-        new_env,
-    ))
+    Ok(StructureItem {
+        str_desc: include,
+        str_loc: loc,
+        str_env: EnvRef(0),
+    })
 }
 
 /// The attributes of a value declaration in the order they are written: the
