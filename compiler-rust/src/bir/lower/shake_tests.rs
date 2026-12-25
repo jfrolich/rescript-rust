@@ -243,13 +243,13 @@ fn held_loop(a: &mut LamArena, i: Ident, of: Ident, body: Lam) -> Lam {
     a.for_(i, from, to, crate::lambda::DirectionFlag::Upto, body)
 }
 
-/// `x => switch x { | Number(_) => ext("n") | String(_) => ext("o") | _ =>
+/// `x => switch x { | Number(_) => ext("n") | Object(_) => ext("o") | _ =>
 /// other }` over a variant without tags whose literal 42 no clause names: `other`
 /// prints under `x === 42` and at the end.
 fn printed_twice(a: &mut LamArena, x: Ident, other: Lam) -> Lam {
     use crate::lambda::lam_constant::Constant;
-    use crate::lambda::{SwitchDispatch, SwitchKey, VariantMatchingFacts};
-    use crate::types::{VariantBlock, VariantBlockType, VariantConstructorCase as Case, VariantLiteralTag, VariantTag};
+    use crate::lambda::{SwitchDispatch, SwitchKey};
+    use crate::types::{VariantBlock, VariantBlockType, VariantConstructorCase as Case, VariantLiteralTag, VariantMatchingFacts, VariantTag};
     let kinds = vec![VariantBlockType::Number, VariantBlockType::Object];
     let blocks: Vec<_> = kinds
         .iter()
