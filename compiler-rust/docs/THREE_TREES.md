@@ -9068,6 +9068,50 @@ without a decision of its own; a difference that is in neither list is a defect.
    let f = n => for i in sql`p${{use(1); num()}}q` to n { use(i) }
    ```
 
+In 8 to 11 OCaml's program computes another value than the source, but for the
+`int` of 10. The new side and the compiler in use agree, and compute the source's
+(`where_ocaml_computes_another_value_the_source_s_is_kept`).
+
+8. *A field of a coerced record literal.* OCaml reads a literal by the position of
+   the field (`js_exp_make.ml:565`), and a coercion can give the fields other
+   positions. Here it writes 1; ours reads by name and writes 3. A field the
+   literal leaves out is `undefined`.
+
+   ```rescript
+   type r1 = {x: int, y: int, z: int}
+   type r2 = {z: int, x: int}
+   let z = (({x: 1, y: 2, z: 3} :> r2)).z
+   ```
+9. *A sum of floats whose integer literals overflow.* OCaml adds the literals as
+   `int32` (`js_exp_make.ml:1598-1618`): -2147483648 for the first, `x +
+   -2147483648` for the second. Ours adds only what does not overflow, and writes
+   `2147483647 + 1` and `x + 2147483647 + 1`.
+
+   ```rescript
+   let a = Int.toFloat(2147483647) +. Int.toFloat(1)
+   let b = x => x +. Int.toFloat(2147483647) +. Int.toFloat(1)
+   ```
+10. *The smallest integer behind `+`.* OCaml writes `x + -k` as `x - k`
+    (`js_exp_make.ml:1601`), but -2147483648 is its own negation: it writes `x -
+    -2147483648`, which adds, and `x - -2147483648 | 0` for an `int`, which is
+    right after the wrap. Ours leaves a sign it cannot turn, and writes `x +
+    -2147483648` and `x + -2147483648 | 0`.
+
+    ```rescript
+    let a = x => x +. Int.toFloat(-2147483648)
+    let b = x => x + -2147483648
+    ```
+11. *A shift of constants by a count outside 0 to 31.* OCaml does not mask the
+    count (`lambda.ml:1067-1069`, `js_exp_make.ml:1657`) and writes 0 for the
+    first two and -1 for the third. Ours writes JavaScript's 2, -2147483648 and
+    -4.
+
+    ```rescript
+    let a = 1 << 33
+    let b = 1 << -1
+    let c = -8 >> 33
+    ```
+
 #### T6d: statements, functions, JSX and the program
 
 Status: built, and called by `emit/build.rs` (T6f):
