@@ -1396,6 +1396,14 @@ impl<'a> Builder<'a> {
         self.pool[list.start as usize + index].take().expect("a statement taken twice")
     }
 
+    /// Put `statement` where statement `index` of `list` was taken. O(1).
+    /// Panics when it was not.
+    pub(super) fn put(&mut self, list: List, index: usize, statement: S<'a>) {
+        assert!(index < list.len(), "statement {index} of a list of {}", list.len());
+        let old = self.pool[list.start as usize + index].replace(statement);
+        assert!(old.is_none(), "a statement put where one is");
+    }
+
     /// The statements of `list` as the body of a program or a function,
     /// consuming the list. One step and one move of 24 bytes per statement.
     /// Panics on a statement taken before.

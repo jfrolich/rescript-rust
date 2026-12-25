@@ -144,6 +144,15 @@ mod tests {
         assert_unit_allocation_count("applications", 90);
     }
     #[test]
+    fn full_unit_allocation_boundary_member_applications() {
+        // What a unit with calls has beside one without, once for the unit: the
+        // plans of the calls, the payloads of the JavaScript calls, and one
+        // growth of the operand lists (the smaller unit). Asking what a member
+        // takes allocates nothing.
+        let [members, calls] = ["members", "member applications"].map(unit_allocation_counts);
+        assert_eq!(calls, [members[0] + 3, members[1] + 2]);
+    }
+    #[test]
     fn full_unit_allocation_boundary_untagged() {
         assert_unit_allocation_count("untagged", 167);
     }
@@ -152,7 +161,15 @@ mod tests {
     /// export coercion and owned completion are inside it. Warm the entry once
     /// per size, then pin the per-unit count, not zero bytes or zero allocations.
     fn assert_unit_allocation_count(shape: &str, expected: u64) {
-        use crate::lambda::{LamLoc, ApInfo, ApplyStatus};
+        let counts = unit_allocation_counts(shape);
+        // Release builds omit the debug-only child-uniqueness table.
+        let expected = expected - u64::from(!cfg!(debug_assertions));
+        assert_eq!(counts, [expected; 2], "{shape}: per-unit allocation budget changed");
+    }
+
+    /// The allocations of a unit with 1,000 and with 10,000 of `shape`.
+    fn unit_allocation_counts(shape: &str) -> [u64; 2] {
+        use crate::lambda::{LamLoc, ApInfo};
         use crate::lambda::lam_primitive::{Primitive as P, Mutable};
         use crate::lambda::{SwitchDispatch, SwitchKey};
         use crate::types::{VariantBlock, VariantBlockType, VariantConstructorCase as Case,
@@ -175,7 +192,16 @@ mod tests {
                 "applications" => {
                     let values: Vec<_> = (0..width).map(|_| {
                         let callee = a.var(x);
-                        a.apply_raw(callee, &[], ApInfo { loc: LamLoc::NONE, status: ApplyStatus::Na })
+                        a.apply_raw(callee, &[], ApInfo { loc: LamLoc::NONE })
+                    }).collect();
+                    a.prim_raw(P::Pmakearray, &values, LamLoc::NONE)
+                }
+                "members" | "member applications" => {
+                    let values: Vec<_> = (0..width).map(|_| {
+                        let object = a.var(x);
+                        let member = P::Pfield(0, crate::lambda::FieldDbgInfo::Record { name: crate::name::Name::new("run") });
+                        let callee = a.prim_raw(member, &[object], LamLoc::NONE);
+                        if shape == "members" { callee } else { a.apply_raw(callee, &[], ApInfo { loc: LamLoc::NONE }) }
                     }).collect();
                     a.prim_raw(P::Pmakearray, &values, LamLoc::NONE)
                 }
@@ -232,10 +258,7 @@ mod tests {
             counts[run] = allocations.count_total;
             println!("full-unit {shape} width={width}: source={source_counts:?}, output_nodes={}, visits={visits}, {allocations:?}", result.program.arena.nodes.len());
         }
-        assert_eq!(counts[0], counts[1], "{shape}: allocation count must not scale with visited nodes");
-        // Release builds omit the debug-only child-uniqueness table.
-        let expected = expected - u64::from(!cfg!(debug_assertions));
-        assert_eq!(counts, [expected; 2], "{shape}: per-unit allocation budget changed");
+        counts
     }
 
     /// The unit borrows the caller's location table and module resolver and

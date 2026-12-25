@@ -491,7 +491,8 @@ pub struct Warning {
     pub a: u32,
     /// `OpenShadows`: the open's index. `Deprecated`: the path used, a row of
     /// `Scopes::paths`. `DeprecatedMember`: the type of the constructor.
-    /// `MissingFields`: the type of the record. Otherwise 0.
+    /// `MissingFields`: the type of the record. `Match`: the warning's number.
+    /// Otherwise 0.
     pub b: u32,
 }
 
@@ -535,6 +536,9 @@ pub enum WarningKind {
     /// Warning 30, two declarations of a group with a member of one name. `a`:
     /// its row in `Decls::warnings`.
     DuplicateMember,
+    /// Warnings 4, 8, 11, 12, 25, 56 and 57, of a match. `a`: its text in
+    /// `WalkState::found`. (R5b-4)
+    Match,
     // Raised by attributes. (R5b-5)
     /// Warning 47, at the attribute's name. `a`: 0 for a list that is ill
     /// formed, 1 for a payload that is no string.

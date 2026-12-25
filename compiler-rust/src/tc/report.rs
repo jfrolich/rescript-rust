@@ -3,6 +3,7 @@
 //! the text OCaml has. A unit without a warning costs nothing here.
 
 use super::decl::{LABEL_WARNING, NOT_LOCAL};
+use super::exhaust::check::Found;
 use super::foreign::ForeignType;
 use super::name_table::Name;
 use super::pattern::{FIELD_OPTIONAL, LONG};
@@ -93,6 +94,7 @@ pub(super) fn report(worker: &Worker, unit: &Unit<'_>) -> Result<Vec<Reported>, 
                     type2: owner(twice.second & !LABEL_WARNING),
                 }
             }
+            WarningKind::Match => worker.of_match(&worker.w.found[row.a as usize])?,
             WarningKind::AmbiguousName
             | WarningKind::IllegalPayload
             | WarningKind::Preprocessor => return Err(Declined::WarningAttribute),
@@ -298,6 +300,36 @@ impl Worker {
             Ok(Some(reason)) => Ok(item_deprecated(name, reason)),
             Ok(None) | Err(_) => unreachable!("`reads_a_reason`"),
         }
+    }
+
+    /// Warnings 4, 8, 11, 12, 56 and 57. Warning 4 of a type of another unit
+    /// needs its path, which is not built; it is off unless it is asked for.
+    fn of_match(&self, found: &Found) -> Result<Warning, Declined> {
+        Ok(match found {
+            Found::Fragile(owner) => {
+                let row = self.decls.row_of(*owner);
+                if row.kind == NOT_LOCAL {
+                    return Err(Declined::WarningAttribute);
+                }
+                Warning::FragileMatch {
+                    typ: self.scopes.names.text(row.name).to_string(),
+                }
+            }
+            Found::Partial(example) => Warning::PartialMatch {
+                example: example.clone(),
+            },
+            Found::UnusedMatch(reason) => Warning::UnusedMatch {
+                reason: reason.clone(),
+            },
+            Found::UnusedPattern(reason) => Warning::UnusedPat {
+                reason: reason.clone(),
+            },
+            Found::AllGuarded => Warning::AllClausesGuarded,
+            Found::Unreachable => Warning::UnreachableCase,
+            Found::Ambiguous(names) => Warning::AmbiguousPattern {
+                vars: names.clone(),
+            },
+        })
     }
 
     /// The labels a record pattern does not have, in the order declared

@@ -111,7 +111,7 @@ impl Scopes {
 
     /// O(1): raise a warning, when it is on.
     pub fn warn(&mut self, kind: WarningKind, loc: u32, a: u32, b: u32) {
-        let number = self.warning_number(kind, a);
+        let number = self.warning_number(kind, a, b);
         let set = &self.warning_sets.sets[self.warning_sets.current as usize];
         if !set.is_on(number) {
             return;
@@ -128,7 +128,7 @@ impl Scopes {
     }
 
     /// O(1): `Warnings.number` (compiler/ext/warnings.ml:66-132) of a row.
-    pub fn warning_number(&self, kind: WarningKind, a: u32) -> u8 {
+    pub fn warning_number(&self, kind: WarningKind, a: u32, b: u32) -> u8 {
         match kind {
             WarningKind::Deprecated | WarningKind::DeprecatedMember => 3,
             WarningKind::MissingFields => 9,
@@ -148,6 +148,7 @@ impl Scopes {
             WarningKind::IllegalPayload => 47,
             WarningKind::FragileLiteral => 52,
             WarningKind::PrivateMutation => 111,
+            WarningKind::Match => b as u8,
             WarningKind::Unused => self.unused_number(Binder(a)),
         }
     }
@@ -213,7 +214,7 @@ mod tests {
     }
 
     fn raised(s: &Scopes) -> Vec<(u8, u32, bool)> {
-        let row = |w: &Warning| (s.warning_number(w.kind, w.a), w.loc, w.error);
+        let row = |w: &Warning| (s.warning_number(w.kind, w.a, w.b), w.loc, w.error);
         s.warnings.iter().map(row).collect()
     }
 
@@ -393,7 +394,7 @@ mod tests {
             (Namespace::Label, 45),
         ] {
             let key = Key::new(super::super::name_table::Name(1), ns);
-            assert_eq!(s.warning_number(WarningKind::OpenShadows, key.0), number);
+            assert_eq!(s.warning_number(WarningKind::OpenShadows, key.0, 0), number);
         }
     }
 

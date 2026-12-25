@@ -8,9 +8,9 @@ use super::unit::{Opens, Unit};
 use crate::driver::{CompilerOptions, compile_source_in_process};
 use crate::parse_arena::{LocIdx, ParseArena};
 
-/// The warnings whose rows `Worker::check_unit` makes. Those of unused items and
-/// of matches come at the end of a unit, which is not built.
-const RAISED: &str = "-a+3+9+20+23+28+30+43+44+45+52+111";
+/// The warnings whose rows `Worker::check_unit` makes. Those of unused items
+/// come at the end of a unit, which is not built.
+const RAISED: &str = "-a+3+8+9+11+12+20+23+28+30+43+44+45+52+56+57+111";
 
 /// `line:first-last` as both compilers print it.
 fn place(arena: &ParseArena, loc: u32) -> String {
@@ -170,6 +170,15 @@ const PROGRAMS: &[(&str, usize)] = &[
     ),
     ("let f = (r: Old.r) => {...r, x: 1, y: 2, z: 3}", 1),
     ("let f = () => {hide.w = 1}", 1),
+    // A partial match is told at once, a case that is not needed at the end.
+    (
+        "type s = P | Q\nlet f = (x: s) => switch x { | P => 1 }\nlet a = v\nlet g = (x: s) => switch x { | P => 1 | Q => 2 | _ => v }\nlet h = (x: s) => switch x { | Q => 1 }\nlet b = moved",
+        6,
+    ),
+    (
+        "type s = P | Q\nlet g = (x: s) => switch x { | P => 1 | P => 2 | Q => 3 | Q => 4 }\nlet f = (x: t) => switch x { | 1 => 1 | 1 => 2 | _ => 3 }",
+        4,
+    ),
 ];
 
 /// Every text and place is today's, in its order.
