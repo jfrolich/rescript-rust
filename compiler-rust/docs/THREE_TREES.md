@@ -1780,7 +1780,8 @@ Found while verifying, not in the list:
   `import.rs`: a `JFun` not lowered from a source `Fun`) had no `enter`.
 - G10 (found in review). **An expression built before the scope opened
   moves into the function.** Two of the three sites of G9 build a function
-  around expressions the caller lowered earlier: `apply_with_arity`
+  around expressions the caller lowered earlier: `apply_with_arity` (gone since:
+  a call has the arguments as written and is never expanded)
   (`bir/lower/call.rs`, the eta-expansion of a strictly pure partial
   application) returns `param => callee(remaining..., param)` with `callee`
   and `remaining` already built; `external_dispatch`
@@ -2327,7 +2328,7 @@ the comparison with the pass before the change.
   (`names_uncompared`): there is no oracle for it.
 - The parameters of a function the printer eta-reduces are not unnamed
   references (neither side names them).
-- Only `ApplyStatus::Na` reaches `apply_with_arity`; the other two build
+- (Gone with `ApplyStatus` and `apply_with_arity`.) Only `ApplyStatus::Na` reaches `apply_with_arity`; the other two build
   the call directly, so only `Na` reaches the adoption (pinned by
   `a_partial_application_whose_argument_reads_a_local_reaches_the_adoption`).
 - `Log::reserve_repeat` stays as a test helper, as every pool of the
@@ -4916,7 +4917,7 @@ src/bir/lower`, 18 calls outside the trait):
 | --- | --- |
 | `qualified` | `mod.rs` `enter` (the global leaf); `call.rs` `finish_application` (an external callee) |
 | `copy_leaf` of a module member | `export.rs` `copy_replacement` |
-| `var` (the flag is already set: the mark writes the bit it has) | `args.rs` `evaluate_now`; `external.rs` `hold_external_receiver`, `compile_js_object_create` 3, `translate_scoped_global_value`; `ffi_args.rs` `hold_in_variable`; `call.rs` `apply_with_arity`; `jsx.rs` `jsx_callee`; `import.rs` `import_of_path`, `wrap_then_path` |
+| `var` (the flag is already set: the mark writes the bit it has) | `args.rs` `evaluate_now`; `external.rs` `hold_external_receiver`, `compile_js_object_create` 3, `translate_scoped_global_value`; `ffi_args.rs` `hold_in_variable`; `jsx.rs` `jsx_callee`; `import.rs` `import_of_path`, `wrap_then_path` |
 | a node that is not a leaf | `rec.rs` `recursive_dummy` (an array or an object); `args.rs` `evaluate_now` and `ffi_args.rs` `hold_external_arg` (a `refill`); `konst.rs` `strict` (a constant) |
 
 None can be reached with the flag missing: at each site the mark is
@@ -4964,7 +4965,7 @@ later slice, and the others the row leaves:
 
 | File, function | The call | Because | Removed by |
 | --- | --- | --- | --- |
-| `call.rs` `finish_application` | `B::from_node(value)` | `call_node` and `apply_with_arity` give rows | T6x-d |
+| `call.rs` `finish_application` | `B::from_node(value)` | `call_node` gives rows | T6x-d |
 | `cond.rs` `finish_if` | `B::node(test)` | the rows of 3.6 (`effect_conditional`, `return_conditional`, `assigning_conditional`) take a row | T6x-c3 |
 | `variant.rs` `bind_named_scrutinee` | `B::node(..)` twice | `Plan::value` holds a row | T6x-c3 |
 | `mod.rs` `enter` | `B::from_node(self.constant(value))` | `konst.rs::constant` gives a row | T6x-d |
@@ -9204,9 +9205,12 @@ ends in.
    it.* The head is generic over where the branches are (`Runs`): lists in flight
    here, runs of the statement stack in the lowering. The branch behind a guard is
    given back where it was. Its statements are looked at once, for empty blocks.
-2. *An `if` that joins the one around it reads the statements of its branches
-   again*, so `n` ifs that join around two lists of `m` statements cost `n * m`.
-   OCaml compares the lists at each of them too.
+2. *An `if` that joins the one around it hands its lists on unread.* Their empty
+   blocks went when it was made and its row holds their flags, so `n` ifs that
+   join around `m` statements cost `n + m`. OCaml, and the rule in use, look for
+   empty blocks again at each of them. Where both have an `else`, the one around
+   compares its own with that of the inner `if`: at most the statements of its own,
+   which goes when they are equal.
 3. *Statements are equal as in OCaml's `eq_statement`*
    (`js_analyzer.ml:309`): a declaration, a loop, an `if`, a `throw` and a
    `continue` are unequal to themselves. Labels are compared by id; two loops have
@@ -9494,6 +9498,50 @@ without a decision of its own; a difference that is in neither list is a defect.
    ```rescript
    let f = n => for i in sql`p${{use(1); num()}}q` to n { use(i) }
    ```
+
+In 8 to 11 OCaml's program computes another value than the source, but for the
+`int` of 10. The new side and the compiler in use agree, and compute the source's
+(`where_ocaml_computes_another_value_the_source_s_is_kept`).
+
+8. *A field of a coerced record literal.* OCaml reads a literal by the position of
+   the field (`js_exp_make.ml:565`), and a coercion can give the fields other
+   positions. Here it writes 1; ours reads by name and writes 3. A field the
+   literal leaves out is `undefined`.
+
+   ```rescript
+   type r1 = {x: int, y: int, z: int}
+   type r2 = {z: int, x: int}
+   let z = (({x: 1, y: 2, z: 3} :> r2)).z
+   ```
+9. *A sum of floats whose integer literals overflow.* OCaml adds the literals as
+   `int32` (`js_exp_make.ml:1598-1618`): -2147483648 for the first, `x +
+   -2147483648` for the second. Ours adds only what does not overflow, and writes
+   `2147483647 + 1` and `x + 2147483647 + 1`.
+
+   ```rescript
+   let a = Int.toFloat(2147483647) +. Int.toFloat(1)
+   let b = x => x +. Int.toFloat(2147483647) +. Int.toFloat(1)
+   ```
+10. *The smallest integer behind `+`.* OCaml writes `x + -k` as `x - k`
+    (`js_exp_make.ml:1601`), but -2147483648 is its own negation: it writes `x -
+    -2147483648`, which adds, and `x - -2147483648 | 0` for an `int`, which is
+    right after the wrap. Ours leaves a sign it cannot turn, and writes `x +
+    -2147483648` and `x + -2147483648 | 0`.
+
+    ```rescript
+    let a = x => x +. Int.toFloat(-2147483648)
+    let b = x => x + -2147483648
+    ```
+11. *A shift of constants by a count outside 0 to 31.* OCaml does not mask the
+    count (`lambda.ml:1067-1069`, `js_exp_make.ml:1657`) and writes 0 for the
+    first two and -1 for the third. Ours writes JavaScript's 2, -2147483648 and
+    -4.
+
+    ```rescript
+    let a = 1 << 33
+    let b = 1 << -1
+    let c = -8 >> 33
+    ```
 
 #### T6d: statements, functions, JSX and the program
 

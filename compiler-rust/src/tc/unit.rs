@@ -8,6 +8,7 @@
 //! No reason has both as its judge: 10.19 has the table.
 
 use super::decl::Decls;
+use super::exhaust::check_delayed;
 use super::expand::TypeTable;
 use super::foreign;
 use super::graph::{Graph, NONE};
@@ -481,6 +482,7 @@ impl Worker {
             generation: 0,
             publisher: Publisher::default(),
         };
+        worker.w.reset();
         worker.scopes.enter();
         let Worker {
             c,
@@ -508,7 +510,7 @@ impl Worker {
     /// `Decls::check_group` of each group and 1 step a declaration, and
     /// `Walker::value_item` of each `let` and
     /// `Walker::declared_value` of each external and value of an interface; at the end 1
-    /// step a value. A unit
+    /// step a value and [`check_delayed`]. A unit
     /// that the scan declines makes no node. No allocation but the growth of
     /// the worker's pools.
     pub fn check_unit(
@@ -643,7 +645,23 @@ impl Worker {
             }
         }
         self.c.set_env(self.scopes.environment);
-        self.check_values()
+        self.check_values()?;
+        let Worker {
+            c,
+            scopes,
+            decls,
+            st,
+            w,
+            ..
+        } = self;
+        let annot = Annot {
+            c,
+            scopes,
+            arena: unit.arena,
+            st,
+            units: source,
+        };
+        check_delayed(&mut Walker { annot, decls, w })
     }
 
     /// Value `at` of `WalkState::exports` when the unit exports it: no later

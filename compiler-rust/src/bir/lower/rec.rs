@@ -237,7 +237,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
 mod tests {
     use super::*;
     use crate::ident::IdentFlags;
-    use crate::lambda::{arena::LamArena, ApInfo, ApplyStatus, FunctionAttribute, LamLoc};
+    use crate::lambda::{arena::LamArena, ApInfo, FunctionAttribute, LamLoc};
     use crate::lambda::lam_constant::Constant;
 
     #[test]
@@ -256,7 +256,7 @@ mod tests {
             let mut bindings = Vec::new();
             for (name, callee) in if mutual { vec![(f, g), (g, f)] } else { vec![(f, f)] } {
                 let callee = a.var(callee);
-                let call = a.apply_raw(callee, &[], ApInfo { status: ApplyStatus::InferFull, loc: LamLoc::NONE });
+                let call = a.apply_raw(callee, &[], ApInfo { loc: LamLoc::NONE });
                 let end = a.const_(Constant::JsNull);
                 let body = a.seq_raw(call, end);
                 let fun = a.function_(0, &[], body, FunctionAttribute::default(), LamLoc::NONE);

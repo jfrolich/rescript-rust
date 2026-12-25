@@ -46,6 +46,12 @@ pub(crate) struct IfHead<'a, R> {
 /// The test and the branches [`Builder::if_head`] leaves undecided.
 type Undecided<'a, R> = (J<'a>, R, R);
 
+/// Two lists that are compared, from the first pair not looked at yet on. With
+/// the size and the alignment of the vector it is kept in ([`recycle`]).
+#[derive(Clone, Copy)]
+#[repr(align(8))]
+struct Lined(List, List);
+
 /// The branches of [`Builder::if_rule`].
 struct Lists;
 impl<'a> Runs<'a> for Lists {
@@ -111,7 +117,9 @@ impl<'a> Builder<'a> {
     /// used for its effect, none for a pure one. A comma is one statement, which
     /// the seal splits. That of [`Builder::exp_rule`], or of the release.
     pub fn effect_rule(&mut self, mut value: J<'a>, ground: &mut impl Ground) -> Option<S<'a>> {
-        // `STRICT`: the lowering says it of a value it knows to be pure.
+        // `STRICT`: the lowering says it of a value it knows to be pure. Who puts
+        // an operand in the value later writes it again before this
+        // (`a_purity_is_written_again_before_an_effect_is_dropped`).
         if value.row.has(flag::STRICT) {
             self.drop_value(value, ground);
             return None;
@@ -249,7 +257,22 @@ impl<'a> Builder<'a> {
         otherwise: R::Run,
         ground: &mut impl Ground,
     ) -> Result<IfHead<'a, R::Run>, Undecided<'a, R::Run>> {
-        let (mut test, mut then, mut otherwise) = (test, runs.trim(self, then), runs.trim(self, otherwise));
+        let (then, otherwise) = (runs.trim(self, then), runs.trim(self, otherwise));
+        self.if_ends(runs, test, then, otherwise, None, ground)
+    }
+
+    /// [`Builder::if_head`] of two branches without empty blocks. `flags` holds
+    /// those of their statements, when they are known: a guard is made of one of
+    /// them without a look at it. One turn per `!` taken away.
+    fn if_ends<R: Runs<'a>>(
+        &mut self,
+        runs: &mut R,
+        mut test: J<'a>,
+        mut then: R::Run,
+        mut otherwise: R::Run,
+        flags: Option<u16>,
+        ground: &mut impl Ground,
+    ) -> Result<IfHead<'a, R::Run>, Undecided<'a, R::Run>> {
         loop {
             self.steps += 1;
             let (first, last) = (runs.last(self, then), runs.last(self, otherwise));
@@ -271,6 +294,7 @@ impl<'a> Builder<'a> {
                     std::mem::swap(&mut then, &mut otherwise);
                     continue;
                 }
+                // `PURE` is written again as the `STRICT` of `effect_rule`.
                 let statement = if test.row.has(flag::PURE) {
                     self.drop_value(test, ground);
                     self.block(List::EMPTY)
@@ -291,15 +315,24 @@ impl<'a> Builder<'a> {
                 } else {
                     let test = self.not_rule(test);
                     let guard = runs.take(self, otherwise);
-                    (self.if_(test, guard, List::EMPTY), then)
+                    (self.if_known(test, guard, List::EMPTY, flags), then)
                 }
             } else if leaves(first) {
                 let guard = runs.take(self, then);
-                (self.if_(test, guard, List::EMPTY), otherwise)
+                (self.if_known(test, guard, List::EMPTY, flags), otherwise)
             } else {
                 return Err((test, then, otherwise));
             };
             return Ok(IfHead { statement: Some(statement), tail });
+        }
+    }
+
+    /// [`Builder::if_`], with the flags of the statements of both lists when they
+    /// are known.
+    fn if_known(&mut self, test: J<'a>, then: List, otherwise: List, flags: Option<u16>) -> S<'a> {
+        match flags {
+            Some(flags) => self.if_with(test, then, otherwise, flags),
+            None => self.if_(test, then, otherwise),
         }
     }
 
@@ -324,12 +357,16 @@ impl<'a> Builder<'a> {
     /// J-S3 (`js_stmt_make.ml:240`, `if_`), its arms in order.
     ///
     /// One turn per `!` and per `if` that is joined with the one around it. A
-    /// turn compares two branches until they differ and looks for empty blocks: an
-    /// `if` that joins reads the statements of its branches again, as building it
-    /// did.
-    pub fn if_rule(&mut self, mut test: J<'a>, mut then: List, mut otherwise: List, ground: &mut impl Ground) -> S<'a> {
+    /// turn compares two branches until they differ, one of which goes when they do
+    /// not. The branches of an inner `if` are not looked at again otherwise: they
+    /// lost their empty blocks when it was made, and its row has their flags. So
+    /// `n` ifs that join around `m` statements cost `n + m`.
+    pub fn if_rule(&mut self, mut test: J<'a>, then: List, otherwise: List, ground: &mut impl Ground) -> S<'a> {
+        let [mut then, mut otherwise] = [then, otherwise].map(|list| self.trim(list));
+        // Those of the statements of both branches, once an inner `if` told them.
+        let mut flags = None;
         loop {
-            (test, then, otherwise) = match self.if_head(&mut Lists, test, then, otherwise, ground) {
+            (test, then, otherwise) = match self.if_ends(&mut Lists, test, then, otherwise, flags, ground) {
                 Ok(IfHead { statement: Some(statement), tail }) if tail.is_empty() => return statement,
                 Ok(IfHead { statement: Some(statement), tail }) => {
                     let mark = self.stage_mark();
@@ -366,7 +403,8 @@ impl<'a> Builder<'a> {
                 && let Some(shared) = self.shared_list(then, otherwise, [1, 0], ground)
             {
                 self.release_list(otherwise, |given| ground.released(given));
-                let (nested, lists) = self.take_if(then);
+                let (nested, lists, held) = self.take_if(then);
+                flags = Some(held);
                 let nested = if shared == 0 { self.not_rule(nested) } else { nested };
                 test = self.and_rule(test, nested, ground);
                 (then, otherwise) = (lists[1 - shared], lists[shared]);
@@ -377,14 +415,15 @@ impl<'a> Builder<'a> {
             if other == Some(Kind::If)
                 && let Some(shared) = self.shared_list(otherwise, then, [0, 1], ground)
             {
-                let (nested, lists) = self.take_if(otherwise);
+                let (nested, lists, held) = self.take_if(otherwise);
+                flags = Some(held | flags.unwrap_or_else(|| self.read_flags(then)));
                 self.release_list(lists[shared], |given| ground.released(given));
                 let nested = if shared == 1 { self.not_rule(nested) } else { nested };
                 test = self.or_rule(test, nested, ground);
                 otherwise = lists[1 - shared];
                 continue;
             }
-            return self.if_(test, then, otherwise);
+            return self.if_known(test, then, otherwise, flags);
         }
     }
 
@@ -402,13 +441,20 @@ impl<'a> Builder<'a> {
         written(then).zip(written(otherwise)).is_some_and(|(x, y)| ground.is_one_variable(x, y))
     }
 
-    /// The test and the two lists of the `if` that is alone in `list`. O(1).
-    fn take_if(&mut self, list: List) -> (J<'a>, [List; 2]) {
+    /// The test and the two lists of the `if` that is alone in `list`, and its
+    /// flags, which hold those of their statements. O(1). J-S3 made the `if`, or
+    /// what made it left no empty block in its lists.
+    fn take_if(&mut self, list: List) -> (J<'a>, [List; 2], u16) {
         let mut statement = self.take(list, 0);
         let lists = [0, 1].map(|index| self.take_body(&mut statement, index));
+        debug_assert!(
+            lists.iter().all(|list| (0..list.len()).all(|at| !self.is_empty_block(self.statement_at(*list, at)))),
+            "an `if` with an empty block in a branch"
+        );
+        let flags = statement.row.flags;
         let Statement::IfStatement(node) = statement.stmt else { unreachable!("an if") };
         let expr = node.unbox().test;
-        (J { row: self.row(&expr), expr }, lists)
+        (J { row: self.row(&expr), expr }, lists, flags)
     }
 
     /// The list of the `if` alone in `nested` that is `other`, `lists` asked in
@@ -423,7 +469,7 @@ impl<'a> Builder<'a> {
             if list.len() != other.len() {
                 return false;
             }
-            self.push_pairs(list, other, &mut statements);
+            statements.push(Lined(list, other));
             self.are_equal(&mut statements, &mut values, ground, &mut steps)
         });
         statements.clear();
@@ -432,25 +478,24 @@ impl<'a> Builder<'a> {
         found
     }
 
-    /// The statements of two lists, pair by pair, the first pair last.
-    fn push_pairs<'s>(&'s self, x: List, y: List, pairs: &mut Vec<(&'s Statement<'a>, &'s Statement<'a>)>) {
-        let count = x.len().min(y.len());
-        pairs.extend((0..count).rev().map(|index| (&self.statement_at(x, index).stmt, &self.statement_at(y, index).stmt)));
-    }
-
-    /// Whether the pairs of `statements` are equal as the rules compare them
+    /// Whether the pairs of lists of one length in `statements` are equal as the rules compare them
     /// (`js_analyzer.ml`, `eq_statement`): most statements are unequal to
     /// themselves. One step per pair, and [`Builder::equal`]'s; it stops at the
     /// first that differs.
     fn are_equal<'s>(
         &'s self,
-        statements: &mut Vec<(&'s Statement<'a>, &'s Statement<'a>)>,
+        statements: &mut Vec<Lined>,
         values: &mut Vec<(&'s Expression<'a>, &'s Expression<'a>)>,
         ground: &impl Ground,
         steps: &mut usize,
     ) -> bool {
-        while let Some(pair) = statements.pop() {
+        while let Some(Lined(x, y)) = statements.pop() {
+            if x.is_empty() {
+                continue;
+            }
             *steps += 1;
+            let pair = (&self.statement_at(x, 0).stmt, &self.statement_at(y, 0).stmt);
+            statements.push(Lined(x.part(1, x.len() - 1), y.part(1, y.len() - 1)));
             let same = match pair {
                 (Statement::ExpressionStatement(x), Statement::ExpressionStatement(y)) => {
                     self.is_one_value(&x.expression, &y.expression, ground, values, steps)
@@ -463,7 +508,7 @@ impl<'a> Builder<'a> {
                 (Statement::BreakStatement(x), Statement::BreakStatement(y)) => label(x) == label(y),
                 (x @ Statement::BlockStatement(_), y @ Statement::BlockStatement(_)) => {
                     let [x, y] = [x, y].map(|stmt| self.list_in(stmt, 0));
-                    self.push_pairs(x, y, statements);
+                    statements.push(Lined(x, y));
                     x.len() == y.len()
                 }
                 _ => false,
@@ -476,4 +521,4 @@ impl<'a> Builder<'a> {
     }
 }
 
-const _: () = assert!(std::mem::size_of::<(&Statement<'_>, &Statement<'_>)>() == 16);
+const _: () = assert!(std::mem::size_of::<Lined>() == 16 && std::mem::align_of::<Lined>() == 8);

@@ -458,7 +458,7 @@ pub(crate) struct Options<'a> {
     /// (`State::registered_modules`).
     pub registered: &'a [crate::js_ir::ModuleId],
     /// What the passes before the lowering know of each identifier, for the
-    /// arity of a callee (`State::ask_for_callee`).
+    /// arity of a callee (`State::callee_arity`).
     pub ident_tbl: Option<&'a crate::lambda::lam_stats::IdentTable>,
     /// The modules the source names (`required_modules`,
     /// compiler/core/lam_compile_main.ml:257-268).
@@ -510,10 +510,8 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     tail_assignments: Vec<B::S>,
     tail_name: String,
     call_reversed: Vec<NodeId>,
-    call_arities: Vec<i32>,
     /// A module/member pair has no canonical dense handle; individual component handles do not index their sparse Cartesian product.
-    call_arity_index: std::collections::HashMap<(crate::bir::ImportId, crate::bir::StrId), Option<call::AritySpan>>,
-    eta_arguments: Vec<B::E>,
+    call_arity_index: std::collections::HashMap<(crate::bir::ImportId, crate::bir::StrId), Option<i32>>,
     /// The storage of the naming log's replay (`replay_names`).
     names: names::Storage<B>,
     calls: Vec<Option<call::Plan>>,
@@ -578,9 +576,10 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     asked_modules: usize,
     /// What the passes know of each identifier (`Options::ident_tbl`).
     ident_tbl: Option<&'a crate::lambda::lam_stats::IdentTable>,
-    /// The arity of each callee that is neither a variable, a call nor an
-    /// export (`ask_for_callee`). Hashed because almost no unit has one: a
-    /// dense table would cost every unit a row per node.
+    /// The arity of each callee that is neither a variable nor a member: a
+    /// call, a function or a branch (`State::callee_arity`). Hashed because
+    /// almost no unit has one: a dense table would cost every unit a row per
+    /// node.
     callee_arities: std::collections::HashMap<NodeId, crate::lambda::lam_arity::Arity>,
     callee_modules: Vec<crate::bir::ImportId>,
     import_storage: import::Storage,
@@ -741,7 +740,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             keep_unsealed: false,
             tail_arguments: 0, tail_parameters: 0, tail_sort_comparisons: 0, tail_body_statements: 0,
             tail_frames: Vec::new(), tail_functions: Vec::new(), tail_copies: Vec::new(),
-            tail_assignments: Vec::new(), tail_name: String::new(), call_reversed: Vec::new(), call_arities: Vec::new(), call_arity_index: Default::default(), eta_arguments: Vec::new(), calls: Vec::new(), tail_order: Vec::new(),
+            tail_assignments: Vec::new(), tail_name: String::new(), call_reversed: Vec::new(), call_arity_index: Default::default(), calls: Vec::new(), tail_order: Vec::new(),
             rec_members: Vec::new(), rec_steps: 0,
             switch_facts: vec![switch::Facts::default(); input.arena.nodes.len()],
             switches: Vec::new(), variants: Vec::new(), named_metadata, switch_spelling: String::new(), untagged: Vec::new(), untagged_storage, untagged_dispatch, switch_work: Vec::new(), switch_pairs: Vec::new(),

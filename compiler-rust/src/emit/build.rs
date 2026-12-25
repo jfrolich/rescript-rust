@@ -14,7 +14,7 @@ use super::{Unsupported, walk};
 use crate::name::Name;
 use crate::js_ir::arena::{CallId, Clause, Expr, ExprKind, ExprList, FunId, JsArena, JsxId, PropList, PropName, RestId, Stmt, StmtKind, StmtList, StrId, TagId};
 use crate::js_ir::op::{BinOp, MutableFlag};
-use crate::js_ir::{CallArity, CallKind, printer};
+use crate::js_ir::{CallKind, printer};
 use crate::lambda::TagInfo;
 
 type Result<T> = std::result::Result<T, Unsupported>;
@@ -124,7 +124,7 @@ impl Unit for Printed<'_, '_> {
     }
     fn is_full_call(&self, info: u32) -> bool {
         let info = self.a.call_info(self.facts.calls[info as usize]);
-        matches!(info.kind, CallKind::MlCall | CallKind::BuiltinRuntime) && info.arity == CallArity::Full
+        matches!(info.kind, CallKind::MlCall | CallKind::BuiltinRuntime)
     }
     fn this(&self, header: u32) -> Option<u32> {
         self.facts.functions[header as usize].this
