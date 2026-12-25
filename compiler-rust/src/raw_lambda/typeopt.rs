@@ -258,7 +258,7 @@ pub(crate) fn type_cannot_contain_undefined_no_env(ctx: &TypeContext, ty: TypeEx
 /// single-constructor variant, continue with the field type applied to the
 /// arguments; stop at any other type, and give up (`None`) on an abstract
 /// type or when the fuel runs out.
-fn get_unboxed_type_representation(
+pub(crate) fn get_unboxed_type_representation(
     ctx: &TypeContext,
     env: &Env,
     ty: TypeExprRef,

@@ -130,3 +130,4 @@ tests/js_output_parity/fixtures/float_sums.res
 tests/js_output_parity/fixtures/call_arity	
 tests/js_output_parity/fixtures/field_read_twice.res	
 tests/js_output_parity/fixtures/undefined_tag_with_payload.res	
+tests/js_output_parity/fixtures/compare_unboxed_content.res	
