@@ -23100,7 +23100,13 @@ impl Env {
                         visiting.remove(path);
                         return result;
                     }
-                    if let Some(pers) = pers_env.as_mut() {
+                    // env.ml:865-882: only a persistent identifier names a
+                    // unit. One that a unit binds may have a unit's name
+                    // (`module A` in unit `A`).
+                    if let Some(pers) = pers_env
+                        .as_mut()
+                        .filter(|_| id.is_persistent() || id.stamp() == 0)
+                    {
                         // OCaml compiler/ml/env.ml:1435-1446 `scrape_alias`
                         // resolves Mty_alias through `find_module`; for
                         // persistent Pidents, env.ml:872-875 returns an
