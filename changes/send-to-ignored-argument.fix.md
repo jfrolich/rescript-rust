@@ -1,0 +1,1 @@
+- Accept a `@send` external whose arguments are all `@ignore`: the first is still the object, as in the OCaml compiler.
