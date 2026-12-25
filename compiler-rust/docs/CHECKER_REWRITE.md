@@ -16006,7 +16006,23 @@ The decisions start at 140, so that R5b-5 and R5b-6 can count on from 109.
      `t`, its declaration, and its argument alone is copied, together with the parameters of that expansion, which are bound to the arguments of the instance as
      `subst` binds them (ctype.ml:1121-1132). That holds for a parameter written twice, for one a `constraint` gives a structure, and for abbreviations in between
      (`Checker::tag_of_use`). The instances are made one by their arguments, those the expansion has: `t<int>` and `t<string>` are one type when
-     `t<'a> = [#p(int)]`; with a constrained parameter they are expanded (`Checker::unify_uses`). A generic row that is written without a name is still copied a case.
+     `t<'a> = [#p(int)]`; with a constrained parameter they are expanded (`Checker::unify_uses`).
+     Two shapes still cost n tags for each of n cases, where the tags have arguments. Steps at 100 and at 1,000 tags, and those of a type with a name:
+
+     | Matched type | 100 | 1,000 | Why it stays |
+     |---|---:|---:|---|
+     | a generic row without a name | 83,199 | 7,125,869 | each case needs an instance of its own, and there is no declaration to find the tag in; somebody wrote all n tags out |
+     | `t<..>` with a `constraint` on a parameter | 101,052 | 8,202,121 | the parts of the argument are variables of the declaration too, so equal arguments do not say equal instances: they are expanded |
+     | `t<'b>` | 12,720 | 123,220 | |
+
+     **Rows made from source for the first time.** What earlier slices tested on rows built by hand, and what of it a program reaches now:
+     - two variants over one row variable, in every copy (8.14): `r6b_tests::JOINED`, `GIVEN_BACK`, the same through two other units, and the generated matches;
+     - a row copied fixed, matched and unmatched (decision 47): by the polymorphic fields of `JOINED` and by `FIXED`. A row `reify` fixes needs a GADT: hand-made until R6c;
+     - `instance_partial`: the programs of 8.14, by `programs_of_the_partial_instance_have_todays_types`;
+     - cells of an object's fields and references of a published row: `USES`, `rows_of_other_units_have_todays_types`;
+     - `mcomp` of rows and objects, and a row in a set of instances: hand-made until R6c;
+     - `moregen` and `eqtype` of rows, as an interface asks: hand-made and generated graphs only, until interfaces are compared (R6d);
+     - the merge of types that hold a universal variable (PR#6744, `split_univars`): no program is known here that reaches it; hand-made only.
 148. **`check_absent_variant`** (2390-2419) runs with the delayed checks, before `check_unused` of its match. It is an ERROR, not a warning, and it is
     what refuses a tag that a later use of the scrutinee has excluded. So a match with tags is
     always delayed, a single one too.
