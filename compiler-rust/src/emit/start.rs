@@ -1,17 +1,66 @@
 //! Where a node of the finished file begins, from the first token
 //! `oxc_codegen` maps (THREE_TREES 11.4, "T6y").
 //!
-//! A located node holds its row of [`Spans`] as its span. `oxc_codegen` writes
+//! A located node holds its position as its span (`sourcemap::holding`), and a
+//! token gets a row of [`Spans`]. `oxc_codegen` writes
 //! no mapping for a call, a member read or a binary expression: such a node
 //! begins where its first part does, or some parentheses before it. [`place`]
 //! gives the position of each of them to the first token in it, with the bytes
 //! between the two. It runs after the seal, and with a source map only.
 use super::builder::{Builder, Kind, var};
-use super::sourcemap::Spans;
+use super::sourcemap::{Spans, held};
+use crate::lambda::LamLoc;
 use oxc_ast::ast::*;
-use oxc_span::{SPAN, Span};
+use oxc_span::{GetSpanMut, SPAN, Span};
 use oxc_syntax::operator::LogicalOperator;
 use oxc_syntax::precedence::{GetPrecedence, Precedence};
+
+/// The literals and `this`: a token of their own, and no part.
+macro_rules! literal {
+    () => {
+        Expression::BooleanLiteral(_)
+            | Expression::NullLiteral(_)
+            | Expression::NumericLiteral(_)
+            | Expression::BigIntLiteral(_)
+            | Expression::RegExpLiteral(_)
+            | Expression::StringLiteral(_)
+            | Expression::ThisExpression(_)
+    };
+}
+/// What no constructor of the builder makes. In the parsed text of a JSON
+/// literal it holds no position (`NoSpans`).
+macro_rules! parsed {
+    () => {
+        Expression::Super(_)
+            | Expression::ChainExpression(_)
+            | Expression::ClassExpression(_)
+            | Expression::ImportExpression(_)
+            | Expression::ImportMeta(_)
+            | Expression::NewTarget(_)
+            | Expression::PrivateFieldExpression(_)
+            | Expression::PrivateInExpression(_)
+            | Expression::YieldExpression(_)
+            | Expression::TSAsExpression(_)
+            | Expression::TSSatisfiesExpression(_)
+            | Expression::TSTypeAssertion(_)
+            | Expression::TSNonNullExpression(_)
+            | Expression::TSInstantiationExpression(_)
+            | Expression::V8IntrinsicExpression(_)
+    };
+}
+/// A target that is no read of a member: the token of it is its own.
+macro_rules! name_target {
+    () => {
+        AssignmentTarget::AssignmentTargetIdentifier(_)
+            | AssignmentTarget::ArrayAssignmentTarget(_)
+            | AssignmentTarget::ObjectAssignmentTarget(_)
+            | AssignmentTarget::PrivateFieldExpression(_)
+            | AssignmentTarget::TSAsExpression(_)
+            | AssignmentTarget::TSSatisfiesExpression(_)
+            | AssignmentTarget::TSNonNullExpression(_)
+            | AssignmentTarget::TSTypeAssertion(_)
+    };
+}
 
 /// The operator an expression is the left operand of (`BinaryExpressionVisitor`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,7 +179,7 @@ pub fn step<'s, 'a>(expr: &'s Expression<'a>, place: Place) -> (u32, Option<(&'s
             let object = match &e.left {
                 AssignmentTarget::StaticMemberExpression(target) => &target.object,
                 AssignmentTarget::ComputedMemberExpression(target) => &target.object,
-                _ => return own(wrap),
+                name_target!() => return own(wrap),
             };
             (
                 u32::from(wrap),
@@ -141,26 +190,38 @@ pub fn step<'s, 'a>(expr: &'s Expression<'a>, place: Place) -> (u32, Option<(&'s
         Expression::UnaryExpression(e) => own(precedence >= e.precedence()),
         Expression::AwaitExpression(e) => own(precedence >= e.precedence()),
         Expression::NewExpression(e) => own(precedence >= e.precedence() || e.pure && precedence >= Precedence::Postfix),
-        Expression::StringLiteral(_) => own(place.directive),
-        _ => own(false),
+        Expression::StringLiteral(_) if place.directive => own(true),
+        literal!() | parsed!() => own(false),
+        Expression::Identifier(_)
+        | Expression::ArrayExpression(_)
+        | Expression::TemplateLiteral(_)
+        | Expression::JSXElement(_)
+        | Expression::JSXFragment(_) => own(false),
     }
 }
 
 /// Give the positions of the statements of `program` to the tokens
 /// `oxc_codegen` maps. One step per node; the walk recurses on the nesting of
-/// the tree, as `oxc_codegen` does after it.
-pub(super) fn place<'a>(program: &mut Program<'a>, spans: &Spans, builder: &Builder<'a>) {
+/// the tree, as `oxc_codegen` does after it. Allocates the rows, and room for
+/// the longest chain of nodes that begin with one token.
+pub(super) fn place<'a>(program: &mut Program<'a>, spans: &mut Spans, builder: &Builder<'a>) {
+    placed(program, spans, builder);
+    #[cfg(test)]
+    oxc_ast_visit::VisitMut::visit_program(&mut tests::NoneHeld, program);
+}
+
+pub(super) fn placed<'a>(program: &mut Program<'a>, spans: &mut Spans, builder: &Builder<'a>) {
     Walk { spans, builder, chain: Vec::new() }.statements(&mut program.body);
 }
 
 struct Walk<'s, 'a> {
-    spans: &'s Spans,
+    spans: &'s mut Spans,
     /// What a node is to the lowering.
     builder: &'s Builder<'a>,
     /// The located nodes around the one that is read that begin with it, from
-    /// the outermost: the span of each, and the columns from the start of the
-    /// chain to its position. Chains that are not finished lie below.
-    chain: Vec<(Span, i32)>,
+    /// the outermost: the position of each, and the columns from the start
+    /// of the chain to it. Chains that are not finished lie below.
+    chain: Vec<(LamLoc, i32)>,
 }
 
 /// The bytes of `/* @__PURE__ */ `.
@@ -175,28 +236,36 @@ impl<'a> Walk<'_, 'a> {
 
     /// `expr`, printed at `place`, and what is in it.
     fn at(&mut self, expr: &mut Expression<'a>, place: Place) {
-        self.first(expr, place, SPAN);
+        self.first(expr, place, None);
     }
 
     fn value(&mut self, expr: &mut Expression<'a>, precedence: Precedence) {
         self.at(expr, Place::at(precedence));
     }
 
-    /// The same, where the row `around` begins too. The parts that are not
-    /// first are read on the way, each as a chain of its own.
-    fn first(&mut self, expr: &mut Expression<'a>, place: Place, around: Span) {
-        let base = self.chain.len();
-        if around != SPAN {
-            self.chain.push((around, 0));
+    /// A token with a span of its own, where the node that holds a position in
+    /// `span` begins. O(1).
+    fn token(&mut self, span: &mut Span) {
+        if let Some(loc) = held(*span) {
+            *span = self.spans.row([(loc, 0)]);
         }
+    }
+
+    /// The same, where the position `around` is too. The parts that are not
+    /// first are read on the way, each as a chain of its own.
+    fn first(&mut self, expr: &mut Expression<'a>, place: Place, around: Option<LamLoc>) {
+        let base = self.chain.len();
+        self.chain.extend(around.map(|loc| (loc, 0)));
         let (mut expr, mut place, mut before) = (expr, place, 0);
         loop {
+            #[cfg(test)]
+            {
+                self.spans.steps += 1;
+            }
             let (bytes, next) = step(expr, place);
             let bytes = bytes as i32;
             let next = next.map(|(_, place)| place);
-            let node = located(expr);
-            let span = std::mem::replace(node, SPAN);
-            if span != SPAN {
+            if let Some(loc) = held(std::mem::replace(expr.span_mut(), SPAN)) {
                 let own = match &*expr {
                     // The `(` of its parameters is its own.
                     Expression::ArrowFunctionExpression(e) if !e.r#async => i32::from(place.precedence >= Precedence::Assign || e.pife),
@@ -208,32 +277,57 @@ impl<'a> Walk<'_, 'a> {
                     // level (js_dump.ml:1012), and not from the statement.
                     Expression::ObjectExpression(_) if place.precedence > Precedence::Comma => 0,
                     Expression::ObjectExpression(_) | Expression::FunctionExpression(_) | Expression::ArrowFunctionExpression(_) => bytes,
-                    _ => 0,
+                    literal!() | parsed!() => 0,
+                    Expression::ParenthesizedExpression(_)
+                    | Expression::StaticMemberExpression(_)
+                    | Expression::ComputedMemberExpression(_)
+                    | Expression::TaggedTemplateExpression(_)
+                    | Expression::CallExpression(_)
+                    | Expression::BinaryExpression(_)
+                    | Expression::LogicalExpression(_)
+                    | Expression::ConditionalExpression(_)
+                    | Expression::SequenceExpression(_)
+                    | Expression::AssignmentExpression(_)
+                    | Expression::NewExpression(_)
+                    | Expression::UnaryExpression(_)
+                    | Expression::UpdateExpression(_)
+                    | Expression::AwaitExpression(_)
+                    | Expression::ArrayExpression(_)
+                    | Expression::TemplateLiteral(_)
+                    | Expression::JSXElement(_)
+                    | Expression::JSXFragment(_) => 0,
                 };
-                self.chain.push((span, before + own));
+                self.chain.push((loc, before + own));
             }
             before += bytes;
             if let Expression::AssignmentExpression(e) = &mut *expr {
-                let target = std::mem::replace(oxc_span::GetSpanMut::span_mut(&mut e.left), SPAN);
-                if target != SPAN {
-                    self.chain.push((target, before));
-                }
+                let target = std::mem::replace(e.left.span_mut(), SPAN);
+                self.chain.extend(held(target).map(|loc| (loc, before)));
             }
             let Some(inner) = next else {
                 // The token of the leaf has all that begins with it.
                 if self.chain.len() > base {
-                    *token(expr) = self.spans.join(&self.chain[base..], before);
-                    self.chain.truncate(base);
+                    *token(expr) = self.spans.row(
+                        self.chain
+                            .drain(base..)
+                            .map(|(loc, start)| (loc, before - start)),
+                    );
                 }
                 self.parts(expr);
                 return;
             };
-            (expr, place) = (self.rest(expr, place), inner);
+            // Inside parentheses an `in` needs none.
+            (expr, place) = (self.rest(expr, place.forbid_in && bytes == 0), inner);
         }
     }
 
-    /// The first part of `expr`, after a visit of the others.
-    fn rest<'e>(&mut self, expr: &'e mut Expression<'a>, place: Place) -> &'e mut Expression<'a> {
+    /// The first part of `expr`, after a visit of the others, which `forbid_in`
+    /// is for too.
+    fn rest<'e>(
+        &mut self,
+        expr: &'e mut Expression<'a>,
+        forbid_in: bool,
+    ) -> &'e mut Expression<'a> {
         match expr {
             Expression::ParenthesizedExpression(e) => &mut e.expression,
             Expression::StaticMemberExpression(e) => &mut e.object,
@@ -255,24 +349,27 @@ impl<'a> Walk<'_, 'a> {
             Expression::BinaryExpression(e) => {
                 let e = &mut **e;
                 let own = e.operator.precedence();
-                let wrap = step_wraps(e.operator == BinaryOperator::In && place.forbid_in, place, own);
                 let right = if own.is_right_associative() { e.operator.lower_precedence() } else { own };
-                self.at(&mut e.right, Place { forbid_in: place.forbid_in && !wrap, ..Place::at(right) });
+                self.at(&mut e.right, Place { forbid_in, ..Place::at(right) });
                 &mut e.left
             }
             Expression::LogicalExpression(e) => {
                 let e = &mut **e;
                 let own = e.operator.precedence();
-                let wrap = step_wraps(false, place, own);
                 let right = if e.operator == LogicalOperator::Coalesce { Place::right_of_coalesce(&e.right) } else { Place::at(own) };
-                self.at(&mut e.right, Place { forbid_in: place.forbid_in && !wrap, ..right });
+                self.at(&mut e.right, Place { forbid_in, ..right });
                 &mut e.left
             }
             Expression::ConditionalExpression(e) => {
                 let e = &mut **e;
-                let wrap = place.precedence >= Precedence::Conditional;
                 self.value(&mut e.consequent, Precedence::Yield);
-                self.at(&mut e.alternate, Place { forbid_in: place.forbid_in && !wrap, ..Place::at(Precedence::Yield) });
+                self.at(
+                    &mut e.alternate,
+                    Place {
+                        forbid_in,
+                        ..Place::at(Precedence::Yield)
+                    },
+                );
                 &mut e.test
             }
             Expression::SequenceExpression(e) => {
@@ -291,10 +388,22 @@ impl<'a> Walk<'_, 'a> {
                         self.value(&mut target.expression, Precedence::Lowest);
                         &mut target.object
                     }
-                    _ => unreachable!("a target with a token of its own"),
+                    name_target!() => unreachable!("a target with a token of its own"),
                 }
             }
-            _ => unreachable!("an expression without a first part"),
+            literal!()
+            | parsed!()
+            | Expression::Identifier(_)
+            | Expression::FunctionExpression(_)
+            | Expression::ObjectExpression(_)
+            | Expression::ArrayExpression(_)
+            | Expression::NewExpression(_)
+            | Expression::UnaryExpression(_)
+            | Expression::UpdateExpression(_)
+            | Expression::AwaitExpression(_)
+            | Expression::TemplateLiteral(_)
+            | Expression::JSXElement(_)
+            | Expression::JSXFragment(_) => unreachable!("an expression without a first part"),
         }
     }
 
@@ -333,7 +442,7 @@ impl<'a> Walk<'_, 'a> {
                             if matches!(row.kind, Kind::Var | Kind::Qualified)
                                 && row.aux & var::LOCATED == 0
                             {
-                                *located(&mut property.value) = SPAN;
+                                *property.value.span_mut() = SPAN;
                             }
                             self.value(&mut property.value, Precedence::Comma);
                         }
@@ -356,7 +465,18 @@ impl<'a> Walk<'_, 'a> {
             Expression::TemplateLiteral(e) => e.expressions.iter_mut().for_each(|value| self.value(value, Precedence::Lowest)),
             Expression::JSXElement(e) => self.element(e),
             Expression::JSXFragment(e) => self.children(&mut e.children),
-            _ => {}
+            // The counter of a range loop.
+            Expression::UpdateExpression(e) => self.token(e.argument.span_mut()),
+            literal!() | parsed!() | Expression::Identifier(_) => {}
+            // Their first part is read, with what stands beside it.
+            Expression::ParenthesizedExpression(_)
+            | Expression::StaticMemberExpression(_)
+            | Expression::ComputedMemberExpression(_)
+            | Expression::TaggedTemplateExpression(_)
+            | Expression::BinaryExpression(_)
+            | Expression::LogicalExpression(_)
+            | Expression::ConditionalExpression(_)
+            | Expression::SequenceExpression(_) => unreachable!("an expression with a first part"),
         }
     }
 
@@ -367,10 +487,8 @@ impl<'a> Walk<'_, 'a> {
         while let Expression::ParenthesizedExpression(node) = operand {
             operand = &mut node.expression;
         }
-        let span = *located(operand);
-        if span != SPAN {
-            spread.span = self.spans.again(span);
-        }
+        spread.span = *operand.span_mut();
+        self.token(&mut spread.span);
         self.value(&mut spread.argument, Precedence::Comma);
     }
 
@@ -384,11 +502,17 @@ impl<'a> Walk<'_, 'a> {
     }
 
     fn element(&mut self, element: &mut JSXElement<'a>) {
-        if let Some(closing) = &mut element.closing_element
-            && let Some(name) = first_name(&mut closing.name)
-            && name.span != SPAN
+        let closing = element
+            .closing_element
+            .as_mut()
+            .map(|closing| &mut closing.name);
+        for name in [Some(&mut element.opening_element.name), closing]
+            .into_iter()
+            .flatten()
         {
-            name.span = self.spans.again(name.span);
+            if let Some(name) = first_name(name) {
+                self.token(&mut name.span);
+            }
         }
         for attribute in &mut element.opening_element.attributes {
             match attribute {
@@ -397,7 +521,7 @@ impl<'a> Walk<'_, 'a> {
                     Some(JSXAttributeValue::ExpressionContainer(container)) => self.container(container),
                     Some(JSXAttributeValue::Element(element)) => self.nested(element),
                     Some(JSXAttributeValue::Fragment(fragment)) => self.nested_fragment(fragment),
-                    _ => {}
+                    Some(JSXAttributeValue::StringLiteral(_)) | None => {}
                 },
             }
         }
@@ -413,11 +537,13 @@ impl<'a> Walk<'_, 'a> {
     /// An element is mapped by its opening tag.
     fn nested(&mut self, element: &mut JSXElement<'a>) {
         element.opening_element.span = std::mem::replace(&mut element.span, SPAN);
+        self.token(&mut element.opening_element.span);
         self.element(element);
     }
 
     fn nested_fragment(&mut self, fragment: &mut JSXFragment<'a>) {
         fragment.opening_fragment.span = std::mem::replace(&mut fragment.span, SPAN);
+        self.token(&mut fragment.opening_fragment.span);
         self.children(&mut fragment.children);
     }
 
@@ -445,12 +571,19 @@ impl<'a> Walk<'_, 'a> {
     /// own but that of an expression.
     fn statement(&mut self, stmt: &mut Statement<'a>, first: bool) {
         use Precedence::Lowest;
+        #[cfg(test)]
+        {
+            self.spans.steps += 1;
+        }
+        if !matches!(stmt, Statement::ExpressionStatement(_)) {
+            self.token(stmt.span_mut());
+        }
         match stmt {
             Statement::ExpressionStatement(s) => {
                 let s = &mut **s;
-                let around = std::mem::replace(&mut s.span, SPAN);
+                let around = held(std::mem::replace(&mut s.span, SPAN));
                 if self.builder.prints_comment(&s.expression) {
-                    *located(&mut s.expression) = SPAN;
+                    *s.expression.span_mut() = SPAN;
                 }
                 self.first(
                     &mut s.expression,
@@ -486,9 +619,10 @@ impl<'a> Walk<'_, 'a> {
             Statement::LabeledStatement(s) => {
                 let s = &mut **s;
                 // The position is before the label.
-                let span = std::mem::replace(oxc_span::GetSpanMut::span_mut(&mut s.body), SPAN);
+                let span = std::mem::replace(s.body.span_mut(), SPAN);
                 if span != SPAN {
                     s.span = span;
+                    self.token(&mut s.span);
                 }
                 self.statement(&mut s.body, false);
             }
@@ -517,7 +651,7 @@ impl<'a> Walk<'_, 'a> {
                 self.value(&mut s.discriminant, Lowest);
                 for case in &mut s.cases {
                     // A clause has its position at the value (js_dump.ml:521).
-                    let around = std::mem::replace(&mut case.span, SPAN);
+                    let around = held(std::mem::replace(&mut case.span, SPAN));
                     if let Some(test) = &mut case.test {
                         self.first(test, Place::at(Lowest), around);
                     }
@@ -536,22 +670,41 @@ impl<'a> Walk<'_, 'a> {
                     self.block(finalizer);
                 }
             }
-            _ => {}
+            Statement::BreakStatement(_)
+            | Statement::ContinueStatement(_)
+            | Statement::DebuggerStatement(_)
+            | Statement::EmptyStatement(_) => {}
+            // The imports and exports of the file: names only.
+            Statement::ImportDeclaration(_) | Statement::ExportNamedDeclaration(_) => {}
+            Statement::DoWhileStatement(_)
+            | Statement::ForInStatement(_)
+            | Statement::WithStatement(_)
+            | Statement::ClassDeclaration(_)
+            | Statement::ExportAllDeclaration(_)
+            | Statement::ExportDefaultDeclaration(_)
+            | Statement::ExportDeclaration(_)
+            | Statement::ExportFromDeclaration(_)
+            | Statement::TSTypeAliasDeclaration(_)
+            | Statement::TSInterfaceDeclaration(_)
+            | Statement::TSEnumDeclaration(_)
+            | Statement::TSExternalModuleDeclaration(_)
+            | Statement::TSNamespaceDeclaration(_)
+            | Statement::TSGlobalDeclaration(_)
+            | Statement::TSImportEqualsDeclaration(_)
+            | Statement::TSExportAssignment(_)
+            | Statement::TSNamespaceExportDeclaration(_) => {
+                unreachable!("a statement no constructor of the builder makes")
+            }
         }
     }
 
     /// A string that begins a block is no directive.
     fn block(&mut self, block: &mut BlockStatement<'a>) {
+        self.token(&mut block.span);
         for stmt in &mut block.body {
             self.statement(stmt, false);
         }
     }
-}
-
-/// Whether a binary or logical expression of precedence `own` is written in
-/// parentheses because of `by_in` or of its place: what [`step`] says of it.
-fn step_wraps(by_in: bool, place: Place, own: Precedence) -> bool {
-    by_in || place.precedence >= own
 }
 
 /// The variable the name of an element begins with. One step per member.
@@ -559,7 +712,9 @@ fn first_name<'e, 'a>(name: &'e mut JSXElementName<'a>) -> Option<&'e mut Identi
     let mut member = match name {
         JSXElementName::IdentifierReference(name) => return Some(name),
         JSXElementName::MemberExpression(member) => member,
-        _ => return None,
+        JSXElementName::Identifier(_)
+        | JSXElementName::NamespacedName(_)
+        | JSXElementName::ThisExpression(_) => return None,
     };
     loop {
         match &mut member.object {
@@ -570,19 +725,14 @@ fn first_name<'e, 'a>(name: &'e mut JSXElementName<'a>) -> Option<&'e mut Identi
     }
 }
 
-/// Where the position of a node is until it is given to its token. O(1).
-fn located<'e>(expr: &'e mut Expression<'_>) -> &'e mut Span {
-    oxc_span::GetSpanMut::span_mut(expr)
-}
-
-/// The span `oxc_codegen` reads for the first token of an expression that has
-/// one. O(1).
+/// The span `oxc_codegen` reads for the first token of an expression without a
+/// first part ([`step`]): its own but for these. O(1).
 fn token<'e>(expr: &'e mut Expression<'_>) -> &'e mut Span {
     match expr {
         Expression::JSXElement(e) => &mut e.opening_element.span,
         Expression::JSXFragment(e) => &mut e.opening_fragment.span,
         // The name written is mapped at the same column, and stays.
-        Expression::AssignmentExpression(e) => oxc_span::GetSpanMut::span_mut(&mut e.left),
+        Expression::AssignmentExpression(e) => e.left.span_mut(),
         Expression::ArrowFunctionExpression(e) if !e.r#async => {
             let e = &mut **e;
             match (e.params.items.first_mut(), &mut e.body) {
@@ -591,7 +741,27 @@ fn token<'e>(expr: &'e mut Expression<'_>) -> &'e mut Span {
                 (None, _) => unreachable!("the value of an arrow without parameters is its first part"),
             }
         }
-        _ => located(expr),
+        literal!()
+        | parsed!()
+        | Expression::Identifier(_)
+        | Expression::ArrowFunctionExpression(_)
+        | Expression::FunctionExpression(_)
+        | Expression::ObjectExpression(_)
+        | Expression::ArrayExpression(_)
+        | Expression::CallExpression(_)
+        | Expression::NewExpression(_)
+        | Expression::UnaryExpression(_)
+        | Expression::UpdateExpression(_)
+        | Expression::AwaitExpression(_)
+        | Expression::TemplateLiteral(_) => expr.span_mut(),
+        Expression::ParenthesizedExpression(_)
+        | Expression::StaticMemberExpression(_)
+        | Expression::ComputedMemberExpression(_)
+        | Expression::TaggedTemplateExpression(_)
+        | Expression::BinaryExpression(_)
+        | Expression::LogicalExpression(_)
+        | Expression::ConditionalExpression(_)
+        | Expression::SequenceExpression(_) => unreachable!("an expression with a first part"),
     }
 }
 
@@ -602,6 +772,14 @@ mod tests {
     use oxc_codegen::{Codegen, CodegenOptions};
     use oxc_parser::Parser;
     use oxc_span::SourceType;
+
+    /// No node holds a position once all are placed.
+    pub(super) struct NoneHeld;
+    impl oxc_ast_visit::VisitMut<'_> for NoneHeld {
+        fn visit_span(&mut self, span: &mut Span) {
+            assert_eq!(held(*span), None, "a position was given to no token");
+        }
+    }
 
     /// Texts with a hole `Q` for what stands first in them.
     const KINDS: &[&str] = &[

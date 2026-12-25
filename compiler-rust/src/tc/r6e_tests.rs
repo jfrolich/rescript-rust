@@ -129,8 +129,7 @@ fn todays_places(warnings: &str) -> Vec<String> {
 }
 
 /// Warning 103 of a redundant `@string`, which the frontend finds, where OCaml
-/// has it. Its argument is a polymorphic variant, a type that still declines;
-/// the row is there before.
+/// has it. Its argument is a polymorphic variant.
 #[test]
 fn a_warning_of_the_frontend_is_kept() {
     for (text, column) in [
@@ -146,10 +145,7 @@ fn a_warning_of_the_frontend_is_kept() {
         let mut side = NewSide::new();
         let (arena, file) = resolved(text, false);
         let walked = side.worker.walk(&file.unit(&arena), &mut side.units);
-        assert!(
-            matches!(walked, Err(Stop::Declined(Declined::PolyVariantType))),
-            "{walked:?}"
-        );
+        assert!(walked.is_ok(), "{walked:?}");
         let rows = side.worker.scopes.warnings.iter();
         let columns: Vec<_> = rows
             .filter(|row| row.kind == WarningKind::External)
