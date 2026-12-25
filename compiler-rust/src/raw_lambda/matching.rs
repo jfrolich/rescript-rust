@@ -8302,19 +8302,20 @@ enum Stop {
 
 /// Compile a match with `compile`, as `partial` says; as a partial one when it
 /// was taken for total and has an exit without a target. `compile` runs twice
-/// only for a match OCaml does not compile.
+/// only for a match OCaml does not compile. Returns what the last run was for
+/// beside its result.
 fn compile_as(
     partial: Partial,
     mut compile: impl FnMut(Partial) -> Result<RawLambda, Stop>,
-) -> Result<RawLambda, Stop> {
+) -> (Result<RawLambda, Stop>, Partial) {
     #[cfg(test)]
     let mut compile = |partial| {
         COMPILES.set(COMPILES.get() + 1);
         compile(partial)
     };
     match (compile(partial), partial) {
-        (Err(Stop::NoExit), Partial::Total) => compile(Partial::Partial),
-        (result, _) => result,
+        (Err(Stop::NoExit), Partial::Total) => (compile(Partial::Partial), Partial::Partial),
+        result => result,
     }
 }
 
@@ -9472,7 +9473,7 @@ pub fn compile_matching<'p, B: RawLambdaBuilder>(
             }
         })
     });
-    match (compiled, partial) {
+    match compiled {
         (Ok(lambda), _) => lambda,
         // Shouldn't happen for Total matches, but handle gracefully by
         // returning a unit value as placeholder.
@@ -10055,6 +10056,7 @@ pub fn for_multiple_match<'p, B: RawLambdaBuilder>(
             next_raise_count,
         )
     })
+    .0
     .unwrap_or_else(|stop| panic!("for_multiple_match: {stop:?}"));
     v_paraml
         .into_iter()
