@@ -87,9 +87,10 @@ pub(in crate::emit) struct Pool {
 
 /// The first id of a variable that is a copy of `id - COPIES`.
 const COPIES: u32 = 50;
-/// The variables of the globals `a` and `b`.
-const GLOBAL_A: u32 = 42;
-const GLOBAL_B: u32 = 43;
+/// The variable of the global `a` or `b`, which prints as `v42` or `v43`.
+fn global(name: &str) -> u32 {
+    if name == "a" { 42 } else { 43 }
+}
 
 impl Ground for Pool {
     fn text(&self, id: u32) -> &str {
@@ -154,12 +155,7 @@ impl Fresh for Pool {
 struct Names(Vec<String>);
 impl Names {
     fn new() -> Self {
-        let name = |i| match i % COPIES {
-            GLOBAL_A => "a".into(),
-            GLOBAL_B => "b".into(),
-            i => format!("v{i}"),
-        };
-        Self((0..100).map(name).collect())
+        Self((0..100).map(|i| format!("v{}", i % COPIES)).collect())
     }
 }
 impl Unit for Names {
@@ -296,7 +292,7 @@ fn legacy(t: &T, a: &mut JsArena) -> Expr {
             let module = ModuleId { id, kind, dynamic_import: false };
             ExprKind::Qualified(a.qual_id(module, Option::Some((*member).into())))
         }
-        Global(name) => ExprKind::Var(a.ident_id(Ident::new(*name, 0, IdentFlags::JS))),
+        Global(name) => ExprKind::Var(a.ident_id(Ident::new(format!("v{}", global(name)).as_str(), 0, IdentFlags::JS))),
     };
     let value = a.expr(kind);
     match next_place() {
@@ -429,7 +425,7 @@ fn built_plain<'a>(t: &T, b: &mut Builder<'a>, pool: &mut Pool) -> J<'a> {
             let kind = Module::External { name: format!("m{module}"), default: false, import_attributes: Option::None };
             b.qualified(*module, &kind, Option::Some(member), Imported { import: 0, member: 0 }, 0)
         }
-        Global(name) => b.reference(if *name == "a" { GLOBAL_A } else { GLOBAL_B }, var::GLOBAL),
+        Global(name) => b.reference(global(name), var::GLOBAL),
     }
 }
 
