@@ -120,12 +120,14 @@ impl Tree for TypedSignature {
 }
 
 /// Whether the unit is compiled from its rows, asked before anything of it is made:
-/// [`tree`] cannot decline. A unit with a warning is not (decision 162).
+/// [`tree`] cannot decline. A unit with a warning is not (decision 162), and one with a
+/// derived item not yet: its rows are in `WalkState::derived` (decision 231).
 /// `Checked::report`.
 pub(crate) fn has_tree(checked: &Checked<'_>, unit: &Unit<'_>) -> bool {
-    checked
-        .report(unit)
-        .is_ok_and(|warnings| warnings.is_empty())
+    checked.w.derived.bindings.is_empty()
+        && checked
+            .report(unit)
+            .is_ok_and(|warnings| warnings.is_empty())
 }
 
 /// The tree of the unit held, for which [`has_tree`] said yes, and `segment` its
@@ -244,6 +246,7 @@ pub(crate) fn tree<T: Tree>(
             Item::Evaluated(expression, attributes) => {
                 ItemDesc::Evaluated(builder.expression(expression), attributes.clone())
             }
+            Item::Derived(_) => unreachable!("`has_tree`"),
             Item::Declined(reason) => unreachable!("{reason:?} declined the unit"),
         };
         items.push(TypedItem { desc, loc });
