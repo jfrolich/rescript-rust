@@ -831,7 +831,7 @@ mod tests {
     use crate::lambda::arena::{Lam, LamArena};
     use crate::lambda::lam_constant::Constant;
     use crate::lambda::lam_primitive::Primitive;
-    use crate::lambda::{ApInfo, ApplyStatus, FunctionAttribute, LamLoc};
+    use crate::lambda::{ApInfo, FunctionAttribute, LamLoc};
 
     // Level-L shapes. Every oracle test lowers its shape in the five
     // continuations, probed and direct, against the legacy functions.
@@ -849,7 +849,6 @@ mod tests {
         let callee = var(a, "effect", stamp);
         let info = ApInfo {
             loc: LamLoc::NONE,
-            status: ApplyStatus::InferFull,
         };
         a.apply_raw(callee, &[], info)
     }
@@ -1402,7 +1401,6 @@ mod tests {
             let binding = a.let_(LetKind::Strict, id, value, body);
             let info = ApInfo {
                 loc: LamLoc::NONE,
-                status: ApplyStatus::InferFull,
             };
             let yes = a.apply_raw(callee, &[argument, binding], info);
             let no = a.const_(Constant::JsFalse);

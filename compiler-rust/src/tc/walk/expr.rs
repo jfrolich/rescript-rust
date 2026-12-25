@@ -7,14 +7,15 @@ use super::super::foreign::Origin;
 use super::super::graph::{ARROW, CONSTR, NONE, Node, Param, Ty};
 use super::super::name_table::Name;
 use super::super::names::PathErrorKind;
-use super::super::pattern::{is_var, literal};
-use super::super::scope::{Key, Namespace, ResolvedKind, USED, WarningKind};
+use super::super::pattern::literal;
+use super::super::scope::{Binder, Key, Namespace, ResolvedKind, USED, WarningKind};
 use super::super::{Declined, Stop};
 use super::typetexp::AnnotState;
 use super::{ErrorKind, Flow, FrameKind, NONEXPANSIVE, Scheme, Typed, UNUSED, Walk, Walker, rules};
-use crate::parse_arena::{ExprIdx, LidentIdx};
+use crate::parse_arena::{CoreTypeIdx, ExprIdx, LidentIdx};
 use crate::parser::ast::{Constant, ExpressionDesc, Loc, PexpFun};
 use crate::parser::longident::Longident;
+use crate::parser::parsetree_viewer::boolean_match_arms;
 
 const BOOL: u32 = predefined_index("bool");
 const UNIT: u32 = predefined_index("unit");
@@ -72,7 +73,12 @@ impl<'a> Walker<'a> {
                         return Err(Stop::Declined(Declined::AliasedLocalType));
                     }
                 }
-                self.annot.scopes.binders.payload[binder.0 as usize]
+                let scheme = self.annot.scopes.binders.payload[binder.0 as usize];
+                if self.w.speculations.len() > 1 {
+                    let ty = self.w.schemes[scheme as usize].ty;
+                    self.used_in_first_attempt(binder, ty);
+                }
+                scheme
             }
             ResolvedKind::Import(member) => self.foreign_scheme(member, key.name(), found.layer)?,
             ResolvedKind::Unit(_) => unreachable!("a unit is no value"),
@@ -198,7 +204,9 @@ impl<'a> Walker<'a> {
         })
     }
 
-    /// `Pexp_ifthenelse` and `Pexp_ternary` (compiler/ml/typecore.ml:3292-3331).
+    /// `Pexp_ifthenelse` and `Pexp_ternary` (compiler/ml/typecore.ml:3292-3331),
+    /// and a `switch` of the cases `true` and `false`, which the front end rewrites
+    /// to one (`boolean_match_arms`; compiler/frontend/bs_builtin_ppx.ml:210-243).
     ///
     /// State 0 is the condition, 1 the first branch, 2 the second. Slots, from
     /// state 2 on: the type and the flags of the first branch.
@@ -226,6 +234,11 @@ impl<'a> Walker<'a> {
         let (first, second) = match &self.annot.arena.get_expanded_expr(open.node).pexp_desc {
             ExpressionDesc::Pexp_ifthenelse(parts) => (parts.1, parts.2),
             ExpressionDesc::Pexp_ternary(parts) => (parts.1, Some(parts.2)),
+            ExpressionDesc::Pexp_match((_, cases)) => {
+                let (yes, no) =
+                    boolean_match_arms(self.annot.arena, *cases).expect("entered as an if");
+                (yes, Some(no))
+            }
             _ => unreachable!("the frame of an if"),
         };
         self.w.frames[frame].state += 1;
@@ -254,12 +267,67 @@ impl<'a> Walker<'a> {
             (_, second) => {
                 let base = open.base as usize;
                 let ty = Ty(self.w.values[base]);
-                let flags = child.flags & self.w.values[base + 1];
+                let flags = child.flags & self.w.values[base + 1] & NONEXPANSIVE;
                 self.unify_exp(second.expect("a second branch"), child.ty, ty)?;
                 self.pop_frame();
                 Ok(self.done(open.node, Typed { ty, flags }, NONE))
             }
         }
+    }
+
+    /// `Pexp_constraint` (compiler/ml/typecore.ml:3541-3565): the annotation is
+    /// translated one level up and its structure generalized. The expression is
+    /// expected to have it, and is then unified with one instance; the answer is
+    /// another. Both are made before the expression is typed, which may lower the
+    /// annotation's own nodes.
+    ///
+    /// Slots: the two instances. Cost: `Annot::transl_simple_type`, 1 step a node
+    /// for the generalization and each instance, one unification.
+    pub(super) fn enter_constraint(
+        &mut self,
+        node: ExprIdx,
+        inner: ExprIdx,
+        annotation: CoreTypeIdx,
+        walk: Walk,
+    ) -> Result<Flow, Stop> {
+        self.push_frame(node, FrameKind::Constraint, walk);
+        self.annot.c.g.begin_def();
+        let ty = self.annot.transl_simple_type(annotation, false);
+        let ty = self.annotated(ty)?;
+        let ty = self.leave_annotation(ty);
+        let answer = self.instance_of(ty);
+        let then = self.instance_of(ty);
+        self.w.values.extend_from_slice(&[then.0, answer.0]);
+        Ok(self.child(inner, walk.expect(ty)))
+    }
+
+    /// The level of an annotation is left and its structure generalized
+    /// (3549-3550, 1867-1868). 1 step a node.
+    pub fn leave_annotation(&mut self, ty: Ty) -> Ty {
+        if self.w.speculations.len() > 1 {
+            // Its type variables are those of the whole item.
+            self.used_in_first_attempt(Binder(0), ty);
+        }
+        let c = &mut *self.annot.c;
+        c.g.end_def();
+        c.generalize_structure(ty, c.g.level);
+        ty
+    }
+
+    /// The expression of an annotation is typed.
+    pub(super) fn resume_constraint(&mut self, child: Typed) -> Result<Flow, Stop> {
+        let frame = *self.w.frames.last().expect("the frame resumed");
+        let base = frame.base as usize;
+        let (then, ty) = (Ty(self.w.values[base]), Ty(self.w.values[base + 1]));
+        let ExpressionDesc::Pexp_constraint(parts) =
+            &self.annot.arena.get_expanded_expr(frame.node).pexp_desc
+        else {
+            unreachable!("the frame of an annotation");
+        };
+        self.unify_exp(parts.0, child.ty, then)?;
+        self.pop_frame();
+        let flags = child.flags;
+        self.result(frame.node, frame.walk, Typed { ty, flags }, NONE)
     }
 
     /// `type_function` (compiler/ml/typecore.ml:3888-4250) for parameters
@@ -393,14 +461,15 @@ impl<'a> Walker<'a> {
             unreachable!("the frame of a function");
         };
         for (at, param) in arena.nary_fun_params(fun).iter().enumerate() {
-            if is_var(arena, param.p_pat) {
+            let pat = self.w.rows.pats[param.p_pat.0 as usize].pat;
+            if self.matches_all(pat) {
                 continue;
             }
             let first = self.w.cases.len() as u32;
             self.w.cases.push(Case {
-                pat: self.w.rows.pats[param.p_pat.0 as usize].pat,
+                pat,
                 guard: NONE,
-                loc: arena.get_pat(param.p_pat).ppat_loc.0,
+                loc: self.w.pats.locs[pat as usize],
             });
             let ty = Ty(self.w.values[types + at]);
             let warnings = self.w.frames.last().expect("a frame is open").walk.warnings;

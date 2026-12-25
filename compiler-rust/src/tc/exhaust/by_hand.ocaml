@@ -1,0 +1,124 @@
+  Warning number 4
+  by_hand.res:12:3-16:3
+  this pattern-matching is fragile.
+It will remain exhaustive when constructors are added to type g.
+  Warning number 4
+  by_hand.res:20:3-25:3
+  this pattern-matching is fragile.
+It will remain exhaustive when constructors are added to type g.
+  Warning number 4
+  by_hand.res:27:3-32:3
+  this pattern-matching is fragile.
+It will remain exhaustive when constructors are added to type g.
+  Warning number 4
+  by_hand.res:36:3-39:3
+  this pattern-matching is fragile.
+It will remain exhaustive when constructors are added to type outer.
+  Warning number 4
+  by_hand.res:36:3-39:3
+  this pattern-matching is fragile.
+It will remain exhaustive when constructors are added to type inner.
+  Warning number 4
+  by_hand.res:41:3-44:3
+  this pattern-matching is fragile.
+It will remain exhaustive when constructors are added to type number.
+  Warning number 8
+  by_hand.res:53:3-56:3
+  You forgot to handle a possible case here, for example:
+  | #c
+  Warning number 8
+  by_hand.res:58:3-62:3
+  You forgot to handle a possible case here, for example:
+  | (#b, #a)
+  Warning number 8
+  by_hand.res:125:3-127:3
+  You forgot to handle a possible case here, for example:
+  | {a: false, d: Some(None), _}
+  Warning number 8
+  by_hand.res:129:3-131:3
+  You forgot to handle a possible case here, for example:
+  | {a: false, d: None}
+  Warning number 8
+  by_hand.res:143:3-146:3
+  You forgot to handle a possible case here, for example:
+  | (#"<some other tag>", #B)
+  Warning number 4
+  by_hand.res:176:3-179:3
+  this pattern-matching is fragile.
+It will remain exhaustive when constructors are added to type letter.
+  Warning number 4
+  by_hand.res:181:3-184:3
+  this pattern-matching is fragile.
+It will remain exhaustive when constructors are added to type letter.
+  Warning number 4
+  by_hand.res:189:3-192:3
+  this pattern-matching is fragile.
+It will remain exhaustive when constructors are added to type index.
+  Warning number 4
+  by_hand.res:194:3-197:3
+  this pattern-matching is fragile.
+It will remain exhaustive when constructors are added to type index.
+  Warning number 4
+  by_hand.res:202:3-205:3
+  this pattern-matching is fragile.
+It will remain exhaustive when constructors are added to type letter.
+  Warning number 4
+  by_hand.res:212:3-215:3
+  this pattern-matching is fragile.
+It will remain exhaustive when constructors are added to type above.
+  Warning number 4
+  by_hand.res:212:3-215:3
+  this pattern-matching is fragile.
+It will remain exhaustive when constructors are added to type below.
+  Warning number 11
+  by_hand.res:15:5-15
+  this match case is unused.
+  Warning number 56
+  by_hand.res:30:5-10
+  this match case is unreachable.
+Consider replacing it with a refutation case '<pat> -> .'
+  Warning number 56
+  by_hand.res:31:5
+  this match case is unreachable.
+Consider replacing it with a refutation case '<pat> -> .'
+  Warning number 11
+  by_hand.res:37:5-15
+  this match case is unused.
+  "a" is the runtime value of constructor Oa, so it is always matched as Oa, never as Oi.
+  Warning number 11
+  by_hand.res:42:5-11
+  this match case is unused.
+  1 is the runtime value of constructor One, so it is always matched as One, never as Tag.
+  Warning number 12
+  by_hand.res:92:5-6
+  this sub-pattern is unused.
+  Warning number 56
+  by_hand.res:118:5-11
+  this match case is unreachable.
+Consider replacing it with a refutation case '<pat> -> .'
+  Warning number 57
+  by_hand.res:137:5-697
+  Ambiguous or-pattern variables under guard;
+variables v0, v1, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v2, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v3, v30, v31, v32, v33, v34, v35, v36, v37, v38, v39, v4, v40, v41, v42, v43, v44, v45, v46, v47, v48, v49, v5, v50, v51, v52, v53, v54, v55, v56, v57, v58, v59, v6, v60, v61, v62, v63, v64, v65, v66, v67, v68, v69, v7, v8, v9 may match different arguments.
+  Warning number 12
+  by_hand.res:160:41-68
+  this sub-pattern is unused.
+  Warning number 57
+  by_hand.res:160:5-68
+  Ambiguous or-pattern variables under guard;
+variable z may match different arguments.
+  Warning number 57
+  by_hand.res:182:5-73
+  Ambiguous or-pattern variables under guard;
+variable z may match different arguments.
+  Warning number 12
+  by_hand.res:196:5-11
+  this sub-pattern is unused.
+  Warning number 12
+  by_hand.res:203:26-34
+  this sub-pattern is unused.
+  Warning number 11
+  by_hand.res:213:5-15
+  this match case is unused.
+  null is the runtime value of constructor An, so it is always matched as An, never as Ab.
+  "a" is the runtime value of constructor Aa, so it is always matched as Aa, never as Ab.

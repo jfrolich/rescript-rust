@@ -330,7 +330,7 @@ against it.
 | K13 | Exits, cheap form (the handler follows the body) | `compile_fallthrough_staticcatch_return_output` (C:3463), `compile_fallthrough_static_raise_return_output` (C:3485), `with_fallthrough_return_handler` (C:3516) | the handler parameters, the body, the handler | a jump-stack entry with `order = -1` (`add_pseudo_jmp`) |
 | K14 | Exits, choice of the form | `compile_staticcatch_in_return` (C:3091), `staticcatch_takes_pseudo_jump` and the predicates in the index (before S3.5: `uses_fallthrough_staticcatch_return`, `uses_pseudo_fallthrough_staticcatch_return`, `return_staticcatch_requires_explicit_jump` and eighteen more, deleted there, 4.6) | a boolean | one test: the continuation is `Effect(Return(Named { in_catch: false, .. }))`, the flattened table has one handler, and the handler has no `HAS_EXIT` flag (4.1). No walk |
 | K15 | Exits, handler substituted at the raise | `with_static_handler` (C:6075), `resolve_static_raise` (C:6113), `compile_hoisted_static_raise_chain_return_tail` (C:3932) | the handler's code at the raise site | none. Open (Q1): the form is reachable only for a catch whose body has no exit to its label |
-| H1 | Calls | `compile_apply_call_inner` (C:1144), `apply_with_arity` (C:1341), `call_info_of_apply_status` (C:320) | `JCall` | 3.3 |
+| H1 | Calls | `compile_apply_call_inner` (C:1144), `call_info_of_apply` | `JCall` | 3.3 |
 | H2 | Fields and calls of another module | `compile_external_field_apply` (C:1266), `resolve_cmj_module_field_arity` (C:1222), `resolve_cmj_module_field_lambda` (C:1211), `resolve_cmj_module_field_constant` (K:163) | `JQualified`, a constant, or an inlined body | 3.3 |
 | H3 | Short circuits | `short_circuit_primitive` (C:301), `ShortCircuitOp` (C:269-292) | | 3.7 |
 | H5 | Switch construction | `grouped_switch_cases` (C:442), `stable_group_switch_cases` (V:180), `Sw`, `StrSw` (C:7866-7938), `with_block_source_loc` (C:2578) | case groups, clauses | 3.9 |
@@ -381,7 +381,7 @@ Every function name of the files below, by row.
 | N1 | `new` 258/481/6963, `default` 436/7934, `with_generator_and_options` 492, `with_module_path_resolver` 533, `with_module_path_resolver_and_jsx_preserve` 538, `with_module_path_resolver_and_options` 546, `set_flat_make_paths` 596, `compile_program` 601, `compile_program_owned` 606, `compile_deps_program` 611, `compile_deps_program_owned` 616, `compile_deps_program_with_possible_required_modules` 623, `compile_deps_program_with_possible_required_modules_owned` 637, `compile_deps_program_with_collected_possible_required_modules_owned` 650, `compile_deps_program_in_arena` 663, `take_cmj_export_constants` 958, `take_cmj_export_lambdas` 962, `take_cmj_export_arities` 966, `take_module_path_resolver` 970, `take_diagnostic` 974, `report_diagnostic` 978 |
 | H3 | `default_expr` 275, `test_expr` 279, `default_lambda` 286, `short_circuit_primitive` 301 |
 | H5 | `direct_switch_int` 294, `grouped_switch_cases` 442, `filtered_switch_case_refs` 461, `empty_switch_case_clause_for` 2568, `with_block_source_loc` 2578, `untagged_plan` 7873, `payload` 7889, `consts` 7893, `blocks` 7902, `fail` 7911, `cases` 7924 |
-| H1 | `call_info_of_apply_status` 320, `compile_apply_call` 1129, `compile_apply_call_inner` 1144, `apply_with_arity` 1341, `aux` 1346 |
+| H1 | `compile_apply_call` 1129, `compile_apply_call_inner` 1144, `call_info_of_apply` |
 | N3 | `cmj_export_arity_to_external` 347, `cached_cmj_table` 6680, `export_binding_value` 7131, `collect_cmj_export_constants_from_simplified_lambda` 7142, `collect_cmj_export_lambdas_from_simplified_lambda` 7166, `collect_toplevel_export_bindings` 7208, `cmj_export_constant_from_lambda` 7230, `top_level_effect_group_single_ref` 7362, `push_top_level_effect_nop_ref` 7376, `collect_top_level_effect_group_refs` 7385, `module_side_effect_reason` 7419, `required_module_side_effect_reason` 7448 |
 | K10 | `function_expr` 562, `with_function_scope` 1997, `enter_function_scope` 2009, `leave_function_scope` 2020 |
 | H10 | `prop_name` 587, `runtime_member_expr` 5993, `builtin_runtime_call_info` 6005, `runtime_call_expr` 6019, `int32_div_expr` 6033, `int32_mod_expr` 6049, `bigint_div_expr` 6059, `bigint_mod_expr` 6067 |
@@ -547,15 +547,14 @@ writes may change before the call), `JS_GLOBAL`, and the J purity bits of the
 argument values (section 7). The legacy code walks each value for these; the
 new code reads flags.
 
-**The call.** `JCall(callee, args)` with call information from the
-application's status (`call_info_of_apply_status` (C:320)): `InferFull` gives
-`MlCall`/`Full`, `Na` gives `MlCall`/`Na`, `Uncurry` gives `Na`/`Full`. The
-status was set by round 4 (`alpha_conversion`); the lowering reads no arity
-here. The call information is not printed, but the printer's eta reduction
+**The call.** `JCall(callee, args)`, with the arguments as written, however many
+the callee takes. The call information is `MlCall` when the first group of the
+callee's arity is the number of arguments, else `Na` (`call_info_of_apply`,
+lam_compile.ml:97-109). It is not printed, but the printer's eta reduction
 (`eta_reduce_function_body`, A.7) and J1 read it, so it is part of the J node
 and of the gate (8.1).
 
-**Reachable J rules.** The call, the function built for a partial application,
+**Reachable J rules.** The call
 and strict temporary declarations are plain constructors. Assignment conversion
 does not match J-E4 folding triggers. Calls make retained sequence heads effectful:
 J-M1 joins statement-free sequence values and J-M14 emits or splits discarded
@@ -575,14 +574,8 @@ cannot trigger J-S1. These are the section-6 rows needed by the application slic
   until then. Open (Q6): whether the attempt in the lowering ever fires after
   the three rounds had their chance;
 - otherwise the arguments are lowered and sequenced (no callee among them),
-  the callee is `JQualified(m, name)`, and the call form comes from the
-  status: `InferFull` and `Uncurry` as above; `Na` reads the **arity of the
-  export** from the other module's summary
-  (`resolve_cmj_module_field_arity` (C:1222)) and builds
-  `apply_with_arity` (C:1341): one full call per saturated arity group; a partial
-  application whose arguments all have no side effects becomes a function
-  with fresh parameters named `param`, created left to right; anything else
-  is one call with unknown arity.
+  the callee is `JQualified(m, name)`, and the arity is that of the export
+  (`resolve_cmj_module_field_arity` (C:1222)).
 
 **Continuations.** **V**, **E**, **D**, **A**: conv of the call. **R**:
 `return call`, finished. **R** with `loop_: Some(r)` and callee `Var` of
@@ -887,14 +880,13 @@ Every caller in OCaml of a function that fills `Lam_compile_env.cached_tbl`:
 
 | OCaml | In use | New lowering |
 |---|---|---|
-| `query_external_id_info`: `get_arity` in `collect_info`, three rounds, each after `simplify_exits` or `simplify_alias` (lam_pass_collect.ml:76, 82; lam_arity_analysis.ml:46, 62) | `lam_compile_main.rs`, `collect_info` with `Query::Ask`, three rounds; a fourth, for `alpha_conversion`, reads | `Options::registered` |
+| `query_external_id_info`: `get_arity` in `collect_info`, three rounds, each after `simplify_exits` or `simplify_alias` (lam_pass_collect.ml:76, 82; lam_arity_analysis.ml:46, 62) | `lam_compile_main.rs`, `collect_info` with `Query::Ask`, three rounds | `Options::registered` |
 | the same: `simplify_alias` at `M.f(..)`, inlined or not (lam_pass_remove_alias.ml:151) | the inline resolver, `lam_compile.rs` | `Options::registered` |
 | the same: `get_arity` of an export that is no variable (lam_coercion.ml:136) | `bind_exports`. OCaml goes from the last export to the first; all these entries are static, so their order decides nothing | `Options::registered` |
 | the same: a member `M.x` that is no flat `make` (lam_compile.ml:425) | `compile_module_field` in `lam_compile_const.rs` | `primitive_field` |
 | the same: a call `M.f(..)`, before its arguments (lam_compile.ml:462) | `compile_external_field_apply` | `application` |
-| the same: `get_arity` of the callee of any other call, after its arguments (`call_info_of_apply`, lam_compile.ml:97-109). It stops at the first branch without information | `ask_for_callee` | `ask_for_callee` |
+| the same: `get_arity` of the callee of any other call, after its arguments (`call_info_of_apply`, lam_compile.ml:97-109). It stops at the first branch without information | `call_info_of_apply` | `callee_arity` |
 | the same: `get_arity` for the `.cmj` (lam_stats_export.ml:42, 49) | `cmj_export_arities` reads: the imports are fixed by then (lam_compile_main.ml:436) | - |
-| none: OCaml has no `alpha_conversion` | reads | - |
 | `register_ml_module ~dynamic_import:true` (lam_compile_primitive.ml:117) | `compile_import` | `compile_import` |
 | `add_js_module`, static: a call or value of an external, after its arguments (lam_compile_external_call.ml:34, 267, 277), the class of an `instanceof` test after the bodies it chooses between, a JSX callee | `external_module_id` | `external_module` in `import.rs` |
 | `add_js_module ~dynamic_import:true` (lam_compile_primitive.ml:138) | `compile_import` | `compile_import` |
@@ -2734,11 +2726,7 @@ The statement stack and node-list pool must be used end to end.
 | `call.rs:94` `inline_external_function` | `let root = lambda.function_(function.arity, &function.params, body, function.attr.clone(), function.loc);` | per construct | Each immutable external export is imported once into a cached source template; its attribute payload is unit metadata, not cloned per inline call. | justified |
 | `call.rs:104` `inline_external_function` | `let mut foreign = Vec::new();` | per construct | Foreign identifier storage is retained, appended into the unit identity table, and restored empty. | removed |
 | `call.rs:175` `finish_application` | `.collect();` | per construct | reusable traversal/output/argument buffer retained in lowering state | removed |
-| `call.rs:197` `finish_application` | `self.apply_with_arity(callee, arity, values.into_vec())` | per construct | Call arguments borrow the retained sequencing value buffer; no into_vec conversion remains. | removed |
 | `call.rs:267` `resolve_cmj_module_field_arity` | `crate::cmi::persistent_env::CmjExportArity::Single(arity) => Some(arity.clone()),` | per construct | Each module/member summary is resolved once and represented by an 8-byte span over unit arity groups, including groups wider than SmallVec inline capacity. | removed |
-| `call.rs:289` `apply_with_arity` | `args: Vec<NodeId>,` | per construct | apply_with_arity borrows a node slice; it does not own an argument vector. | removed |
-| `call.rs:300` `apply_with_arity` | `callee = self.call_node(callee, &remaining[..count], full.clone());` | per construct | stays: call-info scalar clone; no heap value | non-allocating |
-| `call.rs:313` `apply_with_arity` | `let mut full_args = remaining.to_vec();` | per construct | Eta expansion uses retained cleared argument storage and preserves left-to-right fresh parameter creation. | removed |
 | `cond.rs:154` `conditional_children` | `into: &mut Vec<(Cx, NodeId)>,` | per construct | Borrowed child-buffer parameter appends to retained SourceProbe.children; the signature owns no per-node allocation. | justified |
 | `exit.rs:75` `Plan` | `groups: Vec<usize>,` | per construct | typed grouping/output spans and pooled switch keys, clauses and actions | removed |
 | `exit.rs:76` `Plan` | `next: Vec<usize>,` | per construct | typed grouping/output spans and pooled switch keys, clauses and actions | removed |

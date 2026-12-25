@@ -1163,7 +1163,7 @@ pub(crate) fn prepare_lower(
             .map(|var| lowered.program.idents[bir.vars.j_origin[var].index()])
             .collect(),
         modules: bir.pools.j_modules.iter().map(|module| module.id).collect(),
-        free: super::lower::names::free_lists(bir, &lowered.program.idents),
+        free: super::lower::names::free_lists(&super::j::rows::Rows::default(), bir, &lowered.program.idents),
         imports: modules_of(&lowered.modules),
         // The variables' names are in the arena's column.
         printed: crate::emit::Printed { names: bir.vars.printed.clone(), ..lowered.printed },
