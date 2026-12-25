@@ -69,6 +69,7 @@ use crate::parser::longident::Longident;
 use crate::tc::publication::NO_DIGEST;
 use crate::tc::graph::{ARROW, CONSTR, GENERIC, LINK, NONE, Node, Param, TUPLE, Ty, VAR};
 use crate::tc::segment::*;
+use crate::tc::template::{Child, RELATIVE, child};
 use crate::types::Variance;
 use crate::types::asttypes::{Label, Located, MutableFlag, PrivateFlag};
 use crate::types::decl::{
@@ -93,10 +94,6 @@ use crate::types::variant_runtime::{
 };
 
 const _: () = assert!(GENERIC_LEVEL as u32 == GENERIC);
-
-/// Template reference flag of a node relative to its template's first node
-/// (tc/template.rs, `Template`).
-const RELATIVE: u32 = 1 << 30;
 
 /// One old published unit rebuilt from a segment: a detached old graph,
 /// the old signature whose types are its nodes, and a name table of its own
@@ -816,20 +813,23 @@ impl<'s> Rebuild<'s> {
     /// O(1): the old node a reference of `frame` names.
     fn at(&self, frame: Frame, ty: Ty) -> TypeExprRef {
         let shared = self.seg.nodes.len() as u32;
-        let index = if !frame.relative {
-            assert!(ty.0 < shared, "a shared reference names a shared node");
-            ty.0
-        } else if ty.0 & RELATIVE != 0 {
-            let offset = ty.0 & !RELATIVE;
-            assert!(
-                (frame.first..frame.len).contains(&offset),
-                "a template reference names a node of its own template"
-            );
-            self.old_offsets[(frame.start - shared + offset) as usize]
-        } else {
-            let target = self.seg.template_externals[ty.0 as usize].0;
-            assert!(target < shared, "an external reference names a shared node");
-            target
+        let index = match child(ty) {
+            _ if !frame.relative => {
+                assert!(ty.0 < shared, "a shared reference names a shared node");
+                ty.0
+            }
+            Child::Own(offset) => {
+                assert!(
+                    (frame.first..frame.len).contains(&offset),
+                    "a template reference names a node of its own template"
+                );
+                self.old_offsets[(frame.start - shared + offset) as usize]
+            }
+            Child::Shared(row) => {
+                let target = row.node(&self.seg.template_externals).0;
+                assert!(target < shared, "an external reference names a shared node");
+                target
+            }
         };
         TypeExprRef::from_usize(index as usize)
     }
@@ -2109,10 +2109,9 @@ mod tests {
                 });
             } else {
                 for &reference in &segment.template_lists[lists..lists + roots.len()] {
-                    let ty = if reference.0 & RELATIVE != 0 {
-                        reference
-                    } else {
-                        segment.template_externals[reference.0 as usize]
+                    let ty = match child(reference) {
+                        Child::Own(_) => reference,
+                        Child::Shared(row) => row.node(&segment.template_externals),
                     };
                     out.push(SchemeRoot {
                         template: index as u32,

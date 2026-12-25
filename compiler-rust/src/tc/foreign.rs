@@ -45,7 +45,7 @@ use super::segment::{
     AttributePayloadRow, ConstructorArgumentsRow, DECL_IMMEDIATE, DECL_PRIVATE, DeclarationKind,
     EXTENDED, ExtraDescriptor, Segment, SemanticStringValue, TypeDecl,
 };
-use super::template::{Forward, RELATIVE, Template, parameters, slots};
+use super::template::{Child, Forward, RELATIVE, Template, child, parameters, slots};
 use super::unify::Checker;
 use crate::fast_hash::AHashMap;
 use bases::Bases;
@@ -1087,13 +1087,12 @@ impl ForeignTypes {
 
 /// A child of a node, as [`ForeignTypes::reference`] takes it: a node of a
 /// template names one that its unit shares by its row of the segment's
-/// `template_externals` (not counted from the template's first:
-/// `Graph::capture_ref`), a shared node names it itself. O(1).
-fn shared_node(segment: &Segment, parent: Option<u32>, child: Ty) -> Ty {
-    if parent.is_some() || child.0 & RELATIVE != 0 {
-        return child;
+/// `template_externals`, a shared node names it itself. O(1).
+fn shared_node(segment: &Segment, parent: Option<u32>, ty: Ty) -> Ty {
+    match child(ty) {
+        Child::Shared(row) if parent.is_none() => row.node(&segment.template_externals),
+        _ => ty,
     }
-    segment.template_externals[child.0 as usize]
 }
 
 mod bases {
