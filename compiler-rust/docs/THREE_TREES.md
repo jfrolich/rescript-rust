@@ -9923,7 +9923,7 @@ not proved.
 | statement comment | `emit/build.rs` | nothing in the corpora | T6s, with the walk |
 | non-decoration expression comment | the naming pass | nothing in the corpora | T6s, with the pass |
 | raw statement in expression position | `print` | none: `%%raw` is an item | T6v |
-| source map: span capacity | `Spans::span` | none: 0.7 billion located nodes | stays |
+| source map: span capacity | `Spans::span` | none: 0.4 billion located nodes | stays |
 
 The refusals of the naming pass go with it (T6s). T6e removed three: a sequence
 in a container of JSX and a directive that is no string are written, and an

@@ -781,8 +781,9 @@ impl<'a> Builder<'a> {
                     _ => {}
                 }
                 let level = if row.kind == Kind::Call { level } else { member };
-                // js_dump.ml:641: the only argument, without `expression`.
-                if row.kind == Kind::Call
+                // js_dump.ml:641: the only argument, without `expression`. A
+                // `Some` that is a call prints as one (js_dump.ml:862).
+                if matches!(row.kind, Kind::Call | Kind::Optional)
                     && let [argument] = &mut node.arguments[..]
                     && let Some(value) = argument.as_expression_mut()
                 {

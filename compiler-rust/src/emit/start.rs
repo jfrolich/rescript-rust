@@ -337,7 +337,7 @@ impl<'a> Walk<'_, 'a> {
                             }
                             self.value(&mut property.value, Precedence::Comma);
                         }
-                        ObjectPropertyKind::SpreadProperty(spread) => self.value(&mut spread.argument, Precedence::Comma),
+                        ObjectPropertyKind::SpreadProperty(spread) => self.spread(spread),
                     }
                 }
             }
@@ -360,9 +360,17 @@ impl<'a> Walk<'_, 'a> {
         }
     }
 
-    /// A spread has the position of its operand (js_dump.ml, `Spread`), which
-    /// is marked again behind the dots.
+    /// A spread has the position of its operand at the dots, and the operand
+    /// has it again behind them (js_dump.ml:1015, `Spread`).
     fn spread(&mut self, spread: &mut SpreadElement<'a>) {
+        let mut operand = &mut spread.argument;
+        while let Expression::ParenthesizedExpression(node) = operand {
+            operand = &mut node.expression;
+        }
+        let span = *located(operand);
+        if span != SPAN {
+            spread.span = self.spans.again(span);
+        }
         self.value(&mut spread.argument, Precedence::Comma);
     }
 

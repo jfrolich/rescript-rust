@@ -3,6 +3,8 @@
 import Nodepath from "node:path";
 import * as Stdlib_List from "@rescript/runtime/lib/es6/Stdlib_List.mjs";
 import * as Primitive_int from "@rescript/runtime/lib/es6/Primitive_int.mjs";
+import * as Primitive_array from "@rescript/runtime/lib/es6/Primitive_array.mjs";
+import * as Primitive_option from "@rescript/runtime/lib/es6/Primitive_option.mjs";
 
 let name = Math.random() > 2 ? "a" : "b";
 
@@ -26,10 +28,42 @@ function imported() {
   });
 }
 
+function spreadArgument(first, others) {
+  return Math.max(...Primitive_array.spread([
+    [first],
+    Stdlib_List.toArray(others)
+  ]));
+}
+
+function word(start, text) {
+  return {
+    start: start,
+    text: text
+  };
+}
+
+function spreadObject(text) {
+  return {
+    ...({
+      start: 1,
+      text: text
+    }),
+    end: 2
+  };
+}
+
+function someFunction(value) {
+  return Primitive_option.some(() => value);
+}
+
 export {
   name,
   sizes,
   written,
   imported,
+  spreadArgument,
+  word,
+  spreadObject,
+  someFunction,
 }
 /* name Not a pure module */

@@ -22,3 +22,15 @@ let imported = () =>
     size: List.length,
     name: separator,
   })
+
+// A spread has the position of its operand before the dots and behind them.
+@variadic @val external max: array<int> => int = "Math.max"
+let spreadArgument = (first, others) => max([first, ...List.toArray(others)])
+
+type word = {start: float, text: string, end?: float}
+let word = (start, text) => {start, text}
+let spreadObject = text => {...word(1., text), end: 2.}
+
+// The only argument of a call that is a function has none, also of a `Some`.
+external any: 'a => 'b = "%identity"
+let someFunction = value => Some(any(() => value))

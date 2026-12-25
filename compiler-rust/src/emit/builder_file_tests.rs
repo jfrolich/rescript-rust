@@ -505,7 +505,14 @@ fn the_outputs_of_the_corpora_are_those_of_the_legacy_printer() {
                     ..CompilerOptions::default()
                 };
                 // A program for another check may need a file that is not built.
-                if corpus.is_some() && compile_file_to_js_with_options(path, &options).is_err() {
+                if corpus.is_some()
+                    && let Err(error) = compile_file_to_js_with_options(path, &options)
+                {
+                    println!(
+                        "skipped {}: {}",
+                        path.display(),
+                        error.to_string().lines().next().unwrap_or_default()
+                    );
                     outputs -= 1;
                     skipped += 1;
                     continue;

@@ -81,15 +81,16 @@ impl Spans {
         let start = u32::try_from(rows.len())
             .ok()
             .and_then(|n| n.checked_mul(3))
-            .filter(|n| *n <= u32::MAX / 2 - 3)
+            .filter(|n| *n <= u32::MAX / 3 - 3)
             .ok_or(Unsupported("source map: span capacity"))?;
         rows.push(loc.expect("located mapping"));
         Ok(Span::new(start, start + 2))
     }
     /// The span of a token that is `at` columns behind the start of what
     /// begins with it, for the nodes `chain` that do, from the outermost: the
-    /// span of each and its own column from that start. At most one token a
-    /// span, so the capacity is that of [`Spans::span`]. O(nodes).
+    /// span of each and its own column from that start. A span is in at most one
+    /// chain, so with [`Spans::again`] there are at most three rows a node,
+    /// which [`Spans::span`] leaves room for. O(nodes).
     pub fn join(&self, chain: &[(Span, i32)], at: i32) -> Span {
         if let [(span, start)] = *chain
             && start == at
@@ -114,7 +115,7 @@ impl Spans {
     }
     /// Another span of the position `span` has: `oxc_codegen` leaves out a
     /// mapping whose span is that of the one before. At most once a span, which
-    /// is then in no chain of [`Spans::join`]. O(1).
+    /// can be in a chain of [`Spans::join`] too. O(1).
     pub fn again(&self, span: Span) -> Span {
         let rows = self.rows.borrow();
         let mut joined = self.joined.borrow_mut();
