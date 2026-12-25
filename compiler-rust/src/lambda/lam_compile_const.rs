@@ -184,7 +184,7 @@ impl LambdaCompiler {
         target: Expr,
     ) -> Expr {
         let indexed = |j: &mut JsArena, field: &str, pos: Option<i32>| {
-            pure_indexed_block_item(j, target, None, idx)
+            pure_indexed_block_item(j, target, info.name(), idx)
                 .unwrap_or_else(|| E::static_index(target, field, pos, j))
         };
         match info {
