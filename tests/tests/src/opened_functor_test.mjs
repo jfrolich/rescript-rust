@@ -4,6 +4,7 @@ import * as Mocha from "mocha";
 import * as Test_utils from "./test_utils.mjs";
 import * as Opened_functor from "./opened_functor.mjs";
 import * as Opened_functor_user from "./opened_functor_user.mjs";
+import * as Opened_functor_by_path from "./opened_functor_by_path.mjs";
 
 let N = Opened_functor.G(Opened_functor_user.X);
 
@@ -54,6 +55,26 @@ Mocha.describe("Opened_functor_test", () => {
     ], [
       "own",
       "own"
+    ]);
+  });
+  Mocha.test("the opened module is found by its path", () => {
+    Test_utils.eq("File \"opened_functor_test.res\", line 25, characters 7-14", [
+      Opened_functor_by_path.LaterName.one.h,
+      Opened_functor_by_path.InUnit.one.h,
+      Opened_functor_by_path.OfResult.one.h
+    ], [
+      3,
+      3,
+      3
+    ]);
+    Test_utils.eq("File \"opened_functor_test.res\", line 26, characters 7-14", [
+      Opened_functor_by_path.OfParameter.one.h,
+      Opened_functor_by_path.TwoOpens.one.h,
+      Opened_functor_by_path.TwoOpens.mine.g
+    ], [
+      3,
+      3,
+      4
     ]);
   });
 });

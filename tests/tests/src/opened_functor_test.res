@@ -19,4 +19,10 @@ describe(__MODULE__, () => {
     eq(__LOC__, (B.Unnamed.one.h, B.inFunction()), (5, 3))
     eq(__LOC__, (own.h, ownNamed.h), ("own", "own"))
   })
+
+  test("the opened module is found by its path", () => {
+    open Opened_functor_by_path
+    eq(__LOC__, (LaterName.one.h, InUnit.one.h, OfResult.one.h), (3, 3, 3))
+    eq(__LOC__, (OfParameter.one.h, TwoOpens.one.h, TwoOpens.mine.g), (3, 3, 4))
+  })
 })
