@@ -741,7 +741,7 @@ pub trait JsStmt: Js {
     fn rest_info(&self, a: &Pools, s: &Self::S) -> crate::bir::JsId;
     /// S:1053 `js_statement_no_side_effects`: the statement runs no code
     /// that can be observed. An expression statement and a `return` are
-    /// free when their value is strictly pure (E:15); a block, an `if`, a
+    /// free when their value is strictly pure (B:102); a block, an `if`, a
     /// `while`, a range loop, a `switch` and a `try` when every statement
     /// and expression below them is; a `throw`, a `debugger`, a jump, a
     /// declaration and a loop over an iterable never are. One step per

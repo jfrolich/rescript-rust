@@ -349,12 +349,17 @@ fn legacy_text(a: &JsArena, value: Expr) -> String {
 }
 
 /// `t` with a reference for each leaf that a substitution can bring, which are
-/// taken out in order.
+/// taken out in order. A literal to the right of `/`, `%` or `**` stays: put
+/// there later it would make the operation pure, a fact of the nodes above,
+/// which [`Builder::substitute`] does not write and no rule reads after it.
 fn without_leaves(t: &T, leaves: &mut Vec<T>) -> T {
     let mut each = |t: &T| Box::new(without_leaves(t, leaves));
     match t {
         // The name an assignment writes is none that a substitution replaces.
         Bin(BinOp::Eq, x, y) if matches!(**x, Var(_)) => Bin(BinOp::Eq, x.clone(), each(y)),
+        Bin(op @ (BinOp::Div | BinOp::Mod | BinOp::Pow), x, y) if matches!(**y, Int(_) | Float(_) | Big(..)) => {
+            Bin(*op, each(x), y.clone())
+        }
         Bin(op, x, y) => Bin(*op, each(x), each(y)),
         Not(x) => Not(each(x)),
         Typeof(x) => Typeof(each(x)),
@@ -428,7 +433,7 @@ fn oracle(operands: &[T], old: Old<'_>, new: New<'_>) -> String {
             assert_eq!(result.row.has(flag::PURE), expression_has_no_side_effects(&a, expected), "{operands:?}: PURE");
             assert_eq!(
                 result.row.has(flag::STRICT),
-                crate::lambda::js_exp_make::js_expr_no_side_effects(&a, expected),
+                crate::js_ir::build::expression_has_no_side_effects(&a, expected),
                 "{operands:?}: STRICT"
             );
         }

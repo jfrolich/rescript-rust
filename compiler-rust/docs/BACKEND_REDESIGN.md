@@ -361,9 +361,7 @@ label, so there are two forms in practice, as in OCaml. A branch of a
 conditional is compiled two or three times and a recursive function up to
 twice; identifiers and loop label numbers are consumed by the compilations
 whose output is discarded, and the label numbers are visible in the output
-(BACKEND_LOWERING.md 3.6, 4.5). Two purity predicates are in use at level J
-(`js_ir::build::expression_has_no_side_effects` and
-`js_exp_make::js_expr_no_side_effects`).
+(BACKEND_LOWERING.md 3.6, 4.5).
 
 Before `compile_expr`, on the simplified Lambda:
 `drop_toplevel_pure_sequence_heads`, `lambda_traverse::arena_assigned_variables`
@@ -1092,10 +1090,10 @@ No rule: `let_`, `let_with`, `letrec`, `function_`, `static_raise`,
 `for_await_of`, `assign`, and every `*_raw` constructor. `switch` and
 `string_switch` are `switch_with` and `string_switch_with` from owned keys.
 
-Three things the port keeps exactly. `fold_prim` parses a float's spelling
-with Rust's `str::parse::<f64>` and converts with `as i32`, not with the
-OCaml-compatible parser the `Bir` constant pool caches; a spelling Rust does
-not parse (hexadecimal, underscores) is not folded. N3 compares a variable
+Three things the port keeps exactly. `fold_prim` reads a float's spelling as
+OCaml does (`ocaml_float::float_of_string`: hexadecimal, underscores) and
+converts with `as i32`; a spelling that is no number (`0b1.5`) is not
+folded. N3 compares a variable
 with a variable and a module with a module; `fold_makeblock_module_alias`
 would also accept a variable and a module reference of one identifier, which
 lowered Lambda does not contain. N11 is the one rule whose attempt is not

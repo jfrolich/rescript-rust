@@ -607,7 +607,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     }
 
     /// `E(branch)` as a run (C:4875 compiled_to_effect_block), or nothing for
-    /// a free branch whose value has no effect (E:15). Cost: one step per
+    /// a free branch whose value has no effect (B:102). Cost: one step per
     /// deferred part of the branch, which is consumed here, plus J-M14 or the
     /// nodes of a strict value released.
     fn effect_run(&mut self, cx: Cx, branch: Probed<B>) -> Option<Span> {

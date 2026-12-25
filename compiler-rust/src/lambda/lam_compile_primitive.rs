@@ -10,13 +10,13 @@ use super::js_exp_make::{
     compile_int_equality, compile_nullish_strict_comparison, compile_raw_comparison, int_bnot,
     int_expr, int_literal, int32_add, int32_band, int32_bor, int32_bxor, int32_lsl, int32_lsr,
     int32_minus, int32_mul, int32_pow, is_nullish_literal, is_optional_block, is_type_object_expr,
-    is_zero_int, js_expr_no_side_effects, js_seq, ocaml_typeof_expr, runtime_compare_call_args,
+    is_zero_int, js_seq, ocaml_typeof_expr, runtime_compare_call_args,
     to_int32,
 };
 use super::lam_compile::{Compiled, LambdaCompiler, OutputFinished};
 use crate::ident::Ident;
 use crate::js_ir::arena::{Block, Expr, ExprKind, JsArena, PropName};
-use crate::js_ir::build::{exp as JE, stmt as JS};
+use crate::js_ir::build::{exp as JE, expression_has_no_side_effects, stmt as JS};
 use crate::js_ir::op::{LengthObject, MutableFlag, Number};
 use crate::js_ir::{BinOp, CallInfo};
 use crate::lambda::LamLoc;
@@ -954,8 +954,8 @@ impl LambdaCompiler {
                     && matches!(self.j.ek(right), ExprKind::Undefined { .. }))
                     || (matches!(self.j.ek(left), ExprKind::Undefined { .. })
                         && is_optional_block(&self.j, right)))
-                    && js_expr_no_side_effects(&self.j, left)
-                    && js_expr_no_side_effects(&self.j, right)
+                    && expression_has_no_side_effects(&self.j, left)
+                    && expression_has_no_side_effects(&self.j, right)
                 {
                     return JE::bool(false, &mut self.j);
                 }
@@ -971,8 +971,8 @@ impl LambdaCompiler {
                         && matches!(self.j.ek(right), ExprKind::Number(_)))
                     || (matches!(self.j.ek(left), ExprKind::Number(_))
                         && matches!(self.j.ek(right), ExprKind::CamlBlock(_, _, _))))
-                    && js_expr_no_side_effects(&self.j, left)
-                    && js_expr_no_side_effects(&self.j, right)
+                    && expression_has_no_side_effects(&self.j, left)
+                    && expression_has_no_side_effects(&self.j, right)
                 {
                     return JE::bool(true, &mut self.j);
                 }
