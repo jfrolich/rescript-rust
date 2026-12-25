@@ -8,8 +8,8 @@ use super::canonical::canonical_signature;
 use super::decl_oracle::{
     Group, Library, NewSide, Published, Verdict, generate, generate_abbreviations, generate_mutual,
     generate_mutual_variants, generate_optional, generate_records, generate_ring, generate_signs,
-    generate_variants, generate_wild, parsed, source, todays_answer,
-    todays_answer_opened, unit_of,
+    generate_variants, generate_wild, parsed, source, todays_answer, todays_answer_opened,
+    unit_of,
 };
 use super::r5a2b_tests::{LIBRARY, generate_named};
 use super::segment::Segment;

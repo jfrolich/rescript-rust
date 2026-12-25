@@ -1499,6 +1499,9 @@ pub struct TypeCheckContext<'a> {
     conv_name_counter: u32,
     generated_pattern_constructors: Vec<(crate::name::Name, Arc<crate::types::ConstructorDescription>)>,
     generated_pattern_labels: Vec<(crate::name::Name, Arc<crate::types::LabelDescription>)>,
+    /// The rests of a counter-example's record patterns, each under the string
+    /// `Conv` made for its name. Only the text of the example reads them.
+    generated_pattern_rests: Vec<(crate::parse_arena::StrIdx, crate::types::typedtree::RecordPatternRest)>,
     /// Whether a wildcard of the type at each path can turn into a GADT
     /// constructor when typed again (see [`wildcard_may_reach_gadt`]).
     wildcard_reaches_gadt: HashMap<Path, bool>,
@@ -1698,6 +1701,7 @@ impl<'a> TypeCheckContext<'a> {
             conv_name_counter: 0,
             generated_pattern_constructors: Vec::new(),
             generated_pattern_labels: Vec::new(),
+            generated_pattern_rests: Vec::new(),
             wildcard_reaches_gadt: HashMap::default(),
             warning_config: WarningConfig::new(),
             loop_depth: 0,
@@ -5496,6 +5500,32 @@ fn unify_pattern_types(
     }
 }
 
+/// `unify_head_only` (typecore.ml:1285-1292): the expected type of a GADT
+/// constructor is the constructor's type, whatever the arguments. The
+/// unification that adds equations would make an abstract type equal to it.
+///
+/// Cost: a type node and a variable per parameter, and the unification of two
+/// types whose heads agree.
+fn unify_head_only(
+    tctx: &mut TypeCheckContext<'_>,
+    env: &Env,
+    loc: LocIdx,
+    expected_ty: TypeExprRef,
+    cstr: &crate::types::ConstructorDescription,
+) -> TypeCoreResult<()> {
+    let ctx = tctx.type_ctx;
+    let TypeDesc::Tconstr { path, args, .. } = *ctx.get_desc(ctx.repr(cstr.cstr_res)) else {
+        unreachable!("the result of a constructor is a type constructor");
+    };
+    let args = ctx.type_list(args).iter().map(|_| ctx.new_var(None)).collect();
+    let head = ctx.new_constr(path, args);
+    let pattern_env = tctx.unify_state.env().unwrap_or(env);
+    if let Some(decl) = crate::types::ctype::lookup_type_decl_for_path(ctx, pattern_env, &path) {
+        crate::types::ctype::enforce_constraints(ctx, pattern_env, head, &decl);
+    }
+    unify_pattern_types(tctx, loc, head, expected_ty)
+}
+
 /// Add the local constraints (GADT equations) of `from` that `env` lacks.
 /// Returns whether any were added.
 fn add_missing_local_constraints(env: &mut Env, from: &Env) -> bool {
@@ -6291,6 +6321,9 @@ fn type_pattern_construct(
     if !allow_existentials && !cstr_desc.cstr_existentials.is_empty() {
         return Err(TypeCoreError::UnexpectedExistential { loc });
     }
+    if cstr_desc.cstr_generalized {
+        unify_head_only(tctx, env, loc, expected_ty, &cstr_desc)?;
+    }
 
     // typecore.ml Ppat_construct: resolve the syntactic argument grouping
     // against the constructor's arity, then replicate a lone `_`.
@@ -7068,7 +7101,17 @@ fn type_pattern_record(
     // unify the inferred record type with the pattern expected type.
     unify_pattern_types(tctx, loc, record_ty, expected_ty)?;
 
+    // A rest of a counter-example is taken as it was typed in its case. OCaml
+    // types it again, and takes a match for complete when that fails
+    // (CHECKER_DEPARTURES K-3).
+    let generated_rest = record_rest.as_ref().and_then(|rest| {
+        tctx.generated_pattern_rests
+            .iter()
+            .find(|(name, _)| *name == rest.rest_name.txt)
+            .map(|(_, rest)| rest.clone())
+    });
     let typed_rest = match record_rest {
+        Some(_) if generated_rest.is_some() => generated_rest,
         Some(rest) => Some(type_record_pat_rest(
             tctx,
             env,
@@ -13600,7 +13643,7 @@ fn type_function_nary(
         }
         let mut opt_param = None;
         if let Some(default_binding) = default_binding {
-            let let_env = body_env.clone();
+            let let_env = ctx.store_typed_env(&body_env);
             // typecore.ml:4078-4080: `type_let ~optional_default:true`.
             let (typed_bindings, next_env, let_unpacks) = type_let_bindings(
                 tctx,
@@ -13685,7 +13728,8 @@ fn type_function_nary(
             None,
         )?;
     }
-    for (typed_bindings, _let_env) in default_lets.into_iter().rev() {
+    // typecore.ml:4178-4190. `exp_env` answers questions about the body's type.
+    for (typed_bindings, let_env) in default_lets.into_iter().rev() {
         let body_type = typed_body.exp_type;
         typed_body = Expression::new(
             ExpressionDesc::Texp_let(
@@ -13695,27 +13739,22 @@ fn type_function_nary(
             ),
             loc,
             body_type,
-            EnvRef(0),
+            let_env,
         );
     }
 
+    /// `id_of_pattern` (typecore.ml:2469-2477): it looks below one constructor.
     fn parameter_ident(ta: &TypedArena, ctx: &TypeContext, pat: &Pattern) -> Option<Ident> {
-        match &pat.pat_desc {
+        let bound = |pat: &Pattern| match &pat.pat_desc {
             PatternDesc::Tpat_var(id, _) | PatternDesc::Tpat_alias(_, id, _) => Some(*id),
-            PatternDesc::Tpat_construct(_, _, args) if args.len() == 1 => {
-                parameter_ident(ta, ctx, ta.pattern(ta.pattern_list(*args)[0]))
-                    .map(|id| ctx.rename_ident(&id))
-            }
-            PatternDesc::Tpat_any
-            | PatternDesc::Tpat_constant(_)
-            | PatternDesc::Tpat_interval(..)
-            | PatternDesc::Tpat_tuple(_)
-            | PatternDesc::Tpat_construct(..)
-            | PatternDesc::Tpat_variant(..)
-            | PatternDesc::Tpat_record(..)
-            | PatternDesc::Tpat_dict(_)
-            | PatternDesc::Tpat_array(_)
-            | PatternDesc::Tpat_or(..) => None,
+            _ => None,
+        };
+        match &pat.pat_desc {
+            PatternDesc::Tpat_construct(_, _, args) => match ta.pattern_list(*args) {
+                [arg] => bound(ta.pattern(*arg)).map(|id| ctx.rename_ident(&id)),
+                _ => None,
+            },
+            _ => bound(pat),
         }
     }
 
@@ -29157,6 +29196,7 @@ fn partial_pred(
     let old_constructors = std::mem::take(&mut tctx.generated_pattern_constructors);
     // `type_pat ~constrs ~labels` (typecore.ml:1915): Conv's tables.
     let old_labels = std::mem::take(&mut tctx.generated_pattern_labels);
+    let old_rests = std::mem::take(&mut tctx.generated_pattern_rests);
     let parsed = conv_counter_example(tctx, u, loc);
     // Everything below is backtracked, so the module's unified pairs need not
     // be copied into the snapshots.
@@ -29204,6 +29244,7 @@ fn partial_pred(
     tctx.unify_state.put_back_unified_pairs(unified_pairs);
     tctx.generated_pattern_constructors = old_constructors;
     tctx.generated_pattern_labels = old_labels;
+    tctx.generated_pattern_rests = old_rests;
     result.ok()
 }
 
@@ -29242,7 +29283,7 @@ fn push_parsed_pattern(
 }
 
 /// `Conv.conv` (parmatch.ml:1961-2001): the counter-example as a parsetree
-/// pattern whose constructors and labels are the fresh `#$name<n>` entries of
+/// pattern whose constructors and labels are the fresh `#$<n>:name` entries of
 /// `generated_pattern_constructors`/`generated_pattern_labels`.
 fn conv_counter_example(
     tctx: &mut TypeCheckContext<'_>,
@@ -29259,16 +29300,20 @@ fn conv_counter_example(
         arena: &'a ParseArena,
         constructors: &'a mut Vec<(crate::name::Name, Arc<crate::types::ConstructorDescription>)>,
         labels: &'a mut Vec<(crate::name::Name, Arc<crate::types::LabelDescription>)>,
+        rests: &'a mut Vec<(crate::parse_arena::StrIdx, crate::types::typedtree::RecordPatternRest)>,
         counter: u32,
     }
 
     impl Conv<'_> {
-        /// `Conv.fresh` (parmatch.ml:1943-1946): `#$<name><counter>`, as a
-        /// name for the generated table and as an identifier in the arena.
+        /// `Conv.fresh` (parmatch.ml:1953-1958), as a name for the generated
+        /// table and as an identifier in the arena. The counter stands first
+        /// and ends at the colon, so no two are equal whatever the names are.
+        /// OCaml writes it behind the name, where `W` with 21 is `W2` with 1
+        /// (CHECKER_DEPARTURES K-2).
         fn fresh(&mut self, name: &str) -> (crate::name::Name, LidentIdx) {
             let current = self.counter;
             self.counter += 1;
-            let text = format!("#${name}{current}");
+            let text = format!("#${current}:{name}");
             let id = crate::name::Name::new(&text);
             (id, self.arena.push_typecheck_lident(text))
         }
@@ -29380,7 +29425,24 @@ fn conv_counter_example(
                     .collect();
                 push_parsed_pattern(arena, loc, P::Ppat_dict(Box::new(entries)))
             }
-                PatternDesc::Tpat_record(fields, _, _) => {
+                PatternDesc::Tpat_record(fields, _, rest) => {
+                    // The example can bind a field of the rest, from a case
+                    // that names it. Without `?` such a rest is no pattern.
+                    let rest = rest.as_deref().filter(|rest| {
+                        fields.iter().all(|(_, lbl, _, optional)| {
+                            *optional
+                                || rest.excluded_runtime_labels.iter().any(|label| label.as_str() == lbl.lbl_runtime_name.as_str())
+                        })
+                    });
+                    let rest = rest.map(|rest| {
+                        let name = arena.push_typecheck_string(rest.rest_name.txt.clone());
+                        self.rests.push((name, rest.clone()));
+                        crate::parser::ast::RecordPatRest {
+                            rest_loc: rest.rest_name.loc,
+                            rest_name: Located::new(name, rest.rest_name.loc),
+                            rest_type: None,
+                        }
+                    });
                     let fields = fields
                         .iter()
                         .map(|(_, lbl, p, optional)| {
@@ -29393,15 +29455,13 @@ fn conv_counter_example(
                             }
                         })
                         .collect::<Vec<_>>();
-                    // TODO: Conv.conv_record_rest (parmatch.ml:1948-1959) keeps the
-                    // rest binding with a `Typ.constr` annotation.
                     push_parsed_pattern(
                         arena,
                         loc,
                         P::Ppat_record(Box::new((
                             arena.push_shared_pat_field_list(&fields),
                             crate::parser::ast::ClosedFlag::Open,
-                            None,
+                            rest,
                         ))),
                     )
                 }
@@ -29424,6 +29484,7 @@ fn conv_counter_example(
         arena: tctx.arena,
         constructors: &mut tctx.generated_pattern_constructors,
         labels: &mut tctx.generated_pattern_labels,
+        rests: &mut tctx.generated_pattern_rests,
         counter: tctx.conv_name_counter,
     };
     let result = conv.lp(typed, top_loc.unwrap_or(LocIdx::none()));

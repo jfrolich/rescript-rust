@@ -26,7 +26,7 @@ use crate::types::decl::{
 use crate::types::path::Path;
 use crate::types::type_expr::{RowField, TypeDesc, TypeExprRef};
 use crate::types::typedtree::{
-    Constant, EnvRef, Pattern, PatternDesc, TPatIdx, TPatList, TypedArena,
+    Constant, EnvRef, Pattern, PatternDesc, RecordPatternRest, TPatIdx, TPatList, TypedArena,
 };
 
 /// A pattern node in the matrix arena.
@@ -188,7 +188,9 @@ pub(crate) enum Desc<'a> {
     Record {
         fields: Vec<Field<'a>>,
         closed: ClosedFlag,
-        has_rest: bool,
+        /// Kept through every record node made from the pattern: the example
+        /// of a missing case is written with it.
+        rest: Option<Cow<'a, Box<RecordPatternRest>>>,
     },
     Array(Vec<P>),
     Or(P, P),
@@ -392,7 +394,7 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
                     })
                     .collect(),
                 closed: *closed,
-                has_rest: rest.is_some(),
+                rest: rest.as_ref().map(Cow::Borrowed),
             },
             PatternDesc::Tpat_array(items) => {
                 Desc::Array(ta.pattern_list(*items).iter().map(|item| self.import_from(ta, ta.pattern(*item))).collect())
@@ -974,7 +976,7 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
             Desc::Record {
                 fields,
                 closed,
-                has_rest,
+                rest,
             } => {
                 let omega = self.omega;
                 let desc = Desc::Record {
@@ -986,7 +988,7 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
                         })
                         .collect(),
                     closed,
-                    has_rest,
+                    rest,
                 };
                 self.make_pat_like(desc, q)
             }
@@ -1015,7 +1017,7 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
                 Desc::Record {
                     fields: largs,
                     closed,
-                    has_rest,
+                    rest,
                 } => {
                     let mut r = self.record_arg(acc);
                     for field in largs.iter().rev() {
@@ -1032,7 +1034,7 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
                     let desc = Desc::Record {
                         fields: r,
                         closed,
-                        has_rest,
+                        rest,
                     };
                     acc = self.make_pat_like(desc, head);
                 }
@@ -1064,7 +1066,7 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
             Desc::Record {
                 fields,
                 closed,
-                has_rest,
+                rest: pat_rest,
             } => {
                 let (args, rest) = Self::read_args(fields.len(), r);
                 let omega = self.omega;
@@ -1084,7 +1086,7 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
                 let desc = Desc::Record {
                     fields,
                     closed,
-                    has_rest,
+                    rest: pat_rest,
                 };
                 (self.make_pat_like(desc, q), rest)
             }
@@ -1432,7 +1434,7 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
                     Desc::Record {
                         fields,
                         closed: ClosedFlag::Closed,
-                        has_rest: false,
+                        rest: None,
                     },
                     Some(ty),
                     env,
@@ -2543,7 +2545,7 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
                     })
                     .collect(),
                 closed: *closed,
-                has_rest: rest.is_some(),
+                rest: rest.clone().map(Cow::Owned),
             },
             PatternDesc::Tpat_array(items) => Desc::Array(self.import_scratch_list(*items)),
             PatternDesc::Tpat_dict(_) => Desc::Dict,
@@ -2623,16 +2625,9 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
             Desc::Record {
                 fields,
                 closed,
-                has_rest,
+                rest,
             } => {
-                let rest = if has_rest {
-                    match node.src.map(|src| &src.pat_desc) {
-                        Some(PatternDesc::Tpat_record(_, _, rest)) => rest.clone(),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
+                let rest = rest.map(Cow::into_owned);
                 let placeholder = self.oracle.placeholder_lid();
                 PatternDesc::Tpat_record(
                     fields
@@ -2995,7 +2990,7 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
             Desc::Record {
                 fields,
                 closed,
-                has_rest,
+                rest,
             } => Desc::Record {
                 fields: fields
                     .into_iter()
@@ -3005,7 +3000,7 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
                     })
                     .collect(),
                 closed,
-                has_rest,
+                rest,
             },
             Desc::Or(p1, p2) => {
                 let (p1, p2) = (self.opaque_dict_patterns(p1), self.opaque_dict_patterns(p2));
@@ -3311,7 +3306,7 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
         if let Desc::Record {
             fields,
             closed,
-            has_rest,
+            rest,
         } = self.desc(p).clone()
         {
             let fields = self.all_record_args(&fields);
@@ -3320,7 +3315,7 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
                 Desc::Record {
                     fields,
                     closed,
-                    has_rest,
+                    rest,
                 },
             );
             self.normalize_pat(q)
@@ -3972,7 +3967,7 @@ impl<'a, O: Oracle> Parmatch<'a, O> {
                     })
                     .collect(),
                 closed: *closed,
-                has_rest: rest.is_some(),
+                rest: rest.as_ref().map(Cow::Borrowed),
             },
             PatternDesc::Tpat_array(items) => Desc::Array(
                 ta.patterns(*items)
