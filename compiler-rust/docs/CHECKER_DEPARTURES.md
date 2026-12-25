@@ -30379,7 +30379,8 @@ does not come to the dict pattern, both give the example:
   `switch (x: Old.v) { | A => 1 | B(_) => 2 | _ => 3 }` gives `B` twice in OCaml, and
   once in today's checker and in the new one. In 70 of 1,500 generated units with such
   constructors. What stands below that constructor, and what a missing case has, OCaml
-  reports again without a place, and so do both checkers.
+  reports again without a place, and so do both checkers. So is a literal of an
+  exception (warning 52).
 
 ## O — a match the compiler takes for complete
 
