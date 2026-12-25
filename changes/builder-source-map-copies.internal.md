@@ -1,0 +1,1 @@
+- Rust compiler: mark a node that the new JavaScript builder prints in two places at both of them in the source map.
