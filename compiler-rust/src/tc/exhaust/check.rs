@@ -921,14 +921,10 @@ impl Exhaust {
         hint: Option<&str>,
     ) -> Result<Partial, Stop> {
         self.import(host, cases, How::Overlaps);
-        self.m.classify(&self.cases);
+        self.m
+            .classify(&self.cases, |case| cases[case].guard == NONE);
         self.rows.clear();
-        self.m.minimal(
-            host,
-            &self.cases,
-            |case| cases[case].guard == NONE,
-            &mut self.rows,
-        );
+        self.m.minimal(host, &self.cases, &mut self.rows);
         if self.rows.is_empty() {
             if !cases.is_empty() && host.is_on(On::AllGuarded) {
                 host.warn(loc, Found::AllGuarded);
@@ -1096,7 +1092,9 @@ impl Exhaust {
         if !unused_match {
             return Ok(());
         }
-        self.m.classify(&self.cases);
+        let dead = &self.dead;
+        let counts = |case: usize| cases[case].guard == NONE && !dead[case];
+        self.m.classify(&self.cases, counts);
         let mut others = false;
         for case in 0..cases.len() {
             if self.dead[case] {
@@ -1120,11 +1118,9 @@ impl Exhaust {
     ) -> Result<(), Stop> {
         let node = self.cases[case];
         let loc = cases[case].loc;
-        let dead = &self.dead;
         self.rows.clear();
-        let counts = |case: usize| cases[case].guard == NONE && !dead[case];
         self.m
-            .minimal_before(host, &self.cases, case, counts, &mut self.rows);
+            .minimal_before(host, &self.cases, case, &mut self.rows);
         self.verdicts.clear();
         self.m.unused(host, &self.rows, node, &mut self.verdicts);
         if others && self.verdicts.first() != Some(&Verdict::Unused) && host.is_on(On::Unreachable)
