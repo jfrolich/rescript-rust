@@ -1,0 +1,11 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/immediate_unboxed_string_content.res[0m:[2m4:12-21[0m
+
+  2 [2m│[0m @unboxed and b = {b: c}
+  3 [2m│[0m @unboxed and c = C(string)
+  [1;31m4[0m [2m│[0m @immediate [1;31mtype d = a[0m
+  5 [2m│[0m 
+
+  Types marked with the immediate attribute must be
+  non-pointer types like int or bool
