@@ -2,10 +2,10 @@
 //! The existing untagged_dispatch planner is unchanged. Its tree becomes an
 //! explicit emission program which pauses only to lower a source body once.
 use super::*;
-use super::js::Found;
+use super::js::{Found, Pools};
 use super::scope::VarFacts;
 use crate::emit::row;
-use crate::bir::{CaseKey, ClauseMeta};
+use crate::bir::{CaseKey, ClauseMeta, FuncId};
 use crate::bir::untagged_plan::{self as dispatch, Clause, StoredTest as Test, TestId, Tree, TreeId};
 use crate::lambda::{SwitchCaseTag, SwitchDispatch, SwitchKey};
 use crate::types::VariantConstructorCase as Case;
@@ -994,18 +994,32 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// The default `body` can hold the action once more, in a block of its
     /// own. The variables there are copies of `own`'s, as OCaml's are one with
     /// those of the default. One that nothing reads is not printed and stays
-    /// as it is. One step per node of `body`, and one per variable of `own` at
-    /// each reference.
+    /// as it is. One step per node of `body`, function literals included, and
+    /// one per variable of `own` at each reference; one list per literal.
     fn copies_deeper_in_default(&mut self, body: &B::S, own: &[(VarId, VarId)]) {
         let mut deeper = SmallVec::<[(VarId, VarId); 4]>::new();
-        let origins = &self.arena.vars.j_origin;
-        self.js.references_in(&self.arena, body, |found| {
-            if let Found::Var { var, .. } = found
-                && let Some(&(_, new)) = own.iter().find(|(origin, _)| *origin == origins[var.index()])
-            {
-                deeper.push((var, new));
+        let mut functions = SmallVec::<[FuncId; 4]>::new();
+        let mut found = |a: &Pools, functions: &mut SmallVec<[FuncId; 4]>, found| match found {
+            Found::Var { var, .. } => {
+                if let Some(&(_, new)) = own.iter().find(|(origin, _)| *origin == a.vars.j_origin[var.index()]) {
+                    deeper.push((var, new));
+                }
             }
-        });
+            Found::Module { .. } => {}
+            Found::Function(header) => functions.push(header),
+        };
+        self.js.references_in(&self.arena, body, |at| found(&self.arena, &mut functions, at));
+        while let Some(header) = functions.pop() {
+            let list = self.js.literal_body(&mut self.arena, header);
+            let mut statements = SmallVec::<[B::S; 4]>::new();
+            for index in 0..self.js.len(&self.arena, list) {
+                let statement = self.js.take_at(&mut self.arena, list, index);
+                self.js.references_in(&self.arena, &statement, |at| found(&self.arena, &mut functions, at));
+                statements.push(statement);
+            }
+            let list = self.js.list(&mut self.arena, statements.len() as u32, statements.into_iter());
+            self.js.set_literal_body(&mut self.arena, header, list);
+        }
         for (var, new) in deeper {
             self.idents[var.index()] = self.idents[new.index()];
             self.arena.vars.order[var.index()] = self.arena.vars.order(new);

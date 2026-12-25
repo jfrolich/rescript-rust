@@ -96,6 +96,23 @@ let deeper = (x, y: unit => int): int =>
     }
   }
 
+// The same with a variable that only a function reads.
+let captured = (x, n): int =>
+  switch x {
+  | T(_) => 1
+  | A(_) => 4
+  | _ => {
+      let own = ref(n)
+      let add = () => {
+        own := own.contents + 1
+        seen := seen.contents + own.contents
+      }
+      add()
+      add()
+      n
+    }
+  }
+
 describe(__MODULE__, () => {
   test("the default action stands in two clauses", () => {
     eq(__LOC__, 2, classify(T("a"), () => N(1)))
@@ -123,5 +140,10 @@ describe(__MODULE__, () => {
   test("the default holds the action once more", () => {
     let at = x => deeper(x, () => 5)
     eq(__LOC__, (1, 4, 9, 9, 9), (at(T("a")), at(A([])), at(N(1)), at(B(true)), at(D(Date.make()))))
+  })
+  test("a variable that only a function reads", () => {
+    seen := 0
+    eq(__LOC__, (1, 5, 5), (captured(T("a"), 5), captured(N(1), 5), captured(D(Date.make()), 5)))
+    eq(__LOC__, 26, seen.contents)
   })
 })
