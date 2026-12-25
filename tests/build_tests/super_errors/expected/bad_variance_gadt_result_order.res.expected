@@ -1,0 +1,10 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/bad_variance_gadt_result_order.res[0m:[2m5:29[0m
+
+  3 [2m│[0m }
+  4 [2m│[0m type rec u<'a, 'b> = X('b => 'a): u<'a, 'a> | Y('a => 'b): u<'b, 'a>
+  [1;31m5[0m [2m│[0m module type T = S with type [1;31mu[0m<'a, -'b> = u<'a, 'a>
+  6 [2m│[0m 
+
+  In this GADT definition, the variance of some parameter cannot be checked
