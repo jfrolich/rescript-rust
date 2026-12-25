@@ -91,7 +91,7 @@ fn parse(text: &str) -> Option<(ParseArena, Vec<StructureItem>)> {
 }
 
 /// A location as a report writes it.
-fn place(arena: &ParseArena, loc: u32) -> String {
+pub(super) fn place(arena: &ParseArena, loc: u32) -> String {
     let (start, end) = (arena.loc_start(LocIdx(loc)), arena.loc_end(LocIdx(loc)));
     let from = start.cnum - start.bol + 1;
     let to = end.cnum - end.bol;
@@ -159,7 +159,9 @@ fn word(kind: ErrorKind) -> &'static str {
         | ErrorKind::ApplyNonFunction
         | ErrorKind::ApplyWrongLabel
         | ErrorKind::UncurriedArityMismatch
-        | ErrorKind::JsNameClash => "other",
+        | ErrorKind::JsNameClash
+        | ErrorKind::JsxUnboxedProps
+        | ErrorKind::JsxWithoutMake => "other",
     }
 }
 
@@ -1155,7 +1157,7 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("| A{at}(y) => y"), " ")
             )
         },
-        100,
+        103,
     );
     linear(
         "n cases of another unit's type",
@@ -1166,7 +1168,7 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("| Big.A{at}(y) => y"), " ")
             )
         },
-        96,
+        99,
     );
     linear(
         "n constructors built of another unit's type",
@@ -1186,7 +1188,7 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("r.f{}", n - 1 - at), ", ")
             )
         },
-        127,
+        130,
     );
     linear(
         "n fields of another unit's type built, matched and read",
@@ -1199,7 +1201,7 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("r.f{}", n - 1 - at), ", ")
             )
         },
-        139,
+        142,
     );
     linear(
         "n types with one label, each used by its known type",
@@ -1227,7 +1229,7 @@ fn what_is_written_is_linear() {
                 "]))".repeat(n)
             )
         },
-        81,
+        84,
     );
     linear(
         "an expression n deep",
@@ -1244,7 +1246,7 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("({at}, y)"), " | ")
             )
         },
-        67,
+        70,
     );
     linear(
         "n variables on both sides of an or-pattern",
@@ -1253,7 +1255,7 @@ fn what_is_written_is_linear() {
             let part = format!("[{}]", join(n, |at| format!("x{at}"), ", "));
             format!("let f = x => switch x {{ | {part} | {part} => 1 }}")
         },
-        22,
+        25,
     );
     linear(
         "n names for one pattern",
@@ -1265,7 +1267,7 @@ fn what_is_written_is_linear() {
                 "(".repeat(n)
             )
         },
-        8,
+        11,
     );
     linear(
         "n switches one in the other",
@@ -1277,7 +1279,7 @@ fn what_is_written_is_linear() {
                 " }".repeat(n)
             )
         },
-        9,
+        12,
     );
 }
 
