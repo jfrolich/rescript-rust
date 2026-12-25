@@ -14773,6 +14773,11 @@ its families to those above it. Whole units, and their share of the lines:
     instantiate. A scheme generalized while the unit has a member of an instance set
     is never captured (`copy_in`; 8.11). A value of another unit is its template. The
     bit "has an opened row" (decision 36) is on the binder, set by R6b.
+    A value of another unit has such a row too, made at its first use:
+    `ForeignTypes::value` translates the published type to generic nodes of this unit's graph
+    as it does a manifest, and enters the types it names. One row a value and spelling:
+    a path through an alias keeps the alias in the types it brings. A part that is not
+    built (an object, a tag, a module of a module type) declines where the value is used.
 84. **The order of unification is a part of the contract**, since it decides
     which node and which name survives. The type of an expression is the left
     side, the expected type the right. Arguments are typed in the order of the
@@ -14877,8 +14882,8 @@ its families to those above it. Whole units, and their share of the lines:
     `Match`, `Constructor`, `RecordExpression`, `Collection` (R5b-2), `Labels`, `Jsx`
     (R5b-3), `Exhaustiveness` (R5b-4), `Template`, `Dict`, `Async`, `Loop`,
     `Raw`, `Try` (R5b-6), `VariantExpression`, `ObjectExpression`, `Coercion`
-    (R6b), `Newtype` (R6c), `Pack` (R6d). `Expression` and `ForeignValue` are what is
-    left of R5b-1. A slice deletes its own; R5b-2 and R5b-3 add one for a GADT
+    (R6b), `Newtype` (R6c), `Pack` (R6d). `Expression` is what is
+    left of R5b-1; `ForeignValue` is gone, a value of another unit being checked. A slice deletes its own; R5b-2 and R5b-3 add one for a GADT
     pattern and for a unified operator where they meet them.
 92. **A refused unit leaves the worker as it was.** `WalkState::reset` names every
     field; it cuts frames, values, rows, pool and lists to zero. On `Err` the loop
@@ -15451,7 +15456,7 @@ Line numbers without a file are compiler/ml/typecore.ml's of this commit. Nothin
 134. **Async.** The parser's `async` and `await` are read as they are; no call is made. OCaml types `Primitive_promise.unsafe_async(body)` and `unsafe_await(e)` (ast_async.ml:8, ast_await.ml:1). Here:
     - *a function*: `promise<'a>` is unified with its result, at the FIRST PARAMETER's pattern, before the body (2816); then the body against `'a`. When nothing is expected the answer is the promise of the body's type.
     - *`await e`*: `e` against `promise<'a>`; then `'a` with the expected type, at `e`. Expansive. OCaml types `e` a level up; nothing that is seen asks for that level.
-    - *The name* `Primitive_promise` is looked up as OCaml does: one `find`. Anything but the unit of that name declines (`ForeignValue`). It is the lookup that makes the unit a dependency.
+    - *The name* `Primitive_promise` is looked up as OCaml does: one `find`. No such unit is `Unbound_module` where the call would stand; a module of the program by that name declines (`Module`). It is the lookup that makes the unit a dependency.
     - `await` outside an async function is an error of the pass before the checker (`binary_ast/ppx/check.rs`), for `for await` too.
 135. **Dicts and spreads** (3246, 3268). `element_type` gets the container as a parameter; the frame is `Parts`. The parts OCaml groups the items of a spread into have ghost places that no error shows: an item is typed against the
     element's type, a spread against the container's, in the order written, and no node is made. All are expansive, `dict{}` too.
@@ -15568,8 +15573,9 @@ The decisions start at 140, so that R5b-5 and R5b-6 can count on from 109.
     the later one first), the size the least of 32, 64, .. that is at least half the
     number of tags. One sort of 8-byte keys; no table. The hash is in `src/types/typecore.rs` now
     and moves to a module that both checkers use. `Hashtbl.hash` reads a
-    string to its end. Objects keep the source's order: `flatten_fields` sorts by name
-    before anything reads it.
+    string to its end. An object's fields have the same order (typetexp.ml:592, 656): the
+    checker reads them sorted by name, but GenType reads them as stored
+    (translate_type_expr_from_types.ml:518). (Corrected: this said the source's order.)
 142. **`make_fixed_univars`** (typetexp.ml:677-703) looks at the variant nodes this annotation made, a
     range of `Extras::variants`, not at the type. Only when a binder was entered.
 143. **Fixed rows.** `type t = private [> ..]` and `private {..}` enter `t#row` first (typedecl.ml:1490),
@@ -15580,7 +15586,8 @@ The decisions start at 140, so that R5b-5 and R5b-6 can count on from 109.
     abbreviation (R6f); `private [< #a > #a]` is refused.
 144. **A tag as an expression** (2959-3015). When the expected type is a variant that has the tag `Rpresent`
     with an argument, the argument is typed against it, and the result is NOT unified again
-    (`re`, 2980). Everything else, a `Reither` tag and a constant too, makes `[> #k(t)]` from the argument typed without an expected type and
+    (`re`, 2980). A constant tag that a static expected row has `Rpresent` without an argument
+    is of the expected type as it stands: OCaml unifies there, and changes nothing. Everything else, a `Reither` tag too, makes `[> #k(t)]` from the argument typed without an expected type and
     unifies. The parser's list of arguments is one, or a tuple made without a node.
 145. **A tag as a pattern** (1625-1665): the row unified with the expected type first, then the
     payload. `Pat` is `Variant`, `a` the tag. OCaml's `row ref` is not kept: it is read by
@@ -15612,7 +15619,8 @@ The decisions start at 140, so that R5b-5 and R5b-6 can count on from 109.
 151. **Schemes with an open row.** The bit "has an opened row" is bit 30 of `Scheme::template`, written at the capture
     (`template_has_open_row`), and `MEMBER_OPEN_ROW` for a member: such a template is instantiated by `instance_open`, which gives each use its own
     settable-cells. `Graph::copy` and `instance` keep the name of a row variable (ctype.ml:826).
-152. **Declarations.** Well-foundedness starts again below an object or a variant (`rec_ok`, typedecl.ml:953). Variance: `Rpresent` as the row; `Reither` with the
+152. **Declarations.** An object or variant below a parameter (`type t<'a> = [> #a] as 'a`, `constraint 'a = {"x": 'b}`) declines at first: the checks of 10.16 name a part
+    by its index, which a tag does not have. R6b takes it up after the annotations, with parts named by `Name`. Well-foundedness starts again below an object or a variant (`rec_ok`, typedecl.ml:953). Variance: `Rpresent` as the row; `Reither` with the
     lower bits taken off; a settable field invariant (1127-1152). `flows_of` gets the three rules in place of its assertion.
 153. **Publication** writes the rows with the pools `segment.rs` has. Who writes values is 10.23's; until it is there, manifests only.
 
@@ -15663,9 +15671,20 @@ A `Coercion` frame has raised the level and `ObjectSet` may have: `expression` p
 | settable to read | `{@set "k": [#a]} :> {"k": [#a \| #b]}` | the other way, or both settable |
 | well-founded | `type rec t = [#leaf \| #node(t, t)]`, `type rec t = {"x": t}` | `type rec u = array<u>` |
 
-**Open.** `type t = private [> #a]`, `let f = (x: t) => (x :> [> #a])`: OCaml types it and then refuses the unit, "does not match the
-interface (inferred signature)", since the published type has `t#row` in it. The same for an object. The end of a
-unit gets that rule unless decided otherwise: a published value whose type names a `t#row` outside `t` is refused.
+**A `t#row` in a published value** (settled: as OCaml). `type t = private [> #a]`, `let f = (x: t) => (x :> [> #a])` is typed, and then the
+unit is refused at `f`, "does not match the interface (inferred signature)", since the type of `f` has `t#row` in it. An object the same.
+Put to OCaml: the refusal stands when an interface hides `f`, whether it shows `t` as it is or abstract; `array<..>` around the type changes nothing; a value
+of a submodule counts. Accepted: `t` itself in the type; the coercion inside a function whose type does not show it; a submodule with a
+written signature that hides `f`. So the question is asked of the values of the signature INFERRED for the unit, before an interface is compared.
+
+**Finding a tag in a row.** `tests/tests` and the runtime write 343 rows: median 2 tags, 99th percentile 18, 12 rows above 8, one above 32, with 69. Of 580 object
+types and literals the median is 1 field, the largest 7. The tags of a row are one run of 20-byte `RowFieldRow`s, no chain of pointers, and a tag is
+found by one compare a row: an estimated 6 to 10 instructions, so at most 700 for the row of 69, about what the rest of a tag costs, and 20 at the median. What
+is dear is not the search but the unification of the row: both rows flattened, sorted by text and merged, an estimated 100 or more a tag, for each use. Decision 144 leaves it
+out for both kinds of tag when the expected row is static, so a use is one search. A table would save under 700 instructions a use on one row
+known, and cost a load and a test on every other: not built. An object's fields ARE a chain (node, descriptor, list slot: an estimated 25 a field), 7
+at the most: not built either. These are estimates; the meter replaces them in step 4 with a unit that uses the last of 8, 69 and 1,000 tags and fields, and above 15 a tag or 40 a
+field the question is open again.
 
 **Declines, with an owner.** Coercions of data types, `int`, `string`: R6e. `private` without a row variable: R6f. A tag's or a field's warning attribute:
 R5b-5. `check_partial` and `check_unused` still decline (R5b-4), so step 2 of the slice waits for them. `Policy::Univars`: as before.
@@ -15682,4 +15701,12 @@ R5b-5. `check_partial` and `check_unused` still decline (R5b-4), so step 2 of th
 
 **Steps** at 1,000 and 10,000: tags and fields of an annotation, distinct, repeated, inherited; aliases of rows; nested rows and objects; cases by tag; tags side by
 side in a tuple; reads of one object of n fields, closed (n a read, as OCaml's list) and open; literals of n fields; coercion of an object of n fields and of one n deep.
-A use of a tag at a type of n tags costs n, in OCaml too: n tags built are n * n, and the test says so.
+A use of a tag at a type of n tags searches n rows, a read of an object of n fields n nodes: the test states n uses at n tags as n * n and holds the constant ("Finding a tag").
+
+**The generator** has to make these on purpose, since a wrong accept would hide there. Each line was put to OCaml.
+- *A conjunction whose payloads the end of the match unifies (146), used later.* `(x: [< #a(int) | #a('p) | #b > #b], k: 'p => bool)`: with `#a(n) if n > 0`, then `#a(m) if k(m)`,
+  `k` is `int => bool`. With `#a(1)`, then `#a("s")`: refused at the second. With `#a(_)` alone and `k("s")` after the match: accepted, `#a(int) & (string) & ('a)`. A conjunction
+  that cannot be unified, `#a(int) | #a(string)`, is accepted with `#a(n)`, `#a(_)` and without `#a`.
+- *A tag excluded after the match, elsewhere (148).* `r = {contents: []}`; `g = x => {Array.push(r.contents, x); switch x {| #a => 1 | #b => 2}}`; a LATER function pushes a `[#a]`: refused at
+  `#b` in `g`. With `[#a | #b]`: accepted. The same between two functions inside one.
+- *`t#row`* in a value of the unit, below a type, in a submodule with and without a signature, with an interface.

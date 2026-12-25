@@ -16,8 +16,6 @@ pub enum Declined {
     /// An expression that stands alone, `let rec`, a default, an annotation in an
     /// expression. (R5b-1)
     Expression,
-    /// A value of another unit, or one named by a path. (R5b-1)
-    ForeignValue,
     /// `{a, ...R.t as rest}`, a record pattern that binds the rest.
     RecordRest,
     /// A label, at a parameter or in a call, and a partial application. (R5b-3)

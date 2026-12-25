@@ -39,7 +39,6 @@ CHECKED = "Checked"
 REASONS = [
     "Arity",
     "Expression",
-    "ForeignValue",
     "RecordRest",
     "Labels",
     "Jsx",

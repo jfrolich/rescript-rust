@@ -1090,6 +1090,24 @@ fn the_errors_of_promises_have_ocamls_place() {
     }
 }
 
+/// Without the unit there is no such module, at the first parameter of the function and
+/// at the operand of `await`.
+#[test]
+fn a_promise_needs_the_unit_of_the_runtime() {
+    let mut side = NewSide::new();
+    for (text, place) in [
+        ("let f = async x => 1", "x"),
+        ("let f = async (x, y) => Nope", "x"),
+    ] {
+        assert_eq!(old_values(text), Verdict::Rejected, "{text}");
+        assert_eq!(new_values(&mut side, text, WAYS[0]), Verdict::Rejected);
+        let (arena, _) = parsed(text);
+        let error = side.worker.w.error.expect("a named error");
+        let found = (error.kind, written(&arena, text, error.loc));
+        assert_eq!(found, (super::walk::ErrorKind::UnboundModule, place));
+    }
+}
+
 #[test]
 fn promises_are_linear() {
     let library = promise_unit();

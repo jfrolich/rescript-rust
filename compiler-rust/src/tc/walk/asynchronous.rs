@@ -3,6 +3,7 @@
 use super::super::decl::{predefined_index, variable};
 use super::super::graph::{NONE, Ty};
 use super::super::name_table::Name;
+use super::super::names::{PathError, PathErrorKind};
 use super::super::pattern::constructor;
 use super::super::scope::{Namespace, ResolvedKind};
 use super::super::{Declined, Stop};
@@ -15,10 +16,10 @@ const PROMISE: u32 = predefined_index("promise");
 impl<'a> Walker<'a> {
     /// The unit whose `unsafe_async: 'a => promise<'a>` and `unsafe_await:
     /// promise<'a> => 'a` OCaml's checker is given (compiler/ml/ast_async.ml:8,
-    /// ast_await.ml:5) is looked up as any name is, so that the unit depends on it.
-    /// A module of the program by that name, or no such unit, declines.
-    /// `Scopes::lookup_path` of one component.
-    fn promise_unit(&mut self) -> Result<(), Stop> {
+    /// ast_await.ml:5) is looked up as any name is, so that the unit depends on it;
+    /// without such a unit that is an error at `loc`, where the call stands. A module
+    /// of the program by that name declines. `Scopes::lookup_path` of one component.
+    fn promise_unit(&mut self, loc: u32) -> Result<(), Stop> {
         let annot = &mut self.annot;
         let name = [Name(annot.st.promise_unit)];
         let modules = &mut annot.st.modules;
@@ -27,8 +28,16 @@ impl<'a> Walker<'a> {
             .lookup_path(Namespace::Module, &name, modules, annot.units);
         match found.map(|found| found.item.kind()) {
             Ok(ResolvedKind::Unit(_)) => Ok(()),
-            Ok(ResolvedKind::Binder(_) | ResolvedKind::Import(_)) | Err(_) => {
-                Err(Stop::Declined(Declined::ForeignValue))
+            // A module of the unit, or of one it opens.
+            Ok(ResolvedKind::Binder(_) | ResolvedKind::Import(_)) => {
+                Err(Stop::Declined(Declined::Module))
+            }
+            Err(_unbound) => {
+                let error = PathError {
+                    kind: PathErrorKind::UnboundModule,
+                    component: 0,
+                };
+                Err(self.refuse(ErrorKind::UnboundModule, loc, error.word()))
             }
         }
     }
@@ -44,7 +53,8 @@ impl<'a> Walker<'a> {
     /// body (compiler/ml/typecore.ml:2816-2826), so a result that is no promise is an
     /// error there. [`Walker::promise_unit`]; two nodes and one unification.
     pub(super) fn async_body(&mut self, first: PatIdx, result: Ty) -> Result<Ty, Stop> {
-        self.promise_unit()?;
+        let loc = self.annot.arena.get_pat(first).ppat_loc.0;
+        self.promise_unit(loc)?;
         if result.0 == NONE {
             return Ok(result);
         }
@@ -52,10 +62,7 @@ impl<'a> Walker<'a> {
         let promise = self.promise(body);
         match self.annot.c.unify(promise, result) {
             Ok(()) => Ok(body),
-            Err(_clash) => {
-                let loc = self.annot.arena.get_pat(first).ppat_loc.0;
-                Err(self.refuse(ErrorKind::ExprTypeClash, loc, NONE))
-            }
+            Err(_clash) => Err(self.refuse(ErrorKind::ExprTypeClash, loc, NONE)),
         }
     }
 
@@ -67,7 +74,8 @@ impl<'a> Walker<'a> {
         operand: ExprIdx,
         walk: Walk,
     ) -> Result<Flow, Stop> {
-        self.promise_unit()?;
+        let loc = self.location(operand);
+        self.promise_unit(loc)?;
         self.push_frame(node, FrameKind::Await, walk);
         let ty = variable(&mut self.annot.c.g);
         self.w.values.push(ty.0);

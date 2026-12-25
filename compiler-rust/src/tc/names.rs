@@ -52,6 +52,14 @@ pub struct PathError {
     pub component: u16,
 }
 
+impl PathError {
+    /// O(1): both in one word, the kind in the low 8 bits: what
+    /// `ErrorKind::UnboundModule` carries.
+    pub fn word(self) -> u32 {
+        u32::from(self.component) << 8 | self.kind as u32
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum PathErrorKind {
@@ -556,8 +564,8 @@ impl Scopes {
         Ok(found)
     }
 
-    /// [`Scopes::lookup_path`] of a type, for a caller that needs the
-    /// type's identity: a path that goes through a module of a named module
+    /// [`Scopes::lookup_path`] of a type or a value, for a caller that needs
+    /// the type's identity, or those in the type of the value: a path that goes through a module of a named module
     /// type or a functor's parameter ([`ModuleShape::Abstract`]) is
     /// [`PathErrorKind::Abstract`] at the first such component when the type
     /// exists, because the row found is the module type's item, which every
@@ -566,11 +574,12 @@ impl Scopes {
     /// `lookup_path`'s. (R5a-2b)
     pub fn type_path(
         &mut self,
+        ns: Namespace,
         path: &[Name],
         modules: &mut Vec<Found>,
         source: &mut dyn UnitSource,
     ) -> Result<Found, PathError> {
-        match self.walk_path(Namespace::Type, path, modules, source)? {
+        match self.walk_path(ns, path, modules, source)? {
             (found, NONE) => Ok(found),
             (_, component) => Err(path_error(PathErrorKind::Abstract, component as usize)),
         }
@@ -835,6 +844,15 @@ impl Scopes {
             unit: self.imported_members[row as usize].origin & UNIT_MASK,
             declaration: item.payload,
         }
+    }
+
+    /// O(1), three loads: the unit of an imported member of the value namespace
+    /// and its row there, `SignaturePools::values`. (R5b-1)
+    pub fn imported_value(&self, row: u32) -> (u32, u32) {
+        let (_, item) = self.item(row);
+        debug_assert_eq!(item.kind, ExportKind::Value);
+        let unit = self.imported_members[row as usize].origin & UNIT_MASK;
+        (unit, item.payload)
     }
 
     // ----- R4f: usage and the warnings of a lookup -----

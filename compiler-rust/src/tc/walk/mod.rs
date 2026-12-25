@@ -227,6 +227,9 @@ pub const COPIED: u32 = NONE - 1;
 pub enum ErrorKind {
     /// `a`: the last component of the path, a `Name`.
     UnboundValue,
+    /// A module of a path (compiler/ml/typetexp.ml:65-85). `a`:
+    /// which one and why, `names::PathError::word`.
+    UnboundModule,
     LiteralOverflow,
     UnknownLiteral,
     /// `a`: the `Name`.
@@ -246,8 +249,6 @@ pub enum ErrorKind {
     /// `a`: the binder of the later value.
     JsNameClash,
     // Constructors, labels and what is built of them. (R5b-2)
-    /// `a`: the `names::PathErrorKind`.
-    UnboundModule,
     /// `a`: the `Key`, as of the next three.
     UnboundConstructor,
     UnboundLabel,

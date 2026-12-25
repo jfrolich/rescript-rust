@@ -1,47 +1,238 @@
 //! Tests of the walk over expressions (CHECKER_REWRITE.md 10.22).
 
-use super::decl_oracle::{NewSide, Published, Verdict, parsed, unit_of};
+use super::decl_oracle::{Library, NewSide, Published, Verdict, parsed, unit_of};
+use super::name_table::Name;
+use super::r5a2b_tests::text_at;
 use super::scope::WarningKind;
 use super::segment::Segment;
 use super::unit::Worker;
-use super::walk_oracle::{WAYS, Ways, generate, new_values, old_values, shrink, source};
+use super::walk::ErrorKind;
+use super::walk_oracle::{
+    Around, LIBRARY, WAYS, Ways, generate, new_values, new_values_opening, old_values,
+    old_values_in, shrink, source,
+};
 use super::{Declined, Stop, steps};
 use std::sync::Arc;
 
-/// Every seed alike by today's checker and by the new one, driven in every way.
-#[test]
-fn generated_units_agree() {
-    let mut side = NewSide::new();
+/// Seeds `seeds` alike by today's checker and by the new one, driven in every
+/// way: how many both accept and both refuse.
+fn agree(seeds: std::ops::Range<u64>, around: Around) -> (u32, u32) {
+    let library = Library::new(&LIBRARY);
+    let opens = around.opens();
+    let old = |text: &str| old_values_in(&library.registry, &opens, text);
+    let new = |side: &mut NewSide, text: &str, ways| new_values_opening(side, &opens, text, ways);
+    let mut side = library.worker();
     let (mut accepted, mut refused) = (0, 0);
-    for seed in 0..7_000 {
-        let unit = generate(seed);
+    for seed in seeds {
+        let unit = generate(seed, around);
         let text = source(&unit);
-        let old = old_values(&text);
+        let expected = old(&text);
         for ways in WAYS {
-            let new = new_values(&mut side, &text, ways);
-            if new == old {
+            if new(&mut side, &text, ways) == expected {
                 continue;
             }
-            let side = std::cell::RefCell::new(NewSide::new());
+            let side = std::cell::RefCell::new(library.worker());
             let small = shrink(&unit, &|unit| {
                 let text = source(unit);
-                new_values(&mut side.borrow_mut(), &text, ways) != old_values(&text)
+                new(&mut side.borrow_mut(), &text, ways) != old(&text)
             });
             let text = source(&small);
-            let new = new_values(&mut side.borrow_mut(), &text, ways);
-            panic!(
-                "seed {seed} {ways:?}\n{text}\ntoday: {:?}\nnew: {new:?}",
-                old_values(&text)
-            );
+            let found = new(&mut side.borrow_mut(), &text, ways);
+            let expected = old(&text);
+            panic!("seed {seed} {around:?} {ways:?}\n{text}\ntoday: {expected:?}\nnew: {found:?}");
         }
-        match old {
+        match expected {
             Verdict::Accepted(_) => accepted += 1,
             Verdict::Rejected => refused += 1,
             Verdict::Declined(reason) => panic!("seed {seed}: {reason:?}"),
         }
     }
-    println!("{accepted} accepted, {refused} refused");
-    assert!(accepted >= 1_000 && refused >= 500, "{accepted} {refused}");
+    println!("{around:?}: {accepted} accepted, {refused} refused");
+    (accepted, refused)
+}
+
+#[test]
+fn generated_units_agree() {
+    let (accepted, refused) = agree(0..7_000, Around::Nothing);
+    assert!(accepted >= 800 && refused >= 500, "{accepted} {refused}");
+}
+
+/// The same with values of other units: by a path, through an alias of a
+/// module, and from an open.
+#[test]
+fn generated_units_over_a_library_agree() {
+    for around in [Around::Library, Around::Opened] {
+        let (accepted, refused) = agree(0..4_000, around);
+        assert!(accepted >= 400 && refused >= 400, "{accepted} {refused}");
+    }
+}
+
+/// Paths written for a rule, with OCaml's verdict, over [`LIBRARY`].
+#[test]
+fn values_of_other_units_have_their_type() {
+    let library = Library::new(&LIBRARY);
+    let mut side = library.worker();
+    for (text, accepted) in [
+        // One value by its path, by an alias and by another: one type.
+        ("let f = c => c ? Vals.shape : Via.V.shape", true),
+        ("let f = c => c ? Vals.Sub.many(1) : Via.S.many(2)", true),
+        ("let f = c => c ? Vals.put(1) : Via.put(1)", true),
+        ("let f = c => c ? Via.many(1) : Vals.Sub.many(1)", false),
+        // An abbreviation is what it stands for, in the unit that names it.
+        ("let f = c => c ? 1 : Vals.num", true),
+        ("let f = c => c ? \"\" : Via.V.Sub.text", true),
+        ("let f = c => c ? \"\" : Vals.num", false),
+        (
+            "let a = Vals.first(Vals.both(1))\nlet f = c => c ? a : 1",
+            true,
+        ),
+        // Each use is another instance, also after the template is made.
+        (
+            "let a = Vals.same(1)\nlet b = Vals.same(\"\")\nlet c = Vals.same('c')\nlet d = Vals.same(1.5)",
+            true,
+        ),
+        // The part a later item of its unit gave is that type.
+        ("let f = c => c ? Vals.later : Via.V.later", true),
+        // A name of the unit is not one of another.
+        ("let a = same", false),
+        ("let a = Vals.missing", false),
+        ("let a = Vals.t", false),
+        ("let a = Vals.Missing.x", false),
+        ("let a = Missing.x", false),
+        ("let a = Case.x", false),
+        ("let x = 1\nlet a = Case.x", false),
+    ] {
+        for ways in WAYS {
+            let new = new_values(&mut side, text, ways);
+            assert_eq!(new, old_values_in(&library.registry, &[], text), "{text}");
+            assert_eq!(matches!(new, Verdict::Accepted(_)), accepted, "{text}");
+        }
+    }
+}
+
+/// What a path to no value is an error about, and where.
+#[test]
+fn a_path_to_no_value_says_which_module() {
+    let library = Library::new(&LIBRARY);
+    let mut side = library.worker();
+    for (path, kind, component) in [
+        ("missing", ErrorKind::UnboundValue, None),
+        ("Vals.missing", ErrorKind::UnboundValue, None),
+        ("Via.S.Deep.missing", ErrorKind::UnboundValue, None),
+        ("Missing.x", ErrorKind::UnboundModule, Some(0)),
+        ("Vals.Missing.x", ErrorKind::UnboundModule, Some(1)),
+        ("Via.S.Missing.x", ErrorKind::UnboundModule, Some(2)),
+    ] {
+        let text = format!("let a = f => f({path})");
+        let (arena, structure) = parsed(&text);
+        let NewSide { worker, units, .. } = &mut side;
+        let answer = worker.walk(&unit_of(&arena, &structure), units);
+        assert_eq!(answer, Err(Stop::Error), "{path}");
+        let error = worker.w.error.expect("an error of the walk");
+        assert_eq!(error.kind, kind, "{path}");
+        assert_eq!(text_at(&arena, &text, error.loc), path);
+        match component {
+            Some(component) => assert_eq!(error.a >> 8, component, "{path}"),
+            None => assert_eq!(worker.scopes.names.text(Name(error.a)), "missing"),
+        }
+        worker.reset();
+    }
+}
+
+/// A value whose type has a part that is not built declines with the part's
+/// reason, and one that is not used does not matter.
+#[test]
+fn a_value_of_an_unbuilt_type_declines() {
+    let library = Library::new(&[
+        ("Row", "let o = {\"a\": 1}\nlet v = #a\nlet fine = 1"),
+        (
+            "Mod",
+            "module type S = {\n  type t\n  let x: t\n}\nmodule A: S = {\n  type t = int\n  let x = 1\n}",
+        ),
+    ]);
+    let mut side = library.worker();
+    for (text, reason) in [
+        ("let a = Row.o", Declined::ObjectType),
+        ("let a = Row.v", Declined::PolyVariantType),
+        ("let a = Mod.A.x", Declined::AbstractModule),
+    ] {
+        let answer = new_values(&mut side, text, Ways::default());
+        assert_eq!(answer, Verdict::Declined(reason), "{text}");
+    }
+    let fine = new_values(&mut side, "let a = Row.fine", Ways::default());
+    assert!(matches!(fine, Verdict::Accepted(_)));
+}
+
+/// Steps of `text(n)` over the units `library(n)`, at 1,000 and 10,000.
+fn linear_over(
+    shape: &str,
+    library: impl Fn(usize) -> String,
+    text: impl Fn(usize) -> String,
+    per_element: u64,
+) {
+    let count = |n: usize| {
+        let other = library(n);
+        let segments = on_a_deep_stack(move || Library::new(&[("Dep", &other)]).segments);
+        let mut side = NewSide::new();
+        side.units.list = segments;
+        let (arena, structure) = parsed(&text(n));
+        let NewSide { worker, units, .. } = &mut side;
+        let steps = steps::scope(|| {
+            let answer = worker
+                .check_unit(&unit_of(&arena, &structure), units)
+                .map(drop);
+            assert_eq!(answer, Ok(()), "{shape}");
+        });
+        assert_eq!(worker.st.foreign.live(), 0, "{shape}");
+        steps
+    };
+    let (small, large) = (count(1_000), count(10_000));
+    println!("{shape}: {small} steps at 1,000, {large} at 10,000");
+    assert!(
+        large <= 12 * small && large <= per_element * 10_000 + 400,
+        "{shape}: {small}, {large}"
+    );
+}
+
+/// A value is translated once a unit, and what it costs is its own type and
+/// not the unit it is of.
+#[test]
+fn values_of_other_units_are_linear() {
+    let lines = |n: usize, line: &dyn Fn(usize) -> String| (0..n).map(line).collect::<String>();
+    linear_over(
+        "uses of one value",
+        |_| "let same = x => x".to_string(),
+        |n| lines(n, &|at| format!("let x{at} = Dep.same(1)\n")),
+        60,
+    );
+    linear_over(
+        "a use of each value",
+        |n| lines(n, &|at| format!("let v{at} = x => x\n")),
+        |n| lines(n, &|at| format!("let x{at} = Dep.v{at}(1)\n")),
+        90,
+    );
+    linear_over(
+        "a value of n parameters",
+        |n| format!("let f = ({}) => 1", lines(n, &|at| format!("x{at},"))),
+        |_| "let g = Dep.f\nlet h = Dep.f\nlet i = Dep.f".to_string(),
+        60,
+    );
+}
+
+/// The types of other units a value brings, and the values, are gone with the
+/// unit, accepted, refused or declined.
+#[test]
+fn values_of_other_units_leave_nothing() {
+    let library = Library::new(&LIBRARY);
+    let mut side = library.worker();
+    let text = "let a = Via.S.many(1)\nlet b = Vals.nested(Via.deep(a))";
+    let expected = new_values(&mut side, text, Ways::default());
+    assert!(matches!(expected, Verdict::Accepted(_)));
+    for last in ["", "let c = missing", "let c = [1]", "let c = 1(2)"] {
+        let _ = new_values(&mut side, &format!("{text}\n{last}"), Ways::default());
+        assert_eq!(side.worker.st.foreign.live(), 0);
+        assert_eq!(new_values(&mut side, text, Ways::default()), expected);
+    }
 }
 
 /// Leave the generated units and the new checker's verdicts in the directory
@@ -52,12 +243,20 @@ fn write_units_for_ocaml() {
     let directory = std::env::var("TC_UNITS").expect("TC_UNITS names a directory");
     let count: u64 = std::env::var("TC_COUNT").map_or(20_000, |count| count.parse().unwrap());
     let directory = std::path::Path::new(&directory);
-    let mut side = NewSide::new();
+    let library = Library::new(&LIBRARY);
+    for (name, text) in LIBRARY {
+        std::fs::write(directory.join(format!("{name}.res")), text).unwrap();
+    }
+    let mut side = library.worker();
     let mut verdicts = String::new();
     for seed in 0..count {
-        let text = source(&generate(seed));
+        // The script compiles those of a number that is 2 more than one of 3
+        // with `OPENS`.
+        let around = [Around::Nothing, Around::Library, Around::Opened][seed as usize % 3];
+        let text = source(&generate(seed, around));
         std::fs::write(directory.join(format!("U{seed}.res")), &text).unwrap();
-        let word = match new_values(&mut side, &text, Ways::default()) {
+        let answer = new_values_opening(&mut side, &around.opens(), &text, Ways::default());
+        let word = match answer {
             Verdict::Accepted(_) => "accepted",
             Verdict::Rejected => "refused",
             Verdict::Declined(_) => "declined",
@@ -229,6 +428,10 @@ fn calls_with_labels_have_their_verdict() {
         ("f => {let _ = f(~a=?Some(1), 1); f(~a=2, ...)}", true),
         ("f => {let _ = f(~a=?Some(1), ~b=?Some(\"\")); f()}", true),
         ("f => {let _ = f(~a=?Some(1), ~b=?Some(\"\")); f(1)}", false),
+        (
+            "f => {let _ = f(~a=?Some(1), ~b=?Some(\"\")); f(~a=2, ())}",
+            false,
+        ),
         ("f => {let _ = f(~a=?Some(1), ()); f()}", true),
         ("f => {let _ = f(~a=?Some(1), 1); f()}", false),
         ("f => {let _ = f(~a=?Some(1)); f(~a=2, ())}", false),
@@ -248,6 +451,22 @@ fn calls_with_labels_have_their_verdict() {
             assert_eq!(new, old_values(&text), "{text} {ways:?}");
             assert_eq!(matches!(new, Verdict::Accepted(_)), accepted, "{text}");
         }
+    }
+}
+
+/// Warning 43 (4561-4563): `?` for a parameter that is not optional, and for no
+/// other.
+#[test]
+fn a_question_mark_for_a_plain_parameter_warns() {
+    for (body, warnings) in [
+        (
+            "(f, x) => {let _ = f(~a=1); f(~a=?x)}",
+            vec![WarningKind::NonoptionalLabel],
+        ),
+        ("(f, x) => {let _ = f(~a=?x, 1); f(~a=?x, 2)}", vec![]),
+        ("f => {let _ = f(~a=1); f(~a=2)}", vec![]),
+    ] {
+        assert_eq!(check(&format!("let h = {body}")), Ok(warnings), "{body}");
     }
 }
 
@@ -280,9 +499,38 @@ fn the_errors_of_a_call_have_ocamls_place() {
         ("f => {let _ = f(~a=1, ~b=2); f(~a=1, ~a=22)}", ApplyWrongLabel, "22"),
         ("f => {let _ = f(~a=1, ~b=2); f(~b=\"\", ~c=33)}", ApplyWrongLabel, "33"),
         ("f => {let _ = f(~a=1, ~b=2); f(~b=\"\")}", ExprTypeClash, "\"\""),
-        ("ff => {let _ = ff(~a=1, ~b=2); (ff)(~a=1)}", UncurriedArityMismatch, "ff"),
-        ("ff => {let _ = ff(1); let y = 1; {ff}(1, 2, ...)}", ApplyNonFunction, "ff"),
-        ("f => {let _ = f(1)(2); f(1, 22, ...)}", ApplyWrongLabel, "22"),
+        // The first parameter's argument first, whatever the order of the call.
+        (
+            "f => {let _ = f(~a=1, ~b=2); f(~b=\"yy\", ~a=\"x\")}",
+            ExprTypeClash,
+            "\"x\"",
+        ),
+        (
+            "f => {let _ = f(~b=2, ~a=1); f(~a=\"x\", ~b=\"yy\")}",
+            ExprTypeClash,
+            "\"yy\"",
+        ),
+        // The first argument left over.
+        (
+            "f => {let _ = f(~a=1); f(~c=11, ~d=22, ...)}",
+            ApplyWrongLabel,
+            "11",
+        ),
+        (
+            "ff => {let _ = ff(~a=1, ~b=2); (ff)(~a=1)}",
+            UncurriedArityMismatch,
+            "ff",
+        ),
+        (
+            "ff => {let _ = ff(1); let y = 1; {ff}(1, 2, ...)}",
+            ApplyNonFunction,
+            "ff",
+        ),
+        (
+            "f => {let _ = f(1)(2); f(1, 22, ...)}",
+            ApplyWrongLabel,
+            "22",
+        ),
         ("f => {let _ = f(1); f({\"\"})}", ExprTypeClash, "\"\""),
         ("f => {let _ = f(1); f(1, {22}, ...)}", ApplyNonFunction, "f"),
         ("f => {let _ = f(~a=1); f({22})}", ApplyWrongLabel, "22"),
@@ -337,14 +585,7 @@ fn the_rows_of_a_call() {
 #[test]
 fn a_construct_that_is_not_built_declines() {
     for (text, reason) in [
-        ("let a = M.x", Declined::ForeignValue),
         ("let a = (~x) => x", Declined::Labels),
-        // No unit has the runtime's functions here.
-        ("let a = async () => 1", Declined::ForeignValue),
-        (
-            "let a = async p => {let _ = p; await p}",
-            Declined::ForeignValue,
-        ),
         ("let a = #a", Declined::VariantExpression),
         ("let a = {\"a\": 1}", Declined::ObjectExpression),
         ("let a = x => (x :> int)", Declined::Coercion),
@@ -360,7 +601,10 @@ fn a_construct_that_is_not_built_declines() {
         ("let a = (x: int) => x", Declined::Expression),
         ("let a: int = 1", Declined::Expression),
         ("let a = x => {x; #a}", Declined::VariantExpression),
-        ("let a = x => if x { #a } else { 2 }", Declined::VariantExpression),
+        (
+            "let a = x => if x { #a } else { 2 }",
+            Declined::VariantExpression,
+        ),
         ("let a = {let rec f = x => f(x); f}", Declined::Expression),
     ] {
         assert_eq!(check(text), Err(Stop::Declined(reason)), "{text}");
