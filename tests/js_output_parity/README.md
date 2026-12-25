@@ -150,7 +150,8 @@ Current focused coverage:
   external module that shadows no global once nothing reads it. A module that only
   the source names is imported, takes its name, and shadows no global either.
   `Order*.res` have a static use and an `import` in two parts of one construct:
-  the part compiled first decides whether the import is static.
+  the part compiled first decides whether the import is static. In `Lower*.res` no
+  pass asks before the lowering, so that check mode sees who asks first there.
 - `reserved_names.res`: variables whose names JavaScript reserves.
 - `compile_order.res`: every construct with more than one part, each part with a
   loop that needs a label. The numbers of the labels show the order in which the

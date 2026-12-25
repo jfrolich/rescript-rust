@@ -34,6 +34,7 @@ pub(super) fn apply_js_flatten_and_mark_dead_pass(
         jsx_preserve,
     )
 }
+pub(super) use crate::js_ir::op::UsedStats;
 pub(super) use crate::lambda::js_shake::apply_js_shake_pass;
 pub(super) use crate::lambda::lam_coercion::extract_toplevel_exports;
 pub(super) use crate::lambda::lam_compile_external::external_module_import_attributes;
@@ -4624,7 +4625,7 @@ fn js_flatten_and_mark_dead_materializes_strict_identity_optional_record_fields_
 }
 
 #[test]
-fn js_flatten_and_mark_dead_keeps_alias_bound_deep_constant_records_inline_like_ocaml() {
+fn js_flatten_and_mark_dead_binds_the_elements_of_an_alias_of_constants_like_ocaml() {
     let mut j = JsArena::new();
     let record = Ident::create_local("v");
     let deps = apply_js_flatten_and_mark_dead_pass(
@@ -4669,7 +4670,7 @@ fn js_flatten_and_mark_dead_keeps_alias_bound_deep_constant_records_inline_like_
 
     expect_dump!(
         dump::block(&deps.program.arena, &deps.program.block),
-        "let[Alias,DeadPure] v = CamlBlock[Immutable, Record(RecordTag { fields: [(\"a\", false), (\"b\", false)], logical_field_count: None, mutable_flag: Immutable, array: false })](OptionalBlock[true](3), CamlBlock[Immutable, Record(RecordTag { fields: [(\"xx\", false), (\"yy\", false)], logical_field_count: None, mutable_flag: Immutable, array: false })](2, 3))"
+        "Block{let[Strict] v_a = OptionalBlock[true](3); let[Strict] v_b = CamlBlock[Immutable, Record(RecordTag { fields: [(\"xx\", false), (\"yy\", false)], logical_field_count: None, mutable_flag: Immutable, array: false })](2, 3); let[Alias,DeadPure] v = CamlBlock[Immutable, Record(RecordTag { fields: [(\"a\", false), (\"b\", false)], logical_field_count: None, mutable_flag: Immutable, array: false })](v_a, v_b)}"
     );
 }
 
