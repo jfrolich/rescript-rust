@@ -1152,6 +1152,7 @@ pub(crate) fn prepare_lower(
         })
         .collect();
     let stats = lowered.switch_stats;
+    let exports = lowered.exported_idents();
     let unsealed = lowered
         .unsealed
         .expect("check mode keeps the unsealed unit")
@@ -1175,7 +1176,7 @@ pub(crate) fn prepare_lower(
         qualified,
         arena: exported.program.arena,
         block: exported.program.block,
-        exports: lowered.exports,
+        exports,
         asked_modules,
         error: lowered.error,
         stats,

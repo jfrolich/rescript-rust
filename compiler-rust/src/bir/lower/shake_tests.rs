@@ -532,7 +532,7 @@ fn a_module_of_the_unit_named_like_a_runtime_module_is_an_import_of_its_own() {
         assert_eq!(names, [name, "Primitive_option$1"]);
         let modules = lowered.modules.iter().map(|import| lowered.program.arena.pools.j_modules[import.index()].clone()).collect();
         let exported = bridge_j::export_lowered(&lowered.program).unwrap().program;
-        let mut unit = LambdaCompiler::bir_unit_program(exported.program.arena, exported.program.block, lowered.exports.clone());
+        let mut unit = LambdaCompiler::bir_unit_program(exported.program.arena, exported.program.block, lowered.exported_idents());
         unit.modules = modules;
         let text = crate::js_ir::print_deps_program_with_directives_and_options(&unit, Some(&paths), &[], false, false, false);
         let main = "globalThis.ext = () => 5;\nconst unit = require(\"./Unit.js\");\nconsole.log(unit.x, unit.y);\n";
@@ -860,7 +860,7 @@ fn two_declarations_of_one_identifier_live_together() {
             }
             let len = statements.len() as u32;
             let list = state.js.list(&mut state.arena, len, statements.into_iter());
-            let lowered = state.finish(list, out.finished, Default::default());
+            let lowered = state.finish(list, out.finished);
             let done = lowered.switch_stats.shaken;
             lowered.program.arena.validate(Some(lowered.program.root)).unwrap();
             let program = bridge_j::export_lowered(&lowered.program).unwrap().program;

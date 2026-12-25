@@ -135,17 +135,18 @@ mod tests {
     // from each reference to them and noted the nodes it passed.
     // T6v: 20 less, and 23 in the units with a switch: the exports are read
     // from the program and the fold over the top level is gone.
+    // T6v: one less, the exports are handed on as variables.
     #[test]
     fn full_unit_allocation_boundary_conditionals() {
-        assert_unit_allocation_count("conditionals", 70);
+        assert_unit_allocation_count("conditionals", 69);
     }
     #[test]
     fn full_unit_allocation_boundary_switches() {
-        assert_unit_allocation_count("switches", 92);
+        assert_unit_allocation_count("switches", 91);
     }
     #[test]
     fn full_unit_allocation_boundary_applications() {
-        assert_unit_allocation_count("applications", 70);
+        assert_unit_allocation_count("applications", 69);
     }
     #[test]
     fn full_unit_allocation_boundary_member_applications() {
@@ -158,7 +159,7 @@ mod tests {
     }
     #[test]
     fn full_unit_allocation_boundary_untagged() {
-        assert_unit_allocation_count("untagged", 144);
+        assert_unit_allocation_count("untagged", 143);
     }
 
     /// Import is outside measurement; fresh state construction, lowering

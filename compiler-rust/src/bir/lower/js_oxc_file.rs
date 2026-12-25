@@ -114,8 +114,7 @@ impl Unit for Names<'_> {
 }
 
 /// The text of the file of `lowered`, `Err` with the first reason for which the
-/// builder gives it up (decision 7), and for a unit that wants a source map. O(size of the unit), and one search among
-/// the variables per export.
+/// builder gives it up (decision 7), and for a unit that wants a source map. O(size of the unit).
 pub(crate) fn text(lowered: Lowered<Oxc<'_>>, resolver: &ModulePathResolver, directives: &[String], side_effect: Option<&str>, source_map: Option<&sourcemap::Options<'_>>) -> Result<String, Unsupported> {
     // The spans here are indices of `Oxc::locations`, those of `emit/sourcemap.rs`
     // rows of its own: nothing converts them yet (THREE_TREES 11.4, "T6v").
@@ -175,9 +174,9 @@ pub(crate) fn text(lowered: Lowered<Oxc<'_>>, resolver: &ModulePathResolver, dir
     }
     let exports: Vec<_> = exported
         .iter()
-        .map(|id| {
-            let variable = program.idents.iter().position(|ident| ident == id).and_then(|at| js.variables.met(crate::bir::VarId(at as u32)));
-            Export { variable: variable.expect("an exported variable is declared"), name: id.name() }
+        .map(|&variable| Export {
+            variable: js.variables.met(variable).expect("an exported variable is declared"),
+            name: program.idents[variable.index()].name(),
         })
         .collect();
     let body = js.b.take_body(&mut root, 0);
