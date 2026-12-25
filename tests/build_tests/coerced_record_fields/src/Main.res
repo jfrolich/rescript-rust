@@ -24,6 +24,10 @@ let written = (x, y) => { let r: mt = {a: x, b: y}; let s = (r :> mu); s.a = s.a
 let largeLocal = (x, y) => { let r: large = {a: x, b: y}; (r :> largeTurned).b }
 let largeLiteral = (x, y) => ({a: x, b: y}: large :> largeTurned).b
 let largeMissing = (x, y) => { let r: large = {a: x, b: y}; let s = (r :> largeTurned); (s.o, s.p) }
+// `o` and `p` are at one position, `b` at two.
+type largeSwapped = {p?: int, a: int, o?: int, n0?: int, n1?: int, n2?: int, n3?: int, n4?: int, n5?: int, n6?: int, n7?: int, n8?: int, n9?: int, n10?: int, n11?: int, n12?: int, n13?: int, n14?: int, n15?: int, n16?: int, n17?: int, b: int}
+let largeTwoUnwritten = (x, y) => { let param: large = {a: x, b: y}; let o = param.o; let p = (param :> largeSwapped).p; let a = param.a; (o, p, a) }
+let largeTwoPositions = (x, y) => { let param: large = {a: x, b: y}; let b = param.b; let c = (param :> largeSwapped).b; let a = param.a; (b, c, a) }
 let largeRead = (x, y) => { let r: ml = {a: x, b: y}; r.a = r.a + 1; let s = (r :> largeTurned); log(s.o); s.a + s.b }
 let largeWritten = (x, y) => { let r: ml = {a: x, b: y}; let s = (r :> mlTurned); s.a = s.a + 1; r.a + s.b }
 // The arity of a function in a record of another unit.

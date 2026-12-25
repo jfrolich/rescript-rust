@@ -134,11 +134,10 @@ pub(crate) fn hit_with_work(e: &Engine<'_>, root: NodeId, var: VarId, work: &mut
 
 /// The variables of the projections [`eliminate_tuple`] found.
 struct Projected {
-    /// By element of the block, with the position the read names.
-    elements: DenseTable<(i32, VarId)>,
-    /// The fields a sparse record does not write, ascending by position, with
-    /// what the read says of the field.
-    unwritten: Vec<(i32, FieldDbgInfo, VarId)>,
+    /// By element of the block.
+    elements: DenseTable<VarId>,
+    /// The fields a sparse record does not write, ascending by position.
+    unwritten: Vec<(i32, VarId)>,
     /// The earlier variables of the written fields that are read again, with
     /// the element.
     again: Vec<(VarId, usize)>,
@@ -185,15 +184,12 @@ fn eliminate_tuple(
         {
             match tag.field_at(*index, info.name(), len) {
                 FieldAt::Written(element) => {
-                    if let Some((before, first)) = projected.elements.get(element) {
-                        if before != *index {
-                            return None;
-                        }
+                    if let Some(first) = projected.elements.get(element) {
                         projected.again.push((first, element));
                     }
-                    projected.elements.insert(element, (*index, field));
+                    projected.elements.insert(element, field);
                 }
-                FieldAt::NotWritten => projected.unwritten.push((*index, *info, field)),
+                FieldAt::NotWritten => projected.unwritten.push((*index, field)),
                 FieldAt::Missing => return None,
             }
             body = next;
@@ -204,15 +200,12 @@ fn eliminate_tuple(
     // The last projection of a position is the one that counts.
     let unwritten = &mut projected.unwritten;
     unwritten.reverse();
-    unwritten.sort_by_key(|(at, ..)| *at);
-    if unwritten.windows(2).any(|pair| pair[0].0 == pair[1].0 && pair[0].1.name() != pair[1].1.name()) {
-        return None;
-    }
+    unwritten.sort_by_key(|(at, _)| *at);
     let earlier = &mut projected.earlier;
     for &(first, element) in &projected.again {
-        earlier.push((first, projected.elements.get(element).expect("an element that was read").1));
+        earlier.push((first, projected.elements.get(element).expect("an element that was read")));
     }
-    unwritten.dedup_by(|(at, _, first), (kept, _, last)| {
+    unwritten.dedup_by(|(at, first), (kept, last)| {
         if at == kept {
             earlier.push((*first, *last));
         }
@@ -526,16 +519,16 @@ fn block_binding(
     };
     let mut unwritten = projected.unwritten.iter().peekable();
     for (element, (position, arg)) in fields.into_iter().enumerate() {
-        while let Some((.., var)) = unwritten.next_if(|(at, ..)| *at < position) {
+        while let Some((_, var)) = unwritten.next_if(|(at, _)| *at < position) {
             none(e, groups, *var);
         }
         e.detach(arg);
         match projected.elements.get(element) {
-            Some((_, var)) => groups.push(Group::Single(kind, var, arg)),
+            Some(var) => groups.push(Group::Single(kind, var, arg)),
             None => nop_cons(e, groups, arg),
         }
     }
-    for (.., var) in unwritten {
+    for (_, var) in unwritten {
         none(e, groups, *var);
     }
     for &(first, last) in &projected.earlier {
@@ -1027,9 +1020,8 @@ mod tests {
 
     /// `let param = {b: call(), d: 7}`, a record of five fields that writes those
     /// at 1 and 3. The fields are bound in the order of the type, `None` for one
-    /// that is not written. Two reads that give one variable to two fields leave
-    /// the block as it is. A field that is read twice is bound once, whether or
-    /// not the first variable is `used`.
+    /// that is not written. A field that is read twice is bound once, whether or
+    /// not the first variable is `used`. A read of no field leaves the block.
     #[test]
     fn named_block_of_a_sparse_record_binds_the_fields_by_name() {
         use crate::lambda::lam_tag_info::{SparseFields, TagInfo};
@@ -1043,8 +1035,9 @@ mod tests {
             (vec![(1, "b"), (3, "d"), (1, "b")], false, true),
             (vec![(1, "b"), (3, "d"), (1, "b"), (1, "b")], true, true),
             // One element, and one unwritten position, under two types.
-            (vec![(3, "d"), (0, "d")], true, false),
-            (vec![(0, "a"), (2, "c"), (0, "e")], true, false),
+            (vec![(3, "d"), (0, "d")], true, true),
+            (vec![(0, "a"), (2, "c"), (0, "e")], true, true),
+            (vec![(1, "b"), (7, "z")], true, false),
         ] {
             let mut a = LamArena::new();
             let param = id("param", 1);

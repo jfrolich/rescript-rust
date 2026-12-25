@@ -34,6 +34,8 @@ for (const name of [
 assert.deepEqual(main.named(), [10, 20]);
 assert.equal(main.written(10, 20), 1220);
 assert.deepEqual(main.largeMissing(10, 20), [undefined, undefined]);
+assert.deepEqual(main.largeTwoUnwritten(10, 20), [undefined, undefined, 10]);
+assert.deepEqual(main.largeTwoPositions(10, 20), [20, 20, 10]);
 assert.equal(main.largeRead(10, 20), 31);
 assert.equal(main.largeWritten(10, 20), 31);
 assert.equal(main.callSmallF(3), 3);
