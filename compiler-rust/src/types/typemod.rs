@@ -2386,7 +2386,7 @@ fn nondep_mty(
                     .as_ref()
                     .map(|pt| (**pt).clone())
                     .unwrap_or_else(|| DeclMty::MtySignature(std::sync::Arc::new(vec![])));
-                e.add_module(
+                e.add_module_arg(
                     *param,
                     crate::types::decl::ModuleDeclaration {
                         md_type: default_mty,
@@ -6310,6 +6310,10 @@ type RecModuleTypes = (Vec<crate::types::typedtree::TypedModuleDeclaration>, Env
 /// OCaml `Typemod.transl_recmodule_modtypes` (typemod.ml:914-981), shared by
 /// `module rec` structures and signatures. Returns the second transition's
 /// declarations and their environment (`env2`).
+///
+/// Every environment here has the modules of the group as OCaml's
+/// `add_module ~arg:true`: like a functor parameter they have no value yet, so
+/// none of them, nor a module inside, can be aliased by a body of the group.
 fn transl_recmodule_modtypes<'a>(
     tctx: &mut TypeCheckContext<'a>,
     env: &Env,
@@ -6329,7 +6333,7 @@ fn transl_recmodule_modtypes<'a>(
     for id in &mod_ids {
         let dummy =
             crate::types::decl::ModuleType::MtyIdent(Path::pident(ctx.create_ident("#recmod#")));
-        approx_env.add_module(*id, empty_module_decl(dummy));
+        approx_env.add_module_arg(*id, empty_module_decl(dummy));
     }
 
     ctx.init_def(ctx.current_stamp());
@@ -6342,7 +6346,7 @@ fn transl_recmodule_modtypes<'a>(
 
     let mut env0 = env.clone();
     for (id, mty) in &init_decls {
-        env0.add_module(*id, empty_module_decl(mty.clone()));
+        env0.add_module_arg(*id, empty_module_decl(mty.clone()));
     }
 
     // typemod.ml:957: `Warnings.without_warnings (fun () -> transition env0 init)`.
@@ -6365,7 +6369,7 @@ fn transl_recmodule_modtypes<'a>(
 
     let mut env1 = env.clone();
     for decl in &dcl1 {
-        env1.add_module(
+        env1.add_module_arg(
             decl.md_id,
             empty_module_decl(tctx.typed.module_type(decl.md_type).mty_type.clone()),
         );
@@ -6401,7 +6405,7 @@ fn transl_recmodule_modtypes<'a>(
 
     let mut rec_env = env.clone();
     for decl in &dcl2 {
-        rec_env.add_module(
+        rec_env.add_module_arg(
             decl.md_id,
             empty_module_decl(tctx.typed.module_type(decl.md_type).mty_type.clone()),
         );
