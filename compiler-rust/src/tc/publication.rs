@@ -32,10 +32,16 @@ use crate::parser::ast::{Attribute, PrimitiveRepr, TypeDeclaration, TypeKind, Va
 /// and only the lowering of a value's path reads it.
 const NOPOS: i32 = -1;
 
-/// The stamp of the first item of a unit: above those of the predefined types
-/// (`Ident.set_current_time 999`, compiler/ml/predef.ml). A stamp says that
-/// two identifiers of one segment are the same or not, and nothing more.
-const FIRST_STAMP: i32 = 1000;
+/// The stamp of an identifier the unit binds: above those of the predefined types
+/// (`Ident.set_current_time 999`, compiler/ml/predef.ml), and rising in the order of
+/// binding, exported or not, since identifiers are ordered by it
+/// (CHECKER_REWRITE.md 10.24, decision 167). O(1).
+pub(super) fn stamp_of(scopes: &Scopes, binder: u32) -> i32 {
+    let at = binder
+        .checked_sub(scopes.frozen.binders)
+        .expect("a binder of the unit");
+    1000 + at as i32
+}
 
 /// The digest of a segment that is not to be read: R5c computes one.
 pub(crate) const NO_DIGEST: [u8; 32] = *b"tc: no digest before slice R5c\0\0";
@@ -382,6 +388,54 @@ impl Publisher {
         self.spelling_chain = chain;
         path
     }
+
+    /// The names in the path [`Publisher::foreign_path`] writes, the last one
+    /// first and the unit at the end. One binary search of the types entered, then
+    /// 1 step a name.
+    pub(super) fn components<'s>(
+        &mut self,
+        scopes: &'s Scopes,
+        foreign: &'s ForeignTypes,
+        type_index: u32,
+        names: &mut Vec<&'s str>,
+    ) {
+        let rows = &foreign.rows;
+        let row = rows[rows.partition_point(|row| row.type_index < type_index)];
+        debug_assert_eq!(row.type_index, type_index);
+        let module_name = |unit: u32, module: u32| {
+            let segment = &*scopes.units[unit as usize].segment;
+            declared_name(segment, segment.signature.modules[module as usize].path)
+        };
+        let slot = &scopes.units[row.unit as usize];
+        let declaration = &slot.segment.type_declarations[row.declaration as usize];
+        names.push(declared_name(&slot.segment, declaration.path));
+        let (unit, mut module) = if row.spelling == NONE {
+            let places = self.places(row.unit, slot);
+            let signature = places.types[row.declaration as usize];
+            (row.unit, places.owners[signature as usize])
+        } else {
+            let mut spelling = foreign.spellings[row.spelling as usize];
+            // `Item::Declined`: a unit with a module is not checked.
+            while spelling.parent != NONE {
+                #[cfg(test)]
+                super::steps::tick();
+                assert!(spelling.unit != NONE, "an alias declared in this unit");
+                names.push(module_name(spelling.unit, spelling.item));
+                spelling = foreign.spellings[spelling.parent as usize];
+            }
+            assert!(spelling.unit != NONE, "an alias declared in this unit");
+            (spelling.unit, spelling.item)
+        };
+        let slot = &scopes.units[unit as usize];
+        let places = self.places(unit, slot);
+        while module != NONE {
+            #[cfg(test)]
+            super::steps::tick();
+            names.push(module_name(unit, module));
+            module = places.owners[places.modules[module as usize].signature as usize];
+        }
+        names.push(scopes.names.text(slot.name));
+    }
 }
 
 /// The last component of a declaration's own path. O(1).
@@ -422,7 +476,8 @@ struct Out<'a> {
     w: Writer,
     arena: &'a ParseArena,
     keep_locations: bool,
-    stamp: i32,
+    /// [`stamp_of`] binder 0, if the unit had it.
+    first_stamp: i32,
 }
 
 impl Out<'_> {
@@ -452,10 +507,10 @@ impl Out<'_> {
         push(&mut self.w.rows.identifiers, row)
     }
 
-    /// An identifier no other of the segment is the same as. O(1).
-    fn binder(&mut self, name: &str, scope: u32) -> u32 {
-        self.stamp += 1;
-        self.ident(name, self.stamp - 1, scope)
+    /// The identifier of a binder ([`stamp_of`]): no other of the segment is the
+    /// same. O(1).
+    fn binder(&mut self, name: &str, binder: u32, scope: u32) -> u32 {
+        self.ident(name, self.first_stamp + binder as i32, scope)
     }
 
     /// The row of a location of the unit's own source, or of `Location.none`
@@ -562,7 +617,7 @@ pub(super) fn publish_unit(
         w: Writer::default(),
         arena: unit.arena,
         keep_locations: unit.keep_locations,
-        stamp: FIRST_STAMP,
+        first_stamp: stamp_of(scopes, scopes.frozen.binders) - scopes.frozen.binders as i32,
     };
     let name = out.w.string(unit.name);
     let ident = out.persistent(unit.name, UNIT_SCOPE);
@@ -623,6 +678,7 @@ pub(super) fn publish_unit(
                     let value = Value {
                         let_attributes: &let_attributes,
                         name: source.scopes.names.text(Key(binders.key[at]).name()),
+                        binder: binder.0,
                         loc: binders.loc[at],
                         ty,
                         tree: match item {
@@ -646,7 +702,11 @@ pub(super) fn publish_unit(
         for at in 0..declarations.len() as u32 {
             let type_index = group.first + at;
             let decl = decls.rows[type_index as usize];
-            let ident = out.binder(source.scopes.names.text(decl.name), first_item + at);
+            let ident = out.binder(
+                source.scopes.names.text(decl.name),
+                decls.uses.binders[type_index as usize][0],
+                first_item + at,
+            );
             let path = push(&mut out.w.rows.paths, PathRow::Ident(ident));
             publisher.paths[type_index as usize] = path;
         }
@@ -680,6 +740,7 @@ pub(super) fn publish_unit(
                 tree,
                 order,
                 path,
+                first_member: decls.uses.binders[type_index as usize][1],
                 parameters: Range {
                     start: roots,
                     len: u32::from(decl.arity),
@@ -721,6 +782,7 @@ pub(super) fn publish_unit(
 /// A value being written. Passed by reference, once a value.
 struct Value<'a> {
     name: &'a str,
+    binder: u32,
     loc: u32,
     /// The root of its type.
     ty: u32,
@@ -740,7 +802,7 @@ impl Value<'_> {
     /// value (`declared_value`).
     fn write(&self, out: &mut Out<'_>) {
         let order = out.w.rows.ordered_items.len() as u32;
-        let ident = out.binder(self.name, order);
+        let ident = out.binder(self.name, self.binder, order);
         let primitive = match (
             self.tree.and_then(|tree| tree.pval_prim.as_ref()),
             self.arity,
@@ -809,6 +871,8 @@ struct Declaration<'a> {
     decl: DeclRow,
     tree: &'a TypeDeclaration,
     order: u32,
+    /// The binder of its first member, which the others follow.
+    first_member: u32,
     path: u32,
     parameters: Range,
     manifest: u32,
@@ -842,7 +906,7 @@ impl Declaration<'_> {
                     let mutable = flags & MEMBER_MUTABLE != 0;
                     let optional = flags & MEMBER_OPTIONAL != 0;
                     let row = LabelRow {
-                        ident: out.binder(name, NONE),
+                        ident: out.binder(name, self.first_member + at as u32, NONE),
                         runtime_name: NONE,
                         ty: roots.start,
                         attributes: out.attributes(&label.pld_attributes),
@@ -889,7 +953,7 @@ impl Declaration<'_> {
                     });
                     let arguments = ConstructorArgumentsRow::Tuple(roots);
                     let row = ConstructorRow {
-                        ident: out.binder(name, NONE),
+                        ident: out.binder(name, self.first_member + at as u32, NONE),
                         runtime_tag: NONE,
                         arguments: push(&mut out.w.rows.constructor_arguments, arguments),
                         result: NONE,

@@ -161,11 +161,11 @@ tests/tests Module tests/dependencies/rescript-react/src/ReactDOM.res
 tests/tests Dict tests/dependencies/rescript-react/src/ReactDOMStyle.res
 tests/tests Module tests/dependencies/rescript-react/src/ReactEvent.res
 tests/tests Module tests/dependencies/rescript-react/src/ReactEvent.resi
-tests/tests Expression tests/dependencies/rescript-react/src/RescriptReactErrorBoundary.res
+tests/tests Interface tests/dependencies/rescript-react/src/RescriptReactErrorBoundary.res
 tests/tests Checked tests/dependencies/rescript-react/src/RescriptReactErrorBoundary.resi
 tests/tests Interface tests/dependencies/rescript-react/src/RescriptReactRouter.res
 tests/tests Checked tests/dependencies/rescript-react/src/RescriptReactRouter.resi
-tests/tests Expression tests/tests/src/AsInUncurriedExternals.res
+tests/tests Checked tests/tests/src/AsInUncurriedExternals.res
 tests/tests Coercion tests/tests/src/Coercion.res
 tests/tests Include tests/tests/src/DerivingAccessorsCurried.res
 tests/tests Checked tests/tests/src/DictInference.res
@@ -183,7 +183,7 @@ tests/tests Module tests/tests/src/ExternalScopeShadow.res
 tests/tests Module tests/tests/src/ExternalShadow.res
 tests/tests Raw tests/tests/src/FFI.res
 tests/tests ModuleType tests/tests/src/Import.res
-tests/tests Expression tests/tests/src/ImportAttributes.res
+tests/tests Checked tests/tests/src/ImportAttributes.res
 tests/tests Unboxed tests/tests/src/LargeUnboxedVariantOptimization.res
 tests/tests VariantExpression tests/tests/src/LetUnwrap.res
 tests/tests Module tests/tests/src/ModuleWithAlias.res
@@ -277,7 +277,7 @@ tests/tests Open tests/tests/src/bs_ignore_effect_test.res
 tests/tests GadtConstructor tests/tests/src/bs_ignore_test.res
 tests/tests Open tests/tests/src/bs_min_max_test.res
 tests/tests Expression tests/tests/src/bs_qualified.res
-tests/tests Expression tests/tests/src/bs_rest_test.res
+tests/tests Include tests/tests/src/bs_rest_test.res
 tests/tests Expression tests/tests/src/bs_splice_partial.res
 tests/tests Open tests/tests/src/bs_string_test.res
 tests/tests PolyVariantType tests/tests/src/bs_unwrap_test.res
@@ -371,9 +371,13 @@ tests/tests Checked tests/tests/src/escape_esmodule.res
 tests/tests Try tests/tests/src/esmodule_ref.res
 tests/tests Checked tests/tests/src/event_ffi.res
 tests/tests Module tests/tests/src/exception_alias.res
+tests/tests Include tests/tests/src/exception_module_named_as_unit.res
+tests/tests Open tests/tests/src/exception_module_named_as_unit_test.res
 tests/tests Open tests/tests/src/exception_raise_test.res
 tests/tests Module tests/tests/src/exception_rebind_module_path_test.res
 tests/tests Open tests/tests/src/exception_rebound_err_test.res
+tests/tests Module tests/tests/src/exception_unit.res
+tests/tests Exception tests/tests/src/exception_unit_target.res
 tests/tests Exception tests/tests/src/exception_value_test.res
 tests/tests WarningAttribute tests/tests/src/exhausted_default_test.res
 tests/tests Exception tests/tests/src/exn_rebind_unknown_test.res
@@ -398,7 +402,7 @@ tests/tests Open tests/tests/src/external_shadow_test.res
 tests/tests Open tests/tests/src/external_trailing_optional_test.res
 tests/tests Open tests/tests/src/ffi_arity_test.res
 tests/tests Open tests/tests/src/ffi_array_test.res
-tests/tests Expression tests/tests/src/ffi_js_test.res
+tests/tests Open tests/tests/src/ffi_js_test.res
 tests/tests Open tests/tests/src/ffi_splice_test.res
 tests/tests Module tests/tests/src/ffi_test.res
 tests/tests Expression tests/tests/src/fib.res
@@ -680,7 +684,7 @@ tests/tests Expression tests/tests/src/lowering_tail_capture.res
 tests/tests Checked tests/tests/src/lowering_tail_short_circuit.res
 tests/tests Module tests/tests/src/mario_game.res
 tests/tests Open tests/tests/src/match_mutation_guard_test.res
-tests/tests Expression tests/tests/src/meth_annotation.res
+tests/tests ObjectType tests/tests/src/meth_annotation.res
 tests/tests Open tests/tests/src/method_name_test.res
 tests/tests ObjectExpression tests/tests/src/method_string_name.res
 tests/tests Checked tests/tests/src/minimal_test.res
@@ -885,7 +889,7 @@ tests/tests Module tests/tests/src/same_shape_right.res
 tests/tests Open tests/tests/src/same_shape_test.res
 tests/tests ObjectType tests/tests/src/scope_default_import.res
 tests/tests Open tests/tests/src/semantic_string_constant_test.res
-tests/tests Expression tests/tests/src/set_annotation.res
+tests/tests ObjectType tests/tests/src/set_annotation.res
 tests/tests Exception tests/tests/src/set_gen.res
 tests/tests Open tests/tests/src/shadow_dollar_test.res
 tests/tests Open tests/tests/src/shake_liveness_test.res
@@ -1072,7 +1076,7 @@ tests/tests PolyVariantType tests/tests/src/universal_pairing_residual_payload.r
 tests/tests ModuleType tests/tests/src/universal_pairing_row_binder.res
 tests/tests WarningAttribute tests/tests/src/unread_block_parts.res
 tests/tests Checked tests/tests/src/unsafe_full_apply_primitive.res
-tests/tests Expression tests/tests/src/unsafe_ppx_test.res
+tests/tests Open tests/tests/src/unsafe_ppx_test.res
 tests/tests Open tests/tests/src/untagged_bool_literals_test.res
 tests/tests Open tests/tests/src/untagged_bool_payload_test.res
 tests/tests Open tests/tests/src/untagged_builtin_alias_test.res
