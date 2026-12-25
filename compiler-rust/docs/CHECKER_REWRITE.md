@@ -15492,7 +15492,7 @@ OCaml was asked for each; `f` gets its type from the first call.
 Expected instructions a call, estimated: 40 a parameter and 60 an argument with a
 label. Not measured.
 
-#### R5b-2 as designed: patterns, `switch`, constructors, records, tuples, arrays
+#### R5b-2 as built: patterns, `switch`, constructors, records, tuples, arrays
 
 Line numbers are compiler/ml/typecore.ml's. Nothing is built. Files: `pattern.rs`,
 `members.rs`, `walk/{cases,construct,record}.rs`, the optional field of `decl.rs`.
@@ -15556,8 +15556,13 @@ Line numbers are compiler/ml/typecore.ml's. Nothing is built. Files: `pattern.rs
     `ForeignType` gets its signature, one word, for the search by name.
     A reader that knows a declaration and a position (R5b-4) asks `members.rs` for the number of
     members, the arity, the name and the member itself, which fills its row. It never reads the run.
-    A spelling (F2) has its own type index and the member rows of its declaration row, with the
-    result type under the spelling's index.
+    A spelling (F2: `M.t`, by an alias of `M`, a re-export) has its own type index and a run of its own,
+    so two rows can be one member. Rows are never compared by number: `Decls::place_of` gives the type and
+    the position, `Walker::label_position` the position alone, which is all OCaml compares in one record
+    (`lbl_pos`, typecore.ml:1233, 2440, 3155), and `Walker::identity` the declaration at the end of the
+    manifests with the position, for the check of the cases.
+    A label written by a path is looked up in that module only, also when it takes the path from
+    another label of the record (1210-1223).
 98. **Members of this unit in scope.** After `install` each type binds its constructors, then its labels
     (`store_type`, env.ml:1801), 1 step each. Constructors are armed for warning
     37 after their type. A choice marks the type and the open; a constructor also
@@ -15598,8 +15603,11 @@ Line numbers are compiler/ml/typecore.ml's. Nothing is built. Files: `pattern.rs
     attempt used has a type without a variable that can be bound, now and when the outermost attempt began
     (`Checker::settled`: the trail tells what was written since), and none was bound since then. Any other value is typed again, at most 64
     times, and the reports repeated are at most 65,536 a unit; past either the unit declines
-    (`RepeatedField`), it is never refused. Steps at 5, 10 and 15 deep: 2,632, 6,757, 13,282. 6,000 generated nests, up to seven deep, have OCaml's verdict,
+    (`RepeatedField`), it is never refused. Steps at 5, 10 and 15 deep: 2,647, 6,882, 13,617. 6,000 generated nests, up to seven deep, have OCaml's verdict,
     kind, place and warnings, and none declined.
+
+    Which types of a value are one node can be seen: `interfaces_of_ocaml_agree` compares with the `.cmi`
+    files OCaml wrote, to the node, and so do the tests with today's checker.
 
     An optional polymorphic field is `option<'b. t>`: no value and no pattern but `None` and a variable has
     that type, so OCaml refuses `{h: list{}}` for `{h?: 'b. list<'b>}`.
