@@ -15511,6 +15511,23 @@ verdicts of decision 93 (a unit that names itself, `-open` of a unit before a mo
     - The members an open brings are no items of the structure: `module B = {open A}` has none of them. `seal` reads the log and so does not see them.
     - A constructor chosen by its type uses the open it is in scope by, not the innermost (96): with `open M`, `open K`, both with an `A`, `switch (x: M.t)` leaves `open K` unused.
     - `Pexp_open`: a scope, the open at the place of the whole expression, the body with the expected type AND the answer of the body unchanged, expansive or not; no unification of its own.
+    - *A name that no open has is searched once, not at each use.* Counted with OCaml's environment over 840 units of `tests/tests` and 110 of the runtime
+      (values, types and modules; constructors and labels are not counted):
+
+      | | tests/tests | runtime |
+      |---|---:|---:|
+      | lookups | 51,535 | 12,915 |
+      | that go past at least one open | 18,341 (36%) | 7,605 (59%) |
+      | opens in force at a lookup, most often | 2 or 4 | 1 |
+      | names in a table, median and largest | 3, 91 | 1, 50 |
+      | comparisons in tables without the name, a lookup | 1.9 | 0.5 |
+      | of these, for a name asked before below the same number of opens | 77% | 94% |
+
+      `int`, `string` and `unit` lead the list. So a key has a second word pair beside its head, `passed: (from, to)`: no layer from `from` out to `to`, `to` excluded, has the key; `to` is the
+      layer that has it, or `NONE` for the head. A walk that reaches `from` goes on at `to`. An open needs no write: its index is new, so the walk searches it and then meets `from`. A scope that is
+      left needs none either, since an index is not used again in a unit and what is older than a layer never changes. `bind` and `undo_to` of the key clear its pair, for the head decides where a walk ends. `reset` clears the pairs
+      whose `from` is above the frozen layers, from a list; those of the prefix stay for the worker's next unit. `find_below` and the candidates of constructors do not read it.
+      Written only after a miss, so a unit whose names are found at once writes nothing.
 115. **The set of warnings that is on** is a row of `WalkState::sets`: two 128-bit sets (on, an error). `diagnostics::WarningConfig`
     becomes these two words, so `parse_opt` stays the one reader of a list. Row 0 is the unit's. `Walk::warnings` is the set of an expression, `StructureRow` has that of the items: a floating
     `@@warning` changes it for the items after it in the same structure only (`warning_scope []`, 1717).
@@ -15537,6 +15554,9 @@ verdicts of decision 93 (a unit that names itself, `-open` of a unit before a mo
     At the end of a module with a weak variable OCaml lowers those below the module's own time (`lower_nongen`, 1561): `module M = {type t = A; let r = ref(None)}`, `M.r := Some(M.A)` is refused and
     `Some(1)` accepted, while `let r2 = ref(None)` after `M` takes `M.A`. So, only when a module leaves one: its types get the scope `entry + 1`, the types of its
     values are lowered to `entry`, and what follows is at `entry + 1`. A unit without one pays nothing (`TypeTable::scoped` stays 0).
+    A wrong accept would hide here and in 120, so the generator has a part of its own for them. A weak variable, of a value of the unit, of a module or of a function around a `let module`, is filled later from outside
+    with a type of the module, of a module inside it, through an alias, through an open, through an abbreviation that expands to an outer type, and through one that expands to a type of the module.
+    At least a third of its programs must be refused by OCaml, counted by the run, which fails below that.
 120. **`Pexp_letmodule`** (compiler/ml/typecore.ml:3729): `begin_def`; the module; the body at the level the module ended with; back to the entry level; the body's type lowered to it. Here the
     outside always may have variables, so every type declared inside has a scope from the start. A type that leaves is refused by that lowering (`Scoping_let_module`), or at the inner node when
     the expected type or a variable from outside meets it first: `let f = x => {module M = {type t = A; let y = x == A}; 1}` is a clash at `A`. An abbreviation that expands to an outer type may leave.
@@ -15572,7 +15592,7 @@ verdicts of decision 93 (a unit that names itself, `-open` of a unit before a mo
 | an alias; a local module without its items | 350; 800 |
 | an expression without attribute; with a warning attribute | 2; 400 |
 
-**Steps** at 1,000 and 10,000: items of a structure; modules nested in modules, in `let`s in modules, aliases of aliases, opens above one another with a name of the oldest (a search each: linear in the opens, as in OCaml), names an open hides
+**Steps** at 1,000 and 10,000: items of a structure; modules nested in modules, in `let`s in modules, aliases of aliases, opens above one another with a name of the oldest (each open is searched once a name, 114, where OCaml searches all at each use), names an open hides
 (OCaml scans a list, `List.mem`: a mark by name and open here), warning attributes nested, type variables across a local module.
 **Shown by** generated units of one to three files with all of these, base-type abbreviations and stamps moved by unused `let`s, since OCaml itself confuses two identifiers of one name and stamp (CHECKER_DEPARTURES.md, J-1).
 
