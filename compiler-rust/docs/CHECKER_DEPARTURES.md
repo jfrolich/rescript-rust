@@ -29960,19 +29960,20 @@ type f<'a, 'b> = 'b constraint 'a = ('b, option<'c>)
 | `type rec t<'a> = m<un<int, 'a>, u<'a>> and u<'a> = int` | "Constraints are not satisfied" | accepts, `t<int>` is `int` |
 | `type rec t<'a> = f<(int, option<int>), t<'a>>` | "The type abbreviation t is cyclic" | accepts, `t<int>` is `int` |
 | `type rec t<'a, 'b> = int => int constraint 'a = t<'b, int>` | "The implementation does not match the interface", of a file without one | accepts, as today's checker does |
-| `type rec t<'a, 'b> = array<'b> constraint 'a = t<'x, int>`, then `t<array<int>, string>` | "Constraints are not satisfied" | accepts, the use is `array<string>` |
 | `type rec s<'p> = int constraint 'p = int and t<'p> = int constraint 'p = s<array<'y>>`, then `t<s<int>>` | "s<int> should be an instance of s<array<'a>>" | accepts: a use of no instance in a constraint is its body, `int` |
 | `type rec t = c<u> and u = c<t>` | accepts, `t` is `int` | refuses: `t` is `u` is `t` |
 | `type rec t = ci<int, fl<(int, int), t>>`, with `ci<'a, 'b> = (int as 'b)` and `fl<'a, 'b> = 'b constraint 'a = ('b, int)` | accepts, `t` is `int` | refuses, as today's checker does: `t` is `fl<_, t>` is `t` |
-| `type rec t<'a, 'b> = int constraint 'a = t<'b, 'x> and r = {x: t<int, string>}` | accepts | refuses: "Constraints are not satisfied" |
+| `type rec t0<'p> = 'x constraint 'p = i<'x> and t1<'p> = i<'x> constraint 'p = t0<'x>` | "a type variable cannot be deduced" | accepts: both sides are `'x`, as OCaml accepts them in two declarations |
+| `type rec s<'q> = string constraint 'q = int and t<'p> = ('y, string) constraint 'p = (int, s<'y>)` | the same; with the parts of both pairs turned round it accepts | accepts: `s<'y>` makes `'y` an `int` |
+| `type rec t0<'p> = t2<int> and t2<'p> = int constraint 'p = t0<bool>` | "type t0<bool> should be t0<'p>" | accepts: `t0<_>` is `int`, whatever its argument |
+
+`RESCRIPT_CHECKER=both` knows no departures: it fails a unit that one checker
+accepts and the other refuses, listed here or not. No file of the corpus is one.
 
 Each program accepted here has an expansion that ends, which
 `finite_expansions_ocaml_calls_a_cycle` reads for each form that gives a cycle.
 `c<u>` and `c<t>` have none;
-OCaml refuses it with one member, `type rec t = c<t>`. In the last, `t<'b, 'x>`
-is a type only where `'b` is a `t<_, _>`, which `string` is not. OCaml refuses
-the same use in the next declaration, and in the same group when the body is
-`array<'b>` (`a_use_ocaml_refuses_one_declaration_later`).
+OCaml refuses it with one member, `type rec t = c<t>`.
 
 ## H — signs of parameters
 

@@ -19,7 +19,7 @@ use super::super::scope::{
     BinderKind, Found, Key, Namespace, ResolvedKind, Scopes, UnitSource,
 };
 use super::super::segment::{EXTENDED, ExtraDescriptor};
-use super::super::unify::Checker;
+use super::super::unify::{Checker, Clash};
 use super::super::unit::changes_warnings_any;
 use super::super::{Declined, Stop};
 use crate::intern::StrIdx;
@@ -668,7 +668,7 @@ impl Annot<'_> {
         );
         let arity = u32::from(self.c.types.info(type_index).arity);
         let mark = self.st.values.len();
-        let fits = self.fits(type_index, arity, args);
+        let fits = self.fits(type_index, arity, args).is_some();
         self.st.values.truncate(mark);
         if fits {
             for at in args..args + arity {
@@ -707,44 +707,47 @@ impl Annot<'_> {
     }
 
     /// The arguments of `node` unified with an instance of the parameters of
-    /// its type, for `Decls::settle_parameters`; undone, and `false`, when
-    /// they clash. The cost of [`Annot::fits`]; for arguments that are no
-    /// instance as they stand, of [`Annot::unify_instances`]. (R5a-8)
-    pub fn settle(&mut self, node: Node) -> bool {
+    /// its type, for `Decls::settle_parameters`: whether that was done, `false`
+    /// for arguments that are an instance as they stand and in which
+    /// [`Annot::fits`] joined no nodes. Undone when they clash. The cost of
+    /// [`Annot::fits`]; for arguments that are no instance as they stand, of
+    /// [`Annot::unify_instances`]. (R5a-8)
+    pub fn settle(&mut self, node: Node) -> Result<bool, Clash> {
         let mark = self.st.values.len();
         let first = node.b as usize + 1;
         let arguments = first..first + node.arity() as usize;
         self.st.values.extend_from_slice(&self.c.g.lists[arguments]);
         let fits = self.fits(node.a, node.arity(), mark as u32);
         self.st.values.truncate(mark + node.arity() as usize);
-        if fits {
+        if let Some(joined) = fits {
             self.st.values.truncate(mark);
-            return true;
+            return Ok(joined);
         }
         let start = self.st.declared.of[node.a as usize];
         let trace = self.c.trace.len();
         let token = self.c.g.speculate();
-        let settled = self.unify_instances(start, node.arity(), mark as u32).is_ok();
-        if settled {
+        let settled = self.unify_instances(start, node.arity(), mark as u32);
+        if settled.is_ok() {
             self.c.g.keep(token);
         } else {
             self.c.restore(token);
             self.c.trace.truncate(trace);
         }
         self.st.values.truncate(mark);
-        settled
+        settled.map(|()| true).map_err(|_stop| Clash)
     }
 
     /// Whether the `arity` arguments at `args` have, without an expansion,
     /// the structure of the declared parameters, and one node, or one
     /// constructor without arguments, wherever those have one; two nodes of
-    /// that become one. Not asked below a binder: a universal variable there clashes
+    /// that become one, and `Some(true)` says that some did. Not asked below a binder: a universal variable there clashes
     /// (`occur_univar`, compiler/ml/ctype.ml:1570-1615). The parts are left on
     /// [`AnnotState::values`]. 1 step a node of the parameters. (R5a-8)
-    fn fits(&mut self, type_index: u32, arity: u32, args: u32) -> bool {
+    fn fits(&mut self, type_index: u32, arity: u32, args: u32) -> Option<bool> {
         if !self.st.vars.univars.is_empty() {
-            return false;
+            return None;
         }
+        let mut joined = false;
         let rows = self.st.declared.patterns(self.c, type_index, arity);
         let first = self.st.values.len();
         for row in rows.clone() {
@@ -768,8 +771,9 @@ impl Annot<'_> {
                 if one && other != value {
                     // What the unification of the two leaves.
                     self.c.g.link(value, other);
+                    joined = true;
                     if left.level > right.level && self.c.lower(other, right.level).is_err() {
-                        return false;
+                        return None;
                     }
                 }
                 other == value || one
@@ -777,10 +781,10 @@ impl Annot<'_> {
                 declared.tag() == VAR || same_head(self.c, self.c.g.nodes[value.0 as usize], declared)
             };
             if !fits {
-                return false;
+                return None;
             }
         }
-        !rows.is_empty()
+        (!rows.is_empty()).then_some(joined)
     }
 
     /// `globalize_used_variables env fixed` (compiler/ml/typetexp.ml:

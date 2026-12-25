@@ -3506,7 +3506,7 @@ expanded_instances, join_instance_levels, enter_instance_scope,
 leave_case, add_local_type, instance_level, instance_scope_at,
 push_instance, add_instances, add_instance_chain, copy_in}; in
 expand.rs Checker::{forget_own_memos, own_expansion,
-find_own_expansion, memorize_own, own_ancestor, inherit_own,
+find_own_expansion, memorize_own, ancestor, inherit_own,
 subst_traced, instance_clash, expanded_instance, instance_escapes};
 and five edits of built code, each named below. Everything else under
 src/tc is not yours, the guards the skeleton put into built functions
@@ -3558,7 +3558,7 @@ End your turn after the second commit is pushed.
 Steps (`#[cfg(test)] super::steps::tick()`): one a scope and one a
 member instance_level reads; one a scope instance_scope_at reads; one
 a member add_instance_chain marks and one a node of the chain; one a
-scope and one a member copy_in reads; one a row own_ancestor reads;
+scope and one a member copy_in reads; one a row ancestor reads;
 one a node inherit_own reads.
 
 Relations to hold: every tc:: test that passed before passes
@@ -3592,7 +3592,7 @@ Before each push, from compiler-rust, both print no warning:
 comment is indented as clippy asks). In your report, name each loop of
 your bodies with the shape of instance_sets_at_ten_thousand that runs
 it 10,000 times; the loops no shape runs that often are the parents
-of own_ancestor, the nodes of inherit_own, the scopes of
+of ancestor, the nodes of inherit_own, the scopes of
 instance_scope_at and the additions of copy_in: name them as such
 (the reviewer adds their tests: you do not add or change a test).
 
@@ -3607,7 +3607,7 @@ copied node (the marks; the forwarding rows); a member compared
 without `repr`; an own memo read by find_expansion outside tracing,
 or written in the memo all nodes of a type share while tracing; a
 cleanup of the own memos by forget_simple_memo; a recursion in
-add_instance_chain or own_ancestor; a `Vec`, a hash map or a `Box`
+add_instance_chain or ancestor; a `Vec`, a hash map or a `Box`
 made in a call; the lowerings of unify_fields and set_more, a memo
 chain through a parent with arguments, a copy with `partial`, an
 expansion of the types of a failed trace (decision 112 and the
@@ -4124,7 +4124,7 @@ GROUP 3. GADT instances (unify.rs, expand.rs; item 11 of the list
 "Corrections after the review of the ninth turn").
  3a Step tests, each a test of its own, for the loops no shape of
     `instance_sets_at_ten_thousand` runs wide: the parents of
-    `own_ancestor` (a chain of n traced expansions, then one lookup
+    `ancestor` (a chain of n traced expansions, then one lookup
     from the last copy); the nodes of `inherit_own` (one expansion
     whose body has n nullary constructor nodes); the scopes of
     `instance_scope_at` (n nested `enter_instance_scope`, one
@@ -4138,8 +4138,8 @@ GROUP 3. GADT instances (unify.rs, expand.rs; item 11 of the list
     adds no member (`try_expand_head_opt`, 1319-1321); `subst_traced`
     in `Opt`; a clash inside a traced pair of a pattern unification
     that was entered without a local constraint, after which `c.gadt
-    & GADT_TRACING` is 0; `own_ancestor` past its first row;
-    `own_ancestor` through a row that `cleanup_abbrev` emptied (state
+    & GADT_TRACING` is 0; `ancestor` past its first row;
+    `ancestor` through a row that `cleanup_abbrev` emptied (state
     what it answers and assert nothing about right or wrong: item 4
     of the list of R3s is a design turn's); `inherit_own` on a
     private entry; `copy_in` with one source that is a member of two
@@ -4191,7 +4191,7 @@ SEARCHES to run first:
 What the three searches print on the head of the twelfth turn:
 
 ```text
-compiler-rust/src/tc/expand.rs:854:    fn own_ancestor
+compiler-rust/src/tc/expand.rs:854:    fn ancestor
 compiler-rust/src/tc/expand.rs:887:    fn inherit_own
 compiler-rust/src/tc/expand.rs:1201:    fn subst_traced
 compiler-rust/src/tc/relate.rs:636:    fn moregen_occur
@@ -6440,7 +6440,7 @@ rows of `instance`, `copy` and `expand_head`, by 107 and 111), 100
      !abbrevs`, 778-782). So a row has `parent` (the node whose traced
      expansion copied this one) and `type_index`, `inherit_own` gives
      each nullary constructor an expansion made its link or its
-     parent, and `own_ancestor` walks the parents. A row whose entry
+     parent, and `ancestor` walks the parents. A row whose entry
      a cleanup emptied ends a chain; a row that was never memorized
      is passed. NOT built, and recorded: the chain does not pass
      through a parent WITH arguments (the rows of R3m are keyed by
@@ -6571,7 +6571,7 @@ rows of `instance`, `copy` and `expand_head`, by 107 and 111), 100
      the test (a member is a constructor or its expansion; a variable
      needs an abbreviation that expands to its parameter, expanded
      as a member); loops no step test drives wide: the parents of
-     `own_ancestor`, the nodes of `inherit_own`, the scopes of
+     `ancestor`, the nodes of `inherit_own`, the scopes of
      `instance_scope_at`, the members `copy_in` adds.
 
 State at the end of the ninth turn: R3s is issued (8.11; its prompt is
@@ -9259,13 +9259,13 @@ designed differs from OCaml, where one is known.
     in R3i (decision 118) and did not look at it.
 11. Owed then, see 8.15, tests: step tests of the loops no shape of
     `instance_sets_at_ten_thousand` runs wide (the parents of
-    `own_ancestor`, the nodes of `inherit_own` and their product, the
+    `ancestor`, the nodes of `inherit_own` and their product, the
     scopes of `instance_scope_at`, the additions of `copy_in`, one
     scope of 10,000 members asked by a lowering of 10,000 nodes); an
     `Opt` expansion that adds no member (item 2); the arms the turn
     lists as reached by no hand-built test (`subst_traced` in `Opt`;
     a clash inside a traced pair of a late pattern unification and
-    `recover` putting tracing back; `own_ancestor` past its first row
+    `recover` putting tracing back; `ancestor` past its first row
     and through a row a cleanup emptied; `inherit_own` on a private
     entry; `copy_in` with one source in two scopes; `leave_case`
     after a failed pattern unification). And
@@ -9335,7 +9335,7 @@ found is the design's.
    have no row of their own. A case after a caught clash.
    State: still owed, to the next design turn; the tenth turn ended
    in R3i (decision 118) and did not look at it.
-4. Owed then, see 8.15: `own_ancestor` passes a row that `forget_abbrev` emptied,
+4. Owed then, see 8.15: `ancestor` passes a row that `forget_abbrev` emptied,
    also after a cleanup; OCaml's cleanup makes that reference `Mnil`
    (it was registered by `memorize_abbrev`, btype.ml:629-634), which
    ends the chain. A case, or the reason the order cannot happen.
@@ -9370,7 +9370,7 @@ found is the design's.
    marks cells the expansion just made: followed only in part.
    State: still owed, to the next design turn; the tenth turn ended
    in R3i (decision 118) and did not look at it.
-8. Made: the cost sentence of `own_ancestor` (the chain is every
+8. Made: the cost sentence of `ancestor` (the chain is every
    traced expansion above the copy, ended or not: n rows at the n-th
    of a chain of abbreviations, as `find_repr` over OCaml's `Mlink`
    chain) and the size sentence of `OwnMemo` (the table grows to the
@@ -10815,7 +10815,7 @@ none has (4196-4197, 4913-4914): at most once a function or `switch`.
   nodes, and `subst_plain` gives a nullary node no row of `Chains`. By reading,
   each `u` is then new and the unfolding does not end; to be seen when it is
   built. To build: a parent of either kind in `OwnMemo` and in `Chains`, and
-  `own_ancestor` through both. No cost for a unit without a local constraint.
+  `ancestor` through both. No cost for a unit without a local constraint.
   The other half of the question, `has_cached_expansion` reading through `Mlink`,
   needs nothing: a public entry of the type up the way would have made the copy a
   link, and a private one is not expanded by unify2, which links the two nodes
@@ -14718,11 +14718,16 @@ The numbers follow 10.18's and 10.17's. The code: `Decls::translate`
       an argument that holds itself, `t<'b> as 'b`; here it is `t<'x>`, a
       variable that no expansion reads and that is not asked for a parameter
       (`Decls::push_arguments`). Both accept the use.
-      With a structure below the constraint, `type rec t<'a, 'b> = array<'b>
-      constraint 'a = t<'x, int>`, OCaml refuses `t<array<int>, string>`
-      ("should be an instance of t<t<'b, int>, 'c>"), since the argument now
-      holds itself; it is `array<int>`, as the constraint asks, and is
-      accepted here.
+      Whether a use of such a type is an instance is asked by a unification
+      (`Checker::matches`), not by comparing arguments with parameters: the
+      copy of the parameters that OCaml's expansion makes has the use itself
+      where they name the type (`find_repr`, ctype.ml:778-782), and the use in
+      the constraint can have a clash of its own. So with `type rec t<'a, 'b> =
+      array<'b> constraint 'a = t<'x, int>` both refuse `t<array<int>, string>`.
+      Such a type has no rows (`Decls::install_projection`): its expansion
+      unifies. A use that is no instance and is expanded by rows unifies a
+      second instance (`Checker::unify_arguments`), since the rows have linked
+      parameters of the first.
 
     A use of another abbreviation of the group inside a constraint is
     expanded by OCaml's checks, which binds the variables of the constraint
@@ -14734,6 +14739,25 @@ The numbers follow 10.18's and 10.17's. The code: `Decls::translate`
     declaration with a variable bound here is captured again and its parts are
     built again; with the first one, `type rec t<'p> = array<'y> constraint 'p
     = s<'y>` had a `'y` that no argument gives, and was equal to every array.
+    A declaration is settled after those it uses, on a stack of its own. A use
+    that clashes stays, with `expand::CLASHES`: every instance of it clashes
+    too, so that each of n declarations in a chain finds this in one step. The
+    parameters of an expansion are unified on the frame stack
+    (`FrameKind::Parameters`), not one expansion inside the other.
+
+    *Types whose parameters lead back to them*, directly or through others
+    (`Decls::find_loops`), are left as written: not settled, and without rows.
+    The use in such a constraint is never checked and its expansion can clash;
+    OCaml resolves nothing in advance, and to do so refused valid groups. Two
+    more rules hold for them. (a) `Decls::check_loops` runs before every check
+    that expands, else some of these do not end: a type is refused when a
+    parameter or its manifest holds itself once expanded
+    (`check_well_founded_decl`, typedecl.ml:933-1003). A type that was walked is
+    not walked again, though a later expansion can bind a variable of it.
+    (b) A variable left over in the use of a type in its own parameters is none;
+    one left by the constraint of another type is "unbound", as in OCaml.
+    Each type of a ring of n is walked through all n, so a ring costs n * n
+    walks of one type (`a_ring_of_constraints_ends` has the steps). OCaml takes 4 s for n = 10 and does not end in a minute for 14.
 75. **"A type variable cannot be deduced from the type parameters"**
     (decision 53). A variable a parameter holds without being one is allowed
     when a type of the parameters it is in is equal to the type it is used in
@@ -14783,17 +14807,21 @@ OCaml, asked once, on units with their verdicts:
 | tied parameters, a ring that meets one | 416 | 31 | 385 | 0 | 0 |
 | tied parameters, two classes of the review of R5a-6 | 21,000 | 8,752 | 12,147 | 52 | 0 |
 | structured parameters, the same review | 5,000 | 940 | 4,056 | 0 | 1 |
+| types that name themselves in a constraint | 3,006 | 17 | 2,988 | 1 | 0 |
+| groups whose constraints name each other | 3,000 | 129 | 2,596 | 4 | 0 |
 
 What is left of each row overflowed OCaml's stack or did not end in time: 52,
-0, 49 and 3 units. The one refused here is the mutual loop of decision 74; most of
-those accepted here are its cycles that OCaml's own links make.
+0, 49, 3, 0 and 270 units, and one more of the last row is declined here. The one refused here is the mutual loop of decision 74; most of
+those accepted here are its cycles that OCaml's own links make. The five of the
+last two rows are "does not match the interface (inferred signature)", of a file
+without an interface; today's checker accepts them too.
 
 The tests assert steps in proportion to n at 1,000 and 10,000
 (`constraints_are_linear`): constraints on n parameters and n on one, n uses of
 a constrained type in one member and in n, uses nested n deep, a group in which
 each uses the next, n later declarations, and expansions of all these. The bounds
 are the measured steps: 26 an element for n constraints on one parameter, 60 for
-n on n parameters, 205 for n constrained abbreviations each using the next.
+n on n parameters, 215 for n constrained abbreviations each using the next.
 
 ### 10.22 R5b as designed: expressions, patterns, structures
 

@@ -137,8 +137,13 @@ pub struct Properties {
     /// Types still to visit, or their rows, and the classes of those done.
     work: Vec<Ty>,
     done: Vec<u32>,
+    /// The expanded types whose parts are under way in [`Decls::class_of`].
+    /// Kept as they were: the parts can bind them to others.
+    entered: Vec<Node>,
     /// The rows of the manifest and the members of the declaration.
     roots: Vec<Ty>,
+    /// Those and the rows of the types below them, each once.
+    body: Vec<u32>,
     /// By row of the declaration: [`Properties::lower`] of its class.
     deduced: Vec<u8>,
 }
@@ -156,7 +161,9 @@ impl Properties {
             lower,
             work,
             done,
+            entered,
             roots,
+            body,
             deduced,
         } = self;
         flows.clear();
@@ -168,7 +175,9 @@ impl Properties {
         lower.clear();
         work.clear();
         done.clear();
+        entered.clear();
         roots.clear();
+        body.clear();
         deduced.clear();
     }
 
@@ -253,6 +262,38 @@ impl Properties {
             }
         }
         Ok(())
+    }
+
+    /// [`Properties::body`]: the rows [`Properties::roots`] lead to, of a
+    /// declaration whose rows are those from `start` to `end`. 1 step a type
+    /// and a part.
+    fn body_types(&mut self, start: u32, end: u32) {
+        for flow in &mut self.flows[start as usize..end as usize] {
+            flow.waits = false;
+        }
+        self.body.clear();
+        for root in 0..self.roots.len() {
+            self.body_type(self.roots[root].0);
+        }
+        let mut met = 0;
+        while met < self.body.len() {
+            #[cfg(test)]
+            super::steps::tick();
+            let at = self.body[met] as usize;
+            met += 1;
+            for part in self.flows[at].parts..self.flows[at + 1].parts {
+                #[cfg(test)]
+                super::steps::tick();
+                self.body_type(self.parts[part as usize].to);
+            }
+        }
+    }
+
+    /// Row `at` joins [`Properties::body`], once. O(1).
+    fn body_type(&mut self, at: u32) {
+        if !std::mem::replace(&mut self.flows[at as usize].waits, true) {
+            self.body.push(at);
+        }
     }
 
     /// The end of the last type's parts. O(1).
@@ -540,8 +581,9 @@ impl Decls {
     /// Cost: 4 steps a type of the declaration and 1 a part; then, of a
     /// declaration those do not settle, [`Decls::class_of`] of each type,
     /// which expands it; and of one that does not settle either and has such
-    /// uses, the same for each type of the parameters that holds one. That
-    /// product is OCaml's cost for every declaration with such a variable.
+    /// uses, that of each type of the body for each type of the parameters that
+    /// holds one. OCaml has that product for every declaration with such a
+    /// variable, over the types of the body that `check` meets (1208-1232).
     #[cold]
     fn held_variables(&mut self, c: &mut Checker) -> Result<(), Stop> {
         let base = self.rows[self.group as usize].params;
@@ -605,7 +647,7 @@ impl Decls {
             let classes = self.marks(CLASSES);
             for at in seeds..ends {
                 let Flow { ty, variance, .. } = self.properties.flows[at as usize];
-                let class = self.class_of(c, classes, ty, false) as usize;
+                let class = self.class_of(c, classes, ty, false)? as usize;
                 let lower = &mut self.properties.lower;
                 if class >= lower.len() {
                     lower.resize(class + 1, 0);
@@ -614,7 +656,7 @@ impl Decls {
             }
             for at in start..end {
                 let ty = self.properties.flows[at as usize].ty;
-                let class = self.class_of(c, classes, ty, false);
+                let class = self.class_of(c, classes, ty, false)?;
                 let lower = self.properties.lower.get(class as usize);
                 let lower = lower.copied().unwrap_or(0);
                 self.properties.deduced.push(lower);
@@ -631,6 +673,7 @@ impl Decls {
 
             // What a type of the parameters binds holds while it is compared,
             // and no longer (`eqtype_list`, ctype.ml).
+            self.properties.body_types(start, end);
             for at in seeds..ends {
                 #[cfg(test)]
                 super::steps::tick();
@@ -639,21 +682,30 @@ impl Decls {
                     continue;
                 }
                 let token = c.g.speculate();
-                let classes = self.marks(CLASSES);
-                let class = self.class_of(c, classes, ty, true);
-                for at in start..end {
-                    let ty = self.properties.flows[at as usize].ty;
-                    if self.class_of(c, classes, ty, true) == class {
-                        self.properties.deduced[(at - start) as usize] |= variance;
-                    }
-                }
-                self.give_back(classes);
+                let compared = self.deduce_by(c, ty, variance, start);
                 c.restore(token);
                 c.cleanup_abbrev();
+                compared?;
             }
             self.deduce_body(start, end)?;
             self.properties.deduced.clear();
         }
+        Ok(())
+    }
+
+    /// The types of [`Properties::body`] equal to `ty`, a type of the
+    /// parameters, are deduced with `variance`. [`Decls::class_of`] of each.
+    fn deduce_by(&mut self, c: &mut Checker, ty: Ty, variance: u8, start: u32) -> Result<(), Stop> {
+        let classes = self.marks(CLASSES);
+        let class = self.class_of(c, classes, ty, true)?;
+        for index in 0..self.properties.body.len() {
+            let at = self.properties.body[index];
+            let ty = self.properties.flows[at as usize].ty;
+            if self.class_of(c, classes, ty, true)? == class {
+                self.properties.deduced[(at - start) as usize] |= variance;
+            }
+        }
+        self.give_back(classes);
         Ok(())
     }
 
@@ -764,10 +816,21 @@ impl Decls {
     /// [`Decls::binds`], which is not expanded then. `marks` and the class
     /// above it is the mark of a type whose class is known.
     ///
+    /// A type that holds itself is refused: an expansion here can bind one so
+    /// (`type rec t<'a, 'b> = ('b, 'x) constraint 'a = u<option<'x>, 'b> and
+    /// u<'a, 'b> = 'b constraint 'a = t<array<'b>, 'b>`), and OCaml's
+    /// `check_well_founded` (typedecl.ml:933-986) goes through the same ones.
+    ///
     /// 2 steps a type and one a part, once a walk of
     /// [`Decls::held_variables`], and the expansions. A stack, no recursion;
-    /// ends, since no abbreviation keeps itself (step 13).
-    fn class_of(&mut self, c: &mut Checker, marks: u32, root: Ty, binding: bool) -> u32 {
+    /// ends, since a type whose parts are under way is not entered again.
+    fn class_of(
+        &mut self,
+        c: &mut Checker,
+        marks: u32,
+        root: Ty,
+        binding: bool,
+    ) -> Result<u32, Stop> {
         let bottom = self.properties.done.len();
         self.properties.work.push(root);
         while let Some(ty) = self.properties.work.pop() {
@@ -782,15 +845,25 @@ impl Decls {
                 self.properties.done.push(known - marks - 1);
                 continue;
             }
+            if known == marks && !left {
+                return Err(Stop::Error);
+            }
             // Step 18 found every use to be an instance: no clash.
             let (head, opaque) = match binding {
+                _ if left => (ty, false),
                 true => (c.expand_head(ty, ExpandMode::Safe).unwrap_or(ty), false),
                 false => self.expand_unbound(c, ty),
             };
-            let node = c.g.nodes[head.0 as usize];
+            let node = match left {
+                true => self.properties.entered.pop().expect("a type under way"),
+                false => c.g.nodes[head.0 as usize],
+            };
             let mut parts = 0;
             while !left && !opaque && let Some(part) = c.child(node, parts) {
                 if parts == 0 {
+                    // Under way.
+                    *self.mark(c, ty) = marks;
+                    self.properties.entered.push(node);
                     self.properties.work.push(Ty(ty.0 | DONE));
                 }
                 self.properties.work.push(part);
@@ -823,7 +896,7 @@ impl Decls {
             self.properties.done.push(class);
         }
         debug_assert_eq!(self.properties.done.len(), bottom + 1);
-        self.properties.done.pop().expect("the class of the root")
+        Ok(self.properties.done.pop().expect("the class of the root"))
     }
 
     /// Whether every declaration of the group is immediate

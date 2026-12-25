@@ -722,6 +722,7 @@ impl Decls {
             let kind = DeclErrorKind::RecursiveAbbrev;
             return Err(self.refuse(kind, declaration.ptype_loc.0, ty, ty));
         }
+        self.check_loops(annot)?;
         // Steps 14, 15 and 18. Which of them refuses decides nothing but the
         // error, so that is asked when one does.
         let regular = self.same_parameters(annot.c);

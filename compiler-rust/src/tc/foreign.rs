@@ -848,6 +848,7 @@ impl ForeignTypes {
         self.drain(c, scopes, source, origin, template)?;
         if !plain {
             declared.add(row.type_index, &self.params);
+            c.types.unifies_params = true;
             if let (_, Some(bits)) = shape_of_params(c, &self.params) {
                 c.types.set_constrained(row.type_index, bits);
             }

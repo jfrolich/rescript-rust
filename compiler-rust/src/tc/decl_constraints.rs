@@ -13,10 +13,10 @@
 
 use super::Stop;
 use super::decl::{DeclErrorKind, Decls, capture_manifest, shape_of_params, variable};
-use super::expand::{ABBREV, ExpandMode, PLAIN_PARAMS, PRIVATE};
+use super::expand::{ABBREV, ALIAS, CLASHES, ExpandMode, PLAIN_PARAMS, PRIVATE};
 use super::graph::{ARROW, CONSTR, GENERIC, NONE, Node, Ty, VAR};
 use super::segment::{EXTENDED, ExtraDescriptor};
-use super::unify::Checker;
+use super::unify::{Checker, Clash};
 use super::walk::typetexp::Annot;
 use crate::parse_arena::CoreTypeIdx;
 use crate::parser::ast::{ConstructorArguments, TypeDeclaration, TypeKind};
@@ -29,6 +29,15 @@ pub struct ConstrainedUse {
     pub ty: Ty,
     pub loc: u32,
 }
+
+/// Bit of an entry of [`Constraints::work`]: the use's arguments are done.
+const DONE: u32 = 1 << 31;
+
+/// What `Decls::reaches_itself` has to do with a type: visit it, expand it
+/// after its arguments, or leave it.
+const ENTER: u32 = 0;
+const EXPAND: u32 = 1;
+const LEAVE: u32 = 2;
 
 /// Scratch of step 18, emptied where it is used.
 #[derive(Default)]
@@ -45,8 +54,30 @@ pub struct Constraints {
     univars: Vec<Ty>,
     /// The declaration under way has a universal variable outside its binder.
     escaped: bool,
-    /// The declarations of the group whose parameters were settled.
-    settled: Vec<u32>,
+    /// By declaration of the group: how far [`Decls::settle_parameters`] is.
+    settling: Vec<Settling>,
+    /// The declarations under way there, each needed by the one before it.
+    under_way: Vec<UnderWay>,
+}
+
+/// How far [`Decls::settle_parameters`] is with a declaration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Settling {
+    New,
+    UnderWay,
+    /// Its projection is installed: a use of it costs its parts alone. Or it
+    /// leads back to itself, and stays as it is.
+    Done,
+}
+
+/// A declaration whose uses, `first..end` of [`Constraints::bound`], need
+/// others that are settled first.
+#[derive(Clone, Copy, Debug)]
+struct UnderWay {
+    type_index: u32,
+    first: u32,
+    next: u32,
+    end: u32,
 }
 
 impl Constraints {
@@ -54,8 +85,15 @@ impl Constraints {
     #[cfg(test)]
     pub(super) fn contents(&self) -> String {
         format!(
-            "{:?} {:?} {:?} {:?} {:?} {} {:?}",
-            self.uses, self.work, self.pairs, self.bound, self.univars, self.escaped, self.settled
+            "{:?} {:?} {:?} {:?} {:?} {} {:?} {:?}",
+            self.uses,
+            self.work,
+            self.pairs,
+            self.bound,
+            self.univars,
+            self.escaped,
+            self.settling,
+            self.under_way
         )
     }
 
@@ -69,7 +107,8 @@ impl Constraints {
             bound,
             univars,
             escaped,
-            settled,
+            settling,
+            under_way,
         } = self;
         uses.clear();
         work.clear();
@@ -77,7 +116,8 @@ impl Constraints {
         bound.clear();
         univars.clear();
         *escaped = false;
-        settled.clear();
+        settling.clear();
+        under_way.clear();
     }
 }
 
@@ -89,14 +129,20 @@ impl Decls {
     /// of the declaration with them: after `type rec t0<'p> = int constraint
     /// 'p = t1<'x> and t1<'p> = int constraint 'p = int` the parameter of `t0`
     /// is `t1<int>`. Step 18 comes first: a member that is such a use is no
-    /// instance before. A use that clashes stays as it is, and one of a type in
-    /// its own parameters too.
+    /// instance before. A use that clashes stays as it is, with [`CLASHES`], and
+    /// one of a type in its own parameters stays too.
     ///
     /// The manifest was read before ([`Decls::install`]), for the checks. A
     /// variable that is bound here stands in it too, so that of a declaration
     /// with one is read again, and its parts are built again; else the body
     /// would have a variable that no argument gives, and a use would be equal
     /// to every type. `Stop::Error` when what is bound leads back to the type.
+    ///
+    /// A declaration is settled after those its uses need, and then read again
+    /// at once with its projection installed, so a use of it does not go
+    /// through what it needs in turn. One that leads back to itself
+    /// ([`Decls::leads_back`]) is left as it was written: each use of it
+    /// unifies the parameters, as OCaml's do, which binds what is bound here.
     ///
     /// Two loads for a unit without a constrained declaration. Else 1 step a
     /// node of the parameters, and [`Annot::settle`] a use; and for a
@@ -106,70 +152,303 @@ impl Decls {
         if annot.st.declared.nodes.is_empty() {
             return Ok(());
         }
-        self.constraints.settled.clear();
-        let group = self.group..self.group + self.group_len;
+        annot.c.types.unifies_params = true;
+        self.constraints.settling.clear();
+        self.constraints
+            .settling
+            .resize(self.group_len as usize, Settling::New);
         let level = std::mem::replace(&mut annot.c.g.level, GENERIC);
-        for type_index in group.clone() {
-            if annot.c.types.info(type_index).reserved & PLAIN_PARAMS != 0 {
+        let result = self.settle_group(annot);
+        annot.c.g.level = level;
+        self.constraints.under_way.clear();
+        self.constraints.bound.clear();
+        result
+    }
+
+    /// [`Decls::holds_itself`] of each declaration of the group that leads
+    /// back to itself: `Stop::Error` for one that does. Before any other check
+    /// expands them, which could go on for ever. Two loads for a unit without a
+    /// constrained declaration, else 1 step a declaration and the walks.
+    pub(super) fn check_loops(&mut self, annot: &mut Annot<'_>) -> Result<(), Stop> {
+        if annot.st.declared.nodes.is_empty() {
+            return Ok(());
+        }
+        let unifies = std::mem::replace(&mut annot.c.types.unifies_params, true);
+        let level = std::mem::replace(&mut annot.c.g.level, GENERIC);
+        let mut group = self.group..self.group + self.group_len;
+        let found = group.any(|type_index| {
+            #[cfg(test)]
+            super::steps::tick();
+            self.leads_back(type_index) && self.holds_itself(annot.c, type_index)
+        });
+        annot.c.g.level = level;
+        annot.c.types.unifies_params = unifies;
+        if found { Err(Stop::Error) } else { Ok(()) }
+    }
+
+    /// `check_well_founded_decl` (compiler/ml/typedecl.ml:933-1003) of a
+    /// declaration whose parameters lead back to it: whether a parameter or
+    /// the manifest has a type that holds itself, once expanded. The parts
+    /// ([`Decls::build_parts`]) do not tell: an expansion binds the variables
+    /// of its arguments, to the type it is of among others.
+    ///
+    /// OCaml visits the arguments of a type of the group, then its expansion;
+    /// of an abbreviation of an earlier one the expansion decides. A clash ends
+    /// the walk of a parameter, without an answer. What is done is not visited
+    /// again, though a later expansion can have bound a variable of it.
+    ///
+    /// 2 steps a type and the expansions, on a stack; ends, since a type under
+    /// way is not entered again.
+    #[cold]
+    fn holds_itself(&mut self, c: &mut Checker, type_index: u32) -> bool {
+        let row = self.rows[type_index as usize];
+        let params = row.params as usize..row.params as usize + usize::from(row.arity);
+        let trace = c.trace.len();
+        let whole = c.g.speculate();
+        let mut found = false;
+        for at in params.start..=params.end {
+            let root = if at == params.end {
+                row.manifest
+            } else {
+                self.params[at]
+            };
+            if root.0 == NONE {
                 continue;
             }
+            let token = c.g.speculate();
+            match self.reaches_itself(c, root) {
+                Ok(answer) => {
+                    c.g.keep(token);
+                    found = answer;
+                }
+                Err(Clash) => {
+                    c.restore(token);
+                    c.cleanup_abbrev();
+                }
+            }
+            if found {
+                break;
+            }
+        }
+        c.restore(whole);
+        c.trace.truncate(trace);
+        c.cleanup_abbrev();
+        found
+    }
+
+    /// The walk of [`Decls::holds_itself`] from one type.
+    fn reaches_itself(&mut self, c: &mut Checker, root: Ty) -> Result<bool, Clash> {
+        let open = self.marks(2);
+        let done = open + 1;
+        let mut stack = std::mem::take(&mut self.constraints.pairs);
+        stack.clear();
+        stack.push([root, Ty(ENTER)]);
+        let mut result = Ok(false);
+        while let Some([ty, Ty(stage)]) = stack.pop() {
+            #[cfg(test)]
+            super::steps::tick();
+            if stage == LEAVE {
+                *self.mark(c, ty) = done;
+                continue;
+            }
+            if stage == EXPAND {
+                stack.push([ty, Ty(LEAVE)]);
+                let head = c.g.repr(ty);
+                match c.expand_once(head, ExpandMode::Opt) {
+                    Ok(Ty(NONE)) => {}
+                    Ok(next) => stack.push([next, Ty(ENTER)]),
+                    Err(Clash) => {
+                        result = Err(Clash);
+                        break;
+                    }
+                }
+                continue;
+            }
+            let ty = c.g.repr(ty);
+            let mark = *self.mark(c, ty);
+            if mark == open {
+                result = Ok(true);
+                break;
+            }
+            let node = c.g.nodes[ty.0 as usize];
+            // A row ends the types above it (`rec_ok`); a constraint has none
+            // but what is closed.
+            if mark == done || node.tag() == VAR || node.head & EXTENDED != 0 {
+                continue;
+            }
+            *self.mark(c, ty) = open;
+            let expands = node.tag() == CONSTR
+                && c.types.info(node.a).flags & (ABBREV | PRIVATE | ALIAS) != 0;
+            stack.push([ty, Ty(if expands { EXPAND } else { LEAVE })]);
+            if expands && !(self.group..self.group + self.group_len).contains(&node.a) {
+                continue;
+            }
+            let children = stack.len();
+            let mut at = 0;
+            while let Some(child) = c.child(node, at) {
+                stack.push([child, Ty(ENTER)]);
+                at += 1;
+            }
+            stack[children..].reverse();
+        }
+        stack.clear();
+        self.constraints.pairs = stack;
+        result
+    }
+
+    /// The loop of [`Decls::settle_parameters`], which states its cost.
+    fn settle_group(&mut self, annot: &mut Annot<'_>) -> Result<(), Stop> {
+        for type_index in self.group..self.group + self.group_len {
+            self.settle_later(annot.c, type_index);
+            while let Some(top) = self.constraints.under_way.last_mut() {
+                #[cfg(test)]
+                super::steps::tick();
+                if top.next == top.end {
+                    self.settle_uses(annot)?;
+                    continue;
+                }
+                let ty = self.constraints.bound[top.next as usize];
+                top.next += 1;
+                let ty = annot.c.g.repr(ty);
+                let used = annot.c.g.nodes[ty.0 as usize].a;
+                match self.constraints.settling[(used - self.group) as usize] {
+                    Settling::New => self.settle_later(annot.c, used),
+                    Settling::UnderWay => unreachable!("one that leads back is not settled"),
+                    Settling::Done => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Declaration `type_index`, unless it was met, joins those under way, with
+    /// the uses of the group's abbreviations in its parameters, each after
+    /// those in its arguments: a use of one that clashes clashes too. 1 step a
+    /// node of them and one a use. Nothing for one that leads back to itself.
+    fn settle_later(&mut self, c: &mut Checker, type_index: u32) {
+        let at = (type_index - self.group) as usize;
+        if self.constraints.settling[at] != Settling::New {
+            return;
+        }
+        if self.leads_back(type_index) {
+            self.constraints.settling[at] = Settling::Done;
+            return;
+        }
+        self.constraints.settling[at] = Settling::UnderWay;
+        let first = self.constraints.bound.len() as u32;
+        if c.types.info(type_index).reserved & PLAIN_PARAMS == 0 {
             let row = self.rows[type_index as usize];
             let params = row.params as usize..row.params as usize + usize::from(row.arity);
             let met = self.marks(1);
-            // Two types can name each other in their constraints: what a use
-            // was unified with is not entered.
-            let made = annot.c.g.nodes.len() as u32;
-            let mut settled = false;
             self.constraints.work.clear();
-            self.constraints.work.extend(self.params[params.clone()].iter().rev());
+            self.constraints
+                .work
+                .extend(self.params[params].iter().rev());
             while let Some(ty) = self.constraints.work.pop() {
                 #[cfg(test)]
                 super::steps::tick();
-                let ty = annot.c.g.repr(ty);
-                if ty.0 >= made || std::mem::replace(self.mark(annot.c, ty), met) == met {
+                if ty.0 & DONE != 0 {
+                    self.constraints.bound.push(Ty(ty.0 & !DONE));
                     continue;
                 }
-                let node = annot.c.g.nodes[ty.0 as usize];
-                if node.tag() == CONSTR && node.a != type_index && group.contains(&node.a) {
-                    let info = annot.c.types.info(node.a);
-                    if info.reserved & PLAIN_PARAMS == 0 && info.flags & (ABBREV | PRIVATE) != 0 {
-                        settled |= annot.settle(node);
-                    }
+                let ty = c.g.repr(ty);
+                if std::mem::replace(self.mark(c, ty), met) == met {
+                    continue;
+                }
+                let node = c.g.nodes[ty.0 as usize];
+                if self.unifies(c, type_index, node) {
+                    self.constraints.work.push(Ty(ty.0 | DONE));
                 }
                 let mut at = 0;
-                while let Some(child) = annot.c.child(node, at) {
+                while let Some(child) = c.child(node, at) {
                     self.constraints.work.push(child);
                     at += 1;
                 }
             }
-            if settled {
-                if let (_, Some(bits)) = shape_of_params(annot.c, &self.params[params]) {
-                    annot.c.types.set_constrained(type_index, bits);
+        }
+        let end = self.constraints.bound.len() as u32;
+        self.constraints.under_way.push(UnderWay {
+            type_index,
+            first,
+            next: first,
+            end,
+        });
+    }
+
+    /// O(1): whether `node`, in the parameters of `type_index`, is a use of
+    /// another abbreviation of the group that unifies its parameters.
+    fn unifies(&self, c: &Checker, type_index: u32, node: Node) -> bool {
+        if node.tag() != CONSTR
+            || node.a == type_index
+            || !(self.group..self.group + self.group_len).contains(&node.a)
+        {
+            return false;
+        }
+        let info = c.types.info(node.a);
+        info.reserved & PLAIN_PARAMS == 0 && info.flags & (ABBREV | PRIVATE) != 0
+    }
+
+    /// The uses of the last declaration under way, each unified with an
+    /// instance of its declaration: those they need are settled. Its manifest
+    /// is read again when that bound something, and it is done.
+    fn settle_uses(&mut self, annot: &mut Annot<'_>) -> Result<(), Stop> {
+        let UnderWay {
+            type_index,
+            first,
+            end,
+            ..
+        } = self.constraints.under_way.pop().expect("one under way");
+        let mut changed = false;
+        for at in first..end {
+            let ty = annot.c.g.repr(self.constraints.bound[at as usize]);
+            let node = annot.c.g.nodes[ty.0 as usize];
+            // An earlier one can have linked it to another type.
+            if !self.unifies(annot.c, type_index, node) {
+                continue;
+            }
+            match annot.settle(node) {
+                Ok(bound) => changed |= bound,
+                Err(Clash) => {
+                    annot.c.g.nodes[ty.0 as usize].head |= CLASHES;
+                    changed = true;
                 }
-                annot.st.declared.read_again(type_index);
-                self.constraints.settled.push(type_index);
             }
         }
-        annot.c.g.level = level;
-        if self.constraints.settled.is_empty() {
-            return Ok(());
-        }
-        // The memos have what the manifests were.
-        annot.c.cleanup_abbrev();
-        for at in 0..self.constraints.settled.len() {
-            let type_index = self.constraints.settled[at];
+        self.constraints.bound.truncate(first as usize);
+        if changed {
             let row = self.rows[type_index as usize];
-            if row.manifest.0 != NONE {
-                let params = row.params as usize..row.params as usize + usize::from(row.arity);
-                let slot = annot.c.types.info(type_index).manifest;
-                capture_manifest(annot.c, &self.params[params], row.manifest, slot);
+            let params = row.params as usize..row.params as usize + usize::from(row.arity);
+            if let (_, Some(bits)) = shape_of_params(annot.c, &self.params[params]) {
+                annot.c.types.set_constrained(type_index, bits);
             }
+            annot.st.declared.read_again(type_index);
+            self.read_settled(annot.c, type_index)?;
         }
-        self.mark_group(annot.c);
-        let settled = std::mem::take(&mut self.constraints.settled);
-        let rebuilt = self.rebuild_parts(annot.c, &settled);
-        self.constraints.settled = settled;
-        rebuilt
+        self.constraints.settling[(type_index - self.group) as usize] = Settling::Done;
+        self.install_projection(annot.c, type_index);
+        Ok(())
+    }
+
+    /// The manifest of a declaration is read again and its parts are built
+    /// again. The cost of [`super::decl::capture_manifest`] and
+    /// [`Decls::rebuild_parts`].
+    fn read_settled(&mut self, c: &mut Checker, type_index: u32) -> Result<(), Stop> {
+        // The memos have what the manifest was.
+        c.cleanup_abbrev();
+        let row = self.rows[type_index as usize];
+        if row.manifest.0 != NONE {
+            let params = row.params as usize..row.params as usize + usize::from(row.arity);
+            let slot = c.types.info(type_index).manifest;
+            capture_manifest(c, &self.params[params], row.manifest, slot);
+        }
+        c.types.mark_rows(
+            type_index as usize..type_index as usize + 1,
+            &c.g.template_nodes,
+            &c.g.template_lists,
+            &c.g.template_pools,
+            &c.extras.descriptors,
+        );
+        self.rebuild_parts(c, type_index)
     }
 
     /// `check_constraints` of each declaration of the group in order
@@ -356,14 +635,24 @@ impl Decls {
     /// (3135-3141 of `rigidify`: the variables of `ty` stay what they are, so
     /// only those of the declaration can stand for something).
     ///
+    /// An abbreviation whose parameters lead back to it is unified as
+    /// OCaml does it ([`Checker::matches`]): the copy of the parameters that
+    /// its expansion makes has the use itself there (`find_repr`, 778-782), and
+    /// the use in the parameters has arguments that nothing has checked.
+    ///
     /// Cost: 1 step a node of the parameters, with its expansion and the
     /// argument's; and `Checker::equal` for a node of them that is met again.
+    /// For one that leads back the cost of `matches`.
     fn matches_params(&mut self, annot: &mut Annot<'_>, ty: Ty) -> bool {
         let node = annot.c.g.nodes[ty.0 as usize];
         if annot.c.types.info(node.a).reserved & PLAIN_PARAMS != 0 {
             return true;
         }
         let first = annot.st.declared.of[node.a as usize];
+        if self.leads_back(node.a) {
+            let declared = declared_instance(annot, node.a);
+            return annot.c.matches(ty, declared);
+        }
         self.constraints.bound.clear();
         self.constraints.pairs.clear();
         for at in (0..node.arity()).rev() {
@@ -380,6 +669,7 @@ impl Decls {
             #[cfg(test)]
             super::steps::tick();
             let param = annot.c.g.repr(param);
+            let declared = annot.c.g.nodes[param.0 as usize];
             let mark = *self.mark(annot.c, param);
             let met = mark.checked_sub(base).filter(|&at| at != 0);
             if let Some(&other) = met.and_then(|at| self.constraints.bound.get(at as usize)) {
@@ -390,7 +680,7 @@ impl Decls {
             }
             *self.mark(annot.c, param) = self.marks(1);
             self.constraints.bound.push(argument);
-            if annot.c.g.nodes[param.0 as usize].tag() == VAR {
+            if declared.tag() == VAR {
                 continue;
             }
             let Some([argument, param]) = expanded(annot.c, argument, param) else {

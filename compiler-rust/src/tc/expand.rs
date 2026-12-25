@@ -109,6 +109,12 @@ pub const PROJECTS: u8 = 16;
 /// (`Mcons (Private, ..)`, compiler/ml/btype.ml:612). Bit 4 is
 /// `segment::EXTENDED`.
 pub const MEMO_PRIVATE: u32 = 1 << 5;
+/// Head flag of a use of an abbreviation in the parameters of a declaration
+/// whose expansion clashes there, with the most general arguments it can have
+/// (`Decls::settle_parameters`): the expansion of every instance of it clashes
+/// too. A copy keeps the flag. Without it each of n declarations that need the
+/// next would find the same clash at the end of the chain. (R5a-8)
+pub const CLASHES: u32 = 1 << 6;
 
 /// What expansion and unification read about one type constructor. One row
 /// per type index, read with one indexed load.
@@ -226,6 +232,10 @@ pub struct TypeTable {
     /// instance, but a node of the unit. Read by the occurrence test
     /// (`Checker::reaches`). (R5a-3)
     pub open_group: bool,
+    /// Whether a type the unit knows has parameters that are not distinct
+    /// variables, so that an expansion unifies them with their arguments
+    /// (`Checker::expand_on_frames`).
+    pub unifies_params: bool,
     /// While a group is open: the last expansion and the number of nodes
     /// after it, when no type below it holds itself. `Checker::subst_plain`
     /// reads it when it expands that very type next.
@@ -548,6 +558,7 @@ impl TypeTable {
             constrained_bits,
             row_owners,
             open_group,
+            unifies_params,
             acyclic,
             projected,
             projected_of,
@@ -561,6 +572,7 @@ impl TypeTable {
         *scoped = 0;
         row_owners.clear();
         *open_group = false;
+        *unifies_params = false;
         *acyclic = [NONE, 0];
         // No predefined type has a parameter that is no variable.
         projected.clear();
@@ -739,8 +751,9 @@ pub struct ChainRow {
     /// `Mcons`), with [`ENTRY_PRIVATE`] for a private expansion; `NONE`
     /// beside a `NONE` node.
     pub type_index: u32,
-    /// The row the list continues with, or `NONE`: the row of the node
-    /// whose expansion made this one.
+    /// What the list continues with, or `NONE`: the row of the node whose
+    /// expansion made this one, or that node with [`OWN_LINK`] when it has no
+    /// arguments (made while GADT instances are traced).
     pub parent: u32,
     /// The index of slot 0 in the list pool. The entry is live while that
     /// slot holds a node: `forget_abbrev` and a cleanup empty the slot.
@@ -753,14 +766,22 @@ pub struct ChainRow {
 /// (`lte_public`, compiler/ml/btype.ml:606-610).
 pub const ENTRY_PRIVATE: u32 = 1 << 31;
 
+/// Bit 31 of a `parent` ([`ChainRow::parent`], [`OwnMemo::parent`]): the
+/// other bits are a node without arguments, whose memo is its row of
+/// [`Memo::own`]; without it they are a row of [`Chains`]. `Mlink` of OCaml
+/// holds a reference, whichever node it is of (compiler/ml/ctype.ml:793-799).
+/// A node's handle has 30 bits, so none is `NONE`.
+const OWN_LINK: u32 = 1 << 31;
+
 /// The inherited memo entries (slice R3m; CHECKER_REWRITE 8.6, decisions
 /// 16, 19 and 26): a pool of [`ChainRow`]s and the dense table that finds a
 /// row from a constructor's slot 0. Empty, with no allocation, until the
 /// first expansion of an [`INHERITS`] type.
 ///
-/// Memory: `16 * rows.len() + 4 * by_slot.len()` bytes, where `by_slot`
-/// reaches to the highest slot 0 that has a row. A row is made for the
-/// node of each expansion of an `INHERITS` type that has none, and for
+/// Memory: `16 * rows.len() + 4 * by_slot.len()` bytes, and 4 a
+/// type up to the last that was entered; `by_slot` reaches to the highest
+/// slot 0 that has a row. A row is made for the node of each expansion of an
+/// `INHERITS` type that has none, and for
 /// each constructor with arguments of an expandable type that such an
 /// expansion copies and does not link. Rows live until the worker resets
 /// the checker for the next unit: a cleanup empties entries and cuts
@@ -773,9 +794,36 @@ pub struct Chains {
     /// Indexed by a slot-0 list index: the row of that reference, or
     /// `NONE`. Shorter than the list pool: an index past its end has no row.
     pub by_slot: Vec<u32>,
+    /// By type index, [`Chains::epoch`] when a node of the type last became
+    /// an entry of a chain, of either kind. A walk for a type without one is
+    /// not made: n expansions inside each other, each of another type, would
+    /// walk n rows each. Shorter than the types: one beyond has none.
+    entered: Vec<u32>,
+    /// Advanced by each [`Checker::cleanup_abbrev`] that finds a type entered,
+    /// and when the unit is forgotten.
+    epoch: u32,
 }
 
 impl Chains {
+    /// Amortized O(1): a node of the type became an entry.
+    fn enter(&mut self, type_index: u32) {
+        let index = type_index as usize;
+        if index >= self.entered.len() {
+            self.entered.resize(index + 1, 0);
+        }
+        self.entered[index] = self.epoch + 1;
+    }
+
+    /// O(1): whether a chain can have a live entry of the type.
+    fn has(&self, type_index: u32) -> bool {
+        self.entered.get(type_index as usize) == Some(&(self.epoch + 1))
+    }
+
+    /// O(1): no entry is live.
+    fn forget(&mut self) {
+        self.epoch = self.epoch.checked_add(1).expect("chain epoch exhausted");
+    }
+
     /// Amortized O(1): a row with no entry for the reference at list index
     /// `slot`, continuing with row `parent`; `by_slot` grows to `slot + 1`.
     fn push(&mut self, slot: u32, parent: u32) -> u32 {
@@ -842,18 +890,23 @@ pub struct OwnMemo {
     /// What the node expanded to, or `NONE` for a node that was never
     /// memorized (`Mlink`) or whose entry was forgotten.
     pub expansion: Ty,
-    /// The node whose traced expansion copied this one (`Mlink
-    /// !abbreviations`, compiler/ml/ctype.ml:793-799), or `NONE`. A row
-    /// whose `expansion` is of an older generation has none (`abbr :=
-    /// Mnil`, compiler/ml/btype.ml:626).
-    pub parent: Ty,
+    /// The memo of the node whose traced expansion copied this one (`Mlink
+    /// !abbreviations`, compiler/ml/ctype.ml:793-799), as
+    /// [`ChainRow::parent`], or `NONE`. A row whose `expansion` is of an
+    /// older generation has none (`abbr := Mnil`, compiler/ml/btype.ml:626).
+    pub parent: u32,
     /// The type index the node had when the row was written (the path
     /// of `Mcons`): a node that was linked since no longer holds it.
     pub type_index: u32,
 }
 
 /// A row of [`Memo::own`] that holds nothing.
-const NO_OWN: OwnMemo = OwnMemo { generation: 0, expansion: Ty(NONE), parent: Ty(NONE), type_index: NONE };
+const NO_OWN: OwnMemo = OwnMemo {
+    generation: 0,
+    expansion: Ty(NONE),
+    parent: NONE,
+    type_index: NONE,
+};
 
 impl Default for Memo {
     /// O(1), allocates nothing.
@@ -883,7 +936,7 @@ impl Memo {
             generation,
             live,
             memorized,
-            chains: Chains { rows, by_slot },
+            chains,
             env,
             own,
             own_generation: _,
@@ -894,8 +947,9 @@ impl Memo {
             .expect("memo generation exhausted");
         *live = 0;
         memorized.clear();
-        rows.clear();
-        by_slot.clear();
+        chains.rows.clear();
+        chains.by_slot.clear();
+        chains.forget();
         *env = NONE;
         own.clear();
         *own_live = 0;
@@ -928,6 +982,33 @@ pub enum ExpandMode {
 /// back to itself. It bounds nothing: a chain of any length is followed to
 /// its end. (R5a-3)
 const LONG_CHAIN: u32 = 32;
+
+/// Bit 31 of the `extra` of a [`FrameKind::Expanding`] frame: the left head is
+/// there, and the node named is on the way to the right one.
+pub(super) const RIGHT: u32 = 1 << 31;
+
+/// O(1): what a reference of a template is in its instance at `base`.
+#[inline(always)]
+fn relocate(reference: Ty, base: u32) -> Ty {
+    if reference.0 & RELATIVE != 0 {
+        Ty(base + (reference.0 & !RELATIVE))
+    } else {
+        reference
+    }
+}
+
+/// How far [`Checker::bind_parameters`] is.
+#[derive(Default)]
+pub(super) struct Bound {
+    next: u32,
+    /// The arguments do not have the structure of the parameters.
+    unfit: bool,
+    /// One was unified, which says nothing of a type that holds itself.
+    unified: bool,
+    /// Nothing in the arguments can hold the type.
+    acyclic: bool,
+    speculation: Option<(super::graph::Speculation, usize)>,
+}
 
 /// `Frame::extra` of an entry of [`Checker::lower_scoped`]'s walk whose
 /// node is a variant met as the `more` of another: walked in line.
@@ -963,6 +1044,9 @@ impl Checker {
             }
         }
         self.memo.memorized.clear();
+        if !self.memo.chains.entered.is_empty() {
+            self.memo.chains.forget();
+        }
         self.memo.generation = self
             .memo
             .generation
@@ -1041,6 +1125,7 @@ impl Checker {
         }
         let type_index = self.g.nodes[index].a;
         let generation = self.memo.own_generation;
+        self.memo.chains.enter(type_index);
         let row = &mut self.memo.own[index];
         if row.expansion.0 == NONE || row.generation & !1 != generation {
             self.memo.own_live += 1;
@@ -1048,7 +1133,7 @@ impl Checker {
             // (`abbr := Mnil`, compiler/ml/btype.ml:626); a row that was
             // never memorized keeps the node it continues with (`Mlink`).
             if row.expansion.0 != NONE {
-                row.parent = Ty(NONE);
+                row.parent = NONE;
             }
         }
         *row = OwnMemo {
@@ -1060,72 +1145,91 @@ impl Checker {
     }
 
     /// `find_repr p !abbrevs` (compiler/ml/ctype.ml:720-724, 778-782) for
-    /// a constructor without arguments of type `type_index` that the
-    /// traced expansion of node `from` (without arguments) has copied:
-    /// the chain of own memos from `from` through `parent`, the first
-    /// live public entry of that type gives its node; `NONE` at the end
-    /// of the chain. A row whose entry is of an older generation ends
-    /// the chain (`Mnil`); a row that was never memorized is passed
-    /// (`Mlink`). One step a row: at most the number of traced
-    /// expansions above this copy, ended or not (a chain of n
-    /// abbreviations walks n rows at its n-th expansion, as OCaml's
-    /// `find_repr` does over its `Mlink` chain). (R3s; decision 109)
-    fn own_ancestor(&self, from: Ty, type_index: u32) -> Ty {
-        let mut at = from;
-        while at.0 != NONE {
+    /// a constructor of type `type_index` that an expansion has just copied:
+    /// from `link`, the memo of the node expanded, through the parents, the
+    /// node of the first live public entry of that type; `NONE` at the end.
+    /// A row of [`Memo::own`] whose entry is of an older generation ends the
+    /// chain (`Mnil`; a cleanup cuts the rows of [`Chains`] itself); a row
+    /// that was never memorized is passed (`Mlink`). O(1) for a type without
+    /// an entry ([`Chains::has`]); else one step a row: at most the number of
+    /// expansions above this copy that did not link. (R3m, R3s; decision 109)
+    fn ancestor(&self, mut link: u32, type_index: u32) -> Ty {
+        if !self.memo.chains.has(type_index) {
+            return Ty(NONE);
+        }
+        while link != NONE {
             #[cfg(test)]
             super::steps::tick();
-            let Some(&row) = self.memo.own.get(at.0 as usize) else {
-                return Ty(NONE);
-            };
-            if row.expansion.0 != NONE {
-                if row.generation & !1 != self.memo.own_generation {
-                    return Ty(NONE);
+            if link & OWN_LINK != 0 {
+                let at = Ty(link & !OWN_LINK);
+                let Some(&row) = self.memo.own.get(at.0 as usize) else {
+                    break;
+                };
+                if row.expansion.0 != NONE {
+                    if row.generation & !1 != self.memo.own_generation {
+                        break;
+                    }
+                    if row.generation & 1 == 0 && row.type_index == type_index {
+                        return at;
+                    }
                 }
-                if row.generation & 1 == 0 && row.type_index == type_index {
-                    return at;
+                link = row.parent;
+            } else {
+                // A private entry carries `ENTRY_PRIVATE` and equals no type.
+                let row = self.memo.chains.rows[link as usize];
+                if row.type_index == type_index && self.g.lists[row.slot as usize].0 != NONE {
+                    return row.node;
                 }
+                link = row.parent;
             }
-            at = row.parent;
         }
         Ty(NONE)
     }
 
-    /// The pass of a traced expansion of node `ty` WITHOUT arguments
-    /// over the nodes it made, `first..`: each constructor without
+    /// The pass of a traced expansion of node `ty`, whose memo is `link`,
+    /// over the nodes `made` that its instance has: each constructor without
     /// arguments whose type has [`ABBREV`], [`PRIVATE`], [`ALIAS`] or
     /// [`NEWTYPE`] (one `TypeInfo` load; any other type never expands)
-    /// becomes a link to the node [`Checker::own_ancestor`] finds for
-    /// its type from `ty` (`Some ty when repr ty != t -> Tlink ty`,
-    /// compiler/ml/ctype.ml:782), or gets a row of `Memo::own` that
-    /// continues with `ty` (`Mlink !abbreviations`, 796-798). It is what
-    /// `Checker::link_memorized` does through `Memo::simple` when
-    /// nothing is traced; without it a type that reaches itself through
-    /// two equations is unfolded without end. One step a node made,
-    /// plus the chain. (R3s; decision 109)
-    fn inherit_own(&mut self, ty: Ty, first: usize) {
-        for index in first..self.g.nodes.len() {
+    /// becomes a link to the node [`Checker::ancestor`] finds for its type
+    /// (`Some ty when repr ty != t -> Tlink ty`, compiler/ml/ctype.ml:782),
+    /// or gets a row of `Memo::own` that continues with `link` (`Mlink
+    /// !abbreviations`, 796-798). It is what `Checker::link_memorized` does
+    /// through `Memo::simple` when nothing is traced; without it a type that
+    /// reaches itself is unfolded without end. A constructor with arguments
+    /// goes to [`Checker::inherit`] when `ty` has none: `link_memorized` had
+    /// no chain for it. One step a node, plus the chain. (R3s; decision 109)
+    fn inherit_own(&mut self, link: u32, made: std::ops::Range<usize>) {
+        for index in made {
             #[cfg(test)]
             super::steps::tick();
-            let made = self.g.nodes[index];
-            if made.head != CONSTR
-                || self.types.info(made.a).flags & (ABBREV | PRIVATE | ALIAS | NEWTYPE) == 0
-            {
+            let node = self.g.nodes[index];
+            if node.tag() != CONSTR {
                 continue;
             }
-            let target = self.own_ancestor(ty, made.a);
+            if node.arity() != 0 {
+                if link & OWN_LINK != 0 {
+                    self.inherit(Ty(index as u32), node, link);
+                }
+                continue;
+            }
+            if self.types.info(node.a).flags & (ABBREV | PRIVATE | ALIAS | NEWTYPE) == 0 {
+                continue;
+            }
+            let target = self.ancestor(link, node.a);
             if target.0 != NONE {
-                self.g.nodes[index] = link_node(made, target);
+                self.g.nodes[index] = link_node(node, target);
                 continue;
             }
             if index >= self.memo.own.len() {
                 self.memo.own.resize(self.g.nodes.len(), NO_OWN);
             }
-            self.memo.own[index] = OwnMemo {
-                parent: ty,
-                type_index: made.a,
-                ..NO_OWN
-            };
+            // A constrained parameter was unified with a part of the instance:
+            // an entry the node has by now is in front of the link.
+            let row = &mut self.memo.own[index];
+            row.parent = link;
+            if row.expansion.0 == NONE {
+                row.type_index = node.a;
+            }
         }
     }
 
@@ -1318,6 +1422,13 @@ impl Checker {
             }
             return Ok(self.g.repr(expansion));
         }
+        if node.head & CLASHES != 0 {
+            return if mode == ExpandMode::Safe {
+                Ok(Ty(NONE))
+            } else {
+                Err(Clash)
+            };
+        }
         if info.flags & ALIAS != 0 {
             return Ok(self.expand_alias(ty, node, info.manifest));
         }
@@ -1401,9 +1512,8 @@ impl Checker {
     /// component) and [`Checker::instance_level`] of `ty` (read behind
     /// `GADT_MEMBER`); 0 with neither.
     ///
-    /// - The node is not below `lv`: `subst_plain`; then, for a node
-    ///   without arguments, [`Checker::inherit_own`] over the nodes the
-    ///   expansion made; then, when `lv` is not 0, `ty` and the
+    /// - The node is not below `lv`: `subst_plain`; then
+    ///   [`Checker::inherit_own`] over the nodes of the instance; then, when `lv` is not 0, `ty` and the
     ///   expansion join the set of `lv` ([`Checker::add_instances`]).
     /// - The node is below `lv` (`if level < lv then raise (Unify [(ty,
     ///   newvar2 level)])`): in [`ExpandMode::Unif`] `subst_plain` runs
@@ -1439,8 +1549,25 @@ impl Checker {
         let expansion = self.subst_plain(ty, node, info, mode)?;
         // Before the refusal: the memo of a refused expansion stays, and the
         // nodes of its body continue with it (ctype.ml:1221, 1226).
-        if node.arity() == 0 && expansion.0 != NONE {
-            self.inherit_own(ty, first);
+        if expansion.0 != NONE {
+            let (link, end) = if node.arity() == 0 {
+                (ty.0 | OWN_LINK, self.g.nodes.len())
+            } else {
+                // `subst_plain` makes the row only for an `INHERITS` type.
+                let entry = if mode == ExpandMode::Opt {
+                    node.a | ENTRY_PRIVATE
+                } else {
+                    node.a
+                };
+                let made = self.types.manifests[info.manifest as usize]
+                    .template
+                    .node_len;
+                (
+                    self.chain_entry(node.b, ty, entry),
+                    self.g.nodes.len().min(first + made as usize),
+                )
+            };
+            self.inherit_own(link, first..end);
         }
         if refused {
             return Err(self.instance_clash(ty, node.level));
@@ -1525,6 +1652,56 @@ impl Checker {
             debug_assert_eq!(copy, body, "the body of an equation is generic");
             return Ok(self.g.repr(copy));
         }
+        let (body, base, acyclic) = self.begin_subst(ty, node, info, mode)?;
+        let mut bound = Bound {
+            acyclic,
+            ..Bound::default()
+        };
+        let result = loop {
+            match self.bind_parameters(ty, node, base, mode, &mut bound) {
+                Ok(Some([param, argument])) => {
+                    if self.unify(param, argument).is_err() {
+                        break Err(Clash);
+                    }
+                }
+                Ok(None) => break Ok(()),
+                Err(Clash) => break Err(Clash),
+            }
+        };
+        match (result, bound.speculation) {
+            (Ok(()), Some((token, _))) => self.g.keep(token),
+            (Err(Clash), Some((token, trace))) => {
+                self.restore(token);
+                self.trace.truncate(trace);
+                return if mode == ExpandMode::Safe {
+                    Ok(Ty(NONE))
+                } else {
+                    Err(Clash)
+                };
+            }
+            (Ok(()), None) => {}
+            (Err(Clash), None) => return Err(Clash),
+        }
+        let body = self.g.repr(body);
+        if self.types.open_group && !bound.unified {
+            self.types.acyclic = [body.0, self.g.nodes.len() as u32];
+        }
+        Ok(body)
+    }
+
+    /// The first half of [`Checker::subst_plain`], before the parameters: the
+    /// memo written, and one instance of the manifest. Its body, the first
+    /// node it made, and whether nothing in the arguments of `ty` can hold
+    /// `ty`. O(template).
+    #[inline(always)]
+    fn begin_subst(
+        &mut self,
+        ty: Ty,
+        node: Node,
+        info: TypeInfo,
+        mode: ExpandMode,
+    ) -> Result<(Ty, u32, bool), Clash> {
+        let manifest = self.types.manifests[info.manifest as usize];
         let open = self.types.open_group;
         // An expansion of a type of which nothing holds itself: nothing in
         // its arguments does, and no node was made or linked since.
@@ -1535,14 +1712,7 @@ impl Checker {
             Ty(NONE)
         };
         let base = self.g.nodes.len() as u32;
-        let relocate = |reference: Ty| {
-            if reference.0 & RELATIVE != 0 {
-                Ty(base + (reference.0 & !RELATIVE))
-            } else {
-                reference
-            }
-        };
-        let body = relocate(manifest.body);
+        let body = relocate(manifest.body, base);
         let private = mode == ExpandMode::Opt;
         self.memorize(
             ty,
@@ -1570,15 +1740,34 @@ impl Checker {
             self.occur(stand_in, body)?;
             self.g.link(stand_in, body);
         }
-        let mut speculation = None;
-        let mut result = Ok(());
-        // The arguments do not have the structure of the parameters; and one
-        // was unified, which says nothing of a type that holds itself.
-        let (mut unfit, mut unified) = (false, false);
-        for index in 0..node.arity() {
+        Ok((body, base, acyclic))
+    }
+
+    /// The parameters of the instance at `base` of the manifest of `ty`, whose
+    /// descriptor is `node`, from the one `bound` is at: a new variable is
+    /// linked to its argument, others are unified with theirs
+    /// (compiler/ml/ctype.ml:1130). The answer is the next pair to unify,
+    /// after which the caller comes again, or `None` at the end. 1 step a
+    /// parameter; [`Checker::project`] or [`Checker::bind_fitting`] at the
+    /// first that is no new variable, for a type with [`PROJECTS`].
+    #[inline(always)]
+    fn bind_parameters(
+        &mut self,
+        ty: Ty,
+        node: Node,
+        base: u32,
+        mode: ExpandMode,
+        bound: &mut Bound,
+    ) -> Result<Option<[Ty; 2]>, Clash> {
+        let open = self.types.open_group;
+        let info = self.types.info(node.a);
+        let params = self.types.manifests[info.manifest as usize].params;
+        for index in bound.next..node.arity() {
             #[cfg(test)]
             super::steps::tick();
-            let param = self.g.repr(relocate(self.types.roots[(manifest.params + index) as usize]));
+            let param = self
+                .g
+                .repr(relocate(self.types.roots[(params + index) as usize], base));
             let argument = self.g.repr(self.g.lists[(node.b + 1 + index) as usize]);
             let fresh = param.0 >= base && self.g.nodes[param.0 as usize].tag() == VAR;
             if fresh {
@@ -1589,69 +1778,166 @@ impl Checker {
                 // earlier parameter was unified it is not new: that can have
                 // put it into the argument (`'p = option<'q>`, used as
                 // `s<'y, 'y>`).
-                if unified || (open && !acyclic) {
-                    result = self.occur(param, argument);
-                    if result.is_err() {
-                        break;
-                    }
+                if bound.unified || (open && !bound.acyclic) {
+                    self.occur(param, argument)?;
                 }
                 self.g.link(param, argument);
                 if self.g.nodes[argument.0 as usize].level > node.level {
-                    result = self.lower(argument, node.level);
+                    self.lower(argument, node.level)?;
                 }
             } else {
-                if mode != ExpandMode::Unif && speculation.is_none() {
-                    speculation = Some((self.g.speculate(), self.trace.len()));
+                if mode != ExpandMode::Unif && bound.speculation.is_none() {
+                    bound.speculation = Some((self.g.speculate(), self.trace.len()));
                 }
                 if info.reserved & PROJECTS != 0 {
                     if !open {
-                        result = self.project(ty, base);
+                        self.project(ty, base)?;
                         break;
                     }
                     // An argument can hold the variable of a stub, which the
                     // parameters bind (typedecl.ml:1588-1593): only what
                     // has their structure as it stands is not unified.
-                    if !std::mem::replace(&mut unfit, true) && self.bind_fitting(node, base) {
-                        if !acyclic {
+                    if !std::mem::replace(&mut bound.unfit, true) && self.bind_fitting(node, base) {
+                        if !bound.acyclic {
                             // Not a parameter: those are the arguments now.
                             let new = super::decl::variable(&mut self.g);
                             for at in 0..node.arity() {
                                 #[cfg(test)]
                                 super::steps::tick();
                                 let argument = self.g.lists[(node.b + 1 + at) as usize];
-                                result = result.and_then(|()| self.occur(new, argument));
+                                self.occur(new, argument)?;
                             }
                         }
                         break;
                     }
                 }
-                unified = true;
+                bound.unified = true;
+                bound.next = index + 1;
                 self.expansion_unified = true;
-                result = self.unify(param, argument);
-            }
-            if result.is_err() {
-                break;
+                return Ok(Some([param, argument]));
             }
         }
-        match (result, speculation) {
-            (Ok(()), Some((token, _))) => self.g.keep(token),
-            (Err(Clash), Some((token, trace))) => {
-                self.restore(token);
-                self.trace.truncate(trace);
-                return if mode == ExpandMode::Safe {
-                    Ok(Ty(NONE))
-                } else {
-                    Err(Clash)
+        Ok(None)
+    }
+
+    /// The first expansion on the way to the heads of the pair of `frame`
+    /// ([`FrameKind::Expanding`]) that unifies a parameter with its argument:
+    /// the frame goes back on the stack, and above it the parameters
+    /// ([`FrameKind::Parameters`]), so that expansions that need each other n
+    /// deep need no machine stack. `false` when both heads are there.
+    ///
+    /// The parameters of a type with [`PROJECTS`] are read by
+    /// `Checker::project`, which needs no machine stack. 1 step an
+    /// expansion; those before the one `frame` stopped at are not passed again.
+    /// A chain that comes back to a node it has passed is a clash, as in
+    /// `Checker::expand_long`.
+    pub(super) fn expand_on_frames(&mut self, mut frame: Frame) -> Result<bool, Clash> {
+        let mut head = self.g.repr(Ty(frame.extra & !RIGHT));
+        let (mut remembered, mut distance, mut limit) = (head, 0u32, 1u32);
+        loop {
+            #[cfg(test)]
+            super::steps::tick();
+            let node = self.g.nodes[head.0 as usize];
+            if self.binds_by_unifying(head, node) {
+                let info = self.types.info(node.a);
+                let (body, base, acyclic) = self.begin_subst(head, node, info, ExpandMode::Unif)?;
+                let mut bound = Bound {
+                    acyclic,
+                    ..Bound::default()
                 };
+                if let Some(pair) =
+                    self.bind_parameters(head, node, base, ExpandMode::Unif, &mut bound)?
+                {
+                    frame.extra = frame.extra & RIGHT | head.0;
+                    self.frames.push(frame);
+                    self.wait_for(pair, [head, Ty(base)], node, &bound);
+                    return Ok(true);
+                }
+                if self.types.open_group {
+                    self.types.acyclic = [self.g.repr(body).0, self.g.nodes.len() as u32];
+                }
             }
-            (Ok(()), None) => {}
-            (Err(Clash), None) => return Err(Clash),
+            let next = self.expand_once(head, ExpandMode::Unif)?;
+            let next = if next.0 == NONE {
+                head
+            } else {
+                self.g.repr(next)
+            };
+            if next != head {
+                head = next;
+                if head == remembered {
+                    return Err(Clash);
+                }
+                distance += 1;
+                if distance == limit {
+                    (remembered, distance, limit) = (head, 0, limit.saturating_mul(2));
+                }
+            } else if frame.extra & RIGHT == 0 {
+                head = self.g.repr(frame.right);
+                frame.extra = RIGHT;
+                (remembered, distance, limit) = (head, 0, 1);
+            } else {
+                return Ok(false);
+            }
         }
-        let body = self.g.repr(body);
-        if open && !unified {
-            self.types.acyclic = [body.0, self.g.nodes.len() as u32];
+    }
+
+    /// O(1), and a look in the memo: the expansion of `ty` is not made yet, and
+    /// its parameters are not all variables.
+    fn binds_by_unifying(&self, ty: Ty, node: Node) -> bool {
+        if node.tag() != CONSTR || node.arity() == 0 || node.head & CLASHES != 0 {
+            return false;
         }
-        Ok(body)
+        let info = self.types.info(node.a);
+        info.flags & ABBREV != 0
+            && info.flags & ALIAS == 0
+            && info.reserved & PLAIN_PARAMS == 0
+            && (info.reserved & PROJECTS == 0 || self.types.open_group)
+            && u32::from(info.arity) == node.arity()
+            && self.find_expansion(ty, false).0 == NONE
+            && (info.flags & INHERITS == 0 || self.inherited_expansion(node, false).0 == NONE)
+    }
+
+    /// `pair` to be unified, above a frame that then goes on with the
+    /// parameters of the expansion of `ty`, whose descriptor is `node` and
+    /// whose instance starts at `base`. O(1).
+    fn wait_for(&mut self, pair: [Ty; 2], [ty, base]: [Ty; 2], node: Node, bound: &Bound) {
+        let saved = self.saved.len() as u32;
+        self.saved.push(node);
+        // Four words of the expansion, beside the descriptor.
+        self.saved.push(Node {
+            head: ty.0,
+            level: base.0,
+            a: bound.next,
+            b: u32::from(bound.unfit) | u32::from(bound.acyclic) << 1,
+        });
+        self.frames.push(Frame {
+            left: Ty(NONE),
+            right: Ty(NONE),
+            kind: FrameKind::Parameters,
+            extra: saved,
+        });
+        self.push_pair(pair[0], pair[1]);
+    }
+
+    /// [`FrameKind::Parameters`], popped: the pair above it was unified.
+    pub(super) fn next_parameters(&mut self, frame: Frame) -> Result<(), Clash> {
+        let [node, row] = [0, 1].map(|at| self.saved[frame.extra as usize + at]);
+        self.saved.truncate(frame.extra as usize);
+        let mut bound = Bound {
+            next: row.a,
+            unfit: row.b & 1 != 0,
+            unified: true,
+            acyclic: row.b & 2 != 0,
+            speculation: None,
+        };
+        let ty = Ty(row.head);
+        if let Some(pair) =
+            self.bind_parameters(ty, node, row.level, ExpandMode::Unif, &mut bound)?
+        {
+            self.wait_for(pair, [ty, Ty(row.level)], node, &bound);
+        }
+        Ok(())
     }
 
     /// The parameters of the instance at `base` of the manifest of `ty`, a use
@@ -1670,8 +1956,9 @@ impl Checker {
     ///
     /// A use whose argument has another structure is no instance: its
     /// arguments are unified as `subst` does it, which binds a variable or is
-    /// a clash. That is a use written in a constraint (`type rec t<'a> = 'b
-    /// constraint 'a = (t<'c>, 'b)`), which nothing checks. 1 step a row, the expansions its arguments need, and one
+    /// a clash ([`Checker::unify_arguments`]). That is a use written in a
+    /// constraint (`type rec t<'a> = 'b constraint 'a = (t<'c>, 'b)`), which
+    /// nothing checks. 1 step a row, the expansions its arguments need, and one
     /// [`Checker::lower`] a node linked. (R5a-8)
     fn project(&mut self, ty: Ty, base: u32) -> Result<(), Clash> {
         let (under, found) = (self.projections.len(), self.projected.len());
@@ -1725,7 +2012,10 @@ impl Checker {
                     CONSTR => self.types.info(source.a),
                     _ => ABSTRACT,
                 };
-                if info.flags & ABBREV != 0 && info.reserved & PROJECTS != 0 {
+                if info.flags & ABBREV != 0
+                    && info.reserved & PROJECTS != 0
+                    && source.head & CLASHES == 0
+                {
                     let mut known = self.find_expansion(head, false);
                     if known.0 == NONE && info.flags & INHERITS != 0 {
                         known = self.inherited_expansion(source, false);
@@ -1747,7 +2037,7 @@ impl Checker {
                     kind(left) == kind(right) && (left.tag() != CONSTR || left.a == right.a)
                 };
                 if !same(source, shape) {
-                    self.unify_arguments(node, base)?;
+                    self.unify_arguments(ty, base)?;
                     self.projections.pop();
                     self.projected.truncate(found as usize);
                     continue;
@@ -1827,20 +2117,44 @@ impl Checker {
         fits
     }
 
-    /// The parameters of the instance at `base` of the manifest of a
-    /// constructor `node`, each unified with its argument
-    /// (compiler/ml/ctype.ml:1130). 1 step a parameter and the unifications.
+    /// The expansion of `ty`, a use of a type with [`PROJECTS`] whose arguments
+    /// are no instance of its parameters: these are unified with the arguments
+    /// (compiler/ml/ctype.ml:1130). Not those of the instance at `base`: rows
+    /// have linked some of its nodes to parts of the arguments, so that a
+    /// parameter would be unified with itself and bind nothing that the body
+    /// has of it. A second instance is made and the first body linked to it.
+    /// O(template), 1 step a parameter and the unifications. (R5a-8)
     #[cold]
-    fn unify_arguments(&mut self, node: Node, base: u32) -> Result<(), Clash> {
-        let manifest = self.types.manifests[self.types.info(node.a).manifest as usize];
+    fn unify_arguments(&mut self, ty: Ty, base: u32) -> Result<(), Clash> {
+        let node = self.g.nodes[ty.0 as usize];
+        let info = self.types.info(node.a);
+        let manifest = self.types.manifests[info.manifest as usize];
+        let fresh = self.g.nodes.len() as u32;
+        let level = std::mem::replace(&mut self.g.level, node.level);
+        self.g.instance(manifest.template);
+        let chain = if info.flags & INHERITS != 0 && node.arity() != 0 {
+            self.chain_entry(node.b, ty, node.a)
+        } else {
+            NONE
+        };
+        let cells = info.flags & OPEN_ROW != 0;
+        if self.memo.live != 0 || chain != NONE || cells {
+            self.link_memorized(fresh as usize, chain, cells);
+        }
+        self.g.level = level;
         for index in 0..node.arity() {
             #[cfg(test)]
             super::steps::tick();
-            let root = self.types.roots[(manifest.params + index) as usize];
-            let param = Ty(base + (root.0 & !RELATIVE));
+            let param = relocate(self.types.roots[(manifest.params + index) as usize], fresh);
             let argument = self.g.lists[(node.b + 1 + index) as usize];
             self.expansion_unified = true;
             self.unify(param, argument)?;
+        }
+        // A body that is a parameter, or part of one, can be linked by a row:
+        // to what the second has there too.
+        let [first, second] = [base, fresh].map(|base| self.g.repr(relocate(manifest.body, base)));
+        if first.0 >= base && first.0 < fresh {
+            self.g.link(first, second);
         }
         Ok(())
     }
@@ -2203,6 +2517,7 @@ impl Checker {
         let chain = &mut chains.rows[row as usize];
         chain.node = node;
         chain.type_index = entry;
+        chains.enter(entry & !ENTRY_PRIVATE);
         row
     }
 
@@ -2211,13 +2526,9 @@ impl Checker {
     /// (compiler/ml/ctype.ml:778-799). When the node's type has none of
     /// [`ABBREV`], [`PRIVATE`], [`ALIAS`] nothing is done (one `TypeInfo`
     /// load): no entry can name a type that does not expand, and the node
-    /// is never expanded. Otherwise `find_repr p !abbrevs` (ctype.ml:720-724):
-    /// walk the rows from `chain` by `parent`; the first row whose
-    /// `type_index` equals the node's type index (a private entry carries
-    /// [`ENTRY_PRIVATE`] and so never equals one) and whose slot holds a
-    /// node makes `copy` a link to that row's `node` ([`link_node`]: `Some
-    /// ty when repr ty != t -> Tlink ty`, ctype.ml:782; the copy is newer
-    /// than every row's node). When the walk ends, the copy gets a row of
+    /// is never expanded. Otherwise the node [`Checker::ancestor`] finds from
+    /// `chain` makes `copy` a link to it ([`link_node`]; the copy is newer
+    /// than every row's node). When it finds none, the copy gets a row of
     /// its own with `parent = chain` and no entry (`Mlink !abbreviations`,
     /// ctype.ml:796-798; `by_slot` grows to its slot 0).
     /// Cost: one step per row visited, at most the length of the chain,
@@ -2228,17 +2539,11 @@ impl Checker {
         if self.types.info(node.a).flags & (ABBREV | PRIVATE | ALIAS) == 0 {
             return;
         }
-        let mut at = chain;
-        while at != NONE {
-            #[cfg(test)]
-            super::steps::tick();
-            let row = self.memo.chains.rows[at as usize];
-            if row.type_index == node.a && self.g.lists[row.slot as usize].0 != NONE {
-                // `Some ty when repr ty != t -> Tlink ty` (ctype.ml:782).
-                self.g.nodes[copy.0 as usize] = link_node(node, row.node);
-                return;
-            }
-            at = row.parent;
+        let target = self.ancestor(chain, node.a);
+        if target.0 != NONE {
+            // `Some ty when repr ty != t -> Tlink ty` (ctype.ml:782).
+            self.g.nodes[copy.0 as usize] = link_node(node, target);
+            return;
         }
         // `Mlink !abbreviations` (ctype.ml:796-798).
         self.memo.chains.push(node.b, chain);
@@ -2252,11 +2557,15 @@ impl Checker {
     /// load); the first row whose slot holds a node, whose type index
     /// without [`ENTRY_PRIVATE`] is the node's, and which is public or
     /// looked up privately (`lte_public`, btype.ml:606-610), gives what its
-    /// slot holds. One step per row visited. (R3m)
+    /// slot holds. O(1) for a type without an entry ([`Chains::has`]), else
+    /// one step per row visited. (R3m)
     pub(super) fn inherited_expansion(&self, node: Node, private: bool) -> Ty {
         #[cfg(test)]
         super::steps::tick();
         let chains = &self.memo.chains;
+        if !chains.has(node.a) {
+            return Ty(NONE);
+        }
         let mut at = match chains.by_slot.get(node.b as usize) {
             Some(&own) if own != NONE => chains.rows[own as usize].parent,
             _ => return Ty(NONE),
@@ -2264,6 +2573,20 @@ impl Checker {
         while at != NONE {
             #[cfg(test)]
             super::steps::tick();
+            if at & OWN_LINK != 0 {
+                // Never an entry of a type with arguments: passed, unless a
+                // cleanup emptied it (`Mnil`).
+                match self.memo.own.get((at & !OWN_LINK) as usize) {
+                    Some(row)
+                        if row.expansion.0 == NONE
+                            || row.generation & !1 == self.memo.own_generation =>
+                    {
+                        at = row.parent;
+                        continue;
+                    }
+                    _ => return Ty(NONE),
+                }
+            }
             let row = chains.rows[at as usize];
             let held = self.g.lists[row.slot as usize];
             if held.0 != NONE

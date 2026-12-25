@@ -133,6 +133,16 @@ pub enum FrameKind {
     /// nothing of the pair's nodes was written. Popped: nothing. (R3h;
     /// CHECKER_REWRITE 8.9, decision 64)
     Assumed,
+    /// A pair whose heads are not expanded yet, below the parameters of the
+    /// expansion under way: `left` and `right` are the pair, which goes into
+    /// the trace of a clash above, and `extra` the node reached
+    /// ([`super::expand::RIGHT`]). Popped: [`Checker::expand_on_frames`] goes
+    /// on, and then the pair is unified. (R5a-8)
+    Expanding,
+    /// The parameters of an expansion, below the pair of one of them:
+    /// `extra` indexes [`Checker::saved`], the descriptor of the type and
+    /// where `Checker::bind_parameters` is. Popped: the next. (R5a-8)
+    Parameters,
     /// Pattern mode, one attempt that falls back: `left` and `right` are
     /// the two types to reify when it fails. The frame is pushed
     /// PENDING, with [`TRY_ARGUMENT`] or [`TRY_ROWS`] as its `extra`, and
@@ -929,10 +939,11 @@ impl Checker {
                 return Ok(());
             }
             // Two locally abstract types under equations (ctype.ml:
-            // 2258-2269; 8.9, decision 65): for two nullary constructors of
-            // different types, one load; nothing for any other pair.
-            if l.a != r.a
-                && !self.equations.is_empty()
+            // 2258-2269; 8.9, decision 65): one load for two nullary
+            // constructors; nothing for any other pair. One type comes here
+            // when a node has an expansion of its own (2254): the left one
+            // is expanded, and not taken into the right one's set (8.15).
+            if !self.equations.is_empty()
                 && let Some(result) = self.unify_newtypes([left, right], l, r)
             {
                 return result;
@@ -1559,6 +1570,17 @@ impl Checker {
         // in pattern mode reads the table of assumed pairs.
         if pattern && self.assumed_equal(left_head, right) {
             return Ok(());
+        }
+        if (self.types.unifies_params || self.types.open_group) && !pattern && self.gadt == 0 {
+            let frame = Frame {
+                left,
+                right,
+                kind: FrameKind::Expanding,
+                extra: left_head.0,
+            };
+            if self.expand_on_frames(frame)? {
+                return Ok(());
+            }
         }
         let mut expanded_left = if self.never_expands(left_head) {
             left_head
@@ -2835,6 +2857,9 @@ impl Checker {
                 FrameKind::Fields => self.saved.truncate(frame.extra as usize),
                 FrameKind::Field => self.unify_field(frame)?,
                 FrameKind::FieldEnd | FrameKind::Assumed => {}
+                FrameKind::Expanding | FrameKind::Parameters => {
+                    unreachable!("a declaration group is unified in expression mode")
+                }
                 FrameKind::RowField => self.unify_row_field(frame)?,
                 FrameKind::RowFieldEnd => self.row_field_end(frame)?,
                 FrameKind::RowEnd => self.row_end(frame),
@@ -2876,11 +2901,14 @@ impl Checker {
         let mut swapped = false;
         for index in base..self.frames.len() {
             let frame = self.frames[index];
-            if frame.kind == FrameKind::Linked || frame.kind == FrameKind::Assumed {
+            if matches!(
+                frame.kind,
+                FrameKind::Linked | FrameKind::Assumed | FrameKind::Expanding
+            ) {
                 let entry = [frame.left, frame.right];
                 self.trace
                     .push(if swapped { [entry[1], entry[0]] } else { entry });
-                swapped ^= frame.extra & SWAPPED != 0;
+                swapped ^= frame.kind != FrameKind::Expanding && frame.extra & SWAPPED != 0;
             } else if frame.kind == FrameKind::FieldEnd {
                 // `(Tfield f1, Tfield f2) :: trace` (ctype.ml:2489-2506).
                 let entry = self.field_trace_pair(frame.left, frame.right);
@@ -3080,6 +3108,23 @@ impl Checker {
                     // The two flags go back (8.9, decision 64).
                     FrameKind::Flags => self.put_flags(frame.extra),
                     FrameKind::Assumed => {}
+                    FrameKind::Parameters => {
+                        // A clash here is the pair's of the frame below.
+                        if self.next_parameters(frame).is_err() {
+                            return Err([Ty(NONE), Ty(NONE)]);
+                        }
+                    }
+                    FrameKind::Expanding => {
+                        let again = match self.expand_on_frames(frame) {
+                            Ok(false) => {
+                                self.unify_expanded(frame.left, frame.right).map(|()| true)
+                            }
+                            other => other,
+                        };
+                        if again.is_err() {
+                            return Err([frame.left, frame.right]);
+                        }
+                    }
                     // Never above the base of this loop: `late_pair`
                     // runs it above the frame. (R3s)
                     FrameKind::Untrace => self.gadt &= !GADT_TRACING,

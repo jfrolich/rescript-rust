@@ -45,8 +45,19 @@ const KEPT: u8 = 1;
 const WRITTEN: u8 = 2;
 /// A part below it is written.
 const PASSED: u8 = 4;
-/// Of a type's first part: a parameter of the type names the type itself.
-const NAMES_ITSELF: u8 = 8;
+
+/// [`Checks::loops`]: a parameter of the type names the type, as it is written.
+const NAMES_ITSELF: u8 = 1;
+/// What the parameters of the type name leads back to a type on the way.
+const LOOPS: u8 = 2;
+/// The same for its manifest.
+const MANIFEST_LOOPS: u8 = 4;
+/// The walk of [`Decls::find_loops`] is below the parameters, or was.
+const PARAMS_OPEN: u8 = 8;
+const PARAMS_DONE: u8 = 16;
+/// The same for the manifest.
+const MANIFEST_OPEN: u8 = 32;
+const MANIFEST_DONE: u8 = 64;
 
 /// [`Part::shape`] of a variable.
 const VARIABLE: u32 = NONE;
@@ -151,6 +162,28 @@ const QUIET: u32 = 1;
 /// Done.
 const LEFT: u32 = 2;
 
+/// The parameters or the manifest of a type under way in
+/// [`Decls::find_loops`], and what they name: `next..end` of
+/// [`Checks::found`] is still to visit.
+#[derive(Clone, Copy, Debug)]
+struct Leads {
+    type_index: u32,
+    manifest: bool,
+    first: u32,
+    next: u32,
+}
+
+/// What [`Decls::build_parts`] did.
+enum Built {
+    /// Every part.
+    Done,
+    /// Nothing: the parts of this type come first.
+    Needs(u32),
+    /// As many parts as it could find; the rest needs types that wait too.
+    /// The type to report when none of them finds more.
+    Waits { found: u32, cyclic: u32 },
+}
+
 /// [`Checks::walks`] of a type no walk was of, and of one whose walk is under
 /// way; else its row of [`Checks::sets`] plus two.
 const UNKNOWN: u32 = 0;
@@ -171,6 +204,10 @@ pub struct Checks {
     pub kept: Vec<u8>,
     /// By type index: the first part of an abbreviation, and how many.
     parts_of: Vec<[u32; 2]>,
+    /// By type index: [`NAMES_ITSELF`], [`LOOPS`] and the bits below them.
+    loops: Vec<u8>,
+    /// Scratch of [`Decls::find_loops`].
+    leads: Vec<Leads>,
     /// By template node: its part of its declaration, or `NONE`.
     slots: Vec<u32>,
     /// By template node: [`UNKNOWN`], [`NO_PART`] or a part plus two.
@@ -236,6 +273,8 @@ pub struct Checks {
     starts: Vec<u32>,
     /// The declarations of the group under way, in the order met.
     order: Vec<u32>,
+    /// The types [`Decls::build_waiting`] had to put off, in the order met.
+    waiting: Vec<u32>,
     /// The abbreviations of the group, each after those its manifest names:
     /// of a use an expansion drops, only when it is no cycle. One can be here
     /// twice. Read by `Decls::immediacies`.
@@ -261,10 +300,11 @@ impl Checks {
     #[cfg(test)]
     pub(super) fn contents(&self) -> String {
         format!(
-            "{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+            "{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {} {} {} {} {} {} {} {} {} {} {} {} {}",
             self.parts,
             self.kept,
             self.parts_of,
+            self.loops,
             self.slots,
             self.heads,
             self.walks,
@@ -293,6 +333,8 @@ impl Checks {
             parts,
             kept,
             parts_of,
+            loops,
+            leads,
             slots,
             heads,
             walks,
@@ -325,6 +367,7 @@ impl Checks {
             uses,
             starts,
             order,
+            waiting,
             finished,
             states,
             path,
@@ -334,6 +377,8 @@ impl Checks {
         parts.clear();
         kept.clear();
         parts_of.clear();
+        loops.clear();
+        leads.clear();
         slots.clear();
         heads.clear();
         walks.clear();
@@ -362,6 +407,7 @@ impl Checks {
         uses.clear();
         starts.clear();
         order.clear();
+        waiting.clear();
         finished.clear();
         states.clear();
         path.clear();
@@ -760,11 +806,133 @@ impl Decls {
         Some(At { node, ..site })
     }
 
-    /// O(1): a parameter of the type, an abbreviation, names the type itself.
+    /// O(1): a parameter of the type, an abbreviation, names the type itself,
+    /// as it is written.
     pub(super) fn names_itself(&self, index: u32) -> bool {
-        let first = self.parts_of(index).start as usize;
-        self.checks.kept.get(first).is_some_and(|kept| kept & NAMES_ITSELF != 0)
-            && self.has_parts(index)
+        self.loops(index) & NAMES_ITSELF != 0
+    }
+
+    /// O(1): what the parameters of the type name leads back to the type, or
+    /// to another that does. The use of it there is never checked, and to
+    /// expand it needs the expansion it stands in.
+    pub(super) fn leads_back(&self, index: u32) -> bool {
+        self.loops(index) & LOOPS != 0
+    }
+
+    fn loops(&self, index: u32) -> u8 {
+        self.checks.loops.get(index as usize).copied().unwrap_or(0)
+    }
+
+    /// [`Checks::loops`] of the types on [`Checks::order`], which have
+    /// parameters that are no distinct variables, among the types from `first`
+    /// on: a walk from the parameters of each through the abbreviations they
+    /// name, their parameters and their manifests. Those that reach a type
+    /// under way, or one that does, loop. Types before `first` name none of
+    /// these. 2 steps a type that is reached and 1 a node.
+    fn find_loops(&mut self, c: &Checker, first: u32) {
+        self.checks.loops.resize(c.types.rows.len(), 0);
+        self.checks.found.clear();
+        self.checks.leads.clear();
+        for at in 0..self.checks.order.len() {
+            self.lead(c, first, self.checks.order[at], false);
+            while let Some(top) = self.checks.leads.last_mut() {
+                #[cfg(test)]
+                super::steps::tick();
+                if let Some(&entry) = self.checks.found.get(top.next as usize) {
+                    top.next += 1;
+                    self.lead(c, first, entry & !DONE, entry & DONE != 0);
+                    continue;
+                }
+                let Leads {
+                    type_index,
+                    manifest,
+                    first,
+                    ..
+                } = *top;
+                self.checks.found.truncate(first as usize);
+                self.checks.leads.pop();
+                let loops = &mut self.checks.loops[type_index as usize];
+                let (done, looping) = match manifest {
+                    true => (MANIFEST_DONE, *loops & MANIFEST_LOOPS != 0),
+                    false => (PARAMS_DONE, *loops & LOOPS != 0),
+                };
+                *loops |= done;
+                if looping {
+                    self.above_loops();
+                }
+            }
+        }
+    }
+
+    /// What is under way in [`Decls::find_loops`] loops. O(1).
+    fn above_loops(&mut self) {
+        if let Some(above) = self.checks.leads.last() {
+            let bit = if above.manifest {
+                MANIFEST_LOOPS
+            } else {
+                LOOPS
+            };
+            self.checks.loops[above.type_index as usize] |= bit;
+        }
+    }
+
+    /// The parameters of a type, or its manifest, are reached by
+    /// [`Decls::find_loops`]: the abbreviations they name join
+    /// [`Checks::found`], each twice, for a manifest with [`DONE`]. 1 step a
+    /// node, the first time.
+    fn lead(&mut self, c: &Checker, first: u32, type_index: u32, manifest: bool) {
+        let loops = &mut self.checks.loops[type_index as usize];
+        let [open, done, looping] = match manifest {
+            true => [MANIFEST_OPEN, MANIFEST_DONE, MANIFEST_LOOPS],
+            false => [PARAMS_OPEN, PARAMS_DONE, LOOPS],
+        };
+        if *loops & open != 0 {
+            if *loops & done == 0 || *loops & looping != 0 {
+                self.above_loops();
+            }
+            return;
+        }
+        *loops |= open;
+        let info = c.types.info(type_index);
+        let below = self.checks.found.len() as u32;
+        self.checks.leads.push(Leads {
+            type_index,
+            manifest,
+            first: below,
+            next: below,
+        });
+        let mut nodes = std::mem::take(&mut self.checks.passed);
+        nodes.clear();
+        if manifest {
+            nodes.push(root_of(c, info.manifest));
+        } else if info.reserved & PLAIN_PARAMS == 0 {
+            nodes.extend((0..u32::from(info.arity)).map(|at| parameter(c, info.manifest, at)));
+        }
+        let met = self.checks.fresh_marks();
+        while let Some(node) = nodes.pop() {
+            #[cfg(test)]
+            super::steps::tick();
+            if node == NONE || std::mem::replace(&mut self.checks.marks[node as usize], met) == met
+            {
+                continue;
+            }
+            let row = node_of(c, node);
+            if row.tag() == CONSTR && row.a >= first {
+                let named = c.types.info(row.a);
+                if named.flags & (ABBREV | PRIVATE) != 0 && named.flags & ALIAS == 0 {
+                    self.checks.found.extend([row.a, row.a | DONE]);
+                }
+                if row.a == type_index && !manifest {
+                    self.checks.loops[type_index as usize] |= NAMES_ITSELF;
+                }
+            }
+            let mut at = 0;
+            while let Some(child) = child_of(c, info.manifest, row, at) {
+                nodes.push(child);
+                at += 1;
+            }
+        }
+        self.checks.passed = nodes;
     }
 
     /// O(1): the parts of a type were built.
@@ -798,6 +966,7 @@ impl Decls {
         let checks = &mut self.checks;
         // No predefined type has an abbreviation with a parameter.
         let new = checks.types.max(self.first)..c.types.rows.len() as u32;
+        let start = new.start;
         checks.types = new.end;
         checks.parts_of.resize(new.end as usize, [NONE, 0]);
         checks.order.clear();
@@ -827,6 +996,7 @@ impl Decls {
             }
             self.checks.parts_of[index as usize] = [first, u32::from(info.arity)];
         }
+        self.find_loops(c, start);
         self.build_waiting(c)
     }
 
@@ -840,50 +1010,99 @@ impl Decls {
         checks.marks.resize(checks.marks.len().max(nodes), 0);
     }
 
-    /// The parts of declarations of the group whose manifests were read again
-    /// (`Decls::settle_parameters`), and the walk of those manifests: what a
-    /// variable of one was bound to can lead back to it. The parts and the
+    /// The parts of a declaration of the group whose manifest was read again
+    /// (`Decls::settle_parameters`), and the walk of that manifest: what a
+    /// variable of it was bound to can lead back to it. The parts and the
     /// walks they had are read by nobody any more. The cost of
-    /// [`Decls::new_parts`] and [`Decls::walk`] for these types.
-    pub(super) fn rebuild_parts(&mut self, c: &Checker, types: &[u32]) -> Result<(), Stop> {
+    /// [`Decls::new_parts`] and [`Decls::walk`] for this type.
+    pub(super) fn rebuild_parts(&mut self, c: &Checker, index: u32) -> Result<(), Stop> {
         self.grow_tables(c);
         self.checks.order.clear();
-        for &index in types.iter().rev() {
-            #[cfg(test)]
-            super::steps::tick();
-            if c.types.info(index).flags & ABBREV != 0 {
-                self.checks.parts_of[index as usize] = [NONE, 0];
-                self.checks.order.push(index);
-            }
+        if c.types.info(index).flags & ABBREV != 0 {
+            self.checks.parts_of[index as usize] = [NONE, 0];
+            self.checks.order.push(index);
         }
         self.build_waiting(c)?;
-        for &index in types {
-            self.walk_manifest(c, index)?;
-        }
-        Ok(())
+        self.walk_manifest(c, index)
     }
 
     /// [`Decls::build_parts`] of the types on [`Checks::order`], the last
-    /// first, each after those it needs. The cost of that, again for a type
-    /// that had to wait for another.
+    /// first, each after those it needs.
+    ///
+    /// Types that need each other are built in turn, each with the parts the
+    /// others found so far: in
+    ///
+    /// ```text
+    /// type rec t0<'p, 'q> = 'x constraint 'p = ('x, 'x) constraint 'q = t1<'x, int>
+    /// and t1<'p, 'q> = 'p constraint 'p = array<'x> constraint 'q = t0<int, 'x>
+    /// ```
+    ///
+    /// `t1` has to know where `t0` has its `'x`, which the first parameter
+    /// says. `Stop::Error` when all that wait were built and none found more:
+    /// what they need of each other has no end.
+    ///
+    /// The cost of `build_parts`, again for a type that had to wait for
+    /// another; of n types that need each other, up to n times for each part
+    /// found by one that waits.
     fn build_waiting(&mut self, c: &Checker) -> Result<(), Stop> {
+        self.checks.waiting.clear();
+        // The next of `waiting`, and those built since one found more.
+        let (mut turn, mut idle) = (0, 0);
         while let Some(&index) = self.checks.order.last() {
             if self.has_parts(index) {
                 self.checks.order.pop();
                 continue;
             }
-            if let Some(needed) = self.build_parts(c, index)? {
-                // One without a first part and with a length waits.
-                self.checks.parts_of[index as usize][1] = 1;
-                if self.checks.parts_of[needed as usize][1] == 0 {
-                    self.checks.order.push(needed);
-                } else {
-                    self.checks.direct = true;
+            let before = self.checks.parts_of[index as usize][1];
+            let state = match self.build_parts(c, index)? {
+                Built::Done => {
+                    self.checks.direct = false;
+                    idle = 0;
+                    continue;
                 }
-            } else {
-                self.checks.direct = false;
+                state => state,
+            };
+            if before == 0 {
+                self.checks.waiting.push(index);
+            }
+            match state {
+                Built::Needs(needed) => {
+                    self.checks.parts_of[index as usize][1] = before.max(1);
+                    if self.checks.parts_of[needed as usize][1] == 0 {
+                        self.checks.order.push(needed);
+                    } else {
+                        self.checks.direct = true;
+                    }
+                }
+                Built::Waits { found, cyclic } => {
+                    // One without a first part and with a length waits.
+                    // The length never falls, so the turns end.
+                    self.checks.parts_of[index as usize][1] = before.max(found + 1);
+                    if found + 1 > before {
+                        idle = 0;
+                    }
+                    if idle == 0 {
+                        self.checks.cyclic = cyclic;
+                    }
+                    idle += 1;
+                    if idle > self.checks.waiting.len() {
+                        return Err(Stop::Error);
+                    }
+                    loop {
+                        #[cfg(test)]
+                        super::steps::tick();
+                        let next = self.checks.waiting[turn % self.checks.waiting.len()];
+                        turn += 1;
+                        if !self.has_parts(next) {
+                            self.checks.order.push(next);
+                            break;
+                        }
+                    }
+                }
+                Built::Done => unreachable!("handled above"),
             }
         }
+        self.checks.cyclic = NONE;
         let parts = self.checks.parts.len();
         self.checks.kept.resize(parts, 0);
         let marks = self.checks.part_marks.len().max(parts);
@@ -900,14 +1119,21 @@ impl Decls {
     /// read, and what that does not have, has no part. The type whose parts
     /// have to be built before is the answer, and nothing is kept then.
     ///
-    /// With [`Checks::direct`] a type of the parameters that asks for these
-    /// very parts comes again after the others; `Stop::Error` when none of
-    /// those left can be read.
+    /// With [`Checks::direct`] a type of the parameters that asks for the parts
+    /// of a type that waits comes again after the others. When none of those
+    /// left can be read, the parts found stay until the next time.
     ///
     /// 2 steps a node of the parameters and what [`Decls::evaluate`] takes,
     /// which one [`LIMIT`] bounds for all of them, those that come again too.
-    fn build_parts(&mut self, c: &Checker, index: u32) -> Result<Option<u32>, Stop> {
+    fn build_parts(&mut self, c: &Checker, index: u32) -> Result<Built, Stop> {
         let info = c.types.info(index);
+        let template = c.types.manifests[info.manifest as usize].template;
+        let nodes = template.nodes as usize..(template.nodes + template.node_len) as usize;
+        if self.checks.parts_of[index as usize][1] > 1 {
+            // What it found the last time.
+            self.checks.slots[nodes.clone()].fill(NONE);
+            self.checks.heads[nodes.clone()].fill(UNKNOWN);
+        }
         let first = self.checks.parts.len() as u32;
         let entered = self.checks.entered.len();
         self.checks.items.clear();
@@ -945,7 +1171,7 @@ impl Decls {
         self.checks.structures.clear();
         // The parts found since the last time round.
         let mut progress = false;
-        let mut stopped = Ok(None);
+        let mut stopped = Ok(Built::Done);
         loop {
             let Some(Item { at, flags: part }) = self.checks.items.pop() else {
                 if !progress || self.checks.later.is_empty() {
@@ -968,7 +1194,7 @@ impl Decls {
                         self.checks.later.push(Item { at, flags: part });
                         continue;
                     }
-                    stopped = Ok(Some(needed));
+                    stopped = Ok(Built::Needs(needed));
                     break;
                 }
                 Head::Cyclic => {
@@ -1019,17 +1245,20 @@ impl Decls {
             }
             self.checks.items[children..].reverse();
         }
-        if let (Ok(None), Some(&Item { at, .. })) = (&stopped, self.checks.later.first()) {
-            self.checks.cyclic = self.named_by(c, at, index);
-            stopped = Err(Stop::Error);
+        if let (Ok(Built::Done), Some(&Item { at, .. })) = (&stopped, self.checks.later.first()) {
+            stopped = Ok(Built::Waits {
+                found: self.checks.parts.len() as u32 - first,
+                cyclic: self.named_by(c, at, index),
+            });
         }
         self.checks.later.clear();
         self.checks.items.clear();
         self.checks.entered.truncate(entered);
-        if !matches!(stopped, Ok(None)) {
+        if let Ok(Built::Waits { .. }) = stopped {
+            return stopped;
+        }
+        if !matches!(stopped, Ok(Built::Done)) {
             self.checks.parts.truncate(first as usize);
-            let template = c.types.manifests[info.manifest as usize].template;
-            let nodes = template.nodes as usize..(template.nodes + template.node_len) as usize;
             self.checks.slots[nodes.clone()].fill(NONE);
             self.checks.heads[nodes].fill(UNKNOWN);
             return stopped;
@@ -1037,7 +1266,7 @@ impl Decls {
         let len = self.checks.parts.len() as u32 - first;
         self.checks.parts_of[index as usize] = [first, len];
         self.written_parts(c, index);
-        Ok(None)
+        Ok(Built::Done)
     }
 
     /// The abbreviation without an end that a parameter of `index` names at
@@ -1089,14 +1318,7 @@ impl Decls {
         for part in parts.clone().rev() {
             #[cfg(test)]
             super::steps::tick();
-            let Part { parent, node, .. } = self.checks.parts[part as usize];
-            let own = node != NONE && {
-                let node = node_of(c, node);
-                node.tag() == CONSTR && node.a == index
-            };
-            if own {
-                self.checks.kept[parts.start as usize] |= NAMES_ITSELF;
-            }
+            let parent = self.checks.parts[part as usize].parent;
             if parent != NONE && self.checks.kept[part as usize] & (WRITTEN | PASSED) != 0 {
                 self.checks.kept[parent as usize] |= PASSED;
             }
@@ -1106,12 +1328,15 @@ impl Decls {
     /// The rows by which the kernel expands a type whose parameters are no
     /// distinct variables ([`Projected`]), once each of its uses is known to
     /// be an instance of it: the parts its manifest has, and those above
-    /// them. `expand::PROJECTS` on its row. O(1) for any other type; 1 step
-    /// a part.
+    /// them. `expand::PROJECTS` on its row. Not for one whose parameters lead
+    /// back to the type: that use is never checked, and its expansion can have
+    /// a clash. O(1) for such a type and any other, and for
+    /// one that has them; 1 step a part.
     pub(super) fn install_projection(&mut self, c: &mut Checker, index: u32) {
         let info = c.types.info(index);
         let abbreviation = info.flags & (ABBREV | PRIVATE) != 0 && info.flags & ALIAS == 0;
-        if !abbreviation || info.reserved & PLAIN_PARAMS != 0 {
+        if !abbreviation || info.reserved & (PLAIN_PARAMS | PROJECTS) != 0 || self.leads_back(index)
+        {
             return;
         }
         let nodes = c.types.manifests[info.manifest as usize].template.nodes;

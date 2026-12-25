@@ -10956,19 +10956,28 @@ fn nullary_chain(c: &mut Checker, n: u32, last: Ty) -> (u32, u32) {
     (head, u)
 }
 
-/// Reaches the parents of `own_ancestor`: after a chain of n traced
-/// expansions of nullary abbreviations, the n-th copies a node of a type
-/// none of them has, and its lookup walks the n rows of the chain to its
-/// end, as `find_repr` walks its `Mlink` chain (compiler/ml/ctype.ml:
-/// 720-724, 778-798).
+/// Reaches the parents of `ancestor`: n traced expansions of nullary
+/// abbreviations, the last of which copies a node of the type the first one
+/// had: the lookup walks the n rows to it, as `find_repr` walks its `Mlink`
+/// chain (compiler/ml/ctype.ml:720-724, 778-798), and the copy is that node.
+/// For a type none of them has no row is read (`Chains::has`).
 #[test]
-fn own_ancestor_walks_ten_thousand_parents() {
-    let run = |n: u32| -> u64 {
+fn ancestor_walks_ten_thousand_parents() {
+    let run = |n: u32, met: bool| -> u64 {
         let mut c = checker(Mode::Success);
-        let (t0, u) = nullary_chain(&mut c, n, Ty(NONE));
+        let top = declared(&mut c, &[]);
+        let end = if met {
+            constr_at(&mut c, GENERIC, top, &[])
+        } else {
+            Ty(NONE)
+        };
+        let (head, u) = nullary_chain(&mut c, n, end);
+        let body = constr_at(&mut c, GENERIC, head, &[]);
+        abbreviation(&mut c, top, &[], body);
         c.gadt |= GADT_TRACING;
-        let mut node = constr(&mut c, t0, &[]);
-        for _ in 1..n {
+        let first = constr(&mut c, top, &[]);
+        let mut node = first;
+        for _ in 0..n {
             let next = c.expand_once(node, ExpandMode::Unif).unwrap();
             node = c.g.repr(next);
         }
@@ -10976,13 +10985,110 @@ fn own_ancestor_walks_ten_thousand_parents() {
         let count = steps::scope(|| last = c.expand_once(node, ExpandMode::Unif).unwrap());
         c.gadt &= !GADT_TRACING;
         let last = c.g.repr(last);
-        let last = c.g.nodes[last.0 as usize];
-        assert_eq!((last.tag(), last.a), (CONSTR, u), "no row of the chain is of type `u`");
+        if met {
+            assert_eq!(last, first);
+        } else {
+            assert_eq!(c.g.nodes[last.0 as usize].a, u);
+        }
         count
     };
-    let (small, large) = (run(1_000), run(10_000));
+    let (small, large) = (run(1_000, true), run(10_000, true));
     assert!(large <= 11 * small, "{small} steps at 1,000, {large} at 10,000");
     assert!(small >= 1_000, "vacuous: {small}");
+    assert!(run(10_000, false) < 10);
+}
+
+/// `type rec u = [#Cons(t<int>)] and t<'a> = ('a, u) constraint 'a = int`, as
+/// tuples: returns `u` and `t`. Each reaches the other, one without and one
+/// with arguments.
+fn mutual(c: &mut Checker) -> [u32; 2] {
+    let (u, t) = (declared(c, &[]), declared(c, &[3]));
+    let (param, int) = (var_at(c, GENERIC), constr_at(c, GENERIC, INT, &[]));
+    let named = constr_at(c, GENERIC, u, &[]);
+    let body = tuple_at(c, GENERIC, &[param, named]);
+    abbreviation(c, t, &[param], body);
+    let used = constr_at(c, GENERIC, t, &[int]);
+    let body = tuple_at(c, GENERIC, &[used, int]);
+    abbreviation(c, u, &[], body);
+    [u, t]
+}
+
+/// While GADT instances are traced the memo of a constructor is its own, and
+/// a copy its expansion makes continues with it, whichever of the two has
+/// arguments (`Mlink !abbreviations`, compiler/ml/ctype.ml:793-799): the
+/// type met again below itself is the node it was, and the unfolding ends.
+/// Without the link every expansion makes a new one. OCaml accepts
+///
+/// ```text
+/// type rec w<_> = W: w<int>
+/// type rec u = [#Nil | #Cons(t<int>)] and t<'a> = ('a, u) constraint 'a = int
+/// type rec v = [#Nil | #Cons(s<int>)] and s<'a> = ('a, v) constraint 'a = int
+/// let f = (type a, w: w<a>, x: u) => switch w { | W => (x: v) }
+/// ```
+#[test]
+fn a_type_that_reaches_itself_through_arguments_is_closed_under_tracing() {
+    let mut c = checker(Mode::Success);
+    let [u, t] = mutual(&mut c);
+    let int = constr(&mut c, INT, &[]);
+    c.gadt |= GADT_TRACING;
+    for (start, first, second) in [(u, 0, 1), (t, 1, 0)] {
+        let arguments: &[Ty] = if start == t { &[int] } else { &[] };
+        let node = constr(&mut c, start, arguments);
+        let body = c.expand_once(node, ExpandMode::Unif).unwrap();
+        let other = slot_of(&mut c, body, first);
+        assert_ne!(other, node);
+        let body = c.expand_once(other, ExpandMode::Unif).unwrap();
+        assert_eq!(slot_of(&mut c, body, second), node, "from {start}");
+    }
+}
+
+/// Two such types are unified in both modes, in a case: 40 steps would not
+/// do if one of them unfolded.
+#[test]
+fn two_types_that_reach_themselves_through_arguments_unify_in_a_case() {
+    for pattern in [false, true] {
+        let mut c = case_checker(Mode::Success);
+        let ([u, _], [v, s]) = (mutual(&mut c), mutual(&mut c));
+        let (left, right) = (constr(&mut c, u, &[]), constr(&mut c, v, &[]));
+        let steps = steps::scope(|| {
+            let result = if pattern {
+                c.unify_pattern(CASE, true, true, left, right)
+            } else {
+                c.unify(left, right)
+            };
+            assert!(result.is_ok(), "pattern: {pattern}");
+        });
+        println!("pattern {pattern}: {steps}");
+        assert!(steps < 200, "pattern {pattern}: {steps}");
+        // And with a use of `s` on one side.
+        let int = constr(&mut c, INT, &[]);
+        let (left, right) = (constr(&mut c, s, &[int]), constr(&mut c, s, &[int]));
+        assert!(c.unify(left, right).is_ok());
+    }
+}
+
+/// Two nodes of one locally abstract type, the left one expanded before in the
+/// same unification: OCaml goes on with that expansion (compiler/ml/
+/// ctype.ml:2258-2269), so the expansion joins the set the right node is in,
+/// and the left NODE does not (2289-2298): it can still be lowered below that
+/// set.
+#[test]
+fn two_nodes_of_one_locally_abstract_type_keep_the_left_one_out_of_a_set() {
+    let mut c = case_checker(Mode::Success);
+    let inner = CASE + 3;
+    c.enter_instance_scope(inner);
+    c.g.level = inner + 1;
+    let (left, right) = (constr(&mut c, N0, &[]), constr(&mut c, N0, &[]));
+    c.add_instances(inner, &[right]);
+    c.gadt |= GADT_TRACING;
+    let expansion = c.expand_once(left, ExpandMode::Unif).unwrap();
+    assert!(c.unify(left, right).is_ok());
+    assert_eq!(c.instance_level(left), CASE);
+    let expansion = c.g.repr(expansion);
+    assert_eq!(c.instance_level(expansion), inner);
+    c.gadt &= !GADT_TRACING;
+    assert!(c.lower(left, CASE + 1).is_ok());
+    assert!(c.lower(right, CASE + 1).is_err());
 }
 
 /// Reaches the nodes of `inherit_own`: one traced expansion of a
