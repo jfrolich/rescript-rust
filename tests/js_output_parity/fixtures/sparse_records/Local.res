@@ -16,11 +16,12 @@ let effects = (x) => { let r: v = {b: {ext("b"); x}, a: {ext("a"); 2}}; r.a = 3;
 let onlyWritten = (x) => { let r: v = {a: x, b: 2}; r.a = {ext("w"); 3}; x }
 let nothing = () => { let r: u = {q: 1, p: ?None}; r.p = Some(2); ext(r.p) }
 let late = (x) => { let r: v = {a: x, b: 2}; () => { r.a = r.a + 1; ext(r.n0); r.a } }
-// Fields that are not written, read without a name or under the name of
-// another type: each has a variable with its own name.
+// Fields that are not written, read without a name: each has a variable with
+// its own name.
 type w = {o?: int, mutable a: int, p?: int, b: int, n0?: int, n1?: int, n2?: int, n3?: int, n4?: int, n5?: int, n6?: int, n7?: int, n8?: int, n9?: int, n10?: int, n11?: int, n12?: int, n13?: int, n14?: int, n15?: int, n16?: int}
-type turned = {b: int, a: int, p?: int, o?: int, n0?: int, n1?: int, n2?: int, n3?: int, n4?: int, n5?: int, n6?: int, n7?: int, n8?: int, n9?: int, n10?: int, n11?: int, n12?: int, n13?: int, n14?: int, n15?: int, n16?: int}
 external asPair: w => (option<int>, int, option<int>) = "%identity"
 let cast = x => { let r: w = {a: x, b: 2}; r.a = 3; let (u, _, w) = asPair(r); ext(u); w }
 let namedThenCast = x => { let r: w = {a: x, b: 2}; r.a = 3; ext(r.o); let (u, _, w) = asPair(r); ext(u); w }
-let coerced = (x, y) => { let r: w = {a: x, b: y}; r.a = r.a + 1; let s = (r :> turned); ext(s.p); ext(s.o); s.a }
+// A block named `param` whose fields are bound one by one.
+type fixed = {o?: int, a: int, p?: int, b: int, n0?: int, n1?: int, n2?: int, n3?: int, n4?: int, n5?: int, n6?: int, n7?: int, n8?: int, n9?: int, n10?: int, n11?: int, n12?: int, n13?: int, n14?: int, n15?: int, n16?: int, n17?: int}
+let named = () => { let param: fixed = {a: {ext(1); 1}, b: {ext(2); 2}}; let {a, b, ?o, ?n3} = param; ext((a, b, o, n3)) }

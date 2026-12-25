@@ -304,8 +304,8 @@ impl Substitute<'_> {
     }
 
     /// The item of a literal in `substitution` that `x[i]` or `x.f` names, with
-    /// `x` and the position; no item for a field the literal does not write,
-    /// which is `undefined`. Cost: for any other object one node read, and one
+    /// `x` and the index of the item; no item for a field the literal does not
+    /// write, which is `undefined`, with an index past the items. Cost: for any other object one node read, and one
     /// lookup when it is a variable; for one that is bound to a literal that of
     /// `TagInfo::field_at`.
     fn item_of_literal(&self, j: &JsArena, kind: ExprKind) -> Option<(Option<Expr>, Ident, i32)> {
@@ -317,24 +317,24 @@ impl Substitute<'_> {
         };
         let id = j.ident(id);
         let literal = *self.substitution.get(&id)?;
-        let index = match kind {
-            ExprKind::ArrayIndex(_, index) => int_literal(j, index)?,
-            ExprKind::StaticIndex(_, _, pos) => pos.get()?,
+        let (field, index) = match kind {
+            ExprKind::ArrayIndex(_, index) => (None, int_literal(j, index)?),
+            ExprKind::StaticIndex(_, field, pos) => (Some(j.text(field)), pos.get()?),
             _ => unreachable!("an item or a field"),
         };
         let ExprKind::CamlBlock(items, MutableFlag::Immutable, tag) = j.ek(literal) else {
             return None;
         };
         // OCaml takes the element at the position, whatever the field is
-        // named: a switch arm may read a constructor of another shape
-        // (js_pass_flatten_and_mark_dead.ml:297-317).
-        let position = match j.tag(tag).field_at(index, j.exprs(items).len()) {
+        // named (js_pass_flatten_and_mark_dead.ml:297-317).
+        let len = j.exprs(items).len();
+        let position = match j.tag(tag).field_at(index, field, len) {
             FieldAt::Written(position) => position,
-            FieldAt::NotWritten => return Some((None, id, index)),
+            FieldAt::NotWritten => return Some((None, id, len as i32 + index)),
             FieldAt::Missing => return None,
         };
         let item = j.exprs(items)[position];
-        is_simple_substituted_index_value(j, item).then_some((Some(item), id, index))
+        is_simple_substituted_index_value(j, item).then_some((Some(item), id, position as i32))
     }
 }
 

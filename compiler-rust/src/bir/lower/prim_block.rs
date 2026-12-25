@@ -117,7 +117,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             }
             _ => {}
         }
-        let target = match self.js.project(&mut self.arena, target, idx) {
+        let target = match self.js.project(&mut self.arena, target, info.name(), idx) {
             Ok(value) => return value,
             Err(target) => target,
         };

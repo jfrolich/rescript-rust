@@ -114,10 +114,10 @@ pub(crate) enum Entry {
         /// Number of elements.
         len: u32,
     },
-    /// `SparseRecord` (lam_stats.rs): the elements from `start` of the pool,
-    /// one per written field of the `Pmakeblock` record `tag`, found by
+    /// `Record` (lam_stats.rs): the elements from `start` of the pool, one per
+    /// written field of the `Pmakeblock` record `tag`, found by
     /// `TagInfo::field_at`.
-    Sparse {
+    Record {
         /// First element.
         start: u32,
         /// The construction, whose tag names the fields.
@@ -268,8 +268,8 @@ impl Table {
     fn block(&mut self, b: &Bir, primitive: PrimId, args: &[NodeId]) -> Entry {
         let start = self.elems.len() as u32;
         self.elems.extend(args.iter().map(|x| element(b, *x)));
-        if matches!(&b.primitive(primitive).primitive, Primitive::Pmakeblock(tag, _) if tag.sparse().is_some()) {
-            return Entry::Sparse { start, tag: primitive };
+        if matches!(&b.primitive(primitive).primitive, Primitive::Pmakeblock(tag, _) if tag.record_fields().is_some()) {
+            return Entry::Record { start, tag: primitive };
         }
         Entry::Block {
             start,
@@ -659,18 +659,18 @@ impl Pass {
                 e.normalise(n);
                 fired(e, "field-of-module");
             }
-            // lam_util.rs `field_flatten_get`, a block and a sparse record.
-            block @ (Entry::Block { .. } | Entry::Sparse { .. }) => {
+            // lam_util.rs `field_flatten_get`, a block and a record.
+            block @ (Entry::Block { .. } | Entry::Record { .. }) => {
                 let element = match block {
                     Entry::Block { start, len } => usize::try_from(i)
                         .ok()
                         .and_then(|i| self.table.elements(start, len).get(i).copied()),
-                    Entry::Sparse { start, tag } => {
+                    Entry::Record { start, tag } => {
                         let Primitive::Pmakeblock(tag, _) = &e.bir().primitive(tag).primitive else {
-                            unreachable!("a sparse record is a block")
+                            unreachable!("a record is a block")
                         };
                         let len = tag.record_fields().map_or(0, <[_]>::len);
-                        match tag.field_at(i, len) {
+                        match tag.field_at(i, info.name(), len) {
                             FieldAt::Written(at) => self.table.elements(start, len as u32).get(at).copied(),
                             // `None`, the element of OCaml's block.
                             FieldAt::NotWritten => Some(Elem::Const(optional_none(e))),
@@ -711,29 +711,21 @@ impl Pass {
             }
             // lam_util.rs:143-175.
             Entry::Const(c) => {
-                // A field that a sparse record does not write.
-                let absent = matches!((e.bir().constant(c), info),
-                    (Constant::Block { tag, .. }, FieldDbgInfo::Record { name })
-                        if tag.sparse().is_some()
-                            && tag.record_fields().is_some_and(|fields| fields.iter().all(|(field, _)| *field != name)));
-                let picked = match e.bir().constant(c) {
-                    _ if absent => Some(optional_none(e)),
-                    Constant::Block {
-                        tag: TagInfo::Record(record),
-                        fields,
-                    } => match info {
-                        FieldDbgInfo::Record { name } => record
-                            .fields
-                            .iter()
-                            .position(|(field, _)| *field == name)
-                            .and_then(|at| e.bir().constant_fields(*fields).get(at).copied()),
-                        _ => None,
-                    },
-                    Constant::Block { fields, .. } => usize::try_from(i)
-                        .ok()
-                        .and_then(|i| e.bir().constant_fields(*fields).get(i).copied()),
+                let field = match e.bir().constant(c) {
+                    // A record constant is read by a field's name only.
+                    Constant::Block { tag, fields }
+                        if !matches!(tag, TagInfo::Record(_)) || matches!(info, FieldDbgInfo::Record { .. }) =>
+                    {
+                        let fields = e.bir().constant_fields(*fields);
+                        match tag.field_at(i, info.name(), fields.len()) {
+                            FieldAt::Written(at) => Some(Some(fields[at])),
+                            FieldAt::NotWritten => Some(None),
+                            FieldAt::Missing => None,
+                        }
+                    }
                     _ => None,
                 };
+                let picked = field.map(|field| field.unwrap_or_else(|| optional_none(e)));
                 match picked.filter(|c| !is_allocating(e.bir(), *c)) {
                     Some(value) => {
                         e.put(n, View::Const { value }, 0);
@@ -773,7 +765,7 @@ impl Pass {
                 };
                 match self.table.entry(e, var) {
                     Entry::Const(c) if is_const_some(e.bir(), c) => Some(then_),
-                    Entry::Block { .. } | Entry::Sparse { .. } | Entry::Optional(_) => Some(then_),
+                    Entry::Block { .. } | Entry::Record { .. } | Entry::Optional(_) => Some(then_),
                     Entry::Nullable(payload, kind) => {
                         self.work.push(Work::Nullable(n, payload, kind));
                         self.work.push(Work::Simpl(else_));

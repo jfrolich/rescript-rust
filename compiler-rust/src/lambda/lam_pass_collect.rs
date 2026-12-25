@@ -60,13 +60,13 @@ pub(crate) fn element_of_lambda(a: &LamArena, lam: Lam) -> Element {
 }
 
 /// `Lam_util.kind_of_lambda_block` (lam_util.ml:198-200) of the immutable
-/// `Pmakeblock` `block`. One step per element, none for a sparse record.
+/// `Pmakeblock` `block`. One step per element, none for a record.
 pub(crate) fn kind_of_lambda_block(a: &LamArena, block: Lam) -> IdKind {
     let Some((Primitive::Pmakeblock(tag, _), xs, _)) = a.as_prim(block) else {
         unreachable!("kind of a term that is not a block")
     };
-    if tag.sparse().is_some() {
-        return IdKind::SparseRecord(block);
+    if tag.record_fields().is_some() {
+        return IdKind::Record(block);
     }
     IdKind::ImmutableBlock(xs.iter().map(|x| element_of_lambda(a, *x)).collect())
 }
@@ -112,11 +112,11 @@ where
                     };
                     match external(&a.ident(id), name) {
                         Some(ExternalArityInfo::Single(arity)) => arity,
-                        Some(ExternalArityInfo::Submodule(_)) | None => Arity::na(),
+                        Some(ExternalArityInfo::Submodule(_) | ExternalArityInfo::Record(..)) | None => Arity::na(),
                     }
                 }
                 // lam_arity_analysis.ml:57-71
-                (Primitive::Pfield(index, _), [inner])
+                (Primitive::Pfield(index, info), [inner])
                     if matches!(
                         a.as_prim(*inner),
                         Some((Primitive::Pfield(_, FieldDbgInfo::Module { .. }), [m], _))
@@ -131,13 +131,7 @@ where
                     let Node::GlobalModule(id) = a.node(*m) else {
                         unreachable!()
                     };
-                    match external(&a.ident(id), name) {
-                        Some(ExternalArityInfo::Submodule(arities)) => arities
-                            .get(*index as usize)
-                            .cloned()
-                            .unwrap_or_else(Arity::na),
-                        Some(ExternalArityInfo::Single(_)) | None => Arity::na(),
-                    }
+                    external(&a.ident(id), name).map_or_else(Arity::na, |known| known.field(*index, info.name()))
                 }
                 // lam_arity_analysis.ml:72
                 (Primitive::Praise, _) => Arity::raise(),

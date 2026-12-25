@@ -750,21 +750,18 @@ fn append_aliases(a: &mut LamArena, lam: Lam, aliases: &[(Ident, Lam)]) -> Lam {
     }
 }
 
-/// `arity` of each element of the `Pmakeblock` `block`, by the position of its
-/// field in the type, which is what a reader has; a field that a sparse record
-/// does not write is the constant `None` in OCaml's block. One step per field
-/// of the type.
-fn arities_by_position(a: &LamArena, block: Lam, arity: impl FnMut(Lam) -> Arity) -> Vec<Arity> {
+/// The export of the `Pmakeblock` `block`: `arity` of each element, with the
+/// tag of a record, whose fields a reader names. One step per element, and a
+/// copy of the names.
+fn block_arities(a: &LamArena, block: Lam, arity: impl FnMut(Lam) -> Arity) -> CmjExportArity {
     let Some((Primitive::Pmakeblock(tag, _), args, _)) = a.as_prim(block) else {
         unreachable!("the arities of a term that is not a block")
     };
-    let elements = args.iter().copied().map(arity);
-    let Some(sparse) = tag.sparse() else { return elements.collect() };
-    let mut arities = vec![Arity::non_function(); sparse.count];
-    for (&position, arity) in sparse.positions.iter().zip(elements) {
-        arities[position as usize] = arity;
+    let arities = args.iter().copied().map(arity).collect();
+    match tag.record_fields() {
+        Some(_) => CmjExportArity::Record(Box::new(tag.clone()), arities),
+        None => CmjExportArity::Submodule(arities),
     }
-    arities
 }
 
 /// `.cmj` export arities, from `Lam_stats_export.values_of_export`
@@ -819,14 +816,14 @@ pub fn cmj_export_arities(
             }
             // An `ImmutableBlock` in OCaml, so an element that is no variable,
             // constant or member of a module has no arity.
-            Some(IdKind::SparseRecord(block)) => {
-                let items = arities_by_position(a, *block, |lam| match element_of_lambda(a, lam) {
+            Some(IdKind::Record(block)) => {
+                let items = block_arities(a, *block, |lam| match element_of_lambda(a, lam) {
                     Element::Na => Arity::na(),
                     Element::SimpleForm(lam) => {
                         get_arity(a, &meta.ident_tbl, lam, Query::Read, external_arity)
                     }
                 });
-                arities.insert(name, CmjExportArity::Submodule(items));
+                arities.insert(name, items);
             }
             _ => {
                 let value = match a.as_var(arg) {
@@ -838,10 +835,10 @@ pub fn cmj_export_arities(
                     None => arg,
                 };
                 if let Some((Primitive::Pmakeblock(_, Mutable::Immutable), ..)) = a.as_prim(value) {
-                    let items = arities_by_position(a, value, |lam| {
+                    let items = block_arities(a, value, |lam| {
                         get_arity(a, &meta.ident_tbl, lam, Query::Read, external_arity)
                     });
-                    arities.insert(name, CmjExportArity::Submodule(items));
+                    arities.insert(name, items);
                 }
             }
         }

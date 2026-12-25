@@ -1299,16 +1299,16 @@ pub fn jm10_int_bnot(b: &mut Bir, value: NodeId) -> NodeId {
 }
 
 /// J-M11, E:664/E:695/E:711 pure literal projections: the element of the field
-/// at position `index` of the type, `undefined` for one that a sparse literal
+/// `field` at position `index` of the type of the read, `undefined` for one that a sparse literal
 /// does not write (js_exp_make.ml:565).
 /// On success consumes the target and returns its retained element; on failure
 /// leaves the target unchanged for the caller's plain field-access constructor.
-pub fn jm11_projection(b: &mut Bir, target: NodeId, index: i32) -> Option<NodeId> {
+pub fn jm11_projection(b: &mut Bir, target: NodeId, field: Option<&str>, index: i32) -> Option<NodeId> {
     if !super::facts::strictly_pure(b, target) {
         return None;
     }
     let value = match b.view(target) {
-        View::JBlockLit { values, info } => match b.block_tag(info).field_at(index, values.len()) {
+        View::JBlockLit { values, info } => match b.block_tag(info).field_at(index, field, values.len()) {
             FieldAt::Written(at) => values.get(at).copied(),
             FieldAt::NotWritten => {
                 b.release(target);

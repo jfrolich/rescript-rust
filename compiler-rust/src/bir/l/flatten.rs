@@ -7,6 +7,7 @@ use crate::lambda::LamLoc;
 use crate::lambda::lam_compat::FieldDbgInfo;
 use crate::lambda::rec_groups::{Groups, RecGroups};
 use crate::lambda::lam_primitive::{Mutable, Primitive};
+use crate::lambda::lam_tag_info::FieldAt;
 use crate::bir::dense::DenseTable;
 
 /// `aux` matches lets and recursive groups (legacy lines 222-252); sequences
@@ -131,20 +132,35 @@ pub(crate) fn hit_with_work(e: &Engine<'_>, root: NodeId, var: VarId, work: &mut
     work.clear(); found
 }
 
-/// Legacy eliminate_tuple, lines 45-70; lam_pass_deep_flatten.ml:31-34.
-/// Dense field-index lookup; duplicate indices retain the last projection.
-/// O(projection spine + hit scan); scratch entries are cleared only when touched.
+/// The variables of the projections [`eliminate_tuple`] found.
+struct Projected {
+    /// By element of the block, with the position the read names.
+    elements: DenseTable<(i32, VarId)>,
+    /// The fields a sparse record does not write, with their positions.
+    unwritten: Vec<(i32, VarId)>,
+}
+
+/// Legacy `eliminate_tuple` (lam_pass_deep_flatten.rs;
+/// lam_pass_deep_flatten.ml:31-34) of a block `block` of `len` elements.
+/// Dense lookup by element; duplicate positions retain the last projection.
+/// O(projection spine + hit scan), and that of `TagInfo::field_at` per
+/// projection; scratch entries are cleared only when touched.
 fn eliminate_tuple(
     e: &Engine<'_>,
     var: VarId,
     mut body: NodeId,
-    fields: usize,
-    mapping: &mut DenseTable<VarId>,
+    block: PrimId,
+    len: usize,
+    projected: &mut Projected,
 ) -> Option<NodeId> {
-    mapping.clear();
+    let Primitive::Pmakeblock(tag, _) = &e.bir().primitive(block).primitive else {
+        unreachable!("an immutable block")
+    };
+    projected.elements.clear();
+    projected.unwritten.clear();
     loop {
         if let View::Let {
-            var: projected,
+            var: field,
             value: Some(value),
             body: next,
         } = e.bir().view(body)
@@ -153,14 +169,18 @@ fn eliminate_tuple(
                 args: [tuple],
                 primitive,
             } = e.bir().view(value)
-            && let Primitive::Pfield(index, _) = e.bir().primitive(primitive).primitive
+            && let Primitive::Pfield(index, info) = &e.bir().primitive(primitive).primitive
             && variable(e.bir(), *tuple, var)
         {
-            // Only real block field positions are queried by block_binding.
-            // Negative/out-of-range source projections were never read from
-            // the old map either; do not size storage by an arbitrary i32.
-            if let Ok(index) = usize::try_from(index) && index < fields {
-                mapping.insert(index, projected);
+            match tag.field_at(*index, info.name(), len) {
+                FieldAt::Written(element) => {
+                    if projected.elements.get(element).is_some_and(|(before, _)| before != *index) {
+                        return None;
+                    }
+                    projected.elements.insert(element, (*index, field));
+                }
+                FieldAt::NotWritten => projected.unwritten.push((*index, field)),
+                FieldAt::Missing => return None,
             }
             body = next;
             continue;
@@ -453,22 +473,42 @@ fn block_binding(
     &Binding { kind, var, body }: &Binding,
     value: NodeId,
     groups: &mut Vec<Group>,
-    mapping: &mut DenseTable<VarId>,
+    projected: &mut Projected,
 ) -> Option<NodeId> {
     if !named(e, kind, var) || !immutable(e.bir(), value) {
         return None;
     }
-    let View::Prim { args, .. } = e.bir().view(value) else {
+    let View::Prim { args, primitive } = e.bir().view(value) else {
         unreachable!()
     };
-    let stripped = eliminate_tuple(e, var, body, args.len(), mapping)?;
-    let args = args.to_vec();
-    for (i, arg) in args.into_iter().enumerate() {
+    let stripped = eliminate_tuple(e, var, body, primitive, args.len(), projected)?;
+    let Primitive::Pmakeblock(tag, _) = &e.bir().primitive(primitive).primitive else {
+        unreachable!("an immutable block")
+    };
+    let fields: Vec<_> = args.iter().enumerate().map(|(at, arg)| (tag.position_of(at), *arg)).collect();
+    // The last projection of a position is the one that counts.
+    projected.unwritten.reverse();
+    projected.unwritten.sort_by_key(|(at, _)| *at);
+    projected.unwritten.dedup_by_key(|(at, _)| *at);
+    let weight = e.weight(value);
+    let none = |e: &mut Engine<'_>, groups: &mut Vec<Group>, var| {
+        let value = e.intern_const(Constant::Undefined(false));
+        let value = e.node(View::Const { value }, 0, weight);
+        groups.push(Group::Single(kind, var, value));
+    };
+    let mut unwritten = projected.unwritten.iter().peekable();
+    for (element, (position, arg)) in fields.into_iter().enumerate() {
+        while let Some((_, var)) = unwritten.next_if(|(at, _)| *at < position) {
+            none(e, groups, *var);
+        }
         e.detach(arg);
-        match mapping.get(i) {
-            Some(var) => groups.push(Group::Single(kind, var, arg)),
+        match projected.elements.get(element) {
+            Some((_, var)) => groups.push(Group::Single(kind, var, arg)),
             None => nop_cons(e, groups, arg),
         }
+    }
+    for (_, var) in unwritten {
+        none(e, groups, *var);
     }
     e.release(value);
     if stripped != body {
@@ -635,7 +675,7 @@ fn run(e: &mut Engine<'_>, root: NodeId) -> Changed {
     let mut beta = beta_table(e, root);
     // A block's arity is bounded by the original unit's node count. This
     // scratch table is reused for every candidate, clearing touched fields.
-    let mut mapping = DenseTable::new(e.bir().nodes.len());
+    let mut projected = Projected { elements: DenseTable::new(e.bir().nodes.len()), unwritten: Vec::new() };
     let mut work = vec![Work::Aux(root)];
     let mut spines: Vec<Spine> = Vec::new();
     let mut groups = RecGroups::new();
@@ -745,7 +785,7 @@ fn run(e: &mut Engine<'_>, root: NodeId) -> Changed {
             Work::Return(n) => result = n,
             Work::Binding(binding, residue) => {
                 let groups = &mut spines.last_mut().expect("an open spine").groups;
-                if !residue && let Some(stripped) = block_binding(e, &binding, result, groups, &mut mapping)
+                if !residue && let Some(stripped) = block_binding(e, &binding, result, groups, &mut projected)
                 {
                     work.push(Work::Flat(stripped));
                 } else {

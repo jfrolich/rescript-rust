@@ -398,6 +398,10 @@ pub enum CmjExportArity {
     Single(Arity),
     /// A submodule (an immutable block): the arity of each of its fields.
     Submodule(Vec<Arity>),
+    /// A record (an immutable block): its tag, which has the names of the
+    /// fields, and the arity of each element. A `.cmj` has a `Submodule` here
+    /// and no names; one that OCaml wrote is read by position.
+    Record(Box<crate::lambda::TagInfo>, Vec<Arity>),
 }
 
 /// The module-level facts of a decoded `.cmj` file.

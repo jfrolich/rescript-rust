@@ -720,14 +720,14 @@ fn jm11_array_projection_purity_and_bounds() {
                     vec![a.expr(ExprKind::Array(items, crate::js_ir::MutableFlag::Immutable))]
                 },
                 |a, v| {
-                    crate::lambda::js_exp_make::pure_indexed_block_item(a, v[0], index)
+                    crate::lambda::js_exp_make::pure_indexed_block_item(a, v[0], None, index)
                         .unwrap_or_else(|| {
                             let idx = e::int(index, a);
                             a.expr(ExprKind::ArrayIndex(v[0], idx))
                         })
                 },
                 |b, v| {
-                    n::jm11_projection(b, v[0], index).unwrap_or_else(|| {
+                    n::jm11_projection(b, v[0], None, index).unwrap_or_else(|| {
                         let index = p::int(b, index);
                         p::node(
                             b,
@@ -1765,14 +1765,14 @@ fn jm11_record_fields_missing_fields_and_polyvariants() {
                     ))]
                 },
                 |a, v| {
-                    crate::lambda::js_exp_make::pure_indexed_block_item(a, v[0], 1)
+                    crate::lambda::js_exp_make::pure_indexed_block_item(a, v[0], Some(field), 1)
                         .unwrap_or_else(|| {
                             let key = a.str(field);
                             a.expr(ExprKind::StaticIndex(v[0], key, FieldPos::new(Some(1))))
                         })
                 },
                 |b, v| {
-                    n::jm11_projection(b, v[0], 1).unwrap_or_else(|| {
+                    n::jm11_projection(b, v[0], Some(field), 1).unwrap_or_else(|| {
                         let property = b.intern_text(field);
                         p::node(
                             b,
@@ -2128,8 +2128,8 @@ fn jm11_direct_projection_matches_positions() {
                     let v = e::int(42, a);
                     vec![array(a, &[v], block)]
                 },
-                |a, v| crate::lambda::js_exp_make::pure_indexed_block_item(a, v[0], index).unwrap_or(v[0]),
-                |b, v| n::jm11_projection(b, v[0], index).unwrap_or(v[0]),
+                |a, v| crate::lambda::js_exp_make::pure_indexed_block_item(a, v[0], None, index).unwrap_or(v[0]),
+                |b, v| n::jm11_projection(b, v[0], None, index).unwrap_or(v[0]),
             );
         }
     }

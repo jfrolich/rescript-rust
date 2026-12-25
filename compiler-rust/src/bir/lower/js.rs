@@ -536,9 +536,10 @@ pub trait Js {
     fn typeof_(&mut self, a: &mut Pools, value: Self::E) -> Self::E;
     /// J-M10 `int_bnot`.
     fn bnot(&mut self, a: &mut Pools, value: Self::E) -> Self::E;
-    /// J-M11: the field at position `index` of its type of a strictly pure
+    /// J-M11: the field `field`, a record's, at position `index` of the type
+    /// of the read, of a strictly pure
     /// literal; `Err` gives the value back when the rule does not apply.
-    fn project(&mut self, a: &mut Pools, value: Self::E, index: i32) -> Result<Self::E, Self::E>;
+    fn project(&mut self, a: &mut Pools, value: Self::E, field: Option<&str>, index: i32) -> Result<Self::E, Self::E>;
     /// J-M11 `poly_var_tag_access`, or `poly_var_value_access` with
     /// `payload`.
     fn poly_var(&mut self, a: &mut Pools, value: Self::E, payload: bool) -> Self::E;

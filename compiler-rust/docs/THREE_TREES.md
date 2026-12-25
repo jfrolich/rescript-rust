@@ -8365,9 +8365,9 @@ it marks the declarations nothing uses. The new side of check mode runs no
 difference: the site names the reference, its owner is the read. An element is
 found by position in a dense table (`Projections::elements`); no table is keyed
 by a variable. A sparse record keeps the position in the type of each field it
-writes: `TagInfo::field_at` answers which element a position names, that the field
+writes: `TagInfo::field_at` answers which element a read means, that the field
 is not written, and then the read is `undefined`, as OCaml's block has it, or that
-there is no such field. Every reader by position asks it. A read of the literal
+there is no such field. Every reader asks it, with the position and the name. A read of the literal
 itself has the same rule where it is built (`jm11_projection`, js_exp_make.ml:565).
 
 - *Every element is classified before any read is replaced.* The pass looks at
@@ -9257,6 +9257,25 @@ without a decision of its own; a difference that is in neither list is a defect.
 
    ```rescript
    let f = n => for i in sql`p${{use(1); num()}}q` to n { use(i) }
+   ```
+
+8. *A field of a record that was coerced to a type with its fields in another
+   order.* A coercion moves nothing, so in JavaScript a field is what has its
+   name. OCaml reads a literal it can see, and a local record it takes apart,
+   at the position in the type of the read, and returns `x` below; for the
+   record of another unit it takes the arity of another field, and for a
+   position past the literal its compiler stops. `TagInfo::field_at` looks at
+   the position first and by name when the name there differs, for reads and
+   writes, both backends, and the exported arities. An inline record of a
+   variant is the same. An arm for a constructor that the value does not have
+   is read by name too when that constructor has a field of this name at
+   another position; it never runs. An exception cannot be coerced. The values
+   are tested in `tests/build_tests/coerced_record_fields`.
+
+   ```rescript
+   type t = {a: int, b: int}
+   type u = {b: int, a: int}
+   let f = (x, y) => { let r: t = {a: x, b: y}; (r :> u).b }
    ```
 
 #### T6d: statements, functions, JSX and the program

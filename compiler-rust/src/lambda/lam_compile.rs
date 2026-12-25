@@ -394,6 +394,7 @@ pub(crate) fn cmj_export_arity_to_external(info: CmjExportArity) -> ExternalArit
     match info {
         CmjExportArity::Single(arity) => ExternalArityInfo::Single(arity),
         CmjExportArity::Submodule(arities) => ExternalArityInfo::Submodule(arities),
+        CmjExportArity::Record(tag, arities) => ExternalArityInfo::Record(tag, arities),
     }
 }
 
@@ -1431,7 +1432,7 @@ impl LambdaCompiler {
         let known = self.asked.ask(&module.id);
         match module_arity(self.module_path_resolver.as_ref(), known, &module.id, field_name)? {
             CmjExportArity::Single(arity) => Some(arity),
-            CmjExportArity::Submodule(_) => None,
+            CmjExportArity::Submodule(_) | CmjExportArity::Record(..) => None,
         }
     }
 

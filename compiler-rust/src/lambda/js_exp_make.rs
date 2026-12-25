@@ -557,19 +557,20 @@ pub(crate) fn ocaml_typeof_expr(expr: Expr, j: &mut JsArena) -> Expr {
     }
 }
 
-/// The element that the field at position `idx` of the type reads of a literal
-/// without effect (`record_access`, js_exp_make.ml:565, `array_index`,
-/// js_exp_make.ml:530): `undefined` for one a sparse record does not write, as
-/// OCaml's block holds there. `None` when there is no such element.
+/// The element that `target.name` or `target[idx]` reads of a literal without
+/// effect, `idx` being the position of the field in the type of the read
+/// (`record_access`, js_exp_make.ml:565, `array_index`, js_exp_make.ml:530):
+/// `undefined` for one a sparse record does not write, as OCaml's block holds
+/// there. `None` when there is no such element.
 ///
 /// Cost: one step per node of the literal, and that of `TagInfo::field_at`.
-pub(crate) fn pure_indexed_block_item(a: &mut JsArena, target: Expr, idx: i32) -> Option<Expr> {
+pub(crate) fn pure_indexed_block_item(a: &mut JsArena, target: Expr, name: Option<&str>, idx: i32) -> Option<Expr> {
     if !expression_has_no_side_effects(a, target) {
         return None;
     }
     let (items, at) = match a.ek(target) {
         ExprKind::Array(items, _) => (items, usize::try_from(idx).ok()?),
-        ExprKind::CamlBlock(items, _, tag) => match a.tag(tag).field_at(idx, a.exprs(items).len()) {
+        ExprKind::CamlBlock(items, _, tag) => match a.tag(tag).field_at(idx, name, a.exprs(items).len()) {
             FieldAt::Written(at) => (items, at),
             FieldAt::NotWritten => return Some(E::undefined(false, a)),
             FieldAt::Missing => return None,
@@ -587,7 +588,7 @@ pub(crate) fn pure_indexed_block_item(a: &mut JsArena, target: Expr, idx: i32) -
 pub(crate) fn array_index(array: Expr, index: Expr, j: &mut JsArena) -> Expr {
     if let ExprKind::Array(..) = j.ek(array)
         && let Some(position) = int_literal(j, index)
-        && let Some(element) = pure_indexed_block_item(j, array, position)
+        && let Some(element) = pure_indexed_block_item(j, array, None, position)
     {
         return element;
     }

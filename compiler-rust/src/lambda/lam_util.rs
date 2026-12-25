@@ -122,7 +122,7 @@ fn refine_let_parts(
 }
 
 /// `Lam_util.field_flatten_get` (lam_util.ml:202-232). `fallback` builds the
-/// unfolded field access.
+/// unfolded field access. Cost: that of `TagInfo::field_at`.
 pub fn field_flatten_get(
     a: &mut LamArena,
     fallback: impl FnOnce(&mut LamArena) -> Lam,
@@ -142,13 +142,12 @@ pub fn field_flatten_get(
             Some(Element::SimpleForm(l)) => *l,
             Some(Element::Na) | None => fallback(a),
         },
-        // The block OCaml builds holds `None` for each field that is not
-        // written.
-        Some(IdKind::SparseRecord(block)) => {
+        // lam_util.ml:208-213 for a record.
+        Some(IdKind::Record(block)) => {
             let Some((Primitive::Pmakeblock(tag, _), args, _)) = a.as_prim(*block) else {
-                unreachable!("a sparse record is a block")
+                unreachable!("a record is a block")
             };
-            match tag.field_at(i, args.len()) {
+            match tag.field_at(i, info.name(), args.len()) {
                 FieldAt::Written(at) => match element_of_lambda(a, args[at]) {
                     Element::SimpleForm(l) => l,
                     Element::Na => fallback(a),
@@ -159,33 +158,17 @@ pub fn field_flatten_get(
         }
         Some(IdKind::Constant(c)) => {
             let picked = match a.constant(*c) {
-                // lam_util.ml:214-224.
-                Constant::Block {
-                    tag_info, elements, ..
-                } if matches!(**tag_info, TagInfo::Record(_)) => {
-                    let TagInfo::Record(record) = &**tag_info else {
-                        unreachable!()
-                    };
-                    let fields = &record.fields;
-                    match info {
-                        FieldDbgInfo::Record { name } => {
-                            match fields.iter().position(|(field_name, _)| field_name == name) {
-                                Some(idx) => elements
-                                    .get(idx)
-                                    .filter(|c| !c.is_allocating())
-                                    .cloned(),
-                                // Not written, see `SparseRecord`.
-                                None => tag_info.sparse().map(|_| Constant::none()),
-                            }
-                        }
-                        _ => None,
+                // lam_util.ml:214-230. A record constant is read by a field's
+                // name only.
+                Constant::Block { tag_info, elements, .. }
+                    if !matches!(**tag_info, TagInfo::Record(_)) || matches!(info, FieldDbgInfo::Record { .. }) =>
+                {
+                    match tag_info.field_at(i, info.name(), elements.len()) {
+                        FieldAt::Written(at) => Some(&elements[at]).filter(|c| !c.is_allocating()).cloned(),
+                        FieldAt::NotWritten => Some(Constant::none()),
+                        FieldAt::Missing => None,
                     }
                 }
-                // lam_util.ml:225-230.
-                Constant::Block { elements, .. } => elements
-                    .get(i as usize)
-                    .filter(|c| !c.is_allocating())
-                    .cloned(),
                 _ => None,
             };
             match picked {
