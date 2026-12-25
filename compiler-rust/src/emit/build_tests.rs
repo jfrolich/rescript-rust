@@ -86,7 +86,7 @@ fn walked(a: &JsArena, block: &[Stmt]) -> Result<u64> {
     let allocator = oxc_allocator::Allocator::default();
     let (mut b, mut names, mut facts) = (Builder::new(&allocator), Names::default(), Facts::default());
     let mut build =
-        Build { b: &mut b, a, names: &mut names, facts: &mut facts, spans: None, chain: Vec::new(), values: Vec::new() };
+        Build { b: &mut b, a, names: &mut names, facts: &mut facts, locations: None, chain: Vec::new(), values: Vec::new() };
     build.block(block)?;
     assert!(build.chain.is_empty() && build.values.is_empty());
     Ok(b.steps)
@@ -820,7 +820,7 @@ mod one_tree {
     use crate::js_ir::op::{BigIntLit, FloatLit, MutableFlag, Property, UsedStats};
     use crate::js_ir::{CallInfo, CallKind, ForDirection, JsRawInfo, RecordRestField};
     use crate::lambda::{LamLoc, SwitchCaseTag, TagInfo};
-    use oxc_span::{GetSpan, GetSpanMut};
+    use oxc_span::GetSpanMut;
     use std::sync::Arc;
 
     /// The tree without a difference for 0, else with the difference of that
@@ -1134,8 +1134,7 @@ mod one_tree {
                         &Printed {
                             a: &a,
                             facts: &facts,
-                            names: &names,
-                            spans: None
+                            names: &names
                         }
                     ),
                     same
@@ -1144,9 +1143,9 @@ mod one_tree {
         }
     }
 
-    /// Each located node has a span of its own: two of one position are one.
+    /// Two nodes are one only at one position.
     #[test]
-    fn a_position_counts_and_not_its_span() {
+    fn a_position_counts() {
         use crate::{
             intern::StrIdx,
             lambda::LamLocTable,
@@ -1159,18 +1158,16 @@ mod one_tree {
                 Position::new(StrIdx(0), 1, 0, at + 1),
             ))
         });
-        let spans = Spans::new(Arc::new(locations), std::path::Path::new("missing.res"));
         let allocator = oxc_allocator::Allocator::default();
         let mut b = Builder::new(&allocator);
         let (names, facts, a) = (Names::default(), Facts::default(), JsArena::new());
         let [none, one, other, two] = [None, Some(first), Some(first), Some(second)].map(|loc| {
             let mut value = b.reference(1, 0);
-            if loc.is_some() {
-                b.locate(&mut value, spans.span(loc).unwrap());
+            if let Some(loc) = loc {
+                b.locate(&mut value, loc);
             }
             value
         });
-        assert_ne!(one.expr.span(), other.expr.span());
         for (x, y, same) in [
             (&one, &other, true),
             (&none, &one, false),
@@ -1184,8 +1181,7 @@ mod one_tree {
                     &Printed {
                         a: &a,
                         facts: &facts,
-                        names: &names,
-                        spans: Some(&spans)
+                        names: &names
                     }
                 ),
                 same
@@ -1215,8 +1211,7 @@ mod one_tree {
                 &Printed {
                     a: &JsArena::new(),
                     facts: &facts,
-                    names: &names,
-                    spans: None
+                    names: &names
                 }
             ));
             b.steps - from
