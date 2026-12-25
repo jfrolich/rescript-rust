@@ -917,6 +917,29 @@ impl LambdaCompiler {
             Default::default()
         };
         let root = drop_toplevel_pure_sequence_heads(&mut a, root);
+        // Measurement only, never merged: the state for one more run.
+        {
+            let stamp = crate::ident::Ident::current_local_stamp();
+            let mut other = LambdaCompiler::with_module_path_resolver_and_options(
+                self.module_path_resolver.take(),
+                self.jsx_preserve,
+                self.check_div_by_zero,
+                self.cross_module_inline,
+            );
+            other.source_map_enabled = self.source_map_enabled;
+            other.asked = self.asked.clone();
+            other.ident_tbl = self.ident_tbl.clone();
+            other.flat_make_paths = self.flat_make_paths.clone();
+            other.awaited_units = self.awaited_units.clone();
+            other.assignable = self.assignable.clone();
+            other.lam_locs = self.lam_locs.clone();
+            let term = std::hint::black_box(a.clone());
+            let possible = std::hint::black_box(possible_required_modules.clone());
+            drop((term, possible));
+            self.module_path_resolver = other.module_path_resolver.take();
+            drop(std::hint::black_box(other));
+            crate::ident::Ident::set_current_time(stamp);
+        }
         self.compile_simplified::<CHECK>(a, root, possible_required_modules)
     }
 

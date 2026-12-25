@@ -13,6 +13,7 @@ use std::sync::Arc;
 type Read<T> = Option<Option<Arc<T>>>;
 
 /// What the unit read of another module.
+#[derive(Clone)]
 pub(crate) struct AskedModule {
     name: Name,
     /// `ask` was called for it. A module that was only read is not imported.
@@ -27,7 +28,7 @@ pub(crate) struct AskedModule {
 
 /// The modules in the order in which they were first asked for, and what was
 /// read of them.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct AskedModules {
     /// Another module where its exports are first asked for, by a pass of the
     /// optimizer too (`ask`), an external module where its first reference is
