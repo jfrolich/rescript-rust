@@ -8619,7 +8619,10 @@ count is asked: 1.4.
    are taken apart. Each declaration gets its status (`project::status`).
 3. Liveness; the variables the removed rows declare are noted; the removed
    rows are released, and so is a body that was to be spliced into one of them.
-4. `names::settle`, the import list, the raw names, `names::replay`. The replay
+4. In a unit where a binding can print with the name of a global,
+   `names::qualify` decides which references are written `globalThis.name`
+   (T6v, decision 10).
+5. The import list, `names::settle`, the raw names, `names::replay`. The replay
    opens every list but the top-level one, and leaves the statuses there as
    step 2 wrote them.
 
@@ -8867,7 +8870,7 @@ and none needs the owner of an ordinary operand:
 | --- | --- | --- |
 | `project.rs`: `read_of`, `read_is_target` | the read around a reference | `above`, and the row and fact of the read |
 | `names.rs` `unprinted`, `project.rs` `in_tag`; only in a unit that preserves JSX | the member chain up to a JSX element | `above`, one step per member. Below a tag that is no plain chain, an item by a computed key, the element marks the chains in it as it is built |
-| `project.rs`: `replace_read` | to write in place of the read | an owner's id gives no access to a node: the replacement is kept by the id of the read, its counts and sites are done at once, and the replay, which takes every statement of the unit, descends into all expressions of a unit that has one |
+| `project.rs`: `replace_read` | to write in place of the read | an owner's id gives no access to a node: the replacement is kept by the id of the read, its counts and sites are done at once, and `Js::write_reads`, right after the projection, writes all of them in one pass over the statements in flight, only in a unit that has one |
 | `shake.rs`: `row_of_node` | the top-level statement a reference stands in | the walk below |
 
 *The shake reads forward.* A reference matters to it only when its variable is
@@ -8883,7 +8886,12 @@ once, over `JsStmt::references_in`. `Js::id_bound` stays: it sizes the table of 
 marks, on the builder by the length of its entries. `Js::owner` and `kind_of` go
 once the export fold is gone and `unprinted` and `in_tag` ask for what is `above`.
 
-*Who keeps `above` right* (to build in cut 2). A constructor that consumes an operand writes the
+*Not in the replay*, as this decision first said: the shake runs before it and asks
+for the purity of a declaration and for the references in it, which must be those
+of the replacement. On rows, where a read is replaced at once, `Js::write_reads`
+does nothing.
+
+*Who keeps `above` right* (built). A constructor that consumes an operand writes the
 operand's `above` or finds it zero, and whoever takes a node out of its parent
 clears it. That holds where a rule moves a node without `unpack` too: the recipes of
 `rules_logic.rs` that move parts of a tree, `under_not` and the negation in place,
@@ -8997,7 +9005,8 @@ were drafted; each is a fact the row's constructor has.
   counts of the lowering need (`Bir::register_kind`): a reference to an imported
   module, a `Some(value)` that prints as a call, and the variable of a range loop,
   which the loop reads and writes. `Scope::released` and its like then serve both
-  implementations: they take ids, no rows.
+  implementations: they take ids, no rows. A name the unit does not bind is told
+  neither by a release nor by a copy: nothing counts it.
 - The payload of a `Qualified` is the index of a row `(import, member)` of the
   builder, 8 bytes per such reference, as a float's is of its spelling:
   `Js::qualified_of` gives the member, and `fact` holds the site.
@@ -9011,7 +9020,7 @@ were drafted; each is a fact the row's constructor has.
 *Rejected.* The member in `fact` and the site found by a search: a site is asked
 for once per reference.
 
-**Decision 9: a substitution writes the purity again** (to build in cut 2). `x / d`,
+**Decision 9: a substitution writes the purity again** (built). `x / d`,
 `x % d` and `x ** d` are impure until the right side is a literal that cannot
 throw, and the splice can put that literal there: in `let f = (x, d) => { let u = x /
 d; return g(x); }; return f(a, 2)`, `u` leaves in OCaml. The rule decides too early
@@ -9027,6 +9036,26 @@ Tests: the program above, on both implementations and against OCaml; the same wi
 `0`, which stays; 10,000 divisors under one node, counted.
 *Rejected.* No reader afterwards: there are two. The purity asked of the tree by
 these readers: a walk per declaration.
+
+**Decision 10: which globals are qualified is decided before the free lists are
+made** (built; it corrects T6r's decision 10 and T4c (f), which take the
+decision in the walk that names). OCaml qualifies in a pass before it names
+(`js_pass_external_shadow.ml`), so `globalThis.location` reserves `globalThis`
+and no longer `location`, and the local that shadows the global keeps its name:
+
+    let run = () => {
+      let location = p => later(() => globalThis.location.TAG + p);
+      ...
+
+The one walk named that local `location$1`: the reference stood in the free
+lists and among the raw names. Check mode did not see it, because it compared
+the names before it wrote the qualified references. Now a unit in which a
+binding can print with a global's name (`Globals::active`) is walked by
+`names::qualify` first, with the walk of the replay and without a name; a
+reference that is qualified reads a variable `globalThis` from then on
+(`Scope::reads_global_this`). Then the lists are settled and the names given.
+No other unit is walked twice. Check mode writes the qualified references and
+then compares the names.
 
 **Measurement (step 4).** Instructions of the lowering alone, both
 implementations over the same units of the runtime and `tests/tests`, one thread,

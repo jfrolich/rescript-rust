@@ -1439,6 +1439,17 @@ struct DelayedAbsentCheck {
     seq: u64,
 }
 
+/// `check_application_result env exp` (typecore.ml:2281-2286), delayed for the
+/// argument of `ignore` when its type is still a variable (4504-4506).
+struct DelayedIgnoredCheck {
+    env: Env,
+    loc: LocIdx,
+    ty: TypeExprRef,
+    /// `Warnings.backup ()` at registration.
+    warning_config: WarningConfig,
+    seq: u64,
+}
+
 /// The `Delayed_checks.add_delayed_check` closure `Env.open_signature`
 /// registers for a warning-tracked open (env.ml:1843-1846).
 struct DelayedOpenCheck {
@@ -1487,6 +1498,7 @@ pub struct TypeCheckContext<'a> {
     /// Unused-case checks run when delayed checks are flushed.
     delayed_unused_checks: Vec<DelayedUnusedCheck>,
     delayed_absent_checks: Vec<DelayedAbsentCheck>,
+    delayed_ignored_checks: Vec<DelayedIgnoredCheck>,
     /// Delayed checks whose outcome Rust computes after the fact, keyed by
     /// their `Delayed_checks.add_delayed_check` registration order.
     delayed_warnings: Vec<((u64, u32), TypeCoreWarning)>,
@@ -1696,6 +1708,7 @@ impl<'a> TypeCheckContext<'a> {
             let_value_checks: Vec::new(),
             delayed_unused_checks: Vec::new(),
             delayed_absent_checks: Vec::new(),
+            delayed_ignored_checks: Vec::new(),
             delayed_warnings: Vec::new(),
             delayed_check_seq: 0,
             delayed_open_checks: Vec::new(),
@@ -2276,6 +2289,17 @@ impl<'a> TypeCheckContext<'a> {
                 ));
             }
         }
+        for check in std::mem::take(&mut self.delayed_ignored_checks) {
+            // Every check runs after the whole unit is typed, so the type is
+            // the same one whichever check runs first.
+            let head = crate::types::ctype::expand_head(self.type_ctx, &check.env, check.ty);
+            if matches!(&*self.type_ctx.borrow_desc(head), TypeDesc::Tarrow { .. }) {
+                let warning = Warning::PartialApplication;
+                let is_error = check.warning_config.is_error(&warning);
+                self.delayed_warnings
+                    .push(((check.seq, 0), TypeCoreWarning { loc: check.loc, warning, is_error }));
+            }
+        }
         let mut usage = std::mem::take(&mut self.value_usage_checks)
             .into_iter()
             .peekable();
@@ -2680,12 +2704,19 @@ pub(crate) fn transl_type_fixed(
 /// force closure (typetexp.ml:682-688). `forces` is in registration order;
 /// OCaml prepends each entry (and each pattern's closure to `pattern_force`),
 /// so they run last-registered first.
+///
+/// `env` is the environment the types were translated in.
 pub(crate) fn run_globalize_forces(
     tctx: &mut TypeCheckContext<'_>,
+    env: &Env,
     forces: Vec<GlobalizeForce>,
 ) -> TypeCoreResult<()> {
     for (loc, t1, t2) in forces.into_iter().rev() {
-        if let Err(err) = crate::types::unify(tctx.type_ctx, &mut tctx.unify_state, t1, t2) {
+        let ctx = tctx.type_ctx;
+        let unified = tctx
+            .unify_state
+            .in_env(env, |state| crate::types::unify(ctx, state, t1, t2));
+        if let Err(err) = unified {
             let trace = match err {
                 TypeError::Unify(trace) => trace,
                 _ => vec![(t1, t2)],
@@ -2791,7 +2822,7 @@ fn transl_type_with_options(
 ) -> TypeCoreResult<(crate::types::typedtree::TypedCoreType, TypeExprRef)> {
     let (typed, ty, forces) =
         transl_type_globalized(tctx, env, styp, globalize, fixed_type_variables)?;
-    run_globalize_forces(tctx, forces)?;
+    run_globalize_forces(tctx, env, forces)?;
     // typetexp.ml:736-741: `make_fixed_univars` after the force.
     if tctx.universalized {
         make_fixed_univars(tctx.type_ctx, ty);
@@ -2848,7 +2879,10 @@ fn transl_type_globalized(
                 //   the returned force.
                 let lowered_ty = ctx.new_global_var(None);
                 let snapshot = ctx.snapshot_type_state();
-                if crate::types::unify(ctx, &mut tctx.unify_state, lowered_ty, used_ty).is_err() {
+                let unified = tctx.unify_state.in_env(env, |state| {
+                    crate::types::unify(ctx, state, lowered_ty, used_ty)
+                });
+                if unified.is_err() {
                     ctx.restore_type_state(snapshot);
                     continue;
                 }
@@ -3356,11 +3390,13 @@ fn transl_type_aux(
             for ((param_ty, arg_ty), arg) in
                 params.iter().zip(arg_refs.iter()).zip(parsed_args.iter())
             {
-                let result = if use_unify_var {
-                    crate::types::ctype::unify_var(ctx, &mut tctx.unify_state, *param_ty, *arg_ty)
-                } else {
-                    crate::types::unify(ctx, &mut tctx.unify_state, *param_ty, *arg_ty)
-                };
+                let result = tctx.unify_state.in_env(env, |state| {
+                    if use_unify_var {
+                        crate::types::ctype::unify_var(ctx, state, *param_ty, *arg_ty)
+                    } else {
+                        crate::types::unify(ctx, state, *param_ty, *arg_ty)
+                    }
+                });
                 if let Err(err) = result {
                     let trace = match err {
                         TypeError::Unify(trace) => trace
@@ -3423,7 +3459,10 @@ fn transl_type_aux(
 
             let (inner_ctyp, alias_ty) = if let Some(univar_ty) = existing_univar {
                 let (inner_ctyp, inner_ty) = transl_type_inner(tctx, env, inner)?;
-                crate::types::ctype::unify_var(ctx, &mut tctx.unify_state, univar_ty, inner_ty)
+                tctx.unify_state
+                    .in_env(env, |state| {
+                        crate::types::ctype::unify_var(ctx, state, univar_ty, inner_ty)
+                    })
                     .map_err(|err| TypeCoreError::AliasTypeMismatch {
                         loc,
                         trace: alias_type_mismatch_trace(err, inner_ty, univar_ty),
@@ -3432,7 +3471,10 @@ fn transl_type_aux(
             } else if let Some(existing_alias) = existing_alias {
                 let alias_ty = crate::types::ctype::instance_in(ctx, env, existing_alias);
                 let (inner_ctyp, inner_ty) = transl_type_inner(tctx, env, inner)?;
-                crate::types::ctype::unify_var(ctx, &mut tctx.unify_state, alias_ty, inner_ty)
+                tctx.unify_state
+                    .in_env(env, |state| {
+                        crate::types::ctype::unify_var(ctx, state, alias_ty, inner_ty)
+                    })
                     .map_err(|err| TypeCoreError::AliasTypeMismatch {
                         loc,
                         trace: alias_type_mismatch_trace(err, inner_ty, alias_ty),
@@ -3449,7 +3491,10 @@ fn transl_type_aux(
                 // itself is decided by `unify_var`'s occurs check, which stops
                 // at objects and variant rows and retries a constructor after
                 // expanding it (compiler/ml/ctype.ml:1384-1408).
-                crate::types::ctype::unify_var(ctx, &mut tctx.unify_state, alias_ty, inner_ty)
+                tctx.unify_state
+                    .in_env(env, |state| {
+                        crate::types::ctype::unify_var(ctx, state, alias_ty, inner_ty)
+                    })
                     .map_err(|err| TypeCoreError::AliasTypeMismatch {
                         loc,
                         trace: alias_type_mismatch_trace(err, inner_ty, alias_ty),
@@ -3572,7 +3617,10 @@ fn transl_type_aux(
                 vars: ctx.new_type_list(&ty_list),
             });
             let scope_var = ctx.new_var(None);
-            crate::types::ctype::unify_var(ctx, &mut tctx.unify_state, scope_var, poly_ty)
+            tctx.unify_state
+                .in_env(env, |state| {
+                    crate::types::ctype::unify_var(ctx, state, scope_var, poly_ty)
+                })
                 .map_err(|_| TypeCoreError::PatternTypeClash {
                     loc: Some(loc),
                     trace: vec![(scope_var, poly_ty)],
@@ -3868,6 +3916,7 @@ fn transl_type_aux(
 
             fn add_row_field(
                 tctx: &mut TypeCheckContext<'_>,
+                env: &Env,
                 loc: LocIdx,
                 row_field_map: &mut HashMap<
                     crate::types::asttypes::Label,
@@ -3893,13 +3942,15 @@ fn transl_type_aux(
                         row_fixed: false,
                         row_name: None,
                     });
-                    crate::types::unify(ctx, &mut tctx.unify_state, actual, expected).map_err(
-                        |_| TypeCoreError::ConstructorMismatch {
+                    tctx.unify_state
+                        .in_env(env, |state| {
+                            crate::types::unify(ctx, state, actual, expected)
+                        })
+                        .map_err(|_| TypeCoreError::ConstructorMismatch {
                             loc,
                             actual,
                             expected,
-                        },
-                    )?;
+                        })?;
                 } else {
                     row_field_insertions.push(label.clone());
                     row_field_map.insert(label, field);
@@ -3976,6 +4027,7 @@ fn transl_type_aux(
                         };
                         add_row_field(
                             tctx,
+                            env,
                             loc,
                             &mut row_field_map,
                             &mut row_field_insertions,
@@ -4079,6 +4131,7 @@ fn transl_type_aux(
                             };
                             add_row_field(
                                 tctx,
+                                env,
                                 inherit_ct.ptyp_loc,
                                 &mut row_field_map,
                                 &mut row_field_insertions,
@@ -5472,12 +5525,37 @@ fn unify_pattern_types(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The heads [`unify_head_only`] built.
+    pub(crate) static HEADS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The equations and environments [`pattern_env`] read.
+    pub(crate) static EQUATIONS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// `unify_head_only` (typecore.ml:1285-1292): the expected type of a GADT
 /// constructor is the constructor's type, whatever the arguments. The
 /// unification that adds equations would make an abstract type equal to it.
 ///
-/// Cost: a type node and a variable per parameter, and the unification of two
-/// types whose heads agree.
+/// Nothing is built for an expected type that has the constructor's head
+/// already and is not above the current level, as long as no type is cyclic.
+/// Unified with new variables as arguments it would keep its shape, and what
+/// else a unification does is nothing there:
+/// - `occur` (ctype.ml:2217) fails for an argument that holds itself: a pattern
+///   before this one can have made one
+///   ([`TypeContext::may_have_cyclic_types`](crate::types::context::TypeContext::may_have_cyclic_types)).
+///   A new variable is in no other.
+/// - `update_level` (ctype.ml:2284-2285, 631-639) lowers what is above the
+///   level of the other side. The new head and its variables are at the current
+///   one, and an argument is never above the type that has it.
+/// - `enforce_constraints` (typecore.ml:1290) gives the new variables the
+///   structure of the declaration's constraints. The expected type got it when
+///   it was made (typetexp.ml:386-389), and so did the constructor's result,
+///   which is unified with it next (typecore.ml:1596-1598).
+///
+/// Cost: two node reads. For another expected type (a variable, an
+/// abbreviation, an abstract or local type) a type node and a variable per
+/// parameter, and a unification.
 fn unify_head_only(
     tctx: &mut TypeCheckContext<'_>,
     env: &Env,
@@ -5489,6 +5567,15 @@ fn unify_head_only(
     let TypeDesc::Tconstr { path, args, .. } = *ctx.get_desc(ctx.repr(cstr.cstr_res)) else {
         unreachable!("the result of a constructor is a type constructor");
     };
+    let expected = ctx.repr(expected_ty);
+    if !ctx.may_have_cyclic_types()
+        && ctx.get_level(expected) <= ctx.current_level()
+        && matches!(&*ctx.borrow_desc(expected), TypeDesc::Tconstr { path: head, .. } if head.same(&path))
+    {
+        return Ok(());
+    }
+    #[cfg(test)]
+    HEADS_BUILT.set(HEADS_BUILT.get() + 1);
     let args = ctx.type_list(args).iter().map(|_| ctx.new_var(None)).collect();
     let head = ctx.new_constr(path, args);
     let pattern_env = tctx.unify_state.env().unwrap_or(env);
@@ -5503,12 +5590,16 @@ fn unify_head_only(
 fn add_missing_local_constraints(env: &mut Env, from: &Env) -> bool {
     let missing: Vec<_> = from
         .iter_local_constraints()
-        .filter(|(path, _)| env.find_local_constraint(path).is_none())
+        .filter(|(path, _)| {
+            #[cfg(test)]
+            EQUATIONS_READ.set(EQUATIONS_READ.get() + 1);
+            env.find_local_constraint(path).is_none()
+        })
         .map(|(path, decl)| (*path, decl.clone()))
         .collect();
     let added = !missing.is_empty();
     for (path, decl) in missing {
-        env.add_local_constraint(path, decl);
+        env.add_shared_constraint(path, decl);
     }
     added
 }
@@ -5517,12 +5608,19 @@ fn add_missing_local_constraints(env: &mut Env, from: &Env) -> bool {
 /// equations `unify_pat_types_gadt` has added so far. OCaml types a pattern
 /// through one `env ref` (typecore.ml:1248-1720); Rust passes the outer `env`
 /// down and keeps those equations in the unify state's env.
-/// `None` when `env` has them all: without equations that is one comparison,
-/// with them one lookup an equation.
+/// `None` when `env` has them all. O(1) for the equations of the pattern
+/// around this one, which the unify state added to `env` or before it: that environment is
+/// the answer. For a unify state that comes from another environment, one
+/// lookup an equation.
 fn pattern_env(tctx: &TypeCheckContext<'_>, env: &Env) -> Option<Env> {
     let unify_env = tctx.unify_state.env()?;
     if unify_env.id() == env.id() || !unify_env.has_local_constraints() {
         return None;
+    }
+    if unify_env.only_adds_constraints_to(env) {
+        #[cfg(test)]
+        EQUATIONS_READ.set(EQUATIONS_READ.get() + 1);
+        return Some(unify_env.clone());
     }
     let mut refined = env.clone();
     add_missing_local_constraints(&mut refined, unify_env).then_some(refined)
@@ -7443,7 +7541,9 @@ fn type_record_pat_rest(
         let mut args_out = Vec::with_capacity(n_args);
         for sty_idx in &rest_type_args_syntax {
             let sty = tctx.arena.get_core_type(*sty_idx).clone();
-            let (_ctyp, cty_ty, force) = transl_type_delayed(tctx, env, &sty, true)?;
+            let refined = pattern_env(tctx, env);
+            let annotation_env = refined.as_ref().unwrap_or(env);
+            let (_ctyp, cty_ty, force) = transl_type_delayed(tctx, annotation_env, &sty, true)?;
             // OCaml appends the returned force to `pattern_force`
             // (typecore_record_rest.ml:69-70); the Rust PatternState drains
             // deferred forces after binder allocation.
@@ -7686,13 +7786,16 @@ fn type_pattern_constraint(
     // begin_def; transl_simple_type_delayed; end_def; generalize_structure;
     // then use two independent instances (constraint ty and inner-pattern ty).
     ctx.begin_def();
-    let (typed_ctype, ctype_ty, force) = transl_type_delayed(tctx, env, core_type, true)?;
+    let refined = pattern_env(tctx, env);
+    let annotation_env = refined.as_ref().unwrap_or(env);
+    let (typed_ctype, ctype_ty, force) =
+        transl_type_delayed(tctx, annotation_env, core_type, true)?;
     ctx.end_def();
     let var_level = ctx.current_level();
     crate::types::generalize_structure(ctx, var_level, ctype_ty);
 
-    let constraint_ty = crate::types::ctype::instance_in(ctx, env, ctype_ty);
-    let inner_expected_ty = crate::types::ctype::instance_in(ctx, env, ctype_ty);
+    let constraint_ty = crate::types::ctype::instance_in(ctx, annotation_env, ctype_ty);
+    let inner_expected_ty = crate::types::ctype::instance_in(ctx, annotation_env, ctype_ty);
 
     unify_pattern_types(tctx, loc, constraint_ty, expected_ty)?;
 
@@ -7780,7 +7883,10 @@ fn type_pattern_constraint_poly_var(
     let lloc = inner_pat.ppat_loc;
 
     // OCaml: let cty, force = Typetexp.transl_simple_type_delayed !env sty in
-    let (typed_ctype, ctype_ty, force) = transl_type_delayed(tctx, env, core_type, true)?;
+    let refined = pattern_env(tctx, env);
+    let annotation_env = refined.as_ref().unwrap_or(env);
+    let (typed_ctype, ctype_ty, force) =
+        transl_type_delayed(tctx, annotation_env, core_type, true)?;
 
     // OCaml: unify_pat_types lloc !env ty expected_ty
     unify_pattern_types(tctx, lloc, ctype_ty, expected_ty)?;
@@ -10597,6 +10703,8 @@ fn type_application_parts(
         ExpressionDesc::Texp_ident(_, _, desc)
             if matches!(&desc.val_kind, crate::types::ValueKind::ValPrim(prim) if prim.prim_name == "%ignore")
     );
+    // `is_ignore` with one unlabeled argument (typecore.ml:2493-2501, 4496).
+    let ignores_one = is_ignore_fn && function_arity == 1 && matches!(args, [(ArgLabel::Nolabel, _)]);
     let mut remaining_args: smallvec::SmallVec<[usize; 8]> = (0..args.len()).collect();
     let mut argument_thunks: smallvec::SmallVec<[ApplyArgThunk<'_>; 6]> = smallvec::SmallVec::new();
     let mut omitted: smallvec::SmallVec<[OmittedArrow; 2]> = smallvec::SmallVec::new();
@@ -10788,6 +10896,9 @@ fn type_application_parts(
                         unify_ty,
                         Some(context),
                     )?;
+                }
+                if ignores_one {
+                    check_ignored_argument(tctx, env, &typed_arg, total_app);
                 }
                 let typed_arg = if enforce_optional {
                     let wrapped_loc = typed_arg.exp_loc;
@@ -11043,6 +11154,35 @@ fn report_unused_match_cases(
 fn delay_absent_check(tctx: &mut TypeCheckContext<'_>, env: Option<&Env>, patterns: impl Iterator<Item = TPatIdx>) {
     let seq = tctx.next_delayed_check_seq();
     tctx.delayed_absent_checks.push(DelayedAbsentCheck { patterns: patterns.collect(), env: env.cloned(), seq });
+}
+
+/// The argument of `ignore` is a function: warning 5 for a partial call of
+/// `ignore`, and for any call whose argument gets its type only later
+/// (typecore.ml:4500-4507). `ignore(f)` with `f` known to be a function is
+/// silent, as in OCaml. Cost: one `expand_head`.
+fn check_ignored_argument(tctx: &mut TypeCheckContext<'_>, env: &Env, argument: &Expression, total: bool) {
+    if !tctx.warning_config.is_active(&Warning::PartialApplication) {
+        return;
+    }
+    let ctx = tctx.type_ctx;
+    let head = crate::types::ctype::expand_head(ctx, env, argument.exp_type);
+    let (function, variable) = match &*ctx.borrow_desc(head) {
+        TypeDesc::Tarrow { .. } => (true, false),
+        TypeDesc::Tvar(..) => (false, true),
+        _ => (false, false),
+    };
+    if function && !total {
+        tctx.report_warning(argument.exp_loc, Warning::PartialApplication);
+    } else if variable {
+        let seq = tctx.next_delayed_check_seq();
+        tctx.delayed_ignored_checks.push(DelayedIgnoredCheck {
+            env: env.clone(),
+            loc: argument.exp_loc,
+            ty: argument.exp_type,
+            warning_config: tctx.warning_config.clone(),
+            seq,
+        });
+    }
 }
 
 /// [`report_unused_match_cases`] for a single unguarded pattern, such as a
@@ -11861,7 +12001,7 @@ fn type_match_cases<'a>(
             }
         }
         // OCaml typecore.ml:4422-4423: "Contaminating" unifications start here.
-        run_globalize_forces(tctx, std::mem::take(&mut pattern_forces))?;
+        run_globalize_forces(tctx, env, std::mem::take(&mut pattern_forces))?;
 
         if propagate || erase_either {
             let propagated_ty = crate::types::ctype::instance_in(ctx, env, ty_arg);
@@ -13559,7 +13699,7 @@ fn type_function_nary(
                 finalize_variant_in_pattern(tctx, env, &typed, false);
             }
             // typecore.ml:4043: `List.iter (fun f -> f ()) !pattern_force`.
-            run_globalize_forces(tctx, state.take_globalize_forces())?;
+            run_globalize_forces(tctx, &body_env, state.take_globalize_forces())?;
             if propagate || erase_either {
                 tctx.set_unify_env(&body_env);
                 let parameter_instance = crate::types::ctype::instance_in(ctx, env, ty_arg_c);
@@ -18625,7 +18765,7 @@ fn type_pack(
         None => {
             let temp_id = ctx.create_ident("%M");
             let mut package_env = env.clone();
-            package_env.add_module(
+            package_env.add_module_arg(
                 temp_id,
                 crate::types::decl::ModuleDeclaration {
                     md_type: typed_module.mod_type.clone(),
@@ -20906,7 +21046,7 @@ fn type_let_bindings(
             }
         }
         // typecore.ml:4569: `List.iter (fun f -> f ()) force`.
-        run_globalize_forces(tctx, state.take_globalize_forces())?;
+        run_globalize_forces(tctx, env, state.take_globalize_forces())?;
 
         // typecore.ml:4572-4632: the unused-binding detection. Uses of a
         // bound identifier call its callback; within a recursive group they
@@ -23318,8 +23458,8 @@ fn extract_type_path_from_expected_with_persistent_env(
 /// row (`Env.find_type_expansion`, env.ml:944-956), and no manifest. `None`
 /// too for a strengthened manifest, which is the type itself.
 ///
-/// O(1) for a manifest without arguments; else an expansion, which the type
-/// memorizes.
+/// O(1) for a manifest without arguments, unless instances are traced; else an
+/// expansion, which the type memorizes.
 fn expand_abstract_once(
     ctx: &crate::types::context::TypeContext,
     env: &Env,
@@ -23332,7 +23472,10 @@ fn expand_abstract_once(
     {
         return None;
     }
-    if let TypeDesc::Tconstr { args, .. } = &*ctx.borrow_desc(manifest)
+    // An expansion of an equation can be refused, as an ambiguous instance
+    // (ctype.ml:1215-1227).
+    if !ctx.trace_gadt_instances()
+        && let TypeDesc::Tconstr { args, .. } = &*ctx.borrow_desc(manifest)
         && args.is_empty()
     {
         return Some(manifest);
@@ -29220,9 +29363,6 @@ fn partial_pred(
     let old_labels = std::mem::take(&mut tctx.generated_pattern_labels);
     let old_rests = std::mem::take(&mut tctx.generated_pattern_rests);
     let parsed = conv_counter_example(tctx, u, loc);
-    // Everything below is backtracked, so the module's unified pairs need not
-    // be copied into the snapshots.
-    let unified_pairs = tctx.unify_state.take_unified_pairs();
     let diagnostic_len = tctx.diagnostics.len();
     // `let env = ref env` (typecore.ml:1789): GADT equations added while
     // typing the counter-example go to a fresh env, not one left behind by
@@ -29263,7 +29403,6 @@ fn partial_pred(
             tctx.unify_state.take_env();
         }
     }
-    tctx.unify_state.put_back_unified_pairs(unified_pairs);
     tctx.generated_pattern_constructors = old_constructors;
     tctx.generated_pattern_labels = old_labels;
     tctx.generated_pattern_rests = old_rests;

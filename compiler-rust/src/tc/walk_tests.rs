@@ -4,7 +4,7 @@ use super::decl_oracle::{Library, NewSide, Published, Verdict, parsed, unit_of};
 use super::member_tests::place as place_of;
 use super::name_table::Name;
 use super::r5a2b_tests::text_at;
-use super::scope::WarningKind;
+use super::scope::{ARMED_IGNORED, ARMED_MATCH, ARMED_OPEN, WarningKind};
 use super::unit::Worker;
 use super::walk::ErrorKind;
 use super::walk::rules::OPERATORS;
@@ -87,6 +87,125 @@ fn generated_units_over_a_library_agree() {
 fn generated_units_of_operators_agree() {
     let (accepted, refused) = agree(0..6_000, Around::Operators);
     assert!(accepted >= 600 && refused >= 400, "{accepted} {refused}");
+}
+
+/// Every operator with a left operand whose type only the right one says
+/// (CHECKER_DEPARTURES.md, N-2), and the same with the type said before the
+/// operator, where OCaml has no node to keep.
+fn settled_by_the_right_operand() -> Vec<[String; 2]> {
+    let mut units = Vec::new();
+    for operator in [
+        "+", "-", "*", "/", "%", "**", "<<", ">>", ">>>", "|||", "^^^", "&&&",
+    ] {
+        for says in ["num", "real", "text", "big", "far"].map(|kind| format!("Kinds.of_{kind}(x)"))
+        {
+            for end in [
+                "1",
+                "2.5",
+                "\"s\"",
+                "3n",
+                "x",
+                "Kinds.num",
+                "Kinds.real",
+                "Kinds.far",
+                "Kinds.yes",
+                "Kinds.same(x)",
+                "k",
+            ] {
+                for (now, before) in [
+                    (
+                        format!("x {operator} {{let _ = {says}; {end}}}"),
+                        format!("x {operator} {end}"),
+                    ),
+                    (
+                        format!("x {operator} g({says}, {end})"),
+                        format!("x {operator} g({says}, {end})"),
+                    ),
+                    (
+                        format!("(x {operator} {{let _ = {says}; {end}}}) {operator} {end}"),
+                        format!("(x {operator} {end}) {operator} {end}"),
+                    ),
+                ] {
+                    units.push([
+                        format!("let h = (x, k, g) => {now}"),
+                        format!("let h = (x, k, g) => {{let _ = {says}; {before}}}"),
+                    ]);
+                }
+            }
+        }
+    }
+    units
+}
+
+/// A verdict with every shared type (`&1(int)`, then `@1`) written out.
+fn unshared(verdict: Verdict) -> Verdict {
+    fn write(
+        text: &str,
+        at: &mut usize,
+        seen: &mut std::collections::HashMap<String, String>,
+    ) -> String {
+        let bytes = text.as_bytes();
+        let number = |at: &mut usize| {
+            let from = *at;
+            while bytes.get(*at).is_some_and(u8::is_ascii_digit) {
+                *at += 1;
+            }
+            text[from..*at].to_string()
+        };
+        let mut out = String::new();
+        while let Some(&byte) = bytes.get(*at) {
+            *at += 1;
+            match byte {
+                b'&' => {
+                    let name = number(at);
+                    *at += 1;
+                    let inner = write(text, at, seen);
+                    *at += 1;
+                    out += &format!("({inner})");
+                    seen.insert(name, inner);
+                }
+                b'@' => out += &format!("({})", seen[&number(at)]),
+                b'(' => {
+                    let inner = write(text, at, seen);
+                    *at += 1;
+                    out += &format!("({inner})");
+                }
+                b')' => {
+                    *at -= 1;
+                    break;
+                }
+                _ => out.push(char::from(byte)),
+            }
+        }
+        out
+    }
+    match verdict {
+        Verdict::Accepted(text) => Verdict::Accepted(write(&text, &mut 0, &mut Default::default())),
+        other => other,
+    }
+}
+
+/// The new checker's answer is the same whether the right operand or what stands
+/// before says the type of the left one, and it is today's answer where that
+/// stands before: all that N-2 changes.
+#[test]
+fn an_operand_settled_by_the_other_is_as_if_settled_before() {
+    let library = library_of(Around::Operators);
+    let opens = Around::Operators.opens();
+    let mut side = library.worker();
+    let (mut accepted, mut refused, mut departures) = (0, 0, 0);
+    for [now, before] in settled_by_the_right_operand() {
+        let found = unshared(new_values_opening(&mut side, &opens, &now, Ways::default()));
+        let expected = unshared(old_values_in(&library.registry, &opens, &before));
+        assert_eq!(found, expected, "{now}\n{before}");
+        match found {
+            Verdict::Accepted(_) => accepted += 1,
+            _ => refused += 1,
+        }
+        departures += u32::from(unshared(old_values_in(&library.registry, &opens, &now)) != found);
+    }
+    println!("{accepted} accepted, {refused} refused, today's checker differs in {departures}");
+    assert!(accepted >= 200 && refused >= 1_000, "{accepted} {refused}");
 }
 
 /// Paths written for a rule, with OCaml's verdict, over [`LIBRARY`].
@@ -416,6 +535,25 @@ fn a_rule_warns() {
     }
 }
 
+/// The value of a polymorphic field that is not typed again reports again what it
+/// armed (`Repeats`), an argument of `ignore` too: twice two attempts at `f`.
+#[test]
+fn an_ignored_argument_is_armed_again() {
+    let text = "type t<'a> = list<'b> constraint 'a = array<'b>
+type r = {f: 'b. t<array<'b>>}
+type q = {g: 'b. (r, t<array<'b>>)}
+let mk = _ => list{}
+let v = {g: ({f: mk(w => ignore(w))}, mk(1))}";
+    over_operators(text, |worker, answer| {
+        assert_eq!(answer, Ok(()));
+        let armed = worker.scopes.armed.iter();
+        let ignored = armed.filter(|&&entry| {
+            entry & (ARMED_OPEN | ARMED_MATCH) == 0 && entry & ARMED_IGNORED != 0
+        });
+        assert_eq!(ignored.count(), 4);
+    });
+}
+
 /// `%component_identity` and `%raise` leave a type general, `%ignore` and an
 /// operator run (compiler/ml/typecore.ml:2068, 2119).
 #[test]
@@ -454,6 +592,8 @@ fn a_jsx_element_has_its_errors() {
         ("<Parts.A />", Some(JsxWithoutMake)),
         ("<Parts.A key=\"k\" />", Some(JsxWithoutMake)),
         ("<Parts.D />", Some(UnboundModule)),
+        // The component is there; only the spread has no value.
+        ("<Parts.B {...Parts.A.make} />", Some(UnboundValue)),
         ("<Parts.C a=1 />", Some(JsxUnboxedProps)),
         ("React.jsx(Parts.A.make, {a: 1})", Some(UnboundValue)),
         ("React.jsx(Parts.C.make, {a: 1})", None),
@@ -648,7 +788,14 @@ fn write_units_for_ocaml() {
     let directory = std::env::var("TC_UNITS").expect("TC_UNITS names a directory");
     let count: u64 = std::env::var("TC_COUNT").map_or(20_000, |count| count.parse().unwrap());
     let directory = std::path::Path::new(&directory);
-    let operators = std::env::var("TC_OPERATORS").is_ok();
+    // The units of N-2 in pairs, an even number as written, the odd one after
+    // it with the type said before.
+    let settled = match std::env::var("TC_SETTLED") {
+        Ok(_) => settled_by_the_right_operand().concat(),
+        Err(_) => Vec::new(),
+    };
+    let count = if settled.is_empty() { count } else { settled.len() as u64 };
+    let operators = !settled.is_empty() || std::env::var("TC_OPERATORS").is_ok();
     let library = library_of(if operators { Around::Operators } else { Around::Library });
     for (name, text) in LIBRARY.into_iter().chain([("Kinds", KINDS)]) {
         std::fs::write(directory.join(format!("{name}.res")), text).unwrap();
@@ -662,7 +809,10 @@ fn write_units_for_ocaml() {
             true => Around::Operators,
             false => [Around::Nothing, Around::Library, Around::Opened][seed as usize % 3],
         };
-        let text = source(&generate(seed, around));
+        let text = match settled.get(seed as usize) {
+            Some(text) => text.clone(),
+            None => source(&generate(seed, around)),
+        };
         std::fs::write(directory.join(format!("U{seed}.res")), &text).unwrap();
         side.worker.w.error = None;
         let answer = new_values_opening(&mut side, &around.opens(), &text, Ways::default());

@@ -249,6 +249,107 @@ fn held_loop(a: &mut LamArena, i: Ident, of: Ident, body: Lam) -> Lam {
     a.for_(i, from, to, crate::lambda::DirectionFlag::Upto, body)
 }
 
+/// `x => switch x { | Number(_) => ext("n") | Object(_) => ext("o") | _ =>
+/// other }` over a variant without tags whose literal 42 no clause names: `other`
+/// prints under `x === 42` and at the end.
+fn printed_twice(a: &mut LamArena, x: Ident, other: Lam) -> Lam {
+    use crate::lambda::lam_constant::Constant;
+    use crate::lambda::{SwitchDispatch, SwitchKey};
+    use crate::types::{VariantBlock, VariantBlockType, VariantConstructorCase as Case, VariantLiteralTag, VariantMatchingFacts, VariantTag};
+    let kinds = vec![VariantBlockType::Number, VariantBlockType::Object];
+    let blocks: Vec<_> = kinds
+        .iter()
+        .map(|kind| {
+            let name = format!("{kind:?}");
+            let tag = VariantTag { name: crate::name::Name::new(&name), literal: VariantLiteralTag::String(name) };
+            SwitchKey::Constructor(Case::Block(VariantBlock::Untagged { tag, block_type: kind.clone() }))
+        })
+        .collect();
+    let clauses = ["n", "o"].map(|text| {
+        let argument = a.const_(Constant::String(text.into()));
+        ext_call(a, &[argument])
+    });
+    let actions = a.add_list(&[clauses[0], clauses[1], other]);
+    let facts = VariantMatchingFacts { tag_name: None, literal_tags: vec![VariantLiteralTag::Int(42)], block_types: kinds };
+    let header = a.add_switch(false, [], false, blocks, true, SwitchDispatch::Variant(facts));
+    let scrutinee = a.var(x);
+    a.switch_raw(scrutinee, actions, header)
+}
+
+/// The copies of a clause share its identifiers in the backend in use, so both
+/// print the same names, and a function each calls once is called twice, which
+/// keeps its declaration.
+#[test]
+fn a_clause_that_prints_twice_prints_the_same_names() {
+    let [f, _, _, x, _] = F();
+    let (i, k, g, z) = (id("i", 60), id("k", 61), id("g", 62), id("z", 63));
+    let texts = ["a variable", "a held loop", "a function that keeps it", "a function called once"].map(|what| {
+        let (text, _) = shaken(|a| {
+            let value = ext_call(a, &[]);
+            let other = match what {
+                "a variable" => {
+                    let read = ext_of(a, &[k, k]);
+                    a.let_(LetKind::Strict, k, value, read)
+                }
+                "a held loop" => {
+                    let read = ext_of(a, &[i]);
+                    let held = held_loop(a, i, k, read);
+                    a.let_(LetKind::Strict, k, value, held)
+                }
+                "a function that keeps it" => {
+                    let read = ext_of(a, &[k, z]);
+                    let function = lambda(a, &[z], read);
+                    let given = ext_call(a, &[function]);
+                    a.let_(LetKind::Strict, k, value, given)
+                }
+                _ => {
+                    let read = ext_of(a, &[z, z]);
+                    let function = lambda(a, &[z], read);
+                    let argument = a.var(x);
+                    let called = call_of(a, g, &[argument]);
+                    a.let_(LetKind::Strict, g, function, called)
+                }
+            };
+            let body = printed_twice(a, x, other);
+            let function = lambda(a, &[x], body);
+            (vec![declare(f, function)], vec![f])
+        }, what);
+        text
+    });
+    for (text, twice) in texts.iter().zip(["let k = ext();", "let i = k.a;", "let k = ext();", "let g = "]) {
+        assert_eq!(text.matches(twice).count(), 2, "{text}");
+        assert!(["i$1", "k$1", "g$1"].iter().all(|name| !text.contains(name)), "{text}");
+    }
+}
+
+/// A reference that is written `globalThis.location` reserves the name
+/// `globalThis` and not `location`: OCaml qualifies before it names
+/// (js_pass_external_shadow.ml), so the local that shadows the global keeps its
+/// name in the function with the reference, and one named `globalThis` does not.
+#[test]
+fn a_local_keeps_the_name_of_the_global_it_shadows() {
+    let [f, _, _, x, _] = F();
+    let (location, p) = (id("location", 60), id("p", 61));
+    for (outer, printed) in [("k", "let k = "), ("globalThis", "let $$globalThis$1 = ")] {
+        let outer = id(outer, 62);
+        let (text, _) = shaken(|a| {
+            // `x => { let outer = ext(); let location = ext();
+            // ext(p => ext(<the global>, p, outer), location, location, outer) }`
+            let (global, read, kept) = (js_global(a, "location"), a.var(p), a.var(outer));
+            let inner = ext_call(a, &[global, read, kept]);
+            let function = lambda(a, &[p], inner);
+            let (one, two, three) = (a.var(location), a.var(location), a.var(outer));
+            let last = ext_call(a, &[function, one, two, three]);
+            let (value, other) = (ext_call(a, &[]), ext_call(a, &[]));
+            let body = a.let_(LetKind::Strict, location, value, last);
+            let body = a.let_(LetKind::Strict, outer, other, body);
+            let function = lambda(a, &[x], body);
+            (vec![declare(f, function)], vec![f])
+        }, "a global a local shadows");
+        assert!(text.contains("(globalThis.location,") && text.contains("let location = ") && text.contains(printed), "{text}");
+    }
+}
+
 #[test]
 fn a_loop_keeps_the_declaration_of_its_variable() {
     // One loop after the other and one in the bound of the other; the body is
@@ -707,11 +808,7 @@ fn two_declarations_of_one_identifier_live_together() {
             let mut fresh = Vec::new();
             let copy = state.js.copy_stmt(&mut state.arena, &statements[1], &mut fresh);
             let copied = fresh.iter().find(|(_, source)| *source == var).unwrap().0;
-            // As the copy of a function has them (`logic::copy_j`).
-            for &(new, old) in &fresh {
-                state.arena.vars.j_origin[new.index()] = state.arena.vars.j_origin[old.index()];
-            }
-            state.name_fresh(&mut fresh);
+            state.name_fresh(&mut fresh, true);
             statements.push(copy);
             for (readers, throws) in [(live, true), (dead, false)] {
                 for &reader in readers {
