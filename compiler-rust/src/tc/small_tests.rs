@@ -8,9 +8,11 @@ use super::scope::{ARMED_MATCH, BinderKind, Warning, WarningKind};
 use super::unit::Worker;
 use super::walk::Walker;
 use super::walk::typetexp::Annot;
-use super::walk_oracle::{WAYS, new_values, new_values_of, old_values, values_of};
-use super::walk_tests::{linear, linear_among};
-use super::{Declined, Stop};
+use super::walk_oracle::{
+    WAYS, new_values, new_values_of, new_values_opening, old_values, old_values_in, values_of,
+};
+use super::walk_tests::{linear, linear_among, on_a_deep_stack};
+use super::{Declined, Published, Stop, steps};
 use crate::parse_arena::{LocIdx, ParseArena};
 use crate::parser::ast::StructureItem;
 
@@ -92,7 +94,7 @@ fn small_constructs_are_accepted() {
         "let f = c => while c { let _ = 1; break }",
         "let f = () => { assert(false); assert(false); 1 }",
     ] {
-        for ways in WAYS {
+        for ways in WAYS.into_iter().rev() {
             let new = new_values(&mut side, text, ways);
             assert_eq!(new, old_values(text), "{text} {ways:?}");
             assert!(matches!(new, Verdict::Accepted(_)), "{text}");
@@ -251,7 +253,7 @@ fn the_errors_of_small_constructs_have_ocamls_place() {
             "assert(c)",
         ),
     ] {
-        for ways in WAYS {
+        for ways in WAYS.into_iter().rev() {
             assert_eq!(
                 new_values(&mut side, text, ways),
                 Verdict::Rejected,
@@ -479,7 +481,7 @@ fn exceptions_are_accepted() {
         "@deprecated(\"no\") exception E(int)\nlet a = E(1)",
         "@deprecated(\"no\") exception E(int)\nexception F = E\nlet a = F(1)",
     ] {
-        for ways in WAYS {
+        for ways in WAYS.into_iter().rev() {
             let new = new_values(&mut side, text, ways);
             assert_eq!(new, old_values(text), "{text} {ways:?}");
             assert!(matches!(new, Verdict::Accepted(_)), "{text}");
@@ -562,7 +564,7 @@ fn the_errors_of_exceptions_have_ocamls_place() {
             "\"\"",
         ),
     ] {
-        for ways in WAYS {
+        for ways in WAYS.into_iter().rev() {
             assert_eq!(
                 new_values(&mut side, text, ways),
                 Verdict::Rejected,
@@ -679,7 +681,7 @@ fn handlers_are_accepted() {
         "let f = g => { exception E(int); try g(E(1)) catch { | E(x) => x } }",
         "let f = x => (try x catch { | _ => x }, 1)\nlet a = f(\"\")\nlet b = f(1)",
     ] {
-        for ways in WAYS {
+        for ways in WAYS.into_iter().rev() {
             let new = new_values(&mut side, text, ways);
             assert_eq!(new, old_values(text), "{text} {ways:?}");
             assert!(matches!(new, Verdict::Accepted(_)), "{text}");
@@ -843,7 +845,7 @@ fn the_errors_of_handlers_have_ocamls_place() {
             "a",
         ),
     ] {
-        for ways in WAYS {
+        for ways in WAYS.into_iter().rev() {
             assert_eq!(
                 new_values(&mut side, text, ways),
                 Verdict::Rejected,
@@ -996,7 +998,7 @@ fn promises_are_accepted() {
             Verdict::Accepted(signature) => Verdict::Accepted(values_of(&signature)),
             other => panic!("{text}: {other:?}"),
         };
-        for ways in WAYS {
+        for ways in WAYS.into_iter().rev() {
             assert_eq!(new_values(&mut side, text, ways), old, "{text} {ways:?}");
         }
     }
@@ -1075,7 +1077,7 @@ fn the_errors_of_promises_have_ocamls_place() {
             "1",
         ),
     ] {
-        for ways in WAYS {
+        for ways in WAYS.into_iter().rev() {
             assert_eq!(
                 new_values(&mut side, text, ways),
                 Verdict::Rejected,
@@ -1156,14 +1158,20 @@ type n = {n: int}\ntype i = {i: promise<int>}\n";
             )),
         ),
     ] {
-        let text = &format!("{TYPES}{text}");
-        let old = match old_judge_in(&library.registry, text) {
-            Verdict::Accepted(signature) => Verdict::Accepted(values_of(&signature)),
-            other => other,
+        // `open` itself is not built: the unit is compiled with an `-open`.
+        let (opens, text) = match text
+            .strip_prefix("open ")
+            .and_then(|text| text.split_once('\n'))
+        {
+            Some((module, text)) => (vec![module.to_string()], text),
+            None => (Vec::new(), text),
         };
+        let text = &format!("{TYPES}{text}");
+        let old = old_values_in(&library.registry, &opens, text);
         assert_eq!(old == Verdict::Rejected, error.is_some(), "{text}");
-        for ways in WAYS {
-            assert_eq!(new_values(&mut side, text, ways), old, "{text} {ways:?}");
+        for ways in WAYS.into_iter().rev() {
+            let new = new_values_opening(&mut side, &opens, text, ways);
+            assert_eq!(new, old, "{text} {ways:?}");
         }
         if let Some(error) = error {
             let (arena, _) = parsed(text);
@@ -1259,7 +1267,7 @@ fn raw_code_has_any_type() {
     ] {
         let old = old_values(text);
         assert!(matches!(old, Verdict::Accepted(_)), "{text}: {old:?}");
-        for ways in WAYS {
+        for ways in WAYS.into_iter().rev() {
             let (arena, structure) = rewritten(text);
             let new = new_values_of(&mut side, &unit_of(&arena, &structure), ways);
             assert_eq!(new, old, "{text} {ways:?}");
@@ -1337,7 +1345,7 @@ fn dicts_and_spreads_are_accepted() {
         "let f = a => { let g = [...a]; g }\nlet b = (f([1]), f([\"\"]))",
         "type t = array<int>\ntype r = {k: t}\nlet f = r => {k: [...r.k, 1]}",
     ] {
-        for ways in WAYS {
+        for ways in WAYS.into_iter().rev() {
             let new = new_values(&mut side, text, ways);
             assert_eq!(new, old_values(text), "{text} {ways:?}");
             assert!(matches!(new, Verdict::Accepted(_)), "{text}");
@@ -1511,11 +1519,6 @@ fn the_errors_of_dicts_and_spreads_have_ocamls_place() {
             ExprTypeClash,
             "\"\"",
         ),
-        (
-            "type t = private array<int>\ntype r = {k: t}\nlet f = r => [...r.k]",
-            ExprTypeClash,
-            "r.k",
-        ),
         ("let f = a => [Nope, ...Nada]", UnboundConstructor, "Nope"),
         ("let f = a => [...Nada, Nope]", UnboundConstructor, "Nada"),
         (
@@ -1524,7 +1527,7 @@ fn the_errors_of_dicts_and_spreads_have_ocamls_place() {
             "Nope",
         ),
     ] {
-        for ways in WAYS {
+        for ways in WAYS.into_iter().rev() {
             let new = new_values(&mut side, text, ways);
             assert_eq!(new, Verdict::Rejected, "{text}");
             assert_eq!(old_values(text), Verdict::Rejected, "{text}");
@@ -1534,6 +1537,19 @@ fn the_errors_of_dicts_and_spreads_have_ocamls_place() {
         let found = (error.kind, written(&arena, text, error.loc));
         assert_eq!(found, (kind, place), "{text}");
     }
+    // A private name of an array is no array. The unit's own decline before R6f.
+    let library = Library::new(&[("Dep", "type t = private array<int>\n")]);
+    let mut other = library.worker();
+    let text = "type r = {k: Dep.t}\nlet f = r => [...r.k]";
+    assert_eq!(
+        old_values_in(&library.registry, &[], text),
+        Verdict::Rejected
+    );
+    assert_eq!(new_values(&mut other, text, WAYS[0]), Verdict::Rejected);
+    let (arena, _) = parsed(text);
+    let error = other.worker.w.error.expect("a named error");
+    assert_eq!(error.kind, ExprTypeClash);
+    assert_eq!(written(&arena, text, error.loc), "r.k");
     // Two equal keys: the one written second, of the keys the first that is.
     let text =
         "let f = d => switch d { | dict{\"b\": 1, \"a\": 1, \"b\": 2, \"a\": 3} => 1 | _ => 0 }";
@@ -1680,14 +1696,30 @@ fn dicts_and_spreads_are_linear() {
         },
         30,
     );
-    linear(
-        "nested dict patterns",
-        |n| {
-            let (open, close) = ("dict{\"a\": ".repeat(n), "}".repeat(n));
-            format!("let f = d => switch d {{ | {open}x{close} => x | _ => 0 }}")
-        },
-        40,
-    );
+}
+
+/// The one shape that is not linear, as in OCaml: a dict pattern is unified with the
+/// type it is matched with after its entries, and `deep_occur` and `occur` walk all
+/// below it. One step a node and walk, and nothing worse.
+#[test]
+fn nested_dict_patterns_cost_one_occurrence_walk_each() {
+    for n in [100, 1_000] {
+        let (open, close) = ("dict{\"a\": ".repeat(n), "}".repeat(n));
+        let text = format!("let f = d => switch d {{ | {open}x{close} => x | _ => 0 }}");
+        let steps = on_a_deep_stack(move || {
+            let (arena, structure) = parsed(&text);
+            let mut worker = Worker::new();
+            worker.w.assume_total = true;
+            steps::scope(|| {
+                let unit = unit_of(&arena, &structure);
+                let result = worker.check_unit(&unit, &mut Published::default());
+                assert_eq!(result.map(drop), Ok(()));
+            })
+        });
+        let n = n as u64;
+        println!("dict patterns {n} deep: {steps} steps");
+        assert!(steps <= n * n + 12 * n, "{n}: {steps}");
+    }
 }
 
 #[test]

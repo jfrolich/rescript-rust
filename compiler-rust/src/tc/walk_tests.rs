@@ -751,7 +751,7 @@ fn a_unit_that_stopped_leaves_nothing() {
             "c => for x of NN {()}",
             "`a${NN}`",
             "t => t`a${1}${NN}`",
-            "NN`a`",
+            "{let t = NN; t`a`}",
             "assert(NN)",
             "x => {let y = z => {let k = (a => x(a))(NN); k}; y}",
         ] {
@@ -773,7 +773,7 @@ fn a_unit_that_stopped_leaves_nothing() {
     }
 }
 
-fn on_a_deep_stack<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'static) -> T {
+pub(super) fn on_a_deep_stack<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'static) -> T {
     let thread = std::thread::Builder::new().stack_size(1 << 30);
     thread.spawn(body).unwrap().join().unwrap()
 }
@@ -801,6 +801,7 @@ pub(super) fn linear_among(
         let (steps, arena, structure) = thread
             .spawn(move || {
                 let mut worker = Worker::new();
+                worker.w.assume_total = true;
                 let steps = steps::scope(|| {
                     let unit = unit_of(&arena, &structure);
                     let result = worker.check_unit(&unit, &mut units);

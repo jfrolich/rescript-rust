@@ -498,7 +498,15 @@ fn new_constructors(side: &mut NewSide) -> Vec<Vec<Constructor>> {
         let row = side.decls.row_of(index);
         let members = row.members as usize..(row.members + row.member_len) as usize;
         if row.kind != VARIANT {
-            assert_eq!(row, super::decl::NO_DECL);
+            // The constructors of `exn` are the exceptions, in no order of a declaration.
+            let none = match PREDEFINED[index as usize].name {
+                "exn" => super::decl::DeclRow {
+                    kind: super::decl::OPEN,
+                    ..super::decl::NO_DECL
+                },
+                _ => super::decl::NO_DECL,
+            };
+            assert_eq!(row, none);
             out.push(Vec::new());
             continue;
         }

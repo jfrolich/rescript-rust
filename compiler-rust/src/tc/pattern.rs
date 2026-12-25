@@ -1109,7 +1109,9 @@ impl<'a> Walker<'a> {
     /// [`PatKind::Dict`]. (R5b-6)
     ///
     /// What the entries are matched with does not depend on the expected type:
-    /// that is unified last. O(entries) and 2 nodes, no step.
+    /// that is unified last. O(entries) and 2 nodes, no step. That last
+    /// unification looks for the variable in all that is below, as `occur` does in
+    /// OCaml (ctype.ml:2218, 2240): patterns n deep cost O(n^2).
     fn enter_dict_pattern(
         &mut self,
         entries: &'a [DictPatternEntry],

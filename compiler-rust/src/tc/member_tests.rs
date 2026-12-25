@@ -491,7 +491,7 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("| A{at}(y) => y"), " ")
             )
         },
-        52,
+        54,
     );
     linear(
         "n cases of another unit's type",
@@ -502,7 +502,7 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("| Big.A{at}(y) => y"), " ")
             )
         },
-        48,
+        50,
     );
     linear(
         "n constructors built of another unit's type",

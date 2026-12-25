@@ -475,7 +475,8 @@ fn the_predefined_types_are_rows_and_binders() {
         .enumerate()
         .flat_map(|(at, declared)| declared.constructors.iter().map(move |(name, _)| (at, *name)))
         .collect();
-    let bound = super::decl::PREDEFINED.len() + constructors.len() + 9;
+    // An exception has two binders: as a constructor and as an exception.
+    let bound = super::decl::PREDEFINED.len() + constructors.len() + 2 * 9;
     assert_eq!(scopes.log.len(), bound);
     assert_eq!(scopes.binders.len() as usize, bound);
     let mut w = world();

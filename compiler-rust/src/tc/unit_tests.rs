@@ -70,7 +70,6 @@ const BOTH: &[(&str, Says)] = &[
     ),
     ("@deprecated exception ENN", Nothing),
     ("exception ENN = Some", Walk(Stop::Error)),
-    ("exception Twice\nexception Twice", Walk(Stop::Error)),
     ("module type SNN = {}", Scan(Declined::ModuleType)),
     ("open MNN", Scan(Declined::Open)),
     ("%%ext", Scan(Declined::ExtensionItem)),

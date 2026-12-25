@@ -85,15 +85,13 @@ impl<'a> Walker<'a> {
     }
 
     /// The type a spread in such a literal must have: `container<element>`, not the
-    /// name the expected type may have. One node, or none when no type is
-    /// expected.
-    fn spread_type(&mut self, container: u32, (ty, element): (Ty, Ty), walk: Walk) -> Ty {
-        if walk.expected.0 == NONE {
-            return ty;
-        }
+    /// name the expected type may have. One node.
+    fn spread_type(&mut self, container: u32, element: Ty, walk: Walk) -> Ty {
         let g = &mut self.annot.c.g;
         let spread = constructor(g, container, &[element]);
-        g.nodes[spread.0 as usize].level = GENERIC;
+        if walk.expected.0 != NONE {
+            g.nodes[spread.0 as usize].level = GENERIC;
+        }
         spread
     }
 
@@ -109,7 +107,7 @@ impl<'a> Walker<'a> {
         let types = self.enter_container(node, DICT, walk)?;
         let is_spread = |entry: &DictEntry| matches!(entry, DictEntry::Pdict_spread(_));
         let spread = match entries.iter().any(is_spread) {
-            true => self.spread_type(DICT, types, walk),
+            true => self.spread_type(DICT, types.1, walk),
             false => Ty(NONE),
         };
         let parts = entries.iter().map(|entry| match entry {
@@ -138,7 +136,7 @@ impl<'a> Walker<'a> {
             SpreadKind::Spread_list => LIST,
         };
         let types = self.enter_container(node, container, walk)?;
-        let spread = self.spread_type(container, types, walk);
+        let spread = self.spread_type(container, types.1, walk);
         let parts = elements.iter().map(|element| match element {
             SpreadElement::Pspread_item(_) => types.1.0,
             SpreadElement::Pspread(_) => spread.0,

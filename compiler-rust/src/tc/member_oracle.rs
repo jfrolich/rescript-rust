@@ -563,14 +563,14 @@ impl Maker {
             }
             0 | 1 => self.switch(ty, depth - 1),
             12 => {
-                // `(try e catch { | p => e .. })`. What throws is of no interest.
+                // `(try (e) catch { | p => e .. })`. What throws is of no interest.
                 let body = self.value(ty, depth - 1);
                 let mut cases = Vec::new();
                 for _ in 0..1 + self.pick(3) {
                     cases.push(self.case(&Of::Exception, ty, depth - 1, false));
                 }
                 let cases = tree(Part, "", " ", "})", 1, cases);
-                tree(Expression, "(try ", " catch { ", "", 2, vec![body, cases])
+                tree(Expression, "(try (", ") catch { ", "", 2, vec![body, cases])
             }
             2 => {
                 let bound = self.any_type(2);
@@ -1202,7 +1202,7 @@ pub(crate) struct Report {
 
 /// Words of a report (`report_error`, compiler/ml/typecore.ml and
 /// typetexp.ml), and the one that stands for them. The first that fits.
-pub(crate) const KINDS: [(&str, &str); 31] = [
+pub(crate) const KINDS: [(&str, &str); 32] = [
     // The walk writes no error for a declaration (`Stop::Error` of
     // walk/typetexp.rs): only that one is refused is compared.
     ("This type constructor,", "declaration"),
@@ -1210,6 +1210,7 @@ pub(crate) const KINDS: [(&str, &str); 31] = [
     ("of this or-pattern has type", "or-clash"),
     ("is bound several times", "bound twice"),
     ("is defined several times", "label twice"),
+    ("is matched several times in this dict", "key twice"),
     ("This variant constructor", "arity"),
     ("does not belong to type", "name"),
     ("but is mixed here with fields", "clash"),
