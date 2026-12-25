@@ -227,11 +227,11 @@ impl<'a> S<'a> {
     /// The expression the statement evaluates first, read in place: the
     /// value of an expression statement, of a `return`, of a `throw` and of
     /// a declaration that has one; the test of an `if` and of a `while`; the
-    /// scrutinee of a `switch`. `None` for every other statement.
-    /// Its row is [`Builder::row`] of it.
-    /// O(1): the statement's node and one field of it.
+    /// scrutinee of a `switch`. `None` for every other statement. Of a
+    /// labelled loop it is that of the loop. Its row is [`Builder::row`] of
+    /// it. O(1): the statement's node and one field of it.
     pub fn value(&self) -> Option<&Expression<'a>> {
-        match &self.stmt {
+        match unlabelled(&self.stmt) {
             Statement::ExpressionStatement(statement) => Some(&statement.expression),
             Statement::ReturnStatement(statement) => statement.argument.as_ref(),
             Statement::ThrowStatement(statement) => Some(&statement.argument),
@@ -566,12 +566,14 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Room for `nodes` nodes and `operands` pending operands: at most two
-    /// allocations, none when the capacity is there.
+    /// Room for `nodes` nodes, `operands` pending operands and as many members
+    /// of a copied chain: at most three allocations, none when the capacity is
+    /// there.
     #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
     pub fn reserve(&mut self, nodes: usize, operands: usize) {
         self.rows.reserve(nodes);
         self.operands.reserve(operands);
+        self.members.reserve(operands);
     }
 
     /// Start a unit with the capacity of the last one. O(1); no allocation.

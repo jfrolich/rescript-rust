@@ -1,6 +1,5 @@
 //! Verbatim holes in otherwise canonical oxc output. Inserted text is never
 //! scanned again, so what a programmer writes there is not read as a hole.
-use super::Unsupported;
 use std::ops::Range;
 
 #[derive(Clone, Copy)]
@@ -42,18 +41,18 @@ pub struct RawSegment {
 /// each `prefix`, a number and a `$` gives way to that `piece`. `prefix` is in
 /// nothing else of `code`, and a hole is printed once
 /// ([`super::builder::Builder::hole`]): both are asserted. `seen` says after it
-/// which pieces were printed. `Err` is that of a piece. O(bytes).
+/// which pieces were printed. O(bytes).
 pub(super) fn fill<'p>(
     code: &str,
     prefix: &str,
-    piece: impl Fn(usize) -> Result<Piece<'p>, Unsupported>,
+    piece: impl Fn(usize) -> Piece<'p>,
     seen: &mut [bool],
     output: &mut String,
     mut audit: Option<&mut Vec<RawSegment>>,
-) -> Result<(), Unsupported> {
+) {
     if seen.is_empty() {
         output.push_str(code);
-        return Ok(());
+        return;
     }
     let mut cursor = 0;
     while let Some(offset) = code[cursor..].find(prefix) {
@@ -63,7 +62,7 @@ pub(super) fn fill<'p>(
         let id = code[number..number + digits].parse::<usize>().expect("the number of a piece");
         let mut end = number + digits + 1;
         assert!(!std::mem::replace(&mut seen[id], true), "a piece is printed once");
-        let piece = piece(id)?;
+        let piece = piece(id);
         let mut before = start;
         match piece.eats {
             Eats::Nothing => {}
@@ -101,7 +100,6 @@ pub(super) fn fill<'p>(
         cursor = end;
     }
     output.push_str(&code[cursor..]);
-    Ok(())
 }
 
 /// Raw text meets no IR identifiers. Statements keep surrounding newlines and
@@ -150,18 +148,15 @@ pub(super) fn raw_class(code: &str, statement: bool) -> (RawClass, Option<String
 }
 
 impl RawClass {
-    /// What stands before and after the text, and what goes with its hole.
-    /// O(1).
-    pub(super) fn wrapping(
-        self,
-        context: RawContext,
-    ) -> Result<(&'static str, &'static str, Eats), Unsupported> {
+    /// What stands before and after the text, and what goes with its hole. A
+    /// statement stands on lines of its own wherever it is, a comment alone is
+    /// written as it is (`js_dump.ml:729-735`): the lowering makes neither an
+    /// operand. O(1).
+    pub(super) fn wrapping(self, context: RawContext) -> (&'static str, &'static str, Eats) {
         let grouped = match (self, context) {
-            (RawClass::Statement, RawContext::Statement) => return Ok(("\n", "\n", Eats::Nothing)),
-            (RawClass::Comment, RawContext::Statement) => return Ok(("", "", Eats::Semicolon)),
-            (RawClass::Statement | RawClass::Comment, _) => {
-                return Err(Unsupported("raw statement in expression position"));
-            }
+            (RawClass::Statement, _) => return ("\n", "\n", Eats::Nothing),
+            (RawClass::Comment, RawContext::Statement) => return ("", "", Eats::Semicolon),
+            (RawClass::Comment, _) => return ("", "", Eats::Nothing),
             // Legacy drops the literal and may keep only one leading comment.
             // Keeping the entire payload would violate that rule.
             (RawClass::Literal, RawContext::Statement) => {
@@ -171,11 +166,11 @@ impl RawClass {
             (RawClass::Literal | RawClass::Plain, _) => false,
         };
         let outer = matches!(context, RawContext::Arrow | RawContext::Statement);
-        Ok(match (grouped, outer) {
+        match (grouped, outer) {
             (false, false) => ("", "", Eats::Nothing),
             (true, true) => ("((", "))", Eats::Nothing),
             _ => ("(", ")", Eats::Nothing),
-        })
+        }
     }
 }
 
@@ -190,7 +185,7 @@ mod tests {
         let piece = Piece { text: "/* \u{7}0$ */ x(  1 )", before: "(", after: ")", eats: Eats::Nothing };
         let mut output = String::new();
         let mut audit = Vec::new();
-        fill("let x = \u{7}0$;", "\u{7}", |_| Ok(piece), &mut [false], &mut output, Some(&mut audit)).unwrap();
+        fill("let x = \u{7}0$;", "\u{7}", |_| piece, &mut [false], &mut output, Some(&mut audit));
         assert_eq!(output, "let x = (/* \u{7}0$ */ x(  1 ));");
         assert_eq!(&output[audit[0].text_range.clone()], piece.text);
         assert_eq!(audit[0].placeholder, "raw$0$");
@@ -199,14 +194,14 @@ mod tests {
     #[test]
     fn a_piece_that_is_not_printed_is_not_seen() {
         let mut seen = [false; 2];
-        fill("\u{7}1$;", "\u{7}", |_| Ok(X), &mut seen, &mut String::new(), None).unwrap();
+        fill("\u{7}1$;", "\u{7}", |_| X, &mut seen, &mut String::new(), None);
         assert_eq!(seen, [false, true]);
     }
 
     #[test]
     #[should_panic(expected = "a piece is printed once")]
     fn a_hole_printed_twice_is_a_defect() {
-        fill("\u{7}0$; \u{7}0$;", "\u{7}", |_| Ok(X), &mut [false], &mut String::new(), None).unwrap();
+        fill("\u{7}0$; \u{7}0$;", "\u{7}", |_| X, &mut [false], &mut String::new(), None);
     }
 
     #[test]

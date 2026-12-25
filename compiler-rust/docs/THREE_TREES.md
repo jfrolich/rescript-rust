@@ -8727,8 +8727,8 @@ first.** The builder has no row to give it, so generic tests cannot pass it.
   statement itself, not in its lists or in a function literal. That is the reach
   of `JsStmt::substitute_parameters`, which takes its place; the export fold, the
   caller of `JsStmt::substitute`, goes.
-- `S::value` (`emit/builder.rs`) gives `None` for a labelled `while`; `value_of`
-  gives its test.
+- *Done.* `S::value` (`emit/builder.rs`) of a labelled `while` is its test, as
+  `value_of`'s.
 - *Done.* A compound statement keeps its lists as lists until the seal:
   `Builder::nested` holds them, and the block or the clause names its entry
   (`block_at`). `take_body` and `set_body` are O(1) and leave `List::TAKEN`, so a
@@ -8736,22 +8736,21 @@ first.** The builder has no row to give it, so generic tests cannot pass it.
   outputs of `tests/tests` and the runtime without a source map: the lowering takes
   101,926 statements out of such lists and puts 102,604 back, moves that are gone;
   the one move into the node is the seal's instead of the constructor's.
-- `Builder::optional` (`emit/builder_shape.rs`) writes the name
-  `Primitive_option`. In a unit with a module of its own of that name the import
-  is `Primitive_option$1`: the name has to come from the entry of
-  `Lowered::modules` (`lower/mod.rs`, `State::modules`), through
-  `Printed::modules`.
-- `Builder::reserve` does not reserve `members`. (The table of aliases is
+- *Done.* `Builder::optional` (`emit/builder_shape.rs`) takes the variable of the
+  import of `Primitive_option`, named like every variable when the unit is
+  printed: in a unit with a module of its own of that name it is
+  `Primitive_option$1`. The lowering gives it the variable of that entry of
+  `Lowered::modules`.
+- *Done.* `Builder::reserve` reserves `members`. (The table of aliases is
   deleted: only the export fold read it.)
-- `Builder::while_`, `break_`, `continue_`, `for_range` and `for_of` take a label by
-  id. The text of the lowering's label is known only at the end
-  (`lower/label.rs`, `symbolic_label`, `finish_labels`): give the seal the id and
-  read the text there.
-- `Builder::for_range_existing` (`emit/builder_program.rs`) refuses a target that
-  is no variable; the lowering makes none. `Builder::print` refuses raw JavaScript
-  as a statement in expression position. Both become assertions or get a form.
-- `Builder::operand` is O(log of the fields left out) where `Js::operand`
-  (`lower/js.rs`) says O(1): correct the comment or walk the block once.
+- *Nothing to do.* `Builder::while_`, `break_`, `continue_`, `for_range` and
+  `for_of` take a label by id, and the seal reads its text (`Unit::label`), which
+  the lowering knows by then (`lower/label.rs`, `finish_labels`).
+- *Done.* `Builder::for_range_existing` (`emit/builder_program.rs`) asserts that
+  its target is a name. Raw JavaScript that is a statement or a comment prints in
+  expression position as OCaml prints it (`js_dump.ml:729-735`).
+- `Builder::operand` is O(log of the fields left out), as its comment says;
+  `Js::operand` (`lower/js.rs`) says O(1): its comment is corrected there.
 - `Js` returns `E`, not a `Result`: `Oxc` keeps the first `Unsupported` and gives
   the unit up at its end.
 - The marks `expect(dead_code, reason = "the lowering calls it (T6v)")` in `emit/`
