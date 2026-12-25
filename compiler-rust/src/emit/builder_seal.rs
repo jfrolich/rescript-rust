@@ -11,7 +11,7 @@
 //! The body of a function literal is a list by header, so a function is
 //! visited once, where its literal is found.
 use super::Unsupported;
-use super::builder::{Builder, INHERITED, J, Kind, List, Row, S, chains, flag, is_strict_equality, is_zero, nests, recycle, var};
+use super::builder::{Builder, INHERITED, J, Kind, List, Row, S, block_at, chains, flag, is_strict_equality, is_zero, nests, recycle, var};
 use super::builder_jsx::through_some_mut;
 use super::builder_equal::Shared;
 use super::builder_program::{Arrow, fun};
@@ -131,10 +131,10 @@ pub(super) fn sides<'s, 'a>(expr: &'s mut Expression<'a>) -> (&'s mut Expression
     }
 }
 
-/// The statements of a block that is a part of a statement. O(1).
-fn block_body<'s, 'a>(stmt: &'s mut Statement<'a>) -> &'s mut ArenaVec<'a, Statement<'a>> {
+/// The block that is a part of a statement. O(1).
+fn block<'s, 'a>(stmt: &'s mut Statement<'a>) -> &'s mut BlockStatement<'a> {
     let Statement::BlockStatement(node) = stmt else { unreachable!("the body of a statement is a block") };
-    &mut node.body
+    node
 }
 
 /// Whether a value is a name, which prints nothing as a statement
@@ -165,7 +165,7 @@ impl<'a> Builder<'a> {
     /// `var::QUALIFIED`.
     ///
     /// `Err` only for a position of the source map on a node whose print form
-    /// has no token for it. Cost: three steps per statement, one per operand
+    /// has no token for it. Cost: four steps per statement, one per operand
     /// of a node that is entered, what the functions named `write_*` count,
     /// and one per operator of a chain that is turned. A list is written once
     /// more only from its first statement that changes it. The vectors are the
@@ -194,6 +194,24 @@ impl<'a> Builder<'a> {
             self.stage(S { stmt, row });
         }
         Ok(self.list(mark))
+    }
+
+    /// The statements of the list of `block`, written into its node, to be
+    /// visited. One step per statement.
+    pub(super) fn open<'s>(&mut self, block: &'s mut BlockStatement<'a>) -> &'s mut ArenaVec<'a, Statement<'a>> {
+        let list = self.take_nested(block.scope_id.get().expect("the list of a block").index() as u32);
+        block.body = self.statements_of(list);
+        &mut block.body
+    }
+
+    /// [`Builder::open`] for a clause: the `break` that ends it goes behind
+    /// its statements.
+    pub(super) fn open_clause<'s>(&mut self, case: &'s mut SwitchCase<'a>) -> &'s mut ArenaVec<'a, Statement<'a>> {
+        let exit = case.consequent.pop();
+        let list = self.take_nested(case.node_id.get().index() as u32);
+        case.consequent = self.statements_and(list, usize::from(exit.is_some()));
+        case.consequent.extend(exit);
+        &mut case.consequent
     }
 
     /// The statements of `list` that are printed, then each in its own form.
@@ -247,10 +265,9 @@ impl<'a> Builder<'a> {
                 Stands::Loop => list.extend([stmt, Statement::new_empty_statement(SPAN, &self.ast)]),
                 Stands::Spliced => {
                     let Statement::BlockStatement(node) = stmt else { unreachable!("a block statement") };
+                    let list = self.take_nested(block_at(&Statement::BlockStatement(node), 0).expect("the list of a block"));
                     // The last is popped first.
-                    let from = spliced.len();
-                    spliced.extend(node.unbox().body);
-                    spliced[from..].reverse();
+                    spliced.extend((0..list.len()).rev().map(|index| self.take(list, index).stmt));
                 }
             }
             next = match spliced.pop() {
@@ -322,11 +339,9 @@ impl<'a> Builder<'a> {
                 }
             }
             Kind::If if tail => {
-                let Statement::IfStatement(node) = stmt else { unreachable!("an if") };
-                if let Some(Statement::BlockStatement(block)) = &node.alternate
-                    && let [only] = block.body.as_slice()
-                    && self.returns_undefined(only)
+                if self.only(stmt, 1).is_some_and(|only| self.returns_undefined(&only.stmt))
                 {
+                    let Statement::IfStatement(node) = stmt else { unreachable!("an if") };
                     node.alternate = None;
                 }
                 Stands::Here
@@ -337,6 +352,12 @@ impl<'a> Builder<'a> {
             unmapped(stmt.span())?;
         }
         Ok(stands)
+    }
+
+    /// The one statement of list `index` of `stmt`, when it is one. O(1).
+    fn only(&self, stmt: &Statement<'a>, index: usize) -> Option<&S<'a>> {
+        let list = self.nested_at(block_at(stmt, index)?);
+        (list.len() == 1).then(|| self.statement_at(list, 0))
     }
 
     /// Whether `stmt` is `return undefined`. O(1).
@@ -408,10 +429,10 @@ impl<'a> Builder<'a> {
         while let Statement::IfStatement(node) = stmt {
             let node = &mut **node;
             walk.expression(self, &mut node.test, indent + 1, 0);
-            walk.tasks.push(Task::List(block_body(&mut node.consequent), indent + 1, 0));
+            walk.tasks.push(Task::List(self.open(block(&mut node.consequent)), indent + 1, 0));
             // `js_dump.ml:1274`: whether there is an `else`, then its form.
             let form = match &mut node.alternate {
-                Some(otherwise) => self.otherwise(block_body(otherwise)),
+                Some(otherwise) => self.otherwise(otherwise),
                 None => return Ok(()),
             };
             match form {
@@ -422,7 +443,7 @@ impl<'a> Builder<'a> {
                 Else::If(nested) => node.alternate = Some(nested),
                 Else::Block => {
                     let otherwise = node.alternate.as_mut().expect("the block");
-                    walk.tasks.push(Task::List(block_body(otherwise), indent + 1, 0));
+                    walk.tasks.push(Task::List(self.open(block(otherwise)), indent + 1, 0));
                     return Ok(());
                 }
             }
@@ -458,28 +479,30 @@ impl<'a> Builder<'a> {
                     node.test = Expression::new_boolean_literal(SPAN, true, &self.ast);
                 }
                 walk.expression(self, &mut node.test, indent + 1, 0);
-                walk.tasks.push(Task::List(block_body(&mut node.body), indent + 1, 0));
+                walk.tasks.push(Task::List(self.open(block(&mut node.body)), indent + 1, 0));
             }
             Statement::ForStatement(node) => {
                 let node = &mut **node;
                 Self::each_of_range_mut(&mut node.init, &mut node.test, |value| walk.expression(self, value, indent + 1, 0));
-                walk.tasks.push(Task::List(block_body(&mut node.body), indent + 1, 0));
+                walk.tasks.push(Task::List(self.open(block(&mut node.body)), indent + 1, 0));
             }
             Statement::ForOfStatement(node) => {
                 let node = &mut **node;
                 walk.expression(self, &mut node.right, indent + 1, 0);
-                walk.tasks.push(Task::List(block_body(&mut node.body), indent + 1, 0));
+                walk.tasks.push(Task::List(self.open(block(&mut node.body)), indent + 1, 0));
             }
             Statement::SwitchStatement(node) => {
                 let node = &mut **node;
                 walk.expression(self, &mut node.discriminant, indent + 1, 0);
-                walk.tasks.extend(node.cases.iter_mut().map(|case| Task::List(&mut case.consequent, indent + 2, 0)));
+                for case in &mut node.cases {
+                    walk.tasks.push(Task::List(self.open_clause(case), indent + 2, 0));
+                }
             }
             Statement::TryStatement(node) => {
                 let node = &mut **node;
                 let handler = node.handler.as_mut().map(|handler| &mut handler.body);
                 let blocks = [Some(&mut node.block), handler, node.finalizer.as_mut()].into_iter().flatten();
-                walk.tasks.extend(blocks.map(|block| Task::List(&mut block.body, indent + 1, 0)));
+                walk.tasks.extend(blocks.map(|block| Task::List(self.open(block), indent + 1, 0)));
             }
             Statement::BreakStatement(_) | Statement::ContinueStatement(_) | Statement::DebuggerStatement(_) => {}
             _ => unreachable!("a statement in a form the seal does not read"),
@@ -487,22 +510,29 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    /// The `else` of the statements `body` (`js_dump.ml:1274`). Omitted comes
-    /// first: a block without statements holds no `if`. O(1).
-    fn otherwise(&self, body: &mut ArenaVec<'a, Statement<'a>>) -> Else<'a> {
-        let [only] = body.as_mut_slice() else {
-            return if body.is_empty() { Else::Omitted } else { Else::Block };
-        };
-        match only {
-            Statement::IfStatement(_) => Else::If(body.pop().expect("one statement")),
-            Statement::ExpressionStatement(node) if is_name(self.row(&node.expression)) => Else::Omitted,
-            Statement::BlockStatement(node) => match node.body.as_slice() {
-                [] => Else::Omitted,
-                [Statement::IfStatement(_)] => Else::If(node.body.pop().expect("one statement")),
-                _ => Else::Block,
-            },
-            _ => Else::Block,
+    /// The `else` that is the block `stmt` (`js_dump.ml:1274`), before its
+    /// list is opened. Omitted comes first: a block without statements holds no
+    /// `if`. O(1).
+    fn otherwise(&mut self, stmt: &Statement<'a>) -> Else<'a> {
+        let mut at = block_at(stmt, 0).expect("the list of a block");
+        // The block itself, then a block that is all it holds.
+        for inner in [false, true] {
+            let list = self.nested_at(at);
+            if list.is_empty() {
+                return Else::Omitted;
+            }
+            if list.len() > 1 {
+                return Else::Block;
+            }
+            let only = self.statement_at(list, 0);
+            match only.row.kind {
+                Kind::If => return Else::If(self.take(list, 0).stmt),
+                Kind::Exp if !inner && only.value().is_some_and(|value| is_name(self.row(value))) => return Else::Omitted,
+                Kind::Block if !inner => at = block_at(&only.stmt, 0).expect("the list of a block"),
+                _ => return Else::Block,
+            }
         }
+        Else::Block
     }
 
     /// At the top a function is a declaration (`js_dump.ml:1185`, `Name_top`).
