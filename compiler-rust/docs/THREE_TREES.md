@@ -8802,31 +8802,69 @@ Read against the code after "T4f: the shake". The work list is "What T6v needs".
 `Oxc<'a>` holds a `Builder<'a>` and the state of this section; it is compiled for
 tests and for check mode's switch.
 
-**Decision 1: the entry of a node holds its owner.** `Builder::rows` becomes a
-table of `Entry { row: Row, owner: u32, fact: u32 }`, 16 bytes, dense by
-`node_id`.
+**Decision 1: a node knows the member read or the JSX element above it, and no
+other owner.** `Builder::rows` becomes a table of
+`Entry { row: Row, fact: u32, above: u32 }`, 16 bytes, dense by `node_id`.
 
 - `fact` is about the node itself and is written by the push that makes the
   entry: the site of a `Var` or a `Qualified`, the `StrId` of the name of a
   `Dot`, the value of the literal key of an `Index` (`aux` 1 says there is one).
-- `owner` is the id of the node or statement that holds it, with its place in
-  the upper three bits: operand, object of a read, runtime callee of a JSX element,
-  tag of one, target of an assignment. An id has 29 bits; the
-  builder asserts it where it reserves. Zero is no owner (`NodeId::DUMMY`).
-- The store of `owner` is the one new store: where a constructor consumes an
-  operand, and per statement where a list is given to a statement or a function
-  literal. `unpack` clears it, so an operand taken out has no owner, as on rows.
+- `above` is written by four constructors only, into the entry of one operand: a
+  `Dot` and an `Index` into that of the object, an assignment into that of a
+  member it writes, a JSX element into those of its runtime callee and its tag.
+  The place is in the upper three bits, the id in the others. `unpack` and
+  `take_operands` clear it.
 
-Then no reader looks at a neighbour's operands: `owner` and `kind_of` read one
-entry; `jsx_head` and `read_is_target` the place, and `jsx_head` the payload of the owner's row; `read_of` the place, and the row and fact of the
-owner. `id_bound` is the length of the table. A climb passes no block between an
-`if` and its statements where rows have one: no caller asks for it.
+Once the export fold is gone, four readers of `Js::owner` and its like are left,
+and none needs the owner of an ordinary operand:
 
-*Rejected.* A column beside `rows`: it needs a push of its own per node, with its
-own capacity check, or a clear per unit. The owner in `Row`: `Row` travels in
-every handle, which would grow from 24 to 32 bytes. A column kept by `Oxc`: the
-rules of `emit/rules_*.rs` build nodes without passing it. The property name
-beside the owner of the object: a second store per read.
+| Reader | Asks | Answer without a general owner |
+| --- | --- | --- |
+| `project.rs`: `read_of`, `read_is_target` | the read around a reference | `above`, and the row and fact of the read |
+| `names.rs` `unprinted`, `project.rs` `in_tag`; only in a unit that preserves JSX | the member chain up to a JSX element | `above`, one step per member. Below a tag that is no plain chain, an item by a computed key, the element marks the chains in it as it is built |
+| `project.rs`: `replace_read` | to write in place of the read | an owner's id gives no access to a node: the replacement is kept by the id of the read, its counts and sites are done at once, and the replay, which takes every statement of the unit, descends into all expressions of a unit that has one |
+| `shake.rs`: `row_of_node` | the top-level statement a reference stands in | the walk below |
+
+*The shake reads forward.* A reference matters to it only when its variable is
+declared by a statement that is no root, and only the statements that are no
+root have to be told apart: any other reference is a root's, and its variable
+lives. So in a unit with such a statement each of them is read once, its
+expressions and lists but no function body: a reference found is marked by its
+site, a function literal by its scope row. Then the sites of each candidate are
+gone through as today; a site in a function asks for the outermost function around
+it. What was not marked stands in a root. No statement is read twice, however many
+sites it has, and a unit without a candidate reads nothing. Both implementations
+do this; `row_of_node`, `Js::owner`, `kind_of` and `id_bound` go when the export
+fold does.
+
+An owner per statement alone does not answer any of these: a site knows its node,
+and from a node inside an expression there is no way to its statement.
+
+*Counted*, `tests/tests`. The first four lines are from the printed JavaScript of
+844 units (7 did not parse), a node of it standing for a node of the builder; the others
+from the check-mode reports of 851 units:
+
+| | Number | Units |
+| --- | --- | --- |
+| Expression operands: stores of a general owner | 106,384 | 844 |
+| Statements: its stores for the lists | 35,720 | 844 |
+| Member reads and assignments to members: stores of `above` | 12,623 | |
+| Nodes the shake reads forward (1,002 of the 1,442 candidates are functions, one node each) | 2,340 | 198 |
+| References to a candidate, read by the shake today | 1,672 | 193 |
+| Nodes and functions climbed for them today | 2,082 | 193 |
+| References to a projected block | 400 | 125 |
+| Reads replaced | 23 | 6 |
+| Lambda nodes in the units with a replaced read, of 111,224 | 1,347 | 6 |
+
+The forward walk costs what the climbs cost today, and the general owner would add
+142,000 stores for 2,500 questions. In the runtime (113 units) the shake asks for
+48 references in 13 units and no read is replaced.
+
+*Rejected.* An owner for every operand, the first form of this decision: by the
+counts above. A column beside `rows`: a push of its own per node, with its own
+capacity check. The owner in `Row`: `Row` travels in every handle, which would
+grow from 24 to 32 bytes. The property name in the entry of the object: a second
+store per read.
 *To measure:* a descent reads rows only, and now two fit where four did.
 
 **Decision 2: a copy asks for its site.** `Fresh` gains the function that records
@@ -8849,7 +8887,7 @@ would branch.
 `JsStmt::literal(&self, a, header) -> Option<u32>`: the id of the live function
 literal of `header`. Rows read `Bir::func_owners`; the builder keeps the id beside
 the body in `Builder::literals`, written by `function` and by a copy, cleared by a
-release. `shake.rs` climbs from it; `Log::is_live`, `close`, `replay` and
+release. `Log::is_live`, `close`, `replay` and
 `free_lists` ask whether there is one; `seal`, `materialize` count the headers
 that have one, one read a header as today.
 *Rejected.* `Bir::func_owners` written by `Oxc` too: the copies the rules make
@@ -8918,10 +8956,11 @@ implementations over the same units of the runtime and `tests/tests`, one thread
 in the environment of CI's `Instruction count`; and the size and count of
 `Entry`. The figure is reported, not tuned, until the texts are equal.
 
-**Cut.** (1) decisions 4, 5 and 6 on rows, with the texts of check mode
-unchanged. (2) `Entry` and decision 2 in `emit/`, after V2's lists. (3) `Oxc` with
-every function, then its bodies in the order expressions, statements, functions,
-splice, rest, project, shake, names, each with the oracle tests it opens.
+**Cut.** (1) decisions 4, 5 and 6 on rows, and the forward walk of the shake, with
+the texts of check mode unchanged. (2) `Entry`, decisions 2 and 8 in `emit/`, after
+V2's lists. (3) `Oxc` with every function, then its bodies in the order expressions,
+statements, functions, splice, rest, project, shake, names, each with the oracle
+tests it opens.
 
 #### T6c: the shaped literals
 
