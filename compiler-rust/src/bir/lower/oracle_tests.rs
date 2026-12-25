@@ -632,6 +632,31 @@ fn application_width_and_nested_calls_have_linear_step_counts() {
     }
 }
 
+/// `f(null)(null)..`: the arity of each callee is asked for, and the one inside it
+/// was found before. Without that the steps grow with the square of the depth.
+#[test]
+fn the_arity_of_a_callee_that_is_a_call_is_found_once() {
+    use crate::lambda::{ApInfo, LamLoc};
+    for calls in [1_000, 10_000] {
+        let mut source = LamArena::new();
+        let mut root = source.var(Ident::new("f", 1, IdentFlags::NONE));
+        for _ in 0..calls {
+            let arg = source.const_(C::JsNull);
+            root = source.apply_raw(root, &[arg], ApInfo { loc: LamLoc::NONE });
+        }
+        let input = bridge::import_lambda(&source, root).unwrap();
+        let root = input.root;
+        let mut state = State::new(input);
+        let steps = crate::tc::steps::scope(|| {
+            let probed = state.probe(Cx::value(), root).unwrap();
+            state.complete(Cx::value(), probed);
+        });
+        // Every callee but the first is a call: itself, and what it leaves of its own
+        // callee, which the first of them reads.
+        assert!((calls..=4 * calls).contains(&steps), "{calls} calls, {steps} steps");
+    }
+}
+
 #[test]
 fn method_receiver_is_held_without_detaching_method() {
     use crate::lambda::{ApInfo, LamLoc, lam_primitive::Primitive};
