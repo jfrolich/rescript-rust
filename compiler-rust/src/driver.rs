@@ -13527,6 +13527,70 @@ let f = (d: dict<bool>, x: [#x | #y(bool) | #z], n: bool) => switch (d, x) {
         (place.to_string(), message.join("\n"))
     }
 
+    /// Every arm that gives `rs<..>` again links the expansion of one use to the
+    /// next use, so the head of the expected type is `rs` several times before
+    /// it is `result` or `rc` (ctype.ml:1290-1303, 2330-2331).
+    #[test]
+    fn an_abbreviation_met_again_leads_to_the_expected_type() {
+        for (types, taken, last) in [
+            ("type rs<'a> = result<'a, int>", "Error(x) => Error(x) | _ => Error(2)", "Ok(B)"),
+            ("type rc<'a> = {l: option<'a>, m: int}\ntype rs<'a> = rc<'a>", "{m: x} => {l: None, m: x}", "{l: Some(B), m: 1}"),
+        ] {
+            let source = format!(
+                "{types}
+type t = A(int, int) | B
+external e: int => rs<'a> = \"e\"
+external i: int => rs<int> = \"i\"
+type mine<'a> = Ok('a)
+type other<'a> = {{l: 'a, m: int}}
+let f = (v, c) => switch v {{ | 5 => e(v) | 1 => if c {{ e(v) }} else {{ switch i(v) {{ | {taken} }} }} | _ => {last} }}"
+            );
+            accepted(&source).unwrap_or_else(|error| panic!("{source}: {error}"));
+        }
+    }
+
+    /// A strengthened declaration is its own manifest, so its expansions never
+    /// end: the search for the expected type stops at it, under each name.
+    #[test]
+    fn a_type_that_is_its_own_manifest_ends_the_search() {
+        for head in ["M.t", "N.t", "O.t", "N.u", "O.u", "P.t", "P.u"] {
+            let source = format!(
+                "module type S = {{ type t<'a>\ntype u<'a> = t<'a> }}
+module F = (M: S) => {{
+module N = M
+module O: module type of M = N
+module P = {{ include N }}
+type mine = Mine | Other
+type label = {{own: int}}
+let f = (x: {head}<int>) => switch x {{ | Mine => 1 | _ => 2 }} }}"
+            );
+            let error = accepted(&source).expect_err(&source);
+            assert!(error.contains("mine"), "{source}: {error}");
+            let source = source.replace("switch x { | Mine => 1 | _ => 2 }", "x.own");
+            let error = accepted(&source).expect_err(&source);
+            assert!(error.contains("label"), "{source}: {error}");
+        }
+    }
+
+    /// Whether a unit without `Pervasives` compiles, else its error.
+    fn accepted(source: &str) -> Result<(), String> {
+        let options = super::CompilerOptions {
+            nopervasives: true,
+            ..Default::default()
+        };
+        super::compile_source_in_process(
+            source,
+            "Accepted.res",
+            "Accepted",
+            &options,
+            &crate::cmi::persistent_env::ModuleRegistry::new(),
+            false,
+            None,
+        )
+        .map(|_| ())
+        .map_err(|error| format!("{error:#}"))
+    }
+
     /// The type of a GADT constructor is built for an expected type that does
     /// not have its head yet, and for no other (`unify_head_only`).
     #[test]
