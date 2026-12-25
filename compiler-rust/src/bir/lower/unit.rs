@@ -74,16 +74,13 @@ pub(super) fn lower_on<B: super::js_stmt::JsStmt>(js: B, input: super::super::br
         }
         if out.finished == Finished::True {
             if let Some(next) = next {
-                // C: compile_expr Let keeps the body's value after a finished
-                // declaration. The exports are read from that block.
+                // What follows is compiled and dropped, its value too
+                // (compiler/core/js_output.ml:119).
                 let tail = state.probe(Cx::value(), next)?;
-                let mut tail = state.realize(Cx::value(), tail);
-                let value = if matches!(cx.cont, Cont::Declare(_, _)) { tail.value.take() } else { None };
+                let tail = state.realize(Cx::value(), tail);
                 out = state.append_outputs(out, tail, None);
-                out.value = value;
                 if let Some(first) = accumulated.take() {
-                    let value = out.value.take();
-                    out = state.append_outputs(first, out, value);
+                    out = state.append_outputs(first, out, None);
                 }
                 state.register_mentioned(mentioned);
                 return Ok(state.complete_unit(Probed::Out(out)));

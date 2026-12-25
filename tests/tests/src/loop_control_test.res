@@ -1,6 +1,8 @@
 open Mocha
 open Test_utils
 
+type shape = A | B | C | D | E | F(int) | G(int)
+
 describe(__MODULE__, () => {
   test("while loop break and continue", () => {
     let values = ref(list{})
@@ -246,5 +248,70 @@ describe(__MODULE__, () => {
     }
 
     eq(__LOC__, [1, 2, 3], values.contents->List.reverse->List.toArray)
+  })
+
+  test("break in a handler that two cases share leaves the loop", () => {
+    let run = (x, n) => {
+      let seen = []
+      for i in 0 to 2 {
+        seen->Array.push(`${i->Int.toString}`)
+        switch x {
+        | A => seen->Array.push("a")
+        | B | F(_) =>
+          if n > 1 {
+            seen->Array.push("x")
+          } else {
+            break
+          }
+        | C | G(_) =>
+          if n > 2 {
+            seen->Array.push("y")
+          } else {
+            seen->Array.push("z")
+          }
+        | _ => seen->Array.push("w")
+        }
+      }
+      seen->Array.join(" ")
+    }
+
+    eq(__LOC__, "0", run(B, 1))
+    eq(__LOC__, "0", run(F(1), 1))
+    eq(__LOC__, "0 x 1 x 2 x", run(B, 2))
+    eq(__LOC__, "0 z 1 z 2 z", run(G(1), 1))
+    eq(__LOC__, "0 w 1 w 2 w", run(D, 1))
+  })
+
+  test("break in a handler of a match on a pair leaves the loop", () => {
+    let run = (x, y, n) => {
+      let seen = []
+      let i = ref(0)
+      while i.contents < 4 {
+        i := i.contents + 1
+        seen->Array.push(i.contents->Int.toString)
+        switch (x, y) {
+        | (Some(1), 1) | (None, 2) =>
+          if n > 1 {
+            seen->Array.push("x")
+          } else {
+            break
+          }
+        | (Some(2), 1) | (None, 3) =>
+          if n > 1 {
+            seen->Array.push("y")
+          } else {
+            break
+          }
+        | (Some(_), 5) => seen->Array.push("p")
+        | _ => seen->Array.push("q")
+        }
+      }
+      seen->Array.join(" ")
+    }
+
+    eq(__LOC__, "1", run(Some(1), 1, 1))
+    eq(__LOC__, "1", run(None, 3, 1))
+    eq(__LOC__, "1 x 2 x 3 x 4 x", run(None, 2, 2))
+    eq(__LOC__, "1 p 2 p 3 p 4 p", run(Some(9), 5, 1))
   })
 })

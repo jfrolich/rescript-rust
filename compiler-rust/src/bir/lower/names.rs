@@ -1924,7 +1924,7 @@ mod tests {
                 let mut js = export_js(imported).expect("the tree exports");
                 if flatten {
                     js = crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass(js);
-                    js = crate::lambda::js_pass_tailcall_inline::apply_js_tailcall_inline_pass(js, &Default::default());
+                    js = crate::lambda::js_pass_tailcall_inline::apply_js_tailcall_inline_pass(js, &Default::default(), &Default::default());
                     js = crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_and_mark_dead_pass(js, &Default::default(), false);
                 }
                 let text = crate::js_ir::print_deps_program_with_directives_and_options(&js, None, &[], false, false, false);
