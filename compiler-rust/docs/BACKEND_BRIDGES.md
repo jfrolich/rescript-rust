@@ -71,7 +71,6 @@ the totals per corpus. They are not part of the ratchet.
 
 Lambda import preserves all node kinds but can return these static reasons:
 
-- `shared Lambda node`: Bir is a tree; expanding a DAG can be exponential.
 - `invalid float constant spelling`: the spelling cannot be parsed by the
   OCaml-compatible float parser. Valid spellings, including hexadecimal floats,
   infinities, NaNs and signed zero, are retained verbatim.
