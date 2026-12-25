@@ -14598,8 +14598,8 @@ The numbers follow 10.18's and 10.17's. The code: `Decls::translate`
 
 **Evidence.** The oracle on the whole item text: 5,000 seeds of
 `generate_constrained` against today's checker, 1,980 accepted by both and
-3,014 refused by both. The other 6 differ in how the argument of a constrained
-abbreviation is spelled.
+2,986 refused by both. It declines 28 that both compilers refuse, and 6 differ
+in how the argument of a constrained abbreviation is spelled.
 
 OCaml, asked once, on units with their verdicts:
 
