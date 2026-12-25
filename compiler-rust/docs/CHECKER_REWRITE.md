@@ -16301,7 +16301,7 @@ offer_unit_to_checker
     fails on any `tc-left`, counts the units compiled, and compares their JavaScript with the OCaml
     compiler's. A unit accepted and not compiled this way is logged as `tc-kept`, with the reason. Not offered are
     the callers that write a typed tree or give it to a tool, and a compile that reads one
-    (`driver::reads_whole_tree`).
+    (`driver::tree_reader`).
 161. **The worker holds the unit until its rows are read.** `bridge::units::check_unit`
     gets a continuation with the `Checked` and the `Segment`. It ends before
     `finish` starts, so no worker is borrowed while a unit is lowered.
@@ -16376,7 +16376,7 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
 | `matching.rs`, option and untagged tests | the same; the row of a polymorphic variant | patterns |
 | `ConstructorDescription`, `LabelDescription` | kind, position, layout, attributes, optional; no type | constructors, labels, record patterns |
 | coercion to the inferred signature | names and kinds of the items | the unit |
-| gentype, `-dtypedtree`, `typed_trees` | every type | all: the unit takes the old road when asked for one |
+| gentype, `-dtypedtree`, `typed_trees` | every type | all: the unit takes the old road when asked for one. GenType asks only for the units of the build's plan (`plan_gentype`): the annotated ones and those they reach |
 
 *Environment.* The lowering asks an `Env` for two things: the declaration of a type path
 (expansion, layouts, `value_shape`) and where a module path leads.

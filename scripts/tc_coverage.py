@@ -41,6 +41,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 RECORD = re.compile(r"^debug: tc-(declined \w+|checked|compiled|left|refused|failed) (.+)$", re.MULTILINE)
+KEPT = re.compile(r"^debug: tc-kept (.+?): (.+)$", re.MULTILINE)
 CHECKED = "Checked"
 COMPILED = "Compiled"
 # The variants of `Declined` (compiler-rust/src/tc/mod.rs), in their order;
@@ -130,6 +131,15 @@ def answers(output, exclude=None):
         result = {unit: reason for unit, reason in result.items()
                   if not Path(unit).resolve().is_relative_to(exclude)}
     return result
+
+
+def kept(output, units):
+    """Why the units that are checked and not compiled were not, by reason. O(bytes)."""
+    reasons = {}
+    for unit, reason in KEPT.findall(output):
+        if units.get(unit) == CHECKED:
+            reasons.setdefault(reason, set()).add(unit)
+    return reasons
 
 
 def counts(units):
@@ -249,6 +259,8 @@ def main():
         checked = [unit for unit, reason in units.items() if reason in (CHECKED, COMPILED)]
         print(f"{label}: {len(checked)} of {len(units)} units checked, "
               f"{lines_of(checked)} of {lines_of(units)} lines; {len(compiled)} compiled")
+        for reason, why in sorted(kept(build.stdout + build.stderr, units).items()):
+            print(f"{label}: {len(why)} units, {lines_of(why)} lines checked and not compiled: {reason}")
         for unit in compiled:
             if unit.endswith(".res"):
                 for path in outputs(Path(project).resolve(), unit):
