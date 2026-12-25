@@ -1914,7 +1914,7 @@ impl Env {
     }
 
     pub(crate) fn module_path_requires_env_scoped_cache(&self, module_path: &Path) -> bool {
-        if module_path.head().is_persistent() {
+        if module_path.has_persistent_head() {
             return false;
         }
 
@@ -1935,8 +1935,9 @@ impl Env {
 
         let requires = self.with_current_local_module_aliases(|aliases| {
             aliases.iter().any(|(_, target_path)| {
-                let target_head = target_path.head();
-                self.has_module_ident(target_head)
+                target_path
+                    .head_opt()
+                    .is_some_and(|head| self.has_module_ident(head))
                     && Self::path_has_prefix(module_path, target_path)
             })
         });

@@ -503,6 +503,12 @@ impl Path {
         }
     }
 
+    /// Whether this path starts at a unit. A functor application does not:
+    /// it has no head of its own. One step per component.
+    pub fn has_persistent_head(&self) -> bool {
+        self.head_opt().is_some_and(Ident::is_persistent)
+    }
+
     /// Get the last component of this path.
     pub fn last_name(&self) -> Name {
         match self.view() {
