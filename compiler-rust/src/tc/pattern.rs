@@ -17,7 +17,8 @@ use super::walk::{ErrorKind, Scheme, UNUSED, Walker};
 use super::{Declined, Stop};
 use crate::parse_arena::{CoreTypeIdx, ParseArena, PatIdx};
 use crate::parser::ast::{
-    ClosedFlag, Constant, CoreTypeDesc, DictPatternEntry, PatternDesc, PatternRecordField, StringConst, StringLoc,
+    ClosedFlag, Constant, CoreTypeDesc, DictPatternEntry, PatternDesc, PatternRecordField,
+    StringConst, StringLoc,
 };
 use crate::types::decl::parse_ocaml_int_constant;
 

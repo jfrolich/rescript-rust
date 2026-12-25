@@ -4,8 +4,8 @@
 //! other units, translated one at a time. (R5b-2)
 
 use super::decl::{
-    Decls, EXN, MEMBER_ARGS_SHIFT, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_WARNS, MemberRow, NOT_LOCAL,
-    OPEN, RECORD, VARIANT,
+    Decls, EXN, MEMBER_ARGS_SHIFT, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_WARNS, MemberRow,
+    NOT_LOCAL, OPEN, RECORD, VARIANT,
 };
 use super::expand::{ALIAS, DATATYPE, ExpandMode, TypeTable};
 use super::foreign::{ForeignException, Named};

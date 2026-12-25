@@ -5,9 +5,7 @@ use super::decl_oracle::{
     Library, NewSide, Verdict, opening, todays_answer_opened, unit_of, without_positions,
 };
 use super::exhaust::check::Found;
-use super::member_oracle::{
-    self, Report, generate, generate_pair, report, shrink,
-};
+use super::member_oracle::{self, Report, generate, generate_pair, report, shrink};
 use super::scope::{ARMED_MATCH, ARMED_OPEN, Key, Warning, WarningKind};
 use super::steps;
 use super::unit::{Opens, Unit};
@@ -1550,7 +1548,10 @@ fn a_second_unit_agrees() {
     }
     println!("{pairs} pairs, {accepted} accepted, {differ} differ");
     assert_eq!(differ, 0);
-    assert!(pairs * 3 > count && accepted * 4 > pairs, "{pairs} {accepted}");
+    assert!(
+        pairs * 3 > count && accepted * 4 > pairs,
+        "{pairs} {accepted}"
+    );
 }
 
 /// Two types are one node only where OCaml makes one: the tail of a list and the
@@ -1813,7 +1814,10 @@ fn a_spread_record_has_the_name_of_its_source() {
         ("{...r, Again.S.x: 1}", "Again.S.r4"),
         ("{...r, Again.S.y: \"\"}", "Again.S.r4"),
         ("{...r, Shapes.x: 1}", "Shapes.r4"),
-        ("{...{Shapes.x: 1, y: r.y}, Again.S.x: 1, Again.S.y: \"\"}", "Shapes.r4"),
+        (
+            "{...{Shapes.x: 1, y: r.y}, Again.S.x: 1, Again.S.y: \"\"}",
+            "Shapes.r4",
+        ),
     ] {
         let text = format!("let f = (r: Shapes.r4) => {text}\n");
         for ways in WAYS {

@@ -591,7 +591,10 @@ fn published_exceptions_are_read_as_todays() {
     new.units.list = vec![("Dep".to_string(), Arc::new(segment))];
     for (reader, accepted) in [
         ("let a = [Dep.E({x: 1}), Dep.F({x: 2}), Dep.N]", true),
-        ("let f = g => try g() catch { | Dep.E(r) => r.x | Dep.N => 0 }", true),
+        (
+            "let f = g => try g() catch { | Dep.E(r) => r.x | Dep.N => 0 }",
+            true,
+        ),
         ("exception E = Dep.E\nlet a = E({x: 1})", true),
         ("let a = Dep.N(1)", false),
         ("let a = Dep.E(1)", false),

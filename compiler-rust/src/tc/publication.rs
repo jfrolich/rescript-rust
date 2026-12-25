@@ -25,7 +25,9 @@ use super::segment_writer::{Writer, push, tail};
 use super::unit::{Item, Unit, Worker, exported};
 use crate::ident::IdentFlags;
 use crate::parse_arena::{LocIdx, ParseArena};
-use crate::parser::ast::{Attribute, ExtensionConstructor, PrimitiveRepr, TypeDeclaration, TypeKind, ValueDescription};
+use crate::parser::ast::{
+    Attribute, ExtensionConstructor, PrimitiveRepr, TypeDeclaration, TypeKind, ValueDescription,
+};
 
 /// `Pdot`'s position when nobody says one (`nopos`, compiler/ml/path.ml). No
 /// path in a type needs one: two paths are the same without it (`Path.same`),

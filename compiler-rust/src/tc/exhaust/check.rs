@@ -118,12 +118,8 @@ pub trait Host: Types {
     fn is_on(&self, warning: On) -> bool;
     fn warn(&mut self, loc: u32, found: Found);
     /// `partial_pred` (compiler/ml/typecore.ml:1925).
-    fn possible(
-        &mut self,
-        pat: u32,
-        explode: u32,
-        mode: PossibleMode,
-    ) -> Result<Option<u32>, Stop>;
+    fn possible(&mut self, pat: u32, explode: u32, mode: PossibleMode)
+    -> Result<Option<u32>, Stop>;
     /// `Pattern_printer.print_pattern` of a counterexample.
     fn print(&mut self, pat: u32) -> String;
 }

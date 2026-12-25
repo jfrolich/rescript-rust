@@ -252,7 +252,11 @@ const CALLED: [(&str, &str, Does); 14] = [
         Does::Tail,
     ),
     ("twice", "let twice = x => (x, x)", Does::Twice),
-    ("before", "let before = (x, l) => list{x, ...l}", Does::Before),
+    (
+        "before",
+        "let before = (x, l) => list{x, ...l}",
+        Does::Before,
+    ),
     (
         "longer",
         "let longer = (l: numbers) => list{1, ...l}",
@@ -544,13 +548,9 @@ fn plain(ty: &Of) -> Of {
                 Of::Named(*row, from, all(args))
             }
         },
-        Of::Var(_)
-        | Of::Int
-        | Of::Text
-        | Of::Float
-        | Of::Bool
-        | Of::Identity
-        | Of::Exception => ty.clone(),
+        Of::Var(_) | Of::Int | Of::Text | Of::Float | Of::Bool | Of::Identity | Of::Exception => {
+            ty.clone()
+        }
     }
 }
 
@@ -568,13 +568,9 @@ fn from_first(ty: &Of) -> Of {
         Of::Gives(part) => Of::Gives(one(part)),
         Of::Named(row, From::Unit, args) => Of::Named(*row, From::First, all(args)),
         Of::Named(row, from, args) => Of::Named(*row, *from, all(args)),
-        Of::Var(_)
-        | Of::Int
-        | Of::Text
-        | Of::Float
-        | Of::Bool
-        | Of::Identity
-        | Of::Exception => ty.clone(),
+        Of::Var(_) | Of::Int | Of::Text | Of::Float | Of::Bool | Of::Identity | Of::Exception => {
+            ty.clone()
+        }
     }
 }
 
@@ -627,8 +623,14 @@ external unsafe_await: promise<'a> => 'a = \"%await\"
 /// runtime.
 pub(crate) fn whole_library() -> Library {
     let units = units();
-    let mut units = units.each_ref().map(|(name, text)| (*name, text.as_str())).to_vec();
-    units.splice(0..0, [("Pervasives", OPERATORS), ("Primitive_promise", PROMISES)]);
+    let mut units = units
+        .each_ref()
+        .map(|(name, text)| (*name, text.as_str()))
+        .to_vec();
+    units.splice(
+        0..0,
+        [("Pervasives", OPERATORS), ("Primitive_promise", PROMISES)],
+    );
     Library::new(&units)
 }
 
@@ -745,7 +747,9 @@ impl Maker {
             let meant = plain(ty);
             let mut names = Vec::new();
             for (row, declared) in DECLARED.iter().enumerate() {
-                if declared.head.contains('<') || !matches!(body_of(row, From::Library(0)), Body::Same(_)) {
+                if declared.head.contains('<')
+                    || !matches!(body_of(row, From::Library(0)), Body::Same(_))
+                {
                     continue;
                 }
                 let mut from: Vec<From> = self.ways.iter().map(|&way| From::Library(way)).collect();
@@ -830,7 +834,14 @@ impl Maker {
             parts.push(self.value(argument, depth));
         }
         let least = parts.len();
-        Some(tree(Expression, format!("{name}("), ", ", ")", least, parts))
+        Some(tree(
+            Expression,
+            format!("{name}("),
+            ", ",
+            ")",
+            least,
+            parts,
+        ))
     }
 
     /// A function whose types are written, or an external, or one that says nothing

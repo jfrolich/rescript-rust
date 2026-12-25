@@ -95,6 +95,8 @@ pub(crate) enum E {
 /// types of its own, of a module in it, abbreviations, a type shared with
 /// another item because that item gave it (`later`), and such a type in a generic
 /// one: in a list (`near`, `far`), a parameter (`hold`) and a result (`fetch`).
+/// Each of these has a cell of its own: of two values that name one cell, today's
+/// checker makes the shared part one node in `far(fetch)`, OCaml two.
 /// `Via` names them through aliases, and publishes types that do.
 pub(crate) const LIBRARY: [(&str, &str); 2] = [
     (
@@ -114,8 +116,10 @@ pub(crate) const LIBRARY: [(&str, &str); 2] = [
          let eq = (x, y) => pick(yes, x, y)\nlet two = (x, y) => x\n\
          let later = {at: Nil}\nlet given = later.at = One(shape)\n\
          let other = {at: Nil}\nlet near = x => (x, later)\nlet far = x => (x, other)\n\
-         let hold = (x, v) => {let _ = other.at = v; x}\n\
-         let fetch = x => {let _ = x; other}\nlet gave = other.at = One(yes)\n\
+         let gave = other.at = One(yes)\n\
+         let third = {at: Nil}\nlet hold = (x, v) => {let _ = third.at = v; x}\n\
+         let holds = third.at = One(yes)\nlet fourth = {at: Nil}\n\
+         let fetch = x => {let _ = x; fourth}\nlet fetched = fourth.at = One(yes)\n\
          let nested = x => put(put(x))\n\
          module Sub = {\n  type t = string\n  type s<'a> = array<('a, t)>\n\
          \x20 let text: t = \"s\"\n  let many: 'a => s<'a> = x => [(x, text)]\n\

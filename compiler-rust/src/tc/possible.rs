@@ -9,12 +9,13 @@
 //! too, and a [`Choice`] keeps the heads of both.
 
 use super::decl::{
-    MEMBER_ARGS_SHIFT, MEMBER_LITERAL, MEMBER_OPTIONAL, MEMBER_RESULT, MEMBER_WARNS, RECORD, VARIANT,
-    predefined_index, variable,
+    MEMBER_ARGS_SHIFT, MEMBER_LITERAL, MEMBER_OPTIONAL, MEMBER_RESULT, MEMBER_WARNS, RECORD,
+    VARIANT, predefined_index, variable,
 };
 use super::graph::{CONSTR, GENERIC, NONE, Speculation, TUPLE, Ty, VAR};
 use super::pattern::{
-    FIELD_OPTIONAL, LONG, Pat, PatConstant, PatKind, PossibleMode, REST, constant_index, constructor,
+    FIELD_OPTIONAL, LONG, Pat, PatConstant, PatKind, PossibleMode, REST, constant_index,
+    constructor,
 };
 use super::scope::WarningKind;
 use super::unify::Clash;

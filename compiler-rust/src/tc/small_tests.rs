@@ -1340,11 +1340,20 @@ fn small_constructs_in_a_recursive_binding_have_their_verdict() {
         ("let rec f = x => {while f(x) { () }; true}", true),
         ("let rec x = {while x { () }; true}", false),
         ("let rec x = {while true { let _ = x }; true}", true),
-        ("let rec x = {for i in 0 to 1 { let _ = x }; {next: None}}", true),
+        (
+            "let rec x = {for i in 0 to 1 { let _ = x }; {next: None}}",
+            true,
+        ),
         ("let rec x = {for i in x to 1 { () }; 1}", false),
         ("let rec x = {for i in 0 to x { () }; 1}", false),
-        ("let rec x = {for v of [x] { let _ = v }; {next: None}}", false),
-        ("let rec x = {for v of [1] { let _ = x }; {next: None}}", true),
+        (
+            "let rec x = {for v of [x] { let _ = v }; {next: None}}",
+            false,
+        ),
+        (
+            "let rec x = {for v of [1] { let _ = x }; {next: None}}",
+            true,
+        ),
         ("let rec x = while true { let _ = x }", true),
         ("let rec x = `a${x}`", false),
         ("let rec x = `a`", true),
@@ -1366,13 +1375,34 @@ fn small_constructs_in_a_recursive_binding_have_their_verdict() {
         ("let rec x = {exception E; {next: Some(x)}}", true),
         ("let rec x = {exception E; x}", false),
         ("let rec x = {exception E; {next: None}}", true),
-        ("let rec x = try {next: Some(x)} catch { | _ => {next: None} }", false),
-        ("let rec x = try {next: None} catch { | _ => {next: Some(x)} }", false),
-        ("let rec x = try {next: None} catch { | _ => {next: None} }", true),
-        ("let rec x = switch 1 { | 1 => {next: None} | _ => {next: None} | exception _ => {next: Some(x)} }", false),
-        ("let rec x = switch 1 { | _ => {next: None} | exception _ => x }", false),
-        ("let rec x = {let y = switch x { | {next} => next | exception _ => None }; {next: y}}", false),
-        ("let rec x = switch dict{\"a\": () => x} { | dict{\"a\": f} => f | _ => () => 1 }", false),
+        (
+            "let rec x = try {next: Some(x)} catch { | _ => {next: None} }",
+            false,
+        ),
+        (
+            "let rec x = try {next: None} catch { | _ => {next: Some(x)} }",
+            false,
+        ),
+        (
+            "let rec x = try {next: None} catch { | _ => {next: None} }",
+            true,
+        ),
+        (
+            "let rec x = switch 1 { | 1 => {next: None} | _ => {next: None} | exception _ => {next: Some(x)} }",
+            false,
+        ),
+        (
+            "let rec x = switch 1 { | _ => {next: None} | exception _ => x }",
+            false,
+        ),
+        (
+            "let rec x = {let y = switch x { | {next} => next | exception _ => None }; {next: y}}",
+            false,
+        ),
+        (
+            "let rec x = switch dict{\"a\": () => x} { | dict{\"a\": f} => f | _ => () => 1 }",
+            false,
+        ),
         ("let rec f = z => await f(z)", false),
         ("let rec f = async z => await f(z)", true),
         // What an `async` function gives is not approximated
@@ -1388,13 +1418,20 @@ fn small_constructs_in_a_recursive_binding_have_their_verdict() {
         ),
         ("let rec f = async z => f(z)", false),
         ("let rec x = {let y = async () => x; {next: None}}", true),
-        ("let rec f = z => {let _ = a; (z: int)} and a = [...[f]]", false),
-        ("let rec f = z => {let _ = a; (z: int)} and a = dict{\"k\": f}", false),
-        ("let rec f = z => {let _ = a; (z: int)} and a = try f catch { | _ => f }", false),
+        (
+            "let rec f = z => {let _ = a; (z: int)} and a = [...[f]]",
+            false,
+        ),
+        (
+            "let rec f = z => {let _ = a; (z: int)} and a = dict{\"k\": f}",
+            false,
+        ),
+        (
+            "let rec f = z => {let _ = a; (z: int)} and a = try f catch { | _ => f }",
+            false,
+        ),
     ] {
-        let text = format!(
-            "type rec t = {{next: option<t>}}\ntype n = {{name: string}}\n{text}"
-        );
+        let text = format!("type rec t = {{next: option<t>}}\ntype n = {{name: string}}\n{text}");
         for ways in WAYS {
             let new = new_values(&mut side, &text, ways);
             assert_eq!(new, old_values_in(&library.registry, &[], &text), "{text}");
