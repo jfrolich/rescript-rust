@@ -5342,7 +5342,7 @@ pub(crate) fn substitute_component_module_type_path(
         }
         _ => return None,
     };
-    if target.head().is_persistent() {
+    if target.has_persistent_head() {
         return Some(module_type.clone());
     }
     let mut module_type = module_type.clone();
@@ -5450,7 +5450,7 @@ impl ComponentSubst {
             }
             _ => return None,
         };
-        if target.head().is_persistent() {
+        if target.has_persistent_head() {
             return Some(module_type.clone());
         }
         let mut module_type = module_type.clone();
