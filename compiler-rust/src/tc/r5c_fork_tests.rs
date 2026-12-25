@@ -12,7 +12,10 @@ use super::decl_oracle::{
 use super::report_tests::{OLD, PROGRAMS, RAISED};
 use super::steps;
 use crate::cmi::persistent_env::ModuleRegistry;
-use crate::cmi::portable_types::PortableTypeDesc;
+use crate::cmi::portable_types::{
+    HashGraph, PortableSignature, PortableTypeDesc, PortableTypeEntry, SignatureRefMap,
+    remap_signature_refs, signature_fingerprint,
+};
 use crate::context::IdGenerator;
 use crate::driver::checker_probe::{compiled, last, read};
 use crate::driver::{
@@ -20,7 +23,9 @@ use crate::driver::{
     typecheck_interface_source_in_process,
 };
 use crate::js_ir::ModuleFormat;
+use crate::types::VariantLayoutRef;
 use crate::types::context::TypeContext;
+use crate::types::type_expr::TypeExprRef;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -36,14 +41,77 @@ struct Outcome {
     reads: BTreeSet<String>,
 }
 
-/// Compile a unit on one road; the error is the text a user sees. And whether a type it
-/// publishes is a `Tlink`.
+/// Every reference of a published graph, by index of its node.
+fn references(desc: &mut PortableTypeDesc) -> Vec<&mut usize> {
+    match desc {
+        PortableTypeDesc::Tvar(_) | PortableTypeDesc::Tunivar(_) | PortableTypeDesc::Tnil => {
+            Vec::new()
+        }
+        PortableTypeDesc::Tarrow { args, ret } => {
+            args.iter_mut().map(|arg| &mut arg.1).chain([ret]).collect()
+        }
+        PortableTypeDesc::Ttuple(args)
+        | PortableTypeDesc::Tconstr { args, .. }
+        | PortableTypeDesc::Tpackage { args, .. } => args.iter_mut().collect(),
+        PortableTypeDesc::Tlink(to) | PortableTypeDesc::Tsubst(to) => vec![to],
+        PortableTypeDesc::Tpoly { body, vars } => vars.iter_mut().chain([body]).collect(),
+        PortableTypeDesc::Tobject { .. }
+        | PortableTypeDesc::Tfield { .. }
+        | PortableTypeDesc::Tvariant(_) => unreachable!("the new checker types none"),
+    }
+}
+
+/// A node by the node its links lead to.
+struct Followed(Vec<usize>);
+
+impl SignatureRefMap for Followed {
+    fn ty(&self, r: TypeExprRef) -> TypeExprRef {
+        TypeExprRef::from_usize(self.0[r.index()])
+    }
+    fn layout(&self, r: VariantLayoutRef) -> VariantLayoutRef {
+        r
+    }
+}
+
+/// The fingerprint `published` has when every reference to a `Tlink` names what the link
+/// leads to, `None` without a link: the same nodes, shared as they were, in the order of
+/// their first visit.
+fn followed_fingerprint(mut published: PortableSignature, fingerprint: u64) -> Option<u64> {
+    let graph = &mut published.type_graph;
+    // What is computed here is the fingerprint of the unit.
+    let whole = signature_fingerprint(&HashGraph::of(graph), &published.ps_sig);
+    assert_eq!(whole, fingerprint);
+    let links = |entry: &PortableTypeEntry| matches!(entry.desc, PortableTypeDesc::Tlink(_));
+    if !graph.entries.iter().any(links) {
+        return None;
+    }
+    let ends = (0..graph.entries.len()).map(|mut at| {
+        while let PortableTypeDesc::Tlink(to) = graph.entries[at].desc {
+            at = to;
+        }
+        at
+    });
+    let ends = Followed(ends.collect());
+    for entry in &mut graph.entries {
+        for to in references(&mut entry.desc) {
+            *to = ends.0[*to];
+        }
+    }
+    remap_signature_refs(&mut published.ps_sig, &ends);
+    Some(signature_fingerprint(
+        &HashGraph::of(&published.type_graph),
+        &published.ps_sig,
+    ))
+}
+
+/// Compile a unit on one road; the error is the text a user sees. And
+/// [`followed_fingerprint`] of what it publishes.
 fn outcome(
     registry: &ModuleRegistry,
     options: &CompilerOptions,
     interface: bool,
     text: &str,
-) -> Result<(Outcome, bool), String> {
+) -> Result<(Outcome, Option<u64>), String> {
     let (unit, javascript, warnings, loaded, reads) = if interface {
         let done =
             typecheck_interface_source_in_process(text, "Case.resi", "Case", options, registry);
@@ -72,10 +140,8 @@ fn outcome(
     let unit = unit.expect("published");
     let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
     let segment = published_segment(&unit, &ctx)?;
-    let linked = unit.with_published_graph(&ctx, |published| {
-        let types = published.portable().type_graph.entries;
-        (types.iter()).any(|entry| matches!(entry.desc, PortableTypeDesc::Tlink(_)))
-    })?;
+    let published = unit.with_published_graph(&ctx, |published| published.portable())?;
+    let followed = followed_fingerprint(published, unit.fingerprint);
     let outcome = Outcome {
         signature: exact_signature(&segment),
         fingerprint: unit.fingerprint,
@@ -84,7 +150,7 @@ fn outcome(
         loaded,
         reads: reads.iter().map(|read| format!("{read:?}")).collect(),
     };
-    Ok((outcome, linked))
+    Ok((outcome, followed))
 }
 
 fn options(checker: CheckerChoice, opens: &[&str], warnings: &str) -> CompilerOptions {
@@ -98,42 +164,56 @@ fn options(checker: CheckerChoice, opens: &[&str], warnings: &str) -> CompilerOp
     }
 }
 
-/// The unit has one outcome on both roads. Whether the new one was taken.
+/// The road a unit offered to the new checker took. `Unlinked`: the new one, and its
+/// fingerprint is that of today's publication without the links.
+#[derive(Clone, Copy, PartialEq)]
+enum Road {
+    Old,
+    New,
+    Unlinked,
+}
+
+/// The unit has one outcome on both roads. Which was taken.
 fn compared(
     registry: &ModuleRegistry,
     opens: &[&str],
     warnings: &str,
     interface: bool,
     text: &str,
-) -> bool {
+) -> Road {
     let options = options(CheckerChoice::Old, opens, warnings);
     match both(registry, options, interface, text) {
-        Ok(taken) => taken,
+        Ok(road) => road,
         Err(difference) => panic!("{difference}"),
     }
 }
 
 /// The same, or what differs. The parameters of a type in an interface are links on
 /// today's road, which its fingerprint counts as nodes; the new road publishes none
-/// (decision 163). Such a unit is compared without its fingerprint.
+/// (decision 163). The fingerprint of such a unit is compared with the links followed.
 fn both(
     registry: &ModuleRegistry,
     mut options: CompilerOptions,
     interface: bool,
     text: &str,
-) -> Result<bool, String> {
+) -> Result<Road, String> {
     options.checker = CheckerChoice::Old;
     let mut old = outcome(registry, &options, interface, text);
     let _ = (compiled(), last());
     options.checker = CheckerChoice::New;
     let new = outcome(registry, &options, interface, text);
-    if let (Ok((old, true)), Ok((new, false))) = (&mut old, &new) {
-        assert!(interface, "{text}");
-        old.fingerprint = new.fingerprint;
+    let mut road = match compiled() {
+        true => Road::New,
+        false => Road::Old,
+    };
+    if let (Ok((old, Some(followed))), Ok((_, None))) = (&mut old, &new) {
+        assert!(interface && road == Road::New, "{text}");
+        old.fingerprint = *followed;
+        road = Road::Unlinked;
     }
     let (old, new) = (old.map(|old| old.0), new.map(|new| new.0));
     match old == new {
-        true => Ok(compiled()),
+        true => Ok(road),
         false => Err(format!("{text}\n--- old\n{old:#?}\n--- new\n{new:#?}")),
     }
 }
@@ -148,8 +228,8 @@ fn compile_as_todays(library: &Library, opens: &[&[&str]], texts: &[&str]) {
                 let mut options = options(CheckerChoice::Old, opens, "-a");
                 options.output_module_format = Some(format);
                 match both(&library.registry, options, false, text) {
-                    Ok(true) => {}
-                    Ok(false) => wrong.push(format!("{text}\n--- by the old road")),
+                    Ok(Road::New) => {}
+                    Ok(_) => wrong.push(format!("{text}\n--- by the old road")),
                     Err(difference) => wrong.push(difference),
                 }
             }
@@ -175,16 +255,23 @@ fn a_unit_of_declarations_compiles_as_todays() {
         ("rings", &generate_ring),
         ("signs", &generate_signs),
     ];
+    let mut all_unlinked = 0;
     for (class, make) in classes {
-        let taken = (0..200).filter(|&seed| {
+        let (mut taken, mut unlinked) = (0, 0);
+        for seed in 0..200 {
             let text = decl_oracle::source(&make(seed));
             let interface = seed % 2 == 1;
-            compared(&registry, &[], "-a", interface, &text)
-        });
-        let taken = taken.count();
-        println!("{class}: {taken} of 200 by the new road");
+            let road = compared(&registry, &[], "-a", interface, &text);
+            taken += usize::from(road != Road::Old);
+            unlinked += usize::from(road == Road::Unlinked);
+        }
+        println!("{class}: {taken} of 200 by the new road, {unlinked} with links followed");
         assert!(taken >= 20, "{class}: {taken}");
+        all_unlinked += unlinked;
     }
+    // Every other unit has exactly the fingerprint of today's.
+    println!("with links followed: {all_unlinked}");
+    assert!((250..=320).contains(&all_unlinked), "{all_unlinked}");
 }
 
 /// Externals, values of an interface, hidden values, types of other units through every
@@ -283,12 +370,15 @@ const OPERATORS: &str = "type ref<'a> = {mutable contents: 'a}\n\
                          external \\\"<\": ('a, 'a) => bool = \"%lessthan\"\n\
                          external \\\">\": ('a, 'a) => bool = \"%greaterthan\"";
 
-const INTERFACES: [&str; 5] = [
+const INTERFACES: [&str; 7] = [
     "let x: Low.t",
     "let x: int\nlet x: Low.M.u\nlet y: Mid.K.N.v<int>",
     "type t = A(Low.t)\nlet f: (~a: t, ~b: int=?) => Mid.L.t",
     "@deprecated(\"no\") let x: int\n@@doc(\"y\")",
     "type t\nlet x: t\nexternal e: t => 'a = \"%e\"",
+    // A node that is shared, beside one of the same text that is not.
+    "type t<'a> = {x: 'a}\nlet f: (array<Low.t> as 'b) => 'b\nlet g: array<Low.t> => array<Low.t>",
+    "type t<'a> = {x: 'a, y: ('a, array<int>)}\nlet f: ((t<int> as 'b), 'b) => array<'b>",
 ];
 
 #[test]
@@ -300,19 +390,22 @@ fn a_written_unit_compiles_as_todays() {
         ),
         ("Mid", "module L = Low\nmodule K = Low.M"),
     ]);
-    let mut old_road = Vec::new();
+    let (mut old_road, mut unlinked) = (Vec::new(), 0);
     let both = WRITTEN
         .iter()
         .flat_map(|text| [(false, text), (true, text)]);
     let units = both.chain(INTERFACES.iter().map(|text| (true, text)));
     for (interface, text) in units {
         for opens in [&[][..], &["Low"][..]] {
-            if !compared(&library.registry, opens, "-a", interface, text) {
-                old_road.push((interface, *text));
+            match compared(&library.registry, opens, "-a", interface, text) {
+                Road::Old => old_road.push((interface, *text)),
+                Road::New => {}
+                Road::Unlinked => unlinked += 1,
             }
         }
     }
-    println!("{old_road:#?}");
+    println!("{old_road:#?}\nwith links followed: {unlinked}");
+    assert!((8..=14).contains(&unlinked), "{unlinked}");
     // A repeated manifest is another slice's (`Declined::Reexport`).
     assert!(
         old_road.iter().all(|(_, text)| text.contains("= A")),
@@ -325,8 +418,8 @@ fn a_written_unit_compiles_as_todays() {
 fn a_unit_with_a_warning_takes_the_old_road() {
     let library = Library::new(&[("Old", OLD)]);
     for &(text, count) in PROGRAMS {
-        let taken = compared(&library.registry, &["Old"], RAISED, false, text);
-        assert!(count == 0 || !taken, "{text}");
+        let road = compared(&library.registry, &["Old"], RAISED, false, text);
+        assert!(count == 0 || road == Road::Old, "{text}");
     }
 }
 
@@ -342,7 +435,7 @@ fn a_unit_that_is_not_accepted_takes_the_old_road() {
         "external f: No.t = \"%a\"",
     ] {
         assert!(
-            !compared(&library.registry, &[], "-a", false, text),
+            compared(&library.registry, &[], "-a", false, text) == Road::Old,
             "{text}"
         );
     }

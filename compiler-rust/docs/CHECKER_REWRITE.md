@@ -16247,6 +16247,8 @@ offer_unit_to_checker
     One difference is known. Today's road publishes the parameters of a type in an interface
     as links (`Tlink`), and the fingerprint counts a link as a node. A segment has no links, so
     such an interface has another fingerprint on each road; the declarations are the same.
+    With its links followed, today's graph has the nodes, the sharing and the order of the
+    segment's: the fork test compares that fingerprint for these, the exact one for all others.
 
     *Sharing is part of the hash*, of closed nodes too: every node has its number at first
     visit, as `cmi/graph_hash.rs` has it (`sharing_is_hashed`). A reader can see it, in OCaml
