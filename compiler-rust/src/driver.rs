@@ -552,7 +552,7 @@ type CheckerAnswer<T> = std::result::Result<std::result::Result<T, crate::tc::St
 /// what stopped the bridge. Logged by name for `scripts/tc_coverage.py`.
 /// Under `Old` it is not called: that costs one load and one branch a unit.
 ///
-/// Under `New` a unit that `bridge::rows::has_tree` accepts gets its typed tree in a type
+/// Under `New` a unit of which `bridge::rows::missing` says `None` gets its typed tree in a type
 /// context of its own, put in `made`; nothing else does. The worker is free when this
 /// returns.
 #[cold]
@@ -595,11 +595,14 @@ where
                 let published = checked.publish(&checked_unit, deprecated);
                 return Accepted { published: Some(published), typed: None };
             }
-            let kept = unit.whole_tree.map(|reader| format!("{reader:?}")).or_else(|| {
-                (!rows::has_tree(checked, &checked_unit)).then(|| "a warning or a derived item".to_string())
-            });
-            if let Some(why) = kept {
-                log::debug!(target: "rescript_checker", "tc-kept {filename}: {why}");
+            if let Some(reader) = unit.whole_tree {
+                log::debug!(target: "rescript_checker", "tc-kept {filename}: {reader:?}");
+                return Accepted { published: None, typed: None };
+            }
+            if let Some(missing) = rows::missing(checked, &checked_unit) {
+                log::debug!(target: "rescript_checker", "tc-kept {filename}: {missing:?}");
+                #[cfg(test)]
+                checker_probe::set_kept(missing);
                 return Accepted { published: None, typed: None };
             }
             let type_ctx = made.get_or_init(|| attempt_type_context(unit, None));
@@ -636,6 +639,7 @@ where
 /// that a compile asks it and compares.
 #[cfg(test)]
 pub(crate) mod checker_probe {
+    use crate::tc::bridge::forms::Missing;
     use std::cell::RefCell;
     pub(crate) type Answer = Result<Result<(), crate::tc::Stop>, String>;
     thread_local! {
@@ -643,6 +647,7 @@ pub(crate) mod checker_probe {
         static NEXT: RefCell<Option<Answer>> = const { RefCell::new(None) };
         static READ: RefCell<Read> = const { RefCell::new((Vec::new(), Vec::new())) };
         static COMPILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static KEPT: std::cell::Cell<Option<Missing>> = const { std::cell::Cell::new(None) };
     }
 
     pub(super) fn pass<'a, T>(
@@ -677,6 +682,15 @@ pub(crate) mod checker_probe {
     /// [`Read`] of the last implementation compiled to JavaScript.
     pub(crate) fn read() -> Read {
         READ.take()
+    }
+
+    pub(super) fn set_kept(missing: Missing) {
+        KEPT.set(Some(missing));
+    }
+
+    /// Why the last unit the checker accepted was not compiled from its rows.
+    pub(crate) fn kept() -> Option<Missing> {
+        KEPT.take()
     }
 
     /// Whether the last unit was compiled from what the new checker made of it.

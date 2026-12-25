@@ -60,8 +60,6 @@ REASONS = [
     "Loop",
     "Raw",
     "Try",
-    "VariantExpression",
-    "ObjectExpression",
     "Coercion",
     "Newtype",
     "Pack",
