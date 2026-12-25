@@ -5186,6 +5186,11 @@ fn format_type_warnings(
 /// The source text an in-process compile reports diagnostics against. Like
 /// OCaml's code frames (location.ml), it is read back from the source file.
 fn read_in_process_source(filename: &str) -> String {
+    // A page has no file system: its files are in `wasm_vfs`.
+    #[cfg(target_arch = "wasm32")]
+    if let Some(content) = crate::wasm_vfs::read_file(filename) {
+        return content;
+    }
     std::fs::read(filename)
         .map(crate::source_text::latin1_bytes_to_string)
         .unwrap_or_default()
@@ -6837,6 +6842,14 @@ fn compile_source_to_js_with_options_inner(
             current_unit_name.as_deref(),
         )?;
     }
+    verify_typed_structure(
+        &tctx,
+        type_ctx,
+        parser.arena(),
+        &typed_structure,
+        &|| source,
+        filename,
+    )?;
 
     // OCaml compiler/ml/typemod.ml:1755-1758 reads the compiled interface
     // through Env.read_signature; persistent Env errors raised there abort
@@ -10256,6 +10269,50 @@ fn unit_id_generator() -> IdGenerator {
     IdGenerator::with_start_stamp(crate::ident::UNIT_STAMP_OFFSET + OCAML_NON_PREDEF_STAMP_START)
 }
 
+/// Run the checks of `crate::verify` on a type checked implementation and
+/// report what they find.
+/// Cost: O(1) for a unit that has no verify attribute and whose signatures
+/// required no effect of a value.
+fn verify_typed_structure<'s>(
+    tctx: &TypeCheckContext<'_>,
+    type_ctx: &TypeContext,
+    arena: &ParseArena,
+    typed_structure: &crate::types::typedtree::Structure,
+    source: &dyn Fn() -> &'s str,
+    filename: &str,
+) -> Result<()> {
+    use crate::verify::purity;
+    if !arena.has_verify_annotations() && !type_ctx.has_effect_obligations() {
+        return Ok(());
+    }
+    let obligations = type_ctx.take_effect_obligations();
+    let diagnostics = purity::check(
+        type_ctx,
+        &tctx.typed,
+        arena,
+        typed_structure,
+        &|_| false,
+        &obligations,
+    );
+    if diagnostics.is_empty() {
+        return Ok(());
+    }
+    if !arena.stores_locations() {
+        return Err(LocationRetry::Diagnostic.into());
+    }
+    let source = source();
+    let mut output = String::new();
+    for diagnostic in &diagnostics {
+        output.push_str(&format_compiler_error_report_from_location(
+            source,
+            filename,
+            &diagnostic.loc,
+            &diagnostic.message,
+        ));
+    }
+    Err(UserDiagnostic::new(output, 2).into())
+}
+
 /// A fresh type context with the stamp counter where OCaml's starts.
 /// Cost: one context allocation/setup per unit attempt.
 fn fresh_type_context() -> TypeContext {
@@ -11088,6 +11145,20 @@ fn compile_until_js(
                 return Err(prefix_diagnostic(&warnings, error));
             }
         }
+    }
+    if let Err(error) = verify_typed_structure(
+        &tctx,
+        type_ctx,
+        arena,
+        &typed_structure,
+        &source,
+        filename,
+    ) {
+        if error.is::<LocationRetry>() {
+            return Err(error);
+        }
+        let warnings = format_type_warnings_lazy(arena, &source, filename, &tctx.warnings);
+        return Err(prefix_diagnostic(&warnings, error));
     }
     // typemod.ml:1769-1776 forces the delayed usage checks before Lambda
     // translation, as the file compile does.
