@@ -93,7 +93,6 @@ impl Worker {
             && program.side_effect.is_none()
             && p.block.is_empty()
             && p.exports.is_empty()
-            && p.name_reservations.is_empty()
         {
             return Ok(empty(preamble(directives, options.header), source_map));
         }
