@@ -1258,7 +1258,8 @@ fn an_exported_function_is_not_spliced() {
 #[test]
 fn a_function_that_calls_itself_is_not_spliced_into_itself() {
     // `let rec f = p => ext(() => f(p))`, read once more outside: two uses.
-    // And read nowhere else: its one use is a tail call in its own body.
+    // And read nowhere else: its one use is a tail call in its own body, so it
+    // is dead, and OCaml drops it (`own` in `unused_recursive_functions.res`).
     for outside in [true, false] {
         let (text, spliced) = rule(|a| {
             let (f, p) = (id("f", 100), id("p", 101));
@@ -1272,7 +1273,7 @@ fn a_function_that_calls_itself_is_not_spliced_into_itself() {
             lambda(a, &[], body)
         });
         assert_eq!(spliced, 0, "{text}");
-        assert!(text.contains("f(p)"), "{text}");
+        assert_eq!(text.contains("f(p)"), outside, "{text}");
     }
 }
 
