@@ -550,7 +550,8 @@ fn a_bound_that_is_read_from_global_this_is_computed_once() {
             assert_eq!(b.range_of(&statement), Some((Some(5), kind)));
             assert_eq!(b.finish_of(&statement).is_some(), qualified);
             let text = text(&mut b, statement).unwrap();
-            assert_eq!(text.contains("v90 = globalThis.v2; v5 <= v90;"), qualified, "{text}");
+            // The seal writes the `globalThis.`, which this text has not seen.
+            assert_eq!(text.contains("v90 = v2; v5 <= v90;"), qualified, "{text}");
             assert_eq!(text.contains("v5 <= v2;"), !qualified, "{text}");
         }
     }
