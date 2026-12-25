@@ -17,6 +17,7 @@ use crate::binary_ast::derive::plan::{
 use crate::lambda::{Constant, Primitive, TagInfo};
 use crate::parse_arena::{Located, LocIdx};
 use crate::raw_lambda::matching::{CaseAction, PatArena, PatStore};
+use crate::types::predef::BaseType;
 use crate::types::decl::{ConstructorDescription, ConstructorKind, LabelDescription, ValueKind};
 use crate::types::typedtree::{EnvRef, Partial, Pattern, PatternDesc};
 use crate::ident::Ident;
@@ -162,7 +163,7 @@ impl<S: Steps> Lowering<'_, S> {
         // body (translcore.ml:1395-1409). A function the body applies to
         // the binding's parameter (`v => (v => e)(v)`) has the binding's
         // result type.
-        self.return_unit = conv.is_base_type_with_env(result, "unit", self.env);
+        self.return_unit = conv.is_base_type_with_env(result, BaseType::Unit, self.env);
         self.function(conv, param, body, self.loc)
     }
 
@@ -353,7 +354,7 @@ impl<S: Steps> Lowering<'_, S> {
                     ),
                     _ => {
                         let path = self.table.resolved(obligation).path();
-                        conv.translate_value_path_raw_in_env(self.env, &path, SrcLoc::from(loc))
+                        conv.translate_value_path_raw_in_env(self.env, &path)
                     }
                 };
                 (lam, None)
