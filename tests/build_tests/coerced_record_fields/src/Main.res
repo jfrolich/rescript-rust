@@ -39,6 +39,11 @@ let largeF = (Exported.large :> Exported.largeTurned).f
 let callLargeF = x => largeF(x)
 let largeG = (Exported.large :> Exported.largeTurned).g
 let callLargeG = (x, y) => largeG(x, y)
+// Read by position, without a name: `f` is at 1 in the type, second is `g`.
+external asPair: Exported.large => (option<int>, int => int) = "%identity"
+external second: (('a, 'b)) => 'b = "%field1"
+let atPosition = second(asPair(Exported.large))
+let callAtPosition = x => atPosition(x)
 // The inline record of a constructor.
 let inline = (x, y) => {
   let v: Exported.variant = A({a: x, b: y})

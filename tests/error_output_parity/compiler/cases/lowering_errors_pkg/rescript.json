@@ -1,0 +1,8 @@
+{
+  "name": "lowering-errors-pkg",
+  "sources": ["src"],
+  "package-specs": [
+    {"module": "esmodule", "in-source": false, "suffix": ".mjs"},
+    {"module": "commonjs", "in-source": false, "suffix": ".js"}
+  ]
+}
