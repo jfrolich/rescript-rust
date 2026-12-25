@@ -53,7 +53,7 @@ impl Shape {
             Shape::Sparse => {
                 let mut tag = TagInfo::record(fields, MutableFlag::Immutable);
                 let TagInfo::Record(record) = &mut tag else { unreachable!() };
-                record.sparse = Some(crate::lambda::lam_tag_info::SparseFields { count: 4, positions: self.written(count).iter().map(|&at| at as u32).collect(), list: 1 });
+                record.sparse = Some(crate::lambda::lam_tag_info::SparseFields::for_test(4, self.written(count).iter().map(|&at| at as u32).collect()));
                 tag
             }
             Shape::Module => TagInfo::module(fields.into_iter().map(|(field, _)| field).collect()),
@@ -79,7 +79,7 @@ impl Shape {
             Shape::Constructor => FieldDbgInfo::Variant,
             Shape::Record | Shape::Sparse => FieldDbgInfo::Record { name },
             Shape::Module => FieldDbgInfo::Module { name },
-            Shape::Inlined => FieldDbgInfo::RecordInline { name },
+            Shape::Inlined => FieldDbgInfo::RecordInline { name, constructor: crate::lambda::lam_compat::ArmConstructor::UNKNOWN },
         };
         a.prim_raw(Primitive::Pfield(index as i32, field), &[block], LamLoc::NONE)
     }

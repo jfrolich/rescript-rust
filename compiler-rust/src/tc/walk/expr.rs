@@ -4,24 +4,28 @@ use super::super::decl::{predefined_index, variable};
 use super::super::exhaust::Case;
 use super::super::expand::ExpandMode;
 use super::super::foreign::Origin;
-use super::super::graph::{ARROW, CONSTR, NONE, Node, Param, Ty};
+use super::super::graph::{ARROW, CONSTR, NONE, Node, Param, Ty, VAR};
 use super::super::name_table::Name;
 use super::super::names::PathErrorKind;
-use super::super::pattern::literal;
-use super::super::scope::{Binder, Key, Namespace, RECURSIVE, ResolvedKind};
+use super::super::pattern::{constructor, is_var, literal};
+use super::super::scope::{Binder, BinderKind, Key, Namespace, RECURSIVE, ResolvedKind};
 use super::super::{Declined, Stop};
 use super::typetexp::AnnotState;
 use super::{
     ErrorKind, Flow, FrameKind, JSX_COMPONENT, NONEXPANSIVE, Scheme, Typed, UNUSED, Walk, Walker,
     rules,
 };
-use crate::parse_arena::{CoreTypeIdx, ExprIdx, LidentIdx};
-use crate::parser::ast::{Constant, ExpressionDesc, Loc, PexpFun};
+use crate::parse_arena::{CoreTypeIdx, ExprIdx, LidentIdx, PatIdx};
+use crate::parser::ast::{Constant, ExpressionDesc, FunParam, Loc, PexpFun};
 use crate::parser::longident::Longident;
 use crate::parser::parsetree_viewer::boolean_match_arms;
 
 const BOOL: u32 = predefined_index("bool");
-const UNIT: u32 = predefined_index("unit");
+pub(super) const UNIT: u32 = predefined_index("unit");
+const OPTION: u32 = predefined_index("option");
+
+/// The slots of a function's frame before the types of its parameters.
+const PARAMETERS: usize = 2;
 
 impl<'a> Walker<'a> {
     /// `Pexp_ident` (compiler/ml/typecore.ml:2633-2683): the value found, its
@@ -337,15 +341,17 @@ impl<'a> Walker<'a> {
         self.result(frame.node, frame.walk, Typed { ty, flags }, NONE)
     }
 
-    /// `type_function` (compiler/ml/typecore.ml:3888-4250) for parameters
-    /// without label and default.
+    /// `type_function` (compiler/ml/typecore.ml:3888-4250).
     ///
-    /// Slots: the arrow the expected type was committed to ([`NONE`] when none
-    /// is expected), then the type of each parameter. The body is typed in one
+    /// Slots: the arrow the expected type was committed to and its result
+    /// ([`NONE`] both when none is expected), then the type of each parameter; while
+    /// a default is typed, those of [`Walker::open_default`] above them. State 0 is
+    /// the body, `n` the default of parameter `n - 1`. The body is typed in one
     /// scope with the parameters, against the arrow's result.
     ///
-    /// Cost: [`Walker::commit_function`] or one variable a parameter; 3 steps a
-    /// parameter (its pattern, its binder, bound), [`Walker::parameter`].
+    /// Cost: [`Walker::commit_function`] or the types of the parameters; 3 steps a
+    /// parameter (its pattern, its binder, bound), [`Walker::parameter`] or
+    /// [`Walker::open_default`].
     pub(super) fn enter_function(
         &mut self,
         node: ExprIdx,
@@ -362,94 +368,189 @@ impl<'a> Walker<'a> {
         // Owned, and so allocated, for a function the parser did not group: the
         // `_` of a call, or a tree read back from a ppx.
         let params = arena.nary_fun_params(fun);
-        for param in params.iter() {
-            if !param.p_lbl.is_nolabel() {
-                return Err(Stop::Declined(Declined::Labels));
-            }
-            if param.p_default.is_some() {
-                return Err(Stop::Declined(Declined::Expression));
-            }
-        }
         self.push_frame(node, FrameKind::Function, walk);
-        let first = self.w.values.len() + 1;
-        let result = if walk.expected.0 == NONE {
-            self.w.values.push(NONE);
-            for _ in params.iter() {
-                let ty = variable(&mut self.annot.c.g);
-                self.w.values.push(ty.0);
-            }
-            Ty(NONE)
+        if walk.expected.0 == NONE {
+            self.w.values.extend_from_slice(&[NONE, NONE]);
+            self.parameter_types(&params);
         } else {
-            self.commit_function(node, walk.expected, params.len() as u32)?
-        };
+            self.commit_function(node, walk.expected, &params)?;
+        }
         self.annot.scopes.enter();
-        for (at, param) in params.iter().enumerate() {
-            let ty = Ty(self.w.values[first + at]);
+        self.parameters(fun, &params, 0)
+    }
+
+    /// The parameters from `first` on, each in the scope of those before it
+    /// (4041-4180), up to one with a default, whose expression is the next child,
+    /// or all, and then the body is.
+    fn parameters(
+        &mut self,
+        fun: &'a PexpFun,
+        params: &[FunParam],
+        first: usize,
+    ) -> Result<Flow, Stop> {
+        let frame = self.w.frames.len() - 1;
+        let open = self.w.frames[frame];
+        let base = open.base as usize;
+        for (at, param) in params.iter().enumerate().skip(first) {
+            let ty = Ty(self.w.values[base + PARAMETERS + at]);
+            if let Some(default) = param.p_default {
+                self.w.frames[frame].state = at as u32 + 1;
+                let ty = self.open_default(param.p_pat, default, ty)?;
+                return Ok(self.child(default, open.walk.expect(ty)));
+            }
+            // The pattern has an `option` of its own around the same part (4003), which
+            // the published type of a function that returns it shows.
+            let ty = if param.p_lbl.is_optional() {
+                let ty = self.instance_of(ty);
+                let part = self.option_part(open.node, ty)?;
+                constructor(&mut self.annot.c.g, OPTION, &[part])
+            } else {
+                ty
+            };
             let mark = self.w.variables.len() as u32;
             self.parameter(param.p_pat, ty)?;
             self.arm_variables(mark);
             self.bind_variables(mark);
         }
-        Ok(self.child(arena.nary_fun_body(fun), walk.expect(result)))
+        self.w.frames[frame].state = 0;
+        let result = Ty(self.w.values[base + 1]);
+        Ok(self.child(
+            self.annot.arena.nary_fun_body(fun),
+            open.walk.expect(result),
+        ))
     }
 
-    /// The expected type of a function with `arity` parameters, committed to an
-    /// arrow of that shape (compiler/ml/typecore.ml:3949-3990): its slots are
-    /// pushed, its result is returned. A label where the function has none is
-    /// `Stop::Error` (`Abstract_wrong_label`), and so is another shape.
+    /// The pattern of a parameter of type `ty` with a `default`, and the type
+    /// expected of the default. OCaml types
+    ///
+    /// ```text
+    /// let pattern = switch opt { | Some(sth) => sth | None => default }
+    /// ```
+    ///
+    /// with `opt` the parameter (3899-3947, 4087-4097). No node of it is written:
+    /// `Some(sth)` cannot fail, and neither name can be found. What is left is
+    /// the type of `sth` unified with that of the pattern, at the default, and
+    /// the levels of the `let`. The pattern's variables warn as parameters do.
+    ///
+    /// Slots pushed: those of `Walker::open_bindings` for one binding. Cost:
+    /// [`Walker::pattern`] and one unification.
+    fn open_default(&mut self, pattern: PatIdx, default: ExprIdx, ty: Ty) -> Result<Ty, Stop> {
+        let ty = self.instance_of(ty);
+        let given = self.option_part(default, ty)?;
+        self.annot.c.g.begin_def();
+        self.begin_patterns();
+        let mark = self.w.variables.len() as u32;
+        let pool = self.w.pats.rows.len() as u32;
+        // The variable OCaml makes for a pattern that is one is bound to `given`.
+        let simple = is_var(self.annot.arena, pattern);
+        let expected = if simple { given } else { Ty(NONE) };
+        let pat = self.pattern(pattern, expected, BinderKind::Let)?;
+        let forced = self.annot.force();
+        self.annotated(forced)?;
+        self.arm_binding(mark);
+        for binder in &self.w.variables[mark as usize..] {
+            self.annot.scopes.binders.kind[binder.0 as usize] = BinderKind::Variable;
+        }
+        self.w.values.extend_from_slice(&[mark, pool, pat]);
+        let ty = self.w.pats.rows[pat as usize].ty;
+        if !simple {
+            self.unify_exp(default, given, ty)?;
+        }
+        Ok(ty)
+    }
+
+    /// The types of new parameters, pushed as slots: a variable, or an `option` of
+    /// one (3991-4001). O(parameters), no step.
+    fn parameter_types(&mut self, params: &[FunParam]) {
+        for param in params {
+            let g = &mut self.annot.c.g;
+            let mut ty = variable(g);
+            if param.p_lbl.is_optional() {
+                ty = constructor(g, OPTION, &[ty]);
+            }
+            self.w.values.push(ty.0);
+        }
+    }
+
+    /// The expected type of a function, committed to an arrow with its parameters
+    /// (compiler/ml/typecore.ml:3949-4001): its slots are pushed. Another label
+    /// than the expected one is `Stop::Error` (`Abstract_wrong_label`), and so is
+    /// another shape.
     ///
     /// OCaml unifies a new arrow of new variables with it. When it is an arrow
-    /// of the arity, that only lowers its parts to the current level, and they
+    /// with these labels, that only lowers its parts to the current level, and they
     /// are taken as they are. Cost: one head expansion and the lowering, or
-    /// `arity + 2` nodes and one unification; no step of its own.
-    fn commit_function(&mut self, owner: ExprIdx, expected: Ty, arity: u32) -> Result<Ty, Stop> {
+    /// `parameters + 2` nodes and one unification; one name a label; no step of its
+    /// own.
+    fn commit_function(
+        &mut self,
+        owner: ExprIdx,
+        expected: Ty,
+        params: &[FunParam],
+    ) -> Result<(), Stop> {
         let head = self
             .annot
             .c
             .expand_head(expected, ExpandMode::Safe)
             .map_err(|_clash| self.clash(owner))?;
         let node = self.annot.c.g.nodes[head.0 as usize];
-        let shape = ARROW | arity << 8;
+        let shape = ARROW | (params.len() as u32) << 8;
         if node.head == shape {
             let first = node.b as usize;
-            let params = first..first + arity as usize;
-            let labels = &self.annot.c.g.params[params.clone()];
-            if let Some(at) = labels.iter().position(|param| param.label != NONE) {
-                let loc = self.location(owner);
-                return Err(self.refuse(ErrorKind::AbstractWrongLabel, loc, at as u32));
+            for (at, param) in params.iter().enumerate() {
+                let label = self.annot.label(&param.p_lbl).0;
+                if self.annot.c.g.params[first + at].label != label {
+                    let loc = self.location(owner);
+                    return Err(self.refuse(ErrorKind::AbstractWrongLabel, loc, at as u32));
+                }
             }
             self.lower(owner, expected)?;
             self.lower(owner, head)?;
-            self.w.values.push(head.0);
-            for at in params {
-                self.w.values.push(self.annot.c.g.params[at].ty.0);
+            self.w.values.extend_from_slice(&[head.0, node.a]);
+            for (at, param) in params.iter().enumerate() {
+                let ty = self.annot.c.g.params[first + at].ty;
+                if param.p_lbl.is_optional() {
+                    self.make_option(owner, ty)?;
+                }
+                self.w.values.push(ty.0);
             }
-            return Ok(Ty(node.a));
+            return Ok(());
         }
         let slot = self.w.values.len();
-        self.w.values.push(NONE);
-        for _ in 0..arity {
-            let ty = variable(&mut self.annot.c.g);
-            self.w.values.push(ty.0);
-        }
+        self.w.values.extend_from_slice(&[NONE, NONE]);
+        self.parameter_types(params);
         let result = variable(&mut self.annot.c.g);
-        let arrow = self.arrow(slot + 1, result);
+        let arrow = self.arrow(params, slot + PARAMETERS, result);
         self.w.values[slot] = arrow.0;
-        self.unify_exp(owner, arrow, expected)?;
-        Ok(result)
+        self.w.values[slot + 1] = result.0;
+        self.unify_exp(owner, arrow, expected)
     }
 
-    /// A new arrow at the current level whose parameters, without labels, are
-    /// the values from slot `first` on. O(parameters), no step.
-    pub(super) fn arrow(&mut self, first: usize, result: Ty) -> Ty {
+    /// The type of an optional parameter is an `option`: one that a call
+    /// `f(~a=?x)` of an unknown function made is still a variable. O(1), or one
+    /// unification.
+    fn make_option(&mut self, owner: ExprIdx, ty: Ty) -> Result<(), Stop> {
+        let ty = self.annot.c.g.repr(ty);
+        if self.annot.c.g.nodes[ty.0 as usize].tag() != VAR {
+            return Ok(());
+        }
         let g = &mut self.annot.c.g;
-        let b = g.params.len() as u32;
-        let params = &self.w.values[first..];
-        g.params.extend(params.iter().map(|&ty| Param {
-            ty: Ty(ty),
-            label: NONE,
-            loc: NONE,
-        }));
+        let part = variable(g);
+        let option = constructor(g, OPTION, &[part]);
+        self.unify_exp(owner, ty, option)
+    }
+
+    /// A new arrow at the current level with the labels of `params`, whose types
+    /// are the values from slot `first` on. O(parameters) and one name a label, no
+    /// step.
+    fn arrow(&mut self, params: &[FunParam], first: usize, result: Ty) -> Ty {
+        let b = self.annot.c.g.params.len() as u32;
+        for (at, param) in params.iter().enumerate() {
+            let (label, loc) = self.annot.label(&param.p_lbl);
+            let ty = Ty(self.w.values[first + at]);
+            self.annot.c.g.params.push(Param { ty, label, loc });
+        }
+        let g = &mut self.annot.c.g;
         let level = g.level;
         g.push(Node {
             head: ARROW | (params.len() as u32) << 8,
@@ -460,16 +561,18 @@ impl<'a> Walker<'a> {
     }
 
     /// The checks of the parameters that are no variables, each a match of one
-    /// case (4205-4240), after the body. `types` is the slot of the first one's
-    /// type. 1 step a parameter and [`Walker::check_cases`].
-    fn check_parameters(&mut self, node: ExprIdx, types: usize) -> Result<(), Stop> {
-        let arena = self.annot.arena;
-        let ExpressionDesc::Pexp_fun(fun) = &arena.get_expanded_expr(node).pexp_desc else {
-            unreachable!("the frame of a function");
-        };
-        for (at, param) in arena.nary_fun_params(fun).iter().enumerate() {
+    /// case (4205-4240), after the body. One with a default is the variable of its
+    /// option. `types` is the slot of the first one's type. 1 step a parameter and
+    /// [`Walker::check_cases`].
+    fn check_parameters(
+        &mut self,
+        node: ExprIdx,
+        params: &[FunParam],
+        types: usize,
+    ) -> Result<(), Stop> {
+        for (at, param) in params.iter().enumerate() {
             let pat = self.w.rows.pats[param.p_pat.0 as usize].pat;
-            if self.matches_all(pat) {
+            if param.p_default.is_some() || self.matches_all(pat) {
                 continue;
             }
             let first = self.w.cases.len() as u32;
@@ -484,16 +587,31 @@ impl<'a> Walker<'a> {
         Ok(())
     }
 
-    /// The body is typed: the parameters go out of scope, and the function's
-    /// type is the arrow it was committed to, or a new one. A function does
-    /// nothing when it is made (compiler/ml/typecore.ml:2050).
-    pub(super) fn resume_function(&mut self, body: Typed) -> Result<Flow, Stop> {
-        self.leave_scope();
+    /// A default is typed: the end of its `let`, and its pattern is in scope for the
+    /// parameters after it. Or the body is: the parameters go out of scope, and
+    /// the function's type is the arrow it was committed to, or a new one. A
+    /// function does nothing when it is made (compiler/ml/typecore.ml:2050).
+    pub(super) fn resume_function(&mut self, child: Typed) -> Result<Flow, Stop> {
         let frame = *self.w.frames.last().expect("the frame resumed");
+        let arena = self.annot.arena;
+        let ExpressionDesc::Pexp_fun(fun) = &arena.get_expanded_expr(frame.node).pexp_desc else {
+            unreachable!("the frame of a function");
+        };
+        let params = arena.nary_fun_params(fun);
         let base = frame.base as usize;
-        self.check_parameters(frame.node, base + 1)?;
+        let types = base + PARAMETERS;
+        if frame.state != 0 {
+            let slots = types + params.len();
+            let mark = self.w.values[slots];
+            self.close_binding(slots, child)?;
+            self.w.values.truncate(slots);
+            self.bind_variables(mark);
+            return self.parameters(fun, &params, frame.state as usize);
+        }
+        self.leave_scope();
+        self.check_parameters(frame.node, &params, types)?;
         let ty = match self.w.values[base] {
-            NONE => self.arrow(base + 1, body.ty),
+            NONE => self.arrow(&params, types, child.ty),
             arrow => Ty(arrow),
         };
         self.pop_frame();
