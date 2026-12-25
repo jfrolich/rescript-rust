@@ -7933,7 +7933,16 @@ fn subst_with_memo(
     let mut unify_state = UnifyState::for_expansion(env);
     let unified = unify_var(ctx, &mut unify_state, body0, fresh_body)
         // 7. Unify params with args (OCaml: List.iter2 (!unify' env) params' args)
-        .and_then(|()| unify_params(ctx, &mut unify_state, &fresh_params, args, clash));
+        .and_then(|()| {
+            unify_params(
+                ctx,
+                &mut unify_state,
+                &fresh_params,
+                args,
+                (ty, fresh_body),
+                clash,
+            )
+        });
 
     // 8. Restore typing level after all substitutions/unifications.
     ctx.set_current_level(old_level);
@@ -7961,21 +7970,51 @@ pub(crate) enum Clash {
 }
 
 /// The parameters of an instance of an abbreviation, each unified with its
-/// argument in order. 1 `unify_var` a parameter.
+/// argument in order. `expansion` is the abbreviation's use and the instance
+/// of its body. 1 `unify_var` a parameter.
 fn unify_params(
     ctx: &TypeContext,
     state: &mut UnifyState,
     params: &[TypeExprRef],
     args: crate::types::type_expr::TypeSlice<'_>,
+    expansion: (TypeExprRef, TypeExprRef),
     clash: Clash,
 ) -> TypeResult<()> {
     for (at, (&param, arg)) in params.iter().zip(args.iter()).enumerate() {
         if !btype::is_tvar(ctx, ctx.repr(param)) {
-            return unify_constrained_params(ctx, state, &params[at..], args, clash);
+            return unify_constrained_params(ctx, state, (params, at), args, expansion, clash);
         }
         unify_var(ctx, state, param, arg)?;
     }
     Ok(())
+}
+
+/// `Datarepr.set_row_name` (datarepr.ml:299-309), which names the variant an
+/// abbreviation of a module's components is for, where it shows: when a
+/// constraint makes a parameter that variant (`type c<'a> = 'a constraint
+/// 'a = [#a]`). `variant` is then one of `params`, an instance of the
+/// parameters, and an argument unified with it prints as the abbreviation
+/// `path`. Anywhere else the abbreviation is a constructor and prints by its
+/// own path. A type of the scope has no name for its variant, as in OCaml.
+///
+/// Cost: O(parameters).
+pub(crate) fn name_constrained_variant(
+    ctx: &TypeContext,
+    path: &Path,
+    variant: TypeExprRef,
+    params: &[TypeExprRef],
+) {
+    let variant = ctx.repr(variant);
+    let TypeDesc::Tvariant(row) = ctx.get_desc(variant).into_desc() else {
+        return;
+    };
+    let row = ctx.row_desc(row);
+    if !matches!(path.view(), PathView::Pdot(..)) || !btype::static_row(ctx, &row) {
+        return;
+    }
+    let mut row = btype::row_repr(ctx, &row);
+    row.row_name = Some((*path, params.to_vec()));
+    ctx.set_desc(variant, TypeDesc::Tvariant(ctx.new_row_desc(row)));
 }
 
 /// The parameters of an abbreviation from the first that is no variable on,
@@ -7989,13 +8028,19 @@ fn unify_params(
 fn unify_constrained_params(
     ctx: &TypeContext,
     state: &mut UnifyState,
-    params: &[TypeExprRef],
+    (all, first): (&[TypeExprRef], usize),
     args: crate::types::type_expr::TypeSlice<'_>,
+    expansion: (TypeExprRef, TypeExprRef),
     clash: Clash,
 ) -> TypeResult<()> {
     let snapshot = (clash == Clash::Undo).then(|| ctx.snapshot_type_state());
-    let first = args.len() - params.len();
-    let unified = params
+    let (ty, body) = expansion;
+    if all.iter().any(|&param| ctx.repr(param) == ctx.repr(body))
+        && let TypeDesc::Tconstr { path, .. } = ctx.get_desc(ctx.repr(ty)).into_desc()
+    {
+        name_constrained_variant(ctx, &path, body, all);
+    }
+    let unified = all[first..]
         .iter()
         .zip(args.iter().skip(first))
         .try_for_each(|(&param, arg)| unify_var(ctx, state, param, arg));

@@ -3388,7 +3388,16 @@ fn transl_type_aux(
             // typetexp.ml:373 `instance_list decl.type_params`, typetexp's
             // `Ctype.instance_list Env.empty` (typetexp.ml:61): no instance set.
             let params = crate::types::ctype::instance_list(ctx, &decl.type_params);
-            name_constrained_variant(ctx, &path, &decl, &params);
+            if let Some(manifest) = decl.type_manifest
+                && let manifest = ctx.repr(manifest)
+                && matches!(&*ctx.borrow_desc(manifest), TypeDesc::Tvariant(_))
+                && let Some(at) = decl
+                    .type_params
+                    .iter()
+                    .position(|&param| ctx.repr(param) == manifest)
+            {
+                crate::types::ctype::name_constrained_variant(ctx, &path, params[at], &params);
+            }
             for ((param_ty, arg_ty), arg) in
                 params.iter().zip(arg_refs.iter()).zip(parsed_args.iter())
             {
@@ -24417,43 +24426,6 @@ fn force_constructor_disambiguate_by_type_compare(
         pers_env,
         ctx,
     );
-}
-
-/// `Datarepr.set_row_name` (datarepr.ml:299-309), which names the variant an
-/// abbreviation of a module's components is for, where it shows: in an
-/// instance `params` of the parameters of `decl`, when a constraint makes one
-/// of them that variant (`type c<'a> = 'a constraint 'a = [#a]`). An argument
-/// unified with it then prints as the abbreviation. Anywhere else the
-/// abbreviation is a constructor and prints by its own path.
-///
-/// Cost: O(1) unless the manifest is a variant, then O(parameters).
-fn name_constrained_variant(
-    ctx: &crate::types::context::TypeContext,
-    path: &Path,
-    decl: &crate::types::TypeDeclaration,
-    params: &[TypeExprRef],
-) {
-    let (Some(manifest), PathView::Pdot(..)) = (decl.type_manifest, path.view()) else {
-        return;
-    };
-    let manifest = ctx.repr(manifest);
-    if !matches!(&*ctx.borrow_desc(manifest), TypeDesc::Tvariant(_)) {
-        return;
-    }
-    let Some(at) = (decl.type_params.iter()).position(|&param| ctx.repr(param) == manifest) else {
-        return;
-    };
-    let variant = ctx.repr(params[at]);
-    let TypeDesc::Tvariant(row) = *ctx.get_desc(variant) else {
-        return;
-    };
-    let row = ctx.row_desc(row);
-    if !crate::types::btype::static_row(ctx, &row) {
-        return;
-    }
-    let mut row = crate::types::btype::row_repr(ctx, &row);
-    row.row_name = Some((*path, params.to_vec()));
-    ctx.set_desc(variant, TypeDesc::Tvariant(ctx.new_row_desc(row)));
 }
 
 fn constructor_result_path(
