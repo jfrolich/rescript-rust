@@ -104,17 +104,16 @@ fn type_cannot_contain_undefined_rec(
                                               case: Option<
                             &crate::types::VariantConstructorCase,
                         >| {
-                            let has_undefined = matches!(
-                                case,
-                                Some(crate::types::VariantConstructorCase::Constant(
-                                    crate::types::VariantTag {
-                                        literal: crate::types::VariantLiteralTag::Undefined,
-                                        ..
-                                    }
-                                ))
-                            ) || case.is_none()
-                                && cd.cd_runtime_tag
-                                    == Some(crate::types::VariantLiteralTag::Undefined);
+                            use crate::types::{VariantConstructorCase, VariantLiteralTag};
+                            // The literal of a constructor with a payload counts too.
+                            let literal = match case {
+                                Some(VariantConstructorCase::Constant(tag)) => Some(&tag.literal),
+                                Some(VariantConstructorCase::Block(block)) => {
+                                    Some(&block.tag().literal)
+                                }
+                                None => cd.cd_runtime_tag.as_ref(),
+                            };
+                            let has_undefined = literal == Some(&VariantLiteralTag::Undefined);
                             let untagged = matches!(
                                 case,
                                 Some(crate::types::VariantConstructorCase::Block(
