@@ -1,0 +1,1 @@
+- Compile the body of a recursive function once when its self call is left of `&& false` or `|| true`. Its loop labels are numbered as before, and compile time no longer doubles with every such function inside another.

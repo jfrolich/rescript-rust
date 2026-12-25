@@ -7,7 +7,7 @@
 //! one reformat, and the opt-in printer's of the JS IR (`emit/build.rs`); its
 //! flags, kinds and operands must be those of the rows. No expected text is
 //! written down.
-use super::super::builder::tests::{mode, statements::print_program};
+use super::super::builder::tests::{mode, statements::{print_program, written}};
 use super::super::builder::{Below, Reference, S, var};
 use super::*;
 use crate::bir::j::plain;
@@ -557,7 +557,7 @@ fn text<'a>(b: &mut Builder<'a>, statement: S<'a>) -> String {
     let mark = b.stage_mark();
     b.stage(statement);
     let list = b.list(mark);
-    let body = b.statements_of(list);
+    let body = written(b, list);
     print_program(b, body, 10)
 }
 

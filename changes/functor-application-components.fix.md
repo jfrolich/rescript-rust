@@ -1,3 +1,3 @@
-- Type checker: the types of a module inside a functor's result (`module N = F(Arg)`, then `N.J.c`
-  where `J` is an alias in `F`) no longer stop the compiler, and those of a functor with two
-  arguments are found.
+- Type checker: a module alias inside a functor's result (`module A = Id(X)`, then `A.Y` where `Y` is
+  an alias in `Id`) no longer stops the compiler, and the types of a functor with two arguments are
+  found.
