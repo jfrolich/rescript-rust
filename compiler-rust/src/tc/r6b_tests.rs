@@ -10,7 +10,9 @@ use super::decl_oracle::*;
 use super::member_oracle::shrink;
 use super::member_tests::{Answer, Both, place};
 use super::r5a3_tests::linear;
+use super::exhaust::check::OnSet;
 use super::r6b_oracle::generate;
+use super::scope::WarningKind;
 use super::steps;
 use super::walk::ErrorKind;
 use super::walk_oracle::{WAYS, Ways, new_values, old_values};
@@ -732,19 +734,42 @@ fn generated_matches_agree() {
 }
 
 /// Leave the generated units in the directory `TC_UNITS`, with today's answer to
-/// each, for a run of OCaml over them.
+/// each, the new checker's and its warnings, for a run of OCaml over them. The
+/// units that are there already are answered instead.
 #[test]
 #[ignore = "writes files for a run of OCaml"]
 fn write_matches_for_ocaml() {
     let directory = std::env::var("TC_UNITS").expect("TC_UNITS names a directory");
     let count: u64 = std::env::var("TC_COUNT").map_or(3_000, |count| count.parse().unwrap());
-    let both = Both::new();
-    for seed in 0..count {
-        let text = generate(seed).items.text();
-        let file = std::path::Path::new(&directory).join(format!("M{seed}"));
-        std::fs::write(file.with_extension("res"), &text).unwrap();
+    let mut both = Both::new();
+    let mut files: Vec<_> = std::fs::read_dir(&directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "res"))
+        .collect();
+    if files.is_empty() {
+        for seed in 0..count {
+            let file = std::path::Path::new(&directory).join(format!("M{seed}.res"));
+            std::fs::write(&file, generate(seed).items.text()).unwrap();
+            files.push(file);
+        }
+    }
+    for file in files {
+        let text = std::fs::read_to_string(&file).unwrap();
         let today = format!("{:?}\n", both.today(&text, &[]));
         std::fs::write(file.with_extension("today"), today).unwrap();
+        let answer = both.new_answer(&text, &[], Ways::default());
+        let (arena, structure) = parsed(&text);
+        both.side.worker.w.match_warnings = OnSet(u8::MAX);
+        let walked = both.side.worker.walk(&unit_of(&arena, &structure), &mut both.side.units);
+        let mut said = format!("{walked:?} {answer:?}\n");
+        let warnings = both.side.worker.scopes.warnings.iter();
+        for warning in warnings.filter(|warning| warning.kind == WarningKind::Match) {
+            let found = &both.side.worker.w.found[warning.a as usize];
+            said += &format!("{} {found:?}\n", place(&arena, warning.loc));
+        }
+        both.side.worker.reset();
+        std::fs::write(file.with_extension("new"), said).unwrap();
     }
 }
 
@@ -775,32 +800,92 @@ fn patterns_are_linear() {
     );
 }
 
-/// A match of n tags costs n * n: the row the k-th is unified with has those
-/// before it, which OCaml reads too (`merge_row_fields`). The constants are what
-/// was measured; 8 tags are an ordinary match and 69 a long one.
+/// A match of n tags without arguments is linear, whatever says its type: as one of
+/// n constructors is. Only patterns with arguments whose type is copied for each
+/// case read the row again (`Walker::take_once`). Wrong body: `Checker::unify_tag`
+/// that always answers `None`.
 #[test]
-fn a_match_reads_the_row_once_a_case() {
+fn a_match_reads_the_row_once() {
     let steps_at = |n: usize, make: &dyn Fn(&str, &str) -> String| {
         let tags: Vec<String> = (0..n).map(|at| format!("#t{at}")).collect();
         let cases: Vec<String> = tags.iter().map(|tag| format!("| {tag} => 1")).collect();
         let text = make(&tags.join(" | "), &cases.join(" "));
+        let (arena, structure) = parsed(&text);
         let mut worker = NewSide::new();
         steps::scope(|| {
-            let verdict = new_values(&mut worker, &text, Ways::default());
-            assert!(matches!(verdict, Verdict::Accepted(_)), "{verdict:?}");
+            let result = worker.worker.walk(&unit_of(&arena, &structure), &mut worker.units);
+            assert_eq!(result, Ok(()));
         })
     };
-    let shapes: [(&str, &dyn Fn(&str, &str) -> String); 5] = [
-        ("cases", &|_, cases| format!("let f = x => switch x {{ {cases} }}")),
-        ("cases and _", &|_, cases| format!("let f = x => switch x {{ {cases} | _ => 2 }}")),
-        ("one case", &|tags, _| format!("let f = x => switch x {{ | {tags} => 1 }}")),
-        ("a known type", &|tags, cases| format!("type t = [{tags}]\nlet f = (x: t) => switch x {{ {cases} }}")),
-        ("a known type and _", &|tags, _| format!("type t = [{tags}]\nlet f = (x: t) => switch x {{ | #t0 => 1 | _ => 2 }}")),
+    let shapes: [(&str, u64, &dyn Fn(&str, &str) -> String); 9] = [
+        ("cases", 400, &|_, cases| format!("let f = x => switch x {{ {cases} }}")),
+        ("cases and _", 400, &|_, cases| format!("let f = x => switch x {{ {cases} | _ => 2 }}")),
+        ("one case", 400, &|tags, _| format!("let f = x => switch x {{ | {tags} => 1 }}")),
+        ("a known type", 400, &|tags, cases| {
+            format!("type t = [{tags}]\nlet f = (x: t) => switch x {{ {cases} }}")
+        }),
+        ("a known type and _", 400, &|tags, _| {
+            format!("type t = [{tags}]\nlet f = (x: t) => switch x {{ | #t0 => 1 | _ => 2 }}")
+        }),
+        ("the type of a field", 400, &|tags, cases| {
+            format!("type t = [{tags}]\ntype r = {{s: t}}\nlet f = r => switch r.s {{ {cases} }}")
+        }),
+        ("a bounded type", 400, &|tags, cases| {
+            format!("let f = (x: [< {tags}]) => switch x {{ {cases} }}")
+        }),
+        ("two matches", 800, &|_, cases| {
+            format!("let f = x => (switch x {{ {cases} }}, switch x {{ {cases} }})")
+        }),
+        ("constructors", 400, &|tags, cases| {
+            let (tags, cases) = (tags.replace("#t", "T"), cases.replace("#t", "T"));
+            format!("type t = {tags}\nlet f = (x: t) => switch x {{ {cases} }}")
+        }),
     ];
-    for (shape, make) in shapes {
-        let steps = [8, 69, 1_000].map(|n| steps_at(n, make));
-        println!("{shape}: {steps:?} steps at 8, 69 and 1,000 tags");
-        assert!(steps[2] <= 14 * 1_000 * 1_000, "{shape}: {steps:?}");
+    let mut over = Vec::new();
+    for (shape, each, make) in shapes {
+        let steps = [100, 1_000].map(|n| steps_at(n, make));
+        println!("{shape}: {steps:?} steps at 100 and 1,000 tags");
+        if steps[1] > 11 * steps[0] || steps[1] > each * 1_000 {
+            over.push(shape);
+            continue;
+        }
+        let last = steps_at(10_000, make);
+        println!("{shape}: {last} steps at 10,000");
+        if last > 11 * steps[1] {
+            over.push(shape);
+        }
+    }
+    assert!(over.is_empty(), "{over:?}");
+}
+
+/// The same match written so that the index finds the tag, and so that each
+/// pattern takes the general way: one answer. `(#a, #b)` in turn, tags again, and
+/// arguments that clash.
+#[test]
+fn tags_found_by_index_agree() {
+    let mut both = Both::new();
+    for text in [
+        "let f = x => switch x { | #a(1) => 1 | #b => 2 | #a(_) => 3 | #b => 4 }",
+        "let f = x => switch x { | #a(1) => 1 | #a(\"s\") => 2 }",
+        "let f = x => switch x { | #a(1) => 1 | #a => 2 }",
+        "let f = x => switch x { | #a => 1 | #a(1) => 2 | _ => 3 }",
+        "let f = x => switch x { | (#a, #b) => 1 | (#b, #a) => 2 | (#a, #a) | (#b, #b) => 3 }",
+        "let f = x => switch x { | #a(#a(#b)) => 1 | #a(#b) => 2 | #b => 3 | #a(#a(#a(_))) => 4 }",
+        "type t = [#a(int) | #b]\ntype r = {s: t}\nlet f = r => switch r.s { | #a(1) => 1 | #a(\"s\") => 2 | #b => 3 }",
+        "type t = [#a(int) | #b]\ntype r = {s: t}\nlet f = r => switch r.s { | #a(n) => n | #c => 2 | #b => 3 }",
+        "type t<'a> = [#a('a) | #b]\ntype r<'a> = {s: t<'a>}\nlet f = r => switch r.s { | #a(1) => 1 | #a(\"s\") => 2 | #b => 3 }",
+        "type t<'a> = [#a('a) | #b]\ntype r<'a> = {s: t<'a>}\nlet f = r => switch r.s { | #a(1) => 1 | #a(_) => 2 | #b => 3 }",
+        "let f = x => { let y = switch x { | #a => 1 | #b => 2 }; switch x { | #a => y | #b => 2 } }",
+        "let f = x => { let y = switch x { | #a => 1 | #b => 2 | _ => 3 }; switch x { | #c => y | #a => 2 | _ => 3 } }",
+        "let f = x => { let y = switch x { | #a => 1 | _ => 3 }; switch x { | #a(1) => y | _ => 3 } }",
+        "let f = x => { let y = switch x { | (#a, 1) => 1 | _ => 3 }; switch x { | (#a, 2) => y | (#b, \"s\") => 2 | _ => 3 } }",
+        "let f = (x: [< #a | #b(int) > #a]) => switch x { | #a => 1 | #b(n) => n }",
+        "let f = (x: [> #a | #b(int)]) => switch x { | #a => 1 | #b(\"s\") => 2 | _ => 3 }",
+        "let f = (x: [> #a] as 'r, y: 'r) => switch (x, y) { | (#b, #c) => 1 | (#c, #b) => 2 | _ => 3 }",
+    ] {
+        for ways in WAYS {
+            assert_eq!(both.differ(text, &[], ways), None, "{text}");
+        }
     }
 }
 

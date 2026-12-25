@@ -81,7 +81,7 @@ pub(super) enum Answer {
 /// The two checkers over the library.
 pub(super) struct Both {
     library: Library,
-    side: NewSide,
+    pub(super) side: NewSide,
 }
 
 fn parse(text: &str) -> Option<(ParseArena, Vec<StructureItem>)> {
@@ -192,7 +192,7 @@ impl Both {
         }
     }
 
-    fn new_answer(&mut self, text: &str, opens: &[String], ways: Ways) -> Answer {
+    pub(super) fn new_answer(&mut self, text: &str, opens: &[String], ways: Ways) -> Answer {
         let Some((arena, structure)) = parse(text) else {
             return Answer::Unparsed;
         };

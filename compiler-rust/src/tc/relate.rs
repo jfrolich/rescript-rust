@@ -753,7 +753,7 @@ impl Checker {
 
     /// O(1): whether `node` (a descriptor) is `Tnil`.
     #[inline]
-    fn is_nil(&self, node: Node) -> bool {
+    pub(super) fn is_nil(&self, node: Node) -> bool {
         node.head & EXTENDED != 0 && self.extras.descriptors[node.a as usize] == ExtraDescriptor::Nil
     }
 

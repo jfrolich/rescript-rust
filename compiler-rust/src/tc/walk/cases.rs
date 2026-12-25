@@ -116,10 +116,14 @@ impl<'a> Walker<'a> {
         self.w.values.push(variables);
         let rows = self.w.pats.rows.len();
         let first = self.w.cases.len();
+        let one = match generic && cases.len() > 1 {
+            true => self.take_once(cases.iter().map(|case| case.pc_lhs), matched, taken),
+            false => None,
+        };
         for case in cases {
             #[cfg(test)]
             super::super::steps::tick();
-            let expected = self.take(matched, taken);
+            let expected = one.unwrap_or_else(|| self.take(matched, taken));
             self.begin_patterns();
             let mark = self.w.variables.len() as u32;
             let pat = self.pattern(case.pc_lhs, expected, BinderKind::Variable)?;

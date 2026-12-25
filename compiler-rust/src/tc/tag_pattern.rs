@@ -10,19 +10,19 @@ use super::decl::{MEMBER_ARGS_SHIFT, MEMBER_RESULT, VARIANT, variable};
 use super::exhaust::matrix::{RowIs, Tag};
 use super::exhaust::{Case, close_variants};
 use super::expand::ExpandMode;
-use super::graph::{GENERIC, NONE, Ty};
+use super::graph::{GENERIC, NONE, Node, Ty, VAR};
 use super::name_table::Name;
 use super::pattern::{
     FROM_SPREAD, Pat, PatFlow, PatKind, TAGGED, TYPE_SPREAD, constructor, is_var,
 };
 use super::rows::{
-    FieldRepr, RES_ABSENT, RES_PRESENT, either_flags, field_repr, ref_node,
+    FieldRef, FieldRepr, RES_ABSENT, RES_PRESENT, RowSlot, cell_repr, either_flags, field_repr, ref_node,
 };
 use super::scope::{WarningKind, PATTERN};
 use super::segment::{
-    ExtraDescriptor, Range as Slots, RowFieldKind, RowFieldRow, VariantRow,
+    EXTENDED, ExtraDescriptor, Range as Slots, RowFieldKind, RowFieldRow, VariantRow,
 };
-use super::unify::Checker;
+use super::unify::{Checker, Clash};
 use super::walk::{ErrorKind, Walker};
 use super::{Declined, Stop};
 use crate::parse_arena::{LidentIdx, ParseArena, PatIdx, PatList};
@@ -58,6 +58,124 @@ pub struct Tagged {
     /// The copy of the type matched that the patterns were typed against
     /// (`correct_levels`, 4802), or `Ty(NONE)`.
     copy: Ty,
+}
+
+/// The tags of a few rows by name, so that a pattern finds its tag without reading
+/// the row: n cases of n tags are one pass over the row and not n. A row that is
+/// asked for again is read on from where it ended, since a row only gains tags. Kept
+/// for the worker. (R6b)
+#[derive(Default)]
+pub struct RowIndexes {
+    /// Patterns that name tags of more types than this in turn read each again.
+    rows: [RowIndex; 4],
+    next: usize,
+    generation: u32,
+}
+
+struct RowIndex {
+    /// The variant, or `Ty(NONE)`.
+    head: Ty,
+    /// What the row ends in, and what its last variant says.
+    more: Ty,
+    last: VariantRow,
+    generation: u32,
+    /// By [`Name`].
+    tags: Vec<IndexedTag>,
+}
+
+/// Valid when it has the generation of its [`RowIndex`].
+#[derive(Clone, Copy, Default)]
+struct IndexedTag {
+    generation: u32,
+    /// The row of `Extras::row_fields`, and the variant node it is of.
+    field: u32,
+    home: u32,
+}
+
+const NO_ROW: VariantRow = VariantRow {
+    fields: Slots { start: 0, len: 0 },
+    more: 0,
+    name: NONE,
+    name_arguments: Slots { start: 0, len: 0 },
+    closed: false,
+    fixed: false,
+};
+
+impl Default for RowIndex {
+    fn default() -> RowIndex {
+        RowIndex {
+            head: Ty(NONE),
+            more: Ty(NONE),
+            last: NO_ROW,
+            generation: 0,
+            tags: Vec::new(),
+        }
+    }
+}
+
+impl RowIndexes {
+    /// The nodes of the unit are gone. O(1).
+    pub fn reset(&mut self) {
+        for row in &mut self.rows {
+            row.head = Ty(NONE);
+        }
+    }
+
+    /// The index of the variant `head` as it is now. 1 step a tag not read before,
+    /// and one for the call.
+    fn of(&mut self, c: &mut Checker, head: Ty) -> &RowIndex {
+        #[cfg(test)]
+        super::steps::tick();
+        let known = self.rows.iter().position(|row| row.head == head);
+        let at = known.unwrap_or(self.next);
+        if known.is_none() {
+            self.next = (self.next + 1) % self.rows.len();
+            self.generation = self.generation.checked_add(1).unwrap_or_else(|| {
+                self.rows.iter_mut().for_each(|row| *row = RowIndex::default());
+                1
+            });
+            let row = &mut self.rows[at];
+            (row.head, row.more, row.generation) = (head, head, self.generation);
+        }
+        let row = &mut self.rows[at];
+        loop {
+            row.more = c.g.repr(row.more);
+            if !c.is_variant(c.g.nodes[row.more.0 as usize]) {
+                return row;
+            }
+            let node = c.open_row(row.more);
+            let ExtraDescriptor::Variant(at) = c.extras.descriptors[node.a as usize] else {
+                unreachable!("a variant");
+            };
+            row.last = c.extras.variants[at as usize];
+            let fields = row.last.fields;
+            for field in fields.start..fields.start + fields.len {
+                #[cfg(test)]
+                super::steps::tick();
+                let name = c.extras.row_fields[field as usize].name as usize;
+                if name >= row.tags.len() {
+                    row.tags.resize(name + 1, IndexedTag::default());
+                }
+                if row.tags[name].generation != row.generation {
+                    row.tags[name] = IndexedTag {
+                        generation: row.generation,
+                        field,
+                        home: row.more.0,
+                    };
+                }
+            }
+            row.more = c.g.lists[(node.b + row.last.more) as usize];
+        }
+    }
+}
+
+/// What the instances of a type can differ in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Varies {
+    Nothing,
+    /// The tags its open rows gain.
+    Rows,
+    Types,
 }
 
 /// How the types of a pattern are taken from the type matched (4799-4802).
@@ -233,6 +351,186 @@ impl Checker {
         Some((ty, start))
     }
 
+    /// `unify` of the row of one tag that [`Checker::matched_tag_row`] made, whose
+    /// node is `home`, with `expected`, for the ordinary case: a variant that is not
+    /// fixed, whose tag agrees or which can gain it. What `unify_row`
+    /// (compiler/ml/ctype.ml:2534-2637) leaves then is written at once: the tag's
+    /// reference leads to what the row has (`unify_row_field`, 2639-2726), or the row
+    /// ends in the tag (`set_more`, 2588-2615). `None`, with nothing written: the
+    /// general way has the answer, a clash among others.
+    ///
+    /// O(1), the index and the lowering of a type of the tag, where `unify_row` reads
+    /// and sorts both rows.
+    fn unify_tag(
+        &mut self,
+        indexes: &mut RowIndexes,
+        (name, slot, payload): (u32, u32, Ty),
+        home: Node,
+        expected: Ty,
+    ) -> Option<Result<(), Clash>> {
+        // An index is not told what a speculation takes back.
+        if self.gadt != 0 || self.g.speculation_depth != 0 {
+            return None;
+        }
+        let head = self.variant_of(expected)?;
+        if self.g.nodes[head.0 as usize].level > self.g.level {
+            return None;
+        }
+        let index = indexes.of(self, head);
+        let (more, last) = (index.more, index.last);
+        let found = index.tags.get(name as usize).copied();
+        let found = found.filter(|tag| tag.generation == index.generation);
+        let end = self.g.nodes[more.0 as usize];
+        let open = end.tag() == VAR && end.level <= self.g.level;
+        if last.fixed || !open && !(last.closed && self.is_nil(end)) {
+            return None;
+        }
+        let level = end.level.min(self.g.level);
+        let Some(tag) = found else {
+            if last.closed || !open || last.name != NONE {
+                return None;
+            }
+            let ExtraDescriptor::Variant(row) = self.extras.descriptors[home.a as usize] else {
+                unreachable!("a variant");
+            };
+            let at = self.extras.variants[row as usize].fields.start;
+            let scratch = self.extras.row_scratch.len();
+            self.extras.row_scratch.push(FieldRef { name, at, ty: Ty(home.b) });
+            let rest = self.g.push(Node { head: VAR, level, a: NONE, b: 0 });
+            let top = self.g.nodes[head.0 as usize];
+            let gained =
+                self.set_more(last, top, more, false, scratch..scratch + 1, rest, false, (NO_ROW, 0), false);
+            self.extras.row_scratch.truncate(scratch);
+            return Some(gained.map(|_| ()));
+        };
+        let node = self.g.nodes[tag.home as usize];
+        let field = field_repr(&self.g, node.b, node.arity(), self.extras.row_fields[tag.field as usize]);
+        let own = self.tag_at(slot).end;
+        let constant = payload.0 == NONE;
+        match field.kind {
+            RowFieldKind::Absent => None,
+            // The end of a closed row that is all there would become `Tnil`
+            // (2626-2632), which only the general way asks.
+            RowFieldKind::Present if constant != (field.first.0 == NONE) || last.closed && open => None,
+            RowFieldKind::Present => {
+                let holders = self.resolve(own, RES_PRESENT, field.first);
+                if !constant {
+                    let fits = self.lower(field.first, level);
+                    if let Err(clash) = fits.and_then(|()| self.unify(payload, field.first)) {
+                        return Some(Err(clash));
+                    }
+                    self.settle(holders, RES_PRESENT);
+                }
+                Some(Ok(()))
+            }
+            RowFieldKind::Either { constant: other, matched } => {
+                if constant != other || field.types != u32::from(!constant) {
+                    return None;
+                }
+                if !constant && let Err(clash) = self.unify(payload, field.first) {
+                    return Some(Err(clash));
+                }
+                let flags = either_flags(constant, true);
+                let none = self.extras.row_scratch.len();
+                let mut shared = field.end;
+                if !matched {
+                    shared = self.g.push(ref_node(level, NONE));
+                    self.resolve_either(field.end, flags, none..none, shared);
+                }
+                self.resolve_either(own, flags, none..none, shared);
+                Some(Ok(()))
+            }
+        }
+    }
+
+    /// What a tag of a counterexample (`Walker::possible`) is in the variant `ty`,
+    /// when the row has it and nothing was written that an open speculation can take
+    /// back, so that the index stays right after it: the type its argument is typed
+    /// against, `Ty(NONE)` for one that has none. Unifying the two rows
+    /// would write no more than that the tag is matched, which is undone. `None`:
+    /// the general way has the answer.
+    ///
+    /// `variable` was made for the argument: as rows are passive there, the types of
+    /// a tag that may be absent are not unified with it (compiler/ml/ctype.ml:
+    /// 2658-2704). O(1) and the index, where the unification reads the row.
+    pub fn known_tag(
+        &mut self,
+        indexes: &mut RowIndexes,
+        (name, variable): (u32, Ty),
+        ty: Ty,
+    ) -> Option<Ty> {
+        if self.gadt != 0 || !self.g.trail.is_empty() {
+            return None;
+        }
+        let head = self.variant_of(ty)?;
+        let index = indexes.of(self, head);
+        let fixed = index.last.fixed;
+        let tag = *index.tags.get(name as usize)?;
+        if tag.generation != index.generation {
+            return None;
+        }
+        let node = self.g.nodes[tag.home as usize];
+        let field = field_repr(&self.g, node.b, node.arity(), self.extras.row_fields[tag.field as usize]);
+        let constant = variable.0 == NONE;
+        match field.kind {
+            RowFieldKind::Present if constant == (field.first.0 == NONE) => Some(field.first),
+            RowFieldKind::Either { constant: true, .. } if constant && field.types == 0 => Some(variable),
+            RowFieldKind::Either { constant: false, .. } if !constant && !fixed => Some(variable),
+            _ => None,
+        }
+    }
+
+    /// What two instances of `ty` can differ in: with nothing, one is as good as
+    /// many. A universal variable, a package and the rest of an object count as
+    /// types. 1 step a node, up to the first variable.
+    fn varies(&mut self, ty: Ty) -> Varies {
+        let generation = self.fresh_marks();
+        let base = self.g.work.len();
+        let mut varies = Varies::Nothing;
+        self.g.work.push(ty);
+        while self.g.work.len() > base {
+            let ty = self.g.work.pop().expect("above the base");
+            let ty = self.g.repr(ty);
+            if std::mem::replace(&mut self.marks[ty.0 as usize], generation) == generation {
+                continue;
+            }
+            #[cfg(test)]
+            super::steps::tick();
+            let node = self.g.nodes[ty.0 as usize];
+            let extra = (node.head & EXTENDED != 0).then(|| self.extras.descriptors[node.a as usize]);
+            match extra {
+                Some(ExtraDescriptor::Variant(_)) => {
+                    let mut work = std::mem::take(&mut self.g.work);
+                    let mut open = false;
+                    self.each_row_type(node, |ty, slot| {
+                        let end = slot == RowSlot::More && self.g.nodes[cell_repr(&self.g, ty).0 as usize].tag() == VAR;
+                        match end {
+                            true => open = true,
+                            false => work.push(ty),
+                        }
+                    });
+                    self.g.work = work;
+                    if open {
+                        varies = Varies::Rows;
+                    }
+                    continue;
+                }
+                Some(ExtraDescriptor::Object | ExtraDescriptor::Field { .. } | ExtraDescriptor::Nil) | None
+                    if node.tag() != VAR => {}
+                _ => {
+                    self.g.work.truncate(base);
+                    return Varies::Types;
+                }
+            }
+            let mut at = 0;
+            while let Some(child) = self.child(node, at) {
+                self.g.work.push(child);
+                at += 1;
+            }
+        }
+        varies
+    }
+
     /// Four generations of marks: what is known of a row, by its node. O(1).
     fn row_marks(&mut self) -> [u32; 4] {
         std::array::from_fn(|_| self.fresh_marks())
@@ -306,7 +604,8 @@ impl<'a> Walker<'a> {
         // the unification, which can make the node a link.
         let home = c.open_row(row);
         let slot = home.b + home.arity() - 1;
-        c.unify(row, expected)
+        c.unify_tag(&mut self.w.pats.indexes, (name, slot, payload), home, expected)
+            .unwrap_or_else(|| c.unify(row, expected))
             .map_err(|_clash| self.pattern_clash(loc))?;
         let entry = self.w.pats.tags.len() as u32;
         self.w.pats.tags.push(TagPattern {
@@ -524,12 +823,39 @@ impl<'a> Walker<'a> {
     /// patterns that name a tag `Checker::contains_variant_either`.
     pub fn taken(&mut self, patterns: impl Iterator<Item = PatIdx>, matched: Ty) -> (Ty, Taken) {
         if self.annot.c.extras.variants.is_empty()
-            || !names_a_tag(self.annot.arena, patterns, &mut self.w.pats.work)
+            || !any_pattern(self.annot.arena, patterns, &mut self.w.pats.work, |pattern| {
+                matches!(pattern, PatternDesc::Ppat_variant(_) | PatternDesc::Ppat_type(_))
+            })
             || !self.annot.c.contains_variant_either(matched)
         {
             return (matched, Taken::Whole);
         }
         (self.annot.c.duplicate_type(matched), Taken::Opened)
+    }
+
+    /// One type for all of `patterns` where OCaml takes one each (4850): when two
+    /// instances can differ in nothing, or in the tags their rows gain and no tag
+    /// has an argument that another could clash with. They are made one after the
+    /// patterns are typed (4860-4869). `None`: one each.
+    ///
+    /// `Checker::varies`, and 1 step a pattern when rows are open.
+    pub fn take_once(
+        &mut self,
+        patterns: impl Iterator<Item = PatIdx>,
+        matched: Ty,
+        taken: Taken,
+    ) -> Option<Ty> {
+        let argument = |pattern: &PatternDesc| match pattern {
+            PatternDesc::Ppat_variant(tag) => !tag.1.txt.is_empty(),
+            PatternDesc::Ppat_type(_) => true,
+            _ => false,
+        };
+        let one = match self.annot.c.varies(matched) {
+            Varies::Nothing => true,
+            Varies::Rows => !any_pattern(self.annot.arena, patterns, &mut self.w.pats.work, argument),
+            Varies::Types => false,
+        };
+        one.then(|| self.take(matched, taken))
     }
 
     /// The type one pattern is typed against (4058, 4850).
@@ -688,12 +1014,14 @@ impl<'a> Walker<'a> {
     }
 }
 
-/// `contains_polymorphic_variant` (2375-2385) of any of `patterns`. `work` is
-/// scratch, empty before and after. 1 step a pattern up to the first tag.
-fn names_a_tag(
+/// Whether `is` holds of any of `patterns` or of a pattern in one, as
+/// `contains_polymorphic_variant` (2375-2385) asks of a tag. `work` is scratch,
+/// empty before and after. 1 step a pattern up to the first.
+fn any_pattern(
     arena: &ParseArena,
     patterns: impl Iterator<Item = PatIdx>,
     work: &mut Vec<u32>,
+    is: impl Fn(&PatternDesc) -> bool,
 ) -> bool {
     debug_assert!(work.is_empty());
     for root in patterns {
@@ -705,12 +1033,15 @@ fn names_a_tag(
             #[cfg(test)]
             super::steps::tick();
             let mut below = |pats: &[PatIdx]| work.extend(pats.iter().map(|pat| pat.0));
-            match &arena.get_pat(PatIdx(at)).ppat_desc {
-                PatternDesc::Ppat_variant(_) | PatternDesc::Ppat_type(_) => {
-                    work.clear();
-                    return true;
-                }
-                PatternDesc::Ppat_any
+            let pattern = &arena.get_pat(PatIdx(at)).ppat_desc;
+            if is(pattern) {
+                work.clear();
+                return true;
+            }
+            match pattern {
+                PatternDesc::Ppat_variant(tag) => below(arena.pat_list(tag.1.txt)),
+                PatternDesc::Ppat_type(_)
+                | PatternDesc::Ppat_any
                 | PatternDesc::Ppat_var(_)
                 | PatternDesc::Ppat_constant(_)
                 | PatternDesc::Ppat_interval(_)

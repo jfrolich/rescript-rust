@@ -12,7 +12,7 @@ use super::graph::{CONSTR, GENERIC, Graph, NONE, Node, TUPLE, Ty, VAR};
 use super::name_table::Name;
 use super::scope::{Binder, BinderKind, Key, Namespace, PATTERN, Warning, WarningKind};
 use super::segment::EXTENDED;
-use super::tag_pattern::{TagPattern, Tagged};
+use super::tag_pattern::{RowIndexes, TagPattern, Tagged};
 use super::unify::Clash;
 use super::walk::rows::PatRow;
 use super::walk::{ErrorKind, Scheme, UNUSED, Walker};
@@ -200,6 +200,7 @@ pub struct Pats {
     pub tags: Vec<TagPattern>,
     /// The matches whose patterns name a tag, by their first pattern, ascending.
     pub tagged: Vec<Tagged>,
+    pub indexes: RowIndexes,
     /// The type of each occurrence in `WalkState::variables`: that of its scheme
     /// but in the right part of an or-pattern.
     types: Vec<Ty>,
@@ -246,6 +247,7 @@ impl Pats {
             constants,
             tags,
             tagged,
+            indexes,
             types,
             left: _,
             again,
@@ -259,6 +261,7 @@ impl Pats {
         constants.clear();
         tags.clear();
         tagged.clear();
+        indexes.reset();
         types.clear();
         *again = false;
         frames.clear();

@@ -580,12 +580,16 @@ impl<'a> Walker<'a> {
                 Ok(Outcome::On)
             }
             PatKind::Variant => {
-                let payload = match len {
+                let mut payload = match len {
                     0 => Ty(NONE),
                     _ => super::decl::variable(&mut self.annot.c.g),
                 };
+                let indexes = &mut self.w.pats.indexes;
                 // `Parmatch.some_other_tag` is of every row (1645).
-                if row.a != SOME_OTHER_TAG {
+                if row.a == SOME_OTHER_TAG {
+                } else if let Some(known) = self.annot.c.known_tag(indexes, (row.a, payload), ty) {
+                    payload = known;
+                } else {
                     let tag = self.annot.c.matched_tag_row(row.a, payload);
                     if self.annot.c.unify(tag, ty).is_err() {
                         return Ok(Outcome::Fail);
