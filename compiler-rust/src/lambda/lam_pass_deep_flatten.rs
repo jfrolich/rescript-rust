@@ -109,7 +109,7 @@ fn eliminate_tuple(a: &LamArena, id: &Ident, tag: &TagInfo, len: usize, mut lam:
             && a.as_var(*tuple).is_some_and(|t| t.same(id))
         {
             let projected = a.ident(projected);
-            match tag.field_at(*index, info.name(), len) {
+            match tag.field_at(info.field(*index), len) {
                 FieldAt::Written(element) => {
                     if let Some((before, first)) = elements.insert(element, (*index, projected)) {
                         if before != *index {

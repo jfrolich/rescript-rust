@@ -183,7 +183,7 @@ fn eliminate_tuple(
             && let Primitive::Pfield(index, info) = &e.bir().primitive(primitive).primitive
             && variable(e.bir(), *tuple, var)
         {
-            match tag.field_at(*index, info.name(), len) {
+            match tag.field_at(info.field(*index), len) {
                 FieldAt::Written(element) => {
                     if let Some((before, first)) = projected.elements.get(element) {
                         if before != *index {

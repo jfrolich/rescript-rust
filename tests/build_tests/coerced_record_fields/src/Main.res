@@ -35,3 +35,27 @@ let largeF = (Exported.large :> Exported.largeTurned).f
 let callLargeF = x => largeF(x)
 let largeG = (Exported.large :> Exported.largeTurned).g
 let callLargeG = (x, y) => largeG(x, y)
+// The inline record of a constructor.
+let inline = (x, y) => {
+  let v: Exported.variant = A({a: x, b: y})
+  switch (v :> Exported.variantTurned) { | A({b}) => b | B({b}) => b | C(n) => n }
+}
+let inlineLiteral = (x, y) => switch (Exported.A({a: x, b: y}) :> Exported.variantTurned) { | A({b}) => b | B({b}) => b | C(n) => n }
+let inlineConstant = () => {
+  let v: Exported.variant = B({a: 10, b: 20})
+  switch (v :> Exported.variantTurned) { | A({b}) => b | B({b}) => b | C(n) => n }
+}
+let inlineExported = () => switch (Exported.variant :> Exported.variantTurned) { | A({b}) => b | B({b}) => b | C(n) => n }
+// The coercion is here and the `switch` in the other unit.
+let inlineInOtherUnit = (x, y) => Exported.readB((Exported.A({a: x, b: y}) :> Exported.variantTurned))
+let inlineBound = (x, y) => {
+  let v: Exported.variant = A({a: x, b: y})
+  switch (v :> Exported.variantTurned) { | A(r) => { log(r.a); r.b } | B(_) | C(_) => 0 }
+}
+type mutableVariant = M({mutable a: int, b: int}) | N(int)
+type mutableVariantTurned = M({b: int, mutable a: int}) | N(int)
+let inlineWritten = (x, y) => {
+  let v = M({a: x, b: y})
+  switch (v :> mutableVariantTurned) { | M(r) => r.a = r.a + 1 | N(_) => () }
+  switch v { | M({a, b}) => a * 100 + b | N(n) => n }
+}

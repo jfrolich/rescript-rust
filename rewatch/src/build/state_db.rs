@@ -39,7 +39,8 @@ pub const DB_FILE: &str = "rescript.sqlite";
 // that omits fields has their positions. The compiler's hash did not keep an
 // older record out when the first build of a package failed: that one was
 // stored without the hash.
-const SCHEMA_VERSION: i64 = 23;
+// 24: a read of an inline record in a function to inline has the constructor.
+const SCHEMA_VERSION: i64 = 24;
 
 const SCHEMA: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;

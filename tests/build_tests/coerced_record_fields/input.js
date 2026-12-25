@@ -28,11 +28,18 @@ for (const name of [
   "read",
   "largeLocal",
   "largeLiteral",
+  "inline",
+  "inlineLiteral",
+  "inlineConstant",
+  "inlineExported",
+  "inlineInOtherUnit",
+  "inlineBound",
 ]) {
   assert.equal(main[name](10, 20), 20, name);
 }
 assert.deepEqual(main.named(), [10, 20]);
 assert.equal(main.written(10, 20), 1220);
+assert.equal(main.inlineWritten(10, 20), 1120);
 assert.deepEqual(main.largeMissing(10, 20), [undefined, undefined]);
 assert.equal(main.largeRead(10, 20), 31);
 assert.equal(main.largeWritten(10, 20), 31);
