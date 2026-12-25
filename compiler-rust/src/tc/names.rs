@@ -21,9 +21,9 @@
 
 use super::name_table::Name;
 use super::scope::{
-    ARMED_MATCH, ARMED_OPEN, Binder, BinderKind, DEPRECATED, Found, GroupUse, IMPORTED, Key, MEMBER_DEPRECATED,
-    NONE, Namespace, OPEN_OVERRIDE, OPEN_USED, PATTERN, POSITIVE, PRIVATIZE, Resolved,
-    ResolvedKind, Scopes, ShadowNote, TableId, UNIT_MASK, USED, UnitSource, Warning, WarningKind,
+    ARMED_MATCH, ARMED_OPEN, Binder, BinderKind, DEPRECATED, Found, GroupUse, IMPORTED, Key,
+    MEMBER_DEPRECATED, NONE, Namespace, OPEN_OVERRIDE, OPEN_USED, POSITIVE, Resolved, ResolvedKind,
+    Scopes, ShadowNote, TableId, UNIT_MASK, USED, UnitSource, Warning, WarningKind,
 };
 use super::segment::{
     ExportKind, FUNCTOR_SCOPE, ModuleTypeRow, PathRow, SignatureKind, UNIT_SCOPE,
@@ -1123,8 +1123,8 @@ impl Scopes {
     }
 
     /// End of the unit: 1 step per armed entry, in the order armed. A
-    /// binder without `USED` (a constructor: without `POSITIVE`, `PATTERN`
-    /// and `PRIVATIZE`) pushes `Unused` at its location; an open without
+    /// binder without `USED` (a constructor or an exception: without
+    /// `POSITIVE`) pushes `Unused` at its location; an open without
     /// `OPEN_USED` pushes `UnusedOpen` at its location. Not called when the
     /// unit has an error: the warnings of a failing unit are those raised
     /// before the error (CHECKER_REWRITE 2.1, O15).
@@ -1150,11 +1150,23 @@ impl Scopes {
             })
         } else {
             debug_assert_eq!(entry & ARMED_MATCH, 0, "the walk checks a match");
-            // A constructor is used by any of its three usages
-            // (`constructor_usages`, compiler/ml/env.ml:38-47); every
-            // other binder has only `USED`.
-            let used = self.binders.used[entry as usize];
-            (used & (USED | POSITIVE | PATTERN | PRIVATIZE) == 0).then_some(Warning {
+            // Only `cu_positive` keeps a constructor or an exception from its
+            // warning (compiler/ml/env.ml:1826, 1866); its other usages are
+            // what the text says of it.
+            let use_bit = match self.binders.kind[entry as usize] {
+                BinderKind::Constructor | BinderKind::Extension => POSITIVE,
+                BinderKind::Let
+                | BinderKind::Variable
+                | BinderKind::Alias
+                | BinderKind::External
+                | BinderKind::Type
+                | BinderKind::Label
+                | BinderKind::Module
+                | BinderKind::ModuleAlias
+                | BinderKind::FunctorParameter
+                | BinderKind::ModuleType => USED,
+            };
+            (self.binders.used[entry as usize] & use_bit == 0).then_some(Warning {
                 kind: WarningKind::Unused,
                 loc: self.binders.loc[entry as usize],
                 a: entry,

@@ -19,8 +19,8 @@ use super::name_table::Name;
 use super::names::{ModuleShape, PathErrorKind, READ};
 use super::scope::{
     Binder, BinderKind, DEPRECATED, Found, IMPORTED, Key, MEMBER_DEPRECATED, NONE, Namespace,
-    OPEN_OVERRIDE, OPEN_USED, PATTERN, Resolved, ResolvedKind, Scopes, TableId, USED, UnitSource,
-    WarningKind,
+    OPEN_OVERRIDE, OPEN_USED, PATTERN, POSITIVE, PRIVATIZE, Resolved, ResolvedKind, Scopes,
+    TableId, USED, UnitSource, WarningKind,
 };
 use super::scope_oracle::{OnScopes, namespace, replay};
 use super::scope_trace::{self, Event, Ns};
@@ -1749,8 +1749,9 @@ fn the_walk_decides_whether_an_opened_constructor_shadows() {
 
 /// Reaches: R4a, R4b, R4f. The unused warnings of `UNUSED_DECLARATIONS`:
 /// at the end of the unit, in the order armed, for binders without a use;
-/// a constructor counts as used by any of its three usages; what was armed
-/// under an undone speculation is forgotten; a unit with an error never
+/// a constructor and an exception count as used only when one is built
+/// (compiler/ml/env.ml:1826, 1866), not when one is matched or exported through a
+/// private type; what was armed under an undone speculation is forgotten; a unit with an error never
 /// calls `finish` and so has only the warnings its lookups raised.
 #[test]
 fn unused_binders_are_reported_in_the_order_armed() {
@@ -1758,9 +1759,17 @@ fn unused_binders_are_reported_in_the_order_armed() {
     let t = bind(&mut s, "t", Namespace::Type, 0);
     let a = bind(&mut s, "A", Namespace::Constructor, 0);
     let b = bind(&mut s, "B", Namespace::Constructor, 0);
+    let matched = bind(&mut s, "Matched", Namespace::Constructor, 0);
+    let private = bind(&mut s, "Private", Namespace::Constructor, 0);
+    let exception = bind(&mut s, "E", Namespace::Constructor, 0);
+    let thrown = bind(&mut s, "F", Namespace::Constructor, 0);
+    for binder in [exception, thrown] {
+        s.binders.kind[binder.0 as usize] = BinderKind::Extension;
+    }
     let unused = bind(&mut s, "unused", Namespace::Value, 0);
     let v = bind(&mut s, "v", Namespace::Value, 0);
-    for binder in [t, a, b, unused, v] {
+    let armed = [t, a, b, matched, private, exception, thrown, unused, v];
+    for binder in armed {
         s.arm(binder);
     }
     let mark = s.armed_mark();
@@ -1770,16 +1779,24 @@ fn unused_binders_are_reported_in_the_order_armed() {
     let late = bind(&mut s, "local", Namespace::Value, 0);
     s.arm(late);
     s.mark(v, USED);
+    s.mark(b, POSITIVE);
     s.mark(b, PATTERN);
+    s.mark(matched, PATTERN);
+    s.mark(private, PRIVATIZE);
+    s.mark(exception, PATTERN);
+    s.mark(thrown, POSITIVE);
     assert!(s.warnings.is_empty(), "nothing before the end of the unit");
     let count = steps::scope(|| s.finish());
-    assert_eq!(count, 6, "one step an armed entry");
+    assert_eq!(count, 10, "one step an armed entry");
     let reported: Vec<(WarningKind, u32)> = s.warnings.iter().map(|w| (w.kind, w.a)).collect();
     assert_eq!(
         reported,
         [
             (WarningKind::Unused, t.0),
             (WarningKind::Unused, a.0),
+            (WarningKind::Unused, matched.0),
+            (WarningKind::Unused, private.0),
+            (WarningKind::Unused, exception.0),
             (WarningKind::Unused, unused.0),
             (WarningKind::Unused, late.0),
         ]
