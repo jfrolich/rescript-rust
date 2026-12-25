@@ -1832,6 +1832,41 @@ fn a_spread_record_has_the_name_of_its_source() {
     }
 }
 
+/// Two uses of a value of another unit whose type was found after its binding are two
+/// types, with the nodes OCaml's interfaces have. Wrong body: a saved node that keeps the
+/// level it had, which is the same node at every use.
+#[test]
+fn uses_of_a_value_of_another_unit_share_no_node() {
+    let mut both = Both::new();
+    let cells = "type opt<'a> = Nil | One('a)\ntype cell<'a> = {mutable at: opt<'a>}\n\
+        let other = {at: Nil}\nlet far = x => (x, other)\n\
+        let fetch = x => {let _ = x; other}\nlet gave = other.at = One(true)\n";
+    assert!(both.add("First", cells, &[]));
+    for (text, ocaml) in [
+        (
+            "let x = (First.other, First.other)",
+            "&0(tuple(&1(First.cell<&2(bool)>), &3(First.cell<&4(bool)>)))",
+        ),
+        (
+            "let x = () => (First.other, First.fetch(1))",
+            "&0((&1(unit)) => &2(tuple(&3(First.cell<&4(bool)>), &5(First.cell<&6(bool)>))))",
+        ),
+        (
+            "let x = _ => First.far(First.fetch)",
+            "&0(('0) => &1(tuple(&2(('1) => &3(First.cell<&4(bool)>)), &5(First.cell<&6(bool)>))))",
+        ),
+        (
+            "let x = () => (First.far(1), First.far(2))",
+            "&0((&1(unit)) => &2(tuple(&3(tuple(&4(int), &5(First.cell<&6(bool)>))), \
+             &7(tuple(&8(int), &9(First.cell<&10(bool)>))))))",
+        ),
+    ] {
+        let ocaml = Answer::Values(format!("value x: {ocaml}"));
+        assert_eq!(both.today(text, &[]), ocaml, "{text}");
+        assert_eq!(both.new_answer(text, &[], Ways::default()), ocaml, "{text}");
+    }
+}
+
 /// Both answers to the texts of the file `TC_TEXT`, which `////` separates; one
 /// that starts with `opened` has the library opened.
 #[test]
