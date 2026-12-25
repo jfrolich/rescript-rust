@@ -7045,56 +7045,64 @@ mod tests {
     }
 
     #[test]
-    fn translate_module_path_raw_follows_mty_ident_flattened_submodule_aliases() {
-        let typed_arena = crate::types::typedtree::TypedArena::new();
-        let arena = ParseArena::new();
-        let id_gen = IdGenerator::new();
-        let ctx = TypeContext::new(std::sync::Arc::new(id_gen));
-        let mut env = initial_env(&ctx);
+    fn translate_module_path_raw_follows_flattened_submodule_aliases() {
+        use crate::types::decl::{AliasPresence, ModuleType};
+        let alias = |path| ModuleType::MtyAlias(AliasPresence::MtaPresent, std::sync::Arc::new(path));
+        // env.ml:991-1011: the name of a module type is no alias of a module.
+        let cases: [(&dyn Fn(crate::types::Path) -> ModuleType, bool); 2] =
+            [(&alias, true), (&ModuleType::MtyIdent, false)];
+        for (list_type, followed) in cases {
+            let typed_arena = crate::types::typedtree::TypedArena::new();
+            let arena = ParseArena::new();
+            let id_gen = IdGenerator::new();
+            let ctx = TypeContext::new(std::sync::Arc::new(id_gen));
+            let mut env = initial_env(&ctx);
 
-        let pkg = Ident::create_persistent("Pkg");
-        let pkg_list = Ident::create_persistent("Pkg_List");
-        env.add_module(
-            pkg,
-            crate::types::decl::ModuleDeclaration {
-                md_type: test_signature_module_type(vec![crate::types::SignatureItem::SigModule(
-                    Ident::create_local("List"),
-                    crate::types::decl::ModuleDeclaration {
-                        md_type: crate::types::decl::ModuleType::MtyIdent(
-                            crate::types::Path::pident(pkg_list),
-                        ),
-                        md_attributes: Vec::new(),
-                        md_loc: crate::types::DeclLoc::none(),
-                        md_path: None,
-                    },
-                    crate::types::decl::RecStatus::TrecNot,
-                )]),
-                md_attributes: Vec::new(),
-                md_loc: crate::types::DeclLoc::none(),
-                md_path: None,
-            },
-        );
-        env.add_module(
-            pkg_list,
-            crate::types::decl::ModuleDeclaration {
-                md_type: test_signature_module_type(vec![]),
-                md_attributes: Vec::new(),
-                md_loc: crate::types::DeclLoc::none(),
-                md_path: None,
-            },
-        );
+            let pkg = Ident::create_persistent("Pkg");
+            let pkg_list = Ident::create_persistent("Pkg_List");
+            env.add_module(
+                pkg,
+                crate::types::decl::ModuleDeclaration {
+                    md_type: test_signature_module_type(vec![crate::types::SignatureItem::SigModule(
+                        Ident::create_local("List"),
+                        crate::types::decl::ModuleDeclaration {
+                            md_type: list_type(crate::types::Path::pident(pkg_list)),
+                            md_attributes: Vec::new(),
+                            md_loc: crate::types::DeclLoc::none(),
+                            md_path: None,
+                        },
+                        crate::types::decl::RecStatus::TrecNot,
+                    )]),
+                    md_attributes: Vec::new(),
+                    md_loc: crate::types::DeclLoc::none(),
+                    md_path: None,
+                },
+            );
+            env.add_module(
+                pkg_list,
+                crate::types::decl::ModuleDeclaration {
+                    md_type: test_signature_module_type(vec![]),
+                    md_attributes: Vec::new(),
+                    md_loc: crate::types::DeclLoc::none(),
+                    md_path: None,
+                },
+            );
 
-        let rb = RawArena::new();
+            let rb = RawArena::new();
 
-        let mut converter = RawLambdaConverter::new(&arena, &typed_arena, &ctx, &env, &rb);
-        let lowered = converter.translate_module_path_raw(
-            &crate::types::Path::pdot(crate::types::Path::pident(pkg), "List"),
-        );
+            let mut converter = RawLambdaConverter::new(&arena, &typed_arena, &ctx, &env, &rb);
+            let lowered = converter.translate_module_path_raw(
+                &crate::types::Path::pdot(crate::types::Path::pident(pkg), "List"),
+            );
 
-        assert!(matches!(
-            rb.get().export(lowered),
-            Lambda::LglobalModule(id) if id.same(&pkg_list)
-        ));
+            assert_eq!(
+                matches!(
+                    rb.get().export(lowered),
+                    Lambda::LglobalModule(id) if id.same(&pkg_list)
+                ),
+                followed
+            );
+        }
     }
 
     #[test]
@@ -7237,77 +7245,85 @@ mod tests {
     }
 
     #[test]
-    fn translate_value_path_raw_follows_persistent_mty_ident_flattened_submodule_aliases() {
-        let typed_arena = crate::types::typedtree::TypedArena::new();
-        let arena = ParseArena::new();
-        let id_gen = IdGenerator::new();
-        let ctx = TypeContext::new(std::sync::Arc::new(id_gen));
-        let mut env = initial_env(&ctx);
+    fn translate_value_path_raw_follows_persistent_flattened_submodule_aliases() {
+        use crate::types::decl::{AliasPresence, ModuleType};
+        let alias = |path| ModuleType::MtyAlias(AliasPresence::MtaPresent, std::sync::Arc::new(path));
+        // env.ml:991-1011: the name of a module type is no alias of a module.
+        let cases: [(&dyn Fn(crate::types::Path) -> ModuleType, bool); 2] =
+            [(&alias, true), (&ModuleType::MtyIdent, false)];
+        for (list_type, followed) in cases {
+            let typed_arena = crate::types::typedtree::TypedArena::new();
+            let arena = ParseArena::new();
+            let id_gen = IdGenerator::new();
+            let ctx = TypeContext::new(std::sync::Arc::new(id_gen));
+            let mut env = initial_env(&ctx);
 
-        let pkg = Ident::create_persistent("Pkg");
-        let pkg_list = Ident::create_persistent("Pkg_List");
-        env.add_module(
-            pkg,
-            crate::types::decl::ModuleDeclaration {
-                md_type: test_signature_module_type(vec![crate::types::SignatureItem::SigModule(
-                    Ident::create_local("List"),
-                    crate::types::decl::ModuleDeclaration {
-                        md_type: crate::types::decl::ModuleType::MtyIdent(
-                            crate::types::Path::pident(pkg_list),
-                        ),
-                        md_attributes: Vec::new(),
-                        md_loc: crate::types::DeclLoc::none(),
-                        md_path: None,
-                    },
-                    crate::types::decl::RecStatus::TrecNot,
-                )]),
-                md_attributes: Vec::new(),
-                md_loc: crate::types::DeclLoc::none(),
-                md_path: None,
-            },
-        );
-        env.add_module(
-            pkg_list,
-            crate::types::decl::ModuleDeclaration {
-                md_type: test_signature_module_type(vec![crate::types::SignatureItem::SigValue(
-                    Ident::create_local("length"),
-                    crate::types::decl::ValueDescription {
-                        val_type: ctx.new_var(None),
-                        val_kind: crate::types::decl::ValueKind::ValReg,
-                        val_loc: crate::types::DeclLoc::none(),
-                        val_attributes: Default::default(),
-                        val_path: None,
-                    },
-                )]),
-                md_attributes: Vec::new(),
-                md_loc: crate::types::DeclLoc::none(),
-                md_path: None,
-            },
-        );
+            let pkg = Ident::create_persistent("Pkg");
+            let pkg_list = Ident::create_persistent("Pkg_List");
+            env.add_module(
+                pkg,
+                crate::types::decl::ModuleDeclaration {
+                    md_type: test_signature_module_type(vec![crate::types::SignatureItem::SigModule(
+                        Ident::create_local("List"),
+                        crate::types::decl::ModuleDeclaration {
+                            md_type: list_type(crate::types::Path::pident(pkg_list)),
+                            md_attributes: Vec::new(),
+                            md_loc: crate::types::DeclLoc::none(),
+                            md_path: None,
+                        },
+                        crate::types::decl::RecStatus::TrecNot,
+                    )]),
+                    md_attributes: Vec::new(),
+                    md_loc: crate::types::DeclLoc::none(),
+                    md_path: None,
+                },
+            );
+            env.add_module(
+                pkg_list,
+                crate::types::decl::ModuleDeclaration {
+                    md_type: test_signature_module_type(vec![crate::types::SignatureItem::SigValue(
+                        Ident::create_local("length"),
+                        crate::types::decl::ValueDescription {
+                            val_type: ctx.new_var(None),
+                            val_kind: crate::types::decl::ValueKind::ValReg,
+                            val_loc: crate::types::DeclLoc::none(),
+                            val_attributes: Default::default(),
+                            val_path: None,
+                        },
+                    )]),
+                    md_attributes: Vec::new(),
+                    md_loc: crate::types::DeclLoc::none(),
+                    md_path: None,
+                },
+            );
 
-        let rb = RawArena::new();
+            let rb = RawArena::new();
 
-        let mut converter = RawLambdaConverter::new(&arena, &typed_arena, &ctx, &env, &rb);
-        let lowered = converter.translate_value_path_raw_in_env(
-            &env,
-            &crate::types::Path::pdot(
-                crate::types::Path::pdot(crate::types::Path::pident(pkg), "List"),
-                "length",
-            ),
-            SrcLoc::from(Location::none()),
-        );
+            let mut converter = RawLambdaConverter::new(&arena, &typed_arena, &ctx, &env, &rb);
+            let lowered = converter.translate_value_path_raw_in_env(
+                &env,
+                &crate::types::Path::pdot(
+                    crate::types::Path::pdot(crate::types::Path::pident(pkg), "List"),
+                    "length",
+                ),
+                SrcLoc::from(Location::none()),
+            );
 
-        let Lambda::Lprim(info) = rb.get().export(lowered) else {
-            panic!("expected value path to lower to a field access");
-        };
-        assert!(matches!(
-            info.primitive,
-            Primitive::Pfield(_, FieldDbgInfo::Module { ref name }) if name == "length"
-        ));
-        assert!(matches!(
-            info.args.as_slice(),
-            [Lambda::LglobalModule(id)] if id.same(&pkg_list)
-        ));
+            let Lambda::Lprim(info) = rb.get().export(lowered) else {
+                panic!("expected value path to lower to a field access");
+            };
+            assert!(matches!(
+                info.primitive,
+                Primitive::Pfield(_, FieldDbgInfo::Module { ref name }) if name == "length"
+            ));
+            assert_eq!(
+                matches!(
+                    info.args.as_slice(),
+                    [Lambda::LglobalModule(id)] if id.same(&pkg_list)
+                ),
+                followed
+            );
+        }
     }
 
     #[test]
