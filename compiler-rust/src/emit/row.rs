@@ -49,6 +49,11 @@ pub mod var {
     /// A JavaScript global a call of which is an operator (`delete`,
     /// `emit/builder_seal.rs`, `is_operator_name`).
     pub const OPERATOR: u8 = 1 << 3;
+    /// Of a [`Kind::Qualified`](super::Kind::Qualified) too: a value of a
+    /// module, or what a function literal is reduced to. It has a position in
+    /// the source map as the value of a property, where a variable and a whole
+    /// module are written by name (js_dump.ml:1146).
+    pub const LOCATED: u8 = 1 << 4;
 }
 
 /// [`Row::aux`] of a [`Kind::Number`].

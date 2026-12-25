@@ -22,7 +22,7 @@
 //! The functions named `write_*` replace what a constructor wrote by its
 //! print form. The seal calls them, once a node, with the decision it took;
 //! no walk of the builder enters a node after that.
-use super::builder::{Builder, INHERITED, J, Kind, List, PURITY, Row, S, block_at, flag};
+use super::builder::{Builder, INHERITED, J, Kind, List, PURITY, Row, S, block_at, flag, var};
 use super::builder_shape::{Scalar, is_row, property_key};
 use super::raw::{RawClass, RawContext};
 use super::{literal, raw};
@@ -849,7 +849,16 @@ impl<'a> Builder<'a> {
             (_, Some(member)) => self.member(base, member),
         };
         let flags = PURITY | flag::DELAY_SAFE | flag::SUBEXPR | flag::DUPLICABLE;
-        self.attach(expr, Row { flags, kind: Kind::Qualified, aux: 0, payload: import })
+        let aux = if member.is_some() { var::LOCATED } else { 0 };
+        self.attach(
+            expr,
+            Row {
+                flags,
+                kind: Kind::Qualified,
+                aux,
+                payload: import,
+            },
+        )
     }
 
     /// Give the expression `value` the span `span` of the source map, or the

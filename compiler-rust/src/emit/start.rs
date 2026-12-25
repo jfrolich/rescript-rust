@@ -6,7 +6,7 @@
 //! begins where its first part does, or some parentheses before it. [`place`]
 //! gives the position of each of them to the first token in it, with the bytes
 //! between the two. It runs after the seal, and with a source map only.
-use super::builder::{Builder, Kind};
+use super::builder::{Builder, Kind, var};
 use super::sourcemap::Spans;
 use oxc_ast::ast::*;
 use oxc_span::{SPAN, Span};
@@ -329,7 +329,10 @@ impl<'a> Walk<'_, 'a> {
                                 self.value(property.key.to_expression_mut(), Precedence::Comma);
                             }
                             // js_dump.ml:1146: a variable is written by name.
-                            if matches!(self.builder.row(&property.value).kind, Kind::Var | Kind::Qualified) {
+                            let row = self.builder.row(&property.value);
+                            if matches!(row.kind, Kind::Var | Kind::Qualified)
+                                && row.aux & var::LOCATED == 0
+                            {
                                 *located(&mut property.value) = SPAN;
                             }
                             self.value(&mut property.value, Precedence::Comma);
