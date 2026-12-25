@@ -228,17 +228,16 @@ impl<'a> Builder<'a> {
     }
 
     /// `for (; target <= end; ++target) { body }`, over a variable declared
-    /// before the loop. As [`Builder::for_range`]. `Err` for a target that is
-    /// no identifier: it would be computed twice a turn.
-    pub fn for_range_existing(&mut self, label: Option<u32>, target: J<'a>, bound: Bound<'a>, body: List) -> Result<S<'a>, Unsupported> {
-        let Expression::Identifier(name) = &target.expr else {
-            return Err(Unsupported("non-variable existing range target"));
-        };
+    /// before the loop. As [`Builder::for_range`]. Panics on a target that is
+    /// no name, which would be computed twice a turn: the lowering counts in a
+    /// variable.
+    pub fn for_range_existing(&mut self, label: Option<u32>, target: J<'a>, bound: Bound<'a>, body: List) -> S<'a> {
+        let Expression::Identifier(name) = &target.expr else { panic!("a range loop over a target that is no name") };
         let step = self.again(name);
         let payload = if target.row.kind == Kind::Var { target.row.payload + 1 } else { 0 };
         let row = Row { flags: target.row.flags, kind: Kind::ForRangeExisting, aux: 0, payload };
         let counter = Counter { declared: None, test: target.expr, step };
-        Ok(self.range(label, row, counter, bound, body))
+        self.range(label, row, counter, bound, body)
     }
 
     /// The two range loops, from the parts that differ. The row of the test
@@ -832,19 +831,18 @@ impl<'a> Builder<'a> {
         (raw.class == RawClass::Comment).then_some(raw.text)
     }
 
-    /// Piece `index` as the text pass writes it. `Err` for a statement that
-    /// stands where an expression does. O(1).
-    pub(super) fn piece(&self, index: usize) -> Result<raw::Piece<'a>, Unsupported> {
+    /// Piece `index` as the text pass writes it. O(1).
+    pub(super) fn piece(&self, index: usize) -> raw::Piece<'a> {
         let raw = &self.raws[index];
         if let Some(eats) = raw.own {
-            return Ok(raw::Piece { text: raw.text, before: "", after: "", eats });
+            return raw::Piece { text: raw.text, before: "", after: "", eats };
         }
-        let (text, wrapping) = if raw.class == RawClass::Literal && matches!(raw.place, RawContext::Statement) {
-            (raw.comment.unwrap_or(""), Ok(("", "", raw::Eats::Semicolon)))
+        let (text, (before, after, eats)) = if raw.class == RawClass::Literal && matches!(raw.place, RawContext::Statement) {
+            (raw.comment.unwrap_or(""), ("", "", raw::Eats::Semicolon))
         } else {
             (raw.text, raw.class.wrapping(raw.place))
         };
-        wrapping.map(|(before, after, eats)| raw::Piece { text, before, after, eats })
+        raw::Piece { text, before, after, eats }
     }
 
     /// The imported module `variable`, or its value `member`, `import` the

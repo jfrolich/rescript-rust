@@ -481,7 +481,8 @@ impl<'a> Builder<'a> {
         let mut operands = operands.drain(from..);
         let mut part = |src: &Expression<'a>| match is_row(src) {
             true => operands.next().expect("the copy of an operand").expr,
-            false => src.clone_in(allocator),
+            // With the variable of a name in it, the module of a `Some`.
+            false => src.clone_in_with_semantic_ids(allocator),
         };
         match src {
             Expression::UnaryExpression(node) => Expression::new_unary_expression(SPAN, node.operator, part(&node.argument), ast),
@@ -672,7 +673,7 @@ impl<'a> Builder<'a> {
                 if row.kind == Kind::ForRange {
                     self.for_range(label, variable(self), Some(first), bound, body)
                 } else {
-                    self.for_range_existing(label, first, bound, body).expect("the target is the identifier it was")
+                    self.for_range_existing(label, first, bound, body)
                 }
             }
             Statement::TryStatement(node) => {
