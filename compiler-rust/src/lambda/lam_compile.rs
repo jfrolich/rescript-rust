@@ -463,6 +463,9 @@ pub struct LambdaCompiler {
     pub(crate) loop_label_counter: Wrapping<u32>,
     /// The top-level group that is compiled next: the rest of the unit.
     next_group: Option<Lam>,
+    /// The next of the statements that end the program as one group, and how
+    /// many times it is still joined (`LamArena::join_statements`).
+    joined: Option<(Lam, u32)>,
     /// The labels that a lowering OCaml throws away uses up, for each branch
     /// of a returned conditional that needs statements.
     discarded_labels: AHashMap<(Lam, Discarded), Wrapping<u32>>,
@@ -566,6 +569,7 @@ impl LambdaCompiler {
             loop_stack: Vec::new(),
             loop_label_counter: Wrapping(0),
             next_group: None,
+            joined: None,
             discarded_labels: AHashMap::new(),
             #[cfg(test)]
             compiled_nodes: 0,
@@ -1972,6 +1976,9 @@ impl LambdaCompiler {
             }
             Node::Sequence(first, second) => {
                 let head = if self.enter_group(lam, second) {
+                    if a.joined_statements() != 0 && matches!(a.node(second), Node::Prim { .. }) {
+                        self.joined = Some((first, a.joined_statements()));
+                    }
                     self.with_fresh_loop_label_counter(|this| this.compile_effect_output(a, first))
                 } else {
                     self.compile_effect_output(a, first)
@@ -4323,8 +4330,19 @@ impl LambdaCompiler {
                 return self.compile_if_effect_output(a, cond, then_, else_);
             }
             Node::Sequence(first, second) => {
-                let first = self.compile_effect_output(a, first);
-                let second = self.compile_effect_output(a, second);
+                let (first, second) = if let Some((joined, left)) = self.joined
+                    && joined == lam
+                {
+                    // Two groups in OCaml, each with its own counter
+                    // (lam_compile_main.ml:53-63).
+                    self.joined = (left > 1).then_some((second, left - 1));
+                    (
+                        self.with_fresh_loop_label_counter(|this| this.compile_effect_output(a, first)),
+                        self.with_fresh_loop_label_counter(|this| this.compile_effect_output(a, second)),
+                    )
+                } else {
+                    (self.compile_effect_output(a, first), self.compile_effect_output(a, second))
+                };
                 return self.append_effect_output(first, second);
             }
             Node::TryWith { body, id, handler } => {

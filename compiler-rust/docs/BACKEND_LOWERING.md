@@ -656,7 +656,10 @@ free.
 **Top-level groups.** The legacy code lowers the whole unit as one expression
 and carries the next top-level group along (`next_group`): the root, then the
 rest of each `Let`, `LetRec` or `Seq` on the spine. Each lowers its binding or
-head with a fresh label counter; a binding inside a function does not. OCaml lowers a list of groups (`lam_compile_main.ml`). The new
+head with a fresh label counter; a binding inside a function does not. The
+statements that end the program are one group here (8.2) and one each in OCaml:
+the arena counts the joins, and each joined statement has a counter of its own
+(`joined`, `Kind::Joined`; `lam_compile_main.ml:53-63`). OCaml lowers a list of groups (`lam_compile_main.ml`). The new
 lowering walks the spine in a loop of its own (no recursion on the spine,
 which is as long as the module) and lowers each group; the label schedule is
 per group (4.5). Heads of the top-level spine that are a variable, constant
@@ -3602,7 +3605,8 @@ It splits the program into its toplevel groups, drops the functions, aliases and
 pure bindings that nothing reaches (`remove_unreachable`, lam_dce.ml:41), binds
 the exports, and makes one group of the expressions that end the program
 (`join_last_expressions`, js_output.ml:140): a pure expression there is a use of
-what it reads. A flat `make` alias is a group after them, so with one there is no
+what it reads. Each of them keeps its own loop label counter (2, "Top-level
+groups"). A flat `make` alias is a group after them, so with one there is no
 such end.
 
 Export extraction and coercion are not lowering of a construct: they run

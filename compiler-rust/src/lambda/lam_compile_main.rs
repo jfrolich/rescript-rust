@@ -172,8 +172,9 @@ fn handle_exports(
 /// that starts with an effect, and stays in it: `f(1); r.a` reads `a`. Makes one
 /// group of the expressions that end the program, back to the last one that is
 /// an application: it has an effect, so what is before it cannot change what
-/// stays. One step per group joined, none for a program that ends in an
-/// application.
+/// stays. The arena counts the joins: each statement keeps a counter of loop
+/// labels of its own (lam_compile_main.ml:53-63). One step per group joined,
+/// none for a program that ends in an application.
 fn join_last_expressions(a: &mut LamArena, groups: &mut Vec<Group>) {
     while let [.., Group::Nop(before), Group::Nop(last)] = groups[..] {
         let first = match a.node(last) {
@@ -184,7 +185,7 @@ fn join_last_expressions(a: &mut LamArena, groups: &mut Vec<Group>) {
             return;
         }
         groups.pop();
-        let joined = a.seq_raw(before, last);
+        let joined = a.join_statements(before, last);
         *groups.last_mut().expect("the group before") = Group::Nop(joined);
     }
 }
@@ -1119,6 +1120,7 @@ mod regression_tests {
             let nodes = a.node_count();
             join_last_expressions(&mut a, &mut groups);
             assert_eq!((groups.len(), a.node_count() - nodes), (1, n - 1));
+            assert_eq!(a.joined_statements() as usize, n - 1);
         };
         std::thread::Builder::new()
             .stack_size(256 * 1024)
