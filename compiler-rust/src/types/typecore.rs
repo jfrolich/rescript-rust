@@ -23455,7 +23455,12 @@ fn extract_type_path_from_expected_with_persistent_env(
 /// constructor whose declaration `decl` is abstract. `None` where OCaml has
 /// `Cannot_expand`: a private abbreviation, unless its body has a constructor
 /// row (`Env.find_type_expansion`, env.ml:944-956), and no manifest. `None`
-/// too for a strengthened manifest, which is the type itself.
+/// too for a strengthened declaration, whose manifest is the type itself.
+///
+/// The next head can be the same constructor with the same arguments and still
+/// lead on: after `unify(rs<'a>, rs<'b>)` the expansion of the first is linked
+/// to the second (`unify3`, ctype.ml:2330-2331). So a strengthened manifest is
+/// told by the declaration, not by the two types.
 ///
 /// O(1) for a manifest without arguments, unless instances are traced; else an
 /// expansion, which the type memorizes.
@@ -23480,22 +23485,35 @@ fn expand_abstract_once(
         return Some(manifest);
     }
     let expanded = crate::types::ctype::expand_head_once(ctx, env, ty)?;
-    if let (
-        TypeDesc::Tconstr { path, args, .. },
-        TypeDesc::Tconstr {
-            path: next_path,
-            args: next_args,
-            ..
-        },
-    ) = (&*ctx.borrow_desc(ty), &*ctx.borrow_desc(expanded))
+    if let (TypeDesc::Tconstr { path, .. }, TypeDesc::Tconstr { path: next_path, .. }) =
+        (&*ctx.borrow_desc(ty), &*ctx.borrow_desc(expanded))
         && path.same(next_path)
+        && manifest_names_its_type(ctx, env, path, manifest)
     {
-        let (args, next_args) = (ctx.type_list(*args), ctx.type_list(*next_args));
-        if args.iter().zip(next_args.iter()).all(|(a, b)| ctx.repr(a) == ctx.repr(b)) {
-            return None;
-        }
+        return None;
     }
     Some(expanded)
+}
+
+/// Whether `manifest`, of the declaration at `path`, is the type at `path`
+/// itself: strengthening gives an abstract type such a manifest
+/// (`Mtype.strengthen_decl`, mtype.ml), under the path of the module or, for
+/// an alias of it, under the other one. Its arguments are then the parameters.
+/// No other declaration names itself: its group would be cyclic. Constant when
+/// the paths are the same, else two path normalizations.
+fn manifest_names_its_type(
+    ctx: &crate::types::context::TypeContext,
+    env: &Env,
+    path: &Path,
+    manifest: TypeExprRef,
+) -> bool {
+    use crate::types::ctype::normalize_path_full;
+    let named = match &*ctx.borrow_desc(ctx.repr(manifest)) {
+        TypeDesc::Tconstr { path, .. } => *path,
+        _ => return false,
+    };
+    named.same(path)
+        || normalize_path_full(ctx, env, &named).same(&normalize_path_full(ctx, env, path))
 }
 
 /// OCaml `extract_concrete_variant` (typecore.ml:434-438): the path of the
