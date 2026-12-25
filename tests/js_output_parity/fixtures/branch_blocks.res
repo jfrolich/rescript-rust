@@ -272,3 +272,85 @@ let defaultOfTwoSides = (shapes: array<shape>) =>
     }
   | _ => ()
   }
+
+// The default action stands in a clause and, behind a guard, in the default.
+// No `else` stays where its declarations are split into fields or dropped:
+// nothing is declared twice then.
+@unboxed type untagged = N(int) | T(string) | B(bool) | D(Date.t) | A(array<int>)
+type pair = {k: int, j: int}
+
+let splitInTwoClauses = x => {
+  let r = switch x {
+  | T(_) => 1
+  | D(_) => throw(Not_found)
+  | _ => {
+      let p = {k: num(), j: num()}
+      log(p.k)
+      p.j
+    }
+  }
+  r + 1
+}
+
+let droppedInTwoClauses = (x, n) => {
+  let r = switch x {
+  | T(_) => 1
+  | D(_) => throw(Not_found)
+  | _ => {
+      let p = {k: num(), j: n}
+      log(1)
+      ignore(p)
+      5
+    }
+  }
+  r + 1
+}
+
+let functionDroppedInTwoClauses = x => {
+  let r = switch x {
+  | T(_) => 1
+  | D(_) => throw(Not_found)
+  | _ => {
+      let g = z => {
+        log(z)
+        z
+      }
+      ignore(g)
+      5
+    }
+  }
+  r + 1
+}
+
+let ignoredInTwoClauses = x => {
+  ignore(
+    switch x {
+    | T(_) => 1
+    | D(_) => throw(Not_found)
+    | _ => {
+        let p = num()
+        log(1)
+        p
+      }
+    },
+  )
+  9
+}
+
+let moduleInTwoClauses = (x, n) => {
+  ignore(
+    switch x {
+    | T(_) => 1
+    | D(_) => throw(Not_found)
+    | _ => {
+        module M = {
+          let a = n
+          let b = num()
+        }
+        log(M.a)
+        M.b
+      }
+    },
+  )
+  9
+}

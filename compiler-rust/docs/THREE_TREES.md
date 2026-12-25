@@ -9567,11 +9567,13 @@ compiler from the source shown; `ext` and `later` are externals.
    ```
 16. *The default action of an unboxed variant in two clauses of one `switch`.*
    One clause is the action, the default is an `if` that ends in a jump and then
-   the action again. OCaml drops the `else` there, so a variable of the action
-   is declared twice in the scope of the `switch` ("Identifier 'match' has
-   already been declared"). Both lowerings keep the `else` when, and only when,
-   the two clauses declare the same variable
-   (`tests/tests/src/untagged_default_scope_test.res`).
+   the action again. Both are one scope, so OCaml declares a variable of the
+   action twice ("Identifier 'match' has already been declared"). Both lowerings
+   make the one of the default a variable of its own, printed `match$1`. The
+   text differs only where both declarations are printed: when a later pass
+   drops them or splits a record into its fields, it is OCaml's
+   (`tests/tests/src/untagged_default_scope_test.res`,
+   `tests/js_output_parity/fixtures/branch_blocks.res`).
 
    ```rescript
    @unboxed type v = N(int) | T(string) | B(bool) | D(Date.t) | A(array<int>)

@@ -956,45 +956,32 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         )
     }
 
-    /// V: default_beside_fallback, on `list`, the one block that is the
-    /// default of a `switch`; `declared` are the variables another clause
-    /// declares, a copy of the default action. A default of a guard that ends
-    /// in a jump and then that action keeps its `else`: all clauses are one
-    /// scope, so the module would declare a variable twice (THREE_TREES
-    /// 11.4). O(statements of the block), and one per pair of variables.
-    fn default_beside_fallback(&mut self, list: B::L, declared: &[VarId]) -> B::L {
-        let block = self.js.take_at(&mut self.arena, list, 0);
-        let mut statements = SmallVec::<[B::S; 8]>::new();
-        self.js.unblock(&mut self.arena, block, |s| statements.push(s));
-        let len = statements.len() as u32;
-        let all = self.js.list(&mut self.arena, len, statements.into_iter());
+    /// V: default_beside_fallback, on `list`, the default of a `switch`;
+    /// `declared` are the variables another clause declares, a copy of the
+    /// default action. All clauses are one scope, so a variable that both
+    /// declare becomes one of its own in the default (THREE_TREES 11.4, item
+    /// 16): it stops being a copy of the other (`VarTable::j_origin`).
+    /// O(statements of the default), and one step per pair of variables.
+    fn default_beside_fallback(&mut self, list: B::L, declared: &[VarId]) {
+        let mut again = SmallVec::<[VarId; 4]>::new();
         let idents = &self.idents;
-        let mut again = false;
-        self.js.declarations(&self.arena, all, |js, a, s| {
-            again |= js.declared(a, s).is_some_and(|var| {
+        self.js.declarations(&self.arena, list, |js, a, s| {
+            again.extend(js.declared(a, s).filter(|var| {
                 declared.iter().any(|other| idents[other.index()] == idents[var.index()])
-            });
+            }));
         });
-        let statement = if again && len > 1 && self.js.kind_at(&self.arena, all, 0) == row::Kind::If {
-            // `S.if_` made the block: its `if` ends in a jump and has no else
-            // branch (compiler/core/js_stmt_make.ml:265-280).
-            let guard = self.js.take_at(&mut self.arena, all, 0);
-            let rest: SmallVec<[B::S; 8]> =
-                (1..len).map(|at| self.js.take_at(&mut self.arena, all, at)).collect();
-            let rest = self.js.list(&mut self.arena, len - 1, rest.into_iter());
-            let (test, then_, else_) = self.js.take_if(&mut self.arena, guard);
-            if let Some(else_) = else_ {
-                assert!(self.js.is_empty_block(&self.arena, &else_), "a guard has no else branch");
-                self.js.release_stmt(&mut self.arena, else_);
-            }
-            let mut yes = SmallVec::<[B::S; 8]>::new();
-            self.js.unblock(&mut self.arena, then_, |s| yes.push(s));
-            let yes = self.js.list(&mut self.arena, yes.len() as u32, yes.into_iter());
-            self.js.if_plain(&mut self.arena, test, yes, rest)
-        } else {
-            self.js.explicit_block(&mut self.arena, all)
-        };
-        self.js.list(&mut self.arena, 1, std::iter::once(statement))
+        for var in again {
+            let origin = self.arena.vars.j_origin[var.index()];
+            assert_ne!(origin, var, "the default is lowered before the clauses, so it holds a copy");
+            let order = self.next_order;
+            self.next_order = order.checked_add(1).expect("identifier order capacity");
+            let name = self.idents[var.index()].name_atom();
+            self.idents[var.index()] = Ident::new(name, order as i32, crate::ident::IdentFlags::NONE);
+            self.arena.vars.order[var.index()] = order;
+            self.arena.vars.j_origin[var.index()] = var;
+            let scope = self.arena.js_scope.as_mut().expect("lowering scope");
+            scope.facts[var.index()].state = scope.facts[origin.index()].state;
+        }
     }
 
     /// V: emit_untagged_tree's value/typeof switch arms. O(clauses + statements
@@ -1031,12 +1018,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         let default = self.untagged_storage.outputs.get(&p.outputs, base);
         let has_default = !value_switch || self.statements.has_statements(default.run);
         let action_count = count + usize::from(has_default);
-        // A default that is a block can be a guard and the default action.
-        let guarded = has_default && {
-            let js = &self.js;
-            let arena = &self.arena;
-            self.statements.only(default.run).is_some_and(|(_, s)| js.stmt_kind(arena, s) == row::Kind::Block)
-        };
         let mut declared = SmallVec::<[VarId; 4]>::new();
         // The clause runs are taken below while the actions are assembled,
         // so the actions go into holes reserved above them, one per action.
@@ -1063,7 +1044,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             let (body, mut meta) = self.untagged_clause(
                 p,
                 self.untagged_storage.outputs.get(&p.outputs, base + 1 + i),
-                guarded.then_some(&mut declared),
+                has_default.then_some(&mut declared),
             );
             let clause = match dispatch.tree(tree) {
                 Tree::SwitchValue(c, _) => &dispatch.stored_value_clauses(*c)[i].1,
@@ -1077,9 +1058,9 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             self.arena.pools.switch_clauses.push(meta);
         }
         if has_default {
-            let mut list = self.statements.take_list(&mut self.js, &mut self.arena, default.run);
+            let list = self.statements.take_list(&mut self.js, &mut self.arena, default.run);
             if !declared.is_empty() {
-                list = self.default_beside_fallback(list, &declared);
+                self.default_beside_fallback(list, &declared);
             }
             let body = self.js.block_of(&mut self.arena, list);
             self.statements.fill(mark.start + count as u32, body);

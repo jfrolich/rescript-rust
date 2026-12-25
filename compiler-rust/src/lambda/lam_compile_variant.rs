@@ -15,6 +15,7 @@ use crate::js_ir::arena::{
 };
 use crate::js_ir::build::{exp as JE, stmt as JS};
 use crate::js_ir::op::{IdentInfo, Number};
+use crate::js_ir::walk::{Mapper, map_expression_children, map_statement_children};
 use crate::js_ir::{BinOp, CallInfo};
 use crate::lambda::arena::{Lam, LamArena, SwitchPayload};
 use crate::lambda::lam_compat::LetKind;
@@ -57,6 +58,39 @@ pub(crate) struct UntaggedEmit<'m, 'e> {
     fallback: Option<Lam>,
     plan: &'e Plan<Lam>,
     fallback_blocks: Vec<(bool, Block)>,
+}
+
+/// Gives variables another identity, `(old, new)`, in declarations and
+/// references. Cost: one step per node, and one per pair at each of those.
+struct OwnVariables(Vec<(Ident, Ident)>);
+
+impl OwnVariables {
+    fn own(&self, id: &Ident) -> Option<Ident> {
+        self.0.iter().find(|(old, _)| old.same(id)).map(|&(_, new)| new)
+    }
+}
+
+impl Mapper for OwnVariables {
+    fn expression(&mut self, j: &mut JsArena, e: Expr) -> Expr {
+        if let ExprKind::Var(id) = j.ek(e) {
+            let Some(new) = self.own(&j.ident(id)) else { return e };
+            let new = j.ident_id(new);
+            return j.rekind_expr(e, ExprKind::Var(new));
+        }
+        map_expression_children(self, j, e)
+    }
+
+    fn statement(&mut self, j: &mut JsArena, s: Stmt) -> Stmt {
+        let s = map_statement_children(self, j, s);
+        if let StmtKind::Variable(declaration) = j.sk(s)
+            && let Some(ident) = self.own(&j.var(declaration).ident)
+        {
+            let declaration = VarDecl { ident, ..j.var(declaration).clone() };
+            let declaration = j.var_id(declaration);
+            return j.rekind_stmt(s, StmtKind::Variable(declaration));
+        }
+        s
+    }
 }
 
 /// Whether the clause is the default action. O(1).
@@ -442,31 +476,33 @@ impl LambdaCompiler {
     }
 
     /// The default of a `switch`, of which another clause is the default
-    /// action when `shares`. All clauses are one scope: when that action
-    /// declares a variable and the default is `if (test) { ..; throw }` and
-    /// then the action again, the variable is declared twice and the module
-    /// does not load. The `else` is kept then. OCaml writes such a module
-    /// (THREE_TREES 11.4). O(1) unless `shares`; then one step per statement
-    /// of the default and of the action, and one per pair of variables they
-    /// declare.
+    /// action when `shares`. All clauses are one scope, so a variable that the
+    /// action and the default both declare there would be declared twice, and
+    /// the module would not load, as OCaml's does not (THREE_TREES 11.4, item
+    /// 16). The one of the default becomes a variable of its own. Where a later
+    /// pass drops or splits the declarations, the text is OCaml's. O(1) unless
+    /// `shares`; then one step per statement of the default and of the action,
+    /// one per pair of variables they declare, and, when they share one, a walk
+    /// of the default, which is printed a second time.
     fn default_beside_fallback(&mut self, emit: &UntaggedEmit<'_, '_>, default: Block, shares: bool) -> Block {
         let Some((_, action)) = emit.fallback_blocks.iter().find(|(in_switch, _)| shares && *in_switch) else {
             return default;
         };
-        let opened = JS::unnest_block(default.clone(), &self.j);
-        let [guard, rest @ ..] = opened.as_slice() else { return default };
-        let StmtKind::If(test, then_, else_) = self.j.sk(*guard) else { return default };
         let of_action = self.declared_in_scope(action);
-        if rest.is_empty()
-            || !self.j.stmts(else_).is_empty()
-            || !block_last_is_return_throw_or_continue(&self.j, self.j.stmts(then_))
-            || of_action.is_empty()
-            || !self.declared_in_scope(rest).iter().any(|id| of_action.iter().any(|other| other.same(id)))
-        {
+        let mut own = Vec::new();
+        for id in self.declared_in_scope(&default) {
+            if of_action.iter().any(|other| other.same(&id)) {
+                let new = self.fresh_ident(id.name());
+                if self.assignable.contains(&id) {
+                    self.assignable.insert(new);
+                }
+                own.push((id, new));
+            }
+        }
+        if own.is_empty() {
             return default;
         }
-        let then_ = self.j.block_vec(then_);
-        vec![JS::raw_if(test, &then_, rest, &mut self.j)]
+        OwnVariables(own).block_items(&mut self.j, &default)
     }
 
     fn emit_untagged_clause(

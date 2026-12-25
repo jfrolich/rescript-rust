@@ -22,6 +22,35 @@ let classify = (x, y: unit => value) => {
   r + 1
 }
 
+// A variable that is assigned and one that a function captures.
+let count = (x, n) => {
+  let r = switch x {
+  | T(_) => 1
+  | D(_) => throw(IsDate)
+  | _ => {
+      let total = ref(n)
+      let add = by => total := total.contents + by
+      add(1)
+      add(2)
+      total.contents
+    }
+  }
+  r + 1
+}
+
+// A function that calls itself.
+let sum = (x, n) => {
+  let r = switch x {
+  | T(_) => 1
+  | D(_) => throw(IsDate)
+  | _ => {
+      let rec down = n => n <= 0 ? 0 : n + down(n - 1)
+      down(n) + down(1)
+    }
+  }
+  r + 1
+}
+
 describe(__MODULE__, () => {
   test("the default action stands in two clauses", () => {
     eq(__LOC__, 2, classify(T("a"), () => N(1)))
@@ -36,5 +65,9 @@ describe(__MODULE__, () => {
       | exception IsDate => "date"
       },
     )
+  })
+  test("its variables are assigned, captured and recursive", () => {
+    eq(__LOC__, (2, 14, 14), (count(T("a"), 10), count(N(1), 10), count(A([]), 10)))
+    eq(__LOC__, (2, 8, 8), (sum(T("a"), 3), sum(N(1), 3), sum(A([]), 3)))
   })
 })
