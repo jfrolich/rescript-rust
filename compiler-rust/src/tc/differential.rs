@@ -1131,9 +1131,10 @@ pub(crate) fn operations(rng: &mut Rng, plan: impl Into<Plan>, values: usize) ->
                     follow.push(if rng.below(2) == 0 { Op::Generalize(next) } else { Op::GeneralizeStructure(next) });
                     Op::Tag(a, rng.below(8) as u8)
                 }
-                // Two variants over one row variable, copied together. No
-                // other operation of a case sees them: the plain copy
-                // makes two variants of them, OCaml's one (section 8.14).
+                // Two variants over one row variable, copied together by
+                // each of the copies, and a tag given to the first of the
+                // two in the copy: OCaml's copy has one variant, so the
+                // other has the tag too (section 8.14). The case ends there.
                 9 | 10 => {
                     let mut end = vec![Op::BeginDef, Op::Instance(value)];
                     let part = next + 1;
@@ -1148,7 +1149,19 @@ pub(crate) fn operations(rng: &mut Rng, plan: impl Into<Plan>, values: usize) ->
                         1 => Op::GeneralizeStructure(part + 2),
                         _ => Op::Var,
                     });
-                    end.push(Op::Partial(part + 2));
+                    let (copied, source) = (part + 3, part + 2);
+                    match rng.below(4) {
+                        0 => end.push(Op::Partial(source)),
+                        copy => {
+                            end.push(if copy == 1 { Op::Correct(source) } else { Op::Copy(source) });
+                            end.extend([
+                                Op::Copy(copied),
+                                Op::Child(copied + 1, 0),
+                                Op::Tag(a, rng.below(8) as u8),
+                                Op::Unify(copied + 2, copied + 3),
+                            ]);
+                        }
+                    }
                     ops.extend(end);
                     return ops;
                 }
@@ -2651,6 +2664,7 @@ impl New {
                 let root = c.g.repr(operand);
                 let node = c.g.nodes[root.0 as usize];
                 let more = if flags & 8 != 0 && c.is_variant(node) {
+                    c.extras.row_pairs = true;
                     c.end_of_row(node).2
                 } else {
                     let level = c.g.level;

@@ -68,6 +68,11 @@ pub struct Extras {
     /// this one read. Kept by [`Extras::from_segment`] and
     /// [`Extras::univar`], the only two makers of such a row. (R3g)
     pub univars: u32,
+    /// Whether two variants of the graph may share one row variable: set
+    /// where a copy or a unification leaves such a pair, and never cleared
+    /// before the unit ends. While false, [`Checker::merge_row_pairs`] is
+    /// this one read. (CHECKER_REWRITE 8.14)
+    pub row_pairs: bool,
     /// The tables of `Checker::instance_poly`. (R3q)
     pub poly: PolyCopy,
 }
@@ -92,6 +97,7 @@ impl Extras {
             rigid_variants,
             open_polys,
             univars,
+            row_pairs,
             poly:
                 PolyCopy {
                     slots,
@@ -123,6 +129,7 @@ impl Extras {
         *rigid_variants = false;
         open_polys.clear();
         *univars = 0;
+        *row_pairs = false;
         slots.clear();
         edges.clear();
         binders.clear();
@@ -780,6 +787,7 @@ impl Extras {
             holders: Vec::new(),
             row_scratch: Vec::new(),
             copying: false,
+            row_pairs: false,
             passive_variants: false,
             rigid_variants: false,
             open_polys: Vec::new(),
@@ -1726,6 +1734,8 @@ impl Checker {
             self.extras.row_scratch.truncate(base);
             return Ok(());
         }
+        // `unify3` links the two variants in expression mode only.
+        self.extras.row_pairs |= self.umode == super::unify::UnifyMode::Pattern;
         let home = |c: &Checker, last: Ty, top: Node| {
             let node = if last.0 == NONE { top } else { c.g.nodes[last.0 as usize] };
             let ExtraDescriptor::Variant(row) = c.extras.descriptors[node.a as usize] else {
@@ -2942,6 +2952,8 @@ impl Checker {
         // where it is a universal one (`copy_row .. (not dup)`,
         // subst.ml:213).
         let keep = more.0 < first && self.g.nodes[more.0 as usize].level != GENERIC;
+        // The source and its copy are two variants over one row variable.
+        self.extras.row_pairs |= more.0 < first;
         let source = self.g.work[(copy.0 - first) as usize];
         if published >= self.g.nodes[source.0 as usize].arity() {
             if keep {
@@ -5598,6 +5610,7 @@ impl Checker {
         let copied_more = self.sep_child(more);
         let fixed = fixed && self.g.nodes[copied_more.0 as usize].tag() == VAR;
         let kept = if keep { more_node.level } else { NONE };
+        self.extras.row_pairs |= keep;
         let how = FlatRow { last, last_node, more: copied_more, kept, fixed, drop_either: false };
         self.copy_flat_row(c, node, &how, |c, ty| c.sep_child(ty))
     }
@@ -5784,6 +5797,11 @@ impl Checker {
     /// `Checker::copy_refs` reads. Cost: one [`Checker::copy`] of all the
     /// roots.
     fn poly_session(&mut self, result: Ty) -> Ty {
+        if self.extras.row_pairs {
+            let mut roots: Vec<Ty> = self.extras.poly.delayed.iter().map(|pair| pair[1]).collect();
+            roots.extend((result.0 != NONE).then_some(result));
+            self.merge_row_pairs(&roots, false);
+        }
         let first = self.g.nodes.len();
         self.g.copy_begin();
         let copied = if result.0 == NONE { result } else { self.g.copy_ref(result) };

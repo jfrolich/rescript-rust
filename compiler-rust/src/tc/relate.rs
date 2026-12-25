@@ -244,6 +244,10 @@ impl Checker {
             }
             self.g.children(node, true);
         }
+        // `Subst` makes one copy of the variants over one row variable,
+        // whatever its level (subst.ml:183-189). The restore below undoes
+        // the links in the source.
+        self.merge_row_pairs(&[ty], true);
         let level = std::mem::replace(&mut self.g.level, GENERIC);
         let first = self.g.nodes.len();
         let copy = self.g.copy(ty);
