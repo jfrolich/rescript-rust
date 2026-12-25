@@ -96,7 +96,7 @@ each reachable source node once; explicit work stacks avoid Rust recursion.
 program to J-level Bir and back into a fresh JsArena. The old S2.2 stub is not
 this API. Every expression and statement kind is matched exhaustively; lists
 and expression chains use explicit postorder stacks. Legacy identifiers,
-ordered exports, the export set, name reservations, required modules and the
+ordered exports, the export set, required modules and the
 side-effect reason are preserved without allocating new stamps. File-level
 directives and resolver settings are printer inputs, not JsArena fields; the
 shadow comparison must supply the same inputs to both printers.

@@ -22,6 +22,7 @@ use crate::bir::{JsPayload, NodeId, VarFlags, VarId};
 use crate::emit::row::{Kind, flag};
 use crate::js_ir::op::UsedStats;
 use crate::lambda::TagInfo;
+use crate::lambda::lam_compat::FieldRef;
 use crate::lambda::lam_tag_info::FieldAt;
 use crate::name::Name;
 
@@ -88,8 +89,12 @@ pub(crate) struct Projections {
     /// The rows of one climb.
     climb: Vec<u32>,
     /// Per node id whether it stands in a JSX tag that is printed as it is:
-    /// `UNKNOWN`, `IN_TAG`, `OUTSIDE`. Empty unless the unit preserves JSX.
+    /// `UNKNOWN`, `INSIDE`, `OUTSIDE`. Empty unless the unit preserves JSX.
     tags: Vec<u8>,
+    /// Per node id whether it stands in the value of a dead declaration that
+    /// the pass does not map (`Plan::unmapped`): `UNKNOWN`, `INSIDE`,
+    /// `OUTSIDE`. Empty in a unit without one.
+    unmapped: Vec<u8>,
     /// Per element of the block in hand whether an assignment writes it. Empty
     /// for a block nothing writes to, almost every one.
     written: Vec<bool>,
@@ -97,7 +102,7 @@ pub(crate) struct Projections {
     pub(crate) done: Projected,
 }
 const UNKNOWN: u8 = 0;
-const IN_TAG: u8 = 1;
+const INSIDE: u8 = 1;
 const OUTSIDE: u8 = 2;
 
 /// Replace the reads of the block literals the unit declares: call it when no
@@ -117,7 +122,8 @@ const OUTSIDE: u8 = 2;
 /// bytes of its name. For a block of a recursive group the functions around
 /// each read, each once per block ([`stands_before`]); in a unit that
 /// preserves JSX the owners of each read, each once ([`in_tag`]), and one
-/// write per node. A unit with such a recursive block writes once per function
+/// write per node; the same in a unit with a value the pass does not map
+/// ([`in_unmapped`]). A unit with such a recursive block writes once per function
 /// of it. O(1) in a unit without such a declaration. Nothing is
 /// allocated once the storage has held a unit of this size, but the
 /// variables.
@@ -128,6 +134,11 @@ pub(crate) fn project<B: JsStmt>(js: &mut B, a: &mut Pools, plan: &mut Plan<B>, 
         storage.elements.clear();
         storage.passed.clear();
         storage.tags.clear();
+        storage.unmapped.clear();
+        plan.unmapped(a, |node| {
+            storage.unmapped.resize(js.id_bound(a) as usize, UNKNOWN);
+            storage.unmapped[node as usize] = INSIDE;
+        });
         for at in 0..storage.blocks.len() {
             storage.classify(js, a, plan, at, &mut fresh);
         }
@@ -150,6 +161,12 @@ impl Projections {
     fn classify<B: JsStmt>(&mut self, js: &mut B, a: &mut Pools, plan: &mut Plan<B>, at: usize, fresh: &mut Fresh<'_>) {
         self.done.projected_blocks += 1;
         let Block { var, .. } = self.blocks[at];
+        if !self.unmapped.is_empty()
+            && let Some(binder) = a.vars.binder(var)
+            && self.in_unmapped(js, a, binder.0)
+        {
+            return;
+        }
         let first = self.elements.len();
         let made = plan.variables;
         let (elements, done) = (&mut self.elements, &mut self.done);
@@ -253,7 +270,9 @@ impl Projections {
                 Some(Element::Copy) => Replacement::Element(element),
                 Some(Element::Own(variable)) => Replacement::Var(variable),
             };
-            if !self.stays(js, a, at, site, row) {
+            // The pass does not see an assignment in such a value either, and
+            // then replaces the other reads of what it writes: not copied.
+            if !self.stays(js, a, at, site, row) && (self.unmapped.is_empty() || !self.in_unmapped(js, a, reference)) {
                 self.done.projected_reads += 1;
                 js.replace_read(a, reference, with);
             }
@@ -267,18 +286,18 @@ impl Projections {
     fn read<B: JsStmt>(&self, js: &B, a: &Pools, at: usize, reference: u32) -> Option<(u32, bool)> {
         let Block { var, len, .. } = self.blocks[at];
         // OCaml goes by the position, whatever the name (ml:297-317).
-        let (name, position) = match js.read_of(a, reference)? {
-            Read::Index(index) => (None, index),
-            Read::Field(label, position) => (Some(a.text(label)), position.get()?),
+        let field = match js.read_of(a, reference)? {
+            Read::Index(index) => FieldRef::at(index),
+            Read::Field(label, position) => position.field(a.text(label))?,
         };
-        let field = js
+        let found = js
             .declared_block(a, var, |js, a, block| {
-                a.block_tag(js.info_of(a, block).expect("a block literal has a tag")).field_at(position, name, len as usize)
+                a.block_tag(js.info_of(a, block).expect("a block literal has a tag")).field_at(field, len as usize)
             })
             .expect("the declaration of a block with elements");
-        match field {
+        match found {
             FieldAt::Written(element) => Some((index(element), true)),
-            FieldAt::NotWritten => Some((len + u32::try_from(position).ok()?, false)),
+            FieldAt::NotWritten => Some((len + u32::try_from(field.position).ok()?, false)),
             FieldAt::Missing => None,
         }
     }
@@ -363,28 +382,44 @@ impl Projections {
     /// a lowercase name, which JSX reads as an intrinsic element (#7432).
     /// Cost: one step per owner of the reference that no call has passed.
     fn in_tag<B: Js>(&mut self, js: &B, a: &Pools, reference: u32) -> bool {
-        self.tags.resize(js.id_bound(a) as usize, UNKNOWN);
-        self.climb.clear();
-        let mut at = reference;
-        let found = loop {
-            if self.tags[at as usize] != UNKNOWN {
-                break self.tags[at as usize];
-            }
-            self.done.projected_climbed += 1;
-            self.climb.push(at);
-            if matches!(js.kind_of(a, at), Kind::Dot | Kind::Index) && matches!(js.jsx_head(a, at), Some((JsxHead::Tag, _))) {
-                break IN_TAG;
-            }
-            match js.owner(a, at) {
-                Some(owner) => at = owner,
-                None => break OUTSIDE,
-            }
-        };
-        for &passed in &self.climb {
-            self.tags[passed as usize] = found;
-        }
-        found == IN_TAG
+        let is_tag = |at| matches!(js.kind_of(a, at), Kind::Dot | Kind::Index) && matches!(js.jsx_head(a, at), Some((JsxHead::Tag, _)));
+        stands_in(js, a, (&mut self.tags, &mut self.climb), &mut self.done, reference, is_tag)
     }
+
+    /// Whether the node `id` stands in a value that the pass does not map: in
+    /// it every read of a block stays and no block is taken apart
+    /// (js_pass_flatten_and_mark_dead.ml:190). Asked only in a unit that has
+    /// one. Cost: one step per owner of the node that no call has passed.
+    fn in_unmapped<B: Js>(&mut self, js: &B, a: &Pools, id: u32) -> bool {
+        stands_in(js, a, (&mut self.unmapped, &mut self.climb), &mut self.done, id, |_| false)
+    }
+}
+
+/// Whether the node `id` is, or stands in, one that `known` has as `INSIDE` or
+/// that `is` accepts; `known` has the answer for every node passed after it.
+/// Cost: one step per owner of the node that `known` has no answer for.
+fn stands_in<B: Js>(js: &B, a: &Pools, (known, climb): (&mut Vec<u8>, &mut Vec<u32>), done: &mut Projected, id: u32, is: impl Fn(u32) -> bool) -> bool {
+    known.resize(js.id_bound(a) as usize, UNKNOWN);
+    climb.clear();
+    let mut at = id;
+    let found = loop {
+        if known[at as usize] != UNKNOWN {
+            break known[at as usize];
+        }
+        done.projected_climbed += 1;
+        climb.push(at);
+        if is(at) {
+            break INSIDE;
+        }
+        match js.owner(a, at) {
+            Some(owner) => at = owner,
+            None => break OUTSIDE,
+        }
+    };
+    for &passed in climb.iter() {
+        known[passed as usize] = found;
+    }
+    found == INSIDE
 }
 
 /// The site at `next` in the chain of its variable, and its row when it is a

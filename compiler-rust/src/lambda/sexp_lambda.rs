@@ -227,7 +227,7 @@ fn field_dbg_info(info: &FieldDbgInfo) -> Sexp {
     match info {
         FieldDbgInfo::Record { name } => Sexp::list(vec![Sexp::atom("Fld_record"), string(name)]),
         FieldDbgInfo::Module { name } => Sexp::list(vec![Sexp::atom("Fld_module"), string(name)]),
-        FieldDbgInfo::RecordInline { name } => {
+        FieldDbgInfo::RecordInline { name, .. } => {
             Sexp::list(vec![Sexp::atom("Fld_record_inline"), string(name)])
         }
         FieldDbgInfo::RecordExtension { name } => {
@@ -246,7 +246,7 @@ fn field_dbg_info(info: &FieldDbgInfo) -> Sexp {
 fn set_field_dbg_info(info: &SetFieldDbgInfo) -> Sexp {
     match info {
         SetFieldDbgInfo::RecordSet(s) => Sexp::list(vec![Sexp::atom("Fld_record_set"), string(s)]),
-        SetFieldDbgInfo::RecordInlineSet(s) => {
+        SetFieldDbgInfo::RecordInlineSet(s, _) => {
             Sexp::list(vec![Sexp::atom("Fld_record_inline_set"), string(s)])
         }
         SetFieldDbgInfo::RecordExtensionSet(s) => {
