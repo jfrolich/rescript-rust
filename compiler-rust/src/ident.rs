@@ -50,8 +50,13 @@ pub const STORE_STAMP_BASE: i32 = 1 << 29;
 /// Every unit numbers its identifiers from the same start, and the signature
 /// of a loaded unit names its own items by them. In a range of their own the
 /// identifiers of the unit being compiled are never the same as such a name
-/// (`Ident::same`), so no lookup by stamp in one unit answers for another. The
-/// range is above the published one, for a loaded identifier is older than
+/// (`Ident::same`), so no lookup by stamp in one unit answers for another. That
+/// holds until the unit is published, which takes the offset off: an identifier
+/// it copied from a loaded unit gets a stamp of this unit there
+/// (`cmi::portable_types::remap_saved_ident`). Names copied from two units can
+/// still have one stamp.
+///
+/// The range is above the published one, for a loaded identifier is older than
 /// every type variable of the unit, and below `GENERIC_LEVEL`, with which
 /// levels taken from stamps are compared.
 /// [`published_stamp`] takes it off again.

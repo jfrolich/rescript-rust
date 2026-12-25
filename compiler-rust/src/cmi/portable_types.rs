@@ -1133,8 +1133,9 @@ pub(crate) fn serialize_for_publication(
 }
 
 /// Naming input shared by the direct builder and check-only oracle. Each
-/// store binder consumes one fresh compilation stamp, independent of which
-/// representation reads it. This is not a replay of store-building effects.
+/// store binder, and each one copied from a loaded unit, consumes one fresh
+/// compilation stamp, independent of which representation reads it. This is
+/// not a replay of store-building effects.
 struct PublicationStamps<'a> {
     ctx: &'a TypeContext,
     assigned: std::cell::RefCell<AHashMap<i32, i32>>,
@@ -1202,15 +1203,20 @@ fn serialize_pers_struct_inner(
     )
 }
 
-/// Apply the publication's deterministic store-binder mapping before
-/// either shared nodes or bytes are produced. Graph indices are untouched.
+/// Apply the publication's deterministic binder mapping before either shared
+/// nodes or bytes are produced. Graph indices are untouched.
 ///
 /// A stamp of the unit being compiled leaves that unit's range
-/// ([`crate::ident::published_stamp`]).
+/// ([`crate::ident::published_stamp`]). An item copied from a loaded unit
+/// (`module type S = module type of A.Sub`) has a stamp of that unit, which
+/// an own identifier would meet there: it gets a stamp of this unit first, as
+/// OCaml gives it when it loads the signature (`Subst.signature`,
+/// compiler/ml/env.ml:593, compiler/ml/subst.ml:322-364). At most one probe.
 fn remap_saved_ident(id: &mut crate::ident::Ident, stamps: &dyn Fn(i32) -> Option<i32>) {
-    use crate::ident::{STORE_STAMP_BASE, published_stamp};
+    use crate::ident::{STORE_STAMP_BASE, UNIT_STAMP_OFFSET, published_stamp};
+    use crate::types::predef::PREDEF_STAMP_BARRIER;
     let mut stamp = id.stamp();
-    if stamp >= STORE_STAMP_BASE {
+    if stamp > PREDEF_STAMP_BARRIER && !(UNIT_STAMP_OFFSET..STORE_STAMP_BASE).contains(&stamp) {
         stamp = stamps(stamp).unwrap_or(stamp);
     }
     stamp = published_stamp(stamp);
@@ -1239,9 +1245,11 @@ fn remap_saved_path(p: &mut Path, stamps: &dyn Fn(i32) -> Option<i32>) {
         }
     };
 }
-/// Give every identifier with a store stamp the stamp `stamps` maps it to,
-/// before either shared nodes or bytes are produced. Graph indices are
-/// untouched. `stamps` is asked only for stamps of the store range.
+/// Give every identifier with a store stamp or one of a loaded unit the stamp
+/// `stamps` maps it to, before either shared nodes or bytes are produced.
+/// Graph indices are untouched. `stamps` is asked for no stamp of the unit
+/// being compiled and for no predefined one. Once for each signature: what it
+/// writes looks like a stamp of a loaded unit.
 fn remap_saved_stamps(
     sig: &mut Signature,
     graph: &mut PortableTypeGraph,
@@ -3090,6 +3098,67 @@ mod identity_tests {
         });
         assert_eq!(crate::binser::to_vec(&(&sig, &graph)).unwrap(), expected);
         assert!(matches!(&sig[0], SignatureItem::SigModule(id, ..) if id.same(&mapped)));
+    }
+
+    #[test]
+    fn a_copied_item_and_an_own_one_never_get_one_stamp() {
+        use crate::ident::{Ident, IdentFlags, UNIT_STAMP_OFFSET};
+        use crate::types::decl::RecStatus;
+        // `type e` of another unit with stamp 1005, and around a module whose
+        // own `type e` is the fifth identifier of this unit.
+        let copied = Ident::new("e", 1005, IdentFlags::NONE);
+        let own = Ident::new("e", UNIT_STAMP_OFFSET + 1005, IdentFlags::NONE);
+        let predefined = Ident::new("int", 1, IdentFlags::NONE);
+        let modtype = |id, mtd_type| {
+            SignatureItem::SigModtype(
+                id,
+                ModtypeDeclaration {
+                    mtd_type,
+                    mtd_attributes: vec![],
+                    mtd_loc: DeclLoc::none(),
+                },
+            )
+        };
+        let names = |id| ModuleType::MtyIdent(Path::pident(id));
+        let nested = vec![
+            modtype(own, Some(names(copied))),
+            modtype(predefined, Some(names(own))),
+        ];
+        let mut sig = vec![
+            modtype(copied, None),
+            SignatureItem::SigModule(
+                Ident::new("M", UNIT_STAMP_OFFSET + 1006, IdentFlags::NONE),
+                ModuleDeclaration {
+                    md_type: ModuleType::MtySignature(Arc::new(nested)),
+                    md_attributes: vec![],
+                    md_loc: DeclLoc::none(),
+                    md_path: None,
+                },
+                RecStatus::TrecNot,
+            ),
+        ];
+        let mut graph = PortableTypeGraph {
+            entries: vec![],
+            variant_layouts: vec![],
+            mutabilities: vec![],
+        };
+        remap_saved_stamps(&mut sig, &mut graph, &|stamp| {
+            assert_eq!(stamp, 1005);
+            Some(UNIT_STAMP_OFFSET + 1007)
+        });
+        let [SignatureItem::SigModtype(outer, _), SignatureItem::SigModule(_, module, _)] = &sig[..]
+        else {
+            panic!("two items")
+        };
+        let ModuleType::MtySignature(nested) = &module.md_type else { panic!("a signature") };
+        let [SignatureItem::SigModtype(inner, of_outer), SignatureItem::SigModtype(kept, of_inner)] =
+            &nested[..]
+        else {
+            panic!("two items")
+        };
+        assert_eq!((outer.stamp(), inner.stamp(), kept.stamp()), (1007, 1005, 1));
+        assert_eq!(of_outer.mtd_type, Some(names(*outer)));
+        assert_eq!(of_inner.mtd_type, Some(names(*inner)));
     }
 
     #[test]
