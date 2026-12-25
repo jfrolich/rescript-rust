@@ -186,6 +186,8 @@ const PROGRAMS: &[(&str, usize)] = &[
     ("type t<'a> = list<'b> constraint 'a = array<'b>\ntype r = {k: 'b. t<array<'b>>}\nlet mk = _ => list{}\nlet x = {k: mk({k: mk({k: mk({let rec g = x => g(x); 1})})})}", 1),
     // One partial match and no other: a default is in no parameter's own match.
     ("type o = N | S(int)\nlet f = (~a as S(x)=N, ()) => x", 1),
+    // This one would fit the option of the parameter too.
+    ("let f = (~a as Some(x)=Some(1), ()) => x", 1),
     // A partial match is told at once, a case that is not needed at the end.
     (
         "type s = P | Q\nlet f = (x: s) => switch x { | P => 1 }\nlet a = v\nlet g = (x: s) => switch x { | P => 1 | Q => 2 | _ => v }\nlet h = (x: s) => switch x { | Q => 1 }\nlet b = moved",
