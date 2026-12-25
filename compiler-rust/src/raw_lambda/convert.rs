@@ -19,7 +19,7 @@ use crate::js_ir::{Kind, ModuleId};
 use crate::lambda::Constant;
 use crate::lambda::LamLoc;
 use crate::lambda::arena::{Node, View};
-use crate::lambda::lam_compat::LetKind;
+use crate::lambda::lam_compat::{ArmConstructor, LetKind};
 use crate::lambda::lam_constant::{
     ConstructorRuntimeTag, ConstructorTag as PointerConstructorTag, PointerInfo,
 };
@@ -354,7 +354,9 @@ fn raw_record_field_access(lbl: &LabelDescription) -> (i32, FieldDbgInfo) {
             FieldDbgInfo::Record { name }
         }
         RecordRepresentation::RecordUnboxed(_) => FieldDbgInfo::Record { name },
-        RecordRepresentation::RecordInlined { .. } => FieldDbgInfo::RecordInline { name },
+        RecordRepresentation::RecordInlined { name: constructor, .. } => {
+            FieldDbgInfo::RecordInline { name, constructor: ArmConstructor::new(constructor) }
+        }
         RecordRepresentation::RecordExtension => FieldDbgInfo::RecordExtension { name },
     };
     let pos = match lbl.lbl_repres {
@@ -371,7 +373,9 @@ fn raw_record_setfield_access(lbl: &LabelDescription) -> Option<(i32, SetFieldDb
             SetFieldDbgInfo::RecordSet(name)
         }
         RecordRepresentation::RecordUnboxed(_) => return None,
-        RecordRepresentation::RecordInlined { .. } => SetFieldDbgInfo::RecordInlineSet(name),
+        RecordRepresentation::RecordInlined { name: constructor, .. } => {
+            SetFieldDbgInfo::RecordInlineSet(name, ArmConstructor::new(constructor))
+        }
         RecordRepresentation::RecordExtension => SetFieldDbgInfo::RecordExtensionSet(name),
     };
     let pos = match lbl.lbl_repres {
@@ -6583,9 +6587,12 @@ mod tests {
         if params.is_empty() { Some(*id) } else { None }
     }
 
+    /// `try body_value catch | name => handler_value`, its pattern typed in
+    /// `pat_env`.
     fn simple_extension_try(
         arena: &mut ParseArena,
         ta: &mut TypedArena,
+        pat_env: EnvRef,
         name: &str,
         body_value: i64,
         handler_value: i64,
@@ -6614,7 +6621,7 @@ mod tests {
                 ),
                 LocIdx::none(),
                 crate::types::TypeExprRef(0),
-                EnvRef(0),
+                pat_env,
             )),
             ta.push_expr(Expression::new(
                 ExpressionDesc::Texp_constant(TConstant::Int(handler_value)),
@@ -6808,18 +6815,18 @@ mod tests {
     fn raw_sequence_converts_rhs_before_lhs_for_raise_counts() {
         let mut typed_arena = crate::types::typedtree::TypedArena::new();
         let mut arena = ParseArena::new();
-        let first_try = simple_extension_try(&mut arena, &mut typed_arena, "A", 1, 11);
-        let second_try = simple_extension_try(&mut arena, &mut typed_arena, "B", 2, 22);
+        let id_gen = IdGenerator::new();
+        let ctx = TypeContext::new(std::sync::Arc::new(id_gen));
+        let env = initial_env(&ctx);
+        let pat_env = ctx.store_typed_env(&env);
+        let first_try = simple_extension_try(&mut arena, &mut typed_arena, pat_env, "A", 1, 11);
+        let second_try = simple_extension_try(&mut arena, &mut typed_arena, pat_env, "B", 2, 22);
         let sequence = Expression::new(
             ExpressionDesc::Texp_sequence(first_try, second_try),
             LocIdx::none(),
             crate::types::TypeExprRef(0),
             EnvRef(0),
         );
-
-        let id_gen = IdGenerator::new();
-        let ctx = TypeContext::new(std::sync::Arc::new(id_gen));
-        let env = initial_env(&ctx);
         let rb = RawArena::new();
         let mut converter = RawLambdaConverter::new(&arena, &typed_arena, &ctx, &env, &rb);
         let lam = converter.convert_expr_raw(&sequence);
@@ -6835,8 +6842,12 @@ mod tests {
     fn raw_structure_eval_converts_tail_before_head_for_raise_counts() {
         let mut typed_arena = crate::types::typedtree::TypedArena::new();
         let mut arena = ParseArena::new();
-        let first_try = simple_extension_try(&mut arena, &mut typed_arena, "A", 1, 11);
-        let second_try = simple_extension_try(&mut arena, &mut typed_arena, "B", 2, 22);
+        let id_gen = IdGenerator::new();
+        let ctx = TypeContext::new(std::sync::Arc::new(id_gen));
+        let env = initial_env(&ctx);
+        let pat_env = ctx.store_typed_env(&env);
+        let first_try = simple_extension_try(&mut arena, &mut typed_arena, pat_env, "A", 1, 11);
+        let second_try = simple_extension_try(&mut arena, &mut typed_arena, pat_env, "B", 2, 22);
         let structure = Structure {
             str_items: typed_arena.push_structure_items(vec![
                 StructureItem {
@@ -6853,10 +6864,6 @@ mod tests {
             str_type: Vec::new(),
             str_final_env: EnvRef(0),
         };
-
-        let id_gen = IdGenerator::new();
-        let ctx = TypeContext::new(std::sync::Arc::new(id_gen));
-        let env = initial_env(&ctx);
         let rb = RawArena::new();
         let mut converter = RawLambdaConverter::new(&arena, &typed_arena, &ctx, &env, &rb);
         let lam = converter.convert_structure(&structure);
@@ -6876,22 +6883,22 @@ mod tests {
     fn raw_nonrecursive_let_converts_bindings_in_source_order_for_raise_counts() {
         let mut typed_arena = crate::types::typedtree::TypedArena::new();
         let mut arena = ParseArena::new();
+        let id_gen = IdGenerator::new();
+        let ctx = TypeContext::new(std::sync::Arc::new(id_gen));
+        let env = initial_env(&ctx);
+        let pat_env = ctx.store_typed_env(&env);
         let first_id = Ident::create_local("first");
         let second_id = Ident::create_local("second");
         let bindings = vec![
             {
-                let expr = simple_extension_try(&mut arena, &mut typed_arena, "A", 1, 11);
+                let expr = simple_extension_try(&mut arena, &mut typed_arena, pat_env, "A", 1, 11);
                 simple_value_binding(&mut typed_arena, first_id, expr)
             },
             {
-                let expr = simple_extension_try(&mut arena, &mut typed_arena, "B", 2, 22);
+                let expr = simple_extension_try(&mut arena, &mut typed_arena, pat_env, "B", 2, 22);
                 simple_value_binding(&mut typed_arena, second_id, expr)
             },
         ];
-
-        let id_gen = IdGenerator::new();
-        let ctx = TypeContext::new(std::sync::Arc::new(id_gen));
-        let env = initial_env(&ctx);
         let rb = RawArena::new();
         let mut converter = RawLambdaConverter::new(&arena, &typed_arena, &ctx, &env, &rb);
         let lam = converter.convert_let_with_body_raw(
