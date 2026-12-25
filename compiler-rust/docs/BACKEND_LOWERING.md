@@ -1759,6 +1759,15 @@ wraps around at 31 bits. Labels
 are allocated lazily, not on entering a loop
 (`compiler/core/lam_compile_context.ml:92-102`).
 
+An operand that is not compiled for the output can still count. `false && X`
+is `false` in a return (`Lambda.sequand`), but a branch of a conditional that
+is itself asked for its value first is compiled for an assignment too, and
+there `compile_sequand` compiles `X` (`compiler/core/lam_compile.ml:1257-1299`).
+Below two such levels the new lowering lowers `X` once as a value, records its
+labels and releases it (`Kind::Dropped`); elsewhere it does not enter `X`.
+In the same pass `false || X` asks `X` for its value, where a return leaves `X`
+alone (`label.rs`, `PASSED`). Fixture `dropped_operand_labels.res`.
+
 The fixture and its OCaml-generated `.mjs` cover the original return shape,
 a non-return conditional, nested loops, and string dispatch. The minimal
 before-change outputs are recorded in

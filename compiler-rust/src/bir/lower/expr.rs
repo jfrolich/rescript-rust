@@ -13,6 +13,10 @@ pub(super) enum Resume {
     Variant(super::variant::Variant),
     Untagged(super::untagged::Untagged),
     If(super::cond::Conditional),
+    /// `false && operand` or `true || operand` in a return: the operand is
+    /// lowered for its loop labels only (`State::drops_labels`). `loops` is
+    /// how many there were before it.
+    Dropped { operand: NodeId, value: bool, loops: u32 },
     Call(super::call::Call),
     Prim(super::prim::Prim),
     Record(super::record::Record),
@@ -79,6 +83,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         }
         match *resume {
             Resume::Rec(_) | Resume::Loop(_) => unreachable!("group or loop handled above"),
+            Resume::Dropped { operand, .. } => into.push((Cx { cont: Cont::Value(Tail::No), ..cx }, operand)),
             Resume::Assign { value, .. } => into.push((Cx { cont: Cont::Value(Tail::No), ..cx }, value)),
             Resume::Try(_) | Resume::If(_) | Resume::Switch(_) | Resume::Variant(_) | Resume::Untagged(_)
             | Resume::Catch(_) | Resume::Exit(_) => unreachable!("control handled above"),
@@ -140,6 +145,13 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         if let Resume::Switch(frame) = resume { return self.switch_child(cx, *frame, index, child); }
         if let Resume::Catch(frame) = resume { return self.catch_child(cx, *frame, index, child); }
         if let Resume::Exit(exit) = resume { return self.exit_child(cx, exit, index, child); }
+        if let Resume::Dropped { loops, .. } = *resume {
+            let mut out = self.realize(cx, child);
+            if let Some(value) = out.value.take() { self.js.release(&mut self.arena, value); }
+            self.release_run(out.stmts);
+            self.drop_labels(loops);
+            return Probed::Out(Out { stmts: self.statements.mark(), value: None, finished: Finished::False });
+        }
         if matches!(resume, Resume::Call(_) | Resume::Prim(_) | Resume::Record(_)) {
             let mut out = self.realize(cx, child);
             if let Resume::Prim(prim) = resume {
@@ -165,7 +177,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         let force = match resume {
             Resume::Rec(_) | Resume::Loop(_) => unreachable!("group or loop handled above"),
             Resume::Try(_) | Resume::If(_) | Resume::Switch(_) | Resume::Variant(_) | Resume::Untagged(_)
-            | Resume::Catch(_) | Resume::Exit(_) => unreachable!("control handled above"),
+            | Resume::Catch(_) | Resume::Exit(_) | Resume::Dropped { .. } => unreachable!("control handled above"),
             Resume::Call(_) | Resume::Prim(_) | Resume::Record(_) => unreachable!("arguments handled above"),
             Resume::Assign { .. } => false,
             Resume::Let { value, .. } => value.is_some() && index == 0,
@@ -199,6 +211,11 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             Resume::Catch(frame) => self.finish_catch(cx, frame),
             Resume::Exit(exit) => self.finish_exit(cx, exit, children),
             Resume::If(conditional) => self.finish_conditional(cx, conditional, children),
+            Resume::Dropped { value, .. } => {
+                children.next().expect("the released operand");
+                let value = self.js.boolean(&mut self.arena, value);
+                self.probe_leaf(cx, value)
+            }
             Resume::Call(call) => self.finish_application(cx, call, children),
             Resume::Prim(_) | Resume::Record(_) => unreachable!("primitive finished by dispatch"),
             Resume::Let { value, .. } => {
