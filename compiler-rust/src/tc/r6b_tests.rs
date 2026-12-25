@@ -476,7 +476,7 @@ const PATTERNS: &[(&str, Option<(ErrorKind, &str)>)] = &[
     // Parameter.
     ("let f = (#a(x)) => x", None),
     // Parameters.
-    ("let f = (#a(x), {contents: #b(y)}) => (x, y)", None),
+    ("type c<'a> = {mutable contents: 'a}\nlet f = (#a(x), {contents: #b(y)}) => (x, y)", None),
     // Parameter wildcard.
     ("let f = (#a(x) | #b(x)) => x", None),
     // Let.
