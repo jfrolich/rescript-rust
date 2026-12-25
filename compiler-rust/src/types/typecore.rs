@@ -21919,9 +21919,21 @@ where
                 module_path,
             )),
         },
+        // A type node two signatures share (`module type of M` beside `M`, the
+        // parameter of a functor that returns it) is one node a signature in
+        // the copy: the binders of the two may have the same stamps, and the
+        // copy is qualified in place, each signature with its own path.
+        // `Subst.type_expr` (compiler/ml/subst.ml) copies for every item.
         crate::types::decl::ModuleType::MtySignature(sig_items) => {
+            let mut cache = TypeExprRefMap::new();
             crate::types::decl::ModuleType::MtySignature(std::sync::Arc::new(
-                copy_lookup_signature_with_paths(sig_items, ctx, cache, type_path, module_path),
+                copy_lookup_signature_with_paths(
+                    sig_items,
+                    ctx,
+                    &mut cache,
+                    type_path,
+                    module_path,
+                ),
             ))
         }
     }
