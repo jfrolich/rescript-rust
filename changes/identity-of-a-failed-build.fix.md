@@ -1,0 +1,1 @@
+- After a first build that failed, a build with another compiler version or a changed configuration compiles everything again. It went on from the modules of the failed build, whose JavaScript could be out of date.

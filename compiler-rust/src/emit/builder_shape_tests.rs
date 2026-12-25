@@ -7,8 +7,9 @@
 //! one reformat, and the opt-in printer's of the JS IR (`emit/build.rs`); its
 //! flags, kinds and operands must be those of the rows. No expected text is
 //! written down.
-use super::super::builder::tests::{mode, statements::{print_program, written}};
-use super::super::builder::{Below, Reference, S, var};
+use super::super::builder::tests::{mode, replay::up_to, statements::{print_program, written}};
+use super::super::builder::{Below, List, Reference, S, var};
+use super::super::builder_program::{Case, fun};
 use super::*;
 use crate::bir::j::plain;
 use crate::bir::j::rows::Rows;
@@ -1502,6 +1503,218 @@ fn the_walks_reach_every_operand_of_every_form() {
             assert!(value.row.has(flag::HAS_GLOBAL), "{t:?}");
             let expected = if throw { b.throw(value) } else { b.exp(value) };
             assert_eq!(text(&mut b, statement), text(&mut b, expected));
+        }
+    }
+}
+
+/// A unit whose variable `n` is `v<n>`, which it calls by `.0[n]`.
+struct Numbered(Vec<String>);
+impl super::super::builder_seal::Unit for Numbered {
+    fn name(&self, variable: u32) -> &str {
+        &self.0[variable as usize]
+    }
+    fn label(&self, _: u32) -> &str {
+        unreachable!("no label")
+    }
+    fn is_full_call(&self, _: u32) -> bool {
+        false
+    }
+    fn this(&self, _: u32) -> Option<u32> {
+        None
+    }
+    fn is_cons(&self, _: u32) -> bool {
+        false
+    }
+    fn is_one(&self, _: crate::emit::builder_equal::Shared, left: u32, right: u32) -> bool {
+        left == right
+    }
+}
+
+type Over = for<'a> fn(&mut Builder<'a>, &mut dyn FnMut(&mut Builder<'a>) -> J<'a>) -> S<'a>;
+
+/// The forms of the other slices a descent for a global meets, each over the
+/// operands drawn from `next`, in the order they are read.
+const OVER: [(&str, Over); 17] = [
+    ("typeof", |b, next| { let v = next(b); let v = b.typeof_(v); b.exp(v) }),
+    ("not", |b, next| { let v = next(b); let v = b.not(v); b.exp(v) }),
+    ("bnot", |b, next| { let v = next(b); let v = b.bnot(v); b.exp(v) }),
+    ("in", |b, next| { let (l, r) = (next(b), next(b)); let v = b.in_(l, r); b.exp(v) }),
+    ("string append", |b, next| { let (l, r) = (next(b), next(b)); let v = b.str_append(l, r); b.exp(v) }),
+    ("index", |b, next| { let (l, r) = (next(b), next(b)); let v = b.index(l, r); b.exp(v) }),
+    ("a member no identifier names", |b, next| { let v = next(b); let v = b.dot(v, "a-b", None, false); b.exp(v) }),
+    ("assignment to an item", |b, next| {
+        let (object, index) = (next(b), next(b));
+        let item = b.index(object, index);
+        let value = next(b);
+        let v = b.bin(BinOp::Eq, item, value);
+        b.exp(v)
+    }),
+    ("assignment to a member no identifier names", |b, next| {
+        let object = next(b);
+        let member = b.dot(object, "a-b", None, false);
+        let value = next(b);
+        let v = b.bin(BinOp::Eq, member, value);
+        b.exp(v)
+    }),
+    ("=== null", |b, next| { let (l, r) = (next(b), b.null()); let v = b.bin(BinOp::EqEqEq, l, r); b.exp(v) }),
+    ("null ===", |b, next| { let (l, r) = (b.null(), next(b)); let v = b.bin(BinOp::EqEqEq, l, r); b.exp(v) }),
+    ("new", |b, next| {
+        let (callee, mark) = (next(b), b.mark());
+        for _ in 0..2 {
+            let argument = next(b);
+            b.push(argument);
+        }
+        let v = b.new_(callee, mark);
+        b.exp(v)
+    }),
+    ("range", |b, next| {
+        let (init, end) = (next(b), next(b));
+        b.for_range(None, 5, Some(init), up_to(end), List::EMPTY)
+    }),
+    ("range with a computed bound", |b, next| {
+        let (init, end) = (next(b), next(b));
+        let end = b.length(end);
+        b.for_range(None, 5, Some(init), up_to(end), List::EMPTY)
+    }),
+    ("range over a variable", |b, next| {
+        // No assignment writes a global, so the target is none.
+        let (target, end) = (b.reference(1, 0), next(b));
+        b.for_range_existing(None, target, up_to(end), List::EMPTY)
+    }),
+    ("for of", |b, next| { let v = next(b); b.for_of(None, 5, v, List::EMPTY, false) }),
+    ("switch", |b, next| {
+        let v = next(b);
+        let mark = b.stage_mark();
+        let body = b.block(List::EMPTY);
+        b.stage(body);
+        let clauses = b.list(mark);
+        b.switch(v, std::iter::once(Case { test: Option::Some(Scalar::Int(1)), breaks: true }), clauses, 0, false)
+    }),
+];
+
+/// The descent meets the globals of every form in the order of its operands,
+/// and the one that is shadowed is written `globalThis.name`: that one and no
+/// other, whichever it is.
+#[test]
+fn of_the_globals_of_a_form_only_the_one_that_is_shadowed_is_qualified() {
+    // Descends into `make()`, for each global once as the shadowed one.
+    fn check(name: &str, make: &dyn for<'a> Fn(&mut Builder<'a>) -> (S<'a>, u32)) -> u32 {
+        let mut shadowed = 0;
+        loop {
+            let allocator = Allocator::default();
+            let mut b = Builder::new(&allocator);
+            let (statement, count) = make(&mut b);
+            let mut met = Vec::new();
+            b.below(&statement, flag::HAS_GLOBAL, |below| {
+                met.push(below);
+                below == Below::Global(100 + shadowed)
+            });
+            assert_eq!(met, (0..count).map(|at| Below::Global(100 + at)).collect::<Vec<_>>(), "{name}: in order");
+            let mark = b.stage_mark();
+            b.stage(statement);
+            let list = b.list(mark);
+            let variables = 100 + count;
+            let list = b.seal(list, &Numbered((0..variables).map(|n| format!("v{n}")).collect())).expect("no source map");
+            let body = b.statements_of(list);
+            let written = print_program(&b, body, variables);
+            for at in 0..count {
+                let global = format!("v{}", 100 + at);
+                assert!(written.contains(&global), "{name}: {written}");
+                assert_eq!(written.contains(&format!("globalThis.{global}")), at == shadowed, "{name}: {written}");
+            }
+            shadowed += 1;
+            if shadowed == count {
+                return count;
+            }
+        }
+    }
+    let mut count = 0;
+    for (name, over) in OVER {
+        count += check(name, &|b| {
+            let mut drawn = 0;
+            let statement = over(b, &mut |b| {
+                drawn += 1;
+                b.reference(99 + drawn, var::GLOBAL)
+            });
+            (statement, drawn)
+        });
+    }
+    assert_eq!(count, 27);
+    for at in 0..forms(&mut || v(1)).len() {
+        // Only the form in hand draws from 100 on.
+        let mut drawn = 0;
+        let made = forms(&mut || {
+            drawn += 1;
+            T::Var(drawn, var::GLOBAL)
+        });
+        let printed = format!("{:?}", made[at]);
+        let own: Vec<u32> = (1..=drawn).filter(|global| printed.contains(&format!("Var({global}, {})", var::GLOBAL))).collect();
+        let mut drawn = 0;
+        let made = forms(&mut || {
+            drawn += 1;
+            if own.contains(&drawn) { T::Var(100 + drawn - own[0], var::GLOBAL) } else { v(1) }
+        });
+        let form = &made[at];
+        count += check(&format!("{form:?}"), &|b| {
+            let value = built(form, b);
+            (b.exp(value), own.len() as u32)
+        });
+    }
+    assert_eq!(count, 27 + 29);
+}
+
+/// The operand positions of [`OVER`] and of a copy hand on the flags a node
+/// inherits.
+#[test]
+fn every_operand_of_the_other_forms_hands_its_flags_on() {
+    for bit in [flag::HAS_FUN, flag::SEAL, flag::HAS_GLOBAL] {
+        let mut count = 0;
+        for (name, over) in OVER {
+            let mut at = 0;
+            loop {
+                let allocator = Allocator::default();
+                let mut b = Builder::new(&allocator);
+                let mut drawn = 0;
+                let statement = over(&mut b, &mut |b| {
+                    drawn += 1;
+                    built(&if drawn - 1 == at { T::Flagged(bit) } else { v(1) }, b)
+                });
+                assert_eq!(statement.row.flags & INHERITED, if at < drawn { bit } else { 0 }, "{name}: operand {at}");
+                count += u32::from(at < drawn);
+                at += 1;
+                if at > drawn {
+                    break;
+                }
+            }
+        }
+        assert_eq!(count, 27);
+        let allocator = Allocator::default();
+        let mut b = Builder::new(&allocator);
+        let leaf = built(&T::Flagged(bit), &mut b);
+        assert_eq!(b.copy_leaf(&leaf.expr).row.flags & INHERITED, bit);
+        let member = b.dot(leaf, "a", None, false);
+        assert_eq!(b.copy_members(&member.expr, |_| {}).row.flags & INHERITED, bit);
+        let leaf = b.reference(1, 0);
+        assert_eq!(b.copy_leaf(&leaf.expr).row.flags & INHERITED, 0);
+    }
+}
+
+/// The body of a function is not below its node: whatever flags it has, the
+/// literal has `HAS_FUN` and no other, as a method too.
+#[test]
+fn a_function_has_no_flag_of_its_body() {
+    for bit in [0, flag::HAS_FUN, flag::SEAL, flag::HAS_GLOBAL] {
+        for form in [0, fun::METHOD] {
+            let allocator = Allocator::default();
+            let mut b = Builder::new(&allocator);
+            let value = built(&T::Flagged(bit), &mut b);
+            let mark = b.stage_mark();
+            let statement = b.exp(value);
+            assert_eq!(statement.row.flags & INHERITED, bit);
+            b.stage(statement);
+            let body = b.list(mark);
+            let literal = b.function(0, [6, 7].into_iter(), form, None, body);
+            assert_eq!(literal.row.flags & INHERITED, flag::HAS_FUN);
         }
     }
 }

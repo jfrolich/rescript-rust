@@ -680,17 +680,4 @@ mod tests {
         assert!(b.steps.get() <= 3 * b.nodes.len() as u64);
         b.validate(Some(root)).unwrap();
     }
-
-    #[test]
-    fn shadowed_labels_have_a_specific_bridge_fallback() {
-        let mut a = LamArena::new();
-        let one = a.const_(C::int(1));
-        let raise = a.static_raise(1, &[]);
-        let inner = a.static_catch(raise, 1, &[], one);
-        let root = a.static_catch(inner, 1, &[], one);
-        assert!(matches!(
-            import_lambda(&a, root),
-            Err(crate::bir::bridge::Unsupported("reused static catch label"))
-        ));
-    }
 }

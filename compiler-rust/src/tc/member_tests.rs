@@ -5,12 +5,13 @@ use super::decl_oracle::{
     Library, NewSide, Verdict, todays_answer_opened, unit_of, without_positions,
 };
 use super::member_oracle::{AGAIN, Case, Report, generate, library, report, shrink};
-use super::scope::{ARMED_MATCH, ARMED_OPEN, Warning, WarningKind};
+use super::scope::{ARMED_MATCH, ARMED_OPEN, Key, Warning, WarningKind};
 use super::steps;
 use super::unit::{Opens, Unit};
 use super::walk::ErrorKind;
 use super::walk_oracle::{WAYS, Ways, new_values_of, values_of};
 use super::{Declined, Stop};
+use crate::diagnostics::WarningConfig;
 use crate::parse_arena::{LocIdx, ParseArena};
 use crate::parser::ast::StructureItem;
 use crate::parser::module;
@@ -955,7 +956,10 @@ let v = y => {g: (y, {let z = y; {f: mk(z.x)}}, mk(1))}",
         ),
     ] {
         let (arena, structure) = parse(text).expect("a program");
-        side.worker.decls.uses.warn_ambiguous = true;
+        side.worker
+            .scopes
+            .warning_sets
+            .start(WarningConfig::everything());
         let result = side
             .worker
             .walk(&unit_of(&arena, &structure), &mut side.units);
@@ -964,6 +968,36 @@ let v = y => {g: (y, {let z = y; {f: mk(z.x)}}, mk(1))}",
         side.worker.reset();
         assert_eq!(rows, expected, "{text}");
     }
+}
+
+/// The variables nobody uses, in the order armed: not one that says so by its name.
+#[test]
+fn a_variable_may_say_that_it_is_unused() {
+    let text = "let f = (_a, b) => switch 1 { | _c as d => {let _e = 1; let g = 2; 3} }";
+    let mut side = Library::new(&[]).worker();
+    let (arena, structure) = parse(text).expect("a program");
+    let answer = side
+        .worker
+        .walk(&unit_of(&arena, &structure), &mut side.units);
+    assert_eq!(answer, Ok(()));
+    let scopes = &mut side.worker.scopes;
+    for entry in scopes.armed.clone() {
+        if entry & (ARMED_OPEN | ARMED_MATCH) == 0 {
+            scopes.finish_entry(entry);
+        }
+    }
+    let unused = scopes
+        .warnings
+        .iter()
+        .filter(|row| row.kind == WarningKind::Unused)
+        .map(|row| {
+            scopes
+                .names
+                .text(Key(scopes.binders.key[row.a as usize]).name())
+        })
+        // What the unit exports is used by that, which its end marks (R5b-5).
+        .filter(|&name| name != "f");
+    assert_eq!(unused.collect::<Vec<_>>(), ["b", "d", "g"]);
 }
 
 /// Every seed alike by today's checker and by the new one: the verdict, the
@@ -1412,7 +1446,10 @@ fn what_is_not_typed_again_is_reported_again() {
         let (arena, structure) = parse(&text).expect("a program");
         let [again, once] = [true, false].map(|again| {
             side.worker.w.always_again = again;
-            side.worker.decls.uses.warn_ambiguous = true;
+            side.worker
+                .scopes
+                .warning_sets
+                .start(WarningConfig::everything());
             let mut answer = Ok(());
             let steps = steps::scope(|| {
                 answer = side
@@ -1457,7 +1494,10 @@ fn write_nests_for_ocaml() {
         std::fs::write(path, &text).unwrap();
         let (arena, structure) = parse(&text).expect("a program");
         let worker = &mut both.side.worker;
-        worker.decls.uses.warn_ambiguous = true;
+        worker
+            .scopes
+            .warning_sets
+            .start(WarningConfig::everything());
         let result = worker.walk(&unit_of(&arena, &structure), &mut both.side.units);
         let word = match result {
             Ok(()) => "accepted".to_string(),

@@ -15,6 +15,18 @@ let one = x => {
   log(x)
   log(x)
 }
+// A function that returns one: its first group is one argument.
+let steps = x => {
+  log(x)
+  log(x)
+  log(x)
+  log(x)
+  (y, z) => {
+    log(y)
+    log(z)
+    log(x)
+  }
+}
 module Functor = (X: {let a: int}) => {
   let b = X.a
 }

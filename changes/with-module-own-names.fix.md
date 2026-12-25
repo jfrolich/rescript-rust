@@ -1,0 +1,1 @@
+- `with module Q = M` accepts again a module `M` of another unit that holds a package of its own module type, or a module type that names a module through a constrained one.
