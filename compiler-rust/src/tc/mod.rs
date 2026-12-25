@@ -193,6 +193,10 @@ pub(crate) mod decl_regular;
 pub(crate) mod walk;
 #[allow(dead_code)]
 pub(crate) mod foreign;
+// R6f: inclusion (CHECKER_REWRITE.md 10.27). Called by the tests only until the end
+// of a unit asks for it.
+#[allow(dead_code)]
+pub(crate) mod include;
 // R5b: expressions, patterns, structures (CHECKER_REWRITE.md 10.22). The
 // allowance is for what a later slice reads first; the slice that owns a file
 // takes it off.
@@ -292,5 +296,7 @@ mod r5a9_tests;
 mod r6e_tests;
 #[cfg(test)]
 mod report_tests;
+#[cfg(test)]
+mod include_tests;
 #[cfg(test)]
 mod structure_tests;

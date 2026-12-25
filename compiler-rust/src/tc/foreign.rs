@@ -288,6 +288,9 @@ pub struct ForeignTypes {
     slots: Vec<u32>,
     /// The types entered in this unit.
     pub rows: Vec<ForeignType>,
+    /// The entries of `slots` that name a type this unit declares
+    /// ([`ForeignTypes::stand_for`]). They have no row in `rows`.
+    stand_ins: Vec<u32>,
     /// By row of `Scopes::imported_members`, for a value without a spelling: its
     /// row of `WalkState::schemes`, or `NONE`; one beyond the end has none. The
     /// entries are the worker's, what they hold is the unit's, as in `slots`.
@@ -332,6 +335,7 @@ impl ForeignTypes {
             bases,
             slots,
             rows,
+            stand_ins,
             value_slots,
             values,
             predefined: _,
@@ -352,6 +356,11 @@ impl ForeignTypes {
             } else {
                 spelled.remove(&key(row.spelling, row.declaration | TYPE_KEY));
             }
+        }
+        for at in stand_ins.drain(..) {
+            #[cfg(test)]
+            super::steps::tick();
+            slots[at as usize] = NONE;
         }
         for row in values.drain(..) {
             #[cfg(test)]
@@ -773,6 +782,17 @@ impl ForeignTypes {
             spelling: named.spelling,
         });
         Ok(type_index)
+    }
+
+    /// Until [`ForeignTypes::reset`], a published type that names declaration
+    /// `declaration` of `unit`, which has `declarations` of them, names this unit's
+    /// type `own` when it is translated: the unit declares what that signature asks
+    /// for (CHECKER_REWRITE 10.27, decision 261). O(1) as [`ForeignTypes::slot`]. (R6f)
+    pub fn stand_for(&mut self, unit: u32, declarations: usize, declaration: u32, own: u32) {
+        let at = self.slot(unit, declarations, declaration);
+        debug_assert_eq!(self.slots[at], NONE, "nothing was read of the unit before");
+        self.slots[at] = own;
+        self.stand_ins.push(at as u32);
     }
 
     /// The entry of a declaration in `slots`. O(1), but the first time a
