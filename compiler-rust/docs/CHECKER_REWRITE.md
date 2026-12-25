@@ -15090,7 +15090,7 @@ start on it and touch `walk/mod.rs` only at their own arms.
 | `with_passive_variants` | 8.6, decision 34 | built: set for the call of `Walker::possible` (decision 94) |
 | schemes generalized with a member; the table of `instance env` sites, three of them without a copy in today's checker | 8.11, decisions 101 and 107 | rule: decision 83; R6c, with the scopes of instances and `add_local_type` |
 | the callers and programs of 8.14 | 8.14 | R6b |
-| the choice by expected type, warning 41 | 9.3 | built (decision 96); `Members::warn_ambiguous` is set by R5b-5's set of warnings |
+| the choice by expected type, warning 41 | 9.3 | built (decision 96); asked of the set of warnings in force |
 | paths and the choice are not replayed by the oracle | 9.3 | R5c's comparison of rows |
 | one hash a name, and its figure | 9.6, 9.7 | R5b-1 |
 | a scope for every binding construct | 9.6 question 5 | R5b-1, decision 81 |
@@ -15116,6 +15116,7 @@ start on it and touch `walk/mod.rs` only at their own arms.
 | `unsafe_async` | typecore.ml:2534, 2816 | R5b-6 |
 | `%identity` suppresses warning 20 | typecore.ml:2025, 4522 | listed; no program reaches it |
 | an inline record that escapes | typecore.ml:2646 | R6e |
+| `{x, ...rest}` in a pattern | typecore.ml:1702-1771 | declines (`RecordRest`); no slice has it yet |
 
 **What an undone attempt leaves.** `Checker::restore` puts back what was written to a
 node, and forgets the memorized expansions when something was. No pool is cut: a node
@@ -15523,6 +15524,9 @@ Line numbers are compiler/ml/typecore.ml's. Files: `pattern.rs`,
       part is dropped, and WHAT IT UNIFIED STAYS (1788-1798); with both dropped
       the or-pattern is split. An error in a part is an error of the whole, no reason to split.
       `Extras::passive_variants` is set for the call (1932).
+      Each constructor typed again is reported again when it is deprecated (1559), and a literal of an
+      exception too (1580): at the place of its case when it is the root, else without a place. So
+      `switch x { | A => 1 | B(_) => 2 }`, with `B` and a missing `D` deprecated, gives `B`, `D` without a place, 8, `B`.
 95. **Variables.** `Pats::variables` is a list of (binder, type) in the order met, and
     `WalkState::named` tells by name: bound here, or bound in the left part of an
     or-pattern whose right part is being typed. In the second state an occurrence takes the
@@ -15877,8 +15881,8 @@ Line numbers without a file are compiler/ml/typecore.ml's of this commit. Nothin
 138. **`assert`** (3774): `bool`, then `unit`; of the literal `false`, looked for as `break` is in 126, any type. Expansive when its argument is.
 
 139. **`check_unused` types a pattern again and warns again.** Each case after the first that is not unused goes through `partial_pred` (parmatch.ml:2465), whose warnings OCaml does not take back: 3 for a
-    deprecated constructor, a second time at the case, and 52 for `Failure("x")`, a second time without a place. The first case has none. So `possible` in the mode `SplitOr` raises these two. It holds for the
-    constructors of any variant; `possible.rs` has neither, and this slice adds both.
+    deprecated constructor, a second time at the case, and 52 for `Failure("x")`, a second time without a place. The first case has none, but a missing case has both too, before warning 8. It holds for the
+    constructors of any variant. Built with decision 94 (`Walker::possible`), without the exceptions, which are this slice's.
 
 **Frames.** One child at a time; slots in `WalkState::values`. None holds a speculation. A scope or level that is open on `Err` is given back by `expression`, as before.
 

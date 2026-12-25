@@ -1100,12 +1100,6 @@ let c = (a(1), a(""))"#,
         (r#"let _ = [Some(1), Some("")]"#, "1:24-25"),
         ("let (Some(a) | None as a) = Some(1)", "1:34"),
     ] {
-        // Today's checker accepts these three: a pattern with `as` frees a
-        // parameter it must keep (compiler/ml/typecore.ml:598), and an
-        // `option` of the unit is taken for the predefined one.
-        let accepts = text.contains("{n: 1} as y")
-            || text.contains("mutable k: option<'a>")
-            || text.starts_with("type option<") && text.ends_with("{x: 1}");
         let today = both.today(text, &[]);
         for ways in WAYS {
             let new = both.new_answer(text, &[], ways);
@@ -1116,10 +1110,7 @@ let c = (a(1), a(""))"#,
                 other => panic!("{text}: {other:?}"),
             };
             assert_eq!(place, expected, "{text} {ways:?}");
-            assert!(
-                accepts || new == today,
-                "{text} {ways:?}\n{new:?}\n{today:?}"
-            );
+            assert_eq!(new, today, "{text} {ways:?}");
         }
     }
 }
