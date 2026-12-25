@@ -1,54 +1,144 @@
 //! Identifiers, constants and functions (CHECKER_REWRITE.md 10.22).
 
 use super::super::decl::{predefined_index, variable};
+use super::super::exhaust::Case;
 use super::super::expand::ExpandMode;
+use super::super::foreign::Origin;
 use super::super::graph::{ARROW, CONSTR, NONE, Node, Param, Ty};
-use super::super::scope::{BinderKind, Key, Namespace, ResolvedKind, USED};
+use super::super::name_table::Name;
+use super::super::names::PathErrorKind;
+use super::super::pattern::{is_var, literal};
+use super::super::scope::{Key, Namespace, ResolvedKind, USED, WarningKind};
 use super::super::{Declined, Stop};
-use super::{ErrorKind, Flow, FrameKind, NONEXPANSIVE, Typed, Walk, Walker};
+use super::typetexp::AnnotState;
+use super::{ErrorKind, Flow, FrameKind, NONEXPANSIVE, Scheme, Typed, UNUSED, Walk, Walker, rules};
 use crate::parse_arena::{ExprIdx, LidentIdx};
-use crate::parser::ast::{Constant, Loc, PexpFun};
+use crate::parser::ast::{Constant, ExpressionDesc, Loc, PexpFun};
 use crate::parser::longident::Longident;
-use crate::types::decl::parse_ocaml_int_constant;
 
-const INT: u32 = predefined_index("int");
-const CHAR: u32 = predefined_index("char");
-const FLOAT: u32 = predefined_index("float");
-const BIGINT: u32 = predefined_index("bigint");
-const STRING: u32 = predefined_index("string");
+const BOOL: u32 = predefined_index("bool");
+const UNIT: u32 = predefined_index("unit");
 
 impl<'a> Walker<'a> {
     /// `Pexp_ident` (compiler/ml/typecore.ml:2633-2683): the value found, its
-    /// uses, and an instance of its type. No name is `Stop::Error`
-    /// (`Unbound_value`). A path, and a value of another unit, decline.
+    /// uses, and an instance of its type. No value is `Stop::Error`
+    /// (`Unbound_value`, or the module of the path that is not there). A value
+    /// that is deprecated, or in a deprecated module, declines, for the unit's
+    /// warnings are not reported yet (R5b-5).
     ///
-    /// Cost: 3 steps (`Scopes::find`, `use_found`, `mark`), and
-    /// [`Walker::use_scheme`].
+    /// Cost: 3 steps (`Scopes::find`, `use_found`, `mark`) for a name of the
+    /// unit; for a path `Annot::find_path`; for a value of another unit
+    /// [`Walker::foreign_scheme`]; and [`Walker::use_scheme`].
     pub(super) fn enter_ident(
         &mut self,
         node: ExprIdx,
         lid: &Loc<LidentIdx>,
         walk: Walk,
     ) -> Result<Flow, Stop> {
-        let Longident::Lident(text) = self.annot.arena.get_longident(lid.txt) else {
-            return Err(Stop::Declined(Declined::ForeignValue));
+        let loc = lid.loc.0;
+        let path = self.annot.arena.get_longident(lid.txt);
+        let (Longident::Lident(text) | Longident::Ldot(_, text)) = path else {
+            return Err(Stop::Declined(Declined::FunctorApplication));
         };
         let key = Key::new(self.name(*text), Namespace::Value);
-        let Some(found) = self.annot.scopes.find(key) else {
-            return Err(self.refuse(ErrorKind::UnboundValue, lid.loc.0, key.name().0));
+        let reported = self.annot.scopes.warnings.len();
+        let found = if let Longident::Lident(_) = path {
+            self.annot.st.modules.clear();
+            match self.annot.scopes.find(key) {
+                Some(found) => found,
+                None => return Err(self.refuse(ErrorKind::UnboundValue, loc, key.name().0)),
+            }
+        } else {
+            match self.annot.find_path(Namespace::Value, path, loc) {
+                Ok(found) => found,
+                Err(Stop::Error) => return Err(self.unbound_path(loc, key)),
+                Err(declined) => return Err(declined),
+            }
         };
-        let scopes = &mut *self.annot.scopes;
-        let ResolvedKind::Binder(binder) = found.item.kind() else {
-            return Err(Stop::Declined(Declined::ForeignValue));
+        self.annot.scopes.use_found(found, key, loc);
+        // `check_deprecated` (compiler/ml/typetexp.ml:98-123).
+        if self.annot.scopes.warnings[reported..]
+            .iter()
+            .any(|warning| warning.kind == WarningKind::Deprecated)
+        {
+            return Err(Stop::Declined(Declined::WarningAttribute));
+        }
+        let scheme = match found.item.kind() {
+            ResolvedKind::Binder(binder) => {
+                self.annot.scopes.mark(binder, USED);
+                if found.layer != NONE || !self.annot.st.modules.is_empty() {
+                    let spelling = self.spelling(found.layer);
+                    if spelling != NONE {
+                        return Err(Stop::Declined(Declined::AliasedLocalType));
+                    }
+                }
+                self.annot.scopes.binders.payload[binder.0 as usize]
+            }
+            ResolvedKind::Import(member) => self.foreign_scheme(member, key.name(), found.layer)?,
+            ResolvedKind::Unit(_) => unreachable!("a unit is no value"),
         };
-        scopes.use_found(found, key, lid.loc.0);
-        scopes.mark(binder, USED);
-        let scheme = scopes.binders.payload[binder.0 as usize];
+        let rule = self.w.rules.get(scheme as usize).copied().unwrap_or(0);
         let typed = Typed {
             ty: self.use_scheme(scheme),
-            flags: NONEXPANSIVE,
+            flags: NONEXPANSIVE | rules::flags(rule),
         };
         self.result(node, walk, typed, found.item.0)
+    }
+
+    /// The error of a path to a value that `Annot::find_path` refused. O(1).
+    #[cold]
+    fn unbound_path(&mut self, loc: u32, key: Key) -> Stop {
+        let unbound = self.annot.st.unbound.expect("written with the error");
+        match unbound.error.kind {
+            PathErrorKind::Unbound => self.refuse(ErrorKind::UnboundValue, loc, key.name().0),
+            _ => self.refuse(ErrorKind::UnboundModule, loc, unbound.error.word()),
+        }
+    }
+
+    /// `ForeignTypes::module_spelling` of the path just found, its modules in
+    /// `AnnotState::modules`.
+    fn spelling(&mut self, layer: u32) -> u32 {
+        let AnnotState {
+            foreign, modules, ..
+        } = &mut *self.annot.st;
+        foreign.module_spelling(self.annot.scopes, self.annot.units, modules, layer)
+    }
+
+    /// The row of [`super::WalkState::schemes`] of a value of another unit, found
+    /// as `name`, made at its first use in this unit, with its rule
+    /// ([`rules::rule_of`]). A value whose type has a part that is not
+    /// built declines. Cost: `ForeignTypes::module_spelling` and one load, and
+    /// the first time `ForeignTypes::value`.
+    fn foreign_scheme(&mut self, member: u32, name: Name, layer: u32) -> Result<u32, Stop> {
+        let spelling = self.spelling(layer);
+        let known = self.annot.st.foreign.known_value(member, spelling);
+        if known != NONE {
+            return Ok(known);
+        }
+        let (unit, value) = self.annot.scopes.imported_value(member);
+        let AnnotState {
+            foreign, declared, ..
+        } = &mut *self.annot.st;
+        let origin = Origin { unit, spelling };
+        let ty = foreign
+            .value(
+                self.annot.c,
+                declared,
+                self.annot.scopes,
+                self.annot.units,
+                origin,
+                value,
+            )
+            .map_err(Stop::Declined)?;
+        let scheme = self.w.schemes.len() as u32;
+        self.w.schemes.push(Scheme {
+            ty,
+            template: UNUSED,
+        });
+        foreign.set_value(member, spelling, scheme);
+        let rule = rules::rule_of(self.annot.scopes, unit, value, name, spelling == NONE);
+        self.w.set_rule(scheme, rule);
+        Ok(scheme)
     }
 
     /// `Pexp_constant` (compiler/ml/typecore.ml:2684-2695), with the errors of
@@ -60,29 +150,12 @@ impl<'a> Walker<'a> {
         constant: Constant,
         walk: Walk,
     ) -> Result<Flow, Stop> {
-        let arena = self.annot.arena;
-        let unknown = match constant {
-            Constant::Integer(_, Some('l')) => arena.integer_suffix_kept(),
-            Constant::Integer(_, suffix) => !matches!(suffix, None | Some('n')),
-            Constant::Float(_, suffix) => suffix.is_some(),
-            Constant::Char { .. } | Constant::String(_) => false,
-        };
-        if unknown {
-            let loc = self.location(node);
-            return Err(self.refuse(ErrorKind::UnknownLiteral, loc, NONE));
-        }
-        let type_index = match constant {
-            Constant::Integer(_, Some('n')) => BIGINT,
-            Constant::Integer(digits, _) => {
-                if parse_ocaml_int_constant(arena.get_string(digits)).is_none() {
-                    let loc = self.location(node);
-                    return Err(self.refuse(ErrorKind::LiteralOverflow, loc, NONE));
-                }
-                INT
+        let (type_index, _) = match literal(self.annot.arena, constant) {
+            Ok(literal) => literal,
+            Err(kind) => {
+                let loc = self.location(node);
+                return Err(self.refuse(kind, loc, NONE));
             }
-            Constant::Char { .. } => CHAR,
-            Constant::String(_) => STRING,
-            Constant::Float(..) => FLOAT,
         };
         self.predefined(node, type_index, walk)
     }
@@ -106,28 +179,98 @@ impl<'a> Walker<'a> {
                 return Ok(self.done(node, Typed { ty, flags }, NONE));
             }
         }
-        let b = g.lists.len() as u32;
-        g.lists.push(Ty(NONE));
-        let level = g.level;
-        let ty = g.push(Node {
-            head: CONSTR,
-            level,
-            a: type_index,
-            b,
-        });
+        let ty = self.nullary(type_index);
         let flags = NONEXPANSIVE;
         self.result(node, walk, Typed { ty, flags }, NONE)
     }
 
+    /// A predefined type without parameters, at the current level. O(1).
+    fn nullary(&mut self, type_index: u32) -> Ty {
+        let g = &mut self.annot.c.g;
+        let b = g.lists.len() as u32;
+        g.lists.push(Ty(NONE));
+        let level = g.level;
+        g.push(Node {
+            head: CONSTR,
+            level,
+            a: type_index,
+            b,
+        })
+    }
+
+    /// `Pexp_ifthenelse` and `Pexp_ternary` (compiler/ml/typecore.ml:3292-3331).
+    ///
+    /// State 0 is the condition, 1 the first branch, 2 the second. Slots, from
+    /// state 2 on: the type and the flags of the first branch.
+    ///
+    /// Cost: 1 node for the condition and, without a second branch, 1 for
+    /// `unit`; with one, one unification.
+    pub(super) fn enter_if(
+        &mut self,
+        node: ExprIdx,
+        condition: ExprIdx,
+        walk: Walk,
+    ) -> Result<Flow, Stop> {
+        self.push_frame(node, FrameKind::If, walk);
+        let bool = self.nullary(BOOL);
+        Ok(self.child(condition, walk.expect(bool)))
+    }
+
+    /// The condition or a branch is typed.
+    ///
+    /// When no type is expected OCaml makes a variable for the branches. The
+    /// first one's type is linked to it, so that type, lowered as the variable
+    /// would lower it, is what the second is expected to have (decision 79).
+    pub(super) fn resume_if(&mut self, frame: usize, child: Typed) -> Result<Flow, Stop> {
+        let open = self.w.frames[frame];
+        let (first, second) = match &self.annot.arena.get_expanded_expr(open.node).pexp_desc {
+            ExpressionDesc::Pexp_ifthenelse(parts) => (parts.1, parts.2),
+            ExpressionDesc::Pexp_ternary(parts) => (parts.1, Some(parts.2)),
+            _ => unreachable!("the frame of an if"),
+        };
+        self.w.frames[frame].state += 1;
+        match (open.state, second) {
+            (0, Some(_)) => Ok(self.child(first, open.walk.expect(open.walk.expected))),
+            (0, None) => {
+                let unit = self.nullary(UNIT);
+                Ok(self.child(first, open.walk.expect(unit)))
+            }
+            (1, None) => {
+                self.pop_frame();
+                let flags = child.flags & NONEXPANSIVE;
+                self.result(open.node, open.walk, Typed { flags, ..child }, NONE)
+            }
+            (1, Some(second)) => {
+                self.w.values.push(child.ty.0);
+                self.w.values.push(child.flags & NONEXPANSIVE);
+                let expected = if open.walk.expected.0 == NONE {
+                    self.lower(first, child.ty)?;
+                    child.ty
+                } else {
+                    open.walk.expected
+                };
+                Ok(self.child(second, open.walk.expect(expected)))
+            }
+            (_, second) => {
+                let base = open.base as usize;
+                let ty = Ty(self.w.values[base]);
+                let flags = child.flags & self.w.values[base + 1];
+                self.unify_exp(second.expect("a second branch"), child.ty, ty)?;
+                self.pop_frame();
+                Ok(self.done(open.node, Typed { ty, flags }, NONE))
+            }
+        }
+    }
+
     /// `type_function` (compiler/ml/typecore.ml:3888-4250) for parameters
-    /// without label and default that are variables or `_`.
+    /// without label and default.
     ///
     /// Slots: the arrow the expected type was committed to ([`NONE`] when none
     /// is expected), then the type of each parameter. The body is typed in one
     /// scope with the parameters, against the arrow's result.
     ///
     /// Cost: [`Walker::commit_function`] or one variable a parameter; 3 steps a
-    /// parameter (its pattern, its binder, bound).
+    /// parameter (its pattern, its binder, bound), [`Walker::parameter`].
     pub(super) fn enter_function(
         &mut self,
         node: ExprIdx,
@@ -167,9 +310,8 @@ impl<'a> Walker<'a> {
         self.annot.scopes.enter();
         for (at, param) in params.iter().enumerate() {
             let ty = Ty(self.w.values[first + at]);
-            self.begin_patterns();
             let mark = self.w.variables.len() as u32;
-            self.pattern(param.p_pat, ty, BinderKind::Variable)?;
+            self.parameter(param.p_pat, ty)?;
             self.arm_variables(mark);
             self.bind_variables(mark);
         }
@@ -242,6 +384,31 @@ impl<'a> Walker<'a> {
         })
     }
 
+    /// The checks of the parameters that are no variables, each a match of one
+    /// case (4205-4240), after the body. `types` is the slot of the first one's
+    /// type. 1 step a parameter and [`Walker::check_cases`].
+    fn check_parameters(&mut self, node: ExprIdx, types: usize) -> Result<(), Stop> {
+        let arena = self.annot.arena;
+        let ExpressionDesc::Pexp_fun(fun) = &arena.get_expanded_expr(node).pexp_desc else {
+            unreachable!("the frame of a function");
+        };
+        for (at, param) in arena.nary_fun_params(fun).iter().enumerate() {
+            if is_var(arena, param.p_pat) {
+                continue;
+            }
+            let first = self.w.cases.len() as u32;
+            self.w.cases.push(Case {
+                pat: self.w.rows.pats[param.p_pat.0 as usize].pat,
+                guard: NONE,
+                loc: arena.get_pat(param.p_pat).ppat_loc.0,
+            });
+            let ty = Ty(self.w.values[types + at]);
+            let warnings = self.w.frames.last().expect("a frame is open").walk.warnings;
+            self.check_cases(node, ty, first..first + 1, true, warnings)?;
+        }
+        Ok(())
+    }
+
     /// The body is typed: the parameters go out of scope, and the function's
     /// type is the arrow it was committed to, or a new one. A function does
     /// nothing when it is made (compiler/ml/typecore.ml:2050).
@@ -249,6 +416,7 @@ impl<'a> Walker<'a> {
         self.leave_scope();
         let frame = *self.w.frames.last().expect("the frame resumed");
         let base = frame.base as usize;
+        self.check_parameters(frame.node, base + 1)?;
         let ty = match self.w.values[base] {
             NONE => self.arrow(base + 1, body.ty),
             arrow => Ty(arrow),

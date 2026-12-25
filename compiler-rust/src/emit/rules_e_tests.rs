@@ -6,7 +6,7 @@
 //! reformat, the purity one, and the references the rule gave back those that
 //! are gone. Every case runs a second time with the leaves of its operands put
 //! there by [`Builder::substitute`]. No expected text is written down.
-use super::super::builder::tests::{mode, statements::print_program};
+use super::super::builder::tests::{mode, statements::print_with_copies};
 use super::super::builder::{Reference, S};
 use super::super::builder_program::fun;
 use super::super::builder_seal::Unit;
@@ -16,11 +16,17 @@ use crate::ident::{Ident, IdentFlags};
 use crate::js_ir::arena::{Expr, ExprKind, FieldPos, FunInfo, JsArena};
 use crate::js_ir::build::{exp as E, expression_has_no_side_effects, ocaml_eq_expression};
 use crate::js_ir::op::{BigIntLit, FloatLit, MutableFlag};
-use crate::js_ir::{CallInfo, Number};
+use crate::js_ir::{CallInfo, Kind as Module, ModuleId, Number};
 use crate::lambda::TagInfo;
+use crate::lambda::lam_loc::LamLoc;
 use crate::string_literal::StringLiteral;
 use js_reformat::reformat;
 use oxc_allocator::Allocator;
+use std::cell::Cell;
+
+/// The logical rules, over the same values.
+#[path = "rules_logic_tests.rs"]
+mod logic;
 
 /// An expression, described once. Variable `i` is named `v<i>`.
 #[derive(Clone, Debug)]
@@ -55,6 +61,10 @@ enum T {
     Some(Box<T>),
     /// A function of so many parameters.
     Fun(u32),
+    /// `Array.isArray(value)`.
+    IsArray(Box<T>),
+    /// A member of the module `v40` or `v41`.
+    Import(u32, &'static str),
 }
 use T::*;
 
@@ -64,6 +74,7 @@ struct Pool {
     texts: Vec<String>,
     tags: Vec<TagInfo>,
     released: Vec<Released>,
+    copied: Vec<u32>,
     functions: u32,
 }
 
@@ -90,12 +101,33 @@ impl Ground for Pool {
     fn released(&mut self, given: Released) {
         self.released.push(given);
     }
+    fn copied(&mut self, reference: Reference) {
+        if let Reference::Var { variable, .. } = reference {
+            self.copied.push(variable);
+        }
+    }
+}
+
+impl Fresh for Pool {
+    fn variable(&mut self, source: u32) -> u32 {
+        source + COPIES
+    }
+    fn label(&mut self, source: u32) -> u32 {
+        source
+    }
+    fn this(&self, _: u32) -> Option<u32> {
+        None
+    }
+    fn function(&mut self, _: u32, _: Option<u32>) -> u32 {
+        self.functions += 1;
+        self.functions - 1
+    }
 }
 
 struct Names(Vec<String>);
 impl Names {
     fn new() -> Self {
-        Self((0..100).map(|i| format!("v{i}")).collect())
+        Self((0..100).map(|i| format!("v{}", i % COPIES)).collect())
     }
 }
 impl Unit for Names {
@@ -218,8 +250,40 @@ fn legacy(t: &T, a: &mut JsArena) -> Expr {
                 directive: None,
             }))
         }
+        IsArray(x) => {
+            let array = Ident::new("Array", 0, IdentFlags::JS);
+            let (array, name) = (a.ident_id(array), a.str("isArray"));
+            let array = a.expr(ExprKind::Var(array));
+            let callee = a.expr(ExprKind::StaticIndex(array, name, FieldPos::NONE));
+            let args = list(std::slice::from_ref(x), a);
+            ExprKind::Call(callee, args, a.call_id(CallInfo::default()))
+        }
+        Import(module, member) => {
+            let kind = Module::External { name: format!("m{module}"), default: false, import_attributes: Option::None };
+            let id = Ident::new(format!("v{module}").as_str(), 0, IdentFlags::JS);
+            let module = ModuleId { id, kind, dynamic_import: false };
+            ExprKind::Qualified(a.qual_id(module, Option::Some((*member).into())))
+        }
     };
-    a.expr(kind)
+    let value = a.expr(kind);
+    match next_place() {
+        Option::Some(place) => a.with_expr_loc(value, Option::Some(place_of(place))),
+        Option::None => value,
+    }
+}
+
+thread_local! {
+    /// The place the next node [`legacy`] and [`built`] make gets, when they
+    /// give one; both make the nodes of a [`T`] in one order.
+    static PLACE: Cell<Option<u32>> = const { Cell::new(Option::None) };
+}
+fn place_of(place: u32) -> LamLoc {
+    LamLoc::for_test(place)
+}
+fn next_place() -> Option<u32> {
+    let place = PLACE.get();
+    PLACE.set(place.map(|place| place + 1));
+    place
 }
 
 fn pushed<'a>(items: &[T], b: &mut Builder<'a>, pool: &mut Pool) -> super::super::builder::Mark {
@@ -232,6 +296,14 @@ fn pushed<'a>(items: &[T], b: &mut Builder<'a>, pool: &mut Pool) -> super::super
 }
 
 fn built<'a>(t: &T, b: &mut Builder<'a>, pool: &mut Pool) -> J<'a> {
+    let mut value = built_plain(t, b, pool);
+    if let Option::Some(place) = next_place() {
+        *value.expr.span_mut() = Span::new(place, place + 1);
+    }
+    value
+}
+
+fn built_plain<'a>(t: &T, b: &mut Builder<'a>, pool: &mut Pool) -> J<'a> {
     let mut two = |x: &T, y: &T, b: &mut Builder<'a>| (built(x, b, pool), built(y, b, pool));
     match t {
         Var(index) => b.reference(*index, 0),
@@ -306,13 +378,23 @@ fn built<'a>(t: &T, b: &mut Builder<'a>, pool: &mut Pool) -> J<'a> {
         }
         Some(x) => {
             let x = built(x, b, pool);
-            b.optional(x, true)
+            b.optional(x, Option::None)
         }
         Fun(count) => {
             let (mark, header) = (b.stage_mark(), pool.functions);
             pool.functions += 1;
             let body = b.list(mark);
             b.function(header, 20..20 + *count, 0, Option::None, body)
+        }
+        IsArray(x) => {
+            let array = b.named("Array", true);
+            let callee = b.dot(array, "isArray", Option::None, false);
+            let mark = pushed(std::slice::from_ref(x), b, pool);
+            b.call(callee, mark, 0, false)
+        }
+        Import(module, member) => {
+            let kind = Module::External { name: format!("m{module}"), default: false, import_attributes: Option::None };
+            b.qualified(*module, &kind, Option::Some(member), 0)
         }
     }
 }
@@ -340,7 +422,7 @@ fn text<'a>(b: &mut Builder<'a>, value: J<'a>) -> String {
     let list = b.list(mark);
     let list = b.seal(list, &Names::new()).unwrap();
     let body = b.statements_of(list);
-    print_program(b, body, 100)
+    print_with_copies(b, body, 2 * COPIES, COPIES)
 }
 
 fn legacy_text(a: &JsArena, value: Expr) -> String {
@@ -377,7 +459,8 @@ fn without_leaves(t: &T, leaves: &mut Vec<T>) -> T {
         Record(items) => Record(items.iter().map(|x| *each(x)).collect()),
         Some(x) => Some(each(x)),
         // A substitution does not walk past a function.
-        Fun(_) => t.clone(),
+        Fun(_) | Import(..) => t.clone(),
+        IsArray(x) => IsArray(each(x)),
         leaf => {
             leaves.push(leaf.clone());
             Var(LATER + leaves.len() as u32 - 1)
@@ -442,6 +525,7 @@ fn oracle(operands: &[T], old: Old<'_>, new: New<'_>) -> String {
             Released::Var { variable, .. } => Option::Some(*variable),
             _ => Option::None,
         }));
+        before.append(&mut pool.copied);
         before.sort_unstable();
         after.sort_unstable();
         assert_eq!(before, after, "{operands:?}: the references kept and given back are all");
@@ -794,8 +878,8 @@ fn a_node_taken_apart_gives_back_its_operands() {
             ("length", 1, &|b, mut e, _| b.length(e.pop().unwrap())),
             ("dot", 1, &|b, mut e, _| b.dot(e.pop().unwrap(), "a", Option::None, false)),
             ("dot by key", 1, &|b, mut e, _| b.dot(e.pop().unwrap(), "a-b", Option::Some(1), false)),
-            ("some", 1, &|b, mut e, _| b.optional(e.pop().unwrap(), true)),
-            ("some of the runtime", 1, &|b, mut e, _| b.optional(e.pop().unwrap(), false)),
+            ("some", 1, &|b, mut e, _| b.optional(e.pop().unwrap(), Option::None)),
+            ("some of the runtime", 1, &|b, mut e, _| b.optional(e.pop().unwrap(), Option::Some(9))),
             ("await", 1, &|b, mut e, _| b.await_(e.pop().unwrap())),
             ("spread", 1, &|b, mut e, _| b.spread(e.pop().unwrap())),
             ("bin", 2, &|b, e, _| {
@@ -1024,8 +1108,8 @@ fn chains() {
             steps as u64
         }),
         ("strict equality of options", |b, pool, n| {
-            let x = chain(b, n, |b, value| b.optional(value, true));
-            let y = chain(b, n, |b, value| b.optional(value, true));
+            let x = chain(b, n, |b, value| b.optional(value, Option::None));
+            let y = chain(b, n, |b, value| b.optional(value, Option::None));
             let from = b.steps;
             let value = b.bin_rule(BinOp::EqEqEq, x, y, pool);
             assert!(matches!(b.operand(&value.expr, 0), Operand::Node(expr) if b.row(expr).kind == Kind::Var));

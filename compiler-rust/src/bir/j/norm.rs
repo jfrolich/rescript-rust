@@ -238,8 +238,14 @@ fn repeated_variable(b: &mut Bir, op: BinOp, left: NodeId, right: NodeId) -> Opt
             return Some(right);
         }
         if p::same_var(b, left, rr) {
-            p::retain(b, &[left, right], &[rr, rl]);
-            return Some(p::bin(b, op, rr, rl));
+            // `{e2 with ...}`: with the location of `right`.
+            b.detach(rr);
+            b.detach(rl);
+            let value = p::bin(b, op, rr, rl);
+            p::copy_cold(b, right, value);
+            b.release(left);
+            b.release(right);
+            return Some(value);
         }
     }
     None

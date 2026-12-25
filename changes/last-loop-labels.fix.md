@@ -1,0 +1,1 @@
+- Number the loop labels of each statement at the end of a file from `loop_0` again, as the OCaml compiler does.

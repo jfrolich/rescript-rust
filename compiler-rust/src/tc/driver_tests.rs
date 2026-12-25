@@ -292,12 +292,13 @@ fn an_open_finds_a_module_before_a_unit() {
 }
 
 /// A unit that is not in the registry is loaded for each unit that names it,
-/// and is one unit to the worker.
+/// and is one unit to the worker. `t` is no `int`: today's checker does not
+/// know that a type of such a unit is immediate, and the published texts differ.
 #[test]
 fn a_loaded_unit_is_converted_once_a_build() {
     let directory = tempfile::tempdir().unwrap();
     let file = directory.path().join("Leaf.res");
-    std::fs::write(&file, "type a = string\ntype t = int\n").unwrap();
+    std::fs::write(&file, "type a = int\ntype t = string\n").unwrap();
     std::thread::spawn(move || {
         let mut build = Build::new();
         build

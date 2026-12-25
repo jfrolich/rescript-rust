@@ -3362,7 +3362,7 @@ of this report.
 | U3 | Immediately before surely_univar_free in occur_univar (2278). |
 | U4 | Start of the nonempty equal-binder-count Tpoly arm in moregen (10202). |
 | U5 | The successful name-equal Tunivar row-tail arm in moregen_row (9883). This marker does not cover the name-unequal rejection arm. |
-| U6 | Start of the nonempty equal-binder-count Tpoly arm in equal_type_exprs_without_renaming_rec (11409). |
+| U6 | Start of the nonempty equal-binder-count Tpoly arm in eqtype (11409). |
 | U7 | After successful occur and before update_level_checked in moregen_occur (9758). |
 | U8 | After both remq calls, before lowering in unify_row_field (9347). |
 | U9 | subtype_rec fallback (6372), guarded by both operands being Tpackage. |
@@ -4807,7 +4807,7 @@ stderr:
 
 ### U6 — WITNESS
 
-An implementation/interface record declaration comparison must require equality of a quantified field, reaching equal_type_exprs_without_renaming_rec (11401–11418) rather than only value inclusion. Comparing alpha-renamed field binders then tests Rust's name comparison against OCaml eqtype's scoped pairing (3268–3272).
+An implementation/interface record declaration comparison must require equality of a quantified field, reaching eqtype (11401–11418) rather than only value inclusion. Comparing alpha-renamed field binders then tests Rust's name comparison against OCaml eqtype's scoped pairing (3268–3272).
 
 All six candidates hit U6. U6-1 rejects alpha-renaming only in Rust; its interface prebuild succeeds on both invocations.
 
@@ -4815,7 +4815,7 @@ Smallest witness found: **U6-1** (full source and both outputs below).
 
 #### Fixed
 
-Cause: `equal_type_exprs_without_renaming_rec` compared binder counts and
+Cause: `eqtype` compared binder counts and
 universal-variable names (`ctype.rs:11401-11418` before the fix), where
 OCaml's `eqtype` enters the binders as pairs (`ctype.ml:3268-3272`, from an
 empty `univar_pairs`, 3362). `7a0be2705` gives `EqtypeState` a
@@ -9703,6 +9703,10 @@ only by types that hold the fields themselves, as in the programs above.
   compared an item (4659) and each polymorphic body restores at its exit.
   Fixtures: the super_errors_multi `package_univar_pairs_manifest` and
   `package_univar_pairs_manifest_inner_body`.
+  Superseded: `includemod` no longer has a walk of its own. It calls
+  `ctype::equal` where includecore.ml calls `Ctype.equal`, and the list of
+  universal pairs is that of `equal` (`EqtypeState::univars`). The walk,
+  `ManifestWalk` and `ForgottenUnivars` below are deleted; the fixtures stay.
 
 - `24f95b9af` (found in review): OCaml's coercion between two variant
   types probes each constructor's arguments with `subtype_list` on the
@@ -9749,7 +9753,7 @@ or put back:
 | expansion and constraint substitution (`unify_var`, `enforce_constraints`: `UnifyState::new()`) | a fresh unifier | `unify_var` (2748-2766) and `subst` (1109-1130) | NO: they link fresh variables (`Tvar` arm) and never reach a package arm | - | - |
 | `matches`, `moregeneral`, `equal` entries (fresh `UnifyState`, `MoregenState`, `EqtypeState`) | new states | 3163, 3089, 3358 set the list | NO: each starts from `[]` as OCaml's does; none is called while a walk is open except through `!package_subtype` (counted) | - | - |
 | `mcomp` (fresh `McompState`) | new state | 1959-1964 | NO: its package arm runs no check (1952) | - | - |
-| includemod `type_manifest_for_inclusion` retry (`while seen.insert(current)`) and `type_expr_lists_equal_for_inclusion` (`ManifestWalk::new()`) | a fresh walk per expansion tried | `check_super` calls `Ctype.equal` again (includecore.ml:155-160) | NO: each `Ctype.equal` starts from `[]` (3358) | same | - |
+| includemod `type_manifest`, one `equal` a step of a private manifest | new state per call | `check_super` calls `Ctype.equal` again (includecore.ml:155-168) | NO: each `Ctype.equal` starts from `[]` (3358) | same | - |
 
 Every row of OCaml's assignments of the global, and how it is reached from
 inside a body `enter_poly` has open:
@@ -29920,6 +29924,18 @@ errors of today's checker, which refuses what OCaml accepts.
   deduced from the type parameters". Fixture
   `super_errors/fixtures/variance_not_deduced_own_abbreviation.res`.
 
+- **G-8, open.** A variable of the body that a use in a parameter binds:
+
+  ```rescript
+  type rec t0<'p0> = {q: 'x} constraint 'p0 = t1<'x>
+  and t1<'p0> = int constraint 'p0 = int
+  ```
+
+  OCaml expands `t1<'x>` to compare it with the types of the body, which makes
+  `'x` an `int`, and accepts the group; with `t1<'p0> = string` it refuses it.
+  Today's checker refuses both: "a type variable cannot be deduced". The new
+  checker answers as OCaml (`uses_in_constraints_have_ocamls_answers`).
+
 ### Accepted here and not by OCaml, and the other way round
 
 The new checker's own departures in recursive groups, from the units put to
@@ -29931,6 +29947,7 @@ type i<'a> = 'a
 type m<'a, 'b> = g<('a as 'b)>
 type un<'a, 'b> = ('a as 'b)
 type c<'a> = 'a constraint 'a = int
+type f<'a, 'b> = 'b constraint 'a = ('b, option<'c>)
 ```
 
 | Program | OCaml | New checker |
@@ -29940,12 +29957,18 @@ type c<'a> = 'a constraint 'a = int
 | `type rec t<'a> = (m<t<'a>, g<'a>> as 'a)` | "contains a cycle" | accepts, `t<int>` is `int` |
 | `type rec t<'a> = m<m<t<'a>, i<'a>>, t<'a>>` | "contains a cycle" | accepts, `t<int>` is `int` |
 | `type rec t = un<int, u> and u = un<int, t>` | stack overflow | accepts, `u` is `int` |
+| `type rec t<'a> = m<un<int, 'a>, u<'a>> and u<'a> = int` | "Constraints are not satisfied" | accepts, `t<int>` is `int` |
+| `type rec t<'a> = f<(int, option<int>), t<'a>>` | "The type abbreviation t is cyclic" | accepts, `t<int>` is `int` |
+| `type rec t<'a, 'b> = int => int constraint 'a = t<'b, int>` | "The implementation does not match the interface", of a file without one | accepts, as today's checker does |
 | `type rec t<'a, 'b> = array<'b> constraint 'a = t<'x, int>`, then `t<array<int>, string>` | "Constraints are not satisfied" | accepts, the use is `array<string>` |
+| `type rec s<'p> = int constraint 'p = int and t<'p> = int constraint 'p = s<array<'y>>`, then `t<s<int>>` | "s<int> should be an instance of s<array<'a>>" | accepts: a use of no instance in a constraint is its body, `int` |
 | `type rec t = c<u> and u = c<t>` | accepts, `t` is `int` | refuses: `t` is `u` is `t` |
+| `type rec t = ci<int, fl<(int, int), t>>`, with `ci<'a, 'b> = (int as 'b)` and `fl<'a, 'b> = 'b constraint 'a = ('b, int)` | accepts, `t` is `int` | refuses, as today's checker does: `t` is `fl<_, t>` is `t` |
 | `type rec t<'a, 'b> = int constraint 'a = t<'b, 'x> and r = {x: t<int, string>}` | accepts | refuses: "Constraints are not satisfied" |
 
-Each of the first six has an expansion that ends, which
-`finite_expansions_ocaml_calls_a_cycle` reads. The seventh has none;
+Each program accepted here has an expansion that ends, which
+`finite_expansions_ocaml_calls_a_cycle` reads for each form that gives a cycle.
+`c<u>` and `c<t>` have none;
 OCaml refuses it with one member, `type rec t = c<t>`. In the last, `t<'b, 'x>`
 is a type only where `'b` is a `t<_, _>`, which `string` is not. OCaml refuses
 the same use in the next declaration, and in the same group when the body is
@@ -30166,6 +30189,27 @@ OCaml answers, the answer is the same, in `super_errors/fixtures`:
 
   No fixture: the harnesses record OCaml's answer, which has the wrong warning.
 
+- **K-2, kept.** The example of a missing case can name the wrong constructor in
+  OCaml:
+
+  ```rescript
+  type t = A(bool) | A1(bool) | A2(bool) | A3(bool)
+  let f = (x: t, y1: t) => switch (x, y1) {
+    | (A(true), A(true)) => 0
+  }
+  ```
+
+  Both give warning 8. The last line of the example is
+  `| (A(_) | A2(_) | A3(_), _)` in OCaml and `| (A1(_) | A2(_) | A3(_), _)` here;
+  the constructor that is missing is `A1`. OCaml gives each constructor of an
+  example a name of its own, the constructor's name followed by a counter
+  (`Conv.fresh`, parmatch.ml:1954-1958), and finds the constructor again by that
+  name. `A1` at one count and `A` at another give the same name. Here the
+  constructor itself is kept.
+
+  No fixture: the harnesses record OCaml's answer, which has the wrong
+  constructor.
+
 ## L — the unit's own name
 
 - **L-1, kept.** `-open Own.M`, where `Own` is the unit being compiled. In a
@@ -30206,3 +30250,103 @@ A library test in `src/driver.rs`, since the harnesses compare that line too:
 `a_dict_pattern_in_a_missing_case_beside_a_guard_gives_no_example`. Where OCaml
 does not come to the dict pattern, both give the example:
 `super_errors/fixtures/dict_missing_case_example.res`.
+
+## N — OCaml stops with an assertion, the new checker refuses
+
+- **N-1.** An argument without `?` for an optional parameter that only a call of an
+  unknown function made:
+
+  ```rescript
+  let g = (f, x) => {
+    let _ = f(~a=?x)
+    f(~a=1)
+  }
+  ```
+
+  The parameter's type is a variable, and OCaml asserts that it is an `option`
+  (`extract_option_type`, typecore.ml:418-421), so there is no answer to agree
+  with. The new checker reports a type clash at the argument
+  (`the_errors_of_a_call_have_ocamls_place`). Today's accepts the program.
+
+## O — a match the compiler takes for complete
+
+The check for missing cases gives up after 1,000 questions and then answers that
+the match is complete (`exhaust_gadt_limit`, parmatch.ml:1375). A match is also
+compiled with less knowledge of the value than the check had.
+
+- **O-1, repaired here.** When a match taken for complete comes to a place where
+  no case is left, OCaml's compiler ends with
+
+  ```
+  >> Fatal error: Matching.comp_exit
+  Fatal error: exception Misc.Fatal_error
+  ```
+
+  This happens for a match that misses a case the check gave up on, and also for
+  one that misses none:
+
+  ```rescript
+  let f = (d: dict<bool>, x: [#x | #y(bool) | #z], n: int) => switch (d, x) {
+    | (_, #y(true | false)) => 0
+    | (dict{"k": ?Some(_)}, (#x | #z)) if n == 1 => 1
+    | (dict{"k": ?None}, (#x | #z)) => 2
+    | (_, (#x | #z)) => 3
+    | (dict{"k": ?None}, #y(true | false)) => 4
+    | (dict{"k": ?Some(true | false)}, #y(true | false)) if n == 5 => 5
+  }
+  ```
+
+  Here such a match, and only such a match, is compiled again as one that may
+  miss a case: a value no case matches raises `Match_failure` with the place of
+  the match. The warnings are OCaml's. Library test
+  `a_match_with_an_exit_and_no_target_is_compiled_as_partial`.
+
+- **O-2, OCaml's, kept.** Where the match compiler meets no such place, the last
+  case takes the missing values, without a warning:
+
+  ```rescript
+  type k3 = K3_0x | K3_1x | K3_2x
+  type pv = [#a | #b | #c(int) | #d(bool)]
+  let f = (d: dict<int>, y: (bool, k3), x: pv) => switch (d, y, x) {
+    | (dict{"k": (1 | 5 | -1 | 2)}, ((true | false), (K3_0x | K3_1x | K3_2x)), (#c(_) | #d((true | false)))) => 0
+    | (dict{"k": _}, ((true | false), (K3_0x | K3_1x | K3_2x)), #c(_)) => 1
+    | (dict{"k": _}, ((true | false), (K3_0x | K3_1x | K3_2x)), #d((true | false))) => 2
+    | (dict{"l": 0, "k": _}, _, _) => 3
+    | (dict{"l": 5, "k": _}, ((true | false), _), (#c(_) | #a | #b)) => 4
+    | (_, ((true | false), (K3_0x | K3_1x | K3_2x)), (#a | #b)) => 5
+  }
+  ```
+
+  `f(dict{}, (true, K3_0x), #c(1))` matches no case and gives 5, in OCaml and
+  here. The JavaScript is the same.
+
+## P — a recursive module that only names itself
+
+```rescript
+module type S = {}
+module rec A: S = {
+  module B = A
+}
+let a: module(S) = module(A)
+Console.log(a)
+```
+
+OCaml writes `let A;` and never assigns it, so this logs nothing:
+
+```js
+console.log();
+
+let A;
+```
+
+Here `A` is the empty module it was declared as, and `{}` is logged:
+
+```js
+let A = {};
+
+console.log(A);
+```
+
+`scripts/test_error_output_parity.sh` lists the fixture
+`super_errors/fixtures/unused_module_in_recursive_module_body.res`, of this form,
+in `KNOWN_JAVASCRIPT_DIFFERENCES`.

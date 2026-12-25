@@ -775,6 +775,7 @@ fn variances_of_a_declaration_are_linear() {
 #[test]
 fn sizes() {
     assert_eq!(std::mem::size_of::<Flow>(), 16);
+    assert_eq!(std::mem::size_of::<Held>(), 12);
     assert_eq!(std::mem::size_of::<Part>(), 16);
     assert_eq!(std::mem::size_of::<Param>(), 16);
 }

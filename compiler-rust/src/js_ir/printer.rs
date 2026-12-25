@@ -3424,9 +3424,10 @@ pub(crate) fn convert_ident_into(name: &str, out: &mut String) {
 
 /// Cost: O(name bytes), allocating only for a changed spelling.
 fn mangle_ident_name(name: &str) -> Cow<'_, str> {
+    // By byte: no byte of a character beyond ASCII is one of these.
     if name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$'))
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$'))
     {
         return Cow::Borrowed(name);
     }

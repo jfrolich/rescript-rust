@@ -831,7 +831,8 @@ pub mod exp {
                     return right;
                 }
                 if vident(j, right_right).is_some_and(|rv| same_vident(lv, rv)) {
-                    return raw_bin(BinOp::And, right_right, right_left, j);
+                    // `{e2 with ...}`: with the location of `right`.
+                    return j.rekind_expr(right, ExprKind::Bin(BinOp::And, right_right, right_left));
                 }
             }
         }
@@ -869,7 +870,7 @@ pub mod exp {
                     return right;
                 }
                 if vident(j, right_right).is_some_and(|rv| same_vident(lv, rv)) {
-                    return raw_bin(BinOp::Or, right_right, right_left, j);
+                    return j.rekind_expr(right, ExprKind::Bin(BinOp::Or, right_right, right_left));
                 }
             }
         }

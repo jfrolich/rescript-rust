@@ -17,7 +17,7 @@ use crate::js_ir::arena::{
     Stmt, StmtKind, StringClauseInfo, VarDecl,
 };
 use crate::js_ir::build::{exp as JE, expression_has_no_side_effects, stmt as JS};
-use crate::js_ir::op::{IdentInfo, Kind, MutableFlag, Number, PropertyName, UsedStats};
+use crate::js_ir::op::{IdentInfo, Kind, MutableFlag, Number, PropertyName};
 use crate::js_ir::{
     BinOp, CallArity, CallInfo, CallKind, ForDirection, ModuleId, ModulePathResolver,
 };
@@ -73,15 +73,6 @@ pub(crate) enum OutputFinished {
     True,
     False,
     Dummy,
-}
-
-/// Who reads the JS globals that bindings shadow through `globalThis`: the
-/// external-shadow pass after the binding passes (`Pass`), or the backend
-/// lowering, which decided it already (`Decided`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ExternalShadow {
-    Pass,
-    Decided,
 }
 
 /// A `Js_output.t` whose value is `None`: what OCaml's statement
@@ -328,10 +319,20 @@ impl ShortCircuitOp {
         }
     }
 
-    fn default_lambda(self, a: &mut LamArena) -> Lam {
+    /// `Lambda.sequand` and `Lambda.sequor` (lambda.ml:1238-1241), what a
+    /// short circuit in a return continuation is compiled as
+    /// (lam_compile.ml:1259, :1298). `if_` simplifies: `(a && b) && true` is
+    /// `a && b`.
+    fn conditional(self, a: &mut LamArena, lhs: Lam, rhs: Lam) -> Lam {
         match self {
-            Self::And => a.false_(),
-            Self::Or => a.true_(),
+            Self::And => {
+                let default = a.false_();
+                a.if_(lhs, rhs, default)
+            }
+            Self::Or => {
+                let default = a.true_();
+                a.if_(lhs, default, rhs)
+            }
         }
     }
 }
@@ -472,6 +473,9 @@ pub struct LambdaCompiler {
     pub(crate) loop_label_counter: Wrapping<u32>,
     /// The top-level group that is compiled next: the rest of the unit.
     next_group: Option<Lam>,
+    /// The next of the statements that end the program as one group, and how
+    /// many times it is still joined (`LamArena::join_statements`).
+    joined: Option<(Lam, u32)>,
     /// The labels that a lowering OCaml throws away uses up, for each branch
     /// of a returned conditional that needs statements.
     discarded_labels: AHashMap<(Lam, Discarded), Wrapping<u32>>,
@@ -575,6 +579,7 @@ impl LambdaCompiler {
             loop_stack: Vec::new(),
             loop_label_counter: Wrapping(0),
             next_group: None,
+            joined: None,
             discarded_labels: AHashMap::new(),
             #[cfg(test)]
             compiled_nodes: 0,
@@ -684,7 +689,7 @@ impl LambdaCompiler {
     /// same tests: what both sides of the gate run.
     #[cfg(test)]
     pub(crate) fn bir_passes_oracle(&mut self, deps: DepsProgram) -> DepsProgram {
-        self.finish_spliced_output(deps, &AHashSet::new(), ExternalShadow::Pass)
+        self.finish_spliced_output(deps, &AHashSet::new())
     }
 
     /// The program the new lowering's coercion describes, for the same tests.
@@ -864,6 +869,18 @@ impl LambdaCompiler {
             Default::default()
         };
         let root = drop_toplevel_pure_sequence_heads(&mut a, root);
+        self.compile_simplified::<CHECK>(a, root, possible_required_modules)
+    }
+
+    /// The program of the simplified term `root`, and with `CHECK` that of the
+    /// new lowering beside it. `awaited_units` and `assignable` are those of
+    /// the term.
+    pub(crate) fn compile_simplified<const CHECK: bool>(
+        &mut self,
+        mut a: LamArena,
+        root: Lam,
+        possible_required_modules: AHashSet<ModuleId>,
+    ) -> (DepsProgram, Option<crate::bir::shadow::LowerCheck>) {
         // OCaml's `Ext_ident.create` allocations in lam_compile.ml share the
         // same global `Ident.currentstamp` as the Lambda identifiers entering
         // this phase. See compiler/core/lam_compile.ml:60, 771-782, 911 and
@@ -898,12 +915,10 @@ impl LambdaCompiler {
             drop(a);
             let shadow_side_effect = if CHECK { side_effect.clone() } else { None };
             let deps = self.coerce_lowered_output(j, compiled, side_effect);
-            // C:828: the flatten pass of the backend in use, then its
-            // tail-call pass, then its record-rest pass. The gate's `before`
-            // is its program after these and the pass that replaces the
-            // reads of blocks and marks the dead declarations: the lowering
-            // does all of it itself (`bir/lower/seal.rs`, `splice.rs`,
-            // `rest.rs`, `project.rs`).
+            // C:828: the passes of the backend in use. The lowering does
+            // all of it itself (`bir/lower/seal.rs`, `splice.rs`, `rest.rs`,
+            // `project.rs`, `globals.rs`, `shake.rs`): the gate compares the
+            // two programs that are printed.
             let deps = {
                 let _phase = info_span!("compiler.js_pass_flatten").entered();
                 apply_js_flatten_pass(deps)
@@ -920,59 +935,47 @@ impl LambdaCompiler {
                 let _phase = info_span!("compiler.js_pass_flatten_mark_dead").entered();
                 apply_js_flatten_and_mark_dead_pass(deps, &self.assignable, self.jsx_preserve)
             };
-            let before = CHECK.then(|| deps.clone());
             let asked = if CHECK {
                 crate::bir::shadow::first_entries(&self.asked.log)
             } else {
                 vec![]
             };
-            let deps = self.finish_spliced_output(deps, &possible_required_modules, ExternalShadow::Pass);
+            let deps = self.finish_spliced_output(deps, &possible_required_modules);
             let checked = candidate.map(|candidate| match candidate {
                 Ok(candidate) => {
-                    let crate::bir::shadow::LowerCandidate { arena: j, block, exports, reservations, registered_modules, asked_modules, mut stats, decisions, unsealed, qualified, names } = candidate;
+                    let crate::bir::shadow::LowerCandidate { arena: j, block, exports, reservations, asked_modules, mut stats, decisions, unsealed, qualified, names } = candidate;
                     // The lowering extracted, coerced and resolved the
                     // exports (bir/lower/export.rs): no legacy export code.
                     let unsealed = coerced_program(unsealed.program.arena, unsealed.program.block, exports.clone(), reservations.clone(), None);
-                    let mut new_before = coerced_program(j, block, exports, reservations, shadow_side_effect);
+                    let mut new = coerced_program(j, block, exports, reservations, shadow_side_effect);
+                    new.modules = names.imports;
                     // THREE_TREES 11.4, "T5 part B as redesigned" (d): the
                     // naming log's names against the pass on the same
-                    // program, its module list filled in. Counted in the
-                    // report; the names are not printed.
-                    new_before.modules = names.imports;
+                    // program. Counted in the report; the names are not
+                    // printed.
                     let resolver = self.module_path_resolver.clone().unwrap_or_else(|| {
                         ModulePathResolver::from_compile_options(None, None, None, None, None, None, false)
                     });
-                    match crate::emit::compare_with_pass(&names.printed, &names.idents, &names.modules, &names.free, &new_before, &resolver, self.jsx_preserve) {
+                    match crate::emit::compare_with_pass(&names.printed, &names.idents, &names.modules, &names.free, &new, &resolver, self.jsx_preserve) {
                         Ok(compared) => {
                             stats.names = compared;
                             stats.names_compared = 1;
                         }
                         Err(_) => stats.names_uncompared = 1,
                     }
-                    new_before.modules = vec![];
-                    let asked = [asked, registered_modules[..asked_modules].to_vec()];
-                    self.asked.log = registered_modules;
-                    // THREE_TREES 11.4, "T5 design": the lowering decided
-                    // which references to JavaScript globals are shadowed;
-                    // the new side writes them and runs no external-shadow
-                    // pass. "T6u: the seal": its statements are flattened
-                    // by the seal, and it runs no flatten pass.
-                    let mut spliced = new_before.clone();
-                    crate::bir::bridge_j::qualify(&mut spliced, &qualified);
+                    // Which references to JavaScript globals are shadowed.
+                    crate::bir::bridge_j::qualify(&mut new, &qualified);
+                    if new.side_effect.is_none() {
+                        new.side_effect = required_module_side_effect_reason(self.module_path_resolver.as_ref(), &new.modules);
+                    }
                     // The decisions of the splice against those of the
                     // tail-call pass on the program that pass would
                     // receive. Counted in the report.
                     stats.decisions = crate::bir::shadow::compare_decisions(&decisions, &apply_js_flatten_pass(unsealed).program);
-                    let new_after = self.finish_spliced_output(
-                        spliced,
-                        &possible_required_modules,
-                        ExternalShadow::Decided,
-                    );
                     crate::bir::shadow::LowerCheck::Supported(Box::new(crate::bir::shadow::LowerPair {
                         stats,
-                        before: [before.expect("check capture"), new_before],
-                        after: [deps.clone(), new_after],
-                        asked,
+                        programs: [deps.clone(), new],
+                        asked: [asked, asked_modules],
                         locations: self.source_map_enabled.then(|| std::sync::Arc::new(self.lam_locs.clone())),
                     }))
                 }
@@ -1061,19 +1064,16 @@ impl LambdaCompiler {
     }
 
     /// The passes after the one that marks the dead declarations, and the
-    /// dependency tail. The new
-    /// side of the gate enters here with `ExternalShadow::Decided`: its
-    /// references to shadowed globals were decided by the lowering.
+    /// dependency tail.
     fn finish_spliced_output(
         &mut self,
         mut deps: DepsProgram,
         possible_required_modules: &AHashSet<ModuleId>,
-        external_shadow: ExternalShadow,
     ) -> DepsProgram {
         // After the passes that add bindings, so that a JS global read in one
         // of them, as in `let t_0 = t_0`, is not captured by the binding
         // (lam_compile_main.ml, `compile`).
-        if external_shadow == ExternalShadow::Pass {
+        {
             let _phase = info_span!("compiler.js_pass_external_shadow").entered();
             deps = apply_external_shadow_pass(deps);
         }
@@ -1986,6 +1986,9 @@ impl LambdaCompiler {
             }
             Node::Sequence(first, second) => {
                 let head = if self.enter_group(lam, second) {
+                    if a.joined_statements() != 0 && matches!(a.node(second), Node::Prim { .. }) {
+                        self.joined = Some((first, a.joined_statements()));
+                    }
                     self.with_fresh_loop_label_counter(|this| this.compile_effect_output(a, first))
                 } else {
                     self.compile_effect_output(a, first)
@@ -2167,7 +2170,8 @@ impl LambdaCompiler {
             return None;
         }
         let start = self.loop_label_counter;
-        let output = if let Some((cond, then_, else_)) = tail_conditional(a, lam) {
+        let tail = in_tail(a, lam);
+        let output = if let Node::If { cond, then_, else_ } = a.node(tail) {
             let cond_start = self.loop_label_counter;
             let test = self.compile_expr(a, cond);
             let labels = self.loop_label_counter - cond_start;
@@ -2186,7 +2190,7 @@ impl LambdaCompiler {
                     None
                 }
             }
-        } else if let Node::Sequence(first, second) = a.node(lam) {
+        } else if let Node::Sequence(first, second) = a.node(tail) {
             let first = self.compile_effect_output(a, first);
             match self.compile_tail_value(a, targets, second) {
                 Some(second) => {
@@ -2196,7 +2200,7 @@ impl LambdaCompiler {
                 None if first.compiled.finished == OutputFinished::True => Some(first.compiled),
                 None => None,
             }
-        } else if let Node::Let { kind, id, value, body } = a.node(lam) {
+        } else if let Node::Let { kind, id, value, body } = a.node(tail) {
             let id = a.ident(id);
             match self.try_compile_record_spread(a, &id, value, body) {
                 Some(copy) => Some(copy),
@@ -2205,15 +2209,15 @@ impl LambdaCompiler {
                     self.compile_tail_value_after(a, targets, binding, body)
                 }
             }
-        } else if let Node::LetRec { ids, values, body } = a.node(lam) {
+        } else if let Node::LetRec { ids, values, body } = a.node(tail) {
             let bindings = letrec_bindings(a, ids, values);
             let binding = self.compile_recursive_bindings_output(a, &bindings);
             self.compile_tail_value_after(a, targets, binding, body)
-        } else if is_call_of(a, targets, lam) {
-            self.compile_expr(a, lam);
+        } else if is_call_of(a, targets, tail) {
+            self.compile_expr(a, tail);
             None
         } else {
-            Some(self.compile_expr(a, lam))
+            Some(self.compile_expr(a, tail))
         };
         let output = output.filter(|output| output.prelude.is_empty());
         if output.is_none() {
@@ -3164,7 +3168,7 @@ impl LambdaCompiler {
                 // `_ => compile_expr(lam)` would force the body through
                 // `NeedValue Not_tail`, losing the `Maybe_tail_is_return`
                 // context — meaning a tail-position `Lprim Psequor` body
-                // skips `compile_short_circuit_return_output` and emits a flat
+                // skips `ShortCircuitOp::conditional` and emits a flat
                 // `return cond1 || cond2 || call(args);` instead of
                 // `if (cond) return true; else { return call(args); }` that
                 // `js_pass_tailcall_inline` can later inline.
@@ -3189,10 +3193,8 @@ impl LambdaCompiler {
                 if short_circuit_primitive(&a.prim_payload(info).primitive, a.list(args))
                     .is_some() =>
             {
-                let (op, lhs, rhs) =
-                    short_circuit_primitive(&a.prim_payload(info).primitive, a.list(args))
-                        .expect("checked short-circuit primitive");
-                self.compile_short_circuit_return_output(a, op, lhs, rhs)
+                let tail = in_tail(a, lam);
+                self.compile_return_output(a, tail)
             }
             Node::Sequence(first, second) => {
                 // lam_compile.ml:1905-1910: both parts are compiled first.
@@ -3282,20 +3284,6 @@ impl LambdaCompiler {
         BlockOutput {
             block: JS::unnest_block(output.block, &self.j),
             finished: output.finished,
-        }
-    }
-
-    fn compile_short_circuit_return_output(
-        &mut self,
-        a: &mut LamArena,
-        op: ShortCircuitOp,
-        lhs: Lam,
-        rhs: Lam,
-    ) -> BlockOutput {
-        let default = op.default_lambda(a);
-        match op {
-            ShortCircuitOp::And => self.compile_if_return_output(a, lhs, rhs, default),
-            ShortCircuitOp::Or => self.compile_if_return_output(a, lhs, default, rhs),
         }
     }
 
@@ -3764,7 +3752,9 @@ impl LambdaCompiler {
             .collect()
     }
 
-    /// `func` is the binding's function node.
+    /// The function `func` of a recursive binding, a loop when a tail of it
+    /// calls one of `tail_targets`. Cost: its body is compiled once, whatever
+    /// [`function_has_self_tailcall`] answers, and that question is asked once.
     fn compile_recursive_function_expr(
         &mut self,
         a: &mut LamArena,
@@ -3801,10 +3791,6 @@ impl LambdaCompiler {
             this.compile_tail_loop_return_block(a, body, &mut tail_loop)
         });
 
-        if !tail_loop.triggered {
-            return self.compile_expr(a, func).expr;
-        }
-
         let lowered_params: Vec<Ident> = params
             .iter()
             .map(|param| tail_loop.new_params.get(param).cloned().unwrap_or(*param))
@@ -3836,8 +3822,14 @@ impl LambdaCompiler {
         }
         loop_body.extend(body);
 
-        let always = JE::bool(true, &mut self.j);
-        let body = [JS::while_(None, always, &loop_body, &mut self.j)];
+        // Without a jump to it there is no loop, and the body stands as it is
+        // (lam_compile.ml:568).
+        let body = if tail_loop.triggered {
+            let always = JE::bool(true, &mut self.j);
+            vec![JS::while_(None, always, &loop_body, &mut self.j)]
+        } else {
+            loop_body
+        };
         // lam_compile.ml:436: `with_source_loc loc result`.
         let source_loc = self.source_loc(&loc);
         let info = crate::js_ir::arena::FunInfo {
@@ -3899,25 +3891,6 @@ impl LambdaCompiler {
         BlockOutput::make(block)
     }
 
-    fn compile_short_circuit_tail_loop_return_output(
-        &mut self,
-        a: &mut LamArena,
-        op: ShortCircuitOp,
-        lhs: Lam,
-        rhs: Lam,
-        tail_loop: &mut TailLoopState,
-    ) -> BlockOutput {
-        let default = op.default_lambda(a);
-        match op {
-            ShortCircuitOp::And => {
-                self.compile_tail_loop_if_return_output(a, lhs, rhs, default, tail_loop)
-            }
-            ShortCircuitOp::Or => {
-                self.compile_tail_loop_if_return_output(a, lhs, default, rhs, tail_loop)
-            }
-        }
-    }
-
     fn compile_tail_loop_return_output_inner(
         &mut self,
         a: &mut LamArena,
@@ -3932,6 +3905,9 @@ impl LambdaCompiler {
                 body,
             } => {
                 let id = a.ident(id);
+                if let Some(compiled) = self.try_compile_record_spread(a, &id, value, body) {
+                    return return_compiled(&mut self.j, compiled);
+                }
                 // lam_compile.ml:1867-1877.
                 let binding = self.compile_let_binding_output(a, kind, &id, value);
                 let body = self.compile_tail_loop_return_output(a, body, tail_loop);
@@ -3964,10 +3940,8 @@ impl LambdaCompiler {
                 if short_circuit_primitive(&a.prim_payload(info).primitive, a.list(args))
                     .is_some() =>
             {
-                let (op, lhs, rhs) =
-                    short_circuit_primitive(&a.prim_payload(info).primitive, a.list(args))
-                        .expect("checked short-circuit primitive");
-                self.compile_short_circuit_tail_loop_return_output(a, op, lhs, rhs, tail_loop)
+                let tail = in_tail(a, lam);
+                self.compile_tail_loop_return_output(a, tail, tail_loop)
             }
             Node::Sequence(first, second) => {
                 // lam_compile.ml:1905-1910.
@@ -4337,8 +4311,19 @@ impl LambdaCompiler {
                 return self.compile_if_effect_output(a, cond, then_, else_);
             }
             Node::Sequence(first, second) => {
-                let first = self.compile_effect_output(a, first);
-                let second = self.compile_effect_output(a, second);
+                let (first, second) = if let Some((joined, left)) = self.joined
+                    && joined == lam
+                {
+                    // Two groups in OCaml, each with its own counter
+                    // (lam_compile_main.ml:53-63).
+                    self.joined = (left > 1).then_some((second, left - 1));
+                    (
+                        self.with_fresh_loop_label_counter(|this| this.compile_effect_output(a, first)),
+                        self.with_fresh_loop_label_counter(|this| this.compile_effect_output(a, second)),
+                    )
+                } else {
+                    (self.compile_effect_output(a, first), self.compile_effect_output(a, second))
+                };
                 return self.append_effect_output(first, second);
             }
             Node::TryWith { body, id, handler } => {
@@ -5958,21 +5943,31 @@ fn lower_ocaml_for_range_direction(
     }
 }
 
-/// The parts of a conditional in a tail: an `if`, or a short circuit
-/// (lam_compile.ml:1257-1260 and 1296-1299). O(1).
-fn tail_conditional(a: &mut LamArena, lam: Lam) -> Option<(Lam, Lam, Lam)> {
-    match a.node(lam) {
-        Node::If { cond, then_, else_ } => Some((cond, then_, else_)),
-        Node::Prim { args, info } => {
-            let (op, lhs, rhs) = short_circuit_primitive(&a.prim_payload(info).primitive, a.list(args))?;
-            let default = op.default_lambda(a);
-            Some(match op {
-                ShortCircuitOp::And => (lhs, rhs, default),
-                ShortCircuitOp::Or => (lhs, default, rhs),
-            })
-        }
-        _ => None,
+/// `lam` in a tail, where a short circuit is a conditional or one of its
+/// operands ([`ShortCircuitOp::conditional`]). Cost: one step for each short
+/// circuit an operand of which says nothing.
+fn in_tail(a: &mut LamArena, mut lam: Lam) -> Lam {
+    while let Node::Prim { args, info } = a.node(lam)
+        && let Some((op, lhs, rhs)) = short_circuit_primitive(&a.prim_payload(info).primitive, a.list(args))
+    {
+        lam = op.conditional(a, lhs, rhs);
     }
+    lam
+}
+
+/// The operand of `lhs op rhs` that is a tail where [`in_tail`] compiles the
+/// short circuit, whether it is left alone or is a branch of the conditional.
+/// Cost: O(1).
+fn tail_operand(a: &LamArena, op: ShortCircuitOp, lhs: Lam, rhs: Lam) -> Option<Lam> {
+    let and = matches!(op, ShortCircuitOp::And);
+    if let Some(constant) = a.as_const(lhs) {
+        // One operand decides, or the other is left.
+        return constant.eval_as_bool().is_none_or(|truth| truth == and).then_some(rhs);
+    }
+    // `l && true` and `l || false` are `l` when it is a boolean; every other
+    // `l` is the test.
+    let says_nothing = matches!((and, a.as_const(rhs)), (true, Some(Constant::JsTrue)) | (false, Some(Constant::JsFalse)));
+    Some(if says_nothing && a.has_boolean_type(lhs).is_some() { lhs } else { rhs })
 }
 
 /// Whether `lam` calls one of `targets`. Cost: one step for each target.
@@ -5981,6 +5976,10 @@ fn is_call_of(a: &LamArena, targets: &[Ident], lam: Lam) -> bool {
         if a.as_var(func).is_some_and(|id| targets.iter().any(|target| id.same(target))))
 }
 
+/// Whether a tail of the function body `lam` calls one of `tail_targets`: the
+/// calls [`LambdaCompiler::compile_tail_loop_return_output`] makes jumps of.
+/// Cost: one step for each node of `lam` in a tail, and [`is_call_of`] for each
+/// call there; no function in it is entered.
 fn function_has_self_tailcall(a: &LamArena, tail_targets: &[Ident], lam: Lam) -> bool {
     match a.view(lam) {
         View::Apply { .. } => is_call_of(a, tail_targets, lam),
@@ -5993,7 +5992,8 @@ fn function_has_self_tailcall(a: &LamArena, tail_targets: &[Ident], lam: Lam) ->
         }
         View::Sequence(_, second) => function_has_self_tailcall(a, tail_targets, second),
         View::Prim(primitive, args, _) => short_circuit_primitive(primitive, args)
-            .is_some_and(|(_, _, rhs)| function_has_self_tailcall(a, tail_targets, rhs)),
+            .and_then(|(op, lhs, rhs)| tail_operand(a, op, lhs, rhs))
+            .is_some_and(|operand| function_has_self_tailcall(a, tail_targets, operand)),
         View::Switch(_, switch) => switch
             .actions
             .consts
@@ -6648,7 +6648,7 @@ fn module_side_effect_reason(a: &LamArena, lam: Lam) -> Option<String> {
         .or_else(|| (!lam_analysis::no_side_effects(a, result)).then(String::new))
 }
 
-fn required_module_side_effect_reason(
+pub(crate) fn required_module_side_effect_reason(
     module_path_resolver: Option<&ModulePathResolver>,
     modules: &[ModuleId],
 ) -> Option<String> {
@@ -6690,7 +6690,7 @@ pub(crate) fn lambda_has_exit(a: &LamArena, lam: Lam) -> bool {
 
 impl LambdaCompiler {}
 
-fn runtime_module_id(module_name: &str) -> ModuleId {
+pub(crate) fn runtime_module_id(module_name: &str) -> ModuleId {
     ModuleId {
         id: Ident::create_persistent(module_name),
         kind: Kind::Runtime,
@@ -6716,22 +6716,11 @@ fn collect_modules_from_js_statement(j: &JsArena, stmt: Stmt, modules: &mut Ocam
     let list = |b, m: &mut OcamlModuleSet| collect_modules_from_js_list(j, b, m);
     match j.sk(stmt) {
         StmtKind::Block(block) => list(block, modules),
+        // A declaration that is not printed counts too: OCaml imports what it
+        // names (js_fold_basic.ml:31-49 reads every declaration).
         StmtKind::Variable(v) => {
-            let decl = j.var(v);
-            match decl.ident_info.used_stats {
-                UsedStats::DeadPure => {}
-                UsedStats::DeadNonPure => {
-                    if let Some(value) = decl.value
-                        && !matches!(j.ek(value), ExprKind::Var(_) | ExprKind::Qualified(_))
-                    {
-                        collect_modules_from_js_expression(j, value, modules);
-                    }
-                }
-                _ => {
-                    if let Some(value) = decl.value {
-                        collect_modules_from_js_expression(j, value, modules);
-                    }
-                }
+            if let Some(value) = j.var(v).value {
+                collect_modules_from_js_expression(j, value, modules);
             }
         }
         StmtKind::Exp(expr) | StmtKind::Throw(expr) | StmtKind::Return(expr) => {

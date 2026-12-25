@@ -188,6 +188,12 @@ Current focused coverage:
   children, and spread props.
 - `called_function_literal.res`: a function literal called where it is written,
   as the action, the guard and the condition of a match.
+- `equal_cases_with_other_names.res`: cases that differ only in the name of a
+  variable, which are one case.
+- `tagged_blocks_of_one_name.res`: cases that match on two types whose
+  constructors have the same names and other tags, which are not one case.
 - `nullable_arguments.res`: `Null.toOption` and `Nullable.toOption` in the
   arguments of a function that is inlined.
+- `exceptions_with_other_records.res`: a match on exceptions whose inline
+  records have different numbers of labels.
 - `float_sums.res`: integer literals in sums of floats, folded as OCaml does.

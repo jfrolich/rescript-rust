@@ -10,23 +10,14 @@ pub(crate) mod steps;
 /// The driver logs the variant's name as `Debug` prints it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-pub(crate) enum Declined {
+pub enum Declined {
     /// More than 65,535 parameters, or arguments of one constructor.
     Arity,
-    /// An expression that stands alone, `let rec`, a default, `if`, a sequence, an
+    /// An expression that stands alone, `let rec`, a default, a sequence, an
     /// annotation in an expression. (R5b-1)
     Expression,
-    /// A value of another unit, or one named by a path. (R5b-1)
-    ForeignValue,
-    /// `switch`, and the patterns `P as x`, `P | Q`, a constant, an interval.
-    /// (R5b-2)
-    Match,
-    /// A constructor, built or matched. (R5b-2)
-    Constructor,
-    /// A record, a field read or written, a record pattern. (R5b-2)
-    RecordExpression,
-    /// A tuple or an array, built or matched. (R5b-2)
-    Collection,
+    /// `{a, ...R.t as rest}`, a record pattern that binds the rest.
+    RecordRest,
     /// A label, at a parameter or in a call, and a partial application. (R5b-3)
     Labels,
     /// JSX, and a component. (R5b-3)
@@ -72,11 +63,9 @@ pub(crate) enum Declined {
     /// `warning`, `warnerror` or `ppwarning`, by itself, on a declaration or
     /// a member, or on an annotation: they change or raise warnings. (R5b)
     WarningAttribute,
-    /// An external the resolver leaves as written: `"%.."`, `"#.."`, `"?.."`.
-    /// (R5a-9)
-    IntrinsicExternal,
-    /// `let x: t` of an interface. (R5a-9)
-    ValueDeclaration,
+    /// A call of a value whose own rule is not built: a unified operator,
+    /// `%ignore` and `unsafe_async`. (R5b-3)
+    CalleeRule,
     /// The unit has an interface it must be included in; every item of it is
     /// built. (R6f)
     Interface,
@@ -110,10 +99,11 @@ pub(crate) enum Declined {
     /// A published alias has more components waiting than
     /// `names::Scopes::module_shape` keeps.
     ModulePath,
+    /// The expansions of a declaration's parameters need more steps or more
+    /// parts than the checks of a group take (`decl_checks::LIMIT`, `PARTS`).
+    ExpansionLimit,
     /// `@as("name")` on a field. (R6e)
     RecordAttribute,
-    /// `x?: t`. (R6e)
-    OptionalField,
     /// `@deprecated` on a type: each use of it warns. (R5b)
     DeprecatedType,
     /// `@notUndefined`, `@instanceOf` or `@typeOf` on a type, and the
@@ -128,7 +118,7 @@ pub(crate) enum Declined {
 /// takes the old road and today's checker reports (CHECKER_REWRITE.md
 /// 10.2, decision 1); nothing is kept for the error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Stop {
+pub enum Stop {
     Declined(Declined),
     Error,
 }
@@ -172,6 +162,8 @@ pub mod level;
 pub mod template;
 
 pub mod segment;
+pub(crate) mod segment_writer;
+pub mod publication;
 pub mod publish;
 pub mod bridge;
 
@@ -212,11 +204,15 @@ pub(crate) mod foreign;
 // allowance is for what a later slice reads first; the slice that owns a file
 // takes it off.
 #[allow(dead_code)]
+pub(crate) mod members;
+#[allow(dead_code)]
 pub(crate) mod pattern;
+#[allow(dead_code)]
+pub(crate) mod possible;
 #[allow(dead_code)]
 pub(crate) mod exhaust;
 mod generalize;
-pub(crate) mod unit;
+pub mod unit;
 
 // The old environment's report of its bindings, opens and lookups, for the
 // R4 oracle. Not compiled without debug assertions.
@@ -238,6 +234,11 @@ mod unit_tests;
 mod walk_oracle;
 #[cfg(test)]
 mod walk_tests;
+// The same for constructors, records, patterns and `switch`. (R5b-2)
+#[cfg(test)]
+mod member_oracle;
+#[cfg(test)]
+mod member_tests;
 #[cfg(test)]
 mod driver_tests;
 #[cfg(test)]
@@ -272,3 +273,5 @@ mod r5a6_tests;
 mod r5a7_tests;
 #[cfg(all(test, debug_assertions))]
 mod r5a8_tests;
+#[cfg(test)]
+mod r5a9_tests;

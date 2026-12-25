@@ -1206,16 +1206,14 @@ fn serialize_pers_struct_inner(
 /// either shared nodes or bytes are produced. Graph indices are untouched.
 ///
 /// A stamp of the unit being compiled leaves that unit's range
-/// ([`crate::ident::UNIT_STAMP_OFFSET`]).
+/// ([`crate::ident::published_stamp`]).
 fn remap_saved_ident(id: &mut crate::ident::Ident, stamps: &dyn Fn(i32) -> Option<i32>) {
-    use crate::ident::{STORE_STAMP_BASE, UNIT_STAMP_OFFSET};
+    use crate::ident::{STORE_STAMP_BASE, published_stamp};
     let mut stamp = id.stamp();
     if stamp >= STORE_STAMP_BASE {
         stamp = stamps(stamp).unwrap_or(stamp);
     }
-    if (UNIT_STAMP_OFFSET..STORE_STAMP_BASE).contains(&stamp) {
-        stamp -= UNIT_STAMP_OFFSET;
-    }
+    stamp = published_stamp(stamp);
     if stamp != id.stamp() {
         *id = id.with_stamp(stamp);
     }
@@ -3409,6 +3407,29 @@ mod identity_tests {
         assert_ne!(first, other);
         assert_ne!(first, allocate("Unit.resi"));
         assert_eq!(first, allocate("Unit.res"));
+    }
+
+    /// The first attempt loads one interface before it asks for the scope of
+    /// its syntax, the second loads two: the second interface is given the
+    /// syntax's scope when the second attempt numbers from the start.
+    #[test]
+    fn a_retry_gives_no_interface_the_scope_its_syntax_kept() {
+        let arena = crate::parse_arena::ParseArena::new();
+        let attempt = |resume: Option<u32>, before: usize| {
+            let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
+            ctx.set_location_namespace("Unit.res");
+            if let Some(next) = resume {
+                ctx.resume_location_scopes(next);
+            }
+            let loaded: Vec<_> = (0..before).map(|_| ctx.fresh_location_scope()).collect();
+            let syntax = arena.declaration_location_scope(|| ctx.fresh_location_scope());
+            (loaded, syntax, ctx.next_location_scope())
+        };
+        let (_, syntax, next) = attempt(None, 1);
+        let (loaded, kept, _) = attempt(Some(next), 2);
+        assert_eq!(kept, syntax);
+        assert!(!loaded.contains(&syntax));
+        assert!(attempt(None, 2).0.contains(&syntax), "the numbering this guards against");
     }
 
     #[test]

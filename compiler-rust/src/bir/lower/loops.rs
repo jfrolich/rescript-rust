@@ -213,7 +213,8 @@ mod tests {
                 let start = a.const_(Constant::int(0));
                 let mut end = a.const_(Constant::int(10));
                 if statement {
-                    let assign = a.assign(var, start);
+                    // Not the loop's own variable, which its bound cannot name.
+                    let assign = a.assign(Ident::new("held", 3, IdentFlags::NONE), start);
                     end = a.seq_raw(assign, end);
                 }
                 let root = match form {

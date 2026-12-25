@@ -21,6 +21,7 @@ use super::expand::{
     ABBREV, DATATYPE, ExpandMode, IMMEDIATE_TYPE, LOCAL, Manifest, PLAIN_PARAMS, PREDEF, TypeInfo,
 };
 use super::graph::{CONSTR, GENERIC, Graph, NONE, Node, TUPLE, Ty, VAR};
+use super::members::Members;
 use super::name_table::Name;
 use super::scope::{Binder, BinderKind, Key, Namespace, Scopes};
 use super::segment::{EXTENDED, ExtraDescriptor};
@@ -33,6 +34,20 @@ use crate::parser::ast::{
     ConstructorArguments, ConstructorDeclaration, LabelDeclaration, MutableFlag, TypeDeclaration,
     TypeKind,
 };
+
+/// The exceptions every unit starts with (`common_initial_env`,
+/// compiler/ml/predef.ml:442-458).
+const PREDEFINED_EXCEPTIONS: [&str; 9] = [
+    "Match_failure",
+    "Invalid_argument",
+    "Failure",
+    "JsExn",
+    "Not_found",
+    "End_of_file",
+    "Division_by_zero",
+    "Assert_failure",
+    "Undefined_recursive_module",
+];
 
 /// [`DeclRow::kind`].
 pub const ABSTRACT: u8 = 0;
@@ -67,8 +82,7 @@ pub const MARKED_IMMEDIATE: u8 = 64;
 /// (R5a-4)
 pub const RECORD_ARRAY: u8 = 32;
 
-/// [`MemberRow::flags`]: a mutable label. (An optional label declines in
-/// R5a, `Declined::OptionalField`: there is no bit for it yet.)
+/// [`MemberRow::flags`]: a mutable label.
 pub const MEMBER_MUTABLE: u32 = 1;
 /// A type of the member holds an opened row (CHECKER_REWRITE 8.6, decision 36). No
 /// slice of R5a sets it: rows decline.
@@ -79,6 +93,15 @@ pub const MEMBER_OPEN_ROW: u32 = 2;
 /// `Unknown` only: one of the unit declines, `Declined::GadtConstructor`.
 /// (R5a-5)
 pub const MEMBER_RESULT: u32 = 4;
+/// A label written with `?` (`lbl_optional`): its type is `option<t>` of the
+/// `option` in scope (`Annot::transl_optional`). (R5b-2)
+pub const MEMBER_OPTIONAL: u32 = 8;
+/// A constructor with `@deprecated`: a use warns (`check_deprecated`,
+/// compiler/ml/typecore.ml:1559, 4691). (R5b-2)
+pub const MEMBER_WARNS: u32 = 16;
+/// A constructor with `@warn_on_literal_pattern`: warning 52 for a constant as
+/// its argument in a pattern (1580-1584). (R5b-2)
+pub const MEMBER_LITERAL: u32 = 32;
 /// The number of types of the member starts at this bit: 1 for a label,
 /// the arity of a constructor. A constructor is a constant when it is 0,
 /// and that is all its plain layout says of it besides its name
@@ -326,6 +349,8 @@ pub struct Decls {
     /// [`Decls::row_of`] and no second table.
     pub rows: Vec<DeclRow>,
     pub members: Vec<MemberRow>,
+    /// How a written name finds a member. (R5b-2)
+    pub uses: Members,
     /// The nodes of the types of every member, in order. (R5a-4)
     pub types: Vec<Ty>,
     /// The parameter nodes of every declaration.
@@ -418,7 +443,7 @@ impl Decls {
     /// manifest `int` (440-445), and a binder of kind `BinderKind::Type`
     /// with the type index as payload, bound in the current scope (scope 0,
     /// entered by the caller, frozen by the caller afterwards).
-    /// [`AnnotState::option`], [`AnnotState::underscore`],
+    /// [`AnnotState::option`], its name, [`AnnotState::underscore`],
     /// [`Decls::first`], [`Decls::prefix`] and [`Decls::kept`] are written;
     /// the worker is then as [`Decls::reset`] leaves it. The nodes made
     /// here stay ([`Prefix::nodes`]): all are generic, so a unit copies
@@ -477,10 +502,20 @@ impl Decls {
             let key = Key::new(name, Namespace::Type);
             let binder = scopes.binders.push(key, type_index, NONE, BinderKind::Type);
             scopes.bind(binder);
+            self.bind_members(None, scopes, type_index, binder);
             st.foreign.set_predefined(name, type_index);
             if declared.name == "option" {
                 st.option = type_index;
+                st.option_name = name.0;
             }
+        }
+        // A use declines until exceptions are built. (R5b-6)
+        for name in PREDEFINED_EXCEPTIONS {
+            let key = Key::new(scopes.names.intern(name), Namespace::Constructor);
+            let binder = scopes
+                .binders
+                .push(key, NONE, NONE, BinderKind::Extension);
+            scopes.bind(binder);
         }
         st.underscore = scopes.names.intern("_").0;
         self.first = PREDEFINED.len() as u32;
@@ -576,6 +611,7 @@ impl Decls {
             kept,
             rows,
             members,
+            uses,
             types,
             params,
             stubs,
@@ -597,6 +633,7 @@ impl Decls {
         } = self;
         rows.truncate(*first as usize);
         members.truncate(kept.members as usize);
+        uses.reset(*first);
         types.truncate(kept.types as usize);
         params.clear();
         stubs.clear();
@@ -669,10 +706,9 @@ impl Decls {
         self.duplicates(annot.scopes, group);
         if recursive {
             self.close_stubs(annot.c)?;
-        } else {
-            // Step 9: `newenv` (1582-1586).
-            self.bind_group(annot.arena, annot.scopes);
         }
+        // Step 9: `newenv` (1582-1586).
+        self.bind_group(annot.arena, annot.scopes, recursive);
         annot.c.g.end_def();
         self.install(annot.c, annot.st);
         if let Err(stop) = self.check_recursion(annot.c, &annot.st.foreign) {
@@ -698,15 +734,18 @@ impl Decls {
             self.irregular(annot, group);
             return Err(stop);
         }
-        self.settle_parameters(annot);
         if self.stopped_expansions() {
             debug_assert!(false, "a use that is no instance passed step 18");
             return Err(Stop::Error);
         }
+        // Before the parameters are settled: a variable of the body that a use
+        // in a parameter binds is still one there (`fvl`, typedecl.ml:1190).
+        self.properties(annot.c, annot.arena, group)?;
+        self.settle_parameters(annot)?;
         for type_index in self.group..self.group + self.group_len {
             self.install_projection(annot.c, type_index);
         }
-        self.properties(annot.c, annot.arena, group)
+        Ok(())
     }
 
     /// Steps 2 to 4 of CHECKER_REWRITE 10.3 (compiler/ml/typedecl.ml:
@@ -799,14 +838,58 @@ impl Decls {
         Ok(())
     }
 
-    /// Step 9 for a group that is not recursive (compiler/ml/typedecl.ml:
-    /// 1582-1586): its binders bound and armed. The fold runs from the
-    /// RIGHT, so the last declaration's unused warning is asked for first
-    /// and printed first (`type a = int and b = string`, both unused:
-    /// OCaml reports `b`, then `a`). 1 step a declaration. (R5a-3)
-    fn bind_group(&mut self, arena: &ParseArena, scopes: &mut Scopes) {
+    /// Step 9 (compiler/ml/typedecl.ml:1582-1586): the binders of a group that
+    /// is not recursive bound and armed, those of a recursive one are
+    /// (`enter`); then each declaration's members ([`Decls::bind_members`]).
+    /// The fold runs from the RIGHT, so the last declaration's unused warnings
+    /// are asked for first and printed first (`type a = int and b = string`, both
+    /// unused: OCaml reports `b`, then `a`), and of two members of one name
+    /// in a group the first declaration's is found. 1 step a declaration, 2 a
+    /// member. (R5a-3, R5b-2)
+    fn bind_group(&mut self, arena: &ParseArena, scopes: &mut Scopes, recursive: bool) {
         for at in (0..self.group_len).rev() {
-            bind_declaration(arena, scopes, Binder(self.group_binder + at));
+            let binder = Binder(self.group_binder + at);
+            if !recursive {
+                bind_declaration(arena, scopes, binder);
+            }
+            self.bind_members(Some(arena), scopes, self.group + at, binder);
+        }
+    }
+
+    /// `store_type` (compiler/ml/env.ml:1801-1842): the constructors or labels of
+    /// a type bound in the current scope, their binders one after another in the
+    /// order of the declaration. The constructors are armed for warning 37 at the
+    /// type's location, but for a type whose name starts with `_` and one with a
+    /// ghost location; a predefined type (no `arena`) arms nothing. 2 steps a
+    /// member. (R5b-2)
+    fn bind_members(
+        &mut self,
+        arena: Option<&ParseArena>,
+        scopes: &mut Scopes,
+        type_index: u32,
+        binder: Binder,
+    ) {
+        let row = self.rows[type_index as usize];
+        self.uses.bound(type_index, binder, scopes.binders.len());
+        let (kind, namespace) = match row.kind {
+            RECORD => (BinderKind::Label, Namespace::Label),
+            VARIANT => (BinderKind::Constructor, Namespace::Constructor),
+            _ => return,
+        };
+        let named = !matches!(
+            scopes.names.text(row.name).as_bytes().first(),
+            None | Some(b'_')
+        );
+        let arms = kind == BinderKind::Constructor
+            && named
+            && arena.is_some_and(|arena| !arena.loc_ghost(crate::parse_arena::LocIdx(row.loc)));
+        for member in row.members..row.members + row.member_len {
+            let key = Key::new(self.members[member as usize].name, namespace);
+            let binder = scopes.binders.push(key, member, row.loc, kind);
+            scopes.bind(binder);
+            if arms {
+                scopes.arm(binder);
+            }
         }
     }
 
@@ -900,8 +983,11 @@ impl Decls {
     /// variables occurs (`{m: 'a. int}`).
     ///
     /// The record is [`RECORD_ARRAY`] when its names are `0`, `1`, .. in
-    /// order (`Record_runtime.is_array`); a name `@as` gives, an optional
-    /// field and a spread have declined (`unbuilt`).
+    /// order (`Record_runtime.is_array`), optional or not; a name `@as` gives
+    /// and a spread have declined (`unbuilt`).
+    ///
+    /// The type of an optional field is under a constructor when an empty
+    /// binder would be taken off: `{m?: 'a. int}` keeps it.
     ///
     /// Cost: 2 steps a label and its annotation's; the text of a name is
     /// compared with its position while every one before it was equal.
@@ -920,7 +1006,8 @@ impl Decls {
                 MutableFlag::Immutable => 0,
             };
             let types = (self.types.len() + at) as u32;
-            let flags = mutable | 1 << MEMBER_ARGS_SHIFT;
+            let optional = if label.pld_optional { MEMBER_OPTIONAL } else { 0 };
+            let flags = mutable | optional | 1 << MEMBER_ARGS_SHIFT;
             self.member(annot, label.pld_name.txt, types, flags)?;
             array = array && is_position(annot.arena.get_string(label.pld_name.txt), at);
         }
@@ -932,7 +1019,11 @@ impl Decls {
         for label in labels {
             #[cfg(test)]
             super::steps::tick();
-            let ty = annot.transl_simple_type(label.pld_type, true)?;
+            let ty = if label.pld_optional {
+                annot.transl_optional(label.pld_type)?
+            } else {
+                annot.transl_simple_type(label.pld_type, true)?
+            };
             let ty = without_empty_binder(annot.c, ty);
             self.types.push(ty);
         }
@@ -964,12 +1055,11 @@ impl Decls {
         let mut types = self.types.len() as u32;
         for constructor in constructors {
             let len = tuple_arguments(constructor)?.len() as u32;
-            self.member(
-                annot,
-                constructor.pcd_name.txt,
-                types,
-                len << MEMBER_ARGS_SHIFT,
-            )?;
+            let mut flags = len << MEMBER_ARGS_SHIFT;
+            for (name, _) in &constructor.pcd_attributes {
+                flags |= super::foreign::attribute_flag(annot.arena.get_string(name.txt));
+            }
+            self.member(annot, constructor.pcd_name.txt, types, flags)?;
             types += len;
         }
         self.rows[type_index as usize].member_len = constructors.len() as u32;
@@ -1514,7 +1604,7 @@ pub(super) fn shape_of_params(c: &mut Checker, params: &[Ty]) -> (bool, Option<u
 /// `check_usage`, compiler/ml/env.ml:1774-1788): not for a ghost location,
 /// and not for a name that starts with `_` or `#`. Whether warning 34 is on
 /// is the reporter's to ask (R5c). O(1), 1 step.
-fn bind_declaration(arena: &ParseArena, scopes: &mut Scopes, binder: Binder) {
+pub(super) fn bind_declaration(arena: &ParseArena, scopes: &mut Scopes, binder: Binder) {
     scopes.bind(binder);
     let at = binder.0 as usize;
     let name = scopes.names.text(Key(scopes.binders.key[at]).name());

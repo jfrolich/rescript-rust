@@ -2873,7 +2873,7 @@ interface, revisited".)
 | T6e (done, see "T6e: the print forms") | The seal: print forms of (c), F1 to F8 of (e), the descent below `HAS_FUN` and `SEAL`; `Builder::release`, `Builder::copy` | `emit/builder_seal.rs`, `emit/builder_copy.rs` | T6d | T6g to T6j | 600 |
 | T6f (done, see "The opt-in printer on the builder") | `emit/build.rs` drives the builder: it walks the JS IR and calls constructors, then the seal; the node construction and the decisions of `walk.rs` that moved are deleted | `emit/build.rs`, `emit/walk.rs`, `emit/program.rs`, `emit/mod.rs` | T6e | T6g to T6j | 500, and 1,400 deleted |
 | T6g (the rules done, see "T6g: the rules on operands") | Taking a handle apart; `equal`; J-E1 to J-E4, J-E8 | `emit/rules_e.rs` | T6c | T6d to T6f, T6h | 600 |
-| T6h | J-E5, J-E6, J-E7, J-E9, J-E10 | `emit/rules_logic.rs` | T6g | T6i, T6j | 600 |
+| T6h (done, see "T6h: the logical rules") | J-E5, J-E6, J-E7, J-E9, J-E10, J-M1 | `emit/rules_logic.rs` | T6g | T6i, T6j | 600 |
 | T6i | J-S1 to J-S5, J-M14 | `emit/rules_s.rs` | T6b, T6g | T6h, T6j | 500 |
 | T6j | J-M0 to J-M13 | `emit/rules_m.rs` | T6g | T6h, T6i | 600 |
 | T6k to T6q | The interface, one group of files a slice: (k) the handle types and `prim.rs`, `prim_cmp.rs`, `prim_block.rs`; (l) `cond.rs`, `switch.rs`; (m) `ffi_args.rs`, `external.rs`, `args.rs`, `call.rs`; (n) `jsx.rs`, `variant.rs`, `untagged.rs`, `record.rs`, `konst.rs`; (o) `loops.rs`, `tail.rs`, `rec.rs`, `try_.rs`, `exit.rs`, `label.rs`, `assign.rs`, `import.rs`, `expr.rs`; (p) `out.rs`, `mod.rs`, `unit.rs`; (q) `export.rs`, `close.rs`, `scope.rs` | `bir/j/`, the files named | T6k first, then any order | each other, phases A and B | 600 each |
@@ -3004,7 +3004,7 @@ written against the interface and gated before the flip.
 | --- | --- | --- | --- |
 | T4g, P3 | `lambda/js_pass_tailcall_inline.rs`. Reads: `UseCounts` (occurrences by identifier, purity of each declaration's value), the export set, `collect_tail_callees`, the site test of `TailcallInlineState::try_inline_single_return_statement` (last statement of a list, `return f(args)`, `f` a variable or a function literal), `inline_function_decl_from_variable` (not a method, not `async`, no directive), `inline_named_call` (`active_decls`, the arity), `immutable_param_mask` (`block_assigns_ident`: a walk of the body), `is_substitutable_constant` of each argument. Writes: `inline_tailcall_call` (a `let p = arg` per parameter that is not substituted, then `SubstituteInline` over the body: renamed or replaced parameters, pruned conditionals, shadowing), the status of every declaration (`transform_statement`: a dead pure one is dropped, a dead impure one becomes its value) | Reads, all above the interface or one row: `Uses::built`; the `STRICT` flag and `aux` (the `LetKind`) of the declaration's row; the function's header through the row's payload (`FuncId`); the site as `scope::return_sites` records it today, read through the interface's by-reference operand reads; a parameter is assigned: `VarFlags::ASSIGNED`, which the lowering maintains (no walk). Writes: the callee's declaration is a statement of the run being closed (E1): it is taken, the function literal taken apart (`Js::into_function`), and the body parked. The substitution runs over the owned body (`Js::substitute`: one step per node of a body that is inlined, each body once). The site: when its `return` is a statement of the same run, E1; when it is inside a list that closed earlier, E2 (the `return`'s row gets the parked slot) and E3 writes the body there, with the `if` of F5 when the site is under a returned conditional, marked "test not entered" | The slice itself (11.6 gives its size). Below the interface: `park`, `into_function` and `substitute`, each with a body for `Bir` rows (deleted by T6s) and one for the builder (T6v, or T4g when T6v has landed). 11.6 changes in three places, listed below |
 | T4d, P4 | `lambda/js_pass_record_rest.rs`: `RecordRest::block_items` (last statement first), `materialize_fields`, `SourceReads`. Reads: a declaration or a `return` whose value is a record rest, and every `source.label` in the statements after it in the same list, at any depth. Writes: each such read becomes the variable of its field; `__unused<i>`; for a returned record rest a fresh `rest` and its declaration | Done, not at the close as this row planned: one walk over the spliced lists, in a unit with a rest only ("T4d: the record rest") | Four functions of the interface: `replace_members`, `declare_returned`, `rest_pattern`, `rest_info` |
-| T4e, P5 | `lambda/js_pass_flatten_and_mark_dead.rs`: `Substitute::{statement, expression, try_substitute_caml_block_projection, item_of_literal}`, `should_materialize_block_binding_items`, `is_simple_block_binding_item`, `mark_dead_code`, `collect_mark_dead_states_*`, `apply_mark_dead_states_*`. Reads: the status P3 gave a declaration; a lexical declaration of an immutable block literal with two or more fields; whether each field is simple; every later `x[i]` and `x.f` of the variable, anywhere after it in program order (the map is not scoped); for the dead marks, occurrences after or before a declaration, one level. Writes: `x_0`, `x_1` declared before `x`; a read replaced by a simple field; statuses the printer reads | The declaration is in the run being closed (E1): materialising takes the literal apart and stages the fresh declarations before it. The reads are already recorded as sites (11.4, "Facts recorded while lowering"); the decision and its effect on `remaining` are taken from that chain at the close, by id, without touching a node. A read is rewritten by the walk of the seal (E3): its row carries `SEAL` from the moment it is built over a variable that has a block-literal fact, so the descent the seal already makes finds it. A dead declaration of the run is dropped or made its value at E1; one whose list closed earlier (finding 3, the late zero) is marked (E2) and omitted by the walk | The slice. Below the interface: nothing new. It needs T6u (the walk rewrites) and the `SEAL` flag settable by the lowering on a field read (`Js::index`, `Js::dot`) |
+| T4e, P5 | `lambda/js_pass_flatten_and_mark_dead.rs`: `Substitute::{statement, expression, try_substitute_caml_block_projection, item_of_literal}`, `should_materialize_block_binding_items`, `is_simple_block_binding_item`, `mark_dead_code`, `collect_mark_dead_states_*`, `apply_mark_dead_states_*`. Reads: the status P3 gave a declaration; a lexical declaration of an immutable block literal with two or more fields; whether each field is simple; every later `x[i]` and `x.f` of the variable, anywhere after it in program order (the map is not scoped); for the dead marks, occurrences after or before a declaration, one level. Writes: `x_0`, `x_1` declared before `x`; a read replaced by a simple field; statuses the printer reads | Done, not at the close as this row planned: one rule after the splice and the rests, over the recorded references of each block (`bir/lower/project.rs`), and the statuses from the counts ("T4e: block projections and dead declarations") | `Js::{read_of, replace_read}`, `JsStmt::{declared_block, name_elements, set_status}` |
 | T4f, P6 | `lambda/js_shake.rs`: `shake_program`, `flatten_toplevel_block`, `live_idents`, `free_variables_of_expression`, `free_variables_of_statement`, `js_statement_no_side_effects`. Reads: the top-level list with nested blocks spliced and dead declarations dropped; the export set; per declaration the free variables of its value and whether it is strictly pure; per other statement whether it has an effect and its free variables. Writes: a filter of the list | The rows of the top level exist (`export::Row`, T4a). Strict purity of a declaration's value is its row's flag; of a compound statement it is the `STRICT` flag of the statement's row, which the interface gives every statement (changes T6b: see D2 (a)). The references of a top-level statement are the sites of the top-level variables, each mapped to its row through the owner of its node (`export::row_of` today; `Js::owner` under the interface, D2 (f)). The worklist of `live_idents` runs over rows; statements that are not live are not written | The slice (about 250 lines). Below the interface: `Js::owner`, which T6q needs for `export.rs` in any case |
 
 **What has to hold for each T4 slice to be gated before the flip**, and
@@ -3605,7 +3605,7 @@ reason:
 **Found on the way, not changed.** `norm::jm8_int32_lsr` folds two
 literals with `>>` on the count as given, which overflows in a debug build
 for a negative count. The lowering does not produce one (the tests skip
-that pair); it is a note for the T6h slice, whose rule it becomes.
+that pair); it is a note for the T6j slice, whose rule it becomes.
 
 #### T6l: the skeleton
 
@@ -6498,14 +6498,14 @@ statements out of the node's vector into the pool of lists in flight,
 each with its row from the table, and `set_body` moves them back into
 the same vector, which kept its capacity (nothing is allocated in the
 arena): one step and one move a statement in each direction, 2 + 2n
-steps a list (`a_list_taken_and_put_back_costs_two_steps_a_statement_at_any_width`).
+steps a list (`a_list_taken_and_put_back_costs_two_steps_at_any_width` now holds what replaced it).
 The pool is cleared a unit and not before, so a replay that takes
 every list once leaves each statement in it three times (as built, as
 taken, as listed again) unless T6v changes the form: either a compound
 statement keeps its lists as lists until the seal, as a function
 literal does, or the pool reuses the slots of a list that was put
-back. That is T6v's decision, with the application's measurement; this
-turn states the cost and tests it. `bodies` of a `switch` is the
+back. That is T6v's decision; this turn states the cost and tests it.
+(T6v took the first: "What T6v needs", (c). Both are O(1) now.) `bodies` of a `switch` is the
 number of its actions and `body` takes the list of one, so an action
 has to be a block: `JsStmt::switch` says so and a debug build of rows
 asserts it; every test of the lowering passes with the assertion (592).
@@ -8143,7 +8143,7 @@ arrived. The legacy order runs P2 after P5, so `before` is the legacy program
 after P1 and P3 and not, as the re-cut said, after P1, P2 and P3: the pass
 leaves dead declarations in the tree, which P2 would count as shadowing and P5
 removes first. For the same reason `before` is taken with those declarations
-emptied (`empty_dead_declarations`, tests only): the names their values
+emptied (`empty_dead_declarations`, in tests only since T4e): the names their values
 read would number the others, `location$1` for `location` in
 `the_names_in_a_dead_function_do_not_number_those_that_stay`. The names are
 then compared exactly. The shadow decision is compared by `after`.
@@ -8394,7 +8394,7 @@ rule where it is built (`jm11_projection`, js_exp_make.ml:565).
   function asks for its source (`Log::source`).
 - *An item that an assignment writes stays an item.* `t[0] = 5` is no read, and
   every read of `t[0]` stays, before the assignment too ("forms where OCaml's
-  program does not run", 9). `Projections::replace` goes over the references to
+  program does not run", 8). `Projections::replace` goes over the references to
   `t` twice, first for the positions that are written.
 - *A replaced read can leave `undefined` as the value of a declaration*, which is
   written, `let q = undefined;`. The splice declares its parameters in the
@@ -8478,17 +8478,21 @@ everywhere, blocks of recursive groups, exported blocks, copies.
   printed. OCaml writes them (js_pass_flatten_and_mark_dead.ml:151-160); it does
   now (`dead_declarations_in_tests.res`).
 - A repeated pure function is one shared literal in the backend in use, as in
-  OCaml, and its second visit knows the blocks of the first. In a recursive group
-  `let f = () => x[0]` then reads the `x_0` of the other copy, which is not in
+  OCaml, and its second visit knew the blocks of the first. In a recursive group
+  `let f = () => x[0]` then read the `x_0` of the other copy, which is not in
   scope. The new side copies the literal and keeps the read
-  (`a_copy_of_a_function_reads_its_own_blocks`). No source is known that gives it.
-
-**Taken over as it is.** The pass leaves an `Alias` whose elements are constants
-all the way down alone, which OCaml does not (`deep_constant`).
+  (`a_copy_of_a_function_reads_its_own_blocks`). The backend in use now forgets
+  the blocks of a function where the function ends, and the texts agree ("forms
+  where OCaml's program does not run", 11).
+- An `Alias` whose elements are constants all the way down was left alone, by a
+  rule of our own; OCaml binds the elements of every immutable block of two or
+  more (js_pass_flatten_and_mark_dead.ml:203). A recursive module whose exported
+  fields are constants reaches it. The rule is gone from both backends
+  (`recursive_modules.res`).
 
 #### T4f: the shake
 
-Status: designed, being built (`bir/lower/shake.rs`). The lowering removes the
+Status: built (`bir/lower/shake.rs`, tests in `shake_tests.rs`). The lowering removes the
 top-level statements nothing needs. The new side of check mode runs no
 `apply_js_shake_pass` and makes its own module list, so `before` and `after`
 are one comparison: of the program that is printed.
@@ -8538,7 +8542,7 @@ the variable. References are the live sites of the variable
 | A copied function | has variables and sites of its own |
 | A reference in a declaration that is dead inside a statement that stays | an edge, as in OCaml (js_analyzer.ml reads every declaration) |
 | A reference in a statement or a literal that was dropped | released: no edge |
-| The variable of a range loop over an existing variable | a reference: an edge from the loop |
+| The variable of a range loop that a declaration before the loop holds (`finish_loop`) | no site records it: the loops of the top-level list are kept with their variables, and each is an edge from the loop (`Shake::loop_variables`). The declaration and the loop always stand in one list |
 | JSX that is preserved | an edge, printed or not |
 
 A row that only itself refers to is not live. Rows whose variables have one
@@ -8547,8 +8551,10 @@ origin are one identifier for the pass and live together (`Row::same`).
 *From a site to its row.* The site has the function it stands in. From it to the
 outermost function (rows of the log), from that function's literal, or from the
 reference when it stands in none, by `Js::owner` to a statement of the list.
-Each row of the log and each node is passed once a unit; both tables are dense
-and reused.
+Each row of the log and each node is passed once a unit, however deep they
+nest: what a climb passes is remembered, so with one reference at each of n
+levels the climbs together pass n levels. Both tables are dense and reused, and
+nothing clears them: the entries that were written are listed and undone.
 
 *Liveness.* The declarations that are no roots are the candidates. A unit without one
 is done after its rows. Of each candidate the sites are read: one in a row known
@@ -8620,7 +8626,9 @@ reserves. One answer for the three ways:
 - *The counts* are not kept. After step 3 `Uses::remaining` and `import_uses`
   count the program that is left. They are read by `project::status` below the
   top, the raw names, the import list and `Replayed::unnamed_references`.
-  `Uses::built` was read by the splice and is not read any more.
+  There is one count. `Uses::built` differed from `remaining` only by what
+  goes with a spliced call, which is taken off after the last read of it: it
+  is gone.
 
 **(d) Decided after the shake.**
 
@@ -8653,20 +8661,140 @@ statements of the open top-level list and for a function literal by its header
 its literals' bodies; `set_status` before the list is put back. A removed
 statement is never written.
 
-**Cost.** One step per top-level row, one per statement read by `effect_free`
-until its first effect, one per site of a candidate, per edge, per node and per
-function passed, one per node released; one write per node of the unit
-when there is a candidate. No hash table, no recursion, no allocation once the
-storage has held such a unit.
+**Cost.** One step per top-level row and one per statement `effect_free` reads
+until its first effect. When a declaration is no root: one per site of such a
+declaration up to the first in a live row, one per node and per function
+passed, one per edge followed, one per node released. A large unit with one such
+declaration that is read once pays for its rows and for that one. In a unit
+with copies one write per variable. No hash table, no recursion, no allocation
+once the storage has held such a unit.
 
-**One question for the owner of the flip.** A unit that reads a module of its
-own named like a runtime module, and also gets the runtime module from the
-compiler (a file `Primitive_option.res` and an option that is unwrapped), has
-one import for both in OCaml, the one that stands first
-(`Lam_module_ident.Cmp`): the program calls a function the import does not have
-and does not run, whichever comes first. The new side has no order of first
-mention, and takes the unit's own module. This entry goes to "forms where
-OCaml's program does not run" when it is accepted.
+**A module of the unit's own named like a runtime module** (a file
+`Primitive_option.res`, and an option that is unwrapped). OCaml has one import
+for both, the one mentioned first (`Lam_module_ident.Cmp`), and the program calls a
+function that import does not have: it does not run in either order. Ruled:
+the new side prints what was meant, two modules and two imports, the second
+under a name of its own ("forms where OCaml's program does not run", 12). The
+list is keyed by kind and name; the resolver tells the two apart by the kind.
+Two entries of one file are one import (`Scope::printed_import`): a unit of the
+runtime that names a runtime module as its own. The backend in use stays as
+OCaml, whose names are given by identifier. The replay's names of the imports
+are read by no printer before the flip, so the test that runs the program writes
+them into it
+(`a_module_of_the_unit_named_like_a_runtime_module_is_an_import_of_its_own`).
+
+*Owed to T6v:* a `Some(value)` that prints as a call refers to
+`Primitive_option` without a reference that names an import (`JOptional`). The
+module is in the list by a count (`Scope::wrapped_options`); the builder has to
+take the name of that entry, not the name `Primitive_option`.
+
+#### What T6v needs
+
+One list of what the earlier sections owe to T6v, read against the code after
+the shake was merged. Where an older `State:` line says something else, this
+list holds. T6v adds the second implementation of `Js` and `JsStmt`, `Oxc<'a>` in
+`bir/lower/js_oxc.rs`, for tests. The rules it calls (`and`, `or`, `not`, `cond`,
+`seq_rule`, `int_*`, `effect_value`, `exp_rule`, `if_` and the like) are T6h to
+T6j and are not listed.
+
+**(a) Code of the lowering that reads rows and has to go through the interface
+first.** The builder has no row to give it, so generic tests cannot pass it.
+
+| What | Where | What the builder needs |
+| --- | --- | --- |
+| The first reference to a module that has two entries | `lower/import.rs`, `State::keep_first_named` and `first_named` (`Bir::view`, `View::JQualified`, `View::JOptional`) | A walk of the finished program in print order that stops at the first find. `JsStmt::below` gives no order and no import: a function of the interface is missing |
+| The header of a live literal | `Bir::func_owners`: `lower/shake.rs` (`row_of_scope`, which climbs from the literal's id with `Js::owner`), `lower/splice.rs` (`substitute`, `seal`), `lower/rest.rs` (`materialize`), `lower/names.rs` (`Log::is_live`, `close`, `replay`, `free_lists`) | The id of the literal by its header, written by `Js::function` and cleared by `release`. `Builder::literals` holds the body, not the id |
+| The root and the end of the unit | `lower/mod.rs`, `State::finish`: `Bir::finish_bulk`, `Imported::from_lowering`, and `stmt_id` taken as a row | Decide how a test reaches the builder's program: `Builder::seal`, then `print`, in place of `bridge_j::export_js` |
+
+**(b) Functions of the interface without a body in `emit/`.**
+
+| Function | Called from | What to build |
+| --- | --- | --- |
+| `Js::owner`, `kind_of`, `id_bound` | `export.rs` (`row_of`, `declared`), `shake.rs` (`row_of_node`), `names.rs` (`Log::unprinted`), `project.rs` (`in_tag`) | A column of owners, dense by node id, written where an operand is attached and where a statement is put in a list; one store per operand. Measure it: it is the one new cost per node |
+| `Js::is_callee`, `Js::jsx_head` | `export.rs` (`mentions`), `names.rs`, `project.rs` | Facts beside the owner, written where the call or the element is built |
+| `Js::read_of`, `read_is_target`, `replace_read` | `project.rs` (`Projections::replace`) | Facts beside the owner, written where the read and the assignment are built. A replacement is kept by the id of the read and written when its statement is next descended |
+| `JsStmt::declared_block`, `name_elements`, `set_status`, `take_initialiser` | `project.rs`, `splice.rs` (`open_list`), `names.rs` (`Replay::statement`), `shake.rs` | A block literal is kept by its variable until it is written, as a function's body is by its header |
+| `JsStmt::take_function`, `substitute_parameters` | `splice.rs` | A list out of `Builder::literals`; a walk that renames, copies constants and takes the branch of a decided test |
+| `JsStmt::replace_members`, `declare_returned`, `rest_pattern`, `rest_info` | `rest.rs`, `names.rs` | `Builder::rest` (`emit/builder_program.rs`) makes the pattern; `rest_pattern` has to make it of a declaration it is given |
+| `JsStmt::effect_free` | `shake.rs` (the roots), `export.rs` | A statement's row has no `STRICT`: `Builder::statement` (`emit/builder.rs`) keeps `INHERITED` only. Add it, computed as the statement is built. The flag answers unless a list below holds a declaration; then its statements are read, for the question `gone` |
+| `JsStmt::with_block_stmt`, `lend_block_stmt`, `take_block_stmt`, `block_ids`, `take_if`, `unblock`, `declared` | `export.rs`; `splice.rs` (`take_if`); `cond.rs`, `untagged.rs`, `seal.rs`, `splice.rs`, `shake.rs` (`unblock`). `block_ids` has no caller left: delete it | `Builder::block_statement` gives a node, not a handle: `S` is 24 bytes with its row, a statement in a block is 16. Decide the handle ("T6x-e and T6x-f", decision 3) |
+| `Js::copy_operand`, `copy_cold`, `copy_fresh`, `JsStmt::copy_stmt` | `splice.rs`, `prim_cmp.rs` (`copy_cold`), `untagged.rs` (`copy_dispatch_output`, `copy_stmt` and `copy_fresh`) | On `Builder::copy` and `copy_list`: `Oxc` implements `Fresh` (`emit/builder_copy.rs`) and appends the pairs `(fresh, source)` |
+| `Js::release`, `JsStmt::release_stmt`, `drop_operands` | everywhere; `shake.rs` releases top-level statements with the bodies of their literals | `Builder::release` and `release_statement` exist; `Oxc` maps each `Released` to the counts of `Scope` (`uses`, `import_uses`, `wrapped_options`) and to the sites |
+
+**(c) Bodies in `emit/` that are not complete.**
+
+- `Builder::substitute` (`emit/builder.rs`) replaces in the expressions of the
+  statement itself, not in its lists or in a function literal. That is the reach
+  of `JsStmt::substitute_parameters`, which takes its place; the export fold, the
+  caller of `JsStmt::substitute`, goes.
+- *Done.* `S::value` (`emit/builder.rs`) of a labelled `while` is its test, as
+  `value_of`'s.
+- *Done.* A compound statement keeps its lists as lists until the seal:
+  `Builder::nested` holds them, and the block or the clause names its entry
+  (`block_at`). `take_body` and `set_body` are O(1) and leave `List::TAKEN`, so a
+  list taken twice, or put back without being taken, panics. Measured on the 1,087
+  outputs of `tests/tests` and the runtime without a source map: the lowering takes
+  101,926 statements out of such lists and puts 102,604 back, moves that are gone;
+  the one move into the node is the seal's instead of the constructor's.
+- *Done.* `Builder::optional` (`emit/builder_shape.rs`) takes the variable of the
+  import of `Primitive_option`, named like every variable when the unit is
+  printed: in a unit with a module of its own of that name it is
+  `Primitive_option$1`. The lowering gives it the variable of that entry of
+  `Lowered::modules`.
+- *Done.* `Builder::reserve` reserves `members`. (The table of aliases is
+  deleted: only the export fold read it.)
+- *Nothing to do.* `Builder::while_`, `break_`, `continue_`, `for_range` and
+  `for_of` take a label by id, and the seal reads its text (`Unit::label`), which
+  the lowering knows by then (`lower/label.rs`, `finish_labels`).
+- *Done.* `Builder::for_range_existing` (`emit/builder_program.rs`) asserts that
+  its target is a name. Raw JavaScript that is a statement or a comment prints in
+  expression position as OCaml prints it (`js_dump.ml:729-735`).
+- `Builder::operand` is O(log of the fields left out), as its comment says;
+  `Js::operand` (`lower/js.rs`) says O(1): its comment is corrected there.
+- `Js` returns `E`, not a `Result`: `Oxc` keeps the first `Unsupported` and gives
+  the unit up at its end.
+- The marks `expect(dead_code, reason = "the lowering calls it (T6v)")` in `emit/`
+  go with the first caller.
+
+**(d) Decisions already taken that the bodies have to follow.**
+
+- `Js::var` of a global marks the row `var::GLOBAL` from `VarFlags::JS_GLOBAL`, and
+  `var_of` answers for it whatever its kind ("For T6v: a dotted global").
+- `Js::raw` takes its hole from a new variable, which the replay does not name;
+  `Fresh::variable` is asked for one when raw JavaScript is copied.
+- The bound of a range loop is a variable, named by the replay with
+  `Builder::finish_of`. A global that prints as `globalThis.name` as such a bound
+  stays a name to `for_range` and is read on each turn; OCaml computes it once. No
+  unit has one.
+- A removed top-level statement is released and never written; the statuses are
+  written before the list is put back (`lower/shake.rs`).
+
+**(e) Tests owed.**
+
+- Every rule test of `lower/oracle_tests.rs`, and of `splice_tests.rs`,
+  `rest_tests.rs`, `project_tests.rs` and `shake_tests.rs`, on both
+  implementations, with the random units, the texts after `js_reformat::reformat`.
+- A dotted global as an optional argument of an external (`ffi_args.rs`,
+  `optional_duplicable`), and an input variable that is a global where
+  `var_may_change`, `runs_no_code` and the duplicable rule of an external ask.
+- A module of the unit named `Primitive_option`, with `Some(value)`, run as a
+  program: `shake_tests.rs`,
+  `a_module_of_the_unit_named_like_a_runtime_module_is_an_import_of_its_own`, which
+  has `valFromOption` only.
+- One of two references qualified, and what each side marked; the forms a
+  `HAS_GLOBAL` descent meets that have no pair (an array, a computed key, a
+  template, a string append, `typeof`, `in`, a unary operator, an index, the bounds
+  of a range loop, the subject of a `for ... of`, the scrutinee of a `switch`).
+- The operand positions no flag test fills: object and index of an assignment to
+  an item, the nullish `bin` by operand, a `new` of two arguments, `copy_leaf`,
+  `copy_members`, the body of `function`, a `dot` with a key that is no identifier.
+- `size_of` of `Property`, `Pending` and the statement stack's entry; steps at 1,000
+  and 10,000 for the column of owners; a warm unit that allocates nothing.
+- `JsStmt::declarations` on a block with a hole, on rows.
+
+Done since they were noted, and on no list any more: a substitution into a
+nullish pair (T6e), the copy of a function literal and the body of a released one
+(`emit/builder_copy.rs`), `Js::jsx_element` (`Builder::jsx`).
 
 #### T6c: the shaped literals
 
@@ -8841,12 +8969,39 @@ differed was in `===` and in what `bin` folds, and is mended in the rules in use
    one tree have the same free variables and binders, so the second reserves the
    names the first has reserved and changes no name, printed or not.
 
+#### T6h: the logical rules
+
+`emit/rules_logic.rs`: J-E5 to J-E7, J-E9, J-E10, and J-M1 (`seq`), which J-E7
+ends in.
+
+1. *J-E9 decides before it builds.* OCaml builds `a && e` and `b && e` to see
+   whether either is simpler, keeps one of them or neither, and may use `e`
+   twice. A node here has one parent, so the try is over recipes: a part where it
+   stands, or an operator over two recipes. Only the recipe that is chosen is
+   made.
+2. *The first use of a part moves it, every other use is a copy*, made while the
+   tree is whole. A copied function has parameters of its own, and the lowering
+   is told each reference a copy has (`Ground::copied`). Parts nobody uses are
+   released.
+3. *One recursion is left*, that of J-E9, at most 10 deep as OCaml's
+   (`simplify_max_depth`). The negation of a junction, the comparison of two
+   recipes, J-E7 and J-M1 are loops, tested with 10,000 parts on a stack of
+   512 KB.
+4. *A rule costs what the one in use costs, less the nodes it threw away.* One
+   `&&` behind a chain of ten or more costs 9,202 steps, however long the chain
+   is: under the limit each `&&` asks for both its halves. A branch shared by
+   nested conditionals costs one such try per conditional, 8,190 steps.
+   `false && x` does not read `x` but to release it.
+5. *`x && (l && x)` keeps the location of its right operand*, OCaml's
+   `{e2 with ...}` (`js_exp_make.ml:1277`, `:1298`). The rule in use dropped it
+   and is mended.
+
 #### T6: forms where OCaml's program does not run
 
 OCaml's text is the reference except here: for these it is no JavaScript, or it
 reads a variable that is declared nowhere, or it is another program than the
 source. The new side writes the program that was meant, so the comparison at the
-flip differs in 1 and 2; the printer in use writes the others as the new side
+flip differs in 1, 2 and 12; the printer in use writes the others as the new side
 does. A difference that is
 not in this list, nor in the next one, is a defect. No unit of the corpora has one. The text of OCaml was made with the OCaml
 compiler from the source shown; `ext` and `later` are externals.
@@ -8962,7 +9117,12 @@ compiler from the source shown; `ext` and `later` are externals.
    `[1][0] = 2` and `t[0] = 5`, and read an item of `t` that is written
    somewhere from `t`. The backend in use has the rule in the
    pass (`Substitute::assignment_target`), the new side in
-   `Projections::replace`.
+   `Projections::replace`. This holds for the reads the backend gets. The
+   Lambda passes fold a read of an element that is a variable or a constant
+   before: in `let y = (a, eff(2)); setItem(y, 0, 5); log(fst(y)); log(y)` the
+   first `log` gets the old element, `a`, and the second one the new pair, as
+   the literal is immutable to them. OCaml writes `a = 5`: its first `log` gets 5
+   and its second one the old pair.
    `tests/build_tests/js_set_of_literal` runs the programs.
 
    ```rescript
@@ -9003,6 +9163,47 @@ compiler from the source shown; `ext` and `later` are externals.
 
    ```rescript
    let f = (n: int) => Array.getUnsafe([-1, n], 0) < 1
+   ```
+11. *A function that stands twice, with a block in a recursive group.*
+   `simplify_and_` (js_exp_make.ml:893-901) repeats the right side of `&&` when
+   both tests on the left can be simplified with it. OCaml maps the one literal
+   twice and in the second still knows the block of the first
+   (js_pass_flatten_and_mark_dead.ml:176): it writes
+   `let f = () => p_a() + 1 | 0;` above `let p_a$1 = ..`, with `p_a` declared
+   nowhere. (Here its text does not parse either: 6.) The compiler in use and
+   the new side write `p.a()` in both.
+   `tests/build_tests/copied_function_blocks` runs the program.
+
+   ```rescript
+   let t = (x: string) => [
+     typeof(x) === "string" && x !== "t" && (x === "s" && id(n => {
+       let rec f = () => p.a() + 1
+       and p = {a: () => n, b: () => f()}
+       f() + p.b()
+     }))]
+   ```
+12. *A module of the unit's own named like a runtime module the compiler asks
+   for* (T4f). Modules are compared by name (`Lam_module_ident.Cmp`), so OCaml
+   writes one import for both, that of the one mentioned first, and calls a
+   function it does not have. With the file `Primitive_option.res`,
+   `let foo = () => 1`, the new side writes two imports, the second as
+   `Primitive_option$1`. The compiler in use writes OCaml's text.
+
+   ```rescript
+   @val external find: unit => option<option<int>> = "find"
+   let x = Primitive_option.foo()
+   let y = switch find() { | Some(v) => v | None => None }
+   ```
+13. *An exception whose fields are all optional, with none of them written.*
+   OCaml finds the constructor through the first written label and has none
+   (`translcore.ml:1897`): it stops with `Invalid_argument("index out of
+   bounds")`. The compiler in use and the new side write the constructor alone,
+   `{ RE_EXN_ID: E }`, as OCaml writes `{ TAG: "V" }` for such a constructor of
+   a variant (`an_exception_with_no_written_field_is_its_constructor`).
+
+   ```rescript
+   exception E({p?: int, q?: bool})
+   let e = E({})
    ```
 
 #### T6: accepted departures where OCaml's program runs
@@ -9396,7 +9597,7 @@ without an allocation in a warm builder
 | sequences nested left, and right | 3,007 | 30,007 |
 | chains nested left | 5 | 5 |
 | chains nested right | 1,006 | 10,006 |
-| `else if` | 5,006 | 50,006 |
+| `else if` | 6,007 | 60,007 |
 | blocks nested | 1,005 | 10,005 |
 | dead declarations that are their value | 5,000 | 50,000 |
 | functions nested, two statements each | 8,996 | 89,996 |
