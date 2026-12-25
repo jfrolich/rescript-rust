@@ -35,7 +35,11 @@ pub const DB_FILE: &str = "rescript.sqlite";
 // sharing (`cmi/graph_hash.rs`), no longer the tree it unfolds to: digests
 // stored by the earlier algorithm must not be compared with new ones.
 // 22: parsed genType flags and declaration-cache availability survive restart.
-const SCHEMA_VERSION: i64 = 22;
+// 23: an exported record has its tag with its arities, and the tag of a record
+// that omits fields has their positions. The compiler's hash does not keep an
+// older record out when the first build of a package failed: that one is
+// stored without the hash.
+const SCHEMA_VERSION: i64 = 23;
 
 const SCHEMA: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;

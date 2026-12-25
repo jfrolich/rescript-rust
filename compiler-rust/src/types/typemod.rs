@@ -15816,7 +15816,32 @@ fn transl_modtype<'a>(
 }
 
 /// Translate a parsed signature into a typed signature.
+///
+/// Each item is translated in the environment of the items before it, and so
+/// are the unifications it makes: `c<l>` with `c<'p> constraint 'p = int` has
+/// to expand `type l = int` of this signature (`transl_type` gives
+/// `unify_param` its `env`, compiler/ml/typetexp.ml:376). What stands after
+/// the signature gets the environment before it back.
+///
+/// Cost: one environment handle a signature and one an item.
 pub fn transl_signature<'a>(
+    tctx: &mut TypeCheckContext<'a>,
+    env: &Env,
+    arena: &'a ParseArena,
+    items: &[crate::parser::ast::SignatureItem],
+) -> TypeModResult<crate::types::typedtree::TypedSignature> {
+    let outer = tctx.unify_state.env().cloned();
+    let result = transl_signature_items(tctx, env, arena, items);
+    match outer {
+        Some(outer) => tctx.unify_state.set_env(&outer),
+        None => {
+            tctx.unify_state.take_env();
+        }
+    }
+    result
+}
+
+fn transl_signature_items<'a>(
     tctx: &mut TypeCheckContext<'a>,
     env: &Env,
     arena: &'a ParseArena,
@@ -15836,6 +15861,7 @@ pub fn transl_signature<'a>(
 
     for item in items {
         check_signature_item_names(&mut names, arena, item)?;
+        tctx.set_unify_env(&sig_env);
         let ctx = tctx.type_ctx;
         ctx.init_def(ctx.current_stamp());
         let mut loc = item.psig_loc;

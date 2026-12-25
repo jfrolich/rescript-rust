@@ -266,7 +266,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             _ => None,
         };
         let object = match position {
-            Some(position) => match self.js.project(&mut self.arena, object, None, Some(position)) {
+            Some(position) => match self.js.project(&mut self.arena, object, None, position) {
                 Ok(element) => {
                     self.js.release(&mut self.arena, index);
                     return element;
