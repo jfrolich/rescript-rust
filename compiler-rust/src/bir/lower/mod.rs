@@ -184,7 +184,13 @@ pub trait ProbeRules {
     /// The implementation of the interface whose expressions the outputs hold.
     type Js: js::Js;
     /// The node that is lowered for `node` in `cx`: `node`, or a descendant
-    /// that alone is left of it.
+    /// that alone is left of it. Cost: O(1) here, which gives `node` back. The
+    /// lowering takes one step for each short circuit it passes over, and one
+    /// for each `Some` around a constant left operand of one; a node that
+    /// stays costs O(1). It is asked once for each entry of the probe, and the probe
+    /// enters a tree by its edges: a node passed over is not entered, and what
+    /// is entered next is below the node given back, so no short circuit is
+    /// passed over twice.
     fn source_node(&self, _cx: Cx, node: NodeId) -> NodeId { node }
     /// O(1): observe source entry for symbolic label scheduling.
     fn source_enter(&mut self, _cx: Cx, _node: NodeId) {}
@@ -1160,7 +1166,8 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
 impl<B: js_stmt::JsStmt> ProbeRules for State<'_, B> {
     /// A short circuit in a return continuation whose other operand says
     /// nothing is the operand that is left (`norm::in_return`). One step for
-    /// each such node, which is not entered.
+    /// each such node, which is not entered, and O(1) for one that stays; a
+    /// `Some` around a constant left operand costs a step more.
     fn source_node(&self, cx: Cx, mut node: NodeId) -> NodeId {
         if matches!(cx.cont, Cont::Effect(Tail::Return(_))) {
             while let Some((_, InReturn::Operand(operand))) = self.short_in_return(node) {
