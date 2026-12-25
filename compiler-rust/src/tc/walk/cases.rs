@@ -311,7 +311,7 @@ impl<'a> Walker<'a> {
         let ends = self.w.values.len();
         let rows = self.w.pats.rows.len();
         let first = self.w.cases.len();
-        let one = match generic && cases.len() > 1 {
+        let instance = match generic && cases.len() > 1 {
             true => self.take_once(written(), matched, taken),
             false => None,
         };
@@ -321,7 +321,7 @@ impl<'a> Walker<'a> {
             let Some(pattern) = run.pattern(arena, case) else {
                 continue;
             };
-            let expected = one.unwrap_or_else(|| self.take(matched, taken));
+            let expected = instance.map_or_else(|| self.take(matched, taken), |(ty, _)| ty);
             self.begin_patterns();
             let mark = self.w.variables.len() as u32;
             let pat = self.pattern(pattern, expected, BinderKind::Variable)?;
@@ -349,6 +349,10 @@ impl<'a> Walker<'a> {
                 if !self.annot.c.unify_uses(ty, one) {
                     self.unify_pat(pattern, ty, one)?;
                 }
+            } else if let Some((_, true)) = instance {
+                // They are two types in OCaml, and unifying them expands.
+                self.pattern_environment(ends + at - 1);
+                self.annot.c.check_env();
             }
         }
         self.set_environment();

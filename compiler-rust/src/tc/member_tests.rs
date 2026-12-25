@@ -1682,7 +1682,8 @@ let f = (y: ex) => h(switch 1 { | exception (x) => (x, x) | _ => (Not_found, Not
 /// that makes no new environment; a memo that is forgotten with the scope, before
 /// anything is expanded in the next; patterns unified without their variables; a type
 /// without an expansion that does not look at the environment; a memo forgotten when
-/// the type matched is copied for the checks of a `switch`.
+/// the type matched is copied for the checks of a `switch`; one
+/// instance for all cases without that look.
 #[test]
 fn the_name_of_a_part_stays_with_its_expansion() {
     let mut both = Both::new();
@@ -1819,6 +1820,30 @@ let c = (f: fn) => f(1)",
         (
             "let c = (g, k: ff<int> => unit, m: (int => il) => unit, l: list<int>) => (k(g), m(g), switch l { | list{} => 1 | z => 2 }, g(1))",
             "&0((&1(ff<&2(int)>), &3((&4(ff<&5(int)>)) => &6(unit)), &7((&8((&9(int)) => &10(il))) => &11(unit)), &12(list<&13(int)>)) => &14(tuple(&15(unit), &16(unit), &17(int), &18(list<&19(int)>))))",
+        ),
+        (
+            "let c = (g, k: ff<int> => unit, m: (int => il) => unit, l: (list<int>, int)) => (k(g), m(g), switch l { | (list{}, _) => 1 | z => 2 }, g(1))",
+            "&0((&1(ff<&2(int)>), &3((&4(ff<&5(int)>)) => &6(unit)), &7((&8((&9(int)) => &10(il))) => &11(unit)), &12(tuple(&13(list<&14(int)>), &15(int)))) => &16(tuple(&17(unit), &18(unit), &19(int), &20(list<&21(int)>))))",
+        ),
+        (
+            "let c = (g, k: ff<int> => unit, m: (int => il) => unit, l: [#a(list<int>) | #b]) => (k(g), m(g), switch l { | #b => 1 | z => 2 }, g(1))",
+            "&0((&1(ff<&2(int)>), &3((&4(ff<&5(int)>)) => &6(unit)), &7((&8((&9(int)) => &10(il))) => &11(unit)), &12(variant[#a(&13(list<&14(int)>)) | #b] more=&15(nil) closed=true fixed=false)) => &16(tuple(&17(unit), &18(unit), &19(int), &20(list<&21(int)>))))",
+        ),
+        (
+            "type al<'a> = list<'a>\nlet c = (g, k: ff<int> => unit, m: (int => il) => unit) => (k(g), m(g), switch (list{}: al<_>) { | list{} => 1 | z => 2 }, g(1))",
+            "&0((&1(ff<&2(int)>), &3((&4(ff<&5(int)>)) => &6(unit)), &7((&8((&9(int)) => &10(il))) => &11(unit))) => &12(tuple(&13(unit), &14(unit), &15(int), &16(list<&17(int)>))))",
+        ),
+        (
+            "type al<'a> = list<'a>\nlet c = (g, k: ff<int> => unit, m: (int => il) => unit) => (k(g), m(g), switch (list{}: al<int>) { | list{} => 1 | z => 2 }, g(1))",
+            "&0((&1(ff<&2(int)>), &3((&4(ff<&5(int)>)) => &6(unit)), &7((&8((&9(int)) => &10(il))) => &11(unit))) => &12(tuple(&13(unit), &14(unit), &15(int), &16(list<&17(int)>))))",
+        ),
+        (
+            "let c = (g, k: ff<int> => unit, m: (int => il) => unit, l: (int, string)) => (k(g), m(g), switch l { | (1, _) => 1 | z => 2 }, g(1))",
+            "&0((&1(ff<&2(int)>), &3((&4(ff<&5(int)>)) => &6(unit)), &7((&8((&9(int)) => &10(il))) => &11(unit)), &12(tuple(&13(int), &14(string)))) => &15(tuple(&16(unit), &17(unit), &18(int), &19(il))))",
+        ),
+        (
+            "let c = (g, k: ff<int> => unit, m: (int => il) => unit, l: [#a | #b]) => (k(g), m(g), switch l { | #a => 1 | z => 2 }, g(1))",
+            "&0((&1(ff<&2(int)>), &3((&4(ff<&5(int)>)) => &6(unit)), &7((&8((&9(int)) => &10(il))) => &11(unit)), &12(variant[#a | #b] more=&13(nil) closed=true fixed=false)) => &14(tuple(&15(unit), &16(unit), &17(int), &18(il))))",
         ),
         (
             "let c = (l: list<int>, m: list<int>) => ({Again.S.y: \"b\", Shapes.x: 1}, (_x => ([l, m], {Shapes.y: \"a\", Again.S.x: 1}))(1))",
