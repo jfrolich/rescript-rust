@@ -8,7 +8,7 @@ use super::canonical::canonical_signature;
 use super::decl_oracle::{
     Group, Library, NewSide, Published, Verdict, generate, generate_abbreviations, generate_mutual,
     generate_mutual_variants, generate_optional, generate_records, generate_ring, generate_signs,
-    generate_variants, generate_wild, parsed, source, tied_member, todays_answer,
+    generate_variants, generate_wild, parsed, source, todays_answer,
     todays_answer_opened, unit_of,
 };
 use super::r5a2b_tests::{LIBRARY, generate_named};
@@ -53,16 +53,15 @@ fn assert_same_text(text: &str, old: &str, new: &Segment) {
     assert!(old == new, "{text}\ntoday: {before}\nnew:   {after}");
 }
 
-/// How many of `seeds` both accept; every one of them has one text. Today's
-/// checker may refuse only what it is known to refuse wrongly (`tied_member`),
-/// counted aside.
+/// How many of `seeds` both accept; every one of them has one text, and
+/// today's checker refuses none that the new one accepts.
 fn agreed(
     registry: &ModuleRegistry,
     side: &mut NewSide,
     seeds: std::ops::Range<u64>,
     make: &dyn Fn(u64) -> Group,
 ) -> u32 {
-    let (mut agreed, mut tied) = (0, 0);
+    let mut agreed = 0;
     for seed in seeds {
         let group = make(seed);
         let text = source(&group);
@@ -71,17 +70,11 @@ fn agreed(
         };
         let old = match todays_answer(registry, &text) {
             Ok(old) => old,
-            Err(error) => {
-                assert!(tied_member(&group), "seed {seed}: {text}\n{error}");
-                tied += 1;
-                continue;
-            }
+            Err(error) => panic!("seed {seed}: {text}\n{error}"),
         };
         assert_same_text(&text, &old, &new);
         agreed += 1;
     }
-    println!("{tied} that today's checker refuses wrongly");
-    assert!(tied * 20 <= agreed, "{tied} of {agreed}");
     agreed
 }
 
