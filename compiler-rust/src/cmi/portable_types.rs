@@ -1114,8 +1114,9 @@ fn hash_module_type<G: TypeGraph>(
 
 /// Serialize a loaded PersStruct's type graph into portable form while the
 /// TypeContext is still alive. Its identifiers keep the stamps the unit was
-/// published with; [`publish_signature`] is for the unit being compiled. All TypeExprRef values in the signature are replaced with
-/// indices into the returned PortableTypeGraph.
+/// published with; [`publish_signature`] is for the unit being compiled. All
+/// TypeExprRef values in the signature are replaced with indices into the
+/// returned PortableTypeGraph.
 pub fn serialize_pers_struct(
     ps: &PersStruct,
     ctx: &TypeContext,

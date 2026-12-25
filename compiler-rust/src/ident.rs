@@ -53,8 +53,14 @@ pub const STORE_STAMP_BASE: i32 = 1 << 29;
 /// (`Ident::same`), so no lookup by stamp in one unit answers for another. That
 /// holds until the unit is published, which takes the offset off: an identifier
 /// it copied from a loaded unit gets a stamp of this unit there
-/// (`cmi::portable_types::remap_saved_ident`). Names copied from two units can
-/// still have one stamp.
+/// (`cmi::portable_types::remap_saved_ident`).
+///
+/// Names copied from two units can have one stamp, also when the signature of
+/// one is inside that of the other. It would matter only for a name in the
+/// inner signature that means an item of the outer one. Neither unit wrote such
+/// a name; only the unit that publishes both can, with a signature or structure
+/// of its own, an `include`, a `with` constraint or the result of a functor, and
+/// each of these gives the copied items stamps of that unit.
 ///
 /// The range is above the published one, for a loaded identifier is older than
 /// every type variable of the unit, and below `GENERIC_LEVEL`, with which
