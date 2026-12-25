@@ -22,7 +22,6 @@ pub enum Declined {
     /// JSX, and a component. (R5b-3)
     Jsx,
     /// A match whose cases must be checked. (R5b-4)
-    Exhaustiveness,
     /// A template, plain or tagged. (R5b-6)
     Template,
     /// `dict{..}`, built or matched, and a literal with a spread. (R5b-6)

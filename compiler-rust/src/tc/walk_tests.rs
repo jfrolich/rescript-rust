@@ -280,7 +280,6 @@ fn linear_over(
         let segments = on_a_deep_stack(move || Library::new(&[("Dep", &other)]).segments);
         let mut side = NewSide::new();
         side.units.list = segments;
-        side.worker.w.assume_total = true;
         let text = text(n);
         let (arena, structure) = on_a_deep_stack(move || parsed(&text));
         let NewSide { worker, units, .. } = &mut side;
@@ -1170,6 +1169,7 @@ fn recursive_bindings_have_their_verdict() {
         ("let rec x = {next: Some({next: Some(x)})}", true),
         ("let rec x = {next: x.next}", false),
         ("let rec x = {...x, next: None}", true),
+        ("let rec x = {...x, other: 1}", false),
         ("let rec x = {next: Some(y)} and y = {next: Some(x)}", true),
         ("let rec x = {next: Some(y)} and y = x", false),
         ("let rec x = true ? {next: Some(x)} : {next: None}", false),
@@ -1207,11 +1207,6 @@ fn recursive_bindings_have_their_verdict() {
             assert_eq!(new, old_values_in(&library.registry, &[], &text), "{text}");
             assert_eq!(matches!(new, Verdict::Accepted(_)), accepted, "{text}");
         }
-    }
-    // OCaml refuses this one too, and today's checker takes it.
-    let text = format!("{types}let rec x = {{...x, other: 1}}");
-    for ways in WAYS {
-        assert_eq!(new_values(&mut side, &text, ways), Verdict::Rejected);
     }
 }
 
@@ -1256,7 +1251,6 @@ fn what_the_front_end_rewrites_is_typed_as_rewritten() {
             assert_eq!(matches!(new, Verdict::Accepted(_)), accepted, "{text}");
         }
     }
-    side.worker.w.assume_total = true;
     for (text, place) in [
         ("let a = switch 1 { | true => 1 | false => 2 }", "1"),
         ("let a = switch true { | false => \"a\" | true => 1 }", "\"a\""),
@@ -1279,7 +1273,6 @@ fn what_the_front_end_rewrites_is_typed_as_rewritten() {
 #[test]
 fn the_errors_of_a_recursive_binding_have_ocamls_place() {
     let mut side = NewSide::new();
-    side.worker.w.assume_total = true;
     for (text, kind, place) in [
         ("let rec _ = 1", ErrorKind::RecursivePattern, "_"),
         ("let rec (a, b) = (1, 2)", ErrorKind::RecursivePattern, "(a, b)"),

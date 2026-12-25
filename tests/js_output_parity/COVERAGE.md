@@ -10,7 +10,7 @@ cross-module optimization modes.
 - Constants, tuples, arrays, lists, records, optional fields, object literals:
   `core_patterns.res`, `js_expression_patterns.res`.
 - Value paths, primitive paths, runtime primitive aliases, specialized
-  comparison/arithmetic primitives: `numeric_primitive_patterns.res`,
+  comparison/arithmetic primitives: `numeric_primitive_patterns.res`, `float_sums.res`,
   `runtime_primitive_alias_patterns.res`.
 - Function translation, labelled/default/optional arguments, partial
   application, pipe calls, callback wrappers, eta wrappers:

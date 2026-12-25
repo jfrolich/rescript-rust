@@ -291,10 +291,6 @@ impl<'a> Walker<'a> {
         delayed: bool,
         warnings: u32,
     ) -> Result<Partial, Stop> {
-        #[cfg(test)]
-        if self.w.assume_total {
-            return Ok(Partial::Total);
-        }
         if let [only] = self.w.cases[cases.start as usize..cases.end as usize]
             && only.guard == NONE
             && self.matches_all(only.pat)

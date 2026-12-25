@@ -19,7 +19,7 @@ use crate::js_ir::arena::{
 use crate::js_ir::build::{exp as JE, expression_has_no_side_effects, stmt as JS};
 use crate::js_ir::op::{IdentInfo, Kind, MutableFlag, Number, PropertyName};
 use crate::js_ir::{
-    BinOp, CallArity, CallInfo, CallKind, ForDirection, ModuleId, ModulePathResolver,
+    BinOp, CallInfo, CallKind, ForDirection, ModuleId, ModulePathResolver,
 };
 use super::asked_modules::{AskedModule, AskedModules};
 use crate::lambda::arena::{
@@ -42,10 +42,10 @@ use crate::lambda::lam_closure::is_closed_with_map;
 use crate::lambda::lam_compat::{LetKind, SetFieldDbgInfo};
 use crate::lambda::lam_compile_context::ExternalArityInfo;
 use crate::lambda::lam_constant::{Constant, PointerInfo};
-use crate::lambda::lam_pass_collect::{Query, get_arity};
+use crate::lambda::lam_pass_collect::{KnownArities, Query, get_arity};
 use crate::lambda::lam_primitive::{Cst, Primitive};
 use crate::lambda::lam_stats::IdentTable;
-use crate::lambda::{ApplyStatus, Lambda, SwitchCaseTag, SwitchKey, TagInfo};
+use crate::lambda::{Lambda, SwitchCaseTag, SwitchKey, TagInfo};
 use crate::lambda::{LamLoc, LamLocTable};
 use tracing::info_span;
 
@@ -355,32 +355,15 @@ pub(crate) fn short_circuit_primitive(
     }
 }
 
-/// Direct port of `call_info_of_ap_status` (lam_compile.ml:34-40).
-///
-/// - `App_infer_full` → `{arity = Full; call_info = Call_ml}`.
-/// - `App_na` → `{arity = NA; call_info = Call_ml}`.
-/// - `App_uncurry` → `{arity = Full; call_info = Call_na}`.
-///
-/// The printer's eta-reduction rewrite (js_dump.ml:299-344) gates on
-/// `call_info = Call_ml | Call_builtin_runtime` AND `arity = Full`.
-pub(crate) fn call_info_of_apply_status(status: ApplyStatus) -> CallInfo {
-    use crate::js_ir::{CallArity, CallKind};
-    match status {
-        ApplyStatus::InferFull => CallInfo {
-            kind: CallKind::MlCall,
-            arity: CallArity::Full,
-            ..CallInfo::default()
-        },
-        ApplyStatus::Na => CallInfo {
-            kind: CallKind::MlCall,
-            arity: CallArity::Na,
-            ..CallInfo::default()
-        },
-        ApplyStatus::Uncurry => CallInfo {
-            kind: CallKind::Na,
-            arity: CallArity::Full,
-            ..CallInfo::default()
-        },
+/// `ml_full_call` when a callee with `arity` takes all its parameters from
+/// `args` arguments, else `na_full_call` (`call_info_of_apply`,
+/// lam_compile.ml:97-109).
+pub(crate) fn call_info_of_arity(arity: &Arity, args: usize) -> CallInfo {
+    let saturated = matches!(arity, Arity::Info { arities, .. }
+        if arities.first().is_some_and(|&first| usize::try_from(first) == Ok(args)));
+    CallInfo {
+        kind: if saturated { crate::js_ir::CallKind::MlCall } else { crate::js_ir::CallKind::Na },
+        ..CallInfo::default()
     }
 }
 
@@ -440,6 +423,8 @@ pub struct LambdaCompiler {
     /// What the passes before the lowering know of each identifier, for the
     /// arity of a callee.
     ident_tbl: IdentTable,
+    /// The arity of each callee that is no variable, once it is compiled.
+    callee_arities: KnownArities,
     pub(crate) cmj_export_constants: AHashMap<String, CmjExportConstant>,
     /// Non-constant `persistent_closed_lambda` exports recorded for
     /// cross-module inlining (compiler/core/lam_stats_export.ml:53-89).
@@ -563,6 +548,7 @@ impl LambdaCompiler {
             source_map_enabled: false,
             asked: AskedModules::default(),
             ident_tbl: IdentTable::new(),
+            callee_arities: KnownArities::new(),
             cmj_export_constants: AHashMap::new(),
             cmj_export_lambdas: Default::default(),
             cmj_export_arities: AHashMap::new(),
@@ -651,11 +637,6 @@ impl LambdaCompiler {
     /// Compile an owned Lambda expression into a JS IR program.
     pub fn compile_program_owned(&mut self, lam: Lambda) -> Program {
         self.compile_deps_program_owned(lam).program
-    }
-
-    #[cfg(test)]
-    pub(crate) fn bir_apply_arity_oracle(&mut self, func: Expr, arity: Arity, args: Vec<Expr>) -> Expr {
-        self.apply_with_arity(func, arity, args)
     }
 
     #[cfg(test)]
@@ -1320,7 +1301,7 @@ impl LambdaCompiler {
         args: LamList,
         info: ApplyId,
     ) -> Compiled {
-        let mut compiled = self.compile_apply_call_inner(a, func, args, info);
+        let mut compiled = self.compile_apply_call_inner(a, func, args);
         if self.j.expr_loc(compiled.expr).is_none() {
             let loc = self.source_loc(&a.apply_payload(info).info.loc);
             compiled.expr = self.j.with_expr_loc(compiled.expr, loc);
@@ -1333,27 +1314,8 @@ impl LambdaCompiler {
         a: &mut LamArena,
         func: Lam,
         args: LamList,
-        info: ApplyId,
     ) -> Compiled {
-        let apply = a.apply_payload(info).clone();
-        if apply.info.status == ApplyStatus::Na
-            && let Node::Apply {
-                func: inner_func,
-                args: inner_args,
-                info: inner_info,
-            } = a.node(func)
-        {
-            let inner = a.apply_payload(inner_info);
-            if inner.info.status == ApplyStatus::Na {
-                let ap_info = apply.info.clone();
-                let mut merged_args = a.list_small(inner_args);
-                merged_args.extend_from_slice(a.list(args));
-                let merged = a.apply(inner_func, &merged_args, ap_info);
-                return self.compile_expr(a, merged);
-            }
-        }
-
-        if let Some(compiled) = self.compile_external_field_apply(a, func, args, info) {
+        if let Some(compiled) = self.compile_external_field_apply(a, func, args) {
             return compiled;
         }
 
@@ -1362,7 +1324,7 @@ impl LambdaCompiler {
         items.push(func);
         items.extend_from_slice(a.list(args));
         let (prelude, values) = self.compile_arguments(a, method_callee, items);
-        self.ask_for_callee(a, func);
+        let call_info = self.call_info_of_apply(a, func, a.list_len(args));
         let (func_expr, compiled_args) = values.split_first().expect("compiled callee");
         let func_expr = *func_expr;
 
@@ -1371,28 +1333,30 @@ impl LambdaCompiler {
             expr: JE::call(
                 func_expr,
                 compiled_args,
-                call_info_of_apply_status(apply.info.status),
+                call_info,
                 &mut self.j,
             ),
             finished: OutputFinished::False,
         }
     }
 
-    /// `call_info_of_apply` (lam_compile.ml:97-109) asks for the arity of the
-    /// callee after the arguments are compiled. Here only its questions count:
-    /// `alpha_conversion` has read the arity. A variable is in the table, and
-    /// the callee of a call was asked for when that call was compiled. Cost:
-    /// one test for a variable or a call, else `get_arity`'s.
-    fn ask_for_callee(&mut self, a: &LamArena, callee: Lam) {
-        if matches!(a.node(callee), Node::Var(_) | Node::Apply { .. }) {
-            return;
-        }
+    /// `call_info_of_apply` (lam_compile.ml:97-109) of a call with `args`
+    /// arguments, once they are compiled: it asks for the modules in the callee.
+    /// Cost: `get_arity`'s, which stops at the callees of the calls inside.
+    fn call_info_of_apply(&mut self, a: &LamArena, callee: Lam, args: usize) -> CallInfo {
         let asked = std::cell::RefCell::new(&mut self.asked);
         let mut external = ModuleArities {
             resolver: self.module_path_resolver.as_ref(),
             asked: &asked,
         };
-        get_arity(a, &self.ident_tbl, callee, Query::Ask, &mut external);
+        let known = &self.callee_arities;
+        let arity = get_arity(a, &self.ident_tbl, known, callee, Query::Ask, &mut external);
+        let info = call_info_of_arity(&arity, args);
+        // A variable or a member is one step again.
+        if !matches!(a.node(callee), Node::Var(_) | Node::Prim { .. }) {
+            self.callee_arities.insert(callee, arity);
+        }
+        info
     }
 
     fn resolve_cmj_module_field_lambda_any(
@@ -1463,7 +1427,6 @@ impl LambdaCompiler {
         a: &mut LamArena,
         func: Lam,
         args: LamList,
-        info: ApplyId,
     ) -> Option<Compiled> {
         let (module, field_name) = self.module_field_apply_target(a, func)?;
 
@@ -1503,84 +1466,15 @@ impl LambdaCompiler {
         let arg_list = a.list_small(args);
         let (prelude, compiled_args) = self.compile_arguments(a, false, arg_list);
 
-        let apply = a.apply_payload(info);
+        // Asked for above; the arity is that of the export (lam_compile.ml:97-109).
+        let call_info = call_info_of_arity(&known_arity.unwrap_or_else(Arity::na), compiled_args.len());
         let func = JE::qualified(module, Some(field_name.to_string()), &mut self.j);
-        let expr = match apply.info.status {
-            // compiler/core/lam_compile.ml:303-309 keeps the explicit
-            // App_infer_full/App_uncurry call info instead of consulting CMJ
-            // arity. In particular App_uncurry stays Call_na.
-            ApplyStatus::InferFull | ApplyStatus::Uncurry => JE::call(
-                func,
-                &compiled_args,
-                call_info_of_apply_status(apply.info.status),
-                &mut self.j,
-            ),
-            // compiler/core/lam_compile.ml:310-316 uses
-            // `ident_info.arity`; a known `Single` arity is lowered through
-            // `apply_with_arity`, while missing/Submodule arity uses dummy
-            // Call_na information.
-            ApplyStatus::Na => match known_arity {
-                Some(arity) if !arity.is_na() => {
-                    self.apply_with_arity(func, arity, compiled_args.into_vec())
-                }
-                _ => JE::call(func, &compiled_args, CallInfo::default(), &mut self.j),
-            },
-        };
+        let expr = JE::call(func, &compiled_args, call_info, &mut self.j);
         Some(Compiled {
             prelude,
             expr,
             finished: OutputFinished::False,
         })
-    }
-
-    fn apply_with_arity(&mut self, func: Expr, arity: Arity, args: Vec<Expr>) -> Expr {
-        // Direct port of compiler/core/lam_compile.ml:42-79. The OCaml helper
-        // repeatedly consumes known arity groups, emits `ml_full_call` for each
-        // saturated group, eta-expands duplicable partial applications, and
-        // falls back to dummy Call_na otherwise.
-        fn aux(
-            id_gen: &IdGenerator,
-            j: &mut JsArena,
-            func: Expr,
-            mut arities: crate::lambda::lam_arity::Arities,
-            args: Vec<Expr>,
-        ) -> Expr {
-            let len = args.len();
-            if len == 0 {
-                return func;
-            }
-
-            if arities.is_empty() {
-                return JE::call(func, &args, CallInfo::default(), j);
-            }
-
-            let mut x = arities.remove(0);
-            if x == 0 {
-                x = 1;
-            }
-            let x_len = x as usize;
-            let full = CallInfo {
-                kind: CallKind::MlCall,
-                arity: CallArity::Full,
-                ..CallInfo::default()
-            };
-            if len >= x_len {
-                let call = JE::call(func, &args[..x_len], full, j);
-                aux(id_gen, j, call, arities, args[x_len..].to_vec())
-            } else if args.iter().all(|arg| expression_has_no_side_effects(j, *arg)) {
-                let missing = x_len - len;
-                let params: Vec<Ident> = (0..missing).map(|_| id_gen.create("param")).collect();
-                let mut full_args = args;
-                full_args.extend(params.iter().map(|p| JE::var(*p, j)));
-                let call = JE::call(func, &full_args, full, j);
-                let body = [JS::return_(call, j)];
-                crate::lambda::js_exp_make::fun_expr(false, &params, &body, false, false, j)
-            } else {
-                JE::call(func, &args, CallInfo::default(), j)
-            }
-        }
-
-        aux(&self.id_gen, &mut self.j, func, arity.extract_arity(), args)
     }
 
     fn try_statement(&mut self, body: Block, exn: &Ident, handler: Block) -> Stmt {
@@ -5372,14 +5266,11 @@ impl LambdaCompiler {
 
     pub(crate) fn builtin_runtime_call_info() -> CallInfo {
         // OCaml `E.runtime_call` uses `Js_call_info.builtin_runtime_call`
-        // (`compiler/core/js_exp_make.ml:147-149`), defined as
-        // `{arity = Full; call_info = Call_builtin_runtime}`
-        // (`compiler/core/js_call_info.ml:40-42`). `js_dump.ml:299-344`
+        // (`compiler/core/js_exp_make.ml:147-149`). `js_dump.ml:299-344`
         // relies on exactly that metadata when eta-reducing wrappers like
         // `fun x y -> Primitive_int.div x y` to `Primitive_int.div`.
         CallInfo {
             kind: CallKind::BuiltinRuntime,
-            arity: CallArity::Full,
             ..CallInfo::default()
         }
     }
