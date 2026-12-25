@@ -509,6 +509,22 @@ fn an_operator_gives_the_type_of_an_operand() {
     }
 }
 
+/// Today's checker: the type of a `char` is the node remembered from its last
+/// expansion to `int` within the expression, at a level above the constant's in
+/// `higher` and below it in `lower`. A debug build stopped at both.
+#[test]
+fn a_char_constant_can_stand_at_the_level_of_its_last_expansion() {
+    let library = library_of(Around::Operators);
+    let opens = Around::Operators.opens();
+    for text in [
+        "type num = int\nlet of_num = (x: num) => x\nlet higher = x => (x / {let _ = of_num(x); 'c'}) / 'c'",
+        "let id = x => x\nlet lower = x => id((_ => 'c')('f' + id(x)))",
+    ] {
+        let answer = old_values_in(&library.registry, &opens, text);
+        assert!(matches!(answer, Verdict::Accepted(_)), "{text}: {answer:?}");
+    }
+}
+
 /// The type in the row of an operator is lowered to the level the call stands at
 /// (compiler/ml/typecore.ml:2842), as that of any callee: nothing else reads it.
 #[test]
