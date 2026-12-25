@@ -5,7 +5,7 @@ use super::matrix::{Node, RowIs, Tag, Types};
 use super::print;
 use crate::parse_arena::{LocIdx, ParseArena};
 use crate::tc::decl::{MEMBER_OPTIONAL, predefined_index};
-use crate::tc::graph::{CONSTR, NONE, Ty};
+use crate::tc::graph::{NONE, Ty};
 use crate::tc::members::Run;
 use crate::tc::pattern::{Pats, PossibleMode};
 use crate::tc::scope::{Key, WarningKind};
@@ -42,12 +42,10 @@ impl<'w, 'a> Asked<'w, 'a> {
     }
 
     /// The type of a member that a pattern has, and the member's position in
-    /// it. O(1): the result of a member is its declaration's own node.
+    /// it. O(1).
     fn owner(&self, member: u32) -> (u32, u32) {
-        let result = self.walker.decls.members[member as usize].result;
-        let node = self.walker.annot.c.g.nodes[result.0 as usize];
-        debug_assert_eq!(node.tag(), CONSTR);
-        (node.a, member - self.run(node.a).first)
+        let walker = &*self.walker;
+        walker.decls.place_of(&walker.annot.c.g, member)
     }
 
     fn run(&self, owner: u32) -> Run {

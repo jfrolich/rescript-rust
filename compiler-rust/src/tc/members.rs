@@ -4,8 +4,8 @@
 //! other units, translated one at a time. (R5b-2)
 
 use super::decl::{
-    MEMBER_ARGS_SHIFT, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_WARNS, MemberRow, NOT_LOCAL, OPEN,
-    RECORD, VARIANT,
+    Decls, MEMBER_ARGS_SHIFT, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_WARNS, MemberRow, NOT_LOCAL,
+    OPEN, RECORD, VARIANT,
 };
 use super::expand::{ALIAS, DATATYPE, ExpandMode, TypeTable};
 use super::foreign::Named;
@@ -279,6 +279,22 @@ impl TypeTable {
             }
             type_index = node.a;
         }
+    }
+}
+
+impl Decls {
+    /// The type a member in use belongs to and its position there, as
+    /// [`Walker::owner`], once the types are made. O(1): the result of a member is its
+    /// declaration's own node, and a use has made the run of the type.
+    pub fn place_of(&self, g: &Graph, member: u32) -> (u32, u32) {
+        let node = g.nodes[self.members[member as usize].result.0 as usize];
+        debug_assert_eq!(node.tag(), CONSTR);
+        let row = self.row_of(node.a);
+        let first = match row.kind {
+            NOT_LOCAL => self.uses.runs[node.a as usize].first,
+            _ => row.members,
+        };
+        (node.a, member - first)
     }
 }
 

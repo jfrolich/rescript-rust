@@ -167,6 +167,15 @@ const PROGRAMS: &[(&str, usize)] = &[
         "type q = {a: int, b?: int, c: int}\nlet f = ({b: ?b, c}: q) => (b, c)",
         1,
     ),
+    // Fields by two spellings of the type, whose rows are apart: `y`, then `z`.
+    (
+        "let f = r => switch r { | {Old.x: 1, Too.O.z: 3} => 1 | _ => 2 }",
+        1,
+    ),
+    (
+        "let f = r => switch r { | {Old.y: 1, Too.O.x: 3} => 1 | _ => 2 }",
+        1,
+    ),
     ("let f = (r: Old.r) => {...r, x: 1, y: 2, z: 3}", 1),
     ("let f = () => {hide.w = 1}", 1),
     ("let rec f = x => x\nlet rec g = x => g(x)", 1),
@@ -184,7 +193,7 @@ const PROGRAMS: &[(&str, usize)] = &[
 /// Every text and place is today's, in its order.
 #[test]
 fn the_warnings_of_a_unit_are_todays() {
-    let library = Library::new(&[("Old", OLD)]);
+    let library = Library::new(&[("Old", OLD), ("Too", "module O = Old")]);
     let opens = ["Old".to_string()];
     let mut side = library.worker();
     let mut wrong = Vec::new();
