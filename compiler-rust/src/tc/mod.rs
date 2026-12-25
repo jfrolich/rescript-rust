@@ -13,8 +13,7 @@ pub(crate) mod steps;
 pub enum Declined {
     /// More than 65,535 parameters, or arguments of one constructor.
     Arity,
-    /// An expression that stands alone, `let rec`, a default, a sequence, an
-    /// annotation in an expression. (R5b-1)
+    /// An expression that stands alone, a default, a sequence. (R5b-1)
     Expression,
     /// `{a, ...R.t as rest}`, a record pattern that binds the rest.
     RecordRest,
@@ -65,8 +64,9 @@ pub enum Declined {
     /// `warning`, `warnerror` or `ppwarning`, by itself, on a declaration or
     /// a member, or on an annotation: they change or raise warnings. (R5b)
     WarningAttribute,
-    /// A call of a value whose own rule is not built: a unified operator,
-    /// `%ignore` and `unsafe_async`. (R5b-3)
+    /// An operand of a unified operator that has no base type by itself and has
+    /// one when it is expected: not known to happen
+    /// (`Walker::resume_operator`).
     CalleeRule,
     /// The unit has an interface it must be included in; every item of it is
     /// built. (R6f)

@@ -1510,8 +1510,22 @@ struct IncludeLocalization<'a> {
     modtypes: &'a HashMap<String, Ident>,
 }
 
+/// What the last name of a path is. A module and a module type of one name are
+/// two items (`Subst.type_path`, `module_path` and `modtype_path`,
+/// compiler/ml/subst.ml:69-86).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PathNames {
+    /// A type.
+    Type,
+    /// A module.
+    Module,
+    /// A module type.
+    ModuleType,
+}
+
 fn rewrite_included_path_to_local(
     path: &Path,
+    names: PathNames,
     localization: &IncludeLocalization<'_>,
 ) -> Option<Path> {
     let IncludeLocalization {
@@ -1522,11 +1536,15 @@ fn rewrite_included_path_to_local(
         modtypes: local_modtype_ids,
     } = *localization;
     let rewrite_direct_child = |name: &str| {
-        local_type_ids
-            .get(name)
-            .or_else(|| local_module_ids.get(name))
-            .or_else(|| local_modtype_ids.get(name))
-            .map(|id| Path::pident(*id))
+        match names {
+            PathNames::Type => local_type_ids.get(name),
+            // The prefix of an inlined record's path is a type (`t.C`).
+            PathNames::Module => local_module_ids
+                .get(name)
+                .or_else(|| local_type_ids.get(name)),
+            PathNames::ModuleType => local_modtype_ids.get(name),
+        }
+        .map(|id| Path::pident(*id))
     };
 
     match path.view() {
@@ -1549,12 +1567,13 @@ fn rewrite_included_path_to_local(
                 }
             }
 
-            rewrite_included_path_to_local(prefix, localization)
+            rewrite_included_path_to_local(prefix, PathNames::Module, localization)
                 .map(|rewritten_prefix| Path::pdot_pos(rewritten_prefix, *name, *pos))
         }
         PathView::Papply(functor, arg) => {
-            let rewritten_functor = rewrite_included_path_to_local(functor, localization);
-            let rewritten_arg = rewrite_included_path_to_local(arg, localization);
+            let rewritten_functor =
+                rewrite_included_path_to_local(functor, PathNames::Module, localization);
+            let rewritten_arg = rewrite_included_path_to_local(arg, PathNames::Module, localization);
             if rewritten_functor.is_none() && rewritten_arg.is_none() {
                 None
             } else {
@@ -1585,11 +1604,9 @@ fn included_path_is_direct_child(
 }
 
 /// Which path-bearing type nodes `rewrite_type_paths_in_place` rewrites,
-/// besides `Tconstr` paths (always rewritten).
+/// besides `Tconstr` and `Tpackage` paths (always rewritten).
 #[derive(Clone, Copy)]
 pub(crate) struct TypePathRewriteSites {
-    /// Rewrite `Tpackage` paths.
-    pub(crate) package_path: bool,
     /// Rewrite a `Tvariant` row's `row_name` path and visit its arguments
     /// (before `row_more`), as `Subst.typexp` does (compiler/ml/subst.ml:226-231).
     pub(crate) row_name: bool,
@@ -1597,15 +1614,15 @@ pub(crate) struct TypePathRewriteSites {
 
 /// Rewrite type paths in place over the graph rooted at `ty_ref`.
 ///
-/// `rewrite` returns `Some(new_path)` to replace a path. Each node is visited
-/// once (tracked in `visited`); a node is rewritten before its children, and
-/// children are visited in descriptor order.
+/// `rewrite` returns `Some(new_path)` to replace a path, and is told what the
+/// path names. Each node is visited once (tracked in `visited`); a node is
+/// rewritten before its children, and children are visited in descriptor order.
 pub(crate) fn rewrite_type_paths_in_place(
     ctx: &crate::types::context::TypeContext,
     ty_ref: TypeExprRef,
     sites: TypePathRewriteSites,
     visited: &mut HashSet<TypeExprRef>,
-    rewrite: &mut impl FnMut(&Path) -> Option<Path>,
+    rewrite: &mut impl FnMut(&Path, PathNames) -> Option<Path>,
 ) {
     use crate::types::type_expr::{RowField, TypeDesc};
 
@@ -1619,7 +1636,7 @@ pub(crate) fn rewrite_type_paths_in_place(
         TypeDesc::Tconstr {
             path, args, abbrev, ..
         } => {
-            if let Some(rewritten) = rewrite(path) {
+            if let Some(rewritten) = rewrite(path, PathNames::Type) {
                 ctx.set_desc(
                     ty_ref,
                     TypeDesc::Tconstr {
@@ -1665,7 +1682,7 @@ pub(crate) fn rewrite_type_paths_in_place(
             if sites.row_name
                 && let Some((name_path, name_args)) = &row.row_name
             {
-                if let Some(rewritten) = rewrite(name_path) {
+                if let Some(rewritten) = rewrite(name_path, PathNames::Type) {
                     let mut new_row = row.clone();
                     new_row.row_name = Some((rewritten, name_args.clone()));
                     ctx.set_desc(ty_ref, TypeDesc::Tvariant(ctx.new_row_desc(new_row)));
@@ -1690,9 +1707,7 @@ pub(crate) fn rewrite_type_paths_in_place(
             }
         }
         TypeDesc::Tpackage { path, args, lids } => {
-            if sites.package_path
-                && let Some(rewritten) = rewrite(path)
-            {
+            if let Some(rewritten) = rewrite(path, PathNames::ModuleType) {
                 ctx.set_desc(
                     ty_ref,
                     TypeDesc::Tpackage {
@@ -1720,11 +1735,10 @@ fn rewrite_included_type_paths_to_local(
         ctx,
         ty_ref,
         TypePathRewriteSites {
-            package_path: false,
             row_name: true,
         },
         visited,
-        &mut |path| rewrite_included_path_to_local(path, localization),
+        &mut |path, names| rewrite_included_path_to_local(path, names, localization),
     );
 }
 
@@ -1746,7 +1760,7 @@ fn rewrite_included_type_decl_paths_to_local(
         let manifest = ctx.repr(manifest);
         let self_strengthened_args = match &*ctx.get_desc(manifest) {
             crate::types::TypeDesc::Tconstr { path, args, .. }
-                if rewrite_included_path_to_local(path, localization).is_some_and(
+                if rewrite_included_path_to_local(path, PathNames::Type, localization).is_some_and(
                     |local| matches!(local.view(), PathView::Pident(local_id) if local_id.same(id)),
                 ) =>
             {
@@ -1806,12 +1820,16 @@ fn rewrite_included_module_type_paths_to_local(
 ) {
     match mty {
         crate::types::decl::ModuleType::MtyIdent(path) => {
-            if let Some(rewritten) = rewrite_included_path_to_local(path, localization) {
+            if let Some(rewritten) =
+                rewrite_included_path_to_local(path, PathNames::ModuleType, localization)
+            {
                 *path = rewritten;
             }
         }
         crate::types::decl::ModuleType::MtyAlias(_, path) => {
-            if let Some(rewritten) = rewrite_included_path_to_local(path, localization) {
+            if let Some(rewritten) =
+                rewrite_included_path_to_local(path, PathNames::Module, localization)
+            {
                 *path = std::sync::Arc::new(rewritten);
             }
         }
@@ -1858,9 +1876,11 @@ fn rewrite_included_signature_paths_to_local(
                 );
             }
             crate::types::decl::SignatureItem::SigTypext(_, ext, _) => {
-                if let Some(rewritten) =
-                    rewrite_included_path_to_local(&ext.ext_type_path, localization)
-                {
+                if let Some(rewritten) = rewrite_included_path_to_local(
+                    &ext.ext_type_path,
+                    PathNames::Type,
+                    localization,
+                ) {
                     ext.ext_type_path = rewritten;
                 }
                 for param in &ext.ext_type_params {
@@ -1968,11 +1988,10 @@ fn rewrite_module_prefix_in_type(
         ctx,
         ty_ref,
         TypePathRewriteSites {
-            package_path: true,
             row_name: false,
         },
         visited,
-        &mut |path| {
+        &mut |path, _| {
             let rewritten = rewrite_module_path_prefix(path, old_param, new_prefix);
             (rewritten != *path).then_some(rewritten)
         },
@@ -2527,11 +2546,10 @@ fn rewrite_module_aliases_in_type(
         ctx,
         ty_ref,
         TypePathRewriteSites {
-            package_path: true,
             row_name: false,
         },
         visited,
-        &mut |path| {
+        &mut |path, _| {
             let rewritten = rewrite_module_path_prefix_with_aliases(path, old_param, arg_aliases);
             (rewritten != *path).then_some(rewritten)
         },
@@ -8780,6 +8798,10 @@ fn declared_module_type(
 
 /// `Typetexp.find_module env loc lid`: the module's path and declaration,
 /// whose module type is the declaration's own (env.ml:865-882).
+///
+/// Cost: the lookup of the path, and of its prefix without aliases, and
+/// [`own_module_signature`] of a signature another unit or a component table
+/// holds.
 fn find_module_declaration_for_lid<'a>(
     tctx: &mut TypeCheckContext<'a>,
     env: &Env,
@@ -8824,6 +8846,14 @@ fn find_module_declaration_for_lid<'a>(
         return Err(unbound(tctx));
     };
     decl.md_type = declared_module_type(tctx.type_ctx, env, &path, decl.md_type);
+    // A loaded signature names its items from its unit (`A.Q.P`); the module's
+    // own names them by their identifiers, as that of `module type of` does.
+    if let crate::types::decl::ModuleType::MtySignature(sig) = &decl.md_type
+        && !matches!(path.view(), PathView::Pident(id) if !id.is_persistent())
+    {
+        decl.md_type =
+            own_module_signature(tctx.type_ctx, env, &mut tctx.persistent_env, &path, sig);
+    }
     Ok((path, decl))
 }
 
@@ -10763,9 +10793,7 @@ pub(crate) fn resolve_module_path_module_type(
     // type, whose items refer to each other locally.
     match scrape_resolve_module_path(path, env, pers_env, ctx, &mut visiting, false)? {
         crate::types::decl::ModuleType::MtySignature(sig) => {
-            Some(crate::types::decl::ModuleType::MtySignature(
-                localize_scraped_signature(ctx, pers_env.as_ref(), &sig, path),
-            ))
+            Some(own_module_signature(ctx, env, pers_env, path, &sig))
         }
         other => Some(other),
     }
@@ -11044,6 +11072,139 @@ fn localize_scraped_signature(
     root: &Path,
 ) -> std::sync::Arc<Vec<crate::types::decl::SignatureItem>> {
     std::sync::Arc::new(localize_scraped_signature_vec(ctx, pers_env, sig, root))
+}
+
+/// The signature `sig` of the module at `path` as the module's own
+/// declaration has it (`Env.find_module`, compiler/ml/env.ml:865-882): its
+/// items name each other by their identifiers, where a loaded signature names
+/// them from its unit (`A.M.t`).
+///
+/// `sig` is the declared signature, not one strengthened with `path`: there
+/// `t` has the manifest `A.M.t`, which would become `type t = t`.
+///
+/// Cost: that of [`recursive_module_signature`], or of
+/// [`localize_scraped_signature`], which copies each item once for each module
+/// it is nested in.
+fn own_module_signature(
+    ctx: &crate::types::context::TypeContext,
+    env: &Env,
+    pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
+    path: &Path,
+    sig: &[crate::types::decl::SignatureItem],
+) -> crate::types::decl::ModuleType {
+    recursive_module_signature(ctx, env, pers_env, path).unwrap_or_else(|| {
+        crate::types::decl::ModuleType::MtySignature(localize_scraped_signature(
+            ctx,
+            pers_env.as_ref(),
+            sig,
+            path,
+        ))
+    })
+}
+
+/// The signature of the module at `path`, one of a `module rec` group or
+/// inside one, as `Env.find_module` gives it (compiler/ml/env.ml:865-882).
+///
+/// In `module rec M: {type t = Leaf | Node(M.t)}` the module names an item of
+/// its own in two ways: `t`, and `M.t` through the binder of the group. For
+/// `module type of A.M` the first is the item of the new module and the
+/// second stays `A.M.t`. A loaded signature has `A.M.t` for both, so the
+/// module is read from the signature as it was written, and only the names
+/// the modules around it bind get their paths.
+///
+/// `None` when no module of `path` is in a recursive group: nothing else can
+/// name a module inside itself, and [`localize_scraped_signature`] is right.
+/// `None` too when `path` goes through an alias, a named module type or an
+/// application: what is read there is strengthened, or was written where the
+/// module had no name yet.
+///
+/// Cost: one pass over the items of each module of `path`. In a recursive
+/// group also a copy of the module, and once for each unit the import of the
+/// unit's written signature.
+fn recursive_module_signature(
+    ctx: &crate::types::context::TypeContext,
+    env: &Env,
+    pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
+    path: &Path,
+) -> Option<crate::types::decl::ModuleType> {
+    use crate::cmi::enclosing_names::{
+        EnclosingModule, place_in_signature, qualify_enclosing_names_around,
+    };
+    use crate::types::decl::{ModuleType as DeclMty, RecStatus, Signature, SignatureItem};
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    fn child(
+        sig: &Signature,
+        name: crate::name::Name,
+    ) -> Option<(&Ident, &Arc<Signature>, RecStatus)> {
+        sig.iter().find_map(|item| match item {
+            SignatureItem::SigModule(id, module, status) if id.name_atom() == name => {
+                match &module.md_type {
+                    DeclMty::MtySignature(nested) => Some((id, nested, *status)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+    }
+
+    let mut names = smallvec::SmallVec::<[crate::name::Name; 4]>::new();
+    let mut root = *path;
+    while let PathView::Pdot(parent, name, _) = root.view() {
+        names.push(*name);
+        root = *parent;
+    }
+    names.reverse();
+    let PathView::Pident(root_id) = root.view() else {
+        return None;
+    };
+    let loaded = if root_id.is_persistent() {
+        pers_env
+            .as_mut()?
+            .find_pers_struct(root_id.name(), ctx)?
+            .ps_sig
+            .clone()
+    } else {
+        match &env.find_module_same(root_id).ok()?.md_type {
+            DeclMty::MtySignature(sig) => sig.clone(),
+            _ => return None,
+        }
+    };
+    let mut module = &loaded;
+    let mut recursive = false;
+    for name in &names {
+        let (_, nested, status) = child(module, *name)?;
+        recursive |= status != RecStatus::TrecNot;
+        module = nested;
+    }
+    if !recursive {
+        return None;
+    }
+
+    let mut written = if !root_id.is_persistent() {
+        loaded.clone()
+    } else if ctx.persistent_env_is_in_process() {
+        ctx.get_gentype_raw_module_sig(root_id.name())?
+    } else {
+        pers_env
+            .as_mut()?
+            .read_raw_sig_shared(root_id.name(), ctx)?
+    };
+    let mut around = Rc::new(EnclosingModule::new(root, written.clone(), None));
+    let (last, outer) = names.split_last()?;
+    for name in outer {
+        let (id, nested, _) = child(&written, *name)?;
+        let place = place_in_signature(id, around.path(), &written)?;
+        let nested = nested.clone();
+        around = Rc::new(EnclosingModule::new(place, nested.clone(), Some(around)));
+        written = nested;
+    }
+    let (_, nested, _) = child(&written, *last)?;
+    let own = crate::types::typecore::copy_lookup_signature_for_subst(nested, ctx);
+    let mut own = DeclMty::MtySignature(Arc::new(own));
+    qualify_enclosing_names_around(&mut own, &around, ctx);
+    Some(own)
 }
 
 fn localize_scraped_signature_vec(
@@ -15479,12 +15640,13 @@ fn type_module_type_of_ident<'a>(
                 crate::types::decl::ModuleType::MtySignature(sig)
                     if matches!(path.view(), PathView::Pdot(..)) =>
                 {
-                    crate::types::decl::ModuleType::MtySignature(localize_scraped_signature(
+                    own_module_signature(
                         tctx.type_ctx,
-                        tctx.persistent_env.as_ref(),
-                        &sig,
+                        env,
+                        &mut tctx.persistent_env,
                         &path,
-                    ))
+                        &sig,
+                    )
                 }
                 other => other,
             };
@@ -15692,7 +15854,32 @@ fn transl_modtype<'a>(
 }
 
 /// Translate a parsed signature into a typed signature.
+///
+/// Each item is translated in the environment of the items before it, and so
+/// are the unifications it makes: `c<l>` with `c<'p> constraint 'p = int` has
+/// to expand `type l = int` of this signature (`transl_type` gives
+/// `unify_param` its `env`, compiler/ml/typetexp.ml:376). What stands after
+/// the signature gets the environment before it back.
+///
+/// Cost: one environment handle a signature and one an item.
 pub fn transl_signature<'a>(
+    tctx: &mut TypeCheckContext<'a>,
+    env: &Env,
+    arena: &'a ParseArena,
+    items: &[crate::parser::ast::SignatureItem],
+) -> TypeModResult<crate::types::typedtree::TypedSignature> {
+    let outer = tctx.unify_state.env().cloned();
+    let result = transl_signature_items(tctx, env, arena, items);
+    match outer {
+        Some(outer) => tctx.unify_state.set_env(&outer),
+        None => {
+            tctx.unify_state.take_env();
+        }
+    }
+    result
+}
+
+fn transl_signature_items<'a>(
     tctx: &mut TypeCheckContext<'a>,
     env: &Env,
     arena: &'a ParseArena,
@@ -15712,6 +15899,7 @@ pub fn transl_signature<'a>(
 
     for item in items {
         check_signature_item_names(&mut names, arena, item)?;
+        tctx.set_unify_env(&sig_env);
         let ctx = tctx.type_ctx;
         ctx.init_def(ctx.current_stamp());
         let mut loc = item.psig_loc;

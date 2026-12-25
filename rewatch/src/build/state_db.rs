@@ -35,7 +35,11 @@ pub const DB_FILE: &str = "rescript.sqlite";
 // sharing (`cmi/graph_hash.rs`), no longer the tree it unfolds to: digests
 // stored by the earlier algorithm must not be compared with new ones.
 // 22: parsed genType flags and declaration-cache availability survive restart.
-const SCHEMA_VERSION: i64 = 22;
+// 23: an exported record has its tag with its arities, and the tag of a record
+// that omits fields has their positions. The compiler's hash did not keep an
+// older record out when the first build of a package failed: that one was
+// stored without the hash.
+const SCHEMA_VERSION: i64 = 23;
 
 const SCHEMA: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
@@ -626,45 +630,13 @@ pub fn write_runtime_interfaces(db: &Path, key: &str, interfaces: &[(String, Vec
     }
 }
 
-/// Set the given metadata keys, writing only when something changed.
+/// Set the given metadata keys; a build writes them with its record.
+#[cfg(test)]
 pub fn write_meta(package: &Package, entries: &[(&str, String)]) {
-    write_meta_over(package, None, entries)
-}
-
-/// [`write_meta`], given the package's current metadata when the caller
-/// already read it.
-pub fn write_meta_over(
-    package: &Package,
-    existing: Option<&BTreeMap<String, String>>,
-    entries: &[(&str, String)],
-) {
-    let read;
-    let existing = match existing {
-        Some(existing) => existing,
-        None => {
-            read = read_meta(package).unwrap_or_default();
-            &read
-        }
-    };
-    if entries
-        .iter()
-        .all(|(key, value)| existing.get(*key) == Some(value))
-    {
-        return;
-    }
-    let write = || -> rusqlite::Result<()> {
-        let mut conn = open_for_write(package)?;
-        let tx = conn.transaction()?;
-        {
-            let mut stmt = tx.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)")?;
-            for (key, value) in entries {
-                stmt.execute(params![key, value])?;
-            }
-        }
-        tx.commit()
-    };
-    if let Err(err) = write() {
-        log::error!("Could not record the build state of {}: {err}", package.name);
+    let conn = open_for_write(package).expect("database should open");
+    for (key, value) in entries {
+        conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)", params![key, value])
+            .expect("metadata should be written");
     }
 }
 

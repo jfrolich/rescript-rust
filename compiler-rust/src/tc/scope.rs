@@ -146,6 +146,9 @@ pub const PATTERN: u8 = 4;
 pub const PRIVATIZE: u8 = 8;
 /// `Binders::used` bit: the declaration carries `@deprecated`.
 pub const DEPRECATED: u8 = 16;
+/// `Binders::used` bit of a value whose `let rec` has bodies still to be typed: a
+/// use of it waits. (R5b-1)
+pub const RECURSIVE: u8 = 32;
 
 /// The bound names of one unit: parallel arrays indexed by [`Binder`], 18
 /// bytes a binder. Append-only while a unit is checked; truncated to the
@@ -164,7 +167,8 @@ pub struct Binders {
     /// log and the chain [`Scopes::next_candidate`] follows.
     pub previous: Vec<u32>,
     pub kind: Vec<BinderKind>,
-    /// [`USED`], [`POSITIVE`], [`PATTERN`], [`PRIVATIZE`], [`DEPRECATED`].
+    /// [`USED`], [`POSITIVE`], [`PATTERN`], [`PRIVATIZE`], [`DEPRECATED`],
+    /// [`RECURSIVE`].
     pub used: Vec<u8>,
 }
 
@@ -455,9 +459,15 @@ pub enum WarningKind {
     /// Warning 20, raised by the walk at an argument of a function that does
     /// not return. (R5b-1)
     UnusedArgument,
+    /// Warning 39, raised by the walk at the first pattern of the group. (R5b-1)
+    UnusedRecFlag,
     /// Warning 43, raised by the walk at an argument given with `?` to a
     /// parameter that is not optional; `a` is its label.
     NonoptionalLabel,
+    /// Warning 5, raised by the walk at the argument of `ignore` that is a
+    /// function: in a partial application at once, else when its type was a variable
+    /// and is a function at the end of the unit.
+    PartialApplication,
     // Raised by the walk at constructors, records and their patterns. (R5b-2)
     /// Warning 3 for a constructor. `a`: its member row.
     DeprecatedMember,
@@ -494,8 +504,12 @@ pub struct GroupUse {
 /// `Scopes::armed` bit of an entry that is an open's index, not a binder.
 pub const ARMED_OPEN: u32 = 1 << 31;
 /// `Scopes::armed` bit of an entry that is a row of `WalkState::delayed`: a
-/// match whose cases are checked at the end. A binder is below it. (R5b)
+/// match whose cases are checked at the end. A binder is below
+/// [`ARMED_IGNORED`]. (R5b)
 pub const ARMED_MATCH: u32 = 1 << 30;
+/// `Scopes::armed` bit of an entry that is a row of `WalkState::ignored`, when
+/// the two above are not set.
+pub const ARMED_IGNORED: u32 = 1 << 29;
 
 /// Everything about names for one worker. One value per worker; a unit
 /// starts with [`Scopes::reset`].
