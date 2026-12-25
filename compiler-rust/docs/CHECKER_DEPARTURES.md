@@ -30398,3 +30398,18 @@ programs with a type of another unit in 30 ways against a type `t` of the unit, 
 to 13 bindings between them so that the stamps meet, and 15 forms of inclusion and
 constraint. They ran on a compiler that printed the offset, which shows the origin of
 each number: 2,422 messages had numbers, and in all of them both were the unit's own.
+
+## R — a cyclic array that throws when its module loads
+
+- **R-1, OCaml's, kept.** A recursive value that is an array literal:
+
+  ```rescript
+  type rec t = {next: array<t>}
+  let rec y: array<t> = [{next: y}]
+  ```
+
+  Both compilers accept it: the check of `let rec` guards the elements of an array as
+  it does the fields of a record (compiler/ml/rec_check.ml:275). A recursive record is
+  allocated first and filled in after (`Primitive_object.updateDummy`), an array is
+  not: both print `let y = [{next: y}]`, which stops with "Cannot access 'y' before
+  initialization".
