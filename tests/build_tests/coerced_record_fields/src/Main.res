@@ -39,3 +39,17 @@ let largeF = (Exported.large :> Exported.largeTurned).f
 let callLargeF = x => largeF(x)
 let largeG = (Exported.large :> Exported.largeTurned).g
 let callLargeG = (x, y) => largeG(x, y)
+// The record is declared, because it escapes: its fields are variables of their own.
+let declared = (x, y) => { let r: t = {a: called(0, x), b: called(0, y)}; log(r); (r :> u).b }
+let largeDeclared = (x, y) => { let r: large = {a: called(0, x), b: called(0, y)}; log(r); let s = (r :> largeTurned); (s.o, s.b, r.p) }
+let constantDeclared = () => { let r: t = {a: 10, b: 20}; log(r); (r :> u).b }
+let largeConstantDeclared = () => { let r: large = {a: 10, b: 20}; log(r); let s = (r :> largeTurned); (s.o, s.b, r.p) }
+// The fields are bound in the order of the type.
+let seen = []
+let see = x => { seen->Array.push(x); x }
+let largeOrder = (x, y) => { let param: large = {b: see(y), a: see(x)}; let {?p, a, b} = param; (p, a, b) }
+// A record that is cast to a module type with its values in another order.
+module type M = { let a: int; let b: int }
+external asModule: u => module(M) = "%identity"
+let castLiteral = (x, y) => { module X = unpack(asModule({b: y, a: x})); X.b }
+let castDeclared = (x, y) => { let r: u = {b: called(0, y), a: called(0, x)}; log(r); module X = unpack(asModule(r)); X.b }

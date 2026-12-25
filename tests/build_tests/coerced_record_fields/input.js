@@ -28,6 +28,10 @@ for (const name of [
   "read",
   "largeLocal",
   "largeLiteral",
+  "declared",
+  "constantDeclared",
+  "castLiteral",
+  "castDeclared",
 ]) {
   assert.equal(main[name](10, 20), 20, name);
 }
@@ -36,11 +40,21 @@ assert.equal(main.written(10, 20), 1220);
 assert.deepEqual(main.largeMissing(10, 20), [undefined, undefined]);
 assert.deepEqual(main.largeTwoUnwritten(10, 20), [undefined, undefined, 10]);
 assert.deepEqual(main.largeTwoPositions(10, 20), [20, 20, 10]);
+assert.deepEqual(main.largeDeclared(10, 20), [undefined, 20, undefined]);
+assert.deepEqual(main.largeConstantDeclared(), [undefined, 20, undefined]);
+assert.deepEqual(main.largeOrder(10, 20), [undefined, 10, 20]);
+assert.deepEqual(main.seen, [10, 20]);
 assert.equal(main.largeRead(10, 20), 31);
 assert.equal(main.largeWritten(10, 20), 31);
 assert.equal(main.callSmallF(3), 3);
 assert.equal(main.callSmallG(3, 4), 7);
 assert.equal(main.callLargeF(3), 3);
 assert.equal(main.callLargeG(3, 4), 7);
+
+// The new lowering prints the same.
+await execClean();
+await execBuildOrThrow([], {
+  env: { ...process.env, RESCRIPT_BACKEND: "check" },
+});
 
 await execClean();
