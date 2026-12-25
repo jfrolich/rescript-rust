@@ -374,7 +374,7 @@ fn a_module_of_the_unit_named_like_a_runtime_module_is_an_import_of_its_own() {
         let root = program(&mut a, items, &[x, y]);
         let mut paths = resolver();
         paths.set_bir_test_path(name, files[0].0);
-        let input = bridge::import_for_lowering(&a, root).0.unwrap();
+        let input = bridge::import_for_lowering(&a, root).unwrap();
         let mut lowered = lower_with(input, Options { resolver: Some(&paths), ..Options::default() }).unwrap();
         assert_eq!(lowered.modules.len(), 2);
         let mut names: Vec<_> = Vec::new();
@@ -880,7 +880,7 @@ fn steps_of(build: impl Fn(&mut LamArena, usize) -> (Vec<Top>, Vec<Ident>)) -> [
         let mut a = LamArena::new();
         let (items, exports) = build(&mut a, count);
         let root = program(&mut a, items, &exports);
-        let input = bridge::import_for_lowering(&a, root).0.unwrap();
+        let input = bridge::import_for_lowering(&a, root).unwrap();
         let lowered = lower(input, None, false).unwrap();
         lowered.program.arena.validate(Some(lowered.program.root)).unwrap();
         let done = lowered.switch_stats.shaken;

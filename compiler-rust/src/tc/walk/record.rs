@@ -6,7 +6,9 @@ use super::super::expand::ExpandMode;
 use super::super::graph::{CONSTR, GENERIC, NONE, Node, Speculation, TUPLE, Ty, VAR};
 use super::super::members::Concrete;
 use super::super::pattern::{FIELD_OPTIONAL, constructor};
-use super::super::scope::{ARMED_IGNORED, ARMED_MATCH, ARMED_OPEN, Binder, BinderKind, WarningKind};
+use super::super::scope::{
+    ARMED_IGNORED, ARMED_MATCH, ARMED_OPEN, Binder, BinderKind, WarningKind,
+};
 use super::super::segment::EXTENDED;
 use super::super::{Declined, Stop};
 use super::{
