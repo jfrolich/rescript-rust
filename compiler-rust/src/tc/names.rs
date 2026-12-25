@@ -1158,6 +1158,7 @@ impl Scopes {
                 BinderKind::Let
                 | BinderKind::Variable
                 | BinderKind::Alias
+                | BinderKind::Index
                 | BinderKind::External
                 | BinderKind::Type
                 | BinderKind::Label

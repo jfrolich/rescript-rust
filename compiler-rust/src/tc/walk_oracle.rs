@@ -29,7 +29,50 @@ pub(crate) enum E {
     If(bool, Box<[E; 3]>),
     /// `if c {a}`.
     When(Box<[E; 2]>),
+    /// A row of [`SMALL`], the name it is given, and its parts.
+    Small(usize, u8, Vec<E>),
 }
+
+/// A small construct: its text around and between its parts, where `@` is a name.
+struct Small {
+    text: &'static [&'static str],
+    name: SmallName,
+}
+
+/// What the name in a [`Small`] is.
+#[derive(Clone, Copy, PartialEq)]
+enum SmallName {
+    None,
+    /// A value in scope.
+    Used,
+    /// Bound in the last part.
+    Bound,
+}
+
+const fn small(name: SmallName, text: &'static [&'static str]) -> Small {
+    Small { text, name }
+}
+
+const SMALL: [Small; 15] = [
+    small(SmallName::None, &["{", "; ", "}"]),
+    small(SmallName::None, &["{", "; ", "; ", "}"]),
+    small(SmallName::None, &["(while ", " {", "})"]),
+    small(
+        SmallName::None,
+        &["(while ", " {", "; if ", " {break}; ", "})"],
+    ),
+    small(SmallName::None, &["(while ", " {continue; ", "})"]),
+    small(SmallName::Bound, &["(for @ in ", " to ", " {", "})"]),
+    small(SmallName::Bound, &["(for @ of ", " {", "})"]),
+    small(SmallName::Bound, &["(for @ of [", ", ", "] {", "})"]),
+    small(SmallName::None, &["`a${", "}`"]),
+    small(SmallName::None, &["`a${", "}b${", "}`"]),
+    small(SmallName::Used, &["@`a${", "}`"]),
+    small(SmallName::Used, &["@`a${", "}b${", "}`"]),
+    small(SmallName::None, &["assert(", ")"]),
+    small(SmallName::None, &["{assert(false); ", "}"]),
+    small(SmallName::None, &["{break; ", "}"]),
+];
 
 /// The label of an argument.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -75,7 +118,7 @@ fn arity(e: &E, known: &Known) -> Option<Vec<L>> {
         E::Name(name) => known.iter().rev().find(|row| row.0 == *name)?.1.clone(),
         E::Let(_, below) | E::Braces(below) => arity(below, known),
         E::If(_, parts) => arity(&parts[1], known),
-        E::Constant(_) | E::Call(..) | E::When(_) => None,
+        E::Constant(_) | E::Call(..) | E::When(_) | E::Small(..) => None,
     }
 }
 
@@ -83,7 +126,7 @@ fn expression(rng: &mut Rng, known: &mut Known, depth: u32) -> E {
     let kind = if depth == 0 {
         rng.below(5)
     } else {
-        rng.below(19)
+        rng.below(24)
     };
     match kind {
         0 => E::Constant(["1", "\"s\"", "2.5", "'c'", "3n"][rng.below(5) as usize]),
@@ -122,6 +165,32 @@ fn expression(rng: &mut Rng, known: &mut Known, depth: u32) -> E {
             condition(rng, known, depth - 1),
             condition(rng, known, depth - 1),
         ])),
+        19..=23 => {
+            // One in 20 has a `break` that no loop need be around.
+            let form = match rng.below(20) {
+                0 => SMALL.len() - 1,
+                _ => rng.below(SMALL.len() as u64 - 1) as usize,
+            };
+            let name = match known.len() as u64 {
+                count if SMALL[form].name == SmallName::Used && count != 0 => {
+                    known[rng.below(count) as usize].0
+                }
+                _ => rng.below(NAMES) as u8,
+            };
+            let count = SMALL[form].text.len() - 1;
+            let mark = known.len();
+            let mut parts = Vec::new();
+            for at in 0..count {
+                if at + 1 == count && SMALL[form].name == SmallName::Bound {
+                    known.push((name, None));
+                }
+                // The parts that are `bool`, `unit`, a collection or a `string` are
+                // mostly parameters.
+                parts.push(condition(rng, known, depth - 1));
+            }
+            known.truncate(mark);
+            E::Small(form, name, parts)
+        }
         _ => {
             let functions: Vec<_> = known.iter().filter(|row| row.1.is_some()).collect();
             let callee = match functions.len() as u64 {
@@ -389,6 +458,14 @@ fn write_expression(out: &mut String, e: &E) {
             }
             out.push_str("})");
         }
+        E::Small(form, name, parts) => {
+            for (at, text) in SMALL[*form].text.iter().enumerate() {
+                out.push_str(&text.replace('@', &format!("x{name}")));
+                if let Some(part) = parts.get(at) {
+                    write_expression(out, part);
+                }
+            }
+        }
     }
 }
 
@@ -439,6 +516,16 @@ fn smaller(e: &E) -> Vec<E> {
                     let mut parts = parts.clone();
                     parts[at] = part;
                     out.push(E::When(parts));
+                }
+            }
+        }
+        E::Small(form, name, parts) => {
+            out.extend(parts.iter().cloned());
+            for at in 0..parts.len() {
+                for part in smaller(&parts[at]) {
+                    let mut parts = parts.clone();
+                    parts[at] = part;
+                    out.push(E::Small(*form, *name, parts));
                 }
             }
         }

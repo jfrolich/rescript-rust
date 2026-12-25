@@ -12,8 +12,8 @@ use crate::parse_arena::{ExprIdx, LidentIdx};
 use crate::parser::ast::{Constant, ExpressionDesc, Loc, PexpFun};
 use crate::parser::longident::Longident;
 
-const BOOL: u32 = predefined_index("bool");
-const UNIT: u32 = predefined_index("unit");
+pub(super) const BOOL: u32 = predefined_index("bool");
+pub(super) const UNIT: u32 = predefined_index("unit");
 
 impl<'a> Walker<'a> {
     /// `Pexp_ident` (compiler/ml/typecore.ml:2633-2683): the value found, its
@@ -65,17 +65,18 @@ impl<'a> Walker<'a> {
                 return Err(self.refuse(kind, loc, NONE));
             }
         };
-        self.predefined(node, type_index, walk)
+        self.predefined(node, type_index, NONEXPANSIVE, walk)
     }
 
     /// `rue` of an expression of a predefined type without parameters
-    /// (`instance_def (Predef.type_int ())`). When that very type is expected,
+    /// (`instance_def (Predef.type_int ())`), with the [`Typed::flags`] `flags`. When that very type is expected,
     /// at a level that needs no lowering, it is the answer: no node is made and
     /// nothing unified. O(1), else [`Walker::result`].
     pub(super) fn predefined(
         &mut self,
         node: ExprIdx,
         type_index: u32,
+        flags: u32,
         walk: Walk,
     ) -> Result<Flow, Stop> {
         let g = &mut self.annot.c.g;
@@ -83,17 +84,15 @@ impl<'a> Walker<'a> {
             let ty = g.repr(walk.expected);
             let known = g.nodes[ty.0 as usize];
             if known.head == CONSTR && known.a == type_index && known.level <= g.level {
-                let flags = NONEXPANSIVE;
                 return Ok(self.done(node, Typed { ty, flags }, NONE));
             }
         }
         let ty = self.nullary(type_index);
-        let flags = NONEXPANSIVE;
         self.result(node, walk, Typed { ty, flags }, NONE)
     }
 
     /// A predefined type without parameters, at the current level. O(1).
-    fn nullary(&mut self, type_index: u32) -> Ty {
+    pub(super) fn nullary(&mut self, type_index: u32) -> Ty {
         let g = &mut self.annot.c.g;
         let b = g.lists.len() as u32;
         g.lists.push(Ty(NONE));
@@ -222,7 +221,7 @@ impl<'a> Walker<'a> {
             self.arm_variables(mark);
             self.bind_variables(mark);
         }
-        Ok(self.child(arena.nary_fun_body(fun), walk.expect(result)))
+        Ok(self.child(arena.nary_fun_body(fun), walk.in_function().expect(result)))
     }
 
     /// The expected type of a function with `arity` parameters, committed to an

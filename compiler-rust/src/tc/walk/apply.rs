@@ -56,11 +56,7 @@ impl<'a> Walker<'a> {
         self.push_frame(node, FrameKind::Apply, walk);
         // 2811: one more level, for a function that does not return.
         self.annot.c.g.begin_def();
-        let callee = Walk {
-            flags: CALLEE,
-            ..walk.infer()
-        };
-        Ok(self.child(apply.funct, callee))
+        Ok(self.child(apply.funct, walk.infer().with(CALLEE)))
     }
 
     /// The callee or an argument is typed: the next argument, or the result.

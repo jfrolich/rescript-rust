@@ -80,7 +80,12 @@ fn word(kind: ErrorKind) -> &'static str {
         | ErrorKind::ApplyNonFunction
         | ErrorKind::ApplyWrongLabel
         | ErrorKind::UncurriedArityMismatch
-        | ErrorKind::JsNameClash => "other",
+        | ErrorKind::JsNameClash
+        | ErrorKind::BreakOutsideLoop
+        | ErrorKind::ContinueOutsideLoop
+        | ErrorKind::InvalidForLoopIndex
+        | ErrorKind::InvalidStringEscape
+        | ErrorKind::TaggedTemplateNonTag => "other",
     }
 }
 

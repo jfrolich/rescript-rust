@@ -34,8 +34,10 @@ mod bind;
 mod cases;
 mod construct;
 mod expr;
+mod loops;
 mod record;
 pub mod rows;
+mod small;
 pub mod typetexp;
 
 /// [`Walk::flags`]: `recarg = Allowed`: an inline record may stand here.
@@ -48,8 +50,9 @@ pub const CALLEE: u32 = 4;
 /// [`Walk::flags`]: `match_context = Function`: a match that stands for a
 /// parameter.
 pub const FUNCTION_MATCH: u32 = 8;
-/// [`Walk::flags`]: a statement, whose value is dropped.
-pub const STATEMENT: u32 = 16;
+/// [`Walk::flags`]: a loop is around the node, inside the innermost function
+/// (`loop_depth`, compiler/ml/typecore.ml:179-202, is not 0).
+pub const IN_LOOP: u32 = 16;
 
 /// What a node is walked with: 16 bytes, by value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,20 +72,46 @@ pub struct Walk {
 }
 
 impl Walk {
-    /// O(1): nothing is known of the type; the warnings are `self`'s.
+    /// O(1): nothing is known of the type; the rest is as [`Walk::expect`]'s.
     #[inline]
     pub fn infer(self) -> Walk {
         self.expect(Ty(NONE))
     }
 
-    /// O(1): the type is to be `ty`; the warnings are `self`'s.
+    /// O(1): the type is to be `ty`; the warnings are `self`'s, and so is
+    /// whether a loop is around it.
     #[inline]
     pub fn expect(self, ty: Ty) -> Walk {
         Walk {
             expected: ty,
             then: Ty(NONE),
-            flags: 0,
+            flags: self.flags & IN_LOOP,
             warnings: self.warnings,
+        }
+    }
+
+    /// O(1): with `flags` too.
+    #[inline]
+    pub fn with(self, flags: u32) -> Walk {
+        Walk {
+            flags: self.flags | flags,
+            ..self
+        }
+    }
+
+    /// O(1): for the body of a loop.
+    #[inline]
+    pub fn in_loop(self) -> Walk {
+        self.with(IN_LOOP)
+    }
+
+    /// O(1): for the body and the defaults of a function, which start outside of
+    /// every loop (`with_reset_control_flow`, compiler/ml/typecore.ml:202).
+    #[inline]
+    pub fn in_function(self) -> Walk {
+        Walk {
+            flags: self.flags & !IN_LOOP,
+            ..self
         }
     }
 }
@@ -124,6 +153,15 @@ pub enum FrameKind {
     /// `e.l = e`.
     SetField,
     Switch,
+    /// `e; e`.
+    Sequence,
+    While,
+    For,
+    /// `for .. of` and `for await .. of`.
+    ForOf,
+    Template,
+    Tagged,
+    Assert,
 }
 
 /// A construct whose children are being typed: 32 bytes.
@@ -222,6 +260,14 @@ pub enum ErrorKind {
     PrivateType,
     RecordSyntaxOnDict,
     FieldAccessOnDict,
+    // The small constructs. (R5b-6)
+    BreakOutsideLoop,
+    ContinueOutsideLoop,
+    InvalidForLoopIndex,
+    /// At the text between two values of a template.
+    InvalidStringEscape,
+    /// At the tag of a tagged template.
+    TaggedTemplateNonTag,
 }
 
 /// Why the walk refused the unit: 12 bytes. What the error says of the types
@@ -380,7 +426,14 @@ impl<'a> Walker<'a> {
                 | FrameKind::If
                 | FrameKind::Parts
                 | FrameKind::Field
-                | FrameKind::Switch => {}
+                | FrameKind::Switch
+                | FrameKind::Sequence
+                | FrameKind::While
+                | FrameKind::For
+                | FrameKind::ForOf
+                | FrameKind::Template
+                | FrameKind::Tagged
+                | FrameKind::Assert => {}
                 // An assignment has its slots once its record is typed.
                 FrameKind::SetField if frame.state == 0 => {}
                 FrameKind::Record | FrameKind::SetField => {
@@ -487,8 +540,10 @@ impl<'a> Walker<'a> {
             ExpressionDesc::Pexp_ifthenelse(parts) => return self.enter_if(node, parts.0, walk),
             ExpressionDesc::Pexp_ternary(parts) => return self.enter_if(node, parts.0, walk),
             ExpressionDesc::Pexp_let((RecFlag::Recursive, ..))
-            | ExpressionDesc::Pexp_sequence(..)
             | ExpressionDesc::Pexp_constraint(_) => Declined::Expression,
+            ExpressionDesc::Pexp_sequence(first, _) => {
+                return Ok(self.enter_sequence(node, *first, walk));
+            }
             ExpressionDesc::Pexp_match((matched, _)) => {
                 return Ok(self.enter_switch(node, *matched, walk));
             }
@@ -509,21 +564,34 @@ impl<'a> Walker<'a> {
                 return self.enter_array(node, arena.expr_list(*parts), walk);
             }
             ExpressionDesc::Pexp_jsx_element(_) => Declined::Jsx,
-            ExpressionDesc::Pexp_template(_) | ExpressionDesc::Pexp_tagged_template(_) => {
-                Declined::Template
+            ExpressionDesc::Pexp_template(template) => {
+                return self.enter_template(node, template, walk);
+            }
+            ExpressionDesc::Pexp_tagged_template(template) => {
+                return Ok(self.enter_tagged(node, template, walk));
             }
             ExpressionDesc::Pexp_dict(_) | ExpressionDesc::Pexp_spread(..) => Declined::Dict,
             ExpressionDesc::Pexp_await(_) => Declined::Async,
-            ExpressionDesc::Pexp_break
-            | ExpressionDesc::Pexp_continue
-            | ExpressionDesc::Pexp_while(..)
-            | ExpressionDesc::Pexp_for(_)
-            | ExpressionDesc::Pexp_for_of(_)
-            | ExpressionDesc::Pexp_for_await_of(_) => Declined::Loop,
+            ExpressionDesc::Pexp_break => {
+                return self.enter_jump(node, ErrorKind::BreakOutsideLoop, walk);
+            }
+            ExpressionDesc::Pexp_continue => {
+                return self.enter_jump(node, ErrorKind::ContinueOutsideLoop, walk);
+            }
+            ExpressionDesc::Pexp_while(condition, _) => {
+                return Ok(self.enter_while(node, *condition, walk));
+            }
+            ExpressionDesc::Pexp_for(parts) => return Ok(self.enter_for(node, parts.1, walk)),
+            ExpressionDesc::Pexp_for_of(parts) | ExpressionDesc::Pexp_for_await_of(parts) => {
+                return Ok(self.enter_for_of(node, parts.1, walk));
+            }
             ExpressionDesc::Pexp_raw(_)
             | ExpressionDesc::Pexp_regexp(_)
             | ExpressionDesc::Pexp_todo(_) => Declined::Raw,
-            ExpressionDesc::Pexp_try(_) | ExpressionDesc::Pexp_assert(_) => Declined::Try,
+            ExpressionDesc::Pexp_try(_) => Declined::Try,
+            ExpressionDesc::Pexp_assert(condition) => {
+                return Ok(self.enter_assert(node, *condition, walk));
+            }
             ExpressionDesc::Pexp_letexception(_) => Declined::Exception,
             ExpressionDesc::Pexp_variant(_) => Declined::VariantExpression,
             ExpressionDesc::Pexp_object_get(_)
@@ -559,6 +627,13 @@ impl<'a> Walker<'a> {
             FrameKind::Field => self.resume_field(child),
             FrameKind::SetField => self.resume_set_field(frame, child),
             FrameKind::Switch => self.resume_switch(frame, child),
+            FrameKind::Sequence => self.resume_sequence(frame, child),
+            FrameKind::While => self.resume_while(frame, child),
+            FrameKind::For => self.resume_for(frame, child),
+            FrameKind::ForOf => self.resume_for_of(frame, child),
+            FrameKind::Template => self.resume_template(frame),
+            FrameKind::Tagged => self.resume_tagged(frame, child),
+            FrameKind::Assert => self.resume_assert(child),
         }
     }
 

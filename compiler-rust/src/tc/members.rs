@@ -649,6 +649,7 @@ impl<'a> Walker<'a> {
                     BinderKind::Let
                     | BinderKind::Variable
                     | BinderKind::Alias
+                    | BinderKind::Index
                     | BinderKind::External
                     | BinderKind::Type
                     | BinderKind::Module

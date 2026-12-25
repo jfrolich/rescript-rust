@@ -13,8 +13,8 @@ pub(crate) mod steps;
 pub enum Declined {
     /// More than 65,535 parameters, or arguments of one constructor.
     Arity,
-    /// An expression that stands alone, `let rec`, a default, `if`, a sequence, an
-    /// annotation in an expression. (R5b-1)
+    /// An expression that stands alone, `let rec`, a default, an annotation in an
+    /// expression. (R5b-1)
     Expression,
     /// A value of another unit, or one named by a path. (R5b-1)
     ForeignValue,
@@ -26,17 +26,13 @@ pub enum Declined {
     Jsx,
     /// A match whose cases must be checked. (R5b-4)
     Exhaustiveness,
-    /// A template, plain or tagged. (R5b-6)
-    Template,
     /// `dict{..}`, built or matched, and a literal with a spread. (R5b-6)
     Dict,
     /// `async` and `await`. (R5b-6)
     Async,
-    /// `while`, `for`, `break`, `continue`. (R5b-6)
-    Loop,
     /// `%raw`, `%ffi`, `%todo`, a regular expression. (R5b-6)
     Raw,
-    /// `try`, `assert`, an exception pattern. (R5b-6)
+    /// `try`, an exception pattern. (R5b-6)
     Try,
     /// A polymorphic variant, built or matched. (R6b)
     VariantExpression,
@@ -236,6 +232,9 @@ mod unit_tests;
 mod walk_oracle;
 #[cfg(test)]
 mod walk_tests;
+// Loops, statements, templates and the other small constructs. (R5b-6)
+#[cfg(test)]
+mod small_tests;
 // The same for constructors, records, patterns and `switch`. (R5b-2)
 #[cfg(test)]
 mod member_oracle;

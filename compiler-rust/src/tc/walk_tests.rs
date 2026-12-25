@@ -337,11 +337,8 @@ fn a_construct_that_is_not_built_declines() {
     for (text, reason) in [
         ("let a = M.x", Declined::ForeignValue),
         ("let a = (~x) => x", Declined::Labels),
-        ("let a = `a`", Declined::Template),
         ("let a = dict{\"a\": 1}", Declined::Dict),
         ("let a = async () => 1", Declined::Async),
-        ("let a = _ => while c { 1 }", Declined::Loop),
-        ("let a = _ => assert(c)", Declined::Try),
         ("let a = _ => try 1 catch { | _ => 2 }", Declined::Try),
         ("let a = #a", Declined::VariantExpression),
         ("let a = {\"a\": 1}", Declined::ObjectExpression),
@@ -357,7 +354,7 @@ fn a_construct_that_is_not_built_declines() {
         ("@warning(\"-3\") let a = 1", Declined::WarningAttribute),
         ("let a = (x: int) => x", Declined::Expression),
         ("let a: int = 1", Declined::Expression),
-        ("let a = x => {x; x}", Declined::Expression),
+        ("let a = x => {x; #a}", Declined::VariantExpression),
         ("let a = x => if x { #a } else { 2 }", Declined::VariantExpression),
         ("let a = {let rec f = x => f(x); f}", Declined::Expression),
     ] {
@@ -388,6 +385,18 @@ fn a_unit_that_stopped_leaves_nothing() {
             "c => if NN {1} else {2}",
             "c => if c {NN} else {2}",
             "c => {let z = c ? 1 : NN; z}",
+            "{(); NN}",
+            "{NN; 1}",
+            "c => while c {NN}",
+            "c => while NN {()}",
+            "c => for i in 0 to c {NN}",
+            "c => for i in 0 to NN {()}",
+            "c => for x of c {NN}",
+            "c => for x of NN {()}",
+            "`a${NN}`",
+            "t => t`a${1}${NN}`",
+            "NN`a`",
+            "assert(NN)",
             "x => {let y = z => {let k = (a => x(a))(NN); k}; y}",
         ] {
             let text = format!(
@@ -415,7 +424,7 @@ fn on_a_deep_stack<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'static)
 
 /// Steps at 1,000 and 10,000, on a stack of 256 KiB: linear, at most
 /// `per_element`.
-fn linear(shape: &str, make: impl Fn(usize) -> String, per_element: u64) {
+pub(super) fn linear(shape: &str, make: impl Fn(usize) -> String, per_element: u64) {
     let steps_at = |n: usize| {
         let text = make(n);
         let (arena, structure) = on_a_deep_stack(move || parsed(&text));

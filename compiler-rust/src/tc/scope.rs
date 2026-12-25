@@ -81,8 +81,8 @@ pub struct Binder(pub u32);
 
 /// What a binder is. It decides the namespace, what `Binders::payload` holds
 /// and which unused warning the binder can raise (compiler/ml/warnings.ml:
-/// 26 and 27 for a variable, 32 for a value, 34 for a type, 37 for a
-/// constructor, 60 for a module).
+/// 26 and 27 for a variable, 32 for a value, 34 for a type, 35 for an index, 37
+/// for a constructor, 38 for an exception, 60 for a module).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum BinderKind {
@@ -95,6 +95,9 @@ pub enum BinderKind {
     /// typecore.ml:1961-1989). In a `let` both are [`BinderKind::Let`].
     /// Payload: its type.
     Alias,
+    /// The index of a loop: its warning is 35, and its location that of the
+    /// loop. Payload: its type. (R5b-6)
+    Index,
     /// An `external`. Payload: its type.
     External,
     /// A type declaration. Payload: its index in `expand::TypeTable`.
@@ -123,6 +126,7 @@ impl BinderKind {
             BinderKind::Let
             | BinderKind::Variable
             | BinderKind::Alias
+            | BinderKind::Index
             | BinderKind::External => Namespace::Value,
             BinderKind::Type => Namespace::Type,
             BinderKind::Constructor | BinderKind::Extension => Namespace::Constructor,
@@ -447,7 +451,7 @@ pub enum WarningKind {
     /// goes through the open and hides something; 45 by `Scopes::shadows`,
     /// when the walk found that the two result types differ.
     OpenShadows,
-    /// Warnings 26, 27, 32, 34, 37, 60 by the binder's kind, raised by
+    /// Warnings 26, 27, 32, 34, 35, 37, 38, 60 by the binder's kind, raised by
     /// `Scopes::finish`.
     Unused,
     /// Warning 33, raised by `Scopes::finish`.
@@ -474,6 +478,9 @@ pub enum WarningKind {
     FragileLiteral,
     /// Warning 111. `a`: the label's `Name`.
     PrivateMutation,
+    /// Warning 21, raised by the walk at the last expression of a statement that
+    /// does not return, or that leaves the loop before more code. (R5b-6)
+    NonreturningStatement,
 }
 
 /// One use of a type of a recursive group while a declaration of that
