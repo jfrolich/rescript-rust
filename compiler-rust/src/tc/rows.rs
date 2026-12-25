@@ -16,7 +16,7 @@ use super::graph::{ARROW, CONSTR, GENERIC, Graph, LINK, Mode, NONE, Node, TUPLE,
 use super::segment::{
     EXTENDED, ExtraDescriptor, PackageRow, Range, RowFieldKind, RowFieldRow, Segment, VariantRow,
 };
-use super::template::Template;
+use super::template::{Forward, Template};
 use super::unify::{Checker, Clash, Frame, FrameKind};
 use super::Declined;
 
@@ -71,6 +71,9 @@ pub struct Extras {
     pub univars: u32,
     /// The tables of `Checker::instance_poly`. (R3q)
     pub poly: PolyCopy,
+    /// By node, for a row variable of a copy: the variant made over it, of the
+    /// copy session `generation` (`Checker::copied_row`).
+    copied_rows: Vec<Forward>,
 }
 
 impl Extras {
@@ -109,6 +112,7 @@ impl Extras {
                     free_at,
                     free_trail,
                 },
+            copied_rows,
         } = self;
         descriptors.clear();
         variants.clear();
@@ -134,6 +138,7 @@ impl Extras {
         *asked = 0;
         free_at.clear();
         free_trail.clear();
+        copied_rows.clear();
     }
 }
 
@@ -839,6 +844,7 @@ impl Extras {
             open_polys: Vec::new(),
             univars,
             poly: PolyCopy::default(),
+            copied_rows: Vec::new(),
         }
     }
 
@@ -3274,6 +3280,10 @@ impl Checker {
     ///   named the old end names the new one, and the chain nodes that
     ///   have types are its holders.
     ///
+    /// Of two variants over one row variable the second is made a link to the
+    /// copy of the first, whether the variable is generic or not
+    /// ([`Checker::copied_row`]): one store.
+    ///
     /// A field whose chain ends resolved is left as the copy made it.
     /// O(fields of the node + their chains), one step a field; per
     /// `Reither` field at most one node per chain node, one reference
@@ -3284,25 +3294,39 @@ impl Checker {
         };
         let row = self.extras.variants[row as usize];
         let fields = row.fields.start..row.fields.start + row.fields.len;
-        let either = |field: &&RowFieldRow| matches!(field.kind, RowFieldKind::Either { .. });
-        let rows = &self.extras.row_fields[fields.start as usize..fields.end as usize];
-        let Some(published) = rows.iter().find(either).map(|field| field.link) else {
-            return;
-        };
         // `more = repr row.row_more` of the flattened row (ctype.ml:803),
         // read in the copy: a generic `more` is one this session copied.
         let mut more = self.g.repr(self.g.lists[(node.b + row.more) as usize]);
         // `row.row_fixed` of the flattened row is the flag of the last
         // variant node on the way to `more` (btype.ml:126-135).
         let mut fixed = row.fixed;
+        // A node inside the row of another is marked `inside`, one that is a
+        // type of its own `inside - 1`: a node that is both is not joined.
+        let inside = self.mark_generation;
+        let mut both = self.marks[copy.0 as usize] == inside;
         while let next = self.g.nodes[more.0 as usize]
             && next.head & EXTENDED != 0
             && let ExtraDescriptor::Variant(next_row) = self.extras.descriptors[next.a as usize]
         {
             let next_row = self.extras.variants[next_row as usize];
             fixed = next_row.fixed;
+            let mark = &mut self.marks[more.0 as usize];
+            both |= *mark == inside - 1;
+            *mark = inside;
             more = self.g.repr(self.g.lists[(next.b + next_row.more) as usize]);
         }
+        if !both
+            && (self.g.nodes[more.0 as usize].tag() == VAR || self.is_univar(more))
+            && let Some(known) = self.copied_row(more, copy)
+        {
+            self.g.nodes[copy.0 as usize] = super::expand::link_node(node, known);
+            return;
+        }
+        let either = |field: &&RowFieldRow| matches!(field.kind, RowFieldKind::Either { .. });
+        let rows = &self.extras.row_fields[fields.start as usize..fields.end as usize];
+        let Some(published) = rows.iter().find(either).map(|field| field.link) else {
+            return;
+        };
         // `| {desc = Tconstr _} when not row.row_fixed -> {row with
         // row_fixed = true}` (PR#6163, ctype.ml:826-830): a row over a
         // constructor is copied as a fixed one.
@@ -3401,6 +3425,28 @@ impl Checker {
         if fixed {
             self.match_fixed_fields(copy, first);
         }
+    }
+
+    /// The variant this copy session made over the row variable `more` before
+    /// `copy`, or `None` for the first, which is `copy` from now on
+    /// (`Tsubst {desc = Ttuple [_; ty2]} -> .. Tlink ty2`, compiler/ml/
+    /// ctype.ml:806-812). Without it the parameter and the result of
+    /// `([< #a | #b] as 'a) => 'a` lose each other in an instance. A variant
+    /// node inside the row of another is no type of its own and never comes
+    /// here: `Checker::copy_refs` marks it. O(1) amortized.
+    fn copied_row(&mut self, more: Ty, copy: Ty) -> Option<Ty> {
+        let at = more.0 as usize;
+        let rows = &mut self.extras.copied_rows;
+        if at >= rows.len() {
+            rows.resize(at + 1, Forward::default());
+        }
+        let generation = self.g.copy_generation;
+        if rows[at].generation == generation {
+            return Some(Ty(rows[at].target));
+        }
+        rows[at] = Forward { generation, target: copy.0 };
+        self.marks[copy.0 as usize] = self.mark_generation - 1;
+        None
     }
 
     /// The fixed-row rule of a copy (`let m = if row.row_fixed then fixed

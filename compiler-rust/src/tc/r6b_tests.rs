@@ -802,6 +802,86 @@ const INSTANCES: &[(&str, Option<(ErrorKind, &str)>)] = &[
     ("type t<'a> = [#p('b) | #q('b) | #z] constraint 'a = ('b, 'c)\nlet v: t<'a> = #z\nlet f = switch v { | x if false => Some(x) | (#p(1): t<(int, string)>) => None | _ => None }", None),
 ];
 
+/// Two variants over one row variable: an instance makes one of them
+/// (compiler/ml/ctype.ml:806-812), so a use keeps the parameter and the result of
+/// `same` one type.
+const JOINED: &[(&str, Option<(ErrorKind, &str)>)] = &[
+    ("let same = (x: [< #b(string) | #k]) => x\nlet f = x => (x, same(x))", None),
+    ("let same = (x: [> #b(string) | #k]) => x\nlet f = x => (x, same(x), same(#z))", None),
+    ("let same = (x: [< #b(string) | #k]) => x\nlet more = (x: [< #b(int) | #k]) => 1\nlet f = x => {let y = same(x); (more(y), x)}", None),
+    ("let same = (x: [< #b(string) | #k]) => x\nlet more = (x: [< #b(int) | #k]) => 1\nlet f = x => {let y = same(x); let a = more(y); (x: [#b(int) | #k])}", Some((ErrorKind::ExprTypeClash, "3:50"))),
+    ("let same = (x: [< #b(string) | #k]) => x\nlet f = (x, z: string) => {let y = same(x); let a = switch y { | #b(n) => n | #k => z }; (x: [#b(string)])}", Some((ErrorKind::PatternTypeClash, "2:79-80"))),
+    ("let pair = (x: [< #a | #b]) => (x, x)\nlet f = pair(#a)", None),
+    ("let same = (x: [< #b(string) | #k]) => x\nlet only = (x: [< #k]) => 1\nlet f = x => {let y = same(x); let a = only(x); y}", None),
+    // Below, a polymorphic field or method accepts what a function refuses, as in
+    // OCaml: `copy_sep` copies what holds a universal variable once a path
+    // (compiler/ml/ctype.ml:1030).
+    // Lower bound.
+    ("let same = (x: [> #b(string)]) => x\nlet f = (x, z: string) => {let y = same(x); let a = switch y { | #b(n) => n | #k => z }; (x: [#b(string)])}", Some((ErrorKind::PatternTypeClash, "2:79-80"))),
+    // Open and closed.
+    ("let same = (x: [< #b(string) | #k > #k]) => x\nlet f = (x, z: string) => {let y = same(x); let a = switch y { | #b(n) => n | #k => z }; (x: [#b(string)])}", Some((ErrorKind::ExprTypeClash, "2:91"))),
+    // Exact.
+    ("let same = (x: [#b(string) | #k]) => x\nlet f = (x, z: string) => {let y = same(x); let a = switch y { | #b(n) => n | #k => z }; (x: [#b(string)])}", Some((ErrorKind::ExprTypeClash, "2:91"))),
+    // Given to a poly field.
+    ("let same = (x: [< #b(string) | #k]) => x\ntype r = {m: 'a. ([< #b(string) | #k] as 'a) => 'a}\nlet r = {m: same}", None),
+    // Given to a poly field,t tied.
+    ("type r = {m: 'a. ([< #b(string) | #k] as 'a) => 'a}\nlet same = (x: [< #b(string) | #k]) => {let y = switch x { | #b(_) => #k | #k => #k }; (y: [< #b(string) | #k])}\nlet r = {m: same}", Some((ErrorKind::ExprTypeClash, "3:13-16"))),
+    // Present in one.
+    ("let pair = (x: [< #b(string) | #k]) => (x, x)\nlet (l, r) = pair(#k)\nlet f = pair(#b(\"\"))", None),
+    // Coerced.
+    ("let same = (x: [< #b(string) | #k]) => x\nlet f = (same :> ([#k] => [< #b(string) | #k]))", None),
+    // Coerced, tied.
+    ("let same = (x: [< #b(string) | #k]) => x\nlet f = (same :> ([#k] => [#b(string)]))", Some((ErrorKind::NotSubtype, "2:10-39"))),
+    // Poly field.
+    ("type r = {m: 'a. ([< #b(string) | #k] as 'a) => 'a}\nlet f = (r: r, x, z: string) => {let y = r.m(x); let a = switch y { | #b(n) => n | #k => z }; x}", None),
+    // Poly field.
+    ("type r = {m: 'a. ([< #b(string) | #k] as 'a) => 'a}\nlet f = (r: r, x, z: string) => {let y = r.m(x); let a = switch y { | #b(n) => n | #k => z }; (x: [#b(string)])}", None),
+    // Poly method.
+    ("let f = (r: {\"m\": 'a. ([< #b(string) | #k] as 'a) => 'a}, x, z: string) => {let y = r[\"m\"](x); let a = switch y { | #b(n) => n | #k => z }; (x: [#b(string)])}", None),
+    // Poly field pair.
+    ("type r = {m: 'a. ([< #b(string) | #k] as 'a) => ('a, 'a)}\nlet f = (r: r, x, z: string) => {let y = {let (_, r) = r.m(x); r}; let a = switch y { | #b(n) => n | #k => z }; (x: [#b(string)])}", None),
+    // Tag scrutinee.
+    ("let f = switch ((x: [< #b(string) | #k]) => x, #c) { | (g, #c) => (x, z: string) => {let y = g(x); let a = switch y { | #b(n) => n | #k => z }; x} }", None),
+    // Tag scrutinee.
+    ("let f = switch ((x: [< #b(string) | #k]) => x, #c) { | (g, #c) => (x, z: string) => {let y = g(x); let a = switch y { | #b(n) => n | #k => z }; (x: [#b(string)])} }", Some((ErrorKind::PatternTypeClash, "1:134-135"))),
+    // Tag scrutinee two.
+    ("let f = switch ((x: [< #b(string) | #k]) => (x, x), #c) { | (g, #c) => (x, z: string) => {let y = {let (_, r) = g(x); r}; let a = switch y { | #b(n) => n | #k => z }; x} }", None),
+    // Tag scrutinee two.
+    ("let f = switch ((x: [< #b(string) | #k]) => (x, x), #c) { | (g, #c) => (x, z: string) => {let y = {let (_, r) = g(x); r}; let a = switch y { | #b(n) => n | #k => z }; (x: [#b(string)])} }", Some((ErrorKind::PatternTypeClash, "1:157-158"))),
+    // Conditional.
+    ("let same = (x: [< #b(string) | #k]) => x\nlet f = (c, z: string) => {let g = c ? same : same; let h = x => {let y = g(x); let a = switch y { | #b(n) => n | #k => z }; (x: [#b(string)])}; h}", Some((ErrorKind::PatternTypeClash, "2:115-116"))),
+];
+
+/// A declaration before, and a call that gives `x` back, for the two
+/// programs of [`given_back`]: `x` is free after it, or it is given to a type
+/// without the tag `#k` that a match of the result allowed, refused at that case.
+const GIVEN_BACK: &[(&str, &str)] = &[
+    ("let same = (x: [< #b(string) | #k]) => x\n", "same(x)"),
+    ("let same = (x: [< #b(string) | #k]) => x\nlet f1 = (x, z: string) => {let y = same(x); let a = switch y { | #b(n) => n | #k => z }; x}\n", "same(x)"),
+    ("let same = (x: [< #b(string) | #k]) => x\nlet f1 = (x, z: string) => {let y = same(x); let a = switch y { | #b(n) => n | #k => z }; x}\nlet f2 = (x, z: string) => {let y = same(x); let a = switch y { | #b(n) => n | #k => z }; x}\n", "same(x)"),
+    ("let same = (x: [< #b(string) | #k]) => (x, x)\n", "{let (l, _) = same(x); l}"),
+    ("let same = (x: [< #b(string) | #k]) => (x, x)\n", "{let (_, r) = same(x); r}"),
+    ("type s<'a> = S('a, 'a)\nlet same = (x: [< #b(string) | #k]) => S(x, x)\n", "switch same(x) { | S(_, r) => r }"),
+    ("type s<'a> = S('a, 'a)\nlet same = (s: s<[< #b(string) | #k]>) => switch s { | S(x, _) => x }\n", "same(S(x, x))"),
+    ("let same = (x: [< #b(string) | #k]) => {\"l\": x, \"r\": x}\n", "same(x)[\"r\"]"),
+    ("type s<'a> = {l: 'a, r: 'a}\nlet same = (x: [< #b(string) | #k]) => {l: x, r: x}\n", "same(x).r"),
+    ("let same = (x: [< #b(string) | #k], k) => {let w = k(x); x}\n", "same(x, _ => 1)"),
+    ("let same = (k, x: [< #b(string) | #k]) => k(x)\n", "same(v => v, x)"),
+    ("let same = x => {let w = switch x { | #b(\"\") => 1 | #b(_) => 2 | #k => 3 }; x}\n", "same(x)"),
+    // The scheme is in the scope of a function, or a speculation asks for it.
+    ("", "{let same = (x: [< #b(string) | #k]) => x; same(x)}"),
+    ("let same = (x: [< #b(string) | #k]) => x\ntype r = {m: 'a. 'a => int}\nlet g = (x, z: string) => {m: _ => {let y = same(x); let a = switch y { | #b(n) => n | #k => z }; 1}}\n", "same(x)"),
+];
+
+/// The two programs of a row of [`GIVEN_BACK`], and the place of the refusal.
+fn given_back((before, call): (&str, &str)) -> [(String, Option<String>); 2] {
+    let open = format!("{before}let f = (x, z: string) => {{let y = {call}; let a = switch y {{ | #b(n) => n | #k => z }}; ");
+    let column = open.rsplit('\n').next().unwrap().rfind("#k =>").unwrap() + 1;
+    let place = format!("{}:{column}-{}", open.matches('\n').count() + 1, column + 1);
+    [(format!("{open}x}}"), None), (format!("{open}(x: [#b(string)])}}"), Some(place))]
+}
+
+
 /// OCaml's verdict, error and place, and today's types, with and without a
 /// variable for each type nothing is known of.
 fn as_ocaml(programs: &[(&str, Option<(ErrorKind, &str)>)]) {
@@ -825,6 +905,74 @@ fn as_ocaml(programs: &[(&str, Option<(ErrorKind, &str)>)]) {
 #[test]
 fn expressions_have_ocamls_verdict_and_todays_types() {
     as_ocaml(EXPRESSIONS);
+}
+
+#[test]
+fn an_instance_joins_the_variants_of_one_row() {
+    as_ocaml(JOINED);
+    for &row in GIVEN_BACK {
+        for (text, place) in given_back(row) {
+            as_ocaml(&[(&text, place.as_deref().map(|place| (ErrorKind::PatternTypeClash, place)))]);
+        }
+    }
+}
+
+/// The programs of `Checker::instance_partial` (CHECKER_REWRITE 8.14), whose types
+/// `partial_tests` compares with OCaml's text for today's checker.
+#[test]
+fn programs_of_the_partial_instance_have_todays_types() {
+    let mut worker = NewSide::new();
+    for (text, _) in super::partial_tests::PROGRAMS {
+        // A statement is an expression item of its own.
+        let text = text.replace("  k(x)\n", "  let _ = k(x)\n");
+        let today = old_values(&text);
+        for ways in WAYS {
+            assert_eq!(new_values(&mut worker, &text, ways), today, "{text}");
+        }
+    }
+}
+
+/// [`GIVEN_BACK`] for a scheme read from another unit, and of one that a second unit took
+/// from the first and published again.
+#[test]
+fn an_instance_joins_the_variants_of_a_published_row() {
+    let library = Library::new(&[
+        ("Far", "let same = (x: [< #b(string) | #k]) => x\nlet pair = (x: [< #b(string) | #k]) => (x, x)\nlet open_ = (x: [> #b(string)]) => x"),
+        ("Mid", "type b<'a> = {l: 'a}\nlet again = Far.same\nlet both = {l: Far.pair}\nlet made = x => Far.same(x)\nlet twice = x => Far.pair(Far.same(x))"),
+    ]);
+    let mut side = library.worker();
+    let calls = [
+        "Far.same(x)",
+        "{let (_, r) = Far.pair(x); r}",
+        "Mid.again(x)",
+        "{let (_, r) = Mid.both.l(x); r}",
+        "Mid.made(x)",
+        "{let (_, r) = Mid.twice(x); r}",
+        "Mid.again(Far.same(x))",
+    ];
+    for call in calls {
+        // The first use of a scheme, the second and the third.
+        let [(free, _), _] = given_back(("", call));
+        let again = free.replace("let f = ", "let g = ") + "\n";
+        for uses in 0..3 {
+            for (text, place) in given_back((&again.repeat(uses), call)) {
+                let today = old_values_in(&library.registry, &[], &text);
+                for ways in WAYS {
+                    assert_eq!(new_values(&mut side, &text, ways), today, "{text}");
+                }
+                assert_eq!(matches!(today, Verdict::Accepted(_)), place.is_none(), "{text}");
+            }
+        }
+    }
+    for text in [
+        "let f = x => (Far.open_(x), Far.open_(#z), x)",
+        "let f = x => (Mid.twice(x), Mid.twice(#k), x)",
+        "let f = Mid.again\nlet g = f\nlet h = (x, k) => k(g(x))",
+    ] {
+        let today = old_values_in(&library.registry, &[], text);
+        assert_eq!(new_values(&mut side, text, Ways::default()), today, "{text}");
+        assert!(matches!(today, Verdict::Accepted(_)), "{text}");
+    }
 }
 
 #[test]
@@ -880,7 +1028,7 @@ fn rows_of_other_units_have_todays_types() {
         "Far.opened((Far.w :> [> Far.c]))",
         "{let y = Far.same(#a(1)); Far.closed(y)}",
         "{let y = Far.same(x); let z = [y, #k]; Far.closed(z[0])}",
-        "{let g = Far.closed; g(#a(1)) == g(x)}",
+        "{let g = Far.closed; (g(#a(1)), g(x))}",
         "{let (g, h) = Far.pair; (g(x), h(x))}",
         "Far.two(#a(1))",
         "Far.closed(#b(1, 2))",
@@ -893,7 +1041,7 @@ fn rows_of_other_units_have_todays_types() {
     let declarations = [
         "type t = [Far.c | #q]\nlet f = (x: t) => switch x { | #...Far.c as y => (y: Far.c) | #q => #k }",
         "type t<'a> = [Far.p<'a> | #q('a)]\nlet f = (x: t<int>) => switch x { | #a(n) => n | #b(n, _) => n | #q(n) => n | #k => 1 }",
-        "let f = (x: Far.p<'a>, y: Far.p<int>) => (x === y, switch x { | #a(n) => n | _ => 1 })",
+        "let f = (x: Far.p<'a>, y: Far.p<int>) => ([x], [y], switch x { | #a(n) => n | _ => 1 })",
         "let f = (x: Far.r<[< #a(int) | #k]>) => Far.closed(x.s)",
         "let rec f = x => switch Far.same(x) { | #a(_) => f(#k) | #b(_) => f(x) | #k => 1 }",
     ];
@@ -974,7 +1122,7 @@ fn generated_matches_agree() {
     println!("{accepted} accepted, refused {refused:?}, {differ} differ");
     assert_eq!(differ, 0);
     // Most faults find a place, and nothing else is refused.
-    assert!(accepted * 2 > count && accepted * 5 < count * 4, "{accepted} accepted");
+    assert!(accepted * 5 > count * 2 && accepted * 5 < count * 4, "{accepted} accepted");
 }
 
 /// Leave the generated units in the directory `TC_UNITS`, with today's answer to
@@ -992,7 +1140,8 @@ fn write_matches_for_ocaml() {
         .filter(|path| path.extension().is_some_and(|extension| extension == "res"))
         .collect();
     if files.is_empty() {
-        for seed in 0..count {
+        let from = std::env::var("TC_FROM").map_or(0, |from| from.parse().unwrap());
+        for seed in from..from + count {
             let file = std::path::Path::new(&directory).join(format!("M{seed}.res"));
             std::fs::write(&file, generate(seed).items.text()).unwrap();
             files.push(file);

@@ -923,31 +923,31 @@ impl<'a> Walker<'a> {
         for at in field..field + count {
             #[cfg(test)]
             super::steps::tick();
-            let RowFieldRow { name, types, link, .. } = self.annot.c.extras.row_fields[at as usize];
-            let slot = home.b + link;
-            // The first type of the chain is the tag's own.
-            let payload = match types.len {
-                0 => Ty(NONE),
-                _ => self.annot.c.tag_at(slot).first,
-            };
+            let RowFieldRow { name, link, .. } = self.annot.c.extras.row_fields[at as usize];
             self.w.pats.tags.push(TagPattern {
                 name,
-                slot,
+                slot: home.b + link,
                 ty: expected,
                 loc,
             });
         }
         // The last tag is innermost, so it is made first.
         let mut whole = NONE;
-        for at in (first..first + count).rev() {
+        for at in (0..count).rev() {
             #[cfg(test)]
             super::steps::tick();
-            let payload = self.w.pats.tags[at as usize].payload;
-            let part = match payload.0 {
-                NONE => NONE,
-                _ => self.row(PatKind::Any, 0, NONE, NONE, 0, payload, NONE),
+            let types = self.annot.c.extras.row_fields[(field + at) as usize].types;
+            let entry = first + at;
+            let part = match types.len {
+                0 => NONE,
+                _ => {
+                    // The first type of the chain is the tag's own.
+                    let slot = self.w.pats.tags[entry as usize].slot;
+                    let argument = self.annot.c.tag_at(slot).first;
+                    self.row(PatKind::Any, 0, NONE, NONE, 0, argument, NONE)
+                }
             };
-            let tag = self.tagged_row(at, part, expected, NONE);
+            let tag = self.tagged_row(entry, part, expected, NONE);
             whole = match whole {
                 NONE => tag,
                 below => self.either(tag, below, 0, expected, NONE),

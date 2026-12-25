@@ -261,9 +261,116 @@ impl Maker {
         Of::Row(self.some_tags(most))
     }
 
+    /// A value of the type `ty`.
+    fn value(&mut self, ty: &Of) -> String {
+        match ty {
+            Of::Int => "1".into(),
+            Of::Text => "\"\"".into(),
+            Of::Pair(left, right) => format!("({}, {})", self.value(left), self.value(right)),
+            Of::Option(_) if self.one_in(2) => "None".into(),
+            Of::Option(of) => format!("Some({})", self.value(of)),
+            Of::Array(of) => format!("[{}]", self.value(of)),
+            Of::Row(tags) => {
+                let tag = tags[self.pick(tags.len())];
+                match self.payloads[tag].clone() {
+                    None => tag_name(tag),
+                    Some(ty) => format!("{}({})", tag_name(tag), self.value(&ty)),
+                }
+            }
+        }
+    }
+
+    /// A function that gives its own parameter back, alone or inside another
+    /// type, and uses of it at two or three types: a match of the result, then the
+    /// parameter given to a type of its own. An instance ties the two only when
+    /// it copies the variants of one row variable once (compiler/ml/
+    /// ctype.ml:806-812).
+    fn given_back(&mut self, name: &str) -> Tree {
+        let own = self.name("own");
+        let row = self.pick(self.rows.len());
+        let declared = self.rows[row].clone();
+        // The row of the parameter: some of the tags declared, or all and more.
+        let least = declared[self.pick(declared.len())];
+        let mut most = declared.clone();
+        for tag in self.some_tags(2) {
+            if !most.contains(&tag) {
+                most.push(tag);
+            }
+        }
+        if most.len() > 1 && self.wrong(Fault::Narrowed) {
+            most.remove(0);
+        }
+        let (parameter, first) = match self.pick(4) {
+            0 => (format!("(x: [> {}])", self.tags_of(&[least])), None),
+            1 => {
+                let ty = Of::Row(most.clone());
+                ("x".to_string(), Some(self.switch("x", &ty)))
+            }
+            2 if most.contains(&least) => {
+                (format!("(x: [< {} > {}])", self.tags_of(&most), tag_name(least)), None)
+            }
+            _ => (format!("(x: [< {}])", self.tags_of(&most)), None),
+        };
+        // What it gives, how a use calls it, and how the use reads the result.
+        let (parameters, gives, call, read) = match self.pick(7) {
+            0 | 1 => ("", "x", "", ""),
+            2 => ("", "(x, x)", "", "(_, y)"),
+            3 => ("", "(x, 1, x)", "", "(y, _, _)"),
+            4 => ("", "{l: x, r: x}", "", "{r: y}"),
+            5 => (", k", "{let _ = k(x); x}", ", u", ""),
+            _ => (", k", "k(x)", ", v => v", ""),
+        };
+        let local = self.one_in(3);
+        let mut parts = Vec::new();
+        let before = first.into_iter().collect::<Vec<_>>();
+        let (open, close) = match before.is_empty() {
+            true => (format!("let {own} = ({parameter}{parameters}) => "), gives.to_string()),
+            false => (
+                format!("let {own} = ({parameter}{parameters}) => {{ let _ = "),
+                format!("; {gives} }}"),
+            ),
+        };
+        let end = if local { "; " } else { "\n" };
+        parts.push(tree(Sort::Part, open, "", close + end, before.len(), before));
+        if !local {
+            parts.push(leaf(Sort::Part, format!("let {name} = (x0, x1, x2) => {{ ")));
+        }
+        let uses = 1 + self.pick(3);
+        let mut given = Vec::new();
+        for at in 0..uses {
+            let matched = Of::Row(match self.one_in(3) {
+                true => most.clone(),
+                false => declared.clone(),
+            });
+            let argument = match self.one_in(5) {
+                true => {
+                    let value = self.value(&Of::Row(vec![least]));
+                    parts.push(leaf(Sort::Part, format!("let x{at} = {value}; ")));
+                    given.push(format!("x{at}"));
+                    format!("x{at}")
+                }
+                false => {
+                    given.push(format!("{{s{row}: x{at}}}"));
+                    format!("x{at}")
+                }
+            };
+            let bound = if read.is_empty() { "y" } else { read };
+            let body = self.switch("y", &matched);
+            let open = format!("let {bound} = {own}({argument}{call}); let _ = ");
+            parts.push(tree(Sort::Part, open, "", "; ", 1, vec![body]));
+        }
+        let all = given.join(", ");
+        parts.push(leaf(Sort::Part, format!("({all}, 1) }}")));
+        let open = match local {
+            true => format!("let {name} = (x0, x1, x2) => {{ "),
+            false => String::new(),
+        };
+        tree(Sort::Part, open, "", "", parts.len(), parts)
+    }
+
     fn item(&mut self) -> Tree {
         let name = self.name("f");
-        match self.pick(8) {
+        match self.pick(12) {
             // A value of a declared type.
             0 => {
                 let row = self.pick(self.rows.len());
@@ -325,6 +432,7 @@ impl Maker {
                 let body = self.switch("(x, y)", &ty);
                 tree(Sort::Part, format!("let {name} = (x, y) => "), "", "", 1, vec![body])
             }
+            8.. => self.given_back(&name),
             _ => {
                 let ty = match self.one_in(3) {
                     true => Of::Option(Box::new(self.row(4))),
@@ -363,7 +471,7 @@ pub(crate) fn generate(seed: u64) -> Case {
         maker.payloads.push(payload);
     }
     // `g` is a condition, `u` uses a value of any type.
-    let mut items = vec![leaf(Sort::Part, "let g = () => true\nlet u = _ => 1")];
+    let mut items = vec![leaf(Sort::Part, "type two<'a> = {l: 'a, r: 'a}\nlet g = () => true\nlet u = _ => 1")];
     for at in 0..1 + maker.pick(3) {
         let tags = maker.some_tags(4);
         items.push(leaf(

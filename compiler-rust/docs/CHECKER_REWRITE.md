@@ -10557,9 +10557,15 @@ second variant over the row variable becomes a link to the first copy
 (806-812). Slot 0 of the copied variant is its row variable. The queue meets
 the first of two such variants breadth first and OCaml depth first: with the
 same references, which is how a copy makes such a pair, the answer is one.
-Programs make pairs: `(x: [< #A | #B]) => (x, x)`. OPEN: `duplicate_type`,
-`Checker::copy` and a template's instance do not merge a pair over a GENERIC
-row variable (subst.ml:183-189, ctype.ml:803-812).
+Programs make pairs: `(x: [< #A | #B]) => (x, x)`. `Checker::copy`, every other
+copy session and `duplicate_type` merge a pair too (subst.ml:183-189,
+ctype.ml:803-812), in `Checker::copy_refs`; `instance_poly` does not, as `copy_sep`
+(ctype.ml:1030). Without it the uses of
+`let same = (x: [< #b(string) | #k]) => x` lose the tie between the parameter and
+the result, and `let y = same(x)`, a match of `y` that returns `n` for `#b(n)` and
+`z` for `#k`, then `(x: [#b(string)])` is a wrong accept. A scheme with an open
+row, or with a tag that may be absent, never becomes a template: its captured form is dropped (`copies_rows`,
+`use_scheme`), and each use is a copy.
 
 *Freeness* costs one load of `Extras::univars` when the unit has no universal
 variable. Otherwise the first question of a call runs `mark_holders` over the
