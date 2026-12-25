@@ -381,9 +381,11 @@ pub(crate) enum Op {
     /// 1 of the second field) at the current level: an open row whose one
     /// field is `Reither (_, _, true, ref None)`, with the operand as its
     /// argument when bit 2 is set. With bit 3 the row is over the row
-    /// variable of the operand, when that is a variant: two variants with
-    /// one row variable. [`PARTIAL`].
+    /// variable of the operand, when that is a variant with one: two variants
+    /// with one row variable. [`PARTIAL`].
     Tag(u16, u8),
+    /// The operand is a new variable from here on. [`PARTIAL`].
+    Forget(u16),
 }
 
 /// A deliberately wrong new side, for the tests that prove the harness sees
@@ -1134,7 +1136,9 @@ pub(crate) fn operations(rng: &mut Rng, plan: impl Into<Plan>, values: usize) ->
                 // Two variants over one row variable, copied together by
                 // each of the copies, and a tag given to the first of the
                 // two in the copy: OCaml's copy has one variant, so the
-                // other has the tag too (section 8.14). The case ends there.
+                // other has the tag too (section 8.14). The case ends there,
+                // without the sources, which nothing but a copy reads and
+                // of which `Checker::merge_row_pairs` makes one variant.
                 9 | 10 => {
                     let mut end = vec![Op::BeginDef, Op::Instance(value)];
                     let part = next + 1;
@@ -1159,6 +1163,8 @@ pub(crate) fn operations(rng: &mut Rng, plan: impl Into<Plan>, values: usize) ->
                                 Op::Child(copied + 1, 0),
                                 Op::Tag(a, rng.below(8) as u8),
                                 Op::Unify(copied + 2, copied + 3),
+                                Op::Forget(part + 1),
+                                Op::Forget(source),
                             ]);
                         }
                     }
@@ -1763,7 +1769,12 @@ fn run_old_until(program: &Program, plan: Plan, ops: &[Op], cut: &mut Option<usi
                 let operand = operands[operand as usize];
                 let row_more = match *ctx.get_desc(ctx.repr(operand)) {
                     TypeDesc::Tvariant(row) if flags & 8 != 0 => {
-                        ctx.repr(crate::types::btype::row_more(ctx, &ctx.row_desc(row)))
+                        let more = ctx.repr(crate::types::btype::row_more(ctx, &ctx.row_desc(row)));
+                        if matches!(&*ctx.get_desc(more), TypeDesc::Tvar(..)) {
+                            more
+                        } else {
+                            ctx.new_var(None)
+                        }
                     }
                     _ => ctx.new_var(None),
                 };
@@ -1845,6 +1856,7 @@ fn run_old_until(program: &Program, plan: Plan, ops: &[Op], cut: &mut Option<usi
             }
             Op::Cleanup => ctx.clear_abbrev_memos(),
             Op::Var => operands.push(ctx.new_var(None)),
+            Op::Forget(operand) => operands[operand as usize] = ctx.new_var(None),
             Op::Tuple(left, right) => operands
                 .push(ctx.new_tuple(vec![operands[left as usize], operands[right as usize]])),
             Op::Child(operand, n) => {
@@ -2663,9 +2675,12 @@ impl New {
                 let c = &mut self.checker;
                 let root = c.g.repr(operand);
                 let node = c.g.nodes[root.0 as usize];
-                let more = if flags & 8 != 0 && c.is_variant(node) {
+                let end = (flags & 8 != 0 && c.is_variant(node)).then(|| c.end_of_row(node).2);
+                let more = if let Some(end) = end
+                    && c.g.nodes[end.0 as usize].tag() == VAR
+                {
                     c.extras.row_pairs = true;
-                    c.end_of_row(node).2
+                    end
                 } else {
                     let level = c.g.level;
                     c.g.push(Node { head: super::graph::VAR, level, a: NONE, b: 0 })
@@ -2750,6 +2765,15 @@ impl New {
                 self.operands.push(ty);
             }
             Op::Cleanup => self.checker.cleanup_abbrev(),
+            Op::Forget(operand) => {
+                let level = self.checker.g.level;
+                self.operands[operand as usize] = self.checker.g.push(Node {
+                    head: VAR,
+                    level,
+                    a: NONE,
+                    b: 0,
+                });
+            }
             Op::Var => {
                 let serial = self.checker.g.nodes.len() as u32;
                 let level = self.checker.g.level;

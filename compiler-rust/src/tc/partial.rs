@@ -99,7 +99,7 @@ impl Checker {
     /// generic node is reached by copies alone, and each makes one of the two.
     /// So the copies that follow need no rule for it.
     ///
-    /// Only variants that are generic, over a generic row variable; with
+    /// Only variants that are generic, whatever their row variable is; with
     /// `every` all, for `Subst`, inside a speculation the caller restores.
     /// A pair over a constructor (`M.t#row`) or `Tnil` is left: such a row
     /// gains no tag, and its fields are its type's.
@@ -112,8 +112,8 @@ impl Checker {
     ///
     /// Cost: one load when the unit has no pair ([`Extras::row_pairs`]),
     /// which holds until a variant is copied beside its source or unified in
-    /// pattern mode. Otherwise one step a node the copy reaches and at most
-    /// two a node of a chain.
+    /// pattern mode. Otherwise one step a child of each node the copy reaches,
+    /// met before or not, and at most two a node of a chain.
     ///
     /// [`Extras::row_pairs`]: super::rows::Extras::row_pairs
     #[inline]
@@ -131,17 +131,17 @@ impl Checker {
         self.g.copy_begin();
         self.g.work.extend_from_slice(roots);
         while let Some(next) = self.g.work.pop() {
+            #[cfg(test)]
+            super::steps::tick();
             let next = self.g.repr(next);
             let node = self.g.nodes[next.0 as usize];
             if self.marks[next.0 as usize] == seen || (node.level != GENERIC && !every) {
                 continue;
             }
             self.marks[next.0 as usize] = seen;
-            #[cfg(test)]
-            super::steps::tick();
             if self.is_variant(node)
                 && self.claimed_row(next).is_none()
-                && let Some(first) = self.claim_row(next, node, every)
+                && let Some(first) = self.claim_row(next, node)
             {
                 self.g.write(next, super::expand::link_node(node, first));
                 continue;
@@ -163,7 +163,7 @@ impl Checker {
     /// The first variant over the row variable that ends variant `ty`, whose
     /// descriptor is `node`, or `None` after `ty` claimed it. One step a node
     /// of the chain up to a claimed one, and one more a node claimed.
-    fn claim_row(&mut self, ty: Ty, node: Node, every: bool) -> Option<Ty> {
+    fn claim_row(&mut self, ty: Ty, node: Node) -> Option<Ty> {
         let mut current = node;
         let owner = loop {
             let (more, below) = self.next_row(current);
@@ -178,7 +178,7 @@ impl Checker {
                 break owner;
             }
             if !self.is_variant(below) {
-                let shared = (below.tag() == VAR || self.is_univar(more)) && (below.level == GENERIC || every);
+                let shared = below.tag() == VAR || self.is_univar(more);
                 break if shared { ty } else { Ty(super::graph::NONE) };
             }
             #[cfg(test)]

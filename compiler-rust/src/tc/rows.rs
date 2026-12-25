@@ -6165,8 +6165,15 @@ mod tests {
             assert_eq!((reference(&c, copied, k), c.g.nodes[end.0 as usize].level), (end, 1));
             assert_eq!(holders(&c, end), 2);
         }
-        // Shared `more`, opened source: the chain nodes are copied.
-        assert_eq!(super::super::steps::scope(|| copied = c.copy(ty)), 2 * 10_001 + 10_000);
+        // Shared `more`, opened source: the chain nodes are copied. The unit
+        // has two variants over one row variable by now, so the walk of
+        // `merge_row_pairs` is made too: a step a child of the variant and of
+        // each chain node.
+        let pairs = 4 * 10_001;
+        assert_eq!(
+            super::super::steps::scope(|| copied = c.copy(ty)),
+            2 * 10_001 + 10_000 + pairs
+        );
         for k in [0, 9_999] {
             let end = reference(&c, ty, k);
             assert_eq!((reference(&c, copied, k), holders(&c, end)), (end, 3));

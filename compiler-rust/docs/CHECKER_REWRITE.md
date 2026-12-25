@@ -10570,8 +10570,8 @@ session of `instance_poly` and the capture of a scheme (`use_scheme`): it makes
 the second variant a link to the first in the source, through the trail. A
 generic node is reached by copies alone and each makes one of the two, so the
 link changes no type that is used, and the copies need no rule of their own. A
-template therefore holds no pair. Pairs over a row variable that is not generic
-share their references and stay. A pair over a constructor or `Tnil` gains no
+template therefore holds no pair. The row variable need not be generic: OCaml
+marks it whatever its level is (854-866). A pair over a constructor or `Tnil` gains no
 tag and stays too.
 
 The walk runs once `Extras::row_pairs` is set, which happens where a copy keeps
@@ -10608,7 +10608,7 @@ is allocated a node. Steps at 1,000 and at 10,000
 | the same, not generic | 10,003 / 100,003 | 10,002 / 100,002 | 3,001 / 30,001 |
 | an open object of n fields | 4,003 / 40,003 | 8,008 / 80,008 | 2,003 / 20,003 |
 | a chain of n rows | 3,001 / 30,001 | 3,006 / 30,006 | 2,003 / 20,003 |
-| n rows into one chain of n rows | - | - | 5,003 / 50,003 |
+| n rows into one chain of n rows | 4,004 / 40,004 | not driven | 5,003 / 50,003 |
 
 `Checker::copy`, `copy_in` and `instance` have the bodies they had, and
 `the_plain_copies_take_the_steps_they_took` holds seven shapes to the counts
@@ -10623,8 +10623,12 @@ now takes any (its doc comment names the three places).
 
 **The judge.** `generated_schemes_agree_with_todays_checker`: 17,000 generated
 cases of four plans, equal up to renaming with the sharing of nodes, cells and
-references, and levels. All agree but one seed, where a UNIFICATION of the
-case differs and today's checker departs from OCaml (`OLD_DIFFERS`). How often
+references, and levels. All agree but three seeds (`DIFFERS` in
+`partial_tests.rs`, each with its reason). In one of them the copy keeps two
+variants over one row variable: `Checker::copy_refs` notes no pair for a row
+without a field that shares a reference. Such a row holds present tags only, so
+the two cannot disagree and only the node count differs; to note the pair would
+start merge walks for nothing. How often
 each arm was taken:
 
 | Arm | Times |
