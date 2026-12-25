@@ -266,7 +266,7 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
         ("type t = {\"x\": int}\nexternal x: t = \"x\"", Object),
         ("type t = int\nlet f = (x: t) => (x :> int)", Coercion),
         (
-            "type s = A | B\ntype t = | ...s | C\nlet f = (x: s) => switch x { | ...s => 1 }",
+            "type s = A | B\nlet f = (x: s) => switch x { | ...s => 1 }",
             PatternSpread,
         ),
         (
