@@ -1,0 +1,18 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/inclusion_private_closed_row_extra_tag.res[0m:[2m4:5-6:1[0m
+
+  2 [2m│[0m module M: {
+  3 [2m│[0m   type t = private [< #a | #b > #a]
+  [1;31m4[0m [2m│[0m } = [1;31m{[0m
+  [1;31m5[0m [2m│[0m [1;31m  type t = [#a | #b | #c][0m
+  [1;31m6[0m [2m│[0m [1;31m}[0m
+  7 [2m│[0m 
+
+  Signature mismatch:
+  
+  Actual declaration ([36m/.../fixtures/inclusion_private_closed_row_extra_tag.res[0m:[2m5:3-25[0m):
+    type t = [#a | #b | #c]
+  
+  Expected declaration ([36m/.../fixtures/inclusion_private_closed_row_extra_tag.res[0m:[2m3:3-35[0m):
+    type t = private [< #a | #b]
