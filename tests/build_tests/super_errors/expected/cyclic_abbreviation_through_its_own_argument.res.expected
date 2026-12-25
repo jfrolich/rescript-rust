@@ -1,0 +1,12 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/cyclic_abbreviation_through_its_own_argument.res[0m:[2m3:1-39[0m
+
+  1 [2m│[0m // The body of `t0` is copied with a memo of its own: both `t0` in it ar
+    [2m│[0m e the
+  2 [2m│[0m // same type, so the group is cyclic at `t0`.
+  [1;31m3[0m [2m│[0m [1;31mtype rec t0 = t1<t1<t0, t0>, array<t0>>[0m
+  4 [2m│[0m and t1<'a, 'b> = option<t0> constraint 'a = 'b
+  5 [2m│[0m 
+
+  The type abbreviation t0 is cyclic

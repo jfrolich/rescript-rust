@@ -277,7 +277,7 @@ fn jm11_a_variant_gives_its_name_and_payload() {
 #[test]
 fn jm12_a_template_is_that_of_the_rule_in_use() {
     let texts = ["", "a", "`", "${", "\\", "é💚", "\n", "$", "{x}"];
-    let operands = [Str(""), Str("a"), Str("`"), Str("$"), Str("{"), Str("\\"), Str("é💚"), Template("t"), Template(""), v(1), effect(), Int(1), Undefined(true)];
+    let operands = [Str(""), Str("a"), Str("`"), Str("$"), Str("{"), Str("\\"), Str("é💚"), Template("t"), Template(""), Template("a\\nb"), v(1), effect(), Int(1), Undefined(true)];
     let mut merged = [0; 2];
     let mut check = |segments: &[&str], values: &[T]| {
         let segments: Vec<TemplateSegment> = segments.iter().map(|text| template_from_semantic(text)).collect();

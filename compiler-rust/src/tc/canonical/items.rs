@@ -157,10 +157,11 @@ pub(super) struct Items<'g, 's> {
     work: Vec<PrintTask>,
     text: String,
     path_work: Vec<PathStep>,
+    path_names: super::Names,
 }
 
 impl<'g, 's> Items<'g, 's> {
-    pub fn new(g: &'g mut Graph<'s>, out: String) -> Self {
+    pub fn new(g: &'g mut Graph<'s>, out: String, path_names: super::Names) -> Self {
         let unit_name = g.v.p.unit.map_or(NONE, |unit| unit.name);
         // Stamps are sparse and renamed rows can share a stamp. Sort once,
         // then all lexical-scope lookups use dense identifier indices.
@@ -203,6 +204,7 @@ impl<'g, 's> Items<'g, 's> {
             work: Vec::new(),
             text: String::new(),
             path_work: Vec::new(),
+            path_names,
         }
     }
 
@@ -680,7 +682,12 @@ impl<'g, 's> Items<'g, 's> {
                 }
                 PathStep::Any(p, trim) => match self.path_root(p) {
                     PathRoot::Unit => {}
-                    PathRoot::Own => work.push(PathStep::Own(p, trim)),
+                    PathRoot::Own => {
+                        if self.path_names == super::Names::Exact {
+                            out.push('^');
+                        }
+                        work.push(PathStep::Own(p, trim));
+                    }
                     PathRoot::Other => work.push(PathStep::Other(p, trim)),
                 },
                 PathStep::Own(p, trim) => match v.path(p) {
@@ -710,7 +717,7 @@ impl<'g, 's> Items<'g, 's> {
                         name,
                         position,
                     } => {
-                        if position != NOPOS {
+                        if position != NOPOS && self.path_names == super::Names::Canonical {
                             work.push(PathStep::Position(position));
                         }
                         work.push(PathStep::Name(name, trim));
