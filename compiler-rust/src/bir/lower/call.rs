@@ -202,6 +202,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             let made = self.arena.new_var_id(self.source.vars.name(var), self.source.vars.order(var));
             assert_eq!(made, var);
             self.arena.vars.flags[i] = self.source.vars.flags[i];
+            self.arena.vars.j_origin[i] = self.source.vars.origin(var);
         }
         for &id in &self.inline_globals[self.arena.pools.j_modules.len()..] {
             self.arena.pools.j_modules.push(crate::js_ir::ModuleId { id, kind: crate::js_ir::Kind::Ml, dynamic_import: false });

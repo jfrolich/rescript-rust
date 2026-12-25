@@ -705,6 +705,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             let made = arena.new_var_id(input.arena.vars.name(var), input.arena.vars.order(var));
             assert_eq!(made, var);
             arena.vars.flags[i] = input.arena.vars.flags[i];
+            arena.vars.j_origin[i] = input.arena.vars.origin(var);
             // A variable of the input that is a JavaScript global has the
             // flag from here on, as one the lowering makes has it where it
             // is made: a reference to it is one the external-shadow
