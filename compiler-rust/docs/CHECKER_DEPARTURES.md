@@ -29867,19 +29867,9 @@ Fixed, each with a fixture whose expected output is the OCaml compiler's:
 ## G — recursive type groups
 
 Found while the checks of a group were built in the new checker
-(CHECKER_REWRITE 10.16); the programs are in `src/tc/r5a6_tests.rs`. Both are
-errors of today's checker, which refuses what OCaml accepts.
+(CHECKER_REWRITE 10.16); the programs are in `src/tc/r5a6_tests.rs`. They
+were errors of today's checker.
 
-- **G-1, open.** "This type t should be an instance of type s = int":
-
-  ```rescript
-  type un<'a, 'b> = ('a as 'b)
-  type s = int
-  type rec t = un<s, t>
-  ```
-
-  OCaml accepts it, and refuses `un<t, s>` as cyclic. So does the new
-  checker.
 - **G-2, fixed.** "In the definition of t, type t<i<'a>> should be t<'a>":
 
   ```rescript
@@ -29893,27 +29883,6 @@ errors of today's checker, which refuses what OCaml accepts.
   calls `ctype::equal` now. Fixtures
   `super_errors/fixtures/recursive_use_equal_after_expansion_accepted.res`,
   `recursive_use_differs_after_expansion.res`.
-- **G-4, open.** A member of the group as the argument of an earlier
-  constrained type:
-
-  ```rescript
-  type box<'a> = {v: 'a} constraint 'a = array<'b>
-  type rec a = box<b> and b = array<int>
-  ```
-
-  OCaml accepts it: the use is an instance once the group is closed. Today's
-  checker refuses it, also as the type of a field and when `box` is declared
-  in a module or in another unit. The new checker accepts it
-  (`constrained_types_of_another_unit`).
-- **G-6, open.** A constraint that is a use of its own type, after another:
-
-  ```rescript
-  type rec t0<'p0> = 'p0 constraint 'p0 = int constraint 'p0 = t0<'x0>
-  ```
-
-  OCaml accepts it, as does the new checker; today's checker refuses it. The
-  oracle counts such units with those of G-1 (`Tally::tied`).
-
 - **G-7, fixed.** A variable of the body that only a constraint on the
   declaration's own type names, `type rec t0<'a> = array<'x> constraint 'a =
   t0<'x>`, was accepted. OCaml: "In this definition, a type variable cannot be

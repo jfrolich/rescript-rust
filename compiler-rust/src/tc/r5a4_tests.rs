@@ -32,7 +32,6 @@ fn generated_records_agree_with_todays_checker() {
             accepted: 428,
             refused: 321,
             refused_later: 0,
-            tied: 0,
             shared: 0,
             spelled: 0,
             declined: 51,
@@ -62,7 +61,6 @@ fn an_abbreviation_and_a_record_that_name_each_other() {
             accepted: 170,
             refused: 297,
             refused_later: 0,
-            tied: 0,
             shared: 0,
             spelled: 0,
             declined: 33,
@@ -313,14 +311,6 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
     ),
 ];
 
-/// The programs of [`PROGRAMS`] that OCaml accepts and today's checker
-/// refuses: it unifies no stub (`r5a3_tests::old_differs_from_ocaml`).
-const OLD_DIFFERS_FROM_OCAML: &[&str] = &[
-    "type rec a = {x: (int as 'x, b as 'x)} and b = int",
-    "type rec a<'p> = {x: (list<'p> as 'x), y: (b<'p> as 'x)} and b<'q> = list<'q>",
-    "type rec b<'q> = array<'q> and a<'p> = {x: (b<int> as 'x, array<int> as 'x)}",
-];
-
 /// One line a declaration of a canonical signature: `parameters | manifest`,
 /// or the members in braces.
 pub(super) fn compact(signature: &str) -> Vec<String> {
@@ -363,10 +353,9 @@ pub(super) fn compact(signature: &str) -> Vec<String> {
 
 /// Every program of `programs` gets OCaml's answer from the new checker,
 /// alone on a new worker and in turn on one worker; today's checker gives
-/// the same, but for the programs of `old_differs`, where it gives the other.
-pub(super) fn answers(programs: &[(&str, Ocaml)], old_differs: &[&str]) {
+/// the same.
+pub(super) fn answers(programs: &[(&str, Ocaml)]) {
     let mut worker = NewSide::new();
-    let mut differ = 0;
     for (text, ocaml) in programs {
         let new = worker.judge(text);
         assert_eq!(new, NewSide::new().judge(text), "{text}");
@@ -374,31 +363,23 @@ pub(super) fn answers(programs: &[(&str, Ocaml)], old_differs: &[&str]) {
         match (ocaml, &new) {
             (Accepts(lines), Verdict::Accepted(signature)) => {
                 assert_eq!(compact(signature), *lines, "{text}");
-                if old_differs.contains(text) {
-                    differ += 1;
-                    assert_eq!(old, Verdict::Rejected, "{text}");
-                } else {
-                    assert_eq!(
-                        agree(STAGE, Refusals::OfTheSlice, &old, &new),
-                        Agreement::Same,
-                        "{text}"
-                    );
-                }
+                assert_eq!(
+                    agree(STAGE, Refusals::OfTheSlice, &old, &new),
+                    Agreement::Same,
+                    "{text}"
+                );
             }
             (Refuses, Verdict::Rejected) => {
-                let accepted = matches!(old, Verdict::Accepted(_));
-                assert_eq!(accepted, old_differs.contains(text), "{text}");
-                differ += usize::from(accepted);
+                assert_eq!(old, Verdict::Rejected, "{text}");
             }
             (_, new) => panic!("{text}: {new:?}"),
         }
     }
-    assert_eq!(differ, old_differs.len());
 }
 
 #[test]
 fn fixed_programs_have_ocamls_answers() {
-    answers(PROGRAMS, OLD_DIFFERS_FROM_OCAML);
+    answers(PROGRAMS);
 }
 
 /// What declines, each with its own reason (CHECKER_REWRITE 10.5), in a

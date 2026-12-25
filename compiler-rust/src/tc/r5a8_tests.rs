@@ -550,11 +550,10 @@ fn generated_constraints_agree_with_todays_checker() {
     assert_eq!(
         tally,
         Tally {
-            accepted: 1976,
+            accepted: 1980,
             refused: 3014,
             refused_later: 0,
-            tied: 3,
-            shared: 1,
+            shared: 0,
             spelled: 6,
             declined: 0,
             mutual: 54,

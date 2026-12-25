@@ -2439,16 +2439,19 @@ pub(crate) fn occur_check(
                     return direct;
                 };
                 // `try_expand_head try_expand_once env ty`, then retry.
+                // To the end of the head, not one step: an expansion on the
+                // way may have linked `ty0` (`(int as 'a)` with this type
+                // for `'a`), and the caller links it anew. Reading the head
+                // while the first link stands makes the memorized
+                // expansions point past `ty0` (`repr`).
                 let expanded = match env {
-                    Some(env) => {
-                        try_expand_once(ctx, env, ty, Clash::Keep).map_err(OccurStop::Clash)?
-                    }
-                    None => None,
+                    Some(env) => expand_head_unif(ctx, env, ty).map_err(OccurStop::Clash)?,
+                    None => ty,
                 };
-                match expanded {
-                    Some(expanded) => occur_rec(ctx, env, allow_recursive, visited, ty0, expanded),
-                    None => Err(OccurStop::Occur),
+                if expanded == ty {
+                    return Err(OccurStop::Occur);
                 }
+                occur_rec(ctx, env, allow_recursive, visited, ty0, expanded)
             }
             TypeDesc::Tobject { .. } | TypeDesc::Tvariant(_) => Ok(()),
             _ => {
@@ -9378,9 +9381,14 @@ fn unify_types(
     // Match OCaml update-level behavior before structural matching.
     if let Some(env) = state.env() {
         // `unify2` (ctype.ml:2276-2286) expands both heads before it lowers
-        // them. It shows only where instances are traced: the expansion puts
-        // an abbreviation in its instance set, so the lowering refuses the
-        // type itself, which the error then names, and not its expansion.
+        // them. It shows in two places. Where instances are traced, the
+        // expansion puts an abbreviation in its instance set, so the lowering
+        // refuses the type itself, which the error then names, and not its
+        // expansion. And a generic type can hold the parameters of the
+        // declaration it is expanded with (`check_constraints_rec` matches
+        // the types of a declaration, not copies): lowered first, they are no
+        // longer copied by the expansion, which unifies them with their own
+        // arguments.
         // A variable gets to `unify2` only against a constructor it occurs in
         // (2239-2240).
         let reaches_unify2 = |ty, other| match &*ctx.borrow_desc(ty) {
@@ -9389,7 +9397,9 @@ fn unify_types(
             }
             _ => true,
         };
-        let (head1, head2) = if expands_gadt_instances(ctx, env) && reaches_unify2(t1, t2) && reaches_unify2(t2, t1) {
+        let generic = |ty| ctx.get_level(ty) == GENERIC_LEVEL;
+        let expands_first = generic(t1) || generic(t2) || expands_gadt_instances(ctx, env);
+        let (head1, head2) = if expands_first && reaches_unify2(t1, t2) && reaches_unify2(t2, t1) {
             expand_heads_unif(ctx, env, t1, t2)?
         } else {
             (t1, t2)
@@ -15390,29 +15400,17 @@ pub(crate) fn copy_type_cached(
                     let abbrevs = ctx.current_abbreviations();
                     let lookup_abbrevs = proper_abbrevs(ctx, &path, ctx.type_list(args), abbrevs);
 
-                    // OCaml compiler/ml/ctype.ml:761-763: a memoized
-                    // expansion of `p` (`find_repr p !abbrevs`) is linked to
-                    // whenever it is not the stub being built. The memo's
-                    // lifetime is governed by its clearing points
-                    // (`generalize*`, `check_abbrev_env`, `cleanup_abbrev`).
+                    // `find_repr p !abbrevs` (ctype.ml:781-786): the type
+                    // whose expansion is memorized is linked to, not copied,
+                    // also when it is `ty` or another node of its own body:
+                    // OCaml's `repr ty != t` does not follow the `Tsubst` of
+                    // a visited node. The memo's lifetime is governed by its
+                    // clearing points (`generalize*`, `check_abbrev_env`,
+                    // `cleanup_abbrev`).
                     if let Some(found_ty) = ctx.find_abbrev_repr(lookup_abbrevs, &path) {
-                        let found_source = ctx.repr(found_ty);
-                        // OCaml copy() mutates source nodes to Tsubst stubs while
-                        // copying, so find_repr observes the copied representative.
-                        // Rust keeps source nodes immutable during copy, so we must
-                        // project through the local copy cache to recover the same
-                        // representative.
-                        let found_repr = cache
-                            .nodes
-                            .get(found_ty)
-                            .copied()
-                            .or_else(|| cache.nodes.get(found_source).copied())
-                            .unwrap_or(found_ty);
-                        if found_repr != placeholder {
-                            cache.nodes.insert(ty, found_repr);
-                            ctx.set_desc(placeholder, TypeDesc::Tlink(found_repr));
-                            return found_repr;
-                        }
+                        cache.nodes.insert(ty, found_ty);
+                        ctx.set_desc(placeholder, TypeDesc::Tlink(found_ty));
+                        return found_ty;
                     }
 
                     let args_copy: super::type_expr::TypeRefList = ctx.new_type_list_from(
