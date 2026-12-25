@@ -2619,7 +2619,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         } else {
             (ParserMutableFlag::Immutable, Mutable::Immutable)
         };
-        let slot = self.translate_extension_path_raw(env, path, loc);
+        let slot = self.translate_extension_path_raw(env, path);
         self.b.prim(
             Primitive::Pmakeblock(TagInfo::RecordExt { fields: Vec::new(), mutable_flag }, mutable),
             &[slot],
