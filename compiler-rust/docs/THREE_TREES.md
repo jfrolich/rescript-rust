@@ -9512,7 +9512,7 @@ compiler from the source shown; `ext` and `later` are externals.
    drops them or splits a record into its fields, it is OCaml's. A function
    declared twice so is not inlined, as in OCaml, which counts the uses of both;
    inlined, both would declare its parameters in the one scope
-   (`tests/tests/src/untagged_default_scope_test.res`,
+   (`tests/build_tests/untagged_default_scope`,
    `tests/js_output_parity/fixtures/branch_blocks.res`).
 
    ```rescript

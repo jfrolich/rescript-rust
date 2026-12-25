@@ -1,9 +1,6 @@
 // The default action of an unboxed variant is printed in two clauses of one
 // `switch`. OCaml declares its `match` twice in that scope, so the module did
 // not load.
-open Mocha
-open Test_utils
-
 @unboxed type value = N(int) | T(string) | B(bool) | D(Date.t) | A(array<int>)
 
 exception IsDate
@@ -112,38 +109,3 @@ let captured = (x, n): int =>
       n
     }
   }
-
-describe(__MODULE__, () => {
-  test("the default action stands in two clauses", () => {
-    eq(__LOC__, 2, classify(T("a"), () => N(1)))
-    eq(__LOC__, 4, classify(N(1), () => T("a")))
-    eq(__LOC__, 5, classify(B(true), () => N(1)))
-    eq(__LOC__, 6, classify(A([]), () => A([])))
-    eq(
-      __LOC__,
-      "date",
-      switch classify(D(Date.make()), () => N(1)) {
-      | _ => "none"
-      | exception IsDate => "date"
-      },
-    )
-  })
-  test("its variables are assigned, captured and recursive", () => {
-    eq(__LOC__, (2, 14, 14), (count(T("a"), 10), count(N(1), 10), count(A([]), 10)))
-    eq(__LOC__, (2, 8, 8), (sum(T("a"), 3), sum(N(1), 3), sum(A([]), 3)))
-  })
-  test("its function is called once", () => {
-    eq(__LOC__, (1, 3, 3), (once(T("a"), () => 3), once(N(1), () => 3), once(A([]), () => 3)))
-    eq(__LOC__, 12, seen.contents)
-    eq(__LOC__, (1, 0, 0), (countdown(T("a")), countdown(N(1)), countdown(A([]))))
-  })
-  test("the default holds the action once more", () => {
-    let at = x => deeper(x, () => 5)
-    eq(__LOC__, (1, 4, 9, 9, 9), (at(T("a")), at(A([])), at(N(1)), at(B(true)), at(D(Date.make()))))
-  })
-  test("a variable that only a function reads", () => {
-    seen := 0
-    eq(__LOC__, (1, 5, 5), (captured(T("a"), 5), captured(N(1), 5), captured(D(Date.make()), 5)))
-    eq(__LOC__, 26, seen.contents)
-  })
-})
