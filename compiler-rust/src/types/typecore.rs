@@ -11123,6 +11123,8 @@ fn run_unused_check(
     tctx.drain_open_slot_uses();
     let saved = std::mem::replace(&mut tctx.warning_config, warning_config);
     let expected_ty = crate::types::ctype::instance_in(tctx.type_ctx, env, ty_arg_check);
+    #[cfg(test)]
+    let shadow = exhaust_shadow::unused(tctx, env, level, expected_ty, &cases, check_ambiguous);
     // The checker retypes counter-examples through `tctx` while it reads the
     // case patterns; see [`PatCase`].
     let mut ta = std::mem::take(&mut tctx.typed);
@@ -11154,6 +11156,8 @@ fn run_unused_check(
         pm.check_ambiguous_bindings(&cases);
     }
     tctx.typed = ta;
+    #[cfg(test)]
+    exhaust_shadow::after_unused(shadow);
     tctx.drain_open_slot_uses();
     tctx.warning_config = saved;
 }
@@ -28580,6 +28584,9 @@ fn lookup_type_decl_for_path_with_cache_mode(
 // Parmatch bridge (typecore.ml:1741-1776, pattern_printer.ml)
 // ============================================================================
 
+#[cfg(test)]
+pub(crate) mod exhaust_shadow;
+
 /// The type checker side of [`crate::types::parmatch::Oracle`].
 struct TypecoreParmatchOracle<'t, 'c> {
     tctx: &'t mut TypeCheckContext<'c>,
@@ -28896,6 +28903,8 @@ impl crate::types::parmatch::Oracle for TypecoreParmatchOracle<'_, '_> {
     }
 
     fn warn(&mut self, loc: LocIdx, warning: crate::types::parmatch::ParmatchWarning) {
+        #[cfg(test)]
+        exhaust_shadow::record(loc, &warning);
         self.tctx.report_warning(loc, parmatch_warning(&warning));
     }
 
@@ -29228,7 +29237,7 @@ fn partial_pred(
     result.ok()
 }
 
-fn untype_constant(constant: &Constant, arena: &ParseArena) -> ParsedConstant {
+pub(crate) fn untype_constant(constant: &Constant, arena: &ParseArena) -> ParsedConstant {
     // Untypeast.constant (untypeast.ml:19-27).
     match constant {
         Constant::Int(value) => {
@@ -29740,6 +29749,8 @@ fn parmatch_check_partial(
     loc: LocIdx,
     cases: &[PatCase],
 ) -> crate::types::typedtree::Partial {
+    #[cfg(test)]
+    let shadow = exhaust_shadow::partial(tctx, env, level, hint, expected_ty, loc, cases);
     // An unguarded irrefutable case makes `exhaust` answer `Rnone` without
     // consulting the oracle, so the match is total and nothing is reported;
     // only the fragile-match check still needs the full analysis.
@@ -29749,6 +29760,8 @@ fn parmatch_check_partial(
         .warning_config
         .is_active(&Warning::FragileMatch { typ: String::new() })
     {
+        #[cfg(test)]
+        exhaust_shadow::after_partial(shadow, cases.len(), &crate::types::parmatch::Partiality::Total);
         return crate::types::typedtree::Partial::Total;
     }
     // `check_partial_gadt` lowers the dict patterns of the cases.
@@ -29764,13 +29777,15 @@ fn parmatch_check_partial(
         none_type: None,
     };
     let mut pm = crate::types::parmatch::Parmatch::new(oracle, &ta);
-    let partial = match pm.check_partial(hint, loc, &refs) {
-        crate::types::parmatch::Partiality::Partial => crate::types::typedtree::Partial::Partial,
-        crate::types::parmatch::Partiality::Total => crate::types::typedtree::Partial::Total,
-    };
+    let partiality = pm.check_partial(hint, loc, &refs);
     drop(pm);
     tctx.typed = ta;
-    partial
+    #[cfg(test)]
+    exhaust_shadow::after_partial(shadow, cases.len(), &partiality);
+    match partiality {
+        crate::types::parmatch::Partiality::Partial => crate::types::typedtree::Partial::Partial,
+        crate::types::parmatch::Partiality::Total => crate::types::typedtree::Partial::Total,
+    }
 }
 
 /// A match case's pattern side, for the exhaustiveness checks.
