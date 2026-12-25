@@ -4,7 +4,7 @@
 use super::decl_oracle::{
     Library, NewSide, Verdict, todays_answer_opened, unit_of, without_positions,
 };
-use super::member_oracle::{AGAIN, Case, Report, generate, library, report, shrink};
+use super::member_oracle::{AGAIN, Case, Report, generate, library, report, shrink, thin};
 use super::scope::{ARMED_MATCH, ARMED_OPEN, Key, Warning, WarningKind};
 use super::steps;
 use super::unit::{Opens, Unit};
@@ -168,7 +168,7 @@ fn word(kind: ErrorKind) -> &'static str {
 
 impl Both {
     fn new() -> Both {
-        let library = Library::new(&[("Shapes", &library()), ("Again", AGAIN)]);
+        let library = Library::new(&[("Shapes", &library()), ("Thin", &thin()), ("Again", AGAIN)]);
         let side = library.worker();
         Both { library, side }
     }
@@ -224,11 +224,34 @@ impl Both {
         }
     }
 
+    /// Whether the answers differ because OCaml looks up every label before it types
+    /// a field and today's checker does not
+    /// (`a_label_that_is_not_there_comes_before_a_clash`): the new one says that
+    /// `nowhere` is no label, today's has an error before that place. The run of
+    /// OCaml over these units (`write_units_for_ocaml`) judges them.
+    fn label_first(text: &str, old: &Report, new: &Report) -> bool {
+        let start = |report: &Report| -> Option<(usize, usize)> {
+            let (line, columns) = report.place.split_once(':')?;
+            let column = columns.split(['-', ' ']).next()?;
+            Some((line.parse().ok()?, column.parse().ok()?))
+        };
+        let (Some(before), Some((line, column))) = (start(old), start(new)) else {
+            return false;
+        };
+        let written = text.lines().nth(line - 1);
+        new.kind == "unbound"
+            && before < (line, column)
+            && written.is_some_and(|text| text[column - 1..].starts_with("nowhere"))
+    }
+
     /// Both answers when they differ.
     fn differ(&mut self, text: &str, opens: &[String], ways: Ways) -> Option<(Answer, Answer)> {
         let (old, new) = (self.today(text, opens), self.new_answer(text, opens, ways));
         let same = match (&old, &new) {
             (Answer::Values(old), Answer::Values(new)) => unshared(old) == unshared(new),
+            (Answer::Refused(old), Answer::Refused(new)) => {
+                old == new || Both::label_first(text, old, new)
+            }
             (old, new) => old == new,
         };
         (!same).then_some((old, new))
@@ -273,6 +296,59 @@ fn members_of_one_name_in_another_unit() {
             (Answer::Values(found), Some(values)) => assert_eq!(found.trim(), values, "{text}"),
             (Answer::Refused(_), None) => {}
             _ => panic!("{text}: {today:?}"),
+        }
+    }
+}
+
+/// Types of another unit that only an alias reaches and that keep their manifest
+/// there: `Nullable.t` is one, and `Result.t`. Each program has a worker of its own,
+/// because another one gives the unit its entries.
+///
+/// Wrong body: the entries of a unit made for a declaration row only. The
+/// first two then ask a table of 4 billion entries, the others the index of
+/// `Low.w`, whose entry is the one before that of `Low`'s second declaration.
+#[test]
+fn members_of_a_type_only_an_alias_reaches() {
+    let mut library = Library::new(&[
+        ("Low", "type w = C(int) | D(int)\ntype l = {p: int, q: int}"),
+        ("High", "type t = A | B\ntype r = {x: int, y: int}"),
+        (
+            "Re",
+            "type t = High.t = A | B\ntype u = High.t = A | B\n\
+             type m = High.t = A | B\ntype r = High.r = {x: int, y: int}",
+        ),
+        ("Mid", "module R = Re"),
+    ]);
+    let low = "let low = x => switch x { | Low.C(_) => 1 | D(_) => 2 }\n\
+               let two = (x: Low.l) => x.p\n";
+    let accepted = [
+        "let f = (x: Mid.R.t) => switch x { | A => 1 | _ => 2 }",
+        "let v: Mid.R.t = B",
+        "let f = (x: Mid.R.u) => switch x { | A => 1 | B => 2 }",
+        "let f = (x: Mid.R.r) => x.y",
+        "let v: Mid.R.r = {x: 1, y: 2}",
+    ];
+    let refused = [
+        "let f = (x: Mid.R.u) => switch x { | C => 1 | _ => 2 }",
+        "let v: Mid.R.u = D",
+        "let f = (x: Mid.R.m) => x.p",
+        "let f = (x: Mid.R.u) => switch x { | C(_) => 1 | _ => 2 }",
+    ];
+    let all = accepted.iter().map(|text| (text, true));
+    for (text, fine) in all.chain(refused.iter().map(|text| (text, false))) {
+        for before in ["", low] {
+            let side = library.worker();
+            let mut both = Both { library, side };
+            let text = format!("{before}{text}");
+            let today = both.today(&text, &[]);
+            assert_eq!(
+                matches!(today, Answer::Values(_)),
+                fine,
+                "{text}: {today:?}"
+            );
+            let differ = both.differ(&text, &[], Ways::default());
+            assert!(differ.is_none(), "{text}: {differ:?}");
+            library = both.library;
         }
     }
 }
@@ -1082,6 +1158,7 @@ fn write_units_for_ocaml() {
     let write = |name: String, text: &str| std::fs::write(directory.join(name), text).unwrap();
     let mut both = Both::new();
     write("Shapes.res".to_string(), &library());
+    write("Thin.res".to_string(), &thin());
     write("Again.res".to_string(), AGAIN);
     let mut list = String::new();
     for seed in from..from + count {
