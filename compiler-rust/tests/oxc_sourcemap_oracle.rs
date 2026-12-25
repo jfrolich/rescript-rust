@@ -2,9 +2,11 @@
 mod mapping_sequence;
 #[path = "../src/emit/sourcemap_compare.rs"]
 mod sourcemap_compare;
+#[path = "support/text_oracle.rs"]
+mod text_oracle;
 // Source-map sequence oracle. Requires the OCaml reference artifacts used by the existing
 // compiler integration tests (build-reference for runtime and tests/tests).
-use js_reformat::{ReformatOptions, reformat};
+use js_reformat::ReformatOptions;
 use rescript_compiler::{
     driver::{CompilerOptions, compile_file_to_js_with_options},
     emit::{PrinterMode, PrinterStats},
@@ -132,7 +134,7 @@ fn run() {
                 .unwrap_or_else(|e| panic!("legacy {}: {e:#}", path.display()));
             let map_path = format!("{}.map", options.output_path.as_ref().unwrap().display());
             let legacy_map = std::fs::read_to_string(&map_path).unwrap();
-            let stats = Arc::new(PrinterStats::default());
+            let stats = Arc::new(PrinterStats::with_raw_audit());
             options.js_printer = PrinterMode::Oxc(stats.clone());
             let actual = compile_file_to_js_with_options(path, &options)
                 .unwrap_or_else(|e| panic!("oxc {}: {e:#}", path.display()));
@@ -200,19 +202,13 @@ fn run() {
             } else {
                 supported += 1;
                 mapped_outputs += usize::from(!mapping_sequence::sequence(&actual_map).is_empty());
-                let expected = reformat(&legacy, mode)
-                    .unwrap_or_else(|e| panic!("reference {}: {e}", path.display()));
-                if expected != actual {
-                    failures.push(format!("{} {format:?}: reference differs\nEXPECTED:\n{expected}\nACTUAL:\n{actual}", path.strip_prefix(root).unwrap().display()));
-                }
-                let normalized = reformat(&actual, mode)
-                    .unwrap_or_else(|e| panic!("candidate {}: {e}", path.display()));
-                if normalized != actual {
-                    failures.push(format!(
-                        "{} {format:?}: not a fixed point",
-                        path.strip_prefix(root).unwrap().display()
-                    ));
-                }
+                failures.extend(text_oracle::differences(
+                    &format!("{} {format:?}", path.strip_prefix(root).unwrap().display()),
+                    &legacy,
+                    &actual,
+                    &stats.take_raw_segments(),
+                    mode,
+                ));
             }
         }
     }
