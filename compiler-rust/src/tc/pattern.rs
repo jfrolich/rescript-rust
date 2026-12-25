@@ -802,7 +802,8 @@ impl<'a> Walker<'a> {
 
     /// The row of `node`. O(1).
     fn written(&mut self, node: PatIdx, pat: u32, ty: Ty, resolved: u32) -> PatFlow {
-        self.w.rows.set_pat(node, PatRow { ty, pat, resolved });
+        let before = self.w.rows.set_pat(node, PatRow { ty, pat, resolved });
+        self.met_before(before);
         PatFlow::Done(pat)
     }
 

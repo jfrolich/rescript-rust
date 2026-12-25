@@ -675,7 +675,11 @@ impl Worker {
             st,
             units: source,
         };
-        check_delayed(&mut Walker { annot, decls, w })
+        check_delayed(&mut Walker { annot, decls, w })?;
+        match self.w.rows.shared_node {
+            true => Err(Stop::Declined(Declined::SharedNode)),
+            false => Ok(()),
+        }
     }
 
     /// Value `at` of `WalkState::exports` when the unit exports it: no later
