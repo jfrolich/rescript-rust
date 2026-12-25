@@ -16186,6 +16186,15 @@ offer_unit_to_checker
     and a reader on either road converts nothing. A unit of the old road is
     converted by its first reader of the new one, as now.
 
+    *The hash is not today's after all.* `cmi/graph_hash.rs` numbers the nodes, so `(int, int)`
+    with one `int` node and with two are two interfaces (`sharing_is_hashed`). The checkers
+    may share closed nodes differently, and one checker may by the order of its work. So on
+    the new road a closed node, one without a variable or an open row below it, is hashed by
+    its content, once a node and bottom up; variables, open rows and what holds them keep
+    their numbers. The walk stays linear. Today's road keeps its hash, and a fingerprint of
+    one road is never compared with one of the other. Tests: a closed node shared and not
+    shared gives one digest, one variable and two give two. Step E.
+
 **What the lowering reads.** Found by reading `raw_lambda/{convert,matching,typeopt}.rs`.
 Everything else in a typed node is `TypeExprRef::null()`.
 
