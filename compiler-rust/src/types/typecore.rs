@@ -7347,10 +7347,13 @@ impl RecordRestError {
     }
 }
 
-/// Ctype.extract_concrete_typedecl (compiler/ml/ctype.ml:1248-1261) followed by
+/// Ctype.extract_concrete_typedecl (compiler/ml/ctype.ml:1290-1303) followed by
 /// instance_declaration and param/arg unification
 /// (compiler/ml/typecore_record_rest.ml
 /// `extract_instantiated_concrete_typedecl`). Returns `None` on `Not_found`.
+///
+/// Cost: one declaration lookup and one expansion an abbreviation, then one
+/// copy of the declaration and one unification a parameter.
 fn record_rest_extract_instantiated_concrete_typedecl(
     tctx: &mut TypeCheckContext<'_>,
     env: &Env,
