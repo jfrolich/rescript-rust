@@ -11980,7 +11980,6 @@ the two judges finds a reason, and in what order, is in 10.19.
 | `AliasedLocalType` | a type of this unit through an alias of a module of this unit | R6d |
 | `RecordAttribute` | `@as("name")` on a field | R6e |
 | `RuntimeAnnotation` | `@notUndefined`, `@instanceOf`, `@typeOf`, `@module` or `@scope` on a type | R6e |
-| `FfiExternal` | an external the resolver does not leave as written (decision 11): `@val`, `@module`, `@send`, `@get`, `@new` and the other external attributes; a primitive name that does not start with `%`, `#` or `?` (`external f: int => int = "f"`); the inline-constant primitive | R6e |
 | `DerivedItem` | a derived item (3.9) | R6g |
 
 ### 10.6 The oracles
@@ -14225,7 +14224,7 @@ call. The numbers follow 10.17's.
 
     | Found by | Reasons | Why there |
     |---|---|---|
-    | scan, by the kind of the item | `Expression`, `Module`, `RecursiveModule`, `ModuleType`, `Open`, `Include`, `Exception`, `ExtensionItem`, `DerivedItem`, `WarningAttribute`, `FfiExternal` | the tree says it |
+    | scan, by the kind of the item | `Expression`, `Module`, `RecursiveModule`, `ModuleType`, `Open`, `Include`, `Exception`, `ExtensionItem`, `DerivedItem`, `WarningAttribute` | the tree says it |
     | scan, in a declaration | `RecordAttribute`, `RuntimeAnnotation`, `WarningAttribute`, `Unboxed`, `VariantRuntime`, `Arity`, `Reexport`, `PrivateRow`, `PrivateType`, `ExtensibleType` (`type t += A` is an item), `RecordSpread`, `VariantSpread`, `InlineRecord`, `GadtConstructor` | the declaration's own fields say it |
     | scan, last | `Interface` | a fact of the unit |
     | walk, in an annotation | `ObjectType`, `PolyVariantType`, `PolyType`, `PackageType`, `ExtensionType`, `WarningAttribute` | the scan would walk every annotation a second time |
@@ -16377,7 +16376,7 @@ nodes by address where I read it; the JavaScript of step B is the test.
 
 ### 10.25 R6e as designed: externals, runtime representations, coercions of declared types
 
-Decisions are numbered from 180. Nothing here is built and no figure is measured. "Program" means
+Decisions are numbered from 180. Built: externals (180 to 184). No figure is measured. "Program" means
 that a program was put to the OCaml compiler; every other rule is from reading.
 
 **Externals.** Where the FFI is decided:
@@ -16400,7 +16399,8 @@ that a program was put to the OCaml compiler; every other rule is from reading.
 182. **An external with a relative path is exported as a value** (typemod.ml:1476, typedecl.ml:1982):
      its row has no primitive, in a structure and in an interface, and no rule of a primitive
      (`walk/rules.rs`) holds for it. In OCaml the later items see it through an `include`, whose
-     inclusion check marks it as used. The typed tree needs that `include`; R5c's bridge makes it.
+     inclusion check marks it as used. Its binder has a kind of its own, `RelativeExternal`: a `let` is
+     deprecated from outside its structure only, this inside it too. The typed tree needs that `include`; R5c's bridge makes it.
 183. **Its warnings are rows** `WarningKind::External`, whose texts are in `WalkState`. A unit without
      one allocates nothing for them.
 184. **`@obj` whose result is `_`** has an object type after the resolver, so it declines as `ObjectType`

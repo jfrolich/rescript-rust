@@ -13612,6 +13612,29 @@ let f = (d: dict<bool>, x: [#x | #y(bool) | #z], n: bool) => switch (d, x) {
         );
     }
 
+    /// Each use that `check_regular` expands binds its argument to a type with
+    /// the next one: the group is refused where the stack of a build worker
+    /// ends, and the build goes on. OCaml's compiler does not end, so the text
+    /// is our own. The first two expansions of the last group need each other
+    /// too, and OCaml overflows its stack; it has an end here.
+    #[test]
+    fn a_walk_of_expansions_without_end_is_refused() {
+        for (group, text) in [
+            ("type rec t0<'p> = t1<'x> constraint 'p = 'x\nand t1<'p> = 'x constraint 'p = (int, t1<'x>)\n", "The type abbreviation t0 is cyclic"),
+            ("type rec t0<'q> = 'x constraint 'q = t1<'x>\nand t1<'p> = t0<t0<'x>> constraint 'p = t0<t0<'x>>\n", "In the definition of t0, type"),
+        ] {
+            let start = std::time::Instant::now();
+            let (_, message) = std::thread::Builder::new()
+                .stack_size(256 << 20)
+                .spawn(|| refusal(group))
+                .unwrap()
+                .join()
+                .unwrap();
+            assert!(message.starts_with(text), "{group}: {message}");
+            assert!(start.elapsed().as_secs() < 60, "{group}: {:?}", start.elapsed());
+        }
+    }
+
     /// The same with a cycle longer than any fixed number of heads.
     #[test]
     fn a_cycle_through_a_constraint_and_many_aliases_is_refused() {
