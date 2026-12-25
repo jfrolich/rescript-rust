@@ -48,6 +48,7 @@
 //! | `take_value` | T6n | the `value` of `SExp`, `SReturn` or `SThrow`: `Bir::detach` of it, `Bir::release` of the statement; a panic for any other; one step |
 //! | `unblock` | T6n | each statement of an `SBlock`, read by its index, `Bir::detach`ed and given to `sink`, in order; then `Bir::release` of the block; nothing is collected; one step and one per statement |
 //! | `stmt_located` | T6o | `NodeFlags::JS_LOC_PRESENT` |
+//! | `stmt_location` | T4g | the cold row, as `location` |
 //! | `stmt_id` | T6x-a | the `NodeId` of the row, as `Js::id` of an expression |
 //! | `is_empty_block` | T6n | an `SBlock` whose `statements` is empty |
 //! | `copy_stmt` | T6o | `Bir::copy_subtree_with_scratch(s, &[], fresh, ..)` with the copy storage and the label vector of `Rows`, as `copy_fresh` |
@@ -55,10 +56,6 @@
 //! | `block_ids` | T6q | the ids of the `statements` of an `SBlock`, in order |
 //! | `block_len` | T6x-e | the length of the `statements` of an `SBlock`, a detached entry counted |
 //! | `with_block_stmt` | T6x-e | `read` on entry `index` of the `statements` of an `SBlock` as a statement: the row is named for the length of the call; a panic when the entry's parent is not the block (a hole) |
-//! | `lend_block_stmt` | T6x-e | `edit` on the implementation, the pools and that entry as a statement; a panic when the reference names another row afterwards |
-//! | `take_block_stmt` | T6x-e | that entry, `Bir::detach`ed: the parent link is cleared and the entry stays in the list, so the indexes after it stay; one step |
-//! | `substitute` | T6x-e | a walk of the statement's subtree on `Rows::work`: a `Var` of exactly `var` is `Bir::replace`d by what `make` gives and not entered, any other node has its children pushed; it stops at `uses` replacements; one step per node popped |
-//! | `alias_at` | T6x-e | the `var` of the `Var` that is the `value` of the `SDecl` `id`; `None` otherwise |
 //! | `take_initialiser` | T4g | the `value` of the `SDecl`, `Bir::detach`ed, and the row written again without one |
 //! | `take_function` | T4g | the statements of the literal's block, each `Bir::detach`ed, on the pool list they were on; the block written over an empty list; `Bir::unbind_parameters` |
 //! | `substitute_parameters` | T4g | a walk on `Rows::work` of the children of the statement that are no statements: a `Var`, a `JCond` or a `JNot` that `splice::truth` decides is `Bir::replace_local`d, a `JFun` is not entered |
@@ -75,12 +72,16 @@
 //! | `literal_body` | T6r | the pool list of the `SBlock` that is the `body` of the `JFun` `Bir::func_owners[header]` names; one step |
 //! | `set_literal_body` | T6r | that block written again over the pool list given, as `set_body`; one step |
 //! | `below` | T6r | a walk on `Rows::work`, above what it holds, of the children of the statement that are no statements and of everything below them: a `JFun` is given by its header and not entered, a `Var` of a variable with `VarFlags::JS_GLOBAL` is given and, when `visit` says so, `Bir::qualify_global`ed; every other node has its children pushed, the last first; every node is read, whatever `want` is |
+//! | `literal` | T6v | `Bir::func_owners[header]` |
+//! | `references_in` | T6v | a walk on `Rows::work`, above what it holds, of the statement and everything below it but the block of a `JFun` |
+//! | `imports` | T6v | a walk on `Rows::work`, above what it holds, of the statement and everything below it, the last child pushed first: a `JQualified` and a `JOptional` with `aux` 0 are given; it stops when `visit` says so |
+//! | `complete` | T6v | `Bir::finish_bulk` |
 //! | `reserve_below` | T6r | `Rows::work` gets room for one entry per node of the arena above what it holds: at most one allocation |
 //! | `declarations` | T6r | a walk on `Rows::work`, above what it holds, of the entries of the pool list and of the `statements` of every `SBlock` among them, to any depth: an `SDecl` or an `SRest` is given to `visit`, an `SBlock` has its entries pushed, the last first (an entry whose parent is not the block, a hole, is not); every other statement is read and left |
 //! | `own` | T6u | `Bir::detach` of the row when it has a parent: the link to its block is cut and its use weight pinned; nothing for a row without a parent; no step |
 //! | `set_body_adopting` | T6u | the block that is list `index` written again over the pool list given, as `set_body`; then `Bir::adopt_block_list`: each entry without a parent gets the block as its parent (its uses recounted when it carries another weight than the block's slot), and the block is `repair`ed; one step and one per entry adopted |
 //! | `set_literal_body_adopting` | T6u | the same for the `SBlock` that is the `body` of the `JFun` of the header |
-//! | `effect_free` | T6q | the read `export.rs::has_toplevel_effect` made of a statement that is not a declaration row: a work stack (`Rows::work`) of the node's children for a compound statement, the `STRICT` flag of the value of `SExp` and `SReturn` and of every expression below a compound statement, `false` at `SThrow`, `SDebugger`, a jump, `SRest`, `SForOf`, `SForAwaitOf`, and at an `SDecl` whose variable is not `gone`; one step per node read |
+//! | `effect_free` | T6q | the read `shake.rs` makes of a statement that is not a declaration: a work stack (`Rows::work`) of the node's children for a compound statement, the `STRICT` flag of the value of `SExp` and `SReturn` and of every expression below a compound statement, `false` at `SThrow`, `SDebugger`, a jump, `SRest`, `SForOf`, `SForAwaitOf`, and at an `SDecl` whose variable is not `gone`; one step per node read |
 //! | `release_stmt` | T6n | `Bir::release`; one step per node it frees |
 //! | `take_if` | T6n | of an `SIf`: `Bir::detach` of `condition`, `then_` and of `else_` when there is one, `Bir::release` of the statement; one step |
 //!
@@ -91,8 +92,8 @@
 //! runs count what they release and take). A reader counts nothing.
 use super::rows::{E, Rows, declared_literal, is_assignment_target, kind_of};
 use super::{norm, plain};
-use crate::bir::lower::js::{Js, Pools};
-use crate::bir::lower::js_stmt::{Below, IfHead, JsStmt, Range, Runs};
+use crate::bir::lower::js::{Found, Js, Pools};
+use crate::bir::lower::js_stmt::{Below, IfHead, Import, JsStmt, Range, Runs};
 use crate::bir::lower::splice::{Argument, Substitution, truth};
 use crate::bir::{FuncId, ListId, NodeFlags, NodeId, StrId, SwitchId, VarId, View};
 use crate::lambda::LamLoc;
@@ -139,6 +140,11 @@ impl JsStmt for Rows {
     #[inline]
     fn stmt_located(&self, a: &Pools, s: &S) -> bool {
         a.node(s.0).flags().contains(NodeFlags::JS_LOC_PRESENT)
+    }
+
+    #[inline]
+    fn stmt_location(&self, a: &Pools, s: &S) -> Option<LamLoc> {
+        self.location(a, s.0)
     }
 
     #[inline]
@@ -337,74 +343,14 @@ impl JsStmt for Rows {
             sink(statement.0);
         }
     }
+    #[cfg(test)]
     fn block_len(&self, a: &Pools, block: &S) -> u32 {
         let View::SBlock { statements } = a.view(block.0) else { panic!("not a block statement") };
         statements.len() as u32
     }
+    #[cfg(test)]
     fn with_block_stmt<R>(&self, a: &Pools, block: &S, index: u32, read: impl FnOnce(&S) -> R) -> R {
         read(&S(Self::block_entry(a, block, index)))
-    }
-    fn lend_block_stmt<R>(
-        &mut self,
-        a: &mut Pools,
-        block: &mut S,
-        index: u32,
-        edit: impl FnOnce(&mut Self, &mut Pools, &mut S) -> R,
-    ) -> R {
-        let row = Self::block_entry(a, block, index);
-        let mut statement = S(row);
-        let result = edit(self, a, &mut statement);
-        assert_eq!(statement.0, row, "a statement of a block replaced through its reference");
-        result
-    }
-    fn take_block_stmt(&mut self, a: &mut Pools, block: &mut S, index: u32) -> S {
-        let statement = Self::block_entry(a, block, index);
-        a.detach(statement);
-        self.steps += 1;
-        S(statement)
-    }
-    fn substitute(
-        &mut self,
-        a: &mut Pools,
-        s: &mut S,
-        var: VarId,
-        uses: u32,
-        mut make: impl FnMut(&mut Self, &mut Pools) -> E,
-    ) -> u32 {
-        let mut replaced = 0;
-        if uses == 0 {
-            return replaced;
-        }
-        let mut work = std::mem::take(&mut self.work);
-        debug_assert!(work.is_empty());
-        work.push(s.0);
-        while let Some(node) = work.pop() {
-            self.steps += 1;
-            match a.view(node) {
-                View::Var { var: found } if found == var => {
-                    // `make` may run a walk of its own (`copy_members`).
-                    self.work = work;
-                    let copy = make(self, a);
-                    work = std::mem::take(&mut self.work);
-                    a.replace(node, copy.0);
-                    replaced += 1;
-                    if replaced == uses {
-                        break;
-                    }
-                }
-                view => view.children_into(&mut work),
-            }
-        }
-        work.clear();
-        self.work = work;
-        replaced
-    }
-    fn alias_at(&self, a: &Pools, id: u32) -> Option<VarId> {
-        let View::SDecl { value: Some(value), .. } = a.view(NodeId(id)) else { return None };
-        match a.view(value) {
-            View::Var { var } => Some(var),
-            _ => None,
-        }
     }
     #[inline]
     fn binder(&self, a: &Pools, s: &S) -> Option<VarId> {
@@ -488,7 +434,7 @@ impl JsStmt for Rows {
             return 0;
         }
         // The stack may hold the pending nodes of a walk that is under
-        // way (`JsStmt::substitute`): the reads go above them.
+        // way: the reads go above them.
         let mut work = std::mem::take(&mut self.work);
         let base = work.len();
         // The statement's own expressions, the last first so that they
@@ -514,7 +460,7 @@ impl JsStmt for Rows {
                 View::Var { var } => {
                     if want & flag::HAS_GLOBAL != 0
                         && a.vars.flags(var).contains(crate::bir::VarFlags::JS_GLOBAL)
-                        && visit(Below::Global(var))
+                        && visit(Below::Global(var, a.site_of(node.0)))
                     {
                         a.qualify_global(node);
                     }
@@ -528,6 +474,52 @@ impl JsStmt for Rows {
         }
         self.work = work;
         read
+    }
+    #[inline]
+    fn literal(&self, a: &Pools, header: FuncId) -> Option<u32> {
+        a.func_owners.get(header.index()).copied().flatten().map(|literal| literal.0)
+    }
+    fn references_in(&mut self, a: &Pools, s: &S, mut visit: impl FnMut(Found)) -> u32 {
+        // As `below`: the reads go above what the stack holds.
+        let base = self.work.len();
+        self.work.push(s.0);
+        let mut read = 0;
+        while self.work.len() > base {
+            let node = self.work.pop().expect("a pending node");
+            read += 1;
+            match a.view(node) {
+                View::Var { var } => visit(Found::Var { var, id: node.0 }),
+                View::JQualified { module, .. } => visit(Found::Module { module, id: node.0 }),
+                View::JFun { header, .. } => visit(Found::Function(header)),
+                view => view.children_into(&mut self.work),
+            }
+        }
+        read
+    }
+    fn imports(&mut self, a: &Pools, s: &S, mut visit: impl FnMut(Import) -> bool) -> u32 {
+        // As `below`: the reads go above what the stack holds.
+        let base = self.work.len();
+        self.work.push(s.0);
+        let mut read = 0;
+        while self.work.len() > base {
+            let node = self.work.pop().expect("a pending node");
+            read += 1;
+            let view = a.view(node);
+            let found = match view {
+                View::JQualified { module, .. } => Some(Import::Module(module)),
+                View::JOptional { .. } if a.node(node).aux() == 0 => Some(Import::Option),
+                _ => None,
+            };
+            if found.is_some_and(&mut visit) {
+                break;
+            }
+            self.work.extend((0..view.child_count()).rev().map(|at| view.child_at(at)));
+        }
+        self.work.truncate(base);
+        read
+    }
+    fn complete(&mut self, a: &mut Pools, root: &S) {
+        a.finish_bulk(root.0);
     }
     fn reserve_below(&mut self, a: &Pools) {
         // Above what the stack holds: a walk under way keeps its nodes.
@@ -544,11 +536,7 @@ impl JsStmt for Rows {
             read += 1;
             match a.view(node) {
                 View::SDecl { .. } | View::SRest { .. } => visit(self, a, &S(node)),
-                // A hole of the block (`take_block_stmt`) is no statement
-                // of it.
-                View::SBlock { statements } => {
-                    work.extend(statements.iter().rev().filter(|statement| a.parents[statement.index()] == Some(node)));
-                }
+                View::SBlock { statements } => work.extend(statements.iter().rev()),
                 _ => {}
             }
         }
@@ -968,6 +956,7 @@ impl Rows {
         written.set_flags(node.flags());
         a.nodes[block.index()] = written;
     }
+    #[cfg(test)]
     /// Entry `index` of the `statements` of the `SBlock` `block`. O(1).
     /// Panics on a statement that is not a block, on an index outside it
     /// and on an entry the block no longer holds (a hole).

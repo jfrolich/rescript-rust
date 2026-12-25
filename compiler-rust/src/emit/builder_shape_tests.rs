@@ -7,8 +7,9 @@
 //! one reformat, and the opt-in printer's of the JS IR (`emit/build.rs`); its
 //! flags, kinds and operands must be those of the rows. No expected text is
 //! written down.
-use super::super::builder::tests::{mode, statements::print_program};
-use super::super::builder::{Below, Reference, S, var};
+use super::super::builder::tests::{mode, replay::up_to, statements::{print_program, substitute, written}};
+use super::super::builder::{Below, List, Reference, S, var};
+use super::super::builder_program::{Case, fun};
 use super::*;
 use crate::bir::j::plain;
 use crate::bir::j::rows::Rows;
@@ -256,7 +257,7 @@ fn built<'a>(t: &T, b: &mut Builder<'a>) -> J<'a> {
         }
         T::Some(x, identity) => {
             let x = built(x, b);
-            b.optional(x, *identity)
+            b.optional(x, (!identity).then_some(OPTION))
         }
         T::Spread(x) => {
             let x = built(x, b);
@@ -557,9 +558,12 @@ fn text<'a>(b: &mut Builder<'a>, statement: S<'a>) -> String {
     let mark = b.stage_mark();
     b.stage(statement);
     let list = b.list(mark);
-    let body = b.statements_of(list);
-    print_program(b, body, 10)
+    let body = written(b, list);
+    print_program(b, body, OPTION)
 }
+
+/// The variable of `Primitive_option`, after those of [`print_program`].
+const OPTION: u32 = 10;
 
 /// The kinds, `aux` and flags of the node, and of every operand below it that
 /// this file's readers reach, are those of the row built from the same
@@ -597,7 +601,15 @@ fn same_rows<'a>(b: &Builder<'a>, expr: &Expression<'a>, a: &Bir, node: Node, t:
     if !shaped.contains(&row.kind) {
         return;
     }
-    assert_eq!(row.aux, js.aux(a, node), "aux of a {:?} in {t:?}", row.kind);
+    // That of an object says whether a spread in it can run a getter.
+    let aux = match a.view(node) {
+        View::JObject { info, .. } => {
+            let crate::bir::JsPayload::Object(keys) = a.javascript(info) else { panic!("an object's keys") };
+            u8::from(a.property_keys(*keys).contains(&crate::bir::PropertyKey::Spread))
+        }
+        _ => js.aux(a, node),
+    };
+    assert_eq!(row.aux, aux, "aux of a {:?} in {t:?}", row.kind);
     let arity = b.arity(expr);
     assert_eq!(
         arity,
@@ -903,7 +915,6 @@ fn inlined(
         name: "Inline".into(),
         num_nonconst: 1,
         fields: fields(names),
-        logical_field_count: None,
         mutable_flag: Mutable::Immutable,
         runtime: Box::new(runtime),
     }))
@@ -919,7 +930,7 @@ fn exception(names: &[&str]) -> TagInfo {
 fn array_record() -> TagInfo {
     TagInfo::Record(Box::new(RecordTag {
         fields: fields(&[("a", true), ("b", false)]),
-        logical_field_count: None,
+        sparse: None,
         mutable_flag: Mutable::Immutable,
         array: true,
     }))
@@ -1394,7 +1405,7 @@ fn a_copy_of_a_literal_without_operands_is_the_literal() {
         let allocator = Allocator::default();
         let mut b = Builder::new(&allocator);
         let value = built(&t, &mut b);
-        let copy = b.copy_leaf(&value.expr);
+        let copy = b.copy_leaf(&value.expr, 0);
         assert_eq!(copy.row, value.row);
         assert_ne!(copy.expr.node_id(), value.expr.node_id());
         assert_eq!(
@@ -1471,7 +1482,7 @@ fn the_walks_reach_every_operand_of_every_form() {
             assert!(!value.row.has(flag::HAS_GLOBAL));
             let mut statement = if throw { b.throw(value) } else { b.exp(value) };
             assert_eq!(
-                b.substitute(&mut statement, 8, 1, |b| b.reference(3, var::GLOBAL)),
+                substitute(&mut b, &mut statement, 8, 1, |b| b.reference(3, var::GLOBAL)),
                 1,
                 "{t:?}"
             );
@@ -1481,7 +1492,7 @@ fn the_walks_reach_every_operand_of_every_form() {
                 globals.push(found);
                 false
             });
-            assert_eq!(globals, [Below::Global(3)], "{t:?}");
+            assert_eq!(globals, [Below::Global(3, 0)], "{t:?}");
             // The same form built over the global says the same.
             let mut next = 0;
             let direct = forms(&mut || {
@@ -1500,6 +1511,221 @@ fn the_walks_reach_every_operand_of_every_form() {
             assert!(value.row.has(flag::HAS_GLOBAL), "{t:?}");
             let expected = if throw { b.throw(value) } else { b.exp(value) };
             assert_eq!(text(&mut b, statement), text(&mut b, expected));
+        }
+    }
+}
+
+/// A unit whose variable `n` is `v<n>`, which it calls by `.0[n]`.
+struct Numbered(Vec<String>);
+impl super::super::builder_seal::Unit for Numbered {
+    fn name(&self, variable: u32) -> &str {
+        &self.0[variable as usize]
+    }
+    fn label(&self, _: u32) -> &str {
+        unreachable!("no label")
+    }
+    fn is_full_call(&self, _: u32) -> bool {
+        false
+    }
+    fn this(&self, _: u32) -> Option<u32> {
+        None
+    }
+    fn is_cons(&self, _: u32) -> bool {
+        false
+    }
+    fn is_one(&self, _: crate::emit::builder_equal::Shared, left: u32, right: u32) -> bool {
+        left == right
+    }
+}
+
+type Over = for<'a> fn(&mut Builder<'a>, &mut dyn FnMut(&mut Builder<'a>) -> J<'a>) -> S<'a>;
+
+/// The forms of the other slices a descent for a global meets, each over the
+/// operands drawn from `next`, in the order they are read.
+const OVER: [(&str, Over); 17] = [
+    ("typeof", |b, next| { let v = next(b); let v = b.typeof_(v); b.exp(v) }),
+    ("not", |b, next| { let v = next(b); let v = b.not(v); b.exp(v) }),
+    ("bnot", |b, next| { let v = next(b); let v = b.bnot(v); b.exp(v) }),
+    ("in", |b, next| { let (l, r) = (next(b), next(b)); let v = b.in_(l, r); b.exp(v) }),
+    ("string append", |b, next| { let (l, r) = (next(b), next(b)); let v = b.str_append(l, r); b.exp(v) }),
+    ("index", |b, next| { let (l, r) = (next(b), next(b)); let v = b.index(l, r); b.exp(v) }),
+    ("a member no identifier names", |b, next| { let v = next(b); let v = b.dot(v, "a-b", None, false); b.exp(v) }),
+    ("assignment to an item", |b, next| {
+        let (object, index) = (next(b), next(b));
+        let item = b.index(object, index);
+        let value = next(b);
+        let v = b.bin(BinOp::Eq, item, value);
+        b.exp(v)
+    }),
+    ("assignment to a member no identifier names", |b, next| {
+        let object = next(b);
+        let member = b.dot(object, "a-b", None, false);
+        let value = next(b);
+        let v = b.bin(BinOp::Eq, member, value);
+        b.exp(v)
+    }),
+    ("=== null", |b, next| { let (l, r) = (next(b), b.null()); let v = b.bin(BinOp::EqEqEq, l, r); b.exp(v) }),
+    ("null ===", |b, next| { let (l, r) = (b.null(), next(b)); let v = b.bin(BinOp::EqEqEq, l, r); b.exp(v) }),
+    ("new", |b, next| {
+        let (callee, mark) = (next(b), b.mark());
+        for _ in 0..2 {
+            let argument = next(b);
+            b.push(argument);
+        }
+        let v = b.new_(callee, mark);
+        b.exp(v)
+    }),
+    ("range", |b, next| {
+        let (init, end) = (next(b), next(b));
+        b.for_range(None, 5, Some(init), up_to(end), List::EMPTY)
+    }),
+    ("range with a computed bound", |b, next| {
+        let (init, end) = (next(b), next(b));
+        let end = b.length(end);
+        b.for_range(None, 5, Some(init), up_to(end), List::EMPTY)
+    }),
+    ("range over a variable", |b, next| {
+        // No assignment writes a global, so the target is none.
+        let (target, end) = (b.reference(1, 0), next(b));
+        b.for_range_existing(None, target, up_to(end), List::EMPTY)
+    }),
+    ("for of", |b, next| { let v = next(b); b.for_of(None, 5, v, List::EMPTY, false) }),
+    ("switch", |b, next| {
+        let v = next(b);
+        let mark = b.stage_mark();
+        let body = b.block(List::EMPTY);
+        b.stage(body);
+        let clauses = b.list(mark);
+        b.switch(v, std::iter::once(Case { test: Option::Some(Scalar::Int(1)), breaks: true }), clauses, 0, false)
+    }),
+];
+
+/// The descent meets the globals of every form in the order of its operands,
+/// and the one that is shadowed is written `globalThis.name`: that one and no
+/// other, whichever it is.
+#[test]
+fn of_the_globals_of_a_form_only_the_one_that_is_shadowed_is_qualified() {
+    // Descends into `make()`, for each global once as the shadowed one.
+    fn check(name: &str, make: &dyn for<'a> Fn(&mut Builder<'a>) -> (S<'a>, u32)) -> u32 {
+        let mut shadowed = 0;
+        loop {
+            let allocator = Allocator::default();
+            let mut b = Builder::new(&allocator);
+            let (statement, count) = make(&mut b);
+            let mut met = Vec::new();
+            b.below(&statement, flag::HAS_GLOBAL, |below| {
+                met.push(below);
+                below == Below::Global(100 + shadowed, 0)
+            });
+            assert_eq!(met, (0..count).map(|at| Below::Global(100 + at, 0)).collect::<Vec<_>>(), "{name}: in order");
+            let mark = b.stage_mark();
+            b.stage(statement);
+            let list = b.list(mark);
+            let variables = 100 + count;
+            let list = b.seal(
+                list,
+                &Numbered((0..variables).map(|n| format!("v{n}")).collect()),
+            );
+            let body = b.statements_of(list);
+            let written = print_program(&b, body, variables);
+            for at in 0..count {
+                let global = format!("v{}", 100 + at);
+                assert!(written.contains(&global), "{name}: {written}");
+                assert_eq!(written.contains(&format!("globalThis.{global}")), at == shadowed, "{name}: {written}");
+            }
+            shadowed += 1;
+            if shadowed == count {
+                return count;
+            }
+        }
+    }
+    let mut count = 0;
+    for (name, over) in OVER {
+        count += check(name, &|b| {
+            let mut drawn = 0;
+            let statement = over(b, &mut |b| {
+                drawn += 1;
+                b.reference(99 + drawn, var::GLOBAL)
+            });
+            (statement, drawn)
+        });
+    }
+    assert_eq!(count, 27);
+    for at in 0..forms(&mut || v(1)).len() {
+        // Only the form in hand draws from 100 on.
+        let mut drawn = 0;
+        let made = forms(&mut || {
+            drawn += 1;
+            T::Var(drawn, var::GLOBAL)
+        });
+        let printed = format!("{:?}", made[at]);
+        let own: Vec<u32> = (1..=drawn).filter(|global| printed.contains(&format!("Var({global}, {})", var::GLOBAL))).collect();
+        let mut drawn = 0;
+        let made = forms(&mut || {
+            drawn += 1;
+            if own.contains(&drawn) { T::Var(100 + drawn - own[0], var::GLOBAL) } else { v(1) }
+        });
+        let form = &made[at];
+        count += check(&format!("{form:?}"), &|b| {
+            let value = built(form, b);
+            (b.exp(value), own.len() as u32)
+        });
+    }
+    assert_eq!(count, 27 + 29);
+}
+
+/// The operand positions of [`OVER`] and of a copy hand on the flags a node
+/// inherits.
+#[test]
+fn every_operand_of_the_other_forms_hands_its_flags_on() {
+    for bit in [flag::HAS_FUN, flag::SEAL, flag::HAS_GLOBAL] {
+        let mut count = 0;
+        for (name, over) in OVER {
+            let mut at = 0;
+            loop {
+                let allocator = Allocator::default();
+                let mut b = Builder::new(&allocator);
+                let mut drawn = 0;
+                let statement = over(&mut b, &mut |b| {
+                    drawn += 1;
+                    built(&if drawn - 1 == at { T::Flagged(bit) } else { v(1) }, b)
+                });
+                assert_eq!(statement.row.flags & INHERITED, if at < drawn { bit } else { 0 }, "{name}: operand {at}");
+                count += u32::from(at < drawn);
+                at += 1;
+                if at > drawn {
+                    break;
+                }
+            }
+        }
+        assert_eq!(count, 27);
+        let allocator = Allocator::default();
+        let mut b = Builder::new(&allocator);
+        let leaf = built(&T::Flagged(bit), &mut b);
+        assert_eq!(b.copy_leaf(&leaf.expr, 0).row.flags & INHERITED, bit);
+        let member = b.dot(leaf, "a", None, false);
+        assert_eq!(b.copy_members(&member.expr, 0, |_| {}).row.flags & INHERITED, bit);
+        let leaf = b.reference(1, 0);
+        assert_eq!(b.copy_leaf(&leaf.expr, 0).row.flags & INHERITED, 0);
+    }
+}
+
+/// The body of a function is not below its node: whatever flags it has, the
+/// literal has `HAS_FUN` and no other, as a method too.
+#[test]
+fn a_function_has_no_flag_of_its_body() {
+    for bit in [0, flag::HAS_FUN, flag::SEAL, flag::HAS_GLOBAL] {
+        for form in [0, fun::METHOD] {
+            let allocator = Allocator::default();
+            let mut b = Builder::new(&allocator);
+            let value = built(&T::Flagged(bit), &mut b);
+            let mark = b.stage_mark();
+            let statement = b.exp(value);
+            assert_eq!(statement.row.flags & INHERITED, bit);
+            b.stage(statement);
+            let body = b.list(mark);
+            let literal = b.function(0, [6, 7].into_iter(), form, None, body);
+            assert_eq!(literal.row.flags & INHERITED, flag::HAS_FUN);
         }
     }
 }
@@ -1540,7 +1766,7 @@ fn a_substitution_does_not_enter_json() {
         let value = built(&T::Array(vec![v(8), T::Json(text)], 0), &mut b);
         let mut statement = b.exp(value);
         let before = (b.steps, b.nodes());
-        assert_eq!(b.substitute(&mut statement, 8, 1, |b| b.reference(1, 0)), 1);
+        assert_eq!(substitute(&mut b, &mut statement, 8, 1, |b| b.reference(1, 0)), 1);
         // The statement, the array, the literal and the reference.
         assert_eq!(b.steps - before.0 - (b.nodes() - before.1) as u64, 4);
         let value = built(&T::Array(vec![v(1), T::Json(text)], 0), &mut b);
@@ -1688,10 +1914,10 @@ fn a_substitution_gives_what_a_direct_build_gives() {
                     let mut statement = if throw { b.throw(value) } else { b.exp(value) };
                     for _ in 0..uses / each {
                         let replaced =
-                            b.substitute(&mut statement, 8, each, |b| built(&by, b));
+                            substitute(&mut b, &mut statement, 8, each, |b| built(&by, b));
                         assert_eq!(replaced, each, "{t:?}");
                     }
-                    assert_eq!(b.substitute(&mut statement, 8, 1, |b| b.null()), 0, "{t:?}");
+                    assert_eq!(substitute(&mut b, &mut statement, 8, 1, |b| b.null()), 0, "{t:?}");
                     let value = built(&over(by.clone()), &mut b);
                     let direct = if throw { b.throw(value) } else { b.exp(value) };
                     let (left, right) = (statement.value().unwrap(), direct.value().unwrap());
@@ -1726,9 +1952,9 @@ fn a_field_left_out_later_gets_a_shape_of_its_own() {
     let value = built(&t, &mut b);
     let first = b.shape(value.row);
     let mut statement = b.exp(value);
-    assert_eq!(b.substitute(&mut statement, 8, 1, |b| b.undefined(true)), 1);
+    assert_eq!(substitute(&mut b, &mut statement, 8, 1, |b| b.undefined(true)), 1);
     assert_eq!(
-        b.substitute(&mut statement, 7, 1, |b| b.undefined(false)),
+        substitute(&mut b, &mut statement, 7, 1, |b| b.undefined(false)),
         1
     );
     assert_eq!(b.shapes[0], first);
@@ -1755,7 +1981,7 @@ fn a_substitution_of_every_field_is_linear() {
         let mut statement = b.exp(value);
         let before = (b.steps, b.nodes());
         assert_eq!(
-            b.substitute(&mut statement, 8, n as u32, |b| b.undefined(false)),
+            substitute(&mut b, &mut statement, 8, n as u32, |b| b.undefined(false)),
             n as u32
         );
         // What `make` builds is counted by its constructor.
@@ -1770,26 +1996,35 @@ fn a_substitution_of_every_field_is_linear() {
     }
 }
 
+/// A copy that renames nothing.
+struct Same;
+impl super::super::builder_copy::Fresh for Same {
+    fn enter(&mut self, _: u32) {}
+    fn leave(&mut self) {}
+    fn site(&mut self, _: super::super::builder_copy::Named, _: u32) -> u32 {
+        0
+    }
+    fn wrapped(&mut self) {}
+    fn counter(&mut self, _: u32) {}
+    fn variable(&mut self, source: u32) -> u32 {
+        source
+    }
+    fn label(&mut self, source: u32) -> u32 {
+        source
+    }
+    fn this(&self, _: u32) -> Option<u32> {
+        None
+    }
+    fn function(&mut self, source: u32, _: Option<u32>) -> u32 {
+        source
+    }
+}
+
 /// A copy of a block keeps which fields are left out when they are
 /// `undefined`, and which were; the original is not touched by a substitution
 /// in the copy.
 #[test]
 fn a_copy_of_a_block_keeps_its_optional_fields() {
-    struct Same;
-    impl super::super::builder_copy::Fresh for Same {
-        fn variable(&mut self, source: u32) -> u32 {
-            source
-        }
-        fn label(&mut self, source: u32) -> u32 {
-            source
-        }
-        fn this(&self, _: u32) -> Option<u32> {
-            None
-        }
-        fn function(&mut self, source: u32, _: Option<u32>) -> u32 {
-            source
-        }
-    }
     let allocator = Allocator::default();
     let mut b = Builder::new(&allocator);
     let mark = b.mark();
@@ -1799,7 +2034,7 @@ fn a_copy_of_a_block_keeps_its_optional_fields() {
     let copy = b.copy(&original.expr, &mut Same);
     assert_eq!((copy.row, b.arity(&copy.expr)), (original.row, 3));
     let mut statement = b.exp(copy);
-    assert_eq!(b.substitute(&mut statement, 8, 1, |b| b.undefined(false)), 1);
+    assert_eq!(substitute(&mut b, &mut statement, 8, 1, |b| b.undefined(false)), 1);
     let copy = statement.value().unwrap();
     assert!(matches!(b.operand(copy, 0), Operand::Undefined { unit: false }));
     assert!(matches!(b.operand(copy, 1), Operand::Undefined { unit: false }));
@@ -1808,6 +2043,26 @@ fn a_copy_of_a_block_keeps_its_optional_fields() {
     let mut references = 0;
     assert_eq!(b.release(original, |_| references += 1), 3);
     assert_eq!(references, 1);
+}
+
+/// The module of a `Some` that is a call is a variable: it prints by the name
+/// the unit gives it, in a copy too.
+#[test]
+fn a_some_and_its_copy_name_the_module_they_are_given() {
+    let allocator = Allocator::default();
+    let mut b = Builder::new(&allocator);
+    let value = b.reference(1, 0);
+    let some = b.optional(value, Some(7));
+    let copy = b.copy(&some.expr, &mut Same);
+    assert_eq!(copy.row, some.row);
+    let unit = b.undefined(true);
+    let empty = b.optional(unit, Some(OPTION));
+    for (value, expected) in
+        [(some, "v7.some(v1);\n"), (copy, "v7.some(v1);\n"), (empty, "Primitive_option.some();\n")]
+    {
+        let statement = b.exp(value);
+        assert_eq!(text(&mut b, statement), expected);
+    }
 }
 
 /// A literal of `n` parts, and what it has beside them: how many operands a
@@ -1942,8 +2197,8 @@ const DEEP: [(&str, u64, Level); 9] = [
         b.push(value);
         b.array(mark, 0)
     }),
-    ("some", 1, |b, value| b.optional(value, true)),
-    ("runtime some", 1, |b, value| b.optional(value, false)),
+    ("some", 1, |b, value| b.optional(value, None)),
+    ("runtime some", 1, |b, value| b.optional(value, Some(OPTION))),
     ("await", 1, |b, value| b.await_(value)),
     ("record rest", 2, |b, value| {
         b.record_rest(value, ["a"].into_iter(), 0)

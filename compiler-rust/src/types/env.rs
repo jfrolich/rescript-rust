@@ -24,12 +24,11 @@ use super::decl::{
 };
 use super::path::Path;
 use super::type_expr::{TypeDesc, TypeExprRef};
-use crate::fast_hash::{AHashMap as HashMap, AHashSet as HashSet};
+use crate::fast_hash::AHashSet as HashSet;
 use crate::ident::Ident;
 use crate::location::Location;
 use crate::types::path::PathView;
 use std::borrow::Cow;
-use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -1509,20 +1508,6 @@ fn next_env_id() -> u64 {
     })
 }
 
-/// Memo tables derived from an Env's module bindings (see `Env::scope_caches`).
-///
-/// Intentional Rust performance caches: OCaml walks the current Env tables
-/// when resolving module components (compiler/ml/env.ml:781-813, 1516-1538).
-/// Both tables stay derived from bindings only; they must not become a
-/// path-spelling alias-equivalence shortcut.
-#[derive(Debug, Default)]
-struct ScopeCaches {
-    /// Active local module aliases.
-    local_module_aliases: RefCell<Option<Vec<(Ident, Path)>>>,
-    /// Whether a module path needs an env-scoped component cache key.
-    module_path_requires_env_scoped: RefCell<HashMap<String, bool>>,
-}
-
 /// Opaque identity of an environment snapshot. Only equality and hashing matter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct EnvId(u64);
@@ -1554,6 +1539,20 @@ pub struct Env {
     data: std::rc::Rc<EnvData>,
 }
 
+/// Where a version stands that local constraints alone were added to: `len`
+/// of them, one by one, after version `base`. The versions that share a `tip`
+/// come one after another, since only the last of them, the one with as many
+/// constraints as `tip` says, adds to it.
+#[derive(Debug, Clone)]
+struct ConstraintLine {
+    base: u64,
+    /// The version this is about; another change of the environment makes
+    /// one that has no line.
+    made: u64,
+    len: u32,
+    tip: std::rc::Rc<std::cell::Cell<u32>>,
+}
+
 #[derive(Debug, Clone)]
 struct EnvData {
     /// Value bindings.
@@ -1582,10 +1581,6 @@ struct EnvData {
     /// Mirrors OCaml `Env.functor_args` and drives aliasability checks.
     functor_args: HashSet<Ident>,
 
-    /// Memo tables derived from the module bindings. They are shared by every
-    /// clone with the same `scope_id` and replaced whenever the scope changes.
-    scope_caches: std::rc::Rc<ScopeCaches>,
-
     /// Persistent roots opened by the initial environment.
     ///
     /// OCaml compiler/core/res_compmisc.ml:48-63 installs implicit opens before
@@ -1597,6 +1592,9 @@ struct EnvData {
 
     /// Local constraints (for GADTs).
     local_constraints: PersistentHashMap<Path, Arc<TypeDeclaration>>,
+
+    /// Read by [`Env::only_adds_constraints_to`].
+    constrained: Option<ConstraintLine>,
 
     /// The innermost GADT instance scope (OCaml `gadt_instances`,
     /// compiler/ml/env.ml:368); its sets live in the [`TypeContext`].
@@ -1695,9 +1693,9 @@ impl Env {
                 module_components: IdTbl::new(),
                 modtypes: IdTbl::new(),
                 functor_args: HashSet::new(),
-                scope_caches: std::rc::Rc::default(),
                 implicit_open_roots: PersistentHashSet::default(),
                 local_constraints: PersistentHashMap::default(),
+                constrained: None,
                 gadt_instances: super::context::GadtScopeRef::NONE,
                 type_label_families: PersistentHashMap::default(),
                 flags: EnvFlags::default(),
@@ -1839,7 +1837,6 @@ impl Env {
     fn bump_scope(&mut self) {
         self.bump_id();
         self.scope_id = self.id;
-        self.data_mut().scope_caches = std::rc::Rc::default();
     }
 
     /// Identity of the module-level bindings (see the `scope_id` field).
@@ -1847,105 +1844,9 @@ impl Env {
         ScopeId(self.scope_id)
     }
 
-    fn invalidate_module_alias_caches(&mut self) {
-        // These caches are purely derived from visible bindings. Every Env
-        // mutation that can change OCaml component lookup visibility must drop
-        // them before later lookups rebuild the same derived view. Clones that
-        // still share the previous scope keep the previous tables.
-        self.data_mut().scope_caches = std::rc::Rc::default();
-    }
-
-    fn path_has_prefix(path: &Path, prefix: &Path) -> bool {
-        if path.same(prefix) {
-            return true;
-        }
-        match path.view() {
-            PathView::Pdot(parent, _, _) => Self::path_has_prefix(parent, prefix),
-            PathView::Pident(_) | PathView::Papply(_, _) => false,
-        }
-    }
-
-    fn module_path_scope_cache_key(path: &Path) -> Option<String> {
-        // Match `Path.flatten` in compiler/ml/path.ml:63-69: any nested
-        // `Papply` is `Contains_apply`, so env-scoped cache keys that need a
-        // single head identifier are only valid for regular dotted paths.
-        let (head, _) = path.flatten().ok()?;
-        let name = path.name();
-        if head.is_persistent() || head.stamp() == 0 {
-            Some(name)
-        } else {
-            Some(format!("{name}#{}", head.stamp()))
-        }
-    }
-
-    pub(crate) fn with_current_local_module_aliases<R>(
-        &self,
-        f: impl FnOnce(&[(Ident, Path)]) -> R,
-    ) -> R {
-        if self
-            .data
-            .scope_caches
-            .local_module_aliases
-            .borrow()
-            .is_none()
-        {
-            let mut aliases: Vec<_> = self
-                .data
-                .modules
-                .visible_local_entries()
-                .filter_map(|(id, decl)| match &decl.md_type {
-                    ModuleType::MtyAlias(_, target) => Some((*id, **target)),
-                    _ => None,
-                })
-                .collect();
-            aliases.sort_by(|(left_id, left_target), (right_id, right_target)| {
-                right_target
-                    .name()
-                    .len()
-                    .cmp(&left_target.name().len())
-                    .then_with(|| right_target.name().cmp(&left_target.name()))
-                    .then_with(|| right_id.stamp().cmp(&left_id.stamp()))
-            });
-            *self.data.scope_caches.local_module_aliases.borrow_mut() = Some(aliases);
-        }
-
-        let cache = self.data.scope_caches.local_module_aliases.borrow();
-        f(cache.as_deref().unwrap_or(&[]))
-    }
-
-    pub(crate) fn module_path_requires_env_scoped_cache(&self, module_path: &Path) -> bool {
-        if module_path.head().is_persistent() {
-            return false;
-        }
-
-        let Some(cache_key) = Self::module_path_scope_cache_key(module_path) else {
-            return false;
-        };
-
-        if let Some(cached) = self
-            .data
-            .scope_caches
-            .module_path_requires_env_scoped
-            .borrow()
-            .get(&cache_key)
-            .copied()
-        {
-            return cached;
-        }
-
-        let requires = self.with_current_local_module_aliases(|aliases| {
-            aliases.iter().any(|(_, target_path)| {
-                let target_head = target_path.head();
-                self.has_module_ident(target_head)
-                    && Self::path_has_prefix(module_path, target_path)
-            })
-        });
-        self.data
-            .scope_caches
-            .module_path_requires_env_scoped
-            .borrow_mut()
-            .insert(cache_key, requires);
-        requires
+    /// The module bound to `id` here, if one is. One probe.
+    pub(crate) fn module_binding(&self, id: &Ident) -> Option<super::env_lazy::ModuleBindingId> {
+        (self.data.module_components.find_by_ident(id)).map(|components| components.binding())
     }
 
     // ========================================================================
@@ -2382,7 +2283,6 @@ impl Env {
             ),
         );
         self.bump_scope();
-        self.invalidate_module_alias_caches();
         #[cfg(debug_assertions)]
         self.trace_bind(crate::tc::scope_trace::Ns::Module, &id);
         let decl = Arc::new(decl);
@@ -2429,7 +2329,6 @@ impl Env {
                 members: layers.trace_members(),
             });
         }
-        self.invalidate_module_alias_caches();
         let root = Arc::new(root);
         let data = self.data_mut();
         data.values
@@ -2828,28 +2727,60 @@ impl Env {
 
     /// Add a local constraint.
     pub fn add_local_constraint(&mut self, path: Path, decl: TypeDeclaration) {
+        self.add_shared_constraint(path, Arc::new(decl));
+    }
+
+    /// [`Env::add_local_constraint`] of a constraint another version has.
+    pub(crate) fn add_shared_constraint(&mut self, path: Path, decl: Arc<TypeDeclaration>) {
+        let line = self.constraint_line().cloned();
+        let base = line.as_ref().map_or(self.id, |line| line.base);
+        let len = line.as_ref().map_or(0, |line| line.len) + 1;
+        let tip = match line {
+            Some(line) if line.tip.get() == line.len => line.tip,
+            _ => Default::default(),
+        };
+        tip.set(len);
         self.bump_scope();
-        self.data_mut()
-            .local_constraints
-            .insert(path, Arc::new(decl));
+        let made = self.id;
+        let data = self.data_mut();
+        data.local_constraints.insert(path, decl);
+        data.constrained = Some(ConstraintLine { base, made, len, tip });
+    }
+
+    /// O(1).
+    fn constraint_line(&self) -> Option<&ConstraintLine> {
+        self.data.constrained.as_ref().filter(|line| line.made == self.id)
+    }
+
+    /// Whether this is `env` with local constraints added and nothing else.
+    /// `false` can also mean that they are of two lines. O(1).
+    pub(crate) fn only_adds_constraints_to(&self, env: &Env) -> bool {
+        self.constraint_line().is_some_and(|line| {
+            line.base == env.id
+                || env.constraint_line().is_some_and(|other| {
+                    std::rc::Rc::ptr_eq(&line.tip, &other.tip) && other.len <= line.len
+                })
+        })
     }
 
     /// Find a local constraint.
     pub fn find_local_constraint(&self, path: &Path) -> Option<&TypeDeclaration> {
+        self.find_local_constraint_arc(path).map(|d| d.as_ref())
+    }
+
+    /// `find_local_constraint`, shared.
+    pub(crate) fn find_local_constraint_arc(&self, path: &Path) -> Option<&Arc<TypeDeclaration>> {
         // Local constraints only exist under GADT pattern refinement; skip
         // hashing the path in the common empty case.
         if self.data.local_constraints.is_empty() {
             return None;
         }
-        self.data.local_constraints.get(path).map(|d| d.as_ref())
+        self.data.local_constraints.get(path)
     }
 
     /// Iterate over all local constraints.
-    pub fn iter_local_constraints(&self) -> impl Iterator<Item = (&Path, &TypeDeclaration)> {
-        self.data
-            .local_constraints
-            .iter()
-            .map(|(p, d)| (p, d.as_ref()))
+    pub(crate) fn iter_local_constraints(&self) -> impl Iterator<Item = (&Path, &Arc<TypeDeclaration>)> {
+        self.data.local_constraints.iter()
     }
 
     /// OCaml `Env.add_gadt_instance_level lv` (compiler/ml/env.ml:1307-1308):
@@ -3458,6 +3389,40 @@ mod tests {
         assert!(snapshot.find_value("x").is_err());
     }
 
+    /// A version adds constraints only to those on the way to it: not to a
+    /// branch beside it, and to none before another change.
+    #[test]
+    fn a_version_adds_constraints_to_the_ones_before_it() {
+        use crate::context::IdGenerator;
+        let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
+        let start = initial_env(&ctx);
+        let declaration = start.find_type("int").unwrap().clone();
+        let with = |env: &Env, name: &'static str| {
+            let mut env = env.clone();
+            env.add_local_constraint(Path::pident(Ident::create_local(name)), declaration.clone());
+            env
+        };
+        let first = with(&start, "a");
+        let second = with(&first, "b");
+        let beside = with(&first, "c");
+        let after_beside = with(&beside, "d");
+        for env in [&first, &second, &beside, &after_beside] {
+            assert!(env.only_adds_constraints_to(&start));
+            assert!(!start.only_adds_constraints_to(env));
+        }
+        assert!(second.only_adds_constraints_to(&first));
+        assert!(after_beside.only_adds_constraints_to(&beside));
+        for (env, other) in [(&first, &second), (&second, &beside), (&beside, &second), (&after_beside, &second)] {
+            assert!(!env.only_adds_constraints_to(other));
+        }
+        let mut changed = second.clone();
+        changed.add_gadt_instance_level(&ctx, 1);
+        assert!(!changed.only_adds_constraints_to(&start));
+        let changed_again = with(&changed, "e");
+        assert!(changed_again.only_adds_constraints_to(&changed));
+        assert!(!changed_again.only_adds_constraints_to(&second));
+    }
+
     #[test]
     fn extending_retained_clones_changes_only_the_extended_version() {
         use super::super::decl::{LabelArrayRef, ModuleType, ValueKind};
@@ -3889,48 +3854,23 @@ mod tests {
     }
 
     #[test]
-    fn test_module_path_requires_env_scoped_cache_tracks_active_aliases() {
-        use super::super::decl::{AliasPresence, ModuleDeclaration, ModuleType};
-
+    fn a_module_bound_again_is_another_binding() {
+        let decl = || super::super::decl::ModuleDeclaration {
+            md_type: super::super::decl::ModuleType::MtySignature(std::sync::Arc::new(vec![])),
+            md_attributes: vec![],
+            md_loc: crate::types::DeclLoc::none(),
+            md_path: None,
+        };
+        let id = Ident::create_local("M");
         let mut env = Env::empty();
-        let target_id = Ident::create_local("Target");
-        env.add_module(
-            target_id,
-            ModuleDeclaration {
-                md_type: ModuleType::MtySignature(std::sync::Arc::new(vec![])),
-                md_attributes: vec![],
-                md_loc: crate::types::DeclLoc::none(),
-                md_path: None,
-            },
-        );
-
-        let alias_id = Ident::create_local("Alias");
-        env.add_module(
-            alias_id,
-            ModuleDeclaration {
-                md_type: ModuleType::MtyAlias(
-                    AliasPresence::MtaPresent,
-                    std::sync::Arc::new(Path::pident(target_id)),
-                ),
-                md_attributes: vec![],
-                md_loc: crate::types::DeclLoc::none(),
-                md_path: None,
-            },
-        );
-
-        let target_child_path = Path::pdot(Path::pident(target_id), "Inner");
-        assert!(env.module_path_requires_env_scoped_cache(&target_child_path));
-
-        env.add_module(
-            alias_id,
-            ModuleDeclaration {
-                md_type: ModuleType::MtySignature(std::sync::Arc::new(vec![])),
-                md_attributes: vec![],
-                md_loc: crate::types::DeclLoc::none(),
-                md_path: None,
-            },
-        );
-
-        assert!(!env.module_path_requires_env_scoped_cache(&target_child_path));
+        assert!(env.module_binding(&id).is_none());
+        env.add_module(id, decl());
+        let first = env.module_binding(&id);
+        let mut inner = env.clone();
+        inner.add_module(Ident::create_local("N"), decl());
+        assert_eq!(inner.module_binding(&id), first);
+        inner.add_module(id, decl());
+        assert_ne!(inner.module_binding(&id), first);
+        assert_eq!(env.module_binding(&id), first);
     }
 }

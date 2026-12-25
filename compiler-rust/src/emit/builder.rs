@@ -51,16 +51,20 @@
 //! form ([`nests`]), and by [`Builder::seq`] when an operand is a `Seq`. `HAS_GLOBAL` starts at [`Builder::reference`] of a variable the
 //! caller knows as a JavaScript global (`var::GLOBAL`). A statement's row
 //! has no other flag.
+use super::rules_m::Part;
+use crate::string_literal::TemplateBuffer;
 pub(crate) use super::row::{Kind, Row, flag, num, var};
 use super::builder_jsx::{each_part, each_part_mut};
-use super::builder_copy::Scratch;
-use super::builder_program::{Raw, ends_case};
+pub(crate) use super::entry::Place;
+use super::entry::Entries;
+use super::builder_copy::{Scratch, unlabelled};
+use super::builder_program::{Imported, Raw};
 use super::builder_shape::{self as shape, Omitted, Shape};
 use super::raw::RawContext;
 use super::literal;
 use crate::js_ir::op::{BinOp, Number};
 use crate::js_ir::printer::{is_prefix_operator, normalize_float_literal_for_js_into};
-use oxc_allocator::{Allocator, CloneIn, GetAllocator, Vec as ArenaVec};
+use oxc_allocator::{Allocator, Box as ArenaBox, CloneIn, GetAllocator, Vec as ArenaVec};
 use oxc_ast::{ast::*, builder::AstBuilder};
 use oxc_span::SPAN;
 use oxc_syntax::{
@@ -68,6 +72,7 @@ use oxc_syntax::{
     number::{BigintBase, NumberBase},
     operator::{AssignmentOperator, BinaryOperator, LogicalOperator, UnaryOperator},
     reference::ReferenceId,
+    scope::ScopeId,
 };
 
 /// The five facts a literal has (`Number`, `Str`).
@@ -212,7 +217,7 @@ pub(crate) struct J<'a> {
 
 /// The first operand of a list a constructor consumes ([`Builder::mark`]).
 #[derive(Clone, Copy)]
-pub(crate) struct Mark(pub(super) u32);
+pub(crate) struct Mark(pub u32);
 
 /// A statement in flight, in the form the lowering's rules read (a `return`
 /// always has its value, an `if` always has both blocks): the print form is
@@ -226,11 +231,11 @@ impl<'a> S<'a> {
     /// The expression the statement evaluates first, read in place: the
     /// value of an expression statement, of a `return`, of a `throw` and of
     /// a declaration that has one; the test of an `if` and of a `while`; the
-    /// scrutinee of a `switch`. `None` for every other statement.
-    /// Its row is [`Builder::row`] of it.
-    /// O(1): the statement's node and one field of it.
+    /// scrutinee of a `switch`. `None` for every other statement. Of a
+    /// labelled loop it is that of the loop. Its row is [`Builder::row`] of
+    /// it. O(1): the statement's node and one field of it.
     pub fn value(&self) -> Option<&Expression<'a>> {
-        match &self.stmt {
+        match unlabelled(&self.stmt) {
             Statement::ExpressionStatement(statement) => Some(&statement.expression),
             Statement::ReturnStatement(statement) => statement.argument.as_ref(),
             Statement::ThrowStatement(statement) => Some(&statement.argument),
@@ -256,11 +261,21 @@ impl List {
     pub const EMPTY: List = List { start: 0, len: 0 };
     /// In [`Builder::literals`]: no function literal has this header.
     const NONE: List = List { start: u32::MAX, len: 0 };
-    /// In [`Builder::literals`]: the body is out ([`Builder::literal_body`]).
+    /// In [`Builder::literals`] and [`Builder::nested`]: the list is out
+    /// ([`Builder::literal_body`], [`Builder::take_body`]).
     pub(super) const TAKEN: List = List { start: u32::MAX, len: 1 };
     /// The list in a pool `base` statements were put before. O(1).
     pub(super) fn after(self, base: u32) -> List {
         List { start: self.start + base, len: self.len }
+    }
+    /// The inverse of [`List::after`]. O(1).
+    pub(super) fn before(self, base: u32) -> List {
+        List { start: self.start - base, len: self.len }
+    }
+    /// The `len` statements of the list from statement `at` on. O(1).
+    pub(super) fn part(self, at: usize, len: usize) -> List {
+        assert!(at + len <= self.len(), "a part outside its list");
+        List { start: self.start + at as u32, len: len as u32 }
     }
     /// Its slots in `pool`. O(1).
     pub(super) fn of<T>(self, pool: &[T]) -> &[T] {
@@ -271,7 +286,6 @@ impl List {
         self.len as usize
     }
     /// O(1).
-    #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
     pub fn is_empty(self) -> bool {
         self.len == 0
     }
@@ -280,9 +294,9 @@ impl List {
 /// The builder of one compilation unit.
 pub(crate) struct Builder<'a> {
     pub ast: AstBuilder<'a>,
-    /// The row of every node built, dense by `node_id`; entry 0 is unused
-    /// (`NodeId::DUMMY`).
-    pub(super) rows: Vec<Row>,
+    /// The row of every node built and what is known beside it, dense by
+    /// `node_id`; entry 0 is unused (`NodeId::DUMMY`).
+    pub(super) rows: Entries,
     /// Operands of the list constructors, pushed by the caller.
     pub(super) operands: Vec<J<'a>>,
     /// Statements staged for the next [`Builder::list`].
@@ -310,6 +324,9 @@ pub(crate) struct Builder<'a> {
     /// The unit prints JSX as JSX, set as
     /// [`Builder::debug`] is.
     pub preserve: bool,
+    /// What each `Qualified` names, by the payload of its row. 8 bytes a
+    /// reference to an import.
+    pub(super) imported: Vec<Imported>,
     /// The raw JavaScript of the unit, by the payload of its row.
     pub(super) raws: Vec<Raw<'a>>,
     /// The spelling of each float literal, by its row's payload less two.
@@ -324,21 +341,20 @@ pub(crate) struct Builder<'a> {
     /// written ([`Builder::keep_verbatim`]).
     pub(super) bells: u32,
     /// The member reads [`Builder::copy_members`] has still to write, the
-    /// innermost last: the copied property of each with the `aux` and the
-    /// payload of its row. Empty between calls and kept, so that a copy
+    /// innermost last: the copied property of each with the row and the fact
+    /// of the original. Empty between calls and kept, so that a copy
     /// allocates only when a chain is deeper than any before it.
-    members: Vec<(Property<'a>, u8, u32)>,
-    /// The declarations whose initialiser is a reference, as (`node_id` of
-    /// the statement, variable of the reference), in the order they were
-    /// made: sorted by id, since ids ascend. What [`Builder::alias_at`]
-    /// reads.
-    pub(super) aliases: Vec<(u32, u32)>,
-    /// The ids of the nodes from the statement [`Builder::substitute`]
+    members: Vec<(Property<'a>, Row, u32)>,
+    /// The ids of the nodes from the statement [`Builder::substitute_parameters`]
     /// walks down to the node it has in hand, and the depth of each node
     /// it has still to read (beside its work stack). Empty between calls
     /// and kept: they allocate only when a statement is deeper or wider
     /// than any before it.
     pub(super) path: Vec<u32>,
+    /// The text J-M12 writes the literals among the values of a template into.
+    pub(super) template: TemplateBuffer,
+    /// What J-M0 has still to do. Empty between calls and kept.
+    pub(super) commas: Vec<Part<'a>>,
     /// The vectors of a try of J-E9.
     pub(super) attempts: super::rules_logic::Attempts,
     pub(super) depths: Vec<u32>,
@@ -349,6 +365,13 @@ pub(crate) struct Builder<'a> {
     /// ([`Builder::literal_body`]). `List::NONE` for a header without a
     /// literal, `List::TAKEN` while the body is out. 8 bytes a header.
     pub(super) literals: Vec<List>,
+    /// The lists of the statements that hold some (a block, the branches of an
+    /// `if`, a loop, the clauses of a `switch`, a `try`), each a list in
+    /// flight. The node of the block, or of the clause, names its entry
+    /// ([`block_at`]) and holds no statement: the seal writes them there. So
+    /// the replay takes a list and puts it back in O(1), as the body of a
+    /// function literal. `List::TAKEN` while it is out. 8 bytes a list.
+    pub(super) nested: Vec<List>,
     /// The allocation of the work stack of [`Builder::references`] and
     /// [`Builder::below`], kept between walks. Such a stack holds
     /// references into the tree, which borrow it for one walk, so the
@@ -376,26 +399,29 @@ pub(crate) struct Builder<'a> {
 /// The builder of a unit borrows its arena and cannot outlive it.
 #[derive(Default)]
 pub(crate) struct Storage {
-    rows: Vec<Row>,
+    rows: Entries,
     text: String,
     shapes: Vec<Shape>,
     omitted: Vec<Omitted>,
     seen: Vec<bool>,
-    aliases: Vec<(u32, u32)>,
     pub(super) path: Vec<u32>,
+    template: TemplateBuffer,
+    commas: Vec<Part<'static>>,
     /// The vectors of a try of J-E9.
     pub(super) attempts: super::rules_logic::Attempts,
     depths: Vec<u32>,
     literals: Vec<List>,
+    nested: Vec<List>,
     spare: Vec<usize>,
     tasks: Vec<[usize; 2]>,
     operands: Vec<J<'static>>,
     staged: Vec<S<'static>>,
     pool: Vec<Option<S<'static>>>,
+    imported: Vec<Imported>,
     raws: Vec<Raw<'static>>,
     floats: Vec<&'static str>,
     comments: Vec<(u32, u32)>,
-    members: Vec<(Property<'static>, u8, u32)>,
+    members: Vec<(Property<'static>, Row, u32)>,
     spliced: Vec<Statement<'static>>,
     parts: Vec<Expression<'static>>,
     scratch: Scratch<'static>,
@@ -418,22 +444,56 @@ pub(super) fn recycle<T, U>(mut from: Vec<T>) -> Vec<U> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Reference {
     Var { variable: u32, id: u32 },
+    /// A reference to an imported module or a member of one.
+    Import { import: u32, id: u32 },
     Named { id: u32 },
     Function(u32),
 }
 
+/// The entry of [`Builder::nested`] for the list `index` of `stmt`, in the
+/// order of print: one of a block and of a loop, two of an `if`, one of each
+/// clause of a `switch`, up to three of a `try`. `None` when the statement has
+/// no such list. O(1).
+pub(super) fn block_at(stmt: &Statement<'_>, index: usize) -> Option<u32> {
+    let of = |block: &BlockStatement<'_>| Some(block.scope_id.get().expect("the list of a block").index() as u32);
+    let block = match (unlabelled(stmt), index) {
+        (Statement::IfStatement(node), 0) => &node.consequent,
+        (Statement::IfStatement(node), 1) => node.alternate.as_ref()?,
+        (Statement::WhileStatement(node), 0) => &node.body,
+        (Statement::ForStatement(node), 0) => &node.body,
+        (Statement::ForOfStatement(node), 0) => &node.body,
+        (Statement::SwitchStatement(node), index) => return Some(node.cases.get(index)?.node_id.get().index() as u32),
+        (Statement::TryStatement(node), 0) => return of(&node.block),
+        (Statement::TryStatement(node), 1 | 2) => {
+            let handler = node.handler.as_ref().map(|handler| &*handler.body);
+            return of([handler, node.finalizer.as_deref()].into_iter().flatten().nth(index - 1)?);
+        }
+        (block @ Statement::BlockStatement(_), 0) => block,
+        _ => return None,
+    };
+    let Statement::BlockStatement(block) = block else { unreachable!("the body of a statement is a block") };
+    of(block)
+}
+
+/// [`block_at`] of a list the statement has. Panics on another.
+fn list_at(stmt: &Statement<'_>, index: usize) -> u32 {
+    block_at(stmt, index).unwrap_or_else(|| panic!("statement list {index} of a statement that has no such list"))
+}
+
+/// The entries of all lists of `stmt`, in the order of print. O(1) for each.
+pub(super) fn blocks_of(stmt: &Statement<'_>) -> impl Iterator<Item = u32> {
+    (0..).map_while(move |index| block_at(stmt, index))
+}
+
 /// What [`Builder::below`] finds among the expressions of a statement: a
 /// function literal by the header its row holds, or a reference to a
-/// JavaScript global by its variable. 8 bytes.
+/// JavaScript global by its variable and the fact of its entry (its site).
+/// 12 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Below {
     Function(u32),
-    Global(u32),
+    Global(u32, u32),
 }
-
-/// In `Builder::aliases`: a declaration whose value is no reference any more,
-/// or that was released.
-const NO_ALIAS: u32 = u32::MAX;
 
 /// What a debug build says of a [`Kind::Spread`] that is no element or
 /// argument.
@@ -447,7 +507,7 @@ enum Property<'a> {
     Computed(Expression<'a>),
 }
 
-/// What a walk of [`Builder::substitute`] has still to read.
+/// What a walk of [`Builder::substitute_parameters`] has still to read.
 enum Pending<'s, 'a> {
     Statement(&'s mut Statement<'a>),
     Expression(&'s mut Expression<'a>),
@@ -473,19 +533,22 @@ impl<'a> Builder<'a> {
             indentation: "",
             rows: storage.rows,
             text: storage.text,
+            template: storage.template,
+            commas: recycle(storage.commas),
             shapes: storage.shapes,
             omitted: storage.omitted,
             seen: storage.seen,
-            aliases: storage.aliases,
             path: storage.path,
             attempts: storage.attempts,
             depths: storage.depths,
             literals: storage.literals,
+            nested: storage.nested,
             spare: storage.spare,
             tasks: storage.tasks,
             operands: recycle(storage.operands),
             staged: recycle(storage.staged),
             pool: recycle(storage.pool),
+            imported: storage.imported,
             raws: recycle(storage.raws),
             floats: recycle(storage.floats),
             comments: storage.comments,
@@ -504,19 +567,22 @@ impl<'a> Builder<'a> {
         Storage {
             rows: self.rows,
             text: self.text,
+            template: self.template,
+            commas: recycle(self.commas),
             shapes: self.shapes,
             omitted: self.omitted,
             seen: self.seen,
-            aliases: self.aliases,
             path: self.path,
             attempts: self.attempts,
             depths: self.depths,
             literals: self.literals,
+            nested: self.nested,
             spare: self.spare,
             tasks: self.tasks,
             operands: recycle(self.operands),
             staged: recycle(self.staged),
             pool: recycle(self.pool),
+            imported: self.imported,
             raws: recycle(self.raws),
             floats: recycle(self.floats),
             comments: self.comments,
@@ -527,25 +593,28 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Room for `nodes` nodes and `operands` pending operands: at most two
-    /// allocations, none when the capacity is there.
+    /// Room for `nodes` nodes, `operands` pending operands and as many members
+    /// of a copied chain: at most three allocations, none when the capacity is
+    /// there.
     #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
     pub fn reserve(&mut self, nodes: usize, operands: usize) {
         self.rows.reserve(nodes);
         self.operands.reserve(operands);
+        self.members.reserve(operands);
     }
 
     /// Start a unit with the capacity of the last one. O(1); no allocation.
     pub fn clear(&mut self) {
         self.rows.clear();
-        self.rows.push(Row { flags: 0, kind: Kind::Null, aux: 0, payload: 0 });
+        self.rows.push(Row { flags: 0, kind: Kind::Null, aux: 0, payload: 0 }, 0);
         self.operands.clear();
         self.staged.clear();
         self.pool.clear();
-        self.aliases.clear();
         self.literals.clear();
+        self.nested.clear();
         self.shapes.clear();
         self.omitted.clear();
+        self.imported.clear();
         self.raws.clear();
         self.floats.clear();
         self.comments.clear();
@@ -576,15 +645,105 @@ impl<'a> Builder<'a> {
     /// literal is one node of any size and an imported value one of two, whose
     /// parts have no row.
     pub(super) fn attach(&mut self, expr: Expression<'a>, row: Row) -> J<'a> {
+        self.attach_with(expr, row, 0)
+    }
+
+    /// [`Builder::attach`] of a node with a fact beside its row
+    /// (`emit/entry.rs`). A member read, an assignment to one and a JSX element
+    /// were given to their operands ([`Builder::hold_under`]): a debug build
+    /// asserts that every operand says where it stands.
+    pub(super) fn attach_with(&mut self, expr: Expression<'a>, row: Row, fact: u32) -> J<'a> {
         debug_assert!(
             matches!(row.kind, Kind::Json | Kind::Qualified) || Self::operands_have_rows(&expr),
             "an operand without a row that is no leaf of a printed form: the descent would stop at it"
         );
         debug_assert!(row.kind == Kind::Json || self.spreads_are_written(&expr), "{MISPLACED_SPREAD}");
         expr.set_node_id(NodeId::from_usize(self.rows.len()));
-        self.rows.push(row);
+        #[cfg(debug_assertions)]
+        self.assert_places(&expr, row);
+        self.rows.push(row, fact);
         self.steps += 1;
         J { expr, row }
+    }
+
+    /// The next node to be built is one that `operand` stands in, at `place`.
+    /// O(1): one store.
+    pub(super) fn hold_under(&mut self, operand: &Expression<'a>, place: Place) {
+        let above = self.next_id();
+        self.rows.put(operand.node_id().index(), Some((place, above)));
+    }
+
+    /// The operands of `expr` that know what they stand in, with their places:
+    /// the object of a member read, the member an assignment writes (whose own
+    /// object is that member's), the function and the tag of a JSX element.
+    /// O(1).
+    pub(super) fn each_placed(expr: &Expression<'a>, row: Row, mut each: impl FnMut(usize, Place)) {
+        match (row.kind, expr) {
+            (Kind::Dot | Kind::Index, Expression::StaticMemberExpression(node)) => each(node.object.node_id().index(), Place::Object),
+            (Kind::Dot | Kind::Index, Expression::ComputedMemberExpression(node)) => each(node.object.node_id().index(), Place::Object),
+            (Kind::Bin, Expression::AssignmentExpression(node)) => match &node.left {
+                AssignmentTarget::StaticMemberExpression(target) => each(target.node_id.get().index(), Place::Target),
+                AssignmentTarget::ComputedMemberExpression(target) => each(target.node_id.get().index(), Place::Target),
+                _ => {}
+            },
+            (Kind::Jsx, Expression::CallExpression(node)) => {
+                each(node.callee.node_id().index(), Place::Callee);
+                each(shape::argument_value(&node.arguments[0]).node_id().index(), Place::Tag);
+            }
+            _ => {}
+        }
+    }
+
+    /// That each operand of `expr`, whose id is written, says what it stands in,
+    /// and any other operand that it stands in none of the places. O(arity).
+    #[cfg(debug_assertions)]
+    pub(super) fn assert_places(&self, expr: &Expression<'a>, row: Row) {
+        if matches!(row.kind, Kind::Json | Kind::Qualified) {
+            return;
+        }
+        let id = expr.node_id().index() as u32;
+        let mut placed = smallvec::SmallVec::<[usize; 2]>::new();
+        Self::each_placed(expr, row, |operand, place| {
+            placed.push(operand);
+            assert_eq!(self.rows.above(operand), Some((place, id)), "an operand of a {:?} that does not know it", row.kind);
+        });
+        Self::each_operand(expr, |operand| {
+            let operand = operand.node_id().index();
+            // The object of an assigned member was asked when that was built.
+            if operand != 0 && !placed.contains(&operand) && !(row.kind == Kind::Bin && !placed.is_empty()) {
+                let above = self.rows.above(operand);
+                assert!(matches!(above, None | Some((Place::InTag, _))), "an operand of a {:?} that stands in {above:?}", row.kind);
+            }
+        });
+    }
+
+    /// Each operand of `expr` that knows what it stands in stands in `expr`, the
+    /// next node to be built: what a constructor that writes one of those kinds
+    /// says, for a node made of the copies of its operands. O(1).
+    pub(super) fn put_operands(&mut self, expr: &Expression<'a>, row: Row) {
+        let above = self.next_id();
+        let rows = &mut self.rows;
+        Self::each_placed(expr, row, |operand, place| rows.put(operand, Some((place, above))));
+        if row.kind == Kind::Jsx && self.preserve {
+            self.mark_keys(expr);
+        }
+    }
+
+    /// What the node `id` stands in, when that is a [`Place`]. O(1).
+    pub fn above(&self, id: u32) -> Option<(Place, u32)> {
+        self.rows.above(id as usize)
+    }
+
+    /// The row of node `id` and the fact beside it (`emit/entry.rs`). O(1).
+    #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
+    pub fn entry(&self, id: u32) -> (Row, u32) {
+        self.rows.with_fact(id as usize)
+    }
+
+    /// The id the next node gets: what a site is recorded for before the
+    /// reference is built. O(1).
+    pub fn next_id(&self) -> u32 {
+        self.rows.len() as u32
     }
 
     /// `-value`, a node of the printed form without a row of its own (the
@@ -661,6 +820,12 @@ impl<'a> Builder<'a> {
     /// which every node and statement built over it inherits: it is what
     /// the replay's descent is pruned by ([`Builder::below`]). O(1).
     pub fn reference(&mut self, variable: u32, known: u8) -> J<'a> {
+        self.reference_at(variable, known, 0)
+    }
+
+    /// [`Builder::reference`] with its site, which the lowering recorded for
+    /// [`Builder::next_id`]. O(1).
+    pub fn reference_at(&mut self, variable: u32, known: u8, site: u32) -> J<'a> {
         let expr = Expression::new_identifier_with_reference_id(
             SPAN,
             "",
@@ -679,7 +844,7 @@ impl<'a> Builder<'a> {
         if known & var::OPERATOR != 0 {
             flags |= flag::SEAL;
         }
-        self.attach(expr, Row { flags, kind: Kind::Var, aux: known, payload: variable })
+        self.attach_with(expr, Row { flags, kind: Kind::Var, aux: known, payload: variable }, site)
     }
 
     /// An identifier printed as `name`: a name the unit does not bind. `js`
@@ -736,6 +901,12 @@ impl<'a> Builder<'a> {
     /// `NaN`, `Infinity`, a leading `-` as a negation. O(length of the
     /// literal's text).
     pub fn number(&mut self, n: &Number) -> J<'a> {
+        self.number_of(n, 0)
+    }
+
+    /// [`Builder::number`] with the lowering's id of the digits of a bigint,
+    /// which its row holds.
+    pub fn number_of(&mut self, n: &Number, digits: u32) -> J<'a> {
         let row = |aux, payload| Row { flags: LITERAL, kind: Kind::Number, aux, payload };
         match n {
             Number::Int { i, c } => {
@@ -757,7 +928,7 @@ impl<'a> Builder<'a> {
                     aux |= num::POSITIVE;
                 }
                 let expr = self.bigint_literal(n.positive, &n.value);
-                self.attach(expr, row(aux, 0))
+                self.attach(expr, row(aux, digits))
             }
             Number::Float(f) => {
                 let expr = self.float_literal(&f.f);
@@ -775,12 +946,17 @@ impl<'a> Builder<'a> {
     /// `number`, which was just made, with the comment `id`: `/* A */0` is not
     /// `0` to OCaml's `=`, and prints as it. O(1).
     pub fn commented(&mut self, mut number: J<'a>, id: u32) -> J<'a> {
+        self.comment_number(&mut number, id);
+        number
+    }
+
+    /// [`Builder::commented`] of a number the caller holds. O(1).
+    pub fn comment_number(&mut self, number: &mut J<'a>, id: u32) {
         let node = number.expr.node_id().index();
         assert!(number.row.kind == Kind::Number && node + 1 == self.rows.len(), "a comment of no new number");
         number.row.flags |= flag::COMMENT;
         self.rows[node] = number.row;
         self.comments.push((node as u32, id));
-        number
     }
 
     /// The id of the comment of a number that has one. O(log of the numbers
@@ -938,6 +1114,9 @@ impl<'a> Builder<'a> {
     pub fn bin(&mut self, op: BinOp, left: J<'a>, right: J<'a>) -> J<'a> {
         debug_assert!(left.row.kind != Kind::Spread && right.row.kind != Kind::Spread, "{MISPLACED_SPREAD}");
         let row = Self::bin_row(op, left.row, right.row);
+        if op == BinOp::Eq && matches!(left.expr, Expression::StaticMemberExpression(_) | Expression::ComputedMemberExpression(_)) {
+            self.hold_under(&left.expr, Place::Target);
+        }
         let expr = match op {
             BinOp::And | BinOp::Or => {
                 let operator =
@@ -1016,9 +1195,15 @@ impl<'a> Builder<'a> {
     /// block; `tag` says the read is of a block's tag. O(length of the
     /// name).
     pub fn dot(&mut self, object: J<'a>, name: &str, position: Option<u32>, tag: bool) -> J<'a> {
+        self.dot_of(object, name, 0, position, tag)
+    }
+
+    /// [`Builder::dot`] with the lowering's id of `name`, kept beside the row.
+    pub fn dot_of(&mut self, object: J<'a>, name: &str, id: u32, position: Option<u32>, tag: bool) -> J<'a> {
+        self.hold_under(&object.expr, Place::Object);
         let row = Self::dot_row(object.row, position.map_or(0, |p| p + 1), u8::from(tag));
         let expr = if tag { self.tag_read(object.expr, name) } else { self.member(object.expr, name) };
-        self.attach(expr, row)
+        self.attach_with(expr, row, id)
     }
 
     /// The row of a member read of `object` (the `Dot` row of the table):
@@ -1046,10 +1231,12 @@ impl<'a> Builder<'a> {
     /// interpolation, whose text is copied into the arena: O(length). The
     /// tree of a JSON literal is copied by recursion on its nesting, as
     /// [`Builder::json`] parses it.
+    /// `site` is that of the copy, for a `Var` and a `Qualified`; 0 for any
+    /// other.
     /// Panics when `leaf` is not a `Var`, `Named`, `Qualified`, `Number`, `Str`, `Bool`,
     /// `Null`, `Undefined`, `Json` or a `Template` without interpolation.
     #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
-    pub fn copy_leaf(&mut self, leaf: &Expression<'a>) -> J<'a> {
+    pub fn copy_leaf(&mut self, leaf: &Expression<'a>, site: u32) -> J<'a> {
         let row = self.row(leaf);
         assert!(
             matches!(
@@ -1062,14 +1249,14 @@ impl<'a> Builder<'a> {
         // With its semantic ids: a reference is printed through its
         // reference id, which a plain clone leaves out.
         let expr = leaf.clone_in_with_semantic_ids(self.ast.allocator());
-        let copy = self.attach(expr, row);
+        let copy = self.attach_with(expr, row, site);
         if row.has(flag::COMMENT) { self.commented(copy, self.comment_of(leaf)) } else { copy }
     }
 
     /// A copy of a chain of member reads (the lowering's
     /// `Js::copy_members`): of the reads from `chain` down to the first
     /// node that is not a `Dot`, and of that node, a leaf
-    /// ([`Builder::copy_leaf`]). Each read is written again from the
+    /// ([`Builder::copy_leaf`], with `site`). Each read is written again from the
     /// innermost out with the property, the position and the tag bit of
     /// its original, and its row is computed from the row of the copy
     /// below it, as [`Builder::dot`] computes it. `made` is given the id
@@ -1081,11 +1268,11 @@ impl<'a> Builder<'a> {
     /// (O(length of its name)). Allocates outside the arena only when the
     /// chain is deeper than any copied before (`Builder::members`).
     #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
-    pub fn copy_members(&mut self, chain: &Expression<'a>, mut made: impl FnMut(u32)) -> J<'a> {
+    pub fn copy_members(&mut self, chain: &Expression<'a>, site: u32, mut made: impl FnMut(u32)) -> J<'a> {
         let base = self.members.len();
         let mut at = chain;
         loop {
-            let row = self.row(at);
+            let (row, name) = self.rows.with_fact(at.node_id().index());
             if row.kind != Kind::Dot {
                 break;
             }
@@ -1100,14 +1287,15 @@ impl<'a> Builder<'a> {
                 ),
                 _ => unreachable!("a `Dot` is built as a member expression"),
             };
-            self.members.push((property, row.aux, row.payload));
+            self.members.push((property, row, name));
             at = object;
         }
-        let mut copy = self.copy_leaf(at);
+        let mut copy = self.copy_leaf(at, site);
         made(self.last_id());
         while self.members.len() > base {
-            let (property, aux, payload) = self.members.pop().expect("a member read");
-            let row = Self::dot_row(copy.row, payload, aux);
+            let (property, original, name) = self.members.pop().expect("a member read");
+            let row = Self::dot_row(copy.row, original.payload, original.aux);
+            self.hold_under(&copy.expr, Place::Object);
             let expr = match property {
                 Property::Static(property) => {
                     Expression::new_static_member_expression(SPAN, copy.expr, property, false, &self.ast)
@@ -1116,7 +1304,7 @@ impl<'a> Builder<'a> {
                     Expression::new_computed_member_expression(SPAN, copy.expr, key, false, &self.ast)
                 }
             };
-            copy = self.attach(expr, row);
+            copy = self.attach_with(expr, row, name);
             made(self.last_id());
         }
         copy
@@ -1132,10 +1320,13 @@ impl<'a> Builder<'a> {
         self.attach(expr, row)
     }
 
-    /// `object[index]`. O(1).
+    /// `object[index]`; the value of an integer literal is kept beside the row,
+    /// whose `aux` is 1 then. O(1).
     pub fn index(&mut self, object: J<'a>, index: J<'a>) -> J<'a> {
         let flags = of_both(object.row, index.row, PURITY | flag::SUBEXPR | flag::DUPLICABLE);
-        let row = Row { flags, kind: Kind::Index, aux: 0, payload: 0 };
+        let key = index.row.int();
+        let row = Row { flags, kind: Kind::Index, aux: u8::from(key.is_some()), payload: 0 };
+        self.hold_under(&object.expr, Place::Object);
         let expr = Expression::new_computed_member_expression(
             SPAN,
             object.expr,
@@ -1143,7 +1334,7 @@ impl<'a> Builder<'a> {
             false,
             &self.ast,
         );
-        self.attach(expr, row)
+        self.attach_with(expr, row, key.unwrap_or(0) as u32)
     }
 
     /// The operands pushed from here on belong to the next list
@@ -1211,12 +1402,13 @@ impl<'a> Builder<'a> {
 
 /// T6b: statements and statement lists.
 impl<'a> Builder<'a> {
-    /// Room for `statements` statements in lists in flight and `staged`
-    /// staged ones: at most two allocations, none when the capacity is
-    /// there.
+    /// Room for `statements` statements in lists in flight, `lists` lists of
+    /// compound statements and `staged` staged statements: at most three
+    /// allocations, none when the capacity is there.
     #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
-    pub fn reserve_statements(&mut self, statements: usize, staged: usize) {
+    pub fn reserve_statements(&mut self, statements: usize, lists: usize, staged: usize) {
         self.pool.reserve(statements);
+        self.nested.reserve(lists);
         self.staged.reserve(staged);
     }
 
@@ -1237,34 +1429,68 @@ impl<'a> Builder<'a> {
             "{MISPLACED_SPREAD}"
         );
         stmt.set_node_id(NodeId::from_usize(self.rows.len()));
-        self.rows.push(row);
+        self.rows.push(row, 0);
         self.steps += 1;
         S { stmt, row }
     }
 
-    /// The statements of `list` moved out of the pool into an arena vector
-    /// of exactly that length, and the union of their rows' flags (read in
-    /// the pool, not the table). One step and one move of 24 bytes per
-    /// statement; panics on a statement taken before.
-    pub(super) fn drain(&mut self, list: List) -> (ArenaVec<'a, Statement<'a>>, u16) {
-        let mut body = ArenaVec::with_capacity_in(list.len(), &self.ast);
-        let mut flags = 0;
-        let start = list.start as usize;
-        for slot in &mut self.pool[start..start + list.len()] {
-            let statement = slot.take().expect("a statement taken twice");
-            flags |= statement.row.flags;
-            body.push(statement.stmt);
-        }
-        self.steps += list.len() as u64;
-        (body, flags)
+    /// `list` becomes a list of the statement that is being built: its entry
+    /// of [`Builder::nested`], and the union of its statements' flags. One
+    /// step and one read per statement: none is moved. Panics on a statement
+    /// taken before.
+    pub(super) fn nest(&mut self, list: List) -> (u32, u16) {
+        let flags = self.read_flags(list);
+        self.nested.push(list);
+        (self.nested.len() as u32 - 1, flags)
     }
 
-    /// `{ list }` as a block statement of the print form, without a row of
-    /// its own (the row is that of the constructor that writes it), and the
-    /// union of its statements' flags. As [`Builder::drain`].
+    /// [`Builder::flags_of`], one step per statement.
+    pub(super) fn read_flags(&mut self, list: List) -> u16 {
+        self.steps += list.len() as u64;
+        self.flags_of(list)
+    }
+
+    /// The union of the flags of the statements of `list`. O(statements).
+    fn flags_of(&self, list: List) -> u16 {
+        list.of(&self.pool).iter().fold(0, |flags, slot| flags | slot.as_ref().expect("a statement taken twice").row.flags)
+    }
+
+    /// `{ list }` as a block of the print form that names its list, without a
+    /// row of its own (the row is that of the constructor that writes it), and
+    /// the union of its statements' flags. As [`Builder::nest`].
+    pub(super) fn block_node(&mut self, list: List) -> (BlockStatement<'a>, u16) {
+        let (at, flags) = self.nest(list);
+        (self.block_named(at), flags)
+    }
+
+    /// The block of the print form that names entry `at` of
+    /// [`Builder::nested`]. O(1).
+    fn block_named(&self, at: u32) -> BlockStatement<'a> {
+        let block = BlockStatement::new(SPAN, ArenaVec::new_in(&self.ast), &self.ast);
+        block.scope_id.set(Some(ScopeId::from_usize(at as usize)));
+        block
+    }
+
+    /// [`Builder::block_node`] as a statement.
     pub(super) fn block_of(&mut self, list: List) -> (Statement<'a>, u16) {
-        let (body, flags) = self.drain(list);
-        (Statement::new_block_statement(SPAN, body, &self.ast), flags)
+        let (block, flags) = self.block_node(list);
+        (Statement::BlockStatement(ArenaBox::new_in(block, &self.ast)), flags)
+    }
+
+    /// Entry `at` of [`Builder::nested`], which stays. O(1). Panics while the
+    /// list is out.
+    pub(super) fn nested_at(&self, at: u32) -> List {
+        let list = self.nested[at as usize];
+        assert!(list != List::TAKEN, "a statement list that is out");
+        list
+    }
+
+    /// Entry `at` of [`Builder::nested`], taken out. O(1). Panics while the
+    /// list is out.
+    pub(super) fn take_nested(&mut self, at: u32) -> List {
+        let list = self.nested_at(at);
+        self.nested[at as usize] = List::TAKEN;
+        list
     }
 
     /// The row of a statement of `kind` that holds what has `flags`: their
@@ -1331,10 +1557,27 @@ impl<'a> Builder<'a> {
         self.pool[list.start as usize + index].take().expect("a statement taken twice")
     }
 
+    /// Put `statement` where statement `index` of `list` was taken. O(1).
+    /// Panics when it was not.
+    pub(super) fn put(&mut self, list: List, index: usize, statement: S<'a>) {
+        assert!(index < list.len(), "statement {index} of a list of {}", list.len());
+        let old = self.pool[list.start as usize + index].replace(statement);
+        assert!(old.is_none(), "a statement put where one is");
+    }
+
     /// The statements of `list` as the body of a program or a function,
-    /// consuming the list. One step per statement.
+    /// consuming the list. One step and one move of 24 bytes per statement.
+    /// Panics on a statement taken before.
     pub fn statements_of(&mut self, list: List) -> ArenaVec<'a, Statement<'a>> {
-        self.drain(list).0
+        self.statements_and(list, 0)
+    }
+
+    /// [`Builder::statements_of`] with room for `more` statements.
+    pub(super) fn statements_and(&mut self, list: List, more: usize) -> ArenaVec<'a, Statement<'a>> {
+        let mut body = ArenaVec::with_capacity_in(list.len() + more, &self.ast);
+        body.extend((0..list.len()).map(|index| self.take(list, index).stmt));
+        self.steps += list.len() as u64;
+        body
     }
 
     /// The expression statement `value;`, as given (J-S1 is a rule). Raw
@@ -1370,12 +1613,6 @@ impl<'a> Builder<'a> {
     /// and as what, is the seal's. O(1).
     pub fn declare(&mut self, variable: u32, kind: u8, value: Option<J<'a>>) -> S<'a> {
         let flags = value.as_ref().map_or(0, |value| value.row.flags);
-        if let Some(value) = &value {
-            if value.row.kind == Kind::Var {
-                // The id `attach_statement` gives this declaration.
-                self.aliases.push((self.rows.len() as u32, value.row.payload));
-            }
-        }
         let row = Row { aux: kind, payload: variable, ..Self::statement(Kind::Declare, flags) };
         let declarator = self.declarator(variable, value.map(|value| value.expr));
         let mut declarations = ArenaVec::with_capacity_in(1, &self.ast);
@@ -1394,9 +1631,18 @@ impl<'a> Builder<'a> {
     /// both blocks are written, an empty one too. One step per statement
     /// of the two lists.
     pub fn if_(&mut self, test: J<'a>, then: List, otherwise: List) -> S<'a> {
-        let (consequent, then_flags) = self.block_of(then);
-        let (alternate, otherwise_flags) = self.block_of(otherwise);
-        let row = Self::statement(Kind::If, test.row.flags | then_flags | otherwise_flags);
+        let flags = self.read_flags(then) | self.read_flags(otherwise);
+        self.if_with(test, then, otherwise, flags)
+    }
+
+    /// [`Builder::if_`] of two lists of which `flags` holds the union of the
+    /// statements' flags, or more. O(1): no statement is read.
+    pub(super) fn if_with(&mut self, test: J<'a>, then: List, otherwise: List, flags: u16) -> S<'a> {
+        let [consequent, alternate] = [then, otherwise].map(|list| {
+            self.nested.push(list);
+            Statement::BlockStatement(ArenaBox::new_in(self.block_named(self.nested.len() as u32 - 1), &self.ast))
+        });
+        let row = Self::statement(Kind::If, test.row.flags | flags);
         let stmt =
             Statement::new_if_statement(SPAN, test.expr, consequent, Some(alternate), &self.ast);
         self.attach_statement(stmt, row)
@@ -1440,154 +1686,60 @@ impl<'a> Builder<'a> {
     }
 }
 
-/// What the lowering's export fold reads and edits where its rows are
-/// (THREE_TREES 11.4, "T6x-e and T6x-f: the fold reads where its rows
-/// are"): the statements of a block the caller holds, the references to a
-/// variable in a statement, and the alias of a declaration.
-///
-/// A statement inside a block is the node alone: its row is in the table
-/// ([`Builder::statement_row`]). So the read by reference gives the node,
-/// and the lowering's `JsStmt::with_block_stmt`, which lends a statement
-/// handle, needs a handle that is the node (T6v, decision 3 there).
+/// What a substitution puts in the place of the parameters it replaces: the
+/// lowering's `splice::Substitution`, with its counts.
+pub(crate) trait Parameters<'a> {
+    /// What takes the place of the reference `old`, `None` when its variable
+    /// stays. O(1). A fresh node every time; the caller gives `old` back.
+    fn replaced(&mut self, b: &mut Builder<'a>, old: &Expression<'a>) -> Option<J<'a>>;
+    /// The truth of `test` when a parameter decides it (`splice::truth`, the
+    /// one rule for it). One read per negation.
+    fn truth(&mut self, b: &Builder<'a>, test: &Expression<'a>) -> Option<bool>;
+    /// What a decided conditional drops.
+    fn released(&mut self, given: super::builder_copy::Released);
+}
+
+/// Replacing parameters in a statement.
 #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
 impl<'a> Builder<'a> {
-    /// The statements of the block statement `block`. O(1). Panics on a
-    /// statement that is not a block.
-    fn body<'s>(block: &'s S<'a>) -> &'s ArenaVec<'a, Statement<'a>> {
-        let Statement::BlockStatement(node) = &block.stmt else { panic!("not a block statement") };
-        &node.body
-    }
-
-    /// [`Builder::body`], to be changed. O(1).
-    fn body_mut<'s>(block: &'s mut S<'a>) -> &'s mut ArenaVec<'a, Statement<'a>> {
-        let Statement::BlockStatement(node) = &mut block.stmt else { panic!("not a block statement") };
-        &mut node.body
-    }
-
-    /// The number of statements of the block statement `block`, a hole
-    /// counted (the lowering's `JsStmt::block_len`). O(1); counts no step.
-    pub fn block_len(&self, block: &S<'a>) -> usize {
-        Self::body(block).len()
-    }
-
-    /// Statement `index` of the block statement `block`, read where it is
-    /// (the lowering's `JsStmt::with_block_stmt`): the node by reference;
-    /// its row is [`Builder::statement_row`] of it. O(1): one indexed
-    /// read; counts no step. Panics on an index outside the block and on a
-    /// hole.
-    pub fn block_statement<'s>(&self, block: &'s S<'a>, index: usize) -> &'s Statement<'a> {
-        let statement = &Self::body(block)[index];
-        assert!(!matches!(statement, Statement::EmptyStatement(_)), "a statement taken out of its block");
-        statement
-    }
-
-    /// Statement `index` of the block statement `block`, lent to be
-    /// changed where it is (the lowering's `JsStmt::lend_block_stmt`).
-    /// O(1); counts no step. Panics as [`Builder::block_statement`] does.
-    pub fn block_statement_mut<'s>(&mut self, block: &'s mut S<'a>, index: usize) -> &'s mut Statement<'a> {
-        let statement = &mut Self::body_mut(block)[index];
-        assert!(!matches!(statement, Statement::EmptyStatement(_)), "a statement taken out of its block");
-        statement
-    }
-
-    /// Statement `index` of the block statement `block` moved out (the
-    /// lowering's `JsStmt::take_block_stmt`). The slot keeps a hole: an
-    /// empty statement, which no constructor of the builder makes, so the
-    /// statements after it keep their indexes and a hole is told from a
-    /// statement. A block with a hole is read by the functions of this
-    /// block and released; it is not given to a list, so the hole is never
-    /// printed. One step; O(1): a move of 16 bytes and one node of the
-    /// arena for the hole. Panics on an index outside the block and on a
-    /// hole.
-    pub fn take_from_block(&mut self, block: &mut S<'a>, index: usize) -> S<'a> {
-        let hole = Statement::new_empty_statement(SPAN, &self.ast);
-        let slot = &mut Self::body_mut(block)[index];
-        assert!(!matches!(slot, Statement::EmptyStatement(_)), "a statement taken out of its block");
-        let stmt = std::mem::replace(slot, hole);
-        self.steps += 1;
-        let row = self.statement_row(&stmt);
-        S { stmt, row }
-    }
-
-    /// The variable the declaration with the id `id` binds its own to,
-    /// when its initialiser is a reference (the lowering's
-    /// `JsStmt::alias_at`). The id is a key: the node is not found. A
-    /// binary search among the declarations whose initialiser is a
-    /// reference: O(log of their number); counts no step.
-    pub fn alias_at(&self, id: u32) -> Option<u32> {
-        let at = self.aliases.binary_search_by_key(&id, |&(declaration, _)| declaration).ok()?;
-        Some(self.aliases[at].1).filter(|variable| *variable != NO_ALIAS)
-    }
-
-    /// The declaration `id` binds no alias any more. O(log of the alias
-    /// declarations): its entry stays, dead.
-    pub(super) fn forget_alias(&mut self, id: u32) {
-        if let Ok(at) = self.aliases.binary_search_by_key(&id, |&(declaration, _)| declaration) {
-            self.aliases[at].1 = NO_ALIAS;
-        }
-    }
-
-    /// Record that the initialiser of the declaration `id` is now `value`:
-    /// what [`Builder::substitute`] does when it replaces one. O(log of
-    /// the alias declarations).
-    fn realias(&mut self, id: u32, value: Row) {
-        if let Ok(at) = self.aliases.binary_search_by_key(&id, |&(declaration, _)| declaration) {
-            self.aliases[at].1 = if value.kind == Kind::Var { value.payload } else { NO_ALIAS };
-        }
-    }
-
-    /// Replace references to `variable` inside the statement `statement`,
-    /// which the caller holds, each by what `make` gives: at most `uses`,
-    /// and the walk stops at the last (the lowering's
-    /// `JsStmt::substitute`). Returns the number replaced. A reference is
-    /// a `Var` node of exactly that variable; what replaces it is not
-    /// entered. The statement stays where it is and keeps its id. Of the
-    /// rows of the nodes above a replaced reference the facts the rules
-    /// read are not written again: the lowering replaces a strictly pure
-    /// reference by a strictly pure expression after the last rule that
-    /// reads them ran. (One can be out of date then, to the safe side: a
-    /// division is pure once its divisor is a literal.) The flags a node holds when an operand holds them
-    /// (`HAS_FUN`, `SEAL`, `HAS_GLOBAL`) are written: what replaces a
-    /// reference can be a reference to a JavaScript global, and the
-    /// replay's descent, which runs after the fold, is pruned by the flag
-    /// ([`Builder::below`]). They go into the row of every node and
-    /// statement from the reference up to `statement`, and into the
-    /// handle's row.
+    /// The lowering's `JsStmt::substitute_parameters`: each reference in the
+    /// expressions of `statement`, which the caller holds, becomes what
+    /// `parameters` gives for it; what it gives is not entered. A conditional
+    /// whose test a parameter decides becomes its branch, which is read then,
+    /// and a negation it decides a boolean. The statements of its lists and
+    /// the bodies of its function literals are not read. Returns the number of
+    /// references replaced. The statement keeps its id.
+    ///
+    /// Of the rows of the nodes above, two things are written again:
+    ///
+    /// - the flags a node holds when an operand holds them ([`Builder::inherit`]);
+    /// - `PURE` and `STRICT`, where a node could gain them: `x / d` when `d`
+    ///   became a literal that cannot throw, and what a branch was chosen in.
+    ///   The dead status of a declaration and the roots of the shake read them
+    ///   afterwards. The other facts are of rules that ran before.
     ///
     /// Where the form of a node depends on whether its direct operand is
     /// `undefined`, the node gets the form its constructor gives it, since
     /// OCaml decides when it prints: an optional field of a block is left
     /// out ([`Builder::leave_out`]), and the one argument of a call or of
-    /// `Primitive_option.some` is dropped when it is the unit value. These
-    /// references are replaced where their parent is read, so with fewer
-    /// `uses` than references they come before the others below it.
+    /// `Primitive_option.some` is dropped when it is the unit value.
     ///
-    /// One step per node the walk reads, until the last reference
-    /// replaced: O(nodes of the statement); and, for a replacement that
-    /// brings such a flag, one store per node above it; for a block that
-    /// leaves a field out, one step per operand it leaves out then (the path from the
-    /// statement to the node in hand is kept in [`Builder::path`], one
-    /// entry a level). The work stack is one vector of the call (its
-    /// references borrow the statement, so the builder cannot keep it):
-    /// one allocation a call that has a use to replace, none per node.
-    /// Panics on a node no constructor of the builder makes: the slice
-    /// that adds a constructor adds its arm.
-    pub fn substitute(
-        &mut self,
-        statement: &mut S<'a>,
-        variable: u32,
-        uses: u32,
-        mut make: impl FnMut(&mut Self) -> J<'a>,
-    ) -> u32 {
+    /// One step per node read: O(nodes of the expressions but the branches that
+    /// go); one per node released; one store per node above a replacement that
+    /// brings a flag; one step per operand a block leaves out; and per node that
+    /// can gain a fact one step and one read of its operands
+    /// ([`Builder::gain_purity`]). Nothing is allocated once the kept vectors
+    /// have held as much. Panics on a node no constructor of the builder makes.
+    pub fn substitute_parameters(&mut self, statement: &mut S<'a>, parameters: &mut impl Parameters<'a>) -> u32 {
         let mut replaced = 0;
-        if uses == 0 {
-            return replaced;
-        }
+        // What decided conditionals drop waits here for the end of the walk.
+        let dropped = self.operands.len();
         let (mut path, mut depths) = (std::mem::take(&mut self.path), std::mem::take(&mut self.depths));
         // The inherited flags the replacements brought, and the depth of
         // what was pushed since the last pop: one below the node read.
         let (mut added, mut below) = (0, 0);
-        let mut work = vec![Pending::Statement(&mut statement.stmt)];
+        let mut work: Vec<Pending<'_, 'a>> = recycle(std::mem::take(&mut self.tasks));
+        work.push(Pending::Statement(&mut statement.stmt));
         while !work.is_empty() {
             depths.resize(work.len(), below);
             let (pending, depth) = (work.pop().expect("a pending node"), depths.pop().expect("its depth") as usize);
@@ -1601,8 +1753,7 @@ impl<'a> Builder<'a> {
                     match statement {
                         Statement::ExpressionStatement(node) => {
                             // Raw JavaScript is written as a statement here.
-                            if self.is_reference(&node.expression, variable) {
-                                let copy = make(self);
+                            if let Some(copy) = self.replacement(&node.expression, parameters) {
                                 self.place(copy.row, RawContext::Statement);
                                 added |= self.inherit(&path, copy.row);
                                 node.expression = copy.expr;
@@ -1618,11 +1769,7 @@ impl<'a> Builder<'a> {
                         Statement::VariableDeclaration(node) => {
                             for declarator in node.declarations.iter_mut() {
                                 let Some(init) = &mut declarator.init else { continue };
-                                // The initialiser itself: the alias table
-                                // names this declaration.
-                                if self.is_reference(init, variable) {
-                                    let copy = make(self);
-                                    self.realias(id, copy.row);
+                                if let Some(copy) = self.replacement(init, parameters) {
                                     // The declaration is above it too.
                                     added |= self.inherit(&path, copy.row);
                                     *init = copy.expr;
@@ -1635,80 +1782,104 @@ impl<'a> Builder<'a> {
                         Statement::IfStatement(node) => {
                             let node = &mut **node;
                             work.push(Pending::Expression(&mut node.test));
-                            work.push(Pending::Statement(&mut node.consequent));
-                            work.extend(node.alternate.as_mut().map(Pending::Statement));
                         }
-                        Statement::BlockStatement(node) => work.extend(node.body.iter_mut().map(Pending::Statement)),
                         Statement::WhileStatement(node) => {
                             let node = &mut **node;
                             work.push(Pending::Expression(&mut node.test));
-                            work.push(Pending::Statement(&mut node.body));
                         }
                         Statement::LabeledStatement(node) => work.push(Pending::Statement(&mut node.body)),
                         Statement::ForStatement(node) => {
                             let node = &mut **node;
                             // The row of a labelled loop is its label's.
                             let row = path.iter().rev().find(|id| **id != 0).copied().expect("the row of the loop");
-                            let replace = |b: &mut Self| {
-                                (replaced < uses).then(|| {
-                                    let copy = make(b);
-                                    added |= b.inherit(&path, copy.row);
-                                    replaced += 1;
-                                    copy
-                                })
+                            let replace = |b: &mut Self, old: &Expression<'a>| {
+                                let copy = b.replacement(old, parameters)?;
+                                added |= b.inherit(&path, copy.row);
+                                replaced += 1;
+                                Some(copy)
                             };
                             let made = self.rows.len();
-                            self.substitute_range(node, row as usize, variable, replace);
+                            self.substitute_range(node, row as usize, replace);
                             Self::each_of_range_mut(&mut node.init, &mut node.test, |value| {
                                 // What `make` gave is not entered.
                                 if value.node_id().index() < made {
                                     work.push(Pending::Expression(value));
                                 }
                             });
-                            work.push(Pending::Statement(&mut node.body));
                         }
                         Statement::ForOfStatement(node) => {
                             let node = &mut **node;
                             work.push(Pending::Expression(&mut node.right));
-                            work.push(Pending::Statement(&mut node.body));
                         }
                         Statement::SwitchStatement(node) => {
                             let node = &mut **node;
                             work.push(Pending::Expression(&mut node.discriminant));
-                            let statements = node.cases.iter_mut().flat_map(|case| case.consequent.iter_mut());
-                            work.extend(statements.filter(|statement| !ends_case(statement)).map(Pending::Statement));
                         }
-                        Statement::TryStatement(node) => {
-                            let node = &mut **node;
-                            let handler = node.handler.as_mut().map(|handler| &mut handler.body);
-                            for block in [Some(&mut node.block), handler, node.finalizer.as_mut()].into_iter().flatten() {
-                                work.extend(block.body.iter_mut().map(Pending::Statement));
-                            }
-                        }
-                        Statement::BreakStatement(_)
+                        Statement::BlockStatement(_)
+                        | Statement::TryStatement(_)
+                        | Statement::BreakStatement(_)
                         | Statement::ContinueStatement(_)
-                        | Statement::DebuggerStatement(_)
-                        | Statement::EmptyStatement(_) => {}
+                        | Statement::DebuggerStatement(_) => {}
                         _ => unreachable!("a statement no constructor of the builder makes"),
-                    }
-                    if replaced == uses {
-                        break;
                     }
                     continue;
                 }
                 Pending::Expression(expr) => expr,
             };
-            if self.is_reference(expr, variable) {
-                let copy = make(self);
+            if let Some(copy) = self.replacement(expr, parameters) {
                 added |= self.inherit(&path, copy.row);
+                self.take_place(&path, expr, &copy);
+                self.gains(&path, self.row(expr), copy.row);
                 *expr = copy.expr;
                 replaced += 1;
-                if replaced == uses {
-                    break;
+                continue;
+            }
+            let mut row = self.row(expr);
+            while row.kind == Kind::Cond
+                && let Expression::ConditionalExpression(node) = &*expr
+                && let Some(truth) = parameters.truth(self, &node.test)
+            {
+                let place = Expression::new_null_literal(SPAN, &self.ast);
+                let whole = std::mem::replace(expr, place);
+                let Expression::ConditionalExpression(node) = whole else { unreachable!("just matched") };
+                let node = node.unbox();
+                let (kept, gone) = if truth { (node.consequent, node.alternate) } else { (node.alternate, node.consequent) };
+                for gone in [node.test, gone] {
+                    let row = self.row(&gone);
+                    self.operands.push(J { expr: gone, row });
+                }
+                let branch = J { row: self.row(&kept), expr: kept };
+                // The branch comes where the conditional stood.
+                let place = self.above(node.node_id.get().index() as u32);
+                self.rows.put(branch.expr.node_id().index(), place);
+                self.new_key(&path, place, branch.row);
+                added |= self.inherit(&path, branch.row);
+                self.gains(&path, row, branch.row);
+                row = branch.row;
+                *expr = branch.expr;
+                self.steps += 1;
+            }
+            // The branch itself can be a reference.
+            if row.kind == Kind::Var {
+                if let Some(copy) = self.replacement(expr, parameters) {
+                    added |= self.inherit(&path, copy.row);
+                    self.take_place(&path, expr, &copy);
+                    self.gains(&path, row, copy.row);
+                    *expr = copy.expr;
+                    replaced += 1;
                 }
                 continue;
             }
-            let row = self.row(expr);
+            if row.kind == Kind::Not
+                && let Some(truth) = parameters.truth(self, expr)
+            {
+                let literal = self.boolean(truth);
+                self.take_place(&path, expr, &literal);
+                self.gains(&path, row, literal.row);
+                let expr = std::mem::replace(expr, literal.expr);
+                self.operands.push(J { expr, row });
+                continue;
+            }
             if matches!(row.kind, Kind::Json | Kind::Qualified) {
                 continue;
             }
@@ -1765,10 +1936,9 @@ impl<'a> Builder<'a> {
                     let node = &mut **node;
                     if matches!(row.kind, Kind::Call | Kind::Optional)
                         && let [argument] = node.arguments.as_mut_slice()
-                        && self.is_reference(shape::argument_value(argument), variable)
+                        && let Some(copy) = self.replacement(shape::argument_value(argument), parameters)
                     {
                         self.steps += 1;
-                        let copy = make(self);
                         added |= self.inherit(&path, copy.row);
                         replaced += 1;
                         if copy.row.kind == Kind::Undefined && copy.row.aux == 1 {
@@ -1778,9 +1948,6 @@ impl<'a> Builder<'a> {
                             }
                         } else {
                             *shape::argument_value_mut(argument) = copy.expr;
-                        }
-                        if replaced == uses {
-                            break;
                         }
                         work.push(Pending::Expression(&mut node.callee));
                         continue;
@@ -1811,11 +1978,8 @@ impl<'a> Builder<'a> {
                     let mut undefined = false;
                     for field in node.properties.iter_mut().rev().filter(|field| shape::is_optional(field)) {
                         let value = shape::property_value_mut(field);
-                        if replaced == uses || !self.is_reference(value, variable) {
-                            continue;
-                        }
+                        let Some(copy) = self.replacement(value, parameters) else { continue };
                         self.steps += 1;
-                        let copy = make(self);
                         added |= self.inherit(&path, copy.row);
                         replaced += 1;
                         undefined |= copy.row.kind == Kind::Undefined;
@@ -1823,9 +1987,6 @@ impl<'a> Builder<'a> {
                     }
                     if undefined {
                         self.leave_out(node);
-                    }
-                    if replaced == uses {
-                        break;
                     }
                     work.extend(
                         node.properties
@@ -1843,27 +2004,31 @@ impl<'a> Builder<'a> {
                 }
                 // The arrow a record rest calls: it holds no operand.
                 Expression::ArrowFunctionExpression(node) if node.node_id.get() == NodeId::DUMMY => {}
-                // The body of a function literal is a list by header, not
-                // below its node ([`Builder::function`]): the walk that
-                // enters it, as rows enter a `JFun`, is T6v's.
-                Expression::ArrowFunctionExpression(_) => {
-                    panic!("a substitution in a statement with a function literal is not built (T6v)")
-                }
+                // The body of a function literal is a list by header, whose
+                // statements the caller walks.
+                Expression::ArrowFunctionExpression(_) => {}
                 _ => unreachable!("an expression no constructor of the builder makes"),
             }
         }
-        drop(work);
-        // A loop whose bound was replaced has another kind of bound.
-        statement.row = self.statement_row(&statement.stmt);
+        self.tasks = recycle(work);
         path.clear();
         depths.clear();
         (self.path, self.depths) = (path, depths);
+        while self.operands.len() > dropped {
+            let value = self.operands.pop().expect("what a conditional dropped");
+            self.release(value, |given| parameters.released(given));
+        }
+        if self.statement_row(&statement.stmt).has(flag::GAINS) {
+            self.gain_purity(&statement.stmt);
+        }
+        // A loop whose bound was replaced has another kind of bound.
+        statement.row = self.statement_row(&statement.stmt);
         replaced
     }
 
     /// Give the rows of the nodes of `path` the flags a node holds when
     /// an operand holds them, of the row `brought` of an expression put
-    /// below them ([`Builder::substitute`]); returns those flags. A node
+    /// below them ([`Builder::substitute_parameters`]); returns those flags. A node
     /// of a printed form without a row of its own (id 0) is passed. `SEAL`
     /// starts here when the node above the expression is not in print form
     /// over it, as in the node's constructor ([`nests`]). O(1)
@@ -1881,6 +2046,134 @@ impl<'a> Builder<'a> {
             }
         }
         flags
+    }
+
+    /// What takes the place of `expr` when it is a reference to a parameter.
+    /// O(1).
+    fn replacement(&mut self, expr: &Expression<'a>, parameters: &mut impl Parameters<'a>) -> Option<J<'a>> {
+        if self.row(expr).kind != Kind::Var {
+            return None;
+        }
+        parameters.replaced(self, expr)
+    }
+
+    /// A node of row `new` stands where one of row `old` stood, below the last
+    /// node of `path`: when a node above can gain `PURE` or `STRICT` by it, each
+    /// node of the path is marked `GAINS`. One store per node not marked
+    /// before, so O(nodes marked) for all calls of a substitution.
+    fn gains(&mut self, path: &[u32], old: Row, new: Row) {
+        let divides = |row: Row| row.kind == Kind::Bin && [BinOp::Div, BinOp::Mod, BinOp::Pow].iter().any(|op| row.aux == *op as u8);
+        let parent = path.iter().rev().find(|id| **id != 0).map(|id| self.rows[*id as usize]);
+        if new.flags & !old.flags & PURITY == 0 && !(new.kind == Kind::Number && parent.is_some_and(divides)) {
+            return;
+        }
+        for &id in path.iter().rev().filter(|id| **id != 0) {
+            let row = &mut self.rows[id as usize];
+            if row.has(flag::GAINS) {
+                break;
+            }
+            row.flags |= flag::GAINS;
+        }
+    }
+
+    /// Compute `PURE` and `STRICT` of the nodes of `statement` marked `GAINS`
+    /// again, each once and after its operands, and take the mark away. A fact
+    /// is only added: an operand is replaced by one with at least its facts, and
+    /// the lowering may have set `STRICT` itself. One step per marked node, and
+    /// one read per operand of it.
+    fn gain_purity(&mut self, statement: &Statement<'a>) {
+        let mut work: Vec<(&Expression<'a>, bool)> = recycle(std::mem::take(&mut self.tasks));
+        let mut at = statement;
+        self.rows[at.node_id().index()].flags &= !flag::GAINS;
+        if let Statement::LabeledStatement(node) = at {
+            at = &node.body;
+            if at.node_id().index() != 0 {
+                self.rows[at.node_id().index()].flags &= !flag::GAINS;
+            }
+        }
+        Self::each_own(at, |value| work.push((value, false)));
+        while let Some((expr, read)) = work.pop() {
+            let id = expr.node_id().index();
+            if !self.rows[id].has(flag::GAINS) {
+                continue;
+            }
+            if !read {
+                self.steps += 1;
+                work.push((expr, true));
+                Self::each_operand(expr, |operand| {
+                    // An operand of the print form has no row.
+                    if operand.node_id().index() != 0 {
+                        work.push((operand, false));
+                    }
+                });
+                continue;
+            }
+            let purity = self.purity(expr, self.rows[id]);
+            let row = &mut self.rows[id];
+            row.flags = (row.flags | purity) & !flag::GAINS;
+        }
+        self.tasks = recycle(work);
+    }
+
+    /// `PURE` and `STRICT` of `expr`, of the row `row`, by its operands, as its
+    /// constructor computes them. O(arity).
+    fn purity(&self, expr: &Expression<'a>, row: Row) -> u16 {
+        let all = |b: &Self| {
+            let mut all = PURITY;
+            Self::each_operand(expr, |operand| {
+                if operand.node_id().index() != 0 {
+                    all &= b.row(operand).flags;
+                }
+            });
+            all
+        };
+        match (row.kind, expr) {
+            (Kind::Bin, Expression::BinaryExpression(node)) => {
+                let (left, right) = (self.row(&node.left), self.row(&node.right));
+                let op = [BinOp::Div, BinOp::Mod, BinOp::Pow].into_iter().find(|op| row.aux == *op as u8);
+                match op {
+                    Some(op) => bin_flags(op, left, right) & PURITY,
+                    None if left.has(flag::PURE) && right.has(flag::PURE) => PURITY,
+                    None => 0,
+                }
+            }
+            (Kind::Bin, Expression::LogicalExpression(node)) => {
+                if self.row(&node.left).has(flag::PURE) && self.row(&node.right).has(flag::PURE) { PURITY } else { 0 }
+            }
+            // `Array.isArray(x)`; a call of anything else runs code.
+            (Kind::Call, Expression::CallExpression(node)) => match node.arguments.as_slice() {
+                [argument] if self.is_array_is_array(&node.callee) => self.row(shape::argument_value(argument)).flags & PURITY,
+                _ => 0,
+            },
+            // An assignment too: `Bin` over neither of the forms above.
+            (Kind::Bin | Kind::New | Kind::Await | Kind::Spread | Kind::Raw | Kind::FlatCall | Kind::Jsx | Kind::RecordRest, _) => 0,
+            // One with a spread that can run a getter.
+            (Kind::Object, _) if row.aux == 1 => 0,
+            _ => all(self),
+        }
+    }
+
+    /// `new`, which nothing holds yet, comes where `old` stands, below the last
+    /// node of `path`: what `old` stood in is what it stands in, and a member
+    /// read whose key it becomes keeps the value of an integer literal
+    /// ([`Builder::index`]). O(1).
+    fn take_place(&mut self, path: &[u32], old: &Expression<'a>, new: &J<'a>) {
+        let place = self.above(old.node_id().index() as u32);
+        self.rows.put(new.expr.node_id().index(), place);
+        self.new_key(path, place, new.row);
+    }
+
+    /// The part of [`Builder::take_place`] about a key: a node of row `new`
+    /// stands at `place` now, below the last node of `path`. O(1).
+    fn new_key(&mut self, path: &[u32], place: Option<(Place, u32)>, new: Row) {
+        let parent = path.last().map_or(0, |id| *id as usize);
+        if self.rows[parent].kind == Kind::Index
+            && place.is_none_or(|(place, _)| place != Place::Object)
+            && let Some(key) = new.int()
+        {
+            self.rows[parent].aux = 1;
+            self.rows.set_fact(parent, key as u32);
+        }
     }
 
     /// The operands of `expr`, pushed on `out` in order: what a walk that
@@ -2034,10 +2327,15 @@ impl<'a> Builder<'a> {
     /// counts no step. The work stack is the builder's kept storage
     /// ([`recycle`]): nothing is allocated once it has held an expression
     /// as wide and as deep.
-    pub fn references(&mut self, e: &J<'a>, mut visit: impl FnMut(&Self, Reference)) -> u32 {
+    pub fn references(&mut self, e: &J<'a>, visit: impl FnMut(&Self, Reference)) -> u32 {
+        self.references_in(&e.expr, visit)
+    }
+
+    /// [`Builder::references`] of an expression where it stands.
+    pub(super) fn references_in(&mut self, e: &Expression<'a>, mut visit: impl FnMut(&Self, Reference)) -> u32 {
         let mut work: Vec<&Expression<'a>> = recycle(std::mem::take(&mut self.spare));
         let mut read = 0;
-        work.push(&e.expr);
+        work.push(e);
         while let Some(expr) = work.pop() {
             read += 1;
             let id = expr.node_id().index() as u32;
@@ -2046,7 +2344,8 @@ impl<'a> Builder<'a> {
                 Kind::Var => visit(self, Reference::Var { variable: row.payload, id }),
                 Kind::Named => visit(self, Reference::Named { id }),
                 Kind::Fun => visit(self, Reference::Function(row.payload)),
-                Kind::Json | Kind::Qualified | Kind::Raw => {}
+                Kind::Qualified => visit(self, Reference::Import { import: self.imported[row.payload as usize].import, id }),
+                Kind::Json | Kind::Raw => {}
                 _ => {
                     // The identifier an assignment writes is no operand
                     // of the node: it is read here, before the value.
@@ -2080,17 +2379,12 @@ impl<'a> Builder<'a> {
     /// decision 27, lists the sites); [`Builder::bin`] itself takes any
     /// identifier.
     pub(super) fn assigned(&self, expr: &Expression<'a>, row: Row) -> Option<u32> {
-        if row.kind != Kind::Bin || row.aux != BinOp::Eq as u8 {
+        let id = self.written(expr, row)?;
+        if self.rows[id as usize].kind == Kind::Qualified {
             return None;
         }
-        let Expression::AssignmentExpression(node) = expr else { return None };
-        let AssignmentTarget::AssignmentTargetIdentifier(target) = &node.left else { return None };
-        let id = target.node_id.get().index();
-        if self.rows[id].kind == Kind::Qualified {
-            return None;
-        }
-        debug_assert!(self.rows[id].kind == Kind::Var, "an assignment to an identifier that is no reference to a variable");
-        Some(id as u32)
+        debug_assert!(self.rows[id as usize].kind == Kind::Var, "an assignment to an identifier that is no reference to a variable");
+        Some(id)
     }
 
     /// Whether `expr` is a reference to `variable`: a `Var` row of that
@@ -2098,6 +2392,16 @@ impl<'a> Builder<'a> {
     pub(super) fn is_reference(&self, expr: &Expression<'a>, variable: u32) -> bool {
         let row = self.row(expr);
         row.kind == Kind::Var && row.payload == variable
+    }
+
+    /// The node of the identifier an assignment writes, of any kind. O(1).
+    pub(super) fn written(&self, expr: &Expression<'a>, row: Row) -> Option<u32> {
+        if row.kind != Kind::Bin || row.aux != BinOp::Eq as u8 {
+            return None;
+        }
+        let Expression::AssignmentExpression(node) = expr else { return None };
+        let AssignmentTarget::AssignmentTargetIdentifier(target) = &node.left else { return None };
+        Some(target.node_id.get().index() as u32)
     }
 }
 
@@ -2183,84 +2487,27 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// The statements of list `index` of the statement `stmt`
-    /// ([`Builder::bodies`]), in the node that holds them. O(1). Panics
-    /// when the statement has no such list.
-    fn list_of<'s>(stmt: &'s mut Statement<'a>, index: usize) -> &'s mut ArenaVec<'a, Statement<'a>> {
-        let mut stmt = stmt;
-        if let Statement::LabeledStatement(node) = stmt {
-            stmt = &mut node.body;
-        }
-        let block = match (stmt, index) {
-            (block @ Statement::BlockStatement(_), 0) => Some(block),
-            (Statement::IfStatement(node), 0) => Some(&mut node.consequent),
-            (Statement::IfStatement(node), 1) => node.alternate.as_mut(),
-            (Statement::WhileStatement(node), 0) => Some(&mut node.body),
-            (Statement::ForStatement(node), 0) => Some(&mut node.body),
-            (Statement::ForOfStatement(node), 0) => Some(&mut node.body),
-            (Statement::SwitchStatement(node), index) => return &mut node.cases[index].consequent,
-            (Statement::TryStatement(node), index) => {
-                let handler = node.handler.is_some();
-                return match index {
-                    0 => &mut node.block.body,
-                    1 if handler => &mut node.handler.as_mut().expect("a handler").body.body,
-                    index if index == 1 + usize::from(handler) && node.finalizer.is_some() => {
-                        &mut node.finalizer.as_mut().expect("a finaliser").body
-                    }
-                    _ => panic!("statement list {index} of a statement that has no such list"),
-                };
-            }
-            _ => None,
-        };
-        match block {
-            Some(Statement::BlockStatement(node)) => &mut node.body,
-            _ => panic!("statement list {index} of a statement that has no such list"),
-        }
-    }
-
     /// List `index` of the statement `statement` taken out of it as a
-    /// list in flight (the lowering's `JsStmt::body`): its statements are
-    /// moved from the node into the pool, each with its row from the
-    /// table, and the node keeps an empty vector with its capacity, which
-    /// [`Builder::set_body`] fills again. One step, and one step and one
-    /// move of 16 bytes per statement: the builder keeps a compound
-    /// statement as a node (T6b). The statements are appended to the pool
-    /// of lists in flight, which is cleared a unit and not before: a list
-    /// taken k times in a unit leaves k times its length there, and the
-    /// pool allocates when it grows. Panics when the statement has no
-    /// such list. (Named
-    /// `take_body`: `Builder::body` is the reader of a block's statements.)
+    /// list in flight (the lowering's `JsStmt::body`). One step; O(1): the
+    /// statement keeps its lists as lists until the seal
+    /// ([`Builder::nested`]), so no statement of it is moved or read. Panics
+    /// when the statement has no such list and while the list is out. (Named
+    /// `take_body`: `Builder::bodies` counts the lists.)
     pub fn take_body(&mut self, statement: &mut S<'a>, index: usize) -> List {
-        let Self { rows, pool, .. } = self;
-        let body = Self::list_of(&mut statement.stmt, index);
-        // The `break` of a case is no statement of its list: it stays.
-        let count = body.len() - usize::from(body.last().is_some_and(ends_case));
-        let (start, len) = (pool.len() as u32, count as u32);
-        pool.extend(body.drain(..count).map(|stmt| {
-            let row = rows[stmt.node_id().index()];
-            Some(S { stmt, row })
-        }));
-        self.steps += 1 + u64::from(len);
-        List { start, len }
+        self.steps += 1;
+        self.take_nested(list_at(&statement.stmt, index))
     }
 
     /// `list` becomes list `index` of the statement `statement`, in place
     /// of the one [`Builder::take_body`] took (the lowering's
-    /// `JsStmt::set_body`); the list is consumed. The statements are moved
-    /// into the vector the taken ones came from: nothing is allocated in
-    /// the arena when the list is no longer than that one. The row of
-    /// `statement` is not written again. One step, and one step and one
-    /// move of 24 bytes per statement. Panics when the statement has no
-    /// such list, when that list was not taken, and on a statement of
-    /// `list` taken before.
+    /// `JsStmt::set_body`); the list is consumed. The row of `statement` is
+    /// not written again. One step; O(1). Panics when the statement has no
+    /// such list and when that list was not taken.
     pub fn set_body(&mut self, statement: &mut S<'a>, index: usize, list: List) {
-        let body = Self::list_of(&mut statement.stmt, index);
-        let exit = if body.last().is_some_and(ends_case) { body.pop() } else { None };
-        assert!(body.is_empty(), "a statement list put back that was not taken");
-        let start = list.start as usize;
-        body.extend(self.pool[start..start + list.len()].iter_mut().map(|slot| slot.take().expect("a statement taken twice").stmt));
-        body.extend(exit);
-        self.steps += 1 + list.len() as u64;
+        let slot = &mut self.nested[list_at(&statement.stmt, index) as usize];
+        assert!(*slot == List::TAKEN, "a statement list put back that was not taken");
+        *slot = list;
+        self.steps += 1;
     }
 
     /// `body` is the body of the new function literal of `header`
@@ -2325,16 +2572,12 @@ impl<'a> Builder<'a> {
     /// in the handle and in the table, and loses no flag: a flag of a
     /// statement says "may hold", so a list that lost its last function
     /// literal leaves a flag a descent follows and finds nothing under.
-    /// One step, and one step, one move of 24 bytes and one flag read per
-    /// statement; one store of the row. The node's vector grows in the
-    /// arena when the list is longer than the one taken. Panics as
-    /// [`Builder::set_body`] does.
+    /// One step, and one step and one flag read per statement; one store of
+    /// the row. Panics as [`Builder::set_body`] does, and on a statement of
+    /// `list` taken before.
     pub fn set_body_adopting(&mut self, statement: &mut S<'a>, index: usize, list: List) {
-        let start = list.start as usize;
-        let mut flags = 0;
-        for slot in &self.pool[start..start + list.len()] {
-            flags |= slot.as_ref().expect("a statement taken twice").row.flags;
-        }
+        let flags = self.flags_of(list);
+        self.steps += list.len() as u64;
         self.set_body(statement, index, list);
         statement.row.flags |= flags & INHERITED;
         self.rows[statement.stmt.node_id().index()] = statement.row;
@@ -2428,7 +2671,7 @@ impl<'a> Builder<'a> {
                     visit(Below::Function(row.payload));
                 }
                 Kind::Var => {
-                    if visit(Below::Global(row.payload)) {
+                    if visit(Below::Global(row.payload, self.rows.with_fact(id).1)) {
                         self.qualified = true;
                         self.rows[id].aux |= var::QUALIFIED;
                     }
@@ -2440,7 +2683,7 @@ impl<'a> Builder<'a> {
                     if let Some(target) = self.assigned(expr, row) {
                         read += 1;
                         let reference = self.rows[target as usize];
-                        if reference.flags & want != 0 && visit(Below::Global(reference.payload)) {
+                        if reference.flags & want != 0 && visit(Below::Global(reference.payload, self.rows.with_fact(target as usize).1)) {
                             self.qualified = true;
                             self.rows[target as usize].aux |= var::QUALIFIED;
                         }
@@ -2472,13 +2715,10 @@ impl<'a> Builder<'a> {
     /// list and of the block statements among its statements, to any
     /// depth of blocks in blocks, given to `visit` with its row, in the
     /// order of print. The lists of any other statement are not read,
-    /// and no expression is. A hole of a block
-    /// ([`Builder::take_from_block`]) is passed over. Returns the number
-    /// of statements read.
+    /// and no expression is. Returns the number of statements read.
     ///
     /// One read per statement of the list and of the blocks spliced into
-    /// it: the row of a statement of the list is in its handle, that of
-    /// a statement of a block in the table. Counts no step. No
+    /// it, whose row is in its handle. Counts no step. No
     /// recursion: the work stack is the builder's kept storage
     /// ([`recycle`]), and nothing is allocated once it has the room
     /// ([`Builder::reserve_below`]: a statement has a row, so a list has
@@ -2486,18 +2726,18 @@ impl<'a> Builder<'a> {
     /// reference: it can start no walk. Panics on a statement of the
     /// list that was taken.
     pub fn declarations(&mut self, list: List, mut visit: impl FnMut(&Self, &Statement<'a>, Row)) -> u32 {
-        let mut work: Vec<&Statement<'a>> = recycle(std::mem::take(&mut self.spare));
+        let mut work: Vec<&S<'a>> = recycle(std::mem::take(&mut self.spare));
         for index in (0..list.len()).rev() {
-            work.push(&self.statement_at(list, index).stmt);
+            work.push(self.statement_at(list, index));
         }
         let mut read = 0;
-        while let Some(stmt) = work.pop() {
+        while let Some(statement) = work.pop() {
             read += 1;
-            let row = self.statement_row(stmt);
-            match (row.kind, stmt) {
-                (Kind::Declare | Kind::Rest, _) => visit(self, stmt, row),
-                (Kind::Block, Statement::BlockStatement(node)) => {
-                    work.extend(node.body.iter().rev().filter(|inner| !matches!(inner, Statement::EmptyStatement(_))));
+            match statement.row.kind {
+                Kind::Declare | Kind::Rest => visit(self, &statement.stmt, statement.row),
+                Kind::Block => {
+                    let list = self.nested_at(list_at(&statement.stmt, 0));
+                    work.extend(list.of(&self.pool).iter().rev().map(|slot| slot.as_ref().expect("a statement taken twice")));
                 }
                 _ => {}
             }
@@ -2510,3 +2750,7 @@ impl<'a> Builder<'a> {
 #[cfg(test)]
 #[path = "builder_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+#[path = "substitute_tests.rs"]
+mod substitute_tests;

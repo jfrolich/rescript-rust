@@ -47,6 +47,10 @@ fn resolver() -> crate::js_ir::ModulePathResolver {
 /// check mode: equal texts, imports, names and free lists. Returns the text and
 /// what the shake did.
 fn shaken_unit(build: impl Fn(&mut LamArena) -> Lam, what: &str) -> (String, Shaken) {
+    shaken_pair(build, what).unwrap_or_else(|[text, in_use]| panic!("{what}\n--- new\n{text}\n--- in use\n{in_use}"))
+}
+/// `shaken_unit`, or the two texts when they differ: that of the lowering first.
+fn shaken_pair(build: impl Fn(&mut LamArena) -> Lam, what: &str) -> Result<(String, Shaken), [String; 2]> {
     let mut a = LamArena::new();
     let root = build(&mut a);
     let required = crate::lambda::lam_compile::collect_possible_required_modules_in_arena(&a, root);
@@ -64,7 +68,9 @@ fn shaken_unit(build: impl Fn(&mut LamArena) -> Lam, what: &str) -> (String, Sha
     let resolver = resolver();
     let print = |p: &JsDepsProgram| crate::js_ir::print_deps_program_with_directives_and_options(p, Some(&resolver), &[], false, false, false);
     let (in_use, text) = (print(&pair.programs[0]), print(&pair.programs[1]));
-    assert_eq!(text, in_use, "{what}");
+    if text != in_use {
+        return Err([text, in_use]);
+    }
     let modules = |at: usize| pair.programs[at].modules.iter().map(|module| (module.id.name().to_owned(), module.dynamic_import)).collect::<Vec<_>>();
     assert_eq!(modules(1), modules(0), "{what}");
     let names = pair.stats.names;
@@ -72,7 +78,7 @@ fn shaken_unit(build: impl Fn(&mut LamArena) -> Lam, what: &str) -> (String, Sha
     assert_eq!(pair.stats.replayed.unnamed_references, 0, "{what}\n{text}");
     let shaken = pair.stats.shaken;
     crate::bir::shadow::check_lower(check, "Program.res", false).unwrap_or_else(|error| panic!("{what}: {error:#}"));
-    (text, shaken)
+    Ok((text, shaken))
 }
 /// `shaken_unit` of `program`.
 fn shaken(build: impl Fn(&mut LamArena) -> (Vec<Top>, Vec<Ident>), what: &str) -> (String, usize) {
@@ -243,6 +249,107 @@ fn held_loop(a: &mut LamArena, i: Ident, of: Ident, body: Lam) -> Lam {
     a.for_(i, from, to, crate::lambda::DirectionFlag::Upto, body)
 }
 
+/// `x => switch x { | Number(_) => ext("n") | Object(_) => ext("o") | _ =>
+/// other }` over a variant without tags whose literal 42 no clause names: `other`
+/// prints under `x === 42` and at the end.
+fn printed_twice(a: &mut LamArena, x: Ident, other: Lam) -> Lam {
+    use crate::lambda::lam_constant::Constant;
+    use crate::lambda::{SwitchDispatch, SwitchKey};
+    use crate::types::{VariantBlock, VariantBlockType, VariantConstructorCase as Case, VariantLiteralTag, VariantMatchingFacts, VariantTag};
+    let kinds = vec![VariantBlockType::Number, VariantBlockType::Object];
+    let blocks: Vec<_> = kinds
+        .iter()
+        .map(|kind| {
+            let name = format!("{kind:?}");
+            let tag = VariantTag { name: crate::name::Name::new(&name), literal: VariantLiteralTag::String(name) };
+            SwitchKey::Constructor(Case::Block(VariantBlock::Untagged { tag, block_type: kind.clone() }))
+        })
+        .collect();
+    let clauses = ["n", "o"].map(|text| {
+        let argument = a.const_(Constant::String(text.into()));
+        ext_call(a, &[argument])
+    });
+    let actions = a.add_list(&[clauses[0], clauses[1], other]);
+    let facts = VariantMatchingFacts { tag_name: None, literal_tags: vec![VariantLiteralTag::Int(42)], block_types: kinds };
+    let header = a.add_switch(false, [], false, blocks, true, SwitchDispatch::Variant(facts));
+    let scrutinee = a.var(x);
+    a.switch_raw(scrutinee, actions, header)
+}
+
+/// The copies of a clause share its identifiers in the backend in use, so both
+/// print the same names, and a function each calls once is called twice, which
+/// keeps its declaration.
+#[test]
+fn a_clause_that_prints_twice_prints_the_same_names() {
+    let [f, _, _, x, _] = F();
+    let (i, k, g, z) = (id("i", 60), id("k", 61), id("g", 62), id("z", 63));
+    let texts = ["a variable", "a held loop", "a function that keeps it", "a function called once"].map(|what| {
+        let (text, _) = shaken(|a| {
+            let value = ext_call(a, &[]);
+            let other = match what {
+                "a variable" => {
+                    let read = ext_of(a, &[k, k]);
+                    a.let_(LetKind::Strict, k, value, read)
+                }
+                "a held loop" => {
+                    let read = ext_of(a, &[i]);
+                    let held = held_loop(a, i, k, read);
+                    a.let_(LetKind::Strict, k, value, held)
+                }
+                "a function that keeps it" => {
+                    let read = ext_of(a, &[k, z]);
+                    let function = lambda(a, &[z], read);
+                    let given = ext_call(a, &[function]);
+                    a.let_(LetKind::Strict, k, value, given)
+                }
+                _ => {
+                    let read = ext_of(a, &[z, z]);
+                    let function = lambda(a, &[z], read);
+                    let argument = a.var(x);
+                    let called = call_of(a, g, &[argument]);
+                    a.let_(LetKind::Strict, g, function, called)
+                }
+            };
+            let body = printed_twice(a, x, other);
+            let function = lambda(a, &[x], body);
+            (vec![declare(f, function)], vec![f])
+        }, what);
+        text
+    });
+    for (text, twice) in texts.iter().zip(["let k = ext();", "let i = k.a;", "let k = ext();", "let g = "]) {
+        assert_eq!(text.matches(twice).count(), 2, "{text}");
+        assert!(["i$1", "k$1", "g$1"].iter().all(|name| !text.contains(name)), "{text}");
+    }
+}
+
+/// A reference that is written `globalThis.location` reserves the name
+/// `globalThis` and not `location`: OCaml qualifies before it names
+/// (js_pass_external_shadow.ml), so the local that shadows the global keeps its
+/// name in the function with the reference, and one named `globalThis` does not.
+#[test]
+fn a_local_keeps_the_name_of_the_global_it_shadows() {
+    let [f, _, _, x, _] = F();
+    let (location, p) = (id("location", 60), id("p", 61));
+    for (outer, printed) in [("k", "let k = "), ("globalThis", "let $$globalThis$1 = ")] {
+        let outer = id(outer, 62);
+        let (text, _) = shaken(|a| {
+            // `x => { let outer = ext(); let location = ext();
+            // ext(p => ext(<the global>, p, outer), location, location, outer) }`
+            let (global, read, kept) = (js_global(a, "location"), a.var(p), a.var(outer));
+            let inner = ext_call(a, &[global, read, kept]);
+            let function = lambda(a, &[p], inner);
+            let (one, two, three) = (a.var(location), a.var(location), a.var(outer));
+            let last = ext_call(a, &[function, one, two, three]);
+            let (value, other) = (ext_call(a, &[]), ext_call(a, &[]));
+            let body = a.let_(LetKind::Strict, location, value, last);
+            let body = a.let_(LetKind::Strict, outer, other, body);
+            let function = lambda(a, &[x], body);
+            (vec![declare(f, function)], vec![f])
+        }, "a global a local shadows");
+        assert!(text.contains("(globalThis.location,") && text.contains("let location = ") && text.contains(printed), "{text}");
+    }
+}
+
 #[test]
 fn a_loop_keeps_the_declaration_of_its_variable() {
     // One loop after the other and one in the bound of the other; the body is
@@ -374,7 +481,7 @@ fn a_module_of_the_unit_named_like_a_runtime_module_is_an_import_of_its_own() {
         let root = program(&mut a, items, &[x, y]);
         let mut paths = resolver();
         paths.set_bir_test_path(name, files[0].0);
-        let input = bridge::import_for_lowering(&a, root).0.unwrap();
+        let input = bridge::import_for_lowering(&a, root).unwrap();
         let mut lowered = lower_with(input, Options { resolver: Some(&paths), ..Options::default() }).unwrap();
         assert_eq!(lowered.modules.len(), 2);
         let mut names: Vec<_> = Vec::new();
@@ -390,7 +497,7 @@ fn a_module_of_the_unit_named_like_a_runtime_module_is_an_import_of_its_own() {
         assert_eq!(names, [name, "Primitive_option$1"]);
         let modules = lowered.modules.iter().map(|import| lowered.program.arena.pools.j_modules[import.index()].clone()).collect();
         let exported = bridge_j::export_lowered(&lowered.program).unwrap().program;
-        let mut unit = LambdaCompiler::bir_coerced_program(exported.program.arena, exported.program.block, lowered.coerced.exports.clone(), lowered.coerced.reservations.clone());
+        let mut unit = LambdaCompiler::bir_unit_program(exported.program.arena, exported.program.block, lowered.exports.clone());
         unit.modules = modules;
         let text = crate::js_ir::print_deps_program_with_directives_and_options(&unit, Some(&paths), &[], false, false, false);
         let main = "globalThis.ext = () => 5;\nconst unit = require(\"./Unit.js\");\nconsole.log(unit.x, unit.y);\n";
@@ -489,9 +596,11 @@ fn what_is_removed_shadows_a_global_all_the_same() {
 
 #[test]
 fn a_body_that_waits_for_its_call_goes_with_it() {
-    // `let f = p => ext(p, p, x); let g = () => f(1)`, and once more around
+    // `let f = p => ext(p, p, x); let rec g = () => f(g)`, and once more around
     // it: the statements of `f` are taken out of the list of the top level
-    // and stand in `g` only when its list is opened.
+    // and stand in `g` only when its list is opened. `g` reads itself: a
+    // function nothing reads is not mapped, and takes no other. `ext`, which
+    // only `f` and `g` read, leaves with them.
     let [f, g, h, x, y] = F();
     let (p, q) = (id("p", 60), id("q", 61));
     for depth in 0..3 {
@@ -500,21 +609,23 @@ fn a_body_that_waits_for_its_call_goes_with_it() {
                 let value = reads(a, &[]);
                 let callee = { let body = ext_of(a, &[p, p, x]); lambda(a, &[p], body) };
                 let mut items = vec![declare(x, value), declare(f, callee)];
-                let one = int(a, 1);
-                let mut call = call_of(a, f, &[one]);
-                if depth == 2 {
+                let itself = a.var(g);
+                let call = if depth == 2 {
+                    let read = a.var(q);
+                    let call = call_of(a, f, &[read]);
                     let middle = lambda(a, &[q], call);
                     items.push(declare(h, middle));
-                    let two = int(a, 2);
-                    call = call_of(a, h, &[two]);
-                }
+                    call_of(a, h, &[itself])
+                } else {
+                    call_of(a, f, &[itself])
+                };
                 let mut caller = lambda(a, &[], call);
                 if depth == 1 {
                     // In a function of `g`.
                     let body = ext_call(a, &[caller]);
                     caller = lambda(a, &[], body);
                 }
-                items.push(declare(g, caller));
+                items.push(Rec(vec![(g, caller)]));
                 let one = int(a, 1);
                 items.push(declare(y, one));
                 let exports = if live { vec![g, y] } else { vec![y] };
@@ -522,8 +633,93 @@ fn a_body_that_waits_for_its_call_goes_with_it() {
             }, "a spliced body");
             assert!(!has(&text, "f") && !has(&text, "h"), "{text}");
             assert_eq!((has(&text, "g"), has(&text, "x")), (live, live), "{text}");
-            assert_eq!(done.shaken_removed, if live { 0 } else { 2 }, "{text}");
+            assert_eq!(done.shaken_removed, if live { 0 } else { 3 }, "{text}");
         }
+    }
+}
+
+#[test]
+fn an_argument_of_a_spliced_call_in_a_closed_list_is_no_reference() {
+    // `let f = (p, q) => ext(p, q); let rec g = () => f(x, g)`: the list of
+    // `g` is opened after the shake, so the call still stands in it, and its
+    // `x` and `g` are read by the statements of `f` (`ScopeRow::GONE`). `ext`,
+    // which only `f` calls, leaves with them.
+    let [f, g, _, x, y] = F();
+    let (p, q) = (id("p", 60), id("q", 61));
+    for live in [false, true] {
+        let (text, removed) = shaken(|a| {
+            let value = reads(a, &[]);
+            let callee = { let body = ext_of(a, &[p, q]); lambda(a, &[p, q], body) };
+            let args = [a.var(x), a.var(g)];
+            let caller = { let call = call_of(a, f, &args); lambda(a, &[], call) };
+            let one = int(a, 1);
+            let items = vec![declare(x, value), declare(f, callee), Rec(vec![(g, caller)]), declare(y, one)];
+            (items, if live { vec![g, y] } else { vec![y] })
+        }, "an argument");
+        assert_eq!((has(&text, "g"), has(&text, "x"), removed), (live, live, if live { 0 } else { 3 }), "{text}");
+        assert!(!has(&text, "f"), "{text}");
+    }
+}
+
+#[test]
+fn a_module_that_only_a_waiting_body_names_goes_with_it() {
+    // `let f = p => ext(p, p, Pure.m); let rec g = () => f(g)`, where nothing
+    // else reads `g`: the statements of `f` stand in no list when `g` goes.
+    let [f, g, _, x, _] = F();
+    let p = id("p", 60);
+    for live in [false, true] {
+        let (text, _) = shaken(|a| {
+            let args = [a.var(p), a.var(p), module(a, "Pure")];
+            let callee = { let body = ext_call(a, &args); lambda(a, &[p], body) };
+            let own = a.var(g);
+            let caller = { let call = call_of(a, f, &[own]); lambda(a, &[], call) };
+            let one = int(a, 1);
+            (vec![declare(f, callee), Rec(vec![(g, caller)]), declare(x, one)], if live { vec![g, x] } else { vec![x] })
+        }, "a module of a waiting body");
+        assert_eq!((has(&text, "g"), text.contains("\"./Pure.js\"")), (live, live), "{text}");
+        assert!(!has(&text, "f"), "{text}");
+    }
+}
+
+#[test]
+fn a_record_rest_is_a_call_and_stays() {
+    // `let {a, ...x} = y`, read by nothing, and by `let rec g = () => ext(x,
+    // g)`, which nothing else reads: js_shake.ml:42-59 keeps a declaration
+    // whose value has an effect, and OCaml's rest is a call.
+    let [f, g, _, x, y] = F();
+    for read in [false, true] {
+        let (text, removed) = shaken(|a| {
+            let value = ext_call(a, &[]);
+            let source = a.var(y);
+            let rest = super::splice_tests::rest_of(a, source, &["a"]);
+            let mut items = vec![declare(y, value), declare(x, rest)];
+            if read { let function = reads(a, &[x, g]); items.push(Rec(vec![(g, function)])) }
+            let one = int(a, 1);
+            items.push(declare(f, one));
+            (items, vec![f])
+        }, "a rest");
+        assert_eq!(removed, usize::from(read), "{text}");
+        assert!(!has(&text, "g") && text.contains(if read { "...x}" } else { "...__rest}" }), "{text}");
+    }
+}
+
+#[test]
+fn a_global_that_only_a_removed_function_reads_keeps_no_name_from_a_local() {
+    // Two `x` in nested functions, the inner one `x$1`, unless the program
+    // reads the JavaScript global `x$1`: a reference in a function that left
+    // is none, since the names are given after the shake.
+    let [f, g, _, _, y] = F();
+    let (outer, inner) = (id("x", 60), id("x", 61));
+    for live in [false, true] {
+        let (text, _) = shaken(|a| {
+            let global = js_global(a, "x$1");
+            let read = { let body = ext_call(a, &[global]); lambda(a, &[], body) };
+            let nested = { let body = ext_of(a, &[outer, inner]); lambda(a, &[inner], body) };
+            let nested = { let body = ext_call(a, &[nested]); lambda(a, &[outer], body) };
+            let one = int(a, 1);
+            (vec![declare(f, read), declare(g, nested), declare(y, one)], if live { vec![f, g, y] } else { vec![g, y] })
+        }, "a raw name");
+        assert!(text.contains(if live { "ext(x, x$2)" } else { "ext(x, x$1)" }), "{text}");
     }
 }
 
@@ -549,9 +745,40 @@ fn the_elements_of_a_block_are_rows_of_their_own() {
 }
 
 #[test]
+fn a_reference_in_a_literal_of_a_statement_that_leaves_keeps_nothing() {
+    // `let x = [() => ext(f), .., () => ext(() => ext(g))]; let rec h = () =>
+    // ext(x, h)`: `f` is read in a literal of `x`, `g` in a literal of one.
+    // `y` is read in both, and by a statement with an effect. For each reader of
+    // `h`: none, the export.
+    let [f, g, h, x, y] = F();
+    for live in [false, true] {
+        let (text, removed) = shaken(|a| {
+            let functions = [reads(a, &[]), reads(a, &[]), reads(a, &[])];
+            let mut items: Vec<_> = [f, g, y].into_iter().zip(functions).map(|(var, value)| declare(var, value)).collect();
+            let inner = reads(a, &[g, g, y]);
+            let body = ext_call(a, &[inner]);
+            let elements = [reads(a, &[f, f, y]), lambda(a, &[], body)];
+            // Of a block each element would be a declaration.
+            let array = a.prim_raw(Primitive::Pmakearray, &elements, LamLoc::NONE);
+            items.push(declare(x, array));
+            let function = reads(a, &[x, h]);
+            items.push(Rec(vec![(h, function)]));
+            let used = ext_of(a, &[y, y]);
+            items.push(Do(used));
+            (items, if live { vec![h] } else { vec![] })
+        }, "references in literals");
+        assert_eq!([f, g, h, x].map(|var| has(&text, var.name())), [live; 4], "{text}");
+        assert!(has(&text, "y"), "{text}");
+        assert_eq!(removed, if live { 0 } else { 4 }, "{text}");
+    }
+}
+
+#[test]
 fn two_declarations_of_one_identifier_live_together() {
-    // No unit has a copy of a declaration at the top: written by hand. `let x
-    // = () => 1; let x' = () => 1; throw [x]; [x']`, where `x'` prints as `x`:
+    // No unit has a copy of a declaration at the top: written by hand. `let h
+    // = () => 1; let x = () => () => [h]; let x' = () => () => [h]; throw [x];
+    // [x']`, where `x'` prints as `x` and `h` is read in a copied literal of a
+    // copied one:
     // `live` are the variables a `throw` reads, `dead` those a statement
     // without an effect does.
     use super::super::{js::Js, js_stmt::JsStmt};
@@ -560,8 +787,14 @@ fn two_declarations_of_one_identifier_live_together() {
             let mut a = LamArena::new();
             let x = id("x", 23);
             let one = int(&mut a, 1);
-            let function = lambda(&mut a, &[], one);
+            let h = id("h", 22);
+            let held = lambda(&mut a, &[], one);
+            let read = a.var(h);
+            let block = Shape::Tuple.make(&mut a, &[read, one]);
+            let inner = lambda(&mut a, &[], block);
+            let function = lambda(&mut a, &[], inner);
             let root = a.let_(LetKind::Strict, x, function, one);
+            let root = a.let_(LetKind::Strict, h, held, root);
             let input = bridge::import_lambda(&a, root).unwrap();
             let source_root = input.root;
             let mut state = State::new(input);
@@ -571,15 +804,11 @@ fn two_declarations_of_one_identifier_live_together() {
             let run = state.statements.since(Span { start: out.stmts.start, len: 0 });
             let list = state.statements.take_list(&mut state.js, &mut state.arena, run);
             let mut statements: Vec<_> = (0..state.js.len(&state.arena, list)).map(|at| state.js.take_at(&mut state.arena, list, at)).collect();
-            let var = state.js.declared(&state.arena, &statements[0]).unwrap();
+            let var = state.js.declared(&state.arena, &statements[1]).unwrap();
             let mut fresh = Vec::new();
-            let copy = state.js.copy_stmt(&mut state.arena, &statements[0], &mut fresh);
+            let copy = state.js.copy_stmt(&mut state.arena, &statements[1], &mut fresh);
             let copied = fresh.iter().find(|(_, source)| *source == var).unwrap().0;
-            // As the copy of a function has them (`logic::copy_j`).
-            for &(new, old) in &fresh {
-                state.arena.vars.j_origin[new.index()] = state.arena.vars.j_origin[old.index()];
-            }
-            state.name_fresh(&mut fresh);
+            state.name_fresh(&mut fresh, true);
             statements.push(copy);
             for (readers, throws) in [(live, true), (dead, false)] {
                 for &reader in readers {
@@ -605,7 +834,7 @@ fn two_declarations_of_one_identifier_live_together() {
         };
         let (program, done) = build(false);
         assert_eq!(printed(&program), printed(&crate::lambda::js_shake::apply_js_shake_pass(build(true).0)));
-        assert_eq!(done.shaken_removed, dead.len() + if live.is_empty() && !exported { 2 } else { 0 });
+        assert_eq!(done.shaken_removed, dead.len() + if live.is_empty() && !exported { 3 } else { 0 });
     }
 }
 
@@ -735,20 +964,30 @@ fn random_program(a: &mut LamArena, seed: u64) -> Lam {
     program(a, items, &exports)
 }
 
-/// `SHAKE_SEEDS` and `SHAKE_FROM` give another range.
+/// `SHAKE_SEEDS` and `SHAKE_FROM` give another range. A program that differs
+/// has to be alike once the tail-call pass leaves nothing dead in the arguments
+/// of a call it inlines (`WITHOUT_DEAD`), and few differ.
 #[test]
 fn random_programs_print_as_the_backend_in_use_prints_them() {
     let read = |name: &str, default: u64| std::env::var(name).ok().and_then(|value| value.parse().ok()).unwrap_or(default);
     let (seeds, from) = (read("SHAKE_SEEDS", 1_000), read("SHAKE_FROM", 0));
-    let (mut removing, mut statements, mut edges) = (0, 0, 0);
+    use crate::lambda::js_pass_tailcall_inline::WITHOUT_DEAD;
+    let (mut removing, mut statements, mut edges, mut differ) = (0, 0, 0, 0);
     for seed in from..from + seeds {
-        let (_, done) = shaken_unit(|a| random_program(a, seed), &format!("seed {seed}"));
+        let (build, what) = (|a: &mut LamArena| random_program(a, seed), format!("seed {seed}"));
+        let (_, done) = shaken_pair(build, &what).unwrap_or_else(|_| {
+            differ += 1;
+            WITHOUT_DEAD.set(true);
+            let alike = shaken_unit(build, &what);
+            WITHOUT_DEAD.set(false);
+            alike
+        });
         removing += usize::from(done.shaken_removed != 0);
         statements += done.shaken_removed;
         edges += usize::from(done.shaken_edges != 0);
     }
-    println!("{seeds} programs: {removing} lose a statement, {statements} in all, {edges} with an edge followed");
-    assert!(removing * 2 > seeds as usize && edges * 8 > seeds as usize, "{removing} {edges}");
+    println!("{seeds} programs: {removing} lose a statement, {statements} in all, {edges} with an edge followed, {differ} differ by what is left dead");
+    assert!(removing * 2 > seeds as usize && edges * 8 > seeds as usize && differ * 100 <= seeds as usize, "{removing} {edges} {differ}");
 }
 
 /// The steps of the shake of a program at 1,000 and at 10,000, and how many
@@ -758,7 +997,7 @@ fn steps_of(build: impl Fn(&mut LamArena, usize) -> (Vec<Top>, Vec<Ident>)) -> [
         let mut a = LamArena::new();
         let (items, exports) = build(&mut a, count);
         let root = program(&mut a, items, &exports);
-        let input = bridge::import_for_lowering(&a, root).0.unwrap();
+        let input = bridge::import_for_lowering(&a, root).unwrap();
         let lowered = lower(input, None, false).unwrap();
         lowered.program.arena.validate(Some(lowered.program.root)).unwrap();
         let done = lowered.switch_stats.shaken;
@@ -837,9 +1076,21 @@ fn a_reference_at_each_of_ten_thousand_levels_passes_each_level_once() {
                 (items, if live { vec![f] } else { vec![] })
             });
             let [_, large] = linear(steps);
-            assert!(large.shaken_climbed <= 30_010, "{functions} {live} {}", large.shaken_climbed);
+            assert!(large.shaken_passed <= 30_010, "{functions} {live} {}", large.shaken_passed);
         }
     }
+    // And in a statement of the top level, in no function.
+    let [_, large] = linear(steps_of(|a, count| {
+        let mut items: Vec<_> = (0..count).map(|at| { let value = reads(a, &[]); declare(nth(at), value) }).collect();
+        let mut deep = a.const_(C::JsNull);
+        for at in (0..count).rev() {
+            let read = a.var(nth(at));
+            deep = ext_call(a, &[read, deep]);
+        }
+        items.push(Do(deep));
+        (items, vec![])
+    }));
+    assert!(large.shaken_passed <= 30_010, "{}", large.shaken_passed);
 }
 
 #[test]
@@ -864,7 +1115,7 @@ fn a_large_unit_pays_for_the_one_declaration_that_is_no_root() {
         items.extend((0..count).map(|at| if at == count / 2 { Do(ext_of(a, &[f, f])) } else { Do(ext_call(a, &[])) }));
         (items, vec![])
     }));
-    assert!(large.shaken_sites <= 2 && large.shaken_climbed <= 8, "{large:?}");
+    assert!(large.shaken_sites <= 2 && large.shaken_passed <= 8, "{large:?}");
 }
 
 #[test]

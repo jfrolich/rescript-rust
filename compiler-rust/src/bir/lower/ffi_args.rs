@@ -340,7 +340,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             crate::lambda::LamLoc::NONE,
         );
         let callee = self.js.function(&mut self.arena, header, body);
-        super::names::close(&mut self.arena, header);
+        super::names::close(&self.js, &mut self.arena, header);
         self.call_values(callee, std::iter::empty(), Default::default())
     }
 
@@ -493,8 +493,9 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// X:834 assemble_external_args_no_splice. O(specs + conversions + fused
     /// effects). The values are pushed as operands as they are converted
     /// and their number is returned; the caller takes the mark before the
-    /// call. Trailing trimming zips the pushed values with the original
-    /// specs from the end: one pop per value looked at, the trimmed ones
+    /// call. Omitted optional arguments at the end are trimmed only when
+    /// every spec gave one value, as in OCaml (`keep_non_undefined_args`,
+    /// lam_compile_external_call.ml:175): one pop per value looked at, the trimmed ones
     /// released in their order; nothing is allocated once
     /// `State::external_values` has its capacity.
     pub(super) fn assemble_external_args_no_splice(
@@ -539,7 +540,12 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         debug_assert_eq!(at, argc);
         let mut trimmed = std::mem::take(&mut self.external_values);
         debug_assert!(trimmed.is_empty());
-        for spec in specs.iter().rev().take(count as usize) {
+        let paired = if count as usize == specs.len() {
+            specs
+        } else {
+            &[]
+        };
+        for spec in paired.iter().rev() {
             let value = self.js.pop();
             let r = B::of(&value);
             if spec.arg_label == LabelNoname::ArgOptional

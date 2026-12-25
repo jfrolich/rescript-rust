@@ -1,0 +1,1 @@
+- Rust compiler: match on the components of a tuple without building it when the `switch` has an `exception` case, as the OCaml compiler does.

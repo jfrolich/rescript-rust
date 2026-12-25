@@ -1,0 +1,1 @@
+- The new lowering counts the labels of loops in an operand of `&&` or `||` that a constant before it drops, where OCaml does. Nothing prints its output yet.

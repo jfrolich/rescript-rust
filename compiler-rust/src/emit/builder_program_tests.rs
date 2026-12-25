@@ -3,11 +3,12 @@
 //! `builder_file_tests.rs`; here is what a program of the JS IR does not
 //! show: a form an operand gets later, the walks, the marks and the costs.
 use super::super::builder::tests::replay::{Operands, effects, found, inherited_by, listed, referenced, up_to, walk};
+use super::super::builder::tests::statements::{open_lists, substitute, substitute_below};
 use super::super::builder::{Below, Builder, J, Kind, List, MISPLACED_SPREAD, Row, S, flag, var};
 use super::super::builder_file::File;
 use super::super::builder_seal::Unit;
 use super::super::builder_jsx::{Element, jsx};
-use super::super::builder_program::{Arrow, Bound, Case, Raw, fun};
+use super::super::builder_program::{Arrow, Bound, Case, Imported, Raw, fun};
 use super::super::builder_shape::{Key, Scalar};
 use super::super::{Unsupported, raw::RawContext};
 use crate::js_ir::ForDirection;
@@ -22,6 +23,7 @@ const BOTH: u16 = flag::HAS_FUN | flag::HAS_GLOBAL;
 /// the end. A label is named `l<id>`.
 fn text<'a>(b: &mut Builder<'a>, mut statement: S<'a>) -> Result<String, Unsupported> {
     b.write_label(&mut statement.stmt, |id| Names.label(id));
+    open_lists(b, &mut statement.stmt);
     let mark = b.stage_mark();
     b.stage(statement);
     let list = b.list(mark);
@@ -66,8 +68,8 @@ fn value<'a>(b: &mut Builder<'a>, v: V) -> J<'a> {
             let object = b.reference(1, 0);
             b.dot(object, "Item", None, false)
         }
-        V::Imported => b.qualified(3, &Module::Ml, Some("make"), 5),
-        V::Module => b.qualified(3, &Module::Ml, None, 6),
+        V::Imported => b.qualified(3, &Module::Ml, Some("make"), Imported { import: 5, member: 0 }, 0),
+        V::Module => b.qualified(3, &Module::Ml, None, Imported { import: 6, member: 0 }, 0),
         V::Seq => {
             let (first, second) = (b.reference(1, 0), b.reference(1, 0));
             b.seq(first, second)
@@ -78,7 +80,7 @@ fn value<'a>(b: &mut Builder<'a>, v: V) -> J<'a> {
         V::Raw => raw(b, "a + b", false),
         V::Some => {
             let inner = b.reference(1, 0);
-            b.optional(inner, true)
+            b.optional(inner, None)
         }
     }
 }
@@ -131,7 +133,7 @@ const FORMS: [(&str, Form); 22] = [
     ("range over a variable: bound", |b, operand, v| {
         let (target, end) = (b.reference(5, var::ASSIGNED), operand(b, v));
         let bound = Bound { end, direction: ForDirection::Downto, finish: 90 };
-        b.for_range_existing(Some(2), target, bound, List::EMPTY).unwrap()
+        b.for_range_existing(Some(2), target, bound, List::EMPTY)
     }),
     ("range: inside the bound and the body", |b, operand, v| {
         let (init, end) = (b.int(0), operand(b, v));
@@ -220,7 +222,7 @@ const FORMS: [(&str, Form); 22] = [
         b.push(tag);
         b.push(inner);
         let child = b.jsx(callee, mark, one_child(false, false), std::iter::empty(), |_| "", 0);
-        let child = b.optional(child, true);
+        let child = b.optional(child, None);
         let tag = b.string("p", 0);
         element(b, tag, |b| b.push(child), one_child(false, false))
     }),
@@ -277,7 +279,7 @@ fn sealed_text<'a>(b: &mut Builder<'a>, statement: S<'a>) -> Result<String, Unsu
     let mark = b.stage_mark();
     b.stage(statement);
     let list = b.list(mark);
-    let list = b.seal(list, &Names)?;
+    let list = b.seal(list, &Names);
     printed(b, list)
 }
 
@@ -320,7 +322,7 @@ fn a_form_is_the_same_when_its_operand_comes_later() {
                 let mut b = Builder::new(&allocator);
                 b.preserve = preserve;
                 let mut statement = form(&mut b, later, v);
-                let replaced = b.substitute(&mut statement, LATER, u32::MAX, |b| value(b, v));
+                let replaced = substitute_below(&mut b, &mut statement, LATER, &|b| value(b, v));
                 assert!(replaced > 0, "{name}");
                 assert_eq!(sealed(&mut b, statement), expected, "{name}: {v:?}, preserve {preserve}");
                 texts.insert(expected.0.expect("nothing is refused"));
@@ -419,7 +421,7 @@ fn a_substitution_stops_at_its_uses_inside_a_loop() {
     let allocator = Allocator::default();
     let mut b = Builder::new(&allocator);
     let mut statement = FORMS.iter().find(|(name, _)| *name == "range: both").unwrap().1(&mut b, later, V::Dot);
-    assert_eq!(b.substitute(&mut statement, LATER, 1, |b| value(b, V::Dot)), 1);
+    assert_eq!(substitute(&mut b, &mut statement, LATER, 1, |b| value(b, V::Dot)), 1);
     assert_eq!(b.range_of(&statement), Some((Some(5), Kind::Var)));
     assert_eq!(text(&mut b, statement).unwrap(), "for (let v5 = v1.Item; v5 <= v40; ++v5) {}");
 }
@@ -444,10 +446,10 @@ fn a_sequence_before_a_simple_bound_is_one_value_computed_once() {
         let end = if bound.is_some() { b.reference(LATER + 1, 0) } else { b.reference(2, 0) };
         let mut statement = b.for_range(None, 5, Some(init), up_to(end), List::EMPTY);
         if init_later {
-            assert_eq!(b.substitute(&mut statement, LATER, 1, sequence), 1);
+            assert_eq!(substitute(&mut b, &mut statement, LATER, 1, sequence), 1);
         }
         if bound.is_some() {
-            assert_eq!(b.substitute(&mut statement, LATER + 1, 1, |b| b.reference(2, 0)), 1);
+            assert_eq!(substitute(&mut b, &mut statement, LATER + 1, 1, |b| b.reference(2, 0)), 1);
         }
         let text = text(&mut b, statement).unwrap();
         assert_eq!(text, "for (let v5 = (v1(), 1); v5 <= v2; ++v5) {}");
@@ -518,7 +520,7 @@ fn built_over<'a>(b: &mut Builder<'a>, o: &mut Operands<'a>) -> Vec<(&'static st
             end = b.length(end);
         }
         let body = o.list(b, 1);
-        let node = b.for_range_existing(None, target, up_to(end), body).unwrap();
+        let node = b.for_range_existing(None, target, up_to(end), body);
         add("range over a variable", node.row.flags, o);
         let iterable = o.next(b);
         let body = o.list(b, 2);
@@ -574,9 +576,9 @@ fn the_inherited_flags_reach_every_form() {
     let allocator = Allocator::default();
     let mut b = Builder::new(&allocator);
     let (target, end) = (b.reference(3, var::GLOBAL), b.int(1));
-    let node = b.for_range_existing(None, target, up_to(end), List::EMPTY).unwrap();
+    let node = b.for_range_existing(None, target, up_to(end), List::EMPTY);
     assert!(node.row.has(flag::HAS_GLOBAL));
-    assert_eq!(found(&mut b, &node, BOTH, &[3]).0, [Below::Global(3)]);
+    assert_eq!(found(&mut b, &node, BOTH, &[3]).0, [Below::Global(3, 0)]);
 }
 
 /// Each list of a loop, a `switch` and a `try` is taken and put back by its
@@ -591,7 +593,7 @@ fn the_lists_of_every_form_are_taken_and_put_back() {
         let (init, end, body) = (b.int(0), b.int(1), effects(&mut b, 2));
         statements.push((b.for_range(label, 5, Some(init), up_to(end), body), vec![2]));
         let (target, end, body) = (b.reference(5, 0), b.int(1), effects(&mut b, 3));
-        statements.push((b.for_range_existing(label, target, up_to(end), body).unwrap(), vec![3]));
+        statements.push((b.for_range_existing(label, target, up_to(end), body), vec![3]));
         let (iterable, body) = (b.reference(1, 0), effects(&mut b, 1));
         statements.push((b.for_of(label, 5, iterable, body, false), vec![1]));
     }
@@ -616,10 +618,10 @@ fn the_lists_of_every_form_are_taken_and_put_back() {
         assert_eq!(b.bodies(&statement) as usize, lens.len());
         let id = statement.stmt.node_id();
         for (index, len) in lens.into_iter().enumerate() {
-            let before = listed(&mut statement, index);
+            let before = listed(&b, &statement, index);
             let taken = walk(&mut b, &mut statement, index);
             assert_eq!(taken.len(), len);
-            assert_eq!(listed(&mut statement, index), before, "the list with its `break`");
+            assert_eq!(listed(&b, &statement, index), before, "the list with its `break`");
         }
         assert_eq!(statement.stmt.node_id(), id);
         if statement.row.kind == Kind::Switch {
@@ -694,7 +696,7 @@ fn raw_javascript_is_wrapped_by_where_it_stands() {
             0 => b.exp(raw),
             1 => {
                 let mut literal = b.plain(0, List::EMPTY);
-                b.write_arrow(&mut literal.expr, Arrow::Value(raw)).unwrap();
+                b.write_arrow(&mut literal.expr, Arrow::Value(raw));
                 b.declare(5, 0, Some(literal))
             }
             _ => b.declare(5, 0, Some(raw)),
@@ -714,8 +716,9 @@ fn raw_javascript_is_wrapped_by_where_it_stands() {
     assert_eq!(printed("/* c */ 12", false, 2), "let v5 = /* c */ 12;");
     assert_eq!(printed("x();\n  y()", true, 0), "\nx();\n  y()\n;");
     assert_eq!(printed("// c", true, 0), "// c");
-    assert_eq!(build("x()", true, 2).0, Err(Unsupported("raw statement in expression position")));
-    assert_eq!(build("// c", true, 1).0, Err(Unsupported("raw statement in expression position")));
+    // No unit has one: written as OCaml writes it (`js_dump.ml:729-735`).
+    assert_eq!(printed("x()", true, 2), "let v5 = \nx()\n;");
+    assert_eq!(printed("/* c */", true, 1), "let v5 = () => /* c */;");
 }
 
 /// A hole is told from every text that is printed as it is written, in a
@@ -757,7 +760,7 @@ fn the_hole_of_raw_javascript_is_in_no_other_text() {
                         Directive => {
                             let directive = format!("'{held}'");
                             let mut literal = b.function(0, std::iter::empty(), 0, Some(&directive), List::EMPTY);
-                            b.write_arrow(&mut literal.expr, Arrow::Block(List::EMPTY)).unwrap();
+                            b.write_arrow(&mut literal.expr, Arrow::Block(List::EMPTY));
                             (literal, format!("() => {{\n  \"{held}\";\n}}"))
                         }
                         String => (b.string(&held, 0), format!("\"{}\"", held.replace('\u{7}', "\\x07"))),
@@ -788,57 +791,47 @@ fn a_variable_without_a_name_is_not_printed() {
     let _ = b.print(list, &File::default(), ["", ""].into_iter(), None, None);
 }
 
-/// Raw JavaScript moves the columns after it, which a source map is not told:
-/// the unit is given up, as today. A span goes to the node a token is written
-/// for, through a `Some` that prints as its value.
+/// A position goes through a `Some` that prints as its value, and stays with
+/// a node whose print form is another.
 #[test]
-fn spans_go_to_what_has_a_token() {
-    use super::super::sourcemap::{Options, Spans};
-    use crate::js_ir::source_map::SourceMapMode;
-    use oxc_span::{GetSpan, Span};
+fn a_position_stays_with_its_node() {
+    use crate::lambda::LamLoc;
     let allocator = Allocator::default();
     let mut b = Builder::new(&allocator);
-    let path = std::path::Path::new("a.res");
-    let options = Options {
-        target: path,
-        source: path,
-        mode: SourceMapMode::Hidden,
-        sources_content: false,
-        source_root: "",
-        locations: Default::default(),
-    };
-    let spans = Spans::new(options.locations.clone(), path);
-    for (v, printed) in [(V::Raw, false), (V::Var, true)] {
-        let value = value(&mut b, v);
-        let statement = b.exp(value);
-        let mark = b.stage_mark();
-        b.stage(statement);
-        let list = b.list(mark);
-        let result = b.print(list, &File::default(), ["v0", "v1"].into_iter(), Some((&options, &spans)), None);
-        assert_eq!(result.is_ok(), printed, "{v:?}");
-        b.clear();
-    }
-
-    let span = Span::new(3, 4);
+    let loc = LamLoc::for_test(3);
     let mut located = value(&mut b, V::Some);
-    b.locate(&mut located, span).unwrap();
+    b.locate(&mut located, loc);
     let Expression::ParenthesizedExpression(node) = &located.expr else { panic!("a `Some`") };
-    assert_eq!(node.expression.span(), span);
-    for v in [V::Dot, V::Seq] {
+    assert_eq!([b.position(&node.expression), b.position(&located.expr)], [Some(loc); 2]);
+    for v in [V::Dot, V::Seq, V::Raw] {
         let mut value = value(&mut b, v);
-        assert_eq!(b.locate(&mut value, span), Err(Unsupported("source map: located compound expression")));
+        b.locate(&mut value, loc);
+        assert_eq!(b.position(&value.expr), Some(loc));
     }
+    // A statement and a function literal keep theirs too.
+    let mut call = value(&mut b, V::Dot);
+    b.locate(&mut call, loc);
+    assert_eq!(b.position(&call.expr), Some(loc));
+    let mut arrow = b.plain(2, List::EMPTY);
+    b.locate(&mut arrow, loc);
+    b.write_arrow(&mut arrow.expr, Arrow::Block(List::EMPTY));
+    let mut statement = b.exp(call);
+    b.locate_statement(&mut statement, loc);
+    assert_eq!(b.position_of(&statement), Some(loc));
     let mut literal = b.plain(0, List::EMPTY);
-    b.locate(&mut literal, span).unwrap();
-    let written = b.write_arrow(&mut literal.expr, Arrow::Block(List::EMPTY));
-    assert_eq!(written, Err(Unsupported("source map: located compound expression")), "an arrow has no token");
+    b.locate(&mut literal, loc);
+    b.write_arrow(&mut literal.expr, Arrow::Block(List::EMPTY));
+    assert_eq!(b.position(&literal.expr), Some(loc));
+    let mut literal = b.plain(1, List::EMPTY);
+    b.locate(&mut literal, loc);
     let mut statement = b.declare(5, 0, Some(literal));
-    b.locate_statement(&mut statement, span).unwrap();
+    b.locate_statement(&mut statement, LamLoc::for_test(6));
     b.write_declaration(&mut statement.stmt, None, List::EMPTY);
-    assert_eq!(statement.stmt.span(), span, "the declaration has the statement's");
-    let value = b.reference(1, 0);
-    let mut statement = b.exp(value);
-    assert_eq!(b.locate_statement(&mut statement, span), Err(Unsupported("source map: statement without start token")));
+    assert_eq!(
+        b.position_of(&statement),
+        Some(LamLoc::for_test(6)),
+        "the declaration has the statement's"
+    );
 }
 
 /// The print forms of a function literal; the row and the id stay.
@@ -852,7 +845,7 @@ fn a_function_literal_is_written_in_the_form_it_is_given() {
     let (row, id) = (literal.row, literal.expr.node_id());
     assert_eq!((row.payload, row.aux), (4, all | fun::DIRECTIVE));
     let body = b.literal_body(4);
-    b.write_method(&mut literal.expr, Some(6), body).unwrap();
+    b.write_method(&mut literal.expr, Some(6), body);
     assert_eq!((b.row(&literal.expr), literal.expr.node_id()), (row, id));
     let statement = b.declare(5, 0, Some(literal));
     let inside = "(v7, v8) {\n  \"use x\";\n  let v6 = this;\n  v0;\n  v0;\n}";
@@ -871,20 +864,20 @@ fn a_function_literal_is_written_in_the_form_it_is_given() {
     // A function that is an arrow's body has parentheses, also under a
     // `Some`; what is no function has none.
     let inner = b.plain(1, List::EMPTY);
-    let inner = b.optional(inner, true);
+    let inner = b.optional(inner, None);
     let mut literal = b.plain(0, List::EMPTY);
-    b.write_arrow(&mut literal.expr, Arrow::Value(inner)).unwrap();
+    b.write_arrow(&mut literal.expr, Arrow::Value(inner));
     let statement = b.declare(5, 0, Some(literal));
     assert_eq!(text(&mut b, statement).unwrap(), "let v5 = () => (() => {});");
 }
 
 #[test]
-fn what_a_form_has_no_place_for_is_refused() {
+#[should_panic(expected = "a range loop over a target that is no name")]
+fn a_range_loop_counts_in_a_name() {
     let allocator = Allocator::default();
     let mut b = Builder::new(&allocator);
     let (target, end) = (value(&mut b, V::Dot), b.int(1));
-    let refused = b.for_range_existing(None, target, up_to(end), List::EMPTY);
-    assert_eq!(refused.err(), Some(Unsupported("non-variable existing range target")));
+    b.for_range_existing(None, target, up_to(end), List::EMPTY);
 }
 
 /// `x === null || x === undefined` over imported values: one test when both
@@ -901,10 +894,10 @@ fn a_nullish_test_of_an_imported_value_is_one_test() {
         ("a-b", "a-c", 3, false),
     ] {
         let mut b = Builder::new(&allocator);
-        let (x, null) = (b.qualified(3, &external(), Some(member), 5), b.null());
+        let (x, null) = (b.qualified(3, &external(), Some(member), Imported { import: 5, member: 0 }, 0), b.null());
         let left = b.bin(BinOp::EqEqEq, x, null);
         // Another id of the lowering for the same value.
-        let (x, undefined) = (b.qualified(module, &external(), Some(other), 6), b.undefined(false));
+        let (x, undefined) = (b.qualified(module, &external(), Some(other), Imported { import: 6, member: 0 }, 0), b.undefined(false));
         let right = b.bin(BinOp::EqEqEq, x, undefined);
         let test = b.bin(BinOp::Or, left, right);
         assert_eq!(referenced(&mut b, &test), [] as [u32; 0], "leaves");
@@ -921,10 +914,10 @@ fn an_imported_value_is_a_leaf() {
     let allocator = Allocator::default();
     let mut b = Builder::new(&allocator);
     let imported = value(&mut b, V::Imported);
-    let copy = b.copy_leaf(&imported.expr);
-    assert_eq!((copy.row, copy.row.payload), (imported.row, 5));
+    let copy = b.copy_leaf(&imported.expr, 0);
+    assert_eq!((copy.row, b.imported(copy.row).import), (imported.row, 5));
     let chain = b.dot(copy, "field", Some(0), false);
-    let copy = b.copy_members(&chain.expr, |_| {});
+    let copy = b.copy_members(&chain.expr, 0, |_| {});
     assert_eq!(copy.row, chain.row);
     let all = flag::PURE | flag::STRICT | flag::DELAY_SAFE | flag::SUBEXPR | flag::DUPLICABLE;
     assert_eq!(imported.row.flags, all);
@@ -933,10 +926,10 @@ fn an_imported_value_is_a_leaf() {
     assert_eq!(referenced(&mut b, &assignment), [3]);
     let mut statement = b.exp(assignment);
     // The module under the member is no reference to variable 3.
-    assert_eq!(b.substitute(&mut statement, 3, u32::MAX, |b| b.int(1)), 1);
+    assert_eq!(substitute(&mut b, &mut statement, 3, u32::MAX, |b| b.int(1)), 1);
     assert_eq!(text(&mut b, statement).unwrap(), "v3.make = 1;");
     let default = Module::External { name: "m".into(), default: true, import_attributes: None };
-    let (value, right) = (b.qualified(3, &default, Some("x"), 0), b.int(1));
+    let (value, right) = (b.qualified(3, &default, Some("x"), Imported { import: 0, member: 0 }, 0), b.int(1));
     let assignment = b.bin(BinOp::Eq, value, right);
     assert_eq!(referenced(&mut b, &assignment), [] as [u32; 0]);
     let statement = b.exp(assignment);
@@ -1000,7 +993,7 @@ fn wide<'a>(b: &mut Builder<'a>, form: u8, n: usize) -> u64 {
             let body = effects(b, n);
             let mut literal = b.plain(b.nodes() as u32, body);
             let body = b.literal_body(literal.row.payload);
-            b.write_arrow(&mut literal.expr, Arrow::Block(body)).unwrap();
+            b.write_arrow(&mut literal.expr, Arrow::Block(body));
         }
     }
     b.steps - before
@@ -1075,9 +1068,10 @@ fn a_deep_nest_costs_its_levels() {
         let allocator = Allocator::default();
         let mut b = Builder::new(&allocator);
         let mut inner = effects(&mut b, 1);
+        let (mut uses, mut substituted) = (0, 0);
         for level in 0..depth {
             let mark = b.stage_mark();
-            let statement = match level % 6 {
+            let mut statement = match level % 6 {
                 0 => {
                     let (init, end) = (b.reference(LATER, 0), b.reference(LATER, 0));
                     b.for_range(Some(1), 5, Some(init), up_to(end), inner)
@@ -1097,17 +1091,17 @@ fn a_deep_nest_costs_its_levels() {
                 }
                 _ => {
                     let (target, end) = (b.reference(5, 0), b.reference(LATER, 0));
-                    b.for_range_existing(None, target, up_to(end), inner).unwrap()
+                    b.for_range_existing(None, target, up_to(end), inner)
                 }
             };
+            let before = b.steps;
+            uses += substitute(&mut b, &mut statement, LATER, u32::MAX, |b| value(b, V::Dot));
+            substituted += b.steps - before;
             b.stage(statement);
             inner = b.list(mark);
         }
-        let mut statement = b.take(inner, 0);
-        let built = b.steps;
-        let uses = b.substitute(&mut statement, LATER, u32::MAX, |b| value(b, V::Dot));
+        let built = b.steps - substituted;
         assert_eq!(uses, (0..depth).map(|level| [2, 0, 0, 1, 1, 1][level as usize % 6]).sum::<u32>());
-        let substituted = b.steps - built;
         // Functions, whose bodies are lists by header.
         let mut body = List::EMPTY;
         for level in 0..depth {
@@ -1126,7 +1120,7 @@ fn a_deep_nest_costs_its_levels() {
             list = b.literal_body(level);
             // The body goes into the node when it is written itself; here the
             // form is what is measured.
-            b.write_arrow(node.argument.as_mut().unwrap(), Arrow::Block(List::EMPTY)).unwrap();
+            b.write_arrow(node.argument.as_mut().unwrap(), Arrow::Block(List::EMPTY));
             b.stage(statement);
             let taken = b.list(mark);
             b.take(taken, 0);

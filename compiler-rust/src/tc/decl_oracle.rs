@@ -13,19 +13,20 @@
 
 use super::decl::{
     ABSTRACT, Decls, IMMEDIATE, MARKED_IMMEDIATE, MEMBER_MUTABLE, MEMBER_OPTIONAL, MemberRow,
-    PREDEFINED, PRIVATE, RECORD, RECORD_ARRAY, VARIANT,
+    PREDEFINED, PRIVATE, RECORD, RECORD_ARRAY, ROW_OF, VARIANT,
 };
 use super::expand::IMMEDIATE_TYPE;
-use super::graph::{ARROW, CONSTR, GENERIC, NONE, TUPLE, Ty, VAR};
+use super::graph::{ARROW, CONSTR, GENERIC, NONE, Node, TUPLE, Ty, VAR};
 use super::name_table::Name;
 use super::r4_tests::segment_of;
 use super::scope::{Key, UnitSource};
-use super::segment::{EXTENDED, ExportKind, ExtraDescriptor, ModuleTypeRow, Segment};
+use super::rows::{cell_mutable, cell_repr, field_repr, field_types};
+use super::segment::{EXTENDED, ExportKind, ExtraDescriptor, ModuleTypeRow, RowFieldKind, Segment};
 use super::unit::{Checked, Items, Opens, Unit, Worker};
 use super::walk::typetexp::Annot;
 use super::{Declined, Stop};
 use crate::cmi::persistent_env::{InMemoryModuleInfo, ModuleRegistry};
-use crate::cmi::portable_types::internalize_pers_struct;
+use crate::cmi::portable_types::{PortablePersStruct, internalize_pers_struct};
 use crate::context::IdGenerator;
 use crate::driver::{CompilerOptions, compile_source_in_process};
 use crate::parse_arena::ParseArena;
@@ -953,11 +954,13 @@ pub(crate) fn old_judge_in(registry: &ModuleRegistry, text: &str) -> Verdict {
     }
 }
 
-fn old_options() -> CompilerOptions {
+pub(crate) fn old_options() -> CompilerOptions {
     CompilerOptions {
         check_only: true,
         nopervasives: true,
-        warning_specs: vec!["-a".to_string()],
+        // An expression that is an item is unified with `unit` when 109 is on.
+        warning_specs: vec!["-a+109".to_string()],
+        warning_error_specs: vec!["-a".to_string()],
         ..Default::default()
     }
 }
@@ -967,37 +970,70 @@ pub(crate) fn todays_answer(registry: &ModuleRegistry, text: &str) -> Result<Str
     todays_answer_opened(registry, &[], text)
 }
 
+/// The unit today's checker publishes for `text`. It is not shareable: read into a context, a shareable unit takes a
+/// page of the pool every test of the process shares, for good, and the pool has
+/// 65,536.
+fn todays_unit(
+    registry: &ModuleRegistry,
+    options: &CompilerOptions,
+    text: &str,
+) -> Result<Arc<PortablePersStruct>, String> {
+    match compile_source_in_process(text, "Case.res", "Case", options, registry, false, None) {
+        Err(error) => Err(error.to_string()),
+        Ok(compiled) => {
+            let mut unit = compiled.pers_struct.expect("published signature");
+            Arc::get_mut(&mut unit)
+                .expect("nothing else holds the unit")
+                .shareable = false;
+            Ok(unit)
+        }
+    }
+}
+
+/// [`old_options`] with an `-open` for each of `opens`.
+pub(crate) fn opening(opens: &[String]) -> CompilerOptions {
+    CompilerOptions {
+        open_modules: opens.to_vec(),
+        ..old_options()
+    }
+}
+
+/// `tc::canonical::exact_signature` of what today's checker publishes for `text`.
+pub(crate) fn todays_exact(
+    registry: &ModuleRegistry,
+    options: &CompilerOptions,
+    text: &str,
+) -> Result<String, String> {
+    let unit = todays_unit(registry, options, text)?;
+    let segment = segment_of("Case", &unit);
+    Ok(super::canonical::exact_signature(&segment))
+}
+
 /// The same with an `-open` for each of `opens`.
 pub(crate) fn todays_answer_opened(
     registry: &ModuleRegistry,
     opens: &[String],
     text: &str,
 ) -> Result<String, String> {
-    let options = CompilerOptions {
-        open_modules: opens.to_vec(),
-        ..old_options()
-    };
-    match compile_source_in_process(text, "Case.res", "Case", &options, registry, false, None) {
-        Err(error) => Err(error.to_string()),
-        Ok(compiled) => {
-            let mut unit = compiled.pers_struct.expect("published signature");
-            // Read into a context of its own. A shareable unit takes a page
-            // of the pool every test of the process shares, for good, and
-            // the pool has 65,536.
-            Arc::get_mut(&mut unit)
-                .expect("nothing else holds the unit")
-                .shareable = false;
-            let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
-            let old = internalize_pers_struct(unit, &ctx);
-            Ok(crate::types::canonical_sig::canonical_signature(
-                &ctx,
-                "Case",
-                &old.ps_sig,
-                None,
-                None,
-            ))
-        }
-    }
+    todays_answer_with(registry, &opening(opens), text)
+}
+
+/// [`todays_answer`] with the options given.
+pub(crate) fn todays_answer_with(
+    registry: &ModuleRegistry,
+    options: &CompilerOptions,
+    text: &str,
+) -> Result<String, String> {
+    let unit = todays_unit(registry, options, text)?;
+    let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
+    let old = internalize_pers_struct(unit, &ctx);
+    Ok(crate::types::canonical_sig::canonical_signature(
+        &ctx,
+        "Case",
+        &old.ps_sig,
+        None,
+        None,
+    ))
 }
 
 fn replace_refs(ty: &mut T, removed: usize) {
@@ -1340,9 +1376,7 @@ pub(crate) fn substitute(ty: &mut T, args: &[T]) {
 /// group is translated the variable of `t1`'s stub becomes the expansion;
 /// `update_type` then unifies it with the type itself (compiler/ml/
 /// typedecl.ml:105-119, 1588-1593), and a type is always an instance of
-/// its own expansion: OCaml accepts every one. Today's checker keeps no
-/// stub variable and refuses them, so it does not judge this class
-/// (`r5a3_tests::OLD_DIFFERS_FROM_OCAML`).
+/// its own expansion: OCaml accepts every one.
 pub(crate) fn generate_expansion(seed: u64) -> Group {
     let mut at = seed;
     loop {
@@ -2063,7 +2097,7 @@ pub(crate) struct Difference {
     pub new: Verdict,
 }
 
-/// What the seeds of a run without a difference said; the first eight
+/// What the seeds of a run without a difference said; the first seven
 /// numbers add up to the seeds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Tally {
@@ -2073,9 +2107,6 @@ pub(crate) struct Tally {
     pub refused: u32,
     /// [`Agreement::RefusedLater`].
     pub refused_later: u32,
-    /// Today's checker refuses a unit with [`tied_member`], which the new one
-    /// accepts (CHECKER_DEPARTURES, G-1, G-4 and G-6): OCaml judges these, once.
-    pub tied: u32,
     /// Both accept, with one text but for the nodes that are shared: today's
     /// checker unifies the arguments of a constrained type with each other,
     /// which makes equal ones one node.
@@ -2131,12 +2162,6 @@ pub(crate) fn first_difference_from(
         let old = old_judge(&text);
         (agree(stage, refusals, &old, &new), new == Verdict::Rejected)
     };
-    let refuses_tied = |group: &Group| {
-        let text = source(group);
-        tied_member(group)
-            && old_judge(&text) == Verdict::Rejected
-            && matches!(judge(&text), Verdict::Accepted(_))
-    };
     let shares = |group: &Group| {
         let text = source(group);
         shares(stage, &old_judge(&text), &judge(&text))
@@ -2158,13 +2183,11 @@ pub(crate) fn first_difference_from(
             (Agreement::Same, true) => tally.refused += 1,
             (Agreement::RefusedLater, _) => tally.refused_later += 1,
             (Agreement::Declined(_), _) => tally.declined += 1,
-            (Agreement::Differ, _) if refuses_tied(&group) => tally.tied += 1,
             (Agreement::Differ, _) if shares(&group) => tally.shared += 1,
             (Agreement::Differ, _) if spells(&group) => tally.spelled += 1,
             (Agreement::Differ, _) => {
                 let group = shrink(&group, &|group| {
                     judged(group).0 == Agreement::Differ
-                        && !refuses_tied(group)
                         && !shares(group)
                         && !spells(group)
                 });
@@ -2180,63 +2203,6 @@ pub(crate) fn first_difference_from(
         }
     }
     Ok(tally)
-}
-
-/// Whether a recursive group gives one of its members to an earlier
-/// abbreviation with two parameters that are one variable, or one that is a
-/// type. Today's checker unifies the finished types again at each expansion
-/// and calls the group a cycle, whatever the order of the arguments. A
-/// member given to any earlier type with a constraint it refuses while the
-/// member is a stub (G-4).
-/// It does so with a constraint that is a use of its own type too: `type rec
-/// t0<'p> = 'p constraint 'p = int constraint 'p = t0<'x>`, which OCaml
-/// accepts.
-pub(crate) fn tied_member(group: &Group) -> bool {
-    fn names(ty: &mut T, members: &std::ops::Range<usize>) -> bool {
-        matches!(ty, T::Ref(target, _) if members.contains(target))
-            || parts(ty).into_iter().any(|part| names(part, members))
-    }
-    fn gives(ty: &mut T, members: &std::ops::Range<usize>, tied: &[bool]) -> bool {
-        let earlier = matches!(ty, T::Ref(target, _) if *target < members.start && tied[*target]);
-        parts(ty)
-            .into_iter()
-            .any(|part| earlier && names(part, members) || gives(part, members, tied))
-    }
-    fn ties(ty: &mut T) -> bool {
-        matches!(ty, T::AsParam(..)) || parts(ty).into_iter().any(ties)
-    }
-    if (0..group.0.len()).any(|at| {
-        let mut decl = group.0[at].clone();
-        let Body::Constrained(_, constraints) = &mut decl.body else {
-            return false;
-        };
-        constraints
-            .iter_mut()
-            .any(|(_, ty)| matches!(ty, T::Ref(target, _) if *target == at))
-    }) {
-        return true;
-    }
-    let mut group = group.clone();
-    let tied: Vec<bool> = group
-        .0
-        .iter_mut()
-        .map(|decl| match &mut decl.body {
-            Body::Abbreviation(ty) => ties(ty),
-            Body::Constrained(..) => true,
-            _ => false,
-        })
-        .collect();
-    let starts: Vec<usize> = (0..group.0.len())
-        .filter(|&at| group.0[at].starts != Starts::And)
-        .chain([group.0.len()])
-        .collect();
-    starts.windows(2).any(|ends| {
-        let members = ends[0]..ends[1];
-        group.0[members.clone()]
-            .iter_mut()
-            .flat_map(|decl| types_of(&mut decl.body))
-            .any(|ty| gives(ty, &members, &tied))
-    })
 }
 
 /// The new checker as a judge: one worker checks unit after unit through
@@ -2352,6 +2318,8 @@ pub(crate) fn unit_of<'a>(arena: &'a ParseArena, structure: &'a [StructureItem])
         arena,
         items: Items::Implementation(structure),
         has_interface: false,
+        keep_locations: true,
+        warnings: &crate::tc::warnings::UNSET,
         opens: Opens {
             nopervasives: true,
             modules: &[],
@@ -2420,6 +2388,7 @@ impl NewSide {
             Ok(()) => Verdict::Accepted(self.signature(unit.items)),
             Err(Stop::Error) => Verdict::Rejected,
             Err(Stop::Declined(reason)) => Verdict::Declined(reason),
+            Err(Stop::General) => unreachable!("no derived item"),
         };
         self.reset();
         verdict
@@ -2761,26 +2730,42 @@ impl NewSide {
             return;
         }
         let _ = write!(out, "&{number}(");
+        // A row that ends in `t#row` is `t` to a reader of the unit
+        // (compiler/ml/ctype.ml:4323-4329).
+        if extra.is_some()
+            && let Some(end) = self.c.row_rest(ty)
+            && let end = self.c.g.nodes[end.0 as usize]
+            && end.tag() == CONSTR
+        {
+            let own = self.decls.row_of(end.a);
+            let owner = match own.flags & ROW_OF {
+                0 => self.c.types.row_owner(end.a),
+                _ => own.members,
+            };
+            self.write_name(out, owner);
+            for at in 0..end.arity() {
+                out.push_str(if at == 0 { "<" } else { ", " });
+                let argument = self.c.g.lists[(end.b + 1 + at) as usize];
+                self.write_type(out, argument, nodes, seen);
+            }
+            out.push_str(if end.arity() == 0 { ")" } else { ">)" });
+            return;
+        }
         let (open, close, first) = match node.tag() {
             CONSTR => {
-                match PREDEFINED.get(node.a as usize) {
-                    Some(declared) => out.push_str(declared.name),
-                    None if self.st.foreign.rows.iter().any(|row| row.type_index == node.a) => {
-                        out.push_str(&self.foreign_path(node.a));
-                    }
-                    None => match self.own_paths.get(node.a as usize) {
-                        Some(path) if !path.is_empty() => out.push_str(path),
-                        _ => out.push_str(self.scopes.names.text(self.decls.row_of(node.a).name)),
-                    },
-                }
+                self.write_name(out, node.a);
                 if node.arity() == 0 {
                     ("", "", node.b + 1)
                 } else {
                     ("<", ">", node.b + 1)
                 }
             }
+            TUPLE if extra.is_some_and(|extra| extra != ExtraDescriptor::Poly) => {
+                self.write_extra(out, node, extra.unwrap(), nodes, seen);
+                out.push(')');
+                return;
+            }
             TUPLE if extra.is_some() => {
-                assert_eq!(extra, Some(ExtraDescriptor::Poly));
                 out.push_str("poly[");
                 for at in 1..node.arity() {
                     out.push_str(if at == 1 { "" } else { ", " });
@@ -2820,6 +2805,152 @@ impl NewSide {
         }
         out.push_str(close);
         out.push(')');
+    }
+}
+
+impl NewSide {
+    /// The path of a type.
+    fn write_name(&self, out: &mut String, type_index: u32) {
+        match PREDEFINED.get(type_index as usize) {
+            Some(declared) => out.push_str(declared.name),
+            None if self.st.foreign.rows.iter().any(|row| row.type_index == type_index) => {
+                out.push_str(&self.foreign_path(type_index));
+            }
+            None => match self.own_paths.get(type_index as usize) {
+                Some(path) if !path.is_empty() => out.push_str(path),
+                _ => out.push_str(self.scopes.names.text(self.decls.row_of(type_index).name)),
+            },
+        }
+    }
+
+    /// The fields of an object by name, in new nodes behind the first one, as in a
+    /// published type (`normalize_type`, compiler/ml/ctype.ml:4366-4373).
+    fn sort_fields(&mut self, fields: Ty) {
+        let first = self.c.g.repr(fields);
+        let (mut rest, mut nodes) = (first, Vec::new());
+        loop {
+            let node = self.c.g.nodes[rest.0 as usize];
+            let extra = (node.head & EXTENDED != 0).then(|| self.c.extras.descriptors[node.a as usize]);
+            let Some(ExtraDescriptor::Field { name, .. }) = extra else {
+                break;
+            };
+            nodes.push((self.scopes.names.text(Name(name)).to_string(), node));
+            rest = self.c.g.lists[node.b as usize + 1];
+            rest = self.c.g.repr(rest);
+        }
+        nodes.sort_by(|left, right| left.0.cmp(&right.0));
+        for (at, (_, node)) in nodes.into_iter().enumerate().rev() {
+            let b = self.c.g.lists.len() as u32;
+            let ty = self.c.g.lists[node.b as usize];
+            self.c.g.lists.extend_from_slice(&[ty, rest]);
+            let node = Node { b, ..node };
+            match at {
+                0 => self.c.g.nodes[first.0 as usize] = node,
+                _ => rest = self.c.g.push(node),
+            }
+        }
+    }
+
+    /// `Canonical::write_type` for an object, its fields and a variant.
+    fn write_extra(
+        &mut self,
+        out: &mut String,
+        node: Node,
+        extra: ExtraDescriptor,
+        nodes: Nodes,
+        seen: &mut (Vec<Ty>, Vec<Ty>),
+    ) {
+        let slot = |side: &NewSide, at: u32| side.c.g.lists[(node.b + at) as usize];
+        match extra {
+            ExtraDescriptor::Nil => out.push_str("nil"),
+            ExtraDescriptor::Object => {
+                out.push_str("object{");
+                let fields = slot(self, 0);
+                self.sort_fields(fields);
+                self.write_type(out, fields, nodes, seen);
+                out.push('}');
+            }
+            ExtraDescriptor::Field { name, mutability } => {
+                let cell = cell_repr(&self.c.g, Ty(mutability));
+                let mutable = if cell_mutable(&self.c.g, cell) { "Mutable" } else { "Immutable" };
+                let _ = write!(out, "{}[{mutable}]: ", self.scopes.names.text(Name(name)));
+                self.write_type(out, slot(self, 0), nodes, seen);
+                out.push_str("; ");
+                self.write_type(out, slot(self, 1), nodes, seen);
+            }
+            ExtraDescriptor::Variant(row) => {
+                // `row_repr`: the tags of every variant `more` leads to, and what
+                // the last of them says. By name and without the absent ones, as
+                // a published type has them (`normalize_type`,
+                // compiler/ml/ctype.ml:4333-4365).
+                let (mut node, mut row) = (node, self.c.extras.variants[row as usize]);
+                let slot = |side: &NewSide, node: Node, at: u32| side.c.g.lists[(node.b + at) as usize];
+                let mut tags = Vec::new();
+                loop {
+                    for at in 0..row.fields.len {
+                        let field = self.c.extras.row_fields[(row.fields.start + at) as usize];
+                        let now = field_repr(&self.c.g, node.b, node.arity(), field);
+                        if now.kind != RowFieldKind::Absent {
+                            let name = self.scopes.names.text(Name(field.name)).to_string();
+                            tags.push((name, node, field, now));
+                        }
+                    }
+                    let more = slot(self, node, row.more);
+                    let more = self.c.g.repr(more);
+                    let next = self.c.g.nodes[more.0 as usize];
+                    if next.head & EXTENDED == 0 {
+                        break;
+                    }
+                    let ExtraDescriptor::Variant(at) = self.c.extras.descriptors[next.a as usize] else {
+                        break;
+                    };
+                    (node, row) = (next, self.c.extras.variants[at as usize]);
+                }
+                tags.sort_by(|left, right| left.0.cmp(&right.0));
+                out.push_str("variant[");
+                for (at, (name, node, field, now)) in tags.into_iter().enumerate() {
+                    out.push_str(if at == 0 { "" } else { " | " });
+                    let _ = write!(out, "#{name}");
+                    let RowFieldKind::Either { constant, matched } = now.kind else {
+                        if now.first.0 != NONE {
+                            out.push('(');
+                            self.write_type(out, now.first, nodes, seen);
+                            out.push(')');
+                        }
+                        continue;
+                    };
+                    let _ = write!(out, " either constant={constant} matched={matched} (");
+                    let mut types = Vec::new();
+                    field_types(&self.c.g, node.b, node.arity(), field, &mut types);
+                    let mut kept: Vec<Ty> = Vec::new();
+                    for ty in types {
+                        if !kept.iter().any(|&before| self.c.equal(false, &[ty], &[before])) {
+                            kept.push(ty);
+                        }
+                    }
+                    let types = kept;
+                    for (at, ty) in types.into_iter().enumerate() {
+                        out.push_str(if at == 0 { "" } else { ", " });
+                        self.write_type(out, ty, nodes, seen);
+                    }
+                    out.push(')');
+                }
+                out.push_str("] more=");
+                self.write_type(out, slot(self, node, row.more), nodes, seen);
+                let _ = write!(out, " closed={} fixed={}", row.closed, row.fixed);
+                if row.name != NONE {
+                    out.push_str(" name=");
+                    self.write_name(out, row.name);
+                    out.push('<');
+                    for at in 0..row.name_arguments.len {
+                        out.push_str(if at == 0 { "" } else { ", " });
+                        self.write_type(out, slot(self, node, row.name_arguments.start + at), nodes, seen);
+                    }
+                    out.push('>');
+                }
+            }
+            other => panic!("no annotation makes {other:?}"),
+        }
     }
 }
 

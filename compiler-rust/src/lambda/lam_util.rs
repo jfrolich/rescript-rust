@@ -10,7 +10,7 @@ use crate::lambda::lam_hit::hit_variable;
 use crate::lambda::lam_pass_collect::element_of_lambda;
 use crate::lambda::lam_primitive::Primitive;
 use crate::lambda::lam_stats::{Element, IdKind, IdentTable};
-use crate::lambda::lam_tag_info::TagInfo;
+use crate::lambda::lam_tag_info::{FieldAt, TagInfo};
 
 /// `is_safe_to_alias` (lam_util.ml:79-98).
 fn is_safe_to_alias(a: &LamArena, lam: Lam) -> bool {
@@ -122,7 +122,7 @@ fn refine_let_parts(
 }
 
 /// `Lam_util.field_flatten_get` (lam_util.ml:202-232). `fallback` builds the
-/// unfolded field access.
+/// unfolded field access. Cost: that of `TagInfo::field_at`.
 pub fn field_flatten_get(
     a: &mut LamArena,
     fallback: impl FnOnce(&mut LamArena) -> Lam,
@@ -142,52 +142,33 @@ pub fn field_flatten_get(
             Some(Element::SimpleForm(l)) => *l,
             Some(Element::Na) | None => fallback(a),
         },
-        // The block OCaml builds holds `None` for each field that is not
-        // written.
-        Some(IdKind::SparseRecord(block)) => {
+        // lam_util.ml:208-213 for a record.
+        Some(IdKind::Record(block)) => {
             let Some((Primitive::Pmakeblock(tag, _), args, _)) = a.as_prim(*block) else {
-                unreachable!("a sparse record is a block")
+                unreachable!("a record is a block")
             };
-            let (Some(fields), FieldDbgInfo::Record { name }) = (tag.record_fields(), info) else {
-                return fallback(a);
-            };
-            match fields.iter().position(|(field, _)| field == name) {
-                Some(at) => match element_of_lambda(a, args[at]) {
+            match tag.field_at(info.field(i), args.len()) {
+                FieldAt::Written(at) => match element_of_lambda(a, args[at]) {
                     Element::SimpleForm(l) => l,
                     Element::Na => fallback(a),
                 },
-                None => a.const_(Constant::none()),
+                FieldAt::NotWritten => a.const_(Constant::none()),
+                FieldAt::Missing => fallback(a),
             }
         }
         Some(IdKind::Constant(c)) => {
             let picked = match a.constant(*c) {
-                // lam_util.ml:214-224.
-                Constant::Block {
-                    tag_info, elements, ..
-                } if matches!(**tag_info, TagInfo::Record(_)) => {
-                    let TagInfo::Record(record) = &**tag_info else {
-                        unreachable!()
-                    };
-                    let fields = &record.fields;
-                    match info {
-                        FieldDbgInfo::Record { name } => {
-                            match fields.iter().position(|(field_name, _)| field_name == name) {
-                                Some(idx) => elements
-                                    .get(idx)
-                                    .filter(|c| !c.is_allocating())
-                                    .cloned(),
-                                // Not written, see `SparseRecord`.
-                                None => tag_info.is_sparse().then(Constant::none),
-                            }
-                        }
-                        _ => None,
+                // lam_util.ml:214-230. A record constant is read by a field's
+                // name only.
+                Constant::Block { tag_info, elements, .. }
+                    if !matches!(**tag_info, TagInfo::Record(_)) || matches!(info, FieldDbgInfo::Record { .. }) =>
+                {
+                    match tag_info.field_at(info.field(i), elements.len()) {
+                        FieldAt::Written(at) => Some(&elements[at]).filter(|c| !c.is_allocating()).cloned(),
+                        FieldAt::NotWritten => Some(Constant::none()),
+                        FieldAt::Missing => None,
                     }
                 }
-                // lam_util.ml:225-230.
-                Constant::Block { elements, .. } => elements
-                    .get(i as usize)
-                    .filter(|c| !c.is_allocating())
-                    .cloned(),
                 _ => None,
             };
             match picked {

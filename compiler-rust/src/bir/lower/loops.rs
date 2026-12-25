@@ -189,7 +189,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             self.js.for_range(&mut self.arena, var, range, blocks[2].unwrap(), label)
         };
         self.statements.push(statement);
-        let unit = self.js.undefined(&mut self.arena, false);
+        let unit = self.js.undefined(&mut self.arena, true);
         let mut out = self.leaf(cx, unit);
         out.stmts = self.statements.since(start);
         Probed::Out(out)
@@ -298,11 +298,11 @@ mod tests {
 
     #[test]
     fn range_holds_start_before_statement_end() {
-        use crate::lambda::{ApInfo, ApplyStatus};
+        use crate::lambda::{ApInfo};
         let mut a = LamArena::new();
         let var = Ident::new("i", 1, IdentFlags::NONE);
         let callee = a.var(Ident::new("start", 2, IdentFlags::NONE));
-        let start = a.apply_raw(callee, &[], ApInfo { status: ApplyStatus::InferFull, loc: LamLoc::NONE });
+        let start = a.apply_raw(callee, &[], ApInfo { loc: LamLoc::NONE });
         let ten = a.const_(Constant::int(10));
         let assign = a.assign(Ident::new("other", 3, IdentFlags::NONE), ten);
         let end = a.seq_raw(assign, ten);
@@ -385,10 +385,10 @@ mod tests {
     #[test]
     fn a_held_start_is_used_by_its_loop() {
         use crate::js_ir::op::UsedStats;
-        use crate::lambda::{ApInfo, ApplyStatus};
+        use crate::lambda::{ApInfo};
         let mut a = LamArena::new();
         let var = Ident::new("i", 1, IdentFlags::NONE);
-        let info = || ApInfo { status: ApplyStatus::InferFull, loc: LamLoc::NONE };
+        let info = || ApInfo { loc: LamLoc::NONE };
         let callee = a.var(Ident::new("start", 2, IdentFlags::NONE));
         let start = a.apply_raw(callee, &[], info());
         let ten = a.const_(Constant::int(10));
@@ -413,12 +413,12 @@ mod tests {
     /// loop's use of `i` with it.
     #[test]
     fn a_released_range_loop_releases_its_use() {
-        use crate::lambda::{ApInfo, ApplyStatus};
+        use crate::lambda::{ApInfo};
         let mut a = LamArena::new();
         let start = a.const_(Constant::int(0));
         let end = a.var(Ident::new("n", 2, IdentFlags::NONE));
         let callee = a.var(Ident::new("eff", 3, IdentFlags::NONE));
-        let body = a.apply_raw(callee, &[], ApInfo { status: ApplyStatus::InferFull, loc: LamLoc::NONE });
+        let body = a.apply_raw(callee, &[], ApInfo { loc: LamLoc::NONE });
         let handler = a.for_(Ident::new("i", 1, IdentFlags::NONE), start, end, DirectionFlag::Upto, body);
         let exception = a.var(Ident::new("e", 4, IdentFlags::NONE));
         let raised = a.prim_raw(Primitive::Praise, &[exception], LamLoc::NONE);

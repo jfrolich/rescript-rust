@@ -22,15 +22,17 @@
 //! The functions named `write_*` replace what a constructor wrote by its
 //! print form. The seal calls them, once a node, with the decision it took;
 //! no walk of the builder enters a node after that.
-use super::builder::{Builder, INHERITED, J, Kind, List, PURITY, Row, S, flag};
+use super::builder::{Builder, INHERITED, J, Kind, List, PURITY, Row, S, block_at, flag, var};
 use super::builder_shape::{Scalar, is_row, property_key};
 use super::raw::{RawClass, RawContext};
-use super::{Unsupported, literal, raw};
+use super::sourcemap::{held, holding};
+use super::{literal, raw};
 use crate::js_ir::op::Kind as Module;
 use crate::js_ir::{ForDirection, printer};
+use crate::lambda::LamLoc;
 use oxc_allocator::{Box as ArenaBox, GetAllocator, Vec as ArenaVec};
 use oxc_ast::ast::*;
-use oxc_span::{GetSpan, GetSpanMut, SPAN, Span};
+use oxc_span::{GetSpan, GetSpanMut, SPAN};
 use oxc_syntax::{
     node::NodeId,
     operator::{BinaryOperator, UpdateOperator},
@@ -57,7 +59,7 @@ pub(crate) struct Bound<'a> {
     /// Which way the loop counts.
     pub direction: ForDirection,
     /// The variable that holds `end` when it is computed once: used by
-    /// [`Builder::for_range`] or by a later [`Builder::substitute`].
+    /// [`Builder::for_range`] or by a later [`Builder::substitute_parameters`].
     pub finish: u32,
 }
 
@@ -122,6 +124,14 @@ fn is_simple(bound: Kind) -> bool {
     matches!(bound, Kind::Number | Kind::Var | Kind::Named | Kind::Qualified)
 }
 
+/// What a `Qualified` names, by the lowering's ids. 8 bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Imported {
+    pub import: u32,
+    /// The `StrId` of the member plus one, 0 for the module itself.
+    pub member: u32,
+}
+
 /// Whether two imported values print the same: one module and one member.
 /// O(length of the member).
 pub(super) fn is_same_import(left: &Expression<'_>, right: &Expression<'_>) -> bool {
@@ -136,12 +146,6 @@ pub(super) fn is_same_import(left: &Expression<'_>, right: &Expression<'_>) -> b
         }
         _ => false,
     }
-}
-
-/// Whether `statement` is the `break` a clause ends with: no statement of
-/// the lowering's list. O(1).
-pub(super) fn ends_case(statement: &Statement<'_>) -> bool {
-    matches!(statement, Statement::BreakStatement(node) if node.node_id.get() == NodeId::DUMMY)
 }
 
 /// Statements.
@@ -234,17 +238,16 @@ impl<'a> Builder<'a> {
     }
 
     /// `for (; target <= end; ++target) { body }`, over a variable declared
-    /// before the loop. As [`Builder::for_range`]. `Err` for a target that is
-    /// no identifier: it would be computed twice a turn.
-    pub fn for_range_existing(&mut self, label: Option<u32>, target: J<'a>, bound: Bound<'a>, body: List) -> Result<S<'a>, Unsupported> {
-        let Expression::Identifier(name) = &target.expr else {
-            return Err(Unsupported("non-variable existing range target"));
-        };
+    /// before the loop. As [`Builder::for_range`]. Panics on a target that is
+    /// no name, which would be computed twice a turn: the lowering counts in a
+    /// variable.
+    pub fn for_range_existing(&mut self, label: Option<u32>, target: J<'a>, bound: Bound<'a>, body: List) -> S<'a> {
+        let Expression::Identifier(name) = &target.expr else { panic!("a range loop over a target that is no name") };
         let step = self.again(name);
         let payload = if target.row.kind == Kind::Var { target.row.payload + 1 } else { 0 };
         let row = Row { flags: target.row.flags, kind: Kind::ForRangeExisting, aux: 0, payload };
         let counter = Counter { declared: None, test: target.expr, step };
-        Ok(self.range(label, row, counter, bound, body))
+        self.range(label, row, counter, bound, body)
     }
 
     /// The two range loops, from the parts that differ. The row of the test
@@ -306,34 +309,29 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// What [`Builder::substitute`] does with a range loop of the row `row`
+    /// What [`Builder::substitute_parameters`] does with a range loop of the row `row`
     /// when its first value or its bound is itself a reference to replace:
     /// the loop gets the form [`Builder::for_range`] would have given it.
-    /// `replace` gives the expression for a reference, or `None` when there
-    /// is no use left. O(1).
+    /// `replace` gives the expression for a reference, or `None` when it stays.
+    /// O(1).
     #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
     pub(super) fn substitute_range(
         &mut self,
         node: &mut ForStatement<'a>,
         row: usize,
-        variable: u32,
-        mut replace: impl FnMut(&mut Self) -> Option<J<'a>>,
+        mut replace: impl FnMut(&mut Self, &Expression<'a>) -> Option<J<'a>>,
     ) {
         if self.rows[row].kind == Kind::ForRange
             && let Some(ForStatementInit::VariableDeclaration(node)) = &mut node.init
         {
             let init = node.declarations[0].init.as_mut().expect("the first value");
-            if self.is_reference(init, variable)
-                && let Some(value) = replace(self)
-            {
+            if let Some(value) = replace(self, init) {
                 *init = value.expr;
             }
         }
         if is_simple(Kind::ALL[self.rows[row].aux as usize]) {
             let Some(Expression::BinaryExpression(test)) = &mut node.test else { unreachable!("the test of a range loop") };
-            if self.is_reference(&test.right, variable)
-                && let Some(value) = replace(self)
-            {
+            if let Some(value) = replace(self, &test.right) {
                 test.right = value.expr;
                 self.rows[row].aux = value.row.kind as u8;
                 if !is_simple(value.row.kind) {
@@ -388,7 +386,7 @@ impl<'a> Builder<'a> {
     }
 
     /// `switch (scrutinee) { ... }`. Each clause has one block of `actions`,
-    /// whose statements become the clause's; an empty one without a `break`
+    /// whose list becomes the clause's; an empty one without a `break`
     /// falls into the next clause. `header` is the lowering's id of the
     /// clauses, `string` the `aux` of [`Kind::Switch`]. One step, one per
     /// clause, and the bytes of its literal. Panics when an action is no block or there are not as
@@ -407,13 +405,18 @@ impl<'a> Builder<'a> {
         for (index, case) in cases.enumerate() {
             let action = self.take(actions, index);
             flags |= action.row.flags;
-            let Statement::BlockStatement(block) = action.stmt else { panic!("an action of a switch that is no block") };
+            assert!(action.row.kind == Kind::Block, "an action of a switch that is no block");
+            let list = block_at(&action.stmt, 0).expect("the list of a block");
+            let Statement::BlockStatement(block) = action.stmt else { unreachable!("a block") };
+            // The `break` alone: the seal puts the statements before it.
             let mut body = block.unbox().body;
             if case.breaks {
                 body.push(Statement::new_break_statement(SPAN, None, &self.ast));
             }
             let test = case.test.map(|test| self.scalar(test));
-            clauses.push(SwitchCase::new(SPAN, test, body, &self.ast));
+            let clause = SwitchCase::new(SPAN, test, body, &self.ast);
+            clause.node_id.set(NodeId::from_usize(list as usize));
+            clauses.push(clause);
         }
         self.steps += clauses.len() as u64;
         let stmt = Statement::new_switch_statement(SPAN, scrutinee.expr, clauses, &self.ast);
@@ -428,9 +431,9 @@ impl<'a> Builder<'a> {
         assert!(handler.is_some() || finaliser.is_some(), "a try without a handler or a finaliser");
         let mut flags = 0;
         let mut block = |b: &mut Self, list| {
-            let (body, of_list) = b.drain(list);
+            let (block, of_list) = b.block_node(list);
             flags |= of_list;
-            ArenaBox::new_in(BlockStatement::new(SPAN, body, &b.ast), &b.ast)
+            ArenaBox::new_in(block, &b.ast)
         };
         let body = block(self, body);
         let payload = handler.map_or(0, |(exception, _)| exception + 1);
@@ -513,18 +516,15 @@ impl<'a> Builder<'a> {
         if statement.row.kind == Kind::Throw { self.without_stack(value) } else { value }
     }
 
-    /// Give `statement` the span `span` of the source map:
-    /// `Err` for a statement `oxc_codegen` writes no token for. O(1).
-    pub fn locate_statement(&mut self, statement: &mut S<'a>, span: Span) -> Result<(), Unsupported> {
-        match &mut statement.stmt {
-            Statement::VariableDeclaration(_)
-            | Statement::ReturnStatement(_)
-            | Statement::IfStatement(_)
-            | Statement::DebuggerStatement(_)
-            | Statement::FunctionDeclaration(_) => *statement.stmt.span_mut() = span,
-            _ => return Err(Unsupported("source map: statement without start token")),
-        }
-        Ok(())
+    /// Give `statement` the position `loc`. O(1).
+    pub fn locate_statement(&mut self, statement: &mut S<'a>, loc: LamLoc) {
+        *statement.stmt.span_mut() = holding(loc);
+    }
+
+    /// Give clause `index` of a `switch` the position `loc`. O(1).
+    pub fn locate_clause(&mut self, statement: &mut S<'a>, index: usize, loc: LamLoc) {
+        let Statement::SwitchStatement(node) = &mut statement.stmt else { panic!("not a switch") };
+        node.cases[index].span = holding(loc);
     }
 }
 
@@ -631,7 +631,7 @@ impl<'a> Builder<'a> {
             let binding = self.let_(Some(self.declarator(this, Some(value))), 1);
             body.statements.push(Statement::VariableDeclaration(ArenaBox::new_in(binding, &self.ast)));
         }
-        let (statements, _) = self.drain(list);
+        let statements = self.statements_of(list);
         if body.statements.is_empty() {
             body.statements = statements;
         } else {
@@ -643,16 +643,12 @@ impl<'a> Builder<'a> {
     /// of statements or of one expression. A function that is that
     /// expression, also under a `Some` that prints as its value, is put in
     /// parentheses (`printer::arrow_expr_needs_paren`), which `oxc_codegen`
-    /// reads on the function. `Err` for a literal that has a span: an arrow
-    /// has no token to map. One step per statement. Panics on another node, on
+    /// reads on the function. One step per statement. Panics on another node, on
     /// a literal written before, and on an expression for a literal with a
     /// directive.
-    pub fn write_arrow(&mut self, literal: &mut Expression<'a>, body: Arrow<'a>) -> Result<(), Unsupported> {
+    pub fn write_arrow(&mut self, literal: &mut Expression<'a>, body: Arrow<'a>) {
         let row = self.row(literal);
         let Expression::ArrowFunctionExpression(node) = literal else { panic!("not a function literal") };
-        if node.span != SPAN {
-            return Err(Unsupported("source map: located compound expression"));
-        }
         match body {
             Arrow::Block(list) => {
                 let ArrowFunctionBody::FunctionBody(body) = &mut node.body else { panic!("a function literal written twice") };
@@ -673,7 +669,6 @@ impl<'a> Builder<'a> {
                 node.body = ArrowFunctionBody::from(value.expr);
             }
         }
-        Ok(())
     }
 
     /// The function a literal is when it is no arrow. O(1), and one step per
@@ -692,16 +687,14 @@ impl<'a> Builder<'a> {
     /// The print form of a function literal as `function (...) { list }`: a
     /// method's. `this` is the method's first parameter when the body uses
     /// it. As [`Builder::write_arrow`].
-    pub fn write_method(&mut self, literal: &mut Expression<'a>, this: Option<u32>, list: List) -> Result<(), Unsupported> {
+    pub fn write_method(&mut self, literal: &mut Expression<'a>, this: Option<u32>, list: List) {
         let id = literal.node_id();
-        if matches!(literal, Expression::ArrowFunctionExpression(node) if node.span != SPAN) {
-            return Err(Unsupported("source map: located compound expression"));
-        }
+        let span = literal.span();
         let taken = std::mem::replace(literal, Expression::new_null_literal(SPAN, &self.ast));
         let function = self.as_function(taken, None, this, list);
         *literal = Expression::FunctionExpression(function);
+        *literal.span_mut() = span;
         literal.set_node_id(id);
-        Ok(())
     }
 
     /// The print form of `let name = literal;` as `function name(...) { list
@@ -833,27 +826,26 @@ impl<'a> Builder<'a> {
         (raw.class == RawClass::Comment).then_some(raw.text)
     }
 
-    /// Piece `index` as the text pass writes it. `Err` for a statement that
-    /// stands where an expression does. O(1).
-    pub(super) fn piece(&self, index: usize) -> Result<raw::Piece<'a>, Unsupported> {
+    /// Piece `index` as the text pass writes it. O(1).
+    pub(super) fn piece(&self, index: usize) -> raw::Piece<'a> {
         let raw = &self.raws[index];
         if let Some(eats) = raw.own {
-            return Ok(raw::Piece { text: raw.text, before: "", after: "", eats });
+            return raw::Piece { text: raw.text, before: "", after: "", eats };
         }
-        let (text, wrapping) = if raw.class == RawClass::Literal && matches!(raw.place, RawContext::Statement) {
-            (raw.comment.unwrap_or(""), Ok(("", "", raw::Eats::Semicolon)))
+        let (text, (before, after, eats)) = if raw.class == RawClass::Literal && matches!(raw.place, RawContext::Statement) {
+            (raw.comment.unwrap_or(""), ("", "", raw::Eats::Semicolon))
         } else {
             (raw.text, raw.class.wrapping(raw.place))
         };
-        wrapping.map(|(before, after, eats)| raw::Piece { text, before, after, eats })
+        raw::Piece { text, before, after, eats }
     }
 
-    /// The imported module `variable`, or its value `member`, `import` the
-    /// lowering's id of it. A member of a default import is the import itself
+    /// The imported module `variable`, or its value `member`, `imported` the
+    /// lowering's ids of both, `site` that of the reference. A member of a default import is the import itself
     /// (`js_dump.ml:371`), and one of a ReScript module is spelled as it is
     /// exported. The node is a leaf to every walk: the name of the module
     /// under it is no operand. O(length of the member).
-    pub fn qualified(&mut self, variable: u32, module: &Module, member: Option<&str>, import: u32) -> J<'a> {
+    pub fn qualified(&mut self, variable: u32, module: &Module, member: Option<&str>, imported: Imported, site: u32) -> J<'a> {
         let name = self.occurrence(variable);
         let base = Expression::Identifier(ArenaBox::new_in(name, &self.ast));
         let expr = match (module, member) {
@@ -862,31 +854,87 @@ impl<'a> Builder<'a> {
             (_, Some(member)) => self.member(base, member),
         };
         let flags = PURITY | flag::DELAY_SAFE | flag::SUBEXPR | flag::DUPLICABLE;
-        self.attach(expr, Row { flags, kind: Kind::Qualified, aux: 0, payload: import })
+        self.imported.push(imported);
+        let payload = self.imported.len() as u32 - 1;
+        let aux = if member.is_some() { var::LOCATED } else { 0 };
+        let row = Row {
+            flags,
+            kind: Kind::Qualified,
+            aux,
+            payload,
+        };
+        self.attach_with(expr, row, site)
     }
 
-    /// Give the expression `value` the span `span` of the source map,
-    /// or the value inside a `Some` that prints as its
-    /// value. `Err` for an expression `oxc_codegen` writes no token for that
-    /// is its start; a function literal is refused when it is written as an
-    /// expression. O(1).
-    pub fn locate(&mut self, value: &mut J<'a>, span: Span) -> Result<(), Unsupported> {
-        let mut expr = &mut value.expr;
-        while let Expression::ParenthesizedExpression(node) = expr {
-            expr = &mut node.expression;
-        }
-        match expr {
-            Expression::Identifier(_)
-            | Expression::NumericLiteral(_)
-            | Expression::StringLiteral(_)
-            | Expression::BooleanLiteral(_)
-            | Expression::NullLiteral(_)
-            | Expression::BigIntLiteral(_)
-            | Expression::ArrowFunctionExpression(_) => *expr.span_mut() = span,
-            _ => return Err(Unsupported("source map: located compound expression")),
-        }
-        Ok(())
+    /// What the `Qualified` of the row `row` names. O(1).
+    #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
+    pub fn imported(&self, row: Row) -> Imported {
+        self.imported[row.payload as usize]
     }
+
+    /// Give the expression `value` the position `loc`, a place in a source or
+    /// [`LamLoc::NONE`], or the value inside a `Some` that prints as its value.
+    /// With a source map `emit/start.rs` gives it to the token the expression
+    /// begins with; without one it still tells two nodes apart
+    /// ([`Builder::is_one_tree`]). O(1).
+    pub fn locate(&mut self, value: &mut J<'a>, loc: LamLoc) {
+        *positioned(&mut value.expr).span_mut() = holding(loc);
+    }
+
+    /// The position [`Builder::locate`] gave `expr`. O(1).
+    pub fn position(&self, expr: &Expression<'a>) -> Option<LamLoc> {
+        held(expr.without_parentheses().span())
+    }
+
+    /// The position of `statement`. O(1).
+    #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
+    pub fn position_of(&self, statement: &S<'a>) -> Option<LamLoc> {
+        held(statement.stmt.span())
+    }
+
+    /// Give `to` the position of `from`, when that has one: a variable that
+    /// replaces a parameter stands at the reference it replaces, a constant
+    /// where it was written (js_pass_tailcall_inline.ml, `substitute_arguments`).
+    /// O(1).
+    #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
+    pub fn keep_position(&mut self, from: &Expression<'a>, to: &mut J<'a>) {
+        if let Some(loc) = self.position(from) {
+            self.locate(to, loc);
+        }
+    }
+
+    /// Whether the statement of `expr` is raw JavaScript of which the comment
+    /// is all that is printed, without `expression` (js_dump.ml:1237). O(1).
+    pub(super) fn prints_comment(&self, expr: &Expression<'a>) -> bool {
+        let row = self.row(expr);
+        row.kind == Kind::Raw
+            && matches!(
+                self.raws[row.payload as usize].class,
+                RawClass::Comment | RawClass::Literal
+            )
+    }
+
+    /// The columns between the start of the piece `expr` is and its position:
+    /// a parenthesis of the statement or arrow body it stands in comes before
+    /// the position (js_dump.ml:1254). O(1).
+    pub(super) fn columns_before_raw(&self, expr: &Expression<'a>) -> i32 {
+        let row = self.row(expr);
+        if row.kind != Kind::Raw {
+            return 0;
+        }
+        let raw = &self.raws[row.payload as usize];
+        let outer = matches!(raw.place, RawContext::Arrow | RawContext::Statement);
+        i32::from(raw.own.is_none() && outer && matches!(raw.class, RawClass::Grouped | RawClass::Plain))
+    }
+}
+
+/// The node that holds the position of `expr`: the value inside a `Some` that
+/// prints as its value. O(1).
+fn positioned<'e, 'a>(mut expr: &'e mut Expression<'a>) -> &'e mut Expression<'a> {
+    while let Expression::ParenthesizedExpression(node) = expr {
+        expr = &mut node.expression;
+    }
+    expr
 }
 
 #[cfg(test)]

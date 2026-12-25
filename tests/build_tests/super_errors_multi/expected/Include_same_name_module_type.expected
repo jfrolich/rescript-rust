@@ -1,0 +1,10 @@
+We've found a bug for you!
+  /.../fixtures/Include_same_name_module_type/Same_name_module_type_user.res:4:15-20
+
+  2 │   include Same_name_module_type_items.M
+  3 │ }
+  4 │ let b: bool = Z.pack
+  5 │ 
+
+  This has type: module(Z.T)
+  But it's expected to have type: bool

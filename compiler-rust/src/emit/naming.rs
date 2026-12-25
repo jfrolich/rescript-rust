@@ -349,7 +349,6 @@ impl Names {
             budget: 64
                 * (input.count
                     + p.modules.len()
-                    + p.program.name_reservations.len()
                     + p.program.exports.len()
                     + 1),
             raw: input.raw,
@@ -368,7 +367,6 @@ impl Names {
                 names.add(module.id, true)?;
             }
         }
-        names.reserve(&p.program.name_reservations)?;
         names.block(a, &p.program.block, true, None)?;
         for id in &p.program.exports {
             names.add(*id, false)?;
@@ -533,11 +531,14 @@ impl Names {
         match form {
             walk::FunctionForm::Eta(e) => self.expr(a, e)?,
             _ => {
-                for (i, id) in a.ident_slice(info.params).iter().enumerate() {
-                    if info.is_method && i == 0 && !self.method_this_used(f) {
-                        continue;
-                    }
+                let (this, arguments) =
+                    a.ident_slice(info.params).split_at(usize::from(info.is_method));
+                for id in arguments {
                     self.add(*id, false)?;
+                }
+                // Named after the arguments (js_dump.ml:443-456).
+                if self.method_this_used(f) {
+                    self.add(this[0], false)?;
                 }
                 match form {
                     walk::FunctionForm::ArrowExpression(e) => self.expr(a, e)?,
@@ -1891,8 +1892,8 @@ mod counterexample_tests {
     #[test]
     fn a_function_inherits_the_names_of_what_an_expression_moved_into_it_reads() {
         // G10: `let f = param => { return param' => g(param, param') }`,
-        // the eta-expansion of a partial application whose argument reads
-        // the local `param`: the fresh parameter is `param$1`.
+        // a function made around an argument that reads the local `param`:
+        // the fresh parameter is `param$1`.
         let (f, param, fresh, g) = (id("f", 1), id("param", 2), id("param", 3), id("g", 10));
         let mut a = JsArena::new();
         let callee = var(&mut a, g);
@@ -1985,6 +1986,19 @@ mod counterexample_tests {
             assert_eq!(named, used.then_some("o"));
             assert_eq!(names.get(&x), "x");
         }
+    }
+
+    #[test]
+    fn the_this_of_a_method_is_named_after_the_arguments() {
+        // `@this (param, {a}) => ...`: the argument has the name `param` too.
+        let (m, this, argument) = (id("m", 1), id("param", 2), id("param", 3));
+        let mut a = JsArena::new();
+        let result = read(&mut a, &[this, argument]);
+        let result = ret(&mut a, result);
+        let value = fun(&mut a, &[this, argument], &[result], true);
+        let declare = define(&mut a, m, value);
+        let names = collect(a, vec![declare], vec![m]);
+        assert_eq!((names.get(&argument), names.get(&this)), ("param", "param$1"));
     }
 
     #[test]

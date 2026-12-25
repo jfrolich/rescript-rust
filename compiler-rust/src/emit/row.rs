@@ -33,6 +33,9 @@ pub mod flag {
     /// A number with a comment, which is not printed: `Builder::comments` has
     /// its id.
     pub const COMMENT: u16 = 1 << 10;
+    /// Set and taken away by `Builder::substitute_parameters`: an operand below
+    /// was replaced by one with which the node can be `PURE`.
+    pub const GAINS: u16 = 1 << 11;
 }
 
 /// What the caller knows of a variable when it builds a reference to it.
@@ -49,6 +52,11 @@ pub mod var {
     /// A JavaScript global a call of which is an operator (`delete`,
     /// `emit/builder_seal.rs`, `is_operator_name`).
     pub const OPERATOR: u8 = 1 << 3;
+    /// Of a [`Kind::Qualified`](super::Kind::Qualified) too: a value of a
+    /// module, or what a function literal is reduced to. It has a position in
+    /// the source map as the value of a property, where a variable and a whole
+    /// module are written by name (js_dump.ml:1146).
+    pub const LOCATED: u8 = 1 << 4;
 }
 
 /// [`Row::aux`] of a [`Kind::Number`].
@@ -79,7 +87,8 @@ pub enum Kind {
     /// An identifier printed as written; `aux` is 1 for a JavaScript
     /// identifier.
     Named,
-    /// `aux` is of [`num`]; `payload` is an integer's value.
+    /// `aux` is of [`num`]; `payload` is an integer's value, and on the builder
+    /// the `StrId` of a bigint's digits.
     Number,
     /// A string literal.
     Str,
@@ -109,7 +118,8 @@ pub enum Kind {
     Call,
     /// `new callee(arguments)`.
     New,
-    /// `object[index]`.
+    /// `object[index]`; on the builder `aux` is 1 when the index is an integer
+    /// literal.
     Index,
     /// `payload` is the field position plus one, 0 for none; `aux` is 1 for
     /// the tag of a block.
@@ -146,7 +156,8 @@ pub enum Kind {
     /// constructor of the builder exists for them. Expressions first.
     /// A function literal; `payload` is the `FuncId` of its header.
     Fun,
-    /// An object literal; `payload` is the `JsId` of its keys.
+    /// An object literal; `payload` is the `JsId` of its keys; on the builder
+    /// `aux` is 1 when it spreads an object whose getters can run.
     Object,
     /// An array literal; `aux` is 0 immutable, 1 mutable, 2 for
     /// a constant (`MutableFlag::NA`).
@@ -172,8 +183,9 @@ pub enum Kind {
     Await,
     /// `...value`.
     Spread,
-    /// An imported module, or a member of one; `payload` is the
-    /// `ImportId`.
+    /// An imported module, or a member of one; on rows `payload` is the
+    /// `ImportId`, on the builder the index of what it names
+    /// (`emit/builder_program.rs`, `Imported`).
     Qualified,
     /// `payload` is the `StrId` of the text.
     Json,

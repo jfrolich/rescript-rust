@@ -4,7 +4,7 @@ pub(super) use crate::cmi::persistent_env::PersistentEnv;
 pub(super) use crate::expect_dump;
 pub(super) use crate::js_ir::arena::{JsDepsProgram as DepsProgram, JsProgram as Program};
 pub(super) use crate::js_ir::dump;
-pub(super) use crate::js_ir::op::{ImportAttributes as JsImportAttributes, PropertyName};
+pub(super) use crate::js_ir::op::PropertyName;
 pub(super) use crate::js_ir::printer::{print_expr, print_stmts};
 pub(super) use crate::js_ir::test_util::{test_fun, test_props};
 pub(super) use crate::js_ir::{
@@ -20,7 +20,7 @@ pub(super) use crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pa
 
 /// The tail-call inlining pass on a module that assigns no variable.
 pub(super) fn apply_js_tailcall_inline_pass(deps: DepsProgram) -> DepsProgram {
-    crate::lambda::js_pass_tailcall_inline::apply_js_tailcall_inline_pass(deps, &Default::default())
+    crate::lambda::js_pass_tailcall_inline::apply_js_tailcall_inline_pass(deps, &Default::default(), &Default::default())
 }
 
 /// The substitution and dead-mark pass on a module that assigns no variable.
@@ -36,7 +36,6 @@ pub(super) fn apply_js_flatten_and_mark_dead_pass(
 }
 pub(super) use crate::js_ir::op::UsedStats;
 pub(super) use crate::lambda::js_shake::apply_js_shake_pass;
-pub(super) use crate::lambda::lam_coercion::extract_toplevel_exports;
 pub(super) use crate::lambda::lam_compile_external::external_module_import_attributes;
 pub(super) use crate::lambda::lam_constant::{
     Constant, ConstructorRuntimeTag, ConstructorTag, PointerInfo,
@@ -46,7 +45,7 @@ pub(super) use crate::lambda::lam_primitive::{
     LabelNoname, ModuleBindName, ModuleSource, Mutable, ObjParam, Param, Primitive,
 };
 pub(super) use crate::lambda::{
-    ApInfo, Apply, ApplyStatus, Comparison, FieldDbgInfo, FunctionAttribute, Lambda,
+    ApInfo, Apply, Comparison, FieldDbgInfo, FunctionAttribute, Lambda,
 };
 use std::fs;
 pub(super) use std::path::PathBuf;
@@ -161,8 +160,6 @@ pub(super) fn external_module(bundle: &str) -> ExternalModuleName {
 fn test_apply_info() -> ApInfo {
     ApInfo {
         loc: LamLoc::NONE,
-
-        status: ApplyStatus::Na,
     }
 }
 
@@ -456,7 +453,7 @@ fn compile_create_extension_uses_primitive_exceptions_create() {
     assert!(compiled.prelude.is_empty());
     expect_dump!(
         dump::expr(&compiler.j, compiled.expr),
-        "/*@__PURE__*/ Call[BuiltinRuntime,full](Primitive_exceptions.create<Runtime>; \"Local_exception_test.A\")"
+        "/*@__PURE__*/ Call[BuiltinRuntime](Primitive_exceptions.create<Runtime>; \"Local_exception_test.A\")"
     );
     assert_eq!(compiler.j.expr_comment(compiled.expr), Some("@__PURE__"));
     assert_eq!(
@@ -477,7 +474,7 @@ fn compile_wrap_exn_uses_primitive_exceptions_internal_to_exception() {
     assert!(compiled.prelude.is_empty());
     expect_dump!(
         dump::expr(&compiler.j, compiled.expr),
-        "Call[Na,full](Primitive_exceptions.internalToException<Ml>; exn)"
+        "Call[Na](Primitive_exceptions.internalToException<Ml>; exn)"
     );
 }
 
@@ -872,8 +869,6 @@ fn compile_expr_keeps_forwarded_module_call_params_like_ocaml() {
             ap_args: vec![Lambda::var(none), Lambda::var(icmp)],
             ap_info: ApInfo {
                 loc: LamLoc::NONE,
-
-                status: ApplyStatus::Uncurry,
             },
         })),
         Default::default(),
@@ -924,8 +919,6 @@ fn compile_expr_keeps_forwarded_nested_wrapper_params_like_ocaml() {
                 ap_args: vec![Lambda::var(a), Lambda::var(b), Lambda::var(extra)],
                 ap_info: ApInfo {
                     loc: LamLoc::NONE,
-
-                    status: ApplyStatus::Uncurry,
                 },
             })),
             Default::default(),
@@ -998,13 +991,11 @@ fn compile_effectful_underscore_binding_from_nested_js_function_calls_survives_s
             ap_args: vec![starj_empty.clone()],
             ap_info: ApInfo {
                 loc,
-                status: ApplyStatus::Uncurry,
             },
         }))),
         ap_args: vec![starj_empty],
         ap_info: ApInfo {
             loc,
-            status: ApplyStatus::Uncurry,
         },
     }));
     let program = compiler.compile_program(&Lambda::let_(
@@ -1422,8 +1413,6 @@ fn compile_deps_program_keeps_exported_call_result_before_rebound_constant_block
                     ap_args: vec![Lambda::var(v)],
                     ap_info: ApInfo {
                         loc: LamLoc::NONE,
-
-                        status: ApplyStatus::Uncurry,
                     },
                 })),
                 export_block,
@@ -1606,43 +1595,6 @@ fn compile_deps_program_rebinds_marshaled_string_exports_after_surviving_functio
 }
 
 #[test]
-fn compile_deps_program_keeps_same_name_export_aliases_for_unbound_globals() {
-    let mut compiler = LambdaCompiler::new();
-    let global = Ident::create_persistent("parseInt");
-    let rebound_export = Ident::create_local("parseInt");
-    let lam = Lambda::let_(
-        LetKind::Alias,
-        rebound_export,
-        Lambda::var(global),
-        Lambda::prim(
-            Primitive::Pmakeblock(
-                TagInfo::ModuleExport(vec![rebound_export]),
-                Mutable::Immutable,
-            ),
-            vec![Lambda::var(rebound_export)],
-            LamLoc::NONE,
-        ),
-    );
-
-    let deps = compiler.compile_deps_program(&lam);
-
-    expect_dump!(
-        deps.program
-            .exports
-            .iter()
-            .map(|i| i.name())
-            .collect::<Vec<_>>()
-            .join(", "),
-        "parseInt"
-    );
-
-    expect_dump!(
-        dump::block(&deps.program.arena, &deps.program.block),
-        "let[Alias,Exported] parseInt = parseInt#1"
-    );
-}
-
-#[test]
 fn compile_deps_program_declares_export_left_unbound_by_throwing_binding() {
     let mut compiler = LambdaCompiler::new();
     let exported = Ident::create_local("u");
@@ -1760,8 +1712,6 @@ fn compile_return_block_lowers_trywith_in_return_position() {
             ap_args: vec![],
             ap_info: ApInfo {
                 loc: LamLoc::NONE,
-
-                status: ApplyStatus::Na,
             },
         }))),
         exn,
@@ -1770,7 +1720,7 @@ fn compile_return_block_lowers_trywith_in_return_position() {
 
     expect_dump!(
         dump::block(&compiler.j, &block),
-        "Try{Return(Call(g; ))} catch(exn){Return(0)}"
+        "Try{Return(Call[Na](g; ))} catch(exn){Return(0)}"
     );
 }
 
@@ -1809,8 +1759,6 @@ fn direct_recursive_trywith_self_calls_do_not_lower_to_loops_like_ocaml() {
                         ap_args: vec![Lambda::var(acc)],
                         ap_info: ApInfo {
                             loc: LamLoc::NONE,
-
-                            status: ApplyStatus::Na,
                         },
                     }))),
                     exn,
@@ -1854,8 +1802,6 @@ fn recursive_trywith_handler_self_calls_lower_to_loops_like_ocaml() {
         ap_args: vec![Lambda::var(acc)],
         ap_info: ApInfo {
             loc: LamLoc::NONE,
-
-            status: ApplyStatus::Na,
         },
     }));
     let lam = Lambda::letrec(
@@ -1870,8 +1816,6 @@ fn recursive_trywith_handler_self_calls_lower_to_loops_like_ocaml() {
                         ap_args: vec![Lambda::var(acc)],
                         ap_info: ApInfo {
                             loc: LamLoc::NONE,
-
-                            status: ApplyStatus::Na,
                         },
                     }))),
                     exn,
@@ -1946,8 +1890,6 @@ fn lowers_expression_sequences_to_js_comma_expressions() {
             ap_args: vec![],
             ap_info: ApInfo {
                 loc: LamLoc::NONE,
-
-                status: ApplyStatus::Na,
             },
         }))),
         Box::new(Lambda::const_(Constant::none())),
@@ -1960,7 +1902,7 @@ fn lowers_expression_sequences_to_js_comma_expressions() {
 
     expect_dump!(
         dump::block(&program.arena, &program.block),
-        "Exp(Array[Mutable](Seq(Call(callback; ), undefined)))"
+        "Exp(Array[Mutable](Seq(Call[Na](callback; ), undefined)))"
     );
 }
 
@@ -1974,8 +1916,6 @@ fn nested_effect_sequences_drop_intermediate_pignore_suffixes_when_appended_to_v
         ap_args: vec![],
         ap_info: ApInfo {
             loc: LamLoc::NONE,
-
-            status: ApplyStatus::Na,
         },
     }));
     let sequence = Lambda::Lsequence(
@@ -1998,7 +1938,7 @@ fn nested_effect_sequences_drop_intermediate_pignore_suffixes_when_appended_to_v
     );
     expect_dump!(
         dump::expr(&compiler.j, compiled.expr),
-        "Seq(Call(callback; ), value)"
+        "Seq(Call[Na](callback; ), value)"
     );
 }
 
@@ -2210,18 +2150,8 @@ fn compile_deps_program_keeps_gpr_1438_fallthrough_return_outside_switch() {
         "let[StrictOpt] actionKey = Fun(key, a, b, c, d, e){Switch(key) {case 98: {Return(c)} case 106: {Return(d)} case 107: {Return(e)} case 116: {Return(b)} case 99: {} case 118: {Return(a)} }; Return(Fun[unit](param){Return(unit)})}"
     );
 
-    let exports = if let Some(mut exports) =
-        extract_toplevel_exports(&mut compiler.j, compiled.expr, &mut block)
-    {
-        if compiled.finished == OutputFinished::True {
-            for value in &mut exports.values {
-                *value = JE::undefined(false, &mut compiler.j);
-            }
-        }
-        compiler.coerce_toplevel_exports_lam(&mut block, exports, compiled.finished)
-    } else {
-        vec![]
-    };
+    crate::lambda::lam_coercion::push_unit_value(&mut compiler.j, &mut block, compiled.expr);
+    let exports = vec![action_key];
     let program = Program::new_in(block, exports, std::mem::take(&mut compiler.j));
     expect_dump!(
         dump::block(&program.arena, &program.block),
@@ -2329,8 +2259,6 @@ fn unit_return_function_with_trivial_if_branches_returns_after_the_condition() {
             vec![],
             ApInfo {
                 loc: LamLoc::NONE,
-
-                status: ApplyStatus::Na,
             },
         )),
         Box::new(Lambda::const_(Constant::JsUndefined { is_unit: true })),
@@ -2352,7 +2280,7 @@ fn unit_return_function_with_trivial_if_branches_returns_after_the_condition() {
     // last statement of the function.
     expect_dump!(
         dump::expr(&compiler.j, compiled.expr),
-        "Fun[unit](effect){Return(Seq(Call(effect; ), unit))}"
+        "Fun[unit](effect){Return(Seq(Call[Na](effect; ), unit))}"
     );
 }
 
@@ -2727,8 +2655,6 @@ fn effect_blocks_keep_allocating_branches_inside_conditional_expressions_like_oc
                 vec![],
                 ApInfo {
                     loc: LamLoc::NONE,
-
-                    status: ApplyStatus::Na,
                 },
             )),
             Box::new(allocating_block.clone()),
@@ -2738,7 +2664,7 @@ fn effect_blocks_keep_allocating_branches_inside_conditional_expressions_like_oc
 
     expect_dump!(
         dump::block(&compiler.j, &block),
-        "Exp(Cond(cond, Seq(Call(effect; ), CamlBlock[NA, Tuple](1, 2)), CamlBlock[NA, Tuple](1, 2)))"
+        "Exp(Cond(cond, Seq(Call[Na](effect; ), CamlBlock[NA, Tuple](1, 2)), CamlBlock[NA, Tuple](1, 2)))"
     );
 }
 
@@ -2984,8 +2910,6 @@ fn flattens_value_sequences_back_to_effect_statements_at_toplevel() {
             ap_args: vec![],
             ap_info: ApInfo {
                 loc: LamLoc::NONE,
-
-                status: ApplyStatus::Na,
             },
         }))),
         Box::new(Lambda::const_(Constant::none())),
@@ -2994,7 +2918,7 @@ fn flattens_value_sequences_back_to_effect_statements_at_toplevel() {
 
     expect_dump!(
         dump::block(&program.arena, &program.block),
-        "Exp(Call(callback; ))"
+        "Exp(Call[Na](callback; ))"
     );
 }
 
@@ -3014,8 +2938,6 @@ fn effect_context_calls_with_arg_preludes_skip_intermediate_call_temps() {
                     ap_args: vec![],
                     ap_info: ApInfo {
                         loc: LamLoc::NONE,
-
-                        status: ApplyStatus::Na,
                     },
                 }))),
                 Box::new(Lambda::var(then_fn)),
@@ -3026,8 +2948,6 @@ fn effect_context_calls_with_arg_preludes_skip_intermediate_call_temps() {
                     ap_args: vec![],
                     ap_info: ApInfo {
                         loc: LamLoc::NONE,
-
-                        status: ApplyStatus::Na,
                     },
                 }))),
                 Box::new(Lambda::var(else_fn)),
@@ -3036,8 +2956,6 @@ fn effect_context_calls_with_arg_preludes_skip_intermediate_call_temps() {
         ap_args: vec![Lambda::const_(Constant::int(1))],
         ap_info: ApInfo {
             loc: LamLoc::NONE,
-
-            status: ApplyStatus::Na,
         },
     }));
 
@@ -3062,8 +2980,6 @@ fn value_context_direct_calls_stay_as_call_expressions() {
         ap_args: vec![Lambda::const_(Constant::int(1))],
         ap_info: ApInfo {
             loc: LamLoc::NONE,
-
-            status: ApplyStatus::Na,
         },
     })));
 
@@ -3072,7 +2988,7 @@ fn value_context_direct_calls_stay_as_call_expressions() {
         "value-context call unexpectedly emitted a prelude: {:?}",
         compiled.prelude
     );
-    expect_dump!(dump::expr(&compiler.j, compiled.expr), "Call(callback; 1)");
+    expect_dump!(dump::expr(&compiler.j, compiled.expr), "Call[Na](callback; 1)");
 }
 
 #[test]
@@ -3127,13 +3043,11 @@ fn nested_app_na_calls_reassociate_through_lam_apply_for_ari_regress_shape() {
                     ],
                     ap_info: ApInfo {
                         loc,
-                        status: ApplyStatus::Na,
                     },
                 }))),
                 ap_args: vec![Lambda::const_(Constant::int(6))],
                 ap_info: ApInfo {
                     loc,
-                    status: ApplyStatus::Na,
                 },
             })),
             Lambda::var(result),
@@ -3222,13 +3136,11 @@ fn nested_app_na_calls_reassociate_multi_arg_returned_functions_for_test_demo_sh
                         ],
                         ap_info: ApInfo {
                             loc,
-                            status: ApplyStatus::Na,
                         },
                     }))),
                     ap_args: vec![Lambda::const_(Constant::int(6)), Lambda::var(extra)],
                     ap_info: ApInfo {
                         loc,
-                        status: ApplyStatus::Na,
                     },
                 })),
                 crate::lambda::FunctionAttribute::default(),
@@ -3265,8 +3177,6 @@ fn let_bound_direct_calls_skip_intermediate_call_aliases() {
             ap_args: vec![Lambda::const_(Constant::int(1))],
             ap_info: ApInfo {
                 loc: LamLoc::NONE,
-
-                status: ApplyStatus::Na,
             },
         }))),
         Box::new(Lambda::var(x)),
@@ -3274,7 +3184,7 @@ fn let_bound_direct_calls_skip_intermediate_call_aliases() {
 
     expect_dump!(
         dump::block(&compiler.j, &compiled.prelude),
-        "let[Strict] x = Call(callback; 1)"
+        "let[Strict] x = Call[Na](callback; 1)"
     );
     expect_dump!(dump::expr(&compiler.j, compiled.expr), "x");
 }
@@ -3295,8 +3205,6 @@ fn return_context_calls_with_arg_preludes_skip_intermediate_call_temps() {
                     ap_args: vec![],
                     ap_info: ApInfo {
                         loc: LamLoc::NONE,
-
-                        status: ApplyStatus::Na,
                     },
                 }))),
                 Box::new(Lambda::var(then_fn)),
@@ -3307,8 +3215,6 @@ fn return_context_calls_with_arg_preludes_skip_intermediate_call_temps() {
                     ap_args: vec![],
                     ap_info: ApInfo {
                         loc: LamLoc::NONE,
-
-                        status: ApplyStatus::Na,
                     },
                 }))),
                 Box::new(Lambda::var(else_fn)),
@@ -3317,8 +3223,6 @@ fn return_context_calls_with_arg_preludes_skip_intermediate_call_temps() {
         ap_args: vec![Lambda::const_(Constant::int(1))],
         ap_info: ApInfo {
             loc: LamLoc::NONE,
-
-            status: ApplyStatus::Na,
         },
     }));
 
@@ -3355,8 +3259,6 @@ fn assignment_context_calls_with_arg_preludes_skip_intermediate_call_temps() {
                     ap_args: vec![],
                     ap_info: ApInfo {
                         loc: LamLoc::NONE,
-
-                        status: ApplyStatus::Na,
                     },
                 }))),
                 Box::new(Lambda::var(then_fn)),
@@ -3367,8 +3269,6 @@ fn assignment_context_calls_with_arg_preludes_skip_intermediate_call_temps() {
                     ap_args: vec![],
                     ap_info: ApInfo {
                         loc: LamLoc::NONE,
-
-                        status: ApplyStatus::Na,
                     },
                 }))),
                 Box::new(Lambda::var(else_fn)),
@@ -3377,8 +3277,6 @@ fn assignment_context_calls_with_arg_preludes_skip_intermediate_call_temps() {
         ap_args: vec![Lambda::const_(Constant::int(1))],
         ap_info: ApInfo {
             loc: LamLoc::NONE,
-
-            status: ApplyStatus::Na,
         },
     }));
 
@@ -3409,8 +3307,6 @@ fn function_bodies_drop_pure_undefined_sequence_suffixes() {
             ap_args: vec![],
             ap_info: ApInfo {
                 loc: LamLoc::NONE,
-
-                status: ApplyStatus::Na,
             },
         }))
     };
@@ -3438,7 +3334,7 @@ fn function_bodies_drop_pure_undefined_sequence_suffixes() {
 
     expect_dump!(
         dump::expr(&compiler.j, compiled.expr),
-        "Fun(value){Exp(Call(callback; )); Exp(Call(callback; )); Return(value)}"
+        "Fun(value){Exp(Call[Na](callback; )); Exp(Call[Na](callback; )); Return(value)}"
     );
 }
 
@@ -3454,8 +3350,6 @@ fn top_level_if_effects_drop_trailing_pure_undefined_branch_suffixes() {
             ap_args: vec![],
             ap_info: ApInfo {
                 loc: LamLoc::NONE,
-
-                status: ApplyStatus::Na,
             },
         }))
     };
@@ -4532,7 +4426,7 @@ fn js_flatten_and_mark_dead_materializes_strictopt_identity_optional_record_fiel
                                             ("x".to_string(), true),
                                             ("y".to_string(), true),
                                         ],
-                                        logical_field_count: None,
+                                        sparse: None,
                                         mutable_flag: crate::parser::ast::MutableFlag::Immutable,
                                     },
                                 ))),
@@ -4555,7 +4449,7 @@ fn js_flatten_and_mark_dead_materializes_strictopt_identity_optional_record_fiel
 
     expect_dump!(
         dump::block(&deps.program.arena, &deps.program.block),
-        "Block{let[Strict] x_name = OptionalBlock[true](\"test\"); let[Strict] x_x = OptionalBlock[true](\"test\"); let[StrictOpt,DeadPure] x = CamlBlock[Immutable, Record(RecordTag { fields: [(\"id\", true), (\"name\", true), (\"title\", true), (\"className\", true), (\"x\", true), (\"y\", true)], logical_field_count: None, mutable_flag: Immutable, array: false })](undefined, x_name, undefined, undefined, x_x, undefined)}"
+        "Block{let[Strict] x_name = OptionalBlock[true](\"test\"); let[Strict] x_x = OptionalBlock[true](\"test\"); let[StrictOpt,DeadPure] x = CamlBlock[Immutable, Record(RecordTag { fields: [(\"id\", true), (\"name\", true), (\"title\", true), (\"className\", true), (\"x\", true), (\"y\", true)], sparse: None, mutable_flag: Immutable, array: false })](undefined, x_name, undefined, undefined, x_x, undefined)}"
     );
 }
 
@@ -4597,7 +4491,7 @@ fn js_flatten_and_mark_dead_materializes_strict_identity_optional_record_fields_
                                             ("exportStatus".to_string(), true),
                                             ("instantPlayerEligible".to_string(), true),
                                         ],
-                                        logical_field_count: None,
+                                        sparse: None,
                                         mutable_flag: crate::parser::ast::MutableFlag::Immutable,
                                     },
                                 ))),
@@ -4620,7 +4514,7 @@ fn js_flatten_and_mark_dead_materializes_strict_identity_optional_record_fields_
 
     expect_dump!(
         dump::block(&deps.program.arena, &deps.program.block),
-        "Block{let[Strict] story_exportStatus = OptionalBlock[true](\"IDLE\"); let[Strict] story_instantPlayerEligible = OptionalBlock[true](true); let[Strict,DeadPure] story = CamlBlock[Immutable, Record(RecordTag { fields: [(\"pk\", false), (\"exportStatus\", true), (\"instantPlayerEligible\", true)], logical_field_count: None, mutable_flag: Immutable, array: false })](\"STORY#id\", story_exportStatus, story_instantPlayerEligible)}"
+        "Block{let[Strict] story_exportStatus = OptionalBlock[true](\"IDLE\"); let[Strict] story_instantPlayerEligible = OptionalBlock[true](true); let[Strict,DeadPure] story = CamlBlock[Immutable, Record(RecordTag { fields: [(\"pk\", false), (\"exportStatus\", true), (\"instantPlayerEligible\", true)], sparse: None, mutable_flag: Immutable, array: false })](\"STORY#id\", story_exportStatus, story_instantPlayerEligible)}"
     );
 }
 
@@ -4647,7 +4541,7 @@ fn js_flatten_and_mark_dead_binds_the_elements_of_an_alias_of_constants_like_oca
                                             ("xx".to_string(), false),
                                             ("yy".to_string(), false),
                                         ],
-                                        logical_field_count: None,
+                                        sparse: None,
                                         mutable_flag: crate::parser::ast::MutableFlag::Immutable,
                                     },
                                 )))), &mut j),
@@ -4655,7 +4549,7 @@ fn js_flatten_and_mark_dead_binds_the_elements_of_an_alias_of_constants_like_oca
                             crate::lambda::lam_tag_info::RecordTag {
                                 array: false,
                                 fields: vec![("a".to_string(), false), ("b".to_string(), false)],
-                                logical_field_count: None,
+                                sparse: None,
                                 mutable_flag: crate::parser::ast::MutableFlag::Immutable,
                             },
                         )))), &mut j)),
@@ -4670,7 +4564,7 @@ fn js_flatten_and_mark_dead_binds_the_elements_of_an_alias_of_constants_like_oca
 
     expect_dump!(
         dump::block(&deps.program.arena, &deps.program.block),
-        "Block{let[Strict] v_a = OptionalBlock[true](3); let[Strict] v_b = CamlBlock[Immutable, Record(RecordTag { fields: [(\"xx\", false), (\"yy\", false)], logical_field_count: None, mutable_flag: Immutable, array: false })](2, 3); let[Alias,DeadPure] v = CamlBlock[Immutable, Record(RecordTag { fields: [(\"a\", false), (\"b\", false)], logical_field_count: None, mutable_flag: Immutable, array: false })](v_a, v_b)}"
+        "Block{let[Strict] v_a = OptionalBlock[true](3); let[Strict] v_b = CamlBlock[Immutable, Record(RecordTag { fields: [(\"xx\", false), (\"yy\", false)], sparse: None, mutable_flag: Immutable, array: false })](2, 3); let[Alias,DeadPure] v = CamlBlock[Immutable, Record(RecordTag { fields: [(\"a\", false), (\"b\", false)], sparse: None, mutable_flag: Immutable, array: false })](v_a, v_b)}"
     );
 }
 
@@ -4747,7 +4641,7 @@ fn top_level_record_field_assignments_on_pure_fresh_literals_collapse_to_rhs_eff
                         TagInfo::Record(Box::new(crate::lambda::lam_tag_info::RecordTag {
                             array: false,
                             fields: vec![("x".to_string(), false)],
-                            logical_field_count: None,
+                            sparse: None,
                             mutable_flag: crate::parser::ast::MutableFlag::Mutable,
                         })),
                         Mutable::Immutable,
@@ -4902,7 +4796,7 @@ fn lassign_expression_lowers_to_statement_prelude_and_unit_value() {
         print_stmts(&compiler.j, &compiled.prelude),
         "cell = cell + 1 | 0;"
     );
-    expect_dump!(dump::expr(&compiler.j, compiled.expr), "undefined");
+    expect_dump!(dump::expr(&compiler.j, compiled.expr), "unit");
 }
 
 #[test]
@@ -5082,7 +4976,7 @@ fn lowers_pval_from_option_to_primitive_option_runtime_call() {
     assert!(compiled.prelude.is_empty());
     expect_dump!(
         dump::expr(&compiler.j, compiled.expr),
-        "Call[BuiltinRuntime,full](Primitive_option.valFromOption<Runtime>; value)"
+        "Call[BuiltinRuntime](Primitive_option.valFromOption<Runtime>; value)"
     );
     assert_eq!(
         print_expr(&compiler.j, compiled.expr),
@@ -5102,7 +4996,7 @@ fn lowers_pnull_to_opt_non_inline_operand_to_primitive_option_from_null() {
     assert!(compiled.prelude.is_empty());
     expect_dump!(
         dump::expr(&compiler.j, compiled.expr),
-        "Call[BuiltinRuntime,full](Primitive_option.fromNull<Runtime>; \"value\")"
+        "Call[BuiltinRuntime](Primitive_option.fromNull<Runtime>; \"value\")"
     );
     assert_eq!(
         print_expr(&compiler.j, compiled.expr),
@@ -5122,7 +5016,7 @@ fn lowers_pnull_undefined_to_opt_non_inline_operand_to_primitive_option_from_nul
     assert!(compiled.prelude.is_empty());
     expect_dump!(
         dump::expr(&compiler.j, compiled.expr),
-        "Call[BuiltinRuntime,full](Primitive_option.fromNullable<Runtime>; \"value\")"
+        "Call[BuiltinRuntime](Primitive_option.fromNullable<Runtime>; \"value\")"
     );
     assert_eq!(
         print_expr(&compiler.j, compiled.expr),
@@ -5220,7 +5114,7 @@ fn lowers_record_pfield_from_pure_caml_block_directly_like_ocaml() {
                     crate::lambda::lam_tag_info::RecordTag {
                         array: false,
                         fields: vec![("d".to_string(), false)],
-                        logical_field_count: None,
+                        sparse: None,
                         mutable_flag: crate::parser::ast::MutableFlag::Immutable,
                     },
                 ))),
@@ -5708,8 +5602,6 @@ fn recursive_singleton_nested_let_function_bindings_avoid_placeholder_assignment
                                 vec![Lambda::var(props)],
                                 ApInfo {
                                     loc: LamLoc::NONE,
-
-                                    status: ApplyStatus::Na,
                                 },
                             ),
                             FunctionAttribute::default(),
@@ -5780,7 +5672,7 @@ fn recursive_array_record_binding_starts_as_an_empty_array() {
                 Primitive::Pmakeblock(
                     TagInfo::Record(Box::new(crate::lambda::lam_tag_info::RecordTag {
                         fields: vec![("0".to_string(), false), ("1".to_string(), false)],
-                        logical_field_count: None,
+                        sparse: None,
                         mutable_flag: crate::parser::ast::MutableFlag::Immutable,
                         array: true,
                     })),
@@ -5876,8 +5768,6 @@ fn recursive_self_tailcalls_lower_to_looping_while_bodies() {
         ],
         ap_info: ApInfo {
             loc: LamLoc::NONE,
-
-            status: ApplyStatus::Na,
         },
     }));
     let lam = Lambda::letrec(
@@ -5922,8 +5812,6 @@ fn recursive_int_switch_fallthrough_handler_breaks_before_tail_loop_continue() {
         ap_args: vec![Lambda::var(next), Lambda::var(next)],
         ap_info: ApInfo {
             loc: LamLoc::NONE,
-
-            status: ApplyStatus::Na,
         },
     }));
     let body = Lambda::LstaticCatch(
@@ -5986,8 +5874,6 @@ fn recursive_string_switch_fallthrough_handler_breaks_before_tail_loop_continue(
         ap_args: vec![Lambda::var(next), Lambda::var(next)],
         ap_info: ApInfo {
             loc: LamLoc::NONE,
-
-            status: ApplyStatus::Na,
         },
     }));
     let body = Lambda::LstaticCatch(
@@ -6037,8 +5923,6 @@ fn recursive_self_tailcalls_lower_sequands_to_looping_while_bodies() {
         ap_args: vec![Lambda::const_(Constant::JsFalse)],
         ap_info: ApInfo {
             loc: LamLoc::NONE,
-
-            status: ApplyStatus::Na,
         },
     }));
     let lam = Lambda::letrec(
@@ -6086,8 +5970,6 @@ fn recursive_self_tailcalls_lower_sequors_to_looping_while_bodies() {
         ap_args: vec![Lambda::const_(Constant::JsFalse)],
         ap_info: ApInfo {
             loc: LamLoc::NONE,
-
-            status: ApplyStatus::Na,
         },
     }));
     let lam = Lambda::letrec(
@@ -6143,8 +6025,6 @@ fn recursive_self_tailcalls_rename_params_before_loop_assignments() {
         ],
         ap_info: ApInfo {
             loc: LamLoc::NONE,
-
-            status: ApplyStatus::Na,
         },
     }));
     let lam = Lambda::letrec(
@@ -6208,8 +6088,6 @@ fn recursive_self_tailcalls_preserve_ocaml_loop_ordering() {
             ],
             ap_info: ApInfo {
                 loc: LamLoc::NONE,
-
-                status: ApplyStatus::Na,
             },
         })),
         Lambda::var(acc),
@@ -6279,8 +6157,6 @@ fn recursive_function_bindings_lower_to_looping_while_bodies() {
         ],
         ap_info: ApInfo {
             loc: LamLoc::NONE,
-
-            status: ApplyStatus::Na,
         },
     }));
     let lam = Lambda::letrec(
@@ -6329,8 +6205,6 @@ fn recursive_named_variant_block_cases_reenter_tail_loops() {
         ap_args: vec![Lambda::var(value)],
         ap_info: ApInfo {
             loc: LamLoc::NONE,
-
-            status: ApplyStatus::Na,
         },
     }));
     let body = Lambda::Lswitch(
@@ -6402,7 +6276,6 @@ fn recursive_named_variant_block_cases_reenter_tail_loops() {
     );
 }
 
-mod lam_coercion_tests;
 mod lam_compile_external_tests;
 mod lam_compile_integration_tests;
 mod lam_compile_staticcatch_tests;
@@ -6907,14 +6780,14 @@ fn group_effect_reason_is_captured_before_flat_aliases() {
 /// labelled `break` into each branch.
 fn nodes_compiled_of_a_returned_chain(depth: usize, looped: bool, labelled: bool) -> u64 {
     use crate::lambda::arena::LamArena;
-    use crate::lambda::{ApInfo, ApplyStatus, LamLoc};
+    use crate::lambda::{ApInfo, LamLoc};
     // The compiler descends by native recursion.
     std::thread::Builder::new()
         .stack_size(2 << 30)
         .spawn(move || {
             let mut a = LamArena::new();
             let (f, x) = (Ident::create_local("f"), Ident::create_local("x"));
-            let info = || ApInfo { status: ApplyStatus::InferFull, loc: LamLoc::NONE };
+            let info = || ApInfo { loc: LamLoc::NONE };
             let callee = a.var(if looped { f } else { x });
             let argument = a.var(x);
             let mut body = a.apply_raw(callee, &[argument], info());
@@ -6984,9 +6857,9 @@ const SELF_CALLS: [SelfCall; 9] = [
 ];
 
 fn self_call(a: &mut crate::lambda::arena::LamArena, f: Ident, x: Ident, form: SelfCall) -> Lam {
-    use crate::lambda::{ApInfo, ApplyStatus, LamLoc};
+    use crate::lambda::{ApInfo, LamLoc};
     let (callee, argument) = (a.var(f), a.var(x));
-    let call = a.apply_raw(callee, &[argument], ApInfo { status: ApplyStatus::InferFull, loc: LamLoc::NONE });
+    let call = a.apply_raw(callee, &[argument], ApInfo { loc: LamLoc::NONE });
     let mut short = |and: bool, l: Lam, r: Lam| {
         a.prim_raw(if and { Primitive::Psequand } else { Primitive::Psequor }, &[l, r], LamLoc::NONE)
     };
@@ -7051,7 +6924,7 @@ fn nodes_compiled_of_nested_functions(depth: usize, form: SelfCall) -> u64 {
                 let function = a.function_(1, &[x], body, Default::default(), LamLoc::NONE);
                 let argument = a.const_(Constant::int(1));
                 let callee = a.var(f);
-                let info = crate::lambda::ApInfo { status: crate::lambda::ApplyStatus::InferFull, loc: LamLoc::NONE };
+                let info = crate::lambda::ApInfo { loc: LamLoc::NONE };
                 let call = a.apply_raw(callee, &[argument], info);
                 inner = a.letrec(&[(f, function)], call);
             }

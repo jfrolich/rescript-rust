@@ -368,7 +368,7 @@ pub(super) fn property<'a>(
 
 /// The `node_id` of the property of an optional field that is written: a
 /// property has no row, and this is no row's index. It is what
-/// `Builder::substitute` knows such a field by; whoever makes the property
+/// `Builder::substitute_parameters` knows such a field by; whoever makes the property
 /// again writes it again.
 const OPTIONAL: NodeId = NodeId::from_usize(u32::MAX as usize - 1);
 
@@ -473,6 +473,14 @@ pub(super) fn callee<'s, 'a>(callee: &'s Expression<'a>) -> Option<&'s Expressio
     }
 }
 
+/// Takes the span of every node away.
+pub(super) struct NoSpans;
+impl oxc_ast_visit::VisitMut<'_> for NoSpans {
+    fn visit_span(&mut self, span: &mut oxc_span::Span) {
+        *span = SPAN;
+    }
+}
+
 impl<'a> Builder<'a> {
     /// Room for `blocks` block literals that leave out `omitted` operands:
     /// at most two allocations, none when the capacity is there.
@@ -505,27 +513,28 @@ impl<'a> Builder<'a> {
         )
     }
 
-    /// `Some(value)`: the value itself with `identity`, else
-    /// `Primitive_option.some(value)`, without an argument for the unit value
-    /// (OCaml `js_dump.ml:859`, whose call drops it as every call does).
-    /// O(1).
-    pub fn optional(&mut self, value: J<'a>, identity: bool) -> J<'a> {
+    /// `Some(value)`: the value itself without `module`, else
+    /// `module.some(value)`, without an argument for the unit value (OCaml
+    /// `js_dump.ml:859`, whose call drops it as every call does). `module` is
+    /// the variable of the import of `Primitive_option`. It is a variable and
+    /// no text because the import can be named otherwise, in a unit that has a
+    /// module of that name; the name is read when the unit is printed. O(1).
+    pub fn optional(&mut self, value: J<'a>, module: Option<u32>) -> J<'a> {
         let flags = of_operand(value.row, PURITY | flag::DELAY_SAFE);
         let row = Row {
             flags,
             kind: Kind::Optional,
-            aux: u8::from(identity),
+            aux: u8::from(module.is_none()),
             payload: 0,
         };
-        if identity {
-            return self.around(value, row);
-        }
+        let Some(module) = module else { return self.around(value, row) };
         let unit = value.row.kind == Kind::Undefined && value.row.aux == 1;
         let mut arguments = ArenaVec::with_capacity_in(usize::from(!unit), &self.ast);
         if !unit {
             arguments.push(Argument::from(value.expr));
         }
-        let some = member(identifier("Primitive_option", &self.ast), "some", &self.ast);
+        let module = Expression::Identifier(ArenaBox::new_in(self.occurrence(module), &self.ast));
+        let some = member(module, "some", &self.ast);
         let expr = Expression::new_call_expression(SPAN, some, None, arguments, false, &self.ast);
         self.attach(expr, row)
     }
@@ -599,7 +608,7 @@ impl<'a> Builder<'a> {
         assert_eq!(count, keys.len(), "one operand per key of the object");
         let mut properties = ArenaVec::with_capacity_in(count, &self.ast);
         let mut facts = Facts::NONE;
-        let mut kept = PURITY | flag::DELAY_SAFE;
+        let (mut kept, mut runs) = (PURITY | flag::DELAY_SAFE, false);
         for (operand, key) in self.operands.drain(start..).zip(keys) {
             facts.add(operand.row);
             assert!(operand.row.kind != Kind::Spread, "{MISPLACED_SPREAD}");
@@ -607,6 +616,7 @@ impl<'a> Builder<'a> {
                 Key::Name(name) => property_key(text(name), &self.ast),
                 Key::Symbol => symbol_key(&self.ast),
                 Key::Spread | Key::RecordSpread => {
+                    runs |= key == Key::Spread;
                     kept &= if key == Key::Spread { 0 } else { PURITY };
                     let entry = spread(operand.expr, &self.ast);
                     properties.push(ObjectPropertyKind::SpreadProperty(entry));
@@ -623,7 +633,7 @@ impl<'a> Builder<'a> {
             Row {
                 flags,
                 kind: Kind::Object,
-                aux: 0,
+                aux: u8::from(runs),
                 payload: info,
             },
         )
@@ -764,7 +774,7 @@ impl<'a> Builder<'a> {
     }
 
     /// Take the optional fields that have become `undefined` out of a block
-    /// literal that is in the tree (`Builder::substitute` put them there):
+    /// literal that is in the tree (`Builder::substitute_parameters` put them there):
     /// the block gets the form and the row [`Builder::block_literal`] would
     /// have given it, with a shape and a run of its own. One step per operand
     /// left out, those that were included, and one read per property.
@@ -992,9 +1002,11 @@ impl<'a> Builder<'a> {
         let source = literal::arena_string(text, allocator);
         // The spelling of a regular expression.
         self.keep_verbatim(text);
-        let expr = oxc_parser::Parser::new(allocator, source, oxc_span::SourceType::mjs())
+        let mut expr = oxc_parser::Parser::new(allocator, source, oxc_span::SourceType::mjs())
             .parse_expression()
             .expect("the check of the external parsed this text");
+        // A span is a position of the source map: these are of `text`.
+        oxc_ast_visit::VisitMut::visit_expression(&mut NoSpans, &mut expr);
         let flags = PURITY | flag::DELAY_SAFE | flag::SUBEXPR;
         self.attach(
             expr,

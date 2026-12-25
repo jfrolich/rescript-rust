@@ -66,8 +66,10 @@ use crate::intern::StrIdx;
 use crate::location::{Location, LocationOrigin, Position};
 use crate::name::Name;
 use crate::parser::longident::Longident;
+use crate::tc::publication::NO_DIGEST;
 use crate::tc::graph::{ARROW, CONSTR, GENERIC, LINK, NONE, Node, Param, TUPLE, Ty, VAR};
 use crate::tc::segment::*;
+use crate::tc::template::{Child, RELATIVE, child};
 use crate::types::Variance;
 use crate::types::asttypes::{Label, Located, MutableFlag, PrivateFlag};
 use crate::types::decl::{
@@ -92,10 +94,6 @@ use crate::types::variant_runtime::{
 };
 
 const _: () = assert!(GENERIC_LEVEL as u32 == GENERIC);
-
-/// Template reference flag of a node relative to its template's first node
-/// (tc/template.rs, `Template`).
-const RELATIVE: u32 = 1 << 30;
 
 /// One old published unit rebuilt from a segment: a detached old graph,
 /// the old signature whose types are its nodes, and a name table of its own
@@ -125,8 +123,10 @@ impl Output {
         self.deprecated.as_deref()
     }
 
-    /// O(1): the digest the segment's producer supplied.
+    /// O(1): the digest the segment's producer supplied. The new checker
+    /// supplies none before R5c.
     pub fn digest(&self) -> [u8; 32] {
+        debug_assert_ne!(self.digest, NO_DIGEST, "a digest nobody computed");
         self.digest
     }
 
@@ -237,7 +237,16 @@ impl Output {
 /// Panics on a segment `from_old` could not have made: a link node, a
 /// reference outside its pool or template, or a row of the wrong shape.
 pub fn to_old(segment: &Segment) -> Output {
-    run(segment).0
+    run(segment, false).0
+}
+
+/// The signature of the unit being compiled, for the rest of its own compile:
+/// [`to_old`] with the unit's identifiers in the range they have there
+/// ([`crate::ident::UNIT_STAMP_OFFSET`]) and nodes of its own in `ctx`. Cost: that
+/// of `to_old` and `import_private_publication`.
+pub(crate) fn own_signature(segment: &Segment, ctx: &crate::types::TypeContext) -> Signature {
+    let output = run(segment, true).0;
+    crate::cmi::portable_types::import_private_publication(&output.published, ctx)
 }
 
 /// Test builds count the old nodes made; the count is not a step.
@@ -252,12 +261,13 @@ struct Visits {
 /// metadata is rebuilt iteratively. Space is O(segment pools + old output);
 /// cell identities use one bulk atomic reservation, labels reuse cached names.
 /// Returns the test-only number of old nodes made alongside the publication.
-fn run(segment: &Segment) -> (Output, Visits) {
+/// `own`: the identifiers the unit binds are those of the unit being compiled.
+fn run(segment: &Segment, own: bool) -> (Output, Visits) {
     let unit = segment
         .signature
         .unit
         .expect("a converted segment names its unit");
-    let mut rebuild = Rebuild::new(segment);
+    let mut rebuild = Rebuild::new(segment, own);
     rebuild.locations();
     rebuild.paths();
     rebuild.layouts();
@@ -344,6 +354,7 @@ enum SigTask {
 
 struct Rebuild<'s> {
     seg: &'s Segment,
+    own: bool,
     pools: &'s SignaturePools,
     /// Every segment string, validated once.
     strs: Vec<&'s str>,
@@ -383,7 +394,7 @@ struct Rebuild<'s> {
 impl<'s> Rebuild<'s> {
     /// O(strings + bytes + unresolved components log unresolved components):
     /// validate strings once and reserve missing-name diagnostic indices.
-    fn new(seg: &'s Segment) -> Self {
+    fn new(seg: &'s Segment, own: bool) -> Self {
         let pools = &seg.signature;
         let strs: Vec<&'s str> = pools
             .strings
@@ -408,6 +419,7 @@ impl<'s> Rebuild<'s> {
         let template_slots = seg.template_lists.len() + seg.lists.len();
         Self {
             seg,
+            own,
             pools,
             names: vec![None; strs.len()],
             strs,
@@ -507,9 +519,13 @@ impl<'s> Rebuild<'s> {
     fn ident(&mut self, row: u32) -> Ident {
         let row = self.pools.identifiers[row as usize];
         let flags = u8::try_from(row.flags).expect("identifier flags fit a byte");
+        let stamp = match self.own && row.stamp >= crate::tc::publication::FIRST_STAMP {
+            true => crate::ident::unit_stamp(row.stamp),
+            false => row.stamp,
+        };
         Ident::new(
             self.name(row.name),
-            row.stamp,
+            stamp,
             IdentFlags::from_bits_truncate(flags),
         )
     }
@@ -813,20 +829,23 @@ impl<'s> Rebuild<'s> {
     /// O(1): the old node a reference of `frame` names.
     fn at(&self, frame: Frame, ty: Ty) -> TypeExprRef {
         let shared = self.seg.nodes.len() as u32;
-        let index = if !frame.relative {
-            assert!(ty.0 < shared, "a shared reference names a shared node");
-            ty.0
-        } else if ty.0 & RELATIVE != 0 {
-            let offset = ty.0 & !RELATIVE;
-            assert!(
-                (frame.first..frame.len).contains(&offset),
-                "a template reference names a node of its own template"
-            );
-            self.old_offsets[(frame.start - shared + offset) as usize]
-        } else {
-            let target = self.seg.template_externals[ty.0 as usize].0;
-            assert!(target < shared, "an external reference names a shared node");
-            target
+        let index = match child(ty) {
+            _ if !frame.relative => {
+                assert!(ty.0 < shared, "a shared reference names a shared node");
+                ty.0
+            }
+            Child::Own(offset) => {
+                assert!(
+                    (frame.first..frame.len).contains(&offset),
+                    "a template reference names a node of its own template"
+                );
+                self.old_offsets[(frame.start - shared + offset) as usize]
+            }
+            Child::Shared(row) => {
+                let target = row.node(&self.seg.template_externals).0;
+                assert!(target < shared, "an external reference names a shared node");
+                target
+            }
         };
         TypeExprRef::from_usize(index as usize)
     }
@@ -915,7 +934,12 @@ impl<'s> Rebuild<'s> {
             return TypeArg::unlabeled(typ);
         }
         let name = self.name(param.label >> 1);
-        let label = TypeArgLabel::from_name(name, param.label & 1 != 0, self.loc(param.loc));
+        // A unit the new checker published has none (tc/publication.rs, `fill`).
+        let loc = match param.loc {
+            NONE => DeclLoc::none(),
+            loc => self.loc(loc),
+        };
+        let label = TypeArgLabel::from_name(name, param.label & 1 != 0, loc);
         TypeArg::with_label(label, typ)
     }
 
@@ -2101,10 +2125,9 @@ mod tests {
                 });
             } else {
                 for &reference in &segment.template_lists[lists..lists + roots.len()] {
-                    let ty = if reference.0 & RELATIVE != 0 {
-                        reference
-                    } else {
-                        segment.template_externals[reference.0 as usize]
+                    let ty = match child(reference) {
+                        Child::Own(_) => reference,
+                        Child::Shared(row) => row.node(&segment.template_externals),
                     };
                     out.push(SchemeRoot {
                         template: index as u32,
@@ -2223,7 +2246,7 @@ mod tests {
             f,
             unit,
         );
-        let (output, visits) = run(&segment);
+        let (output, visits) = run(&segment, false);
         // One shared node, three nodes of x's template, and t's parameter and
         // manifest: the synthetic tuple has no old node.
         assert_eq!(visits.count, 6);
@@ -2282,7 +2305,7 @@ mod tests {
                 assert_eq!(segment.template_nodes.len(), N as usize);
                 assert_eq!(segment.nodes.len(), N as usize);
                 let mut result = None;
-                let count = steps::scope(|| result = Some(run(&segment)));
+                let count = steps::scope(|| result = Some(run(&segment, false)));
                 let (output, visits) = result.unwrap();
                 assert_eq!(visits.count, 2 * u64::from(N));
                 // 2N nodes, 2(N - 1) list slots, two items, three paths and two
@@ -2342,7 +2365,7 @@ mod tests {
                 }
                 let segment = f.into_segment(unit);
                 let mut result = None;
-                let count = steps::scope(|| result = Some(run(&segment)));
+                let count = steps::scope(|| result = Some(run(&segment, false)));
                 // Per level one path, one location, one item and one module type.
                 assert_eq!(count, 4 * u64::from(N) + 1);
                 let (output, visits) = result.unwrap();
@@ -2400,7 +2423,7 @@ mod tests {
                 }
                 f.close(0, 0);
                 let segment = f.into_segment(unit);
-                let mut rebuild = Rebuild::new(&segment);
+                let mut rebuild = Rebuild::new(&segment, false);
                 assert_eq!(steps::scope(|| rebuild.paths()), u64::from(N) + 1);
                 let mut path = rebuild.paths[N as usize];
                 for i in (0..N).rev() {
@@ -3099,7 +3122,7 @@ mod tests {
         .map(|row| add(&mut f.record_representations, row));
         f.close(0, 0);
         let segment = f.into_segment(unit);
-        let mut rebuild = Rebuild::new(&segment);
+        let mut rebuild = Rebuild::new(&segment, false);
         rebuild.locations();
         rebuild.paths();
         rebuild.layouts();
@@ -3771,7 +3794,7 @@ mod tests {
             &[weak],
         ];
         let segment = finish(graph, &schemes, f, unit);
-        let (output, visits) = run(&segment);
+        let (output, visits) = run(&segment, false);
         assert_eq!(visits.count, 1, "only the shared node; no synthetic tuple");
         assert_eq!(output.unit(), "Test");
         assert_eq!(output.deprecated(), None);
@@ -3994,7 +4017,7 @@ mod tests {
                 f.close(0, 0);
                 let segment = finish(graph, &[&[root]], f, unit);
                 let mut result = None;
-                let steps = steps::scope(|| result = Some(run(&segment)));
+                let steps = steps::scope(|| result = Some(run(&segment, false)));
                 let (output, visits) = result.unwrap();
                 assert_eq!(visits.count, u64::from(N) + 3);
                 assert!(steps <= 4 * u64::from(N) + 20, "{steps}");
@@ -4033,7 +4056,7 @@ mod tests {
         add(&mut f.longidents, LongidentRow::Unresolved(0));
         let known = add(&mut f.longidents, LongidentRow::Ident(name));
         let segment = f.into_segment(unit);
-        let mut rebuild = Rebuild::new(&segment);
+        let mut rebuild = Rebuild::new(&segment, false);
         assert_eq!(rebuild.longident(0), Longident::Lident(StrIdx::from_raw(0)));
         assert_eq!(
             rebuild.longident(known),
@@ -4267,7 +4290,7 @@ mod round_trip {
             )
             .unwrap_or_else(|error| panic!("seed {seed}: {error}\nSOURCE:\n{source}"));
             let unit = result.pers_struct.expect("generated published signature");
-            super::super::from_old::check_published(&unit)
+            super::super::from_old::check_published(&unit, None)
                 .unwrap_or_else(|error| panic!("seed {seed}: {error}\nSOURCE:\n{source}"));
         }
     }

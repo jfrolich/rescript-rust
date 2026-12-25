@@ -234,16 +234,16 @@ over its three corpora (the parity fixtures, the runtime library,
 | `lambda-exits` (S4.3) | 1,454 / 1,454 | none |
 | `lambda-alias` (S4.4) | 1,454 / 1,454 | none |
 | `js-bridge` (S3.1a) | 1,341 / 1,341 | none |
-| `lower` (S3.3 to S3.9) | 1,453 / 1,454 | `shared Lambda subtree with binder` 1 |
+| `lower` (S3.3 to S3.9) | 1,454 / 1,454 | none |
 
 `lower` by corpus: fixtures 609 of 609; runtime 113 of 113;
-`tests/tests` 731 of 732 (one shared Lambda subtree with a binder, catch-only).
+`tests/tests` 732 of 732.
 The 3,735-module application lowers 3,848 of 3,848 units including its runtime.
 Its previous baseline was 3,709 of 3,848, with `loop` 136 and `let rec` 3.
 
 ```
 $ rg -U -o 'Unsupported\(\s*"[^"]*"' src/bir/lower --glob '!*tests*'
-# no matches; the remaining shared-binder fallback is in the import boundary
+# no matches
 ```
 
 ### 2.2 Stages S0 to S7 (BACKEND_REDESIGN H.1)
@@ -261,7 +261,7 @@ row names and, where one exists, the stage of the ratchet file.
 | S1.4 | Default printer is oxc; instruction count falls by about 2.8% | default is `Legacy` | not started, and its premise did not hold: `PRINTER_INSTRUCTIONS.md` measured the oxc printer on the JS IR at +1.51% whole-build instructions on `tests/tests` against the legacy printer. THREE_TREES T5 and T6 replace this row | #175 (the measurement) |
 | S1.5 | Remove the legacy printer's layout code from release builds | `src/js_ir/printer.rs` 7,265 lines, `program_printer.rs` 897 | not started | - |
 | S2.1 | `Bir`: nodes, pools, views, validator, dump | `src/bir/{mod,node,pools,vars,edit,validate,dump}.rs` exist | done as designed | #117, #123, #144 |
-| S2.2 | Bridges, `BackendMode`, `Unsupported`, the report, the ratchet file, the CI job | `src/bir/bridge.rs`, `enum BackendMode { Legacy (default), New, Check }` in `bir/shadow.rs`; stage `lambda-bridge` 1,454 / 1,454 | done as designed, except what `New` does (7.2) | #129, #184 |
+| S2.2 | Bridges, `BackendMode`, `Unsupported`, the report, the ratchet file, the CI job | `src/bir/bridge.rs`, `enum BackendMode { Legacy (default), Check }` in `bir/shadow.rs`; stage `lambda-bridge` 1,454 / 1,454 | done as designed, except what `New` does (7.2) | #129, #184 |
 | S3.1 | Emit reads J-level `Bir`; naming on `VarId` | `bir/bridge_j.rs` has `import_js` and `export_js` (stage `js-bridge`); no emitter reads `Bir` on trunk | done in part (the bridge), then **dropped** as a product path by THREE_TREES section 10: the emitter over J-level `Bir` measured +10.23% whole-build instructions on `tests/tests` (`PRINTER_INSTRUCTIONS.md`) and is not on trunk | #167, #175 |
 | S3.2 | J normalising rules and rounds J1 to J4 in `bir/j/{norm,inline_return,rest,subst,shake}.rs` | `ls src/bir/j`: `equal.rs facts.rs logic.rs mod.rs norm.rs plain.rs` and tests. No `inline_return`, `rest`, `subst`, `shake` | done in part: the rules (#183). The four rounds are not built and change target to T1 and T4 (THREE_TREES section 10) | #183 |
 | S3.3 | Lowering, first set (BACKEND_LOWERING 8.3) | `src/bir/lower/{mod,out,expr,cond,call,args,prim,konst,unit}.rs` exist; stage `lower` | done as designed | #170, #182, #190, #191 |
@@ -308,8 +308,7 @@ $ sed -n 22,26p src/bir/shadow.rs
   fixtures, 103 of 113 runtime modules, 668 of 732 modules of `tests/tests`
   (the ratchet file), and 3,709 of 3,848 units of the application (#218).
 - **What still runs the legacy code on the default path: everything.** The
-  default `BackendMode` is `Legacy`. `New` runs the bridges and keeps the
-  legacy lowering; only `Check` runs the new lowering, as an oracle
+  default `BackendMode` is `Legacy`; only `Check` runs the new lowering, as an oracle
   comparison whose result is discarded. Raw Lambda conversion
   (`src/raw_lambda`, 26,232 lines), the Lambda passes and the legacy
   lowering (`src/lambda`, 46,365 lines), the six JS passes and the JS IR
@@ -470,7 +469,7 @@ marks a departure the document allows or records; the others are open.
 
 | # | The document | What merged | Verified by | Pull request |
 | --- | --- | --- | --- | --- |
-| 1 | BACKEND_REDESIGN G.1: `New` is "the new path; if it reports `Unsupported(reason)` for a module, the legacy path compiles that module" | `New` keeps the legacy lowering; only `Check` runs the new lowering, and its output is discarded | `BackendMode::checks_lowering` in `bir/shadow.rs` matches `Check` only. BACKEND_LOWERING 8.1 states it | #170, #182 |
+| 1 | BACKEND_REDESIGN G.1: `New` is "the new path; if it reports `Unsupported(reason)` for a module, the legacy path compiles that module" | There is no `New` (it kept the legacy lowering and is removed); only `Check` runs the new lowering, and its output is discarded | `BackendMode::checks_lowering` in `bir/shadow.rs` matches `Check` only. BACKEND_LOWERING 8.1 states it | #170, #182 |
 | 2 | S1.3 and S1.4: the suites switch to reformat-and-compare, then the default printer is oxc | The oxc printer is a second printer, opt-in, with a whole-file fallback to the first; the suites run both ways. It was measured slower than the legacy printer (+1.51% of the build on `tests/tests`) | `PrinterMode` default `Legacy`; `PRINTER_INSTRUCTIONS.md` | #127 to #174, #175 |
 | 3 | S3.1: emit reads J-level `Bir` | Built on a branch, measured at +10.23% of the build, not merged. What merged is its bridge (`bir/bridge_j.rs`, 35 references) which T6 deletes | `PRINTER_INSTRUCTIONS.md`, "Historical experiment"; `rg bridge_j src` gives 35 | #167, #175 |
 | 4 | S3.2: rounds J1 to J4 as passes in `bir/j/` | Not built. THREE_TREES changed the target to decisions of the lowering (T1, T4); the legacy passes run on both sides of the gate meanwhile | `ls src/bir/j` | #189 (the decision) |

@@ -8,8 +8,9 @@ use crate::js_ir::CallInfo;
 use crate::js_ir::arena::{Clause, Expr, ExprKind, FunInfo, JsArena, StringClauseInfo};
 use crate::js_ir::build::{exp as E, expression_has_no_side_effects, int_of, stmt as S};
 use crate::js_ir::op::{BinOp, Kind, Number};
-use crate::lambda::lam_compat::Comparison;
-use crate::lambda::{SwitchCaseTag, TagInfo};
+use crate::lambda::lam_compat::{Comparison, FieldRef};
+use crate::lambda::SwitchCaseTag;
+use crate::lambda::lam_tag_info::FieldAt;
 
 /// js_exp_make.ml:36-50 `remove_pure_sub_exp`: an impure expression is kept
 /// as it is (`Some x`), including its comment and source location.
@@ -41,18 +42,7 @@ pub(crate) fn remove_pure_subexpression(expr: Expr, j: &mut JsArena) -> Option<E
             match (left, right) {
                 (None, None) => None,
                 // `{x with expression_desc = Seq (u, v)}`.
-                (Some(left), Some(right)) => {
-                    let seq = js_seq(left, right, j);
-                    let mut cold = j.expr_cold(seq);
-                    let outer = j.expr_cold(expr);
-                    if cold.source_loc.is_none() {
-                        cold.source_loc = outer.source_loc;
-                    }
-                    if cold.comment.is_none() {
-                        cold.comment = outer.comment;
-                    }
-                    Some(j.with_expr_cold(seq, cold))
-                }
+                (Some(left), Some(right)) => Some(j.rekind_expr(expr, ExprKind::Seq(left, right))),
                 (None, Some(right)) => Some(right),
                 (Some(left), None) => Some(left),
             }
@@ -504,7 +494,7 @@ pub(crate) fn int32_bor(left: Expr, right: Expr, j: &mut JsArena) -> Expr {
 
 pub(crate) fn int32_lsr(left: Expr, right: Expr, j: &mut JsArena) -> Expr {
     if let (Some(lhs), Some(rhs)) = (int_literal(j, left), int_literal(j, right)) {
-        return int_expr(((lhs as u32) >> (rhs as u32)) as i32, j);
+        return int_expr((lhs as u32).wrapping_shr(rhs as u32) as i32, j);
     }
     if bin_parts(j, left, BinOp::Lsr).is_some() && is_zero_int(j, right) {
         return left;
@@ -556,62 +546,27 @@ pub(crate) fn ocaml_typeof_expr(expr: Expr, j: &mut JsArena) -> Expr {
     }
 }
 
-pub(crate) fn pure_indexed_block_item(a: &JsArena, target: Expr, idx: i32) -> Option<Expr> {
-    if !expression_has_no_side_effects(a, target) {
-        return None;
-    }
-
-    let index = usize::try_from(idx).ok()?;
-    match a.ek(target) {
-        ExprKind::Array(items, _) | ExprKind::CamlBlock(items, _, _) => {
-            a.exprs(items).get(index).copied()
-        }
-        _ => None,
-    }
-}
-
-fn record_block_field(a: &JsArena, target: Expr, field: &str) -> Option<Option<Expr>> {
-    match a.ek(target) {
-        ExprKind::CamlBlock(items, _, tag)
-            if matches!(a.tag(tag), TagInfo::Record(_) | TagInfo::RecordInlined(_)) =>
-        {
-            let fields = a.tag(tag).record_fields().expect("record block");
-            for (item, (field_name, _)) in a.exprs(items).iter().zip(fields.iter()) {
-                if field_name == field {
-                    return Some(Some(*item));
-                }
-            }
-            Some(None)
-        }
-        _ => None,
-    }
-}
-
-/// `record_access` (js_exp_make.ml:565) of a record literal without effect: the
-/// value of `field`. The block of a sparse record lacks the fields that are not
-/// written; OCaml's holds `undefined` at their positions.
+/// The element that `target.name` or `target[idx]` reads of a literal without
+/// effect, `idx` being the position of the field in the type of the read
+/// (`record_access`, js_exp_make.ml:565, `array_index`, js_exp_make.ml:530):
+/// `undefined` for one a sparse record does not write, as OCaml's block holds
+/// there. `None` when there is no such element.
 ///
-/// Cost: one step per node of the literal and per field.
-pub(crate) fn pure_record_field_item(
-    a: &mut JsArena,
-    target: Expr,
-    field: &str,
-    idx: i32,
-) -> Option<Expr> {
+/// Cost: one step per node of the literal, and that of `TagInfo::field_at`.
+pub(crate) fn pure_indexed_block_item(a: &mut JsArena, target: Expr, field: FieldRef<'_>) -> Option<Expr> {
     if !expression_has_no_side_effects(a, target) {
         return None;
     }
-
-    match record_block_field(a, target, field) {
-        Some(None)
-            if matches!(a.ek(target), ExprKind::CamlBlock(_, _, tag)
-                if a.tag(tag).is_sparse_at(idx)) =>
-        {
-            Some(E::undefined(false, a))
-        }
-        Some(found) => found,
-        None => pure_indexed_block_item(a, target, idx),
-    }
+    let (items, at) = match a.ek(target) {
+        ExprKind::Array(items, _) => (items, usize::try_from(field.position).ok()?),
+        ExprKind::CamlBlock(items, _, tag) => match a.tag(tag).field_at(field, a.exprs(items).len()) {
+            FieldAt::Written(at) => (items, at),
+            FieldAt::NotWritten => return Some(E::undefined(false, a)),
+            FieldAt::Missing => return None,
+        },
+        _ => return None,
+    };
+    a.exprs(items).get(at).copied()
 }
 
 /// `array_index` (js_exp_make.ml:530): `array[index]`, or the element when an
@@ -622,7 +577,7 @@ pub(crate) fn pure_record_field_item(
 pub(crate) fn array_index(array: Expr, index: Expr, j: &mut JsArena) -> Expr {
     if let ExprKind::Array(..) = j.ek(array)
         && let Some(position) = int_literal(j, index)
-        && let Some(element) = pure_indexed_block_item(j, array, position)
+        && let Some(element) = pure_indexed_block_item(j, array, FieldRef::at(position))
     {
         return element;
     }

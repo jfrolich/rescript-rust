@@ -2,13 +2,26 @@
 //! `typecore::exhaust_shadow` fills from its typed patterns, and against
 //! OCaml.
 
-use super::generate;
+use super::check::Found;
+use super::{Case, Partial, check_partial, generate};
 use crate::cmi::persistent_env::{InMemoryModuleInfo, ModuleRegistry};
+use crate::diagnostics::WarningConfig;
 use crate::driver::{
     CompilerOptions, compile_source_in_process, typecheck_interface_source_in_process,
 };
+use crate::parse_arena::LocIdx;
+use crate::source_text::latin1_bytes_to_string;
 use crate::tc::corpus_tests::{Unit, in_order, repository, units_below};
-use crate::types::typecore::exhaust_shadow::{self as shadow, Counts};
+use crate::tc::decl::NOT_LOCAL;
+use crate::tc::decl_oracle::{Library, NewSide, parsed, unit_of};
+use crate::tc::graph::NONE;
+use crate::tc::name_table::Name;
+use crate::tc::pattern::{Pat, PatConstant, PatKind, REST, constructor};
+use crate::tc::scope::{Key, Warning, WarningKind};
+use crate::tc::walk::Walker;
+use crate::tc::walk::typetexp::Annot;
+use crate::tc::{Declined, Stop};
+use crate::types::typecore::exhaust_shadow::{self as shadow, Counts, Says};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -86,8 +99,8 @@ fn compile(
 
 fn assert_same(what: &str, counts: &Counts) {
     println!(
-        "{what}: {} partial checks of {} cases, {} unused checks, {:?}",
-        counts.partial, counts.cases, counts.unused, counts.warnings
+        "{what}: {} partial checks of {} cases, {} unused checks, {} rows closed, {:?}",
+        counts.partial, counts.cases, counts.unused, counts.closed, counts.warnings
     );
     let shown: Vec<&str> = counts
         .different
@@ -171,9 +184,7 @@ fn corpora() {
 fn generated(seeds: std::ops::Range<u64>) -> BTreeMap<String, Unit> {
     // As a file is read: a character a byte.
     let unit = |text: String| Unit {
-        implementation: Some(crate::source_text::latin1_bytes_to_string(
-            text.into_bytes(),
-        )),
+        implementation: Some(latin1_bytes_to_string(text.into_bytes())),
         interface: None,
     };
     let mut units: BTreeMap<String, Unit> = seeds
@@ -212,6 +223,7 @@ fn generated_matches() {
     assert_eq!(refused(&warnings), [""; 0]);
     let counts = shadow::take();
     assert_same("generated", &counts);
+    assert!(counts.closed > 0);
     for warning in ["4", "8", "11", "12", "25", "56", "57"] {
         assert!(
             counts.warnings.get(warning).is_some_and(|count| *count > 0),
@@ -253,6 +265,69 @@ fn limit() {
     assert_eq!(examples(0), ["| false"]);
     assert_eq!(examples(1), ["| C24(K7)"]);
     assert_same("limit", &shadow::take());
+
+    // One question more: with 333 constructors the first one gets the last
+    // question, and a constructor without an argument takes it away.
+    let unit = |constants: usize| {
+        let (mut ty, mut cases) = (String::new(), String::new());
+        for at in 0..333 {
+            ty += &format!("| C{at}(bool) ");
+            cases += &format!("| C{at}(true) => 0\n");
+            if at > 0 {
+                cases += &format!("| C{at}(false) => 0\n");
+            }
+        }
+        for at in 0..constants {
+            ty += &format!("| K{at} ");
+            cases += &format!("| K{at} => 0\n");
+        }
+        let text = format!("type t = {ty}\nlet f = (x: t) =>\n  switch x {{\n{cases}}}\n");
+        Unit {
+            implementation: Some(text),
+            interface: None,
+        }
+    };
+    let units = BTreeMap::from([("One".to_string(), unit(1)), ("Two".to_string(), unit(2))]);
+    let warnings = compile(&mut registry_of_runtime(), &units, &options());
+    let missing = |at: usize| {
+        warnings[at]
+            .1
+            .as_deref()
+            .expect("it compiles")
+            .contains("| C0(false)")
+    };
+    assert_eq!([missing(0), missing(1)], [true, false]);
+    assert_same("one question more", &shadow::take());
+}
+
+/// The programs of `by_hand.res`, each of which a wrong body answers
+/// otherwise. `by_hand.ocaml` is what OCaml says of them, without the lines of
+/// the source.
+#[test]
+fn matches_by_hand_have_the_warnings_of_ocaml() {
+    with_stack(by_hand);
+}
+
+fn by_hand() {
+    let unit = Unit {
+        implementation: Some(include_str!("by_hand.res").to_string()),
+        interface: None,
+    };
+    let units = BTreeMap::from([("by_hand".to_string(), unit)]);
+    let warnings = compile(&mut registry_of_runtime(), &units, &options());
+    let warnings = warnings[0].1.as_deref().expect("it compiles");
+    let said: Vec<&str> = warnings
+        .lines()
+        .filter(|line| !line.contains(['\u{2502}', '\u{2506}']))
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let ocaml: Vec<&str> = include_str!("by_hand.ocaml")
+        .lines()
+        .map(str::trim)
+        .collect();
+    assert_eq!(said, ocaml);
+    assert_same("by hand", &shadow::take());
 }
 
 /// Two matches of the 10,000 that a run by hand compares with OCaml, whose
@@ -289,10 +364,283 @@ let h = (value: (option<t>, float)) =>
     let units = BTreeMap::from([("Once".to_string(), unit)]);
     let warnings = compile(&mut registry_of_runtime(), &units, &options());
     let text = warnings[0].1.as_deref().expect("it compiles");
-    assert!(text.contains("always matched as Nb, never as Nest"), "{text}");
+    assert!(
+        text.contains("always matched as Nb, never as Nest"),
+        "{text}"
+    );
     assert!(!text.contains("always matched as Ua"), "{text}");
     assert!(text.contains("| (Some(Ans(true)), 0.)"), "{text}");
     assert_same("once", &shadow::take());
+}
+
+/// The walk of the new checker over generated units: the warnings of its matches
+/// are today's, in order.
+#[test]
+fn matches_of_the_walk_have_todays_warnings() {
+    with_stack(walked);
+}
+
+fn walked() {
+    let mut registry = registry_of_runtime();
+    let mut side = NewSide::new();
+    let mut seen = BTreeMap::new();
+    for seed in 0..150 {
+        let text = latin1_bytes_to_string(generate::plain_unit(seed, 8).into_bytes());
+        for (warning, count) in same_by_walk(
+            &mut registry,
+            &mut side,
+            &format!("P{seed}"),
+            &text,
+            &options(),
+        ) {
+            *seen.entry(warning).or_insert(0) += count;
+        }
+    }
+    println!("walked: {seen:?}");
+    for warning in ["4", "8", "11", "12", "25", "57"] {
+        assert!(seen.contains_key(warning), "no warning {warning}");
+    }
+}
+
+/// How often each warning is in `text`, a unit that both checkers accept with
+/// the same warnings of its matches, in the same order.
+fn same_by_walk(
+    registry: &mut ModuleRegistry,
+    side: &mut NewSide,
+    name: &str,
+    text: &str,
+    options: &CompilerOptions,
+) -> BTreeMap<&'static str, u32> {
+    let unit = Unit {
+        implementation: Some(text.to_string()),
+        interface: None,
+    };
+    let units = BTreeMap::from([(name.to_string(), unit)]);
+    assert_eq!(refused(&compile(registry, &units, options)), [""; 0]);
+    let counts = shadow::take();
+    side.worker.w.let_unwrap = options.experimental_let_unwrap;
+    let walked = of_the_walk(side, text);
+    let differs = walked
+        .iter()
+        .zip(&counts.said)
+        .find(|(new, old)| new != old);
+    assert_eq!(differs, None, "{name}\n{text}");
+    assert_eq!(walked.len(), counts.said.len(), "{name}\n{text}");
+    counts.warnings
+}
+
+/// Which variables a guard uses (`all_rhs_idents`,
+/// compiler/ml/parmatch.ml:2835), and whose constructors are one: programs of
+/// the walk with the number of their warnings 57, 8 and 4.
+#[test]
+fn programs_of_the_walk_have_todays_warnings() {
+    with_stack(programs);
+}
+
+fn programs() {
+    const TYPES: &str = "type t = A(int, int) | B\nlet k = _ => true\n";
+    // A re-export in the unit itself is not checked yet.
+    let library = Library::new(&[(
+        "Lib",
+        "type t = A(int, int) | B\ntype u = t = A(int, int) | B\ntype p = t = private A(int, int) | B",
+    )]);
+    let mut side = library.worker();
+    let mut registry = library.registry;
+    let ambiguous = "A(z, 1) | A(1, z)";
+    for (at, (text, [ambiguities, partials, fragile])) in [
+        (format!("let f = x => switch x {{ | {ambiguous} if k(z) => 0 | _ => 1 }}"), [1, 0, 1]),
+        // Used after the guard only.
+        (format!("let f = x => switch x {{ | {ambiguous} if k(1) => z | _ => 1 }}"), [0, 0, 1]),
+        // A function and a match inside the guard, whose own guard uses it.
+        (format!("let f = x => switch x {{ | {ambiguous} if k(y => k(z)) => 0 | _ => 1 }}"), [1, 0, 1]),
+        (
+            format!("let f = x => switch x {{ | {ambiguous} if (switch x {{ | B if k(z) => true | _ => false }}) => 0 | _ => 1 }}"),
+            [1, 0, 2],
+        ),
+        // Another variable of the name.
+        (format!("let f = x => switch x {{ | {ambiguous} if k(z => z) => 0 | _ => 1 }}"), [0, 0, 1]),
+        // An alias, and a variable beside the ambiguous one.
+        (
+            "let f = x => switch x { | A(1 as z, 1) | A(1, _ as z) if k(z) => 0 | _ => 1 }".to_string(),
+            [1, 0, 1],
+        ),
+        (
+            "let f = x => switch x { | (A(z, 1) | A(1, z), y) if k(y) => 0 | _ => 1 }".to_string(),
+            [0, 0, 1],
+        ),
+        // The constructors of a re-export, private or not, are those of the type: the
+        // name in warning 4, and one column of both.
+        ("type i = {l: Lib.u, m: Lib.t, p: Lib.p}\nlet f = i => switch (i.l, i.m) { | (A(_), B) => 0 | (B, A(_)) => 1 }".to_string(), [0, 1, 0]),
+        ("type i = {l: Lib.u, m: Lib.t, p: Lib.p}\nlet f = i => switch [i.l, i.m] { | [A(_)] => 0 | [B] => 1 | _ => 2 }".to_string(), [0, 0, 1]),
+        ("type i = {l: Lib.u, m: Lib.t, p: Lib.p}\nlet f = i => switch i.l { | A(_) => 0 | _ => 1 }".to_string(), [0, 0, 1]),
+        ("type i = {l: Lib.u, m: Lib.t, p: Lib.p}\nlet f = i => switch i.p { | A(_) => 0 | _ => 1 }".to_string(), [0, 0, 1]),
+        ("type i = {l: Lib.u, m: Lib.t, p: Lib.p}\nlet f = i => switch i.p { | A(_) => 0 }".to_string(), [0, 1, 0]),
+        // The pattern of an optional field is `Some` of it when a counterexample is
+        // typed again (compiler/ml/typecore.ml:1714-1723).
+        ("type r = {a: bool, b: option<int>, c?: t}\nlet f = x => switch x { | {a: false} => 0 | {b: Some(_)} => 1 }".to_string(), [0, 1, 0]),
+        ("type r = {a: bool, b: option<int>, c?: t}\nlet f = x => switch x { | {a: false, c: _} => 0 | {b: Some(_), c: B} => 1 }".to_string(), [0, 1, 0]),
+        // A `let` and a parameter.
+        ("let f = x => { let A(y, _) = x\n y }".to_string(), [0, 1, 0]),
+        ("let f = (A(y, _)) => y".to_string(), [0, 1, 0]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let text = format!("{TYPES}{text}\n");
+        let counts = same_by_walk(&mut registry, &mut side, &format!("G{at}"), &text, &options());
+        let count = |warning| counts.get(warning).copied().unwrap_or(0);
+        assert_eq!([count("57"), count("8"), count("4")], [ambiguities, partials, fragile], "{text}");
+    }
+}
+
+/// The hint of a `let` (compiler/ml/typecore.ml:5118-5131): where the unit may
+/// use `let?`, for an option and a result, by any name, and for nothing else.
+#[test]
+fn a_let_has_the_hint_of_today() {
+    with_stack(hints);
+}
+
+fn hints() {
+    let mut registry = registry_of_runtime();
+    let mut side = NewSide::new();
+    let text = "type o = option<int>\ntype i = {a: o, b: option<int>, c: result<int, int>, d: list<int>}\n\
+        let f = i => { let Some(x) = i.a\n let Some(y) = i.b\n let Ok(z) = i.c\n let list{w} = i.d\n (x, y, z, w) }\n\
+        let g = i => switch i.a { | Some(x) => x }\nlet h = (Some(x)) => x\n";
+    for on in [false, true] {
+        let options = CompilerOptions {
+            experimental_let_unwrap: on,
+            ..options()
+        };
+        let mut unwraps = 0;
+        let counts = same_by_walk(&mut registry, &mut side, &format!("H{on}"), text, &options);
+        assert_eq!(counts["8"], 6);
+        side.worker.w.let_unwrap = on;
+        for (_, says) in of_the_walk(&mut side, text) {
+            let Says::Of(Found::Partial(text)) = says else {
+                panic!("{says:?}")
+            };
+            unwraps += usize::from(text.contains("let?"));
+        }
+        assert_eq!(unwraps, if on { 3 } else { 0 });
+    }
+}
+
+/// An untagged variant of another unit declines, whichever check meets it, and
+/// leaves the worker as it was. (R6e takes this away.)
+#[test]
+fn an_untagged_variant_declines() {
+    with_stack(|| {
+        let library = Library::new(&[("Lib", "@unboxed type s = S(string) | N(float)")]);
+        let mut side = library.worker();
+        let text = "let f = x => switch x { | Lib.S(_) => 0 | Lib.N(_) => 1 }";
+        assert_eq!(
+            side.check(text).map(drop),
+            Err(Stop::Declined(Declined::VariantRuntime))
+        );
+        side.worker.reset();
+        assert!(of_the_walk(&mut side, "let f = x => switch x { | 1 => 0 | _ => 1 }").is_empty());
+    });
+}
+
+/// A counterexample keeps the `...rest` of the record it was made after, through
+/// the typing of it too. The text is OCaml's for
+/// `(x: r) => switch x { | {a: 1, ...s as rest} => 0 }`. The walk declines such a
+/// pattern yet (`Declined::RecordRest`), so its rows are made here.
+#[test]
+fn a_counterexample_keeps_the_rest_of_a_record() {
+    with_stack(rest);
+}
+
+fn rest() {
+    let mut side = NewSide::new();
+    let (arena, structure) = parsed("type r = {a: int, b: bool}\nlet f = rest => rest");
+    let unit = unit_of(&arena, &structure);
+    assert_eq!(side.worker.walk(&unit, &mut side.units), Ok(()));
+    let NewSide { worker, units, .. } = &mut side;
+    let is = |name: Name, text| name.0 != NONE && worker.scopes.names.text(name) == text;
+    let record = worker.decls.rows.iter().position(|row| is(row.name, "r"));
+    let record = record.expect("the type") as u32;
+    let keys = &worker.scopes.binders.key;
+    let binder = keys.iter().position(|&key| is(Key(key).name(), "rest"));
+    let binder = binder.expect("the variable") as u32;
+    let ty = constructor(&mut worker.c.g, record, &[]);
+    let annot = Annot {
+        c: &mut worker.c,
+        scopes: &mut worker.scopes,
+        arena: &arena,
+        st: &mut worker.st,
+        units,
+    };
+    let mut walker = Walker {
+        annot,
+        decls: &mut worker.decls,
+        w: &mut worker.w,
+    };
+    let member = walker.member(record, 0).expect("a label");
+    let pats = &mut walker.w.pats;
+    let row = Pat {
+        kind: PatKind::Constant,
+        flags: 0,
+        len: 0,
+        a: pats.constants.len() as u32,
+        first: NONE,
+        ty,
+    };
+    pats.constants.push(PatConstant::Int(1));
+    let one = pats.push(row, 0);
+    let first = pats.lists.len() as u32;
+    pats.lists.extend([member, one, binder]);
+    let record = Pat {
+        kind: PatKind::Record,
+        flags: REST,
+        len: 1,
+        a: NONE,
+        first,
+        ty,
+    };
+    let pat = pats.push(record, 0);
+    let case = walker.w.cases.len() as u32;
+    walker.w.cases.push(Case {
+        pat,
+        guard: NONE,
+        loc: 0,
+    });
+    let partial = check_partial(&mut walker, ty, 0, case..case + 1);
+    assert_eq!(partial, Ok(Partial::Partial));
+    let text = "| {a: 0, ...rest}".to_string();
+    assert_eq!(walker.w.found, [Found::Partial(text)]);
+}
+
+/// The warnings of the matches of `text`, in order.
+fn of_the_walk(side: &mut NewSide, text: &str) -> Vec<(LocIdx, Says)> {
+    let (arena, structure) = parsed(text);
+    let unit = crate::tc::unit::Unit {
+        warnings: &WarningConfig::all_but(&[41]),
+        ..unit_of(&arena, &structure)
+    };
+    let walked = side.worker.walk(&unit, &mut side.units);
+    assert_eq!(walked, Ok(()), "{text}");
+    let worker = &side.worker;
+    let says = |warning: &Warning| {
+        let says = match &worker.w.found[warning.a as usize] {
+            Found::Fragile(owner) if worker.decls.row_of(*owner).kind == NOT_LOCAL => {
+                Says::Fragile(side.foreign_path(*owner))
+            }
+            Found::Fragile(owner) => {
+                let name = worker.decls.row_of(*owner).name;
+                Says::Fragile(worker.scopes.names.text(name).to_string())
+            }
+            other => Says::Of(other.clone()),
+        };
+        (LocIdx(warning.loc), says)
+    };
+    let warnings = worker.scopes.warnings.iter();
+    let said = warnings
+        .filter(|warning| warning.kind == WarningKind::Match)
+        .map(says)
+        .collect();
+    side.worker.reset();
+    said
 }
 
 /// Leave the generated units and their warnings in the directory
@@ -318,12 +666,15 @@ fn write_units() {
             .collect();
         std::fs::write(directory.join(format!("{name}.res")), text).unwrap();
     }
-    for (name, warnings) in compile(&mut registry_of_runtime(), &units, &options()) {
+    let compiled = compile(&mut registry_of_runtime(), &units, &options());
+    let refused = refused(&compiled);
+    for (name, warnings) in compiled {
         std::fs::write(
             directory.join(format!("{name}.new")),
             warnings.unwrap_or("refused".to_string()),
         )
         .unwrap();
     }
+    assert_eq!(refused, [""; 0]);
     assert_same("generated", &shadow::take());
 }

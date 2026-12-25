@@ -169,19 +169,6 @@ impl LambdaCompiler {
         let default = default.map(|d| a.import(d));
         self.compile_named_string_switch_return(&mut a, test, &cases, default, complete)
     }
-
-    pub(crate) fn coerce_toplevel_exports_lam(
-        &mut self,
-        block: &mut Vec<Stmt>,
-        extracted: ExtractedExports,
-        finished: OutputFinished,
-    ) -> Vec<Ident> {
-        let mut j = std::mem::take(&mut self.j);
-        let (exports, _) =
-            self.coerce_toplevel_exports_with_name_reservations(&mut j, block, extracted, finished);
-        self.j = j;
-        exports
-    }
 }
 
 pub(crate) fn module_side_effect_reason_tree(lam: &Lambda) -> Option<String> {

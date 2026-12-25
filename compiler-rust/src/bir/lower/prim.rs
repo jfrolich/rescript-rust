@@ -61,7 +61,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             .arena
             .js_info(crate::bir::JsPayload::Call(crate::js_ir::CallInfo {
                 kind: crate::js_ir::CallKind::BuiltinRuntime,
-                arity: crate::js_ir::CallArity::Full,
                 ..Default::default()
             }));
         self.js.call(&mut self.arena, callee, mark, info)
@@ -260,6 +259,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     let property = take(&mut values);
                     self.js.in_(&mut self.arena, property, object)
                 } else {
+                    self.report(payload.loc, crate::lambda::lam_compile::ProgramError::DictHasArity);
                     for value in values.by_ref() {
                         self.js.release(&mut self.arena, value);
                     }
@@ -295,7 +295,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             }
             Primitive::Pfield(idx, info) => self.primitive_field(*idx, info, take(&mut values)),
             Primitive::Psetfield(idx, info) => {
-                self.primitive_set_field(*idx, info.name(), take(&mut values), take(&mut values))
+                self.primitive_set_field(info.field(*idx), take(&mut values), take(&mut values))
             }
             Primitive::Pobjtag => {
                 let property = self.arena.intern_text("TAG");
@@ -631,7 +631,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 }));
             }
             Primitive::Pjsx(jsx) => self.compile_jsx(jsx, values),
-            Primitive::Pimport(source) => self.compile_import(source),
+            Primitive::Pimport(source) => self.compile_import(source, payload.loc),
             Primitive::Pduprecord => self.duplicate_record(take(&mut values)),
             Primitive::PrecordRest(excluded) => self.record_rest(take(&mut values), excluded),
             // P: compile_primitive_js, Pawait. O(1): one owned J node.

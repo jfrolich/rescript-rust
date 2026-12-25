@@ -1,0 +1,158 @@
+
+  [1;33mWarning number 9[0m
+  [36m/.../fixtures/record_as_type_accepted.res[0m:[2m12:5-13[0m
+
+  10 [2m│[0m let field = (x: t<int>): t<string> =>
+  11 [2m│[0m   switch x {
+  [1;33m12[0m [2m│[0m   | [1;33m{k: None}[0m as y => y
+  13 [2m│[0m   | _ => {k: Some(""), n: 1}
+  14 [2m│[0m   }
+
+  the following labels are not bound in this record pattern: n
+Either bind these labels explicitly or add ', _' to the pattern.
+
+
+  [1;33mWarning number 9[0m
+  [36m/.../fixtures/record_as_type_accepted.res[0m:[2m18:5-16[0m
+
+  16 [2m│[0m let one = (x: two<int, bool>): two<string, bool> =>
+  17 [2m│[0m   switch x {
+  [1;33m18[0m [2m│[0m   | [1;33m{left: None}[0m as y => y
+  19 [2m│[0m   | {right} => {left: None, right}
+  20 [2m│[0m   }
+
+  the following labels are not bound in this record pattern: right
+Either bind these labels explicitly or add ', _' to the pattern.
+
+
+  [1;33mWarning number 9[0m
+  [36m/.../fixtures/record_as_type_accepted.res[0m:[2m19:5-11[0m
+
+  17 [2m┆[0m switch x {
+  18 [2m┆[0m | {left: None} as y => y
+  [1;33m19[0m [2m┆[0m | [1;33m{right}[0m => {left: None, right}
+  20 [2m┆[0m }
+  21 [2m┆[0m 
+
+  the following labels are not bound in this record pattern: left
+Either bind these labels explicitly or add ', _' to the pattern.
+
+
+  [1;33mWarning number 9[0m
+  [36m/.../fixtures/record_as_type_accepted.res[0m:[2m24:5-14[0m
+
+  22 [2m│[0m let optional = (x: optional<int>): optional<string> =>
+  23 [2m│[0m   switch x {
+  [1;33m24[0m [2m│[0m   | [1;33m{o: ?None}[0m as y => y
+  25 [2m│[0m   | _ => {m: 1}
+  26 [2m│[0m   }
+
+  the following labels are not bound in this record pattern: m
+Either bind these labels explicitly or add ', _' to the pattern.
+
+
+  [1;33mWarning number 9[0m
+  [36m/.../fixtures/record_as_type_accepted.res[0m:[2m30:5-13[0m
+
+  28 [2m│[0m let poly = (x: poly<int>): poly<string> =>
+  29 [2m│[0m   switch x {
+  [1;33m30[0m [2m│[0m   | [1;33m{p: None}[0m as y => y
+  31 [2m│[0m   | {id} => {id, p: None}
+  32 [2m│[0m   }
+
+  the following labels are not bound in this record pattern: id
+Either bind these labels explicitly or add ', _' to the pattern.
+
+
+  [1;33mWarning number 9[0m
+  [36m/.../fixtures/record_as_type_accepted.res[0m:[2m31:5-8[0m
+
+  29 [2m┆[0m switch x {
+  30 [2m┆[0m | {p: None} as y => y
+  [1;33m31[0m [2m┆[0m | [1;33m{id}[0m => {id, p: None}
+  32 [2m┆[0m }
+  33 [2m┆[0m 
+
+  the following labels are not bound in this record pattern: p
+Either bind these labels explicitly or add ', _' to the pattern.
+
+
+  [1;33mWarning number 9[0m
+  [36m/.../fixtures/record_as_type_accepted.res[0m:[2m36:5-13[0m
+
+  34 [2m│[0m let mutableField = (x: mut<int>): mut<string> =>
+  35 [2m│[0m   switch x {
+  [1;33m36[0m [2m│[0m   | [1;33m{d: None}[0m as y => y
+  37 [2m│[0m   | {c} => {c, d: None}
+  38 [2m│[0m   }
+
+  the following labels are not bound in this record pattern: c
+Either bind these labels explicitly or add ', _' to the pattern.
+
+
+  [1;33mWarning number 9[0m
+  [36m/.../fixtures/record_as_type_accepted.res[0m:[2m37:5-7[0m
+
+  35 [2m┆[0m switch x {
+  36 [2m┆[0m | {d: None} as y => y
+  [1;33m37[0m [2m┆[0m | [1;33m{c}[0m => {c, d: None}
+  38 [2m┆[0m }
+  39 [2m┆[0m 
+
+  the following labels are not bound in this record pattern: d
+Either bind these labels explicitly or add ', _' to the pattern.
+
+
+  [1;33mWarning number 9[0m
+  [36m/.../fixtures/record_as_type_accepted.res[0m:[2m42:6-14[0m
+
+  40 [2m│[0m let tuple = (x: (t<int>, int)): (t<string>, int) =>
+  41 [2m│[0m   switch x {
+  [1;33m42[0m [2m│[0m   | ([1;33m{k: None}[0m, 1) as y => y
+  43 [2m│[0m   | _ => ({k: None, n: 1}, 2)
+  44 [2m│[0m   }
+
+  the following labels are not bound in this record pattern: n
+Either bind these labels explicitly or add ', _' to the pattern.
+
+
+  [1;33mWarning number 9[0m
+  [36m/.../fixtures/record_as_type_accepted.res[0m:[2m48:10-18[0m
+
+  46 [2m│[0m let constructor = (x: box<int>): box<string> =>
+  47 [2m│[0m   switch x {
+  [1;33m48[0m [2m│[0m   | (Box([1;33m{k: None}[0m) | Empty) as y => y
+  49 [2m│[0m   | _ => Empty
+  50 [2m│[0m   }
+
+  the following labels are not bound in this record pattern: n
+Either bind these labels explicitly or add ', _' to the pattern.
+
+
+  [1;33mWarning number 4[0m
+  [36m/.../fixtures/record_as_type_accepted.res[0m:[2m47:3-50:3[0m
+
+  45 [2m│[0m 
+  46 [2m│[0m let constructor = (x: box<int>): box<string> =>
+  [1;33m47[0m [2m│[0m   [1;33mswitch x {[0m
+  [1;33m48[0m [2m│[0m [1;33m  | (Box({k: None}) | Empty) as y => y[0m
+  [1;33m49[0m [2m│[0m [1;33m  | _ => Empty[0m
+  [1;33m50[0m [2m│[0m [1;33m  }[0m
+  51 [2m│[0m 
+  52 [2m│[0m let or = (x: t<int>): t<string> =>
+
+  this pattern-matching is fragile.
+It will remain exhaustive when constructors are added to type box.
+
+
+  [1;33mWarning number 9[0m
+  [36m/.../fixtures/record_as_type_accepted.res[0m:[2m60:5-10[0m
+
+  58 [2m│[0m let same = (x: t<int>): t<int> =>
+  59 [2m│[0m   switch x {
+  [1;33m60[0m [2m│[0m   | [1;33m{n: 1}[0m as y => y
+  61 [2m│[0m   | _ => x
+  62 [2m│[0m   }
+
+  the following labels are not bound in this record pattern: k
+Either bind these labels explicitly or add ', _' to the pattern.

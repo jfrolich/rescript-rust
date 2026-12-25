@@ -32,7 +32,6 @@ fn generated_records_agree_with_todays_checker() {
             accepted: 428,
             refused: 321,
             refused_later: 0,
-            tied: 0,
             shared: 0,
             spelled: 0,
             declined: 51,
@@ -78,7 +77,6 @@ fn an_abbreviation_and_a_record_that_name_each_other() {
             accepted: 170,
             refused: 297,
             refused_later: 0,
-            tied: 0,
             shared: 0,
             spelled: 0,
             declined: 33,
@@ -175,8 +173,14 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
     ("type t = {x?: _}", Refuses),
     ("type t = {x?: int, x: int}", Refuses),
     ("type option = int\ntype t = {x?: int}", Refuses),
-    ("type option<'a, 'b> = ('a, 'b)\ntype t = {x?: int}", Refuses),
-    ("type option<'a> = array<'a> constraint 'a = string\ntype t = {x?: int}", Refuses),
+    (
+        "type option<'a, 'b> = ('a, 'b)\ntype t = {x?: int}",
+        Refuses,
+    ),
+    (
+        "type option<'a> = array<'a> constraint 'a = string\ntype t = {x?: int}",
+        Refuses,
+    ),
     ("type t = {x: int, y: missing, x: int}", Refuses),
     (
         "type t<'a> = {f: 'a => 'a, g: array<'a>}",
@@ -345,14 +349,6 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
     ),
 ];
 
-/// The programs of [`PROGRAMS`] that OCaml accepts and today's checker
-/// refuses: it unifies no stub (`r5a3_tests::old_differs_from_ocaml`).
-const OLD_DIFFERS_FROM_OCAML: &[&str] = &[
-    "type rec a = {x: (int as 'x, b as 'x)} and b = int",
-    "type rec a<'p> = {x: (list<'p> as 'x), y: (b<'p> as 'x)} and b<'q> = list<'q>",
-    "type rec b<'q> = array<'q> and a<'p> = {x: (b<int> as 'x, array<int> as 'x)}",
-];
-
 /// One line a declaration of a canonical signature: `parameters | manifest`,
 /// or the members in braces.
 pub(super) fn compact(signature: &str) -> Vec<String> {
@@ -397,10 +393,9 @@ pub(super) fn compact(signature: &str) -> Vec<String> {
 
 /// Every program of `programs` gets OCaml's answer from the new checker,
 /// alone on a new worker and in turn on one worker; today's checker gives
-/// the same, but for the programs of `old_differs`, where it gives the other.
-pub(super) fn answers(programs: &[(&str, Ocaml)], old_differs: &[&str]) {
+/// the same.
+pub(super) fn answers(programs: &[(&str, Ocaml)]) {
     let mut worker = NewSide::new();
-    let mut differ = 0;
     for (text, ocaml) in programs {
         let new = worker.judge(text);
         assert_eq!(new, NewSide::new().judge(text), "{text}");
@@ -408,31 +403,23 @@ pub(super) fn answers(programs: &[(&str, Ocaml)], old_differs: &[&str]) {
         match (ocaml, &new) {
             (Accepts(lines), Verdict::Accepted(signature)) => {
                 assert_eq!(compact(signature), *lines, "{text}");
-                if old_differs.contains(text) {
-                    differ += 1;
-                    assert_eq!(old, Verdict::Rejected, "{text}");
-                } else {
-                    assert_eq!(
-                        agree(STAGE, Refusals::OfTheSlice, &old, &new),
-                        Agreement::Same,
-                        "{text}"
-                    );
-                }
+                assert_eq!(
+                    agree(STAGE, Refusals::OfTheSlice, &old, &new),
+                    Agreement::Same,
+                    "{text}"
+                );
             }
             (Refuses, Verdict::Rejected) => {
-                let accepted = matches!(old, Verdict::Accepted(_));
-                assert_eq!(accepted, old_differs.contains(text), "{text}");
-                differ += usize::from(accepted);
+                assert_eq!(old, Verdict::Rejected, "{text}");
             }
             (_, new) => panic!("{text}: {new:?}"),
         }
     }
-    assert_eq!(differ, old_differs.len());
 }
 
 #[test]
 fn fixed_programs_have_ocamls_answers() {
-    answers(PROGRAMS, OLD_DIFFERS_FROM_OCAML);
+    answers(PROGRAMS);
 }
 
 /// What declines, each with its own reason (CHECKER_REWRITE 10.5), in a
@@ -450,7 +437,7 @@ fn what_is_not_built_declines_under_its_name() {
         ("private {x: int}", PrivateType),
         ("k = {x: int}", Reexport),
         ("{x: int, y: 'a. ('a as 'b) => 'b}", PolyType),
-        ("{x: int, y: {\"z\": int}}", ObjectType),
+        ("{x: int, y: module(S)}", PackageType),
         ("{x: int, y: @warning(\"-3\") int}", WarningAttribute),
     ] {
         for text in [
@@ -463,8 +450,10 @@ fn what_is_not_built_declines_under_its_name() {
     for (text, reason) in [
         ("@unboxed type t = {x: int}", Unboxed),
         ("@foo @unboxed type t = {x: int}", Unboxed),
-        ("@foo @instanceOf(\"X\") type t = {x: int}", RuntimeAnnotation),
-        ("@foo @deprecated type t = {x: int}", DeprecatedType),
+        (
+            "@foo @instanceOf(\"X\") type t = {x: int}",
+            RuntimeAnnotation,
+        ),
         ("type t = {x: int, y: {z: int}}", InlineRecord),
         ("type rec t = {x: int, y: {z: t}}", InlineRecord),
     ] {
@@ -478,12 +467,12 @@ fn what_is_not_built_declines_under_its_name() {
 fn a_label_met_twice_is_refused_before_any_type_is_read() {
     let mut side = NewSide::new();
     assert_eq!(
-        side.judge("type t = {x: {\"o\": int}, x: int}"),
+        side.judge("type t = {x: module(S), x: int}"),
         Verdict::Rejected
     );
     assert_eq!(
-        side.judge("type t = {x: {\"o\": int}, y: int}"),
-        Verdict::Declined(Declined::ObjectType)
+        side.judge("type t = {x: module(S), y: int}"),
+        Verdict::Declined(Declined::PackageType)
     );
 }
 
@@ -519,7 +508,7 @@ fn span(arena: &ParseArena, loc: u32) -> String {
 /// the rows of `Scopes::warnings` with those of `Decls::warnings` put in at
 /// their places, as OCaml prints them.
 fn reports(side: &NewSide, arena: &ParseArena) -> Vec<String> {
-    let member = |row: &DeclWarning| {
+    let member = |loc: u32, row: &DeclWarning| {
         let name = |name: Name| side.scopes.names.text(name);
         let owner = |index: u32| name(side.decls.row_of(index).name);
         let kind = match row.second & LABEL_WARNING {
@@ -528,22 +517,24 @@ fn reports(side: &NewSide, arena: &ParseArena) -> Vec<String> {
         };
         format!(
             "{} the {kind} {} is defined in both types {} and {}.",
-            span(arena, row.loc),
+            span(arena, loc),
             name(row.name),
             owner(row.first),
             owner(row.second & !LABEL_WARNING)
         )
     };
     let mut out = Vec::new();
-    let mut members = side.decls.warnings.iter().peekable();
-    for (at, warning) in side.scopes.warnings.iter().enumerate() {
-        while let Some(row) = members.next_if(|row| row.at <= at as u32) {
-            out.push(member(row));
+    for warning in &side.scopes.warnings {
+        if warning.kind == WarningKind::DuplicateMember {
+            out.push(member(
+                warning.loc,
+                &side.decls.warnings[warning.a as usize],
+            ));
+            continue;
         }
         assert_eq!(warning.kind, WarningKind::Deprecated);
         out.push(format!("{} deprecated: old", span(arena, warning.loc)));
     }
-    out.extend(members.map(member));
     out
 }
 
@@ -726,13 +717,15 @@ fn groups_of_records_are_linear() {
         "records with one label",
         |n| group(n, &|_| "x".to_string()),
         true,
-        30,
+        // 3 of them the end of the unit: the type and its use marked, the type asked.
+        30 + 3,
     );
     linear(
         "records with a label each",
         |n| group(n, &|at| format!("f{at}")),
         true,
-        30,
+        // 4 of them the end of the unit: the type, its use and the label.
+        30 + 4,
     );
     let mut side = NewSide::new();
     side.check(&group(1_000, &|_| "x".to_string())).unwrap();

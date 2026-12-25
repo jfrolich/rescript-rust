@@ -3,7 +3,6 @@
 //! are end markers. This makes end-token exclusion unambiguous even when two
 //! original source locations overlap. Original positions are resolved by the
 //! legacy builder, including UTF-16 columns and imported source files.
-use super::Unsupported;
 use crate::intern::StrIdx;
 use crate::js_ir::source_map::{
     SourceMapBuilder, SourceMapMode, inline_comment, linked_comment, utf16_units_in_utf8_slice,
@@ -11,8 +10,8 @@ use crate::js_ir::source_map::{
 use crate::lambda::{LamLoc, LamLocTable};
 use oxc_span::{SPAN, Span};
 use std::{
-    cell::RefCell,
     collections::HashMap,
+    num::NonZeroU32,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -33,52 +32,94 @@ pub struct Options<'a> {
     pub locations: Arc<LamLocTable>,
 }
 
+/// The span by which a node of the builder holds the position `loc` until
+/// [`super::start::place`] gives it to a token: the number of the handle, with
+/// an end no row has. [`SPAN`] for none. Two nodes have one position when their
+/// spans are equal, since the table keeps an equal location once. This and
+/// [`held`] are all that knows the form. O(1).
+pub(super) fn holding(loc: LamLoc) -> Span {
+    loc.number()
+        .map_or(SPAN, |number| Span::new(number.get(), u32::MAX))
+}
+
+/// The position a node with the span `span` holds. O(1).
+pub(super) fn held(span: Span) -> Option<LamLoc> {
+    NonZeroU32::new(span.start)
+        .filter(|_| span.end == u32::MAX)
+        .map(LamLoc::from_number)
+}
+
+/// `loc` when it is a place in a source: a ghost is no mark
+/// (js_source_map.ml:180). O(1).
+pub(super) fn real(locations: &LamLocTable, loc: Option<LamLoc>) -> Option<LamLoc> {
+    loc.filter(|loc| {
+        locations
+            .get(*loc)
+            .is_some_and(|l| !l.loc_ghost && l.loc_start.cnum >= 0)
+    })
+}
+
+/// The rows of the synthetic source of one file, one per token that has a
+/// position. A node has one for each place it is printed in, so a node that
+/// was copied is marked in both.
 pub(super) struct Spans {
     locations: Arc<LamLocTable>,
-    rows: RefCell<Vec<LamLoc>>,
+    /// Where the marks of a row end; they begin where those before it end.
+    ends: Vec<u32>,
+    /// A position, and the columns from it to the token, below zero when it is
+    /// behind the start of the token.
+    marks: Vec<(LamLoc, i32)>,
+    /// Which rows have their token: `oxc_codegen` maps the `{` of a `switch`
+    /// with the span of its keyword again.
+    given: Vec<bool>,
     default_source: PathBuf,
     /// The text of each source file, read once.
-    sources: RefCell<HashMap<StrIdx, Option<String>>>,
+    sources: HashMap<StrIdx, Option<String>>,
+    /// Nodes placed, rows made and tokens read.
     #[cfg(test)]
-    operations: std::cell::Cell<usize>,
+    pub steps: usize,
 }
 impl Spans {
     pub fn new(locations: Arc<LamLocTable>, default_source: &Path) -> Self {
         Self {
             locations,
-            rows: RefCell::new(Vec::new()),
+            ends: Vec::new(),
+            marks: Vec::new(),
+            given: Vec::new(),
             default_source: default_source.into(),
-            sources: RefCell::new(HashMap::new()),
+            sources: HashMap::new(),
             #[cfg(test)]
-            operations: std::cell::Cell::new(0),
+            steps: 0,
         }
     }
-    pub fn is_located(&self, loc: Option<LamLoc>) -> bool {
-        loc.and_then(|l| self.locations.get(l))
-            .is_some_and(|l| !l.loc_ghost && l.loc_start.cnum >= 0)
-    }
-    pub fn span(&self, loc: Option<LamLoc>) -> Result<Span, Unsupported> {
+    /// The span of one more token, which the nodes at `marks` begin with, from
+    /// the outermost: the position of each, and the columns from it to the
+    /// token. `oxc_codegen` leaves out a mapping whose span is that of the one
+    /// before, so no two tokens share a row. O(marks).
+    pub fn row(&mut self, marks: impl IntoIterator<Item = (LamLoc, i32)>) -> Span {
         #[cfg(test)]
-        self.operations.set(self.operations.get() + 1);
-        if !self.is_located(loc) {
-            return Ok(SPAN);
+        {
+            self.steps += 1;
         }
-        let mut rows = self.rows.borrow_mut();
-        let start = u32::try_from(rows.len())
-            .ok()
-            .and_then(|n| n.checked_mul(3))
-            .filter(|n| *n <= u32::MAX - 3)
-            .ok_or(Unsupported("source map: span capacity"))?;
-        rows.push(loc.expect("located mapping"));
-        Ok(Span::new(start, start + 2))
+        // Past the capacity a row is no longer right, which `fits` tells.
+        let start = u32::try_from(self.ends.len() * 3)
+            .unwrap_or(u32::MAX)
+            .min(u32::MAX - 3);
+        self.marks.extend(marks);
+        self.ends.push(self.marks.len() as u32);
+        Span::new(start, start + 2)
+    }
+    /// Whether every row has numbers of its own: up to 1.4 billion.
+    pub fn fits(&self) -> bool {
+        u32::try_from(self.ends.len() * 3 + 3).is_ok() && u32::try_from(self.marks.len()).is_ok()
     }
     pub fn source_text(&self) -> String {
-        "  \n".repeat(self.rows.borrow().len())
+        "  \n".repeat(self.ends.len())
     }
-    /// Map a start token to the position of its row. Cost: O(column) in the
-    /// source, as in the printer in use.
+    /// The mappings of the first token of a span, at its generated position.
+    /// Cost: O(its nodes), and for each O(column) in the source.
     pub fn add_token(
-        &self,
+        &mut self,
         builder: &mut SourceMapBuilder,
         line: u32,
         column: u32,
@@ -86,23 +127,50 @@ impl Spans {
         generated_column: usize,
     ) {
         #[cfg(test)]
-        self.operations.set(self.operations.get() + 1);
+        {
+            self.steps += 1;
+        }
         if column != 0 {
             return;
         }
-        let rows = self.rows.borrow();
-        let Some(handle) = rows.get(line as usize) else {
+        let row = line as usize;
+        // The source text ends in a line of its own.
+        let Some(&end) = self.ends.get(row) else {
             return;
         };
-        let loc = self.locations.get(*handle).expect("located span").loc_start;
-        let mut sources = self.sources.borrow_mut();
+        // All at once: the rows are made before the text is printed.
+        self.given.resize(self.ends.len(), false);
+        if std::mem::replace(&mut self.given[row], true) {
+            return;
+        }
+        let start = row.checked_sub(1).map_or(0, |before| self.ends[before]);
+        for at in start as usize..end as usize {
+            let (handle, columns) = self.marks[at];
+            let column = generated_column as i64 - i64::from(columns);
+            self.add_mark(builder, handle, generated_line, usize::try_from(column).expect("a node begins on the line of its first token"));
+        }
+    }
+    /// Cost: O(column) in the source, as in the printer in use.
+    fn add_mark(
+        &mut self,
+        builder: &mut SourceMapBuilder,
+        handle: LamLoc,
+        generated_line: usize,
+        generated_column: usize,
+    ) {
+        let Self {
+            locations,
+            default_source,
+            sources,
+            ..
+        } = self;
+        let loc = locations.get(handle).expect("located span").loc_start;
         let source = sources.entry(loc.file_name).or_insert_with(|| {
-            let file = self
-                .locations
+            let file = locations
                 .file_name(loc.file_name)
                 .filter(|s| !s.is_empty() && *s != "_none_")
                 .map(Path::new)
-                .unwrap_or(&self.default_source);
+                .unwrap_or(default_source);
             std::fs::read_to_string(crate::js_ir::source_map::absolute_path(file)).ok()
         });
         let original_column = match source {
@@ -186,13 +254,13 @@ mod tests {
             })
             .collect();
         let locations = Arc::new(locations);
-        let spans = Spans::new(locations.clone(), &source);
+        let mut spans = Spans::new(locations.clone(), &source);
         let alloc = Allocator::default();
         let b = AstBuilder::new(&alloc);
         let mut body = oxc_allocator::Vec::new_in(&b);
         for loc in handles {
             let value = Expression::new_numeric_literal(
-                spans.span(Some(loc)).unwrap(),
+                spans.row([(loc, 0)]),
                 0.0,
                 None,
                 NumberBase::Decimal,
@@ -232,8 +300,8 @@ mod tests {
                 token.get_dst_col() as usize,
             );
         }
-        assert_eq!(spans.operations.get(), 2 * N);
-        assert_eq!(spans.sources.borrow().len(), 1);
+        assert_eq!(spans.steps, 2 * N);
+        assert_eq!(spans.sources.len(), 1);
         let json: serde_json::Value = serde_json::from_str(&builder.json()).unwrap();
         assert_eq!(json["mappings"].as_str().unwrap().split(';').count(), N);
     }
@@ -250,7 +318,7 @@ mod tests {
             )));
         }
         let locations = Arc::new(locations);
-        let spans = Spans::new(locations.clone(), Path::new("missing.res"));
+        let mut spans = Spans::new(locations.clone(), Path::new("missing.res"));
         let mut builder = SourceMapBuilder::new(
             Path::new("out.js"),
             Path::new("missing.res"),
@@ -260,7 +328,7 @@ mod tests {
         .with_lam_locs(locations);
         let mut visited = 0;
         for (n, loc) in handles.into_iter().enumerate() {
-            let span = spans.span(Some(loc)).unwrap();
+            let span = spans.row([(loc, 0)]);
             assert_eq!(span.start as usize, n * 3);
             // Start, closing delimiter, postfix: exactly three constant-time
             // dispatches per node, only the first enters the output builder.
@@ -270,14 +338,16 @@ mod tests {
             }
         }
         assert_eq!(visited, N * 3);
-        assert_eq!(spans.operations.get(), N * 4);
-        assert_eq!(spans.rows.borrow().len(), N);
+        assert_eq!(spans.steps, N * 4);
+        assert_eq!(spans.ends.len(), N);
         assert_eq!(spans.source_text().len(), N * 3);
         let json: serde_json::Value = serde_json::from_str(&builder.json()).unwrap();
         assert_eq!(json["mappings"].as_str().unwrap().split(';').count(), N);
         assert!(!json["mappings"].as_str().unwrap().contains(','));
-        assert_eq!(spans.span(None).unwrap(), SPAN);
-        assert_eq!(spans.span(Some(LamLoc::NONE)).unwrap(), SPAN);
-        assert_eq!(spans.rows.borrow().len(), N);
+        assert!(spans.fits());
+        assert_eq!(holding(LamLoc::NONE), SPAN);
+        assert_eq!((held(SPAN), held(spans.row([]))), (None, None));
+        let loc = LamLoc::for_test(0);
+        assert_eq!(held(holding(loc)), Some(loc));
     }
 }

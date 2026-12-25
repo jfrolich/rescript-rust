@@ -1,0 +1,2 @@
+- Integer literals in a sum of floats are folded as with the OCaml compiler, unless the sum overflows 32 bits.
+- Adding the smallest integer to a float adds it. The OCaml compiler subtracts it.

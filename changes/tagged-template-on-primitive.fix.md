@@ -1,0 +1,1 @@
+- Accept `@taggedTemplate`, which has no meaning there, on an external of a compiler primitive such as `%identity`, as the OCaml compiler does.

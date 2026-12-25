@@ -4,7 +4,6 @@
 //! consults when deciding raw-lambda shapes such as `Blk_some_not_nested`.
 
 use crate::fast_hash::AHashSet as HashSet;
-use crate::types::path::PathView;
 
 use crate::types::context::TypeContext;
 use crate::types::decl::{
@@ -12,16 +11,10 @@ use crate::types::decl::{
 };
 use crate::types::env::Env;
 use crate::types::path::Path;
+use crate::types::predef::{BaseType, type_is_builtin_path_but_option};
 use crate::types::type_expr::{TypeDesc, TypeExprRef};
 
 const UNTAGGED_ATTR: &str = "unboxed";
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BuiltinPathTest {
-    ForSureYes,
-    ForSureNo,
-    NotApplicable,
-}
 
 pub(crate) fn constructor_case(
     ctx: &TypeContext,
@@ -82,9 +75,9 @@ fn type_cannot_contain_undefined_rec(
 
     match &*ctx.get_desc(ty) {
         TypeDesc::Tconstr { path, .. } => match type_is_builtin_path_but_option(path) {
-            BuiltinPathTest::ForSureYes => true,
-            BuiltinPathTest::ForSureNo => false,
-            BuiltinPathTest::NotApplicable => {
+            Some(true) => true,
+            Some(false) => false,
+            None => {
                 let Some(decl) = find_type_decl(ctx, env, path) else {
                     return false;
                 };
@@ -111,17 +104,16 @@ fn type_cannot_contain_undefined_rec(
                                               case: Option<
                             &crate::types::VariantConstructorCase,
                         >| {
-                            let has_undefined = matches!(
-                                case,
-                                Some(crate::types::VariantConstructorCase::Constant(
-                                    crate::types::VariantTag {
-                                        literal: crate::types::VariantLiteralTag::Undefined,
-                                        ..
-                                    }
-                                ))
-                            ) || case.is_none()
-                                && cd.cd_runtime_tag
-                                    == Some(crate::types::VariantLiteralTag::Undefined);
+                            use crate::types::{VariantConstructorCase, VariantLiteralTag};
+                            // The literal of a constructor with a payload counts too.
+                            let literal = match case {
+                                Some(VariantConstructorCase::Constant(tag)) => Some(&tag.literal),
+                                Some(VariantConstructorCase::Block(block)) => {
+                                    Some(&block.tag().literal)
+                                }
+                                None => cd.cd_runtime_tag.as_ref(),
+                            };
+                            let has_undefined = literal == Some(&VariantLiteralTag::Undefined);
                             let untagged = matches!(
                                 case,
                                 Some(crate::types::VariantConstructorCase::Block(
@@ -213,7 +205,7 @@ pub(crate) fn abstractness(ctx: &TypeContext, env: &Env, ty: TypeExprRef) -> Abs
         {
             if decl.type_newtype_level.is_some() || env.is_functor_arg_path(&path) {
                 Abstractness::StandsForAnother
-            } else if crate::types::predef::type_is_builtin_path_but_option(&path).is_some() {
+            } else if type_is_builtin_path_but_option(&path).is_some() {
                 Abstractness::NotAbstract
             } else {
                 Abstractness::Opaque
@@ -261,9 +253,9 @@ pub(crate) fn type_cannot_contain_undefined_no_env(ctx: &TypeContext, ty: TypeEx
         }
         match &*ctx.get_desc(ty) {
             TypeDesc::Tconstr { path, .. } => match type_is_builtin_path_but_option(path) {
-                BuiltinPathTest::ForSureYes => true,
-                BuiltinPathTest::ForSureNo => false,
-                BuiltinPathTest::NotApplicable => {
+                Some(true) => true,
+                Some(false) => false,
+                None => {
                     if let Some(decl) = find_type_decl(ctx, &crate::types::env::Env::empty(), path)
                     {
                         if decl.type_shape != crate::types::ValueShape::Unstated {
@@ -296,7 +288,7 @@ pub(crate) fn type_cannot_contain_undefined_no_env(ctx: &TypeContext, ty: TypeEx
 /// single-constructor variant, continue with the field type applied to the
 /// arguments; stop at any other type, and give up (`None`) on an abstract
 /// type or when the fuel runs out.
-fn get_unboxed_type_representation(
+pub(crate) fn get_unboxed_type_representation(
     ctx: &TypeContext,
     env: &Env,
     ty: TypeExprRef,
@@ -369,43 +361,19 @@ pub(crate) fn scrape_ty(ctx: &TypeContext, env: &Env, ty: TypeExprRef) -> TypeEx
     }
 }
 
-pub(crate) fn is_base_type(ctx: &TypeContext, env: &Env, ty: TypeExprRef, name: &str) -> bool {
-    // Match OCaml `Typeopt.is_base_type`: inspect `scrape env ty`
-    // (compiler/ml/typeopt.ml:99-101).
+/// `Typeopt.is_base_type` (typeopt.ml:170): whether `ty`, scraped, is the
+/// predefined type `base`, not another type of that name.
+pub(crate) fn is_base_type(ctx: &TypeContext, env: &Env, ty: TypeExprRef, base: BaseType) -> bool {
     let visit = || {
         let ty = scrape_ty(ctx, env, ty);
-        // NOTE: OCaml tests `Path.same p Predef.path_*`; this last-component
-        // name test is broader and is kept as-is to preserve output.
-        matches!(&*ctx.get_desc(ty), TypeDesc::Tconstr { path, .. } if path.last() == name)
+        matches!(&*ctx.get_desc(ty), TypeDesc::Tconstr { path, .. } if base.is(path))
     };
-    let query = match name {
-        "unit" => Some(TYPEOPT_BASE_UNIT),
-        "bool" => Some(TYPEOPT_BASE_BOOL),
-        _ => None,
+    let query = match base {
+        BaseType::Unit => TYPEOPT_BASE_UNIT,
+        BaseType::Bool => TYPEOPT_BASE_BOOL,
+        BaseType::Int | BaseType::Float | BaseType::Bigint | BaseType::String => return visit(),
     };
-    match query {
-        Some(query) => ctx.typeopt_answer(env.id(), ty, query, visit),
-        None => visit(),
-    }
-}
-
-fn type_is_builtin_path_but_option(path: &Path) -> BuiltinPathTest {
-    let PathView::Pident(id) = path.view() else {
-        return BuiltinPathTest::NotApplicable;
-    };
-    // OCaml checks by stamp range (predef stamps are in a known range).
-    // We check by name for predef types, which are always top-level Pident.
-    if id.stamp() < 0 {
-        return BuiltinPathTest::NotApplicable;
-    }
-    match id.name() {
-        "option" | "unit" | "unknown" => BuiltinPathTest::ForSureNo,
-        "int" | "char" | "float" | "bool" | "exn" | "array" | "list" | "result" | "dict"
-        | "bigint" | "string" | "promise" | "iterable" | "asyncIterable" => {
-            BuiltinPathTest::ForSureYes
-        }
-        _ => BuiltinPathTest::NotApplicable,
-    }
+    ctx.typeopt_answer(env.id(), ty, query, visit)
 }
 
 pub(crate) fn find_type_decl<'a>(
@@ -489,7 +457,7 @@ mod tests {
 
         let alias_ty = ctx.new_constr(Path::pident(alias_id), vec![]);
 
-        assert!(is_base_type(&ctx, &env, alias_ty, "string"));
+        assert!(is_base_type(&ctx, &env, alias_ty, BaseType::String));
     }
     #[test]
     fn base_type_expands_strengthened_local_path_by_identity() {
@@ -531,6 +499,6 @@ mod tests {
         );
         let ty = ctx.new_constr(path, vec![]);
 
-        assert!(is_base_type(&ctx, &env, ty, "float"));
+        assert!(is_base_type(&ctx, &env, ty, BaseType::Float));
     }
 }

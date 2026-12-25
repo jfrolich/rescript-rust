@@ -34,7 +34,7 @@
 //! Every function is O(1) unless its comment says otherwise. A constructor
 //! that consumes a list costs one step per statement of the list (it
 //! adopts each once). Nothing here allocates in a warm unit.
-use super::js::{Js, Pools};
+use super::js::{Found, Js, Pools};
 use crate::bir::{FuncId, StrId, SwitchId, VarId};
 use crate::emit::row::Kind;
 use crate::lambda::LamLoc;
@@ -93,14 +93,24 @@ pub struct IfHead<S, R> {
     pub tail: R,
 }
 
-/// What [`JsStmt::below`] finds among the expressions of a statement. 8
+/// What [`JsStmt::below`] finds among the expressions of a statement. 12
 /// bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Below {
     /// A function literal, by its header; it is not entered.
     Function(FuncId),
-    /// A reference to a variable that is a JavaScript global.
-    Global(VarId),
+    /// A reference to a variable that is a JavaScript global, and its site.
+    Global(VarId, u32),
+}
+
+/// What [`JsStmt::imports`] finds. 8 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Import {
+    /// A reference to an imported module or to a member of one.
+    Module(crate::bir::ImportId),
+    /// A `Some(value)` that prints as a call of `Primitive_option`
+    /// ([`Js::optional`]), which no reference names.
+    Option,
 }
 
 /// The statement half of the interface.
@@ -129,14 +139,17 @@ pub trait JsStmt: Js {
 
     /// Whether the statement has a source location. O(1). (T6o.)
     fn stmt_located(&self, a: &Pools, s: &Self::S) -> bool;
+    /// The source location of the statement, `None` when it has none. O(1);
+    /// counts no step. (`splice.rs`, `open_list`: what stands in the place of
+    /// a dead declaration.)
+    fn stmt_location(&self, a: &Pools, s: &Self::S) -> Option<LamLoc>;
     /// The id of the statement, read in place: what [`Js::owner`] gives for
     /// its value, the id it has once a block holds it, and a key for
     /// [`Js::kind_of`]. It does not change while
     /// the statement lives, and no other live statement has it. O(1): on
     /// rows the row; on the builder the `node_id` of the owned node, one
     /// load. (T6x-a: the statement stack keys its empty-block table by it,
-    /// since a slot is reused; `export.rs::row_of` keys its table by the
-    /// id of each row's statement.)
+    /// since a slot is reused.)
     fn stmt_id(&self, a: &Pools, s: &Self::S) -> u32;
 
     // ---- Lists ----
@@ -261,21 +274,17 @@ pub trait JsStmt: Js {
     /// is noted for the `if` above it; T6o: the empty action of a switch.)
     fn is_empty_block(&self, a: &Pools, s: &Self::S) -> bool;
     /// The variable a `Declare` or a `Rest` binds; `None` for any other
-    /// statement. O(1). (T6q: `export.rs`, the rows of the top level.)
+    /// statement. O(1). (T6q: `export.rs`, the exports a throw leaves undeclared.)
     fn declared(&self, a: &Pools, s: &Self::S) -> Option<VarId>;
     /// The ids of the statements of a block, given to `sink` in order; the
     /// statements stay in the block. O(statements); counts no step (a
-    /// reader). Panics on a statement that is not a `Block`. Compiled for
-    /// tests since T6x-e3: `export.rs::build_rows` reads a block with
-    /// [`JsStmt::block_len`] and [`JsStmt::with_block_stmt`].
+    /// reader). Panics on a statement that is not a `Block`. For tests.
     #[cfg(test)]
     fn block_ids(&self, a: &Pools, s: &Self::S, sink: impl FnMut(u32));
-    /// The number of statements of the block statement `block`, one that
-    /// [`JsStmt::take_block_stmt`] took out counted: the bound of the
-    /// indexes the three functions below take. O(1); counts no step (a
-    /// reader). Panics on a statement that is not a `Block`. (THREE_TREES
-    /// 11.4, "T6x-e and T6x-f: the fold reads where its rows are",
-    /// decision 3: `export.rs::build_rows`.)
+    /// The number of statements of the block statement `block`. O(1); counts
+    /// no step (a reader). Panics on a statement that is not a `Block`. For
+    /// tests.
+    #[cfg(test)]
     fn block_len(&self, a: &Pools, block: &Self::S) -> u32;
     /// Statement `index` of the block statement `block`, read where it is:
     /// `read` is given it by reference, as [`JsStmt::with_stmt_at`] gives a
@@ -288,90 +297,10 @@ pub trait JsStmt: Js {
     /// O(1) and whatever `read` costs: the statement is found by its
     /// position, and no other statement of the block is read. Counts no
     /// step; allocates nothing. Panics on a statement that is not a
-    /// `Block`, when `index` is not below [`JsStmt::block_len`], and on a
-    /// statement that was taken out. (Decision 3: `export.rs`, every read
-    /// of a row that stands in a block of the top level.)
+    /// `Block` and when `index` is not below [`JsStmt::block_len`]. For
+    /// tests.
+    #[cfg(test)]
     fn with_block_stmt<R>(&self, a: &Pools, block: &Self::S, index: u32, read: impl FnOnce(&Self::S) -> R) -> R;
-    /// Statement `index` of the block statement `block`, lent to `edit`
-    /// with the implementation and the pools, so that `edit` may call a
-    /// function that takes them mutably (a copy of its value, a reader
-    /// that counts steps, [`JsStmt::substitute`], this function again for
-    /// a block inside the block); what `edit` returns is returned. `edit`
-    /// may not put another statement in its place. The caller holds
-    /// `block`; the block owns the statement.
-    ///
-    /// O(1) and whatever `edit` costs; counts no step; allocates nothing.
-    /// Panics as [`JsStmt::with_block_stmt`] does. (Decision 3:
-    /// `export.rs`, a row nested in a block when `JsStmt::effect_free`, a
-    /// copy or a substitution reads it.)
-    fn lend_block_stmt<R>(
-        &mut self,
-        a: &mut Pools,
-        block: &mut Self::S,
-        index: u32,
-        edit: impl FnOnce(&mut Self, &mut Pools, &mut Self::S) -> R,
-    ) -> R;
-    /// Statement `index` of the block statement `block` moved out, to the
-    /// caller, who owns it from here. The block keeps a hole at `index`:
-    /// the indexes of the statements after it do not change. A block with
-    /// a hole is given to nothing but this function, the two readers
-    /// above for its other statements, [`JsStmt::block_len`] and
-    /// [`JsStmt::release_stmt`], which releases what the block still
-    /// holds: it is never given to a list or a constructor, so a hole is
-    /// never printed. One step (it takes a node apart); O(1). On rows the
-    /// statement is detached and its entry stays in the block's list; an
-    /// implementation that owns its nodes leaves an empty statement in the
-    /// slot, which costs one node of its arena for each statement taken.
-    /// Panics on a statement that is not a `Block`, when `index` is not
-    /// below [`JsStmt::block_len`], and on a hole. (Decision 3:
-    /// `export.rs::coerced_list`, the statements of a block it dissolves
-    /// and a removed row of one.)
-    fn take_block_stmt(&mut self, a: &mut Pools, block: &mut Self::S, index: u32) -> Self::S;
-    /// Replace references to the variable `var` inside the statement `s`,
-    /// which the caller holds, each by what `make` gives: at most `uses`
-    /// of them, and the walk stops at the last. Returns the number
-    /// replaced. A reference is a `Var` node of exactly `var` (a copy of
-    /// the variable is another variable); what replaces it is not entered.
-    /// `make` is called once per reference replaced, with the
-    /// implementation and the pools, and gives a detached expression,
-    /// which is consumed. The statement stays where it is and keeps its
-    /// id. The facts of the nodes above a replaced reference are those of
-    /// the implementation's own replacement (on rows `Bir::replace`); the
-    /// caller replaces a strictly pure reference by a strictly pure
-    /// expression. The caller substitutes only a variable that is never
-    /// assigned (the export fold moves no declaration of
-    /// `LetKind::Variable`): what an implementation does with a
-    /// reference that is the target of an assignment is not specified
-    /// (rows replace it as any other `Var`; the builder passes it), and
-    /// a caller that knows how many references the statement holds
-    /// checks the number returned against it.
-    ///
-    /// One step per node of the statement the walk reads, until the last
-    /// reference replaced: O(nodes of the statement) for one call. A
-    /// caller that substitutes k variables in one statement of n nodes
-    /// pays k times n. Allocates nothing once the implementation's work
-    /// stack has the statement's width and depth. (Decision 6:
-    /// `export.rs::substitute_after`, for each later row that holds a use
-    /// of a moved variable.)
-    fn substitute(
-        &mut self,
-        a: &mut Pools,
-        s: &mut Self::S,
-        var: VarId,
-        uses: u32,
-        make: impl FnMut(&mut Self, &mut Pools) -> Self::E,
-    ) -> u32;
-    /// The variable the declaration whose statement has the id `id` binds
-    /// its own to: the variable of its initialiser when that is a
-    /// reference, `None` for a declaration without one or with any other
-    /// initialiser and for a statement that is no `Declare`. `id` is a key
-    /// (a variable's binder, `JsStmt::stmt_id`): the fact is the
-    /// implementation's, kept where the declaration is made, and the node
-    /// is not handed out. O(1) on rows; on an implementation that owns its
-    /// nodes a search among the declarations whose initialiser is a
-    /// reference, O(log of their number). Counts no step. (Decision 7:
-    /// `export.rs::alias_of`, a variable no row declares.)
-    fn alias_at(&self, a: &Pools, id: u32) -> Option<VarId>;
     /// The variable the statement binds: that of a `Declare` or a `Rest`,
     /// the variable of a range loop (with or without a first value: the
     /// loop names it) and of a loop over an iterable, the exception of a
@@ -534,6 +463,38 @@ pub trait JsStmt: Js {
     /// T6r-e), and `globals.rs`, the references `decide` finds through
     /// the sites of each global (slice T6r-f).)
     fn below(&mut self, a: &mut Pools, s: &mut Self::S, want: u16, visit: impl FnMut(Below) -> bool) -> u32;
+    /// The function literal of `header`, by its id, while it is live: `None`
+    /// once it was released, and for a header no literal has. The id is a key
+    /// ([`Js::owner`] climbs from it). O(1); counts no step. (`shake.rs`, the
+    /// debug check of its walk; `names.rs`, whether a scope is still there.)
+    fn literal(&self, a: &Pools, header: FuncId) -> Option<u32>;
+    /// Every reference and every function literal of the statement `s`, in its
+    /// expressions and in the statements of its lists, each given to `visit`
+    /// once: [`Js::references`] of a whole statement. A function literal is
+    /// given by its header and not entered. The variable a statement binds is
+    /// no reference. The one a range loop over an existing variable writes
+    /// ([`Kind::ForRangeExisting`]) is; the one of a [`Kind::ForRange`] is not,
+    /// also when a declaration before the loop holds it (`shake.rs` adds that).
+    /// The order is the implementation's. Returns the nodes read, the
+    /// statement counted. The walk is the implementation's, over its own work
+    /// stack: no recursion, and nothing allocated once the stack has held a
+    /// statement as wide and as deep. Counts no step. (`shake.rs`: what a
+    /// statement that is no root refers to.)
+    fn references_in(&mut self, a: &Pools, s: &Self::S, visit: impl FnMut(Found)) -> u32;
+    /// What refers to an imported module in the statement `s`, in the order of
+    /// print, in its lists and in the bodies of its function literals too,
+    /// until `visit` returns true. Returns the nodes read. No list of `s` is
+    /// taken out. The walk is the implementation's, over its own work stack: no
+    /// recursion, and nothing allocated once the stack has held a statement as
+    /// wide and as deep. Counts no step. (`import.rs`, `State::first_named`: of
+    /// two entries of one file the one the program refers to first.)
+    fn imports(&mut self, a: &Pools, s: &Self::S, visit: impl FnMut(Import) -> bool) -> u32;
+    /// The program is built, `root` its root block: what the implementation
+    /// keeps beside the nodes for its own edits is computed here, once a unit
+    /// and before [`JsStmt::body`] of `root` is taken. On rows one step per node
+    /// (`Bir::finish_bulk`); an implementation that owns its nodes keeps
+    /// nothing. (`mod.rs`, `State::finish`.)
+    fn complete(&mut self, a: &mut Pools, root: &Self::S);
     /// Room for [`JsStmt::below`] of any statement of the unit as it is
     /// now, so that no descent of the replay grows the walk's stack: the
     /// caller asks once a unit, before its first descent, and only when
@@ -576,9 +537,7 @@ pub trait JsStmt: Js {
     /// implementation by shared reference: it reads, and can start no
     /// walk. (THREE_TREES 11.4, "T6r: the naming replay behind the
     /// interface", decision 29: `globals.rs`, the bindings a list brings
-    /// when the replay's walk enters it (slice T6r-f); the probe read them
-    /// with [`JsStmt::with_stmt_at`] and [`JsStmt::with_block_stmt`] and
-    /// recursed as deep as blocks nest.)
+    /// when the replay's walk enters it (slice T6r-f).)
     fn declarations(&mut self, a: &Pools, list: Self::L, visit: impl FnMut(&Self, &Pools, &Self::S)) -> u32;
     /// The statement `s`, taken out of a list in flight
     /// ([`JsStmt::take_at`]) whose statements a statement or a function
@@ -749,9 +708,8 @@ pub trait JsStmt: Js {
     /// asked for the variable of each `Declare` the read reaches
     /// (`shake.rs`: `splice::Plan::is_gone`). One step per
     /// node read; the read stops at the first effect. An implementation
-    /// that keeps the fact with the statement answers in O(1). (T6q:
-    /// `export.rs::has_toplevel_effect`; the review of the T6l skeleton,
-    /// decisions 4 and 9.)
+    /// that keeps the fact with the statement answers in O(1). (The
+    /// review of the T6l skeleton, decisions 4 and 9.)
     fn effect_free(&mut self, a: &Pools, s: &Self::S, gone: impl Fn(&Pools, VarId) -> bool) -> bool;
     /// A copy of the statement `s` and everything below it: the binders
     /// and the static labels inside it are fresh, and `(fresh, source)` is

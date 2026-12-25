@@ -1,0 +1,11 @@
+
+  [1;31mWarning number 5[0m (configured as error) 
+  [36m/.../fixtures/warning_5_ignore_later.res[0m:[2m2:10[0m
+
+  1 [2m│[0m let later = f => {
+  [1;31m2[0m [2m│[0m   ignore([1;31mf[0m)
+  3 [2m│[0m   f(1) + 1
+  4 [2m│[0m }
+
+  this function application is partial,
+maybe some arguments are missing.

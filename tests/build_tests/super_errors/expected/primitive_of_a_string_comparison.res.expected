@@ -1,0 +1,11 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/primitive_of_a_string_comparison.res[0m:[2m3:9-20[0m
+
+  1 [2m│[0m // `%equal` becomes this comparison at type string; it is no name of its
+    [2m│[0m  own.
+  2 [2m│[0m external eq: (string, string) => bool = "%eqstring"
+  [1;31m3[0m [2m│[0m let x = [1;31meq("a", "b")[0m
+  4 [2m│[0m 
+
+  Unknown builtin primitive "%eqstring"

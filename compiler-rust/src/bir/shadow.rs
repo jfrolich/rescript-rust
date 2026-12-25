@@ -1,7 +1,7 @@
 //! Shadow oracles. `lambda-bridge` (S2.2) checks the bridge; `lambda-norm`
 //! (S4.1) checks the normalising rules against `LamArena`'s constructors.
-//! Neither replaces a pipeline stage: both opt-in modes retain the legacy
-//! output until a later stage takes over.
+//! Neither replaces a pipeline stage: check mode retains the legacy output
+//! until a later stage takes over.
 use super::bridge::{export_lambda, import_lambda};
 use crate::lambda::arena::{Lam, LamArena};
 use std::hash::{Hash, Hasher};
@@ -13,27 +13,40 @@ pub enum BackendMode {
     /// No bridge, validation, comparison, or reporting work.
     #[default]
     Legacy,
-    /// Exercise supported bridges; lowering still uses the legacy backend in S2.2.
-    New,
     /// Compare the bridge round trip and retain legacy output.
     Check,
 }
 impl BackendMode {
-    /// Application lowering is an oracle only: New retains the legacy lowering
-    /// until the complete backend can replace it.
+    /// The lowering onto `Bir` is an oracle only: its program is compared and
+    /// not printed.
     pub(crate) fn checks_lowering(self) -> bool {
         matches!(self, Self::Check)
     }
 
-
-    /// Read `RESCRIPT_BACKEND` once when constructing compiler options. An absent
-    /// or unrecognized value leaves the legacy backend selected.
-    pub fn from_env() -> Self {
-        match std::env::var("RESCRIPT_BACKEND").as_deref() {
-            Ok("check") => Self::Check,
-            Ok("new") => Self::New,
-            _ => Self::Legacy,
+    /// The mode `value` of `RESCRIPT_BACKEND` names, or `None`.
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "" => Some(Self::Legacy),
+            "check" => Some(Self::Check),
+            _ => None,
         }
+    }
+
+    /// Read `RESCRIPT_BACKEND` once per process; later calls are O(1). A value
+    /// that names no mode ends the process with a message: what it printed
+    /// would be the legacy lowering's, and could be taken for another's.
+    pub fn from_env() -> Self {
+        static MODE: std::sync::OnceLock<BackendMode> = std::sync::OnceLock::new();
+        *MODE.get_or_init(|| {
+            let value = std::env::var_os("RESCRIPT_BACKEND").unwrap_or_default();
+            value.to_str().and_then(Self::parse).unwrap_or_else(|| {
+                eprintln!(
+                    "RESCRIPT_BACKEND is `{}`; it is unset or `check`",
+                    value.to_string_lossy()
+                );
+                std::process::exit(2)
+            })
+        })
     }
 }
 
@@ -51,8 +64,6 @@ struct UnitReport<'a> {
     /// per kind of fact.
     #[serde(skip_serializing_if = "Option::is_none")]
     facts: Option<std::collections::BTreeMap<&'static str, u64>>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    shared_catch_only: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     lower: Option<super::lower::SwitchStats>,
 }
@@ -73,7 +84,7 @@ fn report(
     unsupported: Option<&'static str>,
     norm: Option<NormReport>,
 ) -> anyhow::Result<()> {
-    write_report(unit, stage, unsupported, norm, None, false, None)
+    write_report(unit, stage, unsupported, norm, None, None)
 }
 
 fn report_with_facts(
@@ -83,14 +94,7 @@ fn report_with_facts(
     norm: Option<NormReport>,
     facts: Option<std::collections::BTreeMap<&'static str, u64>>,
 ) -> anyhow::Result<()> {
-    write_report(unit, stage, unsupported, norm, facts, false, None)
-}
-
-fn report_with_sharing(
-    unit: &str, stage: &'static str, unsupported: Option<&'static str>,
-    norm: Option<NormReport>, shared_catch_only: bool,
-) -> anyhow::Result<()> {
-    write_report(unit, stage, unsupported, norm, None, shared_catch_only, None)
+    write_report(unit, stage, unsupported, norm, facts, None)
 }
 
 fn write_report(
@@ -99,7 +103,6 @@ fn write_report(
     unsupported: Option<&'static str>,
     norm: Option<NormReport>,
     facts: Option<std::collections::BTreeMap<&'static str, u64>>,
-    shared_catch_only: bool,
     lower: Option<super::lower::SwitchStats>,
 ) -> anyhow::Result<()> {
     let Some(directory) = std::env::var_os("RESCRIPT_BACKEND_STATS") else {
@@ -137,7 +140,6 @@ fn write_report(
         unsupported,
         norm,
         facts,
-        shared_catch_only,
         lower,
     })?;
     file.write_all(&data)?;
@@ -148,8 +150,8 @@ fn write_report(
 /// dumps. Unsupported is a recorded legacy fallback; a difference is an error.
 #[cold]
 pub fn check_lambda(arena: &LamArena, root: Lam, unit: &str) -> anyhow::Result<()> {
-    // This hook already runs only off the default path. S4 rounds are Check
-    // only: New still exercises the bridges without running rewrite rounds.
+    // A test can ask for check mode in its options alone: without the variable
+    // it runs no rewrite rounds.
     if BackendMode::from_env() == BackendMode::Check {
         check_flatten(arena, root, unit)?;
         check_exits(arena, root, unit)?;
@@ -471,13 +473,13 @@ fn legacy_fact(a: &LamArena, kind: Option<&crate::lambda::lam_stats::IdKind>) ->
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
-        Some(IdKind::SparseRecord(block)) => {
-            let (_, args, _) = a.as_prim(*block).expect("a sparse record is a block");
+        Some(IdKind::Record(block)) => {
+            let (_, args, _) = a.as_prim(*block).expect("a record is a block");
             let elements = args.iter().map(|x| match crate::lambda::lam_pass_collect::element_of_lambda(a, *x) {
                 Element::Na => "na".to_string(),
                 Element::SimpleForm(l) => simple(l),
             });
-            format!("sparse [{}]", elements.collect::<Vec<_>>().join(", "))
+            format!("record [{}]", elements.collect::<Vec<_>>().join(", "))
         }
         Some(IdKind::FunctionId { lambda, arity }) => {
             let kind = match lambda {
@@ -561,14 +563,14 @@ fn bir_entry(
                 BoxedNullable::Both => "both",
             }
         ),
-        Entry::Sparse { start, tag } => {
+        Entry::Record { start, tag } => {
             let crate::lambda::lam_primitive::Primitive::Pmakeblock(tag, _) = &b.primitive(tag).primitive else {
-                unreachable!("a sparse record is a block")
+                unreachable!("a record is a block")
             };
             let len = tag.record_fields().map_or(0, |fields| fields.len());
             let elements: Vec<Elem> = table.elements(start, len as u32).to_vec();
             let elements = elements.into_iter().map(simple).collect::<Result<Vec<_>, _>>()?;
-            format!("sparse [{}]", elements.join(", "))
+            format!("record [{}]", elements.join(", "))
         }
         Entry::Block { start, len } => {
             let elements: Vec<Elem> = table.elements(start, len).to_vec();
@@ -911,7 +913,7 @@ pub fn check_alias(
 mod tests {
     use super::*;
     #[test]
-    fn both_opt_in_modes_keep_legacy_javascript() {
+    fn check_mode_keeps_legacy_javascript() {
         let mut options = crate::driver::CompilerOptions {
             backend: BackendMode::Legacy,
             ..Default::default()
@@ -919,13 +921,10 @@ mod tests {
         let source = "let answer = 42";
         let expected =
             crate::driver::compile_source_to_js_with_options(source, "Mode.res", &options).unwrap();
-        for mode in [BackendMode::Check, BackendMode::New] {
-            options.backend = mode;
-            let actual =
-                crate::driver::compile_source_to_js_with_options(source, "Mode.res", &options)
-                    .unwrap();
-            assert_eq!(actual, expected);
-        }
+        options.backend = BackendMode::Check;
+        let actual =
+            crate::driver::compile_source_to_js_with_options(source, "Mode.res", &options).unwrap();
+        assert_eq!(actual, expected);
     }
 
     /// compiler/core/js_output.ml:131-137 opens the block of a guard after a
@@ -999,7 +998,7 @@ mod tests {
 /// Failure classification is preserved through the compiler's infallible IR API.
 /// Only Unsupported becomes a fallback; export/validation failures remain errors.
 pub(crate) enum LowerFailure {
-    Unsupported(super::bridge::Unsupported, bool),
+    Unsupported(super::bridge::Unsupported),
     Error(anyhow::Error),
 }
 
@@ -1016,6 +1015,8 @@ pub(crate) struct LowerPair {
     pub programs: [crate::js_ir::arena::JsDepsProgram; 2],
     /// The modules asked for, each once, in order.
     pub asked: [Vec<crate::js_ir::ModuleId>; 2],
+    /// The first error each lowering reports of the program.
+    pub errors: [Option<(crate::lambda::LamLoc, crate::lambda::lam_compile::ProgramError)>; 2],
     pub locations: Option<std::sync::Arc<crate::lambda::LamLocTable>>,
 }
 
@@ -1036,15 +1037,17 @@ pub(crate) struct LowerCandidate {
     pub arena: crate::js_ir::arena::JsArena,
     /// The top-level statements, effects of the last value included.
     pub block: Vec<crate::js_ir::arena::Stmt>,
-    /// The exported identifiers after the lowering's coercion, and the
-    /// original identifiers whose names they reserve.
+    /// The exported identifiers.
     pub exports: Vec<crate::ident::Ident>,
-    pub reservations: Vec<crate::ident::Ident>,
     /// The modules something asked for (`lower::Lowered::asked_modules`).
     pub asked_modules: Vec<crate::js_ir::ModuleId>,
+    /// `lower::Lowered::error`.
+    pub error: Option<(crate::lambda::LamLoc, crate::lambda::lam_compile::ProgramError)>,
     pub stats: super::lower::SwitchStats,
     /// Step A's decision per declaration, with the identifier it prints as.
     pub decisions: Vec<(crate::ident::Ident, super::lower::scope::Decision)>,
+    /// The variables marked `VarFacts::TWICE`.
+    pub twice: ahash::AHashSet<crate::ident::Ident>,
     /// The program before the seal and the splice, without its exports.
     pub unsealed: crate::js_ir::arena::JsDepsProgram,
     /// The references of `arena` the lowering decided to print as
@@ -1063,10 +1066,11 @@ pub(crate) struct LowerCandidate {
 /// identifiers are those of the legacy JS IR, which has no dense index.
 pub(crate) fn compare_decisions(
     decisions: &[(crate::ident::Ident, super::lower::scope::Decision)],
+    twice: &ahash::AHashSet<crate::ident::Ident>,
     program: &crate::js_ir::arena::JsProgram,
 ) -> super::lower::DecisionStats {
     use ahash::AHashMap;
-    let legacy = crate::lambda::js_pass_tailcall_inline::decisions(program);
+    let legacy = crate::lambda::js_pass_tailcall_inline::decisions(program, twice);
     let mut stats = super::lower::DecisionStats { decision_rows: decisions.len(), decision_legacy: legacy.len(), ..Default::default() };
     // Per identifier: its rows and the sum of their counts.
     let mut rows: AHashMap<crate::ident::Ident, (u32, u64)> = AHashMap::with_capacity(decisions.len());
@@ -1105,11 +1109,8 @@ pub(crate) fn prepare_lower(
     mut options: super::lower::Options<'_>,
 ) -> Result<LowerCandidate, LowerFailure> {
     use super::lower::Options;
-    let (input, catch_only) = super::bridge::import_for_lowering(arena, root);
-    let input = input.map_err(|reason| match reason.0 {
-        "shared Lambda subtree with binder" | "shared Lambda expansion" => LowerFailure::Unsupported(reason, catch_only),
-        _ => LowerFailure::Error(anyhow::anyhow!("lower input import: {reason}")),
-    })?;
+    let input = super::bridge::import_for_lowering(arena, root)
+        .map_err(|reason| LowerFailure::Error(anyhow::anyhow!("lower input import: {reason}")))?;
     let lowered = super::lower::lower_with(
         input,
         Options {
@@ -1117,7 +1118,7 @@ pub(crate) fn prepare_lower(
             ..options.reborrow()
         },
     )
-    .map_err(|reason| LowerFailure::Unsupported(reason, false))?;
+    .map_err(LowerFailure::Unsupported)?;
     lowered
         .program
         .arena
@@ -1131,7 +1132,7 @@ pub(crate) fn prepare_lower(
         .map_err(|error| LowerFailure::Error(anyhow::anyhow!("J normalisation stats: {error}")))?;
     #[cfg(debug_assertions)]
     if arena.node_count() <= 128 {
-        let (direct, _) = super::bridge::import_for_lowering(arena, root);
+        let direct = super::bridge::import_for_lowering(arena, root);
         let direct = direct.map_err(|e| LowerFailure::Error(anyhow::anyhow!("direct import: {e}")))?;
         let direct = super::lower::lower_with(direct, Options { direct: true, ..options })
             .map_err(|e| LowerFailure::Error(anyhow::anyhow!("direct lower: {e}")))?;
@@ -1150,6 +1151,12 @@ pub(crate) fn prepare_lower(
             (lowered.program.idents[origin.index()], *decision)
         })
         .collect();
+    let twice = scope
+        .decisions
+        .iter()
+        .filter(|decision| scope.facts[decision.var.index()].state & super::lower::scope::VarFacts::TWICE != 0)
+        .map(|decision| lowered.program.idents[lowered.program.arena.vars.j_origin[decision.var.index()].index()])
+        .collect();
     let stats = lowered.switch_stats;
     let unsealed = lowered
         .unsealed
@@ -1163,20 +1170,21 @@ pub(crate) fn prepare_lower(
             .map(|var| lowered.program.idents[bir.vars.j_origin[var].index()])
             .collect(),
         modules: bir.pools.j_modules.iter().map(|module| module.id).collect(),
-        free: super::lower::names::free_lists(bir, &lowered.program.idents),
+        free: super::lower::names::free_lists(&super::j::rows::Rows::default(), bir, &lowered.program.idents),
         imports: modules_of(&lowered.modules),
         // The variables' names are in the arena's column.
         printed: crate::emit::Printed { names: bir.vars.printed.clone(), ..lowered.printed },
     };
     Ok(LowerCandidate {
         decisions,
+        twice,
         unsealed,
         qualified,
         arena: exported.program.arena,
         block: exported.program.block,
-        exports: lowered.coerced.exports,
-        reservations: lowered.coerced.reservations,
+        exports: lowered.exports,
         asked_modules,
+        error: lowered.error,
         stats,
         names,
     })
@@ -1186,14 +1194,15 @@ pub(crate) fn prepare_lower(
 /// also compare source-map mappings. Mismatches never become Unsupported.
 pub(crate) fn check_lower(check: LowerCheck, unit: &str, jsx_preserve: bool) -> anyhow::Result<()> {
     match check {
-        LowerCheck::Failed(LowerFailure::Unsupported(reason, catch_only)) => {
-            report_with_sharing(unit, "lower", Some(reason.0), None, catch_only)
+        LowerCheck::Failed(LowerFailure::Unsupported(reason)) => {
+            report(unit, "lower", Some(reason.0), None)
         }
         LowerCheck::Failed(LowerFailure::Error(error)) => {
             Err(anyhow::anyhow!("{unit}: lower: {error:#}"))
         }
         LowerCheck::Supported(pair) => {
-            let LowerPair { programs: pair, asked, locations, stats } = *pair;
+            let LowerPair { programs: pair, asked, errors, locations, stats } = *pair;
+            anyhow::ensure!(errors[0] == errors[1], "{unit}: lower error mismatch: expected {:?}, got {:?}", errors[0], errors[1]);
             compare_modules(unit, "modules asked for", &asked[0], &asked[1])?;
             compare_modules(unit, "imports", &pair[0].modules, &pair[1].modules)?;
             let text = "lower";
@@ -1219,7 +1228,7 @@ pub(crate) fn check_lower(check: LowerCheck, unit: &str, jsx_preserve: bool) -> 
                 compare_lower_text(unit, text, &left_text, &right_text)?;
                 compare_lower_text(unit, &format!("{text} mappings"), &left_map.unwrap_or_default(), &right_map.unwrap_or_default())?;
             }
-            write_report(unit, "lower", None, None, None, false, Some(stats))
+            write_report(unit, "lower", None, None, None, Some(stats))
         }
     }
 }
@@ -1304,7 +1313,7 @@ mod lower_tests {
         let mut changed = empty.clone();
         let statement = changed.program.arena.stmt(StmtKind::Debugger);
         changed.program.block.push(statement);
-        let pair = LowerPair { programs: [empty, changed], asked: Default::default(), locations: None, stats: Default::default() };
+        let pair = LowerPair { programs: [empty, changed], asked: Default::default(), errors: [None, None], locations: None, stats: Default::default() };
         let error = check_lower(LowerCheck::Supported(Box::new(pair)), "Gate.res", false).unwrap_err().to_string();
         assert!(error.contains("Gate.res: lower mismatch at line"));
     }
@@ -1329,19 +1338,6 @@ mod lower_tests {
         assert_eq!(first, [("A".to_owned(), true), ("B".to_owned(), false)]);
     }
     #[test]
-    fn shared_binder_is_the_explicit_bridge_fallback() {
-        let mut arena = LamArena::new();
-        let constant = arena.const_(crate::lambda::lam_constant::Constant::JsNull);
-        let id = crate::ident::Ident::new("x", 1, crate::ident::IdentFlags::NONE);
-        let body = arena.var(id);
-        let binding = arena.let_(crate::lambda::lam_compat::LetKind::Strict, id, constant, body);
-        let root = arena.seq_raw(binding, binding);
-        let result = prepare_lower(&arena, root, Default::default());
-        assert!(matches!(result, Err(LowerFailure::Unsupported(
-            super::super::bridge::Unsupported("shared Lambda subtree with binder"), false
-        ))));
-    }
-    #[test]
     fn export_errors_are_not_fallbacks() {
         let check = LowerCheck::Failed(LowerFailure::Error(anyhow::anyhow!("bad exported tree")));
         assert!(check_lower(check, "Example.res", false).is_err());
@@ -1355,7 +1351,12 @@ mod lower_mode_tests {
     #[test]
     fn lowering_is_only_enabled_in_check_mode() {
         assert!(!BackendMode::Legacy.checks_lowering());
-        assert!(!BackendMode::New.checks_lowering());
         assert!(BackendMode::Check.checks_lowering());
+    }
+
+    #[test]
+    fn a_value_that_names_no_mode_is_refused() {
+        let modes = ["", "check", "new", "legacy", "Check"].map(BackendMode::parse);
+        assert_eq!(modes, [Some(BackendMode::Legacy), Some(BackendMode::Check), None, None, None]);
     }
 }

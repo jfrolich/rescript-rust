@@ -3,6 +3,7 @@ use super::*;
 use crate::bir::{ImportId, VarSpan};
 use crate::lambda::{
     LamLoc,
+    lam_compile::ProgramError,
     lam_primitive::{ImportSource, Primitive},
 };
 use crate::types::external_ffi_types::{ExternalModuleName, ModuleBindName};
@@ -26,8 +27,6 @@ pub(super) struct Storage {
     /// source names share, both referenced: the kept one and the other
     /// (`State::modules`, `State::keep_first_named`).
     pub(super) shared: Vec<[ImportId; 2]>,
-    /// The nodes `State::keep_first_named` has yet to pass.
-    pending: Vec<crate::bir::NodeId>,
     /// Steps of `State::register` and `State::note_asked`.
     #[cfg(test)]
     steps: usize,
@@ -99,7 +98,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             LamLoc::NONE,
         );
         let callback = self.js.function(&mut self.arena, header, body);
-        super::names::close(&mut self.arena, header);
+        super::names::close(&self.js, &mut self.arena, header);
         let then = self.member(import, "then");
         let info = self.arena.js_info(crate::bir::JsPayload::Call(Default::default()));
         let mark = self.js.mark();
@@ -239,8 +238,8 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     ///
     /// Cost: nothing in a unit without such a pair (`Storage::shared`); per
     /// pair, one step per node of the finished program up to the first
-    /// reference, and one per imported module when the entry changes.
-    pub(super) fn keep_first_named(&mut self, root: crate::bir::NodeId, modules: &mut [ImportId], printed: &mut crate::emit::Printed) {
+    /// reference, and one per entry of the list when the entry changes.
+    pub(super) fn keep_first_named(&mut self, root: &B::S, modules: &mut [ImportId], printed: &mut crate::emit::Printed) {
         for at in 0..self.import_storage.shared.len() {
             let [kept, other] = self.import_storage.shared[at];
             if self.first_named(root, kept) == self.arena.pools.j_modules[kept.index()].kind {
@@ -248,11 +247,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             }
             *modules.iter_mut().find(|import| **import == kept).expect("the kept entry is in the list") = other;
             printed.modules[other.index()] = printed.modules[kept.index()];
-            for import in &mut self.arena.js_scope.as_mut().expect("lowering scope").printed_import {
-                if *import == kept {
-                    *import = other;
-                }
-            }
         }
         self.import_storage.shared.clear();
     }
@@ -261,34 +255,31 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// of the name of `import`, itself no external module, in the order it is
     /// printed in; `Some(value)` is one to `Primitive_option`
     /// (js_fold_basic.ml:44). Cost: one step per node up to it.
-    fn first_named(&mut self, root: crate::bir::NodeId, import: ImportId) -> crate::js_ir::Kind {
+    fn first_named(&mut self, root: &B::S, import: ImportId) -> crate::js_ir::Kind {
+        use super::js_stmt::Import;
         use crate::js_ir::Kind;
-        let id = self.arena.pools.j_modules[import.index()].id;
+        let modules = &self.arena.pools.j_modules;
+        let id = modules[import.index()].id;
         let is_option = id.name() == "Primitive_option";
-        let mut pending = std::mem::take(&mut self.import_storage.pending);
-        pending.push(root);
-        let found = loop {
-            let node = pending.pop().expect("both entries are referenced");
-            #[cfg(test)]
-            {
-                self.import_storage.steps += 1;
-            }
-            let view = self.arena.view(node);
-            match view {
-                crate::bir::View::JQualified { module, .. } => {
-                    let module = &self.arena.pools.j_modules[module.index()];
+        let mut found = None;
+        let _read = self.js.imports(&self.arena, root, |import| {
+            match import {
+                Import::Module(module) => {
+                    let module = &modules[module.index()];
                     if module.id == id && !module.dynamic_import && !matches!(module.kind, Kind::External { .. }) {
-                        break module.kind.clone();
+                        found = Some(module.kind.clone());
                     }
                 }
-                crate::bir::View::JOptional { .. } if is_option && self.arena.nodes[node.index()].aux() == 0 => break Kind::Runtime,
-                _ => {}
+                Import::Option if is_option => found = Some(Kind::Runtime),
+                Import::Option => {}
             }
-            pending.extend((0..view.child_count()).rev().map(|child| view.child_at(child)));
-        };
-        pending.clear();
-        self.import_storage.pending = pending;
-        found
+            found.is_some()
+        });
+        #[cfg(test)]
+        {
+            self.import_storage.steps += _read as usize;
+        }
+        found.expect("one of the entries is referenced")
     }
 
     /// Register the modules that the source names, after every module that was
@@ -313,9 +304,9 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     }
 
     /// X: compile_import. O(module inventory + path segments + spelling bytes).
-    /// Invalid paths yield undefined as in the legacy emitter; diagnostics are
-    /// still emitted by the legacy side of the shared check-mode pipeline.
-    pub(super) fn compile_import(&mut self, source: &ImportSource) -> B::E {
+    /// An invalid path reports an error at `loc` (`State::report`) and yields
+    /// undefined.
+    pub(super) fn compile_import(&mut self, source: &ImportSource, loc: LamLoc) -> B::E {
         match source {
             ImportSource::ImportModule { module_, path } => {
                 let resolved = if let Some(&cached) = self.import_storage.resolved.get(module_) { cached } else {
@@ -329,7 +320,10 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     self.import_storage.resolved.insert(*module_, resolved);
                     resolved
                 };
-                let Some(resolved) = resolved else { return self.js.undefined(&mut self.arena, false) };
+                let Some(resolved) = resolved else {
+                    self.report(loc, ProgramError::DynamicImport);
+                    return self.js.undefined(&mut self.arena, false);
+                };
                 let import = self.import_of_path(resolved);
                 if path.is_empty() { return import; }
                 let mut flat = std::mem::take(&mut self.import_storage.flat);
@@ -347,6 +341,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     else { crate::js_ir::printer::convert_ident_into(name, &mut export); }
                     self.wrap_then_path(import, std::iter::once(export.as_str()))
                 } else {
+                    self.report(loc, ProgramError::DynamicImport);
                     self.js.release(&mut self.arena, import);
                     self.js.undefined(&mut self.arena, false)
                 };
@@ -550,7 +545,7 @@ mod tests {
             let mut member = a.prim_raw(Primitive::Pfield(0, FieldDbgInfo::Module { name: "x".into() }), &[module], LamLoc::NONE);
             if called {
                 let argument = a.unit();
-                let call = a.apply_raw(member, &[argument], crate::lambda::ApInfo { loc: LamLoc::NONE, status: crate::lambda::ApplyStatus::Na });
+                let call = a.apply_raw(member, &[argument], crate::lambda::ApInfo { loc: LamLoc::NONE });
                 member = a.function_(1, &[Ident::new("p", 7, crate::ident::IdentFlags::NONE)], call, Default::default(), LamLoc::NONE);
             }
             let import = a.prim_raw(Primitive::Pimport(Box::new(ImportSource::ImportModule { module_: id, path: vec!["y".into()] })), &[], LamLoc::NONE);
@@ -559,7 +554,7 @@ mod tests {
             let rest = a.seq_raw(again, end);
             let rest = a.seq_raw(second, rest);
             let root = a.seq_raw(first, rest);
-            let input = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
+            let input = crate::bir::bridge::import_for_lowering(&a, root).unwrap();
             let lowered = crate::bir::lower::lower_with(input, crate::bir::lower::Options { resolver: Some(&resolver), registered, ..Default::default() }).unwrap();
             let found: Vec<_> = lowered.modules.iter().map(|import| &lowered.program.arena.pools.j_modules[import.index()]).map(|module| (module.id.name().to_owned(), module.dynamic_import)).collect();
             assert_eq!(found, [("M".to_owned(), dynamic)], "called={called} member_first={member_first} registered={}", registered.len());
@@ -571,7 +566,7 @@ mod tests {
         let steps = |n: usize| {
             let mut a = LamArena::new();
             let root = a.unit();
-            let input = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
+            let input = crate::bir::bridge::import_for_lowering(&a, root).unwrap();
             let mut state: State<'_> = State::new(input.into_imported());
             let modules: Vec<_> = (0..n).map(|i| crate::js_ir::ModuleId {
                 id: Ident::create_persistent(format!("M{i}")), kind: crate::js_ir::Kind::Ml, dynamic_import: false,
@@ -594,7 +589,7 @@ mod tests {
         let steps = |depth: usize, left: bool, early: bool| {
             let mut a = LamArena::new();
             let root = a.unit();
-            let input = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
+            let input = crate::bir::bridge::import_for_lowering(&a, root).unwrap();
             let mut state: State<'_> = State::new(input.into_imported());
             let id = Ident::create_persistent("M");
             let [own, runtime] = [Kind::Ml, Kind::Runtime].map(|kind| state.add_import_module(ModuleId { id, kind, dynamic_import: false }));
@@ -611,7 +606,7 @@ mod tests {
                 whole = if left { state.js.seq(&mut state.arena, whole, next) } else { state.js.seq(&mut state.arena, next, whole) };
             }
             let root = crate::bir::NodeId(state.js.id(&state.arena, crate::bir::j::rows::Rows::of(&whole)));
-            let found = state.first_named(root, own);
+            let found = state.first_named(&crate::bir::j::rows::Rows::stmt_from_node(root), own);
             assert_eq!(found, if early { Kind::Ml } else { Kind::Runtime });
             state.js.release(&mut state.arena, whole);
             state.import_storage.steps
@@ -653,7 +648,7 @@ mod tests {
             let read = a.var(local);
             let exports = a.prim_raw(Primitive::Pmakeblock(crate::lambda::lam_tag_info::TagInfo::ModuleExport(vec![local]), crate::lambda::lam_primitive::Mutable::Immutable), &[read], LamLoc::NONE);
             let root = a.let_(LetKind::Strict, local, value, exports);
-            let input = crate::bir::bridge::import_for_lowering(&a, root).0.unwrap();
+            let input = crate::bir::bridge::import_for_lowering(&a, root).unwrap();
             let lowered = crate::bir::lower::lower_with(input, crate::bir::lower::Options { resolver: Some(&resolver), mentioned: Some(&mentioned), ..Default::default() }).unwrap();
             let modules = &lowered.program.arena.pools.j_modules;
             let named = |dynamic| lowered.modules.iter().filter(|import| modules[import.index()].id == id && modules[import.index()].dynamic_import == dynamic).count();
@@ -692,8 +687,7 @@ mod tests {
 
     #[test]
     fn awaited_unit_flat_make_and_invalid_import_match_legacy() {
-        // No resolver: both lowerings emit undefined and the legacy side owns
-        // the diagnostic. The syntactic awaited-unit fact still holds.
+        // No resolver: both lowerings emit undefined and report it. The syntactic awaited-unit fact still holds.
         for field in ["make", "other"] {
             let mut a = LamArena::new();
             let id = Ident::new("unit", 10, IdentFlags::NONE);

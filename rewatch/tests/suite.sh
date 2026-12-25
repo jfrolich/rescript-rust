@@ -103,6 +103,7 @@ fi
 # check-only requires an unchanged, built testrepo.
 ./compile/26-check-only.sh &&
 ./compile/31-check-only-incremental.sh &&
+./compile/32-identity-of-a-failed-build.sh &&
 ./compile/15-no-new-files.sh &&
 ./compile/16-snapshots-unchanged.sh &&
 
@@ -131,6 +132,7 @@ fi
 ./watch/09-watch-recovers-from-invalid-config.sh &&
 ./watch/10-watch-recovers-new-dependency-config.sh &&
 ./watch/31-watch-recompiles-readers-only.sh &&
+./watch/32-watch-unit-changes-road.sh &&
 
 # Lock tests
 ./lock/01-lock-when-watching.sh &&

@@ -2,7 +2,7 @@
 //! printer on the builder"), against the legacy printer; and the copy of a unit
 //! that every file of a test is printed from too.
 use super::super::builder::Kind;
-use super::super::builder_copy::{Fresh, Released};
+use super::super::builder_copy::{Fresh, Named, Released};
 use super::*;
 use crate::js_ir::Number;
 use crate::name::Name;
@@ -17,6 +17,13 @@ struct Copies<'t, 'r> {
 }
 
 impl Fresh for Copies<'_, '_> {
+    fn enter(&mut self, _: u32) {}
+    fn leave(&mut self) {}
+    fn site(&mut self, _: Named, _: u32) -> u32 {
+        0
+    }
+    fn wrapped(&mut self) {}
+    fn counter(&mut self, _: u32) {}
     fn variable(&mut self, source: u32) -> u32 {
         self.asked.push(source);
         let name = Some(self.names.name(source)).filter(|name| !name.is_empty()).map(Name::new);
@@ -50,7 +57,7 @@ pub(in crate::emit) fn copied(b: &mut Builder<'_>, facts: &mut Facts<'_>, names:
     let bound = names.all().len();
     let mut copies = Copies { facts, names, asked: Vec::new() };
     let (nodes, rows) = (b.nodes(), |b: &Builder<'_>, from: usize| {
-        let mut kinds = b.rows[from + 1..].iter().map(|row| row.kind as u8).collect::<Vec<_>>();
+        let mut kinds = b.rows.iter().skip(from + 1).map(|row| row.kind as u8).collect::<Vec<_>>();
         kinds.sort_unstable();
         kinds
     });
@@ -65,7 +72,7 @@ pub(in crate::emit) fn copied(b: &mut Builder<'_>, facts: &mut Facts<'_>, names:
     // The names of a copy are its original's, so the text does not tell.
     let mut own = vec![true; bound];
     copies.asked.drain(..).for_each(|source| own[source as usize] = false);
-    for row in b.rows[nodes + 1..].iter().filter(|row| row.kind == Kind::Var) {
+    for row in b.rows.iter().skip(nodes + 1).filter(|row| row.kind == Kind::Var) {
         assert!(own.get(row.payload as usize) != Some(&false), "a reference of the copy to a variable its original binds");
     }
     assert_eq!(given.iter().filter(|given| matches!(given, Released::Function(_))).count(), of(&copy_rows, Kind::Fun));
@@ -79,7 +86,7 @@ fn walked(a: &JsArena, block: &[Stmt]) -> Result<u64> {
     let allocator = oxc_allocator::Allocator::default();
     let (mut b, mut names, mut facts) = (Builder::new(&allocator), Names::default(), Facts::default());
     let mut build =
-        Build { b: &mut b, a, names: &mut names, facts: &mut facts, spans: None, chain: Vec::new(), values: Vec::new() };
+        Build { b: &mut b, a, names: &mut names, facts: &mut facts, locations: None, chain: Vec::new(), values: Vec::new() };
     build.block(block)?;
     assert!(build.chain.is_empty() && build.values.is_empty());
     Ok(b.steps)
@@ -209,7 +216,6 @@ mod block_tests {
             name: "Inline".into(),
             num_nonconst: 1,
             fields: vec![("gone".into(), true), ("kept".into(), false)],
-            logical_field_count: None,
             mutable_flag: crate::parser::ast::MutableFlag::Immutable,
             runtime: Box::new(runtime),
         }))
@@ -811,10 +817,11 @@ mod one_tree {
     use super::*;
     use crate::ident::{Ident, IdentFlags};
     use crate::js_ir::arena::*;
-    use oxc_span::GetSpanMut;
     use crate::js_ir::op::{BigIntLit, FloatLit, MutableFlag, Property, UsedStats};
     use crate::js_ir::{CallInfo, CallKind, ForDirection, JsRawInfo, RecordRestField};
     use crate::lambda::{LamLoc, SwitchCaseTag, TagInfo};
+    use oxc_span::GetSpanMut;
+    use std::sync::Arc;
 
     /// The tree without a difference for 0, else with the difference of that
     /// number.
@@ -1120,8 +1127,65 @@ mod one_tree {
         let values = [false, true].map(|below| [None, Some(1), Some(1), Some(2)].map(|span| test(span, below)));
         for [none, one, other, two] in &values {
             for (x, y, same) in [(one, other, true), (none, one, false), (one, two, false)] {
-                assert_eq!(b.is_one_tree(&x.expr, &y.expr, &Printed { a: &a, facts: &facts, names: &names }), same);
+                assert_eq!(
+                    b.is_one_tree(
+                        &x.expr,
+                        &y.expr,
+                        &Printed {
+                            a: &a,
+                            facts: &facts,
+                            names: &names
+                        }
+                    ),
+                    same
+                );
             }
+        }
+    }
+
+    /// Two nodes are one only at one position.
+    #[test]
+    fn a_position_counts() {
+        use crate::{
+            intern::StrIdx,
+            lambda::LamLocTable,
+            location::{Location, Position},
+        };
+        let mut locations = LamLocTable::located(Arc::new(Default::default()));
+        let [first, second] = [0, 5].map(|at| {
+            locations.intern(Location::from_positions(
+                Position::new(StrIdx(0), 1, 0, at),
+                Position::new(StrIdx(0), 1, 0, at + 1),
+            ))
+        });
+        let allocator = oxc_allocator::Allocator::default();
+        let mut b = Builder::new(&allocator);
+        let (names, facts, a) = (Names::default(), Facts::default(), JsArena::new());
+        let [none, one, other, two] = [None, Some(first), Some(first), Some(second)].map(|loc| {
+            let mut value = b.reference(1, 0);
+            if let Some(loc) = loc {
+                b.locate(&mut value, loc);
+            }
+            value
+        });
+        for (x, y, same) in [
+            (&one, &other, true),
+            (&none, &one, false),
+            (&one, &two, false),
+            (&none, &none, true),
+        ] {
+            assert_eq!(
+                b.is_one_tree(
+                    &x.expr,
+                    &y.expr,
+                    &Printed {
+                        a: &a,
+                        facts: &facts,
+                        names: &names
+                    }
+                ),
+                same
+            );
         }
     }
 
@@ -1141,7 +1205,15 @@ mod one_tree {
             let [x, y] = chains.map(Option::unwrap);
             let (names, facts) = (Names::default(), Facts::default());
             let from = b.steps;
-            assert!(b.is_one_tree(&x.expr, &y.expr, &Printed { a: &JsArena::new(), facts: &facts, names: &names }));
+            assert!(b.is_one_tree(
+                &x.expr,
+                &y.expr,
+                &Printed {
+                    a: &JsArena::new(),
+                    facts: &facts,
+                    names: &names
+                }
+            ));
             b.steps - from
         };
         let run = move || assert_eq!([steps(1_000), steps(10_000)], [1_001, 10_001]);

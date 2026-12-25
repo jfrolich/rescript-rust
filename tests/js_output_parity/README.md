@@ -188,5 +188,30 @@ Current focused coverage:
   children, and spread props.
 - `called_function_literal.res`: a function literal called where it is written,
   as the action, the guard and the condition of a match.
+- `equal_cases_with_other_names.res`: cases that differ only in the name of a
+  variable, which are one case.
+- `tagged_blocks_of_one_name.res`: cases that match on two types whose
+  constructors have the same names and other tags, which are not one case.
 - `nullable_arguments.res`: `Null.toOption` and `Nullable.toOption` in the
   arguments of a function that is inlined.
+- `exceptions_with_other_records.res`: a match on exceptions whose inline
+  records have different numbers of labels.
+- `large_records_in_cases.res`: cases that build records of types with 20 or
+  more labels, which are one case only when the types have the same labels.
+- `large_records_inlined/`: the same with records that a function of another
+  module builds, which is inlined.
+- `callbacks_of_inlined_functions.res`: callbacks with helper functions of their
+  own, passed to functions that are inlined at their only call.
+- `unused_recursive_functions.res`: local functions that call only each other,
+  beside a recursive value.
+- `unused_values_in_callbacks.res`: values with an effect that nothing uses, and
+  the reads of records in them, in callbacks.
+- `unused_value_source_map/`: the source positions of such values.
+- `unused_value_calls.res`: such a value that calls a function used nowhere else,
+  in a function that is itself inlined.
+- `float_sums.res`: integer literals in sums of floats, folded as OCaml does.
+- `this_named_after_arguments.res`: `@this` functions in which an argument or a
+  local has the name that `this` was given.
+- `call_arity/`: calls with more or fewer arguments than the callee takes, which
+  only a cast can make, functions and functors that make one call, functors
+  applied in steps, and the arities of a recursive group that another module reads.

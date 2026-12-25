@@ -2,7 +2,7 @@
 use super::*;
 use crate::emit::row::{Kind, flag};
 use crate::js_ir::arena::FieldPos;
-use crate::lambda::lam_compat::FieldDbgInfo;
+use crate::lambda::lam_compat::{FieldDbgInfo, FieldRef};
 
 impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// P: compile_flat_make_field, tried before lowering operands. O(d + name
@@ -69,7 +69,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     }
 
     /// K: resolve_cmj_module_field_constant / compile_field_access.
-    /// O(record arity + discarded nodes + field-name bytes) for literal
+    /// O(log of the record's elements + discarded nodes + field-name bytes) for literal
     /// projection; otherwise O(field-name bytes) and one summary lookup.
     pub(super) fn primitive_field(&mut self, idx: i32, info: &FieldDbgInfo, target: B::E) -> B::E {
         if let FieldDbgInfo::Module { name } = info {
@@ -108,12 +108,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 return self.js.qualified(&mut self.arena, module, member);
             }
         }
-        let record = matches!(
-            info,
-            FieldDbgInfo::Record { .. }
-                | FieldDbgInfo::RecordInline { .. }
-                | FieldDbgInfo::RecordExtension { .. }
-        );
         match info {
             FieldDbgInfo::PolyVarTag => {
                 return self.js.poly_var(&mut self.arena, target, false);
@@ -123,12 +117,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             }
             _ => {}
         }
-        let target = match self.js.project(
-            &mut self.arena,
-            target,
-            if record { info.name() } else { None },
-            Some(idx),
-        ) {
+        let target = match self.js.project(&mut self.arena, target, info.field(idx)) {
             Ok(value) => return value,
             Err(target) => target,
         };
@@ -140,7 +129,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 self.arena.intern_text(&field)
             }
             FieldDbgInfo::Record { name }
-            | FieldDbgInfo::RecordInline { name }
+            | FieldDbgInfo::RecordInline { name, .. }
             | FieldDbgInfo::RecordExtension { name } => self.arena.intern_text(name),
             FieldDbgInfo::Extension | FieldDbgInfo::Variant | FieldDbgInfo::Cons => {
                 match (info, idx) {
@@ -162,7 +151,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         };
         field.clear();
         self.tail_name = field;
-        let position = FieldPos::new(Some(idx));
+        let position = FieldPos::of(info.field(idx));
         self.js
             .dot(&mut self.arena, target, property, position, false)
     }
@@ -171,8 +160,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// O(field-name bytes + discarded receiver nodes); constant shape checks.
     pub(super) fn primitive_set_field(
         &mut self,
-        idx: i32,
-        field: &str,
+        field: FieldRef<'_>,
         target: B::E,
         value: B::E,
     ) -> B::E {
@@ -184,12 +172,12 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             self.js.release(&mut self.arena, target);
             value
         } else {
-            let property = self.arena.intern_text(field);
+            let property = self.arena.intern_text(field.name.expect("a written field has a name"));
             let target = self.js.dot(
                 &mut self.arena,
                 target,
                 property,
-                FieldPos::new(Some(idx)),
+                FieldPos::of(field),
                 false,
             );
             self.js
@@ -203,6 +191,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lambda::lam_compat::ArmConstructor;
     use crate::lambda::{
         LamLoc, TagInfo,
         arena::LamArena,
@@ -242,7 +231,7 @@ mod tests {
         for info in [
             FieldDbgInfo::Record { name: field },
             FieldDbgInfo::Module { name: field },
-            FieldDbgInfo::RecordInline { name: field },
+            FieldDbgInfo::RecordInline { name: field, constructor: ArmConstructor::new("Pair") },
             FieldDbgInfo::RecordExtension { name: field },
             FieldDbgInfo::Tuple,
             FieldDbgInfo::Extension,
@@ -257,7 +246,7 @@ mod tests {
         use crate::lambda::lam_compat::SetFieldDbgInfo as S;
         for info in [
             S::RecordSet(field),
-            S::RecordInlineSet(field),
+            S::RecordInlineSet(field, ArmConstructor::new("Pair")),
             S::RecordExtensionSet(field),
         ] {
             primitives.push((P::Psetfield(1, info), 2));
@@ -477,7 +466,7 @@ mod tests {
             };
             let callee = a.var(f);
             let body = a.apply_raw(callee, &[argument], crate::lambda::ApInfo {
-                status: crate::lambda::ApplyStatus::InferFull, loc: LamLoc::NONE,
+                loc: LamLoc::NONE,
             });
             let function = a.function_(1, &[x], body, Default::default(), LamLoc::NONE);
             let end = a.var(f);

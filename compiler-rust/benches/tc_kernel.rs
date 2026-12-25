@@ -121,7 +121,7 @@ fn names(op: &str, index: usize, n: u64) {
         }
         // `find` of a name with no binding, in the inner of two layers.
         29 => {
-            let s = layered(2, 256);
+            let mut s = layered(2, 256);
             let key = value(&s, "b100");
             for _ in 0..n {
                 let found = s.find(black_box(key)).expect("a member");
@@ -130,7 +130,7 @@ fn names(op: &str, index: usize, n: u64) {
         }
         // `find` of a name in the third layer after missing two.
         30 => {
-            let s = layered(3, 256);
+            let mut s = layered(3, 256);
             let key = value(&s, "a100");
             for _ in 0..n {
                 let found = s.find(black_box(key)).expect("a member");

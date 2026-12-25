@@ -1,0 +1,1 @@
+- Pick the constructor or field of the expected type also when that type is known through a GADT match or an abbreviation for its parameter (`type id<'a> = 'a`). Valid programs were refused when a later type had the same name in it.

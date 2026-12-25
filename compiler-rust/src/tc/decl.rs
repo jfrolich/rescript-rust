@@ -16,23 +16,27 @@ use super::Declined;
 use super::Stop;
 use super::decl_checks::Checks;
 use super::decl_constraints::{Constraints, declared_instance};
-use super::decl_properties::{CONTRAVARIANT, COVARIANT, FULL, INJECTIVE, Properties, is_immediate};
+use super::decl_properties::{
+    CONTRAVARIANT, COVARIANT, Definition, FULL, INJECTIVE, Properties, Stated, is_immediate,
+    of_parameter,
+};
 use super::expand::{
     ABBREV, DATATYPE, ExpandMode, IMMEDIATE_TYPE, LOCAL, Manifest, PLAIN_PARAMS, PREDEF, TypeInfo,
 };
 use super::graph::{CONSTR, GENERIC, Graph, NONE, Node, TUPLE, Ty, VAR};
 use super::members::Members;
 use super::name_table::Name;
-use super::scope::{Binder, BinderKind, Key, Namespace, Scopes};
-use super::segment::{EXTENDED, ExtraDescriptor};
+use super::report::{read_deprecation, reads_a_reason};
+use super::scope::{Binder, BinderKind, Key, Namespace, Scopes, WarningKind};
+use super::segment::{EXTENDED, ExtraDescriptor, RowFieldKind};
 use super::template::Template;
 use super::unify::{Checker, Prefix};
 use super::walk::typetexp::{Annot, AnnotState};
 use crate::intern::StrIdx;
 use crate::parse_arena::{CoreTypeIdx, ParseArena};
 use crate::parser::ast::{
-    ConstructorArguments, ConstructorDeclaration, LabelDeclaration, MutableFlag, TypeDeclaration,
-    TypeKind,
+    ClosedFlag, ConstructorArguments, ConstructorDeclaration, CoreTypeDesc, LabelDeclaration,
+    MutableFlag, PrivateFlag, TypeDeclaration, TypeKind,
 };
 
 /// The exceptions every unit starts with (`common_initial_env`,
@@ -63,13 +67,12 @@ pub const PRIVATE: u8 = 1;
 /// `type_immediate`, after the fixpoint.
 pub const IMMEDIATE: u8 = 2;
 /// The declaration has a row variable (`is_fixed_type`,
-/// compiler/ml/typedecl.ml:122-136). No slice of R5a sets it.
+/// compiler/ml/typedecl.ml:122-136), or did: it is `t#row` now. Its type
+/// expands like a public one (`has_constr_row`, compiler/ml/env.ml:1038).
 pub const FIXED: u8 = 4;
 /// The declaration is the `t#row` type entered before a fixed
 /// declaration (compiler/ml/typedecl.ml:1490-1503); its `members` field
-/// is the type index of that declaration. Read by the kernel's
-/// `duplicate_type` once R6b builds fixed types (CHECKER_REWRITE 8.6,
-/// decision 135). No slice of R5a sets it.
+/// is the type index of that declaration.
 pub const ROW_OF: u8 = 8;
 /// The group is recursive and the declaration has no final row yet: its
 /// `TypeInfo` is the stub of `enter_type` (compiler/ml/typedecl.ml:67-103).
@@ -84,9 +87,6 @@ pub const RECORD_ARRAY: u8 = 32;
 
 /// [`MemberRow::flags`]: a mutable label.
 pub const MEMBER_MUTABLE: u32 = 1;
-/// A type of the member holds an opened row (CHECKER_REWRITE 8.6, decision 36). No
-/// slice of R5a sets it: rows decline.
-pub const MEMBER_OPEN_ROW: u32 = 2;
 /// The constructor states its result (`cd_res`, a GADT's):
 /// [`MemberRow::result`] is that type and not the declaration's over its parameters,
 /// and a variable of its arguments can be an existential. The predefined
@@ -174,15 +174,12 @@ impl MemberRow {
 
 /// Warning 30 (`Warnings.Duplicate_definitions`, compiler/ml/typedecl.ml:
 /// 1451, 1463): two declarations of one group have a constructor, or a
-/// label, of one name. A row, printed by nobody before the unit's end.
+/// label, of one name. What a
+/// row of `Scopes::warnings` with `WarningKind::DuplicateMember` names, whose
+/// place is the second member's (`pcd_loc`, `pld_loc`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct DeclWarning {
-    /// `Scopes::warnings.len()` when it was raised: its place among the
-    /// unit's warnings.
-    pub at: u32,
-    /// The second member's location (`pcd_loc`, `pld_loc`).
-    pub loc: u32,
     /// The member's name.
     pub name: Name,
     /// The row of the declaration that had the name first.
@@ -363,6 +360,13 @@ pub struct Decls {
     /// and the number of its declarations.
     pub group: u32,
     pub group_len: u32,
+    /// The type index of the first `t#row` of that group, which come before it:
+    /// `group` when it has none. (R6b)
+    pub group_rows: u32,
+    /// How many `t#row` the unit has. (R6b)
+    pub row_types: u32,
+    /// Scratch of `enter_row_types`: the text of a name. (R6b)
+    row_name: String,
     /// The binder of the first declaration of that group; the others
     /// follow it.
     pub group_binder: u32,
@@ -512,9 +516,7 @@ impl Decls {
         // A use declines until exceptions are built. (R5b-6)
         for name in PREDEFINED_EXCEPTIONS {
             let key = Key::new(scopes.names.intern(name), Namespace::Constructor);
-            let binder = scopes
-                .binders
-                .push(key, NONE, NONE, BinderKind::Extension);
+            let binder = scopes.binders.push(key, NONE, NONE, BinderKind::Extension);
             scopes.bind(binder);
         }
         st.underscore = scopes.names.intern("_").0;
@@ -617,6 +619,9 @@ impl Decls {
             stubs,
             group,
             group_len,
+            group_rows,
+            row_types,
+            row_name: _,
             group_binder,
             warnings,
             first_constructor: _,
@@ -639,6 +644,8 @@ impl Decls {
         stubs.clear();
         *group = 0;
         *group_len = 0;
+        *group_rows = 0;
+        *row_types = 0;
         *group_binder = 0;
         warnings.clear();
         checks.reset();
@@ -773,6 +780,7 @@ impl Decls {
     ) -> Result<(), Stop> {
         annot.c.g.begin_def();
         annot.c.types.open_group = recursive;
+        self.enter_row_types(annot, group);
         self.group = annot.c.types.rows.len() as u32;
         self.group_len = group.len() as u32;
         self.group_binder = annot.scopes.binders.len();
@@ -812,6 +820,9 @@ impl Decls {
             let marked = match is_immediate(annot.arena, &declaration.ptype_attributes) {
                 true => MARKED_IMMEDIATE,
                 false => 0,
+            } | match is_fixed(annot.arena, declaration) {
+                true => PRIVATE | FIXED,
+                false => 0,
             };
             self.rows.push(DeclRow {
                 kind: ABSTRACT,
@@ -831,10 +842,135 @@ impl Decls {
                 declaration.ptype_loc.0,
                 BinderKind::Type,
             );
+            read_deprecation(
+                annot.arena,
+                annot.scopes,
+                binder,
+                &declaration.ptype_attributes,
+            )?;
             if recursive {
                 bind_declaration(annot.arena, annot.scopes, binder);
             }
         }
+        Ok(())
+    }
+
+    /// The abstract types `t#row` of the fixed declarations of a group, before its
+    /// own rows (compiler/ml/typedecl.ml:1488-1503): parameters and their written
+    /// variances of `t`, which for an abstract type are its variances. They are no
+    /// part of the group: a program cannot write the name, so their binder, which
+    /// gives the identifier in the publication, is never in scope, and nothing of
+    /// theirs is checked again. `Decls::group_rows` is the first,
+    /// or the group itself. 1 step a declaration, and 1 a parameter of a fixed
+    /// one. (R6b)
+    fn enter_row_types(&mut self, annot: &mut Annot<'_>, group: &[TypeDeclaration]) {
+        self.group_rows = annot.c.types.rows.len() as u32;
+        let count = group.iter().filter(|each| is_fixed(annot.arena, each)).count() as u32;
+        if count == 0 {
+            return;
+        }
+        self.row_types += count;
+        self.rows.resize(self.group_rows as usize, NO_DECL);
+        for (owner, declaration) in (self.group_rows + count..).zip(group) {
+            #[cfg(test)]
+            super::steps::tick();
+            if is_fixed(annot.arena, declaration) {
+                let name = annot.arena.get_string(declaration.ptype_name.txt);
+                self.row_name.clear();
+                self.row_name.push_str(name);
+                self.row_name.push_str("#row");
+                let name = annot.scopes.names.intern(&self.row_name);
+                let arity = declaration.ptype_params.len() as u16;
+                let types = &mut annot.c.types;
+                let at = types.rows.len();
+                types.rows.push(TypeInfo {
+                    manifest: NONE,
+                    scope: 0,
+                    newtype: NONE,
+                    arity,
+                    flags: LOCAL,
+                    reserved: PLAIN_PARAMS,
+                });
+                types.variances.resize(at, NONE);
+                types.variances.push(types.occurs.len() as u32);
+                types.injective_bits.resize(at + 1, 0);
+                for &(_, written) in &declaration.ptype_params {
+                    #[cfg(test)]
+                    super::steps::tick();
+                    types.occurs.push(of_parameter(
+                        0,
+                        Stated {
+                            written,
+                            definition: Definition::None,
+                            variable: true,
+                            private: true,
+                        },
+                    ));
+                }
+                self.rows.push(DeclRow {
+                    kind: ABSTRACT,
+                    flags: PRIVATE | ROW_OF,
+                    arity,
+                    params: NONE,
+                    manifest: Ty(NONE),
+                    members: owner,
+                    member_len: 0,
+                    name,
+                    loc: declaration.ptype_loc.0,
+                });
+                let key = Key::new(name, Namespace::Type);
+                let binders = &mut annot.scopes.binders;
+                let binder = binders.push(key, at as u32, declaration.ptype_loc.0, BinderKind::Type);
+                self.uses.bound(at as u32, binder, binders.len());
+            }
+        }
+    }
+
+    /// `set_fixed_row` (compiler/ml/typedecl.ml:139-158): the row of the manifest is
+    /// fixed and ends in `t#row<params>`, no longer in a variable. A row without a
+    /// variable is `Bad_fixed_type`. `private [..]` is written with the row, so the
+    /// expanded node is the annotation's own. O(tags or fields). (R6b)
+    fn set_fixed_row(&mut self, c: &mut Checker, type_index: u32) -> Result<(), Stop> {
+        let owned = self.rows[self.group_rows as usize..self.group as usize]
+            .iter()
+            .position(|row| row.members == type_index);
+        let row_type = self.group_rows + owned.expect("a fixed type has a row type") as u32;
+        let row = self.rows[type_index as usize];
+        let head = c.expand_head(row.manifest, ExpandMode::Safe).map_err(|_clash| Stop::Error)?;
+        let head = c.g.repr(head);
+        let node = c.g.nodes[head.0 as usize];
+        let end = c.row_rest(head).ok_or(Stop::Error)?;
+        if c.is_variant(node) {
+            let mut settled = true;
+            let read = c.read_row(node, |_, field| {
+                settled &= !matches!(field.kind, RowFieldKind::Either { .. });
+            });
+            if settled && read.is_some_and(|(closed, _)| closed) {
+                return Err(Stop::Error);
+            }
+            // The flag of a chain of rows is the last one's (`row_repr`).
+            let mut last = node;
+            loop {
+                let ExtraDescriptor::Variant(at) = c.extras.descriptors[last.a as usize] else {
+                    unreachable!("a variant");
+                };
+                let below = c.g.lists[(last.b + c.extras.variants[at as usize].more) as usize];
+                let below = c.g.repr(below);
+                if below == end {
+                    c.extras.variants[at as usize].fixed = true;
+                    break;
+                }
+                last = c.g.nodes[below.0 as usize];
+            }
+        }
+        let variable = c.g.nodes[end.0 as usize];
+        if variable.tag() != VAR {
+            return Err(Stop::Error);
+        }
+        let params = row.params as usize..row.params as usize + usize::from(row.arity);
+        let own = own_type(&mut c.g, row_type, &self.params[params]);
+        c.g.nodes[own.0 as usize].level = variable.level;
+        c.g.link(end, own);
         Ok(())
     }
 
@@ -954,7 +1090,9 @@ impl Decls {
             TypeKind::Ptype_abstract | TypeKind::Ptype_open => {}
         }
         if let Some(root) = declaration.ptype_manifest {
-            self.rows[type_index as usize].manifest = annot.transl_simple_type(root, true)?;
+            // `no_row` (732-738): a fixed type may leave its row open.
+            let fixed = self.rows[type_index as usize].flags & FIXED != 0;
+            self.rows[type_index as usize].manifest = annot.transl_simple_type(root, !fixed)?;
         }
         for at in 0..self.written.len() {
             #[cfg(test)]
@@ -965,6 +1103,9 @@ impl Decls {
             }
         }
         annot.c.g.end_def();
+        if self.rows[type_index as usize].flags & FIXED != 0 {
+            self.set_fixed_row(annot.c, type_index)?;
+        }
         let manifest = self.rows[type_index as usize].manifest;
         if recursive && manifest.0 != NONE && self.cyclic_abbrev(annot.c, type_index, manifest) {
             return Err(Stop::Error);
@@ -1006,7 +1147,11 @@ impl Decls {
                 MutableFlag::Immutable => 0,
             };
             let types = (self.types.len() + at) as u32;
-            let optional = if label.pld_optional { MEMBER_OPTIONAL } else { 0 };
+            let optional = if label.pld_optional {
+                MEMBER_OPTIONAL
+            } else {
+                0
+            };
             let flags = mutable | optional | 1 << MEMBER_ARGS_SHIFT;
             self.member(annot, label.pld_name.txt, types, flags)?;
             array = array && is_position(annot.arena.get_string(label.pld_name.txt), at);
@@ -1058,6 +1203,9 @@ impl Decls {
             let mut flags = len << MEMBER_ARGS_SHIFT;
             for (name, _) in &constructor.pcd_attributes {
                 flags |= super::foreign::attribute_flag(annot.arena.get_string(name.txt));
+            }
+            if flags & MEMBER_WARNS != 0 && !reads_a_reason(annot.arena, constructor)? {
+                flags &= !MEMBER_WARNS;
             }
             self.member(annot, constructor.pcd_name.txt, types, flags)?;
             types += len;
@@ -1134,7 +1282,7 @@ impl Decls {
     ///
     /// Cost: 2 steps a member: one to look and write, one to empty the
     /// table, by the group's own members. (R5a-4, R5a-5)
-    pub fn duplicates(&mut self, scopes: &Scopes, group: &[TypeDeclaration]) {
+    pub fn duplicates(&mut self, scopes: &mut Scopes, group: &[TypeDeclaration]) {
         for (index, declaration) in group.iter().enumerate() {
             let type_index = self.group + index as u32;
             let row = self.rows[type_index as usize];
@@ -1162,9 +1310,9 @@ impl Decls {
                     TypeKind::Ptype_variant(constructors) => (constructors[at].pcd_loc, type_index),
                     TypeKind::Ptype_abstract | TypeKind::Ptype_open => continue,
                 };
+                let warning = self.warnings.len() as u32;
+                scopes.warn(WarningKind::DuplicateMember, loc.0, warning, 0);
                 self.warnings.push(DeclWarning {
-                    at: scopes.warnings.len() as u32,
-                    loc: loc.0,
                     name: member.name,
                     first,
                     second,
@@ -1403,6 +1551,32 @@ impl Decls {
     }
 }
 
+/// `is_fixed_type` (compiler/ml/typedecl.ml:122-136): a private abbreviation
+/// whose row is open as it is written. O(aliases around it).
+pub fn is_fixed(arena: &ParseArena, declaration: &TypeDeclaration) -> bool {
+    declaration.ptype_private == PrivateFlag::Private
+        && declaration.ptype_kind == TypeKind::Ptype_abstract
+        && declaration
+            .ptype_manifest
+            .is_some_and(|root| has_row_variable(arena, root))
+}
+
+/// `has_row_var` of `is_fixed_type` (compiler/ml/typedecl.ml:123-131):
+/// below its aliases the type is an open object, an open variant, or a
+/// variant with a lower bound. O(aliases), a loop.
+fn has_row_variable(arena: &ParseArena, mut root: CoreTypeIdx) -> bool {
+    loop {
+        match &arena.get_core_type(root).ptyp_desc {
+            CoreTypeDesc::Ptyp_alias(alias) => root = alias.0,
+            CoreTypeDesc::Ptyp_object(object) => return object.1 == ClosedFlag::Open,
+            CoreTypeDesc::Ptyp_variant(variant) => {
+                return variant.1 == ClosedFlag::Open || variant.2.is_some();
+            }
+            _ => return false,
+        }
+    }
+}
+
 /// O(1): a variable without a name at the current level (`newvar ()`),
 /// whose serial is its index.
 pub(super) fn variable(g: &mut Graph) -> Ty {
@@ -1604,7 +1778,7 @@ pub(super) fn shape_of_params(c: &mut Checker, params: &[Ty]) -> (bool, Option<u
 /// `check_usage`, compiler/ml/env.ml:1774-1788): not for a ghost location,
 /// and not for a name that starts with `_` or `#`. Whether warning 34 is on
 /// is the reporter's to ask (R5c). O(1), 1 step.
-fn bind_declaration(arena: &ParseArena, scopes: &mut Scopes, binder: Binder) {
+pub(super) fn bind_declaration(arena: &ParseArena, scopes: &mut Scopes, binder: Binder) {
     scopes.bind(binder);
     let at = binder.0 as usize;
     let name = scopes.names.text(Key(scopes.binders.key[at]).name());
@@ -1623,7 +1797,7 @@ mod tests {
     fn sizes() {
         assert_eq!(std::mem::size_of::<DeclRow>(), 28);
         assert_eq!(std::mem::size_of::<MemberRow>(), 16);
-        assert_eq!(std::mem::size_of::<DeclWarning>(), 20);
+        assert_eq!(std::mem::size_of::<DeclWarning>(), 12);
         assert_eq!(std::mem::size_of::<DeclError>(), 20);
     }
 
