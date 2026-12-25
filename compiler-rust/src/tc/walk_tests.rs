@@ -1467,6 +1467,16 @@ fn the_walk_is_linear() {
         60,
     );
     linear(
+        "names of a let pattern nobody uses",
+        |n| format!("let f = t => {{let ({}z) = t; 1}}", lines(n, &|at| format!("x{at}, "))),
+        60,
+    );
+    linear(
+        "names of a let pattern, the last used",
+        |n| format!("let f = t => {{let ({}z) = t; z}}", lines(n, &|at| format!("x{at}, "))),
+        60,
+    );
+    linear(
         "nested braces",
         |n| format!("let a = {}1{}", "{".repeat(n), "}".repeat(n)),
         10,

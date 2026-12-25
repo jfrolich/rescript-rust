@@ -146,29 +146,30 @@ impl Scopes {
         }
     }
 
-    /// Whether another variable of the pattern of `binder`, a [`LOCAL_VALUE`], is
-    /// used. Asked at the end of the unit of one that is not: a binary search and
-    /// O(the variables of the pattern).
-    fn is_beside_a_used_one(&self, binder: Binder) -> bool {
-        let at = binder.0;
-        let after = self.local_patterns.partition_point(|row| row.0 <= at);
-        // The rows do not overlap: a pattern is typed at once.
-        let Some(&(first, last)) = self.local_patterns[..after].last() else {
-            return false;
-        };
-        at <= last
-            && (first as usize..=last as usize).any(|other| {
+    /// At the end of the unit, when every use is known: leaves the rows of
+    /// `Scopes::local_patterns` of which a variable is used (`some_used`,
+    /// compiler/ml/typecore.ml:5018-5051). 1 step a variable, to the first used of
+    /// each pattern, whatever number of them is unused.
+    pub(super) fn keep_used_patterns(&mut self) {
+        let binders = &self.binders;
+        self.local_patterns.retain(|&(first, last)| {
+            (first as usize..=last as usize).any(|at| {
                 #[cfg(test)]
                 super::steps::tick();
-                self.binders.kind[other] == BinderKind::Let && self.binders.used[other] & USED != 0
+                binders.kind[at] == BinderKind::Let && binders.used[at] & USED != 0
             })
+        });
     }
 
-    /// The number of a [`LOCAL_VALUE`] that nobody uses.
+    /// The number of a [`LOCAL_VALUE`] that nobody uses, after
+    /// [`Scopes::keep_used_patterns`]: a binary search.
     pub(super) fn unused_local(&self, binder: Binder) -> u8 {
-        match self.is_beside_a_used_one(binder) {
-            true => 27,
-            false => 26,
+        let at = binder.0;
+        // The rows do not overlap: a pattern is typed at once.
+        let after = self.local_patterns.partition_point(|row| row.0 <= at);
+        match self.local_patterns[..after].last() {
+            Some(&(_, last)) if at <= last => 27,
+            _ => 26,
         }
     }
 
