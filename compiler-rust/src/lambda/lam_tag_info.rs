@@ -280,8 +280,14 @@ impl TagInfo {
     ///
     /// Cost: one compare of names, and for a sparse record O(log of its
     /// elements). Only when the field at the position has another name, or is
-    /// not written, that of `ArmConstructor::is` and one compare per element of the block: the reads of one
-    /// block can cost its size each.
+    /// not written, that of `ArmConstructor::is` and one compare per element of
+    /// the block. So the reads of one literal are quadratic in its size when it
+    /// is coerced to a type with another field order, and only then. Measured
+    /// for a whole compilation that reads every field, in millions of
+    /// instructions, same order, reversed order and OCaml: 100 fields 106, 107,
+    /// 92; 1,000 fields 307, 364, 730; 2,000 fields 614, 772, 1,596; 5,000
+    /// fields 2,568, 3,839, 5,058. An index by name would cost every record type
+    /// for literals nobody writes.
     pub fn field_at(&self, field: FieldRef<'_>, len: usize) -> FieldAt {
         let at = self.element_at(field.position, len);
         let Some(name) = field.name else { return at };
