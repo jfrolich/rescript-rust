@@ -689,6 +689,8 @@ impl AliasPrefixRewrites {
         rewrites
     }
 
+    /// Every rewrite, by flattened name.
+    #[cfg(test)]
     fn to_hash_map(&self) -> HashMap<String, Path> {
         let mut rewrites = self.base.clone_map();
         rewrites.extend(self.local.iter().map(|(key, path)| (key.to_string(), *path)));
@@ -1782,32 +1784,6 @@ impl PersistentEnv {
                 );
                 (pps, comparison.expect("checked publication"))
             })
-    }
-
-    /// Extract all currently-cached modules as portable structs, plus the full
-    /// alias-rewrite table. Used by the playground to hydrate the shared
-    /// registry after a compile so subsequent compiles can reuse the typed
-    /// stdlib instead of re-loading every dependency from source.
-    pub fn extract_all_cached_modules(
-        &self,
-        ctx: &TypeContext,
-        arena: Option<&crate::parse_arena::ParseArena>,
-    ) -> (HashMap<String, PortablePersStruct>, HashMap<String, Path>) {
-        let portables: HashMap<String, PortablePersStruct> = self
-            .cache
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(|(name, opt)| {
-                opt.as_ref().map(|ps| {
-                    (
-                        name.clone(),
-                        portable_types::serialize_pers_struct(ps, ctx, arena),
-                    )
-                })
-            })
-            .collect();
-        (portables, self.view.alias_prefix_rewrites.to_hash_map())
     }
 
     /// Set the load path (list of directories to search for .cmi files).

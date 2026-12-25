@@ -149,8 +149,7 @@ mod tests {
     use crate::ident::UNIT_STAMP_OFFSET;
 
     /// A unit typed from its source is no published one: an item it copied from
-    /// another unit and one of its own come out with two stamps, by both roads
-    /// that freeze a unit the environment loaded.
+    /// another unit and one of its own come out with two stamps.
     #[test]
     fn a_unit_typed_from_its_source_gets_published_stamps() {
         let options = CompilerOptions {
@@ -178,7 +177,7 @@ mod tests {
             (ctx, env)
         };
         let mut loaded = AHashMap::default();
-        let bridge = EnvUnits {
+        let segment = EnvUnits {
             make,
             loaded: &mut loaded,
             env: None,
@@ -187,25 +186,17 @@ mod tests {
         .segment("P")
         .expect("the unit is loaded and converted");
 
-        let (ctx, mut env) = make();
-        env.find_pers_struct("P", &ctx).expect("loaded");
-        let (mut cached, _) = env.extract_all_cached_modules(&ctx, None);
-        let cached = Arc::new(cached.remove("P").expect("the unit is in the cache"));
-        let cached = published_segment(&cached, &ctx).unwrap();
-
-        for segment in [bridge, cached] {
-            let mut binders: Vec<(i32, &str)> = (segment.signature.identifiers.iter())
-                .filter(|row| row.stamp > crate::types::predef::PREDEF_STAMP_BARRIER)
-                .map(|row| (row.stamp, segment.text(row.name)))
-                .collect();
-            binders.sort_unstable();
-            binders.dedup();
-            let names = ["a", "b", "c", "d", "p", "q", "r", "s", "t"];
-            let mut found: Vec<&str> = binders.iter().map(|binder| binder.1).collect();
-            found.sort_unstable();
-            assert!(names.iter().all(|name| found.contains(name)), "{binders:?}");
-            assert!(binders.iter().all(|binder| binder.0 < UNIT_STAMP_OFFSET), "{binders:?}");
-            assert!(binders.windows(2).all(|pair| pair[0].0 != pair[1].0), "{binders:?}");
-        }
+        let mut binders: Vec<(i32, &str)> = (segment.signature.identifiers.iter())
+            .filter(|row| row.stamp > crate::types::predef::PREDEF_STAMP_BARRIER)
+            .map(|row| (row.stamp, segment.text(row.name)))
+            .collect();
+        binders.sort_unstable();
+        binders.dedup();
+        let names = ["a", "b", "c", "d", "p", "q", "r", "s", "t"];
+        let mut found: Vec<&str> = binders.iter().map(|binder| binder.1).collect();
+        found.sort_unstable();
+        assert!(names.iter().all(|name| found.contains(name)), "{binders:?}");
+        assert!(binders.iter().all(|binder| binder.0 < UNIT_STAMP_OFFSET), "{binders:?}");
+        assert!(binders.windows(2).all(|pair| pair[0].0 != pair[1].0), "{binders:?}");
     }
 }
