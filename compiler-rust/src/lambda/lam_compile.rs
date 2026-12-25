@@ -939,6 +939,17 @@ impl LambdaCompiler {
             .max(crate::ident::Ident::current_local_stamp());
         self.id_gen.set_current_stamp(js_lowering_start_stamp);
         crate::ident::Ident::set_current_time(js_lowering_start_stamp);
+        crate::bir::shadow_oxc::once_more(&a, root, crate::bir::lower::Options {
+            locations: None,
+            resolver: self.module_path_resolver.as_ref(),
+            cross_module_inline: self.cross_module_inline,
+            check_div_by_zero: self.check_div_by_zero,
+            jsx_preserve: self.jsx_preserve,
+            registered: &self.asked.log,
+            ident_tbl: Some(&self.ident_tbl),
+            mentioned: Some(&possible_required_modules),
+            ..Default::default()
+        });
         let candidate = if CHECK {
             Some(crate::bir::shadow::prepare_lower(&a, root, crate::bir::lower::Options {
                 locations: self.source_map_enabled.then_some(&mut self.lam_locs),

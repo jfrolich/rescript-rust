@@ -29,6 +29,19 @@ pub(crate) fn run(arena: &LamArena, root: Lam, options: Options<'_>) -> Option<O
     Some(outcome(arena, root, options, None))
 }
 
+/// Measurement only: one call per unit that is given up, seen in the profile.
+#[inline(never)]
+pub(crate) fn mark_given_up() {
+    std::hint::black_box(4097u32);
+}
+
+/// Measurement only, never merged: one more unit on the new road, dropped.
+pub(crate) fn once_more(arena: &LamArena, root: Lam, options: Options<'_>) {
+    if std::hint::black_box(outcome(arena, root, options, None)).is_err() {
+        mark_given_up();
+    }
+}
+
 /// The text of the unit `root`, or why there is none, a panic included.
 fn outcome(arena: &LamArena, root: Lam, options: Options<'_>, source_map: Option<&crate::emit::sourcemap::Options<'_>>) -> Outcome {
     let options_resolver = options.resolver;
