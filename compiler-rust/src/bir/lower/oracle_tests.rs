@@ -637,6 +637,31 @@ fn application_width_and_nested_calls_have_linear_step_counts() {
     }
 }
 
+/// `f(null)(null)..`: the arity of each callee is asked for, and the one inside it
+/// was found before. Without that the steps grow with the square of the depth.
+#[test]
+fn the_arity_of_a_callee_that_is_a_call_is_found_once() {
+    use crate::lambda::{ApInfo, LamLoc};
+    for calls in [1_000, 10_000] {
+        let mut source = LamArena::new();
+        let mut root = source.var(Ident::new("f", 1, IdentFlags::NONE));
+        for _ in 0..calls {
+            let arg = source.const_(C::JsNull);
+            root = source.apply_raw(root, &[arg], ApInfo { loc: LamLoc::NONE });
+        }
+        let input = bridge::import_lambda(&source, root).unwrap();
+        let root = input.root;
+        let mut state = State::new(input);
+        let steps = crate::tc::steps::scope(|| {
+            let probed = state.probe(Cx::value(), root).unwrap();
+            state.complete(Cx::value(), probed);
+        });
+        // Every callee but the first is a call: itself, and what it leaves of its own
+        // callee, which the first of them reads.
+        assert!((calls..=4 * calls).contains(&steps), "{calls} calls, {steps} steps");
+    }
+}
+
 #[test]
 fn method_receiver_is_held_without_detaching_method() {
     use crate::lambda::{ApInfo, LamLoc, lam_primitive::Primitive};
@@ -1989,7 +2014,7 @@ fn compared_names(arena: LamArena, root: Lam, resolver: Option<&crate::js_ir::Mo
         .collect();
     let modules: Vec<Ident> = bir.pools.j_modules.iter().map(|module| module.id).collect();
     let free = names::free_lists(&crate::bir::j::rows::Rows::default(), bir, &lowered.program.idents);
-    let exported = bridge_j::export_lowered(&lowered.program).expect("lowered program exports").program;
+    let bridge_j::Exported { program: exported, qualified } = bridge_j::export_lowered(&lowered.program).expect("lowered program exports");
     let mut program = LambdaCompiler::bir_coerced_program(
         exported.program.arena,
         exported.program.block,
@@ -1997,6 +2022,8 @@ fn compared_names(arena: LamArena, root: Lam, resolver: Option<&crate::js_ir::Mo
         lowered.coerced.reservations.clone(),
     );
     program.modules = lowered.modules.iter().map(|import| bir.pools.j_modules[import.index()].clone()).collect();
+    // The pass runs on qualified references, as in check mode.
+    bridge_j::qualify(&mut program, &qualified);
     let stats = match crate::emit::compare_with_pass(&lowered.printed, &idents, &modules, &free, &program, resolver, jsx_preserve) {
         Ok(stats) => stats,
         Err(reason) => {

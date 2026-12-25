@@ -1,0 +1,1 @@
+- `module Q = P.N.Al` in a functor is no longer undefined when its parameter `P` declares `N` as an alias.
