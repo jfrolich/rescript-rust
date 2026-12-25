@@ -4,9 +4,8 @@ The default backend remains `Legacy`. Set `RESCRIPT_BACKEND=check` to import
 lowered Lambda into Bir, validate it, export it with raw Lambda constructors,
 and compare the existing `sexp_lambda` dumps. Differences are errors naming
 the unit, stage and first differing line. `Unsupported` leaves the legacy path
-in use. `RESCRIPT_BACKEND=new` currently exercises the same bridge check:
-replacement lowering does not exist in this stage. Neither opt-in mode changes
-which JavaScript is emitted. Unknown environment values select `Legacy`.
+in use. Check mode does not change which JavaScript is emitted. Any other value
+ends the process with a message.
 `CompilerOptions.backend` can also select a mode directly.
 
 Set `RESCRIPT_BACKEND_STATS` to a fresh **directory** to collect JSON reports,

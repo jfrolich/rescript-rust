@@ -11980,7 +11980,6 @@ the two judges finds a reason, and in what order, is in 10.19.
 | `AliasedLocalType` | a type of this unit through an alias of a module of this unit | R6d |
 | `RecordAttribute` | `@as("name")` on a field | R6e |
 | `RuntimeAnnotation` | `@notUndefined`, `@instanceOf`, `@typeOf`, `@module` or `@scope` on a type | R6e |
-| `FfiExternal` | an external the resolver does not leave as written (decision 11): `@val`, `@module`, `@send`, `@get`, `@new` and the other external attributes; a primitive name that does not start with `%`, `#` or `?` (`external f: int => int = "f"`); the inline-constant primitive | R6e |
 | `DerivedItem` | a derived item (3.9) | R6g |
 
 ### 10.6 The oracles
@@ -14225,7 +14224,7 @@ call. The numbers follow 10.17's.
 
     | Found by | Reasons | Why there |
     |---|---|---|
-    | scan, by the kind of the item | `Expression`, `Module`, `RecursiveModule`, `ModuleType`, `Open`, `Include`, `Exception`, `ExtensionItem`, `DerivedItem`, `WarningAttribute`, `FfiExternal` | the tree says it |
+    | scan, by the kind of the item | `Expression`, `Module`, `RecursiveModule`, `ModuleType`, `Open`, `Include`, `Exception`, `ExtensionItem`, `DerivedItem`, `WarningAttribute` | the tree says it |
     | scan, in a declaration | `RecordAttribute`, `RuntimeAnnotation`, `WarningAttribute`, `Unboxed`, `VariantRuntime`, `Arity`, `Reexport`, `PrivateRow`, `PrivateType`, `ExtensibleType` (`type t += A` is an item), `RecordSpread`, `VariantSpread`, `InlineRecord`, `GadtConstructor` | the declaration's own fields say it |
     | scan, last | `Interface` | a fact of the unit |
     | walk, in an annotation | `ObjectType`, `PolyVariantType`, `PolyType`, `PackageType`, `ExtensionType`, `WarningAttribute` | the scan would walk every annotation a second time |
@@ -16354,7 +16353,7 @@ nodes by address where I read it; the JavaScript of step B is the test.
 
 ### 10.25 R6e as designed: externals, runtime representations, coercions of declared types
 
-Decisions are numbered from 180. Nothing here is built and no figure is measured. "Program" means
+Decisions are numbered from 180. Built: externals (180 to 184). No figure is measured. "Program" means
 that a program was put to the OCaml compiler; every other rule is from reading.
 
 **Externals.** Where the FFI is decided:
@@ -16377,7 +16376,8 @@ that a program was put to the OCaml compiler; every other rule is from reading.
 182. **An external with a relative path is exported as a value** (typemod.ml:1476, typedecl.ml:1982):
      its row has no primitive, in a structure and in an interface, and no rule of a primitive
      (`walk/rules.rs`) holds for it. In OCaml the later items see it through an `include`, whose
-     inclusion check marks it as used. The typed tree needs that `include`; R5c's bridge makes it.
+     inclusion check marks it as used. Its binder has a kind of its own, `RelativeExternal`: a `let` is
+     deprecated from outside its structure only, this inside it too. The typed tree needs that `include`; R5c's bridge makes it.
 183. **Its warnings are rows** `WarningKind::External`, whose texts are in `WalkState`. A unit without
      one allocates nothing for them.
 184. **`@obj` whose result is `_`** has an object type after the resolver, so it declines as `ObjectType`
@@ -16475,8 +16475,8 @@ inline record of a type with constraints on its parameters.
 
 ### 10.26 R6g as designed: derived items
 
-Replaces 6.10 where they differ. Decisions are numbered from 220. Nothing here is built and no figure is
-measured. The reference is `types/derived.rs`; what a plan is stands in DERIVED_CODECS.md. OCaml has no such
+Replaces 6.10 where they differ. Decisions are numbered from 220. The checker's part is
+built (`tc/derived.rs`); the driver's, the unit reads and the bridge (221, 231) wait for R5c. No cost is measured. The reference is `types/derived.rs`; what a plan is stands in DERIVED_CODECS.md. OCaml has no such
 item: its oracle is the general form, which is ordinary syntax.
 
 **The fallback.**
@@ -16520,19 +16520,18 @@ need no node are taken out of `enter_ident`; the others exist.
 | `Constructor` | `Scopes::find` for a plain name, `Walker::constructor` for a path; `construct_types` | not of the owner stated; another arity; a result of its own; private where it is built |
 | `Literal` | `pattern::literal`, one unification | |
 | `Equal` | two skeletons, one unification | |
-| `NotJsonIdentity` | the manifest of the declaration, then abbreviations without parameters, at most 64 | the two ends are one type (`same_type`); a parameter; the bound |
+| `NotJsonIdentity` | one expansion of the declaration, then the chains of manifests of the part and of the JSON type (`same_type`), without today's bound of 64: 1 step each, no write | the two ends are one type; the part or the JSON type has parameters |
 
 223. **Several candidates with warning 41 on** fall back, as today: only the general form says the warning.
-     A deprecated value declines as `WarningAttribute` until R5b-5 reports it.
+     Something deprecated is reported as in an expression, at the place of the obligation.
 224. **What is not there yet declines by itself** (R6e, 10.25): `@as` on a field, tags and `@unboxed` stop the
      DECLARATION, before the item; an FFI external stops where it is declared, or where another unit's value
      cannot be read; the untagged `JSON.t` of another unit is a variant row, and what a match needs of
      its layout is read by the lowering, not by an obligation. So this slice adds no reason. The units it opens
-     before R6e and R5b-5 are few, and the coverage says how many.
-225. **Attributes of a binding.** The derive puts `@warning("-32")` on some. It is opened as the set of R5b-5
-     (decision 115) around the obligations. Until that is there a plan's binding with it declines as
-     `WarningAttribute`, like any `let`. A binding of an item is not armed for warning 32, with or without it,
-     as today.
+     before R6e are few, and the coverage says how many.
+225. **Attributes of a binding.** The derive puts `@warning("-32")` on some and nothing else. They are not read: a
+     binding of an item is not armed for warning 32, with or without it, as today, and an obligation raises other
+     warnings only.
 
 **Skeletons.**
 
@@ -16602,6 +16601,27 @@ falls back, and what the unit then says is byte for byte what it says with plans
 declaration the derive accepts, with parameters, nested and foreign types; a codec missing, shadowed or of a wrong
 type; two items in a unit. Verdict, printed types, warnings and first error against today's checker, and the general
 form also against OCaml.
+
+**Shown.** 20,000 generated units over a library of the test (`tc/derived_tests.rs`), each from its plans and
+from its general form: no difference from today's checker in verdict or printed types. 14,418 hold by their
+plans and 1,324 have none. 3,100 fall back: 2,350 are refused by today's checker too, and 750 are right programs of
+four kinds, which may keep falling back: the result is right, only slower. They are a curried library, `Some` or `None`
+shadowed by a type of the unit, and an alias of the JSON type of another unit inside a container. A census of the
+application with today's checker, which has the same rule for each, counts 6,534 plans in 879 units and no failed
+obligation.
+
+**Open.** Each has an owner and a program that shows it.
+
+- *A match on the real, untagged JSON type.* Every body of a general form has one, and the new checker declines it as
+  `VariantRuntime`: `@spice type t = {x: int}` with plans off. The generated units use a tagged JSON type instead. R6g, right
+  after R6e step 4: the 20,000 again, with new seeds and the library as it is.
+- *`@warning("-32")` on the bindings of the general form.* The new checker declines a `let` with one as
+  `WarningAttribute`, so a unit with one item without a plan declines whole: `@spice type t<'a> = {v: 'a}`. The generated
+  units have it taken off. R6g, after R5b-5 part 2.
+- *Text and place of the error of a refused unit.* The generated units compare the verdict only: `type plain = {p: int}`,
+  then `@spice type t = array<plain>`. R6g, under `RESCRIPT_CHECKER=both`, once the driver takes units with derived items.
+- *A record with a spread*, `@spice type t = {...r, x: int}`: declines as `RecordSpread` in the scan of declarations. R6e
+  takes that away. Today's checker refuses its codec, so what is to come is a refusal.
 
 **Unsure.** (1) Whether a member of another unit found by a path has the spelling of the alias in the instance as
 today's checker prints it; the printed types decide. (2) Whether `Walker::label` and today's `label_access` agree when the

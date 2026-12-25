@@ -1135,7 +1135,7 @@ impl BeltPackage {
 fn alternate_backend_option() -> Option<&'static str> {
     if std::env::var("RESCRIPT_JS_PRINTER").as_deref() == Ok("oxc") {
         Some("RESCRIPT_JS_PRINTER=oxc is not supported")
-    } else if matches!(std::env::var("RESCRIPT_BACKEND").as_deref(), Ok("new" | "check")) {
+    } else if matches!(std::env::var("RESCRIPT_BACKEND").as_deref(), Ok("check")) {
         Some("RESCRIPT_BACKEND is not supported")
     } else { None }
 }
