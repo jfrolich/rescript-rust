@@ -1,20 +1,30 @@
 //! Tests of the bridge from a checked unit to today's lowering (R5c,
 //! CHECKER_REWRITE.md 10.24).
 
+use super::bridge::members::{Descriptions, external};
+use super::bridge::to_old::to_old;
 use super::bridge::types::Types;
+use super::decl::{MEMBER_ARGS_SHIFT, MEMBER_MUTABLE, MEMBER_OPTIONAL, NOT_LOCAL, RECORD};
 use super::decl_oracle::{
     Library, NewSide, parsed, todays_answer_opened, unit_of, without_positions,
 };
-use super::graph::{ARROW, CONSTR, Ty, VAR};
+use super::graph::{ARROW, CONSTR, NONE, Ty, VAR};
+use super::publication::publish_unit;
 use super::scope::Binder;
-use super::unit::{Opens, Unit};
+use super::unit::{Item, Opens, Unit};
 use super::walk_oracle::{self, Around, values_of};
 use super::{Stop, member_oracle, steps};
+use crate::cmi::persistent_env::{ModuleRegistry, PersistentEnv};
+use crate::cmi::portable_types::import_checker_publication;
 use crate::context::IdGenerator;
+use crate::ident::Ident;
+use crate::types::asttypes::MutableFlag;
 use crate::types::context::TypeContext;
-use crate::types::decl::{SignatureItem, ValueDescription, ValueKind};
+use crate::types::decl::{ConstructorKind, Signature, SignatureItem, ValueDescription, ValueKind};
 use crate::types::decl_loc::DeclLoc;
+use crate::types::env::{Env, initial_env};
 use crate::types::type_expr::{TypeDesc, TypeExprRef};
+use crate::types::typecore::TypeCheckContext;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -29,6 +39,16 @@ fn walked<T>(
     text: &str,
     read: impl FnOnce(&mut NewSide) -> T,
 ) -> Result<T, Stop> {
+    held(side, opens, text, |side, _| read(side))
+}
+
+/// [`walked`] for one that reads the unit too.
+fn held<T>(
+    side: &mut NewSide,
+    opens: &[String],
+    text: &str,
+    read: impl FnOnce(&mut NewSide, &Unit<'_>) -> T,
+) -> Result<T, Stop> {
     let (arena, structure) = parsed(text);
     let unit = Unit {
         opens: Opens {
@@ -38,7 +58,7 @@ fn walked<T>(
         ..unit_of(&arena, &structure)
     };
     let result = side.worker.walk(&unit, &mut side.units);
-    let result = result.map(|()| read(side));
+    let result = result.map(|()| read(side, &unit));
     side.worker.reset();
     result
 }
@@ -266,7 +286,7 @@ fn a_conversion_keeps_the_nodes() {
 }
 
 /// A type nobody asks for costs nothing: of a unit with `n` values only the one
-/// asked for is converted, and what is done before is one step a binder.
+/// asked for is converted, and nothing is done before but to fill two tables.
 #[test]
 fn a_type_that_is_not_asked_for_costs_nothing() {
     let mut side = Library::new(&[]).worker();
@@ -277,12 +297,10 @@ fn a_type_that_is_not_asked_for_costs_nothing() {
         let text = format!("{others}let last = x => (x, 1)");
         let steps = walked(&mut side, &[], &text, |side| {
             let (_, last) = *exported(side).last().expect("a value");
-            let scopes = &side.worker.scopes;
-            let binders = scopes.binders.kind.len() - scopes.frozen.binders as usize;
             let ctx = context();
             let mut types = None;
             let before = steps::scope(|| types = Some(Types::new(&mut side.worker, &ctx)));
-            assert_eq!(before, binders as u64);
+            assert_eq!(before, 0);
             steps::scope(|| {
                 types.expect("made").convert(last);
             })
@@ -375,6 +393,7 @@ fn a_conversion_is_linear() {
 fn converted_types_of_members_print_as_todays() {
     let library = Library::new(&[
         ("Shapes", &member_oracle::library()),
+        ("Thin", &member_oracle::thin()),
         ("Again", member_oracle::AGAIN),
     ]);
     let mut compared = 0;
@@ -386,4 +405,256 @@ fn converted_types_of_members_print_as_todays() {
     }
     println!("{compared} of 1500 compared");
     assert!(compared >= 150, "{compared}");
+}
+
+/// Give `read` the environment of decision 164 for the unit held: the units of
+/// `registry`, and the types of the unit as it publishes them.
+fn with_environment<T>(
+    side: &mut NewSide,
+    unit: &Unit<'_>,
+    registry: &ModuleRegistry,
+    read: impl FnOnce(&mut NewSide, &TypeContext, &Env, &Signature) -> T,
+) -> T {
+    let segment = publish_unit(&mut side.worker, unit, None);
+    let ctx = context();
+    let mut check = TypeCheckContext::new(&ctx, unit.arena);
+    check.set_persistent_env(PersistentEnv::from_registry(registry));
+    let pool = ctx.thread_store().shared_pool();
+    let mut published = to_old(&segment).into_pool(pool);
+    let signature = import_checker_publication(&mut published, unit.name, &ctx).expect("read");
+    let mut env = initial_env(&ctx);
+    for item in signature.iter() {
+        if let SignatureItem::SigType(ident, declaration, _) = item {
+            env.add_type(*ident, declaration.clone());
+        }
+    }
+    read(side, &ctx, &env, &signature)
+}
+
+/// A type whose members the unit held can use.
+struct Owner {
+    type_index: u32,
+    kind: u8,
+    /// Of another unit.
+    foreign: bool,
+    /// By position: the name and the flags, `None` for one no use has filled.
+    members: Vec<Option<(String, u32)>>,
+}
+
+fn owners(side: &NewSide) -> Vec<Owner> {
+    let worker = &side.worker;
+    let types = worker.c.types.rows.len() as u32;
+    let mut owners = Vec::new();
+    for type_index in 0..types {
+        let row = worker.decls.row_of(type_index);
+        let foreign = row.kind == NOT_LOCAL;
+        let (kind, first, len) = match foreign {
+            false => (row.kind, row.members, row.member_len),
+            true => match worker.decls.uses.runs.get(type_index as usize) {
+                Some(run) if run.first != NONE => (run.kind, run.first, run.len),
+                _ => continue,
+            },
+        };
+        let members = worker.decls.members[first as usize..][..len as usize].iter();
+        let members = members.map(|member| {
+            let filled = member.name.0 != NONE;
+            filled.then(|| {
+                let name = worker.scopes.names.text(member.name);
+                (name.to_string(), member.flags)
+            })
+        });
+        owners.push(Owner {
+            type_index,
+            kind,
+            foreign,
+            members: members.collect(),
+        });
+    }
+    owners
+}
+
+/// The description of each member of the unit held says what its row says. How
+/// many members of the unit and of others there were.
+fn compared_members(side: &mut NewSide, unit: &Unit<'_>, registry: &ModuleRegistry) -> [u32; 2] {
+    let owners = owners(side);
+    let count = side.worker.c.types.rows.len();
+    with_environment(side, unit, registry, |side, ctx, env, _| {
+        let mut types = Types::new(&mut side.worker, ctx);
+        let mut descriptions = Descriptions::new(ctx, env, count);
+        let mut compared = [0; 2];
+        for owner in owners {
+            let path = types.path(owner.type_index);
+            for (at, member) in owner.members.iter().enumerate() {
+                let position = at as u32;
+                let Some((name, flags)) = member else {
+                    continue;
+                };
+                compared[usize::from(owner.foreign)] += 1;
+                if owner.kind == RECORD {
+                    let label = descriptions.label(owner.type_index, path, position);
+                    assert_eq!(label.lbl_name.as_str(), name);
+                    assert_eq!(label.lbl_pos, at as i32);
+                    assert_eq!(label.lbl_optional, flags & MEMBER_OPTIONAL != 0);
+                    let mutable = label.lbl_mut == MutableFlag::Mutable;
+                    assert_eq!(mutable, flags & MEMBER_MUTABLE != 0);
+                    let all = ctx.label_family(label.lbl_all).expect("the labels");
+                    assert_eq!(all.len(), owner.members.len());
+                } else {
+                    let constructor = descriptions.constructor(owner.type_index, path, position);
+                    assert_eq!(&constructor.cstr_name, name);
+                    assert_eq!(constructor.cstr_arity as u32, flags >> MEMBER_ARGS_SHIFT);
+                    let ConstructorKind::Ordinary(reference) = constructor.cstr_kind else {
+                        panic!("an extension")
+                    };
+                    assert_eq!(reference.position, at);
+                }
+            }
+        }
+        compared
+    })
+}
+
+/// Of generated units with records, constructors, patterns and `switch`: the
+/// description of each member of a type of the unit, a predefined one and one of
+/// another unit.
+#[test]
+fn a_member_has_the_description_of_its_row() {
+    let library = Library::new(&[
+        ("Shapes", &member_oracle::library()),
+        ("Thin", &member_oracle::thin()),
+        ("Again", member_oracle::AGAIN),
+    ]);
+    let mut side = library.worker();
+    let mut compared = [0; 2];
+    for seed in 0..1_500 {
+        let case = member_oracle::generate(seed);
+        let opens = vec!["Shapes".to_string(); usize::from(case.opened)];
+        let unit = held(&mut side, &opens, &case.items.text(), |side, unit| {
+            compared_members(side, unit, &library.registry)
+        });
+        if let Ok([own, foreign]) = unit {
+            compared[0] += own;
+            compared[1] += foreign;
+        }
+    }
+    println!("{compared:?} members of the unit and of others");
+    assert!(compared[0] >= 1_000 && compared[1] >= 1_000, "{compared:?}");
+}
+
+/// The members of a type are described once, whoever asks.
+#[test]
+fn descriptions_are_linear() {
+    for (n, record) in [
+        (1_000, true),
+        (10_000, true),
+        (1_000, false),
+        (10_000, false),
+    ] {
+        let members: String = (0..n)
+            .map(|at| match record {
+                true => format!("f{at}: int, "),
+                false => format!("| C{at}(int) "),
+            })
+            .collect();
+        let text = match record {
+            true => format!("type t = {{{members}}}"),
+            false => format!("type t = {members}"),
+        };
+        let mut side = Library::new(&[]).worker();
+        let steps = held(&mut side, &[], &text, |side, unit| {
+            let count = side.worker.c.types.rows.len();
+            let owner = count as u32 - 1;
+            let registry = ModuleRegistry::new();
+            with_environment(side, unit, &registry, |side, ctx, env, _| {
+                let path = Types::new(&mut side.worker, ctx).path(owner);
+                let mut descriptions = Descriptions::new(ctx, env, count);
+                steps::scope(|| {
+                    for position in (0..n).chain(0..n) {
+                        match record {
+                            true => drop(descriptions.label(owner, path, position).clone()),
+                            false => drop(descriptions.constructor(owner, path, position).clone()),
+                        }
+                    }
+                })
+            })
+        });
+        assert_eq!(steps, Ok(u64::from(n)));
+    }
+}
+
+/// An external is the primitive the unit publishes for it, also when a later value
+/// of its name is published in its place.
+#[test]
+fn an_external_is_the_primitive_it_publishes() {
+    let text = "type fn = (int, int) => int\nexternal f: (int, int) => int = \"%addint\"\n\
+                external g: fn = \"%subint\"\nexternal n: int = \"%n\"\n\
+                external h: int => int = \"%first\"\nexternal h: (int, int) => int = \"%second\"";
+    let mut side = Library::new(&[]).worker();
+    let registry = ModuleRegistry::new();
+    let made = held(&mut side, &[], text, |side, unit| {
+        let worker = &side.worker;
+        let rows: Vec<_> = (worker.w.exports.iter().zip(&worker.w.arities))
+            .map(|(&binder, &arity)| {
+                let scheme = worker.scopes.binders.payload[binder.0 as usize];
+                (binder, arity, worker.w.schemes[scheme as usize].ty)
+            })
+            .collect();
+        let trees: Vec<_> = (0..unit.items.len())
+            .filter_map(|at| match unit.items.item(unit.arena, at) {
+                Item::Declared(tree, _) => Some(tree),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rows.len(), trees.len());
+        with_environment(side, unit, &registry, |side, ctx, _, signature| {
+            let mut types = Types::new(&mut side.worker, ctx);
+            let mut made = Vec::new();
+            let mut published = 0;
+            for ((binder, arity, ty), tree) in rows.into_iter().zip(trees) {
+                let value = external(&mut types, unit.arena, tree, ty, arity);
+                let ident = types.ident(binder);
+                for item in signature.iter() {
+                    if let SignatureItem::SigValue(id, known) = item
+                        && id.same(&ident)
+                    {
+                        assert_eq!(known.val_kind, value.val_kind);
+                        published += 1;
+                    }
+                }
+                let ValueKind::ValPrim(primitive) = value.val_kind else {
+                    panic!("an external")
+                };
+                made.push(format!("{} {}", primitive.prim_name, primitive.prim_arity));
+            }
+            assert_eq!(published, 4);
+            made
+        })
+    });
+    let expected = ["%addint 2", "%subint 2", "%n 0", "%first 1", "%second 2"];
+    assert_eq!(made, Ok(expected.map(str::to_string).to_vec()));
+}
+
+/// Identifiers rise in the order of binding, exported or not: of two values of one
+/// name the first has the lower stamp, and the publication has the second's.
+#[test]
+fn a_published_identifier_has_the_number_of_its_binding() {
+    let mut side = Library::new(&[]).worker();
+    let registry = ModuleRegistry::new();
+    let text = "type t = A | B\nlet x = 1\nlet y = A\nlet x = B\ntype u = {f: t}";
+    let checked = held(&mut side, &[], text, |side, unit| {
+        let bound = side.worker.w.exports.clone();
+        with_environment(side, unit, &registry, |side, ctx, _, signature| {
+            let types = Types::new(&mut side.worker, ctx);
+            let values: Vec<_> = bound.iter().map(|&at| types.ident(at)).collect();
+            assert!(values.is_sorted_by_key(|ident| ident.stamp()));
+            let published = signature.iter().filter_map(|item| match item {
+                SignatureItem::SigValue(id, _) => Some(*id),
+                _ => None,
+            });
+            let published: Vec<Ident> = published.collect();
+            assert!(published.len() == 2);
+            assert!(published[0].same(&values[1]) && published[1].same(&values[2]));
+        });
+    });
+    assert_eq!(checked, Ok(()));
 }

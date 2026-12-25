@@ -3,13 +3,12 @@
 //! graph is converted when somebody asks for a type that has it, once a unit,
 //! into the context the rest of the compile runs in.
 
-use super::super::expand::TypeTable;
 use super::super::foreign::ForeignTypes;
 use super::super::graph::{ARROW, CONSTR, Graph, NONE, Param, TUPLE, Ty, VAR};
 use super::super::name_table;
-use super::super::publication::Publisher;
+use super::super::publication::{Publisher, stamp_of};
 use super::super::rows::Extras;
-use super::super::scope::{Binder, BinderKind, Key, Scopes};
+use super::super::scope::{Binder, Key, Scopes};
 use super::super::segment::{EXTENDED, ExtraDescriptor};
 use super::super::unit::Worker;
 use crate::ident::{Ident, IdentFlags};
@@ -18,10 +17,6 @@ use crate::types::context::TypeContext;
 use crate::types::decl_loc::DeclLoc;
 use crate::types::path::Path;
 use crate::types::type_expr::{TypeArg, TypeArgLabel, TypeDesc, TypeExprRef};
-
-/// The stamp of the first binder of a unit: above those of the predefined types
-/// (`Ident.set_current_time 999`, compiler/ml/predef.ml).
-const FIRST_STAMP: i32 = 1000;
 
 /// No node: the null reference of `TypeExprRef` is that of a real one.
 const UNMADE: TypeExprRef = TypeExprRef(NONE);
@@ -39,8 +34,9 @@ pub(crate) struct Types<'a> {
     forward: Vec<TypeExprRef>,
     /// The nodes that have one and no descriptor yet.
     queue: Vec<Ty>,
-    /// By type index: the binder of a type of the unit, or [`NONE`].
-    own: Vec<u32>,
+    /// By type index: the binder of a type of the unit and of its first member
+    /// (`Members::binders`).
+    own: &'a [[u32; 2]],
     /// By type index: the path, once a type named it.
     paths: Vec<Option<Path>>,
     /// Scratch of a path: its components, the last one first.
@@ -51,33 +47,22 @@ pub(crate) struct Types<'a> {
 }
 
 impl<'a> Types<'a> {
-    /// One fill of a table by node and of two by type index, and 1 step a
-    /// binder of the unit.
+    /// One fill of a table by node and of one by type index; no step.
     pub(crate) fn new(worker: &'a mut Worker, ctx: &'a TypeContext) -> Types<'a> {
         let Worker {
             c,
             scopes,
+            decls,
             st,
             publisher,
             ..
         } = worker;
-        let TypeTable { rows, .. } = &c.types;
-        let mut own = vec![NONE; rows.len()];
-        let first = scopes.frozen.binders as usize;
-        let kinds = scopes.binders.kind[first..].iter();
-        for (binder, kind) in (first..).zip(kinds) {
-            #[cfg(test)]
-            crate::tc::steps::tick();
-            if *kind == BinderKind::Type {
-                own[scopes.binders.payload[binder] as usize] = binder as u32;
-            }
-        }
         Types {
             ctx,
             forward: vec![UNMADE; c.g.nodes.len()],
             queue: Vec::new(),
-            paths: vec![None; own.len()],
-            own,
+            paths: vec![None; c.types.rows.len()],
+            own: &decls.uses.binders,
             g: &mut c.g,
             extras: &c.extras,
             scopes,
@@ -94,17 +79,14 @@ impl<'a> Types<'a> {
     /// makes more identifiers in the context starts above
     /// [`Types::next_stamp`]. O(1) and one lookup of the name.
     pub(crate) fn ident(&self, binder: Binder) -> Ident {
-        let at = (binder.0)
-            .checked_sub(self.scopes.frozen.binders)
-            .expect("a binder of the unit");
         let name = Key(self.scopes.binders.key[binder.0 as usize]).name();
-        Ident::new(self.name(name), FIRST_STAMP + at as i32, IdentFlags::NONE)
+        let stamp = stamp_of(self.scopes, binder.0);
+        Ident::new(self.name(name), stamp, IdentFlags::NONE)
     }
 
     /// O(1): the first stamp no binder of the unit has.
     pub(crate) fn next_stamp(&self) -> i32 {
-        let binders = self.scopes.binders.kind.len() as i32;
-        FIRST_STAMP + binders - self.scopes.frozen.binders as i32
+        stamp_of(self.scopes, self.scopes.binders.kind.len() as u32)
     }
 
     /// The type of a node of the worker. A node asked for before, or met below
@@ -221,7 +203,10 @@ impl<'a> Types<'a> {
         if let Some(path) = self.paths[at] {
             return path;
         }
-        let path = match (super::super::decl::PREDEFINED.get(at), self.own[at]) {
+        let path = match (
+            super::super::decl::PREDEFINED.get(at),
+            self.own.get(at).map_or(NONE, |own| own[0]),
+        ) {
             (Some(declared), _) => {
                 let stamp = type_index as i32 + 1;
                 Path::pident(Ident::new(declared.name, stamp, IdentFlags::NONE))
