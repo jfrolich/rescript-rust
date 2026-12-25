@@ -988,7 +988,7 @@ mod replay {
         let steps = r.steps();
         let read = r.below(&mut u.b, s, want, |below| {
             found.push(below);
-            matches!(below, Below::Global(var) if qualify.contains(&var))
+            matches!(below, Below::Global(var, _) if qualify.contains(&var))
         });
         assert_eq!(r.steps(), steps, "a reader counts no step");
         assert!(r.work.is_empty());
@@ -997,7 +997,7 @@ mod replay {
 
     #[test]
     fn the_literals_and_the_global_references_of_a_statement_are_found_in_operand_order() {
-        assert_eq!(std::mem::size_of::<Below>(), 8);
+        assert_eq!(std::mem::size_of::<Below>(), 12);
         let mut u = unit();
         let mut r = Rows::default();
         let (g, h) = (global(&mut u), global(&mut u));
@@ -1797,7 +1797,7 @@ mod replay {
                     found.push((true, header.0));
                     false
                 }
-                Below::Global(var) => {
+                Below::Global(var, _) => {
                     found.push((false, var.0));
                     qualify.contains(&var.0)
                 }

@@ -578,7 +578,7 @@ fn the_inherited_flags_reach_every_form() {
     let (target, end) = (b.reference(3, var::GLOBAL), b.int(1));
     let node = b.for_range_existing(None, target, up_to(end), List::EMPTY);
     assert!(node.row.has(flag::HAS_GLOBAL));
-    assert_eq!(found(&mut b, &node, BOTH, &[3]).0, [Below::Global(3)]);
+    assert_eq!(found(&mut b, &node, BOTH, &[3]).0, [Below::Global(3, 0)]);
 }
 
 /// Each list of a loop, a `switch` and a `try` is taken and put back by its

@@ -3,8 +3,9 @@
 //! 31): which references to JavaScript globals print as `globalThis.name`
 //! because a binding around them prints with the global's name. The
 //! legacy pass is `lambda/js_pass_external_shadow.rs`; this takes the same
-//! decision in the walk of the naming replay (`names::replay`), which is
-//! the legacy pass's own walk. `decide` builds the table of the referenced
+//! decision in a walk of its own (`names::qualify`), before the free lists
+//! are settled, as OCaml does it before it names (js_pass_external_shadow.ml):
+//! a reference that is qualified reads `globalThis` and no longer the name. `decide` builds the table of the referenced
 //! global names from what the lowering recorded by variable (the heads of
 //! the sites, the homes of the naming log, a count of live references per
 //! imported module) and says whether a binding or an import can print
@@ -60,8 +61,8 @@ pub(crate) struct Globals {
     /// unit that is not active.
     of_var: Vec<u32>,
     /// A variable with a binder or a live import prints with a referenced
-    /// global's name: the replay's walk counts bindings and asks its
-    /// descent for the references to globals. False in almost every unit.
+    /// global's name: `names::qualify` walks the unit, counts bindings and
+    /// asks its descent for the references to globals. False in almost every unit.
     pub(crate) active: bool,
     /// The rows of the bindings the walk has entered, innermost last.
     covering: Vec<u32>,
@@ -75,6 +76,9 @@ pub(crate) struct Globals {
     pub(crate) steps: usize,
     /// References that print as `globalThis.name`.
     pub(crate) qualified: usize,
+    /// Their variables and sites, of the unit in hand: `names::qualify` gives
+    /// them to `globalThis` when its walk is done.
+    pub(super) moved: Vec<(VarId, u32)>,
     /// The spellings of the referenced variables that are JavaScript names
     /// (`js_ir::arena::is_raw_js_name`), of those with a reference left after
     /// the shake: the raw names of the naming replay (`names::Program::raw`).
@@ -90,6 +94,19 @@ pub(super) fn is_js_global(ident: &Ident) -> bool {
 }
 
 impl Globals {
+    /// The references the walk qualified read `global_this`, whose spelling is
+    /// a raw name of the unit then. Cost: one step per such reference.
+    pub(super) fn move_sites(&mut self, scope: &mut super::scope::Scope, global_this: VarId) {
+        if self.moved.is_empty() {
+            return;
+        }
+        for (var, site) in self.moved.drain(..) {
+            self.steps += 1;
+            scope.reads_global_this(var, site, global_this);
+        }
+        self.raw_variables.push(global_this);
+    }
+
     /// Write `raw`, when no reference is released any more: after the shake.
     /// Cost: one read per variable with such a spelling, one push per name.
     pub(crate) fn raw_names(&mut self, bir: &Bir, uses: &[super::scope::Uses], idents: &[Ident]) {
@@ -166,10 +183,11 @@ impl Globals {
         }
     }
 
-    /// The decision for a reference to the global `var` at the place the
-    /// walk is at: a binding around it, or an imported module, prints
-    /// with its name. Cost: O(1), one read of `of_var` and one of the row.
-    pub(crate) fn qualifies(&mut self, var: VarId) -> bool {
+    /// The decision for the reference at `site` to the global `var` at the
+    /// place the walk is at: a binding around it, or an imported module,
+    /// prints with its name. Cost: O(1), one read of `of_var` and one of the
+    /// row, one push for a reference that is qualified.
+    pub(crate) fn qualifies(&mut self, var: VarId, site: u32) -> bool {
         let Some(&entry) = self.of_var.get(var.index()) else { return false };
         if entry & GLOBAL == 0 {
             return false;
@@ -177,6 +195,9 @@ impl Globals {
         let row = self.rows[((entry & !GLOBAL) - 1) as usize];
         let qualified = row.covering != 0 || row.imported;
         self.qualified += usize::from(qualified);
+        if qualified {
+            self.moved.push((var, site));
+        }
         qualified
     }
 
@@ -204,10 +225,10 @@ impl Globals {
 
 /// Build the table of the decision for the finished unit: the rows of the
 /// referenced global names, and, when a binding or an import can print
-/// with one (`Globals::active`), the row of each variable the replay's
-/// walk reads (`of_var`). `idents` gives the identifier a variable prints
+/// with one (`Globals::active`), the row of each variable the walk
+/// reads (`of_var`). `idents` gives the identifier a variable prints
 /// as, by origin. The references are decided by the walk
-/// (`names::replay`), which runs next.
+/// (`names::qualify`), which runs after the shake.
 ///
 /// Cost. A unit that references no JavaScript global: one read per
 /// variable (its site head). Otherwise also one read per variable (its
@@ -216,7 +237,7 @@ impl Globals {
 /// reads again, one write per variable (`of_var`) and one per referenced
 /// global variable. Nothing is
 /// allocated when the tables have their capacity. The walk's part is
-/// `names::replay`'s: in an active unit one step per statement read where
+/// `names::qualify`'s: in an active unit one step per statement read where
 /// a list is entered, one per binding of a row entered and left, and the
 /// descent asked for the references to globals; nothing in a unit that is
 /// not active. The tests of `oracle_tests.rs` assert that the steps are
@@ -231,6 +252,7 @@ pub(crate) fn decide(bir: &mut Bir, idents: &[Ident]) {
     globals.of_var.clear();
     globals.covering.clear();
     globals.opened.clear();
+    globals.moved.clear();
     globals.active = false;
     let ident = |bir: &Bir, var: usize| idents.get(bir.vars.j_origin[var].index()).copied();
     let variables = bir.vars.len();

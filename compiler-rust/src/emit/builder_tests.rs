@@ -2366,7 +2366,7 @@ pub(crate) mod replay {
         let steps = b.steps;
         let read = b.below(statement, want, |below| {
             found.push(below);
-            matches!(below, Below::Global(variable) if qualify.contains(&variable))
+            matches!(below, Below::Global(variable, _) if qualify.contains(&variable))
         });
         assert_eq!(b.steps, steps, "a reader counts no step");
         (found, read)
@@ -2376,7 +2376,7 @@ pub(crate) mod replay {
 
     #[test]
     fn the_literals_and_the_global_references_of_a_statement_are_found_in_operand_order() {
-        assert_eq!(std::mem::size_of::<Below>(), 8);
+        assert_eq!(std::mem::size_of::<Below>(), 12);
         let allocator = Allocator::default();
         let mut b = Builder::new(&allocator);
         // `v1(g8, function 0 {..}, v1 + g9, function 1 {..}).name;`
@@ -2395,14 +2395,14 @@ pub(crate) mod replay {
         // operands of the sum.
         assert_eq!(
             found(&mut b, &statement, BOTH, &[]),
-            (vec![Below::Global(8), Below::Function(a), Below::Global(9), Below::Function(c)], 9)
+            (vec![Below::Global(8, 0), Below::Function(a), Below::Global(9, 0), Below::Function(c)], 9)
         );
         // With one flag wanted, an operand that has only the other is
         // read (its row) and not entered: the sum's operands are not read
         // for literals.
         assert_eq!(found(&mut b, &statement, flag::HAS_FUN, &[]), (vec![Below::Function(a), Below::Function(c)], 7));
         assert_eq!(b.rows[first_id].aux, var::GLOBAL);
-        assert_eq!(found(&mut b, &statement, flag::HAS_GLOBAL, &[9]), (vec![Below::Global(8), Below::Global(9)], 9));
+        assert_eq!(found(&mut b, &statement, flag::HAS_GLOBAL, &[9]), (vec![Below::Global(8, 0), Below::Global(9, 0)], 9));
         // The reference the visitor says is shadowed is marked in its
         // row, the other is not; nothing else of a row changes.
         assert_eq!(b.rows[first_id].aux, var::GLOBAL);
@@ -2440,7 +2440,7 @@ pub(crate) mod replay {
             assert!(statement.row.has(BOTH), "the flags of its lists");
             let kind = statement.row.kind;
             let (given, read) = found(&mut b, &statement, BOTH, &[]);
-            assert_eq!(given, vec![Below::Global(8); own], "{kind:?}");
+            assert_eq!(given, vec![Below::Global(8, 0); own], "{kind:?}");
             assert_eq!(read, u32::from(kind != Kind::Block), "{kind:?}: the row of its test");
         }
         let value = b.reference(8, var::GLOBAL);
@@ -2450,7 +2450,7 @@ pub(crate) mod replay {
         let value = b.reference(8, var::GLOBAL);
         let declaration = b.declare(2, 0, Some(value));
         for statement in [returned, thrown, declaration] {
-            assert_eq!(found(&mut b, &statement, BOTH, &[]), (vec![Below::Global(8)], 1));
+            assert_eq!(found(&mut b, &statement, BOTH, &[]), (vec![Below::Global(8, 0)], 1));
             // The other flag alone: the statement is not read.
             assert_eq!(found(&mut b, &statement, flag::HAS_FUN, &[]), (vec![], 0));
         }
@@ -2610,13 +2610,13 @@ pub(crate) mod replay {
         let inner = b.take(list, 0);
         // The call, its callee and two arguments, the two operands of
         // the sum.
-        assert_eq!(found(&mut b, &inner, flag::HAS_GLOBAL, &[]), (vec![Below::Global(8)], 6));
+        assert_eq!(found(&mut b, &inner, flag::HAS_GLOBAL, &[]), (vec![Below::Global(8, 0)], 6));
         // The initialiser of a declaration: the declaration is above it.
         let moved = b.reference(2, 0);
         let mut declaration = b.declare(3, 0, Some(moved));
         assert_eq!(substitute(&mut b, &mut declaration, 2, 1, |b| b.reference(8, var::GLOBAL)), 1);
         assert!(declaration.row.has(flag::HAS_GLOBAL));
-        assert_eq!(found(&mut b, &declaration, flag::HAS_GLOBAL, &[]), (vec![Below::Global(8)], 1));
+        assert_eq!(found(&mut b, &declaration, flag::HAS_GLOBAL, &[]), (vec![Below::Global(8, 0)], 1));
         // The walk's path and depths are left empty.
         assert!(b.path.is_empty() && b.depths.is_empty());
     }
@@ -2771,7 +2771,7 @@ pub(crate) mod replay {
             .into_iter()
             .map(|below| match below {
                 Below::Function(header) => (true, header),
-                Below::Global(variable) => (false, variable),
+                Below::Global(variable, _) => (false, variable),
             })
             .collect()
     }
@@ -2809,7 +2809,7 @@ pub(crate) mod replay {
         // The assignment, its target, the sum and its two operands.
         assert_eq!(b.references(&assignment, |_, _| {}), 5);
         let statement = b.exp(assignment);
-        assert_eq!(found(&mut b, &statement, BOTH, &[8]), (vec![Below::Global(8), Below::Global(9)], 5));
+        assert_eq!(found(&mut b, &statement, BOTH, &[8]), (vec![Below::Global(8, 0), Below::Global(9, 0)], 5));
         assert_eq!(b.rows[target_id].aux, var::GLOBAL | var::QUALIFIED);
         // Asked for literals alone, nothing of the statement is read.
         assert_eq!(found(&mut b, &statement, flag::HAS_FUN, &[]), (vec![], 0));
@@ -2819,7 +2819,7 @@ pub(crate) mod replay {
         assert_eq!(referenced(&mut b, &assignment), [2, 8]);
         let statement = b.exp(assignment);
         // The assignment, its target's row and the value.
-        assert_eq!(found(&mut b, &statement, BOTH, &[]), (vec![Below::Global(8)], 3));
+        assert_eq!(found(&mut b, &statement, BOTH, &[]), (vec![Below::Global(8, 0)], 3));
     }
 
     /// `name = v1;`: the builder makes an assignment to any identifier,
@@ -2860,7 +2860,7 @@ pub(crate) mod replay {
         // The `||`, the two tests, and two operands of each.
         assert_eq!(b.references(&test, |_, _| {}), 7);
         let statement = b.exp(test);
-        assert_eq!(found(&mut b, &statement, BOTH, &[8]), (vec![Below::Global(8), Below::Global(8)], 7));
+        assert_eq!(found(&mut b, &statement, BOTH, &[8]), (vec![Below::Global(8, 0), Below::Global(8, 0)], 7));
         let marked = b.rows.iter().filter(|row| row.kind == Kind::Var && row.aux == var::GLOBAL | var::QUALIFIED);
         assert_eq!(marked.count(), 2);
         // A local variable tested: no flag, nothing read.
@@ -2872,7 +2872,7 @@ pub(crate) mod replay {
         let (left, right) = (b.reference(8, var::GLOBAL), b.reference(9, var::GLOBAL));
         let either = b.bin(BinOp::Or, left, right);
         let statement = b.exp(either);
-        assert_eq!(found(&mut b, &statement, BOTH, &[]), (vec![Below::Global(8), Below::Global(9)], 3));
+        assert_eq!(found(&mut b, &statement, BOTH, &[]), (vec![Below::Global(8, 0), Below::Global(9, 0)], 3));
     }
 
     /// The forms [`built_over`] leaves out: an assignment to an
@@ -2953,7 +2953,7 @@ pub(crate) mod replay {
         assert!(b.rows[sum_id].has(flag::HAS_GLOBAL) && statement.row.has(flag::HAS_GLOBAL));
         assert!(!b.rows[not_id].has(flag::HAS_GLOBAL) && !b.rows[kind_id].has(flag::HAS_GLOBAL));
         // The sum and its two operands.
-        assert_eq!(found(&mut b, &statement, flag::HAS_GLOBAL, &[]), (vec![Below::Global(8)], 3));
+        assert_eq!(found(&mut b, &statement, flag::HAS_GLOBAL, &[]), (vec![Below::Global(8, 0)], 3));
         // The reference three levels down.
         assert_eq!(substitute(&mut b, &mut statement, 2, 1, |b| b.reference(9, var::GLOBAL)), 1);
         for id in [sum_id, not_id, kind_id, statement.stmt.node_id().index()] {
@@ -2961,7 +2961,7 @@ pub(crate) mod replay {
         }
         assert_eq!(statement.row, b.statement_row(&statement.stmt));
         // The sum, the `!`, the `typeof` and the two references.
-        assert_eq!(found(&mut b, &statement, flag::HAS_GLOBAL, &[]), (vec![Below::Global(9), Below::Global(8)], 5));
+        assert_eq!(found(&mut b, &statement, flag::HAS_GLOBAL, &[]), (vec![Below::Global(9, 0), Below::Global(8, 0)], 5));
         assert!(b.path.is_empty() && b.depths.is_empty());
     }
 
@@ -3000,7 +3000,7 @@ pub(crate) mod replay {
         assert!(matches!(&member.expr, Expression::ComputedMemberExpression(_)));
         let test = b.is_nullish(member);
         let statement = b.exp(test);
-        assert_eq!(found(&mut b, &statement, BOTH, &[]), (vec![Below::Global(8)], 5));
+        assert_eq!(found(&mut b, &statement, BOTH, &[]), (vec![Below::Global(8, 0)], 5));
     }
 
     /// A constructor that wrapped an operand in a node without a row

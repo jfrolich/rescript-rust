@@ -1491,7 +1491,7 @@ fn the_walks_reach_every_operand_of_every_form() {
                 globals.push(found);
                 false
             });
-            assert_eq!(globals, [Below::Global(3)], "{t:?}");
+            assert_eq!(globals, [Below::Global(3, 0)], "{t:?}");
             // The same form built over the global says the same.
             let mut next = 0;
             let direct = forms(&mut || {

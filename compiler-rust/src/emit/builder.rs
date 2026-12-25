@@ -484,11 +484,12 @@ pub(super) fn blocks_of(stmt: &Statement<'_>) -> impl Iterator<Item = u32> {
 
 /// What [`Builder::below`] finds among the expressions of a statement: a
 /// function literal by the header its row holds, or a reference to a
-/// JavaScript global by its variable. 8 bytes.
+/// JavaScript global by its variable and the fact of its entry (its site).
+/// 12 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Below {
     Function(u32),
-    Global(u32),
+    Global(u32, u32),
 }
 
 /// What a debug build says of a [`Kind::Spread`] that is no element or
@@ -2664,7 +2665,7 @@ impl<'a> Builder<'a> {
                     visit(Below::Function(row.payload));
                 }
                 Kind::Var => {
-                    if visit(Below::Global(row.payload)) {
+                    if visit(Below::Global(row.payload, self.rows.with_fact(id).1)) {
                         self.qualified = true;
                         self.rows[id].aux |= var::QUALIFIED;
                     }
@@ -2676,7 +2677,7 @@ impl<'a> Builder<'a> {
                     if let Some(target) = self.assigned(expr, row) {
                         read += 1;
                         let reference = self.rows[target as usize];
-                        if reference.flags & want != 0 && visit(Below::Global(reference.payload)) {
+                        if reference.flags & want != 0 && visit(Below::Global(reference.payload, self.rows.with_fact(target as usize).1)) {
                             self.qualified = true;
                             self.rows[target as usize].aux |= var::QUALIFIED;
                         }

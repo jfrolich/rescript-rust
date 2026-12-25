@@ -997,10 +997,19 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         let mut modules = self.modules();
         let mut asked_modules = std::mem::take(&mut self.registered_modules);
         asked_modules.truncate(self.asked_modules);
+        // In a unit where a binding can print with the name of a global, which
+        // references are qualified, before the free lists are made of what
+        // each reads. Almost no unit is one (`Globals::active`).
+        let mut replayed = names::Replayed::default();
+        if self.arena.js_scope.as_ref().expect("lowering scope").globals.active {
+            let global_this = self.global_variable("globalThis");
+            let names::Storage { tables, scratch, plan, shake, .. } = &mut self.names;
+            replayed = names::qualify(&mut self.js, &mut self.arena, &mut block, (&self.idents[..], &shake.removed[..], global_this), (tables, scratch, plan));
+        }
         names::settle(&self.js, &mut self.arena, &self.idents);
         self.names.reserve(&self.arena);
         let mut printed = crate::emit::Printed::default();
-        let replayed = self.replay_names(&mut block, &modules, &mut printed);
+        replayed += self.replay_names(&mut block, &modules, &mut printed);
         self.keep_first_named(&block, &mut modules, &mut printed);
         let sealed = self.names.sealed();
         debug_assert_eq!(self.js.stmt_id(&self.arena, &block), root.0, "the root keeps its id through the replay");

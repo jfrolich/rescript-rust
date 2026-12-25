@@ -8572,7 +8572,10 @@ count is asked: 1.4.
    are taken apart. Each declaration gets its status (`project::status`).
 3. Liveness; the variables the removed rows declare are noted; the removed
    rows are released, and so is a body that was to be spliced into one of them.
-4. `names::settle`, the import list, the raw names, `names::replay`. The replay
+4. In a unit where a binding can print with the name of a global,
+   `names::qualify` decides which references are written `globalThis.name`
+   (T6v, decision 10).
+5. The import list, `names::settle`, the raw names, `names::replay`. The replay
    opens every list but the top-level one, and leaves the statuses there as
    step 2 wrote them.
 
@@ -8989,6 +8992,26 @@ Tests: the program above, on both implementations and against OCaml; the same wi
 `0`, which stays; 10,000 divisors under one node, counted.
 *Rejected.* No reader afterwards: there are two. The purity asked of the tree by
 these readers: a walk per declaration.
+
+**Decision 10: which globals are qualified is decided before the free lists are
+made** (built; it corrects T6r's decision 10 and T4c (f), which take the
+decision in the walk that names). OCaml qualifies in a pass before it names
+(`js_pass_external_shadow.ml`), so `globalThis.location` reserves `globalThis`
+and no longer `location`, and the local that shadows the global keeps its name:
+
+    let run = () => {
+      let location = p => later(() => globalThis.location.TAG + p);
+      ...
+
+The one walk named that local `location$1`: the reference stood in the free
+lists and among the raw names. Check mode did not see it, because it compared
+the names before it wrote the qualified references. Now a unit in which a
+binding can print with a global's name (`Globals::active`) is walked by
+`names::qualify` first, with the walk of the replay and without a name; a
+reference that is qualified reads a variable `globalThis` from then on
+(`Scope::reads_global_this`). Then the lists are settled and the names given.
+No other unit is walked twice. Check mode writes the qualified references and
+then compares the names.
 
 **Measurement (step 4).** Instructions of the lowering alone, both
 implementations over the same units of the runtime and `tests/tests`, one thread,
