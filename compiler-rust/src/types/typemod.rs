@@ -8311,10 +8311,8 @@ fn mtype_collect_arg_paths(
 /// `Mtype.remove_aliases env mty` (mtype.ml:330-358).
 ///
 /// The result is a module type of its own: each item is at its own
-/// identifier, and only a manifest names the module it was read from. The
-/// inclusion check takes the path a declaration is at for that identifier
-/// (`register_paired_signature_substitution`), so an item left at `A.e` with
-/// the manifest `A.e` would be a new type `e = e`.
+/// identifier, and only a manifest names the module it was read from. An item
+/// left at `A.e` with the manifest `A.e` would read as its own manifest.
 ///
 /// Cost: one pass over the items, and those of each alias expanded.
 fn mtype_remove_aliases(
