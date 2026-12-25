@@ -16182,6 +16182,8 @@ offer_unit_to_checker
     unless the frontend applied them, the file's flags
     (`driver::unit_warning_config`). With another set the report would miss a warning that is
     on, or send a unit down the old road for one that is off.
+    Step C also has to set `WalkState::let_unwrap` from the driver, which nothing but a test
+    does: without it warning 8 of a `let` lacks its hint about `let?`.
     Test: one unit for each kind of warning, under `new`: the old road takes it and today's
     text is printed once.
 163. **A segment is the publication.** Its old form (`to_old`) is what the registry
