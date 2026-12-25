@@ -14595,9 +14595,8 @@ The numbers follow 10.18's and 10.17's. The code: `Decls::translate`
     or a use that OCaml's own unification has changed before it is compared.
 
 **Evidence.** The oracle on the whole item text: 5,000 seeds of
-`generate_constrained` against today's checker, 1,976 accepted by both and
-3,014 refused by both. The others are counted by shape: 3
-where it is wrong (G-4, G-6), 1 and 6 that differ in which nodes are shared and
+`generate_constrained` against today's checker, 1,980 accepted by both and
+2,986 refused by both. It declines 28 that both compilers refuse, and 6 differ
 in how the argument of a constrained abbreviation is spelled.
 
 OCaml, asked once, on units with their verdicts:
@@ -16228,6 +16227,26 @@ offer_unit_to_checker
     `World::unit_slot` has a place for each form: the new checker fills both,
     and a reader on either road converts nothing. A unit of the old road is
     converted by its first reader of the new one, as now.
+
+    *The hash is not today's after all.* `cmi/graph_hash.rs` numbers the nodes, so `(int, int)`
+    with one `int` node and with two are two interfaces (`sharing_is_hashed`). The checkers
+    may share closed nodes differently, and one checker may by the order of its work. So on
+    the new road a closed node is hashed by its content, once a node and bottom up. Closed is
+    a node with no variable, no open row and no cycle below it. All others keep their number
+    at first visit, those on a cycle too: `[#a('t)] as 't` has no bottom to start from.
+    A cycle entered at two of its nodes may give two hashes, which is a rebuild too many. The
+    walk stays linear.
+
+    *The road is a seed of the hash.* An edited unit can change its road between two builds,
+    and so can every unit when the choice of the checker changes, which the recorded identity
+    of the compiler does not have. The old fingerprint is then compared with the new one, and
+    has to differ. Today's road keeps its hash without a seed. The version of the store
+    stays: the identity has the hash of the compiler (`BSC_HASH`, `build/compiler_info.rs`),
+    so a build by another compiler starts clean.
+
+    Tests, step E: a closed node shared and not shared gives one digest, one variable and two
+    give two; a row on a cycle, shared and not, ends, in steps linear in its nodes; one
+    interface has different digests on the two roads.
 
 **What the lowering reads.** Found by reading `raw_lambda/{convert,matching,typeopt}.rs`.
 Everything else in a typed node is `TypeExprRef::null()`.

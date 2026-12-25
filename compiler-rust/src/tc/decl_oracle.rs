@@ -1366,9 +1366,7 @@ pub(crate) fn substitute(ty: &mut T, args: &[T]) {
 /// group is translated the variable of `t1`'s stub becomes the expansion;
 /// `update_type` then unifies it with the type itself (compiler/ml/
 /// typedecl.ml:105-119, 1588-1593), and a type is always an instance of
-/// its own expansion: OCaml accepts every one. Today's checker keeps no
-/// stub variable and refuses them, so it does not judge this class
-/// (`r5a3_tests::OLD_DIFFERS_FROM_OCAML`).
+/// its own expansion: OCaml accepts every one.
 pub(crate) fn generate_expansion(seed: u64) -> Group {
     let mut at = seed;
     loop {
@@ -2089,7 +2087,7 @@ pub(crate) struct Difference {
     pub new: Verdict,
 }
 
-/// What the seeds of a run without a difference said; the first eight
+/// What the seeds of a run without a difference said; the first seven
 /// numbers add up to the seeds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Tally {
@@ -2099,9 +2097,6 @@ pub(crate) struct Tally {
     pub refused: u32,
     /// [`Agreement::RefusedLater`].
     pub refused_later: u32,
-    /// Today's checker refuses a unit with [`tied_member`], which the new one
-    /// accepts (CHECKER_DEPARTURES, G-1, G-4 and G-6): OCaml judges these, once.
-    pub tied: u32,
     /// Both accept, with one text but for the nodes that are shared: today's
     /// checker unifies the arguments of a constrained type with each other,
     /// which makes equal ones one node.
@@ -2157,12 +2152,6 @@ pub(crate) fn first_difference_from(
         let old = old_judge(&text);
         (agree(stage, refusals, &old, &new), new == Verdict::Rejected)
     };
-    let refuses_tied = |group: &Group| {
-        let text = source(group);
-        tied_member(group)
-            && old_judge(&text) == Verdict::Rejected
-            && matches!(judge(&text), Verdict::Accepted(_))
-    };
     let shares = |group: &Group| {
         let text = source(group);
         shares(stage, &old_judge(&text), &judge(&text))
@@ -2184,13 +2173,11 @@ pub(crate) fn first_difference_from(
             (Agreement::Same, true) => tally.refused += 1,
             (Agreement::RefusedLater, _) => tally.refused_later += 1,
             (Agreement::Declined(_), _) => tally.declined += 1,
-            (Agreement::Differ, _) if refuses_tied(&group) => tally.tied += 1,
             (Agreement::Differ, _) if shares(&group) => tally.shared += 1,
             (Agreement::Differ, _) if spells(&group) => tally.spelled += 1,
             (Agreement::Differ, _) => {
                 let group = shrink(&group, &|group| {
                     judged(group).0 == Agreement::Differ
-                        && !refuses_tied(group)
                         && !shares(group)
                         && !spells(group)
                 });
@@ -2206,63 +2193,6 @@ pub(crate) fn first_difference_from(
         }
     }
     Ok(tally)
-}
-
-/// Whether a recursive group gives one of its members to an earlier
-/// abbreviation with two parameters that are one variable, or one that is a
-/// type. Today's checker unifies the finished types again at each expansion
-/// and calls the group a cycle, whatever the order of the arguments. A
-/// member given to any earlier type with a constraint it refuses while the
-/// member is a stub (G-4).
-/// It does so with a constraint that is a use of its own type too: `type rec
-/// t0<'p> = 'p constraint 'p = int constraint 'p = t0<'x>`, which OCaml
-/// accepts.
-pub(crate) fn tied_member(group: &Group) -> bool {
-    fn names(ty: &mut T, members: &std::ops::Range<usize>) -> bool {
-        matches!(ty, T::Ref(target, _) if members.contains(target))
-            || parts(ty).into_iter().any(|part| names(part, members))
-    }
-    fn gives(ty: &mut T, members: &std::ops::Range<usize>, tied: &[bool]) -> bool {
-        let earlier = matches!(ty, T::Ref(target, _) if *target < members.start && tied[*target]);
-        parts(ty)
-            .into_iter()
-            .any(|part| earlier && names(part, members) || gives(part, members, tied))
-    }
-    fn ties(ty: &mut T) -> bool {
-        matches!(ty, T::AsParam(..)) || parts(ty).into_iter().any(ties)
-    }
-    if (0..group.0.len()).any(|at| {
-        let mut decl = group.0[at].clone();
-        let Body::Constrained(_, constraints) = &mut decl.body else {
-            return false;
-        };
-        constraints
-            .iter_mut()
-            .any(|(_, ty)| matches!(ty, T::Ref(target, _) if *target == at))
-    }) {
-        return true;
-    }
-    let mut group = group.clone();
-    let tied: Vec<bool> = group
-        .0
-        .iter_mut()
-        .map(|decl| match &mut decl.body {
-            Body::Abbreviation(ty) => ties(ty),
-            Body::Constrained(..) => true,
-            _ => false,
-        })
-        .collect();
-    let starts: Vec<usize> = (0..group.0.len())
-        .filter(|&at| group.0[at].starts != Starts::And)
-        .chain([group.0.len()])
-        .collect();
-    starts.windows(2).any(|ends| {
-        let members = ends[0]..ends[1];
-        group.0[members.clone()]
-            .iter_mut()
-            .flat_map(|decl| types_of(&mut decl.body))
-            .any(|ty| gives(ty, &members, &tied))
-    })
 }
 
 /// The new checker as a judge: one worker checks unit after unit through

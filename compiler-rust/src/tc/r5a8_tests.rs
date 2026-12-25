@@ -665,11 +665,10 @@ fn generated_constraints_agree_with_todays_checker() {
     assert_eq!(
         tally,
         Tally {
-            accepted: 1976,
+            accepted: 1980,
             refused: 2986,
             refused_later: 0,
-            tied: 3,
-            shared: 1,
+            shared: 0,
             spelled: 6,
             // A parameter that holds itself, with new arguments each time:
             // parts without end (10.21, decision 74). OCaml and today's checker
