@@ -588,7 +588,7 @@ fn format_raw_field_info(field_info: &FieldDbgInfo, f: &mut fmt::Formatter<'_>) 
     match field_info {
         FieldDbgInfo::Record { name }
         | FieldDbgInfo::Module { name }
-        | FieldDbgInfo::RecordInline { name }
+        | FieldDbgInfo::RecordInline { name, .. }
         | FieldDbgInfo::RecordExtension { name } => write!(f, "{name}"),
         FieldDbgInfo::Tuple => write!(f, "[]"),
         FieldDbgInfo::PolyVarTag => write!(f, "`"),

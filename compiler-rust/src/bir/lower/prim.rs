@@ -294,7 +294,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             }
             Primitive::Pfield(idx, info) => self.primitive_field(*idx, info, take(&mut values)),
             Primitive::Psetfield(idx, info) => {
-                self.primitive_set_field(*idx, info.name(), take(&mut values), take(&mut values))
+                self.primitive_set_field(info.field(*idx), take(&mut values), take(&mut values))
             }
             Primitive::Pobjtag => {
                 let property = self.arena.intern_text("TAG");

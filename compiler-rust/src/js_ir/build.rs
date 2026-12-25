@@ -385,8 +385,13 @@ pub mod exp {
 
     /// A `target.field` access; `pos` is the field's position in its record, if known.
     pub fn static_index(target: Expr, field: &str, pos: Option<i32>, j: &mut JsArena) -> Expr {
-        let field = j.str(field);
-        j.expr(ExprKind::StaticIndex(target, field, FieldPos::new(pos)))
+        self::field(target, field, FieldPos::new(pos), j)
+    }
+
+    /// A `target.name` access of the field at `position`.
+    pub fn field(target: Expr, name: &str, position: FieldPos, j: &mut JsArena) -> Expr {
+        let name = j.str(name);
+        j.expr(ExprKind::StaticIndex(target, name, position))
     }
 
     /// A block (record, variant or tuple) of `items` with the given tag.

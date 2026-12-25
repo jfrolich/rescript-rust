@@ -5666,9 +5666,10 @@ fn fld_record(lbl: &LabelDescription) -> FieldDbgInfo {
 }
 
 /// Create field debug info for an inlined record label (equivalent to OCaml's Lambda.fld_record_inline).
-fn fld_record_inline(lbl: &LabelDescription) -> FieldDbgInfo {
+fn fld_record_inline(lbl: &LabelDescription, constructor: &str) -> FieldDbgInfo {
     FieldDbgInfo::RecordInline {
         name: label_runtime_name_matching(lbl),
+        constructor: crate::lambda::lam_compat::ArmConstructor::new(constructor),
     }
 }
 
@@ -6318,8 +6319,8 @@ fn make_record_matching<'p, B: RawLambdaBuilder>(
                     RecordRepresentation::RecordRegular | RecordRepresentation::RecordArray => {
                         b.prim(Primitive::Pfield(lbl.lbl_pos, fld_record(lbl)), &[*arg], loc)
                     }
-                    RecordRepresentation::RecordInlined { .. } => {
-                        b.prim(Primitive::Pfield(lbl.lbl_pos, fld_record_inline(lbl)), &[*arg], loc)
+                    RecordRepresentation::RecordInlined { name, .. } => {
+                        b.prim(Primitive::Pfield(lbl.lbl_pos, fld_record_inline(lbl, name)), &[*arg], loc)
                     }
                     RecordRepresentation::RecordUnboxed(_) => *arg,
                     RecordRepresentation::RecordExtension => b.prim(
