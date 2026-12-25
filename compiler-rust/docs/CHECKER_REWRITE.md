@@ -15030,7 +15030,7 @@ unit; *new* is check, end of the unit, and warnings.
 - *First use*, in neither column: today 2,724; new 1,800. The bridge converts the signatures of the
   units read (2,387) and makes today's environment to find them (1,976, at every check).
 - *With everything a build pays once*: today 53,615; new 15,313, and 4,364 for the bridge. The
-  typed tree the bridge makes for the lowering is not in it, so this decides nothing about R5c.
+  typed tree the bridge makes for the lowering is not in it; the next paragraph has it.
 - *Derived items* are 19% of the lines and 51% of the new checker's instructions: 345 units with
   them take 32,429 a line (today 116,101), the 640 others 7,162 (today 33,104).
 - The average hides the mix. Six long units with little in them are 22% of the lines. Without them
@@ -15038,6 +15038,44 @@ unit; *new* is check, end of the unit, and warnings.
 - The budget of these parts in 7.1 is 11,300 a line of the whole application. These units have another mix, so
   7.1 keeps its figures.
 - Today's publication was counted once a unit and not repeated: it is less exact than the rest.
+
+*With the road to JavaScript* (commit 6eaeb5364f, the same units). Everything a build pays once: today
+53,904 a line, new 20,920 (0.388): check 12,112, publication 1,559, first use 2,391, units read and
+environment 4,450, typed tree 409. The tree is made for 38 units of 791 lines only. Over those it costs
+13,447 a line, with the new check at 3,972 and today's at 19,684: there the new road is about as dear.
+
+*What a derived unit costs.* 345 units, 468 plans, 1,242 fields, 264 constructors. A least squares fit of
+the check (R2 0.92, median residual 11%; weighted by 1/cost 0.89 and 7%) gives
+
+| | plain | weighted |
+|---|---:|---:|
+| a unit | 106,000 | 81,000 |
+| a plan | 27,000 | 16,000 |
+| a field | 81,000 | 91,000 |
+| a constructor | 47,000 | 25,000 |
+
+A field of a record has 13.2 value obligations, 5.3 of `Ok`, `Error`, `Some` and `Object`, 6.0 of labels
+and 1.9 of types. A further use of a value costs about 3,500: lookup 950, instance 370, skeleton 360,
+unification 1,700. Its first use in a unit costs 4,200 to 5,200 more, the translation of its type. One of those
+constructors costs 3,220. Of 17,141 value obligations 5,368 are a distinct value at a distinct skeleton.
+
+*Shares of time* (a sampled profile, no instruction counts; the reads of the bridge left out; about 4,500
+samples each, so half a point either way for the larger ones):
+
+| Part | without derived items | with |
+|---|---:|---:|
+| names, lookups | 24.1% | 29.8% |
+| declarations, annotations, members | 16.3% | 10.8% |
+| the walk; the loop over plans | 14.0% | 12.6% |
+| patterns, exhaustiveness | 12.6% | 2.7% |
+| types and values of other units | 7.0% | 7.0% |
+| unification | 6.2% | 17.7% |
+| instances, copies | 5.2% | 7.9% |
+| levels | 3.8% | 2.5% |
+| expansion | 3.2% | 1.7% |
+
+The largest functions without derived items are `Scopes::search` (6.3%), `Walker::resume` (3.9%) and
+`Walker::expression` (3.6%). 7.1 gives names 570 of 11,300, 5%.
 
 *Decided on these figures.*
 
