@@ -305,7 +305,7 @@ impl KeyEncode for crate::lambda::lam_compat::FieldDbgInfo {
                 out.tag(1);
                 name.encode(out);
             }
-            Self::RecordInline { name } => {
+            Self::RecordInline { name, .. } => {
                 out.tag(2);
                 name.encode(out);
             }
@@ -341,7 +341,7 @@ impl KeyEncode for crate::lambda::lam_compat::SetFieldDbgInfo {
                 out.tag(0);
                 f0.encode(out);
             }
-            Self::RecordInlineSet(f0) => {
+            Self::RecordInlineSet(f0, _) => {
                 out.tag(1);
                 f0.encode(out);
             }

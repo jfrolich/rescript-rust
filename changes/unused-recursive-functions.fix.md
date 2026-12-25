@@ -1,0 +1,1 @@
+- Rust compiler: drop local functions that only call each other in tail position beside a recursive value, as the OCaml compiler does.
