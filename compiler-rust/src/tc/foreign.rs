@@ -45,7 +45,7 @@ use super::segment::{
     AttributePayloadRow, ConstructorArgumentsRow, DECL_IMMEDIATE, DECL_PRIVATE, DeclarationKind,
     EXTENDED, ExtraDescriptor, Segment, SemanticStringValue, TypeDecl,
 };
-use super::template::{Forward, RELATIVE, Template, parameters, slots};
+use super::template::{Child, Forward, RELATIVE, Template, child, parameters, slots};
 use super::unify::Checker;
 use crate::fast_hash::AHashMap;
 use bases::Bases;
@@ -1026,7 +1026,7 @@ impl ForeignTypes {
                 }
                 for at in 0..node.arity() {
                     let child = slots[(children + at) as usize];
-                    let child = shared_node(segment, template, shared, child);
+                    let child = shared_node(segment, shared, child);
                     let child = self.reference(c, template, child);
                     c.g.lists.push(child);
                 }
@@ -1049,7 +1049,7 @@ impl ForeignTypes {
                 }
             }
             ARROW => {
-                let result = shared_node(segment, template, shared, Ty(node.a));
+                let result = shared_node(segment, shared, Ty(node.a));
                 node.a = self.reference(c, template, result).0;
                 let first = node.b;
                 node.b = c.g.params.len() as u32;
@@ -1070,7 +1070,7 @@ impl ForeignTypes {
                             name.0 << 1 | label & 1
                         }
                     };
-                    let ty = shared_node(segment, template, shared, param.ty);
+                    let ty = shared_node(segment, shared, param.ty);
                     let ty = self.reference(c, template, ty);
                     c.g.params.push(Param {
                         ty,
@@ -1086,14 +1086,13 @@ impl ForeignTypes {
 }
 
 /// A child of a node, as [`ForeignTypes::reference`] takes it: a node of a
-/// template names one that its unit shares by its place among the template's
-/// externals, a shared node names it itself. O(1).
-fn shared_node(segment: &Segment, template: Template, parent: Option<u32>, child: Ty) -> Ty {
-    if parent.is_some() || child.0 & RELATIVE != 0 {
-        return child;
+/// template names one that its unit shares by its row of the segment's
+/// `template_externals`, a shared node names it itself. O(1).
+fn shared_node(segment: &Segment, parent: Option<u32>, ty: Ty) -> Ty {
+    match child(ty) {
+        Child::Shared(row) if parent.is_none() => row.node(&segment.template_externals),
+        _ => ty,
     }
-    let externals = segment.template_pools[template.pools as usize].externals;
-    segment.template_externals[(externals + child.0) as usize]
 }
 
 mod bases {

@@ -259,6 +259,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     let property = take(&mut values);
                     self.js.in_(&mut self.arena, property, object)
                 } else {
+                    self.report(payload.loc, crate::lambda::lam_compile::ProgramError::DictHasArity);
                     for value in values.by_ref() {
                         self.js.release(&mut self.arena, value);
                     }
@@ -630,7 +631,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 }));
             }
             Primitive::Pjsx(jsx) => self.compile_jsx(jsx, values),
-            Primitive::Pimport(source) => self.compile_import(source),
+            Primitive::Pimport(source) => self.compile_import(source, payload.loc),
             Primitive::Pduprecord => self.duplicate_record(take(&mut values)),
             Primitive::PrecordRest(excluded) => self.record_rest(take(&mut values), excluded),
             // P: compile_primitive_js, Pawait. O(1): one owned J node.

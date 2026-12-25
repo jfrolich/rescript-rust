@@ -476,6 +476,14 @@ pub(super) fn callee<'s, 'a>(callee: &'s Expression<'a>) -> Option<&'s Expressio
     }
 }
 
+/// Takes the span of every node away.
+pub(super) struct NoSpans;
+impl oxc_ast_visit::VisitMut<'_> for NoSpans {
+    fn visit_span(&mut self, span: &mut oxc_span::Span) {
+        *span = SPAN;
+    }
+}
+
 impl<'a> Builder<'a> {
     /// Room for `blocks` block literals that leave out `omitted` operands:
     /// at most two allocations, none when the capacity is there.
@@ -996,9 +1004,11 @@ impl<'a> Builder<'a> {
         let source = literal::arena_string(text, allocator);
         // The spelling of a regular expression.
         self.keep_verbatim(text);
-        let expr = oxc_parser::Parser::new(allocator, source, oxc_span::SourceType::mjs())
+        let mut expr = oxc_parser::Parser::new(allocator, source, oxc_span::SourceType::mjs())
             .parse_expression()
             .expect("the check of the external parsed this text");
+        // A span is a position of the source map: these are of `text`.
+        oxc_ast_visit::VisitMut::visit_expression(&mut NoSpans, &mut expr);
         let flags = PURITY | flag::DELAY_SAFE | flag::SUBEXPR;
         self.attach(
             expr,

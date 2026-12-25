@@ -210,7 +210,14 @@ impl<'a> JsStmt for Oxc<'a> {
             None => Case { test: None, breaks: false },
         });
         if !rules_s::is_known(scrutinee.row, string) {
-            return self.b.switch(scrutinee, cases, actions, header.0, string);
+            let mut statement = self.b.switch(scrutinee, cases, actions, header.0, string);
+            for (at, clause) in clauses.iter().enumerate() {
+                if let Some(loc) = clause.loc.filter(|&loc| loc != LamLoc::NONE) {
+                    let span = self.at(loc);
+                    self.b.locate_clause(&mut statement, at, span);
+                }
+            }
+            return statement;
         }
         let found = self.b.clause_of(scrutinee.row, cases, |id| pools.text(StrId(id)));
         with_tables!(self, a, |b, tables| b.take_clause(scrutinee, actions, found, tables))
@@ -237,9 +244,7 @@ impl<'a> JsStmt for Oxc<'a> {
     /// Cost: O(1): one push of a location.
     fn locate_stmt(&mut self, _: &mut Pools, s: &mut S<'a>, loc: LamLoc) {
         let span = self.at(loc);
-        if let Err(why) = self.b.locate_statement(s, span) {
-            self.refuse(why);
-        }
+        self.b.locate_statement(s, span);
     }
     /// Cost: one step.
     fn take_value(&mut self, _: &mut Pools, s: S<'a>) -> J<'a> {

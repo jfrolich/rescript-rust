@@ -26,6 +26,11 @@ pub(crate) fn run(arena: &LamArena, root: Lam, options: Options<'_>) -> Option<O
     if !cfg!(test) && directory().is_none() {
         return None;
     }
+    Some(outcome(arena, root, options, None))
+}
+
+/// The text of the unit `root`, or why there is none, a panic included.
+fn outcome(arena: &LamArena, root: Lam, options: Options<'_>, source_map: Option<&crate::emit::sourcemap::Options<'_>>) -> Outcome {
     let options_resolver = options.resolver;
     let run = || -> Outcome {
         let fallback = ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
@@ -33,18 +38,19 @@ pub(crate) fn run(arena: &LamArena, root: Lam, options: Options<'_>) -> Option<O
         let allocator = oxc_allocator::Allocator::default();
         let js = super::lower::js_oxc::Oxc::new(&allocator, Style { jsx_preserve: options.jsx_preserve, ..Style::default() });
         let input = super::bridge::import_for_lowering(arena, root).map_err(|why| format!("import: {why}"))?;
-        // Without a source map (T6y).
-        let options = Options { locations: None, keep_unsealed: false, ..options };
+        // With the locations of a unit that has a source map: the text depends on
+        // them, for a pair of tests is one only at one position.
+        let options = Options { keep_unsealed: false, ..options };
         let lowered = lower_on(js, input, options).map_err(|why| format!("lowering: {why}"))?;
         let listed: Vec<_> = lowered.modules.iter().map(|import| lowered.program.arena.pools.j_modules[import.0 as usize].clone()).collect();
         let effect = side_effect(arena, root, options_resolver, &listed);
-        text(lowered, resolver, &[], effect.as_deref()).map_err(|why| format!("builder: {}", why.0))
+        text(lowered, resolver, &[], effect.as_deref(), source_map).map_err(|why| format!("builder: {}", why.0))
     };
-    Some(std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|panic| {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|panic| {
         let why = panic.downcast_ref::<String>().cloned();
         let why = why.or_else(|| panic.downcast_ref::<&str>().map(|why| why.to_string()));
         Err(format!("panic: {}", why.unwrap_or_default().replace('\n', " ")))
-    }))
+    })
 }
 
 /// Why the unit `root`, which imports `modules`, is no pure module, for the
@@ -75,7 +81,27 @@ pub(crate) fn compare(unit: &str, outcome: &Outcome, program: &JsDepsProgram, re
 
 #[cfg(test)]
 mod tests {
-    use super::Outcome;
+    use super::{Options, Outcome};
+
+    /// The source map of the lowering is not connected to that of the printer. A
+    /// unit that asks for one is given up, never printed without it. Whoever
+    /// connects them replaces this test by the comparison of the maps.
+    #[test]
+    fn a_unit_with_a_source_map_is_refused() {
+        let mut a = crate::lambda::arena::LamArena::new();
+        let root = a.unit();
+        let map = crate::emit::sourcemap::Options {
+            target: "Unit.js".as_ref(),
+            source: "Unit.res".as_ref(),
+            mode: crate::js_ir::source_map::SourceMapMode::Linked,
+            sources_content: false,
+            source_root: "",
+            locations: Default::default(),
+        };
+        assert!(super::outcome(&a, root, Options::default(), None).is_ok());
+        let refused = super::outcome(&a, root, Options::default(), Some(&map));
+        assert_eq!(refused, Err("builder: source map: the positions of the lowering are not connected".into()));
+    }
 
     /// Fails unless the texts are one after a reformat of both. With
     /// `OXC_LOG=FILE` it goes on and appends the result to the file.

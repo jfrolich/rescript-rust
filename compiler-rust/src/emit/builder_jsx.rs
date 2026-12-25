@@ -16,7 +16,7 @@ use super::builder_shape::{self as shape, Key, argument_value, element_value, is
 use crate::js_ir::printer;
 use oxc_allocator::{Box as ArenaBox, GetAllocator, Vec as ArenaVec};
 use oxc_ast::ast::*;
-use oxc_span::SPAN;
+use oxc_span::{GetSpan, GetSpanMut, SPAN};
 use oxc_syntax::node::NodeId;
 
 /// [`Row::aux`] of a [`Kind::Jsx`] on the builder.
@@ -271,12 +271,18 @@ impl<'a> Builder<'a> {
     }
 
     /// A tag [`Builder::is_tag`] accepts, as the name of an element, and once
-    /// more when `closed`. One step per member of each.
+    /// more when `closed`. Both have the position of the tag, but for a string,
+    /// which has none (js_dump.ml:1060). One step per member of each.
     fn tag_name(&mut self, tag: Expression<'a>, closed: bool) -> (JSXElementName<'a>, Option<JSXElementName<'a>>) {
         let mut members = ArenaVec::new_in(&self.ast);
         let mut tag = tag;
+        // Of those that begin at one column the outermost is marked.
+        let mut span = tag.span();
         while let Expression::StaticMemberExpression(node) = tag {
             let node = node.unbox();
+            if span == SPAN {
+                span = node.object.span();
+            }
             members.push(node.property.name);
             tag = node.object;
         }
@@ -287,8 +293,13 @@ impl<'a> Builder<'a> {
                 let identifier = || JSXElementName::Identifier(ArenaBox::new_in(JSXIdentifier::new(SPAN, name, &self.ast), &self.ast));
                 (identifier(), closed.then(identifier))
             }
-            Expression::Identifier(name) => {
-                let second = closed.then(|| self.member_name(ArenaBox::new_in(self.again(&name), &self.ast), &members));
+            Expression::Identifier(mut name) => {
+                name.span = span;
+                let second = closed.then(|| {
+                    let mut again = self.again(&name);
+                    again.span = span;
+                    self.member_name(ArenaBox::new_in(again, &self.ast), &members)
+                });
                 (self.member_name(name, &members), second)
             }
             _ => unreachable!("a tag JSX cannot name"),
@@ -328,7 +339,7 @@ impl<'a> Builder<'a> {
         if !fragment && !self.is_tag(argument_value(&call.arguments[0]), named) {
             return false;
         }
-        let id = element.node_id();
+        let (id, span) = (element.node_id(), element.span());
         let taken = std::mem::replace(element, Expression::new_null_literal(SPAN, &self.ast));
         let Expression::CallExpression(call) = taken else { unreachable!("checked above") };
         let mut arguments = call.unbox().arguments;
@@ -382,6 +393,7 @@ impl<'a> Builder<'a> {
             Expression::new_jsx_element(SPAN, ArenaBox::new_in(opening, &self.ast), children, closing, &self.ast)
         };
         element.set_node_id(id);
+        *element.span_mut() = span;
         true
     }
 

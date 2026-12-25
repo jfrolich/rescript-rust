@@ -57,6 +57,11 @@ pub mod var {
     pub const OPERATOR: u8 = 1 << 3;
     /// The JavaScript identifier `Array`, whose `isArray` is pure (B:164).
     pub const ARRAY: u8 = 1 << 4;
+    /// Of a [`Kind::Qualified`](super::Kind::Qualified) too: a value of a
+    /// module, or what a function literal is reduced to. It has a position in
+    /// the source map as the value of a property, where a variable and a whole
+    /// module are written by name (js_dump.ml:1146).
+    pub const LOCATED: u8 = 1 << 5;
 }
 
 /// [`Row::aux`] of a [`Kind::Number`].

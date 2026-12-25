@@ -67,7 +67,7 @@ use crate::js_ir::op::{BinOp, Number};
 use crate::js_ir::printer::{is_prefix_operator, normalize_float_literal_for_js_into};
 use oxc_allocator::{Allocator, Box as ArenaBox, CloneIn, GetAllocator, Vec as ArenaVec};
 use oxc_ast::{ast::*, builder::AstBuilder};
-use oxc_span::SPAN;
+use oxc_span::{GetSpan, SPAN, Span};
 use oxc_syntax::{
     node::NodeId,
     number::{BigintBase, NumberBase},
@@ -325,11 +325,6 @@ pub(crate) struct Builder<'a> {
     /// The unit prints JSX as JSX, set as
     /// [`Builder::debug`] is.
     pub preserve: bool,
-    /// The unit is printed with a source map, set as [`Builder::debug`] is: a
-    /// span is a position, and one on a node no token is written for is refused.
-    /// Without one a span is what the caller makes of it (the index of a
-    /// location, which rules compare and move) and is not printed.
-    pub mapped: bool,
     /// What each `Qualified` names, by the payload of its row. 8 bytes a
     /// reference to an import.
     pub(super) imported: Vec<Imported>,
@@ -350,7 +345,7 @@ pub(crate) struct Builder<'a> {
     /// innermost last: the copied property of each with the row and the fact
     /// of the original. Empty between calls and kept, so that a copy
     /// allocates only when a chain is deeper than any before it.
-    members: Vec<(Property<'a>, Row, u32)>,
+    members: Vec<(Property<'a>, Row, u32, Span)>,
     /// The ids of the nodes from the statement [`Builder::substitute_parameters`]
     /// walks down to the node it has in hand, and the depth of each node
     /// it has still to read (beside its work stack). Empty between calls
@@ -433,7 +428,7 @@ pub(crate) struct Storage {
     raws: Vec<Raw<'static>>,
     floats: Vec<&'static str>,
     comments: Vec<(u32, u32)>,
-    members: Vec<(Property<'static>, Row, u32)>,
+    members: Vec<(Property<'static>, Row, u32, Span)>,
     spliced: Vec<Statement<'static>>,
     parts: Vec<Expression<'static>>,
     scratch: Scratch<'static>,
@@ -540,7 +535,6 @@ impl<'a> Builder<'a> {
             steps: 0,
             debug: false,
             preserve: false,
-            mapped: true,
             bells: 0,
             qualified: false,
             indentation: "",
@@ -1286,7 +1280,7 @@ impl<'a> Builder<'a> {
     /// `Js::copy_members`): of the reads from `chain` down to the first
     /// node that is not a `Dot`, and of that node, a leaf
     /// ([`Builder::copy_leaf`], with `site`). Each read is written again from the
-    /// innermost out with the property, the position and the tag bit of
+    /// innermost out with the property, the position, the tag bit and the span of
     /// its original, and its row is computed from the row of the copy
     /// below it, as [`Builder::dot`] computes it. `made` is given the id
     /// of each node made, in that order. `chain` is the caller's node (a
@@ -1315,21 +1309,21 @@ impl<'a> Builder<'a> {
                 ),
                 _ => unreachable!("a `Dot` is built as a member expression"),
             };
-            self.members.push((property, row, name));
+            self.members.push((property, row, name, at.span()));
             at = object;
         }
         let mut copy = self.copy_leaf(at, site);
         made(self.last_id());
         while self.members.len() > base {
-            let (property, original, name) = self.members.pop().expect("a member read");
+            let (property, original, name, span) = self.members.pop().expect("a member read");
             let row = Self::dot_row(copy.row, original.payload, original.aux);
             self.hold_under(&copy.expr, Place::Object);
             let expr = match property {
                 Property::Static(property) => {
-                    Expression::new_static_member_expression(SPAN, copy.expr, property, false, &self.ast)
+                    Expression::new_static_member_expression(span, copy.expr, property, false, &self.ast)
                 }
                 Property::Computed(key) => {
-                    Expression::new_computed_member_expression(SPAN, copy.expr, key, false, &self.ast)
+                    Expression::new_computed_member_expression(span, copy.expr, key, false, &self.ast)
                 }
             };
             copy = self.attach_with(expr, row, name);

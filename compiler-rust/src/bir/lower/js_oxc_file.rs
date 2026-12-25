@@ -13,8 +13,10 @@ use crate::emit::builder_file::{Export, File};
 use crate::emit::builder_seal::Unit;
 use crate::emit::program::{empty, imported, preamble};
 use crate::js_ir::{ModuleFormat, ModulePathResolver};
-use crate::lambda::TagInfo;
+use crate::emit::sourcemap;
+use crate::lambda::{LamLoc, TagInfo};
 use oxc_allocator::Allocator;
+use oxc_span::Span;
 
 /// How a unit is printed.
 #[derive(Clone, Copy, Default)]
@@ -28,7 +30,7 @@ impl<'a> Oxc<'a> {
     /// Cost: that of `Builder::reusing`.
     pub(crate) fn new(allocator: &'a Allocator, style: Style) -> Self {
         let mut b = Builder::reusing(allocator, Default::default());
-        (b.debug, b.preserve, b.mapped) = (style.debug, style.jsx_preserve, false);
+        (b.debug, b.preserve) = (style.debug, style.jsx_preserve);
         Self::over(b)
     }
 }
@@ -38,6 +40,8 @@ struct Names<'u> {
     a: &'u Bir,
     variables: &'u Variables,
     names: Vec<String>,
+    /// [`Oxc::locations`].
+    locations: &'u [LamLoc],
 }
 impl Names<'_> {
     /// Cost: O(1).
@@ -74,6 +78,12 @@ impl Unit for Names<'_> {
     fn is_cons(&self, info: u32) -> bool {
         matches!(self.a.block_tag(JsId(info)), TagInfo::Constructor(constructor) if constructor.name == "::")
     }
+    /// A span starts at the index of its location plus one ([`Oxc::at`]).
+    /// Cost: O(1).
+    fn is_one_position(&self, left: Span, right: Span) -> bool {
+        let of = |span: Span| span.start.checked_sub(1).map(|at| self.locations[at as usize]);
+        of(left) == of(right)
+    }
     /// Cost: O(1) for one id; else one comparison of what the two name: a tag,
     /// a text, or one step per key, field or clause.
     fn is_one(&self, what: Shared, left: u32, right: u32) -> bool {
@@ -104,13 +114,15 @@ impl Unit for Names<'_> {
 }
 
 /// The text of the file of `lowered`, `Err` with the first reason for which the
-/// builder gives it up (decision 7). O(size of the unit), and one search among
+/// builder gives it up (decision 7), and for a unit that wants a source map. O(size of the unit), and one search among
 /// the variables per export.
-pub(crate) fn text(lowered: Lowered<Oxc<'_>>, resolver: &ModulePathResolver, directives: &[String], side_effect: Option<&str>) -> Result<String, Unsupported> {
-    let Lowered { mut js, mut root, program, exports: exported, modules, printed, .. } = lowered;
-    if let Some(why) = js.refused() {
-        return Err(why);
+pub(crate) fn text(lowered: Lowered<Oxc<'_>>, resolver: &ModulePathResolver, directives: &[String], side_effect: Option<&str>, source_map: Option<&sourcemap::Options<'_>>) -> Result<String, Unsupported> {
+    // The spans here are indices of `Oxc::locations`, those of `emit/sourcemap.rs`
+    // rows of its own: nothing converts them yet (THREE_TREES 11.4, "T6v").
+    if source_map.is_some() {
+        return Err(Unsupported("source map: the positions of the lowering are not connected"));
     }
+    let Lowered { mut js, mut root, program, exports: exported, modules, printed, .. } = lowered;
     let a = &program.arena;
     let named = &a.pools.j_modules;
     let scope = a.js_scope.as_ref().expect("lowering scope");
@@ -172,8 +184,8 @@ pub(crate) fn text(lowered: Lowered<Oxc<'_>>, resolver: &ModulePathResolver, dir
     if modules.is_empty() && body.len() == 0 && exports.is_empty() && side_effect.is_none() {
         return Ok(empty(preamble(directives, false), None).0);
     }
-    let unit = Names { a, variables: &js.variables, names };
-    let body = js.b.seal(body, &unit)?;
+    let unit = Names { a, variables: &js.variables, names, locations: &js.locations };
+    let body = js.b.seal(body, &unit);
     let commonjs = resolver.module_format() == ModuleFormat::CommonJs;
     let file = File { directives, commonjs, imports: &imports, exports: &exports, side_effect, ..File::default() };
     js.b.paper(body, &file, unit.names.iter().map(String::as_str))

@@ -186,9 +186,6 @@ impl<'a> Builder<'a> {
         mut audit: Option<&mut Vec<raw::RawSegment>>,
     ) -> Result<(String, Option<String>), Unsupported> {
         let mut text = preamble(file.directives, file.header);
-        if source_map.is_some() && !self.raws.is_empty() {
-            return Err(Unsupported("source map: verbatim raw JavaScript"));
-        }
         let mut program = self.program(body, file, &mut text, audit.as_deref_mut());
         // Beside the imports, and what there is one of per export.
         let exports = if file.commonjs { file.exports.len() } else { usize::from(!file.exports.is_empty()) };
@@ -198,6 +195,7 @@ impl<'a> Builder<'a> {
             side_effect: file.side_effect,
         };
         if let Some((_, spans)) = source_map {
+            super::start::place(&mut program, spans, self);
             program.source_text = self.ast.allocator().alloc_str(&spans.source_text());
         }
         let mark = self.hole();
@@ -214,9 +212,9 @@ impl<'a> Builder<'a> {
         seen.clear();
         seen.resize(self.raws.len(), false);
         // A piece that is not seen was dropped with what it stood in.
-        let file = write(&program, scoping, text, tail, source_map, |code, text| {
+        let file = write(&program, scoping, text, tail, source_map, |code, text, moves| {
             assert!(!code.contains(&unnamed), "a variable without a name is printed");
-            raw::fill(code, &mark, |index| self.piece(index), &mut seen, text, audit)
+            raw::fill(code, &mark, |index| self.piece(index), &mut seen, text, audit, moves)
         });
         self.seen = seen;
         Ok(file)

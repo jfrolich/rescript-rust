@@ -19,7 +19,6 @@
 use super::js::{Found, Js, JsxHead, Mark, Pools, Read, Replacement, TagStep};
 use crate::bir::{ConstId, Constant, FuncHeader, FuncId, ImportId, JsId, JsPayload, NodeId, PropertyKey, StrId, TemplatePart, TemplateSpan, VarFlags, VarId};
 use crate::bir::j::norm::integer_runtime;
-use crate::emit::Unsupported;
 use crate::emit::builder::{Builder, J, List, Mark as Since, Reference};
 use crate::emit::builder_copy::{Fresh, Named, Released};
 use crate::emit::builder_jsx::{Element, jsx};
@@ -108,8 +107,6 @@ impl Variables {
 pub(crate) struct Oxc<'a> {
     pub(super) b: Builder<'a>,
     pub(super) variables: Variables,
-    /// Why the unit is given up: the first refusal (decision 7).
-    refused: Option<Unsupported>,
     /// The variable of the module of `Some(value)`, made at the unit's first
     /// that prints as a call and named after the naming replay, from the
     /// module's entry in `Lowered::modules`.
@@ -345,7 +342,6 @@ impl<'a> Oxc<'a> {
         Self {
             b,
             variables: Variables::default(),
-            refused: None,
             options: None,
             fresh: Vec::new(),
             lists: Vec::new(),
@@ -353,15 +349,6 @@ impl<'a> Oxc<'a> {
             found: Vec::new(),
             finishes: Vec::new(),
         }
-    }
-    /// Why the unit is given up.
-    /// Cost: O(1).
-    pub(super) fn refused(&mut self) -> Option<Unsupported> {
-        self.refused.take()
-    }
-    /// Cost: O(1).
-    pub(super) fn refuse(&mut self, why: Unsupported) {
-        self.refused.get_or_insert(why);
     }
     /// The span that stands for `loc`: one more location. O(1).
     pub(super) fn at(&mut self, loc: LamLoc) -> Span {
@@ -524,13 +511,13 @@ impl<'a> Js for Oxc<'a> {
         self.node(r).1.has(flags)
     }
     /// The builder keeps something of its own there for some kinds: a call, an
-    /// index, an object, a number and a reference say 0 as rows do, a JSX
+    /// index, an object, a number, a reference and a member of a module say 0 as rows do, a JSX
     /// element its bit for children.
     /// Cost: O(1).
     fn aux(&self, _: &Pools, r: Operand<'_, 'a>) -> u8 {
         let row = self.node(r).1;
         match row.kind {
-            Kind::Call | Kind::Index | Kind::Object | Kind::Number | Kind::Var => 0,
+            Kind::Call | Kind::Index | Kind::Object | Kind::Number | Kind::Var | Kind::Qualified => 0,
             Kind::Jsx => row.aux & jsx::CHILDREN,
             _ => row.aux,
         }
@@ -960,8 +947,7 @@ impl<'a> Js for Oxc<'a> {
         let operand = self.part(r, index);
         self.copy_operand_at(a, operand)
     }
-    /// A read has no location in the copy: a unit with a source map refuses one
-    /// on a compound expression, and no other unit reads it.
+    /// The copy of a read has the location of the read, as that of the leaf.
     /// Cost: that of `Builder::copy_members`, and one read per member of the
     /// chain to find its leaf.
     fn copy_members(&mut self, a: &mut Pools, r: Operand<'_, 'a>, made: impl FnMut(u32)) -> J<'a> {
@@ -1015,13 +1001,10 @@ impl<'a> Js for Oxc<'a> {
     fn assume_strict(&mut self, _: &mut Pools, e: &mut J<'a>) {
         self.b.assume(e, flag::STRICT);
     }
-    /// One more location; a refusal is that of a unit with a source map.
     /// Cost: O(1): one push of a location.
     fn locate(&mut self, _: &mut Pools, e: &mut J<'a>, loc: LamLoc) {
         let span = self.at(loc);
-        if let Err(why) = self.b.locate(e, span) {
-            self.refuse(why);
-        }
+        self.b.locate(e, span);
     }
     /// The one comment that prints is the annotation of a call that is pure;
     /// that of a number tells it from its value.
@@ -1036,10 +1019,8 @@ impl<'a> Js for Oxc<'a> {
     /// Cost: O(1).
     fn copy_cold(&mut self, _: &mut Pools, from: Operand<'_, 'a>, to: &mut J<'a>) {
         let span = Self::span(from);
-        if span.start != 0
-            && let Err(why) = self.b.locate(to, span)
-        {
-            self.refuse(why);
+        if span.start != 0 {
+            self.b.locate(to, span);
         }
         // A copied leaf has its comment (`Builder::copy_leaf`), and no caller
         // gives a node the comment of a number it is no copy of.

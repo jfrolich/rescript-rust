@@ -424,6 +424,8 @@ pub(crate) struct Lowered<B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     /// Those that something asked for, each once, in the order of the first
     /// request (`State::asked_modules`); for check mode.
     pub asked_modules: Vec<crate::bir::ImportId>,
+    /// The first error of the program (`State::report`).
+    pub error: Option<(crate::lambda::LamLoc, crate::lambda::lam_compile::ProgramError)>,
     pub switch_stats: SwitchStats,
     /// The names of the naming log's replay (`names::replay`) by import
     /// and the cached bounds; the names by variable are the arena's
@@ -625,6 +627,7 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     resolver: Option<&'a crate::js_ir::ModulePathResolver>,
     cross_module_inline: bool,
     check_div_by_zero: bool,
+    error: Option<(crate::lambda::LamLoc, crate::lambda::lam_compile::ProgramError)>,
     locations: Option<&'a mut crate::lambda::LamLocTable>,
     switch_locations: Vec<location::Fact>,
     location_work: Vec<(NodeId,bool)>,
@@ -809,6 +812,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             resolver: None,
             cross_module_inline: false,
             check_div_by_zero: true,
+            error: None,
             locations: None,
             switch_locations: Vec::new(), location_work: Vec::new(), location_steps: 0,
             sequence_steps: 0,
@@ -920,6 +924,13 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         self.finish(list, out.finished, exports)
     }
 
+    /// Report `error` at `loc`. OCaml stops at the first error, so a later one
+    /// is dropped; the lowering goes on and its program is not printed. The
+    /// source is lowered in the order OCaml compiles it. Cost: O(1).
+    fn report(&mut self, loc: crate::lambda::LamLoc, error: crate::lambda::lam_compile::ProgramError) {
+        self.error.get_or_insert((loc, error));
+    }
+
     /// The output of one construct in `cx`, for the rule tests: the value is
     /// carried by a plain sentinel SExp after the statements.
     /// Nothing is exported, so the shake keeps what it would remove.
@@ -1028,6 +1039,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             exports,
             modules,
             asked_modules,
+            error: self.error,
             switch_stats: SwitchStats {
                 source_visits: self.source_steps,
                 fingerprint_visits: self.switch_visits,
