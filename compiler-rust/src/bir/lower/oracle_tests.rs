@@ -2032,7 +2032,7 @@ fn compared_names(arena: LamArena, root: Lam, resolver: Option<&crate::js_ir::Mo
         .collect();
     let modules: Vec<Ident> = bir.pools.j_modules.iter().map(|module| module.id).collect();
     let free = names::free_lists(&crate::bir::j::rows::Rows::default(), bir, &lowered.program.idents);
-    let exported = bridge_j::export_lowered(&lowered.program).expect("lowered program exports").program;
+    let bridge_j::Exported { program: exported, qualified } = bridge_j::export_lowered(&lowered.program).expect("lowered program exports");
     let mut program = LambdaCompiler::bir_coerced_program(
         exported.program.arena,
         exported.program.block,
@@ -2040,6 +2040,8 @@ fn compared_names(arena: LamArena, root: Lam, resolver: Option<&crate::js_ir::Mo
         lowered.coerced.reservations.clone(),
     );
     program.modules = lowered.modules.iter().map(|import| bir.pools.j_modules[import.index()].clone()).collect();
+    // The pass runs on qualified references, as in check mode.
+    bridge_j::qualify(&mut program, &qualified);
     let stats = match crate::emit::compare_with_pass(&lowered.printed, &idents, &modules, &free, &program, resolver, jsx_preserve) {
         Ok(stats) => stats,
         Err(reason) => {
