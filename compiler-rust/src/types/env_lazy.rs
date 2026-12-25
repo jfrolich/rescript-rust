@@ -2105,6 +2105,28 @@ fn access_path_is_direct_opened_component(env: &super::env::Env, access_path: &P
         && env.path_starts_with_opened_component(access_path)
 }
 
+/// The declaration of an alias in a loaded unit with its target at the path the
+/// modules around it give it (`prefix_idents`, compiler/ml/env.ml:1530, before
+/// `scrape_alias`, env.ml:1517). As declared the target starts at an identifier
+/// only the unit binds: another unit of the same shape has the same stamps, and
+/// the components kept under that path are of whichever unit asked first.
+/// `None` when there is nothing to place. Cost: one probe a module out to the
+/// one that binds the target.
+fn placed_alias_decl(stored: &StoredModuleComponents) -> Option<ModuleDeclaration> {
+    let ModuleType::MtyAlias(presence, target) = &stored.module_decl.md_type else {
+        return None;
+    };
+    let around = stored.parent_context.as_ref()?;
+    if !around.path().head_opt().is_some_and(|head| head.is_persistent()) {
+        return None;
+    }
+    let placed = crate::cmi::enclosing_names::qualify(target, &mut |id| around.place(id))?;
+    Some(ModuleDeclaration {
+        md_type: ModuleType::MtyAlias(*presence, Arc::new(placed)),
+        ..stored.module_decl.clone()
+    })
+}
+
 fn build_local_module_components(
     stored: &StoredModuleComponents,
     pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
@@ -2113,7 +2135,8 @@ fn build_local_module_components(
 ) -> Option<QualifiedModuleComponents> {
     let env = stored.seed_env.as_ref();
     let access_path = &stored.access_path;
-    let md = &stored.module_decl;
+    let placed = placed_alias_decl(stored);
+    let md = placed.as_ref().unwrap_or(&stored.module_decl);
     let parent_substitution_context = stored
         .parent_context
         .as_ref()
