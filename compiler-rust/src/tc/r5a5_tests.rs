@@ -575,7 +575,9 @@ fn variants_are_linear() {
             )
         },
         true,
-        30,
+        // 1 of them the end of the unit: the constructor asked for its name in
+        // JavaScript (`JsNames::clash` looks at each binding).
+        30 + 1,
     );
 }
 
@@ -604,16 +606,16 @@ fn groups_of_variants_are_linear() {
         "variants with one constructor",
         |n| group(n, &|_| "X".to_string()),
         true,
-        // 5 of them the end of the unit: the type, its use and the constructor
-        // marked, the two binders asked.
-        30 + 5,
+        // 7 of them the end of the unit: the type, its use and the constructor
+        // marked, the two binders asked, also for a name in JavaScript.
+        30 + 7,
     );
     linear(
         "variants with a constructor each",
         |n| group(n, &|at| format!("X{at}")),
         true,
-        // 5 of them the end of the unit: as above.
-        30 + 5,
+        // 7 of them the end of the unit: as above.
+        30 + 7,
     );
     let mut side = NewSide::new();
     side.check(&group(1_000, &|_| "X".to_string())).unwrap();

@@ -41,7 +41,9 @@ pub const DB_FILE: &str = "rescript.sqlite";
 // stored without the hash.
 // 24: the tag of a record that omits fields has all labels of its type.
 // 25: a read of an inline record in a function to inline has the constructor.
-const SCHEMA_VERSION: i64 = 25;
+// 26: every type node of a stored interface is generic. A lower level made the
+// uses of a value of another unit one node.
+const SCHEMA_VERSION: i64 = 26;
 
 const SCHEMA: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;

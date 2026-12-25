@@ -301,7 +301,7 @@ fn kinds(text: &str, interface: bool) -> Vec<(String, Option<PrimitiveKindRow>, 
     let (arena, file) = resolved(text, interface);
     let unit = file.unit(&arena);
     let mut checked = side.worker.check_unit(&unit, &mut side.units).expect(text);
-    let segment = checked.publish(&unit, None);
+    let segment = checked.publish(&unit, None).expect(text);
     let rows = &segment.signature;
     let values = rows.values.iter().zip(rows.ordered_items.iter());
     values
@@ -554,7 +554,8 @@ fn externals_are_linear() {
         let unit = file.unit(&arena);
         steps::scope(|| {
             let checked = side.worker.check_unit(&unit, &mut side.units);
-            checked.expect("accepted").publish(&unit, None);
+            let published = checked.expect("accepted").publish(&unit, None);
+            assert!(published.is_ok());
         })
     };
     let parameters = |n: usize| {
