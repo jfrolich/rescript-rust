@@ -56,7 +56,9 @@ impl<'a> Walker<'a> {
                 Err(declined) => return Err(declined),
             }
         };
-        self.annot.scopes.use_found(found, key, loc);
+        self.annot
+            .scopes
+            .use_path(&self.annot.st.modules, found, key, loc);
         let scheme = match found.item.kind() {
             ResolvedKind::Binder(binder) => {
                 if self.annot.scopes.binders.used[binder.0 as usize] & RECURSIVE != 0 {
@@ -477,8 +479,7 @@ impl<'a> Walker<'a> {
                 loc: self.w.pats.locs[pat as usize],
             });
             let ty = Ty(self.w.values[types + at]);
-            let warnings = self.w.frames.last().expect("a frame is open").walk.warnings;
-            self.check_cases(node, ty, first..first + 1, true, warnings)?;
+            self.check_cases(node, ty, first..first + 1, true)?;
         }
         Ok(())
     }
