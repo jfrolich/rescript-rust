@@ -148,6 +148,7 @@ tests/js_output_parity/fixtures/unused_recursive_functions.res
 tests/js_output_parity/fixtures/inline_record_equal_arms.res	
 tests/js_output_parity/fixtures/range_to_shadowed_global.res	
 tests/js_output_parity/fixtures/default_once_and_literal.res	
+tests/js_output_parity/fixtures/default_at_two_checks.res	
 tests/js_output_parity/fixtures/undefined_tag_with_payload.res	
 tests/js_output_parity/fixtures/compare_unboxed_content.res	
 tests/js_output_parity/fixtures/immediate_content_later_in_group.res	

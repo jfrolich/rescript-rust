@@ -253,16 +253,29 @@ fn held_loop(a: &mut LamArena, i: Ident, of: Ident, body: Lam) -> Lam {
 /// other }` over a variant without tags whose literal 42 no clause names: `other`
 /// prints under `x === 42` and at the end.
 fn printed_twice(a: &mut LamArena, x: Ident, other: Lam) -> Lam {
+    use crate::types::{VariantBlockType as Kind, VariantLiteralTag};
+    let kinds = vec![Kind::Number, Kind::Object];
+    untagged_switch(a, x, (vec![VariantLiteralTag::Int(42)], kinds.clone()), kinds, other)
+}
+
+/// `switch x { | named[0](_) => ext("n") | named[1](_) => ext("o") | _ => other }`
+/// over the variant without tags that has `literals` and `kinds`.
+fn untagged_switch(
+    a: &mut LamArena,
+    x: Ident,
+    (literal_tags, block_types): (Vec<crate::types::VariantLiteralTag>, Vec<crate::types::VariantBlockType>),
+    named: Vec<crate::types::VariantBlockType>,
+    other: Lam,
+) -> Lam {
     use crate::lambda::lam_constant::Constant;
     use crate::lambda::{SwitchDispatch, SwitchKey};
-    use crate::types::{VariantBlock, VariantBlockType, VariantConstructorCase as Case, VariantLiteralTag, VariantMatchingFacts, VariantTag};
-    let kinds = vec![VariantBlockType::Number, VariantBlockType::Object];
-    let blocks: Vec<_> = kinds
-        .iter()
-        .map(|kind| {
-            let name = format!("{kind:?}");
+    use crate::types::{VariantBlock, VariantConstructorCase as Case, VariantLiteralTag, VariantMatchingFacts, VariantTag};
+    let blocks: Vec<_> = named
+        .into_iter()
+        .map(|block_type| {
+            let name = format!("{block_type:?}");
             let tag = VariantTag { name: crate::name::Name::new(&name), literal: VariantLiteralTag::String(name) };
-            SwitchKey::Constructor(Case::Block(VariantBlock::Untagged { tag, block_type: kind.clone() }))
+            SwitchKey::Constructor(Case::Block(VariantBlock::Untagged { tag, block_type }))
         })
         .collect();
     let clauses = ["n", "o"].map(|text| {
@@ -270,7 +283,7 @@ fn printed_twice(a: &mut LamArena, x: Ident, other: Lam) -> Lam {
         ext_call(a, &[argument])
     });
     let actions = a.add_list(&[clauses[0], clauses[1], other]);
-    let facts = VariantMatchingFacts { tag_name: None, literal_tags: vec![VariantLiteralTag::Int(42)], block_types: kinds };
+    let facts = VariantMatchingFacts { tag_name: None, literal_tags, block_types };
     let header = a.add_switch(false, [], false, blocks, true, SwitchDispatch::Variant(facts));
     let scrutinee = a.var(x);
     a.switch_raw(scrutinee, actions, header)
@@ -383,6 +396,31 @@ fn a_clause_for_a_literal_and_the_default_has_two_temporaries() {
         (vec![declare(y, one), declare(f, function)], vec![f, y])
     }, "a clause with a temporary");
     assert!(["let tmp;", "let tmp$1;"].iter().all(|name| text.matches(name).count() == 1), "{text}");
+}
+
+/// A default that is reached by two checks is one block in OCaml
+/// (compiler/core/lam_compile.ml:983), so the variable the lowering makes in it
+/// is one in both places, and the two branches are one. Another variable in each
+/// place prints the default twice.
+#[test]
+fn a_default_behind_two_checks_has_one_temporary() {
+    use crate::types::{ClassBlocks, ShapeAllocation, VariantBlockType as Kind, VariantInstance};
+    let [f, _, _, x, _] = F();
+    let (text, _) = shaken(|a| {
+        let (tried, caught) = (ext_call(a, &[]), int(a, 1));
+        let value = a.try_(tried, id("e", 60), caught);
+        let other = ext_call(a, &[value]);
+        let array = Kind::Instance(VariantInstance::Array(ShapeAllocation::TUPLE_ARRAY));
+        let class = Kind::Instance(VariantInstance::Class { name: "Date".into(), ancestors: vec![], blocks: ClassBlocks::fresh(0) });
+        let named = vec![class, Kind::Function];
+        // An array goes to the default before the class is asked for, an object
+        // behind the function.
+        let kinds = vec![array, named[0].clone(), named[1].clone(), Kind::Object];
+        let body = untagged_switch(a, x, (vec![], kinds), named, other);
+        let function = lambda(a, &[x], body);
+        (vec![declare(f, function)], vec![f])
+    }, "a default behind two checks");
+    assert_eq!((text.matches("let tmp;").count(), text.matches("tmp$1").count()), (1, 0), "{text}");
 }
 
 #[test]
