@@ -30337,6 +30337,23 @@ does not come to the dict pattern, both give the example:
   type, today's checker refuses as OCaml does and the new one accepts. What
   OCaml accepts has the same type in the new checker: the left operand's type
   only becomes known, never another one.
+  When both refuse, the error can stand at another operand: at the one that does
+  not fit the left one's type, instead of at the left one.
+
+  ```rescript
+  let real = (x: float) => x
+  let h = x => x + {let _ = real(x); 1n}
+  ```
+
+  OCaml reports `x`, a `float` where a `bigint` is expected, the new checker `1n`,
+  as both do for `x => {let _ = real(x); x + 1n}`. Today's checker reports `1n`
+  too, and `x`, as OCaml, when `real` takes an abbreviation of `float`. The new
+  checker's answer is always the one of the program that says the type before the
+  operator (`an_operand_settled_by_the_other_is_as_if_settled_before`).
+  Of 1,980 such programs (12 operators, 5 types said, 11 ends of the right
+  operand, 3 shapes) OCaml answers 1,320 alike, refuses 312 that the new checker
+  accepts, and has the error elsewhere in 348; with the type said before the
+  operator all 1,980 are answered alike, in verdict and place.
 - **N-3, warnings once.** OCaml and today's checker type an operand again to give
   it the other one's type, so what is warned of in it is warned of twice, and
   2^n times below `n` operators nested to the right. The new checker types it once

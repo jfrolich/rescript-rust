@@ -1191,7 +1191,7 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("| A{at}(y) => y"), " ")
             )
         },
-        103,
+        102,
     );
     linear(
         "n cases of another unit's type",
@@ -1202,7 +1202,7 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("| Big.A{at}(y) => y"), " ")
             )
         },
-        99,
+        97,
     );
     linear(
         "n constructors built of another unit's type",
@@ -1222,7 +1222,7 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("r.f{}", n - 1 - at), ", ")
             )
         },
-        130,
+        127,
     );
     linear(
         "n fields of another unit's type built, matched and read",
@@ -1235,7 +1235,7 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("r.f{}", n - 1 - at), ", ")
             )
         },
-        142,
+        139,
     );
     linear(
         "n types with one label, each used by its known type",
@@ -1263,7 +1263,7 @@ fn what_is_written_is_linear() {
                 "]))".repeat(n)
             )
         },
-        84,
+        81,
     );
     linear(
         "an expression n deep",
@@ -1280,7 +1280,7 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("({at}, y)"), " | ")
             )
         },
-        70,
+        67,
     );
     linear(
         "n variables on both sides of an or-pattern",
@@ -1289,7 +1289,7 @@ fn what_is_written_is_linear() {
             let part = format!("[{}]", join(n, |at| format!("x{at}"), ", "));
             format!("let f = x => switch x {{ | {part} | {part} => 1 }}")
         },
-        25,
+        23,
     );
     linear(
         "n names for one pattern",
@@ -1301,7 +1301,7 @@ fn what_is_written_is_linear() {
                 "(".repeat(n)
             )
         },
-        11,
+        8,
     );
     linear(
         "n switches one in the other",
@@ -1313,7 +1313,7 @@ fn what_is_written_is_linear() {
                 " }".repeat(n)
             )
         },
-        12,
+        9,
     );
 }
 
