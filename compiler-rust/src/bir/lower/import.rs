@@ -540,7 +540,7 @@ mod tests {
             let mut member = a.prim_raw(Primitive::Pfield(0, FieldDbgInfo::Module { name: "x".into() }), &[module], LamLoc::NONE);
             if called {
                 let argument = a.unit();
-                let call = a.apply_raw(member, &[argument], crate::lambda::ApInfo { loc: LamLoc::NONE, status: crate::lambda::ApplyStatus::Na });
+                let call = a.apply_raw(member, &[argument], crate::lambda::ApInfo { loc: LamLoc::NONE });
                 member = a.function_(1, &[Ident::new("p", 7, crate::ident::IdentFlags::NONE)], call, Default::default(), LamLoc::NONE);
             }
             let import = a.prim_raw(Primitive::Pimport(Box::new(ImportSource::ImportModule { module_: id, path: vec!["y".into()] })), &[], LamLoc::NONE);

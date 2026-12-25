@@ -16149,3 +16149,124 @@ C: warnings. D: `both`. E: digest, incremental, watch. The meter gets its third 
 60%: measured with A. (2) The types of a segment and those of the typed tree are converted
 apart, into one context; a type both name is then two nodes. The lowering compares no
 nodes by address where I read it; the JavaScript of step B is the test.
+
+### 10.25 R6e as designed: externals, runtime representations, coercions of declared types
+
+Decisions are numbered from 180. Nothing here is built and no figure is measured. "Program" means
+that a program was put to the OCaml compiler; every other rule is from reading.
+
+**Externals.** Where the FFI is decided:
+
+| Question | Decided by | Reads an inferred type |
+|---|---|---|
+| intrinsic, FFI or `@inline` constant; the whole description; the rewritten type and attributes | the frontend (`resolve_external`, `inline_const_declaration` in `binary_ast/ppx.rs`), from the syntax; the result is `PrimitiveRepr` in the parse tree | no |
+| conflicting or ill-formed FFI attributes, a name that is no JavaScript name | the frontend; it keeps the error in `PrimRefused` | no |
+| when that error and the warnings are reported | the checker, at the declaration (compiler/ml/typedecl.ml:1939) | no |
+| the arity, and whether it came through an abbreviation | the checker (`parse_arity`, 1916-1925) | yes: the head of the declared type, expanded |
+| whether other units call it as a value | the checker (`no_cross_module_inline`, primitive.ml:72) | no |
+
+180. **The resolver's result is read, never computed again.** `declared_value` takes each arm of
+     `PrimitiveRepr`. Its order is OCaml's: the reserved name `#rescript-inline`; the refusal, after its
+     warnings; the warnings; the sweep for unused attributes (`check_resolved_attributes`, shared with
+     today's checker); the type; `Null_arity_external`, for an intrinsic only. Programs: a bad name
+     comes before the unknown type of the same external, and after an ill-typed item above it.
+181. **One writer of a description.** `ffi`, `ffi_attribute`, `external_declaration` and
+     `inline_constant` move from `bridge/from_old.rs` to `segment_writer.rs`. Both producers call them.
+182. **An external with a relative path is exported as a value** (typemod.ml:1476, typedecl.ml:1982):
+     its row has no primitive, in a structure and in an interface, and no rule of a primitive
+     (`walk/rules.rs`) holds for it. In OCaml the later items see it through an `include`, whose
+     inclusion check marks it as used. The typed tree needs that `include`; R5c's bridge makes it.
+183. **Its warnings are rows** `WarningKind::External`, whose texts are in `WalkState`. A unit without
+     one allocates nothing for them.
+184. **`@obj` whose result is `_`** has an object type after the resolver, so it declines as `ObjectType`
+     until R6b, and not as an external.
+
+**Annotations on declarations.**
+
+185. **One implementation of shapes and layouts.** `value_shape`, `payload_kind`, `declaration_shape`,
+     `resolve_shapes`, `check_manifest_annotation`, `layout_from_type_variant` and `check_invariant` in
+     `types/variant_layout.rs`, with `undefinedness` and `abstractness` in `raw_lambda/typeopt.rs`, become
+     generic over a trait that answers what a type's head is, what its declaration states, and its next
+     expansion. Today's checker implements it over `(ctx, env)`, the new one over its graph and tables.
+     An error is returned with the constructor's index; the caller has the location.
+186. **What a declaration states is sparse.** `DeclRow::flags` has one bit left, which says that there is a
+     row in `Decls::stated`: shape, layout, tag name, `type_representation`. The rows are in the order
+     of the type indices and found by halving. A declaration without the bit has the plain layout and no
+     shape, as now, and pays one test. Another unit's are read from its segment (`TypeDetailsRow`).
+187. **The order of a group** (typedecl.ml:405-425, 1505-1660): the annotation's own form before the
+     parameters; `Bad_unboxed_attribute` after the constraints; shapes after the duplicate check, against
+     the environment BEFORE the group plus the group; layouts after the check of free variables; then
+     the annotation against the manifest; then the constraints. A shape needs as many rounds as the
+     group has levels. In dependency order one visit a declaration is enough, which is what is built;
+     a cycle keeps OCaml's bound of 100 expansions.
+
+**Representations.**
+
+188. **`type_representation` and the layout's `unboxed` are two facts** (408-418). The first is for one
+     constructor with one payload, or one immutable field. A coercion asks for either
+     (`runtime_configuration`), immediacy and an inline record for the first alone.
+189. **Immediacy of an unboxed type** is that of its content (1370), at most 100 types deep
+     (`get_unboxed_type_representation`), and unknown for one of the group that is still abstract.
+190. **A match reads the layout.** `Host::runtime` gives the constructor's literal and block kind from
+     the row or the segment; the decline of a foreign untagged variant goes.
+191. **`@as` on a field** is `LabelRow::runtime_name`. Whether a record is an array
+     (`Record_runtime.is_array`) and whether two labels are one (`check_duplicated_labels`) are asked of
+     that name. Program: `{@as("a") x: int, a: int}` is refused at `a`.
+
+**Inline records.**
+
+192. **The record of a constructor is a declaration of its own**, after those of the group, with a type
+     index, a `RECORD` row and the path `t.A` (datarepr.ml:70-96, 171). Its parameters are the free variables
+     of its fields and not those of `t`. The constructor has one argument, that type. So building,
+     matching, updating, field access and unification are those of any record. Its labels are entered
+     in no scope (program: `{a: 1}` does not find them).
+193. **It does not escape by one rule** (typecore.ml:2644-2654): an identifier whose type is such a record is
+     allowed only where the walk says so. `Walk` gets `Allowed`, `Required` or `Rejected`: `Allowed` for the
+     record of a field access or an assignment, `Required` for the argument of its constructor, which must
+     be written as an identifier or a record (4751-4765). A pattern of the payload may not be constrained
+     (1600-1610). Program: `A({...r, a: 1})`, `A(r)` and `r.a = 2` pass, `[r]` and `A(x)` of a parameter do not.
+194. **`{x: {y: int}}`** gives declarations of the parser with `Inline_record_definition`. They are ordinary
+     ones; `type_inlined_types` of the publication lists them.
+
+**Spreads.**
+
+195. **In a record**, when the labels are translated (`expand_labels_with_type_spreads`). The type's
+     declaration is asked after every abbreviation, but its arguments are those of the type AS WRITTEN,
+     put in by the NAME of the parameter, and only when their number is the same. So
+     `type k = a<int>; type b = {...k}` leaves `'a` unbound and is refused (program). Without a record
+     the fields together are refused (program: an object, and a type of the same group); alone it is an
+     object type, `ObjectType` until R6b.
+196. **In a variant**, before the group has names (`expand_variant_spreads`): the type is looked up in the
+     environment before the group. Refused, each with its own error: no such type (also one of the group),
+     parameters, `bool` and `unit`, no variant, a constructor twice, another configuration of `@unboxed`
+     or `@tag`. All are programs.
+
+**Coercions.** Table of 8.13, steps 9 and 11 of `subtype_pair`.
+
+197. **The kernel asks for a declaration through a supplier**, as for a package: head, privacy,
+     configuration, constructors with tag and arguments, labels. Without one the arms are refused.
+198. **A constraint keeps its context by index** into a side table, `NONE` for most; written in
+     `Mode::Explain` only. `Constraint` stays at 16 bytes if `trace` and the context share a row.
+199. **The arguments of two constructors are a probe** (3900, 3934): they coerce when no constraint was
+     made. OCaml lets every exception inside mean "no". A probe is a frame with the length of the constraints;
+     what it made is cut off. **The table of pairs is not cut back**: a pair that failed inside a
+     probe counts as done afterwards, as in OCaml. That accepts nothing wrong: the failed probe leaves
+     the constraint of its two declarations, which fails or fails the probe around it. It decides which
+     pair a message names, and bounds the work: a pair is visited once a coercion. Two records are no probe:
+     their constraints stay (3990).
+200. **Constructors and labels of the two sides are matched through a dense table by `Name`**, 1 step a
+     member. OCaml's order is kept: the violations of a record come out last first, and so do its fields.
+
+**Expected**, to be contradicted by the meter: an FFI external 1.2 times an intrinsic one; a plain
+declaration 1 instruction more; a layout 60 instructions a constructor; a coercion of two variants
+40 a constructor.
+
+**Tests.** The programs above are fixed tests against OCaml's text. Generated units: externals with every
+attribute alone and in pairs; declarations with annotations, spreads, inline records; coercions between all
+types of a unit. Steps at 1,000 and 10,000: the attributes and parameters of an external, a chain and a
+group of abbreviations with shapes, the constructors of a layout, labels of a spread, spreads of one
+variant, two recursive variants coerced, a nest of coercions.
+
+**Unsure.** (1) Whether the default build keeps its instruction count when 185
+makes today's functions generic; if not, the trait stays and its implementation is changed. (2) An
+inline record of a type with constraints on its parameters.

@@ -1891,8 +1891,8 @@ mod counterexample_tests {
     #[test]
     fn a_function_inherits_the_names_of_what_an_expression_moved_into_it_reads() {
         // G10: `let f = param => { return param' => g(param, param') }`,
-        // the eta-expansion of a partial application whose argument reads
-        // the local `param`: the fresh parameter is `param$1`.
+        // a function made around an argument that reads the local `param`:
+        // the fresh parameter is `param$1`.
         let (f, param, fresh, g) = (id("f", 1), id("param", 2), id("param", 3), id("g", 10));
         let mut a = JsArena::new();
         let callee = var(&mut a, g);

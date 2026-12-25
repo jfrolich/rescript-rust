@@ -1,0 +1,11 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/illegal_letrec_only_unboxed_constructor.res[0m:[2m3:13-18[0m
+
+  1 [2m│[0m @unboxed type rec t = Box(array<t>)
+  2 [2m│[0m 
+  [1;31m3[0m [2m│[0m let rec x = [1;31mBox(y)[0m
+  4 [2m│[0m and y = [x]
+  5 [2m│[0m 
+
+  This kind of expression is not allowed as right-hand side of `let rec`
