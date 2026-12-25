@@ -202,6 +202,22 @@ impl Facts {
     pub(super) fn comparable(&self) -> bool { self.comparable }
 }
 
+/// The hash of `primitive` for the grouping of equal cases: two that
+/// `Primitive::eq_approx` calls equal have one hash. `bytes` is reused. Cost:
+/// one step per byte of the encoding.
+fn primitive_hash(primitive: &crate::lambda::lam_primitive::Primitive, bytes: &mut Vec<u8>) -> u64 {
+    use crate::lambda::lam_primitive::Primitive;
+    use std::hash::{Hash, Hasher};
+    match primitive {
+        Primitive::PjsCall(call) => crate::binser::to_vec_reuse(&(&call.prim_name, &call.arg_types, &call.ffi), bytes),
+        p => crate::binser::to_vec_reuse(p.compared().as_ref().unwrap_or(p), bytes),
+    }
+    .expect("the encoding of a primitive");
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hash);
+    hash.finish()
+}
+
 impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// V: stable_group_switch_cases, C: filtered_switch_case_refs. Expected
     /// O(c + reachable nodes + confirmed equal nodes); collision candidates
@@ -939,21 +955,10 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// reused, not allocated per payload or per source occurrence.
     pub(super) fn prepare_switch_hashes(&mut self) {
         use crate::bir::Constant as C;
-        use crate::lambda::lam_primitive::Primitive;
         use std::hash::{Hash, Hasher};
         let mut bytes = std::mem::take(&mut self.switch_hash_bytes);
         for p in &self.arena.pools.prims[self.switch_primitive_hashes.len()..] {
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            match &p.primitive {
-                Primitive::PjsCall(call) => crate::binser::to_vec_reuse(
-                    &(&call.prim_name, &call.arg_types, &call.ffi),
-                    &mut bytes,
-                )
-                .unwrap(),
-                p => crate::binser::to_vec_reuse(p, &mut bytes).unwrap(),
-            }
-            bytes.hash(&mut h);
-            self.switch_primitive_hashes.push(h.finish());
+            self.switch_primitive_hashes.push(primitive_hash(&p.primitive, &mut bytes));
         }
         for c in &self.arena.pools.consts[self.switch_constant_hashes.len()..] {
             let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -1201,6 +1206,43 @@ mod tests {
         let info = a.add_str_switch(keys.iter().map(String::as_str), default);
         let root = a.string_switch_raw(x, actions, info);
         super::super::oracle_tests::compare(a, root);
+    }
+
+    /// Accesses that are equal have one hash, so that the cases that hold them
+    /// are compared: the constructor of the arm is in neither. Interning keeps
+    /// two reads apart that differ in it, as each reads its own.
+    #[test]
+    fn equal_field_accesses_have_one_hash() {
+        use crate::bir::{Bir, PrimPayload};
+        use crate::lambda::lam_compat::{ArmConstructor, FieldDbgInfo as Read, SetFieldDbgInfo as Write};
+        let constructors = [ArmConstructor::UNKNOWN, ArmConstructor::new("Aa"), ArmConstructor::new("Bb")];
+        let name = |name: &str| crate::name::Name::new(name);
+        let mut accesses = Vec::new();
+        for position in [0, 1] {
+            for field in ["a", "b"] {
+                for constructor in constructors {
+                    accesses.push(P::Pfield(position, Read::RecordInline { name: name(field), constructor }));
+                    accesses.push(P::Psetfield(position, Write::RecordInlineSet(name(field), constructor)));
+                }
+                accesses.push(P::Pfield(position, Read::Record { name: name(field) }));
+                accesses.push(P::Psetfield(position, Write::RecordSet(name(field))));
+            }
+        }
+        let mut bytes = Vec::new();
+        let mut equal = 0;
+        for left in &accesses {
+            for right in &accesses {
+                let same = left.eq_approx(right);
+                assert_eq!(same, super::primitive_hash(left, &mut bytes) == super::primitive_hash(right, &mut bytes), "{left:?} and {right:?}");
+                equal += usize::from(same);
+            }
+        }
+        // Eight groups of three constructors, eight accesses of a plain record.
+        assert_eq!(equal, 8 * 9 + 8);
+        let mut bir = Bir::default();
+        let ids: std::collections::HashSet<_> =
+            accesses.iter().map(|p| bir.intern_prim(PrimPayload { primitive: p.clone(), loc: LamLoc::NONE })).collect();
+        assert_eq!(ids.len(), accesses.len());
     }
 
     #[test]

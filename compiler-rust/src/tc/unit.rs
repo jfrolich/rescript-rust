@@ -21,6 +21,7 @@ use super::unify::Checker;
 use super::walk::typetexp::{Annot, AnnotState};
 use super::walk::{Error, ErrorKind, WalkState, Walker};
 use super::{Declined, Stop};
+use crate::binary_ast::derive::plan::DerivedIdx;
 use crate::diagnostics::WarningConfig;
 use crate::js_ir::printer::convert_ident_cow;
 use crate::parse_arena::{CoreTypeIdx, ExprIdx, ParseArena};
@@ -61,6 +62,8 @@ pub(super) enum Item<'a> {
     /// An external the resolver leaves as written, or a value of an interface,
     /// and the location of the item (`val_loc`).
     Declared(&'a ValueDescription, u32),
+    /// A derived item, which has a plan and no syntax.
+    Derived(DerivedIdx),
     /// An attribute that says nothing to a checker of types.
     Nothing,
     Declined(Declined),
@@ -120,7 +123,7 @@ impl<'a> Items<'a> {
                 StructureItemDesc::Pstr_extension(_) | StructureItemDesc::Pstr_raw(_) => {
                     Declined::ExtensionItem
                 }
-                StructureItemDesc::Pstr_derived(_) => Declined::DerivedItem,
+                StructureItemDesc::Pstr_derived(idx) => return Item::Derived(*idx),
             },
             Items::Interface(items) => match &items[at].psig_desc {
                 SignatureItemDesc::Psig_type(types) => {
@@ -211,7 +214,11 @@ pub fn scan_unit(unit: &Unit<'_>) -> Result<(), Declined> {
         super::steps::tick();
         match unit.items.item(unit.arena, at) {
             Item::Types(_, declarations) => scan_group(unit.arena, declarations)?,
-            Item::Values(..) | Item::Evaluated(..) | Item::Declared(..) | Item::Nothing => {}
+            Item::Values(..)
+            | Item::Evaluated(..)
+            | Item::Declared(..)
+            | Item::Derived(_)
+            | Item::Nothing => {}
             Item::Declined(reason) => return Err(reason),
         }
     }
@@ -507,7 +514,8 @@ impl Worker {
     /// Nothing is printed, published or kept: a warning is a row that goes
     /// with the unit. An implementation with an interface, and any unit with
     /// an item that [`Item`] declines, is
-    /// `Stop::Declined`, so `Ok` says that every item was checked. The
+    /// `Stop::Declined`; one with a derived item whose plan does not hold is
+    /// `Stop::General`, and is to be offered from its general form. So `Ok` says that every item was checked. The
     /// interface itself is a unit like any other.
     ///
     /// Cost: [`scan_unit`]; the opens, a few steps each; then
@@ -653,6 +661,25 @@ impl Worker {
                         units: source,
                     };
                     Walker { annot, decls, w }.declared_value(value, loc)?;
+                    self.values.push(self.w.exports.len() as u32);
+                }
+                Item::Derived(idx) => {
+                    let Worker {
+                        c,
+                        scopes,
+                        decls,
+                        st,
+                        w,
+                        ..
+                    } = self;
+                    let annot = Annot {
+                        c,
+                        scopes,
+                        arena: unit.arena,
+                        st,
+                        units: source,
+                    };
+                    Walker { annot, decls, w }.derived_item(idx)?;
                     self.values.push(self.w.exports.len() as u32);
                 }
                 Item::Nothing => {}
