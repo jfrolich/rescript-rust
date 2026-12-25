@@ -88,9 +88,14 @@ fn compare_oracle(mut arena: LamArena, root: Lam, resolver: Option<&crate::js_ir
             let mut counts = crate::lambda::js_pass_tailcall_inline::UseCounts::default();
             crate::js_ir::walk::walk_block(&mut counts, &actual.program.arena, &actual.program.block);
             let scope = lowered.program.arena.js_scope.as_ref().unwrap();
+            // A copy of a source has variables of its own under the identifiers
+            // of the first (`State::copy_source`): one count for them all.
+            let mut remaining = std::collections::HashMap::<Ident, usize>::new();
             for (index, row) in scope.uses.iter().enumerate() {
-                let ident = lowered.program.idents[index];
-                assert_eq!(row.remaining as usize, counts.counts.get(&ident).copied().unwrap_or(0),
+                *remaining.entry(lowered.program.idents[index]).or_default() += row.remaining as usize;
+            }
+            for (ident, remaining) in remaining {
+                assert_eq!(remaining, counts.counts.get(&ident).copied().unwrap_or(0),
                     "occurrences of {ident:?}, context {cx:?}");
             }
             let mut compiler = LambdaCompiler::new();

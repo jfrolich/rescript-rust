@@ -149,7 +149,8 @@ pub(super) fn is_untagged(h: &SwitchHeader<'_>) -> bool {
 
 impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// V: compile_named_variant_switch_*_statements / uses_named_variant_switch.
-    /// O(keys + fingerprint/grouping work), with two bounded side plans.
+    /// O(keys + fingerprint/grouping work), with two bounded side plans, and one
+    /// step per node of a default that both sides have: the second gets a copy.
     pub(super) fn named_variant(
         &mut self,
         cx: Cx,
@@ -206,7 +207,12 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             }
             let range = if block { n..total } else { 0..n };
             let full = if block { block_full } else { const_full };
-            let fallback = if full { None } else { default };
+            let mut fallback = if full { None } else { default };
+            // compiler/core/lam_compile.ml:884-890: the default is compiled for
+            // the constants and again for the blocks.
+            if block && !const_full && selected.is_none() {
+                fallback = fallback.map(|default| self.copy_source(default));
+            }
             let actions = self.source.lists.slice_append(operands, range.start, range.len(), fallback);
             let side_header = self.arena.switch_record(crate::bir::SwitchRecord {
                 keys: crate::bir::KeySpan { start: imported.keys.start + range.start as u32, len: range.len() as u32 },
@@ -601,6 +607,89 @@ mod tests {
             }
         }
     }
+    /// `switch x { | C => 0 | K(_) => 1 | _ => default }`, both sides incomplete.
+    fn with_default(a: &mut LamArena, default: crate::lambda::arena::Lam) -> crate::lambda::arena::Lam {
+        let tag = crate::types::VariantTag { name: crate::name::Name::new("C"), literal: Literal::String("C".into()) };
+        let block = SwitchKey::Constructor(Case::Block(crate::types::VariantBlock::Tagged(
+            crate::types::variant_runtime::TaggedBlock { tag: tag.clone(), tag_name: Some("kind".into()) },
+        )));
+        let [zero, one] = [0, 1].map(|i| a.const_(C::Int { i, comment: None }));
+        let actions = a.add_list(&[zero, one, default]);
+        let info = a.add_switch(false, [SwitchKey::Constructor(Case::Constant(tag))], false, [block], true,
+            SwitchDispatch::Variant(crate::types::VariantMatchingFacts {
+                tag_name: Some("kind".into()), literal_tags: vec![Literal::String("C".into())], block_types: vec![],
+            }));
+        let x = a.var(Ident::new("x", 10, crate::ident::IdentFlags::NONE));
+        a.switch_raw(x, actions, info)
+    }
+
+    /// The default is lowered for the constants and again for the blocks. Each
+    /// time it has variables, a label and a function of its own, and the text is
+    /// that of the backend in use, which compiles it twice.
+    #[test]
+    fn a_default_of_both_sides_binds_in_each() {
+        use crate::lambda::lam_compat::LetKind;
+        let id = |name: &str, stamp| Ident::new(name, stamp, crate::ident::IdentFlags::NONE);
+        let effect = |a: &mut LamArena, name: &str| {
+            let x = a.var(id(name, 10));
+            a.prim_raw(P::PinitMod, &[x], LamLoc::NONE)
+        };
+        let bound = |a: &mut LamArena| {
+            let (value, y) = (effect(a, "x"), a.var(id("y", 11)));
+            let body = a.prim_raw(P::PinitMod, &[y], LamLoc::NONE);
+            let body = a.seq_raw(body, y);
+            a.let_(LetKind::Strict, id("y", 11), value, body)
+        };
+        let caught = |a: &mut LamArena| {
+            let (test, value, z) = (a.var(id("t", 14)), effect(a, "x"), a.var(id("z", 12)));
+            let (exit, other) = (a.static_raise(3, &[value]), effect(a, "x"));
+            let body = a.if_raw(test, exit, other);
+            a.static_catch(body, 3, &[id("z", 12)], z)
+        };
+        let function = |a: &mut LamArena| {
+            let body = bound(a);
+            a.function_(1, &[id("p", 13)], body, Default::default(), LamLoc::NONE)
+        };
+        for make in [&bound as &dyn Fn(&mut LamArena) -> crate::lambda::arena::Lam, &caught, &function] {
+            for depth in 1..=3 {
+                let mut a = LamArena::new();
+                let mut root = make(&mut a);
+                for _ in 0..depth {
+                    root = with_default(&mut a, root);
+                }
+                super::super::oracle_tests::compare(a, root);
+            }
+        }
+    }
+
+    /// A default inside a default doubles at each level, as in the text; the
+    /// copies add steps for the nodes they make and no more.
+    #[test]
+    fn defaults_in_defaults_cost_the_nodes_they_become() {
+        let mut made = Vec::new();
+        for depth in [4u32, 8, 12] {
+            let mut a = LamArena::new();
+            let y = Ident::new("y", 11, crate::ident::IdentFlags::NONE);
+            let x = a.var(Ident::new("x", 10, crate::ident::IdentFlags::NONE));
+            let (value, body) = (a.prim_raw(P::PinitMod, &[x], LamLoc::NONE), a.var(y));
+            let mut root = a.let_(crate::lambda::lam_compat::LetKind::Strict, y, value, body);
+            for _ in 0..depth {
+                root = with_default(&mut a, root);
+            }
+            let input = crate::bir::bridge::import_lambda(&a, root).unwrap();
+            let root = input.root;
+            let mut state = State::new(input);
+            let before = state.source.nodes.len();
+            let out = state.probe(Cx::returning(), root).unwrap();
+            state.realize(Cx::returning(), out);
+            made.push(((state.source.nodes.len() - before) as u32, 1 << depth));
+        }
+        println!("source nodes copied, places of the innermost default: {made:?}");
+        for (nodes, places) in made {
+            assert!(nodes < 16 * places, "{nodes} nodes for {places} places");
+        }
+    }
+
     #[test]
     fn named_literal_tags_and_bound_scrutinees() {
         for literal in [
