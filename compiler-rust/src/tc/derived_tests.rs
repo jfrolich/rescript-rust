@@ -35,26 +35,40 @@ fn options(opens: &[String], plans: bool) -> CompilerOptions {
 const OWNER: &str = "open Lib
 type j = JSON.t
 let j_encodeJson = (v: j): JSON.t => v
+let j_encode = j_encodeJson
 let j_decode = (v: JSON.t): Spice.result<j> => Ok(v)
 type n = int
 let n_encodeJson = Spice.intToJson
+let n_encode = n_encodeJson
 let n_decode = Spice.intFromJson
 type old = int
 @deprecated(\"encoder gone\") let old_encodeJson = Spice.intToJson
 @deprecated(\"decoder gone\") let old_decode = Spice.intFromJson
 type r = {base: int}
 let r_encodeJson = (_: r): JSON.t => JSON.Null
+let r_encode = r_encodeJson
 let r_decode = (_: JSON.t): Spice.result<r> => Ok({base: 0})
 module A = {
   type t = int
   let t_encodeJson = Spice.intToJson
+  let t_encode = t_encodeJson
   let t_decode = Spice.intFromJson
 }
 module B = {
   type t = r
   let t_encodeJson = r_encodeJson
+  let t_encode = t_encodeJson
   let t_decode = r_decode
 }
+";
+
+/// The codecs of dictionaries, which `RECORD_LIBRARY` does not have, with the types of
+/// those in `tests/ppx_spice/src/Spice.res`.
+const DICTS: &str = "\
+  let dictToJson = (_: 'a => JSON.t, _: dict<'a>): JSON.t => JSON.Null
+  let dictOptionalToJson = (_: 'a => option<JSON.t>, _: dict<'a>): JSON.t => JSON.Null
+  let dictFromJson = (_: JSON.t => result<'a>, j: JSON.t): result<dict<'a>> =>
+    Error({path: \"\", message: \"Not a dict\", value: j})
 ";
 
 /// `RECORD_LIBRARY` with tagged variants for the JSON type and `Null.t`. A codec has
@@ -64,6 +78,10 @@ fn tagged_library() -> String {
     RECORD_LIBRARY
         .replace("@unboxed", "")
         .replace("@as(null) ", "")
+        .replace(
+            "  let filterOptional =",
+            &format!("{DICTS}  let filterOptional ="),
+        )
 }
 
 /// A library that takes the arguments of one codec one at a time.
@@ -134,9 +152,7 @@ impl Around {
         plans: bool,
     ) -> (Result<String, Stop>, usize) {
         let (arena, mut structure) = front(text, plans);
-        if !plans {
-            without_attributes(&arena, &mut structure);
-        }
+        without_attributes(&arena, &mut structure);
         let unit = Unit {
             opens: Opens {
                 nopervasives: true,
@@ -311,7 +327,12 @@ struct Case {
     plain: String,
 }
 
-const AS: &str = "@as(\"other\") ";
+/// The `@as` of the member at a position of its declaration: two of one name are an
+/// error.
+fn renamed(at: u64) -> String {
+    format!("@as(\"other{at}\") ")
+}
+
 const SPREAD: &str = "...Owner.r, ";
 
 struct Generator {
@@ -375,7 +396,7 @@ impl Generator {
         }
         for at in 0..1 + self.random.below(4) {
             if self.one_in(12) {
-                text.push_str(AS);
+                text.push_str(&renamed(at));
             }
             let field = match self.random.below(8) {
                 0 => format!("@spice.key(\"k{at}\") f{at}: {}", self.ty(1)),
@@ -397,7 +418,10 @@ impl Generator {
         let count = 1 + self.random.below(4);
         let mut all = Vec::new();
         for at in 0..count {
-            let renamed = if self.one_in(12) { AS } else { "" };
+            let renamed = match self.one_in(12) {
+                true => renamed(at),
+                false => String::new(),
+            };
             let arguments: Vec<String> = (0..self.random.below(3)).map(|_| self.ty(2)).collect();
             let arguments = match arguments.is_empty() {
                 true => String::new(),
@@ -467,7 +491,9 @@ impl Generator {
                         (false, true) => "@spice.decode ",
                         _ => "@spice ",
                     };
-                    text.push_str(&format!("{body}\n{mark}and u{at} = {{all: array<t{at}>}}\n"));
+                    text.push_str(&format!(
+                        "{body}\n{mark}and u{at} = {{all: array<t{at}>}}\n"
+                    ));
                     let other = coded(format!("u{at}"), false, &this);
                     this.known.push(other);
                 }
@@ -493,7 +519,7 @@ impl Generator {
             let own = coded(format!("t{at}"), parameter, &this);
             this.known.push(own);
         }
-        let plain = text.replace(AS, "");
+        let plain = (0..4).fold(text.clone(), |text, at| text.replace(&renamed(at), ""));
         Case { text, plain }
     }
 }
@@ -559,13 +585,11 @@ impl Around {
         }
         let today = self.today(&text);
         let compare = |answer: &Result<String, Stop>, way: &str| match answer {
-            Ok(values) => {
-                assert_eq!(Ok(values), today.as_ref(), "seed {seed}, {way}\n{text}");
-                "accepted".to_string()
-            }
-            Err(Stop::Error) => {
-                assert!(today.is_err(), "seed {seed}, {way}: refused\n{text}");
-                "refused".to_string()
+            Ok(values) if today.as_ref() == Ok(values) => "accepted".to_string(),
+            Err(Stop::Error) if today.is_err() => "refused".to_string(),
+            Ok(_) | Err(Stop::Error) => {
+                println!("seed {seed}, {way}\n{text}\nnew   {answer:?}\ntoday {today:?}");
+                "DIFFERS".to_string()
             }
             Err(Stop::Declined(reason)) => format!("declined {reason:?}"),
             Err(Stop::General) => "falls back".to_string(),
@@ -620,6 +644,7 @@ fn generated_items_agree_with_their_general_form() {
     for (fate, (_, text)) in &rows {
         println!("first of {fate}:\n{text}");
     }
+    assert_eq!(fates.of(&["DIFFERS"]), 0);
     let least = |parts: &[&str], share: u64| {
         let found = u64::from(fates.of(parts));
         assert!(found * share >= count, "{found} units: {parts:?}");
