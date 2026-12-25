@@ -593,8 +593,10 @@ impl Worker {
     /// JavaScript are an error (`Js_name_clash`), and so is one whose type has a
     /// variable that is not generic (`Non_generalizable`).
     ///
+    /// All names are asked before the first type.
+    ///
     /// Cost: 1 step a value, O(the names' bytes); when an item left such a
-    /// variable `Checker::closed_schema` of each. A name JavaScript cannot
+    /// variable 1 step more and `Checker::closed_schema` of each. A name JavaScript cannot
     /// have, and only that, is spelled anew, which allocates.
     fn check_values(&mut self) -> Result<(), Stop> {
         for at in 0..self.w.exports.len() {
@@ -611,12 +613,19 @@ impl Worker {
                 return Err(self.refuse(ErrorKind::JsNameClash, binder));
             }
             *last = self.generation;
-            if self.w.weak {
-                let scheme = self.scopes.binders.payload[binder];
-                let ty = self.w.schemes[scheme as usize].ty;
-                if !self.c.closed_schema(ty) {
-                    return Err(self.refuse(ErrorKind::NonGeneralizable, binder));
-                }
+        }
+        if !self.w.weak {
+            return Ok(());
+        }
+        for at in 0..self.w.exports.len() {
+            let Some(binder) = self.exported(at) else {
+                continue;
+            };
+            let binder = binder.0 as usize;
+            let scheme = self.scopes.binders.payload[binder];
+            let ty = self.w.schemes[scheme as usize].ty;
+            if !self.c.closed_schema(ty) {
+                return Err(self.refuse(ErrorKind::NonGeneralizable, binder));
             }
         }
         Ok(())

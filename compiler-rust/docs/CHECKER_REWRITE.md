@@ -15523,11 +15523,11 @@ verdicts of decision 93 (a unit that names itself, `-open` of a unit before a mo
       | comparisons in tables without the name, a lookup | 1.9 | 0.5 |
       | of these, for a name asked before below the same number of opens | 77% | 94% |
 
-      `int`, `string` and `unit` lead the list. So a key has a second word pair beside its head, `passed: (from, to)`: no layer from `from` out to `to`, `to` excluded, has the key; `to` is the
-      layer that has it, or `NONE` for the head. A walk that reaches `from` goes on at `to`. An open needs no write: its index is new, so the walk searches it and then meets `from`. A scope that is
-      left needs none either, since an index is not used again in a unit and what is older than a layer never changes. `bind` and `undo_to` of the key clear its pair, for the head decides where a walk ends. `reset` clears the pairs
-      whose `from` is above the frozen layers, from a list; those of the prefix stay for the worker's next unit. `find_below` and the candidates of constructors do not read it.
-      Written only after a miss, so a unit whose names are found at once writes nothing.
+      `int`, `string` and `unit` lead the list. So a key has *runs*, rows of 16 bytes (`scope::Passed`): no layer from `from` out to `to`, `to` excluded, has it, and `to` is the
+      next to look at. A lookup that meets `from` goes on at `to`; one that went past a layer in vain lengthens the run it met or adds one. A run says nothing of the binder in scope,
+      so `bind`, `open` and leaving a scope write nothing: a layer's index is not used again in a unit, and what is older than a layer never changes. The indices fall on the way out, so a run that starts
+      above the layer looked at belongs to a scope that was left, and is dropped then. `reset` empties them by their rows. `find_below` and the candidates of constructors do not read them.
+      A unit whose names are found at once writes nothing. (Built.)
 115. **The set of warnings that is on** is a row of `WalkState::sets`: two 128-bit sets (on, an error). `diagnostics::WarningConfig`
     becomes these two words, so `parse_opt` stays the one reader of a list. Row 0 is the unit's. `Walk::warnings` is the set of an expression, `StructureRow` has that of the items: a floating
     `@@warning` changes it for the items after it in the same structure only (`warning_scope []`, 1717).

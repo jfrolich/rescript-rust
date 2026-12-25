@@ -313,6 +313,24 @@ pub struct ShadowNote {
     pub next: u32,
 }
 
+/// A run of layers without a key, so that a name no open has is searched for
+/// once in each and not at every use: 16 bytes. It says nothing of the binder
+/// in scope, so binding the key and leaving a scope change no row; a layer's
+/// index is not used again in a unit and what is older than it does not
+/// change, so a row stays true. (R5b-5; CHECKER_REWRITE 10.22, decision 114)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Passed {
+    pub key: u32,
+    /// The innermost layer of the run.
+    pub from: u32,
+    /// The layer to look at next, or [`NONE`]: the first beyond the run.
+    pub to: u32,
+    /// The run of the key remembered before, or [`NONE`]; `from` falls along
+    /// the chain.
+    pub older: u32,
+}
+
 /// What a name resolved to: 4 bytes, the value the walk stores in a row
 /// (`ExprRow::resolved`). Bits 31..30: `00` a [`Binder`] of this unit; `10`
 /// a row of `Scopes::imported_members` (an item of a dependency); `11` a
@@ -537,6 +555,11 @@ pub struct Scopes {
     pub layers: Vec<Layer>,
     pub opens: Vec<Open>,
     pub notes: Vec<ShadowNote>,
+    /// Runs of layers without a key. Per unit.
+    pub passed: Vec<Passed>,
+    /// By [`Key`]: the newest row of `passed`, or [`NONE`]; a key beyond the
+    /// end has none. [`Scopes::reset`] empties it by `passed`.
+    pub passed_heads: Vec<u32>,
     /// Member tables of this unit and their rows.
     pub tables: Vec<Table>,
     pub members: Vec<Member>,
@@ -766,6 +789,9 @@ impl Scopes {
         self.layers.truncate(frozen.layers as usize);
         self.opens.truncate(frozen.opens as usize);
         self.notes.clear();
+        for row in self.passed.drain(..) {
+            self.passed_heads[row.key as usize] = NONE;
+        }
         self.tables.truncate(frozen.tables as usize);
         self.members.truncate(frozen.members as usize);
         self.armed.clear();
@@ -981,13 +1007,88 @@ impl Scopes {
 
     /// The binding a lookup of `key` finds (`IdTbl.find_name`,
     /// compiler/ml/env.ml:272-289): the innermost of the head binder and
-    /// the members of the visible layers. 1 step for the head, then one
-    /// [`Scopes::search`] per layer younger than the head binder, innermost
-    /// first, stopping at the first that has the key. With no head binder
-    /// every visible layer is probed. No allocation, no write.
-    pub fn find(&self, key: Key) -> Option<Found> {
+    /// the members of the visible layers. 1 step for the head, then innermost
+    /// first one [`Scopes::search`] a layer younger than the head binder,
+    /// stopping at the first that has the key; a run of layers an earlier
+    /// lookup of the key went past in vain is passed over in 1 step
+    /// ([`Passed`]). Writes a row only after a layer without the key.
+    pub fn find(&mut self, key: Key) -> Option<Found> {
         let head = self.head(key);
-        self.find_from(key, head, self.scopes[self.current as usize].opens)
+        let first = self.scopes[self.current as usize].opens;
+        let at = key.0 as usize;
+        // The innermost run of the key that is still in scope, once met.
+        let mut run = NONE;
+        let mut missed = false;
+        let mut layer = first;
+        let mut found = None;
+        while layer != NONE {
+            let row = self.layers[layer as usize];
+            if head != NONE && row.mark <= head {
+                break;
+            }
+            if run == NONE {
+                // The indices of visible layers fall on the way out, so a run
+                // that starts above this layer was not met: its scope is left.
+                while let Some(&top) = self.passed_heads.get(at)
+                    && top != NONE
+                    && self.passed[top as usize].from >= layer
+                {
+                    #[cfg(test)]
+                    super::steps::tick();
+                    let passed = self.passed[top as usize];
+                    if passed.from == layer {
+                        run = top;
+                        break;
+                    }
+                    self.passed_heads[at] = passed.older;
+                }
+                if run != NONE {
+                    layer = self.passed[run as usize].to;
+                    continue;
+                }
+            }
+            if let Some(member) = self.search(row.table, key) {
+                found = Some(Found {
+                    item: self.resolved(row.table, member),
+                    layer,
+                });
+                break;
+            }
+            missed = true;
+            layer = row.older;
+        }
+        if missed {
+            self.remember(key, first, layer, run);
+        }
+        found.or_else(|| {
+            (head != NONE).then_some(Found {
+                item: Resolved::binder(Binder(head)),
+                layer: NONE,
+            })
+        })
+    }
+
+    /// Amortized O(1), no step: no layer from `from` out to `to` has `key`;
+    /// `run` is the run of the key the lookup met on the way, or [`NONE`].
+    fn remember(&mut self, key: Key, from: u32, to: u32, run: u32) {
+        let at = key.0 as usize;
+        if at >= self.passed_heads.len() {
+            // Every key of a name below `names.len()` is below this.
+            self.passed_heads.resize(8 * self.names.len() as usize, NONE);
+        }
+        if run != NONE {
+            self.passed[run as usize].to = to;
+            if self.passed[run as usize].from == from {
+                return;
+            }
+        }
+        self.passed.push(Passed {
+            key: key.0,
+            from,
+            to,
+            older: self.passed_heads[at],
+        });
+        self.passed_heads[at] = self.passed.len() as u32 - 1;
     }
 
     /// What `layer`'s member hides: the lookup of `key` restricted to
@@ -1081,6 +1182,12 @@ impl Scopes {
                 layer: NONE,
             });
         }
+    }
+
+    /// [`Scopes::find`] without what it remembers.
+    #[cfg(test)]
+    pub fn find_in_every_layer(&self, key: Key) -> Option<Found> {
+        self.find_from(key, self.head(key), self.scopes[self.current as usize].opens)
     }
 
     /// Every candidate of the scope, appended to `out`.
@@ -1302,7 +1409,7 @@ mod tests {
         sizes!(
             Namespace => 1, Key => 4, Binder => 4, BinderKind => 1, Scope => 12,
             TableId => 4, Table => 12, Member => 12, Layer => 12, Open => 16,
-            ShadowNote => 8, Resolved => 4, Found => 8, UnitSlot => 16,
+            ShadowNote => 8, Passed => 16, Resolved => 4, Found => 8, UnitSlot => 16,
             Warning => 16, WarningKind => 1, Frozen => 32, GroupUse => 8,
         );
         // What the walk passes down or stores per node.

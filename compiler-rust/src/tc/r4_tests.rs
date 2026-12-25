@@ -820,17 +820,17 @@ fn a_lookup_under_ten_opened_modules() {
         let table = s.table_from(&[(Key(s.binders.key[binder.0 as usize]), binder)]);
         assert_eq!(s.open(table, 0, 0, 0), i);
     }
-    let find = |s: &Scopes, key: Key| {
+    let find = |s: &mut Scopes, key: Key| {
         let mut found = None;
         let count = steps::scope(|| found = s.find(key));
         (found, count)
     };
     // In no layer and not bound: every layer is probed.
     let z = key(&mut s, "z", Namespace::Value);
-    assert_eq!(find(&s, z), (None, 11));
+    assert_eq!(find(&mut s, z), (None, 11));
     // In layers 7 and 2: the walk stops at layer 7, the younger.
     let y = key(&mut s, "y", Namespace::Value);
-    let (found, count) = find(&s, y);
+    let (found, count) = find(&mut s, y);
     assert_eq!(count, 4, "the head, then layers 9, 8, 7");
     assert_eq!(
         found,
@@ -842,7 +842,7 @@ fn a_lookup_under_ten_opened_modules() {
     // Bound before every open and in no layer: all ten are probed.
     let x = key(&mut s, "x", Namespace::Value);
     assert_eq!(
-        find(&s, x),
+        find(&mut s, x),
         (
             Some(Found {
                 item: Resolved::binder(old_x),
@@ -853,12 +853,12 @@ fn a_lookup_under_ten_opened_modules() {
     );
     // The only member of the innermost layer: one probe.
     let m9 = key(&mut s, "m9", Namespace::Value);
-    assert_eq!(find(&s, m9).1, 2);
+    assert_eq!(find(&mut s, m9).1, 2);
     // A binding younger than every layer: no layer is probed.
     s.enter();
     let young_y = bind(&mut s, "y", Namespace::Value, 0);
     assert_eq!(
-        find(&s, y),
+        find(&mut s, y),
         (
             Some(Found {
                 item: Resolved::binder(young_y),
@@ -872,7 +872,7 @@ fn a_lookup_under_ten_opened_modules() {
     let table = s.table_from(&[(y, inner)]);
     let open = s.open(table, 0, 0, 0);
     assert_eq!(
-        find(&s, y),
+        find(&mut s, y),
         (
             Some(Found {
                 item: Resolved::binder(inner),
@@ -883,7 +883,7 @@ fn a_lookup_under_ten_opened_modules() {
     );
     s.leave();
     assert_eq!(
-        find(&s, y).0,
+        find(&mut s, y).0,
         Some(Found {
             item: Resolved::binder(Binder(layer_y[7])),
             layer: 7
@@ -898,8 +898,102 @@ fn a_lookup_under_ten_opened_modules() {
     let wide = s.table_from(&members);
     s.open(wide, 0, 0, 0);
     let w = key(&mut s, "w7777", Namespace::Value);
-    let (found, count) = find(&s, w);
+    let (found, count) = find(&mut s, w);
     assert!(found.is_some() && count <= 15, "{count}");
+}
+
+/// R5b-5, decision 114. A name no open has is searched for once in each, at
+/// whatever depth it is used; an open inside a scope is searched itself, and
+/// what was known of the older ones holds after the scope is left.
+#[test]
+fn an_open_without_the_name_is_searched_once() {
+    for (n, total) in [(1_000u32, 6_003), (10_000, 60_003)] {
+        let mut s = unit_scopes();
+        let x = bind(&mut s, "x", Namespace::Value, 0);
+        let member = push(&mut s, "m", Namespace::Value, 0);
+        let table = s.table_from(&[(Key(s.binders.key[member.0 as usize]), member)]);
+        for _ in 0..n {
+            s.open(table, 0, 0, 0);
+        }
+        let x_key = key(&mut s, "x", Namespace::Value);
+        // The head, then each open.
+        let count = steps::scope(|| assert_eq!(binder_of(s.find(x_key)), x));
+        assert_eq!(count, u64::from(n) + 1);
+        // The head and the run.
+        assert_eq!(steps::scope(|| _ = s.find(x_key)), 2);
+        // Functions that open a module each: the head, the open, the run.
+        let count = steps::scope(|| {
+            for _ in 0..n {
+                s.enter();
+                s.open(table, 0, 0, 0);
+                assert_eq!(binder_of(s.find(x_key)), x);
+                s.leave();
+            }
+        });
+        // The run of the function before is dropped in one step more.
+        assert_eq!(count, 4 * u64::from(n) - 1);
+        // One that is hidden for a while.
+        s.enter();
+        let inner = bind(&mut s, "x", Namespace::Value, 0);
+        assert_eq!(steps::scope(|| assert_eq!(binder_of(s.find(x_key)), inner)), 1);
+        s.leave();
+        let last = steps::scope(|| assert_eq!(binder_of(s.find(x_key)), x));
+        assert_eq!(last, 3, "the last function's run dropped, then the run");
+        assert!(count + u64::from(n) <= total);
+        assert!(s.passed.len() as u32 <= n + 1);
+        s.reset();
+        assert!(s.passed.is_empty() && s.passed_heads.iter().all(|&head| head == NONE));
+    }
+}
+
+/// R5b-5, decision 114. What the runs change is the cost: random scopes, opens
+/// and bindings, each lookup beside one that searches every layer.
+#[test]
+fn remembered_runs_do_not_change_what_a_name_finds() {
+    const NAMES: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
+    let mut lookups = [0u32; 3];
+    for seed in 0..400u64 {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x2545_F491_4F6C_DD1D;
+        let mut below = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) % n
+        };
+        let mut s = unit_scopes();
+        let mut depth = 0;
+        for _ in 0..400 {
+            match below(12) {
+                0 if depth < 6 => {
+                    s.enter();
+                    depth += 1;
+                }
+                1 if depth > 0 => {
+                    s.leave();
+                    depth -= 1;
+                }
+                2 => _ = bind(&mut s, NAMES[below(6) as usize], Namespace::Value, 0),
+                3 | 4 => {
+                    let name = NAMES[below(6) as usize];
+                    let member = push(&mut s, name, Namespace::Value, 0);
+                    let row = (Key(s.binders.key[member.0 as usize]), member);
+                    let table = s.table_from(&[row]);
+                    s.open(table, 0, 0, 0);
+                }
+                _ => {
+                    let key = key(&mut s, NAMES[below(6) as usize], Namespace::Value);
+                    let plain = s.find_in_every_layer(key);
+                    assert_eq!(s.find(key), plain, "seed {seed}");
+                    lookups[match plain {
+                        None => 0,
+                        Some(found) if found.layer == NONE => 1,
+                        Some(_) => 2,
+                    }] += 1;
+                }
+            }
+        }
+    }
+    assert!(lookups.iter().all(|&count| count > 1_000), "{lookups:?}");
 }
 
 /// Reaches: R4a, R4b, R4c. `OPEN_SHADOWS_A_LOCAL`, `LOCAL_SHADOWS_AN_OPEN`
