@@ -804,7 +804,6 @@ mod source_loc_tests {
             block: vec![switch],
             exports: vec![],
             export_set: Default::default(),
-            name_reservations: vec![],
         };
 
         tailcall_inline_program(&mut program, &HashSet::default());
@@ -918,7 +917,7 @@ mod source_loc_tests {
         let call = E::call(g, &[], Default::default(), &mut j);
         let effect = j.stmt(StmtKind::Exp(call));
         let range = S::for_range(None, None, end, i, ForDirection::Upto, &[effect], &mut j);
-        Program { arena: j, block: vec![declare, range], exports: vec![], export_set: Default::default(), name_reservations: vec![] }
+        Program { arena: j, block: vec![declare, range], exports: vec![], export_set: Default::default() }
     }
 
     /// `f()`.

@@ -37,8 +37,6 @@
 //! | `owner` | `Bir::parents` of the node |
 //! | `kind_of` (by id) | `kind_of` of the node's operation |
 //! | `id_bound` | the length of `Bir::nodes` |
-//! | `equal` | `bir::j::equal::equal` |
-//! | `is_callee` | the owner is a `JCall`, `JFlatCall` or `JNew` whose `callee` is the node, or a `JTagged` whose `tag` is |
 //! | `keep_operand` | `child_at`, `Bir::detach` of the operand, `Bir::release` of the node |
 //! | `unpack_rev` | for the operands from the last to the first: `detach`, push; then `release` of the node |
 //! | `copy` | as `copy_fresh`, with a vector of its own for the binders, which it drops (the copies of the lowering that use it have none) |
@@ -98,8 +96,8 @@ pub struct Rows {
     /// is cleared after each copy and exists so that a copy with labels
     /// allocates nothing in a warm unit.
     labels: Vec<(u32, u32)>,
-    /// The statements and expressions `effect_free`, `substitute`,
-    /// `references`, `below` and `substitute_parameters` have still to read, and
+    /// The statements and expressions `references`,
+    /// `below` and `substitute_parameters` have still to read, and
     /// the member reads `copy_members` has still to copy. A work stack of
     /// those
     /// walks, empty between calls and kept so
@@ -345,18 +343,6 @@ impl Js for Rows {
         kind_of(a.node(NodeId(id)).op())
     }
     #[inline]
-    fn is_callee(&self, a: &Pools, id: u32) -> bool {
-        let Some(owner) = a.parents[id as usize] else { return false };
-        match a.view(owner) {
-            View::JCall { callee, .. } | View::JFlatCall { callee, .. } | View::JNew { callee, .. } => {
-                callee.0 == id
-            }
-            View::JTagged { tag, .. } => tag.0 == id,
-            _ => false,
-        }
-    }
-
-    #[inline]
     fn jsx_head(&self, a: &Pools, id: u32) -> Option<(JsxHead, JsId)> {
         let View::JJsx { values, info } = a.view(a.parents[id as usize]?) else { return None };
         if values[0].0 == id {
@@ -408,10 +394,6 @@ impl Js for Rows {
     fn id_bound(&self, a: &Pools) -> u32 {
         a.nodes.len() as u32
     }
-    fn equal(&self, a: &Pools, left: NodeId, right: NodeId, steps: &mut usize) -> bool {
-        crate::bir::j::equal::equal(a, left, right, steps)
-    }
-
     #[inline]
     fn var(&mut self, a: &mut Pools, var: VarId) -> E {
         self.leaf(a, View::Var { var }, 0)
@@ -735,7 +717,7 @@ impl Js for Rows {
     }
     fn copy_members(&mut self, a: &mut Pools, r: NodeId, mut made: impl FnMut(u32)) -> E {
         // The stack may hold the pending nodes of a walk that asked for
-        // this copy (`JsStmt::substitute`): the reads go above them.
+        // this copy: the reads go above them.
         let mut spine = std::mem::take(&mut self.work);
         let base = spine.len();
         let mut at = r;
@@ -759,7 +741,7 @@ impl Js for Rows {
     }
     fn references(&mut self, a: &Pools, e: &E, mut visit: impl FnMut(&Self, &Pools, Found)) -> u32 {
         // The stack may hold the pending nodes of a walk that is under
-        // way (`JsStmt::substitute`): the reads go above them.
+        // way: the reads go above them.
         let mut work = std::mem::take(&mut self.work);
         let base = work.len();
         let mut read = 0;

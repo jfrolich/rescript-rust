@@ -1374,8 +1374,6 @@ pub struct JsProgram {
     pub exports: super::Exports,
     /// Set of exported identifiers
     pub export_set: ahash::AHashSet<Ident>,
-    /// Idents that occupy printed names without emitting statements.
-    pub name_reservations: Vec<Ident>,
 }
 
 #[cfg(test)]
@@ -1388,7 +1386,6 @@ impl JsProgram {
             block,
             exports,
             export_set,
-            name_reservations: Vec::new(),
         }
     }
 }

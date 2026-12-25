@@ -671,13 +671,11 @@ fn eta_shape<B: JsStmt>(js: &B, bir: &Pools, header: FuncId, body: B::L) -> bool
 
 /// What the program scope names besides its statements, in the pass's order
 /// (`Names::collect`): the imported modules that are neither dynamic nor
-/// unresolved, then the reservations of export coercion, then the
-/// statements, then the exports. `raw` holds the spellings the pass skips
+/// unresolved, then the statements, then the exports. `raw` holds the spellings the pass skips
 /// when it picks a suffix (`Names::raw`: the name of every variable that is
 /// a JavaScript name, `js_ir::arena::is_raw_js_name`, and occurs).
 pub(crate) struct Program<'a> {
     pub(crate) imports: &'a [ImportId],
-    pub(crate) reservations: &'a [Subject],
     pub(crate) exports: &'a [VarId],
     pub(crate) raw: &'a [Name],
     /// The variables whose declarations the shake took out of the program's
@@ -754,7 +752,7 @@ impl<B: JsStmt> Default for Scratch<B> {
 
 /// The replay's storage, kept in the lowering's state beside its other
 /// pools: the naming tables, the walk's scratch, and the program's import
-/// and reservation lists. A second replay with the same storage allocates
+/// list. A second replay with the same storage allocates
 /// nothing.
 pub(crate) struct Storage<B: JsStmt> {
     pub(crate) tables: Tables,
@@ -770,15 +768,11 @@ pub(crate) struct Storage<B: JsStmt> {
     pub(crate) shake: super::shake::Shake<B>,
     /// The imports the program names, in the order of the module list.
     pub(crate) imports: Vec<ImportId>,
-    /// The reservations of export coercion as subjects, pushed where the
-    /// coercion makes them (`export.rs`, `State::reserve_name`): one list
-    /// instead of a list of variables and a list built from it.
-    pub(crate) reservations: Vec<Subject>,
 }
 impl<B: JsStmt> Default for Storage<B> {
     /// Empty tables and vectors. Cost: O(1), no allocation.
     fn default() -> Self {
-        Self { tables: Tables::default(), scratch: Scratch::default(), walk: Stacks::default(), plan: Plan::default(), sealed: Sealed::default(), rest: Default::default(), shake: Default::default(), imports: Vec::new(), reservations: Vec::new() }
+        Self { tables: Tables::default(), scratch: Scratch::default(), walk: Stacks::default(), plan: Plan::default(), sealed: Sealed::default(), rest: Default::default(), shake: Default::default(), imports: Vec::new() }
     }
 }
 impl<B: JsStmt> Storage<B> {
@@ -790,8 +784,7 @@ impl<B: JsStmt> Storage<B> {
     /// longer than the longest free list and its binder, one statement the
     /// seal has pending per node (a statement a rule makes holds a node
     /// that was there), one list entry per
-    /// import (the reservations of export coercion are pushed where the
-    /// coercion makes them, `State::reserve_name`); for the tables
+    /// import; for the tables
     /// (`Tables::size`) one group and one visible name per slot, and one
     /// saved row per entry of an environment on the stack or name first
     /// assigned in a scope (at most the free entries of the unit, one
@@ -871,7 +864,7 @@ impl Replayed {
 /// (`State::finish`, after `settle`; the log is the arena's).
 ///
 /// The program, in the pass's order: the imports (`Tables::add_module`),
-/// the reservations, the statements of `root`, the exports. The walk keeps
+/// the statements of `root`, the exports. The walk keeps
 /// one frame per open list: each statement of a list is taken out
 /// (`JsStmt::take_at`), read, and staged; when the list is done its
 /// statements are made a list again (`JsStmt::list`) and put back where
@@ -975,12 +968,6 @@ pub(crate) fn replay<B: JsStmt>(
     };
     for &import in program.imports {
         replay.name_import(import);
-    }
-    for &subject in program.reservations {
-        replay.tables.reserve(subject);
-        if subject.stamp != 0 && (subject.slot as usize) < variables {
-            replay.printed.names[subject.slot as usize] = Some(replay.tables.add(subject));
-        }
     }
     replay.statements(root, program.removed);
     for &var in program.exports {
@@ -1715,8 +1702,8 @@ mod tests {
         assert_eq!((log.steps, log.adopted_nodes), (0, 0));
         let scratch: Scratch<Rows> = Scratch::default();
         assert!(scratch.literals.is_empty() && scratch.staged.is_empty() && scratch.frames.is_empty() && scratch.reservation.is_empty());
-        let program = Program { imports: &[], reservations: &[], exports: &[], raw: &[], removed: &[] };
-        assert_eq!(program.imports.len() + program.reservations.len() + program.exports.len() + program.raw.len(), 0);
+        let program = Program { imports: &[], exports: &[], raw: &[], removed: &[] };
+        assert_eq!(program.imports.len() + program.exports.len() + program.raw.len(), 0);
         assert_eq!(Replayed::default().steps(), 0);
     }
 
@@ -1844,7 +1831,7 @@ mod tests {
         fn names(&mut self, statements: &[NodeId], raw: &[&str]) -> (Vec<Option<String>>, Replayed) {
             let root = self.block(statements);
             let raw: Vec<Name> = raw.iter().map(|name| Name::new(name)).collect();
-            let program = Program { imports: &[], reservations: &[], exports: &[], raw: &raw, removed: &[] };
+            let program = Program { imports: &[], exports: &[], raw: &raw, removed: &[] };
             let mut printed = Printed::default();
             let replayed = replay(&mut Rows::default(), &mut self.b, &mut Rows::stmt_from_node(root), &self.idents, &program, (&mut Tables::default(), &mut Scratch::default()), &mut printed);
             (printed.names.iter().map(|name| name.map(|name| name.to_string())).collect(), replayed)
@@ -1853,22 +1840,14 @@ mod tests {
         /// The unit whose top-level statements are `statements`, replayed
         /// and compared with the naming pass on the same tree
         /// (`emit::naming::compare_with_pass` on the exported program, its
-        /// module list `imports`, its reservations and exports those of
-        /// `reservations` and `exports`): every name, every cached bound
+        /// module list `imports`, its exports those of `exports`): every name, every cached bound
         /// and every free list agree, and no reference is left unnamed. Returns the names by variable and the
         /// cached bounds.
-        fn agrees(mut self, statements: &[NodeId], imports: &[ImportId], reservations: &[VarId], exports: &[VarId]) -> (Vec<Option<String>>, Vec<String>) {
+        fn agrees(mut self, statements: &[NodeId], imports: &[ImportId], exports: &[VarId]) -> (Vec<Option<String>>, Vec<String>) {
             use crate::js_ir::ModulePathResolver;
             let root = self.block(statements);
             self.b.finish_bulk(root);
-            let subjects: Vec<Subject> = reservations
-                .iter()
-                .map(|&var| {
-                    let ident = self.idents[var.index()];
-                    Subject { slot: var.0, stamp: ident.stamp(), name: ident.name_atom() }
-                })
-                .collect();
-            let program = Program { imports, reservations: &subjects, exports, raw: &[], removed: &[] };
+            let program = Program { imports, exports, raw: &[], removed: &[] };
             let mut printed = Printed::default();
             // The statuses of the top level are written by the shake, which
             // removes nothing here.
@@ -1881,14 +1860,13 @@ mod tests {
             let free = free_lists(&Rows::default(), &self.b, &self.idents);
             let module_list: Vec<_> = imports.iter().map(|import| self.b.pools.j_modules[import.index()].clone()).collect();
             let export_idents = exports.iter().map(|var| self.idents[var.index()]).collect();
-            let reservation_idents = reservations.iter().map(|var| self.idents[var.index()]).collect();
             let mut resolver = ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
             for module in &modules {
                 resolver.set_module_path_override(module.name(), format!("./{}.js", module.name()));
             }
             let imported = crate::bir::bridge_j::Imported::from_lowering(self.b, root, self.idents);
             let exported = crate::bir::bridge_j::export_lowered(&imported).expect("the tree exports").program;
-            let mut js = crate::lambda::lam_compile::LambdaCompiler::bir_coerced_program(exported.program.arena, exported.program.block, export_idents, reservation_idents);
+            let mut js = crate::lambda::lam_compile::LambdaCompiler::bir_unit_program(exported.program.arena, exported.program.block, export_idents);
             js.modules = module_list;
             println!("{}", crate::js_ir::print_deps_program_with_directives_and_options(&js, None, &[], false, false, false));
             let stats = crate::emit::compare_with_pass(&printed, &idents, &modules, &free, &js, &resolver, false).expect("the pass supports the unit");
@@ -1951,7 +1929,7 @@ mod tests {
             let imported = Imported::from_lowering(self.b, root, self.idents);
             let expected = print(&imported, true);
             let Imported { arena: mut b, idents, .. } = imported;
-            let program = Program { imports: &[], reservations: &[], exports: &[], raw: &[], removed: &[] };
+            let program = Program { imports: &[], exports: &[], raw: &[], removed: &[] };
             let mut idents = idents;
             let (mut plan, sealed) = splice(&mut b, root);
             let mut next_order = idents.len() as u32 + 1;
@@ -1972,7 +1950,7 @@ mod tests {
         fn sealed_deep(mut self, statements: &[NodeId]) -> (usize, Sealed, Replayed) {
             let root = self.block(statements);
             self.b.finish_bulk(root);
-            let program = Program { imports: &[], reservations: &[], exports: &[], raw: &[], removed: &[] };
+            let program = Program { imports: &[], exports: &[], raw: &[], removed: &[] };
             let (mut plan, sealed) = splice(&mut self.b, root);
             settle(&Rows::default(), &mut self.b, &self.idents);
             let replayed = super::replay(&mut Rows::default(), &mut self.b, &mut Rows::stmt_from_node(root), &self.idents, &program, (&mut Tables::default(), &mut Scratch::default(), &mut plan), &mut Printed::default());
@@ -2006,7 +1984,7 @@ mod tests {
         let body = u.block(&[declare_inner]);
         let range = u.b.new_node(View::SForRange { var: i, parts: &[init, end, body], label: None }, 0);
         let declare_later = u.declare_read(later, &[]);
-        let (names, finishes) = u.agrees(&[declare_n, range, declare_later], &[], &[], &[n, later]);
+        let (names, finishes) = u.agrees(&[declare_n, range, declare_later], &[], &[n, later]);
         assert_eq!((name(&names, i), name(&names, inner), name(&names, later)), (Some("i"), Some("i$1"), Some("i_finish$1")));
         assert_eq!(finishes, ["i_finish"]);
     }
@@ -2029,7 +2007,7 @@ mod tests {
         };
         let of = u.b.new_node(view, 0);
         let declare_later = u.declare_read(later, &[]);
-        let (names, finishes) = u.agrees(&[declare_xs, of, declare_later], &[], &[], &[xs, later]);
+        let (names, finishes) = u.agrees(&[declare_xs, of, declare_later], &[], &[xs, later]);
         assert!(finishes.is_empty());
         [x, inner, later].map(|var| names[var.index()].clone())
     }
@@ -2062,7 +2040,7 @@ mod tests {
             let body = u.block(&[]);
             let range = u.b.new_node(View::SForRangeExisting { variable, parts: &[end, body], label: None }, 0);
             let declare_later = u.declare_read(later, &[]);
-            let (names, finishes) = u.agrees(&[declare_i, declare_n, range, declare_later], &[], &[], &[i]);
+            let (names, finishes) = u.agrees(&[declare_i, declare_n, range, declare_later], &[], &[i]);
             assert_eq!(name(&names, later), Some(if cached { "i_finish$1" } else { "i_finish" }));
             assert_eq!(finishes.len(), usize::from(cached));
         }
@@ -2082,7 +2060,7 @@ mod tests {
         let declare_third = u.declare_read(third, &[]);
         let finally = u.block(&[declare_third]);
         let attempt = u.b.new_node(View::STry { parts: &[body, handler, finally], exception: Some(caught) }, 0);
-        let (names, _) = u.agrees(&[attempt], &[], &[], &[]);
+        let (names, _) = u.agrees(&[attempt], &[], &[]);
         assert_eq!(
             (name(&names, first), name(&names, caught), name(&names, second), name(&names, third)),
             (Some("e"), Some("e$1"), Some("e$2"), Some("e$3"))
@@ -2109,28 +2087,27 @@ mod tests {
         let result = u.ret(call);
         let (function, _) = u.function(header, &[result]);
         let declare_f = u.declare(f, function);
-        let (names, _) = u.agrees(&[declare_g, declare_f], &[], &[], &[f]);
+        let (names, _) = u.agrees(&[declare_g, declare_f], &[], &[f]);
         assert_eq!((name(&names, g), name(&names, f), name(&names, p)), (Some("g"), Some("f"), None));
     }
 
     #[test]
-    fn the_replay_names_the_imports_the_reservations_and_the_exports_of_the_program() {
+    fn the_replay_names_the_imports_and_the_exports_of_the_program() {
         // The program's order (`Names::collect`): the imported modules, the
-        // reservations of export coercion, the statements, the exports. A
-        // local `M1` declared in the program takes a suffix after the
-        // import; the reserved export `x` has its name before the
-        // statement that declares another `x`; an export without a
+        // statements, the exports. A local `M1` declared in the program
+        // takes a suffix after the import; the export `x` takes one after
+        // the statement that declares another `x`; an export without a
         // declaration in the list is named last.
         let mut u = Unit::new();
-        let (shadow, reserved, other, exported) = (u.local("M1"), u.local("x"), u.local("x"), u.local("late"));
+        let (shadow, last, other, exported) = (u.local("M1"), u.local("x"), u.local("x"), u.local("late"));
         let module = u.b.new_node(View::JQualified { module: ImportId(1), member: None }, 0);
         let declare_shadow = u.declare(shadow, module);
         let declare_other = u.declare_read(other, &[]);
-        let declare_reserved = u.declare_read(reserved, &[other, exported]);
-        let (names, _) = u.agrees(&[declare_shadow, declare_other, declare_reserved], &[ImportId(1)], &[reserved], &[reserved, exported]);
+        let declare_last = u.declare_read(last, &[other, exported]);
+        let (names, _) = u.agrees(&[declare_shadow, declare_other, declare_last], &[ImportId(1)], &[last, exported]);
         assert_eq!(
-            (name(&names, shadow), name(&names, reserved), name(&names, other), name(&names, exported)),
-            (Some("M1$1"), Some("x"), Some("x$1"), Some("late"))
+            (name(&names, shadow), name(&names, last), name(&names, other), name(&names, exported)),
+            (Some("M1$1"), Some("x$1"), Some("x"), Some("late"))
         );
     }
 
@@ -2160,7 +2137,7 @@ mod tests {
             };
             let declare_dead = u.b.new_node(View::SDecl { var: dead, value: Some(value) }, LetKind::Strict as u16);
             let declare_later = u.declare_read(later, &[]);
-            let (names, _) = u.agrees(&[declare_f, declare_dead, declare_later], &[], &[], &[]);
+            let (names, _) = u.agrees(&[declare_f, declare_dead, declare_later], &[], &[]);
             assert_eq!(name(&names, dead), None);
             assert_eq!(name(&names, inner), (status == UsedStats::DeadNonPure).then_some("v"));
             assert_eq!(name(&names, later), Some("v"));
@@ -2180,7 +2157,7 @@ mod tests {
         let declare_no = u.declare_read(no, &[]);
         let else_ = u.block(&[declare_no]);
         let branch = u.b.new_node(View::SIf { condition, then_, else_: Some(else_) }, 0);
-        let (names, _) = u.agrees(&[declare_c, branch], &[], &[], &[]);
+        let (names, _) = u.agrees(&[declare_c, branch], &[], &[]);
         assert_eq!((name(&names, yes), name(&names, no)), (Some("v"), Some("v$1")));
     }
 
@@ -2208,7 +2185,7 @@ mod tests {
             dispatch: crate::lambda::SwitchDispatch::Direct,
         });
         let switch = u.b.new_node(View::SSwitch { scrutinee, actions: &[default], header }, 0);
-        let (names, _) = u.agrees(&[declare_c, loop_, switch], &[], &[], &[]);
+        let (names, _) = u.agrees(&[declare_c, loop_, switch], &[], &[]);
         assert_eq!((name(&names, looped), name(&names, chosen)), (Some("v"), Some("v$1")));
     }
 
@@ -3116,7 +3093,7 @@ mod tests {
         // inherited group allocate nothing once the tables are warm.
         let (mut u, statements) = functions(10_000);
         let root = u.block(&statements);
-        let program = Program { imports: &[], reservations: &[], exports: &[], raw: &[], removed: &[] };
+        let program = Program { imports: &[], exports: &[], raw: &[], removed: &[] };
         let (mut tables, mut scratch, mut printed) = (Tables::default(), Scratch::default(), Printed::default());
         let mut rows = Rows::default();
         let lists = u.b.lists.storage_shape().0;
@@ -3217,7 +3194,7 @@ mod tests {
             nested = guarded(&mut u, v, Some(nested));
         }
         let root = u.block(&[nested]);
-        let program = Program { imports: &[], reservations: &[], exports: &[], raw: &[], removed: &[] };
+        let program = Program { imports: &[], exports: &[], raw: &[], removed: &[] };
         let (mut tables, mut scratch, mut printed) = (Tables::default(), Scratch::default(), Printed::default());
         let mut rows = Rows::default();
         let first = replay(&mut rows, &mut u.b, &mut Rows::stmt_from_node(root), &u.idents, &program, (&mut tables, &mut scratch), &mut printed);

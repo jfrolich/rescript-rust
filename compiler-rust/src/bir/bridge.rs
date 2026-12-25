@@ -30,9 +30,9 @@ pub struct Imported {
     pub root: NodeId,
     pub(super) idents: Vec<Ident>,
     pub(super) globals: Vec<Ident>,
-    /// The variables the export blocks name, block after block, each block
-    /// preceded by its length. Filled for the lowering only (T4a).
-    pub(super) export_vars: Vec<u32>,
+    /// The variables the unit's export block names, in export order. Filled
+    /// for the lowering only (T4a).
+    pub(super) exports: Vec<VarId>,
     /// `LamArena::joined_statements`.
     pub(super) joined_statements: u32,
     /// The legacy name of each static label a round created.
@@ -47,8 +47,8 @@ pub(super) struct Importer {
     vars: AHashMap<Ident, VarId>,
     idents: Vec<Ident>,
     globals: Vec<Ident>,
-    /// `Some` for the lowering: see `Imported::export_vars`.
-    export_vars: Option<Vec<u32>>,
+    /// `Some` for the lowering: see `Imported::exports`.
+    exports: Option<Vec<VarId>>,
     /// The first variable of this import, and whether a binder has been met for
     /// each from there on.
     first_var: usize,
@@ -216,22 +216,17 @@ impl Importer {
         Ok(values[0])
     }
 
-    /// The lowering compares exports with variables (T4a): give every
-    /// identifier of an export block its variable. One lookup per export in
-    /// the identifier table.
+    /// The lowering takes the exports of the unit from here (T4a): the
+    /// variable of every identifier of its export block. A unit has one, at
+    /// the end of its top level. One lookup per export in the identifier
+    /// table.
     fn export_block(&mut self, tag: &crate::lambda::TagInfo) {
-        if self.export_vars.is_none() {
-            return;
-        }
         let crate::lambda::TagInfo::ModuleExport(ids) = tag else {
             return;
         };
-        let mut vars = self.export_vars.take().unwrap_or_default();
-        vars.push(index(ids.len()));
-        for &id in ids {
-            vars.push(self.var(id).0);
+        if self.exports.is_some() {
+            self.exports = Some(ids.iter().map(|&id| self.var(id)).collect());
         }
-        self.export_vars = Some(vars);
     }
     fn var(&mut self, ident: Ident) -> VarId {
         #[cfg(test)]
@@ -266,7 +261,7 @@ impl Importer {
             root,
             idents: self.idents,
             globals: self.globals,
-            export_vars: self.export_vars.unwrap_or_default(),
+            exports: self.exports.unwrap_or_default(),
             joined_statements: 0,
             labels: self.labels,
             #[cfg(test)]
@@ -610,10 +605,10 @@ pub(super) fn children(a: &LamArena, node: L) -> SmallVec<[Lam; 4]> {
     }
 }
 
-/// An import that recorded the variables of every export block: what the
+/// An import that recorded the variables of the export block: what the
 /// unit lowering (`lower::lower_with`) reads its exports from. Only
 /// `import_for_lowering` makes one, so a unit imported without the records
-/// cannot reach the export coercion.
+/// cannot lose its exports without a word.
 pub(crate) struct ForLowering(Imported);
 impl ForLowering {
     #[cfg(test)]
@@ -636,7 +631,7 @@ pub fn import_lambda(arena: &LamArena, root: Lam) -> Result<Imported, Unsupporte
 
 /// The same import with the variables of the export blocks.
 pub(crate) fn import_for_lowering(arena: &LamArena, root: Lam) -> Result<ForLowering, Unsupported> {
-    let importer = Importer { export_vars: Some(Vec::new()), ..Importer::default() };
+    let importer = Importer { exports: Some(Vec::new()), ..Importer::default() };
     import_unit(arena, root, importer).map(ForLowering)
 }
 
