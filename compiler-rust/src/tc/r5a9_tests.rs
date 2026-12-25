@@ -144,6 +144,7 @@ fn generated_values_publish_todays_text() {
 fn generated_members_publish_todays_text() {
     let library = Library::new(&[
         ("Shapes", &member_oracle::library()),
+        ("Thin", &member_oracle::thin()),
         ("Again", member_oracle::AGAIN),
     ]);
     let mut side = library.worker();
