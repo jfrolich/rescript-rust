@@ -16010,6 +16010,16 @@ Decisions:
     signature and none when it came by a lookup. The locations of rows are in no
     canonical text and are not compared.
 
+*Labels have no location (109a).* A label in a published type is published without
+one. Today's publication has that of the unit the label was written in, which for a type
+of another unit is a place in another source; `ForeignTypes` does not keep it. Nobody reads it: outside
+the checkers it is copied, frozen and imported (`cmi/portable_types.rs`, `types/world.rs`),
+and the readers of a label in a type (printing, gentype, docgen, reanalyze) take its name.
+Everything else `publication.rs` reads by an index of this unit is of this unit: the
+names, the variables' names and the bound variables of a foreign type are interned as it is
+translated, a type index says itself where its type is from, and all other locations and
+attributes are of the unit's own syntax.
+
 `IntrinsicExternal` and `ValueDeclaration` are no reasons any more. With the
 values of other units 74 units are checked to the end (runtime 17 of 158,
 `tests/tests` 57 of 925); no unit that was checked declines, and under

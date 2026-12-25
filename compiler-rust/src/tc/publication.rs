@@ -188,13 +188,14 @@ impl Publisher {
                         super::steps::tick();
                         let param = worker.g.params[(first + at) as usize];
                         let ty = self.node(worker.g, &mut out.graph, param.ty);
-                        let (label, loc) = match param.label {
-                            NONE => (NONE, NONE),
-                            label => (
-                                out.name(worker.scopes, label >> 1) << 1 | label & 1,
-                                out.loc(param.loc),
-                            ),
+                        let label = match param.label {
+                            NONE => NONE,
+                            label => out.name(worker.scopes, label >> 1) << 1 | label & 1,
                         };
+                        // A label is published without its location, which may be
+                        // of another unit's source: nobody reads the location of a
+                        // label in a type (CHECKER_REWRITE 10.23, 109a).
+                        let loc = NONE;
                         out.graph.params.push(Param { ty, label, loc });
                     }
                 }

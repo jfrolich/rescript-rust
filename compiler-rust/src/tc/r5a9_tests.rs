@@ -6,9 +6,9 @@
 use super::bridge::from_old::without_positions;
 use super::canonical::canonical_signature;
 use super::decl_oracle::{
-    Group, Library, NewSide, Published, Verdict, generate, generate_abbreviations, generate_mutual,
-    generate_mutual_variants, generate_optional, generate_records, generate_ring, generate_signs,
-    generate_variants, generate_wild, parsed, source, tied_member, todays_answer,
+    Group, Library, NewSide, Published, Rng, Verdict, generate, generate_abbreviations,
+    generate_mutual, generate_mutual_variants, generate_optional, generate_records, generate_ring,
+    generate_signs, generate_variants, generate_wild, parsed, source, tied_member, todays_answer,
     todays_answer_opened, unit_of,
 };
 use super::r5a2b_tests::{LIBRARY, generate_named};
@@ -223,6 +223,131 @@ fn a_call_of_another_units_external_is_as_expansive_as_todays() {
             (new, old, _) => panic!("{text}: {:?}, {old:?}", new.err()),
         }
     }
+}
+
+/// Types with labels, written in one unit and passed on by a second.
+const LABELLED: [(&str, &str); 2] = [
+    (
+        "Dep",
+        "type f<'a> = (~a: 'a, ~b: int=?) => 'a\n\
+         type rec h<'a> = {k: (~a: 'a, ~b: int=?, int) => 'a, mutable m: f<'a>, p: 'c. (~x: 'c) => 'c}\n\
+         type v = V((~a: int) => int) | W\n\
+         external two: (~a: int, ~b: int) => int = \"two\"\n\
+         external opt: (~a: int=?, ~b: int=?, int) => int = \"opt\"\n\
+         external poly: (~a: 'a, ~f: ('a, ~k: 'b) => 'b, 'c) => ('a, 'c) = \"poly\"\n\
+         external made: h<int> = \"%made\"\nmodule In = {\n  external in_: f<v> = \"%in\"\n}",
+    ),
+    (
+        "Via",
+        "module M = Dep\ntype g = Dep.f<string>\ntype h2<'a> = Dep.h<array<'a>>\n\
+         let two = Dep.two\nlet poly = Dep.poly\nlet pair = x => (x, Dep.opt)\n\
+         external made: h2<g> = \"%made\"",
+    ),
+];
+
+fn labelled_type(rng: &mut Rng, depth: u32) -> String {
+    let inner = |rng: &mut Rng| labelled_type(rng, depth + 1);
+    match rng.below(if depth < 2 { 10 } else { 4 }) {
+        0 => "int".into(),
+        1 => "Dep.v".into(),
+        2 => "Via.g".into(),
+        3 => "Dep.f<int>".into(),
+        4 => format!("Dep.f<{}>", inner(rng)),
+        5 => format!("Dep.h<{}>", inner(rng)),
+        6 => format!("Via.h2<{}>", inner(rng)),
+        7 => format!("array<Via.M.f<{}>>", inner(rng)),
+        8 => format!(
+            "(~q: {}, ~r: {}=?) => {}",
+            inner(rng),
+            inner(rng),
+            inner(rng)
+        ),
+        _ => format!("(({}, ~s: {}) => int)", inner(rng), inner(rng)),
+    }
+}
+
+fn labelled_value(rng: &mut Rng, depth: u32) -> String {
+    let inner = |rng: &mut Rng| labelled_value(rng, depth + 1);
+    match rng.below(if depth < 2 { 24 } else { 11 }) {
+        0 => "Dep.two".into(),
+        1 => "Dep.opt".into(),
+        2 => "Dep.poly".into(),
+        3 => "Via.two".into(),
+        4 => "Via.poly".into(),
+        5 => "Via.M.opt".into(),
+        6 => "Dep.In.in_".into(),
+        7 => "Dep.made.k".into(),
+        8 => "Via.made.m".into(),
+        9 => "Dep.made.p".into(),
+        10 => "Dep.W".into(),
+        11 => format!("[{}]", inner(rng)),
+        12 => format!("({}, {})", inner(rng), inner(rng)),
+        13 => format!("(x => (x, {}))", inner(rng)),
+        14 => format!("{{let y = {}; y}}", inner(rng)),
+        15 => format!("((x: {}) => x)", labelled_type(rng, 1)),
+        16 => format!("((x: Dep.h<{}>) => x.k)", labelled_type(rng, 1)),
+        17 => format!("((x: Via.h2<{}>) => (x.m, x.p))", labelled_type(rng, 1)),
+        18 => "(x => switch x { | Dep.V(f) => f | Dep.W => (~a) => a })".into(),
+        19 => "Dep.two(~b=1, ...)".into(),
+        20 => "Dep.opt(~a=1, ...)".into(),
+        21 => "Dep.poly(~a=1, ...)".into(),
+        22 => format!("Via.pair({})", inner(rng)),
+        _ => format!("((~l, ~o=?) => (l, o, {}))", inner(rng)),
+    }
+}
+
+/// A type of another unit brings its labels, whose places are in another source:
+/// values, externals, fields and constructors of such types are published, and
+/// the publication can be read by today's checker.
+#[test]
+fn labels_of_other_units_publish_todays_text() {
+    let library = Library::new(&LABELLED);
+    let mut side = library.worker();
+    let mut compare = |text: &str| {
+        let new = published(&mut side, text);
+        let old = todays_answer(&library.registry, text);
+        match (new, old) {
+            (Ok(new), Ok(old)) => {
+                assert_same_text(text, &old, &new);
+                let _ = super::bridge::to_old::to_old(&new);
+                true
+            }
+            (Err(Stop::Error), Err(_)) | (Err(Stop::Declined(_)), _) => false,
+            (new, old) => panic!("{text}\nnew: {:?}\ntoday: {old:?}", new.err()),
+        }
+    };
+    for text in [
+        "let g = Dep.two",
+        "let g = (x: Dep.h<int>) => x.k",
+        "let g = Dep.two(~b=1, ...)",
+        "let g = (x: Dep.f<int>) => x",
+        "external e: Via.g => Dep.f<int> = \"%e\"",
+        "type r = {a: Dep.f<int>, b?: (~z: Via.g) => int}\ntype c = C(Dep.f<r>)",
+    ] {
+        assert!(compare(text), "{text}");
+    }
+    let mut agreed = 0;
+    for seed in 0..3_000 {
+        let mut rng = Rng(seed);
+        let mut text = String::new();
+        for at in 0..1 + rng.below(3) {
+            text += &match rng.below(6) {
+                0 => format!(
+                    "external e{at}: int => {} = \"%e\"\n",
+                    labelled_type(&mut rng, 0)
+                ),
+                1 => format!("type t{at} = {}\n", labelled_type(&mut rng, 0)),
+                2 => {
+                    let (a, b) = (labelled_type(&mut rng, 0), labelled_type(&mut rng, 0));
+                    format!("type r{at} = {{a{at}: {a}, b{at}?: {b}}}\n")
+                }
+                _ => format!("let v{at} = {}\n", labelled_value(&mut rng, 0)),
+            };
+        }
+        agreed += u32::from(compare(&text));
+    }
+    println!("labels: {agreed} of 3000 published");
+    assert!(agreed >= 1_000, "{agreed}");
 }
 
 /// Types of other units, by their own path and through aliases.
