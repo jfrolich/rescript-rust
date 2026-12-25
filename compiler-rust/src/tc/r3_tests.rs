@@ -726,6 +726,13 @@ fn expansion_is_memorized_per_node_and_per_nullary_type() {
     c.set_env(7);
     assert_eq!(c.expand_head(a2, ExpandMode::Safe).unwrap(), e);
     c.set_env(8);
+    // Only an expansion looks at the scope (ctype.ml:1188): a copy before one still
+    // finds the node. One of a type that does not expand looks too.
+    let known = c.find_repr(A);
+    assert_ne!(known.0, NONE);
+    let int = constr(&mut c, INT, &[]);
+    c.expand_head(int, ExpandMode::Safe).unwrap();
+    assert_eq!(c.find_repr(A).0, NONE);
     assert_ne!(c.expand_head(a2, ExpandMode::Safe).unwrap(), e);
     // An abstract type does not expand; a phantom parameter is dropped (O9).
     let i = constr(&mut c, INT, &[]);

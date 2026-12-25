@@ -1121,27 +1121,15 @@ pub(crate) fn shrink(items: &[Item], differs: &dyn Fn(&[Item]) -> bool) -> Vec<I
 pub(crate) struct Ways {
     /// A variable for every expected type that is not known (decision 79).
     pub always_expect: bool,
-    /// A new environment at every value (decision 81).
-    pub number_values: bool,
 }
 
 /// Every way.
-pub(crate) const WAYS: [Ways; 4] = [
+pub(crate) const WAYS: [Ways; 2] = [
     Ways {
         always_expect: false,
-        number_values: false,
     },
     Ways {
         always_expect: true,
-        number_values: false,
-    },
-    Ways {
-        always_expect: false,
-        number_values: true,
-    },
-    Ways {
-        always_expect: true,
-        number_values: true,
     },
 ];
 
@@ -1175,7 +1163,6 @@ pub(crate) fn new_values_of(side: &mut NewSide, unit: &Unit<'_>, ways: Ways) -> 
     // `Walker::refuse` keeps the first error, and that of the unit before is still here.
     side.worker.w.error = None;
     side.worker.w.always_expect = ways.always_expect;
-    side.worker.scopes.number_values = ways.number_values;
     let result = side.worker.walk(unit, &mut side.units);
     let verdict = match result {
         Ok(()) => {

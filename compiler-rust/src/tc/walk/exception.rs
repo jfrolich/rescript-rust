@@ -118,6 +118,7 @@ impl<'a> Walker<'a> {
         if arms && !self.annot.arena.loc_ghost(loc) {
             self.annot.scopes.arm(binder);
         }
+        self.set_environment();
     }
 
     /// `exception E(..)` as an item: its member row. `arms`: it is one of an

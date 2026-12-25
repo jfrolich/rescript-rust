@@ -178,6 +178,14 @@ pub const HIDDEN: u8 = 64;
 /// use of it waits. (R5b-1)
 pub const RECURSIVE: u8 = 128;
 
+/// The number of the environment that ends in the binding of `binder`
+/// (`Scopes::environment`): a pattern's is known before its variables are in scope
+/// (`ext_env`, compiler/ml/typecore.ml:4861). A binder is bound in one place, and
+/// what an open numbers is below. O(1).
+pub fn environment_of(binder: Binder) -> u32 {
+    1 << 31 | binder.0
+}
+
 /// The bound names of one unit: parallel arrays indexed by [`Binder`], 18
 /// bytes a binder. Append-only while a unit is checked; truncated to the
 /// frozen prefix by [`Scopes::reset`].
@@ -615,20 +623,16 @@ pub struct Scopes {
     /// `log.len()` when each active scope was entered, outermost first.
     pub entered: Vec<u32>,
     /// The number of the environment, for `Checker::set_env`
-    /// (compiler/ml/ctype.ml:1163): two states of the scopes have one number only
-    /// when a type means the same in both. A type, a module, a module type
-    /// and an open give a new one; a scope that is left gives the old one back.
-    /// A value gives none: OCaml, which compares environments by address,
-    /// forgets its expansions at each and says itself that it need not
-    /// (1153-1158). (R5b-1; CHECKER_REWRITE 10.22, decision 81)
+    /// (compiler/ml/ctype.ml:1163). A binding gives [`environment_of`] its binder, an
+    /// open a new one; a scope that is left gives the old one back. A value gives one
+    /// too, though no type means another after it: a use of an expansion can name a part
+    /// of it, and which uses share the expansion says where that name is seen.
+    /// (R5b-1; CHECKER_REWRITE 10.22, decision 81)
     pub environment: u32,
     /// `environment` when each active scope was entered, outermost first.
     pub environments: Vec<u32>,
-    /// The last number given in the unit.
+    /// The last number given in the unit but for those of [`environment_of`].
     pub last_environment: u32,
-    /// Give a value a number too, as OCaml does.
-    #[cfg(test)]
-    pub number_values: bool,
     /// The binders bound in the active scopes, in binding order: 4 bytes a
     /// binding. Leaving a scope pops its part.
     pub log: Vec<u32>,
@@ -757,8 +761,8 @@ impl Scopes {
     }
 
     /// O(1), no step: what a type means may change: `environment` gets a new
-    /// number. Called by [`Scopes::bind`] and [`Scopes::open`], and by the
-    /// walk for a local constraint (R6c). (R5b-1)
+    /// number. Called by [`Scopes::open`], and by the walk for a local constraint
+    /// (R6c). (R5b-1)
     pub fn new_environment(&mut self) {
         self.last_environment += 1;
         self.environment = self.last_environment;
@@ -802,17 +806,7 @@ impl Scopes {
         self.binders.previous[binder.0 as usize] = self.heads[key];
         self.heads[key] = binder.0;
         self.log.push(binder.0);
-        let numbered = match self.binders.kind[binder.0 as usize].namespace() {
-            Namespace::Type | Namespace::Module | Namespace::ModuleType => true,
-            Namespace::Value | Namespace::Constructor | Namespace::Label | Namespace::Extension => {
-                false
-            }
-        };
-        #[cfg(test)]
-        let numbered = numbered || self.number_values;
-        if numbered {
-            self.new_environment();
-        }
+        self.environment = environment_of(binder);
     }
 
     /// A new exception `name` with the member row `row` in the current scope,

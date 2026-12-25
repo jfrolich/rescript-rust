@@ -6,7 +6,7 @@ use super::super::decl::{EXN, predefined_index};
 use super::super::exhaust::{self, Case, DelayedMatch, Partial};
 use super::super::graph::{GENERIC, NONE, Ty};
 use super::super::pattern::{constructor, is_var};
-use super::super::scope::{BinderKind, USED};
+use super::super::scope::{BinderKind, USED, environment_of};
 use super::super::unify::Checker;
 use super::{ErrorKind, Flow, Frame, FrameKind, NONEXPANSIVE, Typed, Walk, Walker};
 use crate::parse_arena::{ExprIdx, ParseArena, PatIdx};
@@ -299,6 +299,8 @@ impl<'a> Walker<'a> {
         }
         let variables = self.w.variables.len() as u32;
         self.w.values.push(variables);
+        // The slot of the end of the first case's variables, after that of their start.
+        let ends = self.w.values.len();
         let rows = self.w.pats.rows.len();
         let first = self.w.cases.len();
         for case in cases {
@@ -330,19 +332,42 @@ impl<'a> Walker<'a> {
         for (at, pattern) in patterns.enumerate() {
             let ty = type_of(self.w, at + 1);
             if ty != one {
+                self.pattern_environment(ends + at);
                 self.unify_pat(pattern, ty, one)?;
             }
         }
+        self.set_environment();
         let forced = self.annot.force();
         self.annotated(forced)?;
         if generic {
             let instance = self.instance_of(matched);
+            self.pattern_environment(ends - 1);
             self.unify_pat(written, one, instance)?;
+            self.set_environment();
         }
         if propagate {
             self.leave_patterns(rows);
         }
         Ok(())
+    }
+
+    /// The kernel is given the environment with the variables between the slots `at` and
+    /// `at + 1` of `WalkState::values`, a pattern's, which are not in scope yet
+    /// (`ext_env`, 4861). O(1).
+    fn pattern_environment(&mut self, at: usize) {
+        let [first, end] = [self.w.values[at], self.w.values[at + 1]];
+        self.with_variables(first, end);
+    }
+
+    /// The same of the variables from `first` to `end`: that of the last, or the one
+    /// that is there without any. O(1).
+    fn with_variables(&mut self, first: u32, end: u32) {
+        if first != end {
+            let last = self.w.variables[end as usize - 1];
+            self.annot.c.set_env(environment_of(last));
+        } else {
+            self.set_environment();
+        }
     }
 
     /// The level the patterns were typed at is left, and the types of the rows
@@ -374,13 +399,16 @@ impl<'a> Walker<'a> {
         self.annot.c.g.begin_def();
         let rows = self.w.pats.rows.len();
         let expected = self.instance_of(ty);
+        let mark = self.w.variables.len() as u32;
         let pat = self.pattern(pattern, expected, BinderKind::Variable)?;
         let forced = self.annot.force();
         self.annotated(forced)?;
         if generic {
             let instance = self.instance_of(ty);
             let own = self.w.pats.rows[pat as usize].ty;
+            self.with_variables(mark, self.w.variables.len() as u32);
             self.unify_pat(pattern, own, instance)?;
+            self.set_environment();
         }
         self.leave_patterns(rows);
         Ok(())
@@ -554,17 +582,18 @@ impl<'a> Walker<'a> {
 /// compiler/ml/typecore.ml:4908-4913): the check at the end of the unit does not see
 /// what its variables become later. A type without a variable that can be bound is
 /// itself, but not while a speculation is open: undone, the type may have variables
-/// again. The walks over the type.
+/// again. No memorized expansion is forgotten: OCaml only copies here, so the graph's own
+/// walks are used and not the checker's. The walks over the type.
 fn kept_type(c: &mut Checker, ty: Ty) -> Ty {
     if c.g.speculation_depth == 0 && c.closed_schema([ty]) {
         return ty;
     }
     let token = c.g.speculate();
     let level = std::mem::replace(&mut c.g.level, 0);
-    c.generalize(ty);
+    c.g.generalize(ty);
     c.g.level = level;
     let kept = c.copy(ty);
-    c.restore(token);
+    c.g.restore(token);
     kept
 }
 

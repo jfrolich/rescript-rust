@@ -812,6 +812,8 @@ pub struct Memo {
     /// The scope of the last expansion (`previous_env`,
     /// compiler/ml/ctype.ml:1163).
     pub env: u32,
+    /// The scope of the next one ([`Checker::set_env`]).
+    pub next_env: u32,
     /// The memo of a constructor WITHOUT arguments that was expanded
     /// while GADT instances were traced, indexed by the node's handle
     /// (`proper_abbrevs` gives it the node's own `abbrev` then,
@@ -865,6 +867,7 @@ impl Default for Memo {
             memorized: Vec::new(),
             chains: Chains::default(),
             env: super::graph::NONE,
+            next_env: super::graph::NONE,
             own: Vec::new(),
             own_generation: 2,
             own_live: 0,
@@ -885,6 +888,7 @@ impl Memo {
             memorized,
             chains: Chains { rows, by_slot },
             env,
+            next_env,
             own,
             own_generation: _,
             own_live,
@@ -897,6 +901,7 @@ impl Memo {
         rows.clear();
         by_slot.clear();
         *env = NONE;
+        *next_env = NONE;
         own.clear();
         *own_live = 0;
     }
@@ -934,14 +939,50 @@ const LONG_CHAIN: u32 = 32;
 const IN_LINE: u32 = 1;
 
 impl Checker {
-    /// O(1) when `env` is the scope of the last expansion; otherwise one
-    /// [`Checker::cleanup_abbrev`]. `check_abbrev_env`,
-    /// compiler/ml/ctype.ml:1163. (R3b)
+    /// O(1), one store: the environment of the expansions from here on. Nothing is
+    /// forgotten yet: a copy links to what the memo has (compiler/ml/ctype.ml:779) until
+    /// something is expanded. (R3b)
+    #[inline]
     pub fn set_env(&mut self, env: u32) {
-        if env != self.memo.env {
-            self.cleanup_abbrev();
-            self.memo.env = env;
+        self.memo.next_env = env;
+    }
+
+    /// `check_abbrev_env` (compiler/ml/ctype.ml:1163), the first step of every expansion
+    /// of a constructor, also of one that does not expand (1188). One compare, and one
+    /// [`Checker::cleanup_abbrev`] when the last one was in another environment. (R5b-6)
+    #[inline(always)]
+    pub(super) fn check_env(&mut self) {
+        if self.memo.next_env != self.memo.env {
+            self.change_env();
         }
+    }
+
+    /// [`Checker::check_env`] for the heads of two types, which asks nothing when
+    /// neither is a constructor. One compare in the same environment.
+    #[inline(always)]
+    pub(super) fn check_env_of(&mut self, left: Ty, right: Ty) {
+        if self.memo.next_env != self.memo.env {
+            self.change_env_of(left, right);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn change_env_of(&mut self, left: Ty, right: Ty) {
+        for ty in [left, right] {
+            let ty = self.g.repr(ty);
+            if self.g.nodes[ty.0 as usize].tag() == CONSTR {
+                return self.change_env();
+            }
+        }
+    }
+
+    /// [`Checker::check_env`] in another environment than before.
+    #[cold]
+    #[inline(never)]
+    fn change_env(&mut self) {
+        self.cleanup_abbrev();
+        self.memo.env = self.memo.next_env;
     }
 
     /// O(slot-0 memos written since the last cleanup): clear each, drop the
@@ -1292,6 +1333,7 @@ impl Checker {
         if node.tag() != CONSTR {
             return Ok(Ty(NONE));
         }
+        self.check_env();
         let private = mode == ExpandMode::Opt;
         let mut memorized = self.find_expansion(ty, private);
         let mut info = ABSTRACT;

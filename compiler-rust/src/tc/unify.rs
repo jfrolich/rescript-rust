@@ -1533,6 +1533,8 @@ impl Checker {
         if pattern && self.assumed_equal(left_head, right) {
             return Ok(());
         }
+        // `never_expands` answers without `expand_once`.
+        self.check_env_of(left, right);
         let mut expanded_left = if self.never_expands(left_head) {
             left_head
         } else {
