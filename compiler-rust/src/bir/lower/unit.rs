@@ -216,11 +216,13 @@ mod tests {
             let visits = warm.switch_stats.source_visits;
             drop(warm);
             let mut result = None;
+            super::super::shake::UNCHECKED.set(true);
             let allocations = allocation_counter::measure(|| {
                 allocation_window_start();
                 result = Some(super::super::lower(input, None, true).unwrap());
                 allocation_window_end();
             });
+            super::super::shake::UNCHECKED.set(false);
             let result = result.unwrap();
             assert_eq!(result.switch_stats.source_visits, visits);
             assert!(visits >= width as usize);
