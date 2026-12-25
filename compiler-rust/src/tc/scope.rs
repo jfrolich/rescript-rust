@@ -444,6 +444,22 @@ pub enum WarningKind {
     /// Warning 43, raised by the walk at an argument given with `?` to a
     /// parameter that is not optional; `a` is its label.
     NonoptionalLabel,
+    // Raised by the walk at constructors, records and their patterns. (R5b-2)
+    /// Warning 3 for a constructor. `a`: its member row.
+    DeprecatedMember,
+    /// Warning 9. `a`: the record's row in `Pats::rows`, which says what it
+    /// lacks.
+    MissingFields,
+    /// Warning 23.
+    UselessSpread,
+    /// Warning 28.
+    WildcardOfConstant,
+    /// Warning 41. `a`: its run in `Members::ambiguous`.
+    AmbiguousName,
+    /// Warning 52.
+    FragileLiteral,
+    /// Warning 111. `a`: the label's `Name`.
+    PrivateMutation,
 }
 
 /// One use of a type of a recursive group while a declaration of that

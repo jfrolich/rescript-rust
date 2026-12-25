@@ -81,7 +81,6 @@ const BOTH: &[(&str, Says)] = &[
         "type tNN = {@as(\"g\") f: int}",
         Scan(Declined::RecordAttribute),
     ),
-    ("type tNN = {f?: int}", Scan(Declined::OptionalField)),
     ("type tNN = {...int, f: int}", Scan(Declined::RecordSpread)),
     ("type tNN = {f: {g: int}}", Scan(Declined::InlineRecord)),
     ("type tNN = A({x: int})", Scan(Declined::InlineRecord)),
@@ -265,12 +264,8 @@ fn a_declaration_declines_for_what_is_written_first() {
             "type t<'a> = A | ...int constraint 'a = int".into(),
             Declined::VariantSpread,
         ),
-        (
-            "type t = {f: {\"o\": int}, g?: int}".into(),
-            Declined::OptionalField,
-        ),
         ("type t = {...int, g?: int}".into(), Declined::RecordSpread),
-        ("type t = {g?: int, ...int}".into(), Declined::OptionalField),
+        ("type t = {g?: int, ...int}".into(), Declined::RecordSpread),
         (
             format!("type t<{}> = int = A", many(65_536)),
             Declined::Arity,
@@ -284,7 +279,7 @@ fn a_declaration_declines_for_what_is_written_first() {
             Declined::PrivateType,
         ),
         ("type t = nothing\n%%ext".into(), Declined::ExtensionItem),
-    ] as [(String, Declined); 17]
+    ] as [(String, Declined); 16]
     {
         let (arena, structure) = parsed(&text);
         let result = answer(&mut worker, &unit_of(&arena, &structure));
@@ -828,7 +823,12 @@ fn kept(worker: &Worker) -> Vec<usize> {
         w.schemes.len(),
         w.templates.len(),
         w.named.len(),
+        w.speculations.len(),
     ]
+    .into_iter()
+    .chain(decls.uses.lengths())
+    .chain(w.possible.lengths())
+    .collect()
 }
 
 /// A thousand units on one worker, every third refused or declined in the
@@ -837,7 +837,7 @@ fn kept(worker: &Worker) -> Vec<usize> {
 /// is checked as by a new worker.
 #[test]
 fn a_thousand_units_leave_one_worker_as_it_was() {
-    let library = Library::new(&[("Dep", "type t<'a> = {f: 'a}\ntype u = t<int>")]);
+    let library = Library::new(&[("Dep", "type t<'a> = {f: 'a}\ntype u = t<int>\ntype v = A(int) | B(int)")]);
     let texts = [
         "type a<'p> = array<Dep.t<'p>>\ntype rec b = {x: c, y: Dep.u} and c = A(b) | B(a<int>)",
         "type a = Missing.t",
@@ -846,7 +846,10 @@ fn a_thousand_units_leave_one_worker_as_it_was() {
         "type a = Dep.u\ntype b = (a, {\"o\": int})",
         "type t = int\n%%ext",
         "let id = x => x\nlet a = {let b = id(1); (y, z) => id(z(b, y))}\nlet w = id(id)",
-        "let id = x => x\nlet a = (x, y) => {let b = id(1); let c = id(y); c(b, [x])}",
+        "let id = x => x\nlet a = (x, y) => {let b = id(1); let c = id(y); c(b, {\"o\": x})}",
+        "type r = {f: int, g: string}\nlet a = r => switch r { | {f, g: _} => (f, r.g) | _ => (Missing, 1) }",
+        "let a = x => {let y = {f: x}; switch y.f { | Dep.A(z) | Dep.B(z) => [z, Dep.A(1)] }}",
+        "let a = (Dep.A(x), {Dep.f: y}) => switch (x, y) { | (Some(1 | 2), [_, z]) => {f: z} | _ => {f: ?1} }",
     ];
     let units: Vec<_> = texts.iter().map(|text| parsed(text)).collect();
     let open = ["Dep".to_string()];

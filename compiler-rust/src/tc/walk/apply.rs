@@ -3,7 +3,7 @@
 use super::super::decl::{predefined_index, variable};
 use super::super::expand::ExpandMode;
 use super::super::graph::{ARROW, CONSTR, NONE, Node, Param, Ty, VAR};
-use super::super::scope::{Warning, WarningKind};
+use super::super::scope::WarningKind;
 use super::super::{Declined, Stop};
 use super::rows::{CallRow, DEFAULTED, OMITTED, WRAPPED};
 use super::{CALLEE, ErrorKind, Flow, FrameKind, NONEXPANSIVE, Typed, Walk, Walker};
@@ -381,13 +381,6 @@ impl<'a> Walker<'a> {
                 }
                 _ => false,
             }
-    }
-
-    /// O(1).
-    #[cold]
-    fn warn(&mut self, kind: WarningKind, loc: u32, a: u32) {
-        let warnings = &mut self.annot.scopes.warnings;
-        warnings.push(Warning { kind, loc, a, b: 0 });
     }
 
     /// `Apply_non_function` at the function of a call. O(1).

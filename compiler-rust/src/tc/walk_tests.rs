@@ -219,6 +219,18 @@ fn calls_with_labels_have_their_verdict() {
         ("(f, y) => {let _ = f(~a=?y, ~b=1, 2); let g = f(2, ...); g(~a=?y, ~b=1)}", false),
         ("(f, y) => {let _ = f(~a=?y, 1); f(1, 2)}", false),
         ("(f, y) => {let _ = f(~a=?y, ~c=1, 1); f(~c=\"\", 2)}", false),
+        // In a `Some`, when the parameter is known to be an `option`; and `f()`
+        // where every parameter is optional.
+        ("f => {let _ = f(~a=?Some(1)); f(~a=2)}", true),
+        ("f => {let _ = f(~a=?Some(1)); f(~a=\"\")}", false),
+        ("f => {let _ = f(~a=?Some(1)); f(~a=Some(2))}", false),
+        ("f => {let _ = f(~a=?Some(1), 1); f(~a=2, ...)}", true),
+        ("f => {let _ = f(~a=?Some(1), ~b=?Some(\"\")); f()}", true),
+        ("f => {let _ = f(~a=?Some(1), ~b=?Some(\"\")); f(1)}", false),
+        ("f => {let _ = f(~a=?Some(1), ()); f()}", true),
+        ("f => {let _ = f(~a=?Some(1), 1); f()}", false),
+        ("f => {let _ = f(~a=?Some(1)); f(~a=2, ())}", false),
+        ("f => {let _ = f(~a=?Some(1)); f((), ...)}", false),
         // With `?` for one that is not optional: warning 43.
         ("(f, x) => {let _ = f(~a=1); f(~a=?x)}", true),
         // What a partial application leaves keeps its order.
@@ -324,17 +336,10 @@ fn the_rows_of_a_call() {
 fn a_construct_that_is_not_built_declines() {
     for (text, reason) in [
         ("let a = M.x", Declined::ForeignValue),
-        ("let a = switch 1 { | _ => 2 }", Declined::Match),
-        ("let a = Some(1)", Declined::Constructor),
-        ("let a = {f: 1}", Declined::RecordExpression),
-        ("let a = x => x.f", Declined::RecordExpression),
-        ("let a = (1, 2)", Declined::Collection),
-        ("let a = [1]", Declined::Collection),
         ("let a = (~x) => x", Declined::Labels),
         ("let a = `a`", Declined::Template),
         ("let a = dict{\"a\": 1}", Declined::Dict),
         ("let a = async () => 1", Declined::Async),
-        ("let a = () => 1", Declined::Constructor),
         ("let a = _ => while c { 1 }", Declined::Loop),
         ("let a = _ => assert(c)", Declined::Try),
         ("let a = _ => try 1 catch { | _ => 2 }", Declined::Try),
@@ -353,7 +358,7 @@ fn a_construct_that_is_not_built_declines() {
         ("let a = (x: int) => x", Declined::Expression),
         ("let a: int = 1", Declined::Expression),
         ("let a = x => {x; x}", Declined::Expression),
-        ("let a = x => if x { [1] } else { 2 }", Declined::Collection),
+        ("let a = x => if x { #a } else { 2 }", Declined::VariantExpression),
         ("let a = {let rec f = x => f(x); f}", Declined::Expression),
     ] {
         assert_eq!(check(text), Err(Stop::Declined(reason)), "{text}");

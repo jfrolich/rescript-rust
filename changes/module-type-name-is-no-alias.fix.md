@@ -1,0 +1,1 @@
+- Read the values of a module that is declared with a module type by name, such as `module W: S = {…}`, from that module when it is reached through an alias. The module type was taken for the module, and the program could stop with a `TypeError`.
