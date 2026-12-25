@@ -60,8 +60,10 @@ pub(crate) struct UntaggedEmit<'m, 'e> {
     fallback_blocks: Vec<(bool, Block)>,
 }
 
-/// Gives variables another identity, `(old, new)`, in declarations and
-/// references. Cost: one step per node, and one per pair at each of those.
+/// Copies statements, with another identity, `(old, new)`, for some variables in
+/// declarations and references. No node of the copy is one of the original, as
+/// JS IR is a tree. Cost: one step and one new node per node, and one step per
+/// pair at each variable.
 struct OwnVariables(Vec<(Ident, Ident)>);
 
 impl OwnVariables {
@@ -73,15 +75,17 @@ impl OwnVariables {
 impl Mapper for OwnVariables {
     fn expression(&mut self, j: &mut JsArena, e: Expr) -> Expr {
         if let ExprKind::Var(id) = j.ek(e) {
-            let Some(new) = self.own(&j.ident(id)) else { return e };
+            let Some(new) = self.own(&j.ident(id)) else { return j.copy_expr(e) };
             let new = j.ident_id(new);
             return j.rekind_expr(e, ExprKind::Var(new));
         }
-        map_expression_children(self, j, e)
+        let copy = map_expression_children(self, j, e);
+        if copy == e { j.copy_expr(e) } else { copy }
     }
 
     fn statement(&mut self, j: &mut JsArena, s: Stmt) -> Stmt {
-        let s = map_statement_children(self, j, s);
+        let copy = map_statement_children(self, j, s);
+        let s = if copy == s { j.copy_stmt(s) } else { copy };
         if let StmtKind::Variable(declaration) = j.sk(s)
             && let Some(ident) = self.own(&j.var(declaration).ident)
         {
@@ -480,12 +484,13 @@ impl LambdaCompiler {
     /// action and the default both declare there would be declared twice, and
     /// the module would not load, as OCaml's does not (THREE_TREES 11.4, item
     /// 16). The one of the default becomes a variable of its own, also in a copy
-    /// of the action deeper in the default. Where a later pass drops or splits
-    /// the declarations, the text is OCaml's; a function is not inlined, as
-    /// OCaml counts the uses of both (`twice`). O(1) unless
+    /// of the action deeper in the default. The rest of the default is a copy
+    /// too, since the action is compiled once for all its clauses. Where a later
+    /// pass drops or splits the declarations, the text is OCaml's; a function is
+    /// not inlined, as OCaml counts the uses of both (`twice`). O(1) unless
     /// `shares`; then one step per statement of the default and of the action,
-    /// one per pair of variables they declare, and, when they share one, a walk
-    /// of the default, which is printed a second time.
+    /// one per pair of variables they declare, and a copy of the default, which
+    /// is printed a second time.
     fn default_beside_fallback(&mut self, emit: &UntaggedEmit<'_, '_>, default: Block, shares: bool) -> Block {
         let Some((_, action)) = emit.fallback_blocks.iter().find(|(in_switch, _)| shares && *in_switch) else {
             return default;
@@ -501,9 +506,6 @@ impl LambdaCompiler {
                 self.twice.extend([id, new]);
                 own.push((id, new));
             }
-        }
-        if own.is_empty() {
-            return default;
         }
         OwnVariables(own).block_items(&mut self.j, &default)
     }
