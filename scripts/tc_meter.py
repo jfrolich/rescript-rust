@@ -7,7 +7,9 @@ BENCH is the executable of compiler-rust/benches/tc_units.rs. Each checker check
 the same parsed units once and eleven times under cachegrind; the difference, by
 ten and by the lines, is what the check calls execute a line. The peak memory is
 that of the run of one round less that of a run of none, without Valgrind.
-SOURCE is a number of lines to generate or files that name no other unit.
+SOURCE is a number of lines to generate, `over:LINES` for a unit that uses another, or a
+file that names no other unit. Each gets rows of its own; `--together` is one table of all.
+The two do not do the same work: benches/tc_units.rs says what differs.
 """
 import argparse
 import os
@@ -48,19 +50,27 @@ def main():
     parser.add_argument("sources", nargs="*", default=["10000"])
     parser.add_argument("--summary", type=Path)
     parser.add_argument("--work-dir", type=Path, default=Path("."))
+    parser.add_argument("--together", action="store_true")
     args = parser.parse_args()
     args.work_dir.mkdir(parents=True, exist_ok=True)
-    rows = ["| Checker | instructions a line | peak memory of a check, MB |", "|---|---:|---:|"]
-    for checker in ["old", "new"]:
-        counts = []
-        for rounds in [1, 1 + ROUNDS]:
-            out_file = args.work_dir / f"{checker}-{rounds}.cachegrind"
-            count, lines = instructions(args.bench, checker, rounds, args.sources, out_file)
-            counts.append(count)
-        a_line = (counts[1] - counts[0]) / ROUNDS / lines
-        memory = peak(args.bench, checker, 1, args.sources) - peak(args.bench, checker, 0, args.sources)
-        rows.append(f"| {checker} | {a_line:,.0f} | {memory / 1e6:.1f} |")
-    text = f"Checking {lines:,} lines ({', '.join(args.sources)}):\n\n" + "\n".join(rows) + "\n"
+    text = "| Source | lines | checker | instructions a line | peak memory of a check, MB |\n"
+    text += "|---|---:|---|---:|---:|\n"
+    for index, sources in enumerate([args.sources] if args.together else [[s] for s in args.sources]):
+        for checker in ["old", "new"]:
+            counts = []
+            for rounds in [1, 1 + ROUNDS]:
+                out_file = args.work_dir / f"{index}-{checker}-{rounds}.cachegrind"
+                count, lines = instructions(args.bench, checker, rounds, sources, out_file)
+                counts.append(count)
+            a_line = (counts[1] - counts[0]) / ROUNDS / lines
+            memory = peak(args.bench, checker, 1, sources) - peak(args.bench, checker, 0, sources)
+            name = f"{len(sources)} sources" if len(sources) > 1 else Path(sources[0]).name
+            text += f"| {name} | {lines:,} | {checker} | {a_line:,.0f} | {memory / 1e6:.1f} |\n"
+    text += """
+`old` also builds the typed tree and counts uses for warnings; `new` keeps only the types.
+`old` makes its contexts and environments for each check, `new` keeps its worker. Publishing,
+the conversion of published units and the first read of a unit are in neither.
+"""
     print(text)
     if args.summary:
         with args.summary.open("a") as summary:

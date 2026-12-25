@@ -19597,13 +19597,23 @@ fn type_structure_item<'a>(
                     sig_items,
                     tctx.type_ctx,
                 );
+                // OCaml renames the identifiers the signature binds and leaves
+                // the other paths (typemod.ml:1664-1685). Strengthening gives
+                // `s` of the parameter's `I` the manifest `P.I.s`; read as an
+                // item of the include it would name itself.
                 let include_root_path = include_module_root_path(&tctx.typed, &typed_mod);
-                let include_alias_heads = include_module_alias_heads(
-                    &tctx.typed,
-                    &typed_mod,
-                    tctx.persistent_env.as_ref(),
-                    tctx.type_ctx,
-                );
+                let (include_root_path, include_alias_heads) = match include_root_path {
+                    Some(root) if env.is_functor_arg_path(&root) => (None, Vec::new()),
+                    root => {
+                        let heads = include_module_alias_heads(
+                            &tctx.typed,
+                            &typed_mod,
+                            tctx.persistent_env.as_ref(),
+                            tctx.type_ctx,
+                        );
+                        (root, heads)
+                    }
+                };
                 let local_include_types: HashMap<String, Ident> = sig
                     .iter()
                     .filter_map(|item| match item {

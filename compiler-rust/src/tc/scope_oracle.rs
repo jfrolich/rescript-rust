@@ -462,7 +462,10 @@ impl Resolver for OnScopes {
     fn all(&mut self, ns: Ns, name: &str, out: &mut Vec<u32>) {
         let key = key(&mut self.scopes, name, namespace(ns));
         self.out.clear();
-        self.scopes.candidates(key, &mut self.out);
+        let mut candidates = self.scopes.candidates_of(None, key);
+        while let Some(found) = self.scopes.next_candidate(&mut candidates) {
+            self.out.push(found);
+        }
         out.extend(self.out.iter().map(|&found| self.item(found)));
     }
 }
