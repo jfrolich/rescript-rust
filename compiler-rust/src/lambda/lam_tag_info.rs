@@ -214,13 +214,19 @@ impl TagInfo {
     /// marks and `@as` names of the fields and adds none
     /// (record_coercion.ml:15-58), so it always finds a written field.
     ///
+    /// The inline record of a constructor goes by position, as in OCaml: a
+    /// `switch` that is not decided here has arms for other constructors, whose
+    /// fields can have the same names at other positions, and a term does not
+    /// say which constructor it is for (js_pass_flatten_and_mark_dead.ml:297-317).
+    ///
     /// Cost: one compare of names, and for a sparse record O(log of its
     /// elements). Only when the field at the position has another name, or is
     /// not written, one compare per element of the block: the reads of one
     /// block can cost its size each.
     pub fn field_at(&self, position: i32, name: Option<&str>, len: usize) -> FieldAt {
         let at = self.element_at(position, len);
-        let (Some(name), Some(fields)) = (name, self.record_fields()) else { return at };
+        let (Some(name), TagInfo::Record(record)) = (name, self) else { return at };
+        let fields = &record.fields;
         if let FieldAt::Written(element) = at
             && fields.get(element).is_some_and(|(field, _)| field == name)
         {
@@ -229,17 +235,12 @@ impl TagInfo {
         if let Some(element) = fields.iter().position(|(field, _)| field == name) {
             return FieldAt::Written(element);
         }
-        match self {
-            // A `switch` that is not decided here has an arm for another
-            // constructor, which does not run on this block. It keeps OCaml's
-            // text (js_pass_flatten_and_mark_dead.ml:297-317).
-            TagInfo::RecordInlined(_) => at,
-            // Only through a cast to another record type, unless the record is
-            // sparse. The reader keeps the read, which gives `undefined`.
-            _ if self.sparse().is_none() => FieldAt::Missing,
-            _ if at == FieldAt::Missing => FieldAt::Missing,
-            _ => FieldAt::NotWritten,
+        // Only through a cast to another record type, unless the record is
+        // sparse. The reader keeps the read, which gives `undefined`.
+        if record.sparse.is_none() || at == FieldAt::Missing {
+            return FieldAt::Missing;
         }
+        FieldAt::NotWritten
     }
 
     /// [`TagInfo::field_at`] for the position alone.
@@ -333,7 +334,7 @@ mod tests {
             assert_eq!(at(&tag, position, "a"), NotWritten);
         }
         assert_eq!(at(&tag, 5, "a"), Missing);
-        // A block of another constructor: OCaml's element.
+        // An inline record: the position, whatever the name.
         let TagInfo::Constructor(constructor) = TagInfo::constructor("C", 2) else { unreachable!() };
         let tag = TagInfo::RecordInlined(Box::new(RecordInlinedTag {
             name: "C".into(),
@@ -342,7 +343,7 @@ mod tests {
             mutable_flag: MutableFlag::Immutable,
             runtime: Box::new(crate::types::VariantBlock::Tagged(*constructor.runtime)),
         }));
-        assert_eq!([at(&tag, 0, "d"), at(&tag, 0, "a"), at(&tag, 2, "a")], [Written(1), Written(0), Missing]);
+        assert_eq!([at(&tag, 0, "d"), at(&tag, 0, "a"), at(&tag, 2, "b")], [Written(0), Written(0), Missing]);
     }
 
     #[test]

@@ -26,17 +26,6 @@ let largeLiteral = (x, y) => ({a: x, b: y}: large :> largeTurned).b
 let largeMissing = (x, y) => { let r: large = {a: x, b: y}; let s = (r :> largeTurned); (s.o, s.p) }
 let largeRead = (x, y) => { let r: ml = {a: x, b: y}; r.a = r.a + 1; let s = (r :> largeTurned); log(s.o); s.a + s.b }
 let largeWritten = (x, y) => { let r: ml = {a: x, b: y}; let s = (r :> mlTurned); s.a = s.a + 1; r.a + s.b }
-let inline = (x, y) => {
-  let v: Exported.variant = A({a: x, b: y})
-  switch (v :> Exported.variantTurned) { | A({b}) => b | B({b}) => b | C(n) => n }
-}
-let inlineConstant = () => {
-  let v: Exported.variant = B({a: 10, b: 20})
-  switch (v :> Exported.variantTurned) { | A({b}) => b | B({b}) => b | C(n) => n }
-}
-let inlineExported = () =>
-  switch (Exported.variant :> Exported.variantTurned) { | A({b}) => b | B({b}) => b | C(n) => n }
-
 // The arity of a function in a record of another unit.
 let smallF = (Exported.small :> Exported.smallTurned).f
 let callSmallF = x => smallF(x)

@@ -9266,16 +9266,25 @@ without a decision of its own; a difference that is in neither list is a defect.
    record of another unit it takes the arity of another field, and for a
    position past the literal its compiler stops. `TagInfo::field_at` looks at
    the position first and by name when the name there differs, for reads and
-   writes, both backends, and the exported arities. An inline record of a
-   variant is the same. An arm for a constructor that the value does not have
-   is read by name too when that constructor has a field of this name at
-   another position; it never runs. An exception cannot be coerced. The values
-   are tested in `tests/build_tests/coerced_record_fields`.
+   writes, both backends, and the exported arities. An exception cannot be
+   coerced. The values are tested in `tests/build_tests/coerced_record_fields`.
 
    ```rescript
    type t = {a: int, b: int}
    type u = {b: int, a: int}
    let f = (x, y) => { let r: t = {a: x, b: y}; (r :> u).b }
+   ```
+
+   *Still wrong, as in OCaml:* the inline record of a constructor, below, which
+   returns `x`. It goes by position, because a read does not say which
+   constructor its arm is for: in an arm for another constructor, which never
+   runs, OCaml's text has the element at the position. The repair is to let the
+   read carry that constructor.
+
+   ```rescript
+   type v = A({a: int, b: int}) | C(int)
+   type w = A({b: int, a: int}) | C(int)
+   let g = (x, y) => { let r: v = A({a: x, b: y}); switch (r :> w) { | A({b}) => b | C(n) => n } }
    ```
 
 #### T6d: statements, functions, JSX and the program

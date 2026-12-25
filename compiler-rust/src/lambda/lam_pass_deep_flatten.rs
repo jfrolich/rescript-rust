@@ -10,7 +10,7 @@ use crate::context::IdGenerator;
 use crate::ident::Ident;
 use crate::lambda::LamLoc;
 use crate::lambda::arena::{IdentId, Lam, LamArena, LamList, Node};
-use crate::lambda::lam_compat::LetKind;
+use crate::lambda::lam_compat::{FieldDbgInfo, LetKind};
 use crate::lambda::lam_constant::Constant;
 use crate::lambda::lam_hit::hit_variable;
 use crate::lambda::lam_primitive::{Mutable, Primitive};
@@ -73,8 +73,9 @@ fn nop_cons(a: &LamArena, acc: &mut Vec<Group>, lam: Lam) {
 struct Projected {
     /// By element of the block, with the position the read names.
     elements: HashMap<usize, (i32, Ident)>,
-    /// The fields a sparse record does not write, by position.
-    unwritten: BTreeMap<i32, Ident>,
+    /// The fields a sparse record does not write, by position, with what the
+    /// read says of the field.
+    unwritten: BTreeMap<i32, (FieldDbgInfo, Ident)>,
     /// The term after the projections.
     rest: Lam,
 }
@@ -82,7 +83,8 @@ struct Projected {
 /// `let projected = Pfield(i, tuple)` chains at the head of `lam`, if `id`,
 /// bound to a block of `len` elements with the tag `tag`, occurs nowhere after
 /// them (lam_pass_deep_flatten.ml:31-34). `None` too for a read of no field, and
-/// for two reads of one element through different types: it has one variable.
+/// for reads through different types that name one element from two positions,
+/// or two unwritten fields at one position: each has one variable here.
 ///
 /// Cost: that of [`TagInfo::field_at`] per projection, and the search for `id`.
 fn eliminate_tuple(a: &LamArena, id: &Ident, tag: &TagInfo, len: usize, mut lam: Lam) -> Option<Projected> {
@@ -105,7 +107,9 @@ fn eliminate_tuple(a: &LamArena, id: &Ident, tag: &TagInfo, len: usize, mut lam:
                     }
                 }
                 FieldAt::NotWritten => {
-                    unwritten.insert(*index, projected);
+                    if unwritten.insert(*index, (*info, projected)).is_some_and(|(before, _)| before.name() != info.name()) {
+                        return None;
+                    }
                 }
                 FieldAt::Missing => return None,
             }
@@ -221,7 +225,7 @@ fn flatten(a: &mut LamArena, acc: &mut Vec<Group>, mut lam: Lam, pass: &mut Pass
                     let fields: Vec<_> = args.iter().enumerate().map(|(at, arg)| (tag.position_of(at), *arg)).collect();
                     let mut unwritten = unwritten.into_iter().peekable();
                     for (element, (position, arg)) in fields.into_iter().enumerate() {
-                        while let Some((_, projected)) = unwritten.next_if(|(at, _)| *at < position) {
+                        while let Some((_, (_, projected))) = unwritten.next_if(|(at, _)| *at < position) {
                             acc.push(Group::Single(kind, projected, a.const_(Constant::none())));
                         }
                         match elements.get(&element) {
@@ -231,7 +235,7 @@ fn flatten(a: &mut LamArena, acc: &mut Vec<Group>, mut lam: Lam, pass: &mut Pass
                             None => nop_cons(a, acc, arg),
                         }
                     }
-                    for (_, projected) in unwritten {
+                    for (_, (_, projected)) in unwritten {
                         acc.push(Group::Single(kind, projected, a.const_(Constant::none())));
                     }
                     lam = rest;

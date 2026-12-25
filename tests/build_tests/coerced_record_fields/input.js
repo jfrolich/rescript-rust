@@ -28,9 +28,6 @@ for (const name of [
   "read",
   "largeLocal",
   "largeLiteral",
-  "inline",
-  "inlineConstant",
-  "inlineExported",
 ]) {
   assert.equal(main[name](10, 20), 20, name);
 }
