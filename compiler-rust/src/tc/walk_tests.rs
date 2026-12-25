@@ -499,9 +499,9 @@ fn nested_operators_are_linear() {
         ("through functions", "f => ", "1 + f(x => x + ", "1", ")", Ok(())),
         ("through blocks", "", "1 + {let x = 1; ", "x", "}", Ok(())),
         ("through branches", "c => ", "1 + (c ? 1 : ", "1", ")", Ok(())),
-        ("an error at the end", "", "1 + (", "\"\"", ")", fails.clone()),
-        ("an error at the start", "1.5 + ", "(1 + ", "1", ")", fails.clone()),
-        ("an error in blocks", "", "1 + {let x = 1; ", "\"\"", "}", fails.clone()),
+        ("an error at the end", "", "1 + (", "\"\"", ")", fails),
+        ("an error at the start", "1.5 + ", "(1 + ", "1", ")", fails),
+        ("an error in blocks", "", "1 + {let x = 1; ", "\"\"", "}", fails),
     ] {
         let (small, answer) = steps_at(1_000, before, open, end, close);
         assert_eq!(answer, expected, "{shape}");
