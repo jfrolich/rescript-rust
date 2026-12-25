@@ -126,7 +126,6 @@ four shapes and at both widths):
 | `Tables::saved` | `Tables::size`, the unit's free entries, rows and slots | The undo stack of group rows. It now holds `born` in its padding: `saved_born` is gone. |
 | `Tables::levels` | `Tables::size`, one per row and the program | The undo marks of the scopes on the stack. |
 | `Tables::spelling` | first suffixed candidate | The spelling of `base$n`, reused. |
-| `Storage::reservations` | `State::reserve_name`, where export coercion makes a reservation | One list of subjects. It replaced two (the export variables in `export.rs` and the subjects built from them). |
 
 Not allocated in these shapes, and at most one allocation each when they
 occur: `Log::of_function` (sized to the source's function literals),
@@ -144,9 +143,7 @@ Shared instead of added: the names of the variables are written in the
 arena's own column (`Vars::printed`, one entry per variable, reserved with the
 other variable columns and unused until the replay; `State::replay_names`
 lends it to the replay), so the replay has no name vector of its own; the
-variable of each export is written over `export::Tables::selected` once the
-selection is read no more (it was a list of its own); the reservations are
-one list (above); `saved_born` is a field of `Saved`; the log's two
+variables of the exports are the importer's list; `saved_born` is a field of `Saved`; the log's two
 per-variable columns are one. The first wiring of the replay measured 20
 above the figures before the log; sizing every bounded vector once made it
 21; these shares brought it to 17.

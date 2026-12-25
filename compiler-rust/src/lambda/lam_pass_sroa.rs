@@ -42,12 +42,12 @@ fn access_of(a: &LamArena, (block, info, len): Target<'_>, lam: Lam) -> Option<A
     let (primitive, args, _) = a.as_prim(lam)?;
     match (primitive, args) {
         (Primitive::Pfield(index, field), [v]) if a.as_var(*v).is_some_and(|v| v == *block) => {
-            Some(Access::Read(info.field_at(*index, field.name(), len)))
+            Some(Access::Read(info.field_at(field.field(*index), len)))
         }
         (Primitive::Psetfield(index, field), [v, value])
             if a.as_var(*v).is_some_and(|v| v == *block) =>
         {
-            Some(Access::Write(info.field_at(*index, Some(field.name()), len), *value))
+            Some(Access::Write(info.field_at(field.field(*index), len), *value))
         }
         _ => None,
     }
