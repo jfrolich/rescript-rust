@@ -16166,8 +16166,18 @@ offer_unit_to_checker
     to an environment and a type context of its own, which are dropped. The attempt's
     `AttemptOutput`, `TypeCheckContext` and counters are made after the answer. The
     bridge has no way to decline: what it cannot turn into a tree is asked before
-    `publish`. Those are, until their steps: a unit with a row in
-    `Scopes::warnings` (step C), and one whose output needs every type (below).
+    `publish`. Those are, until their steps: a unit with any warning (step C), and
+    one whose output needs every type (below).
+
+    *Any warning* is more than a row in `Scopes::warnings` after `check_unit`. That has the
+    rows of the uses and of the delayed matches (`WarningKind::Match`, text in
+    `WalkState::found`), but no `Unused` and no `UnusedOpen`: `check_delayed` passes over
+    the binders and opens in `Scopes::armed`, and only tests call `Scopes::finish`. The fork
+    would lose the warning of an unused variable. So it needs the marks of what the unit
+    exports (117) and then `finish_entry` for each such entry, in the order armed, before it
+    asks. Without the marks every exported type would count as unused.
+    Test: one unit for each kind of warning, under `new`: the old road takes it and today's
+    text is printed once.
 163. **A segment is the publication.** Its old form (`to_old`) is what the registry
     is given, through today's constructor of `PortablePersStruct`; so the
     fingerprint, the hashes by item and `published_digest` are the same functions over
