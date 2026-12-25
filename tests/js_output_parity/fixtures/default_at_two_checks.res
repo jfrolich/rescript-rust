@@ -1,5 +1,6 @@
 // The default stands twice: behind the check for an array, which comes before
-// the other instances, and at the end. Both are one block, with one `tmp`.
+// the other instances, and at the end. OCaml compiles it once, so the variable
+// it declares has the name `tmp` in both places.
 @val external use: 'a => unit = "use"
 @val external make: int => int = "make"
 
@@ -8,6 +9,9 @@ type value =
   | List(array<int>)
   | Time(Date.t)
   | Pattern(RegExp.t)
+  | Group(Set.t<int>)
+  | Table(Map.t<int, int>)
+  | Later(promise<int>)
   | Record({size: int})
 
 let statement = (v: value) =>

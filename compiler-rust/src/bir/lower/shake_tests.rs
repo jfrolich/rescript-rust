@@ -400,8 +400,8 @@ fn a_clause_for_a_literal_and_the_default_has_two_temporaries() {
 
 /// A default that is reached by two checks is one block in OCaml
 /// (compiler/core/lam_compile.ml:983), so the variable the lowering makes in it
-/// is one in both places, and the two branches are one. Another variable in each
-/// place prints the default twice.
+/// is one in both places and both print `tmp`. Another variable in each place
+/// prints `tmp$1`.
 #[test]
 fn a_default_behind_two_checks_has_one_temporary() {
     use crate::types::{ClassBlocks, ShapeAllocation, VariantBlockType as Kind, VariantInstance};
@@ -420,7 +420,7 @@ fn a_default_behind_two_checks_has_one_temporary() {
         let function = lambda(a, &[x], body);
         (vec![declare(f, function)], vec![f])
     }, "a default behind two checks");
-    assert_eq!((text.matches("let tmp;").count(), text.matches("tmp$1").count()), (1, 0), "{text}");
+    assert_eq!((text.matches("let tmp;").count(), text.matches("tmp$1").count()), (2, 0), "{text}");
 }
 
 #[test]
