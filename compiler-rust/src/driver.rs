@@ -5136,7 +5136,8 @@ fn format_compiler_warning_report(
             // `Builtin_attributes.cat` and warnings.ml:263-278 carry the
             // indentation of every later line in the message itself.
             crate::diagnostics::Warning::Deprecated { .. } => idx == 0,
-            crate::diagnostics::Warning::FragileLiteralPattern => idx == 0,
+            crate::diagnostics::Warning::FragileLiteralPattern
+            | crate::diagnostics::Warning::PartialApplication => idx == 0,
             crate::diagnostics::Warning::UnreachableCase => idx == 0,
             // warnings.ml:412-438 carries its own indentation after the
             // first line; the printed return type keeps Format's layout.
