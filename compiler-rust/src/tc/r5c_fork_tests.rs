@@ -2,6 +2,7 @@
 //! compiled from what the new checker made of it against the same unit compiled by
 //! today's.
 
+use super::bridge::forms::{Missing, pattern};
 use super::bridge::from_old::published_segment;
 use super::canonical::exact_signature;
 use super::decl_oracle::{
@@ -19,7 +20,7 @@ use crate::cmi::portable_types::{
     remap_signature_refs, signature_fingerprint,
 };
 use crate::context::IdGenerator;
-use crate::driver::checker_probe::{compiled, last, read};
+use crate::driver::checker_probe::{compiled, kept, last, read};
 use crate::driver::{
     CheckerChoice, CompilerOptions, compile_source_in_process,
     typecheck_interface_source_in_process,
@@ -241,34 +242,79 @@ fn compile_as_todays(library: &Library, opens: &[&[&str]], texts: &[&str]) {
     assert!(count == 0, "{count} differ:\n{}", wrong.join("\n\n"));
 }
 
-/// What the typed tree has no form for yet: polymorphic variants, objects, coercions and
-/// `...t`, in an expression, a pattern, a declaration, or only in the type of a value of
-/// another unit. The new checker accepts each, and the unit goes by the old road.
+/// What the typed tree has no form for yet, in an expression, a pattern, a declaration, or
+/// only in the type of a value of another unit. The new checker accepts each, and the unit
+/// goes by the old road, for the reason named.
 #[test]
-fn a_unit_with_a_row_goes_by_the_old_road() {
+fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
+    use Missing::{Coercion, Object, PatternSpread, PolyVariant};
     let library = Library::new(&[(
         "Far",
         "let tag = x => switch x { | #a(n) => n | #b => 1 }\nlet o = {\"x\": 1}\ntype t = [#a | #b]",
     )]);
     let texts = [
-        "let x = #a",
-        "let f = x => switch x { | #a(1) => 1 | _ => 2 }",
-        "let o = {\"x\": 1}\nlet y = o[\"x\"]",
-        "let f = (o: {@set \"x\": int}) => o[\"x\"] = 1",
-        "type t = [#a | #b(int)]",
-        "type t = private [> #a]",
-        "type t = {\"x\": int}\nexternal x: t = \"x\"",
-        "type t = int\nlet f = (x: t) => (x :> int)",
-        "type s = A | B\ntype t = | ...s | C\nlet f = (x: s) => switch x { | ...s => 1 }",
-        "type s = A | B\nlet f = (x: s) => switch x { | ...s as y => y }",
-        "let f = x => Far.tag(x)",
-        "let g = Far.tag",
-        "let y = Far.o",
-        "let f = (x: Far.t) => x",
+        ("let x = #a", PolyVariant),
+        (
+            "let f = x => switch x { | #a(1) => 1 | _ => 2 }",
+            PolyVariant,
+        ),
+        ("let o = {\"x\": 1}\nlet y = o[\"x\"]", Object),
+        ("let f = (o: {@set \"x\": int}) => o[\"x\"] = 1", Object),
+        ("type t = [#a | #b(int)]", PolyVariant),
+        ("type t = private [> #a]", PolyVariant),
+        ("type t = {\"x\": int}\nexternal x: t = \"x\"", Object),
+        ("type t = int\nlet f = (x: t) => (x :> int)", Coercion),
+        (
+            "type s = A | B\ntype t = | ...s | C\nlet f = (x: s) => switch x { | ...s => 1 }",
+            PatternSpread,
+        ),
+        (
+            "type s = A | B\nlet f = (x: s) => switch x { | ...s as y => y }",
+            PatternSpread,
+        ),
+        (
+            "type s = A\nlet f = (x: s) => switch x { | ...s => 1 }",
+            PatternSpread,
+        ),
+        ("let f = x => Far.tag(x)", PolyVariant),
+        ("let g = Far.tag", PolyVariant),
+        ("let y = Far.o", Object),
+        ("let f = (x: Far.t) => x", PolyVariant),
     ];
-    for text in texts {
+    for (text, missing) in texts {
+        let _ = kept();
         let road = compared(&library.registry, &[], "-a", false, text);
         assert!(road == Road::Old, "{text}");
+        assert_eq!(kept(), Some(missing), "{text}");
+    }
+}
+
+/// A mark on a pattern that nobody has given a tree, one of no meaning yet too.
+#[test]
+fn a_mark_the_tree_does_not_know_has_no_form() {
+    use super::pattern::{EXTENSION, FROM_SPREAD, IMPLICIT_OPTION, Pat, PatKind, REST};
+    use super::pattern::{TAGGED, TYPE_SPREAD};
+    let marked = |flags| {
+        let ty = super::graph::Ty(0);
+        pattern(Pat {
+            kind: PatKind::Any,
+            flags,
+            len: 0,
+            a: 0,
+            first: 0,
+            ty,
+        })
+        .err()
+    };
+    let known = IMPLICIT_OPTION | FROM_SPREAD | TYPE_SPREAD | TAGGED | REST | EXTENSION;
+    assert_eq!((marked(0), marked(IMPLICIT_OPTION)), (None, None));
+    for bit in (0..8).map(|at| 1u8 << at) {
+        assert_eq!(marked(bit).is_some(), bit != IMPLICIT_OPTION, "{bit}");
+        assert_eq!(
+            marked(bit) == Some(Missing::PatternMark),
+            bit & known == 0,
+            "{bit}"
+        );
     }
 }
 

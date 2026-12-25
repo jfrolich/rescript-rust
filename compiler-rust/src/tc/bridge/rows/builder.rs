@@ -130,8 +130,19 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
             ResolvedKind::Binder(binder) => {
                 let path = Path::pident(self.types.ident(binder));
                 let kind = self.held.scopes.binders.kind[binder.0 as usize];
-                if kind != BinderKind::External {
-                    return (path, self.regular.clone());
+                match kind {
+                    BinderKind::External => {}
+                    BinderKind::Let
+                    | BinderKind::Variable
+                    | BinderKind::Alias
+                    | BinderKind::RelativeExternal => return (path, self.regular.clone()),
+                    BinderKind::Type
+                    | BinderKind::Constructor
+                    | BinderKind::Extension
+                    | BinderKind::Label
+                    | BinderKind::Module
+                    | BinderKind::ModuleAlias
+                    | BinderKind::FunctorParameter => unreachable!("{kind:?} is no value"),
                 }
                 let at = self
                     .externals

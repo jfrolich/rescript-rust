@@ -7,14 +7,16 @@ mod expressions;
 mod patterns;
 
 use self::builder::Builder;
+use super::super::graph::NONE;
 use super::super::names::READ;
 use super::super::scope::{BinderKind, Scopes};
-use super::super::segment::{ExtraDescriptor, Segment};
-use super::super::unit::{Checked, Item, Items, Unit, exported};
+use super::super::segment::Segment;
+use super::super::unit::{Checked, Items, Unit, exported};
+use super::forms::{self, ItemForm, Missing, asked};
 use super::members::external;
 use super::to_old::own_signature;
 use super::types::Types;
-use crate::parse_arena::{LocIdx, Located, ParseArena};
+use crate::parse_arena::{ExprIdx, LocIdx, Located, ParseArena, SHARED_EXPRESSION_BASE};
 use crate::parser::ast::{self, RecFlag};
 use crate::types::asttypes;
 use crate::types::decl::{
@@ -148,24 +150,55 @@ impl Tree for TypedSignature {
     }
 }
 
-/// Whether the unit is compiled from its rows, asked before anything of it is made:
-/// [`tree`] cannot decline. A unit with a warning is not (decision 162), and one with a
-/// derived item not yet: its rows are in `WalkState::derived` (decision 231). A unit with a
-/// polymorphic variant, an object, a coercion or a pattern `...t` is not either: [`tree`] has
-/// no form for them yet. `Checked::report`, and one comparison a descriptor of the unit's types.
-pub(crate) fn has_tree(checked: &Checked<'_>, unit: &Unit<'_>) -> bool {
-    let plain = |extra: &ExtraDescriptor| {
-        matches!(extra, ExtraDescriptor::Poly | ExtraDescriptor::Univar(_))
-    };
-    !checked.w.rows.formless
-        && checked.c.extras.descriptors.iter().all(plain)
-        && checked.w.derived.bindings.is_empty()
-        && checked
-            .report(unit)
-            .is_ok_and(|warnings| warnings.is_empty())
+/// Why the unit is not compiled from its rows, or `None` when it is; asked before anything
+/// of it is made, since [`tree`] cannot decline (decision 162). Every item, every node
+/// the walk left, every pattern and every descriptor of its types is put to [`forms`], whose
+/// answers [`tree`] is built from. 1 step each, one load of the syntax for an expression,
+/// and `Checked::report`.
+pub(crate) fn missing(checked: &Checked<'_>, unit: &Unit<'_>) -> Option<Missing> {
+    #[cfg(test)]
+    let tick = crate::tc::steps::tick;
+    #[cfg(not(test))]
+    let tick = || ();
+    for at in 0..unit.items.len() {
+        tick();
+        if let Err(missing) = forms::item(unit.items.item(unit.arena, at)) {
+            return Some(missing);
+        }
+    }
+    let rows = &checked.w.rows;
+    let own = rows.exprs.iter().zip(0..);
+    let shared = rows.shared.iter().zip(SHARED_EXPRESSION_BASE..);
+    for (row, node) in own.chain(shared) {
+        tick();
+        // Not left: the syntax of a rewrite, which has nodes of its own.
+        if row.ty.0 == NONE {
+            continue;
+        }
+        let expression = unit.arena.get_expanded_expr(ExprIdx(node));
+        if let Err(missing) = forms::expression(unit.arena, &expression.pexp_desc) {
+            return Some(missing);
+        }
+    }
+    for &pat in &checked.w.pats.rows {
+        tick();
+        if let Err(missing) = forms::pattern(pat) {
+            return Some(missing);
+        }
+    }
+    for &extra in &checked.c.extras.descriptors {
+        tick();
+        if let Err(missing) = forms::descriptor(extra) {
+            return Some(missing);
+        }
+    }
+    match checked.report(unit) {
+        Ok(warnings) if warnings.is_empty() => None,
+        _ => Some(Missing::Warning),
+    }
 }
 
-/// The tree of the unit held, for which [`has_tree`] said yes, and `segment` its
+/// The tree of the unit held, for which [`missing`] said `None`, and `segment` its
 /// publication. `env` is the environment the unit starts with. `check` is a context whose
 /// identifiers start at `types::next_stamp`. The units the unit read are loaded in it
 /// as well (decision 165).
@@ -201,8 +234,8 @@ pub(crate) fn tree<T: Tree>(
         #[cfg(test)]
         crate::tc::steps::tick();
         let loc = item_loc(unit.items, at);
-        let desc = match unit.items.item(unit.arena, at) {
-            Item::Types(recursive, trees) => {
+        let desc = match asked(forms::item(unit.items.item(unit.arena, at))) {
+            ItemForm::Types(recursive, trees) => {
                 let mut declarations = Vec::with_capacity(trees.len());
                 for tree in trees {
                     let item = published.next().expect("a type is published");
@@ -219,7 +252,7 @@ pub(crate) fn tree<T: Tree>(
                 };
                 ItemDesc::Types(recursive, declarations)
             }
-            Item::Declared(tree, _) => {
+            ItemForm::Declared(tree) => {
                 let end = *ends.next().expect("a row an item") as usize;
                 bound = end;
                 let binder = held.w.exports[end - 1];
@@ -289,8 +322,8 @@ pub(crate) fn tree<T: Tree>(
                 signature.push(item);
                 desc
             }
-            Item::Nothing => ItemDesc::Attribute(attribute(unit.items, at).clone()),
-            Item::Values(recursive, bindings) => {
+            ItemForm::Nothing => ItemDesc::Attribute(attribute(unit.items, at).clone()),
+            ItemForm::Values(recursive, bindings) => {
                 let end = *ends.next().expect("a row an item") as usize;
                 for &binder in &held.w.exports[bound..end] {
                     signature.push(match exported(held.scopes, binder) {
@@ -306,11 +339,9 @@ pub(crate) fn tree<T: Tree>(
                 bound = end;
                 ItemDesc::Let(recursive, builder.items(bindings))
             }
-            Item::Evaluated(expression, attributes) => {
+            ItemForm::Evaluated(expression, attributes) => {
                 ItemDesc::Evaluated(builder.expression(expression), attributes.clone())
             }
-            Item::Derived(_) => unreachable!("`has_tree`"),
-            Item::Declined(reason) => unreachable!("{reason:?} declined the unit"),
         };
         items.push(TypedItem { desc, loc });
     }
