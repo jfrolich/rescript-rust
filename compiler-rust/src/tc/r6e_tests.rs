@@ -191,6 +191,13 @@ const PROGRAMS: &[(&str, bool)] = &[
     ("@send external a: int => int = \"#rescript-inline\"", false),
     ("@module external a: int = \"#rescript-inline\"", false),
     ("@get @set external a: int = \"#rescript-inline\"", false),
+    // `@taggedTemplate` makes no external of an intrinsic; it is refused on one
+    // (compiler/frontend/ast_attributes.ml:36).
+    (
+        "@taggedTemplate external a: int => option<int> = \"%identity\"",
+        true,
+    ),
+    ("@taggedTemplate external a: int => int = \"a\"", false),
     // An attribute that no external may have.
     (
         "@val @ocaml.deprecated(\"d\") external a: int => int = \"a\"",

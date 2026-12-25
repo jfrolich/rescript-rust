@@ -60,7 +60,6 @@ const EXTERNAL_ATTRS: &[&str] = &[
     "send",
     "new",
     "set_index",
-    "taggedTemplate",
 ];
 
 /// Error for `@deriving(accessors)` on a variant with an inline record argument.
