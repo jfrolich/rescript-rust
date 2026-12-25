@@ -509,7 +509,7 @@ fn a_body_that_waits_for_its_call_goes_with_it() {
                 let callee = { let body = ext_of(a, &[p, p, x]); lambda(a, &[p], body) };
                 let mut items = vec![declare(x, value), declare(f, callee)];
                 let itself = a.var(g);
-                let mut call = if depth == 2 {
+                let call = if depth == 2 {
                     let read = a.var(q);
                     let call = call_of(a, f, &[read]);
                     let middle = lambda(a, &[q], call);
