@@ -33,7 +33,7 @@ use crate::raw_lambda::{RawLambda, RawLambdaSwitch};
 use crate::types::asttypes::MutableFlag;
 use crate::types::btype;
 use crate::types::context::TypeContext;
-use crate::types::decl::{ConstructorDescription, LabelDescription, RecordRepresentation};
+use crate::types::decl::{ConstructorDescription, ConstructorKind, LabelDescription, RecordRepresentation};
 use crate::types::parmatch::{const_compare, int_range, make_int_range};
 use crate::types::type_expr::TypeExprRef;
 use crate::types::type_expr::{RowDesc, RowField};
@@ -592,9 +592,10 @@ fn records_args_for_le_pats<'p>(
 /// everything matched by q is also matched by p).
 /// Equivalent to OCaml's `le_pat`.
 ///
-/// Cost: one step per pair of nodes. Where the shapes differ, one step per
-/// node of `p` if [`covers_every_value`] can tell, otherwise a search
-/// ([`parmatch_satisfiable`](crate::types::typecore::parmatch_satisfiable)).
+/// Cost: one step per pair of nodes. Where the shapes differ, what [`missed`]
+/// costs, and a search
+/// ([`parmatch_satisfiable`](crate::types::typecore::parmatch_satisfiable))
+/// only where it says [`Missed::Ask`].
 fn le_pat<'a>(pa: &PatArena<'a>, p: &'a Pattern, q: &'a Pattern) -> bool {
     match (&p.pat_desc, &q.pat_desc) {
         (PatternDesc::Tpat_var(..) | PatternDesc::Tpat_any, _) => true,
@@ -634,39 +635,374 @@ fn le_pat<'a>(pa: &PatArena<'a>, p: &'a Pattern, q: &'a Pattern) -> bool {
         // a wildcard, as the only constructor of a type or the only tag of a
         // closed row does, and an or-pattern can cover what neither side does.
         _ => {
-            let known = match q.pat_desc {
-                PatternDesc::Tpat_any | PatternDesc::Tpat_var(..) => covers_every_value(pa, p),
-                _ => None,
+            let search = || crate::types::typecore::parmatch_satisfiable(pa.ctx, pa.ta, pa, p, q);
+            #[cfg(test)]
+            QUESTIONS.set((QUESTIONS.get().0 + 1, QUESTIONS.get().1));
+            let known = match missed(pa, p, q) {
+                Missed::No => false,
+                Missed::Yes if !contains_tag(pa, q) => true,
+                Missed::Yes | Missed::Ask => {
+                    #[cfg(test)]
+                    QUESTIONS.set((QUESTIONS.get().0, QUESTIONS.get().1 + 1));
+                    return !search();
+                }
             };
-            known.unwrap_or_else(|| !crate::types::typecore::parmatch_satisfiable(pa.ctx, pa.ta, pa, p, q))
+            debug_assert_eq!(known, search(), "le_pat: {p:?} and {q:?}");
+            !known
         }
     }
 }
 
-/// Whether `p` matches every value of its type, or `None` where that depends
-/// on a row or on an or-pattern. Cost: at most one step per node of `p`.
-fn covers_every_value(pa: &PatArena<'_>, p: &Pattern) -> Option<bool> {
-    match &p.pat_desc {
-        PatternDesc::Tpat_any | PatternDesc::Tpat_var(..) => Some(true),
-        PatternDesc::Tpat_alias(p, _, _) => covers_every_value(pa, pa.pat(*p)),
-        PatternDesc::Tpat_constant(_) | PatternDesc::Tpat_interval(..) | PatternDesc::Tpat_array(_) => Some(false),
-        PatternDesc::Tpat_construct(_, cstr, ps) => {
-            if crate::types::typecore::pm_variant_length(pa.ctx, cstr) == 1 {
-                all_cover(pa, pa.pats(*ps))
+#[cfg(test)]
+thread_local! {
+    /// The questions `le_pat` asked outside its own shapes, and the searches.
+    static QUESTIONS: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Whether some value that a pattern matches is missed by another one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Missed {
+    No,
+    Yes,
+    /// It depends on a row, or on what several alternatives cover together.
+    Ask,
+}
+
+/// `satisfiable [[p]] [q]` (parmatch.ml:1230-1263) read off the two patterns:
+/// whether `q` matches a value that `p` does not. `Yes` holds when `q` matches
+/// something at all, which only an absent tag prevents ([`contains_tag`]).
+///
+/// No type is expanded and nothing is allocated. Cost: one step per pair of
+/// nodes; an or-pattern in `q` reads `p` once per alternative, one in `p` reads
+/// `q` as often, and once more per column of its tuples.
+fn missed<'p>(pa: &PatArena<'p>, p: &'p Pattern, q: &Pattern) -> Missed {
+    match (&p.pat_desc, &q.pat_desc) {
+        (PatternDesc::Tpat_any | PatternDesc::Tpat_var(..), _) => Missed::No,
+        (PatternDesc::Tpat_alias(p, _, _), _) => missed(pa, pa.pat(*p), q),
+        (_, PatternDesc::Tpat_alias(q, _, _)) => missed(pa, p, pa.pat(*q)),
+        (_, PatternDesc::Tpat_or(q1, q2, _)) => match missed(pa, p, pa.pat(*q1)) {
+            Missed::Yes => Missed::Yes,
+            first => match missed(pa, p, pa.pat(*q2)) {
+                Missed::No => first,
+                second => second,
+            },
+        },
+        (PatternDesc::Tpat_or(..), _) => missed_by_alternatives(pa, p, q),
+        (
+            PatternDesc::Tpat_constant(_) | PatternDesc::Tpat_interval(..) | PatternDesc::Tpat_array(_),
+            PatternDesc::Tpat_any | PatternDesc::Tpat_var(..),
+        ) => Missed::Yes,
+        (PatternDesc::Tpat_construct(_, c, ps), PatternDesc::Tpat_any | PatternDesc::Tpat_var(..)) => {
+            if crate::types::typecore::pm_variant_length(pa.ctx, c) == 1 {
+                missed_in_columns(pa.pats(*ps).map(|p| missed(pa, p, q)))
             } else {
-                Some(false)
+                Missed::Yes
             }
         }
-        PatternDesc::Tpat_tuple(ps) => all_cover(pa, pa.pats(*ps)),
-        PatternDesc::Tpat_record(fields, _, _) => all_cover(pa, fields.iter().map(|(_, _, p, _)| pa.pat(*p))),
-        PatternDesc::Tpat_variant(..) | PatternDesc::Tpat_or(..) => None,
-        PatternDesc::Tpat_dict(_) => crate::misc::fatal_error("Matching.le_pat: dict pattern"),
+        (PatternDesc::Tpat_tuple(ps), PatternDesc::Tpat_any | PatternDesc::Tpat_var(..)) => {
+            missed_in_columns(pa.pats(*ps).map(|p| missed(pa, p, q)))
+        }
+        (PatternDesc::Tpat_record(fields, _, _), PatternDesc::Tpat_any | PatternDesc::Tpat_var(..)) => {
+            missed_in_columns(fields.iter().map(|(_, _, p, _)| missed(pa, pa.pat(*p), q)))
+        }
+        (PatternDesc::Tpat_constant(c1), PatternDesc::Tpat_constant(c2)) => {
+            if !same_constant_type(c1, c2) {
+                Missed::Ask
+            } else if const_compare(c1, c2).is_eq() {
+                Missed::No
+            } else {
+                Missed::Yes
+            }
+        }
+        (
+            PatternDesc::Tpat_constant(_) | PatternDesc::Tpat_interval(..),
+            PatternDesc::Tpat_constant(_) | PatternDesc::Tpat_interval(..),
+        ) => match (int_range(p), int_range(q)) {
+            (Some((lo1, hi1)), Some((lo2, hi2))) if lo1 <= lo2 && hi2 <= hi1 => Missed::No,
+            (Some(_), Some(_)) => Missed::Yes,
+            _ => Missed::Ask,
+        },
+        (PatternDesc::Tpat_construct(_, c1, ps), PatternDesc::Tpat_construct(_, c2, qs)) => {
+            if !same_variant(pa.ctx, c1, c2) {
+                Missed::Ask
+            } else if same_constructor(c1, c2) {
+                missed_in_columns(pa.pats(*ps).zip(pa.pats(*qs)).map(|(p, q)| missed(pa, p, q)))
+            } else {
+                Missed::Yes
+            }
+        }
+        (PatternDesc::Tpat_tuple(ps), PatternDesc::Tpat_tuple(qs)) if ps.len() == qs.len() => {
+            missed_in_columns(pa.pats(*ps).zip(pa.pats(*qs)).map(|(p, q)| missed(pa, p, q)))
+        }
+        (PatternDesc::Tpat_array(ps), PatternDesc::Tpat_array(qs)) => {
+            if ps.len() == qs.len() {
+                missed_in_columns(pa.pats(*ps).zip(pa.pats(*qs)).map(|(p, q)| missed(pa, p, q)))
+            } else {
+                Missed::Yes
+            }
+        }
+        (PatternDesc::Tpat_record(l1, _, _), PatternDesc::Tpat_record(l2, _, _)) => {
+            match (l1.first(), l2.first()) {
+                (Some((_, lbl1, _, _)), Some((_, lbl2, _, _))) if lbl1.lbl_all != lbl2.lbl_all => Missed::Ask,
+                _ => missed_in_fields(pa, l1, l2),
+            }
+        }
+        (PatternDesc::Tpat_variant(l1, p, _), PatternDesc::Tpat_variant(l2, q, _)) => match (p, q) {
+            _ if l1 != l2 => Missed::Yes,
+            (None, None) => Missed::No,
+            (Some(p), Some(q)) => missed(pa, pa.pat(*p), pa.pat(*q)),
+            _ => Missed::Ask,
+        },
+        // A tag covers a wildcard when its row has no other. Patterns of two
+        // shapes stand in one column only where a GADT equates their types.
+        _ => Missed::Ask,
     }
 }
 
-/// [`covers_every_value`] of the parts of a tuple, record or constructor.
-fn all_cover<'p>(pa: &PatArena<'p>, mut ps: impl Iterator<Item = &'p Pattern>) -> Option<bool> {
-    ps.try_fold(true, |covered, p| Some(covers_every_value(pa, p)? && covered))
+/// [`missed`] of a row of patterns: the first column that decides.
+fn missed_in_columns(columns: impl Iterator<Item = Missed>) -> Missed {
+    for column in columns {
+        if column != Missed::No {
+            return column;
+        }
+    }
+    Missed::No
+}
+
+/// [`missed`] of two records, whose fields are sorted by position; a field one
+/// of them leaves out is a wildcard there.
+fn missed_in_fields(pa: &PatArena<'_>, l1: &[RecordPatternField], l2: &[RecordPatternField]) -> Missed {
+    let omega = omega();
+    let mut rest = l2;
+    missed_in_columns(l1.iter().map(|(_, lbl1, p, _)| {
+        while let [(_, lbl2, _, _), tail @ ..] = rest
+            && lbl2.lbl_pos < lbl1.lbl_pos
+        {
+            rest = tail;
+        }
+        match rest {
+            [(_, lbl2, q, _), ..] if lbl2.lbl_pos == lbl1.lbl_pos => missed(pa, pa.pat(*p), pa.pat(*q)),
+            _ => missed(pa, pa.pat(*p), omega),
+        }
+    }))
+}
+
+/// Whether two constructors are of one type, so that their patterns are
+/// coherent (parmatch.ml:193-206). `false` can also mean unknown.
+fn same_variant(ctx: &TypeContext, c1: &ConstructorDescription, c2: &ConstructorDescription) -> bool {
+    match (&c1.cstr_kind, &c2.cstr_kind) {
+        (ConstructorKind::Ordinary(r1), ConstructorKind::Ordinary(r2)) => r1.variant == r2.variant,
+        (ConstructorKind::Extension(_), ConstructorKind::Extension(_)) => {
+            use crate::types::type_expr::TypeDesc;
+            let extended = |c: &ConstructorDescription| match &*ctx.get_desc(ctx.repr(c.cstr_res)) {
+                TypeDesc::Tconstr { path, .. } => Some(*path),
+                _ => None,
+            };
+            matches!((extended(c1), extended(c2)), (Some(p1), Some(p2)) if p1.same(&p2))
+        }
+        _ => false,
+    }
+}
+
+/// parmatch.ml:207-215.
+fn same_constant_type(c1: &Constant, c2: &Constant) -> bool {
+    matches!(
+        (c1, c2),
+        (Constant::Char(_) | Constant::Int(_), Constant::Char(_) | Constant::Int(_))
+            | (Constant::BigInt(..), Constant::BigInt(..))
+            | (Constant::Float(_), Constant::Float(_))
+            | (Constant::String(..), Constant::String(..))
+    )
+}
+
+/// What the alternatives of an or-pattern say together about one pattern.
+struct Alternatives<'p> {
+    /// The first alternative, where all are of its type.
+    first: Option<&'p Pattern>,
+    /// The number of alternatives, `None` where two may be of two types.
+    count: usize,
+    /// How many can match a value the pattern matches.
+    touching: usize,
+}
+
+/// [`missed`] for an or-pattern `p`: `No` when one alternative covers `q`.
+/// None does alone, but several can together, unless there are too few to do
+/// so.
+fn missed_by_alternatives<'p>(pa: &PatArena<'p>, p: &'p Pattern, q: &Pattern) -> Missed {
+    let mut seen = Alternatives { first: None, count: 0, touching: 0 };
+    let alone = read_alternatives(pa, p, q, &mut seen);
+    if alone != Missed::Yes {
+        return alone;
+    }
+    let first = seen.first.expect("an or-pattern has alternatives");
+    let too_few = seen.touching <= 1
+        || cannot_cover(pa, first, seen.count, q)
+        || match first.pat_desc {
+            PatternDesc::Tpat_tuple(ps) => escapes_by_column(pa, p, q, ps.len()),
+            _ => false,
+        };
+    if too_few { Missed::Yes } else { Missed::Ask }
+}
+
+/// Whether `count` patterns like `first`, all of its type and none covering
+/// `q`, cannot cover it together: `q` is a single value, or a wildcard of a
+/// type with more heads than that.
+fn cannot_cover(pa: &PatArena<'_>, first: &Pattern, count: usize, q: &Pattern) -> bool {
+    match (&q.pat_desc, &first.pat_desc) {
+        (
+            PatternDesc::Tpat_any | PatternDesc::Tpat_var(..),
+            PatternDesc::Tpat_constant(_) | PatternDesc::Tpat_interval(..) | PatternDesc::Tpat_array(_),
+        ) => true,
+        (PatternDesc::Tpat_any | PatternDesc::Tpat_var(..), PatternDesc::Tpat_construct(_, c, _)) => {
+            match c.cstr_kind {
+                ConstructorKind::Extension(_) => true,
+                ConstructorKind::Ordinary(_) => count < crate::types::typecore::pm_variant_length(pa.ctx, c),
+            }
+        }
+        _ => is_one_value(pa, q),
+    }
+}
+
+/// Whether a tuple that `q` matches escapes each alternative of `p`, tuples of
+/// `len` columns: every alternative misses `q` in some column, and in no
+/// column do those it is left to cover `q`'s. `false` can also mean unknown.
+///
+/// Cost: `len` readings of `p` beside `q`.
+fn escapes_by_column<'p>(pa: &PatArena<'p>, p: &'p Pattern, q: &Pattern, len: usize) -> bool {
+    let q_column = |column: usize| match q.pat_desc {
+        PatternDesc::Tpat_tuple(qs) => pa.pat(pa.list(qs)[column]),
+        _ => omega(),
+    };
+    // Adds the alternatives of `p` left to `column`; `None` when one is left
+    // to no column, or two of one column may be of two types.
+    fn left_to<'p>(
+        pa: &PatArena<'p>,
+        p: &'p Pattern,
+        q: &Pattern,
+        q_column: &impl Fn(usize) -> &'p Pattern,
+        column: usize,
+        group: (Option<&'p Pattern>, usize),
+    ) -> Option<(Option<&'p Pattern>, usize)> {
+        match p.pat_desc {
+            PatternDesc::Tpat_alias(p, _, _) => left_to(pa, pa.pat(p), q, q_column, column, group),
+            PatternDesc::Tpat_or(p1, p2, _) => {
+                let group = left_to(pa, pa.pat(p1), q, q_column, column, group)?;
+                left_to(pa, pa.pat(p2), q, q_column, column, group)
+            }
+            _ if disjoint(pa, p, q) => Some(group),
+            PatternDesc::Tpat_tuple(ps) => {
+                let mut ps = pa.pats(ps).enumerate();
+                let (own, p) = ps.find(|(i, p)| missed(pa, p, q_column(*i)) == Missed::Yes)?;
+                if own != column {
+                    return Some(group);
+                }
+                let first = group.0.unwrap_or(p);
+                same_column(pa.ctx, first, p).then_some((Some(first), group.1 + 1))
+            }
+            _ => None,
+        }
+    }
+    (0..len).all(|column| match left_to(pa, p, q, &q_column, column, (None, 0)) {
+        Some((Some(first), count)) => count == 1 || cannot_cover(pa, first, count, q_column(column)),
+        Some((None, _)) => true,
+        None => false,
+    })
+}
+
+/// [`missed`] of the alternatives one by one: `No` at the first that covers
+/// `q`, `Ask` when one asks or two may be of two types, else `Yes`.
+fn read_alternatives<'p>(
+    pa: &PatArena<'p>,
+    p: &'p Pattern,
+    q: &Pattern,
+    seen: &mut Alternatives<'p>,
+) -> Missed {
+    match &p.pat_desc {
+        PatternDesc::Tpat_alias(p, _, _) => read_alternatives(pa, pa.pat(*p), q, seen),
+        PatternDesc::Tpat_or(p1, p2, _) => {
+            let first = read_alternatives(pa, pa.pat(*p1), q, seen);
+            if first == Missed::No {
+                return Missed::No;
+            }
+            match read_alternatives(pa, pa.pat(*p2), q, seen) {
+                Missed::Yes => first,
+                second => second,
+            }
+        }
+        _ => {
+            seen.count += 1;
+            seen.touching += usize::from(!disjoint(pa, p, q));
+            let answer = missed(pa, p, q);
+            if answer == Missed::Yes && !same_column(pa.ctx, seen.first.get_or_insert(p), p) {
+                return Missed::Ask;
+            }
+            answer
+        }
+    }
+}
+
+/// Whether two alternatives are certainly of one type.
+fn same_column(ctx: &TypeContext, p1: &Pattern, p2: &Pattern) -> bool {
+    match (&p1.pat_desc, &p2.pat_desc) {
+        (PatternDesc::Tpat_construct(_, c1, _), PatternDesc::Tpat_construct(_, c2, _)) => {
+            same_variant(ctx, c1, c2)
+        }
+        (PatternDesc::Tpat_constant(c1), PatternDesc::Tpat_constant(c2)) => same_constant_type(c1, c2),
+        (
+            PatternDesc::Tpat_constant(_) | PatternDesc::Tpat_interval(..),
+            PatternDesc::Tpat_constant(_) | PatternDesc::Tpat_interval(..),
+        ) => int_range(p1).is_some() && int_range(p2).is_some(),
+        (PatternDesc::Tpat_tuple(ps), PatternDesc::Tpat_tuple(qs)) => ps.len() == qs.len(),
+        (PatternDesc::Tpat_array(_), PatternDesc::Tpat_array(_))
+        | (PatternDesc::Tpat_variant(..), PatternDesc::Tpat_variant(..)) => true,
+        (PatternDesc::Tpat_record(l1, _, _), PatternDesc::Tpat_record(l2, _, _)) => {
+            match (l1.first(), l2.first()) {
+                (Some((_, lbl1, _, _)), Some((_, lbl2, _, _))) => lbl1.lbl_all == lbl2.lbl_all,
+                _ => true,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Whether two patterns of one type match no common value; `false` can also
+/// mean unknown. Cost: one step per pair of nodes.
+fn disjoint(pa: &PatArena<'_>, p: &Pattern, q: &Pattern) -> bool {
+    let any = |ps: TPatList, qs: TPatList| pa.pats(ps).zip(pa.pats(qs)).any(|(p, q)| disjoint(pa, p, q));
+    match (&p.pat_desc, &q.pat_desc) {
+        (PatternDesc::Tpat_alias(p, _, _), _) => disjoint(pa, pa.pat(*p), q),
+        (_, PatternDesc::Tpat_alias(q, _, _)) => disjoint(pa, p, pa.pat(*q)),
+        (PatternDesc::Tpat_construct(_, c1, ps), PatternDesc::Tpat_construct(_, c2, qs)) => {
+            same_variant(pa.ctx, c1, c2) && (!same_constructor(c1, c2) || any(*ps, *qs))
+        }
+        (PatternDesc::Tpat_variant(l1, _, _), PatternDesc::Tpat_variant(l2, _, _)) => l1 != l2,
+        (PatternDesc::Tpat_array(ps), PatternDesc::Tpat_array(qs)) => ps.len() != qs.len() || any(*ps, *qs),
+        (PatternDesc::Tpat_tuple(ps), PatternDesc::Tpat_tuple(qs)) => any(*ps, *qs),
+        _ => false,
+    }
+}
+
+/// Whether `q` matches one value only.
+fn is_one_value(pa: &PatArena<'_>, q: &Pattern) -> bool {
+    match &q.pat_desc {
+        PatternDesc::Tpat_constant(_) => true,
+        PatternDesc::Tpat_alias(q, _, _) => is_one_value(pa, pa.pat(*q)),
+        PatternDesc::Tpat_construct(_, _, qs) | PatternDesc::Tpat_tuple(qs) | PatternDesc::Tpat_array(qs) => {
+            pa.pats(*qs).all(|q| is_one_value(pa, q))
+        }
+        PatternDesc::Tpat_variant(_, q, _) => q.is_none_or(|q| is_one_value(pa, pa.pat(q))),
+        PatternDesc::Tpat_any
+        | PatternDesc::Tpat_var(..)
+        | PatternDesc::Tpat_interval(..)
+        | PatternDesc::Tpat_record(..)
+        | PatternDesc::Tpat_dict(_)
+        | PatternDesc::Tpat_or(..) => false,
+    }
+}
+
+/// Whether `q` has a tag, which its row may lack: it then matches nothing.
+fn contains_tag(pa: &PatArena<'_>, q: &Pattern) -> bool {
+    find_in_pat(pa, &|desc| matches!(desc, PatternDesc::Tpat_variant(..)), q)
 }
 
 /// [`le_pats`] over the sub-pattern lists of two patterns.
@@ -9973,6 +10309,53 @@ mod tests {
             assert_eq!(nexts.len(), first.default.len());
         });
         (steps, default_rows)
+    }
+
+    /// How many questions of `le_pat` outside its own shapes each match asks,
+    /// and how many of them go to the search. A debug build asks the search
+    /// about the others too and compares.
+    #[test]
+    fn the_search_answers_only_what_the_patterns_do_not() {
+        let types = "type t = A | B(int) | C(int, int) | D\ntype one = One(int, int)\ntype r = {a: int, b: int}\nexception X(t)\nexception Y(t)\n";
+        let questions = |cases: &str| {
+            let options = crate::driver::CompilerOptions {
+                nopervasives: true,
+                ..Default::default()
+            };
+            let source = format!("{types}let f = (x, g) => switch x {{\n{cases}\n}}\n");
+            super::QUESTIONS.set((0, 0));
+            crate::driver::compile_source_in_process(
+                &source,
+                "Cover.res",
+                "Cover",
+                &options,
+                &crate::cmi::persistent_env::ModuleRegistry::new(),
+                false,
+                None,
+            )
+            .unwrap_or_else(|error| panic!("{source}{error:#}"));
+            super::QUESTIONS.get()
+        };
+        let answers = [
+            // Constructors of a type with more, and with no other.
+            "| A | D if g => 1\n| B(_) | A => 2\n| _ if g => 3\n| D => 4\n| _ => 5",
+            "| (One(1, _), A) => 1\n| (One(_, _), A) if g => 2\n| (_, B(_)) => 3\n| (One(_, 2), _) => 4\n| _ => 5",
+            // Constants, arrays and records.
+            "| (1 | 2, A) => 1\n| (_, D) if g => 2\n| (2 | 3, _) => 3\n| (1, _) => 4\n| _ => 5",
+            "| ([], A) | ([_], D) => 1\n| (_, D) if g => 2\n| ([1, _], _) => 3\n| _ => 4",
+            "| ({a: 1}, A) => 1\n| ({b: 2}, D) if g => 2\n| (_, A) => 3\n| _ => 4",
+            // Exceptions, whose type has always more.
+            "| (X(A), 1) => 1\n| (Y(_) | X(_), 2) if g => 2\n| (_, 1) => 3\n| _ => 4",
+            // Tuples: a value that escapes each alternative in some column.
+            "| (A, _) | (_, A) => 1\n| (B(_), B(_)) => 2\n| (D, _) | (_, D) if g => 3\n| _ => 4",
+            // A tag: its row says whether there is another.
+            "| (#a, 1) => 1\n| (_, 2) if g => 2\n| (#b, _) => 3\n| _ => 4",
+            // Alternatives that cover together what none does.
+            "| (true, true) | (false, false) if g => 1\n| (_, _) if g => 2\n| (true, false) | (false, true) => 3\n| _ => 4",
+        ]
+        .map(questions);
+        assert!(answers.iter().all(|(asked, _)| *asked > 0), "{answers:?}");
+        assert_eq!(answers.map(|(_, searched)| searched), [0, 0, 0, 0, 0, 0, 0, 1, 2]);
     }
 
     /// A matching that splits into one group never compares its rows: the
