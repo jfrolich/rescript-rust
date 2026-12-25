@@ -324,7 +324,7 @@ fn a_clause_that_prints_twice_prints_the_same_names() {
 fn a_local_keeps_the_name_of_the_global_it_shadows() {
     let [f, _, _, x, _] = F();
     let (location, p) = (id("location", 60), id("p", 61));
-    for (outer, printed) in [("k", "let k = "), ("globalThis", "let globalThis$1 = ")] {
+    for (outer, printed) in [("k", "let k = "), ("globalThis", "let $$globalThis$1 = ")] {
         let outer = id(outer, 62);
         let (text, _) = shaken(|a| {
             // `x => { let outer = ext(); let location = ext();
@@ -340,7 +340,7 @@ fn a_local_keeps_the_name_of_the_global_it_shadows() {
             let function = lambda(a, &[x], body);
             (vec![declare(f, function)], vec![f])
         }, "a global a local shadows");
-        assert!(text.contains("globalThis.location") && text.contains("let location = ") && text.contains(printed), "{text}");
+        assert!(text.contains("(globalThis.location,") && text.contains("let location = ") && text.contains(printed), "{text}");
     }
 }
 

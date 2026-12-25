@@ -14,8 +14,9 @@ pub(super) struct Untagged(pub u32);
 #[derive(Clone, Copy)]
 enum Op {
     Begin,
-    Run(u32),
-    Cached(u32),
+    /// An action, by its index, and whether it stands as the default here.
+    Run(u32, bool),
+    Cached(u32, bool),
     Empty,
     If(TestId),
     Block,
@@ -32,12 +33,15 @@ struct Action {
     source: NodeId,
     depth: u32,
     uses: u32,
-    fallback: bool,
+    /// One of the uses is the default.
+    defaults: bool,
 }
 #[derive(Clone, Copy)]
 struct Output {
     run: Span,
     action: u32,
+    /// The action stands as the default.
+    shared: bool,
     finished: Finished,
 }
 const NONE: u32 = u32::MAX;
@@ -132,7 +136,7 @@ pub(super) struct Storage<S, E> {
     marks: Pool<Span>,
     outputs: Pool<Output>,
     work: Vec<Work>,
-    cache: Vec<[u32; 4]>,
+    cache: Vec<[u32; 2]>,
     test_work: Vec<(TestId, bool)>,
     test_values: Vec<E>,
     copied_vars: Vec<(VarId, VarId)>,
@@ -243,9 +247,8 @@ pub(super) fn prepare<S, E>(arena: &mut Bir) -> (Storage<S, E>, dispatch::Plan<u
     graph.reserve_simplification(graph_nodes);
     storage.work.reserve_exact(graph_nodes);
     storage.program.values.reserve_exact(graph_nodes);
-    // An arm may have a cached action inside and outside a switch, the default
-    // twice that: for the literals no clause names, and as the default.
-    let actions = 2 * (literals + payloads + 2 * variants);
+    // An arm may have a cached action inside and outside a switch.
+    let actions = 2 * (literals + payloads + variants);
     storage.actions.values.reserve_exact(actions);
     storage.states.values.reserve_exact(actions);
     let fact_literals = arena.pools.switches.iter().filter_map(|header| {
@@ -474,6 +477,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             Output {
                 run: Span { start: 0, len: 0 },
                 action: NONE,
+                shared: false,
                 finished: Finished::False,
             },
         );
@@ -497,10 +501,11 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
 
     /// V: emit_untagged_tree's order, including default before switch clauses.
     /// O(plan occurrences + clauses), using an explicit stack. Source actions
-    /// are cached by dense arm index, the two in-switch states and whether the
-    /// arm is taken as the default: OCaml compiles the default once and shares its
-    /// block, and any other arm again wherever it stands, the default too when
-    /// it stands for a literal no clause names (lam_compile.ml:983-1002).
+    /// are cached by dense arm index and the two in-switch states. An operation
+    /// says whether its arm stands as the default there: OCaml compiles the
+    /// default once and shares its block, and any other arm again wherever it
+    /// stands, the default too when it stands for a literal no clause names
+    /// (lam_compile.ml:983-1002).
     fn untagged_program(
         &mut self,
         plan: &dispatch::Plan<u32>,
@@ -515,8 +520,8 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         let program = &mut storage.program.values;
         let actions = &mut storage.actions.values;
         let cache = &mut storage.cache;
-        cache.resize(sources.len(), [NONE; 4]);
-        cache.fill([NONE; 4]);
+        cache.resize(sources.len(), [NONE; 2]);
+        cache.fill([NONE; 2]);
         let work = &mut storage.work;
         work.push(Work::Visit(plan.root(), depth));
         while let Some(task) = work.pop() {
@@ -530,19 +535,21 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                             Tree::Run(arm) => (*arm, false),
                             _ => (fallback.unwrap(), true),
                         };
-                        let slot = &mut cache[arm as usize][usize::from(depth > 0) + 2 * usize::from(shared)];
+                        let slot = &mut cache[arm as usize][usize::from(depth > 0)];
                         if *slot == NONE {
                             *slot = (actions.len() - action_start) as u32;
                             actions.push(Action {
                                 source: sources[arm as usize],
                                 depth,
                                 uses: 1,
-                                fallback: shared,
+                                defaults: shared,
                             });
-                            program.push(Op::Run(*slot));
+                            program.push(Op::Run(*slot, shared));
                         } else {
-                            actions[action_start + *slot as usize].uses += 1;
-                            program.push(Op::Cached(*slot));
+                            let action = &mut actions[action_start + *slot as usize];
+                            action.uses += 1;
+                            action.defaults |= shared;
+                            program.push(Op::Cached(*slot, shared));
                         }
                     }
                     Tree::Skip => program.push(Op::Empty),
@@ -654,7 +661,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             }
             p.scrutinee = Some(value);
         } else {
-            let Op::Run(action) = self.untagged_storage.program.get(&p.program, p.pc) else {
+            let Op::Run(action, shared) = self.untagged_storage.program.get(&p.program, p.pc) else {
                 unreachable!("paused for source action")
             };
             assert_eq!(action as usize, index - 1);
@@ -685,7 +692,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     .states
                     .get_mut(&p.states, action as usize)
                     .cached = Some(self.js.block_of(&mut self.arena, list));
-                self.emit_cached_action(&mut p, action);
+                self.emit_cached_action(&mut p, action, shared);
             } else {
                 self.untagged_storage
                     .states
@@ -696,6 +703,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     Output {
                         run: out.stmts,
                         action,
+                        shared,
                         finished: out.finished,
                     },
                 );
@@ -715,8 +723,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// Copy the cached statement of `action`, a multiply-emitted one, in
     /// place; never relower its source. O(emitted nodes): one step per node
     /// `copy_stmt` copies, plus `name_fresh`.
-    fn copy_dispatch_output(&mut self, p: &Plan<B::S, B::E>, action: usize) -> B::S {
-        let shared = self.untagged_storage.actions.get(&p.actions, action).fallback;
+    fn copy_dispatch_output(&mut self, p: &Plan<B::S, B::E>, action: usize, shared: bool) -> B::S {
         self.copy_named(shared, |state, vars| {
             let cached = state.untagged_storage.states.get_ref(&p.states, action).cached.as_ref();
             state.js.copy_stmt(&mut state.arena, cached.expect("cached action"), vars)
@@ -763,19 +770,25 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     }
 
     /// V: untagged_fallback_block, generalized to all shared plan actions.
-    /// O(output size) for repeated occurrences; the last takes the original.
-    fn emit_cached_action(&mut self, p: &mut Plan<B::S, B::E>, action: u32) {
+    /// O(output size) for repeated occurrences; the last takes the original. The
+    /// names of the original are those of the default, `shared`, when the action
+    /// stands as the default somewhere: the last then takes it only if it is one,
+    /// else a copy as the others do, and the original is released.
+    fn emit_cached_action(&mut self, p: &mut Plan<B::S, B::E>, action: u32, shared: bool) {
         let i = action as usize;
+        let defaults = self.untagged_storage.actions.get(&p.actions, i).defaults;
         self.untagged_storage.states.get_mut(&p.states, i).remaining -= 1;
-        let root = if self.untagged_storage.states.get_ref(&p.states, i).remaining == 0 {
-            self.untagged_storage
-                .states
-                .get_mut(&p.states, i)
-                .cached
-                .take()
-                .unwrap()
-        } else {
-            self.copy_dispatch_output(p, i)
+        let last = self.untagged_storage.states.get_ref(&p.states, i).remaining == 0;
+        let copied = (!last || defaults && !shared).then(|| self.copy_dispatch_output(p, i, shared));
+        let original = if last { self.untagged_storage.states.get_mut(&p.states, i).cached.take() } else { None };
+        let root = match (copied, original) {
+            (Some(copied), original) => {
+                if let Some(original) = original {
+                    self.js.release_stmt(&mut self.arena, original);
+                }
+                copied
+            }
+            (None, original) => original.expect("cached action"),
         };
         let start = self.statements.mark();
         let statements = &mut self.statements;
@@ -785,6 +798,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             Output {
                 run: self.statements.since(start),
                 action,
+                shared,
                 finished: self.untagged_storage.states.get_ref(&p.states, i).finished,
             },
         );
@@ -807,12 +821,12 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     fn advance_untagged(&mut self, p: &mut Plan<B::S, B::E>, dispatch: &dispatch::Plan<u32>) {
         while p.pc < p.program.len as usize {
             let op = self.untagged_storage.program.get(&p.program, p.pc);
-            if matches!(op, Op::Run(_)) {
+            if matches!(op, Op::Run(..)) {
                 break;
             }
             p.pc += 1;
             match op {
-                Op::Run(_) => unreachable!(),
+                Op::Run(..) => unreachable!(),
                 Op::Begin => {
                     let start = self.statements.mark();
                     self.statements.reserve();
@@ -823,10 +837,11 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     Output {
                         run: self.statements.mark(),
                         action: NONE,
+                        shared: false,
                         finished: Finished::False,
                     },
                 ),
-                Op::Cached(action) => self.emit_cached_action(p, action),
+                Op::Cached(action, shared) => self.emit_cached_action(p, action, shared),
                 Op::If(test) => {
                     let no = self.untagged_storage.outputs.pop(&mut p.outputs);
                     let yes = self.untagged_storage.outputs.pop(&mut p.outputs);
@@ -855,6 +870,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                         Output {
                             run: self.statements.since(start),
                             action: NONE,
+                            shared: false,
                             finished: Finished::False,
                         },
                     );
@@ -879,6 +895,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             Output {
                 run: self.statements.since(start),
                 action: NONE,
+                shared: false,
                 finished: Finished::False,
             },
         );
@@ -888,12 +905,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     fn untagged_clause(&mut self, p: &Plan<B::S, B::E>, out: Output) -> (B::S, ClauseMeta) {
         let should_break = if out.action == NONE {
             false
-        } else if self
-            .untagged_storage
-            .actions
-            .get(&p.actions, out.action as usize)
-            .fallback
-        {
+        } else if out.shared {
             !self.statements.last(out.run).is_some_and(|s| {
                 matches!(
                     self.js.stmt_kind(&self.arena, s),
@@ -910,13 +922,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                             .source,
                     ))
         };
-        let loc = if out.action != NONE
-            && !self
-                .untagged_storage
-                .actions
-                .get(&p.actions, out.action as usize)
-                .fallback
-        {
+        let loc = if out.action != NONE && !out.shared {
             self.switch_location(
                 self.untagged_storage
                     .actions
@@ -1042,6 +1048,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             Output {
                 run: self.statements.since(start),
                 action: NONE,
+                shared: false,
                 finished: Finished::False,
             },
         );
@@ -1891,6 +1898,7 @@ mod tests {
         let empty = Output {
             run: Span::default(),
             action: NONE,
+            shared: false,
             finished: Finished::False,
         };
         let mut parent = outputs.stack(10_000, empty);
