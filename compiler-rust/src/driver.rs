@@ -13039,6 +13039,47 @@ let f = (d: dict<bool>, x: [#x | #y(bool) | #z], n: bool) => switch (d, x) {
         assert!(complete.contains("return 3"), "{complete}");
     }
 
+    /// Such a match is compiled twice, and the matches in its actions and
+    /// guards are not compiled again with it: they are terms by then.
+    #[test]
+    fn nested_matches_with_an_exit_and_no_target_are_compiled_twice_each() {
+        use crate::raw_lambda::matching::COMPILES;
+        let compiles = |levels: u32| {
+            let mut inner = "n".to_string();
+            for level in 0..levels {
+                let (guard, action) = if level % 2 == 0 { ("n", inner.as_str()) } else { (inner.as_str(), "n") };
+                inner = format!(
+                    r#"switch (d, x) {{
+  | (_, #y(true | false)) => n
+  | (dict{{"k": ?Some(_)}}, (#x | #z)) if {guard} => {action}
+  | (dict{{"k": ?None}}, (#x | #z)) => n
+  | (_, (#x | #z)) => n
+  | (dict{{"k": ?None}}, #y(true | false)) => n
+  | (dict{{"k": ?Some(true | false)}}, #y(true | false)) if n => n
+}}"#
+                );
+            }
+            let source = format!("let f = (d: dict<bool>, x: [#x | #y(bool) | #z], n: bool) => {inner}");
+            let run = move || {
+                let options = super::CompilerOptions {
+                    nopervasives: true,
+                    ..Default::default()
+                };
+                super::compile_source_to_js_with_options(&source, "Exit.res", &options).expect("compiles");
+                COMPILES.get()
+            };
+            std::thread::Builder::new()
+                .stack_size(256 << 20)
+                .spawn(run)
+                .expect("a thread")
+                .join()
+                .expect("compiles")
+        };
+        for levels in [1, 2, 10, 20] {
+            assert_eq!(compiles(levels), 2 * levels, "{levels} levels");
+        }
+    }
+
     /// typecore.ml's `labels_missing`: a literal of a record whose labels
     /// are all optional misses none, and one with required labels still
     /// lists every required label it leaves out, in declaration order.

@@ -8307,10 +8307,21 @@ fn compile_as(
     partial: Partial,
     mut compile: impl FnMut(Partial) -> Result<RawLambda, Stop>,
 ) -> Result<RawLambda, Stop> {
+    #[cfg(test)]
+    let mut compile = |partial| {
+        COMPILES.set(COMPILES.get() + 1);
+        compile(partial)
+    };
     match (compile(partial), partial) {
         (Err(Stop::NoExit), Partial::Total) => compile(Partial::Partial),
         (result, _) => result,
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often [`compile_as`] compiled a match on this thread.
+    pub(crate) static COMPILES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// A compiled match: its code and the jumps it may take.
