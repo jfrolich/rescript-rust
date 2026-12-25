@@ -107,6 +107,21 @@ def function_diff(base_file, head_file, limit):
     return "\n".join(body[:limit])
 
 
+def inclusive_profile(side, work_dir):
+    """Print what the functions of the backend cost with their callees
+    (callgrind). The report above is printed by then: a failure here does not
+    lose it."""
+    out_file = work_dir / "head.callgrind"
+    run([side.exe, "clean", str(side.project)], side.env)
+    run(["valgrind", "--tool=callgrind", f"--callgrind-out-file={out_file}",
+         side.exe, "build", str(side.project)], side.env)
+    text = run(["callgrind_annotate", "--inclusive=yes", "--threshold=100", str(out_file)], side.env)
+    (work_dir / "head.inclusive.txt").write_text(text)
+    wanted = re.compile(r"PROGRAM TOTALS|rescript_compiler::(bir|lambda|js_ir|emit)::")
+    lines = [line for line in text.splitlines() if wanted.search(line)]
+    print("### Head with callees included", *lines[:400], sep="\n", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--base", nargs=2, metavar=("RESCRIPT", "CHECKOUT"), required=True)
@@ -124,6 +139,9 @@ def main():
     work_dir.mkdir(parents=True, exist_ok=True)
     base = Side("base", *args.base, args.project, work_dir)
     head = Side("head", *args.head, args.project, work_dir)
+    # Measurement only, never merged: what check mode adds to the base.
+    head.env["RESCRIPT_BACKEND"] = "check"
+    args.runs = min(args.runs, 3)
     if base.project == head.project and not args.sequential:
         raise SystemExit("the base and head projects must be separate checkouts unless --sequential is used")
 
@@ -166,19 +184,20 @@ def main():
         "<details><summary>Functions that changed most</summary>",
         "",
         "```",
-        function_diff(base_file, head_file, 40),
+        function_diff(base_file, head_file, 200),
         "```",
         "",
         "</details>",
         "",
     ]
     text = "\n".join(report)
-    print(text)
+    print(text, flush=True)
     if args.summary:
         with open(args.summary, "a") as summary:
             summary.write(text)
     if base.modules != head.modules:
         print(f"::warning::base compiled {base.modules} modules and head {head.modules}", file=sys.stderr)
+    inclusive_profile(head, work_dir)
     return 1 if regressed and not args.allow_increase else 0
 
 
