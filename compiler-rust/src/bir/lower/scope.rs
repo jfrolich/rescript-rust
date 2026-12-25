@@ -37,7 +37,7 @@ pub(crate) struct VarFacts {
     /// The row of its declaration in the splice's plan, `u32::MAX` without
     /// one.
     pub(crate) declaration: u32,
-    /// `EXPORTED`, `TAIL_CALLED`, `CONSTANT`; from `RECURSIVE_SHIFT` on the row of
+    /// `EXPORTED`, `TAIL_CALLED`, `CONSTANT`, `TWICE`; from `RECURSIVE_SHIFT` on the row of
     /// `Scope::recursive` plus one, zero for none.
     pub(crate) state: u32,
 }
@@ -49,6 +49,10 @@ impl VarFacts {
     pub(crate) const TAIL_CALLED: u32 = 2;
     /// A parameter of a spliced function that is given a constant.
     pub(crate) const CONSTANT: u32 = 4;
+    /// One of two variables that OCaml declares as one, twice in one scope
+    /// (`default_beside_fallback`). As a function it is not spliced: OCaml
+    /// counts the uses of both.
+    pub(crate) const TWICE: u32 = 8;
     const RECURSIVE_SHIFT: u32 = 8;
     /// The row of `Scope::recursive` of a member of a recursive group that is
     /// no function. O(1).

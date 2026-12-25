@@ -51,6 +51,51 @@ let sum = (x, n) => {
   r + 1
 }
 
+let seen = ref(0)
+
+// A function called once, in tail position. Put in the place of its call in
+// both clauses, its parameter would be declared twice.
+let once = (x, y: unit => int): int =>
+  switch x {
+  | T(_) => 1
+  | D(_) => throw(IsDate)
+  | _ => {
+      let add = z => {
+        for i in 0 to z {
+          seen := seen.contents + i
+        }
+        z
+      }
+      add(y())
+    }
+  }
+
+// The same with a function that calls itself.
+let countdown = (x): int =>
+  switch x {
+  | T(_) => 1
+  | D(_) => throw(IsDate)
+  | _ => {
+      let rec down = z => z < 1 ? 0 : down(z - 1)
+      down(3)
+    }
+  }
+
+// The default holds the action a third time, for a date.
+let deeper = (x, y: unit => int): int =>
+  switch x {
+  | T(_) => 1
+  | A(_) => 4
+  | _ => {
+      let total = ref(y())
+      total := total.contents + 2
+      let add = () => total := total.contents + 1
+      add()
+      add()
+      total.contents
+    }
+  }
+
 describe(__MODULE__, () => {
   test("the default action stands in two clauses", () => {
     eq(__LOC__, 2, classify(T("a"), () => N(1)))
@@ -69,5 +114,14 @@ describe(__MODULE__, () => {
   test("its variables are assigned, captured and recursive", () => {
     eq(__LOC__, (2, 14, 14), (count(T("a"), 10), count(N(1), 10), count(A([]), 10)))
     eq(__LOC__, (2, 8, 8), (sum(T("a"), 3), sum(N(1), 3), sum(A([]), 3)))
+  })
+  test("its function is called once", () => {
+    eq(__LOC__, (1, 3, 3), (once(T("a"), () => 3), once(N(1), () => 3), once(A([]), () => 3)))
+    eq(__LOC__, 12, seen.contents)
+    eq(__LOC__, (1, 0, 0), (countdown(T("a")), countdown(N(1)), countdown(A([]))))
+  })
+  test("the default holds the action once more", () => {
+    let at = x => deeper(x, () => 5)
+    eq(__LOC__, (1, 4, 9, 9, 9), (at(T("a")), at(A([])), at(N(1)), at(B(true)), at(D(Date.make()))))
   })
 })

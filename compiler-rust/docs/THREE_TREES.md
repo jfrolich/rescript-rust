@@ -9571,7 +9571,9 @@ compiler from the source shown; `ext` and `later` are externals.
    action twice ("Identifier 'match' has already been declared"). Both lowerings
    make the one of the default a variable of its own, printed `match$1`. The
    text differs only where both declarations are printed: when a later pass
-   drops them or splits a record into its fields, it is OCaml's
+   drops them or splits a record into its fields, it is OCaml's. A function
+   declared twice so is not inlined, as in OCaml, which counts the uses of both;
+   inlined, both would declare its parameters in the one scope
    (`tests/tests/src/untagged_default_scope_test.res`,
    `tests/js_output_parity/fixtures/branch_blocks.res`).
 

@@ -2,6 +2,8 @@
 //! The existing untagged_dispatch planner is unchanged. Its tree becomes an
 //! explicit emission program which pauses only to lower a source body once.
 use super::*;
+use super::js::Found;
+use super::scope::VarFacts;
 use crate::emit::row;
 use crate::bir::{CaseKey, ClauseMeta};
 use crate::bir::untagged_plan::{self as dispatch, Clause, StoredTest as Test, TestId, Tree, TreeId};
@@ -960,27 +962,55 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// `declared` are the variables another clause declares, a copy of the
     /// default action. All clauses are one scope, so a variable that both
     /// declare becomes one of its own in the default (THREE_TREES 11.4, item
-    /// 16): it stops being a copy of the other (`VarTable::j_origin`).
-    /// O(statements of the default), and one step per pair of variables.
-    fn default_beside_fallback(&mut self, list: B::L, declared: &[VarId]) {
-        let mut again = SmallVec::<[VarId; 4]>::new();
+    /// 16): it stops being a copy of the other (`VarTable::j_origin`), and
+    /// both are marked `TWICE`. Adds to `own` what it was a copy of and the
+    /// variable. O(statements of the default), and one step per pair of
+    /// variables.
+    fn default_beside_fallback(&mut self, list: B::L, declared: &[VarId], own: &mut SmallVec<[(VarId, VarId); 4]>) {
         let idents = &self.idents;
         self.js.declarations(&self.arena, list, |js, a, s| {
-            again.extend(js.declared(a, s).filter(|var| {
-                declared.iter().any(|other| idents[other.index()] == idents[var.index()])
-            }));
+            if let Some(var) = js.declared(a, s)
+                && declared.iter().any(|other| idents[other.index()] == idents[var.index()])
+            {
+                own.push((a.vars.j_origin[var.index()], var));
+            }
         });
-        for var in again {
-            let origin = self.arena.vars.j_origin[var.index()];
+        for &(origin, var) in own.iter() {
             assert_ne!(origin, var, "the default is lowered before the clauses, so it holds a copy");
+            let scope = self.arena.js_scope.as_mut().expect("lowering scope");
+            for other in declared.iter().filter(|other| self.idents[other.index()] == self.idents[var.index()]) {
+                scope.facts[other.index()].state |= VarFacts::TWICE;
+            }
+            scope.facts[var.index()].state = scope.facts[origin.index()].state | VarFacts::TWICE;
             let order = self.next_order;
             self.next_order = order.checked_add(1).expect("identifier order capacity");
             let name = self.idents[var.index()].name_atom();
             self.idents[var.index()] = Ident::new(name, order as i32, crate::ident::IdentFlags::NONE);
             self.arena.vars.order[var.index()] = order;
             self.arena.vars.j_origin[var.index()] = var;
-            let scope = self.arena.js_scope.as_mut().expect("lowering scope");
-            scope.facts[var.index()].state = scope.facts[origin.index()].state;
+        }
+    }
+
+    /// The default `body` can hold the action once more, in a block of its
+    /// own. The variables there are copies of `own`'s, as OCaml's are one with
+    /// those of the default. One that nothing reads is not printed and stays
+    /// as it is. One step per node of `body`, and one per variable of `own` at
+    /// each reference.
+    fn copies_deeper_in_default(&mut self, body: &B::S, own: &[(VarId, VarId)]) {
+        let mut deeper = SmallVec::<[(VarId, VarId); 4]>::new();
+        let origins = &self.arena.vars.j_origin;
+        self.js.references_in(&self.arena, body, |found| {
+            if let Found::Var { var, .. } = found
+                && let Some(&(_, new)) = own.iter().find(|(origin, _)| *origin == origins[var.index()])
+            {
+                deeper.push((var, new));
+            }
+        });
+        for (var, new) in deeper {
+            self.idents[var.index()] = self.idents[new.index()];
+            self.arena.vars.order[var.index()] = self.arena.vars.order(new);
+            self.arena.vars.j_origin[var.index()] = new;
+            self.arena.js_scope.as_mut().expect("lowering scope").facts[var.index()].state |= VarFacts::TWICE;
         }
     }
 
@@ -1059,10 +1089,14 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         }
         if has_default {
             let list = self.statements.take_list(&mut self.js, &mut self.arena, default.run);
+            let mut own = SmallVec::<[(VarId, VarId); 4]>::new();
             if !declared.is_empty() {
-                self.default_beside_fallback(list, &declared);
+                self.default_beside_fallback(list, &declared, &mut own);
             }
             let body = self.js.block_of(&mut self.arena, list);
+            if !own.is_empty() {
+                self.copies_deeper_in_default(&body, &own);
+            }
             self.statements.fill(mark.start + count as u32, body);
             self.arena.pools.switch_clauses.push(ClauseMeta {
                 should_break: false,

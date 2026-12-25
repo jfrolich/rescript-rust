@@ -1034,6 +1034,8 @@ pub(crate) struct LowerCandidate {
     pub stats: super::lower::SwitchStats,
     /// Step A's decision per declaration, with the identifier it prints as.
     pub decisions: Vec<(crate::ident::Ident, super::lower::scope::Decision)>,
+    /// The variables marked `VarFacts::TWICE`.
+    pub twice: ahash::AHashSet<crate::ident::Ident>,
     /// The program before the seal and the splice, without its exports.
     pub unsealed: crate::js_ir::arena::JsDepsProgram,
     /// The references of `arena` the lowering decided to print as
@@ -1052,10 +1054,11 @@ pub(crate) struct LowerCandidate {
 /// identifiers are those of the legacy JS IR, which has no dense index.
 pub(crate) fn compare_decisions(
     decisions: &[(crate::ident::Ident, super::lower::scope::Decision)],
+    twice: &ahash::AHashSet<crate::ident::Ident>,
     program: &crate::js_ir::arena::JsProgram,
 ) -> super::lower::DecisionStats {
     use ahash::AHashMap;
-    let legacy = crate::lambda::js_pass_tailcall_inline::decisions(program);
+    let legacy = crate::lambda::js_pass_tailcall_inline::decisions(program, twice);
     let mut stats = super::lower::DecisionStats { decision_rows: decisions.len(), decision_legacy: legacy.len(), ..Default::default() };
     // Per identifier: its rows and the sum of their counts.
     let mut rows: AHashMap<crate::ident::Ident, (u32, u64)> = AHashMap::with_capacity(decisions.len());
@@ -1136,6 +1139,12 @@ pub(crate) fn prepare_lower(
             (lowered.program.idents[origin.index()], *decision)
         })
         .collect();
+    let twice = scope
+        .decisions
+        .iter()
+        .filter(|decision| scope.facts[decision.var.index()].state & super::lower::scope::VarFacts::TWICE != 0)
+        .map(|decision| lowered.program.idents[lowered.program.arena.vars.j_origin[decision.var.index()].index()])
+        .collect();
     let stats = lowered.switch_stats;
     let unsealed = lowered
         .unsealed
@@ -1156,6 +1165,7 @@ pub(crate) fn prepare_lower(
     };
     Ok(LowerCandidate {
         decisions,
+        twice,
         unsealed,
         qualified,
         arena: exported.program.arena,

@@ -479,8 +479,10 @@ impl LambdaCompiler {
     /// action when `shares`. All clauses are one scope, so a variable that the
     /// action and the default both declare there would be declared twice, and
     /// the module would not load, as OCaml's does not (THREE_TREES 11.4, item
-    /// 16). The one of the default becomes a variable of its own. Where a later
-    /// pass drops or splits the declarations, the text is OCaml's. O(1) unless
+    /// 16). The one of the default becomes a variable of its own, also in a copy
+    /// of the action deeper in the default. Where a later pass drops or splits
+    /// the declarations, the text is OCaml's; a function is not inlined, as
+    /// OCaml counts the uses of both (`twice`). O(1) unless
     /// `shares`; then one step per statement of the default and of the action,
     /// one per pair of variables they declare, and, when they share one, a walk
     /// of the default, which is printed a second time.
@@ -496,6 +498,7 @@ impl LambdaCompiler {
                 if self.assignable.contains(&id) {
                     self.assignable.insert(new);
                 }
+                self.twice.extend([id, new]);
                 own.push((id, new));
             }
         }

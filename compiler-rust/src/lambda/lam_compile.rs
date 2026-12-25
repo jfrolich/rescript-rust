@@ -461,6 +461,9 @@ pub struct LambdaCompiler {
     flat_make_paths: Vec<crate::lambda::FlatMakePath>,
     pub(crate) awaited_units: AHashSet<Ident>,
     pub(crate) assignable: AHashSet<Ident>,
+    /// The variables that OCaml declares twice in one scope and that here
+    /// are two (`default_beside_fallback`), both of each pair.
+    pub(crate) twice: AHashSet<Ident>,
     /// Resolves the location handles of the Lambda being compiled and of the
     /// JS IR built from it; imported lambdas are rebased into it.
     lam_locs: LamLocTable,
@@ -584,6 +587,7 @@ impl LambdaCompiler {
             flat_make_paths: Vec::new(),
             awaited_units: AHashSet::new(),
             assignable: AHashSet::new(),
+            twice: AHashSet::new(),
             lam_locs: LamLocTable::opaque(),
             if_return_finished: AHashMap::new(),
             external_module_ids: AHashMap::new(),
@@ -851,6 +855,7 @@ impl LambdaCompiler {
             });
         self.awaited_units =
             crate::lambda::lam_compile_main::awaited_units(&simplified.arena, simplified.lam);
+        self.twice.clear();
         self.assignable = crate::lambda::lambda_traverse::arena_assigned_variables(
             &simplified.arena,
             simplified.lam,
@@ -935,7 +940,7 @@ impl LambdaCompiler {
             };
             let deps = {
                 let _phase = info_span!("compiler.js_pass_tailcall_inline").entered();
-                apply_js_tailcall_inline_pass(deps, &self.assignable)
+                apply_js_tailcall_inline_pass(deps, &self.assignable, &self.twice)
             };
             let deps = {
                 let _phase = info_span!("compiler.js_pass_record_rest").entered();
@@ -953,7 +958,7 @@ impl LambdaCompiler {
             let deps = self.finish_spliced_output(deps, &possible_required_modules);
             let checked = candidate.map(|candidate| match candidate {
                 Ok(candidate) => {
-                    let crate::bir::shadow::LowerCandidate { arena: j, block, exports, reservations, asked_modules, mut stats, decisions, unsealed, qualified, names } = candidate;
+                    let crate::bir::shadow::LowerCandidate { arena: j, block, exports, reservations, asked_modules, mut stats, decisions, twice, unsealed, qualified, names } = candidate;
                     // The lowering extracted, coerced and resolved the
                     // exports (bir/lower/export.rs): no legacy export code.
                     let unsealed = coerced_program(unsealed.program.arena, unsealed.program.block, exports.clone(), reservations.clone(), None);
@@ -982,7 +987,7 @@ impl LambdaCompiler {
                     // The decisions of the splice against those of the
                     // tail-call pass on the program that pass would
                     // receive. Counted in the report.
-                    stats.decisions = crate::bir::shadow::compare_decisions(&decisions, &apply_js_flatten_pass(unsealed).program);
+                    stats.decisions = crate::bir::shadow::compare_decisions(&decisions, &twice, &apply_js_flatten_pass(unsealed).program);
                     crate::bir::shadow::LowerCheck::Supported(Box::new(crate::bir::shadow::LowerPair {
                         stats,
                         programs: [deps.clone(), new],
