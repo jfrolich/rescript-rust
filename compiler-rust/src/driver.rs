@@ -13099,20 +13099,25 @@ mod tests {
                 "{and}g{i}<'p> = {{\"x\": h{next}, \"v\": 'p}} constraint 'p = int\nand h{i} = g{i}<int>\n"
             ));
         }
-        let options = super::CompilerOptions {
-            nopervasives: true,
-            ..Default::default()
+        let compile = move || {
+            let options = super::CompilerOptions {
+                nopervasives: true,
+                ..Default::default()
+            };
+            super::compile_source_in_process(
+                &source,
+                "Group.res",
+                "Group",
+                &options,
+                &crate::cmi::persistent_env::ModuleRegistry::new(),
+                false,
+                None,
+            )
+            .expect("compiles");
         };
-        super::compile_source_in_process(
-            &source,
-            "Group.res",
-            "Group",
-            &options,
-            &crate::cmi::persistent_env::ModuleRegistry::new(),
-            false,
-            None,
-        )
-        .expect("compiles");
+        // The stack of a build worker: each expansion runs in the one before it.
+        let worker = std::thread::Builder::new().stack_size(256 * 1024 * 1024);
+        worker.spawn(compile).unwrap().join().unwrap();
     }
 
     /// ctype.ml `constructor_coercion`: a variant coercion that fails on an
