@@ -882,7 +882,6 @@ impl<'a> Builder<'a> {
     }
 
     /// The position [`Builder::locate`] gave `expr`. O(1).
-    #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
     pub fn position(&self, expr: &Expression<'a>) -> Option<LamLoc> {
         held(expr.without_parentheses().span())
     }
