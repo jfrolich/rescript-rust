@@ -2196,8 +2196,7 @@ Other writers of the registry, unchanged by P3: `register_namespace_for_package`
 (alias-only signature, empty graph), `LazyStoredModules::materialize_with`
 (decodes a stored unit on first lookup), `register_stored_static` (the
 embedded runtime), `register_disk_module`, the runtime precompile in
-`rewatch/src/build/compile.rs`, `cli/bsc.rs`, and the playground through
-`extract_all_cached_modules`.
+`rewatch/src/build/compile.rs`, and `cli/bsc.rs`.
 
 #### H.1.3 Readers, and what each needs
 
@@ -2216,7 +2215,6 @@ embedded runtime), `register_disk_module`, the runtime precompile in
 | Incremental store, reader | `register_stored_parts`, `decode_stored`, `materialize_with` | bytes to `PortablePersStruct` | start of the next process |
 | Watch mode, next build | step 17 again for every unit that was not recompiled | the encoded signature | next build |
 | Editor tooling | `WatchProject::registry`, `typecheck_structure_for_tooling` (`rewatch/src/build/tooling.rs`, `driver.rs`) | a registry snapshot; loads units like a dependent | on demand, possibly between builds |
-| Playground | `extract_all_cached_modules` | `serialize_pers_struct` of every cached unit | after a compile |
 
 The methods of `PortablePersStruct` and their callers:
 

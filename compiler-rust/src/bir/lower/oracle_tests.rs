@@ -8,7 +8,7 @@ use crate::lambda::lam_constant::{Constant as C, PointerInfo};
 
 /// The tail-call inlining pass on a module that assigns no variable.
 fn inline(program: JsDepsProgram) -> JsDepsProgram {
-    crate::lambda::js_pass_tailcall_inline::apply_js_tailcall_inline_pass(program, &Default::default())
+    crate::lambda::js_pass_tailcall_inline::apply_js_tailcall_inline_pass(program, &Default::default(), &Default::default())
 }
 
 /// The substitution and dead-mark pass on a module that assigns no variable.
@@ -131,7 +131,7 @@ fn compare_oracle(mut arena: LamArena, root: Lam, resolver: Option<&crate::js_ir
             // passes for all of these.
             let expected = crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass(expected);
             let assignable = crate::lambda::lambda_traverse::arena_assigned_variables(&arena, root);
-            let expected = crate::lambda::js_pass_tailcall_inline::apply_js_tailcall_inline_pass(expected, &assignable);
+            let expected = crate::lambda::js_pass_tailcall_inline::apply_js_tailcall_inline_pass(expected, &assignable, &Default::default());
             let expected = crate::lambda::js_pass_record_rest::apply_js_record_rest_pass(expected);
             let expected = crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_and_mark_dead_pass(expected, &assignable, false);
             for preserve in [false, true] {
@@ -1031,7 +1031,7 @@ fn legacy_passes(mut program: JsDepsProgram, order: &[u8], assignable: &ahash::A
         program = match pass {
             1 => flatten(program),
             2 => crate::lambda::js_pass_external_shadow::apply_external_shadow_pass(program),
-            3 => crate::lambda::js_pass_tailcall_inline::apply_js_tailcall_inline_pass(program, assignable),
+            3 => crate::lambda::js_pass_tailcall_inline::apply_js_tailcall_inline_pass(program, assignable, &Default::default()),
             4 => crate::lambda::js_pass_record_rest::apply_js_record_rest_pass(program),
             5 => crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_and_mark_dead_pass(program, assignable, false),
             10 => crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_and_mark_dead_pass(program, assignable, true),
@@ -1346,7 +1346,7 @@ fn step_a(build: impl Fn(&mut LamArena) -> Lam) -> (DecisionStats, Vec<(String, 
     let program = crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass(lowered.unsealed.unwrap().unwrap());
     let scope = lowered.program.arena.js_scope.as_ref().unwrap();
     let decisions: Vec<_> = scope.decisions.iter().map(|decision| (lowered.program.idents[decision.var.index()], *decision)).collect();
-    let stats = crate::bir::shadow::compare_decisions(&decisions, &program.program);
+    let stats = crate::bir::shadow::compare_decisions(&decisions, &Default::default(), &program.program);
     let status = |bits| [UsedStats::DeadPure, UsedStats::DeadNonPure, UsedStats::Exported, UsedStats::OncePure, UsedStats::Used]
         .into_iter().find(|status| *status as u32 == bits).unwrap();
     let rows = decisions.iter().map(|(ident, d)| (ident.name().to_string(), status(d.status()), d.inline(), d.built())).collect();
@@ -1614,9 +1614,9 @@ fn a_copied_function_doubles_the_legacy_count_of_the_variables_declared_inside_i
     assert_eq!(lowered.switch_stats.splice.spliced, 0);
     // The legacy pass on the same program: `g` is used twice, no candidate.
     let program = crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass(lowered.unsealed.unwrap().unwrap());
-    let legacy = crate::lambda::js_pass_tailcall_inline::decisions(&program.program);
+    let legacy = crate::lambda::js_pass_tailcall_inline::decisions(&program.program, &Default::default());
     assert_eq!(legacy[&g], (UsedStats::Used, 2, false));
-    let stats = crate::bir::shadow::compare_decisions(&decisions, &program.program);
+    let stats = crate::bir::shadow::compare_decisions(&decisions, &Default::default(), &program.program);
     assert_eq!((stats.decision_count_differences, stats.decision_status_differences, stats.decision_inline, stats.decision_legacy_inline), (0, 0, 0, 0));
 }
 

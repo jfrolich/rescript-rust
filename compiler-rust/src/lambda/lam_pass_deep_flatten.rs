@@ -122,7 +122,8 @@ fn eliminate_tuple(a: &LamArena, id: &Ident, tag: &TagInfo, len: usize, mut lam:
         }
         break;
     }
-    // The last projection of a position is the one that counts.
+    // As for a written field, the last variable of a position is kept and the
+    // others are its aliases. All are `undefined`: which one is kept shows nowhere.
     unwritten.reverse();
     unwritten.sort_by_key(|(at, _)| *at);
     let mut earlier: Vec<_> = again.into_iter().map(|(first, element)| (first, elements[&element])).collect();

@@ -210,6 +210,8 @@ Current focused coverage:
 - `unused_value_calls.res`: such a value that calls a function used nowhere else,
   in a function that is itself inlined.
 - `float_sums.res`: integer literals in sums of floats, folded as OCaml does.
+- `this_named_after_arguments.res`: `@this` functions in which an argument or a
+  local has the name that `this` was given.
 - `call_arity/`: calls with more or fewer arguments than the callee takes, which
   only a cast can make, functions and functors that make one call, functors
   applied in steps, and the arities of a recursive group that another module reads.
