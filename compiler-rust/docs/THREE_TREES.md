@@ -8150,9 +8150,16 @@ then compared exactly. The shadow decision is compared by `after`.
 
 **What the pass visits, and when.** The pass maps a spliced body again at the
 call, and binds the call's arguments as they are
-(`compiler/core/js_pass_tailcall_inline.ml:261-266`). So a tail call inside a
+(`compiler/core/js_pass_tailcall_inline.ml:262-266`). So a tail call inside a
 function that is an *argument* of a spliced call is not spliced, unless a
-later splice maps the body around it again. B is therefore a visit of the
+later splice maps the body around it again. A list is mapped from its last
+statement to its first: OCaml evaluates the tail of `self.statement self x ::
+self.block self xs` (`:306`) before the head. So a call takes a function
+declared above it before the pass came to the declaration, the body is mapped
+once, and the functions in its callbacks stay as they are written. Only a call
+above the declaration finds a body that was mapped. A dead declaration is not
+mapped: it is an empty block, or its value as a statement (`:188-192`).
+B is therefore a visit of the
 preorder of A in the pass's order, with one list per open body of what waits
 for its next visit: argument literals not yet visited. A declaration that
 goes leaves an empty block, as in OCaml
@@ -8160,17 +8167,18 @@ goes leaves an empty block, as in OCaml
 nothing for it, but a function body that holds one keeps its braces. Each entry and each link is read once, so B is linear.
 
 **What differs from the pass.** A function called *above* its declaration
-(only in a recursive group) is spliced there, and the pass then maps its old
-statements once more before it drops them. That can inline a second function
-into the dead copy and drop its declaration, while the live copy still calls
-it: `m` in `a_function_called_above_its_declaration_keeps_what_it_calls`. The
-backend in use then prints a call of a variable that is declared nowhere, and
-the OCaml compiler prints another program that fails on the same source. The
-splice makes no second copy and keeps the declaration, so such a unit differs
-in check mode. It is reachable from source, no unit of the corpora has it, and
-it is the one form in which the splice was found to
-differ. The backend in use stays as it is there: OCaml's program throws too,
-so there is no output to match. A second form is like it, found with T4d: a
+(only in a recursive group) is spliced there, and the pass maps its body a
+second time. A parameter the first mapping bound to a function literal is
+unknown to the table of the pass then, and it writes the literal as a statement
+instead of the declaration (`js_pass_tailcall_inline.ml:217-222`). When the
+body reads the parameter, OCaml's program reads a variable that is declared
+nowhere. The backend in use and the splice both keep the declaration, and map
+the literal, so they print the same text
+(`a_function_called_above_its_declaration_is_spliced_with_what_it_passes_on`).
+Until the lists were visited from the end, the backend in use mapped the dead
+copy of the function too, and could drop a declaration the live copy calls.
+
+One form differs in check mode, found with T4d: a
 record rest that is dead, in a function literal that is an argument of a spliced
 call. OCaml and the backend in use print a read of a variable that is declared
 nowhere, and the lowering prints the program that runs ("T4d: the record rest",
@@ -8323,8 +8331,7 @@ switch n {
 OCaml and the backend in use print `ext(a, 1)`, with `a` declared nowhere. The
 splice (T4g) makes every dead rest a statement, so the lowering prints
 `ext(s.a, 1)`, and such a unit differs in check mode. Decided: the lowering keeps
-the program that runs, as in T4g's form of a function called above its
-declaration, and the comparison stays exact. No unit of the corpora has
+the program that runs, and the comparison stays exact. No unit of the corpora has
 it, and it is in no parity fixture; a test holds the text (`a_dead_rest_in_an_argument_of_a_spliced_call_captures_nothing`).
 
 **The interface** gets four functions of `JsStmt`: `replace_members`,
@@ -9002,15 +9009,17 @@ ends in.
 OCaml's text is the reference except here: for these it is no JavaScript, or it
 reads a variable that is declared nowhere, or it is another program than the
 source. The new side writes the program that was meant, so the comparison at the
-flip differs in 1, 2 and 12; the printer in use writes the others as the new side
+flip differs in 2 and 12; the printer in use writes the others as the new side
 does. A difference that is
 not in this list, nor in the next one, is a defect. No unit of the corpora has one. The text of OCaml was made with the OCaml
 compiler from the source shown; `ext` and `later` are externals.
 
 1. *A function called above its declaration* (T4g, "What differs from the
-   pass"). OCaml writes `ext(k, 1)` in `f`, with `k` declared nowhere. The splice
-   drops no declaration that is read (its test holds another program of the
-   form).
+   pass"). At the call OCaml maps the statements of the function again, and
+   loses the declaration of a parameter that is bound to a function literal: it
+   writes the literal as a statement and `ext(k, 1)` in `f`, with `k` declared
+   nowhere. Both lowerings keep the declaration
+   (`a_function_called_above_its_declaration_is_spliced_with_what_it_passes_on`).
 
    ```rescript
    let run = () => {
@@ -9300,7 +9309,20 @@ without a decision of its own; a difference that is in neither list is a defect.
    ```rescript
    let f = y => { Array.setUnsafe([y], 0, y); y }
    ```
-7. *A sequence inside a tagged template at the start of the head of a `for`.*
+7. *A callback nobody reads, below a call above its declaration.* As 1 of the
+   list above, but the function that is spliced does not read the parameter.
+   OCaml writes the callback as a statement, `(() => x);`, and its program
+   runs. Both lowerings declare the parameter, and the passes that follow
+   remove it.
+
+   ```rescript
+   let run = () => {
+     let h = _ => { let _ = ext(1, 2); ext(3, 4) }
+     let rec f = x => g(x) and g = y => { let _ = ext(f, y); h(() => y) }
+     ext(f, f)
+   }
+   ```
+8. *A sequence inside a tagged template at the start of the head of a `for`.*
    OCaml writes ``for (let i = sql`p${use(1), num()}q`; ...)``, the printer in use
    ``${(use(1), num())}``: it prints that start at the level of an operand,
    because of `in`. The builder writes OCaml's text. Both are the same program

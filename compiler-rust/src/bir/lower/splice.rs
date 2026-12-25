@@ -160,8 +160,11 @@ enum Wait {
 /// The step of [`Plan::decide`]'s visit. 16 bytes.
 #[derive(Clone, Copy, Debug)]
 enum Task {
-    /// The entries `[at, end)`, which stand in the body of `body`.
+    /// The entries `[at, end)`, which stand in the body of `body`, from the
+    /// last to the first.
     Visit { at: u32, end: u32, body: u32 },
+    /// The entry `at` and what is below it.
+    Entry { at: u32, body: u32 },
     /// What waits from `first` on, now in the body of `body`.
     Waiting { first: u32, body: u32 },
     /// The visit of the declaration of `callee`, in the body of `body`.
@@ -698,12 +701,18 @@ impl<B: JsStmt> Plan<B> {
     /// each declaration: the pass's walk (`TailcallInlineState`) over the
     /// entries.
     ///
+    /// The pass maps a list from its last statement to its first
+    /// (js_pass_tailcall_inline.ml:306), so a call takes a function declared
+    /// above it before the declaration is reached. The entries of one list
+    /// and those of the lists in one statement are visited from the last to
+    /// the first alike: the order matters only between a declaration and the
+    /// statement that holds its call, and those are of one list.
+    ///
     /// The pass maps a spliced body again at the call and binds the
-    /// arguments as they are (js_pass_tailcall_inline.ml:261-266): a tail
+    /// arguments as they are (js_pass_tailcall_inline.ml:262-266): a tail
     /// call inside a function that is an argument waits until a body around
-    /// it is mapped again. A declaration spliced before it was mapped (the
-    /// call stands above it) is not mapped again here; the pass maps its
-    /// old statements once more before it drops them.
+    /// it is mapped again, which happens when that body was mapped before it
+    /// is spliced: when its call stands above it.
     ///
     /// Cost: one step per entry and one per link of `waiting`; a link is
     /// read once, and each is made by an entry or by a visit that left
@@ -726,13 +735,15 @@ impl<B: JsStmt> Plan<B> {
         self.tasks.push(Task::Visit { at: 0, end: index(self.entries.len()), body: NONE });
         while let Some(task) = self.tasks.pop() {
             match task {
-                Task::Visit { at, end, body } => {
-                    if at < end {
-                        let next = self.entries[at as usize].end;
-                        self.tasks.push(Task::Visit { at: next, end, body });
-                        self.done.splice_steps += 1;
-                        self.visit(a, at, body);
+                Task::Visit { mut at, end, body } => {
+                    while at < end {
+                        self.tasks.push(Task::Entry { at, body });
+                        at = self.entries[at as usize].end;
                     }
+                }
+                Task::Entry { at, body } => {
+                    self.done.splice_steps += 1;
+                    self.visit(a, at, body);
                 }
                 Task::Waiting { first, body } => {
                     if first != NONE {
@@ -761,14 +772,21 @@ impl<B: JsStmt> Plan<B> {
     }
 
     /// The first visit of the entry `at`, in the body of `body`. Cost: O(1),
-    /// three pushes at most.
+    /// two pushes at most.
     fn visit(&mut self, a: &Pools, at: u32, body: u32) {
         let Entry { row, end } = self.entries[at as usize];
         if row & CALL == 0 {
             let Declaration { callee, fate, .. } = self.declarations[row as usize];
-            // A callee spliced at a call above it: its entries were visited
-            // there.
-            if fate == Fate::Hole && callee != NONE && self.callees[callee as usize].call != NONE {
+            // A dead declaration is not mapped (js_pass_tailcall_inline.ml:188-192).
+            // The entries of a callee spliced below it were visited there; the
+            // value of one with an effect is a statement from now on.
+            if fate == Fate::Hole {
+                return;
+            }
+            if fate == Fate::Effect {
+                if at + 1 < end {
+                    self.wait(body, Wait::Entries(at + 1, end));
+                }
                 return;
             }
             if callee == NONE {

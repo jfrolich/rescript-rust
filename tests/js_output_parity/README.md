@@ -198,3 +198,5 @@ Current focused coverage:
   records have different numbers of labels.
 - `large_records_in_cases.res`: cases that build records of types with 20 or
   more labels, which are one case only when the types have the same labels.
+- `callbacks_of_inlined_functions.res`: callbacks with helper functions of their
+  own, passed to functions that are inlined at their only call.

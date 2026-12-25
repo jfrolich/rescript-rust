@@ -51,19 +51,23 @@ pub(crate) fn decisions(program: &Program) -> HashMap<Ident, (UsedStats, usize, 
     walk_block(&mut counter, &program.arena, &program.block);
     let no_assignable = HashSet::default();
     let state = TailcallInlineState::new(program, &no_assignable);
+    let mut kept = KeptFunctions { state: &state, idents: HashSet::new() };
+    walk_block(&mut kept, &program.arena, &program.block);
+    let kept = kept.idents;
     state
         .statuses
         .iter()
         .map(|(ident, status)| {
             let count = counter.counts.get(ident).copied().unwrap_or(0);
-            (*ident, (*status, count, state.inline_decls.contains_key(ident)))
+            (*ident, (*status, count, kept.contains(ident)))
         })
         .collect()
 }
 
 /// Put an empty block in the place of every declaration the pass marked dead
-/// and left in the tree, which it does in the arguments of a call it inlines:
-/// it does not map those. The block prints as the declaration does, an empty
+/// and left in the tree, which it does in the arguments of a call it inlines,
+/// as it does not map those, and for a function called above its declaration.
+/// The block prints as the declaration does, an empty
 /// line, and what stood in it reserves no name. The pass that follows removes both.
 /// For the tests that compare the texts between the two passes. One walk of
 /// the program.
@@ -215,6 +219,8 @@ fn collect_outer_fun_bodies(a: &JsArena, e: Expr, out: &mut Vec<StmtList>) {
 struct TailcallInlineState<'a> {
     /// The variables some `Lassign` assigns (`Lam_stats.assignable`).
     assignable: &'a HashSet<Ident>,
+    /// The functions of the lists the walk is in that a tail call can take,
+    /// as they are in the tree now.
     inline_decls: HashMap<Ident, InlineFunctionDecl>,
     /// Functions called by the final `return f(...)` of some block: the only
     /// calls `try_inline_single_return_statement` can inline, so the only
@@ -222,8 +228,6 @@ struct TailcallInlineState<'a> {
     tail_callees: HashSet<Ident>,
     statuses: HashMap<Ident, UsedStats>,
     active_decls: Vec<Ident>,
-    /// How many declared functions were inlined.
-    inlined: usize,
 }
 
 /// An inlineable function: handles to its parameters and body, shared with
@@ -270,27 +274,23 @@ impl<'a> TailcallInlineState<'a> {
             statuses.insert(*ident, status);
         }
 
-        // OCaml's stats table keeps the existing variable declarations by
-        // pointer (`compiler/core/js_pass_get_used.ml:55-77`) and the tailcall
-        // pass only needs function bodies for the Once_pure inline branch
-        // (`compiler/core/js_pass_tailcall_inline.ml:160-192`).
         let tail_callees = collect_tail_callees(a, &program.block);
-        let mut collector = OncePureDecls {
-            statuses: &statuses,
-            tail_callees: &tail_callees,
-            inline_decls: HashMap::new(),
-        };
-        walk_block(&mut collector, a, &program.block);
-        let inline_decls = collector.inline_decls;
-
         Self {
             assignable,
-            inline_decls,
+            inline_decls: HashMap::new(),
             tail_callees,
             statuses,
             active_decls: Vec::new(),
-            inlined: 0,
         }
+    }
+
+    /// The function `decl` binds when a tail call can take it: used once,
+    /// the callee of a tail call, and a literal that can be inlined.
+    fn inlinable(&self, a: &JsArena, decl: &VarDecl) -> Option<InlineFunctionDecl> {
+        let function = inline_function_decl_from_variable(a, decl)?;
+        (self.tail_callees.contains(&decl.ident)
+            && self.statuses.get(&decl.ident) == Some(&UsedStats::OncePure))
+        .then_some(function)
     }
 
     fn transform_statement(&mut self, j: &mut JsArena, stmt: Stmt) -> Stmt {
@@ -298,45 +298,44 @@ impl<'a> TailcallInlineState<'a> {
             return map_statement_children(self, j, stmt);
         };
         let mut decl = j.var(v).clone();
-        if let Some(value) = decl.value {
-            self.active_decls.push(decl.ident);
-            decl.value = Some(self.expression(j, value));
-            self.active_decls.pop();
-        }
-
         let status = self
             .statuses
             .get(&decl.ident)
             .copied()
             .unwrap_or(UsedStats::Used);
-        // OCaml rewrites a variable declaration first, then stores the
-        // rewritten declaration back into the stats table
-        // (`compiler/core/js_pass_tailcall_inline.ml:120-129`).
-        if status == UsedStats::OncePure
-            && self.tail_callees.contains(&decl.ident)
-            && let Some(inline_decl) = inline_function_decl_from_variable(j, &decl)
-        {
-            self.inline_decls.insert(decl.ident, inline_decl);
-        }
-        decl.ident_info.used_stats = status;
         match status {
             // js_pass_tailcall_inline.ml:189-192: an empty block, which counts
             // where the printer asks for a body of one statement, or the value.
-            // Both are new statements, without the position of the declaration.
-            UsedStats::DeadPure => S::block(&[], j),
-            UsedStats::DeadNonPure => match decl.value {
-                Some(value) => S::exp(value, j),
-                // js_pass_flatten_and_mark_dead.ml:190 keeps the position.
-                None => {
-                    let empty = j.empty_block();
-                    j.rekind_stmt(stmt, StmtKind::Block(empty))
-                }
-            },
-            _ => {
-                let v = j.var_id(decl);
-                j.rekind_stmt(stmt, StmtKind::Variable(v))
+            // Both are new statements, without the position of the declaration,
+            // and what stood in the declaration is not mapped: a dead copy of a
+            // function must not take the only call of another.
+            UsedStats::DeadPure => return S::block(&[], j),
+            UsedStats::DeadNonPure => {
+                return match decl.value {
+                    Some(value) => S::exp(value, j),
+                    // js_pass_flatten_and_mark_dead.ml:190 keeps the position.
+                    None => {
+                        let empty = j.empty_block();
+                        j.rekind_stmt(stmt, StmtKind::Block(empty))
+                    }
+                };
             }
+            _ => {}
         }
+        if let Some(value) = decl.value {
+            self.active_decls.push(decl.ident);
+            decl.value = Some(self.expression(j, value));
+            self.active_decls.pop();
+        }
+        // OCaml rewrites a variable declaration first, then stores the
+        // rewritten declaration back into the stats table: a call above it
+        // takes that one (`compiler/core/js_pass_tailcall_inline.ml:120-129`).
+        if let Some(function) = self.inlinable(j, &decl) {
+            self.inline_decls.insert(decl.ident, function);
+        }
+        decl.ident_info.used_stats = status;
+        let v = j.var_id(decl);
+        j.rekind_stmt(stmt, StmtKind::Variable(v))
     }
 
     fn try_inline_single_return_statement(&mut self, j: &mut JsArena, stmt: Stmt) -> Option<Block> {
@@ -384,7 +383,6 @@ impl<'a> TailcallInlineState<'a> {
         self.inline_decls.remove(ident);
 
         self.statuses.insert(*ident, UsedStats::DeadPure);
-        self.inlined += 1;
         Some(self.inline_function_call(j, decl, args))
     }
 
@@ -413,38 +411,35 @@ impl Mapper for TailcallInlineState<'_> {
     }
 
     fn block_items(&mut self, j: &mut JsArena, block: &[Stmt]) -> Vec<Stmt> {
-        let len = block.len();
-        let inlined = self.inlined;
-        let mut own = len;
-        let mut transformed = Vec::with_capacity(len);
-        for (index, stmt) in block.iter().enumerate() {
-            // OCaml recurses as `x :: xs -> self.statement x :: self.block xs`
-            // before matching the one-statement tail-call inline case
-            // (`compiler/core/js_pass_tailcall_inline.ml:130-159,232`).
-            // Check the final suffix after preceding declarations have updated
-            // `inline_decls`, so `let aux; return aux(...)` can inline.
-            if index + 1 == len
-                && let Some(inlined) = self.try_inline_single_return_statement(j, *stmt)
-            {
-                own = index;
-                transformed.extend(inlined);
-                continue;
-            }
-            transformed.push(self.transform_statement(j, *stmt));
-        }
-        // OCaml rewrites a list from its end, so the call that takes a function
-        // has marked it when its declaration is reached: an empty block, as in
-        // `transform_statement`. One step per statement of a list that holds
-        // such a call; the statements of the function had theirs.
-        if self.inlined != inlined {
-            for statement in &mut transformed[..own] {
-                if let StmtKind::Variable(v) = j.sk(*statement)
-                    && self.statuses.get(&j.var(v).ident) == Some(&UsedStats::DeadPure)
+        // The functions of the list as they are now. When a list is mapped
+        // again, parameters may have been replaced in them since; OCaml keeps
+        // the function from before that, which reads a parameter that is gone.
+        if !self.tail_callees.is_empty() {
+            for stmt in block {
+                if let StmtKind::Variable(v) = j.sk(*stmt)
+                    && let Some(function) = self.inlinable(j, j.var(v))
                 {
-                    *statement = S::block(&[], j);
+                    self.inline_decls.insert(j.var(v).ident, function);
                 }
             }
         }
+        // `self.statement self x :: self.block self xs`
+        // (`compiler/core/js_pass_tailcall_inline.ml:306`): OCaml evaluates
+        // the tail first, so a list is mapped from its last statement to its
+        // first. A call takes the functions declared above it before their
+        // declarations are reached, which are dead then.
+        let Some((last, above)) = block.split_last() else {
+            return Vec::new();
+        };
+        let mut transformed = Vec::with_capacity(block.len());
+        match self.try_inline_single_return_statement(j, *last) {
+            Some(inlined) => transformed.extend(inlined.into_iter().rev()),
+            None => transformed.push(self.transform_statement(j, *last)),
+        }
+        for stmt in above.iter().rev() {
+            transformed.push(self.transform_statement(j, *stmt));
+        }
+        transformed.reverse();
         transformed
     }
 }
@@ -489,19 +484,16 @@ fn inline_function_decl_from_variable(a: &JsArena, decl: &VarDecl) -> Option<Inl
     InlineFunctionDecl::of(a.fun(f))
 }
 
-struct OncePureDecls<'s> {
-    statuses: &'s HashMap<Ident, UsedStats>,
-    tail_callees: &'s HashSet<Ident>,
-    inline_decls: HashMap<Ident, InlineFunctionDecl>,
+/// The functions a tail call can take, for [`decisions`].
+struct KeptFunctions<'s, 'a> {
+    state: &'s TailcallInlineState<'a>,
+    idents: HashSet<Ident>,
 }
 
-impl Visitor for OncePureDecls<'_> {
+impl Visitor for KeptFunctions<'_, '_> {
     fn visit_declaration(&mut self, a: &JsArena, decl: &VarDecl) {
-        if self.statuses.get(&decl.ident).copied() == Some(UsedStats::OncePure)
-            && self.tail_callees.contains(&decl.ident)
-            && let Some(inline_decl) = inline_function_decl_from_variable(a, decl)
-        {
-            self.inline_decls.insert(decl.ident, inline_decl);
+        if self.state.inlinable(a, decl).is_some() {
+            self.idents.insert(decl.ident);
         }
     }
 }

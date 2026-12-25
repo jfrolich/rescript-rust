@@ -1,0 +1,2 @@
+- Rust compiler: keep the helper functions of a callback that is passed to an inlined function as they are written, as the OCaml compiler does.
+- Rust compiler: do not drop a helper function that a callback in a group of recursive functions still calls. The program failed with a `ReferenceError`.
