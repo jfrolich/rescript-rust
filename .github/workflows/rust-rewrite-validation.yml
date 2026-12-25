@@ -8,8 +8,10 @@ on:
   # Rust caches that pull requests start from.
   push:
     # `compiler-next` is where work is collected; the trunk takes it when it
-    # passes, because each push to the trunk publishes a nightly.
-    branches: [ocaml-to-rust-rewrite, compiler-next]
+    # passes, because each push to the trunk publishes a nightly. A `try/`
+    # branch checks a commit before it goes there; it saves no cache, which
+    # would push out those of the two branches, and takes no macOS runner.
+    branches: [ocaml-to-rust-rewrite, compiler-next, "try/**"]
 
 permissions:
   contents: read
@@ -17,7 +19,7 @@ permissions:
 concurrency:
   group: rust-rewrite-validation-${{ github.ref }}
   # A trunk run is left to finish, so that it saves its caches.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || startsWith(github.ref, 'refs/heads/try/') }}
 
 env:
   RUST_BACKTRACE: "1"
@@ -83,7 +85,7 @@ jobs:
           cargo doc --locked --manifest-path compiler-rust/Cargo.toml --all-features --no-deps
 
       - uses: actions/cache/save@v5
-        if: ${{ !cancelled() && github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true' }}
+        if: ${{ !cancelled() && github.event_name == 'push' && !startsWith(github.ref, 'refs/heads/try/') && steps.cache.outputs.cache-hit != 'true' }}
         with:
           path: |
             ~/.cargo/registry/index
@@ -124,7 +126,7 @@ jobs:
         run: cargo check --locked --manifest-path playground/crate/Cargo.toml --target wasm32-unknown-unknown
 
       - uses: actions/cache/save@v5
-        if: ${{ !cancelled() && github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true' }}
+        if: ${{ !cancelled() && github.event_name == 'push' && !startsWith(github.ref, 'refs/heads/try/') && steps.cache.outputs.cache-hit != 'true' }}
         with:
           path: |
             ~/.cargo/registry/index
@@ -263,7 +265,7 @@ jobs:
       # This job saves the release cache rather than the build job, which
       # the parity jobs wait for: saving a gigabyte takes a while.
       - uses: actions/cache/save@v5
-        if: ${{ !cancelled() && github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true' }}
+        if: ${{ !cancelled() && github.event_name == 'push' && !startsWith(github.ref, 'refs/heads/try/') && steps.cache.outputs.cache-hit != 'true' }}
         with:
           path: |
             ~/.cargo/registry/index
@@ -278,6 +280,7 @@ jobs:
   # other job runs on Linux.
   build-system-tests-macos:
     name: build-system-tests (macOS)
+    if: ${{ !startsWith(github.ref, 'refs/heads/try/') }}
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -310,7 +313,7 @@ jobs:
         run: python3 scripts/test_signature_publication.py
 
       - uses: actions/cache/save@v5
-        if: ${{ !cancelled() && github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true' }}
+        if: ${{ !cancelled() && github.event_name == 'push' && !startsWith(github.ref, 'refs/heads/try/') && steps.cache.outputs.cache-hit != 'true' }}
         with:
           path: |
             ~/.cargo/registry/index
@@ -366,14 +369,15 @@ jobs:
         run: python3 -m unittest discover -s scripts -p test_check_modes_gate.py
 
       # Every lowering function a change adds or rewrites states its cost.
-      # The base is the pull request's, or the trunk commit before the push;
-      # the checkout has neither, so it is fetched first.
+      # The base is the pull request's, or the commit before the push. A new
+      # `try/` branch has none before it: its base is the branch it goes onto.
+      # The checkout has none of them, so the base is fetched first.
       - name: Check cost notes of changed lowering functions
         env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ github.event.pull_request.base.sha || (startsWith(github.ref, 'refs/heads/try/') && 'compiler-next') || github.event.before }}
         run: |
           git fetch --no-tags --depth=1 origin "$BASE"
-          python3 scripts/check_lowering_cost_docs.py --self-test --base "$BASE"
+          python3 scripts/check_lowering_cost_docs.py --self-test --base FETCH_HEAD
 
       # The count of transition calls is read by every slice of T6x: the
       # script must find the lowering's files and count their calls.
@@ -413,7 +417,7 @@ jobs:
         run: cargo test --locked --no-run --manifest-path compiler-rust/Cargo.toml
 
       - uses: actions/cache/save@v5
-        if: ${{ github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true' }}
+        if: ${{ github.event_name == 'push' && !startsWith(github.ref, 'refs/heads/try/') && steps.cache.outputs.cache-hit != 'true' }}
         with:
           path: |
             ~/.cargo/registry/index
@@ -496,6 +500,13 @@ jobs:
         run: |
           python3 scripts/test_tc_coverage.py
           python3 scripts/tc_coverage.py --rescript rewatch/target/release/rescript
+
+      # The log has what to commit: `git apply` takes it.
+      - name: Print the checker coverage to record
+        if: always()
+        run: |
+          python3 scripts/tc_coverage.py --rescript rewatch/target/release/rescript --write > /dev/null
+          git diff -- compiler-rust/tc_coverage.txt compiler-rust/tc_coverage_units.txt
 
   # Fingerprint, item digests and encoded bytes computed from the frozen
   # shared graph must equal those of the portable form, unit by unit.

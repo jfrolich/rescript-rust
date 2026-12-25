@@ -13,11 +13,13 @@ pub(crate) mod steps;
 pub enum Declined {
     /// More than 65,535 parameters, or arguments of one constructor.
     Arity,
-    /// An expression that stands alone, `let rec`, a default, a sequence, an
-    /// annotation in an expression. (R5b-1)
+    /// An expression that stands alone, a default, a sequence. (R5b-1)
     Expression,
     /// `{a, ...R.t as rest}`, a record pattern that binds the rest.
     RecordRest,
+    /// The value of a polymorphic field that would be typed again too often
+    /// (`walk::record::Repeats`).
+    RepeatedField,
     /// A label, at a parameter or in a call, and a partial application. (R5b-3)
     Labels,
     /// JSX, and a component. (R5b-3)

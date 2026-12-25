@@ -74,13 +74,33 @@ pub struct RecordInlinedTag {
     pub num_nonconst: i32,
     /// `(name, optional)` per field.
     pub fields: Vec<(String, bool)>,
-    /// Field count of the record type when `fields` lists only some of them;
-    /// `None` when `fields` is complete.
-    pub logical_field_count: Option<usize>,
     /// Whether the block may be mutated.
     pub mutable_flag: MutableFlag,
     /// How the constructor's block is represented at runtime.
     pub runtime: Box<crate::types::VariantBlock>,
+}
+
+/// Where the fields of a block stand that holds only some fields of its
+/// record type, an immutable one. A term names a field by a position in a type:
+/// ask [`TagInfo::field_at`] for the element, do not index the block with it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SparseFields {
+    /// The number of fields of the record type.
+    pub count: usize,
+    /// The position in the type of each element of the block, ascending.
+    pub positions: Vec<u32>,
+}
+
+/// What a block holds for a field that a term names, see [`TagInfo::field_at`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldAt {
+    /// The element of the block at this index.
+    Written(usize),
+    /// Nothing: a field of the type that is not written, `undefined`. OCaml's
+    /// block has `None` there.
+    NotWritten,
+    /// No such field. The reader keeps the term as it is.
+    Missing,
 }
 
 /// [`TagInfo::Record`] payload.
@@ -88,9 +108,9 @@ pub struct RecordInlinedTag {
 pub struct RecordTag {
     /// `(name, optional)` per field.
     pub fields: Vec<(String, bool)>,
-    /// Field count of the record type when `fields` lists only some of them;
-    /// `None` when `fields` is complete.
-    pub logical_field_count: Option<usize>,
+    /// Where `fields` stand in the record type when they are only some of its
+    /// fields; `None` when `fields` is complete.
+    pub sparse: Option<SparseFields>,
     /// Whether the block may be mutated.
     pub mutable_flag: MutableFlag,
     /// `RecordArray`: the fields are the elements of a JavaScript array.
@@ -128,7 +148,7 @@ impl TagInfo {
     pub fn ref_tag() -> Self {
         TagInfo::Record(Box::new(RecordTag {
             fields: vec![("contents".to_string(), false)],
-            logical_field_count: None,
+            sparse: None,
             mutable_flag: MutableFlag::Mutable,
             array: false,
         }))
@@ -166,34 +186,87 @@ impl TagInfo {
     pub fn record(fields: Vec<(String, bool)>, mutable_flag: MutableFlag) -> Self {
         TagInfo::Record(Box::new(RecordTag {
             fields,
-            logical_field_count: None,
+            sparse: None,
             mutable_flag,
             array: false,
         }))
     }
 
-    /// Whether the block holds only some fields of its record type; the
-    /// others are `undefined`. O(1).
-    pub fn is_sparse(&self) -> bool {
+    /// Which fields a block holds that has only some fields of its record
+    /// type; `None` for any other block. O(1).
+    pub fn sparse(&self) -> Option<&SparseFields> {
         match self {
-            TagInfo::Record(r) => r.logical_field_count.is_some(),
-            TagInfo::RecordInlined(r) => r.logical_field_count.is_some(),
-            _ => false,
+            TagInfo::Record(r) => r.sparse.as_ref(),
+            _ => None,
         }
     }
 
-    /// Whether `index` is the position of a field in the record type of a
-    /// sparse block. O(1).
-    pub fn is_sparse_at(&self, index: i32) -> bool {
-        matches!(self, TagInfo::Record(record)
-            if record.logical_field_count.is_some_and(|count| usize::try_from(index).is_ok_and(|index| index < count)))
+    /// What a block of `len` elements with this tag holds for the field `name`
+    /// at `position` of the type a term reads or writes it through. The one
+    /// place that knows how the elements of a block stand to such a field.
+    ///
+    /// The type can be another one than the block's: a coercion (`:>`) to a
+    /// type with the fields in another order moves nothing. JavaScript finds
+    /// the field by its name, so a name decides, and the position only says
+    /// where to look first. OCaml goes by position alone (THREE_TREES 11.4,
+    /// "accepted departures", 8). A term without a name, as after a cast to a
+    /// tuple, has only the position. A coercion keeps the names, optional
+    /// marks and `@as` names of the fields and adds none
+    /// (record_coercion.ml:15-58), so it always finds a written field.
+    ///
+    /// The inline record of a constructor goes by position, as in OCaml: a
+    /// `switch` that is not decided here has arms for other constructors, whose
+    /// fields can have the same names at other positions, and a term does not
+    /// say which constructor it is for (js_pass_flatten_and_mark_dead.ml:297-317).
+    ///
+    /// Cost: one compare of names, and for a sparse record O(log of its
+    /// elements). Only when the field at the position has another name, or is
+    /// not written, one compare per element of the block: the reads of one
+    /// block can cost its size each.
+    pub fn field_at(&self, position: i32, name: Option<&str>, len: usize) -> FieldAt {
+        let at = self.element_at(position, len);
+        let (Some(name), TagInfo::Record(record)) = (name, self) else { return at };
+        let fields = &record.fields;
+        if let FieldAt::Written(element) = at
+            && fields.get(element).is_some_and(|(field, _)| field == name)
+        {
+            return at;
+        }
+        if let Some(element) = fields.iter().position(|(field, _)| field == name) {
+            return FieldAt::Written(element);
+        }
+        // Only through a cast to another record type, unless the record is
+        // sparse. The reader keeps the read, which gives `undefined`.
+        if record.sparse.is_none() || at == FieldAt::Missing {
+            return FieldAt::Missing;
+        }
+        FieldAt::NotWritten
+    }
+
+    /// [`TagInfo::field_at`] for the position alone.
+    fn element_at(&self, position: i32, len: usize) -> FieldAt {
+        let Ok(at) = u32::try_from(position) else { return FieldAt::Missing };
+        match self.sparse() {
+            None if (at as usize) < len => FieldAt::Written(at as usize),
+            None => FieldAt::Missing,
+            Some(sparse) => match sparse.positions.binary_search(&at) {
+                Ok(element) => FieldAt::Written(element),
+                Err(_) if (at as usize) < sparse.count => FieldAt::NotWritten,
+                Err(_) => FieldAt::Missing,
+            },
+        }
+    }
+
+    /// The position in the block's own type of the element `element`. O(1).
+    pub fn position_of(&self, element: usize) -> i32 {
+        self.sparse().map_or(element, |sparse| sparse.positions[element] as usize) as i32
     }
 
     /// Number of fields visible to OCaml-shape optimization decisions.
     pub fn logical_field_count(&self) -> usize {
         match self {
-            TagInfo::Record(r) => r.logical_field_count.unwrap_or(r.fields.len()),
-            TagInfo::RecordInlined(r) => r.logical_field_count.unwrap_or(r.fields.len()),
+            TagInfo::Record(r) => r.sparse.as_ref().map_or(r.fields.len(), |sparse| sparse.count),
+            TagInfo::RecordInlined(r) => r.fields.len(),
             _ => 0,
         }
     }
@@ -227,6 +300,50 @@ mod tests {
 
         let tuple = TagInfo::tuple();
         assert!(matches!(tuple, TagInfo::Tuple));
+    }
+
+    #[test]
+    fn a_field_is_found_by_its_position_in_the_type() {
+        use FieldAt::{Missing, NotWritten, Written};
+        let mut tag = TagInfo::record(vec![("b".into(), false), ("d".into(), false)], MutableFlag::Immutable);
+        let at = |tag: &TagInfo| [-1, 0, 1, 2, 3, 4, 5].map(|position| tag.field_at(position, None, 2));
+        assert_eq!(at(&tag), [Missing, Written(0), Written(1), Missing, Missing, Missing, Missing]);
+        let TagInfo::Record(record) = &mut tag else { unreachable!() };
+        record.sparse = Some(SparseFields { count: 5, positions: vec![1, 3] });
+        assert_eq!(at(&tag), [Missing, NotWritten, Written(0), NotWritten, Written(1), NotWritten, Missing]);
+        assert_eq!(tag.logical_field_count(), 5);
+        assert_eq!([0, 1].map(|element| tag.position_of(element)), [1, 3]);
+    }
+
+    /// The field `b` stands at 0 and `d` at 1 of the block. A type that a value
+    /// was coerced to has them elsewhere.
+    #[test]
+    fn a_name_decides_which_field_a_term_means() {
+        use FieldAt::{Missing, NotWritten, Written};
+        let fields = || vec![("b".to_string(), false), ("d".to_string(), false)];
+        let at = |tag: &TagInfo, position, name| tag.field_at(position, Some(name), 2);
+        let mut tag = TagInfo::record(fields(), MutableFlag::Immutable);
+        for position in [-1, 0, 1, 7] {
+            assert_eq!([at(&tag, position, "b"), at(&tag, position, "d")], [Written(0), Written(1)]);
+            assert_eq!(at(&tag, position, "a"), Missing);
+        }
+        let TagInfo::Record(record) = &mut tag else { unreachable!() };
+        record.sparse = Some(SparseFields { count: 5, positions: vec![1, 3] });
+        for position in 0..5 {
+            assert_eq!([at(&tag, position, "b"), at(&tag, position, "d")], [Written(0), Written(1)]);
+            assert_eq!(at(&tag, position, "a"), NotWritten);
+        }
+        assert_eq!(at(&tag, 5, "a"), Missing);
+        // An inline record: the position, whatever the name.
+        let TagInfo::Constructor(constructor) = TagInfo::constructor("C", 2) else { unreachable!() };
+        let tag = TagInfo::RecordInlined(Box::new(RecordInlinedTag {
+            name: "C".into(),
+            num_nonconst: 2,
+            fields: fields(),
+            mutable_flag: MutableFlag::Immutable,
+            runtime: Box::new(crate::types::VariantBlock::Tagged(*constructor.runtime)),
+        }));
+        assert_eq!([at(&tag, 0, "d"), at(&tag, 0, "a"), at(&tag, 2, "b")], [Written(0), Written(0), Missing]);
     }
 
     #[test]

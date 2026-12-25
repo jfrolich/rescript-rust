@@ -54,7 +54,7 @@ pub(super) enum Item<'a> {
     /// A group, and whether it is recursive.
     Types(bool, &'a [TypeDeclaration]),
     /// A `let` that is not recursive.
-    Values(&'a [ValueBinding]),
+    Values(RecFlag, &'a [ValueBinding]),
     /// An external the resolver leaves as written, or a value of an interface,
     /// and the location of the item (`val_loc`).
     Declared(&'a ValueDescription, u32),
@@ -99,11 +99,10 @@ impl<'a> Items<'a> {
                     return Item::Types(types.0 == RecFlag::Recursive, &types.1);
                 }
                 StructureItemDesc::Pstr_attribute(attribute) => return floating(arena, attribute),
-                StructureItemDesc::Pstr_value((RecFlag::Nonrecursive, bindings)) => {
-                    return Item::Values(arena.vb_list(*bindings));
+                StructureItemDesc::Pstr_value((recursive, bindings)) => {
+                    return Item::Values(*recursive, arena.vb_list(*bindings));
                 }
-                StructureItemDesc::Pstr_eval(_)
-                | StructureItemDesc::Pstr_value((RecFlag::Recursive, _)) => Declined::Expression,
+                StructureItemDesc::Pstr_eval(_) => Declined::Expression,
                 StructureItemDesc::Pstr_primitive(value) => {
                     return value_item(arena, value, items[at].pstr_loc.0);
                 }
@@ -208,7 +207,7 @@ pub fn scan_unit(unit: &Unit<'_>) -> Result<(), Declined> {
         super::steps::tick();
         match unit.items.item(unit.arena, at) {
             Item::Types(_, declarations) => scan_group(unit.arena, declarations)?,
-            Item::Values(_) | Item::Declared(..) | Item::Nothing => {}
+            Item::Values(..) | Item::Declared(..) | Item::Nothing => {}
             Item::Declined(reason) => return Err(reason),
         }
     }
@@ -480,6 +479,7 @@ impl Worker {
             generation: 0,
             publisher: Publisher::default(),
         };
+        worker.w.reset();
         worker.scopes.enter();
         let Worker {
             c,
@@ -588,7 +588,7 @@ impl Worker {
                         first,
                     });
                 }
-                Item::Values(bindings) => {
+                Item::Values(recursive, bindings) => {
                     self.w.rows.begin(unit.arena);
                     let Worker {
                         c,
@@ -605,7 +605,7 @@ impl Worker {
                         st,
                         units: source,
                     };
-                    Walker { annot, decls, w }.value_item(bindings)?;
+                    Walker { annot, decls, w }.value_item(recursive, bindings)?;
                     self.values.push(self.w.exports.len() as u32);
                 }
                 Item::Declared(value, loc) => {

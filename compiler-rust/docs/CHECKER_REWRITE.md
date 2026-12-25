@@ -14801,8 +14801,13 @@ its families to those above it. Whole units, and their share of the lines:
     ```
 86. **Expansive or not** (2036-2170) is one bit of `Typed`, joined as children answer,
     and no second walk. **`Rec_check`** (compiler/ml/rec_check.ml) is a walk of
-    the bodies in OCaml, for a recursive `let` only. A body that is a function literal
-    is accepted without one. For the others it reads the syntax and the rows.
+    the bodies, for a recursive `let` only, after the expression below. A body that is a
+    function literal is accepted without one. For the others it reads the syntax and the
+    rows. OCaml keeps a map from the names of the group to one of three uses, and does to
+    it only what keeps their order; it then asks whether SOME name is used so. So the
+    greatest use over all the names is enough, one of four values, and what the contexts
+    around an expression make of a use is one byte that goes down with it. 1 step an
+    expression, no map.
 87. **Labels and constructors.** `Decls::members` has those of the unit. A member
     of another unit is translated at its first use, once a unit, from its own roots
     (10.14), into the same table. The choice is `Name_choice.disambiguate`
@@ -15074,30 +15079,32 @@ start on it and touch `walk/mod.rs` only at their own arms.
 |---|---|---|
 | which scope changes clean the memos | 8.6 question 4, 8.7 | R5b-1, decision 81 |
 | `generalize_expansive` forgets the nullary memo | 8.6, decision 10 | R5b-1 |
-| `with_passive_variants` | 8.6, decision 34 | R5b-2 (`possible`) |
+| `with_passive_variants` | 8.6, decision 34 | built: set for the call of `Walker::possible` (decision 94) |
 | schemes generalized with a member; the table of `instance env` sites, three of them without a copy in today's checker | 8.11, decisions 101 and 107 | rule: decision 83; R6c, with the scopes of instances and `add_local_type` |
 | the callers and programs of 8.14 | 8.14 | R6b |
-| the choice by expected type, warning 41 | 9.3 | R5b-2 |
+| the choice by expected type, warning 41 | 9.3 | built (decision 96); `Members::warn_ambiguous` is set by R5b-5's set of warnings |
 | paths and the choice are not replayed by the oracle | 9.3 | R5c's comparison of rows |
 | one hash a name, and its figure | 9.6, 9.7 | R5b-1 |
 | a scope for every binding construct | 9.6 question 5 | R5b-1, decision 81 |
-| shadowing of members by an open | 9.7, decision 6 | R5b-2 |
+| shadowing of members by an open | 9.7, decision 6 | built (`Walker::use_member`) |
 | `open!` is not armed | 9.7, decision 7 | R5b-5 |
 | "has an opened row" beside a binder | 10.1 | R6b |
 | `PackageDecls` | 10.2, decision 10 | R6d: a package needs module types |
-| `Unbound_value`; `Unbound_constructor`, `Unbound_label`; `Unbound_modtype` | 10.4 | R5b-1; R5b-2; R6d |
+| `Unbound_value`; `Unbound_constructor`, `Unbound_label`; `Unbound_modtype` | 10.4 | R5b-1; built in `members.rs`; R6d |
 | `WarningAttribute`, also on a type parameter; `DeprecatedType`; which warnings are on | 10.4, 10.5, 10.13, 10.19 | R5b-5; the slot in `Walk` is the skeleton's |
 | `transl_simple_type_delayed` and where its rows wait | 10.12, decision 17 | built: `AnnotState::delayed`, forced last row first (`Annot::force`) |
 | used variables held across a generalization | 10.12, decision 14 | R5b-1: nothing to add, `Annot` copies a generic one |
 | `narrow`, `widen` | 10.10 | R5b-5 for a local module, R6d for a package |
 | a type inside a module of this unit | 10.12, 10.5 | R5b-5; through an alias `AliasedLocalType`, R6d |
 | a type declared twice | 10.13 | built (10.19, decision 64); by structure, R5b-5 |
-| members of other units, by use | 10.14, 10.18 | R5b-2 |
-| constructors in scope, warning 37, the attribute of an `option`-like variant | 10.15 | R5b-2 |
+| members of other units, by use | 10.14, 10.18 | built (decision 97) |
+| constructors in scope, warning 37, the attribute of an `option`-like variant | 10.15 | in scope and marked: built (decision 98); the warning itself is given at the end of the unit: R5b-5; the attribute: R9 |
 | the predefined exceptions | 10.15 | R5b-6 |
 | structures, opens, the speed of a real unit | 10.19 | R5b-5; R5b-1 |
 | what a use asks of a value's path or primitive: the unified operators, `%raise`, `%component_identity`, `%ignore` | typecore.ml:2018-2025, 2493, 4366 | R5b-3: a byte beside the scheme, passed on in `Typed::flags` by braces, an annotation, a coercion and a local open |
-| `%makeref` with one parameter in `Rec_check` | rec_check.ml:183, 211, 265 | R5b-1, with `let rec` |
+| `%makeref` with one parameter in `Rec_check` | rec_check.ml:156-162 | built |
+| what `Rec_check` makes of each construct (`Walker::check_uses`, `is_dynamic`): a construct without an arm declines in a body of `let rec` | rec_check.ml:170-376 | the slice that builds the construct. An `@unboxed` record or constructor is its argument, not a block around it |
+| a pattern that can fail in a `let` at the top of a unit is an error, a warning anywhere else | translmod.ml:534 | nothing for the checker: the lowering refuses it by the binding's `partial`, which R5c hands on |
 | `unsafe_async` | typecore.ml:2534, 2816 | R5b-6 |
 | `%identity` suppresses warning 20 | typecore.ml:2025, 4522 | listed; no program reaches it |
 | an inline record that escapes | typecore.ml:2646 | R6e |
@@ -15127,6 +15134,46 @@ still there:
 | `WalkState::weak` | Set by an item, and no item is in an expression |
 | `named`, `pattern_group` | The group only grows |
 | `WalkState::error` | The first attempt's, which stands for the second's (4354) |
+
+**What the front end rewrites, and where the walk learns of it.** OCaml's checker gets a
+tree that `bs_builtin_ppx.ml` rewrote. Here most of it is rewritten in the tree too
+(`binary_ast/ppx.rs`; `ParseArena::get_expanded_expr` gives the result), and the walk has
+nothing to do. The rest is kept as written, for the printer and to save the copy, and
+a checker has to ask. Read off that file arm by arm, and off every call from
+`src/types` to a function about the shape of the tree. *Asked*: the same function as
+today's checker asks, never a copy of the rule.
+
+| Rewrite | OCaml | Where |
+|---|---|---|
+| a `switch` on `true` and `false` is an `if` | 210-243 | asked, `boolean_match_arms`: `Walker::enter`, `resume_if`, `type_approx`, `Rec_check` |
+| a local `let` of one record or dict pattern, also with `as`, is a `switch` | 373-400 | asked, `single_record_binding`: `Walker::enter`, `cases_of`, `Rec_check` (`is_dynamic`); `type_approx` goes to the same body. A dict pattern declines itself, R5b-6 |
+| the suffix `l` of an integer | 93-98, 147 | asked, `integer_suffix_kept`, in a pattern and an expression |
+| `let? Ok(x) = e` | 244-363 | in the tree, a `switch` with the attribute `let.unwrap`, which only the text of a clash reads (R8c) |
+| `let (a, b) = (x, y)`, and a record pattern of a module | ast_tuple_pattern_flatten.ml | in the tree: several bindings, so neither of them is a `switch` |
+| `a->f(b)` | ast_exp_apply.ml:75-208 | in the tree |
+| `@this` on a function, a braced one, an arrow type | 77-91, 148-206; ast_core_type_class_type.ml | in the tree |
+| a regular expression | 110-131 | in the tree, a constraint over `%raw`: `Raw`, R5b-6 |
+| `%raw`, `%todo`, other extensions | 132-139 | nodes of their own: `Raw`, `ExtensionItem` |
+| `await e`; whether it may stand there | 411-433 | the node stays: `Async`, R5b-6. The place is checked before the checker (`ppx/check.rs`) |
+| `module M = await List` | 401-428, 722-795 | in the tree, with its module type: `Module`, R6d |
+| `@inline let x = 1`, also in an interface | 450-470, 575-622 | in the tree, an external |
+| other externals | 446-449 | kept as written for the checker: `value_item` declines them, R6e |
+| `%%private` | 700-717 | in the tree, a module and an open |
+| `@deriving` | ast_tdcls.ml | a derived item, no syntax: `DerivedItem`, R6g |
+| `[...a, b]`, `list{...a, b}`, `dict{...}` | made by the parser in OCaml | kept; today's checker asks `ast_spread::parts`: `Dict`, R5b-6 |
+| `@react.component` on a binding | the JSX transform | kept beside the binding (`ast_jsx_component`): `Jsx`, R5b-3 |
+| a `let` whose pattern has a GADT constructor is a `switch` | typecore.ml:2675-2699, the checker's own | such a pattern declines, R6c, which adds the rule to `Walker::enter` |
+
+**Three lowerings that no test needs.** Each was left out alone, and all three at once,
+and nothing failed: a program that shows one is not known, and that there is none is
+not proved. A slice that builds a construct which hands an expected type on, or binds a
+name in a new way, tries them again.
+
+| Left out | OCaml | What hides it now |
+|---|---|---|
+| `if` without lowering the type of the first branch | decision 79, 3292-3331 | the function literal expected to have it lowers it (`Walker::commit_function`), and a `let` its own patterns |
+| `Checker::lower_args` at the callee | 2827-2829 | the same |
+| the callee not lowered after the arguments | 2842 | the same, and `lower_args` of the call around it |
 
 Open, with what is done unless decided otherwise. (1) The first wave covers
 only 4.2% of the application's lines, but gives the speed on 608 real units. R5b-5 in
@@ -15489,7 +15536,23 @@ Line numbers are compiler/ml/typecore.ml's. Nothing is built. Files: `pattern.rs
     takes the binder its row has from the first time and does not arm it; a `let` makes and arms a new one.
     In a pattern, such a field's variables are generalized after its pattern, and one that is no longer a
     variable is `Polymorphic_label` (1735).
-101. **`switch`.** As decision 82; the slots of the frame are its cases and `WalkState::cases`. Every
+
+    Such a field in such a field, d deep, is typed 2^d times by OCaml. Here a first attempt that failed inside
+    an outer first attempt is not made again (`Repeats`, `walk/record.rs`): what it reported is reported again,
+    and the second begins. An earlier failure proves the next one only when nothing the attempt read can have
+    changed: the record has no parameters, so the field's type is closed, and each value from outside that the
+    attempt used has a type without a variable that can be bound, now and when the outermost attempt began
+    (`Checker::settled`: the trail tells what was written since), and none was bound since then. Any other value is typed again, at most 64
+    times, and the reports repeated are at most 65,536 a unit; past either the unit declines
+    (`RepeatedField`), it is never refused. Steps at 5, 10 and 15 deep: 2,632, 6,757, 13,282. 6,000 generated nests, up to seven deep, have OCaml's verdict,
+    kind, place and warnings, and none declined.
+
+    An optional polymorphic field is `option<'b. t>`: no value and no pattern but `None` and a variable has
+    that type, so OCaml refuses `{h: list{}}` for `{h?: 'b. list<'b>}`.
+101. **`switch`.** Two rewrites of the front end are not in the tree, and the walk asks for them with the
+    functions today's checker asks: the cases `true` and `false` without a guard are an `if`
+    (`boolean_match_arms`; bs_builtin_ppx.ml:210-243), a local `let` of a record or dict pattern is a `switch`
+    of one case (`single_record_binding`, in `enter_let`; 373-400). The rest as decision 82; the slots of the frame are its cases and `WalkState::cases`. Every
     pattern, then every pattern against one new variable, then the annotations' waiting rows,
     then every pattern against an instance of the scrutinee, then `generalize` of every row, then a case
     at a time: scope, guard against `bool`, body. `unify_var t (newvar ())` (4872) changes no level and
