@@ -444,7 +444,7 @@ fn a_unit_of_the_new_road_is_read_without_a_conversion() {
         use CheckerChoice::{New, Old};
         [New, Old, New]
     }] {
-        let registry = ModuleRegistry::new();
+        let mut registry = ModuleRegistry::new();
         let mut units = Vec::new();
         for ((name, text), road) in texts.iter().zip(roads) {
             let file = format!("{name}.res");
