@@ -14037,44 +14037,54 @@ fn extract_module_type_from_mod_expr_inner(
 // Module Expression Type Checking
 // ============================================================================
 
-fn module_type_contains_type(env: &Env, mty: &crate::types::decl::ModuleType) -> bool {
-    match mty {
-        crate::types::decl::ModuleType::MtyIdent(path) => env
-            .lookup_modtype(path)
-            .ok()
-            .and_then(|mtd| mtd.mtd_type.as_ref())
-            .is_none_or(|mty| module_type_contains_type(env, mty)),
-        crate::types::decl::ModuleType::MtySignature(sig) => sig
-            .iter()
-            .any(|item| signature_item_contains_type(env, item)),
-        crate::types::decl::ModuleType::MtyFunctor { result, .. } => {
-            module_type_contains_type(env, result)
+/// `Mtype.contains_type` (compiler/ml/mtype.ml:229-265): whether a module of
+/// type `mty` has a type of its own, which an applicative functor would make
+/// anew at each application. An abstract or unknown module type counts.
+///
+/// Cost: one step an item, down to the first such type, and one lookup a
+/// module type name. No recursion in the module depth.
+fn module_type_contains_type(
+    env: &Env,
+    pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
+    ctx: &crate::types::context::TypeContext,
+    mty: &crate::types::decl::ModuleType,
+) -> bool {
+    use crate::types::decl::{
+        ConstructorArguments, ModuleType as DeclMty, SignatureItem as SigItem, TypeKind,
+    };
+    let mut work = vec![mty.clone()];
+    while let Some(mty) = work.pop() {
+        match mty {
+            DeclMty::MtyIdent(path) => match find_modtype_expansion(&path, env, pers_env, ctx) {
+                Some(expansion) => work.push(expansion),
+                None => return true,
+            },
+            DeclMty::MtySignature(sig) => {
+                for item in sig.iter() {
+                    match item {
+                        SigItem::SigType(_, decl, _)
+                            if decl.type_manifest.is_none()
+                                || (matches!(decl.type_kind, TypeKind::TypeAbstract)
+                                    && decl.type_private == crate::types::PrivateFlag::Private) =>
+                        {
+                            return true;
+                        }
+                        SigItem::SigTypext(_, ext, _)
+                            if matches!(ext.ext_args, ConstructorArguments::CstrRecord(_)) =>
+                        {
+                            return true;
+                        }
+                        SigItem::SigModtype(..) => return true,
+                        SigItem::SigModule(_, module, _) => work.push(module.md_type.clone()),
+                        _ => {}
+                    }
+                }
+            }
+            DeclMty::MtyFunctor { result, .. } => work.push(*result),
+            DeclMty::MtyAlias(..) => {}
         }
-        crate::types::decl::ModuleType::MtyAlias(_, _) => false,
     }
-}
-
-fn signature_item_contains_type(env: &Env, item: &crate::types::decl::SignatureItem) -> bool {
-    match item {
-        crate::types::decl::SignatureItem::SigType(_, decl, _) => {
-            decl.type_manifest.is_none()
-                || (matches!(decl.type_kind, crate::types::decl::TypeKind::TypeAbstract)
-                    && matches!(decl.type_private, crate::types::PrivateFlag::Private))
-        }
-        crate::types::decl::SignatureItem::SigModtype(_, _) => true,
-        crate::types::decl::SignatureItem::SigTypext(_, ext, _) => {
-            matches!(
-                ext.ext_args,
-                crate::types::decl::ConstructorArguments::CstrRecord(_)
-            )
-        }
-        crate::types::decl::SignatureItem::SigModule(_, md, _) => {
-            module_type_contains_type(env, &md.md_type)
-        }
-        crate::types::decl::SignatureItem::SigValue(_, _)
-        | crate::types::decl::SignatureItem::SigClass
-        | crate::types::decl::SignatureItem::SigClassType => false,
-    }
+    false
 }
 
 fn type_var_report_name(name: Option<&str>) -> String {
@@ -15098,7 +15108,12 @@ fn type_module_expr_with_alias_inner<'a>(
                     ..
                 }
             ) && tctx.applicative_functor_body_depth > 0
-                && module_type_contains_type(env, &typed_functor.mod_type)
+                && module_type_contains_type(
+                    env,
+                    &mut tctx.persistent_env,
+                    tctx.type_ctx,
+                    &typed_functor.mod_type,
+                )
             {
                 return Err(TypeModError::NotAllowedInFunctorBody { loc });
             }
@@ -15279,7 +15294,12 @@ fn type_module_expr_with_alias_inner<'a>(
                 }
             };
             if tctx.applicative_functor_body_depth > 0
-                && module_type_contains_type(env, &unpack_mty)
+                && module_type_contains_type(
+                    env,
+                    &mut tctx.persistent_env,
+                    tctx.type_ctx,
+                    &unpack_mty,
+                )
             {
                 return Err(TypeModError::NotAllowedInFunctorBody { loc });
             }
