@@ -29,6 +29,7 @@ pub mod ast_jsx_component;
 pub mod ast_payload;
 pub mod ast_raw;
 pub mod ast_todo;
+pub mod attribute_payload;
 pub mod binary_ast;
 pub mod binser;
 pub mod bir;

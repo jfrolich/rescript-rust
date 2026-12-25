@@ -11955,7 +11955,6 @@ the two judges finds a reason, and in what order, is in 10.19.
 | `Exception` | `exception E` | R6e |
 | `ExtensionItem` | `%%ext` that no ppx took: today's checker refuses it | R8c |
 | `WarningAttribute` | `warning`, `warnerror`, `ppwarning`, wherever it stands (10.19, decision 70) | R5b |
-| `IntrinsicExternal`, `ValueDeclaration` | an external the resolver leaves as written; `let x: t` in an interface | R5a-9 |
 | `Interface` | an implementation with an interface, of which every item is built | R6f |
 | `GadtConstructor` | `type t = A: t` (`pcd_res`) | R6c |
 | `PrivateRow` | `type t = private [> #a]`, `private {..}` (`is_fixed_type`) | R6b |
@@ -14227,7 +14226,7 @@ call. The numbers follow 10.17's.
 
     | Found by | Reasons | Why there |
     |---|---|---|
-    | scan, by the kind of the item | `Expression`, `Module`, `RecursiveModule`, `ModuleType`, `Open`, `Include`, `Exception`, `ExtensionItem`, `DerivedItem`, `WarningAttribute`, `IntrinsicExternal`, `FfiExternal`, `ValueDeclaration` | the tree says it |
+    | scan, by the kind of the item | `Expression`, `Module`, `RecursiveModule`, `ModuleType`, `Open`, `Include`, `Exception`, `ExtensionItem`, `DerivedItem`, `WarningAttribute`, `FfiExternal` | the tree says it |
     | scan, in a declaration | `RecordAttribute`, `DeprecatedType`, `RuntimeAnnotation`, `WarningAttribute`, `Unboxed`, `VariantRuntime`, `Arity`, `Reexport`, `PrivateRow`, `PrivateType`, `ExtensibleType` (`type t += A` is an item), `RecordSpread`, `VariantSpread`, `InlineRecord`, `GadtConstructor` | the declaration's own fields say it |
     | scan, last | `Interface` | a fact of the unit |
     | walk, in an annotation | `ObjectType`, `PolyVariantType`, `PolyType`, `PackageType`, `ExtensionType`, `WarningAttribute` | the scan would walk every annotation a second time |
@@ -14286,7 +14285,7 @@ call. The numbers follow 10.17's.
     and drops them with the answer. They are today's checker's and go with it.
 66. **Interfaces.** A `.resi` is a unit like any other: OCaml checks its groups
     with the same function (compiler/ml/typemod.ml:801). `let x: t` in one is
-    `ValueDeclaration`. An implementation that has an interface declines as
+    checked since R5a-9 (10.23). An implementation that has an interface declines as
     `Interface` when nothing else declines it, whatever its declarations say,
     because its inclusion is a part of its check (R6f). So `Ok` says that every
     item was checked.
@@ -14789,9 +14788,10 @@ its families to those above it. Whole units, and their share of the lines:
 85. **Undoing.** Two arms unify under a speculation: a field of polymorphic type is
     typed again without its type when it is expansive and the first
     attempt fails (4327-4357), and `for..of` falls back to an array (3440-3468). The
-    frame holds the token. The second attempt takes back types only
-    (`Btype.backtrack`, 4344): the warnings, the armed checks and the uses of the first
-    stay. Only the second accepts this program:
+    frame holds the token. The second attempt takes back what was written to a node
+    of a type (`Btype.backtrack`, 4344) and nothing else: "What an undone attempt
+    leaves", below the decisions, has the list. The warnings, the armed checks and the
+    uses of the first stay, as in OCaml. Only the second accepts this program:
 
     ```rescript
     type t<'a> = list<'b> constraint 'a = array<'b>
@@ -14883,7 +14883,10 @@ its families to those above it. Whole units, and their share of the lines:
     (R5b-3), `Exhaustiveness` (R5b-4), `Template`, `Dict`, `Async`, `Loop`,
     `Raw`, `Try` (R5b-6), `VariantExpression`, `ObjectExpression`, `Coercion`
     (R6b), `Newtype` (R6c), `Pack` (R6d). `Expression` is what is
-    left of R5b-1; `ForeignValue` is gone, a value of another unit being checked. A slice deletes its own; R5b-2 and R5b-3 add one for a GADT
+    left of R5b-1. `ForeignValue` is gone: a value of another unit is checked. That
+    let through every construct that asks a value for its path or its primitive, not
+    its type; they are rows of the table of what is owed, and until one is built its
+    use declines. A slice deletes its own; R5b-2 and R5b-3 add one for a GADT
     pattern and for a unified operator where they meet them.
 92. **A refused unit leaves the worker as it was.** `WalkState::reset` names every
     field; it cuts frames, values, rows, pool and lists to zero. On `Err` the loop
@@ -14992,6 +14995,22 @@ Three rows are above twice their estimate, and were profiled:
 
 Patterns took 361 before R5b-2 and take 692 since, on units that have only variables.
 
+*Decided on these figures.*
+
+- One string a text in the parser's arena is a candidate for after R8c, not before. It
+  is worth at most about 230 x 1.2 = 280 instructions a line of the application, less
+  the hash the parser would pay. The parser gives each occurrence its own `StrIdx`
+  on purpose, and both checkers and the `.ast` read it.
+- The price of a frame is not accepted as final. Constructs come first. When the
+  first units of the application are the meter's sources, one pass over the loop tries,
+  with a count for each: (a) a child that is an identifier or a constant typed where it
+  is asked for, without `next`, `enter` and `resume`; (b) the request handed over
+  by value, or only its node kept; (c) `Result<Flow, Stop>` in a register, the
+  error being in `WalkState` already; (d) the kinds of frame that can keep in
+  `Frame::state` the index for which `resume` reads the expression again. What the
+  meter confirms stays, what it does not is written here.
+- The nodes of a type are counted in the application's units before the copy is tuned.
+
 *Links* (`Graph::compress`): none comes from `Walker::lower` or `Walker::result`. 1.29
 links are made a line, all by unification: 0.86 when `Checker::bind_leaf` binds a
 variable, 0.29 between two equal types without parameters (`int` with `int`,
@@ -15068,7 +15087,7 @@ start on it and touch `walk/mod.rs` only at their own arms.
 | `PackageDecls` | 10.2, decision 10 | R6d: a package needs module types |
 | `Unbound_value`; `Unbound_constructor`, `Unbound_label`; `Unbound_modtype` | 10.4 | R5b-1; R5b-2; R6d |
 | `WarningAttribute`, also on a type parameter; `DeprecatedType`; which warnings are on | 10.4, 10.5, 10.13, 10.19 | R5b-5; the slot in `Walk` is the skeleton's |
-| `transl_simple_type_delayed` and where its rows wait | 10.12, decision 17 | R5b-1: a run of `WalkState::delayed` a call, forced in order (`pattern_force`) |
+| `transl_simple_type_delayed` and where its rows wait | 10.12, decision 17 | built: `AnnotState::delayed`, forced last row first (`Annot::force`) |
 | used variables held across a generalization | 10.12, decision 14 | R5b-1: nothing to add, `Annot` copies a generic one |
 | `narrow`, `widen` | 10.10 | R5b-5 for a local module, R6d for a package |
 | a type inside a module of this unit | 10.12, 10.5 | R5b-5; through an alias `AliasedLocalType`, R6d |
@@ -15077,6 +15096,37 @@ start on it and touch `walk/mod.rs` only at their own arms.
 | constructors in scope, warning 37, the attribute of an `option`-like variant | 10.15 | R5b-2 |
 | the predefined exceptions | 10.15 | R5b-6 |
 | structures, opens, the speed of a real unit | 10.19 | R5b-5; R5b-1 |
+| what a use asks of a value's path or primitive: the unified operators, `%raise`, `%component_identity`, `%ignore` | typecore.ml:2018-2025, 2493, 4366 | R5b-3: a byte beside the scheme, passed on in `Typed::flags` by braces, an annotation, a coercion and a local open |
+| `%makeref` with one parameter in `Rec_check` | rec_check.ml:183, 211, 265 | R5b-1, with `let rec` |
+| `unsafe_async` | typecore.ml:2534, 2816 | R5b-6 |
+| `%identity` suppresses warning 20 | typecore.ml:2025, 4522 | listed; no program reaches it |
+| an inline record that escapes | typecore.ml:2646 | R6e |
+
+**What an undone attempt leaves.** `Checker::restore` puts back what was written to a
+node, and forgets the memorized expansions when something was. No pool is cut: a node
+made in the attempt stays, as it was made. Everything else the attempt wrote is
+still there:
+
+| Written | Why it is right after the attempt |
+|---|---|
+| `Scheme::template`, `WalkState::templates` | It was not: the nodes a template does not copy are the attempt's. No template is captured while a speculation is open; `Graph::capture` asserts it |
+| `Scheme::template` as `COPIED` | Says that there was a use, not what it found |
+| schemes of values of other units | Made of new nodes, all generic, filled without the trail; no node of the unit is in one |
+| `ForeignTypes`: types, spellings, members | The same; the template of a manifest is of generic nodes only |
+| expansions kept in a node, for a name, for a node (`Memo`) | Forgotten by `restore`, as by `backtrack` (btype.ml:779); with nothing written there is nothing to forget |
+| visit marks, forwarding rows, pairs | Dated by a generation that only grows, or cleared by who uses them |
+| `Extras` | Rows are added and never changed |
+| sets of GADT instances | Not put back in OCaml either: references of the environment (env.ml), not logged |
+| named type variables (`TypeVars::declared`) | OCaml keeps them too: the table of typetexp.ml:209 is no part of a type. The node is the same, its binding undone |
+| `AnnotState::delayed` | Empty: the patterns that filled it forced it, before their bodies |
+| `Scopes::armed`, marks of use, warnings | Stay in OCaml (decision 100) |
+| the matched type of `WalkState::delayed` | It was not: a type without variables was kept itself, and undone it has variables again. It is copied now, as `Subst.for_saving` does (4908) |
+| `Pats`, `cases` | The rows of the first attempt stay for its delayed checks. OCaml's patterns are undone with the types too |
+| `Rows` | A row is written when its node is left, so the second attempt writes each again |
+| `variables`, `frames`, `values`, scopes | Given back by the frames of the attempt, which all ended |
+| `WalkState::weak` | Set by an item, and no item is in an expression |
+| `named`, `pattern_group` | The group only grows |
+| `WalkState::error` | The first attempt's, which stands for the second's (4354) |
 
 Open, with what is done unless decided otherwise. (1) The first wave covers
 only 4.2% of the application's lines, but gives the speed on 608 real units. R5b-5 in
@@ -15287,20 +15337,23 @@ answers; real units decline such a type until R6e. Tags: R6b. Exceptions: R5b-6.
     time, with the expected type, so `n` operands nested to the right cost 2^n.
     Here it is typed once and unified. Only when that is a clash is it
     typed again, to find the place OCaml reports.
-108. **`ignore`** with one plain argument is a call but for warning 5: when the
-    argument's type is a variable, a delayed check looks again at the end.
+108. **`ignore`** with one plain argument is a call but for warning 5, which is an
+    error by default (bsc_warnings.ml:49) and so part of the verdict:
+    `let f = x => {let u = ignore(x); x(1)}` is refused. When the argument's type is a
+    variable, a delayed check looks again at the end.
 109. **JSX** needs one rule: after the arguments, an unboxed record as the
     props is `Jsx_unboxed_props` (2523). The parser made calls and records of the
     rest.
 
-*Built:* 102 to 106, but for `%component_identity`. The function side of labels
-is R5b-1's.
+*Built:* 102 to 106, `%component_identity` and `%raise` (2119-2129), whose call is as
+expansive as its arguments. The function side of labels is R5b-1's.
 
-A call of a unified operator, `%raise`, `%ignore`, `%component_identity` or
-`Primitive_promise.unsafe_async` declines (`Declined::CalleeRule`) until its rule
+A call of a unified operator, `%ignore` or `Primitive_promise.unsafe_async`
+declines (`Declined::CalleeRule`) until its rule
 is built: the type it is declared with accepts what OCaml refuses
 (`true + false`). Which rule a value has is a byte beside its scheme, written at
-its first use, and eight bits of the answer for the callee, which braces pass on
+the declaration of an external of the unit and at the first use of a value of
+another one, and eight bits of the answer for the callee, which braces pass on
 (`walk/rules.rs`).
 
 OCaml was asked for each; `f` gets its type from the first call.
@@ -15914,3 +15967,171 @@ A use of a tag at a type of n tags searches n rows, a read of an object of n fie
 - *A tag excluded after the match, elsewhere (148).* `r = {contents: []}`; `g = x => {Array.push(r.contents, x); switch x {| #a => 1 | #b => 2}}`; a LATER function pushes a `[#a]`: refused at
   `#b` in `g`. With `[#a | #b]`: accepted. The same between two functions inside one.
 - *`t#row`* in a value of the unit, below a type, in a submodule with and without a signature, with an interface.
+
+### 10.23 R5a-9 as built: publication
+
+`src/tc/publication.rs` turns a unit checked to its end into a `Segment`
+(`Checked::publish`). It runs under `new` and `both`, in the worker that checked
+the unit, before the worker forgets it.
+
+| Part | Where | What it reads |
+|---|---|---|
+| the types | `Publisher::{node, fill}`, a queue | the worker's graph, from the roots of the declarations only |
+| the rows | `segment_writer::Writer`, shared with `bridge/from_old.rs` | text, rows, nodes; neither checker |
+| the payload of an attribute | `crate::attribute_payload::read`, shared with `src/types` | the parse tree |
+| locations and attributes | `Out::{loc, attributes}` | the parse tree, by the member's index |
+| the path of a type index | `Publisher::path` | the declaration's binder, the predefined table, or `ForeignTypes` |
+
+Decisions:
+
+102. **One writer, one reader.** The string table, the export tables, the roots
+    of a declaration and the row of a payload are written by one piece of code
+    for both producers, and a payload is read from the tree by one function for
+    both checkers. `Writer` keeps its own bytes: a payload's text lives no
+    longer than the attribute it is read from.
+103. **The graph of a publication is new for each unit**, not kept and emptied as
+    10.20 said: `publish` takes it by value and its pools become the segment's.
+    It holds what the exported declarations reach. `Publisher` keeps the
+    scratch.
+104. **Where another unit declares a type** (`Places`) is made once a worker and
+    unit, 1 step an item of its signatures, when a published type first names a
+    type of it. The export tables lead from a module to its types and not back.
+    A path is written without the positions of its modules (`prefix_idents`,
+    compiler/ml/env.ml:1506-1547): two paths are the same without them
+    (`Path.same`), and only the lowering of a value's path reads one.
+105. **A stamp says that two identifiers are the same or not**, and nothing more.
+    The items and members of a unit count from 1,000; the predefined types have
+    the stamps of `Predef`, by which `option` is known. The canonical text
+    prints no stamp.
+106. **Of the values of one name the last is published** (`simplify_signature`,
+    compiler/ml/typemod.ml:684-697), in an interface as in an implementation.
+    The variables of a `let`, externals and values of an interface are binders
+    of one list (`WalkState::exports`), so a later `let` finds an external, and
+    `Worker::values` says where each item ends in it. An external's arity is
+    computed once, where it is checked (`walk/value.rs`), and kept in
+    `WalkState::arities`.
+107. **`@deprecated` on an external or on a value of an interface is no reason to
+    decline**, against 10.20: it is read where the value is used
+    (`check_deprecated`, compiler/ml/typetexp.ml:105). An expression that uses a
+    deprecated value, of the unit or of another one, or a value of a deprecated
+    module, declines as `WarningAttribute`: `Scopes::use_found` records the
+    warning, but nothing reports it. R5b-5 brings the reporter and removes this.
+108. **The canonical text of the new segment is compared whole** under `both`:
+    with the printed signature, attributes and layouts, but for the positions in
+    paths (`without_positions`): today's checker has one when a path came by a
+    signature and none when it came by a lookup. The locations of rows are in no
+    canonical text and are not compared.
+
+`IntrinsicExternal` and `ValueDeclaration` are no reasons any more. With the
+values of other units 74 units are checked to the end (runtime 17 of 158,
+`tests/tests` 57 of 925); no unit that was checked declines, and under
+`both` both corpora build without a difference. Of 5,000 generated units with
+values 734 are published, of 3,000 with records, patterns and `switch` 857, each with
+today's text.
+
+### 10.24 R5c as designed: the driver takes the new road
+
+Replaces 6.8. Decisions are numbered from 160. Nothing here is built, and no
+figure is measured.
+
+**The fork.** `driver::type_structure_two_modes` offers the unit to the new checker
+before it makes a type context. What `check` returns there, `((Structure, Env), Env)` or
+the same of a `Signature`, is all that the rest of the compile is given:
+
+```text
+offer_unit_to_checker
+  Ok under New       check_unit -> publish -> bridge::rows -> typed ─┐
+  Declined, Error,                                                   ├─> finish(type_ctx, tctx, typed, ..)
+  Old, Both          type_check! as today ───────────────────> typed ┘
+```
+
+160. **The bridge gives the value `check` gives**, and `finish` is one for both. On the new
+    road `finish` skips what the new checker has done itself: `check_js_names`,
+    `check_nongen_schemes`, the usage checks, and freezing the signature.
+161. **The worker holds the unit until its rows are read.** `bridge::units::check_unit`
+    gets a continuation with the `Checked` and the `Segment`. It ends before
+    `finish` starts, so no worker is borrowed while a unit is lowered.
+162. **No trace of a unit that declines.** Until `Ok` the checker writes to its worker and
+    to an environment and a type context of its own, which are dropped. The attempt's
+    `AttemptOutput`, `TypeCheckContext` and counters are made after the answer. The
+    bridge has no way to decline: what it cannot turn into a tree is asked before
+    `publish`. Those are, until their steps: a unit with a row in
+    `Scopes::warnings` (step C), and one whose output needs every type (below).
+163. **A segment is the publication.** Its old form (`to_old`) is what the registry
+    is given, through today's constructor of `PortablePersStruct`; so the
+    fingerprint, the hashes by item and `published_digest` are the same functions over
+    the same graph as today, and a build rebuilds the same units (step E tests it).
+    `World::unit_slot` has a place for each form: the new checker fills both,
+    and a reader on either road converts nothing. A unit of the old road is
+    converted by its first reader of the new one, as now.
+
+**What the lowering reads.** Found by reading `raw_lambda/{convert,matching,typeopt}.rs`.
+Everything else in a typed node is `TypeExprRef::null()`.
+
+| Reader | Reads | Of which node |
+|---|---|---|
+| `return_unit` of a function | whether the type is `unit`, expanded | the body |
+| `function_takes_one_unit_arg` | the arrow, expanded, and its one parameter | a function of one parameter that binds nothing |
+| a primitive as a value; its application | the type of the identifier, its declared type (`val_type`), that of the first argument | an identifier that is an external |
+| `get_function_arity_from_type` | the arity of the arrow | the callee of a partial application |
+| `construct_of` | whether the payload can be `undefined` | the argument of a constructor of one argument |
+| `matching.rs`, option and untagged tests | the same; the row of a polymorphic variant | patterns |
+| `ConstructorDescription`, `LabelDescription` | kind, position, layout, attributes, optional; no type | constructors, labels, record patterns |
+| coercion to the inferred signature | names and kinds of the items | the unit |
+| gentype, `-dtypedtree`, `typed_trees` | every type | all: the unit takes the old road when asked for one |
+
+*Environment.* The lowering asks an `Env` for two things: the declaration of a type path
+(expansion, layouts, `value_shape`) and where a module path leads.
+
+164. **One environment for all nodes of a unit.** Scopes are over: a path holds an identifier
+    or a unit, never a name to look up. So it is the initial environment, plus the types of
+    the unit, each under its identifier. `exp_env` is the same `EnvRef` everywhere.
+    From R5b-5 on the modules of the unit go in too.
+165. **The units asked.** `loaded_units` decides what an incremental build
+    rebuilds. The units the checker resolved (`Scopes::units`, in order) are loaded in the
+    environment of `finish` as well, and nothing else is.
+    `unit_reads`, which every `rescript` build collects, needs no old type: it is a set of
+    paths in other units, those of values, members and constructors in `Rows` and those of
+    the types that the types of the rows reach. The bridge makes it from the unit's
+    graph, 1 step a node with a mark by node. Not from all of `ForeignTypes`: that also has
+    what manifests name, and a build would rebuild more units than today's.
+
+**From rows to the tree** (`bridge/rows.rs`).
+
+166. **The items in their order; in an item a stack.** A frame opens a node's children and
+    closes with their indices. The rows are not read by index order: a rewrite of the parser
+    puts new nodes after the one that holds them. No recursion, 1 step a node and 1 a child.
+    Syntax (constants, labels, attributes, locations) comes from the parse tree by the
+    node's index, facts from `Rows`: `resolved`, `call_args`, partiality.
+167. **Identifiers.** An exported item has the identifier of the publication, so that types,
+    signature and tree name one thing. Other binders are numbered after those in the order
+    they were bound. By `Binder`, in a dense table. The name JavaScript gives to the second of two
+    equal names depends on the order only.
+168. **A type is converted when the table above names it**, once a node of the unit's
+    graph, by a queue, into the context of `finish`. Two readers of one node get one
+    reference. A declaration comes from the publication.
+169. **A value that is not published**, because a later one has its name, is still an item of
+    `str_type`: the coercion finds positions there.
+
+**To add a construct**, its builder writes three things and no other file:
+
+1. in `bridge/rows/<family>.rs`, `open_x`, which pushes the children in the order OCaml has
+   them in the typed tree, and `close_x`, which makes the `ExpressionDesc`;
+2. the arm in `rows.rs`. The match has an arm for each kind of node and no rest; a
+   construct the checker declines is `unreachable!` with its reason;
+3. a line of the table above, when the lowering reads a type of it, and a program in the
+   list that `both` compiles.
+
+**`both`** compiles an accepted unit on each road, as `RESCRIPT_DERIVED_PATH=check` does for
+derived items, and compares the canonical signature, the warnings with place and text,
+`loaded_units` with the required modules in order, and the JavaScript with its source map. The
+output is today's.
+
+**Order of building.** A: the fork, units with types and externals and interfaces
+first, since they need no tree, then the core of R5b-1. B: JavaScript of both corpora.
+C: warnings. D: `both`. E: digest, incremental, watch. The meter gets its third row with A.
+
+**Unsure.** (1) Whether the initial environment, made once by each road, is too much of the
+60%: measured with A. (2) The types of a segment and those of the typed tree are converted
+apart, into one context; a type both name is then two nodes. The lowering compares no
+nodes by address where I read it; the JavaScript of step B is the test.

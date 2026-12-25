@@ -458,7 +458,7 @@ impl<'a> Walker<'a> {
         }
         let ty = constructor(&mut self.annot.c.g, owner, &[]);
         self.annot.c.g.nodes[ty.0 as usize].level = GENERIC;
-        self.is_subtype(loc, ty, expected)?;
+        self.is_subtype(loc, ty, expected, None)?;
         // Without a constructor it is typed like `#...t` (1866-1870).
         if run.len == 0 {
             return Err(self.refuse(ErrorKind::NotAVariantType, loc, NONE));
