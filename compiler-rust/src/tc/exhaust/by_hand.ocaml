@@ -38,6 +38,10 @@ It will remain exhaustive when constructors are added to type number.
   by_hand.res:129:3-131:3
   You forgot to handle a possible case here, for example:
   | {a: false, d: None}
+  Warning number 8
+  by_hand.res:143:3-146:3
+  You forgot to handle a possible case here, for example:
+  | (#"<some other tag>", #B)
   Warning number 11
   by_hand.res:15:5-15
   this match case is unused.
