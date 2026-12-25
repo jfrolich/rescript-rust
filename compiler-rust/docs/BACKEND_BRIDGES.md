@@ -71,7 +71,6 @@ the totals per corpus. They are not part of the ratchet.
 
 Lambda import preserves all node kinds but can return these static reasons:
 
-- `shared Lambda node`: Bir is a tree; expanding a DAG can be exponential.
 - `invalid float constant spelling`: the spelling cannot be parsed by the
   OCaml-compatible float parser. Valid spellings, including hexadecimal floats,
   infinities, NaNs and signed zero, are retained verbatim.
@@ -108,8 +107,8 @@ two sides, gets a variable for each; the second prints as the first
 
 The bridge does not run optimizations or change the emitter. No J-level
 coverage is implied by the existing Lambda-stage ratchet. Representation limits
-are explicit `Unsupported` values: shared unbounded non-leaf nodes, repeated
-binders, contradictory name/flag metadata for one legacy identity,
+are explicit `Unsupported` values: shared unbounded non-leaf nodes, an
+identifier bound twice in one place, contradictory name/flag metadata for one legacy identity,
 non-contiguous parameter runs, invalid float spelling or template
 segment counts, and a try without either handler or finaliser. Shared leaves
 and at most four-child shapes whose children are leaves are copied per edge;

@@ -24,6 +24,14 @@ pub(super) struct Plan {
     )>,
 }
 
+/// The storage of [`State::copy_source`], kept between calls.
+#[derive(Default)]
+pub(super) struct SourceCopy {
+    vars: Vec<(VarId, VarId)>,
+    labels: Vec<(u32, u32)>,
+    nodes: crate::bir::edit::CopyScratch,
+}
+
 impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// O(1): inspect cold call metadata without copying it down the walk.
     pub(super) fn call_plan(&self, call: Call) -> &Plan {
@@ -111,6 +119,61 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         std::mem::swap(&mut self.source.vars.function_params, &mut self.arena.vars.function_params);
     }
 
+    /// The variables the lowering made, in the source too: what is bound there
+    /// next has one number in both arenas. O(variables made since the last call).
+    fn align_source_variables(&mut self) {
+        while self.source.vars.len() < self.arena.vars.len() {
+            let var = VarId(self.source.vars.len() as u32);
+            self.source.new_var_id(self.arena.vars.name(var), self.arena.vars.order(var));
+            self.source.vars.flags[var.index()] = self.arena.vars.flags[var.index()];
+        }
+    }
+
+    /// The variables of the source from `first` on, in the lowering's arena, and
+    /// the tables with a row for each source node or variable. O(variables and
+    /// nodes that are new).
+    fn adopt_source(&mut self, first: usize) {
+        for i in first..self.source.vars.len() {
+            let var = VarId(i as u32);
+            let made = self.arena.new_var_id(self.source.vars.name(var), self.source.vars.order(var));
+            assert_eq!(made, var);
+            self.arena.vars.flags[i] = self.source.vars.flags[i];
+            self.arena.vars.j_origin[i] = self.source.vars.origin(var);
+        }
+        self.arena.cover_headers();
+        self.awaited_units.resize(self.arena.vars.len(), false);
+        self.invalid_module_paths.resize(self.source.nodes.len(), false);
+        self.switch_facts.resize(self.source.nodes.len(), super::switch::Facts::default());
+    }
+
+    /// The source `root` for a second place it is lowered in: a copy whose
+    /// binders and labels are its own and whose variables print as the first
+    /// ones; `root` itself when it has no child, as it binds nothing. OCaml
+    /// compiles the one tree twice, where scopes keep the two apart. One step per
+    /// node copied, and the variables made since the last copy.
+    pub(super) fn copy_source(&mut self, root: NodeId) -> NodeId {
+        if self.source.view(root).child_count() == 0 {
+            return root;
+        }
+        self.align_source_variables();
+        let first = self.source.vars.len();
+        let mut fresh = std::mem::take(&mut self.source_copy.vars);
+        self.swap_fragment_tables();
+        self.source.cover_headers();
+        let copy = self.source.copy_subtree_with_scratch(root, &[], &mut fresh, &mut self.source_copy.labels, &mut self.source_copy.nodes);
+        self.swap_fragment_tables();
+        self.source_copy.labels.clear();
+        for (new, old) in fresh.drain(..) {
+            assert_eq!(new.index(), self.idents.len());
+            self.idents.push(self.idents[old.index()]);
+            self.source.vars.order[new.index()] = self.source.vars.order(old);
+            self.source.vars.j_origin[new.index()] = self.source.vars.origin(old);
+        }
+        self.source_copy.vars = fresh;
+        self.adopt_source(first);
+        copy
+    }
+
     /// C:1377 compile_external_field_apply; reuses immutable imported templates.
     /// Cost: O(F + A + V + G + R): F template nodes imported/analysed on first use, A
     /// arguments detached, V newly synchronized/renamed variables, G newly seen globals, R
@@ -125,7 +188,9 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         args: &[NodeId],
     ) -> Result<NodeId, Unsupported> {
         use crate::bir::{bridge, engine::Engine, l::beta};
-        let first_var = self.align_source_variables();
+        // Align source identities with temporaries already allocated by J.
+        self.align_source_variables();
+        let first_var = self.source.vars.len();
         self.inline_globals.extend(self.arena.pools.j_modules[self.inline_globals.len()..].iter().map(|module| module.id));
         let mut globals = std::mem::take(&mut self.inline_globals);
         let mut foreign = std::mem::take(&mut self.inline_foreign);
@@ -191,86 +256,12 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             self.idents.push(Ident::new(old.name_atom(), self.source.vars.order(var) as i32, old.flags()));
         }
         self.inline_engine.stats.labels.clear();
-        self.adopt_source_variables(first_var);
         for &id in &self.inline_globals[self.arena.pools.j_modules.len()..] {
             self.arena.pools.j_modules.push(crate::js_ir::ModuleId { id, kind: crate::js_ir::Kind::Ml, dynamic_import: false });
             self.module_constants.push(ModuleConstants::Unread);
         }
-        self.extend_source_tables();
+        self.adopt_source(first_var);
         Ok(reduced)
-    }
-
-    /// Give the source arena the variables the lowering made since the last
-    /// call, so that both number the next one alike; its number. Cost: one
-    /// step per such variable.
-    fn align_source_variables(&mut self) -> usize {
-        while self.source.vars.len() < self.arena.vars.len() {
-            let var = VarId(self.source.vars.len() as u32);
-            self.source.new_var_id(self.arena.vars.name(var), self.arena.vars.order(var));
-            self.source.vars.flags[var.index()] = self.arena.vars.flags[var.index()];
-        }
-        self.source.vars.len()
-    }
-
-    /// The source variables from number `first` on, in the lowering's arena
-    /// too. Cost: one step per variable.
-    fn adopt_source_variables(&mut self, first: usize) {
-        for i in first..self.source.vars.len() {
-            let var = VarId(i as u32);
-            let made = self.arena.new_var_id(self.source.vars.name(var), self.source.vars.order(var));
-            assert_eq!(made, var);
-            self.arena.vars.flags[i] = self.source.vars.flags[i];
-        }
-    }
-
-    /// Rows for new source nodes, functions and variables in the tables that
-    /// have one for each. Cost: one step per new row.
-    fn extend_source_tables(&mut self) {
-        self.arena.cover_headers();
-        self.awaited_units.resize(self.arena.vars.len(), false);
-        self.invalid_module_paths.resize(self.source.nodes.len(), false);
-        self.switch_facts.resize(self.source.nodes.len(), super::switch::Facts::default());
-    }
-
-    /// Whether the source `root` binds a variable or makes a function or a
-    /// static catch. Cost: at most one step per node of `root`, on the stack
-    /// of `exits_to_pending`.
-    pub(super) fn binds(&mut self, root: NodeId) -> bool {
-        let mut work = std::mem::take(&mut self.catch_work);
-        work.push(root);
-        let mut found = false;
-        while let Some(node) = work.pop() {
-            let view = self.source.view(node);
-            found = matches!(
-                view,
-                View::Let { .. } | View::LetRec { .. } | View::Fun { .. } | View::Catch { .. }
-                    | View::Try { .. } | View::For { .. } | View::ForOf { .. } | View::ForAwaitOf { .. }
-            );
-            if found {
-                break;
-            }
-            work.extend((0..view.child_count()).map(|i| view.child_at(i)));
-        }
-        work.clear();
-        self.catch_work = work;
-        found
-    }
-
-    /// A copy of the source `root` for a place where OCaml compiles the same
-    /// lambda a second time. Its binders are variables of their own with the
-    /// identifiers of their sources, as in OCaml, so both copies print the
-    /// same names. Cost: O(nodes of `root`), all of which are lowered.
-    pub(super) fn copy_source(&mut self, root: NodeId) -> NodeId {
-        self.copy_named(|state, vars| {
-            let first_var = state.align_source_variables();
-            state.swap_fragment_tables();
-            state.source.cover_headers();
-            let copy = state.source.copy_subtree_recording(root, &[], vars, &mut Vec::new());
-            state.swap_fragment_tables();
-            state.adopt_source_variables(first_var);
-            state.extend_source_tables();
-            copy
-        })
     }
 
     /// Whether a callee with `first` parameters takes all of `args` arguments

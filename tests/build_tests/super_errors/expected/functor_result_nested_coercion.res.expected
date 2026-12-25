@@ -1,0 +1,12 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/functor_result_nested_coercion.res[0m:[2m9:33-48[0m
+
+   7 [2m│[0m   module E1 = F(A)
+   8 [2m│[0m }
+   [1;31m9[0m [2m│[0m let u = (p: D.E1.c<string>) => ([1;31mp :> D.E1.c<int>[0m)
+  10 [2m│[0m 
+
+  Type D.E1.c<string> = F(A).c<string> is not a subtype of
+    D.E1.c<int> = F(A).c<int> 
+  Type string is not a subtype of int

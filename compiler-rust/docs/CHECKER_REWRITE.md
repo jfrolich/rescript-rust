@@ -16098,15 +16098,40 @@ Decisions:
     `WalkState::arities`.
 107. **`@deprecated` on an external or on a value of an interface is no reason to
     decline**, against 10.20: it is read where the value is used
-    (`check_deprecated`, compiler/ml/typetexp.ml:105). An expression that uses a
-    deprecated value, of the unit or of another one, or a value of a deprecated
-    module, declines as `WarningAttribute`: `Scopes::use_found` records the
+    (`check_deprecated`, compiler/ml/typetexp.ml:105). A unit that uses a
+    deprecated value, of its own or of another unit, a deprecated type of another
+    unit, or anything of a deprecated module, declines as `WarningAttribute`
+    (`Worker::check_unit`): `Scopes::use_found` records the
     warning, but nothing reports it. R5b-5 brings the reporter and removes this.
-108. **The canonical text of the new segment is compared whole** under `both`:
-    with the printed signature, attributes and layouts, but for the positions in
-    paths (`without_positions`): today's checker has one when a path came by a
-    signature and none when it came by a lookup. The locations of rows are in no
-    canonical text and are not compared.
+108. **`both` compares what a reader of the segment reads**
+    (`canonical::exact_signature` of the two segments): the canonical text with the
+    printed signature, attributes and layouts; `^` before a type of the unit itself,
+    so that its `array` is not the predefined one; the export tables; the places of
+    values, types, members and attributes. Not compared, because the two may differ:
+    the position of a module in a path (today's checker has one when the path came by
+    a signature and none when it came by a lookup), the numbers of identifiers, the
+    place of a label (109a) and the digest.
+
+*Labels have no location (109a).* A label in a published type is published without
+one. Today's publication has that of the unit the label was written in, which for a type
+of another unit is a place in another source; `ForeignTypes` does not keep it. Nobody reads it: outside
+the checkers it is copied, frozen and imported (`cmi/portable_types.rs`, `types/world.rs`),
+and the readers of a label in a type (printing, gentype, docgen, reanalyze) take its name.
+Everything else `publication.rs` reads by an index of this unit is of this unit: the
+names, the variables' names and the bound variables of a foreign type are interned as it is
+translated, a type index says itself where its type is from, and all other locations and
+attributes are of the unit's own syntax.
+
+*The `@deprecated` of a `let` is published for each variable of its pattern*
+(typemod.ml:1444-1469; `WalkState::deprecated`), and no other attribute of it: the
+unit itself is not warned, every other is.
+
+*Without `-keep-locs`* (`Unit::keep_locations`; subst.ml:57-67) every place is
+`Location.none`. The runtime package is compiled so: its segment is shared, and names no
+file of the checkout it was made in.
+
+*A published node says nothing of the worker*: `MEMO_PRIVATE`, which describes the memo
+slot of a node, is taken off, as the slot is emptied.
 
 `IntrinsicExternal` and `ValueDeclaration` are no reasons any more. With the
 values of other units 74 units are checked to the end (runtime 17 of 158,
@@ -16141,8 +16166,18 @@ offer_unit_to_checker
     to an environment and a type context of its own, which are dropped. The attempt's
     `AttemptOutput`, `TypeCheckContext` and counters are made after the answer. The
     bridge has no way to decline: what it cannot turn into a tree is asked before
-    `publish`. Those are, until their steps: a unit with a row in
-    `Scopes::warnings` (step C), and one whose output needs every type (below).
+    `publish`. Those are, until their steps: a unit with any warning (step C), and
+    one whose output needs every type (below).
+
+    *Any warning* is more than a row in `Scopes::warnings` after `check_unit`. That has the
+    rows of the uses and of the delayed matches (`WarningKind::Match`, text in
+    `WalkState::found`), but no `Unused` and no `UnusedOpen`: `check_delayed` passes over
+    the binders and opens in `Scopes::armed`, and only tests call `Scopes::finish`. The fork
+    would lose the warning of an unused variable. So it needs the marks of what the unit
+    exports (117) and then `finish_entry` for each such entry, in the order armed, before it
+    asks. Without the marks every exported type would count as unused.
+    Test: one unit for each kind of warning, under `new`: the old road takes it and today's
+    text is printed once.
 163. **A segment is the publication.** Its old form (`to_old`) is what the registry
     is given, through today's constructor of `PortablePersStruct`; so the
     fingerprint, the hashes by item and `published_digest` are the same functions over
@@ -16190,9 +16225,13 @@ Everything else in a typed node is `TypeExprRef::null()`.
     Syntax (constants, labels, attributes, locations) comes from the parse tree by the
     node's index, facts from `Rows`: `resolved`, `call_args`, partiality.
 167. **Identifiers.** An exported item has the identifier of the publication, so that types,
-    signature and tree name one thing. Other binders are numbered after those in the order
-    they were bound. By `Binder`, in a dense table. The name JavaScript gives to the second of two
-    equal names depends on the order only.
+    signature and tree name one thing. The number is that of the binding: stamps rise in the
+    order of `Binder`, exported or not, and the rows of the publication take them (its
+    `FIRST_STAMP` plus the place in the signature goes). For order by stamp is seen by:
+    `Ord for Ident`, so `IdentSet` in `matching.rs` (the variables of an or-pattern become the
+    parameters of its exit) and every `BTreeSet<Ident>` of free variables;
+    `ext_ident_cmp` in `lam_compile.rs`. Numbering the exports first would turn `let x = 1; let x = 2`
+    round. A generator with shadowed names, exported and not, is part of step B.
 168. **A type is converted when the table above names it**, once a node of the unit's
     graph, by a queue, into the context of `finish`. Two readers of one node get one
     reference. A declaration comes from the publication.
@@ -16210,15 +16249,27 @@ Everything else in a typed node is `TypeExprRef::null()`.
 
 **`both`** compiles an accepted unit on each road, as `RESCRIPT_DERIVED_PATH=check` does for
 derived items, and compares the canonical signature, the warnings with place and text,
-`loaded_units` with the required modules in order, and the JavaScript with its source map. The
-output is today's.
+`loaded_units` with the required modules in order, the item reads, and the JavaScript with its
+source map. The output is today's.
+
+170. **Item reads** are compared by unit after `item_deps::resolve_reads`. One that today's road has
+    and the new one lacks fails the unit: a build would not rebuild it. One too many is counted
+    and listed; none is the aim. Tests, each a case the rule of 165 can miss: a type only an
+    annotation or a constraint names, which expands to a base type; a type met only while
+    unifying, whose expansion decided the verdict; an `open` of a unit nothing of which is used
+    (`Texp_open` reads the whole unit); `lbl_res` and `lbl_arg`, `cstr_res` and `cstr_args`;
+    a warning that depends on another unit. Step E changes a manifest two units away so
+    that a program becomes wrong, and an incremental build under `new` has to refuse it.
+171. **The 60 percent** are of today's checker on the covered units, and the new road's side holds all
+    that it needs and today's does not: the initial environment, both forms of the
+    publication (163), the reads of the bridge, the warnings. If the initial
+    environment is too much it is made once a worker, not once a unit, and stays in the figure.
 
 **Order of building.** A: the fork, units with types and externals and interfaces
 first, since they need no tree, then the core of R5b-1. B: JavaScript of both corpora.
 C: warnings. D: `both`. E: digest, incremental, watch. The meter gets its third row with A.
 
-**Unsure.** (1) Whether the initial environment, made once by each road, is too much of the
-60%: measured with A. (2) The types of a segment and those of the typed tree are converted
+**Unsure.** The types of a segment and those of the typed tree are converted
 apart, into one context; a type both name is then two nodes. The lowering compares no
 nodes by address where I read it; the JavaScript of step B is the test.
 
