@@ -269,6 +269,46 @@ impl Both {
         rows
     }
 
+    /// Whether two answers differ because OCaml looks up every label before it types
+    /// a field and today's checker does not
+    /// (`a_label_that_is_not_there_comes_before_a_clash`): the new one says that the
+    /// label `nowhere` is unbound, today's has a clash in the same record, before
+    /// or after it.
+    fn label_first(text: &str, answers: &(Answer, Answer)) -> bool {
+        let (Answer::Refused(old), Answer::Refused(new)) = answers else {
+            return false;
+        };
+        let start = |report: &Report| -> Option<(usize, usize)> {
+            let (line, columns) = report.place.split_once(':')?;
+            let column: usize = columns.split('-').next()?.parse().ok()?;
+            Some((line.parse().ok()?, column - 1))
+        };
+        let (Some((clash_line, clash)), Some((line, label))) = (start(old), start(new)) else {
+            return false;
+        };
+        let text = text.lines().nth(line - 1).expect("the line of an error");
+        if (old.kind, new.kind, clash_line) != ("clash", "unbound", line)
+            || !text[label..].starts_with("nowhere:")
+        {
+            return false;
+        }
+        // The braces around the label.
+        let mut depth = 0;
+        let open = text[..label].rfind(|c| {
+            depth += i32::from(c == '}') - i32::from(c == '{');
+            depth < 0
+        });
+        depth = 0;
+        let close = text[label..].find(|c| {
+            depth += i32::from(c == '{') - i32::from(c == '}');
+            depth < 0
+        });
+        let (Some(open), Some(close)) = (open, close) else {
+            return false;
+        };
+        (open..label + close).contains(&clash)
+    }
+
     /// Both answers when they differ.
     fn differ(&mut self, text: &str, opens: &[String], ways: Ways) -> Option<(Answer, Answer)> {
         let (old, new) = (self.today(text, opens), self.new_answer(text, opens, ways));
@@ -456,6 +496,59 @@ let g = (x: M.t<int>): (M.t<string>, _) => f(x)"
             (Answer::Values(_), true) => {}
             (Answer::Refused(report), false) => assert_eq!(report.place, "2:44-47"),
             _ => panic!("{text}: {new:?}"),
+        }
+    }
+}
+
+/// Types of another unit that only an alias reaches and that keep their manifest
+/// there: `Nullable.t` is one, and `Result.t`. Each program has a worker of its own,
+/// because another one gives the unit its entries.
+///
+/// Wrong body: the entries of a unit made for a declaration row only. The
+/// first two then ask a table of 4 billion entries, the others the index of
+/// `Low.w`, whose entry is the one before that of `Low`'s second declaration.
+#[test]
+fn members_of_a_type_only_an_alias_reaches() {
+    let mut library = Library::new(&[
+        ("Low", "type w = C(int) | D(int)\ntype l = {p: int, q: int}"),
+        ("High", "type t = A | B\ntype r = {x: int, y: int}"),
+        (
+            "Re",
+            "type t = High.t = A | B\ntype u = High.t = A | B\n\
+             type m = High.t = A | B\ntype r = High.r = {x: int, y: int}",
+        ),
+        ("Mid", "module R = Re"),
+    ]);
+    let low = "let low = x => switch x { | Low.C(_) => 1 | D(_) => 2 }\n\
+               let two = (x: Low.l) => x.p\n";
+    let accepted = [
+        "let f = (x: Mid.R.t) => switch x { | A => 1 | _ => 2 }",
+        "let v: Mid.R.t = B",
+        "let f = (x: Mid.R.u) => switch x { | A => 1 | B => 2 }",
+        "let f = (x: Mid.R.r) => x.y",
+        "let v: Mid.R.r = {x: 1, y: 2}",
+    ];
+    let refused = [
+        "let f = (x: Mid.R.u) => switch x { | C => 1 | _ => 2 }",
+        "let v: Mid.R.u = D",
+        "let f = (x: Mid.R.m) => x.p",
+        "let f = (x: Mid.R.u) => switch x { | C(_) => 1 | _ => 2 }",
+    ];
+    let all = accepted.iter().map(|text| (text, true));
+    for (text, fine) in all.chain(refused.iter().map(|text| (text, false))) {
+        for before in ["", low] {
+            let side = library.worker();
+            let mut both = Both { library, side };
+            let text = format!("{before}{text}");
+            let today = both.today(&text, &[]);
+            assert_eq!(
+                matches!(today, Answer::Values(_)),
+                fine,
+                "{text}: {today:?}"
+            );
+            let differ = both.differ(&text, &[], Ways::default());
+            assert!(differ.is_none(), "{text}: {differ:?}");
+            library = both.library;
         }
     }
 }
@@ -1208,12 +1301,7 @@ fn a_variable_may_say_that_it_is_unused() {
         .worker
         .walk(&unit_of(&arena, &structure), &mut side.units);
     assert_eq!(answer, Ok(()));
-    let scopes = &mut side.worker.scopes;
-    for entry in scopes.armed.clone() {
-        if entry & (ARMED_OPEN | ARMED_MATCH) == 0 {
-            scopes.finish_entry(entry);
-        }
-    }
+    let scopes = &side.worker.scopes;
     let unused = scopes
         .warnings
         .iter()
@@ -1222,52 +1310,39 @@ fn a_variable_may_say_that_it_is_unused() {
             scopes
                 .names
                 .text(Key(scopes.binders.key[row.a as usize]).name())
-        })
-        // What the unit exports is used by that, which its end marks (R5b-5).
-        .filter(|&name| name != "f");
+        });
     assert_eq!(unused.collect::<Vec<_>>(), ["b", "d", "g"]);
 }
 
-/// Whether the new checker reports a label that is not there and today's another
-/// error of the unit, which OCaml finds later: today's checker types a field before
-/// it looks up the next label
-/// ([`a_label_that_is_not_there_comes_before_a_clash`]).
-fn is_the_known_difference(text: &str, old: &Answer, new: &Answer) -> bool {
-    let (Answer::Refused(old), Answer::Refused(new)) = (old, new) else {
-        return false;
-    };
-    let mut place = new.place.split([':', '-']);
-    let mut number = || place.next().and_then(|n| n.parse::<usize>().ok());
-    let (Some(line), Some(from)) = (number(), number()) else {
-        return false;
-    };
-    let after = &text.lines().nth(line - 1).expect("a line")[from - 1..];
-    let label = after.trim_start_matches(|c: char| c.is_alphanumeric() || c == '.');
-    new.kind == "unbound" && old.place != new.place && label.starts_with(": ")
-}
+/// The seeds of [`generated_units_agree`] whose two answers differ as
+/// `Both::label_first` says, each read, and refused by OCaml at the place the new
+/// checker gives. One that is not here fails the test, which prints it.
+const LABEL_FIRST: [u64; 6] = [564, 1180, 1300, 1408, 2403, 2636];
 
 /// Every seed alike by today's checker and by the new one: the verdict, the
 /// types of the values, and the kind and the place of the first error, but for
-/// [`is_the_known_difference`], where a run of OCaml has the new one's answer.
+/// [`LABEL_FIRST`].
 #[test]
 fn generated_units_agree() {
     let mut both = Both::new();
     let from: u64 = std::env::var("TC_FROM").map_or(0, |seed| seed.parse().unwrap());
     let count: u64 = std::env::var("TC_COUNT").map_or(3_000, |count| count.parse().unwrap());
     let shown: usize = std::env::var("TC_SHOW").map_or(1, |shown| shown.parse().unwrap());
-    let (mut accepted, mut differ, mut known) = (0, 0, 0);
+    let (mut accepted, mut differ) = (0, 0);
     let mut refused = std::collections::BTreeMap::new();
     for seed in from..from + count {
         let case = generate(seed);
         let opens = case.opens();
         let text = case.items.text();
         for ways in WAYS {
-            let Some((old, new)) = both.differ(&text, &opens, ways) else {
+            let Some(answers) = both.differ(&text, &opens, ways) else {
                 continue;
             };
-            if is_the_known_difference(&text, &old, &new) {
-                known += 1;
-                break;
+            if Both::label_first(&text, &answers) {
+                println!("---- seed {seed}, a label first\n{text}\n{answers:?}");
+                if LABEL_FIRST.contains(&seed) {
+                    continue;
+                }
             }
             differ += 1;
             if differ > shown {
@@ -1294,9 +1369,8 @@ fn generated_units_agree() {
             other => panic!("seed {seed}: {other:?}\n{text}"),
         }
     }
-    println!("{accepted} accepted, refused {refused:?}, {differ} differ, {known} as known");
+    println!("{accepted} accepted, refused {refused:?}, {differ} differ");
     assert_eq!(differ, 0);
-    assert!(known * 100 <= count, "{known} of {count}");
     assert!(accepted * 4 > count, "{accepted} accepted");
 }
 
@@ -1519,7 +1593,8 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("| A{at}(y) => y"), " ")
             )
         },
-        102,
+        // 3 of them the end of the unit: the constructor bound, marked and asked.
+        100 + 3,
     );
     linear(
         "n cases of another unit's type",
@@ -1550,7 +1625,8 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("r.f{}", n - 1 - at), ", ")
             )
         },
-        127,
+        // 1 of them the end of the unit.
+        127 + 1,
     );
     linear(
         "n fields of another unit's type built, matched and read",
@@ -1579,7 +1655,8 @@ fn what_is_written_is_linear() {
                 "\n",
             )
         },
-        112,
+        // 7 of them the end of the unit.
+        110 + 7,
     );
     linear(
         "a pattern n deep",
@@ -1629,7 +1706,8 @@ fn what_is_written_is_linear() {
                 "(".repeat(n)
             )
         },
-        8,
+        // 1 of them the end of the unit.
+        8 + 1,
     );
     linear(
         "n switches one in the other",
