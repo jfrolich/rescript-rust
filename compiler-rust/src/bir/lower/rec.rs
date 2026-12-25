@@ -228,13 +228,10 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         let Some(&Member { end, finished, .. }) = self.rec_members.get(group.base as usize) else {
             return body;
         };
-        let mut out = self.realize(cx, body);
+        let body = self.realize(cx, body);
         let prefix = Out { stmts: Span { start: group.start.start, len: end - group.start.start },
             value: None, finished };
-        let keep = matches!(cx.cont, Cont::Value(_)).then(|| out.value.take()).flatten();
-        let value = out.value.take();
-        out = self.append_outputs(prefix, out, value);
-        if keep.is_some() { out.value = keep; }
+        let out = self.append_body(cx, prefix, body);
         self.rec_members.truncate(group.base as usize);
         Probed::Out(out)
     }

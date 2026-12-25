@@ -1784,15 +1784,7 @@ impl QualifiedModuleComponents {
     ) -> Option<(usize, Ident, Arc<ModuleDeclaration>)> {
         let (idx, runtime_pos) = self.cached_module_index(name, ctx)?;
         if let Some((id, md)) = self.tables.qualified_modules.borrow().get(name).cloned() {
-            let selected_path =
-                submodule_lookup_path(self.access_path.as_ref(), name, runtime_pos, &md);
-            if !module_decl_is_self_alias_for_access_path(&md, &selected_path) {
-                return Some((runtime_pos, id, md));
-            }
-            // OCaml compiler/ml/env.ml:865-882 `find_module` forces the
-            // env.ml:1568 module-declaration thunk. If an earlier scrape cached
-            // the compiler/ml/mtype.ml:98-102 strengthened self alias, keep
-            // going so the raw component item below runs compiler/ml/subst.ml:351-364.
+            return Some((runtime_pos, id, md));
         }
         // Declarations forced through other views of the same module are
         // this compilation's state: a store build forces its own, so that
@@ -1807,18 +1799,11 @@ impl QualifiedModuleComponents {
             // consumption.
             if let Some((id, md)) = ctx.find_qualified_module_decl(self.access_path.as_ref(), name)
             {
-                let selected_path =
-                    submodule_lookup_path(self.access_path.as_ref(), name, runtime_pos, &md);
-                if !module_decl_is_self_alias_for_access_path(&md, &selected_path) {
-                    self.tables
-                        .qualified_modules
-                        .borrow_mut()
-                        .insert(name.to_string(), (id, md.clone()));
-                    return Some((runtime_pos, id, md));
-                }
-                // Same OCaml env.ml:865-882 / subst.ml:351-364 force boundary as
-                // above: do not let a TypeContext-level self-alias placeholder hide
-                // the raw component module-declaration thunk.
+                self.tables
+                    .qualified_modules
+                    .borrow_mut()
+                    .insert(name.to_string(), (id, md.clone()));
+                return Some((runtime_pos, id, md));
             }
             // The components of a module this one is an alias of have
             // declarations of their own: after `module type of X` an item `In`
@@ -1835,7 +1820,7 @@ impl QualifiedModuleComponents {
         debug_assert!(
             !module_decl_is_self_alias_for_access_path(
                 &md,
-                &submodule_lookup_path(self.access_path.as_ref(), name, runtime_pos, &md)
+                &Path::pdot_pos(*self.access_path, name, runtime_pos as i32)
             ),
             "{name} of {} is declared as an alias of itself",
             self.access_path.name()
@@ -1890,17 +1875,6 @@ impl QualifiedModuleComponents {
             .insert(name.to_string(), (id, mtd.clone()));
         Some((id, mtd))
     }
-}
-
-/// Ephemeral semantic lookup/comparison key, never retained as a component
-/// path. Stored component paths use dotted_from_ident with the shared root.
-fn submodule_lookup_path(
-    parent_access_path: &Path,
-    module_name: &str,
-    runtime_pos: usize,
-    _md: &ModuleDeclaration,
-) -> Path {
-    Path::pdot_pos(*parent_access_path, module_name, runtime_pos as i32)
 }
 
 fn module_decl_is_self_alias_for_access_path(md: &ModuleDeclaration, access_path: &Path) -> bool {

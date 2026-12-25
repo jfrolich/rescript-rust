@@ -797,6 +797,7 @@ mod tests {
             &super::super::persistent_env::PersStruct {
                 ps_name: "Unit".to_string(),
                 ps_sig: Arc::new(signature),
+                ps_stamps: crate::cmi::persistent_env::UnitStamps::Published,
                 ps_filename: "Unit.res".to_string(),
                 ps_deprecated: None,
                 ps_crcs: vec![],

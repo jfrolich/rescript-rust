@@ -893,6 +893,18 @@ impl JsArena {
         }))
     }
 
+    /// A second node with the parts of `e`. O(1).
+    pub(crate) fn copy_expr(&mut self, e: Expr) -> Expr {
+        let node = *self.exprs.get(e.index());
+        Expr::new(self.exprs.push(node))
+    }
+
+    /// A second node with the parts of `s`. O(1).
+    pub(crate) fn copy_stmt(&mut self, s: Stmt) -> Stmt {
+        let node = *self.stmts.get(s.index());
+        Stmt::new(self.stmts.push(node))
+    }
+
     /// `e` with replaced cold data.
     pub fn with_expr_cold(&mut self, e: Expr, cold: Cold) -> Expr {
         let node = *self.exprs.get(e.index());

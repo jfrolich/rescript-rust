@@ -223,21 +223,9 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     Probed::Out(out) => out,
                     Probed::Free(_) => unreachable!("binding was realized before body"),
                 });
-                let mut body = self.realize(cx, children.next().expect("let body"));
-                if first.as_ref().is_some_and(|first| first.finished == Finished::True)
-                    && matches!(cx.cont, Cont::Value(_)) {
-                    // C: compile_expr Let retains the unreachable body's value,
-                    // unlike compile_effect_output and append_effect_output.
-                    let value = body.value.take();
-                    let mut out = self.append_outputs(first.unwrap(), body, None);
-                    out.value = value;
-                    return Probed::Out(out);
-                }
+                let body = self.realize(cx, children.next().expect("let body"));
                 Probed::Out(match first {
-                    Some(first) => {
-                        let value = body.value.take();
-                        self.append_outputs(first, body, value)
-                    }
+                    Some(first) => self.append_body(cx, first, body),
                     None => body,
                 })
             }

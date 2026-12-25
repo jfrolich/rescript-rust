@@ -14780,6 +14780,9 @@ fn record_labels_satisfy_closed(
 
 #[derive(Clone)]
 struct RecordLabelDescriptionsInfo {
+    /// The record type, and whether its declaration is an abbreviation too.
+    path: Path,
+    has_manifest: bool,
     /// The registered `lbl_all` array of `labels`.
     family: crate::types::LabelArrayRef,
     labels: Arc<Vec<crate::types::LabelDescription>>,
@@ -14787,6 +14790,11 @@ struct RecordLabelDescriptionsInfo {
 }
 
 impl RecordLabelDescriptionsInfo {
+    /// Whether this is type `path` and has no expansion. O(1).
+    fn never_expands(&self, path: &Path) -> bool {
+        !self.has_manifest && self.path.same(path)
+    }
+
     #[inline]
     fn label_by_name(&self, name: &str) -> Option<crate::types::LabelDescription> {
         self.summary
@@ -15749,6 +15757,11 @@ fn type_record(
                                 ctx,
                                 env_label.lbl_res,
                                 record_ty,
+                                |path| {
+                                    disambiguation_label_descriptions
+                                        .as_ref()
+                                        .is_some_and(|info| info.never_expands(path))
+                                },
                             );
                         }
                         label_param_subst.as_ref().map(|subst| {
@@ -24795,6 +24808,8 @@ fn build_record_label_descriptions_info(
         extract_concrete_record_type_info(record_ty, env, pers_env, ctx)?;
     let family = find_type_label_family(&record_path, &decl, env, pers_env, ctx)?;
     Some(RecordLabelDescriptionsInfo {
+        path: record_path,
+        has_manifest: decl.type_manifest.is_some(),
         family,
         labels: ctx.label_family(family)?,
         summary: ctx.label_family_summary(family)?,
