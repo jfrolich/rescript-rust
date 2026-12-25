@@ -1,5 +1,7 @@
 #[path = "support/mapping_sequence.rs"]
 mod mapping_sequence;
+#[path = "../src/emit/sourcemap_compare.rs"]
+mod sourcemap_compare;
 // Source-map sequence oracle. Requires the OCaml reference artifacts used by the existing
 // compiler integration tests (build-reference for runtime and tests/tests).
 use js_reformat::{ReformatOptions, reformat};
@@ -13,6 +15,12 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+
+/// The mappings joined per corpus: positions that only parentheses kept apart
+/// which `oxc_codegen` leaves out are one, the outermost (THREE_TREES 11.4,
+/// "T6y"). An exact figure, so that none is lost unseen: when a source of a
+/// corpus is added or changed, look at what the test prints and put it here.
+const JOINED: [(&str, usize); 3] = [("runtime", 0), ("source_map", 0), ("tests/tests", 0)];
 
 fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
@@ -69,6 +77,8 @@ fn run() {
     let mut mapped_outputs = 0;
     let mut fallback = BTreeMap::new();
     let mut failures = Vec::new();
+    let mut mappings = 0;
+    let mut joined = BTreeMap::new();
     for path in &files {
         let is_runtime = path.parent() == Some(runtime.as_path());
         // tests/tests publishes only ESM dependency metadata. Runtime publishes
@@ -127,7 +137,47 @@ fn run() {
             let actual = compile_file_to_js_with_options(path, &options)
                 .unwrap_or_else(|e| panic!("oxc {}: {e:#}", path.display()));
             let actual_map = std::fs::read_to_string(&map_path).unwrap();
-            assert_eq!(mapping_sequence::sequence(&legacy_map), mapping_sequence::sequence(&actual_map), "mapping sequence: {}", path.display());
+            let corpus = if is_runtime {
+                "runtime"
+            } else if path.starts_with(root.join("tests/tests")) {
+                "tests/tests"
+            } else {
+                "source_map"
+            };
+            match sourcemap_compare::compare([&legacy, &legacy_map], [&actual, &actual_map]) {
+                Ok(found) => {
+                    mappings += found.mappings;
+                    let (joined, on_two_lines) = joined.entry(corpus).or_insert((0, 0));
+                    *joined += found.joined.len();
+                    for two in found
+                        .joined
+                        .iter()
+                        .filter(|joined| joined.is_on_two_lines())
+                    {
+                        *on_two_lines += 1;
+                        println!("two lines: {}: {two:?}", path.display());
+                    }
+                    failures.extend(
+                        found
+                            .wrong
+                            .into_iter()
+                            .map(|line| format!("{} {format:?}: {line}", path.display())),
+                    );
+                }
+                // `directives.res`: neither is JavaScript, so there are no tokens.
+                Err(_) if module == "directives" => {
+                    assert_eq!(
+                        mapping_sequence::sequence(&legacy_map),
+                        mapping_sequence::sequence(&actual_map),
+                        "{}",
+                        path.display()
+                    );
+                }
+                Err(error) => failures.push(format!(
+                    "{} {format:?}: no JavaScript: {error}",
+                    path.display()
+                )),
+            }
             let coverage = stats.snapshot();
             assert_eq!(
                 coverage.supported + coverage.unsupported.values().sum::<usize>(),
@@ -178,7 +228,18 @@ fn run() {
         println!("{count}\t{reason}\t{}", example.display());
     }
     assert!(supported > 0, "oracle must exercise the AST emitter");
+    println!(
+        "{mappings} mappings; joined and of those on two source lines, per corpus: {joined:?}"
+    );
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+    let joined: Vec<_> = joined
+        .into_iter()
+        .map(|(corpus, (joined, _))| (corpus, joined))
+        .collect();
+    assert_eq!(
+        joined, JOINED,
+        "mappings joined per corpus, left what is and right what `JOINED` says"
+    );
 }
 
 #[test]

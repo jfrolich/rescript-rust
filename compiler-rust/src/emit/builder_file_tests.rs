@@ -464,7 +464,8 @@ fn the_outputs_of_the_corpora_are_those_of_the_legacy_printer() {
         let directories: std::collections::BTreeSet<_> = files.iter().map(|path| path.parent().unwrap().to_path_buf()).collect();
         let output = tempfile::tempdir().unwrap();
         let stats = Arc::new(PrinterStats::default());
-        let (mut outputs, mut mappings, mut skipped, mut wrong) = (0, 0, 0, Vec::new());
+        let (mut outputs, mut mappings, mut skipped, mut wrong, mut joined) =
+            (0, 0, 0, Vec::new(), Vec::new());
         for path in &files {
             let library = path.parent() == Some(runtime.as_path());
             let module = path.file_stem().unwrap().to_str().unwrap();
@@ -545,22 +546,22 @@ fn the_outputs_of_the_corpora_are_those_of_the_legacy_printer() {
                             *map = json.to_string();
                         }
                     }
-                    match (
-                        sourcemap_compare::mapped(&expected, &legacy_map),
-                        sourcemap_compare::mapped(&text, &text_map),
-                    ) {
-                        (Ok((expected, tokens)), Ok((ours, our_tokens))) => {
-                            mappings += expected.len();
-                            if tokens != our_tokens {
-                                let at = tokens.iter().zip(&our_tokens).take_while(|(a, b)| a == b).count();
-                                wrong.push(format!("{}: token {at} is {:?}, not {:?}", path.display(), our_tokens.get(at), tokens.get(at)));
-                            } else {
-                                wrong.extend(sourcemap_compare::differences(&expected, &ours).into_iter().map(|line| format!("{}: {line}", path.display())));
-                            }
+                    match sourcemap_compare::compare([&expected, &legacy_map], [&text, &text_map]) {
+                        Ok(found) => {
+                            mappings += found.mappings;
+                            wrong.extend(
+                                found
+                                    .wrong
+                                    .into_iter()
+                                    .map(|line| format!("{}: {line}", path.display())),
+                            );
+                            joined.extend(found.joined);
                         }
                         // `directives.res`: neither is JavaScript.
-                        (Err(_), Err(_)) if module == "directives" => {}
-                        (legacy, ours) => wrong.push(format!("{}: legacy {:?}, ours {:?}", path.display(), legacy.err(), ours.err())),
+                        Err(_) if module == "directives" => {}
+                        Err(error) => {
+                            wrong.push(format!("{}: no JavaScript: {error}", path.display()))
+                        }
                     }
                 }
                 if text != legacy {
@@ -579,11 +580,87 @@ fn the_outputs_of_the_corpora_are_those_of_the_legacy_printer() {
         assert_eq!(coverage.unsupported.len(), 0);
         assert_eq!(coverage.supported, outputs);
         println!(
-            "{mappings} mappings, {skipped} skipped, {} differences\n{}",
+            "{mappings} mappings, {} joined, {} of them on two lines, {skipped} skipped, {} differences\n{}",
+            joined.len(),
+            joined
+                .iter()
+                .filter(|joined| joined.is_on_two_lines())
+                .count(),
             wrong.len(),
             wrong.join("\n")
         );
         assert!(wrong.is_empty(), "the mappings of the printer in use");
     };
     std::thread::Builder::new().stack_size(64 << 20).spawn(run).unwrap().join().unwrap();
+}
+
+/// The outputs with a source map in the directory `RESCRIPT_MAP_ORACLE`, of the
+/// OCaml compiler or of the printer in use, against those of the same names in
+/// `RESCRIPT_MAP_OURS`: for whole projects.
+#[test]
+#[ignore = "reads two directories of outputs"]
+fn the_outputs_of_two_directories_have_one_map() {
+    let directory = |name| std::path::PathBuf::from(std::env::var_os(name).expect(name));
+    let (oracle, ours) = (
+        directory("RESCRIPT_MAP_ORACLE"),
+        directory("RESCRIPT_MAP_OURS"),
+    );
+    let (mut work, mut maps) = (vec![oracle.clone()], Vec::new());
+    while let Some(at) = work.pop() {
+        for entry in std::fs::read_dir(at).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                work.push(path);
+            } else if path.extension().is_some_and(|extension| extension == "map") {
+                maps.push(path.strip_prefix(&oracle).unwrap().to_path_buf());
+            }
+        }
+    }
+    maps.sort();
+    let (mut mappings, mut wrong, mut joined) = (0, 0, Vec::new());
+    for name in &maps {
+        let read = |directory: &std::path::Path| {
+            let map = directory.join(name);
+            let text = std::fs::read_to_string(map.with_extension("")).ok()?;
+            let mut json: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(map).ok()?).unwrap();
+            for source in json["sources"].as_array_mut().unwrap() {
+                *source = source.as_str().unwrap().rsplit('/').next().unwrap().into();
+            }
+            Some((text, json.to_string()))
+        };
+        let (text, map) = read(&oracle).unwrap();
+        let Some((our_text, our_map)) = read(&ours) else {
+            println!("{}: lost: no map", name.display());
+            wrong += 1;
+            continue;
+        };
+        match sourcemap_compare::compare([&text, &map], [&our_text, &our_map]) {
+            Ok(found) => {
+                mappings += found.mappings;
+                wrong += found.wrong.len();
+                found
+                    .wrong
+                    .iter()
+                    .for_each(|line| println!("{}: {line}", name.display()));
+                let two = found
+                    .joined
+                    .iter()
+                    .filter(|joined| joined.is_on_two_lines());
+                two.for_each(|joined| println!("{}: two lines: {joined:?}", name.display()));
+                joined.extend(found.joined);
+            }
+            Err(error) => println!("{}: no JavaScript: {error}", name.display()),
+        }
+    }
+    println!(
+        "{} files, {mappings} mappings, {} joined, {} of them on two lines, {wrong} differences",
+        maps.len(),
+        joined.len(),
+        joined
+            .iter()
+            .filter(|joined| joined.is_on_two_lines())
+            .count()
+    );
+    assert!(!maps.is_empty() && wrong == 0);
 }

@@ -4,6 +4,7 @@
 //! A generated position is the JavaScript token it stands before, by number,
 //! without the parentheses, commas and semicolons the two printers place
 //! apart, and how many of the parentheses before that token are behind it.
+//! `tests/oxc_sourcemap_oracle.rs` includes this file: there is one comparison.
 use oxc_allocator::Allocator;
 use oxc_parser::{Parser, config::TokensParserConfig};
 use oxc_span::SourceType;
@@ -36,12 +37,23 @@ fn decode(map: &serde_json::Value) -> Vec<(usize, usize, usize, i64, i64)> {
                 value |= (digit & 31) << shift;
                 shift += 5;
                 if digit & 32 == 0 {
-                    fields.push(if value & 1 == 1 { -(value >> 1) } else { value >> 1 });
+                    fields.push(if value & 1 == 1 {
+                        -(value >> 1)
+                    } else {
+                        value >> 1
+                    });
                     (value, shift) = (0, 0);
                 }
             }
-            let [columns, sources, lines, originals] = fields[..] else { panic!("a mapping of four fields") };
-            (at, source, line, column) = (at + columns, source + sources, line + lines, column + originals);
+            let [columns, sources, lines, originals] = fields[..] else {
+                panic!("a mapping of four fields")
+            };
+            (at, source, line, column) = (
+                at + columns,
+                source + sources,
+                line + lines,
+                column + originals,
+            );
             out.push((generated, at as usize, source as usize, line, column));
         }
     }
@@ -50,7 +62,7 @@ fn decode(map: &serde_json::Value) -> Vec<(usize, usize, usize, i64, i64)> {
 
 /// The mappings of `map` in the file `code`, in order, and the tokens that
 /// count. `Err` for a file that does not parse.
-pub(super) fn mapped(code: &str, map: &str) -> Result<(Vec<Mapped>, Vec<String>), String> {
+fn mapped(code: &str, map: &str) -> Result<(Vec<Mapped>, Vec<String>), String> {
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, code, SourceType::mjs().with_jsx(true))
         .with_config(TokensParserConfig)
@@ -58,7 +70,17 @@ pub(super) fn mapped(code: &str, map: &str) -> Result<(Vec<Mapped>, Vec<String>)
     if !parsed.diagnostics.is_empty() {
         return Err(format!("{:?}", parsed.diagnostics[0]));
     }
-    let all: Vec<_> = parsed.tokens.iter().map(|token| (token.start() as usize, &code[token.start() as usize..token.end() as usize])).filter(|(_, text)| !text.is_empty()).collect();
+    let all: Vec<_> = parsed
+        .tokens
+        .iter()
+        .map(|token| {
+            (
+                token.start() as usize,
+                &code[token.start() as usize..token.end() as usize],
+            )
+        })
+        .filter(|(_, text)| !text.is_empty())
+        .collect();
     // `{x}` for `{x: x}`, but not `c ? x : x`: the colon and the second name do not count.
     let name = |text: &str| text.starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '$');
     let short = |at: usize| {
@@ -90,80 +112,243 @@ pub(super) fn mapped(code: &str, map: &str) -> Result<(Vec<Mapped>, Vec<String>)
         _ => text.to_string(),
     };
     let map: serde_json::Value = serde_json::from_str(map).unwrap();
-    let lines: Vec<usize> = std::iter::once(0).chain(code.match_indices('\n').map(|(at, _)| at + 1)).collect();
-    let mappings = decode(&map).into_iter().map(|(line_number, column, source, line, original)| {
-        let start = lines[line_number];
-        let mut units = 0;
-        let offset = code[start..].char_indices().find(|(_, c)| {
-            let here = units;
-            units += c.len_utf16();
-            here >= column
+    let lines: Vec<usize> = std::iter::once(0)
+        .chain(code.match_indices('\n').map(|(at, _)| at + 1))
+        .collect();
+    let mappings = decode(&map)
+        .into_iter()
+        .map(|(line_number, column, source, line, original)| {
+            let start = lines[line_number];
+            let mut units = 0;
+            let offset = code[start..].char_indices().find(|(_, c)| {
+                let here = units;
+                units += c.len_utf16();
+                here >= column
+            });
+            let offset = start + offset.map_or(code.len() - start, |(at, _)| at);
+            let first = all.partition_point(|(at, _)| *at < offset);
+            // Nothing but space and comments is between a position and a token.
+            if let Some((at, text)) = first.checked_sub(1).map(|last| all[last])
+                && at + text.len() > offset
+            {
+                return Err(format!(
+                    "{}:{} is inside of {text:?}",
+                    line_number + 1,
+                    column
+                ));
+            }
+            // The second name of `{x: x}` is the one of `{x}`.
+            let first = if first > 0 && short(first - 1) {
+                first - 2
+            } else {
+                first
+            };
+            let next = first
+                + counting[first..]
+                    .iter()
+                    .take_while(|counts| !**counts)
+                    .count();
+            let run = all[..next]
+                .iter()
+                .rev()
+                .take_while(|(_, text)| *text == "(")
+                .count();
+            Ok(Mapped {
+                token: before[next],
+                behind: run.min(next - first),
+                parentheses: run,
+                source: map["sources"][source].as_str().unwrap().into(),
+                line,
+                column: original,
+                text: code[offset..].chars().take(30).collect(),
+            })
         });
-        let offset = start + offset.map_or(code.len() - start, |(at, _)| at);
-        let first = all.partition_point(|(at, _)| *at < offset);
-        // Nothing but space and comments is between a position and a token.
-        if let Some((at, text)) = first.checked_sub(1).map(|last| all[last])
-            && at + text.len() > offset
-        {
-            return Err(format!("{}:{} is inside of {text:?}", line_number + 1, column));
-        }
-        // The second name of `{x: x}` is the one of `{x}`.
-        let first = if first > 0 && short(first - 1) { first - 2 } else { first };
-        let next = first + counting[first..].iter().take_while(|counts| !**counts).count();
-        let run = all[..next].iter().rev().take_while(|(_, text)| *text == "(").count();
-        Ok(Mapped {
-            token: before[next],
-            behind: run.min(next - first),
-            parentheses: run,
-            source: map["sources"][source].as_str().unwrap().into(),
-            line,
-            column: original,
-            text: code[offset..].chars().take(30).collect(),
-        })
-    });
-    Ok((mappings.collect::<Result<_, _>>()?, all.iter().zip(&counting).filter(|(_, counts)| **counts).map(|((_, text), _)| spelled(text)).collect()))
+    Ok((
+        mappings.collect::<Result<_, _>>()?,
+        all.iter()
+            .zip(&counting)
+            .filter(|(_, counts)| **counts)
+            .map(|((_, text), _)| spelled(text))
+            .collect(),
+    ))
 }
 
-/// What differs between the mappings of the printer in use and `ours`: each
-/// that only one of them has, in the order of the text. Which side of the
-/// parentheses it is on is compared where both texts have as many. Where ours
-/// has fewer, positions they kept apart are one, the outermost: `x << 1 << 1`
-/// for `(x << 1) << 1`. That is one position less a parenthesis at most.
-pub(super) fn differences(legacy: &[Mapped], ours: &[Mapped]) -> Vec<String> {
-    let same = |a: &Mapped, b: &Mapped| {
-        (a.token, a.line, a.column, &a.source) == (b.token, b.line, b.column, &b.source) && (a.parentheses != b.parentheses || a.behind == b.behind)
+/// Two positions of the printer in use that are one in our text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Joined {
+    /// The outer one, which stays.
+    pub kept: Mapped,
+    /// One inside of it, which is lost.
+    pub lost: Mapped,
+}
+
+/// What [`compare`] finds in one file.
+#[derive(Debug, Default)]
+pub(super) struct Comparison {
+    /// The mappings of the printer in use.
+    pub mappings: usize,
+    /// Those of them that are lost by the one accepted difference.
+    pub joined: Vec<Joined>,
+    /// Everything else, a line for each.
+    pub wrong: Vec<String>,
+}
+
+impl Joined {
+    /// Whether the two positions are on different lines of the source.
+    pub fn is_on_two_lines(&self) -> bool {
+        (&self.kept.source, self.kept.line) != (&self.lost.source, self.lost.line)
+    }
+}
+
+/// The one comparison of two outputs of one file, each its text and its map:
+/// that of the printer in use (or of the OCaml compiler) and ours. `Err` when
+/// neither text is JavaScript.
+pub(super) fn compare(legacy: [&str; 2], ours: [&str; 2]) -> Result<Comparison, String> {
+    let ((legacy, tokens), (ours, our_tokens)) =
+        match (mapped(legacy[0], legacy[1]), mapped(ours[0], ours[1])) {
+            (Ok(legacy), Ok(ours)) => (legacy, ours),
+            (Err(error), Err(_)) => return Err(error),
+            (legacy, ours) => {
+                let wrong = vec![format!("legacy {:?}, ours {:?}", legacy.err(), ours.err())];
+                return Ok(Comparison {
+                    wrong,
+                    ..Comparison::default()
+                });
+            }
+        };
+    if tokens != our_tokens {
+        let at = tokens
+            .iter()
+            .zip(&our_tokens)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let wrong = vec![format!(
+            "token {at} is {:?}, not {:?}",
+            our_tokens.get(at),
+            tokens.get(at)
+        )];
+        return Ok(Comparison {
+            mappings: legacy.len(),
+            wrong,
+            ..Comparison::default()
+        });
+    }
+    let (joined, wrong) = differences(&legacy, &ours);
+    Ok(Comparison {
+        mappings: legacy.len(),
+        joined,
+        wrong,
+    })
+}
+
+fn is_one_position(a: &Mapped, b: &Mapped) -> bool {
+    (a.line, a.column, &a.source) == (b.line, b.column, &b.source)
+}
+
+/// Whether the mappings `ours` before one token are those of `legacy`, but for
+/// parentheses our text does not have there (js_source_map.ml:180: of two
+/// positions at one column the first stays).
+///
+/// `omitted` of the parentheses behind the mapping `kept` last are not in our
+/// text, and `needed` of them are between it and the last one lost since. A
+/// mapping is lost only when no parenthesis is left between it and the one
+/// kept before it, so the outermost always stays.
+fn fits(
+    legacy: &[Mapped],
+    ours: &[Mapped],
+    kept: Option<&Mapped>,
+    omitted: usize,
+    needed: usize,
+    joined: &mut Vec<Joined>,
+) -> bool {
+    let Some((a, inner)) = legacy.split_first() else {
+        return ours.is_empty() && omitted >= needed;
     };
-    let joined = |a: &Mapped| {
-        let at = |list: &[Mapped]| list.iter().filter(|b| b.token == a.token).count();
-        let outer = legacy.iter().find(|b| b.token == a.token) != Some(a);
-        outer
-            && ours.iter().any(|b| {
-                b.token == a.token
-                    && b.parentheses < a.parentheses
-                    && at(legacy) - at(ours).min(at(legacy)) <= a.parentheses - b.parentheses
-            })
+    if let Some((b, others)) = ours.split_first()
+        && is_one_position(a, b)
+        && let Some(behind) = a.behind.checked_sub(b.behind)
+        && let Some(between) = omitted.checked_sub(behind)
+        && between >= needed
+        && kept.is_none_or(|kept| between <= kept.behind - a.behind)
+        && fits(inner, others, Some(a), behind, 0, joined)
+    {
+        return true;
+    }
+    let Some(kept) = kept.filter(|kept| kept.behind > a.behind) else {
+        return false;
     };
-    let (mut out, mut l, mut o) = (Vec::new(), 0, 0);
+    joined.push(Joined {
+        kept: kept.clone(),
+        lost: a.clone(),
+    });
+    let found = fits(
+        inner,
+        ours,
+        Some(kept),
+        omitted,
+        kept.behind - a.behind,
+        joined,
+    );
+    if !found {
+        joined.pop();
+    }
+    found
+}
+
+/// The mappings that are joined, and what differs between those of the printer
+/// in use and `ours`, in the order of the text.
+///
+/// The mappings before one token are compared as a group. Where both texts have
+/// as many parentheses before it, the groups are equal, with the side of the
+/// parentheses each mapping is on. Where ours has more (`(b) => b`), each
+/// mapping is there, on its side of those both have. Where ours has fewer,
+/// positions that only the missing ones kept apart are one, the outermost:
+/// `x << 1 << 1` for `(x << 1) << 1` ([`fits`]).
+fn differences(legacy: &[Mapped], ours: &[Mapped]) -> (Vec<Joined>, Vec<String>) {
+    let (mut joined, mut out, mut l, mut o) = (Vec::new(), Vec::new(), 0, 0);
     while l < legacy.len() || o < ours.len() {
-        match (legacy.get(l), ours.get(o)) {
-            (Some(a), Some(b)) if same(a, b) => (l, o) = (l + 1, o + 1),
-            // Not in the other text before it is past this token.
-            (Some(a), b) if b.is_none_or(|b| !legacy[l..].iter().take_while(|a| a.token <= b.token).any(|a| same(a, b)) || !ours[o..].iter().take_while(|b| b.token <= a.token).any(|b| same(a, b)))
-                && b.is_none_or(|b| a.token < b.token || !ours[o..].iter().take_while(|b| b.token <= a.token).any(|b| same(a, b))) =>
-            {
-                if !joined(a) {
-                    out.push(format!("lost {a:?}"));
-                }
-                l += 1;
+        let token = legacy
+            .get(l)
+            .into_iter()
+            .chain(ours.get(o))
+            .map(|a| a.token)
+            .min()
+            .expect("one is left");
+        let group = |list: &[Mapped], from: usize| {
+            from + list[from..].iter().take_while(|a| a.token == token).count()
+        };
+        let (left, right) = (&legacy[l..group(legacy, l)], &ours[o..group(ours, o)]);
+        (l, o) = (l + left.len(), o + right.len());
+        let parentheses = |list: &[Mapped]| list.first().map(|a| a.parentheses);
+        let equal = match (parentheses(left), parentheses(right)) {
+            (Some(a), Some(b)) if a >= b => fits(left, right, None, a - b, 0, &mut joined),
+            (Some(a), Some(b)) => {
+                // Nothing is joined where our text has a parenthesis more.
+                let mut none = Vec::new();
+                fits(right, left, None, b - a, 0, &mut none) && none.is_empty()
             }
-            (_, Some(b)) => {
-                out.push(format!("added {b:?}"));
-                o += 1;
+            _ => false,
+        };
+        if equal {
+            continue;
+        }
+        let sides = parentheses(left) == parentheses(right);
+        let same =
+            |a: &Mapped, b: &Mapped| is_one_position(a, b) && (!sides || a.behind == b.behind);
+        let mut added: Vec<_> = right.iter().collect();
+        let before = out.len();
+        for a in left {
+            match added.iter().position(|b| same(a, b)) {
+                Some(at) => _ = added.remove(at),
+                None => out.push(format!("lost {a:?}")),
             }
-            (_, None) => unreachable!("the mappings of the printer in use are left"),
+        }
+        out.extend(added.into_iter().map(|b| format!("added {b:?}")));
+        if out.len() == before {
+            out.push(format!("moved {right:?}, not {left:?}"));
         }
     }
-    out
+    (joined, out)
 }
 
 /// A shifted column, a lost, a doubled and a swapped mapping, and one on the
@@ -171,7 +356,10 @@ pub(super) fn differences(legacy: &[Mapped], ours: &[Mapped]) -> Vec<String> {
 #[test]
 fn the_comparison_sees_every_kind_of_difference() {
     // `▸f(▸x, ▸(y + z))` in both layouts.
-    let legacy = ("  f(x,(y+z));\n", r#"{"sources":["a.res"],"mappings":"EAAA,EAAE,EAAE"}"#);
+    let legacy = (
+        "  f(x,(y+z));\n",
+        r#"{"sources":["a.res"],"mappings":"EAAA,EAAE,EAAE"}"#,
+    );
     let (expected, tokens) = mapped(legacy.0, legacy.1).unwrap();
     assert_eq!(tokens, ["f", "x", "y", "+", "z"]);
     let shift = |code: &str, mappings: &str| {
@@ -181,12 +369,90 @@ fn the_comparison_sees_every_kind_of_difference() {
         )
         .unwrap()
     };
+    // The mappings joined and the differences, for ours against `legacy`.
+    let counts = |legacy: &(Vec<Mapped>, Vec<String>), code: &str, mappings: &str| {
+        let ours = shift(code, mappings);
+        assert_eq!(legacy.1, ours.1);
+        let (joined, wrong) = differences(&legacy.0, &ours.0);
+        (joined.len(), wrong.len())
+    };
+    // `▸(▸(▸x << 1) << 1)`, at the original columns 0, 1 and 2.
     let nested = shift("((x << 1) << 1);\n", "AAAA,CAAC,CAAC");
-    assert_eq!(differences(&nested.0, &shift("x << 1 << 1;\n", "AAAA").0).len(), 0, "one position without the parentheses");
-    assert_eq!(differences(&nested.0, &shift("x << 1 << 1;\n", "AAAC").0).len(), 1, "not the outermost");
-    assert_eq!(shift("f({x: x, y: 1000});\n", "").1, shift("f({x, y: 1e3});\n", "").1);
-    let ours = |mappings: &str| mapped("f(\n  x,\n  (y + z)\n);\n", &format!(r#"{{"sources":["a.res"],"mappings":"{mappings}"}}"#));
-    let count = |mappings: &str| differences(&expected, &ours(mappings).unwrap().0).len();
+    assert_eq!(
+        counts(&nested, "x << 1 << 1;\n", "AAAA"),
+        (2, 0),
+        "one position without the parentheses"
+    );
+    assert_eq!(
+        counts(&nested, "x << 1 << 1;\n", "AAAC").0,
+        0,
+        "an inner one instead of the outermost"
+    );
+    assert_ne!(
+        counts(&nested, "x << 1 << 1;\n", "AAAC").1,
+        0,
+        "an inner one instead of the outermost"
+    );
+    assert_eq!(
+        counts(&nested, "x << 1 << 1;\n", ""),
+        (0, 3),
+        "all of them lost"
+    );
+    assert_eq!(
+        counts(&nested, "(x << 1) << 1;\n", "AAAA,CAAC"),
+        (1, 0),
+        "one parenthesis is left"
+    );
+    assert_eq!(
+        counts(&nested, "(x << 1) << 1;\n", "AAAA").0,
+        0,
+        "a parenthesis that is printed keeps two apart"
+    );
+    assert_ne!(
+        counts(&nested, "(x << 1) << 1;\n", "AAAA").1,
+        0,
+        "a parenthesis that is printed keeps two apart"
+    );
+    assert_eq!(
+        counts(&nested, "((x << 1) << 1);\n", "AAAA,CAAC"),
+        (0, 1),
+        "the same parentheses"
+    );
+    assert_eq!(
+        counts(&nested, "x << 1 << 1;\n", "AAAA,CAAC"),
+        (2, 1),
+        "one more at another token"
+    );
+    // `▸x << ▸y`: no parenthesis in either text.
+    let plain = shift("x << y;\n", "AAAA,KAAC");
+    assert_eq!(
+        counts(&plain, "x << y;\n", "AAAA"),
+        (0, 1),
+        "no parenthesis at all"
+    );
+    // `(b) => b` for `b => b`: ours has a parenthesis more, and none is joined.
+    let arrow = shift("b => b;\n", "AAAA,KAAC");
+    assert_eq!(
+        counts(&arrow, "(b) => b;\n", "AAAA,OAAC"),
+        (0, 0),
+        "before the parenthesis"
+    );
+    assert_eq!(
+        counts(&arrow, "(b) => b;\n", "AAAA,CAAC,MAAA"),
+        (0, 1),
+        "one more behind it"
+    );
+    assert_eq!(
+        shift("f({x: x, y: 1000});\n", "").1,
+        shift("f({x, y: 1e3});\n", "").1
+    );
+    let ours = |mappings: &str| {
+        mapped(
+            "f(\n  x,\n  (y + z)\n);\n",
+            &format!(r#"{{"sources":["a.res"],"mappings":"{mappings}"}}"#),
+        )
+    };
+    let count = |mappings: &str| differences(&expected, &ours(mappings).unwrap().0).1.len();
     assert_eq!(count("AAAA;EAAE;EAAE"), 0);
     assert_eq!(count("AAAA;EAAE;GAAE"), 2, "behind the parenthesis");
     assert_eq!(count("AAAA;EAAE;IAAE"), 2, "another token");
@@ -194,5 +460,8 @@ fn the_comparison_sees_every_kind_of_difference() {
     assert_eq!(count("AAAA;EAAE,EAAA;EAAE"), 1, "doubled at the next token");
     assert_eq!(count("AAAA;EAAE;EAAC"), 2, "another original column");
     assert_eq!(count("AAAA;EAAI;EAAF"), 4, "swapped");
-    assert!(mapped("abc;\n", r#"{"sources":["a.res"],"mappings":"CAAA"}"#).is_err(), "inside of a token");
+    assert!(
+        mapped("abc;\n", r#"{"sources":["a.res"],"mappings":"CAAA"}"#).is_err(),
+        "inside of a token"
+    );
 }
