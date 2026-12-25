@@ -7,7 +7,7 @@ use super::decl_oracle::{
 use super::report_tests::{RAISED, reports_of, todays_reports_with};
 use super::unit::{Opens, Unit};
 use super::walk_oracle::{Ways, new_values_of, values_of};
-use super::{Stop, steps};
+use super::{Declined, Stop, steps};
 use crate::binary_ast::derive::fixtures::{DECLARATIONS, FAILING, LIBRARY, RECORD_LIBRARY};
 use crate::binary_ast::derive::plan::ObligationIdx;
 use crate::diagnostics::WarningConfig;
@@ -316,7 +316,15 @@ const CONDITIONS: &[(&str, &str, &str)] = &[
         "value _.intToJson",
     ),
     (
-        "module Spice = {include Spice; let intFromJson = (_: JSON.t) => Error(1)}",
+        // An error of another type, which every value of the body agrees on.
+        "module Spice = {
+          include Spice
+          let intFromJson = (_: JSON.t) => Error(1)
+          let error = (~path=?, _: string, _: JSON.t) => {
+            let _: option<string> = path
+            Error(1)
+          }
+        }",
         "@spice.decode type t = {x: int}",
         "type _.decodeError",
     ),
@@ -366,6 +374,25 @@ fn every_condition_of_an_obligation_is_asked() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+/// A private type of the unit is matched on by its encoder and built by its decoder, so
+/// today's checker accepts the first and refuses the second. The new checker knows no
+/// private type yet; when it does, the first is accepted here too and the second falls
+/// back.
+#[test]
+fn a_codec_of_a_private_type_waits_for_private_types() {
+    let around = Around::new(&[("Lib", RECORD_LIBRARY)]);
+    let mut side = around.library.worker();
+    for body in ["A(int) | B", "{a: int}"] {
+        for (derive, accepted) in [("@spice.encode", true), ("@spice.decode", false)] {
+            let text = format!("{derive} type t = private {body}");
+            assert_eq!(around.today(&text).is_ok(), accepted, "{text}");
+            let (answer, items) = around.new_checker(&mut side, &text, true);
+            assert_eq!(items, 1, "{text}");
+            assert_eq!(answer, Err(Stop::Declined(Declined::PrivateType)), "{text}");
+        }
+    }
 }
 
 /// Two candidates of a name are a warning when 41 is on, which only the general form

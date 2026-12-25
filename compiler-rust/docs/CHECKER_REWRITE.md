@@ -16737,6 +16737,19 @@ obligation.
   then `@spice type t = array<plain>`. R6g, under `RESCRIPT_CHECKER=both`, once the driver takes units with derived items.
 - *A record with a spread*, `@spice type t = {...r, x: int}`: declines as `RecordSpread` in the scan of declarations. R6e
   takes that away. Today's checker refuses its codec, so what is to come is a refusal.
+- *A constructor of the JSON type with an inline record*, a library with `String({s: string})`, `Object` or `Array` so, and
+  `@spice type t = {x: int}`: declines as `InlineRecord`. Today's checker takes such a constructor only when it is the
+  declaration's own (`cstr_inlined`, `of != Owner::Declared`, `types/derived.rs`) and refuses the unit.
+  `Walker::constructor_obligation` has no such condition, so it would be a wrong accept. The slice that takes inline
+  records adds the condition, `Stop::General`, and the program to `CONDITIONS`.
+- *A private type of the unit*, `@spice.encode type t = private A(int) | B`, which today's checker accepts, and the same with
+  `@spice.decode`, which it refuses: decline as `PrivateType`. The conditions are there
+  (`first_member` of a built label, `constructor_obligation`), untested for a type of the unit. The slice that takes private
+  types: `a_codec_of_a_private_type_waits_for_private_types` fails then and says what is to come.
+- *A name of the library declared in the unit itself*: a local module `Spice`, `JSON`, `Option` or `Array`, one that comes by
+  an `open` or an `include`, and a functor's parameter of that name. They decline as `Module`, `Open`, `Include` or
+  `ModuleType`, so no plan is judged there yet. The programs of `CONDITIONS` cover the same through a unit that is
+  opened. The slice of modules repeats them inside the unit, plan against general form against today's checker.
 
 **Unsure.** (1) Whether a member of another unit found by a path has the spelling of the alias in the instance as
 today's checker prints it; the printed types decide. (2) Whether `Walker::label` and today's `label_access` agree when the
