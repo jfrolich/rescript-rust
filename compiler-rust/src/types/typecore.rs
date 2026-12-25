@@ -16399,7 +16399,7 @@ pub(crate) fn label_access(
         if let Some(module_path) = module_access_path {
             if is_local_module_access_path(&module_path) {
                 let mut visited_arg = HashSet::new();
-                qualify_module_local_type_paths_from_module_descr_in_place(
+                qualify_module_local_type_paths_in_place(
                     tctx.type_ctx,
                     env,
                     &mut tctx.persistent_env,
@@ -16408,7 +16408,7 @@ pub(crate) fn label_access(
                     &mut visited_arg,
                 );
                 let mut visited_res = HashSet::new();
-                qualify_module_local_type_paths_from_module_descr_in_place(
+                qualify_module_local_type_paths_in_place(
                     tctx.type_ctx,
                     env,
                     &mut tctx.persistent_env,
@@ -16588,7 +16588,7 @@ fn type_setfield(
                 if let Some(module_path) = module_access_path {
                     if is_local_module_access_path(&module_path) {
                         let mut visited_arg = HashSet::new();
-                        qualify_module_local_type_paths_from_module_descr_in_place(
+                        qualify_module_local_type_paths_in_place(
                             ctx,
                             env,
                             &mut tctx.persistent_env,
@@ -16597,7 +16597,7 @@ fn type_setfield(
                             &mut visited_arg,
                         );
                         let mut visited_res = HashSet::new();
-                        qualify_module_local_type_paths_from_module_descr_in_place(
+                        qualify_module_local_type_paths_in_place(
                             ctx,
                             env,
                             &mut tctx.persistent_env,
@@ -21885,7 +21885,6 @@ fn copy_lookup_extension_constructor(
 fn copy_lookup_module_type_with_paths<TP, MP>(
     module_type: &crate::types::decl::ModuleType,
     ctx: &TypeContext,
-    cache: &mut TypeExprRefMap<TypeExprRef>,
     type_path: &TP,
     module_path: &MP,
 ) -> crate::types::decl::ModuleType
@@ -21910,7 +21909,6 @@ where
                 Box::new(copy_lookup_module_type_with_paths(
                     inner,
                     ctx,
-                    cache,
                     type_path,
                     module_path,
                 ))
@@ -21918,14 +21916,25 @@ where
             result: Box::new(copy_lookup_module_type_with_paths(
                 result,
                 ctx,
-                cache,
                 type_path,
                 module_path,
             )),
         },
+        // A type node two signatures share (`module type of M` beside `M`, the
+        // parameter of a functor that returns it) is one node a signature in
+        // the copy: the binders of the two may have the same stamps, and the
+        // copy is qualified in place, each signature with its own path.
+        // `Subst.type_expr` (compiler/ml/subst.ml) copies for every item.
         crate::types::decl::ModuleType::MtySignature(sig_items) => {
+            let mut cache = TypeExprRefMap::new();
             crate::types::decl::ModuleType::MtySignature(std::sync::Arc::new(
-                copy_lookup_signature_with_paths(sig_items, ctx, cache, type_path, module_path),
+                copy_lookup_signature_with_paths(
+                    sig_items,
+                    ctx,
+                    &mut cache,
+                    type_path,
+                    module_path,
+                ),
             ))
         }
     }
@@ -21934,12 +21943,10 @@ where
 fn copy_lookup_module_type(
     module_type: &crate::types::decl::ModuleType,
     ctx: &TypeContext,
-    cache: &mut TypeExprRefMap<TypeExprRef>,
 ) -> crate::types::decl::ModuleType {
     copy_lookup_module_type_with_paths(
         module_type,
         ctx,
-        cache,
         &clone_copy_lookup_path,
         &copy_alias_target,
     )
@@ -22016,7 +22023,6 @@ where
                             md_type: copy_lookup_module_type_with_paths(
                                 &md.md_type,
                                 ctx,
-                                cache,
                                 type_path,
                                 module_path,
                             ),
@@ -22037,7 +22043,6 @@ where
                                 copy_lookup_module_type_with_paths(
                                     mty,
                                     ctx,
-                                    cache,
                                     type_path,
                                     module_path,
                                 )
@@ -22330,8 +22335,7 @@ pub(crate) fn copy_lookup_module_type_for_subst(
             copy_lookup_module_type_for_subst(module_type, ctx)
         });
     }
-    let mut cache = TypeExprRefMap::new();
-    ctx.with_copy_session(|| copy_lookup_module_type(module_type, ctx, &mut cache))
+    ctx.with_copy_session(|| copy_lookup_module_type(module_type, ctx))
 }
 
 // ============================================================================
@@ -23453,7 +23457,7 @@ fn expand_type_path_for_compare(
                     }
                     if let PathView::Pdot(parent, leaf_name, _) = path.view() {
                         if let Some(alias_target) =
-                            alias_target_for_module_path(parent, env, pers_env, ctx)
+                            module_alias_target_for_path(parent, env, pers_env, ctx)
                         {
                             let target_path = Path::pdot(alias_target, leaf_name.as_str());
                             let expanded = expand_type_path_for_compare(
@@ -24939,69 +24943,13 @@ fn disambiguate_label(
     selected
 }
 
-/// Type-directed constructor disambiguation.
-///
-/// When a constructor like `A` is used without qualification and is not found
-/// in the local env, look at the expected type to find which type defines it.
-/// For example, if the expected type is `M.t` and `M.t` is defined as `A | B(int)`,
-/// we can resolve the unqualified `A` constructor.
-// Rust-side path qualification for copied label/constructor type nodes.
-// The alias lookup callback mirrors OCaml's two environment paths:
-// compiler/ml/env.ml:865-882 `find_module ~alias` forces `comp_modules`;
-// compiler/ml/env.ml:781-793 `find_module_descr` reads component descriptors
-// without forcing child module declarations.
-type FindModuleAliasTarget<'a> = fn(
-    &Path,
-    &Env,
-    &mut Option<crate::cmi::persistent_env::PersistentEnv>,
-    &'a crate::types::context::TypeContext,
-) -> Option<Path>;
-
+/// Path qualification for copied label and constructor type nodes.
 fn qualify_module_local_type_paths_in_place(
     ctx: &crate::types::context::TypeContext,
     env: &Env,
     pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
     ty: TypeExprRef,
     module_access_path: &Path,
-    visited: &mut HashSet<TypeExprRef>,
-) {
-    qualify_module_local_type_paths_with_alias_lookup_in_place(
-        ctx,
-        env,
-        pers_env,
-        ty,
-        module_access_path,
-        alias_target_for_module_path,
-        visited,
-    );
-}
-
-fn qualify_module_local_type_paths_from_module_descr_in_place(
-    ctx: &crate::types::context::TypeContext,
-    env: &Env,
-    pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
-    ty: TypeExprRef,
-    module_access_path: &Path,
-    visited: &mut HashSet<TypeExprRef>,
-) {
-    qualify_module_local_type_paths_with_alias_lookup_in_place(
-        ctx,
-        env,
-        pers_env,
-        ty,
-        module_access_path,
-        raw_alias_target_for_module_path,
-        visited,
-    );
-}
-
-fn qualify_module_local_type_paths_with_alias_lookup_in_place<'a>(
-    ctx: &'a crate::types::context::TypeContext,
-    env: &Env,
-    pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
-    ty: TypeExprRef,
-    module_access_path: &Path,
-    alias_target_lookup: FindModuleAliasTarget<'a>,
     visited: &mut HashSet<TypeExprRef>,
 ) {
     use crate::types::type_expr::RowField;
@@ -25138,30 +25086,19 @@ fn qualify_module_local_type_paths_with_alias_lookup_in_place<'a>(
             path, args, abbrev, ..
         } => {
             for arg in ctx.type_list(args).iter() {
-                qualify_module_local_type_paths_with_alias_lookup_in_place(
+                qualify_module_local_type_paths_in_place(
                     ctx,
                     env,
                     pers_env,
                     arg,
                     module_access_path,
-                    alias_target_lookup,
                     visited,
                 );
             }
             let mut rewritten_path: Option<Path> = None;
 
-            let alias_target = if path_non_apply_root_is_persistent_or_global(module_access_path) {
-                // OCaml compiler/ml/env.ml:781-793 and env.ml:1000-1007
-                // navigate persistent component paths through
-                // `find_module_descr`, reading `ps_comps` or child
-                // `comp_components` without forcing env.ml:1568's
-                // `comp_modules` thunk. Local aliases such as
-                // `module J = Js.Json` are non-persistent and still use
-                // env.ml:865-882's forcing module-declaration lookup.
-                raw_alias_target_for_module_path(module_access_path, env, pers_env, ctx)
-            } else {
-                alias_target_lookup(module_access_path, env, pers_env, ctx)
-            };
+            let alias_target =
+                module_alias_target_for_path(module_access_path, env, pers_env, ctx);
 
             if let Some(alias_target) = alias_target {
                 let direct_alias_target_parent = if let PathView::Pdot(parent, _, _) = path.view() {
@@ -25320,78 +25257,71 @@ fn qualify_module_local_type_paths_with_alias_lookup_in_place<'a>(
         }
         TypeDesc::Tarrow { args, ret } => {
             for arg in ctx.type_args(args) {
-                qualify_module_local_type_paths_with_alias_lookup_in_place(
+                qualify_module_local_type_paths_in_place(
                     ctx,
                     env,
                     pers_env,
                     arg.typ,
                     module_access_path,
-                    alias_target_lookup,
                     visited,
                 );
             }
-            qualify_module_local_type_paths_with_alias_lookup_in_place(
+            qualify_module_local_type_paths_in_place(
                 ctx,
                 env,
                 pers_env,
                 ret,
                 module_access_path,
-                alias_target_lookup,
                 visited,
             );
         }
         TypeDesc::Ttuple(types) => {
             for item in ctx.type_list(types).iter() {
-                qualify_module_local_type_paths_with_alias_lookup_in_place(
+                qualify_module_local_type_paths_in_place(
                     ctx,
                     env,
                     pers_env,
                     item,
                     module_access_path,
-                    alias_target_lookup,
                     visited,
                 );
             }
         }
         TypeDesc::Tlink(target) | TypeDesc::Tsubst(target) => {
-            qualify_module_local_type_paths_with_alias_lookup_in_place(
+            qualify_module_local_type_paths_in_place(
                 ctx,
                 env,
                 pers_env,
                 target,
                 module_access_path,
-                alias_target_lookup,
                 visited,
             );
         }
         TypeDesc::Tobject { fields } => {
-            qualify_module_local_type_paths_with_alias_lookup_in_place(
+            qualify_module_local_type_paths_in_place(
                 ctx,
                 env,
                 pers_env,
                 fields,
                 module_access_path,
-                alias_target_lookup,
                 visited,
             );
         }
         TypeDesc::Tfield { typ, rest, .. } => {
-            qualify_module_local_type_paths_with_alias_lookup_in_place(
+            qualify_module_local_type_paths_in_place(
                 ctx,
                 env,
                 pers_env,
                 typ,
                 module_access_path,
-                alias_target_lookup,
                 visited,
             );
-            qualify_module_local_type_paths_with_alias_lookup_in_place(
+            qualify_module_local_type_paths_in_place(
                 ctx,
                 env,
                 pers_env,
                 rest,
                 module_access_path,
-                alias_target_lookup,
                 visited,
             );
         }
@@ -25400,25 +25330,23 @@ fn qualify_module_local_type_paths_with_alias_lookup_in_place<'a>(
             for (_label, field) in &row.row_fields {
                 match field {
                     RowField::Rpresent(Some(ty)) => {
-                        qualify_module_local_type_paths_with_alias_lookup_in_place(
+                        qualify_module_local_type_paths_in_place(
                             ctx,
                             env,
                             pers_env,
                             *ty,
                             module_access_path,
-                            alias_target_lookup,
                             visited,
                         );
                     }
                     RowField::Reither { types, .. } => {
                         for ty in types {
-                            qualify_module_local_type_paths_with_alias_lookup_in_place(
+                            qualify_module_local_type_paths_in_place(
                                 ctx,
                                 env,
                                 pers_env,
                                 *ty,
                                 module_access_path,
-                                alias_target_lookup,
                                 visited,
                             );
                         }
@@ -25426,60 +25354,55 @@ fn qualify_module_local_type_paths_with_alias_lookup_in_place<'a>(
                     _ => {}
                 }
             }
-            qualify_module_local_type_paths_with_alias_lookup_in_place(
+            qualify_module_local_type_paths_in_place(
                 ctx,
                 env,
                 pers_env,
                 row.row_more,
                 module_access_path,
-                alias_target_lookup,
                 visited,
             );
             if let Some((_, args)) = &row.row_name {
                 for item in args {
-                    qualify_module_local_type_paths_with_alias_lookup_in_place(
+                    qualify_module_local_type_paths_in_place(
                         ctx,
                         env,
                         pers_env,
                         *item,
                         module_access_path,
-                        alias_target_lookup,
                         visited,
                     );
                 }
             }
         }
         TypeDesc::Tpoly { body, vars } => {
-            qualify_module_local_type_paths_with_alias_lookup_in_place(
+            qualify_module_local_type_paths_in_place(
                 ctx,
                 env,
                 pers_env,
                 body,
                 module_access_path,
-                alias_target_lookup,
                 visited,
             );
             for var in ctx.type_list(vars).iter() {
-                qualify_module_local_type_paths_with_alias_lookup_in_place(
+                qualify_module_local_type_paths_in_place(
                     ctx,
                     env,
                     pers_env,
                     var,
                     module_access_path,
-                    alias_target_lookup,
                     visited,
                 );
             }
         }
         TypeDesc::Tpackage { args, .. } => {
             for item in ctx.type_list(args).iter() {
-                qualify_module_local_type_paths_with_alias_lookup_in_place(
+                qualify_module_local_type_paths_in_place(
                     ctx,
                     env,
                     pers_env,
                     item,
                     module_access_path,
-                    alias_target_lookup,
                     visited,
                 );
             }
@@ -27685,6 +27608,7 @@ fn qualify_resolved_signature_for_access_path_inner(
         rebind_direct_sig_type_family_to_access_path(ctx, access_path, &mut sig);
     }
     if let Some(old_name) = resolved_name {
+        let unit = Ident::create_persistent(old_name);
         let resolved_alias_to_persistent_root = matches!(
             mty.ident_or_alias_path().map(|p| p.view()),
             Some(PathView::Pident(alias_id))
@@ -27701,13 +27625,13 @@ fn qualify_resolved_signature_for_access_path_inner(
             let prefix_target = std::sync::Arc::new(*access_path);
             crate::cmi::persistent_env::rewrite_module_prefix_in_sig_shallow(
                 &sig,
-                old_name,
+                &unit,
                 &prefix_target,
                 ctx,
             );
             crate::cmi::persistent_env::rewrite_module_prefix_paths_in_sig_shallow(
                 &mut sig,
-                old_name,
+                &unit,
                 &prefix_target,
                 ctx,
             );
@@ -27715,13 +27639,13 @@ fn qualify_resolved_signature_for_access_path_inner(
             let prefix_target = std::sync::Arc::new(*access_path);
             crate::cmi::persistent_env::rewrite_module_prefix_in_sig(
                 &sig,
-                old_name,
+                &unit,
                 &prefix_target,
                 ctx,
             );
             crate::cmi::persistent_env::rewrite_module_prefix_paths_in_sig(
                 &mut sig,
-                old_name,
+                &unit,
                 &prefix_target,
                 ctx,
             );
@@ -27757,13 +27681,13 @@ fn qualify_resolved_signature_for_access_path_inner(
                 let prefix_target = std::sync::Arc::new(*access_path);
                 crate::cmi::persistent_env::rewrite_module_prefix_in_sig_shallow(
                     &sig,
-                    alias_id.name(),
+                    alias_id,
                     &prefix_target,
                     ctx,
                 );
                 crate::cmi::persistent_env::rewrite_module_prefix_paths_in_sig_shallow(
                     &mut sig,
-                    alias_id.name(),
+                    alias_id,
                     &prefix_target,
                     ctx,
                 );
@@ -27795,13 +27719,13 @@ fn qualify_resolved_signature_for_access_path_inner(
                 let prefix_target = std::sync::Arc::new(*access_path);
                 crate::cmi::persistent_env::rewrite_module_prefix_in_sig_shallow(
                     &sig,
-                    alias_id.name(),
+                    alias_id,
                     &prefix_target,
                     ctx,
                 );
                 crate::cmi::persistent_env::rewrite_module_prefix_paths_in_sig_shallow(
                     &mut sig,
-                    alias_id.name(),
+                    alias_id,
                     &prefix_target,
                     ctx,
                 );
@@ -27890,9 +27814,7 @@ fn lookup_pident_module_for_path<'a>(
     if id.is_persistent() {
         env.lookup_module_ident_exact(id).ok()
     } else {
-        env.find_module_same(id)
-            .or_else(|_| env.find_module(id.name_atom()))
-            .ok()
+        env.find_module_same(id).ok()
     }
 }
 
@@ -28147,16 +28069,17 @@ fn build_module_signature_for_path(
             }
             if let Some(ref old_name) = resolved_name {
                 if should_rewrite_nested_alias_self_path(ctx, old_name, &resolved_parent_path) {
+                    let unit = Ident::create_persistent(old_name);
                     let prefix_target = std::sync::Arc::new(access_path);
                     crate::cmi::persistent_env::rewrite_module_prefix_in_sig(
                         &sig,
-                        old_name,
+                        &unit,
                         &prefix_target,
                         ctx,
                     );
                     crate::cmi::persistent_env::rewrite_module_prefix_paths_in_sig(
                         &mut sig,
-                        old_name,
+                        &unit,
                         &prefix_target,
                         ctx,
                     );
@@ -28191,13 +28114,13 @@ fn build_module_signature_for_path(
                             let prefix_target = std::sync::Arc::new(access_path);
                             crate::cmi::persistent_env::rewrite_module_prefix_in_sig(
                                 &sig,
-                                alias_id.name(),
+                                alias_id,
                                 &prefix_target,
                                 ctx,
                             );
                             crate::cmi::persistent_env::rewrite_module_prefix_paths_in_sig(
                                 &mut sig,
-                                alias_id.name(),
+                                alias_id,
                                 &prefix_target,
                                 ctx,
                             );
@@ -28304,44 +28227,9 @@ pub(crate) fn resolve_module_signature_for_path_shared(
     })
 }
 
-pub(crate) fn alias_target_for_module_path(
-    module_path: &Path,
-    env: &Env,
-    pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
-    ctx: &crate::types::context::TypeContext,
-) -> Option<Path> {
-    match module_path.view() {
-        PathView::Pident(id) => {
-            // OCaml compiler/ml/env.ml:865-875 resolves an exact
-            // `Path.Pident` module through `IdTbl.find_same`; env.ml:285-290
-            // skips opened component tables. Do not let a same-name opened
-            // alias answer alias-target scraping for an already-selected path.
-            let md = env.find_module_same(id).ok()?;
-            match &md.md_type {
-                crate::types::decl::ModuleType::MtyAlias(..)
-                | crate::types::decl::ModuleType::MtyIdent(_) => {
-                    md.md_type.ident_or_alias_path().cloned()
-                }
-                _ => None,
-            }
-        }
-        PathView::Pdot(parent, module_name, _) => {
-            with_resolved_module_components_for_path(parent, env, pers_env, ctx, |components| {
-                // OCaml compiler/ml/typecore.ml:776-787 `expand_path` asks
-                // compiler/ml/env.ml:800-813 `Env.find_type` before falling
-                // back to `Env.normalize_path`. For a dotted type path, that
-                // first step descends through env.ml:781-793
-                // `find_module_descr` and the component table; it does not
-                // force env.ml:1568's `comp_modules` thunk just to inspect a
-                // module alias while comparing constructor result paths.
-                components.lookup_module_alias_target(module_name.as_str(), true, ctx)
-                    .map(|target| *target)
-            })?
-        }
-        PathView::Papply(_, _) => None,
-    }
-}
-
+/// The target of the module at `module_path` when it is declared as an alias
+/// (`module_alias_target`, compiler/ml/env.ml:985-989). A module declared with
+/// a module type by name is none: that name is the path of a module type.
 pub(crate) fn module_alias_target_for_path(
     module_path: &Path,
     env: &Env,
@@ -28372,33 +28260,7 @@ pub(crate) fn module_alias_target_for_path(
                 // compiler/ml/subst.ml:378-400-style identifier renaming
                 // before OCaml's env.ml:865-882 `find_module` path asks for
                 // the module declaration itself.
-                components.lookup_module_alias_target(module_name.as_str(), false, ctx)
-                    .map(|target| *target)
-            })?
-        }
-        PathView::Papply(_, _) => None,
-    }
-}
-
-fn raw_alias_target_for_module_path(
-    module_path: &Path,
-    env: &Env,
-    pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
-    ctx: &crate::types::context::TypeContext,
-) -> Option<Path> {
-    match module_path.view() {
-        PathView::Pident(_) => alias_target_for_module_path(module_path, env, pers_env, ctx),
-        PathView::Pdot(parent, module_name, _) => {
-            with_resolved_module_components_for_path(parent, env, pers_env, ctx, |components| {
-                // OCaml compiler/ml/env.ml:781-793 lets
-                // `find_module_descr` descend through component tables, while
-                // env.ml:865-882 only forces `comp_modules` for callers that
-                // need the module declaration itself. This raw alias probe is
-                // used while mirroring compiler/ml/subst.ml:91-95 prefix
-                // rewriting of copied type paths, so inspect the component
-                // declaration without running compiler/ml/subst.ml:378-400
-                // child-signature identifier freshening.
-                components.lookup_module_alias_target(module_name.as_str(), true, ctx)
+                components.lookup_module_alias_target(module_name.as_str(), ctx)
                     .map(|target| *target)
             })?
         }
@@ -28686,9 +28548,8 @@ fn lookup_type_decl_for_path_with_cache_mode(
             if let Some(md) = lookup_pident_module_for_path(env, parent_id) {
                 use crate::types::decl::ModuleType;
                 match &md.md_type {
-                    ModuleType::MtyAlias(..) | ModuleType::MtyIdent(_) => {
-                        let alias_path = md.md_type.ident_or_alias_path().unwrap();
-                        let resolved_path = Path::pdot(*alias_path, type_name.as_str());
+                    ModuleType::MtyAlias(_, alias_path) => {
+                        let resolved_path = Path::pdot(**alias_path, type_name.as_str());
                         if let Some(decl) =
                             crate::types::ctype::resolve_type_through_modules(ctx, &resolved_path)
                         {

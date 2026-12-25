@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import unittest
 from pathlib import Path
-from tc_coverage import CHECKED, answers, counts, regressions
+from tc_coverage import CHECKED, answers, compare, counts
 
 
 def declined(reason, *units):
@@ -39,37 +39,43 @@ class CoverageTests(unittest.TestCase):
     BEFORE = {("test", "Open"): 2, ("test", "Include"): 1, ("other", "Module"): 9}
     UNITS = {"a": "Open", "b": "Open", "c": "Include", "d": CHECKED}
 
-    def lost(self, units, known=True):
-        return regressions(self.BEFORE, self.UNITS if known else None, "test", units)
+    def compare(self, units, known=True):
+        return compare(self.BEFORE, self.UNITS if known else None, "test", units)
 
-    def test_what_is_as_it_was_or_better_passes(self):
-        self.assertEqual(self.lost(self.UNITS), [])
-        self.assertEqual(self.lost({**self.UNITS, "a": CHECKED, "c": CHECKED}), [])
+    def test_what_is_as_it_was_passes(self):
+        self.assertEqual(self.compare(self.UNITS), ([], []))
 
-    def test_a_new_file_does_not_fail(self):
-        self.assertEqual(self.lost({**self.UNITS, "new": "Open", "newer": CHECKED}), [])
+    def test_a_lost_unit_fails(self):
+        lost = [("d", CHECKED, "Open")]
+        self.assertEqual(self.compare({**self.UNITS, "d": "Open"}), (lost, []))
+        # Neither a gain nor a unit that is gone hides it.
+        self.assertEqual(self.compare({**self.UNITS, "a": CHECKED, "d": "Open"}),
+                         (lost, ["Open -> Checked: 1"]))
+        self.assertEqual(self.compare({"b": "Open", "c": "Include", "d": "Open"}), (lost, []))
 
-    def test_a_unit_that_was_there_fails(self):
-        self.assertEqual(self.lost({**self.UNITS, "d": "Open"}), [
-            ("d", CHECKED, "Open"), ("Open", 2, 3)])
-        self.assertEqual(self.lost({**self.UNITS, "b": "Include"}), [("Include", 1, 2)])
+    def test_a_gained_unit_is_to_be_recorded(self):
+        self.assertEqual(self.compare({**self.UNITS, "a": CHECKED, "b": CHECKED}),
+                         ([], ["Open -> Checked: 2"]))
 
-    def test_a_removed_unit_hides_no_loss(self):
-        units = {"b": "Open", "c": "Include", "d": "Open"}
-        self.assertEqual(self.lost(units), [("d", CHECKED, "Open"), ("Open", 1, 2)])
+    def test_a_moved_unit_is_to_be_recorded(self):
+        self.assertEqual(self.compare({**self.UNITS, "b": "Include"}), ([], ["Open -> Include: 1"]))
+        # Known, though not of this corpus.
+        self.assertEqual(self.compare({**self.UNITS, "b": "Module"}), ([], ["Open -> Module: 1"]))
 
-    def test_a_gained_unit_hides_no_loss(self):
-        self.assertEqual(self.lost({**self.UNITS, "a": CHECKED, "d": "Open"}),
-                         [("d", CHECKED, "Open")])
+    def test_a_new_file_is_to_be_recorded(self):
+        self.assertEqual(self.compare({**self.UNITS, "new": "Open", "newer": CHECKED}),
+                         ([], ["new -> Checked: 1", "new -> Open: 1"]))
 
-    def test_a_new_reason_fails_whatever_the_unit(self):
-        self.assertEqual(self.lost({**self.UNITS, "new": "Module"}), [("Module", 0, 1)])
-        self.assertEqual(self.lost({**self.UNITS, "a": "Module"}), [("Module", 0, 1)])
+    def test_an_unknown_reason_fails_whatever_the_unit(self):
+        for unit in ("new", "a"):
+            lost, _ = self.compare({**self.UNITS, unit: "Try"})
+            self.assertEqual(lost, [("Try", 0, 1)])
 
-    def test_a_corpus_without_paths_is_compared_by_its_counts(self):
-        self.assertEqual(self.lost(self.UNITS, known=False), [])
-        self.assertEqual(self.lost({**self.UNITS, "new": "Open"}, known=False), [("Open", 2, 3)])
-        self.assertEqual(self.lost({**self.UNITS, "new": "Module"}, known=False), [("Module", 0, 1)])
+    def test_a_corpus_without_paths_has_its_reasons_held(self):
+        self.assertEqual(self.compare(self.UNITS, known=False), ([], []))
+        self.assertEqual(self.compare({**self.UNITS, "new": "Open"}, known=False), ([], ["Open 2 -> 3"]))
+        self.assertEqual(self.compare({**self.UNITS, "new": "Try"}, known=False),
+                         ([("Try", 0, 1)], ["Try 0 -> 1"]))
 
 
 if __name__ == "__main__":

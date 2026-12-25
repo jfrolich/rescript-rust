@@ -3301,8 +3301,7 @@ pub(crate) fn resolve_module_signature_through_cmi_shared(
                                 );
                                 Some(sig.clone())
                             }
-                            ModuleType::MtyAlias(..) | ModuleType::MtyIdent(_) => {
-                                let alias_path = md.md_type.ident_or_alias_path().unwrap();
+                            ModuleType::MtyAlias(_, alias_path) => {
                                 resolve_module_signature_through_cmi_shared(
                                     ctx, load_paths, alias_path, visiting,
                                 )
@@ -3368,8 +3367,7 @@ fn resolve_module_signature_through_persistent_env_shared(
                     if id.name() == module_name {
                         resolved = match &md.md_type {
                             ModuleType::MtySignature(sig) => Some(sig.clone()),
-                            ModuleType::MtyAlias(..) | ModuleType::MtyIdent(_) => {
-                                let alias_path = md.md_type.ident_or_alias_path().unwrap();
+                            ModuleType::MtyAlias(_, alias_path) => {
                                 resolve_module_signature_through_persistent_env_shared(
                                     ctx, alias_path, visiting,
                                 )
@@ -4040,9 +4038,7 @@ fn lookup_component_module_sig_type(
             let module_decl = if id.is_persistent() {
                 env.lookup_module_ident_exact(id).ok()
             } else {
-                env.find_module_same(id)
-                    .or_else(|_| env.find_module(id.name_atom()))
-                    .ok()
+                env.find_module_same(id).ok()
             };
             module_decl.and_then(|md| match &md.md_type {
                 super::decl::ModuleType::MtySignature(sig) => Some(sig.clone()),

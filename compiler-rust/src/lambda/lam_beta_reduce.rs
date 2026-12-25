@@ -5,7 +5,6 @@ use ahash::AHashSet;
 
 use crate::context::IdGenerator;
 use crate::ident::Ident;
-use crate::lambda::LamLoc;
 use crate::lambda::arena::{Lam, LamArena, Node};
 use crate::lambda::lam_analysis::{delay_safe, no_side_effects};
 use crate::lambda::lam_closure::StatsMap;
@@ -445,20 +444,9 @@ fn propagate(
                     continue;
                 }
                 let new_param = param.rename(id_gen);
-                let boxed = is_boxed_optional_binding(a, arg);
-                let binding = if boxed {
-                    a.prim(Primitive::Pidentity, &[arg], LamLoc::NONE)
-                } else {
-                    arg
-                };
-                rest_bindings.push((new_param, binding));
+                rest_bindings.push((new_param, arg));
                 let v = a.var(new_param);
-                let replacement = if boxed {
-                    a.prim(Primitive::Pidentity, &[v], LamLoc::NONE)
-                } else {
-                    v
-                };
-                substitution.insert(*param, replacement);
+                substitution.insert(*param, v);
             }
         }
     }
@@ -484,13 +472,6 @@ fn register_bound_param_kind(a: &LamArena, ident_tbl: &mut IdentTable, param: &I
         }
         _ => {}
     }
-}
-
-fn is_boxed_optional_binding(a: &LamArena, arg: Lam) -> bool {
-    matches!(
-        a.as_prim(arg),
-        Some((Primitive::PnullToOpt | Primitive::PnullUndefinedToOpt, _, _))
-    )
 }
 
 /// `Lam_bounded_vars.rewrite`: substitute and give every binder of `lam` a
@@ -699,6 +680,7 @@ pub(crate) fn max_ident_stamp_in_lambda(a: &LamArena, lam: Lam) -> i32 {
 mod regression_tests {
     use super::*;
     use crate::ident::IdentFlags;
+    use crate::lambda::LamLoc;
     fn ids(start: i32, count: usize) -> Vec<Ident> {
         (0..count)
             .map(|i| Ident::new(format!("p{i}"), start + i as i32, IdentFlags::NONE))
