@@ -292,6 +292,8 @@ tests/tests Open tests/tests/src/char_range_test.res
 tests/tests Expression tests/tests/src/checker_identity_comparison_a.res
 tests/tests Expression tests/tests/src/checker_identity_comparison_b.res
 tests/tests Expression tests/tests/src/checker_identity_comparison_c.res
+tests/tests Module tests/tests/src/child_of_alias_and_top_module.res
+tests/tests Open tests/tests/src/child_of_alias_and_top_module_test.res
 tests/tests Open tests/tests/src/chn_test.res
 tests/tests ObjectExpression tests/tests/src/class_type_ffi_test.res
 tests/tests Module tests/tests/src/coerce_spread_inline_record_test.res
@@ -452,9 +454,13 @@ tests/tests Module tests/tests/src/functor_def.res
 tests/tests Module tests/tests/src/functor_ffi.res
 tests/tests ModuleType tests/tests/src/functor_include_parameter.res
 tests/tests Checked tests/tests/src/functor_inst.res
+tests/tests Module tests/tests/src/functor_parameter_inner_alias.res
+tests/tests Open tests/tests/src/functor_parameter_inner_alias_test.res
 tests/tests ModuleType tests/tests/src/functor_parameter_modtype_abstract.res
 tests/tests ModuleType tests/tests/src/functor_parameter_modtype_expansion.res
 tests/tests Module tests/tests/src/functor_parameter_modtype_extension.res
+tests/tests ModuleType tests/tests/src/functor_result_read_twice.res
+tests/tests Open tests/tests/src/functor_result_read_twice_test.res
 tests/tests Module tests/tests/src/functor_unnamed_argument.res
 tests/tests ModuleType tests/tests/src/functors.res
 tests/tests Module tests/tests/src/functors_one_arg_at_a_time.res
@@ -775,6 +781,8 @@ tests/tests Checked tests/tests/src/oxc_nested_nullish.res
 tests/tests FfiExternal tests/tests/src/oxc_optional_arrow.res
 tests/tests ModuleType tests/tests/src/package_deprecated_inclusion.res
 tests/tests ModuleType tests/tests/src/package_deprecated_inclusion.resi
+tests/tests Module tests/tests/src/package_module_type_same_name.res
+tests/tests Open tests/tests/src/package_module_type_same_name_test.res
 tests/tests ModuleType tests/tests/src/package_type_nondep.res
 tests/tests ModuleType tests/tests/src/package_type_subtype.res
 tests/tests ModuleType tests/tests/src/package_type_unify.res
@@ -827,6 +835,8 @@ tests/tests Checked tests/tests/src/rec_array_test.res
 tests/tests Open tests/tests/src/rec_fun_test.res
 tests/tests Open tests/tests/src/rec_module_test.res
 tests/tests Module tests/tests/src/recmodule.res
+tests/tests ModuleType tests/tests/src/recmodule_inner_alias.res
+tests/tests Open tests/tests/src/recmodule_inner_alias_test.res
 tests/tests Open tests/tests/src/record_coercion_mutable_test.res
 tests/tests Dict tests/tests/src/record_copy_purity.res
 tests/tests Open tests/tests/src/record_debug_test.res
@@ -1028,6 +1038,7 @@ tests/tests Exception tests/tests/src/topsort_test.res
 tests/tests Open tests/tests/src/tramp_fib_test.res
 tests/tests Open tests/tests/src/try_finally_test.res
 tests/tests Expression tests/tests/src/tuple_alloc.res
+tests/tests Open tests/tests/src/tuple_match_exception_test.res
 tests/tests Module tests/tests/src/type_abbreviation_chain.res
 tests/tests Module tests/tests/src/type_coercion_free_vars.res
 tests/tests Module tests/tests/src/type_disambiguate.res
@@ -1090,6 +1101,8 @@ tests/tests Interface tests/tests/src/weak_variable_interface_instantiation.res
 tests/tests Checked tests/tests/src/weak_variable_interface_instantiation.resi
 tests/tests ModuleType tests/tests/src/webpack_config.res
 tests/tests Open tests/tests/src/with_constraint_test.res
+tests/tests Module tests/tests/src/with_module_of_packages.res
+tests/tests Open tests/tests/src/with_module_of_packages_test.res
 tests/tests Module tests/tests/src/with_module_through_alias.res
 tests/tests Open tests/tests/src/with_module_through_alias_test.res
 tests/tests Module tests/tests/src/world_alias_backing.res

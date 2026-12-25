@@ -1,0 +1,1 @@
+- A module of a `module rec` group that takes a module from inside another of the group (`module M = P.M`) no longer compiles to JavaScript that names a variable that does not exist.

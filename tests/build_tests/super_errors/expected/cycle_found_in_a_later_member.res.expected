@@ -1,0 +1,11 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/cycle_found_in_a_later_member.res[0m:[2m6:1-20[0m
+
+  4 [2m│[0m type rec t1 = t2<t0>
+  5 [2m│[0m and t2<'a> = t1 constraint 'a = int
+  [1;31m6[0m [2m│[0m [1;31mand t3<'a> = t2<int>[0m
+  7 [2m│[0m 
+
+  The definition of t3 contains a cycle:
+  t2<int>

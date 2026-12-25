@@ -1,0 +1,1 @@
+- A module type taken through an alias (`module type of X` with `module X = A.Far.Mid`) no longer takes a nested module from the top level of `A` when that has a module of the same name; valid programs were refused and wrong ones accepted.

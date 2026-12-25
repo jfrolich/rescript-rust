@@ -151,7 +151,7 @@ fn new<'a>(q: &Q, b: &mut Builder<'a>, pool: &mut Pool, later: bool) -> S<'a> {
             _ => plain(&shell(q, &mut leaves), b, pool, false),
         };
         for (index, leaf) in leaves.iter().enumerate() {
-            let replaced = b.substitute(&mut statement, LATER + index as u32, 1, |b| built(leaf, b, pool));
+            let replaced = substitute(b, &mut statement, LATER + index as u32, 1, |b| built(leaf, b, pool));
             assert_eq!(replaced, 1, "{q:?}");
         }
         return statement;
@@ -327,15 +327,16 @@ fn new_text<'a>(b: &mut Builder<'a>, pool: &mut Pool, list: List) -> String {
     text(b, function)
 }
 
-/// The variables, names and functions `given` tells of, sorted.
+/// The variables and functions `given` tells of, sorted.
 fn told(given: &[Released]) -> Vec<u32> {
     let mut told: Vec<u32> = given
         .iter()
         .map(|given| match given {
             Released::Var { variable, .. } => *variable,
             Released::Binder(variable) => 1_000 + variable,
-            Released::Named { .. } => 2_000,
             Released::Function(_) => 3_000,
+            Released::Import { import, .. } => 4_000 + import,
+            Released::Wrapped | Released::Counter(_) => unreachable!("nothing here is one"),
         })
         .collect();
     told.sort_unstable();
@@ -871,8 +872,8 @@ fn a_guard_leaves_the_other_branch_where_it_is() {
 }
 
 /// The purity of a value into which a substitution puts an operand is out of
-/// date ([`Builder::substitute`]). It is written again before J-S3 and J-M14 read
-/// it: else they drop an effect, or keep a value that has none.
+/// date. It is written again before J-S3 and J-M14 read it
+/// ([`Builder::substitute_parameters`], what becomes pure): else they drop an effect, or keep a value that has none.
 #[test]
 fn a_purity_is_written_again_before_an_effect_is_dropped() {
     // The operation, what comes later, and whether it is pure then.
@@ -883,12 +884,16 @@ fn a_purity_is_written_again_before_an_effect_is_dropped() {
             let value = built(&bin(op, v(1), v(LATER)), &mut b, &mut pool);
             assert_ne!(value.row.has(flag::PURE), pure, "out of date after the substitution");
             let mut statement = b.exp(value);
-            assert_eq!(b.substitute(&mut statement, LATER, 1, |b| built(&later, b, &mut pool)), 1);
+            assert_eq!(substitute(&mut b, &mut statement, LATER, 1, |b| built(&later, b, &mut pool)), 1);
             let mut value = b.take_value(statement);
-            // What the substitution of the lowering has to do.
-            let Expression::BinaryExpression(node) = &value.expr else { panic!("an operation") };
-            value.row = Builder::bin_row(op, b.row(&node.left), b.row(&node.right));
-            b.rows[value.expr.node_id().index()] = value.row;
+            if pure {
+                assert!(value.row.has(flag::PURE), "the substitution wrote it");
+            } else {
+                // The lowering puts no impure value there: written by hand.
+                let Expression::BinaryExpression(node) = &value.expr else { panic!("an operation") };
+                value.row = Builder::bin_row(op, b.row(&node.left), b.row(&node.right));
+                b.rows[value.expr.node_id().index()] = value.row;
+            }
             let left = if is_test {
                 let statement = b.if_rule(value, List::EMPTY, List::EMPTY, &mut pool);
                 statement.row.kind == Kind::Exp

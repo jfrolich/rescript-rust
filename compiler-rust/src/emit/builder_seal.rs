@@ -153,13 +153,13 @@ fn is_trivial(row: Row) -> bool {
     matches!(row.kind, Kind::Number | Kind::Undefined)
 }
 
-/// `Err` for a node that has a position of the source map and is not printed
-/// as the statement or expression it was given to.
-fn unmapped(span: oxc_span::Span) -> Result<(), Unsupported> {
-    if span == SPAN { Ok(()) } else { Err(Unsupported("source map: statement without start token")) }
-}
-
 impl<'a> Builder<'a> {
+    /// `Err` for a node of the span `span` that has a position of the source map
+    /// and is not printed as the statement or expression it was given to. O(1).
+    fn unmapped(&self, span: oxc_span::Span) -> Result<(), Unsupported> {
+        if !self.mapped || span == SPAN { Ok(()) } else { Err(Unsupported("source map: statement without start token")) }
+    }
+
     /// The statements of the unit in print form. `list` is consumed. To be
     /// called once a unit, after the naming: [`Unit::name`] is read, and
     /// `var::QUALIFIED`.
@@ -172,6 +172,8 @@ impl<'a> Builder<'a> {
     /// builder's: nothing is allocated outside the arena once they have held
     /// as much.
     pub fn seal(&mut self, list: List, unit: &impl Unit) -> Result<List, Unsupported> {
+        #[cfg(debug_assertions)]
+        self.assert_placed(list);
         let mut statements = self.statements_of(list);
         let global = if self.qualified { flag::HAS_GLOBAL } else { 0 };
         let mut walk = Walk { tasks: recycle(std::mem::take(&mut self.tasks)), mask: flag::HAS_FUN | flag::SEAL | flag::JSX | global };
@@ -303,7 +305,7 @@ impl<'a> Builder<'a> {
             Kind::Declare | Kind::Rest if row.aux >> 2 == UsedStats::DeadPure as u8 => Stands::Out,
             Kind::Declare | Kind::Rest if row.aux >> 2 == UsedStats::DeadNonPure as u8 => match self.value_of_dead(stmt, row) {
                 Some(value) => {
-                    unmapped(stmt.span())?;
+                    self.unmapped(stmt.span())?;
                     self.effect(stmt, value)
                 }
                 // `js_pass_flatten_and_mark_dead.ml:191`.
@@ -318,7 +320,7 @@ impl<'a> Builder<'a> {
                 } else if place & place::UNIT == 0 {
                     return Ok(Stands::Here);
                 } else {
-                    unmapped(node.span)?;
+                    self.unmapped(node.span)?;
                     let mut effect = node.argument.take().expect("a return with its value");
                     // The nesting of the constructors: this comes before a
                     // sequence is made flat.
@@ -349,7 +351,7 @@ impl<'a> Builder<'a> {
             _ => Stands::Here,
         };
         if stands == Stands::Out {
-            unmapped(stmt.span())?;
+            self.unmapped(stmt.span())?;
         }
         Ok(stands)
     }
@@ -552,7 +554,7 @@ impl<'a> Builder<'a> {
             let body = self.literal_body(row.payload);
             match self.reduced(value, body, unit) {
                 Some(callee) => {
-                    unmapped(value.span())?;
+                    self.unmapped(value.span())?;
                     *value = callee;
                 }
                 None => {
@@ -625,7 +627,7 @@ impl<'a> Builder<'a> {
     ) -> Result<(), Unsupported> {
         let body = self.literal_body(row.payload);
         if let Some(callee) = self.reduced(expr, body, unit) {
-            unmapped(expr.span())?;
+            self.unmapped(expr.span())?;
             *expr = callee;
             walk.expression(self, expr, indent, 0);
             return Ok(());
@@ -653,7 +655,7 @@ impl<'a> Builder<'a> {
         }
         if value {
             let only = self.take(body, 0);
-            unmapped(only.stmt.span())?;
+            self.unmapped(only.stmt.span())?;
             let value = self.take_value(only);
             self.write_arrow(expr, Arrow::Value(value))?;
         } else {
