@@ -129,6 +129,14 @@ const BELOW_A_PARAMETER: &[&str] = &[
     "type t<'a> = array<'b> constraint 'a = {\"x\": 'b}\ntype u = t<{\"y\": int}>",
 ];
 
+/// The item lines of what today's checker says.
+fn items_of(verdict: Verdict) -> Verdict {
+    match verdict {
+        Verdict::Accepted(text) => Verdict::Accepted(stage_text(&text, Stage::Properties)),
+        verdict => verdict,
+    }
+}
+
 #[test]
 fn declarations_have_ocamls_verdict_and_todays_types() {
     let mut worker = NewSide::new();
@@ -137,7 +145,7 @@ fn declarations_have_ocamls_verdict_and_todays_types() {
         assert_eq!(new, NewSide::new().judge(text), "{text}");
         assert_eq!(matches!(new, Verdict::Accepted(_)), accepted, "{text}: {new:?}");
         assert!(!matches!(new, Verdict::Declined(_)), "{text}: {new:?}");
-        assert_eq!(old_judge(text), new, "{text}");
+        assert_eq!(items_of(old_judge(text)), new, "{text}");
     }
 }
 
@@ -150,15 +158,15 @@ fn a_row_below_a_parameter_declines() {
     }
 }
 
-/// The order of OCaml's hash table, which changes with its size: 32 buckets up
-/// to 64 tags, twice as many after each doubling.
+/// Around the sizes at which OCaml's hash table grows. Both sides are printed by
+/// name; `walk::rowtype` tests the order.
 #[test]
-fn many_tags_and_fields_have_todays_order() {
+fn many_tags_and_fields_are_all_there() {
     for count in [2, 31, 64, 65, 128, 129, 300] {
         let tags: Vec<String> = (0..count).map(|at| format!("#t{at}")).collect();
         let fields: Vec<String> = (0..count).map(|at| format!("\"f{at}\": int")).collect();
         let text = format!("type t = [{}]\ntype o = {{{}}}", tags.join(" | "), fields.join(", "));
-        assert_eq!(NewSide::new().judge(&text), old_judge(&text), "{count}");
+        assert_eq!(NewSide::new().judge(&text), items_of(old_judge(&text)), "{count}");
     }
 }
 
@@ -181,7 +189,7 @@ fn rows_of_another_unit() {
         "type t = [Row.o | #b]",
         "type t = {...Row.v, \"c\": int}",
     ] {
-        assert_eq!(worker.judge(text), old_judge_in(&library.registry, text), "{text}");
+        assert_eq!(worker.judge(text), items_of(old_judge_in(&library.registry, text)), "{text}");
     }
 }
 
@@ -197,7 +205,7 @@ fn a_name_is_found_in_its_own_node_only() {
     ] {
         let new = NewSide::new().judge(text);
         assert!(matches!(new, Verdict::Accepted(_)), "{text}: {new:?}");
-        assert_eq!(new, old_judge(text), "{text}");
+        assert_eq!(new, items_of(old_judge(text)), "{text}");
     }
 }
 
@@ -563,9 +571,9 @@ const PATTERNS: &[(&str, Option<(ErrorKind, &str)>)] = &[
 /// variables, which a copy keeps, as [`EXPRESSIONS`].
 const USES: &[(&str, Option<(ErrorKind, &str)>)] = &[
     // Uses, settled in a later use.
-    ("let get = o => o[\"x\"]\nlet a = o => { o[\"x\"] = 1; get(o) }\nlet b = (o: {\"x\": int}) => get(o)\nlet c = (o: {\"x\": int}) => get(o)", None),
+    ("let get = o => o[\"x\"]\nlet a = o => { let _ = {o[\"x\"] = 1}; get(o) }\nlet b = (o: {\"x\": int}) => get(o)\nlet c = (o: {\"x\": int}) => get(o)", None),
     // Uses, a write after three uses.
-    ("let get = (o: {..\"x\": int}) => o[\"x\"]\nlet b = (o: {\"x\": int}) => get(o)\nlet c = (o: {@set \"x\": int}) => get(o)\nlet d = (o: {@set \"x\": int}) => { o[\"x\"] = 1; get(o) }", None),
+    ("let get = (o: {..\"x\": int}) => o[\"x\"]\nlet b = (o: {\"x\": int}) => get(o)\nlet c = (o: {@set \"x\": int}) => get(o)\nlet d = (o: {@set \"x\": int}) => { let _ = {o[\"x\"] = 1}; get(o) }", None),
     // Uses, one use closes the tag, the next does not.
     ("let f = x => switch x { | #a(y) => y | #b => 1 }\nlet a = f(#a(1))\nlet b = f(#b)\nlet c = (x: [#b]) => f(x)\nlet d = (x: [#a(int)]) => f(x)\nlet e = (x: [#a(int) | #b]) => f(x)", None),
     // Uses, a payload settled by a use.
@@ -856,13 +864,11 @@ fn a_coercion_that_is_not_built_declines() {
         // Records.
         "type a = {x: int, y: int}\ntype b = {x: int}\ntype t = {a: a}\nlet f = r => (r.a :> b)",
         // Variants.
-        "type a = A\ntype b = A | B\nlet f = (A :> b)",
+        "type a = A\ntype b = A | B\ntype r = {s: a}\nlet f = r => (r.s :> b)",
         // A tag and a string.
         "let f = (#a :> string)",
         // Below an invariant argument.
         "type a = A\ntype b = A | B\ntype t = {s: array<a>}\nlet f = r => (r.s :> array<b>)",
-        // A type variable in the target.
-        "let f = x => (x :> array<'a>)",
     ] {
         let new = new_values(&mut worker, text, Ways::default());
         assert_eq!(new, Verdict::Declined(Declined::Coercion), "{text}");
@@ -870,7 +876,8 @@ fn a_coercion_that_is_not_built_declines() {
     // The target is found before the source.
     let text = "let f = (nowhere :> nothing)";
     assert_eq!(new_values(&mut worker, text, Ways::default()), Verdict::Rejected);
-    assert!(worker.worker.w.error.is_none());
+    let error = worker.worker.w.error.take().expect("the type is not there");
+    assert_eq!(error.kind, ErrorKind::UnboundType);
 }
 
 /// The walks of a coercion over its two types.

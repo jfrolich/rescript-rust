@@ -2834,6 +2834,34 @@ impl NewSide {
         }
     }
 
+    /// The fields of an object by name, in new nodes behind the first one, as in a
+    /// published type (`normalize_type`, compiler/ml/ctype.ml:4366-4373).
+    fn sort_fields(&mut self, fields: Ty) {
+        let first = self.c.g.repr(fields);
+        let (mut rest, mut nodes) = (first, Vec::new());
+        loop {
+            let node = self.c.g.nodes[rest.0 as usize];
+            let extra = (node.head & EXTENDED != 0).then(|| self.c.extras.descriptors[node.a as usize]);
+            let Some(ExtraDescriptor::Field { name, .. }) = extra else {
+                break;
+            };
+            nodes.push((self.scopes.names.text(Name(name)).to_string(), node));
+            rest = self.c.g.lists[node.b as usize + 1];
+            rest = self.c.g.repr(rest);
+        }
+        nodes.sort_by(|left, right| left.0.cmp(&right.0));
+        for (at, (_, node)) in nodes.into_iter().enumerate().rev() {
+            let b = self.c.g.lists.len() as u32;
+            let ty = self.c.g.lists[node.b as usize];
+            self.c.g.lists.extend_from_slice(&[ty, rest]);
+            let node = Node { b, ..node };
+            match at {
+                0 => self.c.g.nodes[first.0 as usize] = node,
+                _ => rest = self.c.g.push(node),
+            }
+        }
+    }
+
     /// `Canonical::write_type` for an object, its fields and a variant.
     fn write_extra(
         &mut self,
@@ -2848,7 +2876,9 @@ impl NewSide {
             ExtraDescriptor::Nil => out.push_str("nil"),
             ExtraDescriptor::Object => {
                 out.push_str("object{");
-                self.write_type(out, slot(self, 0), nodes, seen);
+                let fields = slot(self, 0);
+                self.sort_fields(fields);
+                self.write_type(out, fields, nodes, seen);
                 out.push('}');
             }
             ExtraDescriptor::Field { name, mutability } => {
@@ -2860,34 +2890,57 @@ impl NewSide {
                 self.write_type(out, slot(self, 1), nodes, seen);
             }
             ExtraDescriptor::Variant(row) => {
-                let row = self.c.extras.variants[row as usize];
-                out.push_str("variant[");
-                for at in 0..row.fields.len {
-                    out.push_str(if at == 0 { "" } else { " | " });
-                    let field = self.c.extras.row_fields[(row.fields.start + at) as usize];
-                    let _ = write!(out, "#{}", self.scopes.names.text(Name(field.name)));
-                    match field_repr(&self.c.g, node.b, node.arity(), field).kind {
-                        RowFieldKind::Present if field.types.len == 0 => {}
-                        RowFieldKind::Present => {
-                            out.push('(');
-                            self.write_type(out, slot(self, field.types.start), nodes, seen);
-                            out.push(')');
+                // `row_repr`: the tags of every variant `more` leads to, and what
+                // the last of them says. By name and without the absent ones, as
+                // a published type has them (`normalize_type`,
+                // compiler/ml/ctype.ml:4333-4365).
+                let (mut node, mut row) = (node, self.c.extras.variants[row as usize]);
+                let slot = |side: &NewSide, node: Node, at: u32| side.c.g.lists[(node.b + at) as usize];
+                let mut tags = Vec::new();
+                loop {
+                    for at in 0..row.fields.len {
+                        let field = self.c.extras.row_fields[(row.fields.start + at) as usize];
+                        let now = field_repr(&self.c.g, node.b, node.arity(), field);
+                        if now.kind != RowFieldKind::Absent {
+                            let name = self.scopes.names.text(Name(field.name)).to_string();
+                            tags.push((name, node, field, now));
                         }
-                        RowFieldKind::Either { constant, matched } => {
-                            let _ = write!(out, " either constant={constant} matched={matched} (");
-                            let mut types = Vec::new();
-                            field_types(&self.c.g, node.b, node.arity(), field, &mut types);
-                            for (at, ty) in types.into_iter().enumerate() {
-                                out.push_str(if at == 0 { "" } else { ", " });
-                                self.write_type(out, ty, nodes, seen);
-                            }
-                            out.push(')');
-                        }
-                        RowFieldKind::Absent => out.push_str(" absent"),
                     }
+                    let more = slot(self, node, row.more);
+                    let more = self.c.g.repr(more);
+                    let next = self.c.g.nodes[more.0 as usize];
+                    if next.head & EXTENDED == 0 {
+                        break;
+                    }
+                    let ExtraDescriptor::Variant(at) = self.c.extras.descriptors[next.a as usize] else {
+                        break;
+                    };
+                    (node, row) = (next, self.c.extras.variants[at as usize]);
+                }
+                tags.sort_by(|left, right| left.0.cmp(&right.0));
+                out.push_str("variant[");
+                for (at, (name, node, field, now)) in tags.into_iter().enumerate() {
+                    out.push_str(if at == 0 { "" } else { " | " });
+                    let _ = write!(out, "#{name}");
+                    let RowFieldKind::Either { constant, matched } = now.kind else {
+                        if now.first.0 != NONE {
+                            out.push('(');
+                            self.write_type(out, now.first, nodes, seen);
+                            out.push(')');
+                        }
+                        continue;
+                    };
+                    let _ = write!(out, " either constant={constant} matched={matched} (");
+                    let mut types = Vec::new();
+                    field_types(&self.c.g, node.b, node.arity(), field, &mut types);
+                    for (at, ty) in types.into_iter().enumerate() {
+                        out.push_str(if at == 0 { "" } else { ", " });
+                        self.write_type(out, ty, nodes, seen);
+                    }
+                    out.push(')');
                 }
                 out.push_str("] more=");
-                self.write_type(out, slot(self, row.more), nodes, seen);
+                self.write_type(out, slot(self, node, row.more), nodes, seen);
                 let _ = write!(out, " closed={} fixed={}", row.closed, row.fixed);
                 if row.name != NONE {
                     out.push_str(" name=");
@@ -2895,7 +2948,7 @@ impl NewSide {
                     out.push('<');
                     for at in 0..row.name_arguments.len {
                         out.push_str(if at == 0 { "" } else { ", " });
-                        self.write_type(out, slot(self, row.name_arguments.start + at), nodes, seen);
+                        self.write_type(out, slot(self, node, row.name_arguments.start + at), nodes, seen);
                     }
                     out.push('>');
                 }

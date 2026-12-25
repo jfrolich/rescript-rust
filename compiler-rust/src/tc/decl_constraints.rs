@@ -309,7 +309,7 @@ impl Decls {
                 continue;
             }
             let node = annot.c.g.nodes[ty.0 as usize];
-            if is_polymorphic(annot.c, node) {
+            if binds_variables(annot.c, node) {
                 let univars = &mut self.constraints.univars;
                 univars.clear();
                 let body = annot.c.instance_poly(false, false, ty, univars);
@@ -510,6 +510,13 @@ pub(super) fn declared_instance(annot: &mut Annot<'_>, type_index: u32) -> Ty {
 /// O(1): the node is a polymorphic type (`Tpoly`).
 pub(super) fn is_polymorphic(c: &Checker, node: Node) -> bool {
     node.head & EXTENDED != 0 && c.extras.descriptors[node.a as usize] == ExtraDescriptor::Poly
+}
+
+/// O(1): the node is a polymorphic type with a variable of its own. A field of
+/// an object is one without, and what is in it is itself its instance: a copy
+/// at each would cost the depth of nested objects squared.
+pub(super) fn binds_variables(c: &Checker, node: Node) -> bool {
+    node.arity() > 1 && is_polymorphic(c, node)
 }
 
 #[cfg(test)]

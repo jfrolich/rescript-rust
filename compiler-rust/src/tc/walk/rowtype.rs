@@ -822,4 +822,18 @@ mod tests {
             assert_eq!(buckets(count), table as u32, "{count}");
         }
     }
+
+    /// `type t = [#t0 | .. | #t12]`: the tags in the order OCaml's warning 8 names
+    /// them in.
+    #[test]
+    fn tags_are_in_ocamls_order() {
+        let (mut names, mut rows) = (NameTable::default(), RowState::default());
+        for at in 0..13 {
+            let name = names.intern(&format!("t{at}"));
+            rows.push(name, Range::default(), PartKind::Bound);
+        }
+        rows.sort(0, &names);
+        let order: Vec<&str> = rows.order.iter().map(|&(_, at)| names.text(rows.parts[at as usize].name)).collect();
+        assert_eq!(order.join(" "), "t6 t12 t0 t4 t5 t3 t11 t1 t10 t2 t9 t8 t7");
+    }
 }

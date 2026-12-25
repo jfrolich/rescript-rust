@@ -11,7 +11,7 @@ use super::decl::{
 };
 use super::expand::{ABBREV, ExpandMode, IMMEDIATE_TYPE, MAY_NEG, MAY_POS, PLAIN_PARAMS};
 use super::graph::{ARROW, CONSTR, NONE, Node, TUPLE, Ty, VAR};
-use super::segment::{EXTENDED, ExtraDescriptor};
+use super::segment::{EXTENDED, ExtraDescriptor, RowFieldKind};
 use super::unify::Checker;
 use super::rows::{RowSlot, cell_mutable, cell_repr};
 use super::{Declined, Stop};
@@ -857,9 +857,11 @@ impl Decls {
     /// `Bad_immediate_attribute` for one that says so and is not (1420-1426).
     /// A variant is when every constructor is a constant; an abstract type
     /// when it says so; an abbreviation when the type its manifest names is,
-    /// and that one is done before it ([`super::decl_checks::Checks::finished`]).
+    /// and that one is done before it ([`super::decl_checks::Checks::finished`]),
+    /// or when it is a closed variant whose tags have no argument.
     /// `type t = |` is no syntax, so no variant without constructors gets here;
-    /// OCaml's `_ :: _` (1373) does not take one either. 3 steps a declaration.
+    /// OCaml's `_ :: _` (1373) does not take one either. 3 steps a declaration
+    /// and 1 a tag of a manifest that is a variant.
     fn immediacies(&mut self, c: &mut Checker) -> Result<(), Stop> {
         let group = self.group..self.group + self.group_len;
         for type_index in group.clone() {
@@ -881,7 +883,22 @@ impl Decls {
             let type_index = self.checks.finished[at];
             let manifest = c.g.repr(self.rows[type_index as usize].manifest);
             let node = c.g.nodes[manifest.0 as usize];
-            if node.tag() == CONSTR && c.types.info(node.a).reserved & IMMEDIATE_TYPE != 0 {
+            // `maybe_pointer_type` (compiler/ml/ctype.ml:4559-4581).
+            let immediate = match node.tag() {
+                CONSTR => c.types.info(node.a).reserved & IMMEDIATE_TYPE != 0,
+                _ => {
+                    let mut constant = true;
+                    let row = c.read_row(node, |_, field| {
+                        constant &= match field.kind {
+                            RowFieldKind::Present => field.first.0 == NONE,
+                            RowFieldKind::Either { constant, .. } => constant,
+                            RowFieldKind::Absent => true,
+                        };
+                    });
+                    constant && row.is_some_and(|(closed, _)| closed)
+                }
+            };
+            if immediate {
                 self.set_immediate(c, type_index);
             }
         }
