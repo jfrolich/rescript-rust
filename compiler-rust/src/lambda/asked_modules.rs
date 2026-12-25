@@ -101,14 +101,6 @@ impl AskedModules {
             self.modules.len() as u32 - 1
         })
     }
-
-    /// Whether `ask` was called for the ML module `module`, which is then in
-    /// `log`. Cost: one search by an interned name.
-    pub(crate) fn has(&self, module: &Ident) -> bool {
-        self.places
-            .get(&module.name_atom())
-            .is_some_and(|&at| self.modules[at as usize].asked)
-    }
 }
 
 #[cfg(test)]
@@ -142,13 +134,12 @@ mod tests {
         let (a, b) = (Ident::create_persistent("A"), Ident::create_persistent("B"));
         let mut asked = AskedModules::default();
         asked.read(&a).constants = Some(None);
-        assert!(asked.log.is_empty() && !asked.has(&a));
+        assert!(asked.log.is_empty());
         asked.ask(&b);
         assert!(asked.ask(&a).constants.is_some(), "what was read is kept");
         asked.read(&b);
         asked.ask(&a);
         let log: Vec<_> = asked.log.iter().map(|module| module.id.name()).collect();
         assert_eq!(log, ["B", "A"], "in the order of the questions, not of the reads");
-        assert!(asked.has(&a) && asked.has(&b));
     }
 }

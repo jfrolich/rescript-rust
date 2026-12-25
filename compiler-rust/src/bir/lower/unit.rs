@@ -124,21 +124,24 @@ mod tests {
     // so its stacks of open lists and held statements are allocated too,
     // the free lists once a unit has a function, and the splice's tables of
     // declarations and entries (11.4, "T4g: the splice"): two more each.
+    // T4f: the shake's statements and rows, two more; in a unit with a
+    // declaration that is no root also its tables of nodes and functions,
+    // their paths, its edges, its work and what it removes, once a unit.
     #[test]
     fn full_unit_allocation_boundary_conditionals() {
-        assert_unit_allocation_count("conditionals", 88);
+        assert_unit_allocation_count("conditionals", 90);
     }
     #[test]
     fn full_unit_allocation_boundary_switches() {
-        assert_unit_allocation_count("switches", 107);
+        assert_unit_allocation_count("switches", 116);
     }
     #[test]
     fn full_unit_allocation_boundary_applications() {
-        assert_unit_allocation_count("applications", 88);
+        assert_unit_allocation_count("applications", 90);
     }
     #[test]
     fn full_unit_allocation_boundary_untagged() {
-        assert_unit_allocation_count("untagged", 160);
+        assert_unit_allocation_count("untagged", 168);
     }
 
     /// Import is outside measurement; fresh state construction, lowering,

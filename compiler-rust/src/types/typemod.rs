@@ -15195,9 +15195,22 @@ fn type_module_expr_with_alias_inner<'a>(
                             if generative {
                                 (**result).clone()
                             } else {
+                                // A stamp names one module: what was found
+                                // through the parameter while its functor was
+                                // checked is about the parameter's type, so
+                                // the argument is bound under a stamp of its
+                                // own.
+                                let argument = tctx.type_ctx.create_ident(param.name());
+                                let result =
+                                    crate::cmi::persistent_env::substitute_functor_result_module_path(
+                                        result,
+                                        param,
+                                        &Path::pident(argument),
+                                        tctx.type_ctx,
+                                    );
                                 let mut nondep_env = env.clone();
                                 nondep_env.add_module_arg(
-                                    *param,
+                                    argument,
                                     crate::types::decl::ModuleDeclaration {
                                         md_type: arg_mty.clone(),
                                         md_attributes: vec![],
@@ -15205,7 +15218,7 @@ fn type_module_expr_with_alias_inner<'a>(
                                         md_path: None,
                                     },
                                 );
-                                nondep_supertype(tctx.type_ctx, &nondep_env, param, result)
+                                nondep_supertype(tctx.type_ctx, &nondep_env, &argument, &result)
                                     .ok_or_else(|| TypeModError::CannotEliminateDependency {
                                         loc,
                                         mty: functor_mty.clone(),
@@ -16802,7 +16815,7 @@ fn transl_type_extension<'a>(
 
     // OCaml typedecl.ml transl_type_extension rejects incompatible
     // targets before translating any extension constructors.
-    let target_type_decl = Some(env.lookup_type(&path).ok().cloned().unwrap_or_else(|| (*found_decl).clone()));
+    let target_type_decl = Some((*found_decl).clone());
     if let Some(type_decl) = &target_type_decl {
         if !matches!(type_decl.type_kind, crate::types::TypeKind::TypeOpen) {
             return Err(TypeModError::NotExtensibleType { loc, path });
@@ -21356,6 +21369,47 @@ module M3: {
             // `'a` and the placeholder of the next link may be pointers.
             type_immediate: false,
             ..env.find_type("int").expect("predef int").clone()
+        }
+    }
+
+    /// `Ctype.equal` backtracks (ctype.ml:3357-3372). For `type c<'p> = 'x
+    /// constraint 'p = array<'x>` the expansion of `c<'v>` unifies `'v` with
+    /// `array<'x>`; `'v` is a variable again after the comparison, whatever
+    /// its answer. Fails when `equal` restores nothing.
+    #[test]
+    fn equal_leaves_the_argument_of_a_constrained_parameter() {
+        let ctx = TypeContext::new(std::sync::Arc::new(IdGenerator::new()));
+        let mut env = initial_env(&ctx);
+        let id = ctx.create_ident("c");
+        let body = ctx.new_generic_var(None);
+        let param = ctx.new_generic_constr(
+            Path::pident(crate::types::predef::ident_array()),
+            vec![body],
+        );
+        let decl = crate::types::decl::TypeDeclaration {
+            type_params: vec![param],
+            type_manifest: Some(body),
+            ..alias_decl(&ctx, &env, None)
+        };
+        env.store_type(&ctx, id, decl);
+        let int = || ctx.new_constr(Path::pident(crate::types::predef::ident_int()), vec![]);
+        for (rename, left) in [(false, true), (true, true), (true, false)] {
+            let argument = ctx.new_var(None);
+            let applied = ctx.new_constr(Path::pident(id), vec![argument]);
+            let (one, other) = if left {
+                (applied, int())
+            } else {
+                (int(), applied)
+            };
+            assert!(!crate::types::ctype::equal(
+                &ctx,
+                &env,
+                rename,
+                &[one],
+                &[other]
+            ));
+            assert_eq!(ctx.repr(argument), argument);
+            assert!(crate::types::btype::is_tvar(&ctx, argument));
         }
     }
 

@@ -7178,42 +7178,10 @@ fn get_variant_constructors_from_env(
         let TypeDesc::Tconstr { path, .. } = &*desc else {
             return Vec::new();
         };
-        let exact_lookup = |decl: &crate::types::decl::TypeDeclaration| match path.view() {
-            crate::types::path::PathView::Pident(_) => true,
-            _ => decl
-                .type_path
-                .as_ref()
-                .is_some_and(|decl_path| decl_path.same(path) || decl_path.name() == path.name()),
-        };
-
-        let env_decl = match env.lookup_type(path) {
-            Ok(decl) if exact_lookup(decl) => Some(decl),
-            _ => None,
-        };
         // OCaml `Parmatch.get_variant_constructors` trusts `Env.find_type`
         // for the queried path, even when an alias path returns the target
-        // declaration metadata (compiler/ml/parmatch.ml:975-984). The helper
-        // below is Rust's Env.find_type-equivalent, so do not require its
-        // returned `type_path` to be textually identical to the query.
-        let fallback_decl = ctype::lookup_type_decl_for_path(ctx_ref, env, path);
-
-        if let Some(decl) = env_decl {
-            match &decl.type_kind {
-                TypeKind::TypeVariant(_, _) => {
-                    return build_descriptions(ctx_ref, path, decl);
-                }
-                TypeKind::TypeAbstract => {
-                    if let Some(manifest) = decl.type_manifest {
-                        let manifest = ctx_ref.repr(manifest);
-                        if manifest != ty {
-                            ty = manifest;
-                            continue;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        } else if let Some(decl) = fallback_decl {
+        // declaration metadata (compiler/ml/parmatch.ml:975-984).
+        if let Some(decl) = ctype::lookup_type_decl_for_path(ctx_ref, env, path) {
             match &decl.type_kind {
                 TypeKind::TypeVariant(_, _) => {
                     return build_descriptions(ctx_ref, path, &decl);

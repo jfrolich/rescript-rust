@@ -1,0 +1,1 @@
+- A module named only by an unread element of a tuple or record inside a function, branch or loop is imported again, as with the OCaml compiler.

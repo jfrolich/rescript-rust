@@ -90,9 +90,8 @@ fn compare_oracle(mut arena: LamArena, root: Lam, resolver: Option<&crate::js_ir
             let scope = lowered.program.arena.js_scope.as_ref().unwrap();
             for (index, row) in scope.uses.iter().enumerate() {
                 let ident = lowered.program.idents[index];
-                assert_eq!(row.built as usize, counts.counts.get(&ident).copied().unwrap_or(0),
-                    "built occurrences for {ident:?}, context {cx:?}");
-                assert_eq!(row.remaining, row.built);
+                assert_eq!(row.remaining as usize, counts.counts.get(&ident).copied().unwrap_or(0),
+                    "occurrences of {ident:?}, context {cx:?}");
             }
             let mut compiler = LambdaCompiler::new();
             compiler.cross_module_inline = inline;
@@ -1111,7 +1110,7 @@ fn inlining_from_an_outer_scope_takes_the_last_use_of_a_variable_of_a_closed_sco
     let lowered = state.complete(Cx::value(), probed);
     let y = lowered.program.idents.iter().position(|ident| ident.name() == "y").unwrap();
     let uses = lowered.program.arena.js_scope.as_ref().unwrap().uses[y];
-    assert_eq!((uses.built, uses.remaining), (0, 0));
+    assert_eq!(uses.remaining, 0);
 }
 
 #[test]
@@ -1166,20 +1165,20 @@ fn export_coercion_consumes_the_export_tuple_occurrence() {
     let input = bridge::import_for_lowering(&a, root).0.unwrap();
     let lowered = lower(input, None, false).unwrap();
     let var = lowered.program.idents.iter().position(|&id| id == f).unwrap();
-    let built = lowered.program.arena.js_scope.as_ref().unwrap().uses[var].built;
+    let built = lowered.program.arena.js_scope.as_ref().unwrap().uses[var].remaining;
     assert_eq!(built, 0);
 
     let mut compiler = LambdaCompiler::new();
     let (_, check) = compiler.compile_deps_program_with_lower_check::<true>(a, root, Default::default());
     let Some(LowerCheck::Supported(pair)) = check else { panic!("supported export tuple") };
-    let legacy = apply_external_shadow_pass(pair.before[0].clone());
+    let legacy = apply_external_shadow_pass(pair.programs[0].clone());
     let mut counts = UseCounts::default();
     crate::js_ir::walk::walk_block(&mut counts, &legacy.program.arena, &legacy.program.block);
     assert_eq!(counts.counts.get(&f).copied().unwrap_or(0), 0);
     let print = |p: &JsDepsProgram| crate::js_ir::print_deps_program_with_directives_and_options(p, None, &[], false, false, false);
     let expected = "\n\n\nfunction f() {\n  return 1;\n}\n\nexport {\n  f,\n}\n/* No side effect */\n";
-    assert_eq!(print(&pair.after[0]), expected);
-    assert_eq!(print(&pair.after[1]), expected);
+    assert_eq!(print(&pair.programs[0]), expected);
+    assert_eq!(print(&pair.programs[1]), expected);
 }
 
 #[test]
@@ -1596,7 +1595,7 @@ fn a_copied_function_doubles_the_legacy_count_of_the_variables_declared_inside_i
     let copies: Vec<usize> = (0..scope.uses.len()).filter(|&var| lowered.program.idents[origin(var)] == g).collect();
     // Two variables print as `g`; each has one occurrence.
     assert_eq!(copies.len(), 2);
-    assert!(copies.iter().all(|&var| scope.uses[var].built == 1));
+    assert!(copies.iter().all(|&var| scope.uses[var].remaining == 1));
     // One decision per copy, neither an inline candidate.
     let decisions: Vec<_> = scope.decisions.iter().map(|decision| (lowered.program.idents[origin(decision.var.index())], *decision)).collect();
     assert_eq!(decisions.len(), 2);
@@ -1724,10 +1723,10 @@ fn cached_external_templates_keep_fresh_binders_and_import_once() {
 }
 
 /// The new side of the gate on the function `build` gives, bound to an
-/// exported `run`: lowered, then the legacy passes `order` names (as
-/// `legacy_text`), printed. Pass 2 writes the references the lowering marked
-/// as `globalThis.name` (`bridge_j::qualify`), first as the gate does; the
-/// lowering has done passes 1, 3, 4 and 5.
+/// exported `run`: lowered and printed, after what `order` says beside
+/// passes 1, 3, 4 and 5 (as `legacy_text`): 2 writes the references the
+/// lowering marked as `globalThis.name` (`bridge_j::qualify`), and without 6
+/// its shake keeps what nothing needs.
 fn new_text(build: impl Fn(&mut LamArena) -> Lam, resolver: Option<&crate::js_ir::ModulePathResolver>, order: &[u8]) -> (String, usize) {
     let mut a = LamArena::new();
     let root = build(&mut a);
@@ -1738,6 +1737,7 @@ fn new_text(build: impl Fn(&mut LamArena) -> Lam, resolver: Option<&crate::js_ir
     let source_root = input.root;
     let mut state = State::new(input);
     state.resolver = resolver;
+    state.names.shake.keep = !order.contains(&6);
     state.arena.js_scope.as_mut().unwrap().facts[var.index()].state |= super::scope::VarFacts::EXPORTED;
     let cx = Cx::declare(LetKind::Strict, var);
     let probed = state.probe(cx, source_root).unwrap();
@@ -1752,20 +1752,12 @@ fn new_text(build: impl Fn(&mut LamArena) -> Lam, resolver: Option<&crate::js_ir
         bridge_j::qualify(&mut program, &qualified);
     }
     let program = JsDepsProgram { program: JsProgram::new_in(program.program.block, vec![exported], program.program.arena), modules: vec![], side_effect: None };
-    (new_passes(program, order), qualified.len())
+    (printed(&program), qualified.len())
 }
 
-/// The text of `program` after the passes `order` check mode still runs on
-/// the new side; 2 stands for the shadowed globals the caller qualified.
-fn new_passes(mut program: JsDepsProgram, order: &[u8]) -> String {
-    for pass in order {
-        program = match pass {
-            2 => program,
-            6 => crate::lambda::js_shake::apply_js_shake_pass(program),
-            _ => unreachable!("pass number"),
-        };
-    }
-    crate::js_ir::print_deps_program_with_directives_and_options(&program, None, &[], false, false, false)
+/// The text of `program`.
+fn printed(program: &JsDepsProgram) -> String {
+    crate::js_ir::print_deps_program_with_directives_and_options(program, None, &[], false, false, false)
 }
 
 /// The oracle form of one external-shadow rule: the new side without pass 2
@@ -2048,7 +2040,7 @@ fn compared_names(arena: LamArena, root: Lam, resolver: Option<&crate::js_ir::Mo
         lowered.coerced.exports.clone(),
         lowered.coerced.reservations.clone(),
     );
-    program.modules = lowered.name_imports.iter().map(|import| bir.pools.j_modules[import.index()].clone()).collect();
+    program.modules = lowered.modules.iter().map(|import| bir.pools.j_modules[import.index()].clone()).collect();
     let stats = match crate::emit::compare_with_pass(&lowered.printed, &idents, &modules, &free, &program, resolver, jsx_preserve) {
         Ok(stats) => stats,
         Err(reason) => {
@@ -2486,6 +2478,29 @@ fn the_naming_log_agrees_on_a_function_that_reads_one_module_through_two_imports
 }
 
 #[test]
+fn the_naming_log_agrees_on_a_function_that_reads_a_module_and_the_global_of_its_name() {
+    // `let run = () => ext(Other.run, <global Other>)`: the module and the
+    // global have one identifier, so the free list of `run` has one entry
+    // for both. Reduced from tests/tests/src/external_shadow_test.res
+    // (`[Test_utils, Test_utils]`, `free_differences: 4`).
+    use crate::cmi::persistent_env::CmjExportArity;
+    use crate::js_ir::ModulePathResolver;
+    use crate::lambda::{FieldDbgInfo, LamLoc, lam_arity::Arity, lam_primitive::Primitive as P};
+    let resolver = ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
+    resolver.set_bir_test_export("Other", "run", CmjExportArity::Single(Arity::info(vec![1], false)), None);
+    let mut a = LamArena::new();
+    let run = Ident::new("run", 1, IdentFlags::NONE);
+    let module = a.global_module(Ident::create_persistent("Other"));
+    let field = a.prim_raw(P::Pfield(0, FieldDbgInfo::Module { name: crate::name::Name::new("run") }), &[module], LamLoc::NONE);
+    let global = js_global(&mut a, "Other");
+    let body = ext_call(&mut a, &[field, global]);
+    let function = a.function_(0, &[], body, Default::default(), LamLoc::NONE);
+    let end = export_of(&mut a, run);
+    let root = a.let_(LetKind::Strict, run, function, end);
+    names_agree(a, root, Some(&resolver), false);
+}
+
+#[test]
 fn the_naming_log_agrees_on_a_preserved_element_whose_runtime_callee_is_not_printed() {
     // `let f = label => <div title={label} />` in a unit that preserves
     // JSX: the lowering builds `JsxRuntime.jsx("div", {title: label})`, and
@@ -2552,7 +2567,7 @@ fn the_naming_log_agrees_on_the_import_of_a_dropped_external_value() {
     let root = a.let_(LetKind::Strict, f, function, end);
     let resolver = crate::js_ir::ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
     let lowered = lower_for_names(&a, root, &resolver, false, false);
-    assert_eq!(lowered.name_imports.len(), 1);
+    assert_eq!(lowered.modules.len(), 1);
     let names: Vec<_> = lowered.program.arena.vars.printed.iter().flatten().map(|name| name.to_string()).collect();
     assert_eq!(names, ["Ext$1"]);
     names_agree(a, root, None, false);
@@ -2586,7 +2601,7 @@ fn an_import_without_a_reference_shadows_no_global() {
         let root = a.seq_raw(first, rest);
         let resolver = crate::js_ir::ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
         let lowered = lower_for_names(&a, root, &resolver, false, false);
-        assert_eq!(lowered.name_imports.len(), 1);
+        assert_eq!(lowered.modules.len(), 1);
         assert_eq!(lowered.switch_stats.globals_qualified, usize::from(read), "read={read}");
     }
 }
@@ -2784,10 +2799,10 @@ fn a_record_element_the_substitution_pass_binds_takes_the_field_name() {
 }
 
 #[test]
-fn a_dead_block_or_an_alias_of_constants_binds_no_element() {
-    // A block that is never read becomes its effect, and an alias of deep
-    // constants keeps its nested block inline: no `t_0` shadows the
-    // global. Bound strictly, the nested block gets `t_0`.
+fn a_dead_block_binds_no_element_and_an_alias_of_constants_does() {
+    // A block that is never read becomes its effect: no `t_0` shadows the
+    // global. One that is read has its nested block in `t_0`, bound as an
+    // alias or strictly (js_pass_flatten_and_mark_dead.ml:203).
     use crate::lambda::TagInfo;
     use crate::lambda::lam_primitive::{Mutable, Primitive};
     use crate::lambda::LamLoc;
@@ -2795,7 +2810,7 @@ fn a_dead_block_or_an_alias_of_constants_binds_no_element() {
         let (one, two) = (a.const_(C::Int { i: 1, comment: None }), a.const_(C::Int { i: 2, comment: None }));
         a.prim_raw(Primitive::Pmakeblock(TagInfo::Tuple, Mutable::Immutable), &[one, two], LamLoc::NONE)
     };
-    for (kind, read, qualified) in [(LetKind::Strict, false, false), (LetKind::Alias, true, false), (LetKind::Strict, true, true)] {
+    for (kind, read, qualified) in [(LetKind::Strict, false, false), (LetKind::Alias, true, true), (LetKind::Strict, true, true)] {
         let build = |a: &mut LamArena| {
             let element = if read { nested(a) } else { ext_call(a, &[]) };
             let second = a.const_(C::Int { i: 3, comment: None });
@@ -3167,6 +3182,8 @@ mod splice_tests;
 mod rest_tests;
 #[path = "project_tests.rs"]
 mod project_tests;
+#[path = "shake_tests.rs"]
+mod shake_tests;
 
 /// js_exp_make.ml:530 `array_index`: the element of an array literal without
 /// effect replaces the read as it is built, so the addition sees a literal.
