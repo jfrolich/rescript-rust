@@ -462,8 +462,8 @@ fn programs() {
             "let f = x => switch x { | (A(z, 1) | A(1, z), y) if k(y) => 0 | _ => 1 }".to_string(),
             [0, 0, 1],
         ),
-        // The constructors of a re-export are those of the type, a private one's its own:
-        // the name in warning 4, and one column of both.
+        // The constructors of a re-export, private or not, are those of the type: the
+        // name in warning 4, and one column of both.
         ("type i = {l: Lib.u, m: Lib.t, p: Lib.p}\nlet f = i => switch (i.l, i.m) { | (A(_), B) => 0 | (B, A(_)) => 1 }".to_string(), [0, 1, 0]),
         ("type i = {l: Lib.u, m: Lib.t, p: Lib.p}\nlet f = i => switch [i.l, i.m] { | [A(_)] => 0 | [B] => 1 | _ => 2 }".to_string(), [0, 0, 1]),
         ("type i = {l: Lib.u, m: Lib.t, p: Lib.p}\nlet f = i => switch i.l { | A(_) => 0 | _ => 1 }".to_string(), [0, 0, 1]),

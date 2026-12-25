@@ -139,10 +139,10 @@ let many = (x: (array<int>, array<int>)) =>
   }
 
 // `y` is full as `#B` is in no pattern, so `x` stays open.
-let bounded = (x, y: [< #A | #B]) =>
+let bounded = (x, y) =>
   switch (x, y) {
   | (#P, _) => 0
-  | (_, #A) => 1
+  | (_, (#A: [< #A | #B])) => 1
   }
 
 // The columns of a record are in the order declared when ambiguous variables are

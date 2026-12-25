@@ -15260,8 +15260,8 @@ or at the end of the unit (`check_delayed`), after the errors of its signature
   attributes. Whether `let?` may be used is `WalkState::let_unwrap`, for the hint of a `let`.
 - The unused binders and opens between the delayed matches are not told yet: what a unit
   exports is not marked as used (R6f).
-- *Whose constructor*: the end of the re-exports of the member's type, but not through a private
-  one (`expand_head`). That is what warning 4 names, and what makes two columns' heads equal.
+- *Whose constructor*: the end of the re-exports of the member's type, private ones too
+  (`expand_head`, compiler/ml/env.ml:1036). That is what warning 4 names, and what makes two columns' heads equal.
 - The pattern of an optional field is `Some` of it when a counterexample is typed again
   (`process_optional_label`, compiler/ml/typecore.ml:1714), which the message shows.
 

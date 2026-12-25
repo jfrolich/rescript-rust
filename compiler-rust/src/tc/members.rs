@@ -246,14 +246,15 @@ fn search(pairs: &[[u32; 2]], name: Name) -> Option<u32> {
 
 impl TypeTable {
     /// `expand_path` (compiler/ml/typecore.ml:810-819): the end of the chain of
-    /// manifests of a type, through re-exports and, with `private`, through private
-    /// ones (without, `expand_head` of a type with members). Two types
+    /// manifests of a type, through private ones and re-exports. It is
+    /// `expand_head` too of a type with members, which goes through a private
+    /// one of those (`find_type_expansion`, compiler/ml/env.ml:1036). Two types
     /// are one for the choice of a member when their ends are
     /// (`compare_type_path`, 821). Not while a group is open: its manifests are
     /// not captured yet.
     ///
     /// 1 step a manifest of the chain. No write, no instance.
-    pub fn end_of(&self, g: &mut Graph, mut type_index: u32, private: bool) -> u32 {
+    pub fn end_of(&self, g: &mut Graph, mut type_index: u32) -> u32 {
         debug_assert!(!self.open_group);
         loop {
             #[cfg(test)]
@@ -263,7 +264,7 @@ impl TypeTable {
                 type_index = info.manifest;
                 continue;
             }
-            if info.manifest == NONE || !private && info.flags & super::expand::PRIVATE != 0 {
+            if info.manifest == NONE {
                 return type_index;
             }
             let manifest = self.manifests[info.manifest as usize];
@@ -321,8 +322,7 @@ impl<'a> Walker<'a> {
     /// manifests.
     pub fn same_type(&mut self, left: u32, right: u32) -> bool {
         let c = &mut *self.annot.c;
-        left == right
-            || c.types.end_of(&mut c.g, left, true) == c.types.end_of(&mut c.g, right, true)
+        left == right || c.types.end_of(&mut c.g, left) == c.types.end_of(&mut c.g, right)
     }
 
     // ----- The members of a type, by position -----

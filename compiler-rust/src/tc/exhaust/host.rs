@@ -111,8 +111,8 @@ impl Host for Asked<'_, '_> {
     fn constructor(&mut self, member: u32) -> (u32, u32) {
         let (owner, position) = self.owner(member);
         let c = &mut *self.walker.annot.c;
-        // `A` of `type a = b = A | B` is `b`'s, of a private one its own.
-        let owner = c.types.end_of(&mut c.g, owner, false);
+        // `A` of `type a = b = A | B` is `b`'s, also when `a` is private.
+        let owner = c.types.end_of(&mut c.g, owner);
         self.walker.members_of(owner);
         (owner, position)
     }
