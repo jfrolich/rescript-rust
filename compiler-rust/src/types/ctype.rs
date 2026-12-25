@@ -14315,7 +14315,13 @@ pub fn copy_type_deep(
         }
         TypeDesc::Tsubst(target) => copy_type_deep(ctx, *target, cache),
         TypeDesc::Tlink(target) => copy_type_deep(ctx, *target, cache),
-        TypeDesc::Tnil | TypeDesc::Tunivar(..) => ty, // Return as-is
+        TypeDesc::Tunivar(..) => ty,
+        // Copied: unifying two rows links the `Tnil` that ends them.
+        TypeDesc::Tnil => {
+            let copied = ctx.new_type(TypeDesc::Tnil);
+            cache.insert(ty, copied);
+            copied
+        }
         TypeDesc::Tpackage { path, lids, args } => {
             let new_args: Vec<_> = ctx
                 .type_list(args)
@@ -14572,8 +14578,13 @@ fn subst_identity_copy_rec(
             seen.insert(ty, copied);
             copied
         }
-        TypeDesc::Tvar(..) | TypeDesc::Tunivar(..) | TypeDesc::Tnil => {
-            ty
+        TypeDesc::Tvar(..) | TypeDesc::Tunivar(..) => ty,
+        // Copied too: unifying two rows links the `Tnil` that ends them
+        // (ctype.ml `unify_row`), which must leave the source's own.
+        TypeDesc::Tnil => {
+            let copied = ctx.new_generic_type(TypeDesc::Tnil);
+            seen.insert(ty, copied);
+            copied
         }
         _ => {
             // OCaml Subst.typexp creates a generic-level stub (`newgenvar`) for
