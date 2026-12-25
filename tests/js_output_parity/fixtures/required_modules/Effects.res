@@ -7,6 +7,7 @@ let fn = x => {
   log(x)
   x + 1
 }
+let small = x => x + 1
 module Sub = {
   let value = log("Sub")
   let f = x => x + 1
