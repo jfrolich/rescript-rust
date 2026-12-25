@@ -1437,14 +1437,16 @@ impl Checker {
         }
         let first = self.g.nodes.len();
         let expansion = self.subst_plain(ty, node, info, mode)?;
+        // Before the refusal: the memo of a refused expansion stays, and the
+        // nodes of its body continue with it (ctype.ml:1221, 1226).
+        if node.arity() == 0 && expansion.0 != NONE {
+            self.inherit_own(ty, first);
+        }
         if refused {
             return Err(self.instance_clash(ty, node.level));
         }
         if expansion.0 == NONE {
             return Ok(expansion);
-        }
-        if node.arity() == 0 {
-            self.inherit_own(ty, first);
         }
         let expansion = self.g.repr(expansion);
         if lv != 0 {
@@ -1624,6 +1626,7 @@ impl Checker {
                     }
                 }
                 unified = true;
+                self.expansion_unified = true;
                 result = self.unify(param, argument);
             }
             if result.is_err() {
@@ -1836,6 +1839,7 @@ impl Checker {
             let root = self.types.roots[(manifest.params + index) as usize];
             let param = Ty(base + (root.0 & !RELATIVE));
             let argument = self.g.lists[(node.b + 1 + index) as usize];
+            self.expansion_unified = true;
             self.unify(param, argument)?;
         }
         Ok(())

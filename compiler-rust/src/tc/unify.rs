@@ -343,6 +343,10 @@ pub struct Checker {
     /// Depth of [`Checker::unify`] calls in progress; the top-level one opens
     /// the speculation of `Mode::Explain`.
     pub depth: u32,
+    /// Whether an expansion unified a parameter with its argument since
+    /// [`Checker::occur_expanding`], the one reader, cleared it: the part of
+    /// `type_changed` (compiler/ml/ctype.ml:1410, 2238) its walk can meet.
+    pub expansion_unified: bool,
     /// The explicit stack of [`Checker::unify`].
     pub frames: Vec<Frame>,
     /// The expansions under way in `Checker::project`, and what their rows
@@ -521,6 +525,7 @@ impl Checker {
             mark_generation: 0,
             instance_marks: Vec::new(),
             instance_mark_generation: 0,
+            expansion_unified: false,
             pairs: PairSet::default(),
             scopes: Vec::new(),
             scope_floor: 0,
@@ -606,6 +611,7 @@ impl Checker {
             mark_generation: _,
             instance_marks: _,
             instance_mark_generation: _,
+            expansion_unified,
             pairs,
             scopes,
             scope_floor,
@@ -645,6 +651,7 @@ impl Checker {
         *assume_injective = false;
         *unexplained_failure = false;
         *depth = 0;
+        *expansion_unified = false;
         frames.clear();
         projections.clear();
         projected.clear();
@@ -1333,9 +1340,29 @@ impl Checker {
     /// pattern mode R3h; the set per path in the eighth skeleton turn,
     /// CHECKER_REWRITE 8.9, decision 69; one walk for both modes R5a-3,
     /// 10.13, decision 31)
+    ///
+    /// The whole walk is made again while an expansion in it unified a
+    /// constrained parameter ([`Checker::expansion_unified`]): that can have
+    /// changed a part the walk had passed (`while type_changed () := false;
+    /// occur_rec ..; !(type_changed ()) do () done`, 1469-1480). The next
+    /// one finds the expansions memorized, so it ends.
     #[cold]
     #[inline(never)]
     fn occur_expanding(&mut self, node: Ty, ty: Ty) -> Result<(), Clash> {
+        let before = self.expansion_unified;
+        let result = loop {
+            self.expansion_unified = false;
+            let result = self.occur_pass(node, ty);
+            if result.is_err() || !self.expansion_unified {
+                break result;
+            }
+        };
+        self.expansion_unified |= before;
+        result
+    }
+
+    /// One walk of [`Checker::occur_expanding`], whose text describes it.
+    fn occur_pass(&mut self, node: Ty, ty: Ty) -> Result<(), Clash> {
         let pattern = self.umode == UnifyMode::Pattern;
         let marks = [
             self.fresh_marks(),
