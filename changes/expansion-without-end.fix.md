@@ -1,1 +1,1 @@
-- Refuse a group of type declarations whose expansions need each other without end, instead of ending the whole build with a stack overflow.
+- Refuse a group of type declarations whose expansions go on without end, instead of ending the whole build with a stack overflow.

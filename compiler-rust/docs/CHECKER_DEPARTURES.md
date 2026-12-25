@@ -29991,22 +29991,18 @@ after 1, 2, 4, ... expansions (`HeadCycle`). There is no limit on the length of
 a chain: a cycle of `c` heads after `t` expansions is found within
 `2 * max(t + 1, c) + c`.
 
-Expansions can also need each other without a head that comes back, one inside
-the other:
+In the walk of `check_regular` a use can bind its argument to a type with the
+next use, without a head that comes back:
 
 ```rescript
-type rec t0<'q> = 'x constraint 'q = t1<'x>
-and t1<'p> = t0<t0<'x>> constraint 'p = t0<t0<'x>>
+type rec t0<'p> = t1<'x> constraint 'p = 'x
+and t1<'p> = 'x constraint 'p = (int, t1<'x>)
 ```
 
-or in the walk of `check_regular`, where a use binds its argument to a type with
-the next use: `type rec t0<'p> = t1<'x> constraint 'p = 'x and t1<'p> = 'x
-constraint 'p = (int, t1<'x>)`.
-
-OCaml's compiler ends with `Stack overflow`, or does not end. Ours counts the stack they
-take (`TypeContext::enter_expansion`) and refuses the group as cyclic at 200 of a
-build worker's 256 MB, where it would end the whole build. No number of
-expansions is a limit: a group that ends within the stack is accepted.
+OCaml's walk does not end, or ends with `Stack overflow`. Ours measures its
+stack and refuses the group as cyclic at 200 of a build worker's 256 MB, where
+it would end the whole build. No number of expansions is a limit: a group that
+ends within the stack is accepted.
 
 The new checker refuses the same group with "The type abbreviation t2 is
 cyclic", at `t2`, which is OCaml's answer for `t2 = t1<t2>`

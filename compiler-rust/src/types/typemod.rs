@@ -5630,8 +5630,15 @@ fn type_abbrev_path_to_check(path: &Path, ids: &[Ident]) -> bool {
     }
 }
 
+/// The stack [`check_type_abbrev_recursion_regular`] may take. A build worker has
+/// 256 MB (`pools::STACK_SIZE` in rewatch) and `bsc` 512; the rest is for the
+/// modules around the declaration, and for what the walk calls.
+const REGULAR_STACK: usize = 200 << 20;
+
 /// The declaration whose abbreviation recursion is checked for regularity.
 struct AbbrevRecursionCheck<'a> {
+    /// The address of a local of the function that starts the walk.
+    stack_start: usize,
     ctx: &'a crate::types::context::TypeContext,
     env: &'a Env,
     loc: LocIdx,
@@ -5650,8 +5657,7 @@ struct AbbrevRecursionCheck<'a> {
 ///
 /// The instance of a constraint can bind an argument to a type with a new use,
 /// which is walked next, without end: OCaml's walk does not end either, or
-/// overflows its stack. It counts as an expansion inside the ones before it
-/// ([`TypeContext::enter_expansion`](crate::types::context::TypeContext::enter_expansion)).
+/// overflows its stack. The group is refused as cyclic at [`REGULAR_STACK`].
 fn check_type_abbrev_recursion_regular(
     check: &AbbrevRecursionCheck<'_>,
     current_path: &Path,
@@ -5659,27 +5665,14 @@ fn check_type_abbrev_recursion_regular(
     ty: TypeExprRef,
     visited: &mut HashSet<TypeExprRef>,
 ) -> TypeModResult<()> {
-    let Some(outer) = check.ctx.enter_expansion() else {
+    if check.stack_start.abs_diff(std::ptr::from_ref(&ty).addr()) > REGULAR_STACK {
         return Err(TypeModError::RecursiveAbbrev {
             loc: check.loc,
-            name: current_path.name(),
+            name: check.target_path.name(),
         });
-    };
-    let checked = check_regular_node(check, current_path, prev_expansions, ty, visited);
-    check.ctx.leave_expansion(outer);
-    checked
-}
-
-/// `ty` alone for [`check_type_abbrev_recursion_regular`], which it calls for
-/// the types below.
-fn check_regular_node(
-    check: &AbbrevRecursionCheck<'_>,
-    current_path: &Path,
-    prev_expansions: &[Path],
-    ty: TypeExprRef,
-    visited: &mut HashSet<TypeExprRef>,
-) -> TypeModResult<()> {
+    }
     let AbbrevRecursionCheck {
+        stack_start: _,
         ctx,
         env,
         loc,
@@ -5797,6 +5790,7 @@ fn check_type_declaration_abbrev_recursion(
         manifest,
     );
     let check = AbbrevRecursionCheck {
+        stack_start: std::ptr::from_ref(&args).addr(),
         ctx,
         env,
         loc,
@@ -6044,27 +6038,8 @@ fn check_well_founded_decl(
 
 /// The ill-formed abbreviation checks of `Typedecl.transl_type_decl`
 /// (typedecl.ml:1550-1570): all manifests, then all declarations, then
-/// `check_abbrev_recursion`. When an expansion had no end, the group is cyclic,
-/// whatever these found: the types they compared are not expanded.
+/// `check_abbrev_recursion`.
 fn check_type_declaration_abbrev_cycles(
-    ctx: &crate::types::context::TypeContext,
-    env: &Env,
-    ids: &[Ident],
-    parser_decls: &[crate::parser::ast::TypeDeclaration],
-    internal_decls: &[crate::types::TypeDeclaration],
-) -> TypeModResult<()> {
-    let checked = check_abbrev_cycles_of_group(ctx, env, ids, parser_decls, internal_decls);
-    match (ids, parser_decls) {
-        ([id, ..], [parser_decl, ..]) if ctx.expansion_has_no_end() => Err(TypeModError::RecursiveAbbrev {
-            loc: parser_decl.ptype_loc,
-            name: id.name().to_string(),
-        }),
-        _ => checked,
-    }
-}
-
-/// The checks of [`check_type_declaration_abbrev_cycles`].
-fn check_abbrev_cycles_of_group(
     ctx: &crate::types::context::TypeContext,
     env: &Env,
     ids: &[Ident],
@@ -6524,11 +6499,7 @@ fn check_constraints_rec(
             if let Some(decl) = decl {
                 crate::types::ctype::enforce_constraints(ctx, env, expected, &decl);
             }
-            let instance = crate::types::ctype::matches(ctx, env, ty, expected);
-            if ctx.expansion_has_no_end() {
-                return Err(TypeModError::RecursiveAbbrev { loc, name: path.name() });
-            }
-            if !instance {
+            if !crate::types::ctype::matches(ctx, env, ty, expected) {
                 return Err(TypeModError::ConstraintFailed {
                     loc,
                     actual: ty,

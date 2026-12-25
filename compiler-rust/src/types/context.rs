@@ -841,24 +841,6 @@ pub enum CheckMode {
     Explain,
 }
 
-/// The stack that expansions inside each other may take. A build worker has 256
-/// MB (`pools::STACK_SIZE` in rewatch) and `bsc` 512; the rest is for the
-/// modules and declarations around the first of them.
-const EXPANSION_STACK: usize = 200 << 20;
-
-/// The expansions under way whose parameters are being unified with their
-/// arguments, or whose result `check_regular` walks.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum NestedExpansions {
-    None,
-    /// The address of a local of the first.
-    Since(usize),
-    /// They filled the stack. OCaml's compiler ends there with `Stack
-    /// overflow`; here every further expansion of the unit fails, and the
-    /// group is refused as cyclic (CHECKER_DEPARTURES I).
-    NoEnd,
-}
-
 /// Type checking context.
 ///
 /// This context is created for each type checking session (typically one
@@ -940,9 +922,6 @@ pub struct TypeContext {
     /// Whether a variable was linked to a type that holds it, or to one that
     /// holds itself ([`Self::note_cyclic_type`]).
     cyclic_types: Cell<bool>,
-    /// The expansions under way that unify a parameter with its argument, one
-    /// inside the other.
-    nested_expansions: Cell<NestedExpansions>,
 
     /// Current abbreviation context during subst (OCaml: abbreviations = ref (ref Mnil)).
     /// Set during subst_with_memo so copy_type_cached can use find_repr to detect
@@ -1489,7 +1468,6 @@ impl TypeContext {
             existential_constructors: RefCell::new(crate::fast_hash::AHashMap::new()),
             previous_env_id: Cell::new(None),
             cyclic_types: Cell::new(false),
-            nested_expansions: Cell::new(NestedExpansions::None),
             current_abbreviations: Cell::new(AbbrevMemoRef::nil()),
             types: OwnTypeNodes(types, Cell::new(true)),
             frozen_writes: FrozenWrites::default(),
@@ -3915,35 +3893,6 @@ impl TypeContext {
     /// variant on the way. O(1).
     pub(crate) fn may_have_cyclic_types(&self) -> bool {
         self.cyclic_types.get()
-    }
-
-    /// An expansion is about to unify its parameters with their arguments, or
-    /// `check_regular` to walk a type that expansions made:
-    /// what [`Self::leave_expansion`] takes after that. `None` when the stack
-    /// has no room for one more inside those under way
-    /// ([`NestedExpansions::NoEnd`]). O(1).
-    pub(crate) fn enter_expansion(&self) -> Option<NestedExpansions> {
-        let outer = self.nested_expansions.get();
-        let here = std::ptr::from_ref(&outer).addr();
-        let inner = match outer {
-            NestedExpansions::None => NestedExpansions::Since(here),
-            NestedExpansions::Since(start) if start.abs_diff(here) < EXPANSION_STACK => outer,
-            NestedExpansions::Since(_) | NestedExpansions::NoEnd => NestedExpansions::NoEnd,
-        };
-        self.nested_expansions.set(inner);
-        (inner != NestedExpansions::NoEnd).then_some(outer)
-    }
-
-    /// The end of what [`Self::enter_expansion`] began. O(1).
-    pub(crate) fn leave_expansion(&self, outer: NestedExpansions) {
-        if !self.expansion_has_no_end() {
-            self.nested_expansions.set(outer);
-        }
-    }
-
-    /// Whether an expansion of this unit had no end. O(1).
-    pub(crate) fn expansion_has_no_end(&self) -> bool {
-        self.nested_expansions.get() == NestedExpansions::NoEnd
     }
 
     /// OCaml's check_abbrev_env: clear abbreviation cache when environment changes.
