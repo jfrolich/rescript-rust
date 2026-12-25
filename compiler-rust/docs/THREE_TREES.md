@@ -2668,8 +2668,8 @@ branch's `PURE` flag is in the handle then). This corrects "T4c design",
   passes read that no text shows (purity, the kind of a declaration, the
   call information). Those surface in T4g to T4f, each of which compares
   its own decisions.
-- *`RESCRIPT_BACKEND=new` keeps today's meaning* (the legacy lowering) until
-  T4f: before that the builder's program is not the final program. This
+- *`RESCRIPT_BACKEND=new` is no value any more*: it printed the legacy
+  lowering's text, which was taken for the new lowering's. This
   corrects 11.8, step 4 and its end state ("`RESCRIPT_BACKEND=new` below
   the default"): that measurement belongs to T4f.
 
@@ -3001,10 +3001,9 @@ on the legacy side's program. Neither depends on the storage, so it runs
 unchanged after T4g and after T6s. Step 3 of 11.6 deletes both; that
 deletion is struck and moves to the slice that deletes the legacy pass.
 
-**`RESCRIPT_BACKEND=new`** keeps today's meaning through T6s. From T4f the
-lowering's program is the final program, and from T6s it is the builder's:
-the measurement "`new` below the default" and the switch of its meaning
-belong to the slice after T6t, not to this order.
+**`RESCRIPT_BACKEND=new`** is gone (it printed the legacy lowering's text);
+only `check` compares the new lowering. From T4f the lowering's program is
+the final program, and from T6s it is the builder's.
 
 **Cost of this order against the one of "The gate"** (flip first, then
 T4g to T4f against a moving point of the legacy side):

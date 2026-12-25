@@ -5259,8 +5259,15 @@ fn type_abbrev_path_to_check(path: &Path, ids: &[Ident]) -> bool {
     }
 }
 
+/// The stack [`check_type_abbrev_recursion_regular`] may take. A build worker has
+/// 256 MB (`pools::STACK_SIZE` in rewatch) and `bsc` 512; the rest is for the
+/// modules around the declaration, and for what the walk calls.
+const REGULAR_STACK: usize = 200 << 20;
+
 /// The declaration whose abbreviation recursion is checked for regularity.
 struct AbbrevRecursionCheck<'a> {
+    /// The address of a local of the function that starts the walk.
+    stack_start: usize,
     ctx: &'a crate::types::context::TypeContext,
     env: &'a Env,
     loc: LocIdx,
@@ -5276,6 +5283,10 @@ struct AbbrevRecursionCheck<'a> {
 /// the declared type below `ty` repeats its parameters. One visit a node, one
 /// [`crate::types::ctype::equal`] an occurrence and one instance of its
 /// declaration an expanded use.
+///
+/// The instance of a constraint can bind an argument to a type with a new use,
+/// which is walked next, without end: OCaml's walk does not end either, or
+/// overflows its stack. The group is refused as cyclic at [`REGULAR_STACK`].
 fn check_type_abbrev_recursion_regular(
     check: &AbbrevRecursionCheck<'_>,
     current_path: &Path,
@@ -5283,7 +5294,14 @@ fn check_type_abbrev_recursion_regular(
     ty: TypeExprRef,
     visited: &mut HashSet<TypeExprRef>,
 ) -> TypeModResult<()> {
+    if check.stack_start.abs_diff(std::ptr::from_ref(&ty).addr()) > REGULAR_STACK {
+        return Err(TypeModError::RecursiveAbbrev {
+            loc: check.loc,
+            name: check.target_path.name(),
+        });
+    }
     let AbbrevRecursionCheck {
+        stack_start: _,
         ctx,
         env,
         loc,
@@ -5401,6 +5419,7 @@ fn check_type_declaration_abbrev_recursion(
         manifest,
     );
     let check = AbbrevRecursionCheck {
+        stack_start: std::ptr::from_ref(&args).addr(),
         ctx,
         env,
         loc,

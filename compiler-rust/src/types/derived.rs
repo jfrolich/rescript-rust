@@ -686,7 +686,7 @@ fn discharge_binding(
                     crate::types::decl::ValueKind::ValPrim(prim) => {
                         // An optional parameter of an external is part of
                         // its FFI specification, not an option.
-                        if crate::raw_lambda::convert::primitive_reads_syntax(prim)
+                        if crate::raw_lambda::convert::primitive_reads_syntax(&prim.prim_name)
                             || matches!(
                                 plans.skeleton_from(skeleton).get(1),
                                 Some(SkeletonNode::Optional(_))
