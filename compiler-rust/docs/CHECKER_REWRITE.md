@@ -16226,7 +16226,9 @@ offer_unit_to_checker
     signature that `to_old::own_signature` reads back from the segment, and publishes it by
     today's road. So the segment is made and is not yet what the registry gets (163).
     A unit `finish` refuses before its output is visible goes down the old road, which writes
-    the text; it is logged as `tc-left`, one compiled this way as `tc-compiled`. Not offered are
+    the text; it is logged as `tc-left`, one compiled this way as `tc-compiled`. `scripts/tc_coverage.py`
+    fails on any `tc-left`, counts the units compiled, and compares their JavaScript with the OCaml
+    compiler's. A unit accepted and not compiled this way is logged as `tc-kept`, with the reason. Not offered are
     the callers that write a typed tree or give it to a tool, and a compile that reads one
     (`driver::reads_whole_tree`).
 161. **The worker holds the unit until its rows are read.** `bridge::units::check_unit`
