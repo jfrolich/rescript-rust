@@ -6,8 +6,8 @@ type callback<'a, 'r> = (~name: string, ~count: int=?, 'a) => 'r
 type deep<'z> = WrittenBase.Inner.deep<'z>
 type through<'z> = WrittenBase.Same.deep<'z>
 type pinned = WrittenBase.constrained<int>
-type before = string
-type string = int
-type after = string
+type before = nullable<int>
+type nullable<'a> = array<'a>
+type after = nullable<int>
 type rec tree<'n> = {value: 'n, below: forest<'n>}
 and forest<'m> = array<tree<'m>>

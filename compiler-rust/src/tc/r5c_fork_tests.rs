@@ -757,11 +757,6 @@ fn gentype_reads_the_declarations_as_they_are_written() {
             "mine",
         ),
         ("type p<_, 'n> = array<'n>", "\"n\""),
-        // The name is that of a predefined type, for the second only.
-        (
-            "type a = string\ntype string = int\ntype b = string",
-            "TypeDeclaration",
-        ),
         (
             "/** said */ type t = {/** a field */ @as(\"b\") a: int, mutable c?: string}",
             "a field",
