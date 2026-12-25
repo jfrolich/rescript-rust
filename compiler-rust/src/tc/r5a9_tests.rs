@@ -14,14 +14,26 @@ use super::decl_oracle::{
 use super::r5a2b_tests::{LIBRARY, generate_named};
 use super::segment::Segment;
 use super::unit::{Opens, Unit, Worker};
-use super::{Stop, member_oracle, steps, walk_oracle};
+use super::walk_oracle::{self, Around};
+use super::{Stop, member_oracle, steps};
 use crate::cmi::persistent_env::ModuleRegistry;
 use std::sync::Arc;
 
 /// What `text` publishes, or why it stops.
 fn published(side: &mut NewSide, text: &str) -> Result<Segment, Stop> {
+    published_opening(side, &[], text)
+}
+
+/// The same with an `-open` for each of `opens`.
+fn published_opening(side: &mut NewSide, opens: &[String], text: &str) -> Result<Segment, Stop> {
     let (arena, structure) = parsed(text);
-    let unit = unit_of(&arena, &structure);
+    let unit = Unit {
+        opens: Opens {
+            nopervasives: true,
+            modules: opens,
+        },
+        ..unit_of(&arena, &structure)
+    };
     let mut checked = side.worker.check_unit(&unit, &mut side.units)?;
     Ok(checked.publish(&unit, None))
 }
@@ -98,24 +110,28 @@ fn generated_units_publish_todays_text() {
     }
 }
 
-/// Units with values, by the generator of the walk.
+/// Units with values, by the generator of the walk: alone, with values of other
+/// units, and with some of those opened.
 #[test]
 fn generated_values_publish_todays_text() {
-    let registry = ModuleRegistry::new();
-    let mut side = NewSide::new();
-    let mut agreed = 0;
-    for seed in 0..5_000 {
-        let text = walk_oracle::source(&walk_oracle::generate(seed));
-        let Ok(new) = published(&mut side, &text) else {
-            continue;
-        };
-        let old = todays_answer(&registry, &text)
-            .unwrap_or_else(|error| panic!("seed {seed}: {text}\n{error}"));
-        assert_same_text(&text, &old, &new);
-        agreed += 1;
+    let library = Library::new(&walk_oracle::LIBRARY);
+    let mut side = library.worker();
+    for around in [Around::Nothing, Around::Library, Around::Opened] {
+        let opens = around.opens();
+        let mut agreed = 0;
+        for seed in 0..5_000 {
+            let text = walk_oracle::source(&walk_oracle::generate(seed, around));
+            let Ok(new) = published_opening(&mut side, &opens, &text) else {
+                continue;
+            };
+            let old = todays_answer_opened(&library.registry, &opens, &text)
+                .unwrap_or_else(|error| panic!("seed {seed}: {text}\n{error}"));
+            assert_same_text(&text, &old, &new);
+            agreed += 1;
+        }
+        println!("values, {around:?}: {agreed} of 5000 published");
+        assert!(agreed >= 700, "{around:?}: {agreed}");
     }
-    println!("values: {agreed} of 5000 published");
-    assert!(agreed >= 700, "{agreed}");
 }
 
 /// Units with records, constructors, patterns and `switch`, over a library.
@@ -136,19 +152,9 @@ fn generated_members_publish_todays_text() {
             true => vec!["Shapes".to_string()],
             false => vec![],
         };
-        let (arena, structure) = parsed(&text);
-        let unit = Unit {
-            opens: Opens {
-                nopervasives: true,
-                modules: &opens,
-            },
-            ..unit_of(&arena, &structure)
-        };
-        let Ok(mut checked) = side.worker.check_unit(&unit, &mut side.units) else {
+        let Ok(new) = published_opening(&mut side, &opens, &text) else {
             continue;
         };
-        let new = checked.publish(&unit, None);
-        drop(checked);
         let old = todays_answer_opened(&library.registry, &opens, &text)
             .unwrap_or_else(|error| panic!("seed {seed}: {text}\n{error}"));
         assert_same_text(&text, &old, &new);
