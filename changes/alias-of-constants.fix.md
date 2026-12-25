@@ -1,0 +1,1 @@
+- Read a constant field of a recursive module as the constant itself when all the module's exported fields are constants, as the OCaml compiler does.
