@@ -259,7 +259,15 @@ impl<'a> Builder<'a> {
         let mut left = rest.len();
         let mut rest = rest.into_iter();
         let mut next = rest.next();
-        while let Some(stmt) = next {
+        // The position of a block is that of the first statement printed from
+        // there on: what prints nothing does not move the output, and of two
+        // positions at one place the outer stays (js_dump.ml:1227,
+        // js_source_map.ml:180).
+        let mut begins = SPAN;
+        while let Some(mut stmt) = next {
+            if begins != SPAN && matches!(stands, Stands::Here | Stands::Loop) {
+                *stmt.span_mut() = std::mem::replace(&mut begins, SPAN);
+            }
             match stands {
                 Stands::Here => list.push(stmt),
                 Stands::Out => {}
@@ -270,12 +278,8 @@ impl<'a> Builder<'a> {
                     let list = self.take_nested(block_at(&Statement::BlockStatement(node), 0).expect("the list of a block"));
                     // The last is popped first.
                     spliced.extend((0..list.len()).rev().map(|index| self.take(list, index).stmt));
-                    // The first begins where the block does (js_dump.ml:1227),
-                    // and the outer position stays.
-                    if span != SPAN
-                        && let Some(first) = spliced.last_mut().filter(|_| !list.is_empty())
-                    {
-                        *first.span_mut() = span;
+                    if begins == SPAN {
+                        begins = span;
                     }
                 }
             }

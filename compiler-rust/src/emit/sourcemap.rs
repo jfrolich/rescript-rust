@@ -144,9 +144,10 @@ impl Spans {
         }
         let rows = self.rows.borrow();
         let mut given = self.given.borrow_mut();
-        if given.is_empty() {
-            // `source_text` ends in a line of its own.
-            given.resize(rows.len() + self.joined.borrow().ends.len() + 1, false);
+        if given.len() <= line as usize {
+            // All at once: the spans are made before the text is printed. The
+            // source text ends in a line of its own.
+            given.resize((rows.len() + self.joined.borrow().ends.len()).max(line as usize) + 1, false);
         }
         if std::mem::replace(&mut given[line as usize], true) {
             return;
