@@ -15791,42 +15791,17 @@ fn nondep_type_rec(
     let new_desc = match &desc {
         TypeDesc::Tconstr { path, args, .. } => {
             if path.is_free(mid) {
-                let normalized_path = env.normalize_path_prefix(ctx, path);
-                if normalized_path != *path && !normalized_path.is_free(mid) {
-                    // OCaml `nondep_type_rec` expands parameter-dependent
-                    // constructors with `expand_abbrev` (compiler/ml/ctype.ml:4319-4324).
-                    // When the dependency goes through a module alias, Env
-                    // first normalizes that alias path (compiler/ml/env.ml:912-914),
-                    // e.g. `C.Key.t` -> `DB__Section_Type.Key.t`.
-                    let new_args: Option<Vec<_>> = ctx
-                        .type_list(args)
-                        .iter()
-                        .map(|a| nondep_type_rec(ctx, env, mid, a, cache))
-                        .collect();
-                    let result = ctx.new_generic_constr(normalized_path, new_args?);
-                    ctx.set_desc(stub, TypeDesc::Tlink(result));
-                    cache.insert(ty, result);
-                    return Some(result);
-                }
                 // `expand_abbrev env (newty2 ty.level ty.desc)`
-                // (compiler/ml/ctype.ml:4428-4437).
+                // (compiler/ml/ctype.ml:4428-4437): one step, which for an
+                // abstract type of a module alias is the type of the module
+                // it is an alias of.
                 let copy = ctx.new_type(desc);
                 ctx.set_level(copy, ctx.get_level(ty));
-                let expanded = try_expand_head(ctx, env, copy);
-                match expanded {
-                    Some(expanded) => {
-                        let expanded = ctx.repr(expanded);
-                        // Recurse on expansion (OCaml wraps in Tlink)
-                        let result = nondep_type_rec(ctx, env, mid, expanded, cache)?;
-                        ctx.set_desc(stub, TypeDesc::Tlink(result));
-                        cache.insert(ty, result);
-                        return Some(result);
-                    }
-                    None => {
-                        // Cannot expand — dependency cannot be eliminated
-                        return None;
-                    }
-                }
+                let expanded = try_expand_head(ctx, env, copy)?;
+                let result = nondep_type_rec(ctx, env, mid, expanded, cache)?;
+                ctx.set_desc(stub, TypeDesc::Tlink(result));
+                cache.insert(ty, result);
+                return Some(result);
             } else {
                 let new_args: Option<Vec<_>> = ctx
                     .type_list(args)
