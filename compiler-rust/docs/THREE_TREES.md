@@ -2873,7 +2873,7 @@ interface, revisited".)
 | T6e (done, see "T6e: the print forms") | The seal: print forms of (c), F1 to F8 of (e), the descent below `HAS_FUN` and `SEAL`; `Builder::release`, `Builder::copy` | `emit/builder_seal.rs`, `emit/builder_copy.rs` | T6d | T6g to T6j | 600 |
 | T6f (done, see "The opt-in printer on the builder") | `emit/build.rs` drives the builder: it walks the JS IR and calls constructors, then the seal; the node construction and the decisions of `walk.rs` that moved are deleted | `emit/build.rs`, `emit/walk.rs`, `emit/program.rs`, `emit/mod.rs` | T6e | T6g to T6j | 500, and 1,400 deleted |
 | T6g (the rules done, see "T6g: the rules on operands") | Taking a handle apart; `equal`; J-E1 to J-E4, J-E8 | `emit/rules_e.rs` | T6c | T6d to T6f, T6h | 600 |
-| T6h | J-E5, J-E6, J-E7, J-E9, J-E10 | `emit/rules_logic.rs` | T6g | T6i, T6j | 600 |
+| T6h (done, see "T6h: the logical rules") | J-E5, J-E6, J-E7, J-E9, J-E10, J-M1 | `emit/rules_logic.rs` | T6g | T6i, T6j | 600 |
 | T6i | J-S1 to J-S5, J-M14 | `emit/rules_s.rs` | T6b, T6g | T6h, T6j | 500 |
 | T6j | J-M0 to J-M13 | `emit/rules_m.rs` | T6g | T6h, T6i | 600 |
 | T6k to T6q | The interface, one group of files a slice: (k) the handle types and `prim.rs`, `prim_cmp.rs`, `prim_block.rs`; (l) `cond.rs`, `switch.rs`; (m) `ffi_args.rs`, `external.rs`, `args.rs`, `call.rs`; (n) `jsx.rs`, `variant.rs`, `untagged.rs`, `record.rs`, `konst.rs`; (o) `loops.rs`, `tail.rs`, `rec.rs`, `try_.rs`, `exit.rs`, `label.rs`, `assign.rs`, `import.rs`, `expr.rs`; (p) `out.rs`, `mod.rs`, `unit.rs`; (q) `export.rs`, `close.rs`, `scope.rs` | `bir/j/`, the files named | T6k first, then any order | each other, phases A and B | 600 each |
@@ -3605,7 +3605,7 @@ reason:
 **Found on the way, not changed.** `norm::jm8_int32_lsr` folds two
 literals with `>>` on the count as given, which overflows in a debug build
 for a negative count. The lowering does not produce one (the tests skip
-that pair); it is a note for the T6h slice, whose rule it becomes.
+that pair); it is a note for the T6j slice, whose rule it becomes.
 
 #### T6l: the skeleton
 
@@ -8840,6 +8840,33 @@ differed was in `===` and in what `bin` folds, and is mended in the rules in use
    The naming pass and the replay do not ask: they read both targets. Two that are
    one tree have the same free variables and binders, so the second reserves the
    names the first has reserved and changes no name, printed or not.
+
+#### T6h: the logical rules
+
+`emit/rules_logic.rs`: J-E5 to J-E7, J-E9, J-E10, and J-M1 (`seq`), which J-E7
+ends in.
+
+1. *J-E9 decides before it builds.* OCaml builds `a && e` and `b && e` to see
+   whether either is simpler, keeps one of them or neither, and may use `e`
+   twice. A node here has one parent, so the try is over recipes: a part where it
+   stands, or an operator over two recipes. Only the recipe that is chosen is
+   made.
+2. *The first use of a part moves it, every other use is a copy*, made while the
+   tree is whole. A copied function has parameters of its own, and the lowering
+   is told each reference a copy has (`Ground::copied`). Parts nobody uses are
+   released.
+3. *One recursion is left*, that of J-E9, at most 10 deep as OCaml's
+   (`simplify_max_depth`). The negation of a junction, the comparison of two
+   recipes, J-E7 and J-M1 are loops, tested with 10,000 parts on a stack of
+   512 KB.
+4. *A rule costs what the one in use costs, less the nodes it threw away.* One
+   `&&` behind a chain of ten or more costs 9,202 steps, however long the chain
+   is: under the limit each `&&` asks for both its halves. A branch shared by
+   nested conditionals costs one such try per conditional, 8,190 steps.
+   `false && x` does not read `x` but to release it.
+5. *`x && (l && x)` keeps the location of its right operand*, OCaml's
+   `{e2 with ...}` (`js_exp_make.ml:1277`, `:1298`). The rule in use dropped it
+   and is mended.
 
 #### T6: forms where OCaml's program does not run
 
