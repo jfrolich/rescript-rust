@@ -160,7 +160,7 @@ const fn declared(head: &'static str, body: &'static str, needs: &'static [usize
 }
 
 /// Names of constructors and labels come back in many of them.
-const DECLARED: [Declared; 27] = [
+const DECLARED: [Declared; 29] = [
     declared("num", "int", &[]),
     declared("text", "string", &[]),
     declared("real", "float", &[]),
@@ -196,6 +196,9 @@ const DECLARED: [Declared; 27] = [
         "{v: v2<'a>, r: r1, t: ('a, flag)}",
         &[8, 10, 3],
     ),
+    // `{p: 1, q: ""}` is the first of these, and `{p}` the one declared last.
+    declared("s1", "{p: int, q: string}", &[]),
+    declared("s2", "{p: int}", &[]),
 ];
 
 /// What a declaration is, read from its text.
@@ -467,14 +470,23 @@ impl Maker {
             0 | 1 => self.switch(ty, depth - 1),
             2 => {
                 let bound = self.any_type(2);
+                if self.one_in(6) {
+                    return self.recursive(&bound, ty, depth - 1);
+                }
                 let body = self.value(&bound, depth - 1);
-                let name = self.name();
+                let mut names = Vec::new();
+                let pattern = match self.one_in(2) {
+                    true => self.variable(&bound, &mut names),
+                    // A `let` of a record is a `switch` in OCaml.
+                    false => self.pattern(&bound, 2, &mut names),
+                };
                 let mark = self.known.len();
-                self.known.push((name.clone(), bound));
+                self.known.extend(names);
                 let below = self.value(ty, depth - 1);
                 self.known.truncate(mark);
-                let open = format!("{{let {name} = ");
-                tree(Expression, open, "; ", "}", 2, vec![body, below])
+                let pattern = tree(Part, "", "", " = ", 1, vec![pattern]);
+                let body = tree(Part, "", "", "; ", 1, vec![body]);
+                tree(Expression, "{let ", "", "}", 3, vec![pattern, body, below])
             }
             3 => {
                 // `((x, ..) => e)(a, ..)`: the type of `x` comes from what is done
@@ -492,6 +504,19 @@ impl Maker {
             4 | 5 => self.read(ty, depth - 1),
             _ => self.value_of(ty, depth),
         }
+    }
+
+    /// `{let rec x = e; ..}`, where `e` may name `x`: OCaml allows it below a
+    /// constructor or in a function (compiler/ml/rec_check.ml).
+    fn recursive(&mut self, bound: &Of, ty: &Of, depth: u32) -> Tree {
+        let name = self.name();
+        let mark = self.known.len();
+        self.known.push((name.clone(), bound.clone()));
+        let body = self.value_of(bound, depth);
+        let below = self.value(ty, depth);
+        self.known.truncate(mark);
+        let open = format!("{{let rec {name} = ");
+        tree(Expression, open, "; ", "}", 2, vec![body, below])
     }
 
     /// `e.l` of a type that has a label of this type.
@@ -889,13 +914,20 @@ impl Maker {
             let name = self.name();
             let mark = self.known.len();
             self.known.push((name.clone(), bound.clone()));
+            // One in three calls itself.
+            let itself = self.one_in(3);
+            let own = self.names;
+            if itself {
+                self.known.push((format!("f{own}({name})"), ty.clone()));
+            }
             let mut cases = Vec::new();
             for _ in 0..1 + self.pick(3) {
                 cases.push(self.case(&bound, &ty, 2, false));
             }
             cases.push(self.case(&bound, &ty, 1, true));
             self.known.truncate(mark);
-            let function = format!("let f{} = {name} => switch {name} {{ ", self.names);
+            let rec = if itself { "rec " } else { "" };
+            let function = format!("let {rec}f{own} = {name} => switch {name} {{ ");
             return tree(Part, function, " ", " }", 1, cases);
         }
         let value = self.value(&ty, 3);
@@ -980,7 +1012,7 @@ pub(crate) struct Report {
 
 /// Words of a report (`report_error`, compiler/ml/typecore.ml and
 /// typetexp.ml), and the one that stands for them. The first that fits.
-pub(crate) const KINDS: [(&str, &str); 30] = [
+pub(crate) const KINDS: [(&str, &str); 32] = [
     // The walk writes no error for a declaration (`Stop::Error` of
     // walk/typetexp.rs): only that one is refused is compared.
     ("This type constructor,", "declaration"),
@@ -1013,6 +1045,8 @@ pub(crate) const KINDS: [(&str, &str); 30] = [
     ("function argument is expecting", "clash"),
     ("But the record field is of type", "clash"),
     ("pattern was expected", "clash"),
+    ("missing an argument", "clash"),
+    ("not allowed as right-hand side", "recursive"),
 ];
 
 /// The place of a report: the text after `Case.res:` or another file's name.

@@ -274,6 +274,44 @@ fn members_of_one_name_in_another_unit() {
     }
 }
 
+/// The path by which the type of a record is printed: that of the record spread
+/// when every field is written, for each field meets a copy of the type
+/// (compiler/ml/typecore.ml:3123-3129), else that of a field.
+#[test]
+fn a_spread_record_keeps_its_spelling() {
+    let mut both = Both::new();
+    let opens = ["Shapes".to_string()];
+    for (text, path) in [
+        (
+            "let v = {...{y: \"\", x: 2}, y: \"a\", Again.S.x: 1}",
+            "Shapes.r4",
+        ),
+        (
+            "let v = {...{y: \"\", x: 2}, Again.S.x: 1, y: \"a\"}",
+            "Shapes.r4",
+        ),
+        (
+            "let v = {...{Again.S.y: \"\", x: 2}, y: \"a\", x: 1}",
+            "Again.S.r4",
+        ),
+        (
+            "let s = {y: \"\", x: 2}\nlet v = {...s, Again.S.x: 1}",
+            "Again.S.r4",
+        ),
+        ("let v = {y: \"a\", Again.S.x: 1}", "Again.S.r4"),
+    ] {
+        let new = both.new_answer(text, &opens, Ways::default());
+        assert_eq!(new, both.today(text, &opens), "{text}");
+        let Answer::Values(values) = &new else {
+            panic!("{text}: {new:?}");
+        };
+        assert!(
+            values.contains(&format!("value v: &0({path})")),
+            "{text}: {values}"
+        );
+    }
+}
+
 /// Every label is looked up before the expression of any is typed, with the
 /// qualifier another one has (compiler/ml/typecore.ml:1210-1223). OCaml's answer;
 /// today's checker types `false` first and reports 1:45-49.
@@ -769,6 +807,46 @@ let c = (a(1), a(""))"#,
                 accepts || new == today,
                 "{text} {ways:?}\n{new:?}\n{today:?}"
             );
+        }
+    }
+}
+
+/// The front end makes a `switch` of a local `let` of a record
+/// (compiler/frontend/bs_builtin_ppx.ml:373-400): the value is typed first.
+#[test]
+fn a_local_let_of_a_record_is_a_switch() {
+    let mut both = Both::new();
+    for (text, expected) in [
+        (
+            "type u = A | B
+type w = A | C
+type o<'a> = {v: 'a}
+let f = _ => {let {v: B | A} = {v: A}; 1}",
+            "4:23",
+        ),
+        (
+            "type b = {p: int, q: string}
+type a = {p: int}
+let f = _ => {let {p} = {p: 1, q: \"\"}; p}",
+            "accepted",
+        ),
+        (
+            "type b = {p: int, q: string}
+type a = {p: int}
+let f = _ => {let {p} as r = {p: 1, q: \"\"}; (p, r)}",
+            "accepted",
+        ),
+    ] {
+        let today = both.today(text, &[]);
+        for ways in WAYS {
+            let new = both.new_answer(text, &[], ways);
+            let place = match &new {
+                Answer::Values(_) => "accepted",
+                Answer::Refused(report) => &report.place,
+                other => panic!("{text}: {other:?}"),
+            };
+            assert_eq!(place, expected, "{text} {ways:?}");
+            assert_eq!(new, today, "{text} {ways:?}");
         }
     }
 }
