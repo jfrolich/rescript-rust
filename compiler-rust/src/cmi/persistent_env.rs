@@ -5378,24 +5378,6 @@ impl ComponentSubst {
         )
     }
 
-    /// `Subst.type_declaration sub decl` of the type item `id` (env.ml:1542):
-    /// a copy of the declaration whose types name the module's items by the
-    /// module's path. One walk of the declaration's type nodes.
-    pub(crate) fn type_declaration(
-        &self,
-        id: Ident,
-        decl: &Arc<crate::types::decl::TypeDeclaration>,
-        ctx: &TypeContext,
-    ) -> Arc<crate::types::decl::TypeDeclaration> {
-        let item = SignatureItem::SigType(id, decl.clone(), RecStatus::TrecNot);
-        let copy = crate::types::typecore::copy_lookup_signature_for_subst(&[item], ctx);
-        substitute_type_paths_in_sig_with_maps(&copy, &self.0, ctx);
-        match copy.into_iter().next() {
-            Some(SignatureItem::SigType(_, decl, _)) => decl,
-            _ => unreachable!("the copy of a type item is a type item"),
-        }
-    }
-
     /// [`freshen_component_modtype_declaration_bound_idents`]: one copy of
     /// the declaration's module type.
     pub(crate) fn freshen_modtype_declaration(&self, mtd: &mut ModtypeDeclaration, ctx: &TypeContext) {

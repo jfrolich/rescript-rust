@@ -1593,13 +1593,6 @@ pub(crate) fn rewrite_type_paths_in_place(
     }
 }
 
-fn module_type_is_self_alias(mty: &crate::types::decl::ModuleType, id: &Ident) -> bool {
-    matches!(
-        mty.ident_or_alias_path().map(|p| p.view()),
-        Some(PathView::Pident(alias_id)) if alias_id.same(id)
-    )
-}
-
 /// Give every item of `sig` its own identifier as the path it has, as
 /// `Env.add_signature` binds it (compiler/ml/typemod.ml:1672-1685); the path
 /// an item came with is one of the module it was taken from. In the modules of
@@ -10742,8 +10735,7 @@ fn localize_scraped_signature(
 /// `A.M.t`, which would become `type t = t`.
 ///
 /// Cost: that of [`recursive_module_signature`], or of
-/// [`localize_scraped_signature`], which copies each item once for each module
-/// it is nested in.
+/// [`localize_scraped_signature`], one copy and one walk of `sig`.
 pub(crate) fn own_module_signature(
     ctx: &crate::types::context::TypeContext,
     env: &Env,
@@ -10869,14 +10861,44 @@ fn recursive_module_signature(
     Some(own)
 }
 
+/// Whether `item` of the module at one of `paths` has its own path as its
+/// manifest or alias. Only strengthening gives it that (mtype.ml:28-102): a
+/// declaration as its unit wrote it names no such path.
+fn is_strengthened_with(
+    item: &crate::types::decl::SignatureItem,
+    paths: &[Path],
+    ctx: &crate::types::context::TypeContext,
+) -> bool {
+    use crate::types::decl::SignatureItem as SigItem;
+    let is_own = |path: &Path, id: &Ident| {
+        matches!(path.view(), PathView::Pdot(module, name, _)
+            if *name == id.name_atom() && paths.iter().any(|own| own.same(module)))
+    };
+    match item {
+        SigItem::SigType(id, decl, _) => decl.type_manifest.is_some_and(|manifest| {
+            matches!(
+                &*ctx.get_desc(ctx.repr(manifest)),
+                crate::types::TypeDesc::Tconstr { path, .. } if is_own(path, id)
+            )
+        }),
+        SigItem::SigModule(id, module, _) => (module.md_type.ident_or_alias_path())
+            .is_some_and(|path| is_own(path, id)),
+        _ => false,
+    }
+}
+
+/// [`localize_scraped_signature`] of a signature its module declares, with
+/// the module's flat unit names. Cost: one copy of the signature and one walk
+/// ([`crate::cmi::enclosing_names::name_own_items`]), whatever the depth.
 fn localize_scraped_signature_vec(
     ctx: &crate::types::context::TypeContext,
     pers_env: Option<&crate::cmi::persistent_env::PersistentEnv>,
     sig: &[crate::types::decl::SignatureItem],
     root: &Path,
 ) -> Vec<crate::types::decl::SignatureItem> {
-    use crate::types::decl::SignatureItem as SigItem;
     // The module's own path, and the flat unit names that are aliases of it.
+    // What `root` is an alias of is no name of it: its types are `A.t`, also
+    // inside `module In = A` (mtype.ml:98-102 leaves an alias as it is).
     let mut paths = smallvec::SmallVec::<[Path; 2]>::from_elem(*root, 1);
     if let Some(pers) = pers_env {
         let heads = pers.flattened_alias_heads_for_path(root);
@@ -10886,54 +10908,13 @@ fn localize_scraped_signature_vec(
                 .map(|head| Path::pident(Ident::create_persistent(head))),
         );
     }
-    // What `root` is an alias of is no name of it: its types are `A.t`, also
-    // inside `module In = A` (mtype.ml:98-102 leaves an alias as it is).
-    let own = crate::cmi::enclosing_names::OwnNames::new(sig, paths);
-    let mut sig = crate::types::typecore::copy_lookup_signature_for_subst_with_paths(
-        sig,
-        ctx,
-        &|path: &Path, names: PathUse| {
-            match names {
-                PathUse::Type => own.type_path(path),
-                PathUse::ModuleType => own.modtype_path(path),
-                PathUse::Value => None,
-            }
-            .unwrap_or(*path)
-        },
-        &|path: &std::sync::Arc<Path>| match own.module_path(path) {
-            Some(local) => std::sync::Arc::new(local),
-            None => path.clone(),
-        },
-    );
-    // Only strengthening gives an item its own path as a manifest or an alias
-    // (mtype.ml:28-102). `sig` is a declaration as its unit wrote it, which
-    // names no such path: the item would become a name of itself.
     debug_assert!(
-        !sig.iter().any(|item| match item {
-            SigItem::SigType(id, decl, _) => decl.type_manifest.is_some_and(|manifest| {
-                matches!(
-                    &*ctx.get_desc(ctx.repr(manifest)),
-                    crate::types::TypeDesc::Tconstr { path, .. } if path.same(&Path::pident(*id))
-                )
-            }),
-            SigItem::SigModule(id, module, _) => module_type_is_self_alias(&module.md_type, id),
-            _ => false,
-        }),
+        !sig.iter().any(|item| is_strengthened_with(item, &paths, ctx)),
         "an item of {} is its own manifest",
         root.name()
     );
-    name_items_by_identifier(&mut sig);
-    // The raw `ps_sig` (env.ml:719-721, 872-875) names members locally at
-    // every level: a nested module's items refer to each other by their own
-    // identifiers, not through the module (`chunk`, not `M.chunk`).
-    for item in sig.iter_mut() {
-        if let SigItem::SigModule(id, md, _) = item
-            && let crate::types::decl::ModuleType::MtySignature(nested) = &md.md_type
-        {
-            let localized = localize_scraped_signature(ctx, None, nested, &Path::pident(*id));
-            md.md_type = crate::types::decl::ModuleType::MtySignature(localized);
-        }
-    }
+    let mut sig = crate::types::typecore::copy_lookup_signature_for_subst(sig, ctx);
+    crate::cmi::enclosing_names::name_own_items(&mut sig, &paths, ctx);
     sig
 }
 

@@ -32,8 +32,8 @@ use crate::name::Name;
 use crate::types::context::TypeContext;
 use crate::types::decl::{ModuleType, Signature, SignatureItem, ValueKind, signature_mut};
 use crate::types::path::{NOPOS, Path, PathView};
-use crate::types::type_expr::TypeExprRef;
-use crate::types::typemod::{TypePathRewriteSites, rewrite_type_paths_in_place};
+use crate::types::type_expr::{TypeDesc, TypeExprRef};
+use crate::types::typemod::{PathNames, TypePathRewriteSites, rewrite_type_paths_in_place};
 
 /// Give every name in `sig`, the signature of the module `path`, that a
 /// signature around the name binds its path. A signature is around the names
@@ -418,72 +418,249 @@ impl Binders {
     }
 }
 
-/// The items of one module by the paths they have outside it: the inverse of
-/// `prefix_idents` (compiler/ml/env.ml:1506-1539).
+/// Give the items of `sig`, a copy of the signature of the module at each
+/// path of `module`, the names they have inside it: the inverse of
+/// `prefix_idents` (compiler/ml/env.ml:1506-1555). `Env.find_module` of a
+/// unit gives its own signature (env.ml:865-882), whose items name each other
+/// by their identifiers at every level: `Root.M.t` is `t` in `M`, `M.t` beside
+/// it.
 ///
-/// `Env.find_module` of a unit gives its own signature (env.ml:865-875), whose
-/// items name each other by their identifiers. A loaded unit's signature names
-/// them by path here (`Unit.t`, and `Unit.M.t` in the module `M`). A name of
-/// one of these paths can be nothing else: inside a module its own path is not
-/// bound.
-pub(crate) struct OwnNames {
-    /// The paths of the module: its own, and a flat unit name (`Stdlib_JSON`)
-    /// that a namespace makes an alias of it.
-    module: smallvec::SmallVec<[Path; 2]>,
+/// An item that strengthening made equal to its counterpart in the module
+/// (`type t = Root.t`, `module N = Root.N`, `module type S = Root.S`,
+/// compiler/ml/mtype.ml:28-102)
+/// keeps that path: read as an item it would name itself.
+///
+/// Cost: one step a signature, and one a type node. A path costs one probe
+/// for each component past the innermost module around it. No recursion in
+/// the module depth.
+pub(crate) fn name_own_items(sig: &mut Signature, module: &[Path], ctx: &TypeContext) {
+    let mut own = OwnModules::new(module);
+    let mut visited = AHashSet::default();
+    let mut work = vec![OwnWork::Module(sig, None)];
+    while let Some(next) = work.pop() {
+        #[cfg(test)]
+        STEPS.with(|steps| steps.set(steps.get() + 1));
+        let (sig, is_module) = match next {
+            OwnWork::Module(sig, binder) => {
+                own.enter(sig, binder);
+                work.push(OwnWork::Leave);
+                (sig, true)
+            }
+            OwnWork::Body(ModuleType::MtySignature(sig)) => (signature_mut(sig), false),
+            OwnWork::Body(ModuleType::MtyIdent(path)) => {
+                if let Some(placed) = own.place(path, PathNames::ModuleType) {
+                    *path = placed;
+                }
+                continue;
+            }
+            OwnWork::Body(ModuleType::MtyAlias(_, path)) => {
+                if let Some(placed) = own.place(path, PathNames::Module) {
+                    *path = Arc::new(placed);
+                }
+                continue;
+            }
+            OwnWork::Body(ModuleType::MtyFunctor {
+                param_type, result, ..
+            }) => {
+                work.push(OwnWork::Body(result));
+                work.extend(param_type.as_deref_mut().map(OwnWork::Body));
+                continue;
+            }
+            OwnWork::Leave => {
+                own.leave();
+                continue;
+            }
+        };
+        for item in sig {
+            name_own_types(item, &own, &mut visited, ctx);
+            match item {
+                SignatureItem::SigModule(id, module, _) => {
+                    let id = *id;
+                    module.md_path = Some(Path::pident(id));
+                    let strengthened = matches!(&module.md_type, ModuleType::MtyAlias(_, path)
+                        if own.is_item(path, PathNames::Module, &id));
+                    if is_module && matches!(module.md_type, ModuleType::MtySignature(_)) {
+                        if let ModuleType::MtySignature(nested) = &mut module.md_type {
+                            work.push(OwnWork::Module(signature_mut(nested), Some(id)));
+                        }
+                    } else if !strengthened {
+                        work.push(OwnWork::Body(&mut module.md_type));
+                    }
+                }
+                SignatureItem::SigModtype(id, declaration) => {
+                    let strengthened = matches!(&declaration.mtd_type, Some(ModuleType::MtyIdent(path))
+                        if own.is_item(path, PathNames::ModuleType, id));
+                    if !strengthened {
+                        work.extend(declaration.mtd_type.as_mut().map(OwnWork::Body));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// [`name_own_items`] of the paths and types `item` itself holds.
+fn name_own_types(
+    item: &mut SignatureItem,
+    own: &OwnModules<'_>,
+    visited: &mut AHashSet<TypeExprRef>,
+    ctx: &TypeContext,
+) {
+    let sites = TypePathRewriteSites { row_name: true };
+    let mut place = |path: &Path, names: PathNames| own.place(path, names);
+    match item {
+        SignatureItem::SigValue(_, value) => value.val_path = None,
+        SignatureItem::SigType(id, declaration, _) => {
+            let declaration = Arc::make_mut(declaration);
+            declaration.type_path = Some(Path::pident(*id));
+            if let Some(manifest) = declaration.type_manifest
+                && let manifest = ctx.repr(manifest)
+                && let TypeDesc::Tconstr { path, args, .. } = ctx.get_desc(manifest).into_desc()
+                && own.is_item(&path, PathNames::Type, id)
+                && visited.insert(manifest)
+            {
+                for argument in ctx.type_list(args) {
+                    rewrite_type_paths_in_place(ctx, argument, sites, visited, &mut place);
+                }
+            }
+        }
+        SignatureItem::SigTypext(_, constructor, _) => {
+            if let Some(placed) = place(&constructor.ext_type_path, PathNames::Type) {
+                constructor.ext_type_path = placed;
+            }
+        }
+        _ => {}
+    }
+    for_each_item_type(item, &mut |ty| {
+        rewrite_type_paths_in_place(ctx, ty, sites, visited, &mut place);
+    });
+}
+
+enum OwnWork<'a> {
+    /// The signature of a module, with its binder below the outermost one.
+    Module(&'a mut Signature, Option<Ident>),
+    /// A module type in one of these modules, whose own binders are no items
+    /// of them.
+    Body(&'a mut ModuleType),
+    /// The end of the innermost module.
+    Leave,
+}
+
+/// The items of one module by name, for each kind: a type, a module and a
+/// module type may have one name.
+struct OwnItems {
+    /// `None` for the outermost module.
+    binder: Option<Ident>,
+    /// No two modules entered have the same.
+    serial: u32,
+    /// The level the binder's stamp had before.
+    shadowed: Option<u32>,
     types: AHashMap<Name, Ident>,
     modules: AHashMap<Name, Ident>,
     modtypes: AHashMap<Name, Ident>,
 }
 
-impl OwnNames {
-    /// One pass over the items of `sig`, the signature of the module at every
-    /// path of `module`.
-    pub(crate) fn new(sig: &[SignatureItem], module: smallvec::SmallVec<[Path; 2]>) -> Self {
-        let mut own = OwnNames {
-            module,
+impl OwnItems {
+    /// The item `name`, one of the kind `names`. One probe, two for a module.
+    fn item(&self, name: &Name, names: PathNames) -> Option<&Ident> {
+        match names {
+            PathNames::Type => self.types.get(name),
+            // The path of an inline record goes through its type (`t.C`).
+            PathNames::Module => self.modules.get(name).or_else(|| self.types.get(name)),
+            PathNames::ModuleType => self.modtypes.get(name),
+        }
+    }
+}
+
+/// The modules around an item, outermost first.
+struct OwnModules<'a> {
+    /// The paths of the outermost one.
+    root: &'a [Path],
+    levels: Vec<OwnItems>,
+    /// The level of a binder, by its stamp.
+    bound: AHashMap<i32, u32>,
+    /// The level and the serial of the module at a path met before; it holds
+    /// as long as that level has that serial.
+    known: std::cell::RefCell<AHashMap<Path, (u32, u32)>>,
+    entered: u32,
+}
+
+/// What a module path is for the items below [`OwnModules`].
+enum OwnModule {
+    /// The module around them at this level.
+    Around(usize),
+    /// Another module, at this path inside.
+    Inside(Path),
+    /// None of the items.
+    Outside,
+}
+
+impl<'a> OwnModules<'a> {
+    fn new(root: &'a [Path]) -> Self {
+        OwnModules {
+            root,
+            levels: Vec::new(),
+            bound: AHashMap::default(),
+            known: std::cell::RefCell::default(),
+            entered: 0,
+        }
+    }
+
+    /// One pass over the items.
+    fn enter(&mut self, sig: &Signature, binder: Option<Ident>) {
+        let level = self.levels.len() as u32;
+        let mut items = OwnItems {
+            binder,
+            serial: self.entered,
+            shadowed: binder.and_then(|id| self.bound.insert(id.stamp(), level)),
             types: AHashMap::default(),
             modules: AHashMap::default(),
             modtypes: AHashMap::default(),
         };
+        self.entered += 1;
         for item in sig {
             match item {
-                SignatureItem::SigType(id, ..) => own.types.insert(id.name_atom(), *id),
-                SignatureItem::SigModule(id, ..) => own.modules.insert(id.name_atom(), *id),
-                SignatureItem::SigModtype(id, _) => own.modtypes.insert(id.name_atom(), *id),
+                SignatureItem::SigType(id, ..) => items.types.insert(id.name_atom(), *id),
+                SignatureItem::SigModule(id, ..) => items.modules.insert(id.name_atom(), *id),
+                SignatureItem::SigModtype(id, _) => items.modtypes.insert(id.name_atom(), *id),
                 _ => None,
             };
         }
-        own
+        self.levels.push(items);
     }
 
-    /// The name inside the module of the type at `path`.
-    pub(crate) fn type_path(&self, path: &Path) -> Option<Path> {
-        self.place(path, &self.types)
+    fn leave(&mut self) {
+        let Some(items) = self.levels.pop() else {
+            return;
+        };
+        if let Some(id) = items.binder {
+            match items.shadowed {
+                Some(level) => self.bound.insert(id.stamp(), level),
+                None => self.bound.remove(&id.stamp()),
+            };
+        }
     }
 
-    /// [`Self::type_path`] of a module type.
-    pub(crate) fn modtype_path(&self, path: &Path) -> Option<Path> {
-        self.place(path, &self.modtypes)
-    }
-
-    /// [`Self::type_path`] of a module.
-    pub(crate) fn module_path(&self, path: &Path) -> Option<Path> {
-        self.place(path, &self.modules)
-    }
-
-    /// `items` are those of the kind `path` names; what stands before a dot,
-    /// and both parts of an application, are modules. No path is built when
-    /// none of it is an item. One comparison a component, and one probe for
-    /// an item of the module.
-    fn place(&self, path: &Path, items: &AHashMap<Name, Ident>) -> Option<Path> {
+    /// The name inside of what `path` names; `None` when it stays as it is.
+    fn place(&self, path: &Path, names: PathNames) -> Option<Path> {
         match path.view() {
             PathView::Pident(_) => None,
-            PathView::Pdot(module, name, position) => {
-                if self.module.iter().any(|own| own.same(module)) {
-                    return items.get(name).map(|id| Path::pident(*id));
+            PathView::Pdot(module, name, position) => match self.module(module) {
+                OwnModule::Around(level) => {
+                    let around = &self.levels[level];
+                    match around.item(name, names) {
+                        Some(id) => Some(Path::pident(*id)),
+                        None => Some(Path::pdot_pos(
+                            Path::pident(around.binder?),
+                            *name,
+                            *position,
+                        )),
+                    }
                 }
-                Some(Path::pdot_pos(self.module_path(module)?, *name, *position))
-            }
+                OwnModule::Inside(module) => Some(Path::pdot_pos(module, *name, *position)),
+                OwnModule::Outside => None,
+            },
             PathView::Papply(function, argument) => {
                 let own_function = self.module_path(function);
                 let own_argument = self.module_path(argument);
@@ -496,6 +673,85 @@ impl OwnNames {
                 ))
             }
         }
+    }
+
+    /// [`Self::place`] of a module that is no longer looked into.
+    fn module_path(&self, path: &Path) -> Option<Path> {
+        match self.module(path) {
+            OwnModule::Around(level) => self.levels[level].binder.map(Path::pident),
+            OwnModule::Inside(path) => Some(path),
+            OwnModule::Outside => None,
+        }
+    }
+
+    /// Whether `path` is that of the item `id` seen from outside.
+    fn is_item(&self, path: &Path, names: PathNames, id: &Ident) -> bool {
+        let PathView::Pdot(module, name, _) = path.view() else {
+            return false;
+        };
+        matches!(self.module(module), OwnModule::Around(level)
+            if self.levels[level].item(name, names).is_some_and(|item| item.same(id)))
+    }
+
+    /// One probe for a module around the items met before, else one more for
+    /// each component out to one.
+    fn module(&self, path: &Path) -> OwnModule {
+        #[cfg(test)]
+        STEPS.with(|steps| steps.set(steps.get() + 1));
+        if self.root.iter().any(|root| root.same(path)) {
+            return OwnModule::Around(0);
+        }
+        if let Some(&(level, serial)) = self.known.borrow().get(path)
+            && let Some(around) = self.levels.get(level as usize)
+            && around.serial == serial
+        {
+            return OwnModule::Around(level as usize);
+        }
+        let found = match path.view() {
+            PathView::Pident(id) => match self.bound.get(&id.stamp()) {
+                Some(&level) if self.is_binder(level as usize, id) => {
+                    OwnModule::Around(level as usize)
+                }
+                _ => OwnModule::Outside,
+            },
+            PathView::Pdot(parent, name, position) => match self.module(parent) {
+                OwnModule::Around(level) => {
+                    let around = &self.levels[level];
+                    match (around.item(name, PathNames::Module), around.binder) {
+                        (Some(id), _) if self.is_binder(level + 1, id) => {
+                            OwnModule::Around(level + 1)
+                        }
+                        (Some(id), _) => OwnModule::Inside(Path::pident(*id)),
+                        (None, Some(binder)) => OwnModule::Inside(Path::pdot_pos(
+                            Path::pident(binder),
+                            *name,
+                            *position,
+                        )),
+                        (None, None) => OwnModule::Outside,
+                    }
+                }
+                OwnModule::Inside(parent) => {
+                    OwnModule::Inside(Path::pdot_pos(parent, *name, *position))
+                }
+                OwnModule::Outside => OwnModule::Outside,
+            },
+            PathView::Papply(..) => match self.place(path, PathNames::Module) {
+                Some(path) => OwnModule::Inside(path),
+                None => OwnModule::Outside,
+            },
+        };
+        if let OwnModule::Around(level) = found {
+            let serial = self.levels[level].serial;
+            (self.known.borrow_mut()).insert(*path, (level as u32, serial));
+        }
+        found
+    }
+
+    /// Whether `id` binds the module at `level`.
+    fn is_binder(&self, level: usize, id: &Ident) -> bool {
+        (self.levels.get(level))
+            .and_then(|items| items.binder.as_ref())
+            .is_some_and(|binder| binder.same(id))
     }
 }
 
@@ -778,6 +1034,200 @@ mod tests {
             while let Some(module) = next {
                 next = Rc::into_inner(module).expect("one owner").outer;
             }
+        }
+    }
+
+    fn value(ctx: &TypeContext, types: &[Path]) -> SignatureItem {
+        let types = types.iter().map(|path| ctx.new_constr(*path, vec![]));
+        SignatureItem::SigValue(
+            ctx.create_ident("v"),
+            crate::types::decl::ValueDescription {
+                val_type: ctx.new_tuple(types.collect()),
+                val_kind: ValueKind::ValReg,
+                val_loc: Default::default(),
+                val_attributes: vec![].into(),
+                val_path: None,
+            },
+        )
+    }
+
+    /// The paths `value` was given, as they are now.
+    fn named(ctx: &TypeContext, item: &SignatureItem) -> Vec<Path> {
+        let SignatureItem::SigValue(_, value) = item else {
+            panic!("a value")
+        };
+        let TypeDesc::Ttuple(types) = ctx.get_desc(value.val_type).into_desc() else {
+            panic!("a tuple")
+        };
+        (ctx.type_list(types).iter())
+            .map(|ty| match ctx.get_desc(ty).into_desc() {
+                TypeDesc::Tconstr { path, .. } => path,
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    fn dotted(root: Path, names: &[&str]) -> Path {
+        names
+            .iter()
+            .fold(root, |path, name| Path::pdot(path, *name))
+    }
+
+    /// `Root = {module M: {module N: {..}; v}; module Other; module type S}`:
+    /// from inside `N`, each way to write a name.
+    #[test]
+    fn an_item_has_the_name_it_has_where_it_stands() {
+        let ctx = context();
+        let [m, n, other, s, inner] =
+            ["M", "N", "Other", "S", "Inner"].map(|name| ctx.create_ident(name));
+        let root = Path::pident(Ident::create_persistent("Root"));
+        let elsewhere = Path::pident(Ident::create_persistent("Elsewhere"));
+        let in_n = [
+            dotted(root, &["M", "N", "Inner", "t"]),
+            dotted(root, &["M", "N", "t"]),
+            dotted(root, &["M", "Other", "t"]),
+            dotted(root, &["Other", "t"]),
+            dotted(Path::pident(m), &["N", "Inner", "t"]),
+            dotted(elsewhere, &["M", "t"]),
+        ];
+        let deepest = structure(vec![module(inner, structure(vec![])), value(&ctx, &in_n)]);
+        let in_m = structure(vec![
+            module(n, deepest),
+            value(&ctx, &[dotted(root, &["M", "N", "Inner", "t"])]),
+        ]);
+        let abstract_type = SignatureItem::SigModtype(
+            s,
+            ModtypeDeclaration {
+                mtd_type: Some(ModuleType::MtyIdent(dotted(root, &["S"]))),
+                mtd_attributes: vec![],
+                mtd_loc: Default::default(),
+            },
+        );
+        let mut sig = vec![
+            module(m, in_m),
+            module(
+                other,
+                ModuleType::MtyAlias(
+                    AliasPresence::MtaPresent,
+                    Arc::new(dotted(root, &["Other"])),
+                ),
+            ),
+            abstract_type,
+        ];
+        name_own_items(&mut sig, &[root], &ctx);
+        let nested = |item: &SignatureItem| match item {
+            SignatureItem::SigModule(_, module, _) => match &module.md_type {
+                ModuleType::MtySignature(sig) => sig.clone(),
+                other => panic!("{other:?}"),
+            },
+            _ => panic!("a module"),
+        };
+        let in_m = nested(&sig[0]);
+        let in_n = nested(&in_m[0]);
+        // `M.N.t` and `M.Other` are no items: they keep what binds them.
+        assert_eq!(
+            named(&ctx, &in_n[1]),
+            [
+                dotted(Path::pident(inner), &["t"]),
+                dotted(Path::pident(n), &["t"]),
+                dotted(Path::pident(m), &["Other", "t"]),
+                dotted(Path::pident(other), &["t"]),
+                dotted(Path::pident(inner), &["t"]),
+                dotted(elsewhere, &["M", "t"]),
+            ]
+        );
+        assert_eq!(
+            named(&ctx, &in_m[1]),
+            [dotted(Path::pident(n), &["Inner", "t"])]
+        );
+        // Strengthened with the path of the module: no name of itself.
+        assert_eq!(target(&sig, 1, 0), "Root.Other");
+        let SignatureItem::SigModtype(_, strengthened) = &sig[2] else {
+            panic!("a module type")
+        };
+        let Some(ModuleType::MtyIdent(path)) = &strengthened.mtd_type else {
+            panic!("a name")
+        };
+        assert_eq!(path.name(), "Root.S");
+    }
+
+    /// A path goes by the kind of what it names: a type, a module and a module
+    /// type may have one name. An inline record's path goes through its type.
+    #[test]
+    fn a_name_is_looked_up_among_the_items_of_its_kind() {
+        let ctx = context();
+        let [module_n, type_n, type_t, modtype_n] =
+            ["N", "N", "t", "N"].map(|name| ctx.create_ident(name));
+        let root = Path::pident(Ident::create_persistent("Root"));
+        let mut own = OwnModules::new(std::slice::from_ref(&root));
+        own.levels.push(OwnItems {
+            binder: None,
+            serial: 0,
+            shadowed: None,
+            types: [type_n, type_t]
+                .map(|id| (id.name_atom(), id))
+                .into_iter()
+                .collect(),
+            modules: std::iter::once((module_n.name_atom(), module_n)).collect(),
+            modtypes: std::iter::once((modtype_n.name_atom(), modtype_n)).collect(),
+        });
+        for (names, id) in [
+            (PathNames::Type, type_n),
+            (PathNames::Module, module_n),
+            (PathNames::ModuleType, modtype_n),
+        ] {
+            let placed = own.place(&dotted(root, &["N"]), names).expect("an item");
+            assert!(placed.same(&Path::pident(id)));
+        }
+        let inline_record = own.place(&dotted(root, &["t", "C"]), PathNames::Type);
+        assert!(inline_record.is_some_and(|path| path.same(&dotted(Path::pident(type_t), &["C"]))));
+    }
+
+    /// The names of every level at once: an item is not visited again for
+    /// each module around it, nor its path read from the root.
+    #[test]
+    fn own_names_cost_the_same_at_every_depth() {
+        let steps_of = |depth: usize, width: usize| {
+            let ctx = context();
+            let root = Path::pident(Ident::create_persistent("Root"));
+            let mut paths = vec![root];
+            for _ in 0..depth {
+                paths.push(Path::pdot(*paths.last().expect("the root"), "M"));
+            }
+            let item = ctx.create_ident("Item");
+            let level = |path: Path| {
+                let mut items = vec![module(item, structure(vec![]))];
+                items.extend((1..width).map(|_| value(&ctx, &[dotted(path, &["Item", "t"])])));
+                items
+            };
+            let mut sig = level(paths[depth]);
+            for path in paths[..depth].iter().rev() {
+                let mut around = level(*path);
+                around.push(module(ctx.create_ident("M"), structure(sig)));
+                sig = around;
+            }
+            STEPS.with(|steps| steps.set(0));
+            name_own_items(&mut sig, &[root], &ctx);
+            let steps = STEPS.with(std::cell::Cell::get);
+            // Taken apart from the outside: dropping a nest recurses.
+            loop {
+                assert_eq!(named(&ctx, &sig[1])[0].name(), "Item.t");
+                match sig.pop() {
+                    Some(SignatureItem::SigModule(_, module, _)) => {
+                        let ModuleType::MtySignature(nested) = module.md_type else {
+                            panic!("a signature")
+                        };
+                        sig = Arc::into_inner(nested).expect("one owner");
+                    }
+                    _ => break,
+                }
+            }
+            steps
+        };
+        for (depth, width) in [(0, 1_000), (100, 5), (1_000, 5)] {
+            let items = ((depth + 1) * (width + 1)) as u64;
+            let steps = steps_of(depth, width);
+            assert!(steps <= 3 * items + 8, "{depth} deep: {steps} for {items}");
         }
     }
 }
