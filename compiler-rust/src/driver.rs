@@ -600,6 +600,8 @@ where
                 return Accepted { published: Some(published), typed: None };
             }
             if unit.whole_tree || !rows::has_tree(checked, &checked_unit) {
+                let why = if unit.whole_tree { "its tree is read" } else { "a warning" };
+                log::debug!(target: "rescript_checker", "tc-kept {filename}: {why}");
                 return Accepted { published: None, typed: None };
             }
             let type_ctx = made.get_or_init(|| attempt_type_context(unit, None));
@@ -7332,7 +7334,7 @@ fn compile_source_to_js_with_options_inner(
                 source,
                 filename,
                 &diagnostic_loc,
-                &diagnostic.message,
+                diagnostic.message,
             ),
             2,
         )
@@ -9961,6 +9963,7 @@ fn render_oxc_source_map(
     options: &CompilerOptions,
     output_path: Option<&FsPath>,
     lam_locs: std::sync::Arc<crate::lambda::LamLocTable>,
+    raw_audit: Option<&mut Vec<crate::emit::RawSegment>>,
 ) -> Result<(String, Option<String>), crate::emit::Unsupported> {
     let source_path = options.source_filename.as_deref().map(FsPath::new);
     let source_map_target = output_path.map(FsPath::to_path_buf).or_else(|| {
@@ -9979,6 +9982,7 @@ fn render_oxc_source_map(
             sources_content: options.source_map_sources_content,
             source_root: &options.source_map_root, locations: lam_locs,
         },
+        raw_audit,
     )
 }
 
@@ -10015,6 +10019,7 @@ fn render_js_program(
                 options,
                 output_path,
                 lam_locs.clone(),
+                raw_audit.as_mut(),
             )
         } else {
             crate::emit::emit_audited(
@@ -10180,7 +10185,7 @@ fn finish_js_backend(
                 &read_in_process_source(filename),
                 filename,
                 &diagnostic_loc,
-                &diagnostic.message,
+                diagnostic.message,
             ),
             2,
         )

@@ -49,6 +49,9 @@ pub(super) struct Importer {
     globals: Vec<Ident>,
     /// `Some` for the lowering: see `Imported::exports`.
     exports: Option<Vec<VarId>>,
+    /// The import is for the lowering, which does not read the arity a function
+    /// node carries; the rounds do (`l/arity.rs`).
+    for_lowering: bool,
     /// The first variable of this import, and whether a binder has been met for
     /// each from there on.
     first_var: usize,
@@ -406,8 +409,12 @@ impl Importer {
             },
             L::Function { info, .. } => {
                 let h = a.func_payload(info);
-                aux = u16::try_from(h.arity)
-                    .map_err(|_| Unsupported("function arity outside u16"))?;
+                aux = match u16::try_from(h.arity) {
+                    Ok(arity) => arity,
+                    // The lowering counts the parameters of the header.
+                    Err(_) if self.for_lowering => u16::MAX,
+                    Err(_) => return Err(Unsupported("function arity outside u16")),
+                };
                 let params = self.span(a.params(info))?;
                 let header = self.bir.function_header(params, h.attr.clone(), h.loc);
                 View::Fun { body: c[0], header }
@@ -631,7 +638,7 @@ pub fn import_lambda(arena: &LamArena, root: Lam) -> Result<Imported, Unsupporte
 
 /// The same import with the variables of the export blocks.
 pub(crate) fn import_for_lowering(arena: &LamArena, root: Lam) -> Result<ForLowering, Unsupported> {
-    let importer = Importer { exports: Some(Vec::new()), ..Importer::default() };
+    let importer = Importer { exports: Some(Vec::new()), for_lowering: true, ..Importer::default() };
     import_unit(arena, root, importer).map(ForLowering)
 }
 
@@ -660,6 +667,7 @@ pub(super) fn import_fragment(
         bir: std::mem::take(bir),
         globals: std::mem::take(globals),
         first_var,
+        for_lowering: true,
         ..Importer::default()
     };
     let result = importer.tree(arena, root);

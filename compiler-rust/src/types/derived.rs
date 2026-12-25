@@ -549,10 +549,10 @@ fn not_json_identity(
     );
     let (argument_path, argument_decl) = identity_endpoint(ctx, argument_path, &mut lookup)?;
     let (json_path, json_decl) = identity_endpoint(ctx, json_path, &mut lookup)?;
-    // Component views may copy declaration Arcs. Compare the canonical stored
-    // declaration paths too, normalizing module aliases rather than spellings.
-    let argument_path = env.normalize_path(ctx, argument_decl.type_path.as_ref().unwrap_or(&argument_path));
-    let json_path = env.normalize_path(ctx, json_decl.type_path.as_ref().unwrap_or(&json_path));
+    // Component views may copy declaration Arcs. Both paths are at the end of
+    // their manifests, so only module aliases are left between two spellings.
+    let argument_path = env.normalize_path(ctx, &argument_path);
+    let json_path = env.normalize_path(ctx, &json_path);
     if Arc::ptr_eq(&argument_decl, &json_decl) || argument_path.same(&json_path) {
         Err(Fallback)
     } else { Ok(()) }

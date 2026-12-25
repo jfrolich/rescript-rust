@@ -1,0 +1,1 @@
+- Give the rest of a record its own field types when the matched value has an abbreviated type such as `type named<'b> = pair<string, 'b>`. A wrong type for the rest was accepted, and a right one could be refused.

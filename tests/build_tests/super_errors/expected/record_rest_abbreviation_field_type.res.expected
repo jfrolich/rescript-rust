@@ -1,0 +1,11 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/record_rest_abbreviation_field_type.res[0m:[2m5:20-24[0m
+
+  3 [2m│[0m type right<'b> = {right: 'b}
+  4 [2m│[0m 
+  [1;31m5[0m [2m│[0m let f = ({left, ...[1;31mright[0m<string> as rest}: swapped<int, string>) => rest
+  6 [2m│[0m 
+
+  This pattern matches values of type [1;31mstring[0m
+  but a pattern was expected which matches values of type [1;33mint[0m

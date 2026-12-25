@@ -696,10 +696,7 @@ impl LambdaCompiler {
             PdictHas => match <[Expr; 2]>::try_from(compiled_args.as_slice()) {
                 Ok([obj, prop]) => JE::new(ExprKind::In(prop, obj), &mut self.j),
                 _ => {
-                    self.report_diagnostic(
-                        loc,
-                        "Invalid external \"%dict_has\" type signature. Expected to have two arguments.",
-                    );
+                    self.report_diagnostic(loc, crate::lambda::lam_compile::ProgramError::DictHasArity);
                     JE::undefined(false, &mut self.j)
                 }
             },
