@@ -16202,7 +16202,9 @@ offer_unit_to_checker
     `check_nongen_schemes`, the usage checks, and freezing the signature.
 
     *Built so far* (`driver::take_new_road`, `bridge/rows.rs`): a unit whose every
-    construct the new checker covers, and an interface. `finish` skips nothing yet: it does those checks again, on the
+    construct the new checker covers, and an interface. Two are left to the old road by
+    `rows::has_tree`: a unit with a derived item (231), and an implementation with an external of a
+    relative path, whose `include` (182) is not made yet. `finish` skips nothing yet: it does those checks again, on the
     signature that `to_old::own_signature` reads back from the segment, and publishes it by
     today's road. So the segment is made and is not yet what the registry gets (163).
     A unit `finish` refuses before its output is visible goes down the old road, which writes

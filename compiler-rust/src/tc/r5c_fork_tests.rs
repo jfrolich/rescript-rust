@@ -276,7 +276,9 @@ fn a_unit_of_declarations_compiles_as_todays() {
 
 /// Externals, values of an interface, hidden values, types of other units through every
 /// spelling, attributes.
-const WRITTEN: [&str; 14] = [
+const WRITTEN: [&str; 16] = [
+    "@module(\"m\") external f: Low.t => int = \"f\"\n@val external g: int = \"g\"\n@send external h: (Low.t, ~a: int=?) => int = \"h\"",
+    "@module(\"./m\") external f: Low.t => int = \"f\"\ntype t = int",
     "",
     "type t = int",
     "@@doc(\"x\")\ntype t = Low.t\ntype u = Mid.L.t",
@@ -317,6 +319,10 @@ const EXPRESSIONS: &[&str] = &[
     "let f = x => switch x { | true => 1 | false => 2 }\nlet g = x => switch x { | Some(Some(y)) => y | Some(None) | None => 0 }\nlet h = x => { x > 1 }",
     "let f = x => switch x { | [] => 0 | [a] => a | [a, b] if a > b => b | _ => 1 }\nlet g = x => switch x { | \"a\" => 1 | \"b\" | \"c\" => 2 | _ => 3 }\nlet h = (x: float) => switch x { | 1. => 1 | _ => 2 }",
     "let f = () => ()\nlet g = () => f()\nlet _ = g()\nlet () = f()",
+    "@val external f: int => int = \"f\"\nlet x = f(1)\nlet g = f\nlet h = y => f(y)\n@val external v: string = \"v\"\nlet w = v",
+    "@module(\"m\") external f: (~a: int=?, int) => string = \"f\"\n@send external g: (string, int) => int = \"g\"\n@new external n: int => string = \"N\"\n@get external p: string => int = \"p\"\n@set external q: (string, int) => unit = \"q\"\nlet x = f(1)\nlet y = f(~a=2, 3)\nlet z = g(x, p(n(1)))\nlet r = () => q(x, z)\nlet s = (o, t) => f(~a=?o, t)",
+    "@variadic @module(\"m\") @scope(\"s\") external j: array<string> => string = \"j\"\nlet x = j([\"a\", \"b\"])\nlet f = y => j(y)\n@val external j: int => int = \"k\"\nlet z = j(1)\n@return(nullable) @val external n: int => option<int> = \"n\"\nlet o = n(1)",
+    "@inline let a = 1\n@inline let b = \"b\"\nlet c = (a, b, true)",
     "@inline let f = x => x\nlet g = @inline (x => x)\nlet h = {@inline x => x}",
 ];
 
@@ -406,11 +412,12 @@ fn a_written_unit_compiles_as_todays() {
     }
     println!("{old_road:#?}\nwith links followed: {unlinked}");
     assert!((8..=14).contains(&unlinked), "{unlinked}");
-    // A repeated manifest is another slice's (`Declined::Reexport`).
-    assert!(
-        old_road.iter().all(|(_, text)| text.contains("= A")),
-        "{old_road:#?}"
-    );
+    // A repeated manifest is another slice's (`Declined::Reexport`); the `include` that
+    // an external of a relative path is in an implementation is not made yet.
+    let open = |&(interface, text): &(bool, &str)| {
+        text.contains("= A") || !interface && text.contains("\"./")
+    };
+    assert!(old_road.iter().all(open), "{old_road:#?}");
 }
 
 /// A unit with a warning is today's, and its text is printed once (decision 162).

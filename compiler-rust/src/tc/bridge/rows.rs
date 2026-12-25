@@ -8,7 +8,7 @@ mod patterns;
 
 use self::builder::Builder;
 use super::super::names::READ;
-use super::super::scope::{BinderKind, Scopes};
+use super::super::scope::{Binder, BinderKind, Scopes};
 use super::super::segment::Segment;
 use super::super::unit::{Checked, Item, Items, Unit, exported};
 use super::members::external;
@@ -121,10 +121,16 @@ impl Tree for TypedSignature {
 
 /// Whether the unit is compiled from its rows, asked before anything of it is made:
 /// [`tree`] cannot decline. A unit with a warning is not (decision 162), and one with a
-/// derived item not yet: its rows are in `WalkState::derived` (decision 231).
-/// `Checked::report`.
+/// derived item not yet: its rows are in `WalkState::derived` (decision 231). Nor is an
+/// implementation with an external of a relative path, whose item is an `include`
+/// (decision 182). `Checked::report`, and one comparison an exported value.
 pub(crate) fn has_tree(checked: &Checked<'_>, unit: &Unit<'_>) -> bool {
-    checked.w.derived.bindings.is_empty()
+    let kinds = &checked.scopes.binders.kind;
+    let relative = |binder: &Binder| kinds[binder.0 as usize] == BinderKind::RelativeExternal;
+    let included =
+        matches!(unit.items, Items::Implementation(_)) && checked.w.exports.iter().any(relative);
+    !included
+        && checked.w.derived.bindings.is_empty()
         && checked
             .report(unit)
             .is_ok_and(|warnings| warnings.is_empty())
