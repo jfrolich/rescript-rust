@@ -1,24 +1,20 @@
 //! Identifiers, constants and functions (CHECKER_REWRITE.md 10.22).
 
 use super::super::decl::{predefined_index, variable};
+use super::super::exhaust::Case;
 use super::super::expand::ExpandMode;
 use super::super::foreign::Origin;
 use super::super::graph::{ARROW, CONSTR, NONE, Node, Param, Ty};
 use super::super::names::PathErrorKind;
-use super::super::scope::{BinderKind, Key, Namespace, ResolvedKind, USED};
+use super::super::pattern::{is_var, literal};
+use super::super::scope::{Key, Namespace, ResolvedKind, USED};
 use super::super::{Declined, Stop};
 use super::typetexp::AnnotState;
 use super::{ErrorKind, Flow, FrameKind, NONEXPANSIVE, Scheme, Typed, UNUSED, Walk, Walker};
 use crate::parse_arena::{ExprIdx, LidentIdx};
 use crate::parser::ast::{Constant, ExpressionDesc, Loc, PexpFun};
 use crate::parser::longident::Longident;
-use crate::types::decl::parse_ocaml_int_constant;
 
-const INT: u32 = predefined_index("int");
-const CHAR: u32 = predefined_index("char");
-const FLOAT: u32 = predefined_index("float");
-const BIGINT: u32 = predefined_index("bigint");
-const STRING: u32 = predefined_index("string");
 const BOOL: u32 = predefined_index("bool");
 const UNIT: u32 = predefined_index("unit");
 
@@ -51,7 +47,7 @@ impl<'a> Walker<'a> {
         } else {
             match self.annot.find_path(Namespace::Value, path, loc) {
                 Ok(found) => found,
-                Err(Stop::Error) => return Err(self.unbound(loc, key)),
+                Err(Stop::Error) => return Err(self.unbound_path(loc, key)),
                 Err(declined) => return Err(declined),
             }
         };
@@ -79,14 +75,11 @@ impl<'a> Walker<'a> {
 
     /// The error of a path to a value that `Annot::find_path` refused. O(1).
     #[cold]
-    fn unbound(&mut self, loc: u32, key: Key) -> Stop {
+    fn unbound_path(&mut self, loc: u32, key: Key) -> Stop {
         let unbound = self.annot.st.unbound.expect("written with the error");
         match unbound.error.kind {
             PathErrorKind::Unbound => self.refuse(ErrorKind::UnboundValue, loc, key.name().0),
-            _ => {
-                let component = u32::from(unbound.error.component);
-                self.refuse(ErrorKind::UnboundModule, loc, component)
-            }
+            _ => self.refuse(ErrorKind::UnboundModule, loc, unbound.error.word()),
         }
     }
 
@@ -142,29 +135,12 @@ impl<'a> Walker<'a> {
         constant: Constant,
         walk: Walk,
     ) -> Result<Flow, Stop> {
-        let arena = self.annot.arena;
-        let unknown = match constant {
-            Constant::Integer(_, Some('l')) => arena.integer_suffix_kept(),
-            Constant::Integer(_, suffix) => !matches!(suffix, None | Some('n')),
-            Constant::Float(_, suffix) => suffix.is_some(),
-            Constant::Char { .. } | Constant::String(_) => false,
-        };
-        if unknown {
-            let loc = self.location(node);
-            return Err(self.refuse(ErrorKind::UnknownLiteral, loc, NONE));
-        }
-        let type_index = match constant {
-            Constant::Integer(_, Some('n')) => BIGINT,
-            Constant::Integer(digits, _) => {
-                if parse_ocaml_int_constant(arena.get_string(digits)).is_none() {
-                    let loc = self.location(node);
-                    return Err(self.refuse(ErrorKind::LiteralOverflow, loc, NONE));
-                }
-                INT
+        let (type_index, _) = match literal(self.annot.arena, constant) {
+            Ok(literal) => literal,
+            Err(kind) => {
+                let loc = self.location(node);
+                return Err(self.refuse(kind, loc, NONE));
             }
-            Constant::Char { .. } => CHAR,
-            Constant::String(_) => STRING,
-            Constant::Float(..) => FLOAT,
         };
         self.predefined(node, type_index, walk)
     }
@@ -271,14 +247,14 @@ impl<'a> Walker<'a> {
     }
 
     /// `type_function` (compiler/ml/typecore.ml:3888-4250) for parameters
-    /// without label and default that are variables or `_`.
+    /// without label and default.
     ///
     /// Slots: the arrow the expected type was committed to ([`NONE`] when none
     /// is expected), then the type of each parameter. The body is typed in one
     /// scope with the parameters, against the arrow's result.
     ///
     /// Cost: [`Walker::commit_function`] or one variable a parameter; 3 steps a
-    /// parameter (its pattern, its binder, bound).
+    /// parameter (its pattern, its binder, bound), [`Walker::parameter`].
     pub(super) fn enter_function(
         &mut self,
         node: ExprIdx,
@@ -318,9 +294,8 @@ impl<'a> Walker<'a> {
         self.annot.scopes.enter();
         for (at, param) in params.iter().enumerate() {
             let ty = Ty(self.w.values[first + at]);
-            self.begin_patterns();
             let mark = self.w.variables.len() as u32;
-            self.pattern(param.p_pat, ty, BinderKind::Variable)?;
+            self.parameter(param.p_pat, ty)?;
             self.arm_variables(mark);
             self.bind_variables(mark);
         }
@@ -393,6 +368,31 @@ impl<'a> Walker<'a> {
         })
     }
 
+    /// The checks of the parameters that are no variables, each a match of one
+    /// case (4205-4240), after the body. `types` is the slot of the first one's
+    /// type. 1 step a parameter and [`Walker::check_cases`].
+    fn check_parameters(&mut self, node: ExprIdx, types: usize) -> Result<(), Stop> {
+        let arena = self.annot.arena;
+        let ExpressionDesc::Pexp_fun(fun) = &arena.get_expanded_expr(node).pexp_desc else {
+            unreachable!("the frame of a function");
+        };
+        for (at, param) in arena.nary_fun_params(fun).iter().enumerate() {
+            if is_var(arena, param.p_pat) {
+                continue;
+            }
+            let first = self.w.cases.len() as u32;
+            self.w.cases.push(Case {
+                pat: self.w.rows.pats[param.p_pat.0 as usize].pat,
+                guard: NONE,
+                loc: arena.get_pat(param.p_pat).ppat_loc.0,
+            });
+            let ty = Ty(self.w.values[types + at]);
+            let warnings = self.w.frames.last().expect("a frame is open").walk.warnings;
+            self.check_cases(node, ty, first..first + 1, true, warnings)?;
+        }
+        Ok(())
+    }
+
     /// The body is typed: the parameters go out of scope, and the function's
     /// type is the arrow it was committed to, or a new one. A function does
     /// nothing when it is made (compiler/ml/typecore.ml:2050).
@@ -400,6 +400,7 @@ impl<'a> Walker<'a> {
         self.leave_scope();
         let frame = *self.w.frames.last().expect("the frame resumed");
         let base = frame.base as usize;
+        self.check_parameters(frame.node, base + 1)?;
         let ty = match self.w.values[base] {
             NONE => self.arrow(base + 1, body.ty),
             arrow => Ty(arrow),

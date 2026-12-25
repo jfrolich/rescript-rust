@@ -62,6 +62,19 @@ struct Parts {
 pub(super) const EMPTY: Span = Span { start: 0, len: 0 };
 
 impl<B: super::js_stmt::JsStmt> State<'_, B> {
+    /// Whether `node` is `&&` (or `||`), and what it is in a return
+    /// continuation; `None` for any other node. O(1).
+    pub(super) fn short_in_return(&self, node: NodeId) -> Option<(bool, InReturn)> {
+        use crate::lambda::lam_primitive::Primitive;
+        let View::Prim { primitive, args: &[left, right] } = self.source.view(node) else { return None };
+        let and = match self.arena.primitive(primitive).primitive {
+            Primitive::Psequand => true,
+            Primitive::Psequor => false,
+            _ => return None,
+        };
+        Some((and, crate::bir::l::norm::in_return(&self.source, &self.arena, and, left, right)))
+    }
+
     /// K1: C:1812, rows R1 to R6 and section 3.7, on entering the node. One
     /// call costs O(1): at most one new variable.
     pub(super) fn conditional(
@@ -219,7 +232,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         if !matches!(cx.cont, Cont::Effect(Tail::Return(_))) {
             return self.short_circuit(cx, conditional.target, and, parts, test, yes);
         }
-        // 3.7, C:3187 compile_short_circuit_return_output: the If rule with
+        // 3.7, `ShortCircuitOp::conditional`: the If rule with
         // a constant branch; no L node is built.
         let constant = self.js.boolean(&mut self.arena, !and);
         let constant = Probed::Free(self.free.push(Free::Leaf(constant)));
@@ -866,6 +879,64 @@ mod tests {
         let mut a = LamArena::new();
         let root = build(&mut a);
         compare(a, root);
+    }
+
+    /// Every pair of operands of `&&` and `||` that `Lambda.if_` looks at, alone
+    /// and in another short circuit, in a branch and after a statement.
+    #[test]
+    fn a_short_circuit_in_a_return_is_the_if_of_ocaml() {
+        fn operand(a: &mut LamArena, kind: u8) -> Lam {
+            match kind {
+                0 => a.const_(Constant::JsTrue),
+                1 => a.const_(Constant::JsFalse),
+                2 => a.const_(Constant::JsNull),
+                3 => int(a, 0),
+                4 => int(a, 1),
+                5 => a.const_(Constant::Float("0.".into())),
+                6 => effect(a, 5),
+                7 => var(a, "x", 6),
+                8 => {
+                    let (left, right) = (effect(a, 7), var(a, "y", 8));
+                    short(a, true, left, right)
+                }
+                9 => {
+                    let (left, right) = (effect(a, 9), var(a, "z", 10));
+                    short(a, false, left, right)
+                }
+                _ => {
+                    let value = var(a, "n", 11);
+                    a.prim_raw(Primitive::Pnot, &[value], LamLoc::NONE)
+                }
+            }
+        }
+        for and in [true, false] {
+            for left in 0..=10 {
+                for right in 0..=10 {
+                    let pair = |a: &mut LamArena| {
+                        let (left, right) = (operand(a, left), operand(a, right));
+                        short(a, and, left, right)
+                    };
+                    check(pair);
+                    for outer in [true, false] {
+                        for constant in 0..=1 {
+                            check(|a| {
+                                let (left, right) = (pair(a), operand(a, constant));
+                                short(a, outer, left, right)
+                            });
+                        }
+                    }
+                    check(|a| {
+                        let (yes, no) = (pair(a), int(a, 2));
+                        let no = bound(a, 2, no);
+                        if_(a, 1, yes, no)
+                    });
+                    check(|a| {
+                        let body = pair(a);
+                        bound(a, 2, body)
+                    });
+                }
+            }
+        }
     }
 
     #[test]

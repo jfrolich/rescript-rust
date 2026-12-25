@@ -130,7 +130,7 @@ fn a_path_to_no_value_says_which_module() {
         assert_eq!(error.kind, kind, "{path}");
         assert_eq!(text_at(&arena, &text, error.loc), path);
         match component {
-            Some(component) => assert_eq!(error.a, component, "{path}"),
+            Some(component) => assert_eq!(error.a >> 8, component, "{path}"),
             None => assert_eq!(worker.scopes.names.text(Name(error.a)), "missing"),
         }
         worker.reset();
@@ -392,19 +392,12 @@ fn a_parameter_that_is_called_does_not_warn() {
 #[test]
 fn a_construct_that_is_not_built_declines() {
     for (text, reason) in [
-        ("let a = switch 1 { | _ => 2 }", Declined::Match),
-        ("let a = Some(1)", Declined::Constructor),
-        ("let a = {f: 1}", Declined::RecordExpression),
-        ("let a = x => x.f", Declined::RecordExpression),
-        ("let a = (1, 2)", Declined::Collection),
-        ("let a = [1]", Declined::Collection),
         ("let a = (~x) => x", Declined::Labels),
         ("let a = f => f(~x=1)", Declined::Labels),
         ("let a = f => f(1, ...)", Declined::Labels),
         ("let a = `a`", Declined::Template),
         ("let a = dict{\"a\": 1}", Declined::Dict),
         ("let a = async () => 1", Declined::Async),
-        ("let a = () => 1", Declined::Constructor),
         ("let a = _ => while c { 1 }", Declined::Loop),
         ("let a = _ => assert(c)", Declined::Try),
         ("let a = _ => try 1 catch { | _ => 2 }", Declined::Try),
@@ -423,7 +416,10 @@ fn a_construct_that_is_not_built_declines() {
         ("let a = (x: int) => x", Declined::Expression),
         ("let a: int = 1", Declined::Expression),
         ("let a = x => {x; x}", Declined::Expression),
-        ("let a = x => if x { [1] } else { 2 }", Declined::Collection),
+        (
+            "let a = x => if x { #a } else { 2 }",
+            Declined::VariantExpression,
+        ),
         ("let a = {let rec f = x => f(x); f}", Declined::Expression),
     ] {
         assert_eq!(check(text), Err(Stop::Declined(reason)), "{text}");

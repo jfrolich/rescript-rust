@@ -21,9 +21,10 @@
 
 use super::name_table::Name;
 use super::scope::{
-    ARMED_MATCH, ARMED_OPEN, Binder, BinderKind, DEPRECATED, Found, GroupUse, IMPORTED, Key, MEMBER_DEPRECATED,
-    NONE, Namespace, OPEN_OVERRIDE, OPEN_USED, PATTERN, POSITIVE, PRIVATIZE, Resolved,
-    ResolvedKind, Scopes, ShadowNote, TableId, UNIT_MASK, USED, UnitSource, Warning, WarningKind,
+    ARMED_MATCH, ARMED_OPEN, Binder, BinderKind, DEPRECATED, Found, GroupUse, IMPORTED, Key,
+    MEMBER_DEPRECATED, NONE, Namespace, OPEN_OVERRIDE, OPEN_USED, PATTERN, POSITIVE, PRIVATIZE,
+    Resolved, ResolvedKind, Scopes, ShadowNote, TableId, UNIT_MASK, USED, UnitSource, Warning,
+    WarningKind,
 };
 use super::segment::{
     ExportKind, FUNCTOR_SCOPE, ModuleTypeRow, PathRow, SignatureKind, UNIT_SCOPE,
@@ -50,6 +51,14 @@ pub struct PathError {
     pub kind: PathErrorKind,
     /// The index of the component of the path the error is about.
     pub component: u16,
+}
+
+impl PathError {
+    /// O(1): both in one word, the kind in the low 8 bits: what
+    /// `ErrorKind::UnboundModule` carries.
+    pub fn word(self) -> u32 {
+        u32::from(self.component) << 8 | self.kind as u32
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

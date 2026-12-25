@@ -8,7 +8,7 @@
 
 use super::Stop;
 use super::decl_oracle::{
-    NewSide, Nodes, Rng, Verdict, parsed, todays_answer_opening, unit_of, without_positions,
+    NewSide, Nodes, Rng, Verdict, parsed, todays_answer_opened, unit_of, without_positions,
 };
 use super::graph::Ty;
 use super::scope::Key;
@@ -585,8 +585,6 @@ pub(crate) fn new_values_opening(
     text: &str,
     ways: Ways,
 ) -> Verdict {
-    side.worker.w.always_expect = ways.always_expect;
-    side.worker.scopes.number_values = ways.number_values;
     let (arena, structure) = parsed(text);
     let unit = Unit {
         opens: Opens {
@@ -595,7 +593,16 @@ pub(crate) fn new_values_opening(
         },
         ..unit_of(&arena, &structure)
     };
-    let result = side.worker.walk(&unit, &mut side.units);
+    new_values_of(side, &unit, ways)
+}
+
+/// The same of a unit, which the worker has forgotten afterwards but for
+/// `WalkState::error`.
+pub(crate) fn new_values_of(side: &mut NewSide, unit: &Unit<'_>, ways: Ways) -> Verdict {
+    side.worker.w.always_expect = ways.always_expect;
+    side.worker.w.assume_total = true;
+    side.worker.scopes.number_values = ways.number_values;
+    let result = side.worker.walk(unit, &mut side.units);
     let verdict = match result {
         Ok(()) => {
             let mut lines = Vec::new();
@@ -618,7 +625,9 @@ pub(crate) fn new_values_opening(
         Err(Stop::Error) => Verdict::Rejected,
         Err(Stop::Declined(reason)) => Verdict::Declined(reason),
     };
+    let error = side.worker.w.error;
     side.worker.reset();
+    side.worker.w.error = error;
     verdict
 }
 
@@ -630,15 +639,17 @@ pub(crate) fn old_values(text: &str) -> Verdict {
 /// [`old_values`] of a unit that can name the units of `registry`, compiled
 /// with an `-open` of each of `opens`.
 pub(crate) fn old_values_in(registry: &ModuleRegistry, opens: &[String], text: &str) -> Verdict {
-    match todays_answer_opening(registry, opens, text) {
-        Ok(signature) => {
-            let signature = without_positions(&signature);
-            let items = signature.split("== items\n").nth(1).unwrap_or(&signature);
-            let lines = items.lines().filter(|line| line.starts_with("value "));
-            Verdict::Accepted(sorted(lines.map(str::to_string).collect()))
-        }
+    match todays_answer_opened(registry, opens, text) {
+        Ok(signature) => Verdict::Accepted(values_of(&without_positions(&signature))),
         Err(_) => Verdict::Rejected,
     }
+}
+
+/// The values of a canonical signature, a line each and sorted.
+pub(crate) fn values_of(signature: &str) -> String {
+    let items = signature.split("== items\n").nth(1).unwrap_or(signature);
+    let lines = items.lines().filter(|line| line.starts_with("value "));
+    sorted(lines.map(str::to_string).collect())
 }
 
 fn sorted(mut lines: Vec<String>) -> String {

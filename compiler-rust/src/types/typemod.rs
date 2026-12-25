@@ -3015,16 +3015,12 @@ pub(crate) fn find_type_decl_for_path(
     // Try resolving through module aliases visible in the local env.
     if let PathView::Pdot(parent, type_name, _) = path.view() {
         if let PathView::Pident(parent_id) = parent.view() {
-            if let Ok(module_desc) = env
-                .find_module_same(parent_id)
-                .or_else(|_| env.find_module(parent_id.name_atom()))
-            {
+            if let Ok(module_desc) = env.find_module_same(parent_id) {
                 use crate::types::decl::ModuleType;
                 use crate::types::decl::SignatureItem;
                 match &module_desc.md_type {
-                    ModuleType::MtyAlias(..) | ModuleType::MtyIdent(_) => {
-                        let alias_path = module_desc.md_type.ident_or_alias_path().unwrap();
-                        let resolved_path = Path::pdot(*alias_path, type_name.as_str());
+                    ModuleType::MtyAlias(_, alias_path) => {
+                        let resolved_path = Path::pdot(**alias_path, type_name.as_str());
                         if let Some(type_decl) =
                             crate::types::ctype::resolve_type_through_modules(ctx, &resolved_path)
                         {
@@ -7661,7 +7657,7 @@ fn lookup_module_alias_by_lid(
                     // `Env.find_module` returns it (compiler/ml/env.ml:
                     // components substitute their items' paths): an alias
                     // `module AliasSet = MakeSet` of `Src` is `Src.MakeSet`.
-                    let target = components.lookup_module_alias_target(submod_name, false, ctx)?;
+                    let target = components.lookup_module_alias_target(submod_name, ctx)?;
                     Some((alias_presence, target))
                 },
             )
@@ -8531,7 +8527,7 @@ fn cannot_scrape_alias_path_for_module_type<'a>(
     let DeclMty::MtyAlias(_, path) = mty else {
         return None;
     };
-    crate::types::typecore::alias_target_for_module_path(
+    crate::types::typecore::module_alias_target_for_path(
         path,
         env,
         &mut tctx.persistent_env,
@@ -11462,7 +11458,7 @@ fn normalize_module_alias_path_inner(
 
     force_persistent_sigs_for_normalize_path(env, pers_env, ctx, &path);
     if let Some(alias_target) =
-        crate::types::typecore::alias_target_for_module_path(&path, env, pers_env, ctx)
+        crate::types::typecore::module_alias_target_for_path(&path, env, pers_env, ctx)
         && !alias_target.same(&path)
     {
         return normalize_module_alias_path_inner(
