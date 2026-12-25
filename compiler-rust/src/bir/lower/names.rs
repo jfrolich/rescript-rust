@@ -30,6 +30,7 @@
 //! The lowering calls `open`, `close` and `adopt`, and `replay` when the
 //! unit is complete; check mode compares the names with the pass. The
 //! names are not printed yet.
+use super::globals::Globals;
 use super::js::{Found, Js, JsxHead, Pools};
 use super::js_stmt::{Below, JsStmt};
 use super::seal::Sealed;
@@ -848,6 +849,17 @@ pub(crate) struct Replayed {
     /// bound in a function that is printed: a use the pass would have named.
     pub(crate) unnamed_references: usize,
 }
+impl std::ops::AddAssign for Replayed {
+    /// The walks of one unit together. Cost: O(1).
+    fn add_assign(&mut self, other: Self) {
+        self.statements += other.statements;
+        self.scopes += other.scopes;
+        self.reserved += other.reserved;
+        self.descended += other.descended;
+        self.moves += other.moves;
+        self.unnamed_references += other.unnamed_references;
+    }
+}
 impl Replayed {
     /// All steps. Cost: O(1), three additions.
     pub(crate) fn steps(&self) -> usize {
@@ -855,10 +867,8 @@ impl Replayed {
     }
 }
 
-/// Assign the printed names of the unit whose root block is `root`, and
-/// take its external-shadow decision (`State::finish`, after
-/// `globals::decide` built the table of the referenced global names; the
-/// log and the table are the arena's).
+/// Assign the printed names of the unit whose root block is `root`
+/// (`State::finish`, after `settle`; the log is the arena's).
 ///
 /// The program, in the pass's order: the imports (`Tables::add_module`),
 /// the reservations, the statements of `root`, the exports. The walk keeps
@@ -900,24 +910,6 @@ impl Replayed {
 /// many literals no later statement can hold one (a header has one
 /// literal: `Bir::bind` and `Builder::function` assert it), so the rest
 /// of the unit is not descended.
-///
-/// The external-shadow decision (THREE_TREES 11.4, "T6r", decisions 10
-/// and 28 to 31), in a unit where a binding can print with a referenced
-/// global's name (`Globals::active`), is the legacy pass's walk
-/// (`js_pass_external_shadow.rs`, `Scope`): the bindings that cover the
-/// place the walk is at are counted per name, entered where their scope
-/// opens and left where it closes. A list: its declarations and those of
-/// the blocks spliced into it (`Globals::enter_list`), before its first
-/// statement. A function literal: its parameters, with its body's list.
-/// A loop: its variable, for the whole statement. A handler: its catch
-/// variable. A `switch`: the declarations of every case, for all its
-/// cases and not for its scrutinee. The descent is then asked for the
-/// references to globals too, and each is decided where it is found
-/// (`Globals::qualifies`). There every function literal is walked, also
-/// one the names do not enter (`Replay::unnamed_literal`). Cost, in such a
-/// unit only: one step per statement read where a list is entered, one
-/// per binding entered and left, and the descent in a unit without a
-/// function too.
 pub(crate) fn replay<B: JsStmt>(
     js: &mut B,
     bir: &mut Pools,
@@ -930,7 +922,6 @@ pub(crate) fn replay<B: JsStmt>(
     let mut log = std::mem::take(&mut bir.js_scope.as_mut().expect("lowering scope").names);
     // The homes stay: a parameter the splice declares is bound again.
     bir.js_scope.as_mut().expect("lowering scope").names.homes = std::mem::take(&mut log.homes);
-    let mut globals = std::mem::take(&mut bir.js_scope.as_mut().expect("lowering scope").globals);
     let variables = bir.vars.len();
     let imports = bir.pools.j_modules.len();
     tables.begin(variables + imports, program.raw);
@@ -943,9 +934,8 @@ pub(crate) fn replay<B: JsStmt>(
     // is descended for a literal.
     let mut want = if log.rows.len() > 1 { flag::HAS_FUN } else { 0 };
     // The literals the descent can find: the closed rows a header names.
-    // When the last is found the descent has nothing left to look for. An
-    // active unit descends every statement for its references to globals.
-    // A row whose literal was released is not one of them. One read a row.
+    // When the last is found the descent has nothing left to look for. A row
+    // whose literal was released is not one of them. One read a row.
     let mut unfound = 0;
     for (row, info) in log.rows.iter().enumerate().skip(1) {
         if info.flags & (ScopeRow::CLOSED | ScopeRow::MERGED) == ScopeRow::CLOSED
@@ -955,10 +945,7 @@ pub(crate) fn replay<B: JsStmt>(
             unfound += 1;
         }
     }
-    if globals.active {
-        want |= flag::HAS_GLOBAL;
-        unfound = 0;
-    } else if unfound == 0 {
+    if unfound == 0 {
         want = 0;
     }
     if want != 0 {
@@ -974,7 +961,8 @@ pub(crate) fn replay<B: JsStmt>(
         idents,
         log: &log,
         entered: &mut entered,
-        globals: &mut globals,
+        globals: &mut Globals::default(),
+        deciding: false,
         tables,
         scratch,
         plan,
@@ -1024,6 +1012,66 @@ pub(crate) fn replay<B: JsStmt>(
     let scope = bir.js_scope.as_mut().expect("lowering scope");
     log.homes = std::mem::take(&mut scope.names.homes);
     scope.names = log;
+    done
+}
+
+/// The external-shadow decision (THREE_TREES 11.4, "T6r", decisions 10
+/// and 28 to 31) of the unit whose root block is `root`, in which a binding
+/// can print with a referenced global's name (`Globals::active`; no other unit
+/// is walked): `State::finish` calls it after the shake and before `settle`.
+/// A reference that is qualified reads `global_this`, a variable made for it,
+/// so that it reserves that name and not its own, as in OCaml, where the pass
+/// runs before the names are given (js_pass_external_shadow.ml).
+///
+/// It is the legacy pass's walk
+/// (`js_pass_external_shadow.rs`, `Scope`), made with the walk of the replay
+/// (`Replay`, which names nothing here): the bindings that cover the
+/// place the walk is at are counted per name, entered where their scope
+/// opens and left where it closes. A list: its declarations and those of
+/// the blocks spliced into it (`Globals::enter_list`), before its first
+/// statement. A function literal: its parameters, with its body's list.
+/// A loop: its variable, for the whole statement. A handler: its catch
+/// variable. A `switch`: the declarations of every case, for all its
+/// cases and not for its scrutinee. The descent is then asked for the
+/// references to globals too, and each is decided where it is found
+/// (`Globals::qualifies`). Every function literal is walked, also
+/// one the names do not enter (`Replay::unnamed_literal`). Cost: one step and
+/// one move per statement, one step per statement read where a list is
+/// entered, one per binding entered and left, one per node the descent reads
+/// and one per reference that is qualified. What the splice still has to do is
+/// done here, and the replay finds nothing left of it.
+pub(crate) fn qualify<B: JsStmt>(
+    js: &mut B,
+    bir: &mut Pools,
+    root: &mut B::S,
+    (idents, removed, global_this): (&[crate::ident::Ident], &[VarId], VarId),
+    (tables, scratch, plan): (&mut Tables, &mut Scratch<B>, &mut Plan<B>),
+) -> Replayed {
+    let mut globals = std::mem::take(&mut bir.js_scope.as_mut().expect("lowering scope").globals);
+    js.reserve_below(bir);
+    let mut walk = Replay {
+        js,
+        bir: &mut *bir,
+        idents,
+        log: &Log::default(),
+        entered: &mut Vec::new(),
+        globals: &mut globals,
+        deciding: true,
+        tables,
+        scratch,
+        plan,
+        printed: &mut Printed::default(),
+        want: flag::HAS_FUN | flag::HAS_GLOBAL,
+        unfound: 0,
+        // Nothing is named.
+        quiet: 1,
+        eta_parameters: 0,
+        done: Replayed::default(),
+    };
+    walk.statements(root, removed);
+    let done = walk.done;
+    let scope = bir.js_scope.as_mut().expect("lowering scope");
+    globals.move_sites(scope, global_this);
     scope.globals = globals;
     done
 }
@@ -1046,18 +1094,21 @@ struct Replay<'a, 'b, B: JsStmt> {
     /// a function in a declaration that is not printed.
     entered: &'b mut Vec<u32>,
     /// The tables of the external-shadow decision, taken out of the scope.
-    globals: &'b mut super::globals::Globals,
+    globals: &'b mut Globals,
+    /// This walk takes the external-shadow decision (`qualify`) and names
+    /// nothing.
+    deciding: bool,
     tables: &'b mut Tables,
     scratch: &'b mut Scratch<B>,
     /// The splice, whose statements are put in the lists as they open.
     plan: &'b mut Plan<B>,
     printed: &'b mut Printed,
     /// What the descent of a statement is asked for: `flag::HAS_FUN` while
-    /// a literal with a closed row is still to be found, `flag::HAS_GLOBAL`
-    /// in an active unit, nothing otherwise.
+    /// a literal with a closed row is still to be found, that and
+    /// `flag::HAS_GLOBAL` where the walk decides, nothing otherwise.
     want: u16,
-    /// The closed rows whose literal the descent has not found yet, in a
-    /// unit that is not active.
+    /// The closed rows whose literal the descent has not found yet, where the
+    /// walk names.
     unfound: u32,
     /// The open `QUIET` frames: not zero below a literal the names do not
     /// enter.
@@ -1092,7 +1143,7 @@ impl<B: JsStmt> Replay<'_, '_, B> {
         self.scratch.literals.clear();
         let list = self.js.body(self.bir, root, 0);
         self.open(list, false, ScopeId::NONE.0);
-        if self.globals.active {
+        if self.deciding {
             for &var in removed {
                 self.globals.enter(var);
             }
@@ -1108,7 +1159,7 @@ impl<B: JsStmt> Replay<'_, '_, B> {
                 continue;
             }
             self.scratch.frames.pop();
-            if self.globals.active {
+            if self.deciding {
                 self.globals.close();
             }
             if frame.leave == QUIET {
@@ -1134,7 +1185,7 @@ impl<B: JsStmt> Replay<'_, '_, B> {
     /// O(1), one push, two in an active unit.
     fn open(&mut self, list: B::L, changed: bool, leave: u32) {
         self.scratch.frames.push(Frame { list, at: 0, leave, staged: index(self.scratch.staged.len()), changed });
-        if self.globals.active {
+        if self.deciding {
             self.globals.open();
         }
     }
@@ -1196,14 +1247,14 @@ impl<B: JsStmt> Replay<'_, '_, B> {
                 {
                     self.name(var);
                 }
-                if self.globals.active && kind == Kind::Switch && body == 0 {
+                if self.deciding && kind == Kind::Switch && body == 0 {
                     self.enter_cases();
                 }
                 let held = self.scratch.held.last_mut().expect("a held statement");
                 let list = self.js.body(self.bir, &mut held.statement, body);
                 let (list, changed) = splice::open_list(&mut *self.js, &mut *self.bir, self.plan, list);
                 self.open(list, changed, ScopeId::NONE.0);
-                if self.globals.active {
+                if self.deciding {
                     // A catch variable covers its handler. The
                     // declarations of a list cover it; those of a block
                     // statement were entered with the list it stands in,
@@ -1218,7 +1269,7 @@ impl<B: JsStmt> Replay<'_, '_, B> {
                 return;
             }
             let Held { statement, first, .. } = self.scratch.held.pop().expect("a held statement");
-            if self.globals.active {
+            if self.deciding {
                 self.globals.close();
             }
             self.scratch.literals.truncate(first as usize);
@@ -1294,11 +1345,11 @@ impl<B: JsStmt> Replay<'_, '_, B> {
             }
             _ => {}
         }
-        let active = self.globals.active;
+        let deciding = self.deciding;
         // A loop's variable covers the whole statement, its own
         // expressions included.
         let cover = self.globals.mark();
-        if active
+        if deciding
             && matches!(kind, Kind::ForRange | Kind::ForOf | Kind::ForAwaitOf)
             && let Some(var) = self.js.binder(self.bir, &statement)
         {
@@ -1327,17 +1378,17 @@ impl<B: JsStmt> Replay<'_, '_, B> {
                 }
                 false
             }
-            Below::Global(var) => globals.qualifies(var),
+            Below::Global(var, site) => globals.qualifies(var, site),
         });
         let literals = index(self.scratch.literals.len() - first);
         self.done.descended += read as usize;
         self.done.scopes += named as usize;
-        if active {
+        if deciding {
             // What the decision costs here: the descent is asked for the
             // references to globals in every statement.
             self.globals.steps += read as usize;
         }
-        if closed != 0 && !active {
+        if closed != 0 && !deciding {
             // A header has one literal, so a row is found once and the
             // count cannot pass zero.
             self.unfound = self.unfound.checked_sub(closed).expect("a function literal found twice");
@@ -1347,13 +1398,13 @@ impl<B: JsStmt> Replay<'_, '_, B> {
         }
         let bodies = self.js.bodies(self.bir, &statement);
         if literals == 0 && bodies == 0 {
-            if active {
+            if deciding {
                 self.globals.leave(cover);
             }
             self.scratch.staged.push(statement);
             return;
         }
-        if active {
+        if deciding {
             // The statement's bindings start at `cover`: `open` would
             // start them after the loop variable.
             self.globals.open_at(cover);
@@ -1468,12 +1519,7 @@ impl<B: JsStmt> Replay<'_, '_, B> {
             } else {
                 self.js.set_literal_body(self.bir, header, list);
             }
-            // The body is one call of its parameters: only a reference to a
-            // global is left to read.
-            if self.globals.active {
-                self.unnamed_literal(header);
-            }
-            return self.globals.active;
+            return false;
         }
         let function = self.bir.function(info.function);
         let method = function.flags & crate::bir::FuncHeader::METHOD != 0;
@@ -1484,9 +1530,6 @@ impl<B: JsStmt> Replay<'_, '_, B> {
             self.name(self.bir.function_parameter(info.function, i));
         }
         self.open(list, changed, row);
-        if self.globals.active {
-            self.enter_function(header, list);
-        }
         true
     }
 
@@ -1500,7 +1543,7 @@ impl<B: JsStmt> Replay<'_, '_, B> {
         let (list, changed) = splice::open_list(&mut *self.js, &mut *self.bir, self.plan, list);
         self.open(list, changed, QUIET);
         self.quiet += 1;
-        if self.globals.active {
+        if self.deciding {
             self.enter_function(header, list);
         }
     }

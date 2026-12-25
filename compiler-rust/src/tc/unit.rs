@@ -21,6 +21,7 @@ use super::unify::Checker;
 use super::walk::typetexp::{Annot, AnnotState};
 use super::walk::{Error, ErrorKind, WalkState, Walker};
 use super::{Declined, Stop};
+use crate::diagnostics::WarningConfig;
 use crate::js_ir::printer::convert_ident_cow;
 use crate::parse_arena::{CoreTypeIdx, ParseArena};
 use crate::parser::ast::{
@@ -392,6 +393,8 @@ pub struct Unit<'a> {
     pub has_interface: bool,
     /// `Clflags.keep_locs`: what it publishes says where it is written.
     pub keep_locations: bool,
+    /// Which warnings are on when it begins; its attributes change them.
+    pub warnings: &'a WarningConfig,
     pub opens: Opens<'a>,
 }
 
@@ -532,6 +535,7 @@ impl Worker {
     ) -> Result<(), Stop> {
         debug_assert!(self.groups.is_empty(), "the unit before is forgotten");
         scan_unit(unit).map_err(Stop::Declined)?;
+        self.scopes.warning_sets.start(unit.warnings.clone());
         self.scopes.enter();
         let own = self.scopes.names.intern(unit.name);
         self.scopes.hide_unit(own);
