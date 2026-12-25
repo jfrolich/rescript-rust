@@ -188,6 +188,148 @@ fn a_parameter_that_is_called_does_not_warn() {
     );
 }
 
+/// Calls with labels, of functions that an earlier call gave their type
+/// (compiler/ml/typecore.ml:4490-4650). OCaml's verdicts; the types are today's
+/// checker's too.
+#[test]
+fn calls_with_labels_have_their_verdict() {
+    let mut side = NewSide::new();
+    for (body, accepted) in [
+        // In the order of the parameters, whatever that of the call.
+        ("f => {let _ = f(~a=1, ~b=2); f(~b=3, ~a=4)}", true),
+        ("f => {let _ = f(~a=1, ~b=\"\"); f(~b=3, ~a=4)}", false),
+        ("f => {let _ = f(~a=1, 2); f(2, ~a=1)}", true),
+        // One label twice: the first argument to the first parameter.
+        ("f => {let _ = f(~a=1, ~a=\"\"); f(~a=2, ~a=\"\", ...)}", true),
+        ("f => {let _ = f(~a=1, ~a=\"\"); f(~a=\"\", ~a=2)}", false),
+        ("f => {let _ = f(~a=1, ~a=\"\"); f(~a=2, ...)}", true),
+        // No parameter for it, or no argument.
+        ("f => {let _ = f(~a=1); f(1)}", false),
+        ("f => {let _ = f(~a=1); f(~b=1, ...)}", false),
+        ("f => {let _ = f(~a=1, ~b=2); f(~a=1)}", false),
+        ("f => {let _ = f(~a=1, ~b=2); f(~b=1, ~c=3)}", false),
+        ("f => {let _ = f(1); f(1, 2, ...)}", false),
+        ("f => {let _ = f(1)(2); f(1, 2, ...)}", false),
+        // An optional parameter: left out of a total call, and of a partial one
+        // when a later argument has no label.
+        ("(f, y) => {let _ = f(~a=?y, 1); f(2)}", true),
+        ("(f, y) => {let _ = f(~a=?y, 1); f(~a=?y, 2)}", true),
+        ("(f, y) => {let _ = f(~a=?y, 1); let g = f(1, ...); let k = f(~a=?y, ...); k(2)}", true),
+        ("(f, y) => {let _ = f(~a=?y, ~b=1, 2); let g = f(~b=1, ...); g(~a=?y, 2)}", true),
+        ("(f, y) => {let _ = f(~a=?y, ~b=1, 2); let g = f(2, ...); g(~a=?y, ~b=1)}", false),
+        ("(f, y) => {let _ = f(~a=?y, 1); f(1, 2)}", false),
+        ("(f, y) => {let _ = f(~a=?y, ~c=1, 1); f(~c=\"\", 2)}", false),
+        // In a `Some`, when the parameter is known to be an `option`; and `f()`
+        // where every parameter is optional.
+        ("f => {let _ = f(~a=?Some(1)); f(~a=2)}", true),
+        ("f => {let _ = f(~a=?Some(1)); f(~a=\"\")}", false),
+        ("f => {let _ = f(~a=?Some(1)); f(~a=Some(2))}", false),
+        ("f => {let _ = f(~a=?Some(1), 1); f(~a=2, ...)}", true),
+        ("f => {let _ = f(~a=?Some(1), ~b=?Some(\"\")); f()}", true),
+        ("f => {let _ = f(~a=?Some(1), ~b=?Some(\"\")); f(1)}", false),
+        ("f => {let _ = f(~a=?Some(1), ()); f()}", true),
+        ("f => {let _ = f(~a=?Some(1), 1); f()}", false),
+        ("f => {let _ = f(~a=?Some(1)); f(~a=2, ())}", false),
+        ("f => {let _ = f(~a=?Some(1)); f((), ...)}", false),
+        // With `?` for one that is not optional: warning 43.
+        ("(f, x) => {let _ = f(~a=1); f(~a=?x)}", true),
+        // What a partial application leaves keeps its order.
+        ("f => {let _ = f(~a=1, ~b=\"\", 2); let g = f(~b=\"\", ...); g(2, ~a=1)}", true),
+        ("f => {let _ = f(~a=1, 2, \"\"); let g = f(4, ...); g(~a=1, \"\")}", true),
+        ("f => {let _ = f(~a=1, 2, \"\"); let g = f(4, ...); g(~a=1, 2)}", false),
+        ("f => f(1, ...)", false),
+        ("f => {let _ = f(1); f(1, ...)}", true),
+    ] {
+        let text = format!("let h = {body}");
+        for ways in WAYS {
+            let new = new_values(&mut side, &text, ways);
+            assert_eq!(new, old_values(&text), "{text} {ways:?}");
+            assert_eq!(matches!(new, Verdict::Accepted(_)), accepted, "{text}");
+        }
+    }
+}
+
+/// A partial application is generalized when what it is given is
+/// (compiler/ml/typecore.ml:2072-2077), a total one is not.
+#[test]
+fn a_partial_application_is_generalized() {
+    let mut side = NewSide::new();
+    let before = "let id = x => x\nlet k = (a, b) => b\nlet mk = x => y => y\n";
+    for (item, accepted) in [
+        ("let g = id(id, ...)\nlet a = g(1)\nlet b = g(\"\")", true),
+        ("let g = id(id)\nlet a = g(1)\nlet b = g(\"\")", false),
+        ("let g = k(1, ...)\nlet a = g(1)\nlet b = g(\"\")", true),
+        ("let g = k(id(1), ...)\nlet a = g(1)\nlet b = g(\"\")", false),
+        ("let g = (mk(1))(id, ...)\nlet a = g(1)\nlet b = g(\"\")", false),
+    ] {
+        let text = format!("{before}{item}");
+        let new = new_values(&mut side, &text, Ways::default());
+        assert_eq!(new, old_values(&text), "{text}");
+        assert_eq!(matches!(new, Verdict::Accepted(_)), accepted, "{text}");
+    }
+}
+
+/// The kind of the first error and the text of its place, as OCaml has them.
+#[test]
+fn the_errors_of_a_call_have_ocamls_place() {
+    use super::walk::ErrorKind::*;
+    for (body, kind, place) in [
+        ("f => {let _ = f(~a=1); f(11)}", ApplyWrongLabel, "11"),
+        ("f => {let _ = f(~a=1, ~b=2); f(~a=1, ~a=22)}", ApplyWrongLabel, "22"),
+        ("f => {let _ = f(~a=1, ~b=2); f(~b=\"\", ~c=33)}", ApplyWrongLabel, "33"),
+        ("f => {let _ = f(~a=1, ~b=2); f(~b=\"\")}", ExprTypeClash, "\"\""),
+        ("ff => {let _ = ff(~a=1, ~b=2); (ff)(~a=1)}", UncurriedArityMismatch, "ff"),
+        ("ff => {let _ = ff(1); let y = 1; {ff}(1, 2, ...)}", ApplyNonFunction, "ff"),
+        ("f => {let _ = f(1)(2); f(1, 22, ...)}", ApplyWrongLabel, "22"),
+        ("f => {let _ = f(1); f({\"\"})}", ExprTypeClash, "\"\""),
+        ("f => {let _ = f(1); f(1, {22}, ...)}", ApplyNonFunction, "f"),
+        ("f => {let _ = f(~a=1); f({22})}", ApplyWrongLabel, "22"),
+        ("(f, y) => {let _ = f(~a=?y, 1); f(1, 22)}", ApplyWrongLabel, "22"),
+        ("(f, y) => {let _ = f(~a=?y, 1); f(~a=11, ...)}", ExprTypeClash, "11"),
+    ] {
+        let text = format!("let h = {body}");
+        let (arena, structure) = parsed(&text);
+        let mut side = NewSide::new();
+        let result = side.worker.walk(&unit_of(&arena, &structure), &mut side.units);
+        assert_eq!(result, Err(Stop::Error), "{text}");
+        let error = side.worker.w.error.expect("a named error");
+        let loc = crate::parse_arena::LocIdx(error.loc);
+        let place_found = &text[arena.loc_start(loc).cnum as usize..arena.loc_end(loc).cnum as usize];
+        assert_eq!((error.kind, place_found), (kind, place), "{text}");
+    }
+}
+
+/// The rows of a call that is not one argument a parameter in order
+/// (`walk::rows::CallRow`); the others have none.
+#[test]
+fn the_rows_of_a_call() {
+    use super::walk::rows::{DEFAULTED, OMITTED};
+    for (body, rows) in [
+        ("f => {let _ = f(~a=1, ~b=2); f(~a=1, ~b=2)}", vec![]),
+        ("f => {let _ = f(~a=1, ~b=2); f(~b=1, ~a=2)}", vec![vec![1, 0]]),
+        ("f => {let _ = f(~a=1, ~b=2); f(~a=1, ...)}", vec![]),
+        ("f => {let _ = f(~a=1, ~b=2); f(~b=1, ...)}", vec![vec![OMITTED, 0]]),
+        ("(f, y) => {let _ = f(~a=?y, 1); f(1)}", vec![vec![DEFAULTED, 0]]),
+        ("(f, y) => {let _ = f(~a=?y, 1, ~c=?y); f(1)}", vec![vec![DEFAULTED, 0, DEFAULTED]]),
+    ] {
+        let text = format!("let h = {body}");
+        let (arena, structure) = parsed(&text);
+        let mut side = NewSide::new();
+        let result = side.worker.walk(&unit_of(&arena, &structure), &mut side.units);
+        assert_eq!(result, Ok(()), "{text}");
+        let table = &side.worker.w.rows;
+        let found: Vec<Vec<u32>> = table
+            .calls
+            .iter()
+            .map(|row| {
+                let words = &table.call_args[row.first as usize..][..2 * row.len as usize];
+                words.chunks(2).map(|pair| pair[0]).collect()
+            })
+            .collect();
+        assert_eq!(found, rows, "{text}");
+    }
+}
+
 /// What no slice has built declines, wherever it stands, with the reason of
 /// its family.
 #[test]
@@ -195,8 +337,6 @@ fn a_construct_that_is_not_built_declines() {
     for (text, reason) in [
         ("let a = M.x", Declined::ForeignValue),
         ("let a = (~x) => x", Declined::Labels),
-        ("let a = f => f(~x=1)", Declined::Labels),
-        ("let a = f => f(1, ...)", Declined::Labels),
         ("let a = `a`", Declined::Template),
         ("let a = dict{\"a\": 1}", Declined::Dict),
         ("let a = async () => 1", Declined::Async),
@@ -366,6 +506,35 @@ fn the_walk_is_linear() {
         "arguments",
         |n| format!("let a = f => f({})", lines(n, &|_| "1,".into())),
         30,
+    );
+    linear(
+        "arguments in the other order",
+        |n| {
+            let args = |at: &dyn Fn(usize) -> usize| lines(n, &|i| format!("~a{}=1,", at(i)));
+            format!("let a = f => {{let _ = f({}); f({})}}", args(&|i| i), args(&|i| n - 1 - i))
+        },
+        40,
+    );
+    linear(
+        "arguments of one label",
+        |n| {
+            let args = lines(n, &|_| "~a=1,".into());
+            format!("let a = f => {{let _ = f({args}); f({args})}}")
+        },
+        40,
+    );
+    linear(
+        "a chain of partial applications",
+        |n| {
+            let args = lines(100, &|_| "1,".into());
+            let below = "g(1, ...)(1, ...)";
+            format!(
+                "let a = f => {{let _ = f({args}); {}1{}}}",
+                format!("{{let g = f(1, ...); let _ = {below}; ").repeat(n),
+                "}".repeat(n)
+            )
+        },
+        1_000,
     );
     linear(
         "uses of one scheme",
