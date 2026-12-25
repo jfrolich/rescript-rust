@@ -573,17 +573,19 @@ fn a_module_that_only_a_waiting_body_names_goes_with_it() {
 
 #[test]
 fn a_record_rest_is_a_call_and_stays() {
-    // `let {a, ...x} = y`, read by nothing: js_shake.ml:42-59 keeps a
-    // declaration whose value has an effect, and OCaml's rest is a call.
-    let [f, _, _, x, y] = F();
+    // `let {a, ...x} = y; let g = () => ext(x, x)`, where nothing reads `g`:
+    // js_shake.ml:42-59 keeps a declaration whose value has an effect, and
+    // OCaml's rest is a call. (One that nothing reads at all is a statement
+    // before the shake.)
+    let [f, g, _, x, y] = F();
     let (text, removed) = shaken(|a| {
         let value = ext_call(a, &[]);
         let source = a.var(y);
         let rest = super::splice_tests::rest_of(a, source, &["a"]);
-        let one = int(a, 1);
-        (vec![declare(y, value), declare(x, rest), declare(f, one)], vec![f])
+        let (read, one) = (reads(a, &[x, x]), int(a, 1));
+        (vec![declare(y, value), declare(x, rest), declare(g, read), declare(f, one)], vec![f])
     }, "a rest");
-    assert!(removed == 0 && text.contains("...x"), "{removed} {text}");
+    assert!(removed == 1 && !has(&text, "g") && text.contains("...x}"), "{removed} {text}");
 }
 
 #[test]
