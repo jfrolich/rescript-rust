@@ -736,7 +736,7 @@ impl Annot<'_> {
                 if one && other != value {
                     // What the unification of the two leaves.
                     self.c.g.link(value, other);
-                    if self.c.lower(other, right.level).is_err() {
+                    if left.level > right.level && self.c.lower(other, right.level).is_err() {
                         return false;
                     }
                 }

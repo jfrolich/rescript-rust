@@ -29957,6 +29957,7 @@ type f<'a, 'b> = 'b constraint 'a = ('b, option<'c>)
 | `type rec t<'a> = f<(int, option<int>), t<'a>>` | "The type abbreviation t is cyclic" | accepts, `t<int>` is `int` |
 | `type rec t<'a, 'b> = int => int constraint 'a = t<'b, int>` | "The implementation does not match the interface", of a file without one | accepts, as today's checker does |
 | `type rec t<'a, 'b> = array<'b> constraint 'a = t<'x, int>`, then `t<array<int>, string>` | "Constraints are not satisfied" | accepts, the use is `array<string>` |
+| `type rec s<'p> = int constraint 'p = int and t<'p> = int constraint 'p = s<array<'y>>`, then `t<s<int>>` | "s<int> should be an instance of s<array<'a>>" | accepts: a use of no instance in a constraint is its body, `int` |
 | `type rec t = c<u> and u = c<t>` | accepts, `t` is `int` | refuses: `t` is `u` is `t` |
 | `type rec t = ci<int, fl<(int, int), t>>`, with `ci<'a, 'b> = (int as 'b)` and `fl<'a, 'b> = 'b constraint 'a = ('b, int)` | accepts, `t` is `int` | refuses, as today's checker does: `t` is `fl<_, t>` is `t` |
 | `type rec t<'a, 'b> = int constraint 'a = t<'b, 'x> and r = {x: t<int, string>}` | accepts | refuses: "Constraints are not satisfied" |

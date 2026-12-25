@@ -1583,8 +1583,11 @@ impl Checker {
                 // The occurrence test of `unify_var` (ctype.ml:2757) finds
                 // nothing in a new variable; but in an open group it expands
                 // a type that holds itself, which binds what that needs. Of
-                // uses nested n deep only the outermost is walked.
-                if open && !acyclic {
+                // uses nested n deep only the outermost is walked. After an
+                // earlier parameter was unified it is not new: that can have
+                // put it into the argument (`'p = option<'q>`, used as
+                // `s<'y, 'y>`).
+                if unified || (open && !acyclic) {
                     result = self.occur(param, argument);
                     if result.is_err() {
                         break;

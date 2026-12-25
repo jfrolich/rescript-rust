@@ -2584,7 +2584,8 @@ impl NewSide {
                 body[0] = with_variable(&body[0], variable);
             }
             body.extend(bound.iter().map(|variable| variable.replace('!', "'")));
-            assert_eq!(self.print(&instance[params.len()..], Nodes::Instance), body);
+            let copy = self.print(&instance[params.len()..], Nodes::Instance);
+            assert_eq!(trees(&copy), trees(&body));
             return;
         }
         for text in &mut own {
@@ -2592,8 +2593,16 @@ impl NewSide {
                 *text = with_variable(text, variable);
             }
         }
+        let polymorphic = !bound.is_empty();
         own.extend(bound.iter().map(|variable| variable.replace('!', "'")));
-        assert_eq!(self.print(&instance, Nodes::Instance), own);
+        let copy = self.print(&instance, Nodes::Instance);
+        if polymorphic {
+            // A node that holds a bound variable is copied once for each place it
+            // stands in (`copy_sep`, compiler/ml/ctype.ml:1033).
+            assert_eq!(trees(&copy), trees(&own));
+        } else {
+            assert_eq!(copy, own);
+        }
     }
 
     /// The path of a type of another unit, as its row spells it.
@@ -2847,9 +2856,73 @@ fn with_variable(text: &str, variable: &str) -> String {
     out
 }
 
+/// The types of [`NewSide::print`] without what they share: `@3` is written
+/// as the text of `&3(..)`, but for a type inside itself.
+fn trees(texts: &[String]) -> Vec<String> {
+    /// The text from `from` on to the parenthesis that closes the first one.
+    fn below(text: &str, from: usize) -> &str {
+        let mut depth = 0;
+        let end = text[from..].bytes().position(|byte| {
+            match byte {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                _ => {}
+            }
+            depth == 0 && byte == b')'
+        });
+        &text[from..from + end.expect("closed") + 1]
+    }
+    fn number(text: &str) -> usize {
+        text.bytes().take_while(u8::is_ascii_digit).count()
+    }
+    fn write<'a>(out: &mut String, text: &'a str, known: &mut Vec<(&'a str, &'a str)>, open: &mut Vec<&'a str>) {
+        let mut at = 0;
+        while let Some(next) = text[at..].find(['&', '@']) {
+            out.push_str(&text[at..at + next]);
+            let sign = at + next;
+            let name = &text[sign + 1..][..number(&text[sign + 1..])];
+            at = sign + 1 + name.len();
+            let body = if text.as_bytes()[sign] == b'&' {
+                let body = below(text, at);
+                at += body.len();
+                known.push((name, body));
+                body
+            } else {
+                known.iter().find(|row| row.0 == name).expect("met before").1
+            };
+            if open.contains(&name) {
+                out.push('@');
+                continue;
+            }
+            open.push(name);
+            write(out, body, known, open);
+            open.pop();
+        }
+        out.push_str(&text[at..]);
+    }
+    let mut known = Vec::new();
+    let mut open = Vec::new();
+    let mut out = Vec::new();
+    for text in texts {
+        let mut tree = String::new();
+        write(&mut tree, text, &mut known, &mut open);
+        out.push(tree);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tree_has_no_shared_node() {
+        let trees = |texts: [&str; 2]| super::trees(&texts.map(String::from));
+        let shared = trees(["&0(un<&1(t<'0>), @1>)", "@1"]);
+        assert_eq!(shared, trees(["&0(un<&1(t<'0>), &2(t<'0>)>)", "&3(t<'0>)"]));
+        assert_ne!(shared, trees(["&0(un<&1(t<'0>), &2(t<'1>)>)", "&3(t<'0>)"]));
+        assert_eq!(trees(["&0(t<@0>)", "'1"]), ["(t<@>)", "'1"]);
+    }
 
     /// A seed gives one group, always the same text.
     #[test]

@@ -1207,3 +1207,43 @@ fn a_constraint_on_the_own_type_is_no_cyclic_type() {
         assert_eq!(side.decls.error, None, "{text}");
     }
 }
+
+/// A use whose arguments give a variable to itself binds nothing: what an
+/// earlier parameter was unified with can hold the variable of a later one
+/// (`unify_var`, compiler/ml/ctype.ml:2757). OCaml's answers; the variable of the
+/// body cannot be deduced.
+#[test]
+fn a_use_that_gives_a_variable_to_itself_ends() {
+    for (text, accepted) in [
+        ("type rec t<'p> = option<'y> constraint 'p = s<'y, 'y>\nand s<'p, 'q> = string constraint 'p = option<'q>", false),
+        ("type rec s<'p, 'q> = string constraint 'p = option<'q>\nand t<'p> = {m: 'y} constraint 'p = s<'y, 'y>", false),
+        ("type rec s<'p, 'q> = string constraint 'p = array<'q>\nand t<'p> = V(array<'y>) constraint 'p = s<'y, 'y>", false),
+        ("type rec t<'p> = int constraint 'p = s<'y, 'y>\nand s<'p, 'q> = string constraint 'p = option<'q>", true),
+    ] {
+        let answer = NewSide::new().judge(text);
+        assert_eq!(matches!(answer, Verdict::Accepted(_)), accepted, "{text}: {answer:?}");
+    }
+}
+
+/// Two types of a polymorphic field that a constraint made one node are two in
+/// its copy when a bound variable is below: still equal.
+#[test]
+fn a_polymorphic_field_with_a_shared_type() {
+    let text = "type un<'a, 'b> = ('a as 'b)\ntype r = {m: 'u. un<array<'u>, array<'u>>}\ntype s<'x> = {f: 'u. un<('u, 'x) => option<'u>, ('u, 'x) => option<'u>>, g: 'x}";
+    let answer = NewSide::new().judge(text);
+    assert!(matches!(answer, Verdict::Accepted(_)), "{answer:?}");
+}
+
+/// Two arguments that are one constructor become one node also where the
+/// parameters are settled, when every node is generic. OCaml's answers.
+#[test]
+fn settled_arguments_of_one_type() {
+    for (text, accepted) in [
+        ("type rec s<'p, 'q> = option<'q> constraint 'p = array<('z, 'z)>\nand t<'p, 'q> = 'y => 'y constraint 'p = s<array<(int, int)>, ('y, int)>", true),
+        ("type rec s<'p> = string constraint 'p = 'z => 'z\nand t<'p> = array<int> => int constraint 'p = s<int => int>\ntype u = (t<string> as 'k, array<int> => int as 'k)", true),
+        ("type rec s<'p> = int constraint 'p = 'z => 'z\nand t<'p> = {m: int} constraint 'p = s<bool => int>", true),
+    ] {
+        let answer = NewSide::new().judge(text);
+        assert_eq!(matches!(answer, Verdict::Accepted(_)), accepted, "{text}: {answer:?}");
+    }
+}

@@ -103,11 +103,11 @@ enum Head {
 /// together ([`Checks::fuel`]). Abbreviations that name each other twice make
 /// 2 to the n of them, in OCaml too. A unit that needs more is declined
 /// ([`TOO_LONG`]), never refused.
-const LIMIT: u32 = 1 << 20;
+const LIMIT: u32 = 1 << 18;
 
 /// The parts a type may have, for the same reason: a structure has its parts
 /// once ([`Checks::structures`]), but two uses of one abbreviation are two.
-const PARTS: u32 = 1 << 17;
+const PARTS: u32 = 1 << 14;
 
 /// What a check answers that needs more than [`LIMIT`] or [`PARTS`].
 const TOO_LONG: Stop = Stop::Declined(Declined::ExpansionLimit);

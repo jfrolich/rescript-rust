@@ -11978,7 +11978,7 @@ the two judges finds a reason, and in what order, is in 10.19.
 | `FunctorApplication` | a path of a type that applies a functor | R6d |
 | `MissingType` | a type of another unit whose manifest names a type that is not there | R6d (10.18, F9) |
 | `ModulePath` | a published alias with more than 16 components waiting (`Scopes::module_shape`) | stays |
-| `ExpansionLimit` | expansions of a group's types that need more than 1 << 20 steps, or parameters with more than 1 << 17 parts (10.21, decision 74) | stays |
+| `ExpansionLimit` | expansions of a group's types that need more than 1 << 18 steps, or parameters with more than 1 << 14 parts (10.21, decision 74) | stays |
 | `AliasedLocalType` | a type of this unit through an alias of a module of this unit | R6d |
 | `RecordAttribute` | `@as("name")` on a field | R6e |
 | `OptionalField` | `x?: int` | R6e |
@@ -14518,7 +14518,7 @@ The numbers follow 10.18's and 10.17's. The code: `Decls::translate`
     parameters lead to it, so `p40<'x>` with `type p1<'a> = p0<('a, 'a)>` and
     so on has 80 parts. Two uses of one abbreviation are two types, and a chain
     of `(p<'a>, p<'a>)` makes 2 to the n, in OCaml too. A unit whose parameters
-    need more than 1 << 17 parts, or an evaluation of more than 1 << 20 steps,
+    need more than 1 << 14 parts, or an evaluation of more than 1 << 18 steps,
     is declined (`ExpansionLimit`): today's checker answers. No limit refuses.
     An evaluation without an end is found by a cycle test (`Repeats`): the same
     use at the same place, or a use without a variable anywhere, with no
