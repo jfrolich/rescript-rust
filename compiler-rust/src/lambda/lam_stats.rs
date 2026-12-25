@@ -28,12 +28,11 @@ pub enum IdKind {
     NormalOptional(Lam),
     /// An optional block with this payload and nullable kind.
     OptionalBlock(Lam, BoxedNullable),
-    /// An immutable block with these elements.
+    /// An immutable block with these elements, no record.
     ImmutableBlock(Vec<Element>),
-    /// The construction of a record of which the block holds only some
-    /// fields (`RecordTag::logical_field_count`). A field is found by its
-    /// name: its position is that in the record type, not in the block.
-    SparseRecord(Lam),
+    /// The construction of an immutable record, an `ImmutableBlock` in OCaml.
+    /// Its tag has the names of the fields; `TagInfo::field_at` finds one.
+    Record(Lam),
     /// A mutable block with these elements.
     MutableBlock(Vec<Element>),
     /// A constant.

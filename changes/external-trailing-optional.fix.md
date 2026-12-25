@@ -1,0 +1,1 @@
+- Rust compiler: pass `undefined` for an omitted optional argument at the end of a call to an external when an earlier argument is ignored, is `unit` or is an event with a payload.

@@ -122,6 +122,8 @@ tests/js_output_parity/fixtures/last_loops_three.res
 tests/js_output_parity/fixtures/last_loops_and_expression.res	
 tests/js_output_parity/fixtures/last_loops_in_try.res	
 tests/js_output_parity/fixtures/nullable_arguments.res	
+tests/js_output_parity/fixtures/sparse_records	
+tests/js_output_parity/fixtures/inline_record_arms.res	
 tests/js_output_parity/fixtures/exceptions_with_other_records.res	
 tests/js_output_parity/fixtures/dropped_operand_labels.res	
 tests/js_output_parity/fixtures/float_sums.res	
