@@ -676,7 +676,7 @@ pub struct Scopes {
     pub warning_sets: WarningSets,
     /// The first and the last binder of each pattern with several variables in a
     /// `let` inside an expression, in the order made ([`Scopes::local_values`]);
-    /// at the end of the unit those with a used one ([`Scopes::keep_used_patterns`]).
+    /// at the end of the unit those with a used one (`Scopes::keep_used_patterns`).
     pub local_patterns: Vec<(u32, u32)>,
 
     /// The recursive group whose declarations are being translated: its
