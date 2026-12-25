@@ -348,6 +348,15 @@ pub enum UnitStamps {
     Compiled,
 }
 
+/// What is known of a loaded unit beside its signature; the fields are those
+/// of [`PersStruct`].
+struct UnitOrigin {
+    stamps: UnitStamps,
+    filename: String,
+    deprecated: Option<String>,
+    crcs: Vec<(String, Option<[u8; 16]>)>,
+}
+
 /// A cached persistent module structure.
 #[derive(Debug, Clone)]
 pub struct PersStruct {
@@ -2260,10 +2269,7 @@ impl PersistentEnv {
         &mut self,
         name: &str,
         mut signature: Signature,
-        ps_stamps: UnitStamps,
-        ps_filename: String,
-        ps_deprecated: Option<String>,
-        ps_crcs: Vec<(String, Option<[u8; 16]>)>,
+        origin: UnitOrigin,
         ctx: &TypeContext,
     ) -> PersStruct {
         let module_path = Path::pident(Ident::create_persistent(name));
@@ -2293,10 +2299,10 @@ impl PersistentEnv {
         PersStruct {
             ps_name: name.to_string(),
             ps_sig: signature,
-            ps_stamps,
-            ps_filename,
-            ps_deprecated,
-            ps_crcs,
+            ps_stamps: origin.stamps,
+            ps_filename: origin.filename,
+            ps_deprecated: origin.deprecated,
+            ps_crcs: origin.crcs,
             ps_alias_rewrites: Default::default(),
             ps_view: Default::default(),
         }
@@ -2801,10 +2807,12 @@ impl PersistentEnv {
         Some(self.finalize_loaded_signature(
             name,
             signature,
-            UnitStamps::Compiled,
-            preferred_path.to_string_lossy().into_owned(),
-            deprecated,
-            crcs,
+            UnitOrigin {
+                stamps: UnitStamps::Compiled,
+                filename: preferred_path.to_string_lossy().into_owned(),
+                deprecated,
+                crcs,
+            },
             ctx,
         ))
     }
@@ -2869,10 +2877,12 @@ impl PersistentEnv {
             return Some(self.finalize_loaded_signature(
                 name,
                 signature,
-                UnitStamps::Published,
-                display_path,
-                deprecated,
-                crcs,
+                UnitOrigin {
+                    stamps: UnitStamps::Published,
+                    filename: display_path,
+                    deprecated,
+                    crcs,
+                },
                 ctx,
             ));
         }
@@ -2922,10 +2932,12 @@ impl PersistentEnv {
         Some(self.finalize_loaded_signature(
             name,
             signature,
-            UnitStamps::Compiled,
-            source_path.to_string_lossy().into_owned(),
-            deprecated,
-            crcs,
+            UnitOrigin {
+                stamps: UnitStamps::Compiled,
+                filename: source_path.to_string_lossy().into_owned(),
+                deprecated,
+                crcs,
+            },
             ctx,
         ))
     }
@@ -3195,10 +3207,12 @@ impl PersistentEnv {
         let ps = self.finalize_loaded_signature(
             name,
             signature,
-            UnitStamps::Compiled,
-            source_filename.to_string(),
-            deprecated,
-            crcs,
+            UnitOrigin {
+                stamps: UnitStamps::Compiled,
+                filename: source_filename.to_string(),
+                deprecated,
+                crcs,
+            },
             ctx,
         );
         self.unhide_module(name);
