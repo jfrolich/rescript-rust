@@ -53,14 +53,14 @@
 //! has no other flag.
 pub(crate) use super::row::{Kind, Row, flag, num, var};
 use super::builder_jsx::{each_part, each_part_mut};
-use super::builder_copy::Scratch;
-use super::builder_program::{Raw, ends_case};
+use super::builder_copy::{Scratch, unlabelled};
+use super::builder_program::Raw;
 use super::builder_shape::{self as shape, Omitted, Shape};
 use super::raw::RawContext;
 use super::literal;
 use crate::js_ir::op::{BinOp, Number};
 use crate::js_ir::printer::{is_prefix_operator, normalize_float_literal_for_js_into};
-use oxc_allocator::{Allocator, CloneIn, GetAllocator, Vec as ArenaVec};
+use oxc_allocator::{Allocator, Box as ArenaBox, CloneIn, GetAllocator, Vec as ArenaVec};
 use oxc_ast::{ast::*, builder::AstBuilder};
 use oxc_span::SPAN;
 use oxc_syntax::{
@@ -68,6 +68,7 @@ use oxc_syntax::{
     number::{BigintBase, NumberBase},
     operator::{AssignmentOperator, BinaryOperator, LogicalOperator, UnaryOperator},
     reference::ReferenceId,
+    scope::ScopeId,
 };
 
 /// The five facts a literal has (`Number`, `Str`).
@@ -256,11 +257,17 @@ impl List {
     pub const EMPTY: List = List { start: 0, len: 0 };
     /// In [`Builder::literals`]: no function literal has this header.
     const NONE: List = List { start: u32::MAX, len: 0 };
-    /// In [`Builder::literals`]: the body is out ([`Builder::literal_body`]).
+    /// In [`Builder::literals`] and [`Builder::nested`]: the list is out
+    /// ([`Builder::literal_body`], [`Builder::take_body`]).
     pub(super) const TAKEN: List = List { start: u32::MAX, len: 1 };
     /// The list in a pool `base` statements were put before. O(1).
     pub(super) fn after(self, base: u32) -> List {
         List { start: self.start + base, len: self.len }
+    }
+    /// The `len` statements of the list from statement `at` on. O(1).
+    pub(super) fn part(self, at: usize, len: usize) -> List {
+        assert!(at + len <= self.len(), "a part outside its list");
+        List { start: self.start + at as u32, len: len as u32 }
     }
     /// Its slots in `pool`. O(1).
     pub(super) fn of<T>(self, pool: &[T]) -> &[T] {
@@ -271,7 +278,6 @@ impl List {
         self.len as usize
     }
     /// O(1).
-    #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
     pub fn is_empty(self) -> bool {
         self.len == 0
     }
@@ -344,6 +350,13 @@ pub(crate) struct Builder<'a> {
     /// ([`Builder::literal_body`]). `List::NONE` for a header without a
     /// literal, `List::TAKEN` while the body is out. 8 bytes a header.
     pub(super) literals: Vec<List>,
+    /// The lists of the statements that hold some (a block, the branches of an
+    /// `if`, a loop, the clauses of a `switch`, a `try`), each a list in
+    /// flight. The node of the block, or of the clause, names its entry
+    /// ([`block_at`]) and holds no statement: the seal writes them there. So
+    /// the replay takes a list and puts it back in O(1), as the body of a
+    /// function literal. `List::TAKEN` while it is out. 8 bytes a list.
+    pub(super) nested: Vec<List>,
     /// The allocation of the work stack of [`Builder::references`] and
     /// [`Builder::below`], kept between walks. Such a stack holds
     /// references into the tree, which borrow it for one walk, so the
@@ -381,6 +394,7 @@ pub(crate) struct Storage {
     pub(super) attempts: super::rules_logic::Attempts,
     depths: Vec<u32>,
     literals: Vec<List>,
+    nested: Vec<List>,
     spare: Vec<usize>,
     tasks: Vec<[usize; 2]>,
     operands: Vec<J<'static>>,
@@ -414,6 +428,41 @@ pub(crate) enum Reference {
     Var { variable: u32, id: u32 },
     Named { id: u32 },
     Function(u32),
+}
+
+/// The entry of [`Builder::nested`] for the list `index` of `stmt`, in the
+/// order of print: one of a block and of a loop, two of an `if`, one of each
+/// clause of a `switch`, up to three of a `try`. `None` when the statement has
+/// no such list. O(1).
+pub(super) fn block_at(stmt: &Statement<'_>, index: usize) -> Option<u32> {
+    let of = |block: &BlockStatement<'_>| Some(block.scope_id.get().expect("the list of a block").index() as u32);
+    let block = match (unlabelled(stmt), index) {
+        (Statement::IfStatement(node), 0) => &node.consequent,
+        (Statement::IfStatement(node), 1) => node.alternate.as_ref()?,
+        (Statement::WhileStatement(node), 0) => &node.body,
+        (Statement::ForStatement(node), 0) => &node.body,
+        (Statement::ForOfStatement(node), 0) => &node.body,
+        (Statement::SwitchStatement(node), index) => return Some(node.cases.get(index)?.node_id.get().index() as u32),
+        (Statement::TryStatement(node), 0) => return of(&node.block),
+        (Statement::TryStatement(node), 1 | 2) => {
+            let handler = node.handler.as_ref().map(|handler| &*handler.body);
+            return of([handler, node.finalizer.as_deref()].into_iter().flatten().nth(index - 1)?);
+        }
+        (block @ Statement::BlockStatement(_), 0) => block,
+        _ => return None,
+    };
+    let Statement::BlockStatement(block) = block else { unreachable!("the body of a statement is a block") };
+    of(block)
+}
+
+/// [`block_at`] of a list the statement has. Panics on another.
+fn list_at(stmt: &Statement<'_>, index: usize) -> u32 {
+    block_at(stmt, index).unwrap_or_else(|| panic!("statement list {index} of a statement that has no such list"))
+}
+
+/// The entries of all lists of `stmt`, in the order of print. O(1) for each.
+pub(super) fn blocks_of(stmt: &Statement<'_>) -> impl Iterator<Item = u32> {
+    (0..).map_while(move |index| block_at(stmt, index))
 }
 
 /// What [`Builder::below`] finds among the expressions of a statement: a
@@ -470,6 +519,7 @@ impl<'a> Builder<'a> {
             attempts: storage.attempts,
             depths: storage.depths,
             literals: storage.literals,
+            nested: storage.nested,
             spare: storage.spare,
             tasks: storage.tasks,
             operands: recycle(storage.operands),
@@ -500,6 +550,7 @@ impl<'a> Builder<'a> {
             attempts: self.attempts,
             depths: self.depths,
             literals: self.literals,
+            nested: self.nested,
             spare: self.spare,
             tasks: self.tasks,
             operands: recycle(self.operands),
@@ -531,6 +582,7 @@ impl<'a> Builder<'a> {
         self.staged.clear();
         self.pool.clear();
         self.literals.clear();
+        self.nested.clear();
         self.shapes.clear();
         self.omitted.clear();
         self.raws.clear();
@@ -1198,12 +1250,13 @@ impl<'a> Builder<'a> {
 
 /// T6b: statements and statement lists.
 impl<'a> Builder<'a> {
-    /// Room for `statements` statements in lists in flight and `staged`
-    /// staged ones: at most two allocations, none when the capacity is
-    /// there.
+    /// Room for `statements` statements in lists in flight, `lists` lists of
+    /// compound statements and `staged` staged statements: at most three
+    /// allocations, none when the capacity is there.
     #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
-    pub fn reserve_statements(&mut self, statements: usize, staged: usize) {
+    pub fn reserve_statements(&mut self, statements: usize, lists: usize, staged: usize) {
         self.pool.reserve(statements);
+        self.nested.reserve(lists);
         self.staged.reserve(staged);
     }
 
@@ -1229,29 +1282,52 @@ impl<'a> Builder<'a> {
         S { stmt, row }
     }
 
-    /// The statements of `list` moved out of the pool into an arena vector
-    /// of exactly that length, and the union of their rows' flags (read in
-    /// the pool, not the table). One step and one move of 24 bytes per
-    /// statement; panics on a statement taken before.
-    pub(super) fn drain(&mut self, list: List) -> (ArenaVec<'a, Statement<'a>>, u16) {
-        let mut body = ArenaVec::with_capacity_in(list.len(), &self.ast);
-        let mut flags = 0;
-        let start = list.start as usize;
-        for slot in &mut self.pool[start..start + list.len()] {
-            let statement = slot.take().expect("a statement taken twice");
-            flags |= statement.row.flags;
-            body.push(statement.stmt);
-        }
+    /// `list` becomes a list of the statement that is being built: its entry
+    /// of [`Builder::nested`], and the union of its statements' flags. One
+    /// step and one read per statement: none is moved. Panics on a statement
+    /// taken before.
+    pub(super) fn nest(&mut self, list: List) -> (u32, u16) {
+        let flags = self.flags_of(list);
         self.steps += list.len() as u64;
-        (body, flags)
+        self.nested.push(list);
+        (self.nested.len() as u32 - 1, flags)
     }
 
-    /// `{ list }` as a block statement of the print form, without a row of
-    /// its own (the row is that of the constructor that writes it), and the
-    /// union of its statements' flags. As [`Builder::drain`].
+    /// The union of the flags of the statements of `list`. O(statements).
+    fn flags_of(&self, list: List) -> u16 {
+        list.of(&self.pool).iter().fold(0, |flags, slot| flags | slot.as_ref().expect("a statement taken twice").row.flags)
+    }
+
+    /// `{ list }` as a block of the print form that names its list, without a
+    /// row of its own (the row is that of the constructor that writes it), and
+    /// the union of its statements' flags. As [`Builder::nest`].
+    pub(super) fn block_node(&mut self, list: List) -> (BlockStatement<'a>, u16) {
+        let (at, flags) = self.nest(list);
+        let block = BlockStatement::new(SPAN, ArenaVec::new_in(&self.ast), &self.ast);
+        block.scope_id.set(Some(ScopeId::from_usize(at as usize)));
+        (block, flags)
+    }
+
+    /// [`Builder::block_node`] as a statement.
     pub(super) fn block_of(&mut self, list: List) -> (Statement<'a>, u16) {
-        let (body, flags) = self.drain(list);
-        (Statement::new_block_statement(SPAN, body, &self.ast), flags)
+        let (block, flags) = self.block_node(list);
+        (Statement::BlockStatement(ArenaBox::new_in(block, &self.ast)), flags)
+    }
+
+    /// Entry `at` of [`Builder::nested`], which stays. O(1). Panics while the
+    /// list is out.
+    pub(super) fn nested_at(&self, at: u32) -> List {
+        let list = self.nested[at as usize];
+        assert!(list != List::TAKEN, "a statement list that is out");
+        list
+    }
+
+    /// Entry `at` of [`Builder::nested`], taken out. O(1). Panics while the
+    /// list is out.
+    pub(super) fn take_nested(&mut self, at: u32) -> List {
+        let list = self.nested_at(at);
+        self.nested[at as usize] = List::TAKEN;
+        list
     }
 
     /// The row of a statement of `kind` that holds what has `flags`: their
@@ -1319,9 +1395,18 @@ impl<'a> Builder<'a> {
     }
 
     /// The statements of `list` as the body of a program or a function,
-    /// consuming the list. One step per statement.
+    /// consuming the list. One step and one move of 24 bytes per statement.
+    /// Panics on a statement taken before.
     pub fn statements_of(&mut self, list: List) -> ArenaVec<'a, Statement<'a>> {
-        self.drain(list).0
+        self.statements_and(list, 0)
+    }
+
+    /// [`Builder::statements_of`] with room for `more` statements.
+    pub(super) fn statements_and(&mut self, list: List, more: usize) -> ArenaVec<'a, Statement<'a>> {
+        let mut body = ArenaVec::with_capacity_in(list.len() + more, &self.ast);
+        body.extend((0..list.len()).map(|index| self.take(list, index).stmt));
+        self.steps += list.len() as u64;
+        body
     }
 
     /// The expression statement `value;`, as given (J-S1 is a rule). Raw
@@ -1426,8 +1511,8 @@ impl<'a> Builder<'a> {
 /// T6v needs").
 #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
 impl<'a> Builder<'a> {
-    /// Replace references to `variable` inside the statement `statement`,
-    /// which the caller holds, each by what `make` gives: at most `uses`,
+    /// Replace references to `variable` in the statement `statement`, which
+    /// the caller holds, but not in the statements of its lists, each by what `make` gives: at most `uses`,
     /// and the walk stops at the last (the lowering's
     /// `JsStmt::substitute`). Returns the number replaced. A reference is
     /// a `Var` node of exactly that variable; what replaces it is not
@@ -1522,14 +1607,10 @@ impl<'a> Builder<'a> {
                         Statement::IfStatement(node) => {
                             let node = &mut **node;
                             work.push(Pending::Expression(&mut node.test));
-                            work.push(Pending::Statement(&mut node.consequent));
-                            work.extend(node.alternate.as_mut().map(Pending::Statement));
                         }
-                        Statement::BlockStatement(node) => work.extend(node.body.iter_mut().map(Pending::Statement)),
                         Statement::WhileStatement(node) => {
                             let node = &mut **node;
                             work.push(Pending::Expression(&mut node.test));
-                            work.push(Pending::Statement(&mut node.body));
                         }
                         Statement::LabeledStatement(node) => work.push(Pending::Statement(&mut node.body)),
                         Statement::ForStatement(node) => {
@@ -1552,27 +1633,18 @@ impl<'a> Builder<'a> {
                                     work.push(Pending::Expression(value));
                                 }
                             });
-                            work.push(Pending::Statement(&mut node.body));
                         }
                         Statement::ForOfStatement(node) => {
                             let node = &mut **node;
                             work.push(Pending::Expression(&mut node.right));
-                            work.push(Pending::Statement(&mut node.body));
                         }
                         Statement::SwitchStatement(node) => {
                             let node = &mut **node;
                             work.push(Pending::Expression(&mut node.discriminant));
-                            let statements = node.cases.iter_mut().flat_map(|case| case.consequent.iter_mut());
-                            work.extend(statements.filter(|statement| !ends_case(statement)).map(Pending::Statement));
                         }
-                        Statement::TryStatement(node) => {
-                            let node = &mut **node;
-                            let handler = node.handler.as_mut().map(|handler| &mut handler.body);
-                            for block in [Some(&mut node.block), handler, node.finalizer.as_mut()].into_iter().flatten() {
-                                work.extend(block.body.iter_mut().map(Pending::Statement));
-                            }
-                        }
-                        Statement::BreakStatement(_)
+                        Statement::BlockStatement(_)
+                        | Statement::TryStatement(_)
+                        | Statement::BreakStatement(_)
                         | Statement::ContinueStatement(_)
                         | Statement::DebuggerStatement(_) => {}
                         _ => unreachable!("a statement no constructor of the builder makes"),
@@ -2069,84 +2141,27 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// The statements of list `index` of the statement `stmt`
-    /// ([`Builder::bodies`]), in the node that holds them. O(1). Panics
-    /// when the statement has no such list.
-    fn list_of<'s>(stmt: &'s mut Statement<'a>, index: usize) -> &'s mut ArenaVec<'a, Statement<'a>> {
-        let mut stmt = stmt;
-        if let Statement::LabeledStatement(node) = stmt {
-            stmt = &mut node.body;
-        }
-        let block = match (stmt, index) {
-            (block @ Statement::BlockStatement(_), 0) => Some(block),
-            (Statement::IfStatement(node), 0) => Some(&mut node.consequent),
-            (Statement::IfStatement(node), 1) => node.alternate.as_mut(),
-            (Statement::WhileStatement(node), 0) => Some(&mut node.body),
-            (Statement::ForStatement(node), 0) => Some(&mut node.body),
-            (Statement::ForOfStatement(node), 0) => Some(&mut node.body),
-            (Statement::SwitchStatement(node), index) => return &mut node.cases[index].consequent,
-            (Statement::TryStatement(node), index) => {
-                let handler = node.handler.is_some();
-                return match index {
-                    0 => &mut node.block.body,
-                    1 if handler => &mut node.handler.as_mut().expect("a handler").body.body,
-                    index if index == 1 + usize::from(handler) && node.finalizer.is_some() => {
-                        &mut node.finalizer.as_mut().expect("a finaliser").body
-                    }
-                    _ => panic!("statement list {index} of a statement that has no such list"),
-                };
-            }
-            _ => None,
-        };
-        match block {
-            Some(Statement::BlockStatement(node)) => &mut node.body,
-            _ => panic!("statement list {index} of a statement that has no such list"),
-        }
-    }
-
     /// List `index` of the statement `statement` taken out of it as a
-    /// list in flight (the lowering's `JsStmt::body`): its statements are
-    /// moved from the node into the pool, each with its row from the
-    /// table, and the node keeps an empty vector with its capacity, which
-    /// [`Builder::set_body`] fills again. One step, and one step and one
-    /// move of 16 bytes per statement: the builder keeps a compound
-    /// statement as a node (T6b). The statements are appended to the pool
-    /// of lists in flight, which is cleared a unit and not before: a list
-    /// taken k times in a unit leaves k times its length there, and the
-    /// pool allocates when it grows. Panics when the statement has no
-    /// such list. (Named
-    /// `take_body`: `Builder::body` is the reader of a block's statements.)
+    /// list in flight (the lowering's `JsStmt::body`). One step; O(1): the
+    /// statement keeps its lists as lists until the seal
+    /// ([`Builder::nested`]), so no statement of it is moved or read. Panics
+    /// when the statement has no such list and while the list is out. (Named
+    /// `take_body`: `Builder::bodies` counts the lists.)
     pub fn take_body(&mut self, statement: &mut S<'a>, index: usize) -> List {
-        let Self { rows, pool, .. } = self;
-        let body = Self::list_of(&mut statement.stmt, index);
-        // The `break` of a case is no statement of its list: it stays.
-        let count = body.len() - usize::from(body.last().is_some_and(ends_case));
-        let (start, len) = (pool.len() as u32, count as u32);
-        pool.extend(body.drain(..count).map(|stmt| {
-            let row = rows[stmt.node_id().index()];
-            Some(S { stmt, row })
-        }));
-        self.steps += 1 + u64::from(len);
-        List { start, len }
+        self.steps += 1;
+        self.take_nested(list_at(&statement.stmt, index))
     }
 
     /// `list` becomes list `index` of the statement `statement`, in place
     /// of the one [`Builder::take_body`] took (the lowering's
-    /// `JsStmt::set_body`); the list is consumed. The statements are moved
-    /// into the vector the taken ones came from: nothing is allocated in
-    /// the arena when the list is no longer than that one. The row of
-    /// `statement` is not written again. One step, and one step and one
-    /// move of 24 bytes per statement. Panics when the statement has no
-    /// such list, when that list was not taken, and on a statement of
-    /// `list` taken before.
+    /// `JsStmt::set_body`); the list is consumed. The row of `statement` is
+    /// not written again. One step; O(1). Panics when the statement has no
+    /// such list and when that list was not taken.
     pub fn set_body(&mut self, statement: &mut S<'a>, index: usize, list: List) {
-        let body = Self::list_of(&mut statement.stmt, index);
-        let exit = if body.last().is_some_and(ends_case) { body.pop() } else { None };
-        assert!(body.is_empty(), "a statement list put back that was not taken");
-        let start = list.start as usize;
-        body.extend(self.pool[start..start + list.len()].iter_mut().map(|slot| slot.take().expect("a statement taken twice").stmt));
-        body.extend(exit);
-        self.steps += 1 + list.len() as u64;
+        let slot = &mut self.nested[list_at(&statement.stmt, index) as usize];
+        assert!(*slot == List::TAKEN, "a statement list put back that was not taken");
+        *slot = list;
+        self.steps += 1;
     }
 
     /// `body` is the body of the new function literal of `header`
@@ -2211,16 +2226,12 @@ impl<'a> Builder<'a> {
     /// in the handle and in the table, and loses no flag: a flag of a
     /// statement says "may hold", so a list that lost its last function
     /// literal leaves a flag a descent follows and finds nothing under.
-    /// One step, and one step, one move of 24 bytes and one flag read per
-    /// statement; one store of the row. The node's vector grows in the
-    /// arena when the list is longer than the one taken. Panics as
-    /// [`Builder::set_body`] does.
+    /// One step, and one step and one flag read per statement; one store of
+    /// the row. Panics as [`Builder::set_body`] does, and on a statement of
+    /// `list` taken before.
     pub fn set_body_adopting(&mut self, statement: &mut S<'a>, index: usize, list: List) {
-        let start = list.start as usize;
-        let mut flags = 0;
-        for slot in &self.pool[start..start + list.len()] {
-            flags |= slot.as_ref().expect("a statement taken twice").row.flags;
-        }
+        let flags = self.flags_of(list);
+        self.steps += list.len() as u64;
         self.set_body(statement, index, list);
         statement.row.flags |= flags & INHERITED;
         self.rows[statement.stmt.node_id().index()] = statement.row;
@@ -2361,8 +2372,7 @@ impl<'a> Builder<'a> {
     /// and no expression is. Returns the number of statements read.
     ///
     /// One read per statement of the list and of the blocks spliced into
-    /// it: the row of a statement of the list is in its handle, that of
-    /// a statement of a block in the table. Counts no step. No
+    /// it, whose row is in its handle. Counts no step. No
     /// recursion: the work stack is the builder's kept storage
     /// ([`recycle`]), and nothing is allocated once it has the room
     /// ([`Builder::reserve_below`]: a statement has a row, so a list has
@@ -2370,18 +2380,18 @@ impl<'a> Builder<'a> {
     /// reference: it can start no walk. Panics on a statement of the
     /// list that was taken.
     pub fn declarations(&mut self, list: List, mut visit: impl FnMut(&Self, &Statement<'a>, Row)) -> u32 {
-        let mut work: Vec<&Statement<'a>> = recycle(std::mem::take(&mut self.spare));
+        let mut work: Vec<&S<'a>> = recycle(std::mem::take(&mut self.spare));
         for index in (0..list.len()).rev() {
-            work.push(&self.statement_at(list, index).stmt);
+            work.push(self.statement_at(list, index));
         }
         let mut read = 0;
-        while let Some(stmt) = work.pop() {
+        while let Some(statement) = work.pop() {
             read += 1;
-            let row = self.statement_row(stmt);
-            match (row.kind, stmt) {
-                (Kind::Declare | Kind::Rest, _) => visit(self, stmt, row),
-                (Kind::Block, Statement::BlockStatement(node)) => {
-                    work.extend(node.body.iter().rev());
+            match statement.row.kind {
+                Kind::Declare | Kind::Rest => visit(self, &statement.stmt, statement.row),
+                Kind::Block => {
+                    let list = self.nested_at(list_at(&statement.stmt, 0));
+                    work.extend(list.of(&self.pool).iter().rev().map(|slot| slot.as_ref().expect("a statement taken twice")));
                 }
                 _ => {}
             }

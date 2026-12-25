@@ -9,14 +9,14 @@
 //! then makes them from the end of that list, so that the parts of a node are
 //! on the builder's stacks when the node is made.
 #![cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
-use super::builder::{Builder, J, Kind, List, Mark, Row, S, recycle};
-use super::builder_program::{Bound, ends_case, fun};
+use super::builder::{Builder, J, Kind, List, Mark, Row, S, block_at, blocks_of, recycle};
+use super::builder_program::{Bound, fun};
 use super::builder_shape::{argument_value, element_value, is_row, property_value};
 use crate::js_ir::ForDirection;
 use oxc_allocator::{Box as ArenaBox, CloneIn, GetAllocator, Vec as ArenaVec};
 use oxc_ast::ast::*;
 use oxc_span::{GetSpan, GetSpanMut, SPAN};
-use oxc_syntax::operator::BinaryOperator;
+use oxc_syntax::{node::NodeId, operator::BinaryOperator};
 
 /// What a release takes out of the unit. 12 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -109,36 +109,6 @@ pub(super) struct Scratch<'a> {
     functions: Renaming,
 }
 
-/// The statement lists of a statement, in the order of print. O(their number).
-pub(super) fn each_list<'s, 'a>(stmt: &'s Statement<'a>, mut each: impl FnMut(&'s [Statement<'a>])) {
-    let mut block = |stmt: &'s Statement<'a>| {
-        let Statement::BlockStatement(node) = stmt else { unreachable!("the body of a statement is a block") };
-        each(&node.body);
-    };
-    match unlabelled(stmt) {
-        stmt @ Statement::BlockStatement(_) => block(stmt),
-        Statement::IfStatement(node) => {
-            block(&node.consequent);
-            block(node.alternate.as_ref().expect("both blocks of an if"));
-        }
-        Statement::WhileStatement(node) => block(&node.body),
-        Statement::ForStatement(node) => block(&node.body),
-        Statement::ForOfStatement(node) => block(&node.body),
-        Statement::SwitchStatement(node) => node.cases.iter().for_each(|case| each(&case.consequent)),
-        Statement::TryStatement(node) => {
-            each(&node.block.body);
-            node.handler.iter().for_each(|handler| each(&handler.body.body));
-            node.finalizer.iter().for_each(|block| each(&block.body));
-        }
-        _ => {}
-    }
-}
-
-/// The statements of a list: not the `break` that ends a case.
-pub(super) fn statements<'s, 'a>(list: &'s [Statement<'a>]) -> impl Iterator<Item = &'s Statement<'a>> {
-    list.iter().filter(|stmt| !ends_case(stmt))
-}
-
 pub(super) fn unlabelled<'s, 'a>(stmt: &'s Statement<'a>) -> &'s Statement<'a> {
     if let Statement::LabeledStatement(node) = stmt { &node.body } else { stmt }
 }
@@ -188,8 +158,8 @@ impl<'a> Builder<'a> {
         count
     }
 
-    /// The nodes of one tree; the bodies of its literals are left in
-    /// `Scratch::dead`.
+    /// The nodes of one tree but for the statements of its lists and of its
+    /// literals, whose lists are left in `Scratch::dead`.
     fn release_node(&mut self, root: Node<'_, 'a>, given: &mut impl FnMut(Released)) -> u32 {
         let mut work: Vec<Node<'_, '_>> = recycle(std::mem::take(&mut self.tasks));
         let mut count = 0;
@@ -200,7 +170,12 @@ impl<'a> Builder<'a> {
                 Node::Expression(expr) => expr,
                 Node::Statement(stmt) => {
                     self.release_binders(stmt, given);
-                    Self::each_part(node, |part| work.push(part));
+                    Self::each_own(stmt, |value| work.push(Node::Expression(value)));
+                    // The lists wait beside the bodies of the literals.
+                    for at in blocks_of(stmt) {
+                        let list = self.take_nested(at);
+                        self.scratch.dead.push(list);
+                    }
                     continue;
                 }
             };
@@ -220,7 +195,7 @@ impl<'a> Builder<'a> {
                         count += 1;
                         given(Released::Var { variable: self.rows[target as usize].payload, id: target });
                     }
-                    Self::each_part(node, |part| work.push(part));
+                    Self::each_operand_node(expr, |part| work.push(part));
                 }
             }
         }
@@ -230,22 +205,33 @@ impl<'a> Builder<'a> {
     }
 
     /// The nodes with a row directly below `node`: the operands of an
-    /// expression; the expressions of a statement, then its statements. The
-    /// body of a function literal is a list by header and is not among them; a
-    /// JSON literal and an imported value have parts that are no nodes of the
-    /// unit, and are not to be given. O(their number).
-    pub(super) fn each_part<'s>(node: Node<'s, 'a>, mut each: impl FnMut(Node<'s, 'a>)) {
+    /// expression; the expressions of a statement, then its statements, which
+    /// `lists` and `pool` hold. The body of a function literal is a list by
+    /// header and is not among them; a JSON literal and an imported value have
+    /// parts that are no nodes of the unit, and are not to be given. O(their
+    /// number).
+    fn each_part<'s>(lists: &[List], pool: &'s [Option<S<'a>>], node: Node<'s, 'a>, mut each: impl FnMut(Node<'s, 'a>)) {
         match node {
             Node::Statement(stmt) => {
                 Self::each_own(stmt, |value| each(Node::Expression(value)));
-                each_list(stmt, |list| statements(list).map(Node::Statement).for_each(&mut each));
+                blocks_of(stmt).for_each(|at| in_flight(pool, lists[at as usize]).for_each(&mut each));
             }
-            Node::Expression(expr) => Self::each_operand(expr, |operand| {
-                if is_row(operand) {
-                    each(Node::Expression(operand));
-                }
-            }),
+            Node::Expression(expr) => Self::each_operand_node(expr, each),
         }
+    }
+
+    /// [`Builder::each_part`] of a node of this builder that is not sealed.
+    pub(super) fn parts<'s>(&'s self, node: Node<'s, 'a>, each: impl FnMut(Node<'s, 'a>)) {
+        Self::each_part(&self.nested, &self.pool, node, each);
+    }
+
+    /// The operands of `expr` that have a row. O(operands).
+    fn each_operand_node<'s>(expr: &'s Expression<'a>, mut each: impl FnMut(Node<'s, 'a>)) {
+        Self::each_operand(expr, |operand| {
+            if is_row(operand) {
+                each(Node::Expression(operand));
+            }
+        });
     }
 
     fn release_binders(&mut self, stmt: &Statement<'a>, given: &mut impl FnMut(Released)) {
@@ -297,7 +283,7 @@ impl<'a> Builder<'a> {
     /// `list`. While the nodes are read the pool is that of the copy: a list of
     /// it is moved by the length of the source's.
     fn copy_nodes(&mut self, expr: Option<&Expression<'a>>, list: List, fresh: &mut impl Fresh) -> List {
-        let mark = self.stage_mark();
+        let (mark, lists) = (self.stage_mark(), self.nested.len());
         let mut source = std::mem::replace(&mut self.pool, std::mem::take(&mut self.scratch.pool));
         let base = source.len() as u32;
         let result = {
@@ -317,7 +303,7 @@ impl<'a> Builder<'a> {
                     }
                     continue;
                 }
-                Self::each_part(node, |part| work.push(part));
+                Self::each_part(&self.nested, &source, node, |part| work.push(part));
             }
             for node in order.iter().rev() {
                 match node {
@@ -335,6 +321,9 @@ impl<'a> Builder<'a> {
             self.scratch.order = recycle(order);
             self.list(mark).after(base)
         };
+        for list in &mut self.nested[lists..] {
+            *list = list.after(base);
+        }
         source.append(&mut self.pool);
         self.scratch.pool = std::mem::replace(&mut self.pool, source);
         self.scratch.variables.clear();
@@ -607,6 +596,13 @@ impl<'a> Builder<'a> {
         self.list(mark)
     }
 
+    /// The last staged statements, as many as list `index` of `src` has, as a
+    /// list of the copy.
+    fn list_like(&mut self, src: &Statement<'a>, index: usize) -> List {
+        let len = self.nested_at(block_at(src, index).expect("the list of the statement")).len();
+        self.last_list(len)
+    }
+
     fn last_operand(&mut self) -> J<'a> {
         self.operands.pop().expect("the copy of an operand")
     }
@@ -615,14 +611,6 @@ impl<'a> Builder<'a> {
     /// its expressions and of its statements.
     fn copy_statement(&mut self, src: &Statement<'a>) -> S<'a> {
         let row = self.statement_row(src);
-        let mut lens = [0; 3];
-        let mut lists = 0;
-        if row.kind != Kind::Switch {
-            each_list(src, |list| {
-                lens[lists] = statements(list).count();
-                lists += 1;
-            });
-        }
         let variable = |b: &Self| b.scratch.variables.get(row.payload);
         let label = match src {
             Statement::LabeledStatement(node) => Some(&node.label),
@@ -650,24 +638,24 @@ impl<'a> Builder<'a> {
                 self.declare(variable(self), row.aux, value)
             }
             Statement::IfStatement(_) => {
-                let otherwise = self.last_list(lens[1]);
-                let then = self.last_list(lens[0]);
+                let otherwise = self.list_like(src, 1);
+                let then = self.list_like(src, 0);
                 let test = self.last_operand();
                 self.if_(test, then, otherwise)
             }
             Statement::BlockStatement(_) => {
-                let list = self.last_list(lens[0]);
+                let list = self.list_like(src, 0);
                 self.block(list)
             }
             Statement::WhileStatement(_) => {
-                let (body, test) = (self.last_list(lens[0]), self.last_operand());
+                let (body, test) = (self.list_like(src, 0), self.last_operand());
                 self.while_(label, test, body)
             }
             Statement::BreakStatement(_) => self.break_(label),
             Statement::ContinueStatement(_) => self.continue_(label),
             Statement::DebuggerStatement(_) => self.debugger(),
             Statement::ForOfStatement(node) => {
-                let (body, iterable) = (self.last_list(lens[0]), self.last_operand());
+                let (body, iterable) = (self.list_like(src, 0), self.last_operand());
                 self.for_of(label, variable(self), iterable, body, node.r#await)
             }
             Statement::ForStatement(node) => {
@@ -678,7 +666,7 @@ impl<'a> Builder<'a> {
                     _ => ForDirection::Up,
                 };
                 let finish = self.scratch.variables.get(self.rows[test.node_id.get().index()].payload);
-                let (body, end) = (self.last_list(lens[0]), self.last_operand());
+                let (body, end) = (self.list_like(src, 0), self.last_operand());
                 let bound = Bound { end, direction, finish };
                 let first = self.last_operand();
                 if row.kind == Kind::ForRange {
@@ -688,13 +676,13 @@ impl<'a> Builder<'a> {
                 }
             }
             Statement::TryStatement(node) => {
-                let finaliser = node.finalizer.is_some().then(|| self.last_list(lens[lists - 1]));
-                let handler = node.handler.is_some().then(|| self.last_list(lens[1]));
-                let body = self.last_list(lens[0]);
+                let finaliser = node.finalizer.is_some().then(|| self.list_like(src, 1 + usize::from(node.handler.is_some())));
+                let handler = node.handler.is_some().then(|| self.list_like(src, 1));
+                let body = self.list_like(src, 0);
                 let handler = handler.map(|list| (self.scratch.variables.get(row.payload - 1), list));
                 self.try_(body, handler, finaliser)
             }
-            Statement::SwitchStatement(node) => self.copy_switch(node, row),
+            Statement::SwitchStatement(node) => self.copy_switch(src, node, row),
             _ => unreachable!("a statement no constructor of the builder makes"),
         };
         if src.span() != SPAN {
@@ -720,22 +708,21 @@ impl<'a> Builder<'a> {
         self.rest_of(self.scratch.variables.get(row.payload), row.aux, fields, value)
     }
 
-    fn copy_switch(&mut self, node: &SwitchStatement<'a>, row: Row) -> S<'a> {
-        let count: usize = node.cases.iter().map(|case| statements(&case.consequent).count()).sum();
-        let Self { ast, staged, .. } = self;
-        let from = staged.len() - count;
-        let mut bodies = staged.drain(from..);
-        let mut cases = ArenaVec::with_capacity_in(node.cases.len(), &*ast);
-        for case in &node.cases {
-            let mut body = ArenaVec::with_capacity_in(case.consequent.len(), &*ast);
-            body.extend(bodies.by_ref().take(statements(&case.consequent).count()).map(|statement| statement.stmt));
-            if case.consequent.last().is_some_and(ends_case) {
-                body.push(Statement::new_break_statement(SPAN, None, &*ast));
-            }
-            cases.push(SwitchCase::new(SPAN, case.test.clone_in(ast.allocator()), body, &*ast));
+    fn copy_switch(&mut self, src: &Statement<'a>, node: &SwitchStatement<'a>, row: Row) -> S<'a> {
+        let count = blocks_of(src).map(|at| self.nested_at(at).len()).sum();
+        let all = self.last_list(count);
+        let mut cases = ArenaVec::with_capacity_in(node.cases.len(), &self.ast);
+        let mut from = 0;
+        for (case, at) in node.cases.iter().zip(blocks_of(src)) {
+            let len = self.nested_at(at).len();
+            let test = case.test.clone_in(self.ast.allocator());
+            let copy = SwitchCase::new(SPAN, test, case.consequent.clone_in(self.ast.allocator()), &self.ast);
+            copy.node_id.set(NodeId::from_usize(self.nested.len()));
+            self.nested.push(all.part(from, len));
+            cases.push(copy);
+            from += len;
         }
-        drop(bodies);
-        self.steps += (count + node.cases.len()) as u64;
+        self.steps += cases.len() as u64;
         let value = self.last_operand();
         let stmt = Statement::new_switch_statement(SPAN, value.expr, cases, &self.ast);
         self.attach_statement(stmt, row)

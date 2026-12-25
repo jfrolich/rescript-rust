@@ -1,5 +1,5 @@
 //! The decisions of the seal (THREE_TREES 11.4, "T6e: the print forms").
-use super::super::builder::tests::replay::up_to;
+use super::super::builder::tests::{replay::up_to, statements::substitute_below};
 use super::super::builder::{Builder, J, List, S, var};
 use super::super::builder_copy::{Fresh, Node, Released};
 use super::super::builder_file::File;
@@ -589,7 +589,7 @@ impl When {
         }
         let hole = b.reference(LATER, 0);
         let mut statement = form(b, hole);
-        assert_eq!(b.substitute(&mut statement, LATER, 1, value), 1);
+        assert_eq!(substitute_below(b, &mut statement, LATER, &value), 1);
         statement
     }
 }
@@ -2027,7 +2027,7 @@ fn the_seal_costs_its_parts_however_they_nest() {
         // In print form.
         ("chains nested left", [5, 5]),
         ("chains nested right", [1_006, 10_006]),
-        ("else if", [5_006, 50_006]),
+        ("else if", [6_007, 60_007]),
         ("functions nested", [8_996, 89_996]),
         ("functions side by side", [9_000, 90_000]),
         // An expression nothing below needs is passed over whole.

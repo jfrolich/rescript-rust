@@ -885,7 +885,7 @@ pub(crate) mod statements {
         let allocator = Allocator::default();
         let mut b = Builder::new(&allocator);
         let built = built_list(list, &mut b);
-        let body = b.statements_of(built);
+        let body = written(&mut b, built);
         let actual = print_program(&b, body, variables);
         assert_eq!(expected, actual);
         assert_eq!(reformat(&actual, mode()).unwrap(), actual, "a fixed point");
@@ -935,7 +935,7 @@ pub(crate) mod statements {
         let statement = b.exp(call);
         b.stage(statement);
         let list = b.list(mark);
-        let body = b.statements_of(list);
+        let body = written(&mut b, list);
         assert_eq!(print_program(&b, body, 2), "let v1 = 1;\nf(v1);\n");
     }
 
@@ -951,9 +951,7 @@ pub(crate) mod statements {
         let test = b.named("c", false);
         let then = built_list(&[f("a")], &mut b);
         let statement = b.if_(test, then, List::EMPTY);
-        let Statement::IfStatement(node) = &statement.stmt else { panic!("an if") };
-        assert!(matches!(&node.alternate, Some(Statement::BlockStatement(block)) if block.body.is_empty()));
-        assert!(matches!(&node.consequent, Statement::BlockStatement(block) if block.body.len() == 1));
+        assert_eq!(blocks_of(&statement.stmt).map(|at| b.nested_at(at).len()).collect::<Vec<_>>(), [1, 0]);
         // A declaration keeps its value, `undefined` too.
         let unit = b.undefined(false);
         let statement = b.declare(0, LetKind::Variable as u8, Some(unit));
@@ -966,17 +964,15 @@ pub(crate) mod statements {
         let list = built_list(&[f("a"), f("b")], &mut b);
         let statement = b.block(list);
         assert_eq!(statement.row.kind, Kind::Block);
-        assert!(matches!(&statement.stmt, Statement::BlockStatement(block) if block.body.len() == 2));
+        assert_eq!(block_len(&b, &statement), 2);
         // A loop is one statement: the `;` the legacy printer writes after
         // a `while` is the seal's (observed: `while (c) {...}\n;`).
         let test = b.named("c", false);
         let body = built_list(&[f("a"), St::Break, St::Continue], &mut b);
         let statement = b.while_(None, test, body);
-        let Statement::WhileStatement(node) = &statement.stmt else { panic!("a while") };
-        let Statement::BlockStatement(block) = &node.body else { panic!("a block") };
-        assert_eq!(block.body.len(), 3);
-        assert_eq!(b.statement_row(&block.body[1]).kind, Kind::Break);
-        assert_eq!(b.statement_row(&block.body[2]).kind, Kind::Continue);
+        assert!(matches!(statement.stmt, Statement::WhileStatement(_)));
+        assert_eq!(block_len(&b, &statement), 3);
+        assert_eq!([1, 2].map(|at| b.row_at(body, at).kind), [Kind::Break, Kind::Continue]);
         let test = b.named("c", false);
         let mut statement = b.while_(Some(5), test, List::EMPTY);
         assert_eq!(statement.row.kind, Kind::While);
@@ -1188,7 +1184,7 @@ pub(crate) mod statements {
         };
         let mut b = Builder::new(&allocator);
         b.reserve(nodes, 4);
-        b.reserve_statements(statements, 10_000);
+        b.reserve_statements(statements, 20_000, 10_000);
         let allocations = allocation_counter::measure(|| {
             tower(&mut b, 10_000, 0);
             tower(&mut b, 1, 10_000);
@@ -1196,7 +1192,7 @@ pub(crate) mod statements {
         assert_eq!(allocations.count_total, 0, "{allocations:?}");
         // Clearing keeps the capacity.
         b.clear();
-        let allocations = allocation_counter::measure(|| b.reserve_statements(statements, 10_000));
+        let allocations = allocation_counter::measure(|| b.reserve_statements(statements, 20_000, 10_000));
         assert_eq!(allocations.count_total, 0);
     }
 
@@ -1205,7 +1201,7 @@ pub(crate) mod statements {
         let mark = b.stage_mark();
         b.stage(statement);
         let list = b.list(mark);
-        let body = b.statements_of(list);
+        let body = written(b, list);
         print_program(b, body, variables)
     }
 
@@ -1332,10 +1328,66 @@ pub(crate) mod statements {
         }
     }
 
-    /// The number of statements the node of a block statement holds.
-    pub(crate) fn block_len(block: &S<'_>) -> usize {
-        let Statement::BlockStatement(node) = &block.stmt else { panic!("a block") };
-        node.body.len()
+    /// The number of statements of a block statement.
+    pub(crate) fn block_len<'a>(b: &Builder<'a>, block: &S<'a>) -> usize {
+        b.nested_at(list_at(&block.stmt, 0)).len()
+    }
+
+    /// The statements of `list` with those of their lists in their nodes, as
+    /// they are printed, but in the form the constructors gave them.
+    pub(crate) fn written<'a>(b: &mut Builder<'a>, list: List) -> ArenaVec<'a, Statement<'a>> {
+        let mut body = b.statements_of(list);
+        body.iter_mut().for_each(|stmt| open_lists(b, stmt));
+        body
+    }
+
+    /// Write the lists of `stmt`, and theirs, into the nodes.
+    pub(crate) fn open_lists<'a>(b: &mut Builder<'a>, stmt: &mut Statement<'a>) {
+        fn block<'a>(b: &mut Builder<'a>, stmt: &mut Statement<'a>) {
+            let Statement::BlockStatement(node) = stmt else { panic!("a block") };
+            b.open(node).iter_mut().for_each(|stmt| open_lists(b, stmt));
+        }
+        match stmt {
+            Statement::BlockStatement(_) => block(b, stmt),
+            Statement::LabeledStatement(node) => open_lists(b, &mut node.body),
+            Statement::WhileStatement(node) => block(b, &mut node.body),
+            Statement::ForStatement(node) => block(b, &mut node.body),
+            Statement::ForOfStatement(node) => block(b, &mut node.body),
+            Statement::IfStatement(node) => {
+                let node = &mut **node;
+                block(b, &mut node.consequent);
+                block(b, node.alternate.as_mut().expect("both blocks"));
+            }
+            Statement::SwitchStatement(node) => {
+                for case in &mut node.cases {
+                    b.open_clause(case).iter_mut().for_each(|stmt| open_lists(b, stmt));
+                }
+            }
+            Statement::TryStatement(node) => {
+                let node = &mut **node;
+                let handler = node.handler.as_mut().map(|handler| &mut handler.body);
+                for node in [Some(&mut node.block), handler, node.finalizer.as_mut()].into_iter().flatten() {
+                    b.open(node).iter_mut().for_each(|stmt| open_lists(b, stmt));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// [`Builder::substitute`] in the statement and in those of its lists.
+    pub(crate) fn substitute_below<'a>(b: &mut Builder<'a>, statement: &mut S<'a>, variable: u32, make: &dyn Fn(&mut Builder<'a>) -> J<'a>) -> u32 {
+        let mut replaced = b.substitute(statement, variable, u32::MAX, make);
+        for index in 0..b.bodies(statement) as usize {
+            let (list, mark) = (b.take_body(statement, index), b.stage_mark());
+            for at in 0..list.len() {
+                let mut inner = b.take(list, at);
+                replaced += substitute_below(b, &mut inner, variable, make);
+                b.stage(inner);
+            }
+            let list = b.list(mark);
+            b.set_body_adopting(statement, index, list);
+        }
+        replaced
     }
 
     /// `f(v0, .., v2, ..)`: `uses` references to variable 0 after `pad`
@@ -1445,7 +1497,7 @@ pub(crate) mod statements {
         for which in 0..6 {
             let (mut statement, uses) = shape(&mut b, which, 0);
             let id = statement.stmt.node_id();
-            let replaced = b.substitute(&mut statement, 0, u32::MAX, |b| b.reference(1, 0));
+            let replaced = substitute_below(&mut b, &mut statement, 0, &|b| b.reference(1, 0));
             assert_eq!(replaced, uses, "shape {which}");
             assert_eq!(statement.stmt.node_id(), id);
             let after = text(&mut b, statement, 4);
@@ -1668,7 +1720,7 @@ mod walks {
 /// T6r-c).
 pub(crate) mod replay {
     use super::*;
-    use super::statements::block_len;
+    use super::statements::{block_len, substitute_below};
     use crate::emit::builder_program::Bound;
     use crate::js_ir::ForDirection;
     use crate::lambda::lam_compat::LetKind;
@@ -1842,10 +1894,10 @@ pub(crate) mod replay {
         assert_eq!(b.steps, steps, "a reader counts no step");
     }
 
-    /// The ids of the statements of list `index` of `statement`, read in
-    /// the node.
-    pub(crate) fn listed<'a>(statement: &mut S<'a>, index: usize) -> Vec<usize> {
-        Builder::list_of(&mut statement.stmt, index).iter().map(|stmt| stmt.node_id().index()).collect()
+    /// The ids of the statements of list `index` of `statement`, which stays.
+    pub(crate) fn listed<'a>(b: &Builder<'a>, statement: &S<'a>, index: usize) -> Vec<usize> {
+        let list = b.nested_at(list_at(&statement.stmt, index));
+        (0..list.len()).map(|at| b.statement_at(list, at).stmt.node_id().index()).collect()
     }
 
     /// Take list `index` of `statement`, take each statement of it, list
@@ -1883,54 +1935,50 @@ pub(crate) mod replay {
         for mut statement in [block, conditional, looped, labelled] {
             let (row, id) = (statement.row, statement.stmt.node_id());
             for index in 0..b.bodies(&statement) as usize {
-                let before = listed(&mut statement, index);
+                let before = listed(&b, &statement, index);
                 let steps = b.steps;
                 let ids = walk(&mut b, &mut statement, index);
                 assert_eq!(ids, before, "{:?}: the statements in order", row.kind);
-                assert_eq!(listed(&mut statement, index), before, "{:?}: the list put back", row.kind);
+                assert_eq!(listed(&b, &statement, index), before, "{:?}: the list put back", row.kind);
                 // One step to take the list and one to put it back, and a
-                // step a statement for each of the three moves.
-                assert_eq!(b.steps - steps, 2 + 3 * before.len() as u64);
+                // step a statement for the list `walk` makes.
+                assert_eq!(b.steps - steps, 2 + before.len() as u64);
             }
             assert_eq!((statement.row, statement.stmt.node_id()), (row, id));
         }
     }
 
-    /// A list taken and put back costs one step and one move a statement
-    /// in each direction, ten times as many at ten times the width. Each
-    /// take appends the statements to the pool of lists in flight, which
-    /// is cleared a unit and not before: with room for them there
-    /// (`reserve_statements`) a round allocates nothing outside the
-    /// arena, and nothing in it either (the node keeps its vector).
+    /// A list taken and put back costs two steps at any width: no statement
+    /// is moved, no slot of the pool and nothing in the arena is made.
     #[test]
-    fn a_list_taken_and_put_back_costs_two_steps_a_statement_at_any_width() {
-        let mut steps = Vec::new();
+    fn a_list_taken_and_put_back_costs_two_steps_at_any_width() {
         for width in [1_000usize, 10_000] {
             let allocator = Allocator::default();
             let mut b = Builder::new(&allocator);
             let list = effects(&mut b, width);
             let mut block = b.block(list);
-            let before = b.steps;
-            let list = b.take_body(&mut block, 0);
-            assert_eq!(list.len(), width);
-            assert_eq!(block_len(&block), 0);
-            b.set_body(&mut block, 0, list);
-            steps.push(b.steps - before);
-            assert_eq!(block_len(&block), width);
-            let slots = b.pool.len();
-            assert_eq!(slots, 2 * width, "the list as built and as taken");
-            b.reserve_statements(width, 0);
-            let arena = allocator.used_bytes();
+            let (steps, slots, arena) = (b.steps, b.pool.len(), allocator.used_bytes());
+            assert_eq!(slots, width);
             let allocations = allocation_counter::measure(|| {
-                let list = b.take_body(&mut block, 0);
-                b.set_body(&mut block, 0, list);
+                let taken = b.take_body(&mut block, 0);
+                assert_eq!(taken, list);
+                b.set_body(&mut block, 0, taken);
             });
             assert_eq!(allocations.count_total, 0, "{allocations:?}");
-            assert_eq!(allocator.used_bytes(), arena);
-            assert_eq!(b.pool.len(), slots + width);
+            assert_eq!((b.steps - steps, b.pool.len(), allocator.used_bytes()), (2, slots, arena));
+            assert_eq!(block_len(&b, &block), width);
         }
-        assert_eq!(steps[0], 2 + 2 * 1_000);
-        assert_eq!(steps[1] - 2, 10 * (steps[0] - 2));
+    }
+
+    #[test]
+    #[should_panic(expected = "a statement list that is out")]
+    fn a_list_is_taken_once() {
+        let allocator = Allocator::default();
+        let mut b = Builder::new(&allocator);
+        let list = effects(&mut b, 1);
+        let mut block = b.block(list);
+        b.take_body(&mut block, 0);
+        b.take_body(&mut block, 0);
     }
 
     #[test]
@@ -2535,7 +2583,7 @@ pub(crate) mod replay {
         // A replacement without a flag changes no row.
         let (mut plain, ..) = build(&mut b);
         let rows = b.rows.clone();
-        assert_eq!(b.substitute(&mut plain, 2, 1, |b| b.reference(4, 0)), 1);
+        assert_eq!(substitute_below(&mut b, &mut plain, 2, &|b| b.reference(4, 0)), 1);
         assert_eq!(b.rows[..rows.len()], rows[..]);
         assert!(!plain.row.has(flag::HAS_GLOBAL));
         assert_eq!(found(&mut b, &plain, BOTH, &[]), (vec![], 0));
@@ -2543,7 +2591,7 @@ pub(crate) mod replay {
         // `if`, in the table and in the handle; not the callee, the other
         // argument or the test.
         let (mut statement, [callee, sum, last], call_id, inner_id, test_id) = build(&mut b);
-        assert_eq!(b.substitute(&mut statement, 2, 1, |b| b.reference(8, var::GLOBAL)), 1);
+        assert_eq!(substitute_below(&mut b, &mut statement, 2, &|b| b.reference(8, var::GLOBAL)), 1);
         for id in [sum, call_id, inner_id, statement.stmt.node_id().index()] {
             assert!(b.rows[id].has(flag::HAS_GLOBAL), "row {id}");
         }
@@ -2596,7 +2644,7 @@ pub(crate) mod replay {
         b.stage(replaced);
         let rebuilt = b.list(mark);
         b.set_body_adopting(&mut block, 0, rebuilt);
-        assert_eq!(listed(&mut block, 0), [kept, made]);
+        assert_eq!(listed(&b, &block, 0), [kept, made]);
     }
 
     /// A list the caller changed is put back with its statements in
@@ -2642,9 +2690,9 @@ pub(crate) mod replay {
             } else {
                 b.set_body(&mut block, 0, rebuilt);
             }
-            // One step, and one a statement moved.
-            assert_eq!(b.steps - steps, 1 + 4);
-            assert_eq!(listed(&mut block, 0), expected);
+            // One step, and one a statement whose flags are read.
+            assert_eq!(b.steps - steps, if adopting { 1 + 4 } else { 1 });
+            assert_eq!(listed(&b, &block, 0), expected);
             // Every inherited flag is taken over, each from its one
             // carrier; the plain form takes none.
             assert_eq!(block.row.flags & INHERITED, if adopting { INHERITED } else { 0 });
@@ -2673,7 +2721,7 @@ pub(crate) mod replay {
             let before = b.steps;
             b.set_body_adopting(&mut block, 0, rebuilt);
             steps.push(b.steps - before);
-            assert_eq!(block_len(&block), width);
+            assert_eq!(block_len(&b, &block), width);
         }
         assert!(steps[0] >= 1_000, "{steps:?}");
         assert!(steps[1] <= 11 * steps[0], "{steps:?}");
