@@ -3024,8 +3024,9 @@ fn write_ident_key_parts(
     out.bytes(&bytes);
 }
 
-/// A switch case's key by what its `Display` shows, which the first keys
-/// were written with: an integer, or a constructor by its name alone.
+/// A switch case's key: an integer, or a constructor with its runtime form.
+/// Two types can have constructors of one name and different tags, and OCaml
+/// compares all of `Switch_constructor` (compiler/ml/lambda.ml:388-390).
 fn write_switch_key(out: &mut KeyOut<'_>, key: &crate::lambda::SwitchKey) {
     use crate::types::VariantConstructorCase;
     match key {
@@ -3033,12 +3034,13 @@ fn write_switch_key(out: &mut KeyOut<'_>, key: &crate::lambda::SwitchKey) {
             out.tag(0);
             out.int(i128::from(*value));
         }
-        crate::lambda::SwitchKey::Constructor(case) => {
+        crate::lambda::SwitchKey::Constructor(VariantConstructorCase::Constant(tag)) => {
             out.tag(1);
-            match case {
-                VariantConstructorCase::Constant(tag) => out.str(&tag.name),
-                VariantConstructorCase::Block(block) => out.str(&block.tag().name),
-            }
+            tag.encode(out);
+        }
+        crate::lambda::SwitchKey::Constructor(VariantConstructorCase::Block(block)) => {
+            out.tag(2);
+            block.encode(out);
         }
     }
 }

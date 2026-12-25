@@ -115,3 +115,4 @@ tests/js_output_parity/fixtures/compile_order.res
 tests/js_output_parity/fixtures/reserved_names.res	
 tests/js_output_parity/fixtures/called_function_literal.res	
 tests/js_output_parity/fixtures/equal_cases_with_other_names.res	
+tests/js_output_parity/fixtures/tagged_blocks_of_one_name.res	

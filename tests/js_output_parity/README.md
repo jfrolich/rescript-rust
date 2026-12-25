@@ -190,3 +190,5 @@ Current focused coverage:
   as the action, the guard and the condition of a match.
 - `equal_cases_with_other_names.res`: cases that differ only in the name of a
   variable, which are one case.
+- `tagged_blocks_of_one_name.res`: cases that match on two types whose
+  constructors have the same names and other tags, which are not one case.
