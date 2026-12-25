@@ -205,8 +205,9 @@ def outputs(project, unit):
 
 
 def differing(ours):
-    """The files, by path to content, whose content is another now."""
-    return sorted(path for path, content in ours.items() if path.read_bytes() != content)
+    """The files, by path to content, that are not there or have another content now."""
+    return sorted(path for path, content in ours.items()
+                  if not path.exists() or path.read_bytes() != content)
 
 
 def lines_of(units):
@@ -272,7 +273,10 @@ def main():
         return 0
     failed = changed = False
     if args.corpus is None and args.bsc.exists():
-        # After every build of ours, which removes what the OCaml one leaves.
+        # After every build of ours, which removes what the OCaml one leaves. Ours go
+        # first, so that a file the OCaml build does not write is not compared with itself.
+        for path in javascript:
+            path.unlink()
         for project in (args.runtime, ROOT / "packages/@rescript/belt", ROOT / "tests/tests"):
             subprocess.run([executable, "build-reference", "--bsc", str(args.bsc.resolve()),
                             str(project.resolve())], env=dict(env, RESCRIPT_CHECKER="old"),

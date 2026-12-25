@@ -51,6 +51,8 @@ class CoverageTests(unittest.TestCase):
             self.assertEqual(differing(ours), [])
             files[1].write_bytes(b"2")
             self.assertEqual(differing(ours), files[1:])
+            files[0].unlink()
+            self.assertEqual(differing(ours), files)
 
     def test_reruns_count_once(self):
         self.assertEqual(counts(answers(declined("Open", "a.res", "a.res"))), {"Open": 1})
