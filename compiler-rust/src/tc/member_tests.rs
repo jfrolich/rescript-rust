@@ -5,14 +5,67 @@ use super::decl_oracle::{
     Library, NewSide, Verdict, todays_answer_opened, unit_of, without_positions,
 };
 use super::member_oracle::{AGAIN, Case, Report, generate, library, report, shrink};
+use super::scope::{ARMED_MATCH, ARMED_OPEN, Warning, WarningKind};
 use super::steps;
 use super::unit::{Opens, Unit};
 use super::walk::ErrorKind;
 use super::walk_oracle::{WAYS, Ways, new_values_of, values_of};
+use super::{Declined, Stop};
 use crate::parse_arena::{LocIdx, ParseArena};
 use crate::parser::ast::StructureItem;
 use crate::parser::module;
 use crate::parser::state::Parser;
+
+/// The printed types with a node that is written once and named again (`&4(..)`,
+/// then `@4`) written each time: whether two equal closed types are one node is
+/// free. A type inside itself keeps its name.
+fn unshared(text: &str) -> String {
+    fn read(text: &[u8], at: &mut usize, known: &mut Vec<Option<String>>, out: &mut String) {
+        while let Some(&c) = text.get(*at) {
+            if c == b')' {
+                return;
+            }
+            *at += 1;
+            let start = *at;
+            if c == b'&' || c == b'@' {
+                while text.get(*at).is_some_and(u8::is_ascii_digit) {
+                    *at += 1;
+                }
+            }
+            let digits = std::str::from_utf8(&text[start..*at]).unwrap();
+            let number: Option<usize> = digits.parse().ok();
+            match (c, number) {
+                (b'&', Some(number)) => {
+                    known.resize(known.len().max(number + 1), None);
+                    let mut inside = String::new();
+                    *at += 1;
+                    read(text, at, known, &mut inside);
+                    *at += 1;
+                    out.push_str(&inside);
+                    known[number] = Some(inside);
+                }
+                (b'@', Some(number)) => match known.get(number) {
+                    Some(Some(inside)) => out.push_str(inside),
+                    _ => *out += &format!("@{number}"),
+                },
+                (b'(', _) => {
+                    out.push('(');
+                    read(text, at, known, out);
+                    *at += 1;
+                    out.push(')');
+                }
+                _ => out.push(c as char),
+            }
+        }
+    }
+    let line = |line: &str| {
+        let (mut at, mut out) = (0, String::new());
+        read(line.as_bytes(), &mut at, &mut Vec::new(), &mut out);
+        assert_eq!(at, line.len(), "{line}");
+        out
+    };
+    text.lines().map(line).collect::<Vec<_>>().join("\n")
+}
 
 /// What a checker says of a unit: the types of its values, or its first error;
 /// for the new checker `Err(None)` is a refusal that is not of the walk.
@@ -47,6 +100,23 @@ fn place(arena: &ParseArena, loc: u32) -> String {
         (true, false) => format!("{}:{from}-{to}", start.line),
         (false, _) => format!("{}:{from}-{}:{to}", start.line, end.line),
     }
+}
+
+/// The warnings the walk itself raises, by number and place.
+fn walk_warnings(arena: &ParseArena, warnings: &[Warning]) -> String {
+    let rows = warnings.iter().filter_map(|row| {
+        let number = match row.kind {
+            WarningKind::DeprecatedMember => 3,
+            WarningKind::MissingFields => 9,
+            WarningKind::UselessSpread => 23,
+            WarningKind::WildcardOfConstant => 28,
+            WarningKind::AmbiguousName => 41,
+            WarningKind::PrivateMutation => 111,
+            _ => return None,
+        };
+        Some(format!("{number} {}", place(arena, row.loc)))
+    });
+    rows.collect::<Vec<_>>().join(", ")
 }
 
 /// The word of `member_oracle::KINDS` for an error.
@@ -153,7 +223,11 @@ impl Both {
     /// Both answers when they differ.
     fn differ(&mut self, text: &str, opens: &[String], ways: Ways) -> Option<(Answer, Answer)> {
         let (old, new) = (self.today(text, opens), self.new_answer(text, opens, ways));
-        (old != new).then_some((old, new))
+        let same = match (&old, &new) {
+            (Answer::Values(old), Answer::Values(new)) => unshared(old) == unshared(new),
+            (old, new) => old == new,
+        };
+        (!same).then_some((old, new))
     }
 }
 
@@ -214,6 +288,679 @@ fn a_label_that_is_not_there_comes_before_a_clash() {
         both.new_answer(text, &[], Ways::default()),
         Answer::Refused(expected)
     );
+}
+
+/// Programs written for a rule, with OCaml's answer: accepted, or the place of
+/// its first error. The kind is compared with today's checker.
+#[test]
+fn programs_have_ocamls_answer() {
+    let mut both = Both::new();
+    for (text, expected) in [
+        // The front end makes an `if` of the cases `true` and `false`
+        // (compiler/frontend/bs_builtin_ppx.ml:210-243).
+        ("let f = switch 1 { | true => 1 | false => 2 }", "1:16"),
+        ("let f = switch 1 { | false => 1 | true => 2 }", "1:16"),
+        (
+            "let f = switch 1 { | true if true => 1 | false => 2 }",
+            "1:22-25",
+        ),
+        (
+            "let f = switch true { | false => \"\" | true => 2 }",
+            "1:34-35",
+        ),
+        // The value of an optional polymorphic field is polymorphic under the
+        // `option`, and no value or pattern has such a type.
+        (
+            "type o = {h?: 'b. list<'b>}
+let v = {h: (1, 2)}",
+            "2:13-18",
+        ),
+        (
+            "type o = {h?: 'b. ('b => 'b, int)}
+let v = {h: (x => x, 1)}",
+            "2:13-23",
+        ),
+        (
+            "type o = {h?: 'b. list<'b>}
+let v = o => switch o { | {h: (_, _)} => 1 | _ => 2 }",
+            "2:31-36",
+        ),
+        (
+            "type o = {h?: 'b. ('b, int)}
+let v = o => switch o { | {h: (_, _)} => 1 | _ => 2 }",
+            "2:31-36",
+        ),
+        (
+            "type o = {h?: 'b. list<'b>}
+let v = {h: ?None}",
+            "accepted",
+        ),
+        (
+            "type o = {h?: 'b. list<'b>}
+let v = o => o.h",
+            "accepted",
+        ),
+        // The type of a variable from what a parameter is stays one type (4783-4872).
+        (
+            "let f = x => {let g = () => switch x { | (a, _) => a }; ([g(), 1], [g(), 2])}",
+            "accepted",
+        ),
+        (
+            r#"let f = x => {let g = switch x { | (a, _) => () => a }; ([g(), 1], [g(), ""])}"#,
+            "1:74-75",
+        ),
+        (
+            r#"let f = x => {let g = switch x { | y => () => y }; ([g(), 1], [g(), ""])}"#,
+            "1:69-70",
+        ),
+        (
+            r#"type r<'a> = {v: 'a}
+let f = x => {let g = switch x { | {v} => () => v }; ([g(), 1], [g(), ""])}"#,
+            "2:71-72",
+        ),
+        (
+            r#"let f = x => {let g = switch x { | (a, _) as y => () => (a, y) }; ([g(), (1, (1, 1))], [g(), ("", ("", 1))])}"#,
+            "1:95-96",
+        ),
+        (
+            r#"let f = x => {let g = switch x { | Some(_) as y => () => y | None => () => None }; ([g(), Some(1)], [g(), Some("")])}"#,
+            "1:112-113",
+        ),
+        // Of a generalized value each use is an instance.
+        (
+            r#"let f = () => {let g = switch None { | y => () => y }; ([g(), Some(1)], [g(), Some("")])}"#,
+            "accepted",
+        ),
+        (
+            r#"let f = switch (x => x) { | g => (g(1), g("")) }"#,
+            "accepted",
+        ),
+        (
+            r#"let n = None
+let a = switch n { | Some(1) => 1 | _ => 2 }
+let b = switch n { | Some("") => 1 | _ => 2 }"#,
+            "accepted",
+        ),
+        // Two cases that clash: of a generic value at the whole pattern (4860-4869), else at the part.
+        (
+            r#"let f = () => switch None { | Some(1) => 1 | Some("a") => 2 | _ => 3 }"#,
+            "1:46-54",
+        ),
+        (
+            r#"let f = x => switch x { | Some(1) => 1 | Some("a") => 2 | _ => 3 }"#,
+            "1:47-49",
+        ),
+        (
+            r#"let f = switch (None, None) { | (Some(1), Some("")) => 1 | (Some(""), _) => 2 | _ => 3 }"#,
+            "1:60-72",
+        ),
+        // A polymorphic field in a pattern (1734-1743).
+        (
+            r#"type r = {id: 'a. 'a => 'a}
+let f = x => switch x { | {id} => (id(1), id("")) }"#,
+            "accepted",
+        ),
+        (
+            "type r = {o: 'a. option<'a>}
+let f = x => switch x { | {o: Some(1)} => 1 | _ => 2 }",
+            "2:28",
+        ),
+        (
+            "type r = {o: 'a. option<'a>}
+let f = x => switch x { | {o: None} => 1 | {o: Some(_)} => 2 }",
+            "accepted",
+        ),
+        (
+            "type r = {x?: 'a. 'a => 'a}
+let f = r => switch r { | {x} => x(1) | _ => 0 }",
+            "2:34",
+        ),
+        // One that is built: typed with the field's type, then without it (4342-4359, decision 100).
+        (
+            "type t<'a> = list<'b> constraint 'a = array<'b>
+type r = {f: 'b. t<array<'b>>}
+let mk = () => list{}
+let x = {f: mk()}",
+            "accepted",
+        ),
+        (
+            "type t<'a> = list<'b> constraint 'a = array<'b>
+type r = {f: 'b. t<array<'b>>}
+let mk = () => list{}
+let x = {f: switch 1 { | _ => {let u = mk(); u} }}",
+            "accepted",
+        ),
+        (
+            "type t<'a> = list<'b> constraint 'a = array<'b>
+type r = {f: 'b. t<array<'b>>}
+let mk = () => list{1}
+let x = {f: mk()}",
+            "4:13-16",
+        ),
+        (
+            "type r = {f: 'b. list<'b>}
+let mk = () => list{}
+let x = {f: mk()}",
+            "accepted",
+        ),
+        (
+            "type r = {f: 'b. list<'b>}
+let x = {f: switch 1 { | _ => 1 }}",
+            "2:31",
+        ),
+        (
+            "type r = {id: 'a. 'a => 'a}
+let a = {id: x => x}
+let b = {id: x => {let _ = [x, 1]; x}}",
+            "3:14-37",
+        ),
+        // The arguments of a constructor and a tuple (1306-1329).
+        (
+            "type t = B(int, int) | C((int, int))
+let a = (B((1, 2)), C(1, 2), B(1, 2), C((1, 2)))",
+            "accepted",
+        ),
+        (
+            "type t = B(int, int) | C((int, int))
+let f = x => switch x { | B((a, b)) => (a, b) | C(a, b) => (b, a) }",
+            "accepted",
+        ),
+        (
+            "type t = B(int, int)
+let f = x => switch x { | B(_, _, _) => 2 }",
+            "2:27-36",
+        ),
+        (
+            r#"type t = B(int, int) | C((int, int))
+let a = C(1, "")"#,
+            "2:14-15",
+        ),
+        (
+            "type t = B(int, int) | C((int, int))
+let a = C(1, 2, 3)",
+            "2:10-18",
+        ),
+        (
+            "type t = B(int, int)
+let p = (1, 2)
+let a = B(p)",
+            "3:9-12",
+        ),
+        (
+            "type t = B(int, int)
+let f = x => switch x { | B(_) => 1 }",
+            "accepted",
+        ),
+        // The variables of an or-pattern (1783-1826).
+        (
+            "type t = A(int) | B(int)
+let f = x => switch x { | A(n) | B(_) => 1 }",
+            "2:27-37",
+        ),
+        (
+            "type t = A(int) | B(int)
+let f = x => switch x { | A(_) | B(n) => 1 }",
+            "2:27-37",
+        ),
+        (
+            "type t = A(int) | B(string)
+let f = x => switch x { | A(n) | B(n) => 1 }",
+            "2:27-37",
+        ),
+        (
+            "type t = A(int, int) | B(int, int) | C(int, int)
+let f = x => switch x { | A(a, b) | (B(a, _) | C(b, _)) => 0 }",
+            "2:37-55",
+        ),
+        (
+            "type t = A(int, int) | B(string, string)
+let f = x => switch x { | A(b, a) | B(b, a) => 0 }",
+            "2:27-43",
+        ),
+        (
+            "type t = A(int) | B(int)
+let f = x => switch x { | (n, A(n) | B(n)) => 0 }",
+            "2:33",
+        ),
+        (
+            "let f = x => switch x { | (a, b) | (b, a) => [a, b] }",
+            "accepted",
+        ),
+        (
+            r#"let f = x => switch x { | (1, b) | (b, "") => b | _ => 0 }"#,
+            "1:27-42",
+        ),
+        // `as` (1631-1645): a constructor leaves the parameters it does not mention free.
+        (
+            r#"type t<'a> = A | B('a)
+let f = x => switch x { | A as y => (y, [x, B(1)]) | B(_) => (B(""), []) }"#,
+            "accepted",
+        ),
+        (
+            r#"type t<'a> = A | B('a)
+let f = x => switch x { | B(_) => (B(""), [x, B(1)]) | y => (y, []) }"#,
+            "2:62",
+        ),
+        (
+            r#"type t<'a> = A | C | B('a)
+let f = x => switch x { | (A | C) as y => (y, [x, B(1)]) | _ => (B(""), []) }"#,
+            "accepted",
+        ),
+        (
+            r#"let f = x => switch x { | [] as y => (y, [x, [1]]) | _ => ([""], []) }"#,
+            "1:61-62",
+        ),
+        (
+            r#"type t<'a> = {k: option<'a>, n: int}
+let f = x => switch x { | {k: None} as y => (y, [x, {k: Some(1), n: 1}]) | _ => ({k: Some(""), n: 1}, []) }"#,
+            "accepted",
+        ),
+        (
+            r#"type t<'a> = {k: option<'a>, n: int}
+let f = x => switch x { | {n: 1} as y => (y, [x, {k: Some(1), n: 1}]) | _ => ({k: Some(""), n: 1}, []) }"#,
+            "2:88-89",
+        ),
+        (
+            r#"type t<'a> = {mutable k: option<'a>, n: int}
+let f = x => switch x { | {k: None} as y => (y, [x, {k: Some(1), n: 1}]) | _ => ({k: Some(""), n: 1}, []) }"#,
+            "2:91-92",
+        ),
+        // Constants and intervals.
+        (
+            "let f = x => switch x { | 'a'..'c' | 'x' => 1 | _ => 2 }",
+            "accepted",
+        ),
+        (
+            "let f = x => switch x { | 1 .. 5 => 1 | _ => 2 }",
+            "accepted",
+        ),
+        (
+            r#"let f = x => switch x { | "a" .. "c" => 1 | _ => 2 }"#,
+            "1:27-36",
+        ),
+        (
+            "let f = x => switch x { | 1.5 .. 2.5 => 1 | _ => 2 }",
+            "1:27-36",
+        ),
+        (
+            "let f = x => switch x { | 'c'..'a' => 1 | _ => 2 }",
+            "accepted",
+        ),
+        (
+            "let f = x => switch x { | -1 | 2 => 1 | 99999999999999999999 => 3 | _ => 2 }",
+            "1:41-60",
+        ),
+        (
+            "let f = x => switch x { | 1n => 1 | -1n => 2 | _ => 3 }",
+            "accepted",
+        ),
+        ("let f = x => switch x { | (x, x) => 1 }", "1:31"),
+        ("let f = ((x, x)) => 1", "1:14"),
+        ("let f = (x, (x, y)) => 1", "accepted"),
+        // Records.
+        (
+            "type a = {x: int, y: int}
+let r = {...1, x: 1}",
+            "2:13",
+        ),
+        (
+            r#"type a<'p> = {x: 'p}
+let f = r => ([r, {x: 1}], {...r, x: ""})"#,
+            "accepted",
+        ),
+        (
+            r#"type a<'p> = {x: 'p, y: 'p}
+let f = r => ([r, {x: 1, y: 1}], {...r, x: ""})"#,
+            "2:34-46",
+        ),
+        (
+            "type a = {x: int, y: int}
+type b = {x: int, z: int}
+let f = r => ([r, {x: 1, z: 1}], [{...r, x: 1}, {x: 1, y: 1}])",
+            "3:56",
+        ),
+        (
+            r#"type a = {mutable l: int}
+let f = r => r.l = """#,
+            "2:20-21",
+        ),
+        (
+            "type a = {l: int}
+let f = r => r.l = 1",
+            "2:14-20",
+        ),
+        (
+            "type a = {l: int}
+let f = 1.l",
+            "2:9-11",
+        ),
+        (
+            "type a = {l: int}
+let x = {l: 1}
+let f = x.m",
+            "3:11",
+        ),
+        (
+            "type a = {l: int}
+type b = {m: int}
+let x = {l: 1}
+let f = x.m",
+            "4:11",
+        ),
+        (
+            "type a = {l: int}
+type b = {l: int, m: int}
+let x = {l: 1}
+let f = x.l",
+            "accepted",
+        ),
+        ("let f = {x: 1}", "1:10"),
+        ("let f = {}", "1:9-10"),
+        (
+            r#"type a<'p> = {x: 'p, y: int}
+let r = {x: x => x, y: 1}
+let b = (r.x(1), r.x(""))"#,
+            "accepted",
+        ),
+        (
+            r#"type a<'p> = {mutable x: 'p, y: int}
+let r = {x: x => x, y: 1}
+let b = (r.x(1), r.x(""))"#,
+            "3:22-23",
+        ),
+        (
+            "type a = {x: int, y: int}
+type b = {x: string, z: int}
+let r = {x: 1}",
+            "3:13",
+        ),
+        (
+            r#"type a<'p> = {mutable x?: 'p}
+type w<'p> = {v: a<'p>}
+let r = {v: {}}
+let b = ([r, {v: {x: 1}}], [r, {v: {x: ""}}])"#,
+            "4:40-41",
+        ),
+        (
+            r#"type a<'p> = {x?: 'p}
+type w<'p> = {v: a<'p>}
+let r = {v: {}}
+let b = ([r, {v: {x: 1}}], [r, {v: {x: ""}}])"#,
+            "accepted",
+        ),
+        (
+            "type a = {x: int, y: int}
+let f = ({x, y}) => (y, x)
+let g = f({y: 1, x: 2})",
+            "accepted",
+        ),
+        (
+            "type a = {x: int, y: int}
+let {x, y: z} = {y: 1, x: 2}
+let w = (x, z)",
+            "accepted",
+        ),
+        // Optional fields.
+        (
+            "type a = {x?: int}
+let b = [{x: 1}, {x: ?Some(1)}, {x: ?None}, {}]
+let f = r => r.x
+let g = r => switch r { | {x: 1} => 1 | {x: ?Some(y)} => y | {x: ?None} => 0 | _ => 2 }",
+            "accepted",
+        ),
+        (
+            "type a = {x?: option<int>}
+let b = [{x: 1}]",
+            "2:14",
+        ),
+        (
+            "type a = {x?: option<int>}
+let b = [{x: Some(1)}, {x: ?Some(None)}]",
+            "accepted",
+        ),
+        (
+            "type option<'a> = Mine('a)
+type a = {x?: int}
+let b = {x: ?Mine(1)}",
+            "accepted",
+        ),
+        (
+            "type option<'a> = Mine('a)
+type a = {x?: int}
+let b = {x: 1}",
+            "nowhere",
+        ),
+        // A `let` pattern (5052-5137).
+        (
+            r#"let (a, b) = (x => x, 1)
+let c = (a(1), a(""))"#,
+            "accepted",
+        ),
+        (
+            r#"let (a, b) = (x => x)((x => x, 1))
+let c = (a(1), a(""))"#,
+            "2:18-19",
+        ),
+        ("let (a, a) = (1, 2)", "1:9"),
+        ("let (a, b) = 1", "1:14"),
+        ("let {contents: a} = 1", "1:6-13"),
+        (r#"let (a, b) as c = (1, "")"#, "accepted"),
+        (r#"let _ = [Some(1), Some("")]"#, "1:24-25"),
+        ("let (Some(a) | None as a) = Some(1)", "1:34"),
+    ] {
+        // Today's checker accepts these three: a pattern with `as` frees a
+        // parameter it must keep (compiler/ml/typecore.ml:598), and an
+        // `option` of the unit is taken for the predefined one.
+        let accepts = text.contains("{n: 1} as y")
+            || text.contains("mutable k: option<'a>")
+            || text.starts_with("type option<") && text.ends_with("{x: 1}");
+        let today = both.today(text, &[]);
+        for ways in WAYS {
+            let new = both.new_answer(text, &[], ways);
+            let place = match &new {
+                Answer::Values(_) => "accepted",
+                Answer::Refused(report) if report.place.is_empty() => "nowhere",
+                Answer::Refused(report) => &report.place,
+                other => panic!("{text}: {other:?}"),
+            };
+            assert_eq!(place, expected, "{text} {ways:?}");
+            assert!(
+                accepts || new == today,
+                "{text} {ways:?}\n{new:?}\n{today:?}"
+            );
+        }
+    }
+}
+
+/// The warnings of the walk, by number and place, in OCaml's order. 26 and 27 of
+/// these programs are not compared, nor is 52, which is of exceptions.
+#[test]
+fn warnings_are_ocamls() {
+    let library = Library::new(&[(
+        "Priv",
+        "type t = private {mutable x: int, y: int}\ntype v = | @deprecated(\"no\") A | B(int)\ntype a = P1 | P2\ntype b = a = P1 | P2\ntype c = Z\ntype d = Z",
+    )]);
+    let mut side = library.worker();
+    for (text, expected) in [
+        (
+            "type a = {x: int, y: int, z?: int}
+let f = r => switch r { | {x: 1} => 1 | {y: 1, _} => 2 | {x, y} => x }",
+            "9 2:27-32, 9 2:58-63",
+        ),
+        (
+            "type a = {x: int, y: int}
+let f = r => [{...r, x: 1, y: 2}, {...r, x: 1}]",
+            "23 2:15-32",
+        ),
+        (
+            "type t = A | B(int, int)
+let f = x => switch x { | A(_) => 1 | B(_) => 2 }",
+            "28 2:29",
+        ),
+        (
+            "type a = A | B
+type b = A | C
+let f = A",
+            "41 3:9",
+        ),
+        (
+            "type a = {x: int, y: int}
+type b = {x: int, y: int}
+let f = {x: 1, y: 2}",
+            "41 3:9-20",
+        ),
+        (
+            "type a = {x: int}
+type b = {x: int}
+let f = r => r.x",
+            "41 3:16",
+        ),
+        (
+            "type a = {x: int, y: int}
+type b = {x: int, y: int}
+type c = {x: int, y: int}
+let f = r => switch r { | {x, y} => [x, y] }",
+            "41 4:27-32",
+        ),
+        (
+            "type a = A | B
+type b = A | C
+let f = x => switch x { | A => 1 | _ => 2 }",
+            "41 3:27",
+        ),
+        (
+            "let f = Priv.P1
+let g = Priv.Z",
+            "41 2:9-14",
+        ),
+        (
+            r#"type t = | @deprecated("no") A | @deprecated("not me") B(int) | C
+let f = x => switch x { | A => B(1) | y => y }
+let g = [A, C]"#,
+            "3 2:27, 3 2:32-35, 3 3:10",
+        ),
+        (
+            r#"type t = {@deprecated("no") x: int, y: int}
+let f = r => switch r { | {x, y} => r.x }
+let g = {x: 1, y: 2}"#,
+            "",
+        ),
+        ("let f = r => {let _ = r.Priv.x; r.x = 1}", "111 1:35"),
+        (
+            "let f = [Priv.A, Priv.B(1)]
+let g = x => switch x { | Priv.A => 1 | Priv.B(_) => 2 }
+let h = r => switch r { | {Priv.x: 1} => 1 | {Priv.x: _, y: _} => 2 }",
+            "3 1:10-15, 3 2:27-32, 9 3:27-37",
+        ),
+        (
+            r#"type t = {@deprecated("no") x: int, y: int}
+type c = | @deprecated("no") A | B
+let f = r => switch r { | (({x: 1}, _) | (_, A)) as z => [z] | _ => [] }"#,
+            "9 3:29-34, 3 3:46",
+        ),
+        (
+            "type a = {x: int}
+type b = {x: int}
+let r = {x: 1}
+let f = [r.x]",
+            "41 3:9-14",
+        ),
+        (
+            "type a = {x: int, y: int}
+type b = {x: int, y: int}
+type c = {x: int, z: int}
+let f = {x: 1, y: 2}
+let g = {x: 1, z: 2}
+let h = r => switch r { | {y: 1} => 1 | _ => 2 }",
+            "41 4:9-20, 41 6:27-32, 9 6:27-32",
+        ),
+        (
+            "type t = A | B(int, int)
+let f = x => switch x { | (A(_), A(_)) => 1 | (B(_), _) => 2 | _ => 3 }",
+            "28 2:30, 28 2:36",
+        ),
+        (
+            "type t<'a> = list<'b> constraint 'a = array<'b>
+type r = {f: 'b. t<array<'b>>}
+type a = {x: int}
+type b = {x: int}
+let mk = _ => list{}
+let v = {f: switch {x: 1} { | {x: 1} as z => mk(z) | {x: _} => mk({x: 2}) }}",
+            "41 6:20-25, 41 6:67-72, 41 6:20-25, 41 6:67-72",
+        ),
+        // The first time the outer record gives `y`, or the inner parameter, its
+        // type; the second time it does not, and the inner value must be typed again.
+        (
+            "type t<'a> = list<'b> constraint 'a = array<'b>
+type r = {f: 'b. t<array<'b>>}
+type b = {x: int}
+type a = {x: int}
+type p<'k> = {h: 'b. ('k, t<array<'b>>)}
+type q = {g: 'b. (a, r, t<array<'b>>)}
+type s = {i: 'b. (p<a>, t<array<'b>>)}
+let mk = _ => list{}
+let v = y => {g: (y, {f: mk(y.x)}, mk(1))}",
+            "41 9:31, 41 9:31",
+        ),
+        (
+            "type t<'a> = list<'b> constraint 'a = array<'b>
+type r = {f: 'b. t<array<'b>>}
+type b = {x: int}
+type a = {x: int}
+type p<'k> = {h: 'b. ('k, t<array<'b>>)}
+type q = {g: 'b. (a, r, t<array<'b>>)}
+type s = {i: 'b. (p<a>, t<array<'b>>)}
+let mk = _ => list{}
+let v = {i: ({h: ({x: 1}, mk(1))}, mk(1))}",
+            "41 9:19-24, 41 9:19-24, 41 9:19-24",
+        ),
+        (
+            "type t<'a> = list<'b> constraint 'a = array<'b>
+type r = {f: 'b. t<array<'b>>}
+type b = {x: int}
+type a = {x: int}
+type p<'k> = {h: 'b. ('k, t<array<'b>>)}
+type q = {g: 'b. (a, r, t<array<'b>>)}
+type s = {i: 'b. (p<a>, t<array<'b>>)}
+let mk = _ => list{}
+let v = y => {g: (y, {f: mk((y.x, {f: mk(1)}))}, mk(1))}",
+            "41 9:32, 41 9:32",
+        ),
+        (
+            "type t<'a> = list<'b> constraint 'a = array<'b>
+type r = {f: 'b. t<array<'b>>}
+type b = {x: int}
+type a = {x: int}
+type p<'k> = {h: 'b. ('k, t<array<'b>>)}
+type q = {g: 'b. (a, r, t<array<'b>>)}
+type s = {i: 'b. (p<a>, t<array<'b>>)}
+let mk = _ => list{}
+let v = y => {g: (y, {f: mk((y.x, {f: list{}}))}, mk(1))}",
+            "41 9:32, 41 9:32",
+        ),
+        (
+            "type t<'a> = list<'b> constraint 'a = array<'b>
+type r = {f: 'b. t<array<'b>>}
+type b = {x: int}
+type a = {x: int}
+type p<'k> = {h: 'b. ('k, t<array<'b>>)}
+type q = {g: 'b. (a, r, t<array<'b>>)}
+type s = {i: 'b. (p<a>, t<array<'b>>)}
+let mk = _ => list{}
+let v = y => {g: (y, {let z = y; {f: mk(z.x)}}, mk(1))}",
+            "41 9:43, 41 9:43",
+        ),
+    ] {
+        let (arena, structure) = parse(text).expect("a program");
+        side.worker.decls.uses.warn_ambiguous = true;
+        let result = side
+            .worker
+            .walk(&unit_of(&arena, &structure), &mut side.units);
+        assert!(result.is_ok(), "{result:?} {text}");
+        let rows = walk_warnings(&arena, &side.worker.scopes.warnings);
+        side.worker.reset();
+        assert_eq!(rows, expected, "{text}");
+    }
 }
 
 /// Every seed alike by today's checker and by the new one: the verdict, the
@@ -352,7 +1099,6 @@ fn linear(shape: &str, big: fn(usize) -> String, make: fn(usize) -> String, per_
                 let (arena, structure) = parse(&make(n)).expect("a program");
                 let walk = move || {
                     let mut side = library.worker();
-                    side.worker.w.assume_total = true;
                     let steps = steps::scope(|| {
                         let unit = unit_of(&arena, &structure);
                         let result = side.worker.walk(&unit, &mut side.units);
@@ -408,7 +1154,7 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("| A{at}(y) => y"), " ")
             )
         },
-        52,
+        100,
     );
     linear(
         "n cases of another unit's type",
@@ -419,7 +1165,7 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("| Big.A{at}(y) => y"), " ")
             )
         },
-        48,
+        96,
     );
     linear(
         "n constructors built of another unit's type",
@@ -439,7 +1185,7 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("r.f{}", n - 1 - at), ", ")
             )
         },
-        113,
+        127,
     );
     linear(
         "n fields of another unit's type built, matched and read",
@@ -452,7 +1198,7 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("r.f{}", n - 1 - at), ", ")
             )
         },
-        125,
+        139,
     );
     linear(
         "n types with one label, each used by its known type",
@@ -468,7 +1214,7 @@ fn what_is_written_is_linear() {
                 "\n",
             )
         },
-        110,
+        112,
     );
     linear(
         "a pattern n deep",
@@ -480,7 +1226,7 @@ fn what_is_written_is_linear() {
                 "]))".repeat(n)
             )
         },
-        33,
+        81,
     );
     linear(
         "an expression n deep",
@@ -497,7 +1243,7 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("({at}, y)"), " | ")
             )
         },
-        15,
+        67,
     );
     linear(
         "n variables on both sides of an or-pattern",
@@ -506,7 +1252,7 @@ fn what_is_written_is_linear() {
             let part = format!("[{}]", join(n, |at| format!("x{at}"), ", "));
             format!("let f = x => switch x {{ | {part} | {part} => 1 }}")
         },
-        7,
+        22,
     );
     linear(
         "n names for one pattern",
@@ -532,4 +1278,252 @@ fn what_is_written_is_linear() {
         },
         9,
     );
+}
+
+// ---------------------------------------------------------------------------
+// Polymorphic fields in polymorphic fields.
+// ---------------------------------------------------------------------------
+
+const NEST: &str = "type t<'a> = list<'b> constraint 'a = array<'b>
+type r = {f: 'b. t<array<'b>>}
+type q<'k> = {g: 'b. t<array<'b>>, k: 'k}
+type o = {h?: 'b. t<array<'b>>}
+type e = {i: 'b. 'b => 'b}
+type a = {x: int, w: int}
+type b = {x: int, w: int}
+let mk = _ => list{}
+let bad = _ => list{1}
+let id = x => x
+";
+
+/// A nest of at most `depth` fields; `inside` a function whose parameter is `y`.
+struct Nest {
+    state: u64,
+    inside: bool,
+    faults: bool,
+}
+
+impl Nest {
+    fn below(&mut self, n: u64) -> u64 {
+        self.state ^= self.state << 13;
+        self.state ^= self.state >> 7;
+        self.state ^= self.state << 17;
+        (self.state >> 11) % n
+    }
+
+    fn record(&mut self, depth: usize) -> String {
+        let value = self.value(depth);
+        match self.below(9) {
+            0..=4 => format!("{{f: {value}}}"),
+            5 => format!("{{g: {value}, k: {}}}", self.any(0)),
+            6 => format!("{{k: {}, g: {value}}}", self.any(depth / 2)),
+            7 => format!("{{h: {value}}}"),
+            _ => format!("{{h: ?Some({value})}}"),
+        }
+    }
+
+    /// A list, of any element when nothing is wrong.
+    fn value(&mut self, depth: usize) -> String {
+        let below = self.any(depth);
+        match self.below(if self.faults { 14 } else { 10 }) {
+            0..=4 => format!("mk({below})"),
+            5 => format!("switch 1 {{ | _ => mk({below}) }}"),
+            6 => format!("{{let u = {below}; mk(u)}}"),
+            7 => format!("{{let u = 1; mk({below})}}"),
+            8 => format!("({{f: mk({below})}}).f"),
+            9 => format!("id(mk({below}))"),
+            10 => format!("bad({below})"),
+            11 if self.inside => "y".to_string(),
+            12 => format!("switch y {{ | {{x: 1}} => mk({below}) | _ => list{{}} }}"),
+            _ => below,
+        }
+    }
+
+    fn any(&mut self, depth: usize) -> String {
+        match self.below(if depth == 0 { 5 } else { 12 }) {
+            0 => "1".to_string(),
+            1 => "{x: 1, w: 2}".to_string(),
+            2 if self.inside => "y".to_string(),
+            2 => "\"\"".to_string(),
+            3 => "switch {x: 1, w: 1} { | {x: 1} => 1 | {w: _} as z => z.w }".to_string(),
+            4 => "{let v = 1; 2}".to_string(),
+            5 => format!("({}, {})", self.any(depth / 2), self.record(depth - 1)),
+            6 => "{i: x => x}".to_string(),
+            _ => self.record(depth - 1),
+        }
+    }
+
+    fn unit(seed: u64, depth: usize) -> String {
+        let mut nest = Nest {
+            state: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1,
+            inside: false,
+            faults: seed.is_multiple_of(3),
+        };
+        nest.below(2);
+        nest.inside = nest.below(2) == 0;
+        let record = nest.record(depth);
+        match nest.inside {
+            true => format!("{NEST}let v = y => {record}\nlet w = v(list{{}})"),
+            false => format!("{NEST}let v = {record}"),
+        }
+    }
+}
+
+/// As [`generated_units_agree`]: fields up to five deep, whose first attempts fail
+/// each time they are made.
+#[test]
+fn nested_polymorphic_fields_agree() {
+    let mut both = Both::new();
+    let count: u64 = std::env::var("TC_NESTS").map_or(1_500, |count| count.parse().unwrap());
+    let (mut accepted, mut differ) = (0, 0);
+    for seed in 0..count {
+        let text = Nest::unit(seed, 1 + seed as usize % 5);
+        for ways in WAYS {
+            if let Some(answers) = both.differ(&text, &[], ways) {
+                differ += 1;
+                if differ <= 5 {
+                    println!("---- seed {seed} {ways:?}\n{text}\n{answers:?}");
+                }
+                break;
+            }
+        }
+        accepted += u64::from(matches!(both.today(&text, &[]), Answer::Values(_)));
+    }
+    println!("{accepted} of {count} accepted, {differ} differ");
+    assert_eq!(differ, 0);
+    assert!(
+        accepted * 3 > count && accepted * 10 < count * 9,
+        "{accepted}"
+    );
+}
+
+/// What a first attempt that is not made again would have reported is there: the
+/// warnings, and what waits for the end of the unit, in the same order as when
+/// each attempt is made.
+#[test]
+fn what_is_not_typed_again_is_reported_again() {
+    let mut side = Library::new(&[]).worker();
+    let (mut fewer, mut entries) = (0, 0);
+    for seed in 0..1_500 {
+        let text = Nest::unit(seed, 1 + seed as usize % 5);
+        let (arena, structure) = parse(&text).expect("a program");
+        let [again, once] = [true, false].map(|again| {
+            side.worker.w.always_again = again;
+            side.worker.decls.uses.warn_ambiguous = true;
+            let mut answer = Ok(());
+            let steps = steps::scope(|| {
+                answer = side
+                    .worker
+                    .walk(&unit_of(&arena, &structure), &mut side.units);
+            });
+            let scopes = &side.worker.scopes;
+            let armed: Vec<(u32, u32)> = scopes
+                .armed
+                .iter()
+                .map(|&entry| match entry & (ARMED_OPEN | ARMED_MATCH) {
+                    0 => (0, scopes.binders.loc[entry as usize]),
+                    ARMED_OPEN => (1, scopes.opens[(entry & !ARMED_OPEN) as usize].loc),
+                    _ => (2, 0),
+                })
+                .collect();
+            let warnings = walk_warnings(&arena, &scopes.warnings);
+            let error = side.worker.w.error.take();
+            side.worker.reset();
+            (steps, (answer, error, warnings, armed))
+        });
+        fewer += u32::from(once.0 < again.0);
+        entries += once.1.3.len();
+        assert_eq!(once.1, again.1, "{text}");
+    }
+    side.worker.w.always_again = false;
+    println!("{fewer} units in fewer steps, {entries} entries");
+    assert!(fewer > 150, "{fewer}");
+}
+
+/// The nests with the new checker's answer and warnings, for a run of OCaml.
+#[test]
+#[ignore = "writes files for a run of OCaml"]
+fn write_nests_for_ocaml() {
+    let directory = std::env::var("TC_UNITS").expect("TC_UNITS names a directory");
+    let count: u64 = std::env::var("TC_COUNT").map_or(5_000, |count| count.parse().unwrap());
+    let mut both = Both::new();
+    let mut list = String::new();
+    for seed in 0..count {
+        let text = Nest::unit(seed, 1 + seed as usize % 7);
+        let path = std::path::Path::new(&directory).join(format!("N{seed}.res"));
+        std::fs::write(path, &text).unwrap();
+        let (arena, structure) = parse(&text).expect("a program");
+        let worker = &mut both.side.worker;
+        worker.decls.uses.warn_ambiguous = true;
+        let result = worker.walk(&unit_of(&arena, &structure), &mut both.side.units);
+        let word = match result {
+            Ok(()) => "accepted".to_string(),
+            Err(Stop::Declined(reason)) => format!("{reason:?}"),
+            Err(Stop::Error) => match worker.w.error.take() {
+                Some(error) => format!("{} {}", word(error.kind), place(&arena, error.loc)),
+                None => "no error".to_string(),
+            },
+        };
+        let rows = walk_warnings(&arena, &worker.scopes.warnings);
+        worker.reset();
+        list += &format!("N{seed}|{word}|{rows}\n");
+    }
+    std::fs::write(std::path::Path::new(&directory).join("nests.txt"), list).unwrap();
+}
+
+/// A nest is typed in steps linear in what it is, times its depth: OCaml doubles
+/// them a level. So too for one that must be typed again: it declines.
+#[test]
+fn a_nest_is_not_typed_twice_a_level() {
+    let nest = |depth: usize, last: &str| {
+        let open = "{f: mk(".repeat(depth);
+        format!("{open}{last}{}", ")}".repeat(depth))
+    };
+    let steps_of = |text: &str| {
+        let mut side = Library::new(&[]).worker();
+        let (arena, structure) = parse(text).expect("a program");
+        let mut answer = Ok(());
+        let steps = steps::scope(|| {
+            answer = side
+                .worker
+                .walk(&unit_of(&arena, &structure), &mut side.units);
+        });
+        (steps, answer)
+    };
+    for (shape, make) in [
+        (
+            "alone",
+            Box::new(|depth| format!("{NEST}let v = {}", nest(depth, "1")))
+                as Box<dyn Fn(usize) -> String>,
+        ),
+        (
+            "wide",
+            Box::new(|depth| {
+                let nests = join(20, |_| nest(depth, "1"), ", ");
+                format!("{NEST}let v = [{nests}]")
+            }),
+        ),
+    ] {
+        let [five, ten, fifteen] = [5, 10, 15].map(|depth| {
+            let (steps, answer) = steps_of(&make(depth));
+            assert_eq!(answer, Ok(()), "{shape} {depth}");
+            steps
+        });
+        println!("{shape}: {five} steps at 5, {ten} at 10, {fifteen} at 15");
+        // Each value is typed twice for each field around it.
+        assert!(ten <= 5 * five && fifteen <= 3 * ten, "{shape}");
+    }
+    // A use of the parameter beside a nest does not make the nest typed again.
+    let beside = |depth| format!("{NEST}let v = y => {{f: mk((y, {}))}}", nest(depth, "1"));
+    let (steps, answer) = steps_of(&beside(15));
+    println!("beside a parameter: {steps} steps at 15");
+    assert_eq!(answer, Ok(()));
+    assert!(steps < 20_000, "{steps}");
+    // What uses the parameter is typed again: five deep it is, fifteen declines.
+    let outer = |depth| format!("{NEST}let v = y => {}", nest(depth, "y"));
+    assert_eq!(steps_of(&outer(5)).1, Ok(()));
+    let (steps, answer) = steps_of(&outer(15));
+    println!("declined after {steps} steps");
+    assert_eq!(answer, Err(Stop::Declined(Declined::RepeatedField)));
+    assert!(steps < 100_000, "{steps}");
 }

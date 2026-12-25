@@ -1109,7 +1109,7 @@ mod tests {
     use crate::lambda::arena::{Lam, LamArena, SwitchSpec};
     use crate::lambda::lam_compat::LetKind;
     use crate::lambda::lam_primitive::Mutable;
-    use crate::lambda::{ApInfo, ApplyStatus, FunctionAttribute, LamLoc};
+    use crate::lambda::{ApInfo, FunctionAttribute, LamLoc};
 
     fn id(name: &str, stamp: i32) -> Ident {
         Ident::new(name, stamp, IdentFlags::NONE)
@@ -1159,7 +1159,6 @@ mod tests {
             &[unit],
             ApInfo {
                 loc: LamLoc::NONE,
-                status: ApplyStatus::Uncurry,
             },
         )
     }
@@ -1708,7 +1707,6 @@ mod tests {
     fn apply_node(a: &mut LamArena, smart: bool, func: Lam, args: &[Lam]) -> Lam {
         let info = ApInfo {
             loc: LamLoc::NONE,
-            status: ApplyStatus::Uncurry,
         };
         if smart {
             a.apply(func, args, info)
@@ -1849,7 +1847,7 @@ mod cost_tests {
     use crate::lambda::arena::{Lam, LamArena};
     use crate::lambda::lam_compat::LetKind;
     use crate::lambda::lam_primitive::Mutable;
-    use crate::lambda::{ApInfo, ApplyStatus, FunctionAttribute, LamLoc, SwitchDispatch};
+    use crate::lambda::{ApInfo, FunctionAttribute, LamLoc, SwitchDispatch};
 
     const N: u64 = 10_000;
 
@@ -2077,7 +2075,6 @@ mod cost_tests {
             let args = [a.const_(C::int(1)), a.const_(C::int(2))];
             let info = ApInfo {
                 loc: LamLoc::NONE,
-                status: ApplyStatus::Uncurry,
             };
             let value = a.apply_raw(f, &args, info);
             let r = id("r", 3);

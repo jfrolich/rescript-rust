@@ -184,7 +184,7 @@ mod tests {
     #[test]
     fn exception_region_interactions() {
         use crate::lambda::lam_primitive::Primitive;
-        use crate::lambda::{ApInfo, ApplyStatus, LamLoc};
+        use crate::lambda::{ApInfo, LamLoc};
         for shape in 0..10 {
             let mut a = LamArena::new();
             let one = a.const_(Constant::Int {
@@ -211,7 +211,6 @@ mod tests {
                         f,
                         &[one],
                         ApInfo {
-                            status: ApplyStatus::Na,
                             loc: LamLoc::NONE,
                         },
                     );
@@ -219,7 +218,6 @@ mod tests {
                         f,
                         &[earlier, caught],
                         ApInfo {
-                            status: ApplyStatus::Na,
                             loc: LamLoc::NONE,
                         },
                     )

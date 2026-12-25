@@ -196,3 +196,7 @@ Current focused coverage:
   arguments of a function that is inlined.
 - `exceptions_with_other_records.res`: a match on exceptions whose inline
   records have different numbers of labels.
+- `float_sums.res`: integer literals in sums of floats, folded as OCaml does.
+- `call_arity/`: calls with more or fewer arguments than the callee takes, which
+  only a cast can make, functions and functors that make one call, functors
+  applied in steps, and the arities of a recursive group that another module reads.

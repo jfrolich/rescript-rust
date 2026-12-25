@@ -7538,6 +7538,34 @@ pub fn lookup_module_type_by_lid(
                         pers.force_lazy_signature_rename(mod_name, ctx);
                     }
                 }
+                if matches!(md.md_type, DeclMty::MtyFunctor { .. })
+                    && let Ok((path, _)) = env.find_module_with_path(mod_name)
+                    && let PathView::Pdot(opened, _, _) = path.view()
+                {
+                    // An opened functor. `Env.find_module` reads it from the
+                    // components of the opened module, whose names have that
+                    // module's path (`prefix_idents`, env.ml:865-882,
+                    // 1530-1552); the declaration the open holds names its
+                    // siblings by the identifiers of their unit. Cost: one
+                    // component lookup each time such a functor is named.
+                    let placed = crate::types::typecore::with_resolved_module_components_for_path(
+                        opened,
+                        env,
+                        pers_env,
+                        ctx,
+                        |components| components.lookup_qualified_module_shared(mod_name, ctx),
+                    );
+                    if let Some(Some((_, _, placed))) = placed {
+                        return Some(placed.md_type.clone());
+                    }
+                    // The path comes from the open, which holds what these
+                    // components do.
+                    debug_assert!(
+                        false,
+                        "{} was opened with a functor {mod_name} it does not have",
+                        opened.name()
+                    );
+                }
                 return Some(md.md_type.clone());
             }
             if let Some(pers) = pers_env.as_mut() {

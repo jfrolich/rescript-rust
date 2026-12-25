@@ -150,12 +150,12 @@ mod tests {
     fn frame_size() {
         assert_eq!(std::mem::size_of::<Frame>(), 16);
         assert_eq!(std::mem::size_of::<super::super::call::Call>(), 4);
-        assert_eq!(std::mem::size_of::<super::super::call::Plan>(), 40);
+        assert_eq!(std::mem::size_of::<super::super::call::Plan>(), 32);
     }
 
     #[test]
     fn self_tail_calls_sequence_condition_and_argument_counts() {
-        use crate::lambda::{arena::LamArena, ApInfo, ApplyStatus, FunctionAttribute, LamLoc};
+        use crate::lambda::{arena::LamArena, ApInfo, FunctionAttribute, LamLoc};
         use crate::lambda::lam_constant::Constant;
         use crate::ident::IdentFlags;
         for shape in 0..3 {
@@ -166,7 +166,7 @@ mod tests {
                 let y = Ident::new("y", 3, IdentFlags::NONE);
                 let callee = a.var(f);
                 let args: Vec<_> = (0..argc).map(|i| if i == 0 { a.var(y) } else { a.var(x) }).collect();
-                let call = a.apply_raw(callee, &args, ApInfo { status: ApplyStatus::InferFull, loc: LamLoc::NONE });
+                let call = a.apply_raw(callee, &args, ApInfo { loc: LamLoc::NONE });
                 let body = match shape {
                     0 => call,
                     1 => { let head = a.const_(Constant::JsNull); a.seq_raw(head, call) },
@@ -260,7 +260,7 @@ mod tests {
     }
     fn call(a: &mut crate::lambda::arena::LamArena, f: Ident, args: &[crate::lambda::arena::Lam]) -> crate::lambda::arena::Lam {
         let f = a.var(f);
-        a.apply_raw(f, args, crate::lambda::ApInfo { status: crate::lambda::ApplyStatus::InferFull, loc: crate::lambda::LamLoc::NONE })
+        a.apply_raw(f, args, crate::lambda::ApInfo { loc: crate::lambda::LamLoc::NONE })
     }
     fn wrap(a: &mut crate::lambda::arena::LamArena, f: Ident, params: &[Ident], body: crate::lambda::arena::Lam) -> crate::lambda::arena::Lam {
         let function = a.function_(params.len() as i32, params, body, Default::default(), crate::lambda::LamLoc::NONE);

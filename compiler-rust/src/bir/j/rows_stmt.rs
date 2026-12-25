@@ -75,6 +75,10 @@
 //! | `literal_body` | T6r | the pool list of the `SBlock` that is the `body` of the `JFun` `Bir::func_owners[header]` names; one step |
 //! | `set_literal_body` | T6r | that block written again over the pool list given, as `set_body`; one step |
 //! | `below` | T6r | a walk on `Rows::work`, above what it holds, of the children of the statement that are no statements and of everything below them: a `JFun` is given by its header and not entered, a `Var` of a variable with `VarFlags::JS_GLOBAL` is given and, when `visit` says so, `Bir::qualify_global`ed; every other node has its children pushed, the last first; every node is read, whatever `want` is |
+//! | `literal` | T6v | `Bir::func_owners[header]` |
+//! | `references_in` | T6v | a walk on `Rows::work`, above what it holds, of the statement and everything below it but the block of a `JFun` |
+//! | `imports` | T6v | a walk on `Rows::work`, above what it holds, of the statement and everything below it, the last child pushed first: a `JQualified` and a `JOptional` with `aux` 0 are given; it stops when `visit` says so |
+//! | `complete` | T6v | `Bir::finish_bulk` |
 //! | `reserve_below` | T6r | `Rows::work` gets room for one entry per node of the arena above what it holds: at most one allocation |
 //! | `declarations` | T6r | a walk on `Rows::work`, above what it holds, of the entries of the pool list and of the `statements` of every `SBlock` among them, to any depth: an `SDecl` or an `SRest` is given to `visit`, an `SBlock` has its entries pushed, the last first (an entry whose parent is not the block, a hole, is not); every other statement is read and left |
 //! | `own` | T6u | `Bir::detach` of the row when it has a parent: the link to its block is cut and its use weight pinned; nothing for a row without a parent; no step |
@@ -91,8 +95,8 @@
 //! runs count what they release and take). A reader counts nothing.
 use super::rows::{E, Rows, declared_literal, is_assignment_target, kind_of};
 use super::{norm, plain};
-use crate::bir::lower::js::{Js, Pools};
-use crate::bir::lower::js_stmt::{Below, IfHead, JsStmt, Range, Runs};
+use crate::bir::lower::js::{Found, Js, Pools};
+use crate::bir::lower::js_stmt::{Below, IfHead, Import, JsStmt, Range, Runs};
 use crate::bir::lower::splice::{Argument, Substitution, truth};
 use crate::bir::{FuncId, ListId, NodeFlags, NodeId, StrId, SwitchId, VarId, View};
 use crate::lambda::LamLoc;
@@ -528,6 +532,52 @@ impl JsStmt for Rows {
         }
         self.work = work;
         read
+    }
+    #[inline]
+    fn literal(&self, a: &Pools, header: FuncId) -> Option<u32> {
+        a.func_owners.get(header.index()).copied().flatten().map(|literal| literal.0)
+    }
+    fn references_in(&mut self, a: &Pools, s: &S, mut visit: impl FnMut(Found)) -> u32 {
+        // As `below`: the reads go above what the stack holds.
+        let base = self.work.len();
+        self.work.push(s.0);
+        let mut read = 0;
+        while self.work.len() > base {
+            let node = self.work.pop().expect("a pending node");
+            read += 1;
+            match a.view(node) {
+                View::Var { var } => visit(Found::Var { var, id: node.0 }),
+                View::JQualified { module, .. } => visit(Found::Module { module, id: node.0 }),
+                View::JFun { header, .. } => visit(Found::Function(header)),
+                view => view.children_into(&mut self.work),
+            }
+        }
+        read
+    }
+    fn imports(&mut self, a: &Pools, s: &S, mut visit: impl FnMut(Import) -> bool) -> u32 {
+        // As `below`: the reads go above what the stack holds.
+        let base = self.work.len();
+        self.work.push(s.0);
+        let mut read = 0;
+        while self.work.len() > base {
+            let node = self.work.pop().expect("a pending node");
+            read += 1;
+            let view = a.view(node);
+            let found = match view {
+                View::JQualified { module, .. } => Some(Import::Module(module)),
+                View::JOptional { .. } if a.node(node).aux() == 0 => Some(Import::Option),
+                _ => None,
+            };
+            if found.is_some_and(&mut visit) {
+                break;
+            }
+            self.work.extend((0..view.child_count()).rev().map(|at| view.child_at(at)));
+        }
+        self.work.truncate(base);
+        read
+    }
+    fn complete(&mut self, a: &mut Pools, root: &S) {
+        a.finish_bulk(root.0);
     }
     fn reserve_below(&mut self, a: &Pools) {
         // Above what the stack holds: a walk under way keeps its nodes.
