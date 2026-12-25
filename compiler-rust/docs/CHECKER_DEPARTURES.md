@@ -30233,3 +30233,25 @@ does not come to the dict pattern, both give the example:
 
   A type that does not match itself is no answer about the program. Ours
   accepts it, and has no fixture for it: the harnesses record OCaml's answer.
+
+## P — how a clash behind an ambiguous annotation is explained
+
+- **P-1, kept.** Both refuse these programs at the same place, with the same
+  two types of the pattern. The lines under "The incompatible parts" differ:
+
+  ```rescript
+  type rec w<_> = I: w<int> | S: w<string>
+  type k<'p> = array<'p> constraint 'p = int
+  let f = (type a, w: w<a>, x: array<a>) =>
+    switch (w, x) { | (I, (y: k<a>)) => y->Array.length | _ => 0 }
+  let g = (type a, w: w<a>, x: array<a>) =>
+    switch (w, x) { | (I, (y: k<a>)) => Array.length(y) | (S, _) => 1 }
+  ```
+
+  | Program | OCaml | Ours |
+  |---|---|---|
+  | `f` | `array<a>` vs `k<a>`, further expanded `a` vs `a` | `array<a>` vs `k<a>`, further expanded `int` vs `a` |
+  | `g` | `a` (defined as `string`) vs `string` | `array<a>` vs `k<a>`, further expanded `int` vs `a` (defined as `string`) |
+
+  `k` asks for an `int`, which is what ours names. OCaml's `a` vs `a` tells the
+  reader nothing. No fixture: the harnesses record OCaml's answer.
