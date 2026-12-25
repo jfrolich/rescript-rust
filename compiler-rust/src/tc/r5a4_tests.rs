@@ -10,7 +10,7 @@ use super::expand::DATATYPE;
 use super::graph::NONE;
 use super::name_table::Name;
 use super::r4_tests::{Program, old_checker};
-use super::r5a3_tests::{linear, run};
+use super::r5a3_tests::{STAGE, linear, run};
 use super::scope::{DEPRECATED, WarningKind};
 use crate::parse_arena::{LocIdx, ParseArena};
 
@@ -21,11 +21,7 @@ use crate::parse_arena::{LocIdx, ParseArena};
 /// Units of abbreviations and records (mutable fields, binders, labelled
 /// arrows, a label twice in a record and across a group). What declines is
 /// an alias of a variable of a binder and nothing else (CHECKER_REWRITE
-/// 10.12, decision 16). `refused_later`: OCaml was put 2,500 other units of
-/// each of the two classes once and refused none that is accepted here in a
-/// step of this slice. The seeds are fixed, so the tallies are pinned: a
-/// fault of this slice that is accepted would only move a unit from
-/// `refused` to `refused_later`.
+/// 10.12, decision 16). The seeds are fixed, so the tallies are pinned.
 #[test]
 fn generated_records_agree_with_todays_checker() {
     let tally = run(0..800, &generate_records, Refusals::OfAnySlice);
@@ -34,9 +30,11 @@ fn generated_records_agree_with_todays_checker() {
         tally,
         Tally {
             accepted: 428,
-            refused: 239,
-            refused_later: 82,
-            not_built: 0,
+            refused: 321,
+            refused_later: 0,
+            tied: 0,
+            shared: 0,
+            spelled: 0,
             declined: 51,
             mutual: 18,
             mutual_accepted: 6,
@@ -45,6 +43,22 @@ fn generated_records_agree_with_todays_checker() {
     let mut side = NewSide::new();
     for seed in 0..800 {
         let text = source(&generate_records(seed));
+        if let Verdict::Declined(reason) = side.judge(&text) {
+            assert_eq!(reason, Declined::PolyType, "{text}");
+        }
+    }
+}
+
+/// The same units with optional fields (R5b-2). They decline for what the
+/// units above decline for, and an option of a binder's variable is judged.
+#[test]
+fn generated_optional_fields_agree_with_todays_checker() {
+    let tally = run(0..2_000, &generate_optional, Refusals::OfAnySlice);
+    println!("optional: {tally:?} judged {}", tally.judged());
+    assert!(tally.accepted >= 1_000 && tally.refused >= 500, "{tally:?}");
+    let mut side = NewSide::new();
+    for seed in 0..2_000 {
+        let text = source(&generate_optional(seed));
         if let Verdict::Declined(reason) = side.judge(&text) {
             assert_eq!(reason, Declined::PolyType, "{text}");
         }
@@ -62,9 +76,11 @@ fn an_abbreviation_and_a_record_that_name_each_other() {
         tally,
         Tally {
             accepted: 170,
-            refused: 225,
-            refused_later: 72,
-            not_built: 0,
+            refused: 297,
+            refused_later: 0,
+            tied: 0,
+            shared: 0,
+            spelled: 0,
             declined: 33,
             mutual: 467,
             mutual_accepted: 170,
@@ -91,8 +107,7 @@ fn the_generator_draws_every_feature() {
         });
         let _ = side.check(&text);
         let warned = !side.decls.warnings.is_empty();
-        side.decls
-            .reset(&mut side.c, &mut side.scopes, &mut side.st);
+        side.reset();
         for (count, drawn) in counts.iter_mut().zip([
             accepted && text.contains("mutable "),
             accepted && text.contains("'u0. ") && text.contains("'u0,"),
@@ -116,12 +131,9 @@ pub(super) enum Ocaml {
     /// Accepted, with the declarations as [`compact`] writes them, read off
     /// OCaml's printed signature.
     Accepts(&'static [&'static str]),
-    /// Refused in a step built so far.
     Refuses,
-    /// Refused in a later step, so the new checker accepts it here.
-    RefusesLater,
 }
-use Ocaml::{Accepts, Refuses, RefusesLater};
+use Ocaml::{Accepts, Refuses};
 
 const PROGRAMS: &[(&str, Ocaml)] = &[
     (
@@ -149,6 +161,22 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
         "type t = {\\\"0\": int, x: int}",
         Accepts(&[" | record; 0: &0(int); x: &1(int)"]),
     ),
+    // An optional field: the `option` in scope, by its name
+    // (compiler/ml/typedecl.ml:648-665).
+    (
+        "type t = {x?: int, mutable y?: string}",
+        Accepts(&[" | record; x?: &0(option<&1(int)>); mutable y?: &2(option<&3(string)>)"]),
+    ),
+    (
+        "type t = {\\\"0\": int, \\\"1\"?: int}",
+        Accepts(&[" | array; 0: &0(int); 1?: &1(option<&2(int)>)"]),
+    ),
+    ("type t = {x?: 'a}", Refuses),
+    ("type t = {x?: _}", Refuses),
+    ("type t = {x?: int, x: int}", Refuses),
+    ("type option = int\ntype t = {x?: int}", Refuses),
+    ("type option<'a, 'b> = ('a, 'b)\ntype t = {x?: int}", Refuses),
+    ("type option<'a> = array<'a> constraint 'a = string\ntype t = {x?: int}", Refuses),
     ("type t = {x: int, y: missing, x: int}", Refuses),
     (
         "type t<'a> = {f: 'a => 'a, g: array<'a>}",
@@ -299,10 +327,10 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
             "'0:q | &0(array<&1(a<'0:q>)>)",
         ]),
     ),
-    ("type rec a = array<a> and r = {x: a}", RefusesLater),
+    ("type rec a = array<a> and r = {x: a}", Refuses),
     (
         "type rec b<'q> = array<'q> and a<'p> = {x: (b<int> as 'x, array<int> as 'x), y: b<string>}",
-        RefusesLater,
+        Refuses,
     ),
     (
         "type a = {x: int, y: string, x: string} and b = {x: int}",
@@ -346,13 +374,15 @@ pub(super) fn compact(signature: &str) -> Vec<String> {
             };
         } else if let Some(label) = line.strip_prefix("label ") {
             let (name, rest) = label.split_once(" runtime=None ").unwrap();
-            let (mutability, ty) = rest.split_once(" optional=false: ").unwrap();
+            let (mutability, rest) = rest.split_once(" optional=").unwrap();
+            let (optional, ty) = rest.split_once(": ").unwrap();
+            let optional = if optional == "true" { "?" } else { "" };
             let mutable = if mutability == "Mutable" {
                 "mutable "
             } else {
                 ""
             };
-            *last.unwrap() += &format!("; {mutable}{name}: {ty}");
+            *last.unwrap() += &format!("; {mutable}{name}{optional}: {ty}");
         } else if line.starts_with("variant ") {
             *last.unwrap() += " variant";
         } else if let Some(constructor) = line.strip_prefix("constructor ") {
@@ -367,7 +397,7 @@ pub(super) fn compact(signature: &str) -> Vec<String> {
 
 /// Every program of `programs` gets OCaml's answer from the new checker,
 /// alone on a new worker and in turn on one worker; today's checker gives
-/// the same, but for the programs of `old_differs`.
+/// the same, but for the programs of `old_differs`, where it gives the other.
 pub(super) fn answers(programs: &[(&str, Ocaml)], old_differs: &[&str]) {
     let mut worker = NewSide::new();
     let mut differ = 0;
@@ -383,14 +413,16 @@ pub(super) fn answers(programs: &[(&str, Ocaml)], old_differs: &[&str]) {
                     assert_eq!(old, Verdict::Rejected, "{text}");
                 } else {
                     assert_eq!(
-                        agree(Stage::Shapes, Refusals::OfTheSlice, &old, &new),
+                        agree(STAGE, Refusals::OfTheSlice, &old, &new),
                         Agreement::Same,
                         "{text}"
                     );
                 }
             }
-            (Refuses, Verdict::Rejected) | (RefusesLater, Verdict::Accepted(_)) => {
-                assert_eq!(old, Verdict::Rejected, "{text}");
+            (Refuses, Verdict::Rejected) => {
+                let accepted = matches!(old, Verdict::Accepted(_));
+                assert_eq!(accepted, old_differs.contains(text), "{text}");
+                differ += usize::from(accepted);
             }
             (_, new) => panic!("{text}: {new:?}"),
         }
@@ -410,18 +442,16 @@ fn what_is_not_built_declines_under_its_name() {
     use Declined::*;
     let mut side = NewSide::new();
     for (body, reason) in [
-        ("{x: int, y?: int}", RecordAttribute),
         ("{x: int, @as(\"z\") y: int}", RecordAttribute),
-        ("{x: int, @deprecated y: int}", RecordAttribute),
-        ("{x: int, @deprecated(\"no\") y: int}", RecordAttribute),
-        ("{x: int, /** doc */ y: int}", RecordAttribute),
+        ("{x: int, @as(\"z\") @as(\"w\") y: int}", RecordAttribute),
+        ("{x: int, @foo @warning(\"-30\") y: int}", WarningAttribute),
         ("{...k, x: int}", RecordSpread),
         ("{x: int, ...k}", RecordSpread),
         ("private {x: int}", PrivateType),
         ("k = {x: int}", Reexport),
         ("{x: int, y: 'a. ('a as 'b) => 'b}", PolyType),
         ("{x: int, y: {\"z\": int}}", ObjectType),
-        ("{x: int, y: @deprecated int}", TypeAttribute),
+        ("{x: int, y: @warning(\"-3\") int}", WarningAttribute),
     ] {
         for text in [
             format!("type k = {{x: int}}\ntype t = {body}\n"),
@@ -431,15 +461,10 @@ fn what_is_not_built_declines_under_its_name() {
         }
     }
     for (text, reason) in [
-        ("type t<'a> = {x: 'a} constraint 'a = int", Constraint),
-        (
-            "type rec s = {t: t<int>} and t<'a> = {x: 'a} constraint 'a = int",
-            Constraint,
-        ),
         ("@unboxed type t = {x: int}", Unboxed),
         ("@foo @unboxed type t = {x: int}", Unboxed),
-        ("@foo @tag(\"x\") type t = {x: int}", VariantRuntime),
-        ("@foo type t = {x: int}", RecordAttribute),
+        ("@foo @instanceOf(\"X\") type t = {x: int}", RuntimeAnnotation),
+        ("@foo @deprecated type t = {x: int}", DeprecatedType),
         ("type t = {x: int, y: {z: int}}", InlineRecord),
         ("type rec t = {x: int, y: {z: t}}", InlineRecord),
     ] {
@@ -615,6 +640,7 @@ pub(super) fn reports_are_ocamls(units: &[(&str, &[&str])]) {
     for (unit, expected) in units {
         // The new checker declines the attribute: the type gets the bit.
         side.check("type old = int").unwrap();
+        side.groups.clear();
         let old = side.scopes.binders.len() as usize - 1;
         side.scopes.binders.used[old] |= DEPRECATED;
         // The rest of the unit is another arena to this test.
@@ -625,8 +651,7 @@ pub(super) fn reports_are_ocamls(units: &[(&str, &[&str])]) {
         for table in [&side.decls.first_label, &side.decls.first_constructor] {
             assert!(table.iter().all(|&first| first == NONE), "{unit}");
         }
-        side.decls
-            .reset(&mut side.c, &mut side.scopes, &mut side.st);
+        side.reset();
         let text = format!("@deprecated type old = int\n{unit}\n");
         let old = old_checker(&Program {
             deps: &[],
@@ -739,7 +764,8 @@ pub(super) fn uses_are_linear(shape: &str, make: impl Fn(usize) -> String, per_m
         let mut vars = Vec::new();
         super::steps::scope(|| {
             for member in &members {
-                let types = &side.decls.types[member.types()];
+                let types = side.decls.types[member.types()].to_vec();
+                let types = &types[..];
                 if row.kind == RECORD {
                     side.c
                         .instance_label(false, types[0], member.result, &mut vars);

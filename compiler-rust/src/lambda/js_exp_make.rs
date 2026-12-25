@@ -5,90 +5,11 @@
 //! `js_ir::build`).
 
 use crate::js_ir::CallInfo;
-use crate::js_ir::arena::{Clause, Expr, ExprKind, FunInfo, JsArena, PropName, StringClauseInfo};
+use crate::js_ir::arena::{Clause, Expr, ExprKind, FunInfo, JsArena, StringClauseInfo};
 use crate::js_ir::build::{exp as E, expression_has_no_side_effects, int_of, stmt as S};
 use crate::js_ir::op::{BinOp, Kind, Number};
 use crate::lambda::lam_compat::Comparison;
 use crate::lambda::{SwitchCaseTag, TagInfo};
-
-pub(crate) fn js_expr_no_side_effects(a: &JsArena, expr: Expr) -> bool {
-    let pure = |e: Expr| js_expr_no_side_effects(a, e);
-    match a.ek(expr) {
-        ExprKind::Undefined { .. }
-        | ExprKind::Null
-        | ExprKind::Bool(_)
-        | ExprKind::Var(_)
-        | ExprKind::Qualified(_)
-        | ExprKind::Fun(_)
-        | ExprKind::Number(_)
-        | ExprKind::Str(_)
-        | ExprKind::TemplateLiteral(_)
-        | ExprKind::JsonLiteral(_) => true,
-        ExprKind::StaticIndex(target, _, _) => pure(target),
-        ExprKind::ArrayIndex(left, right)
-        | ExprKind::In(left, right)
-        | ExprKind::StringAppend(left, right)
-        | ExprKind::Seq(left, right) => pure(left) && pure(right),
-        ExprKind::IsNullOrUndefined(inner)
-        | ExprKind::Length(inner, _)
-        | ExprKind::Typeof(inner)
-        | ExprKind::JsNot(inner)
-        | ExprKind::JsBnot(inner)
-        | ExprKind::CamlBlockTag(inner, _)
-        | ExprKind::OptionalBlock(inner, _) => pure(inner),
-        ExprKind::Array(items, _) | ExprKind::CamlBlock(items, _, _) => {
-            a.exprs(items).iter().all(|e| pure(*e))
-        }
-        ExprKind::Jsx(_) => false,
-        ExprKind::Object(props) => a.props(props).iter().all(|(name, value)| match name {
-            PropName::Spread => false,
-            PropName::Lit(_) | PropName::Symbol | PropName::RecordSpread => pure(*value),
-        }),
-        ExprKind::Cond(test, consequent, alternate) => {
-            pure(test) && pure(consequent) && pure(alternate)
-        }
-        ExprKind::Bin(BinOp::Eq, _, _) => false,
-        ExprKind::Bin(op @ (BinOp::Pow | BinOp::Div | BinOp::Mod), left, right) => {
-            // js_analyzer.ml: on BigInt operands these throw (`**` on a
-            // negative exponent, `/` and `%` on a zero divisor). The operand
-            // types are not known here, so only a literal right operand that
-            // cannot throw is taken as pure.
-            let safe_literal = match a.ek(right) {
-                ExprKind::Number(n) => match a.number(n) {
-                    Number::BigInt(lit) => {
-                        if op == BinOp::Pow {
-                            lit.positive
-                        } else {
-                            lit.value != "0"
-                        }
-                    }
-                    Number::Int { i, .. } => op == BinOp::Pow || *i != 0,
-                    Number::Float(_) => true,
-                },
-                _ => false,
-            };
-            safe_literal && pure(left)
-        }
-        ExprKind::Bin(_, left, right) => pure(left) && pure(right),
-        ExprKind::TaggedTemplate(tag, _, values) => {
-            pure(tag) && a.exprs(values).iter().all(|e| pure(*e))
-        }
-        ExprKind::InterpolatedTemplate(_, values) => a.exprs(values).iter().all(|e| pure(*e)),
-        ExprKind::Call(func, args, _)
-            if a.exprs(args).len() == 1
-                && crate::js_ir::build::is_array_is_array_callee(a, func) =>
-        {
-            pure(a.exprs(args)[0])
-        }
-        ExprKind::FlatCall(_, _)
-        | ExprKind::Call(_, _, _)
-        | ExprKind::New(_, _)
-        | ExprKind::RawJsCode(_)
-        | ExprKind::Await(_)
-        | ExprKind::Spread(_)
-        | ExprKind::RecordRest(_, _) => false,
-    }
-}
 
 /// js_exp_make.ml:36-50 `remove_pure_sub_exp`: an impure expression is kept
 /// as it is (`Some x`), including its comment and source location.
@@ -215,7 +136,7 @@ pub(crate) fn is_nullish_eq_impossible_non_null_expr(a: &JsArena, expr: Expr) ->
             | ExprKind::Fun(_)
             | ExprKind::Array(_, _)
             | ExprKind::CamlBlock(_, _, _)
-    ) && js_expr_no_side_effects(a, expr)
+    ) && expression_has_no_side_effects(a, expr)
 }
 
 pub(crate) fn compile_nullish_strict_comparison(
@@ -317,6 +238,10 @@ pub(crate) fn compile_int_equality(left: Expr, right: Expr, j: &mut JsArena) -> 
     // via `bool (i0 = i1)` at `js_exp_make.ml:1217`.
     if let (Some(l), Some(r)) = (int_of(j, left), int_of(j, right)) {
         return E::bool(l == r, j);
+    }
+    // js_exp_make.ml:1382.
+    if let (ExprKind::Undefined { .. }, ExprKind::Undefined { .. }) = (j.ek(left), j.ek(right)) {
+        return E::bool(true, j);
     }
     let left = tag_of_truncation(j, left, right);
     // OCaml's `Js_exp_make.int_equal` (= float_equal) constructs a raw
@@ -631,19 +556,8 @@ pub(crate) fn ocaml_typeof_expr(expr: Expr, j: &mut JsArena) -> Expr {
     }
 }
 
-pub(crate) fn raw_typeof_comparison(
-    expr: Expr,
-    op: BinOp,
-    type_name: &str,
-    j: &mut JsArena,
-) -> Expr {
-    let typeof_expr = ocaml_typeof_expr(expr, j);
-    let name = E::string(type_name, j);
-    E::bin(op, typeof_expr, name, j)
-}
-
 pub(crate) fn pure_indexed_block_item(a: &JsArena, target: Expr, idx: i32) -> Option<Expr> {
-    if !js_expr_no_side_effects(a, target) {
+    if !expression_has_no_side_effects(a, target) {
         return None;
     }
 
@@ -673,54 +587,51 @@ fn record_block_field(a: &JsArena, target: Expr, field: &str) -> Option<Option<E
     }
 }
 
+/// `record_access` (js_exp_make.ml:565) of a record literal without effect: the
+/// value of `field`. The block of a sparse record lacks the fields that are not
+/// written; OCaml's holds `undefined` at their positions.
+///
+/// Cost: one step per node of the literal and per field.
 pub(crate) fn pure_record_field_item(
-    a: &JsArena,
+    a: &mut JsArena,
     target: Expr,
     field: &str,
     idx: i32,
 ) -> Option<Expr> {
-    if !js_expr_no_side_effects(a, target) {
+    if !expression_has_no_side_effects(a, target) {
         return None;
     }
 
     match record_block_field(a, target, field) {
+        Some(None)
+            if matches!(a.ek(target), ExprKind::CamlBlock(_, _, tag)
+                if a.tag(tag).is_sparse_at(idx)) =>
+        {
+            Some(E::undefined(false, a))
+        }
         Some(found) => found,
         None => pure_indexed_block_item(a, target, idx),
     }
 }
 
-pub(crate) fn direct_projection_from_pure_literal(
-    a: &JsArena,
-    target: Expr,
-    field: Option<&str>,
-    index: Option<i32>,
-) -> Option<Expr> {
-    if !js_expr_no_side_effects(a, target) {
-        return None;
+/// `array_index` (js_exp_make.ml:530): `array[index]`, or the element when an
+/// array literal without effect has one at the literal `index`. The element is
+/// taken here because later rules read it: `[1, 2][0] + 1` is `2`.
+///
+/// Cost: O(1), and one step per node of an array literal read at a literal.
+pub(crate) fn array_index(array: Expr, index: Expr, j: &mut JsArena) -> Expr {
+    if let ExprKind::Array(..) = j.ek(array)
+        && let Some(position) = int_literal(j, index)
+        && let Some(element) = pure_indexed_block_item(j, array, position)
+    {
+        return element;
     }
-
-    match a.ek(target) {
-        ExprKind::CamlBlock(items, _, tag)
-            if matches!(a.tag(tag), TagInfo::Record(_) | TagInfo::RecordInlined(_)) =>
-        {
-            if let Some(field) = field {
-                record_block_field(a, target, field).flatten()
-            } else {
-                let index = usize::try_from(index?).ok()?;
-                a.exprs(items).get(index).copied()
-            }
-        }
-        ExprKind::Array(items, _) | ExprKind::CamlBlock(items, _, _) => {
-            let index = usize::try_from(index?).ok()?;
-            a.exprs(items).get(index).copied()
-        }
-        _ => None,
-    }
+    E::new(ExprKind::ArrayIndex(array, index), j)
 }
 
 pub(crate) fn poly_var_tag_access(target: Expr, j: &mut JsArena) -> Expr {
     match j.ek(target) {
-        ExprKind::CamlBlock(items, _, _) if js_expr_no_side_effects(j, target) => *j
+        ExprKind::CamlBlock(items, _, _) if expression_has_no_side_effects(j, target) => *j
             .exprs(items)
             .first()
             .expect("polyvariant tag access expects a tag element"),
@@ -730,7 +641,7 @@ pub(crate) fn poly_var_tag_access(target: Expr, j: &mut JsArena) -> Expr {
 
 pub(crate) fn poly_var_value_access(target: Expr, j: &mut JsArena) -> Expr {
     match j.ek(target) {
-        ExprKind::CamlBlock(items, _, _) if js_expr_no_side_effects(j, target) => *j
+        ExprKind::CamlBlock(items, _, _) if expression_has_no_side_effects(j, target) => *j
             .exprs(items)
             .get(1)
             .expect("polyvariant value access expects a payload element"),
@@ -811,7 +722,8 @@ pub(crate) fn string_switch_iife(
 }
 
 pub(crate) fn is_type_object_expr(expr: Expr, j: &mut JsArena) -> Expr {
-    raw_typeof_comparison(expr, BinOp::EqEqEq, "object", j)
+    let (typeof_, object) = (ocaml_typeof_expr(expr, j), E::string("object", j));
+    E::string_equal(typeof_, object, j)
 }
 
 pub(crate) fn int_bnot(expr: Expr, j: &mut JsArena) -> Expr {

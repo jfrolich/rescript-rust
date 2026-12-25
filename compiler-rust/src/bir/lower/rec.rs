@@ -45,9 +45,19 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 let var = VarId(first + i as u32);
                 let mode = self.recursive_mode(source, var, first, count as u32);
                 if functions { self.register_tail_function(source, var); }
+                // Any member that is no function can end in a block: the one of
+                // a recursive module is `let odd = ..; {odd}`.
+                if mode == Mode::Declare && !functions {
+                    self.arena.js_scope.as_mut().expect("lowering scope").recursive_block(var);
+                }
                 self.rec_members.push(Member { source, var, code: None, placeholder: None,
                     end: 0, finished: Finished::False, mode });
             }
+        }
+        // `deep_flatten` leaves an empty group when all members left it: the
+        // last member is then one of an enclosing group.
+        if let Some(last) = self.rec_members[base as usize..].last() {
+            self.arena.js_scope.as_mut().expect("lowering scope").recursive_starts(last.var);
         }
         Ok(Group { node, base, start: self.statements.mark() })
     }
@@ -172,6 +182,14 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         let list = self.statements.take_list(&mut self.js, &mut self.arena, span);
         self.rec_members[member].code = Some(list);
         self.rec_members[member].finished = out.finished;
+        let scope = self.arena.js_scope.as_mut().expect("lowering scope");
+        if index + 1 < count {
+            scope.recursive_starts(self.rec_members[member - 1].var);
+        } else {
+            for member in &self.rec_members[group.base as usize..group.base as usize + count] {
+                scope.recursive_ends(member.var);
+            }
+        }
         if index + 1 == count {
             let mut finished = Finished::False;
             for i in group.base as usize..group.base as usize + count {
@@ -199,15 +217,18 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// the ordinary output algebra; no member list is scanned again.
     pub(super) fn finish_recursive(&mut self, cx: Cx, group: Group, children: impl Iterator<Item = Probed<B>>) -> Probed<B> {
         let body = children.last().expect("recursive body");
+        // `deep_flatten` leaves an empty group when all members left it: no
+        // output, and a free body stays free.
+        let Some(&Member { end, finished, .. }) = self.rec_members.get(group.base as usize) else {
+            return body;
+        };
         let mut out = self.realize(cx, body);
-        if let Some(first) = self.rec_members.get(group.base as usize) {
-            let prefix = Out { stmts: Span { start: group.start.start, len: first.end - group.start.start },
-                value: None, finished: first.finished };
-            let keep = matches!(cx.cont, Cont::Value(_)).then(|| out.value.take()).flatten();
-            let value = out.value.take();
-            out = self.append_outputs(prefix, out, value);
-            if keep.is_some() { out.value = keep; }
-        }
+        let prefix = Out { stmts: Span { start: group.start.start, len: end - group.start.start },
+            value: None, finished };
+        let keep = matches!(cx.cont, Cont::Value(_)).then(|| out.value.take()).flatten();
+        let value = out.value.take();
+        out = self.append_outputs(prefix, out, value);
+        if keep.is_some() { out.value = keep; }
         self.rec_members.truncate(group.base as usize);
         Probed::Out(out)
     }

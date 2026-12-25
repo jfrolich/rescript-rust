@@ -67,7 +67,7 @@
 //! `push`, `pop`, `reserve`, and the four functions of cold data and
 //! `assume_strict` count nothing.
 use crate::bir::j::{facts, norm, plain};
-use crate::bir::lower::js::{Found, Js, JsxHead, Mark, Pools};
+use crate::bir::lower::js::{Found, Js, JsxHead, Mark, Pools, Read, Replacement};
 use crate::bir::{
     Cold, ConstId, Constant, FuncId, ImportId, JsId, JsPayload, NodeFlags, NodeId, Op, StrId,
     VarId, View,
@@ -368,6 +368,42 @@ impl Js for Rows {
         }
     }
 
+    fn read_of(&self, a: &Pools, reference: u32) -> Option<Read> {
+        let owner = a.parents[reference as usize]?;
+        match a.view(owner) {
+            View::JIndex { object, index } if object.0 == reference => self.int(a, index).map(Read::Index),
+            // `aux` 1: a block's tag.
+            View::JDot { property, position, .. } if a.node(owner).aux() == 0 => Some(Read::Field(property, position)),
+            _ => None,
+        }
+    }
+    fn read_is_target(&self, a: &Pools, reference: u32) -> bool {
+        a.parents[reference as usize].is_some_and(|read| is_assignment_target(a, read))
+    }
+    fn replace_read(&mut self, a: &mut Pools, reference: u32, with: Replacement) {
+        let reference = NodeId(reference);
+        let read = a.parents[reference.index()].expect("a read around its object");
+        let View::Var { var: object } = a.view(reference) else { panic!("the object of a read of a block is a reference") };
+        let row = a.site_row(reference);
+        let value = match with {
+            Replacement::Var(var) => self.leaf(a, View::Var { var }, 0),
+            Replacement::Element(index) => {
+                let literal = a.vars.binder(object).and_then(|declaration| declared_literal(a, declaration)).expect("a declared block literal");
+                self.copy_operand(a, literal, index)
+            }
+            Replacement::Undefined => self.undefined(a, false),
+        };
+        match a.view(value.0) {
+            View::Var { var } => {
+                a.vars.flags[var.index()].0 |= a.vars.flags(object).0 & crate::bir::VarFlags::CAPTURED;
+                a.set_site_row(value.0, row);
+            }
+            View::JQualified { .. } => a.set_site_row(value.0, row),
+            _ => {}
+        }
+        self.steps += 2;
+        a.replace_local(read, value.0);
+    }
     #[inline]
     fn id_bound(&self, a: &Pools) -> u32 {
         a.nodes.len() as u32
@@ -822,10 +858,6 @@ impl Js for Rows {
         self.steps += 1;
         norm::effect_value_location(a, value.0);
     }
-    fn effect_parts(&mut self, a: &mut Pools, value: E) -> Option<E> {
-        self.steps += 1;
-        norm::jm14_effect_parts(a, value.0).map(E)
-    }
     fn seq_rule(&mut self, a: &mut Pools, first: E, second: E) -> E {
         self.steps += 1;
         E(norm::jm1_js_seq(a, first.0, second.0))
@@ -942,6 +974,20 @@ impl Rows {
     pub(crate) fn push_list(&mut self, a: &Pools, list: crate::bir::ListId) {
         self.operands.extend_from_slice(a.lists.get(list));
     }
+}
+
+/// Whether the node `target` is what an assignment writes. O(1).
+pub(super) fn is_assignment_target(a: &Pools, target: NodeId) -> bool {
+    a.parents[target.index()].is_some_and(|parent| {
+        matches!(a.view(parent), View::JBin { left, .. } if left == target) && a.node(parent).aux() == crate::js_ir::BinOp::Eq as u16
+    })
+}
+/// The immutable block literal the statement `declaration` declares a
+/// variable by. O(1).
+pub(super) fn declared_literal(a: &Pools, declaration: NodeId) -> Option<NodeId> {
+    let View::SDecl { value: Some(value), .. } = a.view(declaration) else { return None };
+    // `aux` 0: immutable.
+    (matches!(a.view(value), View::JBlockLit { .. }) && a.node(value).aux() == 0).then_some(value)
 }
 
 impl Rows {

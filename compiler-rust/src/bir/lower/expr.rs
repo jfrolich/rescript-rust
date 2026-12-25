@@ -238,20 +238,30 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     }
                     return Probed::Out(self.append_outputs(first, second, None));
                 }
-                let head = first.value.take();
+                let mut head = first.value.take();
                 let tail = match tail {
                     // 1.5: a free tail after a head without statements is free
                     // in the continuations that convert a value (1.4), and in
                     // effect position, where an enclosing conditional still
                     // decides whether it is a value or an effect.
                     Probed::Free(tail)
-                        if head.is_some()
-                            && !matches!(cx.cont, Cont::Value(_))
+                        if !matches!(cx.cont, Cont::Value(_))
                             && !self.statements.has_statements(first.stmts) =>
                     {
-                        let Some(head) = head else { unreachable!("a head was checked") };
                         self.statements.remove_empty(first.stmts);
-                        if self.js.has(&self.arena, B::of(&head), flag::STRICT) {
+                        let Some(head) = head else {
+                            // The empty block of a pure conditional is a
+                            // statement (compiler/core/lam_compile.ml:1656).
+                            if first.finished == Finished::False
+                                && matches!(cx.cont, Cont::Effect(Tail::No))
+                            {
+                                return Probed::Free(self.free.push(Free::AfterBlock(tail)));
+                            }
+                            return Probed::Free(tail);
+                        };
+                        // Kept for its effect until the tail is known to have
+                        // a value (`State::seq`).
+                        if !keeps_value && self.js.has(&self.arena, B::of(&head), flag::STRICT) {
                             self.js.release(&mut self.arena, head);
                             return Probed::Free(tail);
                         }
@@ -260,11 +270,40 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     tail => tail,
                 };
                 let mut second = self.realize(cx, tail);
-                if let Some(value) = head {
+                if matches!(cx.cont, Cont::Effect(Tail::No))
+                    && second.value.is_none()
+                    && !self.statements.has_statements(first.stmts)
+                    && !self.statements.has_statements(second.stmts)
+                {
+                    // compiler/core/js_output.ml:117-138 on two outputs that
+                    // print nothing, as `effect_seq` and `after_block`.
+                    match (second.finished, head.take()) {
+                        (Finished::Empty, Some(value)) => {
+                            head = Some(value);
+                            second.finished = Finished::Dummy;
+                        }
+                        (Finished::False, Some(value))
+                            if self.js.has(&self.arena, B::of(&value), flag::STRICT) =>
+                        {
+                            self.js.release(&mut self.arena, value);
+                            second.finished = Finished::Empty;
+                        }
+                        (Finished::False | Finished::Empty, None) if first.finished == Finished::False => {
+                            second.finished = Finished::Empty;
+                        }
+                        (_, value) => head = value,
+                    }
+                }
+                if second.finished == Finished::Dummy {
+                    // compiler/core/js_output.ml:122 append_output: `dummy`
+                    // after an output leaves that output.
+                    first.value = head;
+                } else if let Some(value) = head {
                     // compiler/core/js_output.ml:127-137: a comma only when
                     // neither part has statements. A head after a statement is
                     // one too, or `{s; b}; d` would equal `s; {b; d}`.
                     if keeps_value
+                        && second.value.is_some()
                         && !self.statements.has_statements(first.stmts)
                         && !self.statements.has_statements(second.stmts)
                     {
@@ -274,11 +313,24 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     }
                 }
                 let value = second.value.take();
-                let out = self.append_outputs(first, second, value);
-                if !self.statements.has_statements(out.stmts) && let Some(value) = out.value {
-                    self.statements.remove_empty(out.stmts);
-                    self.probe_leaf(cx, value)
-                } else { Probed::Out(out) }
+                let mut out = self.append_outputs(first, second, value);
+                if self.statements.has_statements(out.stmts) {
+                    return Probed::Out(out);
+                }
+                match out.value {
+                    Some(value) => {
+                        self.statements.remove_empty(out.stmts);
+                        self.probe_leaf(cx, value)
+                    }
+                    None => {
+                        // `dummy` has no slots either (`StatementStack::append`).
+                        if matches!(out.finished, Finished::Dummy | Finished::Empty) {
+                            self.statements.remove_empty(out.stmts);
+                            out.stmts.len = 0;
+                        }
+                        Probed::Out(out)
+                    }
+                }
             }
             Resume::Fun { header, loop_, .. } => {
                 let Probed::Out(body) = children.next().expect("function body") else {
@@ -291,7 +343,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                     None => body,
                 };
                 let source_loc = Some(self.arena.function(header).loc)
-                    .filter(|&loc| header.index() < self.source_functions as usize && self.is_located(loc));
+                    .filter(|&loc| self.is_located(loc));
                 let attr = self.arena.function_attributes(header);
                 let header = if attr.one_unit_arg {
                     self.arena.function_header_from(header, VarSpan::default())
@@ -303,7 +355,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 if let Some(loc) = source_loc {
                     self.js.locate(&mut self.arena, &mut value, loc);
                 }
-                self.probe_leaf(cx, value)
+                self.probe_bare(cx, value)
             }
         }
     }
@@ -320,17 +372,14 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// included, or nothing for a value without effect
     /// (compiler/core/js_output.ml:63-67 block_with_opt_expr). Splitting it is
     /// left to the flatten pass, after `if_statement` compared the branches.
-    /// One step per part of the comma, plus the nodes released.
+    /// J-M14's cost: O(1), plus the nodes released.
     fn effect_statement(&mut self, value: B::E) -> Option<B::S> {
-        if self.js.has(&self.arena, B::of(&value), flag::STRICT) {
-            self.js.release(&mut self.arena, value);
-            return None;
-        }
-        let value = self.js.effect_parts(&mut self.arena, value)?;
-        Some(self.js.exp_rule(&mut self.arena, value))
+        let mut statement = None;
+        self.js.effect(&mut self.arena, value, |s| statement = Some(s));
+        statement
     }
-    /// `effect_statement` at the top of the stack. One step per part of the
-    /// comma, plus the nodes released.
+    /// `effect_statement` at the top of the stack. Cost: O(1), plus the nodes
+    /// released.
     pub(super) fn push_effect_value(&mut self, value: B::E) {
         if let Some(statement) = self.effect_statement(value) {
             self.statements.push(statement);

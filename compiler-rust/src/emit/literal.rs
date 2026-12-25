@@ -110,7 +110,7 @@ pub(super) fn directive<'a>(text: &str, ast: &oxc_ast::builder::AstBuilder<'a>) 
 /// `printer::convert_ident_cow`, written into reusable block-local scratch.
 pub(super) fn module_field<'a>(s: &str, out: &'a mut String) -> &'a str {
     out.clear();
-    let (s, _) = super::walk::member_form(s);
+    let (s, _) = member_form(s);
     if crate::js_ir::printer::is_js_keyword_or_global(s) {
         out.push_str("$$");
     }
@@ -149,6 +149,27 @@ pub(super) fn module_field<'a>(s: &str, out: &'a mut String) -> &'a str {
         }
     }
     out.as_str()
+}
+
+/// The name a member is read by, without the quotes of an exotic one, and
+/// whether it is written behind a point. O(length of the name).
+pub(super) fn member_form(name: &str) -> (&str, bool) {
+    let name = name
+        .strip_prefix("\\\"")
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(name);
+    let mut chars = name.chars();
+    let dot = matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_' || c == '$')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+    (name, dot)
+}
+
+/// Canonical i64 text is a numeric index; leading zeros, +, -0 and overflow
+/// remain strings (js_ir/printer.rs::print_property_access).
+pub(super) fn numeric_member(name: &str) -> Option<i64> {
+    let digits = name.strip_prefix('-').unwrap_or(name);
+    let canonical = name == "0" || matches!(digits.as_bytes(), [b'1'..=b'9', ..]);
+    canonical.then(|| name.parse::<i64>().ok()).flatten()
 }
 
 #[cfg(test)]

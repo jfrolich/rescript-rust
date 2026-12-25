@@ -261,7 +261,9 @@ replaced by one binding per field (the test is on the identifier's name);
 `nullable` conversions of non-variables get a fresh temporary
 (`Ident::rename`); pure sequence heads are dropped; beta-reduction residue
 (`rhs_is_beta_residue`) is deliberately left nested so that pass 15 can
-substitute it back. `refine_let` decides the let kind (`Alias`, `StrictOpt`,
+substitute it back; the first members of a `let rec` that mention no member
+leave the group as strict lets, and an empty group stays (`extract`,
+`rec_groups.rs`). `refine_let` decides the let kind (`Alias`, `StrictOpt`,
 `Strict`) and three peepholes (`let x = e in x`, `let x = e in prim(x)`,
 `let x = e in f(x)`).
 
@@ -343,7 +345,7 @@ Order dependence of the passes is the subject of section C.2.
 `lam_compile.ml` and `js_exp_make.ml`. One recursive walk of the simplified
 Lambda that builds a `JsArena`. Unlike OCaml, which threads a continuation
 value, the Rust code has one function per context
-(`compile_effect_block_inner`, `compile_return_output_inner`,
+(`compile_effect_output`, `compile_return_output_inner`,
 `compile_assign_to_target_output`, `compile_let_binding_output`,
 `compile_tail_loop_return_output_inner`, ...). The result of an expression is
 `Compiled { prelude, expr, finished }` and of a statement context
@@ -359,9 +361,7 @@ label, so there are two forms in practice, as in OCaml. A branch of a
 conditional is compiled two or three times and a recursive function up to
 twice; identifiers and loop label numbers are consumed by the compilations
 whose output is discarded, and the label numbers are visible in the output
-(BACKEND_LOWERING.md 3.6, 4.5). Two purity predicates are in use at level J
-(`js_ir::build::expression_has_no_side_effects` and
-`js_exp_make::js_expr_no_side_effects`).
+(BACKEND_LOWERING.md 3.6, 4.5).
 
 Before `compile_expr`, on the simplified Lambda:
 `drop_toplevel_pure_sequence_heads`, `lambda_traverse::arena_assigned_variables`
@@ -456,13 +456,12 @@ Other printer decisions (each a function in `printer.rs`):
 | Decision | Function |
 | --- | --- |
 | A dead pure declaration is not printed; a dead impure one prints its value as a statement | `statement_desc_prints_anything`, `print_variable_declaration`, `print_expression_statement_with_mark` |
-| `let x = undefined` prints `let x` | `print_variable_declaration` |
 | `function (a, b) { return g(a, b) }` prints `g` | `eta_reduce_function_body` |
 | Arrow or `function`; expression body or block; `{}` for a body that returns undefined; function declaration or `let` | `print_function_expression`, `print_function_declaration`, `single_arrow_function_expr` |
 | A unit function drops its final `return`, and an `else` that only returns undefined | `print_function_body`, `print_function_tail_statement`, `else_block_is_omitted_like_ocaml` |
 | `else { if ... }` prints `else if` | `single_else_if_stmt_like_ocaml` |
 | A call whose only argument is the unit value prints `f()` | `print_expression_desc` (call case) |
-| `x === null \|\| x === undefined` prints `x == null` | `nullish_or_target` (compares the two operands' printed text) |
+| `x === null \|\| x === undefined` prints `x == null` | `nullish_or_target` (`js_ir/equal.rs`, OCaml's structural `=`) |
 | `0 - x` prints `-x` | `print_expression_desc` (binary case) |
 | Runtime shape of blocks: records as objects or arrays, variants with `TAG`, lists as `hd`/`tl`, optional fields omitted when undefined, exceptions, debug-mode names | `print_caml_block`, `try_print_exception_block`, `print_exception_block_literal` |
 | JSX syntax or a call of the JSX runtime | `print_jsx`, `print_jsx_call`, `jsx_printable` |
@@ -1091,10 +1090,10 @@ No rule: `let_`, `let_with`, `letrec`, `function_`, `static_raise`,
 `for_await_of`, `assign`, and every `*_raw` constructor. `switch` and
 `string_switch` are `switch_with` and `string_switch_with` from owned keys.
 
-Three things the port keeps exactly. `fold_prim` parses a float's spelling
-with Rust's `str::parse::<f64>` and converts with `as i32`, not with the
-OCaml-compatible parser the `Bir` constant pool caches; a spelling Rust does
-not parse (hexadecimal, underscores) is not folded. N3 compares a variable
+Three things the port keeps exactly. `fold_prim` reads a float's spelling as
+OCaml does (`ocaml_float::float_of_string`: hexadecimal, underscores) and
+converts with `as i32`; a spelling that is no number (`0b1.5`) is not
+folded. N3 compares a variable
 with a variable and a module with a module; `fold_makeblock_module_alias`
 would also accept a variable and a module reference of one identifier, which
 lowered Lambda does not contain. N11 is the one rule whose attempt is not
@@ -2219,9 +2218,8 @@ block, exports, export_set, name_reservations }`, `modules`,
    decisions as pure functions of the JS IR, each a port of the printer
    function named in A.7: `prints_declaration`, `eta_target`,
    `function_form` (arrow, expression body, empty body, declaration),
-   `drops_tail_return`, `else_form`, `drops_unit_argument`, `nullish_target`
-   (compare the two operands structurally instead of by printed text; the
-   harness confirms equality with the textual test), `negation_form`,
+   `drops_tail_return`, `else_form`, `drops_unit_argument`,
+   `negation_form`,
    `block_literal_shape`, `jsx_form`, `member_form`, `property_key_form`,
    `finish_binding`.
 2. `emit::naming` runs the walk once and fills a map from `Ident` to printed

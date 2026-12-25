@@ -16,6 +16,7 @@
 //! `type r = {m: <annotation>}` is parsed and the field's annotation
 //! node is translated ([`parse_field`]).
 
+use super::decl_oracle::Published;
 use super::decl::Decls;
 use super::decl_oracle::{Verdict, old_judge};
 use super::expand::{ABBREV, LOCAL, Manifest, PLAIN_PARAMS, TypeInfo, TypeTable};
@@ -310,6 +311,7 @@ struct World {
     scopes: Scopes,
     decls: Decls,
     st: AnnotState,
+    units: Published,
     /// The type indices of `sh` and `cl`.
     sh: u32,
     cl: u32,
@@ -359,9 +361,7 @@ fn abbreviation(w: &mut World, type_index: u32, params: &[Ty], body: Ty) {
 
 /// The declared parameters of a type without `PLAIN_PARAMS`.
 fn parameters(w: &mut World, type_index: u32, params: &[Ty]) {
-    w.st.params_of.resize(type_index as usize + 1, NONE);
-    w.st.params_of[type_index as usize] = w.st.params.len() as u32;
-    w.st.params.extend_from_slice(params);
+    w.st.declared.add(type_index, params);
 }
 
 fn world() -> World {
@@ -369,7 +369,7 @@ fn world() -> World {
         c: Checker::new(Graph::default(), TypeTable::default()),
         scopes: Scopes::new(),
         decls: Decls::default(),
-        st: AnnotState::default(),
+        st: AnnotState::default(), units: Published::default(),
         sh: NONE,
         cl: NONE,
     };
@@ -440,7 +440,7 @@ fn parse_field(annotation: &str) -> (ParseArena, CoreTypeIdx) {
 }
 
 fn annot<'a>(w: &'a mut World, arena: &'a ParseArena) -> Annot<'a> {
-    Annot { c: &mut w.c, scopes: &mut w.scopes, arena, st: &mut w.st }
+    Annot { c: &mut w.c, scopes: &mut w.scopes, arena, st: &mut w.st, units: &mut w.units }
 }
 
 fn translate(w: &mut World, arena: &ParseArena, root: CoreTypeIdx, policy: Policy) -> Result<Ty, Stop> {
@@ -1082,7 +1082,7 @@ fn the_declared_parameters_are_instantiated_not_bound() {
     w.st.strs.reset();
     let (arena, root) = parse("sh<string, string>");
     translate(&mut w, &arena, root, Policy::Extensible).unwrap();
-    let declared = w.st.params[w.st.params_of[w.sh as usize] as usize];
+    let declared = w.st.declared.nodes[w.st.declared.of[w.sh as usize] as usize];
     let node = w.c.g.nodes[declared.0 as usize];
     assert_eq!((node.tag(), node.level), (VAR, GENERIC));
     let outer = w.c.g.level;

@@ -1,7 +1,6 @@
 use super::{equal, facts};
 use crate::bir::{Bir, Constant, NodeFlags, View, bridge_j};
 use crate::js_ir::{BinOp, arena::*, build};
-use crate::lambda::js_exp_make;
 
 fn check(a: JsArena, expressions: &[Expr]) {
     let mut a = a;
@@ -43,7 +42,7 @@ fn check(a: JsArena, expressions: &[Expr]) {
         );
         assert_eq!(
             facts::strictly_pure(&imported.arena, v),
-            js_exp_make::js_expr_no_side_effects(a, expressions[i])
+            build::expression_has_no_side_effects(a, expressions[i])
         );
         for (k, &w) in values.iter().enumerate() {
             assert_eq!(

@@ -14,7 +14,7 @@ use super::expand::DATATYPE;
 use super::graph::{CONSTR, VAR};
 use super::r5a3_tests::{linear, run};
 use super::r5a4_tests::{
-    Ocaml::{self, Accepts, Refuses, RefusesLater},
+    Ocaml::{self, Accepts, Refuses},
     answers, list, reports_are_ocamls, uses_are_linear,
 };
 use crate::types::TypeDesc;
@@ -26,8 +26,7 @@ use crate::types::decl::{ConstructorArguments, TypeKind};
 
 /// Units of abbreviations, records and variants (labelled arrows, a
 /// constructor twice in a variant and across a group). What declines is an
-/// alias of a variable of a field's binder and nothing else. `refused_later`
-/// is as in `r5a4_tests::generated_records_agree_with_todays_checker`.
+/// alias of a variable of a field's binder and nothing else.
 #[test]
 fn generated_variants_agree_with_todays_checker() {
     let tally = run(0..800, &generate_variants, Refusals::OfAnySlice);
@@ -37,9 +36,11 @@ fn generated_variants_agree_with_todays_checker() {
         tally,
         Tally {
             accepted: 422,
-            refused: 298,
-            refused_later: 60,
-            not_built: 0,
+            refused: 358,
+            refused_later: 0,
+            tied: 0,
+            shared: 0,
+            spelled: 0,
             declined: 20,
             mutual: 23,
             mutual_accepted: 6,
@@ -65,9 +66,11 @@ fn an_abbreviation_and_a_variant_that_name_each_other() {
         tally,
         Tally {
             accepted: 160,
-            refused: 270,
-            refused_later: 59,
-            not_built: 0,
+            refused: 329,
+            refused_later: 0,
+            tied: 0,
+            shared: 0,
+            spelled: 0,
             declined: 11,
             mutual: 489,
             mutual_accepted: 160,
@@ -75,14 +78,14 @@ fn an_abbreviation_and_a_variant_that_name_each_other() {
     );
 }
 
-/// Of the first 800 units of `generate_variants`, how many have a
+/// Of the first 1,200 units of `generate_variants`, how many have a
 /// constructor twice in one variant (and are refused), and how many are
 /// accepted with a constructor of two variants of a group.
 #[test]
 fn the_generator_draws_constructors_met_twice() {
     let mut counts = [0; 2];
     let mut side = NewSide::new();
-    for seed in 0..800 {
+    for seed in 0..1200 {
         let group = generate_variants(seed);
         let inside = group.0.iter().any(|decl| match &decl.body {
             Body::Variant(constructors) => constructors.iter().enumerate().any(|(at, row)| {
@@ -100,8 +103,7 @@ fn the_generator_draws_constructors_met_twice() {
                 .warnings
                 .iter()
                 .any(|row| row.second & super::decl::LABEL_WARNING == 0);
-        side.decls
-            .reset(&mut side.c, &mut side.scopes, &mut side.st);
+        side.reset();
         if inside {
             assert_ne!(
                 std::mem::discriminant(&side.judge(&text)),
@@ -263,10 +265,10 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
         "type t = A | B\ntype u = B | A(t)",
         Accepts(&[" | variant; A; B", " | variant; B; A(&0(t))"]),
     ),
-    ("type rec a = array<a> and v = A(a)", RefusesLater),
+    ("type rec a = array<a> and v = A(a)", Refuses),
     (
         "type rec b<'q> = array<'q> and v<'p> = A(b<int> as 'x, array<int> as 'x) | B(b<string>)",
-        RefusesLater,
+        Refuses,
     ),
     (
         "type rec v = A(v => int)",
@@ -299,10 +301,10 @@ fn what_is_not_built_declines_under_its_name() {
         ("A | @as(\"b\") B", VariantRuntime),
         ("A | @as(1) B(int)", VariantRuntime),
         ("A | @tag(\"b\") B(int)", VariantRuntime),
-        ("A | @deprecated B", VariantRuntime),
+        ("A | @as([1]) B", VariantRuntime),
         ("A | @unboxed B(int)", Unboxed),
         ("A | @foo @unboxed B(int)", Unboxed),
-        ("A | @foo B(int)", VariantRuntime),
+        ("A | @foo @ppwarning(\"x\") B(int)", WarningAttribute),
         ("A | B({x: int})", InlineRecord),
         ("A | ...k", VariantSpread),
         ("private A | B", PrivateType),
@@ -318,11 +320,6 @@ fn what_is_not_built_declines_under_its_name() {
         }
     }
     for (text, reason) in [
-        ("type t<'a> = A('a) constraint 'a = int", Constraint),
-        (
-            "type rec s = S(t<int>) and t<'a> = A('a) constraint 'a = int",
-            Constraint,
-        ),
         ("@unboxed type t = A(int)", Unboxed),
         ("@tag(\"kind\") type t = A | B(int)", VariantRuntime),
     ] {
@@ -356,7 +353,7 @@ fn an_installed_variant_is_a_datatype() {
     assert_eq!(marked, [true, true, false, false]);
 }
 
-/// `Declined::NotBuilt` is left for an arity of more than 16 bits: of a
+/// `Declined::Arity` is an arity of more than 16 bits: of a
 /// declaration and of a constructor. One argument less is built, and its row
 /// has all of them: 65,535 is 255 in 8 bits.
 #[test]
@@ -367,11 +364,10 @@ fn an_arity_of_more_than_sixteen_bits_is_not_built() {
     let row = side.decls.row_of(side.decls.group);
     let member = side.decls.members[row.members as usize];
     assert_eq!(member.types().len(), 65_535);
-    side.decls
-        .reset(&mut side.c, &mut side.scopes, &mut side.st);
+    side.reset();
     let declaration = format!("type t<{}>\n", list(65_536, ", ", |at| format!("'p{at}")));
     for text in [constructor(65_536), declaration] {
-        assert!(side.judge(&text) == Verdict::Declined(Declined::NotBuilt));
+        assert!(side.judge(&text) == Verdict::Declined(Declined::Arity));
     }
 }
 
@@ -513,7 +509,8 @@ fn new_constructors(side: &mut NewSide) -> Vec<Vec<Constructor>> {
         let members = members.map(|at| {
             let member = side.decls.members[at];
             let mut copies = Vec::new();
-            let types = &side.decls.types[member.types()];
+            let types = side.decls.types[member.types()].to_vec();
+                let types = &types[..];
             let result = side
                 .c
                 .instance_constructor(types, member.result, &mut copies);
@@ -554,8 +551,7 @@ fn predefined_constructors_agree_with_todays_checker() {
     );
     let mut side = NewSide::new();
     assert_eq!(new_constructors(&mut side), today);
-    side.decls
-        .reset(&mut side.c, &mut side.scopes, &mut side.st);
+    side.reset();
     let unit = "type rec t<'a> = None | Some('a, t<'a>) and r = {x: t<int>, y: r}";
     assert!(matches!(side.judge(unit), Verdict::Accepted(_)));
     assert_eq!(new_constructors(&mut side), today);

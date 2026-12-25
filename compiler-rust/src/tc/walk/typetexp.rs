@@ -10,11 +10,17 @@
 //! order, and its [`CoreTypeRow`] is written when it is left.
 
 use super::super::expand::PLAIN_PARAMS;
+use super::super::decl_constraints::same_head;
+use super::super::foreign::{self, DeclaredParams, ForeignTypes, Named, Pattern};
 use super::super::graph::{ARROW, CONSTR, GENERIC, NONE, Node, Param, TUPLE, Ty, VAR};
 use super::super::name_table::{Name, NameTable};
-use super::super::scope::{BinderKind, Key, Namespace, Resolved, ResolvedKind, Scopes};
+use super::super::names::{PathError, PathErrorKind};
+use super::super::scope::{
+    BinderKind, Found, Key, Namespace, ResolvedKind, Scopes, UnitSource,
+};
 use super::super::segment::{EXTENDED, ExtraDescriptor};
 use super::super::unify::Checker;
+use super::super::unit::changes_warnings_any;
 use super::super::{Declined, Stop};
 use crate::intern::StrIdx;
 use crate::parse_arena::{CoreTypeIdx, ParseArena};
@@ -238,6 +244,22 @@ pub struct Frame {
     pub next: u32,
     /// Where the results of its children start in [`AnnotState::values`].
     pub base: u32,
+    /// The type index of a constructor, as `find_type` found it; [`NONE`]
+    /// for any other node.
+    pub type_index: u32,
+}
+
+/// Why a path names no type: 8 bytes. The one fact kept of an error
+/// (CHECKER_REWRITE 10.2, decision 1): the reporter (R8c) prints the prefix
+/// of the path up to `error.component` at `loc`, and which component that is
+/// is known only here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Unbound {
+    pub error: PathError,
+    /// `lid.loc`, whatever the component (`narrow_unbound_lid_error`,
+    /// compiler/ml/typetexp.ml:65-85).
+    pub loc: u32,
 }
 
 /// What the translation of annotations keeps for a worker; the pools are
@@ -259,25 +281,31 @@ pub struct AnnotState {
     /// (compiler/ml/typetexp.ml:237), written with `option`: names are the
     /// worker's. (R5a-3)
     pub underscore: u32,
-    /// By type index: where the declared parameters of the type start in
-    /// `params`, or [`NONE`]; a type beyond the end has none. Written
-    /// only for a type whose row has no `expand::PLAIN_PARAMS`: by
-    /// `decl::Decls::install` for a declaration of the unit (first
-    /// reachable in R5a-8: before it a constraint declines) and by R5a-2
-    /// for a type of another unit. Read by [`Annot::unify_params`]: one
-    /// load. Here and not in `decl::Decls`, whose functions hold it
-    /// mutably while they call the annotation walk.
-    pub params_of: Vec<u32>,
-    /// The generic parameter nodes `params_of` names.
-    pub params: Vec<Ty>,
+    /// The [`Name`] of `option`, which the type of an optional field is found
+    /// by ([`Annot::transl_optional`]). (R5b-2)
+    pub option_name: u32,
+    /// The declared parameters that are no distinct variables. Here and not
+    /// in `decl::Decls`, whose functions hold it mutably while they call the
+    /// annotation walk.
+    pub declared: DeclaredParams,
+    /// The types of other units the unit names. (R5a-2b)
+    pub foreign: ForeignTypes,
+    /// The components of the path being looked up, and the modules it goes
+    /// through: scratch of [`Annot::find_type`]. (R5a-2b)
+    pub path: Vec<Name>,
+    pub modules: Vec<Found>,
+    /// Written with the `Stop::Error` of a path that names nothing; `None`
+    /// for any other error. (R5a-2b)
+    pub unbound: Option<Unbound>,
 }
 
 impl AnnotState {
     /// Forget the unit: the rows of its annotations, the two stacks, the
     /// declared parameters of its types (no predefined type has a row: all
     /// have `PLAIN_PARAMS`), its strings and the variables of its last item.
-    /// `option` and `underscore` are the worker's. The pattern names every
-    /// field. O(1) a pool plus [`TypeVars::reset`]. (R5a-3)
+    /// `option`, `option_name` and `underscore` are the worker's. The pattern names every
+    /// field. O(1) a pool plus [`TypeVars::reset`] and
+    /// [`ForeignTypes::reset`]. (R5a-3)
     pub fn reset(&mut self) {
         let AnnotState {
             vars,
@@ -287,26 +315,35 @@ impl AnnotState {
             values,
             option: _,
             underscore: _,
-            params_of,
-            params,
+            option_name: _,
+            declared,
+            foreign,
+            path,
+            modules,
+            unbound,
         } = self;
         vars.reset(0);
         strs.reset();
         rows.clear();
         frames.clear();
         values.clear();
-        params_of.clear();
-        params.clear();
+        declared.clear();
+        foreign.reset();
+        path.clear();
+        modules.clear();
+        *unbound = None;
     }
 }
 
-/// The translation of annotations, borrowed for an item: 40 bytes of
+/// The translation of annotations, borrowed for an item: 48 bytes of
 /// references, passed by `&mut self`.
 pub struct Annot<'a> {
     pub c: &'a mut Checker,
     pub scopes: &'a mut Scopes,
     pub arena: &'a ParseArena,
     pub st: &'a mut AnnotState,
+    /// Where a unit this worker has not read comes from. (R5a-2b)
+    pub units: &'a mut dyn UnitSource,
 }
 
 impl Annot<'_> {
@@ -378,10 +415,10 @@ impl Annot<'_> {
     ///
     /// Everything else stops with the `Declined` variant of
     /// CHECKER_REWRITE 10.5 when the node is ENTERED, before its children:
-    /// [`Policy::Univars`] (`PolyType`; 10.12, decision 20), a path of
-    /// more than one component (`TypePath`), an object, a polymorphic
-    /// variant, a package, an extension, and a node or a parameter with
-    /// an attribute (`TypeAttribute`).
+    /// [`Policy::Univars`] (`PolyType`; 10.12, decision 20), a path
+    /// [`Annot::find_type`] cannot follow or whose type it cannot enter, an
+    /// object, a polymorphic variant, a package, an extension, and a node whose
+    /// attribute changes the warnings (`WarningAttribute`).
     ///
     /// On `Err` the two stacks are emptied, the graph's level is put back
     /// to what it was at entry (a binder raised it) and the universal
@@ -420,35 +457,163 @@ impl Annot<'_> {
         result
     }
 
-    /// `find_type env lid.loc lid.txt` (compiler/ml/typetexp.ml:98-107)
-    /// for a name of one component: `Scopes::find` in the type
-    /// namespace, then `Scopes::use_found` at `loc` (the open's usage,
-    /// the deprecation and shadowing warnings as rows of
-    /// `Scopes::warnings`), then `Scopes::mark_type` of the binder
-    /// (`Env.lookup_type` marks the type used; inside a recursive group the
-    /// use waits for the declaration it stands in). Answers the
-    /// `Resolved` and the type index (the binder's payload). No binding
-    /// is `Stop::Error` (`Unbound_type_constructor`); a resolution that
-    /// is not a type binder of this unit is `Declined::TypePath`
-    /// (R5a-2). O(1) plus the open layers: 3 steps, one in each of the
-    /// three calls. (R5a-1)
-    pub fn find_type(&mut self, name: Name, loc: u32) -> Result<(u32, u32), Stop> {
-        let key = Key::new(name, Namespace::Type);
-        let Some(found) = self.scopes.find(key) else {
-            return Err(Stop::Error);
+    /// `find_type env lid.loc lid.txt` (compiler/ml/typetexp.ml:98-107):
+    /// what the path names in the type namespace, its uses, and its type
+    /// index: `(Resolved, type index)`.
+    ///
+    /// - *Find.* A name of one component is `Scopes::find`. A longer path is
+    ///   `Scopes::type_path`: the first component a binder, a member of an
+    ///   open or a unit, each later one a search in the table of the module
+    ///   before it, aliases followed.
+    /// - *Use.* `Scopes::use_modules` of the modules on the way, then
+    ///   `Scopes::use_found` of the type, all at `loc` (the usage of an open,
+    ///   the deprecation of a module, then of the type, and the shadowing
+    ///   warnings, as rows of `Scopes::warnings`; the read of an imported
+    ///   type), then `Scopes::mark_type` of a type of this unit
+    ///   (`Env.lookup_type` marks it used; inside a recursive group the use
+    ///   waits for the declaration it stands in).
+    /// - *Type index.* The payload of the binder, or
+    ///   `ForeignTypes::enter` of another unit's declaration, with the
+    ///   spelling of its module when the path goes through an alias. A type
+    ///   of this unit read through an alias declines
+    ///   (`Declined::AliasedLocalType`).
+    ///
+    /// A path that names nothing is `Stop::Error`, with its kind, the failing
+    /// component and `loc` in [`AnnotState::unbound`]
+    /// (`narrow_unbound_lid_error`, 65-85). What the lookup or the type
+    /// needs that is not built declines (`foreign::declined`).
+    ///
+    /// Cost: 3 steps for one component, one in each of the three calls, plus
+    /// the open layers. For n components n steps for the walk, n - 1 for the
+    /// uses of the modules, one search each in a table of m members (log m),
+    /// 1 step an alias, and `ForeignTypes::module_spelling`. For a type of another unit `ForeignTypes::enter`: 1
+    /// step when this unit has it. (R5a-1, R5a-2b)
+    pub fn find_type(&mut self, lid: &Longident, loc: u32) -> Result<(u32, u32), Stop> {
+        let last = Key::new(self.component(lid)?, Namespace::Type);
+        let found = if let Longident::Lident(_) = lid {
+            self.st.modules.clear();
+            self.find_in_scope(last, loc)?
+        } else {
+            self.find_path(lid, loc)?
         };
+        self.use_type(found, last, loc)
+    }
+
+    /// The type a name alone finds in scope. 1 step, plus the open layers.
+    fn find_in_scope(&mut self, key: Key, loc: u32) -> Result<Found, Stop> {
+        let unbound = PathError {
+            kind: PathErrorKind::Unbound,
+            component: 0,
+        };
+        match self.scopes.find(key) {
+            Some(found) => Ok(found),
+            None => Err(self.unbound(unbound, loc)),
+        }
+    }
+
+    /// The end of [`Annot::find_type`]: the uses of what was found for the
+    /// path whose last component is `last` and whose modules are
+    /// [`AnnotState::modules`], and its type index.
+    fn use_type(&mut self, found: Found, last: Key, loc: u32) -> Result<(u32, u32), Stop> {
         // What the open hides is not read here: `find_type` reports
         // nothing of it (the shadowing warning is a row of `use_found`).
-        self.scopes.use_found(found, key, loc);
+        self.scopes.use_found(found, last, loc);
         match found.item.kind() {
             ResolvedKind::Binder(binder)
                 if self.scopes.binders.kind[binder.0 as usize] == BinderKind::Type =>
             {
                 self.scopes.mark_type(binder);
+                if found.layer != NONE || !self.st.modules.is_empty() {
+                    let AnnotState {
+                        foreign, modules, ..
+                    } = &mut *self.st;
+                    let spelling =
+                        foreign.module_spelling(self.scopes, self.units, modules, found.layer);
+                    if spelling != NONE {
+                        return Err(Stop::Declined(Declined::AliasedLocalType));
+                    }
+                }
                 Ok((found.item.0, self.scopes.binders.payload[binder.0 as usize]))
             }
-            _ => Err(Stop::Declined(Declined::TypePath)),
+            ResolvedKind::Import(row) => {
+                let AnnotState {
+                    declared,
+                    foreign,
+                    modules,
+                    ..
+                } = &mut *self.st;
+                let spelling =
+                    foreign.module_spelling(self.scopes, self.units, modules, found.layer);
+                let named = Named {
+                    target: self.scopes.imported_type(row),
+                    spelling,
+                };
+                let type_index = foreign
+                    .enter(self.c, declared, self.scopes, self.units, named)
+                    .map_err(Stop::Declined)?;
+                Ok((found.item.0, type_index))
+            }
+            _ => unreachable!("{NOT_A_FRAME}"),
         }
+    }
+
+    /// The [`Name`] of the last component of a path; a functor application
+    /// declines (`Declined::FunctorApplication`). O(1): one
+    /// [`StrNames::name`].
+    fn component(&mut self, lid: &Longident) -> Result<Name, Stop> {
+        match lid {
+            Longident::Lident(text) | Longident::Ldot(_, text) => {
+                Ok(self.st.strs.name(self.arena, &mut self.scopes.names, *text))
+            }
+            Longident::Lapply(..) => Err(Stop::Declined(Declined::FunctorApplication)),
+        }
+    }
+
+    /// The type a path of two or more components names, its modules used at
+    /// `loc`; the answer has no layer (the open the path starts in is used
+    /// with its first module). 1 step a component to spell the path into
+    /// [`AnnotState::path`], then `Scopes::type_path` and
+    /// `Scopes::use_modules`. A loop: a path of n components uses no stack.
+    fn find_path(&mut self, lid: &Longident, loc: u32) -> Result<Found, Stop> {
+        self.st.path.clear();
+        let mut rest = lid;
+        loop {
+            let name = self.component(rest)?;
+            self.st.path.push(name);
+            match rest {
+                Longident::Ldot(prefix, _) => rest = prefix,
+                _ => break,
+            }
+        }
+        self.st.path.reverse();
+        let AnnotState { path, modules, .. } = &mut *self.st;
+        match self.scopes.type_path(path, modules, self.units) {
+            Ok(found) => {
+                self.scopes
+                    .use_modules(modules, &path[..path.len() - 1], loc);
+                Ok(Found {
+                    layer: NONE,
+                    ..found
+                })
+            }
+            Err(error) => Err(match error.kind {
+                PathErrorKind::Abstract
+                | PathErrorKind::Application
+                | PathErrorKind::Unsupported => Stop::Declined(foreign::declined(error.kind)),
+                PathErrorKind::Unbound
+                | PathErrorKind::UnboundModule
+                | PathErrorKind::Functor
+                | PathErrorKind::MissingAlias
+                | PathErrorKind::RecursiveModule => self.unbound(error, loc),
+            }),
+        }
+    }
+
+    /// `Stop::Error` for a path that names nothing, its [`Unbound`] row
+    /// written. O(1).
+    fn unbound(&mut self, error: PathError, loc: u32) -> Stop {
+        self.st.unbound = Some(Unbound { error, loc });
+        Stop::Error
     }
 
     /// The parameters of a constructor against its arguments, for a type
@@ -468,9 +633,8 @@ impl Annot<'_> {
     /// which is `unify_var`, 2767).
     ///
     /// The declared parameters are the `arity` nodes of
-    /// [`AnnotState::params`] from `AnnotState::params_of[type_index]`
-    /// on, generic; a type index without an entry is
-    /// `Declined::NotBuilt`. `args` is where the translated arguments
+    /// [`AnnotState::declared`] for `type_index` on, generic: every row
+    /// without `PLAIN_PARAMS` has them. `args` is where the translated arguments
     /// start in [`AnnotState::values`], `node` the constructor node,
     /// which the caller has made (nothing can tell that it is made
     /// before the unifications: CHECKER_REWRITE 10.2, decision 12). The
@@ -479,17 +643,34 @@ impl Annot<'_> {
     /// `Stop::Error` (`Type_mismatch`, at the ARGUMENT's location for
     /// `unify_param`).
     ///
-    /// Cost: two copies of the declared parameters (1 step a generic
+    /// Arguments that are an instance as they stand ([`Annot::fits`]) are
+    /// only lowered: the unifications would bind new variables to parts of
+    /// them, each after an occurrence test of all that is below, which for
+    /// uses nested n deep is n * n.
+    ///
+    /// Cost: [`Annot::fits`]. For other arguments two copies of the
+    /// declared parameters (1 step a generic
     /// node copied), 1 step a parameter in each of the two loops, and
     /// the unifications. No allocation beyond the growth of the pools.
-    /// (R5a-2)
+    /// (R5a-2, R5a-8)
     pub fn unify_params(&mut self, type_index: u32, args: u32, node: Ty) -> Result<(), Stop> {
-        let start = match self.st.params_of.get(type_index as usize) {
-            Some(&start) if start != NONE => start,
-            _ => return Err(Stop::Declined(Declined::NotBuilt)),
-        };
+        let start = self.st.declared.of[type_index as usize];
+        debug_assert!(
+            start != NONE,
+            "a type without PLAIN_PARAMS has its parameters"
+        );
         let arity = u32::from(self.c.types.info(type_index).arity);
         let mark = self.st.values.len();
+        let fits = self.fits(type_index, arity, args);
+        self.st.values.truncate(mark);
+        if fits {
+            for at in args..args + arity {
+                let arg = self.st.values[at as usize];
+                let level = self.c.g.level;
+                self.c.lower(arg, level).map_err(|_clash| Stop::Error)?;
+            }
+            return Ok(());
+        }
         // typetexp.ml:373-385: `instance_list decl.type_params`, then
         // `unify_var` of each instance with its argument.
         let result = self.unify_instances(start, arity, args);
@@ -503,6 +684,83 @@ impl Annot<'_> {
         self.c.g.level = level;
         self.st.values.truncate(mark);
         result
+    }
+
+    /// The arguments of `node` unified with an instance of the parameters of
+    /// its type, for `Decls::settle_parameters`; undone, and `false`, when
+    /// they clash. The cost of [`Annot::fits`]; for arguments that are no
+    /// instance as they stand, of [`Annot::unify_instances`]. (R5a-8)
+    pub fn settle(&mut self, node: Node) -> bool {
+        let mark = self.st.values.len();
+        let first = node.b as usize + 1;
+        let arguments = first..first + node.arity() as usize;
+        self.st.values.extend_from_slice(&self.c.g.lists[arguments]);
+        let fits = self.fits(node.a, node.arity(), mark as u32);
+        self.st.values.truncate(mark + node.arity() as usize);
+        if fits {
+            self.st.values.truncate(mark);
+            return true;
+        }
+        let start = self.st.declared.of[node.a as usize];
+        let trace = self.c.trace.len();
+        let token = self.c.g.speculate();
+        let settled = self.unify_instances(start, node.arity(), mark as u32).is_ok();
+        if settled {
+            self.c.g.keep(token);
+        } else {
+            self.c.restore(token);
+            self.c.trace.truncate(trace);
+        }
+        self.st.values.truncate(mark);
+        settled
+    }
+
+    /// Whether the `arity` arguments at `args` have, without an expansion,
+    /// the structure of the declared parameters, and one node, or one
+    /// constructor without arguments, wherever those have one; two nodes of
+    /// that become one. Not asked below a binder: a universal variable there clashes
+    /// (`occur_univar`, compiler/ml/ctype.ml:1570-1615). The parts are left on
+    /// [`AnnotState::values`]. 1 step a node of the parameters. (R5a-8)
+    fn fits(&mut self, type_index: u32, arity: u32, args: u32) -> bool {
+        if !self.st.vars.univars.is_empty() {
+            return false;
+        }
+        let rows = self.st.declared.patterns(self.c, type_index, arity);
+        let first = self.st.values.len();
+        for row in rows.clone() {
+            #[cfg(test)]
+            super::super::steps::tick();
+            let Pattern { node, parent, at, same } = self.st.declared.patterns[row];
+            let value = if parent == NONE {
+                self.st.values[(args + at) as usize]
+            } else {
+                let above = self.st.values[first + parent as usize];
+                let above = self.c.g.nodes[above.0 as usize];
+                self.c.child(above, at).expect("a structure of the shape has the child")
+            };
+            let value = self.c.g.repr(value);
+            self.st.values.push(value);
+            let declared = self.c.g.nodes[node.0 as usize];
+            let fits = if same != NONE {
+                let other = self.st.values[first + same as usize];
+                let [left, right] = [other, value].map(|ty| self.c.g.nodes[ty.0 as usize]);
+                let one = left.tag() == CONSTR && left.arity() == 0 && same_head(self.c, left, right);
+                if one && other != value {
+                    // What the unification of the two leaves.
+                    self.c.g.link(value, other);
+                    if left.level > right.level && self.c.lower(other, right.level).is_err() {
+                        return false;
+                    }
+                }
+                other == value || one
+            } else {
+                declared.tag() == VAR || same_head(self.c, self.c.g.nodes[value.0 as usize], declared)
+            };
+            if !fits {
+                return false;
+            }
+        }
+        !rows.is_empty()
     }
 
     /// `globalize_used_variables env fixed` (compiler/ml/typetexp.ml:
@@ -562,6 +820,38 @@ impl Annot<'_> {
         Ok(ty)
     }
 
+    /// The type of an optional field `x?: styp` of a declaration
+    /// (compiler/ml/typedecl.ml:648-665, 1692): [`Annot::transl_simple_type`] of
+    /// `option<styp>`, written by the compiler with the NAME `option`. So the
+    /// type is the `option` in scope, which the program may have declared
+    /// itself: `type option<'a> = Mine('a)` makes the field a `Mine`, and
+    /// `type option = int` makes `x?: int` an error. No node of the tree is
+    /// made. `loc` is that of `styp` (`typ.ptyp_loc`).
+    ///
+    /// Cost: that of the annotation, the 3 steps of [`Annot::find_type`] and
+    /// one node.
+    pub fn transl_optional(&mut self, root: CoreTypeIdx) -> Result<Ty, Stop> {
+        self.st.vars.drop_univars();
+        self.st.vars.forget_used();
+        let loc = self.arena.get_core_type(root).ptyp_loc.0;
+        let last = Key::new(Name(self.st.option_name), Namespace::Type);
+        self.st.modules.clear();
+        let found = self.find_in_scope(last, loc)?;
+        let (_, type_index) = self.use_type(found, last, loc)?;
+        // One argument is given. For a type of two parameters or more an `_`
+        // would stand for all, and a declaration refuses it (typetexp.ml:300).
+        if self.c.types.info(type_index).arity != 1 {
+            return Err(Stop::Error);
+        }
+        let ty = self.transl_type(root, Policy::Fixed)?;
+        let base = self.st.values.len();
+        self.st.values.push(ty);
+        let result = self.constructor(type_index, base);
+        self.st.values.truncate(base);
+        self.globalize(true)?;
+        result
+    }
+
     /// `transl_type_scheme env styp` (compiler/ml/typetexp.ml:751-756):
     /// [`TypeVars::reset`] at the current level, `begin_def`,
     /// [`Annot::transl_simple_type`] without the fixed policy,
@@ -593,7 +883,9 @@ impl Annot<'_> {
     ///   `validate_name`.
     ///
     /// The parser writes nothing else there (264, `assert false`). A
-    /// parameter with an attribute declines (`TypeAttribute`). The names a
+    /// parameter whose attribute changes the warnings declines
+    /// (`WarningAttribute`, 266-270); only a ppx can write one, the grammar has
+    /// no attribute there. The names a
     /// declaration has are found by index: 1 step a parameter, whatever
     /// their number. (R5a-3)
     pub fn transl_type_param(&mut self, node: CoreTypeIdx) -> Result<Ty, Stop> {
@@ -601,8 +893,8 @@ impl Annot<'_> {
         super::super::steps::tick();
         let arena = self.arena;
         let core = arena.get_core_type(node);
-        if !core.ptyp_attributes.is_empty() {
-            return Err(Stop::Declined(Declined::TypeAttribute));
+        if changes_warnings_any(arena, &core.ptyp_attributes) {
+            return Err(Stop::Declined(Declined::WarningAttribute));
         }
         let global = self.st.vars.global_level;
         let ty = match &core.ptyp_desc {
@@ -623,7 +915,7 @@ impl Annot<'_> {
                 self.add_declared(name, ty, core.ptyp_loc.0);
                 ty
             }
-            _ => return Err(NOT_A_FRAME),
+            _ => unreachable!("{NOT_A_FRAME}"),
         };
         self.set_row(node, CoreTypeRow { ty, resolved: NONE });
         Ok(ty)
@@ -678,12 +970,10 @@ impl Annot<'_> {
     }
 }
 
-/// What the helpers of [`Annot::transl_type`] answer for a frame whose
-/// node is not a tuple, a constructor or an arrow, and for a
-/// constructor's row whose `Resolved` is not a binder. `Annot::enter`
-/// pushes no such frame and writes no such row, so no program reaches
-/// it; the helpers stay total without a panic.
-const NOT_A_FRAME: Stop = Stop::Declined(Declined::NotBuilt);
+/// Why the helpers of [`Annot::transl_type`] meet no other node: `Annot::enter`
+/// pushes a frame for a tuple, a constructor, an arrow, an alias and a binder
+/// only, and a name in the type namespace is a type.
+const NOT_A_FRAME: &str = "a node without a frame";
 
 /// `validate_name` (compiler/ml/typetexp.ml:224-231): the name field of a
 /// new variable written `text`, whose [`Name`] is `name`: the name when its
@@ -710,6 +1000,34 @@ fn arrow_params<'p>(arena: &'p ParseArena, first: &'p TypeArg) -> &'p [TypeArg] 
 }
 
 impl Annot<'_> {
+    /// The node of type `type_index` over the values from `base` on, its
+    /// arguments (compiler/ml/typetexp.ml:372-389). O(arguments), the lowering
+    /// of each, and [`Annot::unify_params`] for a type without `PLAIN_PARAMS`.
+    fn constructor(&mut self, type_index: u32, base: usize) -> Result<Ty, Stop> {
+        let level = self.c.g.level;
+        let plain = self.c.types.info(type_index).reserved & PLAIN_PARAMS != 0;
+        if plain {
+            for at in base..self.st.values.len() {
+                let arg = self.st.values[at];
+                self.c.lower(arg, level).map_err(|_clash| Stop::Error)?;
+            }
+        }
+        let count = (self.st.values.len() - base) as u32;
+        let b = self.c.g.lists.len() as u32;
+        self.c.g.lists.push(Ty(NONE));
+        self.c.g.lists.extend_from_slice(&self.st.values[base..]);
+        let constr = self.c.g.push(Node {
+            head: CONSTR | count << 8,
+            level,
+            a: type_index,
+            b,
+        });
+        if !plain {
+            self.unify_params(type_index, base as u32, constr)?;
+        }
+        Ok(constr)
+    }
+
     /// The loop of [`Annot::transl_type`]: the root entered, then while a
     /// frame is on the stack its next child entered or, when it has none
     /// left, the frame left and its node pushed in place of its
@@ -774,11 +1092,12 @@ impl Annot<'_> {
 
     /// Push the frame of a tuple, a constructor or an arrow whose children
     /// start at the top of [`AnnotState::values`]. Amortized O(1).
-    fn push_frame(&mut self, node: CoreTypeIdx) {
+    fn push_frame(&mut self, node: CoreTypeIdx, type_index: u32) {
         self.st.frames.push(Frame {
             node: node.0,
             next: 0,
             base: self.st.values.len() as u32,
+            type_index,
         });
     }
 
@@ -787,7 +1106,7 @@ impl Annot<'_> {
     /// [`AnnotState::values`]; a tuple, an arrow or a constructor gets
     /// its row (a constructor's with its `Resolved`, found here before
     /// any argument) and a frame. Every other description, and a node
-    /// with an attribute, declines here, before its children. O(1) plus,
+    /// whose attribute changes the warnings, declines here, before its children. O(1) plus,
     /// for a variable, one [`StrNames::name`] and one
     /// [`TypeVars::used`] (and `Checker::copy` of a generic node), for a
     /// constructor one [`StrNames::name`] and [`Annot::find_type`] (3
@@ -798,9 +1117,9 @@ impl Annot<'_> {
         let arena = self.arena;
         let core = arena.get_core_type(node);
         // `Builtin_attributes.warning_scope` (typetexp.ml:281-282) is not
-        // built: CHECKER_REWRITE 10.4.
-        if !core.ptyp_attributes.is_empty() {
-            return Err(Stop::Declined(Declined::TypeAttribute));
+        // built: CHECKER_REWRITE 10.4. It is all that reads an attribute here.
+        if changes_warnings_any(arena, &core.ptyp_attributes) {
+            return Err(Stop::Declined(Declined::WarningAttribute));
         }
         let leaf = match &core.ptyp_desc {
             // typetexp.ml:296-303.
@@ -837,11 +1156,8 @@ impl Annot<'_> {
             }
             // typetexp.ml:358-371: the type found first, then the count.
             CoreTypeDesc::Ptyp_constr((lid, list)) => {
-                let Longident::Lident(text) = arena.get_longident(lid.txt) else {
-                    return Err(Stop::Declined(Declined::TypePath));
-                };
-                let name = self.st.strs.name(arena, &mut self.scopes.names, *text);
-                let (resolved, type_index) = self.find_type(name, lid.loc.0)?;
+                let path = arena.get_longident(lid.txt);
+                let (resolved, type_index) = self.find_type(path, lid.loc.0)?;
                 let info = self.c.types.info(type_index);
                 let arity = u32::from(info.arity);
                 let args = arena.type_list(*list);
@@ -852,12 +1168,12 @@ impl Annot<'_> {
                     return Err(Stop::Error);
                 }
                 self.set_row(node, CoreTypeRow { ty: Ty(NONE), resolved });
-                self.push_frame(node);
+                self.push_frame(node, type_index);
                 return Ok(());
             }
             CoreTypeDesc::Ptyp_tuple(_) | CoreTypeDesc::Ptyp_arrow(_) => {
                 self.set_row(node, NO_ROW);
-                self.push_frame(node);
+                self.push_frame(node, NONE);
                 return Ok(());
             }
             CoreTypeDesc::Ptyp_object(_) => return Err(Stop::Declined(Declined::ObjectType)),
@@ -887,7 +1203,7 @@ impl Annot<'_> {
                     }
                 };
                 self.set_row(node, NO_ROW);
-                self.push_frame(node);
+                self.push_frame(node, NONE);
                 self.st.values.push(var);
                 if new {
                     self.st.values.push(Ty(name.0));
@@ -921,7 +1237,7 @@ impl Annot<'_> {
                     vars.univar_heads[at] = row as u32;
                 }
                 self.set_row(node, NO_ROW);
-                self.push_frame(node);
+                self.push_frame(node, NONE);
                 return Ok(());
             }
             CoreTypeDesc::Ptyp_package(_) => return Err(Stop::Declined(Declined::PackageType)),
@@ -932,23 +1248,13 @@ impl Annot<'_> {
         Ok(())
     }
 
-    /// The type index of a constructor's frame: the payload of the binder
-    /// its row's `Resolved` names. O(1): two loads.
-    fn type_index(&self, node: u32) -> Result<u32, Stop> {
-        match Resolved(self.st.rows[node as usize].resolved).kind() {
-            ResolvedKind::Binder(binder) => Ok(self.scopes.binders.payload[binder.0 as usize]),
-            _ => Err(NOT_A_FRAME),
-        }
-    }
-
     /// The child of `frame` to enter next, or `None` when it has none
     /// left: a tuple's components in order (typetexp.ml:353-357), a
     /// constructor's arguments in order with the one `_` of a type of two
     /// or more parameters given once per parameter (360-365), an arrow's
     /// parameters in order and then its result (321-352). A fixed
-    /// parameter is `Stop::Error` (`Location.raise_errorf`, 335) and a
-    /// parameter with an attribute declines (`TypeAttribute`), both when
-    /// the walk reaches them. O(1): for an arrow one read of the arena's
+    /// parameter is `Stop::Error` (`Location.raise_errorf`, 335) when the
+    /// walk reaches it; a parameter's own attributes are not read (326-332). O(1): for an arrow one read of the arena's
     /// table of grouped arrows; for a repeated `_` one `TypeInfo` load.
     fn child(&self, frame: Frame) -> Result<Option<CoreTypeIdx>, Stop> {
         let arena = self.arena;
@@ -961,7 +1267,7 @@ impl Annot<'_> {
                 // One `_`: as many times as the type has parameters (the
                 // arity was checked when the node was entered).
                 [any] if matches!(arena.get_core_type(*any).ptyp_desc, CoreTypeDesc::Ptyp_any) => {
-                    let arity = usize::from(self.c.types.info(self.type_index(frame.node)?).arity);
+                    let arity = usize::from(self.c.types.info(frame.type_index).arity);
                     (next < arity).then_some(*any)
                 }
                 args => args.get(next).copied(),
@@ -974,15 +1280,12 @@ impl Annot<'_> {
                         if param.fixed.is_some() {
                             return Err(Stop::Error);
                         }
-                        if !param.attrs.is_empty() {
-                            return Err(Stop::Declined(Declined::TypeAttribute));
-                        }
                         Some(param.typ)
                     }
                     None => (next == params.len()).then_some(*ret),
                 }
             }
-            _ => return Err(NOT_A_FRAME),
+            _ => unreachable!("{NOT_A_FRAME}"),
         })
     }
 
@@ -1029,27 +1332,7 @@ impl Annot<'_> {
             // is made and then `Annot::unify_params` runs (typetexp.ml:
             // 373-389).
             CoreTypeDesc::Ptyp_constr(_) => {
-                let type_index = self.type_index(frame.node)?;
-                let plain = self.c.types.info(type_index).reserved & PLAIN_PARAMS != 0;
-                if plain {
-                    for at in base..self.st.values.len() {
-                        let arg = self.st.values[at];
-                        self.c.lower(arg, level).map_err(|_clash| Stop::Error)?;
-                    }
-                }
-                let b = self.c.g.lists.len() as u32;
-                self.c.g.lists.push(Ty(NONE));
-                self.c.g.lists.extend_from_slice(&self.st.values[base..]);
-                let constr = self.c.g.push(Node {
-                    head: CONSTR | count << 8,
-                    level,
-                    a: type_index,
-                    b,
-                });
-                if !plain {
-                    self.unify_params(type_index, base as u32, constr)?;
-                }
-                constr
+                self.constructor(frame.type_index, base)?
             }
             CoreTypeDesc::Ptyp_arrow(arrow) => {
                 let (first, _, _) = &**arrow;
@@ -1118,7 +1401,7 @@ impl Annot<'_> {
                 }
             }
             CoreTypeDesc::Ptyp_poly(poly) => self.leave_poly(base, poly.0.len())?,
-            _ => return Err(NOT_A_FRAME),
+            _ => unreachable!("{NOT_A_FRAME}"),
         })
     }
 
@@ -1271,22 +1554,8 @@ impl Annot<'_> {
     /// step a generic node copied, 1 step a parameter, and the
     /// unifications; no allocation beyond the growth of the pools.
     fn unify_instances(&mut self, start: u32, arity: u32, args: u32) -> Result<(), Stop> {
-        let first = self.c.g.nodes.len();
         let mark = self.st.values.len();
-        self.c.g.copy_begin();
-        for at in start..start + arity {
-            let param = self.st.params[at as usize];
-            let copy = self.c.g.copy_ref(param);
-            self.st.values.push(copy);
-        }
-        self.c.g.copy_drain();
-        // `Checker::copy` after `Graph::copy` (expand.rs).
-        let cells = !self.c.extras.descriptors.is_empty();
-        if self.c.memo.live != 0 || cells {
-            self.c.extras.copying = true;
-            self.c.link_memorized(first, NONE, cells);
-            self.c.extras.copying = false;
-        }
+        self.copy_params(start, arity);
         for at in 0..arity as usize {
             #[cfg(test)]
             super::super::steps::tick();
@@ -1295,6 +1564,41 @@ impl Annot<'_> {
             self.c.unify_var(param, arg).map_err(|_clash| Stop::Error)?;
         }
         Ok(())
+    }
+
+    /// The `arity` declared parameters from `start` of
+    /// [`AnnotState::declared`], copied in one session and pushed on
+    /// [`AnnotState::values`]. 1 step a generic node copied.
+    fn copy_params(&mut self, start: u32, arity: u32) {
+        let first = self.c.g.nodes.len();
+        self.c.g.copy_begin();
+        for at in start..start + arity {
+            let param = self.st.declared.nodes[at as usize];
+            let copy = self.c.g.copy_ref(param);
+            self.st.values.push(copy);
+        }
+        self.c.g.copy_drain();
+        self.copied(first);
+    }
+
+    /// The pass `Checker::copy` runs after `Graph::copy` (expand.rs), over the
+    /// nodes a copy session made from `first` on. O(1) when no name is
+    /// memorized and no type has a descriptor, else 1 step a node made.
+    pub(crate) fn copied(&mut self, first: usize) {
+        let cells = !self.c.extras.descriptors.is_empty();
+        if self.c.memo.live != 0 || cells {
+            self.c.extras.copying = true;
+            self.c.link_memorized(first, NONE, cells);
+            self.c.extras.copying = false;
+        }
+    }
+
+    /// An instance of the declared parameters of a type without
+    /// `expand::PLAIN_PARAMS`, on [`AnnotState::values`].
+    /// The cost of [`Annot::copy_params`]. (R5a-8)
+    pub fn instance_params(&mut self, type_index: u32) {
+        let arity = u32::from(self.c.types.info(type_index).arity);
+        self.copy_params(self.st.declared.of[type_index as usize], arity);
     }
 
     /// `instance env ty` of a variable's node (compiler/ml/ctype.ml:
@@ -1320,7 +1624,9 @@ mod tests {
     fn sizes() {
         assert_eq!(std::mem::size_of::<CoreTypeRow>(), 8);
         assert_eq!(std::mem::size_of::<UsedVar>(), 12);
-        assert_eq!(std::mem::size_of::<Frame>(), 12);
+        assert_eq!(std::mem::size_of::<Unbound>(), 8);
+        assert_eq!(std::mem::size_of::<Annot<'_>>(), 48);
+        assert_eq!(std::mem::size_of::<Frame>(), 16);
         assert_eq!(std::mem::size_of::<Policy>(), 1);
         // Passed by `&mut self`; the value a call passes down is the node
         // and the policy, 5 bytes.

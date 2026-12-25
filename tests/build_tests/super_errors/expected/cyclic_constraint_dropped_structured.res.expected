@@ -1,0 +1,10 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/cyclic_constraint_dropped_structured.res[0m:[2m2:48-62[0m
+
+  1 [2m│[0m // The abbreviation drops its parameter, and `t2` is no pair.
+  [1;31m2[0m [2m│[0m type rec t1<'a> = int constraint 'a = ('x, 'y) [1;31mand t2 = t1<t2>[0m
+  3 [2m│[0m 
+
+  The definition of t2 contains a cycle:
+  t1<t2>

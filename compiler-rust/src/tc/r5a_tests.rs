@@ -12,6 +12,7 @@
 //! do: the predefined types through `Decls::predefine`, and the two
 //! abstract types of [`PRELUDE`] as rows and binders.
 
+use super::decl_oracle::Published;
 use super::decl::Decls;
 use super::expand::{LOCAL, PLAIN_PARAMS, TypeInfo, TypeTable};
 use super::graph::{ARROW, CONSTR, Graph, NONE, TUPLE, Ty, VAR};
@@ -94,9 +95,11 @@ const REJECTED: [&str; 5] = [
 const DECLINED: [(&str, Declined); 5] = [
     ("{\"x\": int}", Declined::ObjectType),
     ("[#a | #b]", Declined::PolyVariantType),
-    ("M.t", Declined::TypePath),
     ("module(S)", Declined::PackageType),
-    ("(@as(\"x\") int) => int", Declined::TypeAttribute),
+    // On the result, and on the parameter's type: a parameter's own
+    // attributes are not read (typetexp.ml:326-332).
+    ("int => @warning(\"-3\") int", Declined::WarningAttribute),
+    ("array<@warnerror(\"+3\") int>", Declined::WarningAttribute),
 ];
 
 fn external(annotation: &str) -> String {
@@ -151,6 +154,7 @@ struct World {
     scopes: Scopes,
     decls: Decls,
     st: AnnotState,
+    units: Published,
 }
 
 fn world() -> World {
@@ -158,7 +162,7 @@ fn world() -> World {
         c: Checker::new(Graph::default(), TypeTable::default()),
         scopes: Scopes::new(),
         decls: Decls::default(),
-        st: AnnotState::default(),
+        st: AnnotState::default(), units: Published::default(),
     };
     w.scopes.enter();
     w.decls.predefine(&mut w.c, &mut w.scopes, &mut w.st);
@@ -202,6 +206,7 @@ fn translate(w: &mut World, arena: &ParseArena, root: CoreTypeIdx, policy: Polic
         scopes: &mut w.scopes,
         arena,
         st: &mut w.st,
+        units: &mut w.units,
     }
     .transl_type(root, policy)
 }
@@ -455,7 +460,7 @@ fn unbuilt_annotations_decline() {
 fn the_predefined_types_are_rows_and_binders() {
     use super::expand::{DATATYPE, PREDEF};
     // The binders are bound in the scope that is current at the call
-    // (scope 0 here), and no scope is entered or left: 18 log entries in
+    // (scope 0 here), and no scope is entered or left: the log entries are in
     // one active scope. A body that enters a scope of its own fails
     // (seen: 2 active scopes).
     let mut c = Checker::new(Graph::default(), TypeTable::default());
@@ -465,9 +470,44 @@ fn the_predefined_types_are_rows_and_binders() {
     Decls::default().predefine(&mut c, &mut scopes, &mut st);
     assert_eq!(scopes.current, scope);
     assert_eq!(scopes.entered.len(), 1);
-    assert_eq!(scopes.log.len(), super::decl::PREDEFINED.len());
-    assert_eq!(scopes.binders.len() as usize, super::decl::PREDEFINED.len());
+    let constructors: Vec<_> = super::decl::PREDEFINED
+        .iter()
+        .enumerate()
+        .flat_map(|(at, declared)| declared.constructors.iter().map(move |(name, _)| (at, *name)))
+        .collect();
+    let bound = super::decl::PREDEFINED.len() + constructors.len() + 9;
+    assert_eq!(scopes.log.len(), bound);
+    assert_eq!(scopes.binders.len() as usize, bound);
     let mut w = world();
+    // Each constructor is the member of its type, and the nine exceptions
+    // (compiler/ml/predef.ml:442-458) are no member.
+    for (owner, name) in constructors {
+        let key = Key::new(w.scopes.names.intern(name), Namespace::Constructor);
+        let ResolvedKind::Binder(binder) = w.scopes.find(key).expect(name).item.kind() else {
+            panic!("a binder")
+        };
+        let member = w.scopes.binders.payload[binder.0 as usize];
+        let row = w.decls.rows[owner];
+        assert!((row.members..row.members + row.member_len).contains(&member), "{name}");
+        assert_eq!(w.decls.members[member as usize].name, key.name(), "{name}");
+    }
+    for name in [
+        "Match_failure",
+        "Invalid_argument",
+        "Failure",
+        "JsExn",
+        "Not_found",
+        "End_of_file",
+        "Division_by_zero",
+        "Assert_failure",
+        "Undefined_recursive_module",
+    ] {
+        let key = Key::new(w.scopes.names.intern(name), Namespace::Constructor);
+        let ResolvedKind::Binder(binder) = w.scopes.find(key).expect(name).item.kind() else {
+            panic!("a binder")
+        };
+        assert_eq!(w.scopes.binders.kind[binder.0 as usize], super::scope::BinderKind::Extension);
+    }
     assert_eq!(w.decls.first, super::decl::PREDEFINED.len() as u32);
     for (index, declared) in super::decl::PREDEFINED.iter().enumerate() {
         let name = declared.name;
@@ -511,9 +551,7 @@ fn declare_shared(w: &mut World, name: &str) -> u32 {
         a: NONE,
         b: serial,
     });
-    w.st.params_of.resize(type_index as usize + 1, NONE);
-    w.st.params_of[type_index as usize] = w.st.params.len() as u32;
-    w.st.params.extend_from_slice(&[shared, shared]);
+    w.st.declared.add(type_index, &[shared, shared]);
     let name = w.scopes.names.intern(name);
     let binder =
         w.scopes

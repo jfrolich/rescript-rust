@@ -49,15 +49,6 @@ pub fn same_vident(left: VRef<'_>, right: VRef<'_>) -> bool {
     }
 }
 
-/// Structural `VIdent` equality (the derived `PartialEq` of the tree IR).
-pub fn vident_eq(left: VRef<'_>, right: VRef<'_>) -> bool {
-    match (left, right) {
-        (VRef::Id(l), VRef::Id(r)) => l == r,
-        (VRef::Qualified(lm, lmem), VRef::Qualified(rm, rmem)) => lm == rm && lmem == rmem,
-        _ => false,
-    }
-}
-
 fn same_vident_kind(left: &Kind, right: &Kind) -> bool {
     match (left, right) {
         (Kind::Ml, Kind::Ml) | (Kind::Runtime, Kind::Runtime) => true,
@@ -99,7 +90,17 @@ pub fn is_undefined(a: &JsArena, e: Expr) -> bool {
     matches!(a.ek(e), ExprKind::Undefined { .. })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The nodes `expression_has_no_side_effects` read, for the tests of its callers.
+    pub(crate) static PURITY_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `Js_analyzer.no_side_effect_expression` (js_analyzer.ml:105): evaluating
+/// `expr` runs no code and throws nothing. Cost: O(nodes of `expr`).
 pub(crate) fn expression_has_no_side_effects(a: &JsArena, expr: Expr) -> bool {
+    #[cfg(test)]
+    PURITY_STEPS.with(|steps| steps.set(steps.get() + 1));
     let pure = |e: Expr| expression_has_no_side_effects(a, e);
     match a.ek(expr) {
         ExprKind::Undefined { .. }
@@ -109,10 +110,9 @@ pub(crate) fn expression_has_no_side_effects(a: &JsArena, expr: Expr) -> bool {
         | ExprKind::Qualified(_)
         | ExprKind::Fun(_)
         | ExprKind::Number(_)
-        | ExprKind::JsonLiteral(_)
         | ExprKind::Str(_)
-        | ExprKind::TemplateLiteral(_) => true,
-        ExprKind::InterpolatedTemplate(_, values) => a.exprs(values).iter().all(|v| pure(*v)),
+        | ExprKind::TemplateLiteral(_)
+        | ExprKind::JsonLiteral(_) => true,
         ExprKind::StaticIndex(target, _, _) => pure(target),
         ExprKind::ArrayIndex(left, right)
         | ExprKind::In(left, right)
@@ -126,26 +126,48 @@ pub(crate) fn expression_has_no_side_effects(a: &JsArena, expr: Expr) -> bool {
         | ExprKind::CamlBlockTag(inner, _)
         | ExprKind::OptionalBlock(inner, _) => pure(inner),
         ExprKind::Array(items, _) | ExprKind::CamlBlock(items, _, _) => {
-            a.exprs(items).iter().all(|v| pure(*v))
+            a.exprs(items).iter().all(|e| pure(*e))
         }
-        // A `Spread` entry may run getters or proxy traps; a record spread
-        // reads plain data.
-        ExprKind::Object(props) => a
-            .props(props)
-            .iter()
-            .all(|&(name, value)| name != PropName::Spread && pure(value)),
         ExprKind::Jsx(_) => false,
+        ExprKind::Object(props) => a.props(props).iter().all(|(name, value)| match name {
+            PropName::Spread => false,
+            PropName::Lit(_) | PropName::Symbol | PropName::RecordSpread => pure(*value),
+        }),
         ExprKind::Cond(test, consequent, alternate) => {
             pure(test) && pure(consequent) && pure(alternate)
         }
-        ExprKind::Bin(op, left, right) => op != BinOp::Eq && pure(left) && pure(right),
-        ExprKind::TaggedTemplate(tag, _, values) => {
-            pure(tag) && a.exprs(values).iter().all(|v| pure(*v))
+        ExprKind::Bin(BinOp::Eq, _, _) => false,
+        ExprKind::Bin(op @ (BinOp::Pow | BinOp::Div | BinOp::Mod), left, right) => {
+            // js_analyzer.ml: on BigInt operands these throw (`**` on a
+            // negative exponent, `/` and `%` on a zero divisor). The operand
+            // types are not known here, so only a literal right operand that
+            // cannot throw is taken as pure.
+            let safe_literal = match a.ek(right) {
+                ExprKind::Number(n) => match a.number(n) {
+                    Number::BigInt(lit) => {
+                        if op == BinOp::Pow {
+                            lit.positive
+                        } else {
+                            lit.value != "0"
+                        }
+                    }
+                    Number::Int { i, .. } => op == BinOp::Pow || *i != 0,
+                    Number::Float(_) => true,
+                },
+                _ => false,
+            };
+            safe_literal && pure(left)
         }
+        ExprKind::Bin(_, left, right) => pure(left) && pure(right),
+        ExprKind::TaggedTemplate(tag, _, values) => {
+            pure(tag) && a.exprs(values).iter().all(|e| pure(*e))
+        }
+        ExprKind::InterpolatedTemplate(_, values) => a.exprs(values).iter().all(|e| pure(*e)),
         ExprKind::Call(func, args, _)
-            if is_array_is_array_callee(a, func) && a.exprs(args).len() == 1 =>
+            if a.exprs(args).len() == 1
+                && is_array_is_array_callee(a, func) =>
         {
-            a.exprs(args).iter().all(|v| pure(*v))
+            pure(a.exprs(args)[0])
         }
         ExprKind::FlatCall(_, _)
         | ExprKind::Call(_, _, _)
@@ -495,13 +517,8 @@ pub mod exp {
         if let Some(expr) = rewrite_length_bin_comparison(op, left, right, j) {
             return expr;
         }
-        if let Some(value) = fold_int_comparison(j, op, left, right) {
-            return bool(value, j);
-        }
-        if let Some(value) = fold_strict_comparison(j, op, left, right) {
-            return bool(value, j);
-        }
         match op {
+            BinOp::EqEqEq => triple_equal(left, right, j),
             BinOp::And => js_and(left, right, j),
             BinOp::Or => js_or(left, right, j),
             _ => raw_bin(op, left, right, j),
@@ -654,32 +671,6 @@ pub mod exp {
         }
     }
 
-    fn fold_int_comparison(j: &JsArena, op: BinOp, left: Expr, right: Expr) -> Option<bool> {
-        let (Some(left_int), Some(right_int)) = (int_of(j, left), int_of(j, right)) else {
-            return None;
-        };
-        // OCaml's Js_exp_make.int_comp compares the left literal via
-        // Ext_int.int32_unsigned_to_int and the right via Int32.to_int.
-        let left_int = (left_int as u32) as i64;
-        let right_int = right_int as i64;
-        Some(match op {
-            BinOp::Lt => left_int < right_int,
-            BinOp::Le => left_int <= right_int,
-            BinOp::Gt => left_int > right_int,
-            BinOp::Ge => left_int >= right_int,
-            _ => return None,
-        })
-    }
-
-    fn fold_strict_comparison(j: &JsArena, op: BinOp, left: Expr, right: Expr) -> Option<bool> {
-        // OCaml's `Js_exp_make.bin` (js_exp_make.ml:623-631) routes only
-        // `EqEqEq` through `triple_equal`; `NotEqEq` has no symmetric fold.
-        if !matches!(op, BinOp::EqEqEq) {
-            return None;
-        }
-        fold_strict_equality(j, left, right)
-    }
-
     fn rewrite_length_bin_comparison(
         op: BinOp,
         left: Expr,
@@ -699,49 +690,48 @@ pub mod exp {
         }
     }
 
-    pub(crate) fn fold_strict_equality(j: &JsArena, left: Expr, right: Expr) -> Option<bool> {
-        match (j.ek(left), j.ek(right)) {
-            (ExprKind::OptionalBlock(l, _), ExprKind::OptionalBlock(r, _)) => {
-                return fold_strict_equality(j, l, r);
+    /// js_exp_make.ml:764-783 `triple_equal`. Two options are compared by what
+    /// is in them, also when that decides nothing: `Some(x) === Some(y)` is
+    /// `x === y`. One step per `Some`.
+    fn triple_equal(mut left: Expr, mut right: Expr, j: &mut JsArena) -> Expr {
+        while let (ExprKind::OptionalBlock(l, _), ExprKind::OptionalBlock(r, _)) = (j.ek(left), j.ek(right)) {
+            (left, right) = (l, r);
+        }
+        let folded = match (j.ek(left), j.ek(right)) {
+            _ if is_nullish_literal(j, left) && is_nullish_eq_impossible_non_null_expr(j, right)
+                || is_nullish_literal(j, right) && is_nullish_eq_impossible_non_null_expr(j, left) =>
+            {
+                Some(false)
             }
             (ExprKind::Number(_), ExprKind::Number(_)) => {
-                if let (Some(l), Some(r)) = (int_of(j, left), int_of(j, right)) {
-                    return Some(l == r);
-                }
+                int_of(j, left).zip(int_of(j, right)).map(|(l, r)| l == r)
             }
-            _ => {}
-        }
-
-        // js_exp_make.ml `string_comp`: literal strings compare by semantic value.
-        if let (Some(l), Some(r)) = (
-            string_literal_semantic(j, left),
-            string_literal_semantic(j, right),
-        ) {
-            return Some(l == r);
-        }
-
-        match (j.ek(left), j.ek(right)) {
-            (ExprKind::Null, ExprKind::Null)
-            | (ExprKind::Undefined { .. }, ExprKind::Undefined { .. }) => return Some(true),
-            (ExprKind::Null, ExprKind::Undefined { .. })
-            | (ExprKind::Undefined { .. }, ExprKind::Null) => return Some(false),
-            (ExprKind::Undefined { .. }, ExprKind::OptionalBlock(_, _))
-            | (ExprKind::OptionalBlock(_, _), ExprKind::Undefined { .. })
-                if expression_has_no_side_effects(j, left)
-                    && expression_has_no_side_effects(j, right) =>
+            (ExprKind::Null, ExprKind::Null) | (ExprKind::Undefined { .. }, ExprKind::Undefined { .. }) => Some(true),
+            (ExprKind::Null, ExprKind::Undefined { .. }) | (ExprKind::Undefined { .. }, ExprKind::Null) => Some(false),
+            (ExprKind::Undefined { .. }, ExprKind::OptionalBlock(..))
+            | (ExprKind::OptionalBlock(..), ExprKind::Undefined { .. })
+                if expression_has_no_side_effects(j, left) && expression_has_no_side_effects(j, right) =>
             {
-                return Some(false);
+                Some(false)
             }
-            _ => {}
+            _ => None,
+        };
+        match folded {
+            Some(value) => bool(value, j),
+            None => raw_bin(BinOp::EqEqEq, left, right, j),
         }
+    }
 
-        if is_nullish_literal(j, left) && is_nullish_eq_impossible_non_null_expr(j, right) {
-            return Some(false);
+    /// js_exp_make.ml:1505 `string_equal`: two string literals compare by
+    /// value, which `bin` does not do.
+    pub fn string_equal(left: Expr, right: Expr, j: &mut JsArena) -> Expr {
+        match (string_literal_semantic(j, left), string_literal_semantic(j, right)) {
+            (Some(l), Some(r)) => {
+                let same = l == r;
+                bool(same, j)
+            }
+            _ => bin(BinOp::EqEqEq, left, right, j),
         }
-        if is_nullish_literal(j, right) && is_nullish_eq_impossible_non_null_expr(j, left) {
-            return Some(false);
-        }
-        None
     }
 
     fn is_nullish_literal(j: &JsArena, expr: Expr) -> bool {
@@ -805,7 +795,8 @@ pub mod exp {
                     return right;
                 }
                 if vident(j, right_right).is_some_and(|rv| same_vident(lv, rv)) {
-                    return raw_bin(BinOp::And, right_right, right_left, j);
+                    // `{e2 with ...}`: with the location of `right`.
+                    return j.rekind_expr(right, ExprKind::Bin(BinOp::And, right_right, right_left));
                 }
             }
         }
@@ -843,7 +834,7 @@ pub mod exp {
                     return right;
                 }
                 if vident(j, right_right).is_some_and(|rv| same_vident(lv, rv)) {
-                    return raw_bin(BinOp::Or, right_right, right_left, j);
+                    return j.rekind_expr(right, ExprKind::Bin(BinOp::Or, right_right, right_left));
                 }
             }
         }
@@ -1264,6 +1255,17 @@ pub mod stmt {
     }
 
     fn normalize(kind: StmtKind, comment: Option<&str>, j: &mut JsArena) -> Stmt {
+        // The body without the `break` that leaves the switch: a clause that
+        // assigns ends in one (`compile_switch_value_clause`), where OCaml says
+        // `should_break` beside the body. A `break` of the source inside a
+        // switch has a label (lam_compile.ml, `Lbreak`).
+        let taken = |body: StmtList, j: &JsArena| {
+            let mut body = j.block_vec(body);
+            if body.last().is_some_and(|last| matches!(j.sk(*last), StmtKind::Break(None))) {
+                body.pop();
+            }
+            body
+        };
         match kind {
             StmtKind::IntSwitch(e, info) if int_of(j, e).is_some() => {
                 let i = int_of(j, e).unwrap();
@@ -1274,7 +1276,7 @@ pub mod stmt {
                     .find_map(|(case, clause)| (*case == i).then_some(clause.body))
                     .or(info.default)
                     .expect("literal int switch must have a matching case or default");
-                let stmts = j.block_vec(continuation);
+                let stmts = taken(continuation, j);
                 block_with_comment(&stmts, comment, j)
             }
             StmtKind::StringSwitch(e, info) if matches!(j.ek(e), ExprKind::Str(_)) => {
@@ -1292,7 +1294,7 @@ pub mod stmt {
                     })
                     .or(info.default)
                     .expect("literal string switch must have a matching case or default");
-                let stmts = j.block_vec(continuation);
+                let stmts = taken(continuation, j);
                 block_with_comment(&stmts, comment, j)
             }
             _ => {
@@ -1408,8 +1410,16 @@ pub mod stmt {
         new(StmtKind::Debugger, j)
     }
 
-    /// A variable declaration.
-    pub fn variable(decl: VarDecl, j: &mut JsArena) -> Stmt {
+    /// A variable declaration; one without a value when that is `undefined`
+    /// (js_stmt_make.ml:65 `define_variable`). A later pass can put an
+    /// `undefined` in a declaration, which is printed. O(1).
+    #[inline]
+    pub fn variable(mut decl: VarDecl, j: &mut JsArena) -> Stmt {
+        if let Some(value) = decl.value
+            && matches!(j.ek(value), ExprKind::Undefined { .. })
+        {
+            decl.value = None;
+        }
         let v = j.var_id(decl);
         new(StmtKind::Variable(v), j)
     }
@@ -1517,18 +1527,12 @@ pub mod stmt {
         }
     }
 
-    fn same_assignment_target(j: &JsArena, lhs: Expr, rhs: Expr) -> bool {
+    /// Whether both assignments write one local variable. An assignment to a
+    /// field or to an array item stays in its branch, as in OCaml
+    /// (compiler/core/js_stmt_make.ml:277-306). Cost: two node reads.
+    fn same_assigned_variable(j: &JsArena, lhs: Expr, rhs: Expr) -> bool {
         match (j.ek(lhs), j.ek(rhs)) {
-            (
-                ExprKind::Var(_) | ExprKind::Qualified(_),
-                ExprKind::Var(_) | ExprKind::Qualified(_),
-            ) => vident_eq(vident(j, lhs).unwrap(), vident(j, rhs).unwrap()),
-            (ExprKind::StaticIndex(lo, lf, lp), ExprKind::StaticIndex(ro, rf, rp)) => {
-                j.text(lf) == j.text(rf) && lp == rp && same_assignment_target(j, lo, ro)
-            }
-            (ExprKind::ArrayIndex(lo, li), ExprKind::ArrayIndex(ro, ri)) => {
-                same_assignment_target(j, lo, ro) && same_assignment_target(j, li, ri)
-            }
+            (ExprKind::Var(l), ExprKind::Var(r)) => j.ident(l).same(&j.ident(r)),
             _ => false,
         }
     }
@@ -1635,7 +1639,7 @@ pub mod stmt {
         if let (Some((lhs_then, rhs_then)), Some((lhs_else, rhs_else))) = (
             single_assignment_expr(j, &then_),
             single_assignment_expr(j, &else_),
-        ) && same_assignment_target(j, lhs_then, lhs_else)
+        ) && same_assigned_variable(j, lhs_then, lhs_else)
         {
             let c = E::cond(cond, rhs_then, rhs_else, j);
             let assign = E::bin(BinOp::Eq, lhs_then, c, j);

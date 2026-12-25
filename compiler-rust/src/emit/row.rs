@@ -5,9 +5,10 @@
 //! kinds and flags through it. Data only: nothing here builds a node.
 /// The facts of one node, as bits of [`Row::flags`].
 pub mod flag {
-    /// B:102 `expression_has_no_side_effects`.
+    /// Evaluating it runs no code and throws nothing (js_analyzer.ml:105).
     pub const PURE: u16 = 1 << 0;
-    /// E:15 `js_expr_no_side_effects`.
+    /// The same fact as `PURE`, which the lowering reads under this name and may
+    /// set itself (`assume_strict`).
     pub const STRICT: u16 = 1 << 1;
     /// A:28 `delay_safe`.
     pub const DELAY_SAFE: u16 = 1 << 2;
@@ -27,6 +28,11 @@ pub mod flag {
     /// A reference to a JavaScript global is at or below this node: the
     /// replay's walk decides whether it prints as `globalThis.name` ((d)).
     pub const HAS_GLOBAL: u16 = 1 << 8;
+    /// An integer the source writes as a character (`Js_op.Int {c = Some _}`).
+    pub const CHAR: u16 = 1 << 9;
+    /// A number with a comment, which is not printed: `Builder::comments` has
+    /// its id.
+    pub const COMMENT: u16 = 1 << 10;
 }
 
 /// What the caller knows of a variable when it builds a reference to it.
@@ -142,7 +148,8 @@ pub enum Kind {
     Fun,
     /// An object literal; `payload` is the `JsId` of its keys.
     Object,
-    /// An array literal; `aux` is 0 immutable, 1 mutable, 2 unknown.
+    /// An array literal; `aux` is 0 immutable, 1 mutable, 2 for
+    /// a constant (`MutableFlag::NA`).
     Array,
     /// A block literal; `aux` as for `Array`. On rows `payload` is the
     /// `JsId` of its tag information, on the builder the index of its

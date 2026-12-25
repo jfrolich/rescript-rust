@@ -1,6 +1,6 @@
 //! H1: C:1144 compile_apply_call_inner, local application lowering.
 use super::*;
-use crate::bir::ApplyId;
+use crate::bir::{ApplyId, Op};
 use crate::emit::row::flag;
 use crate::lambda::ApplyStatus;
 
@@ -77,6 +77,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         self.call_reversed = reversed;
         let external = self.module_field_apply_target(callee);
         let external = if let Some((module, member)) = external {
+            self.note_asked(module);
             let name = self.arena.text(member);
             let module_name = self.arena.pools.j_modules[module.index()].id.name();
             if self.cross_module_inline {
@@ -90,7 +91,13 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                         {
                             let mut args = std::mem::take(&mut self.call_reversed);
                             args.extend_from_slice(&self.source.lists.get(operands)[1..]);
-                            let reduced = self.inline_external_function(cx, (module, member), function, &args);
+                            let reduced = self.inline_external_function(
+                                cx,
+                                (module, member),
+                                function,
+                                exports.locs(),
+                                &args,
+                            );
                             args.clear();
                             self.call_reversed = args;
                             let reduced = reduced?;
@@ -133,7 +140,14 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// arguments detached, V newly synchronized/renamed variables, G newly seen globals, R
     /// beta-copy and normalization node visits. Rewrites may revisit nodes; R is not claimed
     /// linear in the original body.
-    fn inline_external_function(&mut self, _cx: Cx, key: (crate::bir::ImportId, crate::bir::StrId), function: &crate::lambda::LFunction, args: &[NodeId]) -> Result<NodeId, Unsupported> {
+    fn inline_external_function(
+        &mut self,
+        _cx: Cx,
+        key: (crate::bir::ImportId, crate::bir::StrId),
+        function: &crate::lambda::LFunction,
+        locs: &crate::lambda::LamLocTable,
+        args: &[NodeId],
+    ) -> Result<NodeId, Unsupported> {
         use crate::bir::{bridge, engine::Engine, l::beta};
         // Align source identities with temporaries already allocated by J.
         while self.source.vars.len() < self.arena.vars.len() {
@@ -155,6 +169,18 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 // Import only once per immutable export. Beta reduction copies
                 // the body; it does not consume this detached source template.
                 let mut lambda = crate::lambda::arena::LamArena::new();
+                // Its locations are handles of the exporting module's table
+                // (`CmjExportLambdas::import`): with a source map they become
+                // handles of this unit's, on a copy of the function.
+                let own = self.locations.as_deref_mut().map(|table| {
+                    let mut function = crate::lambda::Lambda::Lfunction(Box::new(function.clone()));
+                    table.import_lambda(locs, &mut function);
+                    function
+                });
+                let function = match &own {
+                    Some(crate::lambda::Lambda::Lfunction(function)) => function,
+                    _ => function,
+                };
                 let body = lambda.import(&function.body);
                 let root = lambda.function_(function.arity, &function.params, body, function.attr.clone(), function.loc);
                 let function = bridge::import_fragment(&mut self.source, &mut globals, &mut foreign, &lambda, root)?;
@@ -251,6 +277,9 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             && matches!(self.source.view(self.source.lists.get(call.operands)[0]), View::Prim { primitive, .. }
                 if matches!(self.arena.primitive(primitive).primitive, crate::lambda::lam_primitive::Primitive::PjsObjectGet(_)));
         let statements = self.sequence_arguments(method_callee, &mut outputs, &mut values);
+        if !call.inline && call.external.is_none() && call.tail.is_none() {
+            self.ask_for_callee(self.source.lists.get(call.operands)[0]);
+        }
         outputs.clear();
         self.argument_outputs = outputs;
         let result = (|| {
@@ -293,8 +322,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             )
         };
         // C:1129 compile_apply_call: attach only a real, non-ghost location.
-        if self.locations.and_then(|locations| locations.get(call.loc))
-            .is_some_and(|loc| !loc.loc_ghost && loc.loc_start.cnum >= 0) {
+        if self.is_located(call.loc) {
             self.js.locate(&mut self.arena, &mut value, call.loc);
         }
         if !self.statements.has_statements(statements) {
@@ -316,6 +344,42 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         self.argument_values = values;
         result
     }
+    /// `call_info_of_apply` (compiler/core/lam_compile.ml:97-109) asks for the
+    /// arity of the callee after the arguments are compiled. Here only its
+    /// questions count: the pass before has read the arity. A variable asks for
+    /// nothing, and the callee of a call was asked for when that call was
+    /// lowered. Cost: one test for these two, else `arity::get_arity`'s; a call
+    /// inside the callee takes the arity found for it, so no node is read for
+    /// two callees.
+    fn ask_for_callee(&mut self, callee: NodeId) {
+        if matches!(self.source.node(callee).op(), Op::Var | Op::Apply) {
+            return;
+        }
+        let mut asked = std::mem::take(&mut self.callee_modules);
+        let var = |var: VarId| {
+            use crate::lambda::lam_stats::IdKind;
+            match self.ident_tbl.and_then(|table| table.get(&self.idents[var.index()])) {
+                Some(IdKind::FunctionId { arity, .. }) => arity.clone(),
+                _ => crate::lambda::lam_arity::Arity::na(),
+            }
+        };
+        let known = crate::bir::l::arity::Known {
+            var: &var,
+            callee: &|callee| self.callee_arities.get(&callee).cloned(),
+        };
+        let arity = crate::bir::l::arity::get_arity(&self.source, &self.arena, callee, known, &mut |module, field| {
+            asked.push(module);
+            let name = self.arena.pools.j_modules[module.index()].id.name();
+            let table = self.resolver?.module_cmj_export_arities(name)?;
+            table.get(field).cloned().map(crate::lambda::lam_compile::cmj_export_arity_to_external)
+        });
+        self.callee_arities.insert(callee, arity);
+        for module in asked.drain(..) {
+            self.note_asked(module);
+        }
+        self.callee_modules = asked;
+    }
+
     /// C:1243 module_field_apply_target: only named module exports of globals.
     fn module_field_apply_target(
         &mut self,
@@ -659,8 +723,8 @@ mod inline_allocation_tests {
             macro_rules! stores { ($m:ident, $s:ident) => {
                 $m!($s, arena.nodes); $m!($s, arena.parents); $m!($s, arena.free_nodes); $m!($s, arena.release_stack);
                 $m!($s, source.nodes); $m!($s, source.parents); $m!($s, source.free_nodes); $m!($s, source.release_stack);
-                $m!($s, arena.cold); $m!($s, arena.j_duplicable); $m!($s, arena.death_candidates); $m!($s, arena.tail_candidates); $m!($s, arena.tail_calls); $m!($s, arena.self_tail); $m!($s, arena.loop_facts); $m!($s, arena.weights); $m!($s, arena.weight_path); $m!($s, arena.count_stack); $m!($s, arena.effect_work); $m!($s, arena.capture_chain); $m!($s, arena.capture_stack); $m!($s, arena.capture_uses);
-                $m!($s, source.cold); $m!($s, source.j_duplicable); $m!($s, source.death_candidates); $m!($s, source.tail_candidates); $m!($s, source.tail_calls); $m!($s, source.self_tail); $m!($s, source.loop_facts); $m!($s, source.weights); $m!($s, source.weight_path); $m!($s, source.count_stack); $m!($s, source.effect_work); $m!($s, source.capture_chain); $m!($s, source.capture_stack); $m!($s, source.capture_uses);
+                $m!($s, arena.cold); $m!($s, arena.j_duplicable); $m!($s, arena.death_candidates); $m!($s, arena.tail_candidates); $m!($s, arena.tail_calls); $m!($s, arena.self_tail); $m!($s, arena.loop_facts); $m!($s, arena.weights); $m!($s, arena.weight_path); $m!($s, arena.count_stack); $m!($s, arena.capture_chain); $m!($s, arena.capture_stack); $m!($s, arena.capture_uses);
+                $m!($s, source.cold); $m!($s, source.j_duplicable); $m!($s, source.death_candidates); $m!($s, source.tail_candidates); $m!($s, source.tail_calls); $m!($s, source.self_tail); $m!($s, source.loop_facts); $m!($s, source.weights); $m!($s, source.weight_path); $m!($s, source.count_stack); $m!($s, source.capture_chain); $m!($s, source.capture_stack); $m!($s, source.capture_uses);
                 $m!($s, arena.vars.funcs); $m!($s, arena.func_owners); $m!($s, source.func_owners); $m!($s, arena.pools.attrs); $m!($s, arena.pools.js);
                 $m!($s, arena.vars.j_origin); $m!($s, arena.vars.name); $m!($s, arena.vars.order); $m!($s, arena.vars.flags);
                 $m!($s, arena.vars.uses); $m!($s, arena.vars.binder); $m!($s, arena.vars.fact); $m!($s, arena.vars.printed);

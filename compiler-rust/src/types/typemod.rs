@@ -297,11 +297,27 @@ fn translate_fixed_row_type_declaration<'a>(
     arena: &'a ParseArena,
     row_id: Ident,
     row_name: String,
+    env: &Env,
     decl: &crate::parser::ast::TypeDeclaration,
     type_path: Option<Path>,
 ) -> TypeModResult<TypedTypeDeclaration> {
     let saved_type_variables = std::mem::take(&mut tctx.type_variables);
-    let result = translate_type_declaration_params(tctx, arena, &decl.ptype_params);
+    // typedecl.ml:385: a constraint's variables sit at the group's level.
+    tctx.reset_type_variables();
+    // typedecl.ml:1493-1503 keeps the constraints of the declaration: they
+    // decide what the row's parameters are.
+    let result = translate_type_declaration_params(tctx, arena, &decl.ptype_params).and_then(
+        |(typ_params, internal_type_params)| {
+            let mut constraints = Vec::with_capacity(decl.ptype_cstrs.len());
+            for (left, right, loc) in &decl.ptype_cstrs {
+                let (left, _) = transl_type(tctx, env, arena.get_core_type(*left))?;
+                let (right, _) = transl_type(tctx, env, arena.get_core_type(*right))?;
+                constraints.push((left, right, *loc));
+            }
+            unify_type_declaration_constraints(tctx, &constraints)?;
+            Ok((typ_params, internal_type_params))
+        },
+    );
     tctx.type_variables = saved_type_variables;
     let (typ_params, internal_type_params) = result?;
 
@@ -427,7 +443,11 @@ pub(crate) fn type_command_line_open(
     name: &str,
 ) -> TypeModResult<()> {
     let ctx = tctx.type_ctx;
+    // `Env.lookup_module` asks the environment before it looks for a unit
+    // (compiler/ml/env.ml:1114-1136): a module of an earlier open, `Array` of
+    // the Stdlib too, comes before a unit of its name.
     if !name.contains('.')
+        && env.find_module(name).is_err()
         && let Some(pers) = tctx.persistent_env.as_mut()
         && pers.open_module(
             name,
@@ -1770,12 +1790,12 @@ fn included_path_is_direct_child(
 /// Which path-bearing type nodes `rewrite_type_paths_in_place` rewrites,
 /// besides `Tconstr` paths (always rewritten).
 #[derive(Clone, Copy)]
-struct TypePathRewriteSites {
+pub(crate) struct TypePathRewriteSites {
     /// Rewrite `Tpackage` paths.
-    package_path: bool,
+    pub(crate) package_path: bool,
     /// Rewrite a `Tvariant` row's `row_name` path and visit its arguments
     /// (before `row_more`), as `Subst.typexp` does (compiler/ml/subst.ml:226-231).
-    row_name: bool,
+    pub(crate) row_name: bool,
 }
 
 /// Rewrite type paths in place over the graph rooted at `ty_ref`.
@@ -1783,7 +1803,7 @@ struct TypePathRewriteSites {
 /// `rewrite` returns `Some(new_path)` to replace a path. Each node is visited
 /// once (tracked in `visited`); a node is rewritten before its children, and
 /// children are visited in descriptor order.
-fn rewrite_type_paths_in_place(
+pub(crate) fn rewrite_type_paths_in_place(
     ctx: &crate::types::context::TypeContext,
     ty_ref: TypeExprRef,
     sites: TypePathRewriteSites,
@@ -2004,6 +2024,7 @@ fn rewrite_included_module_type_paths_to_local(
                 crate::types::decl::signature_mut(sig),
                 localization,
                 visited,
+                true,
             );
         }
         crate::types::decl::ModuleType::MtyFunctor {
@@ -2022,6 +2043,7 @@ fn rewrite_included_signature_paths_to_local(
     sig: &mut [crate::types::decl::SignatureItem],
     localization: &IncludeLocalization<'_>,
     visited: &mut HashSet<TypeExprRef>,
+    nested: bool,
 ) {
     for item in sig {
         match item {
@@ -2069,9 +2091,10 @@ fn rewrite_included_signature_paths_to_local(
                 }
             }
             crate::types::decl::SignatureItem::SigModule(id, md, _) => {
-                if md.md_path.is_none() {
-                    md.md_path = Some(Path::pident(*id));
-                }
+                // `Env.add_signature` (typemod.ml:1590) binds the item by its
+                // own identifier, as for a type above; the path it had is one
+                // of the module it was taken from.
+                md.md_path = Some(Path::pident(*id));
                 let keep_strengthened_alias_target = match &md.md_type {
                     crate::types::decl::ModuleType::MtyAlias(..)
                     | crate::types::decl::ModuleType::MtyIdent(_) => {
@@ -2083,7 +2106,9 @@ fn rewrite_included_signature_paths_to_local(
                         // `Subst.signature` (compiler/ml/typemod.ml:1569-1590).
                         // Rewriting `Included.Child` to the fresh local `Child`
                         // would create a self-alias that cannot be expanded.
-                        included_path_is_direct_child(
+                        // An item of a nested signature is another module
+                        // than the included one of its name.
+                        !nested && included_path_is_direct_child(
                             path,
                             localization.root_path,
                             localization.alias_heads,
@@ -2601,6 +2626,7 @@ fn nondep_sig(
                 let new_type = crate::types::ctype::nondep_type(ctx, env, mid, vd.val_type)?;
                 let mut new_vd = vd.clone();
                 new_vd.val_type = new_type;
+                new_vd.val_path = vd.val_path.filter(|path| !path.is_free(mid));
                 result.push(SignatureItem::SigValue(*id, new_vd));
             }
             SignatureItem::SigType(id, decl, rs) => {
@@ -2629,6 +2655,7 @@ fn nondep_sig(
                 let new_md_type = nondep_mty(ctx, env, mid, va, &md.md_type)?;
                 let mut new_md = md.clone();
                 new_md.md_type = new_md_type;
+                new_md.md_path = md.md_path.filter(|path| !path.is_free(mid));
                 result.push(SignatureItem::SigModule(*id, new_md, *rs));
             }
             SignatureItem::SigModtype(id, mtd) => {
@@ -2988,16 +3015,12 @@ pub(crate) fn find_type_decl_for_path(
     // Try resolving through module aliases visible in the local env.
     if let PathView::Pdot(parent, type_name, _) = path.view() {
         if let PathView::Pident(parent_id) = parent.view() {
-            if let Ok(module_desc) = env
-                .lookup_module(parent)
-                .or_else(|_| env.find_module(parent_id.name_atom()))
-            {
+            if let Ok(module_desc) = env.find_module_same(parent_id) {
                 use crate::types::decl::ModuleType;
                 use crate::types::decl::SignatureItem;
                 match &module_desc.md_type {
-                    ModuleType::MtyAlias(..) | ModuleType::MtyIdent(_) => {
-                        let alias_path = module_desc.md_type.ident_or_alias_path().unwrap();
-                        let resolved_path = Path::pdot(*alias_path, type_name.as_str());
+                    ModuleType::MtyAlias(_, alias_path) => {
+                        let resolved_path = Path::pdot(**alias_path, type_name.as_str());
                         if let Some(type_decl) =
                             crate::types::ctype::resolve_type_through_modules(ctx, &resolved_path)
                         {
@@ -4133,15 +4156,6 @@ fn parser_variance_requirement(variance: ParserVariance) -> (bool, bool, bool) {
     (co, cn, inj)
 }
 
-fn normalized_parser_variance_requirement(variance: ParserVariance) -> (bool, bool, bool) {
-    let (co, cn, inj) = parser_variance_requirement(variance);
-    if co || cn {
-        (co, cn, inj)
-    } else {
-        (true, true, inj)
-    }
-}
-
 fn check_type_declaration_duplicate_definitions(
     tctx: &mut TypeCheckContext<'_>,
     arena: &ParseArena,
@@ -4273,440 +4287,63 @@ fn check_nonrecursive_gadt_enter_type(
     Ok(())
 }
 
-fn type_is_tvar_without_repr(ctx: &crate::types::context::TypeContext, ty: TypeExprRef) -> bool {
-    matches!(*ctx.borrow_desc(ty), TypeDesc::Tvar(..))
-}
-
-fn collect_free_type_variables(
-    ctx: &crate::types::context::TypeContext,
-    ty: TypeExprRef,
-    result: &mut HashSet<TypeExprRef>,
-    visited: &mut HashSet<TypeExprRef>,
-) {
-    // `Ctype.free_vars_rec` (compiler/ml/ctype.ml:370-395) without an env.
-    let ty = ctx.repr(ty);
-    if !visited.insert(ty) {
-        return;
-    }
-    let desc = ctx.get_desc(ty).into_desc();
-    match desc {
-        TypeDesc::Tvar(..) => {
-            result.insert(ty);
-        }
-        TypeDesc::Tobject { fields, .. } => {
-            collect_free_type_variables(ctx, fields, result, visited);
-        }
-        TypeDesc::Tfield { typ, rest, .. } => {
-            collect_free_type_variables(ctx, typ, result, visited);
-            collect_free_type_variables(ctx, rest, result, visited);
-        }
-        TypeDesc::Tvariant(row) => {
-            let row = crate::types::btype::row_repr(ctx, &ctx.row_desc(row));
-            let mut children = Vec::new();
-            crate::types::btype::iter_row(ctx, &row, |child| children.push(child));
-            for child in children {
-                collect_free_type_variables(ctx, child, result, visited);
-            }
-            if !crate::types::btype::static_row(ctx, &row) {
-                collect_free_type_variables(ctx, row.row_more, result, visited);
-            }
-        }
-        _ => {
-            let mut children = Vec::new();
-            crate::types::btype::iter_type_expr(ctx, ty, |child| children.push(child));
-            for child in children {
-                collect_free_type_variables(ctx, child, result, visited);
-            }
-        }
+/// The error of `compute_variance_type` at the declaration `loc`.
+fn variance_error(loc: LocIdx, error: crate::types::ctype::VarianceError) -> TypeModError {
+    use crate::types::ctype::VarianceError;
+    match error {
+        VarianceError::Anonymous => TypeModError::VaryingAnonymous { loc },
+        VarianceError::Bad {
+            param_index,
+            actual,
+            expected,
+        } => TypeModError::BadVariance {
+            loc,
+            param_index,
+            actual,
+            expected,
+        },
     }
 }
 
-fn type_decl_variance_fields(
-    decl: &crate::types::decl::TypeDeclaration,
-) -> Vec<(bool, TypeExprRef)> {
-    let mut fields = Vec::new();
-    if let Some(manifest) = decl.type_manifest {
-        fields.push((false, manifest));
-    }
-
-    match &decl.type_kind {
-        crate::types::decl::TypeKind::TypeRecord(labels, _) => {
-            fields.extend(labels.iter().map(|label| {
-                (
-                    label.ld_mutable == crate::types::asttypes::MutableFlag::Mutable,
-                    label.ld_type,
-                )
-            }));
-        }
-        crate::types::decl::TypeKind::TypeVariant(constructors, _) => {
-            for constructor in constructors {
-                match &constructor.cd_args {
-                    crate::types::decl::ConstructorArguments::CstrTuple(args) => {
-                        fields.extend(args.iter().copied().map(|arg| (false, arg)));
-                    }
-                    crate::types::decl::ConstructorArguments::CstrRecord(labels) => {
-                        fields.extend(labels.iter().map(|label| {
-                            (
-                                label.ld_mutable == crate::types::asttypes::MutableFlag::Mutable,
-                                label.ld_type,
-                            )
-                        }));
-                    }
-                }
-                if let Some(result) = constructor.cd_res {
-                    fields.push((false, result));
-                }
-            }
-        }
-        crate::types::decl::TypeKind::TypeAbstract | crate::types::decl::TypeKind::TypeOpen => {}
-    }
-
-    fields
-}
-
-fn constructor_arguments_variance_fields(
-    args: &crate::types::ConstructorArguments,
-) -> Vec<(bool, TypeExprRef)> {
-    match args {
-        crate::types::ConstructorArguments::CstrTuple(args) => {
-            args.iter().copied().map(|arg| (false, arg)).collect()
-        }
-        crate::types::ConstructorArguments::CstrRecord(labels) => labels
-            .iter()
-            .map(|label| {
-                (
-                    label.ld_mutable == crate::types::asttypes::MutableFlag::Mutable,
-                    label.ld_type,
-                )
-            })
-            .collect(),
-    }
-}
-
-fn extension_required_variance(variance: TypesVariance) -> (bool, bool, bool) {
-    let (co, cn) = variance.get_upper();
-    (!cn, !co, false)
-}
-
-fn check_extension_constructor_variance_requirements(
+/// `compute_variance_extension env true` (typedecl.ml:1314-1317) with the
+/// requirement of typedecl.ml:1870-1877: what the variances `type_decl`
+/// declares allow. Cost: that of `check_variance_extension`.
+fn check_extension_variance(
     ctx: &crate::types::context::TypeContext,
     env: &Env,
     loc: LocIdx,
     type_decl: &crate::types::decl::TypeDeclaration,
     ext: &crate::types::ExtensionConstructor,
 ) -> TypeModResult<()> {
-    let params = match ext.ext_ret_type {
-        Some(ret_type) => {
-            let ret_repr = ctx.repr(ret_type);
-            match &*ctx.get_desc(ret_repr) {
-                // `let tyl = List.map Ctype.repr tyl` (typedecl.ml:1246).
-                crate::types::type_expr::TypeDesc::Tconstr { args, .. } => ctx
-                    .type_list(args)
-                    .iter()
-                    .map(|arg| ctx.repr(arg))
-                    .collect(),
-                _ => ext.ext_type_params.clone(),
-            }
-        }
-        None => ext.ext_type_params.clone(),
-    };
-    if params.is_empty() {
-        return Ok(());
-    }
-
-    let required: Vec<_> = type_decl
-        .type_variance
-        .iter()
-        .copied()
-        .map(extension_required_variance)
+    let required: Vec<_> = (type_decl.type_variance.iter())
+        .map(|variance| {
+            let (co, cn) = variance.get_upper();
+            (!cn, !co, false)
+        })
         .collect();
-    if ext.ext_ret_type.is_some() {
-        let free_vars_by_param: Vec<HashSet<TypeExprRef>> = params
-            .iter()
-            .map(|param| {
-                let mut free_vars = HashSet::default();
-                let mut visited = HashSet::default();
-                collect_free_type_variables(ctx, *param, &mut free_vars, &mut visited);
-                free_vars
-            })
-            .collect();
-        for (idx, param) in params.iter().copied().enumerate() {
-            let expected = required.get(idx).copied().unwrap_or((true, true, false));
-            if !expected.0 && !expected.1 {
-                continue;
-            }
-            let constrained = if type_is_tvar_without_repr(ctx, param) {
-                free_vars_by_param
-                    .iter()
-                    .enumerate()
-                    .any(|(other_idx, free_vars)| {
-                        other_idx != idx && free_vars.contains(&ctx.repr(param))
-                    })
-            } else {
-                true
-            };
-            if constrained {
-                return Err(TypeModError::VaryingAnonymous { loc });
-            }
-        }
-    }
-
-    let fields = constructor_arguments_variance_fields(&ext.ext_args);
-    let variance_map = crate::types::ctype::compute_variance_map_for_fields(ctx, env, &fields);
-    for (idx, param) in params.iter().copied().enumerate() {
-        if !type_is_tvar_without_repr(ctx, param) {
-            continue;
-        }
-        let actual_variance = variance_map
-            .get(&ctx.repr(param))
-            .copied()
-            .unwrap_or_else(TypesVariance::null);
-        // `compute_variance_type` treats a requirement with neither
-        // polarity as unrestricted (typedecl.ml:1123-1127).
-        let expected = match required.get(idx).copied().unwrap_or((true, true, false)) {
-            (false, false, i) => (true, true, i),
-            requirement => requirement,
-        };
-        let (actual_co, actual_cn) = actual_variance.get_upper();
-        let actual = (actual_co, actual_cn, actual_variance.is_injective());
-        if (actual_co && !expected.0) || (actual_cn && !expected.1) || (!actual.2 && expected.2) {
-            return Err(TypeModError::BadVariance {
-                loc,
-                param_index: (idx + 1) as i32,
-                actual,
-                expected,
-            });
-        }
-    }
-
-    Ok(())
+    crate::types::ctype::check_variance_extension(ctx, env, ext, &required)
+        .map_err(|error| variance_error(loc, error))
 }
 
-fn variance_from_requirement(requirement: (bool, bool, bool)) -> TypesVariance {
-    let (positive, negative, _) = requirement;
-    if positive {
-        if negative {
-            TypesVariance::full()
-        } else {
-            TypesVariance::covariant()
-        }
-    } else {
-        TypesVariance::covariant().conjugate()
-    }
-}
-
-fn check_type_decl_variance_propagation(
-    ta: &TypedArena,
+/// The last step of `compute_properties_fixpoint` (typedecl.ml:1420-1427):
+/// the variance of every declaration, in the environment that holds the
+/// final row of every declaration of the group. A name that starts with `#`
+/// is not checked (`is_hash`, typedecl.ml:1360). `loc_of(index)` is the
+/// declaration's location. Cost: one `check_variance_decl` a declaration.
+fn check_group_variances<'d>(
     ctx: &crate::types::context::TypeContext,
     env: &Env,
-    parsed_decl: &crate::parser::ast::TypeDeclaration,
-    typed_decl: &TypedTypeDeclaration,
+    decls: impl Iterator<Item = &'d TypedTypeDeclaration>,
+    required: &[Vec<(bool, bool, bool)>],
+    loc_of: impl Fn(usize) -> LocIdx,
 ) -> TypeModResult<()> {
-    let params: Vec<TypeExprRef> = typed_decl
-        .typ_params
-        .iter()
-        .map(|(param, _)| ta.core_type(*param).ctyp_type)
-        .collect();
-    if params.is_empty() {
-        return Ok(());
-    }
-    let mut free_variables = HashSet::default();
-    let mut free_visited = HashSet::default();
-    let args = ctx.new_tuple(params.clone());
-    collect_free_type_variables(ctx, args, &mut free_variables, &mut free_visited);
-    for param in &params {
-        free_variables.remove(param);
-    }
-    if free_variables.is_empty() {
-        return Ok(());
-    }
-
-    let required: Vec<_> = parsed_decl
-        .ptype_params
-        .iter()
-        .map(|(_, variance)| normalized_parser_variance_requirement(*variance))
-        .collect();
-
-    let mut constrained_param_fields = Vec::new();
-    for (param, requirement) in params.iter().copied().zip(required.iter().copied()) {
-        if !type_is_tvar_without_repr(ctx, param) {
-            constrained_param_fields.push((variance_from_requirement(requirement), param));
+    for (idx, (decl, required)) in decls.zip(required).enumerate() {
+        if !decl.typ_name.txt.starts_with('#') {
+            crate::types::ctype::check_variance_decl(ctx, env, &decl.typ_type, required)
+                .map_err(|error| variance_error(loc_of(idx), error))?;
         }
     }
-
-    let tvl2 =
-        crate::types::ctype::compute_variance_map_with_initial(ctx, env, &constrained_param_fields);
-
-    let fields = type_decl_variance_fields(&typed_decl.typ_type);
-    let tvl = crate::types::ctype::compute_variance_map_for_fields(ctx, env, &fields);
-    let mut visited = HashSet::default();
-
-    /// What every type node of the declaration is checked against.
-    struct VarianceCheck<'a> {
-        ctx: &'a crate::types::context::TypeContext,
-        env: &'a Env,
-        loc: LocIdx,
-        /// Variances the fields give each node.
-        tvl: &'a HashMap<TypeExprRef, TypesVariance>,
-        /// Variances of the constrained parameters.
-        tvl2: &'a HashMap<TypeExprRef, TypesVariance>,
-        free_variables: &'a HashSet<TypeExprRef>,
-    }
-
-    fn check_type(
-        check: &VarianceCheck<'_>,
-        ty: TypeExprRef,
-        visited: &mut HashSet<TypeExprRef>,
-    ) -> TypeModResult<()> {
-        let VarianceCheck {
-            ctx,
-            env,
-            loc,
-            tvl,
-            tvl2,
-            free_variables,
-        } = *check;
-        let ty = ctx.repr(ty);
-        if !visited.insert(ty) {
-            return Ok(());
-        }
-
-        let v1 = tvl.get(&ty).copied().unwrap_or_else(TypesVariance::null);
-        let v2 = tvl2
-            .iter()
-            .filter_map(|(candidate, variance)| {
-                crate::types::ctype::equal_type_exprs_without_renaming(ctx, env, ty, *candidate)
-                    .then_some(*variance)
-            })
-            .fold(TypesVariance::null(), |acc, variance| acc.union(&variance));
-
-        let (c1, n1) = v1.get_upper();
-        let (c2, n2, _, i2) = v2.get_lower();
-        if (c1 && !c2) || (n1 && !n2) {
-            if free_variables.contains(&ty) {
-                let code = if !i2 {
-                    -2
-                } else if c2 || n2 {
-                    -1
-                } else {
-                    -3
-                };
-                return Err(TypeModError::BadVariance {
-                    loc,
-                    param_index: code,
-                    actual: (c1, n1, false),
-                    expected: (c2, n2, false),
-                });
-            }
-
-            let mut children = Vec::new();
-            crate::types::btype::iter_type_expr(ctx, ty, |child| children.push(child));
-            for child in children {
-                check_type(check, child, visited)?;
-            }
-        }
-
-        Ok(())
-    }
-
-    let check = VarianceCheck {
-        ctx,
-        env,
-        loc: parsed_decl.ptype_loc,
-        tvl: &tvl,
-        tvl2: &tvl2,
-        free_variables: &free_variables,
-    };
-    for (_, ty) in fields {
-        check_type(&check, ty, &mut visited)?;
-    }
-
     Ok(())
-}
-
-fn check_type_decl_variance_requirements(
-    ta: &TypedArena,
-    ctx: &crate::types::context::TypeContext,
-    env: &Env,
-    parsed_decl: &crate::parser::ast::TypeDeclaration,
-    typed_decl: &TypedTypeDeclaration,
-    variance_row: &[TypesVariance],
-) -> TypeModResult<()> {
-    // compiler/ml/typedecl.ml:1244-1270 checks each explicit GADT
-    // result before computing ordinary declaration variance. An annotated
-    // parameter cannot be checked when its result argument is constrained
-    // (non-variable, or shared with another result argument).
-    if let crate::types::decl::TypeKind::TypeVariant(constructors, _) =
-        &typed_decl.typ_type.type_kind
-    {
-        for constructor in constructors {
-            let Some(result) = constructor.cd_res else {
-                continue;
-            };
-            let result = ctx.repr(result);
-            let crate::types::type_expr::TypeDesc::Tconstr { args, .. } = &*ctx.get_desc(result)
-            else {
-                continue;
-            };
-            let free_vars_by_arg: Vec<HashSet<TypeExprRef>> = ctx
-                .type_list(args)
-                .iter()
-                .map(|arg| {
-                    let mut free_vars = HashSet::default();
-                    let mut visited = HashSet::default();
-                    collect_free_type_variables(ctx, arg, &mut free_vars, &mut visited);
-                    free_vars
-                })
-                .collect();
-            for (idx, arg) in ctx.type_list(args).iter().enumerate() {
-                let Some((_, parser_variance)) = parsed_decl.ptype_params.get(idx) else {
-                    continue;
-                };
-                let (co, contra, _) = parser_variance_requirement(*parser_variance);
-                if !co && !contra {
-                    continue;
-                }
-                let arg = ctx.repr(arg);
-                let constrained = !matches!(&*ctx.borrow_desc(arg), TypeDesc::Tvar(..))
-                    || free_vars_by_arg
-                        .iter()
-                        .enumerate()
-                        .any(|(other_idx, vars)| other_idx != idx && vars.contains(&arg));
-                if constrained {
-                    return Err(TypeModError::VaryingAnonymous {
-                        loc: parsed_decl.ptype_loc,
-                    });
-                }
-            }
-        }
-    }
-
-    for (idx, ((typed_param, _), (_, parser_variance))) in typed_decl
-        .typ_params
-        .iter()
-        .zip(parsed_decl.ptype_params.iter())
-        .enumerate()
-    {
-        if !type_is_tvar_without_repr(ctx, ta.core_type(*typed_param).ctyp_type) {
-            continue;
-        }
-        let expected = normalized_parser_variance_requirement(*parser_variance);
-        let actual_variance = variance_row
-            .get(idx)
-            .copied()
-            .unwrap_or_else(TypesVariance::null);
-        let (actual_co, actual_cn) = actual_variance.get_upper();
-        let actual = (actual_co, actual_cn, actual_variance.is_injective());
-        if (actual_co && !expected.0) || (actual_cn && !expected.1) || (!actual.2 && expected.2) {
-            return Err(TypeModError::BadVariance {
-                loc: parsed_decl.ptype_loc,
-                param_index: (idx + 1) as i32,
-                actual,
-                expected,
-            });
-        }
-    }
-    check_type_decl_variance_propagation(ta, ctx, env, parsed_decl, typed_decl)
 }
 
 fn type_kind_needs_coherence_check(kind: &crate::types::decl::TypeKind) -> bool {
@@ -6132,8 +5769,12 @@ fn touch_manifest_cyclic_abbrev_check(
             break;
         }
         seen.push(current_repr);
-        let Some(expanded) = crate::types::ctype::expand_abbrev_opt_once(ctx, env, current_repr)
-        else {
+        let Ok(Some(expanded)) = crate::types::ctype::expand_abbrev_opt_once(
+            ctx,
+            env,
+            current_repr,
+            crate::types::ctype::Clash::Undo,
+        ) else {
             if let crate::types::type_expr::TypeDesc::Tconstr { path, .. } =
                 &*ctx.get_desc(current_repr)
             {
@@ -6164,129 +5805,6 @@ fn type_abbrev_path_to_check(path: &Path, ids: &[Ident]) -> bool {
         PathView::Pident(id) => ids.iter().any(|candidate| candidate.same(id)),
         _ => false,
     }
-}
-
-fn type_exprs_equal_for_abbrev_recursion(
-    ctx: &crate::types::context::TypeContext,
-    left: TypeExprRef,
-    right: TypeExprRef,
-    seen: &mut HashSet<(TypeExprRef, TypeExprRef)>,
-) -> bool {
-    let left = ctx.repr(left);
-    let right = ctx.repr(right);
-    if left == right {
-        return true;
-    }
-    if !seen.insert((left, right)) {
-        return true;
-    }
-
-    let left_desc = *ctx.get_desc(left);
-    let right_desc = *ctx.get_desc(right);
-    match (left_desc, right_desc) {
-        (
-            TypeDesc::Tarrow {
-                args: left_args,
-                ret: left_ret,
-            },
-            TypeDesc::Tarrow {
-                args: right_args,
-                ret: right_ret,
-            },
-        ) => {
-            left_args.len() == right_args.len()
-                && ctx
-                    .type_args(left_args)
-                    .iter()
-                    .zip(ctx.type_args(right_args).iter())
-                    .all(|(left, right)| {
-                        arg_labels_equal_for_abbrev_recursion(left.label(), right.label())
-                            && type_exprs_equal_for_abbrev_recursion(ctx, left.typ, right.typ, seen)
-                    })
-                && type_exprs_equal_for_abbrev_recursion(ctx, left_ret, right_ret, seen)
-        }
-        (TypeDesc::Ttuple(left_items), TypeDesc::Ttuple(right_items)) => {
-            type_expr_lists_equal_for_abbrev_recursion(
-                ctx,
-                ctx.type_list(left_items),
-                ctx.type_list(right_items),
-            )
-        }
-        (
-            TypeDesc::Tconstr {
-                path: left_path,
-                args: left_args,
-                ..
-            },
-            TypeDesc::Tconstr {
-                path: right_path,
-                args: right_args,
-                ..
-            },
-        ) => {
-            left_path.same(&right_path)
-                && type_expr_lists_equal_for_abbrev_recursion(
-                    ctx,
-                    ctx.type_list(left_args),
-                    ctx.type_list(right_args),
-                )
-        }
-        (TypeDesc::Tlink(left_next), _) | (TypeDesc::Tsubst(left_next), _) => {
-            type_exprs_equal_for_abbrev_recursion(ctx, left_next, right, seen)
-        }
-        (_, TypeDesc::Tlink(right_next)) | (_, TypeDesc::Tsubst(right_next)) => {
-            type_exprs_equal_for_abbrev_recursion(ctx, left, right_next, seen)
-        }
-        (
-            TypeDesc::Tpoly {
-                body: left_body,
-                vars: left_vars,
-            },
-            TypeDesc::Tpoly {
-                body: right_body,
-                vars: right_vars,
-            },
-        ) => {
-            left_vars.len() == right_vars.len()
-                && ctx
-                    .type_list(left_vars)
-                    .iter()
-                    .zip(ctx.type_list(right_vars).iter())
-                    .all(|(left_var, right_var)| {
-                        type_exprs_equal_for_abbrev_recursion(ctx, left_var, right_var, seen)
-                    })
-                && type_exprs_equal_for_abbrev_recursion(ctx, left_body, right_body, seen)
-        }
-        (
-            TypeDesc::Tpackage {
-                path: left_path,
-                lids: left_lids,
-                args: left_args,
-            },
-            TypeDesc::Tpackage {
-                path: right_path,
-                lids: right_lids,
-                args: right_args,
-            },
-        ) => {
-            left_path.same(&right_path)
-                && ctx.package_lids(left_lids) == ctx.package_lids(right_lids)
-                && type_expr_lists_equal_for_abbrev_recursion(
-                    ctx,
-                    ctx.type_list(left_args),
-                    ctx.type_list(right_args),
-                )
-        }
-        (TypeDesc::Tnil, TypeDesc::Tnil) => true,
-        _ => false,
-    }
-}
-
-fn arg_labels_equal_for_abbrev_recursion(
-    left: crate::types::type_expr::TypeArgLabel,
-    right: crate::types::type_expr::TypeArgLabel,
-) -> bool {
-    left.same_label(right)
 }
 
 fn type_var_name_for_abbrev_recursion(
@@ -6325,17 +5843,6 @@ fn instance_parameterized_type_keep_names_for_abbrev_recursion(
     (fresh_params, fresh_body)
 }
 
-fn type_expr_lists_equal_for_abbrev_recursion(
-    ctx: &crate::types::context::TypeContext,
-    left: crate::types::type_expr::TypeSlice<'_>,
-    right: crate::types::type_expr::TypeSlice<'_>,
-) -> bool {
-    left.len() == right.len()
-        && left.iter().zip(right.iter()).all(|(left, right)| {
-            type_exprs_equal_for_abbrev_recursion(ctx, left, right, &mut HashSet::new())
-        })
-}
-
 /// The declaration whose abbreviation recursion is checked for regularity.
 struct AbbrevRecursionCheck<'a> {
     ctx: &'a crate::types::context::TypeContext,
@@ -6349,6 +5856,10 @@ struct AbbrevRecursionCheck<'a> {
     find_decl: &'a dyn Fn(&Path) -> Option<crate::types::TypeDeclaration>,
 }
 
+/// `check_regular` (compiler/ml/typedecl.ml:1012-1050): every occurrence of
+/// the declared type below `ty` repeats its parameters. One visit a node, one
+/// [`crate::types::ctype::equal`] an occurrence and one instance of its
+/// declaration an expanded use.
 fn check_type_abbrev_recursion_regular(
     check: &AbbrevRecursionCheck<'_>,
     current_path: &Path,
@@ -6373,11 +5884,9 @@ fn check_type_abbrev_recursion_regular(
     match *ctx.get_desc(ty) {
         TypeDesc::Tconstr { path, args, .. } => {
             if path.same(target_path) {
-                if !type_expr_lists_equal_for_abbrev_recursion(
-                    ctx,
-                    expected_args.into(),
-                    ctx.type_list(args),
-                ) {
+                // `Ctype.equal` expands abbreviations (typedecl.ml:1019).
+                let args = ctx.type_list(args).to_smallvec::<4>();
+                if !crate::types::ctype::equal(ctx, env, false, expected_args, &args) {
                     return Err(TypeModError::ParametersDiffer {
                         loc,
                         path: *current_path,
@@ -6507,32 +6016,45 @@ fn check_well_founded(
         visited: im_rc::HashMap<TypeExprRef, WellFoundedParents>,
     }
 
+    /// What ends the check: an error, or OCaml's `Unify` for an argument that
+    /// is no instance of its parameter.
+    enum Stop {
+        Error(TypeModError),
+        Clash,
+    }
+
     impl WellFounded<'_> {
+        /// The error for a cycle met while checking `ty0`
+        /// (typedecl.ml:938-944).
+        fn cycle(&self, ty0: TypeExprRef) -> TypeModError {
+            let is_path = matches!(
+                &*self.ctx.get_desc(self.ctx.repr(ty0)),
+                TypeDesc::Tconstr { path: p, .. } if p.same(self.path)
+            );
+            if is_path {
+                TypeModError::RecursiveAbbrev {
+                    loc: self.loc,
+                    name: self.path.name(),
+                }
+            } else {
+                TypeModError::CycleInDef {
+                    loc: self.loc,
+                    name: self.path.name(),
+                    ty: ty0,
+                }
+            }
+        }
+
         fn check(
             &mut self,
             ty0: TypeExprRef,
             parents: &WellFoundedParents,
             ty: TypeExprRef,
-        ) -> TypeModResult<()> {
+        ) -> Result<(), Stop> {
             let ctx = self.ctx;
             let ty = ctx.repr(ty);
             if parents.contains(&ty) {
-                let is_path = matches!(
-                    &*ctx.get_desc(ctx.repr(ty0)),
-                    TypeDesc::Tconstr { path: p, .. } if p.same(self.path)
-                );
-                return Err(if is_path {
-                    TypeModError::RecursiveAbbrev {
-                        loc: self.loc,
-                        name: self.path.name(),
-                    }
-                } else {
-                    TypeModError::CycleInDef {
-                        loc: self.loc,
-                        name: self.path.name(),
-                        ty: ty0,
-                    }
-                });
+                return Err(Stop::Error(self.cycle(ty0)));
             }
             let (fini, parents) = match self.visited.get(&ty) {
                 Some(prev) if parents.is_subset(prev) => (true, parents.clone()),
@@ -6575,12 +6097,23 @@ fn check_well_founded(
                         }
                         arg_exn
                     };
-                    match crate::types::ctype::expand_abbrev_opt_once(ctx, self.env, ty) {
-                        Some(expanded) => {
+                    match crate::types::ctype::expand_abbrev_opt_once(
+                        ctx,
+                        self.env,
+                        ty,
+                        crate::types::ctype::Clash::Keep,
+                    ) {
+                        Ok(Some(expanded)) => {
                             let ty0 = if parents.is_empty() { ty } else { ty0 };
                             self.check(ty0, &parents.update(ty), expanded)
                         }
-                        None => arg_exn,
+                        Ok(None) => arg_exn,
+                        // The constraint of a parameter is a type whose own
+                        // expansion needs this one: `t1<int>` for
+                        // `t1<'p> = 'p constraint 'p = t2 and t2 = t1<int>`.
+                        // OCaml expands it until its stack overflows.
+                        Err(clash) if clash.is_cycle() => Err(Stop::Error(self.cycle(ty0))),
+                        Err(_) => Err(Stop::Clash),
                     }
                 }
                 _ => arg_exn,
@@ -6636,7 +6169,21 @@ fn check_well_founded(
         to_check,
         visited: im_rc::HashMap::new(),
     };
-    checker.check(ty, &WellFoundedParents::new(), ty)
+    let snapshot = ctx.snapshot_type_state();
+    match checker.check(ty, &WellFoundedParents::new(), ty) {
+        Ok(()) => Ok(()),
+        // "Will be detected by check_recursion" (typedecl.ml:990-992), or by
+        // `check_constraints`: nothing of the walk is left.
+        Err(Stop::Clash) => {
+            ctx.restore_type_state(snapshot);
+            // `backtrack` forgets the memorized expansions (btype.ml:779).
+            // Those of a clash must not stay: the next walk would read the
+            // expansion that clashed as if it had succeeded.
+            ctx.clear_abbrev_memos();
+            Ok(())
+        }
+        Err(Stop::Error(error)) => Err(error),
+    }
 }
 
 /// OCaml `Typedecl.check_well_founded_manifest` (typedecl.ml:943-947).
@@ -7275,6 +6822,23 @@ fn check_group_immediate_attributes(
     }
 }
 
+/// The error the first round of `compute_properties_fixpoint` can raise: a
+/// GADT constructor whose result varies in a constrained argument
+/// (typedecl.ml:1294-1307), before the checks that follow the fixpoint.
+/// Cost: one `check_gadt_results` a declaration.
+fn check_group_gadt_results(
+    ctx: &crate::types::context::TypeContext,
+    decls: &[crate::types::TypeDeclaration],
+    required: &[Vec<(bool, bool, bool)>],
+    loc_of: impl Fn(usize) -> LocIdx,
+) -> TypeModResult<()> {
+    for (idx, (decl, required)) in decls.iter().zip(required).enumerate() {
+        crate::types::ctype::check_gadt_results(ctx, decl, required)
+            .map_err(|error| variance_error(loc_of(idx), error))?;
+    }
+    Ok(())
+}
+
 /// The variance and the immediacy of every declaration of a type group, as
 /// `compute_type_properties_fixpoint` computes them.
 struct GroupProperties {
@@ -7534,7 +7098,15 @@ fn push_sig_values_from_env_pattern(
         PatternDesc::Tpat_or(left, _, _) => {
             push_sig_values_from_env_pattern(ta, env, ta.pattern(*left), sig_items);
         }
-        _ => {}
+        PatternDesc::Tpat_dict(entries) => {
+            for entry in entries {
+                push_sig_values_from_env_pattern(ta, env, ta.pattern(entry.tdp_pattern), sig_items);
+            }
+        }
+        PatternDesc::Tpat_any
+        | PatternDesc::Tpat_constant(_)
+        | PatternDesc::Tpat_interval(..)
+        | PatternDesc::Tpat_variant(_, None, _) => {}
     }
 }
 
@@ -8085,7 +7657,7 @@ fn lookup_module_alias_by_lid(
                     // `Env.find_module` returns it (compiler/ml/env.ml:
                     // components substitute their items' paths): an alias
                     // `module AliasSet = MakeSet` of `Src` is `Src.MakeSet`.
-                    let target = components.lookup_module_alias_target(submod_name, false, ctx)?;
+                    let target = components.lookup_module_alias_target(submod_name, ctx)?;
                     Some((alias_presence, target))
                 },
             )
@@ -8955,7 +8527,7 @@ fn cannot_scrape_alias_path_for_module_type<'a>(
     let DeclMty::MtyAlias(_, path) = mty else {
         return None;
     };
-    crate::types::typecore::alias_target_for_module_path(
+    crate::types::typecore::module_alias_target_for_path(
         path,
         env,
         &mut tctx.persistent_env,
@@ -9331,7 +8903,7 @@ fn find_module_declaration_for_lid<'a>(
     };
     let decl = match &path.view() {
         PathView::Pident(id) => match env.lookup_module(&path) {
-            Ok(md) => Some(md.clone()),
+            Ok(md) => Some(md.into_owned()),
             Err(_) => tctx
                 .persistent_env
                 .as_mut()
@@ -9634,9 +9206,13 @@ fn transl_with_constraint<'a>(
         .iter()
         .map(|(_, variance)| parser_variance_requirement(*variance))
         .collect();
+    crate::types::ctype::check_gadt_results(ctx, &typed.typ_type, &required)
+        .and_then(|()| {
+            crate::types::ctype::check_variance_decl(ctx, env, &typed.typ_type, &required)
+        })
+        .map_err(|error| variance_error(sdecl.ptype_loc, error))?;
     let type_variance =
         crate::types::ctype::compute_variance_decl(ctx, env, &typed.typ_type, &required);
-    check_type_decl_variance_requirements(&tctx.typed, ctx, env, sdecl, &typed, &type_variance)?;
     let type_immediate = compute_type_immediacy(
         ctx,
         env,
@@ -11683,6 +11259,7 @@ fn localize_scraped_signature_vec(
             modtypes: &modtypes,
         },
         &mut visited,
+        false,
     );
     // The raw `ps_sig` (env.ml:719-721, 872-875) names members locally at
     // every level: a nested module's items refer to each other by their own
@@ -11881,7 +11458,7 @@ fn normalize_module_alias_path_inner(
 
     force_persistent_sigs_for_normalize_path(env, pers_env, ctx, &path);
     if let Some(alias_target) =
-        crate::types::typecore::alias_target_for_module_path(&path, env, pers_env, ctx)
+        crate::types::typecore::module_alias_target_for_path(&path, env, pers_env, ctx)
         && !alias_target.same(&path)
     {
         return normalize_module_alias_path_inner(
@@ -15614,9 +15191,22 @@ fn type_module_expr_with_alias_inner<'a>(
                             if generative {
                                 (**result).clone()
                             } else {
+                                // A stamp names one module: what was found
+                                // through the parameter while its functor was
+                                // checked is about the parameter's type, so
+                                // the argument is bound under a stamp of its
+                                // own.
+                                let argument = tctx.type_ctx.create_ident(param.name());
+                                let result =
+                                    crate::cmi::persistent_env::substitute_functor_result_module_path(
+                                        result,
+                                        param,
+                                        &Path::pident(argument),
+                                        tctx.type_ctx,
+                                    );
                                 let mut nondep_env = env.clone();
                                 nondep_env.add_module_arg(
-                                    *param,
+                                    argument,
                                     crate::types::decl::ModuleDeclaration {
                                         md_type: arg_mty.clone(),
                                         md_attributes: vec![],
@@ -15624,7 +15214,7 @@ fn type_module_expr_with_alias_inner<'a>(
                                         md_path: None,
                                     },
                                 );
-                                nondep_supertype(tctx.type_ctx, &nondep_env, param, result)
+                                nondep_supertype(tctx.type_ctx, &nondep_env, &argument, &result)
                                     .ok_or_else(|| TypeModError::CannotEliminateDependency {
                                         loc,
                                         mty: functor_mty.clone(),
@@ -16043,6 +15633,23 @@ fn type_module_type_of_ident<'a>(
                         ),
                     ));
                 }
+            };
+
+            // `find_module` (env.ml:865-882) gives the module's own module
+            // type, whose items name each other locally; a loaded signature
+            // names them from its unit.
+            let semantic_mty = match semantic_mty {
+                crate::types::decl::ModuleType::MtySignature(sig)
+                    if matches!(path.view(), PathView::Pdot(..)) =>
+                {
+                    crate::types::decl::ModuleType::MtySignature(localize_scraped_signature(
+                        tctx.type_ctx,
+                        tctx.persistent_env.as_ref(),
+                        &sig,
+                        &path,
+                    ))
+                }
+                other => other,
             };
 
             Ok(ModuleExpr {
@@ -17204,7 +16811,7 @@ fn transl_type_extension<'a>(
 
     // OCaml typedecl.ml transl_type_extension rejects incompatible
     // targets before translating any extension constructors.
-    let target_type_decl = Some(env.lookup_type(&path).ok().cloned().unwrap_or_else(|| (*found_decl).clone()));
+    let target_type_decl = Some((*found_decl).clone());
     if let Some(type_decl) = &target_type_decl {
         if !matches!(type_decl.type_kind, crate::types::TypeKind::TypeOpen) {
             return Err(TypeModError::NotExtensibleType { loc, path });
@@ -17582,13 +17189,7 @@ fn transl_type_extension<'a>(
             }
         }
         if let Some(type_decl) = &target_type_decl {
-            check_extension_constructor_variance_requirements(
-                ctx,
-                env,
-                loc,
-                type_decl,
-                &ext_cstr.ext_type,
-            )?;
+            check_extension_variance(ctx, env, loc, type_decl, &ext_cstr.ext_type)?;
         }
     }
 
@@ -18033,6 +17634,7 @@ fn type_structure_item<'a>(
                     arena,
                     row_id.id,
                     row_id.name.clone(),
+                    &temp_env,
                     &decls[row_id.decl_idx],
                     None,
                 )?;
@@ -19360,6 +18962,12 @@ fn type_structure_item<'a>(
                             .collect()
                     })
                     .collect();
+                check_group_gadt_results(
+                    ctx,
+                    &internal_decls_for_generalize,
+                    &required_variances,
+                    |idx| decls[type_entry_parser_indices[idx]].ptype_loc,
+                )?;
                 if let Some(properties) = compute_type_properties_fixpoint(
                     ctx,
                     &new_env,
@@ -19393,23 +19001,13 @@ fn type_structure_item<'a>(
                             internal_decl.type_immediate = immediate;
                         }
                     }
-                    // typedecl.ml:1420-1427: the variance of every
-                    // declaration is checked in the environment that holds the
-                    // final row of every declaration of the group.
-                    for (idx, variance_row) in properties.variances.iter().enumerate() {
-                        if !type_entry_is_synthetic_row[idx]
-                            && let Some(typed_decl) = typed_tree_decls.get(idx)
-                        {
-                            check_type_decl_variance_requirements(
-                                &tctx.typed,
-                                ctx,
-                                &new_env,
-                                &decls[type_entry_parser_indices[idx]],
-                                typed_decl,
-                                variance_row,
-                            )?;
-                        }
-                    }
+                    check_group_variances(
+                        ctx,
+                        &new_env,
+                        typed_tree_decls.iter(),
+                        &required_variances,
+                        |idx| decls[type_entry_parser_indices[idx]].ptype_loc,
+                    )?;
                 }
 
                 for (entry_idx, internal_decl) in internal_decls_for_generalize.iter().enumerate() {
@@ -19439,6 +19037,12 @@ fn type_structure_item<'a>(
                             .collect()
                     })
                     .collect();
+                check_group_gadt_results(
+                    ctx,
+                    &internal_decls_for_generalize,
+                    &required_variances,
+                    |idx| decls[idx].ptype_loc,
+                )?;
                 if let Some(properties) = compute_type_properties_fixpoint(
                     ctx,
                     &new_env,
@@ -19472,21 +19076,13 @@ fn type_structure_item<'a>(
                             internal_decl.type_immediate = immediate;
                         }
                     }
-                    // typedecl.ml:1420-1427: the variance of every
-                    // declaration is checked in the environment that holds the
-                    // final row of every declaration of the group.
-                    for (idx, variance_row) in properties.variances.iter().enumerate() {
-                        if let Some(typed_decl) = typed_tree_decls.get(idx) {
-                            check_type_decl_variance_requirements(
-                                &tctx.typed,
-                                ctx,
-                                &new_env,
-                                &decls[idx],
-                                typed_decl,
-                                variance_row,
-                            )?;
-                        }
-                    }
+                    check_group_variances(
+                        ctx,
+                        &new_env,
+                        typed_tree_decls.iter(),
+                        &required_variances,
+                        |idx| decls[idx].ptype_loc,
+                    )?;
                 }
 
                 for (idx, internal_decl) in internal_decls_for_generalize.iter().enumerate() {
@@ -20095,6 +19691,7 @@ fn type_structure_item<'a>(
                         modtypes: &local_include_modtypes,
                     },
                     &mut visited,
+                    false,
                 );
                 sig
             });
@@ -20487,6 +20084,7 @@ fn transl_sig_type_declarations_with_ids_and_originals<'a>(
                 arena,
                 row_id.id,
                 row_id.name.clone(),
+                &temp_env,
                 &decls[row_id.decl_idx],
                 Some(Path::pident(row_id.id)),
             )?;
@@ -21318,6 +20916,12 @@ fn transl_sig_type_declarations_with_ids_and_originals<'a>(
                     .collect()
             })
             .collect();
+        check_group_gadt_results(
+            ctx,
+            &internal_decls_for_generalize,
+            &required_variances,
+            |idx| decls[type_entry_parser_indices[idx]].ptype_loc,
+        )?;
         if let Some(properties) = compute_type_properties_fixpoint(
             ctx,
             &variance_env,
@@ -21348,23 +20952,13 @@ fn transl_sig_type_declarations_with_ids_and_originals<'a>(
                     internal_decl.type_immediate = immediate;
                 }
             }
-            // typedecl.ml:1420-1427: the variance of every
-            // declaration is checked in the environment that holds the
-            // final row of every declaration of the group.
-            for (idx, variance_row) in properties.variances.iter().enumerate() {
-                if !type_entry_is_synthetic_row[idx]
-                    && let Some(typed_decl) = typed_tree_decls.get(idx)
-                {
-                    check_type_decl_variance_requirements(
-                        &tctx.typed,
-                        ctx,
-                        &variance_env,
-                        &decls[type_entry_parser_indices[idx]],
-                        typed_decl,
-                        variance_row,
-                    )?;
-                }
-            }
+            check_group_variances(
+                ctx,
+                &variance_env,
+                typed_tree_decls.iter(),
+                &required_variances,
+                |idx| decls[type_entry_parser_indices[idx]].ptype_loc,
+            )?;
         }
 
         for (entry_idx, internal_decl) in internal_decls_for_generalize.iter().enumerate() {
@@ -21394,6 +20988,12 @@ fn transl_sig_type_declarations_with_ids_and_originals<'a>(
                     .collect()
             })
             .collect();
+        check_group_gadt_results(
+            ctx,
+            &internal_decls_for_generalize,
+            &required_variances,
+            |idx| decls[idx].ptype_loc,
+        )?;
         if let Some(properties) = compute_type_properties_fixpoint(
             ctx,
             &variance_env,
@@ -21424,21 +21024,13 @@ fn transl_sig_type_declarations_with_ids_and_originals<'a>(
                     internal_decl.type_immediate = immediate;
                 }
             }
-            // typedecl.ml:1420-1427: the variance of every
-            // declaration is checked in the environment that holds the
-            // final row of every declaration of the group.
-            for (idx, variance_row) in properties.variances.iter().enumerate() {
-                if let Some(typed_decl) = typed_tree_decls.get(idx) {
-                    check_type_decl_variance_requirements(
-                        &tctx.typed,
-                        ctx,
-                        &variance_env,
-                        &decls[idx],
-                        typed_decl,
-                        variance_row,
-                    )?;
-                }
-            }
+            check_group_variances(
+                ctx,
+                &variance_env,
+                typed_tree_decls.iter(),
+                &required_variances,
+                |idx| decls[idx].ptype_loc,
+            )?;
         }
 
         for (idx, internal_decl) in internal_decls_for_generalize.iter().enumerate() {
@@ -21773,6 +21365,47 @@ module M3: {
             // `'a` and the placeholder of the next link may be pointers.
             type_immediate: false,
             ..env.find_type("int").expect("predef int").clone()
+        }
+    }
+
+    /// `Ctype.equal` backtracks (ctype.ml:3357-3372). For `type c<'p> = 'x
+    /// constraint 'p = array<'x>` the expansion of `c<'v>` unifies `'v` with
+    /// `array<'x>`; `'v` is a variable again after the comparison, whatever
+    /// its answer. Fails when `equal` restores nothing.
+    #[test]
+    fn equal_leaves_the_argument_of_a_constrained_parameter() {
+        let ctx = TypeContext::new(std::sync::Arc::new(IdGenerator::new()));
+        let mut env = initial_env(&ctx);
+        let id = ctx.create_ident("c");
+        let body = ctx.new_generic_var(None);
+        let param = ctx.new_generic_constr(
+            Path::pident(crate::types::predef::ident_array()),
+            vec![body],
+        );
+        let decl = crate::types::decl::TypeDeclaration {
+            type_params: vec![param],
+            type_manifest: Some(body),
+            ..alias_decl(&ctx, &env, None)
+        };
+        env.store_type(&ctx, id, decl);
+        let int = || ctx.new_constr(Path::pident(crate::types::predef::ident_int()), vec![]);
+        for (rename, left) in [(false, true), (true, true), (true, false)] {
+            let argument = ctx.new_var(None);
+            let applied = ctx.new_constr(Path::pident(id), vec![argument]);
+            let (one, other) = if left {
+                (applied, int())
+            } else {
+                (int(), applied)
+            };
+            assert!(!crate::types::ctype::equal(
+                &ctx,
+                &env,
+                rename,
+                &[one],
+                &[other]
+            ));
+            assert_eq!(ctx.repr(argument), argument);
+            assert!(crate::types::btype::is_tvar(&ctx, argument));
         }
     }
 

@@ -528,6 +528,16 @@ pub struct LamArena {
     /// and the passes that ask which variables a term assigns then need no
     /// walk (see `lambda_traverse::arena_assigned_variables`).
     has_assign: bool,
+    /// Whether a `break` or `continue` was ever added, as `has_assign`: a loop
+    /// has a label only for one of them.
+    has_loop_jumps: bool,
+    /// Whether an `import(...)` primitive was ever added, as `has_assign`
+    /// (see `lam_compile_main::awaited_units`).
+    has_import: bool,
+    /// How many times two statements that end the program were joined: the
+    /// `Sequence` nodes at the head of the last group whose sides are groups of
+    /// their own in OCaml (see `lam_compile_main::join_last_expressions`).
+    joined_statements: u32,
 }
 
 /// A program: an arena and the root of its term.
@@ -582,6 +592,9 @@ impl LamArena {
             text: String::new(),
             catches: Vec::new(),
             has_assign: false,
+            has_loop_jumps: false,
+            has_import: false,
+            joined_statements: 0,
         }
     }
 
@@ -589,6 +602,28 @@ impl LamArena {
     #[inline]
     pub fn may_assign(&self) -> bool {
         self.has_assign
+    }
+
+    /// Whether the arena may hold a `break` or `continue`. O(1).
+    pub(crate) fn has_loop_jumps(&self) -> bool {
+        self.has_loop_jumps
+    }
+
+    /// False when no term of this arena can contain an `import(...)`.
+    #[inline]
+    pub fn may_import(&self) -> bool {
+        self.has_import
+    }
+
+    /// Statements that end the program are joined to one more. O(1).
+    pub(crate) fn join_statements(&mut self, first: Lam, second: Lam) -> Lam {
+        self.joined_statements += 1;
+        self.seq_raw(first, second)
+    }
+
+    /// How many `Sequence` nodes `join_statements` made. O(1).
+    pub(crate) fn joined_statements(&self) -> u32 {
+        self.joined_statements
     }
 
     /// Number of nodes pushed so far, reachable or not.
@@ -892,6 +927,7 @@ impl LamArena {
     pub fn push(&mut self, node: Node) -> Lam {
         let id = Lam(checked_u32(self.nodes.len()));
         self.has_assign |= matches!(node, Node::Assign { .. });
+        self.has_loop_jumps |= matches!(node, Node::Break | Node::Continue);
         self.nodes.push(node);
         id
     }
@@ -965,6 +1001,7 @@ impl LamArena {
     /// Appends a primitive payload.
     pub fn add_prim(&mut self, primitive: Primitive, loc: LamLoc) -> PrimId {
         let i = PrimId(checked_u32(self.prims.len()));
+        self.has_import |= matches!(primitive, Primitive::Pimport(_));
         self.prims.push(PrimPayload { primitive, loc });
         i
     }
@@ -1157,13 +1194,15 @@ impl LamArena {
 
     /// A `let rec` group.
     pub fn letrec(&mut self, bindings: &[(Ident, Lam)], body: Lam) -> Lam {
+        let (ids, values) = self.bindings(bindings);
+        self.push(Node::LetRec { ids, values, body })
+    }
+
+    /// The binder run and the values of a `let rec`. One step per binding.
+    pub fn bindings(&mut self, bindings: &[(Ident, Lam)]) -> (IdentId, LamList) {
         let ids = self.add_idents_iter(bindings.iter().map(|(id, _)| *id));
         let values = self.add_list_iter(bindings.iter().map(|(_, v)| *v));
-        self.push(Node::LetRec {
-            ids: IdentId(ids.start),
-            values,
-            body,
-        })
+        (IdentId(ids.start), values)
     }
 
     /// A `let rec` group from an existing binder run and value list.
@@ -1423,9 +1462,9 @@ impl LamArena {
                     (Primitive::Pnegint, Constant::Int { i, .. }) => {
                         c(Constant::int(i.wrapping_neg()))
                     }
-                    (Primitive::Pintoffloat, Constant::Float(s)) => match s.parse::<f64>() {
-                        Ok(f) => c(Constant::int(f as i32)),
-                        Err(_) => None,
+                    (Primitive::Pintoffloat, Constant::Float(s)) => match crate::ocaml_float::float_of_string(s) {
+                        Some(f) => c(Constant::int(f as i32)),
+                        None => None,
                     },
                     (Primitive::Pstringlength, Constant::String(s)) => c(Constant::int(
                         crate::string_literal::utf16_length(s)
@@ -1448,8 +1487,8 @@ impl LamArena {
                         Constant::Int { i: bi, .. },
                     ) => b(cmp.cmp_int32(*ai, *bi)),
                     (Primitive::Pfloatcomp(cmp), Constant::Float(af), Constant::Float(bf)) => {
-                        match (af.parse::<f64>(), bf.parse::<f64>()) {
-                            (Ok(av), Ok(bv)) => b(cmp.cmp_float(av, bv)),
+                        match (crate::ocaml_float::float_of_string(af), crate::ocaml_float::float_of_string(bf)) {
+                            (Some(av), Some(bv)) => b(cmp.cmp_float(av, bv)),
                             _ => None,
                         }
                     }
@@ -1464,6 +1503,12 @@ impl LamArena {
                             _ => !eq,
                         })
                     }
+                    // compiler/ml/lambda.ml:1042-1053: by their runtime values.
+                    (
+                        Primitive::Pintcomp(op @ (Comparison::Eq | Comparison::Neq)),
+                        Constant::Constructor(x),
+                        Constant::Constructor(y),
+                    ) => b(crate::types::variant_runtime::same_literal_value(&x.literal, &y.literal) == (*op == Comparison::Eq)),
                     (
                         Primitive::Paddint
                         | Primitive::Psubint
@@ -1721,10 +1766,25 @@ impl LamArena {
     /// `Lam.apply`. An async function or one with a directive stays a
     /// function (lambda.ml:1096-1097, `lfunction_can_be_inlined`).
     pub fn apply(&mut self, func: Lam, args: &[Lam], info: ApInfo) -> Lam {
+        self.apply_building(func, args, info, Self::prim)
+    }
+
+    /// [`Self::apply`], building the primitive a call reduces to with
+    /// `prim`. The translation to raw Lambda and the lowering of it fold
+    /// different spellings of a constant, so each passes its own.
+    /// Cost: the callee's head, and one step for each parameter when its body
+    /// is a primitive on the parameters. It does not walk the body.
+    pub(crate) fn apply_building(
+        &mut self,
+        func: Lam,
+        args: &[Lam],
+        info: ApInfo,
+        prim: fn(&mut Self, Primitive, &[Lam], LamLoc) -> Lam,
+    ) -> Lam {
         match self.node(func) {
             Node::Function { body, info: f } => {
                 if crate::lambda::lam_analysis::lfunction_can_be_inlined(self, f)
-                    && let Some(reduced) = self.eta_reduce_function_apply(f, body, args, &info)
+                    && let Some(reduced) = self.eta_reduce_function_apply(f, body, args, &info, prim)
                 {
                     return reduced;
                 }
@@ -1736,7 +1796,7 @@ impl LamArena {
                 value,
                 body,
             } if matches!(self.node(body), Node::Function { .. }) => {
-                let inner = self.apply(body, args, info);
+                let inner = self.apply_building(body, args, info, prim);
                 self.let_with(kind, id, value, inner)
             }
             _ => self.apply_raw(func, args, info),
@@ -1761,6 +1821,7 @@ impl LamArena {
         body: Lam,
         args: &[Lam],
         ap_info: &ApInfo,
+        prim: fn(&mut Self, Primitive, &[Lam], LamLoc) -> Lam,
     ) -> Option<Lam> {
         let params = self.funcs[function.index()].params;
         match self.node(body) {
@@ -1790,8 +1851,8 @@ impl LamArena {
                 let inner_prim = self.prims[inner_info.index()].primitive.clone();
                 let eta_args = self.eta_conversion_args(&inner_prim, params, inner_args, args)?;
                 let wrap_prim = self.prims[wrap.index()].primitive.clone();
-                let inner = self.prim(inner_prim, &eta_args, ap_info.loc);
-                Some(self.prim(wrap_prim, &[inner], ap_info.loc))
+                let inner = prim(self, inner_prim, &eta_args, ap_info.loc);
+                Some(prim(self, wrap_prim, &[inner], ap_info.loc))
             }
             Node::Prim {
                 args: inner_args,
@@ -1799,7 +1860,7 @@ impl LamArena {
             } => {
                 let inner_prim = self.prims[inner_info.index()].primitive.clone();
                 let eta_args = self.eta_conversion_args(&inner_prim, params, inner_args, args)?;
-                Some(self.prim(inner_prim, &eta_args, ap_info.loc))
+                Some(prim(self, inner_prim, &eta_args, ap_info.loc))
             }
             Node::Sequence(first, second) => {
                 let Node::Prim {
@@ -1814,7 +1875,7 @@ impl LamArena {
                 }
                 let inner_prim = self.prims[inner_info.index()].primitive.clone();
                 let eta_args = self.eta_conversion_args(&inner_prim, params, inner_args, args)?;
-                let inner = self.prim(inner_prim, &eta_args, ap_info.loc);
+                let inner = prim(self, inner_prim, &eta_args, ap_info.loc);
                 Some(self.seq(inner, second))
             }
             _ => None,
@@ -1933,10 +1994,10 @@ impl LamArena {
     /// `Lam.if_`.
     pub fn if_(&mut self, cond: Lam, then_: Lam, else_: Lam) -> Lam {
         if let Some(constant) = self.as_const(cond) {
-            return if constant.eval_as_bool() {
-                then_
-            } else {
-                else_
+            return match constant.eval_as_bool() {
+                Some(true) => then_,
+                Some(false) => else_,
+                None => self.if_raw(cond, then_, else_),
             };
         }
         if self.is_assertfalse(else_) {

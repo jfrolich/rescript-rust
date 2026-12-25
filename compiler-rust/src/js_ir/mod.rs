@@ -17,6 +17,7 @@ pub mod arena;
 pub mod build;
 #[cfg(test)]
 pub mod dump;
+pub(crate) mod equal;
 pub mod op;
 pub mod printer;
 pub mod program_printer;
@@ -210,6 +211,18 @@ impl ModulePathResolver {
             cmj_export_arities_cache: RefCell::new(AHashMap::new()),
             cmj_export_lambdas_cache: RefCell::new(AHashMap::new()),
         }
+    }
+
+    /// Where the module `module` of a package stands; a runtime module of the
+    /// same name keeps its own path.
+    #[cfg(test)]
+    pub(crate) fn set_bir_test_path(&self, module: &str, path: &str) {
+        self.module_path_cache.borrow_mut().insert(module.to_string(), Some(path.to_string()));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_bir_test_pure(&self, module: &str) {
+        self.pure_module_cache.borrow_mut().insert(module.to_string(), true);
     }
 
     #[cfg(test)]

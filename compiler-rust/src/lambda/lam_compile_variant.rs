@@ -3,7 +3,7 @@
 //! Port of `js_of_lam_variant.ml` + variant/switch compilation logic.
 //! Extracted from `lam_compile.rs` for organization.
 
-use super::js_exp_make::{ocaml_typeof_expr, raw_typeof_comparison};
+use super::js_exp_make::ocaml_typeof_expr;
 use super::lam_coercion::push_s_if_empty;
 use super::lam_compile::{
     BlockOutput, Compiled, LambdaCompiler, OutputFinished, StrSw, Sw, TailLoopState,
@@ -13,7 +13,7 @@ use crate::ident::Ident;
 use crate::js_ir::arena::{
     Block, Clause, Expr, ExprKind, JsArena, Stmt, StmtKind, StringClauseInfo, VarDecl,
 };
-use crate::js_ir::build::{exp as JE, expression_has_no_side_effects, stmt as JS};
+use crate::js_ir::build::{exp as JE, stmt as JS};
 use crate::js_ir::op::{IdentInfo, Number};
 use crate::js_ir::{BinOp, CallInfo};
 use crate::lambda::arena::{Lam, LamArena, SwitchPayload};
@@ -29,6 +29,14 @@ pub(crate) enum BranchCont<'r> {
     Return,
     TailLoopReturn(&'r mut TailLoopState),
     Effect,
+}
+
+/// The variable the branches of a switch assign, with its kind when the
+/// switch declares it.
+#[derive(Clone, Copy)]
+pub(crate) struct Assigned<'r> {
+    pub(crate) result: &'r Ident,
+    pub(crate) declaration: Option<LetKind>,
 }
 
 impl BranchCont<'_> {
@@ -277,7 +285,10 @@ impl LambdaCompiler {
             let undef = JE::undefined(false, j);
             JE::bin(BinOp::EqEqEq, expr, undef, j)
         };
-        let not_object = |j: &mut JsArena| raw_typeof_comparison(expr, BinOp::NotEqEq, "object", j);
+        let not_object = |j: &mut JsArena| {
+            let (typeof_, object) = (ocaml_typeof_expr(expr, j), JE::string("object", j));
+            JE::bin(BinOp::NotEqEq, typeof_, object, j)
+        };
         match (has_null, has_undefined, has_other) {
             (true, false, false) => is_null(&mut self.j),
             (true, true, false) => {
@@ -300,19 +311,16 @@ impl LambdaCompiler {
         scrut: Expr,
         block_type: &crate::types::VariantBlockType,
     ) -> Expr {
-        raw_typeof_comparison(
-            scrut,
-            BinOp::EqEqEq,
-            block_type.typeof_name().expect("typeof test kind"),
-            &mut self.j,
-        )
+        let name = JE::string(block_type.typeof_name().expect("typeof test kind"), &mut self.j);
+        let typeof_ = ocaml_typeof_expr(scrut, &mut self.j);
+        JE::string_equal(typeof_, name, &mut self.j)
     }
 
     fn untagged_test_expr(&mut self, plan: &Plan<Lam>, scrut: Expr, test: TestId) -> Expr {
         match plan.test(test) {
             UntaggedTest::Equals(literal) => {
                 let value = self.switch_case_expr(&Self::literal_tag_value(literal));
-                JE::bin(BinOp::EqEqEq, scrut, value, &mut self.j)
+                JE::string_equal(scrut, value, &mut self.j)
             }
             UntaggedTest::Typeof(kind) => self.untagged_typeof_expr(scrut, kind),
             UntaggedTest::Instance(instance) => self.is_instance_of(instance, scrut),
@@ -463,11 +471,7 @@ impl LambdaCompiler {
             };
         }
         let switch = &sw.decode(a);
-        if switch.is_named() {
-            self.compile_switch_inner(a, scrut, switch)
-        } else {
-            self.with_switch_depth(|this| this.compile_switch_inner(a, scrut, switch))
-        }
+        self.compile_switch_inner(a, scrut, switch)
     }
 
     fn untagged_fallback_block(
@@ -510,7 +514,7 @@ impl LambdaCompiler {
         cont: BranchCont<'_>,
         lam: Lam,
     ) -> BlockOutput {
-        let output = self.with_comma_sequences(true, |this| this.compile_in(a, cont, lam));
+        let output = self.compile_in(a, cont, lam);
         BlockOutput {
             block: self.with_block_source_loc(a, lam, output.block),
             finished: output.finished,
@@ -537,21 +541,6 @@ impl LambdaCompiler {
         }
     }
 
-    /// [`Self::compile_switch_branch_output`] for a clause of a `switch`
-    /// statement. Nothing compares a clause, so without source maps its
-    /// sequences are split at once and no comma node is built.
-    fn compile_clause_output(
-        &mut self,
-        a: &mut LamArena,
-        cont: BranchCont<'_>,
-        lam: Lam,
-    ) -> BlockOutput {
-        if self.source_map_enabled {
-            return self.compile_switch_branch_output(a, cont, lam);
-        }
-        self.with_comma_sequences(false, |this| this.compile_in(a, cont, lam))
-    }
-
     /// [`Self::compile_switch_branch_output`] for a place that does not read
     /// whether the branch is finished. Same cost.
     pub(crate) fn compile_switch_branch(
@@ -567,7 +556,7 @@ impl LambdaCompiler {
     /// location of its lambda on the clause itself, and `should_break` as
     /// `Js_output.to_break_block` (js_output.ml:88-100) gives it.
     ///
-    /// Cost: that of [`Self::compile_clause_output`], a second descent for the
+    /// Cost: that of [`Self::compile_switch_branch_output`], a second descent for the
     /// clause with source maps on, and in a return continuation the search for
     /// an exit in `lam`.
     pub(crate) fn compile_switch_clause(
@@ -577,7 +566,7 @@ impl LambdaCompiler {
         lam: Lam,
     ) -> Clause {
         let returns = matches!(cont, BranchCont::Return | BranchCont::TailLoopReturn(_));
-        let output = self.compile_clause_output(a, cont, lam);
+        let output = self.compile_switch_branch_output(a, cont, lam);
         Clause {
             source_loc: self.source_loc_of_lam(a, lam),
             body: JS::list(&output.block, &mut self.j),
@@ -599,7 +588,7 @@ impl LambdaCompiler {
         result: &Ident,
         lam: Lam,
     ) -> Clause {
-        let output = self.compile_clause_output(a, BranchCont::Assign(result), lam);
+        let output = self.compile_switch_branch_output(a, BranchCont::Assign(result), lam);
         let mut block = output.block;
         if output.finished != OutputFinished::True {
             block.push(JS::break_(None, &mut self.j));
@@ -716,33 +705,39 @@ impl LambdaCompiler {
         let mut prelude = vec![tmp_declaration(&mut self.j)];
         prelude.extend(scrut_compiled.prelude);
 
-        let cases: Vec<_> = self
-            .grouped_switch_cases(a, &switch.sw_consts, switch.sw_failaction, |_, _| true)
-            .into_iter()
-            .map(|(key, body, is_last)| {
-                (
-                    match key {
-                        SwitchKey::Int(value) => value,
-                        SwitchKey::Constructor(_) => {
-                            unreachable!("constructor with direct dispatch")
-                        }
-                    },
-                    if is_last {
-                        self.compile_switch_value_clause(a, &tmp, body)
-                    } else {
-                        self.empty_switch_case_clause_for(a, body)
-                    },
-                )
-            })
-            .collect();
+        // Only a printed `switch` is a switch context, and its scrutinee is
+        // outside it (compiler/core/lam_compile.ml:792).
+        let (cases, default_block) = self.with_switch_depth(|this| {
+            // The default is compiled first (lam_compile.ml:793).
+            let default_block = switch.sw_failaction.map(|fallback| {
+                this.compile_switch_branch(a, BranchCont::Assign(&tmp), fallback)
+            });
+            let cases: Vec<_> = this
+                .grouped_switch_cases(a, &switch.sw_consts, switch.sw_failaction, |_, _| true)
+                .into_iter()
+                .map(|(key, body, is_last)| {
+                    (
+                        match key {
+                            SwitchKey::Int(value) => value,
+                            SwitchKey::Constructor(_) => {
+                                unreachable!("constructor with direct dispatch")
+                            }
+                        },
+                        if is_last {
+                            this.compile_switch_value_clause(a, &tmp, body)
+                        } else {
+                            this.empty_switch_case_clause_for(a, body)
+                        },
+                    )
+                })
+                .collect();
 
-        // OCaml `compile_general_cases` only calls `Js_output.to_break_block`
-        // for grouped cases (compiler/core/lam_compile.ml:610-624). The
-        // switch default is `Js_output.output_as_block`
-        // (compiler/core/lam_compile.ml:595-605), so it must not get the
-        // case-only trailing `break`.
-        let default_block = switch.sw_failaction.map(|fallback| {
-            self.compile_switch_branch(a, BranchCont::Assign(&tmp), fallback)
+            // OCaml `compile_general_cases` only calls `Js_output.to_break_block`
+            // for grouped cases (compiler/core/lam_compile.ml:610-624). The
+            // switch default is `Js_output.output_as_block`
+            // (compiler/core/lam_compile.ml:595-605), so it must not get the
+            // case-only trailing `break`.
+            (cases, default_block)
         });
 
         prelude.push(JS::int_switch(
@@ -767,16 +762,6 @@ impl LambdaCompiler {
     ) -> Compiled {
         let cases = sw.cases(a);
         let default = sw.default(a);
-        self.with_switch_depth(|this| this.compile_string_switch_inner(a, scrut, &cases, default))
-    }
-
-    fn compile_string_switch_inner(
-        &mut self,
-        a: &mut LamArena,
-        scrut: Lam,
-        cases: &[(String, Lam)],
-        default: Option<Lam>,
-    ) -> Compiled {
         let scrut_compiled = self.compile_expr(a, scrut);
         let mut prelude = scrut_compiled.prelude;
         let tmp = self.fresh_tmp_ident();
@@ -785,91 +770,13 @@ impl LambdaCompiler {
             .map(|(tag, body)| (SwitchCaseTag::String(tag.clone()), *body))
             .collect();
 
-        if let Some(small) = self.compile_small_string_switch_assignment(
+        prelude.extend(self.compile_named_string_switch_assignment(
             a,
-            &tmp,
+            Assigned { result: &tmp, declaration: Some(LetKind::Strict) },
             scrut_compiled.expr,
             &borrowed_cases,
             default,
             default.is_none(),
-        ) {
-            // OCaml's `Lam_pass_exits.simplify_exits` inlines one-use static
-            // catches before JS lowering (compiler/core/lam_pass_exits.ml:159-169).
-            // The resulting small string switch reaches `Js_stmt_make.if_`,
-            // which folds same-target branch assignments into one conditional
-            // assignment (compiler/core/js_stmt_make.ml:251-286). When that is
-            // the whole body, print the fresh NeedValue temp as `let tmp = ...`
-            // instead of `let tmp; tmp = ...`.
-            match self.single_result_assignment(&tmp, &small) {
-                Some(expr) => prelude.push(JS::variable(
-                    VarDecl {
-                        ident: tmp,
-                        value: Some(expr),
-                        property: LetKind::Strict,
-                        ident_info: IdentInfo::default(),
-                    },
-                    &mut self.j,
-                )),
-                None => {
-                    prelude.push(JS::variable(
-                        VarDecl {
-                            ident: tmp,
-                            value: None,
-                            property: LetKind::Strict,
-                            ident_info: IdentInfo::default(),
-                        },
-                        &mut self.j,
-                    ));
-                    prelude.extend(small);
-                }
-            }
-            return Compiled {
-                prelude,
-                expr: JE::var(tmp, &mut self.j),
-                finished: OutputFinished::False,
-            };
-        }
-
-        prelude.push(JS::variable(
-            VarDecl {
-                ident: tmp,
-                value: None,
-                property: LetKind::Strict,
-                ident_info: IdentInfo::default(),
-            },
-            &mut self.j,
-        ));
-
-        // compiler/core/lam_compile.ml:794-799 lowers the default first.
-        // OCaml `compile_general_cases` only calls `Js_output.to_break_block`
-        // for grouped cases (compiler/core/lam_compile.ml:610-624). The
-        // switch default is `Js_output.output_as_block`
-        // (compiler/core/lam_compile.ml:595-605), so it must not get the
-        // case-only trailing `break`.
-        let default_block = default.map(|fallback| {
-            self.compile_switch_branch(a, BranchCont::Assign(&tmp), fallback)
-        });
-
-        let clauses: Vec<_> = self
-            .grouped_switch_cases(a, cases, default, |_, _| true)
-            .into_iter()
-            .map(
-                |(tag, body, is_last)| crate::js_ir::arena::StringClauseInfo {
-                    tag_type: SwitchCaseTag::String(tag),
-                    clause: if is_last {
-                        self.compile_switch_value_clause(a, &tmp, body)
-                    } else {
-                        self.empty_switch_case_clause_for(a, body)
-                    },
-                },
-            )
-            .collect();
-
-        prelude.push(JS::string_switch(
-            scrut_compiled.expr,
-            clauses,
-            default_block.map(|b| JS::list(&b, &mut self.j)),
-            &mut self.j,
         ));
 
         Compiled {
@@ -963,12 +870,15 @@ impl LambdaCompiler {
         .unwrap_or_else(|| "TAG".to_string())
     }
 
+    /// A scrutinee that is read more than once: a variable, one of another module
+    /// too (`J.Var _`, lam_compile.ml:903), as it is, any other value bound to a
+    /// temporary. Cost: O(1).
     pub(crate) fn bind_switch_scrutinee_once(
         &mut self,
         mut prelude: Block,
         expr: Expr,
     ) -> (Block, Expr) {
-        if matches!(self.j.ek(expr), ExprKind::Var(_)) {
+        if matches!(self.j.ek(expr), ExprKind::Var(_) | ExprKind::Qualified(_)) {
             return (prelude, expr);
         }
 
@@ -1059,46 +969,82 @@ impl LambdaCompiler {
     }
 
     fn switch_case_test(&mut self, test: Expr, tag: &SwitchCaseTag) -> Expr {
-        JE::bin(BinOp::EqEqEq, test, self.switch_case_expr(tag), &mut self.j)
+        JE::string_equal(test, self.switch_case_expr(tag), &mut self.j)
+    }
+
+    /// The branch of a dispatch that has one: it declares `result` itself
+    /// when there is a declaration (`compile_general_cases`,
+    /// compiler/core/lam_compile.ml:728-737). Cost: compiling `lam`.
+    fn compile_only_branch(
+        &mut self,
+        a: &mut LamArena,
+        declaration: Option<LetKind>,
+        result: &Ident,
+        lam: Lam,
+    ) -> Block {
+        let block = self.compile_switch_branch(a, BranchCont::Assign(result), lam);
+        match declaration {
+            Some(kind) => self.prepend_declaration_or_fold_final_assignment(kind, result, block),
+            None => block,
+        }
+    }
+
+    /// `S.if_ ?declaration` on two branches that assign `result`. Cost: that
+    /// of `JS::if_`.
+    fn compile_test_assignment(
+        &mut self,
+        declaration: Option<LetKind>,
+        result: &Ident,
+        cond: Expr,
+        then_block: Block,
+        else_block: Block,
+    ) -> Block {
+        match declaration {
+            Some(kind) => {
+                self.compile_declared_if_block(kind, result, cond, then_block, else_block)
+            }
+            None => self.compile_test_assignment_block(result, cond, then_block, else_block),
+        }
     }
 
     pub(crate) fn compile_small_string_switch_assignment(
         &mut self,
         a: &mut LamArena,
-        result: &Ident,
+        assigned: Assigned<'_>,
         test: Expr,
         cases: &[(SwitchCaseTag, Lam)],
         default: Option<Lam>,
         complete: bool,
     ) -> Option<Block> {
+        let Assigned { result, declaration } = assigned;
         match cases {
-            [] => Some(
-                default
-                    .map(|fallback| {
-                        self.compile_switch_branch(a, BranchCont::Assign(result), fallback)
-                    })
-                    .unwrap_or_default(),
-            ),
+            [] => Some(match (default, declaration) {
+                (Some(fallback), _) => self.compile_only_branch(a, declaration, result, fallback),
+                (None, Some(kind)) => vec![JS::define(*result, None, kind, &mut self.j)],
+                (None, None) => Vec::new(),
+            }),
             [(_tag, body)] if complete && default.is_none() => {
-                Some(self.compile_switch_branch(a, BranchCont::Assign(result), *body))
+                Some(self.compile_only_branch(a, declaration, result, *body))
             }
             [(tag, body)] => {
                 let cond = self.switch_case_test(test, tag);
-                let then_block = self.compile_switch_branch(a, BranchCont::Assign(result), *body);
+                // lam_compile.ml:747, 756: the else branch is compiled first.
                 let else_block = default
                     .map(|fallback| {
                         self.compile_switch_branch(a, BranchCont::Assign(result), fallback)
                     })
                     .unwrap_or_default();
-                Some(self.compile_test_assignment_block(result, cond, then_block, else_block))
+                let then_block = self.compile_switch_branch(a, BranchCont::Assign(result), *body);
+                Some(self.compile_test_assignment(declaration, result, cond, then_block, else_block))
             }
             [(tag, then_body), (_, else_body)] if complete && default.is_none() => {
                 let cond = self.switch_case_test(test, tag);
-                let then_block =
-                    self.compile_switch_branch(a, BranchCont::Assign(result), *then_body);
+                // lam_compile.ml:747, 756: the else branch is compiled first.
                 let else_block =
                     self.compile_switch_branch(a, BranchCont::Assign(result), *else_body);
-                Some(self.compile_test_assignment_block(result, cond, then_block, else_block))
+                let then_block =
+                    self.compile_switch_branch(a, BranchCont::Assign(result), *then_body);
+                Some(self.compile_test_assignment(declaration, result, cond, then_block, else_block))
             }
             _ => None,
         }
@@ -1123,16 +1069,18 @@ impl LambdaCompiler {
             }
             [(tag, body)] => {
                 let cond = self.switch_case_test(test, tag);
-                let then_block = self.compile_switch_branch(a, BranchCont::Return, *body);
+                // lam_compile.ml:747, 756: the else branch is compiled first.
                 let else_block = default
                     .map(|fallback| self.compile_switch_branch(a, BranchCont::Return, fallback))
                     .unwrap_or_default();
+                let then_block = self.compile_switch_branch(a, BranchCont::Return, *body);
                 Some(self.compile_test_return_block(cond, then_block, else_block))
             }
             [(tag, then_body), (_, else_body)] if complete && default.is_none() => {
                 let cond = self.switch_case_test(test, tag);
-                let then_block = self.compile_switch_branch(a, BranchCont::Return, *then_body);
+                // lam_compile.ml:747, 756: the else branch is compiled first.
                 let else_block = self.compile_switch_branch(a, BranchCont::Return, *else_body);
+                let then_block = self.compile_switch_branch(a, BranchCont::Return, *then_body);
                 Some(self.compile_test_return_block(cond, then_block, else_block))
             }
             _ => None,
@@ -1188,16 +1136,18 @@ impl LambdaCompiler {
             }
             [(tag, body)] => {
                 let cond = self.switch_case_test(test, tag);
-                let then_block = self.compile_switch_branch(a, BranchCont::Effect, *body);
+                // lam_compile.ml:747, 756: the else branch is compiled first.
                 let else_block = default
                     .map(|fallback| self.compile_switch_branch(a, BranchCont::Effect, fallback))
                     .unwrap_or_default();
+                let then_block = self.compile_switch_branch(a, BranchCont::Effect, *body);
                 Some(self.compile_effect_if(cond, then_block, else_block))
             }
             [(tag, then_body), (_, else_body)] if complete && default.is_none() => {
                 let cond = self.switch_case_test(test, tag);
-                let then_block = self.compile_switch_branch(a, BranchCont::Effect, *then_body);
+                // lam_compile.ml:747, 756: the else branch is compiled first.
                 let else_block = self.compile_switch_branch(a, BranchCont::Effect, *else_body);
+                let then_block = self.compile_switch_branch(a, BranchCont::Effect, *then_body);
                 Some(self.compile_effect_if(cond, then_block, else_block))
             }
             _ => None,
@@ -1209,14 +1159,19 @@ impl LambdaCompiler {
     fn compile_named_string_switch_assignment_general(
         &mut self,
         a: &mut LamArena,
-        result: &Ident,
+        assigned: Assigned<'_>,
         test: Expr,
         cases: &[(SwitchCaseTag, Lam)],
         default: Option<Lam>,
     ) -> Block {
+        let Assigned { result, declaration } = assigned;
         // compiler/core/lam_compile.ml:793: only actual JS switch arms
         // enter the switch context; small conditional dispatch does not.
         self.with_switch_depth(|this| {
+            // The default is compiled first (lam_compile.ml:793).
+            let default_block = default.map(|fallback| {
+                this.compile_switch_branch(a, BranchCont::Assign(result), fallback)
+            });
             let filtered_cases = this.filtered_switch_case_refs(a, cases, default);
             let clauses = stable_group_switch_cases(a, filtered_cases, |_, _| true)
                 .into_iter()
@@ -1230,22 +1185,31 @@ impl LambdaCompiler {
                 })
                 .collect();
 
-            let default_block = default.map(|fallback| {
-                this.compile_switch_branch(a, BranchCont::Assign(result), fallback)
-            });
-            vec![JS::string_switch(
+            let block = vec![JS::string_switch(
                 test,
                 clauses,
                 default_block.map(|b| JS::list(&b, &mut this.j)),
                 &mut this.j,
-            )]
+            )];
+            let Some(kind) = declaration else { return block };
+            // A `switch` on a constant is the statements of the taken case,
+            // and declares `result` with its value when that is one
+            // assignment (compiler/core/js_stmt_make.ml:166-183).
+            match this.single_result_assignment(result, &block) {
+                Some(value) => vec![JS::define(*result, Some(value), kind, &mut this.j)],
+                None => {
+                    let mut declared = vec![JS::define(*result, None, kind, &mut this.j)];
+                    declared.extend(block);
+                    declared
+                }
+            }
         })
     }
 
     pub(crate) fn compile_named_string_switch_assignment(
         &mut self,
         a: &mut LamArena,
-        result: &Ident,
+        assigned: Assigned<'_>,
         test: Expr,
         cases: &[(SwitchCaseTag, Lam)],
         default: Option<Lam>,
@@ -1259,11 +1223,15 @@ impl LambdaCompiler {
         // with `Default(-1)` collapse to `[(Pow, 1)] + Default(-1)` and
         // hit the 1-case-Default S.if_ arm, where OCaml stays in the
         // switch arm and emits `switch { case "Pow": 1; default: -1 }`.
-        match self.compile_small_string_switch_assignment(a, result, test, cases, default, complete)
+        match self.compile_small_string_switch_assignment(
+            a, assigned, test, cases, default, complete,
+        )
         {
             Some(block) => block,
             None => {
-                self.compile_named_string_switch_assignment_general(a, result, test, cases, default)
+                self.compile_named_string_switch_assignment_general(
+                    a, assigned, test, cases, default,
+                )
             }
         }
     }
@@ -1277,34 +1245,6 @@ impl LambdaCompiler {
         complete: bool,
         allow_small: bool,
     ) -> Block {
-        if complete
-            && default.is_none()
-            && expression_has_no_side_effects(&self.j, test)
-            && cases.split_first().is_some_and(|((_, first_body), rest)| {
-                rest.iter().all(|(_, body)| a.eq_approx(*first_body, *body))
-            })
-        {
-            let body = self.compile_switch_branch(a, BranchCont::Return, cases[0].1);
-            if !body.is_empty() {
-                // OCaml returns the body directly only for the one-case
-                // Complete arm (compiler/core/lam_compile.ml:543). The
-                // two-case Complete arm stays on the `S.if_` path
-                // (compiler/core/lam_compile.ml:558-566), so it must fall
-                // through to `compile_small_string_switch_return` to preserve
-                // the observable statement shape. For 3+ cases OCaml takes
-                // the `_, _` arm (compiler/core/lam_compile.ml:567+) which
-                // keeps the switch form even when all bodies are identical.
-                if allow_small && cases.len() == 1 {
-                    return body;
-                }
-            }
-            // Body compiles to empty (e.g. all dispatched cases are
-            // fallthrough static raises). Fall through to the regular
-            // dispatch path so OCaml's `S.if_ cond [] []` -> `S.exp cond`
-            // rule (js_stmt_make.ml:242 + 45-53) preserves bare comparisons
-            // like `tmp === null;`.
-        }
-
         if allow_small {
             if let Some(block) =
                 self.compile_small_string_switch_return(a, test, cases, default, complete)
@@ -1316,13 +1256,13 @@ impl LambdaCompiler {
         // compiler/core/lam_compile.ml:793: only actual JS switch arms
         // enter the switch context; small conditional dispatch does not.
         self.with_switch_depth(|this| {
-            let filtered_cases = this.filtered_switch_case_refs(a, cases, default);
-            let grouped_cases = stable_group_switch_cases(a, filtered_cases, |_, _| true);
-            let clauses = this.grouped_return_string_clauses(a, grouped_cases, |tag| tag);
-
+            // The default is compiled first (lam_compile.ml:793).
             let default_block = default
                 .map(|fallback| this.compile_switch_branch(a, BranchCont::Return, fallback))
                 .filter(|body| !body.is_empty());
+            let filtered_cases = this.filtered_switch_case_refs(a, cases, default);
+            let grouped_cases = stable_group_switch_cases(a, filtered_cases, |_, _| true);
+            let clauses = this.grouped_return_string_clauses(a, grouped_cases, |tag| tag);
             vec![JS::string_switch(
                 test,
                 clauses,
@@ -1371,32 +1311,27 @@ impl LambdaCompiler {
             [(_tag, body)] if complete && default.is_none() => {
                 Some(self.compile_switch_branch(a, BranchCont::TailLoopReturn(tail_loop), *body))
             }
-            [(tag, body)] => Some(vec![JS::if_(
-                self.switch_case_test(test, tag),
-                &self.compile_switch_branch(a, BranchCont::TailLoopReturn(tail_loop), *body),
-                &default
+            [(tag, body)] => {
+                // lam_compile.ml:747, 756: the else branch is compiled first.
+                let else_block = default
                     .map(|fallback| {
                         let cont = BranchCont::TailLoopReturn(tail_loop);
                         self.compile_switch_branch(a, cont, fallback)
                     })
-                    .unwrap_or_default(),
-                &mut self.j,
-            )]),
+                    .unwrap_or_default();
+                let cont = BranchCont::TailLoopReturn(tail_loop);
+                let then_block = self.compile_switch_branch(a, cont, *body);
+                let test = self.switch_case_test(test, tag);
+                Some(vec![JS::if_(test, &then_block, &else_block, &mut self.j)])
+            }
             [(tag, then_body), (_, else_body)] if complete && default.is_none() => {
-                Some(vec![JS::if_(
-                    self.switch_case_test(test, tag),
-                    &self.compile_switch_branch(
-                        a,
-                        BranchCont::TailLoopReturn(tail_loop),
-                        *then_body,
-                    ),
-                    &self.compile_switch_branch(
-                        a,
-                        BranchCont::TailLoopReturn(tail_loop),
-                        *else_body,
-                    ),
-                    &mut self.j,
-                )])
+                // lam_compile.ml:747, 756: the else branch is compiled first.
+                let cont = BranchCont::TailLoopReturn(tail_loop);
+                let else_block = self.compile_switch_branch(a, cont, *else_body);
+                let cont = BranchCont::TailLoopReturn(tail_loop);
+                let then_block = self.compile_switch_branch(a, cont, *then_body);
+                let test = self.switch_case_test(test, tag);
+                Some(vec![JS::if_(test, &then_block, &else_block, &mut self.j)])
             }
             _ => None,
         }
@@ -1471,6 +1406,12 @@ impl LambdaCompiler {
         // compiler/core/lam_compile.ml:793: only actual JS switch arms
         // enter the switch context; small conditional dispatch does not.
         self.with_switch_depth(|this| {
+            // The default is compiled first (lam_compile.ml:793).
+            let default_block = default
+                .map(|fallback| {
+                    this.compile_switch_branch(a, BranchCont::TailLoopReturn(tail_loop), fallback)
+                })
+                .filter(|body| !body.is_empty());
             let filtered_cases = this.filtered_switch_case_refs(a, cases, default);
             let clauses = this.grouped_tail_loop_return_string_clauses(
                 a,
@@ -1478,12 +1419,6 @@ impl LambdaCompiler {
                 |tag| tag,
                 tail_loop,
             );
-
-            let default_block = default
-                .map(|fallback| {
-                    this.compile_switch_branch(a, BranchCont::TailLoopReturn(tail_loop), fallback)
-                })
-                .filter(|body| !body.is_empty());
 
             vec![JS::string_switch(
                 test,
@@ -1520,6 +1455,10 @@ impl LambdaCompiler {
         // compiler/core/lam_compile.ml:793: only actual JS switch arms
         // enter the switch context; small conditional dispatch does not.
         self.with_switch_depth(|this| {
+            // The default is compiled first (lam_compile.ml:793).
+            let default_block = default
+                .map(|fallback| this.compile_switch_branch(a, BranchCont::Effect, fallback))
+                .filter(|body| !body.is_empty());
             let filtered_cases = this.filtered_switch_case_refs(a, cases, default);
             let clauses: Vec<_> = stable_group_switch_cases(a, filtered_cases, |_, _| true)
                 .into_iter()
@@ -1535,10 +1474,6 @@ impl LambdaCompiler {
                     }
                 })
                 .collect();
-
-            let default_block = default
-                .map(|fallback| this.compile_switch_branch(a, BranchCont::Effect, fallback))
-                .filter(|body| !body.is_empty());
             vec![JS::string_switch(
                 test,
                 clauses,
@@ -1594,7 +1529,7 @@ impl LambdaCompiler {
         } else {
             self.compile_named_string_switch_assignment(
                 a,
-                result,
+                Assigned { result, declaration: None },
                 scrut_expr,
                 &const_cases,
                 const_default,
@@ -1609,7 +1544,7 @@ impl LambdaCompiler {
             let tag_expr = self.variant_tag_expr(scrut_expr, &tag_name);
             self.compile_named_string_switch_assignment(
                 a,
-                result,
+                Assigned { result, declaration: None },
                 tag_expr,
                 &block_cases,
                 block_default,

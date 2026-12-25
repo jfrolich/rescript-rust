@@ -1367,16 +1367,6 @@ fn modtypes_inner(
         env: &Env,
         path: &Path,
     ) -> IncludeModResult<Path> {
-        // OCaml compiler/ml/env.ml:903-914 follows only Mty_alias while
-        // normalizing a module path. A selected module whose declaration is
-        // Mty_ident names a module type; it exists at the selected path and is
-        // not an alias to that module-type path.
-        if env
-            .lookup_module(path)
-            .is_ok_and(|md| matches!(md.md_type, ModuleType::MtyIdent(_)))
-        {
-            return Ok(*path);
-        }
         ctype::normalize_path_full_strict(type_ctx, env, path)
             .map_err(|path| IncludeModError::UnboundModulePath { path })
     }
@@ -2596,7 +2586,14 @@ fn find_arity_mismatch(
         loop_(type_ctx, env, seen, impl_ret, sig_ret)
     }
 
-    loop_(type_ctx, env, &mut HashSet::new(), impl_ty, sig_ty)
+    // The report prints both types as they are. OCaml looks for the mismatch
+    // after it has printed them (includemod.ml:544-580); an expansion here
+    // could put the constraint of the implementation's parameter in the
+    // argument of the signature's.
+    let snapshot = type_ctx.snapshot_type_state();
+    let mismatch = loop_(type_ctx, env, &mut HashSet::new(), impl_ty, sig_ty);
+    type_ctx.restore_type_state(snapshot);
+    mismatch
 }
 
 fn value_descriptions(
@@ -2686,7 +2683,8 @@ fn value_descriptions(
         (ValueKind::ValPrim(prim), _) => Ok(ModuleCoercion::Tcoerce_primitive(
             crate::types::typedtree::PrimitiveCoercion {
                 pc_desc: (**prim).clone(),
-                pc_type: sig_desc.val_type,
+                pc_type: expected_ty,
+                pc_env: type_ctx.store_typed_env(env),
                 pc_loc: impl_desc.val_loc,
                 pc_id: id,
             },
@@ -3187,8 +3185,10 @@ fn rewrite_substituted_type_paths(
             for arg in type_ctx.type_list(args).iter() {
                 rewrite_substituted_type_paths(type_ctx, arg, subst, seen);
             }
+            // Stamps of two units overlap: `t#row/1001` of an interface may
+            // become `t/1001` of its implementation, equal under `==`.
             let new_path = substitute_type_constructor_path(path, subst);
-            if new_path != *path {
+            if !new_path.identical(path) {
                 type_ctx.set_desc(
                     ty,
                     TypeDesc::Tconstr {
@@ -3245,7 +3245,7 @@ fn rewrite_substituted_type_paths(
                 rewrite_substituted_type_paths(type_ctx, arg, subst, seen);
             }
             let new_path = substitute_modtype_path(path, subst);
-            if new_path != *path {
+            if !new_path.identical(path) {
                 type_ctx.set_desc(
                     ty,
                     TypeDesc::Tpackage {
@@ -3348,12 +3348,12 @@ pub(crate) fn includecore_type_declarations(
     }
     type_ctx.note_inclusion_item();
 
-    let param_map = build_type_param_map(type_ctx, &impl_decl.type_params, &sig_decl.type_params);
     match (impl_decl.type_manifest, sig_decl.type_manifest) {
         (_, None) => {
-            if !type_param_lists_equal_for_inclusion(
+            if !ctype::equal(
                 type_ctx,
                 env,
+                true,
                 &impl_decl.type_params,
                 &sig_decl.type_params,
             ) {
@@ -3361,25 +3361,21 @@ pub(crate) fn includecore_type_declarations(
             }
         }
         (Some(impl_manifest), Some(sig_manifest)) => {
-            if !type_manifest_for_inclusion(
+            if !type_manifest(
                 type_ctx,
                 env,
-                &ParamCorrespondence {
-                    impl_params: &impl_decl.type_params,
-                    sig_params: &sig_decl.type_params,
-                    map: &param_map,
-                },
-                impl_manifest,
-                sig_manifest,
+                (impl_manifest, &impl_decl.type_params),
+                (sig_manifest, &sig_decl.type_params),
                 sig_decl.type_private,
             ) {
                 return Ok(vec![TypeMismatch::Manifest]);
             }
         }
         (None, Some(sig_manifest)) => {
-            if !type_param_lists_equal_for_inclusion(
+            if !ctype::equal(
                 type_ctx,
                 env,
+                true,
                 &impl_decl.type_params,
                 &sig_decl.type_params,
             ) {
@@ -4021,43 +4017,6 @@ fn private_flags(impl_decl: &TypeDeclaration, sig_decl: &TypeDeclaration) -> boo
     }
 }
 
-/// `Ctype.equal env true decl1.type_params decl2.type_params`
-/// (compiler/ml/includecore.ml:324, 336).
-fn type_param_lists_equal_for_inclusion(
-    type_ctx: &TypeContext,
-    env: &Env,
-    impl_params: &[TypeExprRef],
-    sig_params: &[TypeExprRef],
-) -> bool {
-    crate::types::ctype::equal(type_ctx, env, true, impl_params, sig_params)
-}
-
-fn type_expr_lists_equal_for_inclusion(
-    type_ctx: &TypeContext,
-    env: &Env,
-    param_map: &HashMap<TypeExprRef, TypeExprRef>,
-    impl_types: &[TypeExprRef],
-    sig_types: &[TypeExprRef],
-) -> bool {
-    if impl_types.len() != sig_types.len() {
-        return false;
-    }
-    let mut seen = ManifestWalk::new();
-    impl_types
-        .iter()
-        .zip(sig_types.iter())
-        .all(|(impl_ty, sig_ty)| {
-            type_exprs_equal_for_inclusion_inner(
-                type_ctx,
-                Some(env),
-                param_map,
-                *impl_ty,
-                *sig_ty,
-                &mut seen,
-            )
-        })
-}
-
 fn type_manifest_is_absrow(type_ctx: &TypeContext, env: &Env, ty: TypeExprRef) -> bool {
     let ty = type_ctx.repr(ty);
     let is_pident_constr = {
@@ -4149,246 +4108,175 @@ fn fixed_private_row_pair_types(
     }
 }
 
-/// How the parameters of an implementation declaration correspond to those
-/// of the signature declaration it is checked against.
-#[derive(Clone, Copy)]
-struct ParamCorrespondence<'a> {
-    impl_params: &'a [TypeExprRef],
-    sig_params: &'a [TypeExprRef],
-    /// Each implementation parameter's signature counterpart.
-    map: &'a HashMap<TypeExprRef, TypeExprRef>,
-}
-
-fn fixed_private_variant_manifest_for_inclusion(
+/// `Ctype.equal env true (head1 :: params1) (head2 :: params2)`: a type of
+/// each declaration with the declaration's parameters, so that a variable is
+/// paired once, whether it is a parameter, a part of one or neither. Cost:
+/// one `equal`; the lists stay inline up to three parameters.
+fn equal_with_params(
     type_ctx: &TypeContext,
     env: &Env,
-    params: &ParamCorrespondence<'_>,
-    impl_manifest: TypeExprRef,
-    impl_row: &RowDesc,
-    sig_row: &RowDesc,
+    (head1, params1): (TypeExprRef, &[TypeExprRef]),
+    (head2, params2): (TypeExprRef, &[TypeExprRef]),
 ) -> bool {
-    let ParamCorrespondence {
-        impl_params,
-        sig_params,
-        map: param_map,
-    } = *params;
-    // Direct port of compiler/ml/includecore.ml:87-125:
-    // private fixed rows compare the implementation row against the abstract
-    // row carried by the signature manifest, while preserving the declaration
-    // parameter equality checks in the same Ctype.equal calls.
-    let impl_row = crate::types::btype::row_repr(type_ctx, impl_row);
-    let sig_row = crate::types::btype::row_repr(type_ctx, sig_row);
-
-    let mut impl_head_and_params = Vec::with_capacity(impl_params.len() + 1);
-    impl_head_and_params.push(impl_manifest);
-    impl_head_and_params.extend_from_slice(impl_params);
-    let mut sig_head_and_params = Vec::with_capacity(sig_params.len() + 1);
-    sig_head_and_params.push(sig_row.row_more);
-    sig_head_and_params.extend_from_slice(sig_params);
-    if !type_expr_lists_equal_for_inclusion(
+    let with_head = |head: TypeExprRef, params: &[TypeExprRef]| {
+        std::iter::once(head)
+            .chain(params.iter().copied())
+            .collect::<smallvec::SmallVec<[TypeExprRef; 4]>>()
+    };
+    ctype::equal(
         type_ctx,
         env,
-        param_map,
-        &impl_head_and_params,
-        &sig_head_and_params,
-    ) {
-        return false;
+        true,
+        &with_head(head1, params1),
+        &with_head(head2, params2),
+    )
+}
+
+/// `Includecore.type_manifest env ty1 params1 ty2 params2 priv2`
+/// (compiler/ml/includecore.ml:87-168): whether the manifest `ty1` of a
+/// declaration can stand for the manifest `ty2` of the one it implements,
+/// each with its declaration's parameters. Cost: the expansion of two heads
+/// and one `equal`; more only for a private row, and for a private `ty2` one
+/// `equal` a step of the expansion of `ty1`.
+fn type_manifest(
+    type_ctx: &TypeContext,
+    env: &Env,
+    (ty1, params1): (TypeExprRef, &[TypeExprRef]),
+    (ty2, params2): (TypeExprRef, &[TypeExprRef]),
+    priv2: crate::types::PrivateFlag,
+) -> bool {
+    let expanded1 = type_ctx.repr(ctype::expand_head(type_ctx, env, ty1));
+    let expanded2 = type_ctx.repr(ctype::expand_head(type_ctx, env, ty2));
+    let desc1 = type_ctx.get_desc(expanded1).into_desc();
+    let desc2 = type_ctx.get_desc(expanded2).into_desc();
+    match (&desc1, &desc2) {
+        (TypeDesc::Tvariant(row1), TypeDesc::Tvariant(row2)) => {
+            let row2 = type_ctx.row_desc(row2);
+            if type_manifest_is_absrow(
+                type_ctx,
+                env,
+                crate::types::btype::row_more(type_ctx, &row2),
+            ) {
+                return private_variant_manifest(
+                    type_ctx,
+                    env,
+                    (ty1, &type_ctx.row_desc(row1), params1),
+                    (&row2, params2),
+                );
+            }
+        }
+        (
+            TypeDesc::Tobject {
+                fields: fields1, ..
+            },
+            TypeDesc::Tobject {
+                fields: fields2, ..
+            },
+        ) => {
+            let (fields2, rest2) = ctype::flatten_fields(type_ctx, *fields2);
+            if type_manifest_is_absrow(type_ctx, env, rest2) {
+                return private_object_manifest(
+                    type_ctx,
+                    env,
+                    (ty1, *fields1, params1),
+                    (fields2, rest2, params2),
+                );
+            }
+        }
+        _ => {}
     }
 
-    if !row_more_can_match_fixed_private_super(type_ctx, impl_row.row_more) {
+    // `check_super` (includecore.ml:155-168). An expansion that comes back to
+    // a type already compared ends it; OCaml would go on for ever.
+    let mut seen = HashSet::new();
+    let mut ty1 = ty1;
+    loop {
+        if equal_with_params(type_ctx, env, (ty1, params1), (ty2, params2)) {
+            return true;
+        }
+        if priv2 != crate::types::PrivateFlag::Private || !seen.insert(type_ctx.repr(ty1)) {
+            return false;
+        }
+        // `Ctype.try_expand_once_opt` sees through a private abbreviation.
+        let head = ctype::expand_head(type_ctx, env, ty1);
+        match ctype::expand_abbrev_opt_once(type_ctx, env, head, ctype::Clash::Undo) {
+            Ok(Some(expanded)) => ty1 = expanded,
+            Ok(None) | Err(_) => return false,
+        }
+    }
+}
+
+/// The arm of `type_manifest` for a private polymorphic variant
+/// (includecore.ml:90-126): `row1` of the manifest `ty1` against a row whose
+/// tail is an abstract row.
+fn private_variant_manifest(
+    type_ctx: &TypeContext,
+    env: &Env,
+    (ty1, row1, params1): (TypeExprRef, &RowDesc, &[TypeExprRef]),
+    (row2, params2): (&RowDesc, &[TypeExprRef]),
+) -> bool {
+    let row1 = crate::types::btype::row_repr(type_ctx, row1);
+    let row2 = crate::types::btype::row_repr(type_ctx, row2);
+    if !equal_with_params(type_ctx, env, (ty1, params1), (row2.row_more, params2))
+        || !row_more_can_match_fixed_private_super(type_ctx, row1.row_more)
+    {
         return false;
     }
-
-    let (impl_only, sig_only, pairs) =
-        crate::types::ctype::merge_row_fields(&impl_row.row_fields, &sig_row.row_fields);
-    let impl_only_is_empty_after_filter = impl_only
+    let (only1, only2, pairs) = ctype::merge_row_fields(&row1.row_fields, &row2.row_fields);
+    let only1_absent = only1
         .iter()
         .all(|(_, field)| crate::types::btype::row_field_is_absent(type_ctx, field));
-    if sig_row.row_closed && (!impl_row.row_closed || !impl_only_is_empty_after_filter) {
+    if row2.row_closed && (!row1.row_closed || !only1_absent) {
         return false;
     }
-    if sig_only
+    if only2
         .iter()
         .any(|(_, field)| !fixed_private_row_extra_field_allowed(type_ctx, field))
     {
         return false;
     }
-
-    let mut impl_types = impl_params.to_vec();
-    let mut sig_types = sig_params.to_vec();
-    for (_, impl_field, sig_field) in pairs {
-        if !fixed_private_row_pair_types(
-            type_ctx,
-            impl_field,
-            sig_field,
-            &mut impl_types,
-            &mut sig_types,
-        ) {
-            return false;
-        }
-    }
-
-    type_expr_lists_equal_for_inclusion(type_ctx, env, param_map, &impl_types, &sig_types)
+    // `to_equal` starts as the parameters and each pair goes to its front.
+    // `equal` pairs a variable the first time it meets it, so the order
+    // decides no verdict.
+    let mut types1 = params1.to_vec();
+    let mut types2 = params2.to_vec();
+    pairs.into_iter().all(|(_, field1, field2)| {
+        fixed_private_row_pair_types(type_ctx, field1, field2, &mut types1, &mut types2)
+    }) && ctype::equal(type_ctx, env, true, &types1, &types2)
 }
 
-fn fixed_private_object_manifest_for_inclusion(
+/// The arm of `type_manifest` for a private object (includecore.ml:127-154):
+/// `fields1` of the manifest `ty1` against fields before an abstract row.
+fn private_object_manifest(
     type_ctx: &TypeContext,
     env: &Env,
-    params: &ParamCorrespondence<'_>,
-    impl_manifest: TypeExprRef,
-    impl_fields: TypeExprRef,
-    sig_fields: TypeExprRef,
+    (ty1, fields1, params1): (TypeExprRef, TypeExprRef, &[TypeExprRef]),
+    (fields2, rest2, params2): (Vec<ctype::FieldInfo>, TypeExprRef, &[TypeExprRef]),
 ) -> bool {
-    let ParamCorrespondence {
-        impl_params,
-        sig_params,
-        map: param_map,
-    } = *params;
-    // Direct port of compiler/ml/includecore.ml:126-151 for private fixed
-    // object rows.
-    let (sig_fields_flat, sig_rest) = flatten_object_fields_for_inclusion(type_ctx, sig_fields);
-    let mut impl_head_and_params = Vec::with_capacity(impl_params.len() + 1);
-    impl_head_and_params.push(impl_manifest);
-    impl_head_and_params.extend_from_slice(impl_params);
-    let mut sig_head_and_params = Vec::with_capacity(sig_params.len() + 1);
-    sig_head_and_params.push(sig_rest);
-    sig_head_and_params.extend_from_slice(sig_params);
-    if !type_expr_lists_equal_for_inclusion(
-        type_ctx,
-        env,
-        param_map,
-        &impl_head_and_params,
-        &sig_head_and_params,
-    ) {
+    if !equal_with_params(type_ctx, env, (ty1, params1), (rest2, params2)) {
         return false;
     }
-
-    let (impl_fields_flat, impl_rest) = flatten_object_fields_for_inclusion(type_ctx, impl_fields);
-    let rest_ok = {
-        let impl_rest = type_ctx.repr(impl_rest);
-        let desc = type_ctx.get_desc(impl_rest);
-        matches!(
-            &*desc,
-            TypeDesc::Tnil | TypeDesc::Tvar(..) | TypeDesc::Tconstr { .. }
-        )
-    };
-    if !rest_ok {
+    let (fields1, rest1) = ctype::flatten_fields(type_ctx, fields1);
+    if !row_more_can_match_fixed_private_super(type_ctx, rest1) {
         return false;
     }
-
-    let (pairs, _impl_only, sig_only) =
-        associate_object_fields_for_inclusion(impl_fields_flat, sig_fields_flat);
-    if !sig_only.is_empty() {
-        return false;
-    }
-    // The signature must not grant write capability the implementation
-    // lacks; an implementation's settable field may be abstracted to a
-    // read-only one.
-    if !pairs
-        .iter()
-        .all(|(_, impl_mut, _, sig_mut, _)| match sig_mut {
-            FieldKind::Mutable => *impl_mut == FieldKind::Mutable,
-            FieldKind::Immutable => true,
+    let (pairs, _, only2) = ctype::associate_fields(fields1, fields2);
+    // The signature must not grant write capability the implementation lacks.
+    if !only2.is_empty()
+        || pairs.iter().any(|(field1, field2)| {
+            type_ctx.mutability_repr(field2.mutability) == FieldKind::Mutable
+                && type_ctx.mutability_repr(field1.mutability) != FieldKind::Mutable
         })
     {
         return false;
     }
-
-    let mut impl_types = impl_params.to_vec();
-    let mut sig_types = sig_params.to_vec();
-    for (_, _, impl_ty, _, sig_ty) in pairs {
-        impl_types.push(impl_ty);
-        sig_types.push(sig_ty);
-    }
-    type_expr_lists_equal_for_inclusion(type_ctx, env, param_map, &impl_types, &sig_types)
-}
-
-fn type_manifest_for_inclusion(
-    type_ctx: &TypeContext,
-    env: &Env,
-    params: &ParamCorrespondence<'_>,
-    impl_manifest: TypeExprRef,
-    sig_manifest: TypeExprRef,
-    sig_private: crate::types::PrivateFlag,
-) -> bool {
-    let param_map = params.map;
-    // Direct port of compiler/ml/includecore.ml:87-159 `type_manifest`.
-    let impl_expanded = type_ctx.repr(crate::types::ctype::expand_head(
-        type_ctx,
-        env,
-        impl_manifest,
-    ));
-    let sig_expanded = type_ctx.repr(crate::types::ctype::expand_head(
-        type_ctx,
-        env,
-        sig_manifest,
-    ));
-    let impl_desc = type_ctx.get_desc(impl_expanded).into_desc();
-    let sig_desc = type_ctx.get_desc(sig_expanded).into_desc();
-
-    match (&impl_desc, &sig_desc) {
-        (TypeDesc::Tvariant(impl_row), TypeDesc::Tvariant(sig_row))
-            if type_manifest_is_absrow(type_ctx, env, type_ctx.row_desc(sig_row).row_more) =>
-        {
-            return fixed_private_variant_manifest_for_inclusion(
-                type_ctx,
-                env,
-                params,
-                impl_manifest,
-                &type_ctx.row_desc(impl_row),
-                &type_ctx.row_desc(sig_row),
-            );
-        }
-        (
-            TypeDesc::Tobject {
-                fields: impl_fields,
-                ..
-            },
-            TypeDesc::Tobject {
-                fields: sig_fields, ..
-            },
-        ) if {
-            let (_, sig_rest) = flatten_object_fields_for_inclusion(type_ctx, *sig_fields);
-            type_manifest_is_absrow(type_ctx, env, sig_rest)
-        } =>
-        {
-            return fixed_private_object_manifest_for_inclusion(
-                type_ctx,
-                env,
-                params,
-                impl_manifest,
-                *impl_fields,
-                *sig_fields,
-            );
-        }
-        _ => {}
-    }
-
-    if type_exprs_equal_for_inclusion(type_ctx, Some(env), param_map, impl_manifest, sig_manifest) {
-        return true;
-    }
-
-    if sig_private != crate::types::PrivateFlag::Private {
-        return false;
-    }
-
-    let mut current = impl_expanded;
-    let mut seen = HashSet::new();
-    while seen.insert(current) {
-        // compiler/ml/includecore.ml:157 calls Ctype.try_expand_once_opt,
-        // whose ctype.ml:1269-1275 path uses Private expansion. This is what
-        // allows inclusion against a private manifest to walk through the
-        // implementation's strengthened self constructor.
-        let Some(next) = crate::types::ctype::expand_abbrev_opt_once(type_ctx, env, current) else {
-            break;
-        };
-        current = type_ctx.repr(next);
-        if type_exprs_equal_for_inclusion(type_ctx, Some(env), param_map, current, sig_manifest) {
-            return true;
-        }
-    }
-
-    false
+    let types1: Vec<_> = (params1.iter().copied())
+        .chain(pairs.iter().map(|(field1, _)| field1.typ))
+        .collect();
+    let types2: Vec<_> = (params2.iter().copied())
+        .chain(pairs.iter().map(|(_, field2)| field2.typ))
+        .collect();
+    ctype::equal(type_ctx, env, true, &types1, &types2)
 }
 
 fn constructor_is_nullary(constructor: &ConstructorDeclaration) -> bool {
@@ -4396,631 +4284,6 @@ fn constructor_is_nullary(constructor: &ConstructorDeclaration) -> bool {
         &constructor.cd_args,
         ConstructorArguments::CstrTuple(args) if args.is_empty()
     )
-}
-
-fn build_type_param_map(
-    type_ctx: &TypeContext,
-    impl_params: &[TypeExprRef],
-    sig_params: &[TypeExprRef],
-) -> HashMap<TypeExprRef, TypeExprRef> {
-    impl_params
-        .iter()
-        .zip(sig_params.iter())
-        .map(|(impl_param, sig_param)| (type_ctx.repr(*impl_param), type_ctx.repr(*sig_param)))
-        .collect()
-}
-
-/// The state of one manifest comparison.
-struct ManifestWalk {
-    /// The pairs already entered.
-    pairs: HashSet<(TypeExprRef, TypeExprRef)>,
-    /// `None` until an inclusion check of two packages compares an item;
-    /// built then, once per walk.
-    forgotten: Option<Box<ForgottenUnivars>>,
-}
-
-/// What an inclusion check of two packages left of OCaml's universal pairs
-/// in `Ctype.equal` (compiler/ml/ctype.ml:3358): none of the bodies open
-/// at the check, and the pairs of each body entered after it, which
-/// `enter_poly` puts in front of the emptied list (ctype.ml:1656-1672).
-struct ForgottenUnivars {
-    /// The binders of the left side of each body entered since the first
-    /// check, innermost last.
-    bound: Vec<TypeExprRef>,
-    /// `Some(n)`: only `bound[n..]` still pair; `None`: the check is not in
-    /// force here (the bodies open at it were left).
-    below: Option<usize>,
-}
-
-impl ManifestWalk {
-    fn new() -> Self {
-        ManifestWalk {
-            pairs: HashSet::new(),
-            forgotten: None,
-        }
-    }
-
-    /// Whether the universal variable `ty` of the left side still pairs.
-    /// O(1) before any check; after one, a scan of the binders of the
-    /// bodies entered since.
-    fn univar_pairs(&self, ty: TypeExprRef) -> bool {
-        match self.forgotten.as_deref() {
-            Some(ForgottenUnivars {
-                bound,
-                below: Some(below),
-            }) => bound[*below..].contains(&ty),
-            _ => true,
-        }
-    }
-
-    /// The inclusion check of two packages compared an item. O(1).
-    fn forget_univars(&mut self) {
-        let forgotten = self.forgotten.get_or_insert_with(|| {
-            Box::new(ForgottenUnivars {
-                bound: Vec::new(),
-                below: None,
-            })
-        });
-        forgotten.below = Some(forgotten.bound.len());
-    }
-}
-
-fn type_exprs_equal_for_inclusion(
-    type_ctx: &TypeContext,
-    env: Option<&Env>,
-    param_map: &HashMap<TypeExprRef, TypeExprRef>,
-    impl_ty: TypeExprRef,
-    sig_ty: TypeExprRef,
-) -> bool {
-    let mut seen = ManifestWalk::new();
-    type_exprs_equal_for_inclusion_inner(type_ctx, env, param_map, impl_ty, sig_ty, &mut seen)
-}
-
-fn type_exprs_equal_for_inclusion_inner(
-    type_ctx: &TypeContext,
-    env: Option<&Env>,
-    param_map: &HashMap<TypeExprRef, TypeExprRef>,
-    impl_ty: TypeExprRef,
-    sig_ty: TypeExprRef,
-    seen: &mut ManifestWalk,
-) -> bool {
-    let impl_ty = type_ctx.repr(impl_ty);
-    let sig_ty = type_ctx.repr(sig_ty);
-
-    if !seen.pairs.insert((impl_ty, sig_ty)) {
-        return true;
-    }
-
-    if let Some(mapped_sig) = param_map.get(&impl_ty) {
-        return type_ctx.repr(*mapped_sig) == sig_ty;
-    }
-    if param_map
-        .values()
-        .any(|mapped_sig| type_ctx.repr(*mapped_sig) == sig_ty)
-    {
-        return false;
-    }
-
-    if let (
-        TypeDesc::Tconstr {
-            path: impl_path,
-            args: impl_args,
-            ..
-        },
-        TypeDesc::Tconstr {
-            path: sig_path,
-            args: sig_args,
-            ..
-        },
-    ) = (&*type_ctx.get_desc(impl_ty), &*type_ctx.get_desc(sig_ty))
-        && impl_path.same(sig_path)
-        && impl_args.is_empty()
-        && sig_args.is_empty()
-    {
-        // OCaml compiler/ml/ctype.ml:3008 handles only equal nullary Tconstr
-        // paths before `expand_head_rigid`. Parameterized constructors must
-        // expand first; aliases can expose package types whose comparison has
-        // observable Env/Ident allocation side effects.
-        return type_ctx
-            .type_list(impl_args)
-            .iter()
-            .zip(type_ctx.type_list(sig_args).iter())
-            .all(|(impl_arg, sig_arg)| {
-                type_exprs_equal_for_inclusion_inner(
-                    type_ctx, env, param_map, impl_arg, sig_arg, seen,
-                )
-            });
-    }
-
-    if let Some(env) = env {
-        let impl_expanded = type_ctx.repr(crate::types::ctype::expand_head(type_ctx, env, impl_ty));
-        let sig_expanded = type_ctx.repr(crate::types::ctype::expand_head(type_ctx, env, sig_ty));
-        if impl_expanded != impl_ty || sig_expanded != sig_ty {
-            return type_exprs_equal_for_inclusion_inner(
-                type_ctx,
-                Some(env),
-                param_map,
-                impl_expanded,
-                sig_expanded,
-                seen,
-            );
-        }
-    }
-
-    match (&*type_ctx.get_desc(impl_ty), &*type_ctx.get_desc(sig_ty)) {
-        (TypeDesc::Tvar(impl_name), TypeDesc::Tvar(sig_name)) => impl_name == sig_name,
-        (TypeDesc::Tunivar(impl_name), TypeDesc::Tunivar(sig_name)) => {
-            impl_name == sig_name && seen.univar_pairs(impl_ty)
-        }
-        (
-            TypeDesc::Tarrow {
-                args: impl_args,
-                ret: impl_ret,
-            },
-            TypeDesc::Tarrow {
-                args: sig_args,
-                ret: sig_ret,
-            },
-        ) => {
-            impl_args.len() == sig_args.len()
-                && type_ctx.type_args(impl_args).iter().zip(type_ctx.type_args(sig_args).iter()).all(|(impl_arg, sig_arg)| {
-                    arg_labels_equal(impl_arg.label(), sig_arg.label())
-                        && type_exprs_equal_for_inclusion_inner(
-                            type_ctx,
-                            env,
-                            param_map,
-                            impl_arg.typ,
-                            sig_arg.typ,
-                            seen,
-                        )
-                })
-                && type_exprs_equal_for_inclusion_inner(
-                    type_ctx, env, param_map, *impl_ret, *sig_ret, seen,
-                )
-        }
-        (TypeDesc::Ttuple(impl_items), TypeDesc::Ttuple(sig_items)) => {
-            impl_items.len() == sig_items.len()
-                && type_ctx
-                    .type_list(impl_items)
-                    .iter()
-                    .zip(type_ctx.type_list(sig_items).iter())
-                    .all(|(impl_item, sig_item)| {
-                        type_exprs_equal_for_inclusion_inner(
-                            type_ctx, env, param_map, impl_item, sig_item, seen,
-                        )
-                    })
-        }
-        (
-            TypeDesc::Tconstr {
-                path: impl_path,
-                args: impl_args,
-                ..
-            },
-            TypeDesc::Tconstr {
-                path: sig_path,
-                args: sig_args,
-                ..
-            },
-        ) => {
-            impl_path.same(sig_path)
-                && impl_args.len() == sig_args.len()
-                && type_ctx
-                    .type_list(impl_args)
-                    .iter()
-                    .zip(type_ctx.type_list(sig_args).iter())
-                    .all(|(impl_arg, sig_arg)| {
-                        type_exprs_equal_for_inclusion_inner(
-                            type_ctx, env, param_map, impl_arg, sig_arg, seen,
-                        )
-                    })
-        }
-        (TypeDesc::Tlink(impl_next), _) | (TypeDesc::Tsubst(impl_next), _) => {
-            type_exprs_equal_for_inclusion_inner(type_ctx, env, param_map, *impl_next, sig_ty, seen)
-        }
-        (_, TypeDesc::Tlink(sig_next)) | (_, TypeDesc::Tsubst(sig_next)) => {
-            type_exprs_equal_for_inclusion_inner(type_ctx, env, param_map, impl_ty, *sig_next, seen)
-        }
-        // ctype.ml:3262-3263: a body without binders is no scope.
-        (
-            TypeDesc::Tpoly {
-                body: impl_body,
-                vars: impl_vars,
-            },
-            TypeDesc::Tpoly {
-                body: sig_body,
-                vars: sig_vars,
-            },
-        ) if impl_vars.is_empty() && sig_vars.is_empty() => type_exprs_equal_for_inclusion_inner(
-            type_ctx, env, param_map, *impl_body, *sig_body, seen,
-        ),
-        (
-            TypeDesc::Tpoly {
-                body: impl_body,
-                vars: impl_vars,
-            },
-            TypeDesc::Tpoly { body: sig_body, .. },
-        ) => {
-            // ctype.ml:3264-3265, 1656-1678 (`enter_poly`): after a check the body's
-            // own binders pair, and its exit puts back what the walk had.
-            let saved = seen.forgotten.as_deref_mut().map(|forgotten| {
-                let saved = (forgotten.below, forgotten.bound.len());
-                if forgotten.below.is_some() {
-                    forgotten.bound.extend(
-                        type_ctx
-                            .type_list(impl_vars)
-                            .iter()
-                            .map(|var| type_ctx.repr(var)),
-                    );
-                }
-                saved
-            });
-            let equal = type_exprs_equal_for_inclusion_inner(
-                type_ctx, env, param_map, *impl_body, *sig_body, seen,
-            );
-            if let Some(forgotten) = seen.forgotten.as_deref_mut() {
-                let (below, len) = saved.unwrap_or((None, 0));
-                forgotten.below = below;
-                forgotten.bound.truncate(len);
-            }
-            equal
-        }
-        (
-            TypeDesc::Tpackage {
-                path: impl_path,
-                lids: impl_lids,
-                args: impl_args,
-            },
-            TypeDesc::Tpackage {
-                path: sig_path,
-                lids: sig_lids,
-                args: sig_args,
-            },
-        ) => {
-            // OCaml compiler/ml/includecore.ml routes these comparisons through
-            // Ctype.equal, whose package arm is `unify_package`
-            // (compiler/ml/ctype.ml:3252-3257).
-            let empty_env;
-            let env_or_empty = match env {
-                Some(env) => env,
-                None => {
-                    empty_env = Env::empty();
-                    &empty_env
-                }
-            };
-            let (result, compared) = crate::types::ctype::unify_package(
-                type_ctx,
-                env_or_empty,
-                (
-                    type_ctx.get_level(impl_ty),
-                    *impl_path,
-                    *impl_lids,
-                    *impl_args,
-                ),
-                (type_ctx.get_level(sig_ty), *sig_path, *sig_lids, *sig_args),
-                |impl_args, sig_args| {
-                    let equal = impl_args.len() == sig_args.len()
-                        && impl_args.iter().zip(sig_args).all(|(&impl_arg, &sig_arg)| {
-                            type_exprs_equal_for_inclusion_inner(
-                                type_ctx, env, param_map, impl_arg, sig_arg, seen,
-                            )
-                        });
-                    if equal {
-                        Ok(())
-                    } else {
-                        Err(crate::types::TypeError::Unify(vec![]))
-                    }
-                },
-            );
-            if compared {
-                seen.forget_univars();
-            }
-            result.is_some_and(|result| result.is_ok())
-        }
-        (TypeDesc::Tvariant(impl_row), TypeDesc::Tvariant(sig_row)) => {
-            // OCaml compiler/ml/includecore.ml:87-151 compares type manifests
-            // through `Ctype.equal`; compiler/ml/ctype.ml:3331-3364 handles
-            // polymorphic variant rows by row_repr/merge_row_fields and then
-            // recursively equal-checks paired payloads under the same parameter
-            // renaming map.
-            rows_equal_for_inclusion(
-                type_ctx,
-                env,
-                param_map,
-                &type_ctx.row_desc(impl_row),
-                &type_ctx.row_desc(sig_row),
-                seen,
-            )
-        }
-        // OCaml compiler/ml/ctype.ml:3293-3330 compares object
-        // manifests through `eqtype_fields`, not physical identity.
-        (
-            TypeDesc::Tobject {
-                fields: impl_fields,
-                ..
-            },
-            TypeDesc::Tobject {
-                fields: sig_fields, ..
-            },
-        ) => object_fields_equal_for_inclusion(
-            type_ctx,
-            env,
-            param_map,
-            *impl_fields,
-            *sig_fields,
-            seen,
-        ),
-        (TypeDesc::Tfield { .. }, TypeDesc::Tfield { .. }) => {
-            object_fields_equal_for_inclusion(type_ctx, env, param_map, impl_ty, sig_ty, seen)
-        }
-        (TypeDesc::Tnil, TypeDesc::Tnil) => true,
-        _ => impl_ty == sig_ty,
-    }
-}
-
-fn rows_equal_for_inclusion(
-    type_ctx: &TypeContext,
-    env: Option<&Env>,
-    param_map: &HashMap<TypeExprRef, TypeExprRef>,
-    impl_row: &RowDesc,
-    sig_row: &RowDesc,
-    seen: &mut ManifestWalk,
-) -> bool {
-    let impl_row = crate::types::btype::row_repr(type_ctx, impl_row);
-    let sig_row = crate::types::btype::row_repr(type_ctx, sig_row);
-    let (impl_only, sig_only, pairs) =
-        crate::types::ctype::merge_row_fields(&impl_row.row_fields, &sig_row.row_fields);
-
-    if impl_row.row_closed != sig_row.row_closed
-        || (!impl_row.row_closed && (!impl_only.is_empty() || !sig_only.is_empty()))
-        || impl_only
-            .iter()
-            .chain(sig_only.iter())
-            .any(|(_, field)| !crate::types::btype::row_field_is_absent(type_ctx, field))
-    {
-        return false;
-    }
-
-    if !crate::types::btype::static_row(type_ctx, &impl_row)
-        && !type_exprs_equal_for_inclusion_inner(
-            type_ctx,
-            env,
-            param_map,
-            impl_row.row_more,
-            sig_row.row_more,
-            seen,
-        )
-    {
-        return false;
-    }
-
-    pairs.into_iter().all(|(_, impl_field, sig_field)| {
-        row_fields_equal_for_inclusion(type_ctx, env, param_map, impl_field, sig_field, seen)
-    })
-}
-
-fn row_fields_equal_for_inclusion(
-    type_ctx: &TypeContext,
-    env: Option<&Env>,
-    param_map: &HashMap<TypeExprRef, TypeExprRef>,
-    impl_field: &RowField,
-    sig_field: &RowField,
-    seen: &mut ManifestWalk,
-) -> bool {
-    let impl_field = crate::types::btype::row_field_repr(type_ctx, impl_field);
-    let sig_field = crate::types::btype::row_field_repr(type_ctx, sig_field);
-    match (&impl_field, &sig_field) {
-        (RowField::Rpresent(None), RowField::Rpresent(None))
-        | (RowField::Rabsent, RowField::Rabsent) => true,
-        (RowField::Rpresent(Some(impl_ty)), RowField::Rpresent(Some(sig_ty))) => {
-            type_exprs_equal_for_inclusion_inner(type_ctx, env, param_map, *impl_ty, *sig_ty, seen)
-        }
-        (
-            RowField::Reither {
-                constant: impl_constant,
-                types: impl_types,
-                ..
-            },
-            RowField::Reither {
-                constant: sig_constant,
-                types: sig_types,
-                ..
-            },
-        ) if impl_constant == sig_constant && impl_types.is_empty() && sig_types.is_empty() => true,
-        (
-            RowField::Reither {
-                constant: impl_constant,
-                types: impl_types,
-                ..
-            },
-            RowField::Reither {
-                constant: sig_constant,
-                types: sig_types,
-                ..
-            },
-        ) if impl_constant == sig_constant && !impl_types.is_empty() && !sig_types.is_empty() => {
-            if !type_exprs_equal_for_inclusion_inner(
-                type_ctx,
-                env,
-                param_map,
-                impl_types[0],
-                sig_types[0],
-                seen,
-            ) {
-                return false;
-            }
-            if impl_types.len() == sig_types.len() {
-                impl_types
-                    .iter()
-                    .skip(1)
-                    .zip(sig_types.iter().skip(1))
-                    .all(|(impl_ty, sig_ty)| {
-                        type_exprs_equal_for_inclusion_inner(
-                            type_ctx, env, param_map, *impl_ty, *sig_ty, seen,
-                        )
-                    })
-            } else {
-                sig_types.iter().skip(1).all(|sig_ty| {
-                    type_exprs_equal_for_inclusion_inner(
-                        type_ctx,
-                        env,
-                        param_map,
-                        impl_types[0],
-                        *sig_ty,
-                        seen,
-                    )
-                }) && impl_types.iter().skip(1).all(|impl_ty| {
-                    type_exprs_equal_for_inclusion_inner(
-                        type_ctx,
-                        env,
-                        param_map,
-                        *impl_ty,
-                        sig_types[0],
-                        seen,
-                    )
-                })
-            }
-        }
-        _ => false,
-    }
-}
-
-fn flatten_object_fields_for_inclusion(
-    type_ctx: &TypeContext,
-    fields: TypeExprRef,
-) -> (Vec<ObjectFieldForInclusion>, TypeExprRef) {
-    let mut flattened = Vec::new();
-    let mut current = type_ctx.repr(fields);
-    loop {
-        let desc = type_ctx.get_desc(current);
-        match &*desc {
-            TypeDesc::Tfield {
-                name,
-                mutability,
-                typ,
-                rest,
-            } => {
-                flattened.push((*name, type_ctx.mutability_repr(*mutability), *typ));
-                let next = type_ctx.repr(*rest);
-                current = next;
-            }
-            _ => {
-                break;
-            }
-        }
-    }
-    flattened.sort_by_key(|left| left.0);
-    (flattened, current)
-}
-
-type ObjectFieldForInclusion = (crate::name::Name, FieldKind, TypeExprRef);
-
-/// A field present on both sides: its name, then the implementation's and
-/// the signature's kind and type.
-type PairedObjectField = (
-    crate::name::Name,
-    FieldKind,
-    TypeExprRef,
-    FieldKind,
-    TypeExprRef,
-);
-
-fn associate_object_fields_for_inclusion(
-    impl_fields: Vec<ObjectFieldForInclusion>,
-    sig_fields: Vec<ObjectFieldForInclusion>,
-) -> (
-    Vec<PairedObjectField>,
-    Vec<ObjectFieldForInclusion>,
-    Vec<ObjectFieldForInclusion>,
-) {
-    let mut pairs = Vec::new();
-    let mut impl_only = Vec::new();
-    let mut sig_only = Vec::new();
-    let mut impl_index = 0;
-    let mut sig_index = 0;
-
-    while impl_index < impl_fields.len() && sig_index < sig_fields.len() {
-        let (impl_name, impl_kind, impl_ty) = &impl_fields[impl_index];
-        let (sig_name, sig_kind, sig_ty) = &sig_fields[sig_index];
-        match impl_name.cmp(sig_name) {
-            std::cmp::Ordering::Equal => {
-                pairs.push((*impl_name, *impl_kind, *impl_ty, *sig_kind, *sig_ty));
-                impl_index += 1;
-                sig_index += 1;
-            }
-            std::cmp::Ordering::Less => {
-                impl_only.push(impl_fields[impl_index]);
-                impl_index += 1;
-            }
-            std::cmp::Ordering::Greater => {
-                sig_only.push(sig_fields[sig_index]);
-                sig_index += 1;
-            }
-        }
-    }
-
-    impl_only.extend(impl_fields[impl_index..].iter().cloned());
-    sig_only.extend(sig_fields[sig_index..].iter().cloned());
-    (pairs, impl_only, sig_only)
-}
-
-fn object_field_kinds_equal_for_inclusion(left: &FieldKind, right: &FieldKind) -> bool {
-    // ctype.ml eqtype_fields: the mutabilities must agree.
-    left == right
-}
-
-fn object_fields_equal_for_inclusion(
-    type_ctx: &TypeContext,
-    env: Option<&Env>,
-    param_map: &HashMap<TypeExprRef, TypeExprRef>,
-    impl_fields: TypeExprRef,
-    sig_fields: TypeExprRef,
-    seen: &mut ManifestWalk,
-) -> bool {
-    let (impl_fields_flat, impl_rest) = flatten_object_fields_for_inclusion(type_ctx, impl_fields);
-    let (sig_fields_flat, sig_rest) = flatten_object_fields_for_inclusion(type_ctx, sig_fields);
-    let same_row = impl_rest == sig_rest || seen.pairs.contains(&(impl_rest, sig_rest));
-
-    if !same_row {
-        if let Some(env) = env {
-            let sig_rest_expanded =
-                type_ctx.repr(crate::types::ctype::expand_head(type_ctx, env, sig_rest));
-            if let TypeDesc::Tobject { fields, .. } = &*type_ctx.get_desc(sig_rest_expanded) {
-                return object_fields_equal_for_inclusion(
-                    type_ctx,
-                    Some(env),
-                    param_map,
-                    impl_fields,
-                    *fields,
-                    seen,
-                );
-            }
-        }
-    }
-
-    let (pairs, impl_only, sig_only) =
-        associate_object_fields_for_inclusion(impl_fields_flat, sig_fields_flat);
-    if !type_exprs_equal_for_inclusion_inner(type_ctx, env, param_map, impl_rest, sig_rest, seen)
-        || !impl_only.is_empty()
-        || !sig_only.is_empty()
-    {
-        return false;
-    }
-
-    pairs
-        .into_iter()
-        .all(|(_, impl_kind, impl_ty, sig_kind, sig_ty)| {
-            object_field_kinds_equal_for_inclusion(&impl_kind, &sig_kind)
-                && type_exprs_equal_for_inclusion_inner(
-                    type_ctx, env, param_map, impl_ty, sig_ty, seen,
-                )
-        })
-}
-
-fn arg_labels_equal(
-    left: crate::types::type_expr::TypeArgLabel,
-    right: crate::types::type_expr::TypeArgLabel,
-) -> bool {
-    left.same_label(right)
 }
 
 /// Check if extension constructor `impl_ext` is compatible with `sig_ext`.
@@ -5081,12 +4344,6 @@ fn extension_constructors(
         return Err(mismatch());
     }
 
-    let param_map = build_type_param_map(
-        type_ctx,
-        &impl_ext.ext_type_params,
-        &sig_ext.ext_type_params,
-    );
-
     // `compare_constructor_arguments env (Ident.create "")
     // ext1.ext_type_params ext2.ext_type_params ext1.ext_args ext2.ext_args
     // = []` (includecore.ml `extension_constructors`).
@@ -5107,13 +4364,7 @@ fn extension_constructors(
 
     match (impl_ext.ext_ret_type, sig_ext.ext_ret_type) {
         (Some(impl_ret), Some(sig_ret))
-            if !type_exprs_equal_for_inclusion(
-                type_ctx,
-                Some(env),
-                &param_map,
-                impl_ret,
-                sig_ret,
-            ) =>
+            if !ctype::equal(type_ctx, env, true, &[impl_ret], &[sig_ret]) =>
         {
             return Err(mismatch());
         }
@@ -5258,12 +4509,6 @@ mod tests {
     use super::*;
     use crate::context::IdGenerator;
 
-    #[test]
-    fn manifest_walk_size() {
-        // Built once per manifest comparison and passed down by reference.
-        assert_eq!(std::mem::size_of::<ManifestWalk>(), 40);
-        assert_eq!(std::mem::size_of::<&mut ManifestWalk>(), 8);
-    }
     use crate::location::Location;
     use crate::types::Path;
     use crate::types::decl::{

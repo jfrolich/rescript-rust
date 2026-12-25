@@ -112,7 +112,7 @@ pub(super) fn lower<B: RawLambdaBuilder>(
         .expect("the environment of a discharged item is stored");
     let dummy = arena.dummy_loc();
     let store = PatStore::default();
-    let pa = PatArena::new(conv.ta, &store);
+    let pa = PatArena::new(conv.type_ctx, conv.ta, &store);
     let mut lowering = Lowering {
         plans,
         table,
@@ -391,7 +391,7 @@ impl<S: Steps> Lowering<'_, S> {
                         (instance, desc.val_type),
                         self.env_ref,
                         PrimitiveArgs {
-                            first: (first, self.env_ref),
+                            first,
                             count: applied.len() as u16,
                         },
                         || {
@@ -1209,7 +1209,7 @@ let probe = r => switch r {
         let scrutinee = conv.fresh_ident(scrutinee);
 
         let store = PatStore::default();
-        let pa = PatArena::new(conv.ta, &store);
+        let pa = PatArena::new(conv.type_ctx, conv.ta, &store);
         let none = crate::parse_arena::LocIdx::none();
         let mut pat_act_list = Vec::new();
         let mut scrutinee_type = None;
@@ -1260,7 +1260,6 @@ let probe = r => switch r {
         let loc_arena = crate::raw_lambda::loc::LocArena::new(conv.arena, &conv.lam_locs, conv.b);
         let lam = compile_matching(
             MatchEnv {
-                ctx_ref: conv.type_ctx,
                 pa: &pa,
                 arena: &loc_arena,
                 next_raise_count: &mut conv.next_static_raise,

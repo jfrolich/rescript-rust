@@ -237,17 +237,15 @@ impl Bir {
                 return fail("stale loop-label fact");
             }
             control[id.index()] = facts;
-            if node.op() != Op::Var && node.op() as u8 <= Op::Continue as u8 {
-                if node.flags().contains(NodeFlags::HAS_EXIT) != facts.contains(NodeFlags::HAS_EXIT) {
-                    return fail("stale exit flag");
-                }
-                if node.flags().contains(NodeFlags::HAS_STATEMENT) != facts.contains(NodeFlags::HAS_STATEMENT) {
-                    return fail("stale statement-form flag");
-                }
+            if node.op() != Op::Var
+                && node.op() as u8 <= Op::Continue as u8
+                && node.flags().contains(NodeFlags::HAS_EXIT) != facts.contains(NodeFlags::HAS_EXIT)
+            {
+                return fail("stale exit flag");
             }
             let actual = self.effects(id, |c| effects[c.index()]);
             effects[id.index()] = actual;
-            if let Some(actual) = j::facts::purity(self, id, true, |c| strict[c.index()]) {
+            if let Some(actual) = j::facts::purity(self, id, |c| strict[c.index()]) {
                 strict[id.index()] = actual;
                 let sub = j::facts::subexpression(self, id, |c| subexpression[c.index()]);
                 subexpression[id.index()] = sub;
@@ -297,7 +295,7 @@ impl Bir {
                         return fail("live let has no value");
                     }
                 }
-                _ if flags.contains(NodeFlags::DEAD) && j::facts::purity(self, id, false, |_| false).is_none() => return fail("DEAD flag on non-let"),
+                _ if flags.contains(NodeFlags::DEAD) && j::facts::purity(self, id, |_| false).is_none() => return fail("DEAD flag on non-let"),
                 _ => {}
             }
         }

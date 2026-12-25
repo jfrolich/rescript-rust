@@ -1,0 +1,1 @@
+- Add the rules on string appends, lengths, comparisons and negations over the nodes of the new JavaScript builder. No build uses them yet.

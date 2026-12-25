@@ -672,9 +672,10 @@ impl Bir {
         if node.op() == Op::Var {
             if let Some(scope) = &mut self.js_scope {
                 let View::Var { var } = node.view(&self.lists) else { unreachable!() };
-                scope.occurrence(var, add);
-                if !add {
-                    scope.sites[node.site() as usize].node = NodeId(u32::MAX);
+                if add {
+                    scope.occurrence(var, true);
+                } else {
+                    scope.released(var, node.site());
                 }
             }
         }
@@ -695,6 +696,12 @@ impl Bir {
                 if !add {
                     scope.sites[node.site() as usize].node = NodeId(u32::MAX);
                 }
+            }
+        }
+        // `Primitive_option.some(value)`; one that is its value names nothing.
+        if node.op() == Op::JOptional && node.aux() == 0 {
+            if let Some(scope) = &mut self.js_scope {
+                scope.wrapped_option(add);
             }
         }
         if self.is_weighted_switch(node) {
@@ -809,7 +816,7 @@ impl Bir {
         child_effects: impl Fn(NodeId) -> (bool, bool),
     ) -> (bool, bool) {
         let view = self.view(id);
-        let j_pure = j::facts::purity(self, id, false, |c| child_effects(c).0);
+        let j_pure = j::facts::purity(self, id, |c| child_effects(c).0);
         let all_pure = (0..view.child_count()).all(|i| child_effects(view.child_at(i)).0);
         let no_alloc = (0..view.child_count()).all(|i| child_effects(view.child_at(i)).1);
         let effects = match view {
@@ -886,15 +893,13 @@ impl Bir {
     ) -> (NodeFlags, super::tail_facts::LoopFacts) {
         use super::tail_facts::LoopFacts as L;
         let empty = L::default();
-        let own = match node.op() {
-            Op::Exit => return (NodeFlags(NodeFlags::HAS_EXIT | NodeFlags::HAS_STATEMENT), empty),
+        match node.op() {
+            Op::Exit => return (NodeFlags(NodeFlags::HAS_EXIT), empty),
             Op::Fun | Op::Var => return (NodeFlags::default(), empty),
-            Op::Break | Op::Continue => return (NodeFlags(NodeFlags::HAS_STATEMENT), L(L::JUMP)),
-            Op::Switch | Op::StrSwitch | Op::Catch | Op::Try | Op::TryFinally | Op::While
-            | Op::For | Op::ForOf | Op::ForAwaitOf | Op::Assign => true,
-            op if op as u8 <= Op::Continue as u8 => false,
+            Op::Break | Op::Continue => return (NodeFlags::default(), L(L::JUMP)),
+            op if op as u8 <= Op::Continue as u8 => {}
             _ => return (NodeFlags::default(), empty),
-        };
+        }
         let view = node.view(&self.lists);
         let loop_body = match view {
             View::While { body, .. }
@@ -904,17 +909,20 @@ impl Bir {
         };
         #[cfg(test)]
         if loop_body.is_some() { self.loop_fact_folds.set(self.loop_fact_folds.get() + 1); }
-        let scrutinee = match view {
+        // The child outside the `switch` of a construct that may print one: the
+        // scrutinee, or the body of a catch. Several handlers of nested
+        // catches are the cases of a `switch` (lam_compile.ml:1224-1226).
+        let outside_switch = match view {
             View::Switch { scrutinee, .. } | View::StrSwitch { scrutinee, .. } => Some(scrutinee),
+            View::Catch { body, .. } => Some(body),
             _ => None,
         };
-        let both = NodeFlags::HAS_EXIT | NodeFlags::HAS_STATEMENT;
-        let mut facts = NodeFlags(if own { NodeFlags::HAS_STATEMENT } else { 0 });
+        let mut facts = NodeFlags::default();
         let mut loops = empty;
         for at in 0..view.child_count() {
             let child = view.child_at(at);
             let (flags, jumps) = child_facts(child);
-            facts.0 |= flags.0 & both;
+            facts.0 |= flags.0 & NodeFlags::HAS_EXIT;
             if let Some(body) = loop_body {
                 if body == child {
                     if jumps.0 & L::SWITCH_JUMP != 0 { loops.0 |= L::NEEDS_LABEL; }
@@ -928,7 +936,7 @@ impl Bir {
                 }
             } else {
                 loops.0 |= jumps.0 & (L::JUMP | L::SWITCH_JUMP);
-                if scrutinee.is_some_and(|s| s != child) && jumps.0 & L::JUMP != 0 {
+                if outside_switch.is_some_and(|s| s != child) && jumps.0 & L::JUMP != 0 {
                     loops.0 |= L::SWITCH_JUMP;
                 }
             }
@@ -953,7 +961,7 @@ impl Bir {
             let mut flags = old_flags;
             flags.0 &= !(NodeFlags::PURE | NodeFlags::NO_ALLOC);
             if old_node.op() != Op::Var && old_node.op() as u8 <= Op::Continue as u8 {
-                flags.0 = (flags.0 & !NodeFlags::CONTROL) | control.0;
+                flags.0 = (flags.0 & !NodeFlags::HAS_EXIT) | control.0;
             }
             if pure {
                 flags.0 |= NodeFlags::PURE;
@@ -962,7 +970,7 @@ impl Bir {
                 flags.0 |= NodeFlags::NO_ALLOC;
             }
             if !matches!(old_node.view(&self.lists), View::Var { .. }) {
-                if let Some(strict) = j::facts::purity(self, id, true, |c| {
+                if let Some(strict) = j::facts::purity(self, id, |c| {
                     matches!(self.view(c), View::Var { .. }) || j::facts::strictly_pure(self, c)
                 }) {
                     flags.0 &= !NodeFlags::STRICT;
@@ -1140,11 +1148,10 @@ impl Bir {
             self.adjust_counts(replacement, -i64::from(replacement_weight));
         }
         let parent = self.parents[target.index()];
-        // The two level-L control facts share their bits with level-J
-        // metadata: a change of either re-derives the parent, which reads
-        // them from its children.
+        // The level-L exit fact shares its bit with level-J metadata: a
+        // change re-derives the parent, which reads it from its children.
         let effect_bits = NodeFlags::PURE | NodeFlags::NO_ALLOC | NodeFlags::STRICT
-            | NodeFlags::J_SUBEXPR | NodeFlags::HAS_EXIT | NodeFlags::HAS_STATEMENT;
+            | NodeFlags::J_SUBEXPR | NodeFlags::HAS_EXIT;
         let effects_before = self.nodes[target.index()].flags().0 & effect_bits;
         self.release_nodes(target, Some(replacement), false);
         let content = self.nodes[replacement.index()];
@@ -1482,8 +1489,7 @@ impl Bir {
                 }
                 View::Catch { header, .. } => {
                     let old = *self.catch(header);
-                    let label =
-                        u32::try_from(self.pools.next_label).expect("static label overflow");
+                    let label = self.fresh_label(old.label);
                     let params = VarSpan {
                         start: old.params.iter().next().map_or(0, |v| vars[&v].0),
                         len: old.params.len,
@@ -1546,6 +1552,12 @@ impl Bir {
         self.capture_moved(result);
         if self.js_scope.is_some() && !funcs.touched.is_empty() {
             self.scope_copy(result, stack);
+            // A copied function stands in a recursive group where its source
+            // does.
+            let log = &mut self.js_scope.as_mut().expect("lowering scope").names;
+            for &source in &funcs.touched {
+                log.set_source(funcs.rows[source].expect("a copied header"), FuncId(source as u32));
+            }
         }
         result
     }
@@ -1613,14 +1625,29 @@ impl Bir {
         self.repair(id);
     }
 
+    /// Write `status` over that of the declaration `id`: the bits of its `aux`
+    /// above the `LetKind`, below bit 15. O(1).
+    pub(crate) fn set_declaration_status(&mut self, id: NodeId, status: u16) {
+        let aux = self.nodes[id.index()].aux();
+        self.nodes[id.index()].set_aux(aux & (1 << 15 | 3) | status << 2);
+    }
+
     /// The scope row the reference `id` is recorded in. O(1).
     pub(crate) fn site_row(&self, id: NodeId) -> u32 {
         self.js_scope.as_ref().expect("lowering scope").sites[self.site_of(id.0) as usize].row
     }
     /// Record the reference `id` in the scope row `row`. O(1).
     pub(crate) fn set_site_row(&mut self, id: NodeId, row: u32) {
-        let site = self.site_of(id.0) as usize;
-        self.js_scope.as_mut().expect("lowering scope").sites[site].row = row;
+        let site = self.site_of(id.0);
+        let var = match self.view(id) {
+            View::Var { var } => Some(var),
+            _ => None,
+        };
+        let scope = self.js_scope.as_mut().expect("lowering scope");
+        match var {
+            Some(var) if row == crate::bir::lower::names::ScopeRow::GONE => scope.gone(var, site),
+            _ => scope.sites[site as usize].row = row,
+        }
     }
 
     /// The site of the reference with the id `id`. O(1).
@@ -1793,6 +1820,22 @@ mod tests {
     }
 
     #[test]
+    fn a_jump_in_a_handler_may_need_a_label_and_one_in_the_body_does_not() {
+        for in_handler in [false, true] {
+            let mut b = Bir::default();
+            let jump = b.new_node(View::Break, 0);
+            let other = lit(&mut b);
+            let header = b.catch_header(1, VarSpan::default());
+            let (body, handler) = if in_handler { (other, jump) } else { (jump, other) };
+            let body = b.new_node(View::Catch { body, handler, header }, 0);
+            let condition = lit(&mut b);
+            let root = b.new_node(View::While { condition, body }, 0);
+            assert_eq!(b.loop_needs_label(root), in_handler);
+            valid(&b, root);
+        }
+    }
+
+    #[test]
     fn loop_label_facts_ten_thousand_nested_loops() {
         let mut b = Bir::default();
         let (mut root, _) = switched_jump(&mut b, false);
@@ -1830,39 +1873,11 @@ mod tests {
         let root = b.new_node(View::Catch { body, handler, header }, 0);
         for flagged in [exit, seq, branch, closed, body, root] {
             assert!(has_exit_flag(&b, flagged));
-            assert!(b.node(flagged).flags().contains(NodeFlags::HAS_STATEMENT));
         }
         for clear in [other, condition, else_, fun, handler] {
             assert!(!has_exit_flag(&b, clear));
-            assert!(!b.node(clear).flags().contains(NodeFlags::HAS_STATEMENT));
         }
         valid(&b, root);
-    }
-
-    #[test]
-    fn has_statement_marks_statement_forms_without_exits() {
-        let mut b = Bir::default();
-        let v = b.new_var_id(Name::new("x"), 0);
-        let value = lit(&mut b);
-        let assign = b.new_node(View::Assign { var: v, value }, 0);
-        let first = lit(&mut b);
-        let seq = b.new_node(View::Seq { first, second: assign }, 0);
-        let condition = b.new_node(View::Break, 0);
-        let body = lit(&mut b);
-        let looped = b.new_node(View::While { condition, body }, 0);
-        let root = b.new_node(View::Seq { first: seq, second: looped }, 0);
-        for flagged in [assign, seq, condition, looped, root] {
-            assert!(b.node(flagged).flags().contains(NodeFlags::HAS_STATEMENT));
-            assert!(!has_exit_flag(&b, flagged));
-        }
-        for clear in [value, first, body] {
-            assert!(!b.node(clear).flags().contains(NodeFlags::HAS_STATEMENT));
-        }
-        valid(&b, root);
-        let mut flags = b.node(first).flags();
-        flags.0 |= NodeFlags::HAS_STATEMENT;
-        b.nodes[first.index()].set_flags(flags);
-        assert_eq!(b.validate(Some(root)), Err("stale statement-form flag".to_string()));
     }
 
     #[test]
@@ -3658,12 +3673,12 @@ mod incremental_cost_tests {
     fn hashed_payloads_preserve_float_spelling_and_primitive_identity() {
         use std::hash::{Hash, Hasher};
         let mut b = Bir::default();
-        let pos = b.intern_float("0.").unwrap();
-        let neg = b.intern_float("-0.").unwrap();
+        let pos = b.intern_float("0.");
+        let neg = b.intern_float("-0.");
         assert_ne!(pos, neg);
-        let id = b.intern_float("nan").unwrap();
-        assert_eq!(id, b.intern_float("nan").unwrap());
-        assert_ne!(id, b.intern_float("NaN").unwrap());
+        let id = b.intern_float("nan");
+        assert_eq!(id, b.intern_float("nan"));
+        assert_ne!(id, b.intern_float("NaN"));
         let nan = b.constant(id);
         let Constant::Float(value) = nan else {
             panic!("not a float")

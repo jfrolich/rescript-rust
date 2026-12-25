@@ -322,7 +322,7 @@ pub(super) fn prepare<S, E>(arena: &mut Bir) -> (Storage<S, E>, dispatch::Plan<u
             L::Float(s) => {
                 let spelling = graph.metadata.text(s);
                 let text = arena.intern_text(spelling);
-                let value = arena.intern_float(spelling).expect("valid literal float");
+                let value = arena.intern_float(spelling);
                 (CaseKey::Float(text), LiteralValue::Number(value))
             }
             L::BigInt(s) => {
@@ -642,7 +642,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         let mut out = self.realize(cx, child);
         if index == 0 {
             let mut value = out.value.unwrap();
-            if !p.payload_only && self.js.kind(&self.arena, B::of(&value)) != row::Kind::Var {
+            if !p.payload_only && !matches!(self.js.kind(&self.arena, B::of(&value)), row::Kind::Var | row::Kind::Qualified) {
                 let var = self.fresh_variable("tmp");
                 let declaration = self.js.declare(&mut self.arena, LetKind::Strict, var, Some(value));
                 self.statements.push(declaration);
@@ -735,7 +735,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// Give each binder a copy freshened the identifier and order of its
     /// source, and drain `vars`. O(fresh binders); no allocation once
     /// `idents` has its capacity.
-    fn name_fresh(&mut self, vars: &mut Vec<(VarId, VarId)>) {
+    pub(super) fn name_fresh(&mut self, vars: &mut Vec<(VarId, VarId)>) {
         for (new, old) in vars.drain(..) {
             assert_eq!(new.index(), self.idents.len());
             self.idents.push(self.idents[old.index()]);
@@ -1032,7 +1032,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     fn untagged_typeof(&mut self, value: B::E, kind: &dispatch::Kind) -> B::E {
         let value = self.js.typeof_plain(&mut self.arena, value);
         let text = self.js.string(&mut self.arena, kind.typeof_name().expect("typeof kind"));
-        self.js.bin(&mut self.arena, crate::js_ir::BinOp::EqEqEq, value, text)
+        self.primitive_literal_comparison(crate::lambda::Comparison::Eq, value, text, false)
     }
 
     /// V: untagged_test_expr. O(test occurrences + emitted scrutinee copies),
@@ -1065,7 +1065,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                         LiteralValue::Null => self.js.null(&mut self.arena),
                         LiteralValue::Undefined => self.js.undefined(&mut self.arena, false),
                     };
-                    self.js.bin(&mut self.arena, crate::js_ir::BinOp::EqEqEq, left, right)
+                    self.primitive_literal_comparison(crate::lambda::Comparison::Eq, left, right, false)
                 }
                 Test::Typeof(kind) => {
                     let value = self.untagged_scrutinee(p);
@@ -1188,7 +1188,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         }
         let value = match cx.cont {
             Cont::Value(_) => Some(self.js.var(&mut self.arena, p.target.unwrap())),
-            Cont::Effect(Tail::No) => Some(self.js.undefined(&mut self.arena, false)),
             _ => None,
         };
         Probed::Out(Out {

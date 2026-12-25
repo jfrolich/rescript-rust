@@ -1,0 +1,1 @@
+- Write an unsafe equality of two options as one of their contents again, `x === y` for `Some(x)` and `Some(y)`.

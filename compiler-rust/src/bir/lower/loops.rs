@@ -45,7 +45,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                         }
                     }
                 }
-                ([Some(end), Some(parts[0]), Some(parts[2])], Some(var), direction as u16)
+                ([Some(parts[0]), Some(end), Some(parts[2])], Some(var), direction as u16)
             }
             View::ForOf { var, iterable, body } | View::ForAwaitOf { var, iterable, body } => {
                 ([Some(iterable), Some(body), None], Some(var), 0)
@@ -59,7 +59,8 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         frame
     }
 
-    /// O(1): at most three children, end before start for integer ranges.
+    /// O(1): at most three children. The start of a range comes before its end,
+    /// as in lam_compile.ml:1399.
     pub(super) fn loop_children(&self, cx: Cx, frame: Loop, into: &mut Vec<(Cx, NodeId)>) {
         let plan = &self.loops[frame.0 as usize];
         let body_index = if plan.nodes[2].is_some() { 2 } else { 1 };
@@ -74,8 +75,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     }
 
     /// O(s) for the child's emitted statements: seal them once into a list.
-    /// For loops the end and start are lowered in allocation order, then their
-    /// saved lists are attached in execution order without moving statements.
     pub(super) fn loop_child(&mut self, cx: Cx, frame: Loop, index: usize, child: Probed<B>) -> Probed<B> {
         let mut out = self.realize(cx, child);
         let body_index = if self.loops[frame.0 as usize].nodes[2].is_some() { 2 } else { 1 };
@@ -133,19 +132,20 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         let plan = &mut self.loops[frame.0 as usize];
         let start = plan.start;
         let blocks = plan.blocks;
-        let [end, init] = std::mem::take(&mut plan.values);
+        let [first, second] = std::mem::take(&mut plan.values);
         let var = plan.var;
         let direction = plan.direction;
         let label = plan.label;
         let op = self.source.node(plan.node).op();
-        let end = match end {
+        // The start of a range, else the condition or the iterable.
+        let first = match first {
             Some(value) => value,
             None => self.js.undefined(&mut self.arena, false),
         };
         let statement = if op == Op::While {
             let prelude = blocks[0].unwrap();
             if self.js.len(&self.arena, prelude) != 0 {
-                let negated = self.js.not(&mut self.arena, end);
+                let negated = self.js.not(&mut self.arena, first);
                 let mark = self.statements.mark();
                 let break_ = self.js.break_(&mut self.arena, None);
                 self.statements.push(break_);
@@ -160,20 +160,21 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 let condition = self.js.boolean(&mut self.arena, true);
                 self.js.while_(&mut self.arena, condition, list, label)
             } else {
-                self.js.while_(&mut self.arena, end, blocks[1].unwrap(), label)
+                self.js.while_(&mut self.arena, first, blocks[1].unwrap(), label)
             }
         } else if matches!(op, Op::ForOf | Op::ForAwaitOf) {
             self.push_loop_list(blocks[0].unwrap());
             let body = blocks[1].unwrap();
-            self.js.for_of(&mut self.arena, var.unwrap(), end, body, label, op == Op::ForAwaitOf)
+            self.js.for_of(&mut self.arena, var.unwrap(), first, body, label, op == Op::ForAwaitOf)
         } else {
             let var = var.unwrap();
-            let init = match init {
+            let init = first;
+            let end = match second {
                 Some(value) => value,
                 None => self.js.undefined(&mut self.arena, false),
             };
-            let end_block = blocks[0].unwrap();
-            self.push_loop_list(blocks[1].unwrap());
+            let end_block = blocks[1].unwrap();
+            self.push_loop_list(blocks[0].unwrap());
             let hold = self.js.len(&self.arena, end_block) != 0
                 && !self.js.has(&self.arena, B::of(&init), flag::DELAY_SAFE);
             let init = if hold {
@@ -183,7 +184,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             } else {
                 Some(init)
             };
-            self.push_loop_list(blocks[0].unwrap());
+            self.push_loop_list(end_block);
             let range = Range { init, end, direction };
             self.js.for_range(&mut self.arena, var, range, blocks[2].unwrap(), label)
         };
@@ -212,7 +213,8 @@ mod tests {
                 let start = a.const_(Constant::int(0));
                 let mut end = a.const_(Constant::int(10));
                 if statement {
-                    let assign = a.assign(var, start);
+                    // Not the loop's own variable, which its bound cannot name.
+                    let assign = a.assign(Ident::new("held", 3, IdentFlags::NONE), start);
                     end = a.seq_raw(assign, end);
                 }
                 let root = match form {

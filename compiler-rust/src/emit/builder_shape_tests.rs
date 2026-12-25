@@ -4,7 +4,7 @@
 //! The oracle form of `builder_tests.rs`, with two oracles more: one
 //! description ([`T`]) is built as JS IR, through the builder and as rows of
 //! `bir/j`. The builder's text must be the text of the legacy printer after
-//! one reformat, and the text of today's oxc printer (`emit/build.rs`); its
+//! one reformat, and the opt-in printer's of the JS IR (`emit/build.rs`); its
 //! flags, kinds and operands must be those of the rows. No expected text is
 //! written down.
 use super::super::builder::tests::{mode, statements::print_program};
@@ -85,11 +85,7 @@ const UNDEFINED: T = T::Undefined(false);
 const UNIT: T = T::Undefined(true);
 
 fn mutable(aux: u8) -> MutableFlag {
-    if aux == 0 {
-        MutableFlag::Immutable
-    } else {
-        MutableFlag::Mutable
-    }
+    [MutableFlag::Immutable, MutableFlag::Mutable, MutableFlag::NA][aux as usize]
 }
 
 /// The mutability a described block has: every value, by its size.
@@ -190,56 +186,56 @@ fn legacy(t: &T, a: &mut JsArena) -> Expr {
     a.expr(kind)
 }
 
-fn pushed<'a>(items: &[T], b: &mut Builder<'a>) -> Result<Mark, Unsupported> {
+fn pushed<'a>(items: &[T], b: &mut Builder<'a>) -> Mark {
     let mark = b.mark();
     for item in items {
-        let item = built(item, b)?;
+        let item = built(item, b);
         b.push(item);
     }
-    Ok(mark)
+    mark
 }
 
-fn built<'a>(t: &T, b: &mut Builder<'a>) -> Result<J<'a>, Unsupported> {
-    Ok(match t {
+fn built<'a>(t: &T, b: &mut Builder<'a>) -> J<'a> {
+    match t {
         T::Var(index, known) => b.reference(*index, *known),
         T::Int(i) => b.int(*i),
         T::Str(s) => b.string(s, 0),
         T::Null => b.null(),
         T::Undefined(unit) => b.undefined(*unit),
         T::Call(f, args) => {
-            let f = built(f, b)?;
-            let mark = pushed(args, b)?;
+            let f = built(f, b);
+            let mark = pushed(args, b);
             b.call(f, mark, 0, false)
         }
         T::New(f, args) => {
-            let f = built(f, b)?;
-            let mark = pushed(args, b)?;
+            let f = built(f, b);
+            let mark = pushed(args, b);
             b.new_(f, mark)
         }
         T::Cond(c, x, y) => {
-            let (c, x, y) = (built(c, b)?, built(x, b)?, built(y, b)?);
+            let (c, x, y) = (built(c, b), built(x, b), built(y, b));
             b.cond(c, x, y)
         }
         T::Seq(x, y) => {
-            let (x, y) = (built(x, b)?, built(y, b)?);
+            let (x, y) = (built(x, b), built(y, b));
             b.seq(x, y)
         }
         T::Length(x) => {
-            let x = built(x, b)?;
+            let x = built(x, b);
             b.length(x)
         }
         T::Bin(op, x, y) => {
-            let (x, y) = (built(x, b)?, built(y, b)?);
-            b.bin(*op, x, y)?
+            let (x, y) = (built(x, b), built(y, b));
+            b.bin(*op, x, y)
         }
         T::Array(items, aux) => {
-            let mark = pushed(items, b)?;
+            let mark = pushed(items, b);
             b.array(mark, *aux)
         }
         T::Object(entries) => {
             let mark = b.mark();
             for (_, value) in entries {
-                let value = built(value, b)?;
+                let value = built(value, b);
                 b.push(value);
             }
             let keys = entries.iter().enumerate().map(|(at, (key, _))| match key {
@@ -252,36 +248,36 @@ fn built<'a>(t: &T, b: &mut Builder<'a>) -> Result<J<'a>, Unsupported> {
                 K::Name(name) => name,
                 _ => unreachable!("a key without a name"),
             };
-            b.object(mark, keys, text, 7)?
+            b.object(mark, keys, text, 7)
         }
         T::Block(tag, items) => {
-            let mark = pushed(items, b)?;
-            b.block_literal(mark, tag, 5, block_mutability(items))?
+            let mark = pushed(items, b);
+            b.block_literal(mark, tag, 5, block_mutability(items))
         }
         T::Some(x, identity) => {
-            let x = built(x, b)?;
+            let x = built(x, b);
             b.optional(x, *identity)
         }
         T::Spread(x) => {
-            let x = built(x, b)?;
+            let x = built(x, b);
             b.spread(x)
         }
         T::Await(x) => {
-            let x = built(x, b)?;
+            let x = built(x, b);
             b.await_(x)
         }
         T::Template(segments, values) => {
-            let mark = pushed(values, b)?;
-            b.template(segments.iter().copied(), mark, 3)?
+            let mark = pushed(values, b);
+            b.template(segments.iter().copied(), mark, 3)
         }
         T::Tagged(tag, segments, values) => {
-            let tag = built(tag, b)?;
-            let mark = pushed(values, b)?;
-            b.tagged(tag, segments.iter().copied(), mark, 4)?
+            let tag = built(tag, b);
+            let mark = pushed(values, b);
+            b.tagged(tag, segments.iter().copied(), mark, 4)
         }
-        T::Json(text) => b.json(text, 9)?,
+        T::Json(text) => b.json(text, 9),
         T::Flat(f, args) => {
-            let (f, args) = (built(f, b)?, built(args, b)?);
+            let (f, args) = (built(f, b), built(args, b));
             b.flat_call(f, args)
         }
         T::Flagged(flags) => {
@@ -291,10 +287,10 @@ fn built<'a>(t: &T, b: &mut Builder<'a>) -> Result<J<'a>, Unsupported> {
             value
         }
         T::Rest(labels, x) => {
-            let x = built(x, b)?;
+            let x = built(x, b);
             b.record_rest(x, labels.iter().copied(), 6)
         }
-    })
+    }
 }
 
 /// The description as rows, written by the constructors the lowering uses.
@@ -496,14 +492,14 @@ enum Place {
 }
 
 /// `<t>` in the statement `place`, on variable `v9`, as the legacy printer writes it after one
-/// reformat, and as today's oxc printer writes it, if it has a rule.
-fn texts(t: &T, place: Place, debug: bool) -> (String, Result<String, Unsupported>) {
-    let (legacy, today) = printed(t, place, debug);
-    (reformat(&legacy, mode()).unwrap(), today)
+/// reformat, and as the opt-in printer writes its JS IR.
+fn texts(t: &T, place: Place, debug: bool) -> (String, String) {
+    let (legacy, walked) = printed(t, place, debug);
+    (reformat(&legacy, mode()).unwrap(), walked)
 }
 
 /// [`texts`] before the reformat, which refuses a text that is no program.
-fn printed(t: &T, place: Place, debug: bool) -> (String, Result<String, Unsupported>) {
+fn printed(t: &T, place: Place, debug: bool) -> (String, String) {
     let mut a = JsArena::default();
     let value = legacy(t, &mut a);
     let kind = match place {
@@ -543,11 +539,8 @@ fn printed(t: &T, place: Place, debug: bool) -> (String, Result<String, Unsuppor
         false,
         false,
     );
-    // Without the comparison of `emit::program::emit`: the texts differ in
-    // one key.
-    let options = crate::emit::program::FileOptions { debug, jsx_preserve: false, header: false };
-    let today = crate::emit::program::emit_file(&program, &resolver, &[], options, None, None);
-    (framed(&printed), today.map(|(text, _)| framed(&text)))
+    let (walked, _) = crate::emit::emit(&program, &resolver, &[], debug, false, false).unwrap();
+    (framed(&printed), framed(&walked))
 }
 
 /// `value` as [`texts`] frames it, printed from the builder's tree.
@@ -616,6 +609,7 @@ fn same_rows<'a>(b: &Builder<'a>, expr: &Expression<'a>, a: &Bir, node: Node, t:
         let operand = js.operand(a, node, index as u32);
         match b.operand(expr, index) {
             Operand::Node(expr) => same_rows(b, expr, a, operand, t),
+            Operand::Written(_) => unreachable!("no assignment is described"),
             Operand::Undefined { unit } => {
                 assert_eq!(
                     js.kind(a, operand),
@@ -633,12 +627,12 @@ fn same_rows<'a>(b: &Builder<'a>, expr: &Expression<'a>, a: &Bir, node: Node, t:
 }
 
 /// What is asserted of every form. Returns the text.
-fn compare(t: &T, place: Place, debug: bool, today_has_a_rule: bool) -> String {
-    let (expected, today) = texts(t, place, debug);
+fn compare(t: &T, place: Place, debug: bool) -> String {
+    let (expected, walked) = texts(t, place, debug);
     let allocator = Allocator::default();
     let mut b = Builder::new(&allocator);
     b.debug = debug;
-    let value = built(t, &mut b).unwrap();
+    let value = built(t, &mut b);
     assert_eq!(
         b.row(&value.expr),
         value.row,
@@ -649,10 +643,7 @@ fn compare(t: &T, place: Place, debug: bool, today_has_a_rule: bool) -> String {
     same_rows(&b, &value.expr, &arena, node, t);
     let actual = program(&mut b, value, place);
     assert_eq!(expected, actual, "{t:?}");
-    match today {
-        Ok(today) => assert_eq!(today, actual, "today's oxc printer: {t:?}"),
-        Err(reason) => assert!(!today_has_a_rule, "{reason:?}: {t:?}"),
-    }
+    assert_eq!(walked, actual, "the walk of the JS IR: {t:?}");
     assert_eq!(reformat(&actual, mode()).unwrap(), actual, "a fixed point");
     actual
 }
@@ -662,7 +653,7 @@ fn compare(t: &T, place: Place, debug: bool, today_has_a_rule: bool) -> String {
 fn oracle(t: &T) {
     for place in [Place::Let, Place::Throw] {
         for debug in [false, true] {
-            compare(t, place, debug, true);
+            compare(t, place, debug);
         }
     }
 }
@@ -711,7 +702,7 @@ fn a_form_begins_an_expression_statement() {
         call(T::Length(b(T::Some(b(object()), true))), vec![]),
         call(T::Length(b(T::Array(vec![v(1)], 0))), vec![]),
     ] {
-        compare(&t, Place::Exp, false, true);
+        compare(&t, Place::Exp, false);
     }
 }
 
@@ -803,24 +794,12 @@ fn a_spread_of_an_object_is_an_entry() {
     }
 }
 
-/// Today's oxc printer gives a file up at a symbol key, and writes an exotic
-/// `__proto__` computed where OCaml (`js_dump_property.ml`, `property_key`)
-/// and the legacy printer write the plain key.
+/// A symbol key, and an exotic `__proto__`, whose name is compared before its
+/// quotes go (OCaml `js_dump_property.ml`, `property_key`): a plain key.
 #[test]
-fn the_keys_today_s_oxc_printer_has_no_rule_or_another_for() {
-    let symbol = T::Object(vec![(K::Name("a"), v(1)), (K::Symbol, T::Str("n"))]);
-    assert_eq!(
-        texts(&symbol, Place::Let, false).1,
-        Err(Unsupported("symbol object key"))
-    );
-    compare(&symbol, Place::Let, false, false);
-    let exotic = T::Object(vec![(K::Name("\\\"__proto__\""), v(1))]);
-    let (legacy, today) = texts(&exotic, Place::Let, false);
-    assert_ne!(today.unwrap(), legacy);
-    let allocator = Allocator::default();
-    let mut b = Builder::new(&allocator);
-    let value = built(&exotic, &mut b).unwrap();
-    assert_eq!(program(&mut b, value, Place::Let), legacy);
+fn a_symbol_and_an_exotic_proto_are_keys() {
+    oracle(&T::Object(vec![(K::Name("a"), v(1)), (K::Symbol, T::Str("n"))]));
+    oracle(&T::Object(vec![(K::Name("\\\"__proto__\""), v(1))]));
 }
 
 /// The forms of a block by the variants of the tag information: a variant
@@ -1095,7 +1074,7 @@ fn a_shape_says_what_the_print_form_adds_and_leaves_out() {
     let allocator = Allocator::default();
     let mut b = Builder::new(&allocator);
     let tag = inlined(&FIELDS, Some(VariantLiteralTag::Int(3)), None);
-    let value = built(&T::Block(tag, vec![UNIT, v(1), v(2), UNDEFINED]), &mut b).unwrap();
+    let value = built(&T::Block(tag, vec![UNIT, v(1), v(2), UNDEFINED]), &mut b);
     let shape = b.shape(value.row);
     assert_eq!(shape.info, 5);
     assert_eq!(
@@ -1136,7 +1115,7 @@ fn a_shape_says_what_the_print_form_adds_and_leaves_out() {
         (T::Rest(vec!["a"], b_(v(0))), Kind::RecordRest, 6),
         (T::Json("1"), Kind::Json, 9),
     ] {
-        let value = built(&t, &mut b).unwrap();
+        let value = built(&t, &mut b);
         assert_eq!((value.row.kind, value.row.payload), (kind, payload));
     }
     b.clear();
@@ -1155,7 +1134,7 @@ fn a_thrown_exception_gets_its_stack_once() {
     let allocator = Allocator::default();
     let mut b = Builder::new(&allocator);
     let block = T::Block(TagInfo::Extension, vec![v(1), v(2)]);
-    let value = built(&block, &mut b).unwrap();
+    let value = built(&block, &mut b);
     let first = value.row.payload;
     let room = |value: &J<'_>| {
         let Expression::ObjectExpression(node) = &value.expr else {
@@ -1179,9 +1158,9 @@ fn a_thrown_exception_gets_its_stack_once() {
     assert_eq!(room(&again), (3, 3));
     // `throw` is where it happens, and only for the block itself.
     let some = T::Some(b_(block.clone()), true);
-    assert!(compare(&block, Place::Throw, false, true).contains("new Error()"));
-    assert!(!compare(&some, Place::Throw, false, true).contains("new Error()"));
-    assert!(!compare(&block, Place::Let, false, true).contains("new Error()"));
+    assert!(compare(&block, Place::Throw, false).contains("new Error()"));
+    assert!(!compare(&some, Place::Throw, false).contains("new Error()"));
+    assert!(!compare(&block, Place::Let, false).contains("new Error()"));
 }
 
 #[test]
@@ -1207,25 +1186,20 @@ fn an_option_is_its_value_or_a_call_of_the_runtime() {
 }
 
 /// `oxc_codegen` reads the shape of the left operand of `**`; under a wrapper
-/// the precedence it hands down has to do. The oracle is today's oxc printer
-/// alone: the legacy one writes the text of a JSON literal at any level, and
-/// `-2 ** x` is no JavaScript.
+/// the precedence it hands down has to do. The legacy printer writes the text
+/// of a JSON literal at any level, and `-2 ** x` is no JavaScript: its own
+/// expected text.
 #[test]
 fn the_base_of_a_power_has_its_parentheses_through_an_option() {
     for value in values().into_iter().chain(negatives()) {
         let some = |t: T| T::Some(b(t), true);
-        for base in [value.clone(), some(value.clone()), some(some(value))] {
+        for base in [value.clone(), some(value.clone()), some(some(value.clone()))] {
             let t = T::Bin(BinOp::Pow, b(base), b(v(1)));
-            let allocator = Allocator::default();
-            let mut b = Builder::new(&allocator);
-            let value = built(&t, &mut b).unwrap();
-            let actual = program(&mut b, value, Place::Let);
-            assert_eq!(
-                printed(&t, Place::Let, false).1,
-                Ok(actual.clone()),
-                "{t:?}"
-            );
-            assert_eq!(reformat(&actual, mode()).unwrap(), actual, "a program");
+            if matches!(value, T::Json(_)) {
+                assert_eq!(printed(&t, Place::Let, false).1, "let v9 = (-2) ** v1;\n", "{t:?}");
+            } else {
+                compare(&t, Place::Let, false);
+            }
         }
     }
 }
@@ -1274,7 +1248,7 @@ fn texts_in_the_byte_form_are_decoded() {
         T::Json("{\"Ã©\": \"Ã©\"}"),
     ] {
         oracle(&t);
-        let text = compare(&t, Place::Let, true, true);
+        let text = compare(&t, Place::Let, true);
         assert!(text.contains('é') && !text.contains('Ã'), "{text}");
     }
 }
@@ -1326,119 +1300,72 @@ fn await_flat_calls_and_record_rests_print_as_both_printers_print_them() {
 
 /// OCaml (`js_dump.ml:592`) and the legacy printer write the source of a
 /// record rest at level 0, so that of a comma only the first part is the
-/// argument: `rest(a, b)`. Today's oxc printer and the builder write a tree,
-/// whose argument is the comma.
+/// argument: `rest(a, b)`. The builder writes a tree, whose argument is the
+/// comma.
 #[test]
 fn the_source_of_a_record_rest_is_one_argument() {
     let t = T::Array(vec![T::Rest(vec!["a"], b(T::Seq(b(v(1)), b(v(2)))))], 0);
-    let (legacy, today) = texts(&t, Place::Let, false);
-    let allocator = Allocator::default();
-    let mut b = Builder::new(&allocator);
-    let value = built(&t, &mut b).unwrap();
-    let actual = program(&mut b, value, Place::Let);
-    assert_eq!(today, Ok(actual.clone()));
+    let (legacy, actual) = texts(&t, Place::Let, false);
     assert!(legacy.contains("(v1, v2)") && actual.contains("((v1, v2))"));
 }
 
-#[test]
-fn what_has_no_form_is_refused() {
-    let spread = || T::Spread(b(v(1)));
-    for (t, reason) in [
-        (
-            T::Block(TagInfo::poly_var("p"), vec![]),
-            "block literal: size of a polymorphic variant",
-        ),
-        (
-            T::Block(TagInfo::poly_var("p"), vec![v(1), v(2), v(3)]),
-            "block literal: size of a polymorphic variant",
-        ),
-        (
-            T::Block(
-                constructor("A", VariantLiteralTag::Float("x".into()), None),
-                vec![],
-            ),
-            "float literal",
-        ),
-        (
-            T::Block(TagInfo::ref_tag(), vec![spread()]),
-            "standalone spread",
-        ),
-        (
-            T::Object(vec![(K::Name("a"), spread())]),
-            "standalone spread",
-        ),
-        (
-            T::Template(vec!["a", "b"], vec![spread()]),
-            "standalone spread",
-        ),
-        (
-            T::Tagged(b(v(0)), vec!["a", "b"], vec![spread()]),
-            "standalone spread",
-        ),
-        (
-            T::Tagged(b(spread()), vec!["a"], vec![]),
-            "standalone spread",
-        ),
-        (
-            T::Bin(BinOp::Plus, b(v(1)), b(spread())),
-            "standalone spread",
-        ),
-        (
-            T::Bin(BinOp::Plus, b(spread()), b(v(1))),
-            "standalone spread",
-        ),
-        (
-            T::Template(vec!["a", "b"], vec![]),
-            "template segment count",
-        ),
-        (
-            T::Tagged(b(v(0)), vec!["a"], vec![v(1)]),
-            "template segment count",
-        ),
-        (T::Json("{\"a\": }"), "invalid JSON expression"),
-    ] {
-        let allocator = Allocator::default();
-        let mut b = Builder::new(&allocator);
-        assert_eq!(built(&t, &mut b).err(), Some(Unsupported(reason)), "{t:?}");
-    }
-}
-
-/// A constructor that cannot refuse a spread asserts that it is given none.
+/// What the constructors cannot be given, because the lowering, the parser or
+/// the check of an external excludes it, is a defect of the caller.
 #[test]
 #[cfg(debug_assertions)]
-fn a_spread_is_asserted_where_it_cannot_be_refused() {
+fn what_has_no_form_is_a_defect() {
+    const SPREAD: &str = "a spread that is no element or argument";
     let spread = || b(T::Spread(b(v(1))));
     let build = |t: &T, statement: bool| {
         let t = t.clone();
         std::panic::catch_unwind(move || {
             let allocator = Allocator::default();
             let mut b = Builder::new(&allocator);
-            let value = built(&t, &mut b).unwrap();
+            let value = built(&t, &mut b);
             if statement {
                 b.exp(value);
             }
         })
-        .map_err(|panic| panic.downcast_ref::<String>().cloned())
+        .map_err(|panic| {
+            let text = panic.downcast_ref::<&str>().map(|text| text.to_string());
+            text.or_else(|| panic.downcast_ref::<String>().cloned()).expect("a text")
+        })
     };
-    let refused = Err(Some("a spread that is no element or argument".to_string()));
-    for t in [
-        T::Some(spread(), true),
-        T::Some(spread(), false),
-        T::Await(spread()),
-        T::Spread(spread()),
-        T::Flat(spread(), b(v(1))),
-        T::Flat(b(v(1)), spread()),
-        T::Rest(vec!["a"], spread()),
-        T::Length(spread()),
-        T::Seq(b(v(1)), spread()),
-        T::Cond(b(v(1)), b(v(1)), spread()),
-        call(*spread(), vec![*spread()]),
-        T::New(spread(), vec![]),
+    let polymorphic = "a polymorphic variant has a name and at most one value";
+    let segments = "the segments of a template stand around its values";
+    for (t, reason) in [
+        (T::Some(spread(), true), SPREAD),
+        (T::Some(spread(), false), SPREAD),
+        (T::Await(spread()), SPREAD),
+        (T::Spread(spread()), SPREAD),
+        (T::Flat(spread(), b(v(1))), SPREAD),
+        (T::Flat(b(v(1)), spread()), SPREAD),
+        (T::Rest(vec!["a"], spread()), SPREAD),
+        (T::Length(spread()), SPREAD),
+        (T::Seq(b(v(1)), spread()), SPREAD),
+        (T::Cond(b(v(1)), b(v(1)), spread()), SPREAD),
+        (call(*spread(), vec![*spread()]), SPREAD),
+        (T::New(spread(), vec![]), SPREAD),
+        (T::Block(TagInfo::ref_tag(), vec![*spread()]), SPREAD),
+        (T::Object(vec![(K::Name("a"), *spread())]), SPREAD),
+        (T::Template(vec!["a", "b"], vec![*spread()]), SPREAD),
+        (T::Tagged(b(v(0)), vec!["a", "b"], vec![*spread()]), SPREAD),
+        (T::Tagged(spread(), vec!["a"], vec![]), SPREAD),
+        (T::Bin(BinOp::Plus, b(v(1)), spread()), SPREAD),
+        (T::Bin(BinOp::Plus, spread(), b(v(1))), SPREAD),
+        (T::Bin(BinOp::Eq, b(T::Int(1)), b(v(1))), "an assignment to what is neither a name nor a member"),
+        (T::Bin(BinOp::Bnot, b(v(1)), b(v(1))), "an operator of two operands"),
+        (T::Block(TagInfo::poly_var("p"), vec![]), polymorphic),
+        (T::Block(TagInfo::poly_var("p"), vec![v(1), v(2), v(3)]), polymorphic),
+        (T::Template(vec!["a", "b"], vec![]), segments),
+        (T::Tagged(b(v(0)), vec!["a"], vec![v(1)]), segments),
+        (T::Json("{\"a\": }"), "the check of the external parsed this text"),
     ] {
-        assert_eq!(build(&t, false), refused, "{t:?}");
+        let panic = build(&t, false).expect_err("a defect");
+        assert!(panic.contains(reason), "{t:?}: {panic}");
     }
     assert_eq!(build(&spread(), false), Ok(()));
-    assert_eq!(build(&spread(), true), refused);
+    assert_eq!(build(&spread(), true), Err(SPREAD.to_string()));
 }
 
 /// `f()` says whether its one argument was the unit value.
@@ -1446,7 +1373,7 @@ fn a_spread_is_asserted_where_it_cannot_be_refused() {
 fn a_call_remembers_the_unit_argument_it_does_not_print() {
     let allocator = Allocator::default();
     let mut b = Builder::new(&allocator);
-    let mut aux = |args| built(&call(v(0), args), &mut b).unwrap().row.aux;
+    let mut aux = |args| built(&call(v(0), args), &mut b).row.aux;
     assert_eq!(
         [
             aux(vec![UNIT]),
@@ -1466,7 +1393,7 @@ fn a_copy_of_a_literal_without_operands_is_the_literal() {
     ] {
         let allocator = Allocator::default();
         let mut b = Builder::new(&allocator);
-        let value = built(&t, &mut b).unwrap();
+        let value = built(&t, &mut b);
         let copy = b.copy_leaf(&value.expr);
         assert_eq!(copy.row, value.row);
         assert_ne!(copy.expr.node_id(), value.expr.node_id());
@@ -1535,7 +1462,7 @@ fn the_walks_reach_every_operand_of_every_form() {
         for throw in [false, true] {
             let allocator = Allocator::default();
             let mut b = Builder::new(&allocator);
-            let value = built(t, &mut b).unwrap();
+            let value = built(t, &mut b);
             let mut found = 0;
             b.references(&value, |_, r| {
                 found += u32::from(matches!(r, Reference::Var { variable: 8, .. }))
@@ -1569,7 +1496,7 @@ fn the_walks_reach_every_operand_of_every_form() {
                 .iter()
                 .find(|t| format!("{t:?}").contains("Var(3"))
                 .unwrap();
-            let value = built(t, &mut b).unwrap();
+            let value = built(t, &mut b);
             assert!(value.row.has(flag::HAS_GLOBAL), "{t:?}");
             let expected = if throw { b.throw(value) } else { b.exp(value) };
             assert_eq!(text(&mut b, statement), text(&mut b, expected));
@@ -1596,7 +1523,7 @@ fn every_form_inherits_what_the_descents_look_for() {
             let mut b = Builder::new(&allocator);
             for t in made {
                 let holds = format!("{t:?}").contains("Flagged");
-                let row = built(&t, &mut b).unwrap().row;
+                let row = built(&t, &mut b).row;
                 assert_eq!(row.flags & INHERITED, if holds { bit } else { 0 }, "{t:?}");
             }
         }
@@ -1610,13 +1537,13 @@ fn a_substitution_does_not_enter_json() {
     for text in ["/a+/g", "[1, {\"a\": [null, true]}]"] {
         let allocator = Allocator::default();
         let mut b = Builder::new(&allocator);
-        let value = built(&T::Array(vec![v(8), T::Json(text)], 0), &mut b).unwrap();
+        let value = built(&T::Array(vec![v(8), T::Json(text)], 0), &mut b);
         let mut statement = b.exp(value);
         let before = (b.steps, b.nodes());
         assert_eq!(b.substitute(&mut statement, 8, 1, |b| b.reference(1, 0)), 1);
         // The statement, the array, the literal and the reference.
         assert_eq!(b.steps - before.0 - (b.nodes() - before.1) as u64, 4);
-        let value = built(&T::Array(vec![v(1), T::Json(text)], 0), &mut b).unwrap();
+        let value = built(&T::Array(vec![v(1), T::Json(text)], 0), &mut b);
         let direct = b.exp(value);
         assert_eq!(self::text(&mut b, statement), self::text(&mut b, direct));
     }
@@ -1757,15 +1684,15 @@ fn a_substitution_gives_what_a_direct_build_gives() {
                 for throw in [false, true] {
                     let allocator = Allocator::default();
                     let mut b = Builder::new(&allocator);
-                    let value = built(&t, &mut b).unwrap();
+                    let value = built(&t, &mut b);
                     let mut statement = if throw { b.throw(value) } else { b.exp(value) };
                     for _ in 0..uses / each {
                         let replaced =
-                            b.substitute(&mut statement, 8, each, |b| built(&by, b).unwrap());
+                            b.substitute(&mut statement, 8, each, |b| built(&by, b));
                         assert_eq!(replaced, each, "{t:?}");
                     }
                     assert_eq!(b.substitute(&mut statement, 8, 1, |b| b.null()), 0, "{t:?}");
-                    let value = built(&over(by.clone()), &mut b).unwrap();
+                    let value = built(&over(by.clone()), &mut b);
                     let direct = if throw { b.throw(value) } else { b.exp(value) };
                     let (left, right) = (statement.value().unwrap(), direct.value().unwrap());
                     // Of a global, which is not delay safe, only the flags the
@@ -1796,7 +1723,7 @@ fn a_field_left_out_later_gets_a_shape_of_its_own() {
     let mut b = Builder::new(&allocator);
     let tag = || TagInfo::record(fields(&FIELDS), Mutable::Immutable);
     let t = T::Block(tag(), vec![v(7), v(1), v(8), v(2)]);
-    let value = built(&t, &mut b).unwrap();
+    let value = built(&t, &mut b);
     let first = b.shape(value.row);
     let mut statement = b.exp(value);
     assert_eq!(b.substitute(&mut statement, 8, 1, |b| b.undefined(true)), 1);
@@ -1806,7 +1733,7 @@ fn a_field_left_out_later_gets_a_shape_of_its_own() {
     );
     assert_eq!(b.shapes[0], first);
     let t = T::Block(tag(), vec![UNDEFINED, v(1), UNIT, v(2)]);
-    let value = built(&t, &mut b).unwrap();
+    let value = built(&t, &mut b);
     same_nodes(&b, statement.value().unwrap(), &value.expr, u16::MAX, &t);
     let direct = b.exp(value);
     assert_eq!(text(&mut b, statement), text(&mut b, direct));
@@ -1824,7 +1751,7 @@ fn a_substitution_of_every_field_is_linear() {
             let value = b.reference(8, 0);
             b.push(value);
         }
-        let value = b.block_literal(mark, &record_of(n), 0, 0).unwrap();
+        let value = b.block_literal(mark, &record_of(n), 0, 0);
         let mut statement = b.exp(value);
         let before = (b.steps, b.nodes());
         assert_eq!(
@@ -1868,7 +1795,7 @@ fn a_copy_of_a_block_keeps_its_optional_fields() {
     let mark = b.mark();
     let (first, second, third) = (b.reference(8, 0), b.undefined(false), b.int(1));
     [first, second, third].into_iter().for_each(|value| b.push(value));
-    let original = b.block_literal(mark, &record_of(3), 0, 0).unwrap();
+    let original = b.block_literal(mark, &record_of(3), 0, 0);
     let copy = b.copy(&original.expr, &mut Same);
     assert_eq!((copy.row, b.arity(&copy.expr)), (original.row, 3));
     let mut statement = b.exp(copy);
@@ -1909,26 +1836,23 @@ const WIDE: [(&str, usize, usize, Wide); 7] = [
     ("object", 1, 0, |b, n, _| {
         let mark = operands(b, n);
         b.object(mark, (0..n as u32).map(Key::Name), |_| "name", 0)
-            .unwrap()
     }),
     ("block", 1, 0, |b, n, tag| {
         let mark = operands(b, n);
-        b.block_literal(mark, tag, 0, 0).unwrap()
+        b.block_literal(mark, tag, 0, 0)
     }),
     ("constructor", 1, 0, |b, n, _| {
         let mark = operands(b, n);
-        b.block_literal(mark, &TagInfo::Extension, 0, 0).unwrap()
+        b.block_literal(mark, &TagInfo::Extension, 0, 0)
     }),
     ("template", 1, 0, |b, n, _| {
         let mark = operands(b, n);
         b.template(std::iter::repeat_n("text", n + 1), mark, 0)
-            .unwrap()
     }),
     ("tagged", 1, 1, |b, n, _| {
         let tag = b.reference(1, 0);
         let mark = operands(b, n);
         b.tagged(tag, std::iter::repeat_n("text", n + 1), mark, 0)
-            .unwrap()
     }),
     ("record rest", 0, 1, |b, n, _| {
         let value = b.reference(1, 0);
@@ -1978,7 +1902,7 @@ fn the_operands_of_a_wide_block_are_read_by_index() {
     let mut b = Builder::new(&allocator);
     let tag = record_of(1_000);
     let mark = operands(&mut b, 1_000);
-    let value = b.block_literal(mark, &tag, 0, 0).unwrap();
+    let value = b.block_literal(mark, &tag, 0, 0);
     for index in 0..1_000 {
         let left_out = matches!(
             b.operand(&value.expr, index),
@@ -2001,17 +1925,16 @@ const DEEP: [(&str, u64, Level); 9] = [
         let mark = b.mark();
         b.push(value);
         b.object(mark, std::iter::once(Key::Name(0)), |_| "name", 0)
-            .unwrap()
     }),
     ("block", 2, |b, value| {
         let mark = b.mark();
         b.push(value);
-        b.block_literal(mark, &TagInfo::Extension, 0, 0).unwrap()
+        b.block_literal(mark, &TagInfo::Extension, 0, 0)
     }),
     ("template", 2, |b, value| {
         let mark = b.mark();
         b.push(value);
-        b.template(["a", "b"].into_iter(), mark, 0).unwrap()
+        b.template(["a", "b"].into_iter(), mark, 0)
     }),
     ("spread", 3, |b, value| {
         let value = b.spread(value);

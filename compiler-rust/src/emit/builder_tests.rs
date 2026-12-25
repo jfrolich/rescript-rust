@@ -6,6 +6,7 @@
 //! the text `oxc_codegen` prints for the builder's node, and the builder's
 //! facts must be what the legacy predicates compute on the legacy node. No
 //! expected text is written down.
+use super::super::Unsupported;
 use super::*;
 use crate::ident::{Ident, IdentFlags};
 use crate::js_ir::arena::{Expr, ExprKind, FieldPos, JsArena};
@@ -16,7 +17,7 @@ use js_reformat::{ReformatOptions, reformat};
 impl<'a> Builder<'a> {
     /// A function literal without parameters, for a test of its body.
     pub(crate) fn plain(&mut self, header: u32, body: List) -> J<'a> {
-        self.function(header, std::iter::empty(), 0, None, body).unwrap()
+        self.function(header, std::iter::empty(), 0, None, body)
     }
 }
 
@@ -106,14 +107,14 @@ fn built<'a>(t: &T, b: &mut Builder<'a>) -> J<'a> {
         T::Named(name) => b.named(name, false),
         T::Js(name) => b.named(name, true),
         T::Int(i) => b.int(*i),
-        T::Float(f) => b.number(&Number::Float(FloatLit { f: (*f).into() })).unwrap(),
+        T::Float(f) => b.number(&Number::Float(FloatLit { f: (*f).into() })),
         T::Str(s) => b.string(s, 0),
         T::Bool(v) => b.boolean(*v),
         T::Null => b.null(),
         T::Undefined(unit) => b.undefined(*unit),
         T::Bin(op, l, r) => {
             let (l, r) = (built(l, b), built(r, b));
-            b.bin(*op, l, r).unwrap()
+            b.bin(*op, l, r)
         }
         T::Not(e) => {
             let e = built(e, b);
@@ -182,12 +183,11 @@ fn built<'a>(t: &T, b: &mut Builder<'a>) -> J<'a> {
 
 /// `let value = <expr>;` printed by `oxc_codegen` with the emitter's options.
 fn printed<'a>(b: &Builder<'a>, value: Expression<'a>) -> String {
-    use super::super::build::Allocate;
     let ast = &b.ast;
     let binding = BindingIdentifier::new(SPAN, "value", ast);
     let declarator = VariableDeclarator::new(
         SPAN,
-        BindingPattern::BindingIdentifier(ast.alloc(binding)),
+        BindingPattern::BindingIdentifier(oxc_allocator::Box::new_in(binding, ast)),
         None,
         Some(value),
         false,
@@ -196,7 +196,7 @@ fn printed<'a>(b: &Builder<'a>, value: Expression<'a>) -> String {
     let statement = Statement::new_variable_declaration(
         SPAN,
         VariableDeclarationKind::Let,
-        ast.vec1(declarator),
+        ArenaVec::from_array_in([declarator], ast),
         false,
         ast,
     );
@@ -204,10 +204,10 @@ fn printed<'a>(b: &Builder<'a>, value: Expression<'a>) -> String {
         SPAN,
         oxc_span::SourceType::mjs(),
         "",
-        ast.vec(),
+        ArenaVec::new_in(ast),
         None,
-        ast.vec(),
-        ast.vec1(statement),
+        ArenaVec::new_in(ast),
+        ArenaVec::from_array_in([statement], ast),
         ast,
     );
     oxc_codegen::Codegen::new()
@@ -224,6 +224,9 @@ pub(crate) fn mode() -> ReformatOptions {
 fn sealed<'a>(b: &mut Builder<'a>, value: J<'a>) -> Result<Expression<'a>, Unsupported> {
     struct Nameless;
     impl super::super::builder_seal::Unit for Nameless {
+        fn is_one(&self, _: crate::emit::builder_equal::Shared, left: u32, right: u32) -> bool {
+            left == right
+        }
         fn name(&self, _: u32) -> &str {
             "v"
         }
@@ -266,7 +269,7 @@ fn oracle(t: &T) {
     );
     assert_eq!(
         j.row.has(flag::STRICT),
-        crate::lambda::js_exp_make::js_expr_no_side_effects(&a, e),
+        crate::js_ir::build::expression_has_no_side_effects(&a, e),
         "{text}: STRICT"
     );
     let value = sealed(&mut b, j).unwrap();
@@ -369,7 +372,7 @@ fn every_binary_operator_prints_as_the_legacy_printer_prints_it() {
 }
 
 #[test]
-fn the_strict_flag_of_a_division_follows_its_right_operand() {
+fn the_purity_of_a_division_follows_its_right_operand() {
     use BinOp::*;
     for op in [Div, Mod, Pow] {
         for right in [T::Int(0), T::Int(2), T::Float("0."), T::Float("2.5"), n("y")] {
@@ -414,20 +417,12 @@ fn the_two_strict_nullish_tests_of_one_name_print_as_one_loose_test() {
 }
 
 #[test]
-fn two_nullish_tests_of_different_targets_have_no_rule() {
-    let allocator = Allocator::default();
-    let mut b = Builder::new(&allocator);
-    let t = bin(
+fn two_nullish_tests_of_different_targets_stay_two() {
+    oracle(&bin(
         BinOp::Or,
         bin(BinOp::EqEqEq, n("x"), T::Null),
         bin(BinOp::EqEqEq, n("y"), T::Undefined(false)),
-    );
-    let T::Bin(op, l, r) = &t else { unreachable!() };
-    let (l, r) = (built(l, &mut b), built(r, &mut b));
-    let value = b.bin(*op, l, r).unwrap();
-    // The emitter's rule today (`walk::nullish_target`): the whole unit falls
-    // back. The reason must stay the same string.
-    assert_eq!(sealed(&mut b, value).err(), Some(Unsupported("nullish comparison target equality")));
+    ));
 }
 
 #[test]
@@ -674,22 +669,26 @@ fn a_warm_builder_allocates_nothing_outside_the_arena() {
 
 #[test]
 fn a_warm_builder_builds_float_literals_without_allocating() {
-    // Warm: the arena chunk, the table at the capacity of the unit, and the
-    // builder's float text grown by one literal of the longest text.
-    let texts = ["1.5", "0.25", "1_000.125", "3.", "1e21", "-0.5", "007.75", "0."];
-    let literals: Vec<Number> =
-        (0..10_000).map(|i| Number::Float(FloatLit { f: texts[i % texts.len()].into() })).collect();
+    // Warm: the arena chunk, and the tables as a unit of as many other
+    // literals, with a text as long, left them.
+    let literals = |texts: [&str; 8]| -> Vec<Number> {
+        (0..10_000).map(|i| Number::Float(FloatLit { f: texts[i % texts.len()].into() })).collect()
+    };
+    let first = literals(["2.5", "9.", "2_000.375", "0.", "1e22", "-0.75", "4.5", "008.5"]);
+    let literals = literals(["1.5", "0.25", "1_000.125", "3.", "1e21", "-0.5", "007.75", "0."]);
     let allocator = Allocator::with_capacity(64 << 20);
     let mut b = Builder::new(&allocator);
-    b.reserve(10_001, 0);
-    b.number(&Number::Float(FloatLit { f: "1_000.125".into() })).unwrap();
+    for literal in &first {
+        b.number(literal);
+    }
+    b.clear();
     let allocations = allocation_counter::measure(|| {
         for literal in &literals {
-            b.number(literal).unwrap();
+            b.number(literal);
         }
     });
     assert_eq!(allocations.count_total, 0, "{allocations:?}");
-    assert_eq!(b.nodes(), 10_001);
+    assert_eq!(b.nodes(), 10_000);
 }
 
 #[test]
@@ -811,16 +810,16 @@ pub(crate) mod statements {
         b.list(mark)
     }
 
-    /// The name table `oxc_codegen` reads: symbol `i` is named `v<i>`, and
-    /// reference `i` resolves to symbol `i`. This is the mechanism of
+    /// The name table `oxc_codegen` reads: symbol `i` is named `v<i>`, from
+    /// `copies` on as the one `copies` before it, and reference `i` resolves to symbol `i`. This is the mechanism of
     /// "T6 design" (d), built by hand here; the program slice builds it
     /// from the replay's names.
-    fn names(variables: u32) -> oxc_semantic::Scoping {
+    fn names(variables: u32, copies: u32) -> oxc_semantic::Scoping {
         use oxc_syntax::{node::NodeId, reference::{Reference, ReferenceFlags}, scope::ScopeFlags, symbol::SymbolFlags};
         let mut scoping = oxc_semantic::Scoping::default();
         let scope = scoping.add_scope(None, NodeId::DUMMY, ScopeFlags::Top);
         for index in 0..variables {
-            let name = format!("v{index}");
+            let name = format!("v{}", index % copies);
             let symbol = scoping.create_symbol(
                 SPAN,
                 oxc_ast::ast::Ident::from(name.as_str()),
@@ -840,13 +839,18 @@ pub(crate) mod statements {
     }
 
     pub(crate) fn print_program<'a>(b: &Builder<'a>, body: ArenaVec<'a, Statement<'a>>, variables: u32) -> String {
-        use super::super::super::build::Allocate;
+        print_with_copies(b, body, variables, variables.max(1))
+    }
+
+    /// [`print_program`] where variable `copies + i` is a copy of variable `i`
+    /// and prints as it.
+    pub(crate) fn print_with_copies<'a>(b: &Builder<'a>, body: ArenaVec<'a, Statement<'a>>, variables: u32, copies: u32) -> String {
         let ast = &b.ast;
         let program =
-            Program::new(SPAN, oxc_span::SourceType::mjs(), "", ast.vec(), None, ast.vec(), body, ast);
+            Program::new(SPAN, oxc_span::SourceType::mjs(), "", ArenaVec::new_in(ast), None, ArenaVec::new_in(ast), body, ast);
         oxc_codegen::Codegen::new()
             .with_options(super::super::super::program::codegen_options())
-            .with_scoping(Some(names(variables)))
+            .with_scoping(Some(names(variables, copies)))
             .build(&program)
             .code
     }
@@ -1316,7 +1320,7 @@ pub(crate) mod statements {
             b.boolean(true),
             b.string("text", 0),
             b.int(-7),
-            b.number(&float).unwrap(),
+            b.number(&float),
         ];
         for leaf in leaves {
             let before = b.steps;
@@ -1444,7 +1448,7 @@ pub(crate) mod statements {
                     let first = u(b);
                     b.push(first);
                     let (left, right) = (u(b), other(b));
-                    let sum = b.bin(BinOp::Plus, left, right).unwrap();
+                    let sum = b.bin(BinOp::Plus, left, right);
                     b.push(sum);
                     let call = b.call(callee, mark, 0, false);
                     (b.exp(call), 2)
@@ -1485,7 +1489,7 @@ pub(crate) mod statements {
                         let body = {
                             let mark = b.stage_mark();
                             let (left, right) = (u(b), u(b));
-                            let value = b.bin(BinOp::And, left, right).unwrap();
+                            let value = b.bin(BinOp::And, left, right);
                             let statement = b.exp(value);
                             b.stage(statement);
                             b.list(mark)
@@ -1509,7 +1513,7 @@ pub(crate) mod statements {
                     let argument = u(b);
                     b.push(argument);
                     let value = b.new_(callee, mark);
-                    let assignment = b.bin(BinOp::Eq, target, value).unwrap();
+                    let assignment = b.bin(BinOp::Eq, target, value);
                     (b.exp(assignment), 3)
                 }
             }
@@ -1649,7 +1653,7 @@ pub(crate) mod statements {
         b.boolean(false);
         b.string("s", 0);
         b.int(1);
-        let dead = b.number(&float).unwrap();
+        let dead = b.number(&float);
         assert_eq!(b.release(dead, |_| panic!("a number holds nothing")), 1);
         let second = b.reference(2, 0);
         b.push(second);
@@ -1692,7 +1696,7 @@ mod walks {
         let negative = b.int(-1);
         b.push(negative);
         let (left, right) = (b.reference(0, 0), b.reference(2, 0));
-        let sum = b.bin(BinOp::Plus, left, right).unwrap();
+        let sum = b.bin(BinOp::Plus, left, right);
         b.push(sum);
         let call = b.call(callee, mark, 0, false);
         let mut found = Vec::new();
@@ -2110,15 +2114,15 @@ pub(crate) mod replay {
         expression!("in", { let (l, r) = (o.next(b), o.next(b)); b.in_(l, r) });
         expression!("str_append", { let (l, r) = (o.next(b), o.next(b)); b.str_append(l, r) });
         for op in [BinOp::Plus, BinOp::And, BinOp::Or, BinOp::Bor, BinOp::Div, BinOp::EqEqEq] {
-            expression!("bin", { let (l, r) = (o.next(b), o.next(b)); b.bin(op, l, r).unwrap() });
+            expression!("bin", { let (l, r) = (o.next(b), o.next(b)); b.bin(op, l, r) });
         }
         // `0 - x` is written as a negation, and an assignment over a
         // member as an assignment.
-        expression!("negation", { let (l, r) = (b.int(0), o.next(b)); b.bin(BinOp::Minus, l, r).unwrap() });
+        expression!("negation", { let (l, r) = (b.int(0), o.next(b)); b.bin(BinOp::Minus, l, r) });
         expression!("assignment", {
             let (object, r) = (o.next(b), o.next(b));
             let l = b.dot(object, "f", None, false);
-            b.bin(BinOp::Eq, l, r).unwrap()
+            b.bin(BinOp::Eq, l, r)
         });
         expression!("cond", { let (c, x, y) = (o.next(b), o.next(b), o.next(b)); b.cond(c, x, y) });
         expression!("seq", { let (l, r) = (o.next(b), o.next(b)); b.seq(l, r) });
@@ -2438,7 +2442,7 @@ pub(crate) mod replay {
         let (outer, a) = literal(&mut b);
         let (left, right) = (b.reference(1, 0), b.reference(9, var::GLOBAL));
         let right_id = right.expr.node_id().index();
-        let sum = b.bin(BinOp::Plus, left, right).unwrap();
+        let sum = b.bin(BinOp::Plus, left, right);
         let (inner, c) = literal(&mut b);
         let value = call(&mut b, callee, vec![first, outer, sum, inner]);
         let value = b.dot(value, "name", None, false);
@@ -2520,7 +2524,7 @@ pub(crate) mod replay {
             1 => literal(b).0,
             _ => b.reference(8, var::GLOBAL),
         };
-        let sum = b.bin(BinOp::Plus, left, right).unwrap();
+        let sum = b.bin(BinOp::Plus, left, right);
         let value = call(b, callee, vec![first, sum, last]);
         b.exp(value)
     }
@@ -2623,7 +2627,7 @@ pub(crate) mod replay {
         fn build<'a>(b: &mut Builder<'a>) -> (S<'a>, [usize; 3], usize, usize, usize) {
             let callee = b.reference(1, 0);
             let (moved, one, last) = (b.reference(2, 0), b.int(1), b.reference(1, 0));
-            let sum = b.bin(BinOp::Plus, moved, one).unwrap();
+            let sum = b.bin(BinOp::Plus, moved, one);
             let ids = [callee.expr.node_id().index(), sum.expr.node_id().index(), last.expr.node_id().index()];
             let value = call(b, callee, vec![sum, last]);
             let call_id = value.expr.node_id().index();
@@ -2854,8 +2858,8 @@ pub(crate) mod replay {
         let target = b.reference(8, var::GLOBAL);
         let target_id = target.expr.node_id().index();
         let (left, right) = (b.reference(9, var::GLOBAL), b.reference(1, 0));
-        let sum = b.bin(BinOp::Plus, left, right).unwrap();
-        let assignment = b.bin(BinOp::Eq, target, sum).unwrap();
+        let sum = b.bin(BinOp::Plus, left, right);
+        let assignment = b.bin(BinOp::Eq, target, sum);
         assert!(assignment.row.has(flag::HAS_GLOBAL));
         assert_eq!(referenced(&mut b, &assignment), [1, 8, 9]);
         // The assignment, its target, the sum and its two operands.
@@ -2867,7 +2871,7 @@ pub(crate) mod replay {
         assert_eq!(found(&mut b, &statement, flag::HAS_FUN, &[]), (vec![], 0));
         // A local variable written: a reference for the log, no global.
         let (target, value) = (b.reference(2, var::ASSIGNED), b.reference(8, var::GLOBAL));
-        let assignment = b.bin(BinOp::Eq, target, value).unwrap();
+        let assignment = b.bin(BinOp::Eq, target, value);
         assert_eq!(referenced(&mut b, &assignment), [2, 8]);
         let statement = b.exp(assignment);
         // The assignment, its target's row and the value.
@@ -2886,17 +2890,17 @@ pub(crate) mod replay {
         let allocator = Allocator::default();
         let mut b = Builder::new(&allocator);
         let (target, value) = (b.named("name", false), b.reference(1, 0));
-        let assignment = b.bin(BinOp::Eq, target, value).unwrap();
+        let assignment = b.bin(BinOp::Eq, target, value);
         referenced(&mut b, &assignment);
     }
 
     /// `g8 === null || g8 === undefined`, on a reference of row `known`.
     pub(crate) fn nullish<'a>(b: &mut Builder<'a>, variable: u32, known: u8) -> J<'a> {
         let (x, null) = (b.reference(variable, known), b.null());
-        let left = b.bin(BinOp::EqEqEq, x, null).unwrap();
+        let left = b.bin(BinOp::EqEqEq, x, null);
         let (x, undefined) = (b.reference(variable, known), b.undefined(false));
-        let right = b.bin(BinOp::EqEqEq, x, undefined).unwrap();
-        b.bin(BinOp::Or, left, right).unwrap()
+        let right = b.bin(BinOp::EqEqEq, x, undefined);
+        b.bin(BinOp::Or, left, right)
     }
 
     /// `x === null || x === undefined` prints as one test of `x` and is two
@@ -2922,7 +2926,7 @@ pub(crate) mod replay {
         assert_eq!(found(&mut b, &statement, BOTH, &[]), (vec![], 0));
         // A `||` that is no such pair is entered as any node: once each.
         let (left, right) = (b.reference(8, var::GLOBAL), b.reference(9, var::GLOBAL));
-        let either = b.bin(BinOp::Or, left, right).unwrap();
+        let either = b.bin(BinOp::Or, left, right);
         let statement = b.exp(either);
         assert_eq!(found(&mut b, &statement, BOTH, &[]), (vec![Below::Global(8), Below::Global(9)], 3));
     }
@@ -2937,7 +2941,7 @@ pub(crate) mod replay {
         let from = o.next;
         let written = if target { o.next(b) } else { b.reference(1, var::ASSIGNED) };
         let value = o.next(b);
-        let node = b.bin(BinOp::Eq, written, value).unwrap();
+        let node = b.bin(BinOp::Eq, written, value);
         assert!(matches!(&node.expr, Expression::AssignmentExpression(_)));
         made.push(("assignment to an identifier", node.row.flags, (from..o.next).contains(&o.at)));
         let from = o.next;
@@ -2997,7 +3001,7 @@ pub(crate) mod replay {
         let kind_id = kind.expr.node_id().index();
         let not = b.not(kind);
         let not_id = not.expr.node_id().index();
-        let sum = b.bin(BinOp::Plus, not, shallow).unwrap();
+        let sum = b.bin(BinOp::Plus, not, shallow);
         let sum_id = sum.expr.node_id().index();
         let mut statement = b.exp(sum);
         // The reference one level down: the path below `!` is not marked.
@@ -3043,9 +3047,9 @@ pub(crate) mod replay {
         let allocator = Allocator::default();
         let mut b = Builder::new(&allocator);
         b.int(-3);
-        b.number(&Number::BigInt(BigIntLit { positive: false, value: "7".into() })).unwrap();
-        b.number(&Number::Float(FloatLit { f: "-1.5".into() })).unwrap();
-        b.number(&Number::Float(FloatLit { f: "-inf".into() })).unwrap();
+        b.number(&Number::BigInt(BigIntLit { positive: false, value: "7".into() }));
+        b.number(&Number::Float(FloatLit { f: "-1.5".into() }));
+        b.number(&Number::Float(FloatLit { f: "-inf".into() }));
         // `g8[-1] == null`.
         let object = b.reference(8, var::GLOBAL);
         let member = b.dot(object, "-1", None, false);

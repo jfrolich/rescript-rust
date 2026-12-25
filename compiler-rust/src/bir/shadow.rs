@@ -282,10 +282,8 @@ pub fn check_flatten(arena: &LamArena, root: Lam, unit: &str) -> anyhow::Result<
     generator.set_current_stamp(stamp);
     let mut legacy = arena.clone();
     let expected = crate::lambda::lam_pass_deep_flatten::deep_flatten(&mut legacy, root, &generator);
-    if super::l::flatten::identities(&legacy, expected)
-        != super::l::flatten::identities(&exported.arena, exported.root)
-    {
-        anyhow::bail!("{unit}: lambda-flatten identifier mismatch (name, stamp or flags)");
+    if let Some(difference) = super::l::flatten::identity_difference((&legacy, expected), (&exported.arena, exported.root)) {
+        anyhow::bail!("{unit}: lambda-flatten identifier mismatch (name, stamp or flags): {difference}");
     }
     let mut before = Vec::new();
     let mut after = Vec::new();
@@ -349,17 +347,15 @@ pub fn check_exits(arena: &LamArena, root: Lam, unit: &str) -> anyhow::Result<()
     let legacy_counts = crate::lambda::lam_pass_exits::count_helper(&legacy, expected);
     if counts.iter().filter(|&&count| count != 0).count() != legacy_counts.len()
         || legacy_counts.iter().any(|(&label, &count)| {
-            imported.arena.pools.catch_labels.get(&(label as u32))
+            imported.arena.pools.catch_labels.get(&crate::bir::label_in(label))
                 .and_then(|header| counts.get(header.index())) != Some(&count)
         })
     {
         anyhow::bail!("{unit}: lambda-exits ordered count mismatch");
     }
     let expected = crate::lambda::lam_pass_exits::simplify_exits(&mut legacy, expected, &generator);
-    if super::l::flatten::identities(&legacy, expected)
-        != super::l::flatten::identities(&exported.arena, exported.root)
-    {
-        anyhow::bail!("{unit}: lambda-exits identifier mismatch (name, stamp or flags)");
+    if let Some(difference) = super::l::flatten::identity_difference((&legacy, expected), (&exported.arena, exported.root)) {
+        anyhow::bail!("{unit}: lambda-exits identifier mismatch (name, stamp or flags): {difference}");
     }
     let mut before = Vec::new();
     let mut after = Vec::new();
@@ -475,6 +471,14 @@ fn legacy_fact(a: &LamArena, kind: Option<&crate::lambda::lam_stats::IdKind>) ->
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        Some(IdKind::SparseRecord(block)) => {
+            let (_, args, _) = a.as_prim(*block).expect("a sparse record is a block");
+            let elements = args.iter().map(|x| match crate::lambda::lam_pass_collect::element_of_lambda(a, *x) {
+                Element::Na => "na".to_string(),
+                Element::SimpleForm(l) => simple(l),
+            });
+            format!("sparse [{}]", elements.collect::<Vec<_>>().join(", "))
+        }
         Some(IdKind::FunctionId { lambda, arity }) => {
             let kind = match lambda {
                 Some((l, rec)) => match a.node(*l) {
@@ -557,6 +561,15 @@ fn bir_entry(
                 BoxedNullable::Both => "both",
             }
         ),
+        Entry::Sparse { start, tag } => {
+            let crate::lambda::lam_primitive::Primitive::Pmakeblock(tag, _) = &b.primitive(tag).primitive else {
+                unreachable!("a sparse record is a block")
+            };
+            let len = tag.record_fields().map_or(0, |fields| fields.len());
+            let elements: Vec<Elem> = table.elements(start, len as u32).to_vec();
+            let elements = elements.into_iter().map(simple).collect::<Result<Vec<_>, _>>()?;
+            format!("sparse [{}]", elements.join(", "))
+        }
         Entry::Block { start, len } => {
             let elements: Vec<Elem> = table.elements(start, len).to_vec();
             format!(
@@ -608,8 +621,23 @@ fn compare_facts(
 {
     let mut entries = super::l::alias::Table::new(e);
     let mut counts = std::collections::BTreeMap::new();
-    let mut work = vec![root];
-    while let Some(n) = work.pop() {
+    enum Work {
+        Node(super::NodeId),
+        Reach(super::VarId),
+    }
+    // In the order of the program, which `Table::enter_group` needs.
+    let mut work = vec![Work::Node(root)];
+    while let Some(next) = work.pop() {
+        let n = match next {
+            Work::Node(n) => n,
+            Work::Reach(var) => {
+                entries.reach(var);
+                continue;
+            }
+        };
+        if let super::View::LetRec { first, values, .. } = e.bir().view(n) {
+            entries.enter_group(first, values.len());
+        }
         for var in e.bir().binders(n) {
             let ident = idents[var.index()];
             let ours = match bir_fact(e, &mut entries, idents, globals, arities, var) {
@@ -632,7 +660,15 @@ fn compare_facts(
                 *counts.entry("arity").or_default() += 1;
             }
         }
-        work.extend(e.bir().view(n).children());
+        if let super::View::LetRec { first, values, body } = e.bir().view(n) {
+            work.push(Work::Node(body));
+            for (index, &value) in values.iter().enumerate().rev() {
+                work.push(Work::Node(value));
+                work.push(Work::Reach(super::VarId(first.0 + index as u32)));
+            }
+        } else {
+            work.extend(e.bir().view(n).children().into_iter().rev().map(Work::Node));
+        }
     }
     Ok(Ok(counts))
 }
@@ -670,7 +706,7 @@ pub(crate) fn collect_arities(
     let root = imported.root;
     let engine = super::engine::Engine::new(&mut imported.arena);
     arities.collect(&engine, root, &mut |module, field| {
-        external_arity(&globals[module.index()], field)
+        external_arity.read(&globals[module.index()], field)
     });
 }
 
@@ -776,17 +812,12 @@ pub fn check_alias(
     let id_gen = meta.id_gen.clone();
     let mut legacy = arena.clone();
     let flat = crate::lambda::lam_pass_deep_flatten::deep_flatten(&mut legacy, root, &id_gen);
-    crate::lambda::lam_pass_collect::collect_info_with_external_arity(
-        &legacy,
-        &mut meta,
-        flat,
-        external_arity,
-    );
     let cut = crate::lambda::lam_pass_exits::simplify_exits(&mut legacy, flat, &id_gen);
-    crate::lambda::lam_pass_collect::collect_info_with_external_arity(
+    crate::lambda::lam_pass_collect::collect_info(
         &legacy,
         &mut meta,
         cut,
+        crate::lambda::lam_pass_collect::Query::Read,
         external_arity,
     );
     let table = meta.ident_tbl.clone();
@@ -798,8 +829,7 @@ pub fn check_alias(
         external_inline,
     );
 
-    // The Bir side: the rounds before the cut, with a collection for
-    // arities where the legacy pipeline has one.
+    // The Bir side: the rounds before the cut, then a collection for arities.
     mark_exports(&mut imported, &exports);
     let mut arities = super::l::arity::Arities::default();
     let mut stamp = stamp as u32;
@@ -816,8 +846,8 @@ pub fn check_alias(
                 return report(unit, STAGE, Some(reason.0), None);
             }
         }
-        collect_arities(&mut imported, &mut arities, external_arity);
     }
+    collect_arities(&mut imported, &mut arities, external_arity);
     let (stats, facts) = match run_alias(
         &mut imported,
         &exports,
@@ -840,10 +870,8 @@ pub fn check_alias(
         Ok(exported) => exported,
         Err(reason) => return report(unit, STAGE, Some(reason.0), None),
     };
-    if super::l::flatten::identities(&legacy, expected)
-        != super::l::flatten::identities(&exported.arena, exported.root)
-    {
-        anyhow::bail!("{unit}: {STAGE} identifier mismatch (name, stamp or flags)");
+    if let Some(difference) = super::l::flatten::identity_difference((&legacy, expected), (&exported.arena, exported.root)) {
+        anyhow::bail!("{unit}: {STAGE} identifier mismatch (name, stamp or flags): {difference}");
     }
     let mut before = Vec::new();
     let mut after = Vec::new();
@@ -899,6 +927,73 @@ mod tests {
             assert_eq!(actual, expected);
         }
     }
+
+    /// compiler/core/js_output.ml:131-137 opens the block of a guard after a
+    /// value: its last `throw` then ends the branch, which needs no `else`.
+    #[test]
+    fn an_unused_value_before_a_guard_does_not_hide_its_end() {
+        let source = "external throw: exn => 'a = \"%raise\"\n\
+            exception A\nlet f = (g, p, q) => {\n\
+            if p {g(1); if q {throw(A)} else {g(2); throw(A)}} else {g(3)}\n\
+            g(4)}";
+        for backend in [BackendMode::Legacy, BackendMode::Check] {
+            let options = crate::driver::CompilerOptions { backend, ..Default::default() };
+            let output =
+                crate::driver::compile_source_to_js_with_options(source, "Guard.res", &options)
+                    .unwrap();
+            assert!(output.contains("\n  g(3);\n  g(4);\n") && !output.contains("else"), "{output}");
+        }
+    }
+
+    /// A switch of which nothing is left is the empty block of `S.if_`
+    /// (compiler/core/js_stmt_make.ml:256-260), and joins what stands before
+    /// it as that does (js_output.ml:117-138).
+    #[test]
+    fn an_unused_value_before_an_empty_switch_follows_append_output() {
+        const SWITCH: &str = "switch k {| A(_) => a | B(_) => c | C => a | D => c}";
+        for (unused, in_comma) in [
+            ("{let _ = g(); SWITCH}", false),
+            ("{let _ = g(); let _ = -a; SWITCH}", true),
+            ("{let _ = g(); let _ = q ? a : c; SWITCH}", true),
+            ("{let _ = g(); let _ = {let _ = -a; SWITCH}; c}", true),
+            ("{let _ = {let _ = SWITCH; c}; g()}", true),
+        ] {
+            let source = format!(
+                "type k = A(int) | B(int) | C | D\n\
+                 external neg: int => int = \"%negint\"\n\
+                 @val external g: unit => int = \"g\"\n\
+                 @val external h: int => unit = \"h\"\n\
+                 let f = (a: int, c: int, q, k) => h({{let _ = {}; 1}})",
+                unused.replace("SWITCH", SWITCH).replace("-a", "neg(a)")
+            );
+            let expected = if in_comma { "  h((g(), 1));\n" } else { "  g();\n  h(1);\n" };
+            for backend in [BackendMode::Legacy, BackendMode::Check] {
+                let options = crate::driver::CompilerOptions { backend, ..Default::default() };
+                let output =
+                    crate::driver::compile_source_to_js_with_options(&source, "Switch.res", &options)
+                        .unwrap();
+                assert!(output.contains(expected), "{unused}\n{output}");
+            }
+        }
+    }
+
+    /// compiler/core/lam_compile_env.ml:65-95 and 146-153: the module of an
+    /// external is imported also when its value is dropped, and has a name in
+    /// scope. Check mode compares the names of the lowering.
+    #[test]
+    fn an_unused_external_value_still_imports_its_module() {
+        let source = "@module(\"ext\") external ev: int = \"ev\"\n\
+            let f = () => {let _ = ev; 1}\n\
+            let g = \\\"Ext\" => \\\"Ext\"\n\
+            let \\\"Ext\" = 2";
+        for backend in [BackendMode::Legacy, BackendMode::Check] {
+            let options = crate::driver::CompilerOptions { backend, ..Default::default() };
+            let output =
+                crate::driver::compile_source_to_js_with_options(source, "Unused.res", &options)
+                    .unwrap();
+            assert!(output.contains("\"ext\"") && output.contains("let Ext$1 = 2"), "{output}");
+        }
+    }
 }
 
 /// Failure classification is preserved through the compiler's infallible IR API.
@@ -908,7 +1003,7 @@ pub(crate) enum LowerFailure {
     Error(anyhow::Error),
 }
 
-/// Captures the same program points on both sides of the shared legacy tail.
+/// The final programs of the two backends.
 pub(crate) enum LowerCheck {
     Failed(LowerFailure),
     Supported(Box<LowerPair>),
@@ -916,8 +1011,11 @@ pub(crate) enum LowerCheck {
 
 pub(crate) struct LowerPair {
     pub stats: super::lower::SwitchStats,
-    pub before: [crate::js_ir::arena::JsDepsProgram; 2],
-    pub after: [crate::js_ir::arena::JsDepsProgram; 2],
+    /// The program that is printed: of the backend in use, and of the new
+    /// lowering, which no pass has touched.
+    pub programs: [crate::js_ir::arena::JsDepsProgram; 2],
+    /// The modules asked for, each once, in order.
+    pub asked: [Vec<crate::js_ir::ModuleId>; 2],
     pub locations: Option<std::sync::Arc<crate::lambda::LamLocTable>>,
 }
 
@@ -929,8 +1027,7 @@ pub(crate) struct NameInput {
     pub idents: Vec<crate::ident::Ident>,
     pub modules: Vec<crate::ident::Ident>,
     pub free: crate::emit::FreeLists,
-    /// The program's imports as the replay named them: the module list of
-    /// the lowering's program.
+    /// The module list of the lowering's program (`lower::State::modules`).
     pub imports: Vec<crate::js_ir::ModuleId>,
 }
 
@@ -943,7 +1040,8 @@ pub(crate) struct LowerCandidate {
     /// original identifiers whose names they reserve.
     pub exports: Vec<crate::ident::Ident>,
     pub reservations: Vec<crate::ident::Ident>,
-    pub dynamic_imports: Vec<crate::js_ir::ModuleId>,
+    /// The modules something asked for (`lower::Lowered::asked_modules`).
+    pub asked_modules: Vec<crate::js_ir::ModuleId>,
     pub stats: super::lower::SwitchStats,
     /// Step A's decision per declaration, with the identifier it prints as.
     pub decisions: Vec<(crate::ident::Ident, super::lower::scope::Decision)>,
@@ -1004,7 +1102,7 @@ pub(crate) fn compare_decisions(
 pub(crate) fn prepare_lower(
     arena: &LamArena,
     root: Lam,
-    options: super::lower::Options<'_>,
+    mut options: super::lower::Options<'_>,
 ) -> Result<LowerCandidate, LowerFailure> {
     use super::lower::Options;
     let (input, catch_only) = super::bridge::import_for_lowering(arena, root);
@@ -1012,7 +1110,14 @@ pub(crate) fn prepare_lower(
         "shared Lambda subtree with binder" | "shared Lambda expansion" => LowerFailure::Unsupported(reason, catch_only),
         _ => LowerFailure::Error(anyhow::anyhow!("lower input import: {reason}")),
     })?;
-    let lowered = super::lower::lower_with(input, Options { keep_unsealed: true, ..options }).map_err(|reason| LowerFailure::Unsupported(reason, false))?;
+    let lowered = super::lower::lower_with(
+        input,
+        Options {
+            keep_unsealed: true,
+            ..options.reborrow()
+        },
+    )
+    .map_err(|reason| LowerFailure::Unsupported(reason, false))?;
     lowered
         .program
         .arena
@@ -1051,13 +1156,15 @@ pub(crate) fn prepare_lower(
         .expect("check mode keeps the unsealed unit")
         .map_err(|error| LowerFailure::Error(anyhow::anyhow!("lower export before the seal: {error}")))?;
     let bir = &lowered.program.arena;
+    let modules_of = |list: &[super::ImportId]| -> Vec<_> { list.iter().map(|import| bir.pools.j_modules[import.index()].clone()).collect() };
+    let asked_modules = modules_of(&lowered.asked_modules);
     let names = NameInput {
         idents: (0..bir.vars.len())
             .map(|var| lowered.program.idents[bir.vars.j_origin[var].index()])
             .collect(),
         modules: bir.pools.j_modules.iter().map(|module| module.id).collect(),
         free: super::lower::names::free_lists(bir, &lowered.program.idents),
-        imports: lowered.name_imports.iter().map(|import| bir.pools.j_modules[import.index()].clone()).collect(),
+        imports: modules_of(&lowered.modules),
         // The variables' names are in the arena's column.
         printed: crate::emit::Printed { names: bir.vars.printed.clone(), ..lowered.printed },
     };
@@ -1069,7 +1176,7 @@ pub(crate) fn prepare_lower(
         block: exported.program.block,
         exports: lowered.coerced.exports,
         reservations: lowered.coerced.reservations,
-        dynamic_imports: lowered.dynamic_imports,
+        asked_modules,
         stats,
         names,
     })
@@ -1086,34 +1193,75 @@ pub(crate) fn check_lower(check: LowerCheck, unit: &str, jsx_preserve: bool) -> 
             Err(anyhow::anyhow!("{unit}: lower: {error:#}"))
         }
         LowerCheck::Supported(pair) => {
-            let LowerPair { before, after, locations, stats } = *pair;
-            for (text, pair) in [("lower", before), ("lower+passes", after)] {
-                let print = |p| {
-                    crate::js_ir::print_deps_program_with_directives_and_options(
-                        p,
-                        None,
-                        &[],
-                        false,
-                        jsx_preserve,
-                        false,
-                    )
-                };
-                compare_lower_text(unit, text, &print(&pair[0]), &print(&pair[1]))?;
-                if let Some(locations) = &locations {
-                    let mapped = |p| crate::js_ir::print_deps_program_with_source_map(
-                        p, None, &[], false, jsx_preserve, false,
-                        std::path::Path::new("lower.js"), std::path::Path::new(unit),
-                        crate::js_ir::source_map::SourceMapMode::Hidden, false, "", locations.clone()
-                    );
-                    let (left_text, left_map) = mapped(&pair[0]);
-                    let (right_text, right_map) = mapped(&pair[1]);
-                    compare_lower_text(unit, text, &left_text, &right_text)?;
-                    compare_lower_text(unit, &format!("{text} mappings"), &left_map.unwrap_or_default(), &right_map.unwrap_or_default())?;
-                }
+            let LowerPair { programs: pair, asked, locations, stats } = *pair;
+            compare_modules(unit, "modules asked for", &asked[0], &asked[1])?;
+            compare_modules(unit, "imports", &pair[0].modules, &pair[1].modules)?;
+            let text = "lower";
+            let print = |p| {
+                crate::js_ir::print_deps_program_with_directives_and_options(
+                    p,
+                    None,
+                    &[],
+                    false,
+                    jsx_preserve,
+                    false,
+                )
+            };
+            compare_lower_text(unit, text, &print(&pair[0]), &print(&pair[1]))?;
+            if let Some(locations) = &locations {
+                let mapped = |p| crate::js_ir::print_deps_program_with_source_map(
+                    p, None, &[], false, jsx_preserve, false,
+                    std::path::Path::new("lower.js"), std::path::Path::new(unit),
+                    crate::js_ir::source_map::SourceMapMode::Hidden, false, "", locations.clone()
+                );
+                let (left_text, left_map) = mapped(&pair[0]);
+                let (right_text, right_map) = mapped(&pair[1]);
+                compare_lower_text(unit, text, &left_text, &right_text)?;
+                compare_lower_text(unit, &format!("{text} mappings"), &left_map.unwrap_or_default(), &right_map.unwrap_or_default())?;
             }
             write_report(unit, "lower", None, None, None, false, Some(stats))
         }
     }
+}
+
+/// The texts are printed without a resolver, which leaves the imports out, so
+/// the lists are compared: name, kind, static or dynamic, and order. An
+/// external module has an identifier of its own on each side. Cost: one step
+/// per module.
+fn compare_modules(
+    unit: &str,
+    what: &str,
+    expected: &[crate::js_ir::ModuleId],
+    actual: &[crate::js_ir::ModuleId],
+) -> anyhow::Result<()> {
+    let show = |modules: &[crate::js_ir::ModuleId]| -> Vec<String> {
+        modules
+            .iter()
+            .map(|module| {
+                let how = if module.dynamic_import { "dynamic" } else { "static" };
+                format!("{how} {} {:?}", module.id.name(), module.kind)
+            })
+            .collect()
+    };
+    let (expected, actual) = (show(expected), show(actual));
+    anyhow::ensure!(
+        expected == actual,
+        "{unit}: lower {what} mismatch: expected {expected:?}, got {actual:?}"
+    );
+    Ok(())
+}
+
+/// The first entry of each module, as `Lam_compile_env.cached_tbl` keeps it.
+/// Cost: one search per entry.
+pub(crate) fn first_entries(log: &[crate::js_ir::ModuleId]) -> Vec<crate::js_ir::ModuleId> {
+    let mut seen = std::collections::HashSet::new();
+    log.iter()
+        .filter(|module| {
+            let ml = matches!(module.kind, crate::js_ir::Kind::Ml).then(|| module.id.name());
+            seen.insert((ml, &module.kind))
+        })
+        .cloned()
+        .collect()
 }
 
 fn compare_lower_text(unit: &str, text: &str, expected: &str, actual: &str) -> anyhow::Result<()> {
@@ -1138,7 +1286,7 @@ mod lower_tests {
     use super::*;
     #[test]
     fn both_text_mismatches_are_errors_with_first_line() {
-        for text in ["lower", "lower+passes"] {
+        for text in ["lower", "lower mappings"] {
             let error = compare_lower_text("Example.res", text, "same\nold\n", "same\nnew\n")
                 .unwrap_err()
                 .to_string();
@@ -1147,7 +1295,7 @@ mod lower_tests {
         assert!(compare_lower_text("Example.res", "lower", "same\n", "same").is_err());
     }
     #[test]
-    fn supported_gate_checks_both_program_points() {
+    fn the_supported_gate_compares_the_programs() {
         use crate::js_ir::arena::{JsArena, JsDepsProgram, JsProgram, StmtKind};
         let empty = JsDepsProgram {
             program: JsProgram::new_in(vec![], vec![], JsArena::new()),
@@ -1156,18 +1304,29 @@ mod lower_tests {
         let mut changed = empty.clone();
         let statement = changed.program.arena.stmt(StmtKind::Debugger);
         changed.program.block.push(statement);
-        for after_changed in [false, true] {
-            let same = [empty.clone(), empty.clone()];
-            let different = [empty.clone(), changed.clone()];
-            let check = if after_changed {
-                LowerCheck::Supported(Box::new(LowerPair { before: same, after: different, locations: None, stats: Default::default() }))
-            } else {
-                LowerCheck::Supported(Box::new(LowerPair { before: different, after: same, locations: None, stats: Default::default() }))
-            };
-            let text = if after_changed { "lower+passes" } else { "lower" };
-            let error = check_lower(check, "Gate.res", false).unwrap_err().to_string();
-            assert!(error.contains(&format!("Gate.res: {text} mismatch at line")));
+        let pair = LowerPair { programs: [empty, changed], asked: Default::default(), locations: None, stats: Default::default() };
+        let error = check_lower(LowerCheck::Supported(Box::new(pair)), "Gate.res", false).unwrap_err().to_string();
+        assert!(error.contains("Gate.res: lower mismatch at line"));
+    }
+    #[test]
+    fn a_difference_in_the_modules_is_an_error() {
+        use crate::js_ir::{Kind, ModuleId};
+        let module = |name: &str, dynamic_import| ModuleId {
+            id: crate::ident::Ident::create_persistent(name), kind: Kind::Ml, dynamic_import,
+        };
+        let both = [module("A", false), module("B", true)];
+        assert!(compare_modules("U", "imports", &both, &both).is_ok());
+        for other in [
+            vec![module("A", false)],
+            vec![module("A", true), module("B", true)],
+            vec![module("B", true), module("A", false)],
+            vec![module("A", false), module("C", true)],
+        ] {
+            assert!(compare_modules("U", "imports", &both, &other).is_err());
         }
+        let log = [module("A", true), module("B", false), module("A", false), module("A", true)];
+        let first: Vec<_> = first_entries(&log).iter().map(|m| (m.id.name().to_owned(), m.dynamic_import)).collect();
+        assert_eq!(first, [("A".to_owned(), true), ("B".to_owned(), false)]);
     }
     #[test]
     fn shared_binder_is_the_explicit_bridge_fallback() {

@@ -21,7 +21,6 @@ use super::flatten::{hit_with_work, pure, pure_with_work, refine};
 use crate::bir::bridge::Unsupported;
 use crate::bir::engine::{Engine, OpMask};
 use crate::bir::*;
-use crate::lambda::LamLoc;
 use crate::lambda::lam_compat::FieldDbgInfo;
 use crate::lambda::lam_primitive::Primitive;
 use smallvec::SmallVec;
@@ -36,8 +35,6 @@ enum Sub {
     Keep,
     Var(VarId),
     Const(ConstId),
-    /// `Pidentity(var)`: a nullable conversion stays boxed.
-    Identity(VarId),
     /// The argument itself, moved to the parameter's one use.
     Node(NodeId),
     /// A moved argument that was used.
@@ -736,10 +733,11 @@ fn destruct_pattern(e: &Engine<'_>, params: VarSpan, body: NodeId, args: &[NodeI
             else_,
         } => match constant_arg(condition) {
             Some(c) => {
-                let branch = if super::norm::eval_as_bool(b, c) {
-                    then_
-                } else {
-                    else_
+                // An `if` that stays is as big as the body, which is too big.
+                let branch = match super::norm::eval_as_bool(b, c) {
+                    Some(true) => then_,
+                    Some(false) => else_,
+                    None => return false,
                 };
                 size_upto(b, branch, SMALL_INLINE_SIZE) < SMALL_INLINE_SIZE
             }
@@ -826,21 +824,6 @@ fn copy(
                                 Sub::Keep => e.node(View::Var { var }, 0, weight),
                                 Sub::Var(var) => e.node(View::Var { var }, 0, weight),
                                 Sub::Const(value) => e.node(View::Const { value }, 0, weight),
-                                Sub::Identity(var) => {
-                                    let v = e.node(View::Var { var }, 0, weight);
-                                    let primitive =
-                                        e.intern_prim(Primitive::Pidentity, LamLoc::NONE);
-                                    let boxed = e.node(
-                                        View::Prim {
-                                            args: &[v],
-                                            primitive,
-                                        },
-                                        0,
-                                        weight,
-                                    );
-                                    e.normalise(boxed);
-                                    boxed
-                                }
                                 Sub::Node(arg) => {
                                     scratch.set(var, Sub::Taken);
                                     arg
@@ -1194,36 +1177,8 @@ pub(crate) fn reduce(
                         continue;
                     }
                     let fresh = e.rename_var(param);
-                    // `is_boxed_optional_binding` (lam_beta_reduce.rs:468-473).
-                    let boxed = matches!(e.bir().view(arg), View::Prim { primitive, .. }
-                    if matches!(e.bir().primitive(primitive).primitive,
-                        Primitive::PnullToOpt | Primitive::PnullUndefinedToOpt));
-                    // A module without statistics takes the same road as any
-                    // other argument (lam_beta_reduce.rs:411-416 and 417-446).
-                    let binding = if boxed && (op != Op::Global) {
-                        let primitive = e.intern_prim(Primitive::Pidentity, LamLoc::NONE);
-                        let wrapped = e.node(
-                            View::Prim {
-                                args: &[arg],
-                                primitive,
-                            },
-                            0,
-                            weight,
-                        );
-                        e.normalise(wrapped);
-                        wrapped
-                    } else {
-                        arg
-                    };
-                    rest.push((fresh, binding));
-                    scratch.set(
-                        param,
-                        if boxed {
-                            Sub::Identity(fresh)
-                        } else {
-                            Sub::Var(fresh)
-                        },
-                    );
+                    rest.push((fresh, arg));
+                    scratch.set(param, Sub::Var(fresh));
                 }
             }
         }
@@ -1687,6 +1642,7 @@ mod tests {
 #[cfg(test)]
 mod storage_tests {
     use super::*;
+    use crate::lambda::LamLoc;
     #[test]
     fn rejected_wide_simple_plans_and_motion_walks_reuse_storage() {
         assert_eq!(std::mem::size_of::<CopyWork>(), 12);

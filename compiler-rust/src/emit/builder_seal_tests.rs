@@ -501,7 +501,7 @@ fn random_units_print_as_the_legacy_printer_writes_them() {
         let Random { a, preserve: jsx_preserve, .. } = random;
         let program = JsDepsProgram { program: JsProgram::new_in(statements, vec![], a), modules: vec![], side_effect: None };
         let options = FileOptions { debug: false, jsx_preserve, header: false };
-        let (text, _) = built(&program, &resolver, &[], options, None).unwrap();
+        let text = built(&program, &resolver, options);
         let legacy_text = legacy_text(&program, &resolver, &[], options);
         let (written, legacy) = (lines(&text), lines(&legacy_text));
         compared += 1;
@@ -557,6 +557,9 @@ impl Unit for Names {
     }
     fn is_cons(&self, _: u32) -> bool {
         false
+    }
+    fn is_one(&self, _: crate::emit::builder_equal::Shared, left: u32, right: u32) -> bool {
+        left == right
     }
 }
 
@@ -618,7 +621,7 @@ fn let_<'a>(b: &mut Builder<'a>, n: u32, value: J<'a>) -> S<'a> {
 fn function<'a>(b: &mut Builder<'a>, parameters: std::ops::Range<u32>, form: u8, body: impl IntoIterator<Item = S<'a>>) -> J<'a> {
     let body = list(b, body);
     let header = b.literals.len() as u32;
-    b.function(header, parameters, form, None, body).unwrap()
+    b.function(header, parameters, form, None, body)
 }
 
 /// `let v9 = <a function over body>;`: the last statement of `body` is at the
@@ -640,7 +643,7 @@ fn seal<'a>(b: &mut Builder<'a>, statements: impl IntoIterator<Item = S<'a>>) ->
 fn seal_with<'a>(b: &mut Builder<'a>, statements: impl IntoIterator<Item = S<'a>>, names: &Names) -> String {
     let statements = list(b, statements);
     let sealed = b.seal(statements, names).unwrap();
-    let (text, _) = b.print(sealed, &File::default(), names.0.iter().map(String::as_str), None).unwrap();
+    let (text, _) = b.print(sealed, &File::default(), names.0.iter().map(String::as_str), None, None).unwrap();
     text.trim_end().trim_end_matches("/* No side effect */").trim().split('\n').map(str::trim).collect::<Vec<_>>().join(" ")
 }
 
@@ -664,11 +667,11 @@ fn an_expression_statement_that_says_nothing_is_not_printed() {
         (|b| b.named("name", true), ""),
         (|b| b.qualified(3, &crate::js_ir::op::Kind::Ml, Some("make"), 5), ""),
         (|b| b.string("text", 0), ""),
-        (|b| b.json("[1]", 0).unwrap(), ""),
+        (|b| b.json("[1]", 0), ""),
         (
             |b| {
                 let mark = b.mark();
-                b.template(std::iter::once("text"), mark, 0).unwrap()
+                b.template(std::iter::once("text"), mark, 0)
             },
             "",
         ),
@@ -712,8 +715,9 @@ fn a_dead_declaration_is_its_value_when_that_has_an_effect() {
             [run(b, 1), b.declare(6, IMPURE_DEAD, Some(raw)), run(b, 2)]
         });
     }
-    // One that is read stays, without a value when that is `undefined`.
-    prints("let v5; let v6 = 7;", |b, when| {
+    // One that is read stays, with its value: `undefined` is dropped where the
+    // lowering builds the declaration (js_stmt_make.ml:67), not here.
+    prints("let v5 = undefined; let v6 = 7;", |b, when| {
         [when.over(b, |b| b.undefined(false), |b, value| let_(b, 5, value)), when.over(b, |b| b.int(7), |b, value| let_(b, 6, value))]
     });
 }
@@ -902,7 +906,7 @@ fn an_else_is_omitted_an_if_or_a_block() {
 }
 
 /// `js_dump.ml:1603`: OCaml prints `[s; return undefined]` as `s` that is not
-/// the last statement. Today's emitter takes `s` for the last, `walk::function_body`.
+/// the last statement.
 #[test]
 fn the_statement_before_a_dropped_return_is_not_the_last() {
     prints("function v9() { if (v5) { v1(); } else { return; } }", |b, _| {
@@ -952,7 +956,7 @@ fn a_function_that_only_calls_another_is_that_one() {
         let body = b.return_(value);
         let body = list(b, [body]);
         let header = b.literals.len() as u32;
-        b.function(header, 1..3, form, directive, body).unwrap()
+        b.function(header, 1..3, form, directive, body)
     }
     let callees: [(Value, &str); 6] = [
         (|b| b.reference(5, 0), "let v9 = v5;"),
@@ -1061,7 +1065,7 @@ fn the_body_of_an_arrow_is_a_value_nothing_or_a_block() {
         let mark = b.mark();
         let value = b.int(7);
         b.push(value);
-        b.object(mark, [Key::Name(0)].into_iter(), |_| "a", 0).unwrap()
+        b.object(mark, [Key::Name(0)].into_iter(), |_| "a", 0)
     };
     let values: [(Value, &str); 4] =
         [(|b| b.int(7), "7"), (object, "({ a: 7 })"), (|b| b.undefined(false), "{}"), (|b| function(b, 0..0, 0, []), "(() => {})")];
@@ -1091,7 +1095,7 @@ fn the_body_of_an_arrow_is_a_value_nothing_or_a_block() {
             let value = if nothing { b.undefined(false) } else { b.int(7) };
             let body = b.return_(value);
             let body = list(b, [body]);
-            let literal = b.function(0, 0..0, 0, Some("'use x'"), body).unwrap();
+            let literal = b.function(0, 0..0, 0, Some("'use x'"), body);
             [call_of(b, literal)]
         });
     }
@@ -1100,7 +1104,7 @@ fn the_body_of_an_arrow_is_a_value_nothing_or_a_block() {
         let value = b.int(7);
         let body = b.return_(value);
         let body = list(b, [body]);
-        let literal = b.function(0, 0..0, 0, Some("\"use strict\""), body).unwrap();
+        let literal = b.function(0, 0..0, 0, Some("\"use strict\""), body);
         [call_of(b, literal)]
     });
 }
@@ -1125,7 +1129,7 @@ fn bare_directive<'a>(b: &mut Builder<'a>) -> J<'a> {
     let body = b.return_(value);
     let body = list(b, [body]);
     let header = b.literals.len() as u32;
-    b.function(header, 0..0, 0, Some("use strict"), body).unwrap()
+    b.function(header, 0..0, 0, Some("use strict"), body)
 }
 
 /// `js_dump.ml:1254`: a function that is a statement stands in parentheses; not
@@ -1170,15 +1174,15 @@ fn a_function_that_is_a_statement_stands_in_parentheses() {
 fn zero_minus_a_value_is_its_negation() {
     let zeros: [(Value, &str); 4] = [
         (|b| b.int(0), "- v5();"),
-        (|b| b.number(&Number::float("0.")).unwrap(), "- v5();"),
-        (|b| b.number(&Number::float("0.0")).unwrap(), "0 - v5();"),
+        (|b| b.number(&Number::float("0.")), "- v5();"),
+        (|b| b.number(&Number::float("0.0")), "0 - v5();"),
         (|b| b.int(1), "1 - v5();"),
     ];
     for (zero, text) in zeros {
         prints(&text.replace("- v5();", if text.starts_with('-') { "-v5();" } else { "- v5();" }), |b, when| {
             [when.over(b, zero, |b, zero| {
                 let value = call(b, 5);
-                let value = b.bin(BinOp::Minus, zero, value).unwrap();
+                let value = b.bin(BinOp::Minus, zero, value);
                 b.exp(value)
             })]
         });
@@ -1186,11 +1190,11 @@ fn zero_minus_a_value_is_its_negation() {
     prints("-(v1() + v2());", |b, when| {
         let sum: Value = |b| {
             let (l, r) = (call(b, 1), call(b, 2));
-            b.bin(BinOp::Plus, l, r).unwrap()
+            b.bin(BinOp::Plus, l, r)
         };
         [when.over(b, sum, |b, sum| {
             let zero = b.int(0);
-            let value = b.bin(BinOp::Minus, zero, sum).unwrap();
+            let value = b.bin(BinOp::Minus, zero, sum);
             b.exp(value)
         })]
     });
@@ -1200,7 +1204,7 @@ fn zero_minus_a_value_is_its_negation() {
             |b| b.int(0),
             |b, zero| {
                 let value = call(b, 5);
-                let value = b.bin(BinOp::Minus, value, zero).unwrap();
+                let value = b.bin(BinOp::Minus, value, zero);
                 b.exp(value)
             },
         )]
@@ -1214,7 +1218,7 @@ fn zero_minus_a_value_is_its_negation() {
 fn a_power_and_a_prefix_operator_stand_apart() {
     fn power<'a>(b: &mut Builder<'a>, left: J<'a>) -> J<'a> {
         let two = call(b, 2);
-        b.bin(BinOp::Pow, left, two).unwrap()
+        b.bin(BinOp::Pow, left, two)
     }
     let one: Value = |b| {
         let left = call(b, 1);
@@ -1228,8 +1232,8 @@ fn a_power_and_a_prefix_operator_stand_apart() {
         (|b, x| b.await_(x), "await (v1() ** v2());"),
         (
             |b, x| {
-                let zero = b.number(&Number::float("0.")).unwrap();
-                b.bin(BinOp::Minus, zero, x).unwrap()
+                let zero = b.number(&Number::float("0."));
+                b.bin(BinOp::Minus, zero, x)
             },
             "-(v1() ** v2());",
         ),
@@ -1281,11 +1285,11 @@ fn a_power_and_a_prefix_operator_stand_apart() {
             "(delete v1()) ** v2();",
         ),
         (|b| b.int(-2), "(-2) ** v2();"),
-        (|b| b.number(&Number::float("-2.5")).unwrap(), "(-2.5) ** v2();"),
+        (|b| b.number(&Number::float("-2.5")), "(-2.5) ** v2();"),
         (
             |b| {
                 let (zero, x) = (b.int(0), call(b, 1));
-                b.bin(BinOp::Minus, zero, x).unwrap()
+                b.bin(BinOp::Minus, zero, x)
             },
             "(-v1()) ** v2();",
         ),
@@ -1306,7 +1310,7 @@ fn a_power_and_a_prefix_operator_stand_apart() {
             |b| b.int(0),
             |b, zero| {
                 let x = call(b, 1);
-                let value = b.bin(BinOp::Minus, zero, x).unwrap();
+                let value = b.bin(BinOp::Minus, zero, x);
                 let value = power(b, value);
                 b.exp(value)
             },
@@ -1319,7 +1323,7 @@ fn a_power_and_a_prefix_operator_stand_apart() {
         };
         [when.over(b, right, |b, right| {
             let left = call(b, 1);
-            let value = b.bin(BinOp::Pow, left, right).unwrap();
+            let value = b.bin(BinOp::Pow, left, right);
             b.exp(value)
         })]
     });
@@ -1337,7 +1341,7 @@ fn call_operator<'a>(b: &mut Builder<'a>, value: J<'a>) -> J<'a> {
 #[test]
 fn two_strict_tests_of_a_name_are_one_loose_test() {
     fn test<'a>(b: &mut Builder<'a>, left: J<'a>, right: J<'a>) -> J<'a> {
-        b.bin(BinOp::EqEqEq, left, right).unwrap()
+        b.bin(BinOp::EqEqEq, left, right)
     }
     let is_null: Value = |b| {
         let (x, null) = (b.reference(5, 0), b.null());
@@ -1355,7 +1359,7 @@ fn two_strict_tests_of_a_name_are_one_loose_test() {
             |b, x| {
                 let null = b.null();
                 let (left, right) = (test(b, x, null), is_undefined(b));
-                let value = b.bin(BinOp::Or, left, right).unwrap();
+                let value = b.bin(BinOp::Or, left, right);
                 b.exp(value)
             },
         )]
@@ -1367,7 +1371,7 @@ fn two_strict_tests_of_a_name_are_one_loose_test() {
             |b, null| {
                 let x = b.reference(5, 0);
                 let (right, left) = (test(b, x, null), is_undefined(b));
-                let value = b.bin(BinOp::Or, left, right).unwrap();
+                let value = b.bin(BinOp::Or, left, right);
                 b.exp(value)
             },
         )]
@@ -1375,14 +1379,14 @@ fn two_strict_tests_of_a_name_are_one_loose_test() {
     prints("v5 == null;", |b, when| {
         [when.over(b, is_undefined, |b, right| {
             let left = is_null(b);
-            let value = b.bin(BinOp::Or, left, right).unwrap();
+            let value = b.bin(BinOp::Or, left, right);
             b.exp(value)
         })]
     });
     prints("v5 == null;", |b, when| {
         [when.over(b, is_null, |b, left| {
             let right = is_undefined(b);
-            let value = b.bin(BinOp::Or, left, right).unwrap();
+            let value = b.bin(BinOp::Or, left, right);
             b.exp(value)
         })]
     });
@@ -1391,7 +1395,7 @@ fn two_strict_tests_of_a_name_are_one_loose_test() {
     prints("v5 === null && v5 === undefined;", |b, when| {
         [when.over(b, is_undefined, |b, right| {
             let left = is_null(b);
-            let value = b.bin(BinOp::And, left, right).unwrap();
+            let value = b.bin(BinOp::And, left, right);
             b.exp(value)
         })]
     });
@@ -1404,39 +1408,34 @@ fn two_strict_tests_of_a_name_are_one_loose_test() {
                 let right = test(b, target, undefined);
                 let (target, null) = (call(b, 2), b.null());
                 let left = test(b, target, null);
-                let right = b.bin(BinOp::And, left, right).unwrap();
+                let right = b.bin(BinOp::And, left, right);
                 let first = call(b, 1);
-                let value = b.bin(BinOp::And, first, right).unwrap();
+                let value = b.bin(BinOp::And, first, right);
                 b.exp(value)
             },
         )]
     });
     // Two references until then: both are replaced, and one alone.
-    for (uses, text) in [(2, "v5 == null;"), (1, "")] {
+    for (uses, text) in [(2, "v5 == null;"), (1, "v40 === null || v5 === undefined;")] {
         let allocator = Allocator::default();
         let mut b = Builder::new(&allocator);
         let (x, null) = (b.reference(LATER, 0), b.null());
         let left = test(&mut b, x, null);
         let (x, undefined) = (b.reference(LATER, 0), b.undefined(false));
         let right = test(&mut b, x, undefined);
-        let value = b.bin(BinOp::Or, left, right).unwrap();
+        let value = b.bin(BinOp::Or, left, right);
         let mut statement = b.exp(value);
         assert_eq!(b.substitute(&mut statement, LATER, uses, |b| b.reference(5, 0)), uses);
-        if uses == 2 {
-            assert_eq!(seal(&mut b, [statement]), text);
-        } else {
-            let unit = list(&mut b, [statement]);
-            assert!(b.seal(unit, &Names::new()).is_err(), "two names");
-        }
+        assert_eq!(seal(&mut b, [statement]), text);
     }
     // As an operand of a chain, on either side.
     prints("v1() || v5 == null || v2();", |b, when| {
         [when.over(b, is_undefined, |b, right| {
             let (one, left) = (call(b, 1), is_null(b));
-            let pair = b.bin(BinOp::Or, left, right).unwrap();
+            let pair = b.bin(BinOp::Or, left, right);
             let two = call(b, 2);
-            let rest = b.bin(BinOp::Or, pair, two).unwrap();
-            let value = b.bin(BinOp::Or, one, rest).unwrap();
+            let rest = b.bin(BinOp::Or, pair, two);
+            let value = b.bin(BinOp::Or, one, rest);
             b.exp(value)
         })]
     });
@@ -1444,20 +1443,20 @@ fn two_strict_tests_of_a_name_are_one_loose_test() {
     prints("v5 === null || v5 === undefined || v1();", |b, when| {
         [when.over(b, is_undefined, |b, second| {
             let (first, one) = (is_null(b), call(b, 1));
-            let rest = b.bin(BinOp::Or, second, one).unwrap();
-            let value = b.bin(BinOp::Or, first, rest).unwrap();
+            let rest = b.bin(BinOp::Or, second, one);
+            let value = b.bin(BinOp::Or, first, rest);
             b.exp(value)
         })]
     });
-    // Of two targets nobody has said to be one, or not.
-    let allocator = Allocator::default();
-    let mut b = Builder::new(&allocator);
-    let (left, other, undefined) = (is_null(&mut b), b.reference(6, 0), b.undefined(false));
-    let right = test(&mut b, other, undefined);
-    let value = b.bin(BinOp::Or, left, right).unwrap();
-    let statement = b.exp(value);
-    let unit = list(&mut b, [statement]);
-    assert_eq!(b.seal(unit, &Names::new()).err().map(|reason| reason.0), Some("nullish comparison target equality"));
+    // Of two names.
+    prints("v5 === null || v6 === undefined;", |b, when| {
+        [when.over(b, is_null, |b, left| {
+            let (other, undefined) = (b.reference(6, 0), b.undefined(false));
+            let right = test(b, other, undefined);
+            let value = b.bin(BinOp::Or, left, right);
+            b.exp(value)
+        })]
+    });
 }
 
 /// The parts of the nodes nothing is decided about are visited: the index an
@@ -1469,7 +1468,7 @@ fn what_an_assignment_and_a_tagged_template_hold_is_sealed() {
         [when.over(b, chained, |b, index| {
             let object = b.reference(5, 0);
             let (target, value) = (b.index(object, index), b.int(7));
-            let value = b.bin(BinOp::Eq, target, value).unwrap();
+            let value = b.bin(BinOp::Eq, target, value);
             b.exp(value)
         })]
     });
@@ -1477,7 +1476,7 @@ fn what_an_assignment_and_a_tagged_template_hold_is_sealed() {
         [when.over(b, chained, |b, value| {
             let (tag, mark) = (b.reference(5, 0), b.mark());
             b.push(value);
-            let value = b.tagged(tag, ["a", "b"].into_iter(), mark, 0).unwrap();
+            let value = b.tagged(tag, ["a", "b"].into_iter(), mark, 0);
             b.exp(value)
         })]
     });
@@ -1494,8 +1493,8 @@ fn call_of<'a>(b: &mut Builder<'a>, value: J<'a>) -> S<'a> {
 /// `v2() op (v3() op v4())`.
 fn chain<'a>(b: &mut Builder<'a>, op: BinOp) -> J<'a> {
     let (two, three, four) = (call(b, 2), call(b, 3), call(b, 4));
-    let inner = b.bin(op, three, four).unwrap();
-    b.bin(op, two, inner).unwrap()
+    let inner = b.bin(op, three, four);
+    b.bin(op, two, inner)
 }
 
 /// `js_op_util.ml:31` and `js_dump.ml:598`: chains and sequences however they
@@ -1513,14 +1512,14 @@ fn chains_and_sequences_are_flat() {
         prints(&format!("v1() {sign} v2() {sign} v3() {sign} v4();"), |b, when| {
             [when.over(b, inner, |b, inner| {
                 let one = call(b, 1);
-                let value = b.bin(op, one, inner).unwrap();
+                let value = b.bin(op, one, inner);
                 b.exp(value)
             })]
         });
         prints(&format!("v2() {sign} v3() {sign} v4() {sign} v1();"), |b, when| {
             [when.over(b, inner, |b, inner| {
                 let one = call(b, 1);
-                let value = b.bin(op, inner, one).unwrap();
+                let value = b.bin(op, inner, one);
                 b.exp(value)
             })]
         });
@@ -1531,12 +1530,12 @@ fn chains_and_sequences_are_flat() {
             b,
             |b| {
                 let (l, r) = (call(b, 2), call(b, 3));
-                b.bin(BinOp::Bor, l, r).unwrap()
+                b.bin(BinOp::Bor, l, r)
             },
             |b, inner| {
                 assert!(!inner.row.has(super::flag::SEAL));
                 let one = call(b, 1);
-                let value = b.bin(BinOp::Bor, one, inner).unwrap();
+                let value = b.bin(BinOp::Bor, one, inner);
                 b.exp(value)
             },
         )]
@@ -1546,11 +1545,11 @@ fn chains_and_sequences_are_flat() {
             b,
             |b| {
                 let (l, r) = (call(b, 2), call(b, 3));
-                b.bin(BinOp::Or, l, r).unwrap()
+                b.bin(BinOp::Or, l, r)
             },
             |b, inner| {
                 let one = call(b, 1);
-                let value = b.bin(BinOp::And, one, inner).unwrap();
+                let value = b.bin(BinOp::And, one, inner);
                 b.exp(value)
             },
         )]
@@ -1561,12 +1560,12 @@ fn chains_and_sequences_are_flat() {
             b,
             |b| {
                 let (l, r) = (call(b, 2), call(b, 3));
-                let value = b.bin(BinOp::Bor, l, r).unwrap();
+                let value = b.bin(BinOp::Bor, l, r);
                 b.optional(value, true)
             },
             |b, inner| {
                 let one = call(b, 1);
-                let value = b.bin(BinOp::Bor, one, inner).unwrap();
+                let value = b.bin(BinOp::Bor, one, inner);
                 b.exp(value)
             },
         )]
@@ -1576,12 +1575,12 @@ fn chains_and_sequences_are_flat() {
     prints("v1() | v2() | v3() | v4();", |b, when| {
         let left: Value = |b| {
             let (two, three, four) = (call(b, 2), call(b, 3), call(b, 4));
-            let inner = b.bin(BinOp::Bor, two, three).unwrap();
-            b.bin(BinOp::Bor, inner, four).unwrap()
+            let inner = b.bin(BinOp::Bor, two, three);
+            b.bin(BinOp::Bor, inner, four)
         };
         [when.over(b, left, |b, inner| {
             let one = call(b, 1);
-            let value = b.bin(BinOp::Bor, one, inner).unwrap();
+            let value = b.bin(BinOp::Bor, one, inner);
             b.exp(value)
         })]
     });
@@ -1679,7 +1678,7 @@ fn a_hidden_global_is_not_assigned_to() {
     let allocator = Allocator::default();
     let mut b = Builder::new(&allocator);
     let (target, value) = (b.reference(32, var::GLOBAL), b.int(7));
-    let value = b.bin(BinOp::Eq, target, value).unwrap();
+    let value = b.bin(BinOp::Eq, target, value);
     let statement = b.exp(value);
     b.below(&statement, super::flag::HAS_GLOBAL, |_| true);
     seal(&mut b, [statement]);
@@ -1691,7 +1690,7 @@ fn element<'a>(b: &mut Builder<'a>, child: J<'a>) -> J<'a> {
     b.push(tag);
     b.push(child);
     let shape = Element { children: Some(1), spread: false, key: false, multi: false, fragment: false };
-    b.jsx(callee, mark, shape, std::iter::empty(), |_| "", 0).unwrap()
+    b.jsx(callee, mark, shape, std::iter::empty(), |_| "", 0)
 }
 
 /// `js_dump.ml:192`: an element among children has no braces, whatever put it
@@ -1718,7 +1717,7 @@ fn an_element_stands_in_an_element() {
             let names = Names::new();
             let statements = list(&mut b, [declared]);
             let sealed = b.seal(statements, &names).unwrap();
-            let (text, _) = b.print(sealed, &File::default(), names.0.iter().map(String::as_str), None).unwrap();
+            let (text, _) = b.print(sealed, &File::default(), names.0.iter().map(String::as_str), None, None).unwrap();
             assert!(text.contains("  return <p>\n    <p>\n      {1}\n    </p>\n  </p>;\n"), "{text}");
         }
     }
@@ -1823,7 +1822,7 @@ fn a_copy_keeps_the_span_of_an_assigned_target() {
     for target in targets {
         let (mut target, value) = (target(&mut b), b.int(7));
         *oxc_span::GetSpanMut::span_mut(&mut target.expr) = span;
-        let value = b.bin(BinOp::Eq, target, value).unwrap();
+        let value = b.bin(BinOp::Eq, target, value);
         let copy = b.copy(&value.expr, &mut Counter { variables: vec![], labels: vec![], headers: 0 });
         for made in [&value.expr, &copy.expr] {
             let oxc_ast::ast::Expression::AssignmentExpression(node) = made else { unreachable!() };
@@ -1839,7 +1838,7 @@ fn a_release_gives_back_what_the_tree_held() {
     let mut b = Builder::new(&allocator);
     let raw = b.raw("side()", 0, false, 50);
     let (target, name) = (b.reference(5, var::ASSIGNED), b.named("name", true));
-    let written = b.bin(BinOp::Eq, target, name).unwrap();
+    let written = b.bin(BinOp::Eq, target, name);
     let body = [b.exp(raw), b.exp(written)];
     let literal = function(&mut b, 1..2, 0, body);
     let mut given = Vec::new();
@@ -1852,8 +1851,8 @@ fn a_release_gives_back_what_the_tree_held() {
 
     // A test for `null` and `undefined` is of two references.
     let (left, right, null, undefined) = (b.reference(5, 0), b.reference(5, 0), b.null(), b.undefined(false));
-    let (left, right) = (b.bin(BinOp::EqEqEq, left, null).unwrap(), b.bin(BinOp::EqEqEq, right, undefined).unwrap());
-    let test = b.bin(BinOp::Or, left, right).unwrap();
+    let (left, right) = (b.bin(BinOp::EqEqEq, left, null), b.bin(BinOp::EqEqEq, right, undefined));
+    let test = b.bin(BinOp::Or, left, right);
     given.clear();
     b.release(test, |released| given.push(released));
     assert_eq!(given.iter().filter(|given| matches!(given, Released::Var { variable: 5, .. })).count(), 2);
@@ -1980,7 +1979,7 @@ fn shape<'a>(b: &mut Builder<'a>, name: &str, n: usize) -> List {
             for _ in 0..n {
                 let other = call(b, 2);
                 let (first, second) = if left { (value, other) } else { (other, value) };
-                value = if chain { b.bin(BinOp::And, first, second).unwrap() } else { b.seq(first, second) };
+                value = if chain { b.bin(BinOp::And, first, second) } else { b.seq(first, second) };
             }
             statements.push(b.exp(value));
         }
@@ -2065,7 +2064,7 @@ fn a_loop_a_directive_and_a_block_as_both_printers_write_them() {
         let statement = make(&mut random);
         let program = JsDepsProgram { program: JsProgram::new_in(vec![statement], vec![], random.a), modules: vec![], side_effect: None };
         let options = FileOptions { debug: false, jsx_preserve: false, header: false };
-        let (text, _) = built(&program, &resolver, &[], options, None).unwrap();
+        let text = built(&program, &resolver, options);
         [text, legacy_text(&program, &resolver, &[], options)].map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
     }
     fn function(random: &mut Random, body: &[Stmt], directive: Option<&str>) -> Expr {

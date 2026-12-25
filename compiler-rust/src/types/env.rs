@@ -19,7 +19,7 @@ use super::asttypes::PrivateFlag;
 use super::context::TypeContext;
 use super::decl::{
     ConstructorArguments, ConstructorDeclaration, ConstructorDescription, ConstructorKind,
-    LabelDescription, ModtypeDeclaration, ModuleDeclaration, ModuleType, Signature, SignatureItem,
+    LabelDescription, ModtypeDeclaration, ModuleDeclaration, ModuleType, SignatureItem,
     TypeDeclaration, TypeKind, ValueDescription,
 };
 use super::path::Path;
@@ -28,6 +28,7 @@ use crate::fast_hash::{AHashMap as HashMap, AHashSet as HashSet};
 use crate::ident::Ident;
 use crate::location::Location;
 use crate::types::path::PathView;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -205,6 +206,42 @@ pub enum EnvError {
 
 /// Result type for environment operations.
 pub type EnvResult<T> = Result<T, EnvError>;
+
+/// The modules whose signature a lookup is looking for, outermost first.
+type Following = smallvec::SmallVec<[Path; 4]>;
+
+/// How many module type names a lookup follows from one module: one that
+/// expands to itself, as a damaged interface may hold, has no end.
+const MAX_MODTYPE_NAMES: usize = 1_000;
+
+/// A module declaration, the path of the module, and the modules around it.
+struct Located<'a> {
+    decl: &'a ModuleDeclaration,
+    path: Path,
+    around: Around<'a>,
+}
+
+/// The modules around a declaration with their signatures, outermost first.
+#[derive(Default)]
+struct Around<'a>(smallvec::SmallVec<[(Path, &'a [SignatureItem]); 2]>);
+
+impl Around<'_> {
+    /// `path` as a name in these signatures: its root is an item of the
+    /// nearest that binds the identifier (`prefix_idents`,
+    /// compiler/ml/env.ml:1506-1555), or bound outside them all. One scan of
+    /// each signature out to that one.
+    fn place(&self, path: &Path) -> Path {
+        use crate::cmi::enclosing_names::{place_in_signature, qualify};
+        let mut place = |id: &Ident| {
+            if id.is_persistent() {
+                return None;
+            }
+            let mut around = self.0.iter().rev();
+            around.find_map(|(module, signature)| place_in_signature(id, module, signature))
+        };
+        qualify(path, &mut place).unwrap_or(*path)
+    }
+}
 
 /// Check that a value identifier is accepted by the environment.
 ///
@@ -1857,10 +1894,7 @@ impl Env {
                 .modules
                 .visible_local_entries()
                 .filter_map(|(id, decl)| match &decl.md_type {
-                    ModuleType::MtyAlias(..) | ModuleType::MtyIdent(_) => {
-                        let target = decl.md_type.ident_or_alias_path().unwrap();
-                        Some((*id, *target))
-                    }
+                    ModuleType::MtyAlias(_, target) => Some((*id, **target)),
                     _ => None,
                 })
                 .collect();
@@ -2176,7 +2210,10 @@ impl Env {
             .or_else(|| self.data.types.find_by_name(id.name_atom()))
     }
 
-    /// Find a type by path.
+    /// The declaration of the type an identifier binds. A type of a module is
+    /// never found here: its declaration in the module's signature names the
+    /// other items by identifiers only that signature binds. The declaration
+    /// with those names at their paths is `ctype::lookup_type_decl_for_path`.
     pub fn lookup_type(&self, path: &Path) -> EnvResult<&TypeDeclaration> {
         match path.view() {
             PathView::Pident(id) => self
@@ -2194,66 +2231,9 @@ impl Env {
                 })
                 .map(|t| t.as_ref())
                 .ok_or_else(|| EnvError::TypeNotFound(id.name().into())),
-            PathView::Pdot(parent, name, _) => {
-                // Try to find the type through the parent module's signature first.
-                // Follow MtyIdent/MtyAlias to resolve the module type to a signature.
-                if let Ok(parent_md) = self.lookup_module(parent) {
-                    // Search parent module's signature for the type
-                    fn find_type_in_module_type<'a>(
-                        env: &'a Env,
-                        mty: &'a super::decl::ModuleType,
-                        name: &str,
-                        depth: usize,
-                    ) -> Option<&'a super::decl::TypeDeclaration> {
-                        if depth > 10 {
-                            return None;
-                        }
-                        match mty {
-                            super::decl::ModuleType::MtySignature(sig) => {
-                                for item in sig.iter() {
-                                    if let super::decl::SignatureItem::SigType(id, decl, _) = item {
-                                        if id.name() == name {
-                                            return Some(decl);
-                                        }
-                                    }
-                                }
-                                None
-                            }
-                            super::decl::ModuleType::MtyIdent(_)
-                            | super::decl::ModuleType::MtyAlias(..) => {
-                                let type_path = mty.ident_or_alias_path().unwrap();
-                                if let Ok(mtd) = env.lookup_modtype(type_path) {
-                                    if let Some(resolved) = &mtd.mtd_type {
-                                        return find_type_in_module_type(
-                                            env,
-                                            resolved,
-                                            name,
-                                            depth + 1,
-                                        );
-                                    }
-                                }
-                                if let Ok(md) = env.lookup_module(type_path) {
-                                    return find_type_in_module_type(
-                                        env,
-                                        &md.md_type,
-                                        name,
-                                        depth + 1,
-                                    );
-                                }
-                                None
-                            }
-                            _ => None,
-                        }
-                    }
-                    if let Some(decl) = find_type_in_module_type(self, &parent_md.md_type, name, 0)
-                    {
-                        return Ok(decl);
-                    }
-                }
-                // Fallback to name-based lookup
-                self.find_type(name)
+            PathView::Pdot(..) | PathView::Papply(..) => {
+                Err(EnvError::TypeNotFound(path.name().into()))
             }
-            PathView::Papply(_, _) => Err(EnvError::TypeNotFound("(functor application)".into())),
         }
     }
 
@@ -2390,7 +2370,7 @@ impl Env {
         decl: ModuleDeclaration,
         component_decl: ModuleDeclaration,
         component_path: Path,
-        parent_context: Option<(Path, Arc<Signature>)>,
+        parent_context: Option<Rc<crate::cmi::enclosing_names::EnclosingModule>>,
     ) {
         let seed_env = self.clone();
         let stored_components = Rc::new(
@@ -2601,63 +2581,149 @@ impl Env {
         self.data.module_components.find_by_ident(id).cloned()
     }
 
-    /// Find a module by path.
-    pub fn lookup_module(&self, path: &Path) -> EnvResult<&ModuleDeclaration> {
-        fn lookup_submodule_in_module_type<'a>(
-            env: &'a Env,
-            mty: &'a ModuleType,
-            name: &str,
-            visiting: &mut smallvec::SmallVec<[Path; 4]>,
-        ) -> Option<&'a ModuleDeclaration> {
-            match mty {
-                ModuleType::MtySignature(sig) => sig.iter().find_map(|item| match item {
-                    SignatureItem::SigModule(id, md, _) if id.name() == name => Some(md),
+    /// The declaration of the module at `path` (`Env.find_module`,
+    /// compiler/ml/env.ml:830-866). A declaration that is itself a path has
+    /// that path under the substitution of the modules around it, as OCaml's
+    /// component table gives it (env.ml:1573-1578); such a declaration is
+    /// copied, any other is borrowed.
+    ///
+    /// Cost: one scan of a signature a step of `path` and of each path
+    /// followed on the way.
+    pub fn lookup_module(&self, path: &Path) -> EnvResult<Cow<'_, ModuleDeclaration>> {
+        let module = self.module_at(path, &mut Following::new())?;
+        let place = |target: &Path| {
+            let placed = module.around.place(target);
+            (!placed.same(target)).then_some(placed)
+        };
+        let md_type = match &module.decl.md_type {
+            ModuleType::MtyAlias(presence, target) => {
+                place(target).map(|target| ModuleType::MtyAlias(*presence, Arc::new(target)))
+            }
+            ModuleType::MtyIdent(name) => place(name).map(ModuleType::MtyIdent),
+            ModuleType::MtySignature(_) | ModuleType::MtyFunctor { .. } => None,
+        };
+        Ok(match md_type {
+            None => Cow::Borrowed(module.decl),
+            Some(md_type) => Cow::Owned(ModuleDeclaration {
+                md_type,
+                ..module.decl.clone()
+            }),
+        })
+    }
+
+    fn module_at(&self, path: &Path, following: &mut Following) -> EnvResult<Located<'_>> {
+        match path.view() {
+            PathView::Pident(id) => {
+                let decl = self
+                    .data
+                    .modules
+                    .find_by_ident(id)
+                    .ok_or_else(|| EnvError::ModuleNotFound(id.name().into()))?;
+                Ok(Located {
+                    decl,
+                    path: *path,
+                    around: Around::default(),
+                })
+            }
+            PathView::Pdot(parent, name, _) => {
+                let not_found = || EnvError::ModuleNotFound((*name).into());
+                let (signature, around) = self.signature_at(parent, following)?;
+                let decl = signature.iter().find_map(|item| match item {
+                    SignatureItem::SigModule(id, md, _) if id.name() == *name => Some(md),
                     _ => None,
-                }),
-                ModuleType::MtyAlias(..) | ModuleType::MtyIdent(_) => {
-                    let alias_path = mty.ident_or_alias_path().unwrap();
-                    let md = lookup_module_inner(env, alias_path, visiting).ok()?;
-                    lookup_submodule_in_module_type(env, &md.md_type, name, visiting)
-                }
-                ModuleType::MtyFunctor { .. } => None,
+                });
+                let (module, _) = around.0.last().expect("the signature's own module");
+                Ok(Located {
+                    decl: decl.ok_or_else(not_found)?,
+                    path: if module.same(parent) {
+                        *path
+                    } else {
+                        Path::pdot(*module, *name)
+                    },
+                    around,
+                })
+            }
+            PathView::Papply(_, _) => {
+                Err(EnvError::ModuleNotFound("(functor application)".into()))
             }
         }
+    }
 
-        fn lookup_module_inner<'a>(
-            env: &'a Env,
-            path: &Path,
-            visiting: &mut smallvec::SmallVec<[Path; 4]>,
-        ) -> EnvResult<&'a ModuleDeclaration> {
-            if visiting.contains(path) {
-                return Err(EnvError::ModuleNotFound(path.name().into()));
-            }
-            visiting.push(*path);
-
-            match path.view() {
-                PathView::Pident(id) => {
-                    env.data
-                        .modules
-                        .find_by_ident(id)
-                        .or_else(|| {
-                            // Fallback: try name-based lookup for stamp mismatches
-                            env.data.modules.find_by_name(id.name_atom())
-                        })
-                        .map(|m| m.as_ref())
-                        .ok_or_else(|| EnvError::ModuleNotFound(id.name().into()))
-                }
-                PathView::Pdot(parent, name, _) => {
-                    let parent_md = lookup_module_inner(env, parent, visiting)?;
-                    lookup_submodule_in_module_type(env, &parent_md.md_type, name, visiting)
-                        .ok_or_else(|| EnvError::ModuleNotFound((*name).into()))
-                }
-                PathView::Papply(_, _) => {
-                    Err(EnvError::ModuleNotFound("(functor application)".into()))
-                }
-            }
+    /// The signature of the module at `path`, through aliases and module
+    /// type names (`scrape_alias`, compiler/ml/env.ml:1437-1439), and the
+    /// modules around its items, itself last.
+    ///
+    /// It ends on a cyclic interface too: `following` holds the modules whose
+    /// signature is being looked for, and one that needs its own has none.
+    /// Every path followed is one an interface holds or a prefix of one, so
+    /// a walk that does not end comes back to such a module.
+    fn signature_at(
+        &self,
+        path: &Path,
+        following: &mut Following,
+    ) -> EnvResult<(&super::decl::Signature, Around<'_>)> {
+        let not_found = || EnvError::ModuleNotFound(path.name().into());
+        if following.contains(path) {
+            return Err(not_found());
         }
+        following.push(*path);
+        let Located {
+            decl,
+            path: module,
+            mut around,
+        } = self.module_at(path, following)?;
+        let mut md_type = &decl.md_type;
+        let mut names = 0;
+        let found = loop {
+            match md_type {
+                ModuleType::MtySignature(signature) => {
+                    around.0.push((module, signature.as_slice()));
+                    break (signature.as_ref(), around);
+                }
+                ModuleType::MtyAlias(_, target) => {
+                    break self.signature_at(&around.place(target), following)?;
+                }
+                ModuleType::MtyIdent(name) => {
+                    // A module type that names itself has no signature.
+                    names += 1;
+                    if names > MAX_MODTYPE_NAMES {
+                        return Err(not_found());
+                    }
+                    let name = around.place(name);
+                    let (body, declared) = self.modtype_at(&name, following)?;
+                    around = declared;
+                    md_type = body.mtd_type.as_ref().ok_or_else(not_found)?;
+                }
+                ModuleType::MtyFunctor { .. } => return Err(not_found()),
+            }
+        };
+        following.pop();
+        Ok(found)
+    }
 
-        let mut visiting = smallvec::SmallVec::new();
-        lookup_module_inner(self, path, &mut visiting)
+    /// The declaration of the module type at `path` and the modules around it.
+    fn modtype_at(
+        &self,
+        path: &Path,
+        following: &mut Following,
+    ) -> EnvResult<(&ModtypeDeclaration, Around<'_>)> {
+        let not_found = |name: &str| EnvError::ModtypeNotFound(name.into());
+        match path.view() {
+            PathView::Pident(id) => {
+                let decl = self.data.modtypes.find_by_ident(id);
+                let decl = decl.ok_or_else(|| not_found(id.name()))?;
+                Ok((decl, Around::default()))
+            }
+            PathView::Pdot(parent, name, _) => {
+                let (signature, around) = self.signature_at(parent, following)?;
+                let decl = signature.iter().find_map(|item| match item {
+                    SignatureItem::SigModtype(id, decl) if id.name() == *name => Some(decl),
+                    _ => None,
+                });
+                Ok((decl.ok_or_else(|| not_found(name))?, around))
+            }
+            PathView::Papply(_, _) => Err(not_found("(functor application)")),
+        }
     }
 
     /// Normalize a path by following module aliases.
@@ -2747,37 +2813,8 @@ impl Env {
 
     /// Find a module type by path.
     pub fn lookup_modtype(&self, path: &Path) -> EnvResult<&ModtypeDeclaration> {
-        match path.view() {
-            PathView::Pident(id) => self
-                .data
-                .modtypes
-                .find_by_ident(id)
-                .map(|m| m.as_ref())
-                .ok_or_else(|| EnvError::ModtypeNotFound(id.name().into())),
-            PathView::Pdot(parent, name, _) => {
-                // Try to find the modtype through the parent module's signature.
-                // First try ident-based lookup, then name-based for stamp mismatches.
-                let parent_md = self.lookup_module(parent).or_else(|_| {
-                    // Fallback: try by name if stamp doesn't match
-                    self.find_module(parent.last())
-                });
-                if let Ok(parent_md) = parent_md {
-                    if let super::decl::ModuleType::MtySignature(ref sig) = parent_md.md_type {
-                        for item in sig.iter() {
-                            if let super::decl::SignatureItem::SigModtype(id, decl) = item {
-                                if id.name() == name {
-                                    return Ok(decl);
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(EnvError::ModtypeNotFound((*name).into()))
-            }
-            PathView::Papply(_, _) => {
-                Err(EnvError::ModtypeNotFound("(functor application)".into()))
-            }
-        }
+        self.modtype_at(path, &mut Following::new())
+            .map(|(decl, _)| decl)
     }
 
     // ========================================================================

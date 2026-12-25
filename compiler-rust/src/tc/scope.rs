@@ -90,6 +90,11 @@ pub enum BinderKind {
     Let,
     /// A function parameter or a pattern variable. Payload: its type.
     Variable,
+    /// A variable that `as` binds in a pattern of a function or a match: its
+    /// warning is 26, that of a [`BinderKind::Variable`] 27 (compiler/ml/
+    /// typecore.ml:1961-1989). In a `let` both are [`BinderKind::Let`].
+    /// Payload: its type.
+    Alias,
     /// An `external`. Payload: its type.
     External,
     /// A type declaration. Payload: its index in `expand::TypeTable`.
@@ -115,7 +120,10 @@ impl BinderKind {
     /// O(1): the namespace a binder of this kind is bound in.
     pub const fn namespace(self) -> Namespace {
         match self {
-            BinderKind::Let | BinderKind::Variable | BinderKind::External => Namespace::Value,
+            BinderKind::Let
+            | BinderKind::Variable
+            | BinderKind::Alias
+            | BinderKind::External => Namespace::Value,
             BinderKind::Type => Namespace::Type,
             BinderKind::Constructor | BinderKind::Extension => Namespace::Constructor,
             BinderKind::Label => Namespace::Label,
@@ -285,8 +293,10 @@ pub const OPEN_OVERRIDE: u32 = 2;
 pub struct Open {
     /// The location of the `open`, where its warnings are reported.
     pub loc: u32,
-    /// The opened path as the caller names it (a handle the reporter
-    /// prints); R4 stores it and never reads it.
+    /// The spelling of the opened path when it goes through a module alias
+    /// (`foreign::ForeignTypes::module_spelling`), else [`NONE`]: a name
+    /// found through the open has the opened path before it. R4 stores it;
+    /// the lookup of a type reads it (R5a-2b).
     pub root: u32,
     /// First [`ShadowNote`] of this open, or [`NONE`].
     pub shadowed: u32,
@@ -366,13 +376,16 @@ pub struct UnitSlot {
     pub tables: u32,
 }
 
-/// `Scopes::unit_heads` value of a name no unit has (asked once).
+/// `Scopes::unit_heads` value of a name no unit has (asked once a unit).
 pub const MISSING: u32 = NONE - 1;
 
-/// Where a worker gets a unit it has not read yet. The checker asks once per
-/// name and worker; the answer is kept in `Scopes::unit_heads`. R5c
-/// implements it over the world with `bridge::from_old::published_segment`;
-/// tests implement it over a list.
+/// Where a worker gets the units a unit names. The checker asks once per
+/// name and unit checked, because what a unit can see, and what a name means,
+/// may differ from the last one's: a package sees its dependencies only, and
+/// a build that watches compiles a unit again. A segment the worker has read
+/// before is known by its identity and not imported again
+/// (CHECKER_REWRITE 10.19, decision 63). `bridge::units` implements it over
+/// the world; tests implement it over a list.
 pub trait UnitSource {
     /// The published segment of the unit `name`, or `None` when there is no
     /// such unit. Not on a per-lookup path.
@@ -390,6 +403,8 @@ pub struct Frozen {
     pub opens: u32,
     pub tables: u32,
     pub members: u32,
+    /// `Scopes::last_environment`.
+    pub environments: u32,
 }
 
 /// One warning a lookup raised or the end of the unit found: 16 bytes, in
@@ -423,6 +438,25 @@ pub enum WarningKind {
     Unused,
     /// Warning 33, raised by `Scopes::finish`.
     UnusedOpen,
+    /// Warning 20, raised by the walk at an argument of a function that does
+    /// not return. (R5b-1)
+    UnusedArgument,
+    // Raised by the walk at constructors, records and their patterns. (R5b-2)
+    /// Warning 3 for a constructor. `a`: its member row.
+    DeprecatedMember,
+    /// Warning 9. `a`: the record's row in `Pats::rows`, which says what it
+    /// lacks.
+    MissingFields,
+    /// Warning 23.
+    UselessSpread,
+    /// Warning 28.
+    WildcardOfConstant,
+    /// Warning 41. `a`: its run in `Members::ambiguous`.
+    AmbiguousName,
+    /// Warning 52.
+    FragileLiteral,
+    /// Warning 111. `a`: the label's `Name`.
+    PrivateMutation,
 }
 
 /// One use of a type of a recursive group while a declaration of that
@@ -439,11 +473,14 @@ pub struct GroupUse {
 
 /// `Scopes::armed` bit of an entry that is an open's index, not a binder.
 pub const ARMED_OPEN: u32 = 1 << 31;
+/// `Scopes::armed` bit of an entry that is a row of `WalkState::delayed`: a
+/// match whose cases are checked at the end. A binder is below it. (R5b)
+pub const ARMED_MATCH: u32 = 1 << 30;
 
 /// Everything about names for one worker. One value per worker; a unit
 /// starts with [`Scopes::reset`].
 ///
-/// Kept for the worker: `names`, `units`, `unit_heads`, `imported_tables`,
+/// Kept for the worker: `names`, `units`, `known_units`, `imported_tables`,
 /// `imported_members`, `table_index`, and the frozen prefix of the rest.
 /// Per unit: everything else.
 #[derive(Default)]
@@ -457,6 +494,21 @@ pub struct Scopes {
     pub current: u32,
     /// `log.len()` when each active scope was entered, outermost first.
     pub entered: Vec<u32>,
+    /// The number of the environment, for `Checker::set_env`
+    /// (compiler/ml/ctype.ml:1163): two states of the scopes have one number only
+    /// when a type means the same in both. A type, a module, a module type
+    /// and an open give a new one; a scope that is left gives the old one back.
+    /// A value gives none: OCaml, which compares environments by address,
+    /// forgets its expansions at each and says itself that it need not
+    /// (1153-1158). (R5b-1; CHECKER_REWRITE 10.22, decision 81)
+    pub environment: u32,
+    /// `environment` when each active scope was entered, outermost first.
+    pub environments: Vec<u32>,
+    /// The last number given in the unit.
+    pub last_environment: u32,
+    /// Give a value a number too, as OCaml does.
+    #[cfg(test)]
+    pub number_values: bool,
     /// The binders bound in the active scopes, in binding order: 4 bytes a
     /// binding. Leaving a scope pops its part.
     pub log: Vec<u32>,
@@ -474,9 +526,19 @@ pub struct Scopes {
 
     /// The dependencies this worker has read.
     pub units: Vec<UnitSlot>,
-    /// By [`Name`]: the unit's index, [`NONE`] when never asked, [`MISSING`].
+    /// By [`Name`]: the unit's index, [`NONE`] when the unit being checked
+    /// has not asked, [`MISSING`]. [`Scopes::reset`] empties it by
+    /// `read_units` and `missing_units`.
     pub unit_heads: Vec<u32>,
+    /// By [`Name`]: the unit last read under the name by this worker, or
+    /// [`NONE`].
+    pub known_units: Vec<u32>,
+    /// The names that are [`MISSING`] in `unit_heads`.
+    pub missing_units: Vec<Name>,
     pub imported_tables: Vec<Table>,
+    /// Parallel to `imported_tables`: the signature of the unit whose export
+    /// table it is (`Segment::children`). (R5a-2b)
+    pub imported_signatures: Vec<u32>,
     pub imported_members: Vec<Member>,
     /// `table_index[unit.tables + s]`: the imported [`TableId`] of export
     /// table `s` of the unit, or [`NONE`] while this worker has not
@@ -546,6 +608,7 @@ impl Scopes {
             opens,
         });
         self.entered.push(self.log.len() as u32);
+        self.environments.push(self.environment);
         self.current = index;
         index
     }
@@ -558,7 +621,16 @@ impl Scopes {
     pub fn leave(&mut self) {
         let mark = self.entered.pop().expect("leave with no scope entered");
         self.undo_to(mark);
+        self.environment = self.environments.pop().expect("one a scope entered");
         self.current = self.scopes[self.current as usize].parent;
+    }
+
+    /// O(1), no step: what a type means may change: `environment` gets a new
+    /// number. Called by [`Scopes::bind`] and [`Scopes::open`], and by the
+    /// walk for a local constraint (R6c). (R5b-1)
+    pub fn new_environment(&mut self) {
+        self.last_environment += 1;
+        self.environment = self.last_environment;
     }
 
     /// O(log entries above `mark`), 1 step an entry: pop the log down to
@@ -599,6 +671,15 @@ impl Scopes {
         self.binders.previous[binder.0 as usize] = self.heads[key];
         self.heads[key] = binder.0;
         self.log.push(binder.0);
+        let numbered = match self.binders.kind[binder.0 as usize].namespace() {
+            Namespace::Type | Namespace::Module | Namespace::ModuleType => true,
+            Namespace::Value | Namespace::Constructor | Namespace::Label => false,
+        };
+        #[cfg(test)]
+        let numbered = numbered || self.number_values;
+        if numbered {
+            self.new_environment();
+        }
     }
 
     /// 1 step, one load: the innermost binder of `key`, ignoring opened
@@ -628,14 +709,16 @@ impl Scopes {
             opens: self.opens.len() as u32,
             tables: self.tables.len() as u32,
             members: self.members.len() as u32,
+            environments: self.last_environment,
         };
     }
 
     /// O(bindings above the prefix + reads of the last unit): leave every
     /// scope above scope 0, truncate the per-unit arrays to the frozen
     /// lengths, clear `armed`, `warnings` and the read marks by walking
-    /// `read_units` and `read_items` (not the whole bit sets). Names, units
-    /// and imported tables stay.
+    /// `read_units` and `read_items` (not the whole bit sets), and with the
+    /// former what the names of units mean. Names, units and imported tables
+    /// stay.
     pub fn reset(&mut self) {
         let frozen = self.frozen;
         while self.entered.len() > 1 {
@@ -643,6 +726,8 @@ impl Scopes {
         }
         // Bindings made in scope 0 after the freeze.
         self.undo_to(frozen.log);
+        self.last_environment = frozen.environments;
+        self.environment = frozen.environments;
         // Layers scope 0 opened after the freeze: one load each through
         // `older` (layers are appended, so an older layer has a lower index).
         if self.current != NONE {
@@ -675,6 +760,10 @@ impl Scopes {
         self.marking.clear();
         for &unit in &self.read_units {
             self.unit_read[unit as usize] = 0;
+            self.unit_heads[self.units[unit as usize].name.0 as usize] = NONE;
+        }
+        for name in self.missing_units.drain(..) {
+            self.unit_heads[name.0 as usize] = NONE;
         }
         self.read_units.clear();
         for &row in &self.read_items {
@@ -751,6 +840,7 @@ impl Scopes {
             older: scope.opens,
         });
         scope.opens = index;
+        self.new_environment();
         self.opens.push(Open {
             loc,
             root,
@@ -794,6 +884,13 @@ impl Scopes {
         } else {
             self.members[row as usize]
         }
+    }
+
+    /// The keys of a table and what they name, in the table's order.
+    #[cfg(test)]
+    pub fn members_of(&self, table: TableId) -> Vec<(Key, u32)> {
+        let (pool, first) = self.rows(table);
+        pool[first..].iter().map(|row| (Key(row.key), row.target)).collect()
     }
 
     /// The lookup of `key` among the binder `head` (or [`NONE`]) and the
@@ -949,7 +1046,7 @@ impl Scopes {
 
     /// Amortized O(1): register a unit this worker has not seen, with
     /// `Segment::children.len()` empty slots in `table_index`, and point
-    /// `unit_heads[name]` at it. Returns its index. One `Arc` clone per
+    /// `known_units[name]` at it. Returns its index. One `Arc` clone per
     /// worker and unit, never per lookup. Panics at 2^24 units.
     pub fn add_unit(&mut self, name: Name, segment: Arc<Segment>) -> u32 {
         let unit = self.units.len() as u32;
@@ -963,34 +1060,54 @@ impl Scopes {
             tables,
         });
         self.grow_unit_heads(name);
-        self.unit_heads[name.0 as usize] = unit;
+        self.known_units[name.0 as usize] = unit;
         unit
     }
 
-    /// Amortized O(1), no step: make `unit_heads` cover `name`, growing it
+    /// Amortized O(1), no step: make the tables by name cover `name`, growing them
     /// to the name table's size with [`NONE`] (every name is below it).
     fn grow_unit_heads(&mut self, name: Name) {
         if name.0 as usize >= self.unit_heads.len() {
             self.unit_heads.resize(self.names.len() as usize, NONE);
+            self.known_units.resize(self.names.len() as usize, NONE);
         }
     }
 
-    /// 1 step, one load when the name was asked before (from R4g on, one
-    /// more step for the read it logs); otherwise one call
-    /// of `source` and [`Scopes::add_unit`], or `MISSING` recorded. `None`
-    /// when no unit has the name (`find_pers_struct`, compiler/ml/env.ml:
-    /// 646-691).
+    /// Amortized O(1), no step: no unit has `name` until [`Scopes::reset`]. The
+    /// unit being checked is hidden so from its own code, whatever its source
+    /// knows of an earlier one (compiler/ml/env.ml:1094, 1134).
+    pub fn hide_unit(&mut self, name: Name) {
+        self.grow_unit_heads(name);
+        debug_assert!(
+            matches!(self.unit_heads[name.0 as usize], NONE | MISSING),
+            "found before"
+        );
+        self.unit_heads[name.0 as usize] = MISSING;
+        self.missing_units.push(name);
+    }
+
+    /// 2 steps, one load when this unit asked before (the second is the read
+    /// it logs); otherwise one call of `source`, and
+    /// [`Scopes::add_unit`] when the worker has not read that segment, or
+    /// `MISSING` recorded. `None` when no unit has the name
+    /// (`find_pers_struct`, compiler/ml/env.ml:646-691).
     pub fn unit_by_name(&mut self, name: Name, source: &mut dyn UnitSource) -> Option<u32> {
         self.grow_unit_heads(name);
         match self.unit_heads[name.0 as usize] {
             NONE => match source.segment(self.names.text(name)) {
                 Some(segment) => {
-                    let unit = self.add_unit(name, segment);
+                    let known = self.known_units[name.0 as usize];
+                    let unit = match self.units.get(known as usize) {
+                        Some(slot) if Arc::ptr_eq(&slot.segment, &segment) => known,
+                        _ => self.add_unit(name, segment),
+                    };
+                    self.unit_heads[name.0 as usize] = unit;
                     self.read_unit(unit, super::names::READ);
                     Some(unit)
                 }
                 None => {
                     self.unit_heads[name.0 as usize] = MISSING;
+                    self.missing_units.push(name);
                     None
                 }
             },
@@ -1028,6 +1145,7 @@ impl Scopes {
             names,
             units,
             imported_tables,
+            imported_signatures,
             imported_members,
             table_index,
             ..
@@ -1040,7 +1158,7 @@ impl Scopes {
             #[cfg(test)]
             super::steps::tick();
             let item = segment.items[index as usize];
-            let name = names.intern(segment_string(segment, item.name));
+            let name = names.intern(segment.text(item.name));
             // `ExportKind`'s discriminants are `Namespace`'s.
             imported_members.push(Member {
                 key: name.0 << 3 | item.kind as u32,
@@ -1057,6 +1175,7 @@ impl Scopes {
             len: range.len,
             unit,
         });
+        imported_signatures.push(signature);
         table_index[slot] = id;
         TableId(id | IMPORTED)
     }
@@ -1068,12 +1187,6 @@ impl Scopes {
         let segment = &*self.units[(member.origin & UNIT_MASK) as usize].segment;
         (segment, &segment.items[member.target as usize])
     }
-}
-
-/// O(len), no allocation: the text of string `index` of a segment's string
-/// pool. Names are written from Rust strings, so the bytes are UTF-8.
-fn segment_string(segment: &Segment, index: u32) -> &str {
-    std::str::from_utf8(segment_bytes(segment, index)).expect("a segment string is UTF-8")
 }
 
 /// O(attributes of the item's declaration), no step, no allocation:
@@ -1135,7 +1248,7 @@ mod tests {
             Namespace => 1, Key => 4, Binder => 4, BinderKind => 1, Scope => 12,
             TableId => 4, Table => 12, Member => 12, Layer => 12, Open => 16,
             ShadowNote => 8, Resolved => 4, Found => 8, UnitSlot => 16,
-            Warning => 16, WarningKind => 1, Frozen => 28, GroupUse => 8,
+            Warning => 16, WarningKind => 1, Frozen => 32, GroupUse => 8,
         );
         // What the walk passes down or stores per node.
         assert!(std::mem::size_of::<Found>() <= 16);

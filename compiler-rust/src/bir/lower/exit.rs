@@ -315,6 +315,9 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         } else if plan.len == 1 {
             into.push((inner, self.catch_table[plan.table as usize].0));
         } else {
+            // Several handlers are the cases of a `switch`, one is an `if`
+            // (compiler/core/lam_compile.ml:738-744 and 792).
+            let inner = Cx { switch_depth: inner.switch_depth + 1, ..inner };
             into.extend(self.grouped_bodies(&plan.groups).iter().map(|&handler| (inner, handler)));
         }
     }
@@ -407,12 +410,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 stmts,
                 value: Some(self.js.var(&mut self.arena, plan.target.expect("value catch result"))),
                 finished: Finished::False,
-            },
-            // K2: C: compile_effect_output keeps `undefined` as the value.
-            Cont::Effect(Tail::No) => Out {
-                stmts,
-                value: Some(self.js.undefined(&mut self.arena, false)),
-                finished,
             },
             _ => Out { stmts, value: None, finished },
         })
@@ -777,7 +774,7 @@ mod tests {
 
     #[test]
     fn a_conditional_in_return_position_does_not_fold_over_a_catch() {
-        // C: lambda_contains_statement_value_form keeps `if (c) { e;
+        // compiler/core/lam_compile.ml:1708-1716 keeps `if (c) { e;
         // return h }` where the branch is a catch, although its statements
         // are effects followed by one return.
         let mut a = LamArena::new();

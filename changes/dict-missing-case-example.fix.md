@@ -1,0 +1,1 @@
+- Fix a compiler crash on a switch that misses a case, has a guard and matches a dict pattern.

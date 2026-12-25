@@ -1,0 +1,19 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/inclusion_constraint_added.res[0m:[2m4:5-6:1[0m
+
+  2 [2m│[0m module M: {
+  3 [2m│[0m   type t<'p> = int
+  [1;31m4[0m [2m│[0m } = [1;31m{[0m
+  [1;31m5[0m [2m│[0m [1;31m  type t<'p> = int constraint 'p = string[0m
+  [1;31m6[0m [2m│[0m [1;31m}[0m
+  7 [2m│[0m 
+
+  Signature mismatch:
+  
+  Actual declaration ([36m/.../fixtures/inclusion_constraint_added.res[0m:[2m5:3-41[0m):
+    type t<'a> = int
+      constraint 'a = string
+  
+  Expected declaration ([36m/.../fixtures/inclusion_constraint_added.res[0m:[2m3:3-18[0m):
+    type t<'p> = int

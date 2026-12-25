@@ -4,8 +4,8 @@
 //! Extracted from `lam_compile.rs` for organization.
 
 use super::js_exp_make::{
-    external_polyvar_int_dispatch, external_polyvar_string_dispatch, int_expr,
-    js_expr_no_side_effects, js_seq, poly_var_tag_access, poly_var_value_access,
+    array_index, external_polyvar_int_dispatch, external_polyvar_string_dispatch, int_expr,
+    js_seq, poly_var_tag_access, poly_var_value_access,
     string_switch_iife,
 };
 use super::lam_compile::{ExternalModuleCacheKey, LambdaCompiler};
@@ -48,7 +48,7 @@ fn literal_polyvar_block(j: &JsArena, arg: Expr) -> Option<(crate::js_ir::arena:
 /// function that switches on it. That is the same as reading it in place
 /// when the read has no effect and cannot await.
 pub(crate) fn polyvar_dispatch_in_place(j: &JsArena, arg: Expr) -> bool {
-    js_expr_no_side_effects(j, arg)
+    expression_has_no_side_effects(j, arg)
 }
 
 /// js_of_lam_variant.ml `eval_as_event_in_place`: an event-style argument
@@ -319,8 +319,8 @@ impl LambdaCompiler {
             let (mut block, value) = self.hold_external_arg(arg_label, &param.obj_arg_type, arg);
             let order_matters = |later: Expr| {
                 !(delay_safe(&self.j, &self.assignable, later)
-                    || js_expr_no_side_effects(&self.j, value)
-                        && js_expr_no_side_effects(&self.j, later))
+                    || expression_has_no_side_effects(&self.j, value)
+                        && expression_has_no_side_effects(&self.j, later))
             };
             if matches!(arg_label, LabelNoname::ArgOptional)
                 && presence_unknown(&self.j, value)
@@ -565,12 +565,9 @@ impl LambdaCompiler {
             bundle: module_name.bundle.clone(),
             default,
         };
-        let id = *self
-            .external_module_ids
-            .entry(key)
-            .or_insert_with(|| self.id_gen.create(external_module_ident_name(module_name)));
-
-        ModuleId {
+        let known = self.external_module_ids.get(&key).copied();
+        let id = known.unwrap_or_else(|| self.id_gen.create(external_module_ident_name(module_name)));
+        let module = ModuleId {
             id,
             kind: Kind::External {
                 name: module_name.bundle.clone(),
@@ -578,7 +575,12 @@ impl LambdaCompiler {
                 import_attributes: external_module_import_attributes(module_name),
             },
             dynamic_import,
+        };
+        if known.is_none() {
+            self.external_module_ids.insert(key, id);
+            self.asked.log.push(module.clone());
         }
+        module
     }
 
     pub(crate) fn external_module_binding(
@@ -1023,10 +1025,10 @@ impl LambdaCompiler {
                             }
                             props.push((PropertyName::lit(name.clone()), value));
                         }
-                        other => {
+                        _ => {
                             optional_assignments.push(PendingOptionalAssignment {
                                 name: name.clone(),
-                                arg: JE::new(other, &mut self.j),
+                                arg,
                                 arg_type: obj_param.obj_arg_type.clone(),
                                 for_sure_no_nested_option: *for_sure_no_nested_option,
                             });
@@ -1283,10 +1285,10 @@ impl LambdaCompiler {
             DeclKind::DeclGetIndex => {
                 let (assembled, effect) = self.assemble_external_args_no_splice(arg_types, args);
                 let expr = match <[Expr; 2]>::try_from(assembled) {
-                    Ok([receiver, index]) => JE::new(
-                        ExprKind::ArrayIndex(self.apply_scoped_access(receiver, scopes), index),
-                        &mut self.j,
-                    ),
+                    Ok([receiver, index]) => {
+                        let receiver = self.apply_scoped_access(receiver, scopes);
+                        array_index(receiver, index, &mut self.j)
+                    }
                     Err(_) => unreachable!("@get_index external takes an object and an index"),
                 };
                 self.add_external_effect(effect, expr)
@@ -1294,15 +1296,13 @@ impl LambdaCompiler {
             DeclKind::DeclSetIndex => {
                 let (assembled, effect) = self.assemble_external_args_no_splice(arg_types, args);
                 let expr = match <[Expr; 3]>::try_from(assembled) {
-                    Ok([receiver, index, value]) => JE::bin(
-                        BinOp::Eq,
-                        JE::new(
-                            ExprKind::ArrayIndex(self.apply_scoped_access(receiver, scopes), index),
-                            &mut self.j,
-                        ),
-                        value,
-                        &mut self.j,
-                    ),
+                    Ok([receiver, index, value]) => {
+                        let receiver = self.apply_scoped_access(receiver, scopes);
+                        // The place and not the element, which OCaml reads
+                        // (js_of_lam_array.ml:30).
+                        let target = JE::new(ExprKind::ArrayIndex(receiver, index), &mut self.j);
+                        JE::bin(BinOp::Eq, target, value, &mut self.j)
+                    }
                     Err(_) => {
                         unreachable!("@set_index external takes an object, an index and a value")
                     }
@@ -1351,7 +1351,7 @@ impl LambdaCompiler {
                     kind: Kind::Ml,
                     dynamic_import: true,
                 };
-                self.dynamic_import_modules.push(oid.clone());
+                self.asked.log.push(oid.clone());
                 let Some(import_path) = self
                     .module_path_resolver
                     .as_ref()
@@ -1378,8 +1378,7 @@ impl LambdaCompiler {
             }
             ImportSource::ImportExternal { module_, path } => {
                 let default = path.len() == 1 && path[0] == "default";
-                let oid = self.external_module_id(module_, default, true);
-                self.dynamic_import_modules.push(oid.clone());
+                self.external_module_id(module_, default, true);
                 let import = Self::import_of_path(module_.bundle.clone(), &mut self.j);
                 if path.is_empty() {
                     import

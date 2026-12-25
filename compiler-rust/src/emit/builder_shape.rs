@@ -20,7 +20,7 @@
 //! | `BlockLit` | all | all | no | no |
 //! | `Object` | no general spread, and all | no spread, and all | no | no |
 //! | `Optional` | operand | operand | no | no |
-//! | `Template` | all | all | no interpolation | yes |
+//! | `Template` | all | all | no interpolation | no interpolation |
 //! | `Tagged` | all, the tag too | no | no | no |
 //! | `Json` | yes | yes | yes | no |
 //! | `Spread`, `Await`, `FlatCall`, `RecordRest` | no | no | no | no |
@@ -40,8 +40,8 @@
 //! A constructor that returns `Err` gives the unit up: what it took of its
 //! operands is dropped, the rest may stay on the stack, and only
 //! [`Builder::clear`] may follow.
-use super::builder::{Builder, INHERITED, J, Kind, Mark, PURITY, Row, flag, of_operand};
-use super::{Unsupported, literal, walk};
+use super::builder::{Builder, INHERITED, J, Kind, MISPLACED_SPREAD, Mark, PURITY, Row, flag, of_operand};
+use super::literal;
 use crate::lambda::{SwitchCaseTag, TagInfo};
 use crate::types::{VariantBlock, VariantLiteralTag};
 use oxc_allocator::{Box as ArenaBox, GetAllocator, Vec as ArenaVec};
@@ -70,11 +70,35 @@ pub(crate) struct Shape {
     exception: bool,
 }
 
+impl Shape {
+    /// Where the operands are among the `count` properties written. O(1).
+    pub(super) fn written(&self, count: usize) -> std::ops::Range<usize> {
+        usize::from(self.leading)..count - usize::from(self.trailing)
+    }
+
+    /// The run of `Builder::omitted`. O(1).
+    pub(super) fn run(&self) -> std::ops::Range<usize> {
+        self.omitted_at as usize..(self.omitted_at + self.omitted) as usize
+    }
+}
+
 /// An operand of a block that is not written: an optional field whose value
 /// is `undefined`. The operand's index, and in the low bit whether the
 /// `undefined` stands for the unit value. 4 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Omitted(u32);
+
+impl Omitted {
+    /// The operand's index. O(1).
+    pub(super) fn index(self) -> usize {
+        self.0 as usize >> 1
+    }
+
+    /// Whether it is the unit value. O(1).
+    pub(super) fn is_unit(self) -> bool {
+        self.0 & 1 == 1
+    }
+}
 
 /// A literal a constructor or a clause of a `switch` is told by, borrowed
 /// from the tag information. 24 bytes: a slice and a tag.
@@ -143,12 +167,16 @@ pub(crate) enum Key {
 
 /// An operand read where it is ([`Builder::operand`]). 16 bytes.
 #[derive(Clone, Copy)]
+#[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
 pub(crate) enum Operand<'r, 'a> {
     /// The operand's node.
     Node(&'r Expression<'a>),
     /// `undefined`, which the print form leaves out; `unit` as
     /// [`Builder::undefined`] takes it.
     Undefined { unit: bool },
+    /// What an assignment writes: a name or a member read, by the row of its
+    /// node.
+    Written(&'r AssignmentTarget<'a>),
 }
 
 /// The property a block writes each operand under. 24 bytes, one per
@@ -187,13 +215,13 @@ impl<'t> Form<'t> {
     /// it (`print_caml_block`); OCaml raises there, as it does for a
     /// polymorphic variant that has not two operands and for a module's
     /// export block. O(1).
-    fn of(tag: &'t TagInfo, count: usize) -> Result<Self, Unsupported> {
+    fn of(tag: &'t TagInfo, count: usize) -> Self {
         let object = |names| Form::Object {
             names,
             tag: None,
             constructor: None,
         };
-        Ok(match tag {
+        match tag {
             TagInfo::Record(record) if !record.array && record.fields.len() == count => {
                 object(Names::Fields(&record.fields))
             }
@@ -218,9 +246,9 @@ impl<'t> Form<'t> {
                 )),
                 constructor: Some(&constructor.name),
             },
-            TagInfo::PolyVar(_) if matches!(count, 1 | 2) => object(Names::PolyVar),
             TagInfo::PolyVar(_) => {
-                return Err(Unsupported("block literal: size of a polymorphic variant"));
+                assert!(matches!(count, 1 | 2), "a polymorphic variant has a name and at most one value");
+                object(Names::PolyVar)
             }
             TagInfo::Extension => object(Names::Exception(&[])),
             TagInfo::RecordExt { fields, .. } => object(Names::Exception(fields)),
@@ -231,7 +259,7 @@ impl<'t> Form<'t> {
             | TagInfo::Some
             | TagInfo::SomeNotNested
             | TagInfo::ModuleExport(_) => Form::Array,
-        })
+        }
     }
 }
 
@@ -291,7 +319,7 @@ impl Facts {
 /// the arena.
 pub(super) fn property_key<'a>(name: &str, ast: &AstBuilder<'a>) -> (PropertyKey<'a>, bool) {
     let computed = name == "__proto__";
-    let (name, identifier) = walk::member_form(name);
+    let (name, identifier) = literal::member_form(name);
     if identifier && !computed {
         let name = IdentifierName::new(SPAN, ast.allocator().alloc_str(name), ast);
         return (
@@ -448,6 +476,7 @@ pub(super) fn callee<'s, 'a>(callee: &'s Expression<'a>) -> Option<&'s Expressio
 impl<'a> Builder<'a> {
     /// Room for `blocks` block literals that leave out `omitted` operands:
     /// at most two allocations, none when the capacity is there.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
     pub fn reserve_shapes(&mut self, blocks: usize, omitted: usize) {
         self.shapes.reserve(blocks);
         self.omitted.reserve(omitted);
@@ -564,7 +593,7 @@ impl<'a> Builder<'a> {
         keys: impl ExactSizeIterator<Item = Key>,
         text: impl Fn(u32) -> &'s str,
         info: u32,
-    ) -> Result<J<'a>, Unsupported> {
+    ) -> J<'a> {
         let start = mark.0 as usize;
         let count = self.operands.len() - start;
         assert_eq!(count, keys.len(), "one operand per key of the object");
@@ -573,9 +602,7 @@ impl<'a> Builder<'a> {
         let mut kept = PURITY | flag::DELAY_SAFE;
         for (operand, key) in self.operands.drain(start..).zip(keys) {
             facts.add(operand.row);
-            if operand.row.kind == Kind::Spread {
-                return Err(Unsupported("standalone spread"));
-            }
+            assert!(operand.row.kind != Kind::Spread, "{MISPLACED_SPREAD}");
             let key = match key {
                 Key::Name(name) => property_key(text(name), &self.ast),
                 Key::Symbol => symbol_key(&self.ast),
@@ -591,7 +618,7 @@ impl<'a> Builder<'a> {
         self.steps += count as u64;
         let expr = Expression::new_object_expression(SPAN, properties, &self.ast);
         let flags = facts.of(kept);
-        Ok(self.attach(
+        self.attach(
             expr,
             Row {
                 flags,
@@ -599,13 +626,13 @@ impl<'a> Builder<'a> {
                 aux: 0,
                 payload: info,
             },
-        ))
+        )
     }
 
     /// The literal `tag` (OCaml `js_exp_make.ml`, `literal_tag`), without a
     /// row: a leaf of the print form. O(length of the literal).
-    pub(super) fn scalar(&mut self, tag: Scalar<'_>) -> Result<Expression<'a>, Unsupported> {
-        Ok(match tag {
+    pub(super) fn scalar(&mut self, tag: Scalar<'_>) -> Expression<'a> {
+        match tag {
             Scalar::String(text) => string(text, &self.ast),
             Scalar::Int(value) => {
                 let literal = self.numeric(value.unsigned_abs() as f64);
@@ -615,7 +642,7 @@ impl<'a> Builder<'a> {
                     literal
                 }
             }
-            Scalar::Float(text) => self.float_literal(text)?,
+            Scalar::Float(text) => self.float_literal(text),
             Scalar::BigInt(text) => {
                 let mut digits = std::mem::take(&mut self.text);
                 let positive = crate::types::typecore::parse_bigint_literal_into(text, &mut digits);
@@ -626,7 +653,7 @@ impl<'a> Builder<'a> {
             Scalar::Bool(value) => Expression::new_boolean_literal(SPAN, value, &self.ast),
             Scalar::Null => Expression::new_null_literal(SPAN, &self.ast),
             Scalar::Undefined => identifier("undefined", &self.ast),
-        })
+        }
     }
 
     /// A block literal of the operands since `mark`, in the form `tag` gives
@@ -648,7 +675,7 @@ impl<'a> Builder<'a> {
         tag: &TagInfo,
         info: u32,
         mutability: u8,
-    ) -> Result<J<'a>, Unsupported> {
+    ) -> J<'a> {
         let start = mark.0 as usize;
         let count = self.operands.len() - start;
         let omitted_at = self.omitted.len() as u32;
@@ -660,7 +687,7 @@ impl<'a> Builder<'a> {
             trailing: 0,
             exception: false,
         };
-        let (expr, facts) = match Form::of(tag, count)? {
+        let (expr, facts) = match Form::of(tag, count) {
             Form::Array => {
                 let (elements, facts) = self.elements(mark);
                 (
@@ -681,7 +708,7 @@ impl<'a> Builder<'a> {
                     count + usize::from(shape.leading + shape.trailing + u8::from(shape.exception));
                 let mut properties = ArenaVec::with_capacity_in(room, &self.ast);
                 if let Some((name, value)) = tag {
-                    let value = self.scalar(value.into())?;
+                    let value = self.scalar(value.into());
                     properties.push(property(property_key(name, &self.ast), value, &self.ast));
                 }
                 let mut facts = Facts::NONE;
@@ -699,7 +726,7 @@ impl<'a> Builder<'a> {
                         Kind::Undefined if optional => {
                             omitted.push(Omitted((index as u32) << 1 | u32::from(operand.row.aux)));
                         }
-                        Kind::Spread => return Err(Unsupported("standalone spread")),
+                        Kind::Spread => panic!("{MISPLACED_SPREAD}"),
                         _ => {
                             let entry = property(property_key(name, ast), operand.expr, ast);
                             if let ObjectPropertyKind::ObjectProperty(node) = &entry
@@ -725,7 +752,7 @@ impl<'a> Builder<'a> {
         let flags = facts.of(PURITY | flag::DELAY_SAFE);
         let payload = self.shapes.len() as u32;
         self.shapes.push(shape);
-        Ok(self.attach(
+        self.attach(
             expr,
             Row {
                 flags,
@@ -733,7 +760,7 @@ impl<'a> Builder<'a> {
                 aux: mutability,
                 payload,
             },
-        ))
+        )
     }
 
     /// Take the optional fields that have become `undefined` out of a block
@@ -741,6 +768,7 @@ impl<'a> Builder<'a> {
     /// the block gets the form and the row [`Builder::block_literal`] would
     /// have given it, with a shape and a run of its own. One step per operand
     /// left out, those that were included, and one read per property.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
     pub(super) fn leave_out(&mut self, node: &mut ObjectExpression<'a>) {
         let id = node.node_id.get().index();
         let shape = self.shape(self.rows[id]);
@@ -880,23 +908,19 @@ impl<'a> Builder<'a> {
         &mut self,
         mark: Mark,
         segments: usize,
-    ) -> Result<(ArenaVec<'a, Expression<'a>>, Facts), Unsupported> {
+    ) -> (ArenaVec<'a, Expression<'a>>, Facts) {
         let start = mark.0 as usize;
         let count = self.operands.len() - start;
-        if segments != count + 1 {
-            return Err(Unsupported("template segment count"));
-        }
+        assert_eq!(segments, count + 1, "the segments of a template stand around its values");
         let mut values = ArenaVec::with_capacity_in(count, &self.ast);
         let mut facts = Facts::NONE;
         for operand in self.operands.drain(start..) {
-            if operand.row.kind == Kind::Spread {
-                return Err(Unsupported("standalone spread"));
-            }
+            assert!(operand.row.kind != Kind::Spread, "{MISPLACED_SPREAD}");
             facts.add(operand.row);
             values.push(operand.expr);
         }
         self.steps += count as u64;
-        Ok((values, facts))
+        (values, facts)
     }
 
     /// The template of `segments` and the operands since `mark` between them,
@@ -908,16 +932,16 @@ impl<'a> Builder<'a> {
         segments: impl ExactSizeIterator<Item = &'s str>,
         mark: Mark,
         info: u32,
-    ) -> Result<J<'a>, Unsupported> {
-        let (values, facts) = self.values(mark, segments.len())?;
+    ) -> J<'a> {
+        let (values, facts) = self.values(mark, segments.len());
         let literal = values.is_empty();
-        let mut flags = facts.of(PURITY | flag::DELAY_SAFE) | flag::DUPLICABLE;
+        let mut flags = facts.of(PURITY | flag::DELAY_SAFE);
         if literal {
-            flags |= flag::SUBEXPR;
+            flags |= flag::SUBEXPR | flag::DUPLICABLE;
         }
         let quasi = self.quasi(segments, values);
         let expr = Expression::TemplateLiteral(ArenaBox::new_in(quasi, &self.ast));
-        Ok(self.attach(
+        self.attach(
             expr,
             Row {
                 flags,
@@ -925,7 +949,7 @@ impl<'a> Builder<'a> {
                 aux: u8::from(literal),
                 payload: info,
             },
-        ))
+        )
     }
 
     /// `tag` applied to the template of `segments` and the operands since
@@ -937,17 +961,15 @@ impl<'a> Builder<'a> {
         segments: impl ExactSizeIterator<Item = &'s str>,
         mark: Mark,
         info: u32,
-    ) -> Result<J<'a>, Unsupported> {
-        if tag.row.kind == Kind::Spread {
-            return Err(Unsupported("standalone spread"));
-        }
-        let (values, mut facts) = self.values(mark, segments.len())?;
+    ) -> J<'a> {
+        debug_assert!(tag.row.kind != Kind::Spread, "{MISPLACED_SPREAD}");
+        let (values, mut facts) = self.values(mark, segments.len());
         facts.add(tag.row);
         let flags = facts.of(PURITY);
         let quasi = self.quasi(segments, values);
         let expr =
             Expression::new_tagged_template_expression(SPAN, tag.expr, None, quasi, &self.ast);
-        Ok(self.attach(
+        self.attach(
             expr,
             Row {
                 flags,
@@ -955,7 +977,7 @@ impl<'a> Builder<'a> {
                 aux: 0,
                 payload: info,
             },
-        ))
+        )
     }
 
     /// The JavaScript expression a JSON template holds; `info` is the
@@ -965,16 +987,16 @@ impl<'a> Builder<'a> {
     /// outside the arena for itself and recurses on the nesting of the text:
     /// the exception THREE_TREES 11.4, "T6c: the shaped literals", decision 7
     /// names.
-    pub fn json(&mut self, text: &str, info: u32) -> Result<J<'a>, Unsupported> {
+    pub fn json(&mut self, text: &str, info: u32) -> J<'a> {
         let allocator = self.ast.allocator();
         let source = literal::arena_string(text, allocator);
         // The spelling of a regular expression.
         self.keep_verbatim(text);
         let expr = oxc_parser::Parser::new(allocator, source, oxc_span::SourceType::mjs())
             .parse_expression()
-            .map_err(|_| Unsupported("invalid JSON expression"))?;
+            .expect("the check of the external parsed this text");
         let flags = PURITY | flag::DELAY_SAFE | flag::SUBEXPR;
-        Ok(self.attach(
+        self.attach(
             expr,
             Row {
                 flags,
@@ -982,7 +1004,7 @@ impl<'a> Builder<'a> {
                 aux: 0,
                 payload: info,
             },
-        ))
+        )
     }
 
     /// `callee.apply(null, args)`, `args` one array expression. O(1).
@@ -1088,9 +1110,10 @@ impl<'a> Builder<'a> {
         )
     }
 
-    /// The number of operands of a node this file builds, the omitted ones
-    /// counted: as many as its constructor was given. O(1). Panics on any
-    /// other node (T6g adds the kinds of `emit/builder.rs`).
+    /// The number of operands of a node, the omitted ones counted: as many as
+    /// its constructor was given. O(1). Panics on a function literal and on a
+    /// JSX element.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
     pub fn arity(&self, expr: &Expression<'a>) -> usize {
         let row = self.row(expr);
         match (row.kind, expr) {
@@ -1108,16 +1131,34 @@ impl<'a> Builder<'a> {
                 1 + node.quasi.expressions.len()
             }
             (Kind::Optional | Kind::Spread | Kind::Await | Kind::RecordRest, _) => 1,
-            (Kind::FlatCall, _) => 2,
-            (Kind::Json, _) => 0,
+            (Kind::FlatCall | Kind::Bin | Kind::In | Kind::StrAppend | Kind::Seq | Kind::Index, _) => 2,
+            (Kind::Cond, _) => 3,
+            (Kind::Not | Kind::Bnot | Kind::Typeof | Kind::IsNullish | Kind::Dot | Kind::Length, _) => 1,
+            // The unit value, the one argument, is not written.
+            (Kind::Call, Expression::CallExpression(node)) => 1 + node.arguments.len() + usize::from(row.aux),
+            (Kind::New, Expression::NewExpression(node)) => 1 + node.arguments.len(),
+            (
+                Kind::Var
+                | Kind::Named
+                | Kind::Qualified
+                | Kind::Number
+                | Kind::Str
+                | Kind::Bool
+                | Kind::Null
+                | Kind::Undefined
+                | Kind::Raw
+                | Kind::Json,
+                _,
+            ) => 0,
             (kind, _) => panic!("the operands of a {kind:?}"),
         }
     }
 
-    /// Operand `index` of a node this file builds, where it is, in the order
+    /// Operand `index` of a node, where it is, in the order
     /// its constructor was given them. O(1), and for a block O(log of the
     /// operands it leaves out). Panics as [`Builder::arity`] does and on an
     /// index that is not below it.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
     pub fn operand<'r>(&self, expr: &'r Expression<'a>, index: usize) -> Operand<'r, 'a> {
         let row = self.row(expr);
         assert!(
@@ -1155,6 +1196,28 @@ impl<'a> Builder<'a> {
                     None => return Operand::Undefined { unit: true },
                 }
             }
+            (Kind::Call, Expression::CallExpression(node)) => match index.checked_sub(1) {
+                None => &node.callee,
+                Some(at) => match node.arguments.get(at) {
+                    Some(value) => argument_value(value),
+                    None => return Operand::Undefined { unit: true },
+                },
+            },
+            (_, Expression::NewExpression(node)) => match index.checked_sub(1) {
+                None => &node.callee,
+                Some(at) => argument_value(&node.arguments[at]),
+            },
+            (_, Expression::UnaryExpression(node)) => &node.argument,
+            (_, Expression::BinaryExpression(node)) => [&node.left, &node.right][index],
+            (_, Expression::LogicalExpression(node)) => [&node.left, &node.right][index],
+            (_, Expression::ConditionalExpression(node)) => [&node.test, &node.consequent, &node.alternate][index],
+            (_, Expression::SequenceExpression(node)) => &node.expressions[index],
+            (_, Expression::StaticMemberExpression(node)) => &node.object,
+            (_, Expression::ComputedMemberExpression(node)) => [&node.object, &node.expression][index],
+            (_, Expression::AssignmentExpression(node)) => match index {
+                0 => return Operand::Written(&node.left),
+                _ => &node.right,
+            },
             // `callee.apply(null, args)`.
             (_, Expression::CallExpression(node)) => match index {
                 0 => callee(&node.callee).expect("the callee of a flat call"),

@@ -256,6 +256,28 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         module
     }
 
+    /// js_exp_make.ml:530 `array_index`: `object[index]`, or the element when
+    /// an array literal without effect has one at the literal `index`. A later
+    /// rule reads the element: `[1, 2][0] + 1` is `2`. Cost: O(1), plus one
+    /// step per node of the literal released.
+    pub(super) fn array_index(&mut self, object: B::E, index: B::E) -> B::E {
+        let position = match self.js.kind(&self.arena, B::of(&object)) {
+            Kind::Array => self.js.int(&self.arena, B::of(&index)),
+            _ => None,
+        };
+        let object = match position {
+            Some(position) => match self.js.project(&mut self.arena, object, None, Some(position)) {
+                Ok(element) => {
+                    self.js.release(&mut self.arena, index);
+                    return element;
+                }
+                Err(object) => object,
+            },
+            None => object,
+        };
+        self.js.index(&mut self.arena, object, index)
+    }
+
     /// X:1434 apply_scoped_access. O(scope segments + spelling bytes).
     fn apply_scoped_access(&mut self, _cx: Cx, mut value: B::E, scopes: &[String]) -> B::E {
         for scope in scopes {
@@ -462,12 +484,14 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 let index = self.js.pop();
                 let receiver = self.js.pop();
                 let receiver = self.apply_scoped_access(cx, receiver, &decl.scopes);
-                let target = self.js.index(&mut self.arena, receiver, index);
                 let value = match value {
+                    // The place and not the element, which OCaml reads
+                    // (js_of_lam_array.ml:30).
                     Some(value) => {
+                        let target = self.js.index(&mut self.arena, receiver, index);
                         self.js.bin_plain(&mut self.arena, crate::js_ir::BinOp::Eq, target, value)
                     }
-                    None => target,
+                    None => self.array_index(receiver, index),
                 };
                 self.add_external_effect(cx, effect, value)
             }

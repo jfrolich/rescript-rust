@@ -863,7 +863,9 @@ fn dynamic_import_only_possible_required_modules_still_mark_effects_like_ocaml()
 }
 
 #[test]
-fn required_modules_skip_dead_pure_external_bindings_like_printer() {
+fn required_modules_read_dead_declarations_like_ocaml() {
+    // js_fold_basic.ml:31-49 reads every declaration, whatever its status. A
+    // dead one at the top level is gone by then: the shake drops it.
     let mut compiler = LambdaCompiler::new();
     let dead_info = IdentInfo {
         used_stats: UsedStats::DeadPure,
@@ -892,10 +894,8 @@ fn required_modules_skip_dead_pure_external_bindings_like_printer() {
 
     let modules = compiler.collect_required_modules(&block);
 
-    assert!(
-        modules.is_empty(),
-        "dead pure bindings are omitted by the printer, so they must not keep module deps"
-    );
+    let names: Vec<_> = modules.iter().map(|module| module.sort_name()).collect();
+    assert_eq!(names, ["./x"]);
 }
 
 #[test]
@@ -1435,4 +1435,32 @@ fn obj_polyvar_int_field_call_argument_is_bound() {
     assert_eq!(compiled.prelude.len(), 1, "the call is bound first");
     let printed = print_expr(&compiler.j, compiled.expr);
     assert!(printed.contains("switch (tmp)"), "{printed}");
+}
+
+/// `M.x()` and `import(M.y)`, in both orders, without inlining between
+/// modules: the call asks for `M` where it is compiled. In a whole program the
+/// inliner has asked for the module of every called member before that.
+#[test]
+fn a_called_member_asks_for_its_module_where_it_is_compiled() {
+    use crate::lambda::{ApInfo, ApplyStatus, FieldDbgInfo};
+    use crate::lambda::lam_primitive::ImportSource;
+    let id = Ident::create_persistent("M");
+    for call_first in [true, false] {
+        let mut compiler = LambdaCompiler::new();
+        assert!(!compiler.cross_module_inline);
+        let mut a = LamArena::new();
+        let module = a.global_module(id);
+        let info = FieldDbgInfo::Module { name: "x".into() };
+        let member = a.prim_raw(Primitive::Pfield(0, info), &[module], LamLoc::NONE);
+        let unit = a.unit();
+        let info = ApInfo { loc: LamLoc::NONE, status: ApplyStatus::Na };
+        let call = a.apply_raw(member, &[unit], info);
+        let source = ImportSource::ImportModule { module_: id, path: vec!["y".into()] };
+        let import = a.prim_raw(Primitive::Pimport(Box::new(source)), &[], LamLoc::NONE);
+        let (first, second) = if call_first { (call, import) } else { (import, call) };
+        let root = a.seq_raw(first, second);
+        compiler.compile_expr(&mut a, root);
+        let first = compiler.asked.log.first().map(|module| module.dynamic_import);
+        assert_eq!(first, Some(!call_first), "call_first={call_first}");
+    }
 }

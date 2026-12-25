@@ -292,31 +292,8 @@ impl<'r> JsPrinter<'r> {
         self.last_new_line = false;
     }
 
-    fn expression_string_in_current_scope(&self, expr: Expr, level: u8) -> String {
-        let mut printer = Self {
-            a: self.a,
-            output: String::new(),
-            indent: 0,
-            last_new_line: false,
-            indent_str: self.indent_str,
-            name_scopes: self.name_scopes.clone(),
-            reserved_js_names: self.reserved_js_names.clone(),
-            next_fresh_stamp: self.next_fresh_stamp,
-            spare_name_scopes: Vec::new(),
-            module_path_resolver: self.module_path_resolver,
-            debug: self.debug,
-            jsx_preserve: self.jsx_preserve,
-            suppress_member_target_call_arg_group_indent: self
-                .suppress_member_target_call_arg_group_indent,
-            source_map: None,
-            generated_line: 0,
-            generated_column: 0,
-            free_vars: FreeVarScratch::default(),
-        };
-        printer.print_expression(expr, level);
-        printer.output
-    }
-
+    /// The `x` of `x === null || x === undefined`, in either order, which
+    /// prints as one test (js_dump.ml:811-820).
     fn nullish_or_target(&self, left: Expr, right: Expr) -> Option<Expr> {
         let a = self.a;
         let strict_nullish_target = |expr: Expr| -> Option<(Expr, bool)> {
@@ -336,13 +313,7 @@ impl<'r> JsPrinter<'r> {
             return None;
         }
 
-        let left_rendered = self.expression_string_in_current_scope(left_target, 0);
-        let right_rendered = self.expression_string_in_current_scope(right_target, 0);
-        if left_rendered == right_rendered {
-            Some(left_target)
-        } else {
-            None
-        }
+        super::equal::same_expression(a, left_target, right_target).then_some(left_target)
     }
 
     /// Write a character
@@ -499,10 +470,10 @@ impl<'r> JsPrinter<'r> {
 
     /// The name of a fresh identifier (`Ext_ident.create`), whose stamp no
     /// other identifier has.
-    fn fresh_scoped_name(&mut self, base: String) -> Name {
+    fn fresh_scoped_name(&mut self, base: Name) -> Name {
         let stamp = self.next_fresh_stamp;
         self.next_fresh_stamp -= 1;
-        self.add_ident(Name::new(&base), stamp)
+        self.add_ident(base, stamp)
     }
 
     /// Reserve raw JavaScript names so renamed locals cannot capture them.
@@ -708,10 +679,7 @@ impl<'r> JsPrinter<'r> {
                 // cardinal-based counter).
                 let id_name = self.ident_name(&id);
                 let finish_binding = for_range_finish_needs_binding(a, end).then(|| {
-                    self.fresh_scoped_name(format!(
-                        "{}_finish",
-                        convert_ident_atom(id.name_atom())
-                    ))
+                    self.fresh_scoped_name(finish_name(id.name_atom().as_str(), &mut String::new()))
                 });
 
                 self.write("for ");
@@ -847,6 +815,8 @@ impl<'r> JsPrinter<'r> {
                 self.with_indent(1, |this| this.print_expression(expr, 0));
                 self.write(") {");
                 self.indent();
+                // `P.brace_vgroup` (ext_pp.ml:174), seen where no case is left.
+                self.newline();
 
                 for (value, clause) in &info.clauses {
                     self.print_int_case(*value, clause);
@@ -861,8 +831,10 @@ impl<'r> JsPrinter<'r> {
                     self.dedent();
                 }
 
+                // `P.brace_vgroup` (ext_pp.ml:178): a line of its own also
+                // after the newline of an empty `default:`.
                 self.dedent();
-                self.newline();
+                self.force_newline();
                 self.write_char('}');
             }
 
@@ -874,6 +846,8 @@ impl<'r> JsPrinter<'r> {
                 self.with_indent(1, |this| this.print_expression(expr, 0));
                 self.write(") {");
                 self.indent();
+                // `P.brace_vgroup` (ext_pp.ml:174), seen where no case is left.
+                self.newline();
 
                 for clause in &info.clauses {
                     self.print_string_case(clause);
@@ -888,8 +862,10 @@ impl<'r> JsPrinter<'r> {
                     self.dedent();
                 }
 
+                // `P.brace_vgroup` (ext_pp.ml:178): a line of its own also
+                // after the newline of an empty `default:`.
                 self.dedent();
-                self.newline();
+                self.force_newline();
                 self.write_char('}');
             }
 
@@ -1082,31 +1058,29 @@ impl<'r> JsPrinter<'r> {
         self.write(&var_name);
 
         if let Some(value) = decl.value {
-            if !is_undefined_literal(a, value) {
-                self.write(" = ");
-                if let Some((_, info)) = fun {
-                    // OCaml reference: compiler/core/js_dump.ml:337-360 builds
-                    // `set_env` including `Name_non_top id`, then
-                    // compiler/core/js_dump.ml:411-414 prints the function in
-                    // `inner_cxt`.
-                    // That makes the function's own binding name reserved inside
-                    // the body, so body-local bindings with the same source name
-                    // get `$N` suffixes.
-                    self.print_function_expression(FunctionPrintContext {
-                        is_method: info.is_method,
-                        params: a.ident_slice(info.params),
-                        body: a.stmts(info.body),
-                        return_unit: info.return_unit,
-                        async_: info.async_,
-                        directive: info.directive.map(|d| a.text(d)),
-                        function_ident: Some(&decl.ident),
-                        reserved_idents: reserved_idents.as_deref(),
-                        operand: false,
-                        head: 0,
-                    });
-                } else {
-                    self.print_expression(value, 1);
-                }
+            self.write(" = ");
+            if let Some((_, info)) = fun {
+                // OCaml reference: compiler/core/js_dump.ml:337-360 builds
+                // `set_env` including `Name_non_top id`, then
+                // compiler/core/js_dump.ml:411-414 prints the function in
+                // `inner_cxt`.
+                // That makes the function's own binding name reserved inside
+                // the body, so body-local bindings with the same source name
+                // get `$N` suffixes.
+                self.print_function_expression(FunctionPrintContext {
+                    is_method: info.is_method,
+                    params: a.ident_slice(info.params),
+                    body: a.stmts(info.body),
+                    return_unit: info.return_unit,
+                    async_: info.async_,
+                    directive: info.directive.map(|d| a.text(d)),
+                    function_ident: Some(&decl.ident),
+                    reserved_idents: reserved_idents.as_deref(),
+                    operand: false,
+                    head: 0,
+                });
+            } else {
+                self.print_expression(value, 1);
             }
         }
 
@@ -1565,6 +1539,8 @@ impl<'r> JsPrinter<'r> {
         }
     }
 
+    /// js_dump.ml:219 `exp_need_paren ~arrow:true`: whether the body of an
+    /// arrow function needs parentheses. One step per `Some` around it.
     fn arrow_expr_needs_paren(&self, expr: Expr) -> bool {
         let a = self.a;
         match a.ek(strip_some(a, expr)) {
@@ -1573,6 +1549,7 @@ impl<'r> JsPrinter<'r> {
             ExprKind::Fun(_) | ExprKind::Object(_) | ExprKind::JsonLiteral(_) => true,
             ExprKind::RawJsCode(info) => !a.raw(info).is_stmt,
             ExprKind::CamlBlock(..) => is_object(a, strip_some(a, expr)),
+            ExprKind::Call(callee, ..) => matches!(a.ek(callee), ExprKind::RawJsCode(_)),
             _ => false,
         }
     }
@@ -1713,15 +1690,14 @@ impl<'r> JsPrinter<'r> {
                     this.print_object_entries(1, false, 0..count, |this, index| {
                         let spread_count = usize::from(jsx.spread.is_some());
                         if index < spread_count {
-                            this.write("...");
-                            this.print_expression(jsx.spread.unwrap(), 13);
+                            this.print_object_entry(PropName::RecordSpread, jsx.spread.unwrap());
                         } else if let Some((name, value)) = props.get(index - spread_count) {
                             this.print_object_entry(*name, *value);
                         } else {
                             this.write("children: ");
                             let children = a.exprs(jsx.children.unwrap());
                             match children {
-                                [child] if !jsx.multi => this.print_expression(*child, 1),
+                                [child] if !jsx.multi => this.print_property_value(*child),
                                 children => this.print_array_literal(children),
                             }
                         }
@@ -2198,7 +2174,10 @@ impl<'r> JsPrinter<'r> {
                     // argument so `Some(())` prints as `Primitive_option.some()`.
                     self.write("Primitive_option.some(");
                     if !matches!(a.ek(e), ExprKind::Undefined { is_unit: true }) {
-                        self.print_expression(e, 1);
+                        // It prints as a call (js_dump.ml:862), so a function
+                        // has no mark, as in `ExprKind::Call`.
+                        let mark = !matches!(a.ek(e), ExprKind::Fun(_));
+                        self.print_expression_with_mark(e, 1, mark);
                     }
                     self.write_char(')');
                 }
@@ -2256,7 +2235,7 @@ impl<'r> JsPrinter<'r> {
                     |this, (field_name, elem)| {
                         this.print_literal_property_name(field_name);
                         this.write(": ");
-                        this.print_expression(elem, 1);
+                        this.print_property_value(elem);
                     },
                 );
             }
@@ -2300,7 +2279,7 @@ impl<'r> JsPrinter<'r> {
                         (Some(field_name), Some(elem)) => {
                             this.print_literal_property_name(field_name);
                             this.write(": ");
-                            this.print_expression(elem, 1);
+                            this.print_property_value(elem);
                         }
                         _ => unreachable!("inline record literal properties stay aligned"),
                     },
@@ -2314,7 +2293,7 @@ impl<'r> JsPrinter<'r> {
                         let field_name = convert_ident_cow(field_name);
                         this.print_literal_property_name(&field_name);
                         this.write(": ");
-                        this.print_expression(*elem, 1);
+                        this.print_property_value(*elem);
                     },
                 );
             }
@@ -2328,9 +2307,9 @@ impl<'r> JsPrinter<'r> {
                         self.write_char('(');
                     }
                     self.write("{hd: ");
-                    self.print_expression(*hd, 1);
+                    self.print_property_value(*hd);
                     self.write(", tl: ");
-                    self.print_expression(*tl, 1);
+                    self.print_property_value(*tl);
                     self.write_char('}');
                     if needs_paren {
                         self.write_char(')');
@@ -2349,7 +2328,7 @@ impl<'r> JsPrinter<'r> {
                                 }
                             }
                             this.write(": ");
-                            this.print_expression(*elem, 1);
+                            this.print_property_value(*elem);
                         },
                     );
                 } else {
@@ -2377,7 +2356,7 @@ impl<'r> JsPrinter<'r> {
                                 this.write("_");
                                 this.write(&i.to_string());
                                 this.write(": ");
-                                this.print_expression(elem, 1);
+                                this.print_property_value(elem);
                             }
                             (Some(i), None) if i == usize::MAX => {
                                 this.print_property_name(PropName::Symbol);
@@ -2410,7 +2389,7 @@ impl<'r> JsPrinter<'r> {
                         } else {
                             this.write("NAME: ");
                         }
-                        this.print_expression(value, 1);
+                        this.print_property_value(value);
                     },
                 );
             }
@@ -2485,7 +2464,7 @@ impl<'r> JsPrinter<'r> {
             this.print_literal_property_name(name);
             this.write(": ");
             if let Some(value) = value {
-                this.print_expression(*value, 1);
+                this.print_property_value(*value);
             } else {
                 this.write("new Error()");
             }
@@ -2589,9 +2568,21 @@ impl<'r> JsPrinter<'r> {
             PropName::Lit(_) | PropName::Symbol => {
                 self.print_property_name(name);
                 self.write(": ");
-                self.print_expression(value, 1);
+                self.print_property_value(value);
             }
         }
+    }
+
+    /// The value of a property after its colon. A variable is written by name
+    /// there, not as an expression, so it is not mapped (js_dump.ml:1146).
+    /// O(1) besides printing the value.
+    fn print_property_value(&mut self, value: Expr) {
+        let variable = match self.a.ek(value) {
+            ExprKind::Var(_) => true,
+            ExprKind::Qualified(q) => self.a.qual(q).1.is_none(),
+            _ => false,
+        };
+        self.print_expression_with_mark(value, 1, !variable);
     }
 
     fn print_member_target_expression(&mut self, expr: Expr, extra_group_indent: bool) {
@@ -2701,7 +2692,7 @@ impl<'r> JsPrinter<'r> {
         let s = match n {
             Number::Float(f) => normalize_float_literal_for_js(&f.f),
             Number::Int { i, c: Some(c) } => {
-                format!("/* {} */{}", format_char_comment(*c), i)
+                format!("/* {} */{}", crate::string_literal::string_of_int_as_char(*c), i)
             }
             Number::Int { i, c: None } => format!("{}", i),
             Number::BigInt(b) => {
@@ -3241,20 +3232,6 @@ fn single_arrow_function_expr(a: &JsArena, body: &[Stmt]) -> Option<Expr> {
     }
 }
 
-fn format_char_comment(codepoint: i32) -> String {
-    let escaped = match char::from_u32(codepoint as u32) {
-        Some('\'') => "\\'".to_string(),
-        Some('\\') => "\\\\".to_string(),
-        Some('\n') => "\\n".to_string(),
-        Some('\t') => "\\t".to_string(),
-        Some('\r') => "\\r".to_string(),
-        Some('\u{8}') => "\\b".to_string(),
-        Some(c) => c.to_string(),
-        None => "?".to_string(),
-    };
-    format!("'{escaped}'")
-}
-
 /// The JavaScript text of the float literal `float_str` (js_number.ml,
 /// `caml_float_literal_to_js_string`): the one normalization of a float, as a
 /// constant and as the tag of a constructor. Where OCaml drops the zeros in
@@ -3418,6 +3395,18 @@ pub(crate) fn convert_ident_cow(name: &str) -> Cow<'_, str> {
     } else {
         mangle_ident_name(name)
     }
+}
+
+/// The name, before its suffix, of the variable that holds the bound of the
+/// range loop over `name`: `_finish` goes behind the name as written, which is
+/// converted after that (js_dump.ml:1361), so the loop over `default` has
+/// `default_finish` beside `$$default`. `spelling` is scratch.
+/// Cost: O(name bytes) and one interning.
+pub(crate) fn finish_name(name: &str, spelling: &mut String) -> Name {
+    spelling.clear();
+    spelling.push_str(name);
+    spelling.push_str("_finish");
+    Name::new(&convert_ident_cow(spelling))
 }
 
 /// Write identifier conversion into retained storage. O(spelling bytes).
@@ -3907,7 +3896,8 @@ pub(crate) fn is_js_keyword_or_global(s: &str) -> bool {
     is_reserved_word(s)
         || matches!(
             s,
-            "await"
+            "let"
+                | "await"
                 | "static"
                 | "yield"
                 | "implements"
@@ -4178,6 +4168,40 @@ mod tests {
     use crate::js_ir::test_util::{test_fun, test_props};
     use crate::js_ir::{CallInfo, JsRawInfo, ModuleId};
     use crate::lambda::TagInfo;
+
+    /// `P.brace_vgroup` (ext_pp.ml:178) closes on a line of its own.
+    #[test]
+    fn an_empty_default_leaves_the_closing_brace_on_its_own_line() {
+        let mut j = JsArena::new();
+        let clause = Clause {
+            body: j.stmt_list(&[]),
+            should_break: true,
+            comment: None,
+            source_loc: None,
+        };
+        let empty = Some(j.stmt_list(&[]));
+        let int = j.int_switch_id(IntSwitchInfo {
+            clauses: vec![(1, clause)],
+            default: empty,
+        });
+        let string = j.string_switch_id(StringSwitchInfo {
+            clauses: vec![StringClauseInfo {
+                tag_type: SwitchCaseTag::Int(1),
+                clause,
+            }],
+            default: empty,
+        });
+        let x = JE::var(Ident::create_local("x"), &mut j);
+        for kind in [StmtKind::IntSwitch(x, int), StmtKind::StringSwitch(x, string)] {
+            let stmt = j.stmt(kind);
+            let mut printer = JsPrinter::new(&j);
+            printer.print_statements(&[stmt], false);
+            assert_eq!(
+                printer.into_output(),
+                "switch (x) {\n  case 1 :\n    break;\n  default:\n    \n}"
+            );
+        }
+    }
 
     /// Prints `body` as a function body.
     fn print_function_body_of(j: &JsArena, body: &[Stmt], return_unit: bool) -> String {
@@ -4795,6 +4819,11 @@ exception Failed(int)
                 "return (1)`a${x}`;",
             ),
         ];
+        // Without parentheses JavaScript reads this text as the same program.
+        let more = [(
+            "let f = n => for i in sql`p${{use(1); num()}}q` to n { use(i) }",
+            "for (let i = sql`p${(use(1), num())}q`; i <= n; ++i) {",
+        )];
         let kept = [
             (
                 "let f = () => { ignore(Some({\"a\": num()})); g() }",
@@ -4841,7 +4870,7 @@ exception Failed(int)
             ),
             (r#"let f = x => pow(x, void(x))"#, "return x ** void(x);"),
         ];
-        for (source, expected) in changed.into_iter().chain(kept) {
+        for (source, expected) in changed.into_iter().chain(more).chain(kept) {
             let options = CompilerOptions {
                 nopervasives: true,
                 ..CompilerOptions::default()
@@ -7727,6 +7756,52 @@ module JsxC = { type props = {} }
         assert_eq!(print_expr(&j, expr), "{\n  RE_EXN_ID: \"Not_found\"\n}");
     }
 
+    /// js_dump.ml:219 `exp_need_paren`: a block that prints as an object is
+    /// in parentheses as a statement, one that prints as an array is not.
+    #[test]
+    fn a_block_statement_that_prints_an_object_is_in_parentheses() {
+        let tags = [
+            (TagInfo::Extension, true),
+            (TagInfo::Module(vec!["value".to_string()]), true),
+            (TagInfo::Tuple, false),
+        ];
+        for (tag, parentheses) in tags {
+            let mut j = JsArena::new();
+            let items = JE::list(&[JE::string("a", &mut j)], &mut j);
+            let tag = j.tag_id(tag);
+            let block = JE::new(ExprKind::CamlBlock(items, MutableFlag::Immutable, tag), &mut j);
+            let mut printer = JsPrinter::with_capacity(&j, 0);
+            printer.print_expression_statement(block);
+            assert_eq!(printer.into_output().starts_with('('), parentheses);
+        }
+    }
+
+    /// js_dump.ml:219: a call of raw code is in parentheses as a statement and
+    /// as the body of an arrow. So is what a `Some` holds, for which OCaml
+    /// leaves them out in a statement and prints no JavaScript.
+    #[test]
+    fn some_and_a_call_of_raw_code_are_in_parentheses() {
+        let mut j = JsArena::new();
+        let items = JE::list(&[JE::string("a", &mut j), JE::string("b", &mut j)], &mut j);
+        let tag = j.tag_id(TagInfo::Extension);
+        let block = JE::new(ExprKind::CamlBlock(items, MutableFlag::Immutable, tag), &mut j);
+        let some = JE::new(ExprKind::OptionalBlock(block, true), &mut j);
+        let raw = j.raw_id(JsRawInfo { code: "f".to_string(), is_stmt: false });
+        let raw = JE::new(ExprKind::RawJsCode(raw), &mut j);
+        let call = JE::call(raw, &[], CallInfo::default(), &mut j);
+        let printer = JsPrinter::with_capacity(&j, 0);
+        for (expr, arrow, expected) in
+            [(some, true, true), (some, false, true), (call, true, true), (call, false, true)]
+        {
+            let parentheses = if arrow {
+                printer.arrow_expr_needs_paren(expr)
+            } else {
+                JsPrinter::statement_needs_paren(&j, expr, &mut 0)
+            };
+            assert_eq!(parentheses, expected, "arrow {arrow}");
+        }
+    }
+
     #[test]
     fn test_print_record_extension_exception_uses_named_fields() {
         let mut j = JsArena::new();
@@ -7850,6 +7925,16 @@ module JsxC = { type props = {} }
         let head = "switch ((() => {\n    let b = 9;\n    return 0;\n  })()) {\n  default:\n    break;\n}";
         assert_eq!(print_stmts(&j, &[int]), head);
         assert_eq!(print_stmts(&j, &[string]), head);
+    }
+
+    #[test]
+    fn test_print_switch_without_cases_has_an_empty_line() {
+        let mut j = JsArena::new();
+        let tag = Ident::create_local("tag");
+        let ints = JS::int_switch(JE::var(tag, &mut j), Vec::new(), None, &mut j);
+        let strings = JS::string_switch(JE::var(tag, &mut j), Vec::new(), None, &mut j);
+        assert_eq!(print_stmts(&j, &[ints]), "switch (tag) {\n  \n}");
+        assert_eq!(print_stmts(&j, &[strings]), "switch (tag) {\n  \n}");
     }
 
     #[test]

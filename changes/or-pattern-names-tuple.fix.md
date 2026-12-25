@@ -1,0 +1,1 @@
+- Compile an or-pattern that names a matched tuple, such as `((_, _) as x) | x`; the compiler crashed on it.

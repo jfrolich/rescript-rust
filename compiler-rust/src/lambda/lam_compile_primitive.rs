@@ -4,19 +4,19 @@
 //! Extracted from `lam_compile.rs` for organization.
 
 use super::js_exp_make::{
-    bool_literal, both_bigint_literals, both_bool_literals, both_float_literals, both_int_literals,
+    array_index, bool_literal, both_bigint_literals, both_bool_literals, both_float_literals, both_int_literals,
     both_string_literals, compare_bigint_literals, compare_bool_literals, compare_string_literals,
     comparison_to_binop, comparison_to_float_binop, comparison_to_runtime_member,
     compile_int_equality, compile_nullish_strict_comparison, compile_raw_comparison, int_bnot,
     int_expr, int_literal, int32_add, int32_band, int32_bor, int32_bxor, int32_lsl, int32_lsr,
     int32_minus, int32_mul, int32_pow, is_nullish_literal, is_optional_block, is_type_object_expr,
-    is_zero_int, js_expr_no_side_effects, js_seq, ocaml_typeof_expr, runtime_compare_call_args,
+    is_zero_int, js_seq, ocaml_typeof_expr, runtime_compare_call_args,
     to_int32,
 };
 use super::lam_compile::{Compiled, LambdaCompiler, OutputFinished};
 use crate::ident::Ident;
 use crate::js_ir::arena::{Block, Expr, ExprKind, JsArena, PropName};
-use crate::js_ir::build::{exp as JE, stmt as JS};
+use crate::js_ir::build::{exp as JE, expression_has_no_side_effects, stmt as JS};
 use crate::js_ir::op::{LengthObject, MutableFlag, Number};
 use crate::js_ir::{BinOp, CallInfo};
 use crate::lambda::LamLoc;
@@ -246,7 +246,7 @@ impl LambdaCompiler {
                 self.runtime_call_expr("Primitive_string", "getChar", compiled_args.into_vec())
             }
             Parrayrefu => match <[Expr; 2]>::try_from(compiled_args.as_slice()) {
-                Ok([array, index]) => JE::new(ExprKind::ArrayIndex(array, index), &mut self.j),
+                Ok([array, index]) => array_index(array, index, &mut self.j),
                 _ => JE::undefined(false, &mut self.j),
             },
             Parrayrefs => {
@@ -254,6 +254,8 @@ impl LambdaCompiler {
             }
             Parraysetu => match <[Expr; 3]>::try_from(compiled_args.as_slice()) {
                 Ok([array, index, value]) => {
+                    // The place and not the element, which OCaml reads
+                    // (js_of_lam_array.ml:30).
                     let target = JE::new(ExprKind::ArrayIndex(array, index), &mut self.j);
                     let assign = JE::bin(BinOp::Eq, target, value, &mut self.j);
                     let unit = JE::undefined(false, &mut self.j);
@@ -952,8 +954,8 @@ impl LambdaCompiler {
                     && matches!(self.j.ek(right), ExprKind::Undefined { .. }))
                     || (matches!(self.j.ek(left), ExprKind::Undefined { .. })
                         && is_optional_block(&self.j, right)))
-                    && js_expr_no_side_effects(&self.j, left)
-                    && js_expr_no_side_effects(&self.j, right)
+                    && expression_has_no_side_effects(&self.j, left)
+                    && expression_has_no_side_effects(&self.j, right)
                 {
                     return JE::bool(false, &mut self.j);
                 }
@@ -969,18 +971,14 @@ impl LambdaCompiler {
                         && matches!(self.j.ek(right), ExprKind::Number(_)))
                     || (matches!(self.j.ek(left), ExprKind::Number(_))
                         && matches!(self.j.ek(right), ExprKind::CamlBlock(_, _, _))))
-                    && js_expr_no_side_effects(&self.j, left)
-                    && js_expr_no_side_effects(&self.j, right)
+                    && expression_has_no_side_effects(&self.j, left)
+                    && expression_has_no_side_effects(&self.j, right)
                 {
                     return JE::bool(true, &mut self.j);
                 }
 
-                // OCaml's `Js_exp_make.int_comp` falls through to
-                // `bin NotEqEq e0 e1` for the non-special Cneq cases — and
-                // OCaml's `bin` has no NotEqEq case, so the construction is
-                // effectively raw. `Expression::bin`'s `fold_strict_comparison`
-                // would fold `3 !== null` to `true` via the nullish-impossible
-                // rule, diverging from OCaml. Use a raw `Bin` here.
+                // js_exp_make.ml:1547 `int_comp` ends in `bin NotEqEq`, which
+                // folds nothing.
                 JE::raw_bin(comparison_to_binop(cmp), left, right, &mut self.j)
             }
             Comparison::Lt | Comparison::Le | Comparison::Gt | Comparison::Ge => {

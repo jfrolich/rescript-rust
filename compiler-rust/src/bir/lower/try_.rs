@@ -8,6 +8,9 @@ pub(super) struct Try(pub u32);
 /// Saved operands and completed blocks as lists in flight (`L`, the
 /// interface's statement list); no owned collection per source node.
 pub(super) struct Plan<L> {
+    /// The body, the finaliser and the handler, in the order OCaml compiles
+    /// them: the two are optional arguments of `S.try_`, evaluated from right
+    /// to left (compiler/core/lam_compile.ml:1524-1546).
     nodes: [Option<NodeId>; 3],
     blocks: [Option<L>; 3],
     exception: Option<VarId>,
@@ -38,7 +41,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         }
         let frame = Try(self.tries.len() as u32);
         self.tries.push(Plan {
-            nodes: [Some(body), handler, finaliser],
+            nodes: [Some(body), finaliser, handler],
             blocks: [None; 3],
             exception,
             start,
@@ -67,9 +70,9 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         let plan = &self.tries[frame.0 as usize];
         for (index, node) in plan.nodes.iter().enumerate() {
             if let Some(node) = node {
-                let cont = if index == 2 {
+                let cont = if index == 1 {
                     Cont::Effect(Tail::No)
-                } else if (index == 0 || plan.nodes[2].is_some())
+                } else if (index == 0 || plan.nodes[1].is_some())
                     && matches!(cx.cont, Cont::Effect(Tail::Return(_)))
                 {
                     Cont::Effect(Tail::Return(Ret::InTry))
@@ -103,8 +106,8 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
 
     /// C:1503 try_statement. O(s) for the s statements of the saved lists,
     /// each adopted once by its block; no body walk. The lists are stored in
-    /// the order the children returned: the body, then the handler when
-    /// there is an exception variable, then the finaliser.
+    /// the order the children returned: the body, then the finaliser if there
+    /// is one, then the handler.
     pub(super) fn finish_try(&mut self, cx: Cx, frame: Try) -> Probed<B> {
         let plan = &self.tries[frame.0 as usize];
         let start = plan.start;
@@ -112,10 +115,11 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         let [body, second, third] = plan.blocks;
         let body = body.unwrap();
         let second = second.unwrap();
-        let (handler, finaliser) = match plan.exception {
-            Some(exception) => (Some((exception, second)), third),
+        let (finaliser, handler) = match plan.nodes[1] {
+            Some(_) => (Some(second), third),
             None => (None, Some(second)),
         };
+        let handler = plan.exception.zip(handler);
         let statement = self.js.try_(&mut self.arena, body, handler, finaliser);
         self.statements.push(statement);
         let value = if matches!(cx.cont, Cont::Value(_)) {
@@ -123,8 +127,6 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 .js
                 .var(&mut self.arena, target.expect("value temporary"));
             Some(var)
-        } else if matches!(cx.cont, Cont::Effect(Tail::No)) {
-            Some(self.js.undefined(&mut self.arena, false))
         } else {
             None
         };

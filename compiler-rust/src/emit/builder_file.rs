@@ -4,7 +4,7 @@
 //! form of the module system, and the comment that says whether the module has
 //! effects. The text around the tree is that of `emit/program.rs`.
 use super::builder::{Builder, List};
-use super::program::{Tail, empty, preamble, push_comment, write};
+use super::program::{Tail, preamble, push_comment, write};
 use super::{Unsupported, literal, raw, sourcemap};
 use crate::js_ir::printer::js_export_name_cow;
 use oxc_allocator::{Box as ArenaBox, GetAllocator, Vec as ArenaVec};
@@ -45,8 +45,6 @@ pub(crate) struct File<'f> {
     pub imports: &'f [Import<'f>],
     pub exports: &'f [Export<'f>],
     pub side_effect: Option<&'f str>,
-    /// The unit has nothing to print, not even an import that is dynamic.
-    pub empty: bool,
 }
 
 impl<'a> Builder<'a> {
@@ -118,10 +116,10 @@ impl<'a> Builder<'a> {
     /// are written to `text`, since a directive of the tree is printed first.
     /// One step per statement, import, attribute of an import and export, and
     /// the bytes of the names of an import and an export.
-    pub fn program(&mut self, body: List, file: &File<'_>, text: &mut String) -> Program<'a> {
+    pub fn program(&mut self, body: List, file: &File<'_>, text: &mut String, mut audit: Option<&mut Vec<raw::RawSegment>>) -> Program<'a> {
         let mut statements = self.statements_of(body);
         self.steps += (file.imports.iter().map(|import| 1 + import.attributes.len()).sum::<usize>() + file.exports.len()) as u64;
-        let comments = statements.iter().map_while(|statement| self.comment(statement)).map(|comment| push_comment(text, comment)).count();
+        let comments = statements.iter().map_while(|statement| self.comment(statement)).map(|comment| push_comment(text, comment, audit.as_deref_mut())).count();
         statements.drain(..comments);
         let exports = if file.commonjs { file.exports.len() + 1 } else { 1 };
         let mut all = ArenaVec::with_capacity_in(statements.len() + file.imports.len() + exports, &self.ast);
@@ -180,15 +178,13 @@ impl<'a> Builder<'a> {
         file: &File<'_>,
         names: impl ExactSizeIterator<Item = &'n str>,
         source_map: Option<(&sourcemap::Options<'_>, &sourcemap::Spans)>,
+        mut audit: Option<&mut Vec<raw::RawSegment>>,
     ) -> Result<(String, Option<String>), Unsupported> {
         let mut text = preamble(file.directives, file.header);
-        if file.empty {
-            return Ok(empty(text, source_map.map(|(options, _)| options)));
-        }
         if source_map.is_some() && !self.raws.is_empty() {
             return Err(Unsupported("source map: verbatim raw JavaScript"));
         }
-        let mut program = self.program(body, file, &mut text);
+        let mut program = self.program(body, file, &mut text, audit.as_deref_mut());
         // Beside the imports, and what there is one of per export.
         let exports = if file.commonjs { file.exports.len() } else { usize::from(!file.exports.is_empty()) };
         let tail = Tail {
@@ -200,20 +196,25 @@ impl<'a> Builder<'a> {
             program.source_text = self.ast.allocator().alloc_str(&spans.source_text());
         }
         let mark = self.hole();
-        // A debug build prints a variable without a name as a hole of none.
+        // A variable without a name is printed as a hole of none: the naming pass
+        // and the seal decide apart what is printed, and this finds them at odds.
         let unnamed = format!("{mark}$");
-        let mut scoping = Self::scoping(names.map(|name| if cfg!(debug_assertions) && name.is_empty() { &unnamed } else { name }));
+        let mut scoping = Self::scoping(names.map(|name| if name.is_empty() { &unnamed } else { name }));
         for (index, raw) in self.raws.iter().enumerate().filter(|(_, raw)| raw.own.is_none()) {
             self.text.clear();
             write!(self.text, "{mark}{index}$").expect("writing a String cannot fail");
             scoping.set_symbol_name(SymbolId::from_usize(raw.variable as usize), self.text.as_str().into());
         }
-        let mut seen = vec![false; self.raws.len()];
+        let mut seen = std::mem::take(&mut self.seen);
+        seen.clear();
+        seen.resize(self.raws.len(), false);
         // A piece that is not seen was dropped with what it stood in.
-        write(&program, Some(scoping), text, tail, source_map, |code, text| {
-            debug_assert!(!code.contains(&unnamed), "a variable without a name is printed");
-            raw::fill(code, &mark, |index| self.piece(index), &mut seen, text, None)
-        })
+        let file = write(&program, scoping, text, tail, source_map, |code, text| {
+            assert!(!code.contains(&unnamed), "a variable without a name is printed");
+            raw::fill(code, &mark, |index| self.piece(index), &mut seen, text, audit)
+        });
+        self.seen = seen;
+        file
     }
 }
 

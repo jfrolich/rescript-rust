@@ -1,0 +1,1 @@
+- Keep the source location of `l && x` when `x && (l && x)` is shortened to `x && l`, and the same for `||`.

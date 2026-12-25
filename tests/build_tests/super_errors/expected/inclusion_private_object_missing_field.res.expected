@@ -1,0 +1,18 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/inclusion_private_object_missing_field.res[0m:[2m4:5-6:1[0m
+
+  2 [2m│[0m module M: {
+  3 [2m│[0m   type t = private {.. "a": int, "b": int}
+  [1;31m4[0m [2m│[0m } = [1;31m{[0m
+  [1;31m5[0m [2m│[0m [1;31m  type t = {"a": int}[0m
+  [1;31m6[0m [2m│[0m [1;31m}[0m
+  7 [2m│[0m 
+
+  Signature mismatch:
+  
+  Actual declaration ([36m/.../fixtures/inclusion_private_object_missing_field.res[0m:[2m5:3-21[0m):
+    type t = {"a": int}
+  
+  Expected declaration ([36m/.../fixtures/inclusion_private_object_missing_field.res[0m:[2m3:3-42[0m):
+    type t = private {.."a": int, "b": int}

@@ -75,6 +75,30 @@ impl Default for RawArena {
     }
 }
 
+/// [`RawArena::prim_folded`] on the arena.
+fn prim_folded(
+    a: &mut LamArena,
+    primitive: Primitive,
+    args: &[RawLambda],
+    loc: LamLoc,
+) -> RawLambda {
+    if matches!(args.len(), 1 | 2) {
+        let consts: Option<Vec<Lambda>> = args
+            .iter()
+            .map(|arg| {
+                a.as_const(*arg)
+                    .map(|c| Lambda::Lconst(crate::raw_lambda::lower::lower_constant(c.clone())))
+            })
+            .collect();
+        if let Some(consts) = consts
+            && let Lambda::Lconst(c) = Lambda::prim(primitive.clone(), consts, loc)
+        {
+            return a.const_(c);
+        }
+    }
+    a.prim_raw(primitive, args, loc)
+}
+
 impl RawArena {
     /// An empty arena.
     pub fn new() -> Self {
@@ -306,24 +330,7 @@ impl RawArena {
     /// the form OCaml builds them (raw constants keep a few encodings, such
     /// as an int-named polymorphic variant, until they are lowered).
     pub fn prim_folded(&self, primitive: Primitive, args: &[RawLambda], loc: LamLoc) -> RawLambda {
-        if matches!(args.len(), 1 | 2) {
-            let consts: Option<Vec<Lambda>> = {
-                let a = self.a.borrow();
-                args.iter()
-                    .map(|arg| {
-                        a.as_const(*arg).map(|c| {
-                            Lambda::Lconst(crate::raw_lambda::lower::lower_constant(c.clone()))
-                        })
-                    })
-                    .collect()
-            };
-            if let Some(consts) = consts
-                && let Lambda::Lconst(c) = Lambda::prim(primitive.clone(), consts, loc)
-            {
-                return self.const_(c);
-            }
-        }
-        self.prim(primitive, args, loc)
+        self.with(|a| prim_folded(a, primitive, args, loc))
     }
 
     /// Translcore builds conditionals through the smart `Lambda.if_`
@@ -349,7 +356,10 @@ impl RawArena {
         let shape = {
             let a = self.a.borrow();
             if let Some(c) = a.as_const(cond) {
-                Shape::Const(crate::raw_lambda::lower::lower_constant(c.clone()).eval_as_bool())
+                match crate::raw_lambda::lower::lower_constant(c.clone()).eval_as_bool() {
+                    Some(truth) => Shape::Const(truth),
+                    None => Shape::Plain,
+                }
             } else if is_assertfalse(&a, else_) {
                 Shape::Seq(cond, then_)
             } else if is_assertfalse(&a, then_) {
@@ -388,9 +398,11 @@ impl RawArena {
         self.with(|a| a.seq_raw(first, second))
     }
 
-    /// Function application.
+    /// `Lambda.apply`: a call of a function literal that only passes its
+    /// parameters to a primitive is that primitive on the arguments, here
+    /// already, so that a match on the result sees it.
     pub fn apply(&self, func: RawLambda, args: &[RawLambda], info: ApInfo) -> RawLambda {
-        self.with(|a| a.apply_raw(func, args, info))
+        self.with(|a| a.apply_building(func, args, info, prim_folded))
     }
 
     /// Switch on integer/block tag.

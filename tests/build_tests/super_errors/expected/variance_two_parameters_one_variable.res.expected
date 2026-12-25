@@ -1,0 +1,11 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/variance_two_parameters_one_variable.res[0m:[2m2:1-34[0m
+
+  1 [2m│[0m // 'p and 'q are one variable, so the sign of 'q is broken too.
+  [1;31m2[0m [2m│[0m [1;31mtype a<+'p, -'q> = {x: ('p as 'q)}[0m
+  3 [2m│[0m 
+
+  In this definition, expected parameter variances are not satisfied.
+  The 2nd type parameter was expected to be contravariant,
+  but it is injective covariant.

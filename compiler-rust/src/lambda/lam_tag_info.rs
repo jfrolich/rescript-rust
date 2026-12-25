@@ -172,6 +172,23 @@ impl TagInfo {
         }))
     }
 
+    /// Whether the block holds only some fields of its record type; the
+    /// others are `undefined`. O(1).
+    pub fn is_sparse(&self) -> bool {
+        match self {
+            TagInfo::Record(r) => r.logical_field_count.is_some(),
+            TagInfo::RecordInlined(r) => r.logical_field_count.is_some(),
+            _ => false,
+        }
+    }
+
+    /// Whether `index` is the position of a field in the record type of a
+    /// sparse block. O(1).
+    pub fn is_sparse_at(&self, index: i32) -> bool {
+        matches!(self, TagInfo::Record(record)
+            if record.logical_field_count.is_some_and(|count| usize::try_from(index).is_ok_and(|index| index < count)))
+    }
+
     /// Number of fields visible to OCaml-shape optimization decisions.
     pub fn logical_field_count(&self) -> usize {
         match self {

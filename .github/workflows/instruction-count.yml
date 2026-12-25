@@ -12,14 +12,33 @@ name: Instruction count
 # An increase can be accepted by a commit in the pull request whose message
 # has an `Instruction-count-increase:` trailer saying why.
 #
-# Trunk runs build and cache the executable of each trunk commit, so a pull
-# request normally builds only its own. When the base's is not cached, the
-# base job builds it at the same time.
+# The base is what the commit is measured against:
+# - a pull request: the trunk commit it is merged into;
+# - a push to `compiler-next`: the trunk. The figure covers everything the
+#   branch adds, so a push whose run was replaced by a newer one is measured
+#   with that one, and two runs differ by what was pushed between them;
+# - a push to the trunk: the trunk before the push;
+# - a manual run: the commit it is given.
+#
+# Trunk runs build and cache the executable of each trunk commit, so the base
+# is normally there. When it is not, the base job builds it at the same time.
 
 on:
   pull_request:
   push:
-    branches: [ocaml-to-rust-rewrite]
+    # `compiler-next` is where work is collected; the trunk takes it when it
+    # passes, because each push to the trunk publishes a nightly.
+    branches: [ocaml-to-rust-rewrite, compiler-next]
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Full hash of the commit to compare with
+        required: true
+      printer:
+        description: JavaScript printer both executables use
+        type: choice
+        options: [default, oxc]
+        default: default
 
 permissions:
   contents: read
@@ -73,71 +92,111 @@ jobs:
           path: executable/rescript
           key: ${{ env.CACHE_PREFIX }}-${{ github.sha }}
 
-  # The executable of the parent commit: the base of a pull request, or the
-  # previous trunk commit. A trunk run only reuses a cached one, for the
-  # report; it does not build it.
+  # The executable of the base.
   base:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     outputs:
-      available: ${{ steps.result.outputs.available }}
+      sha: ${{ steps.base.outputs.sha }}
     steps:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 2
 
-      - name: Find the parent commit
-        id: parent
-        run: echo "sha=$(git rev-parse HEAD^1)" >> "$GITHUB_OUTPUT"
+      - name: Find the base
+        id: base
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          GIVEN: ${{ inputs.base }}
+        run: |
+          case "$EVENT:$GITHUB_REF_NAME" in
+            pull_request:*) sha=$(git rev-parse HEAD^1) ;;
+            workflow_dispatch:*) sha=$GIVEN ;;
+            push:compiler-next)
+              sha=$(git ls-remote origin refs/heads/ocaml-to-rust-rewrite | cut -f1) ;;
+            *) sha=$BEFORE ;;
+          esac
+          git fetch --no-tags --depth=1 origin "$sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       - uses: actions/cache/restore@v5
         id: cached
         with:
           path: executable/rescript
-          key: ${{ env.CACHE_PREFIX }}-${{ steps.parent.outputs.sha }}
+          key: ${{ env.CACHE_PREFIX }}-${{ steps.base.outputs.sha }}
 
-      - name: Check out the parent commit
-        if: ${{ steps.cached.outputs.cache-hit != 'true' && github.event_name == 'pull_request' }}
-        run: git checkout --detach "${{ steps.parent.outputs.sha }}"
+      - name: Check out the base
+        if: ${{ steps.cached.outputs.cache-hit != 'true' }}
+        run: git checkout --detach "${{ steps.base.outputs.sha }}"
 
       - name: Install the pinned Rust toolchain
-        if: ${{ steps.cached.outputs.cache-hit != 'true' && github.event_name == 'pull_request' }}
+        if: ${{ steps.cached.outputs.cache-hit != 'true' }}
         run: rustup toolchain install
 
       - uses: Swatinem/rust-cache@v2
-        if: ${{ steps.cached.outputs.cache-hit != 'true' && github.event_name == 'pull_request' }}
+        if: ${{ steps.cached.outputs.cache-hit != 'true' }}
         with:
           workspaces: rewatch -> target
           shared-key: instruction-count
           save-if: false
 
       - name: Build
-        if: ${{ steps.cached.outputs.cache-hit != 'true' && github.event_name == 'pull_request' }}
+        if: ${{ steps.cached.outputs.cache-hit != 'true' }}
         run: |
           cargo build --release --locked --manifest-path rewatch/Cargo.toml
           mkdir -p executable
           cp rewatch/target/release/rescript executable/
 
-      - name: Record whether there is an executable
-        id: result
-        run: |
-          if [[ -x executable/rescript ]]; then
-            echo "available=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "No cached executable of the parent commit; nothing to compare against."
-            echo "available=false" >> "$GITHUB_OUTPUT"
-          fi
-
       - uses: actions/upload-artifact@v7
-        if: ${{ steps.result.outputs.available == 'true' }}
         with:
           name: rescript-base
           path: executable/rescript
           retention-days: 3
 
+  # What a line costs in today's checker and in the new one, both in one
+  # executable built like a release. It reports and fails on nothing but a
+  # generated unit that one of them does not accept.
+  checkers:
+    name: Instructions a line of both checkers
+    if: ${{ github.event_name == 'push' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      # Which function an instruction belongs to; the code is the same.
+      CARGO_PROFILE_BENCH_DEBUG: line-tables-only
+      CARGO_PROFILE_BENCH_STRIP: "false"
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: compiler-rust -> target
+          shared-key: checker-meter
+      - name: Install Valgrind
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends valgrind
+      - name: Build
+        run: cargo bench --locked --no-run --manifest-path compiler-rust/Cargo.toml --bench tc_units
+      - name: Measure
+        run: |
+          bench=$(find compiler-rust/target/release -name 'tc_units-*' -type f -perm -u+x | xargs ls -t | head -1)
+          python3 scripts/tc_meter.py "$bench" 10000 --work-dir "$RUNNER_TEMP/meter" --summary "$GITHUB_STEP_SUMMARY"
+          for checker in old new; do
+            echo "::group::$checker by function"
+            cg_annotate --show-percs=yes --threshold=0.5 "$RUNNER_TEMP/meter/$checker-11.cachegrind" | head -120
+            echo "::endgroup::"
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: checker-meter
+          path: ${{ runner.temp }}/meter
+          retention-days: 7
+
   compare:
     needs: [head, base]
-    if: ${{ needs.base.outputs.available == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -157,7 +216,7 @@ jobs:
           pattern: rescript-*
           path: executables
 
-      # Both executables build the parent's tests/tests, so a pull request
+      # Both executables build the base's tests/tests, so a change
       # that adds or edits tests does not change what is measured. Each
       # builds its own commit's runtime, which its executable embeds.
       #
@@ -165,12 +224,14 @@ jobs:
       # compiler walks and compares source paths, and a deeper checkout
       # alone costs about 0.08% more instructions.
       - name: Prepare the two checkouts
+        env:
+          BASE: ${{ needs.base.outputs.sha }}
         run: |
           chmod +x executables/*/rescript
-          parent=$(git rev-parse HEAD^1)
-          git worktree add --detach "$RUNNER_TEMP/base" "$parent"
+          git fetch --no-tags --depth=1 origin "$BASE"
+          git worktree add --detach "$RUNNER_TEMP/base" "$BASE"
           git worktree add --detach "$RUNNER_TEMP/head" HEAD
-          git -C "$RUNNER_TEMP/head" restore --source="$parent" --worktree -- tests/tests tests/dependencies
+          git -C "$RUNNER_TEMP/head" restore --source="$BASE" --worktree -- tests/tests tests/dependencies
           for side in base head; do
             (cd "$RUNNER_TEMP/$side" && yarn install --immutable)
           done
@@ -197,6 +258,8 @@ jobs:
           fi
 
       - name: Compare
+        env:
+          RESCRIPT_JS_PRINTER: ${{ inputs.printer == 'oxc' && 'oxc' || '' }}
         run: |
           python3 scripts/compare_build_instructions.py \
             --base executables/rescript-base/rescript "$RUNNER_TEMP/base" \
@@ -205,7 +268,7 @@ jobs:
             --work-dir "$RUNNER_TEMP/cachegrind" \
             --summary "$GITHUB_STEP_SUMMARY" \
             ${{ steps.accepted.outputs.flag }} \
-            ${{ github.event_name == 'push' && '--allow-increase' || '' }}
+            ${{ github.event_name != 'pull_request' && '--allow-increase' || '' }}
 
       - uses: actions/upload-artifact@v7
         if: ${{ always() }}

@@ -33,7 +33,8 @@ impl LoopFacts {
 }
 
 impl Bir {
-    /// O(1): read the construction-time label requirement; never walk a body.
+    /// O(1): whether the loop may need a label; never walk a body. A small
+    /// string switch and a single catch print an `if` and need none.
     pub fn loop_needs_label(&self, node: NodeId) -> bool {
         self.loop_facts.get(node.index()).is_some_and(|f| f.0 & LoopFacts::NEEDS_LABEL != 0)
     }
@@ -59,8 +60,11 @@ impl Bir {
             View::Catch { .. } => true,
             View::Try { handler, .. } => child == handler,
             View::Switch { scrutinee, .. } | View::StrSwitch { scrutinee, .. } => child != scrutinee,
-            View::Prim { primitive, args } => matches!(self.primitive(primitive).primitive,
-                Primitive::Psequand | Primitive::Psequor) && args.get(1) == Some(&child),
+            // The left operand too: `l && true` can be `l` (`norm::in_return`).
+            // Which one is not asked here, for an operand can change in place
+            // without a repair of this node; the fact says "may".
+            View::Prim { primitive, .. } => matches!(self.primitive(primitive).primitive,
+                Primitive::Psequand | Primitive::Psequor),
             _ => false,
         }
     }
@@ -70,7 +74,7 @@ impl Bir {
         let child = self.node(child);
         let mut flags = child.flags();
         if child.op() == Op::Var || child.op() as u8 > Op::Continue as u8 {
-            flags.0 &= !NodeFlags::CONTROL;
+            flags.0 &= !NodeFlags::HAS_EXIT;
         }
         flags
     }
@@ -181,7 +185,7 @@ impl Bir {
                 View::Try { handler, .. } => work.push(handler),
                 View::Switch { actions, .. } | View::StrSwitch { actions, .. } => work.extend(actions),
                 View::Prim { primitive, args } if matches!(self.primitive(primitive).primitive,
-                    Primitive::Psequand | Primitive::Psequor) && args.len() == 2 => work.push(args[1]),
+                    Primitive::Psequand | Primitive::Psequor) && args.len() == 2 => work.extend(args),
                 _ => {}
             }
         }

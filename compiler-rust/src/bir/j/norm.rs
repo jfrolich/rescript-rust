@@ -130,30 +130,19 @@ pub fn je3_is_null_or_undefined(b: &mut Bir, target: NodeId) -> NodeId {
     }
 }
 
-fn strict_equality(b: &Bir, mut l: NodeId, mut r: NodeId) -> Option<bool> {
-    while let (View::JOptional { value: x }, View::JOptional { value: y }) = (b.view(l), b.view(r))
-    {
-        l = x;
-        r = y;
-    }
-    if let (Some(x), Some(y)) = (p::int_of(b, l), p::int_of(b, r)) {
-        return Some(x == y);
-    }
-    if let (Some(x), Some(y)) = (p::string_of(b, l), p::string_of(b, r)) {
-        return Some(x == y);
+/// J-E4, `===` (js_exp_make.ml:764-783 `triple_equal`). Two options are
+/// compared by what is in them. One step per pair of options.
+fn triple_equal(b: &mut Bir, mut l: NodeId, mut r: NodeId) -> NodeId {
+    while let (View::JOptional { value: x }, View::JOptional { value: y }) = (b.view(l), b.view(r)) {
+        p::retain(b, &[l, r], &[x, y]);
+        (l, r) = (x, y);
     }
     let nullish = |n| matches!(b.view(n), View::JNull | View::JUndefined);
-    if nullish(l) && nullish(r) {
-        return Some(matches!(b.view(l), View::JNull) == matches!(b.view(r), View::JNull));
-    }
-    for (x, y) in [(l, r), (r, l)] {
-        if p::undefined(b, x) && matches!(b.view(y), View::JOptional { .. }) && p::pure(b, y) {
-            return Some(false);
-        }
-        if nullish(x)
-            && p::pure(b, y)
+    // What is neither `null` nor `undefined`, and has no effect.
+    let present = |n| {
+        p::pure(b, n)
             && matches!(
-                b.view(y),
+                b.view(n),
                 View::JBool
                     | View::JNumber { .. }
                     | View::JTypeof { .. }
@@ -161,14 +150,30 @@ fn strict_equality(b: &Bir, mut l: NodeId, mut r: NodeId) -> Option<bool> {
                     | View::JArray { .. }
                     | View::JBlockLit { .. }
             )
-        {
-            return Some(false);
+    };
+    let some = |n| p::pure(b, n) && matches!(b.view(n), View::JOptional { .. });
+    let folded = if nullish(l) && nullish(r) {
+        Some(p::undefined(b, l) == p::undefined(b, r))
+    } else if nullish(l) && present(r)
+        || nullish(r) && present(l)
+        || p::undefined(b, l) && some(r)
+        || p::undefined(b, r) && some(l)
+    {
+        Some(false)
+    } else {
+        p::int_of(b, l).zip(p::int_of(b, r)).map(|(l, r)| l == r)
+    };
+    match folded {
+        Some(value) => {
+            p::retain(b, &[l, r], &[]);
+            p::boolean(b, value)
         }
+        None => p::bin(b, BinOp::EqEqEq, l, r),
     }
-    None
 }
 
-/// J-E4, B:491 bin; helpers B:765, B:685, B:659, B:704, in that order.
+/// J-E4, B:491 bin (js_exp_make.ml:785-793), and the literal behind `+` of
+/// `float_add` (:1601).
 pub fn je4_bin(b: &mut Bir, op: BinOp, left: NodeId, right: NodeId) -> NodeId {
     if op == BinOp::Plus {
         if let Some(n) = p::int_of(b, right).filter(|n| *n < 0) {
@@ -192,27 +197,8 @@ pub fn je4_bin(b: &mut Bir, op: BinOp, left: NodeId, right: NodeId) -> NodeId {
             }
         }
     }
-    if let (Some(l), Some(r)) = (p::int_of(b, left), p::int_of(b, right)) {
-        let (l, r) = (i64::from(l as u32), i64::from(r));
-        let folded = match op {
-            BinOp::Lt => Some(l < r),
-            BinOp::Le => Some(l <= r),
-            BinOp::Gt => Some(l > r),
-            BinOp::Ge => Some(l >= r),
-            _ => None,
-        };
-        if let Some(value) = folded {
-            p::retain(b, &[left, right], &[]);
-            return p::boolean(b, value);
-        }
-    }
-    if op == BinOp::EqEqEq {
-        if let Some(value) = strict_equality(b, left, right) {
-            p::retain(b, &[left, right], &[]);
-            return p::boolean(b, value);
-        }
-    }
     match op {
+        BinOp::EqEqEq => triple_equal(b, left, right),
         BinOp::And => je5_js_and(b, left, right),
         BinOp::Or => je6_js_or(b, left, right),
         _ => p::bin(b, op, left, right),
@@ -230,8 +216,14 @@ fn repeated_variable(b: &mut Bir, op: BinOp, left: NodeId, right: NodeId) -> Opt
             return Some(right);
         }
         if p::same_var(b, left, rr) {
-            p::retain(b, &[left, right], &[rr, rl]);
-            return Some(p::bin(b, op, rr, rl));
+            // `{e2 with ...}`: with the location of `right`.
+            b.detach(rr);
+            b.detach(rl);
+            let value = p::bin(b, op, rr, rl);
+            p::copy_cold(b, right, value);
+            b.release(left);
+            b.release(right);
+            return Some(value);
         }
     }
     None
@@ -575,7 +567,11 @@ pub fn js4_normalize(b: &mut Bir, statement: NodeId) -> NodeId {
     let View::SBlock { statements } = b.view(action) else {
         panic!("switch body must be a statement list");
     };
-    let statements = statements.to_vec();
+    let mut statements = statements.to_vec();
+    // The `break` that leaves the switch goes with it.
+    if statements.last().is_some_and(|last| matches!(b.view(*last), View::SBreak { label: None })) {
+        statements.pop();
+    }
     let comment = b.cold(statement).and_then(|c| c.comment);
     p::retain(b, &[statement], &statements);
     let statements = js5_unnest_block(b, statements);
@@ -611,62 +607,11 @@ fn single_value(b: &Bir, statements: &[NodeId], return_: bool) -> Option<NodeId>
         _ => None,
     }
 }
-fn same_assignment_target(b: &mut Bir, left: NodeId, right: NodeId) -> bool {
-    if matches!(b.view(left), View::Var { .. }) { return p::same_var(b, left, right); }
-    let mut work = std::mem::take(&mut b.j_equal_work);
-    let result = same_assignment_target_with_work(b, left, right, &mut work);
-    work.clear();
-    b.j_equal_work = work;
-    result
-}
-
-fn same_assignment_target_with_work(b: &Bir, left: NodeId, right: NodeId, work: &mut Vec<(NodeId, NodeId)>) -> bool {
-    work.clear();
-    work.push((left, right));
-    while let Some((l, r)) = work.pop() {
-        match (b.view(l), b.view(r)) {
-            (View::Var { .. }, View::Var { .. }) if p::same_var(b, l, r) => {}
-            (
-                View::JQualified {
-                    module: l,
-                    member: lm,
-                },
-                View::JQualified {
-                    module: r,
-                    member: rm,
-                },
-            ) if b.pools.j_modules[l.index()] == b.pools.j_modules[r.index()] && lm == rm => {}
-            (
-                View::JDot {
-                    object: l1,
-                    property: lp,
-                    position: li,
-                },
-                View::JDot {
-                    object: r1,
-                    property: rp,
-                    position: ri,
-                },
-            ) if b.node(l).aux() == 0 && b.node(r).aux() == 0 && lp == rp && li == ri => {
-                work.push((l1, r1))
-            }
-            (
-                View::JIndex {
-                    object: l,
-                    index: li,
-                },
-                View::JIndex {
-                    object: r,
-                    index: ri,
-                },
-            ) => {
-                work.push((li, ri));
-                work.push((l, r));
-            }
-            _ => return false,
-        }
-    }
-    true
+/// Whether both assignments write one local variable. An assignment to a
+/// field or to an array item stays in its branch, as in OCaml
+/// (compiler/core/js_stmt_make.ml:277-306). Cost: two node reads.
+fn same_assigned_variable(b: &Bir, left: NodeId, right: NodeId) -> bool {
+    matches!(b.view(left), View::Var { .. }) && p::same_var(b, left, right)
 }
 /// O(compared statements and their paired nodes), borrowing retained equality scratch.
 fn equal_statements(b: &mut Bir, left: crate::bir::ListId, right: crate::bir::ListId) -> bool {
@@ -897,7 +842,7 @@ pub fn js3_simplify_if(
             if let (Some((yl, yr)), Some((nl, nr))) =
                 (p::binary(b, y, BinOp::Eq), p::binary(b, n, BinOp::Eq))
             {
-                if same_assignment_target(b, yl, nl) {
+                if same_assigned_variable(b, yl, nl) {
                     retain_list(b, yes, &[yl, yr]);
                     retain_list(b, no, &[nr]);
                     let value = je7_cond(b, test, yr, nr);
@@ -954,12 +899,6 @@ pub fn js3_simplify_if(
 fn trivial(b: &Bir, id: NodeId) -> bool {
     matches!(b.view(id), View::JNumber { .. } | View::JUndefined)
 }
-fn clear_location(b: &mut Bir, id: NodeId) {
-    let mut flags = b.node(id).flags();
-    flags.0 &= !NodeFlags::JS_LOC_PRESENT;
-    b.nodes[id.index()].set_flags(flags);
-}
-
 /// J-M0, E:96 remove_pure_subexpression. The narrower cached J_SUBEXPR fact
 /// answers the array/index tests; only sequence spines need traversal.
 pub fn jm0_remove_pure_subexpression(b: &mut Bir, root: NodeId) -> Option<NodeId> {
@@ -1125,7 +1064,9 @@ pub fn jm2_int_equality(b: &mut Bir, left: NodeId, right: NodeId) -> NodeId {
         }
         _ => false,
     };
-    let value = if floats {
+    // js_exp_make.ml:1382.
+    let undefined = matches!((b.view(left), b.view(right)), (View::JUndefined, View::JUndefined));
+    let value = if floats || undefined {
         Some(true)
     } else {
         p::int_of(b, left)
@@ -1216,7 +1157,7 @@ pub fn jm4_int32_add_sub(b: &mut Bir, subtract: bool, left: NodeId, right: NodeI
     );
     jm3_to_int32(b, value)
 }
-/// J-M5, E:508 int32_mul. Zero uses permissive PURE, not STRICT.
+/// J-M5, E:508 int32_mul.
 pub fn jm5_int32_mul(b: &mut Bir, left: NodeId, right: NodeId) -> NodeId {
     let (l, r) = (p::int_of(b, left), p::int_of(b, right));
     if (r == Some(0) && p::pure(b, left)) || (l == Some(0) && p::pure(b, right)) {
@@ -1342,7 +1283,7 @@ pub fn jm9_typeof(b: &mut Bir, value: NodeId) -> NodeId {
         b.release(value);
         p::string(b, ty)
     } else {
-        clear_location(b, value);
+        // js_exp_make.ml:297: the operand keeps its location.
         p::node(b, View::JTypeof { value }, 0)
     }
 }
@@ -1357,7 +1298,8 @@ pub fn jm10_int_bnot(b: &mut Bir, value: NodeId) -> NodeId {
 }
 
 /// J-M11, E:664/E:695/E:711 pure literal projections. `field` is authoritative
-/// on records; a missing named record field never falls back to the index.
+/// on records; a missing named record field never falls back to the index. One
+/// that a sparse literal does not write is `undefined` (js_exp_make.ml:565).
 /// On success consumes the target and returns its retained element; on failure
 /// leaves the target unchanged for the caller's plain field-access constructor.
 pub fn jm11_projection(
@@ -1373,10 +1315,16 @@ pub fn jm11_projection(
         View::JBlockLit { values, info } => {
             let tag = b.block_tag(info);
             if let (Some(field), Some(fields)) = (field, tag.record_fields()) {
-                values
+                let found = values
                     .iter()
                     .zip(fields)
-                    .find_map(|(&v, (name, _))| (name == field).then_some(v))
+                    .find_map(|(&v, (name, _))| (name == field).then_some(v));
+                let unwritten = index.is_some_and(|index| tag.is_sparse_at(index));
+                if found.is_none() && unwritten {
+                    b.release(target);
+                    return Some(p::node(b, View::JUndefined, 0));
+                }
+                found
             } else {
                 values.get(usize::try_from(index?).ok()?).copied()
             }
@@ -1558,82 +1506,22 @@ pub fn effect_value_location(b: &mut Bir, value: NodeId) {
     }
 }
 
-/// J-M14, O:339 push_effect_expression. Split sequences left-to-right, drop
-/// strictly pure values, and preserve assignment locations carried by unit pairs.
+/// J-M14, O:339 push_effect_expression (js_output.ml:64): nothing for a
+/// strictly pure value, else one statement of the whole value. A sequence is
+/// split by the flatten pass, after the rules of `if` have read it as one
+/// statement. An assignment keeps the location of its unit pair.
 #[cfg(test)]
 pub fn jm14_push_effect_expression(b: &mut Bir, value: NodeId, statements: &mut Vec<NodeId>) {
     jm14_effect_expression(b, value, &mut |statement| statements.push(statement));
 }
-/// J-M14 with each statement given to `sink` as it is made, in order. One step per comma
-/// operand of `value`; the spine is held in the arena's `effect_work`.
+/// J-M14 with its one statement, if any, given to `sink`. Cost: O(1) plus
+/// [`jm14_s_exp`], or the nodes of a pure value released.
 pub fn jm14_effect_expression(b: &mut Bir, value: NodeId, sink: &mut impl FnMut(NodeId)) {
-    let mut work = std::mem::take(&mut b.effect_work);
-    work.push(value);
-    while let Some(value) = work.pop() {
-        if let View::JSeq { first, second } = b.view(value) {
-            keep_assignment_location(b, value, first, second);
-            p::retain(b, &[value], &[first, second]);
-            work.push(second);
-            work.push(first);
-        } else if super::facts::strictly_pure(b, value) {
-            discard_pure_effect(b, value);
-        } else {
-            sink(js1_exp(b, value));
-        }
+    if super::facts::strictly_pure(b, value) {
+        return discard_pure_effect(b, value);
     }
-    b.effect_work = work;
-}
-/// J-M14 as one comma expression with the nesting of `value`: the parts
-/// without effect are dropped. One step per part when all have one, which is
-/// read first and builds nothing; else a second step per part, and one node
-/// per pair that stays.
-pub fn jm14_effect_parts(b: &mut Bir, value: NodeId) -> Option<NodeId> {
-    let mut work = std::mem::take(&mut b.effect_work);
-    work.push(value);
-    let mut drops = false;
-    while let Some(part) = work.pop() {
-        if let View::JSeq { first, second } = b.view(part) {
-            work.extend([second, first]);
-        } else if super::facts::strictly_pure(b, part) {
-            drops = true;
-            work.clear();
-        }
-    }
-    b.effect_work = work;
-    if !drops {
-        return Some(value);
-    }
-    enum Work {
-        Read(NodeId),
-        Join,
-    }
-    let mut work = vec![Work::Read(value)];
-    let mut kept: Vec<Option<NodeId>> = vec![];
-    while let Some(next) = work.pop() {
-        match next {
-            Work::Read(value) => {
-                if let View::JSeq { first, second } = b.view(value) {
-                    keep_assignment_location(b, value, first, second);
-                    p::retain(b, &[value], &[first, second]);
-                    work.extend([Work::Join, Work::Read(second), Work::Read(first)]);
-                } else if super::facts::strictly_pure(b, value) {
-                    discard_pure_effect(b, value);
-                    kept.push(None);
-                } else {
-                    kept.push(Some(value));
-                }
-            }
-            Work::Join => {
-                let second = kept.pop().expect("the second part was read");
-                let first = kept.pop().expect("the first part was read");
-                kept.push(match (first, second) {
-                    (Some(first), Some(second)) => Some(p::seq(b, first, second)),
-                    (first, second) => first.or(second),
-                });
-            }
-        }
-    }
-    kept.pop().flatten()
+    effect_value_location(b, value);
+    jm14_s_exp(b, value, sink);
 }
 /// J-M14, O:368 push_s_exp: only numbers/undefined and trivial comma arms drop.
 pub fn jm14_push_s_exp(b: &mut Bir, value: NodeId, statements: &mut Vec<NodeId>) {
@@ -1663,19 +1551,6 @@ pub fn jm14_s_exp(b: &mut Bir, mut value: NodeId, sink: &mut impl FnMut(NodeId))
         }
         sink(js1_exp(b, value));
         return;
-    }
-}
-/// J-M14, O:359 push_s_if_empty uses permissive PURE, not STRICT.
-pub fn jm14_push_s_if_empty(b: &mut Bir, value: NodeId, statements: &mut Vec<NodeId>) {
-    jm14_s_if_empty(b, value, &mut |statement| statements.push(statement));
-}
-/// [`jm14_push_s_if_empty`] that gives its one statement, if any, to
-/// `sink`. O(1) plus [`jm14_s_exp`].
-pub fn jm14_s_if_empty(b: &mut Bir, value: NodeId, sink: &mut impl FnMut(NodeId)) {
-    if p::pure(b, value) {
-        b.release(value);
-    } else {
-        jm14_s_exp(b, value, sink);
     }
 }
 #[cfg(test)]

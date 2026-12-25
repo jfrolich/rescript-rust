@@ -16,6 +16,7 @@ pub mod js;
 pub mod js_stmt;
 pub(crate) mod names;
 pub(crate) mod seal;
+pub(crate) mod shake;
 pub(crate) mod splice;
 pub(crate) mod walk;
 mod expr;
@@ -23,6 +24,7 @@ mod konst;
 mod prim;
 mod record;
 mod rec;
+pub(crate) mod project;
 pub(crate) mod rest;
 mod tail;
 mod import;
@@ -42,6 +44,7 @@ pub(crate) mod scope;
 use super::bridge::Unsupported;
 use super::{Bir, NodeId, VarId, View};
 use crate::ident::Ident;
+use crate::bir::l::norm::InReturn;
 use crate::emit::row;
 use crate::lambda::lam_compat::LetKind;
 pub use out::{Finished, Free, FreeId, FreePool, Out, Probed, Span, StatementStack};
@@ -146,6 +149,9 @@ impl Cx {
 pub trait Realizer<B: js::Js> {
     /// K1/K6: C:6658 return_compiled; convert one lowered value.
     fn leaf(&mut self, cx: Cx, value: B::E) -> Out<B>;
+    /// `leaf` for a [`Free::Bare`]: no value where the value is used for its
+    /// effect.
+    fn bare(&mut self, cx: Cx, value: B::E) -> Out<B>;
     /// K2: C:4715 append_effect_output; join an effect and a tail's value.
     fn seq(&mut self, cx: Cx, first: B::E, second: Out<B>) -> Out<B>;
     /// A slot before the statements of a tail in effect position.
@@ -153,6 +159,9 @@ pub trait Realizer<B: js::Js> {
     /// `seq` in effect position, where the tail may have pushed statements
     /// after `slot`.
     fn effect_seq(&mut self, cx: Cx, slot: u32, first: B::E, second: Out<B>) -> Out<B>;
+    /// `second`, used for its effect, after the empty block of a pure
+    /// conditional.
+    fn after_block(&mut self, second: Out<B>) -> Out<B>;
     /// An effect as a statement before its tail.
     fn effect(&mut self, first: B::E) -> Span;
     /// K6: C:5144 compile_if_return_output; combine lowered branches.
@@ -174,6 +183,15 @@ pub trait ProbeRules {
     type Resume;
     /// The implementation of the interface whose expressions the outputs hold.
     type Js: js::Js;
+    /// The node that is lowered for `node` in `cx`: `node`, or a descendant
+    /// that alone is left of it. Cost: O(1) here, which gives `node` back. The
+    /// lowering takes one step for each short circuit it passes over, and one
+    /// for each `Some` around a constant left operand of one; a node that
+    /// stays costs O(1). It is asked once for each entry of the probe, and the probe
+    /// enters a tree by its edges: a node passed over is not entered, and what
+    /// is entered next is below the node given back, so no short circuit is
+    /// passed over twice.
+    fn source_node(&self, _cx: Cx, node: NodeId) -> NodeId { node }
     /// O(1): observe source entry for symbolic label scheduling.
     fn source_enter(&mut self, _cx: Cx, _node: NodeId) {}
     /// O(arity): compose symbolic events after one completed lowering.
@@ -259,6 +277,7 @@ impl<R, B: js::Js> SourceProbe<R, B> {
                 ProbeWork::EnterChild(..) => unreachable!("resolved child context"),
                 ProbeWork::Enter(cx, node) => {
                     self.steps += 1;
+                    let node = rules.source_node(cx, node);
                     rules.source_enter(cx, node);
                     match rules.enter(cx, node)? {
                         ProbePlan::Ready(value) => { rules.source_leave(&value); values.push(value); },
@@ -345,6 +364,12 @@ pub(crate) struct SwitchStats {
     /// The record rests of the unit, zero in one without.
     #[serde(flatten)]
     pub rested: rest::Rested,
+    /// The block projections of the unit.
+    #[serde(flatten)]
+    pub projected: project::Projected,
+    /// The shake of the unit.
+    #[serde(flatten)]
+    pub shaken: shake::Shaken,
 }
 
 /// The decisions of the splice (`splice::Record`) compared with those of the
@@ -384,15 +409,18 @@ pub(crate) struct Lowered {
     pub finished: Finished,
     /// The exports after coercion and the names they reserve (`export.rs`).
     pub coerced: export::Coerced,
-    pub dynamic_imports: Vec<crate::js_ir::ModuleId>,
+    /// The modules of the program, in the order they are imported in
+    /// (`State::modules`).
+    pub modules: Vec<crate::bir::ImportId>,
+    /// Those that something asked for, each once, in the order of the first
+    /// request (`State::asked_modules`); for check mode.
+    pub asked_modules: Vec<crate::bir::ImportId>,
     pub switch_stats: SwitchStats,
     /// The names of the naming log's replay (`names::replay`) by import
     /// and the cached bounds; the names by variable are the arena's
     /// `Vars::printed`. Compared with the pass in check mode, not printed.
     /// What the replay did is in `SwitchStats::replayed`.
     pub printed: crate::emit::Printed,
-    /// The imports the replay named in the program, in its order.
-    pub name_imports: Vec<crate::bir::ImportId>,
     /// The unit before its lists were sealed and spliced
     /// (`Options::keep_unsealed`).
     pub unsealed: Option<Result<crate::js_ir::arena::JsDepsProgram, Unsupported>>,
@@ -402,18 +430,17 @@ pub(crate) struct Lowered {
 #[cfg(test)]
 pub(crate) fn lower(
     input: super::bridge::ForLowering,
-    locations: Option<&crate::lambda::LamLocTable>,
+    locations: Option<&mut crate::lambda::LamLocTable>,
     direct: bool,
 ) -> Result<Lowered, Unsupported> {
     unit::lower(input, Options { locations, direct, ..Options::default() })
 }
 
-/// What a unit is lowered with beside its Lambda. The references are read
-/// only.
-#[derive(Clone, Copy)]
+/// What a unit is lowered with beside its Lambda.
 pub(crate) struct Options<'a> {
-    /// The source locations, for a source map.
-    pub locations: Option<&'a crate::lambda::LamLocTable>,
+    /// The source locations, for a source map. A body inlined from another
+    /// module adds its own.
+    pub locations: Option<&'a mut crate::lambda::LamLocTable>,
     /// The summaries of other modules (H2: C:1266
     /// compile_external_field_apply).
     pub resolver: Option<&'a crate::js_ir::ModulePathResolver>,
@@ -427,11 +454,29 @@ pub(crate) struct Options<'a> {
     /// with those the legacy pass takes on the program before it
     /// (`shadow::compare_decisions`). One step per node exported.
     pub keep_unsealed: bool,
+    /// The modules the passes before the lowering asked for, in order
+    /// (`State::registered_modules`).
+    pub registered: &'a [crate::js_ir::ModuleId],
+    /// What the passes before the lowering know of each identifier, for the
+    /// arity of a callee (`State::ask_for_callee`).
+    pub ident_tbl: Option<&'a crate::lambda::lam_stats::IdentTable>,
+    /// The modules the source names (`required_modules`,
+    /// compiler/core/lam_compile_main.ml:257-268).
+    pub mentioned: Option<&'a ahash::AHashSet<crate::js_ir::ModuleId>>,
+}
+impl Options<'_> {
+    /// The same options for one more lowering. O(1).
+    pub(crate) fn reborrow(&mut self) -> Options<'_> {
+        Options {
+            locations: self.locations.as_deref_mut(),
+            ..*self
+        }
+    }
 }
 impl Default for Options<'_> {
     /// Cost: O(1).
     fn default() -> Self {
-        Self { locations: None, resolver: None, direct: false, cross_module_inline: false, check_div_by_zero: true, jsx_preserve: false, keep_unsealed: false }
+        Self { locations: None, resolver: None, direct: false, cross_module_inline: false, check_div_by_zero: true, jsx_preserve: false, keep_unsealed: false, registered: &[], ident_tbl: None, mentioned: None }
     }
 }
 
@@ -520,7 +565,24 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     source_steps: usize,
     invalid_module_paths: Vec<bool>,
     awaited_units: Vec<bool>,
-    dynamic_imports: Vec<crate::bir::ImportId>,
+    /// The modules in the order in which they were first asked for, each once:
+    /// another module where its exports were first read, an external module
+    /// where its first reference was lowered, and the modules of dynamic
+    /// imports (compiler/core/lam_compile_env.ml:65-95, 146-153). They are
+    /// imported also when no reference is left, and statically or not as
+    /// their entry says. Last, when the unit is lowered, come those that
+    /// only the source names (`Options::mentioned`).
+    registered_modules: Vec<crate::bir::ImportId>,
+    /// How many of `registered_modules` something asked for: those before the
+    /// ones that only the source names.
+    asked_modules: usize,
+    /// What the passes know of each identifier (`Options::ident_tbl`).
+    ident_tbl: Option<&'a crate::lambda::lam_stats::IdentTable>,
+    /// The arity of each callee that is neither a variable, a call nor an
+    /// export (`ask_for_callee`). Hashed because almost no unit has one: a
+    /// dense table would cost every unit a row per node.
+    callee_arities: std::collections::HashMap<NodeId, crate::lambda::lam_arity::Arity>,
+    callee_modules: Vec<crate::bir::ImportId>,
     import_storage: import::Storage,
     external_references: Vec<Option<crate::bir::ImportId>>,
     external_globals: Vec<Option<VarId>>,
@@ -538,11 +600,6 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     external_bindings: Vec<[Option<VarId>; 2]>,
     module_constants: Vec<ModuleConstants>,
     direct: bool,
-    /// Function headers below this index are the unit's source headers,
-    /// whose location `location::is_located` reads from `locations` when
-    /// the body is closed; later headers (copies, inlined bodies) are never
-    /// located. Set by `unit::lower` when it has a table; 0 otherwise.
-    source_functions: u32,
     next_order: u32,
     /// The lowering built a record rest (`State::record_rest`): the unit has
     /// a walk of `rest::materialize`.
@@ -550,7 +607,7 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     resolver: Option<&'a crate::js_ir::ModulePathResolver>,
     cross_module_inline: bool,
     check_div_by_zero: bool,
-    locations: Option<&'a crate::lambda::LamLocTable>,
+    locations: Option<&'a mut crate::lambda::LamLocTable>,
     switch_locations: Vec<location::Fact>,
     location_work: Vec<(NodeId,bool)>,
     location_steps: usize,
@@ -569,6 +626,14 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     tries: Vec<try_::Plan<B::L>>,
     loops: Vec<loops::Plan<B::L, B::E>>,
     next_loop_label: u32,
+    /// The top-level group that is entered next, when `unit::lower` hands the
+    /// rest of the unit over in one piece.
+    next_group: Option<NodeId>,
+    /// `Imported::joined_statements`.
+    joined_statements: u32,
+    /// The next of the statements that end the program as one group, and how
+    /// many times it is still joined.
+    joined: Option<(NodeId, u32)>,
     labels: label::Schedule,
     try_form_reads: usize,
     catch_work: Vec<NodeId>,
@@ -691,7 +756,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             switch_comparisons: 0, switch_compared: 0, switch_visits: 0,
             invalid_module_paths: vec![false; input.arena.nodes.len()],
             awaited_units: vec![false; input.arena.vars.len()],
-            dynamic_imports: Vec::new(), import_storage: Default::default(),
+            registered_modules: Vec::new(), asked_modules: 0, ident_tbl: None, callee_arities: Default::default(), callee_modules: Vec::new(), import_storage: Default::default(),
             external_references: Vec::new(),
             external_globals: Vec::new(),
             external_pending: Vec::new(),
@@ -719,7 +784,6 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             ffi_suffix: Vec::new(), ffi_params: Vec::new(),
             source_steps: 0,
             direct: false,
-            source_functions: 0,
             has_rest: false,
             next_order,
             resolver: None,
@@ -736,6 +800,9 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             tries: Vec::new(),
             loops: Vec::new(),
             next_loop_label: 0,
+            next_group: None,
+            joined_statements: input.joined_statements,
+            joined: None,
             labels: label::Schedule::with_source_capacity(source_nodes),
             try_form_reads: 0,
             catch_work: Vec::new(),
@@ -762,6 +829,15 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             Probed::Out(self.leaf(cx, value))
         } else {
             Probed::Free(self.free.push(Free::Leaf(value)))
+        }
+    }
+    /// [`Self::probe_leaf`] of a function, a variable, a constant or a member
+    /// of another module (`Free::Bare`). Cost: O(1).
+    fn probe_bare(&mut self, cx: Cx, value: B::E) -> Probed<B> {
+        if self.direct && !cx.probing {
+            Probed::Out(self.bare(cx, value))
+        } else {
+            Probed::Free(self.free.push(Free::Bare(value)))
         }
     }
     /// H13: A:28 delay_safe; K1: C:1529 compile_expr. The supported literal,
@@ -836,8 +912,16 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
 
     /// The output of one construct in `cx`, for the rule tests: the value is
     /// carried by a plain sentinel SExp after the statements.
+    /// Nothing is exported, so the shake keeps what it would remove.
     #[cfg(test)]
     fn complete(mut self, cx: Cx, probed: Probed<B>) -> Lowered {
+        self.names.shake.keep = true;
+        self.complete_shaken(cx, probed)
+    }
+
+    /// As `complete`, of what the shake leaves.
+    #[cfg(test)]
+    fn complete_shaken(mut self, cx: Cx, probed: Probed<B>) -> Lowered {
         let out = self.realize(cx, probed);
         let value = out.value.unwrap_or_else(|| {
             let mut undefined = self.js.undefined(&mut self.arena, false);
@@ -876,8 +960,6 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             header.uses = 0;
         }
         self.arena.finish_bulk(root);
-        // Materialize legacy-owned dependency records only at the output boundary.
-        let dynamic_imports = self.dynamic_imports.iter().map(|id| self.arena.pools.j_modules[id.index()].clone()).collect();
         // THREE_TREES 11.4, "T4g: the splice": the lists are sealed first,
         // so the bindings around a reference are final where the shadowed
         // globals are decided and the names given.
@@ -898,12 +980,25 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
                 let fresh = rest::Fresh { idents: &mut self.idents, next_order: &mut self.next_order };
                 rest::materialize(&mut self.js, &mut self.arena, &mut block, plan, rest, fresh, (walk, &mut scratch.staged));
             }
+            let fresh = rest::Fresh { idents: &mut self.idents, next_order: &mut self.next_order };
+            project::project(&mut self.js, &mut self.arena, plan, fresh);
         }
+        // The external shadow is decided for the program with what the shake
+        // removes; everything after it is computed from what is left
+        // (THREE_TREES 11.4, "T4f: the shake").
+        globals::decide(&mut self.arena, &self.idents);
+        {
+            let names::Storage { plan, shake, .. } = &mut self.names;
+            shake::shake(&mut self.js, &mut self.arena, &mut block, plan, shake);
+        }
+        let mut modules = self.modules();
+        let mut asked_modules = std::mem::take(&mut self.registered_modules);
+        asked_modules.truncate(self.asked_modules);
         names::settle(&self.js, &mut self.arena, &self.idents);
         self.names.reserve(&self.arena);
-        globals::decide(&mut self.arena, &self.idents);
         let mut printed = crate::emit::Printed::default();
-        let (replayed, name_imports) = self.replay_names(&mut block, &mut printed);
+        let replayed = self.replay_names(&mut block, &modules, &mut printed);
+        self.keep_first_named(root, &mut modules, &mut printed);
         let sealed = self.names.sealed();
         debug_assert_eq!(self.js.stmt_id(&self.arena, &block), root.0, "the root keeps its id through the replay");
         let (adopted_nodes, name_log_steps) = self.arena.js_scope.as_ref()
@@ -915,7 +1010,8 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             #[cfg(test)]
             finished: _finished,
             coerced,
-            dynamic_imports,
+            modules,
+            asked_modules,
             switch_stats: SwitchStats {
                 source_visits: self.source_steps,
                 fingerprint_visits: self.switch_visits,
@@ -937,47 +1033,130 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
                 sealed,
                 splice: self.names.plan.done,
                 rested: self.names.rest.done,
+                projected: self.names.plan.projections.done,
+                shaken: self.names.shake.done,
             },
             printed,
-            name_imports,
             unsealed,
         }
     }
 
-    /// The names of the finished unit whose root block is `root`
-    /// (`names::replay`, after `globals::decide`): the variables' in the
-    /// arena's `Vars::printed`, the modules' and the cached bounds in
-    /// `printed`; what the replay did and the imports it named in the
-    /// program. The
-    /// program's imports are those with a live reference that are neither
-    /// dynamic nor unresolved, in the order of the module list
-    /// (`ModuleId::sort_cmp`). The replay's storage is the
-    /// state's (`names::Storage`), sized by `State::finish` once per
-    /// unit (`names::Storage::reserve`). Cost: one step per import and a sort of
-    /// the named ones, one per reservation, and `names::replay`.
-    fn replay_names(&mut self, root: &mut B::S, printed: &mut crate::emit::Printed) -> (names::Replayed, Vec<crate::bir::ImportId>) {
-        let mut storage = std::mem::take(&mut self.names);
-        let scope = self.arena.js_scope.as_ref().expect("lowering scope");
+    /// The modules of the unit as the shake left it, in the order they are
+    /// imported in (lam_compile_main.ml:425-450): those a reference is left to
+    /// that is no dynamic import (js_fold_basic.ml:31-49; a reference in a
+    /// declaration that is not printed counts), and those with an effect that
+    /// were asked for or that the source names
+    /// ([`State::registered_modules`]). The first of two entries of one module
+    /// stays, which says whether it is imported statically
+    /// (`Lam_module_ident.Cmp` does not compare that).
+    ///
+    /// A module of the source and a runtime module of the same name are one
+    /// module when they are one file, else two (OCaml has one import for
+    /// both and the program does not run). `Scope::printed_import` has the
+    /// entry each prints as.
+    ///
+    /// Cost: one read per imported module, one question to the resolver per
+    /// module asked for that has no reference left, two for such a pair; a sort
+    /// of the list.
+    fn modules(&mut self) -> Vec<crate::bir::ImportId> {
+        use crate::bir::ImportId;
+        use std::cmp::Ordering;
+        let resolver = self.resolver;
+        let effect = |module: &crate::js_ir::ModuleId| match resolver {
+            Some(resolver) => resolver.module_side_effect_reason(module).is_some(),
+            None => !matches!(module.kind, crate::js_ir::Kind::Runtime),
+        };
+        let is_used = |uses: &[u32], import: ImportId| uses.get(import.index()).is_some_and(|&uses| uses > 0);
         let modules = &self.arena.pools.j_modules;
+        let uses = &self.arena.js_scope.as_ref().expect("lowering scope").import_uses;
+        let mut list: Vec<ImportId> = (0..modules.len() as u32).map(ImportId)
+            .filter(|&import| is_used(uses, import) && !modules[import.index()].dynamic_import)
+            .collect();
+        list.extend(self.registered_modules.iter().copied().filter(|&import| {
+            let module = &modules[import.index()];
+            (module.dynamic_import || !is_used(uses, import)) && effect(module)
+        }));
+        // Stable: the first entry of a module stays the first.
+        list.sort_by(|a, b| modules[a.index()].sort_cmp(&modules[b.index()]));
+        // `Some(value)` names this module without a reference
+        // (js_fold_basic.ml:44).
+        if self.arena.js_scope.as_ref().expect("lowering scope").wrapped_options > 0 {
+            let option = crate::lambda::lam_compile::runtime_module_id("Primitive_option");
+            if let Err(at) = list.binary_search_by(|import| modules[import.index()].sort_cmp(&option)) {
+                list.insert(at, self.add_import_module(option));
+            }
+        }
+        let modules = &self.arena.pools.j_modules;
+        let is_same = |a: ImportId, b: ImportId| {
+            let (a, b) = (&modules[a.index()], &modules[b.index()]);
+            a.sort_cmp(b) == Ordering::Equal
+                || (!matches!(a.kind, crate::js_ir::Kind::External { .. }) && !matches!(b.kind, crate::js_ir::Kind::External { .. })
+                    && a.id == b.id
+                    && resolver.is_none_or(|resolver| resolver.resolve_module_path(a) == resolver.resolve_module_path(b)))
+        };
+        let scope = self.arena.js_scope.as_mut().expect("lowering scope");
+        let has_option = scope.wrapped_options > 0;
+        let is_referenced = |import: ImportId| {
+            let module = &modules[import.index()];
+            !module.dynamic_import
+                && (is_used(&scope.import_uses, import)
+                    || has_option && matches!(module.kind, crate::js_ir::Kind::Runtime) && module.id.name() == "Primitive_option")
+        };
+        let shared = &mut self.import_storage.shared;
+        shared.clear();
+        let printed = &mut scope.printed_import;
+        printed.clear();
+        printed.extend((0..modules.len() as u32).map(ImportId));
+        list.dedup_by(|import, first| {
+            let same = is_same(*import, *first);
+            if same {
+                // The source's entry is sorted first; a reference decides.
+                let two_kinds = modules[import.index()].kind != modules[first.index()].kind;
+                if two_kinds && is_referenced(*import) && !is_referenced(*first) {
+                    for printed in printed.iter_mut().filter(|printed| **printed == *first) {
+                        *printed = *import;
+                    }
+                    *first = *import;
+                } else if two_kinds && is_referenced(*import) {
+                    shared.push([*first, *import]);
+                }
+                printed[import.index()] = *first;
+            }
+            same
+        });
+        list
+    }
+
+    /// The names of the finished unit whose root block is `root`
+    /// (`names::replay`, after `shake::shake`): the variables' in the
+    /// arena's `Vars::printed`, the modules' and the cached bounds in
+    /// `printed`; what the replay did. The imports it names in the program are
+    /// those of `modules` that are neither dynamic nor unresolved. The replay's
+    /// storage is the
+    /// state's (`names::Storage`), sized by `State::finish` once per
+    /// unit (`names::Storage::reserve`). Cost: one step per import, one per
+    /// reservation, and `names::replay`.
+    fn replay_names(&mut self, root: &mut B::S, modules: &[crate::bir::ImportId], printed: &mut crate::emit::Printed) -> names::Replayed {
+        let mut storage = std::mem::take(&mut self.names);
+        let all = &self.arena.pools.j_modules;
         storage.imports.clear();
-        storage.imports.extend((0..modules.len())
-            .filter(|&index| {
-                let module = &modules[index];
-                scope.import_uses.get(index).is_some_and(|&uses| uses > 0)
-                    && !module.dynamic_import
-                    && self.resolver.is_none_or(|resolver| resolver.resolve_module_path(module).is_some())
-            })
-            .map(|index| crate::bir::ImportId(index as u32)));
-        storage.imports.sort_by(|a, b| modules[a.index()].sort_cmp(&modules[b.index()]));
+        storage.imports.extend(modules.iter().copied().filter(|import| {
+            let module = &all[import.index()];
+            !module.dynamic_import && self.resolver.is_none_or(|resolver| resolver.resolve_module_path(module).is_some())
+        }));
         // The replay takes the pools mutably: the raw names are taken out
         // of the scope for the call and put back.
-        let raw = std::mem::take(&mut self.arena.js_scope.as_mut().expect("lowering scope").globals.raw);
-        let names::Storage { tables, scratch, plan, imports, reservations, .. } = &mut storage;
+        let mut scope = self.arena.js_scope.take().expect("lowering scope");
+        scope.globals.raw_names(&self.arena, &scope.uses, &self.idents);
+        let raw = std::mem::take(&mut scope.globals.raw);
+        self.arena.js_scope = Some(scope);
+        let names::Storage { tables, scratch, plan, imports, reservations, shake, .. } = &mut storage;
         let program = names::Program {
             imports,
             reservations,
             exports: &self.coercion.selected,
             raw: &raw,
+            removed: &shake.removed,
         };
         // The names of the variables are written in the arena's own
         // column (`Vars::printed`, one entry per variable, unused until
@@ -986,15 +1165,24 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
         let replayed = names::replay(&mut self.js, &mut self.arena, root, &self.idents, &program, (tables, scratch, plan), printed);
         self.arena.js_scope.as_mut().expect("lowering scope").globals.raw = raw;
         self.arena.vars.printed = std::mem::take(&mut printed.names);
-        // The named imports leave with the unit; the rest of the storage
-        // stays the state's.
-        let imports = std::mem::take(&mut storage.imports);
         self.names = storage;
-        (replayed, imports)
+        replayed
     }
 }
 
 impl<B: js_stmt::JsStmt> ProbeRules for State<'_, B> {
+    /// A short circuit in a return continuation whose other operand says
+    /// nothing is the operand that is left (`norm::in_return`). One step for
+    /// each such node, which is not entered, and O(1) for one that stays; a
+    /// `Some` around a constant left operand costs a step more.
+    fn source_node(&self, cx: Cx, mut node: NodeId) -> NodeId {
+        if matches!(cx.cont, Cont::Effect(Tail::Return(_))) {
+            while let Some((_, InReturn::Operand(operand))) = self.short_in_return(node) {
+                node = operand;
+            }
+        }
+        node
+    }
     fn source_enter(&mut self, cx: Cx, node: NodeId) { self.label_enter(cx, node); }
     /// O(arity), as `label_leave`.
     fn source_leave(&mut self, output: &Probed<B>) { self.label_leave(output); }
@@ -1011,7 +1199,7 @@ impl<B: js_stmt::JsStmt> ProbeRules for State<'_, B> {
             View::Global { module } => {
                 let mut value = self.js.qualified(&mut self.arena, module, None);
                 self.js.assume_strict(&mut self.arena, &mut value);
-                value
+                return Ok(ProbePlan::Ready(self.probe_leaf(cx, value)));
             }
             View::Const { value } => self.constant(value),
             View::Apply { callee, info, .. } => {
@@ -1066,6 +1254,12 @@ impl<B: js_stmt::JsStmt> ProbeRules for State<'_, B> {
                 let &[left, right] = args else {
                     unreachable!("a short circuit has two operands")
                 };
+                if matches!(cx.cont, Cont::Effect(Tail::Return(_)))
+                    && let Some((and, InReturn::Default)) = self.short_in_return(node)
+                {
+                    let value = self.js.boolean(&mut self.arena, !and);
+                    return Ok(ProbePlan::Ready(self.probe_leaf(cx, value)));
+                }
                 let conditional = self.conditional(cx, kind, left, right, right)?;
                 return Ok(ProbePlan::Children(expr::Resume::If(conditional)));
             }
@@ -1074,7 +1268,7 @@ impl<B: js_stmt::JsStmt> ProbeRules for State<'_, B> {
                 if matches!(self.arena.primitive(primitive).primitive,
                     Primitive::Pfield(_, crate::lambda::FieldDbgInfo::Module { name }) if name.as_str() == "make") {
                     if let Some(value) = self.flat_make_field(node) {
-                        return Ok(ProbePlan::Ready(self.probe_leaf(cx, value)));
+                        return Ok(ProbePlan::Ready(self.probe_bare(cx, value)));
                     }
                 }
                 return Ok(ProbePlan::Children(expr::Resume::Prim(prim::Prim {
@@ -1164,7 +1358,7 @@ impl<B: js_stmt::JsStmt> ProbeRules for State<'_, B> {
             | View::SDebugger
             | View::SRest { .. } => unreachable!("expected level-L source"),
         };
-        Ok(ProbePlan::Ready(self.probe_leaf(cx, value)))
+        Ok(ProbePlan::Ready(self.probe_bare(cx, value)))
     }
     /// K4/K2/K10: C:2411 compile_let_binding_output / C:4603 compile_effect_output / C:1997 with_function_scope.
     fn children(&self, cx: Cx, resume: &Self::Resume, into: &mut Vec<(Cx, NodeId)>) {
@@ -1242,11 +1436,25 @@ impl<B: js_stmt::JsStmt> Realizer<B> for State<'_, B> {
             finished,
         }
     }
-    /// K2: C:4715 append_effect_output, where the value is kept: a comma, or
-    /// the tail alone when the head has no effect. Cost: O(1), plus one step
-    /// per node released.
+    /// js_output.ml:42 `output_of_expression ~no_effects:no_effects_const`:
+    /// `dummy` where the value is used for its effect, else [`Self::leaf`].
+    /// Cost: that of `leaf`, or the release of the value.
+    fn bare(&mut self, cx: Cx, value: B::E) -> Out<B> {
+        if !matches!(cx.cont, Cont::Effect(Tail::No)) {
+            return self.leaf(cx, value);
+        }
+        self.js.release(&mut self.arena, value);
+        Out { stmts: self.statements.mark(), value: None, finished: Finished::Dummy }
+    }
+    /// K2: C:4715 append_effect_output, where the value is kept and neither
+    /// part has statements: a comma, the tail alone when the head has no
+    /// effect, or the head alone when the tail has no value
+    /// (compiler/core/js_output.ml:122). Cost: O(1), plus one step per node
+    /// released.
     fn seq(&mut self, _: Cx, first: B::E, mut second: Out<B>) -> Out<B> {
-        let value = second.value.take().expect("the tail of a kept sequence has a value");
+        let Some(value) = second.value.take() else {
+            return Out { value: Some(first), finished: Finished::False, ..second };
+        };
         second.value = Some(if self.js.has(&self.arena, B::of(&first), row::flag::STRICT) {
             self.js.release(&mut self.arena, first);
             value
@@ -1260,18 +1468,43 @@ impl<B: js_stmt::JsStmt> Realizer<B> for State<'_, B> {
     fn hold(&mut self) -> u32 {
         self.statements.reserve()
     }
-    /// The head is a statement in `slot` when the tail pushed statements
-    /// (compiler/core/js_output.ml:131-137), else a comma with the tail's
-    /// value. O(1), plus the scan of a tail without statements.
+    /// compiler/core/js_output.ml:117-138 append_output of a value and the
+    /// output of its tail. The head is a statement in `slot` when the tail is
+    /// one, also an empty block, which leaves nothing of a head without
+    /// effect. Else it is a comma with the tail's value, or the value itself.
+    /// O(1), plus the scan of a tail without statements.
     fn effect_seq(&mut self, cx: Cx, slot: u32, first: B::E, second: Out<B>) -> Out<B> {
         let run = self.statements.since(Span { start: slot, len: 0 });
         if self.statements.has_statements(run) {
             self.hold_effect(slot, first);
             return Out { stmts: run, ..second };
         }
+        if second.value.is_none() && second.finished == Finished::False {
+            if !self.js.has(&self.arena, B::of(&first), row::flag::STRICT) {
+                self.hold_effect(slot, first);
+                return Out { stmts: run, ..second };
+            }
+            self.js.release(&mut self.arena, first);
+            self.statements.remove_empty(run);
+            return Out { stmts: self.statements.mark(), value: None, finished: Finished::Empty };
+        }
         self.statements.remove_empty(run);
         let stmts = self.statements.mark();
         self.seq(cx, first, Out { stmts, ..second })
+    }
+    /// compiler/core/js_output.ml:117-138 append_output of `[Block []]` and
+    /// `second`: `dummy` leaves the block, everything else opens it. O(1),
+    /// plus the scan of an output without statements.
+    fn after_block(&mut self, second: Out<B>) -> Out<B> {
+        if second.value.is_some() || self.statements.has_statements(second.stmts) {
+            return second;
+        }
+        let finished = match second.finished {
+            Finished::True => Finished::True,
+            Finished::Dummy => Finished::False,
+            Finished::False | Finished::Empty => Finished::Empty,
+        };
+        Out { finished, ..second }
     }
     /// The head of a deferred sequence as a statement. O(1).
     fn effect(&mut self, first: B::E) -> Span {

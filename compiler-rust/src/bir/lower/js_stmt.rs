@@ -25,8 +25,7 @@
 //!
 //! As in [`Js`]. The rule functions are J-S1 ([`JsStmt::exp_rule`]), J-S3
 //! ([`JsStmt::if_`], and [`JsStmt::if_head`] for its rules 0 to 6 over two
-//! runs of the caller's stack) and J-M14 ([`JsStmt::effect`],
-//! [`JsStmt::effect_if_impure`]). No other statement rule of
+//! runs of the caller's stack) and J-M14 ([`JsStmt::effect`]). No other statement rule of
 //! BACKEND_LOWERING 6 is called by the lowering: J-S2 and J-S5 are done on
 //! its stack, and J-S4 has no call (a switch is built as given).
 //!
@@ -181,8 +180,13 @@ pub trait JsStmt: Js {
     /// and records the site.
     fn assign(&mut self, a: &mut Pools, var: VarId, value: Self::E) -> Self::S;
     /// `let var = value;` or `let var;`, with the declaration kind. Binds
-    /// the variable.
+    /// the variable. A value that is `undefined` is released: the statement
+    /// is `let var;` (js_stmt_make.ml:65 `define_variable`).
     fn declare(&mut self, a: &mut Pools, kind: LetKind, var: VarId, value: Option<Self::E>) -> Self::S;
+    /// `let var = value;` as [`JsStmt::declare`], but `let var = undefined;`
+    /// for `undefined`: the declaration of a value that became `undefined`
+    /// after the pass in use has made it. O(1). (`splice.rs`, `Plan::place`.)
+    fn declare_replaced(&mut self, a: &mut Pools, kind: LetKind, var: VarId, value: Self::E) -> Self::S;
     /// `return value;`.
     fn return_(&mut self, a: &mut Pools, value: Self::E) -> Self::S;
     /// `throw value;`.
@@ -256,12 +260,6 @@ pub trait JsStmt: Js {
     /// statement. O(1). (T6n: `cond.rs`, an empty block placed in a slot
     /// is noted for the `if` above it; T6o: the empty action of a switch.)
     fn is_empty_block(&self, a: &Pools, s: &Self::S) -> bool;
-    /// The kind of the last statement of the then-block of an `If`, or of
-    /// its else-block when `otherwise`; `None` when that block has no
-    /// statement or the `If` has no such block. O(1). Panics on a
-    /// statement that is not an `If`. (T6n: `cond.rs::merge_tail_guard`
-    /// reads whether a guard ends in a jump and has nothing in its else.)
-    fn branch_last_kind(&self, a: &Pools, s: &Self::S, otherwise: bool) -> Option<Kind>;
     /// The variable a `Declare` or a `Rest` binds; `None` for any other
     /// statement. O(1). (T6q: `export.rs`, the rows of the top level.)
     fn declared(&self, a: &Pools, s: &Self::S) -> Option<VarId>;
@@ -649,17 +647,36 @@ pub trait JsStmt: Js {
     /// `names.rs`, the rebuilt list of a literal's frame in which a
     /// flatten rule replaced a statement.)
     fn set_literal_body_adopting(&mut self, a: &mut Pools, header: FuncId, body: Self::L);
+    /// What `read` says of the immutable block literal `var` is declared by,
+    /// with its declaration's value by reference, wherever the declaration
+    /// stands. `None` when `var` has no declaration any more or one of
+    /// another value. `var` is a key: the declaration is not handed out. O(1)
+    /// and whatever `read` costs; counts no step. An implementation that owns
+    /// its nodes keeps such a literal by its variable from
+    /// [`JsStmt::declare`] until its print form is written, as it keeps the
+    /// body of a function literal by header. (THREE_TREES 11.4, "T4e: block
+    /// projections and dead declarations": `project.rs`, the elements a read
+    /// becomes, before the list of the declaration is final.)
+    fn declared_block<R>(&self, a: &Pools, var: VarId, read: impl for<'r> FnOnce(&Self, &'r Pools, Self::Ref<'r>) -> R) -> Option<R>;
+    /// The elements of the block literal the `Declare` `s` declares, the
+    /// caller's own, for which `named` gives a variable: each is taken out,
+    /// a reference to the variable stands in its place, and the variable and
+    /// the element are appended to `out`, in the order of the literal.
+    /// `named` is given the position of each element once. The literal and
+    /// the statement keep their locations and comments. The references have
+    /// none, and are recorded in the innermost open function. One step per
+    /// element. Panics on any other statement. (`splice.rs`,
+    /// `open_list`: the elements that are declared before their block.)
+    fn name_elements(&mut self, a: &mut Pools, s: &mut Self::S, named: impl FnMut(u32) -> Option<VarId>, out: &mut Vec<(VarId, Self::E)>);
+    /// Write the status of the `Declare` or the `Rest` `s`
+    /// ([`JsStmt::status`]). O(1); counts no step. Panics on any other
+    /// statement. (`names.rs`, `Replay::statement`: the dead marks.)
+    fn set_status(&mut self, a: &mut Pools, s: &mut Self::S, status: crate::js_ir::op::UsedStats);
     /// The value of the `Declare` `s`, taken out: the statement stays and
     /// declares its variable without one. `None` when it had none. One
     /// step. Panics on any other statement. (THREE_TREES 11.4, "T4g: the
     /// splice": `splice.rs`, a dead declaration.)
     fn take_initialiser(&mut self, a: &mut Pools, s: &mut Self::S) -> Option<Self::E>;
-    /// The `Declare` `s`, the caller's own, as the expression statement of
-    /// its value, with its location and comment; its variable is bound
-    /// nowhere. The value is not rewritten (not J-S1). One step. Panics on a
-    /// declaration without a value and on any other statement. (`splice.rs`,
-    /// a dead declaration with an effect.)
-    fn declaration_value(&mut self, a: &mut Pools, s: Self::S) -> Self::S;
     /// The statements of the function literal of `header` as a list in
     /// flight whose statements are the caller's own. The literal stays where
     /// it is, an empty function without parameters and with another header,
@@ -724,15 +741,18 @@ pub trait JsStmt: Js {
     fn rest_info(&self, a: &Pools, s: &Self::S) -> crate::bir::JsId;
     /// S:1053 `js_statement_no_side_effects`: the statement runs no code
     /// that can be observed. An expression statement and a `return` are
-    /// free when their value is strictly pure (E:15); a block, an `if`, a
+    /// free when their value is strictly pure (B:102); a declaration that is
+    /// `gone`, which prints nothing, is; a block, an `if`, a
     /// `while`, a range loop, a `switch` and a `try` when every statement
-    /// and expression below them is; a `throw`, a `debugger`, a jump, a
-    /// declaration and a loop over an iterable never are. One step per
+    /// and expression below them is; a `throw`, a `debugger`, a jump, any
+    /// other declaration and a loop over an iterable never are. `gone` is
+    /// asked for the variable of each `Declare` the read reaches
+    /// (`shake.rs`: `splice::Plan::is_gone`). One step per
     /// node read; the read stops at the first effect. An implementation
     /// that keeps the fact with the statement answers in O(1). (T6q:
     /// `export.rs::has_toplevel_effect`; the review of the T6l skeleton,
     /// decisions 4 and 9.)
-    fn effect_free(&mut self, a: &Pools, s: &Self::S) -> bool;
+    fn effect_free(&mut self, a: &Pools, s: &Self::S, gone: impl Fn(&Pools, VarId) -> bool) -> bool;
     /// A copy of the statement `s` and everything below it: the binders
     /// and the static labels inside it are fresh, and `(fresh, source)` is
     /// appended to `fresh` for each binder, in the order the fresh
@@ -744,15 +764,10 @@ pub trait JsStmt: Js {
     /// `s` is not used: its references and sites are given back. One step
     /// per node released. (T6n: `cond.rs::release_run`, a discarded run.)
     fn release_stmt(&mut self, a: &mut Pools, s: Self::S);
-    /// `if (test) yes else no` over two block statements the caller holds,
-    /// as given: both are kept and the test is not rewritten (not J-S3).
-    /// O(1): the blocks are moved in, their statements are not read.
-    /// (T6n: `cond.rs`, the guard of a tail conditional.)
-    fn if_blocks(&mut self, a: &mut Pools, test: Self::E, yes: Self::S, no: Self::S) -> Self::S;
     /// An `If` taken apart: its test, its then-block and its else-block if
     /// it has one, each moved out; the statement is released. One step;
     /// O(1): no statement of a block is read. Panics on a statement that
-    /// is not an `If`. (T6n: `cond.rs::merge_tail_guard`.)
+    /// is not an `If`. (T6n: `splice.rs`.)
     fn take_if(&mut self, a: &mut Pools, s: Self::S) -> (Self::E, Self::S, Option<Self::S>);
 
     // ---- Rules of BACKEND_LOWERING 6 ----
@@ -795,16 +810,12 @@ pub trait JsStmt: Js {
     ) -> Option<IfHead<Self::S, R::Run>>
     where
         Self: Sized;
-    /// J-M14: the statements of a value used for its effect, given to
-    /// `sink` in order; a value without effect gives none and is released.
-    /// Its cost: that of the rule (one visit per comma operand, and the
-    /// nodes it releases); counted as one step and one per statement
+    /// J-M14: the statement of a value used for its effect, given to
+    /// `sink`; a value without effect gives none and is released. A comma is
+    /// one statement, which the seal splits. Its cost: O(1) and the nodes
+    /// released; counted as one step and one per statement
     /// given. No allocation in a warm unit.
     fn effect(&mut self, a: &mut Pools, value: Self::E, sink: impl FnMut(Self::S));
-    /// J-M14 for the test of an `if` whose branches are empty: nothing
-    /// for a pure test, which is released; otherwise its statement. One
-    /// step, and one per statement given.
-    fn effect_if_impure(&mut self, a: &mut Pools, value: Self::E, sink: impl FnMut(Self::S));
 }
 
 #[cfg(test)]

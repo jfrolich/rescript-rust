@@ -1,0 +1,101 @@
+//! What the walk leaves for each expression and each pattern, at the node's
+//! own index (CHECKER_REWRITE.md 10.22, decision 80).
+
+use super::super::graph::{NONE, Ty};
+use crate::parse_arena::{ExprIdx, PatIdx, SHARED_EXPRESSION_BASE};
+
+/// The row of an expression: 12 bytes, written once when the node is left. A
+/// node that is typed twice writes it twice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct ExprRow {
+    /// `exp_type`.
+    pub ty: Ty,
+    /// The scope the node stands in (`exp_env`).
+    pub scope: u32,
+    /// The `Resolved` of an identifier, the member of a field or a
+    /// constructor; [`NONE`] for every other node.
+    pub resolved: u32,
+}
+
+/// The row of a pattern: 12 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct PatRow {
+    /// `pat_type`.
+    pub ty: Ty,
+    /// Its place in the pool (`pattern::Pats::rows`).
+    pub pat: u32,
+    /// The member of a constructor; [`NONE`] for every other node.
+    pub resolved: u32,
+}
+
+const NO_EXPR: ExprRow = ExprRow {
+    ty: Ty(NONE),
+    scope: NONE,
+    resolved: NONE,
+};
+
+const NO_PAT: PatRow = PatRow {
+    ty: Ty(NONE),
+    pat: NONE,
+    resolved: NONE,
+};
+
+/// The rows of a unit. Read by nobody when the unit is refused or declined.
+#[derive(Default)]
+pub struct Rows {
+    /// By `ExprIdx`, up to the last node that was left.
+    pub exprs: Vec<ExprRow>,
+    /// By slot, of the expressions a rewrite made
+    /// (`ParseArena::push_shared_expr`), whose indices start at 2^31.
+    pub shared: Vec<ExprRow>,
+    /// By `PatIdx`.
+    pub pats: Vec<PatRow>,
+}
+
+impl Rows {
+    /// Amortized O(1), no step: one store of 12 bytes.
+    #[inline]
+    pub fn set_expr(&mut self, node: ExprIdx, row: ExprRow) {
+        match self.exprs.get_mut(node.0 as usize) {
+            Some(slot) => *slot = row,
+            None => self.add_expr(node, row),
+        }
+    }
+
+    /// The row of a node beyond the end of its table, which grows to it.
+    #[inline(never)]
+    fn add_expr(&mut self, node: ExprIdx, row: ExprRow) {
+        let (rows, at) = match node.0.checked_sub(SHARED_EXPRESSION_BASE) {
+            Some(slot) => (&mut self.shared, slot as usize),
+            None => (&mut self.exprs, node.0 as usize),
+        };
+        if at >= rows.len() {
+            rows.resize(at + 1, NO_EXPR);
+        }
+        rows[at] = row;
+    }
+
+    /// Amortized O(1), no step.
+    #[inline]
+    pub fn set_pat(&mut self, node: PatIdx, row: PatRow) {
+        let at = node.0 as usize;
+        if at >= self.pats.len() {
+            self.pats.resize(at + 1, NO_PAT);
+        }
+        self.pats[at] = row;
+    }
+
+    /// O(1): forget the unit. The pattern names every field.
+    pub fn reset(&mut self) {
+        let Rows {
+            exprs,
+            shared,
+            pats,
+        } = self;
+        exprs.clear();
+        shared.clear();
+        pats.clear();
+    }
+}

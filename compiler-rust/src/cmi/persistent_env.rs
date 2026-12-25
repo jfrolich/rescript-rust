@@ -1666,7 +1666,19 @@ impl PersistentEnv {
             .flatten()
     }
 
+    /// The unit `name` as the build's registry has it. The unit being compiled
+    /// is not there under its own name: OCaml never looks for the current unit
+    /// (compiler/ml/env.ml:1094, 1134), and what the registry has of it is its
+    /// interface or, in a build that watches, what it was before.
+    /// [`Self::load_own_interface`] reads that entry.
     fn portable_cache_entry(&self, name: &str) -> Option<(String, Arc<PortablePersStruct>)> {
+        if self.is_compiling_module(name) {
+            return None;
+        }
+        self.registry_entry(name)
+    }
+
+    fn registry_entry(&self, name: &str) -> Option<(String, Arc<PortablePersStruct>)> {
         if self.outside_load_path(name) {
             return None;
         }
@@ -1716,6 +1728,8 @@ impl PersistentEnv {
         self.cache_lookup(module_name)
             .and_then(|opt| opt)
             .map(|ps| {
+                #[cfg(debug_assertions)]
+                portable_types::assert_published_names_bound(ps.as_ref(), ctx, arena);
                 portable_types::publish_signature(ps.as_ref(), ctx, arena, publication, false).0
             })
     }
@@ -1733,6 +1747,8 @@ impl PersistentEnv {
         self.cache_lookup(module_name)
             .and_then(|opt| opt)
             .map(|ps| {
+                #[cfg(debug_assertions)]
+                portable_types::assert_published_names_bound(ps.as_ref(), ctx, arena);
                 let (pps, comparison) = portable_types::publish_signature(
                     ps.as_ref(), ctx, arena, publication, true,
                 );
@@ -1910,6 +1926,14 @@ impl PersistentEnv {
         self.view.alias_prefix_rewrites.get(flat_head)
     }
 
+    /// The published form of a unit an in-process build registered and this
+    /// compilation can see (`find_pers_struct`'s first source after its own
+    /// cache), without loading it: one probe of the registry.
+    pub(crate) fn published_unit(&self, name: &str) -> Option<Arc<PortablePersStruct>> {
+        let (name, published) = self.portable_cache_entry(name)?;
+        (!self.view.overrides.hidden_modules.contains(&name)).then_some(published)
+    }
+
     /// Whether unit `name` can be found, without loading its signature.
     pub fn has_known_module_without_loading(&self, name: &str) -> bool {
         // OCaml compiler/ml/env.ml:1058-1062 checks a persistent unit without
@@ -2039,6 +2063,42 @@ impl PersistentEnv {
             .collect()
     }
 
+    /// Load the interface of the unit being compiled, which its own code cannot
+    /// name ([`Self::portable_cache_entry`]), for the inclusion of the
+    /// implementation in it: from here on the unit is loaded. Nothing happens
+    /// when the registry has none.
+    pub(crate) fn load_own_interface(&mut self, name: &str, ctx: &TypeContext) {
+        if self.cache_lookup(name).flatten().is_none()
+            && let Some((key, portable)) = self.registry_entry(name)
+            && !self.view.overrides.hidden_modules.contains(&key)
+        {
+            let ps = self.load_registry_entry(key, portable, ctx);
+            self.record_import(&ps);
+        }
+    }
+
+    /// Internalize a unit of the registry into this compilation's cache.
+    fn load_registry_entry(
+        &mut self,
+        key: String,
+        portable: Arc<PortablePersStruct>,
+        ctx: &TypeContext,
+    ) -> Arc<PersStruct> {
+        ctx.poison_store_build_for("find_pers_struct:load");
+        let ps = portable_types::internalize_pers_struct(portable, ctx);
+        self.record_alias_rewrites(&key, &ps);
+        if should_register_lazy_raw_sig(&key, &self.view.alias_prefix_rewrites)
+            && !ctx.has_raw_module_sig(&key)
+        {
+            ctx.register_raw_module_sig(&key, ps.ps_sig.clone());
+        }
+        self.view_mut()
+            .prepared_cached_alias_rewrites
+            .insert(Name::new(&key));
+        self.cache_insert(key, Some(ps.clone()));
+        ps
+    }
+
     fn find_pers_struct_unrecorded(
         &mut self,
         name: &str,
@@ -2090,28 +2150,14 @@ impl PersistentEnv {
             if self.view.overrides.hidden_modules.contains(&portable_key) {
                 return None;
             }
-            ctx.poison_store_build_for("find_pers_struct:load");
-            let ps = portable_types::internalize_pers_struct(portable, ctx);
-            self.record_alias_rewrites(&portable_key, &ps);
-            if should_register_lazy_raw_sig(&portable_key, &self.view.alias_prefix_rewrites)
-                && !ctx.has_raw_module_sig(&portable_key)
-            {
-                ctx.register_raw_module_sig(&portable_key, ps.ps_sig.clone());
-            }
-            self.view_mut()
-                .prepared_cached_alias_rewrites
-                .insert(Name::new(&portable_key));
-            self.cache_insert(portable_key, Some(ps.clone()));
-            return Some(ps);
+            return Some(self.load_registry_entry(portable_key, portable, ctx));
         }
 
         // OCaml compiler/core/res_compmisc.ml:48-66 filters the current unit
         // from implicit opens, and compiler/ml/typemod.ml:1732-1788 only saves
         // an implementation's inferred signature after type-checking it. In
         // --in-process source fallback, do not recursively type-check the current
-        // implementation as if a persistent `.cmi` already existed; if an
-        // interface was published above, the portable-cache branch has already
-        // returned it.
+        // implementation as if a persistent `.cmi` already existed.
         if self
             .view
             .compiling_module
@@ -2202,13 +2248,7 @@ impl PersistentEnv {
     ) -> PersStruct {
         let module_path = Path::pident(Ident::create_persistent(name));
 
-        // Apply path substitution: rewrite Tconstr paths from internal
-        // (e.g., Pident "ref") to qualified (e.g., Pdot(Pident "Pervasives") "ref").
-        substitute_type_paths_in_sig(&signature, &module_path, ctx);
-        qualify_unit_sig_decl_paths_in_place(&mut signature, &module_path, ctx);
-
-        // Also recursively substitute paths in sub-module signatures.
-        substitute_submodule_paths(&signature, &module_path, ctx);
+        qualify_loaded_signature(&mut signature, &module_path, ctx);
 
         // OCaml compiler/ml/env.ml:677 and env.ml:1970 store `ps_sig` as
         // `Subst.signature Subst.identity sign`. Alias path rewriting is applied
@@ -5563,11 +5603,9 @@ fn substitute_sig_decl_paths_in_place_with_maps_rec(
             }
             SignatureItem::SigModule(_, md, _) => {
                 if let Some(path) = md.md_path.as_mut() {
-                    *path = substitute_type_path(
+                    *path = substitute_module_path(
                         ctx,
                         path,
-                        &maps.type_stamp_map,
-                        &maps.type_name_map,
                         &maps.module_stamp_map,
                         &maps.module_name_map,
                         maps.protected_module_head.as_ref(),
@@ -5612,7 +5650,7 @@ pub fn substitute_sig_decl_paths_in_place(
 /// Qualify the declaration paths Rust caches on a loaded unit's signature
 /// (`type_path`, `val_path`, `md_path`), keeping module alias targets raw as
 /// OCaml's `ps_sig` keeps them (see `AliasTargets::KeepRaw`).
-pub fn qualify_unit_sig_decl_paths_in_place(
+fn qualify_unit_sig_decl_paths_in_place(
     sig_items: &mut [SignatureItem],
     module_path: &Path,
     ctx: &TypeContext,
@@ -5651,81 +5689,86 @@ fn substitute_type_paths_in_sig_items(
     }
 
     for item in sig_items {
-        match item {
-            SignatureItem::SigValue(_id, desc) => {
-                substitute_type_expr_path(desc.val_type, maps.paths(), ctx, visited);
-            }
-            SignatureItem::SigType(_id, decl, _) => {
-                for &param in &decl.type_params {
-                    substitute_type_expr_path(param, maps.paths(), ctx, visited);
-                }
-
-                if let Some(manifest) = decl.type_manifest {
-                    substitute_type_expr_path(manifest, maps.paths(), ctx, visited);
-                }
-
-                match &decl.type_kind {
-                    TypeKind::TypeVariant(constrs, _) => {
-                        for cd in constrs {
-                            match &cd.cd_args {
-                                crate::types::decl::ConstructorArguments::CstrTuple(args) => {
-                                    for &arg in args {
-                                        substitute_type_expr_path(arg, maps.paths(), ctx, visited);
-                                    }
-                                }
-                                crate::types::decl::ConstructorArguments::CstrRecord(labels) => {
-                                    for lbl in labels {
-                                        substitute_type_expr_path(
-                                            lbl.ld_type,
-                                            maps.paths(),
-                                            ctx,
-                                            visited,
-                                        );
-                                    }
-                                }
-                            }
-                            if let Some(res) = cd.cd_res {
-                                substitute_type_expr_path(res, maps.paths(), ctx, visited);
-                            }
-                        }
-                    }
-                    TypeKind::TypeRecord(labels, _) => {
-                        for lbl in labels {
-                            substitute_type_expr_path(lbl.ld_type, maps.paths(), ctx, visited);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            SignatureItem::SigTypext(_id, ext, _) => {
-                for &param in &ext.ext_type_params {
-                    substitute_type_expr_path(param, maps.paths(), ctx, visited);
-                }
-                match &ext.ext_args {
-                    crate::types::decl::ConstructorArguments::CstrTuple(args) => {
-                        for &arg in args {
-                            substitute_type_expr_path(arg, maps.paths(), ctx, visited);
-                        }
-                    }
-                    crate::types::decl::ConstructorArguments::CstrRecord(labels) => {
-                        for lbl in labels {
-                            substitute_type_expr_path(lbl.ld_type, maps.paths(), ctx, visited);
-                        }
-                    }
-                }
-                if let Some(ret) = ext.ext_ret_type {
-                    substitute_type_expr_path(ret, maps.paths(), ctx, visited);
-                }
-            }
-            SignatureItem::SigModule(_id, md, _) => {
-                if recurse && let ModuleType::MtySignature(sub_sig) = &md.md_type {
-                    substitute_type_paths_in_sig_items(sub_sig, maps, ctx, visited, true);
-                }
-            }
-            SignatureItem::SigModtype(..)
-            | SignatureItem::SigClass
-            | SignatureItem::SigClassType => {}
+        for_each_item_type(item, &mut |ty| {
+            substitute_type_expr_path(ty, maps.paths(), ctx, visited);
+        });
+        if recurse
+            && let SignatureItem::SigModule(_, md, _) = item
+            && let ModuleType::MtySignature(sub_sig) = &md.md_type
+        {
+            substitute_type_paths_in_sig_items(sub_sig, maps, ctx, visited, true);
         }
+    }
+}
+
+/// The type expressions `item` itself holds, in declaration order; those of
+/// a nested signature are its items'. Cost: one call each.
+pub(super) fn for_each_item_type(item: &SignatureItem, visit: &mut impl FnMut(TypeExprRef)) {
+    match item {
+        SignatureItem::SigValue(_id, desc) => {
+            visit(desc.val_type);
+        }
+        SignatureItem::SigType(_id, decl, _) => {
+            for &param in &decl.type_params {
+                visit(param);
+            }
+
+            if let Some(manifest) = decl.type_manifest {
+                visit(manifest);
+            }
+
+            match &decl.type_kind {
+                TypeKind::TypeVariant(constrs, _) => {
+                    for cd in constrs {
+                        match &cd.cd_args {
+                            crate::types::decl::ConstructorArguments::CstrTuple(args) => {
+                                for &arg in args {
+                                    visit(arg);
+                                }
+                            }
+                            crate::types::decl::ConstructorArguments::CstrRecord(labels) => {
+                                for lbl in labels {
+                                    visit(lbl.ld_type);
+                                }
+                            }
+                        }
+                        if let Some(res) = cd.cd_res {
+                            visit(res);
+                        }
+                    }
+                }
+                TypeKind::TypeRecord(labels, _) => {
+                    for lbl in labels {
+                        visit(lbl.ld_type);
+                    }
+                }
+                _ => {}
+            }
+        }
+        SignatureItem::SigTypext(_id, ext, _) => {
+            for &param in &ext.ext_type_params {
+                visit(param);
+            }
+            match &ext.ext_args {
+                crate::types::decl::ConstructorArguments::CstrTuple(args) => {
+                    for &arg in args {
+                        visit(arg);
+                    }
+                }
+                crate::types::decl::ConstructorArguments::CstrRecord(labels) => {
+                    for lbl in labels {
+                        visit(lbl.ld_type);
+                    }
+                }
+            }
+            if let Some(ret) = ext.ext_ret_type {
+                visit(ret);
+            }
+        }
+        SignatureItem::SigModule(..)
+        | SignatureItem::SigModtype(..)
+        | SignatureItem::SigClass
+        | SignatureItem::SigClassType => {}
     }
 }
 
@@ -7869,11 +7912,22 @@ fn rewrite_sig_by_path_prefix_index(
     }
 }
 
+/// Name what the signature of a unit read from a file or taken from a compile
+/// binds by its path from the unit: every type expression, every declared
+/// path, and in nested signatures what an enclosing one binds. The alias
+/// targets that name a sibling stay (`AliasTargets::KeepRaw`).
+pub(crate) fn qualify_loaded_signature(sig: &mut Signature, unit: &Path, ctx: &TypeContext) {
+    substitute_type_paths_in_sig(sig, unit, ctx);
+    qualify_unit_sig_decl_paths_in_place(sig, unit, ctx);
+    substitute_submodule_paths(sig, unit, ctx);
+    super::enclosing_names::qualify_enclosing_names(sig, unit, None, ctx);
+}
+
 /// Recursively substitute type paths in sub-module signatures.
 /// For a module like Belt with sub-modules Array, Map, etc.,
 /// the types in Belt.Array should have paths like Pdot(Pdot(Pident "Belt") "Array") "t"
 /// instead of Pident "t".
-pub fn substitute_submodule_paths(
+fn substitute_submodule_paths(
     sig_items: &[SignatureItem],
     module_path: &Path,
     ctx: &TypeContext,
@@ -7953,13 +8007,7 @@ fn collect_alias_rewrites<S: AliasRewriteSink>(
 ) {
     for item in sig_items {
         if let SignatureItem::SigModule(id, md, _) = item {
-            if let ModuleType::MtyAlias(..) | ModuleType::MtyIdent(_) = &md.md_type {
-                let alias_path = md.md_type.ident_or_alias_path().unwrap();
-                // OCaml compiler/ml/env.ml:1517 scrapes aliases before
-                // env.ml:1530-1538 prefixes component identifiers. Rust can store
-                // that alias-shaped module as either MtyAlias or MtyIdent after CMI
-                // loading, so record both forms for flattened namespace units such
-                // as `Webapi__Fetch`.
+            if let ModuleType::MtyAlias(_, alias_path) = &md.md_type {
                 // Only the first mapping for a name is kept; skip building
                 // the key and path for names already mapped.
                 if let PathView::Pident(alias_id) = alias_path.view()
@@ -8107,6 +8155,7 @@ fn add_signature_to_env_with_options_inner(
     // `substitute_sig_path` rebuilds the component substitution for the whole
     // signature on every call; build it once for this open instead of once per
     // alias/extension item.
+    let mut module_binders = None;
     let mut sig_subst_maps: Option<SubstMaps> = None;
     let mut substitute_path = |path: &Path| {
         let maps = sig_subst_maps
@@ -8315,62 +8364,30 @@ fn add_signature_to_env_with_options_inner(
                 let access_path = slot_path(id.name(), module_pos);
                 pos += 1;
                 md.md_path = Some(access_path);
-                // Rewrite module-type paths against the opened signature.
-                // Persistent identifiers in debug output carry `!` (e.g.
-                // `ArrayExt!`). Keep those top-level alias targets distinct so
-                // they resolve through the persistent registry rather than the
-                // opened binding currently being installed.
-                let normalize_hidden_alias_path = |path: Path| -> Path {
-                    fn go(
-                        path: Path,
-                        module_path: &Path,
-                        module_name: &str,
-                        access_path: &Path,
-                    ) -> Path {
-                        match path.view() {
-                            PathView::Pident(alias_id) => {
-                                if alias_id.is_persistent() {
-                                    return path;
-                                }
-                                let clean = alias_id.name();
-                                if clean == module_name {
-                                    *access_path
-                                } else if clean == module_path.last() {
-                                    *module_path
-                                } else {
-                                    path
-                                }
-                            }
-                            PathView::Pdot(prefix, name, pos) => Path::pdot_pos(
-                                go(*prefix, module_path, module_name, access_path),
-                                *name,
-                                *pos,
-                            ),
-                            PathView::Papply(functor, arg) => Path::papply(
-                                go(*functor, module_path, module_name, access_path),
-                                go(*arg, module_path, module_name, access_path),
-                            ),
+                // The path the declaration holds, under the substitution of
+                // the component table (`prefix_idents`, env.ml:1506-1555): a
+                // module or module type of the opened signature by its
+                // identifier is that item of `module_path`.
+                let mut place = |path: &Path| {
+                    super::enclosing_names::qualify(path, &mut |id| {
+                        module_binders
+                            .get_or_insert_with(|| super::enclosing_names::Binders::new(sig_items))
+                            .place(id, module_path)
+                    })
+                };
+                match &mut md.md_type {
+                    ModuleType::MtyAlias(_, target) => {
+                        if let Some(placed) = place(target) {
+                            *target = Arc::new(placed);
                         }
                     }
-                    go(path, module_path, id.name(), &access_path)
-                };
-                md.md_type = match md.md_type {
-                    ModuleType::MtyAlias(alias_presence, alias_path) => {
-                        let rewritten = normalize_hidden_alias_path(substitute_path(&alias_path));
-                        // An unrewritten target keeps its block.
-                        let target = if rewritten.same(&alias_path) {
-                            alias_path
-                        } else {
-                            Arc::new(rewritten)
-                        };
-                        ModuleType::MtyAlias(alias_presence, target)
+                    ModuleType::MtyIdent(name) => {
+                        if let Some(placed) = place(name) {
+                            *name = placed;
+                        }
                     }
-                    ModuleType::MtyIdent(path) => {
-                        let rewritten = substitute_path(&path);
-                        ModuleType::MtyIdent(normalize_hidden_alias_path(rewritten))
-                    }
-                    other => other,
-                };
+                    ModuleType::MtySignature(_) | ModuleType::MtyFunctor { .. } => {}
+                }
                 if as_opened {
                     let direct_persistent_alias = matches!(
                         md.md_type.ident_or_alias_path().map(|p| p.view()),

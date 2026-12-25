@@ -37,7 +37,7 @@
 //! | `exp_rule` | `norm::js1_exp` |
 //! | `if_` | `norm::js3_simplify_if` |
 //! | `if_head` | `norm::simplify_if_head`, the head `js3_simplify_if` runs over pool lists, over the caller's runs: `RunLists` gives the rule each function of `Runs` under the name `norm::IfLists` has for it |
-//! | `effect`, `effect_if_impure` | `norm::jm14_effect_expression`, `norm::jm14_s_if_empty`: the rule gives each statement to `sink` as it makes it; nothing is collected |
+//! | `effect` | `norm::jm14_effect_expression`: the rule gives its statement to `sink`; nothing is collected |
 //!
 //! What the conversion slices T6m to T6q call beside the functions above
 //! (the slice is the first that calls it):
@@ -50,7 +50,6 @@
 //! | `stmt_located` | T6o | `NodeFlags::JS_LOC_PRESENT` |
 //! | `stmt_id` | T6x-a | the `NodeId` of the row, as `Js::id` of an expression |
 //! | `is_empty_block` | T6n | an `SBlock` whose `statements` is empty |
-//! | `branch_last_kind` | T6n | of an `SIf`: `rows::kind_of` of the operation of the last entry of the `statements` of `then_`, or of `else_` when `otherwise`; `None` for no entry or no `else_` |
 //! | `copy_stmt` | T6o | `Bir::copy_subtree_with_scratch(s, &[], fresh, ..)` with the copy storage and the label vector of `Rows`, as `copy_fresh` |
 //! | `declared` | T6q | the `var` of `SDecl` or `SRest` |
 //! | `block_ids` | T6q | the ids of the `statements` of an `SBlock`, in order |
@@ -61,7 +60,6 @@
 //! | `substitute` | T6x-e | a walk of the statement's subtree on `Rows::work`: a `Var` of exactly `var` is `Bir::replace`d by what `make` gives and not entered, any other node has its children pushed; it stops at `uses` replacements; one step per node popped |
 //! | `alias_at` | T6x-e | the `var` of the `Var` that is the `value` of the `SDecl` `id`; `None` otherwise |
 //! | `take_initialiser` | T4g | the `value` of the `SDecl`, `Bir::detach`ed, and the row written again without one |
-//! | `declaration_value` | T4g | the value detached, the `SDecl` released, `SExp` of it with `plain::copy_cold` |
 //! | `take_function` | T4g | the statements of the literal's block, each `Bir::detach`ed, on the pool list they were on; the block written over an empty list; `Bir::unbind_parameters` |
 //! | `substitute_parameters` | T4g | a walk on `Rows::work` of the children of the statement that are no statements: a `Var`, a `JCond` or a `JNot` that `splice::truth` decides is `Bir::replace_local`d, a `JFun` is not entered |
 //! | `replace_members` | T4d | a walk on `Rows::work` of the children of the statement that are no statements, the last pushed first: a `JDot` of a `Var` that `read` answers is `Bir::replace_local`d by a new `Var` with the site row of the old one, a `JFun` is not entered |
@@ -82,17 +80,16 @@
 //! | `own` | T6u | `Bir::detach` of the row when it has a parent: the link to its block is cut and its use weight pinned; nothing for a row without a parent; no step |
 //! | `set_body_adopting` | T6u | the block that is list `index` written again over the pool list given, as `set_body`; then `Bir::adopt_block_list`: each entry without a parent gets the block as its parent (its uses recounted when it carries another weight than the block's slot), and the block is `repair`ed; one step and one per entry adopted |
 //! | `set_literal_body_adopting` | T6u | the same for the `SBlock` that is the `body` of the `JFun` of the header |
-//! | `effect_free` | T6q | the read `export.rs::has_toplevel_effect` made of a statement that is not a declaration row: a work stack (`Rows::work`) of the node's children for a compound statement, the `STRICT` flag of the value of `SExp` and `SReturn` and of every expression below a compound statement, `false` at `SThrow`, `SDebugger`, a jump, `SDecl`, `SRest`, `SForOf`, `SForAwaitOf`; one step per node read |
+//! | `effect_free` | T6q | the read `export.rs::has_toplevel_effect` made of a statement that is not a declaration row: a work stack (`Rows::work`) of the node's children for a compound statement, the `STRICT` flag of the value of `SExp` and `SReturn` and of every expression below a compound statement, `false` at `SThrow`, `SDebugger`, a jump, `SRest`, `SForOf`, `SForAwaitOf`, and at an `SDecl` whose variable is not `gone`; one step per node read |
 //! | `release_stmt` | T6n | `Bir::release`; one step per node it frees |
-//! | `if_blocks` | T6n | `Bir::new_node(View::SIf { condition, then_, else_: Some(else_) }, 0)` over the two blocks; one step |
 //! | `take_if` | T6n | of an `SIf`: `Bir::detach` of `condition`, `then_` and of `else_` when there is one, `Bir::release` of the statement; one step |
 //!
 //! Steps (`Js::steps`): one for every function that builds a statement or
 //! a function literal, and one more per statement of each list it
-//! consumes; `list` one and one per statement; `take_at` one; `effect` and
-//! `effect_if_impure` one and one per statement given; `if_head` one (the
+//! consumes; `list` one and one per statement; `take_at` one; `effect`
+//! one and one per statement given; `if_head` one (the
 //! runs count what they release and take). A reader counts nothing.
-use super::rows::{E, Rows, kind_of};
+use super::rows::{E, Rows, declared_literal, is_assignment_target, kind_of};
 use super::{norm, plain};
 use crate::bir::lower::js::{Js, Pools};
 use crate::bir::lower::js_stmt::{Below, IfHead, JsStmt, Range, Runs};
@@ -186,12 +183,19 @@ impl JsStmt for Rows {
     fn declare(&mut self, a: &mut Pools, kind: LetKind, var: VarId, value: Option<E>) -> S {
         self.steps += 1;
         S(match value {
-            Some(value) => super::declare(a, kind, var, value.0),
-            None => {
+            Some(value) if !matches!(a.view(value.0), View::JUndefined) => super::declare(a, kind, var, value.0),
+            value => {
+                if let Some(value) = value {
+                    self.release(a, value);
+                }
                 let aux = kind as u16 | ((crate::js_ir::op::UsedStats::Used as u16) << 2);
                 plain::node(a, View::SDecl { var, value: None }, aux)
             }
         })
+    }
+    fn declare_replaced(&mut self, a: &mut Pools, kind: LetKind, var: VarId, value: E) -> S {
+        self.steps += 1;
+        S(super::declare(a, kind, var, value.0))
     }
     #[inline]
     fn return_(&mut self, a: &mut Pools, value: E) -> S {
@@ -263,7 +267,8 @@ impl JsStmt for Rows {
             "an action of a switch that is no block"
         );
         self.steps += 1 + self.len(a, actions) as u64;
-        S(a.switch_from_list(scrutinee.0, actions, header, u16::from(string)))
+        let switch = a.switch_from_list(scrutinee.0, actions, header, u16::from(string));
+        S(super::norm::js4_normalize(a, switch))
     }
     fn try_(&mut self, a: &mut Pools, body: ListId, handler: Option<(VarId, ListId)>, finaliser: Option<ListId>) -> S {
         assert!(handler.is_some() || finaliser.is_some(), "a try without a handler or a finaliser");
@@ -314,12 +319,6 @@ impl JsStmt for Rows {
     #[inline]
     fn is_empty_block(&self, a: &Pools, s: &S) -> bool {
         matches!(a.view(s.0), View::SBlock { statements } if statements.is_empty())
-    }
-    fn branch_last_kind(&self, a: &Pools, s: &S, otherwise: bool) -> Option<Kind> {
-        let View::SIf { then_, else_, .. } = a.view(s.0) else { panic!("not an if statement") };
-        let block = if otherwise { else_? } else { then_ };
-        let View::SBlock { statements } = a.view(block) else { panic!("a branch is a block") };
-        statements.last().map(|&last| kind_of(a.node(last).op()))
     }
     fn copy_stmt(&mut self, a: &mut Pools, s: &S, fresh: &mut Vec<(VarId, VarId)>) -> S {
         S(self.copy_recording(a, s.0, fresh))
@@ -576,6 +575,39 @@ impl JsStmt for Rows {
         Self::write_block(a, block, body);
         self.steps += 1 + u64::from(a.adopt_block_list(block));
     }
+    fn declared_block<R>(&self, a: &Pools, var: VarId, read: impl for<'r> FnOnce(&Self, &'r Pools, NodeId) -> R) -> Option<R> {
+        let literal = declared_literal(a, a.vars.binder(var)?)?;
+        Some(read(self, a, literal))
+    }
+    fn name_elements(&mut self, a: &mut Pools, s: &mut S, mut named: impl FnMut(u32) -> Option<VarId>, out: &mut Vec<(VarId, E)>) {
+        let literal = declared_literal(a, s.0).expect("not the declaration of a block literal");
+        let count = a.view(literal).child_count();
+        let start = self.operands.len();
+        for index in 0..count {
+            let element = a.view(literal).child_at(index);
+            a.detach(element);
+            let operand = match named(index as u32) {
+                Some(var) => {
+                    out.push((var, E(element)));
+                    self.leaf(a, View::Var { var }, 0).0
+                }
+                None => {
+                    self.steps += 1;
+                    element
+                }
+            };
+            self.operands.push(operand);
+        }
+        let View::JBlockLit { info, .. } = a.view(literal) else { unreachable!("a block literal") };
+        let written = plain::node(a, View::JBlockLit { values: &self.operands[start..], info }, 0);
+        self.operands.truncate(start);
+        plain::copy_cold(a, literal, written);
+        a.replace_local(literal, written);
+    }
+    fn set_status(&mut self, a: &mut Pools, s: &mut S, status: crate::js_ir::op::UsedStats) {
+        assert!(matches!(a.node(s.0).op(), crate::bir::Op::SDecl | crate::bir::Op::SRest), "not a declaration");
+        a.set_declaration_status(s.0, status as u16);
+    }
     fn take_initialiser(&mut self, a: &mut Pools, s: &mut S) -> Option<E> {
         let View::SDecl { var, value } = a.view(s.0) else { panic!("not a declaration") };
         self.steps += 1;
@@ -583,15 +615,6 @@ impl JsStmt for Rows {
         a.detach(value);
         a.without_initialiser(s.0, var);
         Some(E(value))
-    }
-    fn declaration_value(&mut self, a: &mut Pools, s: S) -> S {
-        let View::SDecl { value: Some(value), .. } = a.view(s.0) else { panic!("not a declaration with a value") };
-        self.steps += 1;
-        a.detach(value);
-        let statement = a.new_node(View::SExp { value }, 0);
-        plain::copy_cold(a, s.0, statement);
-        a.release(s.0);
-        S(statement)
     }
     fn take_function(&mut self, a: &mut Pools, header: FuncId) -> ListId {
         let block = Self::literal_block(a, header);
@@ -668,11 +691,7 @@ impl JsStmt for Rows {
                     if a.node(node).aux() == 0 && let View::Var { var } = a.view(object) =>
                 {
                     let Some(field) = read(a, var, property) else { continue };
-                    if let Some(parent) = a.parents[node.index()]
-                        && let View::JBin { left, .. } = a.view(parent)
-                        && left == node
-                        && a.node(parent).aux() == crate::js_ir::BinOp::Eq as u16
-                    {
+                    if is_assignment_target(a, node) {
                         a.vars.flags[field.index()].0 |= crate::bir::VarFlags::ASSIGNED;
                     }
                     // The site stays in the function it was built in.
@@ -722,7 +741,7 @@ impl JsStmt for Rows {
         let View::SRest { info, .. } = a.view(s.0) else { panic!("not a record rest") };
         info
     }
-    fn effect_free(&mut self, a: &Pools, s: &S) -> bool {
+    fn effect_free(&mut self, a: &Pools, s: &S, gone: impl Fn(&Pools, VarId) -> bool) -> bool {
         let mut work = std::mem::take(&mut self.work);
         debug_assert!(work.is_empty());
         work.push(s.0);
@@ -741,11 +760,11 @@ impl JsStmt for Rows {
                     a.view(node).children_into(&mut work);
                     true
                 }
+                View::SDecl { var, .. } => gone(a, var),
                 View::SThrow { .. }
                 | View::SDebugger
                 | View::SBreak { .. }
                 | View::SContinue { .. }
-                | View::SDecl { .. }
                 | View::SRest { .. }
                 | View::SForOf { .. }
                 | View::SForAwaitOf { .. } => false,
@@ -764,11 +783,6 @@ impl JsStmt for Rows {
     #[inline]
     fn release_stmt(&mut self, a: &mut Pools, s: S) {
         self.steps += u64::from(a.release(s.0));
-    }
-    #[inline]
-    fn if_blocks(&mut self, a: &mut Pools, test: E, yes: S, no: S) -> S {
-        self.steps += 1;
-        S(a.new_node(View::SIf { condition: test.0, then_: yes.0, else_: Some(no.0) }, 0))
     }
     fn take_if(&mut self, a: &mut Pools, s: S) -> (E, S, Option<S>) {
         let View::SIf { condition, then_, else_ } = a.view(s.0) else { panic!("not an if statement") };
@@ -806,14 +820,6 @@ impl JsStmt for Rows {
     fn effect(&mut self, a: &mut Pools, value: E, mut sink: impl FnMut(S)) {
         let mut given = 0u64;
         norm::jm14_effect_expression(a, value.0, &mut |statement| {
-            given += 1;
-            sink(S(statement));
-        });
-        self.steps += 1 + given;
-    }
-    fn effect_if_impure(&mut self, a: &mut Pools, value: E, mut sink: impl FnMut(S)) {
-        let mut given = 0u64;
-        norm::jm14_s_if_empty(a, value.0, &mut |statement| {
             given += 1;
             sink(S(statement));
         });
@@ -908,6 +914,16 @@ impl Rows {
 }
 
 impl Rows {
+    /// The kind of the last statement of a branch of an `SIf`, of the else
+    /// branch when `otherwise`. O(1).
+    #[cfg(test)]
+    pub(in crate::bir) fn branch_last_kind(&self, a: &Pools, s: &S, otherwise: bool) -> Option<Kind> {
+        let View::SIf { then_, else_, .. } = a.view(s.0) else { panic!("not an if statement") };
+        let block = if otherwise { else_? } else { then_ };
+        let View::SBlock { statements } = a.view(block) else { panic!("a branch is a block") };
+        statements.last().map(|&last| kind_of(a.node(last).op()))
+    }
+
     /// The block that is statement list `index` of the statement `s`
     /// ([`JsStmt::bodies`]): the row of a statement the caller holds, or
     /// of an operand of it. O(1). Panics when `index` is not below

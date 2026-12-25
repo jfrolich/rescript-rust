@@ -33,8 +33,8 @@ use crate::raw_lambda::{RawLambda, RawLambdaSwitch};
 use crate::types::asttypes::MutableFlag;
 use crate::types::btype;
 use crate::types::context::TypeContext;
-use crate::types::decl::{ConstructorDescription, LabelDescription, RecordRepresentation};
-use crate::types::parmatch::{int_range, make_int_range};
+use crate::types::decl::{ConstructorDescription, ConstructorKind, LabelDescription, RecordRepresentation};
+use crate::types::parmatch::{const_compare, int_range, make_int_range};
 use crate::types::type_expr::TypeExprRef;
 use crate::types::type_expr::{RowDesc, RowField};
 use crate::types::typedtree::Partial;
@@ -347,6 +347,8 @@ pub struct PatStore {
 /// (`compiler/ml/matching.ml`). Sub-patterns are handles; overlay handles
 /// carry a flag bit, so every lookup goes through this type.
 pub struct PatArena<'p> {
+    /// The type context the patterns' types live in.
+    ctx: &'p TypeContext,
     ta: &'p TypedArena,
     store: &'p PatStore,
     overlay: RefCell<Vec<&'p Pattern>>,
@@ -357,8 +359,9 @@ pub struct PatArena<'p> {
 }
 
 impl<'p> PatArena<'p> {
-    pub(crate) fn new(ta: &'p TypedArena, store: &'p PatStore) -> Self {
+    pub(crate) fn new(ctx: &'p TypeContext, ta: &'p TypedArena, store: &'p PatStore) -> Self {
         let pa = PatArena {
+            ctx,
             ta,
             store,
             overlay: RefCell::new(Vec::new()),
@@ -470,6 +473,16 @@ impl<'p> PatArena<'p> {
     }
 }
 
+impl<'a, 'p: 'a> crate::types::parmatch::PatSource<'a> for PatArena<'p> {
+    fn pattern(&self, idx: TPatIdx) -> &'a Pattern {
+        self.pat(idx)
+    }
+
+    fn pattern_list(&self, list: TPatList) -> &'a [TPatIdx] {
+        self.list(list)
+    }
+}
+
 /// OCaml `omega = make_pat Tpat_any Ctype.none Env.empty`: one shared value.
 static OMEGA: std::sync::LazyLock<Pattern> = std::sync::LazyLock::new(|| {
     Pattern::new(
@@ -509,56 +522,6 @@ fn bump_raise_count(next_raise_count: &mut i32) -> i32 {
 /// Make a pattern with given desc, type, and env.
 fn make_pat(desc: PatternDesc, ty: TypeExprRef, env: EnvRef) -> Pattern {
     Pattern::new(desc, LocIdx::none(), ty, env)
-}
-
-/// Compare two typed constants.
-/// Equivalent to OCaml's `const_compare`.
-fn const_compare(c1: &Constant, c2: &Constant) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    fn normalize_bigint_digits(digits: &str) -> &str {
-        let trimmed = digits.trim_start_matches('0');
-        if trimmed.is_empty() { "0" } else { trimmed }
-    }
-
-    fn compare_bigint(positive1: bool, digits1: &str, positive2: bool, digits2: &str) -> Ordering {
-        if positive1 != positive2 {
-            return if positive1 {
-                Ordering::Greater
-            } else {
-                Ordering::Less
-            };
-        }
-
-        let digits1 = normalize_bigint_digits(digits1);
-        let digits2 = normalize_bigint_digits(digits2);
-        let abs_cmp = digits1
-            .len()
-            .cmp(&digits2.len())
-            .then_with(|| digits1.cmp(digits2));
-        if positive1 {
-            abs_cmp
-        } else {
-            abs_cmp.reverse()
-        }
-    }
-
-    match (c1, c2) {
-        (Constant::Float(f1), Constant::Float(f2)) => {
-            let v1: f64 = f1.parse().unwrap_or(0.0);
-            let v2: f64 = f2.parse().unwrap_or(0.0);
-            v1.partial_cmp(&v2).unwrap_or(Ordering::Equal)
-        }
-        (Constant::BigInt(s1, b1), Constant::BigInt(s2, b2)) => compare_bigint(*s1, b1, *s2, b2),
-        (Constant::String(s1), Constant::String(s2)) => s1.cmp(s2),
-        (Constant::Int(i1), Constant::Int(i2)) => i1.cmp(i2),
-        (Constant::Char(c1), Constant::Char(c2)) => c1.cmp(c2),
-        _ => {
-            // Fall back to debug-based comparison for mixed types.
-            let d1 = format!("{:?}", c1);
-            let d2 = format!("{:?}", c2);
-            d1.cmp(&d2)
-        }
-    }
 }
 
 fn same_constructor(c1: &ConstructorDescription, c2: &ConstructorDescription) -> bool {
@@ -627,22 +590,16 @@ fn records_args_for_le_pats<'p>(
 /// Check if one pattern is less specific than another (le_pat p q means
 /// everything matched by q is also matched by p).
 /// Equivalent to OCaml's `le_pat`.
-fn le_pat<'p>(pa: &PatArena<'p>, p: &Pattern, q: &Pattern) -> bool {
+///
+/// Cost: one step per pair of nodes. Where the shapes differ, what [`missed`]
+/// costs, and a search
+/// ([`parmatch_satisfiable`](crate::types::typecore::parmatch_satisfiable))
+/// only where it says [`Missed::Ask`].
+fn le_pat<'a>(pa: &PatArena<'a>, p: &'a Pattern, q: &'a Pattern) -> bool {
     match (&p.pat_desc, &q.pat_desc) {
         (PatternDesc::Tpat_var(..) | PatternDesc::Tpat_any, _) => true,
         (PatternDesc::Tpat_alias(p, _, _), _) => le_pat(pa, pa.pat(*p), q),
         (_, PatternDesc::Tpat_alias(q, _, _)) => le_pat(pa, p, pa.pat(*q)),
-        // OCaml reaches or-pattern implication through the `satisfiable`
-        // fallback in `Parmatch.le_pat` (compiler/ml/parmatch.ml:1772-1791).
-        (PatternDesc::Tpat_or(_, _, _), PatternDesc::Tpat_or(q1, q2, _)) => {
-            le_pat(pa, p, pa.pat(*q1)) && le_pat(pa, p, pa.pat(*q2))
-        }
-        (PatternDesc::Tpat_or(p1, p2, _), _) => {
-            le_pat(pa, pa.pat(*p1), q) || le_pat(pa, pa.pat(*p2), q)
-        }
-        (_, PatternDesc::Tpat_or(q1, q2, _)) => {
-            le_pat(pa, p, pa.pat(*q1)) && le_pat(pa, p, pa.pat(*q2))
-        }
         (PatternDesc::Tpat_constant(c1), PatternDesc::Tpat_constant(c2)) => {
             const_compare(c1, c2) == std::cmp::Ordering::Equal
         }
@@ -673,11 +630,378 @@ fn le_pat<'p>(pa: &PatArena<'p>, p: &Pattern, q: &Pattern) -> bool {
         (PatternDesc::Tpat_array(ps), PatternDesc::Tpat_array(qs)) => {
             ps.len() == qs.len() && le_pat_lists(pa, *ps, *qs)
         }
-        // OCaml falls back to `not (satisfiable [[p]] [q])` here
-        // (compiler/ml/parmatch.ml:1772-1791). Keep the remaining fallback
-        // conservative until that enumeration path is ported.
+        // `not (satisfiable [[p]] [q])` (parmatch.ml:1766-1767): `p` can cover
+        // a wildcard, as the only constructor of a type or the only tag of a
+        // closed row does, and an or-pattern can cover what neither side does.
+        _ => {
+            let search = || crate::types::typecore::parmatch_satisfiable(pa.ctx, pa.ta, pa, p, q);
+            #[cfg(test)]
+            QUESTIONS.set((QUESTIONS.get().0 + 1, QUESTIONS.get().1));
+            let known = match missed(pa, p, q) {
+                Missed::No => false,
+                Missed::Yes if !contains_tag(pa, q) => true,
+                Missed::Yes | Missed::Ask => {
+                    #[cfg(test)]
+                    QUESTIONS.set((QUESTIONS.get().0, QUESTIONS.get().1 + 1));
+                    return !search();
+                }
+            };
+            debug_assert_eq!(known, search(), "le_pat: {p:?} and {q:?}");
+            !known
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The questions `le_pat` asked outside its own shapes, and the searches.
+    static QUESTIONS: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Whether some value that a pattern matches is missed by another one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Missed {
+    No,
+    Yes,
+    /// It depends on a row, or on what several alternatives cover together.
+    Ask,
+}
+
+/// `satisfiable [[p]] [q]` (parmatch.ml:1230-1263) read off the two patterns:
+/// whether `q` matches a value that `p` does not. `Yes` holds when `q` matches
+/// something at all, which only an absent tag prevents ([`contains_tag`]).
+///
+/// No type is expanded and nothing is allocated. Cost: one step per pair of
+/// nodes; an or-pattern in `q` reads `p` once per alternative, one in `p` reads
+/// `q` as often, and once more per column of its tuples.
+fn missed<'p>(pa: &PatArena<'p>, p: &'p Pattern, q: &Pattern) -> Missed {
+    match (&p.pat_desc, &q.pat_desc) {
+        (PatternDesc::Tpat_any | PatternDesc::Tpat_var(..), _) => Missed::No,
+        (PatternDesc::Tpat_alias(p, _, _), _) => missed(pa, pa.pat(*p), q),
+        (_, PatternDesc::Tpat_alias(q, _, _)) => missed(pa, p, pa.pat(*q)),
+        (_, PatternDesc::Tpat_or(q1, q2, _)) => match missed(pa, p, pa.pat(*q1)) {
+            Missed::Yes => Missed::Yes,
+            first => match missed(pa, p, pa.pat(*q2)) {
+                Missed::No => first,
+                second => second,
+            },
+        },
+        (PatternDesc::Tpat_or(..), _) => missed_by_alternatives(pa, p, q),
+        (
+            PatternDesc::Tpat_constant(_) | PatternDesc::Tpat_interval(..) | PatternDesc::Tpat_array(_),
+            PatternDesc::Tpat_any | PatternDesc::Tpat_var(..),
+        ) => Missed::Yes,
+        (PatternDesc::Tpat_construct(_, c, ps), PatternDesc::Tpat_any | PatternDesc::Tpat_var(..)) => {
+            if crate::types::typecore::pm_variant_length(pa.ctx, c) == 1 {
+                missed_in_columns(pa.pats(*ps).map(|p| missed(pa, p, q)))
+            } else {
+                Missed::Yes
+            }
+        }
+        (PatternDesc::Tpat_tuple(ps), PatternDesc::Tpat_any | PatternDesc::Tpat_var(..)) => {
+            missed_in_columns(pa.pats(*ps).map(|p| missed(pa, p, q)))
+        }
+        (PatternDesc::Tpat_record(fields, _, _), PatternDesc::Tpat_any | PatternDesc::Tpat_var(..)) => {
+            missed_in_columns(fields.iter().map(|(_, _, p, _)| missed(pa, pa.pat(*p), q)))
+        }
+        (PatternDesc::Tpat_constant(c1), PatternDesc::Tpat_constant(c2)) => {
+            if !same_constant_type(c1, c2) {
+                Missed::Ask
+            } else if const_compare(c1, c2).is_eq() {
+                Missed::No
+            } else {
+                Missed::Yes
+            }
+        }
+        (
+            PatternDesc::Tpat_constant(_) | PatternDesc::Tpat_interval(..),
+            PatternDesc::Tpat_constant(_) | PatternDesc::Tpat_interval(..),
+        ) => match (int_range(p), int_range(q)) {
+            (Some((lo1, hi1)), Some((lo2, hi2))) if lo1 <= lo2 && hi2 <= hi1 => Missed::No,
+            (Some(_), Some(_)) => Missed::Yes,
+            _ => Missed::Ask,
+        },
+        (PatternDesc::Tpat_construct(_, c1, ps), PatternDesc::Tpat_construct(_, c2, qs)) => {
+            if !same_variant(pa.ctx, c1, c2) {
+                Missed::Ask
+            } else if same_constructor(c1, c2) {
+                missed_in_columns(pa.pats(*ps).zip(pa.pats(*qs)).map(|(p, q)| missed(pa, p, q)))
+            } else {
+                Missed::Yes
+            }
+        }
+        (PatternDesc::Tpat_tuple(ps), PatternDesc::Tpat_tuple(qs)) if ps.len() == qs.len() => {
+            missed_in_columns(pa.pats(*ps).zip(pa.pats(*qs)).map(|(p, q)| missed(pa, p, q)))
+        }
+        (PatternDesc::Tpat_array(ps), PatternDesc::Tpat_array(qs)) => {
+            if ps.len() == qs.len() {
+                missed_in_columns(pa.pats(*ps).zip(pa.pats(*qs)).map(|(p, q)| missed(pa, p, q)))
+            } else {
+                Missed::Yes
+            }
+        }
+        (PatternDesc::Tpat_record(l1, _, _), PatternDesc::Tpat_record(l2, _, _)) => {
+            match (l1.first(), l2.first()) {
+                (Some((_, lbl1, _, _)), Some((_, lbl2, _, _))) if lbl1.lbl_all != lbl2.lbl_all => Missed::Ask,
+                _ => missed_in_fields(pa, l1, l2),
+            }
+        }
+        (PatternDesc::Tpat_variant(l1, p, _), PatternDesc::Tpat_variant(l2, q, _)) => match (p, q) {
+            _ if l1 != l2 => Missed::Yes,
+            (None, None) => Missed::No,
+            (Some(p), Some(q)) => missed(pa, pa.pat(*p), pa.pat(*q)),
+            _ => Missed::Ask,
+        },
+        // A tag covers a wildcard when its row has no other. Patterns of two
+        // shapes stand in one column only where a GADT equates their types.
+        _ => Missed::Ask,
+    }
+}
+
+/// [`missed`] of a row of patterns: the first column that decides.
+fn missed_in_columns(columns: impl Iterator<Item = Missed>) -> Missed {
+    for column in columns {
+        if column != Missed::No {
+            return column;
+        }
+    }
+    Missed::No
+}
+
+/// [`missed`] of two records, whose fields are sorted by position; a field one
+/// of them leaves out is a wildcard there.
+fn missed_in_fields(pa: &PatArena<'_>, l1: &[RecordPatternField], l2: &[RecordPatternField]) -> Missed {
+    let omega = omega();
+    let mut rest = l2;
+    missed_in_columns(l1.iter().map(|(_, lbl1, p, _)| {
+        while let [(_, lbl2, _, _), tail @ ..] = rest
+            && lbl2.lbl_pos < lbl1.lbl_pos
+        {
+            rest = tail;
+        }
+        match rest {
+            [(_, lbl2, q, _), ..] if lbl2.lbl_pos == lbl1.lbl_pos => missed(pa, pa.pat(*p), pa.pat(*q)),
+            _ => missed(pa, pa.pat(*p), omega),
+        }
+    }))
+}
+
+/// Whether two constructors are of one type, so that their patterns are
+/// coherent (parmatch.ml:193-206). `false` can also mean unknown.
+fn same_variant(ctx: &TypeContext, c1: &ConstructorDescription, c2: &ConstructorDescription) -> bool {
+    match (&c1.cstr_kind, &c2.cstr_kind) {
+        (ConstructorKind::Ordinary(r1), ConstructorKind::Ordinary(r2)) => r1.variant == r2.variant,
+        (ConstructorKind::Extension(_), ConstructorKind::Extension(_)) => {
+            use crate::types::type_expr::TypeDesc;
+            let extended = |c: &ConstructorDescription| match &*ctx.get_desc(ctx.repr(c.cstr_res)) {
+                TypeDesc::Tconstr { path, .. } => Some(*path),
+                _ => None,
+            };
+            matches!((extended(c1), extended(c2)), (Some(p1), Some(p2)) if p1.same(&p2))
+        }
         _ => false,
     }
+}
+
+/// parmatch.ml:207-215.
+fn same_constant_type(c1: &Constant, c2: &Constant) -> bool {
+    matches!(
+        (c1, c2),
+        (Constant::Char(_) | Constant::Int(_), Constant::Char(_) | Constant::Int(_))
+            | (Constant::BigInt(..), Constant::BigInt(..))
+            | (Constant::Float(_), Constant::Float(_))
+            | (Constant::String(..), Constant::String(..))
+    )
+}
+
+/// What the alternatives of an or-pattern say together about one pattern.
+struct Alternatives<'p> {
+    /// The first alternative, where all are of its type.
+    first: Option<&'p Pattern>,
+    /// The number of alternatives, `None` where two may be of two types.
+    count: usize,
+    /// How many can match a value the pattern matches.
+    touching: usize,
+}
+
+/// [`missed`] for an or-pattern `p`: `No` when one alternative covers `q`.
+/// None does alone, but several can together, unless there are too few to do
+/// so.
+fn missed_by_alternatives<'p>(pa: &PatArena<'p>, p: &'p Pattern, q: &Pattern) -> Missed {
+    let mut seen = Alternatives { first: None, count: 0, touching: 0 };
+    let alone = read_alternatives(pa, p, q, &mut seen);
+    if alone != Missed::Yes {
+        return alone;
+    }
+    let first = seen.first.expect("an or-pattern has alternatives");
+    let too_few = seen.touching <= 1
+        || cannot_cover(pa, first, seen.count, q)
+        || match first.pat_desc {
+            PatternDesc::Tpat_tuple(ps) => escapes_by_column(pa, p, q, ps.len()),
+            _ => false,
+        };
+    if too_few { Missed::Yes } else { Missed::Ask }
+}
+
+/// Whether `count` patterns like `first`, all of its type and none covering
+/// `q`, cannot cover it together: `q` is a single value, or a wildcard of a
+/// type with more heads than that.
+fn cannot_cover(pa: &PatArena<'_>, first: &Pattern, count: usize, q: &Pattern) -> bool {
+    match (&q.pat_desc, &first.pat_desc) {
+        (
+            PatternDesc::Tpat_any | PatternDesc::Tpat_var(..),
+            PatternDesc::Tpat_constant(_) | PatternDesc::Tpat_interval(..) | PatternDesc::Tpat_array(_),
+        ) => true,
+        (PatternDesc::Tpat_any | PatternDesc::Tpat_var(..), PatternDesc::Tpat_construct(_, c, _)) => {
+            match c.cstr_kind {
+                ConstructorKind::Extension(_) => true,
+                ConstructorKind::Ordinary(_) => count < crate::types::typecore::pm_variant_length(pa.ctx, c),
+            }
+        }
+        _ => is_one_value(pa, q),
+    }
+}
+
+/// Whether a tuple that `q` matches escapes each alternative of `p`, tuples of
+/// `len` columns: every alternative misses `q` in some column, and in no
+/// column do those it is left to cover `q`'s. `false` can also mean unknown.
+///
+/// Cost: `len` readings of `p` beside `q`.
+fn escapes_by_column<'p>(pa: &PatArena<'p>, p: &'p Pattern, q: &Pattern, len: usize) -> bool {
+    let q_column = |column: usize| match q.pat_desc {
+        PatternDesc::Tpat_tuple(qs) => pa.pat(pa.list(qs)[column]),
+        _ => omega(),
+    };
+    // Adds the alternatives of `p` left to `column`; `None` when one is left
+    // to no column, or two of one column may be of two types.
+    fn left_to<'p>(
+        pa: &PatArena<'p>,
+        p: &'p Pattern,
+        q: &Pattern,
+        q_column: &impl Fn(usize) -> &'p Pattern,
+        column: usize,
+        group: (Option<&'p Pattern>, usize),
+    ) -> Option<(Option<&'p Pattern>, usize)> {
+        match p.pat_desc {
+            PatternDesc::Tpat_alias(p, _, _) => left_to(pa, pa.pat(p), q, q_column, column, group),
+            PatternDesc::Tpat_or(p1, p2, _) => {
+                let group = left_to(pa, pa.pat(p1), q, q_column, column, group)?;
+                left_to(pa, pa.pat(p2), q, q_column, column, group)
+            }
+            _ if disjoint(pa, p, q) => Some(group),
+            PatternDesc::Tpat_tuple(ps) => {
+                let mut ps = pa.pats(ps).enumerate();
+                let (own, p) = ps.find(|(i, p)| missed(pa, p, q_column(*i)) == Missed::Yes)?;
+                if own != column {
+                    return Some(group);
+                }
+                let first = group.0.unwrap_or(p);
+                same_column(pa.ctx, first, p).then_some((Some(first), group.1 + 1))
+            }
+            _ => None,
+        }
+    }
+    (0..len).all(|column| match left_to(pa, p, q, &q_column, column, (None, 0)) {
+        Some((Some(first), count)) => count == 1 || cannot_cover(pa, first, count, q_column(column)),
+        Some((None, _)) => true,
+        None => false,
+    })
+}
+
+/// [`missed`] of the alternatives one by one: `No` at the first that covers
+/// `q`, `Ask` when one asks or two may be of two types, else `Yes`.
+fn read_alternatives<'p>(
+    pa: &PatArena<'p>,
+    p: &'p Pattern,
+    q: &Pattern,
+    seen: &mut Alternatives<'p>,
+) -> Missed {
+    match &p.pat_desc {
+        PatternDesc::Tpat_alias(p, _, _) => read_alternatives(pa, pa.pat(*p), q, seen),
+        PatternDesc::Tpat_or(p1, p2, _) => {
+            let first = read_alternatives(pa, pa.pat(*p1), q, seen);
+            if first == Missed::No {
+                return Missed::No;
+            }
+            match read_alternatives(pa, pa.pat(*p2), q, seen) {
+                Missed::Yes => first,
+                second => second,
+            }
+        }
+        _ => {
+            seen.count += 1;
+            seen.touching += usize::from(!disjoint(pa, p, q));
+            let answer = missed(pa, p, q);
+            if answer == Missed::Yes && !same_column(pa.ctx, seen.first.get_or_insert(p), p) {
+                return Missed::Ask;
+            }
+            answer
+        }
+    }
+}
+
+/// Whether two alternatives are certainly of one type.
+fn same_column(ctx: &TypeContext, p1: &Pattern, p2: &Pattern) -> bool {
+    match (&p1.pat_desc, &p2.pat_desc) {
+        (PatternDesc::Tpat_construct(_, c1, _), PatternDesc::Tpat_construct(_, c2, _)) => {
+            same_variant(ctx, c1, c2)
+        }
+        (PatternDesc::Tpat_constant(c1), PatternDesc::Tpat_constant(c2)) => same_constant_type(c1, c2),
+        (
+            PatternDesc::Tpat_constant(_) | PatternDesc::Tpat_interval(..),
+            PatternDesc::Tpat_constant(_) | PatternDesc::Tpat_interval(..),
+        ) => int_range(p1).is_some() && int_range(p2).is_some(),
+        (PatternDesc::Tpat_tuple(ps), PatternDesc::Tpat_tuple(qs)) => ps.len() == qs.len(),
+        (PatternDesc::Tpat_array(_), PatternDesc::Tpat_array(_))
+        | (PatternDesc::Tpat_variant(..), PatternDesc::Tpat_variant(..)) => true,
+        (PatternDesc::Tpat_record(l1, _, _), PatternDesc::Tpat_record(l2, _, _)) => {
+            match (l1.first(), l2.first()) {
+                (Some((_, lbl1, _, _)), Some((_, lbl2, _, _))) => lbl1.lbl_all == lbl2.lbl_all,
+                _ => true,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Whether two patterns of one type match no common value; `false` can also
+/// mean unknown. Cost: one step per pair of nodes.
+fn disjoint(pa: &PatArena<'_>, p: &Pattern, q: &Pattern) -> bool {
+    let any = |ps: TPatList, qs: TPatList| pa.pats(ps).zip(pa.pats(qs)).any(|(p, q)| disjoint(pa, p, q));
+    match (&p.pat_desc, &q.pat_desc) {
+        (PatternDesc::Tpat_alias(p, _, _), _) => disjoint(pa, pa.pat(*p), q),
+        (_, PatternDesc::Tpat_alias(q, _, _)) => disjoint(pa, p, pa.pat(*q)),
+        (PatternDesc::Tpat_construct(_, c1, ps), PatternDesc::Tpat_construct(_, c2, qs)) => {
+            same_variant(pa.ctx, c1, c2) && (!same_constructor(c1, c2) || any(*ps, *qs))
+        }
+        (PatternDesc::Tpat_variant(l1, _, _), PatternDesc::Tpat_variant(l2, _, _)) => l1 != l2,
+        (PatternDesc::Tpat_array(ps), PatternDesc::Tpat_array(qs)) => ps.len() != qs.len() || any(*ps, *qs),
+        (PatternDesc::Tpat_tuple(ps), PatternDesc::Tpat_tuple(qs)) => any(*ps, *qs),
+        _ => false,
+    }
+}
+
+/// Whether `q` matches one value only.
+fn is_one_value(pa: &PatArena<'_>, q: &Pattern) -> bool {
+    match &q.pat_desc {
+        PatternDesc::Tpat_constant(_) => true,
+        PatternDesc::Tpat_alias(q, _, _) => is_one_value(pa, pa.pat(*q)),
+        PatternDesc::Tpat_construct(_, _, qs) | PatternDesc::Tpat_tuple(qs) | PatternDesc::Tpat_array(qs) => {
+            pa.pats(*qs).all(|q| is_one_value(pa, q))
+        }
+        PatternDesc::Tpat_variant(_, q, _) => q.is_none_or(|q| is_one_value(pa, pa.pat(q))),
+        PatternDesc::Tpat_any
+        | PatternDesc::Tpat_var(..)
+        | PatternDesc::Tpat_interval(..)
+        | PatternDesc::Tpat_record(..)
+        | PatternDesc::Tpat_dict(_)
+        | PatternDesc::Tpat_or(..) => false,
+    }
+}
+
+/// Whether `q` has a tag, which its row may lack: it then matches nothing.
+fn contains_tag(pa: &PatArena<'_>, q: &Pattern) -> bool {
+    find_in_pat(pa, &|desc| matches!(desc, PatternDesc::Tpat_variant(..)), q)
 }
 
 /// [`le_pats`] over the sub-pattern lists of two patterns.
@@ -686,10 +1010,10 @@ fn le_pat_lists(pa: &PatArena<'_>, ps: TPatList, qs: TPatList) -> bool {
 }
 
 /// Check if patterns ps are pairwise le_pat to qs.
-fn le_pats<A: Borrow<Pattern>, B: Borrow<Pattern>>(pa: &PatArena<'_>, ps: &[A], qs: &[B]) -> bool {
+fn le_pats<'a>(pa: &PatArena<'a>, ps: &[&'a Pattern], qs: &[&'a Pattern]) -> bool {
     ps.iter()
         .zip(qs)
-        .all(|(p, q)| le_pat(pa, p.borrow(), q.borrow()))
+        .all(|(p, q)| le_pat(pa, p, q))
 }
 
 /// Indices of the minimal elements of `ps` under a partial order `le`,
@@ -1300,7 +1624,7 @@ pub struct Ctx<'p> {
 }
 
 /// Check if context c1 is less-or-equal to c2.
-pub fn le_ctx<'p>(pa: &PatArena<'p>, c1: &Ctx<'_>, c2: &Ctx<'_>) -> bool {
+pub fn le_ctx<'p>(pa: &PatArena<'p>, c1: &Ctx<'p>, c2: &Ctx<'p>) -> bool {
     le_pats(pa, &c1.left, &c2.left) && le_pats(pa, &c1.right, &c2.right)
 }
 
@@ -2994,34 +3318,49 @@ fn apply_catch_delayed<B: RawLambdaBuilder>(
 // as_exit_call: a jump to a static exit, with its arguments
 // ============================================================================
 
+/// What a jump under its alias bindings is to the handler of one exit.
+#[derive(Debug, PartialEq)]
+enum ExitCall {
+    /// It jumps to the handler, with these arguments.
+    ToHandler(Vec<RawLambda>),
+    /// It jumps to another exit.
+    Elsewhere,
+}
+
 /// The static raise `lam` is under its alias bindings, or `None`. The
-/// bindings are dropped with `lam`, so they are substituted into the
-/// arguments, which keep their locations (matching.ml:2553 `as_exit_call`;
-/// a `make_key` has none). Cost: one step per binding, plus the size of the
-/// bound values and the arguments when there is a binding.
-fn as_exit_call<B: RawLambdaBuilder>(b: &B, mut lam: RawLambda) -> Option<(i32, Vec<RawLambda>)> {
-    let mut env = crate::fast_hash::AHashMap::default();
-    loop {
-        match b.node(lam) {
-            Node::StaticRaise { label, args } => {
-                let args = b.list(args);
-                let args = args.iter().map(|arg| b.subst_terms(&env, *arg)).collect();
-                return Some((label, args));
-            }
+/// bindings are dropped with `lam`, so for the handler of `exit` they are
+/// substituted into the arguments, which keep their locations
+/// (matching.ml:2553 `as_exit_call`; a `make_key` has none). Cost: one step
+/// per binding, plus, for that handler and with a binding, the size of the
+/// bound values and the arguments as they stand: a substituted term is
+/// shared, not walked again.
+fn as_exit_call<B: RawLambdaBuilder>(b: &B, lam: RawLambda, exit: i32) -> Option<ExitCall> {
+    let mut end = lam;
+    let args = loop {
+        match b.node(end) {
+            Node::StaticRaise { label, args } if label == exit => break b.list(args),
+            Node::StaticRaise { .. } => return Some(ExitCall::Elsewhere),
             Node::Let {
                 kind: LetKind::Alias,
-                id,
-                value,
                 body,
-            } => {
-                let id = b.get().ident(id);
-                let value = b.subst_terms(&env, value);
-                env.insert(id, value);
-                lam = body;
-            }
+                ..
+            } => end = body,
             _ => return None,
         }
+    };
+    let mut env = crate::fast_hash::AHashMap::default();
+    let mut lam = lam;
+    while let Node::Let {
+        id, value, body, ..
+    } = b.node(lam)
+    {
+        let id = b.get().ident(id);
+        let value = b.subst_terms(&env, value);
+        env.insert(id, value);
+        lam = body;
     }
+    let args = args.iter().map(|arg| b.subst_terms(&env, *arg)).collect();
+    Some(ExitCall::ToHandler(args))
 }
 
 // ============================================================================
@@ -3838,7 +4177,7 @@ fn conda(pa: &PatArena<'_>, p: &Pattern, q: &Pattern) -> bool {
 
 /// Condition (b) for appending: action is not guarded and qs <= ps.
 /// Equivalent to OCaml's `condb`.
-fn condb<'p>(pa: &PatArena<'p>, act: &MatchAction, ps: &[&Pattern], qs: &[&Pattern]) -> bool {
+fn condb<'p>(pa: &PatArena<'p>, act: &MatchAction, ps: &[&'p Pattern], qs: &[&'p Pattern]) -> bool {
     !act.is_guarded() && le_pats(pa, qs, ps)
 }
 
@@ -3856,7 +4195,7 @@ fn or_ok_iter<'p: 'a, 'a>(
 
 /// Check if two patterns are equivalent (each le the other).
 /// Equivalent to OCaml's `equiv_pat`.
-fn equiv_pat(pa: &PatArena<'_>, p: &Pattern, q: &Pattern) -> bool {
+fn equiv_pat<'p>(pa: &PatArena<'p>, p: &'p Pattern, q: &'p Pattern) -> bool {
     le_pat(pa, p, q) && le_pat(pa, q, p)
 }
 
@@ -4050,6 +4389,9 @@ struct Split<'p, 'a, B: RawLambdaBuilder> {
     argo: &'a Option<Ident>,
     args: &'a MatchArgs,
     next_raise: &'a mut i32,
+    /// An or-pattern names the whole value, which no variable is bound to
+    /// (`argo`): the result is of no use (`split_precompile`).
+    cannot_flatten: bool,
 }
 
 impl<'p, B: RawLambdaBuilder> Split<'p, '_, B> {
@@ -4544,6 +4886,7 @@ impl<'p, B: RawLambdaBuilder> Split<'p, '_, B> {
                                 argo: &argo,
                                 args: &arg_tail,
                                 next_raise: &mut *self.next_raise,
+                                cannot_flatten: false,
                             }
                             .split_or(var_cls, var_def);
 
@@ -4678,10 +5021,10 @@ impl<'p, B: RawLambdaBuilder> Split<'p, '_, B> {
                             orp,
                         );
 
-                        let new_body = match exploded {
-                            Ok(b) => b,
-                            Err(_) => panic!("do_cases_or: Cannot_flatten"),
-                        };
+                        let new_body = exploded.unwrap_or_else(|CannotFlatten| {
+                            self.cannot_flatten = true;
+                            Vec::new()
+                        });
 
                         let mat = vec![vec![*orp]];
                         let mut new_handlers = vec![(mat, or_num, vars, orpm)];
@@ -4725,7 +5068,9 @@ fn dont_precompile_var<'p>(
 }
 
 /// Top-level split_precompile.
-/// Equivalent to OCaml's `split_precompile`.
+/// Equivalent to OCaml's `split_precompile`. `CannotFlatten` when an
+/// or-pattern names the whole value and `argo` is `None`
+/// (matching.ml:695).
 pub fn split_precompile<'p, B: RawLambdaBuilder>(
     ctx_ref: Option<&TypeContext>,
     pa: &'p PatArena<'p>,
@@ -4733,17 +5078,21 @@ pub fn split_precompile<'p, B: RawLambdaBuilder>(
     argo: &Option<Ident>,
     pm: &PatternMatching<'p>,
     next_raise: &mut i32,
-) -> (PmHalfCompiled<'p>, Vec<(i32, PmHalfCompiled<'p>)>) {
-    let (info, nexts) = Split {
+) -> Result<(PmHalfCompiled<'p>, Vec<(i32, PmHalfCompiled<'p>)>), CannotFlatten> {
+    let mut split = Split {
         ctx_ref,
         pa,
         arena,
         argo,
         args: &pm.args,
         next_raise,
+        cannot_flatten: false,
+    };
+    let (info, nexts) = split.split_or(pm.cases.clone(), pm.default.clone());
+    if split.cannot_flatten {
+        return Err(CannotFlatten);
     }
-    .split_or(pm.cases.clone(), pm.default.clone());
-    (info.me, nexts)
+    Ok((info.me, nexts))
 }
 
 /// OCaml compiler/ml/matching.ml:814-846 accumulates rows with `::` and
@@ -6651,7 +7000,15 @@ fn as_interval_nofail<B: RawLambdaBuilder>(
 type Intervals<'a, B> = (Vec<(i32, i32, usize)>, StoreExp<'a, B>);
 
 /// `as_interval_ranges fail low high l`: `l` maps disjoint ranges
-/// `lo .. hi` to actions.
+/// `lo .. hi` to actions, so the intervals it returns are ascending and
+/// disjoint too, which the dense switches of `switch.rs` index by.
+///
+/// The ranges of a constant column are disjoint because `divide_constant`
+/// gives each its own key: with an interval in the column the keys are the
+/// pieces between consecutive cuts, and without one they are values no two of
+/// which are equal under `const_compare`, which compares an int and a char by
+/// their value. The other caller switches on the length of an array, with one
+/// key per length.
 fn as_interval_ranges<B: RawLambdaBuilder>(
     b: &B,
     fail: Option<RawLambda>,
@@ -6660,6 +7017,7 @@ fn as_interval_ranges<B: RawLambdaBuilder>(
     mut l: Vec<(i32, i32, RawLambda)>,
 ) -> ((i32, i32), Intervals<'_, B>) {
     l.sort_by_key(|&(i, _, _)| i);
+    debug_assert!(l.windows(2).all(|pair| pair[0].1 < pair[1].0), "ranges of a column are disjoint");
     let edges = get_edges(low, high, &l);
     let result = match fail {
         None => as_interval_nofail(b, l),
@@ -6820,42 +7178,10 @@ fn get_variant_constructors_from_env(
         let TypeDesc::Tconstr { path, .. } = &*desc else {
             return Vec::new();
         };
-        let exact_lookup = |decl: &crate::types::decl::TypeDeclaration| match path.view() {
-            crate::types::path::PathView::Pident(_) => true,
-            _ => decl
-                .type_path
-                .as_ref()
-                .is_some_and(|decl_path| decl_path.same(path) || decl_path.name() == path.name()),
-        };
-
-        let env_decl = match env.lookup_type(path) {
-            Ok(decl) if exact_lookup(decl) => Some(decl),
-            _ => None,
-        };
         // OCaml `Parmatch.get_variant_constructors` trusts `Env.find_type`
         // for the queried path, even when an alias path returns the target
-        // declaration metadata (compiler/ml/parmatch.ml:975-984). The helper
-        // below is Rust's Env.find_type-equivalent, so do not require its
-        // returned `type_path` to be textually identical to the query.
-        let fallback_decl = ctype::lookup_type_decl_for_path(ctx_ref, env, path);
-
-        if let Some(decl) = env_decl {
-            match &decl.type_kind {
-                TypeKind::TypeVariant(_, _) => {
-                    return build_descriptions(ctx_ref, path, decl);
-                }
-                TypeKind::TypeAbstract => {
-                    if let Some(manifest) = decl.type_manifest {
-                        let manifest = ctx_ref.repr(manifest);
-                        if manifest != ty {
-                            ty = manifest;
-                            continue;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        } else if let Some(decl) = fallback_decl {
+        // declaration metadata (compiler/ml/parmatch.ml:975-984).
+        if let Some(decl) = ctype::lookup_type_decl_for_path(ctx_ref, env, path) {
             match &decl.type_kind {
                 TypeKind::TypeVariant(_, _) => {
                     return build_descriptions(ctx_ref, path, &decl);
@@ -8069,8 +8395,8 @@ fn compile_orhandlers<'p, B: RawLambdaBuilder>(
                 match compile_fun(ctx_i, pm) {
                     Ok((handler_i, total_i)) => {
                         add_raised_exits(&*b.get(), raised, handler_i);
-                        match as_exit_call(b, r) {
-                            Some((j, args)) if j == *i => {
+                        match as_exit_call(b, r, *i) {
+                            Some(ExitCall::ToHandler(args)) => {
                                 let body = vars
                                     .iter()
                                     .zip(args.iter())
@@ -8087,10 +8413,9 @@ fn compile_orhandlers<'p, B: RawLambdaBuilder>(
                                     rem,
                                 )
                             }
-                            Some((_, args)) => {
-                                // matching.ml:2597: `r` jumps elsewhere, so
-                                // the handler is skipped.
-                                drop(args);
+                            // matching.ml:2597: `r` jumps elsewhere, so
+                            // the handler is skipped.
+                            Some(ExitCall::Elsewhere) => {
                                 do_rec(cx, compile_fun, raised, (r, total_r), ctx, rem)
                             }
                             None => do_rec(
@@ -8501,6 +8826,7 @@ fn compile_match_cow<'p, B: RawLambdaBuilder>(
                 argo: &argo,
                 args: &new_args,
                 next_raise: next_raise_count,
+                cannot_flatten: false,
             }
             .split_or(cases, default);
             let first_match = info.me;
@@ -9045,8 +9371,6 @@ impl<'p, 'a, B: RawLambdaBuilder> Clone for MatchCx<'p, 'a, B> {
 
 /// The translation state a match is compiled in.
 pub struct MatchEnv<'p, 'a, B: RawLambdaBuilder> {
-    /// The type context the patterns' types live in.
-    pub ctx_ref: &'a TypeContext,
     /// The patterns of the match: the typed tree's, and the ones its caller
     /// or the match compiler allocate in the overlay. A caller without typed
     /// patterns (a derived item) builds its cases there from constructor
@@ -9070,11 +9394,11 @@ pub fn compile_matching<'p, B: RawLambdaBuilder>(
     partial: Partial,
 ) -> RawLambda {
     let MatchEnv {
-        ctx_ref,
         pa,
         arena,
         next_raise_count,
     } = env;
+    let ctx_ref = pa.ctx;
     let pat_act_list = lower_dict_patterns(ctx_ref, pa, pat_act_list);
     let cx = MatchCx {
         ctx_ref,
@@ -9255,9 +9579,8 @@ pub fn for_let<B: RawLambdaBuilder>(
         }
         _ => {
             let store = PatStore::default();
-            let pa = PatArena::new(ta, &store);
+            let pa = PatArena::new(ctx_ref, ta, &store);
             let env = MatchEnv {
-                ctx_ref,
                 pa: &pa,
                 arena,
                 next_raise_count,
@@ -9277,11 +9600,11 @@ pub fn for_tupled_function<'p, B: RawLambdaBuilder>(
     partial: Partial,
 ) -> RawLambda {
     let MatchEnv {
-        ctx_ref,
         pa,
         arena,
         next_raise_count,
     } = env;
+    let ctx_ref = pa.ctx;
     for_tupled_function_unresolved(
         MatchCx {
             ctx_ref,
@@ -9336,20 +9659,17 @@ fn for_tupled_function_unresolved<'p, B: RawLambdaBuilder>(
     }
 }
 
-/// Cannot_flatten exception — used by flatten_pattern.
-struct CannotFlattenExn;
-
 /// Flatten a pattern into its tuple components.
 /// Equivalent to OCaml's `flatten_pattern`.
 fn flatten_pattern<'p>(
     pa: &PatArena<'p>,
     size: usize,
     p: &'p Pattern,
-) -> Result<Vec<&'p Pattern>, CannotFlattenExn> {
+) -> Result<Vec<&'p Pattern>, CannotFlatten> {
     match &p.pat_desc {
         PatternDesc::Tpat_tuple(args) => Ok(pa.pats(*args).collect()),
         PatternDesc::Tpat_any => Ok(omegas(size)),
-        _ => Err(CannotFlattenExn),
+        _ => Err(CannotFlatten),
     }
 }
 
@@ -9360,7 +9680,7 @@ fn flatten_pat_line<'p>(
     size: usize,
     p: &'p Pattern,
     k: Vec<Vec<&'p Pattern>>,
-) -> Result<Vec<Vec<&'p Pattern>>, CannotFlattenExn> {
+) -> Result<Vec<Vec<&'p Pattern>>, CannotFlatten> {
     match &p.pat_desc {
         PatternDesc::Tpat_any => {
             let mut result = vec![omegas(size)];
@@ -9377,7 +9697,7 @@ fn flatten_pat_line<'p>(
             flatten_pat_line(pa, size, pa.pat(*p1), k)
         }
         PatternDesc::Tpat_alias(p, _, _) => flatten_pat_line(pa, size, pa.pat(*p), k),
-        _ => Err(CannotFlattenExn),
+        _ => Err(CannotFlatten),
     }
 }
 
@@ -9387,12 +9707,12 @@ fn flatten_cases<'p>(
     pa: &PatArena<'p>,
     size: usize,
     cases: &[Clause<'p>],
-) -> Result<Vec<Clause<'p>>, CannotFlattenExn> {
+) -> Result<Vec<Clause<'p>>, CannotFlatten> {
     cases
         .iter()
         .map(|(ps, action)| match ps.as_slice() {
             [p] => Ok((flatten_pattern(pa, size, p)?, action.clone())),
-            _ => Err(CannotFlattenExn),
+            _ => Err(CannotFlatten),
         })
         .collect()
 }
@@ -9403,12 +9723,12 @@ fn flatten_matrix<'p>(
     pa: &PatArena<'p>,
     size: usize,
     pss: &Matrix<'p>,
-) -> Result<Matrix<'p>, CannotFlattenExn> {
+) -> Result<Matrix<'p>, CannotFlatten> {
     pss.iter()
         .rev()
         .try_fold(Vec::new(), |r, ps| match ps.as_slice() {
             [p] => flatten_pat_line(pa, size, p, r),
-            _ => Err(CannotFlattenExn),
+            _ => Err(CannotFlatten),
         })
 }
 
@@ -9418,7 +9738,7 @@ fn flatten_def<'p>(
     pa: &PatArena<'p>,
     size: usize,
     def: &DefaultEnv<'p>,
-) -> Result<DefaultEnv<'p>, CannotFlattenExn> {
+) -> Result<DefaultEnv<'p>, CannotFlatten> {
     def.iter()
         .map(|(pss, i)| Ok((flatten_matrix(pa, size, pss)?, *i)))
         .collect()
@@ -9431,7 +9751,7 @@ fn flatten_pm<'p>(
     size: usize,
     args: MatchArgs,
     pm: &PatternMatching<'p>,
-) -> Result<PatternMatching<'p>, CannotFlattenExn> {
+) -> Result<PatternMatching<'p>, CannotFlatten> {
     Ok(PatternMatching {
         args,
         cases: flatten_cases(pa, size, &pm.cases)?,
@@ -9446,7 +9766,7 @@ fn flatten_precompiled<'p>(
     size: usize,
     args: &MatchArgs,
     pmh: PmHalfCompiled<'p>,
-) -> Result<PmHalfCompiled<'p>, CannotFlattenExn> {
+) -> Result<PmHalfCompiled<'p>, CannotFlatten> {
     match pmh {
         PmHalfCompiled::Pm(pm) => Ok(PmHalfCompiled::Pm(flatten_pm(pa, size, args.clone(), &pm)?)),
         PmHalfCompiled::PmOr(por) => {
@@ -9460,7 +9780,7 @@ fn flatten_precompiled<'p>(
                     let flat_mat = flatten_matrix(pa, size, &mat)?;
                     Ok((flat_mat, i, vars, pm))
                 })
-                .collect::<Result<_, CannotFlattenExn>>()?;
+                .collect::<Result<_, CannotFlatten>>()?;
             let flat_or_matrix = flatten_matrix(pa, size, &or_matrix)?;
             Ok(PmHalfCompiled::PmOr(PmOrCompiled {
                 body: flat_body,
@@ -9558,9 +9878,9 @@ fn do_for_multiple_match<'p, B: RawLambdaBuilder>(
     };
 
     // Try flatten optimization first
-    let result = (|| -> Result<RawLambda, CannotFlattenExn> {
+    let result = (|| -> Result<RawLambda, CannotFlatten> {
         let (next, nexts) =
-            split_precompile(Some(ctx_ref), pa, arena, &None, &pm1, next_raise_count);
+            split_precompile(Some(ctx_ref), pa, arena, &None, &pm1, next_raise_count)?;
 
         let size = paraml.len();
 
@@ -9578,7 +9898,7 @@ fn do_for_multiple_match<'p, B: RawLambdaBuilder>(
                 let flat = flatten_precompiled(pa, size, &args, pm)?;
                 Ok((e, flat))
             })
-            .collect::<Result<_, CannotFlattenExn>>()?;
+            .collect::<Result<_, CannotFlatten>>()?;
 
         let mut compile_fn = |partial: &Partial,
                               ctx: CtxId,
@@ -9598,7 +9918,7 @@ fn do_for_multiple_match<'p, B: RawLambdaBuilder>(
             &flat_next,
             &flat_nexts,
         )
-        .map_err(|_| CannotFlattenExn)?;
+        .map_err(|_| CannotFlatten)?;
 
         let result = idl.iter().zip(paraml.iter()).rev().fold(
             match &partial {
@@ -9620,7 +9940,7 @@ fn do_for_multiple_match<'p, B: RawLambdaBuilder>(
 
     match result {
         Ok(lam) => lam,
-        Err(CannotFlattenExn) => {
+        Err(CannotFlatten) => {
             // Fallback: compile without flattening
             match compile_match_owned(cx, &partial, cp.built(start_ctx(1)), pm1, next_raise_count) {
                 Ok((lambda, total)) => match &partial {
@@ -9677,11 +9997,11 @@ pub fn for_multiple_match<'p, B: RawLambdaBuilder>(
     partial: Partial,
 ) -> RawLambda {
     let MatchEnv {
-        ctx_ref,
         pa,
         arena,
         next_raise_count,
     } = env;
+    let ctx_ref = pa.ctx;
     let b = arena.b;
     let v_paraml: Vec<(Ident, Option<RawLambda>)> = paraml
         .iter()
@@ -9720,6 +10040,75 @@ mod tests {
             .collect()
     }
 
+    /// `alias x0 = arg; alias x1 = f(x0); ...; raise 7 (x_n)`, with a located
+    /// `f`, and its bindings.
+    fn aliased_raise(b: &RawArena, n: i32) -> super::RawLambda {
+        use super::*;
+        let ids: Vec<Ident> = (0..=n)
+            .map(|i| Ident::new("x", 100 + i, crate::ident::IdentFlags::NONE))
+            .collect();
+        let raise = b.static_raise(7, &[b.var(ids[n as usize])]);
+        (0..=n as usize).rev().fold(raise, |body, i| {
+            let read = b.var(if i == 0 {
+                Ident::new("arg", 1, crate::ident::IdentFlags::NONE)
+            } else {
+                ids[i - 1]
+            });
+            let value = b.prim(
+                crate::raw_lambda::Primitive::Pnot,
+                &[read],
+                crate::lambda::LamLoc::NONE,
+            );
+            b.let_(LetKind::Alias, ids[i], value, body)
+        })
+    }
+
+    #[test]
+    fn an_exit_call_is_seen_through_its_aliases() {
+        use super::*;
+        let b = &RawArena::new();
+        // Another handler's jump: nothing is built.
+        let raise = aliased_raise(b, 2);
+        let before = b.get().node_count();
+        assert_eq!(as_exit_call(b, raise, 8), Some(ExitCall::Elsewhere));
+        assert_eq!(b.get().node_count(), before);
+        // This handler's: `not (not (not arg))`, no alias left.
+        let Some(ExitCall::ToHandler(args)) = as_exit_call(b, raise, 7) else {
+            panic!("a jump to the handler")
+        };
+        let [mut arg] = args[..] else {
+            panic!("one argument")
+        };
+        for _ in 0..3 {
+            let Node::Prim { args, .. } = b.node(arg) else {
+                panic!("a bound value")
+            };
+            arg = b.list(args)[0];
+        }
+        assert_eq!(b.as_var(arg).unwrap().name(), "arg");
+        // A strict binding is no alias, and a value is no jump.
+        let x = Ident::create_local("x");
+        let strict = b.let_(LetKind::Strict, x, b.unit(), raise);
+        assert_eq!(as_exit_call(b, strict, 7), None);
+        assert_eq!(as_exit_call(b, b.unit(), 7), None);
+    }
+
+    /// Each binding is walked once: what an earlier one was replaced by is
+    /// shared, not walked again.
+    #[test]
+    fn an_exit_call_costs_the_same_per_alias() {
+        use super::*;
+        let made = [1_000, 10_000].map(|n| {
+            let b = &RawArena::new();
+            let raise = aliased_raise(b, n);
+            let before = b.get().node_count();
+            as_exit_call(b, raise, 7).expect("a jump");
+            b.get().node_count() - before
+        });
+        // One value rebuilt per alias, but for the first, which reads none.
+        assert_eq!(made, [1_000, 10_000]);
+    }
+
     fn keys(jumps: &super::Jumps<'_>) -> Vec<(i32, usize)> {
         jumps.iter().map(|(i, pss)| (*i, pss.len())).collect()
     }
@@ -9729,7 +10118,8 @@ mod tests {
         use super::*;
         let ta = TypedArena::new();
         let store = PatStore::default();
-        let pa = &PatArena::new(&ta, &store);
+        let type_ctx = TypeContext::new(std::sync::Arc::new(crate::context::IdGenerator::new()));
+        let pa = &PatArena::new(&type_ctx, &ta, &store);
         let a: Jumps<'_> = vec![(9, empty_ctxs(1)), (5, empty_ctxs(2)), (1, empty_ctxs(1))];
         let b: Jumps<'_> = vec![(7, empty_ctxs(1)), (5, empty_ctxs(1)), (0, empty_ctxs(3))];
         // Equal empty contexts are mutually `le_ctx`, so get_mins keeps one.
@@ -9882,7 +10272,8 @@ mod tests {
     fn split_runs(runs: &[usize]) -> (u64, Vec<usize>) {
         let ta = crate::types::typedtree::TypedArena::new();
         let store = PatStore::default();
-        let pa = PatArena::new(&ta, &store);
+        let type_ctx = TypeContext::new(std::sync::Arc::new(crate::context::IdGenerator::new()));
+        let pa = PatArena::new(&type_ctx, &ta, &store);
         let parse_arena = crate::parse_arena::ParseArena::new();
         let locs = crate::raw_lambda::loc::LamLocBuilder::new(&parse_arena);
         let b = RawArena::new();
@@ -9891,7 +10282,8 @@ mod tests {
         let mut next_raise = 0;
         let mut default_rows = Vec::new();
         let steps = row_comparisons(|| {
-            let (first, nexts) = split_precompile(None, &pa, &arena, &None, &pm, &mut next_raise);
+            let (first, nexts) =
+                split_precompile(None, &pa, &arena, &None, &pm, &mut next_raise).unwrap();
             let PmHalfCompiled::Pm(first) = first else {
                 panic!("the first group is a plain matching");
             };
@@ -9901,6 +10293,53 @@ mod tests {
         (steps, default_rows)
     }
 
+    /// How many questions of `le_pat` outside its own shapes each match asks,
+    /// and how many of them go to the search. A debug build asks the search
+    /// about the others too and compares.
+    #[test]
+    fn the_search_answers_only_what_the_patterns_do_not() {
+        let types = "type t = A | B(int) | C(int, int) | D\ntype one = One(int, int)\ntype r = {a: int, b: int}\nexception X(t)\nexception Y(t)\n";
+        let questions = |cases: &str| {
+            let options = crate::driver::CompilerOptions {
+                nopervasives: true,
+                ..Default::default()
+            };
+            let source = format!("{types}let f = (x, g) => switch x {{\n{cases}\n}}\n");
+            super::QUESTIONS.set((0, 0));
+            crate::driver::compile_source_in_process(
+                &source,
+                "Cover.res",
+                "Cover",
+                &options,
+                &crate::cmi::persistent_env::ModuleRegistry::new(),
+                false,
+                None,
+            )
+            .unwrap_or_else(|error| panic!("{source}{error:#}"));
+            super::QUESTIONS.get()
+        };
+        let answers = [
+            // Constructors of a type with more, and with no other.
+            "| A | D if g => 1\n| B(_) | A => 2\n| _ if g => 3\n| D => 4\n| _ => 5",
+            "| (One(1, _), A) => 1\n| (One(_, _), A) if g => 2\n| (_, B(_)) => 3\n| (One(_, 2), _) => 4\n| _ => 5",
+            // Constants, arrays and records.
+            "| (1 | 2, A) => 1\n| (_, D) if g => 2\n| (2 | 3, _) => 3\n| (1, _) => 4\n| _ => 5",
+            "| ([], A) | ([_], D) => 1\n| (_, D) if g => 2\n| ([1, _], _) => 3\n| _ => 4",
+            "| ({a: 1}, A) => 1\n| ({b: 2}, D) if g => 2\n| (_, A) => 3\n| _ => 4",
+            // Exceptions, whose type has always more.
+            "| (X(A), 1) => 1\n| (Y(_) | X(_), 2) if g => 2\n| (_, 1) => 3\n| _ => 4",
+            // Tuples: a value that escapes each alternative in some column.
+            "| (A, _) | (_, A) => 1\n| (B(_), B(_)) => 2\n| (D, _) | (_, D) if g => 3\n| _ => 4",
+            // A tag: its row says whether there is another.
+            "| (#a, 1) => 1\n| (_, 2) if g => 2\n| (#b, _) => 3\n| _ => 4",
+            // Alternatives that cover together what none does.
+            "| (true, true) | (false, false) if g => 1\n| (_, _) if g => 2\n| (true, false) | (false, true) => 3\n| _ => 4",
+        ]
+        .map(questions);
+        assert!(answers.iter().all(|(asked, _)| *asked > 0), "{answers:?}");
+        assert_eq!(answers.map(|(_, searched)| searched), [0, 0, 0, 0, 0, 0, 0, 1, 2]);
+    }
+
     /// A matching that splits into one group never compares its rows: the
     /// matrix of a group is computed only for a default environment, and
     /// the first group of a split is in none.
@@ -9908,7 +10347,8 @@ mod tests {
     fn splitting_into_one_group_compares_no_rows() {
         let ta = crate::types::typedtree::TypedArena::new();
         let store = PatStore::default();
-        let pa = PatArena::new(&ta, &store);
+        let type_ctx = TypeContext::new(std::sync::Arc::new(crate::context::IdGenerator::new()));
+        let pa = PatArena::new(&type_ctx, &ta, &store);
         let parse_arena = crate::parse_arena::ParseArena::new();
         let locs = crate::raw_lambda::loc::LamLocBuilder::new(&parse_arena);
         let b = RawArena::new();
@@ -9920,7 +10360,7 @@ mod tests {
             let mut next_raise = 0;
             let steps = row_comparisons(|| {
                 let (first, nexts) =
-                    split_precompile(None, &pa, &arena, &None, &pm, &mut next_raise);
+                    split_precompile(None, &pa, &arena, &None, &pm, &mut next_raise).unwrap();
                 assert!(nexts.is_empty());
                 let PmHalfCompiled::Pm(first) = first else {
                     panic!("one plain matching");
@@ -9941,7 +10381,8 @@ mod tests {
     fn one_row_split_uses_no_work_list() {
         let ta = crate::types::typedtree::TypedArena::new();
         let store = PatStore::default();
-        let pa = PatArena::new(&ta, &store);
+        let type_ctx = TypeContext::new(std::sync::Arc::new(crate::context::IdGenerator::new()));
+        let pa = PatArena::new(&type_ctx, &ta, &store);
         let parse_arena = crate::parse_arena::ParseArena::new();
         let locs = crate::raw_lambda::loc::LamLocBuilder::new(&parse_arena);
         let b = RawArena::new();
@@ -9953,7 +10394,8 @@ mod tests {
         ) -> u64 {
             let before = WORK_LIST_STEPS.with(|steps| steps.get());
             let mut next_raise = 0;
-            let (first, nexts) = split_precompile(None, pa, arena, &None, pm, &mut next_raise);
+            let (first, nexts) =
+                split_precompile(None, pa, arena, &None, pm, &mut next_raise).unwrap();
             assert!(nexts.is_empty());
             assert_eq!(next_raise, 0);
             let PmHalfCompiled::Pm(first) = first else {
@@ -10045,7 +10487,8 @@ mod tests {
     fn unread_contexts_are_not_built() {
         let ta = crate::types::typedtree::TypedArena::new();
         let store = PatStore::default();
-        let pa = PatArena::new(&ta, &store);
+        let type_ctx = TypeContext::new(std::sync::Arc::new(crate::context::IdGenerator::new()));
+        let pa = PatArena::new(&type_ctx, &ta, &store);
         for depth in [1usize, 8, 64, 512] {
             let pool = CtxPool::default();
             let pair = nested_pairs(&pa, 1);
@@ -10096,7 +10539,8 @@ mod tests {
     fn contexts_with_patterns_are_filtered_when_derived() {
         let ta = crate::types::typedtree::TypedArena::new();
         let store = PatStore::default();
-        let pa = PatArena::new(&ta, &store);
+        let type_ctx = TypeContext::new(std::sync::Arc::new(crate::context::IdGenerator::new()));
+        let pa = PatArena::new(&type_ctx, &ta, &store);
         let constant = |text: &str| -> &Pattern {
             pa.alloc(make_pat(
                 PatternDesc::Tpat_constant(Constant::String(text.to_string())),
@@ -10131,7 +10575,8 @@ mod tests {
         let locs = crate::raw_lambda::loc::LamLocBuilder::new(&parse_arena);
         for depth in [1usize, 4, 32] {
             let store = PatStore::default();
-            let pa = PatArena::new(&ta, &store);
+            let type_ctx = TypeContext::new(std::sync::Arc::new(crate::context::IdGenerator::new()));
+            let pa = PatArena::new(&type_ctx, &ta, &store);
             let b = RawArena::new();
             let arena = LocArena::new(&parse_arena, &locs, &b);
             let pool = CtxPool::default();

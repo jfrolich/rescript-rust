@@ -91,6 +91,28 @@ pub enum JsxHead {
     Tag,
 }
 
+/// What a read of a variable's member or item asks for ([`Js::read_of`]).
+/// 12 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Read {
+    /// `x[i]` with a number literal `i`.
+    Index(i32),
+    /// `x.f`, with the position of the field where the lowering knew it.
+    Field(StrId, FieldPos),
+}
+
+/// What [`Js::replace_read`] writes in place of a read. 8 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Replacement {
+    /// A reference to the variable.
+    Var(VarId),
+    /// A copy of this element, a leaf, of the block literal that declares the
+    /// object of the read.
+    Element(u32),
+    /// `undefined`.
+    Undefined,
+}
+
 /// The expression half of the interface.
 pub trait Js {
     /// An expression in flight. Not `Copy`.
@@ -200,6 +222,34 @@ pub trait Js {
     /// `names.rs`, `Log::unprinted`, the top of the climb from a reference
     /// in a unit that preserves JSX.)
     fn jsx_head(&self, a: &Pools, id: u32) -> Option<(JsxHead, JsId)>;
+    /// The read `x[i]` with a literal `i`, or `x.f`, whose object is the
+    /// reference with the id `reference`. `None` for a reference that is
+    /// anything else, the object of a block's tag ([`Js::dot`] with `tag`)
+    /// too. The caller gives the id of a reference (a site's node); the read
+    /// is not handed out. O(1); counts no step. An implementation that owns
+    /// its nodes writes the fact beside the owner where the read is built.
+    /// (THREE_TREES 11.4, "T4e: block projections and dead declarations":
+    /// `project.rs`, the reads of a block literal.)
+    fn read_of(&self, a: &Pools, reference: u32) -> Option<Read>;
+    /// Whether the read [`Js::read_of`] gives for the reference with the id
+    /// `reference` is what an assignment writes: a place, not a value. O(1);
+    /// counts no step. An implementation that owns its nodes writes the fact
+    /// where the assignment is built. (js_pass_flatten_and_mark_dead.rs,
+    /// `Substitute::assignment_target`; `project.rs`.)
+    fn read_is_target(&self, a: &Pools, reference: u32) -> bool;
+    /// The read [`Js::read_of`] gives for the reference with the id
+    /// `reference` becomes `with`; the read is released. The read is no target
+    /// of an assignment. A reference that takes its place stands in the
+    /// function the read stood in, and its variable is captured where the
+    /// object is. A copied element keeps its location
+    /// and its comment; a reference to a variable has none.
+    ///
+    /// One step per node built and released. On rows also the repair of the
+    /// owners' facts while one changes. An implementation that owns its nodes
+    /// may keep `with` by the id of the read and write it when the statement
+    /// is next descended. Nothing is allocated once the node storage has its
+    /// capacity. (js_pass_flatten_and_mark_dead.ml:270-317; `project.rs`.)
+    fn replace_read(&mut self, a: &mut Pools, reference: u32, with: Replacement);
     /// One above the largest id a node of the unit has now: the size of a
     /// table indexed by id. O(1). (T6q: `export.rs::row_of`.)
     fn id_bound(&self, a: &Pools) -> u32;
@@ -421,7 +471,7 @@ pub trait Js {
 
     // ---- Facts the caller knows, and cold data (O(1)) ----
 
-    /// The caller knows `e` is strictly pure (E:15) by how it was built:
+    /// The caller knows `e` is strictly pure (B:102) by how it was built:
     /// what `bir::j::pure_expression` asserts today.
     fn assume_strict(&mut self, a: &mut Pools, e: &mut Self::E);
     /// Give `e` the source location `loc`.
@@ -458,9 +508,6 @@ pub trait Js {
     /// pair `(target = value, undefined)`, gives its location to the store.
     /// One step.
     fn effect_value(&mut self, a: &mut Pools, value: &mut Self::E);
-    /// O:349 `effect_parts`: a comma without its parts that have no effect,
-    /// in the same nesting. One step, plus one per part.
-    fn effect_parts(&mut self, a: &mut Pools, value: Self::E) -> Option<Self::E>;
     /// J-M1 `js_seq`.
     fn seq_rule(&mut self, a: &mut Pools, first: Self::E, second: Self::E) -> Self::E;
     /// J-M2 `compile_nullish_strict_comparison`; `neq` for `!==`.

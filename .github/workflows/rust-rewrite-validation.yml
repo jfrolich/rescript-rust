@@ -7,7 +7,9 @@ on:
   # pull request alone, so the trunk runs are what save the OPAM, OCaml and
   # Rust caches that pull requests start from.
   push:
-    branches: [ocaml-to-rust-rewrite]
+    # `compiler-next` is where work is collected; the trunk takes it when it
+    # passes, because each push to the trunk publishes a nightly.
+    branches: [ocaml-to-rust-rewrite, compiler-next]
 
 permissions:
   contents: read
@@ -73,7 +75,12 @@ jobs:
       - name: Check compiler documentation
         env:
           RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --locked --manifest-path compiler-rust/Cargo.toml --all-features --no-deps
+        # rustdoc merges its search index into the one it finds. The cached
+        # target directory carried that from run to run, until rustdoc needed
+        # more memory than the runner has.
+        run: |
+          cargo clean --doc --manifest-path compiler-rust/Cargo.toml
+          cargo doc --locked --manifest-path compiler-rust/Cargo.toml --all-features --no-deps
 
       - uses: actions/cache/save@v5
         if: ${{ !cancelled() && github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true' }}
@@ -456,10 +463,19 @@ jobs:
 
       - uses: ./.github/actions/prepare-parity
 
-      # The suite includes subprocess timing assertions. Run tests serially so
+      # The generated programs and the ten-thousand-deep shapes: most of the
+      # time of the suite. They count steps and measure no time, so they share
+      # the processors.
+      - name: Test the checker and the backend
+        run: |
+          cargo test --locked --manifest-path compiler-rust/Cargo.toml --lib -- tc:: bir::
+
+      # The rest includes subprocess timing assertions. Run it serially so
       # those benchmarks do not compete with one another for CPU time.
-      - name: Test Rust compiler
-        run: cargo test --locked --manifest-path compiler-rust/Cargo.toml -- --test-threads=1
+      - name: Test the rest of the Rust compiler
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --locked --manifest-path compiler-rust/Cargo.toml -- --test-threads=1 --skip tc:: --skip bir::
 
   backend-coverage:
     name: Backend bridge coverage
@@ -519,7 +535,7 @@ jobs:
           : > "$log"
           for project in "$RESCRIPT_RUNTIME" "$root/tests/tests"; do
             if ! (cd "$project" && "$rescript" clean . && "$rescript" -vv build .) >> "$log" 2>&1; then
-              grep -v -e 'tc-names-replayed ' -e 'tc-declined ' "$log" | tail -n 100
+              grep -v -e 'tc-names-replayed ' -e 'tc-declined ' -e 'tc-checked ' "$log" | tail -n 100
               echo "::error::The RESCRIPT_CHECKER=both build of $project failed"
               exit 1
             fi
@@ -565,12 +581,30 @@ jobs:
           node tests/build_tests/super_errors_derived/input.js
           RESCRIPT_DERIVED_PATH=general node tests/build_tests/super_errors_derived/input.js
           RESCRIPT_DERIVED_PATH=check node tests/build_tests/super_errors_derived/input.js
+      # The OCaml compiler assigns the wrong variable here, so there is no
+      # reference output: the JavaScript is run, as both printers write it.
+      - name: Run assignments to an item of a literal
+        run: |
+          node tests/build_tests/js_set_of_literal/input.js
+          RESCRIPT_JS_PRINTER=oxc node tests/build_tests/js_set_of_literal/input.js
+      # The OCaml compiler writes a reference to a variable of another function
+      # here, so the program is run as well.
+      - name: Run a function the output holds twice
+        run: |
+          node tests/build_tests/copied_function_blocks/input.js
+          RESCRIPT_JS_PRINTER=oxc node tests/build_tests/copied_function_blocks/input.js
       # JavaScript that needs parentheses the OCaml compiler leaves out has no
       # reference output, so it is run, as both printers write it.
       - name: Run JavaScript the OCaml compiler writes without parentheses
         run: |
           node tests/build_tests/js_operand_parentheses/input.js
           RESCRIPT_JS_PRINTER=oxc node tests/build_tests/js_operand_parentheses/input.js
+      # The parity fixtures compare the imports as text; here the effects of the
+      # imported modules run, as both printers write them.
+      - name: Run the effects of modules imported statically and dynamically
+        run: |
+          node tests/build_tests/dynamic_import_effects/input.js
+          RESCRIPT_JS_PRINTER=oxc node tests/build_tests/dynamic_import_effects/input.js
 
   # A dependency served from the prebuilt snapshot must give the JavaScript,
   # diagnostics and stored records that compiling it from source gives.
