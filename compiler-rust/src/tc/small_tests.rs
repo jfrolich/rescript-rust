@@ -274,7 +274,6 @@ fn the_errors_of_small_constructs_have_ocamls_place() {
 fn warnings_of(text: &str) -> Vec<(u32, String)> {
     let (arena, structure) = parsed(text);
     let mut side = NewSide::new();
-    side.worker.w.assume_total = true;
     let result = side
         .worker
         .walk(&unit_of(&arena, &structure), &mut side.units);
@@ -893,9 +892,8 @@ fn handlers_warn_where_ocaml_does() {
 #[test]
 fn the_cases_of_exceptions_come_after_the_values() {
     let mut side = NewSide::new();
-    let mut walk = |text: &str, total: bool| {
+    let mut walk = |text: &str| {
         side.worker.reset();
-        side.worker.w.assume_total = total;
         let (arena, structure) = parsed(text);
         let result = side
             .worker
@@ -916,7 +914,6 @@ fn the_cases_of_exceptions_come_after_the_values() {
     let row = |text: &str| (text.to_string(), 0);
     let (rows, _) = walk(
         "let f = g => switch g() { | exception Not_found => \"\" | 1 => \"a\" | exception Failure(s) => s | _ => \"b\" }",
-        true,
     );
     let exceptions = ("exceptions".to_string(), 3);
     assert_eq!(
@@ -931,12 +928,12 @@ fn the_cases_of_exceptions_come_after_the_values() {
     );
     // Nobody asks of handlers whether they are all: only whether each is needed.
     let text = "let f = g => try g() catch { | Not_found => 1 | _ => 2 }";
-    let (rows, delayed) = walk(text, false);
+    let (rows, delayed) = walk(text);
     assert_eq!(
         (rows, delayed),
         (vec![row("Not_found"), row("_")], vec![(0, 2)])
     );
-    let (rows, delayed) = walk("let f = g => try g() catch { | _ => 2 }", false);
+    let (rows, delayed) = walk("let f = g => try g() catch { | _ => 2 }");
     assert_eq!((rows, delayed), (vec![row("_")], vec![]));
 }
 
@@ -1609,7 +1606,6 @@ fn a_case_typed_again_warns_again() {
         let text = format!("{T}{text}");
         let (arena, structure) = parsed(&text);
         let mut side = NewSide::new();
-        side.worker.w.assume_total = true;
         let result = side
             .worker
             .walk(&unit_of(&arena, &structure), &mut side.units);
@@ -1709,7 +1705,6 @@ fn nested_dict_patterns_cost_one_occurrence_walk_each() {
         let steps = on_a_deep_stack(move || {
             let (arena, structure) = parsed(&text);
             let mut worker = Worker::new();
-            worker.w.assume_total = true;
             steps::scope(|| {
                 let unit = unit_of(&arena, &structure);
                 let result = worker.check_unit(&unit, &mut Published::default());

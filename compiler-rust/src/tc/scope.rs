@@ -493,6 +493,9 @@ pub enum WarningKind {
     /// Warning 21, raised by the walk at the last expression of a statement that
     /// does not return, or that leaves the loop before more code. (R5b-6)
     NonreturningStatement,
+    /// Warnings 4, 8, 11, 12, 25, 56 and 57, of a match. `a`: its text in
+    /// `WalkState::found`. (R5b-4)
+    Match,
 }
 
 /// One use of a type of a recursive group while a declaration of that

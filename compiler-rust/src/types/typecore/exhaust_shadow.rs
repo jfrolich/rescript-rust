@@ -24,6 +24,8 @@ pub(crate) struct Counts {
     pub closed: u32,
     pub warnings: BTreeMap<&'static str, u32>,
     pub different: Vec<String>,
+    /// The warnings of today's checker, in order.
+    pub said: Vec<(LocIdx, Says)>,
 }
 
 thread_local! {
@@ -66,6 +68,13 @@ pub(super) fn record(loc: LocIdx, warning: &ParmatchWarning) {
     }
 }
 
+/// A warning, with the name of the type of warning 4.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Says {
+    Fragile(String),
+    Of(Found),
+}
+
 struct Owner {
     path: Path,
     /// By position.
@@ -89,8 +98,8 @@ pub(super) struct Shadow<'t, 'c> {
     texts: Vec<String>,
     binders: Vec<Ident>,
     absent: Vec<bool>,
-    found: Vec<(LocIdx, Found)>,
-    closed: Vec<LocIdx>,
+    found: Vec<(LocIdx, Says)>,
+    closed: u32,
     /// The pattern is one `partial_pred` typed: its types are undone.
     again: bool,
 }
@@ -116,7 +125,7 @@ impl<'t, 'c> Shadow<'t, 'c> {
             binders: Vec::new(),
             absent: Vec::new(),
             found: Vec::new(),
-            closed: Vec::new(),
+            closed: 0,
             again: false,
         };
         let bool = shadow.tctx.type_ctx.predef_bool();
@@ -551,7 +560,7 @@ impl Types for Shadow<'_, '_> {
     fn close(&mut self, node: Node) {
         let at = node.source as usize;
         let ty = self.types[self.pats.rows[at].ty.0 as usize].0;
-        self.closed.push(LocIdx(self.pats.locs[at]));
+        self.closed += 1;
         pressure_matrix_close_variant_type(self.tctx, self.env, ty);
     }
 }
@@ -572,7 +581,7 @@ impl Host for Shadow<'_, '_> {
     fn is_ghost(&self, loc: u32) -> bool {
         self.tctx.arena.loc_ghost(LocIdx(loc))
     }
-    fn constructor(&self, member: u32) -> (u32, u32) {
+    fn constructor(&mut self, member: u32) -> (u32, u32) {
         let (_, owner, position) = self.constructors[member as usize];
         (owner, position)
     }
@@ -688,9 +697,6 @@ impl Host for Shadow<'_, '_> {
     fn bool_owner(&self) -> u32 {
         0
     }
-    fn type_name(&self, owner: u32) -> String {
-        self.owners[owner as usize].path.name()
-    }
     fn is_extendable(&self, owner: u32) -> bool {
         extendable_fragile_match_path(&self.owners[owner as usize].path)
     }
@@ -707,7 +713,11 @@ impl Host for Shadow<'_, '_> {
         })
     }
     fn warn(&mut self, loc: u32, found: Found) {
-        self.found.push((LocIdx(loc), found));
+        let says = match found {
+            Found::Fragile(owner) => Says::Fragile(self.owners[owner as usize].path.name()),
+            other => Says::Of(other),
+        };
+        self.found.push((LocIdx(loc), says));
     }
     fn possible(
         &mut self,
@@ -754,22 +764,26 @@ impl Host for Shadow<'_, '_> {
 }
 
 /// What today's check gave, in the new one's words.
-fn today() -> Vec<(LocIdx, Found)> {
-    let new = |warning| match warning {
-        ParmatchWarning::AllClausesGuarded => Found::AllGuarded,
-        ParmatchWarning::PartialMatch(text) => Found::Partial(text),
-        ParmatchWarning::FragileMatch(name) => Found::Fragile(name),
-        ParmatchWarning::UnusedMatch(why) => Found::UnusedMatch(why),
-        ParmatchWarning::UnusedPat(why) => Found::UnusedPattern(why),
-        ParmatchWarning::UnreachableCase => Found::Unreachable,
-        ParmatchWarning::AmbiguousPattern(names) => Found::Ambiguous(names),
+fn today() -> Vec<(LocIdx, Says)> {
+    let new = |warning| {
+        Says::Of(match warning {
+            ParmatchWarning::AllClausesGuarded => Found::AllGuarded,
+            ParmatchWarning::PartialMatch(text) => Found::Partial(text),
+            ParmatchWarning::FragileMatch(name) => return Says::Fragile(name),
+            ParmatchWarning::UnusedMatch(why) => Found::UnusedMatch(why),
+            ParmatchWarning::UnusedPat(why) => Found::UnusedPattern(why),
+            ParmatchWarning::UnreachableCase => Found::Unreachable,
+            ParmatchWarning::AmbiguousPattern(names) => Found::Ambiguous(names),
+        })
     };
-    TODAY.with_borrow_mut(|today| {
+    let said: Vec<_> = TODAY.with_borrow_mut(|today| {
         today
             .drain(..)
             .map(|(loc, warning)| (loc, new(warning)))
             .collect()
-    })
+    });
+    COUNTS.with_borrow_mut(|counts| counts.said.extend(said.iter().cloned()));
+    said
 }
 
 fn compare<T: PartialEq + std::fmt::Debug>(what: &str, new: T, old: T) {
@@ -779,17 +793,17 @@ fn compare<T: PartialEq + std::fmt::Debug>(what: &str, new: T, old: T) {
     }
 }
 
-fn count(found: &[(LocIdx, Found)]) {
+fn count(found: &[(LocIdx, Says)]) {
     COUNTS.with_borrow_mut(|counts| {
         for (_, found) in found {
             let name = match found {
-                Found::Fragile(_) => "4",
-                Found::Partial(_) => "8",
-                Found::UnusedMatch(_) => "11",
-                Found::UnusedPattern(_) => "12",
-                Found::AllGuarded => "25",
-                Found::Unreachable => "56",
-                Found::Ambiguous(_) => "57",
+                Says::Fragile(_) | Says::Of(Found::Fragile(_)) => "4",
+                Says::Of(Found::Partial(_)) => "8",
+                Says::Of(Found::UnusedMatch(_)) => "11",
+                Says::Of(Found::UnusedPattern(_)) => "12",
+                Says::Of(Found::AllGuarded) => "25",
+                Says::Of(Found::Unreachable) => "56",
+                Says::Of(Found::Ambiguous(_)) => "57",
             };
             *counts.warnings.entry(name).or_default() += 1;
         }
@@ -805,7 +819,7 @@ pub(super) fn partial(
     expected: TypeExprRef,
     loc: LocIdx,
     cases: &[PatCase],
-) -> Option<(NewPartial, Vec<(LocIdx, Found)>)> {
+) -> Option<(NewPartial, Vec<(LocIdx, Says)>)> {
     if !is_on() {
         return None;
     }
@@ -820,7 +834,7 @@ pub(super) fn partial(
 }
 
 pub(super) fn after_partial(
-    new: Option<(NewPartial, Vec<(LocIdx, Found)>)>,
+    new: Option<(NewPartial, Vec<(LocIdx, Says)>)>,
     cases: usize,
     today_says: &Partiality,
 ) {
@@ -845,7 +859,7 @@ pub(super) fn unused(
     expected: TypeExprRef,
     cases: &[UnusedCheckCase],
     ambiguous: bool,
-) -> Option<Vec<(LocIdx, Found)>> {
+) -> Option<Vec<(LocIdx, Says)>> {
     if !is_on() {
         return None;
     }
@@ -875,9 +889,81 @@ pub(super) fn unused(
     Some(found)
 }
 
-pub(super) fn after_unused(new: Option<Vec<(LocIdx, Found)>>) {
+pub(super) fn after_unused(new: Option<Vec<(LocIdx, Says)>>) {
     let Some(new) = new else { return };
     count(&new);
     COUNTS.with_borrow_mut(|counts| counts.unused += 1);
     compare("unused", new, today());
+}
+
+/// The tags of the patterns, and what the new `close_variants` made of their
+/// rows.
+pub(super) struct Closing {
+    tags: Vec<(TypeExprRef, EnvRef)>,
+    new: Vec<String>,
+}
+
+/// The new `close_variants`, undone again.
+pub(super) fn closing(
+    tctx: &mut TypeCheckContext<'_>,
+    env: &Env,
+    patterns: &[&Pattern],
+) -> Option<Closing> {
+    if !is_on() {
+        return None;
+    }
+    let types = tctx.type_ctx.snapshot_type_state();
+    let pairs = tctx.unify_state.snapshot_backtrack_state();
+    let mut ta = std::mem::take(&mut tctx.typed);
+    let patterns: Vec<TPatIdx> = patterns
+        .iter()
+        .map(|pattern| ta.push_pattern((*pattern).clone()))
+        .collect();
+    let mut shadow = Shadow::new(tctx, env, 0, ta.pattern(patterns[0]).pat_type);
+    let cases = shadow.cases(&ta, patterns.iter().map(|&pattern| (pattern, false, None)));
+    let tags: Vec<_> = shadow
+        .pats
+        .rows
+        .iter()
+        .filter(|row| row.kind == PatKind::Variant)
+        .map(|row| shadow.types[row.ty.0 as usize])
+        .collect();
+    CHECKS.with_borrow_mut(|checks| checks.close_variants(&mut shadow, &cases));
+    let closed = shadow.closed;
+    COUNTS.with_borrow_mut(|counts| counts.closed += closed);
+    tctx.typed = ta;
+    let new = rows_of(tctx.type_ctx, &tags);
+    tctx.type_ctx.restore_type_state(types);
+    tctx.unify_state.restore_backtrack_state(pairs);
+    Some(Closing { tags, new })
+}
+
+pub(super) fn after_closing(ctx: &TypeContext, closing: Option<Closing>) {
+    let Some(Closing { tags, new }) = closing else {
+        return;
+    };
+    compare("closed", new, rows_of(ctx, &tags));
+}
+
+/// Each row: whether it is closed and named, and what each tag is.
+fn rows_of(ctx: &TypeContext, tags: &[(TypeExprRef, EnvRef)]) -> Vec<String> {
+    let row = |&(ty, env): &(TypeExprRef, EnvRef)| {
+        let row = pm_row_of(ctx, &pm_pattern_env(ctx, env), ty);
+        let mut text = format!(
+            "closed {} named {}:",
+            row.row_closed,
+            row.row_name.is_some()
+        );
+        for (name, field) in row.row_fields.iter() {
+            let is = match crate::types::btype::row_field_repr(ctx, field) {
+                RowField::Rabsent => "absent",
+                RowField::Rpresent(_) => "present",
+                RowField::Reither { matched: true, .. } => "matched",
+                RowField::Reither { matched: false, .. } => "unmatched",
+            };
+            text.push_str(&format!(" {} {is}", name.as_str()));
+        }
+        text
+    };
+    tags.iter().map(row).collect()
 }

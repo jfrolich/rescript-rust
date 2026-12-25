@@ -484,10 +484,6 @@ impl<'a> Walker<'a> {
         delayed: bool,
         warnings: u32,
     ) -> Result<Partial, Stop> {
-        #[cfg(test)]
-        if self.w.assume_total {
-            return Ok(Partial::Total);
-        }
         if let [only] = self.w.cases[cases.start as usize..cases.end as usize]
             && only.guard == NONE
             && self.matches_all(only.pat)
@@ -508,10 +504,6 @@ impl<'a> Walker<'a> {
     /// Whether every case of a match is needed is asked at the end of the unit
     /// (`Delayed_checks`, 4925-4931). O(1).
     fn delay_check(&mut self, ty: Ty, cases: Range<u32>, warnings: u32) {
-        #[cfg(test)]
-        if self.w.assume_total {
-            return;
-        }
         let row = self.w.delayed.len() as u32;
         self.w.delayed.push(DelayedMatch {
             ty,

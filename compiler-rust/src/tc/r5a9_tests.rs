@@ -143,7 +143,6 @@ fn generated_members_publish_todays_text() {
     ]);
     let mut side = library.worker();
     // What a match lacks is a warning, and no part of what is published.
-    side.worker.w.assume_total = true;
     let mut agreed = 0;
     for seed in 0..3_000 {
         let case = member_oracle::generate(seed);
@@ -388,7 +387,6 @@ fn published_exceptions_are_read_as_todays() {
     ] {
         let old = todays_answer(&library.registry, reader);
         assert_eq!(old.is_ok(), accepted, "{reader}");
-        new.worker.w.assume_total = true;
         match published(&mut new, reader) {
             Ok(segment) => assert_same_text(reader, &old.expect("accepted"), &segment),
             Err(stop) => assert_eq!((stop, accepted), (Stop::Error, false), "{reader}"),

@@ -14880,7 +14880,7 @@ its families to those above it. Whole units, and their share of the lines:
     Nothing is published before the end, so it costs the work done till
     then, for units of today's road only. `Declined::Expression` is split:
     `Match`, `Constructor`, `RecordExpression`, `Collection` (R5b-2), `Labels`, `Jsx`
-    (R5b-3), `Exhaustiveness` (R5b-4), `Template`, `Dict`, `Async`, `Loop`,
+    (R5b-3), `Template`, `Dict`, `Async`, `Loop`,
     `Raw`, `Try` (R5b-6), `VariantExpression`, `ObjectExpression`, `Coercion`
     (R6b), `Newtype` (R6c), `Pack` (R6d). `Expression` is what is
     left of R5b-1. `ForeignValue` is gone: a value of another unit is checked. That
@@ -15138,14 +15138,14 @@ module language, against the letters of 6.9.
 
 #### R5b-4 as designed: exhaustiveness (`src/tc/exhaust.rs`)
 
-Line numbers here are compiler/ml/parmatch.ml's. Nothing is built.
+Line numbers here are compiler/ml/parmatch.ml's. Built; what is left is under "Waits for".
 
 **The matrix.** OCaml's row is a list; to specialise it is to put the arguments
 of the head in front of a tail that is shared. So here:
 
 ```rust
 #[repr(C)] struct Row { at: u32, len: u32, next: u32 }              // 12
-#[repr(C)] struct Node { kind: Kind, flags: u8, len: u16, key: u32, first: u32, source: u32 } // 16
+#[repr(C)] struct Node { kind: Kind, flags: u8, len: u32, place: u32, owner: u32, first: u32, source: u32 } // 24
 ```
 
 - A `Row` is a run of `len` patterns at `at` in one list, then the row
@@ -15165,7 +15165,7 @@ of the head in front of a tail that is shared. So here:
   the pool row, for the type, the location and the text.
 - Every recursive function of OCaml's is a frame on one stack.
 
-**A head is compared by a number.** `key` is a constructor's or tag's `Name`, an
+**A head is compared by a number.** `place`, with `owner` the type of a constructor, is a constructor's or tag's `Name`, an
 array's or tuple's length, a constant's number. The numbers of constants come
 from one sort of the constants of the match by `const_compare` (int and char are
 equal, `0.0` and `-0.0` too, and `1e400` and `1e500`; `0n` and `-0n` are not), an interval's from its two bounds. No text is
@@ -15237,10 +15237,11 @@ the parts of the or-patterns side by side. The same attempts are made here, in t
 | the constructors seen come first, in the order the column has them, the missing ones last; and entering a tuple, record or constructor turns the rows round | 1389-1410, 799 | `(t, t)` with `(B, A)` and `(A, B)` matched; `R(0)`, `Q(0)`, `P(0)` matched | `(A, A \| C) \| (B, B \| C) \| (C, _)`; `R(1) \| Q(1) \| P(1)` |
 | missing tags: in the order of the row's fields | 1070-1115 | `[#a \| #b \| #c \| #d]`, `#b` matched | `#a \| #d \| #c`: the order an annotation makes them in (typetexp.ml, a hash table) and `merge_row_fields` (ctype.ml:380) leaves. R6b owes the first |
 | labels: a column has those of the first row that names one, and new ones IN FRONT | 678 | `{b: true}`, `{a: true, c: 1}` | printed by position again, but which column is looked at first decides the examples |
+| labels where ambiguous variables are looked for: AS DECLARED, keys of a dict as the match first names them, also in an earlier case; none when the first row has a record without a field | 2682-2692, 602, 2401 | `{a: Some(z), b: _, d: 0 .. 1} \| {c: true, d: 0 as z} if k(z)` | nothing: `d`, whose ranges overlap, is looked at last |
 | an int: from 0 up, then from -1 down; a string by length, a float by 1.0, a bigint by the length of its text | 1115-1185 | `0 \| 1 \| 3`; `1n \| 22n` | `2`; `0n` |
 | which case is unused: the later one, against all before it without a guard | 2410-2500 | `(A, _)`, `(_, A)`, `(A, B)` | the third |
 | which part of an or-pattern: the right one when both are covered by each other | 1724 | `C \| C` | the second |
-| the names of warning 57 | 2840 | `(Some(b), Some(a)) \| (Some(a), Some(b)) if k(b, a)` | `a, b`: by the stamp of the variable, here by its binder. Both are made in the order the pattern is typed |
+| the names of warning 57 | 2840 | `(Some(b), Some(a)) \| (Some(a), Some(b)) if k(b, a)` | `a, b`: by their text; the printer of the warning sorts them (compiler/ext/warnings.ml:391), so the order of the check is not seen |
 | fragile types: in the order met | 2162, 2194 | `(A, C)` of two types | `t`, then `u` |
 | **the 1,000 calls** | 1335-1337, 1345 | `C0(bool) .. C399(bool)`, one `(false)` missing | spent from the LAST constructor, since OCaml evaluates `rappend (f x) (try_many_gadt f rest)` from the right. Missing `C399(false)` is reported, missing `C0(false)` is not |
 
@@ -15265,6 +15266,10 @@ and those that stay above it. The tree costs each case's own parts once.
   shared heads before it, and a last `_`. *Still quadratic*: cases that stay at a
   split, `(_, 1), (A, 2), (_, 3)`, and or-patterns of the first head,
   `A | B`, `C | D`. OCaml is quadratic in all of them.
+- *The sides of one or-pattern* are put in classes the same way (`compare_sides`), since
+  `every_both` (1728) asks `compat` for every two of them: `A | B | C ..` of 10,000 sides
+  took 250,477,059 steps in pairs and takes 662,059. An or-pattern of two sides is
+  one pair and is asked as it is.
 - *A pair that is not asked has no other effect in OCaml*: `compat` (348) and `le_pat`
   (1743) return a bool and raise nothing, `satisfiable` (1236), which `le_pat` falls back to,
   only expands the type of a pattern (199, 906), and the 1,000 is counted in
@@ -15294,6 +15299,21 @@ in a column, 100 a case for its chains.
 **Waits for.** The untagged variants (2223-2405, 2519) need the runtime
 literal of a constructor: the rules are built and tested here with today's
 answers; real units decline such a type until R6e. Tags: R6b. Exceptions: R5b-6.
+
+**In the walk** (`exhaust/host.rs`). `check_partial` runs at the match, `check_unused` there
+or at the end of the unit (`check_delayed`), after the errors of its signature
+(compiler/ml/typemod.ml:1860-1866).
+- A warning is one row of `Scopes::warnings`, `WarningKind::Match`, and its text a row of
+  `WalkState::found`. Its place among other warnings is that of the row.
+- Which are on is `WalkState::match_warnings`, for the unit: 4 is off as in OCaml
+  and is not looked for then. A set of its own for a subtree is R5b-5's, with the
+  attributes. Whether `let?` may be used is `WalkState::let_unwrap`, for the hint of a `let`.
+- The unused binders and opens between the delayed matches are not told yet: what a unit
+  exports is not marked as used (R6f).
+- *Whose constructor*: the end of the re-exports of the member's type, private ones too
+  (`expand_head`, compiler/ml/env.ml:1036). That is what warning 4 names, and what makes two columns' heads equal.
+- The pattern of an optional field is `Some` of it when a counterexample is typed again
+  (`process_optional_label`, compiler/ml/typecore.ml:1714), which the message shows.
 
 #### R5b-3 as designed: calls, operators, JSX
 

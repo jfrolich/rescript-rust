@@ -9,12 +9,12 @@
 //! too, and a [`Choice`] keeps the heads of both.
 
 use super::decl::{
-    MEMBER_ARGS_SHIFT, MEMBER_LITERAL, MEMBER_RESULT, MEMBER_WARNS, RECORD, VARIANT,
+    MEMBER_ARGS_SHIFT, MEMBER_LITERAL, MEMBER_OPTIONAL, MEMBER_RESULT, MEMBER_WARNS, RECORD, VARIANT,
     predefined_index, variable,
 };
 use super::graph::{CONSTR, GENERIC, NONE, Speculation, TUPLE, Ty, VAR};
 use super::pattern::{
-    FIELD_OPTIONAL, LONG, Pat, PatConstant, PatKind, PossibleMode, constant_index, constructor,
+    FIELD_OPTIONAL, LONG, Pat, PatConstant, PatKind, PossibleMode, REST, constant_index, constructor,
 };
 use super::scope::WarningKind;
 use super::unify::Clash;
@@ -335,6 +335,7 @@ impl<'a> Walker<'a> {
             Step::Field => {
                 let word = self.w.pats.lists[goal.a as usize];
                 let part = self.w.pats.lists[goal.a as usize + 1];
+                let part = self.optional_part(word, part);
                 let slots = self.w.values.len();
                 let typed = self.label_types(false, word & !FIELD_OPTIONAL, Ty(goal.b));
                 let first = self.w.possible.vars.len() as u32;
@@ -372,6 +373,20 @@ impl<'a> Walker<'a> {
             }
             Step::Or => Ok(self.or_done(goal, at)),
         }
+    }
+
+    /// `process_optional_label` (1714-1723): the pattern of an optional field
+    /// written without `?` stands for `Some` of it, but a constructor of a
+    /// counterexample is taken as it is (`is_from_parmatch`, 1332). O(1).
+    fn optional_part(&mut self, word: u32, part: u32) -> u32 {
+        let member = self.decls.members[(word & !FIELD_OPTIONAL) as usize];
+        if member.flags & MEMBER_OPTIONAL == 0
+            || word & FIELD_OPTIONAL != 0
+            || self.w.pats.rows[part as usize].kind == PatKind::Construct
+        {
+            return part;
+        }
+        self.implicit_some(part, Ty(NONE), NONE)
     }
 
     /// Put the goal of typing `pat` against `ty` first, with `goal`'s mode and
@@ -421,14 +436,17 @@ impl<'a> Walker<'a> {
             pats.lists.push(len as u32);
         }
         let start = pats.lists.len();
-        pats.lists.extend_from_within(first..first + len * words);
+        // The variable of `...rest` is behind the fields.
+        let rest = usize::from(row.flags & REST != 0);
+        pats.lists
+            .extend_from_within(first..first + len * words + rest);
         for part in (0..len).rev() {
             let done = self.w.possible.done[at.typed as usize];
             pats.lists[start + part * words + words - 1] = done.pat;
             at.typed = done.before;
         }
         let row = Pat {
-            first: if len == 0 { NONE } else { start as u32 },
+            first: if len + rest == 0 { NONE } else { start as u32 },
             ty,
             ..row
         };

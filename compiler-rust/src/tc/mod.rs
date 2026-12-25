@@ -23,7 +23,6 @@ pub enum Declined {
     /// JSX, and a component. (R5b-3)
     Jsx,
     /// A match whose cases must be checked. (R5b-4)
-    Exhaustiveness,
     /// A polymorphic variant, built or matched. (R6b)
     VariantExpression,
     /// An object, a member of one read or written. (R6b)
