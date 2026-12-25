@@ -942,8 +942,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         };
         let list = self.statements.take_list(&mut self.js, &mut self.arena, out.run);
         if let Some(declared) = declared
-            && out.action != NONE
-            && self.untagged_storage.actions.get(&p.actions, out.action as usize).fallback
+            && out.shared
         {
             self.js.declarations(&self.arena, list, |js, a, s| declared.extend(js.declared(a, s)));
         }
