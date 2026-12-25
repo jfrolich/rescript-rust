@@ -9,7 +9,7 @@ use crate::context::IdGenerator;
 use crate::ident::Ident;
 use crate::lambda::LamLoc;
 use crate::lambda::arena::{IdentId, Lam, LamArena, LamList, Node};
-use crate::lambda::lam_compat::{FieldDbgInfo, LetKind};
+use crate::lambda::lam_compat::LetKind;
 use crate::lambda::lam_constant::Constant;
 use crate::lambda::lam_hit::hit_variable;
 use crate::lambda::lam_primitive::{Mutable, Primitive};
@@ -70,11 +70,10 @@ fn nop_cons(a: &LamArena, acc: &mut Vec<Group>, lam: Lam) {
 
 /// What [`eliminate_tuple`] found: which variable each field of a block has.
 struct Projected {
-    /// By element of the block, with the position the read names.
-    elements: HashMap<usize, (i32, Ident)>,
-    /// The fields a sparse record does not write, ascending by position, with
-    /// what the read says of the field.
-    unwritten: Vec<(i32, FieldDbgInfo, Ident)>,
+    /// By element of the block.
+    elements: HashMap<usize, Ident>,
+    /// The fields a sparse record does not write, ascending by position.
+    unwritten: Vec<(i32, Ident)>,
     /// The earlier variables of the fields that are read again, each with the
     /// last one, which the field is bound to.
     earlier: Vec<(Ident, Ident)>,
@@ -84,12 +83,12 @@ struct Projected {
 
 /// `let projected = Pfield(i, tuple)` chains at the head of `lam`, if `id`,
 /// bound to a block of `len` elements with the tag `tag`, occurs nowhere after
-/// them (lam_pass_deep_flatten.ml:31-34). `None` too for a read of no field, and
-/// for reads through different types that name one element from two positions,
-/// or two unwritten fields at one position: each has one variable here.
+/// them (lam_pass_deep_flatten.ml:31-34). `None` too for a read of no field.
 ///
-/// A field that is read twice is bound to the last variable, and the earlier
-/// ones are aliases of it. OCaml drops their declarations and stops when one is
+/// A field that is read twice, also through types that have it at different
+/// positions, is bound to the last variable, and the earlier
+/// ones are aliases of it. So are those of two unwritten fields at one position,
+/// which are both `undefined`. OCaml drops their declarations and stops when one is
 /// used (lam_pass_deep_flatten.ml:35, lam_dce.ml:33); an alias that is not used
 /// leaves nothing in the output.
 ///
@@ -111,14 +110,11 @@ fn eliminate_tuple(a: &LamArena, id: &Ident, tag: &TagInfo, len: usize, mut lam:
             let projected = a.ident(projected);
             match tag.field_at(info.field(*index), len) {
                 FieldAt::Written(element) => {
-                    if let Some((before, first)) = elements.insert(element, (*index, projected)) {
-                        if before != *index {
-                            return None;
-                        }
+                    if let Some(first) = elements.insert(element, projected) {
                         again.push((first, element));
                     }
                 }
-                FieldAt::NotWritten => unwritten.push((*index, *info, projected)),
+                FieldAt::NotWritten => unwritten.push((*index, projected)),
                 FieldAt::Missing => return None,
             }
             lam = body;
@@ -128,12 +124,9 @@ fn eliminate_tuple(a: &LamArena, id: &Ident, tag: &TagInfo, len: usize, mut lam:
     }
     // The last projection of a position is the one that counts.
     unwritten.reverse();
-    unwritten.sort_by_key(|(at, ..)| *at);
-    if unwritten.windows(2).any(|pair| pair[0].0 == pair[1].0 && pair[0].1.name() != pair[1].1.name()) {
-        return None;
-    }
-    let mut earlier: Vec<_> = again.into_iter().map(|(first, element)| (first, elements[&element].1)).collect();
-    unwritten.dedup_by(|(at, _, first), (kept, _, last)| {
+    unwritten.sort_by_key(|(at, _)| *at);
+    let mut earlier: Vec<_> = again.into_iter().map(|(first, element)| (first, elements[&element])).collect();
+    unwritten.dedup_by(|(at, first), (kept, last)| {
         if at == kept {
             earlier.push((*first, *last));
         }
@@ -247,17 +240,17 @@ fn flatten(a: &mut LamArena, acc: &mut Vec<Group>, mut lam: Lam, pass: &mut Pass
                     let fields: Vec<_> = args.iter().enumerate().map(|(at, arg)| (tag.position_of(at), *arg)).collect();
                     let mut unwritten = unwritten.into_iter().peekable();
                     for (element, (position, arg)) in fields.into_iter().enumerate() {
-                        while let Some((.., projected)) = unwritten.next_if(|(at, ..)| *at < position) {
+                        while let Some((_, projected)) = unwritten.next_if(|(at, _)| *at < position) {
                             acc.push(Group::Single(kind, projected, a.const_(Constant::none())));
                         }
                         match elements.get(&element) {
-                            Some((_, projected)) => {
+                            Some(projected) => {
                                 acc.push(Group::Single(kind, *projected, arg));
                             }
                             None => nop_cons(a, acc, arg),
                         }
                     }
-                    for (.., projected) in unwritten {
+                    for (_, projected) in unwritten {
                         acc.push(Group::Single(kind, projected, a.const_(Constant::none())));
                     }
                     for (first, last) in earlier {
