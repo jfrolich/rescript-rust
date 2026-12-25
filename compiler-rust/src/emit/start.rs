@@ -3,21 +3,42 @@ use oxc_ast::ast::*;
 use oxc_syntax::operator::LogicalOperator;
 use oxc_syntax::precedence::{GetPrecedence, Precedence};
 
+/// The operator an expression is the left operand of (`BinaryExpressionVisitor`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeftOf {
+    None,
+    Binary,
+    Logical(Precedence),
+}
+
 /// What the place of an expression says about the parentheses around it.
 #[derive(Clone, Copy, Debug)]
 pub struct Place {
     pub precedence: Precedence,
-    /// The precedence of the logical operator it is the left operand of.
-    pub logical: Option<Precedence>,
+    pub left_of: LeftOf,
     pub forbid_call: bool,
     pub forbid_in: bool,
     /// Nothing is written yet of the statement or of the body of the arrow.
     pub statement: bool,
     pub arrow: bool,
+    /// It is the whole first statement of a body, where a string is a directive.
+    pub directive: bool,
 }
 impl Place {
     pub const fn at(precedence: Precedence) -> Self {
-        Place { precedence, logical: None, forbid_call: false, forbid_in: false, statement: false, arrow: false }
+        Place { precedence, left_of: LeftOf::None, forbid_call: false, forbid_in: false, statement: false, arrow: false, directive: false }
+    }
+}
+
+/// Whether `expr` is `&&` or `||`, which `??` takes in parentheses only.
+fn mixes_with_coalesce(expr: &Expression<'_>) -> bool {
+    matches!(expr.without_parentheses(), Expression::LogicalExpression(e) if e.operator != LogicalOperator::Coalesce)
+}
+
+impl Place {
+    /// The right operand of `??`: the one place that depends on what is in it.
+    pub fn right_of_coalesce(expr: &Expression<'_>) -> Self {
+        Place::at(if mixes_with_coalesce(expr) { Precedence::Prefix } else { Precedence::NullishCoalescing })
     }
 }
 
@@ -27,7 +48,7 @@ pub fn step<'s, 'a>(expr: &'s Expression<'a>, place: Place) -> (u32, bool, Optio
     let Place { precedence, forbid_call, forbid_in, .. } = place;
     // After a parenthesis nothing is at the start any more.
     let into = |wrap: bool, next: Precedence, forbid_call: bool, forbid_in: bool| Place {
-        precedence: next, logical: None, forbid_call, forbid_in,
+        precedence: next, left_of: LeftOf::None, forbid_call, forbid_in, directive: false,
         statement: place.statement && !wrap, arrow: place.arrow && !wrap,
     };
     let own = |wrap: bool| (u32::from(wrap), wrap, None);
@@ -47,22 +68,27 @@ pub fn step<'s, 'a>(expr: &'s Expression<'a>, place: Place) -> (u32, bool, Optio
         }
         Expression::BinaryExpression(e) => {
             let own_precedence = e.operator.precedence();
-            let wrap = precedence >= own_precedence && place.logical != Some(precedence) || e.operator == BinaryOperator::In && forbid_in;
+            let wrap = precedence >= own_precedence && place.left_of != LeftOf::Logical(precedence) || e.operator == BinaryOperator::In && forbid_in;
             let mut left = if own_precedence.is_right_associative() { own_precedence } else { e.operator.lower_precedence() };
             if e.operator == BinaryOperator::Exponential
                 && matches!(e.left.without_parentheses(), Expression::UnaryExpression(_) | Expression::AwaitExpression(_) | Expression::NumericLiteral(_) | Expression::BigIntLiteral(_))
             { left = Precedence::Call; }
-            (u32::from(wrap), wrap, Some((&e.left, into(wrap, left, forbid_call, forbid_in && !wrap))))
+            let mut next = into(wrap, left, forbid_call, forbid_in && !wrap);
+            next.left_of = LeftOf::Binary;
+            (u32::from(wrap), wrap, Some((&e.left, next)))
         }
         Expression::LogicalExpression(e) => {
             let own_precedence = e.operator.precedence();
-            let wrap = precedence >= own_precedence && place.logical.unwrap_or(own_precedence) != precedence;
+            // Left of a binary operator the parentheses are there without need too.
+            let wrap = precedence >= own_precedence && match place.left_of {
+                LeftOf::None => own_precedence != precedence,
+                LeftOf::Binary => true,
+                LeftOf::Logical(outer) => outer != precedence,
+            };
             let mut left = e.operator.lower_precedence();
-            if e.operator == LogicalOperator::Coalesce
-                && matches!(e.left.without_parentheses(), Expression::LogicalExpression(l) if l.operator != LogicalOperator::Coalesce)
-            { left = Precedence::Prefix; }
+            if e.operator == LogicalOperator::Coalesce && mixes_with_coalesce(&e.left) { left = Precedence::Prefix; }
             let mut next = into(wrap, left, forbid_call, forbid_in && !wrap);
-            next.logical = Some(own_precedence);
+            next.left_of = LeftOf::Logical(own_precedence);
             (u32::from(wrap), wrap, Some((&e.left, next)))
         }
         Expression::ConditionalExpression(e) => {
@@ -81,6 +107,7 @@ pub fn step<'s, 'a>(expr: &'s Expression<'a>, place: Place) -> (u32, bool, Optio
         Expression::UnaryExpression(e) => own(precedence >= e.precedence()),
         Expression::AwaitExpression(e) => own(precedence >= e.precedence()),
         Expression::NewExpression(e) => own(precedence >= e.precedence() || e.pure && precedence >= Precedence::Postfix),
+        Expression::StringLiteral(_) => own(place.directive),
         _ => own(false),
     }
 }
@@ -106,7 +133,7 @@ mod tests {
         use Precedence::*;
         let a = Place::at;
         [
-            ("Q;", Place { statement: true, ..a(Lowest) }), ("x => Q;", Place { arrow: true, ..a(Comma) }),
+            ("Q;", Place { statement: true, directive: true, ..a(Lowest) }), ("v; Q;", Place { statement: true, ..a(Lowest) }), ("x => Q;", Place { arrow: true, ..a(Comma) }),
             ("async () => { return Q; };", a(Lowest)), ("let v = Q;", a(Comma)), ("if (Q) {}", a(Lowest)), ("throw Q;", a(Lowest)),
             ("while (Q) {}", a(Lowest)), ("switch (Q) {}", a(Lowest)), ("switch (1) { case Q: }", a(Lowest)),
             ("for (const v of Q) {}", a(Comma)), ("for (let i = Q; i < 1; ++i) {}", Place { forbid_in: true, ..a(Comma) }),
@@ -155,6 +182,11 @@ mod tests {
             } else { oxc_ast_visit::walk_mut::walk_expression(self, e) }
         }
     }
+    /// Takes every span away, those of the identifiers `Q` as well.
+    struct Clear;
+    impl oxc_ast_visit::VisitMut<'_> for Clear {
+        fn visit_span(&mut self, span: &mut oxc_span::Span) { *span = SPAN; }
+    }
     fn print(program: &Program<'_>) -> (String, Vec<(u32, u32)>) {
         let out = Codegen::new().with_options(CodegenOptions { source_map_path: Some("a".into()), ..crate::emit::program::codegen_options() }).build(program);
         let tokens = out.map.unwrap().get_tokens().filter(|t| t.get_src_col() == 0).map(|t| (t.get_dst_line(), t.get_dst_col())).collect();
@@ -176,6 +208,7 @@ mod tests {
                 let mut value = expression(&al, outer);
                 Put { al: &al, with: Some(&expression(&al, middle)), leaf: false }.visit_expression(&mut value);
                 Put { al: &al, with: Some(&expression(&al, inner)), leaf: false }.visit_expression(&mut value);
+                Clear.visit_expression(&mut value);
                 let mut program = parse(&al, place_text);
                 program.source_text = "  \n";
                 program.comments.clear();
@@ -184,7 +217,7 @@ mod tests {
                 assert_eq!(tokens.len(), 1, "{text}");
                 let start = offset(&text, tokens[0]);
                 // The first token of the value, by the rule.
-                let (mut expr, mut at, mut before) = (&value, *place, 0);
+                let (mut expr, mut at, mut before) = (&value, if *place_text == "v ?? Q;" { Place::right_of_coalesce(&value) } else { *place }, 0);
                 loop {
                     let (bytes, _, next) = step(expr, at);
                     before += bytes as usize;
