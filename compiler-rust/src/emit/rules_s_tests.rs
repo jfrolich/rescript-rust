@@ -908,7 +908,7 @@ fn ifs_that_join_around_a_long_branch_read_it_once() {
     const LONG: usize = 1_000;
     let long = |guard: bool| {
         let mut list = vec![run(1); LONG];
-        list.extend(guard.then(|| Q::Return(Int(1))));
+        list.extend(guard.then_some(Q::Return(Int(1))));
         list
     };
     let forms: [(&str, Vec<Q>, Vec<Q>, bool); 5] = [
