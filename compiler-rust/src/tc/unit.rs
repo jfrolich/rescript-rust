@@ -184,8 +184,7 @@ fn value_item<'a>(arena: &ParseArena, value: &'a ValueDescription, loc: u32) -> 
     Item::Declined(reason)
 }
 
-/// An item of the unit that declares something: a group of type declarations,
-/// or one value ([`Items::group`] and [`Items::value`] tell). 8 bytes.
+/// A group of type declarations of the unit. 8 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct Group {
