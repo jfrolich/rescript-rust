@@ -1,0 +1,1 @@
+- Accept a constructor of an `@unboxed` type with more constructors over another value of the same `let rec` group, as in `let rec items = [Text("a")] and all = Many(items)`. It was refused.

@@ -502,7 +502,7 @@ fn located_functions_match_mapping_sequences() {
     let body = source.const_(C::JsTrue);
     let root = if application {
         let callee = source.var(Ident::new("call", 10, IdentFlags::NONE));
-        source.apply_raw(callee, &[body], crate::lambda::ApInfo { status: crate::lambda::ApplyStatus::InferFull, loc })
+        source.apply_raw(callee, &[body], crate::lambda::ApInfo { loc })
     } else {
         source.function_(0, &[], body, FunctionAttribute::default(), loc)
     };
@@ -545,45 +545,41 @@ fn located_functions_match_mapping_sequences() {
 
 #[test]
 fn local_applications_in_all_five_contexts() {
-    use crate::lambda::{ApInfo, ApplyStatus, LamLoc};
-    for status in [ApplyStatus::Na, ApplyStatus::InferFull, ApplyStatus::Uncurry] {
-        for nested in [false, true] {
-            let mut a = LamArena::new();
-            let f = Ident::new("f", 10, IdentFlags::NONE);
-            let mut func = a.var(f);
-            if nested {
-                let one = a.const_(C::Int { i: 1, comment: None });
-                func = a.apply_raw(func, &[one], ApInfo { status, loc: LamLoc::NONE });
-            }
-            let arg = a.const_(C::Int { i: 2, comment: None });
-            let root = a.apply_raw(func, &[arg], ApInfo { status, loc: LamLoc::NONE });
-            compare(a, root);
-        }
-    }
-}
-
-#[test]
-fn cross_module_applications_without_summary_in_all_contexts() {
-    use crate::lambda::{ApInfo, ApplyStatus, FieldDbgInfo, LamLoc, lam_primitive::Primitive};
-    for status in [ApplyStatus::Na, ApplyStatus::InferFull, ApplyStatus::Uncurry] {
+    use crate::lambda::{ApInfo, LamLoc};
+    for nested in [false, true] {
         let mut a = LamArena::new();
-        let global = a.global_module(Ident::create_persistent("Other"));
-        let callee = a.prim_raw(Primitive::Pfield(0, FieldDbgInfo::Module { name: crate::name::Name::new("run") }), &[global], LamLoc::NONE);
-        let arg = a.const_(C::JsNull);
-        let root = a.apply_raw(callee, &[arg], ApInfo { status, loc: LamLoc::NONE });
+        let f = Ident::new("f", 10, IdentFlags::NONE);
+        let mut func = a.var(f);
+        if nested {
+            let one = a.const_(C::Int { i: 1, comment: None });
+            func = a.apply_raw(func, &[one], ApInfo { loc: LamLoc::NONE });
+        }
+        let arg = a.const_(C::Int { i: 2, comment: None });
+        let root = a.apply_raw(func, &[arg], ApInfo { loc: LamLoc::NONE });
         compare(a, root);
     }
 }
 
 #[test]
+fn cross_module_applications_without_summary_in_all_contexts() {
+    use crate::lambda::{ApInfo, FieldDbgInfo, LamLoc, lam_primitive::Primitive};
+    let mut a = LamArena::new();
+    let global = a.global_module(Ident::create_persistent("Other"));
+    let callee = a.prim_raw(Primitive::Pfield(0, FieldDbgInfo::Module { name: crate::name::Name::new("run") }), &[global], LamLoc::NONE);
+    let arg = a.const_(C::JsNull);
+    let root = a.apply_raw(callee, &[arg], ApInfo { loc: LamLoc::NONE });
+    compare(a, root);
+}
+
+#[test]
 fn call_effects_and_statement_arguments_in_all_contexts() {
-    use crate::lambda::{ApInfo, ApplyStatus, LamLoc};
+    use crate::lambda::{ApInfo, LamLoc};
     for shape in 0..8 {
         let mut a = LamArena::new();
         let f = Ident::new("f", 10, IdentFlags::NONE);
         let x = Ident::new("x", 11, IdentFlags::NONE);
         let callee = a.var(f);
-        let call = a.apply_raw(callee, &[], ApInfo { status: ApplyStatus::InferFull, loc: LamLoc::NONE });
+        let call = a.apply_raw(callee, &[], ApInfo { loc: LamLoc::NONE });
         let value = a.const_(C::Int { i: 42, comment: None });
         let read = a.var(x);
         let binding = a.let_(LetKind::Strict, x, value, read);
@@ -594,8 +590,8 @@ fn call_effects_and_statement_arguments_in_all_contexts() {
             3 => a.seq_raw(binding, call),
             4 => { let seq = a.seq_raw(call, value); a.seq_raw(seq, binding) },
             5 => { let seq = a.seq_raw(binding, call); a.seq_raw(value, seq) },
-            6 => { let func = a.var(f); a.apply_raw(func, &[call, binding], ApInfo { status: ApplyStatus::Na, loc: LamLoc::NONE }) },
-            7 => { let func = a.var(f); a.apply_raw(func, &[binding, call], ApInfo { status: ApplyStatus::Na, loc: LamLoc::NONE }) },
+            6 => { let func = a.var(f); a.apply_raw(func, &[call, binding], ApInfo { loc: LamLoc::NONE }) },
+            7 => { let func = a.var(f); a.apply_raw(func, &[binding, call], ApInfo { loc: LamLoc::NONE }) },
             _ => unreachable!(),
         };
         compare(a, root);
@@ -603,8 +599,8 @@ fn call_effects_and_statement_arguments_in_all_contexts() {
 }
 
 #[test]
-fn application_width_and_na_spines_have_linear_step_counts() {
-    use crate::lambda::{ApInfo, ApplyStatus, LamLoc};
+fn application_width_and_nested_calls_have_linear_step_counts() {
+    use crate::lambda::{ApInfo, LamLoc};
     for shape in 0..3 {
         let mut source = LamArena::new();
         let f = Ident::new("f", 1, IdentFlags::NONE);
@@ -618,11 +614,11 @@ fn application_width_and_na_spines_have_linear_step_counts() {
                 arg = source.let_(LetKind::Strict, var, arg, value);
             }
             if shape == 2 {
-                root = source.apply_raw(root, &[arg], ApInfo { status: ApplyStatus::Na, loc: LamLoc::NONE });
+                root = source.apply_raw(root, &[arg], ApInfo { loc: LamLoc::NONE });
             } else { args.push(arg); }
         }
         if shape != 2 {
-            root = source.apply_raw(root, &args, ApInfo { status: ApplyStatus::Na, loc: LamLoc::NONE });
+            root = source.apply_raw(root, &args, ApInfo { loc: LamLoc::NONE });
         }
         let input = bridge::import_lambda(&source, root).unwrap();
         let root = input.root;
@@ -630,7 +626,7 @@ fn application_width_and_na_spines_have_linear_step_counts() {
         let probed = state.probe(Cx::value(), root).unwrap();
         let nodes = if shape == 2 { 20_001 } else if shape == 1 { 10_004 } else { 10_002 };
         assert_eq!(state.source_steps, nodes);
-        assert_eq!(state.sequence_steps, if shape == 1 { 20_001 } else { 10_001 });
+        assert_eq!(state.sequence_steps, if shape == 0 { 10_001 } else { 20_001 - usize::from(shape == 2) });
         let lowered = state.complete(Cx::value(), probed);
         lowered.program.arena.validate(Some(lowered.program.root)).unwrap();
     }
@@ -638,25 +634,25 @@ fn application_width_and_na_spines_have_linear_step_counts() {
 
 #[test]
 fn method_receiver_is_held_without_detaching_method() {
-    use crate::lambda::{ApInfo, ApplyStatus, LamLoc, lam_primitive::Primitive};
+    use crate::lambda::{ApInfo, LamLoc, lam_primitive::Primitive};
     let mut a = LamArena::new();
     let object = a.var(Ident::new("object", 1, IdentFlags::NONE));
     let callee = a.prim_raw(Primitive::PjsObjectGet("m".into()), &[object], LamLoc::NONE);
     let one = a.const_(C::int(1));
     let arg = a.assign(Ident::new("state", 2, IdentFlags::NONE), one);
-    let root = a.apply_raw(callee, &[arg], ApInfo { status: ApplyStatus::Uncurry, loc: LamLoc::NONE });
+    let root = a.apply_raw(callee, &[arg], ApInfo { loc: LamLoc::NONE });
     compare(a, root);
 }
 
 #[test]
 fn loop_arguments_match_legacy() {
-    use crate::lambda::{ApInfo, ApplyStatus, LamLoc};
+    use crate::lambda::{ApInfo, LamLoc};
     let mut source = LamArena::new();
     let f = source.var(Ident::new("f", 1, IdentFlags::NONE));
     let a = source.const_(C::JsNull);
     let b = source.const_(C::JsTrue);
     let arg = source.while_(b, a);
-    let root = source.apply_raw(f, &[arg], ApInfo { status: ApplyStatus::Na, loc: LamLoc::NONE });
+    let root = source.apply_raw(f, &[arg], ApInfo { loc: LamLoc::NONE });
     compare(source, root);
 }
 
@@ -664,27 +660,25 @@ fn loop_arguments_match_legacy() {
 fn export_summaries_and_partial_calls_in_all_five_contexts() {
     use crate::cmi::persistent_env::CmjExportArity;
     use crate::js_ir::ModulePathResolver;
-    use crate::lambda::{ApInfo, ApplyStatus, FieldDbgInfo, LamLoc, lam_arity::Arity, lam_primitive::Primitive};
+    use crate::lambda::{ApInfo, FieldDbgInfo, LamLoc, lam_arity::Arity, lam_primitive::Primitive};
     for groups in [vec![], vec![0], vec![2], vec![1, 2], vec![2, 1, 3], vec![1, 1, 1, 1, 2, 1]] {
         for count in 0..7 {
             for effectful in [false, true] {
-                for status in [ApplyStatus::Na, ApplyStatus::InferFull, ApplyStatus::Uncurry] {
-                    let resolver = ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
-                    resolver.set_bir_test_export("Other", "run", CmjExportArity::Single(Arity::info(groups.clone(), false)), None);
-                    let mut a = LamArena::new();
-                    let global = a.global_module(Ident::create_persistent("Other"));
-                    let callee = a.prim_raw(Primitive::Pfield(0, FieldDbgInfo::Module { name: crate::name::Name::new("run") }), &[global], LamLoc::NONE);
-                    let mut args = Vec::new();
-                    for _ in 0..count {
-                        let mut arg = a.const_(C::JsNull);
-                        if effectful {
-                            arg = a.apply_raw(arg, &[], ApInfo { status: ApplyStatus::InferFull, loc: LamLoc::NONE });
-                        }
-                        args.push(arg);
+                let resolver = ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
+                resolver.set_bir_test_export("Other", "run", CmjExportArity::Single(Arity::info(groups.clone(), false)), None);
+                let mut a = LamArena::new();
+                let global = a.global_module(Ident::create_persistent("Other"));
+                let callee = a.prim_raw(Primitive::Pfield(0, FieldDbgInfo::Module { name: crate::name::Name::new("run") }), &[global], LamLoc::NONE);
+                let mut args = Vec::new();
+                for _ in 0..count {
+                    let mut arg = a.const_(C::JsNull);
+                    if effectful {
+                        arg = a.apply_raw(arg, &[], ApInfo { loc: LamLoc::NONE });
                     }
-                    let root = a.apply_raw(callee, &args, ApInfo { status, loc: LamLoc::NONE });
-                    compare_with_resolver(a, root, Some(&resolver));
+                    args.push(arg);
                 }
+                let root = a.apply_raw(callee, &args, ApInfo { loc: LamLoc::NONE });
+                compare_with_resolver(a, root, Some(&resolver));
             }
         }
     }
@@ -694,7 +688,7 @@ fn export_summaries_and_partial_calls_in_all_five_contexts() {
 fn eligible_cross_module_inline_matches_legacy() {
     use crate::cmi::persistent_env::CmjExportArity;
     use crate::js_ir::ModulePathResolver;
-    use crate::lambda::{ApInfo, ApplyStatus, FieldDbgInfo, LamLoc, Lambda, lam_arity::Arity, lam_primitive::Primitive};
+    use crate::lambda::{ApInfo, FieldDbgInfo, LamLoc, Lambda, lam_arity::Arity, lam_primitive::Primitive};
     let resolver = ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
     let param = Ident::new("arg", 100, IdentFlags::NONE);
     resolver.set_bir_test_export("Other", "run", CmjExportArity::Single(Arity::info(vec![1], false)),
@@ -703,7 +697,7 @@ fn eligible_cross_module_inline_matches_legacy() {
     let global = a.global_module(Ident::create_persistent("Other"));
     let callee = a.prim_raw(Primitive::Pfield(0, FieldDbgInfo::Module { name: crate::name::Name::new("run") }), &[global], LamLoc::NONE);
     let arg = a.const_(C::JsNull);
-    let root = a.apply_raw(callee, &[arg], ApInfo { status: ApplyStatus::Na, loc: LamLoc::NONE });
+    let root = a.apply_raw(callee, &[arg], ApInfo { loc: LamLoc::NONE });
     compare_with_resolver(a.clone(), root, Some(&resolver));
     compare_oracle(a, root, Some(&resolver), true, &[0,1,2,3,4], None, true);
 }
@@ -712,7 +706,7 @@ fn eligible_cross_module_inline_matches_legacy() {
 fn inline_body_with_effectful_argument_matches_legacy() {
     use crate::cmi::persistent_env::CmjExportArity;
     use crate::js_ir::ModulePathResolver;
-    use crate::lambda::{ApInfo, ApplyStatus, FieldDbgInfo, LamLoc, Lambda, lam_arity::Arity, lam_primitive::Primitive};
+    use crate::lambda::{ApInfo, FieldDbgInfo, LamLoc, Lambda, lam_arity::Arity, lam_primitive::Primitive};
     let resolver = ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
     let param = Ident::new("arg", 100, IdentFlags::NONE);
     let mut body = LamArena::new();
@@ -724,7 +718,7 @@ fn inline_body_with_effectful_argument_matches_legacy() {
     let global = a.global_module(Ident::create_persistent("Other"));
     let callee = a.prim_raw(Primitive::Pfield(0, FieldDbgInfo::Module { name: crate::name::Name::new("run") }), &[global], LamLoc::NONE);
     let arg = a.prim_raw(Primitive::PinitMod, &[], LamLoc::NONE);
-    let root = a.apply_raw(callee, &[arg], ApInfo { status: ApplyStatus::Na, loc: LamLoc::NONE });
+    let root = a.apply_raw(callee, &[arg], ApInfo { loc: LamLoc::NONE });
     compare_oracle(a.clone(), root, Some(&resolver), true, &[0,1,2,3,4], None, true);
     resolver.set_bir_test_export("Other", "run", CmjExportArity::Single(Arity::info(vec![1], false)),
         Some(Lambda::function_(1, vec![param], Lambda::Lwhile(Box::new(Lambda::var(param)), Box::new(Lambda::var(param))), Default::default(), LamLoc::NONE)));
@@ -737,7 +731,7 @@ fn block_substitution_and_dead_removal_do_not_commute_with_tailcall_inlining() {
     // Substituting pair[0] and physically dropping pair first removes a use of
     // pair_0, so rerunning the unchanged counter enables an additional inline.
     // This is a pass-order probe, not a replacement for the byte-exact gate.
-    use crate::lambda::{ApInfo, ApplyStatus, LamLoc, TagInfo};
+    use crate::lambda::{ApInfo, LamLoc, TagInfo};
     use crate::lambda::lam_primitive::{Primitive, Mutable};
     use crate::lambda::lam_compat::FieldDbgInfo;
     use crate::lambda::js_shake::apply_js_shake_pass as shake;
@@ -752,7 +746,7 @@ fn block_substitution_and_dead_removal_do_not_commute_with_tailcall_inlining() {
     let target = a.var(p);
     let field = a.prim_raw(Primitive::Pfield(0, FieldDbgInfo::Tuple), &[target], LamLoc::NONE);
     let arg = a.const_(C::Int { i: 2, comment: None });
-    let call = a.apply_raw(field, &[arg], ApInfo { loc: LamLoc::NONE, status: ApplyStatus::InferFull });
+    let call = a.apply_raw(field, &[arg], ApInfo { loc: LamLoc::NONE });
     let wrapper = a.function_(0, &[], call, Default::default(), LamLoc::NONE);
     let root = a.let_(LetKind::Strict, p, block, wrapper);
     let mut compiler = LambdaCompiler::new();
@@ -794,7 +788,7 @@ fn a_result_the_lowering_assigns_is_not_held_before_a_statement_argument() {
     // A:28 delay_safe reads C:404 `assignable`, the targets of level-L
     // assignments: the temporary of the first argument is passed as it is.
     use crate::lambda::lam_primitive::Primitive as P;
-    use crate::lambda::{ApInfo, ApplyStatus, LamLoc};
+    use crate::lambda::{ApInfo, LamLoc};
     let mut a = LamArena::new();
     let arg = |a: &mut LamArena, name: &str, stamp: i32| {
         let test = a.var(Ident::new(name, stamp, IdentFlags::NONE));
@@ -807,7 +801,7 @@ fn a_result_the_lowering_assigns_is_not_held_before_a_statement_argument() {
     let first = arg(&mut a, "x", 10);
     let second = arg(&mut a, "y", 20);
     let f = a.var(Ident::new("f", 30, IdentFlags::NONE));
-    let info = ApInfo { status: ApplyStatus::Na, loc: LamLoc::NONE };
+    let info = ApInfo { loc: LamLoc::NONE };
     let root = a.apply_raw(f, &[first, second], info);
     compare(a, root);
 }
@@ -859,7 +853,7 @@ fn an_inlined_function_that_holds_a_catch_is_lowered_after_a_catch_of_the_unit()
     use crate::cmi::persistent_env::CmjExportArity;
     use crate::js_ir::ModulePathResolver;
     use crate::lambda::lam_primitive::Primitive as P;
-    use crate::lambda::{ApInfo, ApplyStatus, FieldDbgInfo, LamLoc, Lambda, lam_arity::Arity};
+    use crate::lambda::{ApInfo, FieldDbgInfo, LamLoc, Lambda, lam_arity::Arity};
     let effect = |a: &mut LamArena, i: i32| {
         let value = a.const_(C::Int { i, comment: None });
         a.prim_raw(P::PinitMod, &[value], LamLoc::NONE)
@@ -884,7 +878,7 @@ fn an_inlined_function_that_holds_a_catch_is_lowered_after_a_catch_of_the_unit()
     let global = a.global_module(Ident::create_persistent("Other"));
     let callee = a.prim_raw(P::Pfield(0, FieldDbgInfo::Module { name: crate::name::Name::new("run") }), &[global], LamLoc::NONE);
     let arg = a.var(Ident::new("y", 11, IdentFlags::NONE));
-    let call = a.apply_raw(callee, &[arg], ApInfo { status: ApplyStatus::Na, loc: LamLoc::NONE });
+    let call = a.apply_raw(callee, &[arg], ApInfo { loc: LamLoc::NONE });
     let root = a.seq_raw(own, call);
     compare_oracle(a, root, Some(&resolver), true, &[0, 1, 2, 3, 4], None, true);
 }
@@ -893,7 +887,7 @@ fn an_inlined_function_that_holds_a_catch_is_lowered_after_a_catch_of_the_unit()
 fn cross_module_inline_after_lowering_a_closure_with_assignment() {
     use crate::cmi::persistent_env::CmjExportArity;
     use crate::js_ir::ModulePathResolver;
-    use crate::lambda::{ApInfo, ApplyStatus, FieldDbgInfo, LamLoc, Lambda, lam_arity::Arity, lam_primitive::Primitive};
+    use crate::lambda::{ApInfo, FieldDbgInfo, LamLoc, Lambda, lam_arity::Arity, lam_primitive::Primitive};
     let resolver = ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
     let param = Ident::new("arg", 100, IdentFlags::NONE);
     resolver.set_bir_test_export("Other", "run", CmjExportArity::Single(Arity::info(vec![1], false)),
@@ -902,7 +896,7 @@ fn cross_module_inline_after_lowering_a_closure_with_assignment() {
     let global = a.global_module(Ident::create_persistent("Other"));
     let callee = a.prim_raw(Primitive::Pfield(0, FieldDbgInfo::Module { name: crate::name::Name::new("run") }), &[global], LamLoc::NONE);
     let arg = a.const_(C::JsNull);
-    let call = a.apply_raw(callee, &[arg], ApInfo { status: ApplyStatus::Na, loc: LamLoc::NONE });
+    let call = a.apply_raw(callee, &[arg], ApInfo { loc: LamLoc::NONE });
     let mutable = Ident::new("mutable", 10, IdentFlags::NONE);
     let assignment = a.assign(mutable, arg);
     let unit = Ident::new("unit", 11, IdentFlags::NONE);
@@ -921,7 +915,7 @@ fn cross_module_inline_of_a_body_that_holds_a_function() {
     // closure's.
     use crate::cmi::persistent_env::CmjExportArity;
     use crate::js_ir::ModulePathResolver;
-    use crate::lambda::{ApInfo, ApplyStatus, FieldDbgInfo, LamLoc, Lambda, lam_arity::Arity, lam_primitive::Primitive};
+    use crate::lambda::{ApInfo, FieldDbgInfo, LamLoc, Lambda, lam_arity::Arity, lam_primitive::Primitive};
     let resolver = ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
     let param = Ident::new("arg", 100, IdentFlags::NONE);
     let first = Ident::new("first", 101, IdentFlags::NONE);
@@ -933,7 +927,7 @@ fn cross_module_inline_of_a_body_that_holds_a_function() {
     let global = a.global_module(Ident::create_persistent("Other"));
     let callee = a.prim_raw(Primitive::Pfield(0, FieldDbgInfo::Module { name: crate::name::Name::new("run") }), &[global], LamLoc::NONE);
     let arg = a.const_(C::JsNull);
-    let call = a.apply_raw(callee, &[arg], ApInfo { status: ApplyStatus::Na, loc: LamLoc::NONE });
+    let call = a.apply_raw(callee, &[arg], ApInfo { loc: LamLoc::NONE });
     let mutable = Ident::new("mutable", 10, IdentFlags::NONE);
     let assignment = a.assign(mutable, arg);
     let unit = Ident::new("unit", 11, IdentFlags::NONE);
@@ -1039,8 +1033,8 @@ fn legacy_passes(mut program: JsDepsProgram, order: &[u8], assignable: &ahash::A
 }
 
 fn call(a: &mut LamArena, callee: Lam, args: &[Lam]) -> Lam {
-    use crate::lambda::{ApInfo, ApplyStatus, LamLoc};
-    a.apply_raw(callee, args, ApInfo { loc: LamLoc::NONE, status: ApplyStatus::InferFull })
+    use crate::lambda::{ApInfo, LamLoc};
+    a.apply_raw(callee, args, ApInfo { loc: LamLoc::NONE })
 }
 
 #[test]
@@ -1680,7 +1674,7 @@ fn a_declaration_is_decided_once() {
 #[test]
 fn cached_external_templates_keep_fresh_binders_and_import_once() {
     use crate::cmi::persistent_env::CmjExportArity;
-    use crate::lambda::{ApInfo, ApplyStatus, FieldDbgInfo, LamLoc, Lambda, lam_arity::Arity, lam_primitive::Primitive};
+    use crate::lambda::{ApInfo, FieldDbgInfo, LamLoc, Lambda, lam_arity::Arity, lam_primitive::Primitive};
     for (copied, width) in [(false, 1), (true, 1), (true, 16)] {
         let params: Vec<_> = (0..width).map(|i| Ident::new("arg", 100 + i, IdentFlags::NONE)).collect();
         let local = Ident::new("local", 200, IdentFlags::NONE);
@@ -1705,7 +1699,7 @@ fn cached_external_templates_keep_fresh_binders_and_import_once() {
                     let arg = a.const_(C::Int { i: i + j, comment: None });
                     if width > 1 && j % 3 == 0 { a.prim_raw(Primitive::PinitMod, &[arg], LamLoc::NONE) } else { arg }
                 }).collect();
-                a.apply_raw(callee, &args, ApInfo { status: ApplyStatus::Na, loc: LamLoc::NONE })
+                a.apply_raw(callee, &args, ApInfo { loc: LamLoc::NONE })
             }).collect();
             let root = a.prim_raw(Primitive::Pmakearray, &calls, LamLoc::NONE);
             if count == 2 { compare_oracle(a.clone(), root, Some(&resolver), true, &[0,1,2,3,4], None, true); }
@@ -2190,7 +2184,7 @@ fn the_naming_log_agrees_on_a_body_imported_from_another_module() {
     // import (`inline_external_function`, `swap_fragment_tables`).
     use crate::cmi::persistent_env::CmjExportArity;
     use crate::js_ir::ModulePathResolver;
-    use crate::lambda::{ApInfo, ApplyStatus, FieldDbgInfo, LamLoc, Lambda, lam_arity::Arity, lam_primitive::Primitive};
+    use crate::lambda::{ApInfo, FieldDbgInfo, LamLoc, Lambda, lam_arity::Arity, lam_primitive::Primitive};
     let resolver = ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
     let param = Ident::new("arg", 100, IdentFlags::NONE);
     let first = Ident::new("first", 101, IdentFlags::NONE);
@@ -2202,7 +2196,7 @@ fn the_naming_log_agrees_on_a_body_imported_from_another_module() {
     let global = a.global_module(Ident::create_persistent("Other"));
     let callee = a.prim_raw(Primitive::Pfield(0, FieldDbgInfo::Module { name: crate::name::Name::new("run") }), &[global], LamLoc::NONE);
     let arg = a.const_(C::JsNull);
-    let call = a.apply_raw(callee, &[arg], ApInfo { status: ApplyStatus::Na, loc: LamLoc::NONE });
+    let call = a.apply_raw(callee, &[arg], ApInfo { loc: LamLoc::NONE });
     let mutable = Ident::new("mutable", 10, IdentFlags::NONE);
     let assignment = a.assign(mutable, arg);
     let unit = Ident::new("unit", 11, IdentFlags::NONE);
@@ -2214,27 +2208,23 @@ fn the_naming_log_agrees_on_a_body_imported_from_another_module() {
 
 #[test]
 fn the_naming_log_agrees_on_a_partial_application_whose_argument_reads_a_local() {
-    // G10: `let f = param => Other.run(param)` with `run` of arity 2: the
-    // lowering eta-expands (`apply_with_arity`) to
-    // `param$1 => Other.run(param, param$1)`. The argument was lowered
-    // before the expansion's function existed (`names::adopt`).
+    // `let f = param => Other.run(param)` with `run` of arity 2 is written as
+    // it is: the arity only says whether the call is full.
     use crate::cmi::persistent_env::CmjExportArity;
     use crate::js_ir::ModulePathResolver;
-    use crate::lambda::{ApInfo, ApplyStatus, FieldDbgInfo, LamLoc, lam_arity::Arity, lam_primitive::Primitive};
-    for status in [ApplyStatus::Na, ApplyStatus::InferFull, ApplyStatus::Uncurry] {
-        let resolver = ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
-        resolver.set_bir_test_export("Other", "run", CmjExportArity::Single(Arity::info(vec![2], false)), None);
-        let mut a = LamArena::new();
-        let (f, param) = (Ident::new("f", 1, IdentFlags::NONE), Ident::new("param", 2, IdentFlags::NONE));
-        let global = a.global_module(Ident::create_persistent("Other"));
-        let callee = a.prim_raw(Primitive::Pfield(0, FieldDbgInfo::Module { name: crate::name::Name::new("run") }), &[global], LamLoc::NONE);
-        let arg = a.var(param);
-        let applied = a.apply_raw(callee, &[arg], ApInfo { status, loc: LamLoc::NONE });
-        let function = a.function_(1, &[param], applied, Default::default(), LamLoc::NONE);
-        let end = export_of(&mut a, f);
-        let root = a.let_(LetKind::Strict, f, function, end);
-        names_agree(a, root, Some(&resolver), false);
-    }
+    use crate::lambda::{ApInfo, FieldDbgInfo, LamLoc, lam_arity::Arity, lam_primitive::Primitive};
+    let resolver = ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
+    resolver.set_bir_test_export("Other", "run", CmjExportArity::Single(Arity::info(vec![2], false)), None);
+    let mut a = LamArena::new();
+    let (f, param) = (Ident::new("f", 1, IdentFlags::NONE), Ident::new("param", 2, IdentFlags::NONE));
+    let global = a.global_module(Ident::create_persistent("Other"));
+    let callee = a.prim_raw(Primitive::Pfield(0, FieldDbgInfo::Module { name: crate::name::Name::new("run") }), &[global], LamLoc::NONE);
+    let arg = a.var(param);
+    let applied = a.apply_raw(callee, &[arg], ApInfo { loc: LamLoc::NONE });
+    let function = a.function_(1, &[param], applied, Default::default(), LamLoc::NONE);
+    let end = export_of(&mut a, f);
+    let root = a.let_(LetKind::Strict, f, function, end);
+    names_agree(a, root, Some(&resolver), false);
 }
 
 #[test]
@@ -2261,33 +2251,6 @@ fn the_naming_log_agrees_on_a_dispatch_function_whose_scrutinee_reads_a_local() 
 }
 
 #[test]
-fn a_partial_application_whose_argument_reads_a_local_reaches_the_adoption() {
-    // The input of `the_naming_log_agrees_on_a_partial_application_whose_argument_reads_a_local`:
-    // with `ApplyStatus::Na` the eta-expansion is built (`apply_with_arity`),
-    // so `names::adopt` reads the callee and the argument. `InferFull` and
-    // `Uncurry` build the call without consulting the arity (`call.rs`,
-    // `application`): those two inputs do not reach the site.
-    use crate::cmi::persistent_env::CmjExportArity;
-    use crate::js_ir::ModulePathResolver;
-    use crate::lambda::{ApInfo, ApplyStatus, FieldDbgInfo, LamLoc, lam_arity::Arity, lam_primitive::Primitive};
-    for status in [ApplyStatus::Na, ApplyStatus::InferFull, ApplyStatus::Uncurry] {
-        let resolver = ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
-        resolver.set_bir_test_export("Other", "run", CmjExportArity::Single(Arity::info(vec![2], false)), None);
-        let mut a = LamArena::new();
-        let (f, param) = (Ident::new("f", 1, IdentFlags::NONE), Ident::new("param", 2, IdentFlags::NONE));
-        let global = a.global_module(Ident::create_persistent("Other"));
-        let callee = a.prim_raw(Primitive::Pfield(0, FieldDbgInfo::Module { name: crate::name::Name::new("run") }), &[global], LamLoc::NONE);
-        let arg = a.var(param);
-        let applied = a.apply_raw(callee, &[arg], ApInfo { status, loc: LamLoc::NONE });
-        let function = a.function_(1, &[param], applied, Default::default(), LamLoc::NONE);
-        let end = export_of(&mut a, f);
-        let root = a.let_(LetKind::Strict, f, function, end);
-        let adopted = adopted_nodes_of(a, root, Some(&resolver));
-        assert_eq!(adopted > 0, status == ApplyStatus::Na, "{status:?}: {adopted}");
-    }
-}
-
-#[test]
 fn a_dispatch_function_whose_scrutinee_reads_a_local_reaches_the_adoption() {
     // The input of `the_naming_log_agrees_on_a_dispatch_function_whose_scrutinee_reads_a_local`:
     // the dispatch function is built, so `names::adopt` reads its scrutinee.
@@ -2310,21 +2273,29 @@ fn a_dispatch_function_whose_scrutinee_reads_a_local_reaches_the_adoption() {
 
 #[test]
 fn the_naming_log_agrees_on_a_function_the_printer_eta_reduces() {
-    // `let f = x => g(x)` with `g` a JavaScript global prints as
-    // `let f = g`: neither side names `x`, which still has a reference.
+    // `let f = x => Other.g(x)` with `g` of arity 1 prints as
+    // `let f = Other.g`: neither side names `x`, which still has a reference.
+    // With another arity the function stays, and `x` has a name.
     // Reduced from `inventory_tests::pintmax`
     // (`let unit = (arg0, arg1) => Primitive_int.max(arg0, arg1)`).
-    use crate::lambda::LamLoc;
-    let mut a = LamArena::new();
-    let (f, x) = (Ident::new("f", 1, IdentFlags::NONE), Ident::new("x", 2, IdentFlags::NONE));
-    let callee = js_global(&mut a, "g");
-    let arg = a.var(x);
-    let applied = call(&mut a, callee, &[arg]);
-    let function = a.function_(1, &[x], applied, Default::default(), LamLoc::NONE);
-    let end = export_of(&mut a, f);
-    let root = a.let_(LetKind::Strict, f, function, end);
-    let stats = names_agree(a, root, None, false);
-    assert_eq!(stats.names_pass, 1);
+    use crate::lambda::{FieldDbgInfo, LamLoc, lam_arity::Arity, lam_primitive::Primitive};
+    for (arity, names) in [(1, 2), (2, 3)] {
+        let mut a = LamArena::new();
+        let (f, x) = (Ident::new("f", 1, IdentFlags::NONE), Ident::new("x", 2, IdentFlags::NONE));
+        let resolver = crate::js_ir::ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
+        let arity = crate::cmi::persistent_env::CmjExportArity::Single(Arity::info(vec![arity], false));
+        resolver.set_bir_test_export("Other", "g", arity, None);
+        let other = a.global_module(Ident::create_persistent("Other"));
+        let field = Primitive::Pfield(0, FieldDbgInfo::Module { name: crate::name::Name::new("g") });
+        let callee = a.prim_raw(field, &[other], LamLoc::NONE);
+        let arg = a.var(x);
+        let applied = call(&mut a, callee, &[arg]);
+        let function = a.function_(1, &[x], applied, Default::default(), LamLoc::NONE);
+        let end = export_of(&mut a, f);
+        let root = a.let_(LetKind::Strict, f, function, end);
+        let stats = names_agree(a, root, Some(&resolver), false);
+        assert_eq!(stats.names_pass, names);
+    }
 }
 
 #[test]
@@ -2591,7 +2562,7 @@ fn an_import_without_a_reference_shadows_no_global() {
         };
         let log = |a: &mut LamArena, x| {
             let f = value(a, "log", None);
-            a.apply_raw(f, &[x], crate::lambda::ApInfo { loc: LamLoc::NONE, status: crate::lambda::ApplyStatus::Uncurry })
+            a.apply_raw(f, &[x], crate::lambda::ApInfo { loc: LamLoc::NONE })
         };
         let of_module = value(&mut a, "ev", Some("ext"));
         let first = if read { log(&mut a, of_module) } else { of_module };
@@ -3191,12 +3162,12 @@ mod shake_tests;
 #[test]
 fn an_element_of_an_array_literal_replaces_its_read() {
     use crate::lambda::lam_primitive::Primitive;
-    use crate::lambda::{ApInfo, ApplyStatus, LamLoc};
+    use crate::lambda::{ApInfo, LamLoc};
     let sum = |effect: bool, position: i32| {
         let mut a = LamArena::new();
         let callee = a.var(Ident::new("f", 1, IdentFlags::NONE));
         let first = if effect {
-            a.apply_raw(callee, &[], ApInfo { loc: LamLoc::NONE, status: ApplyStatus::InferFull })
+            a.apply_raw(callee, &[], ApInfo { loc: LamLoc::NONE })
         } else {
             a.const_(C::int(1))
         };
@@ -3284,10 +3255,10 @@ fn effect_text(arena: LamArena, root: Lam) -> String {
 #[test]
 fn an_unused_value_leaves_what_it_leaves_in_ocaml() {
     use crate::lambda::lam_primitive::Primitive;
-    use crate::lambda::{ApInfo, ApplyStatus, LamLoc};
+    use crate::lambda::{ApInfo, LamLoc};
     let call = |a: &mut LamArena, name: &str, args: &[Lam]| {
         let callee = a.var(Ident::new(name, i32::from(name.as_bytes()[0]), IdentFlags::NONE));
-        a.apply_raw(callee, args, ApInfo { loc: LamLoc::NONE, status: ApplyStatus::InferFull })
+        a.apply_raw(callee, args, ApInfo { loc: LamLoc::NONE })
     };
     let x = |a: &mut LamArena| a.var(Ident::new("x", 2, IdentFlags::NONE));
     let not_x = |a: &mut LamArena| {
@@ -3435,7 +3406,7 @@ fn an_unused_value_leaves_what_it_leaves_in_ocaml() {
                     ')' => break,
                     'e' => {
                         let callee = a.var(Ident::new("f", i32::from(b'f'), IdentFlags::NONE));
-                        a.apply_raw(callee, &[], ApInfo { status: ApplyStatus::Na, loc: LamLoc::NONE })
+                        a.apply_raw(callee, &[], ApInfo { loc: LamLoc::NONE })
                     }
                     'p' => {
                         let value = var(a);

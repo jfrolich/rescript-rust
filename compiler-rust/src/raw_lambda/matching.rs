@@ -2823,11 +2823,10 @@ impl<'b, B: RawLambdaBuilder> MakeKeyWriter<'b, B> {
                 write_ident_key(out, &id);
                 Some(())
             }
-            View::Apply { func, args, info } => {
+            View::Apply { func, args, .. } => {
                 out.byte(key_tag::APPLY);
                 self.write_raw(a, func, out)?;
                 self.write_raw_list(a, args, out)?;
-                info.status.encode(out);
                 Some(())
             }
             View::Let(kind, x, ex, body) => {

@@ -1033,3 +1033,36 @@ let g = (x: option<t>) =>
     );
     assert!(js.contains("if (tmp === undefined) {"), "{js}");
 }
+
+/// docs/THREE_TREES.md, "T6: accepted departures where OCaml's program runs",
+/// 8 to 11. OCaml writes 1; -2147483648 and `x + -2147483648`; `x -
+/// -2147483648`, also for the `int`; 0, 0 and -1.
+#[test]
+fn where_ocaml_computes_another_value_the_source_s_is_kept() {
+    let source = r#"
+external toFloat: int => float = "%identity"
+external addFloat: (float, float) => float = "%addfloat"
+external addInt: (int, int) => int = "%addint"
+external lsl: (int, int) => int = "%lslint"
+external asr: (int, int) => int = "%asrint"
+type r1 = {x: int, y: int, z: int}
+type r2 = {z: int, x: int}
+let field = (({x: 1, y: 2, z: 3} :> r2)).z
+let sum = addFloat(toFloat(2147483647), toFloat(1))
+let sums = x => addFloat(addFloat(x, toFloat(2147483647)), toFloat(1))
+let smallest = x => addFloat(x, toFloat(-2147483648))
+let smallestInt = x => addInt(x, -2147483648)
+let shifts = (lsl(1, 33), lsl(1, -1), asr(-8, 33))
+"#;
+    let js = compile_test_source_to_js(source, "values_ocaml_changes.res").unwrap();
+    for text in [
+        "let field = 3;",
+        "let sum = 2147483647 + 1;",
+        "return x + 2147483647 + 1;",
+        "return x + -2147483648;",
+        "return x + -2147483648 | 0;",
+        "  2,\n  -2147483648,\n  -4\n",
+    ] {
+        assert!(js.contains(text), "{text}\n{js}");
+    }
+}

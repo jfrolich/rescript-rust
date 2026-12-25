@@ -643,7 +643,7 @@ mod tests {
 
     #[test]
     fn recursive_function_label_schedule() {
-        use crate::lambda::{ApInfo, ApplyStatus, FunctionAttribute, LamLoc};
+        use crate::lambda::{ApInfo, FunctionAttribute, LamLoc};
         let mut a = LamArena::new();
         let f = Ident::new("f", 10, IdentFlags::NONE);
         let condition = a.var(Ident::new("condition", 1, IdentFlags::NONE));
@@ -652,7 +652,6 @@ mod tests {
             callee,
             &[],
             ApInfo {
-                status: ApplyStatus::InferFull,
                 loc: LamLoc::NONE,
             },
         );
@@ -665,7 +664,7 @@ mod tests {
 
     #[test]
     fn labelled_loops_with_captured_iteration_variables() {
-        use crate::lambda::{ApInfo, ApplyStatus, DirectionFlag, FunctionAttribute, LamLoc};
+        use crate::lambda::{ApInfo, DirectionFlag, FunctionAttribute, LamLoc};
         for form in 0..3 {
             let mut a = LamArena::new();
             let id = Ident::new("index", 20, IdentFlags::NONE);
@@ -684,7 +683,6 @@ mod tests {
                 sink,
                 &[closure],
                 ApInfo {
-                    status: ApplyStatus::InferFull,
                     loc: LamLoc::NONE,
                 },
             );

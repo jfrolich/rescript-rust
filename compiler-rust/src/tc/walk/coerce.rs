@@ -1,6 +1,7 @@
 //! `(e :> t)` (CHECKER_REWRITE.md, "R6b as designed", decision 150).
 
 use super::super::graph::{NONE, Ty};
+use super::super::scope::Binder;
 use super::super::{Declined, Stop};
 use super::{ErrorKind, Flow, FrameKind, Typed, Walk, Walker};
 use crate::parse_arena::{CoreTypeIdx, ExprIdx};
@@ -22,6 +23,10 @@ impl<'a> Walker<'a> {
     ) -> Result<Flow, Stop> {
         let target = self.annot.transl_delayed(target);
         let target = self.annotated(target)?;
+        if self.w.speculations.len() > 1 {
+            // As in `Walker::leave_annotation`.
+            self.used_in_first_attempt(Binder(0), target);
+        }
         let waiting = self.annot.set_aside();
         self.push_frame(node, FrameKind::Coercion, walk);
         self.w.values.extend_from_slice(&[target.0, waiting]);
