@@ -1342,7 +1342,7 @@ fn a_module_like_that_of_raw_code_is_none() {
 /// verdicts; the types are today's checker's too. Wrong bodies: the body of a loop
 /// inspected; the text of a template inspected; a dict or a spread that only guards;
 /// the guard of a handler or of an `exception` case looked at; `finally` not; a `try`
-/// whose size is known.
+/// whose size is known; the result of an `async` function approximated.
 #[test]
 fn small_constructs_in_a_recursive_binding_have_their_verdict() {
     let library = promise_unit();
@@ -1386,6 +1386,17 @@ fn small_constructs_in_a_recursive_binding_have_their_verdict() {
         ("let rec x = switch dict{\"a\": () => x} { | dict{\"a\": f} => f | _ => () => 1 }", false),
         ("let rec f = z => await f(z)", false),
         ("let rec f = async z => await f(z)", true),
+        // What an `async` function gives is not approximated
+        // (compiler/ml/typecore.ml:2174-2247): it would be the tuple.
+        ("let rec f = async (x: bool) => (x, 1)", true),
+        (
+            "let rec f = async x => {let _: promise<(int, int)> = f(x); (x, 1)}",
+            true,
+        ),
+        (
+            "let rec f = async x => {let _: (int, int) = f(x); (x, 1)}",
+            false,
+        ),
         ("let rec f = async z => f(z)", false),
         ("let rec x = {let y = async () => x; {next: None}}", true),
         ("let rec f = z => {let _ = a; (z: int)} and a = [...[f]]", false),

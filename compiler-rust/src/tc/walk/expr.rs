@@ -182,9 +182,9 @@ impl<'a> Walker<'a> {
     }
 
     /// `rue` of an expression of a predefined type without parameters
-    /// (`instance_def (Predef.type_int ())`), with the [`Typed::flags`] `flags`. When that very type is expected,
-    /// at a level that needs no lowering, it is the answer: no node is made and
-    /// nothing unified. O(1), else [`Walker::result`].
+    /// (`instance_def (Predef.type_int ())`), with the [`Typed::flags`] `flags`. When
+    /// that very type is expected, at a level that needs no lowering, it is the
+    /// answer: no node is made and nothing unified. O(1), else [`Walker::result`].
     pub(super) fn predefined(
         &mut self,
         node: ExprIdx,
