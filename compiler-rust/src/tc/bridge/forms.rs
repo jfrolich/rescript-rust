@@ -28,6 +28,9 @@ pub(crate) enum Missing {
     PolyVariant,
     /// An object, its members, or its type.
     Object,
+    /// The end of a closed row, of an object as of a polymorphic variant: the reason only
+    /// when neither is there.
+    RowEnd,
     /// `(e :> t)`.
     Coercion,
     /// A pattern `...t` or `#...t`.
@@ -214,9 +217,8 @@ pub(super) fn descriptor(extra: ExtraDescriptor) -> Result<Extra, Missing> {
     Err(match extra {
         ExtraDescriptor::Poly => return Ok(Extra::Poly),
         ExtraDescriptor::Univar(name) => return Ok(Extra::Univar(name)),
-        ExtraDescriptor::Object | ExtraDescriptor::Field { .. } | ExtraDescriptor::Nil => {
-            Missing::Object
-        }
+        ExtraDescriptor::Object | ExtraDescriptor::Field { .. } => Missing::Object,
+        ExtraDescriptor::Nil => Missing::RowEnd,
         ExtraDescriptor::Variant(_) => Missing::PolyVariant,
         ExtraDescriptor::Package(_) => Missing::Package,
         ExtraDescriptor::Substitution => Missing::Substitution,

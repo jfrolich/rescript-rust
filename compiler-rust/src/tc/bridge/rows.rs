@@ -186,11 +186,17 @@ pub(crate) fn missing(checked: &Checked<'_>, unit: &Unit<'_>) -> Option<Missing>
             return Some(missing);
         }
     }
+    let mut end = None;
     for &extra in &checked.c.extras.descriptors {
         tick();
-        if let Err(missing) = forms::descriptor(extra) {
-            return Some(missing);
+        match forms::descriptor(extra) {
+            Ok(_) => {}
+            Err(Missing::RowEnd) => end = Some(Missing::RowEnd),
+            Err(missing) => return Some(missing),
         }
+    }
+    if end.is_some() {
+        return end;
     }
     match checked.report(unit) {
         Ok(warnings) if warnings.is_empty() => None,
