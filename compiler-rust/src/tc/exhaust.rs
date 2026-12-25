@@ -18,6 +18,7 @@ use self::host::Asked;
 use super::Stop;
 use super::decl::predefined_index;
 use super::graph::{NONE, Ty};
+use super::scope::{ARMED_IGNORED, ARMED_MATCH, ARMED_OPEN};
 use super::walk::Walker;
 use std::ops::Range;
 
@@ -125,7 +126,8 @@ pub fn check_unused(w: &mut Walker<'_>, ty: Ty, cases: Range<u32>) -> Result<(),
     })
 }
 
-/// The matches that wait for the end of the unit, in the order they were armed
+/// The matches and the arguments of `ignore` that wait for the end of the unit, in
+/// the order they were armed
 /// (`force_delayed_checks`, compiler/ml/delayed_checks.ml:8).
 ///
 /// The unused binders and opens of `Scopes::armed` have their places between
@@ -133,15 +135,27 @@ pub fn check_unused(w: &mut Walker<'_>, ty: Ty, cases: Range<u32>) -> Result<(),
 /// builds that (R6f) goes over `armed` here instead, with
 /// `Scopes::finish_entry` for the others.
 ///
-/// 1 step a match, and its [`check_unused`].
+/// Nothing without one of them, else 1 step an entry of `Scopes::armed`, and
+/// [`check_unused`] of a match.
 pub fn check_delayed(w: &mut Walker<'_>) -> Result<(), Stop> {
-    for at in 0..w.w.delayed.len() {
+    if w.w.delayed.is_empty() && w.w.ignored.is_empty() {
+        return Ok(());
+    }
+    for at in 0..w.annot.scopes.armed.len() {
         #[cfg(test)]
         super::steps::tick();
-        let row = w.w.delayed[at];
-        // 4926: before the unused cases of the same match.
-        w.check_absent(w.w.cases[row.first as usize])?;
-        check_unused(w, row.ty, row.first..row.first + row.len)?;
+        let entry = w.annot.scopes.armed[at];
+        if entry & ARMED_OPEN != 0 {
+            continue;
+        }
+        if entry & ARMED_MATCH != 0 {
+            let row = w.w.delayed[(entry & !ARMED_MATCH) as usize];
+            // 4926: before the unused cases of the same match.
+            w.check_absent(w.w.cases[row.first as usize])?;
+            check_unused(w, row.ty, row.first..row.first + row.len)?;
+        } else if entry & ARMED_IGNORED != 0 {
+            w.check_ignored(entry & !ARMED_IGNORED);
+        }
     }
     Ok(())
 }

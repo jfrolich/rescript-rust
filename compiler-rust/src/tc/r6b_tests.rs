@@ -849,6 +849,9 @@ fn patterns_are_linear() {
 /// that always answers `None`.
 #[test]
 fn a_match_reads_the_row_once() {
+    /// A name, the steps allowed for a tag, and the program of the tags and cases.
+    type Shape<'a> = (&'a str, u64, &'a dyn Fn(&str, &str) -> String);
+
     let steps_at = |n: usize, make: &dyn Fn(&str, &str) -> String| {
         let tags: Vec<String> = (0..n).map(|at| format!("#t{at}")).collect();
         let cases: Vec<String> = tags.iter().map(|tag| format!("| {tag} => 1")).collect();
@@ -860,7 +863,7 @@ fn a_match_reads_the_row_once() {
             assert_eq!(result, Ok(()));
         })
     };
-    let shapes: [(&str, u64, &dyn Fn(&str, &str) -> String); 9] = [
+    let shapes: [Shape<'_>; 9] = [
         ("cases", 400, &|_, cases| format!("let f = x => switch x {{ {cases} }}")),
         ("cases and _", 400, &|_, cases| format!("let f = x => switch x {{ {cases} | _ => 2 }}")),
         ("one case", 400, &|tags, _| format!("let f = x => switch x {{ | {tags} => 1 }}")),

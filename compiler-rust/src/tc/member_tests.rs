@@ -164,7 +164,9 @@ fn word(kind: ErrorKind) -> &'static str {
         | ErrorKind::JsNameClash
         | ErrorKind::UndefinedMethod
         | ErrorKind::TypeParamsNotSupported
-        | ErrorKind::RowTypeInSignature => "other",
+        | ErrorKind::RowTypeInSignature
+        | ErrorKind::JsxUnboxedProps
+        | ErrorKind::JsxWithoutMake => "other",
         ErrorKind::NotSubtype => "subtype",
         ErrorKind::NotAVariantType => "no variant",
     }
@@ -1162,7 +1164,7 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("| A{at}(y) => y"), " ")
             )
         },
-        100,
+        103,
     );
     linear(
         "n cases of another unit's type",
@@ -1173,7 +1175,7 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("| Big.A{at}(y) => y"), " ")
             )
         },
-        96,
+        99,
     );
     linear(
         "n constructors built of another unit's type",
@@ -1193,7 +1195,7 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("r.f{}", n - 1 - at), ", ")
             )
         },
-        127,
+        130,
     );
     linear(
         "n fields of another unit's type built, matched and read",
@@ -1206,7 +1208,7 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("r.f{}", n - 1 - at), ", ")
             )
         },
-        139,
+        142,
     );
     linear(
         "n types with one label, each used by its known type",
@@ -1234,7 +1236,7 @@ fn what_is_written_is_linear() {
                 "]))".repeat(n)
             )
         },
-        81,
+        84,
     );
     linear(
         "an expression n deep",
@@ -1251,7 +1253,7 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("({at}, y)"), " | ")
             )
         },
-        67,
+        70,
     );
     linear(
         "n variables on both sides of an or-pattern",
@@ -1260,7 +1262,7 @@ fn what_is_written_is_linear() {
             let part = format!("[{}]", join(n, |at| format!("x{at}"), ", "));
             format!("let f = x => switch x {{ | {part} | {part} => 1 }}")
         },
-        22,
+        25,
     );
     linear(
         "n names for one pattern",
@@ -1272,7 +1274,7 @@ fn what_is_written_is_linear() {
                 "(".repeat(n)
             )
         },
-        8,
+        11,
     );
     linear(
         "n switches one in the other",
@@ -1284,7 +1286,7 @@ fn what_is_written_is_linear() {
                 " }".repeat(n)
             )
         },
-        9,
+        12,
     );
 }
 

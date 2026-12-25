@@ -367,11 +367,13 @@ impl Publisher {
                     RowFieldKind::Present => types.push(now.first),
                     RowFieldKind::Either { .. } => {
                         field_types(&worker.c.g, node.b, node.arity(), field, &mut types);
-                        let mut kept = first + 1;
-                        if of == Of::Declaration {
-                            kept = types.len();
-                        }
-                        for at in kept..types.len() {
+                        // The first can equal none before it.
+                        let compared = match of {
+                            Of::Value => first + 1,
+                            Of::Declaration => types.len(),
+                        };
+                        let mut kept = compared;
+                        for at in compared..types.len() {
                             #[cfg(test)]
                             super::steps::tick();
                             let ty = types[at];

@@ -868,8 +868,7 @@ impl Decls {
         }
         self.row_types += count;
         self.rows.resize(self.group_rows as usize, NO_DECL);
-        let mut owner = self.group_rows + count;
-        for declaration in group {
+        for (owner, declaration) in (self.group_rows + count..).zip(group) {
             #[cfg(test)]
             super::steps::tick();
             if is_fixed(annot.arena, declaration) {
@@ -917,7 +916,6 @@ impl Decls {
                     loc: declaration.ptype_loc.0,
                 });
             }
-            owner += 1;
         }
     }
 

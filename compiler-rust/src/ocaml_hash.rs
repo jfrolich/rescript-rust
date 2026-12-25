@@ -24,10 +24,11 @@ pub fn ocaml_hash_final_mix(mut h: u32) -> u32 {
 
 /// `Hashtbl.hash` of a string. O(bytes), no allocation.
 pub fn ocaml_hashtbl_hash_string(s: &str) -> u32 {
-    let (words, rest) = s.as_bytes().as_chunks::<4>();
+    let words = s.as_bytes().chunks_exact(4);
+    let rest = words.remainder();
     let mut h = 0;
-    for &word in words {
-        h = ocaml_hash_mix_uint32(h, u32::from_le_bytes(word));
+    for word in words {
+        h = ocaml_hash_mix_uint32(h, u32::from_le_bytes([word[0], word[1], word[2], word[3]]));
     }
     if !rest.is_empty() {
         let mut word = [0; 4];
