@@ -476,4 +476,5 @@ impl<'a> Builder<'a> {
     }
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<(&Statement<'_>, &Statement<'_>)>() == 16);
