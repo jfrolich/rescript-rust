@@ -30342,6 +30342,12 @@ does not come to the dict pattern, both give the example:
   2^n times below `n` operators nested to the right. The new checker types it once
   and warns once. `1 + (1 + (1 + switch x { | Some(_) => 1 }))` gives warning 8
   eight times in OCaml.
+- **N-4, a deprecated constant constructor of a match warns once.** OCaml types a
+  constant constructor again when it checks which cases are unused, and reports its
+  deprecation a second time at the same place. With `Old.v` of `@deprecated B(int)`,
+  `@deprecated D` and others, `switch (x: Old.v) { | B(_) => 1 | D => 2 | _ => 3 }`
+  gives 3 warnings in OCaml, 2 of them for `D`, and 2 in today's checker and in the
+  new one.
 
 ## O — a match the compiler takes for complete
 
@@ -30394,37 +30400,6 @@ compiled with less knowledge of the value than the check had.
 
   `f(dict{}, (true, K3_0x), #c(1))` matches no case and gives 5, in OCaml and
   here. The JavaScript is the same.
-
-## P — a recursive module that only names itself
-
-```rescript
-module type S = {}
-module rec A: S = {
-  module B = A
-}
-let a: module(S) = module(A)
-Console.log(a)
-```
-
-OCaml writes `let A;` and never assigns it, so this logs nothing:
-
-```js
-console.log();
-
-let A;
-```
-
-Here `A` is the empty module it was declared as, and `{}` is logged:
-
-```js
-let A = {};
-
-console.log(A);
-```
-
-`scripts/test_error_output_parity.sh` lists the fixture
-`super_errors/fixtures/unused_module_in_recursive_module_body.res`, of this form,
-in `KNOWN_JAVASCRIPT_DIFFERENCES`.
 
 ## Q — the numbers of two types with one name
 
