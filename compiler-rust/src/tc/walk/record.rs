@@ -226,7 +226,9 @@ impl<'a> Walker<'a> {
         self.next_written(fields)
     }
 
-    /// The type `type_index` of new variables, at the current level. O(arity).
+    /// The type `type_index` of new variables at the current level, generic but for
+    /// those (`generalize_structure`, 3127), so that each field meets a copy: one
+    /// written as `M.l` does not give the record the spelling of `M`. O(arity).
     fn unknown_instance(&mut self, type_index: u32) -> Ty {
         let c = &mut *self.annot.c;
         let arity = c.types.info(type_index).arity as usize;
@@ -236,6 +238,7 @@ impl<'a> Walker<'a> {
             arguments.push(variable(&mut c.g));
         }
         let ty = constructor(&mut c.g, type_index, &arguments);
+        c.g.nodes[ty.0 as usize].level = GENERIC;
         self.decls.uses.copies = arguments;
         ty
     }
@@ -589,7 +592,7 @@ impl<'a> Walker<'a> {
         let loc = self.location(node);
         let record = Ty(self.w.values[base + RECORD_TYPE]);
         let whole = match frame.walk.expected.0 {
-            NONE => record,
+            NONE => self.instance_of(record),
             _ => self.instance_of(frame.walk.expected),
         };
         self.unify_exp(node, record, whole)?;
