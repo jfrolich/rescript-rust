@@ -172,19 +172,41 @@ fn triple_equal(b: &mut Bir, mut l: NodeId, mut r: NodeId) -> NodeId {
     }
 }
 
-/// J-E4, B:491 bin (js_exp_make.ml:785-793), and the literal behind `+` of
-/// `float_add` (:1601).
-pub fn je4_bin(b: &mut Bir, op: BinOp, left: NodeId, right: NodeId) -> NodeId {
-    if op == BinOp::Plus {
-        if let Some(n) = p::int_of(b, right).filter(|n| *n < 0) {
-            let positive = p::int(b, n.wrapping_neg());
+/// `float_add` and `float_minus` (`fold_sum`). Cost: O(1).
+fn folded_sum(b: &mut Bir, op: BinOp, left: NodeId, right: NodeId) -> Option<NodeId> {
+    use crate::js_ir::build::exp::{FoldedSum, fold_sum};
+    let r = p::int_of(b, right)?;
+    let inner = p::binary(b, left, BinOp::Plus).and_then(|(a, k)| Some((a, p::int_of(b, k)?)));
+    Some(match fold_sum(op, p::int_of(b, left), inner.map(|(_, k)| k), r)? {
+        FoldedSum::Literal(sum) => {
+            p::retain(b, &[left, right], &[]);
+            p::int(b, sum)
+        }
+        FoldedSum::Less(positive) => {
+            let positive = p::int(b, positive);
             p::copy_cold(b, right, positive);
             if let Some(c) = b.node(right).js_char() {
                 b.nodes[positive.index()].set_js_char(c);
             }
             b.release(right);
-            return p::bin(b, BinOp::Minus, left, positive);
+            p::bin(b, BinOp::Minus, left, positive)
         }
+        FoldedSum::More(sum) => {
+            let first = inner?.0;
+            p::retain(b, &[left, right], &[first]);
+            let sum = p::int(b, sum);
+            p::bin(b, BinOp::Plus, first, sum)
+        }
+    })
+}
+
+/// J-E4, B:491 bin (js_exp_make.ml:785-793), and what `float_add` and
+/// `float_minus` fold.
+pub fn je4_bin(b: &mut Bir, op: BinOp, left: NodeId, right: NodeId) -> NodeId {
+    if matches!(op, BinOp::Plus | BinOp::Minus)
+        && let Some(value) = folded_sum(b, op, left, right)
+    {
+        return value;
     }
     if let View::JLength { value } = b.view(left) {
         if p::int_of(b, right) == Some(0) {
@@ -1438,7 +1460,6 @@ fn integer_runtime_call(b: &mut Bir, modulo: bool, left: NodeId, right: NodeId) 
     let callee = p::node(b, View::JQualified { module, member }, 0);
     let info = b.js_info(crate::bir::JsPayload::Call(crate::js_ir::CallInfo {
         kind: crate::js_ir::CallKind::BuiltinRuntime,
-        arity: crate::js_ir::CallArity::Full,
         ..Default::default()
     }));
     p::node(
