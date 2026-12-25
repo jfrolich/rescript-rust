@@ -185,6 +185,25 @@ const PROGRAMS: &[(&str, bool)] = &[
     ),
     ("external a: int = \"?a\"", false),
     ("external a: int => int = \"#rescript-inline\"", false),
+    // The name before the attributes, whatever these say.
+    ("@send external a: int => int = \"#rescript-inline\"", false),
+    ("@module external a: int = \"#rescript-inline\"", false),
+    ("@get @set external a: int = \"#rescript-inline\"", false),
+    // An attribute that no external may have.
+    (
+        "@val @ocaml.deprecated(\"d\") external a: int => int = \"a\"",
+        false,
+    ),
+    // The rule of `%raise` is by the name, also with an attribute
+    // (compiler/ml/typecore.ml:2020): what it gives is generalized.
+    (
+        "@get external a: 'a => array<'b> = \"%raise\"\nlet r = a(1)\nlet b: array<int> = r\nlet c: array<string> = r",
+        true,
+    ),
+    (
+        "@get external a: 'a => array<'b> = \"a\"\nlet r = a(1)\nlet b: array<int> = r\nlet c: array<string> = r",
+        false,
+    ),
     // The name before the type.
     ("@val external a: int => int = \"1x\"", false),
     (
@@ -224,6 +243,33 @@ fn externals_have_the_verdict_of_ocaml() {
             Says::Refused(_) if !accepted => {}
             _ => panic!("{text}: {says:?}"),
         }
+    }
+}
+
+/// A deprecated external warns where it is used, also one with a relative path,
+/// which is a value to the items after it.
+#[test]
+fn a_deprecated_external_warns_at_its_uses() {
+    for path in ["m", "./m"] {
+        let text = format!(
+            "@deprecated(\"gone\") @module(\"{path}\") external a: int => int = \"a\"\nlet b = a(1)"
+        );
+        let mut side = NewSide::new();
+        let (arena, file) = resolved(&text, false);
+        let unit = file.unit(&arena);
+        let checked = side.worker.check_unit(&unit, &mut side.units).expect(&text);
+        let reports = checked.report(&unit).expect(&text);
+        let said: Vec<_> = reports
+            .iter()
+            .map(|report| {
+                let line = arena.to_location(LocIdx(report.loc)).loc_start.line;
+                (line, report.warning.number(), report.warning.message())
+            })
+            .collect();
+        let [(2, 3, message)] = &said[..] else {
+            panic!("{text}: {said:?}");
+        };
+        assert!(message.contains("gone"), "{message}");
     }
 }
 

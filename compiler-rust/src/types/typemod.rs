@@ -1290,7 +1290,7 @@ fn check_resolved_external(
         }
     };
     match &vd.pval_prim {
-        Some(PrimitiveRepr::PrimName(name)) if arena.get_string(*name) == INLINE_CONST_PRIM => {
+        Some(prim) if prim.has_reserved_name(arena) => {
             Err(TypeModError::ReservedInlinePrimitive { loc: vd.pval_loc })
         }
         Some(PrimitiveRepr::PrimFfi { warnings, .. }) => {
@@ -1311,10 +1311,6 @@ fn check_resolved_external(
         _ => Ok(()),
     }
 }
-
-/// `Ast_external_mk.inline_const_prim`: the primitive of an `@inline`
-/// constant's declaration.
-pub(crate) const INLINE_CONST_PRIM: &str = "#rescript-inline";
 
 fn decl_attrs_to_parser_attrs(
     arena: &ParseArena,

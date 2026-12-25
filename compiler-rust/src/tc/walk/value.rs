@@ -12,7 +12,6 @@ use super::super::unify::Checker;
 use super::{Scheme, UNUSED, Walker, rules};
 use crate::binary_ast::ppx::check_resolved_attributes;
 use crate::parser::ast::{PrimitiveRepr, ValueDescription};
-use crate::types::typemod::INLINE_CONST_PRIM;
 
 /// A row of `WalkState::arities` for an external with the scheme `ty`:
 /// `Ctype.get_arity` (compiler/ml/ctype.ml:4582-4585), shifted by one, and in
@@ -58,14 +57,14 @@ impl<'a> Walker<'a> {
         let mut external = None;
         match &value.pval_prim {
             None => {}
-            Some(PrimitiveRepr::PrimName(name)) => {
-                let name = arena.get_string(*name);
-                if name == INLINE_CONST_PRIM {
-                    return Err(Stop::Error);
-                }
-                external = Some((name, true));
+            Some(prim) if prim.has_reserved_name(arena) => return Err(Stop::Error),
+            Some(PrimitiveRepr::PrimName(name)) => external = Some((arena.get_string(*name), true)),
+            Some(PrimitiveRepr::PrimRefused { error, .. }) => {
+                let first = self.w.external.len();
+                self.w.external.extend_from_slice(error.warnings());
+                self.warn_external(first);
+                return Err(Stop::Error);
             }
-            Some(PrimitiveRepr::PrimRefused { .. }) => return Err(Stop::Error),
             Some(PrimitiveRepr::PrimInlineConst(_)) => external = Some(("", false)),
             Some(PrimitiveRepr::PrimFfi {
                 name,
@@ -77,12 +76,7 @@ impl<'a> Walker<'a> {
                     .external
                     .extend(warnings.iter().flat_map(|list| list.iter().cloned()));
                 let refused = check_resolved_attributes(value, arena, &mut self.w.external);
-                for at in first..self.w.external.len() {
-                    let said = &self.w.external[at];
-                    let (loc, number) = (said.loc.0, said.warning.number() as u32);
-                    let kind = WarningKind::External;
-                    self.annot.scopes.warn(kind, loc, at as u32, number);
-                }
+                self.warn_external(first);
                 if refused.is_some() {
                     return Err(Stop::Error);
                 }
@@ -127,5 +121,16 @@ impl<'a> Walker<'a> {
         self.w.exports.push(binder);
         self.set_environment();
         Ok(())
+    }
+
+    /// The rows of `WalkState::external` from `first` on are warnings, each where
+    /// the frontend found it. O(1) a row.
+    fn warn_external(&mut self, first: usize) {
+        for at in first..self.w.external.len() {
+            let said = &self.w.external[at];
+            let (loc, number) = (said.loc.0, said.warning.number() as u32);
+            let kind = WarningKind::External;
+            self.annot.scopes.warn(kind, loc, at as u32, number);
+        }
     }
 }
