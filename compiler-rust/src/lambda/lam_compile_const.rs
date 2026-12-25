@@ -5,7 +5,6 @@
 
 use super::js_exp_make::{
     poly_var_tag_access, poly_var_value_access, pure_indexed_block_item,
-    pure_record_field_item,
 };
 use super::lam_compile::{LambdaCompiler, pointer_info_comment_text};
 use crate::cmi::persistent_env::CmjExportConstant;
@@ -185,7 +184,7 @@ impl LambdaCompiler {
         target: Expr,
     ) -> Expr {
         let indexed = |j: &mut JsArena, field: &str, pos: Option<i32>| {
-            pure_indexed_block_item(j, target, idx)
+            pure_indexed_block_item(j, target, info.name(), idx)
                 .unwrap_or_else(|| E::static_index(target, field, pos, j))
         };
         match info {
@@ -206,7 +205,7 @@ impl LambdaCompiler {
             FieldDbgInfo::Record { name }
             | FieldDbgInfo::RecordInline { name }
             | FieldDbgInfo::RecordExtension { name } => {
-                pure_record_field_item(&mut self.j, target, name, idx).unwrap_or_else(|| {
+                pure_indexed_block_item(&mut self.j, target, Some(name), idx).unwrap_or_else(|| {
                     // OCaml `record_access` keeps the field position in
                     // `Static_index` so `js_pass_flatten_and_mark_dead` can
                     // substitute projections from materialized blocks
@@ -230,7 +229,7 @@ impl LambdaCompiler {
             // OCaml `variant_access` delegates to `record_access`, preserving
             // the position metadata (compiler/core/js_exp_make.ml:414-415).
             FieldDbgInfo::Variant => indexed(&mut self.j, &format!("_{}", idx), Some(idx)),
-            _ => pure_indexed_block_item(&self.j, target, idx).unwrap_or_else(|| {
+            _ => pure_indexed_block_item(&mut self.j, target, None, idx).unwrap_or_else(|| {
                 let index = E::int(idx, &mut self.j);
                 E::new(ExprKind::ArrayIndex(target, index), &mut self.j)
             }),
