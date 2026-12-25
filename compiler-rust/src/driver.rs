@@ -12995,6 +12995,130 @@ mod tests {
         }
     }
 
+    /// THREE_TREES 11.4, "forms where OCaml's program does not run": OCaml's
+    /// compiler stops on each of these, so no fixture can hold them.
+    #[test]
+    fn an_exception_with_no_written_field_is_its_constructor() {
+        let options = super::CompilerOptions { nopervasives: true, ..Default::default() };
+        let js = super::compile_source_to_js_with_options(
+            r#"
+exception E({p?: int, q?: bool})
+exception F({mutable p?: int})
+module M = { exception G({p?: int}) }
+type ext = ..
+type ext += H({p?: int})
+external raise: exn => 'a = "%raise"
+let e = E({})
+let g = M.G({})
+let h = H({})
+let thrown = () => raise(E({}))
+let read = () => switch E({}) { | E({?p}) => p | _ => Some(1) }
+let written = () => switch F({}) { | F(r) => { r.p = Some(2); r.p } | _ => None }
+"#,
+            "Exn.res",
+            &options,
+        )
+        .expect("compiles");
+        let text: String = js.split_whitespace().collect::<Vec<_>>().join(" ");
+        for expected in [
+            "let e = { RE_EXN_ID: E };",
+            "let g = { RE_EXN_ID: G };",
+            "let h = { RE_EXN_ID: H };",
+            "throw { RE_EXN_ID: E, Error: new Error() };",
+            ".p = 2;",
+        ] {
+            assert!(text.contains(expected), "{expected} in {js}");
+        }
+        assert!(!text.contains("throw undefined") && !text.contains("let e;"), "{js}");
+    }
+
+    /// CHECKER_DEPARTURES O-1: OCaml's compiler stops on both
+    /// (`Matching.comp_exit`), so no fixture can hold them.
+    #[test]
+    fn a_match_with_an_exit_and_no_target_is_compiled_as_partial() {
+        let js = |source: &str| {
+            let options = super::CompilerOptions {
+                nopervasives: true,
+                ..Default::default()
+            };
+            super::compile_source_to_js_with_options(source, "Exit.res", &options)
+                .expect("compiles")
+        };
+        // The check gave up: `#c(_)` without the key "k" matches no case, and
+        // the last case has a guard.
+        let gave_up = js(r#"
+type k3 = K3_0x | K3_1x | K3_2x
+type pv = [#a | #b | #c(int) | #d(bool)]
+let f = (d: dict<int>, y: (bool, k3), x: pv, n: bool) => switch (d, y, x) {
+  | (dict{"k": (1 | 5 | -1 | 2)}, ((true | false), (K3_0x | K3_1x | K3_2x)), (#c(_) | #d((true | false)))) => 0
+  | (dict{"k": _}, ((true | false), (K3_0x | K3_1x | K3_2x)), #c(_)) => 1
+  | (dict{"k": _}, ((true | false), (K3_0x | K3_1x | K3_2x)), #d((true | false))) => 2
+  | (dict{"l": 0, "k": _}, _, _) => 3
+  | (dict{"l": 5, "k": _}, ((true | false), _), (#c(_) | #a | #b)) => 4
+  | (_, ((true | false), (K3_0x | K3_1x | K3_2x)), (#a | #b)) => 5
+  | (_, ((true | false), (K3_0x | K3_1x | K3_2x)), #d((true | false))) if n => 6
+}
+"#);
+        assert!(gave_up.contains("return 6"), "{gave_up}");
+        assert!(gave_up.contains("Match_failure"), "{gave_up}");
+        // Every value has a case, and the check knows it. The match compiler
+        // does not, so it leaves a `Match_failure` that no value comes to.
+        let complete = js(r#"
+let f = (d: dict<bool>, x: [#x | #y(bool) | #z], n: bool) => switch (d, x) {
+  | (_, #y(true | false)) => 0
+  | (dict{"k": ?Some(_)}, (#x | #z)) if n => 1
+  | (dict{"k": ?None}, (#x | #z)) => 2
+  | (_, (#x | #z)) => 3
+  | (dict{"k": ?None}, #y(true | false)) => 4
+  | (dict{"k": ?Some(true | false)}, #y(true | false)) if n => 5
+}
+"#);
+        assert!(complete.contains("return 3"), "{complete}");
+    }
+
+    /// Such a match is compiled twice, and the matches in its actions and
+    /// guards are not compiled again with it: they are terms by then.
+    #[test]
+    fn nested_matches_with_an_exit_and_no_target_are_compiled_twice_each() {
+        use crate::raw_lambda::matching::COMPILES;
+        let compiles = |levels: u32| {
+            let mut inner = "n".to_string();
+            for level in 0..levels {
+                let (guard, action) = if level % 2 == 0 { ("n", inner.as_str()) } else { (inner.as_str(), "n") };
+                inner = format!(
+                    r#"switch (d, x) {{
+  | (_, #y(true | false)) => n
+  | (dict{{"k": ?Some(_)}}, (#x | #z)) if {guard} => {action}
+  | (dict{{"k": ?None}}, (#x | #z)) => n
+  | (_, (#x | #z)) => n
+  | (dict{{"k": ?None}}, #y(true | false)) => n
+  | (dict{{"k": ?Some(true | false)}}, #y(true | false)) if n => n
+}}"#
+                );
+            }
+            let source = format!("let f = (d: dict<bool>, x: [#x | #y(bool) | #z], n: bool) => {inner}");
+            let run = move || {
+                let options = super::CompilerOptions {
+                    nopervasives: true,
+                    ..Default::default()
+                };
+                super::compile_source_to_js_with_options(&source, "Exit.res", &options).expect("compiles");
+                COMPILES.get()
+            };
+            std::thread::Builder::new()
+                .stack_size(256 << 20)
+                .spawn(run)
+                .expect("a thread")
+                .join()
+                .expect("compiles")
+        };
+        // The parameters of `f` are matches too.
+        let without = compiles(0);
+        for levels in [1, 2, 10, 20] {
+            assert_eq!(compiles(levels) - without, 2 * levels, "{levels} levels");
+        }
+    }
+
     /// typecore.ml's `labels_missing`: a literal of a record whose labels
     /// are all optional misses none, and one with required labels still
     /// lists every required label it leaves out, in declaration order.

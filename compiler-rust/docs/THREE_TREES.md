@@ -9195,6 +9195,17 @@ compiler from the source shown; `ext` and `later` are externals.
    let x = Primitive_option.foo()
    let y = switch find() { | Some(v) => v | None => None }
    ```
+13. *An exception whose fields are all optional, with none of them written.*
+   OCaml finds the constructor through the first written label and has none
+   (`translcore.ml:1897`): it stops with `Invalid_argument("index out of
+   bounds")`. The compiler in use and the new side write the constructor alone,
+   `{ RE_EXN_ID: E }`, as OCaml writes `{ TAG: "V" }` for such a constructor of
+   a variant (`an_exception_with_no_written_field_is_its_constructor`).
+
+   ```rescript
+   exception E({p?: int, q?: bool})
+   let e = E({})
+   ```
 
 #### T6: accepted departures where OCaml's program runs
 
