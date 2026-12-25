@@ -518,7 +518,7 @@ impl JsStmt for Rows {
                 View::Var { var } => {
                     if want & flag::HAS_GLOBAL != 0
                         && a.vars.flags(var).contains(crate::bir::VarFlags::JS_GLOBAL)
-                        && visit(Below::Global(var))
+                        && visit(Below::Global(var, a.site_of(node.0)))
                     {
                         a.qualify_global(node);
                     }
