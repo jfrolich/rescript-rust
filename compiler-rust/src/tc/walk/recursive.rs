@@ -358,14 +358,16 @@ impl<'a> Walker<'a> {
         let found = self
             .annot
             .find_type(self.annot.arena.get_longident(path), loc);
+        // Of a path there can be two, for the module and for the type.
         let warnings = &mut self.annot.scopes.warnings;
-        if warnings
-            .last()
-            .is_some_and(|last| last.kind == WarningKind::Deprecated)
-            && warnings.len() > reported
-        {
-            warnings.pop();
+        let mut kept = reported;
+        for at in reported..warnings.len() {
+            if warnings[at].kind != WarningKind::Deprecated {
+                warnings[kept] = warnings[at];
+                kept += 1;
+            }
         }
+        warnings.truncate(kept);
         match found {
             Ok((_, type_index)) => Ok(Some(type_index)),
             Err(Stop::Error) => {
