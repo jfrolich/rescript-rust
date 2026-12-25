@@ -16710,7 +16710,8 @@ skeleton 360 (100), the unification 1,700 (200), the rest 170. The first use in 
 translates its type. A constructor `Ok`, `Error`, `Some` or `Object` costs 3,220 (600). A field has 13.2 obligations of a
 value, 5.3 of such a constructor, 6.0 of a label and 1.9 of a type, and costs 81,000 to 91,000: 62% to 70% of the check
 of these units. Of 17,141 obligations of a value 5,368 are distinct pairs of a value and a skeleton in their unit. The
-repeats are at most 25% of these checks, by arithmetic; no saving is measured.
+repeats are at most 25% of these checks, by arithmetic. A repeat cannot skip its unification: in none of them have
+both the value and the skeleton no variable (10.22, "Repeated obligations"). What is left to save is the lookup.
 
 **Tests.** Those of 6.10, with these changes: at most 3 steps an obligation beside the walk's own lookups, and 2 a
 skeleton node, at 1,000 and 10,000, also for one skeleton 10,000 deep; a failing last obligation costs one reset and
