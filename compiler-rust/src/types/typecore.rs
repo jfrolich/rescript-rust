@@ -2680,12 +2680,19 @@ pub(crate) fn transl_type_fixed(
 /// force closure (typetexp.ml:682-688). `forces` is in registration order;
 /// OCaml prepends each entry (and each pattern's closure to `pattern_force`),
 /// so they run last-registered first.
+///
+/// `env` is the environment the types were translated in.
 pub(crate) fn run_globalize_forces(
     tctx: &mut TypeCheckContext<'_>,
+    env: &Env,
     forces: Vec<GlobalizeForce>,
 ) -> TypeCoreResult<()> {
     for (loc, t1, t2) in forces.into_iter().rev() {
-        if let Err(err) = crate::types::unify(tctx.type_ctx, &mut tctx.unify_state, t1, t2) {
+        let ctx = tctx.type_ctx;
+        let unified = tctx
+            .unify_state
+            .in_env(env, |state| crate::types::unify(ctx, state, t1, t2));
+        if let Err(err) = unified {
             let trace = match err {
                 TypeError::Unify(trace) => trace,
                 _ => vec![(t1, t2)],
@@ -2791,7 +2798,7 @@ fn transl_type_with_options(
 ) -> TypeCoreResult<(crate::types::typedtree::TypedCoreType, TypeExprRef)> {
     let (typed, ty, forces) =
         transl_type_globalized(tctx, env, styp, globalize, fixed_type_variables)?;
-    run_globalize_forces(tctx, forces)?;
+    run_globalize_forces(tctx, env, forces)?;
     // typetexp.ml:736-741: `make_fixed_univars` after the force.
     if tctx.universalized {
         make_fixed_univars(tctx.type_ctx, ty);
@@ -2848,7 +2855,10 @@ fn transl_type_globalized(
                 //   the returned force.
                 let lowered_ty = ctx.new_global_var(None);
                 let snapshot = ctx.snapshot_type_state();
-                if crate::types::unify(ctx, &mut tctx.unify_state, lowered_ty, used_ty).is_err() {
+                let unified = tctx.unify_state.in_env(env, |state| {
+                    crate::types::unify(ctx, state, lowered_ty, used_ty)
+                });
+                if unified.is_err() {
                     ctx.restore_type_state(snapshot);
                     continue;
                 }
@@ -3356,11 +3366,13 @@ fn transl_type_aux(
             for ((param_ty, arg_ty), arg) in
                 params.iter().zip(arg_refs.iter()).zip(parsed_args.iter())
             {
-                let result = if use_unify_var {
-                    crate::types::ctype::unify_var(ctx, &mut tctx.unify_state, *param_ty, *arg_ty)
-                } else {
-                    crate::types::unify(ctx, &mut tctx.unify_state, *param_ty, *arg_ty)
-                };
+                let result = tctx.unify_state.in_env(env, |state| {
+                    if use_unify_var {
+                        crate::types::ctype::unify_var(ctx, state, *param_ty, *arg_ty)
+                    } else {
+                        crate::types::unify(ctx, state, *param_ty, *arg_ty)
+                    }
+                });
                 if let Err(err) = result {
                     let trace = match err {
                         TypeError::Unify(trace) => trace
@@ -3423,7 +3435,10 @@ fn transl_type_aux(
 
             let (inner_ctyp, alias_ty) = if let Some(univar_ty) = existing_univar {
                 let (inner_ctyp, inner_ty) = transl_type_inner(tctx, env, inner)?;
-                crate::types::ctype::unify_var(ctx, &mut tctx.unify_state, univar_ty, inner_ty)
+                tctx.unify_state
+                    .in_env(env, |state| {
+                        crate::types::ctype::unify_var(ctx, state, univar_ty, inner_ty)
+                    })
                     .map_err(|err| TypeCoreError::AliasTypeMismatch {
                         loc,
                         trace: alias_type_mismatch_trace(err, inner_ty, univar_ty),
@@ -3432,7 +3447,10 @@ fn transl_type_aux(
             } else if let Some(existing_alias) = existing_alias {
                 let alias_ty = crate::types::ctype::instance_in(ctx, env, existing_alias);
                 let (inner_ctyp, inner_ty) = transl_type_inner(tctx, env, inner)?;
-                crate::types::ctype::unify_var(ctx, &mut tctx.unify_state, alias_ty, inner_ty)
+                tctx.unify_state
+                    .in_env(env, |state| {
+                        crate::types::ctype::unify_var(ctx, state, alias_ty, inner_ty)
+                    })
                     .map_err(|err| TypeCoreError::AliasTypeMismatch {
                         loc,
                         trace: alias_type_mismatch_trace(err, inner_ty, alias_ty),
@@ -3449,7 +3467,10 @@ fn transl_type_aux(
                 // itself is decided by `unify_var`'s occurs check, which stops
                 // at objects and variant rows and retries a constructor after
                 // expanding it (compiler/ml/ctype.ml:1384-1408).
-                crate::types::ctype::unify_var(ctx, &mut tctx.unify_state, alias_ty, inner_ty)
+                tctx.unify_state
+                    .in_env(env, |state| {
+                        crate::types::ctype::unify_var(ctx, state, alias_ty, inner_ty)
+                    })
                     .map_err(|err| TypeCoreError::AliasTypeMismatch {
                         loc,
                         trace: alias_type_mismatch_trace(err, inner_ty, alias_ty),
@@ -3572,7 +3593,10 @@ fn transl_type_aux(
                 vars: ctx.new_type_list(&ty_list),
             });
             let scope_var = ctx.new_var(None);
-            crate::types::ctype::unify_var(ctx, &mut tctx.unify_state, scope_var, poly_ty)
+            tctx.unify_state
+                .in_env(env, |state| {
+                    crate::types::ctype::unify_var(ctx, state, scope_var, poly_ty)
+                })
                 .map_err(|_| TypeCoreError::PatternTypeClash {
                     loc: Some(loc),
                     trace: vec![(scope_var, poly_ty)],
@@ -3868,6 +3892,7 @@ fn transl_type_aux(
 
             fn add_row_field(
                 tctx: &mut TypeCheckContext<'_>,
+                env: &Env,
                 loc: LocIdx,
                 row_field_map: &mut HashMap<
                     crate::types::asttypes::Label,
@@ -3893,13 +3918,15 @@ fn transl_type_aux(
                         row_fixed: false,
                         row_name: None,
                     });
-                    crate::types::unify(ctx, &mut tctx.unify_state, actual, expected).map_err(
-                        |_| TypeCoreError::ConstructorMismatch {
+                    tctx.unify_state
+                        .in_env(env, |state| {
+                            crate::types::unify(ctx, state, actual, expected)
+                        })
+                        .map_err(|_| TypeCoreError::ConstructorMismatch {
                             loc,
                             actual,
                             expected,
-                        },
-                    )?;
+                        })?;
                 } else {
                     row_field_insertions.push(label.clone());
                     row_field_map.insert(label, field);
@@ -3976,6 +4003,7 @@ fn transl_type_aux(
                         };
                         add_row_field(
                             tctx,
+                            env,
                             loc,
                             &mut row_field_map,
                             &mut row_field_insertions,
@@ -4079,6 +4107,7 @@ fn transl_type_aux(
                             };
                             add_row_field(
                                 tctx,
+                                env,
                                 inherit_ct.ptyp_loc,
                                 &mut row_field_map,
                                 &mut row_field_insertions,
@@ -7488,7 +7517,9 @@ fn type_record_pat_rest(
         let mut args_out = Vec::with_capacity(n_args);
         for sty_idx in &rest_type_args_syntax {
             let sty = tctx.arena.get_core_type(*sty_idx).clone();
-            let (_ctyp, cty_ty, force) = transl_type_delayed(tctx, env, &sty, true)?;
+            let refined = pattern_env(tctx, env);
+            let annotation_env = refined.as_ref().unwrap_or(env);
+            let (_ctyp, cty_ty, force) = transl_type_delayed(tctx, annotation_env, &sty, true)?;
             // OCaml appends the returned force to `pattern_force`
             // (typecore_record_rest.ml:69-70); the Rust PatternState drains
             // deferred forces after binder allocation.
@@ -7731,13 +7762,16 @@ fn type_pattern_constraint(
     // begin_def; transl_simple_type_delayed; end_def; generalize_structure;
     // then use two independent instances (constraint ty and inner-pattern ty).
     ctx.begin_def();
-    let (typed_ctype, ctype_ty, force) = transl_type_delayed(tctx, env, core_type, true)?;
+    let refined = pattern_env(tctx, env);
+    let annotation_env = refined.as_ref().unwrap_or(env);
+    let (typed_ctype, ctype_ty, force) =
+        transl_type_delayed(tctx, annotation_env, core_type, true)?;
     ctx.end_def();
     let var_level = ctx.current_level();
     crate::types::generalize_structure(ctx, var_level, ctype_ty);
 
-    let constraint_ty = crate::types::ctype::instance_in(ctx, env, ctype_ty);
-    let inner_expected_ty = crate::types::ctype::instance_in(ctx, env, ctype_ty);
+    let constraint_ty = crate::types::ctype::instance_in(ctx, annotation_env, ctype_ty);
+    let inner_expected_ty = crate::types::ctype::instance_in(ctx, annotation_env, ctype_ty);
 
     unify_pattern_types(tctx, loc, constraint_ty, expected_ty)?;
 
@@ -7825,7 +7859,10 @@ fn type_pattern_constraint_poly_var(
     let lloc = inner_pat.ppat_loc;
 
     // OCaml: let cty, force = Typetexp.transl_simple_type_delayed !env sty in
-    let (typed_ctype, ctype_ty, force) = transl_type_delayed(tctx, env, core_type, true)?;
+    let refined = pattern_env(tctx, env);
+    let annotation_env = refined.as_ref().unwrap_or(env);
+    let (typed_ctype, ctype_ty, force) =
+        transl_type_delayed(tctx, annotation_env, core_type, true)?;
 
     // OCaml: unify_pat_types lloc !env ty expected_ty
     unify_pattern_types(tctx, lloc, ctype_ty, expected_ty)?;
@@ -11906,7 +11943,7 @@ fn type_match_cases<'a>(
             }
         }
         // OCaml typecore.ml:4422-4423: "Contaminating" unifications start here.
-        run_globalize_forces(tctx, std::mem::take(&mut pattern_forces))?;
+        run_globalize_forces(tctx, env, std::mem::take(&mut pattern_forces))?;
 
         if propagate || erase_either {
             let propagated_ty = crate::types::ctype::instance_in(ctx, env, ty_arg);
@@ -13604,7 +13641,7 @@ fn type_function_nary(
                 finalize_variant_in_pattern(tctx, env, &typed, false);
             }
             // typecore.ml:4043: `List.iter (fun f -> f ()) !pattern_force`.
-            run_globalize_forces(tctx, state.take_globalize_forces())?;
+            run_globalize_forces(tctx, &body_env, state.take_globalize_forces())?;
             if propagate || erase_either {
                 tctx.set_unify_env(&body_env);
                 let parameter_instance = crate::types::ctype::instance_in(ctx, env, ty_arg_c);
@@ -20951,7 +20988,7 @@ fn type_let_bindings(
             }
         }
         // typecore.ml:4569: `List.iter (fun f -> f ()) force`.
-        run_globalize_forces(tctx, state.take_globalize_forces())?;
+        run_globalize_forces(tctx, env, state.take_globalize_forces())?;
 
         // typecore.ml:4572-4632: the unused-binding detection. Uses of a
         // bound identifier call its callback; within a recursive group they

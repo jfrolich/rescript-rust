@@ -2091,6 +2091,21 @@ fn transform_react_component_external(
     ])
 }
 
+/// The type of the field of `nt` in a props record (jsx_v4.ml:178-191): the
+/// parameter named after the label, at no place, and for `key`, which is no
+/// parameter of the record, the type as written. O(1), and a copy of the
+/// written type's node for `key`.
+fn props_field_type(arena: &mut ParseArena, nt: &NamedType) -> CoreType {
+    if nt.label == "key" {
+        return nt.interior_type.clone();
+    }
+    CoreType {
+        ptyp_desc: CoreTypeDesc::Ptyp_var(arena.intern(&safe_type_from_value(&nt.label))),
+        ptyp_loc: empty_loc(),
+        ptyp_attributes: Attributes::new(),
+    }
+}
+
 /// Create props record type with @live attribute (for externals)
 fn make_props_record_type_with_live(
     arena: &mut ParseArena,
@@ -2103,12 +2118,7 @@ fn make_props_record_type_with_live(
     let label_decls: Vec<LabelDeclaration> = named_types
         .iter()
         .map(|nt| {
-            // OCaml uses ghost location for the Ptyp_var inside label declarations
-            let type_var = CoreType {
-                ptyp_desc: CoreTypeDesc::Ptyp_var(arena.intern(&safe_type_from_value(&nt.label))),
-                ptyp_loc: empty_loc(),
-                ptyp_attributes: Attributes::new(),
-            };
+            let field_type = props_field_type(arena, nt);
 
             // Key prop is always optional in type declaration (OCaml: if label = "key" then ~optional:true)
             let is_optional = if nt.label == "key" {
@@ -2118,7 +2128,7 @@ fn make_props_record_type_with_live(
             };
 
             let label_idx = arena.push_interned_string(&nt.label);
-            let typ_idx = arena.push_core_type(type_var);
+            let typ_idx = arena.push_core_type(field_type);
             crate::ast_helper_type::field(
                 arena,
                 nt.loc,
@@ -3304,12 +3314,7 @@ fn make_props_record_type(
     let label_decls: Vec<LabelDeclaration> = named_types
         .iter()
         .map(|nt| {
-            // OCaml uses ghost location for the Ptyp_var inside label declarations
-            let type_var = CoreType {
-                ptyp_desc: CoreTypeDesc::Ptyp_var(arena.intern(&safe_type_from_value(&nt.label))),
-                ptyp_loc: empty_loc(),
-                ptyp_attributes: Attributes::new(),
-            };
+            let field_type = props_field_type(arena, nt);
 
             // Key prop is always optional in type declaration (OCaml: if label = "key" then ~optional:true)
             // For forwardRef, ref is also always optional
@@ -3320,7 +3325,7 @@ fn make_props_record_type(
             };
 
             let label_str_idx = arena.push_interned_string(&nt.label);
-            let typ_idx = arena.push_core_type(type_var);
+            let typ_idx = arena.push_core_type(field_type);
             crate::ast_helper_type::field(
                 arena,
                 nt.loc,
@@ -3395,12 +3400,7 @@ fn make_props_record_type_sig(
     let label_decls: Vec<LabelDeclaration> = named_types
         .iter()
         .map(|nt| {
-            // OCaml uses ghost location for the Ptyp_var inside label declarations
-            let type_var = CoreType {
-                ptyp_desc: CoreTypeDesc::Ptyp_var(arena.intern(&safe_type_from_value(&nt.label))),
-                ptyp_loc: empty_loc(),
-                ptyp_attributes: Attributes::new(),
-            };
+            let field_type = props_field_type(arena, nt);
 
             // Key prop is always optional in type declaration (OCaml: if label = "key" then ~optional:true)
             let is_optional = if nt.label == "key" {
@@ -3410,7 +3410,7 @@ fn make_props_record_type_sig(
             };
 
             let label_str_idx = arena.push_interned_string(&nt.label);
-            let typ_idx = arena.push_core_type(type_var);
+            let typ_idx = arena.push_core_type(field_type);
             crate::ast_helper_type::field(
                 arena,
                 nt.loc,

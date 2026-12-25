@@ -31,7 +31,6 @@ fn generated_signs_agree_with_todays_checker() {
             accepted: 1294,
             refused: 1148,
             refused_later: 0,
-            tied: 0,
             shared: 0,
             spelled: 0,
             declined: 58,
@@ -52,7 +51,6 @@ fn generated_rounds_agree_with_todays_checker() {
             accepted: 1917,
             refused: 583,
             refused_later: 0,
-            tied: 0,
             shared: 0,
             spelled: 0,
             declined: 0,
@@ -525,7 +523,7 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
 
 #[test]
 fn fixed_programs_have_ocamls_answers() {
-    answers(PROGRAMS, &[]);
+    answers(PROGRAMS);
 }
 
 /// `Builtin_attributes.immediate` reads the name only: a payload, a second one

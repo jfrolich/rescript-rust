@@ -4082,15 +4082,22 @@ impl TypeContext {
     /// first `Mcons` entry for which `select(private_flag, path, abbrev,
     /// expansion)` yields a type.
     ///
-    /// The walk gives up after 128 cells; OCaml's `find_expans`/`find_repr`
-    /// (ctype.ml) recurse without a bound.
+    /// Cost: one step per cell before the entry found, all cells for a miss,
+    /// as OCaml's `find_expans` and `find_repr` (btype.ml:612-618,
+    /// ctype.ml:720-724). A chain has a cell for each expansion memorized since
+    /// it was last cleared, so `n` nullary abbreviations of one group expanded
+    /// after each other cost up to `n * n / 2` steps, in OCaml too. A walk that
+    /// stops early misses a memorized expansion, and a recursive group is then
+    /// expanded without end.
     fn scan_abbrev_chain(
         &self,
         memo: AbbrevMemoRef,
         select: impl Fn(PrivateFlag, &Path, TypeExprRef, TypeExprRef) -> Option<TypeExprRef>,
     ) -> Option<TypeExprRef> {
         let mut current = memo;
-        for _ in 0..128 {
+        loop {
+            #[cfg(test)]
+            crate::tc::steps::tick();
             let step = self.with_abbrev(current, |node| match node {
                 AbbrevMemo::Mnil => Err(None),
                 AbbrevMemo::Mcons {
@@ -4110,7 +4117,6 @@ impl TypeContext {
                 Err(found) => return found,
             }
         }
-        None
     }
 
     /// Find a cached expansion for `(priv,path)` in an abbreviation memo chain.
