@@ -33,7 +33,6 @@ use crate::js_ir::arena::FieldPos;
 use crate::js_ir::op::{BigIntLit, BinOp, FloatLit, LengthObject, Number};
 use crate::lambda::LamLoc;
 use oxc_ast::ast::{AssignmentTarget, Expression};
-use oxc_span::{GetSpan, GetSpanMut, Span};
 
 /// What a variable of the builder is. 8 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,9 +115,6 @@ pub(crate) struct Oxc<'a> {
     /// The open lists of [`JsStmt::declarations`]; empty between calls and
     /// kept.
     pub(super) lists: Vec<(List, u32)>,
-    /// The locations given so far: a node's span starts at the index of its
-    /// location plus one. The seal makes them the spans of the source map.
-    pub(super) locations: Vec<LamLoc>,
     /// What a walk found; empty between calls and kept.
     found: Vec<Reference>,
     /// The names of the cached bounds of range loops ([`JsStmt::keep_finish`]).
@@ -345,16 +341,9 @@ impl<'a> Oxc<'a> {
             options: None,
             fresh: Vec::new(),
             lists: Vec::new(),
-            locations: Vec::new(),
             found: Vec::new(),
             finishes: Vec::new(),
         }
-    }
-    /// The span that stands for `loc`: one more location. O(1).
-    pub(super) fn at(&mut self, loc: LamLoc) -> Span {
-        self.locations.push(loc);
-        let at = self.locations.len() as u32;
-        Span::new(at, at)
     }
     /// The id and the row of an operand read where it is; no id for one the
     /// print form leaves out. O(1).
@@ -381,16 +370,6 @@ impl<'a> Oxc<'a> {
             (Operand::Written(AssignmentTarget::ComputedMemberExpression(node)), 0) => Operand::Node(&node.object),
             (Operand::Written(AssignmentTarget::ComputedMemberExpression(node)), 1) => Operand::Node(&node.expression),
             _ => panic!("operand {index} of a leaf"),
-        }
-    }
-    /// The span that holds the location of an operand: a parenthesized
-    /// expression has its value's ([`Builder::locate`]). O(1).
-    fn span(r: Operand<'_, 'a>) -> Span {
-        match r {
-            Operand::Node(expr) => expr.without_parentheses().span(),
-            Operand::Written(target) => target.span(),
-            Operand::Item { span, .. } => Span::new(span, span),
-            Operand::Block(_) | Operand::Undefined { .. } => Span::default(),
         }
     }
     /// The flags of a variable as [`Builder::reference`] takes them. O(1), and
@@ -458,7 +437,7 @@ impl<'a> Oxc<'a> {
         let row = self.b.row(leaf);
         if row.kind == Kind::Raw {
             let mut copy = self.raw(a, StrId(self.b.raw_id(row)), row.aux == 1);
-            *copy.expr.span_mut() = leaf.span();
+            self.b.keep_position(leaf, &mut copy);
             return copy;
         }
         let site = self.leaf_site(a, row);
@@ -607,11 +586,11 @@ impl<'a> Js for Oxc<'a> {
     }
     /// Cost: O(1).
     fn located(&self, _: &Pools, r: Operand<'_, 'a>) -> bool {
-        Self::span(r).start != 0
+        self.b.position_at(r).is_some()
     }
     /// Cost: O(1).
     fn location(&self, _: &Pools, r: Operand<'_, 'a>) -> Option<LamLoc> {
-        Self::span(r).start.checked_sub(1).map(|at| self.locations[at as usize])
+        self.b.position_at(r)
     }
     /// Cost: one step per read of a member in the chain, and the length of the
     /// name of a JavaScript global.
@@ -894,7 +873,7 @@ impl<'a> Js for Oxc<'a> {
     /// Cost: that of the constructor of the kind again: one step per operand
     /// since `mark`.
     fn refill(&mut self, a: &mut Pools, e: J<'a>, mark: Mark) -> J<'a> {
-        let (row, span) = (e.row, e.expr.span());
+        let (row, loc) = (e.row, self.b.position(&e.expr));
         Self::unwrapped(a, row);
         let mut again = match row.kind {
             Kind::Optional => {
@@ -911,7 +890,9 @@ impl<'a> Js for Oxc<'a> {
             kind => panic!("refill of a {kind:?}"),
         };
         assert_eq!(self.b.mark().0, mark.0, "as many operands as were taken");
-        *again.expr.span_mut() = span;
+        if let Some(loc) = loc {
+            self.b.locate(&mut again, loc);
+        }
         again
     }
     /// Cost: that of `Builder::copy`.
@@ -938,7 +919,7 @@ impl<'a> Js for Oxc<'a> {
     /// Cost: O(1), and the length of a text.
     fn copy_leaf(&mut self, a: &mut Pools, r: Operand<'_, 'a>) -> J<'a> {
         let mut copy = self.copy_operand_at(a, r);
-        *copy.expr.span_mut() = Span::default();
+        self.b.locate(&mut copy, LamLoc::NONE);
         copy
     }
     /// Cost: O(1), and the length of a text; of a block O(log of the elements
@@ -1001,10 +982,9 @@ impl<'a> Js for Oxc<'a> {
     fn assume_strict(&mut self, _: &mut Pools, e: &mut J<'a>) {
         self.b.assume(e, flag::STRICT);
     }
-    /// Cost: O(1): one push of a location.
+    /// Cost: O(1).
     fn locate(&mut self, _: &mut Pools, e: &mut J<'a>, loc: LamLoc) {
-        let span = self.at(loc);
-        self.b.locate(e, span);
+        self.b.locate(e, loc);
     }
     /// The one comment that prints is the annotation of a call that is pure;
     /// that of a number tells it from its value.
@@ -1018,9 +998,8 @@ impl<'a> Js for Oxc<'a> {
     }
     /// Cost: O(1).
     fn copy_cold(&mut self, _: &mut Pools, from: Operand<'_, 'a>, to: &mut J<'a>) {
-        let span = Self::span(from);
-        if span.start != 0 {
-            self.b.locate(to, span);
+        if let Some(loc) = self.b.position_at(from) {
+            self.b.locate(to, loc);
         }
         // A copied leaf has its comment (`Builder::copy_leaf`), and no caller
         // gives a node the comment of a number it is no copy of.
@@ -1157,9 +1136,11 @@ impl<'a> Oxc<'a> {
     /// [`Js::copy_operand`] of a leaf where it is.
     /// Cost: O(1), and the length of a text.
     fn copy_operand_at(&mut self, a: &mut Pools, r: Operand<'_, 'a>) -> J<'a> {
-        if let Operand::Item { id, span } = r {
+        if let Operand::Item { id, loc } = r {
             let mut copy = self.leaf_of(a, id);
-            *copy.expr.span_mut() = Span::new(span, span);
+            if let Some(loc) = loc {
+                self.b.locate(&mut copy, loc);
+            }
             return copy;
         }
         match self.whole(r) {

@@ -175,7 +175,7 @@ fn mapped(code: &str, map: &str) -> Result<(Vec<Mapped>, Vec<String>), String> {
 
 /// Two positions of the printer in use that are one in our text.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Joined {
+pub(crate) struct Joined {
     /// The outer one, which stays.
     pub kept: Mapped,
     /// One inside of it, which is lost.
@@ -184,7 +184,7 @@ pub(super) struct Joined {
 
 /// What [`compare`] finds in one file.
 #[derive(Debug, Default)]
-pub(super) struct Comparison {
+pub(crate) struct Comparison {
     /// The mappings of the printer in use.
     pub mappings: usize,
     /// Those of them that are lost by the one accepted difference.
@@ -203,7 +203,7 @@ impl Joined {
 /// The one comparison of two outputs of one file, each its text and its map:
 /// that of the printer in use (or of the OCaml compiler) and ours. `Err` when
 /// neither text is JavaScript.
-pub(super) fn compare(legacy: [&str; 2], ours: [&str; 2]) -> Result<Comparison, String> {
+pub(crate) fn compare(legacy: [&str; 2], ours: [&str; 2]) -> Result<Comparison, String> {
     let ((legacy, tokens), (ours, our_tokens)) =
         match (mapped(legacy[0], legacy[1]), mapped(ours[0], ours[1])) {
             (Ok(legacy), Ok(ours)) => (legacy, ours),

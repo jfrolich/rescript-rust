@@ -942,7 +942,6 @@ impl<'a> Builder<'a> {
     }
 
     /// The position of `statement`. O(1).
-    #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
     pub fn position_of(&self, statement: &S<'a>) -> Option<LamLoc> {
         held(statement.stmt.span())
     }
@@ -951,7 +950,6 @@ impl<'a> Builder<'a> {
     /// replaces a parameter stands at the reference it replaces, a constant
     /// where it was written (js_pass_tailcall_inline.ml, `substitute_arguments`).
     /// O(1).
-    #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
     pub fn keep_position(&mut self, from: &Expression<'a>, to: &mut J<'a>) {
         if let Some(loc) = self.position(from) {
             self.locate(to, loc);
