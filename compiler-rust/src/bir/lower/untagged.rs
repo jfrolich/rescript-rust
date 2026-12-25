@@ -33,8 +33,8 @@ struct Action {
     source: NodeId,
     depth: u32,
     uses: u32,
-    /// One of the uses is the default.
-    defaults: bool,
+    /// How many of the uses are the default.
+    defaults: u32,
 }
 #[derive(Clone, Copy)]
 struct Output {
@@ -542,13 +542,13 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                                 source: sources[arm as usize],
                                 depth,
                                 uses: 1,
-                                defaults: shared,
+                                defaults: u32::from(shared),
                             });
                             program.push(Op::Run(*slot, shared));
                         } else {
                             let action = &mut actions[action_start + *slot as usize];
                             action.uses += 1;
-                            action.defaults |= shared;
+                            action.defaults += u32::from(shared);
                             program.push(Op::Cached(*slot, shared));
                         }
                     }
@@ -770,16 +770,16 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     }
 
     /// V: untagged_fallback_block, generalized to all shared plan actions.
-    /// O(output size) for repeated occurrences; the last takes the original. The
-    /// names of the original are those of the default, `shared`, when the action
-    /// stands as the default somewhere: the last then takes it only if it is one,
+    /// O(output size) for repeated occurrences; the last takes the original. Where
+    /// the action stands as the default, `shared`, more than once, the names of the
+    /// original are those of the default: the last then takes it only if it is one,
     /// else a copy as the others do, and the original is released.
     fn emit_cached_action(&mut self, p: &mut Plan<B::S, B::E>, action: u32, shared: bool) {
         let i = action as usize;
-        let defaults = self.untagged_storage.actions.get(&p.actions, i).defaults;
+        let named = self.untagged_storage.actions.get(&p.actions, i).defaults > 1;
         self.untagged_storage.states.get_mut(&p.states, i).remaining -= 1;
         let last = self.untagged_storage.states.get_ref(&p.states, i).remaining == 0;
-        let copied = (!last || defaults && !shared).then(|| self.copy_dispatch_output(p, i, shared));
+        let copied = (!last || named && !shared).then(|| self.copy_dispatch_output(p, i, named && shared));
         let original = if last { self.untagged_storage.states.get_mut(&p.states, i).cached.take() } else { None };
         let root = match (copied, original) {
             (Some(copied), original) => {

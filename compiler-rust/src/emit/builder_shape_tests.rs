@@ -1615,7 +1615,7 @@ fn of_the_globals_of_a_form_only_the_one_that_is_shadowed_is_qualified() {
             let mut met = Vec::new();
             b.below(&statement, flag::HAS_GLOBAL, |below| {
                 met.push(below);
-                matches!(below, Below::Global(var, _) if var == 100 + shadowed)
+                below == Below::Global(100 + shadowed, 0)
             });
             assert_eq!(met, (0..count).map(|at| Below::Global(100 + at, 0)).collect::<Vec<_>>(), "{name}: in order");
             let mark = b.stage_mark();
