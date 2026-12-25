@@ -1078,12 +1078,7 @@ fn a_variable_may_say_that_it_is_unused() {
         .worker
         .walk(&unit_of(&arena, &structure), &mut side.units);
     assert_eq!(answer, Ok(()));
-    let scopes = &mut side.worker.scopes;
-    for entry in scopes.armed.clone() {
-        if entry & (ARMED_OPEN | ARMED_MATCH) == 0 {
-            scopes.finish_entry(entry);
-        }
-    }
+    let scopes = &side.worker.scopes;
     let unused = scopes
         .warnings
         .iter()
@@ -1092,9 +1087,7 @@ fn a_variable_may_say_that_it_is_unused() {
             scopes
                 .names
                 .text(Key(scopes.binders.key[row.a as usize]).name())
-        })
-        // What the unit exports is used by that, which its end marks (R5b-5).
-        .filter(|&name| name != "f");
+        });
     assert_eq!(unused.collect::<Vec<_>>(), ["b", "d", "g"]);
 }
 
@@ -1302,7 +1295,8 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("| A{at}(y) => y"), " ")
             )
         },
-        103,
+        // 3 of them the end of the unit: the constructor bound, marked and asked.
+        100 + 3,
     );
     linear(
         "n cases of another unit's type",
@@ -1362,7 +1356,8 @@ fn what_is_written_is_linear() {
                 "\n",
             )
         },
-        112,
+        // 7 of them the end of the unit.
+        110 + 7,
     );
     linear(
         "a pattern n deep",

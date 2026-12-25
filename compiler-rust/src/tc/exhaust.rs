@@ -111,35 +111,33 @@ pub fn check_unused(w: &mut Walker<'_>, ty: Ty, cases: Range<u32>) -> Result<(),
     })
 }
 
-/// The matches and the arguments of `ignore` that wait for the end of the unit, in
-/// the order they were armed
-/// (`force_delayed_checks`, compiler/ml/delayed_checks.ml:8).
+/// What waits for the end of the unit, in the order it was armed
+/// (`force_delayed_checks`, compiler/ml/delayed_checks.ml:8): the matches, the
+/// arguments of `ignore`, and the binders and opens nobody used. Each is asked under
+/// the set of warnings it was armed in. What the unit exports is marked before
+/// (`Scopes::mark_exported`).
 ///
-/// The unused binders and opens of `Scopes::armed` have their places between
-/// them, and are not told yet: what a unit exports is not marked as used. Who
-/// builds that (R6f) goes over `armed` here instead, with
-/// `Scopes::finish_entry` for the others.
-///
-/// Nothing without one of them, else 1 step an entry of `Scopes::armed`, and
-/// [`check_unused`] of a match.
+/// 1 step an entry, and [`check_unused`] of a match.
 pub fn check_delayed(w: &mut Walker<'_>) -> Result<(), Stop> {
-    if w.w.delayed.is_empty() && w.w.ignored.is_empty() {
-        return Ok(());
-    }
+    let mut run = 0;
     for at in 0..w.annot.scopes.armed.len() {
-        #[cfg(test)]
-        super::steps::tick();
-        let entry = w.annot.scopes.armed[at];
-        if entry & ARMED_OPEN != 0 {
+        let scopes = &mut *w.annot.scopes;
+        scopes.warning_sets.enter_armed(at as u32, &mut run);
+        let entry = scopes.armed[at];
+        if entry & ARMED_OPEN != 0 || entry & (ARMED_MATCH | ARMED_IGNORED) == 0 {
+            scopes.finish_entry(entry);
             continue;
         }
+        #[cfg(test)]
+        super::steps::tick();
         if entry & ARMED_MATCH != 0 {
             let row = w.w.delayed[(entry & !ARMED_MATCH) as usize];
             check_unused(w, row.ty, row.first..row.first + row.len)?;
-        } else if entry & ARMED_IGNORED != 0 {
+        } else {
             w.check_ignored(entry & !ARMED_IGNORED);
         }
     }
+    w.annot.scopes.warning_sets.current = 0;
     Ok(())
 }
 
