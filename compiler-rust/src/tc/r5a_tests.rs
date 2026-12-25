@@ -17,7 +17,7 @@ use super::decl::Decls;
 use super::expand::{LOCAL, PLAIN_PARAMS, TypeInfo, TypeTable};
 use super::graph::{ARROW, CONSTR, Graph, NONE, TUPLE, Ty, VAR};
 use super::r4_tests::{Program, old_checker};
-use super::scope::{BinderKind, Key, Namespace, ResolvedKind, Resolved, Scopes};
+use super::scope::{BinderKind, Key, Namespace, ResolvedKind, Scopes};
 use super::steps;
 use super::unify::Checker;
 use super::walk::typetexp::{Annot, AnnotState, Policy};

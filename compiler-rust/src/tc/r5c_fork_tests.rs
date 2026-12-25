@@ -790,6 +790,17 @@ fn gentype_reads_the_declarations_as_they_are_written() {
     let new = declarations(&library.registry, CheckerChoice::New, &["Far"], text);
     assert!(compiled());
     assert_eq!(old, new);
+    // A private and a repeated declaration, by whichever road.
+    for text in [
+        "type t = private Far.mine",
+        "type t<'a> = private Far.N.d<'a>",
+        "type t<'p, 'q> = Far.u<'p, 'q> = {x: 'p, y: 'q}",
+        "type t = Far.t = A",
+    ] {
+        let old = declarations(&library.registry, CheckerChoice::Old, &[], text);
+        let new = declarations(&library.registry, CheckerChoice::New, &[], text);
+        assert_eq!(old, new, "{text}");
+    }
     // An annotated unit needs its values as well.
     declarations(
         &library.registry,
