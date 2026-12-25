@@ -48,6 +48,7 @@ use super::segment::{
 use super::template::{Forward, RELATIVE, Template, parameters, slots};
 use super::unify::Checker;
 use crate::fast_hash::AHashMap;
+use bases::Bases;
 
 /// A module as a path through an alias spells it: 16 bytes. A chain through
 /// `parent`, from which the path can be printed.
@@ -276,12 +277,10 @@ struct ForeignValue {
 /// has entered.
 #[derive(Default)]
 pub struct ForeignTypes {
-    /// By unit of the worker: the first of its entries in `slots`, or `NONE`
-    /// while no unit this worker checked entered a type of it, by whatever
-    /// spelling. Kept for the worker, as `Scopes::units` is. Read by
-    /// [`entry`] only.
-    bases: Vec<u32>,
-    /// By `bases[unit] + declaration`: the type index in this unit, or
+    /// Where the entries of each unit in `slots` start. Kept for the worker, as
+    /// `Scopes::units` is.
+    bases: Bases,
+    /// By [`Bases::entry`] of a declaration: the type index in this unit, or
     /// `NONE`. The entries are kept for the worker, what they hold is the
     /// unit's: [`ForeignTypes::reset`] takes back what `rows` lists.
     slots: Vec<u32>,
@@ -346,7 +345,7 @@ impl ForeignTypes {
             #[cfg(test)]
             super::steps::tick();
             if row.spelling == NONE {
-                let at = entry(bases, row.unit, row.declaration);
+                let at = bases.entry(row.unit, row.declaration);
                 slots[at.expect("a row has an entry") as usize] = NONE;
             } else {
                 spelled.remove(&key(row.spelling, row.declaration | TYPE_KEY));
@@ -467,7 +466,7 @@ impl ForeignTypes {
                 self.spelled.get(&key).copied().unwrap_or(NONE)
             }
             TypeTarget::Declared { unit, declaration } => {
-                let at = entry(&self.bases, unit, declaration);
+                let at = self.bases.entry(unit, declaration);
                 at.map_or(NONE, |at| self.slots[at as usize])
             }
         }
@@ -606,7 +605,8 @@ impl ForeignTypes {
     /// and which has its own manifest there (`Nullable.t`), so that
     /// [`ForeignTypes::row`] made no declaration row for it. O(1). (R5b-2)
     pub fn slot_of(&self, row: ForeignType) -> usize {
-        entry(&self.bases, row.unit, row.declaration).expect("a row has an entry") as usize
+        let at = self.bases.entry(row.unit, row.declaration);
+        at.expect("a row has an entry") as usize
     }
 
     /// A member of the type `row`, translated for this unit: its row, whose
@@ -777,15 +777,13 @@ impl ForeignTypes {
     /// worker needs one of the unit: `declarations` entries, filled with
     /// `NONE`.
     fn slot(&mut self, unit: u32, declarations: usize, declaration: u32) -> usize {
-        let at = unit as usize;
-        if at >= self.bases.len() {
-            self.bases.resize(at + 1, NONE);
+        if let Some(at) = self.bases.entry(unit, declaration) {
+            return at as usize;
         }
-        if self.bases[at] == NONE {
-            self.bases[at] = self.slots.len() as u32;
-            self.slots.resize(self.slots.len() + declarations, NONE);
-        }
-        (self.bases[at] + declaration) as usize
+        let first = self.slots.len();
+        self.bases.set(unit, first as u32);
+        self.slots.resize(first + declarations, NONE);
+        first + declaration as usize
     }
 
     /// The manifest of a row, when its declaration has one, and its
@@ -1098,12 +1096,34 @@ fn shared_node(segment: &Segment, template: Template, parent: Option<u32>, child
     segment.template_externals[(externals + child.0) as usize]
 }
 
-/// The entry of a declaration in `ForeignTypes::slots`, or `None` while its unit
-/// has none. O(1): one load and its bounds test.
-#[inline]
-fn entry(bases: &[u32], unit: u32, declaration: u32) -> Option<u32> {
-    let base = bases.get(unit as usize).copied().unwrap_or(NONE);
-    (base != NONE).then(|| base + declaration)
+mod bases {
+    use super::NONE;
+
+    /// By unit of the worker: the first of its entries in `ForeignTypes::slots`, or
+    /// `NONE` while no unit this worker checked entered a type of it, by whatever
+    /// spelling. The field is this module's, so that nobody counts from an
+    /// absent base: `NONE + 11` is entry 10, the one of another declaration.
+    #[derive(Default)]
+    pub(super) struct Bases(Vec<u32>);
+
+    impl Bases {
+        /// The entry of a declaration, or `None` while its unit has none. O(1):
+        /// one load and its bounds test.
+        #[inline]
+        pub(super) fn entry(&self, unit: u32, declaration: u32) -> Option<u32> {
+            let base = self.0.get(unit as usize).copied().unwrap_or(NONE);
+            (base != NONE).then(|| base + declaration)
+        }
+
+        /// The entries of a unit that has none start at `first`. Amortized O(1).
+        pub(super) fn set(&mut self, unit: u32, first: u32) {
+            let at = unit as usize;
+            if at >= self.0.len() {
+                self.0.resize(at + 1, NONE);
+            }
+            self.0[at] = first;
+        }
+    }
 }
 
 impl ForeignType {
