@@ -15081,7 +15081,8 @@ The largest functions without derived items are `Scopes::search` (6.3%), `Walker
 `Walker::expression` (3.6%). 7.1 gives names 570 of 11,300, 5%.
 
 *What names cost* (commit 6eaeb5364f, the 985 units, one check of a unit already read; counted by a build
-with counters, whose prices are for one call, less the counter). A line of all units, and of those without derived items:
+with counters, whose prices are for one call, less the counter that is read. The counters that are not read slow that
+build too, 13,953 a line against 11,988, so the prices are too high, by up to about 16%; the counts are exact). A line of all units, and of those without derived items:
 
 | | all, a line | of them distinct | without derived | of them distinct | instructions each |
 |---|---:|---:|---:|---:|---:|
@@ -15104,7 +15105,7 @@ A search makes 5.3 comparisons in a table of 52 members on average. No unit has 
   candidate for after R8c, below.
 - The third cause is larger: the same path is walked again, with the same answer.
 
-*Proposed, not built.* Upper limits a line, from these counts, with 40 instructions for a hit; the check is
+*Proposed, not built.* Upper limits a line, from these counts and prices, with 40 instructions for a hit; the check is
 11,988 a line for all, 7,195 without derived items, 32,519 with.
 
 | | all | without derived | with |
