@@ -8,7 +8,7 @@ use crate::js_ir::CallInfo;
 use crate::js_ir::arena::{Clause, Expr, ExprKind, FunInfo, JsArena, StringClauseInfo};
 use crate::js_ir::build::{exp as E, expression_has_no_side_effects, int_of, stmt as S};
 use crate::js_ir::op::{BinOp, Kind, Number};
-use crate::lambda::lam_compat::Comparison;
+use crate::lambda::lam_compat::{Comparison, FieldRef};
 use crate::lambda::SwitchCaseTag;
 use crate::lambda::lam_tag_info::FieldAt;
 
@@ -553,13 +553,13 @@ pub(crate) fn ocaml_typeof_expr(expr: Expr, j: &mut JsArena) -> Expr {
 /// there. `None` when there is no such element.
 ///
 /// Cost: one step per node of the literal, and that of `TagInfo::field_at`.
-pub(crate) fn pure_indexed_block_item(a: &mut JsArena, target: Expr, name: Option<&str>, idx: i32) -> Option<Expr> {
+pub(crate) fn pure_indexed_block_item(a: &mut JsArena, target: Expr, field: FieldRef<'_>) -> Option<Expr> {
     if !expression_has_no_side_effects(a, target) {
         return None;
     }
     let (items, at) = match a.ek(target) {
-        ExprKind::Array(items, _) => (items, usize::try_from(idx).ok()?),
-        ExprKind::CamlBlock(items, _, tag) => match a.tag(tag).field_at(idx, name, a.exprs(items).len()) {
+        ExprKind::Array(items, _) => (items, usize::try_from(field.position).ok()?),
+        ExprKind::CamlBlock(items, _, tag) => match a.tag(tag).field_at(field, a.exprs(items).len()) {
             FieldAt::Written(at) => (items, at),
             FieldAt::NotWritten => return Some(E::undefined(false, a)),
             FieldAt::Missing => return None,
@@ -577,7 +577,7 @@ pub(crate) fn pure_indexed_block_item(a: &mut JsArena, target: Expr, name: Optio
 pub(crate) fn array_index(array: Expr, index: Expr, j: &mut JsArena) -> Expr {
     if let ExprKind::Array(..) = j.ek(array)
         && let Some(position) = int_literal(j, index)
-        && let Some(element) = pure_indexed_block_item(j, array, None, position)
+        && let Some(element) = pure_indexed_block_item(j, array, FieldRef::at(position))
     {
         return element;
     }

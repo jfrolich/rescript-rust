@@ -11,8 +11,8 @@
 //!
 //! What one side does and the other does not:
 //! - today's checker builds the typed tree and counts the uses of values for its
-//!   warnings; the new one keeps a type a node, and marks uses, but does not
-//!   report the unused yet;
+//!   warnings; the new one keeps a type a node. Both collect the unused at the
+//!   end, and neither prints them;
 //! - today's checker makes a type context, a first environment and a persistent
 //!   environment for each unit, and finds `Dep` in it anew; the new one keeps its
 //!   worker, which reads `Dep` in the first round, so in no measured one;

@@ -216,6 +216,9 @@ pub(crate) struct Plan<B: JsStmt> {
     visits: Vec<Visit>,
     waiting: Vec<(Wait, u32)>,
     tasks: Vec<Task>,
+    /// The callees whose only call stands in themselves, or in others that are
+    /// taken into them: dead ([`Plan::visit`]).
+    unreached: Vec<u32>,
     /// Uses built, by origin, for a unit with copies.
     totals: Vec<u32>,
     /// A variable of the unit prints as another.
@@ -260,6 +263,7 @@ impl<B: JsStmt> Default for Plan<B> {
             visits: Vec::new(),
             waiting: Vec::new(),
             tasks: Vec::new(),
+            unreached: Vec::new(),
             totals: Vec::new(),
             copied: false,
             variables: 0,
@@ -534,6 +538,7 @@ pub(crate) fn seal<B: JsStmt>(
     plan.declarations.clear();
     plan.callees.clear();
     plan.calls.clear();
+    plan.unreached.clear();
     plan.substitution.of_var.clear();
     plan.of_header.clear();
     plan.parked.clear();
@@ -666,10 +671,7 @@ impl<B: JsStmt> Plan<B> {
     /// Release the statements of the spliced `callee`. One step per node.
     fn release_body(&mut self, js: &mut B, a: &mut Pools, callee: u32) {
         let list = self.statements(js, a, callee);
-        for at in 0..js.len(a, list) {
-            let statement = js.take_at(a, list, at);
-            js.release_stmt(a, statement);
-        }
+        release_list(js, a, list);
     }
 
     /// What the reads of the elements of the block `row` became. O(1).
@@ -768,7 +770,9 @@ impl<B: JsStmt> Plan<B> {
                 }
                 Task::Close { callee, body } => {
                     self.visits[callee as usize].open = false;
-                    if self.callees[callee as usize].call == NONE && self.visits[callee as usize].first != NONE {
+                    let row = self.callees[callee as usize];
+                    let dead = self.declarations[row.declaration as usize].fate == Fate::Hole;
+                    if row.call == NONE && !dead && self.visits[callee as usize].first != NONE {
                         self.wait(body, Wait::Inside(callee));
                     }
                 }
@@ -818,8 +822,21 @@ impl<B: JsStmt> Plan<B> {
         };
         let taken = callee != NONE && {
             let row = self.callees[callee as usize];
-            row.call == NONE && !self.visits[callee as usize].open && a.function(row.header).params.len() == call.arguments as usize
+            row.call == NONE && a.function(row.header).params.len() == call.arguments as usize
         };
+        // The one call of a function whose body is being visited: it stands in
+        // that function, or in others that are taken into it, so nothing else
+        // calls it. The pass takes the function there and so marks its
+        // declaration dead (js_pass_tailcall_inline.ml:262); the arguments are
+        // not mapped.
+        if taken && self.visits[callee as usize].open {
+            let declaration = &mut self.declarations[self.callees[callee as usize].declaration as usize];
+            if declaration.fate != Fate::Hole {
+                declaration.fate = Fate::Hole;
+                self.unreached.push(callee);
+            }
+            return;
+        }
         if !taken {
             self.tasks.push(Task::Visit { at: at + 1, end, body });
             return;
@@ -882,12 +899,22 @@ impl<B: JsStmt> Plan<B> {
 /// ([`open_list`]) by the walk of the outermost one, so a statement of a
 /// spliced body is walked once however deep the splices nest. Then what is
 /// spliced nowhere, at a call that went with a branch or a dead value, is
-/// released.
+/// released, and before all the bodies of the functions nothing calls but
+/// they themselves.
 ///
 /// Cost: one step per callee and per parameter; `walk::run` over the bodies
 /// of the outermost spliced functions, with one step per node of their
 /// statements (`JsStmt::substitute_parameters`). No other list is read.
 pub(crate) fn substitute<B: JsStmt>(js: &mut B, a: &mut Pools, plan: &mut Plan<B>, stacks: (&mut Stacks<B>, &mut Vec<B::S>)) {
+    // First, so that no call in them is reached. One that stands in another is
+    // gone with it.
+    for callee in std::mem::take(&mut plan.unreached) {
+        let header = plan.callees[callee as usize].header;
+        if js.literal(a, header).is_some() {
+            let list = js.take_function(a, header);
+            release_list(js, a, list);
+        }
+    }
     if plan.done.spliced != 0 {
         plan.bind(js, a);
         for callee in 0..plan.callees.len() {
@@ -920,6 +947,14 @@ pub(crate) fn substitute<B: JsStmt>(js: &mut B, a: &mut Pools, plan: &mut Plan<B
         if let Argument::Constant(value) = argument {
             js.release(a, value);
         }
+    }
+}
+
+/// Release the statements of `list`. One step per node.
+fn release_list<B: JsStmt>(js: &mut B, a: &mut Pools, list: B::L) {
+    for at in 0..js.len(a, list) {
+        let statement = js.take_at(a, list, at);
+        js.release_stmt(a, statement);
     }
 }
 

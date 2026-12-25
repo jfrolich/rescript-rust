@@ -42,8 +42,8 @@ pub(crate) struct VarFacts {
     pub(crate) state: u32,
 }
 impl VarFacts {
-    /// The unit exports the variable (written once per export, after the
-    /// coercion; read through the variable's origin).
+    /// The unit exports the variable (written once per export, at the
+    /// end of the unit; read through the variable's origin).
     pub(crate) const EXPORTED: u32 = 1;
     /// A `return` that ends a list calls it.
     pub(crate) const TAIL_CALLED: u32 = 2;

@@ -1,183 +1,13 @@
-//! Export alias resolution and toplevel rewriting.
-//!
-//! Port of `lam_coercion.ml` — resolves export aliases, rewrites toplevel
-//! variable initializers, and handles toplevel export extraction.
+//! The end of a unit's top level in the old lowering: a value used for its
+//! effects gives its statements. What `lam_coercion.ml` does with the exports is
+//! done on Lambda (`lam_compile_main.rs`, `handle_exports`).
 
-use ahash::{AHashMap as HashMap, AHashSet as HashSet};
-
-use crate::ident::Ident;
-use crate::js_ir::arena::{Block, Expr, ExprKind, JsArena, Stmt, StmtKind};
-use crate::js_ir::build::{exp as E, expression_has_no_side_effects, ocaml_eq_expression, stmt as S};
+use crate::js_ir::arena::{Block, Expr, ExprKind, JsArena};
+use crate::js_ir::build::{expression_has_no_side_effects, stmt as S};
 use crate::lambda::TagInfo;
-use crate::lambda::js_shake::{
-    TailMoveInitializerKind, flatten_toplevel_block, resolve_tail_move_initializer_kind,
-    resolve_tail_move_replacement_expression,
-};
-use crate::lambda::lam_compat::LetKind;
 
-/// The declaration of a variable statement: `(ident, initializer, property)`.
-fn declaration(a: &JsArena, stmt: Stmt) -> Option<(Ident, Option<Expr>, LetKind)> {
-    match a.sk(stmt) {
-        StmtKind::Variable(v) => {
-            let decl = a.var(v);
-            Some((decl.ident, decl.value, decl.property))
-        }
-        _ => None,
-    }
-}
-
-pub(crate) fn resolve_export_aliases(
-    j: &mut JsArena,
-    block: &[Stmt],
-    exports: Vec<Ident>,
-) -> Vec<Ident> {
-    let mut declared = HashSet::new();
-    collect_declared_idents(j, block, &mut declared);
-    let mut aliases = HashMap::new();
-    collect_export_aliases(j, block, &mut aliases);
-    exports
-        .into_iter()
-        .map(|export| {
-            if keeps_declared_same_name_function_export_alias(j, block, &export) {
-                return export;
-            }
-            resolve_declared_same_name_self_alias_target(j, block, &export)
-                .unwrap_or_else(|| resolve_export_alias(&export, &aliases, &declared))
-        })
-        .collect()
-}
-
-pub(crate) fn keeps_declared_same_name_function_export_alias(
-    a: &JsArena,
-    block: &[Stmt],
-    export: &Ident,
-) -> bool {
-    block_declares_initialized_ident(a, block, export)
-        && matches!(
-            resolve_tail_move_initializer_kind(a, block, export),
-            Some(TailMoveInitializerKind::Function)
-        )
-        && count_materialized_same_name_binding_roots(a, block, export.name()) > 1
-}
-
-pub(crate) fn count_materialized_same_name_binding_roots(
-    a: &JsArena,
-    block: &[Stmt],
-    name: &str,
-) -> usize {
-    flatten_toplevel_block(a, block)
-        .into_iter()
-        .filter(|stmt| match declaration(a, *stmt) {
-            Some((ident, Some(initializer), _)) if ident.name() == name => !matches!(
-                a.ek(initializer),
-                ExprKind::Var(target) if a.ident(target).name() == ident.name()
-            ),
-            _ => false,
-        })
-        .count()
-}
-
-pub(crate) fn resolve_declared_same_name_self_alias_target(
-    j: &mut JsArena,
-    block: &[Stmt],
-    export: &Ident,
-) -> Option<Ident> {
-    let start = E::var(*export, j);
-    let resolved = resolve_tail_move_replacement_expression(j, block, start, export, false);
-    match j.ek(resolved) {
-        ExprKind::Var(target) => {
-            let target = j.ident(target);
-            (!target.same(export) && block_declares_ident(j, block, &target)).then_some(target)
-        }
-        _ => None,
-    }
-}
-
-pub(crate) fn collect_declared_idents(a: &JsArena, block: &[Stmt], declared: &mut HashSet<Ident>) {
-    for stmt in block {
-        match a.sk(*stmt) {
-            StmtKind::Variable(v) => {
-                declared.insert(a.var(v).ident);
-            }
-            StmtKind::Block(inner) => collect_declared_idents(a, a.stmts(inner), declared),
-            StmtKind::If(_, then_block, else_block) => {
-                collect_declared_idents(a, a.stmts(then_block), declared);
-                collect_declared_idents(a, a.stmts(else_block), declared);
-            }
-            _ => {}
-        }
-    }
-}
-
-pub(crate) fn block_declares_initialized_ident(
-    a: &JsArena,
-    block: &[Stmt],
-    target: &Ident,
-) -> bool {
-    block.iter().find_map(|stmt| match declaration(a, *stmt) {
-        Some((ident, value, _)) if ident.same(target) => Some(value.is_some()),
-        _ => None,
-    }) == Some(true)
-}
-
-pub(crate) fn block_declares_ident(a: &JsArena, block: &[Stmt], target: &Ident) -> bool {
-    block
-        .iter()
-        .any(|stmt| declaration(a, *stmt).is_some_and(|(ident, _, _)| ident.same(target)))
-}
-
-pub(crate) fn collect_export_aliases(
-    a: &JsArena,
-    block: &[Stmt],
-    aliases: &mut HashMap<Ident, Ident>,
-) {
-    for stmt in block {
-        match a.sk(*stmt) {
-            StmtKind::Variable(v) => {
-                let decl = a.var(v);
-                if let Some(value) = decl.value
-                    && let ExprKind::Var(target) = a.ek(value)
-                {
-                    aliases.insert(decl.ident, a.ident(target));
-                }
-            }
-            StmtKind::Block(inner) => collect_export_aliases(a, a.stmts(inner), aliases),
-            StmtKind::If(_, then_block, else_block) => {
-                collect_export_aliases(a, a.stmts(then_block), aliases);
-                collect_export_aliases(a, a.stmts(else_block), aliases);
-            }
-            _ => {}
-        }
-    }
-}
-
-pub(crate) fn resolve_export_alias(
-    export: &Ident,
-    aliases: &HashMap<Ident, Ident>,
-    declared: &HashSet<Ident>,
-) -> Ident {
-    let mut current = *export;
-    let mut seen = HashSet::new();
-
-    while let Some(target) = aliases.get(&current) {
-        if target.name() != export.name() || !declared.contains(target) || !seen.insert(current) {
-            break;
-        }
-        current = *target;
-    }
-
-    current
-}
-
-#[derive(Debug)]
-pub(crate) struct ExtractedExports {
-    pub(crate) exports: Vec<Ident>,
-    pub(crate) values: Vec<Expr>,
-}
-
-/// Whether `extract_toplevel_exports` succeeds on `expr`: the right spine of
-/// `Seq`s ends in a module-export block.
-pub(crate) fn ends_in_module_export(a: &JsArena, mut expr: Expr) -> bool {
+/// Whether the right spine of `Seq`s of `expr` ends in a module-export block.
+fn ends_in_module_export(a: &JsArena, mut expr: Expr) -> bool {
     loop {
         match a.ek(expr) {
             ExprKind::CamlBlock(_, _, tag) => {
@@ -189,93 +19,20 @@ pub(crate) fn ends_in_module_export(a: &JsArena, mut expr: Expr) -> bool {
     }
 }
 
-pub(crate) fn extract_toplevel_exports(
-    j: &mut JsArena,
-    expr: Expr,
-    block: &mut Block,
-) -> Option<ExtractedExports> {
-    match j.ek(expr) {
-        ExprKind::CamlBlock(values, _, tag) if matches!(j.tag(tag), TagInfo::ModuleExport(_)) => {
-            let TagInfo::ModuleExport(exports) = j.tag(tag) else {
-                unreachable!()
-            };
-            let exports = exports.clone();
-            let values = j.expr_vec(values);
-            debug_assert_eq!(
-                exports.len(),
-                values.len(),
-                "module export idents and payloads must stay aligned"
-            );
-            Some(ExtractedExports { exports, values })
-        }
-        ExprKind::Undefined { .. } => None,
-        ExprKind::Seq(left, right) if ends_in_module_export(j, right) => {
+/// The statements of a unit's last value `expr`, used for its effects: those
+/// before the export block, or the value itself when it is no such block (after
+/// a throw). The block gives nothing: the exports of the unit are read from the
+/// program (`module_export` of `lam_compile_main.rs`). O(nodes of the effects),
+/// and one step per comma.
+pub(crate) fn push_unit_value(j: &mut JsArena, block: &mut Block, mut expr: Expr) {
+    if ends_in_module_export(j, expr) {
+        while let ExprKind::Seq(left, right) = j.ek(expr) {
             push_effect_expression(j, block, left);
-            extract_toplevel_exports(j, right, block)
+            expr = right;
         }
-        _ => {
-            push_effect_expression(j, block, expr);
-            None
-        }
+    } else {
+        push_effect_expression(j, block, expr);
     }
-}
-
-pub(crate) fn can_reuse_existing_undefined_export_binding(
-    a: &JsArena,
-    block: &[Stmt],
-    export: &Ident,
-) -> bool {
-    let flattened = flatten_toplevel_block(a, block);
-    let Some(export_index) = flattened
-        .iter()
-        .position(|stmt| declaration(a, *stmt).is_some_and(|(ident, _, _)| ident.same(export)))
-    else {
-        return false;
-    };
-
-    flattened[export_index + 1..]
-        .iter()
-        .all(|stmt| statement_allows_undefined_export_reuse(a, *stmt))
-}
-
-pub(crate) fn insert_rebound_export_before_equivalent_later_binding(
-    j: &mut JsArena,
-    block: &mut Block,
-    export: &Ident,
-    value: Expr,
-    later_exports: &[Ident],
-) -> Option<Ident> {
-    if !matches!(
-        j.ek(value),
-        ExprKind::Number(_)
-            | ExprKind::Str(_)
-            | ExprKind::Bool(_)
-            | ExprKind::Undefined { .. }
-            | ExprKind::Null
-    ) {
-        return None;
-    }
-
-    let a: &JsArena = j;
-    let equivalent_later = |stmt: &Stmt| match declaration(a, *stmt) {
-        // One without a value is `undefined` (`S::variable`).
-        Some((ident, initializer, _)) => {
-            later_exports.iter().any(|later| later.same(&ident))
-                && match initializer {
-                    Some(initializer) => ocaml_eq_expression(a, initializer, value),
-                    None => matches!(a.ek(value), ExprKind::Undefined { .. }),
-                }
-        }
-        _ => false,
-    };
-    let insert_index = block.iter().position(equivalent_later)?;
-    if !block[insert_index..].iter().all(equivalent_later) {
-        return None;
-    }
-
-    let stmt = S::define(*export, Some(value), LetKind::Strict, j);
-    block.insert(insert_index, stmt);
-    Some(*export)
 }
 
 /// js_output.ml:64 `block_with_opt_expr`: the statement of a value used for
@@ -318,15 +75,6 @@ pub(crate) fn push_s_exp(j: &mut JsArena, block: &mut Block, expr: Expr) {
         }
         ExprKind::Seq(left, right) if trivial(j, right) => push_s_exp(j, block, left),
         _ => block.push(S::exp(expr, j)),
-    }
-}
-
-pub(crate) fn statement_allows_undefined_export_reuse(a: &JsArena, stmt: Stmt) -> bool {
-    match declaration(a, stmt) {
-        Some((_, value, _)) => value.is_none_or(|expr| {
-            !matches!(a.ek(expr), ExprKind::Fun(_)) && expression_has_no_side_effects(a, expr)
-        }),
-        None => false,
     }
 }
 

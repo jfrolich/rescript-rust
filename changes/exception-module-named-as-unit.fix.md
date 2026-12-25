@@ -1,0 +1,1 @@
+- An exception of a local module that has the name of a unit is matched as its own. The exception of the unit was compared instead, and the pattern did not match.

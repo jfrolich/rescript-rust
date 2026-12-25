@@ -10,9 +10,9 @@ use crate::diagnostics::WarningConfig;
 use crate::driver::{CompilerOptions, compile_source_in_process};
 use crate::parse_arena::{LocIdx, ParseArena};
 
-/// The warnings whose rows `Worker::check_unit` makes. Those of unused items
-/// come at the end of a unit, which is not built.
-const RAISED: &str = "-a+3+8+9+11+12+20+23+28+30+39+43+44+45+52+56+57+111";
+/// The warnings whose rows `Worker::check_unit` makes and whose text is built.
+const RAISED: &str =
+    "-a+3+8+9+11+12+20+23+26+27+28+30+32+33+34+37+38+39+43+44+45+52+56+57+60+111";
 
 /// `line:first-last` as both compilers print it.
 fn place(arena: &ParseArena, loc: u32) -> String {
@@ -178,6 +178,33 @@ const PROGRAMS: &[(&str, usize)] = &[
     (
         "type s = P | Q\nlet g = (x: s) => switch x { | P => 1 | P => 2 | Q => 3 | Q => 4 }\nlet f = (x: t) => switch x { | 1 => 1 | 1 => 2 | _ => 3 }",
         4,
+    ),
+    // The tree is that of the parser: `let (a, b) = (1, 2)` would be one binding here
+    // and two in a build. What nobody uses, at the end, in the order it was bound, between the matches.
+    ("let f = x => 1", 1),
+    ("let f = z => {let (a, b) = z; a}", 1),
+    ("let f = z => {let (a, b) = z; 1}", 2),
+    ("let f = z => {let (_a, b) = z; _a}", 1),
+    ("let f = z => {let (_a, b) = z; 1}", 1),
+    ("let f = z => {let (a, (b, c) as d) = z; c}", 3),
+    ("let f = z => {let (a, b) = z and (c, d) = z; d}", 3),
+    ("let f = z => {let (a, b) = {let (c, d) = z; (c, 1)}; 1}", 3),
+    ("let f = ((a, b)) => 1", 2),
+    ("let f = ((a, b)) => a", 1),
+    ("let f = (~a=1, ~b as (c, d)=(1, 2), ()) => c", 2),
+    ("let f = (r: Old.r) => {let {x, y, _} as q = r; x}", 2),
+    ("let x = 1\nlet x = 2", 1),
+    ("let (x, y) = (1, 2)\nlet x = 2", 1),
+    ("let x = 1\nlet x = x", 0),
+    ("let rec x = () => y() and y = () => 1\nlet y = 2", 0),
+    ("let rec x = () => y() and y = () => 1\nlet x = 2", 1),
+    ("let rec x = () => 1\nlet x = 2", 2),
+    ("let f = () => {let rec g = () => h() and h = () => g(); 1}", 2),
+    ("let f = () => {let rec g = () => {let (a, b) = (g(), 1); b}; g}", 1),
+    ("external e: int = \"%a\"\nlet e = 1", 1),
+    (
+        "type s = P | Q\nlet f = (x: s) => {let a = 1; switch x { | P => 1 | P => 2 | Q => 3 }}\nlet g = b => 1",
+        3,
     ),
 ];
 

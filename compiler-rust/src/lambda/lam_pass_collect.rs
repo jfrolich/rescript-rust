@@ -141,7 +141,7 @@ where
                     let Node::GlobalModule(id) = a.node(*m) else {
                         unreachable!()
                     };
-                    external(&a.ident(id), name).map_or_else(Arity::na, |known| known.field(*index, info.name()))
+                    external(&a.ident(id), name).map_or_else(Arity::na, |known| known.field(info.field(*index)))
                 }
                 // lam_arity_analysis.ml:72
                 (Primitive::Praise, _) => Arity::raise(),

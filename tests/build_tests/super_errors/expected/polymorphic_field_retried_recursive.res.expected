@@ -1,0 +1,12 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/polymorphic_field_retried_recursive.res[0m:[2m4:25-35[0m
+
+  2 [2m│[0m type p = {f: 'a. 'a => int}
+  3 [2m│[0m let same = x => x
+  [1;31m4[0m [2m│[0m let rec make = _ => {f: [1;31msame(other)[0m}
+  5 [2m│[0m and other = (x: string) => length(x)
+  6 [2m│[0m 
+
+  This field value has type [1;31m'b => int[0m
+  which is less general than [1;33m'a. 'a => int[0m

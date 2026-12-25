@@ -349,7 +349,6 @@ impl Names {
             budget: 64
                 * (input.count
                     + p.modules.len()
-                    + p.program.name_reservations.len()
                     + p.program.exports.len()
                     + 1),
             raw: input.raw,
@@ -368,7 +367,6 @@ impl Names {
                 names.add(module.id, true)?;
             }
         }
-        names.reserve(&p.program.name_reservations)?;
         names.block(a, &p.program.block, true, None)?;
         for id in &p.program.exports {
             names.add(*id, false)?;
