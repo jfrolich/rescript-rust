@@ -314,7 +314,7 @@ fn translate_fixed_row_type_declaration<'a>(
                 let (right, _) = transl_type(tctx, env, arena.get_core_type(*right))?;
                 constraints.push((left, right, *loc));
             }
-            unify_type_declaration_constraints(tctx, &constraints)?;
+            unify_type_declaration_constraints(tctx, env, &constraints)?;
             Ok((typ_params, internal_type_params))
         },
     );
@@ -605,6 +605,7 @@ fn lookup_rebind_constructor<'a>(
 /// with the instanced record type's. The caller generalizes them.
 fn rebind_constructor_arguments(
     tctx: &mut TypeCheckContext<'_>,
+    env: &Env,
     desc: &crate::types::decl::ConstructorDescription,
     inst_args: &[TypeExprRef],
 ) -> crate::types::ConstructorArguments {
@@ -622,7 +623,9 @@ fn rebind_constructor_arguments(
         // escape; neither can happen for a well-formed inline record.
         debug_assert_eq!(decl.type_params.len(), tl.len());
         for (param, ty) in decl.type_params.iter().zip(tl.iter()) {
-            let unified = crate::types::ctype::unify(ctx, &mut tctx.unify_state, *param, *ty);
+            let unified = tctx
+                .unify_state
+                .in_env(env, |state| crate::types::ctype::unify(ctx, state, *param, *ty));
             debug_assert!(unified.is_ok(), "rebinding inline record parameters failed");
         }
         if let crate::types::TypeKind::TypeRecord(labels, _) = decl.type_kind {
@@ -4092,17 +4095,15 @@ fn check_value_name_for_env(
 
 fn unify_type_declaration_constraints(
     tctx: &mut TypeCheckContext<'_>,
+    env: &Env,
     constraints: &[(TypedCoreType, TypedCoreType, LocIdx)],
 ) -> TypeModResult<()> {
     let ctx = tctx.type_ctx;
     for (cty, cty_prime, loc) in constraints {
-        crate::types::unify(
-            ctx,
-            &mut tctx.unify_state,
-            cty.ctyp_type,
-            cty_prime.ctyp_type,
-        )
-        .map_err(|err| match err {
+        let unified = tctx.unify_state.in_env(env, |state| {
+            crate::types::unify(ctx, state, cty.ctyp_type, cty_prime.ctyp_type)
+        });
+        unified.map_err(|err| match err {
             crate::types::TypeError::Unify(trace) => {
                 TypeModError::InconsistentConstraint { loc: *loc, trace }
             }
@@ -4117,6 +4118,7 @@ fn unify_type_declaration_constraints(
 
 fn unify_with_constraint_original_params(
     tctx: &mut TypeCheckContext<'_>,
+    env: &Env,
     loc: LocIdx,
     params: &[TypeExprRef],
     original_decl: &crate::types::decl::TypeDeclaration,
@@ -4129,10 +4131,11 @@ fn unify_with_constraint_original_params(
     // declaration, then unifies replacement params with the original params.
     // This makes constraints on the original parameters visible in the
     // replacement declaration before destructive-substitution checks run.
-    let original_params =
-        crate::types::ctype::instance_list(tctx.type_ctx, &original_decl.type_params);
+    let ctx = tctx.type_ctx;
+    let original_params = crate::types::ctype::instance_list(ctx, &original_decl.type_params);
     for (&param, original_param) in params.iter().zip(original_params) {
-        crate::types::unify_var(tctx.type_ctx, &mut tctx.unify_state, param, original_param)
+        tctx.unify_state
+            .in_env(env, |state| crate::types::unify_var(ctx, state, param, original_param))
             .map_err(|err| match err {
                 crate::types::TypeError::Unify(trace) => {
                     TypeModError::InconsistentConstraint { loc, trace }
@@ -9049,30 +9052,30 @@ fn transl_with_constraint<'a>(
     let arity_ok = params.len() == orig_decl.type_arity as usize;
     if arity_ok {
         for (&param, &orig_param) in params.iter().zip(orig_decl.type_params.iter()) {
-            crate::types::unify_var(ctx, &mut tctx.unify_state, param, orig_param).map_err(
-                |err| TypeModError::InconsistentConstraint {
+            tctx.unify_state
+                .in_env(env, |state| crate::types::unify_var(ctx, state, param, orig_param))
+                .map_err(|err| TypeModError::InconsistentConstraint {
                     loc: sdecl.ptype_loc,
                     trace: match err {
                         crate::types::TypeError::Unify(trace) => trace,
                         _ => vec![(param, orig_param)],
                     },
-                },
-            )?;
+                })?;
         }
     }
     let mut constraints = Vec::with_capacity(sdecl.ptype_cstrs.len());
     for (sty, sty2, cstr_loc) in &sdecl.ptype_cstrs {
         let (cty, ty) = transl_type(tctx, env, arena.get_core_type(*sty))?;
         let (cty2, ty2) = transl_type(tctx, env, arena.get_core_type(*sty2))?;
-        crate::types::unify(ctx, &mut tctx.unify_state, ty, ty2).map_err(|err| {
-            TypeModError::InconsistentConstraint {
+        tctx.unify_state
+            .in_env(env, |state| crate::types::unify(ctx, state, ty, ty2))
+            .map_err(|err| TypeModError::InconsistentConstraint {
                 loc: *cstr_loc,
                 trace: match err {
                     crate::types::TypeError::Unify(trace) => trace,
                     _ => vec![(ty, ty2)],
                 },
-            }
-        })?;
+            })?;
         constraints.push((cty, cty2, *cstr_loc));
     }
     let is_fixed = sdecl_is_fixed_type(arena, sdecl);
@@ -16628,8 +16631,10 @@ pub(crate) fn transl_exception<'a>(
                     None,
                 )
             };
-            if let Err(err) = crate::types::ctype::unify(ctx, &mut tctx.unify_state, cstr_res, res)
-            {
+            let unified = tctx
+                .unify_state
+                .in_env(env, |state| crate::types::ctype::unify(ctx, state, cstr_res, res));
+            if let Err(err) = unified {
                 return Err(TypeModError::RebindWrongType {
                     loc: lid.loc,
                     lid: tctx.resolve_lid(lid.txt).clone(),
@@ -16646,7 +16651,7 @@ pub(crate) fn transl_exception<'a>(
                     lid: tctx.resolve_lid(lid.txt).clone(),
                 });
             }
-            let ext_args = rebind_constructor_arguments(tctx, &rebind_desc, &inst_args);
+            let ext_args = rebind_constructor_arguments(tctx, env, &rebind_desc, &inst_args);
             // `Datarepr.extension_descr` -> `constructor_args`
             // (compiler/ml/datarepr.ml:64-92): an inline record
             // becomes a record type at the new constructor's path.
@@ -17036,9 +17041,10 @@ fn transl_type_extension<'a>(
                 } else {
                     (ext_res_ty, None)
                 };
-                if let Err(err) =
-                    crate::types::ctype::unify(ctx, &mut tctx.unify_state, cstr_res, res)
-                {
+                let unified = tctx
+                    .unify_state
+                    .in_env(env, |state| crate::types::ctype::unify(ctx, state, cstr_res, res));
+                if let Err(err) = unified {
                     return Err(TypeModError::RebindWrongType {
                         loc: lid.loc,
                         lid: tctx.resolve_lid(lid.txt).clone(),
@@ -17059,7 +17065,7 @@ fn transl_type_extension<'a>(
                         lid: tctx.resolve_lid(lid.txt).clone(),
                     });
                 }
-                let ext_args = rebind_constructor_arguments(tctx, &rebind_desc, &inst_args);
+                let ext_args = rebind_constructor_arguments(tctx, env, &rebind_desc, &inst_args);
                 // `Datarepr.extension_descr` -> `constructor_args`
                 // (compiler/ml/datarepr.ml:64-92).
                 let (cstr_args, cstr_inlined) =
@@ -18630,7 +18636,7 @@ fn type_structure_item<'a>(
                 // OCaml Typedecl.transl_declaration unifies declaration
                 // constraints before end_def/generalization, so constrained
                 // parameters are linked in the stored declaration.
-                unify_type_declaration_constraints(tctx, &typ_cstrs)?;
+                unify_type_declaration_constraints(tctx, &temp_env, &typ_cstrs)?;
                 // OCaml typedecl.ml:724-730: `Ctype.cyclic_abbrev env id ty`.
                 if let Some(manifest) = manifest_type_ref
                     && crate::types::ctype::cyclic_abbrev(ctx, &temp_env, &type_id, manifest)
@@ -20168,6 +20174,7 @@ fn transl_sig_type_declarations_with_ids_and_originals<'a>(
             {
                 unify_with_constraint_original_params(
                     tctx,
+                    &temp_env,
                     decl.ptype_loc,
                     &internal_type_params,
                     original_decl,
@@ -20631,7 +20638,7 @@ fn transl_sig_type_declarations_with_ids_and_originals<'a>(
             // OCaml Typedecl.transl_declaration unifies declaration
             // constraints before end_def/generalization, so constrained
             // parameters are linked in the stored declaration.
-            unify_type_declaration_constraints(tctx, &typ_cstrs)?;
+            unify_type_declaration_constraints(tctx, &temp_env, &typ_cstrs)?;
             // OCaml typedecl.ml:724-730: `Ctype.cyclic_abbrev env id ty`.
             if let Some(manifest) = manifest_type_ref
                 && crate::types::ctype::cyclic_abbrev(ctx, &temp_env, &type_id, manifest)
@@ -21358,7 +21365,7 @@ module M3: {
     /// of `env`, and the variance it gives the first one.
     fn fixpoint_rounds(ctx: &TypeContext, env: &Env, ids: &[Ident]) -> (usize, TypesVariance) {
         let required = vec![Vec::new(); ids.len()];
-        let mut fixpoint = GroupFixpoint::new(env, ids, &required).expect("the group is bound");
+        let mut fixpoint = GroupFixpoint::new(ctx, env, ids, &required).expect("the group is bound");
         let mut rounds = 1;
         while fixpoint.round(ctx).expect("the group is bound") {
             rounds += 1;

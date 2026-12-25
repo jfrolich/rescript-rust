@@ -535,6 +535,20 @@ impl UnifyState {
         self.env = Some(env.clone());
     }
 
+    /// `f` with `env` as the environment of the unifications, which is the
+    /// one before again when `f` returns, whatever it returns: a use of
+    /// OCaml's `unify env`, which takes the environment as an argument. Cost:
+    /// one comparison, and one clone of `env` when it is another.
+    pub(crate) fn in_env<R>(&mut self, env: &Env, f: impl FnOnce(&mut Self) -> R) -> R {
+        if self.env.as_ref().is_some_and(|current| current.id() == env.id()) {
+            return f(self);
+        }
+        let before = self.env.replace(env.clone());
+        let result = f(self);
+        self.env = before;
+        result
+    }
+
     /// Get the environment reference, if set.
     pub fn env(&self) -> Option<&Env> {
         self.env.as_ref()
