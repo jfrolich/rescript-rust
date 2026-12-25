@@ -11504,6 +11504,8 @@ fn parmatch_pressure_variants(tctx: &mut TypeCheckContext<'_>, env: &Env, patl: 
     let Some(first) = patl.first() else {
         return;
     };
+    #[cfg(test)]
+    let shadow = exhaust_shadow::closing(tctx, env, patl);
     let tdefs = tctx.type_ctx.store_typed_env(env);
     let expected_ty = first.pat_type;
     let mut ta = std::mem::take(&mut tctx.typed);
@@ -11525,6 +11527,8 @@ fn parmatch_pressure_variants(tctx: &mut TypeCheckContext<'_>, env: &Env, patl: 
     pm.pressure_variants(tdefs, &imported);
     drop(pm);
     tctx.typed = ta;
+    #[cfg(test)]
+    exhaust_shadow::after_closing(tctx.type_ctx, shadow);
 }
 
 fn add_pattern_variable_value(

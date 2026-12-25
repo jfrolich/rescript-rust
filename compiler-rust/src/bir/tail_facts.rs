@@ -209,7 +209,7 @@ mod tests {
             let mut a = LamArena::new();
             let f = Ident::new("f", 1, IdentFlags::NONE);
             let callee = a.var(f);
-            let call = a.apply_raw(callee, &[], ApInfo { status: crate::lambda::ApplyStatus::InferFull, loc: LamLoc::NONE });
+            let call = a.apply_raw(callee, &[], ApInfo { loc: LamLoc::NONE });
             let end = a.const_(Constant::JsNull);
             let body = if tail { a.seq_raw(end, call) } else { a.seq_raw(call, end) };
             let fun = a.function_(0, &[], body, FunctionAttribute::default(), LamLoc::NONE);
@@ -232,7 +232,7 @@ mod tests {
         let f = b.new_var_id(Name::new("f"), 1);
         let other = b.new_var_id(Name::new("other"), 2);
         let constant = b.intern_const(Constant::Null);
-        let info = b.apply_info(ApInfo { status: crate::lambda::ApplyStatus::InferFull, loc: LamLoc::NONE });
+        let info = b.apply_info(ApInfo { loc: LamLoc::NONE });
         let callee = b.new_node(View::Var { var: f }, 0);
         let mut body = b.new_node(View::Apply { callee, args: &[], info }, 0);
         b.steps.set(0);
@@ -260,7 +260,7 @@ mod tests {
         let mut b = Bir::default();
         let f = b.new_var_id(Name::new("f"), 1);
         let g = b.new_var_id(Name::new("g"), 2);
-        let info = b.apply_info(ApInfo { status: crate::lambda::ApplyStatus::InferFull, loc: LamLoc::NONE });
+        let info = b.apply_info(ApInfo { loc: LamLoc::NONE });
         let callee = b.new_node(View::Var { var: f }, 0);
         let call = b.new_node(View::Apply { callee, args: &[], info }, 0);
         let header = b.function_header(VarSpan::default(), FunctionAttribute::default(), LamLoc::NONE);

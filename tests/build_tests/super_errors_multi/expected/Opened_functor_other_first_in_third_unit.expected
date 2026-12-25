@@ -1,0 +1,11 @@
+We've found a bug for you!
+  /.../fixtures/Opened_functor_other_first_in_third_unit/First_user.res:5:45
+
+  3 │ }
+  4 │ module N = G(First_middle.X)
+  5 │ let f = (x: First_middle.M.Again.r): N.r => x
+  6 │ 
+
+  This has type:
+    First_middle.M.Again.r (defined as First_functors.G(First_middle.X).r)
+  But it's expected to have type: N.r (defined as G(First_middle.X).r)

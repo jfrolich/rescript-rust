@@ -82,7 +82,7 @@ impl FreeRef {
 pub(crate) struct ScopeRow {
     /// The header of the `JFun` (after a unit parameter was dropped and
     /// after the tail-call rewrite replaced the parameters). The node is
-    /// `Bir::func_owners[function]`; none when the literal was released.
+    /// `JsStmt::literal` of it; none when the literal was released.
     pub(crate) function: FuncId,
     /// Where the row's entries start in `Log::free`; they end where those
     /// of the next row start. Written by `settle`.
@@ -276,8 +276,8 @@ impl Log {
     }
 
     /// Whether the function of `row` is still there; the program is. O(1).
-    pub(crate) fn is_live(&self, bir: &Bir, row: ScopeId) -> bool {
-        row == ScopeId::PROGRAM || bir.func_owners[self.rows[row.0 as usize].function.index()].is_some()
+    pub(crate) fn is_live<B: JsStmt>(&self, js: &B, bir: &Bir, row: ScopeId) -> bool {
+        row == ScopeId::PROGRAM || js.literal(bir, self.rows[row.0 as usize].function).is_some()
     }
 
     /// The row of the function the statements of `row` stand in. Shortens
@@ -538,8 +538,8 @@ pub(crate) fn open(bir: &mut Bir) -> ScopeId {
 /// without the unit parameter was allocated), so that the function's
 /// parameters are the printed ones: they get this row as their home. Cost:
 /// one write per parameter and two for the row; `of_function` may grow.
-pub(crate) fn close(bir: &mut Pools, function: FuncId) -> ScopeId {
-    assert!(bir.func_owners[function.index()].is_some(), "close after the function literal is built");
+pub(crate) fn close<B: JsStmt>(js: &B, bir: &mut Pools, function: FuncId) -> ScopeId {
+    assert!(js.literal(bir, function).is_some(), "close after the function literal is built");
     let mut scope = bir.js_scope.take().expect("lowering scope");
     let log = &mut scope.names;
     let row = log.open.pop().expect("a function scope is open");
@@ -575,8 +575,7 @@ pub(crate) fn settle<B: Js>(js: &B, bir: &mut Pools, idents: &[crate::ident::Ide
 
 /// An expression that was built before the innermost open scope opened
 /// moves into that scope's function: call it once per such expression,
-/// between `open` and `close` (the eta-expansion of a partial application,
-/// `apply_with_arity`: the callee and each remaining argument; the dispatch
+/// between `open` and `close` (the dispatch
 /// function of an external's argument, `external_dispatch`: the argument).
 /// Its references and function literals were recorded in the scope around,
 /// so each gets the innermost scope as its row or its parent (THREE_TREES
@@ -634,7 +633,7 @@ pub(crate) fn jsx_tag_named<B: Js>(js: &B, bir: &mut Pools, idents: &[crate::ide
 /// splice: the literal's node is never read. Cost:
 /// one step per parameter; the body is not read beyond its one statement.
 fn eta_shape<B: JsStmt>(js: &B, bir: &Pools, header: FuncId, body: B::L) -> bool {
-    use crate::js_ir::{CallArity, CallKind};
+    use crate::js_ir::CallKind;
     let attributes = bir.function_attributes(header);
     if bir.function(header).flags & crate::bir::FuncHeader::METHOD != 0 || attributes.async_ || attributes.directive.is_some() {
         return false;
@@ -665,7 +664,7 @@ fn eta_shape<B: JsStmt>(js: &B, bir: &Pools, header: FuncId, body: B::L) -> bool
         }
         let Some(info) = js.info_of(bir, value) else { return false };
         let crate::bir::JsPayload::Call(info) = bir.javascript(info) else { return false };
-        matches!(info.kind, CallKind::MlCall | CallKind::BuiltinRuntime) && info.arity == CallArity::Full
+        matches!(info.kind, CallKind::MlCall | CallKind::BuiltinRuntime)
     })
 }
 
@@ -951,7 +950,7 @@ pub(crate) fn replay<B: JsStmt>(
     for (row, info) in log.rows.iter().enumerate().skip(1) {
         if info.flags & (ScopeRow::CLOSED | ScopeRow::MERGED) == ScopeRow::CLOSED
             && log.scope(info.function) == Some(ScopeId(row as u32))
-            && bir.func_owners.get(info.function.index()).copied().flatten().is_some()
+            && js.literal(bir, info.function).is_some()
         {
             unfound += 1;
         }
@@ -1598,14 +1597,14 @@ impl<B: JsStmt> Replay<'_, '_, B> {
 /// list per function literal, a copy included), as identifiers, for the
 /// comparison with the pass (`emit::naming::compare_with_pass`). Check mode
 /// only. Cost: one step per row and per entry; allocates the result.
-pub(crate) fn free_lists(bir: &Bir, idents: &[crate::ident::Ident]) -> crate::emit::FreeLists {
+pub(crate) fn free_lists<B: JsStmt>(js: &B, bir: &Bir, idents: &[crate::ident::Ident]) -> crate::emit::FreeLists {
     let log = &bir.js_scope.as_ref().expect("lowering scope").names;
     let mut lists = crate::emit::FreeLists::default();
     for (row, info) in log.rows.iter().enumerate().skip(1) {
         if info.flags & ScopeRow::CLOSED == 0 {
             continue;
         }
-        if bir.func_owners.get(info.function.index()).copied().flatten().is_none() {
+        if js.literal(bir, info.function).is_none() {
             continue;
         }
         for &entry in log.free(ScopeId(row as u32)) {
@@ -1783,7 +1782,7 @@ mod tests {
         fn function(&mut self, header: FuncId, statements: &[NodeId]) -> (NodeId, ScopeId) {
             let body = self.block(statements);
             let function = self.b.new_node(View::JFun { body, header }, 0);
-            (function, close(&mut self.b, header))
+            (function, close(&Rows::default(), &mut self.b, header))
         }
         fn log(&self) -> &Log {
             &self.b.js_scope.as_ref().unwrap().names
@@ -1836,7 +1835,7 @@ mod tests {
             let replayed = replay(&mut Rows::default(), &mut self.b, &mut Rows::stmt_from_node(root), &self.idents, &program, (&mut Tables::default(), &mut Scratch::default()), &mut printed);
             let idents: Vec<Ident> = (0..self.b.vars.len()).map(|var| self.idents[self.b.vars.j_origin[var].index()]).collect();
             let modules: Vec<Ident> = self.b.pools.j_modules.iter().map(|module| module.id).collect();
-            let free = free_lists(&self.b, &self.idents);
+            let free = free_lists(&Rows::default(), &self.b, &self.idents);
             let module_list: Vec<_> = imports.iter().map(|import| self.b.pools.j_modules[import.index()].clone()).collect();
             let export_idents = exports.iter().map(|var| self.idents[var.index()]).collect();
             let reservation_idents = reservations.iter().map(|var| self.idents[var.index()]).collect();
@@ -2061,7 +2060,6 @@ mod tests {
         let argument = u.b.new_node(View::Var { var: p }, 0);
         let info = u.b.js_info(crate::bir::JsPayload::Call(crate::js_ir::CallInfo {
             kind: crate::js_ir::CallKind::MlCall,
-            arity: crate::js_ir::CallArity::Full,
             ..Default::default()
         }));
         let call = u.b.new_node(View::JCall { callee, args: &[argument], info }, 0);
@@ -2228,7 +2226,7 @@ mod tests {
         // `f` (nothing free), then `g` (`v`).
         let (mut u, _, _, [v, _]) = nested(true);
         settle(&Rows::default(), &mut u.b, &u.idents);
-        let lists = free_lists(&u.b, &u.idents);
+        let lists = free_lists(&Rows::default(), &u.b, &u.idents);
         assert_eq!(lists.idents, [u.idents[v.index()]]);
         assert_eq!(lists.ends, [0, 1]);
     }
@@ -2826,10 +2824,10 @@ mod tests {
     }
 
     /// `let f = param => { return param' => [[param], param'] }`, where
-    /// `[param]` was built before the inner scope opened (the eta-expansion
-    /// of a partial application, `apply_with_arity`): the unit, its
-    /// statement, the rows of `f` and the expansion, `param` and `param'`.
-    fn partial_application() -> (Unit, NodeId, [ScopeId; 2], [VarId; 2]) {
+    /// `[param]` was built before the inner scope opened (as the
+    /// argument of an external's dispatch function): the unit, its
+    /// statement, the rows of `f` and the inner function, `param` and `param'`.
+    fn moved_argument() -> (Unit, NodeId, [ScopeId; 2], [VarId; 2]) {
         let mut u = Unit::new();
         let (f, outer_param) = (u.local("f"), u.local("param"));
         let outer = u.header(Some(outer_param), 1);
@@ -2842,8 +2840,8 @@ mod tests {
         let own = u.b.new_node(View::Var { var: fresh }, 0);
         let call = u.b.new_node(View::JArray { values: &[moved, own] }, 0);
         let result = u.ret(call);
-        let (expansion, inner_scope) = u.function(inner, &[result]);
-        let result = u.ret(expansion);
+        let (literal, inner_scope) = u.function(inner, &[result]);
+        let result = u.ret(literal);
         let (f_value, outer_scope) = u.function(outer, &[result]);
         let declare_f = u.declare(f, f_value);
         (u, declare_f, [outer_scope, inner_scope], [outer_param, fresh])
@@ -2852,8 +2850,8 @@ mod tests {
     #[test]
     fn an_expression_built_before_the_scope_opened_is_adopted() {
         // G10: the sites of `[param]` are before the scope's range; without
-        // `adopt` the expansion's free list is empty.
-        let (mut u, _, [outer, inner], [outer_param, fresh]) = partial_application();
+        // `adopt` the inner function's free list is empty.
+        let (mut u, _, [outer, inner], [outer_param, fresh]) = moved_argument();
         assert_eq!(u.free(inner), [FreeRef::var(outer_param)]);
         assert_eq!(u.free(outer), []);
         assert_eq!((u.log().home(outer_param), u.log().home(fresh)), (outer, inner));
@@ -2865,7 +2863,7 @@ mod tests {
     fn the_fresh_parameter_of_a_partial_application_does_not_take_the_name_of_an_adopted_local() {
         // `emit::naming`,
         // `a_function_inherits_the_names_of_what_an_expression_moved_into_it_reads`.
-        let (mut u, statement, _, [outer_param, fresh]) = partial_application();
+        let (mut u, statement, _, [outer_param, fresh]) = moved_argument();
         let (names, replayed) = u.names(&[statement], &[]);
         assert_eq!((name(&names, outer_param), name(&names, fresh)), (Some("param"), Some("param$1")));
         assert_eq!(replayed.unnamed_references, 0);
