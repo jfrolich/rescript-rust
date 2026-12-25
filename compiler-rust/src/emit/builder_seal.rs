@@ -316,7 +316,7 @@ impl<'a> Builder<'a> {
         self.steps += 1;
         let row = self.statement_row(stmt);
         let tail = place & place::TAIL != 0;
-        let stands = match row.kind {
+        match row.kind {
             Kind::Block => Stands::Spliced,
             Kind::While => Stands::Loop,
             Kind::Declare | Kind::Rest if row.aux >> 2 == UsedStats::DeadPure as u8 => Stands::Out,
@@ -368,8 +368,7 @@ impl<'a> Builder<'a> {
                 Stands::Here
             }
             _ => Stands::Here,
-        };
-        stands
+        }
     }
 
     /// The one statement of list `index` of `stmt`, when it is one. O(1).
