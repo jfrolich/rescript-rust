@@ -20,7 +20,6 @@ pub struct Imported {
     modules: Vec<js::ModuleId>,
     exports: Vec<Ident>,
     export_set: ahash::AHashSet<Ident>,
-    reservations: Vec<Ident>,
     side_effect: Option<String>,
     /// Number of source occurrences decoded, including statement lists.
     pub steps: usize,
@@ -30,7 +29,7 @@ impl Imported {
     /// Plain J tree built by lowering, before export coercion and dependency discovery.
     pub(super) fn from_lowering(arena: Bir, root: NodeId, idents: Vec<Ident>) -> Self {
         Self { arena, root, idents, modules: vec![], exports: vec![],
-            export_set: Default::default(), reservations: vec![], side_effect: None, steps: 0 }
+            export_set: Default::default(), side_effect: None, steps: 0 }
     }
 }
 
@@ -931,7 +930,6 @@ pub fn import_js(p: &j::JsDepsProgram) -> Result<Imported, Unsupported> {
         modules: p.modules.clone(),
         exports: p.program.exports.clone(),
         export_set: p.program.export_set.clone(),
-        reservations: p.program.name_reservations.clone(),
         side_effect: p.side_effect.clone(),
         steps,
     })
@@ -1665,7 +1663,6 @@ pub(crate) fn export_lowered(p: &Imported) -> Result<Exported, Unsupported> {
             block,
             exports: p.exports.clone(),
             export_set: p.export_set.clone(),
-            name_reservations: p.reservations.clone(),
         },
         modules: p.modules.clone(),
         side_effect: p.side_effect.clone(),
@@ -1748,7 +1745,6 @@ mod tests {
         assert_eq!(p.modules, q.modules);
         assert_eq!(p.program.exports, q.program.exports);
         assert_eq!(p.program.export_set, q.program.export_set);
-        assert_eq!(p.program.name_reservations, q.program.name_reservations);
         assert_eq!(p.side_effect, q.side_effect);
         let again = import_js(&q).unwrap();
         assert_eq!(imported.arena.dump(), again.arena.dump());
@@ -2162,7 +2158,6 @@ mod tests {
         let mut p = program(a, vec![decl, use_]);
         p.program.exports.push(id);
         p.program.export_set.insert(id);
-        p.program.name_reservations.push(ident(9));
         roundtrip(&p);
         let i = import_js(&p).unwrap();
         let v = VarId(0);

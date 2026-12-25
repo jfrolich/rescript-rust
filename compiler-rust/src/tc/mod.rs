@@ -242,6 +242,9 @@ mod member_oracle;
 mod member_tests;
 #[cfg(test)]
 mod driver_tests;
+// The bridge from a checked unit to today's lowering. (R5c)
+#[cfg(test)]
+mod r5c_tests;
 #[cfg(test)]
 mod partial_tests;
 #[cfg(test)]
