@@ -833,10 +833,16 @@ fn get_expression_from_payload(attr: &Attribute, arena: &ParseArena) -> Result<E
 /// function that needs it, and the new checker has one row a node. O(its nodes).
 fn user_expression(attr: &Attribute, arena: &mut ParseArena) -> SpiceResult<Expression> {
     let expr = get_expression_from_payload(attr, arena)?;
+    own_copy(&expr, arena)
+}
+
+/// `expr` for one more place of a codec, sharing no node with it. A name or a constant has
+/// no node below it. O(its nodes).
+fn own_copy(expr: &Expression, arena: &mut ParseArena) -> SpiceResult<Expression> {
     if matches!(expr.pexp_desc, ExpressionDesc::Pexp_ident(_) | ExpressionDesc::Pexp_constant(_)) {
-        return Ok(expr);
+        return Ok(expr.clone());
     }
-    crate::binary_ast::mapper_from0::copy_expression(arena, &expr)
+    crate::binary_ast::mapper_from0::copy_expression(arena, expr)
         .map_err(|error| error.to_string())
 }
 
@@ -1850,7 +1856,7 @@ fn records_generate_encoder(
             arena,
         );
         let tuple_expr = if field.is_optional || field.is_option {
-            expr_tuple(vec![field.key.clone(), encoded], arena)
+            expr_tuple(vec![own_copy(&field.key, arena)?, encoded], arena)
         } else {
             let some_expr = expr_construct_with_loc(
                 {
@@ -1861,7 +1867,7 @@ fn records_generate_encoder(
                 arena.dummy_loc(),
                 arena,
             );
-            expr_tuple(vec![field.key.clone(), some_expr], arena)
+            expr_tuple(vec![own_copy(&field.key, arena)?, some_expr], arena)
         };
         arr_items.push(tuple_expr);
     }
@@ -1902,7 +1908,7 @@ fn records_generate_flat_decoder_expr(
     fields: &[ParsedRecordField],
     constructor_name: Option<StrIdx>,
     arena: &mut ParseArena,
-) -> Expression {
+) -> SpiceResult<Expression> {
     let dict_expr = expr_ident_path_mknoloc(arena, &["dict"]);
     let v_idx = arena.spice_field_v();
     arena.register_shareable_literal(" missing");
@@ -1916,7 +1922,7 @@ fn records_generate_flat_decoder_expr(
                     expr_ident_path(arena, &["Dict", "get"]),
                     vec![
                         (ArgLabel::Nolabel, dict_expr.clone()),
-                        (ArgLabel::Nolabel, field.key.clone()),
+                        (ArgLabel::Nolabel, own_copy(&field.key, arena)?),
                     ],
                     false,
                     arena.dummy_loc(),
@@ -2041,7 +2047,7 @@ fn records_generate_flat_decoder_expr(
                     )
                 } else {
                     let missing = expr_constant(arena.string_constant(" missing"), arena);
-                    let key = field.key.clone();
+                    let key = own_copy(&field.key, arena)?;
                     let msg = expr_concat(arena, key, missing);
                     let v_loc = arena.dummy_loc();
                     let v_expr = expr_ident_from_str_idx(arena, v_idx, v_loc);
@@ -2060,7 +2066,7 @@ fn records_generate_flat_decoder_expr(
             }
             None => {
                 let missing = expr_constant(arena.string_constant(" missing"), arena);
-                let key = field.key.clone();
+                let key = own_copy(&field.key, arena)?;
                 let msg = expr_concat(arena, key, missing);
                 let v_loc = arena.dummy_loc();
                 let v_expr = expr_ident_from_str_idx(arena, v_idx, v_loc);
@@ -2149,7 +2155,7 @@ fn records_generate_flat_decoder_expr(
             arena.dummy_loc(),
             arena,
         );
-        let field_key = field.key.clone();
+        let field_key = own_copy(&field.key, arena)?;
         let error_path = expr_field_with_loc(
             e_expr,
             {
@@ -2171,7 +2177,7 @@ fn records_generate_flat_decoder_expr(
         );
     }
 
-    acc
+    Ok(acc)
 }
 
 fn records_generate_decoder(
@@ -2250,7 +2256,7 @@ fn records_generate_decoder(
         vec![
             case(
                 json_obj_pat,
-                records_generate_flat_decoder_expr(fields, None, arena),
+                records_generate_flat_decoder_expr(fields, None, arena)?,
                 arena,
             ),
             case(pat_any(arena), error_expr, arena),
@@ -2328,7 +2334,7 @@ fn records_generate_inline_encoder_expr(
                 arena,
             )
         };
-        let key = field.key.clone();
+        let key = own_copy(&field.key, arena)?;
         arr_items.push(expr_tuple(vec![key, value], arena));
     }
 
@@ -2366,11 +2372,7 @@ fn records_generate_inline_decoder_expr(
         .iter()
         .map(|decl| records_parse_decl(settings, decl, arena))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(records_generate_flat_decoder_expr(
-        &fields,
-        Some(constructor_name),
-        arena,
-    ))
+    records_generate_flat_decoder_expr(&fields, Some(constructor_name), arena)
 }
 
 fn variants_prefix_inline_payload_error(decoded: Expression, arena: &mut ParseArena) -> Expression {
@@ -2525,6 +2527,19 @@ fn variants_inline_record_payload_pattern(
         ppat_loc: arena.dummy_loc(),
         ppat_attributes: Attributes::new(),
     }
+}
+
+/// `Array.getUnsafe(json_arr, 0)`: the name of the constructor in JSON.
+fn json_arr_head(arena: &mut ParseArena) -> Expression {
+    let array = expr_ident_path(arena, &["json_arr"]);
+    let first = expr_constant(Constant::Integer(arena.intern_string("0"), None), arena);
+    expr_apply(
+        expr_ident_path(arena, &["Array", "getUnsafe"]),
+        vec![(ArgLabel::Nolabel, array), (ArgLabel::Nolabel, first)],
+        false,
+        arena.dummy_loc(),
+        arena,
+    )
 }
 
 fn variants_generate_encoder_case(
@@ -3211,25 +3226,13 @@ fn variants_generate_codecs(
             for decl in &parsed {
                 cases.push(variants_generate_decoder_case(settings, decl, arena)?);
             }
-            let json_arr_expr = expr_ident_path(arena, &["json_arr"]);
-            let head_expr = expr_apply(
-                expr_ident_path(arena, &["Array", "getUnsafe"]),
-                vec![
-                    (ArgLabel::Nolabel, json_arr_expr.clone()),
-                    (
-                        ArgLabel::Nolabel,
-                        expr_constant(Constant::Integer(arena.intern_string("0"), None), arena),
-                    ),
-                ],
-                false,
-                arena.dummy_loc(),
-                arena,
-            );
+            let head_expr = json_arr_head(arena);
+            let unknown = json_arr_head(arena);
             let default_case = case(
                 pat_any(arena),
                 {
                     let invalid_ctor = expr_constant_literal(arena, "Invalid variant constructor");
-                    expr_spice_error_variants(arena, invalid_ctor, head_expr.clone(), None)
+                    expr_spice_error_variants(arena, invalid_ctor, unknown, None)
                 },
                 arena,
             );
@@ -3897,26 +3900,14 @@ fn polyvars_generate_codecs(
             for row in row_fields {
                 cases.push(polyvars_generate_decoder_case(settings, row, arena)?);
             }
-            let json_arr_expr = expr_ident_path(arena, &["json_arr"]);
-            let head_expr = expr_apply(
-                expr_ident_path(arena, &["Array", "getUnsafe"]),
-                vec![
-                    (ArgLabel::Nolabel, json_arr_expr.clone()),
-                    (
-                        ArgLabel::Nolabel,
-                        expr_constant(Constant::Integer(arena.intern_string("0"), None), arena),
-                    ),
-                ],
-                false,
-                arena.dummy_loc(),
-                arena,
-            );
+            let head_expr = json_arr_head(arena);
+            let unknown = json_arr_head(arena);
             let default_case = case(
                 pat_any(arena),
                 {
                     let invalid_ctor =
                         expr_constant_literal(arena, "Invalid polymorphic variant constructor");
-                    expr_spice_error_polyvars(arena, invalid_ctor, head_expr.clone(), None)
+                    expr_spice_error_polyvars(arena, invalid_ctor, unknown, None)
                 },
                 arena,
             );

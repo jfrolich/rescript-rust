@@ -923,11 +923,18 @@ mod tests {
             format!("A(@spice.codec({user}) int) | B"),
             "{@spice.default(f(x => x)) a: int, @spice.key(k(\"a\")) b?: int}".to_string(),
             "{@spice.default(f(x => x)) @spice.key(k(\"a\")) a: option<int>}".to_string(),
-            "@spice.as(k(\"a\")) A | @spice.as(k(\"b\")) B".to_string(),
+            "{@spice.key(k(\"a\")) a: int}".to_string(),
+            "A({@spice.key(k(\"a\")) a: int}) | B".to_string(),
+            "@spice.as(\"a\") A | @spice.as(\"b\") B".to_string(),
         ] {
             sources.push(format!("@spice type t = {shape}"));
         }
         sources.push("@spice @spice.fallback(f(x => x)) type t = {a: int}".to_string());
+        for tag in ["", " @tag(\"kind\")", "({legacyWrite: true})"] {
+            sources.push(format!(
+                "@spice @spice.serde{tag} type t = @spice.alias(\"z\") A | @spice.alias(\"y\") B(int) | C({{a: int}})"
+            ));
+        }
         sources.push("@spice type t<'a> = {v: 'a, w: array<'a>}".to_string());
         sources.push("@spice type rec t = {v: int, next: option<t>}".to_string());
         let mut shared = Vec::new();
