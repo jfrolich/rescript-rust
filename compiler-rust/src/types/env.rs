@@ -1894,10 +1894,7 @@ impl Env {
                 .modules
                 .visible_local_entries()
                 .filter_map(|(id, decl)| match &decl.md_type {
-                    ModuleType::MtyAlias(..) | ModuleType::MtyIdent(_) => {
-                        let target = decl.md_type.ident_or_alias_path().unwrap();
-                        Some((*id, *target))
-                    }
+                    ModuleType::MtyAlias(_, target) => Some((*id, **target)),
                     _ => None,
                 })
                 .collect();
