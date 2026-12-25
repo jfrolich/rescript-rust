@@ -26,7 +26,7 @@ use crate::types::env::Env;
 use crate::types::path::PathView;
 use crate::types::type_expr::{LOWEST_LEVEL, TypeExprRef};
 use crate::types::typecore::{
-    PathUse, TypeCheckContext, TypeCoreError, annotation_variable_name,
+    TypeCheckContext, TypeCoreError, annotation_variable_name,
     resolve_type_constructor_path, transl_type, transl_type_fixed, type_binding, type_exp,
     type_expression,
 };
