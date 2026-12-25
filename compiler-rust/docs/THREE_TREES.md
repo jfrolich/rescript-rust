@@ -3414,7 +3414,7 @@ files and end state fixed here; each gets its skeleton and tests from a
 design turn, T6l first. T6u, T6v and the T4 slices need a design turn
 each.
 
-**T6y: what is known.** Not designed. Measured before T6f, with the emitter that
+**T6y: what is known.** Measured before T6f, with the emitter that
 slice replaced ("the emitter" below), on the 920 sources of `tests/tests` and the
 runtime, one output each with a source map, with every refusal counted instead of
 taken; an output can have several.
@@ -3469,6 +3469,72 @@ fixtures of the JavaScript parity test. The new lowering gives the same
 mappings as the lowering in use on the runtime, `tests/tests` and the fixtures
 (check mode with source maps on). The fixture `source_map_positions` has one
 form per kind of place that differed before; check mode compares it in CI.
+
+*Decision: positions are computed from the tokens `oxc_codegen` maps.* A located
+node without a token of its own begins at a known number of bytes before the first
+mapped token in it. That number is the parentheses `oxc_codegen` writes between
+them, and for an arrow function its `(` or `() => `. It depends on the nodes from
+the located one down to the token and on the place of the first, not on the text.
+
+| Considered | Why not |
+| --- | --- |
+| A mark in the text, removed afterwards | A mark needs a node, and a node around an operand changes which parentheses are written |
+| A patched `oxc_codegen` | A copy to keep up with each release, for what can be computed |
+
+Evidence: `emit/start.rs` compares the rule with `oxc_codegen` for up to three of
+54 forms in each other in 53 places, 1,182,642 texts, by the exact offset of the
+token. A form or place that is not in its tables is not covered.
+
+*Which side of a parenthesis.* One that the precedence of the node asks for belongs
+to it, so its position is before: `x * |(y + z)`, `-|(x + y)` (OCaml, compiled and
+decoded). One its context adds, for an object or a function at the start of a
+statement or as the body of an arrow, comes before the position. An object there
+that is an operand, `({a: 1}).a = 2`, has its parenthesis from its own level
+(`js_dump.ml:1012`), so its position is before.
+
+Not covered by the rule, each with a way of its own: the clauses of a `switch`, raw
+JavaScript, which goes in after printing, and a node printed as another.
+
+**T6y as built.** `Build` gives each located node a row of `Spans` as its span; the
+seal keeps it on the node that is printed (`carry`). With a source map only, `place`
+(`emit/start.rs`) walks the sealed tree once and moves each position to the first
+token `oxc_codegen` maps in the node, with the columns between them. A token that
+several nodes begin with has them all (`Joined`); of those at one column the
+outermost stays. The text of raw JavaScript is put in first, and `Moves` shifts the
+tokens behind it. No output is refused for its source map but for the capacity.
+
+What the comparison of the corpora found, each a rule now:
+
+| Form | Rule |
+| --- | --- |
+| A mapping at the column of the one before it | `oxc_codegen` keeps the later one, so an assignment to a member gives its position to the first token of the target |
+| The same span twice in a row | `oxc_codegen` leaves the second out, so the closing tag of an element has a span of its own (`Spans::again`) |
+| JSON literals and directives, which are parsed | Their nodes have the spans of their own text: taken away |
+| Raw JavaScript of which only a comment is printed | No position (`js_dump.ml:1237`) |
+| The tag of an element | A position in both tags, but not for a string (`js_dump.ml:1060`) |
+
+*How it is compared.* The two printers lay a file out differently, so a position is
+the number of the JavaScript token it stands before (`emit/sourcemap_compare.rs`),
+with the parentheses between the two. The test of the corpora and
+`tests/oxc_sourcemap_oracle.rs` use this one comparison.
+
+*Accepted difference: joined positions.* The printer in use writes, as OCaml does,
+`(s.charCodeAt(j) << 8) | w`, with the position of the `<<` at the `(` and that of
+the call behind it. `oxc_codegen` leaves the parentheses out, so both are at one
+column, where OCaml's own rule keeps the first, the outermost
+(`js_source_map.ml:180`). A mapping may be missing only when no parenthesis is
+left between it and the one kept before it; the outermost always stays, and one
+more of ours is never accepted. This is about the new printer only.
+
+| Corpus, outputs with a source map | Joined | On two lines of the source |
+| --- | --- | --- |
+| The runtime, both module formats | 12 | 2 |
+| `tests/tests` | 20 | 10 |
+| `tests/build_tests/source_map`, both module formats | 0 | 0 |
+
+Of 33,678 mappings in all; the others are equal. The number per corpus is an exact
+figure in the test (`JOINED`). On two lines, an error in the inner part is reported
+at the line of the outer one.
 
 *Accepted difference.* With an output directory of `.` OCaml counts the dot as a
 directory and writes `../A.res` for a source beside its output, a file that does
@@ -8121,30 +8187,34 @@ The cause is wider than that form: the pass does not map such an argument, so
 any declaration that is dead there stays in the tree for the passes that
 follow, and what it reads counts. The splice leaves none.
 
-*Owed before the flip:* a declaration without a use whose value has an effect.
-OCaml makes it a statement after the pass and does not map the value
-(`js_pass_flatten_and_mark_dead.ml:190`), so a read of a block stays a read in
-it, and the block stays declared. Both programs do the same, and the backend in
-use has OCaml's text:
+*What the pass leaves dead* (`Declaration::left`): a dead declaration that
+`Plan::decide` does not visit, in an argument of a spliced call or in the value
+of another dead declaration, and a function whose call stands above it or in
+itself. The next
+pass takes it out (`js_pass_flatten_and_mark_dead.ml:178-191`), and does two
+things otherwise. It keeps the location of the declaration. And it does not map
+the value of one with an effect, so in that value a read of a block stays a
+read, a block is not taken apart, and a sequence keeps its trivial side:
 
 ```rescript
-let g = (n, s: t) => {
-  let run = (k: unit => int) => { let x = later(k); let y = later(k); ext(x, y) }
-  switch n {
-  | 0 =>
-    run(() => {
-      let t = {x: s.a, y: later(1)}
-      let u = later(t.y)
-      ignore(u)
-      ext(t.y, t.x)
-    })
-  | _ => 0
-  }
+let g = (s: t) => {
+  let u = later(() => {
+    let t = {x: s.a, y: later(1)}
+    let w = later(t.y)
+    ignore(w)
+    ext(t.y, t.x)
+  })
+  ignore(u)
+  1
 }
 ```
 
-OCaml writes `later(t.y)` for `u`, and declares `t`; the lowering writes
-`later(t_y)` and no `t`. No unit of the corpora has it.
+Both write `later(t.y)` for `w` and keep `t`: `u` is visited and `w` is not.
+`project.rs` asks for a read and for a block whether it stands in such a value
+(`Plan::unmapped`), by the owners of the node, each passed once; O(1) in a unit
+without one. An assignment to an element in such a value counts for the other
+reads of it, which the pass does not see
+(`unused_values_in_callbacks.res`, `unused_value_source_map`).
 
 A dead function that reads a field of a record rest makes the backend in use
 name the field `__rest_field0` instead of `__unused0`. Only units made by the
@@ -8370,6 +8440,8 @@ itself has the same rule where it is built (`jm11_projection`, js_exp_make.ml:56
   every read of `t[0]` stays, before the assignment too ("forms where OCaml's
   program does not run", 8). `Projections::replace` goes over the references to
   `t` twice, first for the positions that are written.
+- *A read in a value the pass does not map stays*, and so does a block declared
+  there (T4g, "What the pass leaves dead").
 - *A replaced read can leave `undefined` as the value of a declaration*, which is
   written, `let q = undefined;`. The splice declares its parameters in the
   replay, after the rule, where the pass has declared them before
@@ -9269,7 +9341,7 @@ reads a variable that is declared nowhere, or it is another program than the
 source. The new side writes the program that was meant, so the comparison at the
 flip differs in 2 and 12; the printer in use writes the others as the new side
 does. A difference that is
-not in this list, nor in the next one, nor owed in T4g, is a defect. No unit of the corpora has one. The text of OCaml was made with the OCaml
+not in this list, nor in the next one, nor said in T4g, is a defect. No unit of the corpora has one. The text of OCaml was made with the OCaml
 compiler from the source shown; `ext` and `later` are externals.
 
 1. *A function called above its declaration* (T4g, "What differs from the
@@ -9604,7 +9676,7 @@ without a decision of its own; a difference that is in neither list is a defect.
 
 In 8 to 11 OCaml's program computes another value than the source, but for the
 `int` of 10. The new side and the compiler in use agree, and compute the source's
-but for the two cases at the end of 8
+but for the three cases at the end of 8
 (`where_ocaml_computes_another_value_the_source_s_is_kept`).
 
 8. *A field of a record that was coerced to a type with its fields in another
@@ -9640,8 +9712,10 @@ but for the two cases at the end of 8
 
    *Still wrong, as in OCaml:* two arms that OCaml prints as one, `| A({b}) => b
    | B({b}) => b` with `b` at one position in `w`, when `v` has it elsewhere in
-   `B`: the one arm that is left says `A`. And a read through an `%identity`
-   cast to a type that gives the constructor another name.
+   `B`: the one arm that is left says `A`. A read through an `%identity` cast to
+   a type that gives the constructor another name. And a read of an inline record
+   at position 1,024 or later in the type of the read: there is no room for the
+   constructor beside such a position (`FieldPos::of`).
 9. *A sum of floats whose integer literals overflow.* OCaml adds the literals as
    `int32` (`js_exp_make.ml:1598-1618`): -2147483648 for the first, `x +
    -2147483648` for the second. Ours adds only what does not overflow, and writes
@@ -9809,12 +9883,12 @@ not proved.
 
 | `Unsupported` | Where | Reached by | Removed by |
 | --- | --- | --- | --- |
-| source map: located compound expression, statement without start token, string concatenation, switch clause markers, verbatim raw JavaScript | `locate`, `locate_statement`, `write_arrow`, `write_method`, `seal` (a located node whose print form has no token), `print`, `emit/build.rs` | most outputs with a source map | T6y |
+| source map: located compound expression, statement without start token, string concatenation, switch clause markers, verbatim raw JavaScript | `place` (`emit/start.rs`), `carry` and `locate_*`, `Moves` (`emit/raw.rs`) | none | written since T6y |
 | non-variable existing range target | `for_range_existing` | none: the target is the loop's variable | T6v, which makes the call |
 | statement comment | `emit/build.rs` | nothing in the corpora | T6s, with the walk |
 | non-decoration expression comment | the naming pass | nothing in the corpora | T6s, with the pass |
 | raw statement in expression position | `print` | none: `%%raw` is an item | T6v |
-| source map: span capacity | `Spans::span` | none: 1.4 billion located nodes | stays |
+| source map: span capacity | `Spans::span` | none: 0.4 billion located nodes | stays |
 
 The refusals of the naming pass go with it (T6s). T6e removed three: a sequence
 in a container of JSX and a directive that is no string are written, and an
@@ -10014,8 +10088,8 @@ block at the top (1262) and `while (1)` (1299).
 - *T6v.* A global that prints as `globalThis.name` as the bound of a range loop
   stays a name to `for_range`, so the bound is read on each turn; OCaml
   rewrites it first and computes it once. No unit has one.
-- *T6y.* The span of a node that is omitted, of a declaration that prints as its
-  value and of a function that prints as its callee is what `seal` refuses.
+- *T6y.* A statement that prints nothing has no position; one of a declaration or a
+  function that prints as another node goes to what is printed.
 - *T6s.* `walk::{prints_declaration, eta_target, function_form,
   omitted_expression, else_omitted, else_if}` have no reader
   after T6f but the naming pass.
@@ -10053,8 +10127,8 @@ walk, seal, print (`emit/program.rs`, `Worker::emit`).
    both O(1). After a larger unit, a unit allocates in the arena, for its names
    and in `oxc_codegen`, and the large unit costs it nothing
    (`a_unit_after_a_large_one_costs_what_it_costs`).
-3. *A switch with a position on a clause is refused with a source map*, as
-   before: no token of the tree stands for the clause (T6y).
+3. *The position of a clause of a `switch` is that of its value*, as in OCaml
+   (`js_dump.ml:521`): no token of the tree stands for the clause.
 4. *The audit of raw JavaScript* (tests of the raw text) covers what a programmer
    wrote. The parentheses a sequence in JSX gets are pieces too, but no raw text.
 5. *JSON is parsed by `oxc_parser`, and not by a walk of its own with an explicit
@@ -10108,10 +10182,8 @@ optimized build has to: `scripts/compare_build_instructions.py` with
   the lowering calls (`release`, `copy`, `substitute`, the readers of a statement)
   is marked `expect(dead_code)` outside tests, so the mark has to go with the first
   caller.
-- *T6y.* `Build` refuses two positions itself: a string concatenation in a unit with
-  a source map, and a clause with a position. The other refusals are the builder's.
 - *T6s.* With the naming pass go `walk.rs`, `build.rs` and the map of decision 1. No
-  output of the corpora without a source map is refused any more.
+  output of the corpora is refused any more.
 
 ### 11.5 Worker prompt for T4b
 

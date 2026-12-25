@@ -97,6 +97,7 @@ pub(super) fn report(worker: &Worker, unit: &Unit<'_>) -> Result<Vec<Reported>, 
                 }
             }
             WarningKind::Match => worker.of_match(&worker.w.found[row.a as usize])?,
+            WarningKind::External => worker.w.external[row.a as usize].warning.clone(),
             WarningKind::AmbiguousName
             | WarningKind::ToplevelExpression
             | WarningKind::IllegalPayload
@@ -184,7 +185,9 @@ impl Scopes {
                 26 => Warning::UnusedVariable { name },
                 _ => Warning::UnusedVariableStrict { name },
             },
-            BinderKind::Let | BinderKind::External => Warning::UnusedValueDeclaration { name },
+            BinderKind::Let | BinderKind::External | BinderKind::RelativeExternal => {
+                Warning::UnusedValueDeclaration { name }
+            }
             BinderKind::Alias => Warning::UnusedVariable { name },
             BinderKind::Variable => Warning::UnusedVariableStrict { name },
             BinderKind::Type => Warning::UnusedTypeDeclaration { name },
@@ -349,11 +352,12 @@ impl Worker {
             LONG => pats.lists[fields - 1] as usize,
             len => len as usize,
         };
-        // In the order of the declaration, two words a field.
+        // In the order of the declaration, two words a field. Two fields can be
+        // written by two spellings of the type, whose rows are apart.
         let mut written = pats.lists[fields..fields + 2 * count]
             .iter()
             .step_by(2)
-            .map(|word| (word & !FIELD_OPTIONAL) - first)
+            .map(|word| self.decls.place_of(&self.c.g, word & !FIELD_OPTIONAL).1)
             .peekable();
         let len = match foreign {
             None => self.decls.row_of(owner).member_len,

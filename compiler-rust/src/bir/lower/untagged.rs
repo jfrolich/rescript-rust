@@ -442,6 +442,17 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         );
         let (program, actions) =
             self.untagged_program(&dispatch, operands, fallback, cx.switch_depth);
+        // lam_compile.ml:983-1002: a clause that stands both outside and inside a
+        // `switch` is compiled for each, so the second binds variables of its own.
+        // One step per clause.
+        for arm in 0..self.untagged_storage.cache.len() {
+            let [outside, inside] = self.untagged_storage.cache[arm];
+            if outside != NONE && inside != NONE {
+                let second = actions.range().start + outside.max(inside) as usize;
+                let source = self.untagged_storage.actions.values[second].source;
+                self.untagged_storage.actions.values[second].source = self.copy_source(source);
+            }
+        }
         aliases.clear();
         self.untagged_storage.aliases = aliases;
         self.untagged_dispatch = dispatch;

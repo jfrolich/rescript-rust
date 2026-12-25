@@ -9,14 +9,18 @@ use super::unit::{Opens, Unit};
 use crate::diagnostics::WarningConfig;
 use crate::driver::{CompilerOptions, compile_source_in_process};
 use crate::parse_arena::{LocIdx, ParseArena};
+use crate::parser::code_frame::has_printable_range;
 
 /// The warnings whose rows `Worker::check_unit` makes and whose text is built.
-const RAISED: &str =
+pub(super) const RAISED: &str =
     "-a+3+8+9+11+12+20+23+26+27+28+30+32+33+34+37+38+39+43+44+45+52+56+57+60+111";
 
-/// `line:first-last` as both compilers print it.
+/// `line:first-last` as both compilers print it; nothing for a place that is none.
 fn place(arena: &ParseArena, loc: u32) -> String {
     let (start, end) = (arena.loc_start(LocIdx(loc)), arena.loc_end(LocIdx(loc)));
+    if !has_printable_range(start, end) {
+        return String::new();
+    }
     let (first, last) = (start.cnum - start.bol + 1, end.cnum - end.bol);
     match (start.line == end.line, first == last) {
         (true, true) => format!("{}:{first}", start.line),
@@ -41,16 +45,25 @@ fn new_reports(side: &mut NewSide, opens: &[String], text: &str) -> Vec<String> 
         },
         ..unit_of(&arena, &structure)
     };
+    reports_of(side, &unit, text)
+}
+
+/// The warnings of a unit the new checker accepts.
+pub(super) fn reports_of(side: &mut NewSide, unit: &Unit<'_>, text: &str) -> Vec<String> {
     let NewSide { worker, units, .. } = side;
     let checked = worker
-        .check_unit(&unit, units)
+        .check_unit(unit, units)
         .unwrap_or_else(|stop| panic!("{text}: {stop:?}"));
-    let reports = checked.report(&unit).expect(text);
+    let reports = checked.report(unit).expect(text);
     reports
         .iter()
         .map(|report| {
             let message = report.warning.message();
-            format!("{} {}", place(&arena, report.loc), said(message.lines()))
+            format!(
+                "{} {}",
+                place(unit.arena, report.loc),
+                said(message.lines())
+            )
         })
         .collect()
 }
@@ -63,9 +76,18 @@ fn todays_reports(library: &Library, opens: &[String], text: &str) -> Vec<String
         warning_specs: vec![RAISED.to_string()],
         ..Default::default()
     };
+    todays_reports_with(library, &options, text)
+}
+
+/// The warnings of a unit today's checker accepts with the options given.
+pub(super) fn todays_reports_with(
+    library: &Library,
+    options: &CompilerOptions,
+    text: &str,
+) -> Vec<String> {
     let registry = &library.registry;
     let compiled =
-        compile_source_in_process(text, "Case.res", "Case", &options, registry, false, None)
+        compile_source_in_process(text, "Case.res", "Case", options, registry, false, None)
             .unwrap_or_else(|error| panic!("{text}: {error}"));
     let mut plain = String::new();
     let mut parts = compiled.warnings.split('\u{1b}');
@@ -77,15 +99,16 @@ fn todays_reports(library: &Library, opens: &[String], text: &str) -> Vec<String
         .split("Warning number")
         .skip(1)
         .map(|report| {
-            let (_, report) = report.split_once("Case.res:").unwrap();
+            let (_, report) = report.split_once("Case.res").unwrap();
             let (place, message) = report.split_once('\n').unwrap();
+            let place = place.trim_start_matches(':');
             let message = message.lines().filter(|line| !line.contains(['│', '┆']));
             format!("{place} {}", said(message))
         })
         .collect()
 }
 
-const OLD: &str = "\
+pub(super) const OLD: &str = "\
 @deprecated(\"t gone\") type t = int
 @deprecated type p<'a> = array<'a>
 type v = A | @deprecated(\"c gone\") B(int) | @deprecated({migrate: 1}) C | @deprecated({reason: \"r\", migrate: 1}) D
@@ -109,6 +132,7 @@ module Other = Sub
 @deprecated(\"m
 gone\")
 module Dm = {
+  @deprecated(\"in m\") type s = int
   let u = 1
   module In = {
     let k = 1
@@ -121,7 +145,7 @@ module Dr = {
 ";
 
 /// The programs, and how many warnings each has.
-const PROGRAMS: &[(&str, usize)] = &[
+pub(super) const PROGRAMS: &[(&str, usize)] = &[
     ("let a = Old.v", 1),
     ("let a = v", 1),
     ("let a = moved", 1),
@@ -167,9 +191,35 @@ const PROGRAMS: &[(&str, usize)] = &[
         "type q = {a: int, b?: int, c: int}\nlet f = ({b: ?b, c}: q) => (b, c)",
         1,
     ),
+    // Fields by two spellings of the type, whose rows are apart: `y`, then `z`.
+    (
+        "let f = r => switch r { | {Old.x: 1, Too.O.z: 3} => 1 | _ => 2 }",
+        1,
+    ),
+    (
+        "let f = r => switch r { | {Old.y: 1, Too.O.x: 3} => 1 | _ => 2 }",
+        1,
+    ),
     ("let f = (r: Old.r) => {...r, x: 1, y: 2, z: 3}", 1),
     ("let f = () => {hide.w = 1}", 1),
     ("let rec f = x => x\nlet rec g = x => g(x)", 1),
+    // The approximation of a body reports no use of its own.
+    ("let rec f = x => (f(x): Old.t)", 1),
+    ("let f = x => (x: Old.Dm.s)", 2),
+    ("let rec f = x => (f(x): Old.Dm.s)", 2),
+    ("let rec f = x => (f(x): (Old.Dm.s, Old.t))", 3),
+    // A value that is typed twice: what nobody uses is told twice, but for the name of
+    // a `let rec` that its own group uses.
+    ("type t<'a> = list<'b> constraint 'a = array<'b>\ntype r = {k: 'b. t<array<'b>>}\nlet mk = _ => list{}\nlet x = {k: mk({let g = 1; 1})}", 2),
+    ("type t<'a> = list<'b> constraint 'a = array<'b>\ntype r = {k: 'b. t<array<'b>>}\nlet mk = _ => list{}\nlet x = {k: mk({let rec g = x => g(x); 1})}", 1),
+    ("type t<'a> = list<'b> constraint 'a = array<'b>\ntype r = {k: 'b. t<array<'b>>}\nlet mk = _ => list{}\nlet x = {k: mk({let rec g = x => h(x) and h = x => g(x); 1})}", 2),
+    ("type t<'a> = list<'b> constraint 'a = array<'b>\ntype r = {k: 'b. t<array<'b>>}\nlet mk = _ => list{}\nlet x = {k: mk({let rec g = x => g(x) and h = x => g(x); 1})}", 3),
+    ("type t<'a> = list<'b> constraint 'a = array<'b>\ntype r = {k: 'b. t<array<'b>>}\nlet mk = _ => list{}\nlet x = {k: mk({let rec g = x => g(x); {k: mk({let rec h = x => h(x); 1})}})}", 2),
+    ("type t<'a> = list<'b> constraint 'a = array<'b>\ntype r = {k: 'b. t<array<'b>>}\nlet mk = _ => list{}\nlet x = {k: mk({k: mk({k: mk({let rec g = x => g(x); 1})})})}", 1),
+    // One partial match and no other: a default is in no parameter's own match.
+    ("type o = N | S(int)\nlet f = (~a as S(x)=N, ()) => x", 1),
+    // This one would fit the option of the parameter too.
+    ("let f = (~a as Some(x)=Some(1), ()) => x", 1),
     // A partial match is told at once, a case that is not needed at the end.
     (
         "type s = P | Q\nlet f = (x: s) => switch x { | P => 1 }\nlet a = v\nlet g = (x: s) => switch x { | P => 1 | Q => 2 | _ => v }\nlet h = (x: s) => switch x { | Q => 1 }\nlet b = moved",
@@ -211,7 +261,7 @@ const PROGRAMS: &[(&str, usize)] = &[
 /// Every text and place is today's, in its order.
 #[test]
 fn the_warnings_of_a_unit_are_todays() {
-    let library = Library::new(&[("Old", OLD)]);
+    let library = Library::new(&[("Old", OLD), ("Too", "module O = Old")]);
     let opens = ["Old".to_string()];
     let mut side = library.worker();
     let mut wrong = Vec::new();

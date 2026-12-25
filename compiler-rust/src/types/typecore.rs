@@ -45,6 +45,7 @@ use crate::types::typedtree::{
     TExprIdx, TExprList, TPatIdx, TypedArena, TypedSignatureItem, TypedSignatureItemDesc,
     ValueBinding,
 };
+use crate::types::typemod::PathNames;
 use crate::types::{
     Env, Path, RowField, TypeArg, TypeContext, TypeDesc, TypeError, TypeExprRef, TypeExprRefMap,
     UnifyState, ValueDescription,
@@ -2628,7 +2629,7 @@ pub fn convert_constant(
 // ============================================================================
 
 /// Convert a parser ArgLabel to a types ArgLabel (for TypeContext methods).
-fn convert_arg_label_for_ctx(
+pub(crate) fn convert_arg_label_for_ctx(
     lbl: &crate::parser::ast::ArgLabel,
     arena: &ParseArena,
     ctx: &TypeContext,
@@ -7346,10 +7347,13 @@ impl RecordRestError {
     }
 }
 
-/// Ctype.extract_concrete_typedecl (compiler/ml/ctype.ml:1248-1261) followed by
+/// Ctype.extract_concrete_typedecl (compiler/ml/ctype.ml:1290-1303) followed by
 /// instance_declaration and param/arg unification
 /// (compiler/ml/typecore_record_rest.ml
 /// `extract_instantiated_concrete_typedecl`). Returns `None` on `Not_found`.
+///
+/// Cost: one declaration lookup and one expansion an abbreviation, then one
+/// copy of the declaration and one unification a parameter.
 fn record_rest_extract_instantiated_concrete_typedecl(
     tctx: &mut TypeCheckContext<'_>,
     env: &Env,
@@ -7357,58 +7361,34 @@ fn record_rest_extract_instantiated_concrete_typedecl(
     ty: TypeExprRef,
 ) -> TypeCoreResult<Option<crate::types::decl::TypeDeclaration>> {
     let ctx = tctx.type_ctx;
-    // OCaml matches on `repr ty`.desc; non-Tconstr raises Not_found.
-    let repr = ctx.repr(ty);
-    let mut current_path = match &*ctx.get_desc(repr) {
-        TypeDesc::Tconstr { path, .. } => *path,
-        _ => return Ok(None),
-    };
-
+    let mut head = ctx.repr(ty);
+    let mut cycle = crate::types::ctype::HeadCycle::starting_at(head);
     loop {
-        let decl = match lookup_type_decl_for_path(
-            &current_path,
-            env,
-            &mut tctx.persistent_env,
-            tctx.type_ctx,
-        ) {
-            Some(decl) => decl,
-            None => return Ok(None),
+        let (path, args) = match &*ctx.borrow_desc(head) {
+            TypeDesc::Tconstr { path, args, .. } => (*path, *args),
+            _ => return Ok(None),
+        };
+        let Some(decl) = lookup_type_decl_for_path(&path, env, &mut tctx.persistent_env, ctx) else {
+            return Ok(None);
         };
         if !matches!(decl.type_kind, crate::types::TypeKind::TypeAbstract) {
-            // Unify the instantiated declaration params against the head args.
-            let ctx = tctx.type_ctx;
-            let repr = ctx.repr(ty);
-            let args = match &*ctx.get_desc(repr) {
-                TypeDesc::Tconstr { args, .. } => ctx.type_list(args).to_vec(),
-                _ => Vec::new(),
-            };
-            let inst = crate::types::ctype::instance_declaration(tctx.type_ctx, &decl);
+            // `expand_head`: the arguments of the record itself, not of the
+            // abbreviation it was reached by (typecore_record_rest.ml:36-40).
+            let inst = crate::types::ctype::instance_declaration(ctx, &decl);
             if inst.type_params.len() == args.len() {
-                for (param, arg) in inst.type_params.iter().zip(args.iter()) {
-                    unify_pattern_types(tctx, unify_loc, *param, *arg)?;
+                for (param, arg) in inst.type_params.iter().zip(ctx.type_list(args).iter()) {
+                    unify_pattern_types(tctx, unify_loc, *param, arg)?;
                 }
             }
             return Ok(Some(inst));
         }
-        // Expand one step; Cannot_expand maps to Not_found.
-        let ctx = tctx.type_ctx;
-        let expanded = {
-            let repr = ctx.repr(ty);
-            match crate::types::ctype::expand_head_once(ctx, env, repr) {
-                Some(next) => next,
-                None => return Ok(None),
-            }
-        };
-        let ctx = tctx.type_ctx;
-        let next_repr = ctx.repr(expanded);
-        let next_path = match &*ctx.get_desc(next_repr) {
-            TypeDesc::Tconstr { path, .. } => *path,
-            _ => return Ok(None),
-        };
-        if next_path == current_path {
+        match expand_abstract_once(ctx, env, head, &decl) {
+            Some(next) => head = ctx.repr(next),
+            None => return Ok(None),
+        }
+        if cycle.closes_at(head) {
             return Ok(None);
         }
-        current_path = next_path;
     }
 }
 
@@ -8627,12 +8607,16 @@ fn type_expect_with_recarg_unscoped<'a>(
         let ty = type_constant(ctx, env, &constant);
         match expected_ty {
             Expected::Known(expected) => rue_unify(tctx, env, loc, ty, expected, context)?,
-            Expected::Infer { level, .. } => {
-                // type_constant instances a nullary predefined constructor at
-                // current_level. No scope or universal variable can escape, and
-                // unifying with a fresh variable at this level only links that
-                // variable to this exact node (ctype.ml:2280-2286).
-                debug_assert_eq!(ctx.get_level(ctx.repr(ty)), level);
+            Expected::Infer { .. } => {
+                // Unifying with a fresh variable at the current level would
+                // link that variable to this node and lower the node to the
+                // level (ctype.ml:2280-2286). The node of a `char`, an
+                // abbreviation of `int`, can be the one remembered from its
+                // last expansion (ctype.ml:720), at a level above or below
+                // this one. That decides nothing: the type is a constructor
+                // without arguments, so it holds no variable to generalize.
+                debug_assert!(matches!(&*ctx.borrow_desc(ctx.repr(ty)),
+                    TypeDesc::Tconstr { args, .. } if args.is_empty()));
             }
         }
         let node = Expression::new(
@@ -21420,7 +21404,7 @@ pub fn type_binding<'a>(
     Ok((typed_bindings, new_env))
 }
 
-fn clone_copy_lookup_path(path: &Path) -> Path {
+fn clone_copy_lookup_path(path: &Path, _: PathNames) -> Path {
     *path
 }
 
@@ -21435,8 +21419,9 @@ pub(crate) fn copy_alias_target(path: &std::sync::Arc<Path>) -> std::sync::Arc<P
 }
 
 /// `Subst.type_expr` with a type/module path map: copies the graph keeping
-/// generic levels and physical sharing, rewriting paths through `map_path`.
-pub(crate) fn copy_type_expr_mapping_paths<TP: Fn(&Path) -> Path>(
+/// generic levels and physical sharing, rewriting paths through `map_path`,
+/// which is told what a path names.
+pub(crate) fn copy_type_expr_mapping_paths<TP: Fn(&Path, PathNames) -> Path>(
     ctx: &TypeContext,
     ty: TypeExprRef,
     cache: &mut TypeExprRefMap<TypeExprRef>,
@@ -21457,7 +21442,7 @@ fn copy_lookup_type_expr_with_paths<TP>(
     type_path: &TP,
 ) -> TypeExprRef
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathNames) -> Path,
 {
     use crate::types::type_expr::{MutabilityRef, RowDesc, RowField};
 
@@ -21557,7 +21542,7 @@ where
 
                 ..
             } => {
-                let new_path = type_path(path);
+                let new_path = type_path(path, PathNames::Type);
                 CopyTypeExprPlan::Tconstr {
                     path: new_path,
                     args: *args,
@@ -21617,7 +21602,7 @@ where
                 vars: *vars,
             },
             TypeDesc::Tpackage { path, lids, args } => CopyTypeExprPlan::Tpackage {
-                path: type_path(path),
+                path: type_path(path, PathNames::ModuleType),
                 lids: ctx.package_lids(*lids).to_vec(),
                 args: *args,
             },
@@ -21740,7 +21725,7 @@ where
                     // `Tconstr` path (compiler/ml/subst.ml:226-231).
                     row_name: row_name.as_ref().map(|(path, args)| {
                         (
-                            type_path(path),
+                            type_path(path, PathNames::Type),
                             args.iter()
                                 .map(|t| {
                                     copy_lookup_type_expr_with_paths(ctx, *t, cache, type_path)
@@ -21798,7 +21783,7 @@ fn copy_lookup_constructor_args_with_paths<TP>(
     type_path: &TP,
 ) -> crate::types::decl::ConstructorArguments
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathNames) -> Path,
 {
     match args {
         crate::types::decl::ConstructorArguments::CstrTuple(items) => {
@@ -21848,7 +21833,7 @@ fn copy_lookup_type_kind_with_paths<TP>(
     type_path: &TP,
 ) -> crate::types::decl::TypeKind
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathNames) -> Path,
 {
     match kind {
         crate::types::decl::TypeKind::TypeAbstract => crate::types::decl::TypeKind::TypeAbstract,
@@ -21916,7 +21901,7 @@ fn copy_lookup_type_inlined_with_paths<TP>(
     type_path: &TP,
 ) -> crate::types::decl::TypeInlinedType
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathNames) -> Path,
 {
     match inlined {
         crate::types::decl::TypeInlinedType::Record { type_name, labels } => {
@@ -21959,7 +21944,7 @@ fn copy_lookup_type_decl_with_paths<TP>(
     type_path: &TP,
 ) -> crate::types::decl::TypeDeclaration
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathNames) -> Path,
 {
     crate::types::decl::TypeDeclaration {
         type_params: decl
@@ -21985,7 +21970,10 @@ where
             .iter()
             .map(|inlined| copy_lookup_type_inlined_with_paths(inlined, ctx, cache, type_path))
             .collect(),
-        type_path: decl.type_path.as_ref().map(type_path),
+        type_path: decl
+            .type_path
+            .as_ref()
+            .map(|path| type_path(path, PathNames::Type)),
     }
 }
 
@@ -22017,14 +22005,17 @@ fn copy_lookup_value_description_with_paths<TP>(
     type_path: &TP,
 ) -> crate::types::decl::ValueDescription
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathNames) -> Path,
 {
     crate::types::decl::ValueDescription {
         val_type: copy_lookup_type_expr_with_paths(ctx, desc.val_type, cache, type_path),
         val_kind: desc.val_kind.clone(),
         val_loc: desc.val_loc,
         val_attributes: desc.val_attributes.clone(),
-        val_path: desc.val_path.as_ref().map(type_path),
+        val_path: desc
+            .val_path
+            .as_ref()
+            .map(|path| type_path(path, PathNames::Type)),
     }
 }
 
@@ -22050,10 +22041,10 @@ fn copy_lookup_extension_constructor_with_paths<TP>(
     type_path: &TP,
 ) -> crate::types::decl::ExtensionConstructor
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathNames) -> Path,
 {
     crate::types::decl::ExtensionConstructor {
-        ext_type_path: type_path(&ext.ext_type_path),
+        ext_type_path: type_path(&ext.ext_type_path, PathNames::Type),
         ext_type_params: ext
             .ext_type_params
             .iter()
@@ -22085,12 +22076,12 @@ fn copy_lookup_module_type_with_paths<TP, MP>(
     module_path: &MP,
 ) -> crate::types::decl::ModuleType
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathNames) -> Path,
     MP: Fn(&std::sync::Arc<Path>) -> std::sync::Arc<Path>,
 {
     match module_type {
         crate::types::decl::ModuleType::MtyIdent(path) => {
-            crate::types::decl::ModuleType::MtyIdent(type_path(path))
+            crate::types::decl::ModuleType::MtyIdent(type_path(path, PathNames::ModuleType))
         }
         crate::types::decl::ModuleType::MtyAlias(alias, path) => {
             crate::types::decl::ModuleType::MtyAlias(*alias, module_path(path))
@@ -22156,7 +22147,7 @@ fn copy_lookup_signature_with_paths<TP, MP>(
     module_path: &MP,
 ) -> crate::types::decl::Signature
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathNames) -> Path,
     MP: Fn(&std::sync::Arc<Path>) -> std::sync::Arc<Path>,
 {
     copy_lookup_signature_with_paths_and_idents(
@@ -22178,7 +22169,7 @@ fn copy_lookup_signature_with_paths_and_idents<TP, MP, I>(
     mut new_idents: Option<I>,
 ) -> crate::types::decl::Signature
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathNames) -> Path,
     MP: Fn(&std::sync::Arc<Path>) -> std::sync::Arc<Path>,
     I: Iterator<Item = Option<Ident>>,
 {
@@ -22447,35 +22438,6 @@ pub(crate) fn copy_lookup_signature_for_subst(
 }
 
 #[track_caller]
-pub(crate) fn copy_lookup_signature_for_subst_with_paths<TP, MP>(
-    sig_items: &[crate::types::decl::SignatureItem],
-    ctx: &TypeContext,
-    type_path: &TP,
-    module_path: &MP,
-) -> crate::types::decl::Signature
-where
-    TP: Fn(&Path) -> Path,
-    MP: Fn(&std::sync::Arc<Path>) -> std::sync::Arc<Path>,
-{
-    if ctx.counts_this_call() {
-        return ctx.counted_copy(crate::perf_counters::CopyCause::Lookup, || {
-            copy_lookup_signature_for_subst_with_paths(sig_items, ctx, type_path, module_path)
-        });
-    }
-    if ctx.compiler_counters_enabled() {
-        crate::perf_counters::record_signature_copy(
-            ctx,
-            std::panic::Location::caller(),
-            sig_items.len(),
-        );
-    }
-    let mut cache = TypeExprRefMap::new();
-    ctx.with_copy_session(|| {
-        copy_lookup_signature_with_paths(sig_items, ctx, &mut cache, type_path, module_path)
-    })
-}
-
-#[track_caller]
 pub(crate) fn copy_lookup_signature_for_subst_with_paths_and_idents<TP, MP>(
     sig_items: &[crate::types::decl::SignatureItem],
     ctx: &TypeContext,
@@ -22484,7 +22446,7 @@ pub(crate) fn copy_lookup_signature_for_subst_with_paths_and_idents<TP, MP>(
     new_idents: Vec<Option<Ident>>,
 ) -> crate::types::decl::Signature
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathNames) -> Path,
     MP: Fn(&std::sync::Arc<Path>) -> std::sync::Arc<Path>,
 {
     if ctx.counts_this_call() {
@@ -23455,7 +23417,12 @@ fn extract_type_path_from_expected_with_persistent_env(
 /// constructor whose declaration `decl` is abstract. `None` where OCaml has
 /// `Cannot_expand`: a private abbreviation, unless its body has a constructor
 /// row (`Env.find_type_expansion`, env.ml:944-956), and no manifest. `None`
-/// too for a strengthened manifest, which is the type itself.
+/// too for a strengthened declaration, whose manifest is the type itself.
+///
+/// The next head can be the same constructor with the same arguments and still
+/// lead on: after `unify(rs<'a>, rs<'b>)` the expansion of the first is linked
+/// to the second (`unify3`, ctype.ml:2330-2331). So a strengthened manifest is
+/// told by the declaration, not by the two types.
 ///
 /// O(1) for a manifest without arguments, unless instances are traced; else an
 /// expansion, which the type memorizes.
@@ -23480,22 +23447,35 @@ fn expand_abstract_once(
         return Some(manifest);
     }
     let expanded = crate::types::ctype::expand_head_once(ctx, env, ty)?;
-    if let (
-        TypeDesc::Tconstr { path, args, .. },
-        TypeDesc::Tconstr {
-            path: next_path,
-            args: next_args,
-            ..
-        },
-    ) = (&*ctx.borrow_desc(ty), &*ctx.borrow_desc(expanded))
+    if let (TypeDesc::Tconstr { path, .. }, TypeDesc::Tconstr { path: next_path, .. }) =
+        (&*ctx.borrow_desc(ty), &*ctx.borrow_desc(expanded))
         && path.same(next_path)
+        && manifest_names_its_type(ctx, env, path, manifest)
     {
-        let (args, next_args) = (ctx.type_list(*args), ctx.type_list(*next_args));
-        if args.iter().zip(next_args.iter()).all(|(a, b)| ctx.repr(a) == ctx.repr(b)) {
-            return None;
-        }
+        return None;
     }
     Some(expanded)
+}
+
+/// Whether `manifest`, of the declaration at `path`, is the type at `path`
+/// itself: strengthening gives an abstract type such a manifest
+/// (`Mtype.strengthen_decl`, mtype.ml), under the path of the module or, for
+/// an alias of it, under the other one. Its arguments are then the parameters.
+/// No other declaration names itself: its group would be cyclic. Constant when
+/// the paths are the same, else two path normalizations.
+fn manifest_names_its_type(
+    ctx: &crate::types::context::TypeContext,
+    env: &Env,
+    path: &Path,
+    manifest: TypeExprRef,
+) -> bool {
+    use crate::types::ctype::normalize_path_full;
+    let named = match &*ctx.borrow_desc(ctx.repr(manifest)) {
+        TypeDesc::Tconstr { path, .. } => *path,
+        _ => return false,
+    };
+    named.same(path)
+        || normalize_path_full(ctx, env, &named).same(&normalize_path_full(ctx, env, path))
 }
 
 /// OCaml `extract_concrete_variant` (typecore.ml:434-438): the path of the
@@ -23568,20 +23548,11 @@ fn expand_type_path_for_compare(
             };
             if let Some(manifest_path) = manifest_path {
                 if manifest_path.same(path) {
-                    if let Some(stored_path) = decl.type_path.as_ref() {
-                        if !stored_path.same(path) {
-                            let expanded = expand_type_path_for_compare(
-                                stored_path,
-                                env,
-                                pers_env,
-                                ctx,
-                                visiting,
-                                force_env_normalize,
-                            );
-                            visiting.remove(path);
-                            return expanded;
-                        }
-                    }
+                    debug_assert!(
+                        decl.type_path.is_none_or(|own| own.same(path)),
+                        "{} is its own manifest under another path",
+                        path.name()
+                    );
                     if let PathView::Pdot(parent, leaf_name, _) = path.view() {
                         if let Some(alias_target) =
                             module_alias_target_for_path(parent, env, pers_env, ctx)
@@ -28463,35 +28434,6 @@ fn lookup_type_decl_for_path_with_cache_mode(
     cache_mode: ComponentLookupApi,
     recovery: SameNameRecovery,
 ) -> Option<Arc<crate::types::decl::TypeDeclaration>> {
-    fn lookup_raw_type_decl_from_module_path(
-        module_path: &Path,
-        type_name: &str,
-        env: &Env,
-        ctx: &crate::types::context::TypeContext,
-        cache_mode: ComponentLookupApi,
-    ) -> Option<Arc<crate::types::decl::TypeDeclaration>> {
-        // OCaml compiler/ml/env.ml:1095-1105 and 1138-1143 resolve labels
-        // through descriptor component tables; env.ml:800-813 does the same
-        // for type lookup. Preserve the caller's descriptor/probe mode here
-        // instead of falling back to env.ml:865-882 `find_module`, otherwise a
-        // self-manifest fallback can force sibling module declarations while it
-        // is only checking raw component type presence.
-        let mut no_persistent_env = None;
-        with_resolved_module_components_for_path_with_cache_mode(
-            module_path,
-            env,
-            &mut no_persistent_env,
-            ctx,
-            cache_mode,
-            |components| {
-                components
-                    .lookup_type(type_name, ctx)
-                    .map(|(_, decl)| decl.clone())
-            },
-        )
-        .flatten()
-    }
-
     // The equation a GADT constructor gave the type, first (env.ml:890-894).
     if let Some(decl) = env.find_local_constraint_arc(type_path) {
         return Some(decl.clone());
@@ -28523,8 +28465,6 @@ fn lookup_type_decl_for_path_with_cache_mode(
 
     // Try path-based lookup for Pdot paths
     if let PathView::Pdot(parent, type_name, _) = type_path.view() {
-        let mut deferred_self_manifest_decl: Option<Arc<crate::types::decl::TypeDeclaration>> =
-            None;
         // Inline-record constructor paths are type paths whose parent is also a type path:
         // `<type_path>.<Constructor>`. Rebuild the synthetic record declaration from
         // the parent variant declaration so label disambiguation can recover field types.
@@ -28596,74 +28536,12 @@ fn lookup_type_decl_for_path_with_cache_mode(
             ctx,
             cache_mode,
             |components| {
-                let (_, decl) = match components.lookup_type(type_name.as_str(), ctx) {
-                    Some(found) => found,
-                    None => return None,
-                };
-                let decl = decl.clone();
-                let self_manifest = decl
-                    .type_manifest
-                    .and_then(|manifest| {
-                        let manifest_desc = ctx.get_desc(ctx.repr(manifest));
-                        match &*manifest_desc {
-                            TypeDesc::Tconstr { path, .. } => Some(path.same(type_path)),
-                            _ => None,
-                        }
-                    })
-                    .unwrap_or(false);
-
-                // Functor-application edge case: substituted signatures can expose
-                // `type t = M.t` self-manifests. Fall back to the module's raw
-                // signature declaration so manifest aliases (for example `Path.t`)
-                // remain visible to variant disambiguation.
-                if self_manifest {
-                    if let PathView::Pident(parent_id) = parent.view() {
-                        if let Some(md) = lookup_pident_module_for_path(env, parent_id) {
-                            // Preserve local alias access paths. For bindings like
-                            // `module Functions = WasmBindings__Functions`, deferring
-                            // here falls through to the alias target's global
-                            // declaration and loses the local path family.
-                            if !parent_id.is_persistent()
-                                && matches!(
-                                    md.md_type,
-                                    crate::types::decl::ModuleType::MtyAlias(..)
-                                        | crate::types::decl::ModuleType::MtyIdent(..)
-                                )
-                            {
-                                return Some(decl);
-                            }
-                        }
-                    }
-
-                    if let Some(raw_decl) = lookup_raw_type_decl_from_module_path(
-                        parent,
-                        type_name.as_str(),
-                        env,
-                        ctx,
-                        cache_mode,
-                    ) {
-                        return Some(raw_decl);
-                    }
-
-                    if decl
-                        .type_path
-                        .as_ref()
-                        .is_some_and(|stored_path| !stored_path.same(type_path))
-                    {
-                        return Some(decl);
-                    }
-
-                    // Keep the substituted declaration as a last-resort fallback,
-                    // but continue with alias/module resolution first so functor and
-                    // module-alias paths can expose their concrete manifest.
-                    deferred_self_manifest_decl = Some(decl);
-                    return None;
-                }
-
                 // Cache the resolved decl so subsequent lookups for the same
                 // Pdot path reuse the same type nodes (matching OCaml's
                 // components_of_module_maker lazy caching).
-                Some(decl)
+                components
+                    .lookup_type(type_name.as_str(), ctx)
+                    .map(|(_, decl)| decl.clone())
             },
         ) {
             return Some(decl);
@@ -28734,19 +28612,9 @@ fn lookup_type_decl_for_path_with_cache_mode(
             }
         }
 
-        // Prefer the substituted declaration we just resolved from the parent
-        // signature over global path caches when we hit a self-manifest type.
-        if let Some(decl) = deferred_self_manifest_decl.take() {
-            return Some(decl);
-        }
-
         // Try resolving through modules (loading CMI files on demand)
         if let Some(decl) = crate::types::ctype::resolve_type_through_modules(ctx, type_path) {
             return Some(Arc::new(decl));
-        }
-
-        if let Some(decl) = deferred_self_manifest_decl {
-            return Some(decl);
         }
     }
 
@@ -30444,7 +30312,7 @@ mod tests {
             row_fixed: false,
             row_name: Some((local, Vec::new())),
         });
-        let map = |p: &Path| {
+        let map = |p: &Path, _: PathNames| {
             if p.same(&local) { rerooted } else { *p }
         };
         let copied = copy_type_expr_mapping_paths(&ctx, ty, &mut TypeExprRefMap::new(), &map);

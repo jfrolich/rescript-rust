@@ -1,0 +1,9 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/set_constant_unit_arg.res[0m:[2m1:1-2:46[0m
+
+  [1;31m1[0m [2m│[0m [1;31m@set[0m
+  [1;31m2[0m [2m│[0m [1;31mexternal setX: (@as("k") _, unit) => int = "x"[0m
+  3 [2m│[0m 
+
+  Ill defined attribute @set (unit argument is not allowed)

@@ -1,0 +1,1 @@
+- Two items of a signature that have one internal number, one of them read from another unit, are no longer taken for each other; `module V: module type of B = B` was refused when `B` states the type of a module of another unit in a module type.

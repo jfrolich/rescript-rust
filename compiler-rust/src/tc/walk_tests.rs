@@ -78,6 +78,13 @@ fn generated_units_over_a_library_agree() {
     for around in [Around::Library, Around::Opened] {
         let (accepted, refused) = agree(0..4_000, around);
         assert!(accepted >= 400 && refused >= 400, "{accepted} {refused}");
+        // A tenth and more use a generic value that shares a part of its type.
+        let names = ["near", "far", "hold", "fetch"];
+        let units = (0..4_000).map(|seed| source(&generate(seed, around)));
+        let sharing = units
+            .filter(|text| names.iter().any(|name| text.contains(name)))
+            .count();
+        assert!(sharing >= 400, "{around:?}: {sharing}");
     }
 }
 
@@ -304,6 +311,62 @@ fn a_value_of_an_unbuilt_type_declines() {
     assert!(matches!(fine, Verdict::Accepted(_)));
 }
 
+/// A generic type of another unit that holds a type its unit shares, one of two:
+/// each value has its own, wherever it stands among the values and in the type,
+/// also when a third unit publishes it again. With the row of the shared type
+/// counted from the first of its template, the type of one value was accepted for
+/// another, and later ones left the table.
+#[test]
+fn a_shared_part_of_a_generic_value_is_its_own() {
+    // The function, its type but for `x`'s, and its arguments: a part of a
+    // tuple, a parameter, a result, below a record, below a variant.
+    let shapes = [
+        ("x => (x, ONE)", "(int, Weak.cell<Weak.opt<T>>)", "(1)"),
+        (
+            "(x, v) => {let _ = ONE.at = v; x}",
+            "int",
+            "(1, (Weak.Nil: Weak.opt<T>))",
+        ),
+        ("x => {let _ = x; ONE}", "Weak.cell<Weak.opt<T>>", "(1)"),
+        ("x => (x, {it: ONE})", "(int, Weak.box<Weak.cell<Weak.opt<T>>>)", "(1)"),
+        ("x => (x, One(ONE))", "(int, Weak.opt<Weak.cell<Weak.opt<T>>>)", "(1)"),
+    ];
+    let mut weak = String::from(
+        "type cell<'a> = {mutable at: 'a}\ntype box<'a> = {it: 'a}\n\
+         type opt<'a> = Nil | One('a)\nlet one = {at: Nil}\nlet two = {at: Nil}\n",
+    );
+    let mut again = String::from("open Weak\nlet own = {at: Nil}\n");
+    let mut uses = Vec::new();
+    for at in 0..20 {
+        let (body, ty, call) = shapes[at / 2 % 5];
+        let (cell, own) = [("one", "int"), ("two", "bool")][at % 2];
+        weak += &format!("let f{at} = {}\n", body.replace("ONE", cell));
+        again += &format!("let g{at} = f{at}\nlet h{at} = x => (own, x, f{at})\n");
+        for given in ["int", "bool"] {
+            for value in [format!("Weak.f{at}"), format!("Again.g{at}")] {
+                let text = format!("let v: {ty} = {value}{call}");
+                uses.push((text.replace('T', given), given == own));
+            }
+            let text = format!(
+                "let v: (Weak.cell<Weak.opt<string>>, int, {ty}) = {{\n  \
+                 let (own, x, f) = Again.h{at}(1)\n  (own, x, f{call})\n}}"
+            );
+            uses.push((text.replace('T', given), given == own));
+        }
+    }
+    weak += "let a = one.at = One(1)\nlet b = two.at = One(true)";
+    again += "let c = own.at = One(\"\")";
+    let library = Library::new(&[("Weak", &weak), ("Again", &again)]);
+    let mut side = library.worker();
+    for (text, accepted) in uses {
+        for ways in WAYS {
+            let new = new_values(&mut side, &text, ways);
+            assert_eq!(new, old_values_in(&library.registry, &[], &text), "{text}");
+            assert_eq!(matches!(new, Verdict::Accepted(_)), accepted, "{text}");
+        }
+    }
+}
+
 /// The declarations of `Pervasives` whose calls have a rule of their own.
 fn pervasives() -> String {
     let primitives = [
@@ -507,6 +570,43 @@ fn an_operator_gives_the_type_of_an_operand() {
             assert_eq!((node.tag(), node.a), (super::graph::CONSTR, index), "{body}");
         });
     }
+}
+
+/// Today's checker: the type of a `char` is the node remembered from its last
+/// expansion to `int` within the expression, at a level above the constant's in
+/// `higher` and below it in `lower`. A debug build stopped at both.
+#[test]
+fn a_char_constant_can_stand_at_the_level_of_its_last_expansion() {
+    let library = library_of(Around::Operators);
+    let opens = Around::Operators.opens();
+    for text in [
+        "type num = int\nlet of_num = (x: num) => x\nlet higher = x => (x / {let _ = of_num(x); 'c'}) / 'c'",
+        "let id = x => x\nlet lower = x => id((_ => 'c')('f' + id(x)))",
+    ] {
+        let answer = old_values_in(&library.registry, &opens, text);
+        assert!(matches!(answer, Verdict::Accepted(_)), "{text}: {answer:?}");
+    }
+}
+
+/// The type in the row of an operator is lowered to the level the call stands at
+/// (compiler/ml/typecore.ml:2842), as that of any callee: nothing else reads it.
+#[test]
+fn the_type_of_an_operator_is_lowered() {
+    let text = "let p = Kinds.less(1, 1)\nlet q = 1 + 1\nlet r = -q";
+    over_operators(text, |worker, answer| {
+        assert_eq!(answer, Ok(()));
+        let (arena, _) = parsed(text);
+        let mut levels = Vec::new();
+        for at in 0..arena.expression_count() as u32 {
+            let node = arena.get_expanded_expr(crate::parse_arena::ExprIdx(at));
+            if let crate::parser::ast::ExpressionDesc::Pexp_apply(apply) = &node.pexp_desc {
+                let ty = worker.c.g.repr(worker.w.rows.expr(apply.funct).ty);
+                levels.push(worker.c.g.nodes[ty.0 as usize].level);
+            }
+        }
+        assert_eq!(levels.len(), 3);
+        assert!(levels.iter().all(|&level| level == levels[0]), "{levels:?}");
+    });
 }
 
 /// Warning 5 (compiler/ml/typecore.ml:2277, 4494-4507), and what an operand warns
@@ -1170,7 +1270,7 @@ fn the_errors_of_a_call_have_ocamls_place() {
 /// (`walk::rows::CallRow`); the others have none.
 #[test]
 fn the_rows_of_a_call() {
-    use super::walk::rows::{DEFAULTED, OMITTED};
+    use super::walk::rows::{DEFAULTED, OMITTED, WRAPPED};
     for (body, rows) in [
         ("f => {let _ = f(~a=1, ~b=2); f(~a=1, ~b=2)}", vec![]),
         ("f => {let _ = f(~a=1, ~b=2); f(~b=1, ~a=2)}", vec![vec![1, 0]]),
@@ -1178,6 +1278,7 @@ fn the_rows_of_a_call() {
         ("f => {let _ = f(~a=1, ~b=2); f(~b=1, ...)}", vec![vec![OMITTED, 0]]),
         ("(f, y) => {let _ = f(~a=?y, 1); f(1)}", vec![vec![DEFAULTED, 0]]),
         ("(f, y) => {let _ = f(~a=?y, 1, ~c=?y); f(1)}", vec![vec![DEFAULTED, 0, DEFAULTED]]),
+        ("(f, y: option<int>) => {let _ = f(~a=?y, 1); f(~a=1, 1)}", vec![vec![WRAPPED, 1]]),
     ] {
         let text = format!("let h = {body}");
         let (arena, structure) = parsed(&text);
@@ -1401,6 +1502,16 @@ fn the_walk_is_linear() {
     linear(
         "a recursive value of lets",
         |n| format!("let rec a = {}z => a(z){}", "{let x = 1; ".repeat(n), "}".repeat(n)),
+        60,
+    );
+    linear(
+        "names of a let pattern nobody uses",
+        |n| format!("let f = t => {{let ({}z) = t; 1}}", lines(n, &|at| format!("x{at}, "))),
+        60,
+    );
+    linear(
+        "names of a let pattern, the last used",
+        |n| format!("let f = t => {{let ({}z) = t; z}}", lines(n, &|at| format!("x{at}, "))),
         60,
     );
     linear(
@@ -1685,6 +1796,11 @@ fn recursive_bindings_have_their_verdict() {
         ("let rec f = z => {let _ = a; (z: int)} and a = (f(1), 2)", false),
         ("let rec f = z => {let _ = a; (z: int)} and a = {contents: f}", true),
         ("let rec f = z => {let _ = a; (z: int)} and a = {let b = own(f); let _ = b.contents = f; b}", false),
+        // The names of an inner group carry what they are bound to.
+        ("let rec x = {let rec p = {next: Some(q)} and q = {next: Some(x)}; {next: p.next}}", false),
+        ("let rec x = {let _ = own(1).contents = {let _ = x; 1}; End}", false),
+        ("let rec x = {let _ = switch y { | a if {let _ = x; true} => a | b => b }; End} and y = More(1, x)", false),
+        ("let rec x = {let _ = switch y { | (End | _) as a => a }; End} and y = More(1, x)", false),
     ] {
         let text = format!("{types}{text}");
         for ways in WAYS {
@@ -1818,6 +1934,13 @@ fn parameters_have_their_verdict() {
         ("let rec f = (~a=f(~a=1, ()), ()) => (a: int)", true),
         ("let rec x = {let y = (~a=x, ()) => a; S(1)}", true),
         ("let rec x = {let y = (~a=x, ()) => a; y()}", false),
+        // It runs when the function does.
+        ("let rec x = {let y = (~a=switch x { | N => 1 | _ => 2 }, ()) => a; N}", true),
+        ("let rec g = () => f(~a=2, ()) and f = (~a=1, ()) => (a: int)", true),
+        ("let rec g = () => f(~a=\"\", ()) and f = (~a=1, ()) => (a: int)", false),
+        // The `let` of its pattern generalizes what the parameter does not hold.
+        ("type p<'a> = int\nlet f: (~a: int=?, unit) => 'r = (~a as (x: p<_>)=1, ()) => (x, x)", true),
+        ("type p<'a> = int\nlet f = (~a as (x: p<_>)=1, ()) => (x, x)", true),
     ] {
         let text = format!("{types}{text}");
         for ways in WAYS {
@@ -1896,6 +2019,11 @@ fn an_unused_variable_has_its_number() {
         ("let f = ((a, b)) => a", "27 b"),
         ("let f = (~b as (c, d)=(1, 2), ()) => c", "27 d"),
         ("let f = z => switch z { | (a, b) => a }", "27 b"),
+        ("let f = z => switch z { | (a, b) as t => a }", "27 b, 26 (a, b) as t"),
+        ("let f = z => {let (a, _) as t = z; a}", "27 (a, _) as t"),
+        ("let f = z => {let (a, b) as t = z; t}", "27 b, 27 a"),
+        // A record's pattern in a `let` is a `switch` (bs_builtin_ppx.ml:373-400).
+        ("type r = {x: int, y: int}\nlet f = (r: r) => {let {x, y} = r; 1}", "27 x, 27 y"),
     ] {
         let (arena, structure) = parsed(text);
         let answer = side

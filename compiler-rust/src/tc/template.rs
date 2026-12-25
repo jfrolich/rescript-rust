@@ -402,6 +402,40 @@ pub(crate) fn parameters<'a>(
 /// The bit of a reference to a node of the template itself.
 pub(crate) const RELATIVE: u32 = 1 << 30;
 
+/// What a list slot, a parameter or the result of an arrow names in a template
+/// node. The one reading of such a reference: a root of a scheme or of a
+/// manifest without [`RELATIVE`] is a shared node itself and is not read here.
+pub(crate) enum Child {
+    /// A node of the template, counted from its first.
+    Own(u32),
+    /// A node that is not the template's.
+    Shared(External),
+}
+
+/// A row of `template_externals`, counted from the first of the graph or the
+/// segment and not from the template's own first. Only [`External::node`] and
+/// the instance read the number.
+#[derive(Clone, Copy)]
+pub(crate) struct External(u32);
+
+/// O(1), no memory read.
+#[inline(always)]
+pub(crate) fn child(ty: Ty) -> Child {
+    if ty.0 & RELATIVE != 0 {
+        Child::Own(ty.0 & !RELATIVE)
+    } else {
+        Child::Shared(External(ty.0))
+    }
+}
+
+impl External {
+    /// O(1): the shared node, of all the `template_externals`.
+    #[inline(always)]
+    pub(crate) fn node(self, externals: &[Ty]) -> Ty {
+        externals[self.0 as usize]
+    }
+}
+
 impl Graph {
     /// O(1) plus representative links and amortized arena growth. Assign the
     /// relative reference at first encounter, preserving source sharing.
@@ -614,8 +648,9 @@ impl Graph {
         let at = |ty: Ty| {
             if ty.0 == NONE {
                 ty
-            } else if EXTERNALS && ty.0 & RELATIVE == 0 {
-                instance_externals[(ty.0 - pools.externals) as usize]
+            } else if EXTERNALS && let Child::Shared(row) = child(ty) {
+                // `instance_externals` starts at the template's first row.
+                instance_externals[(row.0 - pools.externals) as usize]
             } else {
                 Ty(base + (ty.0 & !RELATIVE))
             }
