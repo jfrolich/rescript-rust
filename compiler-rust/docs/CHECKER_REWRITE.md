@@ -16521,7 +16521,7 @@ inline record of a type with constraints on its parameters.
 ### 10.26 R6g as designed: derived items
 
 Replaces 6.10 where they differ. Decisions are numbered from 220. All
-of it is built (`tc/derived.rs`, `tc/bridge/rows/derived.rs`, `take_new_road` in `driver.rs`). No cost is measured. The reference is `types/derived.rs`; what a plan is stands in DERIVED_CODECS.md. OCaml has no such
+of it is built (`tc/derived.rs`, `tc/bridge/rows/derived.rs`, `take_new_road` in `driver.rs`). The costs below are measured for the check only. The reference is `types/derived.rs`; what a plan is stands in DERIVED_CODECS.md. OCaml has no such
 item: its oracle is the general form, which is ordinary syntax.
 
 **The fallback.**
@@ -16634,9 +16634,13 @@ need no node are taken out of `enter_ident`; the others exist.
 **Order of building.** The two tables and the interpreter; `Value`, `Equal`, `Literal`; `Type`; bindings; labels and
 constructors; `NotJsonIdentity`; `General` in the driver; the bridge; `DerivedItem` leaves `Declined`.
 
-**Expected**, estimated: a value obligation 700 instructions (a lookup 120, an instance of 8 nodes 280, a skeleton
-of 4 nodes 100, a unification 200); a constructor 600; a binding 300 beside its obligations. To be contradicted by
-the meter.
+**Cost.** Measured on 345 application units with 468 plans and 1,242 fields, instructions; the estimate of the design
+in brackets. A further use of a value costs about 3,500 (700): its lookup 950 (120), the instance 370 (280), the
+skeleton 360 (100), the unification 1,700 (200), the rest 170. The first use in a unit costs 4,200 to 5,200 more, which
+translates its type. A constructor `Ok`, `Error`, `Some` or `Object` costs 3,220 (600). A field has 13.2 obligations of a
+value, 5.3 of such a constructor, 6.0 of a label and 1.9 of a type, and costs 81,000 to 91,000: 62% to 70% of the check
+of these units. Of 17,141 obligations of a value 5,368 are distinct pairs of a value and a skeleton in their unit. The
+repeats are at most 25% of these checks, by arithmetic; no saving is measured.
 
 **Tests.** Those of 6.10, with these changes: at most 3 steps an obligation beside the walk's own lookups, and 2 a
 skeleton node, at 1,000 and 10,000, also for one skeleton 10,000 deep; a failing last obligation costs one reset and
