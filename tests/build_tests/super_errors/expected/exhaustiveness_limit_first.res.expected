@@ -1,0 +1,38 @@
+
+  [1;33mWarning number 4[0m
+  [36m/.../fixtures/exhaustiveness_limit_first.res[0m:[2m33:3-59:3[0m
+
+  31 [2m│[0m 
+  32 [2m│[0m let f = x =>
+  [1;33m33[0m [2m│[0m   [1;33mswitch x {[0m
+  [1;33m34[0m [2m│[0m [1;33m  | C0(K0 | K1 | K2 | K3 | K4 | K5 | K6 | K8 | K9 | K10 | K11 | K12 | K[0m
+     [2m│[0m [1;33m13 | K14 | K15 | K16 | K17 | K18 | K19 | K20 | K21 | K22 | K23 | K24 | [0m
+     [2m│[0m [1;33mK25 | K26 | K27 | K28 | K29 | K30 | K31 | K32 | K33 | K34 | K35 | K36 |[0m
+     [2m│[0m [1;33m K37 | K38 | K39 | K40 | K41 | K42 | K43 | K44 | K45 | K46 | K47 | K48 [0m
+     [2m│[0m [1;33m| K49) => ()[0m
+   [2m.[0m [2m│[0m [2m...[0m
+  [1;33m58[0m [2m│[0m [1;33m  | C24(K0 | K1 | K2 | K3 | K4 | K5 | K6 | K7 | K8 | K9 | K10 | K11 | K[0m
+     [2m│[0m [1;33m12 | K13 | K14 | K15 | K16 | K17 | K18 | K19 | K20 | K21 | K22 | K23 | [0m
+     [2m│[0m [1;33mK24 | K25 | K26 | K27 | K28 | K29 | K30 | K31 | K32 | K33 | K34 | K35 |[0m
+     [2m│[0m [1;33m K36 | K37 | K38 | K39 | K40 | K41 | K42 | K43 | K44 | K45 | K46 | K47 [0m
+     [2m│[0m [1;33m| K48 | K49) => ()[0m
+  [1;33m59[0m [2m│[0m [1;33m  }[0m
+  60 [2m│[0m 
+  61 [2m│[0m let g = (x: bool) =>
+
+  this pattern-matching is fragile.
+It will remain exhaustive when constructors are added to type t.
+
+
+  [1;33mWarning number 8[0m
+  [36m/.../fixtures/exhaustiveness_limit_first.res[0m:[2m62:3-64:3[0m
+
+  60 [2m│[0m 
+  61 [2m│[0m let g = (x: bool) =>
+  [1;33m62[0m [2m│[0m   [1;33mswitch x {[0m
+  [1;33m63[0m [2m│[0m [1;33m  | true => ()[0m
+  [1;33m64[0m [2m│[0m [1;33m  }[0m
+  65 [2m│[0m 
+
+  You forgot to handle a possible case here, for example: 
+  | false

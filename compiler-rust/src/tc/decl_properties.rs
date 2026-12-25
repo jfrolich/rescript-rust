@@ -9,8 +9,8 @@
 use super::decl::{
     ABSTRACT, Decls, IMMEDIATE, MARKED_IMMEDIATE, MEMBER_MUTABLE, PRIVATE, VARIANT,
 };
-use super::expand::{ExpandMode, IMMEDIATE_TYPE, MAY_NEG, MAY_POS, PLAIN_PARAMS};
-use super::graph::{ARROW, CONSTR, NONE, TUPLE, Ty, VAR};
+use super::expand::{ABBREV, ExpandMode, IMMEDIATE_TYPE, MAY_NEG, MAY_POS, PLAIN_PARAMS};
+use super::graph::{ARROW, CONSTR, NONE, Node, TUPLE, Ty, VAR};
 use super::segment::{EXTENDED, ExtraDescriptor};
 use super::unify::Checker;
 use super::Stop;
@@ -52,6 +52,9 @@ pub struct Flow {
     variance: u8,
     /// It is on [`Properties::changed`].
     waits: bool,
+    /// It was a variable when it was met: an expansion of
+    /// [`Decls::held_variables`] can bind it.
+    free: bool,
 }
 
 /// A part of a type: what the variance of `from` gives `to`.
@@ -108,6 +111,9 @@ const OF_TUPLE: u32 = NONE - 2;
 const OF_ARROW: u32 = NONE - 3;
 const LABELLED: u32 = 1 << 30;
 
+/// The marks one walk of [`Decls::class_of`] may give, one a class.
+const CLASSES: u32 = 1 << 30;
+
 /// Bit of an entry of [`Properties::work`]: its parts are done.
 const DONE: u32 = 1 << 31;
 
@@ -131,6 +137,8 @@ pub struct Properties {
     /// Types still to visit, or their rows, and the classes of those done.
     work: Vec<Ty>,
     done: Vec<u32>,
+    /// The rows of the manifest and the members of the declaration.
+    roots: Vec<Ty>,
     /// By row of the declaration: [`Properties::lower`] of its class.
     deduced: Vec<u8>,
 }
@@ -148,6 +156,7 @@ impl Properties {
             lower,
             work,
             done,
+            roots,
             deduced,
         } = self;
         flows.clear();
@@ -159,6 +168,7 @@ impl Properties {
         lower.clear();
         work.clear();
         done.clear();
+        roots.clear();
         deduced.clear();
     }
 
@@ -220,11 +230,11 @@ impl Properties {
     /// `check` of the types of a body (compiler/ml/typedecl.ml:1207-1232)
     /// from the rows on [`Properties::work`] down. `start` is the first row
     /// of the declaration. 1 step a type and a part.
-    fn deduce(&mut self, c: &Checker, start: u32) -> Result<(), Stop> {
+    fn deduce(&mut self, start: u32) -> Result<(), Stop> {
         while let Some(at) = self.work.pop() {
             #[cfg(test)]
             super::steps::tick();
-            let Flow { ty, param, parts, variance, waits } = self.flows[at.0 as usize];
+            let Flow { param, parts, variance, waits, free, .. } = self.flows[at.0 as usize];
             let lower = self.deduced[(at.0 - start) as usize];
             let positive = variance & MAY_POS != 0 && lower & POS == 0;
             let negative = variance & MAY_NEG != 0 && lower & NEG == 0;
@@ -233,7 +243,7 @@ impl Properties {
             }
             // Nothing waits any more: the mark of a type visited.
             self.flows[at.0 as usize].waits = true;
-            if c.g.nodes[ty.0 as usize].tag() == VAR && param == NONE {
+            if free && param == NONE {
                 return Err(Stop::Error);
             }
             for part in parts..self.flows[at.0 as usize + 1].parts {
@@ -253,6 +263,7 @@ impl Properties {
             parts: self.parts.len() as u32,
             variance: 0,
             waits: false,
+            free: false,
         });
     }
 
@@ -520,11 +531,17 @@ impl Decls {
     /// OCaml compares every type of the body with every one of the
     /// parameters (`Ctype.equal`, 1217-1221). Here the types that are equal
     /// have one class ([`Decls::class_of`]), which is asked only when the
-    /// nodes the body has from the parameters are not enough.
+    /// nodes the body has from the parameters are not enough. A use of a type
+    /// of the group in a parameter can bind a variable of the body when it is
+    /// expanded (`constraint 'p = s<'y>` with `s<'q> = int constraint 'q =
+    /// int`: `'y` is `int`, and so is `s<'y>`). What is bound counts for that
+    /// type of the parameters alone, so those are compared one by one.
     ///
     /// Cost: 4 steps a type of the declaration and 1 a part; then, of a
     /// declaration those do not settle, [`Decls::class_of`] of each type,
-    /// which expands it.
+    /// which expands it; and of one that does not settle either and has such
+    /// uses, the same for each type of the parameters that holds one. That
+    /// product is OCaml's cost for every declaration with such a variable.
     #[cold]
     fn held_variables(&mut self, c: &mut Checker) -> Result<(), Stop> {
         let base = self.rows[self.group as usize].params;
@@ -574,23 +591,21 @@ impl Decls {
                     self.properties.deduced[(at - start) as usize] = variance;
                 }
             }
-            let deduced = self.deduce_body(c, type_index, start, end);
-            self.properties.deduced.clear();
-            if deduced.is_ok() {
+            self.body_rows(c, type_index, start, end);
+            if self.deduce_body(start, end).is_ok() {
+                self.properties.deduced.clear();
                 continue;
             }
-            self.properties.work.clear();
-            for flow in &mut self.properties.flows[start as usize..end as usize] {
-                flow.waits = false;
-            }
 
-            // A mark a class; those not used are given back below.
-            let classes = self.marks(1 << 30);
-            self.properties.classes.clear();
+            // A use that binds a variable (`Decls::binds`) is a type of its own
+            // here; what it binds counts below.
+            self.properties.deduced.clear();
             self.properties.lower.clear();
+            self.properties.classes.clear();
+            let classes = self.marks(CLASSES);
             for at in seeds..ends {
                 let Flow { ty, variance, .. } = self.properties.flows[at as usize];
-                let class = self.class_of(c, classes, ty) as usize;
+                let class = self.class_of(c, classes, ty, false) as usize;
                 let lower = &mut self.properties.lower;
                 if class >= lower.len() {
                     lower.resize(class + 1, 0);
@@ -599,29 +614,52 @@ impl Decls {
             }
             for at in start..end {
                 let ty = self.properties.flows[at as usize].ty;
-                let class = self.class_of(c, classes, ty);
+                let class = self.class_of(c, classes, ty, false);
                 let lower = self.properties.lower.get(class as usize);
                 let lower = lower.copied().unwrap_or(0);
                 self.properties.deduced.push(lower);
             }
-            // No type has a class above this one.
-            self.next_mark = classes + 1 + self.properties.classes.len() as u32;
+            self.give_back(classes);
+            let deduced = self.deduce_body(start, end);
+            if deduced.is_ok() {
+                self.properties.deduced.clear();
+                continue;
+            }
+            if !self.binding_seeds(c, seeds, ends) {
+                return deduced;
+            }
 
-            self.deduce_body(c, type_index, start, end)?;
+            // What a type of the parameters binds holds while it is compared,
+            // and no longer (`eqtype_list`, ctype.ml).
+            for at in seeds..ends {
+                #[cfg(test)]
+                super::steps::tick();
+                let Flow { ty, variance, waits, .. } = self.properties.flows[at as usize];
+                if !waits {
+                    continue;
+                }
+                let token = c.g.speculate();
+                let classes = self.marks(CLASSES);
+                let class = self.class_of(c, classes, ty, true);
+                for at in start..end {
+                    let ty = self.properties.flows[at as usize].ty;
+                    if self.class_of(c, classes, ty, true) == class {
+                        self.properties.deduced[(at - start) as usize] |= variance;
+                    }
+                }
+                self.give_back(classes);
+                c.restore(token);
+                c.cleanup_abbrev();
+            }
+            self.deduce_body(start, end)?;
             self.properties.deduced.clear();
         }
         Ok(())
     }
 
-    /// [`Properties::deduce`] for the body of a declaration, whose rows are
-    /// those from `start` to `end`. 1 step a type.
-    fn deduce_body(
-        &mut self,
-        c: &mut Checker,
-        type_index: u32,
-        start: u32,
-        end: u32,
-    ) -> Result<(), Stop> {
+    /// [`Properties::roots`]: the rows of the manifest and of the members of a
+    /// declaration whose rows are those from `start` to `end`. 1 step a type.
+    fn body_rows(&mut self, c: &mut Checker, type_index: u32, start: u32, end: u32) {
         let row = self.rows[type_index as usize];
         let marks = self.marks(end - start);
         for at in start..end {
@@ -630,30 +668,106 @@ impl Decls {
             let ty = self.properties.flows[at as usize].ty;
             *self.mark(c, ty) = marks + (at - start);
         }
+        let mut roots = std::mem::take(&mut self.properties.roots);
+        roots.clear();
         if row.manifest.0 != NONE {
-            self.properties.work.push(row.manifest);
+            roots.push(row.manifest);
         }
-        let members = self.types_of(row);
-        self.properties.work.extend_from_slice(&self.types[members]);
-        let mut roots = std::mem::take(&mut self.properties.work);
+        roots.extend_from_slice(&self.types[self.types_of(row)]);
         for ty in &mut roots {
             let node = c.g.repr(*ty);
             ty.0 = start + (*self.mark(c, node) - marks);
         }
-        self.properties.work = roots;
-        self.properties.deduce(c, start)
+        self.properties.roots = roots;
+    }
+
+    /// [`Properties::deduce`] from [`Properties::roots`] down, for the rows
+    /// from `start` to `end`. 1 step a type.
+    fn deduce_body(&mut self, start: u32, end: u32) -> Result<(), Stop> {
+        let Properties { flows, work, roots, .. } = &mut self.properties;
+        for flow in &mut flows[start as usize..end as usize] {
+            flow.waits = false;
+        }
+        work.clear();
+        work.extend_from_slice(roots);
+        let deduced = self.properties.deduce(start);
+        // A refusal leaves types there, and `class_of` uses it next.
+        self.properties.work.clear();
+        deduced
+    }
+
+    /// The marks of the classes no type has are given back. O(1).
+    fn give_back(&mut self, classes: u32) {
+        self.next_mark = classes + 1 + self.properties.classes.len() as u32;
+    }
+
+    /// O(1): the expansion of this use can bind a variable of it: its type is
+    /// one of the group whose parameters are no distinct variables. The
+    /// annotation has unified a use of an earlier type with its parameters.
+    fn binds(&self, c: &Checker, node: Node) -> bool {
+        node.tag() == CONSTR
+            && (self.group..self.group + self.group_len).contains(&node.a)
+            && c.types.info(node.a).reserved & PLAIN_PARAMS == 0
+            && c.types.info(node.a).flags & ABBREV != 0
+    }
+
+    /// `Checker::expand_head`, but for a use that [`Decls::binds`]: that is
+    /// where it stops, and `true`.
+    fn expand_unbound(&self, c: &mut Checker, ty: Ty) -> (Ty, bool) {
+        let mut head = c.g.repr(ty);
+        while !self.binds(c, c.g.nodes[head.0 as usize]) {
+            let next = c.expand_once(head, ExpandMode::Safe).unwrap_or(Ty(NONE));
+            if next.0 == NONE {
+                return (head, false);
+            }
+            head = c.g.repr(next);
+        }
+        (head, true)
+    }
+
+    /// [`Flow::waits`] of the types of the parameters, the rows from `seeds`
+    /// to `ends`, that hold a use [`Decls::binds`] is true of; whether there
+    /// is one. A round is 1 step a type and a part; there is another only
+    /// for a type met before one that holds it.
+    fn binding_seeds(&mut self, c: &Checker, seeds: u32, ends: u32) -> bool {
+        let mut any = false;
+        for at in seeds..ends {
+            #[cfg(test)]
+            super::steps::tick();
+            let ty = self.properties.flows[at as usize].ty;
+            let binds = self.binds(c, c.g.nodes[ty.0 as usize]);
+            self.properties.flows[at as usize].waits = binds;
+            any |= binds;
+        }
+        let mut again = any;
+        while std::mem::take(&mut again) {
+            for at in (seeds..ends).rev() {
+                #[cfg(test)]
+                super::steps::tick();
+                let Properties { flows, parts, .. } = &mut self.properties;
+                let own = flows[at as usize].parts..flows[at as usize + 1].parts;
+                if !flows[at as usize].waits
+                    && own.into_iter().any(|part| flows[parts[part as usize].to as usize].waits)
+                {
+                    flows[at as usize].waits = true;
+                    again = true;
+                }
+            }
+        }
+        any
     }
 
     /// The class of a type: two types have one when they are equal once
     /// expanded (`Ctype.equal`, no renaming), so that a variable has its own.
     /// So has a node of an extended kind, which no parameter holds: a
-    /// constraint has no polymorphic type. `marks` and the class above it is
-    /// the mark of a type whose class is known.
+    /// constraint has no polymorphic type; and, unless `binding`, a use that
+    /// [`Decls::binds`], which is not expanded then. `marks` and the class
+    /// above it is the mark of a type whose class is known.
     ///
     /// 2 steps a type and one a part, once a walk of
     /// [`Decls::held_variables`], and the expansions. A stack, no recursion;
     /// ends, since no abbreviation keeps itself (step 13).
-    fn class_of(&mut self, c: &mut Checker, marks: u32, root: Ty) -> u32 {
+    fn class_of(&mut self, c: &mut Checker, marks: u32, root: Ty, binding: bool) -> u32 {
         let bottom = self.properties.done.len();
         self.properties.work.push(root);
         while let Some(ty) = self.properties.work.pop() {
@@ -662,15 +776,20 @@ impl Decls {
             let left = ty.0 & DONE != 0;
             let ty = c.g.repr(Ty(ty.0 & !DONE));
             let known = *self.mark(c, ty);
-            if known > marks {
+            // What an expansion below it binds can make a type one with
+            // another that is done: its parts are still taken off then.
+            if known > marks && !left {
                 self.properties.done.push(known - marks - 1);
                 continue;
             }
             // Step 18 found every use to be an instance: no clash.
-            let head = c.expand_head(ty, ExpandMode::Safe).unwrap_or(ty);
+            let (head, opaque) = match binding {
+                true => (c.expand_head(ty, ExpandMode::Safe).unwrap_or(ty), false),
+                false => self.expand_unbound(c, ty),
+            };
             let node = c.g.nodes[head.0 as usize];
             let mut parts = 0;
-            while !left && let Some(part) = c.child(node, parts) {
+            while !left && !opaque && let Some(part) = c.child(node, parts) {
                 if parts == 0 {
                     self.properties.work.push(Ty(ty.0 | DONE));
                 }
@@ -681,6 +800,7 @@ impl Decls {
                 continue;
             }
             let mut class = match node.tag() {
+                _ if opaque => self.properties.class(OF_NODE, head.0),
                 CONSTR => self.properties.class(OF_CONSTRUCTOR, node.a),
                 TUPLE => self.properties.class(OF_TUPLE, node.arity()),
                 ARROW => self.properties.class(OF_ARROW, node.arity()),
@@ -919,6 +1039,7 @@ impl Decls {
             parts: 0,
             variance: 0,
             waits: false,
+            free: c.g.nodes[ty.0 as usize].tag() == VAR,
         });
         count
     }

@@ -161,14 +161,20 @@ fn expansions_that_come_back_end() {
     ] {
         assert_eq!(side.judge(text), Verdict::Rejected, "{text}");
     }
-    let mut accepted = 0;
+    let (mut accepted, mut declined) = (0, 0);
     for seed in 0..5000 {
         match side.judge(&source(&generate_wild(seed))) {
             Verdict::Accepted(_) => accepted += 1,
             Verdict::Rejected => {}
+            // Parts without end: today's checker answers (10.21, decision 74).
+            Verdict::Declined(Declined::ExpansionLimit) => {
+                assert_eq!(old_judge(&source(&generate_wild(seed))), Verdict::Rejected, "seed {seed}");
+                declined += 1;
+            }
             Verdict::Declined(reason) => panic!("seed {seed}: {reason:?}"),
         }
     }
+    assert!(declined < 50, "{declined}");
     assert!((1000..4000).contains(&accepted), "{accepted}");
 }
 
@@ -569,6 +575,11 @@ fn units_with_a_cycle_and_an_alias_have_ocamls_verdicts() {
                 let agrees = match verdict {
                     Verdict::Rejected => *refused,
                     Verdict::Accepted(_) => !*refused,
+                    // Parts without end: today's checker answers (10.21,
+                    // decision 74).
+                    Verdict::Declined(Declined::ExpansionLimit) => {
+                        *refused && old_judge(text) == Verdict::Rejected
+                    }
                     Verdict::Declined(_) => false,
                 };
                 assert!(agrees, "{mode:?} {text}\nOCaml: {says}\nnew: {verdict:?}");
