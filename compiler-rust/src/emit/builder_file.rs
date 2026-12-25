@@ -182,7 +182,7 @@ impl<'a> Builder<'a> {
         body: List,
         file: &File<'_>,
         names: impl ExactSizeIterator<Item = &'n str>,
-        source_map: Option<(&sourcemap::Options<'_>, &sourcemap::Spans)>,
+        source_map: Option<&sourcemap::Options<'_>>,
         mut audit: Option<&mut Vec<raw::RawSegment>>,
     ) -> Result<(String, Option<String>), Unsupported> {
         let mut text = preamble(file.directives, file.header);
@@ -194,10 +194,18 @@ impl<'a> Builder<'a> {
             exports: exports > 0,
             side_effect: file.side_effect,
         };
-        if let Some((_, spans)) = source_map {
-            super::start::place(&mut program, spans, self);
-            program.source_text = self.ast.allocator().alloc_str(&spans.source_text());
-        }
+        let source_map = match source_map {
+            None => None,
+            Some(options) => {
+                let mut spans = sourcemap::Spans::new(options.locations.clone(), options.source);
+                super::start::place(&mut program, &mut spans, self);
+                if !spans.fits() {
+                    return Err(Unsupported("source map: span capacity"));
+                }
+                program.source_text = self.ast.allocator().alloc_str(&spans.source_text());
+                Some((options, spans))
+            }
+        };
         let mark = self.hole();
         // A variable without a name is printed as a hole of none: the naming pass
         // and the seal decide apart what is printed, and this finds them at odds.

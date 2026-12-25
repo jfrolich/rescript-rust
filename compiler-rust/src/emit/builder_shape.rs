@@ -45,6 +45,7 @@ use super::literal;
 use crate::lambda::{SwitchCaseTag, TagInfo};
 use crate::types::{VariantBlock, VariantLiteralTag};
 use oxc_allocator::{Box as ArenaBox, GetAllocator, Vec as ArenaVec};
+use crate::lambda::LamLoc;
 use oxc_ast::{ast::*, builder::AstBuilder};
 use oxc_span::SPAN;
 use oxc_syntax::node::NodeId;
@@ -178,8 +179,8 @@ pub(crate) enum Operand<'r, 'a> {
     Written(&'r AssignmentTarget<'a>),
     /// The block literal of this number ([`Builder::declared_block`]).
     Block(u32),
-    /// An element of one, by its node ([`Builder::item`]).
-    Item { id: u32, span: u32 },
+    /// An element of one, by its node, with its position ([`Builder::item`]).
+    Item { id: u32, loc: Option<LamLoc> },
 }
 
 /// The property a block writes each operand under. 24 bytes, one per

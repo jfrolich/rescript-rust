@@ -92,11 +92,11 @@ impl<'a> JsStmt for Oxc<'a> {
     }
     /// Cost: O(1).
     fn stmt_located(&self, _: &Pools, s: &S<'a>) -> bool {
-        s.stmt.span().start != 0
+        self.b.position_of(s).is_some()
     }
     /// Cost: O(1).
     fn stmt_location(&self, _: &Pools, s: &S<'a>) -> Option<LamLoc> {
-        s.stmt.span().start.checked_sub(1).map(|at| self.locations[at as usize])
+        self.b.position_of(s)
     }
     /// Cost: O(1).
     fn stmt_id(&self, _: &Pools, s: &S<'a>) -> u32 {
@@ -212,9 +212,8 @@ impl<'a> JsStmt for Oxc<'a> {
         if !rules_s::is_known(scrutinee.row, string) {
             let mut statement = self.b.switch(scrutinee, cases, actions, header.0, string);
             for (at, clause) in clauses.iter().enumerate() {
-                if let Some(loc) = clause.loc.filter(|&loc| loc != LamLoc::NONE) {
-                    let span = self.at(loc);
-                    self.b.locate_clause(&mut statement, at, span);
+                if let Some(loc) = clause.loc {
+                    self.b.locate_clause(&mut statement, at, loc);
                 }
             }
             return statement;
@@ -241,10 +240,9 @@ impl<'a> JsStmt for Oxc<'a> {
         b.function(header.0, parameters, form, attributes.directive.as_deref(), body)
     }
 
-    /// Cost: O(1): one push of a location.
+    /// Cost: O(1).
     fn locate_stmt(&mut self, _: &mut Pools, s: &mut S<'a>, loc: LamLoc) {
-        let span = self.at(loc);
-        self.b.locate_statement(s, span);
+        self.b.locate_statement(s, loc);
     }
     /// Cost: one step.
     fn take_value(&mut self, _: &mut Pools, s: S<'a>) -> J<'a> {
@@ -588,7 +586,7 @@ impl<'a> Parameters<'a> for Splice<'_, '_, 'a> {
             Argument::Bound => return None,
             &Argument::Var(var, _) => {
                 let mut copy = self.tables.reference(b, var);
-                *copy.expr.span_mut() = old.span();
+                b.keep_position(old, &mut copy);
                 place_site(self.tables.a, b.entry(copy.expr.node_id().index() as u32).1, site, Some(var));
                 copy
             }

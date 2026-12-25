@@ -7,8 +7,10 @@
 use super::builder::{Builder, J, Kind, List, Parameters, Reference, Row, S, flag, recycle};
 use super::builder_copy::{Fresh, Node, Released};
 use super::builder_shape::{Operand, argument_value_mut, element_value_mut, property_value_mut};
+use crate::lambda::LamLoc;
 use oxc_ast::ast::*;
 use oxc_span::{GetSpan, GetSpanMut, SPAN};
+use std::num::NonZeroU32;
 
 /// The immutable block literal a variable is declared by, by the ids of its
 /// nodes: the literal itself stands in its statement. 12 bytes.
@@ -26,7 +28,7 @@ pub(super) struct Blocks<'a> {
     /// By variable its row of `declared` plus one, 0 for none.
     of_var: Vec<u32>,
     declared: Vec<Declared>,
-    /// The elements, a run per block: the id and the start of the span, or 0
+    /// The elements, a run per block: the id and the number of the position, or 0
     /// and whether it is the unit value for one that is not written.
     elements: Vec<(u32, u32)>,
     /// What [`Builder::replace_read`] put for a read, by the payload of its row.
@@ -337,7 +339,7 @@ impl<'a> Builder<'a> {
         let (first, len) = (self.blocks.elements.len() as u32, self.arity(value) as u32);
         for index in 0..len {
             let element = match self.operand(value, index as usize) {
-                Operand::Node(element) => (element.node_id().index() as u32, element.without_parentheses().span().start),
+                Operand::Node(element) => (element.node_id().index() as u32, self.position(element).and_then(LamLoc::number).map_or(0, NonZeroU32::get)),
                 Operand::Undefined { unit } => (0, u32::from(unit)),
                 Operand::Written(_) | Operand::Block(_) | Operand::Item { .. } => unreachable!("an element of a block literal"),
             };
@@ -373,16 +375,16 @@ impl<'a> Builder<'a> {
     pub fn item<'r>(&self, block: u32, index: u32) -> Operand<'r, 'a> {
         let Declared { first, len, .. } = self.blocks.declared[block as usize];
         assert!(index < len, "element {index} of a block of {len}");
-        let (mut id, mut span) = self.blocks.elements[(first + index) as usize];
+        let (mut id, mut number) = self.blocks.elements[(first + index) as usize];
         if id == 0 {
-            return Operand::Undefined { unit: span == 1 };
+            return Operand::Undefined { unit: number == 1 };
         }
         while let (row, now) = self.rows.with_fact(id as usize)
             && row.has(flag::MOVED)
         {
-            (id, span) = (now, 0);
+            (id, number) = (now, 0);
         }
-        Operand::Item { id, span }
+        Operand::Item { id, loc: NonZeroU32::new(number).map(LamLoc::from_number) }
     }
 
     /// The read of the node `read` becomes `with`, which nothing holds: written

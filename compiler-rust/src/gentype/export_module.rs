@@ -3,6 +3,7 @@
 use crate::gentype::gen_type_common::{
     ClosedFlag, Field, Mutable, Optional, Type, doc_string, ident,
 };
+use crate::ocaml_hash::ocaml_hashtbl_hash_string;
 use indexmap::IndexMap;
 
 // OCaml uses Hashtbl here (compiler/gentype/ExportModule.ml:3-9), not a sorted
@@ -61,53 +62,6 @@ fn ocaml_hashtbl_power_2_above(mut x: usize, n: usize) -> usize {
         x *= 2;
     }
     x
-}
-
-fn ocaml_hash_mix_uint32(mut h: u32, mut d: u32) -> u32 {
-    d = d.wrapping_mul(0xcc9e2d51);
-    d = d.rotate_left(15);
-    d = d.wrapping_mul(0x1b873593);
-    h ^= d;
-    h = h.rotate_left(13);
-    h.wrapping_mul(5).wrapping_add(0xe6546b64)
-}
-
-fn ocaml_hash_final_mix(mut h: u32) -> u32 {
-    h ^= h >> 16;
-    h = h.wrapping_mul(0x85ebca6b);
-    h ^= h >> 13;
-    h = h.wrapping_mul(0xc2b2ae35);
-    h ^= h >> 16;
-    h
-}
-
-fn ocaml_hashtbl_hash_string(s: &str) -> u32 {
-    let bytes = s.as_bytes();
-    let len = bytes.len();
-    let mut h = 0u32;
-    let mut i = 0usize;
-
-    while i + 4 <= len {
-        let w = u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
-        h = ocaml_hash_mix_uint32(h, w);
-        i += 4;
-    }
-
-    let rem = len & 3;
-    if rem != 0 {
-        let mut w = 0u32;
-        if rem >= 3 {
-            w |= (bytes[i + 2] as u32) << 16;
-        }
-        if rem >= 2 {
-            w |= (bytes[i + 1] as u32) << 8;
-        }
-        w |= bytes[i] as u32;
-        h = ocaml_hash_mix_uint32(h, w);
-    }
-
-    h ^= len as u32;
-    ocaml_hash_final_mix(h) & 0x3fff_ffff
 }
 
 fn ocaml_hashtbl_replace_fold_cons_order<'a>(

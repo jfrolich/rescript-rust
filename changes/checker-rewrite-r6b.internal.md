@@ -1,0 +1,1 @@
+- New type checker: check polymorphic variants, objects and coercions, in annotations, declarations, expressions and patterns, and publish their types.

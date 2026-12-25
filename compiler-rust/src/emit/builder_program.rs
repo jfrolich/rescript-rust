@@ -25,12 +25,14 @@
 use super::builder::{Builder, INHERITED, J, Kind, List, PURITY, Row, S, block_at, flag, var};
 use super::builder_shape::{Scalar, is_row, property_key};
 use super::raw::{RawClass, RawContext};
+use super::sourcemap::{held, holding};
 use super::{literal, raw};
 use crate::js_ir::op::Kind as Module;
 use crate::js_ir::{ForDirection, printer};
+use crate::lambda::LamLoc;
 use oxc_allocator::{Box as ArenaBox, GetAllocator, Vec as ArenaVec};
 use oxc_ast::ast::*;
-use oxc_span::{GetSpan, GetSpanMut, SPAN, Span};
+use oxc_span::{GetSpan, GetSpanMut, SPAN};
 use oxc_syntax::{
     node::NodeId,
     operator::{BinaryOperator, UpdateOperator},
@@ -557,15 +559,15 @@ impl<'a> Builder<'a> {
         if statement.row.kind == Kind::Throw { self.without_stack(value) } else { value }
     }
 
-    /// Give `statement` the span `span` of the source map. O(1).
-    pub fn locate_statement(&mut self, statement: &mut S<'a>, span: Span) {
-        *statement.stmt.span_mut() = span;
+    /// Give `statement` the position `loc`. O(1).
+    pub fn locate_statement(&mut self, statement: &mut S<'a>, loc: LamLoc) {
+        *statement.stmt.span_mut() = holding(loc);
     }
 
-    /// Give clause `index` of a `switch` the span `span`. O(1).
-    pub fn locate_clause(&mut self, statement: &mut S<'a>, index: usize, span: Span) {
+    /// Give clause `index` of a `switch` the position `loc`. O(1).
+    pub fn locate_clause(&mut self, statement: &mut S<'a>, index: usize, loc: LamLoc) {
         let Statement::SwitchStatement(node) = &mut statement.stmt else { panic!("not a switch") };
-        node.cases[index].span = span;
+        node.cases[index].span = holding(loc);
     }
 }
 
@@ -925,15 +927,38 @@ impl<'a> Builder<'a> {
         self.imported[row.payload as usize]
     }
 
-    /// Give the expression `value` the span `span` of the source map, or the
-    /// value inside a `Some` that prints as its value: `emit/start.rs` gives it
-    /// to the token the expression begins with. O(1).
-    pub fn locate(&mut self, value: &mut J<'a>, span: Span) {
-        let mut expr = &mut value.expr;
-        while let Expression::ParenthesizedExpression(node) = expr {
-            expr = &mut node.expression;
+    /// Give the expression `value` the position `loc`, a place in a source or
+    /// [`LamLoc::NONE`], or the value inside a `Some` that prints as its value.
+    /// With a source map `emit/start.rs` gives it to the token the expression
+    /// begins with; without one it still tells two nodes apart
+    /// ([`Builder::is_one_tree`]). O(1).
+    pub fn locate(&mut self, value: &mut J<'a>, loc: LamLoc) {
+        *positioned(&mut value.expr).span_mut() = holding(loc);
+    }
+
+    /// The position [`Builder::locate`] gave `expr`. O(1).
+    pub fn position(&self, expr: &Expression<'a>) -> Option<LamLoc> {
+        held(expr.without_parentheses().span())
+    }
+
+    /// The position of what an assignment writes. O(1).
+    pub fn position_of_target(&self, target: &AssignmentTarget<'a>) -> Option<LamLoc> {
+        held(target.span())
+    }
+
+    /// The position of `statement`. O(1).
+    pub fn position_of(&self, statement: &S<'a>) -> Option<LamLoc> {
+        held(statement.stmt.span())
+    }
+
+    /// Give `to` the position of `from`, when that has one: a variable that
+    /// replaces a parameter stands at the reference it replaces, a constant
+    /// where it was written (js_pass_tailcall_inline.ml, `substitute_arguments`).
+    /// O(1).
+    pub fn keep_position(&mut self, from: &Expression<'a>, to: &mut J<'a>) {
+        if let Some(loc) = self.position(from) {
+            self.locate(to, loc);
         }
-        *expr.span_mut() = span;
     }
 
     /// Whether the statement of `expr` is raw JavaScript of which the comment
@@ -959,6 +984,15 @@ impl<'a> Builder<'a> {
         let outer = matches!(raw.place, RawContext::Arrow | RawContext::Statement);
         i32::from(raw.own.is_none() && outer && matches!(raw.class, RawClass::Grouped | RawClass::Plain))
     }
+}
+
+/// The node that holds the position of `expr`: the value inside a `Some` that
+/// prints as its value. O(1).
+fn positioned<'e, 'a>(mut expr: &'e mut Expression<'a>) -> &'e mut Expression<'a> {
+    while let Expression::ParenthesizedExpression(node) = expr {
+        expr = &mut node.expression;
+    }
+    expr
 }
 
 #[cfg(test)]

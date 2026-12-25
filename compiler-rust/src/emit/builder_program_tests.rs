@@ -886,39 +886,43 @@ fn a_variable_without_a_name_is_not_printed() {
 /// a node whose print form is another.
 #[test]
 fn a_position_stays_with_its_node() {
-    use oxc_span::{GetSpan, Span};
+    use crate::lambda::LamLoc;
     let allocator = Allocator::default();
     let mut b = Builder::new(&allocator);
-    let span = Span::new(3, 4);
+    let loc = LamLoc::for_test(3);
     let mut located = value(&mut b, V::Some);
-    b.locate(&mut located, span);
+    b.locate(&mut located, loc);
     let Expression::ParenthesizedExpression(node) = &located.expr else { panic!("a `Some`") };
-    assert_eq!(node.expression.span(), span);
+    assert_eq!([b.position(&node.expression), b.position(&located.expr)], [Some(loc); 2]);
     for v in [V::Dot, V::Seq, V::Raw] {
         let mut value = value(&mut b, v);
-        b.locate(&mut value, span);
-        assert_eq!(value.expr.span(), span);
+        b.locate(&mut value, loc);
+        assert_eq!(b.position(&value.expr), Some(loc));
     }
     // A statement and a function literal keep theirs too.
     let mut call = value(&mut b, V::Dot);
-    b.locate(&mut call, span);
-    assert_eq!(call.expr.span(), span);
+    b.locate(&mut call, loc);
+    assert_eq!(b.position(&call.expr), Some(loc));
     let mut arrow = b.plain(2, List::EMPTY);
-    b.locate(&mut arrow, span);
+    b.locate(&mut arrow, loc);
     b.write_arrow(&mut arrow.expr, Arrow::Block(List::EMPTY));
     let mut statement = b.exp(call);
-    b.locate_statement(&mut statement, span);
-    assert_eq!(statement.stmt.span(), span);
+    b.locate_statement(&mut statement, loc);
+    assert_eq!(b.position_of(&statement), Some(loc));
     let mut literal = b.plain(0, List::EMPTY);
-    b.locate(&mut literal, span);
+    b.locate(&mut literal, loc);
     b.write_arrow(&mut literal.expr, Arrow::Block(List::EMPTY));
-    assert_eq!(literal.expr.span(), span);
+    assert_eq!(b.position(&literal.expr), Some(loc));
     let mut literal = b.plain(1, List::EMPTY);
-    b.locate(&mut literal, span);
+    b.locate(&mut literal, loc);
     let mut statement = b.declare(5, 0, Some(literal));
-    b.locate_statement(&mut statement, Span::new(6, 8));
+    b.locate_statement(&mut statement, LamLoc::for_test(6));
     b.write_declaration(&mut statement.stmt, None, List::EMPTY);
-    assert_eq!(statement.stmt.span(), Span::new(6, 8), "the declaration has the statement's");
+    assert_eq!(
+        b.position_of(&statement),
+        Some(LamLoc::for_test(6)),
+        "the declaration has the statement's"
+    );
 }
 
 /// The print forms of a function literal; the row and the id stay.
@@ -1007,15 +1011,15 @@ fn an_imported_value_is_a_leaf() {
     let copy = b.copy_members(&chain.expr, 0, |_| {});
     assert_eq!(copy.row, chain.row);
     // Each read keeps its position, the inner one its own.
-    let (mut inner, mut outer) = (b.reference(3, 0), None);
+    let mut inner = b.reference(3, 0);
     for at in [1, 2] {
         inner = b.dot(inner, "field", Some(0), false);
-        b.locate(&mut inner, oxc_span::Span::new(at, at));
-        outer = Some(at);
+        b.locate(&mut inner, crate::lambda::LamLoc::for_test(at));
     }
     let copied = b.copy_members(&inner.expr, 0, |_| {});
     let Expression::StaticMemberExpression(read) = &copied.expr else { panic!("a member read") };
-    assert_eq!((Some(read.span.start), oxc_span::GetSpan::span(&read.object).start), (outer, 1));
+    let held = [b.position(&copied.expr), b.position(&read.object)];
+    assert_eq!(held, [2, 1].map(|at| Some(crate::lambda::LamLoc::for_test(at))));
     let all = flag::PURE | flag::STRICT | flag::DELAY_SAFE | flag::SUBEXPR | flag::DUPLICABLE;
     assert_eq!(imported.row.flags, all);
     let right = b.reference(3, 0);
