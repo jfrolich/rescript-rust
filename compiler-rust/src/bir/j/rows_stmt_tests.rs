@@ -2287,14 +2287,15 @@ mod replay {
             }
             let rebuilt = b.list(mark);
             b.set_body_adopting(&mut block, 0, rebuilt);
-            let on_builder: Vec<Kind> = (0..b.block_len(&block)).map(|at| b.statement_row(b.block_statement(&block, at)).kind).collect();
-            assert_eq!(b.block_statement(&block, 0).node_id(), kept);
+            let list = b.take_body(&mut block, 0);
+            let on_builder: Vec<Kind> = (0..list.len()).map(|at| b.row_at(list, at).kind).collect();
+            assert_eq!(b.statement_at(list, 0).stmt.node_id(), kept);
             assert_eq!((&on_rows[..], &on_builder[..]), (&[Kind::Exp, Kind::Return, Kind::Exp][..], &[Kind::Exp, Kind::Return, Kind::Exp][..]));
             // What each statement holds, and the block over them: on rows
             // what a descent finds, on the builder the flags a descent
             // follows. The second holds a global, the third a function
             // literal, the block both.
-            let builder_hold: Vec<u16> = (0..b.block_len(&block)).map(|at| b.statement_row(b.block_statement(&block, at)).flags & BOTH).collect();
+            let builder_hold: Vec<u16> = (0..list.len()).map(|at| b.row_at(list, at).flags & BOTH).collect();
             assert_eq!(rows_hold, [0, flag::HAS_GLOBAL, flag::HAS_FUN]);
             assert_eq!(builder_hold, rows_hold);
             assert_eq!(block.row.flags & BOTH, rows_hold.iter().fold(0, |all, held| all | held));

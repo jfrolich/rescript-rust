@@ -697,7 +697,7 @@ fn broken_library() -> Library {
 }
 
 /// The text of the source at a location of an arena.
-fn text_at<'a>(arena: &ParseArena, text: &'a str, loc: u32) -> &'a str {
+pub(super) fn text_at<'a>(arena: &ParseArena, text: &'a str, loc: u32) -> &'a str {
     let (start, end) = (arena.loc_start(LocIdx(loc)), arena.loc_end(LocIdx(loc)));
     &text[start.cnum as usize..end.cnum as usize]
 }
