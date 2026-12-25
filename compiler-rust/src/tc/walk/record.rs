@@ -637,9 +637,9 @@ impl<'a> Walker<'a> {
     /// `unify_kept` (3150-3161) for each label of the type: the record spread has
     /// it, and a label that is not written has one type in both records.
     ///
-    /// 1 step a label and one instance or two of it; a type without parameters
-    /// has the same instance for every label, whose parts have no variable, so the
-    /// first says it all.
+    /// 1 step a label and one instance or two of it. A type without parameters has
+    /// the same instance for every label, whose parts have no variable, so one says
+    /// it all: the first that is not written, which gives the record its spelling.
     fn unify_kept(
         &mut self,
         node: ExprIdx,
@@ -649,12 +649,19 @@ impl<'a> Walker<'a> {
     ) -> Result<(), Stop> {
         let base = self.w.frames.last().expect("a frame is open").base as usize;
         let from = self.instance_of(Ty(self.w.values[base + SOURCE]));
-        let count = match self.annot.c.types.info(owner).arity {
-            0 => 1,
-            _ => self.members_of(owner).len,
-        };
-        let mut slot = base + FIELDS;
-        for position in 0..count {
+        let run = self.members_of(owner);
+        let mut positions = 0..run.len;
+        if self.annot.c.types.info(owner).arity == 0 {
+            let written = self.w.values[base + FIELDS..].iter().step_by(2);
+            let kept = (run.first..run.first + run.len)
+                .zip(written)
+                .take_while(|&(member, &written)| written & !FIELD_OPTIONAL == member)
+                .count() as u32;
+            let one = if kept == run.len { 0 } else { kept };
+            positions = one..one + 1;
+        }
+        let mut slot = base + FIELDS + 2 * positions.start as usize;
+        for position in positions {
             #[cfg(test)]
             super::super::steps::tick();
             let member = self.member(owner, position)?;
