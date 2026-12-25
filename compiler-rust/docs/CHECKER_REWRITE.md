@@ -15049,6 +15049,9 @@ unit; *new* is check, end of the unit, and warnings.
 53,904 a line, new 20,920 (0.388): check 12,112, publication 1,559, first use 2,391, units read and
 environment 4,450, typed tree 409. The tree is made for 38 units of 791 lines only. Over those it costs
 13,447 a line, with the new check at 3,972 and today's at 19,684: there the new road is about as dear.
+Two corrections from a later build of the same commit. The check is 11,988: the other 124 were the counters
+for the next paragraph. *First use* is not a stable figure: it came out at 562 there, against 2,391. The total
+of the new checker is therefore between 18,512 and 20,920, 0.35 to 0.39 of today's.
 
 *What a derived unit costs.* 345 units, 468 plans, 1,242 fields, 264 constructors. A least squares fit of
 the check (R2 0.92, median residual 11%; weighted by 1/cost 0.89 and 7%) gives
@@ -15082,6 +15085,60 @@ samples each, so half a point either way for the larger ones):
 
 The largest functions without derived items are `Scopes::search` (6.3%), `Walker::resume` (3.9%) and
 `Walker::expression` (3.6%). 7.1 gives names 570 of 11,300, 5%.
+
+*What names cost* (commit 6eaeb5364f, the 985 units, one check of a unit already read; counted by a build
+with counters, whose prices are for one call, less the counter that is read. The counters that are not read slow that
+build too, 13,953 a line against 11,988, so the prices are too high, by up to about 16%; the counts are exact). A line of all units, and of those without derived items:
+
+| | all, a line | of them distinct | without derived | of them distinct | instructions each |
+|---|---:|---:|---:|---:|---:|
+| `Scopes::find` | 1.67 | 0.51 by (key, environment) | 0.83 | 0.41 | 250 |
+| paths of two names or more (`walk_path`) | 0.95 | 0.37 by (path, environment) | 0.27 | 0.17 | 966 |
+| paths in types of other units (`published_type`) | 1.15 | 0.50 by (unit, path) | 0.75 | 0.34 | 861 |
+| what a use hides (`find_below`) | 0.52 | 0.08 by (key, open) | 0.06 | 0.03 | 249 |
+| searches of a table | 5.10 | 1.96 by (table, key) | 2.44 | 1.49 | 126 |
+| source names turned into a `Name` | 2.37 | 1.10 by text | 2.00 | 0.78 | 212 |
+| texts read from a segment | 2.32 | 0.95 by (segment, string) | 1.25 | 0.66 | 123 |
+
+A search makes 5.3 comparisons in a table of 52 members on average. No unit has more than 3 layers open at once.
+
+- *A search in every open layer* is not the cause. `find` already passes over the layers it searched in vain, and
+  searches 0.65 layers a call. All searches of layers together, with `find_below` and the candidates of a
+  constructor or label, are 280 a line, 2.3% of the check.
+- *Text turned into a number at every use* is one, in two places. A string of a segment is checked as UTF-8 and
+  hashed at each use: at most 650 a line. A source name is hashed once an occurrence, since the
+  parser gives each occurrence its own string: 504 a line, of which 270 for texts the unit already had. That is the
+  candidate for after R8c, below.
+- The third cause is larger: the same path is walked again, with the same answer.
+
+*Proposed, not built.* Upper limits a line, from these counts and prices, with 40 instructions for a hit; the check is
+11,988 a line for all, 7,195 without derived items, 32,519 with.
+
+| | all | without derived | with |
+|---|---:|---:|---:|
+| 1. The `Name` of a string of a segment, by string index: a `Vec<u32>` a worker, as `table_index` | 650 | 340 | 1,950 |
+| 2. The type index of a path of another unit, by its row, for one checked unit | 530 | 300 | 1,560 |
+| 3. The answer of `walk_path` with its modules, by the last name, for one environment | 530 | 100 | 2,370 |
+| 4. The answer of `find`, by key, for one environment and head binder | 250 | 80 | 950 |
+| 5. The answer of `find_below`, by key, for one open | 90 | 10 | 460 |
+| together, less at least 160, 100 and 400 that 1 and 2 both count | 1,890 | 730 | 6,880 |
+
+All five are dense tables, without a hash. 2 to 5 end with the unit or the environment they were made in, so none can
+outlive an interface. The answer for 2 is kept only for a type read without an alias; how many are is not counted.
+4 may take the place of the runs of `Passed`; the step tests decide.
+
+What stays as it is: a memo gives only what was *found*. `use_modules`, `use_path`, `mark_used` and `read_item` still run at
+every use, with its own location. So the marks, the order of the warnings, deprecation at each use
+and the notes of an open do not change. 5 changes how `use_open` learns that nothing is hidden, not what it reports.
+The units a path reads are logged by its first walk in the unit, and a second log of them adds nothing. A key of 4
+includes the head binder because a new value gives no new environment. The payload of a recursive module's binder
+changes after its environment is made: the module slice has to give a new environment there, or 3 may not keep it.
+
+*Repeated obligations.* Of 17,141 value obligations 12,135 repeat a value (by its declaration) and a skeleton of their
+unit; by the written name it is 11,773. None is without a type variable on both sides: every skeleton has a variable of its
+binding. In 5,239 repeats the value's type has no variable, and in 555 of these the skeleton's variables were
+solved too by then. Of 7,836 obligations of `Ok`, `Error`, `Some` and `Object` 5,995 repeat, none without a
+variable; in 722 the variables were solved by then.
 
 *Decided on these figures.*
 
@@ -15165,7 +15222,7 @@ start on it and touch `walk/mod.rs` only at their own arms.
 | `with_passive_variants` | 8.6, decision 34 | built: set for the call of `Walker::possible` (decision 94) |
 | schemes generalized with a member; the table of `instance env` sites, three of them without a copy in today's checker | 8.11, decisions 101 and 107 | rule: decision 83; R6c, with the scopes of instances and `add_local_type` |
 | the callers and programs of 8.14 | 8.14 | R6b |
-| the choice by expected type, warning 41 | 9.3 | built (decision 96); `Members::warn_ambiguous` is set by R5b-5's set of warnings |
+| the choice by expected type, warning 41 | 9.3 | built (decision 96); asked of the set of warnings in force |
 | paths and the choice are not replayed by the oracle | 9.3 | R5c's comparison of rows |
 | one hash a name, and its figure | 9.6, 9.7 | R5b-1 |
 | a scope for every binding construct | 9.6 question 5 | R5b-1, decision 81 |
@@ -15191,6 +15248,7 @@ start on it and touch `walk/mod.rs` only at their own arms.
 | `unsafe_async` | typecore.ml:2534, 2816 | R5b-6 |
 | `%identity` suppresses warning 20 | typecore.ml:2025, 4522 | listed; no program reaches it |
 | an inline record that escapes | typecore.ml:2646 | R6e |
+| `{x, ...rest}` in a pattern | typecore.ml:1702-1771 | declines (`RecordRest`); no slice has it yet |
 
 **What an undone attempt leaves.** `Checker::restore` puts back what was written to a
 node, and forgets the memorized expansions when something was. No pool is cut: a node
@@ -15598,6 +15656,9 @@ Line numbers are compiler/ml/typecore.ml's. Files: `pattern.rs`,
       part is dropped, and WHAT IT UNIFIED STAYS (1788-1798); with both dropped
       the or-pattern is split. An error in a part is an error of the whole, no reason to split.
       `Extras::passive_variants` is set for the call (1932).
+      Each constructor typed again is reported again when it is deprecated (1559), and a literal of an
+      exception too (1580), without a place; but not the constructor a case starts with (CHECKER_DEPARTURES.md, N-4). So
+      `switch x { | A => 1 | B(_) => 2 }`, with `B` and a missing `D` deprecated, gives `B`, `D` without a place, 8.
 95. **Variables.** `Pats::variables` is a list of (binder, type) in the order met, and
     `WalkState::named` tells by name: bound here, or bound in the left part of an
     or-pattern whose right part is being typed. In the second state an occurrence takes the
@@ -15952,8 +16013,8 @@ Line numbers without a file are compiler/ml/typecore.ml's of this commit. Nothin
 138. **`assert`** (3774): `bool`, then `unit`; of the literal `false`, looked for as `break` is in 126, any type. Expansive when its argument is.
 
 139. **`check_unused` types a pattern again and warns again.** Each case after the first that is not unused goes through `partial_pred` (parmatch.ml:2465), whose warnings OCaml does not take back: 3 for a
-    deprecated constructor, a second time at the case, and 52 for `Failure("x")`, a second time without a place. The first case has none. So `possible` in the mode `SplitOr` raises these two. It holds for the
-    constructors of any variant; `possible.rs` has neither, and this slice adds both.
+    deprecated constructor, a second time at the case, and 52 for `Failure("x")`, a second time without a place. The first case has none, but a missing case has both too, before warning 8. The one at the case is not reported (N-4). It holds for the
+    constructors of any variant. Built with decision 94 (`Walker::possible`), without the exceptions, which are this slice's.
 
 **Frames.** One child at a time; slots in `WalkState::values`. None holds a speculation. A scope or level that is open on `Err` is given back by `expression`, as before.
 
@@ -16104,6 +16165,9 @@ The decisions start at 140, so that R5b-5 and R5b-6 can count on from 109.
 
      **Rows made from source for the first time.** What earlier slices tested on rows built by hand, and what of it a program reaches now:
      - two variants over one row variable, in every copy (8.14): `r6b_tests::JOINED`, `GIVEN_BACK`, the same through two other units, and the generated matches;
+     - the same pair in `duplicate_type` and in the instance of a member: only `partial_tests::two_variants_over_one_row_variable_have_one_copy`, on built graphs. A match does
+       call `duplicate_type`, but each case copies the result again and joins the pair there. The first to read that copy itself are `moregeneral`, when interfaces are compared (R6d), and
+       the levels of a GADT match (R6c): the first of the two to land brings the program. For a member no program is known: a declaration writes a row variable once, as the name of the whole variant, so it cannot write two variants over it;
      - a row copied fixed, matched and unmatched (decision 47): by the polymorphic fields of `JOINED` and by `FIXED`. A row `reify` fixes needs a GADT: hand-made until R6c;
      - `instance_partial`: the programs of 8.14, by `programs_of_the_partial_instance_have_todays_types`;
      - cells of an object's fields and references of a published row: `USES`, `rows_of_other_units_have_todays_types`;
@@ -16128,8 +16192,10 @@ The decisions start at 140, so that R5b-5 and R5b-6 can count on from 109.
     (`Scheme::template` is `ROWS`), and so for an open row, whose variable keeps its name (ctype.ml:826) in a copy only. Cost, by reading and not measured: a copy takes the
     steps of an instance and 1 more a node, for the pass over cells and references. A value used 1,000 times whose type has 10 nodes: about 10,000 steps more than with a
     template, linear in the uses. The one capture that is thrown away takes 2 steps a node, once. Members are always copied. Decided while coding, in place of a bit and `instance_open`.
-152. **Declarations.** An object or variant below a parameter (`type t<'a> = [> #a] as 'a`, `constraint 'a = {"x": 'b}`) declines: the checks of 10.16 name a part
-    by its index, which a tag does not have. Counted: none of the 3,811 files of the application and of the 158 of the runtime declares one, only tests do. It stays declined (owner: none yet). Well-foundedness starts again below an object or a variant (`rec_ok`, typedecl.ml:953). Variance: `Rpresent` as the row; `Reither` with the
+152. **Declarations.** An object or variant below a parameter declines where a check looks into it: the checks of 10.16 name a part
+    by its index, which a tag does not have. Counted: none of the 3,811 files of the application and of the 158 of the runtime declares one, only tests do. Owner: R6f. OCaml accepts all of these, and each declines:
+    `type t<'a> = [> #a] as 'a`; `type u<'a> = D('a) constraint 'a = [> #a]` with `type v = C(u<[#a | #b]>)`; `type rec t<'a> = C('a, t<'a>) constraint 'a = {"x": int}`.
+    The constraint alone is checked: `type t<'a> = C('a, 'a) constraint 'a = [> #a]`, built and matched too. Well-foundedness starts again below an object or a variant (`rec_ok`, typedecl.ml:953). Variance: `Rpresent` as the row; `Reither` with the
     lower bits taken off; a settable field invariant (1127-1152). `flows_of` gets the three rules in place of its assertion.
 153. **Publication: nothing to build yet.** The only caller of `publish` is `bridge/from_old.rs`, which writes the rows of today's checker; the new checker has no writer,
     of manifests or of values, before 10.23 has one. What that writer owes for rows: `publish` copies the `a` of an extended node as it is, so
@@ -16185,9 +16251,10 @@ A `Coercion` frame has raised the level and `ObjectSet` may have: `expression` p
 
 **A `t#row` in a published value** (settled: as OCaml). `type t = private [> #a]`, `let f = (x: t) => (x :> [> #a])` is typed, and then the
 unit is refused at `f`, "does not match the interface (inferred signature)", since the type of `f` has `t#row` in it. An object the same.
-Put to OCaml: the refusal stands when an interface hides `f`, whether it shows `t` as it is or abstract; `array<..>` around the type changes nothing; a value
-of a submodule counts. Accepted: `t` itself in the type; the coercion inside a function whose type does not show it; a submodule with a
-written signature that hides `f`. So the question is asked of the values of the signature INFERRED for the unit, before an interface is compared.
+Put to OCaml, for a unit without an interface: `array<..>` around the type changes nothing; a value of a submodule counts. Accepted: `t` itself in the type; the coercion inside a function whose type does not show it; a submodule with a
+written signature that hides `f`. So the question is asked of the values of the signature inferred for the unit.
+With an interface it is not asked: only the written signature is compared with (typemod.ml:1831-1848). One that hides `f` is accepted, whether it shows `t` as it is or
+abstract, with warning 32 at `f`, also in a submodule; one that writes `let f: t => [> #a]` is refused at `f`. Units with an interface decline until R6f.
 
 **Finding a tag in a row.** `tests/tests` and the runtime write 343 rows: median 2 tags, 99th percentile 18, 12 rows above 8, one above 32, with 69. Of 580 object
 types and literals the median is 1 field, the largest 7. The tags of a row are one run of 20-byte `RowFieldRow`s, no chain of pointers, and a tag is
@@ -16207,7 +16274,8 @@ field the question is open again.
 - A coercion whose target names a type variable declines until R5b-1 has the half of an annotation that waits. A pair R6e has to answer sets
   `Checker::undecided`; the unit declines when the coercion comes to `subtype`. A coercion the enlarged target answers does not ask.
 
-**Declines, with an owner.** Coercions of data types, `int`, `string`: R6e. `private` without a row variable: R6f. A tag's or a field's warning attribute:
+**Declines, with an owner.** Coercions of data types, `int`, `string`: R6e. A type written `| ...a | C` declines (`VariantSpread`, R6e), so its pattern
+`...a` is reached by no program with such a type: R6e runs the pattern's programs too. `private` without a row variable: R6f. A tag's or a field's warning attribute:
 R5b-5. `check_partial` and `check_unused` still decline (R5b-4), so step 2 of the slice waits for them. `Policy::Univars`: as before.
 
 **Expected instructions**, estimated from 2.2 and 3.3, without children; to be contradicted by measuring.

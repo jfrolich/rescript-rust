@@ -220,9 +220,9 @@ fn the_row_variable_and_the_references_of_a_copied_row() {
 }
 
 /// Two variants over one row variable have one copy (806-812), in each copy there
-/// is. Programs show that of `Checker::copy` (`r6b_tests::JOINED`). Those of a
-/// member are asked of one with such a pair, which declines below a parameter,
-/// and what `duplicate_type` makes is copied once more by every reader.
+/// is. Programs show that of `Checker::copy` (`r6b_tests::JOINED`). For a
+/// member none is known, since a declaration writes a row variable once; and what
+/// `duplicate_type` makes is copied once more by every reader.
 #[test]
 fn two_variants_over_one_row_variable_have_one_copy() {
     let mut c = checker(Mode::Success);
