@@ -261,6 +261,8 @@ struct Classes {
     order: Vec<u32>,
     /// By pattern.
     of: Vec<u32>,
+    /// The patterns others are compared with, in their order.
+    counting: Vec<u32>,
 }
 
 /// What [`Matrix::compare_sides`] visits: a side, or an or-pattern (its row of
@@ -2662,11 +2664,19 @@ impl Matrix {
     /// cost of the comparisons is the pairs of which one covers part of the
     /// other, and those with a wildcard before the head in which they differ.
     /// This costs the steps of each case's columns, once.
-    pub fn classify(&mut self, cases: &[u32]) {
+    ///
+    /// Only a case that `counts` is one another is compared with. One that does
+    /// not, for its guard, has a class and is in no list, so it costs the cases
+    /// after it nothing (`do_rec`, 2485).
+    pub fn classify(&mut self, cases: &[u32], counts: impl Fn(usize) -> bool) {
         self.classes.all.clear();
         self.classes.order.clear();
         self.classes.of.clear();
         self.classes.of.resize(cases.len(), NONE);
+        self.classes.counting.clear();
+        self.classes
+            .counting
+            .extend((0..cases.len() as u32).filter(|&case| counts(case as usize)));
         self.rank.resize(self.rank.len().max(cases.len()), (0, 0));
         debug_assert!(self.rows.is_empty());
         let start = self.mark();
@@ -2678,12 +2688,12 @@ impl Matrix {
             steps::tick();
             if let Some((rows, up)) = asked.take() {
                 if rows.1 - rows.0 < 2 || self.rows[rows.0 as usize].is_empty() {
-                    self.class(rows, up);
+                    self.class(rows, up, &counts);
                     continue;
                 }
                 let column = self.column(ANY, rows, Grouping::Whole);
                 if !column.coherent {
-                    self.class(rows, up);
+                    self.class(rows, up, &counts);
                     continue;
                 }
                 self.carry(&column);
@@ -2696,9 +2706,13 @@ impl Matrix {
                     let class = if column.wild == NONE {
                         NONE
                     } else {
-                        self.class_of_wild(&column, up)
+                        self.class_of_wild(&column, up, &counts)
                     };
-                    let up = if class == NONE { up } else { class };
+                    // Not a class of which no case counts.
+                    let up = match self.classes.all.get(class as usize) {
+                        Some(wild) if wild.first < wild.own => class,
+                        _ => up,
+                    };
                     self.splits.push(Split {
                         mark: self.mark(),
                         column,
@@ -2734,14 +2748,16 @@ impl Matrix {
     }
 
     /// A class of rows that are not split. One step a row.
-    fn class(&mut self, rows: (u32, u32), up: u32) {
+    fn class(&mut self, rows: (u32, u32), up: u32, counts: &impl Fn(usize) -> bool) {
         let first = self.classes.order.len() as u32;
         for row in rows.0..rows.1 {
             #[cfg(test)]
             steps::tick();
             let case = self.of_row[row as usize];
             self.classes.of[case as usize] = self.classes.all.len() as u32;
-            self.classes.order.push(case);
+            if counts(case as usize) {
+                self.classes.order.push(case);
+            }
         }
         let end = self.classes.order.len() as u32;
         self.classes.all.push(Class {
@@ -2753,7 +2769,7 @@ impl Matrix {
     }
 
     /// The class of the cases with a wildcard in a column. One step each.
-    fn class_of_wild(&mut self, column: &Column, up: u32) -> u32 {
+    fn class_of_wild(&mut self, column: &Column, up: u32, counts: &impl Fn(usize) -> bool) -> u32 {
         let class = self.classes.all.len() as u32;
         let first = self.classes.order.len() as u32;
         let mut at = column.wild;
@@ -2764,7 +2780,9 @@ impl Matrix {
                 before, row: case, ..
             } = self.entries[at as usize];
             self.classes.of[case as usize] = class;
-            self.classes.order.push(case);
+            if counts(case as usize) {
+                self.classes.order.push(case);
+            }
             at = before;
         }
         let end = self.classes.order.len() as u32;
@@ -2834,7 +2852,7 @@ impl Matrix {
             let many = sides.len() > 2;
             if many {
                 std::mem::swap(&mut self.classes, &mut self.side_classes);
-                self.classify(&sides);
+                self.classify(&sides, |_| true);
             }
             for at in 0..self.or_sides.len() {
                 let or = self.or_sides[at];
@@ -2930,7 +2948,7 @@ impl Matrix {
         Candidates { at: first, end, up }
     }
 
-    /// O(1): every class above has a case of its own.
+    /// O(1): every class above has a case of its own that counts.
     fn next_candidate(&self, candidates: &mut Candidates) -> Option<u32> {
         while candidates.at == candidates.end {
             if candidates.up == NONE {
@@ -3000,53 +3018,59 @@ impl Matrix {
     }
 
     /// The patterns that count of `initial_matrix` (1819): those of the cases
-    /// that `counts` names and no other covers. The cases are classified.
-    pub fn minimal(
-        &mut self,
-        types: &mut impl Types,
-        cases: &[u32],
-        counts: impl Fn(usize) -> bool,
-        out: &mut Vec<u32>,
-    ) {
+    /// that count, by [`Matrix::classify`], and no other covers.
+    pub fn minimal(&mut self, types: &mut impl Types, cases: &[u32], out: &mut Vec<u32>) {
         self.set.clear();
-        self.set.extend(
-            (0..cases.len())
-                .filter(|&case| counts(case))
-                .map(|case| case as u32),
-        );
+        self.set.extend_from_slice(&self.classes.counting);
         self.minimize(types, cases);
         out.extend(self.set.iter().map(|&case| cases[case as usize]));
     }
 
     /// The same of the cases before `case` that are compatible with it, the
-    /// last first (`check_unused`, 2437).
+    /// last first (`check_unused`, 2425).
+    ///
+    /// A step for each case before it that counts or for each candidate,
+    /// whichever are fewer, and those of [`Matrix::relate`] and
+    /// [`Matrix::minimize`].
     pub fn minimal_before(
         &mut self,
         types: &mut impl Types,
         cases: &[u32],
         case: usize,
-        counts: impl Fn(usize) -> bool,
         out: &mut Vec<u32>,
     ) {
         self.set.clear();
+        let counting = &self.classes.counting;
+        let before = counting.partition_point(|&other| (other as usize) < case);
         let mut candidates = self.candidates(case as u32);
-        while let Some(other) = self.next_candidate(&mut candidates) {
+        for visited in 0.. {
+            let Some(other) = self.next_candidate(&mut candidates) else {
+                break;
+            };
+            if visited == before {
+                self.set.clear();
+                self.set.extend_from_slice(&self.classes.counting[..before]);
+                break;
+            }
             #[cfg(test)]
             steps::tick();
-            if (other as usize) < case
-                && counts(other as usize)
-                && self.relate(
-                    types,
-                    Relation::Compatible,
-                    cases[case],
-                    cases[other as usize],
-                )
-            {
+            if (other as usize) < case {
                 self.set.push(other);
             }
         }
-        self.set
-            .sort_unstable_by_key(|&other| std::cmp::Reverse(other));
+        let mut set = std::mem::take(&mut self.set);
+        set.retain(|&other| {
+            #[cfg(test)]
+            steps::tick();
+            self.relate(
+                types,
+                Relation::Compatible,
+                cases[case],
+                cases[other as usize],
+            )
+        });
+        set.sort_unstable_by_key(|&other| std::cmp::Reverse(other));
+        self.set = set;
         self.minimize(types, cases);
         out.extend(self.set.iter().map(|&case| cases[case as usize]));
     }

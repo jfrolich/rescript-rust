@@ -11980,7 +11980,6 @@ the two judges finds a reason, and in what order, is in 10.19.
 | `AliasedLocalType` | a type of this unit through an alias of a module of this unit | R6d |
 | `RecordAttribute` | `@as("name")` on a field | R6e |
 | `RuntimeAnnotation` | `@notUndefined`, `@instanceOf`, `@typeOf`, `@module` or `@scope` on a type | R6e |
-| `FfiExternal` | an external the resolver does not leave as written (decision 11): `@val`, `@module`, `@send`, `@get`, `@new` and the other external attributes; a primitive name that does not start with `%`, `#` or `?` (`external f: int => int = "f"`); the inline-constant primitive | R6e |
 | `DerivedItem` | a derived item (3.9) | R6g |
 
 ### 10.6 The oracles
@@ -14225,7 +14224,7 @@ call. The numbers follow 10.17's.
 
     | Found by | Reasons | Why there |
     |---|---|---|
-    | scan, by the kind of the item | `Expression`, `Module`, `RecursiveModule`, `ModuleType`, `Open`, `Include`, `Exception`, `ExtensionItem`, `DerivedItem`, `WarningAttribute`, `FfiExternal` | the tree says it |
+    | scan, by the kind of the item | `Expression`, `Module`, `RecursiveModule`, `ModuleType`, `Open`, `Include`, `Exception`, `ExtensionItem`, `DerivedItem`, `WarningAttribute` | the tree says it |
     | scan, in a declaration | `RecordAttribute`, `RuntimeAnnotation`, `WarningAttribute`, `Unboxed`, `VariantRuntime`, `Arity`, `Reexport`, `PrivateRow`, `PrivateType`, `ExtensibleType` (`type t += A` is an item), `RecordSpread`, `VariantSpread`, `InlineRecord`, `GadtConstructor` | the declaration's own fields say it |
     | scan, last | `Interface` | a fact of the unit |
     | walk, in an annotation | `ObjectType`, `PolyVariantType`, `PolyType`, `PackageType`, `ExtensionType`, `WarningAttribute` | the scan would walk every annotation a second time |
@@ -14996,7 +14995,17 @@ Three rows are above twice their estimate, and were profiled:
 - *Instances.* A template of the generated unit is a function of three parameters. The
   estimate assumes 6 nodes a type; the count of the application's is not known.
 
-Patterns took 361 before R5b-2 and take 692 since, on units that have only variables.
+Patterns took 361 a line before R5b-2 and 692 with it, on units that have only variables. Two cuts since
+took off about 185 and 87. What is left of a variable in the functions `leaf`, `variable`, `Binders::push`, `arm_variable`
+and `bind` is 350 a line, 17 variables in 14 lines: about 290 a variable, where 150 was estimated:
+
+| `leaf` | `variable` | `Binders::push` | `bind` | `arm_variable` |
+|---:|---:|---:|---:|---:|
+| 96 | 88 | 60 | 23 | 18 |
+
+An idea for the tuning pass of the core, not measured: `Binders::push` writes six arrays, each with
+its own test for room and its own length; one reservation for all six, or a row of the fields that are written
+together, does it once.
 
 *Decided on these figures.*
 
@@ -15492,9 +15501,9 @@ OCaml was asked for each; `f` gets its type from the first call.
 Expected instructions a call, estimated: 40 a parameter and 60 an argument with a
 label. Not measured.
 
-#### R5b-2 as designed: patterns, `switch`, constructors, records, tuples, arrays
+#### R5b-2 as built: patterns, `switch`, constructors, records, tuples, arrays
 
-Line numbers are compiler/ml/typecore.ml's. Nothing is built. Files: `pattern.rs`,
+Line numbers are compiler/ml/typecore.ml's. Files: `pattern.rs`,
 `members.rs`, `walk/{cases,construct,record}.rs`, the optional field of `decl.rs`.
 
 94. **Two drivers, one set of rules.** `pattern` reads syntax: it chooses members, makes
@@ -15556,8 +15565,13 @@ Line numbers are compiler/ml/typecore.ml's. Nothing is built. Files: `pattern.rs
     `ForeignType` gets its signature, one word, for the search by name.
     A reader that knows a declaration and a position (R5b-4) asks `members.rs` for the number of
     members, the arity, the name and the member itself, which fills its row. It never reads the run.
-    A spelling (F2) has its own type index and the member rows of its declaration row, with the
-    result type under the spelling's index.
+    A spelling (F2: `M.t`, by an alias of `M`, a re-export) has its own type index and a run of its own,
+    so two rows can be one member. Rows are never compared by number: `Decls::place_of` gives the type and
+    the position, `Walker::label_position` the position alone, which is all OCaml compares in one record
+    (`lbl_pos`, typecore.ml:1233, 2440, 3155), and `Walker::identity` the declaration at the end of the
+    manifests with the position, for the check of the cases.
+    A label written by a path is looked up in that module only, also when it takes the path from
+    another label of the record (1210-1223).
 98. **Members of this unit in scope.** After `install` each type binds its constructors, then its labels
     (`store_type`, env.ml:1801), 1 step each. Constructors are armed for warning
     37 after their type. A choice marks the type and the open; a constructor also
@@ -15598,8 +15612,11 @@ Line numbers are compiler/ml/typecore.ml's. Nothing is built. Files: `pattern.rs
     attempt used has a type without a variable that can be bound, now and when the outermost attempt began
     (`Checker::settled`: the trail tells what was written since), and none was bound since then. Any other value is typed again, at most 64
     times, and the reports repeated are at most 65,536 a unit; past either the unit declines
-    (`RepeatedField`), it is never refused. Steps at 5, 10 and 15 deep: 2,632, 6,757, 13,282. 6,000 generated nests, up to seven deep, have OCaml's verdict,
+    (`RepeatedField`), it is never refused. Steps at 5, 10 and 15 deep: 2,647, 6,882, 13,617. 6,000 generated nests, up to seven deep, have OCaml's verdict,
     kind, place and warnings, and none declined.
+
+    Which types of a value are one node can be seen: `interfaces_of_ocaml_agree` compares with the `.cmi`
+    files OCaml wrote, to the node, and so do the tests with today's checker.
 
     An optional polymorphic field is `option<'b. t>`: no value and no pattern but `None` and a variable has
     that type, so OCaml refuses `{h: list{}}` for `{h?: 'b. list<'b>}`.
@@ -15648,7 +15665,7 @@ Line numbers are compiler/ml/typecore.ml's. Nothing is built. Files: `pattern.rs
 Warnings 9, 23, 28, 41, 52, 111 here. 40 and 42 do not exist in this compiler (compiler/ext/warnings.ml).
 
 **Expected instructions**, estimated from 2.2 and 3.3 (instance 62 + 27 a node, unification 250, lookup 120, frame 60),
-without the children; to be contradicted by measuring.
+without the children. Of these only the variable is measured since: about 290.
 
 | Construct | Each |
 |---|---:|
@@ -16354,7 +16371,7 @@ nodes by address where I read it; the JavaScript of step B is the test.
 
 ### 10.25 R6e as designed: externals, runtime representations, coercions of declared types
 
-Decisions are numbered from 180. Nothing here is built and no figure is measured. "Program" means
+Decisions are numbered from 180. Built: externals (180 to 184). No figure is measured. "Program" means
 that a program was put to the OCaml compiler; every other rule is from reading.
 
 **Externals.** Where the FFI is decided:
@@ -16377,7 +16394,8 @@ that a program was put to the OCaml compiler; every other rule is from reading.
 182. **An external with a relative path is exported as a value** (typemod.ml:1476, typedecl.ml:1982):
      its row has no primitive, in a structure and in an interface, and no rule of a primitive
      (`walk/rules.rs`) holds for it. In OCaml the later items see it through an `include`, whose
-     inclusion check marks it as used. The typed tree needs that `include`; R5c's bridge makes it.
+     inclusion check marks it as used. Its binder has a kind of its own, `RelativeExternal`: a `let` is
+     deprecated from outside its structure only, this inside it too. The typed tree needs that `include`; R5c's bridge makes it.
 183. **Its warnings are rows** `WarningKind::External`, whose texts are in `WalkState`. A unit without
      one allocates nothing for them.
 184. **`@obj` whose result is `_`** has an object type after the resolver, so it declines as `ObjectType`
