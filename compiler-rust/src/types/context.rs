@@ -4916,7 +4916,7 @@ impl TypeContext {
     /// Retain parser allocation identity alongside interned coordinates.
     /// The arena's lazily assigned scope survives moves and later contexts; a
     /// later context of the same unit resumes the numbering of the earlier one
-    /// ([`Self::resume_location_scopes`]).
+    /// (`resume_location_scopes`).
     pub fn intern_ast_loc(
         &self,
         arena: &crate::parse_arena::ParseArena,
