@@ -240,7 +240,7 @@ impl PortablePersStruct {
         }
         drop(decoded);
         let ps = internalize_pers_struct(self.clone(), ctx);
-        let (graph, _) = signature_builder::build(&ps, ctx, None, &PublicationStamps::new(ctx))
+        let (graph, _) = signature_builder::build(&ps, ctx, None, &PublicationStamps::of_loaded(ctx))
             .ok_or_else(|| format!("checker bridge cannot freeze published unit {}", self.ps_name))?;
         Ok(read(&graph))
     }
@@ -1112,15 +1112,16 @@ fn hash_module_type<G: TypeGraph>(
 // Serialization: PersStruct + TypeContext -> PortablePersStruct
 // ============================================================================
 
-/// Serialize a PersStruct's type graph into portable form while the TypeContext
-/// is still alive. All TypeExprRef values in the signature are replaced with
+/// Serialize a loaded PersStruct's type graph into portable form while the
+/// TypeContext is still alive. Its identifiers keep the stamps the unit was
+/// published with; [`publish_signature`] is for the unit being compiled. All TypeExprRef values in the signature are replaced with
 /// indices into the returned PortableTypeGraph.
 pub fn serialize_pers_struct(
     ps: &PersStruct,
     ctx: &TypeContext,
     arena: Option<&ParseArena>,
 ) -> PortablePersStruct {
-    serialize_pers_struct_inner(ps, ctx, arena, true, &PublicationStamps::new(ctx))
+    serialize_pers_struct_inner(ps, ctx, arena, true, &PublicationStamps::of_loaded(ctx))
 }
 
 /// Publication computes hashes after the shared graph is built, not here.
@@ -1138,13 +1139,22 @@ pub(crate) fn serialize_for_publication(
 /// not a replay of store-building effects.
 struct PublicationStamps<'a> {
     ctx: &'a TypeContext,
+    /// The unit was published before: a stamp of the published range is its own
+    /// and stays, where the unit being compiled has it from another unit.
+    loaded: bool,
     assigned: std::cell::RefCell<AHashMap<i32, i32>>,
 }
 impl<'a> PublicationStamps<'a> {
     fn new(ctx: &'a TypeContext) -> Self {
-        Self { ctx, assigned: Default::default() }
+        Self { ctx, loaded: false, assigned: Default::default() }
+    }
+    fn of_loaded(ctx: &'a TypeContext) -> Self {
+        Self { ctx, loaded: true, assigned: Default::default() }
     }
     fn get(&self, stamp: i32) -> Option<i32> {
+        if self.loaded && stamp < crate::ident::STORE_STAMP_BASE {
+            return None;
+        }
         Some(*self.assigned.borrow_mut().entry(stamp)
             .or_insert_with(|| self.ctx.published_binder_stamp()))
     }
