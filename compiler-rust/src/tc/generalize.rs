@@ -3,7 +3,7 @@
 //! that is not generic. (R5b-1)
 
 use super::expand::{ABBREV, ALIAS, ExpandMode};
-use super::graph::{ARROW, CONSTR, GENERIC, NONE, Ty, VAR};
+use super::graph::{ARROW, CONSTR, GENERIC, LINK, NONE, Ty, VAR};
 use super::segment::EXTENDED;
 use super::unify::Checker;
 use crate::fast_hash::AHashSet;
@@ -92,6 +92,42 @@ impl Checker {
             self.push_lowering_children(node);
         }
         !open || expands && self.closed_expanding(root)
+    }
+
+    /// Whether no later unification gives the type another form, and none did
+    /// since `changed`, which tells the nodes written since then: each variable is
+    /// generic, and no link or extended node on the way is a changed one. False
+    /// is always safe: an abbreviation is not expanded. (R5b-2)
+    ///
+    /// Cost: each node once (marks), 1 step each, and 1 a link.
+    pub fn settled(&mut self, root: Ty, changed: impl Fn(Ty) -> bool) -> bool {
+        let generation = self.fresh_marks();
+        let base = self.frames.len();
+        let mut settled = true;
+        self.push_lowering(root);
+        while settled && self.frames.len() > base {
+            let ty = self.frames.pop().expect("above the base").left;
+            if self.marks[ty.0 as usize] == generation {
+                continue;
+            }
+            #[cfg(test)]
+            super::steps::tick();
+            self.marks[ty.0 as usize] = generation;
+            let node = self.g.nodes[ty.0 as usize];
+            match node.tag() {
+                LINK => {
+                    settled = !changed(ty);
+                    self.push_lowering(Ty(node.a));
+                }
+                VAR => settled = node.level == GENERIC,
+                _ => {
+                    settled = node.head & EXTENDED == 0 || !changed(ty);
+                    self.push_lowering_children(node);
+                }
+            }
+        }
+        self.frames.truncate(base);
+        settled
     }
 
     /// [`Checker::closed_schema`] with OCaml's second try: a constructor whose

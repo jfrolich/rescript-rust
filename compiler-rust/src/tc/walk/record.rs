@@ -79,8 +79,10 @@ pub struct FirstAttempt {
 /// second time a value is met here its first attempt is not made: what it
 /// reported is reported again, and the second begins. That is right when the first
 /// read nothing that can have changed since: the field's type is closed, for the
-/// record has no parameters, and no value from outside it was used whose type is
-/// not. Any other value is typed again, at most [`REPEATS`] times.
+/// record has no parameters, and each value from outside it that was used has a type
+/// that is settled (`Checker::settled`) and was when the outermost attempt began: a
+/// type that an outer attempt gave a parameter is gone with that attempt. Any other
+/// value is typed again, at most [`REPEATS`] times.
 #[derive(Default)]
 pub struct Repeats {
     /// By `ExprIdx`: a row, or [`NONE`]. Only as long as such a value needs.
@@ -88,6 +90,11 @@ pub struct Repeats {
     rows: Vec<Repeat>,
     /// The rows of warnings reported again.
     reported: u32,
+    /// By node: the outermost attempt, by number, in which it was written, as far as
+    /// `Graph::trail` was read. Kept for the worker.
+    changed: Vec<u32>,
+    outermost: u32,
+    read: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -114,10 +121,14 @@ impl Repeats {
             by_value,
             rows,
             reported,
+            changed: _,
+            outermost: _,
+            read,
         } = self;
         by_value.clear();
         rows.clear();
         *reported = 0;
+        *read = 0;
     }
 }
 
@@ -296,25 +307,54 @@ impl<'a> Walker<'a> {
         } else {
             self.w.values[base + ATTEMPT] = Attempt::First as u32;
             let token = self.annot.c.g.speculate();
+            if self.w.speculations.is_empty() {
+                self.w.repeats.outermost += 1;
+                self.w.repeats.read = token.mark;
+            }
             let scopes = &*self.annot.scopes;
             self.w.speculations.push(FirstAttempt {
                 token,
                 binders: scopes.binders.len(),
                 warnings: scopes.warnings.len() as u32,
                 armed: scopes.armed.len() as u32,
-                outside: self.w.outside,
+                outside: std::mem::replace(&mut self.w.outside, NONE),
             });
         }
         Ok(self.child(value, frame.walk.expect(expected)))
     }
 
-    /// A use of `binder` while a first attempt is open ([`Repeats`]).
-    /// `Checker::closed_schema` of its type, when it is older than those before.
+    /// A use of `binder` in a first attempt inside another ([`Repeats`]).
+    /// `Checker::settled` of its type when it is older than those before, and 1 step
+    /// a node written since the last such use.
     pub(super) fn used_in_first_attempt(&mut self, binder: Binder, scheme: u32) {
+        if binder.0 >= self.w.outside {
+            return;
+        }
         let ty = self.w.schemes[scheme as usize].ty;
-        if binder.0 < self.w.outside && !self.annot.c.closed_schema(ty) {
+        let c = &mut *self.annot.c;
+        let Repeats {
+            changed,
+            outermost,
+            read,
+            ..
+        } = &mut self.w.repeats;
+        changed.resize(changed.len().max(c.g.nodes.len()), 0);
+        for change in &c.g.trail[*read..] {
+            #[cfg(test)]
+            super::super::steps::tick();
+            changed[change.ty.0 as usize] = *outermost;
+        }
+        *read = c.g.trail.len();
+        if !c.settled(ty, |ty| changed[ty.0 as usize] == *outermost) {
             self.w.outside = binder.0;
         }
+    }
+
+    /// The writes of an attempt are undone. O(1) and the undoing.
+    fn take_back(&mut self, attempt: FirstAttempt) {
+        self.annot.c.restore(attempt.token);
+        let written = self.annot.c.g.trail.len();
+        self.w.repeats.read = self.w.repeats.read.min(written);
     }
 
     /// The value of the field is typed without its type, one level up. O(1).
@@ -445,7 +485,7 @@ impl<'a> Walker<'a> {
             if general {
                 self.annot.c.g.keep(attempt.token);
             } else {
-                self.annot.c.restore(attempt.token);
+                self.take_back(attempt);
                 self.w.values[base + ATTEMPT] = Attempt::Second as u32;
                 if !expansive {
                     return Err(self.refuse(ErrorKind::LessGeneral, loc, NONE));
@@ -707,7 +747,7 @@ impl<'a> Walker<'a> {
         let attempt = self.w.values.get(base + ATTEMPT).copied();
         if attempt.map(Attempt::of) == Some(Attempt::First) {
             let attempt = self.w.speculations.pop().expect("the first attempt's");
-            self.annot.c.restore(attempt.token);
+            self.take_back(attempt);
         }
     }
 }

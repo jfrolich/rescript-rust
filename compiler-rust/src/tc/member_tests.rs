@@ -868,6 +868,68 @@ let mk = _ => list{}
 let v = {f: switch {x: 1} { | {x: 1} as z => mk(z) | {x: _} => mk({x: 2}) }}",
             "41 6:20-25, 41 6:67-72, 41 6:20-25, 41 6:67-72",
         ),
+        // The first time the outer record gives `y`, or the inner parameter, its
+        // type; the second time it does not, and the inner value must be typed again.
+        (
+            "type t<'a> = list<'b> constraint 'a = array<'b>
+type r = {f: 'b. t<array<'b>>}
+type b = {x: int}
+type a = {x: int}
+type p<'k> = {h: 'b. ('k, t<array<'b>>)}
+type q = {g: 'b. (a, r, t<array<'b>>)}
+type s = {i: 'b. (p<a>, t<array<'b>>)}
+let mk = _ => list{}
+let v = y => {g: (y, {f: mk(y.x)}, mk(1))}",
+            "41 9:31, 41 9:31",
+        ),
+        (
+            "type t<'a> = list<'b> constraint 'a = array<'b>
+type r = {f: 'b. t<array<'b>>}
+type b = {x: int}
+type a = {x: int}
+type p<'k> = {h: 'b. ('k, t<array<'b>>)}
+type q = {g: 'b. (a, r, t<array<'b>>)}
+type s = {i: 'b. (p<a>, t<array<'b>>)}
+let mk = _ => list{}
+let v = {i: ({h: ({x: 1}, mk(1))}, mk(1))}",
+            "41 9:19-24, 41 9:19-24, 41 9:19-24",
+        ),
+        (
+            "type t<'a> = list<'b> constraint 'a = array<'b>
+type r = {f: 'b. t<array<'b>>}
+type b = {x: int}
+type a = {x: int}
+type p<'k> = {h: 'b. ('k, t<array<'b>>)}
+type q = {g: 'b. (a, r, t<array<'b>>)}
+type s = {i: 'b. (p<a>, t<array<'b>>)}
+let mk = _ => list{}
+let v = y => {g: (y, {f: mk((y.x, {f: mk(1)}))}, mk(1))}",
+            "41 9:32, 41 9:32",
+        ),
+        (
+            "type t<'a> = list<'b> constraint 'a = array<'b>
+type r = {f: 'b. t<array<'b>>}
+type b = {x: int}
+type a = {x: int}
+type p<'k> = {h: 'b. ('k, t<array<'b>>)}
+type q = {g: 'b. (a, r, t<array<'b>>)}
+type s = {i: 'b. (p<a>, t<array<'b>>)}
+let mk = _ => list{}
+let v = y => {g: (y, {f: mk((y.x, {f: list{}}))}, mk(1))}",
+            "41 9:32, 41 9:32",
+        ),
+        (
+            "type t<'a> = list<'b> constraint 'a = array<'b>
+type r = {f: 'b. t<array<'b>>}
+type b = {x: int}
+type a = {x: int}
+type p<'k> = {h: 'b. ('k, t<array<'b>>)}
+type q = {g: 'b. (a, r, t<array<'b>>)}
+type s = {i: 'b. (p<a>, t<array<'b>>)}
+let mk = _ => list{}
+let v = y => {g: (y, {let z = y; {f: mk(z.x)}}, mk(1))}",
+            "41 9:43, 41 9:43",
+        ),
     ] {
         let (arena, structure) = parse(text).expect("a program");
         side.worker.w.assume_total = true;
@@ -1436,6 +1498,12 @@ fn a_nest_is_not_typed_twice_a_level() {
         // Each value is typed twice for each field around it.
         assert!(ten <= 5 * five && fifteen <= 3 * ten, "{shape}");
     }
+    // A use of the parameter beside a nest does not make the nest typed again.
+    let beside = |depth| format!("{NEST}let v = y => {{f: mk((y, {}))}}", nest(depth, "1"));
+    let (steps, answer) = steps_of(&beside(15));
+    println!("beside a parameter: {steps} steps at 15");
+    assert_eq!(answer, Ok(()));
+    assert!(steps < 20_000, "{steps}");
     // What uses the parameter is typed again: five deep it is, fifteen declines.
     let outer = |depth| format!("{NEST}let v = y => {}", nest(depth, "y"));
     assert_eq!(steps_of(&outer(5)).1, Ok(()));

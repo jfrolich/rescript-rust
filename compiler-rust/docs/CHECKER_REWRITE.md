@@ -15055,26 +15055,26 @@ start on it and touch `walk/mod.rs` only at their own arms.
 |---|---|---|
 | which scope changes clean the memos | 8.6 question 4, 8.7 | R5b-1, decision 81 |
 | `generalize_expansive` forgets the nullary memo | 8.6, decision 10 | R5b-1 |
-| `with_passive_variants` | 8.6, decision 34 | R5b-2 (`possible`) |
+| `with_passive_variants` | 8.6, decision 34 | built: set for the call of `Walker::possible` (decision 94) |
 | schemes generalized with a member; the table of `instance env` sites, three of them without a copy in today's checker | 8.11, decisions 101 and 107 | rule: decision 83; R6c, with the scopes of instances and `add_local_type` |
 | the callers and programs of 8.14 | 8.14 | R6b |
-| the choice by expected type, warning 41 | 9.3 | R5b-2 |
+| the choice by expected type, warning 41 | 9.3 | built (decision 96); `Members::warn_ambiguous` is set by R5b-5's set of warnings |
 | paths and the choice are not replayed by the oracle | 9.3 | R5c's comparison of rows |
 | one hash a name, and its figure | 9.6, 9.7 | R5b-1 |
 | a scope for every binding construct | 9.6 question 5 | R5b-1, decision 81 |
-| shadowing of members by an open | 9.7, decision 6 | R5b-2 |
+| shadowing of members by an open | 9.7, decision 6 | built (`Walker::use_member`) |
 | `open!` is not armed | 9.7, decision 7 | R5b-5 |
 | "has an opened row" beside a binder | 10.1 | R6b |
 | `PackageDecls` | 10.2, decision 10 | R6d: a package needs module types |
-| `Unbound_value`; `Unbound_constructor`, `Unbound_label`; `Unbound_modtype` | 10.4 | R5b-1; R5b-2; R6d |
+| `Unbound_value`; `Unbound_constructor`, `Unbound_label`; `Unbound_modtype` | 10.4 | R5b-1; built in `members.rs`; R6d |
 | `WarningAttribute`, also on a type parameter; `DeprecatedType`; which warnings are on | 10.4, 10.5, 10.13, 10.19 | R5b-5; the slot in `Walk` is the skeleton's |
 | `transl_simple_type_delayed` and where its rows wait | 10.12, decision 17 | R5b-1: a run of `WalkState::delayed` a call, forced in order (`pattern_force`) |
 | used variables held across a generalization | 10.12, decision 14 | R5b-1: nothing to add, `Annot` copies a generic one |
 | `narrow`, `widen` | 10.10 | R5b-5 for a local module, R6d for a package |
 | a type inside a module of this unit | 10.12, 10.5 | R5b-5; through an alias `AliasedLocalType`, R6d |
 | a type declared twice | 10.13 | built (10.19, decision 64); by structure, R5b-5 |
-| members of other units, by use | 10.14, 10.18 | R5b-2 |
-| constructors in scope, warning 37, the attribute of an `option`-like variant | 10.15 | R5b-2 |
+| members of other units, by use | 10.14, 10.18 | built (decision 97) |
+| constructors in scope, warning 37, the attribute of an `option`-like variant | 10.15 | in scope and marked: built (decision 98); the warning itself is given at the end of the unit: R5b-5; the attribute: R9 |
 | the predefined exceptions | 10.15 | R5b-6 |
 | structures, opens, the speed of a real unit | 10.19 | R5b-5; R5b-1 |
 
@@ -15414,10 +15414,11 @@ Line numbers are compiler/ml/typecore.ml's. Nothing is built. Files: `pattern.rs
     Such a field in such a field, d deep, is typed 2^d times by OCaml. Here a first attempt that failed inside
     an outer first attempt is not made again (`Repeats`, `walk/record.rs`): what it reported is reported again,
     and the second begins. An earlier failure proves the next one only when nothing the attempt read can have
-    changed: the record has no parameters, so the field's type is closed, and the attempt used no value from
-    outside it whose type is not closed. Any other value is typed again, at most 64 times, and the reports
-    repeated are at most 65,536 a unit; past either the unit declines (`RepeatedField`), it is never refused. Steps
-    at 5, 10 and 15 deep: 2,632, 6,757, 13,282. 6,000 generated nests, up to seven deep, have OCaml's verdict,
+    changed: the record has no parameters, so the field's type is closed, and each value from outside that the
+    attempt used has a type without a variable that can be bound, now and when the outermost attempt began
+    (`Checker::settled`: the trail tells what was written since). Any other value is typed again, at most 64
+    times, and the reports repeated are at most 65,536 a unit; past either the unit declines
+    (`RepeatedField`), it is never refused. Steps at 5, 10 and 15 deep: 2,632, 6,757, 13,282. 6,000 generated nests, up to seven deep, have OCaml's verdict,
     kind, place and warnings, and none declined.
 
     An optional polymorphic field is `option<'b. t>`: no value and no pattern but `None` and a variable has

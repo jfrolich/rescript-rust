@@ -276,8 +276,8 @@ pub struct WalkState {
     /// The speculations of the frames, innermost last: the first attempts at the
     /// value of a polymorphic field (decision 85).
     pub speculations: Vec<FirstAttempt>,
-    /// The first binder that a use met whose type is not closed, while a first
-    /// attempt is open; [`NONE`]: none.
+    /// The first binder used since the innermost first attempt began whose type
+    /// is not settled ([`Repeats`]); [`NONE`]: none.
     pub outside: u32,
     /// Where the value stands that is typed a second time, the innermost of them;
     /// else [`NONE`]. An error there is reported as [`Walker::refuse`] says.

@@ -62,7 +62,7 @@ impl<'a> Walker<'a> {
                     }
                 }
                 let scheme = self.annot.scopes.binders.payload[binder.0 as usize];
-                if !self.w.speculations.is_empty() {
+                if self.w.speculations.len() > 1 {
                     self.used_in_first_attempt(binder, scheme);
                 }
                 scheme
