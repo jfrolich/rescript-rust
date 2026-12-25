@@ -286,6 +286,7 @@ fn place_location_free_warnings(
 /// signature check mode the publication is also compared with the frozen
 /// shared graph and reported; a difference fails the compilation. `checked` is
 /// what the new checker published of the unit, compared under `Both`.
+#[allow(clippy::too_many_arguments)]
 fn publish_signature(
     env: &PersistentEnv,
     options: &CompilerOptions,

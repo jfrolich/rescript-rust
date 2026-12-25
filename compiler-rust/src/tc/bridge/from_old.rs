@@ -261,7 +261,7 @@ fn compare_text(
 }
 
 /// O(old nodes + edges + signature metadata + exports·log exports + fields·log fields), plus
-/// [`publish`]'s cost. Reads each old node once in one linear pass; the
+/// `publish`'s cost. Reads each old node once in one linear pass; the
 /// signature is walked once with an explicit stack; the name table's lock is
 /// taken once. Panics on a handle that is not of the unit's graph, a level
 /// below zero, or a row-field link, none of which a frozen graph holds.

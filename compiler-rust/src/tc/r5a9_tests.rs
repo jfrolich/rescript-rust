@@ -163,6 +163,7 @@ const PROGRAMS: &[&str] = &[
     "let x = 1\nexternal x: int => int = \"%a\"\ntype t = A",
     "external delete: int = \"%n\"\nlet \\\"$$delete\" = 1",
     "@deprecated external f: int => int = \"%a\"\nlet x = f(1)",
+    "@foo @react.component external make: (~x: int) => int = \"%c\"",
     // A type that names itself (CHECKER_REWRITE 10.12, A6).
     "type p<'a> = int\ntype t = (p<'b> as 'b)",
     "type p<'a> = int\ntype t<'c> = ((p<('b, 'c)> as 'b), 'c)\ntype r = {f: (p<'b> as 'b)}",
@@ -255,8 +256,10 @@ fn publish_steps(library: Option<&Library>, text: String) -> u64 {
     let body = move || {
         let (arena, structure) = parsed(&text);
         let unit: Unit<'_> = unit_of(&arena, &structure);
-        let mut units = Published::default();
-        units.list = segments.unwrap_or_default();
+        let mut units = Published {
+            list: segments.unwrap_or_default(),
+            asked: 0,
+        };
         let mut worker = Worker::new();
         let mut checked = worker.check_unit(&unit, &mut units).expect("accepted");
         steps::scope(|| drop(checked.publish(&unit, None)))
@@ -294,6 +297,13 @@ fn a_publication_is_linear() {
     });
     own("constructors", 16, &|n| {
         "type t = ".to_string() + &lines(n, |at| format!("| A{at}(int)"))
+    });
+    own("externals", 16, &|n| {
+        lines(n, |at| format!("external f{at}: int => int = \"%f\"\n"))
+    });
+    own("values", 16, &|n| lines(n, |at| format!("let v{at} = 1\n")));
+    own("values of one name", 16, &|n| {
+        lines(n, |_| "let x = 1\n".to_string())
     });
     own("attributes", 4, &|n| {
         lines(n, |_| "@foo ".to_string()) + "type t = int"

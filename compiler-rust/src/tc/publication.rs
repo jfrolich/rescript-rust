@@ -4,7 +4,7 @@
 //! The types go into a graph of the publication's own, which holds what the
 //! unit declares and nothing else of the worker: `publish` takes a graph by
 //! value and costs its length. Rows go through
-//! [`Writer`](super::segment_writer::Writer), as those of the bridge do.
+//! `segment_writer::Writer`, as those of the bridge do.
 //!
 //! What no table of the worker has is read from the parse tree by the index of
 //! the member: locations and attributes. What a type index is called, its
@@ -109,7 +109,7 @@ impl Places {
 }
 
 /// What the publications of a worker keep between two units: scratch, and
-/// [`Places`] of the units its published types named.
+/// `Places` of the units its published types named.
 #[derive(Default)]
 pub struct Publisher {
     /// By node of the worker: the node of the publication's graph, or `NONE`.
