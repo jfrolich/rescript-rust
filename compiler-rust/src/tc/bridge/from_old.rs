@@ -88,7 +88,6 @@ use crate::types::decl::{
     TypeInlinedType, TypeKind, TypeRepresentation, ValueDescription, ValueKind,
 };
 use crate::types::decl_loc::{DeclLoc, DeclLocKind};
-use crate::types::external_ffi_types as ffi;
 use crate::types::path::{Path, PathView};
 use crate::types::shared_store::SharedGraph;
 use crate::types::type_expr::{GENERIC_LEVEL, RowField, TypeDesc, TypeExprRef};
@@ -1419,9 +1418,9 @@ impl<'g> Convert<'g> {
     fn primitive(&mut self, primitive: &'g PrimitiveDescription) -> u32 {
         let kind = match &primitive.prim_kind {
             PrimKind::KindIntrinsic => PrimitiveKindRow::Intrinsic,
-            PrimKind::KindExternal(external) => PrimitiveKindRow::External(self.ffi(external)),
+            PrimKind::KindExternal(external) => PrimitiveKindRow::External(self.w.ffi(external)),
             PrimKind::KindInlineConst(constant) => {
-                PrimitiveKindRow::Inline(self.inline_constant(constant))
+                PrimitiveKindRow::Inline(self.w.inline_constant(constant))
             }
         };
         let row = PrimitiveRow {
@@ -1432,161 +1431,6 @@ impl<'g> Convert<'g> {
             from_constructor: primitive.prim_from_constructor,
         };
         push(&mut self.w.rows.primitives, row)
-    }
-
-    /// O(parameters and their descriptions).
-    fn ffi(&mut self, external: &'g ffi::ExternalFfi) -> u32 {
-        let start = self.w.rows.ffi_params.len() as u32;
-        let row = match external {
-            ffi::ExternalFfi::FfiBs(params, return_wrapper, declaration) => {
-                for param in params {
-                    let row = FfiParamRow {
-                        attribute: self.ffi_attribute(&param.arg_type),
-                        label: match param.arg_label {
-                            ffi::LabelNoname::ArgLabel => FfiLabelRow::Labelled,
-                            ffi::LabelNoname::ArgEmpty => FfiLabelRow::Positional,
-                            ffi::LabelNoname::ArgOptional => FfiLabelRow::Optional,
-                        },
-                    };
-                    self.w.rows.ffi_params.push(row);
-                }
-                let params = tail(self.w.rows.ffi_params.len(), start);
-                FfiRow::Call {
-                    params,
-                    declaration: self.external_declaration(declaration),
-                    return_wrapper: match return_wrapper {
-                        ffi::ReturnWrapper::ReturnUnset => ReturnWrapperRow::Unset,
-                        ffi::ReturnWrapper::ReturnIdentity => ReturnWrapperRow::Identity,
-                        ffi::ReturnWrapper::ReturnNullToOpt => ReturnWrapperRow::NullToOption,
-                        ffi::ReturnWrapper::ReturnNullUndefinedToOpt => {
-                            ReturnWrapperRow::NullUndefinedToOption
-                        }
-                    },
-                }
-            }
-            ffi::ExternalFfi::FfiObjCreate(params) => {
-                for param in params {
-                    let label = match &param.obj_arg_label {
-                        ffi::Label::ObjEmpty => FfiLabelRow::ObjectEmpty,
-                        ffi::Label::ObjLabel { name } => {
-                            FfiLabelRow::ObjectLabel(self.w.string(name))
-                        }
-                        ffi::Label::ObjOptional {
-                            name,
-                            for_sure_no_nested_option,
-                        } => FfiLabelRow::ObjectOptional {
-                            name: self.w.string(name),
-                            no_nested_option: *for_sure_no_nested_option,
-                        },
-                    };
-                    let row = FfiParamRow {
-                        attribute: self.ffi_attribute(&param.obj_arg_type),
-                        label,
-                    };
-                    self.w.rows.ffi_params.push(row);
-                }
-                FfiRow::Object(tail(self.w.rows.ffi_params.len(), start))
-            }
-        };
-        push(&mut self.w.rows.ffi, row)
-    }
-
-    /// O(the description's pairs).
-    fn ffi_attribute(&mut self, attribute: &'g ffi::Attr) -> u32 {
-        let row = match attribute {
-            ffi::Attr::PolyVarString { descr } => {
-                FfiAttributeRow::PolyVarString(self.w.string_pairs(descr))
-            }
-            ffi::Attr::PolyVar { descr } => FfiAttributeRow::PolyVar(match descr {
-                Some(descr) => {
-                    let range = self.w.string_pairs(descr);
-                    push(&mut self.w.rows.ranges, range)
-                }
-                None => NONE,
-            }),
-            ffi::Attr::Int(cases) => {
-                let start = self.w.rows.string_int_pairs.len() as u32;
-                for (name, value) in cases {
-                    let row = StringIntPair {
-                        name: self.w.string(name),
-                        value: *value,
-                    };
-                    self.w.rows.string_int_pairs.push(row);
-                }
-                FfiAttributeRow::Int(tail(self.w.rows.string_int_pairs.len(), start))
-            }
-            ffi::Attr::ArgCst(constant) => {
-                let row = match constant {
-                    ffi::Cst::ArgIntLit(value) => ConstantArgumentRow::Int(*value),
-                    ffi::Cst::ArgStringLit(text) => ConstantArgumentRow::String(self.w.string(text)),
-                    ffi::Cst::ArgJsonLit(text) => ConstantArgumentRow::Json(self.w.string(text)),
-                };
-                FfiAttributeRow::Constant(push(&mut self.w.rows.constant_arguments, row))
-            }
-            ffi::Attr::ExternUnit => FfiAttributeRow::Unit,
-            ffi::Attr::Nothing => FfiAttributeRow::Nothing,
-            ffi::Attr::Ignore => FfiAttributeRow::Ignore,
-            ffi::Attr::Unwrap => FfiAttributeRow::Unwrap,
-        };
-        push(&mut self.w.rows.ffi_attributes, row)
-    }
-
-    /// O(scopes and import attributes).
-    fn external_declaration(&mut self, declaration: &'g ffi::ExternalDecl) -> u32 {
-        let kind = match &declaration.kind {
-            ffi::DeclKind::DeclVal { name } => ExternalKindRow::Value(self.w.string(name)),
-            ffi::DeclKind::DeclSend { name } => ExternalKindRow::Send(self.w.string(name)),
-            ffi::DeclKind::DeclNew { name } => ExternalKindRow::New(self.w.string(name)),
-            ffi::DeclKind::DeclGet { name } => ExternalKindRow::Get(self.w.string(name)),
-            ffi::DeclKind::DeclSet { name } => ExternalKindRow::Set(self.w.string(name)),
-            ffi::DeclKind::DeclGetIndex => ExternalKindRow::GetIndex,
-            ffi::DeclKind::DeclSetIndex => ExternalKindRow::SetIndex,
-        };
-        let module = match &declaration.module_ {
-            None => ModuleSourceRow::Absent,
-            Some(ffi::ModuleSource::ModuleItself) => ModuleSourceRow::Itself,
-            Some(ffi::ModuleSource::ModuleNamed(module)) => {
-                let import_attributes = match &module.import_attributes {
-                    Some(pairs) => {
-                        let range = self.w.string_pairs(pairs);
-                        push(&mut self.w.rows.ranges, range)
-                    }
-                    None => NONE,
-                };
-                let row = ExternalModuleRow {
-                    bundle: self.w.string(&module.bundle),
-                    binding_hint: match &module.module_bind_name {
-                        ffi::ModuleBindName::PhintName(name) => self.w.string(name),
-                        ffi::ModuleBindName::PhintNothing => NONE,
-                    },
-                    import_attributes,
-                };
-                ModuleSourceRow::Named(push(&mut self.w.rows.external_modules, row))
-            }
-        };
-        let row = ExternalDeclRow {
-            kind,
-            module,
-            scopes: self.w.string_list(&declaration.scopes),
-            effective_arity: declaration.effective_arity,
-            variadic: declaration.variadic,
-        };
-        push(&mut self.w.rows.external_declarations, row)
-    }
-
-    /// O(1).
-    fn inline_constant(&mut self, constant: &'g ffi::InlineConst) -> u32 {
-        let row = match constant {
-            ffi::InlineConst::ConstString(text) => InlineConstantRow::String(self.w.string(text)),
-            ffi::InlineConst::ConstBool(value) => InlineConstantRow::Bool(*value),
-            ffi::InlineConst::ConstInt(value) => InlineConstantRow::Int(*value),
-            ffi::InlineConst::ConstBigint { positive, digits } => InlineConstantRow::Bigint {
-                positive: *positive,
-                digits: self.w.string(digits),
-            },
-            ffi::InlineConst::ConstFloat(text) => InlineConstantRow::Float(self.w.string(text)),
-        };
-        push(&mut self.w.rows.inline_constants, row)
     }
 }
 
