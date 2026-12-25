@@ -204,6 +204,11 @@ Current focused coverage:
   own, passed to functions that are inlined at their only call.
 - `unused_recursive_functions.res`: local functions that call only each other,
   beside a recursive value.
+- `unused_values_in_callbacks.res`: values with an effect that nothing uses, and
+  the reads of records in them, in callbacks.
+- `unused_value_source_map/`: the source positions of such values.
+- `unused_value_calls.res`: such a value that calls a function used nowhere else,
+  in a function that is itself inlined.
 - `float_sums.res`: integer literals in sums of floats, folded as OCaml does.
 - `call_arity/`: calls with more or fewer arguments than the callee takes, which
   only a cast can make, functions and functors that make one call, functors

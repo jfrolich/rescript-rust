@@ -108,7 +108,10 @@ pub enum FieldDbgInfo {
 /// run another field is shown.
 ///
 /// It takes no part in a comparison: OCaml merges equal arms of two
-/// constructors, and has no such number.
+/// constructors, and has no such number. A hash that finds equal terms must
+/// leave it out too ([`Primitive::compared`](super::Primitive::compared)); this
+/// type has no `Hash`. It is written to a `.cmj`, and terms that are interned
+/// by their encoding keep it: each read must have its own.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct ArmConstructor(u32);
 
@@ -172,6 +175,16 @@ impl<'a> FieldRef<'a> {
 }
 
 impl FieldDbgInfo {
+    /// The same without the constructor: what a comparison sees. O(1).
+    pub fn compared(self) -> Self {
+        match self {
+            FieldDbgInfo::RecordInline { name, .. } => {
+                FieldDbgInfo::RecordInline { name, constructor: ArmConstructor::UNKNOWN }
+            }
+            _ => self,
+        }
+    }
+
     /// The field that a read at `position` with this information is of.
     pub fn field(&self, position: i32) -> FieldRef<'_> {
         FieldRef { position, name: self.name(), constructor: self.constructor() }
@@ -214,6 +227,16 @@ pub enum SetFieldDbgInfo {
 }
 
 impl SetFieldDbgInfo {
+    /// The same without the constructor: what a comparison sees. O(1).
+    pub fn compared(self) -> Self {
+        match self {
+            SetFieldDbgInfo::RecordInlineSet(name, _) => {
+                SetFieldDbgInfo::RecordInlineSet(name, ArmConstructor::UNKNOWN)
+            }
+            _ => self,
+        }
+    }
+
     /// The field that a write at `position` with this information is of.
     pub fn field(&self, position: i32) -> FieldRef<'_> {
         FieldRef { position, name: Some(self.name()), constructor: self.constructor() }
