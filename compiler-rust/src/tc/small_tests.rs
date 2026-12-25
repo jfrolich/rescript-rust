@@ -13,7 +13,7 @@ use super::walk_oracle::{
     WAYS, new_values, new_values_of, new_values_opening, old_values, old_values_in, values_of,
 };
 use super::walk_tests::{linear, linear_among, on_a_deep_stack};
-use super::{Declined, Stop, steps};
+use super::{Stop, steps};
 use crate::parse_arena::{LocIdx, ParseArena};
 use crate::parser::ast::StructureItem;
 

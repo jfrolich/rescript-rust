@@ -902,7 +902,7 @@ fn a_thousand_units_leave_one_worker_as_it_was() {
         "type a = Dep.u\ntype b = (a, module(S))",
         "type t = int\n%%ext",
         "let id = x => x\nlet a = {let b = id(1); (y, z) => id(z(b, y))}\nlet w = id(id)",
-        "let id = x => x\nlet a = (x, y) => {let b = id(1); let c = id(y); c(b, dict{\"o\": x})}",
+        "let id = x => x\nlet a = (x, y) => {let b = id(1); let c = id(y); c(b, {module N = M(M); x})}",
         "type r = {f: int, g: string}\nlet a = r => switch r { | {f, g: _} => (f, r.g) | _ => (Missing, 1) }",
         "let a = x => {let y = {f: x}; switch y.f { | Dep.A(z) | Dep.B(z) => [z, Dep.A(1)] }}",
         "type p = private [> #a(int)]\nlet a = x => (x[\"o\"], #b(x))\nlet b = ({\"o\": 1, \"p\": #a} :> {\"o\": int})",
