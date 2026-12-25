@@ -1,0 +1,23 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/functor_parameter_module_not_aliasable.res[0m:[2m16:23[0m
+
+  14 [2m│[0m     module N = X.M
+  15 [2m│[0m   }
+  [1;31m16[0m [2m│[0m   let packed = module([1;31mY[0m: T)
+  17 [2m│[0m }
+  18 [2m│[0m 
+
+  Signature mismatch:
+  
+  Actual module type:
+    {
+      module N = Y.N
+    }
+  
+  Expected module type:
+    T
+  
+  In module N:
+  
+  Module X.M cannot be aliased
