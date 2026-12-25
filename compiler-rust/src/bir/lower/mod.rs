@@ -732,6 +732,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
                 dynamic_import: false,
             })
             .collect();
+        let source_variables = input.arena.vars.len() as u32;
         let next_order = (0..input.arena.vars.len())
             .map(|i| input.arena.vars.order(VarId(i as u32)))
             .max().unwrap_or(0).checked_add(1).expect("identifier order capacity");
@@ -790,7 +791,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             direct: false,
             has_rest: false,
             next_order,
-            source_variables: input.arena.vars.len() as u32,
+            source_variables,
             resolver: None,
             cross_module_inline: false,
             check_div_by_zero: true,
