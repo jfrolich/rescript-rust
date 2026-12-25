@@ -9224,6 +9224,43 @@ ends in.
    rule in use does. Nothing can give a sequence a location yet
    (`Builder::locate` refuses it); source maps in the builder decide on it.
 
+#### T6j: the rules of the primitives
+
+`emit/rules_m.rs`: J-M0 and J-M2 to J-M13, one function for each function of
+`Js` that had its rule on rows only. `project` (J-M11) is still owed: it goes in
+when fields are found by name. J-M1 is in `emit/rules_logic.rs`, J-M14 in
+`emit/rules_s.rs`.
+
+| Rule | Reads | Gives |
+| --- | --- | --- |
+| J-M0 `without_pure` | the parts of the commas; names, strings, numbers, and an index, array or comma of those say nothing | the parts that say something, or nothing |
+| J-M2 `nullish_eq`, `int_eq` | two literals; `null` or `undefined` beside a value that is neither and has no effect; `tag \| 0` beside a number | a boolean, or the comparison, of the tag alone |
+| J-M3 `int_or`, `to_int32` | two literals; `>>> 0` on either side; `x >>> k` or `x \| 0` before `\| 0` | the literal, or one `\|` less |
+| J-M4 to J-M6 `int_add`, `int_mul`, `int_pow` | two literals; for `*` a zero beside a value without effect, a power of two | the literal wrapped to 32 bits, `<<`, or the operator and `\| 0` |
+| J-M7, J-M8 `int_lsl`, `int_lsr`, `int_xor`, `int_and` | two literals (not for `&`); a needless `>>> 0` or `\| 0` below | the literal, or the operator with less below it |
+| J-M9, J-M10 `typeof_`, `bnot` | the literal | its type, its complement |
+| J-M11 `poly_var` | a literal without effect | the name or the payload, else the read |
+| J-M12 `template` | the strings and templates among the values | one template with their text in it |
+| J-M13 `int_div`, `int_mod` | the divisor; a length by 2 | the literal, `>> 1`, the call that throws for zero, or the operator |
+
+1. *An operand that comes later decides as one that was there.* A rule reads the
+   kind and the value of its operands where they are. J-M0 was the exception: on
+   rows it reads the flag `SUBEXPR` of the node. The splice puts `null`,
+   `undefined` and booleans where a variable was; these say something to OCaml
+   (`js_exp_make.ml:36`), a variable does not, so the flag of `a[i]` is wrong
+   after it. By reading, no unit gets there: the splice runs after the last J-M0.
+   The rule reads the parts, one step a node, and nothing reads the flag of the
+   builder's rows: T6s deletes it.
+2. *Folds are of 32 bits*: sums, products and the smallest integer wrap, as in
+   OCaml. A shift of constants takes its count modulo 32, which OCaml does not
+   ("accepted departures where OCaml's program runs", 11). The two rules in use
+   overflowed there in a debug build; they mask now, as a release build did.
+3. *A comma that keeps both parts stays the node it was*, with its location
+   (`{x with expression_desc = Seq (u, v)}`); J-M1 is not asked.
+4. *`Ground` has five questions more*: the source of a template, a segment of the
+   one being made, its end, its segments, and the call of
+   `Primitive_int`, whose import and call information are the lowering's.
+
 #### T6: forms where OCaml's program does not run
 
 OCaml's text is the reference except here: for these it is no JavaScript, or it
@@ -9587,6 +9624,17 @@ but for the inline records of 8
     let a = 1 << 33
     let b = 1 << -1
     let c = -8 >> 33
+    ```
+
+12. *A value named `param` that two patterns take apart.* OCaml binds the last
+    variable of a field that is read twice and drops the first
+    (`lam_pass_deep_flatten.ml:31-35`); when that one is used, its compiler
+    stops (`lam_dce.ml:33`). Ours makes it an alias of the last
+    (`tests/build_tests/field_read_twice`). Programs OCaml compiles keep its text
+    (fixture `field_read_twice.res`).
+
+    ```rescript
+    let f = () => { let param = (call(), 2, 3); let (p, _, _) = param; let (_, q, r) = param; [p, q, r] }
     ```
 
 #### T6d: statements, functions, JSX and the program

@@ -15410,16 +15410,32 @@ or at the end of the unit (`check_delayed`), after the errors of its signature
     props is `Jsx_unboxed_props` (2523). The parser made calls and records of the
     rest.
 
-*Built:* 102 to 106, `%component_identity` and `%raise` (2119-2129), whose call is as
-expansive as its arguments. The function side of labels is R5b-1's.
+*Built:* 102 to 109. The function side of labels is R5b-1's.
 
-A call of a unified operator, `%ignore` or `Primitive_promise.unsafe_async`
-declines (`Declined::CalleeRule`) until its rule
-is built: the type it is declared with accepts what OCaml refuses
-(`true + false`). Which rule a value has is a byte beside its scheme, written at
-the declaration of an external of the unit and at the first use of a value of
-another one, and eight bits of the answer for the callee, which braces pass on
-(`walk/rules.rs`).
+**Rules by the callee** (`walk/rules.rs`). Which rule a value has is a byte beside
+its scheme, written at the declaration of an external of the unit and at the first
+use of a value of another one, and eight bits of the answer for the callee, which
+braces pass on. An operator is a frame of its own (`walk/operators.rs`).
+`%raise` and `%component_identity` change only what is expansive (2068, 2119),
+`Primitive_promise.unsafe_async` unifies its result with the type expected before
+the argument is typed (2816). In JSX the first argument is walked with
+`JSX_COMPONENT`, for the error of a module without `make` (2637).
+
+**An operand is typed once** (107). Where OCaml's second typing could differ:
+
+| What | Here |
+|---|---|
+| place of a clash | a clash is told by the head of the type; then the operand is typed again with the type expected, and that walk ends in the error, so it is one a unit |
+| a constructor or label chosen by the expected type | a base type has none; an operand that could be typed only so would decline (`Declined::CalleeRule`), and none is known |
+| labels, optional arguments | the first typing has made the function's type, the second finds it |
+| warnings | once and not twice (CHECKER_DEPARTURES.md, N-3) |
+| the left type read before the right operand is typed | read after (N-2) |
+
+20,000 units with operators over each base type, abbreviations, annotations,
+variables and wrong operands: all have OCaml's verdict (2,937 accepted), and the
+first error has OCaml's place, but for `Abstract_wrong_label`, whose place the
+reporter makes. Steps are linear to the right, to the left, through
+calls, functions, blocks and branches, and for an error at either end.
 
 OCaml was asked for each; `f` gets its type from the first call.
 
@@ -16326,3 +16342,138 @@ variant, two recursive variants coerced, a nest of coercions.
 **Unsure.** (1) Whether the default build keeps its instruction count when 185
 makes today's functions generic; if not, the trait stays and its implementation is changed. (2) An
 inline record of a type with constraints on its parameters.
+
+### 10.26 R6g as designed: derived items
+
+Replaces 6.10 where they differ. Decisions are numbered from 220. Nothing here is built and no figure is
+measured. The reference is `types/derived.rs`; what a plan is stands in DERIVED_CODECS.md. OCaml has no such
+item: its oracle is the general form, which is ordinary syntax.
+
+**The fallback.**
+
+220. **A failed obligation stops the unit, which is checked again from its general form**; it is not undone
+     inside the item, against 3.9 and 6.10. Read in the code:
+     - *The general form is not at hand.* `plan::Item` has the bindings and nothing else. The derive writes the
+       syntax only with plans off (`DerivedPath::Fallback`), and to do so it writes to the parse arena, which the
+       walk, the rows and the lowering share by reference. A form local to the item needs either the syntax
+       beside every plan, paid by every unit (slice 1 of the codecs had that and removed it), or a second arena,
+       and then every row a second handle space.
+     - *It is rare.* The last census recorded in DERIVED_CODECS.md (slice 3b) has 6,534 plans in the application
+       and no failed obligation. A unit that has one mostly reports an error, and then today's checker runs anyway.
+     - *It costs a unit that does not fall back nothing*: no speculation, so no trail of writes.
+     - *Nothing has to be listed as taken back.* `Worker::reset` forgets types, templates, warnings, marks and unit
+       reads, as for a unit that declines. The fault of a template that outlived its speculation cannot occur.
+     The price is one more frontend run and check of the unit. If a census shows such units again, this is the
+     decision to reopen.
+221. **`Stop::General`** is that answer, a third beside `Declined` and `Error`; `Stop` stays one byte. It is no
+     refusal and no reason in the coverage. The driver makes the general form once and offers the unit again. That
+     answer stands. A unit offered from its general form has no plan, so it cannot answer so twice. Accepted, it is
+     finished with that arena and tree, which its rows are indexed by. When the
+     second answer sends the unit down the old road, that road gets the general form already made and starts with
+     plans off, as today's loop goes on after `AttemptRetry::DerivedFallback`.
+     Under `both` today's checker decides for itself, and that one falls back and the other does not is a difference.
+222. **An error inside a discharge is `General`, a decline stays a decline** with its own reason: an
+     obligation runs the functions of the walk, and they say what they do not know. `DerivedItem` is never such a
+     reason. The first of the two in the order of the obligations wins. `WalkState::error`, which those functions
+     write, goes with the reset.
+
+**One obligation, one function of the walk.** The rules of a lookup are those of an expression, so the parts that
+need no node are taken out of `enter_ident`; the others exist.
+
+| Obligation | Calls | Falls back beside that |
+|---|---|---|
+| `Value` | the lookup and uses of `enter_ident`, `use_scheme`, skeleton, `unify` with the instance on the left | the skeleton applies it and it is no arrow of that many parameters after `expand_head`; an external whose primitive reads its syntax, or with an optional parameter |
+| `Type` | `Annot::find_type`; with a variable, one unification | another arity; a parameter that is constrained |
+| `Label`, read or updated | `Walker::label`, `plain_label`, two unifications | |
+| `Label`, built | `Scopes::find`, the owner of the first candidate | it is not the label at the field's position of the one record; that record is private; a label is left over |
+| `Label` of an inline record | `Walker::label` with the type of the record | as above |
+| `Constructor` | `Scopes::find` for a plain name, `Walker::constructor` for a path; `construct_types` | not of the owner stated; another arity; a result of its own; private where it is built |
+| `Literal` | `pattern::literal`, one unification | |
+| `Equal` | two skeletons, one unification | |
+| `NotJsonIdentity` | the manifest of the declaration, then abbreviations without parameters, at most 64 | the two ends are one type (`same_type`); a parameter; the bound |
+
+223. **Several candidates with warning 41 on** fall back, as today: only the general form says the warning.
+     A deprecated value declines as `WarningAttribute` until R5b-5 reports it.
+224. **What is not there yet declines by itself** (R6e, 10.25): `@as` on a field, tags and `@unboxed` stop the
+     DECLARATION, before the item; an FFI external stops where it is declared, or where another unit's value
+     cannot be read; the untagged `JSON.t` of another unit is a variant row, and what a match needs of
+     its layout is read by the lowering, not by an obligation. So this slice adds no reason. The units it opens
+     before R6e and R5b-5 are few, and the coverage says how many.
+225. **Attributes of a binding.** The derive puts `@warning("-32")` on some. It is opened as the set of R5b-5
+     (decision 115) around the obligations. Until that is there a plan's binding with it declines as
+     `WarningAttribute`, like any `let`. A binding of an item is not armed for warning 32, with or without it,
+     as today.
+
+**Skeletons.**
+
+226. **One interpreter for all of them, two passes and no recursion.** A skeleton is in prefix order and says how
+     many children each node has, not where it ends. Forward: count until none is owed. Backward: a leaf is
+     pushed, any other node takes its children off the stack and pushes itself. So a node finds its children
+     made, 2 steps a node, and the depth of a type costs stack in a `Vec`. The argument and the record of a label, and
+     the arguments and result of a constructor, are neighbours: one call with their count.
+     A variable is made at its first visit, which is now the last in the order written. Variables made here
+     have no name and no place, so nothing shows it but the identity of nodes.
+227. **A `Named` node takes the type index of its `Type` obligation**, made by `find_type` with the spelling the user
+     wrote. The six predefined types are their indices. No name is looked up in a skeleton.
+
+**A binding.**
+
+228. **The level** is entered once for the item and left after its last obligation (`type_let`); then each type is
+     generalized, in order, and bound: a `Let` binder without a place, a scheme, a row of `exports`. The bindings of
+     one item do not see each other, and the item after it sees all.
+229. **The type** is that of the plan: a skeleton, or what is left of the instance of a value after its first
+     parameters. In the second case the nodes of the instance are used as they are, since the printed type and the
+     abbreviation in it come from them.
+
+**The tables.**
+
+230. **They are part of `WalkState`**, sized once a unit from the plan's counts and only when it has an item.
+     Indexed by the plan's handles:
+
+     ```rust
+     // src/tc/derived.rs
+     pub struct DerivedRows {
+         pub bindings: Vec<Binder>,             // 4
+         pub obligations: Vec<ObligationRow>,   // 12
+         pub types: Vec<Ty>,                    // the argument of a label, those of a constructor
+         vars: Vec<Ty>, stack: Vec<Ty>,         // scratch
+     }
+     #[repr(C)] pub struct ObligationRow { pub resolved: u32, pub ty: Ty, pub types: u32 }
+     ```
+
+     `resolved` is what an `ExprRow` has: the `Resolved` of a value, a member; for a type its index. 6.10 gives an
+     obligation 4 bytes. That is not enough: `raw_lambda/convert/derived.rs` reads the instance of a value (its
+     arity, an optional parameter, the choice of a primitive) and the types of the arguments and the result of a constructor
+     (whether a payload can be `undefined`, the type a match is made at), and of a label its record (`ty`) and its
+     argument (in `types`), for the pattern of an inline record. A later use of the scheme cannot give those back.
+     The declared type of an external, which the lowering reads beside the instance, comes with its description, from
+     `resolved`.
+231. **The bridge** (R5c, 10.24) fills today's `DerivedTable` from them in `bridge/rows/derived.rs`, 1 step a row,
+     and the item is `Tstr_derived`. The lowering and gentype, which read that, stay as they are. The types named
+     here are converted by the queue of decision 168; a constant is made again from the parse tree.
+     *Unit reads* are not taken from the typed tree on the new road (165), so `derived.rs` adds an item's to the same
+     set. They are those of today's `Collector::derived`: the paths of the `Value` and `Type` obligations, and the
+     types of the value instances and of the bindings. A read that is missing is a unit that is not built again.
+     A test compares the set with today's, a codec and a type of another unit being named by the item only.
+232. **An item is an `Item` of a structure**, so inside a module it comes with the frames of R5b-5 (110) and needs
+     nothing of its own.
+
+**Order of building.** The two tables and the interpreter; `Value`, `Equal`, `Literal`; `Type`; bindings; labels and
+constructors; `NotJsonIdentity`; `General` in the driver; the bridge; `DerivedItem` leaves `Declined`.
+
+**Expected**, estimated: a value obligation 700 instructions (a lookup 120, an instance of 8 nodes 280, a skeleton
+of 4 nodes 100, a unification 200); a constructor 600; a binding 300 beside its obligations. To be contradicted by
+the meter.
+
+**Tests.** Those of 6.10, with these changes: at most 3 steps an obligation beside the walk's own lookups, and 2 a
+skeleton node, at 1,000 and 10,000, also for one skeleton 10,000 deep; a failing last obligation costs one reset and
+no more, and the next unit answers as on a new worker; each row of the last column of the table above has a program that
+falls back, and what the unit then says is byte for byte what it says with plans off. Generated units: every kind of
+declaration the derive accepts, with parameters, nested and foreign types; a codec missing, shadowed or of a wrong
+type; two items in a unit. Verdict, printed types, warnings and first error against today's checker, and the general
+form also against OCaml.
+
+**Unsure.** (1) Whether a member of another unit found by a path has the spelling of the alias in the instance as
+today's checker prints it; the printed types decide. (2) Whether `Walker::label` and today's `label_access` agree when the
+type of the record is only a variable: both take the first candidate, but the warning differs (223). (3) How many
+units fall back for a library that is curried or has other names; the census of the application had none.

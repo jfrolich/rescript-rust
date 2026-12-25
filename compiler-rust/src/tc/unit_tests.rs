@@ -841,10 +841,7 @@ fn kept(worker: &Worker) -> Vec<usize> {
 /// is checked as by a new worker.
 #[test]
 fn a_thousand_units_leave_one_worker_as_it_was() {
-    let library = Library::new(&[(
-        "Dep",
-        "type t<'a> = {f: 'a}\ntype u = t<int>\ntype v = A(int) | B(int)",
-    )]);
+    let library = Library::new(&[("Dep", "type t<'a> = {f: 'a}\ntype u = t<int>\ntype v = A(int) | B(int)")]);
     let texts = [
         "type a<'p> = array<Dep.t<'p>>\ntype rec b = {x: c, y: Dep.u} and c = A(b) | B(a<int>)",
         "type a = Missing.t",
