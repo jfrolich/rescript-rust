@@ -13459,21 +13459,27 @@ let f = (d: dict<bool>, x: [#x | #y(bool) | #z], n: bool) => switch (d, x) {
 
     /// Expansions that need each other without a head that comes back: the
     /// group is refused where the stack of a build worker ends, and the build
-    /// goes on. OCaml's compiler ends with `Stack overflow` after 8 s, so the
+    /// goes on. OCaml's compiler overflows its stack or does not end, so the
     /// text is our own: that of a cycle, not of the types half expanded.
     #[test]
     fn expansions_inside_each_other_without_end_are_refused() {
-        let start = std::time::Instant::now();
-        let (_, message) = std::thread::Builder::new()
-            .stack_size(256 << 20)
-            .spawn(|| {
-                refusal("type rec t0<'q> = 'x constraint 'q = t1<'x>\nand t1<'p> = t0<t0<'x>> constraint 'p = t0<t0<'x>>\n")
-            })
-            .unwrap()
-            .join()
-            .unwrap();
-        assert_eq!(message, "The type abbreviation t0 is cyclic");
-        assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+        for group in [
+            "type rec t0<'q> = 'x constraint 'q = t1<'x>\nand t1<'p> = t0<t0<'x>> constraint 'p = t0<t0<'x>>\n",
+            // Each use that `check_regular` expands binds its argument to a
+            // type with the next one.
+            "type rec t0<'p> = t1<'x> constraint 'p = 'x\nand t1<'p> = 'x constraint 'p = (int, t1<'x>)\n",
+            "type rec t0<'p> = 'y constraint 'p = t0<array<'y>>\nand t1<'p> = t0<'y> constraint 'p = (t1<string>, t1<'y>)\n",
+        ] {
+            let start = std::time::Instant::now();
+            let (_, message) = std::thread::Builder::new()
+                .stack_size(256 << 20)
+                .spawn(|| refusal(group))
+                .unwrap()
+                .join()
+                .unwrap();
+            assert_eq!(message, "The type abbreviation t0 is cyclic", "{group}");
+            assert!(start.elapsed().as_secs() < 60, "{group}: {:?}", start.elapsed());
+        }
     }
 
     /// The same with a cycle longer than any fixed number of heads.

@@ -847,7 +847,7 @@ pub enum CheckMode {
 const EXPANSION_STACK: usize = 200 << 20;
 
 /// The expansions under way whose parameters are being unified with their
-/// arguments.
+/// arguments, or whose result `check_regular` walks.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum NestedExpansions {
     None,
@@ -3917,7 +3917,8 @@ impl TypeContext {
         self.cyclic_types.get()
     }
 
-    /// An expansion is about to unify its parameters with their arguments:
+    /// An expansion is about to unify its parameters with their arguments, or
+    /// `check_regular` to walk a type that expansions made:
     /// what [`Self::leave_expansion`] takes after that. `None` when the stack
     /// has no room for one more inside those under way
     /// ([`NestedExpansions::NoEnd`]). O(1).

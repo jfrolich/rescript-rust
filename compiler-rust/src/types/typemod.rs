@@ -5647,7 +5647,32 @@ struct AbbrevRecursionCheck<'a> {
 /// the declared type below `ty` repeats its parameters. One visit a node, one
 /// [`crate::types::ctype::equal`] an occurrence and one instance of its
 /// declaration an expanded use.
+///
+/// The instance of a constraint can bind an argument to a type with a new use,
+/// which is walked next, without end: OCaml's walk does not end either, or
+/// overflows its stack. It counts as an expansion inside the ones before it
+/// ([`TypeContext::enter_expansion`](crate::types::context::TypeContext::enter_expansion)).
 fn check_type_abbrev_recursion_regular(
+    check: &AbbrevRecursionCheck<'_>,
+    current_path: &Path,
+    prev_expansions: &[Path],
+    ty: TypeExprRef,
+    visited: &mut HashSet<TypeExprRef>,
+) -> TypeModResult<()> {
+    let Some(outer) = check.ctx.enter_expansion() else {
+        return Err(TypeModError::RecursiveAbbrev {
+            loc: check.loc,
+            name: current_path.name(),
+        });
+    };
+    let checked = check_regular_node(check, current_path, prev_expansions, ty, visited);
+    check.ctx.leave_expansion(outer);
+    checked
+}
+
+/// `ty` alone for [`check_type_abbrev_recursion_regular`], which it calls for
+/// the types below.
+fn check_regular_node(
     check: &AbbrevRecursionCheck<'_>,
     current_path: &Path,
     prev_expansions: &[Path],

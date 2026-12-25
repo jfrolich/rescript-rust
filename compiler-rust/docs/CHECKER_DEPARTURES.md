@@ -29999,7 +29999,11 @@ type rec t0<'q> = 'x constraint 'q = t1<'x>
 and t1<'p> = t0<t0<'x>> constraint 'p = t0<t0<'x>>
 ```
 
-OCaml's compiler ends with `Stack overflow` here too. Ours counts the stack they
+or in the walk of `check_regular`, where a use binds its argument to a type with
+the next use: `type rec t0<'p> = t1<'x> constraint 'p = 'x and t1<'p> = 'x
+constraint 'p = (int, t1<'x>)`.
+
+OCaml's compiler ends with `Stack overflow`, or does not end. Ours counts the stack they
 take (`TypeContext::enter_expansion`) and refuses the group as cyclic at 200 of a
 build worker's 256 MB, where it would end the whole build. No number of
 expansions is a limit: a group that ends within the stack is accepted.
