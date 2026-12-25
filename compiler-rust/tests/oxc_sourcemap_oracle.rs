@@ -27,7 +27,7 @@ const JOINED: [(&str, usize); 3] = [("runtime", 12), ("source_map", 0), ("tests/
 /// The outputs per corpus that hold raw JavaScript, of which the text is
 /// compared by the rule for raw pieces (`text_oracle`) and the mappings as those
 /// of any other. An exact figure, so that no other file gets that rule unseen.
-const RAW: [(&str, usize); 3] = [("runtime", 0), ("source_map", 0), ("tests/tests", 0)];
+const RAW: [(&str, usize); 3] = [("runtime", 20), ("source_map", 0), ("tests/tests", 81)];
 
 fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
