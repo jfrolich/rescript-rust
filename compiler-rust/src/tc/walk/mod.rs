@@ -167,7 +167,7 @@ pub enum Flow {
 pub struct Scheme {
     /// Its type; generic parts are copied at each use.
     pub ty: Ty,
-    /// [`UNUSED`], [`COPIED`], or its template in
+    /// [`UNUSED`], [`COPIED`], [`ROWS`], or its template in
     /// [`WalkState::templates`] (decision 83).
     pub template: u32,
 }
@@ -176,6 +176,9 @@ pub struct Scheme {
 pub const UNUSED: u32 = NONE;
 /// [`Scheme::template`]: one use was copied; the next one captures.
 pub const COPIED: u32 = NONE - 1;
+/// [`Scheme::template`]: every use is a copy, for the type has a row a template
+/// does not tell apart ([`Checker::copies_rows`]).
+pub const ROWS: u32 = NONE - 2;
 
 /// Which error of a unit [`Error`] is: the constructor of `Typecore.error` or
 /// `Typemod.error`. A slice adds those its constructs raise.
@@ -694,6 +697,7 @@ impl<'a> Walker<'a> {
     /// (compiler/ml/typecore.ml:2676). A type that is not generic is itself. The
     /// first use of a generic one is a copy, 1 step a node; the second captures a
     /// template, and it and those after it are instances of that (decision 83).
+    /// So is every use of a type with a row of its own ([`ROWS`]).
     /// After a member entered a set of GADT instances a use is always a copy:
     /// the copy of a member is a member (compiler/ml/ctype.ml:747-760).
     pub fn use_scheme(&mut self, index: u32) -> Ty {
@@ -705,12 +709,17 @@ impl<'a> Walker<'a> {
         }
         let template = match template {
             _ if c.gadt & GADT_MEMBER != 0 => return c.copy(ty),
+            ROWS => return c.copy(ty),
             UNUSED => {
                 self.w.schemes[index as usize].template = COPIED;
                 return c.copy(ty);
             }
             COPIED => {
                 let captured = c.g.capture(ty);
+                if c.copies_rows(captured) {
+                    self.w.schemes[index as usize].template = ROWS;
+                    return c.copy(ty);
+                }
                 self.w.schemes[index as usize].template = self.w.templates.len() as u32;
                 self.w.templates.push(captured);
                 captured

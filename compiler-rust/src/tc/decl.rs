@@ -86,9 +86,6 @@ pub const RECORD_ARRAY: u8 = 32;
 
 /// [`MemberRow::flags`]: a mutable label.
 pub const MEMBER_MUTABLE: u32 = 1;
-/// A type of the member holds an opened row (CHECKER_REWRITE 8.6, decision 36). No
-/// slice of R5a sets it: rows decline.
-pub const MEMBER_OPEN_ROW: u32 = 2;
 /// The constructor states its result (`cd_res`, a GADT's):
 /// [`MemberRow::result`] is that type and not the declaration's over its parameters,
 /// and a variable of its arguments can be an existential. The predefined

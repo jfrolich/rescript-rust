@@ -11535,9 +11535,9 @@ before it (typedecl.ml:1490-1503 puts the row types FIRST in the group),
 whose `members` field holds the type index of the declaration it is the
 row of. No slice of R5a builds a fixed type (`Declined::PrivateRow`); the
 bits are laid out now so that R6b does not change the row. "Has an opened
-row" (decision 36): bit `MEMBER_OPEN_ROW` of `MemberRow::flags` and, for a
-value's template, a bit beside the binder (R5b); for a manifest it is the
-`OPEN_ROW` of `TypeInfo`, which exists.
+row" (decision 36): a member needs no bit, a use copies it with its rows; a
+value is always copied when it has one (decision 151); for a manifest it is
+the `OPEN_ROW` of `TypeInfo`, which exists.
 
 **Row fields.** No slice of R5a builds, copies or templates a row: an
 annotation with an object or a polymorphic variant declines the unit
@@ -14772,7 +14772,7 @@ its families to those above it. Whole units, and their share of the lines:
     (`Checker::copy`); the second captures a template, which later uses
     instantiate. A scheme generalized while the unit has a member of an instance set
     is never captured (`copy_in`; 8.11). A value of another unit is its template. The
-    bit "has an opened row" (decision 36) is on the binder, set by R6b.
+    row that is told apart by copies alone makes every use a copy (decision 151).
     A value of another unit has such a row too, made at its first use:
     `ForeignTypes::value` translates the published type to generic nodes of this unit's graph
     as it does a manifest, and enters the types it names. One row a value and spelling:
@@ -15609,9 +15609,9 @@ The decisions start at 140, so that R5b-5 and R5b-6 can count on from 109.
     below the outer level (`generalizable` false), the enlarged target is tried under a speculation: the waiting half, then unify. When that fails, or the source is general, `subtype`, the waiting half, `force_subtype`.
     Only the type of the target goes on. A pair of data types, `int` or `string` on one side, is an arm R6e owns (relate.rs, step 9): the
     unit declines there, never clashes. The trace is in `Coercion`, its text R8c's.
-151. **Schemes with an open row.** The bit "has an opened row" is bit 30 of `Scheme::template`, written at the capture
-    (`template_has_open_row`), and `MEMBER_OPEN_ROW` for a member: such a template is instantiated by `instance_open`, which gives each use its own
-    settable-cells. `Graph::copy` and `instance` keep the name of a row variable (ctype.ml:826).
+151. **Schemes with an open row.** A template keeps the settable-cell of a field and the reference of an opened `Reither` tag, which each use must have
+    for itself. The second use of a value captures; when the template has such a field or tag (`Checker::copies_rows`), this use and all later ones are copies
+    (`Scheme::template` is `ROWS`): a copy and an instance both take 1 step a node. Members are always copied. Decided while coding, in place of a bit and `instance_open`.
 152. **Declarations.** An object or variant below a parameter (`type t<'a> = [> #a] as 'a`, `constraint 'a = {"x": 'b}`) declines at first: the checks of 10.16 name a part
     by its index, which a tag does not have. R6b takes it up after the annotations, with parts named by `Name`. Well-foundedness starts again below an object or a variant (`rec_ok`, typedecl.ml:953). Variance: `Rpresent` as the row; `Reither` with the
     lower bits taken off; a settable field invariant (1127-1152). `flows_of` gets the three rules in place of its assertion.

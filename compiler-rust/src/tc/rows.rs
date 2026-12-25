@@ -1412,6 +1412,35 @@ impl Checker {
         })
     }
 
+    /// Whether an instance of `template` would share what each copy of the type has
+    /// for itself: the cell of a field, or the reference of an `Either` tag
+    /// ([`Checker::copy_refs`]), which a type of this unit has as nodes once its
+    /// row was opened. [`Checker::copy`] gives each its own. 1 step a node.
+    pub fn copies_rows(&self, template: Template) -> bool {
+        let nodes = template.nodes as usize..(template.nodes + template.node_len) as usize;
+        self.g.template_nodes[nodes].iter().any(|node| {
+            #[cfg(test)]
+            super::steps::tick();
+            node.head & EXTENDED != 0
+                && match self.extras.descriptors[node.a as usize] {
+                    ExtraDescriptor::Field { .. } => true,
+                    ExtraDescriptor::Variant(row) => {
+                        let fields = self.extras.variants[row as usize].fields;
+                        let fields = fields.start as usize..(fields.start + fields.len) as usize;
+                        self.extras.row_fields[fields]
+                            .iter()
+                            .any(|field| matches!(field.kind, RowFieldKind::Either { .. }))
+                    }
+                    ExtraDescriptor::Object
+                    | ExtraDescriptor::Nil
+                    | ExtraDescriptor::Univar(_)
+                    | ExtraDescriptor::Poly
+                    | ExtraDescriptor::Package(_)
+                    | ExtraDescriptor::Substitution => false,
+                }
+        })
+    }
+
     /// An instance of a template that has an open row
     /// ([`template_has_open_row`]): `Graph::instance`, then the pass of
     /// [`Checker::link_memorized`] over the new nodes with `cells`, which

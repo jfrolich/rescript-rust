@@ -559,6 +559,22 @@ const PATTERNS: &[(&str, Option<(ErrorKind, &str)>)] = &[
     ("type p = {x: int}\nlet f = x => switch x { | #a({x: 1}) => 1 | #a({x: _}) => 2 | #b => 3 }", None),
 ];
 
+/// Three and more uses of one value (decision 151), as [`EXPRESSIONS`].
+const USES: &[(&str, Option<(ErrorKind, &str)>)] = &[
+    // Uses, settled in a later use.
+    ("let get = o => o[\"x\"]\nlet a = o => { o[\"x\"] = 1; get(o) }\nlet b = (o: {\"x\": int}) => get(o)\nlet c = (o: {\"x\": int}) => get(o)", None),
+    // Uses, a write after three uses.
+    ("let get = (o: {..\"x\": int}) => o[\"x\"]\nlet b = (o: {\"x\": int}) => get(o)\nlet c = (o: {@set \"x\": int}) => get(o)\nlet d = (o: {@set \"x\": int}) => { o[\"x\"] = 1; get(o) }", None),
+    // Uses, one use closes the tag, the next does not.
+    ("let f = x => switch x { | #a(y) => y | #b => 1 }\nlet a = f(#a(1))\nlet b = f(#b)\nlet c = (x: [#b]) => f(x)\nlet d = (x: [#a(int)]) => f(x)\nlet e = (x: [#a(int) | #b]) => f(x)", None),
+    // Uses, a payload settled by a use.
+    ("let f = x => switch x { | #a(y) => Some(y) | _ => None }\nlet a = f(#a(1))\nlet b = f(#a(\"s\"))\nlet c = f(#a('c'))\nlet d = f(#b)", None),
+    // Uses, a tag dropped by a use.
+    ("let f = x => switch x { | #a => 1 | #b => 2 }\nlet a = (x: [#a]) => f(x)\nlet b = (x: [#b]) => f(x)\nlet c = (x: [#a]) => f(x)\nlet d = (x: [#a | #b]) => f(x)", None),
+    // Uses, still a tag it does not have.
+    ("let f = x => switch x { | #a => 1 | #b => 2 }\nlet a = (x: [#a]) => f(x)\nlet b = (x: [#b]) => f(x)\nlet c = f(#c)", Some((ErrorKind::ExprTypeClash, "4:11-12"))),
+];
+
 /// Fixed types (decision 143) and the values made of them, as [`EXPRESSIONS`].
 const FIXED: &[(&str, Option<(ErrorKind, &str)>)] = &[
     // Name used.
@@ -647,6 +663,11 @@ fn expressions_have_ocamls_verdict_and_todays_types() {
 #[test]
 fn patterns_have_ocamls_verdict_and_todays_types() {
     as_ocaml(PATTERNS);
+}
+
+#[test]
+fn uses_have_ocamls_verdict_and_todays_types() {
+    as_ocaml(USES);
 }
 
 #[test]
