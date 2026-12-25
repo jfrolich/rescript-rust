@@ -125,7 +125,7 @@ const BOTH: &[(&str, Says)] = &[
 
 const IMPLEMENTATION: &[(&str, Says)] = &[
     ("let xNN = 1", Value),
-    ("let rec xNN = 1", Scan(Declined::Expression)),
+    ("let rec xNN = 1", Value),
     ("Js.log(1)", Scan(Declined::Expression)),
     ("module MNN = {}", Scan(Declined::Module)),
     ("module MNN = F(X)", Scan(Declined::Module)),
@@ -793,7 +793,7 @@ fn a_deep_item_that_declines_is_not_entered() {
     };
     for text in [
         nested("type t = ", "array<", ">") + "%%ext",
-        nested("let rec x = ", "[", "]"),
+        nested("", "[", "]"),
         nested("module M = {let x = ", "[", "]")
             .trim_end()
             .to_string()

@@ -129,7 +129,7 @@ fn generated_values_publish_todays_text() {
     for around in [Around::Nothing, Around::Library, Around::Opened] {
         let opens = around.opens();
         let mut agreed = 0;
-        for seed in 0..5_000 {
+        for seed in 0..6_000 {
             let text = walk_oracle::source(&walk_oracle::generate(seed, around));
             let Ok(new) = published_opening(&mut side, &opens, &text) else {
                 continue;
@@ -139,7 +139,7 @@ fn generated_values_publish_todays_text() {
             assert_same_text(&text, &old, &new);
             agreed += 1;
         }
-        println!("values, {around:?}: {agreed} of 5000 published");
+        println!("values, {around:?}: {agreed} of 6000 published");
         assert!(agreed >= 700, "{around:?}: {agreed}");
     }
 }
@@ -481,14 +481,15 @@ fn a_deprecated_let_is_published_for_every_variable() {
     let text = "@deprecated(\"no\") let x = 1\n@foo let o = x\n\
                 @bar @deprecated(\"both\") @deprecated let (p, q) = (1, 2)\nlet r = (p, 3)\n\
                 @deprecated(\"early\") let x2 = 1\nlet x2 = 2\n\
-                let (s, t) = {@deprecated let inner = 1; (inner, inner)}";
+                let (s, t) = {@deprecated let inner = 1; (inner, inner)}\n\
+                @deprecated(\"rec\") let rec f = x => g(x)\nand g = y => y";
     let mut side = NewSide::new();
     let segment = published(&mut side, text).expect("checked");
     let today = todays_answer(&ModuleRegistry::new(), text).expect("accepted");
     assert_same_text(text, &today, &segment);
     let mut reader = NewSide::new();
     reader.units.list = vec![("Old".to_string(), Arc::new(segment))];
-    let use_all = "let a = (Old.x, Old.o, Old.p, Old.q, Old.r, Old.x2, Old.s, Old.t)";
+    let use_all = "let a = (Old.x, Old.o, Old.p, Old.q, Old.r, Old.x2, Old.s, Old.t, Old.f, Old.g)";
     let (arena, structure) = parsed(use_all);
     let NewSide { worker, units, .. } = &mut reader;
     worker
@@ -498,7 +499,10 @@ fn a_deprecated_let_is_published_for_every_variable() {
         assert_eq!(warning.kind, WarningKind::Deprecated);
         text_at(&arena, use_all, warning.loc)
     });
-    assert_eq!(warned.collect::<Vec<_>>(), ["Old.x", "Old.p", "Old.q"]);
+    assert_eq!(
+        warned.collect::<Vec<_>>(),
+        ["Old.x", "Old.p", "Old.q", "Old.f"]
+    );
 }
 
 /// The runtime package is compiled with `-no-keep-locs`
@@ -515,7 +519,7 @@ fn a_unit_without_locations_names_no_file() {
     let segment = worker
         .check_unit(&unit, units)
         .map(|mut checked| checked.publish(&unit, None));
-    let segment = segment.ok().expect("checked");
+    let segment = segment.expect("checked");
     let options = crate::driver::CompilerOptions {
         keep_locs: false,
         ..opening(&[])

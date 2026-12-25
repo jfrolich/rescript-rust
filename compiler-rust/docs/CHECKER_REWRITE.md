@@ -14801,8 +14801,13 @@ its families to those above it. Whole units, and their share of the lines:
     ```
 86. **Expansive or not** (2036-2170) is one bit of `Typed`, joined as children answer,
     and no second walk. **`Rec_check`** (compiler/ml/rec_check.ml) is a walk of
-    the bodies in OCaml, for a recursive `let` only. A body that is a function literal
-    is accepted without one. For the others it reads the syntax and the rows.
+    the bodies, for a recursive `let` only, after the expression below. A body that is a
+    function literal is accepted without one. For the others it reads the syntax and the
+    rows. OCaml keeps a map from the names of the group to one of three uses, and does to
+    it only what keeps their order; it then asks whether SOME name is used so. So the
+    greatest use over all the names is enough, one of four values, and what the contexts
+    around an expression make of a use is one byte that goes down with it. 1 step an
+    expression, no map.
 87. **Labels and constructors.** `Decls::members` has those of the unit. A member
     of another unit is translated at its first use, once a unit, from its own roots
     (10.14), into the same table. The choice is `Name_choice.disambiguate`
@@ -15097,7 +15102,9 @@ start on it and touch `walk/mod.rs` only at their own arms.
 | the predefined exceptions | 10.15 | R5b-6 |
 | structures, opens, the speed of a real unit | 10.19 | R5b-5; R5b-1 |
 | what a use asks of a value's path or primitive: the unified operators, `%raise`, `%component_identity`, `%ignore` | typecore.ml:2018-2025, 2493, 4366 | R5b-3: a byte beside the scheme, passed on in `Typed::flags` by braces, an annotation, a coercion and a local open |
-| `%makeref` with one parameter in `Rec_check` | rec_check.ml:183, 211, 265 | R5b-1, with `let rec` |
+| `%makeref` with one parameter in `Rec_check` | rec_check.ml:156-162 | built |
+| what `Rec_check` makes of each construct (`Walker::check_uses`, `is_dynamic`): a construct without an arm declines in a body of `let rec` | rec_check.ml:170-376 | the slice that builds the construct. An `@unboxed` record or constructor is its argument, not a block around it |
+| a pattern that can fail in a `let` at the top of a unit is an error, a warning anywhere else | translmod.ml:534 | nothing for the checker: the lowering refuses it by the binding's `partial`, which R5c hands on |
 | `unsafe_async` | typecore.ml:2534, 2816 | R5b-6 |
 | `%identity` suppresses warning 20 | typecore.ml:2025, 4522 | listed; no program reaches it |
 | an inline record that escapes | typecore.ml:2646 | R6e |
@@ -15127,6 +15134,46 @@ still there:
 | `WalkState::weak` | Set by an item, and no item is in an expression |
 | `named`, `pattern_group` | The group only grows |
 | `WalkState::error` | The first attempt's, which stands for the second's (4354) |
+
+**What the front end rewrites, and where the walk learns of it.** OCaml's checker gets a
+tree that `bs_builtin_ppx.ml` rewrote. Here most of it is rewritten in the tree too
+(`binary_ast/ppx.rs`; `ParseArena::get_expanded_expr` gives the result), and the walk has
+nothing to do. The rest is kept as written, for the printer and to save the copy, and
+a checker has to ask. Read off that file arm by arm, and off every call from
+`src/types` to a function about the shape of the tree. *Asked*: the same function as
+today's checker asks, never a copy of the rule.
+
+| Rewrite | OCaml | Where |
+|---|---|---|
+| a `switch` on `true` and `false` is an `if` | 210-243 | asked, `boolean_match_arms`: `Walker::enter`, `resume_if`, `type_approx`, `Rec_check` |
+| a local `let` of one record or dict pattern, also with `as`, is a `switch` | 373-400 | asked, `single_record_binding`: `Walker::enter`, `cases_of`, `Rec_check` (`is_dynamic`); `type_approx` goes to the same body. A dict pattern declines itself, R5b-6 |
+| the suffix `l` of an integer | 93-98, 147 | asked, `integer_suffix_kept`, in a pattern and an expression |
+| `let? Ok(x) = e` | 244-363 | in the tree, a `switch` with the attribute `let.unwrap`, which only the text of a clash reads (R8c) |
+| `let (a, b) = (x, y)`, and a record pattern of a module | ast_tuple_pattern_flatten.ml | in the tree: several bindings, so neither of them is a `switch` |
+| `a->f(b)` | ast_exp_apply.ml:75-208 | in the tree |
+| `@this` on a function, a braced one, an arrow type | 77-91, 148-206; ast_core_type_class_type.ml | in the tree |
+| a regular expression | 110-131 | in the tree, a constraint over `%raw`: `Raw`, R5b-6 |
+| `%raw`, `%todo`, other extensions | 132-139 | nodes of their own: `Raw`, `ExtensionItem` |
+| `await e`; whether it may stand there | 411-433 | the node stays: `Async`, R5b-6. The place is checked before the checker (`ppx/check.rs`) |
+| `module M = await List` | 401-428, 722-795 | in the tree, with its module type: `Module`, R6d |
+| `@inline let x = 1`, also in an interface | 450-470, 575-622 | in the tree, an external |
+| other externals | 446-449 | kept as written for the checker: `value_item` declines them, R6e |
+| `%%private` | 700-717 | in the tree, a module and an open |
+| `@deriving` | ast_tdcls.ml | a derived item, no syntax: `DerivedItem`, R6g |
+| `[...a, b]`, `list{...a, b}`, `dict{...}` | made by the parser in OCaml | kept; today's checker asks `ast_spread::parts`: `Dict`, R5b-6 |
+| `@react.component` on a binding | the JSX transform | kept beside the binding (`ast_jsx_component`): `Jsx`, R5b-3 |
+| a `let` whose pattern has a GADT constructor is a `switch` | typecore.ml:2675-2699, the checker's own | such a pattern declines, R6c, which adds the rule to `Walker::enter` |
+
+**Three lowerings that no test needs.** Each was left out alone, and all three at once,
+and nothing failed: a program that shows one is not known, and that there is none is
+not proved. A slice that builds a construct which hands an expected type on, or binds a
+name in a new way, tries them again.
+
+| Left out | OCaml | What hides it now |
+|---|---|---|
+| `if` without lowering the type of the first branch | decision 79, 3292-3331 | the function literal expected to have it lowers it (`Walker::commit_function`), and a `let` its own patterns |
+| `Checker::lower_args` at the callee | 2827-2829 | the same |
+| the callee not lowered after the arguments | 2842 | the same, and `lower_args` of the call around it |
 
 Open, with what is done unless decided otherwise. (1) The first wave covers
 only 4.2% of the application's lines, but gives the speed on 608 real units. R5b-5 in
