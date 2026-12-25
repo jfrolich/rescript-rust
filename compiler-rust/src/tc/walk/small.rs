@@ -11,6 +11,7 @@ use super::{CALLEE, ErrorKind, Flow, FrameKind, NONEXPANSIVE, Typed, Walk, Walke
 use crate::parse_arena::ExprIdx;
 use crate::parser::ast::{ExpressionDesc, PexpTaggedTemplate, PexpTemplate};
 use crate::parser::longident::Longident;
+use crate::parser::parsetree_viewer::boolean_match_arms;
 use crate::string_literal::decode_js_template_escapes;
 
 const STRING: u32 = predefined_index("string");
@@ -63,7 +64,8 @@ impl<'a> Walker<'a> {
     }
 
     /// `final_subexpression` (2004-2016). 1 step a node on the way; no node is on
-    /// the way from two statements.
+    /// the way from two statements. A `switch` on `true` and `false` is an `if`,
+    /// in either order (compiler/frontend/bs_builtin_ppx.ml:210-243).
     fn last_expression(&self, mut node: ExprIdx) -> ExprIdx {
         let arena = self.annot.arena;
         loop {
@@ -76,9 +78,12 @@ impl<'a> Walker<'a> {
                 ExpressionDesc::Pexp_try((body, _, _)) => *body,
                 ExpressionDesc::Pexp_ifthenelse(parts) => parts.1,
                 ExpressionDesc::Pexp_ternary(parts) => parts.1,
-                ExpressionDesc::Pexp_match((_, cases)) => match arena.case_list(*cases) {
-                    [first, ..] => first.pc_rhs,
-                    [] => return node,
+                ExpressionDesc::Pexp_match((_, cases)) => match boolean_match_arms(arena, *cases) {
+                    Some((yes, _)) => yes,
+                    None => match arena.case_list(*cases) {
+                        [first, ..] => first.pc_rhs,
+                        [] => return node,
+                    },
                 },
                 _ => return node,
             };

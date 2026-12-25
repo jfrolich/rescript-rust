@@ -271,8 +271,12 @@ fn the_errors_of_small_constructs_have_ocamls_place() {
 /// The warnings of a unit that is accepted, with the text of their places: those the
 /// walk raises, then those of the binders at its end.
 fn warnings_of(text: &str) -> Vec<(u32, String)> {
+    warnings_in(&mut NewSide::new(), text)
+}
+
+/// [`warnings_of`] on a worker that has units to look up.
+fn warnings_in(side: &mut NewSide, text: &str) -> Vec<(u32, String)> {
     let (arena, structure) = parsed(text);
-    let mut side = NewSide::new();
     let result = side
         .worker
         .walk(&unit_of(&arena, &structure), &mut side.units);
@@ -325,6 +329,19 @@ fn small_constructs_warn_where_ocaml_does() {
         ),
         (
             "let f = x => { switch x { | 1 => assert(false) | _ => assert(false) }; 1 }",
+            &[(21, "assert(false)")][..],
+        ),
+        // The branch of `true`, wherever it stands; no such rule with a guard.
+        (
+            "let f = x => { switch x { | true => assert(false) | false => {assert(false)} }; switch x { | false => {assert(false)} | true => assert(false) }; 1 }",
+            &[(21, "assert(false)"), (21, "assert(false)")][..],
+        ),
+        (
+            "let f = (x, stop) => { switch x { | false => stop(1) | true => assert(false) }; 1 }",
+            &[],
+        ),
+        (
+            "let f = (x: bool) => { switch x { | false => {let y = 1; let _ = y; assert(false)} | true => {{assert(false)}} }; 1 }",
             &[(21, "assert(false)")][..],
         ),
         (
@@ -1058,6 +1075,22 @@ fn the_errors_of_promises_have_ocamls_place() {
             "\"\"",
         ),
         ("let f = async p => [p, await p]", ExprTypeClash, "p"),
+        // An `await` stands where its operand does, here and in the parts of others.
+        (
+            "let f = async (p: promise<int>) => { await p; 1 }",
+            ExprTypeClash,
+            "p",
+        ),
+        (
+            "let f = async (p: promise<promise<int>>) => { await (await p); 1 }",
+            ExprTypeClash,
+            "p",
+        ),
+        (
+            "let f = async (p: promise<int>) => for x of await p { let _ = x }",
+            ExprTypeClash,
+            "p",
+        ),
         (
             "let f = async p => await p\nlet a = f(1)",
             ExprTypeClash,
@@ -1092,6 +1125,24 @@ fn the_errors_of_promises_have_ocamls_place() {
         let error = side.worker.w.error.expect("a named error");
         let found = (error.kind, written(&arena, text, error.loc));
         assert_eq!(found, (kind, place), "{text}");
+    }
+}
+
+/// Warning 21 of an `await` is at its operand. Wrong bodies: at the whole `await`, and
+/// at the first case of a `switch` on `true` and `false`.
+#[test]
+fn an_await_that_does_not_return_is_named_at_its_operand() {
+    let library = promise_unit();
+    let mut side = library.worker();
+    for (text, place) in [
+        ("let f = async p => { await assert(false); let _ = p; 1 }", "assert(false)"),
+        ("let f = async () => { await (await assert(false)); 1 }", "assert(false)"),
+        (
+            "let f = async (b, g: unit => promise<'a>) => { switch b { | false => assert(false) | true => await g() }; 1 }",
+            "g()",
+        ),
+    ] {
+        assert_eq!(warnings_in(&mut side, text), owned(&[(21, place)]), "{text}");
     }
 }
 

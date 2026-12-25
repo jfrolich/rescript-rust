@@ -900,9 +900,16 @@ impl<'a> Walker<'a> {
         self.refuse(ErrorKind::ExprTypeClash, loc, NONE)
     }
 
-    /// Where `node` stands (`exp_loc`). O(1).
-    pub fn location(&self, node: ExprIdx) -> u32 {
-        self.annot.arena.get_expanded_expr(node).pexp_loc.0
+    /// Where `node` stands (`exp_loc`). An `await e` is a call that stands where `e`
+    /// does (compiler/ml/ast_await.ml:2). One step an `await` around another.
+    pub fn location(&self, mut node: ExprIdx) -> u32 {
+        loop {
+            let expression = self.annot.arena.get_expanded_expr(node);
+            let ExpressionDesc::Pexp_await(operand) = &expression.pexp_desc else {
+                return expression.pexp_loc.0;
+            };
+            node = *operand;
+        }
     }
 
     /// `exp_loc` of what `node` is typed to: braces and an annotation leave the

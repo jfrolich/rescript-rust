@@ -277,7 +277,7 @@ impl<'a> Walker<'a> {
         let level = self.annot.c.g.level;
         if node.level >= level {
             for (_, argument) in args {
-                let loc = self.annot.arena.get_expr(*argument).pexp_loc.0;
+                let loc = self.location(*argument);
                 self.warn(WarningKind::UnusedArgument, loc, 0);
             }
         }
@@ -351,7 +351,7 @@ impl<'a> Walker<'a> {
                 self.w.matching.pending[found] = TAKEN;
                 let given = matches!(label, ArgLabel::Optional(_));
                 if given && !optional {
-                    let loc = self.annot.arena.get_expr(*argument).pexp_loc.0;
+                    let loc = self.location(*argument);
                     self.warn(WarningKind::NonoptionalLabel, loc, param.label);
                 }
                 let wrapped = if optional && !given { WRAPPED } else { 0 };
@@ -479,7 +479,7 @@ impl<'a> Walker<'a> {
             .position(|&next| next != TAKEN);
         let (label, argument) = &args[first.expect("an argument is left")];
         let label = self.annot.label(label).0;
-        let loc = self.annot.arena.get_expr(*argument).pexp_loc.0;
+        let loc = self.location(*argument);
         self.refuse(ErrorKind::ApplyWrongLabel, loc, label)
     }
 
