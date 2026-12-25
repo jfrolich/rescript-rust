@@ -444,6 +444,40 @@ mod tests {
         }
     }
 
+    /// Of a block taken apart, a part nobody reads stays when it has effects
+    /// (lam_pass_deep_flatten.ml:180-184). The new lowering's `flatten.rs`
+    /// compares itself with this pass on such a block.
+    #[test]
+    fn an_unread_part_of_a_block_keeps_its_effects() {
+        use crate::lambda::lam_compat::FieldDbgInfo;
+        use crate::lambda::lam_tag_info::TagInfo;
+        let mut a = LamArena::new();
+        let id = |name, stamp| Ident::new(name, stamp, crate::ident::IdentFlags::NONE);
+        let (tuple, projected) = (id("match", 1), id("projected", 2));
+        let read = crate::bir::engine::testing::call(&mut a, "read", 10);
+        let effect = crate::bir::engine::testing::call(&mut a, "effect", 11);
+        let pure_part = a.var(id("pure", 12));
+        let block = a.prim(
+            Primitive::Pmakeblock(TagInfo::Tuple, Mutable::Immutable),
+            &[read, effect, pure_part],
+            LamLoc::NONE,
+        );
+        let whole = a.var(tuple);
+        let field = a.prim(Primitive::Pfield(0, FieldDbgInfo::Tuple), &[whole], LamLoc::NONE);
+        let result = a.var(projected);
+        let body = a.let_(LetKind::Alias, projected, field, result);
+        let root = a.let_(LetKind::Strict, tuple, block, body);
+        let flat = deep_flatten(&mut a, root, &IdGenerator::with_start_stamp(100));
+        let Node::Let { id, value, body, .. } = a.node(flat) else {
+            panic!("{:?}", a.node(flat));
+        };
+        assert_eq!((a.ident(id), value), (projected, read));
+        let Node::Sequence(head, rest) = a.node(body) else {
+            panic!("the effect is lost: {:?}", a.node(body));
+        };
+        assert_eq!((head, rest), (effect, result));
+    }
+
     /// The mention is dropped with the head of the sequence, so the member
     /// leaves the group: `extract` looks at the rewritten values.
     #[test]
