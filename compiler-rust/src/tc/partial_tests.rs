@@ -219,7 +219,10 @@ fn the_row_variable_and_the_references_of_a_copied_row() {
     }
 }
 
-/// Two variants over one row variable have one copy (806-812).
+/// Two variants over one row variable have one copy (806-812), in each copy there
+/// is. Programs show that of `Checker::copy` (`r6b_tests::JOINED`). Those of a
+/// member are asked of one with such a pair, which declines below a parameter,
+/// and what `duplicate_type` makes is copied once more by every reader.
 #[test]
 fn two_variants_over_one_row_variable_have_one_copy() {
     let mut c = checker(Mode::Success);
@@ -231,6 +234,18 @@ fn two_variants_over_one_row_variable_have_one_copy() {
     let one = slot_of(&mut c, copy, 0);
     assert_ne!(one, first);
     assert_eq!(slot_of(&mut c, copy, 1), one);
+    for copy in [Checker::copy, Checker::duplicate_type] {
+        let copy = copy(&mut c, scheme);
+        let one = slot_of(&mut c, copy, 0);
+        assert_ne!(one, first);
+        assert_eq!(slot_of(&mut c, copy, 1), one);
+    }
+    let (argument, result) = c.instance_label(false, first, second, &mut Vec::new());
+    assert_eq!(c.g.repr(argument), c.g.repr(result));
+    let mut arguments = Vec::new();
+    let result = c.instance_constructor(&[first, second], scheme, &mut arguments);
+    let one = slot_of(&mut c, result, 0);
+    assert!(arguments.iter().all(|&argument| c.g.repr(argument) == one));
 }
 
 /// A node that is not generic is kept when a universal variable is FREE

@@ -16,8 +16,9 @@ use super::graph::{ARROW, CONSTR, GENERIC, Graph, LINK, Mode, NONE, Node, TUPLE,
 use super::segment::{
     EXTENDED, ExtraDescriptor, PackageRow, Range, RowFieldKind, RowFieldRow, Segment, VariantRow,
 };
-use super::template::Template;
+use super::template::{Forward, Template};
 use super::unify::{Checker, Clash, Frame, FrameKind};
+use super::Declined;
 
 /// Bit 31 of [`FieldRef::name`] in [`Checker::unify_fields`]'s scratch:
 /// the name is on both sides. Name indices stay below it.
@@ -70,6 +71,9 @@ pub struct Extras {
     pub univars: u32,
     /// The tables of `Checker::instance_poly`. (R3q)
     pub poly: PolyCopy,
+    /// By node, for a row variable of a copy: the variant made over it, of the
+    /// copy session `generation` (`Checker::copied_row`).
+    copied_rows: Vec<Forward>,
 }
 
 impl Extras {
@@ -82,7 +86,8 @@ impl Extras {
             variants,
             row_fields,
             packages,
-            names: NameTexts { bytes, spans },
+            // The worker's: a name keeps its index and its text.
+            names: _,
             fields,
             session,
             holders,
@@ -107,13 +112,12 @@ impl Extras {
                     free_at,
                     free_trail,
                 },
+            copied_rows,
         } = self;
         descriptors.clear();
         variants.clear();
         row_fields.clear();
         packages.clear();
-        bytes.clear();
-        spans.clear();
         fields.clear();
         session.clear();
         holders.clear();
@@ -134,6 +138,7 @@ impl Extras {
         *asked = 0;
         free_at.clear();
         free_trail.clear();
+        copied_rows.clear();
     }
 }
 
@@ -151,6 +156,21 @@ impl NameTexts {
     pub fn text(&self, name: u32) -> &[u8] {
         let span = self.spans[name as usize];
         &self.bytes[span.start as usize..(span.start + span.len) as usize]
+    }
+
+    /// The text of name `name` of the worker's `NameTable`, which a tag or a
+    /// field that is made has: copied the first time a worker needs it, one
+    /// load after that. Other names have no text here. (R6b)
+    pub fn add(&mut self, name: u32, text: &str) {
+        let at = name as usize;
+        if at >= self.spans.len() {
+            self.spans.resize(at + 1, Range { start: NONE, len: 0 });
+        }
+        if self.spans[at].start == NONE {
+            let start = self.bytes.len() as u32;
+            self.spans[at] = Range { start, len: text.len() as u32 };
+            self.bytes.extend_from_slice(text.as_bytes());
+        }
     }
 }
 
@@ -630,6 +650,45 @@ pub struct FieldRepr {
     pub kind: RowFieldKind,
 }
 
+/// What [`Checker::object_field`] is asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    Read,
+    Write,
+}
+
+/// Why an object has not the field [`Checker::object_field`] was asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoField {
+    /// It has none of the name and cannot get one, or it is no object.
+    Missing,
+    /// `Owrite_not_mutable`.
+    NotSettable,
+}
+
+/// Where a type stands in a variant ([`Checker::each_row_type`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowSlot {
+    Present,
+    Either,
+    More,
+    Argument,
+}
+
+/// The descriptor of a node that [`Checker::open_row`] has opened, or that has
+/// nothing to open: the slot `link` of each `Either` tag of its row holds a
+/// reference. In a node that is not opened that slot lies past its list, so that
+/// what reads one asks for this.
+#[derive(Clone, Copy)]
+pub struct Opened(Node);
+
+impl std::ops::Deref for Opened {
+    type Target = Node;
+    fn deref(&self) -> &Node {
+        &self.0
+    }
+}
+
 /// `row_field_repr` (compiler/ml/btype.ml:112-121) of `field`, a field of
 /// the variant node whose slots start at list index `b` and whose arity
 /// is `arity`. The field's own kind and type when the kind is not
@@ -785,6 +844,7 @@ impl Extras {
             open_polys: Vec::new(),
             univars,
             poly: PolyCopy::default(),
+            copied_rows: Vec::new(),
         }
     }
 
@@ -880,6 +940,134 @@ impl Checker {
         let names = &self.extras.names;
         out[start..].sort_unstable_by(|f, g| names.text(f.name).cmp(names.text(g.name)));
         at
+    }
+
+    /// O(slots): an extended node.
+    pub fn extended(&mut self, level: u32, extra: ExtraDescriptor, slots: &[Ty]) -> Ty {
+        let a = self.extras.descriptors.len() as u32;
+        self.extras.descriptors.push(extra);
+        let b = self.g.lists.len() as u32;
+        self.g.lists.extend_from_slice(slots);
+        self.g.push(Node {
+            head: TUPLE | EXTENDED | (slots.len() as u32) << 8,
+            level,
+            a,
+            b,
+        })
+    }
+
+    /// `[> #name(payload)]` at the current level, `payload` being `Ty(NONE)`
+    /// for a constant tag: the type of a tag nothing was expected of
+    /// (compiler/ml/typecore.ml:3001-3012). O(1), two nodes.
+    pub fn tag_row(&mut self, name: u32, payload: Ty) -> Ty {
+        self.row_of_tag(name, payload, RowFieldKind::Present)
+    }
+
+    /// The type of the pattern `#name(payload)` at the current level (1637-1646):
+    /// an open row whose one tag is `Reither (_, _, true, ref None)`. The row is
+    /// not opened: its reference is held by nothing else. O(1), two nodes.
+    pub fn matched_tag_row(&mut self, name: u32, payload: Ty) -> Ty {
+        let constant = payload.0 == NONE;
+        self.row_of_tag(name, payload, RowFieldKind::Either { constant, matched: true })
+    }
+
+    /// O(1), two nodes: an open row of one tag.
+    fn row_of_tag(&mut self, name: u32, payload: Ty, kind: RowFieldKind) -> Ty {
+        let level = self.g.level;
+        let more = super::decl::variable(&mut self.g);
+        let types = Range { start: 0, len: u32::from(payload.0 != NONE) };
+        let start = self.extras.row_fields.len() as u32;
+        self.extras.row_fields.push(RowFieldRow {
+            name,
+            types,
+            // The first slot after the published ones (`published_slots`).
+            link: match kind {
+                RowFieldKind::Either { .. } => types.len + 1,
+                RowFieldKind::Present | RowFieldKind::Absent => NONE,
+            },
+            kind,
+        });
+        let row = self.extras.variants.len() as u32;
+        self.extras.variants.push(VariantRow {
+            fields: Range { start, len: 1 },
+            more: types.len,
+            name: NONE,
+            name_arguments: Range { start: types.len + 1, len: 0 },
+            closed: false,
+            fixed: false,
+        });
+        let row = ExtraDescriptor::Variant(row);
+        match payload.0 {
+            NONE => self.extended(level, row, &[more]),
+            _ => self.extended(level, row, &[payload, more]),
+        }
+    }
+
+    /// `filter_method` and `filter_object_field_for_write` (compiler/ml/
+    /// ctype.ml:2803-2895): the type of the field `name` of `object`, a `Poly`.
+    /// A variable becomes an object and a row that ends in one gains the
+    /// field, both at the variable's level; a field that is new has a `Poly`
+    /// without variables, which OCaml's callers unify with its new variable
+    /// (`object_field_use_type`, typecore.ml:2555-2558). A write makes a field
+    /// settable, only when the row ends in a variable.
+    ///
+    /// One head expansion and 1 step a field up to `name`; a write of a field
+    /// that is not settable reads the rest of the row too.
+    pub fn object_field(&mut self, object: Ty, name: u32, access: Access) -> Result<Ty, NoField> {
+        let head = self.expand_head(object, ExpandMode::Safe).unwrap_or(object);
+        let head = self.g.repr(head);
+        let node = self.g.nodes[head.0 as usize];
+        let mut rest = if node.tag() == VAR {
+            // `newobj` at this level, then `update_level`.
+            let level = node.level.min(self.g.level);
+            let fields = self.variable_at(level);
+            let object = self.extended(level, ExtraDescriptor::Object, &[fields]);
+            self.g.link(head, object);
+            fields
+        } else if self.field_descriptor(node) == ExtraDescriptor::Object {
+            self.g.lists[node.b as usize]
+        } else {
+            return Err(NoField::Missing);
+        };
+        loop {
+            #[cfg(test)]
+            super::steps::tick();
+            let at = self.g.repr(rest);
+            let node = self.g.nodes[at.0 as usize];
+            match self.field_descriptor(node) {
+                ExtraDescriptor::Field { name: found, mutability } if found == name => {
+                    let ty = self.g.lists[node.b as usize];
+                    let cell = cell_repr(&self.g, Ty(mutability));
+                    if access == Access::Write && !cell_mutable(&self.g, cell) {
+                        let end = self.object_row(at);
+                        if self.g.nodes[end.0 as usize].tag() != VAR {
+                            return Err(NoField::NotSettable);
+                        }
+                        self.promote(cell);
+                    }
+                    return Ok(ty);
+                }
+                ExtraDescriptor::Field { .. } => rest = self.g.lists[node.b as usize + 1],
+                _ if node.tag() == VAR => {
+                    let body = self.variable_at(node.level);
+                    let ty = self.extended(node.level, ExtraDescriptor::Poly, &[body]);
+                    let more = self.variable_at(node.level);
+                    let cell = self.g.push(cell_node(access == Access::Write));
+                    let field = ExtraDescriptor::Field { name, mutability: cell.0 };
+                    let field = self.extended(node.level, field, &[ty, more]);
+                    self.g.link(at, field);
+                    return Ok(ty);
+                }
+                _ => return Err(NoField::Missing),
+            }
+        }
+    }
+
+    /// `newvar2 level`. O(1).
+    fn variable_at(&mut self, level: u32) -> Ty {
+        let ty = super::decl::variable(&mut self.g);
+        self.g.nodes[ty.0 as usize].level = level;
+        ty
     }
 
     /// O(1): the descriptor row of an extended node, or `Nil` for a node
@@ -1244,6 +1432,37 @@ impl Checker {
         })
     }
 
+    /// Whether an instance of `template` would lose what a copy of the type has: a
+    /// cell of its own for a field, a reference of its own for an `Either` tag
+    /// ([`Checker::copy_refs`]), which a type of this unit has as nodes once its
+    /// row was opened, or the name of a row's variable
+    /// ([`Checker::name_row_variable`]). 1 step a node.
+    pub fn copies_rows(&self, template: Template) -> bool {
+        let nodes = template.nodes as usize..(template.nodes + template.node_len) as usize;
+        self.g.template_nodes[nodes].iter().any(|node| {
+            #[cfg(test)]
+            super::steps::tick();
+            node.head & EXTENDED != 0
+                && match self.extras.descriptors[node.a as usize] {
+                    ExtraDescriptor::Field { .. } => true,
+                    ExtraDescriptor::Variant(row) => {
+                        let row = self.extras.variants[row as usize];
+                        let fields = row.fields.start as usize..(row.fields.start + row.fields.len) as usize;
+                        !row.closed
+                            || self.extras.row_fields[fields]
+                                .iter()
+                                .any(|field| matches!(field.kind, RowFieldKind::Either { .. }))
+                    }
+                    ExtraDescriptor::Object
+                    | ExtraDescriptor::Nil
+                    | ExtraDescriptor::Univar(_)
+                    | ExtraDescriptor::Poly
+                    | ExtraDescriptor::Package(_)
+                    | ExtraDescriptor::Substitution => false,
+                }
+        })
+    }
+
     /// An instance of a template that has an open row
     /// ([`template_has_open_row`]): `Graph::instance`, then the pass of
     /// [`Checker::link_memorized`] over the new nodes with `cells`, which
@@ -1413,15 +1632,36 @@ impl Checker {
     /// changes no type (`field_repr` reads the same field before and
     /// after); it is done before the node is unified, copied with its row
     /// variable shared, or listed as a rest. (R3f)
-    pub fn open_row(&mut self, ty: Ty) -> Node {
+    pub fn open_row(&mut self, ty: Ty) -> Opened {
         let node = self.g.nodes[ty.0 as usize];
-        match self.opened_row(node) {
+        Opened(match self.opened_row(node) {
             Some(opened) => {
                 self.g.write(ty, opened);
                 opened
             }
             None => node,
-        }
+        })
+    }
+
+    /// The descriptor a node had when [`Checker::open_row`] opened it, for a node
+    /// that is a link by now. O(1); a debug build checks it.
+    pub fn as_opened(&self, node: Node) -> Opened {
+        debug_assert!(self.slots_of_references(node).is_none_or(|slots| slots.end <= node.arity()));
+        Opened(node)
+    }
+
+    /// The slots of the references of variant `node`, whether it is opened or not;
+    /// `None` when no tag of it has one.
+    fn slots_of_references(&self, node: Node) -> Option<std::ops::Range<u32>> {
+        let ExtraDescriptor::Variant(row) = self.extras.descriptors[node.a as usize] else {
+            return None;
+        };
+        let fields = self.extras.variants[row as usize].fields;
+        let fields = fields.start as usize..(fields.start + fields.len) as usize;
+        let either = |field: &&RowFieldRow| matches!(field.kind, RowFieldKind::Either { .. });
+        let fields = &self.extras.row_fields[fields];
+        let first = fields.iter().find(either)?.link;
+        Some(first..fields.iter().rev().find(either)?.link + 1)
     }
 
     /// [`Checker::open_row`] for a node the caller made since the last
@@ -1430,15 +1670,15 @@ impl Checker {
     /// [`Checker::duplicate`], whose restore must put back the levels of
     /// the source and nothing of the copy (`Checker::match_unmatched`).
     /// The cost of `open_row` without the trail entry.
-    fn open_fresh(&mut self, ty: Ty) -> Node {
+    fn open_fresh(&mut self, ty: Ty) -> Opened {
         let node = self.g.nodes[ty.0 as usize];
-        match self.opened_row(node) {
+        Opened(match self.opened_row(node) {
             Some(opened) => {
                 self.g.nodes[ty.0 as usize] = opened;
                 opened
             }
             None => node,
-        }
+        })
     }
 
     /// The node [`Checker::open_row`] writes for descriptor `node`, with
@@ -1463,6 +1703,7 @@ impl Checker {
         if published < node.arity() {
             return None;
         }
+        debug_assert_ne!(published, NONE, "a row of a segment has its slots when it enters");
         let arity = row_fields.iter().rev().find(either).map_or(published, |field| field.link + 1);
         // The new list: the published slots, then one slot per reference.
         let b = self.g.lists.len() as u32;
@@ -1514,13 +1755,13 @@ impl Checker {
     /// variant node its `more` leads to (`row.row_more`'s representative is
     /// a variant: `f :: ll`, outermost first), with `name` the tag, `at`
     /// the row-field index and `ty` the list index of the home's slot 0.
-    /// Each chain node is opened first ([`Checker::open_row`]; `top` is
-    /// opened by the caller). Returns the last variant node met (whose
+    /// Each chain node is opened first ([`Checker::open_row`]), so that whoever
+    /// reads a [`FieldRef`] finds a reference in the slot `link` names. Returns the last variant node met (whose
     /// flags and name are the row's, btype.ml:134) as its handle, or
     /// `NONE` when that is `top` itself, and the representative of its
     /// `more`. O(fields + chain), one step a field, no allocation once the
     /// scratch has the capacity. (R3f)
-    pub fn flatten_row(&mut self, top: Node) -> (Ty, Ty) {
+    pub fn flatten_row(&mut self, top: Opened) -> (Ty, Ty) {
         let (mut last, mut node) = (Ty(NONE), top);
         loop {
             let ExtraDescriptor::Variant(row) = self.extras.descriptors[node.a as usize] else {
@@ -1542,6 +1783,121 @@ impl Checker {
             }
             last = more;
             node = self.open_row(more);
+        }
+    }
+
+    /// `row_repr` (compiler/ml/btype.ml:126-135) of a variant's descriptor, read
+    /// without a write: each tag as it is now, those of `node` first, then
+    /// those of each variant its `more` leads to; the answer is `row_closed`
+    /// and `row_more`, or `None` for a node that is no variant. O(tags +
+    /// chains), 1 step a tag. (R6b)
+    pub fn read_row(
+        &mut self,
+        mut node: Node,
+        mut each: impl FnMut(u32, FieldRepr),
+    ) -> Option<(bool, Ty)> {
+        let mut found = None;
+        while node.head & EXTENDED != 0
+            && let ExtraDescriptor::Variant(row) = self.extras.descriptors[node.a as usize]
+        {
+            let row = self.extras.variants[row as usize];
+            for at in row.fields.start..row.fields.start + row.fields.len {
+                #[cfg(test)]
+                super::steps::tick();
+                let field = self.extras.row_fields[at as usize];
+                each(field.name, field_repr(&self.g, node.b, node.arity(), field));
+            }
+            let more = self.g.repr(self.g.lists[(node.b + row.more) as usize]);
+            found = Some((row.closed, more));
+            node = self.g.nodes[more.0 as usize];
+        }
+        found
+    }
+
+    /// What the row of `ty` ends in (`row_of_type`, compiler/ml/btype.ml:199-210): of a
+    /// variant its row variable, of an object what is after its fields, now.
+    /// `None` for any other type, which is not expanded. 1 step a tag or a field.
+    pub fn row_rest(&mut self, ty: Ty) -> Option<Ty> {
+        let ty = self.g.repr(ty);
+        let node = self.g.nodes[ty.0 as usize];
+        if let Some((_, more)) = self.read_row(node, |_, _| {}) {
+            return Some(more);
+        }
+        if self.field_descriptor(node) != ExtraDescriptor::Object {
+            return None;
+        }
+        let mut rest = self.g.repr(self.g.lists[node.b as usize]);
+        loop {
+            #[cfg(test)]
+            super::steps::tick();
+            let node = self.g.nodes[rest.0 as usize];
+            let ExtraDescriptor::Field { .. } = self.field_descriptor(node) else {
+                return Some(rest);
+            };
+            rest = self.g.repr(self.g.lists[node.b as usize + 1]);
+        }
+    }
+
+    /// The object or the polymorphic variant `node` is, as the reason a
+    /// declaration declines for that has one below a parameter: its parts have no
+    /// place of their own, so none is found again by its index (R6b). O(1).
+    pub fn unplaced(&self, node: Node) -> Option<Declined> {
+        if node.head & EXTENDED == 0 {
+            return None;
+        }
+        match self.extras.descriptors[node.a as usize] {
+            ExtraDescriptor::Object | ExtraDescriptor::Field { .. } => Some(Declined::ObjectType),
+            ExtraDescriptor::Variant(_) => Some(Declined::PolyVariantType),
+            ExtraDescriptor::Package(_) => Some(Declined::PackageType),
+            ExtraDescriptor::Nil
+            | ExtraDescriptor::Univar(_)
+            | ExtraDescriptor::Poly
+            | ExtraDescriptor::Substitution => None,
+        }
+    }
+
+    /// `Tobject _ | Tvariant _`: below one a type may hold itself (`rec_ok`,
+    /// compiler/ml/typedecl.ml:953-957). O(1).
+    pub fn breaks_cycles(&self, node: Node) -> bool {
+        node.head & EXTENDED != 0
+            && matches!(
+                self.extras.descriptors[node.a as usize],
+                ExtraDescriptor::Object | ExtraDescriptor::Variant(_)
+            )
+    }
+
+    /// `iter_row` of the variant `node` alone (compiler/ml/btype.ml:224-246):
+    /// each type of a tag, `more`, which can be a variant of its own, and the
+    /// arguments of the name. The references of its `Either` tags are no types.
+    /// O(slots + chains).
+    pub fn each_row_type(&self, node: Node, mut each: impl FnMut(Ty, RowSlot)) {
+        let ExtraDescriptor::Variant(row) = self.extras.descriptors[node.a as usize] else {
+            unreachable!("a variant node");
+        };
+        let row = self.extras.variants[row as usize];
+        let list = |slots: Range| {
+            let first = (node.b + slots.start) as usize;
+            &self.g.lists[first..first + slots.len as usize]
+        };
+        for at in row.fields.start..row.fields.start + row.fields.len {
+            let field = self.extras.row_fields[at as usize];
+            let now = field_repr(&self.g, node.b, node.arity(), field);
+            match now.kind {
+                RowFieldKind::Absent => {}
+                RowFieldKind::Present if now.first.0 == NONE => {}
+                RowFieldKind::Present => each(now.first, RowSlot::Present),
+                RowFieldKind::Either { .. } => {
+                    each_field_types(&self.g, node.b, node.arity(), field, |types| {
+                        for &ty in types {
+                            each(ty, RowSlot::Either);
+                        }
+                    });
+                }
+            }
+        }
+        each(list(Range { start: row.more, len: 1 })[0], RowSlot::More);
+        for &argument in list(row.name_arguments) {
+            each(argument, RowSlot::Argument);
         }
     }
 
@@ -1714,7 +2070,7 @@ impl Checker {
     /// call has loaded: no read. A row with a name that has arguments
     /// pays one node load more (its home's head) and, when the home is
     /// not a link, one list of the home's slots. (R3f)
-    pub fn unify_row(&mut self, [t1x, t2x]: [Ty; 2], left: Node, right: Node) -> Result<(), Clash> {
+    pub fn unify_row(&mut self, [t1x, t2x]: [Ty; 2], left: Opened, right: Opened) -> Result<(), Clash> {
         // 1. `row_repr` of both.
         let base = self.extras.row_scratch.len();
         let (last1, rm1) = self.flatten_row(left);
@@ -1733,8 +2089,8 @@ impl Checker {
             };
             (c.extras.variants[row as usize], node.b)
         };
-        let (row1, home1) = home(self, last1, left);
-        let (row2, home2) = home(self, last2, right);
+        let (row1, home1) = home(self, last1, *left);
+        let (row2, home2) = home(self, last2, *right);
         // 3. `merge_row_fields`: `r1`, `r2`, then the pairs.
         let pairs = self.merge_rows(base, n1);
         let r1 = base..base + n1 - pairs;
@@ -1807,9 +2163,9 @@ impl Checker {
                 self.frames.push(Frame { left: rm1, right: rm2, kind: FrameKind::Fields, extra });
             }
             // 8. `set_more row2 r1; set_more row1 r2`.
-            self.set_more(row2, right, rm2, fixed2, r1, more, closed, name, false)
+            self.set_more(row2, *right, rm2, fixed2, r1, more, closed, name, false)
                 .and_then(|pair2| {
-                    let pair1 = self.set_more(row1, left, rm1, fixed1, r2, more, closed, name, true)?;
+                    let pair1 = self.set_more(row1, *left, rm1, fixed1, r2, more, closed, name, true)?;
                     Ok(pair2.or(pair1))
                 })
         };
@@ -2862,6 +3218,26 @@ impl Checker {
         [t1, t2]
     }
 
+    /// The variable a copied variant `node` ends in keeps the name of the one it
+    /// was copied from (`newty more.desc`, compiler/ml/ctype.ml:826); every other
+    /// variable loses it. Only a row can name that variable: the name of an
+    /// alias goes to it (`Btype.proxy`) and the alias is the row itself. Called
+    /// where [`Checker::copy_refs`] is, which says where the source is. O(1).
+    pub(super) fn name_row_variable(&mut self, node: Node, first: u32) {
+        let ExtraDescriptor::Variant(row) = self.extras.descriptors[node.a as usize] else {
+            unreachable!("a variant node");
+        };
+        let more = self.extras.variants[row as usize].more;
+        let more = self.g.repr(self.g.lists[(node.b + more) as usize]);
+        if more.0 >= first
+            && self.g.nodes[more.0 as usize].tag() == VAR
+            && let Some(source) = self.g.work.get((more.0 - first) as usize)
+        {
+            let name = self.g.nodes[source.0 as usize].a;
+            self.g.nodes[more.0 as usize].a = name;
+        }
+    }
+
     /// The references of one variant node a copy made (`copy_row`,
     /// compiler/ml/btype.ml:366-392, with `keep = more.level <>
     /// generic_level`, ctype.ml:806): `node` at handle `copy`, of the copy
@@ -2904,6 +3280,10 @@ impl Checker {
     ///   named the old end names the new one, and the chain nodes that
     ///   have types are its holders.
     ///
+    /// Of two variants over one row variable the second is made a link to the
+    /// copy of the first, whether the variable is generic or not
+    /// ([`Checker::copied_row`]): one store.
+    ///
     /// A field whose chain ends resolved is left as the copy made it.
     /// O(fields of the node + their chains), one step a field; per
     /// `Reither` field at most one node per chain node, one reference
@@ -2914,25 +3294,39 @@ impl Checker {
         };
         let row = self.extras.variants[row as usize];
         let fields = row.fields.start..row.fields.start + row.fields.len;
-        let either = |field: &&RowFieldRow| matches!(field.kind, RowFieldKind::Either { .. });
-        let rows = &self.extras.row_fields[fields.start as usize..fields.end as usize];
-        let Some(published) = rows.iter().find(either).map(|field| field.link) else {
-            return;
-        };
         // `more = repr row.row_more` of the flattened row (ctype.ml:803),
         // read in the copy: a generic `more` is one this session copied.
         let mut more = self.g.repr(self.g.lists[(node.b + row.more) as usize]);
         // `row.row_fixed` of the flattened row is the flag of the last
         // variant node on the way to `more` (btype.ml:126-135).
         let mut fixed = row.fixed;
+        // A node inside the row of another is marked `inside`, one that is a
+        // type of its own `inside - 1`: a node that is both is not joined.
+        let inside = self.mark_generation;
+        let mut both = self.marks[copy.0 as usize] == inside;
         while let next = self.g.nodes[more.0 as usize]
             && next.head & EXTENDED != 0
             && let ExtraDescriptor::Variant(next_row) = self.extras.descriptors[next.a as usize]
         {
             let next_row = self.extras.variants[next_row as usize];
             fixed = next_row.fixed;
+            let mark = &mut self.marks[more.0 as usize];
+            both |= *mark == inside - 1;
+            *mark = inside;
             more = self.g.repr(self.g.lists[(next.b + next_row.more) as usize]);
         }
+        if !both
+            && (self.g.nodes[more.0 as usize].tag() == VAR || self.is_univar(more))
+            && let Some(known) = self.copied_row(more, copy)
+        {
+            self.g.nodes[copy.0 as usize] = super::expand::link_node(node, known);
+            return;
+        }
+        let either = |field: &&RowFieldRow| matches!(field.kind, RowFieldKind::Either { .. });
+        let rows = &self.extras.row_fields[fields.start as usize..fields.end as usize];
+        let Some(published) = rows.iter().find(either).map(|field| field.link) else {
+            return;
+        };
         // `| {desc = Tconstr _} when not row.row_fixed -> {row with
         // row_fixed = true}` (PR#6163, ctype.ml:826-830): a row over a
         // constructor is copied as a fixed one.
@@ -3031,6 +3425,28 @@ impl Checker {
         if fixed {
             self.match_fixed_fields(copy, first);
         }
+    }
+
+    /// The variant this copy session made over the row variable `more` before
+    /// `copy`, or `None` for the first, which is `copy` from now on
+    /// (`Tsubst {desc = Ttuple [_; ty2]} -> .. Tlink ty2`, compiler/ml/
+    /// ctype.ml:806-812). Without it the parameter and the result of
+    /// `([< #a | #b] as 'a) => 'a` lose each other in an instance. A variant
+    /// node inside the row of another is no type of its own and never comes
+    /// here: `Checker::copy_refs` marks it. O(1) amortized.
+    fn copied_row(&mut self, more: Ty, copy: Ty) -> Option<Ty> {
+        let at = more.0 as usize;
+        let rows = &mut self.extras.copied_rows;
+        if at >= rows.len() {
+            rows.resize(at + 1, Forward::default());
+        }
+        let generation = self.g.copy_generation;
+        if rows[at].generation == generation {
+            return Some(Ty(rows[at].target));
+        }
+        rows[at] = Forward { generation, target: copy.0 };
+        self.marks[copy.0 as usize] = self.mark_generation - 1;
+        None
     }
 
     /// The fixed-row rule of a copy (`let m = if row.row_fixed then fixed
@@ -4898,8 +5314,8 @@ impl Checker {
         let top2 = self.open_row(right);
         let (last2, _) = self.flatten_row(top2);
         let n2 = self.extras.row_scratch.len() - base - n1;
-        let closed = |c: &Checker, last: Ty, top: Node| {
-            let node = if last.0 == NONE { top } else { c.g.nodes[last.0 as usize] };
+        let closed = |c: &Checker, last: Ty, top: Opened| {
+            let node = if last.0 == NONE { *top } else { c.g.nodes[last.0 as usize] };
             let ExtraDescriptor::Variant(row) = c.extras.descriptors[node.a as usize] else {
                 unreachable!("a variant node");
             };
