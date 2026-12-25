@@ -2390,6 +2390,14 @@ pub(crate) mod replay {
         (found, read)
     }
 
+    /// What the constructors and the walks move around.
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn the_sizes_of_what_a_member_and_a_walk_hold() {
+        assert_eq!(std::mem::size_of::<Property<'_>>(), 32);
+        assert_eq!(std::mem::size_of::<Pending<'_, '_>>(), 16);
+    }
+
     const BOTH: u16 = flag::HAS_FUN | flag::HAS_GLOBAL;
 
     #[test]

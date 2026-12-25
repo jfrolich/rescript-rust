@@ -3765,45 +3765,6 @@ fn resolve_signature_through_env_module_type(
     }
 }
 
-fn strengthen_type_decl_for_module_access_path(
-    ctx: &TypeContext,
-    module_access_path: &Arc<Path>,
-    id: &crate::ident::Ident,
-    decl: &super::decl::TypeDeclaration,
-) -> super::decl::TypeDeclaration {
-    // Match OCaml compiler/ml/mtype.ml:55-70 `strengthen_sig`:
-    // - Keep explicit manifests for public types
-    // - Keep explicit manifests for private record/variant types
-    // - Otherwise add `type t = <module_access_path>.t`
-    let keep_manifest = matches!(
-        (&decl.type_manifest, decl.type_private, &decl.type_kind),
-        (Some(_), PrivateFlag::Public, _)
-            | (
-                Some(_),
-                PrivateFlag::Private,
-                crate::types::TypeKind::TypeRecord(..) | crate::types::TypeKind::TypeVariant(..),
-            )
-    );
-    // `Pdot (p, Ident.name id, nopos)` around the one `p` of the signature.
-    let qualified_type_path =
-        ctx.dotted_from_ident(module_access_path.clone(), *id, crate::types::path::NOPOS);
-
-    if keep_manifest {
-        let mut strengthened = decl.clone();
-        strengthened.type_path = Some(qualified_type_path);
-        return strengthened;
-    }
-
-    let mut strengthened = decl.clone();
-    let manifest = ctx.new_generic_constr(qualified_type_path, decl.type_params.clone());
-    strengthened.type_manifest = Some(manifest);
-    strengthened.type_path = Some(qualified_type_path);
-    if matches!(decl.type_kind, crate::types::TypeKind::TypeAbstract) {
-        strengthened.type_private = PrivateFlag::Public;
-    }
-    strengthened
-}
-
 fn qualify_type_decl_for_module_access_path(
     ctx: &TypeContext,
     module_access_path: &std::sync::Arc<Path>,
@@ -3986,12 +3947,14 @@ fn strengthen_signature_for_module_access_path(
             }
             SignatureItem::SigType(id, decl, rec_status) => SignatureItem::SigType(
                 *id,
-                std::sync::Arc::new(strengthen_type_decl_for_module_access_path(
-                    ctx,
-                    module_access_path,
-                    id,
-                    decl,
-                )),
+                std::sync::Arc::new(
+                    crate::types::typecore::strengthen_type_decl_with_shared_prefix(
+                        ctx,
+                        module_access_path,
+                        id,
+                        decl,
+                    ),
+                ),
                 *rec_status,
             ),
             SignatureItem::SigTypext(id, ext, ext_status) => {
@@ -4327,7 +4290,7 @@ fn resolve_type_item_through_env_uncached<'a>(
             return Some((
                 id,
                 super::decl::TypeDeclarationRef::owned(
-                    strengthen_type_decl_for_module_access_path(
+                    crate::types::typecore::strengthen_type_decl_with_shared_prefix(
                         ctx,
                         &Arc::new(*target_path),
                         &id,
