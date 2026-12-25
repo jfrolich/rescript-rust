@@ -142,6 +142,7 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
                     | BinderKind::Label
                     | BinderKind::Module
                     | BinderKind::ModuleAlias
+                    | BinderKind::ModuleType
                     | BinderKind::FunctorParameter => unreachable!("{kind:?} is no value"),
                 }
                 let at = self
