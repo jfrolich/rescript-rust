@@ -96,6 +96,22 @@ fn exception(arena: &ParseArena, pattern: PatIdx) -> Option<PatIdx> {
     }
 }
 
+/// The cases of a `switch` or a `try`.
+enum Cases<'a> {
+    Written(&'a [ast::Case]),
+    Let([ast::Case; 1]),
+}
+
+impl std::ops::Deref for Cases<'_> {
+    type Target = [ast::Case];
+    fn deref(&self) -> &[ast::Case] {
+        match self {
+            Cases::Written(cases) => cases,
+            Cases::Let(case) => case,
+        }
+    }
+}
+
 impl<'a> Walker<'a> {
     /// `Pexp_match` (compiler/ml/typecore.ml:2864-2870): what is matched is typed
     /// one level up.
@@ -112,13 +128,20 @@ impl<'a> Walker<'a> {
         self.child(body, walk.expect(walk.expected))
     }
 
-    /// The cases of a `switch` or a `try`. O(1).
-    fn cases_of(&self, node: ExprIdx) -> &'a [ast::Case] {
+    /// The cases of a `switch` or a `try`, or the one that a `let` of a record is
+    /// (`parsetree_viewer::single_record_binding`). O(1).
+    fn cases_of(&self, node: ExprIdx) -> Cases<'a> {
         let arena = self.annot.arena;
         match &arena.get_expanded_expr(node).pexp_desc {
             ExpressionDesc::Pexp_match((_, cases)) | ExpressionDesc::Pexp_try((_, cases, _)) => {
-                arena.case_list(*cases)
+                Cases::Written(arena.case_list(*cases))
             }
+            ExpressionDesc::Pexp_let((_, bindings, below)) => Cases::Let([ast::Case {
+                pc_bar: None,
+                pc_lhs: arena.vb_list(*bindings)[0].pvb_pat,
+                pc_guard: None,
+                pc_rhs: *below,
+            }]),
             _ => unreachable!("a switch or a try"),
         }
     }
@@ -127,7 +150,7 @@ impl<'a> Walker<'a> {
     /// is it one of an exception.
     pub(super) fn resume_switch(&mut self, frame: usize, child: Typed) -> Result<Flow, Stop> {
         let open = self.w.frames[frame];
-        let cases = self.cases_of(open.node);
+        let cases = &*self.cases_of(open.node);
         if open.state != 0 {
             return self.resume_case(cases, child);
         }
@@ -154,7 +177,7 @@ impl<'a> Walker<'a> {
     /// expansive, whatever is in it (the last case of `is_nonexpansive`, 2133).
     pub(super) fn resume_try(&mut self, frame: usize, child: Typed) -> Result<Flow, Stop> {
         let open = self.w.frames[frame];
-        let cases = self.cases_of(open.node);
+        let cases = &*self.cases_of(open.node);
         let expression = &self.annot.arena.get_expanded_expr(open.node).pexp_desc;
         let ExpressionDesc::Pexp_try((body, _, finally)) = expression else {
             unreachable!("the frame of a try");

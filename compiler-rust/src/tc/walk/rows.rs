@@ -117,6 +117,14 @@ impl Rows {
         rows[at] = row;
     }
 
+    /// The row of a node that was left. O(1).
+    pub fn expr(&self, node: ExprIdx) -> ExprRow {
+        match node.0.checked_sub(SHARED_EXPRESSION_BASE) {
+            Some(slot) => self.shared[slot as usize],
+            None => self.exprs[node.0 as usize],
+        }
+    }
+
     /// Amortized O(1), no step.
     #[inline]
     pub fn set_pat(&mut self, node: PatIdx, row: PatRow) {

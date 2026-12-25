@@ -1322,6 +1322,71 @@ fn a_module_like_that_of_raw_code_is_none() {
     }
 }
 
+/// `Rec_check` (compiler/ml/rec_check.ml:170-326) of the small constructs. OCaml's
+/// verdicts; the types are today's checker's too. Wrong bodies: the body of a loop
+/// inspected; the text of a template inspected; a dict or a spread that only guards;
+/// the guard of a handler or of an `exception` case looked at; `finally` not; a `try`
+/// whose size is known.
+#[test]
+fn small_constructs_in_a_recursive_binding_have_their_verdict() {
+    let library = promise_unit();
+    let mut side = library.worker();
+    for (text, accepted) in [
+        ("let rec f = x => {while f(x) { () }; true}", true),
+        ("let rec x = {while x { () }; true}", false),
+        ("let rec x = {while true { let _ = x }; true}", true),
+        ("let rec x = {for i in 0 to 1 { let _ = x }; {next: None}}", true),
+        ("let rec x = {for i in x to 1 { () }; 1}", false),
+        ("let rec x = {for i in 0 to x { () }; 1}", false),
+        ("let rec x = {for v of [x] { let _ = v }; {next: None}}", false),
+        ("let rec x = {for v of [1] { let _ = x }; {next: None}}", true),
+        ("let rec x = while true { let _ = x }", true),
+        ("let rec x = `a${x}`", false),
+        ("let rec x = `a`", true),
+        ("let rec x = {let y = `a${x}`; y}", true),
+        ("let rec x = {let s = `a${x.name}`; {name: s}}", false),
+        ("let rec d = dict{\"a\": 1}", true),
+        ("let rec d = dict{\"a\": () => d}", false),
+        ("let rec d = dict{\"a\": 1, ...d}", false),
+        ("let rec x = {let d = dict{\"a\": x}; {next: None}}", false),
+        ("let rec x = [1, ...x]", false),
+        ("let rec x = list{1, ...x}", true),
+        ("let rec x = list{...x, 1}", false),
+        ("let rec x = list{...list{1}, 2}", true),
+        ("let rec x = [...[1], 2]", true),
+        ("let rec x = {let y = [...[x]]; {next: None}}", false),
+        ("let rec x = assert(x)", false),
+        ("let rec x = assert(true)", true),
+        ("let rec x = {let _ = () => assert(x); true}", true),
+        ("let rec x = {exception E; {next: Some(x)}}", true),
+        ("let rec x = {exception E; x}", false),
+        ("let rec x = {exception E; {next: None}}", true),
+        ("let rec x = try {next: Some(x)} catch { | _ => {next: None} }", false),
+        ("let rec x = try {next: None} catch { | _ => {next: Some(x)} }", false),
+        ("let rec x = try {next: None} catch { | _ => {next: None} }", true),
+        ("let rec x = switch 1 { | 1 => {next: None} | _ => {next: None} | exception _ => {next: Some(x)} }", false),
+        ("let rec x = switch 1 { | _ => {next: None} | exception _ => x }", false),
+        ("let rec x = {let y = switch x { | {next} => next | exception _ => None }; {next: y}}", false),
+        ("let rec x = switch dict{\"a\": () => x} { | dict{\"a\": f} => f | _ => () => 1 }", false),
+        ("let rec f = z => await f(z)", false),
+        ("let rec f = async z => await f(z)", true),
+        ("let rec f = async z => f(z)", false),
+        ("let rec x = {let y = async () => x; {next: None}}", true),
+        ("let rec f = z => {let _ = a; (z: int)} and a = [...[f]]", false),
+        ("let rec f = z => {let _ = a; (z: int)} and a = dict{\"k\": f}", false),
+        ("let rec f = z => {let _ = a; (z: int)} and a = try f catch { | _ => f }", false),
+    ] {
+        let text = format!(
+            "type rec t = {{next: option<t>}}\ntype n = {{name: string}}\n{text}"
+        );
+        for ways in WAYS {
+            let new = new_values(&mut side, &text, ways);
+            assert_eq!(new, old_values_in(&library.registry, &[], &text), "{text}");
+            assert_eq!(matches!(new, Verdict::Accepted(_)), accepted, "{text}");
+        }
+    }
+}
+
 /// Dicts and literals with spreads, built and matched: accepted, with the types
 /// today's checker gives.
 #[test]

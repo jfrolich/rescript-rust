@@ -144,6 +144,7 @@ fn word(kind: ErrorKind) -> &'static str {
         ErrorKind::LabelsMissing => "missing",
         ErrorKind::EmptyRecordLiteral => "empty",
         ErrorKind::LessGeneral => "general",
+        ErrorKind::RecursivePattern | ErrorKind::RecursiveValue => "recursive",
         ErrorKind::PrivateType => "private",
         ErrorKind::RecordSyntaxOnDict | ErrorKind::FieldAccessOnDict => "dict",
         ErrorKind::UnboundType => "unbound",

@@ -162,6 +162,9 @@ pub const PATTERN: u8 = 4;
 pub const PRIVATIZE: u8 = 8;
 /// `Binders::used` bit: the declaration carries `@deprecated`.
 pub const DEPRECATED: u8 = 16;
+/// `Binders::used` bit of a value whose `let rec` has bodies still to be typed: a
+/// use of it waits. (R5b-1)
+pub const RECURSIVE: u8 = 32;
 
 /// The bound names of one unit: parallel arrays indexed by [`Binder`], 18
 /// bytes a binder. Append-only while a unit is checked; truncated to the
@@ -180,7 +183,8 @@ pub struct Binders {
     /// log and the chain [`Scopes::next_candidate`] follows.
     pub previous: Vec<u32>,
     pub kind: Vec<BinderKind>,
-    /// [`USED`], [`POSITIVE`], [`PATTERN`], [`PRIVATIZE`], [`DEPRECATED`].
+    /// [`USED`], [`POSITIVE`], [`PATTERN`], [`PRIVATIZE`], [`DEPRECATED`],
+    /// [`RECURSIVE`].
     pub used: Vec<u8>,
 }
 
@@ -471,6 +475,8 @@ pub enum WarningKind {
     /// Warning 20, raised by the walk at an argument of a function that does
     /// not return. (R5b-1)
     UnusedArgument,
+    /// Warning 39, raised by the walk at the first pattern of the group. (R5b-1)
+    UnusedRecFlag,
     /// Warning 43, raised by the walk at an argument given with `?` to a
     /// parameter that is not optional; `a` is its label.
     NonoptionalLabel,

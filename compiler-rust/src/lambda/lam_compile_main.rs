@@ -14,7 +14,9 @@ use crate::lambda::lam_analysis::no_side_effects;
 use crate::lambda::lam_arity::Arity;
 use crate::lambda::lam_compat::{FieldDbgInfo, LetKind};
 use crate::lambda::lam_compile_context::RecFlag;
-use crate::lambda::lam_pass_collect::{ExternalArityResolver, KnownArities, Query, collect_info, get_arity};
+use crate::lambda::lam_pass_collect::{
+    ExternalArityResolver, KnownArities, Query, collect_info, element_of_lambda, get_arity,
+};
 use crate::lambda::lam_pass_deep_flatten::deep_flatten;
 use crate::lambda::lam_pass_exits::simplify_exits;
 use crate::lambda::lam_pass_lets_dce::simplify_lets;
@@ -741,6 +743,20 @@ fn append_aliases(a: &mut LamArena, lam: Lam, aliases: &[(Ident, Lam)]) -> Lam {
     }
 }
 
+/// The export of the `Pmakeblock` `block`: `arity` of each element, with the
+/// tag of a record, whose fields a reader names. One step per element, and a
+/// copy of the names.
+fn block_arities(a: &LamArena, block: Lam, arity: impl FnMut(Lam) -> Arity) -> CmjExportArity {
+    let Some((Primitive::Pmakeblock(tag, _), args, _)) = a.as_prim(block) else {
+        unreachable!("the arities of a term that is not a block")
+    };
+    let arities = args.iter().copied().map(arity).collect();
+    match tag.record_fields() {
+        Some(_) => CmjExportArity::Record(Box::new(tag.clone()), arities),
+        None => CmjExportArity::Submodule(arities),
+    }
+}
+
 /// `.cmj` export arities, from `Lam_stats_export.values_of_export`
 /// (lam_stats_export.ml:32-49) over the final metadata.
 pub fn cmj_export_arities(
@@ -791,6 +807,17 @@ pub fn cmj_export_arities(
                     .collect();
                 arities.insert(name, CmjExportArity::Submodule(items));
             }
+            // An `ImmutableBlock` in OCaml, so an element that is no variable,
+            // constant or member of a module has no arity.
+            Some(IdKind::Record(block)) => {
+                let items = block_arities(a, *block, |lam| match element_of_lambda(a, lam) {
+                    Element::Na => Arity::na(),
+                    Element::SimpleForm(lam) => {
+                        get_arity(a, &meta.ident_tbl, &KnownArities::new(), lam, Query::Read, external_arity)
+                    }
+                });
+                arities.insert(name, items);
+            }
             _ => {
                 let value = match a.as_var(arg) {
                     Some(id) => bindings
@@ -800,14 +827,11 @@ pub fn cmj_export_arities(
                         .unwrap_or(arg),
                     None => arg,
                 };
-                if let Some((Primitive::Pmakeblock(_, Mutable::Immutable), args, _)) =
-                    a.as_prim(value)
-                {
-                    let items = args
-                        .iter()
-                        .map(|lam| get_arity(a, &meta.ident_tbl, &KnownArities::new(), *lam, Query::Read, external_arity))
-                        .collect();
-                    arities.insert(name, CmjExportArity::Submodule(items));
+                if let Some((Primitive::Pmakeblock(_, Mutable::Immutable), ..)) = a.as_prim(value) {
+                    let items = block_arities(a, value, |lam| {
+                        get_arity(a, &meta.ident_tbl, &KnownArities::new(), lam, Query::Read, external_arity)
+                    });
+                    arities.insert(name, items);
                 }
             }
         }

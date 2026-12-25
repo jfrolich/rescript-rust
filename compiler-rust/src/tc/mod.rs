@@ -13,8 +13,8 @@ pub(crate) mod steps;
 pub enum Declined {
     /// More than 65,535 parameters, or arguments of one constructor.
     Arity,
-    /// An expression that stands alone, `let rec`, a default, an annotation in an
-    /// expression. (R5b-1)
+    /// An expression that stands alone, a default, an annotation in an expression.
+    /// (R5b-1)
     Expression,
     /// `{a, ...R.t as rest}`, a record pattern that binds the rest.
     RecordRest,
