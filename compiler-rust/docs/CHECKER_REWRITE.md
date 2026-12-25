@@ -14727,7 +14727,7 @@ its families to those above it. Whole units, and their share of the lines:
     the last place only: such a unit declines as `SharedNode`. The parser makes none; a rewrite of the
     frontend can, when it clones an expression whose children both copies then have, as the generator of
     `@spice` codecs did. It is seen at the store, which finds a row there, so it costs no table and no step.
-    The value typed again of decision 85 is no second place.
+    The value typed again of decision 85 is no second place, nor is the `_` of `C(_)`, typed for each argument.
 81. **Scopes.** One where OCaml makes an environment that what follows must not
     see: the body of a `let` block; each parameter in turn, so that a default
     sees those to its left; each case, with its guard; the body of `for`; a

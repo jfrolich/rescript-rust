@@ -1056,7 +1056,9 @@ fn check(text: &str) -> Result<Vec<WarningKind>, Stop> {
 
 /// A node in two places has one row, so the unit is declined, whatever is written there: as a
 /// rewrite of the frontend leaves it that clones an expression, or a pattern, whose children
-/// both copies then have. Wrong bodies: `set_expr`, or `set_pat`, answers `false`.
+/// both copies then have. Wrong bodies: `set_expr`, or `set_pat`, answers `false`; the row of
+/// a `_` for all arguments of a constructor is not taken back between them, or is before the
+/// first.
 #[test]
 fn a_node_in_two_places_declines() {
     let answer = |arena: &ParseArena, structure: &[StructureItem]| {
@@ -1091,15 +1093,20 @@ fn a_node_in_two_places_declines() {
         *arena.get_expr_mut(second) = arena.get_expr(first).clone();
         assert_eq!(answer(&arena, &structure), expected, "{text}");
     }
-    // The pattern does.
-    let text = "let (a, _) = (1, 2)\nlet (b, _) = (3, 4)";
-    let (mut arena, structure) = parsed(text);
-    assert_eq!(answer(&arena, &structure), Ok(()));
-    let [(first, _), (second, _)] = bindings(&arena, &structure)[..] else {
-        unreachable!("two items");
-    };
-    *arena.get_pat_mut(second) = arena.get_pat(first).clone();
-    assert_eq!(answer(&arena, &structure), shared);
+    // The pattern does. One `_` is typed for each of the three arguments, in one place.
+    let constructor = "type t = A(int, string, int)\n";
+    for text in [
+        "let (a, _) = (1, 2)\nlet (b, _) = (3, 4)",
+        "let A(_) = A(1, \"\", 2)\nlet A(_) = A(3, \"\", 4)",
+    ] {
+        let (mut arena, structure) = parsed(&format!("{constructor}{text}"));
+        assert_eq!(answer(&arena, &structure), Ok(()), "{text}");
+        let [(first, _), (second, _)] = bindings(&arena, &structure[1..])[..] else {
+            unreachable!("two values");
+        };
+        *arena.get_pat_mut(second) = arena.get_pat(first).clone();
+        assert_eq!(answer(&arena, &structure), shared, "{text}");
+    }
 }
 
 /// `type_expression` (compiler/ml/typecore.ml:5184-5209): OCaml's verdicts with

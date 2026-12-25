@@ -699,7 +699,14 @@ impl<'a> Walker<'a> {
             let part = match parts {
                 [one] if count > 1 => match &arena.get_pat(*one).ppat_desc {
                     PatternDesc::Ppat_tuple(parts) => arena.pat_list(*parts)[state],
-                    _ => *one,
+                    _ => {
+                        if state > 0 {
+                            // The `_` of the argument before, still in its one place
+                            // (`Rows::shared_node`).
+                            self.w.rows.pats[one.0 as usize].pat = NONE;
+                        }
+                        *one
+                    }
                 },
                 parts => parts[state],
             };
