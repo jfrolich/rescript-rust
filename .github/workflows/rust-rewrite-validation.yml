@@ -501,6 +501,13 @@ jobs:
           python3 scripts/test_tc_coverage.py
           python3 scripts/tc_coverage.py --rescript rewatch/target/release/rescript
 
+      # The log has what to commit: `git apply` takes it.
+      - name: Print the checker coverage to record
+        if: always()
+        run: |
+          python3 scripts/tc_coverage.py --rescript rewatch/target/release/rescript --write > /dev/null
+          git diff -- compiler-rust/tc_coverage.txt compiler-rust/tc_coverage_units.txt
+
   # Fingerprint, item digests and encoded bytes computed from the frozen
   # shared graph must equal those of the portable form, unit by unit.
   signature-equality:
