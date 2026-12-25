@@ -1,0 +1,1 @@
+- Find every unit a file depends on when a local module has the name of a unit, as in `let f = () => {module A = {include A} ...}`. The file could be compiled before that unit, and the build failed. A module that comes into scope by an `include`, an alias or `open A.B` is no longer taken for a unit of that name.

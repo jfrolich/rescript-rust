@@ -589,6 +589,8 @@ where
                 return Accepted { published: Some(published), typed: None };
             }
             if unit.whole_tree || !rows::has_tree(checked, &checked_unit) {
+                let why = if unit.whole_tree { "its tree is read" } else { "a warning or a derived item" };
+                log::debug!(target: "rescript_checker", "tc-kept {filename}: {why}");
                 return Accepted { published: None, typed: None };
             }
             let type_ctx = made.get_or_init(|| attempt_type_context(unit, None));

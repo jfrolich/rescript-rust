@@ -104,17 +104,16 @@ fn type_cannot_contain_undefined_rec(
                                               case: Option<
                             &crate::types::VariantConstructorCase,
                         >| {
-                            let has_undefined = matches!(
-                                case,
-                                Some(crate::types::VariantConstructorCase::Constant(
-                                    crate::types::VariantTag {
-                                        literal: crate::types::VariantLiteralTag::Undefined,
-                                        ..
-                                    }
-                                ))
-                            ) || case.is_none()
-                                && cd.cd_runtime_tag
-                                    == Some(crate::types::VariantLiteralTag::Undefined);
+                            use crate::types::{VariantConstructorCase, VariantLiteralTag};
+                            // The literal of a constructor with a payload counts too.
+                            let literal = match case {
+                                Some(VariantConstructorCase::Constant(tag)) => Some(&tag.literal),
+                                Some(VariantConstructorCase::Block(block)) => {
+                                    Some(&block.tag().literal)
+                                }
+                                None => cd.cd_runtime_tag.as_ref(),
+                            };
+                            let has_undefined = literal == Some(&VariantLiteralTag::Undefined);
                             let untagged = matches!(
                                 case,
                                 Some(crate::types::VariantConstructorCase::Block(
@@ -289,7 +288,7 @@ pub(crate) fn type_cannot_contain_undefined_no_env(ctx: &TypeContext, ty: TypeEx
 /// single-constructor variant, continue with the field type applied to the
 /// arguments; stop at any other type, and give up (`None`) on an abstract
 /// type or when the fuel runs out.
-fn get_unboxed_type_representation(
+pub(crate) fn get_unboxed_type_representation(
     ctx: &TypeContext,
     env: &Env,
     ty: TypeExprRef,
