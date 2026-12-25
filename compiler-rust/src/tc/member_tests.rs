@@ -1072,23 +1072,46 @@ fn a_variable_may_say_that_it_is_unused() {
     assert_eq!(unused.collect::<Vec<_>>(), ["b", "d", "g"]);
 }
 
+/// Whether the new checker reports a label that is not there and today's another
+/// error of the unit, which OCaml finds later: today's checker types a field before
+/// it looks up the next label
+/// ([`a_label_that_is_not_there_comes_before_a_clash`]).
+fn is_the_known_difference(text: &str, old: &Answer, new: &Answer) -> bool {
+    let (Answer::Refused(old), Answer::Refused(new)) = (old, new) else {
+        return false;
+    };
+    let mut place = new.place.split([':', '-']);
+    let mut number = || place.next().and_then(|n| n.parse::<usize>().ok());
+    let (Some(line), Some(from)) = (number(), number()) else {
+        return false;
+    };
+    let after = &text.lines().nth(line - 1).expect("a line")[from - 1..];
+    let label = after.trim_start_matches(|c: char| c.is_alphanumeric() || c == '.');
+    new.kind == "unbound" && old.place != new.place && label.starts_with(": ")
+}
+
 /// Every seed alike by today's checker and by the new one: the verdict, the
-/// types of the values, and the kind and the place of the first error.
+/// types of the values, and the kind and the place of the first error, but for
+/// [`is_the_known_difference`], where a run of OCaml has the new one's answer.
 #[test]
 fn generated_units_agree() {
     let mut both = Both::new();
     let from: u64 = std::env::var("TC_FROM").map_or(0, |seed| seed.parse().unwrap());
     let count: u64 = std::env::var("TC_COUNT").map_or(3_000, |count| count.parse().unwrap());
     let shown: usize = std::env::var("TC_SHOW").map_or(1, |shown| shown.parse().unwrap());
-    let (mut accepted, mut differ) = (0, 0);
+    let (mut accepted, mut differ, mut known) = (0, 0, 0);
     let mut refused = std::collections::BTreeMap::new();
     for seed in from..from + count {
         let case = generate(seed);
         let opens = opens(&case);
         let text = case.items.text();
         for ways in WAYS {
-            if both.differ(&text, &opens, ways).is_none() {
+            let Some((old, new)) = both.differ(&text, &opens, ways) else {
                 continue;
+            };
+            if is_the_known_difference(&text, &old, &new) {
+                known += 1;
+                break;
             }
             differ += 1;
             if differ > shown {
@@ -1115,8 +1138,9 @@ fn generated_units_agree() {
             other => panic!("seed {seed}: {other:?}\n{text}"),
         }
     }
-    println!("{accepted} accepted, refused {refused:?}, {differ} differ");
+    println!("{accepted} accepted, refused {refused:?}, {differ} differ, {known} as known");
     assert_eq!(differ, 0);
+    assert!(known * 100 <= count, "{known} of {count}");
     assert!(accepted * 4 > count, "{accepted} accepted");
 }
 
@@ -1161,6 +1185,12 @@ fn write_units_for_ocaml() {
         let (opens, text) = (opens(&case), case.items.text());
         let new = both.new_answer(&text, &opens, Ways::default());
         let same = both.today(&text, &opens) == new;
+        let place = match &new {
+            Answer::Values(_) => "accepted",
+            Answer::Refused(report) if report.place.is_empty() => "nowhere",
+            Answer::Refused(report) => &report.place,
+            _ => "declined",
+        };
         write(format!("U{seed}.res"), &text);
         let mut texts = vec![(format!("U{seed}"), text)];
         if let Answer::Values(values) = &new {
@@ -1180,7 +1210,8 @@ fn write_units_for_ocaml() {
                 format!("{name}.today"),
                 &said.map_or_else(|text| text, |_| String::new()),
             );
-            list += &format!("{name} {} {}\n", u8::from(case.opened), u8::from(same));
+            let (opened, same) = (u8::from(case.opened), u8::from(same));
+            list += &format!("{name} {opened} {same} {place}\n");
         }
     }
     write("list.txt".to_string(), &list);
