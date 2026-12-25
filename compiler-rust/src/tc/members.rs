@@ -16,7 +16,7 @@ use super::scope::{
     Binder, BinderKind, Found, Key, Namespace, OPEN_OVERRIDE, ResolvedKind, TableId, UNIT_MASK,
     Warning, WarningKind,
 };
-use super::segment::{DECL_PRIVATE, DeclarationKind, EXTENSION_PAYLOAD};
+use super::segment::{DECL_PRIVATE, DECL_UNBOXED, DeclarationKind, EXTENSION_PAYLOAD};
 use super::template::RELATIVE;
 use super::walk::typetexp::AnnotState;
 use super::walk::{ErrorKind, Walker};
@@ -246,13 +246,14 @@ fn search(pairs: &[[u32; 2]], name: Name) -> Option<u32> {
 
 impl TypeTable {
     /// `expand_path` (compiler/ml/typecore.ml:810-819): the end of the chain of
-    /// manifests of a type, through private ones and re-exports. Two types
+    /// manifests of a type, through re-exports and, with `private`, through private
+    /// ones (without, `expand_head` of a type with members). Two types
     /// are one for the choice of a member when their ends are
     /// (`compare_type_path`, 821). Not while a group is open: its manifests are
     /// not captured yet.
     ///
     /// 1 step a manifest of the chain. No write, no instance.
-    pub fn end_of(&self, g: &mut Graph, mut type_index: u32) -> u32 {
+    pub fn end_of(&self, g: &mut Graph, mut type_index: u32, private: bool) -> u32 {
         debug_assert!(!self.open_group);
         loop {
             #[cfg(test)]
@@ -262,7 +263,7 @@ impl TypeTable {
                 type_index = info.manifest;
                 continue;
             }
-            if info.manifest == NONE {
+            if info.manifest == NONE || !private && info.flags & super::expand::PRIVATE != 0 {
                 return type_index;
             }
             let manifest = self.manifests[info.manifest as usize];
@@ -320,7 +321,8 @@ impl<'a> Walker<'a> {
     /// manifests.
     pub fn same_type(&mut self, left: u32, right: u32) -> bool {
         let c = &mut *self.annot.c;
-        left == right || c.types.end_of(&mut c.g, left) == c.types.end_of(&mut c.g, right)
+        left == right
+            || c.types.end_of(&mut c.g, left, true) == c.types.end_of(&mut c.g, right, true)
     }
 
     // ----- The members of a type, by position -----
@@ -329,15 +331,8 @@ impl<'a> Walker<'a> {
     /// one binary search of the unit's foreign types and a fill of 16 bytes a
     /// member, no step a member.
     pub fn members_of(&mut self, owner: u32) -> Run {
-        let row = self.decls.row_of(owner);
-        if row.kind != NOT_LOCAL {
-            return Run {
-                first: row.members,
-                len: row.member_len,
-                row: NONE,
-                kind: row.kind,
-                private: row.flags & super::decl::PRIVATE != 0,
-            };
+        if self.decls.row_of(owner).kind != NOT_LOCAL {
+            return self.known_members(owner);
         }
         let at = owner as usize;
         if let Some(&run) = self.decls.uses.runs.get(at)
@@ -373,6 +368,32 @@ impl<'a> Walker<'a> {
         }
         runs[at] = run;
         run
+    }
+
+    /// [`Walker::members_of`] of a type that a member in use belongs to. O(1).
+    pub fn known_members(&self, owner: u32) -> Run {
+        let row = self.decls.row_of(owner);
+        if row.kind == NOT_LOCAL {
+            return self.decls.uses.runs[owner as usize];
+        }
+        Run {
+            first: row.members,
+            len: row.member_len,
+            row: NONE,
+            kind: row.kind,
+            private: row.flags & super::decl::PRIVATE != 0,
+        }
+    }
+
+    /// Whether a type is a variant of another unit declared `@unboxed`. O(1).
+    pub fn is_foreign_untagged(&self, owner: u32) -> bool {
+        let run = self.known_members(owner);
+        if run.row == NONE {
+            return false;
+        }
+        let row = self.annot.st.foreign.rows[run.row as usize];
+        let segment = &*self.annot.scopes.units[row.unit as usize].segment;
+        segment.type_declarations[row.declaration as usize].flags & DECL_UNBOXED != 0
     }
 
     /// The member of type `owner` at `position`, its row filled. O(1); the
@@ -415,6 +436,11 @@ impl<'a> Walker<'a> {
     /// not. O(1).
     pub fn arity(&mut self, owner: u32, position: u32) -> u32 {
         let run = self.members_of(owner);
+        self.arity_in(run, position)
+    }
+
+    /// [`Walker::arity`] of a member of `run`. O(1).
+    pub fn arity_in(&self, run: Run, position: u32) -> u32 {
         let member = self.decls.members[(run.first + position) as usize];
         if member.name.0 != NONE {
             return member.flags >> MEMBER_ARGS_SHIFT;

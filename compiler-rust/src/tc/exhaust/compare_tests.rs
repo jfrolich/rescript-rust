@@ -2,13 +2,19 @@
 //! `typecore::exhaust_shadow` fills from its typed patterns, and against
 //! OCaml.
 
+use super::check::{Found, OnSet};
 use super::generate;
 use crate::cmi::persistent_env::{InMemoryModuleInfo, ModuleRegistry};
 use crate::driver::{
     CompilerOptions, compile_source_in_process, typecheck_interface_source_in_process,
 };
+use crate::parse_arena::LocIdx;
+use crate::source_text::latin1_bytes_to_string;
 use crate::tc::corpus_tests::{Unit, in_order, repository, units_below};
-use crate::types::typecore::exhaust_shadow::{self as shadow, Counts};
+use crate::tc::decl::NOT_LOCAL;
+use crate::tc::decl_oracle::{Library, NewSide, parsed, unit_of};
+use crate::tc::scope::{Warning, WarningKind};
+use crate::types::typecore::exhaust_shadow::{self as shadow, Counts, Says};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -171,9 +177,7 @@ fn corpora() {
 fn generated(seeds: std::ops::Range<u64>) -> BTreeMap<String, Unit> {
     // As a file is read: a character a byte.
     let unit = |text: String| Unit {
-        implementation: Some(crate::source_text::latin1_bytes_to_string(
-            text.into_bytes(),
-        )),
+        implementation: Some(latin1_bytes_to_string(text.into_bytes())),
         interface: None,
     };
     let mut units: BTreeMap<String, Unit> = seeds
@@ -360,6 +364,148 @@ let h = (value: (option<t>, float)) =>
     assert!(!text.contains("always matched as Ua"), "{text}");
     assert!(text.contains("| (Some(Ans(true)), 0.)"), "{text}");
     assert_same("once", &shadow::take());
+}
+
+/// The walk of the new checker over generated units: the warnings of its matches
+/// are today's, in order.
+#[test]
+fn matches_of_the_walk_have_todays_warnings() {
+    with_stack(walked);
+}
+
+fn walked() {
+    let mut registry = registry_of_runtime();
+    let mut side = NewSide::new();
+    let mut seen = BTreeMap::new();
+    for seed in 0..150 {
+        let text = latin1_bytes_to_string(generate::plain_unit(seed, 8).into_bytes());
+        for (warning, count) in same_by_walk(&mut registry, &mut side, &format!("P{seed}"), &text) {
+            *seen.entry(warning).or_insert(0) += count;
+        }
+    }
+    println!("walked: {seen:?}");
+    for warning in ["4", "8", "11", "12", "25", "57"] {
+        assert!(seen.contains_key(warning), "no warning {warning}");
+    }
+}
+
+/// How often each warning is in `text`, a unit that both checkers accept with
+/// the same warnings of its matches, in the same order.
+fn same_by_walk(
+    registry: &mut ModuleRegistry,
+    side: &mut NewSide,
+    name: &str,
+    text: &str,
+) -> BTreeMap<&'static str, u32> {
+    let unit = Unit {
+        implementation: Some(text.to_string()),
+        interface: None,
+    };
+    let units = BTreeMap::from([(name.to_string(), unit)]);
+    assert_eq!(refused(&compile(registry, &units, &options())), [""; 0]);
+    let counts = shadow::take();
+    let walked = of_the_walk(side, text);
+    let differs = walked
+        .iter()
+        .zip(&counts.said)
+        .find(|(new, old)| new != old);
+    assert_eq!(differs, None, "{name}\n{text}");
+    assert_eq!(walked.len(), counts.said.len(), "{name}\n{text}");
+    counts.warnings
+}
+
+/// Which variables a guard uses (`all_rhs_idents`,
+/// compiler/ml/parmatch.ml:2835), and whose constructors are one: programs of
+/// the walk with the number of their warnings 57, 8 and 4.
+#[test]
+fn programs_of_the_walk_have_todays_warnings() {
+    with_stack(programs);
+}
+
+fn programs() {
+    const TYPES: &str = "type t = A(int, int) | B\nlet k = _ => true\n";
+    // A re-export in the unit itself is not checked yet.
+    let library = Library::new(&[(
+        "Lib",
+        "type t = A(int, int) | B\ntype u = t = A(int, int) | B\ntype p = t = private A(int, int) | B",
+    )]);
+    let mut side = library.worker();
+    let mut registry = library.registry;
+    let ambiguous = "A(z, 1) | A(1, z)";
+    for (at, (text, [ambiguities, partials, fragile])) in [
+        (format!("let f = x => switch x {{ | {ambiguous} if k(z) => 0 | _ => 1 }}"), [1, 0, 1]),
+        // Used after the guard only.
+        (format!("let f = x => switch x {{ | {ambiguous} if k(1) => z | _ => 1 }}"), [0, 0, 1]),
+        // A function and a match inside the guard, whose own guard uses it.
+        (format!("let f = x => switch x {{ | {ambiguous} if k(y => k(z)) => 0 | _ => 1 }}"), [1, 0, 1]),
+        (
+            format!("let f = x => switch x {{ | {ambiguous} if (switch x {{ | B if k(z) => true | _ => false }}) => 0 | _ => 1 }}"),
+            [1, 0, 2],
+        ),
+        // Another variable of the name.
+        (format!("let f = x => switch x {{ | {ambiguous} if k(z => z) => 0 | _ => 1 }}"), [0, 0, 1]),
+        // An alias, and a variable beside the ambiguous one.
+        (
+            "let f = x => switch x { | A(1 as z, 1) | A(1, _ as z) if k(z) => 0 | _ => 1 }".to_string(),
+            [1, 0, 1],
+        ),
+        (
+            "let f = x => switch x { | (A(z, 1) | A(1, z), y) if k(y) => 0 | _ => 1 }".to_string(),
+            [0, 0, 1],
+        ),
+        // The constructors of a re-export are those of the type, a private one's its own:
+        // the name in warning 4, and one column of both.
+        ("type i = {l: Lib.u, m: Lib.t, p: Lib.p}\nlet f = i => switch (i.l, i.m) { | (A(_), B) => 0 | (B, A(_)) => 1 }".to_string(), [0, 1, 0]),
+        ("type i = {l: Lib.u, m: Lib.t, p: Lib.p}\nlet f = i => switch [i.l, i.m] { | [A(_)] => 0 | [B] => 1 | _ => 2 }".to_string(), [0, 0, 1]),
+        ("type i = {l: Lib.u, m: Lib.t, p: Lib.p}\nlet f = i => switch i.l { | A(_) => 0 | _ => 1 }".to_string(), [0, 0, 1]),
+        ("type i = {l: Lib.u, m: Lib.t, p: Lib.p}\nlet f = i => switch i.p { | A(_) => 0 | _ => 1 }".to_string(), [0, 0, 1]),
+        ("type i = {l: Lib.u, m: Lib.t, p: Lib.p}\nlet f = i => switch i.p { | A(_) => 0 }".to_string(), [0, 1, 0]),
+        // The pattern of an optional field is `Some` of it when a counterexample is
+        // typed again (compiler/ml/typecore.ml:1714-1723).
+        ("type r = {a: bool, b: option<int>, c?: t}\nlet f = x => switch x { | {a: false} => 0 | {b: Some(_)} => 1 }".to_string(), [0, 1, 0]),
+        ("type r = {a: bool, b: option<int>, c?: t}\nlet f = x => switch x { | {a: false, c: _} => 0 | {b: Some(_), c: B} => 1 }".to_string(), [0, 1, 0]),
+        // A `let` and a parameter.
+        ("let f = x => { let A(y, _) = x\n y }".to_string(), [0, 1, 0]),
+        ("let f = (A(y, _)) => y".to_string(), [0, 1, 0]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let text = format!("{TYPES}{text}\n");
+        let counts = same_by_walk(&mut registry, &mut side, &format!("G{at}"), &text);
+        let count = |warning| counts.get(warning).copied().unwrap_or(0);
+        assert_eq!([count("57"), count("8"), count("4")], [ambiguities, partials, fragile], "{text}");
+    }
+}
+
+/// The warnings of the matches of `text`, in order.
+fn of_the_walk(side: &mut NewSide, text: &str) -> Vec<(LocIdx, Says)> {
+    let (arena, structure) = parsed(text);
+    let unit = unit_of(&arena, &structure);
+    side.worker.w.match_warnings = OnSet(u8::MAX);
+    let walked = side.worker.walk(&unit, &mut side.units);
+    assert_eq!(walked, Ok(()), "{text}");
+    let worker = &side.worker;
+    let says = |warning: &Warning| {
+        let says = match &worker.w.found[warning.a as usize] {
+            Found::Fragile(owner) if worker.decls.row_of(*owner).kind == NOT_LOCAL => {
+                Says::Fragile(side.foreign_path(*owner))
+            }
+            Found::Fragile(owner) => {
+                let name = worker.decls.row_of(*owner).name;
+                Says::Fragile(worker.scopes.names.text(name).to_string())
+            }
+            other => Says::Of(other.clone()),
+        };
+        (LocIdx(warning.loc), says)
+    };
+    let warnings = worker.scopes.warnings.iter();
+    let said = warnings
+        .filter(|warning| warning.kind == WarningKind::Match)
+        .map(says)
+        .collect();
+    side.worker.reset();
+    said
 }
 
 /// Leave the generated units and their warnings in the directory

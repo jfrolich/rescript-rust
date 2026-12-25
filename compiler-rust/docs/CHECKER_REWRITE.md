@@ -14874,7 +14874,7 @@ its families to those above it. Whole units, and their share of the lines:
     Nothing is published before the end, so it costs the work done till
     then, for units of today's road only. `Declined::Expression` is split:
     `Match`, `Constructor`, `RecordExpression`, `Collection` (R5b-2), `Labels`, `Jsx`
-    (R5b-3), `Exhaustiveness` (R5b-4), `Template`, `Dict`, `Async`, `Loop`,
+    (R5b-3), `Template`, `Dict`, `Async`, `Loop`,
     `Raw`, `Try` (R5b-6), `VariantExpression`, `ObjectExpression`, `Coercion`
     (R6b), `Newtype` (R6c), `Pack` (R6d). `Expression` and `ForeignValue` are what is
     left of R5b-1. A slice deletes its own; R5b-2 and R5b-3 add one for a GADT
@@ -15174,6 +15174,21 @@ in a column, 100 a case for its chains.
 **Waits for.** The untagged variants (2223-2405, 2519) need the runtime
 literal of a constructor: the rules are built and tested here with today's
 answers; real units decline such a type until R6e. Tags: R6b. Exceptions: R5b-6.
+
+**In the walk** (`exhaust/host.rs`). `check_partial` runs at the match, `check_unused` there
+or at the end of the unit (`check_delayed`), after the errors of its signature
+(compiler/ml/typemod.ml:1860-1866).
+- A warning is one row of `Scopes::warnings`, `WarningKind::Match`, and its text a row of
+  `WalkState::found`. Its place among other warnings is that of the row.
+- Which are on is `WalkState::match_warnings`, for the unit: 4 is off as in OCaml
+  and is not looked for then. A set of its own for a subtree is R5b-5's, with the
+  attributes. Whether `let?` may be used is `WalkState::let_unwrap`, for the hint of a `let`.
+- The unused binders and opens between the delayed matches are not told yet: what a unit
+  exports is not marked as used (R6f).
+- *Whose constructor*: the end of the re-exports of the member's type, but not through a private
+  one (`expand_head`). That is what warning 4 names, and what makes two columns' heads equal.
+- The pattern of an optional field is `Some` of it when a counterexample is typed again
+  (`process_optional_label`, compiler/ml/typecore.ml:1714), which the message shows.
 
 #### R5b-2 as designed: patterns, `switch`, constructors, records, tuples, arrays
 

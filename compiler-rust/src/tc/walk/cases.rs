@@ -261,10 +261,6 @@ impl<'a> Walker<'a> {
         delayed: bool,
         warnings: u32,
     ) -> Result<Partial, Stop> {
-        #[cfg(test)]
-        if self.w.assume_total {
-            return Ok(Partial::Total);
-        }
         self.annot.c.g.begin_def();
         let ty = self.kept_type(ty);
         let loc = self.location(node);

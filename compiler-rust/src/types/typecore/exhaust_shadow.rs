@@ -24,6 +24,8 @@ pub(crate) struct Counts {
     pub closed: u32,
     pub warnings: BTreeMap<&'static str, u32>,
     pub different: Vec<String>,
+    /// The warnings of today's checker, in order.
+    pub said: Vec<(LocIdx, Says)>,
 }
 
 thread_local! {
@@ -66,6 +68,13 @@ pub(super) fn record(loc: LocIdx, warning: &ParmatchWarning) {
     }
 }
 
+/// A warning, with the name of the type of warning 4.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Says {
+    Fragile(String),
+    Of(Found),
+}
+
 struct Owner {
     path: Path,
     /// By position.
@@ -89,7 +98,7 @@ pub(super) struct Shadow<'t, 'c> {
     texts: Vec<String>,
     binders: Vec<Ident>,
     absent: Vec<bool>,
-    found: Vec<(LocIdx, Found)>,
+    found: Vec<(LocIdx, Says)>,
     closed: u32,
     /// The pattern is one `partial_pred` typed: its types are undone.
     again: bool,
@@ -572,7 +581,7 @@ impl Host for Shadow<'_, '_> {
     fn is_ghost(&self, loc: u32) -> bool {
         self.tctx.arena.loc_ghost(LocIdx(loc))
     }
-    fn constructor(&self, member: u32) -> (u32, u32) {
+    fn constructor(&mut self, member: u32) -> (u32, u32) {
         let (_, owner, position) = self.constructors[member as usize];
         (owner, position)
     }
@@ -688,9 +697,6 @@ impl Host for Shadow<'_, '_> {
     fn bool_owner(&self) -> u32 {
         0
     }
-    fn type_name(&self, owner: u32) -> String {
-        self.owners[owner as usize].path.name()
-    }
     fn is_extendable(&self, owner: u32) -> bool {
         extendable_fragile_match_path(&self.owners[owner as usize].path)
     }
@@ -707,7 +713,11 @@ impl Host for Shadow<'_, '_> {
         })
     }
     fn warn(&mut self, loc: u32, found: Found) {
-        self.found.push((LocIdx(loc), found));
+        let says = match found {
+            Found::Fragile(owner) => Says::Fragile(self.owners[owner as usize].path.name()),
+            other => Says::Of(other),
+        };
+        self.found.push((LocIdx(loc), says));
     }
     fn possible(
         &mut self,
@@ -753,22 +763,26 @@ impl Host for Shadow<'_, '_> {
 }
 
 /// What today's check gave, in the new one's words.
-fn today() -> Vec<(LocIdx, Found)> {
-    let new = |warning| match warning {
-        ParmatchWarning::AllClausesGuarded => Found::AllGuarded,
-        ParmatchWarning::PartialMatch(text) => Found::Partial(text),
-        ParmatchWarning::FragileMatch(name) => Found::Fragile(name),
-        ParmatchWarning::UnusedMatch(why) => Found::UnusedMatch(why),
-        ParmatchWarning::UnusedPat(why) => Found::UnusedPattern(why),
-        ParmatchWarning::UnreachableCase => Found::Unreachable,
-        ParmatchWarning::AmbiguousPattern(names) => Found::Ambiguous(names),
+fn today() -> Vec<(LocIdx, Says)> {
+    let new = |warning| {
+        Says::Of(match warning {
+            ParmatchWarning::AllClausesGuarded => Found::AllGuarded,
+            ParmatchWarning::PartialMatch(text) => Found::Partial(text),
+            ParmatchWarning::FragileMatch(name) => return Says::Fragile(name),
+            ParmatchWarning::UnusedMatch(why) => Found::UnusedMatch(why),
+            ParmatchWarning::UnusedPat(why) => Found::UnusedPattern(why),
+            ParmatchWarning::UnreachableCase => Found::Unreachable,
+            ParmatchWarning::AmbiguousPattern(names) => Found::Ambiguous(names),
+        })
     };
-    TODAY.with_borrow_mut(|today| {
+    let said: Vec<_> = TODAY.with_borrow_mut(|today| {
         today
             .drain(..)
             .map(|(loc, warning)| (loc, new(warning)))
             .collect()
-    })
+    });
+    COUNTS.with_borrow_mut(|counts| counts.said.extend(said.iter().cloned()));
+    said
 }
 
 fn compare<T: PartialEq + std::fmt::Debug>(what: &str, new: T, old: T) {
@@ -778,17 +792,17 @@ fn compare<T: PartialEq + std::fmt::Debug>(what: &str, new: T, old: T) {
     }
 }
 
-fn count(found: &[(LocIdx, Found)]) {
+fn count(found: &[(LocIdx, Says)]) {
     COUNTS.with_borrow_mut(|counts| {
         for (_, found) in found {
             let name = match found {
-                Found::Fragile(_) => "4",
-                Found::Partial(_) => "8",
-                Found::UnusedMatch(_) => "11",
-                Found::UnusedPattern(_) => "12",
-                Found::AllGuarded => "25",
-                Found::Unreachable => "56",
-                Found::Ambiguous(_) => "57",
+                Says::Fragile(_) | Says::Of(Found::Fragile(_)) => "4",
+                Says::Of(Found::Partial(_)) => "8",
+                Says::Of(Found::UnusedMatch(_)) => "11",
+                Says::Of(Found::UnusedPattern(_)) => "12",
+                Says::Of(Found::AllGuarded) => "25",
+                Says::Of(Found::Unreachable) => "56",
+                Says::Of(Found::Ambiguous(_)) => "57",
             };
             *counts.warnings.entry(name).or_default() += 1;
         }
@@ -804,7 +818,7 @@ pub(super) fn partial(
     expected: TypeExprRef,
     loc: LocIdx,
     cases: &[PatCase],
-) -> Option<(NewPartial, Vec<(LocIdx, Found)>)> {
+) -> Option<(NewPartial, Vec<(LocIdx, Says)>)> {
     if !is_on() {
         return None;
     }
@@ -819,7 +833,7 @@ pub(super) fn partial(
 }
 
 pub(super) fn after_partial(
-    new: Option<(NewPartial, Vec<(LocIdx, Found)>)>,
+    new: Option<(NewPartial, Vec<(LocIdx, Says)>)>,
     cases: usize,
     today_says: &Partiality,
 ) {
@@ -844,7 +858,7 @@ pub(super) fn unused(
     expected: TypeExprRef,
     cases: &[UnusedCheckCase],
     ambiguous: bool,
-) -> Option<Vec<(LocIdx, Found)>> {
+) -> Option<Vec<(LocIdx, Says)>> {
     if !is_on() {
         return None;
     }
@@ -874,7 +888,7 @@ pub(super) fn unused(
     Some(found)
 }
 
-pub(super) fn after_unused(new: Option<Vec<(LocIdx, Found)>>) {
+pub(super) fn after_unused(new: Option<Vec<(LocIdx, Says)>>) {
     let Some(new) = new else { return };
     count(&new);
     COUNTS.with_borrow_mut(|counts| counts.unused += 1);

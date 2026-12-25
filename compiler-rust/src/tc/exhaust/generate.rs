@@ -135,6 +135,8 @@ struct Gen {
     names: u32,
     /// Inside a dict pattern, where a spread of a variant is refused.
     in_dict: bool,
+    /// Only what the walk of the new checker types.
+    plain: bool,
     /// The variables of the case being written.
     bound: Vec<String>,
 }
@@ -171,7 +173,18 @@ impl Gen {
     }
 
     fn list(&mut self, types: &[Type], depth: u32) -> Vec<String> {
-        types.iter().map(|ty| self.pattern(ty, depth + 1)).collect()
+        types
+            .iter()
+            .map(|ty| {
+                let part = self.pattern(ty, depth + 1);
+                // `...sub` in an array or a list would be the spread of one.
+                if part.starts_with("...") {
+                    format!("({part})")
+                } else {
+                    part
+                }
+            })
+            .collect()
     }
 
     /// A pattern of the type, that binds nothing but by an alias.
@@ -363,7 +376,10 @@ impl Gen {
                 let (name, types) = all[self.random.below(all.len())].clone();
                 let parts = self.list(&types, depth);
                 match name.strip_suffix('{') {
-                    Some(name) => format!("{name}({{x: {}, y: {}}})", parts[0], parts[1]),
+                    Some(name) if !self.plain => {
+                        format!("{name}({{x: {}, y: {}}})", parts[0], parts[1])
+                    }
+                    Some(name) => format!("{name}({}, {})", parts[0], parts[1]),
                     None if parts.is_empty() => name.to_string(),
                     None => format!("{name}({})", parts.join(", ")),
                 }
@@ -397,6 +413,7 @@ impl Gen {
             ),
             Type::Named("v" | "rv") => match self.random.below(2) {
                 0 => format!("C({name}, {})", self.pattern(&Type::String, 5)),
+                _ if self.plain => format!("E({}, {name})", self.head(&Type::Bool, 5)),
                 _ => format!("E({{x: {}, y: {name}}})", self.head(&Type::Bool, 5)),
             },
             Type::Tags(_) | Type::OpenTags => format!("#b({name})"),
@@ -439,15 +456,19 @@ impl Gen {
 
     fn switch(&mut self, at: usize) -> String {
         let ty = self.ty(0);
+        let ty = if self.plain { plain(ty) } else { ty };
         let count = 1 + self.random.below(7);
         let guarded = self.random.below(20) == 0;
         // A dict in the counterexample and a guard: warning 8 without a text.
         let dict = matches!(&ty, Type::Dict(_))
             || matches!(&ty, Type::Tuple(types) if matches!(types[0], Type::Dict(_)));
-        let mut out = format!(
-            "let f{at} = (value: {}) =>\n  switch value {{\n",
-            Self::text(&ty)
-        );
+        let text = Self::text(&ty);
+        let mut out = if self.plain {
+            // A constraint is not typed yet; a field's type is known too.
+            format!("type i{at} = {{v{at}: {text}}}\nlet f{at} = i =>\n  switch i.v{at} {{\n")
+        } else {
+            format!("let f{at} = (value: {text}) =>\n  switch value {{\n")
+        };
         for _ in 0..count {
             self.bound.clear();
             let ambiguous = (self.random.below(5) == 0).then(|| {
@@ -471,6 +492,8 @@ impl Gen {
             } else {
                 6
             }) {
+                0 if self.plain && variable => " if k(z)".to_string(),
+                0 if self.plain && !self.bound.is_empty() => format!(" if k({})", self.bound[0]),
                 0 if variable => " if z > 1".to_string(),
                 0 if !self.bound.is_empty() => format!(" if Obj.magic({})", self.bound[0]),
                 0 => " if g()".to_string(),
@@ -491,6 +514,7 @@ pub(super) fn unit(seed: u64, count: usize) -> String {
         random: Random::new(seed),
         names: 0,
         in_dict: false,
+        plain: false,
         bound: Vec::new(),
     };
     let types = if seed % 2 == 0 {
@@ -499,6 +523,56 @@ pub(super) fn unit(seed: u64, count: usize) -> String {
         TYPES
     };
     let mut out = format!("{types}@val external g: unit => bool = \"g\"\n");
+    for at in 0..count {
+        out += &generator.switch(at);
+    }
+    out
+}
+
+/// The types of [`plain_unit`].
+const PLAIN_TYPES: &str = r#"type v = A | B(bool) | C(int, string) | D | E(bool, int)
+type rec w = P(v) | Q | R(w2) and w2 = S | T(w)
+type rec many = M0 | M1 | M2 | M3 | M4(bool) | M5 | M6(many)
+type r = {a: bool, b: option<int>, c?: v, d?: option<bool>}
+type num = int
+type flag = bool
+type pair = (flag, v)
+let g = () => true
+let k = _ => true
+"#;
+
+/// The type without what the walk does not type yet: dicts, tags, and variants
+/// with a representation, a spread, an inline record or a type of their own a
+/// constructor.
+fn plain(ty: Type) -> Type {
+    match ty {
+        Type::Option(ty) => Type::Option(Box::new(plain(*ty))),
+        Type::List(ty) => Type::List(Box::new(plain(*ty))),
+        Type::Array(ty) | Type::Dict(ty) => Type::Array(Box::new(plain(*ty))),
+        Type::Tuple(types) => Type::Tuple(types.into_iter().map(plain).collect()),
+        Type::Tags(_) | Type::OpenTags => Type::Named("w"),
+        Type::Named("v" | "w" | "many" | "r" | "num" | "flag" | "pair") => ty,
+        Type::Named(_) => Type::Named("many"),
+        Type::Bool
+        | Type::Int
+        | Type::Char
+        | Type::String
+        | Type::Float
+        | Type::Bigint
+        | Type::Unit => ty,
+    }
+}
+
+/// Unit `seed` of `count` matches that the walk of the new checker types.
+pub(super) fn plain_unit(seed: u64, count: usize) -> String {
+    let mut generator = Gen {
+        random: Random::new(seed),
+        names: 0,
+        in_dict: false,
+        plain: true,
+        bound: Vec::new(),
+    };
+    let mut out = PLAIN_TYPES.to_string();
     for at in 0..count {
         out += &generator.switch(at);
     }

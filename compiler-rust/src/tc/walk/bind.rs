@@ -1,6 +1,6 @@
 //! `let` (CHECKER_REWRITE.md 10.22).
 
-use super::super::exhaust::{Case, check_partial};
+use super::super::exhaust::{Case, check_binding};
 use super::super::graph::{NONE, Ty};
 use super::super::pattern::is_var;
 use super::super::scope::BinderKind;
@@ -164,14 +164,10 @@ impl<'a> Walker<'a> {
         self.w.pats.rows[self.w.values[base + 2 + at] as usize].ty
     }
 
-    /// `check_partial` of each pattern that is no variable (5118-5137), at the
+    /// `check_binding` of each pattern that is no variable (5118-5137), at the
     /// pattern. O(1) for a variable, whose value matches.
     fn check_bindings(&mut self, base: usize, bindings: &[ValueBinding]) -> Result<(), Stop> {
         for (at, binding) in bindings.iter().enumerate() {
-            #[cfg(test)]
-            if self.w.assume_total {
-                return Ok(());
-            }
             if is_var(self.annot.arena, binding.pvb_pat) {
                 continue;
             }
@@ -184,7 +180,7 @@ impl<'a> Walker<'a> {
                 loc,
             });
             let ty = self.w.pats.rows[pat as usize].ty;
-            check_partial(self, ty, loc, first..first + 1)?;
+            check_binding(self, ty, loc, first)?;
         }
         Ok(())
     }
