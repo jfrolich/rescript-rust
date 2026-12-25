@@ -15164,6 +15164,27 @@ today's checker asks, never a copy of the rule.
 | `@react.component` on a binding | the JSX transform | kept beside the binding (`ast_jsx_component`): `Jsx`, R5b-3 |
 | a `let` whose pattern has a GADT constructor is a `switch` | typecore.ml:2675-2699, the checker's own | such a pattern declines, R6c, which adds the rule to `Walker::enter` |
 
+**Parameters with a label or a default** (typecore.ml:3888-4250), as built. A label is
+a name beside the parameter's type, and the type of an optional parameter is an
+`option` before its pattern is typed. An expected arrow with the same labels is taken as
+it is; with another label it is `Abstract_wrong_label`. A default is
+
+```rescript
+let pattern = switch opt { | Some(sth) => sth | None => default }
+```
+
+in OCaml, one `let` around the rest of the function for each. No node of it is made
+here: that `switch` cannot fail, and nobody can name `opt` or `sth`. What is left of it:
+
+- the levels of the `let`, so the pattern of a default is generalized as that of a
+  `let` is, and an expansive default is not;
+- the part of the `option` is unified with the pattern's type at the default, and
+  a clash is there;
+- a default sees the parameters before it only;
+- a pattern that can fail is checked as that of a `let`, before the parameters after it;
+- its variables warn as those of a parameter do (27), not as those of a `let` (26);
+- in `Rec_check` a use in a default is one inside the function.
+
 **Three lowerings that no test needs.** Each was left out alone, and all three at once,
 and nothing failed: a program that shows one is not known, and that there is none is
 not proved. A slice that builds a construct which hands an expected type on, or binds a

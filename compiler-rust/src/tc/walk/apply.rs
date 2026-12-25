@@ -380,7 +380,7 @@ impl<'a> Walker<'a> {
     /// with `?`. A parameter has another type only when a call `f(~a=?x)` of an
     /// unknown function made it and nothing has said more: OCaml stops with an
     /// assertion there, and here it is a clash at the argument. A head expansion.
-    fn option_part(&mut self, argument: ExprIdx, ty: Ty) -> Result<Ty, Stop> {
+    pub(super) fn option_part(&mut self, argument: ExprIdx, ty: Ty) -> Result<Ty, Stop> {
         let head = self.annot.c.expand_head(ty, ExpandMode::Safe);
         let head = self.annot.c.g.nodes[head.unwrap_or(ty).0 as usize];
         if head.tag() == CONSTR && head.a == OPTION {

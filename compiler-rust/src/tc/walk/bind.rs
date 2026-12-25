@@ -77,7 +77,7 @@ impl<'a> Walker<'a> {
         if recursive {
             self.end_group(variables, bindings[0].pvb_pat);
         }
-        self.check_bindings(base, bindings)?;
+        self.check_bindings(base, bindings.len())?;
         let flags = self.close_bindings(base, bindings.len());
         self.w.values.truncate(base);
         self.w.values.push(flags);
@@ -122,7 +122,7 @@ impl<'a> Walker<'a> {
         if recursive_item {
             self.end_group(variables, bindings[0].pvb_pat);
         }
-        self.check_bindings(base, bindings)?;
+        self.check_bindings(base, bindings.len())?;
         let flags = self.close_bindings(base, bindings.len());
         self.w.values.truncate(base);
         // Every variable was generalized but those `generalize_expansive`
@@ -247,10 +247,22 @@ impl<'a> Walker<'a> {
         self.instance_poly(true, poly)
     }
 
+    /// The end of the one binding whose slots start at `base` and whose body is
+    /// `body`, already unified with its pattern. [`Walker::check_bindings`] and
+    /// [`Walker::close_bindings`].
+    pub(super) fn close_binding(&mut self, base: usize, body: Typed) -> Result<(), Stop> {
+        if body.flags & NONEXPANSIVE == 0 {
+            self.w.values[base + 2] |= EXPANSIVE;
+        }
+        self.check_bindings(base, 1)?;
+        self.close_bindings(base, 1);
+        Ok(())
+    }
+
     /// `check_binding` of each pattern that is no variable (5118-5137), at the
     /// pattern. O(1) for a variable, whose value matches.
-    fn check_bindings(&mut self, base: usize, bindings: &[ValueBinding]) -> Result<(), Stop> {
-        for at in 0..bindings.len() {
+    fn check_bindings(&mut self, base: usize, count: usize) -> Result<(), Stop> {
+        for at in 0..count {
             let pat = self.w.values[base + 2 + at] & !EXPANSIVE;
             if self.matches_all(pat) {
                 continue;
