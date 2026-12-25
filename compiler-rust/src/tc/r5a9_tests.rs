@@ -4,6 +4,7 @@
 //! places (`exact_signature`). A second unit then reads it as it reads today's.
 
 use super::canonical::exact_signature;
+use super::decl::PREDEFINED;
 use super::decl_oracle::{
     Group, Library, NewSide, Published, Rng, Verdict, generate, generate_abbreviations,
     generate_mutual, generate_mutual_variants, generate_optional, generate_records, generate_ring,
@@ -578,6 +579,39 @@ fn a_published_unit_is_read_as_todays() {
     }
     println!("{read} units read");
     assert!(read >= 200, "{read}");
+}
+
+/// A type of the unit that has the name of a predefined one stays the unit's: in
+/// its text, and for a second unit, where it is not the predefined one.
+#[test]
+fn an_own_type_is_not_the_predefined_one_of_its_name() {
+    for name in PREDEFINED.map(|declared| declared.name) {
+        let text = format!(
+            "type {name}<'a> = Own('a)\ntype u<'b> = {name}<'b>\ntype r<'b> = {{f: {name}<'b>}}\n\
+             let f = (x: {name}<_>) => x"
+        );
+        let library = Library::new(&[("Dep", &text)]);
+        let segment = published(&mut NewSide::new(), &text).expect(&text);
+        let today = todays_answer(&ModuleRegistry::new(), &text).expect(&text);
+        assert_same_text(&text, &today, &segment);
+
+        let mut old = library.worker();
+        let mut new = NewSide::new();
+        new.units.list = vec![("Dep".to_string(), Arc::new(segment))];
+        for (reader, accepted) in [
+            (format!("let g = (x: Dep.u<'a>): Dep.{name}<'a> => x"), true),
+            ("let g = (x: Dep.r<'a>): Dep.u<'a> => x.f".to_string(), true),
+            ("let g = (x: 'a): Dep.u<'a> => Dep.f(Dep.Own(x))".to_string(), true),
+            ("type t = Dep.u<string>\nlet g = (x: t): array<string> => x".to_string(), false),
+            ("type t = Dep.u<string>\nlet g = (x: t): list<string> => x".to_string(), false),
+            ("type t = Dep.u<string>\nlet g = (x: t): dict<string> => x".to_string(), false),
+        ] {
+            let answers = [old.judge(&reader), new.judge(&reader)];
+            assert_eq!(answers[0], answers[1], "{text}\n{reader}");
+            let is_accepted = matches!(answers[0], Verdict::Accepted(_));
+            assert_eq!(is_accepted, accepted, "{text}\n{reader}");
+        }
+    }
 }
 
 /// Publishing leaves the worker as it was, and a unit published after a
