@@ -442,6 +442,10 @@ fn exceptions_are_accepted() {
     let mut side = NewSide::new();
     for text in [
         "exception E\nlet a = E",
+        // The type variables named before an exception are forgotten
+        // (compiler/ml/typedecl.ml:1899): `('a, 'b) => ('a, 'b)`.
+        "let f = (x: 'a, y) => { exception E; let z: 'a = y; (x, z) }",
+        "let f = (x: 'a, y) => { exception E = Not_found; let z: 'a = y; (x, z) }",
         "exception E(int)\nlet a = E(1)",
         "exception E(int, string)\nlet a = E(1, \"\")\nlet f = x => switch x { | E(i, s) => (i, s) | _ => (0, \"\") }",
         "exception E((int, string))\nlet a = E(1, \"\")\nlet f = x => switch x { | E(i, s) => (i, s) | _ => (0, \"\") }",
@@ -582,6 +586,7 @@ fn the_errors_of_exceptions_have_ocamls_place() {
         "exception E('a)",
         "exception E(_)",
         "let f = x => { exception E('a); x }",
+        "let f = (x: 'a) => { exception E('a); x }",
         "exception E(array<int, int>)",
     ] {
         assert_eq!(new_values(&mut side, text, WAYS[0]), Verdict::Rejected);

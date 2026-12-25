@@ -4,6 +4,7 @@
 //! `corpus_tests`), which check through the same function.
 
 use super::decl_oracle::{Library, NewSide, Published, Verdict, parsed, unit_of};
+use super::scope::{ARMED_MATCH, ARMED_OPEN, BinderKind};
 use super::steps;
 use super::unit::{Group, Items, Opens, Unit, Worker, scan_unit};
 use super::{Declined, Stop};
@@ -227,6 +228,25 @@ fn every_kind_of_item_has_its_answer() {
             };
             assert_eq!(result, expected, "{text}");
         }
+    }
+}
+
+/// Warning 38 asks about an exception of an implementation, not of an interface
+/// (compiler/ml/env.ml:1853-1869). Wrong body: both.
+#[test]
+fn an_exception_of_an_interface_is_not_asked_about() {
+    let mut worker = Worker::new();
+    for (interface, expected) in [(false, 1), (true, 0)] {
+        let (arena, file) = File::parse("exception E", interface);
+        let answer = worker.walk(&file.unit(&arena), &mut Published::default());
+        assert_eq!(answer, Ok(()));
+        let scopes = &worker.scopes;
+        let exceptions = scopes.armed.iter().filter(|&&entry| {
+            entry & (ARMED_MATCH | ARMED_OPEN) == 0
+                && scopes.binders.kind[entry as usize] == BinderKind::Extension
+        });
+        assert_eq!(exceptions.count(), expected, "interface: {interface}");
+        worker.reset();
     }
 }
 
