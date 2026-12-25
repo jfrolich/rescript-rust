@@ -108,8 +108,7 @@ fn compare_oracle(mut arena: LamArena, root: Lam, resolver: Option<&crate::js_ir
             compiler.check_div_by_zero = checks;
             compiler.awaited_units = crate::lambda::lam_compile_main::awaited_units(&arena, root);
             let compiled = compiler.bir_lower_oracle(&mut arena, root, cx.cont, target);
-            let expected_error = compiler.take_diagnostic().map(|error| error.message);
-            assert_eq!(lowered.error.map(|(_, error)| error.message()), expected_error, "the first error, context {cx:?}");
+            assert_eq!(lowered.error, compiler.diagnostic, "the first error and its place, context {cx:?}");
             use crate::lambda::lam_compile::OutputFinished;
             let expected_finished = match compiled.finished {
                 OutputFinished::True => Finished::True,
@@ -3475,16 +3474,19 @@ fn the_first_error_is_the_legacy_one() {
     use crate::lambda::{ApInfo, LamLoc, SwitchDispatch, SwitchKey, lam_primitive::Primitive};
     // OCaml stops at the first error it compiles, so of two in one term the
     // order of lowering decides which is reported. `compare` compares the
-    // errors in every context.
-    fn import(a: &mut LamArena) -> Lam {
+    // errors and their places in every context.
+    let mut table = crate::lambda::LamLocTable::located(Default::default());
+    let mut place = |at| table.intern(crate::location::Location::new(Default::default(), at, at + 1));
+    let places = [place(1), place(3)];
+    let import = |a: &mut LamArena| {
         // No resolver finds the module.
         let source = crate::lambda::lam_primitive::ImportSource::ImportModule { module_: Ident::create_persistent("Other"), path: vec!["Inner".into(), "value".into()] };
-        a.prim_raw(Primitive::Pimport(Box::new(source)), &[], LamLoc::NONE)
-    }
-    fn has(a: &mut LamArena) -> Lam {
+        a.prim_raw(Primitive::Pimport(Box::new(source)), &[], places[0])
+    };
+    let has = |a: &mut LamArena| {
         let dict = a.var(Ident::new("dict", 30, IdentFlags::NONE));
-        a.prim_raw(Primitive::PdictHas, &[dict], LamLoc::NONE)
-    }
+        a.prim_raw(Primitive::PdictHas, &[dict], places[1])
+    };
     let id = |name: &str, stamp| Ident::new(name, stamp, IdentFlags::NONE);
     type Form<'a> = dyn Fn(&mut LamArena, Lam, Lam) -> Lam + 'a;
     let forms: &[(&str, &Form<'_>)] = &[

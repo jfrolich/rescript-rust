@@ -8,7 +8,7 @@
 //! is refused already, and never for an accepted one.
 
 use super::decl::{DeclError, DeclErrorKind, Decls, own_type};
-use super::decl_constraints::is_polymorphic;
+use super::decl_constraints::binds_variables;
 use super::expand::{ABBREV, PRIVATE};
 use super::graph::{CONSTR, NONE, Node, Ty, VAR};
 use super::walk::typetexp::Annot;
@@ -94,7 +94,7 @@ impl Decls {
                 continue;
             }
             let node = annot.c.g.nodes[ty.0 as usize];
-            if is_polymorphic(annot.c, node) {
+            if binds_variables(annot.c, node) {
                 let body = annot.c.instance_poly(false, false, ty, &mut Vec::new());
                 work.push((body, within));
                 continue;

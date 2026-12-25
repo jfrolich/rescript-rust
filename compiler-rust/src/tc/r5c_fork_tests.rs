@@ -11,7 +11,9 @@ use super::decl_oracle::{
 };
 use super::report_tests::{OLD, PROGRAMS, RAISED};
 use super::steps;
-use crate::cmi::persistent_env::ModuleRegistry;
+use crate::cmi::persistent_env::{
+    CmjPackageInfo, CmjPackageModuleSystem, InMemoryModuleInfo, ModuleRegistry,
+};
 use crate::cmi::portable_types::{
     HashGraph, PortableSignature, PortableTypeDesc, PortableTypeEntry, SignatureRefMap,
     remap_signature_refs, signature_fingerprint,
@@ -25,6 +27,7 @@ use crate::driver::{
 use crate::js_ir::ModuleFormat;
 use crate::types::VariantLayoutRef;
 use crate::types::context::TypeContext;
+use crate::types::thread_store::stores_made;
 use crate::types::type_expr::TypeExprRef;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -239,6 +242,37 @@ fn compile_as_todays(library: &Library, opens: &[&[&str]], texts: &[&str]) {
     assert!(count == 0, "{count} differ:\n{}", wrong.join("\n\n"));
 }
 
+/// What the typed tree has no form for yet: polymorphic variants, objects, coercions and
+/// `...t`, in an expression, a pattern, a declaration, or only in the type of a value of
+/// another unit. The new checker accepts each, and the unit goes by the old road.
+#[test]
+fn a_unit_with_a_row_goes_by_the_old_road() {
+    let library = Library::new(&[(
+        "Far",
+        "let tag = x => switch x { | #a(n) => n | #b => 1 }\nlet o = {\"x\": 1}\ntype t = [#a | #b]",
+    )]);
+    let texts = [
+        "let x = #a",
+        "let f = x => switch x { | #a(1) => 1 | _ => 2 }",
+        "let o = {\"x\": 1}\nlet y = o[\"x\"]",
+        "let f = (o: {@set \"x\": int}) => o[\"x\"] = 1",
+        "type t = [#a | #b(int)]",
+        "type t = private [> #a]",
+        "type t = {\"x\": int}\nexternal x: t = \"x\"",
+        "type t = int\nlet f = (x: t) => (x :> int)",
+        "type s = A | B\ntype t = | ...s | C\nlet f = (x: s) => switch x { | ...s => 1 }",
+        "type s = A | B\nlet f = (x: s) => switch x { | ...s as y => y }",
+        "let f = x => Far.tag(x)",
+        "let g = Far.tag",
+        "let y = Far.o",
+        "let f = (x: Far.t) => x",
+    ];
+    for text in texts {
+        let road = compared(&library.registry, &[], "-a", false, text);
+        assert!(road == Road::Old, "{text}");
+    }
+}
+
 /// Every class of declarations, as a unit and as an interface.
 #[test]
 fn a_unit_of_declarations_compiles_as_todays() {
@@ -419,6 +453,106 @@ fn a_written_unit_compiles_as_todays() {
         old_road.iter().all(|(_, text)| text.contains("= A")),
         "{old_road:#?}"
     );
+}
+
+/// A unit of the new road is read by the next one as the checker published it: nothing is
+/// converted (decision 163). One that reads it by the old road gets the same.
+#[test]
+fn a_unit_of_the_new_road_is_read_without_a_conversion() {
+    let texts = [
+        (
+            "First",
+            "type t<'a> = {x: 'a, y?: int}\ntype u = A | B(t<int>)\nlet v = {x: 1}\nlet f = (r, ~k=1) => (r.x, k)",
+        ),
+        (
+            "Second",
+            "type w = First.u\nlet a = First.f(First.v, ~k=2)\nlet b = First.B(First.v)\nlet c = {...First.v, x: a}",
+        ),
+        (
+            "Third",
+            "let g = (x: Second.w) => switch x { | A => Second.c.x | B({x}) => First.f({x: x}) }",
+        ),
+    ];
+    let mut fingerprints = Vec::new();
+    for roads in [[CheckerChoice::New; 3], [CheckerChoice::Old; 3], {
+        use CheckerChoice::{New, Old};
+        [New, Old, New]
+    }] {
+        let mut registry = ModuleRegistry::new();
+        let mut units = Vec::new();
+        for ((name, text), road) in texts.iter().zip(roads) {
+            let file = format!("{name}.res");
+            let mut options = options(road, &[], "-a");
+            // Without a package for both, an import is an error; without the file, no import
+            // is written.
+            options.package_name = Some("chain".to_string());
+            options.source_filename = Some(file.clone());
+            options.output_module_format = Some(ModuleFormat::EsModule);
+            let _ = compiled();
+            let done =
+                compile_source_in_process(text, &file, name, &options, &registry, false, None);
+            let done = done.unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(compiled(), road == CheckerChoice::New, "{name}");
+            let unit = done.pers_struct.expect("published");
+            let output = CmjPackageInfo {
+                module_system: CmjPackageModuleSystem::EsModule,
+                path: ".".to_string(),
+                suffix: ".mjs".to_string(),
+            };
+            let info = InMemoryModuleInfo::new(file.into(), true, Default::default(), false)
+                .with_package("chain".to_string(), "".into(), None)
+                .with_package_outputs(vec![output]);
+            registry.register_module_arc(name, unit.clone(), info);
+            units.push((unit, done.js_output));
+        }
+        let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
+        for ((unit, _), road) in units.iter().zip(roads) {
+            if road == CheckerChoice::New {
+                assert_eq!(
+                    ctx.world().conversion_counts(unit)[0],
+                    0,
+                    "{}",
+                    unit.ps_name
+                );
+            }
+            // Held once: what a reader gets is the checker's.
+            let held = published_segment(unit, &ctx).unwrap();
+            assert!(Arc::ptr_eq(&held, &published_segment(unit, &ctx).unwrap()));
+        }
+        let of = |(unit, js): (Arc<_>, String)| {
+            let unit: Arc<crate::cmi::portable_types::PortablePersStruct> = unit;
+            (unit.fingerprint, js)
+        };
+        fingerprints.push(units.into_iter().map(of).collect::<Vec<_>>());
+    }
+    let imports = &fingerprints[1][2].1;
+    assert!(
+        imports.contains("import * as First from") && imports.contains("import * as Second from"),
+        "{imports}"
+    );
+    assert_eq!(fingerprints[0], fingerprints[1]);
+    assert_eq!(fingerprints[2], fingerprints[1]);
+}
+
+/// The context of the tree gets the store of the thread, with what the units before opened
+/// (decision 172): the bridge's own context, which read `Low`, is gone by then.
+#[test]
+fn the_tree_gets_the_store_of_the_thread() {
+    let library = Library::new(&[("Low", "type t = A")]);
+    let compile = |name: &str, checker| {
+        let options = options(checker, &["Low"], "-a");
+        let (text, file) = ("type u = {x: Low.t}", format!("{name}.res"));
+        let _ = compiled();
+        compile_source_in_process(text, &file, name, &options, &library.registry, false, None)
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(compiled(), checker == CheckerChoice::New, "{name}");
+    };
+    compile("First", CheckerChoice::New);
+    let made = stores_made();
+    compile("Second", CheckerChoice::New);
+    compile("Third", CheckerChoice::Old);
+    compile("Fourth", CheckerChoice::New);
+    assert_eq!(stores_made(), made);
 }
 
 /// A unit with a warning is today's, and its text is printed once (decision 162).

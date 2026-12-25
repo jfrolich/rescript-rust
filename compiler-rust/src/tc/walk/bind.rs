@@ -9,6 +9,8 @@ use super::expr::UNIT;
 use super::{DeprecatedLet, ErrorKind, Flow, FrameKind, NONEXPANSIVE, START, Typed, Walk, Walker};
 use crate::parse_arena::ExprIdx;
 use crate::parser::ast::{Attributes, ExpressionDesc, RecFlag, ValueBinding};
+use smallvec::SmallVec;
+use std::ops::Range;
 
 /// The bit of a binding's slot: its body is expansive.
 const EXPANSIVE: u32 = 1 << 31;
@@ -223,6 +225,8 @@ impl<'a> Walker<'a> {
         let base = self.w.values.len();
         self.w.values.push(variables);
         self.w.values.push(self.w.pats.rows.len() as u32);
+        // The patterns that name tags, and theirs. Seldom more than one.
+        let mut named: SmallVec<[(u32, Range<u32>); 2]> = SmallVec::new();
         for (at, binding) in bindings.iter().enumerate() {
             #[cfg(test)]
             super::super::steps::tick();
@@ -240,7 +244,12 @@ impl<'a> Walker<'a> {
             };
             let again = recursive == RecFlag::Recursive && self.w.again_at != NONE;
             let before = if again { self.named_before(binding.pvb_pat) } else { None };
+            let tags = self.w.pats.tags.len() as u32;
             let pat = self.pattern(binding.pvb_pat, ty, BinderKind::Let)?;
+            let tags = tags..self.w.pats.tags.len() as u32;
+            if !tags.is_empty() {
+                named.push((pat, tags));
+            }
             self.named_again(before, pat);
             self.w.values.push(pat);
             if exported.is_none() {
@@ -262,6 +271,10 @@ impl<'a> Walker<'a> {
         }
         if recursive == RecFlag::Recursive {
             self.approximate_bodies(base, bindings)?;
+        }
+        // 4991-4998.
+        for (pat, tags) in named {
+            self.close_tags_of(pat, tags)?;
         }
         // 5000.
         let forced = self.annot.force();

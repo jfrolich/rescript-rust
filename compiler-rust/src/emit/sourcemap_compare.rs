@@ -25,7 +25,7 @@ pub(super) struct Mapped {
 
 /// The generated and the original position of each mapping, from zero, and
 /// the source.
-fn decode(map: &serde_json::Value) -> Vec<(usize, usize, usize, i64, i64)> {
+pub(super) fn decode(map: &serde_json::Value) -> Vec<(usize, usize, usize, i64, i64)> {
     const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let (mut out, mut source, mut line, mut column) = (Vec::new(), 0, 0, 0);
     for (generated, mappings) in map["mappings"].as_str().unwrap().split(';').enumerate() {
