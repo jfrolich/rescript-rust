@@ -489,6 +489,6 @@ pub(crate) fn generate(seed: u64) -> Case {
     }
     Case {
         items: tree(Sort::Part, "", "\n", "\n", 0, items),
-        opened: false,
+        opens: &[],
     }
 }

@@ -5,7 +5,7 @@ use super::matrix::{Node, RowIs, SOME_OTHER_TAG, Tag, Types};
 use super::print;
 use crate::parse_arena::{LocIdx, ParseArena};
 use crate::tc::decl::{MEMBER_OPTIONAL, predefined_index};
-use crate::tc::graph::{CONSTR, NONE, Ty};
+use crate::tc::graph::{NONE, Ty};
 use crate::tc::members::Run;
 use crate::tc::name_table::Name;
 use crate::tc::pattern::{Pats, PossibleMode};
@@ -43,12 +43,10 @@ impl<'w, 'a> Asked<'w, 'a> {
     }
 
     /// The type of a member that a pattern has, and the member's position in
-    /// it. O(1): the result of a member is its declaration's own node.
+    /// it. O(1).
     fn owner(&self, member: u32) -> (u32, u32) {
-        let result = self.walker.decls.members[member as usize].result;
-        let node = self.walker.annot.c.g.nodes[result.0 as usize];
-        debug_assert_eq!(node.tag(), CONSTR);
-        (node.a, member - self.run(node.a).first)
+        let walker = &*self.walker;
+        walker.decls.place_of(&walker.annot.c.g, member)
     }
 
     fn run(&self, owner: u32) -> Run {
@@ -107,10 +105,8 @@ impl Host for Asked<'_, '_> {
         loc == NONE || self.walker.annot.arena.loc_ghost(LocIdx(loc))
     }
     fn constructor(&mut self, member: u32) -> (u32, u32) {
-        let (owner, position) = self.owner(member);
-        let c = &mut *self.walker.annot.c;
         // `A` of `type a = b = A | B` is `b`'s, also when `a` is private.
-        let owner = c.types.end_of(&mut c.g, owner);
+        let (owner, position) = self.walker.identity(member);
         self.walker.members_of(owner);
         (owner, position)
     }

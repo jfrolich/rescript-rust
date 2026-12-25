@@ -1931,6 +1931,9 @@ other in the same build at every stage.
 | `New` | the new path; if it reports `Unsupported(reason)` for a module, the legacy path compiles that module |
 | `Check` | both paths compile every module the new path supports; outputs are compared; the legacy output is used; a difference is an error naming the module, the stage and the first differing line |
 
+`New` was built without the new path: it printed the legacy lowering's text,
+and so was removed. The slice that switches a stage over decides its form.
+
 The mode comes from the build configuration or the environment variable
 `RESCRIPT_BACKEND`; the default is `New` once a stage has switched over and
 `Legacy` before. The JS printer has the same switch during S1

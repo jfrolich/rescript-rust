@@ -882,7 +882,7 @@ pub(super) fn publish_unit(
         let (recursive, declarations) = match unit.items.item(unit.arena, at) {
             Item::Types(recursive, declarations) => (recursive, declarations),
             Item::Nothing | Item::Evaluated(..) => continue,
-            item @ (Item::Values(..) | Item::Declared(..)) => {
+            item @ (Item::Values(..) | Item::Declared(..) | Item::Derived(_)) => {
                 let end = values[next_value];
                 next_value += 1;
                 for place in bound..end {

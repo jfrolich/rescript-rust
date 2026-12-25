@@ -1211,7 +1211,7 @@ impl<'a> Walker<'a> {
         for at in 1..state {
             let slot = base + RECORD_FIELDS + 2 * at;
             let (this, before) = (self.w.values[slot], self.w.values[slot - 2]);
-            if (this ^ before) & !FIELD_OPTIONAL == 0 {
+            if self.label_position(this) == self.label_position(before) {
                 let member = this & !FIELD_OPTIONAL;
                 let first = self.first_label(fields);
                 return Err(self.refuse(ErrorKind::LabelMultiplyDefined, first, member));
@@ -1639,7 +1639,7 @@ impl<'a> Walker<'a> {
                 return Err(self.pattern_clash(loc));
             }
             let slot = first + 2 * field;
-            if field < len && self.w.pats.lists[slot] & !FIELD_OPTIONAL == member {
+            if field < len && self.label_position(self.w.pats.lists[slot]) == position {
                 field += 1;
                 if self.refinable(member) {
                     let part = Ty(self.w.values.pop().expect("a part"));

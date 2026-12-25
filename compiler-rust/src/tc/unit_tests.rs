@@ -8,7 +8,7 @@ use super::steps;
 use super::unit::{Group, Items, Opens, Unit, Worker, scan_unit};
 use super::{Declined, Stop};
 use crate::parse_arena::ParseArena;
-use crate::parser::ast::{SignatureItem, StructureItem, StructureItemDesc};
+use crate::parser::ast::{SignatureItem, StructureItem};
 use crate::parser::{Parser, module};
 
 /// What a snippet says of the unit it stands in, by the simple definition the
@@ -221,16 +221,6 @@ fn every_kind_of_item_has_its_answer() {
             assert_eq!(result, expected, "{text}");
         }
     }
-}
-
-/// A derived item has no syntax of its own: it is put into the tree.
-#[test]
-fn a_derived_item_declines() {
-    let (arena, mut structure) = parsed("type t = int\ntype u = int\nlet x = 1");
-    structure[1].pstr_desc =
-        StructureItemDesc::Pstr_derived(crate::binary_ast::derive::plan::DerivedIdx(0));
-    let result = answer(&mut Worker::new(), &unit_of(&arena, &structure));
-    assert_eq!(result, Err(Stop::Declined(Declined::DerivedItem)));
 }
 
 /// Inside a declaration the reason is the first in the text: what an
@@ -509,6 +499,7 @@ fn generated_files_stop_at_the_first_reason() {
                     (Some(_), _) => 0,
                     (None, Stop::Declined(_)) => 1,
                     (None, Stop::Error) => 2,
+                    (None, Stop::General) => unreachable!("no derived item"),
                 };
                 tally[row] += 1;
                 *reasons.entry(format!("{stop:?}")).or_insert(0u32) += 1;

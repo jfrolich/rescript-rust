@@ -1,0 +1,1 @@
+- Stop on a value of `RESCRIPT_BACKEND` other than `check`: `new` printed the text of the lowering in use.

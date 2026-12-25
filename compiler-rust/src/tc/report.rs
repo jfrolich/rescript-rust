@@ -349,11 +349,12 @@ impl Worker {
             LONG => pats.lists[fields - 1] as usize,
             len => len as usize,
         };
-        // In the order of the declaration, two words a field.
+        // In the order of the declaration, two words a field. Two fields can be
+        // written by two spellings of the type, whose rows are apart.
         let mut written = pats.lists[fields..fields + 2 * count]
             .iter()
             .step_by(2)
-            .map(|word| (word & !FIELD_OPTIONAL) - first)
+            .map(|word| self.decls.place_of(&self.c.g, word & !FIELD_OPTIONAL).1)
             .peekable();
         let len = match foreign {
             None => self.decls.row_of(owner).member_len,
