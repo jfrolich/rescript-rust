@@ -1,0 +1,11 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/illegal_letrec_record_spread.res[0m:[2m4:15-30[0m
+
+  2 [2m│[0m 
+  3 [2m│[0m let f = () => {
+  [1;31m4[0m [2m│[0m   let rec x = [1;31m{...x, other: 1}[0m
+  5 [2m│[0m   x.one()
+  6 [2m│[0m }
+
+  This kind of expression is not allowed as right-hand side of `let rec`
