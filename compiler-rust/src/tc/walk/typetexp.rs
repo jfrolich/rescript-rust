@@ -877,7 +877,8 @@ impl Annot<'_> {
     ///
     /// The parser writes nothing else there (264, `assert false`). A
     /// parameter whose attribute changes the warnings declines
-    /// (`WarningAttribute`, 266-270). The names a
+    /// (`WarningAttribute`, 266-270); only a ppx can write one, the grammar has
+    /// no attribute there. The names a
     /// declaration has are found by index: 1 step a parameter, whatever
     /// their number. (R5a-3)
     pub fn transl_type_param(&mut self, node: CoreTypeIdx) -> Result<Ty, Stop> {

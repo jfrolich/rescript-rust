@@ -1,4 +1,725 @@
-//! The walk of the new checker over a unit's parse tree (CHECKER_REWRITE.md,
-//! "R5a as designed"). R5a builds the annotations; R5b the expressions.
+//! The walk of the new checker over a unit's parse tree: the annotations
+//! ([`typetexp`], CHECKER_REWRITE.md, "R5a as designed") and the expressions
+//! (10.22).
+//!
+//! An expression is entered once and left once. A construct with children
+//! pushes a [`Frame`], asks for a child ([`Walker::child`], then
+//! [`Flow::Child`]) and is resumed with the child's answer. No function of the
+//! walk calls itself: how deep a program nests costs frames and no stack.
+//!
+//! A construct is two functions in the file of its family, `enter_x` and,
+//! when it has children, `resume_x`. The dispatch here has an arm for every
+//! kind of node; one that no slice has built declines with its family's reason.
 
+use super::decl::Decls;
+use super::exhaust::{Case, DelayedMatch};
+use super::graph::{GENERIC, NONE, Speculation, Ty};
+use super::name_table::Name;
+use super::pattern::Pats;
+use super::possible::Possible;
+use super::scope::Binder;
+use super::template::Template;
+use super::unify::GADT_MEMBER;
+use super::unit::changes_warnings;
+use super::{Declined, Stop};
+use crate::intern::StrIdx;
+use crate::parse_arena::{ExprIdx, PatIdx};
+use crate::parser::ast::{Attributes, ExpressionDesc, RecFlag};
+use rows::{ExprRow, Rows};
+use typetexp::Annot;
+
+mod apply;
+mod bind;
+mod cases;
+mod construct;
+mod expr;
+mod record;
+pub mod rows;
 pub mod typetexp;
+
+/// [`Walk::flags`]: `recarg = Allowed`: an inline record may stand here.
+pub const RECORD_ALLOWED: u32 = 1;
+/// [`Walk::flags`]: `recarg = Required`: an inline record must.
+pub const RECORD_REQUIRED: u32 = 2;
+/// [`Walk::flags`]: the node is called (`deprecated_context =
+/// FunctionCall`).
+pub const CALLEE: u32 = 4;
+/// [`Walk::flags`]: `match_context = Function`: a match that stands for a
+/// parameter.
+pub const FUNCTION_MATCH: u32 = 8;
+/// [`Walk::flags`]: a statement, whose value is dropped.
+pub const STATEMENT: u32 = 16;
+
+/// What a node is walked with: 16 bytes, by value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Walk {
+    /// The expected type, or `Ty(NONE)`: none is known (`type_exp`,
+    /// compiler/ml/typecore.ml:2569), and the answer is its type.
+    pub expected: Ty,
+    /// `type_argument`'s second type (4361-4364), unified with the answer, or
+    /// `Ty(NONE)`.
+    pub then: Ty,
+    /// [`RECORD_ALLOWED`] and those after it.
+    pub flags: u32,
+    /// Which warnings are on: 0 is the set the unit starts with. (R5b-5 has
+    /// the others)
+    pub warnings: u32,
+}
+
+impl Walk {
+    /// O(1): nothing is known of the type; the warnings are `self`'s.
+    #[inline]
+    pub fn infer(self) -> Walk {
+        self.expect(Ty(NONE))
+    }
+
+    /// O(1): the type is to be `ty`; the warnings are `self`'s.
+    #[inline]
+    pub fn expect(self, ty: Ty) -> Walk {
+        Walk {
+            expected: ty,
+            then: Ty(NONE),
+            flags: 0,
+            warnings: self.warnings,
+        }
+    }
+}
+
+/// How the walk of an item's expression starts.
+pub const START: Walk = Walk {
+    expected: Ty(NONE),
+    then: Ty(NONE),
+    flags: 0,
+    warnings: 0,
+};
+
+/// [`Typed::flags`]: `is_nonexpansive` (compiler/ml/typecore.ml:2036-2170).
+pub const NONEXPANSIVE: u32 = 1;
+
+/// The answer for a node: 8 bytes, by value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Typed {
+    pub ty: Ty,
+    /// [`NONEXPANSIVE`].
+    pub flags: u32,
+}
+
+/// Which construct a [`Frame`] is of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FrameKind {
+    Braces,
+    Function,
+    Apply,
+    Let,
+    /// A tuple, an array or a constructor.
+    Parts,
+    Record,
+    /// `e.l`.
+    Field,
+    /// `e.l = e`.
+    SetField,
+    Switch,
+}
+
+/// A construct whose children are being typed: 32 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Frame {
+    pub node: ExprIdx,
+    pub kind: FrameKind,
+    /// The construct's own: which child was asked for.
+    pub state: u32,
+    pub walk: Walk,
+    /// Its first slot in [`WalkState::values`]; it takes them off when it is
+    /// left.
+    pub base: u32,
+}
+
+/// What an arm did: 12 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flow {
+    /// It asked for a child with [`Walker::child`].
+    Child,
+    /// The node is typed.
+    Done(Typed),
+}
+
+/// What the name of a value stands for: 8 bytes, the payload of its binder is
+/// its index in [`WalkState::schemes`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Scheme {
+    /// Its type; generic parts are copied at each use.
+    pub ty: Ty,
+    /// [`UNUSED`], [`COPIED`], or its template in
+    /// [`WalkState::templates`] (decision 83).
+    pub template: u32,
+}
+
+/// [`Scheme::template`]: no use was copied.
+pub const UNUSED: u32 = NONE;
+/// [`Scheme::template`]: one use was copied; the next one captures.
+pub const COPIED: u32 = NONE - 1;
+
+/// Which error of a unit [`Error`] is: the constructor of `Typecore.error` or
+/// `Typemod.error`. A slice adds those its constructs raise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ErrorKind {
+    /// `a`: the last component of the path, a `Name`.
+    UnboundValue,
+    LiteralOverflow,
+    UnknownLiteral,
+    /// `a`: the `Name`.
+    MultiplyBoundVariable,
+    ExprTypeClash,
+    PatternTypeClash,
+    /// `loc` is the function's; OCaml's starts at the pattern of parameter
+    /// `a` instead (compiler/ml/typecore.ml:3957-3963).
+    AbstractWrongLabel,
+    ApplyNonFunction,
+    /// `a`: how many arguments the call has.
+    UncurriedArityMismatch,
+    /// `a`: the binder of the value.
+    NonGeneralizable,
+    /// `a`: the binder of the later value.
+    JsNameClash,
+    // Constructors, labels and what is built of them. (R5b-2)
+    /// `a`: the `names::PathErrorKind`.
+    UnboundModule,
+    /// `a`: the `Key`, as of the next three.
+    UnboundConstructor,
+    UnboundLabel,
+    /// The type that is expected has no such member.
+    WrongName,
+    /// The path names a member of another type; [`NONE`] for the `Some` of an
+    /// optional field (decision 99), which has no place either.
+    NameTypeMismatch,
+    /// `a`: how many arguments are written.
+    ConstructorArityMismatch,
+    InvalidInterval,
+    /// `a`: the `Name`, as of the next.
+    OrPatternVariables,
+    OrPatternTypeClash,
+    /// `a`: the member row.
+    FieldNotOptional,
+    /// `a`: the member row in a pattern, the `Name` in an expression.
+    LabelMultiplyDefined,
+    /// `a`: the `Name`, as of the next two.
+    PolymorphicLabel,
+    LabelMismatch,
+    LabelNotMutable,
+    LabelsMissing,
+    EmptyRecordLiteral,
+    LessGeneral,
+    PrivateType,
+    RecordSyntaxOnDict,
+    FieldAccessOnDict,
+}
+
+/// Why the walk refused the unit: 12 bytes. What the error says of the types
+/// is the reporter's (R8c).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Error {
+    pub kind: ErrorKind,
+    /// Where OCaml reports it (a `locations` handle of the unit).
+    pub loc: u32,
+    /// By [`ErrorKind`], else [`NONE`].
+    pub a: u32,
+}
+
+/// What the walk keeps for a worker. The pools are emptied between units and
+/// keep their capacity.
+#[derive(Default)]
+pub struct WalkState {
+    /// The explicit stack of [`Walker::expression`].
+    pub frames: Vec<Frame>,
+    /// The slots of the frames: types, pool indices, counts, as the construct
+    /// says.
+    pub values: Vec<u32>,
+    pub rows: Rows,
+    pub pats: Pats,
+    /// The cases of every match (`exhaust::Case`).
+    pub cases: Vec<Case>,
+    /// The variables of the patterns typed and not bound yet.
+    pub variables: Vec<Binder>,
+    /// The values the items of the unit bound, in order.
+    pub exports: Vec<Binder>,
+    pub schemes: Vec<Scheme>,
+    pub templates: Vec<Template>,
+    /// By [`Name`]: the group of patterns that last had a variable of the
+    /// name. Kept for the worker with `pattern_group`, which only grows.
+    pub named: Vec<u32>,
+    pub pattern_group: u32,
+    /// An item left a type with a variable that is not generic: such a type
+    /// is an error at the end of the unit, and the types declared after it
+    /// have a scope (compiler/ml/typemod.ml:1696, 1051-1061).
+    pub weak: bool,
+    /// The first error of the walk, written with its `Stop::Error`
+    /// ([`Walker::refuse`]).
+    pub error: Option<Error>,
+    /// The matches whose checks wait for the end of the unit, by the index in
+    /// their entry of `Scopes::armed`.
+    pub delayed: Vec<DelayedMatch>,
+    /// The speculations of the frames, innermost last: the first attempt at the
+    /// value of a polymorphic field (decision 85).
+    pub speculations: Vec<Speculation>,
+    /// Scratch of `Walker::possible`.
+    pub possible: Possible,
+    /// The child asked for.
+    next: Option<(ExprIdx, Walk)>,
+    /// Make a variable for each expected type that is not known, as OCaml
+    /// does (decision 79).
+    #[cfg(test)]
+    pub always_expect: bool,
+    /// Take every match for exhaustive, to compare what is typed before
+    /// `exhaust::check_partial` is built (R5b-4).
+    #[cfg(test)]
+    pub assume_total: bool,
+}
+
+impl WalkState {
+    /// Forget the unit. O(1) a pool. The pattern names every field.
+    pub fn reset(&mut self) {
+        let WalkState {
+            frames,
+            values,
+            rows,
+            pats,
+            cases,
+            variables,
+            exports,
+            schemes,
+            templates,
+            named: _,
+            pattern_group: _,
+            weak,
+            error,
+            delayed,
+            speculations,
+            possible,
+            next,
+            #[cfg(test)]
+                always_expect: _,
+            #[cfg(test)]
+                assume_total: _,
+        } = self;
+        frames.clear();
+        values.clear();
+        rows.reset();
+        pats.reset();
+        cases.clear();
+        variables.clear();
+        exports.clear();
+        schemes.clear();
+        templates.clear();
+        *weak = false;
+        *error = None;
+        delayed.clear();
+        debug_assert!(speculations.is_empty(), "each is closed by its frame");
+        possible.reset();
+        *next = None;
+    }
+}
+
+/// The walk over the expressions of an item, borrowed for it.
+pub struct Walker<'a> {
+    pub annot: Annot<'a>,
+    pub decls: &'a mut Decls,
+    pub w: &'a mut WalkState,
+}
+
+impl<'a> Walker<'a> {
+    /// `type_expect` (compiler/ml/typecore.ml:2578): the walk of `root` to its
+    /// end, a row written for each node.
+    ///
+    /// On `Err` the frames, their slots and the graph's level are what they
+    /// were. Scopes, nodes and rows stay: the unit is dropped, and
+    /// `unit::Worker::reset` forgets them.
+    ///
+    /// Cost: 1 step a node entered, and what each construct says.
+    pub fn expression(&mut self, root: ExprIdx, walk: Walk) -> Result<Typed, Stop> {
+        let bottom = self.w.frames.len();
+        let values = self.w.values.len();
+        let level = self.annot.c.g.level;
+        let result = self.run(bottom, root, walk);
+        if result.is_err() {
+            self.give_back(bottom);
+            self.w.values.truncate(values);
+            self.w.next = None;
+            self.annot.c.g.level = level;
+        }
+        debug_assert_eq!(self.w.frames.len(), bottom);
+        debug_assert_eq!(self.w.values.len(), values);
+        debug_assert_eq!(self.annot.c.g.level, level);
+        result
+    }
+
+    /// The unit stopped: the frames above `bottom` are taken off, the innermost
+    /// first, and what one holds that `unit::Worker::reset` cannot put back is
+    /// given back: a speculation (decision 92). O(frames).
+    fn give_back(&mut self, bottom: usize) {
+        while self.w.frames.len() > bottom {
+            let frame = self.w.frames.pop().expect("above the bottom");
+            match frame.kind {
+                FrameKind::Braces
+                | FrameKind::Function
+                | FrameKind::Apply
+                | FrameKind::Let
+                | FrameKind::Parts
+                | FrameKind::Field
+                | FrameKind::Switch => {}
+                // An assignment has its slots once its record is typed.
+                FrameKind::SetField if frame.state == 0 => {}
+                FrameKind::Record | FrameKind::SetField => {
+                    self.give_back_value(frame.base as usize);
+                }
+            }
+        }
+    }
+
+    /// `Stop::Error` with its [`Error`], unless one was written before. O(1).
+    #[cold]
+    pub fn refuse(&mut self, kind: ErrorKind, loc: u32, a: u32) -> Stop {
+        self.w.error.get_or_insert(Error { kind, loc, a });
+        Stop::Error
+    }
+
+    /// The loop of [`Walker::expression`] over the frames above `bottom`.
+    fn run(&mut self, bottom: usize, root: ExprIdx, walk: Walk) -> Result<Typed, Stop> {
+        let mut flow = self.child(root, walk);
+        loop {
+            flow = match flow {
+                Flow::Child => {
+                    let (node, walk) = self.w.next.take().expect("a child was asked for");
+                    self.enter(node, walk)?
+                }
+                Flow::Done(typed) => match self.w.frames.len() {
+                    len if len == bottom => return Ok(typed),
+                    len => self.resume(len - 1, typed)?,
+                },
+            };
+        }
+    }
+
+    /// Type `node` next: an arm answers with this. O(1).
+    #[inline]
+    pub fn child(&mut self, node: ExprIdx, walk: Walk) -> Flow {
+        #[cfg(test)]
+        let walk = if self.w.always_expect && walk.expected.0 == NONE {
+            let expected = super::decl::variable(&mut self.annot.c.g);
+            Walk { expected, ..walk }
+        } else {
+            walk
+        };
+        self.w.next = Some((node, walk));
+        Flow::Child
+    }
+
+    /// `rue` (compiler/ml/typecore.ml:2607-2610) and [`Walker::done`]: the type
+    /// of `node` unified with the one expected, the type on the left. One
+    /// unification, none when nothing is expected.
+    #[inline]
+    pub fn result(
+        &mut self,
+        node: ExprIdx,
+        walk: Walk,
+        typed: Typed,
+        resolved: u32,
+    ) -> Result<Flow, Stop> {
+        if walk.expected.0 != NONE {
+            let expected = self.instance_of(walk.expected);
+            self.unify_exp(node, typed.ty, expected)?;
+        }
+        Ok(self.done(node, typed, resolved))
+    }
+
+    /// `node` has its type: its row is written. O(1).
+    #[inline]
+    pub fn done(&mut self, node: ExprIdx, typed: Typed, resolved: u32) -> Flow {
+        let scope = self.annot.scopes.current;
+        self.w.rows.set_expr(
+            node,
+            ExprRow {
+                ty: typed.ty,
+                scope,
+                resolved,
+            },
+        );
+        Flow::Done(typed)
+    }
+
+    /// Enter `node` (1 step): a leaf is typed, any other construct pushes its
+    /// frame and asks for a child. `Builtin_attributes.warning_scope`
+    /// (compiler/ml/typecore.ml:2589) is R5b-5's.
+    fn enter(&mut self, node: ExprIdx, walk: Walk) -> Result<Flow, Stop> {
+        #[cfg(test)]
+        super::steps::tick();
+        let arena = self.annot.arena;
+        let expression = arena.get_expanded_expr(node);
+        self.no_warning_scope(&expression.pexp_attributes)?;
+        let reason = match &expression.pexp_desc {
+            ExpressionDesc::Pexp_braces(braces) => {
+                self.push_frame(node, FrameKind::Braces, walk);
+                return Ok(self.child(braces.expr, walk));
+            }
+            ExpressionDesc::Pexp_ident(lid) => return self.enter_ident(node, lid, walk),
+            ExpressionDesc::Pexp_constant(constant) => {
+                return self.enter_constant(node, *constant, walk);
+            }
+            ExpressionDesc::Pexp_let((RecFlag::Nonrecursive, bindings, _)) => {
+                return self.enter_let(node, arena.vb_list(*bindings), walk);
+            }
+            ExpressionDesc::Pexp_fun(fun) => return self.enter_function(node, fun, walk),
+            ExpressionDesc::Pexp_apply(apply) => return self.enter_apply(node, *apply, walk),
+            ExpressionDesc::Pexp_let((RecFlag::Recursive, ..))
+            | ExpressionDesc::Pexp_ifthenelse(_)
+            | ExpressionDesc::Pexp_ternary(_)
+            | ExpressionDesc::Pexp_sequence(..)
+            | ExpressionDesc::Pexp_constraint(_) => Declined::Expression,
+            ExpressionDesc::Pexp_match((matched, _)) => {
+                return Ok(self.enter_switch(node, *matched, walk));
+            }
+            ExpressionDesc::Pexp_construct(..) => return self.enter_construct(node, walk),
+            ExpressionDesc::Pexp_record((_, spread)) => {
+                return self.enter_record(node, *spread, walk);
+            }
+            ExpressionDesc::Pexp_field(record, _) => {
+                return Ok(self.enter_access(node, FrameKind::Field, *record, walk));
+            }
+            ExpressionDesc::Pexp_setfield(set) => {
+                return Ok(self.enter_access(node, FrameKind::SetField, set.0, walk));
+            }
+            ExpressionDesc::Pexp_tuple(parts) => {
+                return self.enter_tuple(node, arena.expr_list(*parts), walk);
+            }
+            ExpressionDesc::Pexp_array(parts) => {
+                return self.enter_array(node, arena.expr_list(*parts), walk);
+            }
+            ExpressionDesc::Pexp_jsx_element(_) => Declined::Jsx,
+            ExpressionDesc::Pexp_template(_) | ExpressionDesc::Pexp_tagged_template(_) => {
+                Declined::Template
+            }
+            ExpressionDesc::Pexp_dict(_) | ExpressionDesc::Pexp_spread(..) => Declined::Dict,
+            ExpressionDesc::Pexp_await(_) => Declined::Async,
+            ExpressionDesc::Pexp_break
+            | ExpressionDesc::Pexp_continue
+            | ExpressionDesc::Pexp_while(..)
+            | ExpressionDesc::Pexp_for(_)
+            | ExpressionDesc::Pexp_for_of(_)
+            | ExpressionDesc::Pexp_for_await_of(_) => Declined::Loop,
+            ExpressionDesc::Pexp_raw(_)
+            | ExpressionDesc::Pexp_regexp(_)
+            | ExpressionDesc::Pexp_todo(_) => Declined::Raw,
+            ExpressionDesc::Pexp_try(_) | ExpressionDesc::Pexp_assert(_) => Declined::Try,
+            ExpressionDesc::Pexp_letexception(_) => Declined::Exception,
+            ExpressionDesc::Pexp_variant(_) => Declined::VariantExpression,
+            ExpressionDesc::Pexp_object_get(_)
+            | ExpressionDesc::Pexp_object_set(_)
+            | ExpressionDesc::Pexp_object_literal(_) => Declined::ObjectExpression,
+            ExpressionDesc::Pexp_coerce(_) => Declined::Coercion,
+            ExpressionDesc::Pexp_newtype(_) => Declined::Newtype,
+            ExpressionDesc::Pexp_pack(_) => Declined::Pack,
+            ExpressionDesc::Pexp_letmodule(_) => Declined::Module,
+            ExpressionDesc::Pexp_open(_) => Declined::Open,
+            // `error_of_extension`: today's checker refuses it.
+            ExpressionDesc::Pexp_extension(_) => Declined::ExtensionItem,
+        };
+        Err(Stop::Declined(reason))
+    }
+
+    /// Resume the innermost frame, at `frame`, with the type of the child it
+    /// asked for.
+    fn resume(&mut self, frame: usize, child: Typed) -> Result<Flow, Stop> {
+        match self.w.frames[frame].kind {
+            // compiler/ml/typecore.ml:2627-2632: the type is the inner one's,
+            // which was expected to have the same.
+            FrameKind::Braces => {
+                let node = self.pop_frame().node;
+                Ok(self.done(node, child, NONE))
+            }
+            FrameKind::Function => self.resume_function(child),
+            FrameKind::Apply => self.resume_apply(frame, child),
+            FrameKind::Let => self.resume_let(frame, child),
+            FrameKind::Parts => self.resume_parts(frame, child),
+            FrameKind::Record => self.resume_record(frame, child),
+            FrameKind::Field => self.resume_field(child),
+            FrameKind::SetField => self.resume_set_field(frame, child),
+            FrameKind::Switch => self.resume_switch(frame, child),
+        }
+    }
+
+    /// Amortized O(1): the frame of `node`, in state 0, whose slots start at
+    /// the top of [`WalkState::values`].
+    #[inline]
+    pub fn push_frame(&mut self, node: ExprIdx, kind: FrameKind, walk: Walk) {
+        self.w.frames.push(Frame {
+            node,
+            kind,
+            state: 0,
+            walk,
+            base: self.w.values.len() as u32,
+        });
+    }
+
+    /// O(1): the innermost frame is left, and its slots are taken off.
+    #[inline]
+    pub fn pop_frame(&mut self) -> Frame {
+        let frame = self.w.frames.pop().expect("a frame is open");
+        self.w.values.truncate(frame.base as usize);
+        frame
+    }
+
+    /// `unify_exp_types` (compiler/ml/typecore.ml:440-444): a clash is an error
+    /// at `node`, whose location is read only then.
+    #[inline]
+    pub fn unify_exp(&mut self, node: ExprIdx, left: Ty, right: Ty) -> Result<(), Stop> {
+        match self.annot.c.unify(left, right) {
+            Ok(()) => Ok(()),
+            Err(_clash) => Err(self.clash(node)),
+        }
+    }
+
+    /// `unify_pat_types` (compiler/ml/typecore.ml:435-437), as
+    /// [`Walker::unify_exp`].
+    #[inline]
+    pub fn unify_pat(&mut self, node: PatIdx, left: Ty, right: Ty) -> Result<(), Stop> {
+        match self.annot.c.unify(left, right) {
+            Ok(()) => Ok(()),
+            Err(_clash) => {
+                let loc = self.annot.arena.get_pat(node).ppat_loc.0;
+                Err(self.refuse(ErrorKind::PatternTypeClash, loc, NONE))
+            }
+        }
+    }
+
+    /// A type of `node` lowered to the current level, which is what unifying it
+    /// with a new variable does; a type that would leave its scope is a clash at
+    /// `node`.
+    #[inline]
+    pub fn lower(&mut self, node: ExprIdx, ty: Ty) -> Result<(), Stop> {
+        let level = self.annot.c.g.level;
+        match self.annot.c.lower(ty, level) {
+            Ok(()) => Ok(()),
+            Err(_clash) => Err(self.clash(node)),
+        }
+    }
+
+    /// `Expr_type_clash` at `node`. O(1).
+    #[cold]
+    pub fn clash(&mut self, node: ExprIdx) -> Stop {
+        let loc = self.location(node);
+        self.refuse(ErrorKind::ExprTypeClash, loc, NONE)
+    }
+
+    /// Where `node` stands (`exp_loc`). O(1).
+    pub fn location(&self, node: ExprIdx) -> u32 {
+        self.annot.arena.get_expanded_expr(node).pexp_loc.0
+    }
+
+    /// `instance env ty`: the type itself when its root is not generic, one
+    /// load; else a copy of its generic part.
+    #[inline]
+    pub fn instance_of(&mut self, ty: Ty) -> Ty {
+        let ty = self.annot.c.g.repr(ty);
+        if self.annot.c.g.nodes[ty.0 as usize].level != GENERIC {
+            return ty;
+        }
+        self.annot.c.copy(ty)
+    }
+
+    /// `instance env desc.val_type` of a use of a value of the unit
+    /// (compiler/ml/typecore.ml:2676). A type that is not generic is itself. The
+    /// first use of a generic one is a copy, 1 step a node; the second captures a
+    /// template, and it and those after it are instances of that (decision 83).
+    /// After a member entered a set of GADT instances a use is always a copy:
+    /// the copy of a member is a member (compiler/ml/ctype.ml:747-760).
+    pub fn use_scheme(&mut self, index: u32) -> Ty {
+        let Scheme { ty, template } = self.w.schemes[index as usize];
+        let c = &mut *self.annot.c;
+        let ty = c.g.repr(ty);
+        if c.g.nodes[ty.0 as usize].level != GENERIC {
+            return ty;
+        }
+        let template = match template {
+            _ if c.gadt & GADT_MEMBER != 0 => return c.copy(ty),
+            UNUSED => {
+                self.w.schemes[index as usize].template = COPIED;
+                return c.copy(ty);
+            }
+            COPIED => {
+                let captured = c.g.capture(ty);
+                self.w.schemes[index as usize].template = self.w.templates.len() as u32;
+                self.w.templates.push(captured);
+                captured
+            }
+            known => self.w.templates[known as usize],
+        };
+        c.instance(template)
+    }
+
+    /// The worker's name of a string of the unit: one load, one hash the
+    /// first time.
+    #[inline]
+    pub fn name(&mut self, text: StrIdx) -> Name {
+        self.annot
+            .st
+            .strs
+            .name(self.annot.arena, &mut self.annot.scopes.names, text)
+    }
+
+    /// Hand the number of the environment to the kernel, whose memorized
+    /// expansions hold in one (`check_abbrev_env`, compiler/ml/ctype.ml:1163;
+    /// decision 81). After every change of the scope. One compare.
+    #[inline]
+    pub fn set_environment(&mut self) {
+        self.annot.c.set_env(self.annot.scopes.environment);
+    }
+
+    /// Leave the current scope: 1 step a binding made in it.
+    pub fn leave_scope(&mut self) {
+        self.annot.scopes.leave();
+        self.set_environment();
+    }
+
+    /// Decline a node whose attribute changes the warnings, and one that a
+    /// rewrite marked as expansive (compiler/ml/typecore.ml:2037-2041), which only the
+    /// code of a `%raw` has. One test without attributes.
+    #[inline]
+    pub fn no_warning_scope(&self, attributes: &Attributes) -> Result<(), Stop> {
+        if attributes.is_empty() {
+            return Ok(());
+        }
+        for (name, _) in attributes {
+            match self.annot.arena.get_string(name.txt) {
+                "internal.expansive" => return Err(Stop::Declined(Declined::Raw)),
+                name if changes_warnings(name) => {
+                    return Err(Stop::Declined(Declined::WarningAttribute));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes() {
+        assert_eq!(std::mem::size_of::<Walk>(), 16);
+        assert_eq!(std::mem::size_of::<Typed>(), 8);
+        assert_eq!(std::mem::size_of::<Frame>(), 32);
+        assert_eq!(std::mem::size_of::<Flow>(), 12);
+        assert_eq!(std::mem::size_of::<Scheme>(), 8);
+        assert_eq!(std::mem::size_of::<Error>(), 12);
+        assert_eq!(std::mem::size_of::<ExprRow>(), 12);
+        assert_eq!(std::mem::size_of::<rows::PatRow>(), 12);
+    }
+}

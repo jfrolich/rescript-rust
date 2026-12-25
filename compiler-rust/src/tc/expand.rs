@@ -470,6 +470,21 @@ impl TypeTable {
         }
     }
 
+    /// `Variance.(mem May_weak)` of parameter `parameter` of the type
+    /// (compiler/ml/ctype.ml:649-658): true for a type whose declaration the
+    /// table does not have (`may_inv`). O(1): two bounds tests and two loads.
+    /// (R5b-1)
+    #[inline]
+    pub fn weak(&self, type_index: u32, parameter: u32) -> bool {
+        match self.variances.get(type_index as usize) {
+            Some(&start) if start != NONE => {
+                let bits = self.occurs[(start + parameter) as usize];
+                bits & super::decl_properties::MAY_WEAK != 0
+            }
+            _ => true,
+        }
+    }
+
     /// `Variance.get_upper v` (compiler/ml/types.ml:125) of parameter
     /// `parameter` of the type: `(co, cn)`, whether it may occur
     /// positively and whether it may occur negatively; `None` for a type
@@ -2269,6 +2284,17 @@ impl Checker {
         }
     }
 
+    /// `abbrev := Mnil` of one constructor, whose memo is at list index `slot`
+    /// (`generalize_expansive`, compiler/ml/ctype.ml:654), and
+    /// [`Checker::cut_chain`] for it as a cleanup does. O(1). (R5b-1)
+    pub(super) fn forget_expansion(&mut self, slot: u32) {
+        let memo = &mut self.g.lists[slot as usize];
+        if memo.0 != NONE {
+            *memo = Ty(NONE);
+            self.cut_chain(slot);
+        }
+    }
+
     /// Lower every node reachable from `root` to at most `level`
     /// (`update_level`, compiler/ml/ctype.ml:584-640). When
     /// `types.scoped` is 0 this is `Graph::lower` plus one compare. Otherwise
@@ -2502,7 +2528,7 @@ impl Checker {
 
     /// O(1) amortized: push one node of a lowering walk on [`Checker::frames`].
     #[inline]
-    fn push_lowering(&mut self, ty: Ty) {
+    pub(super) fn push_lowering(&mut self, ty: Ty) {
         self.frames.push(Frame {
             left: ty,
             right: Ty(NONE),
@@ -2516,7 +2542,7 @@ impl Checker {
     /// an arrow's parameters, then its result). The memo of a constructor
     /// is not a child. An extended node (`TUPLE | EXTENDED`) keeps its
     /// children in its list slots, as a tuple does.
-    fn push_lowering_children(&mut self, node: Node) {
+    pub(super) fn push_lowering_children(&mut self, node: Node) {
         match node.tag() {
             ARROW => {
                 self.push_lowering(Ty(node.a));

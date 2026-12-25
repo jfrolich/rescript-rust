@@ -27,7 +27,10 @@
 //! written.
 
 use super::Declined;
-use super::decl::{capture_manifest, shape_of_params};
+use super::decl::{
+    MEMBER_ARGS_SHIFT, MEMBER_LITERAL, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_RESULT, MEMBER_WARNS,
+    MemberRow, capture_manifest, own_type, shape_of_params,
+};
 use super::expand::{
     ABBREV, ALIAS, DATATYPE, IMMEDIATE_TYPE, PLAIN_PARAMS, PRIVATE, TypeInfo,
 };
@@ -36,7 +39,7 @@ use super::name_table::Name;
 use super::names::{ModuleShape, ModuleStep, PathErrorKind, PathWalk, READ, TypeTarget};
 use super::scope::{Found, Scopes, UnitSource};
 use super::segment::{
-    DECL_IMMEDIATE, DECL_PRIVATE, DeclarationKind, EXTENDED, ExtraDescriptor, Segment, TypeDecl,
+    DECL_IMMEDIATE, DECL_PRIVATE, ConstructorArgumentsRow, DeclarationKind, EXTENDED, ExtraDescriptor, Segment, TypeDecl,
 };
 use super::template::{Forward, RELATIVE, Template, parameters, slots};
 use super::unify::Checker;

@@ -272,7 +272,7 @@ impl<'a> Walker<'a> {
             self.w.error = None;
         } else if self.stay_general(vars) {
             let token = self.w.speculations.pop().expect("the first attempt's");
-            self.annot.c.keep(token);
+            self.annot.c.g.keep(token);
         } else {
             let first = self.refuse(ErrorKind::LessGeneral, loc, NONE);
             let token = self.w.speculations.pop().expect("the first attempt's");
@@ -461,9 +461,7 @@ impl<'a> Walker<'a> {
 
     /// `type_label_access` (4246-4274) after the record. [`Walker::label`].
     fn accessed(&mut self, lid: &Loc<LidentIdx>, record: Ty) -> Result<(u32, bool), Stop> {
-        let c = &mut *self.annot.c;
-        let head = c.expand_head(record, ExpandMode::Safe).unwrap_or(record);
-        let node = c.g.nodes[c.g.repr(head).0 as usize];
+        let node = self.head_of(record);
         if node.tag() == CONSTR && node.a == DICT {
             return Err(self.refuse(ErrorKind::FieldAccessOnDict, lid.loc.0, NONE));
         }

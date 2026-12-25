@@ -21,7 +21,7 @@
 
 use super::name_table::Name;
 use super::scope::{
-    ARMED_OPEN, Binder, BinderKind, DEPRECATED, Found, GroupUse, IMPORTED, Key, MEMBER_DEPRECATED,
+    ARMED_MATCH, ARMED_OPEN, Binder, BinderKind, DEPRECATED, Found, GroupUse, IMPORTED, Key, MEMBER_DEPRECATED,
     NONE, Namespace, OPEN_OVERRIDE, OPEN_USED, PATTERN, POSITIVE, PRIVATIZE, Resolved,
     ResolvedKind, Scopes, ShadowNote, TableId, UNIT_MASK, USED, UnitSource, Warning, WarningKind,
 };
@@ -899,6 +899,11 @@ impl Scopes {
         self.armed.push(open | ARMED_OPEN);
     }
 
+    /// O(1): the same for a match, row `row` of `WalkState::delayed`. (R5b)
+    pub fn arm_match(&mut self, row: u32) {
+        self.armed.push(row | ARMED_MATCH);
+    }
+
     /// O(1): the length of `armed`, for [`Scopes::disarm`].
     pub fn armed_mark(&self) -> u32 {
         self.armed.len() as u32
@@ -1167,39 +1172,39 @@ impl Scopes {
     /// unit has an error: the warnings of a failing unit are those raised
     /// before the error (CHECKER_REWRITE 2.1, O15).
     pub fn finish(&mut self) {
-        let Scopes {
-            binders,
-            opens,
-            armed,
-            warnings,
-            ..
-        } = self;
-        for &entry in armed.iter() {
-            #[cfg(test)]
-            super::steps::tick();
-            let warning = if entry & ARMED_OPEN != 0 {
-                let index = entry & !ARMED_OPEN;
-                let open = opens[index as usize];
-                (open.flags & OPEN_USED == 0).then_some(Warning {
-                    kind: WarningKind::UnusedOpen,
-                    loc: open.loc,
-                    a: index,
-                    b: 0,
-                })
-            } else {
-                // A constructor is used by any of its three usages
-                // (`constructor_usages`, compiler/ml/env.ml:38-47); every
-                // other binder has only `USED`.
-                (binders.used[entry as usize] & (USED | POSITIVE | PATTERN | PRIVATIZE) == 0)
-                    .then_some(Warning {
-                        kind: WarningKind::Unused,
-                        loc: binders.loc[entry as usize],
-                        a: entry,
-                        b: 0,
-                    })
-            };
-            warnings.extend(warning);
+        for at in 0..self.armed.len() {
+            self.finish_entry(self.armed[at]);
         }
+    }
+
+    /// [`Scopes::finish`] of one entry that is a binder or an open; the walk
+    /// checks a match ([`ARMED_MATCH`]) itself. 1 step.
+    pub fn finish_entry(&mut self, entry: u32) {
+        #[cfg(test)]
+        super::steps::tick();
+        let warning = if entry & ARMED_OPEN != 0 {
+            let index = entry & !ARMED_OPEN;
+            let open = self.opens[index as usize];
+            (open.flags & OPEN_USED == 0).then_some(Warning {
+                kind: WarningKind::UnusedOpen,
+                loc: open.loc,
+                a: index,
+                b: 0,
+            })
+        } else {
+            debug_assert_eq!(entry & ARMED_MATCH, 0, "the walk checks a match");
+            // A constructor is used by any of its three usages
+            // (`constructor_usages`, compiler/ml/env.ml:38-47); every
+            // other binder has only `USED`.
+            let used = self.binders.used[entry as usize];
+            (used & (USED | POSITIVE | PATTERN | PRIVATIZE) == 0).then_some(Warning {
+                kind: WarningKind::Unused,
+                loc: self.binders.loc[entry as usize],
+                a: entry,
+                b: 0,
+            })
+        };
+        self.warnings.extend(warning);
     }
 
     // ----- R4g: reads of other units -----

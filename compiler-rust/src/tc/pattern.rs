@@ -6,6 +6,7 @@ use super::decl::{
     MEMBER_ARGS_SHIFT, MEMBER_LITERAL, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_RESULT, RECORD,
     predefined_index, variable,
 };
+use super::decl_constraints::is_polymorphic;
 use super::expand::ExpandMode;
 use super::graph::{CONSTR, GENERIC, Graph, NONE, Node, TUPLE, Ty, VAR};
 use super::name_table::Name;
@@ -204,7 +205,10 @@ pub struct Pats {
 impl Pats {
     /// Where the children of a pattern are in [`Pats::lists`], and how many. O(1).
     pub fn children(&self, pat: Pat) -> (usize, usize) {
-        let first = pat.first as usize;
+        let first = match pat.first {
+            NONE => 0,
+            first => first as usize,
+        };
         match pat.len {
             LONG => (first, self.lists[first - 1] as usize),
             len => (first, len as usize),
@@ -638,10 +642,10 @@ impl<'a> Walker<'a> {
     /// Whether `ty` is the type `type_index`, unexpanded, at a level that needs
     /// no lowering: then unifying it with an instance on variables of its own
     /// changes nothing. O(1).
-    fn is_constructor(&self, type_index: u32, ty: Ty) -> bool {
-        let g = &self.annot.c.g;
-        let node = g.nodes[g.repr(ty).0 as usize];
-        node.tag() == CONSTR && node.a == type_index && node.level <= g.level
+    fn is_constructor(&mut self, type_index: u32, ty: Ty) -> bool {
+        let node = self.node_of(ty);
+        let level = self.annot.c.g.level;
+        node.tag() == CONSTR && node.a == type_index && node.level <= level
     }
 
     /// `Ppat_tuple` (1514-1518): the types of the parts pushed on
@@ -769,9 +773,7 @@ impl<'a> Walker<'a> {
         }
         let mut instantiated = false;
         for at in vars..self.w.values.len() {
-            let var = Ty(self.w.values[at]);
-            let head = c.expand_head(var, ExpandMode::Safe).unwrap_or(var);
-            let node = c.g.nodes[c.g.repr(head).0 as usize];
+            let node = self.head_of(Ty(self.w.values[at]));
             instantiated |= node.tag() != VAR || node.level != GENERIC;
         }
         self.w.values.truncate(vars);
@@ -885,11 +887,22 @@ impl<'a> Walker<'a> {
         frame.base as usize + RECORD_FIELDS
     }
 
+    /// The node a type is now. O(links).
+    pub fn node_of(&mut self, ty: Ty) -> Node {
+        let g = &mut self.annot.c.g;
+        let ty = g.repr(ty);
+        g.nodes[ty.0 as usize]
+    }
+
+    /// The node of `expand_head env ty`. One head expansion.
+    pub fn head_of(&mut self, ty: Ty) -> Node {
+        let head = self.annot.c.expand_head(ty, ExpandMode::Safe);
+        self.node_of(head.unwrap_or(ty))
+    }
+
     /// `check_no_record_syntax_on_dict` (1064-1070). One head expansion.
     pub fn no_record_on_dict(&mut self, ty: Ty, loc: u32) -> Result<(), Stop> {
-        let c = &mut *self.annot.c;
-        let head = c.expand_head(ty, ExpandMode::Safe).unwrap_or(ty);
-        let node = c.g.nodes[c.g.repr(head).0 as usize];
+        let node = self.head_of(ty);
         if node.tag() == CONSTR && node.a == DICT {
             return Err(self.refuse(ErrorKind::RecordSyntaxOnDict, loc, NONE));
         }
@@ -907,13 +920,15 @@ impl<'a> Walker<'a> {
         for (at, &member) in chosen.iter().enumerate() {
             self.w.values.extend_from_slice(&[member, at as u32]);
         }
-        let (pairs, _) = self.w.values[first..].as_chunks_mut::<2>();
         // Members of one type are in the order of its declaration. Those of
         // two types do not unify; the positions still decide which is typed
         // first.
-        let g = &self.annot.c.g;
+        let g = &mut self.annot.c.g;
         let members = &self.decls.members;
-        let owner = |member: u32| g.nodes[g.repr(members[member as usize].result).0 as usize].a;
+        let mut owner = |member: u32| {
+            let result = g.repr(members[member as usize].result);
+            g.nodes[result.0 as usize].a
+        };
         let in_order = chosen
             .array_windows()
             .all(|&[before, after]| before <= after && owner(before) == owner(after));
@@ -922,9 +937,7 @@ impl<'a> Walker<'a> {
         }
         let mut positions = std::mem::take(&mut self.decls.uses.copies);
         positions.clear();
-        for pair in pairs.iter() {
-            positions.push(Ty(pair[0]));
-        }
+        positions.extend(self.decls.uses.chosen.iter().map(|&member| Ty(member)));
         for position in &mut positions {
             position.0 = self.owner(position.0).1;
         }
@@ -1080,10 +1093,9 @@ impl<'a> Walker<'a> {
     /// is no variant the clash is at `loc`. O(1), and for an abbreviation
     /// [`Walker::concrete`] and one unification.
     pub fn option_payload(&mut self, ty: Ty, clash: ErrorKind, loc: u32) -> Result<Ty, Stop> {
-        let g = &self.annot.c.g;
-        let node = g.nodes[g.repr(ty).0 as usize];
+        let node = self.node_of(ty);
         if node.tag() == CONSTR && node.a == OPTION {
-            return Ok(g.lists[node.b as usize + 1]);
+            return Ok(self.annot.c.g.lists[node.b as usize + 1]);
         }
         if let Some(known) = self.concrete(ty)
             && self.members_of(known.declaration).kind == super::decl::VARIANT
@@ -1276,13 +1288,13 @@ impl<'a> Walker<'a> {
 
     /// Whether the pattern of a field gives the record a type: not of a mutable
     /// field, nor of a polymorphic one (642-649). O(1).
-    fn refinable(&self, member: u32) -> bool {
+    fn refinable(&mut self, member: u32) -> bool {
         let row = self.decls.members[member as usize];
-        row.flags & MEMBER_MUTABLE == 0 && {
-            let c = &*self.annot.c;
-            let ty = c.g.repr(self.decls.types[row.types as usize]);
-            !c.is_poly(ty)
+        if row.flags & MEMBER_MUTABLE != 0 {
+            return false;
         }
+        let node = self.node_of(self.decls.types[row.types as usize]);
+        !is_polymorphic(self.annot.c, node)
     }
 
     /// The type under `as` of one pattern, whose parts' types are on the top of
@@ -1463,7 +1475,7 @@ impl<'a> Walker<'a> {
                 ty,
                 template: UNUSED,
             });
-            if before == NONE {
+            if before == NONE || kind == BinderKind::Let {
                 let key = Key::new(name, Namespace::Value);
                 self.annot.scopes.binders.push(key, scheme, loc, kind)
             } else {

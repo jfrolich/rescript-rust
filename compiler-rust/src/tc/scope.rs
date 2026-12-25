@@ -90,6 +90,11 @@ pub enum BinderKind {
     Let,
     /// A function parameter or a pattern variable. Payload: its type.
     Variable,
+    /// A variable that `as` binds in a pattern of a function or a match: its
+    /// warning is 26, that of a [`BinderKind::Variable`] 27 (compiler/ml/
+    /// typecore.ml:1961-1989). In a `let` both are [`BinderKind::Let`].
+    /// Payload: its type.
+    Alias,
     /// An `external`. Payload: its type.
     External,
     /// A type declaration. Payload: its index in `expand::TypeTable`.
@@ -115,7 +120,10 @@ impl BinderKind {
     /// O(1): the namespace a binder of this kind is bound in.
     pub const fn namespace(self) -> Namespace {
         match self {
-            BinderKind::Let | BinderKind::Variable | BinderKind::External => Namespace::Value,
+            BinderKind::Let
+            | BinderKind::Variable
+            | BinderKind::Alias
+            | BinderKind::External => Namespace::Value,
             BinderKind::Type => Namespace::Type,
             BinderKind::Constructor | BinderKind::Extension => Namespace::Constructor,
             BinderKind::Label => Namespace::Label,
@@ -395,6 +403,8 @@ pub struct Frozen {
     pub opens: u32,
     pub tables: u32,
     pub members: u32,
+    /// `Scopes::last_environment`.
+    pub environments: u32,
 }
 
 /// One warning a lookup raised or the end of the unit found: 16 bytes, in
@@ -428,6 +438,25 @@ pub enum WarningKind {
     Unused,
     /// Warning 33, raised by `Scopes::finish`.
     UnusedOpen,
+    /// Warning 20, raised by the walk at an argument of a function that does
+    /// not return. (R5b-1)
+    UnusedArgument,
+    // Raised by the walk at constructors, records and their patterns. (R5b-2)
+    /// Warning 3 for a constructor. `a`: its member row.
+    DeprecatedMember,
+    /// Warning 9. `a`: the record's row in `Pats::rows`, which says what it
+    /// lacks.
+    MissingFields,
+    /// Warning 23.
+    UselessSpread,
+    /// Warning 28.
+    WildcardOfConstant,
+    /// Warning 41. `a`: its run in `Members::ambiguous`.
+    AmbiguousName,
+    /// Warning 52.
+    FragileLiteral,
+    /// Warning 111. `a`: the label's `Name`.
+    PrivateMutation,
 }
 
 /// One use of a type of a recursive group while a declaration of that
@@ -444,6 +473,9 @@ pub struct GroupUse {
 
 /// `Scopes::armed` bit of an entry that is an open's index, not a binder.
 pub const ARMED_OPEN: u32 = 1 << 31;
+/// `Scopes::armed` bit of an entry that is a row of `WalkState::delayed`: a
+/// match whose cases are checked at the end. A binder is below it. (R5b)
+pub const ARMED_MATCH: u32 = 1 << 30;
 
 /// Everything about names for one worker. One value per worker; a unit
 /// starts with [`Scopes::reset`].
@@ -462,6 +494,21 @@ pub struct Scopes {
     pub current: u32,
     /// `log.len()` when each active scope was entered, outermost first.
     pub entered: Vec<u32>,
+    /// The number of the environment, for `Checker::set_env`
+    /// (compiler/ml/ctype.ml:1163): two states of the scopes have one number only
+    /// when a type means the same in both. A type, a module, a module type
+    /// and an open give a new one; a scope that is left gives the old one back.
+    /// A value gives none: OCaml, which compares environments by address,
+    /// forgets its expansions at each and says itself that it need not
+    /// (1153-1158). (R5b-1; CHECKER_REWRITE 10.22, decision 81)
+    pub environment: u32,
+    /// `environment` when each active scope was entered, outermost first.
+    pub environments: Vec<u32>,
+    /// The last number given in the unit.
+    pub last_environment: u32,
+    /// Give a value a number too, as OCaml does.
+    #[cfg(test)]
+    pub number_values: bool,
     /// The binders bound in the active scopes, in binding order: 4 bytes a
     /// binding. Leaving a scope pops its part.
     pub log: Vec<u32>,
@@ -561,6 +608,7 @@ impl Scopes {
             opens,
         });
         self.entered.push(self.log.len() as u32);
+        self.environments.push(self.environment);
         self.current = index;
         index
     }
@@ -573,7 +621,16 @@ impl Scopes {
     pub fn leave(&mut self) {
         let mark = self.entered.pop().expect("leave with no scope entered");
         self.undo_to(mark);
+        self.environment = self.environments.pop().expect("one a scope entered");
         self.current = self.scopes[self.current as usize].parent;
+    }
+
+    /// O(1), no step: what a type means may change: `environment` gets a new
+    /// number. Called by [`Scopes::bind`] and [`Scopes::open`], and by the
+    /// walk for a local constraint (R6c). (R5b-1)
+    pub fn new_environment(&mut self) {
+        self.last_environment += 1;
+        self.environment = self.last_environment;
     }
 
     /// O(log entries above `mark`), 1 step an entry: pop the log down to
@@ -614,6 +671,15 @@ impl Scopes {
         self.binders.previous[binder.0 as usize] = self.heads[key];
         self.heads[key] = binder.0;
         self.log.push(binder.0);
+        let numbered = match self.binders.kind[binder.0 as usize].namespace() {
+            Namespace::Type | Namespace::Module | Namespace::ModuleType => true,
+            Namespace::Value | Namespace::Constructor | Namespace::Label => false,
+        };
+        #[cfg(test)]
+        let numbered = numbered || self.number_values;
+        if numbered {
+            self.new_environment();
+        }
     }
 
     /// 1 step, one load: the innermost binder of `key`, ignoring opened
@@ -643,6 +709,7 @@ impl Scopes {
             opens: self.opens.len() as u32,
             tables: self.tables.len() as u32,
             members: self.members.len() as u32,
+            environments: self.last_environment,
         };
     }
 
@@ -659,6 +726,8 @@ impl Scopes {
         }
         // Bindings made in scope 0 after the freeze.
         self.undo_to(frozen.log);
+        self.last_environment = frozen.environments;
+        self.environment = frozen.environments;
         // Layers scope 0 opened after the freeze: one load each through
         // `older` (layers are appended, so an older layer has a lower index).
         if self.current != NONE {
@@ -771,6 +840,7 @@ impl Scopes {
             older: scope.opens,
         });
         scope.opens = index;
+        self.new_environment();
         self.opens.push(Open {
             loc,
             root,
@@ -1003,6 +1073,19 @@ impl Scopes {
         }
     }
 
+    /// Amortized O(1), no step: no unit has `name` until [`Scopes::reset`]. The
+    /// unit being checked is hidden so from its own code, whatever its source
+    /// knows of an earlier one (compiler/ml/env.ml:1094, 1134).
+    pub fn hide_unit(&mut self, name: Name) {
+        self.grow_unit_heads(name);
+        debug_assert!(
+            matches!(self.unit_heads[name.0 as usize], NONE | MISSING),
+            "found before"
+        );
+        self.unit_heads[name.0 as usize] = MISSING;
+        self.missing_units.push(name);
+    }
+
     /// 2 steps, one load when this unit asked before (the second is the read
     /// it logs); otherwise one call of `source`, and
     /// [`Scopes::add_unit`] when the worker has not read that segment, or
@@ -1165,7 +1248,7 @@ mod tests {
             Namespace => 1, Key => 4, Binder => 4, BinderKind => 1, Scope => 12,
             TableId => 4, Table => 12, Member => 12, Layer => 12, Open => 16,
             ShadowNote => 8, Resolved => 4, Found => 8, UnitSlot => 16,
-            Warning => 16, WarningKind => 1, Frozen => 28, GroupUse => 8,
+            Warning => 16, WarningKind => 1, Frozen => 32, GroupUse => 8,
         );
         // What the walk passes down or stores per node.
         assert!(std::mem::size_of::<Found>() <= 16);

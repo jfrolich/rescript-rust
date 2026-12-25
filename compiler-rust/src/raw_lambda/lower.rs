@@ -54,7 +54,7 @@ pub enum Built {
         /// What the constructor returned.
         result: Lam,
     },
-    /// `make_apply`, lowering's copy of `LamArena::apply`.
+    /// `LamArena::apply`.
     Apply {
         /// Callee.
         func: Lam,
@@ -313,7 +313,7 @@ impl<T: ConstructorTrace> Lowering<'_, T> {
             status: ApplyStatus::Uncurry,
         };
         if T::ON {
-            let result = make_apply(self.a, func, &args, ap_info.clone());
+            let result = self.a.apply(func, &args, ap_info.clone());
             self.trace.built(Built::Apply {
                 func,
                 args: SmallVec::from_slice(&args),
@@ -322,7 +322,7 @@ impl<T: ConstructorTrace> Lowering<'_, T> {
             });
             result
         } else {
-            make_apply(self.a, func, &args, ap_info)
+            self.a.apply(func, &args, ap_info)
         }
     }
 
@@ -601,118 +601,6 @@ fn polyvar_block_tag_constant(name: &str) -> Constant {
         Some(i) => Constant::Int { i, comment: None },
         None => Constant::String(name.to_string()),
     }
-}
-
-/// `Lambda.apply` (lambda.ml): eta-reduce an applied primitive wrapper and
-/// push the application under `let`s that bind a function. An async function
-/// or one with a directive stays a function (lambda.ml:1096-1097,
-/// `lfunction_can_be_inlined`).
-fn make_apply(a: &mut LamArena, func: Lam, args: &[Lam], ap_info: ApInfo) -> Lam {
-    match a.node(func) {
-        Node::Function { body, info } => {
-            if crate::lambda::lam_analysis::lfunction_can_be_inlined(a, info)
-                && let Some(reduced) = eta_reduce_function_apply(a, info, body, args, &ap_info)
-            {
-                return reduced;
-            }
-            a.apply_raw(func, args, ap_info)
-        }
-        Node::Let {
-            kind,
-            id,
-            value,
-            body,
-        } if matches!(a.node(body), Node::Function { .. }) => {
-            let body = make_apply(a, body, args, ap_info);
-            a.let_with(kind, id, value, body)
-        }
-        _ => a.apply_raw(func, args, ap_info),
-    }
-}
-
-fn eta_reduce_function_apply(
-    a: &mut LamArena,
-    function: crate::lambda::arena::FuncId,
-    body: Lam,
-    args: &[Lam],
-    ap_info: &ApInfo,
-) -> Option<Lam> {
-    let params: Vec<Ident> = a.params(function).to_vec();
-    match a.as_prim(body) {
-        Some((
-            wrap @ (Primitive::PnullToOpt
-            | Primitive::PnullUndefinedToOpt
-            | Primitive::PisNull
-            | Primitive::PisNullUndefined
-            | Primitive::Ptypeof),
-            [inner_call],
-            _,
-        )) => {
-            let wrap = wrap.clone();
-            let (inner, inner_args, _) = a.as_prim(*inner_call)?;
-            let inner = inner.clone();
-            let eta_args = eta_conversion_args(a, &inner, &params, inner_args, args)?;
-            // lambda.ml `apply` builds the result through the folding `prim`.
-            let inner = a.prim(inner, &eta_args, ap_info.loc);
-            Some(a.prim(wrap, &[inner], ap_info.loc))
-        }
-        Some((
-            Primitive::PnullToOpt
-            | Primitive::PnullUndefinedToOpt
-            | Primitive::PisNull
-            | Primitive::PisNullUndefined
-            | Primitive::Ptypeof,
-            _,
-            _,
-        )) => None,
-        Some((inner, inner_args, _)) => {
-            let inner = inner.clone();
-            let eta_args = eta_conversion_args(a, &inner, &params, inner_args, args)?;
-            Some(a.prim(inner, &eta_args, ap_info.loc))
-        }
-        None => {
-            let Node::Sequence(first, second) = a.node(body) else {
-                return None;
-            };
-            let (inner, inner_args, _) = a.as_prim(first)?;
-            if !a.is_const(second) {
-                return None;
-            }
-            let inner = inner.clone();
-            let eta_args = eta_conversion_args(a, &inner, &params, inner_args, args)?;
-            let call = a.prim(inner, &eta_args, ap_info.loc);
-            Some(a.seq(call, second))
-        }
-    }
-}
-
-/// `Lambda.is_eta_conversion_exn` behind `evaluates_args_as_call`
-/// (lambda.ml:760-771): `&&` and `||` may skip their right operand, so the
-/// call's argument for it must be one whose evaluation does nothing.
-fn eta_conversion_args(
-    a: &LamArena,
-    primitive: &Primitive,
-    params: &[Ident],
-    inner_args: &[Lam],
-    outer_args: &[Lam],
-) -> Option<Vec<Lam>> {
-    if !a.evaluates_args_as_call(primitive, outer_args) {
-        return None;
-    }
-    if params.len() != inner_args.len() || params.len() != outer_args.len() {
-        return None;
-    }
-    params
-        .iter()
-        .zip(inner_args)
-        .zip(outer_args)
-        .map(
-            |((param, inner_arg), outer_arg)| match a.as_var(*inner_arg) {
-                Some(id) if param.same(&id) => Some(*outer_arg),
-                _ => None,
-            },
-        )
-        .collect()
 }
 
 fn bool_const(a: &mut LamArena, value: bool) -> Lam {
@@ -1068,6 +956,30 @@ mod tests {
             panic!("expected Lapply");
         };
         assert_eq!(apply.ap_info.status, ApplyStatus::Uncurry);
+    }
+
+    /// `((a, b) => a + b)(1, 2)` is `3` when it is built, so matching sees the
+    /// constant.
+    #[test]
+    fn applying_a_primitive_wrapper_to_constants_folds_when_built() {
+        let b = RawArena::new();
+        let (x, y) = (Ident::create_local("x"), Ident::create_local("y"));
+        let int = |i| b.const_(Constant::Int { i, comment: None });
+        let raw = b.apply(
+            b.function_(
+                2,
+                &[x, y],
+                b.prim(Primitive::Paddint, &[b.var(x), b.var(y)], LamLoc::NONE),
+                crate::lambda::FunctionAttribute::default(),
+                LamLoc::NONE,
+            ),
+            &[int(1), int(2)],
+            ApInfo {
+                loc: LamLoc::NONE,
+                status: ApplyStatus::Na,
+            },
+        );
+        assert!(matches!(b.get().as_const(raw), Some(Constant::Int { i: 3, .. })));
     }
 
     #[test]

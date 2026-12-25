@@ -11,16 +11,20 @@ use super::decl::Decls;
 use super::expand::TypeTable;
 use super::foreign;
 use super::graph::{Graph, NONE};
+use super::name_table::Name;
 use super::names::{ModuleShape, PathError, PathErrorKind};
-use super::scope::{Found, Namespace, Resolved, Scopes, UnitSource};
+use super::scope::{Binder, Found, Key, Namespace, Resolved, Scopes, UnitSource};
 use super::unify::Checker;
 use super::walk::typetexp::{Annot, AnnotState};
+use super::walk::{Error, ErrorKind, WalkState, Walker};
 use super::{Declined, Stop};
+use crate::js_ir::printer::convert_ident_cow;
 use crate::parse_arena::{CoreTypeIdx, ParseArena};
 use crate::parser::ast::{
     Attribute, ClosedFlag, ConstructorArguments, ConstructorDeclaration, CoreTypeDesc,
     PrimitiveRepr, PrivateFlag, RecFlag, SignatureItem, SignatureItemDesc, StructureItem,
-    StructureItemDesc, TypeDeclaration, TypeDeclarationOrigin, TypeKind, ValueDescription,
+    StructureItemDesc, TypeDeclaration, TypeDeclarationOrigin, TypeKind, ValueBinding,
+    ValueDescription,
 };
 
 /// The parse tree of a unit: 24 bytes, passed once a unit and once an item.
@@ -44,7 +48,10 @@ impl<'a> From<&'a Vec<SignatureItem>> for Items<'a> {
 
 /// What an item is to the checker.
 enum Item<'a> {
-    Types(&'a [TypeDeclaration]),
+    /// A group, and whether it is recursive.
+    Types(bool, &'a [TypeDeclaration]),
+    /// A `let` that is not recursive.
+    Values(&'a [ValueBinding]),
     /// An attribute that says nothing to a checker of types.
     Nothing,
     Declined(Declined),
@@ -61,6 +68,7 @@ impl<'a> Items<'a> {
 
     /// O(1): the group of type declarations at `item`, and whether it is
     /// recursive; `None` for an item of another kind.
+    #[cfg(test)]
     pub fn group(self, item: u32) -> Option<(bool, &'a [TypeDeclaration])> {
         let types = match self {
             Items::Implementation(items) => match &items[item as usize].pstr_desc {
@@ -78,14 +86,18 @@ impl<'a> Items<'a> {
     /// O(1) plus one comparison of an attribute's name: the one place that
     /// says what each kind of item is. No arm is a rest: a kind added to the
     /// tree does not compile until it is decided here.
-    fn item(self, arena: &ParseArena, at: usize) -> Item<'a> {
+    fn item(self, arena: &'a ParseArena, at: usize) -> Item<'a> {
         let reason = match self {
             Items::Implementation(items) => match &items[at].pstr_desc {
-                StructureItemDesc::Pstr_type(types) => return Item::Types(&types.1),
-                StructureItemDesc::Pstr_attribute(attribute) => return floating(arena, attribute),
-                StructureItemDesc::Pstr_eval(_) | StructureItemDesc::Pstr_value(_) => {
-                    Declined::Expression
+                StructureItemDesc::Pstr_type(types) => {
+                    return Item::Types(types.0 == RecFlag::Recursive, &types.1);
                 }
+                StructureItemDesc::Pstr_attribute(attribute) => return floating(arena, attribute),
+                StructureItemDesc::Pstr_value((RecFlag::Nonrecursive, bindings)) => {
+                    return Item::Values(arena.vb_list(*bindings));
+                }
+                StructureItemDesc::Pstr_eval(_)
+                | StructureItemDesc::Pstr_value((RecFlag::Recursive, _)) => Declined::Expression,
                 StructureItemDesc::Pstr_primitive(value) => value_reason(arena, value),
                 StructureItemDesc::Pstr_typext(_) => Declined::ExtensibleType,
                 StructureItemDesc::Pstr_exception(_) => Declined::Exception,
@@ -100,7 +112,9 @@ impl<'a> Items<'a> {
                 StructureItemDesc::Pstr_derived(_) => Declined::DerivedItem,
             },
             Items::Interface(items) => match &items[at].psig_desc {
-                SignatureItemDesc::Psig_type(types) => return Item::Types(&types.1),
+                SignatureItemDesc::Psig_type(types) => {
+                    return Item::Types(types.0 == RecFlag::Recursive, &types.1);
+                }
                 SignatureItemDesc::Psig_attribute(attribute) => return floating(arena, attribute),
                 SignatureItemDesc::Psig_value(value) => value_reason(arena, value),
                 SignatureItemDesc::Psig_typext(_) => Declined::ExtensibleType,
@@ -158,31 +172,24 @@ fn value_reason(arena: &ParseArena, value: &ValueDescription) -> Declined {
 pub struct Group {
     /// Its item.
     pub item: u32,
-    /// The type index of its first declaration, written when the group is
-    /// checked. The others follow it.
+    /// The type index of its first declaration. The others follow it.
     pub first: u32,
 }
 
 /// The first feature of the unit, in the order of its items, that no slice
-/// builds; or its groups of type declarations, in order, pushed on `groups`.
-/// A unit with an interface declines when nothing else does: its inclusion in
-/// the interface is a part of its check and is not built.
+/// builds. A unit with an interface declines when nothing else does: its
+/// inclusion in the interface is a part of its check and is not built. No `let`
+/// is entered: what is in one declines where the walk meets it (CHECKER_REWRITE
+/// 10.22, decision 91).
 ///
-/// Cost: 1 step an item and [`scan_group`]; nothing is allocated beyond the
-/// growth of `groups`.
-pub fn scan_unit(unit: &Unit<'_>, groups: &mut Vec<Group>) -> Result<(), Declined> {
+/// Cost: 1 step an item and [`scan_group`]; nothing is allocated.
+pub fn scan_unit(unit: &Unit<'_>) -> Result<(), Declined> {
     for at in 0..unit.items.len() {
         #[cfg(test)]
         super::steps::tick();
         match unit.items.item(unit.arena, at) {
-            Item::Types(declarations) => {
-                scan_group(unit.arena, declarations)?;
-                groups.push(Group {
-                    item: at as u32,
-                    first: NONE,
-                });
-            }
-            Item::Nothing => {}
+            Item::Types(_, declarations) => scan_group(unit.arena, declarations)?,
+            Item::Values(_) | Item::Nothing => {}
             Item::Declined(reason) => return Err(reason),
         }
     }
@@ -360,7 +367,8 @@ pub struct Opens<'a> {
 
 /// What [`Worker::check_unit`] is given. Passed by reference, once a unit.
 pub struct Unit<'a> {
-    /// Its module's name: an `-open` of it is skipped.
+    /// Its module's name: an `-open` of it is skipped, and no path starts with
+    /// it.
     pub name: &'a str,
     pub arena: &'a ParseArena,
     pub items: Items<'a>,
@@ -376,11 +384,15 @@ pub struct Worker {
     pub scopes: Scopes,
     pub decls: Decls,
     pub st: AnnotState,
-    /// The groups of the unit being checked.
+    pub w: WalkState,
+    /// The groups of the unit being checked, in the order of its items.
     pub groups: Vec<Group>,
     /// By [`Name`](super::name_table::Name): the generation of the unit that
     /// last declared a type of that name; `generation` is one a unit.
     named: Vec<u32>,
+    /// The same for the values a unit exports, by the name JavaScript gives
+    /// them.
+    js_names: Vec<u32>,
     generation: u32,
 }
 
@@ -426,8 +438,10 @@ impl Worker {
             scopes: Scopes::new(),
             decls: Decls::default(),
             st: AnnotState::default(),
+            w: WalkState::default(),
             groups: Vec::new(),
             named: Vec::new(),
+            js_names: Vec::new(),
             generation: 0,
         };
         worker.scopes.enter();
@@ -449,12 +463,13 @@ impl Worker {
     ///
     /// Nothing is printed, published or kept: a warning is a row that goes
     /// with the unit. An implementation with an interface, and any unit with
-    /// an item that is not a type declaration or an attribute, is
+    /// an item that is not a type declaration, a `let` or an attribute, is
     /// `Stop::Declined`, so `Ok` says that every item was checked. The
     /// interface itself is a unit like any other.
     ///
     /// Cost: [`scan_unit`]; the opens, a few steps each; then
-    /// `Decls::check_group` of each group and 1 step a declaration. A unit
+    /// `Decls::check_group` of each group and 1 step a declaration, and
+    /// `Walker::value_item` of each `let`; at the end 1 step a value. A unit
     /// that the scan declines makes no node. No allocation but the growth of
     /// the worker's pools.
     pub fn check_unit(
@@ -478,41 +493,159 @@ impl Worker {
         source: &mut dyn UnitSource,
     ) -> Result<(), Stop> {
         debug_assert!(self.groups.is_empty(), "the unit before is forgotten");
-        scan_unit(unit, &mut self.groups).map_err(Stop::Declined)?;
+        scan_unit(unit).map_err(Stop::Declined)?;
         self.scopes.enter();
+        let own = self.scopes.names.intern(unit.name);
+        self.scopes.hide_unit(own);
         self.open_initial(unit, source)?;
         self.scopes.enter();
         self.generation = match self.generation.checked_add(1) {
             Some(generation) => generation,
             None => {
                 self.named.clear();
+                self.js_names.clear();
                 1
             }
         };
-        for at in 0..self.groups.len() {
-            let (recursive, group) = unit
-                .items
-                .group(self.groups[at].item)
-                .expect("the scan found a group");
-            let Worker {
-                c,
-                scopes,
-                decls,
-                st,
-                ..
-            } = self;
-            let mut annot = Annot {
-                c,
-                scopes,
-                arena: unit.arena,
-                st,
-                units: source,
+        for at in 0..unit.items.len() {
+            // Of the module after `Pervasives`, an open, a group.
+            self.c.set_env(self.scopes.environment);
+            match unit.items.item(unit.arena, at) {
+                Item::Types(recursive, group) => {
+                    // The declarations are later than every type of a value so
+                    // far, so a variable left in one cannot become them
+                    // (`init_def (Ident.current_time ())`,
+                    // compiler/ml/typemod.ml:1696; `get_level`,
+                    // compiler/ml/ctype.ml:562). Without such a variable
+                    // nothing could, and they have no scope.
+                    if self.w.weak {
+                        self.c.g.begin_def();
+                    }
+                    let Worker {
+                        c,
+                        scopes,
+                        decls,
+                        st,
+                        ..
+                    } = self;
+                    let mut annot = Annot {
+                        c,
+                        scopes,
+                        arena: unit.arena,
+                        st,
+                        units: source,
+                    };
+                    decls.check_group(&mut annot, recursive, group)?;
+                    self.unique_names()?;
+                    let first = self.decls.group;
+                    if self.w.weak {
+                        let scope = self.c.g.level;
+                        for type_index in first..first + self.decls.group_len {
+                            self.c.types.rows[type_index as usize].scope = scope;
+                        }
+                        self.c.types.scoped += self.decls.group_len;
+                    }
+                    self.groups.push(Group {
+                        item: at as u32,
+                        first,
+                    });
+                }
+                Item::Values(bindings) => {
+                    let Worker {
+                        c,
+                        scopes,
+                        decls,
+                        st,
+                        w,
+                        ..
+                    } = self;
+                    let annot = Annot {
+                        c,
+                        scopes,
+                        arena: unit.arena,
+                        st,
+                        units: source,
+                    };
+                    Walker { annot, decls, w }.value_item(bindings)?;
+                }
+                Item::Nothing => {}
+                Item::Declined(reason) => return Err(Stop::Declined(reason)),
+            }
+        }
+        self.c.set_env(self.scopes.environment);
+        self.check_values()
+    }
+
+    /// Value `at` of `WalkState::exports` when the unit exports it: no later
+    /// value of the name replaced it (`simplify_signature`,
+    /// compiler/ml/typemod.ml:684-697). 1 step.
+    pub(super) fn exported(&self, at: usize) -> Option<Binder> {
+        #[cfg(test)]
+        super::steps::tick();
+        let binder = self.w.exports[at];
+        let key = self.scopes.binders.key[binder.0 as usize];
+        (self.scopes.heads[key as usize] == binder.0).then_some(binder)
+    }
+
+    /// `check_js_names ~toplevel:true` and `check_nongen_schemes` of what the
+    /// unit exports (compiler/ml/typemod.ml:1860-1864): two values with one name in
+    /// JavaScript are an error (`Js_name_clash`), and so is one whose type has a
+    /// variable that is not generic (`Non_generalizable`).
+    ///
+    /// Cost: 1 step a value, O(the names' bytes); when an item left such a
+    /// variable `Checker::closed_schema` of each. A name JavaScript cannot
+    /// have, and only that, is spelled anew, which allocates.
+    fn check_values(&mut self) -> Result<(), Stop> {
+        for at in 0..self.w.exports.len() {
+            let Some(binder) = self.exported(at) else {
+                continue;
             };
-            decls.check_group(&mut annot, recursive, group)?;
-            self.groups[at].first = self.decls.group;
-            self.unique_names()?;
+            let binder = binder.0 as usize;
+            let name = self.js_name(Key(self.scopes.binders.key[binder]).name());
+            if name.0 as usize >= self.js_names.len() {
+                self.js_names.resize(self.scopes.names.len() as usize, 0);
+            }
+            let last = &mut self.js_names[name.0 as usize];
+            if *last == self.generation {
+                return Err(self.refuse(ErrorKind::JsNameClash, binder));
+            }
+            *last = self.generation;
+            if self.w.weak {
+                let scheme = self.scopes.binders.payload[binder];
+                let ty = self.w.schemes[scheme as usize].ty;
+                if !self.c.closed_schema(ty) {
+                    return Err(self.refuse(ErrorKind::NonGeneralizable, binder));
+                }
+            }
         }
         Ok(())
+    }
+
+    /// The error `kind` of a value the unit exports. O(1).
+    #[cold]
+    fn refuse(&mut self, kind: ErrorKind, binder: usize) -> Stop {
+        self.w.error = Some(Error {
+            kind,
+            loc: self.scopes.binders.loc[binder],
+            a: binder as u32,
+        });
+        Stop::Error
+    }
+
+    /// The name of a value of the unit in JavaScript (`Ext_ident.convert`;
+    /// `default` stays, compiler/ml/typemod.ml:666-668). O(its bytes).
+    fn js_name(&mut self, name: Name) -> Name {
+        let text = self.scopes.names.text(name);
+        if text == "default" {
+            return name;
+        }
+        match convert_ident_cow(text) {
+            std::borrow::Cow::Borrowed(same) if same.len() == text.len() => name,
+            other => {
+                let other = other.into_owned();
+                self.scopes.names.intern(&other)
+            }
+        }
     }
 
     /// `check_name check_type` of the declarations of the last group
@@ -536,9 +669,10 @@ impl Worker {
 
     /// The modules a unit starts with, opened in the current scope.
     /// `Pervasives` and `Stdlib` are passed over when there is no such unit,
-    /// a module of an `-open` is an error then (`type_open_`,
-    /// compiler/core/res_compmisc.ml:42-46). One name interned a component and
-    /// [`Worker::open`] each.
+    /// a module of an `-open` is an error then. It is looked up as any path is
+    /// (`type_open_`, compiler/core/res_compmisc.ml:42-46): a module of an
+    /// earlier open comes before a unit of its name. One name interned a
+    /// component and [`Worker::open`] each.
     fn open_initial(&mut self, unit: &Unit<'_>, source: &mut dyn UnitSource) -> Result<(), Stop> {
         if !unit.opens.nopervasives {
             for name in ["Pervasives", "Stdlib"] {
@@ -546,11 +680,9 @@ impl Worker {
             }
         }
         for module in unit.opens.modules {
-            // A unit comes before a module of an opened one.
-            if module == unit.name || (!module.contains('.') && self.open_unit(module, source)?) {
-                continue;
+            if module != unit.name {
+                self.open_path(module, source)?;
             }
-            self.open_path(module, source)?;
         }
         Ok(())
     }
@@ -621,11 +753,14 @@ impl Worker {
             scopes,
             decls,
             st,
+            w,
             groups,
             named: _,
+            js_names: _,
             generation: _,
         } = self;
         decls.reset(c, scopes, st);
+        w.reset();
         groups.clear();
     }
 }

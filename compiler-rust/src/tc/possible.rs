@@ -9,7 +9,6 @@
 //! too, and a [`Choice`] keeps the heads of both.
 
 use super::decl::{MEMBER_ARGS_SHIFT, MEMBER_RESULT, RECORD, VARIANT};
-use super::expand::ExpandMode;
 use super::graph::{CONSTR, GENERIC, NONE, Speculation, TUPLE, Ty, VAR};
 use super::pattern::{
     FIELD_OPTIONAL, LONG, Pat, PatConstant, PatKind, PossibleMode, constant_index,
@@ -618,7 +617,7 @@ impl<'a> Walker<'a> {
         if split {
             // Nothing is split in a part typed whole: the newest is its own.
             let own = self.w.possible.choices.pop().expect("the or-pattern's");
-            self.annot.c.keep(own.token);
+            self.annot.c.g.keep(own.token);
         }
         at.typed = self.w.possible.typed(pat, left.before);
         Outcome::On
@@ -633,9 +632,8 @@ impl<'a> Walker<'a> {
         for &var in &self.w.possible.vars[vars.clone()] {
             c.generalize(var);
         }
-        for &var in &self.w.possible.vars[vars] {
-            let head = c.expand_head(var, ExpandMode::Safe).unwrap_or(var);
-            let node = c.g.nodes[c.g.repr(head).0 as usize];
+        for at in vars {
+            let node = self.head_of(self.w.possible.vars[at]);
             if node.tag() != VAR || node.level != GENERIC {
                 return Outcome::Fail;
             }
@@ -654,9 +652,7 @@ impl<'a> Walker<'a> {
     /// O(members) and no step; the members of a type of another unit are
     /// translated.
     fn pattern_of_type(&mut self, ty: Ty) -> Result<Option<(u32, bool)>, Stop> {
-        let c = &mut *self.annot.c;
-        let head = c.expand_head(ty, ExpandMode::Safe).unwrap_or(ty);
-        let node = c.g.nodes[c.g.repr(head).0 as usize];
+        let node = self.head_of(ty);
         let any = Pat {
             kind: PatKind::Any,
             flags: 0,

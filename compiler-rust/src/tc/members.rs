@@ -232,7 +232,7 @@ impl TypeTable {
     /// not captured yet.
     ///
     /// 1 step a manifest of the chain. No write, no instance.
-    pub fn end_of(&self, g: &Graph, mut type_index: u32) -> u32 {
+    pub fn end_of(&self, g: &mut Graph, mut type_index: u32) -> u32 {
         debug_assert!(!self.open_group);
         loop {
             #[cfg(test)]
@@ -250,7 +250,8 @@ impl TypeTable {
             let node = if body & RELATIVE != 0 {
                 g.template_nodes[(manifest.template.nodes + (body & !RELATIVE)) as usize]
             } else {
-                g.nodes[g.repr(Ty(body)).0 as usize]
+                let body = g.repr(Ty(body));
+                g.nodes[body.0 as usize]
             };
             if node.tag() != CONSTR {
                 return type_index;
@@ -297,9 +298,9 @@ impl<'a> Walker<'a> {
 
     /// Whether two types are one for the choice of a member: the two chains of
     /// manifests.
-    pub fn same_type(&self, left: u32, right: u32) -> bool {
-        let c = &*self.annot.c;
-        left == right || c.types.end_of(&c.g, left) == c.types.end_of(&c.g, right)
+    pub fn same_type(&mut self, left: u32, right: u32) -> bool {
+        let c = &mut *self.annot.c;
+        left == right || c.types.end_of(&mut c.g, left) == c.types.end_of(&mut c.g, right)
     }
 
     // ----- The members of a type, by position -----
@@ -385,9 +386,8 @@ impl<'a> Walker<'a> {
 
     /// The type a member belongs to, and its position there. O(1).
     pub fn owner(&mut self, member: u32) -> (u32, u32) {
-        let g = &self.annot.c.g;
-        let result = g.repr(self.decls.members[member as usize].result);
-        let owner = g.nodes[result.0 as usize].a;
+        let result = self.decls.members[member as usize].result;
+        let owner = self.node_of(result).a;
         (owner, member - self.members_of(owner).first)
     }
 
@@ -921,8 +921,8 @@ impl<'a> Walker<'a> {
             if fit != Fit::No && self.fit(other, written, fit == Fit::Whole)? < fit {
                 continue;
             }
-            let known = &self.decls.uses.chosen[start..];
-            if !known.iter().any(|&known| self.same_type(known, other)) {
+            let end = self.decls.uses.chosen.len();
+            if !(start..end).any(|at| self.same_type(self.decls.uses.chosen[at], other)) {
                 self.decls.uses.chosen.push(other);
             }
         }

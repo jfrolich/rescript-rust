@@ -7,9 +7,10 @@ use super::super::graph::{GENERIC, NONE, Ty};
 use super::super::pattern::{constructor, is_var};
 use super::super::scope::{BinderKind, USED};
 use super::{Flow, FrameKind, NONEXPANSIVE, Typed, Walk, Walker};
-use crate::parse_arena::ExprIdx;
+use crate::parse_arena::{ExprIdx, PatIdx};
 use crate::parser::ast;
 use crate::parser::ast::ExpressionDesc;
+use std::ops::Range;
 
 const BOOL: u32 = predefined_index("bool");
 
@@ -99,9 +100,8 @@ impl<'a> Walker<'a> {
     /// Cost: 1 step a case and [`Walker::pattern`]; a unification a case and an
     /// instance when the type is generic; the generalization of each row.
     fn match_patterns(&mut self, cases: &[ast::Case], matched: Ty) -> Result<(), Stop> {
-        let g = &self.annot.c.g;
-        let generic = g.nodes[g.repr(matched).0 as usize].level == GENERIC;
-        let propagate = generic || !self.irrefutable_shape(cases);
+        let generic = self.node_of(matched).level == GENERIC;
+        let propagate = generic || !self.one_variable(cases);
         if propagate {
             self.annot.c.g.begin_def();
         }
@@ -142,18 +142,47 @@ impl<'a> Walker<'a> {
             self.unify_pat(cases[0].pc_lhs, one, instance)?;
         }
         if propagate {
-            self.annot.c.g.end_def();
-            for at in rows..self.w.pats.rows.len() {
-                let ty = self.w.pats.rows[at].ty;
-                self.annot.c.generalize(ty);
-            }
+            self.leave_patterns(rows);
         }
+        Ok(())
+    }
+
+    /// The level the patterns were typed at is left, and the types of the rows
+    /// from `rows` on are generalized (4873-4874). The walks over the types.
+    fn leave_patterns(&mut self, rows: usize) {
+        self.annot.c.g.end_def();
+        for at in rows..self.w.pats.rows.len() {
+            let ty = self.w.pats.rows[at].ty;
+            self.annot.c.generalize(ty);
+        }
+    }
+
+    /// The pattern of a parameter of type `ty` (4056-4090): what
+    /// [`Walker::match_patterns`] does for one case. Its variables are made, not
+    /// bound. [`Walker::pattern`], and for one that is no variable the
+    /// generalization of its rows.
+    pub(super) fn parameter(&mut self, pattern: PatIdx, ty: Ty) -> Result<(), Stop> {
+        self.begin_patterns();
+        let generic = self.node_of(ty).level == GENERIC;
+        if !generic && is_var(self.annot.arena, pattern) {
+            self.pattern(pattern, ty, BinderKind::Variable)?;
+            return Ok(());
+        }
+        self.annot.c.g.begin_def();
+        let rows = self.w.pats.rows.len();
+        let expected = self.instance_of(ty);
+        self.pattern(pattern, expected, BinderKind::Variable)?;
+        if generic {
+            let instance = self.instance_of(ty);
+            self.unify_pat(pattern, expected, instance)?;
+        }
+        self.leave_patterns(rows);
         Ok(())
     }
 
     /// `needs_exhaust_check` is false (4803-4813): the one case is a variable or
     /// `_`.
-    fn irrefutable_shape(&self, cases: &[ast::Case]) -> bool {
+    fn one_variable(&self, cases: &[ast::Case]) -> bool {
         matches!(cases, [only] if is_var(self.annot.arena, only.pc_lhs))
     }
 
@@ -200,9 +229,7 @@ impl<'a> Walker<'a> {
         self.w.cases[case].guard = run as u32;
     }
 
-    /// `type_cases` after the bodies (4911-4934): are all values matched, now; and is
-    /// every case needed, at the end of the unit. A single variable without a
-    /// guard needs neither. The row of the node says what was found:
+    /// `type_cases` after the bodies. The row of the node says what was found:
     /// [`switch_row`].
     fn leave_switch(&mut self, node: ExprIdx, cases: &[ast::Case]) -> Result<Flow, Stop> {
         let frame = *self.w.frames.last().expect("a frame is open");
@@ -210,24 +237,10 @@ impl<'a> Walker<'a> {
         let first = self.w.values[base + FIRST];
         let end = first + cases.len() as u32;
         let matched = Ty(self.w.values[base + MATCHED]);
+        let checked = !self.one_variable(cases);
         let mut partial = Partial::Total;
-        let checked = !self.irrefutable_shape(cases);
         if checked || cases[0].pc_guard.is_some() {
-            self.annot.c.g.begin_def();
-            let ty = self.kept_type(matched);
-            let loc = self.location(node);
-            partial = exhaust::check_partial(self, ty, loc, first..end)?;
-            if checked {
-                let row = self.w.delayed.len() as u32;
-                self.w.delayed.push(DelayedMatch {
-                    ty,
-                    first,
-                    len: cases.len() as u32,
-                    warnings: frame.walk.warnings,
-                });
-                self.annot.scopes.arm_match(row);
-            }
-            self.annot.c.g.end_def();
+            partial = self.check_cases(node, matched, first..end, checked, frame.walk.warnings)?;
         }
         let flags = self.w.values[base + FLAGS];
         let ty = Ty(self.w.values[base + RESULT]);
@@ -236,6 +249,39 @@ impl<'a> Walker<'a> {
         self.pop_frame();
         let ty = self.instance_of(ty);
         Ok(self.done(node, Typed { ty, flags }, switch_row(first, partial)))
+    }
+
+    /// The two checks of a match at `node` (4911-4934): are all values of `ty`
+    /// matched, now; and with `delayed` whether every case is needed, at the end
+    /// of the unit. [`Walker::kept_type`] and `exhaust::check_partial`.
+    pub(super) fn check_cases(
+        &mut self,
+        node: ExprIdx,
+        ty: Ty,
+        cases: Range<u32>,
+        delayed: bool,
+        warnings: u32,
+    ) -> Result<Partial, Stop> {
+        #[cfg(test)]
+        if self.w.assume_total {
+            return Ok(Partial::Total);
+        }
+        self.annot.c.g.begin_def();
+        let ty = self.kept_type(ty);
+        let loc = self.location(node);
+        let partial = exhaust::check_partial(self, ty, loc, cases.clone())?;
+        if delayed {
+            let row = self.w.delayed.len() as u32;
+            self.w.delayed.push(DelayedMatch {
+                ty,
+                first: cases.start,
+                len: cases.end - cases.start,
+                warnings,
+            });
+            self.annot.scopes.arm_match(row);
+        }
+        self.annot.c.g.end_def();
+        Ok(partial)
     }
 
     /// The type matched as it is now (`Subst.for_saving`, 4908-4913): the check at

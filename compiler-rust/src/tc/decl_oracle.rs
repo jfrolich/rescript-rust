@@ -964,7 +964,19 @@ fn old_options() -> CompilerOptions {
 
 /// The canonical signature today's checker gives a text, or its error.
 pub(crate) fn todays_answer(registry: &ModuleRegistry, text: &str) -> Result<String, String> {
-    let options = old_options();
+    todays_answer_opened(registry, &[], text)
+}
+
+/// The same with an `-open` for each of `opens`.
+pub(crate) fn todays_answer_opened(
+    registry: &ModuleRegistry,
+    opens: &[String],
+    text: &str,
+) -> Result<String, String> {
+    let options = CompilerOptions {
+        open_modules: opens.to_vec(),
+        ..old_options()
+    };
     match compile_source_in_process(text, "Case.res", "Case", &options, registry, false, None) {
         Err(error) => Err(error.to_string()),
         Ok(compiled) => {
@@ -2251,6 +2263,18 @@ impl std::ops::DerefMut for NewSide {
     }
 }
 
+/// Whose nodes [`NewSide::print`] prints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Nodes {
+    /// A declaration's own: every one is generic, and a variable's name is
+    /// printed.
+    Declaration,
+    /// A value's own: a part that a later item gave its type is not generic.
+    Value,
+    /// An instance: no name is printed.
+    Instance,
+}
+
 /// Units today's checker compiled, for both sides: its registry of them, and
 /// their segments.
 pub(crate) struct Library {
@@ -2423,7 +2447,7 @@ impl NewSide {
         for member in &members {
             roots.extend_from_slice(&self.decls.types[member.types()]);
         }
-        let mut printed = self.print(&roots, true).into_iter();
+        let mut printed = self.print(&roots, Nodes::Declaration).into_iter();
         if row.manifest.0 != NONE {
             let manifest = self.c.types.manifests[info.manifest as usize];
             let base = self.c.g.nodes.len() as u32;
@@ -2445,7 +2469,7 @@ impl NewSide {
             // `Decls::settle_parameters` binds the declaration's own nodes
             // after its manifest was captured: the parameters can have a
             // type where the manifest's have a variable no use can reach.
-            let (instance, roots) = (self.print(&instance, false), self.print(&roots, false));
+            let (instance, roots) = (self.print(&instance, Nodes::Instance), self.print(&roots, Nodes::Instance));
             assert!(instance == roots || info.reserved & PLAIN_PARAMS == 0, "{instance:?} {roots:?}");
         }
         for member in &members {
@@ -2577,7 +2601,7 @@ impl NewSide {
         );
         // A universal variable the field does not bind stays one: it left
         // its binder through an argument an abbreviation drops.
-        let mut own = self.print(&own, false);
+        let mut own = self.print(&own, Nodes::Instance);
         let bound = own.split_off(own.len() - bound);
         for text in &mut own {
             for variable in &bound {
@@ -2585,7 +2609,7 @@ impl NewSide {
             }
         }
         own.extend(bound.iter().map(|variable| variable.replace('!', "'")));
-        assert_eq!(self.print(&instance, false), own);
+        assert_eq!(self.print(&instance, Nodes::Instance), own);
     }
 
     /// The path of a type of another unit, as its row spells it.
@@ -2651,16 +2675,14 @@ impl NewSide {
     }
 
     /// The types of a declaration as text, nodes and variables numbered in
-    /// the order first met. `scheme` says they are the declaration's own
-    /// nodes: every one is generic, and a variable's name is printed. An
-    /// instance has neither.
-    fn print(&mut self, types: &[Ty], scheme: bool) -> Vec<String> {
+    /// the order first met.
+    pub fn print(&mut self, types: &[Ty], nodes: Nodes) -> Vec<String> {
         let mut seen = (Vec::new(), Vec::new());
         types
             .iter()
             .map(|&ty| {
                 let mut out = String::new();
-                self.write_type(&mut out, ty, scheme, &mut seen);
+                self.write_type(&mut out, ty, nodes, &mut seen);
                 out
             })
             .collect()
@@ -2671,12 +2693,12 @@ impl NewSide {
         &mut self,
         out: &mut String,
         ty: Ty,
-        scheme: bool,
+        nodes: Nodes,
         seen: &mut (Vec<Ty>, Vec<Ty>),
     ) {
         let ty = self.c.g.repr(ty);
         let node = self.c.g.nodes[ty.0 as usize];
-        if scheme {
+        if nodes == Nodes::Declaration {
             assert_eq!(node.level, GENERIC, "a declaration is generalized");
         }
         let extra = (node.head & EXTENDED != 0).then(|| self.c.extras.descriptors[node.a as usize]);
@@ -2696,14 +2718,14 @@ impl NewSide {
         }
         if node.tag() == VAR {
             let _ = write!(out, "'{number}");
-            if scheme && node.a != NONE {
+            if nodes != Nodes::Instance && node.a != NONE {
                 let _ = write!(out, ":{}", self.scopes.names.text(Name(node.a)));
             }
             return;
         }
         if let Some(name) = univar {
             let _ = write!(out, "!{number}");
-            if scheme && name != NONE {
+            if nodes != Nodes::Instance && name != NONE {
                 let _ = write!(out, ":{}", self.scopes.names.text(Name(name)));
             }
             return;
@@ -2737,10 +2759,10 @@ impl NewSide {
                 for at in 1..node.arity() {
                     out.push_str(if at == 1 { "" } else { ", " });
                     let bound = self.c.g.lists[(node.b + at) as usize];
-                    self.write_type(out, bound, scheme, seen);
+                    self.write_type(out, bound, nodes, seen);
                 }
                 out.push_str("] ");
-                self.write_type(out, self.c.g.lists[node.b as usize], scheme, seen);
+                self.write_type(out, self.c.g.lists[node.b as usize], nodes, seen);
                 out.push(')');
                 return;
             }
@@ -2755,10 +2777,10 @@ impl NewSide {
                         out.push_str(self.scopes.names.text(Name(param.label >> 1)));
                         out.push(':');
                     }
-                    self.write_type(out, param.ty, scheme, seen);
+                    self.write_type(out, param.ty, nodes, seen);
                 }
                 out.push_str(") => ");
-                self.write_type(out, Ty(node.a), scheme, seen);
+                self.write_type(out, Ty(node.a), nodes, seen);
                 out.push(')');
                 return;
             }
@@ -2768,7 +2790,7 @@ impl NewSide {
         for at in 0..node.arity() {
             out.push_str(if at == 0 { "" } else { ", " });
             let child = self.c.g.lists[(first + at) as usize];
-            self.write_type(out, child, scheme, seen);
+            self.write_type(out, child, nodes, seen);
         }
         out.push_str(close);
         out.push(')');

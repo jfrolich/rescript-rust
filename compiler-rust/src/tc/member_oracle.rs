@@ -820,6 +820,11 @@ impl Maker {
     /// Declare a type whose needs are declared, if it can be.
     fn declare(&mut self) -> Option<Tree> {
         let row = self.pick(DECLARED.len());
+        // A private or re-exported type of the unit declines
+        // (`Declined::PrivateType`, `Reexport`): those are the library's here.
+        if DECLARED[row].body.starts_with("private ") || DECLARED[row].body.contains(" = ") {
+            return None;
+        }
         let ready = DECLARED[row].needs.iter().all(|need| self.own.contains(need));
         if self.own.contains(&row) || !ready {
             return None;
@@ -952,40 +957,62 @@ pub(crate) struct Report {
     pub place: String,
 }
 
-/// What a report starts with, and the word for it. The first that fits.
-pub(crate) const KINDS: [(&str, &str); 18] = [
-    ("has type", "clash"),
-    ("but this pattern matches", "clash"),
-    ("but this is being used", "clash"),
-    ("but it's expected", "clash"),
+/// Words of a report (`report_error`, compiler/ml/typecore.ml and
+/// typetexp.ml), and the one that stands for them. The first that fits.
+pub(crate) const KINDS: [(&str, &str); 28] = [
+    // The walk writes no error for a declaration (`Stop::Error` of
+    // walk/typetexp.rs): only that one is refused is compared.
+    ("This type constructor,", "declaration"),
+    ("must occur on both sides", "or-pattern"),
+    ("of this or-pattern has type", "or-clash"),
+    ("is bound several times", "bound twice"),
+    ("is defined several times", "label twice"),
+    ("This variant constructor", "arity"),
+    ("does not belong to type", "name"),
+    ("but is mixed here with fields", "clash"),
+    ("belongs to", "name"),
     ("can't be found", "unbound"),
-    ("constructor", "constructor"),
-    ("field", "field"),
-    ("bound several times", "bound twice"),
-    ("Variable", "or-pattern"),
-    ("this |-pattern", "or-pattern"),
-    ("private", "private"),
+    ("trying to access the record field", "unbound"),
+    ("refers to a record field", "unbound"),
+    ("is not optional in type", "optional"),
+    ("is polymorphic.", "polymorphic"),
+    ("is not mutable", "mutable"),
+    ("required record fields are missing", "missing"),
+    ("Empty record literal", "empty"),
     ("less general", "general"),
-    ("not mutable", "mutable"),
-    ("dict", "dict"),
-    ("Cannot create values", "private"),
+    ("Cannot create values of the private type", "private"),
+    ("intervals are supported", "interval"),
     ("contains type variables", "weak"),
-    ("interval", "interval"),
-    ("range", "literal"),
+    ("a dict", "dict"),
+    ("nteger literal", "literal"),
+    ("Unknown modifier", "literal"),
+    ("expected to have", "clash"),
+    ("is expected to return", "clash"),
+    ("must always be of type", "clash"),
+    ("pattern was expected", "clash"),
 ];
 
 /// The place of a report: the text after `Case.res:` or another file's name.
 /// The kind is for the summary; the tests compare the new checker's
 /// `ErrorKind` with the word through [`KINDS`].
 pub(crate) fn report(text: &str) -> Report {
+    // Colours and line breaks fall between any two words.
+    let mut plain = String::new();
+    let mut parts = text.split('\u{1b}');
+    plain += parts.next().unwrap_or("");
+    for part in parts {
+        plain += part.split_once('m').map_or("", |(_, rest)| rest);
+    }
+    let words: Vec<&str> = plain.split_whitespace().collect();
+    let words = words.join(" ");
     let place = text.lines().find_map(|line| {
         let at = line.find(".res:")? + 5;
         let end = line[at..].find(|c: char| !matches!(c, '0'..='9' | ':' | '-'));
         Some(line[at..].get(..end.unwrap_or(line.len() - at))?.to_string())
     });
-    let words = KINDS.iter().find(|(words, _)| text.contains(words));
+    let kind = KINDS.iter().find(|(known, _)| words.contains(known));
     Report {
-        kind: words.map_or("other", |(_, kind)| kind),
+        kind: kind.map_or("other", |(_, kind)| kind),
         place: place.unwrap_or_default(),
     }
 }
