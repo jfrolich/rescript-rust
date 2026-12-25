@@ -16367,8 +16367,10 @@ item: its oracle is the general form, which is ordinary syntax.
      decision to reopen.
 221. **`Stop::General`** is that answer, a third beside `Declined` and `Error`; `Stop` stays one byte. It is no
      refusal and no reason in the coverage. The driver makes the general form once and offers the unit again. That
-     answer stands. A unit offered from its general form has no plan, so it cannot answer so twice. When the
-     second answer sends the unit down the old road, that road gets the general form already made.
+     answer stands. A unit offered from its general form has no plan, so it cannot answer so twice. Accepted, it is
+     finished with that arena and tree, which its rows are indexed by. When the
+     second answer sends the unit down the old road, that road gets the general form already made and starts with
+     plans off, as today's loop goes on after `AttemptRetry::DerivedFallback`.
      Under `both` today's checker decides for itself, and that one falls back and the other does not is a difference.
 222. **An error inside a discharge is `General`, a decline stays a decline** with its own reason: an
      obligation runs the functions of the walk, and they say what they do not know. `DerivedItem` is never such a
@@ -16433,7 +16435,7 @@ need no node are taken out of `enter_ident`; the others exist.
      pub struct DerivedRows {
          pub bindings: Vec<Binder>,             // 4
          pub obligations: Vec<ObligationRow>,   // 12
-         pub types: Vec<Ty>,                    // of arguments of constructors
+         pub types: Vec<Ty>,                    // the argument of a label, those of a constructor
          vars: Vec<Ty>, stack: Vec<Ty>,         // scratch
      }
      #[repr(C)] pub struct ObligationRow { pub resolved: u32, pub ty: Ty, pub types: u32 }
@@ -16442,11 +16444,17 @@ need no node are taken out of `enter_ident`; the others exist.
      `resolved` is what an `ExprRow` has: the `Resolved` of a value, a member; for a type its index. 6.10 gives an
      obligation 4 bytes. That is not enough: `raw_lambda/convert/derived.rs` reads the instance of a value (its
      arity, an optional parameter, the choice of a primitive) and the types of the arguments and the result of a constructor
-     (whether a payload can be `undefined`, the type a match is made at). A later use of the scheme cannot give
-     those back.
+     (whether a payload can be `undefined`, the type a match is made at), and of a label its record (`ty`) and its
+     argument (in `types`), for the pattern of an inline record. A later use of the scheme cannot give those back.
+     The declared type of an external, which the lowering reads beside the instance, comes with its description, from
+     `resolved`.
 231. **The bridge** (R5c, 10.24) fills today's `DerivedTable` from them in `bridge/rows/derived.rs`, 1 step a row,
-     and the item is `Tstr_derived`. Its readers, among them unit reads and gentype, stay as they are. The types named
+     and the item is `Tstr_derived`. The lowering and gentype, which read that, stay as they are. The types named
      here are converted by the queue of decision 168; a constant is made again from the parse tree.
+     *Unit reads* are not taken from the typed tree on the new road (165), so `derived.rs` adds an item's to the same
+     set. They are those of today's `Collector::derived`: the paths of the `Value` and `Type` obligations, and the
+     types of the value instances and of the bindings. A read that is missing is a unit that is not built again.
+     A test compares the set with today's, a codec and a type of another unit being named by the item only.
 232. **An item is an `Item` of a structure**, so inside a module it comes with the frames of R5b-5 (110) and needs
      nothing of its own.
 
