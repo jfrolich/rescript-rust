@@ -153,7 +153,7 @@ fn published_digest(unit: &crate::cmi::portable_types::PortablePersStruct) -> [u
 /// request costs stored-graph materialization (if needed) plus [`from_old`],
 /// and hashes the unit name/deprecation bytes. It allocates one cached Arc;
 /// ordinary old-checker registration and loading never request conversion.
-pub(crate) fn published_segment(
+pub fn published_segment(
     unit: &std::sync::Arc<crate::cmi::portable_types::PortablePersStruct>,
     ctx: &crate::types::context::TypeContext,
 ) -> Result<std::sync::Arc<Segment>, String> {

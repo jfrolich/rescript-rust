@@ -6,7 +6,7 @@ use super::super::Stop;
 use super::super::decl::bind_declaration;
 use super::super::expand::ExpandMode;
 use super::super::graph::{ARROW, CONSTR, Ty};
-use super::super::scope::{BinderKind, DEPRECATED, Key, Namespace, PASSES, RAISES};
+use super::super::scope::{BinderKind, DEPRECATED, Key, Namespace};
 use super::super::unify::Checker;
 use super::{Scheme, UNUSED, Walker};
 use crate::parser::ast::{PrimitiveRepr, ValueDescription};
@@ -48,11 +48,7 @@ impl<'a> Walker<'a> {
         if let Some(PrimitiveRepr::PrimName(primitive)) = &value.pval_prim {
             kind = BinderKind::External;
             let primitive = arena.get_string(*primitive);
-            bits = match primitive {
-                "%component_identity" => PASSES,
-                "%raise" => RAISES,
-                _ => 0,
-            };
+            bits = super::apply::call_bits(primitive);
             let first = primitive.as_bytes().first();
             let arity = arity(self.annot.c, ty)?;
             if arity.is_none() && !matches!(first, Some(b'%' | b'#')) {

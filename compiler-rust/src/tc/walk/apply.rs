@@ -121,11 +121,22 @@ impl<'a> Walker<'a> {
                 _ => return false,
             }
         }
-        let ResolvedKind::Binder(binder) = Resolved(self.w.rows.expr(function).resolved).kind()
-        else {
-            return false;
+        let scopes = &*self.annot.scopes;
+        let bits = match Resolved(self.w.rows.expr(function).resolved).kind() {
+            ResolvedKind::Binder(binder) => scopes.binders.used[binder.0 as usize],
+            ResolvedKind::Import(member) => {
+                let (unit, value) = scopes.imported_value(member);
+                let segment = &*scopes.units[unit as usize].segment;
+                match segment.signature.values[value as usize].primitive {
+                    NONE => 0,
+                    row => {
+                        let row = segment.signature.primitives[row as usize];
+                        call_bits(segment.text(row.name))
+                    }
+                }
+            }
+            ResolvedKind::Unit(_) => return false,
         };
-        let bits = self.annot.scopes.binders.used[binder.0 as usize];
         bits & PASSES != 0
             || bits & RAISES != 0 && matches!(args, [(label, _)] if label.is_nolabel())
     }
@@ -420,6 +431,16 @@ impl<'a> Walker<'a> {
     fn wrong_count(&mut self, function: ExprIdx, count: usize) -> Stop {
         let loc = self.location(function);
         self.refuse(ErrorKind::UncurriedArityMismatch, loc, count as u32)
+    }
+}
+
+/// The bits of `Binders::used` that say what a call of the external `primitive`
+/// does. O(1).
+pub(super) fn call_bits(primitive: &str) -> u8 {
+    match primitive {
+        "%component_identity" => PASSES,
+        "%raise" => RAISES,
+        _ => 0,
     }
 }
 

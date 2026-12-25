@@ -183,10 +183,10 @@ jobs:
       - name: Measure
         run: |
           bench=$(find compiler-rust/target/release -name 'tc_units-*' -type f -perm -u+x | xargs ls -t | head -1)
-          python3 scripts/tc_meter.py "$bench" 10000 --work-dir "$RUNNER_TEMP/meter" --summary "$GITHUB_STEP_SUMMARY"
+          python3 scripts/tc_meter.py "$bench" 1000 10000 over:10000 --work-dir "$RUNNER_TEMP/meter" --summary "$GITHUB_STEP_SUMMARY"
           for checker in old new; do
             echo "::group::$checker by function"
-            cg_annotate --show-percs=yes --threshold=0.5 "$RUNNER_TEMP/meter/$checker-11.cachegrind" | head -120
+            cg_annotate --show-percs=yes --threshold=0.5 "$RUNNER_TEMP/meter/1-$checker-11.cachegrind" | head -120
             echo "::endgroup::"
           done
       - uses: actions/upload-artifact@v7

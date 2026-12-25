@@ -181,6 +181,32 @@ fn a_published_unit_exports_what_the_bridge_does() {
     assert_eq!(flags(&new), flags(old));
 }
 
+/// An external of another unit whose call is as expansive as its arguments
+/// (compiler/ml/typecore.ml:2068, 2119-2129), and one that is not.
+#[test]
+fn a_call_of_another_units_external_is_as_expansive_as_todays() {
+    let library = Library::new(&[(
+        "Ext",
+        "external same: 'a => 'a = \"%component_identity\"\nexternal id: 'a => 'a = \"%identity\"\n\
+         external stop: 'e => ('a => 'a) = \"%raise\"\nexternal label: (~e: 'e) => ('a => 'a) = \"%raise\"",
+    )]);
+    let mut side = library.worker();
+    for (text, accepted) in [
+        ("let f = Ext.same(x => x)", true),
+        ("let f = {Ext.same}(x => x)", true),
+        ("let f = Ext.id(x => x)", false),
+        ("let f = Ext.stop(1)", true),
+        ("let f = Ext.label(~e=1)", false),
+    ] {
+        let today = todays_answer(&library.registry, text);
+        match (published(&mut side, text), today, accepted) {
+            (Ok(new), Ok(old), true) => assert_same_text(text, &old, &new),
+            (Err(Stop::Error), Err(_), false) => {}
+            (new, old, _) => panic!("{text}: {:?}, {old:?}", new.err()),
+        }
+    }
+}
+
 /// Types of other units, by their own path and through aliases.
 #[test]
 fn units_over_the_library_publish_todays_text() {
