@@ -30372,12 +30372,14 @@ does not come to the dict pattern, both give the example:
   2^n times below `n` operators nested to the right. The new checker types it once
   and warns once. `1 + (1 + (1 + switch x { | Some(_) => 1 }))` gives warning 8
   eight times in OCaml.
-- **N-4, a deprecated constant constructor of a match warns once.** OCaml types a
-  constant constructor again when it checks which cases are unused, and reports its
-  deprecation a second time at the same place. With `Old.v` of `@deprecated B(int)`,
-  `@deprecated D` and others, `switch (x: Old.v) { | B(_) => 1 | D => 2 | _ => 3 }`
-  gives 3 warnings in OCaml, 2 of them for `D`, and 2 in today's checker and in the
-  new one.
+- **N-4, a deprecated constructor of a case warns once.** OCaml types the pattern of
+  each case but the first again when it checks which are unused, and reports its
+  constructor's deprecation a second time at the same place. With `Old.v` of
+  `@deprecated B(int)`, `@deprecated D` and others,
+  `switch (x: Old.v) { | A => 1 | B(_) => 2 | _ => 3 }` gives `B` twice in OCaml, and
+  once in today's checker and in the new one. In 70 of 1,500 generated units with such
+  constructors. What stands below that constructor, and what a missing case has, OCaml
+  reports again without a place, and so do both checkers.
 
 ## O — a match the compiler takes for complete
 

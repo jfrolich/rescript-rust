@@ -184,9 +184,8 @@ impl From<Result<(), Clash>> for Outcome {
 struct At {
     goal: u32,
     typed: u32,
-    /// The pattern `possible` was asked for, and its place: only that one has one.
-    root: u32,
-    loc: u32,
+    /// The pattern of the case that is checked, [`NONE`] for a missing case.
+    case: u32,
 }
 
 impl<'a> Walker<'a> {
@@ -200,8 +199,9 @@ impl<'a> Walker<'a> {
     ///
     /// A deprecated constructor is reported again each time it is typed, and so is
     /// a literal of an exception (1559, 1580), also when the pattern then does not
-    /// match: at `loc` for the pattern itself, without a place ([`NONE`]) for one
-    /// below it, as `Conv.conv` gives a pattern none. No constructor is used by it:
+    /// match, and without a place, as `Conv.conv` gives a pattern none. OCaml puts
+    /// the pattern of a case where the case is, and so says the same twice of its
+    /// constructor: that one is not reported (CHECKER_DEPARTURES.md, N-4). No constructor is used by it:
     /// `Conv.conv` makes up a name, and `mark_constructor` knows it by that.
     ///
     /// Cost: 1 step a goal, two or three goals a pattern, and what a pattern asks
@@ -214,15 +214,16 @@ impl<'a> Walker<'a> {
         expected: Ty,
         explode: u32,
         mode: PossibleMode,
-        loc: u32,
     ) -> Result<Option<u32>, Stop> {
         let passive = std::mem::replace(&mut self.annot.c.extras.passive_variants, true);
         let level = self.annot.c.g.level;
         let mut at = At {
             goal: NONE,
             typed: NONE,
-            root: pat,
-            loc,
+            case: match mode {
+                PossibleMode::Normal => NONE,
+                PossibleMode::SplitOr => pat,
+            },
         };
         // What the whole call unifies is undone (1938, 1940).
         self.choose(NONE, &at);
@@ -479,8 +480,8 @@ impl<'a> Walker<'a> {
         match row.kind {
             PatKind::Alias => {
                 // The same pattern, not one below it.
-                if at.root == goal.a {
-                    at.root = row.first;
+                if at.case == goal.a {
+                    at.case = row.first;
                 }
                 self.type_next(row.first, ty, goal, at);
                 Ok(Outcome::On)
@@ -540,8 +541,7 @@ impl<'a> Walker<'a> {
                         if self.decls.members[row.a as usize].flags & MEMBER_RESULT != 0 {
                             return Err(Stop::Declined(Declined::GadtConstructor));
                         }
-                        let loc = if at.root == goal.a { at.loc } else { NONE };
-                        self.warn_again(row.a, &[first, len], loc);
+                        self.warn_again(row.a, &[first, len], at.case == goal.a);
                         self.construct_types(row.a, ty).map(|_ty| ())
                     }
                 };
@@ -603,14 +603,16 @@ impl<'a> Walker<'a> {
     }
 
     /// What constructor `member` with the parts `[first, len]` reports each time it is
-    /// typed (1559, 1579-1583). O(1), and the `as` around a part.
-    fn warn_again(&mut self, member: u32, &[first, len]: &[usize; 2], loc: u32) {
+    /// typed (1559, 1579-1583); of the `case` itself only its literal. O(1), and the `as` around a part.
+    fn warn_again(&mut self, member: u32, &[first, len]: &[usize; 2], case: bool) {
         let flags = self.decls.members[member as usize].flags;
         if flags & (MEMBER_WARNS | MEMBER_LITERAL) == 0 {
             return;
         }
-        let owner = self.owner(member).0;
-        self.warn_deprecated(member, owner, loc);
+        if !case {
+            let owner = self.owner(member).0;
+            self.warn_deprecated(member, owner, NONE);
+        }
         if flags & MEMBER_LITERAL != 0 && len == 1 {
             let pats = &self.w.pats;
             let mut part = pats.rows[pats.lists[first] as usize];

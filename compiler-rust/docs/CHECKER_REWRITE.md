@@ -15524,8 +15524,8 @@ Line numbers are compiler/ml/typecore.ml's. Files: `pattern.rs`,
       the or-pattern is split. An error in a part is an error of the whole, no reason to split.
       `Extras::passive_variants` is set for the call (1932).
       Each constructor typed again is reported again when it is deprecated (1559), and a literal of an
-      exception too (1580): at the place of its case when it is the root, else without a place. So
-      `switch x { | A => 1 | B(_) => 2 }`, with `B` and a missing `D` deprecated, gives `B`, `D` without a place, 8, `B`.
+      exception too (1580), without a place; but not the constructor a case starts with (CHECKER_DEPARTURES.md, N-4). So
+      `switch x { | A => 1 | B(_) => 2 }`, with `B` and a missing `D` deprecated, gives `B`, `D` without a place, 8.
 95. **Variables.** `Pats::variables` is a list of (binder, type) in the order met, and
     `WalkState::named` tells by name: bound here, or bound in the left part of an
     or-pattern whose right part is being typed. In the second state an occurrence takes the
@@ -15880,7 +15880,7 @@ Line numbers without a file are compiler/ml/typecore.ml's of this commit. Nothin
 138. **`assert`** (3774): `bool`, then `unit`; of the literal `false`, looked for as `break` is in 126, any type. Expansive when its argument is.
 
 139. **`check_unused` types a pattern again and warns again.** Each case after the first that is not unused goes through `partial_pred` (parmatch.ml:2465), whose warnings OCaml does not take back: 3 for a
-    deprecated constructor, a second time at the case, and 52 for `Failure("x")`, a second time without a place. The first case has none, but a missing case has both too, before warning 8. It holds for the
+    deprecated constructor, a second time at the case, and 52 for `Failure("x")`, a second time without a place. The first case has none, but a missing case has both too, before warning 8. The one at the case is not reported (N-4). It holds for the
     constructors of any variant. Built with decision 94 (`Walker::possible`), without the exceptions, which are this slice's.
 
 **Frames.** One child at a time; slots in `WalkState::values`. None holds a speculation. A scope or level that is open on `Err` is given back by `expression`, as before.

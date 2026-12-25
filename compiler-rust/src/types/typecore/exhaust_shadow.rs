@@ -724,7 +724,6 @@ impl Host for Shadow<'_, '_> {
         pat: u32,
         explode: u32,
         mode: PossibleMode,
-        loc: u32,
     ) -> Result<Option<u32>, Stop> {
         let mode = match mode {
             PossibleMode::Normal => PatternMode::Normal,
@@ -739,7 +738,7 @@ impl Host for Shadow<'_, '_> {
             level: self.level,
         };
         let expected = self.expected;
-        let loc = (loc != NONE).then_some(LocIdx(loc));
+        let loc = (mode == PatternMode::SplitOr).then(|| LocIdx(self.pats.locs[pat as usize]));
         let again = partial_pred(
             self.tctx,
             self.env,

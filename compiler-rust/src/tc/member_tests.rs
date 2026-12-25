@@ -1333,19 +1333,20 @@ let mk = _ => list{}
 let v = y => {g: (y, {let z = y; {f: mk(z.x)}}, mk(1))}",
             "41 9:43, 41 9:43",
         ),
-        // The check of a match types a pattern again: the root of a case after the
-        // first at its place, what is below it and a missing case without one.
+        // The check of a match types a pattern again and reports what is below the
+        // root of a case, and a missing case, without a place. OCaml reports the root a
+        // second time too, at its place (CHECKER_DEPARTURES.md, N-4).
         (
             "let f = x => switch x { | Priv.A => 1 | _ => 2 }",
             "3 1:27-32",
         ),
         (
             "let f = x => switch x { | Priv.B(_) => 1 | A => 2 }",
-            "3 1:44, 3 1:44",
+            "3 1:44",
         ),
         (
             "let f = x => switch x { | Priv.B(_) => 1 | A as y => { let _ = y; 2 } }",
-            "3 1:44, 3 1:44-49",
+            "3 1:44",
         ),
         ("let f = x => switch x { | Priv.B(_) => 1 }", "3 -"),
         (

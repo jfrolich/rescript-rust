@@ -118,14 +118,8 @@ pub trait Host: Types {
     fn is_on(&self, warning: On) -> bool;
     fn warn(&mut self, loc: u32, found: Found);
     /// `partial_pred` (compiler/ml/typecore.ml:1925).
-    /// `loc` is the place of `pat`, or [`NONE`].
-    fn possible(
-        &mut self,
-        pat: u32,
-        explode: u32,
-        mode: PossibleMode,
-        loc: u32,
-    ) -> Result<Option<u32>, Stop>;
+    fn possible(&mut self, pat: u32, explode: u32, mode: PossibleMode)
+    -> Result<Option<u32>, Stop>;
     /// `Pattern_printer.print_pattern` of a counterexample.
     fn print(&mut self, pat: u32) -> String;
 }
@@ -937,7 +931,7 @@ impl Exhaust {
             let value = self.export(host, value);
             // compiler/ml/typecore.ml:1945-1949.
             let explode = if cases.len() == 1 { 5 } else { 0 };
-            let value = host.possible(value, explode, PossibleMode::Normal, NONE);
+            let value = host.possible(value, explode, PossibleMode::Normal);
             if let Ok(Some(value)) = value
                 && host.is_on(On::Partial)
             {
@@ -1147,7 +1141,7 @@ impl Exhaust {
                     let pats = host.pats();
                     let lengths = (pats.rows.len(), pats.lists.len(), pats.constants.len());
                     let left = self.export(host, left);
-                    let possible = host.possible(left, 5, PossibleMode::SplitOr, loc);
+                    let possible = host.possible(left, 5, PossibleMode::SplitOr);
                     let pats = host.pats_mut();
                     pats.rows.truncate(lengths.0);
                     pats.locs.truncate(lengths.0);
