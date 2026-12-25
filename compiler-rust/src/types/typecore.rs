@@ -7358,58 +7358,34 @@ fn record_rest_extract_instantiated_concrete_typedecl(
     ty: TypeExprRef,
 ) -> TypeCoreResult<Option<crate::types::decl::TypeDeclaration>> {
     let ctx = tctx.type_ctx;
-    // OCaml matches on `repr ty`.desc; non-Tconstr raises Not_found.
-    let repr = ctx.repr(ty);
-    let mut current_path = match &*ctx.get_desc(repr) {
-        TypeDesc::Tconstr { path, .. } => *path,
-        _ => return Ok(None),
-    };
-
+    let mut head = ctx.repr(ty);
+    let mut cycle = crate::types::ctype::HeadCycle::starting_at(head);
     loop {
-        let decl = match lookup_type_decl_for_path(
-            &current_path,
-            env,
-            &mut tctx.persistent_env,
-            tctx.type_ctx,
-        ) {
-            Some(decl) => decl,
-            None => return Ok(None),
+        let (path, args) = match &*ctx.borrow_desc(head) {
+            TypeDesc::Tconstr { path, args, .. } => (*path, *args),
+            _ => return Ok(None),
+        };
+        let Some(decl) = lookup_type_decl_for_path(&path, env, &mut tctx.persistent_env, ctx) else {
+            return Ok(None);
         };
         if !matches!(decl.type_kind, crate::types::TypeKind::TypeAbstract) {
-            // Unify the instantiated declaration params against the head args.
-            let ctx = tctx.type_ctx;
-            let repr = ctx.repr(ty);
-            let args = match &*ctx.get_desc(repr) {
-                TypeDesc::Tconstr { args, .. } => ctx.type_list(args).to_vec(),
-                _ => Vec::new(),
-            };
-            let inst = crate::types::ctype::instance_declaration(tctx.type_ctx, &decl);
+            // `expand_head`: the arguments of the record itself, not of the
+            // abbreviation it was reached by (typecore_record_rest.ml:36-40).
+            let inst = crate::types::ctype::instance_declaration(ctx, &decl);
             if inst.type_params.len() == args.len() {
-                for (param, arg) in inst.type_params.iter().zip(args.iter()) {
-                    unify_pattern_types(tctx, unify_loc, *param, *arg)?;
+                for (param, arg) in inst.type_params.iter().zip(ctx.type_list(args).iter()) {
+                    unify_pattern_types(tctx, unify_loc, *param, arg)?;
                 }
             }
             return Ok(Some(inst));
         }
-        // Expand one step; Cannot_expand maps to Not_found.
-        let ctx = tctx.type_ctx;
-        let expanded = {
-            let repr = ctx.repr(ty);
-            match crate::types::ctype::expand_head_once(ctx, env, repr) {
-                Some(next) => next,
-                None => return Ok(None),
-            }
-        };
-        let ctx = tctx.type_ctx;
-        let next_repr = ctx.repr(expanded);
-        let next_path = match &*ctx.get_desc(next_repr) {
-            TypeDesc::Tconstr { path, .. } => *path,
-            _ => return Ok(None),
-        };
-        if next_path == current_path {
+        match expand_abstract_once(ctx, env, head, &decl) {
+            Some(next) => head = ctx.repr(next),
+            None => return Ok(None),
+        }
+        if cycle.closes_at(head) {
             return Ok(None);
         }
-        current_path = next_path;
     }
 }
 
