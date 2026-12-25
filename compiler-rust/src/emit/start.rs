@@ -123,7 +123,20 @@ pub fn step<'s, 'a>(expr: &'s Expression<'a>, place: Place) -> (u32, Option<(&'s
         }
         Expression::FunctionExpression(e) => own(place.statement || e.pife),
         Expression::ObjectExpression(_) => own(place.statement || place.arrow),
-        Expression::AssignmentExpression(_) => own(precedence >= Precedence::Assign),
+        Expression::AssignmentExpression(e) => {
+            // The token of the target takes the place of its own, at the same
+            // column (`SourcemapBuilder::add_source_mapping`).
+            let wrap = precedence >= Precedence::Assign;
+            let object = match &e.left {
+                AssignmentTarget::StaticMemberExpression(target) => &target.object,
+                AssignmentTarget::ComputedMemberExpression(target) => &target.object,
+                _ => return own(wrap),
+            };
+            (
+                u32::from(wrap),
+                Some((object, into(wrap, Precedence::Postfix, false, false))),
+            )
+        }
         Expression::UpdateExpression(e) => own(precedence >= e.precedence()),
         Expression::UnaryExpression(e) => own(precedence >= e.precedence()),
         Expression::AwaitExpression(e) => own(precedence >= e.precedence()),
@@ -165,25 +178,6 @@ impl<'a> Walk<'_, 'a> {
         self.first(expr, place, SPAN);
     }
 
-    /// Whether `expr` is a function literal, also under `Some`s that print as
-    /// their value.
-    fn is_function(&self, expr: &Expression<'a>) -> bool {
-        matches!(expr.without_parentheses(), Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_))
-    }
-
-    /// Takes the position of `expr` away: the first of those at its start.
-    fn unmark(&self, mut expr: &mut Expression<'a>) -> Span {
-        let mut span = SPAN;
-        loop {
-            let own = std::mem::replace(located(expr), SPAN);
-            if span == SPAN {
-                span = own;
-            }
-            let Expression::ParenthesizedExpression(node) = expr else { return span };
-            expr = &mut node.expression;
-        }
-    }
-
     fn value(&mut self, expr: &mut Expression<'a>, precedence: Precedence) {
         self.at(expr, Place::at(precedence));
     }
@@ -216,6 +210,12 @@ impl<'a> Walk<'_, 'a> {
                 self.chain.push((span, before + own));
             }
             before += bytes;
+            if let Expression::AssignmentExpression(e) = &mut *expr {
+                let target = std::mem::replace(oxc_span::GetSpanMut::span_mut(&mut e.left), SPAN);
+                if target != SPAN {
+                    self.chain.push((target, before));
+                }
+            }
             let Some(inner) = next else {
                 // The token of the leaf has all that begins with it.
                 if self.chain.len() > base {
@@ -278,6 +278,19 @@ impl<'a> Walk<'_, 'a> {
                 first
             }
             Expression::ArrowFunctionExpression(e) => e.body.to_expression_mut(),
+            Expression::AssignmentExpression(e) => {
+                let e = &mut **e;
+                self.value(&mut e.right, Precedence::Comma);
+                match &mut e.left {
+                    AssignmentTarget::StaticMemberExpression(target) => &mut target.object,
+                    AssignmentTarget::ComputedMemberExpression(target) => {
+                        let target = &mut **target;
+                        self.value(&mut target.expression, Precedence::Lowest);
+                        &mut target.object
+                    }
+                    _ => unreachable!("a target with a token of its own"),
+                }
+            }
             _ => unreachable!("an expression without a first part"),
         }
     }
@@ -314,7 +327,7 @@ impl<'a> Walk<'_, 'a> {
                             }
                             // js_dump.ml:1146: a variable is written by name.
                             if matches!(self.builder.row(&property.value).kind, Kind::Var | Kind::Qualified) {
-                                self.unmark(&mut property.value);
+                                *located(&mut property.value) = SPAN;
                             }
                             self.value(&mut property.value, Precedence::Comma);
                         }
@@ -331,19 +344,7 @@ impl<'a> Walk<'_, 'a> {
                     }
                 }
             }
-            Expression::AssignmentExpression(e) => {
-                let e = &mut **e;
-                match &mut e.left {
-                    AssignmentTarget::StaticMemberExpression(target) => self.value(&mut target.object, Precedence::Postfix),
-                    AssignmentTarget::ComputedMemberExpression(target) => {
-                        let target = &mut **target;
-                        self.value(&mut target.object, Precedence::Postfix);
-                        self.value(&mut target.expression, Precedence::Lowest);
-                    }
-                    _ => {}
-                }
-                self.value(&mut e.right, Precedence::Comma);
-            }
+            Expression::AssignmentExpression(e) => self.value(&mut e.right, Precedence::Comma),
             Expression::UnaryExpression(e) => self.value(&mut e.argument, Precedence::Exponentiation),
             Expression::AwaitExpression(e) => self.value(&mut e.argument, Precedence::Exponentiation),
             Expression::TemplateLiteral(e) => e.expressions.iter_mut().for_each(|value| self.value(value, Precedence::Lowest)),
@@ -360,13 +361,6 @@ impl<'a> Walk<'_, 'a> {
     }
 
     fn arguments(&mut self, arguments: &mut [Argument<'a>]) {
-        // js_dump.ml:641: the only argument, without `expression`.
-        if let [argument] = arguments
-            && let Some(value) = argument.as_expression_mut()
-            && self.is_function(value)
-        {
-            self.unmark(value);
-        }
         for argument in arguments {
             match argument {
                 Argument::SpreadElement(spread) => self.spread(spread),
@@ -435,21 +429,20 @@ impl<'a> Walk<'_, 'a> {
             Statement::ExpressionStatement(s) => {
                 let s = &mut **s;
                 let around = std::mem::replace(&mut s.span, SPAN);
-                self.first(&mut s.expression, Place { statement: true, directive: first, ..Place::at(Lowest) }, around);
-            }
-            Statement::VariableDeclaration(s) => {
-                let s = &mut **s;
-                // js_dump.ml:1183: that of a function is before the `let`.
-                if let Some(value) = &mut s.declarations[0].init
-                    && self.is_function(value)
-                {
-                    let span = self.unmark(value);
-                    if s.span == SPAN {
-                        s.span = span;
-                    }
+                if self.builder.prints_comment(&s.expression) {
+                    *located(&mut s.expression) = SPAN;
                 }
-                self.declaration(s, false);
+                self.first(
+                    &mut s.expression,
+                    Place {
+                        statement: true,
+                        directive: first,
+                        ..Place::at(Lowest)
+                    },
+                    around,
+                );
             }
+            Statement::VariableDeclaration(s) => self.declaration(s, false),
             Statement::FunctionDeclaration(s) => {
                 if let Some(body) = &mut s.body {
                     self.statements(&mut body.statements);
@@ -457,10 +450,6 @@ impl<'a> Walk<'_, 'a> {
             }
             Statement::ReturnStatement(s) => {
                 if let Some(value) = &mut s.argument {
-                    // js_dump.ml:1481: without `expression`.
-                    if self.is_function(value) {
-                        self.unmark(value);
-                    }
                     self.value(value, Lowest);
                 }
             }
@@ -556,6 +545,8 @@ fn token<'e>(expr: &'e mut Expression<'_>) -> &'e mut Span {
     match expr {
         Expression::JSXElement(e) => &mut e.opening_element.span,
         Expression::JSXFragment(e) => &mut e.opening_fragment.span,
+        // The name written is mapped at the same column, and stays.
+        Expression::AssignmentExpression(e) => oxc_span::GetSpanMut::span_mut(&mut e.left),
         Expression::ArrowFunctionExpression(e) if !e.r#async => {
             let e = &mut **e;
             match (e.params.items.first_mut(), &mut e.body) {
@@ -580,7 +571,7 @@ mod tests {
     const KINDS: &[&str] = &[
         "Q", "Q.p", "Q[0]", "Q(1)", "Q`t`", "Q + 1", "Q - 1", "Q * 2", "Q ** 2", "Q | 0", "Q in o", "Q === 1", "Q < 1",
         "Q && z", "Q || z", "Q ?? z", "Q ? 1 : 2", "(Q, 1)", "x => 1", "(x, y) => ({})", "async x => 1", "() => {}", "() => Q",
-        "function () {}", "async function () {}", "{}", "{a: 1}", "[1]", "x = 1", "x.y = 1", "x++", "++x", "-x", "!x", "typeof x", "delete x.y", "void 0", "await x",
+        "function () {}", "async function () {}", "{}", "{a: 1}", "[1]", "x = 1", "x.y = 1", "Q.y = 1", "Q[0] = 1", "x++", "++x", "-x", "!x", "typeof x", "delete x.y", "void 0", "await x",
         "new K()", "new K.L(1)", "1", "-1", "1.5", "'s'", "`t`", "null", "true", "this", "3n", "-3n",
         "/* @__PURE__ */ Q(1)", "<div/>", "<M.N/>", "<></>",
     ];
@@ -659,6 +650,15 @@ mod tests {
             Expression::LogicalExpression(e) => locate_first(&mut e.left),
             Expression::ConditionalExpression(e) => locate_first(&mut e.test),
             Expression::SequenceExpression(e) => locate_first(&mut e.expressions[0]),
+            Expression::AssignmentExpression(e) => match &mut e.left {
+                AssignmentTarget::StaticMemberExpression(target) => {
+                    locate_first(&mut target.object)
+                }
+                AssignmentTarget::ComputedMemberExpression(target) => {
+                    locate_first(&mut target.object)
+                }
+                target => *oxc_span::GetSpanMut::span_mut(target) = oxc_span::Span::new(0, 2),
+            },
             Expression::ArrowFunctionExpression(e) if !e.r#async => {
                 if let Some(first) = e.params.items.first_mut() { return first.span = oxc_span::Span::new(0, 2); }
                 match &mut e.body {

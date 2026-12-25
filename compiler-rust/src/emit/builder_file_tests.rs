@@ -520,6 +520,8 @@ fn the_outputs_of_the_corpora_are_those_of_the_legacy_printer() {
                                 wrong.extend(sourcemap_compare::differences(&expected, &ours).into_iter().map(|line| format!("{}: {line}", path.display())));
                             }
                         }
+                        // `directives.res`: neither is JavaScript.
+                        (Err(_), Err(_)) if module == "directives" => {}
                         (legacy, ours) => wrong.push(format!("{}: legacy {:?}, ours {:?}", path.display(), legacy.err(), ours.err())),
                     }
                 }

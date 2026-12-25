@@ -863,6 +863,17 @@ impl<'a> Builder<'a> {
         *expr.span_mut() = span;
     }
 
+    /// Whether the statement of `expr` is raw JavaScript of which the comment
+    /// is all that is printed, without `expression` (js_dump.ml:1237). O(1).
+    pub(super) fn prints_comment(&self, expr: &Expression<'a>) -> bool {
+        let row = self.row(expr);
+        row.kind == Kind::Raw
+            && matches!(
+                self.raws[row.payload as usize].class,
+                RawClass::Comment | RawClass::Literal
+            )
+    }
+
     /// The columns between the start of the piece `expr` is and its position:
     /// a parenthesis of the statement or arrow body it stands in comes before
     /// the position (js_dump.ml:1254). O(1).

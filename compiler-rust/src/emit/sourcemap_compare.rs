@@ -52,18 +52,41 @@ fn decode(map: &serde_json::Value) -> Vec<(usize, usize, usize, i64, i64)> {
 /// count. `Err` for a file that does not parse.
 pub(super) fn mapped(code: &str, map: &str) -> Result<(Vec<Mapped>, Vec<String>), String> {
     let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, code, SourceType::mjs()).with_config(TokensParserConfig).parse();
+    let parsed = Parser::new(&allocator, code, SourceType::mjs().with_jsx(true))
+        .with_config(TokensParserConfig)
+        .parse();
     if !parsed.diagnostics.is_empty() {
         return Err(format!("{:?}", parsed.diagnostics[0]));
     }
     let all: Vec<_> = parsed.tokens.iter().map(|token| (token.start() as usize, &code[token.start() as usize..token.end() as usize])).filter(|(_, text)| !text.is_empty()).collect();
-    let counts = |text: &str| !matches!(text, "(" | ")" | "," | ";");
+    // `{x}` for `{x: x}`: the colon and the second name do not count.
+    let name = |text: &str| text.starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '$');
+    let short = |at: usize| {
+        at > 0
+            && at + 1 < all.len()
+            && all[at].1 == ":"
+            && all[at - 1].1 == all[at + 1].1
+            && name(all[at + 1].1)
+    };
+    let counting: Vec<bool> = all
+        .iter()
+        .enumerate()
+        .map(|(at, (_, text))| {
+            !matches!(*text, "(" | ")" | "," | ";") && !short(at) && !(at > 0 && short(at - 1))
+        })
+        .collect();
     // The number of tokens that count before each.
     let mut before = vec![0];
-    before.extend(all.iter().scan(0, |count, (_, text)| {
-        *count += usize::from(counts(text));
+    before.extend(counting.iter().scan(0, |count, counts| {
+        *count += usize::from(*counts);
         Some(*count)
     }));
+    // The text of the file is compared elsewhere: `1e3` is `1000` here.
+    let spelled = |text: &str| match text.as_bytes()[0] {
+        b'0'..=b'9' => "a number".to_string(),
+        b'"' | b'\'' => "a string".to_string(),
+        _ => text.to_string(),
+    };
     let map: serde_json::Value = serde_json::from_str(map).unwrap();
     let lines: Vec<usize> = std::iter::once(0).chain(code.match_indices('\n').map(|(at, _)| at + 1)).collect();
     let mappings = decode(&map).into_iter().map(|(line_number, column, source, line, original)| {
@@ -82,7 +105,7 @@ pub(super) fn mapped(code: &str, map: &str) -> Result<(Vec<Mapped>, Vec<String>)
         {
             return Err(format!("{}:{} is inside of {text:?}", line_number + 1, column));
         }
-        let next = first + all[first..].iter().take_while(|(_, text)| !counts(text)).count();
+        let next = first + counting[first..].iter().take_while(|counts| !**counts).count();
         let run = all[..next].iter().rev().take_while(|(_, text)| *text == "(").count();
         Ok(Mapped {
             token: before[next],
@@ -94,15 +117,27 @@ pub(super) fn mapped(code: &str, map: &str) -> Result<(Vec<Mapped>, Vec<String>)
             text: code[offset..].chars().take(30).collect(),
         })
     });
-    Ok((mappings.collect::<Result<_, _>>()?, all.iter().filter(|(_, text)| counts(text)).map(|(_, text)| (*text).into()).collect()))
+    Ok((mappings.collect::<Result<_, _>>()?, all.iter().zip(&counting).filter(|(_, counts)| **counts).map(|((_, text), _)| spelled(text)).collect()))
 }
 
 /// What differs between the mappings of the printer in use and `ours`: each
 /// that only one of them has, in the order of the text. Which side of the
-/// parentheses it is on is compared where both texts have as many.
+/// parentheses it is on is compared where both texts have as many. Where ours
+/// has fewer, positions they kept apart are one, the outermost: `x << 1 << 1`
+/// for `(x << 1) << 1`.
 pub(super) fn differences(legacy: &[Mapped], ours: &[Mapped]) -> Vec<String> {
     let same = |a: &Mapped, b: &Mapped| {
         (a.token, a.line, a.column, &a.source) == (b.token, b.line, b.column, &b.source) && (a.parentheses != b.parentheses || a.behind == b.behind)
+    };
+    let joined = |a: &Mapped| {
+        let at = |list: &[Mapped]| list.iter().filter(|b| b.token == a.token).count();
+        let outer = legacy.iter().find(|b| b.token == a.token) != Some(a);
+        outer
+            && ours.iter().any(|b| {
+                b.token == a.token
+                    && b.parentheses < a.parentheses
+                    && at(ours) == at(legacy).min(b.parentheses + 1)
+            })
     };
     let (mut out, mut l, mut o) = (Vec::new(), 0, 0);
     while l < legacy.len() || o < ours.len() {
@@ -112,7 +147,9 @@ pub(super) fn differences(legacy: &[Mapped], ours: &[Mapped]) -> Vec<String> {
             (Some(a), b) if b.is_none_or(|b| !legacy[l..].iter().take_while(|a| a.token <= b.token).any(|a| same(a, b)) || !ours[o..].iter().take_while(|b| b.token <= a.token).any(|b| same(a, b)))
                 && b.is_none_or(|b| a.token < b.token || !ours[o..].iter().take_while(|b| b.token <= a.token).any(|b| same(a, b))) =>
             {
-                out.push(format!("lost {a:?}"));
+                if !joined(a) {
+                    out.push(format!("lost {a:?}"));
+                }
                 l += 1;
             }
             (_, Some(b)) => {
@@ -133,6 +170,17 @@ fn the_comparison_sees_every_kind_of_difference() {
     let legacy = ("  f(x,(y+z));\n", r#"{"sources":["a.res"],"mappings":"EAAA,EAAE,EAAE"}"#);
     let (expected, tokens) = mapped(legacy.0, legacy.1).unwrap();
     assert_eq!(tokens, ["f", "x", "y", "+", "z"]);
+    let shift = |code: &str, mappings: &str| {
+        mapped(
+            code,
+            &format!(r#"{{"sources":["a.res"],"mappings":"{mappings}"}}"#),
+        )
+        .unwrap()
+    };
+    let nested = shift("((x << 1) << 1);\n", "AAAA,CAAC,CAAC");
+    assert_eq!(differences(&nested.0, &shift("x << 1 << 1;\n", "AAAA").0).len(), 0, "one position without the parentheses");
+    assert_eq!(differences(&nested.0, &shift("x << 1 << 1;\n", "AAAC").0).len(), 1, "not the outermost");
+    assert_eq!(shift("f({x: x, y: 1000});\n", "").1, shift("f({x, y: 1e3});\n", "").1);
     let ours = |mappings: &str| mapped("f(\n  x,\n  (y + z)\n);\n", &format!(r#"{{"sources":["a.res"],"mappings":"{mappings}"}}"#));
     let count = |mappings: &str| differences(&expected, &ours(mappings).unwrap().0).len();
     assert_eq!(count("AAAA;EAAE;EAAE"), 0);

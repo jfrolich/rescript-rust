@@ -462,6 +462,8 @@ impl<'a> Builder<'a> {
                     node.argument = None;
                 }
                 if let Some(value) = &mut node.argument {
+                    // js_dump.ml:1481: without `expression`.
+                    self.unmark_function(value);
                     walk.expression(self, value, indent, 0);
                 }
             }
@@ -539,15 +541,23 @@ impl<'a> Builder<'a> {
     ) {
         let declares = self.statement_row(stmt).kind == Kind::Declare;
         let Statement::VariableDeclaration(node) = &mut *stmt else { unreachable!("a declaration") };
+        let node = &mut **node;
         let Some(value) = &mut node.declarations[0].init else { return };
         let row = self.row(value);
+        if declares && row.kind == Kind::Fun {
+            // js_dump.ml:1183: the position of a function is before the `let`,
+            // also when its callee is printed for it.
+            let span = std::mem::replace(value.span_mut(), SPAN);
+            if node.span == SPAN {
+                node.span = span;
+            }
+        }
         if declares && top && row.kind == Kind::Fun {
             let body = self.literal_body(row.payload);
             match self.reduced(value, body, unit) {
                 Some(callee) => {
-                    let span = value.span();
                     *value = callee;
-                    carry(span, value);
+                    *value.span_mut() = SPAN;
                 }
                 None => {
                     self.open_directive(value, row);
@@ -620,7 +630,8 @@ impl<'a> Builder<'a> {
         if let Some(callee) = self.reduced(expr, body, unit) {
             let span = expr.span();
             *expr = callee;
-            carry(span, expr);
+            // The callee is printed without its position (js_dump.ml:384).
+            *expr.span_mut() = span;
             walk.expression(self, expr, indent, 0);
             return;
         }
@@ -746,6 +757,13 @@ impl<'a> Builder<'a> {
                     _ => {}
                 }
                 let level = if row.kind == Kind::Call { level } else { member };
+                // js_dump.ml:641: the only argument, without `expression`.
+                if row.kind == Kind::Call
+                    && let [argument] = &mut node.arguments[..]
+                    && let Some(value) = argument.as_expression_mut()
+                {
+                    self.unmark_function(value);
+                }
                 for argument in node.arguments.iter_mut() {
                     walk.argument(self, argument_value_mut(argument), indent, level);
                 }
@@ -772,6 +790,14 @@ impl<'a> Builder<'a> {
                 node.quasi.expressions.iter_mut().for_each(|value| walk.expression(self, value, indent, member));
             }
             _ => unreachable!("an expression with a flag and no operand: {:?}", row.kind),
+        }
+    }
+
+    /// Take the position of a function literal away where it is printed
+    /// without `expression`, which marks it. O(1).
+    fn unmark_function(&self, value: &mut Expression<'a>) {
+        if self.row(value).kind == Kind::Fun {
+            *value.span_mut() = SPAN;
         }
     }
 
