@@ -1621,6 +1621,8 @@ fn constrained_types_of_another_unit() {
         ("type rec a = Con.elem<array<a>>", false),
         ("type rec a = Con.k<array<a>>", true),
         ("type rec a = Con.box<b> and b = int", false),
+        // An instance once the group is closed (step 18).
+        ("type rec a = Con.box<b> and b = array<int>", true),
     ] {
         let new = worker.judge(text);
         assert_eq!(matches!(new, Verdict::Accepted(_)), accepted, "{text}: {new:?}");
@@ -1628,10 +1630,4 @@ fn constrained_types_of_another_unit() {
         let agrees = agree(Stage::Properties, Refusals::OfAnySlice, &old, &new) == Agreement::Same;
         assert!(agrees || shares(Stage::Properties, &old, &new), "{text}: {old:?} {new:?}");
     }
-    // A member of the group that is an instance once the group is closed
-    // (step 18): OCaml accepts it, today's checker refuses it
-    // (docs/CHECKER_DEPARTURES.md, G-4).
-    let text = "type rec a = Con.box<b> and b = array<int>";
-    assert!(matches!(worker.judge(text), Verdict::Accepted(_)));
-    assert_eq!(old_side(&library, text), Verdict::Rejected);
 }

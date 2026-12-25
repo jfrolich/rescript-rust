@@ -5,7 +5,7 @@ use super::super::exhaust::{Case, check_binding};
 use super::super::graph::{NONE, Ty};
 use super::super::scope::BinderKind;
 use super::super::{Declined, Stop};
-use super::{ErrorKind, Flow, FrameKind, NONEXPANSIVE, START, Typed, Walk, Walker};
+use super::{DeprecatedLet, ErrorKind, Flow, FrameKind, NONEXPANSIVE, START, Typed, Walk, Walker};
 use crate::parse_arena::ExprIdx;
 use crate::parser::ast::{ExpressionDesc, RecFlag, ValueBinding};
 
@@ -29,7 +29,7 @@ impl<'a> Walker<'a> {
     ) -> Result<Flow, Stop> {
         self.push_frame(node, FrameKind::Let, walk);
         let base = self.w.values.len();
-        self.open_bindings(recursive, bindings)?;
+        self.open_bindings(recursive, bindings, None)?;
         if recursive == RecFlag::Recursive {
             self.annot.scopes.enter();
             self.begin_group(self.w.values[base]);
@@ -105,7 +105,8 @@ impl<'a> Walker<'a> {
         self.annot.st.vars.reset(self.annot.c.g.level);
         let base = self.w.values.len();
         let pool = self.w.pats.rows.len();
-        self.open_bindings(recursive, bindings)?;
+        let exported = self.w.exports.len() as u32;
+        self.open_bindings(recursive, bindings, Some(exported))?;
         let end = self.w.pats.rows.len();
         let variables = self.w.values[base];
         if recursive_item {
@@ -153,9 +154,17 @@ impl<'a> Walker<'a> {
     /// The pattern of a recursive binding has a variable for its type, unified with
     /// an approximation of the body (4976-4991).
     ///
-    /// Cost: 1 step a binding and [`Walker::pattern`]; when recursive
-    /// [`Walker::approximate_bodies`].
-    fn open_bindings(&mut self, recursive: RecFlag, bindings: &[ValueBinding]) -> Result<(), Stop> {
+    /// Of an item, whose variables will stand from `exported` on in
+    /// `WalkState::exports`, the bindings that are `@deprecated` are kept.
+    ///
+    /// Cost: 1 step a binding, one comparison an attribute, and
+    /// [`Walker::pattern`]; when recursive [`Walker::approximate_bodies`].
+    fn open_bindings(
+        &mut self,
+        recursive: RecFlag,
+        bindings: &[ValueBinding],
+        exported: Option<u32>,
+    ) -> Result<(), Stop> {
         // 4963.
         self.annot.c.g.begin_def();
         self.begin_patterns();
@@ -163,9 +172,10 @@ impl<'a> Walker<'a> {
         let base = self.w.values.len();
         self.w.values.push(variables);
         self.w.values.push(self.w.pats.rows.len() as u32);
-        for binding in bindings {
+        for (at, binding) in bindings.iter().enumerate() {
             #[cfg(test)]
             super::super::steps::tick();
+            let first = self.w.variables.len() as u32;
             self.no_warning_scope(&binding.pvb_attributes)?;
             if binding.pvb_jsx_component.is_some() {
                 return Err(Stop::Declined(Declined::Jsx));
@@ -179,6 +189,17 @@ impl<'a> Walker<'a> {
             };
             let pat = self.pattern(binding.pvb_pat, ty, BinderKind::Let)?;
             self.w.values.push(pat);
+            let arena = self.annot.arena;
+            let mut attributes = binding.pvb_attributes.iter();
+            if let Some(exported) = exported
+                && attributes.any(|(name, _)| arena.get_string(name.txt) == "deprecated")
+            {
+                self.w.deprecated.push(DeprecatedLet {
+                    start: exported + first - variables,
+                    end: exported + self.w.variables.len() as u32 - variables,
+                    binding: at as u32,
+                });
+            }
         }
         if recursive == RecFlag::Recursive {
             self.approximate_bodies(base, bindings)?;

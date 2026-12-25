@@ -485,6 +485,11 @@ pub struct RawLambdaConverter<'a, B: RawLambdaBuilder> {
     warnings: Vec<TypeCoreWarning>,
     warning_config: WarningConfig,
     preserve_expanded_sparse_records: bool,
+    /// `SparseFields::list` of a record type, by its labels' names in
+    /// JavaScript and whether they are optional, from 1 on; and of the types
+    /// that were looked up.
+    label_lists: HashMap<Vec<(String, bool)>, u32>,
+    label_list_numbers: HashMap<crate::types::decl::LabelArrayRef, u32>,
     /// `Translmod.implementation.flat_make_paths`, set by the driver from the
     /// final signature.
     flat_make_paths: Vec<crate::lambda::FlatMakePath>,
@@ -521,6 +526,8 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             warnings: Vec::new(),
             warning_config: WarningConfig::new(),
             preserve_expanded_sparse_records: false,
+            label_lists: HashMap::new(),
+            label_list_numbers: HashMap::new(),
             flat_make_paths: Vec::new(),
             lam_locs: crate::raw_lambda::loc::LamLocBuilder::new(arena),
             b,
@@ -554,6 +561,8 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             warnings: Vec::new(),
             warning_config: WarningConfig::new(),
             preserve_expanded_sparse_records: false,
+            label_lists: HashMap::new(),
+            label_list_numbers: HashMap::new(),
             flat_make_paths: Vec::new(),
             lam_locs: crate::raw_lambda::loc::LamLocBuilder::new(arena),
             b,
@@ -588,6 +597,8 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             warnings: Vec::new(),
             warning_config: WarningConfig::new(),
             preserve_expanded_sparse_records: false,
+            label_lists: HashMap::new(),
+            label_list_numbers: HashMap::new(),
             flat_make_paths: Vec::new(),
             lam_locs: crate::raw_lambda::loc::LamLocBuilder::new(arena),
             b,
@@ -1731,6 +1742,10 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         }
     }
 
+    /// `builtins_table` (translcore.ml:251-394), and the `#` names of the
+    /// runtime. A `%` name it lacks, and that is no comparison or unified
+    /// operator, is an unknown primitive: OCaml has a string comparison, say,
+    /// only as what `%equal` becomes at that type.
     fn find_raw_primitive(&self, prim_name: &str) -> Option<Primitive> {
         match prim_name {
             "%makeref" => Some(Primitive::Pmakeblock(TagInfo::ref_tag(), Mutable::Mutable)),
@@ -1738,6 +1753,8 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                 0,
                 crate::lambda::lam_compat::SetFieldDbgInfo::RecordSet(crate::name::Name::new("contents")),
             )),
+            "%field0" => Some(Primitive::Pfield(0, FieldDbgInfo::Tuple)),
+            "%field1" => Some(Primitive::Pfield(1, FieldDbgInfo::Tuple)),
             "%identity" | "%component_identity" => Some(Primitive::Pidentity),
             "%ignore" => Some(Primitive::Pignore),
             // Direct bigint primitives (used by Js.BigInt externals)
@@ -1791,7 +1808,6 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             "%mulfloat" => Some(Primitive::Pmulfloat),
             "%divfloat" => Some(Primitive::Pdivfloat),
             "%modfloat" => Some(Primitive::Pmodfloat),
-            "%powfloat" => Some(Primitive::Ppowfloat),
             // Type-specialized int comparison primitives
             "%eq" => Some(Primitive::Pintcomp(crate::lambda::Comparison::Eq)),
             "%noteq" => Some(Primitive::Pintcomp(crate::lambda::Comparison::Neq)),
@@ -1806,16 +1822,6 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             "%lefloat" => Some(Primitive::Pfloatcomp(crate::lambda::Comparison::Le)),
             "%gtfloat" => Some(Primitive::Pfloatcomp(crate::lambda::Comparison::Gt)),
             "%gefloat" => Some(Primitive::Pfloatcomp(crate::lambda::Comparison::Ge)),
-            // Type-specialized string comparison primitives
-            "%eqstring" => Some(Primitive::Pstringcomp(crate::lambda::Comparison::Eq)),
-            "%noteqstring" => Some(Primitive::Pstringcomp(crate::lambda::Comparison::Neq)),
-            "%ltstring" => Some(Primitive::Pstringcomp(crate::lambda::Comparison::Lt)),
-            "%lestring" => Some(Primitive::Pstringcomp(crate::lambda::Comparison::Le)),
-            "%gtstring" => Some(Primitive::Pstringcomp(crate::lambda::Comparison::Gt)),
-            "%gestring" => Some(Primitive::Pstringcomp(crate::lambda::Comparison::Ge)),
-            // Type-specialized bool comparison primitives
-            "%eqbool" => Some(Primitive::Pboolcomp(crate::lambda::Comparison::Eq)),
-            "%noteqbool" => Some(Primitive::Pboolcomp(crate::lambda::Comparison::Neq)),
             // Order/min/max primitives
             "%intorder" => Some(Primitive::Pintorder),
             "%intmin" => Some(Primitive::Pintmin),
@@ -1860,18 +1866,6 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             "%unsafe_gt" => Some(Primitive::Pjscomp(crate::lambda::Comparison::Gt)),
             "%unsafe_ge" => Some(Primitive::Pjscomp(crate::lambda::Comparison::Ge)),
             "%is_nullable" => Some(Primitive::PisNullUndefined),
-            "%powint" => Some(Primitive::Ppowint),
-            // OCaml translcore.ml:377-387 maps these runtime externals to
-            // dedicated primitives before lambda conversion.
-            "%function_arity" => Some(Primitive::PfnArity),
-            "%curry_apply1" => Some(Primitive::PjsApply),
-            "%curry_apply2" => Some(Primitive::PjsApply),
-            "%curry_apply3" => Some(Primitive::PjsApply),
-            "%curry_apply4" => Some(Primitive::PjsApply),
-            "%curry_apply5" => Some(Primitive::PjsApply),
-            "%curry_apply6" => Some(Primitive::PjsApply),
-            "%curry_apply7" => Some(Primitive::PjsApply),
-            "%curry_apply8" => Some(Primitive::PjsApply),
             "%makemutablelist" => Some(Primitive::Pmakelist),
             // #-prefixed primitives (from OCaml's translcore.ml prim_table)
             "#typeof" => Some(Primitive::Ptypeof),
@@ -1879,24 +1873,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             "#null_to_opt" => Some(Primitive::PnullToOpt),
             "#nullable_to_opt" => Some(Primitive::PnullUndefinedToOpt),
             "#makemutablelist" => Some(Primitive::Pmakelist),
-            _ => {
-                // %fieldN -> Pfield(N, Fld_tuple)
-                if let Some(n_str) = prim_name.strip_prefix("%field") {
-                    if let Ok(n) = n_str.parse::<i32>() {
-                        return Some(Primitive::Pfield(n, FieldDbgInfo::Tuple));
-                    }
-                }
-                // %setfieldN -> Psetfield(N, ...)
-                if let Some(n_str) = prim_name.strip_prefix("%setfield") {
-                    if let Ok(n) = n_str.parse::<i32>() {
-                        return Some(Primitive::Psetfield(
-                            n,
-                            crate::lambda::lam_compat::SetFieldDbgInfo::RecordSet(crate::name::Name::new("")),
-                        ));
-                    }
-                }
-                None
-            }
+            _ => None,
         }
     }
 
@@ -2727,6 +2704,27 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         self.record_of(env, loc, fields, base_lam, empty_repres, &mut TypedFields)
     }
 
+    /// `SparseFields::list` of the record type with the labels `labels`,
+    /// the array `lbl_all`. Cost: one lookup, and for the first literal of a
+    /// type one step per label.
+    fn label_list_number(
+        &mut self,
+        lbl_all: crate::types::decl::LabelArrayRef,
+        labels: &[LabelDescription],
+    ) -> u32 {
+        if let Some(&number) = self.label_list_numbers.get(&lbl_all) {
+            return number;
+        }
+        let names = labels
+            .iter()
+            .map(|lbl| (label_runtime_name(lbl), lbl.lbl_optional))
+            .collect();
+        let next = self.label_lists.len() as u32 + 1;
+        let number = *self.label_lists.entry(names).or_insert(next);
+        self.label_list_numbers.insert(lbl_all, number);
+        number
+    }
+
     /// [`Self::convert_record_raw`] over fields `how` lowers: those of a
     /// typed record expression, or those of a derived item's body.
     /// `base_lam` is the lowered record the literal extends.
@@ -2745,6 +2743,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
     ) -> RawLambda {
         let rb = self.b;
         let first_lbl = fields.first().map(|first| how.label(self, first));
+        let lbl_all = first_lbl.map(|first| first.lbl_all);
         // `all_labels` (translcore.ml:1020-1028): the `lbl_all` of the
         // written labels, none for `{}`.
         let all_labels = first_lbl
@@ -2793,6 +2792,8 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                 && all_labels
                     .iter()
                     .all(|lbl| lbl.lbl_repres == RecordRepresentation::RecordRegular);
+            // The number of the type's labels, for the block's `SparseFields`.
+            let label_list = lbl_all.filter(|_| compact).map(|lbl_all| self.label_list_number(lbl_all, all_labels));
 
             // `fields_by_position` (translcore.ml:1030-1035): each label
             // with the field the literal writes for it, in position order.
@@ -2805,9 +2806,10 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             let slots = if compact { fields.len() } else { all_labels.len() };
             let mut elems = Vec::with_capacity(slots);
             let mut fields_info = Vec::with_capacity(slots);
-            let mut sparse = compact.then(|| SparseFields {
+            let mut sparse = label_list.map(|list| SparseFields {
                 count: all_labels.len(),
                 positions: Vec::with_capacity(slots),
+                list,
             });
             for (position, (lbl, field)) in all_labels.iter().zip(written).enumerate() {
                 let (lbl, value) = match (field, &init_var) {
@@ -5456,6 +5458,9 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
     ///     (static_id, [val_id]),
     ///     for_function(val_id, normal_cases)
     ///   )
+    ///
+    /// A tuple is not built (translcore.ml:1956-1960): the raise has its
+    /// components, with a `val` for each, and the cases match on those.
     fn compile_match_with_exceptions_raw(
         &mut self,
         loc: LocIdx,
@@ -5466,21 +5471,38 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         exn_id: Ident,
     ) -> RawLambda {
         let rb = self.b;
-        let val_id = self.name_pattern_ident("val", cases);
+        let components = match &scrut.exp_desc {
+            ExpressionDesc::Texp_tuple(components) => Some(self.ta.expr_list(*components)),
+            _ => None,
+        };
+        let val_ids = match components {
+            Some(components) => components.iter().map(|_| self.fresh_ident("val")).collect(),
+            None => vec![self.name_pattern_ident("val", cases)],
+        };
 
         // OCaml evaluates the `static_catch [transl_exp arg] ...` scrutinee
         // before Matching.for_trywith builds the exception handler
         // (translcore.ml:1266-1271). In particular, value-path normalization
         // may force a persistent ps_sig and allocate its substituted binders
         // before Matching allocates extension-switch temporaries.
-        let scrut_lam = self.convert_expr_raw(scrut);
+        let values: Vec<_> = match components {
+            Some(components) => components
+                .iter()
+                .map(|value| self.convert_expr_raw(self.ta.expr(*value)))
+                .collect(),
+            None => vec![self.convert_expr_raw(scrut)],
+        };
 
         // Compile the exception handler: matching on the exception.
         let exn_handler = self.compile_trywith_handler_raw(&exn_id, exn_cases);
         let (exn_id, exn_handler) = self.pack_trywith_exn(exn_id, exn_handler);
 
-        // Compile normal cases with val_id as the scrutinee
-        let normal_handler = {
+        // Compile normal cases on the bound values
+        let normal_handler = if components.is_some() {
+            let pat_act_list = self.cases_to_pat_act_list(cases);
+            let values = val_ids.iter().map(|id| rb.var(*id)).collect();
+            self.for_multiple_match_with_synced_stamps(loc, values, pat_act_list, partial)
+        } else {
             // Note: do NOT allocate a raise_count here for Partial matches.
             // compile_matching allocates its own raise_num internally.
             let pat_act_list = self.cases_to_pat_act_list(cases);
@@ -5518,7 +5540,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             self.compile_matching_with_synced_stamps(
                 &pa,
                 handler_fun,
-                rb.var(val_id),
+                rb.var(val_ids[0]),
                 pat_act_list,
                 partial,
             )
@@ -5532,9 +5554,9 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         // )
         let static_exception_id = self.next_negative_raise_count();
 
-        let try_body = rb.static_raise(static_exception_id, &[scrut_lam]);
+        let try_body = rb.static_raise(static_exception_id, &values);
         let try_with = rb.try_with(try_body, exn_id, exn_handler);
-        rb.static_catch(try_with, static_exception_id, &[val_id], normal_handler)
+        rb.static_catch(try_with, static_exception_id, &val_ids, normal_handler)
     }
 
     /// Compile try-with exception handler from exception cases.
