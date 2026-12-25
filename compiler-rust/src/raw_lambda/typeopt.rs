@@ -401,7 +401,7 @@ fn type_is_builtin_path_but_option(path: &Path) -> BuiltinPathTest {
     match id.name() {
         "option" | "unit" | "unknown" => BuiltinPathTest::ForSureNo,
         "int" | "char" | "float" | "bool" | "exn" | "array" | "list" | "result" | "dict"
-        | "bigint" | "string" | "promise" | "iterable" | "asyncIterable" => {
+        | "bigint" | "string" | "promise" | "iterable" | "asyncIterable" | "taggedTemplate" => {
             BuiltinPathTest::ForSureYes
         }
         _ => BuiltinPathTest::NotApplicable,

@@ -1,0 +1,1 @@
+- A `taggedTemplate` value in an option is stored as it is, without `Primitive_option.some`, and `@notUndefined` is accepted on an abbreviation of its type.
