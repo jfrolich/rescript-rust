@@ -1,8 +1,8 @@
 //! `Parmatch` on the pool of patterns (CHECKER_REWRITE.md 10.22, decision
-//! 88): which values no case matches, and which cases match nothing. R5b-4 owns
-//! the file; until it is built both functions decline.
+//! 88): which values no case matches, and which cases match nothing. (R5b-4)
 
 pub(crate) mod check;
+mod host;
 pub(crate) mod matrix;
 pub(crate) mod print;
 
@@ -13,9 +13,12 @@ mod generate;
 #[cfg(test)]
 mod matrix_tests;
 
+use self::check::Exhaust;
+use self::host::Asked;
+use super::Stop;
+use super::decl::predefined_index;
 use super::graph::Ty;
 use super::walk::Walker;
-use super::{Declined, Stop};
 use std::ops::Range;
 
 /// A case of a match: 12 bytes. The cases of one match are a run of
@@ -60,20 +63,94 @@ pub enum Partial {
 
 /// `check_partial` (compiler/ml/typecore.ml:1943-1952), at once: warning 8
 /// when a value of `ty` matches none of `cases`. (R5b-4)
+///
+/// The steps of `Exhaust::partial`; the tables are the worker's.
 pub fn check_partial(
-    _w: &mut Walker<'_>,
-    _ty: Ty,
-    _loc: u32,
-    _cases: Range<u32>,
+    w: &mut Walker<'_>,
+    ty: Ty,
+    loc: u32,
+    cases: Range<u32>,
 ) -> Result<Partial, Stop> {
-    Err(Stop::Declined(Declined::Exhaustiveness))
+    partial(w, ty, loc, cases, None)
+}
+
+/// [`check_partial`] of the pattern of a `let` (compiler/ml/typecore.ml:
+/// 5113-5137): one of an option or a result says that `let?` would do, when
+/// the unit may use it. The steps of [`Walker::concrete`] then.
+pub fn check_binding(w: &mut Walker<'_>, ty: Ty, loc: u32, case: u32) -> Result<Partial, Stop> {
+    const OPTION: u32 = predefined_index("option");
+    const RESULT: u32 = predefined_index("result");
+    let unwraps = w.w.let_unwrap
+        && w.concrete(ty)
+            .is_some_and(|ty| matches!(ty.declaration, OPTION | RESULT));
+    let hint = "Hint: You can use `let?` to automatically unwrap this expression.";
+    partial(w, ty, loc, case..case + 1, unwraps.then_some(hint))
+}
+
+fn partial(
+    w: &mut Walker<'_>,
+    ty: Ty,
+    loc: u32,
+    cases: Range<u32>,
+    hint: Option<&str>,
+) -> Result<Partial, Stop> {
+    check(w, ty, cases, |checks, host, cases| {
+        checks.partial(host, loc, cases, hint)
+    })
 }
 
 /// `check_unused` (compiler/ml/typecore.ml:1954-1959) and
 /// `Parmatch.check_ambiguous_bindings` of a match, at once or from the list of
 /// delayed checks: warnings 11, 12 and 57. (R5b-4)
-pub fn check_unused(_w: &mut Walker<'_>, _ty: Ty, _cases: Range<u32>) -> Result<(), Stop> {
-    Err(Stop::Declined(Declined::Exhaustiveness))
+///
+/// The steps of `Exhaust::unused` and `Exhaust::ambiguous`.
+pub fn check_unused(w: &mut Walker<'_>, ty: Ty, cases: Range<u32>) -> Result<(), Stop> {
+    check(w, ty, cases, |checks, host, cases| {
+        checks.unused(host, cases)?;
+        checks.ambiguous(host, cases);
+        Ok(())
+    })
+}
+
+/// The matches that wait for the end of the unit, in the order they were armed
+/// (`force_delayed_checks`, compiler/ml/delayed_checks.ml:8).
+///
+/// The unused binders and opens of `Scopes::armed` have their places between
+/// them, and are not told yet: what a unit exports is not marked as used. Who
+/// builds that (R6f) goes over `armed` here instead, with
+/// `Scopes::finish_entry` for the others.
+///
+/// 1 step a match, and its [`check_unused`].
+pub fn check_delayed(w: &mut Walker<'_>) -> Result<(), Stop> {
+    for at in 0..w.w.delayed.len() {
+        #[cfg(test)]
+        super::steps::tick();
+        let row = w.w.delayed[at];
+        check_unused(w, row.ty, row.first..row.first + row.len)?;
+    }
+    Ok(())
+}
+
+/// Run `checks` with the worker's tables, which are put back. O(1) around it.
+fn check<T>(
+    w: &mut Walker<'_>,
+    ty: Ty,
+    range: Range<u32>,
+    checks: impl FnOnce(&mut Exhaust, &mut Asked<'_, '_>, &[Case]) -> Result<T, Stop>,
+) -> Result<T, Stop> {
+    let mut tables = w.w.exhaust.take().unwrap_or_default();
+    // No case is added while one match is checked.
+    let cases = std::mem::take(&mut w.w.cases);
+    let mut host = Asked::new(w, ty);
+    let range = range.start as usize..range.end as usize;
+    let result = checks(&mut tables, &mut host, &cases[range]);
+    let stopped = host.stopped.get();
+    w.w.cases = cases;
+    w.w.exhaust = Some(tables);
+    match stopped {
+        Some(stop) => Err(stop),
+        None => result,
+    }
 }
 
 #[cfg(test)]

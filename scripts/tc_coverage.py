@@ -43,7 +43,6 @@ REASONS = [
     "RepeatedField",
     "Labels",
     "Jsx",
-    "Exhaustiveness",
     "Template",
     "Dict",
     "Async",

@@ -1023,12 +1023,12 @@ mod tests {
     }
 
     use crate::lambda::lam_compat::FieldDbgInfo;
-    use crate::lambda::{ApInfo, ApplyStatus};
+    use crate::lambda::{ApInfo};
     use crate::types::{VariantConstructorCase as Case, VariantLiteralTag as Literal};
 
     fn call(a: &mut LamArena, name: &str, stamp: i32, args: &[Lam]) -> Lam {
         let f = a.var(id(name, stamp));
-        a.apply_raw(f, args, ApInfo { status: ApplyStatus::Na, loc: LamLoc::NONE })
+        a.apply_raw(f, args, ApInfo { loc: LamLoc::NONE })
     }
     fn field(a: &mut LamArena, index: i32, of: Lam) -> Lam {
         a.prim_raw(P::Pfield(index, FieldDbgInfo::Variant), &[of], LamLoc::NONE)

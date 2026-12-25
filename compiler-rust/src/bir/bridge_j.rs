@@ -1732,7 +1732,6 @@ mod tests {
             is_method: true,
             call_transformed_jsx: false,
             kind: js::CallKind::MlCall,
-            arity: js::CallArity::Full,
             comment: Some("call comment".into()),
         });
         E::Call(x, args, info)
