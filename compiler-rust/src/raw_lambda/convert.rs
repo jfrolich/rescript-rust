@@ -10,6 +10,7 @@ mod jsx;
 
 use crate::fast_hash::{AHashMap as HashMap, AHashSet as HashSet};
 use std::path::Path as StdPath;
+use std::sync::Arc;
 
 use crate::context::IdGenerator;
 use crate::diagnostics::{Warning, WarningConfig};
@@ -23,7 +24,7 @@ use crate::lambda::lam_constant::{
     ConstructorRuntimeTag, ConstructorTag as PointerConstructorTag, PointerInfo,
 };
 use crate::lambda::lam_primitive::{ExternalModuleName, ImportSource, Mutable};
-use crate::lambda::lam_tag_info::{SparseFields, TagInfo};
+use crate::lambda::lam_tag_info::{LabelList, SparseFields, TagInfo};
 use crate::lambda::{
     ApInfo, FieldDbgInfo, FunctionAttribute, InlineAttribute, Primitive,
     SetFieldDbgInfo,
@@ -485,11 +486,10 @@ pub struct RawLambdaConverter<'a, B: RawLambdaBuilder> {
     warnings: Vec<TypeCoreWarning>,
     warning_config: WarningConfig,
     preserve_expanded_sparse_records: bool,
-    /// `SparseFields::list` of a record type, by its labels' names in
-    /// JavaScript and whether they are optional, from 1 on; and of the types
-    /// that were looked up.
-    label_lists: HashMap<Vec<(String, bool)>, u32>,
-    label_list_numbers: HashMap<crate::types::decl::LabelArrayRef, u32>,
+    /// The lists of labels of the record types that were built, each once,
+    /// numbered from 1 on; and that of each type that was looked up.
+    label_lists: HashSet<Arc<LabelList>>,
+    label_list_of: HashMap<crate::types::decl::LabelArrayRef, Arc<LabelList>>,
     /// `Translmod.implementation.flat_make_paths`, set by the driver from the
     /// final signature.
     flat_make_paths: Vec<crate::lambda::FlatMakePath>,
@@ -526,8 +526,8 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             warnings: Vec::new(),
             warning_config: WarningConfig::new(),
             preserve_expanded_sparse_records: false,
-            label_lists: HashMap::new(),
-            label_list_numbers: HashMap::new(),
+            label_lists: HashSet::new(),
+            label_list_of: HashMap::new(),
             flat_make_paths: Vec::new(),
             lam_locs: crate::raw_lambda::loc::LamLocBuilder::new(arena),
             b,
@@ -561,8 +561,8 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             warnings: Vec::new(),
             warning_config: WarningConfig::new(),
             preserve_expanded_sparse_records: false,
-            label_lists: HashMap::new(),
-            label_list_numbers: HashMap::new(),
+            label_lists: HashSet::new(),
+            label_list_of: HashMap::new(),
             flat_make_paths: Vec::new(),
             lam_locs: crate::raw_lambda::loc::LamLocBuilder::new(arena),
             b,
@@ -597,8 +597,8 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             warnings: Vec::new(),
             warning_config: WarningConfig::new(),
             preserve_expanded_sparse_records: false,
-            label_lists: HashMap::new(),
-            label_list_numbers: HashMap::new(),
+            label_lists: HashSet::new(),
+            label_list_of: HashMap::new(),
             flat_make_paths: Vec::new(),
             lam_locs: crate::raw_lambda::loc::LamLocBuilder::new(arena),
             b,
@@ -2704,25 +2704,32 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         self.record_of(env, loc, fields, base_lam, empty_repres, &mut TypedFields)
     }
 
-    /// `SparseFields::list` of the record type with the labels `labels`,
+    /// `SparseFields::labels` of the record type with the labels `labels`,
     /// the array `lbl_all`. Cost: one lookup, and for the first literal of a
     /// type one step per label.
-    fn label_list_number(
+    fn label_list(
         &mut self,
         lbl_all: crate::types::decl::LabelArrayRef,
         labels: &[LabelDescription],
-    ) -> u32 {
-        if let Some(&number) = self.label_list_numbers.get(&lbl_all) {
-            return number;
+    ) -> Arc<LabelList> {
+        if let Some(list) = self.label_list_of.get(&lbl_all) {
+            return list.clone();
         }
-        let names = labels
+        let labels = labels
             .iter()
             .map(|lbl| (label_runtime_name(lbl), lbl.lbl_optional))
             .collect();
-        let next = self.label_lists.len() as u32 + 1;
-        let number = *self.label_lists.entry(names).or_insert(next);
-        self.label_list_numbers.insert(lbl_all, number);
-        number
+        let new = LabelList { labels, number: self.label_lists.len() as u32 + 1 };
+        let list = match self.label_lists.get(&new) {
+            Some(list) => list.clone(),
+            None => {
+                let list = Arc::new(new);
+                self.label_lists.insert(list.clone());
+                list
+            }
+        };
+        self.label_list_of.insert(lbl_all, list.clone());
+        list
     }
 
     /// [`Self::convert_record_raw`] over fields `how` lowers: those of a
@@ -2792,8 +2799,8 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                 && all_labels
                     .iter()
                     .all(|lbl| lbl.lbl_repres == RecordRepresentation::RecordRegular);
-            // The number of the type's labels, for the block's `SparseFields`.
-            let label_list = lbl_all.filter(|_| compact).map(|lbl_all| self.label_list_number(lbl_all, all_labels));
+            // Every label of the type, for the block's `SparseFields`.
+            let label_list = lbl_all.filter(|_| compact).map(|lbl_all| self.label_list(lbl_all, all_labels));
 
             // `fields_by_position` (translcore.ml:1030-1035): each label
             // with the field the literal writes for it, in position order.
@@ -2806,10 +2813,9 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             let slots = if compact { fields.len() } else { all_labels.len() };
             let mut elems = Vec::with_capacity(slots);
             let mut fields_info = Vec::with_capacity(slots);
-            let mut sparse = label_list.map(|list| SparseFields {
-                count: all_labels.len(),
+            let mut sparse = label_list.map(|labels| SparseFields {
                 positions: Vec::with_capacity(slots),
-                list,
+                labels,
             });
             for (position, (lbl, field)) in all_labels.iter().zip(written).enumerate() {
                 let (lbl, value) = match (field, &init_var) {
@@ -6577,9 +6583,12 @@ mod tests {
         if params.is_empty() { Some(*id) } else { None }
     }
 
+    /// `try body_value catch | name => handler_value`, its pattern typed in
+    /// `pat_env`.
     fn simple_extension_try(
         arena: &mut ParseArena,
         ta: &mut TypedArena,
+        pat_env: EnvRef,
         name: &str,
         body_value: i64,
         handler_value: i64,
@@ -6608,7 +6617,7 @@ mod tests {
                 ),
                 LocIdx::none(),
                 crate::types::TypeExprRef(0),
-                EnvRef(0),
+                pat_env,
             )),
             ta.push_expr(Expression::new(
                 ExpressionDesc::Texp_constant(TConstant::Int(handler_value)),
@@ -6802,18 +6811,18 @@ mod tests {
     fn raw_sequence_converts_rhs_before_lhs_for_raise_counts() {
         let mut typed_arena = crate::types::typedtree::TypedArena::new();
         let mut arena = ParseArena::new();
-        let first_try = simple_extension_try(&mut arena, &mut typed_arena, "A", 1, 11);
-        let second_try = simple_extension_try(&mut arena, &mut typed_arena, "B", 2, 22);
+        let id_gen = IdGenerator::new();
+        let ctx = TypeContext::new(std::sync::Arc::new(id_gen));
+        let env = initial_env(&ctx);
+        let pat_env = ctx.store_typed_env(&env);
+        let first_try = simple_extension_try(&mut arena, &mut typed_arena, pat_env, "A", 1, 11);
+        let second_try = simple_extension_try(&mut arena, &mut typed_arena, pat_env, "B", 2, 22);
         let sequence = Expression::new(
             ExpressionDesc::Texp_sequence(first_try, second_try),
             LocIdx::none(),
             crate::types::TypeExprRef(0),
             EnvRef(0),
         );
-
-        let id_gen = IdGenerator::new();
-        let ctx = TypeContext::new(std::sync::Arc::new(id_gen));
-        let env = initial_env(&ctx);
         let rb = RawArena::new();
         let mut converter = RawLambdaConverter::new(&arena, &typed_arena, &ctx, &env, &rb);
         let lam = converter.convert_expr_raw(&sequence);
@@ -6829,8 +6838,12 @@ mod tests {
     fn raw_structure_eval_converts_tail_before_head_for_raise_counts() {
         let mut typed_arena = crate::types::typedtree::TypedArena::new();
         let mut arena = ParseArena::new();
-        let first_try = simple_extension_try(&mut arena, &mut typed_arena, "A", 1, 11);
-        let second_try = simple_extension_try(&mut arena, &mut typed_arena, "B", 2, 22);
+        let id_gen = IdGenerator::new();
+        let ctx = TypeContext::new(std::sync::Arc::new(id_gen));
+        let env = initial_env(&ctx);
+        let pat_env = ctx.store_typed_env(&env);
+        let first_try = simple_extension_try(&mut arena, &mut typed_arena, pat_env, "A", 1, 11);
+        let second_try = simple_extension_try(&mut arena, &mut typed_arena, pat_env, "B", 2, 22);
         let structure = Structure {
             str_items: typed_arena.push_structure_items(vec![
                 StructureItem {
@@ -6847,10 +6860,6 @@ mod tests {
             str_type: Vec::new(),
             str_final_env: EnvRef(0),
         };
-
-        let id_gen = IdGenerator::new();
-        let ctx = TypeContext::new(std::sync::Arc::new(id_gen));
-        let env = initial_env(&ctx);
         let rb = RawArena::new();
         let mut converter = RawLambdaConverter::new(&arena, &typed_arena, &ctx, &env, &rb);
         let lam = converter.convert_structure(&structure);
@@ -6870,22 +6879,22 @@ mod tests {
     fn raw_nonrecursive_let_converts_bindings_in_source_order_for_raise_counts() {
         let mut typed_arena = crate::types::typedtree::TypedArena::new();
         let mut arena = ParseArena::new();
+        let id_gen = IdGenerator::new();
+        let ctx = TypeContext::new(std::sync::Arc::new(id_gen));
+        let env = initial_env(&ctx);
+        let pat_env = ctx.store_typed_env(&env);
         let first_id = Ident::create_local("first");
         let second_id = Ident::create_local("second");
         let bindings = vec![
             {
-                let expr = simple_extension_try(&mut arena, &mut typed_arena, "A", 1, 11);
+                let expr = simple_extension_try(&mut arena, &mut typed_arena, pat_env, "A", 1, 11);
                 simple_value_binding(&mut typed_arena, first_id, expr)
             },
             {
-                let expr = simple_extension_try(&mut arena, &mut typed_arena, "B", 2, 22);
+                let expr = simple_extension_try(&mut arena, &mut typed_arena, pat_env, "B", 2, 22);
                 simple_value_binding(&mut typed_arena, second_id, expr)
             },
         ];
-
-        let id_gen = IdGenerator::new();
-        let ctx = TypeContext::new(std::sync::Arc::new(id_gen));
-        let env = initial_env(&ctx);
         let rb = RawArena::new();
         let mut converter = RawLambdaConverter::new(&arena, &typed_arena, &ctx, &env, &rb);
         let lam = converter.convert_let_with_body_raw(

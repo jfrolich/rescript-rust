@@ -332,7 +332,8 @@ pub enum UnifyMode {
 /// - Current unification mode
 /// - Backtracking information
 pub struct UnifyState {
-    /// Set of already unified type pairs.
+    /// The type pairs the outermost [`unify`] running has entered. Empty for
+    /// the next one, so it needs no part in a snapshot.
     unified_pairs: UnifiedPairSet,
 
     /// Current unification mode.
@@ -398,6 +399,8 @@ type PairTable = std::collections::HashSet<u64, std::hash::BuildHasherDefault<Pa
 /// Pair tables kept per thread for reuse, and the largest one worth keeping.
 const PAIR_POOL_LIMIT: usize = 16;
 const PAIR_POOL_MAX_CAPACITY: usize = 1 << 12;
+/// The largest table [`UnifiedPairSet::clear`] keeps.
+const PAIR_CLEARED_CAPACITY: usize = 64;
 
 thread_local! {
     static PAIR_TABLE_POOL: std::cell::RefCell<Vec<PairTable>> =
@@ -427,9 +430,20 @@ impl Default for UnifiedPairSet {
     }
 }
 
-impl Clone for UnifiedPairSet {
-    fn clone(&self) -> Self {
-        UnifiedPairSet(self.0.clone())
+impl UnifiedPairSet {
+    /// Forget every pair. O(1) when there is none, else O(capacity), which is
+    /// at most [`PAIR_CLEARED_CAPACITY`]: a larger table is dropped, and the
+    /// pairs that made it grow have paid for it.
+    #[inline]
+    fn clear(&mut self) {
+        if self.0.is_empty() {
+            return;
+        }
+        if self.0.capacity() > PAIR_CLEARED_CAPACITY {
+            self.0 = PairTable::default();
+        } else {
+            self.0.clear();
+        }
     }
 }
 
@@ -451,9 +465,6 @@ impl Drop for UnifiedPairSet {
     }
 }
 
-/// A unified-pair set moved out of a [`UnifyState`].
-pub(crate) struct UnifiedPairSetOwned(UnifiedPairSet);
-
 #[inline]
 fn unified_pair_key(t1: TypeExprRef, t2: TypeExprRef) -> u64 {
     let (lo, hi) = if t1.0 < t2.0 {
@@ -467,7 +478,6 @@ fn unified_pair_key(t1: TypeExprRef, t2: TypeExprRef) -> u64 {
 /// Snapshot of mutable unifier state for OCaml-style speculative pattern
 /// backtracking.
 pub(crate) struct UnifyStateSnapshot {
-    unified_pairs: UnifiedPairSet,
     mode: UnifyMode,
     generate_equations: bool,
     assume_injective: bool,
@@ -568,7 +578,6 @@ impl UnifyState {
     /// pattern typing.
     pub(crate) fn snapshot_backtrack_state(&self) -> UnifyStateSnapshot {
         UnifyStateSnapshot {
-            unified_pairs: self.unified_pairs.clone(),
             mode: self.mode,
             generate_equations: self.generate_equations,
             assume_injective: self.assume_injective,
@@ -580,7 +589,6 @@ impl UnifyState {
 
     /// Restore a snapshot created by `snapshot_backtrack_state`.
     pub(crate) fn restore_backtrack_state(&mut self, snapshot: UnifyStateSnapshot) {
-        self.unified_pairs = snapshot.unified_pairs;
         self.mode = snapshot.mode;
         self.generate_equations = snapshot.generate_equations;
         self.assume_injective = snapshot.assume_injective;
@@ -602,18 +610,6 @@ impl UnifyState {
     /// Mark two types as unified.
     pub fn mark_unified(&mut self, t1: TypeExprRef, t2: TypeExprRef) {
         self.unified_pairs.0.insert(unified_pair_key(t1, t2));
-    }
-
-    /// Move the unified-pair set out, leaving an empty one, for a
-    /// speculative region that is always backtracked; hand it back with
-    /// [`Self::put_back_unified_pairs`]. Avoids cloning a set that grows over
-    /// the whole module.
-    pub(crate) fn take_unified_pairs(&mut self) -> UnifiedPairSetOwned {
-        UnifiedPairSetOwned(std::mem::take(&mut self.unified_pairs))
-    }
-
-    pub(crate) fn put_back_unified_pairs(&mut self, pairs: UnifiedPairSetOwned) {
-        self.unified_pairs = pairs.0;
     }
 }
 
@@ -8582,8 +8578,14 @@ pub fn unify(
         return Ok(());
     }
 
-    // Check if already unified (for cycles)
-    if state.already_unified(t1, t2) {
+    // The pairs met so far, for cycles, are those of this outermost call:
+    // what an earlier one unified can have been undone since
+    // (`TypeContext::restore_type_state`). OCaml compares nodes, and has
+    // such a set in pattern mode only, cleared after each call
+    // (`unify_eq_set`, compiler/ml/ctype.ml:2205-2214, 2735-2746).
+    if state.recursion_depth == 1 {
+        state.unified_pairs.clear();
+    } else if state.already_unified(t1, t2) {
         state.recursion_depth -= 1;
         return Ok(());
     }
@@ -16697,6 +16699,31 @@ mod tests {
         assert!(
             matches!(&*ctx.borrow_desc(variable), TypeDesc::Tvar(Some(name)) if name == "kept")
         );
+    }
+
+    /// What a restore took back is unified again: the second value of a
+    /// polymorphic field is the first one (`check_label_univars`).
+    #[test]
+    fn a_unification_that_was_undone_is_made_again() {
+        let ctx = TypeContext::new(std::sync::Arc::new(IdGenerator::new()));
+        let mut state = UnifyState::new();
+        let variable = ctx.new_var(None);
+        let left = ctx.new_tuple(vec![ctx.predef_string(), ctx.predef_int()]);
+        let right = ctx.new_tuple(vec![variable, ctx.predef_int()]);
+        for _ in 0..2 {
+            let snapshot = ctx.snapshot_type_state();
+            assert!(unify(&ctx, &mut state, left, right).is_ok());
+            assert_eq!(ctx.repr(variable), ctx.predef_string());
+            ctx.restore_type_state(snapshot);
+            assert_eq!(ctx.repr(variable), variable);
+        }
+        // And one that failed fails again.
+        let other = ctx.new_tuple(vec![ctx.predef_bool(), ctx.predef_int()]);
+        for _ in 0..2 {
+            let snapshot = ctx.snapshot_type_state();
+            assert!(unify(&ctx, &mut state, left, other).is_err());
+            ctx.restore_type_state(snapshot);
+        }
     }
 
     #[test]
