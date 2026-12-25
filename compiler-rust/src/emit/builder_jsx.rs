@@ -61,7 +61,6 @@ pub(super) fn each_part<'s, 'a>(value: &'s Expression<'a>, each: &mut impl FnMut
 }
 
 /// [`each_part`], to be changed.
-#[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
 pub(super) fn each_part_mut<'s, 'a>(value: &'s mut Expression<'a>, each: &mut impl FnMut(&'s mut Expression<'a>)) {
     if is_row(value) || !matches!(value, Expression::ObjectExpression(_)) {
         return each(value);

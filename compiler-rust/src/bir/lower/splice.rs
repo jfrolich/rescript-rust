@@ -1053,12 +1053,17 @@ pub(crate) fn truth<'r, B: Js>(js: &B, a: &'r Pools, mut test: B::Ref<'r>, subst
     }
     let Some(Argument::Constant(constant)) = substitution.of(js.var_of(a, test)?) else { return None };
     let constant = B::of(constant);
-    let value = match js.kind(a, constant) {
-        Kind::Bool => js.aux(a, constant) != 0,
-        Kind::Number => js.int(a, constant)? != 0,
-        _ => return None,
-    };
-    Some(value != negated)
+    Some(decided(js.kind(a, constant), js.aux(a, constant), js.int(a, constant))? != negated)
+}
+
+/// The truth of a constant: of a boolean, whose `aux` says it, and of an integer
+/// `int`. O(1).
+pub(super) fn decided(kind: Kind, aux: u8, int: Option<i32>) -> Option<bool> {
+    match kind {
+        Kind::Bool => Some(aux != 0),
+        Kind::Number => int.map(|int| int != 0),
+        _ => None,
+    }
 }
 
 /// `list` as the splice leaves it, and whether it is another list: a
@@ -1198,21 +1203,21 @@ impl<B: JsStmt> Plan<B> {
         self.declarations[declaration as usize].left
     }
 
-    /// The nodes whose reads and blocks stay as they are, given to `node` by
-    /// id: the values that the pass which replaces them does not map
-    /// (`Declaration::left`), by their declaration, or by the statement in the
-    /// lists that are open. Cost: one read per declaration of a unit that has a
-    /// list that changes.
-    pub(super) fn unmapped(&self, a: &Pools, mut node: impl FnMut(u32)) {
+    /// The values whose reads and blocks stay as they are, since the pass which
+    /// replaces them does not map them (`Declaration::left`): `declared` gets
+    /// the variables of their declarations, and `Plan::unmapped` has the
+    /// statements of those in the lists that are open. Both ascending. Cost: one
+    /// read per declaration of a unit that has a list that changes, and the
+    /// sort of what is found.
+    pub(super) fn unmapped(&mut self, declared: &mut Vec<VarId>) {
+        declared.clear();
         if !self.changes {
             return;
         }
-        for declaration in &self.declarations {
-            if declaration.left && declaration.fate == Fate::Effect && let Some(binder) = a.vars.binder(declaration.var) {
-                node(binder.0);
-            }
-        }
-        self.unmapped.iter().copied().for_each(node);
+        let left = |declaration: &&Declaration| declaration.left && declaration.fate == Fate::Effect;
+        declared.extend(self.declarations.iter().filter(left).map(|declaration| declaration.var));
+        declared.sort_unstable();
+        self.unmapped.sort_unstable();
     }
 
     /// The callee that is spliced at `statement`, `NONE` when none is. The
@@ -1314,7 +1319,7 @@ impl<B: JsStmt> Plan<B> {
             if callee.declaration == NONE {
                 self.of_header[callee.header.index()] = index as u32 + 1;
             } else if reached {
-                scope.gone(VarId(self.calls[callee.call as usize].callee & !NAMED), a.site_of(reference));
+                scope.gone(VarId(self.calls[callee.call as usize].callee & !NAMED), js.site_of(a, reference));
             }
             let own = scope.names.scope(callee.header).expect("a function literal has a scope row");
             scope.names.merge(own, ScopeId(row));
@@ -1327,7 +1332,7 @@ impl<B: JsStmt> Plan<B> {
                 if !a.vars.flags(parameter).contains(VarFlags::LOOP_PARAM) && !matches!(self.substitution.arguments[argument as usize], Argument::Bound) {
                     self.substitution.of_var[parameter.index()] = argument + 1;
                     if reached && let Argument::Var(var, reference) = self.substitution.arguments[argument as usize] {
-                        scope.gone(var, a.site_of(reference));
+                        scope.gone(var, js.site_of(a, reference));
                     }
                 }
             }

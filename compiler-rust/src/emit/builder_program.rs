@@ -22,7 +22,7 @@
 //! The functions named `write_*` replace what a constructor wrote by its
 //! print form. The seal calls them, once a node, with the decision it took;
 //! no walk of the builder enters a node after that.
-use super::builder::{Builder, INHERITED, J, Kind, List, PURITY, Row, S, block_at, flag};
+use super::builder::{Builder, INHERITED, J, Kind, List, PURITY, Row, S, block_at, flag, var};
 use super::builder_shape::{Scalar, is_row, property_key};
 use super::raw::{RawClass, RawContext};
 use super::{Unsupported, literal, raw};
@@ -291,6 +291,51 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// The bound of a range loop is where [`Builder::for_range`] writes one of
+    /// its kind, after a walk that changed it: a computed bound that a
+    /// replacement made a number or a name is read on each turn, and a global
+    /// that prints as `globalThis.name` now (`var::QUALIFIED`) is computed once.
+    /// OCaml has replaced both before it writes the loop (`js_dump.ml:1387`,
+    /// `js_pass_external_shadow.ml`). Nothing for any other statement. O(1).
+    pub(crate) fn place_bound(&mut self, statement: &mut S<'a>) {
+        if !matches!(statement.row.kind, Kind::ForRange | Kind::ForRangeExisting) {
+            return;
+        }
+        let at = statement.stmt.node_id().index();
+        let mut stmt = &mut statement.stmt;
+        if let Statement::LabeledStatement(node) = stmt {
+            stmt = &mut node.body;
+        }
+        let Statement::ForStatement(node) = stmt else { unreachable!("a range loop") };
+        let node = &mut **node;
+        let Some(Expression::BinaryExpression(test)) = &node.test else { unreachable!("the test of a range loop") };
+        let computed = !is_row(&test.right);
+        let bound = match &node.init {
+            _ if !computed => &test.right,
+            Some(ForStatementInit::VariableDeclaration(declared)) => declared.declarations.last().and_then(|bound| bound.init.as_ref()).expect("the bound"),
+            _ => unreachable!("a computed bound is declared"),
+        };
+        let row = self.row(bound);
+        // One that prints as `globalThis.name` is the read of a member.
+        let kind = if row.kind == Kind::Var && row.aux & var::QUALIFIED != 0 { Kind::Dot } else { row.kind };
+        if is_simple(kind) != computed {
+            return;
+        }
+        if computed {
+            let Some(ForStatementInit::VariableDeclaration(declared)) = &mut node.init else { unreachable!("a computed bound is declared") };
+            let bound = declared.declarations.pop().and_then(|bound| bound.init).expect("the bound");
+            if declared.declarations.is_empty() {
+                node.init = None;
+            }
+            let Some(Expression::BinaryExpression(test)) = &mut node.test else { unreachable!("the test of a range loop") };
+            test.right = bound;
+        } else {
+            self.compute_once(node);
+        }
+        self.rows[at].aux = kind as u8;
+        statement.row.aux = kind as u8;
+    }
+
     /// The expressions of a range loop, in the order they are evaluated: the
     /// target of a loop over an existing variable, the first value, the
     /// bound. O(1).
@@ -312,7 +357,6 @@ impl<'a> Builder<'a> {
     /// the loop gets the form [`Builder::for_range`] would have given it.
     /// `replace` gives the expression for a reference, or `None` when it stays.
     /// O(1).
-    #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
     pub(super) fn substitute_range(
         &mut self,
         node: &mut ForStatement<'a>,
@@ -359,7 +403,6 @@ impl<'a> Builder<'a> {
 
     /// The variable a range loop computes its bound into, when it does: the
     /// one the replay names. O(1).
-    #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
     pub fn finish_of(&self, statement: &S<'a>) -> Option<u32> {
         let mut stmt = &statement.stmt;
         if let Statement::LabeledStatement(node) = stmt {
@@ -486,7 +529,7 @@ impl<'a> Builder<'a> {
     /// The variables a rest declaration binds beside its own, in order,
     /// `None` for a field that binds none. O(1) for each. Panics on another
     /// statement.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
+    #[cfg(test)]
     pub fn rest_fields<'s>(&self, statement: &'s S<'a>) -> impl Iterator<Item = Option<u32>> + use<'s, 'a> {
         let Statement::VariableDeclaration(node) = &statement.stmt else { panic!("not a rest declaration") };
         let BindingPattern::ObjectPattern(pattern) = &node.declarations[0].id else { panic!("not a rest declaration") };
@@ -603,6 +646,20 @@ impl<'a> Builder<'a> {
         let aux = form | if directive.is_some() { fun::DIRECTIVE } else { 0 };
         let flags = PURITY | flag::DELAY_SAFE | flag::HAS_FUN;
         self.attach(expr, Row { flags, kind: Kind::Fun, aux, payload: header })
+    }
+
+    /// The function literal `value` as a method: its first parameter, if it has
+    /// one, is `this` and is not written. O(parameters).
+    pub fn make_method(&mut self, value: &mut J<'a>) {
+        let Expression::ArrowFunctionExpression(node) = &mut value.expr else { panic!("not a function literal") };
+        assert!(value.row.aux & fun::METHOD == 0, "a method already");
+        if !node.params.items.is_empty() {
+            node.params.items.remove(0);
+        }
+        self.steps += node.params.items.len() as u64;
+        value.row.aux |= fun::METHOD;
+        let node = value.expr.node_id().index();
+        self.rows[node] = value.row;
     }
 
     /// Write the directive of `literal`, whose row is `row`, as the statement
@@ -805,7 +862,6 @@ impl<'a> Builder<'a> {
 
     /// The lowering's id of the text of a piece of raw JavaScript, by its
     /// row. O(1).
-    #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
     pub fn raw_id(&self, row: Row) -> u32 {
         debug_assert_eq!(row.kind, Kind::Raw);
         self.raws[row.payload as usize].id
@@ -869,7 +925,6 @@ impl<'a> Builder<'a> {
     }
 
     /// What the `Qualified` of the row `row` names. O(1).
-    #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
     pub fn imported(&self, row: Row) -> Imported {
         self.imported[row.payload as usize]
     }

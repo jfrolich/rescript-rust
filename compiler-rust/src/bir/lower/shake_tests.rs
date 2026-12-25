@@ -1,7 +1,7 @@
 //! The shake (`shake.rs`) against the pass of the backend in use,
 //! `lambda/js_shake.rs`, on whole programs: declarations and statements at the
 //! top level, some exported.
-use super::splice_tests::{Shape, call_of, ext_of, id, int, lambda, unit_from, warm_end};
+use super::splice_tests::{Failures, Shape, call_of, ext_of, id, int, lambda, unit_from, warm_end};
 use super::super::shake::Shaken;
 use super::*;
 use crate::lambda::LamLoc;
@@ -348,6 +348,41 @@ fn a_local_keeps_the_name_of_the_global_it_shadows() {
         }, "a global a local shadows");
         assert!(text.contains("(globalThis.location,") && text.contains("let location = ") && text.contains(printed), "{text}");
     }
+}
+
+/// `location => { for i in 0 to <the global> { ext(i, location) } }`: the bound
+/// prints as `globalThis.location`, a read of a member, which the loop computes
+/// once under a name of its own.
+#[test]
+fn a_bound_read_from_global_this_has_a_name() {
+    let [f, ..] = F();
+    let (location, i) = (id("location", 60), id("i", 61));
+    let (text, _) = shaken(|a| {
+        let (from, to) = (int(a, 0), js_global(a, "location"));
+        let body = ext_of(a, &[i, location]);
+        let body = a.for_(i, from, to, crate::lambda::DirectionFlag::Upto, body);
+        let function = lambda(a, &[location], body);
+        (vec![declare(f, function)], vec![f])
+    }, "a bound a parameter shadows");
+    assert!(text.contains("i_finish = globalThis.location; i <= i_finish;"), "{text}");
+}
+
+/// A clause that stands once as the default and once for a literal is compiled
+/// for each (compiler/core/lam_compile.ml:983), so the variable the lowering
+/// makes in it is another one in each place. Sharing it fails.
+#[test]
+fn a_clause_for_a_literal_and_the_default_has_two_temporaries() {
+    let [f, _, _, x, y] = F();
+    let (text, _) = shaken(|a| {
+        let (tried, caught) = (ext_call(a, &[]), int(a, 1));
+        let value = a.try_(tried, id("e", 60), caught);
+        let other = ext_call(a, &[value]);
+        let body = printed_twice(a, x, other);
+        let function = lambda(a, &[x], body);
+        let one = int(a, 1);
+        (vec![declare(y, one), declare(f, function)], vec![f, y])
+    }, "a clause with a temporary");
+    assert!(["let tmp;", "let tmp$1;"].iter().all(|name| text.matches(name).count() == 1), "{text}");
 }
 
 #[test]
@@ -973,19 +1008,24 @@ fn random_programs_print_as_the_backend_in_use_prints_them() {
     let (seeds, from) = (read("SHAKE_SEEDS", 1_000), read("SHAKE_FROM", 0));
     use crate::lambda::js_pass_tailcall_inline::WITHOUT_DEAD;
     let (mut removing, mut statements, mut edges, mut differ) = (0, 0, 0, 0);
+    let mut failures = Failures::default();
     for seed in from..from + seeds {
         let (build, what) = (|a: &mut LamArena| random_program(a, seed), format!("seed {seed}"));
-        let (_, done) = shaken_pair(build, &what).unwrap_or_else(|_| {
-            differ += 1;
-            WITHOUT_DEAD.set(true);
-            let alike = shaken_unit(build, &what);
-            WITHOUT_DEAD.set(false);
-            alike
+        let done = failures.of(seed, || {
+            let (_, done) = shaken_pair(build, &what).unwrap_or_else(|_| {
+                differ += 1;
+                WITHOUT_DEAD.set(true);
+                let alike = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| shaken_unit(build, &what)));
+                WITHOUT_DEAD.set(false);
+                alike.unwrap_or_else(|failed| std::panic::resume_unwind(failed))
+            });
+            done
         });
         removing += usize::from(done.shaken_removed != 0);
         statements += done.shaken_removed;
         edges += usize::from(done.shaken_edges != 0);
     }
+    failures.none();
     println!("{seeds} programs: {removing} lose a statement, {statements} in all, {edges} with an edge followed, {differ} differ by what is left dead");
     assert!(removing * 2 > seeds as usize && edges * 8 > seeds as usize && differ * 100 <= seeds as usize, "{removing} {edges} {differ}");
 }

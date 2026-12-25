@@ -135,7 +135,7 @@ impl Worker {
 }
 
 /// The import of `module` from `path` as `variable`. O(1).
-fn imported<'f>(variable: u32, module: &'f ModuleId, path: &'f str) -> Import<'f> {
+pub(crate) fn imported<'f>(variable: u32, module: &'f ModuleId, path: &'f str) -> Import<'f> {
     let (default, attributes) = match &module.kind {
         Kind::External { default, import_attributes, .. } => {
             (*default, import_attributes.as_ref().map_or(&[][..], |attributes| &attributes.entries[..]))
@@ -146,7 +146,7 @@ fn imported<'f>(variable: u32, module: &'f ModuleId, path: &'f str) -> Import<'f
 }
 
 /// The directives of the project and the generated-by comment. O(bytes).
-pub(super) fn preamble(directives: &[String], header: bool) -> String {
+pub(crate) fn preamble(directives: &[String], header: bool) -> String {
     let mut text = String::new();
     for directive in directives {
         text.push_str(directive);
@@ -177,7 +177,7 @@ pub(super) fn push_comment(text: &mut String, comment: &str, audit: Option<&mut 
 }
 
 /// The file of a program without anything to print, after its preamble.
-pub(super) fn empty(
+pub(crate) fn empty(
     mut text: String,
     source_map: Option<&super::sourcemap::Options<'_>>,
 ) -> (String, Option<String>) {

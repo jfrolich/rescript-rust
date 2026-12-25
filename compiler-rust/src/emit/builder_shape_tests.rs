@@ -622,6 +622,9 @@ fn same_rows<'a>(b: &Builder<'a>, expr: &Expression<'a>, a: &Bir, node: Node, t:
         match b.operand(expr, index) {
             Operand::Node(expr) => same_rows(b, expr, a, operand, t),
             Operand::Written(_) => unreachable!("no assignment is described"),
+            Operand::Block(_) | Operand::Item { .. } => {
+                unreachable!("no declared block is described")
+            }
             Operand::Undefined { unit } => {
                 assert_eq!(
                     js.kind(a, operand),

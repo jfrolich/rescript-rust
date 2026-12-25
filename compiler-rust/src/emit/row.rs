@@ -36,6 +36,9 @@ pub mod flag {
     /// Set and taken away by `Builder::substitute_parameters`: an operand below
     /// was replaced by one with which the node can be `PURE`.
     pub const GAINS: u16 = 1 << 11;
+    /// Another node stands where this one stood: the fact of its entry is the
+    /// id of that node (`Builder::item`).
+    pub const MOVED: u16 = 1 << 12;
 }
 
 /// What the caller knows of a variable when it builds a reference to it.
@@ -52,6 +55,8 @@ pub mod var {
     /// A JavaScript global a call of which is an operator (`delete`,
     /// `emit/builder_seal.rs`, `is_operator_name`).
     pub const OPERATOR: u8 = 1 << 3;
+    /// The JavaScript identifier `Array`, whose `isArray` is pure (B:164).
+    pub const ARRAY: u8 = 1 << 4;
 }
 
 /// [`Row::aux`] of a [`Kind::Number`].

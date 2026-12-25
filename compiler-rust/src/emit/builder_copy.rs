@@ -8,7 +8,6 @@
 //! the nodes from the root down, giving each binder its fresh variable, and
 //! then makes them from the end of that list, so that the parts of a node are
 //! on the builder's stacks when the node is made.
-#![cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
 use super::builder::{Builder, J, Kind, List, Mark, Row, S, block_at, blocks_of, recycle};
 use super::entry::{Entries, Place};
 use super::builder_program::{Bound, fun};
@@ -79,6 +78,36 @@ pub(crate) trait Fresh {
     fn wrapped(&mut self);
     /// The copy has a [`Released::Counter`], the fresh variable `variable`.
     fn counter(&mut self, variable: u32);
+}
+
+impl<F: Fresh> Fresh for &mut F {
+    fn variable(&mut self, source: u32) -> u32 {
+        (**self).variable(source)
+    }
+    fn label(&mut self, source: u32) -> u32 {
+        (**self).label(source)
+    }
+    fn this(&self, source: u32) -> Option<u32> {
+        (**self).this(source)
+    }
+    fn function(&mut self, source: u32, this: Option<u32>) -> u32 {
+        (**self).function(source, this)
+    }
+    fn enter(&mut self, header: u32) {
+        (**self).enter(header);
+    }
+    fn leave(&mut self) {
+        (**self).leave();
+    }
+    fn site(&mut self, named: Named, id: u32) -> u32 {
+        (**self).site(named, id)
+    }
+    fn wrapped(&mut self) {
+        (**self).wrapped();
+    }
+    fn counter(&mut self, variable: u32) {
+        (**self).counter(variable);
+    }
 }
 
 /// A node to read. 16 bytes.
@@ -221,6 +250,7 @@ impl<'a> Builder<'a> {
             match row.kind {
                 Kind::Fun => {
                     given(Released::Function(row.payload));
+                    self.literal_ids[row.payload as usize] = 0;
                     let body = self.literal_body(row.payload);
                     self.scratch.dead.push(body);
                 }
@@ -284,6 +314,7 @@ impl<'a> Builder<'a> {
         let row = self.statement_row(stmt);
         match row.kind {
             Kind::Declare => {
+                self.forget_block(row.payload);
                 given(Released::Binder(row.payload));
             }
             Kind::Rest | Kind::ForOf | Kind::ForAwaitOf => given(Released::Binder(row.payload)),
@@ -345,12 +376,13 @@ impl<'a> Builder<'a> {
     /// allocates only for a tree larger than any copied before. A JSON
     /// literal is copied by recursion on its nesting ([`Builder::copy_leaf`]).
     pub fn copy(&mut self, e: &Expression<'a>, fresh: &mut impl Fresh) -> J<'a> {
-        self.copy_nodes(Some(e), List::EMPTY, fresh);
+        self.copy_nodes(Some(Node::Expression(e)), List::EMPTY, fresh);
         self.operands.pop().expect("the copy")
     }
 
     /// A copy of the statements of `list`, which stays whole, as a list in
     /// flight. As [`Builder::copy`].
+    #[cfg(test)]
     pub fn copy_list(&mut self, list: List, fresh: &mut impl Fresh) -> List {
         self.copy_nodes(None, list, fresh)
     }
@@ -358,7 +390,7 @@ impl<'a> Builder<'a> {
     /// Leave the copy of `expr` on the operand stack and return the copy of
     /// `list`. While the nodes are read the pool is that of the copy: a list of
     /// it is moved by the length of the source's.
-    fn copy_nodes(&mut self, expr: Option<&Expression<'a>>, list: List, fresh: &mut impl Fresh) -> List {
+    pub(super) fn copy_nodes(&mut self, root: Option<Node<'_, 'a>>, list: List, fresh: &mut impl Fresh) -> List {
         let (mark, lists) = (self.stage_mark(), self.nested.len());
         let mut source = std::mem::replace(&mut self.pool, std::mem::take(&mut self.scratch.pool));
         let base = source.len() as u32;
@@ -366,7 +398,7 @@ impl<'a> Builder<'a> {
         let result = {
             let mut work: Vec<Node<'_, '_>> = recycle(std::mem::take(&mut self.tasks));
             let mut order: Vec<Node<'_, '_>> = recycle(std::mem::take(&mut self.scratch.order));
-            work.extend(expr.map(Node::Expression));
+            work.extend(root);
             work.extend(in_flight(&source, list));
             while let Some(node) = work.pop() {
                 order.push(node);
@@ -850,7 +882,10 @@ impl<'a> Builder<'a> {
             fields.push(BindingProperty::new(SPAN, field.key.clone_in(allocator), binder, false, field.computed, &self.ast));
         }
         self.steps += fields.len() as u64;
-        self.rest_of(self.scratch.variables.get(row.payload), row.aux, fields, value)
+        let copy = self.rest_of(self.scratch.variables.get(row.payload), row.aux, fields, value);
+        let (_, info) = self.rows.with_fact(src.node_id().index());
+        self.rows.set_fact(copy.stmt.node_id().index(), info);
+        copy
     }
 
     fn copy_switch(&mut self, src: &Statement<'a>, node: &SwitchStatement<'a>, row: Row) -> S<'a> {
