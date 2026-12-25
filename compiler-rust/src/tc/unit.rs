@@ -15,7 +15,9 @@ use super::graph::{CONSTR, Graph, NONE, Ty};
 use super::name_table::Name;
 use super::names::{ModuleShape, PathError, PathErrorKind};
 use super::publication::{Publisher, publish_unit};
-use super::scope::{Binder, BinderKind, Found, Key, Namespace, Resolved, Scopes, UnitSource};
+use super::scope::{
+    Binder, BinderKind, Found, Key, Namespace, Resolved, Scopes, UnitSource, WarningKind,
+};
 use super::segment::Segment;
 use super::unify::Checker;
 use super::walk::typetexp::{Annot, AnnotState};
@@ -379,6 +381,8 @@ pub struct Unit<'a> {
     pub items: Items<'a>,
     /// It is an implementation and there is an interface of it.
     pub has_interface: bool,
+    /// `Clflags.keep_locs`: what it publishes says where it is written.
+    pub keep_locations: bool,
     pub opens: Opens<'a>,
 }
 
@@ -502,7 +506,17 @@ impl Worker {
         unit: &Unit<'_>,
         source: &mut dyn UnitSource,
     ) -> Result<Checked<'_>, Stop> {
-        match self.walk(unit, source) {
+        let answer = self.walk(unit, source).and_then(|()| {
+            // A value, a type or a module that is deprecated was used
+            // (`check_deprecated`, compiler/ml/typetexp.ml:98-123): nothing reports
+            // the unit's warnings yet. R5b-5 removes this. O(warnings).
+            let warnings = &self.scopes.warnings;
+            match warnings.iter().any(|w| w.kind == WarningKind::Deprecated) {
+                true => Err(Stop::Declined(Declined::WarningAttribute)),
+                false => Ok(()),
+            }
+        });
+        match answer {
             Ok(()) => Ok(Checked(self)),
             Err(stop) => {
                 self.reset();
@@ -621,11 +635,7 @@ impl Worker {
             }
         }
         self.c.set_env(self.scopes.environment);
-        match unit.items {
-            Items::Implementation(_) => self.check_values()?,
-            // An interface says every type, and its values make no code.
-            Items::Interface(_) => return Ok(()),
-        }
+        self.check_values()?;
         let Worker {
             c,
             scopes,
@@ -652,7 +662,8 @@ impl Worker {
     }
 
     /// `check_js_names ~toplevel:true` and `check_nongen_schemes` of what the
-    /// unit exports (compiler/ml/typemod.ml:1860-1864): two values with one name in
+    /// unit exports (compiler/ml/typemod.ml:1859-1864; the names of an interface too,
+    /// compiler/core/js_implementation.ml:55): two values with one name in
     /// JavaScript are an error (`Js_name_clash`), but for an external, which has
     /// none (655), and so is one whose type has a variable that is not generic
     /// (`Non_generalizable`). Before that one, [`Worker::shows_row_type`].

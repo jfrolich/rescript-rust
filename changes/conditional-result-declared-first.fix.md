@@ -1,0 +1,1 @@
+- Declare the result of a conditional before the statements its test needs, as the OCaml compiler does.

@@ -1,18 +1,20 @@
 //! Tests of slice R5a-9 (CHECKER_REWRITE 10.23): what a unit publishes is, as
 //! text, what today's checker publishes of it, whole: the printed signature,
-//! attributes and layouts, but for the positions in paths
-//! (`without_positions`). A second unit then reads it as it reads today's.
+//! attributes and layouts, which type a name stands for, the export tables and the
+//! places (`exact_signature`). A second unit then reads it as it reads today's.
 
-use super::bridge::from_old::without_positions;
-use super::canonical::canonical_signature;
+use super::canonical::exact_signature;
 use super::decl_oracle::{
-    Group, Library, NewSide, Published, Verdict, generate, generate_abbreviations, generate_mutual,
-    generate_mutual_variants, generate_optional, generate_records, generate_ring, generate_signs,
-    generate_variants, generate_wild, parsed, source, tied_member, todays_answer,
-    todays_answer_opened, unit_of,
+    Group, Library, NewSide, Published, Rng, Verdict, generate, generate_abbreviations,
+    generate_mutual, generate_mutual_variants, generate_optional, generate_records, generate_ring,
+    generate_signs, generate_variants, generate_wild, opening, parsed, source, tied_member,
+    todays_exact, unit_of,
 };
-use super::r5a2b_tests::{LIBRARY, generate_named};
-use super::segment::Segment;
+use super::expand::MEMO_PRIVATE;
+use super::graph::CONSTR;
+use super::r5a2b_tests::{LIBRARY, generate_named, text_at};
+use super::scope::WarningKind;
+use super::segment::{ExportKind, Segment};
 use super::unit::{Opens, Unit, Worker};
 use super::walk_oracle::{self, Around};
 use super::{Declined, Stop, member_oracle, steps};
@@ -47,10 +49,18 @@ fn first_line<'a>(old: &'a str, new: &'a str) -> (&'a str, &'a str) {
 }
 
 fn assert_same_text(text: &str, old: &str, new: &Segment) {
-    let new = without_positions(&canonical_signature(new));
-    let old = without_positions(old);
-    let (before, after) = first_line(&old, &new);
+    for node in new.template_nodes.iter().chain(&new.nodes) {
+        let private = node.tag() == CONSTR && node.head & MEMO_PRIVATE != 0;
+        assert!(!private, "{text}\na bit of the worker's memo is published");
+    }
+    let new = exact_signature(new);
+    let (before, after) = first_line(old, &new);
     assert!(old == new, "{text}\ntoday: {before}\nnew:   {after}");
+}
+
+/// What today's checker publishes for `text`, as [`exact_signature`].
+fn todays_answer(registry: &ModuleRegistry, text: &str) -> Result<String, String> {
+    todays_exact(registry, &opening(&[]), text)
 }
 
 /// How many of `seeds` both accept; every one of them has one text. Today's
@@ -124,7 +134,7 @@ fn generated_values_publish_todays_text() {
             let Ok(new) = published_opening(&mut side, &opens, &text) else {
                 continue;
             };
-            let old = todays_answer_opened(&library.registry, &opens, &text)
+            let old = todays_exact(&library.registry, &opening(&opens), &text)
                 .unwrap_or_else(|error| panic!("seed {seed}: {text}\n{error}"));
             assert_same_text(&text, &old, &new);
             agreed += 1;
@@ -154,7 +164,7 @@ fn generated_members_publish_todays_text() {
         let Ok(new) = published_opening(&mut side, &opens, &text) else {
             continue;
         };
-        let old = todays_answer_opened(&library.registry, &opens, &text)
+        let old = todays_exact(&library.registry, &opening(&opens), &text)
             .unwrap_or_else(|error| panic!("seed {seed}: {text}\n{error}"));
         assert_same_text(&text, &old, &new);
         agreed += 1;
@@ -179,6 +189,18 @@ fn a_published_unit_exports_what_the_bridge_does() {
             .collect()
     };
     assert_eq!(exports(&new), exports(old));
+    // One writer makes both, so the numbers are said here too: a type-directed
+    // lookup needs every member of a name.
+    let named = |name: &str, kind: ExportKind| {
+        let exports = exports(&new);
+        exports
+            .iter()
+            .filter(|(n, k, _)| n == name && *k == kind)
+            .count()
+    };
+    assert_eq!(named("P", ExportKind::Constructor), 3);
+    assert_eq!(named("x", ExportKind::Label), 2);
+    assert_eq!(named("x", ExportKind::Value), 1);
     let flags = |segment: &Segment| -> Vec<_> {
         let members = segment.members.iter();
         members.map(|row| (row.tag_or_pos, row.flags)).collect()
@@ -210,6 +232,131 @@ fn a_call_of_another_units_external_is_as_expansive_as_todays() {
             (new, old, _) => panic!("{text}: {:?}, {old:?}", new.err()),
         }
     }
+}
+
+/// Types with labels, written in one unit and passed on by a second.
+const LABELLED: [(&str, &str); 2] = [
+    (
+        "Dep",
+        "type f<'a> = (~a: 'a, ~b: int=?) => 'a\n\
+         type rec h<'a> = {k: (~a: 'a, ~b: int=?, int) => 'a, mutable m: f<'a>, p: 'c. (~x: 'c) => 'c}\n\
+         type v = V((~a: int) => int) | W\n\
+         external two: (~a: int, ~b: int) => int = \"two\"\n\
+         external opt: (~a: int=?, ~b: int=?, int) => int = \"opt\"\n\
+         external poly: (~a: 'a, ~f: ('a, ~k: 'b) => 'b, 'c) => ('a, 'c) = \"poly\"\n\
+         external made: h<int> = \"%made\"\nmodule In = {\n  external in_: f<v> = \"%in\"\n}",
+    ),
+    (
+        "Via",
+        "module M = Dep\ntype g = Dep.f<string>\ntype h2<'a> = Dep.h<array<'a>>\n\
+         let two = Dep.two\nlet poly = Dep.poly\nlet pair = x => (x, Dep.opt)\n\
+         external made: h2<g> = \"%made\"",
+    ),
+];
+
+fn labelled_type(rng: &mut Rng, depth: u32) -> String {
+    let inner = |rng: &mut Rng| labelled_type(rng, depth + 1);
+    match rng.below(if depth < 2 { 10 } else { 4 }) {
+        0 => "int".into(),
+        1 => "Dep.v".into(),
+        2 => "Via.g".into(),
+        3 => "Dep.f<int>".into(),
+        4 => format!("Dep.f<{}>", inner(rng)),
+        5 => format!("Dep.h<{}>", inner(rng)),
+        6 => format!("Via.h2<{}>", inner(rng)),
+        7 => format!("array<Via.M.f<{}>>", inner(rng)),
+        8 => format!(
+            "(~q: {}, ~r: {}=?) => {}",
+            inner(rng),
+            inner(rng),
+            inner(rng)
+        ),
+        _ => format!("(({}, ~s: {}) => int)", inner(rng), inner(rng)),
+    }
+}
+
+fn labelled_value(rng: &mut Rng, depth: u32) -> String {
+    let inner = |rng: &mut Rng| labelled_value(rng, depth + 1);
+    match rng.below(if depth < 2 { 24 } else { 11 }) {
+        0 => "Dep.two".into(),
+        1 => "Dep.opt".into(),
+        2 => "Dep.poly".into(),
+        3 => "Via.two".into(),
+        4 => "Via.poly".into(),
+        5 => "Via.M.opt".into(),
+        6 => "Dep.In.in_".into(),
+        7 => "Dep.made.k".into(),
+        8 => "Via.made.m".into(),
+        9 => "Dep.made.p".into(),
+        10 => "Dep.W".into(),
+        11 => format!("[{}]", inner(rng)),
+        12 => format!("({}, {})", inner(rng), inner(rng)),
+        13 => format!("(x => (x, {}))", inner(rng)),
+        14 => format!("{{let y = {}; y}}", inner(rng)),
+        15 => format!("((x: {}) => x)", labelled_type(rng, 1)),
+        16 => format!("((x: Dep.h<{}>) => x.k)", labelled_type(rng, 1)),
+        17 => format!("((x: Via.h2<{}>) => (x.m, x.p))", labelled_type(rng, 1)),
+        18 => "(x => switch x { | Dep.V(f) => f | Dep.W => (~a) => a })".into(),
+        19 => "Dep.two(~b=1, ...)".into(),
+        20 => "Dep.opt(~a=1, ...)".into(),
+        21 => "Dep.poly(~a=1, ...)".into(),
+        22 => format!("Via.pair({})", inner(rng)),
+        _ => format!("((~l, ~o=?) => (l, o, {}))", inner(rng)),
+    }
+}
+
+/// A type of another unit brings its labels, whose places are in another source:
+/// values, externals, fields and constructors of such types are published, and
+/// the publication can be read by today's checker.
+#[test]
+fn labels_of_other_units_publish_todays_text() {
+    let library = Library::new(&LABELLED);
+    let mut side = library.worker();
+    let mut compare = |text: &str| {
+        let new = published(&mut side, text);
+        let old = todays_answer(&library.registry, text);
+        match (new, old) {
+            (Ok(new), Ok(old)) => {
+                assert_same_text(text, &old, &new);
+                let _ = super::bridge::to_old::to_old(&new);
+                true
+            }
+            (Err(Stop::Error), Err(_)) | (Err(Stop::Declined(_)), _) => false,
+            (new, old) => panic!("{text}\nnew: {:?}\ntoday: {old:?}", new.err()),
+        }
+    };
+    for text in [
+        "let g = Dep.two",
+        "let g = (x: Dep.h<int>) => x.k",
+        "let g = Dep.two(~b=1, ...)",
+        "let g = (x: Dep.f<int>) => x",
+        "external e: Via.g => Dep.f<int> = \"%e\"",
+        "type r = {a: Dep.f<int>, b?: (~z: Via.g) => int}\ntype c = C(Dep.f<r>)",
+    ] {
+        assert!(compare(text), "{text}");
+    }
+    let mut agreed = 0;
+    for seed in 0..3_000 {
+        let mut rng = Rng(seed);
+        let mut text = String::new();
+        for at in 0..1 + rng.below(3) {
+            text += &match rng.below(6) {
+                0 => format!(
+                    "external e{at}: int => {} = \"%e\"\n",
+                    labelled_type(&mut rng, 0)
+                ),
+                1 => format!("type t{at} = {}\n", labelled_type(&mut rng, 0)),
+                2 => {
+                    let (a, b) = (labelled_type(&mut rng, 0), labelled_type(&mut rng, 0));
+                    format!("type r{at} = {{a{at}: {a}, b{at}?: {b}}}\n")
+                }
+                _ => format!("let v{at} = {}\n", labelled_value(&mut rng, 0)),
+            };
+        }
+        agreed += u32::from(compare(&text));
+    }
+    println!("labels: {agreed} of 3000 published");
+    assert!(agreed >= 1_000, "{agreed}");
 }
 
 /// Types of other units, by their own path and through aliases.
@@ -298,14 +445,14 @@ fn written_programs_publish_todays_text() {
 }
 
 /// The use of a deprecated value declines wherever the value is from, and so
-/// does a value of a deprecated module: the warning is not reported yet. The
+/// does that of a type of another unit, and of a deprecated module: the warning is not reported yet. The
 /// declaration alone, and the values beside it, are published.
 #[test]
-fn a_use_of_a_deprecated_value_declines() {
+fn a_use_of_a_deprecated_item_declines() {
     let library = Library::new(&[(
         "Old",
         "@deprecated(\"d\") let v = 1\n@deprecated external e: int => int = \"%a\"\nlet w = 1\n\
-         @deprecated(\"m\")\nmodule Dm = {\n  let u = 1\n}",
+         @deprecated(\"m\")\nmodule Dm = {\n  let u = 1\n  type t = int\n}\n@deprecated type d = int\ntype via = d",
     )]);
     let opens = ["Old".to_string()];
     let mut side = library.worker();
@@ -316,6 +463,11 @@ fn a_use_of_a_deprecated_value_declines() {
         "let a = Old.Dm.u",
         "let a = Dm.u",
         "let f = x => (x, Old.v)",
+        "type a = Old.d",
+        "type a = array<d>",
+        "type a = {x: Old.Dm.t}",
+        "external f: Old.d => int = \"%a\"",
+        "let f = (x: Old.d) => x",
         "@deprecated external own: int => int = \"%a\"\nlet a = own(1)",
     ] {
         let new = published_opening(&mut side, &opens, text);
@@ -325,12 +477,90 @@ fn a_use_of_a_deprecated_value_declines() {
     for text in [
         "let a = Old.w",
         "let a = w",
+        "type a = Old.via",
         "@deprecated external own: int => int = \"%a\"\nlet a = w",
     ] {
         let new = published_opening(&mut side, &opens, text).expect(text);
-        let old = todays_answer_opened(&library.registry, &opens, text).expect(text);
+        let old = todays_exact(&library.registry, &opening(&opens), text).expect(text);
         assert_same_text(text, &old, &new);
     }
+}
+
+/// A `let` that is `@deprecated` says nothing in its own unit and warns in every
+/// other (compiler/ml/typemod.ml:1444-1469), each variable of its pattern.
+#[test]
+fn a_deprecated_let_is_published_for_every_variable() {
+    let text = "@deprecated(\"no\") let x = 1\n@foo let o = x\n\
+                @bar @deprecated(\"both\") @deprecated let (p, q) = (1, 2)\nlet r = (p, 3)\n\
+                @deprecated(\"early\") let x2 = 1\nlet x2 = 2\n\
+                let (s, t) = {@deprecated let inner = 1; (inner, inner)}\n\
+                @deprecated(\"rec\") let rec f = x => g(x)\nand g = y => y";
+    let mut side = NewSide::new();
+    let segment = published(&mut side, text).expect("checked");
+    let today = todays_answer(&ModuleRegistry::new(), text).expect("accepted");
+    assert_same_text(text, &today, &segment);
+    let mut reader = NewSide::new();
+    reader.units.list = vec![("Old".to_string(), Arc::new(segment))];
+    let use_all = "let a = (Old.x, Old.o, Old.p, Old.q, Old.r, Old.x2, Old.s, Old.t, Old.f, Old.g)";
+    let (arena, structure) = parsed(use_all);
+    let NewSide { worker, units, .. } = &mut reader;
+    worker
+        .walk(&unit_of(&arena, &structure), units)
+        .expect("accepted");
+    let warned = worker.scopes.warnings.iter().map(|warning| {
+        assert_eq!(warning.kind, WarningKind::Deprecated);
+        text_at(&arena, use_all, warning.loc)
+    });
+    assert_eq!(
+        warned.collect::<Vec<_>>(),
+        ["Old.x", "Old.p", "Old.q", "Old.f"]
+    );
+}
+
+/// The runtime package is compiled with `-no-keep-locs`
+/// (compiler/ml/subst.ml:57-67): what it publishes is the same in every checkout.
+#[test]
+fn a_unit_without_locations_names_no_file() {
+    let text = "@foo type t = {x: int}\ntype u = @bar A | B(t)\n@deprecated(\"no\") let v = 1";
+    let (arena, structure) = parsed(text);
+    let unit = Unit {
+        keep_locations: false,
+        ..unit_of(&arena, &structure)
+    };
+    let NewSide { worker, units, .. } = &mut NewSide::new();
+    let segment = worker
+        .check_unit(&unit, units)
+        .map(|mut checked| checked.publish(&unit, None));
+    let segment = segment.expect("checked");
+    let options = crate::driver::CompilerOptions {
+        keep_locs: false,
+        ..opening(&[])
+    };
+    let today = todays_exact(&ModuleRegistry::new(), &options, text).expect("accepted");
+    assert_same_text(text, &today, &segment);
+    assert!(!today.contains("Case.res"), "{today}");
+}
+
+/// Two units of today's that differ in one thing the canonical text does not
+/// have, or that a text without `@` and digits would not show, differ.
+#[test]
+fn the_exact_text_tells_what_a_reader_reads() {
+    let registry = ModuleRegistry::new();
+    for (one, other) in [
+        ("@foo(\"x@1\") type t = int", "@foo(\"x@2\") type t = int"),
+        (
+            "external f: int => int = \"%x@1\"",
+            "external f: int => int = \"%x@2\"",
+        ),
+        ("type t = A | B", "type t = A |  B"),
+    ] {
+        let exact = |text| todays_answer(&registry, text).expect(text);
+        assert_ne!(exact(one), exact(other), "{one}");
+    }
+    let own = "type array<'a> = Own('a)\ntype u = array<int>";
+    let own = todays_answer(&registry, own).expect("accepted");
+    let predefined = todays_answer(&registry, "type u = array<int>").expect("accepted");
+    assert!(own.contains("^array") && !predefined.contains("^array"));
 }
 
 /// A second unit reads a published unit: every type is named, expanded and
@@ -384,12 +614,12 @@ fn a_thousand_publications_leave_one_worker_as_it_was() {
     let text = "type t = {f: Mid.B.Sub.Deep.d<int>, g: Top.M.B.pair<int, Far.N.D.up<string>>}\n\
                 type u = A(t) | B(array<Base.Sub.t>)";
     let mut alone = library.worker();
-    let alone = canonical_signature(&published(&mut alone, text).unwrap());
+    let alone = exact_signature(&published(&mut alone, text).unwrap());
     let mut side = library.worker();
     for seed in 0..1_000 {
         let _ = published(&mut side, &source(&generate_named(seed)));
     }
-    let again = canonical_signature(&published(&mut side, text).unwrap());
+    let again = exact_signature(&published(&mut side, text).unwrap());
     assert_eq!(alone, again);
 }
 

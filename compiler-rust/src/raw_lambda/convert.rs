@@ -5446,6 +5446,9 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
     ///     (static_id, [val_id]),
     ///     for_function(val_id, normal_cases)
     ///   )
+    ///
+    /// A tuple is not built (translcore.ml:1956-1960): the raise has its
+    /// components, with a `val` for each, and the cases match on those.
     fn compile_match_with_exceptions_raw(
         &mut self,
         loc: LocIdx,
@@ -5456,21 +5459,38 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         exn_id: Ident,
     ) -> RawLambda {
         let rb = self.b;
-        let val_id = self.name_pattern_ident("val", cases);
+        let components = match &scrut.exp_desc {
+            ExpressionDesc::Texp_tuple(components) => Some(self.ta.expr_list(*components)),
+            _ => None,
+        };
+        let val_ids = match components {
+            Some(components) => components.iter().map(|_| self.fresh_ident("val")).collect(),
+            None => vec![self.name_pattern_ident("val", cases)],
+        };
 
         // OCaml evaluates the `static_catch [transl_exp arg] ...` scrutinee
         // before Matching.for_trywith builds the exception handler
         // (translcore.ml:1266-1271). In particular, value-path normalization
         // may force a persistent ps_sig and allocate its substituted binders
         // before Matching allocates extension-switch temporaries.
-        let scrut_lam = self.convert_expr_raw(scrut);
+        let values: Vec<_> = match components {
+            Some(components) => components
+                .iter()
+                .map(|value| self.convert_expr_raw(self.ta.expr(*value)))
+                .collect(),
+            None => vec![self.convert_expr_raw(scrut)],
+        };
 
         // Compile the exception handler: matching on the exception.
         let exn_handler = self.compile_trywith_handler_raw(&exn_id, exn_cases);
         let (exn_id, exn_handler) = self.pack_trywith_exn(exn_id, exn_handler);
 
-        // Compile normal cases with val_id as the scrutinee
-        let normal_handler = {
+        // Compile normal cases on the bound values
+        let normal_handler = if components.is_some() {
+            let pat_act_list = self.cases_to_pat_act_list(cases);
+            let values = val_ids.iter().map(|id| rb.var(*id)).collect();
+            self.for_multiple_match_with_synced_stamps(loc, values, pat_act_list, partial)
+        } else {
             // Note: do NOT allocate a raise_count here for Partial matches.
             // compile_matching allocates its own raise_num internally.
             let pat_act_list = self.cases_to_pat_act_list(cases);
@@ -5508,7 +5528,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             self.compile_matching_with_synced_stamps(
                 &pa,
                 handler_fun,
-                rb.var(val_id),
+                rb.var(val_ids[0]),
                 pat_act_list,
                 partial,
             )
@@ -5522,9 +5542,9 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         // )
         let static_exception_id = self.next_negative_raise_count();
 
-        let try_body = rb.static_raise(static_exception_id, &[scrut_lam]);
+        let try_body = rb.static_raise(static_exception_id, &values);
         let try_with = rb.try_with(try_body, exn_id, exn_handler);
-        rb.static_catch(try_with, static_exception_id, &[val_id], normal_handler)
+        rb.static_catch(try_with, static_exception_id, &val_ids, normal_handler)
     }
 
     /// Compile try-with exception handler from exception cases.

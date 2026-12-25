@@ -17,7 +17,7 @@ pub mod tooling;
 
 use self::parse::parser_args;
 use crate::build::compile::mark_modules_with_deleted_deps_dirty;
-use crate::build::compiler_info::{CompilerCheckResult, write_compiler_info};
+use crate::build::compiler_info::CompilerCheckResult;
 use crate::config::SourceMapCommand;
 use crate::helpers::emojis::*;
 use crate::helpers::{self};
@@ -554,7 +554,6 @@ pub fn incremental_build(
             show_progress,
             only_incremental,
             plain_output,
-            CompilerInfoWrite::AfterBuild,
         )
     })
 }
@@ -568,7 +567,7 @@ pub fn incremental_build(
 pub fn record_and_release(build_state: &mut BuildCommandState) {
     let build_folder = build_state.root_folder.clone();
     with_build_lock(&build_folder, || {
-        clean::write_in_process_record(build_state, CompilerInfoWrite::AfterBuild);
+        clean::write_in_process_record(build_state);
         release_compile_state(build_state);
         clean::read_previous_in_process_build(
             build_state,
@@ -640,17 +639,6 @@ fn release_process_caches() {
     });
 }
 
-/// When a successful build records the compiler identity in the package
-/// databases (see `compiler_info`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CompilerInfoWrite {
-    /// Right after the build.
-    AfterBuild,
-    /// With the build record (`clean::write_in_process_record`), in the
-    /// same transaction: for a one-shot build, which records itself next.
-    WithRecord,
-}
-
 // `build` needs to lock before initialization because initialization mutates previous
 // build artifacts. Keep the compile body separate so it can run under that wider lock.
 /// Print a wall-clock phase marker when RESCRIPT_BUILD_PHASES is set.
@@ -672,7 +660,6 @@ pub fn incremental_build_without_lock(
     show_progress: bool,
     only_incremental: bool,
     plain_output: bool,
-    compiler_info_write: CompilerInfoWrite,
 ) -> Result<CompilationOutcome, IncrementalBuildError> {
     let phase_timing_enabled = rescript_compiler::timing::enabled();
     if phase_timing_enabled {
@@ -751,9 +738,6 @@ pub fn incremental_build_without_lock(
         }
         if initial_build && build_state.print_warnings {
             log_config_warnings(build_state);
-        }
-        if compiler_info_write == CompilerInfoWrite::AfterBuild {
-            write_compiler_info(build_state);
         }
         build_state.build_run.succeed();
         print_compiler_reports(phase_timing_enabled, compiler_counters_enabled);
@@ -1023,7 +1007,6 @@ pub fn incremental_build_without_lock(
             show_progress,
             only_incremental,
             plain_output,
-            compiler_info_write,
         );
         build_state.diagnostic_locations = false;
         return result;
@@ -1099,12 +1082,6 @@ pub fn incremental_build_without_lock(
         if initial_build && build_state.print_warnings {
             log_config_warnings(build_state);
         }
-
-        // Write per-package compiler metadata to the package databases (idempotent)
-        if compiler_info_write == CompilerInfoWrite::AfterBuild {
-            write_compiler_info(build_state);
-        }
-        phase_mark("compiler-info-end");
 
         print_compiler_reports(phase_timing_enabled, compiler_counters_enabled);
         build_state.build_run.succeed();
@@ -1264,7 +1241,6 @@ pub fn build(
             show_progress,
             false,
             plain_output,
-            CompilerInfoWrite::WithRecord,
         ) {
             Ok(result) => {
                 if show_progress {
@@ -1284,14 +1260,14 @@ pub fn build(
                     }
                 }
                 if !check_only {
-                    clean::cleanup_after_build(&build_state, CompilerInfoWrite::WithRecord);
+                    clean::cleanup_after_build(&build_state);
                 }
                 phase_mark("cleanup-end");
                 Ok(build_state)
             }
             Err(e) => {
                 if !check_only {
-                    clean::cleanup_after_build(&build_state, CompilerInfoWrite::WithRecord);
+                    clean::cleanup_after_build(&build_state);
                 }
                 Err(anyhow!("{e}"))
             }

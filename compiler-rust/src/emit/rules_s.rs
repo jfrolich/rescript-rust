@@ -416,7 +416,8 @@ impl<'a> Builder<'a> {
                 && let Some(shared) = self.shared_list(otherwise, then, [0, 1], ground)
             {
                 let (nested, lists, held) = self.take_if(otherwise);
-                flags = Some(held | flags.unwrap_or_else(|| self.read_flags(then)));
+                // `then` is equal to one of `lists`, so its flags are in `held`.
+                flags = Some(held);
                 self.release_list(lists[shared], |given| ground.released(given));
                 let nested = if shared == 1 { self.not_rule(nested) } else { nested };
                 test = self.or_rule(test, nested, ground);
