@@ -6959,3 +6959,117 @@ fn a_returned_conditional_chain_compiles_each_node_a_constant_number_of_times() 
         assert!(one < 60 * 1_000, "looped {looped}, labelled {labelled}: {one}");
     }
 }
+
+/// How a tail of a function calls the function.
+#[derive(Clone, Copy, Debug)]
+enum SelfCall {
+    /// `f(x)`.
+    Plain,
+    /// `f(x) op constant`.
+    Left(bool, bool),
+    /// `(x op f(x)) op constant`.
+    Inner(bool, bool),
+}
+
+const SELF_CALLS: [SelfCall; 9] = [
+    SelfCall::Plain,
+    SelfCall::Left(true, false),
+    SelfCall::Left(true, true),
+    SelfCall::Left(false, true),
+    SelfCall::Left(false, false),
+    SelfCall::Inner(true, false),
+    SelfCall::Inner(true, true),
+    SelfCall::Inner(false, true),
+    SelfCall::Inner(false, false),
+];
+
+fn self_call(a: &mut crate::lambda::arena::LamArena, f: Ident, x: Ident, form: SelfCall) -> Lam {
+    use crate::lambda::{ApInfo, ApplyStatus, LamLoc};
+    let (callee, argument) = (a.var(f), a.var(x));
+    let call = a.apply_raw(callee, &[argument], ApInfo { status: ApplyStatus::InferFull, loc: LamLoc::NONE });
+    let mut short = |and: bool, l: Lam, r: Lam| {
+        a.prim_raw(if and { Primitive::Psequand } else { Primitive::Psequor }, &[l, r], LamLoc::NONE)
+    };
+    let (and, value, left) = match form {
+        SelfCall::Plain => return call,
+        SelfCall::Left(and, value) => (and, value, call),
+        SelfCall::Inner(and, value) => (and, value, short(and, argument, call)),
+    };
+    let constant = a.const_(if value { Constant::JsTrue } else { Constant::JsFalse });
+    a.prim_raw(if and { Primitive::Psequand } else { Primitive::Psequor }, &[left, constant], LamLoc::NONE)
+}
+
+/// The question that chooses the loop answers what the compilation of the
+/// function finds.
+#[test]
+fn a_self_tail_call_is_expected_where_one_is_made() {
+    use crate::lambda::arena::LamArena;
+    let mut loops = 0;
+    for outer in SELF_CALLS {
+        for form in SELF_CALLS {
+            for (and, constant_left, value) in
+                [(true, false, false), (false, false, false), (true, true, true), (true, true, false), (false, true, true), (false, true, false)]
+            {
+                let mut a = LamArena::new();
+                let (f, g, x) = (Ident::create_local("f"), Ident::create_local("g"), Ident::create_local("x"));
+                // `outer` calls another function, so only `form` can jump.
+                let right = self_call(&mut a, f, x, form);
+                let left = if constant_left {
+                    a.const_(if value { Constant::JsTrue } else { Constant::JsFalse })
+                } else {
+                    self_call(&mut a, g, x, outer)
+                };
+                let operator = if and { Primitive::Psequand } else { Primitive::Psequor };
+                let body = a.prim_raw(operator, &[left, right], crate::lambda::LamLoc::NONE);
+                for body in [right, body] {
+                    let asked = function_has_self_tailcall(&a, &[f], body);
+                    let mut frame = TailLoopState::new(vec![f], vec![x]);
+                    LambdaCompiler::new().compile_tail_loop_return_block(&mut a, body, &mut frame);
+                    assert_eq!(asked, frame.triggered, "{outer:?}, {form:?}, {and} {constant_left} {value}");
+                    loops += usize::from(asked);
+                }
+            }
+        }
+    }
+    assert!(loops > 100, "{loops}");
+}
+
+/// The nodes compiled for `depth` recursive functions, each in the one around
+/// it, with a tail of the form `form`.
+fn nodes_compiled_of_nested_functions(depth: usize, form: SelfCall) -> u64 {
+    use crate::lambda::LamLoc;
+    use crate::lambda::arena::LamArena;
+    std::thread::Builder::new()
+        .stack_size(2 << 30)
+        .spawn(move || {
+            let mut a = LamArena::new();
+            let mut inner = a.const_(Constant::int(1));
+            for _ in 0..depth {
+                let (f, x) = (Ident::create_local("f"), Ident::create_local("x"));
+                let tail = self_call(&mut a, f, x, form);
+                let body = a.seq_raw(inner, tail);
+                let function = a.function_(1, &[x], body, Default::default(), LamLoc::NONE);
+                let argument = a.const_(Constant::int(1));
+                let callee = a.var(f);
+                let info = crate::lambda::ApInfo { status: crate::lambda::ApplyStatus::InferFull, loc: LamLoc::NONE };
+                let call = a.apply_raw(callee, &[argument], info);
+                inner = a.letrec(&[(f, function)], call);
+            }
+            let mut compiler = LambdaCompiler::new();
+            compiler.compile_expr(&mut a, inner);
+            compiler.compiled_nodes
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+#[test]
+fn a_recursive_function_is_compiled_once_however_deep() {
+    for form in SELF_CALLS {
+        let [ten, twenty, thirty] = [10, 20, 30].map(|depth| nodes_compiled_of_nested_functions(depth, form));
+        println!("{form:?}: {ten} {twenty} {thirty}");
+        assert_eq!(thirty - twenty, twenty - ten, "{form:?}: {ten} {twenty} {thirty}");
+        assert!(thirty < 30 * 20, "{form:?}: {thirty}");
+    }
+}

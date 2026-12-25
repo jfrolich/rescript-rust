@@ -3753,7 +3753,9 @@ impl LambdaCompiler {
             .collect()
     }
 
-    /// `func` is the binding's function node.
+    /// The function `func` of a recursive binding, a loop when a tail of it
+    /// calls one of `tail_targets`. Cost: its body is compiled once, whatever
+    /// [`function_has_self_tailcall`] answers, and that question is asked once.
     fn compile_recursive_function_expr(
         &mut self,
         a: &mut LamArena,
@@ -3790,10 +3792,6 @@ impl LambdaCompiler {
             this.compile_tail_loop_return_block(a, body, &mut tail_loop)
         });
 
-        if !tail_loop.triggered {
-            return self.compile_expr(a, func).expr;
-        }
-
         let lowered_params: Vec<Ident> = params
             .iter()
             .map(|param| tail_loop.new_params.get(param).cloned().unwrap_or(*param))
@@ -3825,8 +3823,14 @@ impl LambdaCompiler {
         }
         loop_body.extend(body);
 
-        let always = JE::bool(true, &mut self.j);
-        let body = [JS::while_(None, always, &loop_body, &mut self.j)];
+        // Without a jump to it there is no loop, and the body stands as it is
+        // (lam_compile.ml:568).
+        let body = if tail_loop.triggered {
+            let always = JE::bool(true, &mut self.j);
+            vec![JS::while_(None, always, &loop_body, &mut self.j)]
+        } else {
+            loop_body
+        };
         // lam_compile.ml:436: `with_source_loc loc result`.
         let source_loc = self.source_loc(&loc);
         let info = crate::js_ir::arena::FunInfo {
@@ -3902,6 +3906,9 @@ impl LambdaCompiler {
                 body,
             } => {
                 let id = a.ident(id);
+                if let Some(compiled) = self.try_compile_record_spread(a, &id, value, body) {
+                    return return_compiled(&mut self.j, compiled);
+                }
                 // lam_compile.ml:1867-1877.
                 let binding = self.compile_let_binding_output(a, kind, &id, value);
                 let body = self.compile_tail_loop_return_output(a, body, tail_loop);
@@ -5949,12 +5956,31 @@ fn in_tail(a: &mut LamArena, mut lam: Lam) -> Lam {
     lam
 }
 
+/// The operand of `lhs op rhs` that is a tail where [`in_tail`] compiles the
+/// short circuit, whether it is left alone or is a branch of the conditional.
+/// Cost: O(1).
+fn tail_operand(a: &LamArena, op: ShortCircuitOp, lhs: Lam, rhs: Lam) -> Option<Lam> {
+    let and = matches!(op, ShortCircuitOp::And);
+    if let Some(constant) = a.as_const(lhs) {
+        // One operand decides, or the other is left.
+        return constant.eval_as_bool().is_none_or(|truth| truth == and).then_some(rhs);
+    }
+    // `l && true` and `l || false` are `l` when it is a boolean; every other
+    // `l` is the test.
+    let says_nothing = matches!((and, a.as_const(rhs)), (true, Some(Constant::JsTrue)) | (false, Some(Constant::JsFalse)));
+    Some(if says_nothing && a.has_boolean_type(lhs).is_some() { lhs } else { rhs })
+}
+
 /// Whether `lam` calls one of `targets`. Cost: one step for each target.
 fn is_call_of(a: &LamArena, targets: &[Ident], lam: Lam) -> bool {
     matches!(a.view(lam), View::Apply { func, .. }
         if a.as_var(func).is_some_and(|id| targets.iter().any(|target| id.same(target))))
 }
 
+/// Whether a tail of the function body `lam` calls one of `tail_targets`: the
+/// calls [`LambdaCompiler::compile_tail_loop_return_output`] makes jumps of.
+/// Cost: one step for each node of `lam` in a tail, and [`is_call_of`] for each
+/// call there; no function in it is entered.
 fn function_has_self_tailcall(a: &LamArena, tail_targets: &[Ident], lam: Lam) -> bool {
     match a.view(lam) {
         View::Apply { .. } => is_call_of(a, tail_targets, lam),
@@ -5967,12 +5993,8 @@ fn function_has_self_tailcall(a: &LamArena, tail_targets: &[Ident], lam: Lam) ->
         }
         View::Sequence(_, second) => function_has_self_tailcall(a, tail_targets, second),
         View::Prim(primitive, args, _) => short_circuit_primitive(primitive, args)
-            .is_some_and(|(_, lhs, rhs)| {
-                // `lhs && true` can be `lhs` (`ShortCircuitOp::conditional`).
-                function_has_self_tailcall(a, tail_targets, rhs)
-                    || matches!(a.view(rhs), View::Const(Constant::JsTrue | Constant::JsFalse))
-                        && function_has_self_tailcall(a, tail_targets, lhs)
-            }),
+            .and_then(|(op, lhs, rhs)| tail_operand(a, op, lhs, rhs))
+            .is_some_and(|operand| function_has_self_tailcall(a, tail_targets, operand)),
         View::Switch(_, switch) => switch
             .actions
             .consts

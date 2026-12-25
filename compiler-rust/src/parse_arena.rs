@@ -2451,6 +2451,17 @@ impl ParseArena {
             .collect()
     }
 
+    /// O(1): how many expressions the parser made; every other one has an index
+    /// beyond them.
+    pub fn expression_count(&self) -> usize {
+        self.expressions.len()
+    }
+
+    /// O(1): the same for patterns.
+    pub fn pattern_count(&self) -> usize {
+        self.patterns.len()
+    }
+
     /// Number of strings currently stored in the arena string table.
     pub fn string_count(&self) -> usize {
         self.strings.len()
