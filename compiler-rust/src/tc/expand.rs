@@ -1780,6 +1780,7 @@ impl Checker {
             super::steps::tick();
             let root = self.types.roots[(manifest.params + index) as usize];
             let argument = self.g.lists[(node.b + 1 + index) as usize];
+            debug_assert_ne!(root.0 & RELATIVE, 0, "a parameter is a node of the template");
             self.projected.extend([argument, Ty(base + (root.0 & !RELATIVE))]);
         }
         let mut fits = true;
@@ -1834,6 +1835,7 @@ impl Checker {
             #[cfg(test)]
             super::steps::tick();
             let root = self.types.roots[(manifest.params + index) as usize];
+            debug_assert_ne!(root.0 & RELATIVE, 0, "a parameter is a node of the template");
             let param = Ty(base + (root.0 & !RELATIVE));
             let argument = self.g.lists[(node.b + 1 + index) as usize];
             self.unify(param, argument)?;
