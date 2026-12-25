@@ -8,7 +8,7 @@ use super::super::graph::{ARROW, CONSTR, NONE, Node, Param, Ty};
 use super::super::name_table::Name;
 use super::super::names::PathErrorKind;
 use super::super::pattern::literal;
-use super::super::scope::{Binder, Key, Namespace, ResolvedKind, USED};
+use super::super::scope::{Binder, Key, Namespace, RECURSIVE, ResolvedKind};
 use super::super::{Declined, Stop};
 use super::typetexp::AnnotState;
 use super::{ErrorKind, Flow, FrameKind, NONEXPANSIVE, Scheme, Typed, UNUSED, Walk, Walker, rules};
@@ -58,7 +58,11 @@ impl<'a> Walker<'a> {
             .use_path(&self.annot.st.modules, found, key, loc);
         let scheme = match found.item.kind() {
             ResolvedKind::Binder(binder) => {
-                self.annot.scopes.mark(binder, USED);
+                if self.annot.scopes.binders.used[binder.0 as usize] & RECURSIVE != 0 {
+                    self.recursive_use(binder);
+                } else {
+                    self.annot.scopes.mark_used(binder);
+                }
                 if found.layer != NONE || !self.annot.st.modules.is_empty() {
                     let spelling = self.spelling(found.layer);
                     if spelling != NONE {

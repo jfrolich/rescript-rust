@@ -68,6 +68,7 @@ pub(super) fn report(worker: &Worker, unit: &Unit<'_>) -> Result<Vec<Reported>, 
                 name: scopes.path_text(scopes.opens[row.a as usize].path),
             },
             WarningKind::UnusedArgument => Warning::UnusedArgument,
+            WarningKind::UnusedRecFlag => Warning::UnusedRecFlag,
             WarningKind::NonoptionalLabel => Warning::NonoptionalLabel {
                 name: name(Name(row.a >> 1)),
             },

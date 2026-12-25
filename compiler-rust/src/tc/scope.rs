@@ -158,6 +158,9 @@ pub const LOCAL_VALUE: u8 = 32;
 /// `Binders::used` bit: the module `%%private(..)` stands for. It is in scope and
 /// no member of its structure (`rescript_hide`, compiler/ml/typemod.ml:58).
 pub const HIDDEN: u8 = 64;
+/// `Binders::used` bit of a value whose `let rec` has bodies still to be typed: a
+/// use of it waits. (R5b-1)
+pub const RECURSIVE: u8 = 128;
 
 /// The bound names of one unit: parallel arrays indexed by [`Binder`], 18
 /// bytes a binder. Append-only while a unit is checked; truncated to the
@@ -177,7 +180,7 @@ pub struct Binders {
     pub previous: Vec<u32>,
     pub kind: Vec<BinderKind>,
     /// [`USED`], [`POSITIVE`], [`PATTERN`], [`PRIVATIZE`], [`DEPRECATED`],
-    /// [`LOCAL_VALUE`], [`HIDDEN`].
+    /// [`LOCAL_VALUE`], [`HIDDEN`], [`RECURSIVE`].
     pub used: Vec<u8>,
 }
 
@@ -514,6 +517,8 @@ pub enum WarningKind {
     /// Warning 20, raised by the walk at an argument of a function that does
     /// not return. (R5b-1)
     UnusedArgument,
+    /// Warning 39, raised by the walk at the first pattern of the group. (R5b-1)
+    UnusedRecFlag,
     /// Warning 43, raised by the walk at an argument given with `?` to a
     /// parameter that is not optional; `a` is its label.
     NonoptionalLabel,
