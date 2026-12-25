@@ -7800,6 +7800,26 @@ fn expand_heads_unif(
     ))
 }
 
+/// The step of OCaml `unify2` for two types it is about to unify
+/// (compiler/ml/ctype.ml:2289-2298): when one is an instance of an inner
+/// equation, the other joins its set with its expansions. `int` named by an
+/// alias is as ambiguous as the abstract type it equals here. Cost: two
+/// [`TypeContext::gadt_instance_level`] and at most one
+/// [`TypeContext::add_gadt_instance_chain`].
+#[cold]
+#[inline(never)]
+fn join_gadt_instances(ctx: &TypeContext, env: &Env, t1: TypeExprRef, t2: TypeExprRef) {
+    let (t1, t2) = (ctx.repr(t1), ctx.repr(t2));
+    let level = |ty| gadt_instance_level(ctx, env, ty).unwrap_or(0);
+    let (level1, level2) = (level(t1), level(t2));
+    let scope = env.gadt_instance_scope();
+    if level1 > level2 {
+        ctx.add_gadt_instance_chain(scope, level1, t2);
+    } else if level2 > level1 {
+        ctx.add_gadt_instance_chain(scope, level2, t1);
+    }
+}
+
 /// OCaml's `Unify [(ty, newvar2 level)]` for an ambiguous GADT instance
 /// `ty` (compiler/ml/ctype.ml:589, 1225). Cost: one fresh variable and a
 /// one-pair trace vector; only on the error path.
@@ -9379,7 +9399,8 @@ fn unify_types(
         };
         let generic = |ty| ctx.get_level(ty) == GENERIC_LEVEL;
         let expands_first = generic(t1) || generic(t2) || expands_gadt_instances(ctx, env);
-        let (head1, head2) = if expands_first && reaches_unify2(t1, t2) && reaches_unify2(t2, t1) {
+        let expands_first = expands_first && reaches_unify2(t1, t2) && reaches_unify2(t2, t1);
+        let (head1, head2) = if expands_first {
             expand_heads_unif(ctx, env, t1, t2)?
         } else {
             (t1, t2)
@@ -9388,6 +9409,9 @@ fn unify_types(
         // OCaml ctype.ml:2285-2286 `update_level !env lv t2; update_level !env lv t1`.
         update_level_checked(ctx, env, lv, t2)?;
         update_level_checked(ctx, env, lv, t1)?;
+        if expands_first && head1 != head2 && ctx.trace_gadt_instances() {
+            join_gadt_instances(ctx, env, t1, t2);
+        }
     }
 
     // Re-repr after update_level_expand may have linked types.
