@@ -1315,8 +1315,9 @@ which no unit needs the other format pays nothing. Both are deleted:
 
 A coverage ratchet keeps the direction: `compiler-rust/tc_coverage.txt`
 lists, per corpus (the test project, the runtime library, the application
-by count only), the number of units declined for each reason. CI fails if
-a count rises. It is the same instrument as the backend's ratchet file.
+by count only), the number of units declined for each reason. CI fails when
+a unit that was checked to its end declines, or for a reason the file does not
+have; other changes are printed, to be recorded (10.19, decision 69).
 
 ### 5.2 The end state
 
@@ -14298,13 +14299,13 @@ call. The numbers follow 10.17's.
     worker is made for the first unit offered, and the environment that finds
     other units for the first one named, so a unit the scan declines has none.
 69. **The ratchet knows a new file.** `tc_coverage.txt` has the counts,
-    `tc_coverage_units.txt` the answer of each unit when they were written. More
-    units that were there declining for a reason fail it, and so does a reason
-    a corpus did not have, whatever the unit; a new file alone does not, and it
-    cannot hide a unit that was lost. A corpus outside the repository has counts
-    only. A unit that was checked to its end and is not any more fails it by its
-    name, also when another was gained; one that goes from a reason to another
-    counts for the second. `tc::tests::the_ratchet_knows_every_reason` compares the script's
+    `tc_coverage_units.txt` the answer of each unit when they were written. It
+    fails for a unit that was checked to its end and is not any more, by its
+    name and also when another was gained, and for a reason that no line of the
+    file has. A unit that is checked now, one that goes from a reason to another
+    and a new file are printed, with the command that records them, and pass:
+    several slices gain units at once. A gain is held once it is recorded. A corpus
+    outside the repository has counts only, so only its reasons are held. `tc::tests::the_ratchet_knows_every_reason` compares the script's
     list with the enum.
 70. **An attribute declines where the checker reads it, and nowhere else.**
     Before, any attribute did, a doc comment (`res.doc`) too. The readers of
@@ -15398,3 +15399,146 @@ and or-patterns, left and right, in both drivers; one use, and n uses, of a type
 this one, in scope and not; n types with one label, the label used n times with a known type, the one
 declared first as the one declared last: linear, where OCaml walks the candidates by age.
 The bytes of a type of thousands of constructors of which few are used are measured too.
+
+#### R6b as designed: polymorphic variants, objects, coercions
+
+Line numbers without a file are compiler/ml/typecore.ml's of this commit; those in
+10.22 above are older by some lines. Nothing is built. The kernel has the rows
+(`unify_row`, `unify_fields`), `subtype`, `force_subtype`, `enlarge_type` and
+`instance_partial`; `Matrix::pressure` has the walk of `pressure_variants`. Files:
+`walk/{variant,object}.rs`; the rows and objects of `walk/typetexp.rs`; arms in
+`pattern.rs`, `possible.rs`, `walk/cases.rs`, `decl.rs`, `decl_properties.rs`.
+The decisions start at 140, so that R5b-5 and R5b-6 can count on from 109.
+
+140. **An annotation's row is made when its frame is left** (typetexp.ml:430-545). A
+    frame of `Ptyp_variant` and `Ptyp_object` has a slot a payload group or inherited type,
+    in source order. A group of several types is a tuple without a syntax node. The fields go
+    to scratch in the order met; `WalkState::named`'s kind of mark, by `Name`, finds a tag
+    written twice. Only then two rows of one field are made, compared with
+    `equal` and unified when they differ (456-468), the later on the left.
+    - *A tag* is `Reither` when a lower bound is written and does not name it, else `Rpresent`.
+      `[< #a | #b > #c]` is refused after all fields (`Present_has_no_type`).
+    - *An inherited type* is expanded and must be static. A lower bound makes its `Rpresent`
+      fields `Reither`. The row has its name when it is the only item; anything after it, a repeated
+      tag too, takes the name away.
+    - *The end of the row* is `Tnil` when static, else a new variable.
+141. **The order of a row's fields is a hash table's**, and warning 8 prints it: `Hashtbl.fold`
+    over `Hashtbl.create 17`. It is the order of (hash of the text modulo the table's size,
+    the later one first), the size the least of 32, 64, .. that is at least half the
+    number of tags. One sort of 8-byte keys; no table. The hash is in `src/types/typecore.rs` now
+    and moves to a module that both checkers use. `Hashtbl.hash` reads a
+    string to its end. Objects keep the source's order: `flatten_fields` sorts by name
+    before anything reads it.
+142. **`make_fixed_univars`** (typetexp.ml:677-703) looks at the variant nodes this annotation made, a
+    range of `Extras::variants`, not at the type. Only when a binder was entered.
+143. **Fixed rows.** `type t = private [> ..]` and `private {..}` enter `t#row` first (typedecl.ml:1490),
+    abstract, with `t`'s parameters: `ROW_OF` and `FIXED` as 10.1 laid them out, and
+    `TypeTable::set_row_owner`. After the manifest its row variable becomes `t#row<params>`
+    (139-158). Such a private abbreviation expands like a public one (`has_constr_row`, env.ml:1038), so it does not get
+    the kernel's bit for a private one. `private [#a]` has no row variable and is an ordinary private
+    abbreviation (R6f); `private [< #a > #a]` is refused.
+144. **A tag as an expression** (2959-3015). When the expected type is a variant that has the tag `Rpresent`
+    with an argument, the argument is typed against it, and the result is NOT unified again
+    (`re`, 2980). Everything else, a `Reither` tag and a constant too, makes `[> #k(t)]` from the argument typed without an expected type and
+    unifies. The parser's list of arguments is one, or a tuple made without a node.
+145. **A tag as a pattern** (1625-1665): the row unified with the expected type first, then the
+    payload. `Pat` is `Variant`, `a` the tag. OCaml's `row ref` is not kept: it is read by
+    `check_absent_variant` alone, which can read the row's type again. `#...t` is an or-pattern of
+    ghost rows with the flag `TYPE_SPREAD` on its root and `a` the type its `as` takes (654-664); `...v` of a
+    variant is typed as constructors after `subtype` (738-760).
+146. **The end of the patterns of a match** (4855-4875; a parameter 4070-4082; a `let` 4991-4998), in this order: all against one
+    variable; `pressure_variants`; `finalize_variant` of every pattern, a parent before its
+    children, since it unifies the payloads of a conjunction (503-525); the waiting annotations; all against an
+    instance; generalize. The second and third are skipped by a count of the variant rows pushed since the first
+    pattern. In a `let` they run a pattern at a time, after the recursive ones met their approximate types.
+147. **The scrutinee's copy** (4799-4802, 4052-4055) needs two questions: does a pattern name a tag, does the type have a
+    `Reither` field. Before both stands one load: has the unit a variant at all. The first is a walk of the syntax, in OCaml too: the
+    answer is needed before the first pattern is typed. A yes to both: `correct_levels`, `instance_partial` a case, and the last unification
+    with a full instance also when nothing is propagated (4869).
+148. **`check_absent_variant`** (2390-2419) runs with the delayed checks, before `check_unused` of its match. It is an ERROR, not a warning, and it is
+    what refuses a tag that a later use of the scrutinee has excluded. So a match with tags is
+    always delayed, a single one too.
+149. **Objects.** A literal (3634-3674) types its fields without the expected type and has a `Tpoly` without
+    variables a field; a name written again is typed against the first one's type. A read (3676) and a
+    write (3699) expand the object's head, walk its fields by name and extend a variable at the end at THAT variable's level. A write makes a
+    field settable only when the row ends in a variable. The clash of a missing field is at the object, that of one not settable
+    at the whole assignment, both before the value is typed. A value of a polymorphic field is typed at a fixed instance, `check_univars` after
+    it (4283-4297), without the second attempt of a record's field.
+150. **A coercion** (3565-3633): the annotation, whose second half waits; then the source, one level up. If a node of its type is at or
+    below the outer level (`generalizable` false), the enlarged target is tried under a speculation: the waiting half, then unify. When that fails, or the source is general, `subtype`, the waiting half, `force_subtype`.
+    Only the type of the target goes on. A pair of data types, `int` or `string` on one side, is an arm R6e owns (relate.rs, step 9): the
+    unit declines there, never clashes. The trace is in `Coercion`, its text R8c's.
+151. **Schemes with an open row.** The bit "has an opened row" is bit 30 of `Scheme::template`, written at the capture
+    (`template_has_open_row`), and `MEMBER_OPEN_ROW` for a member: such a template is instantiated by `instance_open`, which gives each use its own
+    settable-cells. `Graph::copy` and `instance` keep the name of a row variable (ctype.ml:826).
+152. **Declarations.** Well-foundedness starts again below an object or a variant (`rec_ok`, typedecl.ml:953). Variance: `Rpresent` as the row; `Reither` with the
+    lower bits taken off; a settable field invariant (1127-1152). `flows_of` gets the three rules in place of its assertion.
+153. **Publication** writes the rows with the pools `segment.rs` has. Who writes values is 10.23's; until it is there, manifests only.
+
+**Frames.** One child at a time, slots in `WalkState::values`.
+
+| Kind | States | Slots |
+|---|---|---|
+| `Variant` | the argument, or each part of the tuple | the expected row's type or `NONE`; flags; parts |
+| `ObjectLiteral` | field `n` | flags; the type of each field |
+| `ObjectGet` | the object | none |
+| `ObjectSet` | object, value | flags; the field's type; the variables of a polymorphic one |
+| `Coercion` | the source | target; its run of waiting rows |
+
+A `Coercion` frame has raised the level and `ObjectSet` may have: `expression` puts it back on `Err`. None holds a speculation while a child is typed.
+
+**The order of unification**, where it decides a message. Left side first.
+
+| Construct | Order |
+|---|---|
+| tag pattern | row with expected, at the tag; payload |
+| match | 146; then `check_partial`; at the end of the unit absent tags in the order of the cases, then unused |
+| tag | argument; row with expected |
+| object literal | fields in source order; whole with expected |
+| read | object; field; `Tpoly` opened; with expected |
+| write | object; field; value; `unit` with expected |
+| coercion | annotation; source; enlarged or `subtype`; target with expected, at the coercion |
+
+**Hard rules**, each put to OCaml.
+
+| Rule | Accepted | Refused |
+|---|---|---|
+| a match closes a row column by column | `(#a, #b)`, `(#c, _)`: `([< #a \| #c], [< #b]) => int` | then `f(#d, #b)` |
+| a second match narrows it | `#a, #b`, then `#a, #c` on one `x`: `[< #a]`, warning 11 twice | |
+| a tag excluded later | | `{let a = switch x {\| #a => 1 \| #b => 2}; (a, (x: [#a]))}`: at `#b` |
+| the same under a fixed row | `(x: t) => switch x {\| #a => 1 \| _ => 2}`, `t = private [> #a]` | with `#z`: at `#z` |
+| a bounded row lets a case name another tag | `(x: [< #a \| #b])` with a case `#c`: warning 11 | with `[#a \| #b]`: at `#c` |
+| one tag, two payloads | `(x: [< #a(int) \| #b > #b], y: [< #b \| #a(string)]) => x == y` | `(x: [< #a(int) \| #b])` matched with `#a("s")` |
+| the lower bound's tag has a type | `[< s > #a]` for `s = [#a \| #b]`, as a parameter | `[< #a \| #b > #c]`; `type t = [< s > #a]`: an unbound variable |
+| an inherited type is static | `[s \| #c(int)]` | `s` a record, a variable, or `[> #a]`; `[s \| #a(string)]` for `s = [#a(int)]` |
+| a tag written with an expected type | `{y: 1}` below `#k`, with a later record type that has `y: string`, for `type t = [#k(a)]` | |
+| one row variable twice | `([> #a] as 'r, 'r) => 'r` with `#b`, `#c`: `[> #a \| #b \| #c]` | |
+| the number of a tag | `[#2147483648]` as a type | `#2147483648` as a value or a pattern |
+| an object literal expects nothing | | `({"p": {y: 1}}: {"p": a})` when a later record has `y: string` |
+| a write opens and settles | `o => { let y = o["x"]; o["x"] = 1; y }`: `{..@set "x": int} => int` | `(o: {"x": int}) => o["x"] = 1`; the same on `private {.."x": int}` |
+| a literal is not settable | | `{"x": 1}` for `{@set "x": int}` |
+| a coercion of a used value | `(c, x) => {let y = (c ? x : #a :> [#a \| #b]); (x, y)}`: `x` stays `[< #a \| #b]` | `(x: ref<[#a]>) => (x :> ref<[#a \| #b]>)`, `array` too |
+| of recursive objects | | `a = {"x": int, "next": option<a>}` to `b = {"next": option<b>}` accepted, back refused |
+| settable to read | `{@set "k": [#a]} :> {"k": [#a \| #b]}` | the other way, or both settable |
+| well-founded | `type rec t = [#leaf \| #node(t, t)]`, `type rec t = {"x": t}` | `type rec u = array<u>` |
+
+**Open.** `type t = private [> #a]`, `let f = (x: t) => (x :> [> #a])`: OCaml types it and then refuses the unit, "does not match the
+interface (inferred signature)", since the published type has `t#row` in it. The same for an object. The end of a
+unit gets that rule unless decided otherwise: a published value whose type names a `t#row` outside `t` is refused.
+
+**Declines, with an owner.** Coercions of data types, `int`, `string`: R6e. `private` without a row variable: R6f. A tag's or a field's warning attribute:
+R5b-5. `check_partial` and `check_unused` still decline (R5b-4), so step 2 of the slice waits for them. `Policy::Univars`: as before.
+
+**Expected instructions**, estimated from 2.2 and 3.3, without children; to be contradicted by measuring.
+
+| Construct | Each |
+|---|---:|
+| annotation: a row, and a tag; an object, and a field | 300, 90; 150, 80 |
+| tag: constant, with an argument, with an expected type | 700, 800, 400 |
+| tag pattern; the end of a match with n tags | 600; 1,500 + 250 n |
+| object literal, and a field; read; write | 200, 60; 350; 450 |
+| coercion, and a node of its type | 900, 150 |
+
+**Steps** at 1,000 and 10,000: tags and fields of an annotation, distinct, repeated, inherited; aliases of rows; nested rows and objects; cases by tag; tags side by
+side in a tuple; reads of one object of n fields, closed (n a read, as OCaml's list) and open; literals of n fields; coercion of an object of n fields and of one n deep.
+A use of a tag at a type of n tags costs n, in OCaml too: n tags built are n * n, and the test says so.
