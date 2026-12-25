@@ -11,7 +11,7 @@ use super::to_old::own_signature;
 use super::types::Types;
 use crate::parse_arena::{LocIdx, Located, ParseArena};
 use crate::parser::ast::{self, RecFlag};
-use crate::types::context::TypeContext;
+use crate::types::asttypes;
 use crate::types::decl::{
     ConstructorArguments, Signature, SignatureItem, TypeDeclaration, TypeKind, ValueDescription,
 };
@@ -332,7 +332,7 @@ fn declaration(
         // The parameters hold what a constraint says of them.
         typ_cstrs: Vec::new(),
         typ_kind: kind,
-        typ_private: declared.type_private,
+        typ_private: tree.ptype_private,
         typ_manifest: declared.type_manifest.map(|ty| core_type(arena, ty)),
         typ_loc: tree.ptype_loc,
         typ_attributes: tree.ptype_attributes.clone(),
@@ -352,7 +352,10 @@ fn typed_labels(
             ld_id: label.ld_id,
             ld_name: unlocated(label.ld_id),
             ld_runtime_name: label.ld_runtime_name.clone(),
-            ld_mutable: label.ld_mutable,
+            ld_mutable: match label.ld_mutable {
+                asttypes::MutableFlag::Mutable => ast::MutableFlag::Mutable,
+                asttypes::MutableFlag::Immutable => ast::MutableFlag::Immutable,
+            },
             ld_optional: label.ld_optional,
             ld_type: core_type(arena, label.ld_type),
             ld_loc: LocIdx(0),
