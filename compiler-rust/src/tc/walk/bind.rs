@@ -238,7 +238,10 @@ impl<'a> Walker<'a> {
                 RecFlag::Recursive => variable(&mut self.annot.c.g),
                 RecFlag::Nonrecursive => Ty(NONE),
             };
+            let again = recursive == RecFlag::Recursive && self.w.again_at != NONE;
+            let before = if again { self.named_before(binding.pvb_pat) } else { None };
             let pat = self.pattern(binding.pvb_pat, ty, BinderKind::Let)?;
+            self.named_again(before, pat);
             self.w.values.push(pat);
             if exported.is_none() {
                 let own = &self.w.variables[first as usize..];

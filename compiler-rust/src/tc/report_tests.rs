@@ -176,6 +176,14 @@ const PROGRAMS: &[(&str, usize)] = &[
     ("let f = x => (x: Old.Dm.s)", 2),
     ("let rec f = x => (f(x): Old.Dm.s)", 2),
     ("let rec f = x => (f(x): (Old.Dm.s, Old.t))", 3),
+    // A value that is typed twice: what nobody uses is told twice, but for the name of
+    // a `let rec` that its own group uses.
+    ("type t<'a> = list<'b> constraint 'a = array<'b>\ntype r = {k: 'b. t<array<'b>>}\nlet mk = _ => list{}\nlet x = {k: mk({let g = 1; 1})}", 2),
+    ("type t<'a> = list<'b> constraint 'a = array<'b>\ntype r = {k: 'b. t<array<'b>>}\nlet mk = _ => list{}\nlet x = {k: mk({let rec g = x => g(x); 1})}", 1),
+    ("type t<'a> = list<'b> constraint 'a = array<'b>\ntype r = {k: 'b. t<array<'b>>}\nlet mk = _ => list{}\nlet x = {k: mk({let rec g = x => h(x) and h = x => g(x); 1})}", 2),
+    ("type t<'a> = list<'b> constraint 'a = array<'b>\ntype r = {k: 'b. t<array<'b>>}\nlet mk = _ => list{}\nlet x = {k: mk({let rec g = x => g(x) and h = x => g(x); 1})}", 3),
+    ("type t<'a> = list<'b> constraint 'a = array<'b>\ntype r = {k: 'b. t<array<'b>>}\nlet mk = _ => list{}\nlet x = {k: mk({let rec g = x => g(x); {k: mk({let rec h = x => h(x); 1})}})}", 2),
+    ("type t<'a> = list<'b> constraint 'a = array<'b>\ntype r = {k: 'b. t<array<'b>>}\nlet mk = _ => list{}\nlet x = {k: mk({k: mk({k: mk({let rec g = x => g(x); 1})})})}", 1),
     // A partial match is told at once, a case that is not needed at the end.
     (
         "type s = P | Q\nlet f = (x: s) => switch x { | P => 1 }\nlet a = v\nlet g = (x: s) => switch x { | P => 1 | Q => 2 | _ => v }\nlet h = (x: s) => switch x { | Q => 1 }\nlet b = moved",
