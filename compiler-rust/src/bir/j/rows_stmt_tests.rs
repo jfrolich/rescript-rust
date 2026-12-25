@@ -982,7 +982,8 @@ mod replay {
     }
 
     /// What `below` gives for `s` with `want`, qualifying the globals of
-    /// `qualify`, and the nodes it read.
+    /// `qualify`, and the nodes it read. The site given with a global is that of a
+    /// reference to it; 0 stands for it in what is returned.
     fn found(r: &mut Rows, u: &mut Unit, s: &mut S, want: u16, qualify: &[VarId]) -> (Vec<Below>, u32) {
         let mut found = Vec::new();
         let steps = r.steps();
@@ -990,6 +991,15 @@ mod replay {
             found.push(below);
             matches!(below, Below::Global(var, _) if qualify.contains(&var))
         });
+        for below in &mut found {
+            if let Below::Global(var, site) = below {
+                if let Some(scope) = &u.b.js_scope {
+                    let node = scope.sites[*site as usize].node;
+                    assert!(matches!(u.b.view(node), View::Var { var: read } if read == *var), "the site of another reference");
+                }
+                *site = 0;
+            }
+        }
         assert_eq!(r.steps(), steps, "a reader counts no step");
         assert!(r.work.is_empty());
         (found, read)
@@ -1022,7 +1032,7 @@ mod replay {
         let both = flag::HAS_FUN | flag::HAS_GLOBAL;
         assert_eq!(
             found(&mut r, &mut u, &mut statement, both, &[]),
-            (vec![Below::Global(g), Below::Function(a), Below::Global(h), Below::Function(b)], nodes)
+            (vec![Below::Global(g, 0), Below::Function(a), Below::Global(h, 0), Below::Function(b)], nodes)
         );
         assert_eq!(
             found(&mut r, &mut u, &mut statement, flag::HAS_FUN, &[]),
@@ -1033,7 +1043,7 @@ mod replay {
         // the same descent is not.
         assert_eq!(
             found(&mut r, &mut u, &mut statement, flag::HAS_GLOBAL, &[h]),
-            (vec![Below::Global(g), Below::Global(h)], nodes)
+            (vec![Below::Global(g, 0), Below::Global(h, 0)], nodes)
         );
         assert!(!u.b.global_qualified(NodeId(first_id)) && u.b.global_qualified(NodeId(right_id)));
         // Nothing wanted: nothing read.
@@ -1083,7 +1093,7 @@ mod replay {
         for (mut statement, own) in statements {
             let kind = r.stmt_kind(&u.b, &statement);
             let (given, read) = found(&mut r, &mut u, &mut statement, both, &[]);
-            assert_eq!(given, vec![Below::Global(g); own], "{kind:?}");
+            assert_eq!(given, vec![Below::Global(g, 0); own], "{kind:?}");
             assert_eq!(read as usize, own, "{kind:?}: its own expressions and no statement");
         }
         // A `switch`: its scrutinee, and no action.
@@ -1104,7 +1114,7 @@ mod replay {
         });
         let scrutinee = r.var(&mut u.b, g);
         let mut statement = r.switch(&mut u.b, scrutinee, actions, header, false);
-        assert_eq!(found(&mut r, &mut u, &mut statement, both, &[]), (vec![Below::Global(g)], 1));
+        assert_eq!(found(&mut r, &mut u, &mut statement, both, &[]), (vec![Below::Global(g, 0)], 1));
     }
 
     /// `(x, (x, ... (x, last)))`: `depth` sequences nested in their second
@@ -1421,7 +1431,7 @@ mod replay {
         assert_eq!((referenced, read), (vec![u.x, g, h], 5));
         let mut statement = r.exp(&mut u.b, assignment);
         let both = flag::HAS_FUN | flag::HAS_GLOBAL;
-        assert_eq!(found(&mut r, &mut u, &mut statement, both, &[g]), (vec![Below::Global(g), Below::Global(h)], 5));
+        assert_eq!(found(&mut r, &mut u, &mut statement, both, &[g]), (vec![Below::Global(g, 0), Below::Global(h, 0)], 5));
         assert!(u.b.global_qualified(NodeId(target_id)));
     }
 
@@ -1443,7 +1453,7 @@ mod replay {
         assert_eq!(r.range_of(&u.b, &statement), Some((Some(g), Kind::Var)));
         let both = flag::HAS_FUN | flag::HAS_GLOBAL;
         // The variable and the bound; the body is the caller's to walk.
-        assert_eq!(found(&mut r, &mut u, &mut statement, both, &[g]), (vec![Below::Global(g), Below::Global(h)], 2));
+        assert_eq!(found(&mut r, &mut u, &mut statement, both, &[g]), (vec![Below::Global(g, 0), Below::Global(h, 0)], 2));
         assert!(u.b.global_qualified(variable) && !u.b.global_qualified(end));
     }
 
@@ -1505,7 +1515,7 @@ mod replay {
         let mut statement = r.exp(&mut u.b, test);
         let both = flag::HAS_FUN | flag::HAS_GLOBAL;
         // The `||`, two `===`, two references, `null` and `undefined`.
-        assert_eq!(found(&mut r, &mut u, &mut statement, both, &[g]), (vec![Below::Global(g), Below::Global(g)], 7));
+        assert_eq!(found(&mut r, &mut u, &mut statement, both, &[g]), (vec![Below::Global(g, 0), Below::Global(g, 0)], 7));
         let sites = &u.b.js_scope.as_ref().unwrap().sites;
         let marked = sites.iter().filter(|site| site.node != NodeId(u32::MAX) && u.b.global_qualified(site.node)).count();
         assert_eq!(marked, 2);
