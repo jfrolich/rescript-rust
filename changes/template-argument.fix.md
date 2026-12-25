@@ -1,0 +1,1 @@
+- Evaluate an interpolated template passed to an event-style `@string` external once in the new lowering too, and keep a plain template beside a later argument's statements, as OCaml does.

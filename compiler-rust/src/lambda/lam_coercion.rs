@@ -7,9 +7,8 @@ use ahash::{AHashMap as HashMap, AHashSet as HashSet};
 
 use crate::ident::Ident;
 use crate::js_ir::arena::{Block, Expr, ExprKind, JsArena, Stmt, StmtKind};
-use crate::js_ir::build::{exp as E, ocaml_eq_expression, stmt as S};
+use crate::js_ir::build::{exp as E, expression_has_no_side_effects, ocaml_eq_expression, stmt as S};
 use crate::lambda::TagInfo;
-use crate::lambda::js_exp_make::js_expr_no_side_effects;
 use crate::lambda::js_shake::{
     TailMoveInitializerKind, flatten_toplevel_block, resolve_tail_move_initializer_kind,
     resolve_tail_move_replacement_expression,
@@ -284,7 +283,7 @@ pub(crate) fn insert_rebound_export_before_equivalent_later_binding(
 /// not asked of the operands of a sequence, and `js_pass_flatten` splits it
 /// after `S.if_` has seen one statement. O(nodes of the value).
 pub(crate) fn push_effect_expression(j: &mut JsArena, block: &mut Block, expr: Expr) {
-    if js_expr_no_side_effects(j, expr) {
+    if expression_has_no_side_effects(j, expr) {
         return;
     }
     let expr = effect_value_without_unit(j, expr);
@@ -299,7 +298,7 @@ pub(crate) fn push_effect_expression(j: &mut JsArena, block: &mut Block, expr: E
 /// all-empty switch collapses.
 pub(crate) fn push_s_if_empty(j: &mut JsArena, block: &mut Block, cond: Expr) {
     if matches!(j.ek(cond), ExprKind::Bool(_))
-        || crate::js_ir::build::expression_has_no_side_effects(j, cond)
+        || expression_has_no_side_effects(j, cond)
     {
         return;
     }
@@ -325,7 +324,7 @@ pub(crate) fn push_s_exp(j: &mut JsArena, block: &mut Block, expr: Expr) {
 pub(crate) fn statement_allows_undefined_export_reuse(a: &JsArena, stmt: Stmt) -> bool {
     match declaration(a, stmt) {
         Some((_, value, _)) => value.is_none_or(|expr| {
-            !matches!(a.ek(expr), ExprKind::Fun(_)) && js_expr_no_side_effects(a, expr)
+            !matches!(a.ek(expr), ExprKind::Fun(_)) && expression_has_no_side_effects(a, expr)
         }),
         None => false,
     }

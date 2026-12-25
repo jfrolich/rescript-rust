@@ -186,3 +186,5 @@ Current focused coverage:
   `forwardRef`, `memo`, `cloneElement`, and hook-shaped external calls.
 - `jsx_preserve_minimal.res`: JSX v4 preserve output for DOM elements, nested
   children, and spread props.
+- `called_function_literal.res`: a function literal called where it is written,
+  as the action, the guard and the condition of a match.

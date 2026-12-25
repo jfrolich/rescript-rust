@@ -2213,7 +2213,10 @@ impl Env {
             .or_else(|| self.data.types.find_by_name(id.name_atom()))
     }
 
-    /// Find a type by path.
+    /// The declaration of the type an identifier binds. A type of a module is
+    /// never found here: its declaration in the module's signature names the
+    /// other items by identifiers only that signature binds. The declaration
+    /// with those names at their paths is `ctype::lookup_type_decl_for_path`.
     pub fn lookup_type(&self, path: &Path) -> EnvResult<&TypeDeclaration> {
         match path.view() {
             PathView::Pident(id) => self
@@ -2231,19 +2234,9 @@ impl Env {
                 })
                 .map(|t| t.as_ref())
                 .ok_or_else(|| EnvError::TypeNotFound(id.name().into())),
-            PathView::Pdot(parent, name, _) => {
-                if let Ok((signature, _)) = self.signature_at(parent, &mut Following::new())
-                    && let Some(decl) = signature.iter().find_map(|item| match item {
-                        SignatureItem::SigType(id, decl, _) if id.name() == *name => Some(decl),
-                        _ => None,
-                    })
-                {
-                    return Ok(decl);
-                }
-                // Fallback to name-based lookup
-                self.find_type(name)
+            PathView::Pdot(..) | PathView::Papply(..) => {
+                Err(EnvError::TypeNotFound(path.name().into()))
             }
-            PathView::Papply(_, _) => Err(EnvError::TypeNotFound("(functor application)".into())),
         }
     }
 

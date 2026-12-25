@@ -20,7 +20,7 @@
 //! | `BlockLit` | all | all | no | no |
 //! | `Object` | no general spread, and all | no spread, and all | no | no |
 //! | `Optional` | operand | operand | no | no |
-//! | `Template` | all | all | no interpolation | yes |
+//! | `Template` | all | all | no interpolation | no interpolation |
 //! | `Tagged` | all, the tag too | no | no | no |
 //! | `Json` | yes | yes | yes | no |
 //! | `Spread`, `Await`, `FlatCall`, `RecordRest` | no | no | no | no |
@@ -935,9 +935,9 @@ impl<'a> Builder<'a> {
     ) -> J<'a> {
         let (values, facts) = self.values(mark, segments.len());
         let literal = values.is_empty();
-        let mut flags = facts.of(PURITY | flag::DELAY_SAFE) | flag::DUPLICABLE;
+        let mut flags = facts.of(PURITY | flag::DELAY_SAFE);
         if literal {
-            flags |= flag::SUBEXPR;
+            flags |= flag::SUBEXPR | flag::DUPLICABLE;
         }
         let quasi = self.quasi(segments, values);
         let expr = Expression::TemplateLiteral(ArenaBox::new_in(quasi, &self.ast));

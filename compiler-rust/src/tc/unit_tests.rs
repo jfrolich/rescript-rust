@@ -4,7 +4,6 @@
 //! `corpus_tests`), which check through the same function.
 
 use super::decl_oracle::{Library, NewSide, Published, Verdict, parsed, unit_of};
-use super::graph::NONE;
 use super::steps;
 use super::unit::{Group, Items, Opens, Unit, Worker, scan_unit};
 use super::{Declined, Stop};
@@ -126,7 +125,8 @@ const BOTH: &[(&str, Says)] = &[
 ];
 
 const IMPLEMENTATION: &[(&str, Says)] = &[
-    ("let xNN = 1", Scan(Declined::Expression)),
+    ("let xNN = 1", Nothing),
+    ("let rec xNN = 1", Scan(Declined::Expression)),
     ("Js.log(1)", Scan(Declined::Expression)),
     ("module MNN = {}", Scan(Declined::Module)),
     ("module MNN = F(X)", Scan(Declined::Module)),
@@ -283,7 +283,7 @@ fn a_declaration_declines_for_what_is_written_first() {
             "type t = {\"o\": int}\ntype u = private int".into(),
             Declined::PrivateType,
         ),
-        ("type t = nothing\nlet x = 1".into(), Declined::Expression),
+        ("type t = nothing\n%%ext".into(), Declined::ExtensionItem),
     ] as [(String, Declined); 17]
     {
         let (arena, structure) = parsed(&text);
@@ -558,8 +558,8 @@ fn a_unit_with_an_interface_is_not_checked_to_its_end() {
     // The walk does not start: today's checker finds the error.
     assert_eq!(with_interface("type t = nothing"), interface);
     assert_eq!(
-        with_interface("type t = int\nlet x = 1"),
-        Err(Stop::Declined(Declined::Expression))
+        with_interface("type t = int\n%%ext"),
+        Err(Stop::Declined(Declined::ExtensionItem))
     );
     let (arena, file) = File::parse("type t = int\ntype u = array<t>", true);
     assert_eq!(answer(&mut worker, &file.unit(&arena)).unwrap().len(), 2);
@@ -599,6 +599,7 @@ fn a_unit_starts_with_its_opens() {
             "Dep",
             "type d = int\ntype both = string\nmodule Sub = {type s = int}",
         ),
+        ("Case", "type old = int\nmodule In = {type i = int}"),
     ]);
     let mut side = library.worker();
     let mut check = |text: &str, nopervasives: bool, modules: &[&str]| {
@@ -627,9 +628,12 @@ fn a_unit_starts_with_its_opens() {
     assert_eq!(check("type t = int", true, &["Dep.Missing"]), error);
     // The unit of the tests is `Case`.
     assert_eq!(check("type t = d", true, &["Case", "Dep"]), Ok(()));
+    // It is there under its name for no path (compiler/ml/env.ml:1094).
+    assert_eq!(check("type t = Case.old", true, &[]), error);
+    assert_eq!(check("type t = int", true, &["Case.In"]), error);
     // A unit that the scan declines asks for no unit.
     let asked = side.units.asked;
-    let (arena, structure) = parsed("type t = p\nlet x = 1");
+    let (arena, structure) = parsed("type t = p\n%%ext");
     let unit = Unit {
         opens: Opens {
             nopervasives: false,
@@ -726,8 +730,8 @@ fn a_unit_is_linear() {
     // The scan alone: no annotation is entered and no row is made.
     linear(
         "a unit that declines at its last item",
-        |n| lines(n, |at| format!("type t{at} = (int, array<int>)")) + "let x = 1",
-        declined(Declined::Expression),
+        |n| lines(n, |at| format!("type t{at} = (int, array<int>)")) + "%%ext",
+        declined(Declined::ExtensionItem),
         1,
     );
     linear(
@@ -751,9 +755,9 @@ fn a_deep_item_that_declines_is_not_entered() {
         format!("{word}{}int{}\n", open.repeat(10_000), close.repeat(10_000))
     };
     for text in [
-        nested("type t = ", "array<", ">") + "let x = 1",
-        nested("let x = ", "(y => ", ")"),
-        nested("module M = {let x = ", "(y => ", ")")
+        nested("type t = ", "array<", ">") + "%%ext",
+        nested("let rec x = ", "[", "]"),
+        nested("module M = {let x = ", "[", "]")
             .trim_end()
             .to_string()
             + "}",
@@ -762,16 +766,14 @@ fn a_deep_item_that_declines_is_not_entered() {
         let thread = std::thread::Builder::new().stack_size(128 << 10);
         let (arena, structure) = thread
             .spawn(move || {
-                let mut groups = Vec::new();
                 let steps = steps::scope(|| {
-                    let result = scan_unit(&unit_of(&arena, &structure), &mut groups);
+                    let result = scan_unit(&unit_of(&arena, &structure));
                     assert!(matches!(
                         result,
-                        Err(Declined::Expression | Declined::Module)
+                        Err(Declined::ExtensionItem | Declined::Expression | Declined::Module)
                     ));
                 });
                 assert!(steps <= 2, "{steps}");
-                assert!(groups.iter().all(|group| group.first == NONE));
                 (arena, structure)
             })
             .unwrap()
@@ -789,6 +791,7 @@ fn kept(worker: &Worker) -> Vec<usize> {
         scopes,
         decls,
         st,
+        w,
         ..
     } = worker;
     vec![
@@ -819,6 +822,12 @@ fn kept(worker: &Worker) -> Vec<usize> {
         st.rows.len(),
         st.foreign.rows.len(),
         st.foreign.spellings.len(),
+        w.rows.exprs.len(),
+        w.rows.pats.len(),
+        w.pats.rows.len(),
+        w.schemes.len(),
+        w.templates.len(),
+        w.named.len(),
     ]
 }
 
@@ -835,7 +844,9 @@ fn a_thousand_units_leave_one_worker_as_it_was() {
         "type rec a = {f: b, g: Dep.u} and b = array<a>\ntype c = {f: a, g: nothing}",
         "type rec a = array<b> and b = (a, Dep.t<int>)",
         "type a = Dep.u\ntype b = (a, {\"o\": int})",
-        "type t = int\nlet x = 1",
+        "type t = int\n%%ext",
+        "let id = x => x\nlet a = {let b = id(1); (y, z) => id(z(b, y))}\nlet w = id(id)",
+        "let id = x => x\nlet a = (x, y) => {let b = id(1); let c = id(y); c(b, [x])}",
     ];
     let units: Vec<_> = texts.iter().map(|text| parsed(text)).collect();
     let open = ["Dep".to_string()];
