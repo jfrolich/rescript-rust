@@ -8,7 +8,7 @@ use super::js_exp_make::{
 };
 use super::lam_compile::{LambdaCompiler, pointer_info_comment_text};
 use crate::cmi::persistent_env::CmjExportConstant;
-use crate::js_ir::arena::{Expr, ExprKind, JsArena};
+use crate::js_ir::arena::{Expr, ExprKind, FieldPos, JsArena};
 use crate::js_ir::build::{exp as E, expression_has_no_side_effects};
 use crate::js_ir::op::{Kind, MutableFlag, Number};
 use crate::js_ir::{BinOp, ModuleId};
