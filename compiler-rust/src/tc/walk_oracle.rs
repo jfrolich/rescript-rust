@@ -70,6 +70,8 @@ pub(crate) enum E {
     /// `{let p0 = e0 and p1 = e1; below}`. `None` is `_`.
     Let(Vec<(P, E)>, Box<E>),
     Function(Vec<P>, Box<E>),
+    /// The same with labels. An optional parameter has a default, or is written `=?`.
+    Labelled(Vec<(L, P, Option<E>)>, Box<E>),
     /// `(e: t)`.
     Typed(Box<E>, &'static str),
     /// The callee, the arguments, and whether the call is partial (`f(1, ...)`).
@@ -349,6 +351,9 @@ pub(crate) enum L {
     Named(u8),
     /// `~a<i>=?e`.
     Optional(u8),
+    /// Of a function that is seen to have the optional parameter: a call may give it
+    /// either way, or leave it out. In no call.
+    Declared(u8),
 }
 
 /// An item of a generated unit.
@@ -357,6 +362,8 @@ pub(crate) enum Item {
     Let(Vec<(P, E)>),
     /// `type t<n> = body`, `n` its place in the unit.
     Type(&'static str),
+    /// An expression alone.
+    Evaluated(E),
 }
 
 /// What the generator knows of each name in scope, the labels of its parameters
@@ -436,6 +443,13 @@ fn patterns(rng: &mut Rng, count: usize) -> Vec<P> {
 fn arity(e: &E, known: &Known) -> Option<Vec<L>> {
     match e {
         E::Function(params, _) => Some(vec![L::Plain; params.len()]),
+        E::Labelled(params, _) => {
+            let labels = params.iter().map(|(label, ..)| match *label {
+                L::Optional(name) => L::Declared(name),
+                label => label,
+            });
+            Some(labels.collect())
+        }
         E::Name(name) => known.iter().rev().find(|row| row.0 == *name)?.1.clone(),
         E::Let(_, below) | E::Braces(below) | E::Typed(below, _) => arity(below, known),
         E::If(_, parts) => arity(&parts[1], known),
@@ -470,6 +484,9 @@ fn expression(rng: &mut Rng, known: &mut Known, depth: u32) -> E {
             E::Let(bindings, Box::new(below))
         }
         8..=10 => {
+            if rng.below(3) == 0 {
+                return labelled(rng, known, depth);
+            }
             let count = 1 + rng.below(3) as usize;
             let mut params = patterns(rng, count);
             if known.records && rng.below(6) == 0 {
@@ -565,6 +582,35 @@ fn expression(rng: &mut Rng, known: &mut Known, depth: u32) -> E {
     }
 }
 
+/// A function with labels, each parameter in the scope of those before it. A call
+/// that leaves out the optional ones needs one that is not, mostly the last.
+fn labelled(rng: &mut Rng, known: &mut Known, depth: u32) -> E {
+    let count = 1 + rng.below(3) as usize;
+    let mark = known.len();
+    let mut params = Vec::new();
+    for mut pattern in patterns(rng, count) {
+        if known.records && rng.below(4) == 0 {
+            shaped(rng, &mut pattern);
+        }
+        let label = label(rng);
+        let default = match label {
+            L::Optional(_) if rng.below(4) != 0 => Some(match pattern.shape {
+                Some(_) => E::Constant(RECORD_VALUES[rng.below(RECORD_VALUES.len() as u64) as usize]),
+                None => expression(rng, known, depth - 1),
+            }),
+            _ => None,
+        };
+        known.extend(pattern.name.map(|name| (name, None)));
+        params.push((label, pattern, default));
+    }
+    if rng.below(3) != 0 {
+        params.push((L::Plain, bare(None), None));
+    }
+    let body = expression(rng, known, depth - 1);
+    known.truncate(mark);
+    E::Labelled(params, Box::new(body))
+}
+
 /// An expression that may be a `bool`, or a `unit`: no constant is one, so
 /// mostly the name of a value that no form says anything of, a parameter.
 fn condition(rng: &mut Rng, known: &mut Known, depth: u32) -> E {
@@ -593,7 +639,7 @@ fn arguments(rng: &mut Rng, params: &[L]) -> (Vec<L>, bool) {
     let partial = rng.below(4) == 0;
     let mut labels: Vec<L> = params.to_vec();
     labels.retain(|label| match label {
-        L::Optional(_) => rng.below(2) == 0,
+        L::Optional(_) | L::Declared(_) => rng.below(2) == 0,
         _ => !partial || rng.below(2) == 0,
     });
     for at in 1..labels.len() {
@@ -612,6 +658,14 @@ fn arguments(rng: &mut Rng, params: &[L]) -> (Vec<L>, bool) {
     }
     if labels.is_empty() {
         labels.push(L::Plain);
+    }
+    for label in &mut labels {
+        if let L::Declared(name) = *label {
+            *label = match rng.below(3) {
+                0 => L::Optional(name),
+                _ => L::Named(name),
+            };
+        }
     }
     (labels, partial)
 }
@@ -651,7 +705,7 @@ fn protocol(rng: &mut Rng) -> E {
                 now
             }
             L::Named(_) => !partial || rng.below(2) == 0,
-            L::Optional(_) => rng.below(2) == 0,
+            L::Optional(_) | L::Declared(_) => rng.below(2) == 0,
         };
         if now {
             given.push(value(rng, param));
@@ -825,6 +879,11 @@ pub(crate) fn generate(seed: u64, around: Around) -> Vec<Item> {
             known.push((5, None));
             continue;
         }
+        if rng.below(10) == 0 {
+            let depth = rng.below(3) as u32;
+            items.push(Item::Evaluated(expression(&mut rng, &mut known, depth)));
+            continue;
+        }
         let depth = 1 + rng.below(4) as u32;
         let new = bindings(&mut rng, &mut known, depth);
         enter(&mut known, &new);
@@ -879,12 +938,33 @@ fn write_expression(out: &mut String, e: &E) {
             write_expression(out, body);
             out.push(')');
         }
+        E::Labelled(params, body) => {
+            out.push('(');
+            for (at, (label, pattern, default)) in params.iter().enumerate() {
+                out.push_str(if at == 0 { "(" } else { ", " });
+                if let L::Named(name) | L::Optional(name) = label {
+                    let _ = write!(out, "~a{name} as ");
+                }
+                write_pattern(out, *pattern);
+                match default {
+                    Some(default) => {
+                        out.push('=');
+                        write_expression(out, default);
+                    }
+                    None if matches!(label, L::Optional(_)) => out.push_str("=?"),
+                    None => {}
+                }
+            }
+            out.push_str(") => ");
+            write_expression(out, body);
+            out.push(')');
+        }
         E::Call(callee, args, partial) => {
             write_expression(out, callee);
             for (at, (label, arg)) in args.iter().enumerate() {
                 out.push_str(if at == 0 { "(" } else { ", " });
                 let _ = match label {
-                    L::Plain => Ok(()),
+                    L::Plain | L::Declared(_) => Ok(()),
                     L::Named(name) => write!(out, "~a{name}="),
                     L::Optional(name) => write!(out, "~a{name}=?"),
                 };
@@ -896,7 +976,7 @@ fn write_expression(out: &mut String, e: &E) {
             // What is written in parentheses of its own cannot stand here:
             // `((e: t): t)` is no syntax.
             let braces = match &**inner {
-                E::Function(..) | E::Typed(..) | E::If(..) | E::When(_) => true,
+                E::Function(..) | E::Labelled(..) | E::Typed(..) | E::If(..) | E::When(_) => true,
                 E::Call(callee, ..) => !matches!(**callee, E::Name(_) | E::Outside(_)),
                 E::Constant(_) | E::Name(_) | E::Outside(_) => false,
                 E::Let(..) | E::Braces(_) | E::Field(_) => false,
@@ -950,8 +1030,11 @@ pub(crate) fn source(items: &[Item]) -> String {
     for (at, item) in items.iter().enumerate() {
         match item {
             Item::Let(bindings) => write_bindings(&mut out, bindings),
+            Item::Evaluated(e) => write_expression(&mut out, e),
             Item::Type(body) => {
-                let _ = write!(out, "type t{at} = {body}");
+                // Ended, or `int` takes the parenthesis of the next item for its
+                // arguments.
+                let _ = write!(out, "type t{at} = {body};");
             }
         }
         out.push('\n');
@@ -1030,6 +1113,29 @@ fn smaller(e: &E) -> Vec<E> {
                 }
             }
         }
+        E::Labelled(params, body) => {
+            out.extend(boxed(body, &|body| E::Labelled(params.clone(), body)));
+            for at in 0..params.len() {
+                if params.len() > 1 {
+                    let mut params = params.clone();
+                    params.remove(at);
+                    out.push(E::Labelled(params, body.clone()));
+                }
+                if params[at].1.of.is_some() || params[at].1.shape.is_some() {
+                    let mut params = params.clone();
+                    params[at].1 = bare(params[at].1.name);
+                    out.push(E::Labelled(params, body.clone()));
+                }
+                if let Some(default) = &params[at].2 {
+                    out.push(default.clone());
+                    for default in smaller(default) {
+                        let mut params = params.clone();
+                        params[at].2 = Some(default);
+                        out.push(E::Labelled(params, body.clone()));
+                    }
+                }
+            }
+        }
         E::Let(bindings, below) => {
             out.extend(boxed(below, &|below| E::Let(bindings.clone(), below)));
             out.extend(bindings.iter().map(|(_, body)| body.clone()));
@@ -1100,12 +1206,17 @@ pub(crate) fn shrink(items: &[Item], differs: &dyn Fn(&[Item]) -> bool) -> Vec<I
                 items = fewer;
                 continue 'again;
             }
-            let Item::Let(bindings) = &items[at] else {
-                continue;
+            let smaller_items: Vec<Item> = match &items[at] {
+                Item::Let(bindings) => {
+                    let smaller = smaller_bindings(bindings);
+                    smaller.into_iter().map(Item::Let).collect()
+                }
+                Item::Evaluated(e) => smaller(e).into_iter().map(Item::Evaluated).collect(),
+                Item::Type(_) => continue,
             };
-            for bindings in smaller_bindings(bindings) {
+            for item in smaller_items {
                 let mut smaller = items.clone();
-                smaller[at] = Item::Let(bindings);
+                smaller[at] = item;
                 if differs(&smaller) {
                     items = smaller;
                     continue 'again;

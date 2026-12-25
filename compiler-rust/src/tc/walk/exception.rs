@@ -111,29 +111,34 @@ impl<'a> Walker<'a> {
     /// The exception `member` enters the current scope, armed for warning 38 at the
     /// declaration (`store_extension`, compiler/ml/env.ml:1853-1869) unless it stands
     /// in an interface or was not written. 4 steps.
-    fn bind_exception(&mut self, declared: &ExtensionConstructor, member: u32, arms: bool) {
+    fn bind_exception(
+        &mut self,
+        declared: &ExtensionConstructor,
+        member: u32,
+        arms: bool,
+    ) -> Binder {
         let name = self.decls.members[member as usize].name;
         let loc = declared.pext_loc;
-        let binder: Binder = self.annot.scopes.bind_extension(name, member, loc.0);
+        let binder = self.annot.scopes.bind_extension(name, member, loc.0);
         if arms && !self.annot.arena.loc_ghost(loc) {
             self.annot.scopes.arm(binder);
         }
         self.set_environment();
+        binder
     }
 
-    /// `exception E(..)` as an item: its member row. `arms`: it is one of an
+    /// `exception E(..)` as an item: its binder, whose payload is its member row. `arms`: it is one of an
     /// implementation.
     pub fn exception_item(
         &mut self,
         declared: &ExtensionConstructor,
         arms: bool,
-    ) -> Result<u32, Stop> {
+    ) -> Result<Binder, Stop> {
         let level = self.annot.c.g.level;
         let result = self.exception(declared);
         self.annot.c.g.level = level;
         let member = result?;
-        self.bind_exception(declared, member, arms);
-        Ok(member)
+        Ok(self.bind_exception(declared, member, arms))
     }
 
     /// `Pexp_letexception` (compiler/ml/typecore.ml:3762-3773): the exception is in

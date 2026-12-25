@@ -1287,55 +1287,37 @@ as the legacy order does.
 
 #### T4a as built
 
-Done. The new side of the `lower` gate runs neither `extract_toplevel_exports`
-nor `coerce_lowered_output`: it goes from `bridge_j::export_js` to the six
-passes. The legacy side and the default build keep both. Code:
-`bir/lower/export.rs`, entered from `State::complete_unit`.
+**The exports of a unit.** Which variables a unit exports is decided once, on
+Lambda, before either lowering: `bind_exports` of `lambda/lam_compile_main.rs`
+is `Lam_coercion.handle_exports` (`lam_coercion.ml:82-156`). A value that is a
+variable of the export's name is that variable; any other value gets a binding
+of its own. After it, the value of every export is the variable it exports.
 
-**What a row is.** `Row`, 8 bytes: the node of one top-level statement and a
-word of bits (declaration; has an initialiser; the initialiser is a function
-literal; a top-level block statement; a statement directly inside one;
-moved to the export tail; a rebound export was inserted before it; inserted;
-declared after the top level). The rows are the top-level run of the
-statement stack in output order, written when the unit's last value is
-complete (`build_rows`): one step per statement of the run and per statement
-directly inside a top-level block. The bits come from the statement node and
-the operation of its initialiser; no statement body is read. A row keeps its
-index for the whole fold: a moved declaration is marked, a declaration the
-fold adds is a new row with a bit that says where it is written, so "before"
-and "after" are comparisons of indices. `coerced_list` writes the final list
-from the rows, one step per row.
+Both lowerings take the list from that program and not from what they compile:
 
-**What an export is.** No record: the values of the exports, detached, in a
-vector by export index, and the variable each export names. The importer
-gives every identifier of an export block a `VarId` where it imports the
-block (one lookup per export in the identifier table it already has, for the
-lowering only), so the fold compares variables, never identifiers. A
-variable the lowering copied compares through its origin (`vars.j_origin`),
-which is the identity the legacy identifiers have.
+- the old one reads the identifiers of the export block at the end of the
+  top level (`unit_exports` of `lambda/lam_compile.rs`);
+- the new one reads the variables the importer records for that block
+  (`bridge::Imported::exports`, one lookup per export in the identifier table
+  it has), in `State::export` of `bir/lower/export.rs`.
 
-**Step 1, extraction** (`extract_exports`). The unit no longer ends in a
-sentinel statement that carries `Out::value`. The value is read as
-`extract_toplevel_exports` reads it: an export block gives the exports and
-their values; a comma whose right spine ends in an export block gives its
-heads as effect statements (`jm14_push_effect_expression`) and then the
-block; `undefined` gives nothing; anything else is one effect. A finished
-unit replaces every value by `undefined`. The sentinel remains in a
-test-only `State::complete`, for the rule tests of single constructs.
+The last value of the unit is used for its effects only: the heads of a comma
+before the block are statements, the block is nothing. A top level that always
+throws declares the exports that no statement before the throw declares
+(`lam_compile_main.ml`, `declare_undeclared_exports`), wherever the throw
+stands. No pass moves, renames or reuses a binding for an export. A unit that
+does not throw pays one step per export, and none per statement.
 
-**Step 2, the fold** (`coerce_exports`), one export at a time in export
-order, the arms in the legacy order. What each arm reads:
-
-| Legacy helper | Reads on rows |
-| --- | --- |
-| `collect_declared_idents` | the first declaration row of the variable (dense by variable); for a declaration below the top level, the parents of its node up to the top level: declared when only `SIf` and `SBlock` lie between |
-| `find_declaration`, `same_name_export_alias_binding`, `block_declares_*` | the first declaration row of the variable |
-| `resolve_tail_move_replacement_expression`, `tail_move_materialized_root_ident`, `resolve_tail_move_initializer_kind` | the initialiser of each declaration on the alias chain; a chain visits a variable once (a mark dense by variable, cleared from a trail) |
-| `statement_mentions_ident_anywhere` (uses before, uses after), `later_toplevel_initializer_mentions_ident`, `later_toplevel_function_mentions_ident`, `tail_move_uses_are_safe_to_inline`, `replacement_resolves_to_recursive_function` | the sites of the variable, one pass (`mentions`, below) |
-| `has_later_toplevel_function_binding`, `later_toplevel_effect_allows_tail_move`, `can_reuse_existing_undefined_export_binding` | the index of the last row with the function bit, of the last row that is no declaration, and of the last row with a top-level effect (read once per unit, from the last row backwards, from the strict-purity flag of each row's expression); none changes during the fold, because a moved declaration and its replacement are strictly pure |
-| `direct_reused_same_name_export_alias_binding`, `reusable_same_name_export_binding`, `count_materialized_same_name_binding_roots` | the declaration rows that carry the export's name, chained in row order |
-| `insert_rebound_export_before_equivalent_later_binding` | the rows from the last one backwards while they are such bindings |
-| `substitute_after` | the references the `mentions` pass kept: each is replaced by a copy of the replacement |
+Until 2026-12-24 both lowerings had a second fold, on JavaScript, after the
+first. OCaml has none, and as every export was its own variable by then, it
+could only choose wrongly. It took another binding with an equal initialiser,
+which for two reads of a mutable field is another value; it followed aliases of
+the export's name to the first one, also through a variable that is assigned;
+and it read the list of exports from the compiled value, which a statement that
+throws does not leave (`tests/tests/src/same_name_export_*.res`,
+`export_chain_*.res`, `toplevel_throw_statement.res`). The sections below that
+speak of the export fold, its rows, `row_of`, `substitute_after` and name
+reservations (T6x-e and T6x-f among them) describe code that is gone.
 
 **The position fact.** `Site`, 8 bytes (`bir/lower/scope.rs`): the node of
 one reference and the next site of the same variable; the head is dense by
@@ -1345,66 +1327,11 @@ in its unused second word, so the site follows the node when a replacement
 moves the node's content into another slot, and is cleared where the node is
 released.
 
-11.4 asked for two facts per reference at that point: the statement it is in
-and whether its position is safe for a moved alias. Neither exists there. A
-reference is built before its parent, and the statement that will hold it is
+A reference is built before its parent, and the statement that will hold it is
 not on the stack yet; a reserved slot is filled and a held run is moved to an
-earlier slot after later statements were pushed (`fill`, `hold_run`), so
-neither the slot count nor the order of creation gives the row. Both facts
-are therefore read from the site's node when the top level is complete:
-
-- safe position: the parent's operation and the operand the reference
-  fills (callee of a call, of a flat call or of a tagged template; target of
-  `new`), one read;
-- the statement, and whether a function literal lies between: the row
-  reached through the parent links (`row_of`). A table dense by node
-  remembers the row and the function bit of every ancestor a walk has
-  passed, so a walk stops at the first ancestor another walk reached, and
-  each node above a queried reference is entered once per unit. A reference
-  whose root is no row (an export value) is in no statement.
-
-A variable is asked about by at most one export: every arm that reads sites
-reads those of a variable carrying the export's name, and export names are
-distinct. One pass over the variable's sites answers all the questions of
-that export and keeps the references in later rows for the substitution, so
-a reference is read from its chain once. The chain holds one site per `Var`
-node ever built for the variable, released ones included.
-
-**Names.** The rows that declare a variable with an export's name are found
-by name: one table from the export names to the export index, one lookup per
-top-level declaration with an initialiser. A name is a process-wide interned
-string, not a handle of the unit, so no dense index exists for it. It is the
-only hash table of the slice.
-
-**Step 3** (`resolve_exports`). The declaration of exports a finished top
-level left undeclared, then `resolve_export_aliases` (its three arms in
-order: a kept function alias, the self-alias target, the alias chain), on the rows of the final block: the declarations
-the fold added are statements of it. The lowering returns the final
-statement list, the exported identifiers and the reserved names
-(`Lowered::coerced`).
-
-No arm compares initialisers, as `handle_exports` does not
-(`lam_coercion.ml:99-156`): a value that is a variable of the export's name is
-that variable, any other gets a binding of its own. Until 2026-12-24 an export
-took any binding with its name and an equal initialiser (`MovedReused`,
-`KeptReused`, `Reused`, `ReusableDeclared` below). Two reads of a mutable field
-are equal initialisers with different values, and the unit then exported the
-wrong one (`tests/tests/src/same_name_export_*.res`).
-
-**Cost**, asserted at 10,000 in `export.rs`: 2 steps per row and 8 per
-export for 10,000 exports of their own declarations (100,000 steps, no site
-read); 10,000 references to one moved alias are read once each, in at most 3
-steps per reference and 3 per row; rows and references are read again
-without a heap allocation once the tables have their capacity.
-
-**Read in the legacy code, not changed.** In
-`move_same_name_export_alias_to_export_tail` a binding whose initialiser
-resolves to a literal never moves: `blocked_by_literal_binding` (the kind is
-not `Alias`) and `blocked_by_literal_alias_preserved_in_block` (the kind is
-`Alias`) cover every kind. `blocked_by_direct_literal_reuse`,
-`blocked_by_literal_alias_without_materialized_root` and the literal arm of
-`later_toplevel_effect_allows_tail_move` are unreachable from it. The rows
-implement the reachable behaviour: a literal stays.
+earlier slot after later statements were pushed (`fill`, `hold_run`), so the
+statement of a reference and whether its position is safe are not known there.
+They are read from the site's node when the top level is complete.
 
 #### T5 design
 
@@ -2741,8 +2668,8 @@ branch's `PURE` flag is in the handle then). This corrects "T4c design",
   passes read that no text shows (purity, the kind of a declaration, the
   call information). Those surface in T4g to T4f, each of which compares
   its own decisions.
-- *`RESCRIPT_BACKEND=new` keeps today's meaning* (the legacy lowering) until
-  T4f: before that the builder's program is not the final program. This
+- *`RESCRIPT_BACKEND=new` is no value any more*: it printed the legacy
+  lowering's text, which was taken for the new lowering's. This
   corrects 11.8, step 4 and its end state ("`RESCRIPT_BACKEND=new` below
   the default"): that measurement belongs to T4f.
 
@@ -3074,10 +3001,9 @@ on the legacy side's program. Neither depends on the storage, so it runs
 unchanged after T4g and after T6s. Step 3 of 11.6 deletes both; that
 deletion is struck and moves to the slice that deletes the legacy pass.
 
-**`RESCRIPT_BACKEND=new`** keeps today's meaning through T6s. From T4f the
-lowering's program is the final program, and from T6s it is the builder's:
-the measurement "`new` below the default" and the switch of its meaning
-belong to the slice after T6t, not to this order.
+**`RESCRIPT_BACKEND=new`** is gone (it printed the legacy lowering's text);
+only `check` compares the new lowering. From T4f the lowering's program is
+the final program, and from T6s it is the builder's.
 
 **Cost of this order against the one of "The gate"** (flip first, then
 T4g to T4f against a moving point of the legacy side):
@@ -8177,6 +8103,12 @@ the literal, so they print the same text
 Until the lists were visited from the end, the backend in use mapped the dead
 copy of the function too, and could drop a declaration the live copy calls.
 
+A function whose one call is a tail call in its own body, or in others that are
+taken into it, is dead: nothing outside the group calls it. OCaml takes the
+function into itself there, which marks its declaration dead (`:262`), and the
+next pass removes it. Both lowerings mark it and take nothing
+(`a_group_that_only_calls_itself_goes`, `unused_recursive_functions.res`).
+
 One form differs in check mode, found with T4d: a
 record rest that is dead, in a function literal that is an argument of a spliced
 call. OCaml and the backend in use print a read of a variable that is declared
@@ -8187,30 +8119,34 @@ The cause is wider than that form: the pass does not map such an argument, so
 any declaration that is dead there stays in the tree for the passes that
 follow, and what it reads counts. The splice leaves none.
 
-*Owed before the flip:* a declaration without a use whose value has an effect.
-OCaml makes it a statement after the pass and does not map the value
-(`js_pass_flatten_and_mark_dead.ml:190`), so a read of a block stays a read in
-it, and the block stays declared. Both programs do the same, and the backend in
-use has OCaml's text:
+*What the pass leaves dead* (`Declaration::left`): a dead declaration that
+`Plan::decide` does not visit, in an argument of a spliced call or in the value
+of another dead declaration, and a function whose call stands above it or in
+itself. The next
+pass takes it out (`js_pass_flatten_and_mark_dead.ml:178-191`), and does two
+things otherwise. It keeps the location of the declaration. And it does not map
+the value of one with an effect, so in that value a read of a block stays a
+read, a block is not taken apart, and a sequence keeps its trivial side:
 
 ```rescript
-let g = (n, s: t) => {
-  let run = (k: unit => int) => { let x = later(k); let y = later(k); ext(x, y) }
-  switch n {
-  | 0 =>
-    run(() => {
-      let t = {x: s.a, y: later(1)}
-      let u = later(t.y)
-      ignore(u)
-      ext(t.y, t.x)
-    })
-  | _ => 0
-  }
+let g = (s: t) => {
+  let u = later(() => {
+    let t = {x: s.a, y: later(1)}
+    let w = later(t.y)
+    ignore(w)
+    ext(t.y, t.x)
+  })
+  ignore(u)
+  1
 }
 ```
 
-OCaml writes `later(t.y)` for `u`, and declares `t`; the lowering writes
-`later(t_y)` and no `t`. No unit of the corpora has it.
+Both write `later(t.y)` for `w` and keep `t`: `u` is visited and `w` is not.
+`project.rs` asks for a read and for a block whether it stands in such a value
+(`Plan::unmapped`), by the owners of the node, each passed once; O(1) in a unit
+without one. An assignment to an element in such a value counts for the other
+reads of it, which the pass does not see
+(`unused_values_in_callbacks.res`, `unused_value_source_map`).
 
 A dead function that reads a field of a record rest makes the backend in use
 name the field `__rest_field0` instead of `__unused0`. Only units made by the
@@ -8436,6 +8372,8 @@ itself has the same rule where it is built (`jm11_projection`, js_exp_make.ml:56
   every read of `t[0]` stays, before the assignment too ("forms where OCaml's
   program does not run", 8). `Projections::replace` goes over the references to
   `t` twice, first for the positions that are written.
+- *A read in a value the pass does not map stays*, and so does a block declared
+  there (T4g, "What the pass leaves dead").
 - *A replaced read can leave `undefined` as the value of a declaration*, which is
   written, `let q = undefined;`. The splice declares its parameters in the
   replay, after the rule, where the pass has declared them before
@@ -8613,7 +8551,10 @@ count is asked: 1.4.
    are taken apart. Each declaration gets its status (`project::status`).
 3. Liveness; the variables the removed rows declare are noted; the removed
    rows are released, and so is a body that was to be spliced into one of them.
-4. `names::settle`, the import list, the raw names, `names::replay`. The replay
+4. In a unit where a binding can print with the name of a global,
+   `names::qualify` decides which references are written `globalThis.name`
+   (T6v, decision 10).
+5. The import list, `names::settle`, the raw names, `names::replay`. The replay
    opens every list but the top-level one, and leaves the statuses there as
    step 2 wrote them.
 
@@ -8861,7 +8802,7 @@ and none needs the owner of an ordinary operand:
 | --- | --- | --- |
 | `project.rs`: `read_of`, `read_is_target` | the read around a reference | `above`, and the row and fact of the read |
 | `names.rs` `unprinted`, `project.rs` `in_tag`; only in a unit that preserves JSX | the member chain up to a JSX element | `above`, one step per member. Below a tag that is no plain chain, an item by a computed key, the element marks the chains in it as it is built |
-| `project.rs`: `replace_read` | to write in place of the read | an owner's id gives no access to a node: the replacement is kept by the id of the read, its counts and sites are done at once, and the replay, which takes every statement of the unit, descends into all expressions of a unit that has one |
+| `project.rs`: `replace_read` | to write in place of the read | an owner's id gives no access to a node: the replacement is kept by the id of the read, its counts and sites are done at once, and `Js::write_reads`, right after the projection, writes all of them in one pass over the statements in flight, only in a unit that has one |
 | `shake.rs`: `row_of_node` | the top-level statement a reference stands in | the walk below |
 
 *The shake reads forward.* A reference matters to it only when its variable is
@@ -8877,7 +8818,12 @@ once, over `JsStmt::references_in`. `Js::id_bound` stays: it sizes the table of 
 marks, on the builder by the length of its entries. `Js::owner` and `kind_of` go
 once the export fold is gone and `unprinted` and `in_tag` ask for what is `above`.
 
-*Who keeps `above` right* (to build in cut 2). A constructor that consumes an operand writes the
+*Not in the replay*, as this decision first said: the shake runs before it and asks
+for the purity of a declaration and for the references in it, which must be those
+of the replacement. On rows, where a read is replaced at once, `Js::write_reads`
+does nothing.
+
+*Who keeps `above` right* (built). A constructor that consumes an operand writes the
 operand's `above` or finds it zero, and whoever takes a node out of its parent
 clears it. That holds where a rule moves a node without `unpack` too: the recipes of
 `rules_logic.rs` that move parts of a tree, `under_not` and the negation in place,
@@ -8991,7 +8937,8 @@ were drafted; each is a fact the row's constructor has.
   counts of the lowering need (`Bir::register_kind`): a reference to an imported
   module, a `Some(value)` that prints as a call, and the variable of a range loop,
   which the loop reads and writes. `Scope::released` and its like then serve both
-  implementations: they take ids, no rows.
+  implementations: they take ids, no rows. A name the unit does not bind is told
+  neither by a release nor by a copy: nothing counts it.
 - The payload of a `Qualified` is the index of a row `(import, member)` of the
   builder, 8 bytes per such reference, as a float's is of its spelling:
   `Js::qualified_of` gives the member, and `fact` holds the site.
@@ -9005,7 +8952,7 @@ were drafted; each is a fact the row's constructor has.
 *Rejected.* The member in `fact` and the site found by a search: a site is asked
 for once per reference.
 
-**Decision 9: a substitution writes the purity again** (to build in cut 2). `x / d`,
+**Decision 9: a substitution writes the purity again** (built). `x / d`,
 `x % d` and `x ** d` are impure until the right side is a literal that cannot
 throw, and the splice can put that literal there: in `let f = (x, d) => { let u = x /
 d; return g(x); }; return f(a, 2)`, `u` leaves in OCaml. The rule decides too early
@@ -9021,6 +8968,26 @@ Tests: the program above, on both implementations and against OCaml; the same wi
 `0`, which stays; 10,000 divisors under one node, counted.
 *Rejected.* No reader afterwards: there are two. The purity asked of the tree by
 these readers: a walk per declaration.
+
+**Decision 10: which globals are qualified is decided before the free lists are
+made** (built; it corrects T6r's decision 10 and T4c (f), which take the
+decision in the walk that names). OCaml qualifies in a pass before it names
+(`js_pass_external_shadow.ml`), so `globalThis.location` reserves `globalThis`
+and no longer `location`, and the local that shadows the global keeps its name:
+
+    let run = () => {
+      let location = p => later(() => globalThis.location.TAG + p);
+      ...
+
+The one walk named that local `location$1`: the reference stood in the free
+lists and among the raw names. Check mode did not see it, because it compared
+the names before it wrote the qualified references. Now a unit in which a
+binding can print with a global's name (`Globals::active`) is walked by
+`names::qualify` first, with the walk of the replay and without a name; a
+reference that is qualified reads a variable `globalThis` from then on
+(`Scope::reads_global_this`). Then the lists are settled and the names given.
+No other unit is walked twice. Check mode writes the qualified references and
+then compares the names.
 
 **Measurement (step 4).** Instructions of the lowering alone, both
 implementations over the same units of the runtime and `tests/tests`, one thread,
@@ -9306,7 +9273,7 @@ reads a variable that is declared nowhere, or it is another program than the
 source. The new side writes the program that was meant, so the comparison at the
 flip differs in 2 and 12; the printer in use writes the others as the new side
 does. A difference that is
-not in this list, nor in the next one, nor owed in T4g, is a defect. No unit of the corpora has one. The text of OCaml was made with the OCaml
+not in this list, nor in the next one, nor said in T4g, is a defect. No unit of the corpora has one. The text of OCaml was made with the OCaml
 compiler from the source shown; `ext` and `later` are externals.
 
 1. *A function called above its declaration* (T4g, "What differs from the
@@ -9641,7 +9608,7 @@ without a decision of its own; a difference that is in neither list is a defect.
 
 In 8 to 11 OCaml's program computes another value than the source, but for the
 `int` of 10. The new side and the compiler in use agree, and compute the source's
-but for the inline records of 8
+but for the two cases at the end of 8
 (`where_ocaml_computes_another_value_the_source_s_is_kept`).
 
 8. *A field of a record that was coerced to a type with its fields in another
@@ -9662,17 +9629,23 @@ but for the inline records of 8
    let f = (x, y) => { let r: t = {a: x, b: y}; (r :> u).b }
    ```
 
-   *Still wrong, as in OCaml:* the inline record of a constructor, below, which
-   returns `x`. It goes by position, because a read does not say which
-   constructor its arm is for: in an arm for another constructor, which never
-   runs, OCaml's text has the element at the position. The repair is to let the
-   read carry that constructor.
+   The inline record of a constructor needs one thing more. A `switch` that is
+   not decided has arms for other constructors, whose fields can have the same
+   names at other positions, and OCaml's text shows the element at the position
+   there. So a read says which constructor its arm is for
+   (`lam_compat::ArmConstructor`): it goes by name in a literal of that
+   constructor and by position in any other, where it does not run.
 
    ```rescript
    type v = A({a: int, b: int}) | C(int)
    type w = A({b: int, a: int}) | C(int)
    let g = (x, y) => { let r: v = A({a: x, b: y}); switch (r :> w) { | A({b}) => b | C(n) => n } }
    ```
+
+   *Still wrong, as in OCaml:* two arms that OCaml prints as one, `| A({b}) => b
+   | B({b}) => b` with `b` at one position in `w`, when `v` has it elsewhere in
+   `B`: the one arm that is left says `A`. And a read through an `%identity`
+   cast to a type that gives the constructor another name.
 9. *A sum of floats whose integer literals overflow.* OCaml adds the literals as
    `int32` (`js_exp_make.ml:1598-1618`): -2147483648 for the first, `x +
    -2147483648` for the second. Ours adds only what does not overflow, and writes

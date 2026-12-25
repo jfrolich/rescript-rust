@@ -368,7 +368,7 @@ pub(super) fn property<'a>(
 
 /// The `node_id` of the property of an optional field that is written: a
 /// property has no row, and this is no row's index. It is what
-/// `Builder::substitute` knows such a field by; whoever makes the property
+/// `Builder::substitute_parameters` knows such a field by; whoever makes the property
 /// again writes it again.
 const OPTIONAL: NodeId = NodeId::from_usize(u32::MAX as usize - 1);
 
@@ -600,7 +600,7 @@ impl<'a> Builder<'a> {
         assert_eq!(count, keys.len(), "one operand per key of the object");
         let mut properties = ArenaVec::with_capacity_in(count, &self.ast);
         let mut facts = Facts::NONE;
-        let mut kept = PURITY | flag::DELAY_SAFE;
+        let (mut kept, mut runs) = (PURITY | flag::DELAY_SAFE, false);
         for (operand, key) in self.operands.drain(start..).zip(keys) {
             facts.add(operand.row);
             assert!(operand.row.kind != Kind::Spread, "{MISPLACED_SPREAD}");
@@ -608,6 +608,7 @@ impl<'a> Builder<'a> {
                 Key::Name(name) => property_key(text(name), &self.ast),
                 Key::Symbol => symbol_key(&self.ast),
                 Key::Spread | Key::RecordSpread => {
+                    runs |= key == Key::Spread;
                     kept &= if key == Key::Spread { 0 } else { PURITY };
                     let entry = spread(operand.expr, &self.ast);
                     properties.push(ObjectPropertyKind::SpreadProperty(entry));
@@ -624,7 +625,7 @@ impl<'a> Builder<'a> {
             Row {
                 flags,
                 kind: Kind::Object,
-                aux: 0,
+                aux: u8::from(runs),
                 payload: info,
             },
         )
@@ -765,7 +766,7 @@ impl<'a> Builder<'a> {
     }
 
     /// Take the optional fields that have become `undefined` out of a block
-    /// literal that is in the tree (`Builder::substitute` put them there):
+    /// literal that is in the tree (`Builder::substitute_parameters` put them there):
     /// the block gets the form and the row [`Builder::block_literal`] would
     /// have given it, with a shape and a run of its own. One step per operand
     /// left out, those that were included, and one read per property.

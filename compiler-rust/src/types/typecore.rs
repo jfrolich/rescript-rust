@@ -45,6 +45,7 @@ use crate::types::typedtree::{
     TExprIdx, TExprList, TPatIdx, TypedArena, TypedSignatureItem, TypedSignatureItemDesc,
     ValueBinding,
 };
+use crate::types::typemod::PathNames;
 use crate::types::{
     Env, Path, RowField, TypeArg, TypeContext, TypeDesc, TypeError, TypeExprRef, TypeExprRefMap,
     UnifyState, ValueDescription,
@@ -1439,6 +1440,17 @@ struct DelayedAbsentCheck {
     seq: u64,
 }
 
+/// `check_application_result env exp` (typecore.ml:2281-2286), delayed for the
+/// argument of `ignore` when its type is still a variable (4504-4506).
+struct DelayedIgnoredCheck {
+    env: Env,
+    loc: LocIdx,
+    ty: TypeExprRef,
+    /// `Warnings.backup ()` at registration.
+    warning_config: WarningConfig,
+    seq: u64,
+}
+
 /// The `Delayed_checks.add_delayed_check` closure `Env.open_signature`
 /// registers for a warning-tracked open (env.ml:1843-1846).
 struct DelayedOpenCheck {
@@ -1487,6 +1499,7 @@ pub struct TypeCheckContext<'a> {
     /// Unused-case checks run when delayed checks are flushed.
     delayed_unused_checks: Vec<DelayedUnusedCheck>,
     delayed_absent_checks: Vec<DelayedAbsentCheck>,
+    delayed_ignored_checks: Vec<DelayedIgnoredCheck>,
     /// Delayed checks whose outcome Rust computes after the fact, keyed by
     /// their `Delayed_checks.add_delayed_check` registration order.
     delayed_warnings: Vec<((u64, u32), TypeCoreWarning)>,
@@ -1696,6 +1709,7 @@ impl<'a> TypeCheckContext<'a> {
             let_value_checks: Vec::new(),
             delayed_unused_checks: Vec::new(),
             delayed_absent_checks: Vec::new(),
+            delayed_ignored_checks: Vec::new(),
             delayed_warnings: Vec::new(),
             delayed_check_seq: 0,
             delayed_open_checks: Vec::new(),
@@ -2274,6 +2288,17 @@ impl<'a> TypeCheckContext<'a> {
                         is_error,
                     },
                 ));
+            }
+        }
+        for check in std::mem::take(&mut self.delayed_ignored_checks) {
+            // Every check runs after the whole unit is typed, so the type is
+            // the same one whichever check runs first.
+            let head = crate::types::ctype::expand_head(self.type_ctx, &check.env, check.ty);
+            if matches!(&*self.type_ctx.borrow_desc(head), TypeDesc::Tarrow { .. }) {
+                let warning = Warning::PartialApplication;
+                let is_error = check.warning_config.is_error(&warning);
+                self.delayed_warnings
+                    .push(((check.seq, 0), TypeCoreWarning { loc: check.loc, warning, is_error }));
             }
         }
         let mut usage = std::mem::take(&mut self.value_usage_checks)
@@ -5501,12 +5526,37 @@ fn unify_pattern_types(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The heads [`unify_head_only`] built.
+    pub(crate) static HEADS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The equations and environments [`pattern_env`] read.
+    pub(crate) static EQUATIONS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// `unify_head_only` (typecore.ml:1285-1292): the expected type of a GADT
 /// constructor is the constructor's type, whatever the arguments. The
 /// unification that adds equations would make an abstract type equal to it.
 ///
-/// Cost: a type node and a variable per parameter, and the unification of two
-/// types whose heads agree.
+/// Nothing is built for an expected type that has the constructor's head
+/// already and is not above the current level, as long as no type is cyclic.
+/// Unified with new variables as arguments it would keep its shape, and what
+/// else a unification does is nothing there:
+/// - `occur` (ctype.ml:2217) fails for an argument that holds itself: a pattern
+///   before this one can have made one
+///   ([`TypeContext::may_have_cyclic_types`](crate::types::context::TypeContext::may_have_cyclic_types)).
+///   A new variable is in no other.
+/// - `update_level` (ctype.ml:2284-2285, 631-639) lowers what is above the
+///   level of the other side. The new head and its variables are at the current
+///   one, and an argument is never above the type that has it.
+/// - `enforce_constraints` (typecore.ml:1290) gives the new variables the
+///   structure of the declaration's constraints. The expected type got it when
+///   it was made (typetexp.ml:386-389), and so did the constructor's result,
+///   which is unified with it next (typecore.ml:1596-1598).
+///
+/// Cost: two node reads. For another expected type (a variable, an
+/// abbreviation, an abstract or local type) a type node and a variable per
+/// parameter, and a unification.
 fn unify_head_only(
     tctx: &mut TypeCheckContext<'_>,
     env: &Env,
@@ -5518,6 +5568,15 @@ fn unify_head_only(
     let TypeDesc::Tconstr { path, args, .. } = *ctx.get_desc(ctx.repr(cstr.cstr_res)) else {
         unreachable!("the result of a constructor is a type constructor");
     };
+    let expected = ctx.repr(expected_ty);
+    if !ctx.may_have_cyclic_types()
+        && ctx.get_level(expected) <= ctx.current_level()
+        && matches!(&*ctx.borrow_desc(expected), TypeDesc::Tconstr { path: head, .. } if head.same(&path))
+    {
+        return Ok(());
+    }
+    #[cfg(test)]
+    HEADS_BUILT.set(HEADS_BUILT.get() + 1);
     let args = ctx.type_list(args).iter().map(|_| ctx.new_var(None)).collect();
     let head = ctx.new_constr(path, args);
     let pattern_env = tctx.unify_state.env().unwrap_or(env);
@@ -5532,12 +5591,16 @@ fn unify_head_only(
 fn add_missing_local_constraints(env: &mut Env, from: &Env) -> bool {
     let missing: Vec<_> = from
         .iter_local_constraints()
-        .filter(|(path, _)| env.find_local_constraint(path).is_none())
+        .filter(|(path, _)| {
+            #[cfg(test)]
+            EQUATIONS_READ.set(EQUATIONS_READ.get() + 1);
+            env.find_local_constraint(path).is_none()
+        })
         .map(|(path, decl)| (*path, decl.clone()))
         .collect();
     let added = !missing.is_empty();
     for (path, decl) in missing {
-        env.add_local_constraint(path, decl);
+        env.add_shared_constraint(path, decl);
     }
     added
 }
@@ -5546,12 +5609,19 @@ fn add_missing_local_constraints(env: &mut Env, from: &Env) -> bool {
 /// equations `unify_pat_types_gadt` has added so far. OCaml types a pattern
 /// through one `env ref` (typecore.ml:1248-1720); Rust passes the outer `env`
 /// down and keeps those equations in the unify state's env.
-/// `None` when `env` has them all: without equations that is one comparison,
-/// with them one lookup an equation.
+/// `None` when `env` has them all. O(1) for the equations of the pattern
+/// around this one, which the unify state added to `env` or before it: that environment is
+/// the answer. For a unify state that comes from another environment, one
+/// lookup an equation.
 fn pattern_env(tctx: &TypeCheckContext<'_>, env: &Env) -> Option<Env> {
     let unify_env = tctx.unify_state.env()?;
     if unify_env.id() == env.id() || !unify_env.has_local_constraints() {
         return None;
+    }
+    if unify_env.only_adds_constraints_to(env) {
+        #[cfg(test)]
+        EQUATIONS_READ.set(EQUATIONS_READ.get() + 1);
+        return Some(unify_env.clone());
     }
     let mut refined = env.clone();
     add_missing_local_constraints(&mut refined, unify_env).then_some(refined)
@@ -10634,6 +10704,8 @@ fn type_application_parts(
         ExpressionDesc::Texp_ident(_, _, desc)
             if matches!(&desc.val_kind, crate::types::ValueKind::ValPrim(prim) if prim.prim_name == "%ignore")
     );
+    // `is_ignore` with one unlabeled argument (typecore.ml:2493-2501, 4496).
+    let ignores_one = is_ignore_fn && function_arity == 1 && matches!(args, [(ArgLabel::Nolabel, _)]);
     let mut remaining_args: smallvec::SmallVec<[usize; 8]> = (0..args.len()).collect();
     let mut argument_thunks: smallvec::SmallVec<[ApplyArgThunk<'_>; 6]> = smallvec::SmallVec::new();
     let mut omitted: smallvec::SmallVec<[OmittedArrow; 2]> = smallvec::SmallVec::new();
@@ -10825,6 +10897,9 @@ fn type_application_parts(
                         unify_ty,
                         Some(context),
                     )?;
+                }
+                if ignores_one {
+                    check_ignored_argument(tctx, env, &typed_arg, total_app);
                 }
                 let typed_arg = if enforce_optional {
                     let wrapped_loc = typed_arg.exp_loc;
@@ -11080,6 +11155,35 @@ fn report_unused_match_cases(
 fn delay_absent_check(tctx: &mut TypeCheckContext<'_>, env: Option<&Env>, patterns: impl Iterator<Item = TPatIdx>) {
     let seq = tctx.next_delayed_check_seq();
     tctx.delayed_absent_checks.push(DelayedAbsentCheck { patterns: patterns.collect(), env: env.cloned(), seq });
+}
+
+/// The argument of `ignore` is a function: warning 5 for a partial call of
+/// `ignore`, and for any call whose argument gets its type only later
+/// (typecore.ml:4500-4507). `ignore(f)` with `f` known to be a function is
+/// silent, as in OCaml. Cost: one `expand_head`.
+fn check_ignored_argument(tctx: &mut TypeCheckContext<'_>, env: &Env, argument: &Expression, total: bool) {
+    if !tctx.warning_config.is_active(&Warning::PartialApplication) {
+        return;
+    }
+    let ctx = tctx.type_ctx;
+    let head = crate::types::ctype::expand_head(ctx, env, argument.exp_type);
+    let (function, variable) = match &*ctx.borrow_desc(head) {
+        TypeDesc::Tarrow { .. } => (true, false),
+        TypeDesc::Tvar(..) => (false, true),
+        _ => (false, false),
+    };
+    if function && !total {
+        tctx.report_warning(argument.exp_loc, Warning::PartialApplication);
+    } else if variable {
+        let seq = tctx.next_delayed_check_seq();
+        tctx.delayed_ignored_checks.push(DelayedIgnoredCheck {
+            env: env.clone(),
+            loc: argument.exp_loc,
+            ty: argument.exp_type,
+            warning_config: tctx.warning_config.clone(),
+            seq,
+        });
+    }
 }
 
 /// [`report_unused_match_cases`] for a single unguarded pattern, such as a
@@ -18662,7 +18766,7 @@ fn type_pack(
         None => {
             let temp_id = ctx.create_ident("%M");
             let mut package_env = env.clone();
-            package_env.add_module(
+            package_env.add_module_arg(
                 temp_id,
                 crate::types::decl::ModuleDeclaration {
                     md_type: typed_module.mod_type.clone(),
@@ -21317,7 +21421,7 @@ pub fn type_binding<'a>(
     Ok((typed_bindings, new_env))
 }
 
-fn clone_copy_lookup_path(path: &Path) -> Path {
+fn clone_copy_lookup_path(path: &Path, _: PathNames) -> Path {
     *path
 }
 
@@ -21332,8 +21436,9 @@ pub(crate) fn copy_alias_target(path: &std::sync::Arc<Path>) -> std::sync::Arc<P
 }
 
 /// `Subst.type_expr` with a type/module path map: copies the graph keeping
-/// generic levels and physical sharing, rewriting paths through `map_path`.
-pub(crate) fn copy_type_expr_mapping_paths<TP: Fn(&Path) -> Path>(
+/// generic levels and physical sharing, rewriting paths through `map_path`,
+/// which is told what a path names.
+pub(crate) fn copy_type_expr_mapping_paths<TP: Fn(&Path, PathNames) -> Path>(
     ctx: &TypeContext,
     ty: TypeExprRef,
     cache: &mut TypeExprRefMap<TypeExprRef>,
@@ -21354,7 +21459,7 @@ fn copy_lookup_type_expr_with_paths<TP>(
     type_path: &TP,
 ) -> TypeExprRef
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathNames) -> Path,
 {
     use crate::types::type_expr::{MutabilityRef, RowDesc, RowField};
 
@@ -21454,7 +21559,7 @@ where
 
                 ..
             } => {
-                let new_path = type_path(path);
+                let new_path = type_path(path, PathNames::Type);
                 CopyTypeExprPlan::Tconstr {
                     path: new_path,
                     args: *args,
@@ -21514,7 +21619,7 @@ where
                 vars: *vars,
             },
             TypeDesc::Tpackage { path, lids, args } => CopyTypeExprPlan::Tpackage {
-                path: type_path(path),
+                path: type_path(path, PathNames::ModuleType),
                 lids: ctx.package_lids(*lids).to_vec(),
                 args: *args,
             },
@@ -21637,7 +21742,7 @@ where
                     // `Tconstr` path (compiler/ml/subst.ml:226-231).
                     row_name: row_name.as_ref().map(|(path, args)| {
                         (
-                            type_path(path),
+                            type_path(path, PathNames::Type),
                             args.iter()
                                 .map(|t| {
                                     copy_lookup_type_expr_with_paths(ctx, *t, cache, type_path)
@@ -21695,7 +21800,7 @@ fn copy_lookup_constructor_args_with_paths<TP>(
     type_path: &TP,
 ) -> crate::types::decl::ConstructorArguments
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathNames) -> Path,
 {
     match args {
         crate::types::decl::ConstructorArguments::CstrTuple(items) => {
@@ -21745,7 +21850,7 @@ fn copy_lookup_type_kind_with_paths<TP>(
     type_path: &TP,
 ) -> crate::types::decl::TypeKind
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathNames) -> Path,
 {
     match kind {
         crate::types::decl::TypeKind::TypeAbstract => crate::types::decl::TypeKind::TypeAbstract,
@@ -21813,7 +21918,7 @@ fn copy_lookup_type_inlined_with_paths<TP>(
     type_path: &TP,
 ) -> crate::types::decl::TypeInlinedType
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathNames) -> Path,
 {
     match inlined {
         crate::types::decl::TypeInlinedType::Record { type_name, labels } => {
@@ -21856,7 +21961,7 @@ fn copy_lookup_type_decl_with_paths<TP>(
     type_path: &TP,
 ) -> crate::types::decl::TypeDeclaration
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathNames) -> Path,
 {
     crate::types::decl::TypeDeclaration {
         type_params: decl
@@ -21882,7 +21987,10 @@ where
             .iter()
             .map(|inlined| copy_lookup_type_inlined_with_paths(inlined, ctx, cache, type_path))
             .collect(),
-        type_path: decl.type_path.as_ref().map(type_path),
+        type_path: decl
+            .type_path
+            .as_ref()
+            .map(|path| type_path(path, PathNames::Type)),
     }
 }
 
@@ -21914,14 +22022,17 @@ fn copy_lookup_value_description_with_paths<TP>(
     type_path: &TP,
 ) -> crate::types::decl::ValueDescription
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathNames) -> Path,
 {
     crate::types::decl::ValueDescription {
         val_type: copy_lookup_type_expr_with_paths(ctx, desc.val_type, cache, type_path),
         val_kind: desc.val_kind.clone(),
         val_loc: desc.val_loc,
         val_attributes: desc.val_attributes.clone(),
-        val_path: desc.val_path.as_ref().map(type_path),
+        val_path: desc
+            .val_path
+            .as_ref()
+            .map(|path| type_path(path, PathNames::Type)),
     }
 }
 
@@ -21947,10 +22058,10 @@ fn copy_lookup_extension_constructor_with_paths<TP>(
     type_path: &TP,
 ) -> crate::types::decl::ExtensionConstructor
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathNames) -> Path,
 {
     crate::types::decl::ExtensionConstructor {
-        ext_type_path: type_path(&ext.ext_type_path),
+        ext_type_path: type_path(&ext.ext_type_path, PathNames::Type),
         ext_type_params: ext
             .ext_type_params
             .iter()
@@ -21982,12 +22093,12 @@ fn copy_lookup_module_type_with_paths<TP, MP>(
     module_path: &MP,
 ) -> crate::types::decl::ModuleType
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathNames) -> Path,
     MP: Fn(&std::sync::Arc<Path>) -> std::sync::Arc<Path>,
 {
     match module_type {
         crate::types::decl::ModuleType::MtyIdent(path) => {
-            crate::types::decl::ModuleType::MtyIdent(type_path(path))
+            crate::types::decl::ModuleType::MtyIdent(type_path(path, PathNames::ModuleType))
         }
         crate::types::decl::ModuleType::MtyAlias(alias, path) => {
             crate::types::decl::ModuleType::MtyAlias(*alias, module_path(path))
@@ -22053,7 +22164,7 @@ fn copy_lookup_signature_with_paths<TP, MP>(
     module_path: &MP,
 ) -> crate::types::decl::Signature
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathNames) -> Path,
     MP: Fn(&std::sync::Arc<Path>) -> std::sync::Arc<Path>,
 {
     copy_lookup_signature_with_paths_and_idents(
@@ -22075,7 +22186,7 @@ fn copy_lookup_signature_with_paths_and_idents<TP, MP, I>(
     mut new_idents: Option<I>,
 ) -> crate::types::decl::Signature
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathNames) -> Path,
     MP: Fn(&std::sync::Arc<Path>) -> std::sync::Arc<Path>,
     I: Iterator<Item = Option<Ident>>,
 {
@@ -22351,7 +22462,7 @@ pub(crate) fn copy_lookup_signature_for_subst_with_paths<TP, MP>(
     module_path: &MP,
 ) -> crate::types::decl::Signature
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathNames) -> Path,
     MP: Fn(&std::sync::Arc<Path>) -> std::sync::Arc<Path>,
 {
     if ctx.counts_this_call() {
@@ -22381,7 +22492,7 @@ pub(crate) fn copy_lookup_signature_for_subst_with_paths_and_idents<TP, MP>(
     new_idents: Vec<Option<Ident>>,
 ) -> crate::types::decl::Signature
 where
-    TP: Fn(&Path) -> Path,
+    TP: Fn(&Path, PathNames) -> Path,
     MP: Fn(&std::sync::Arc<Path>) -> std::sync::Arc<Path>,
 {
     if ctx.counts_this_call() {
@@ -22704,20 +22815,20 @@ impl Env {
                 let mod_name = arena.get_string(*mod_idx);
                 // First try local environment
                 if let Ok((access_path_hint, md)) = self.find_module_with_path(mod_name) {
-                    let (module_cache_key, scope) = path_cache_key(&access_path_hint)
-                        .map(|key| {
-                            (
-                                format!("module::access::{}::subst{}", key, apply_subst as u8),
-                                (access_path_hint.head_opt()).and_then(|id| self.module_binding(id)),
-                            )
-                        })
-                        .unwrap_or_else(|| {
-                            (
-                                format!("module::lident::{}::subst{}", mod_name, apply_subst as u8),
-                                None,
-                            )
-                        });
-                    if let Some(cached) = ctx.find_resolved_module_sig(&module_cache_key, scope) {
+                    // As `module_components_cache_key`: a head that is no unit
+                    // and names no module here has nothing to be kept under.
+                    let cache_key = match access_path_hint.head_opt() {
+                        Some(id) if id.is_persistent() || id.stamp() == 0 => Some(None),
+                        Some(id) => self.module_binding(id).map(Some),
+                        None => None,
+                    }
+                    .and_then(|head| {
+                        let key = path_cache_key(&access_path_hint)?;
+                        Some((format!("module::access::{key}::subst{}", apply_subst as u8), head))
+                    });
+                    if let Some((key, head)) = &cache_key
+                        && let Some(cached) = ctx.find_resolved_module_sig(key, *head)
+                    {
                         return Some(cached);
                     }
                     if apply_subst {
@@ -22728,12 +22839,14 @@ impl Env {
                                 pers_env,
                                 ctx,
                             )?;
-                        ctx.register_resolved_module_sig(
-                            &module_cache_key,
-                            scope,
-                            resolved_path,
-                            resolved_sig.clone(),
-                        );
+                        if let Some((key, head)) = &cache_key {
+                            ctx.register_resolved_module_sig(
+                                key,
+                                *head,
+                                resolved_path,
+                                resolved_sig.clone(),
+                            );
+                        }
                         return Some((resolved_path, resolved_sig));
                     }
                     // Raw lookup: keep the declaration's signature as-is.
@@ -22745,12 +22858,9 @@ impl Env {
                     ) {
                         let path = access_path_hint;
                         let sig = Arc::new(sig);
-                        ctx.register_resolved_module_sig(
-                            &module_cache_key,
-                            scope,
-                            path,
-                            sig.clone(),
-                        );
+                        if let Some((key, head)) = &cache_key {
+                            ctx.register_resolved_module_sig(key, *head, path, sig.clone());
+                        }
                         return Some((path, sig));
                     }
                 }
@@ -23355,8 +23465,8 @@ fn extract_type_path_from_expected_with_persistent_env(
 /// row (`Env.find_type_expansion`, env.ml:944-956), and no manifest. `None`
 /// too for a strengthened manifest, which is the type itself.
 ///
-/// O(1) for a manifest without arguments; else an expansion, which the type
-/// memorizes.
+/// O(1) for a manifest without arguments, unless instances are traced; else an
+/// expansion, which the type memorizes.
 fn expand_abstract_once(
     ctx: &crate::types::context::TypeContext,
     env: &Env,
@@ -23369,7 +23479,10 @@ fn expand_abstract_once(
     {
         return None;
     }
-    if let TypeDesc::Tconstr { args, .. } = &*ctx.borrow_desc(manifest)
+    // An expansion of an equation can be refused, as an ambiguous instance
+    // (ctype.ml:1215-1227).
+    if !ctx.trace_gadt_instances()
+        && let TypeDesc::Tconstr { args, .. } = &*ctx.borrow_desc(manifest)
         && args.is_empty()
     {
         return Some(manifest);
@@ -29257,9 +29370,6 @@ fn partial_pred(
     let old_labels = std::mem::take(&mut tctx.generated_pattern_labels);
     let old_rests = std::mem::take(&mut tctx.generated_pattern_rests);
     let parsed = conv_counter_example(tctx, u, loc);
-    // Everything below is backtracked, so the module's unified pairs need not
-    // be copied into the snapshots.
-    let unified_pairs = tctx.unify_state.take_unified_pairs();
     let diagnostic_len = tctx.diagnostics.len();
     // `let env = ref env` (typecore.ml:1789): GADT equations added while
     // typing the counter-example go to a fresh env, not one left behind by
@@ -29300,7 +29410,6 @@ fn partial_pred(
             tctx.unify_state.take_env();
         }
     }
-    tctx.unify_state.put_back_unified_pairs(unified_pairs);
     tctx.generated_pattern_constructors = old_constructors;
     tctx.generated_pattern_labels = old_labels;
     tctx.generated_pattern_rests = old_rests;
@@ -30343,7 +30452,7 @@ mod tests {
             row_fixed: false,
             row_name: Some((local, Vec::new())),
         });
-        let map = |p: &Path| {
+        let map = |p: &Path, _: PathNames| {
             if p.same(&local) { rerooted } else { *p }
         };
         let copied = copy_type_expr_mapping_paths(&ctx, ty, &mut TypeExprRefMap::new(), &map);

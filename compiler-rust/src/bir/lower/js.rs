@@ -47,6 +47,7 @@ use crate::js_ir::BinOp;
 use crate::js_ir::arena::FieldPos;
 use crate::js_ir::op::LengthObject;
 use crate::lambda::LamLoc;
+use crate::lambda::lam_compat::FieldRef;
 
 /// The lowering's pools and variables.
 pub type Pools = Bir;
@@ -199,7 +200,7 @@ pub trait Js {
     /// a pair in `Pmakedict` becomes a property key.)
     fn str_of(&self, a: &Pools, r: Self::Ref<'_>) -> Option<StrId>;
 
-    // ---- Reading by id (T6q: `export.rs` climbs from a site) ----
+    // ---- Reading by id (T6q) ----
 
     /// The id of the node that `id` is an operand of, or of the statement
     /// that holds it; `None` for a node nothing holds. `id` is an
@@ -208,10 +209,6 @@ pub trait Js {
     fn owner(&self, a: &Pools, id: u32) -> Option<u32>;
     /// The kind of the node `id`, an expression's or a statement's. O(1).
     fn kind_of(&self, a: &Pools, id: u32) -> Kind;
-    /// Whether the node `id` is what its owner calls: the callee of a
-    /// call, of a `new` or of a flat call, or the tag of a tagged
-    /// template. O(1): one read of the owner, no scan of its operands.
-    fn is_callee(&self, a: &Pools, id: u32) -> bool;
     /// When the node `id` is the runtime callee or the tag of a JSX element
     /// (its first or its second operand): which of the two, and the
     /// element's information. `None` for any other node, an operand of a
@@ -253,15 +250,8 @@ pub trait Js {
     /// capacity. (js_pass_flatten_and_mark_dead.ml:270-317; `project.rs`.)
     fn replace_read(&mut self, a: &mut Pools, reference: u32, with: Replacement);
     /// One above the largest id a node of the unit has now: the size of a
-    /// table indexed by id. O(1). (T6q: `export.rs::row_of`.)
+    /// table indexed by id. O(1). (T6q: `project.rs`.)
     fn id_bound(&self, a: &Pools) -> u32;
-    /// B:237 `ocaml_eq_expression`: whether two expressions are equal as
-    /// the rules of J compare them. Deliberately partial: a kind it does
-    /// not know is unequal to itself. One step per pair of nodes it
-    /// inspects, the mismatching pair included, added to `steps`; bounded
-    /// by the smaller of the two trees; stops at the first mismatch.
-    /// (T6q: `export.rs::equivalent_later`.)
-    fn equal(&self, a: &Pools, left: Self::Ref<'_>, right: Self::Ref<'_>, steps: &mut usize) -> bool;
 
     // ---- Leaves (plain; O(1) unless said) ----
     //
@@ -435,8 +425,7 @@ pub trait Js {
     /// which counts nothing. Allocates nothing once the implementation's
     /// work stack has the chain's depth. Panics when the leaf has an
     /// operand. (THREE_TREES 11.4, "T6x-e and T6x-f: the fold reads where
-    /// its rows are", decision 2: `jsx.rs::duplicate_jsx_key` and
-    /// `export.rs::copy_replacement`.)
+    /// its rows are", decision 2: `jsx.rs::duplicate_jsx_key`.)
     fn copy_members(&mut self, a: &mut Pools, r: Self::Ref<'_>, made: impl FnMut(u32)) -> Self::E;
     /// Every reference and every function literal at or below `e`, each
     /// given to `visit` once with the implementation, to read by key
@@ -538,10 +527,9 @@ pub trait Js {
     fn typeof_(&mut self, a: &mut Pools, value: Self::E) -> Self::E;
     /// J-M10 `int_bnot`.
     fn bnot(&mut self, a: &mut Pools, value: Self::E) -> Self::E;
-    /// J-M11: the field `field`, a record's, at position `index` of the type
-    /// of the read, of a strictly pure
+    /// J-M11: the field `field` of the type of the read, of a strictly pure
     /// literal; `Err` gives the value back when the rule does not apply.
-    fn project(&mut self, a: &mut Pools, value: Self::E, field: Option<&str>, index: i32) -> Result<Self::E, Self::E>;
+    fn project(&mut self, a: &mut Pools, value: Self::E, field: FieldRef<'_>) -> Result<Self::E, Self::E>;
     /// J-M11 `poly_var_tag_access`, or `poly_var_value_access` with
     /// `payload`.
     fn poly_var(&mut self, a: &mut Pools, value: Self::E, payload: bool) -> Self::E;

@@ -21,11 +21,8 @@ pub enum Declined {
     /// The value of a polymorphic field that would be typed again too often
     /// (`walk::record::Repeats`).
     RepeatedField,
-    /// A label, at a parameter or in a call, and a partial application. (R5b-3)
-    Labels,
     /// JSX, and a component. (R5b-3)
     Jsx,
-    /// A match whose cases must be checked. (R5b-4)
     /// A polymorphic variant, built or matched. (R6b)
     VariantExpression,
     /// An object, a member of one read or written. (R6b)
@@ -235,6 +232,9 @@ mod member_oracle;
 mod member_tests;
 #[cfg(test)]
 mod driver_tests;
+// The bridge from a checked unit to today's lowering. (R5c)
+#[cfg(test)]
+mod r5c_tests;
 #[cfg(test)]
 mod partial_tests;
 #[cfg(test)]

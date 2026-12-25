@@ -9,7 +9,9 @@
 //! The props object and the array of children have no row. They hold operands,
 //! and [`each_part`] looks through them.
 use super::raw::Eats;
-use super::builder::{Builder, INHERITED, J, Kind, MISPLACED_SPREAD, Mark, Row, flag};
+use super::entry::Place;
+use super::builder::{Builder, INHERITED, J, Kind, MISPLACED_SPREAD, Mark, Row, flag, recycle};
+use super::builder_copy::Node;
 use super::builder_shape::{self as shape, Key, argument_value, element_value, is_row, property_key, property_value, symbol_key};
 use crate::js_ir::printer;
 use oxc_allocator::{Box as ArenaBox, GetAllocator, Vec as ArenaVec};
@@ -171,7 +173,67 @@ impl<'a> Builder<'a> {
             aux |= jsx::PRESERVE | if fragment { jsx::FRAGMENT } else { 0 };
         }
         let expr = Expression::new_call_expression(SPAN, callee.expr, None, arguments, false, &self.ast);
-        self.attach(expr, Row { flags, kind: Kind::Jsx, aux, payload: info })
+        let row = Row { flags, kind: Kind::Jsx, aux, payload: info };
+        self.put_operands(&expr, row);
+        self.attach(expr, row)
+    }
+
+    /// In a unit that preserves JSX, each reference in a key of the tag of
+    /// `element`, the next node to be built, says that it is below a tag: in
+    /// `<items[i].make />`, `i`, by the member read it stands in when it does.
+    /// The references in the bodies of function literals there do too. O(1) for
+    /// a tag that has no computed member; else one step per node of the keys, and
+    /// one per member above a reference in one.
+    pub(super) fn mark_keys(&mut self, element: &Expression<'a>) {
+        let Expression::CallExpression(node) = element else { unreachable!("an element is a call") };
+        let above = self.next_id();
+        let mut below = std::mem::take(&mut self.path);
+        let mut tag = argument_value(&node.arguments[0]);
+        while matches!(self.row(tag).kind, Kind::Dot | Kind::Index) {
+            let (object, key) = match tag {
+                Expression::StaticMemberExpression(node) => (&node.object, None),
+                Expression::ComputedMemberExpression(node) => (&node.object, Some(&node.expression)),
+                _ => unreachable!("a member read"),
+            };
+            if let Some(key) = key.filter(|key| is_row(key)) {
+                self.ids_below(key, &mut below);
+            }
+            tag = object;
+        }
+        for id in below.drain(..) {
+            let mut top = id;
+            while let Some((_, id)) = self.above(top) {
+                self.steps += 1;
+                top = id;
+            }
+            self.rows.put(top as usize, Some((Place::InTag, above)));
+        }
+        self.path = below;
+    }
+
+    /// The id of each reference to a variable at or below `key`, the bodies of
+    /// function literals included, onto `ids`. One step per node.
+    fn ids_below(&mut self, key: &Expression<'a>, ids: &mut Vec<u32>) {
+        let mut work: Vec<Node<'_, '_>> = recycle(std::mem::take(&mut self.tasks));
+        let mut read = 0;
+        work.push(Node::Expression(key));
+        while let Some(node) = work.pop() {
+            read += 1;
+            if let Node::Expression(expr) = node {
+                let row = self.row(expr);
+                match row.kind {
+                    Kind::Var => ids.push(expr.node_id().index() as u32),
+                    Kind::Fun => work.extend(self.body_in_flight(row.payload)),
+                    _ => ids.extend(self.assigned(expr, row)),
+                }
+                if matches!(row.kind, Kind::Fun | Kind::Json | Kind::Qualified) {
+                    continue;
+                }
+            }
+            self.parts(node, |part| work.push(part));
+        }
+        self.tasks = recycle(work);
+        self.steps += read;
     }
 
     /// Whether JSX can name `tag` (`printer::is_jsx_tag`): an intrinsic

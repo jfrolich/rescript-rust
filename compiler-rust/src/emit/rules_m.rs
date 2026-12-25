@@ -9,6 +9,8 @@
 //! decides as one the node was built with.
 #![cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
 use super::builder::{Builder, J, Kind, Mark, Row, flag, num, recycle};
+use super::builder_copy::Named;
+use super::builder_program::Imported;
 use super::rules_e::{Ground, is_op};
 use crate::js_ir::Kind as Module;
 use crate::js_ir::op::BinOp;
@@ -286,7 +288,9 @@ impl<'a> Builder<'a> {
         if value.row.kind == Kind::BlockLit && value.row.has(flag::STRICT) {
             return self.keep_operand(value, usize::from(payload), ground);
         }
-        self.dot(value, if payload { "VAL" } else { "NAME" }, Some(u32::from(payload)), false)
+        let name = if payload { "VAL" } else { "NAME" };
+        let id = ground.intern(name);
+        self.dot_of(value, name, id, Some(u32::from(payload)), false)
     }
 
     /// J-M12 (`js_exp_make.ml:87`, `interpolated_template`): the template of
@@ -356,7 +360,8 @@ impl<'a> Builder<'a> {
     /// `Primitive_int.div(left, right)`, or `mod_` with `modulo`.
     fn int_call(&mut self, modulo: bool, left: J<'a>, right: J<'a>, ground: &mut impl Ground) -> J<'a> {
         let RuntimeCall { module, import, info } = ground.int_call(modulo);
-        let callee = self.qualified(module, &Module::Runtime, Some(if modulo { "mod_" } else { "div" }), import);
+        let site = ground.site(Named::Import(import.import), self.next_id());
+        let callee = self.qualified(module, &Module::Runtime, Some(if modulo { "mod_" } else { "div" }), import, site);
         let mark = self.mark();
         self.push(left);
         self.push(right);
@@ -395,13 +400,13 @@ impl<'a> Builder<'a> {
     }
 }
 
-/// What [`Ground::int_call`] gives for a call of the runtime's integers. 12
+/// What [`Ground::int_call`] gives for a call of the runtime's integers. 16
 /// bytes.
 pub(crate) struct RuntimeCall {
     /// The variable the module `Primitive_int` is imported as.
     pub module: u32,
-    /// The id of its import ([`Builder::qualified`]).
-    pub import: u32,
+    /// Its import and the member that is called.
+    pub import: Imported,
     /// The id of the call's information ([`Builder::call`]).
     pub info: u32,
 }

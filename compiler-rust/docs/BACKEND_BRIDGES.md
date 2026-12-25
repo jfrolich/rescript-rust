@@ -4,9 +4,8 @@ The default backend remains `Legacy`. Set `RESCRIPT_BACKEND=check` to import
 lowered Lambda into Bir, validate it, export it with raw Lambda constructors,
 and compare the existing `sexp_lambda` dumps. Differences are errors naming
 the unit, stage and first differing line. `Unsupported` leaves the legacy path
-in use. `RESCRIPT_BACKEND=new` currently exercises the same bridge check:
-replacement lowering does not exist in this stage. Neither opt-in mode changes
-which JavaScript is emitted. Unknown environment values select `Legacy`.
+in use. Check mode does not change which JavaScript is emitted. Any other value
+ends the process with a message.
 `CompilerOptions.backend` can also select a mode directly.
 
 Set `RESCRIPT_BACKEND_STATS` to a fresh **directory** to collect JSON reports,
@@ -96,7 +95,7 @@ each reachable source node once; explicit work stacks avoid Rust recursion.
 program to J-level Bir and back into a fresh JsArena. The old S2.2 stub is not
 this API. Every expression and statement kind is matched exhaustively; lists
 and expression chains use explicit postorder stacks. Legacy identifiers,
-ordered exports, the export set, name reservations, required modules and the
+ordered exports, the export set, required modules and the
 side-effect reason are preserved without allocating new stamps. File-level
 directives and resolver settings are printer inputs, not JsArena fields; the
 shadow comparison must supply the same inputs to both printers.

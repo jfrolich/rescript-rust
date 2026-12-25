@@ -1,0 +1,1 @@
+- A field of an inline record read through a coercion (`:>`) to a variant type with the fields in another order is the field of that name, not the one at its position.

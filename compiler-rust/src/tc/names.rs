@@ -16,7 +16,7 @@
 //! 3. mark: [`Scopes::mark`] for the binder's used bits, by the rules of the
 //!    construct (the walk knows whether a use inside a `let rec` counts).
 //!
-//! The unused warnings are raised by [`Scopes::finish`] at the end of the
+//! The unused warnings are raised by [`Scopes::finish_entry`] at the end of the
 //! unit, in the order the declarations were armed.
 
 use super::name_table::Name;
@@ -1226,7 +1226,7 @@ impl Scopes {
         }
     }
 
-    /// [`Scopes::finish`] of one entry that is a binder or an open; the walk
+    /// The end of the unit for one armed entry that is a binder or an open; the walk
     /// checks a match ([`ARMED_MATCH`]) and an argument of `ignore`
     /// ([`ARMED_IGNORED`]) itself. 1 step.
     pub fn finish_entry(&mut self, entry: u32) {

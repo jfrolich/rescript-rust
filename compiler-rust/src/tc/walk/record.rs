@@ -225,9 +225,9 @@ impl<'a> Walker<'a> {
         self.next_written(fields)
     }
 
-    /// The type `type_index` of new variables. Its own node is generic, as after
-    /// `generalize_structure` (3129): each field is typed against a copy, so the name
-    /// a label's type has does not become that of the record. O(arity).
+    /// The type `type_index` of new variables at the current level, generic but for
+    /// those (`generalize_structure`, 3127), so that each field meets a copy: one
+    /// written as `M.l` does not give the record the spelling of `M`. O(arity).
     fn unknown_instance(&mut self, type_index: u32) -> Ty {
         let c = &mut *self.annot.c;
         let arity = c.types.info(type_index).arity as usize;
@@ -599,10 +599,12 @@ impl<'a> Walker<'a> {
         // `check_duplicates` (2433-2446): at the second of them.
         let first = base + FIELDS;
         let mut mandatory = 0;
+        let mut before = NONE;
         for at in 0..fields.len() {
             let slot = first + 2 * at;
             let member = self.w.values[slot] & !FIELD_OPTIONAL;
-            if at != 0 && self.w.values[slot - 2] & !FIELD_OPTIONAL == member {
+            let position = self.label_position(member);
+            if std::mem::replace(&mut before, position) == position {
                 let label = &fields[self.w.values[slot + 1] as usize];
                 let name = self.decls.members[member as usize].name;
                 return Err(self.refuse(ErrorKind::LabelMultiplyDefined, label.lid.loc.0, name.0));
@@ -662,7 +664,7 @@ impl<'a> Walker<'a> {
                 return Err(self.refuse(ErrorKind::ExprTypeClash, loc, NONE));
             }
             let written = self.w.values.get(slot).copied().unwrap_or(NONE);
-            if written != NONE && written & !FIELD_OPTIONAL == member {
+            if written != NONE && self.label_position(written) == position {
                 slot += 2;
                 continue;
             }

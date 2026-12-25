@@ -4,7 +4,7 @@
 use super::decl_oracle::{Library, NewSide, Published, Verdict, old_judge_in, parsed, unit_of};
 use super::member_oracle::PROMISES;
 use super::pattern::{PatKind, PossibleMode};
-use super::scope::{ARMED_MATCH, BinderKind, Warning, WarningKind};
+use super::scope::{BinderKind, Warning, WarningKind};
 use super::unit::Worker;
 use super::walk::Walker;
 use super::walk::typetexp::Annot;
@@ -269,8 +269,7 @@ fn the_errors_of_small_constructs_have_ocamls_place() {
 }
 
 /// The warnings of a unit that is accepted, with the text of their places: those the
-/// walk raises, then those of the binders at its end. Of an exception that is an
-/// item there is none: another unit can use it.
+/// walk raises, then those of the binders at its end.
 fn warnings_of(text: &str) -> Vec<(u32, String)> {
     let (arena, structure) = parsed(text);
     let mut side = NewSide::new();
@@ -278,24 +277,14 @@ fn warnings_of(text: &str) -> Vec<(u32, String)> {
         .worker
         .walk(&unit_of(&arena, &structure), &mut side.units);
     assert_eq!(result, Ok(()), "{text}");
-    let scopes = &mut side.worker.scopes;
-    for at in 0..scopes.armed.len() {
-        // The walk checks a match.
-        if scopes.armed[at] & ARMED_MATCH == 0 {
-            scopes.finish_entry(scopes.armed[at]);
-        }
-    }
+    let scopes = &side.worker.scopes;
     let number = |warning: &Warning| match warning.kind {
         WarningKind::DeprecatedMember => Some(3),
         WarningKind::NonreturningStatement => Some(21),
         WarningKind::FragileLiteral => Some(52),
         WarningKind::Unused => match scopes.binders.kind[warning.a as usize] {
             BinderKind::Index => Some(35),
-            BinderKind::Extension => {
-                let start = arena.loc_start(LocIdx(warning.loc)).cnum as usize;
-                let item = start == 0 || text.as_bytes()[start - 1] == b'\n';
-                (!item).then_some(38)
-            }
+            BinderKind::Extension => Some(38),
             _ => None,
         },
         _ => None,
@@ -1647,6 +1636,46 @@ fn the_errors_of_dicts_and_spreads_have_ocamls_place() {
     let loc = LocIdx(side.worker.w.error.expect("a named error").loc);
     let second = text.rfind("\"b\"").expect("a key");
     assert_eq!(arena.loc_start(loc).cnum as usize, second);
+}
+
+/// The same warnings of a whole unit, in OCaml's order: the case, the missing case
+/// before warning 8, and the case once more. A place is that of the case or none.
+#[test]
+fn a_match_warns_as_often_as_ocaml() {
+    let f = "let f = x => switch x { | G => 1 | F(\"a\") => 2 }";
+    for (text, warnings) in [
+        (
+            format!("type e = | @warn_on_literal_pattern F(string) | G\n{f}"),
+            &[(52, Some("\"a\"")), (52, None), (8, None), (52, None)][..],
+        ),
+        (
+            format!("type e = | @deprecated(\"no\") F(string) | G\n{f}"),
+            &[(3, Some("F(\"a\")")), (3, None), (8, None), (3, Some("F(\"a\")"))][..],
+        ),
+        (
+            "let f = x => switch x { | None => 1 | Some(Failure(\"a\")) => 2 }".to_string(),
+            &[(52, Some("\"a\"")), (52, None), (8, None), (52, None)][..],
+        ),
+    ] {
+        let (arena, structure) = parsed(&text);
+        let mut side = NewSide::new();
+        let unit = unit_of(&arena, &structure);
+        assert_eq!(side.worker.walk(&unit, &mut side.units), Ok(()), "{text}");
+        let rows = side.worker.scopes.warnings.iter();
+        let found = rows.filter_map(|row| match row.kind {
+            WarningKind::Match => Some((8, None)),
+            WarningKind::DeprecatedMember | WarningKind::FragileLiteral => {
+                let number = match row.kind {
+                    WarningKind::DeprecatedMember => 3,
+                    _ => 52,
+                };
+                let place = (row.loc != LocIdx::none().0).then(|| written(&arena, &text, row.loc));
+                Some((number, place))
+            }
+            _ => None,
+        });
+        assert_eq!(found.collect::<Vec<_>>(), warnings, "{text}");
+    }
 }
 
 /// Typing a case again warns again (decision 139): warnings 3 and 52 of the pattern of

@@ -7,7 +7,7 @@
 //! A unit is a tree that knows no grammar: [`Tree`] is text around parts of a
 //! [`Sort`], so that one function makes it smaller.
 
-use super::decl_oracle::Rng;
+use super::decl_oracle::{Library, Rng};
 use crate::parser::module;
 use crate::parser::state::Parser;
 
@@ -140,19 +140,25 @@ enum Of {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum From {
     Unit,
-    Library,
-    /// By the other unit's alias of the library.
-    Alias,
+    /// The library, by a row of [`SPELLINGS`].
+    Library(usize),
     /// The unit made before this one ([`generate_pair`]).
     First,
 }
+
+/// The ways to one type of the library: by itself, by an alias of it, by a unit
+/// that declares each type equal to it, by an alias of that one, and by a unit that
+/// includes it.
+const SPELLINGS: [&str; 5] = ["Shapes.", "Again.S.", "Over.", "Aside.O.", "Within."];
+
+/// Those that have the exceptions and the values too.
+const WHOLE: [usize; 3] = [0, 1, 4];
 
 impl From {
     fn prefix(self) -> &'static str {
         match self {
             From::Unit => "",
-            From::Library => "Shapes.",
-            From::Alias => "Again.S.",
+            From::Library(spelling) => SPELLINGS[spelling],
             From::First => "First.",
         }
     }
@@ -172,7 +178,7 @@ const fn declared(head: &'static str, body: &'static str, needs: &'static [usize
 }
 
 /// Names of constructors and labels come back in many of them.
-const DECLARED: [Declared; 38] = [
+const DECLARED: [Declared; 40] = [
     declared("num", "int", &[]),
     declared("text", "string", &[]),
     declared("real", "float", &[]),
@@ -208,6 +214,9 @@ const DECLARED: [Declared; 38] = [
         "{v: v2<'a>, r: r1, t: ('a, flag)}",
         &[8, 10, 3],
     ),
+    // `{p: 1, q: ""}` is the first of these, and `{p}` the one declared last.
+    declared("s1", "{p: int, q: string}", &[]),
+    declared("s2", "{p: int}", &[]),
     declared("given<'a>", "(list<int>, 'a)", &[]),
     // Names of types without a variable: which of two equal types has the name
     // shows where they were one node.
@@ -217,7 +226,7 @@ const DECLARED: [Declared; 38] = [
     declared("keyed", "dict<int>", &[]),
     declared("point", "r1", &[10]),
     declared("couple", "(int, string)", &[]),
-    declared("couples", "list<couple>", &[33]),
+    declared("couples", "list<couple>", &[35]),
     // Their parts have names of their own above ([`Maker::parts_used`]).
     declared("supplier", "int => list<int>", &[]),
     declared("held", "(list<int>, (int, string))", &[]),
@@ -225,13 +234,13 @@ const DECLARED: [Declared; 38] = [
 ];
 
 /// The first row of [`DECLARED`] of a name without parameters for a type.
-const NAMES: usize = 28;
+const NAMES: usize = 30;
 
 /// The rows of [`Maker::parts_used`].
-const GIVEN: usize = 27;
-const SUPPLIER: usize = 35;
-const HELD: usize = 36;
-const BAG: usize = 37;
+const GIVEN: usize = 29;
+const SUPPLIER: usize = 37;
+const HELD: usize = 38;
+const BAG: usize = 39;
 
 /// The values of the library a unit can call, by what they do. The externals
 /// differ in which types are one node only.
@@ -327,7 +336,7 @@ const OPERATED: [(&str, Of); 4] = [
 ];
 
 /// `Pervasives` as far as a unit names it.
-pub(crate) const OPERATORS: &str = r#"external \"+": ('a, 'a) => 'a = "%add"
+const OPERATORS: &str = r#"external \"+": ('a, 'a) => 'a = "%add"
 external \"*": ('a, 'a) => 'a = "%mul"
 "#;
 
@@ -526,10 +535,10 @@ fn plain(ty: &Of) -> Of {
         Of::Gives(part) => Of::Gives(one(part)),
         Of::Named(row, from, args) => match body_of(*row, *from) {
             Body::Same(ty) => plain(&applied(&ty, args)),
-            // The alias of a library is the library.
+            // Every spelling is the library.
             _ => {
                 let from = match from {
-                    From::Alias => From::Library,
+                    From::Library(_) => From::Library(0),
                     from => *from,
                 };
                 Of::Named(*row, from, all(args))
@@ -570,7 +579,7 @@ fn from_first(ty: &Of) -> Of {
 }
 
 /// The text of the library, a declaration a line.
-pub(crate) fn library() -> String {
+fn library() -> String {
     let mut out = String::new();
     for row in 0..DECLARED.len() {
         out += &declaration(row);
@@ -586,13 +595,42 @@ pub(crate) fn library() -> String {
     out
 }
 
-/// The unit with an alias of it.
-pub(crate) const AGAIN: &str = "module S = Shapes\n";
+/// The units the generated ones are compiled against, in order: the library and
+/// the others of [`SPELLINGS`].
+pub(crate) fn units() -> [(&'static str, String); 5] {
+    let over = (0..DECLARED.len()).map(|row| {
+        let Declared { head, body, .. } = &DECLARED[row];
+        // What it is declared equal to is said once.
+        let body = body.split_once(" = ").map_or(*body, |(_, body)| body);
+        let body = match body_of(row, From::Unit) {
+            Body::Same(_) => String::new(),
+            Body::Variant(_) | Body::Record(_) => format!(" = {body}"),
+        };
+        let rec = if head.starts_with("deep") { "rec " } else { "" };
+        format!("type {rec}{head} = Shapes.{head}{body}\n")
+    });
+    [
+        ("Shapes", library()),
+        ("Again", "module S = Shapes\n".to_string()),
+        ("Over", over.collect()),
+        ("Aside", "module O = Over\n".to_string()),
+        ("Within", "include Shapes\n".to_string()),
+    ]
+}
 
 /// `Primitive_promise` of the runtime, which `async` and `await` look up. (R5b-6)
 pub(crate) const PROMISES: &str = "external unsafe_async: 'a => promise<'a> = \"%identity\"
 external unsafe_await: promise<'a> => 'a = \"%await\"
 ";
+
+/// All a generated unit can name: [`units`], and the operators and promises of the
+/// runtime.
+pub(crate) fn whole_library() -> Library {
+    let units = units();
+    let mut units = units.each_ref().map(|(name, text)| (*name, text.as_str())).to_vec();
+    units.splice(0..0, [("Pervasives", OPERATORS), ("Primitive_promise", PROMISES)]);
+    Library::new(&units)
+}
 
 fn declaration(row: usize) -> String {
     let Declared { head, body, .. } = &DECLARED[row];
@@ -606,8 +644,14 @@ fn declaration(row: usize) -> String {
 pub(crate) struct Case {
     /// Its items, one a line.
     pub items: Tree,
-    /// It is compiled with `-open Shapes`.
-    pub opened: bool,
+    /// The units it is compiled with an `-open` of.
+    pub opens: &'static [&'static str],
+}
+
+impl Case {
+    pub fn opens(&self) -> Vec<String> {
+        self.opens.iter().map(|unit| unit.to_string()).collect()
+    }
 }
 
 struct Maker {
@@ -622,6 +666,9 @@ struct Maker {
     opened: bool,
     /// `await` may stand here.
     awaits: bool,
+    /// The rows of [`SPELLINGS`] the unit uses. A type of `Over` is reached by the
+    /// alias only in a unit that has no `Over` here.
+    ways: Vec<usize>,
     /// One in how many choices is a fault; 0: none.
     faults: u64,
     names: usize,
@@ -640,6 +687,12 @@ impl Maker {
 
     fn pick(&mut self, count: usize) -> usize {
         self.rng.below(count as u64) as usize
+    }
+
+    /// A way to a type of the library that the unit uses.
+    fn way(&mut self) -> From {
+        let at = self.pick(self.ways.len());
+        From::Library(self.ways[at])
     }
 
     /// A name for a value; one in ten hides another.
@@ -679,7 +732,7 @@ impl Maker {
         let row = NAMES + self.pick(DECLARED.len() - NAMES);
         let from = match self.own.contains(&row) {
             true => From::Unit,
-            false => [From::Library, From::Alias][self.pick(2)],
+            false => self.way(),
         };
         Of::Named(row, from, vec![])
     }
@@ -692,10 +745,10 @@ impl Maker {
             let meant = plain(ty);
             let mut names = Vec::new();
             for (row, declared) in DECLARED.iter().enumerate() {
-                if declared.head.contains('<') || !matches!(body_of(row, From::Library), Body::Same(_)) {
+                if declared.head.contains('<') || !matches!(body_of(row, From::Library(0)), Body::Same(_)) {
                     continue;
                 }
-                let mut from = vec![From::Library, From::Alias];
+                let mut from: Vec<From> = self.ways.iter().map(|&way| From::Library(way)).collect();
                 if self.own.contains(&row) {
                     from.push(From::Unit);
                 }
@@ -753,9 +806,9 @@ impl Maker {
             let arguments = match (&called.does, &meant) {
                 (Err((from, to)), _) if plain(to) == meant => vec![from.clone()],
                 (Ok(Does::Maps(from, to)), _)
-                    if plain(&read_type(to, From::Library)) == meant =>
+                    if plain(&read_type(to, From::Library(0))) == meant =>
                 {
-                    vec![read_type(from, From::Library)]
+                    vec![read_type(from, From::Library(0))]
                 }
                 (Ok(Does::Same), _) | (Ok(Does::Tail), Of::List(_)) => vec![ty.clone()],
                 (Ok(Does::Twice), Of::Tuple(parts)) if parts.len() == 2 && parts[0] == parts[1] => {
@@ -846,11 +899,7 @@ impl Maker {
     /// A type of the unit, more often than one of the library.
     fn named(&mut self, depth: u32) -> Of {
         let (row, from) = if self.own.is_empty() || self.one_in(3) {
-            let from = if self.one_in(3) {
-                From::Alias
-            } else {
-                From::Library
-            };
+            let from = self.way();
             (self.pick(DECLARED.len()), from)
         } else {
             let at = self.pick(self.own.len());
@@ -881,8 +930,8 @@ impl Maker {
                 let (name, text, _) = EXCEPTIONS[at];
                 (name, From::Unit, exception_arguments(text, From::Unit))
             }
-            by => {
-                let from = if by == 1 { From::Alias } else { From::Library };
+            _ => {
+                let from = From::Library(WHOLE[self.pick(WHOLE.len())]);
                 let (name, text, _) = EXCEPTIONS[self.pick(EXCEPTIONS.len())];
                 (name, from, exception_arguments(text, from))
             }
@@ -890,11 +939,21 @@ impl Maker {
     }
 
     /// The name of a member as written: by its module, or without it, which is
-    /// right only when its type is known, or with the library opened.
+    /// right only when its type is known, or with the library opened. One of the
+    /// library by any of the ways to it.
     fn member(&mut self, name: &str, from: From) -> String {
+        let from = match from {
+            From::Library(_) => self.way(),
+            From::Unit | From::First => from,
+        };
+        self.member_of(name, from)
+    }
+
+    /// [`Maker::member`] by the way `from`: only some have the exceptions.
+    fn member_of(&mut self, name: &str, from: From) -> String {
         let bare = match from {
             From::Unit => !self.fault(),
-            From::Library | From::Alias | From::First => self.one_in(if self.opened { 2 } else { 4 }),
+            From::Library(_) | From::First => self.one_in(if self.opened { 2 } else { 4 }),
         };
         let prefix = match (bare, from) {
             (true, _) => "",
@@ -943,18 +1002,28 @@ impl Maker {
             }
             2 => {
                 let bound = self.any_type(2);
+                if self.one_in(6) {
+                    return self.recursive(&bound, ty, depth - 1);
+                }
                 let body = self.value(&bound, depth - 1);
-                let name = self.name();
+                let mut names = Vec::new();
+                let pattern = match self.one_in(2) {
+                    true => self.variable(&bound, &mut names),
+                    // A `let` of a record is a `switch` in OCaml.
+                    false => self.pattern(&bound, 2, &mut names),
+                };
                 let mark = self.known.len();
-                self.known.push((name.clone(), bound.clone()));
+                self.known.extend(names);
                 let below = self.value(ty, depth - 1);
                 self.known.truncate(mark);
                 let written = match self.one_in(2) {
-                    true => self.annotation(&bound).map(|text| format!(": {text}")),
+                    true => self.annotation(&bound).map(|text| format!(": {text} = ")),
                     false => None,
                 };
-                let open = format!("{{let {name}{} = ", written.unwrap_or_default());
-                tree(Expression, open, "; ", "}", 2, vec![body, below])
+                let equals = leaf(Part, written.unwrap_or_else(|| " = ".to_string()));
+                let pattern = tree(Part, "", "", "", 2, vec![pattern, equals]);
+                let body = tree(Part, "", "", "; ", 1, vec![body]);
+                tree(Expression, "{let ", "", "}", 3, vec![pattern, body, below])
             }
             3 => {
                 // `((x, ..) => e)(a, ..)`: the type of `x` comes from what is done
@@ -1019,6 +1088,19 @@ impl Maker {
         }
     }
 
+    /// `{let rec x = e; ..}`, where `e` may name `x`: OCaml allows it below a
+    /// constructor or in a function (compiler/ml/rec_check.ml).
+    fn recursive(&mut self, bound: &Of, ty: &Of, depth: u32) -> Tree {
+        let name = self.name();
+        let mark = self.known.len();
+        self.known.push((name.clone(), bound.clone()));
+        let body = self.value_of(bound, depth);
+        let below = self.value(ty, depth);
+        self.known.truncate(mark);
+        let open = format!("{{let rec {name} = ");
+        tree(Expression, open, "; ", "}", 2, vec![body, below])
+    }
+
     /// `e.l` of a type that has a label of this type.
     fn read(&mut self, ty: &Of, depth: u32) -> Tree {
         for _ in 0..8 {
@@ -1080,7 +1162,7 @@ impl Maker {
             }
             Of::Exception => {
                 let (name, from, types) = self.exception(depth == 0);
-                let name = self.member(name, from);
+                let name = self.member_of(name, from);
                 let mut parts: Vec<Tree> = types.iter().map(|ty| self.value(ty, less)).collect();
                 if self.fault() {
                     parts.push(leaf(Expression, "1"));
@@ -1190,8 +1272,10 @@ impl Maker {
                 vec![value],
             ));
             if self.fault() {
-                let again = fields[fields.len() - 1].clone();
-                fields.push(again);
+                // The same label again, by another way to it.
+                let again = fields[fields.len() - 1].parts.clone();
+                let name = self.member(&label.name, from);
+                fields.push(tree(Part, format!("{name}: {mark}"), "", "", 1, again));
             }
         }
         for at in (1..fields.len()).rev() {
@@ -1247,7 +1331,9 @@ impl Maker {
         let mut parts = vec![pattern];
         if !last && self.one_in(6) {
             let guard = self.value(&Of::Bool, depth.min(1));
-            parts.push(tree(Part, " if ", "", "", 1, vec![guard]));
+            // In parentheses: a last case that gives a tuple would be read as the
+            // parameters of a function, up to the arrow of this one.
+            parts.push(tree(Part, " if (", "", ")", 1, vec![guard]));
         }
         let body = self.value(ty, depth);
         self.known.truncate(mark);
@@ -1338,7 +1424,7 @@ impl Maker {
             Of::Identity | Of::Promise(_) | Of::Gives(_) => self.variable(ty, bound),
             Of::Exception => {
                 let (name, from, types) = self.exception(depth == 0);
-                let name = self.member(name, from);
+                let name = self.member_of(name, from);
                 if self.one_in(8) {
                     let any = vec![leaf(Pattern, "_")];
                     return constructed(Pattern, name, any, false);
@@ -1440,7 +1526,7 @@ impl Maker {
                         fields.push(tree(Part, open, "", "", 1, vec![pattern]));
                         if self.faults != 0 && self.one_in(40) {
                             let any = leaf(Pattern, "_");
-                            let open = format!("{}: ", label.name);
+                            let open = format!("{}: ", self.member(&label.name, *from));
                             fields.push(tree(Part, open, "", "", 1, vec![any]));
                         }
                     }
@@ -1485,7 +1571,7 @@ impl Maker {
         }
         let arguments = match arguments.strip_prefix(" = ") {
             Some("Stop") if !self.own_exceptions.contains(&1) => {
-                format!(" = {}Stop", From::Library.prefix())
+                format!(" = {}Stop", From::Library(0).prefix())
             }
             // A constructor that is no exception, or one of any name.
             Some(_) if self.fault() => [" = Some", " = B", " = Nope"][self.pick(3)].to_string(),
@@ -1525,7 +1611,7 @@ impl Maker {
         let row = [GIVEN, SUPPLIER, HELD, BAG][self.pick(4)];
         let from = match self.own.contains(&row) {
             true => From::Unit,
-            false => [From::Library, From::Alias][self.pick(2)],
+            false => self.way(),
         };
         let couple = Of::Tuple(vec![Of::Int, Of::Text]);
         let (part, ty) = match row != SUPPLIER && self.one_in(3) {
@@ -1594,7 +1680,7 @@ impl Maker {
             ("keyed", Of::Int),
         ][self.pick(3)]
         .clone();
-        let from = [From::Library, From::Alias][self.pick(2)].prefix();
+        let from = self.way().prefix();
         let named = self.pick(3);
         let names = ["p", "q", "r"].into_iter().enumerate();
         let parameters: Vec<String> = names
@@ -1690,13 +1776,20 @@ impl Maker {
             let name = self.name();
             let mark = self.known.len();
             self.known.push((name.clone(), bound.clone()));
+            // One in three calls itself.
+            let itself = self.one_in(3);
+            let own = self.names;
+            if itself {
+                self.known.push((format!("f{own}({name})"), ty.clone()));
+            }
             let mut cases = Vec::new();
             for _ in 0..1 + self.pick(3) {
                 cases.push(self.case(&bound, &ty, 2, false));
             }
             cases.push(self.case(&bound, &ty, 1, true));
             self.known.truncate(mark);
-            let function = format!("let f{} = {name} => switch {name} {{ ", self.names);
+            let rec = if itself { "rec " } else { "" };
+            let function = format!("let {rec}f{own} = {name} => switch {name} {{ ");
             return tree(Part, function, " ", " }", 1, cases);
         }
         let value = self.value(&ty, 3);
@@ -1732,7 +1825,9 @@ fn constructed(sort: Sort, name: String, parts: Vec<Tree>, doubled: bool) -> Tre
 }
 
 /// The unit of a seed. Three in five have faults, one in 25 choices to one
-/// in 400; one in three is compiled with the library opened.
+/// in 400; two in five are compiled with the library opened, half of them with a
+/// re-export of it too. Each uses one to five ways to the types of the library, and
+/// any of them for any member.
 pub(crate) fn generate(seed: u64) -> Case {
     made(seed, &[], &[]).0
 }
@@ -1786,11 +1881,19 @@ fn made(mut seed: u64, known: &[(String, Of)], functions: &[Called]) -> (Case, M
 fn attempt(seed: u64, known: Vec<(String, Of)>, mut functions: Vec<Called>) -> (Case, Maker) {
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let faults = [0, 0, 400, 60, 25][rng.below(5) as usize];
-    let opened = rng.below(3) == 0;
+    let opens: &[&str] = match rng.below(5) {
+        0 => &["Shapes"],
+        1 => &["Shapes", "Over"],
+        _ => &[],
+    };
+    let mut ways: Vec<usize> = (0..SPELLINGS.len()).collect();
+    for _ in 0..rng.below(SPELLINGS.len() as u64) {
+        ways.remove(rng.below(ways.len() as u64) as usize);
+    }
     for (name, _, does) in CALLED {
-        let from = [From::Library, From::Alias][rng.below(2) as usize];
+        let from = SPELLINGS[WHOLE[rng.below(WHOLE.len() as u64) as usize]];
         functions.push(Called {
-            name: format!("{}{name}", from.prefix()),
+            name: format!("{from}{name}"),
             does: Ok(does),
         });
     }
@@ -1800,8 +1903,9 @@ fn attempt(seed: u64, known: Vec<(String, Of)>, mut functions: Vec<Called>) -> (
         functions,
         own: Vec::new(),
         own_exceptions: Vec::new(),
-        opened,
+        opened: !opens.is_empty(),
         awaits: false,
+        ways,
         faults,
         names: 0,
     };
@@ -1823,7 +1927,7 @@ fn attempt(seed: u64, known: Vec<(String, Of)>, mut functions: Vec<Called>) -> (
     }
     let case = Case {
         items: tree(Part, "", "\n", "\n", 0, items),
-        opened,
+        opens,
     };
     (case, maker)
 }
@@ -1855,7 +1959,7 @@ pub(crate) struct Report {
 
 /// Words of a report (`report_error`, compiler/ml/typecore.ml and
 /// typetexp.ml), and the one that stands for them. The first that fits.
-pub(crate) const KINDS: [(&str, &str); 35] = [
+pub(crate) const KINDS: [(&str, &str); 36] = [
     // The walk writes no error for a declaration (`Stop::Error` of
     // walk/typetexp.rs): only that one is refused is compared.
     ("This type constructor,", "declaration"),
@@ -1871,7 +1975,6 @@ pub(crate) const KINDS: [(&str, &str); 35] = [
     ("Multiple definition of the extension", "repeated"),
     ("but was expected to be of type", "rebind"),
     // A clash with a function (`This has type` for any other).
-    ("This call is missing an argument", "clash"),
     ("This call is missing arguments", "clash"),
     ("can't be found", "unbound"),
     ("trying to access the record field", "unbound"),
@@ -1894,6 +1997,8 @@ pub(crate) const KINDS: [(&str, &str); 35] = [
     ("function argument is expecting", "clash"),
     ("But the record field is of type", "clash"),
     ("pattern was expected", "clash"),
+    ("missing an argument", "clash"),
+    ("not allowed as right-hand side", "recursive"),
 ];
 
 /// The place of a report: the text after `Case.res:` or another file's name.

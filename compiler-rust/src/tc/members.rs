@@ -4,7 +4,7 @@
 //! other units, translated one at a time. (R5b-2)
 
 use super::decl::{
-    EXN, MEMBER_ARGS_SHIFT, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_WARNS, MemberRow, NOT_LOCAL,
+    Decls, EXN, MEMBER_ARGS_SHIFT, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_WARNS, MemberRow, NOT_LOCAL,
     OPEN, RECORD, VARIANT,
 };
 use super::expand::{ALIAS, DATATYPE, ExpandMode, TypeTable};
@@ -12,6 +12,7 @@ use super::foreign::{ForeignException, Named};
 use super::graph::{CONSTR, Graph, NONE, Ty};
 use super::name_table::Name;
 use super::names::{ModuleShape, PathError, PathErrorKind, TypeTarget};
+use super::pattern::FIELD_OPTIONAL;
 use super::scope::{
     Binder, BinderKind, Candidates, Found, Key, Namespace, OPEN_OVERRIDE, POSITIVE, Resolved,
     ResolvedKind, TableId, UNIT_MASK, WarningKind,
@@ -64,6 +65,21 @@ pub struct Chosen {
     /// Its binder when this unit declares it or it is predefined, else
     /// [`NONE`]: where its use is marked.
     binder: u32,
+}
+
+impl Run {
+    /// The row of the member at `position` in `Decls::members`. O(1).
+    fn at(self, position: u32) -> u32 {
+        assert!(self.has(position), "a member of the type");
+        self.first + position
+    }
+
+    /// Whether the type has a member at `position`. O(1). A type without members has
+    /// none: its `first` is no row to count from. The exceptions are not one run,
+    /// so `exn` has no length, and it counts from row 0.
+    fn has(self, position: u32) -> bool {
+        position < self.len || self.kind == OPEN
+    }
 }
 
 const NO_RUN: Run = Run {
@@ -291,6 +307,22 @@ impl TypeTable {
     }
 }
 
+impl Decls {
+    /// The type a member in use belongs to and its position there, as
+    /// [`Walker::owner`], once the types are made. O(1): the result of a member is its
+    /// declaration's own node, and a use has made the run of the type.
+    pub fn place_of(&self, g: &Graph, member: u32) -> (u32, u32) {
+        let node = g.nodes[self.members[member as usize].result.0 as usize];
+        debug_assert_eq!(node.tag(), CONSTR);
+        let row = self.row_of(node.a);
+        let first = match row.kind {
+            NOT_LOCAL => self.uses.runs[node.a as usize].first,
+            _ => row.members,
+        };
+        (node.a, member - first)
+    }
+}
+
 impl<'a> Walker<'a> {
     /// `extract_concrete_typedecl` of a type (compiler/ml/ctype.ml:1290-1302):
     /// expanded one step at a time until a declaration has members, so a
@@ -412,8 +444,7 @@ impl<'a> Walker<'a> {
     /// first time for a member of another unit `ForeignTypes::member`.
     pub fn member(&mut self, owner: u32, position: u32) -> Result<u32, Stop> {
         let run = self.members_of(owner);
-        debug_assert!(position < run.len || run.kind == OPEN);
-        let at = run.first + position;
+        let at = run.at(position);
         if self.decls.members[at as usize].name.0 == NONE {
             if run.kind == OPEN {
                 self.fill_exception(at)?;
@@ -475,7 +506,29 @@ impl<'a> Walker<'a> {
     pub fn owner(&mut self, member: u32) -> (u32, u32) {
         let result = self.decls.members[member as usize].result;
         let owner = self.node_of(result).a;
-        (owner, member - self.members_of(owner).first)
+        let run = self.members_of(owner);
+        let position = member.wrapping_sub(run.first);
+        assert!(run.has(position), "a member of its result");
+        (owner, position)
+    }
+
+    /// Which member of all it is: the type its declaration ends at
+    /// ([`TypeTable::end_of`]) and the position there. Each spelling of a type
+    /// (`M.t`, by an alias of `M`, a re-export) has a run of rows of its own, so
+    /// two rows can be one member and are never compared by their numbers.
+    /// O(manifests of the type).
+    pub fn identity(&mut self, member: u32) -> (u32, u32) {
+        let (owner, position) = self.owner(member);
+        let c = &mut *self.annot.c;
+        (c.types.end_of(&mut c.g, owner), position)
+    }
+
+    /// `lbl_pos`: which label of its record it is. It is [`Walker::identity`] for
+    /// the labels of one expression or pattern once each was unified with its
+    /// type, and all that OCaml compares (compiler/ml/typecore.ml:1233, 2440,
+    /// 3155). O(1).
+    pub fn label_position(&mut self, field: u32) -> u32 {
+        self.owner(field & !FIELD_OPTIONAL).1
     }
 
     /// How many arguments the constructor of `owner` at `position` has, used or
@@ -487,7 +540,7 @@ impl<'a> Walker<'a> {
 
     /// [`Walker::arity`] of a member of `run`. O(1).
     pub fn arity_in(&self, run: Run, position: u32) -> u32 {
-        let member = self.decls.members[(run.first + position) as usize];
+        let member = self.decls.members[run.at(position) as usize];
         if member.name.0 != NONE {
             return member.flags >> MEMBER_ARGS_SHIFT;
         }
@@ -500,7 +553,7 @@ impl<'a> Walker<'a> {
     /// `NameTable::intern` for one of another unit that is not.
     pub fn member_name(&mut self, owner: u32, position: u32) -> Name {
         let run = self.members_of(owner);
-        let name = self.decls.members[(run.first + position) as usize].name;
+        let name = self.decls.members[run.at(position) as usize].name;
         if name.0 != NONE {
             return name;
         }
@@ -1242,12 +1295,14 @@ impl<'a> Walker<'a> {
             let key = Key::new(name, Namespace::Label);
             if let Some(owner) = fitting {
                 // The type that fits the first label is, for a label with the
-                // same qualifier, the innermost that fits too.
+                // same qualifier, the innermost that fits too. A path does not
+                // see what is opened.
                 let position = self.position(owner, name).expect("it has every label");
-                let (owner, position) = match self.opened(key, owner, place)? {
-                    Some(opened) => opened,
-                    None => (owner, position),
+                let opened = match qualifier {
+                    Some(_) => None,
+                    None => self.opened(key, owner, place)?,
                 };
+                let (owner, position) = opened.unwrap_or((owner, position));
                 let member = self.member(owner, position)?;
                 self.decls.uses.chosen.push(member);
                 continue;
