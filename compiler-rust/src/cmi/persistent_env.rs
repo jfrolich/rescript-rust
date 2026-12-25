@@ -304,10 +304,6 @@ impl<V: Clone> SharedRegistryMap<V> {
     fn extend(&self, values: HashMap<String, V>) {
         self.inner.write().unwrap().extend(values);
     }
-
-    fn clone_map(&self) -> HashMap<String, V> {
-        self.inner.read().unwrap().clone()
-    }
 }
 
 impl<V> SharedRegistryMap<V> {
@@ -692,7 +688,10 @@ impl AliasPrefixRewrites {
     /// Every rewrite, by flattened name.
     #[cfg(test)]
     fn to_hash_map(&self) -> HashMap<String, Path> {
-        let mut rewrites = self.base.clone_map();
+        let mut rewrites = HashMap::new();
+        self.base.for_each(|flat, path| {
+            rewrites.insert(flat.clone(), *path);
+        });
         rewrites.extend(self.local.iter().map(|(key, path)| (key.to_string(), *path)));
         for unit in &self.units {
             for (key, path) in unit.iter() {
