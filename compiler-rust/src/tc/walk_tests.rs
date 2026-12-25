@@ -1207,7 +1207,7 @@ fn the_errors_of_a_call_have_ocamls_place() {
 /// (`walk::rows::CallRow`); the others have none.
 #[test]
 fn the_rows_of_a_call() {
-    use super::walk::rows::{DEFAULTED, OMITTED};
+    use super::walk::rows::{DEFAULTED, OMITTED, WRAPPED};
     for (body, rows) in [
         ("f => {let _ = f(~a=1, ~b=2); f(~a=1, ~b=2)}", vec![]),
         ("f => {let _ = f(~a=1, ~b=2); f(~b=1, ~a=2)}", vec![vec![1, 0]]),
@@ -1215,6 +1215,7 @@ fn the_rows_of_a_call() {
         ("f => {let _ = f(~a=1, ~b=2); f(~b=1, ...)}", vec![vec![OMITTED, 0]]),
         ("(f, y) => {let _ = f(~a=?y, 1); f(1)}", vec![vec![DEFAULTED, 0]]),
         ("(f, y) => {let _ = f(~a=?y, 1, ~c=?y); f(1)}", vec![vec![DEFAULTED, 0, DEFAULTED]]),
+        ("(f, y: option<int>) => {let _ = f(~a=?y, 1); f(~a=1, 1)}", vec![vec![WRAPPED, 1]]),
     ] {
         let text = format!("let h = {body}");
         let (arena, structure) = parsed(&text);
@@ -1945,6 +1946,11 @@ fn an_unused_variable_has_its_number() {
         ("let f = ((a, b)) => a", "27 b"),
         ("let f = (~b as (c, d)=(1, 2), ()) => c", "27 d"),
         ("let f = z => switch z { | (a, b) => a }", "27 b"),
+        ("let f = z => switch z { | (a, b) as t => a }", "27 b, 26 (a, b) as t"),
+        ("let f = z => {let (a, _) as t = z; a}", "27 (a, _) as t"),
+        ("let f = z => {let (a, b) as t = z; t}", "27 b, 27 a"),
+        // A record's pattern in a `let` is a `switch` (bs_builtin_ppx.ml:373-400).
+        ("type r = {x: int, y: int}\nlet f = (r: r) => {let {x, y} = r; 1}", "27 x, 27 y"),
     ] {
         let (arena, structure) = parsed(text);
         let answer = side

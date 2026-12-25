@@ -326,6 +326,24 @@ mod tests {
         let (first, second) = (text.find("first();").unwrap(), text.find("second();").unwrap());
         assert!(first < second, "{text}");
         assert!(text.contains("let flag = true;"), "{text}");
+
+        // The unit loop takes the heads above one by one. The body of a `let
+        // rec` is lowered as one value, so here they reach `end_value` as a
+        // comma: `let rec f = () => f(); first(); second(); export f`.
+        let mut a = LamArena::new();
+        let f = id("f", 10);
+        let callee = a.var(f);
+        let body = a.apply_raw(callee, &[], ApInfo { loc: LamLoc::NONE });
+        let function = a.function_(0, &[], body, Default::default(), LamLoc::NONE);
+        let (first, second) = (call(&mut a, "first", 1), call(&mut a, "second", 2));
+        let read = a.var(f);
+        let block = exports(&mut a, &[f], &[read]);
+        let tail = a.seq_raw(second, block);
+        let tail = a.seq_raw(first, tail);
+        let root = a.letrec(&[(f, function)], tail);
+        let text = rule(a, root);
+        let (first, second) = (text.find("first();").unwrap(), text.find("second();").unwrap());
+        assert!(first < second, "{text}");
     }
 
     #[test]

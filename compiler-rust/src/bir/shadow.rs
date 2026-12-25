@@ -1015,6 +1015,8 @@ pub(crate) struct LowerPair {
     pub programs: [crate::js_ir::arena::JsDepsProgram; 2],
     /// The modules asked for, each once, in order.
     pub asked: [Vec<crate::js_ir::ModuleId>; 2],
+    /// The first error each lowering reports of the program.
+    pub errors: [Option<(crate::lambda::LamLoc, crate::lambda::lam_compile::ProgramError)>; 2],
     pub locations: Option<std::sync::Arc<crate::lambda::LamLocTable>>,
 }
 
@@ -1039,6 +1041,8 @@ pub(crate) struct LowerCandidate {
     pub exports: Vec<crate::ident::Ident>,
     /// The modules something asked for (`lower::Lowered::asked_modules`).
     pub asked_modules: Vec<crate::js_ir::ModuleId>,
+    /// `lower::Lowered::error`.
+    pub error: Option<(crate::lambda::LamLoc, crate::lambda::lam_compile::ProgramError)>,
     pub stats: super::lower::SwitchStats,
     /// Step A's decision per declaration, with the identifier it prints as.
     pub decisions: Vec<(crate::ident::Ident, super::lower::scope::Decision)>,
@@ -1180,6 +1184,7 @@ pub(crate) fn prepare_lower(
         block: exported.program.block,
         exports: lowered.exports,
         asked_modules,
+        error: lowered.error,
         stats,
         names,
     })
@@ -1196,7 +1201,8 @@ pub(crate) fn check_lower(check: LowerCheck, unit: &str, jsx_preserve: bool) -> 
             Err(anyhow::anyhow!("{unit}: lower: {error:#}"))
         }
         LowerCheck::Supported(pair) => {
-            let LowerPair { programs: pair, asked, locations, stats } = *pair;
+            let LowerPair { programs: pair, asked, errors, locations, stats } = *pair;
+            anyhow::ensure!(errors[0] == errors[1], "{unit}: lower error mismatch: expected {:?}, got {:?}", errors[0], errors[1]);
             compare_modules(unit, "modules asked for", &asked[0], &asked[1])?;
             compare_modules(unit, "imports", &pair[0].modules, &pair[1].modules)?;
             let text = "lower";
@@ -1307,7 +1313,7 @@ mod lower_tests {
         let mut changed = empty.clone();
         let statement = changed.program.arena.stmt(StmtKind::Debugger);
         changed.program.block.push(statement);
-        let pair = LowerPair { programs: [empty, changed], asked: Default::default(), locations: None, stats: Default::default() };
+        let pair = LowerPair { programs: [empty, changed], asked: Default::default(), errors: [None, None], locations: None, stats: Default::default() };
         let error = check_lower(LowerCheck::Supported(Box::new(pair)), "Gate.res", false).unwrap_err().to_string();
         assert!(error.contains("Gate.res: lower mismatch at line"));
     }

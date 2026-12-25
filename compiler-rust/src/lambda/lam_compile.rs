@@ -169,12 +169,33 @@ impl EffectOutput {
     }
 }
 
+/// An error of the program that only the lowering finds, reported by both
+/// lowerings in one text. The front end refuses every other wrong external
+/// (`invalid_arg` in compiler/core/lam_compile_external_call.ml:436 has no
+/// source that reaches it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProgramError {
+    /// compiler/core/lam_compile_primitive.ml:130.
+    DynamicImport,
+    /// compiler/core/lam_compile_primitive.ml:604.
+    DictHasArity,
+}
+
+impl ProgramError {
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::DynamicImport => "Invalid argument: Dynamic import requires a module or module value that is a file as argument. Passing a value or local module is not allowed.",
+            Self::DictHasArity => "Invalid external \"%dict_has\" type signature. Expected to have two arguments.",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct LambdaDiagnostic {
     /// `None` when the compilation is location-free: the caller must retry
     /// with locations rather than report a range it does not have.
     pub(crate) loc: Option<crate::location::Location>,
-    pub(crate) message: String,
+    pub(crate) message: &'static str,
 }
 
 /// Direct port of the `handler` record in `Lam_compile_context`
@@ -562,7 +583,8 @@ pub struct LambdaCompiler {
     /// The Lambda nodes compiled, each time one is compiled.
     #[cfg(test)]
     pub(crate) compiled_nodes: u64,
-    diagnostic: Option<LambdaDiagnostic>,
+    /// The first error, which is the one OCaml raises.
+    diagnostic: Option<(LamLoc, ProgramError)>,
     /// The unit to run the shadow rounds for before the Lambda passes
     /// (`RESCRIPT_BACKEND=check` only), and what they reported.
     shadow_unit: Option<String>,
@@ -1021,7 +1043,7 @@ impl LambdaCompiler {
             let deps = self.finish_spliced_output(deps, &possible_required_modules);
             let checked = candidate.map(|candidate| match candidate {
                 Ok(candidate) => {
-                    let crate::bir::shadow::LowerCandidate { arena: j, block, exports, asked_modules, mut stats, decisions, twice, unsealed, qualified, names } = candidate;
+                    let crate::bir::shadow::LowerCandidate { arena: j, block, exports, asked_modules, error, mut stats, decisions, twice, unsealed, qualified, names } = candidate;
                     // The exports are the lowering's (bir/lower/export.rs).
                     let unsealed = unit_program(unsealed.program.arena, unsealed.program.block, exports.clone(), None);
                     let mut new = unit_program(j, block, exports, shadow_side_effect);
@@ -1054,6 +1076,7 @@ impl LambdaCompiler {
                         stats,
                         programs: [deps.clone(), new],
                         asked: [asked, asked_modules],
+                        errors: [self.diagnostic, error],
                         locations: self.source_map_enabled.then(|| std::sync::Arc::new(self.lam_locs.clone())),
                     }))
                 }
@@ -1179,16 +1202,12 @@ impl LambdaCompiler {
     }
 
     pub(crate) fn take_diagnostic(&mut self) -> Option<LambdaDiagnostic> {
-        self.diagnostic.take()
+        let (loc, error) = self.diagnostic.take()?;
+        Some(LambdaDiagnostic { loc: self.lam_locs.get(loc), message: error.message() })
     }
 
-    pub(crate) fn report_diagnostic(&mut self, loc: &LamLoc, message: &str) {
-        if self.diagnostic.is_none() {
-            self.diagnostic = Some(LambdaDiagnostic {
-                loc: self.lam_locs.get(*loc),
-                message: message.to_string(),
-            });
-        }
+    pub(crate) fn report_diagnostic(&mut self, loc: &LamLoc, error: ProgramError) {
+        self.diagnostic.get_or_insert((*loc, error));
     }
 
     fn compile_apply_call(
