@@ -1083,7 +1083,7 @@ impl<'a> Walker<'a> {
         let (owner, position) = self.resolve(found)?;
         if self.decls.uses.warn_ambiguous {
             self.collect(found, &mut candidates);
-            let row = self.other_types(owner, 0, Fit::No)?;
+            let row = self.other_types(owner, 0, false, Fit::No)?;
             self.warn_ambiguous(&[key.name()], row, loc, false);
         }
         self.use_member(found, key, owner, loc)?;
@@ -1096,14 +1096,20 @@ impl<'a> Walker<'a> {
     /// once, as a run of `Members::chosen` from the answer on; empty when there is
     /// one. Only when warning 41 is on. 1 step a candidate and type found
     /// before it, as in OCaml.
-    fn other_types(&mut self, owner: u32, written: usize, fit: Fit) -> Result<usize, Stop> {
+    fn other_types(
+        &mut self,
+        owner: u32,
+        written: usize,
+        closed: bool,
+        fit: Fit,
+    ) -> Result<usize, Stop> {
         let start = self.decls.uses.chosen.len();
         self.decls.uses.chosen.push(owner);
         let mut at = 1;
         while let Some(&found) = self.decls.uses.candidates.get(at) {
             at += 1;
             let (other, _) = self.resolve(found)?;
-            if fit != Fit::No && self.fit(other, written, fit == Fit::Whole)? < fit {
+            if fit != Fit::No && self.fit(other, written, closed)? < fit {
                 continue;
             }
             let end = self.decls.uses.chosen.len();
@@ -1273,7 +1279,7 @@ impl<'a> Walker<'a> {
                 if self.decls.uses.warn_ambiguous {
                     // The candidates before this one do not fit.
                     self.collect(found, &mut candidates);
-                    let types = self.other_types(owner, first, Fit::Whole)?;
+                    let types = self.other_types(owner, first, closed, Fit::Whole)?;
                     if self.decls.uses.chosen.len() > types {
                         let types = self.decls.uses.chosen.split_off(types);
                         ambiguous.push((name, types));
