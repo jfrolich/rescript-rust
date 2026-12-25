@@ -167,9 +167,14 @@ impl<'a> Walker<'a> {
     pub(super) fn parameter(&mut self, pattern: PatIdx, ty: Ty) -> Result<(), Stop> {
         self.begin_patterns();
         let generic = self.node_of(ty).level == GENERIC;
-        if !generic && is_var(self.annot.arena, pattern) {
-            self.pattern(pattern, ty, BinderKind::Variable)?;
-            return Ok(());
+        if !generic {
+            if self.leaf(pattern, ty, BinderKind::Variable)?.is_some() {
+                return Ok(());
+            }
+            if is_var(self.annot.arena, pattern) {
+                self.pattern(pattern, ty, BinderKind::Variable)?;
+                return Ok(());
+            }
         }
         self.annot.c.g.begin_def();
         let rows = self.w.pats.rows.len();
