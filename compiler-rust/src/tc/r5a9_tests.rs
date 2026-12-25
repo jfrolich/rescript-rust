@@ -19,6 +19,7 @@ use super::segment::{ExportKind, Segment};
 use super::unit::{Opens, Unit, Worker};
 use super::walk_oracle::{self, Around};
 use super::{Stop, member_oracle, steps};
+use crate::binary_ast::ppx::is_builtin_rank0_type_name;
 use crate::cmi::persistent_env::ModuleRegistry;
 use std::sync::Arc;
 
@@ -582,10 +583,21 @@ fn a_published_unit_is_read_as_todays() {
 }
 
 /// A type of the unit that has the name of a predefined one stays the unit's: in
-/// its text, and for a second unit, where it is not the predefined one.
+/// its text, and for a second unit, where it is not the predefined one. The
+/// frontend refuses a declaration of the other names (`is_builtin_rank0_type`,
+/// compiler/frontend/bs_ast_invariant.ml:96).
 #[test]
 fn an_own_type_is_not_the_predefined_one_of_its_name() {
-    for name in PREDEFINED.map(|declared| declared.name) {
+    let names = PREDEFINED.map(|declared| declared.name).into_iter();
+    let names: Vec<_> = names
+        .filter(|name| !is_builtin_rank0_type_name(name))
+        .collect();
+    assert!(
+        ["array", "list", "dict"]
+            .iter()
+            .all(|name| names.contains(name))
+    );
+    for name in names {
         let text = format!(
             "type {name}<'a> = Own('a)\ntype u<'b> = {name}<'b>\ntype r<'b> = {{f: {name}<'b>}}\n\
              let f = (x: {name}<_>) => x"
