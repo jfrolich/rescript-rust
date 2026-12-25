@@ -1,0 +1,1 @@
+- Accept a record rest whose field is used at both types a GADT case gives it, such as `(rest.right, rest.right ++ "!")`. It was refused with "This instance of string is ambiguous".
