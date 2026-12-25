@@ -149,13 +149,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         args: &[NodeId],
     ) -> Result<NodeId, Unsupported> {
         use crate::bir::{bridge, engine::Engine, l::beta};
-        // Align source identities with temporaries already allocated by J.
-        while self.source.vars.len() < self.arena.vars.len() {
-            let var = VarId(self.source.vars.len() as u32);
-            self.source.new_var_id(self.arena.vars.name(var), self.arena.vars.order(var));
-            self.source.vars.flags[var.index()] = self.arena.vars.flags[var.index()];
-        }
-        let first_var = self.source.vars.len();
+        let first_var = self.align_source_variables();
         self.inline_globals.extend(self.arena.pools.j_modules[self.inline_globals.len()..].iter().map(|module| module.id));
         let mut globals = std::mem::take(&mut self.inline_globals);
         let mut foreign = std::mem::take(&mut self.inline_foreign);
@@ -221,21 +215,86 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             self.idents.push(Ident::new(old.name_atom(), self.source.vars.order(var) as i32, old.flags()));
         }
         self.inline_engine.stats.labels.clear();
-        for i in first_var..self.source.vars.len() {
+        self.adopt_source_variables(first_var);
+        for &id in &self.inline_globals[self.arena.pools.j_modules.len()..] {
+            self.arena.pools.j_modules.push(crate::js_ir::ModuleId { id, kind: crate::js_ir::Kind::Ml, dynamic_import: false });
+            self.module_constants.push(ModuleConstants::Unread);
+        }
+        self.extend_source_tables();
+        Ok(reduced)
+    }
+
+    /// Give the source arena the variables the lowering made since the last
+    /// call, so that both number the next one alike; its number. Cost: one
+    /// step per such variable.
+    fn align_source_variables(&mut self) -> usize {
+        while self.source.vars.len() < self.arena.vars.len() {
+            let var = VarId(self.source.vars.len() as u32);
+            self.source.new_var_id(self.arena.vars.name(var), self.arena.vars.order(var));
+            self.source.vars.flags[var.index()] = self.arena.vars.flags[var.index()];
+        }
+        self.source.vars.len()
+    }
+
+    /// The source variables from number `first` on, in the lowering's arena
+    /// too. Cost: one step per variable.
+    fn adopt_source_variables(&mut self, first: usize) {
+        for i in first..self.source.vars.len() {
             let var = VarId(i as u32);
             let made = self.arena.new_var_id(self.source.vars.name(var), self.source.vars.order(var));
             assert_eq!(made, var);
             self.arena.vars.flags[i] = self.source.vars.flags[i];
         }
-        for &id in &self.inline_globals[self.arena.pools.j_modules.len()..] {
-            self.arena.pools.j_modules.push(crate::js_ir::ModuleId { id, kind: crate::js_ir::Kind::Ml, dynamic_import: false });
-            self.module_constants.push(ModuleConstants::Unread);
-        }
+    }
+
+    /// Rows for new source nodes, functions and variables in the tables that
+    /// have one for each. Cost: one step per new row.
+    fn extend_source_tables(&mut self) {
         self.arena.func_owners.resize(self.arena.vars.funcs.len(), None);
         self.awaited_units.resize(self.arena.vars.len(), false);
         self.invalid_module_paths.resize(self.source.nodes.len(), false);
         self.switch_facts.resize(self.source.nodes.len(), super::switch::Facts::default());
-        Ok(reduced)
+    }
+
+    /// Whether the source `root` binds a variable or makes a function or a
+    /// static catch. Cost: at most one step per node of `root`, on the stack
+    /// of `exits_to_pending`.
+    pub(super) fn binds(&mut self, root: NodeId) -> bool {
+        let mut work = std::mem::take(&mut self.catch_work);
+        work.push(root);
+        let mut found = false;
+        while let Some(node) = work.pop() {
+            let view = self.source.view(node);
+            found = matches!(
+                view,
+                View::Let { .. } | View::LetRec { .. } | View::Fun { .. } | View::Catch { .. }
+                    | View::Try { .. } | View::For { .. } | View::ForOf { .. } | View::ForAwaitOf { .. }
+            );
+            if found {
+                break;
+            }
+            work.extend((0..view.child_count()).map(|i| view.child_at(i)));
+        }
+        work.clear();
+        self.catch_work = work;
+        found
+    }
+
+    /// A copy of the source `root` for a place where OCaml compiles the same
+    /// lambda a second time. Its binders are variables of their own with the
+    /// identifiers of their sources, as in OCaml, so both copies print the
+    /// same names. Cost: O(nodes of `root`), all of which are lowered.
+    pub(super) fn copy_source(&mut self, root: NodeId) -> NodeId {
+        self.copy_named(|state, vars| {
+            let first_var = state.align_source_variables();
+            state.swap_fragment_tables();
+            state.source.func_owners.resize(state.source.vars.funcs.len(), None);
+            let copy = state.source.copy_subtree_recording(root, &[], vars, &mut Vec::new());
+            state.swap_fragment_tables();
+            state.adopt_source_variables(first_var);
+            state.extend_source_tables();
+            copy
+        })
     }
 
     /// C:320 call_info_of_apply_status. Local calls never consult export arity.
