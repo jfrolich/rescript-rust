@@ -10,6 +10,7 @@ mod jsx;
 
 use crate::fast_hash::{AHashMap as HashMap, AHashSet as HashSet};
 use std::path::Path as StdPath;
+use std::sync::Arc;
 
 use crate::context::IdGenerator;
 use crate::diagnostics::{Warning, WarningConfig};
@@ -23,7 +24,7 @@ use crate::lambda::lam_constant::{
     ConstructorRuntimeTag, ConstructorTag as PointerConstructorTag, PointerInfo,
 };
 use crate::lambda::lam_primitive::{ExternalModuleName, ImportSource, Mutable};
-use crate::lambda::lam_tag_info::{SparseFields, TagInfo};
+use crate::lambda::lam_tag_info::{LabelList, SparseFields, TagInfo};
 use crate::lambda::{
     ApInfo, FieldDbgInfo, FunctionAttribute, InlineAttribute, Primitive,
     SetFieldDbgInfo,
@@ -485,11 +486,10 @@ pub struct RawLambdaConverter<'a, B: RawLambdaBuilder> {
     warnings: Vec<TypeCoreWarning>,
     warning_config: WarningConfig,
     preserve_expanded_sparse_records: bool,
-    /// `SparseFields::list` of a record type, by its labels' names in
-    /// JavaScript and whether they are optional, from 1 on; and of the types
-    /// that were looked up.
-    label_lists: HashMap<Vec<(String, bool)>, u32>,
-    label_list_numbers: HashMap<crate::types::decl::LabelArrayRef, u32>,
+    /// The lists of labels of the record types that were built, each once,
+    /// numbered from 1 on; and that of each type that was looked up.
+    label_lists: HashSet<Arc<LabelList>>,
+    label_list_of: HashMap<crate::types::decl::LabelArrayRef, Arc<LabelList>>,
     /// `Translmod.implementation.flat_make_paths`, set by the driver from the
     /// final signature.
     flat_make_paths: Vec<crate::lambda::FlatMakePath>,
@@ -526,8 +526,8 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             warnings: Vec::new(),
             warning_config: WarningConfig::new(),
             preserve_expanded_sparse_records: false,
-            label_lists: HashMap::new(),
-            label_list_numbers: HashMap::new(),
+            label_lists: HashSet::new(),
+            label_list_of: HashMap::new(),
             flat_make_paths: Vec::new(),
             lam_locs: crate::raw_lambda::loc::LamLocBuilder::new(arena),
             b,
@@ -561,8 +561,8 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             warnings: Vec::new(),
             warning_config: WarningConfig::new(),
             preserve_expanded_sparse_records: false,
-            label_lists: HashMap::new(),
-            label_list_numbers: HashMap::new(),
+            label_lists: HashSet::new(),
+            label_list_of: HashMap::new(),
             flat_make_paths: Vec::new(),
             lam_locs: crate::raw_lambda::loc::LamLocBuilder::new(arena),
             b,
@@ -597,8 +597,8 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             warnings: Vec::new(),
             warning_config: WarningConfig::new(),
             preserve_expanded_sparse_records: false,
-            label_lists: HashMap::new(),
-            label_list_numbers: HashMap::new(),
+            label_lists: HashSet::new(),
+            label_list_of: HashMap::new(),
             flat_make_paths: Vec::new(),
             lam_locs: crate::raw_lambda::loc::LamLocBuilder::new(arena),
             b,
@@ -2704,25 +2704,32 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         self.record_of(env, loc, fields, base_lam, empty_repres, &mut TypedFields)
     }
 
-    /// `SparseFields::list` of the record type with the labels `labels`,
+    /// `SparseFields::labels` of the record type with the labels `labels`,
     /// the array `lbl_all`. Cost: one lookup, and for the first literal of a
     /// type one step per label.
-    fn label_list_number(
+    fn label_list(
         &mut self,
         lbl_all: crate::types::decl::LabelArrayRef,
         labels: &[LabelDescription],
-    ) -> u32 {
-        if let Some(&number) = self.label_list_numbers.get(&lbl_all) {
-            return number;
+    ) -> Arc<LabelList> {
+        if let Some(list) = self.label_list_of.get(&lbl_all) {
+            return list.clone();
         }
-        let names = labels
+        let labels = labels
             .iter()
             .map(|lbl| (label_runtime_name(lbl), lbl.lbl_optional))
             .collect();
-        let next = self.label_lists.len() as u32 + 1;
-        let number = *self.label_lists.entry(names).or_insert(next);
-        self.label_list_numbers.insert(lbl_all, number);
-        number
+        let new = LabelList { labels, number: self.label_lists.len() as u32 + 1 };
+        let list = match self.label_lists.get(&new) {
+            Some(list) => list.clone(),
+            None => {
+                let list = Arc::new(new);
+                self.label_lists.insert(list.clone());
+                list
+            }
+        };
+        self.label_list_of.insert(lbl_all, list.clone());
+        list
     }
 
     /// [`Self::convert_record_raw`] over fields `how` lowers: those of a
@@ -2792,8 +2799,8 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                 && all_labels
                     .iter()
                     .all(|lbl| lbl.lbl_repres == RecordRepresentation::RecordRegular);
-            // The number of the type's labels, for the block's `SparseFields`.
-            let label_list = lbl_all.filter(|_| compact).map(|lbl_all| self.label_list_number(lbl_all, all_labels));
+            // Every label of the type, for the block's `SparseFields`.
+            let label_list = lbl_all.filter(|_| compact).map(|lbl_all| self.label_list(lbl_all, all_labels));
 
             // `fields_by_position` (translcore.ml:1030-1035): each label
             // with the field the literal writes for it, in position order.
@@ -2806,10 +2813,9 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             let slots = if compact { fields.len() } else { all_labels.len() };
             let mut elems = Vec::with_capacity(slots);
             let mut fields_info = Vec::with_capacity(slots);
-            let mut sparse = label_list.map(|list| SparseFields {
-                count: all_labels.len(),
+            let mut sparse = label_list.map(|labels| SparseFields {
                 positions: Vec::with_capacity(slots),
-                list,
+                labels,
             });
             for (position, (lbl, field)) in all_labels.iter().zip(written).enumerate() {
                 let (lbl, value) = match (field, &init_var) {
@@ -3996,10 +4002,14 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         let rb = self.b;
         if matches!(
             module_expr.mod_type,
-            crate::types::decl::ModuleType::MtyAlias(_, _)
+            crate::types::decl::ModuleType::MtyAlias(
+                crate::types::decl::AliasPresence::MtaAbsent,
+                _
+            )
         ) {
-            // OCaml lowers plain module aliases to Const_module_alias here.
-            // They stay compile-time-only unless a later dynamic import/pack
+            // translmod.ml:260: an absent alias is Const_module_alias. A
+            // present one, as `P.N.Al` below an alias `N`, is its module.
+            // Absent ones stay compile-time-only unless a later dynamic import/pack
             // path reifies the module reference, so static aliases must not
             // contribute a required JS import on their own.
             return self.apply_coercion_raw(
@@ -4163,7 +4173,10 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                 if matches!(composed, ModuleCoercion::Tcoerce_alias(..))
                     && matches!(
                         self.ta.module_expr(*inner).mod_type,
-                        crate::types::decl::ModuleType::MtyAlias(_, _)
+                        crate::types::decl::ModuleType::MtyAlias(
+                            crate::types::decl::AliasPresence::MtaAbsent,
+                            _
+                        )
                     )
                 {
                     // OCaml recurses with `transl_module` into `inner` first,
@@ -4186,7 +4199,10 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                 if matches!(cc, ModuleCoercion::Tcoerce_alias(..))
                     && matches!(
                         module_expr.mod_type,
-                        crate::types::decl::ModuleType::MtyAlias(_, _)
+                        crate::types::decl::ModuleType::MtyAlias(
+                            crate::types::decl::AliasPresence::MtaAbsent,
+                            _
+                        )
                     )
                 {
                     self.note_possible_required_modules_from_module_expr(module_expr);
@@ -7193,38 +7209,48 @@ mod tests {
     }
 
     #[test]
-    fn plain_module_aliases_do_not_record_possible_required_modules() {
+    fn only_an_absent_module_alias_has_no_value() {
+        use crate::types::decl::AliasPresence;
         let typed_arena = crate::types::typedtree::TypedArena::new();
         let arena = ParseArena::new();
         let id_gen = IdGenerator::new();
         let ctx = TypeContext::new(std::sync::Arc::new(id_gen));
         let env = initial_env(&ctx);
         let side_effect = Ident::create_persistent("Side_effect");
-        let module_expr = crate::types::typedtree::ModuleExpr {
-            mod_desc: crate::types::typedtree::ModuleExprDesc::Tmod_ident(
-                crate::types::Path::pident(side_effect),
-                crate::parse_arena::Located::mknoloc(crate::parse_arena::LidentIdx(0)),
-            ),
-            mod_loc: crate::parse_arena::LocIdx::default(),
-            mod_type: crate::types::decl::ModuleType::MtyAlias(
-                crate::types::decl::AliasPresence::MtaPresent,
-                std::sync::Arc::new(crate::types::Path::pident(side_effect)),
-            ),
-            mod_env: EnvRef(0),
-            mod_attributes: Attributes::new(),
-        };
-
-        let rb = RawArena::new();
-
-        let mut converter = RawLambdaConverter::new(&arena, &typed_arena, &ctx, &env, &rb);
-        let lowered = converter.convert_module_expr_raw(&module_expr, &None);
-        let possible_required_modules = converter.take_possible_required_modules();
-
-        assert!(matches!(
-            rb.get().export(lowered),
-            Lambda::Lconst(Constant::ModuleAlias)
-        ));
-        assert!(possible_required_modules.is_empty());
+        // `module X = Side_effect` is `Mta_absent` (typemod.ml:1270); a module
+        // read below an alias of a functor's parameter is `Mta_present`
+        // (mtype.ml:96) and translates to the module (translmod.ml:259-264),
+        // which the unit then may require (`required_modules`,
+        // lam_compile_main.ml).
+        for presence in [AliasPresence::MtaAbsent, AliasPresence::MtaPresent] {
+            let module_expr = crate::types::typedtree::ModuleExpr {
+                mod_desc: crate::types::typedtree::ModuleExprDesc::Tmod_ident(
+                    crate::types::Path::pident(side_effect),
+                    crate::parse_arena::Located::mknoloc(crate::parse_arena::LidentIdx(0)),
+                ),
+                mod_loc: crate::parse_arena::LocIdx::default(),
+                mod_type: crate::types::decl::ModuleType::MtyAlias(
+                    presence,
+                    std::sync::Arc::new(crate::types::Path::pident(side_effect)),
+                ),
+                mod_env: EnvRef(0),
+                mod_attributes: Attributes::new(),
+            };
+            let rb = RawArena::new();
+            let mut converter = RawLambdaConverter::new(&arena, &typed_arena, &ctx, &env, &rb);
+            let lowered = converter.convert_module_expr_raw(&module_expr, &None);
+            let required = converter.take_possible_required_modules();
+            let lowered = rb.get().export(lowered);
+            match presence {
+                AliasPresence::MtaAbsent => {
+                    assert!(matches!(lowered, Lambda::Lconst(Constant::ModuleAlias)))
+                }
+                AliasPresence::MtaPresent => {
+                    assert!(matches!(lowered, Lambda::LglobalModule(id) if id.same(&side_effect)))
+                }
+            }
+            assert_eq!(required.len(), usize::from(presence == AliasPresence::MtaPresent));
+        }
     }
 
     #[test]

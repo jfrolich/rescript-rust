@@ -16211,13 +16211,20 @@ offer_unit_to_checker
     `publish`. Those are, until their steps: a unit with any warning (step C), and
     one whose output needs every type (below).
 
-    *Any warning* is more than a row in `Scopes::warnings` after `check_unit`. That has the
-    rows of the uses and of the delayed matches (`WarningKind::Match`, text in
-    `WalkState::found`), but no `Unused` and no `UnusedOpen`: `check_delayed` passes over
-    the binders and opens in `Scopes::armed`, and only tests call `Scopes::finish`. The fork
-    would lose the warning of an unused variable. So it needs the marks of what the unit
-    exports (117) and then `finish_entry` for each such entry, in the order armed, before it
-    asks. Without the marks every exported type would count as unused.
+    *Any warning* is what `Checked::report` (118) says, asked before `publish`: a unit with a
+    warning in it takes the old road, and so does one for which it is `Err` (41, 4 for a type
+    of another unit, a `@deprecated` whose text does not decode). An empty report means that
+    there is none only when the end of a unit tells the unused items: the marks of what the
+    unit exports (117), then `finish_entry` for each binder and open in `Scopes::armed`, in
+    order. R5b-1 builds that, and the fork accepts no unit before it is in. A use of
+    something deprecated declines no unit any more, so nothing but the report stops one.
+
+    *The set a unit begins with* is `Unit::warnings`, the driver's: options, leading attributes
+    unless the frontend applied them, the file's flags
+    (`driver::unit_warning_config`). With another set the report would miss a warning that is
+    on, or send a unit down the old road for one that is off.
+    Step C also has to set `WalkState::let_unwrap` from the driver, which nothing but a test
+    does: without it warning 8 of a `let` lacks its hint about `let?`.
     Test: one unit for each kind of warning, under `new`: the old road takes it and today's
     text is printed once.
 163. **A segment is the publication.** Its old form (`to_old`) is what the registry
@@ -16228,14 +16235,15 @@ offer_unit_to_checker
     and a reader on either road converts nothing. A unit of the old road is
     converted by its first reader of the new one, as now.
 
-    *The hash is not today's after all.* `cmi/graph_hash.rs` numbers the nodes, so `(int, int)`
-    with one `int` node and with two are two interfaces (`sharing_is_hashed`). The checkers
-    may share closed nodes differently, and one checker may by the order of its work. So on
-    the new road a closed node is hashed by its content, once a node and bottom up. Closed is
-    a node with no variable, no open row and no cycle below it. All others keep their number
-    at first visit, those on a cycle too: `[#a('t)] as 't` has no bottom to start from.
-    A cycle entered at two of its nodes may give two hashes, which is a rebuild too many. The
-    walk stays linear.
+    *Sharing is part of the hash*, of closed nodes too: every node has its number at first
+    visit, as `cmi/graph_hash.rs` has it (`sharing_is_hashed`). A reader can see it, in OCaml
+    as here. With `type il = list<int>` and `let g = (y: il) => f(y)`, `g` is
+    `il => list<int>` over `external f: list<int> => list<int> = "f"`, and `il => il` over
+    `external f: (list<int> as 'a) => 'a = "f"`. A hash by content would not rebuild the unit
+    of `g` when `f` goes from one to the other.
+    So what a unit shares has to follow from its source and from what it reads, never from
+    the order of work, the units the worker had before, or the number of threads. Where it
+    does not, the checker is wrong, and the hash does not hide it.
 
     *The road is a seed of the hash.* An edited unit can change its road between two builds,
     and so can every unit when the choice of the checker changes, which the recorded identity
@@ -16244,9 +16252,9 @@ offer_unit_to_checker
     stays: the identity has the hash of the compiler (`BSC_HASH`, `build/compiler_info.rs`),
     so a build by another compiler starts clean.
 
-    Tests, step E: a closed node shared and not shared gives one digest, one variable and two
-    give two; a row on a cycle, shared and not, ends, in steps linear in its nodes; one
-    interface has different digests on the two roads.
+    Tests, step E: the two forms of `f` give two digests, one variable and two give two; a
+    unit checked first in a worker and again after 100 others gives one; a row on a cycle
+    ends, in steps linear in its nodes; one interface has different digests on the two roads.
 
 **What the lowering reads.** Found by reading `raw_lambda/{convert,matching,typeopt}.rs`.
 Everything else in a typed node is `TypeExprRef::null()`.

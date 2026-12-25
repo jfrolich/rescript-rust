@@ -30337,11 +30337,34 @@ does not come to the dict pattern, both give the example:
   type, today's checker refuses as OCaml does and the new one accepts. What
   OCaml accepts has the same type in the new checker: the left operand's type
   only becomes known, never another one.
+  When both refuse, the error can stand at another operand: at the one that does
+  not fit the left one's type, instead of at the left one.
+
+  ```rescript
+  let real = (x: float) => x
+  let h = x => x + {let _ = real(x); 1n}
+  ```
+
+  OCaml reports `x`, a `float` where a `bigint` is expected, the new checker `1n`,
+  as both do for `x => {let _ = real(x); x + 1n}`. Today's checker reports `1n`
+  too, and `x`, as OCaml, when `real` takes an abbreviation of `float`. The new
+  checker's answer is always the one of the program that says the type before the
+  operator (`an_operand_settled_by_the_other_is_as_if_settled_before`).
+  Of 1,980 such programs (12 operators, 5 types said, 11 ends of the right
+  operand, 3 shapes) OCaml answers 1,320 alike, refuses 312 that the new checker
+  accepts, and has the error elsewhere in 348; with the type said before the
+  operator all 1,980 are answered alike, in verdict and place.
 - **N-3, warnings once.** OCaml and today's checker type an operand again to give
   it the other one's type, so what is warned of in it is warned of twice, and
   2^n times below `n` operators nested to the right. The new checker types it once
   and warns once. `1 + (1 + (1 + switch x { | Some(_) => 1 }))` gives warning 8
   eight times in OCaml.
+- **N-4, a deprecated constant constructor of a match warns once.** OCaml types a
+  constant constructor again when it checks which cases are unused, and reports its
+  deprecation a second time at the same place. With `Old.v` of `@deprecated B(int)`,
+  `@deprecated D` and others, `switch (x: Old.v) { | B(_) => 1 | D => 2 | _ => 3 }`
+  gives 3 warnings in OCaml, 2 of them for `D`, and 2 in today's checker and in the
+  new one.
 
 ## O — a match the compiler takes for complete
 
@@ -30394,37 +30417,6 @@ compiled with less knowledge of the value than the check had.
 
   `f(dict{}, (true, K3_0x), #c(1))` matches no case and gives 5, in OCaml and
   here. The JavaScript is the same.
-
-## P — a recursive module that only names itself
-
-```rescript
-module type S = {}
-module rec A: S = {
-  module B = A
-}
-let a: module(S) = module(A)
-Console.log(a)
-```
-
-OCaml writes `let A;` and never assigns it, so this logs nothing:
-
-```js
-console.log();
-
-let A;
-```
-
-Here `A` is the empty module it was declared as, and `{}` is logged:
-
-```js
-let A = {};
-
-console.log(A);
-```
-
-`scripts/test_error_output_parity.sh` lists the fixture
-`super_errors/fixtures/unused_module_in_recursive_module_body.res`, of this form,
-in `KNOWN_JAVASCRIPT_DIFFERENCES`.
 
 ## Q — the numbers of two types with one name
 

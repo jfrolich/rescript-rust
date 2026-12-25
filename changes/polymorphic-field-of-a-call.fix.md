@@ -1,0 +1,1 @@
+- Refuse a value of a polymorphic record field that is less general than the field when the value is a call, such as `{f: id(o)}` with `o: string => int`; the program could fail when run.
