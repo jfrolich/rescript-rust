@@ -238,6 +238,11 @@ fn record(fields: usize) -> TagInfo {
     TagInfo::record((0..fields).map(|i| (format!("f{i}"), true)).collect(), crate::parser::ast::MutableFlag::Immutable)
 }
 
+/// What the text of a [`T::Template`] stands for.
+fn cooked(source: &str) -> String {
+    source.replace("\\n", "\n")
+}
+
 fn number(t: &T) -> Number {
     match t {
         Float(f) => Number::Float(FloatLit { f: (*f).into() }),
@@ -257,7 +262,7 @@ fn legacy(t: &T, a: &mut JsArena) -> Expr {
         Float(_) | Big(..) => ExprKind::Number(a.number_id(number(t))),
         Str(s) => ExprKind::Str(a.str(s)),
         Template(s) => {
-            ExprKind::TemplateLiteral(a.template_id(StringLiteral::Valid { source: (*s).into(), semantic: (*s).into() }))
+            ExprKind::TemplateLiteral(a.template_id(StringLiteral::Valid { source: (*s).into(), semantic: cooked(s).into() }))
         }
         Bool(value) => ExprKind::Bool(*value),
         Null => ExprKind::Null,
@@ -375,7 +380,7 @@ fn built_plain<'a>(t: &T, b: &mut Builder<'a>, pool: &mut Pool) -> J<'a> {
             b.string(s, id)
         }
         Template(s) => {
-            pool.segment(s, s);
+            pool.segment(s, &cooked(s));
             let (id, mark) = (pool.end_template(), b.mark());
             b.template([*s].into_iter(), mark, id)
         }

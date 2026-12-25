@@ -86,7 +86,6 @@ REASONS = [
     "ModulePath",
     "ExpansionLimit",
     "RecordAttribute",
-    "DeprecatedType",
     "RuntimeAnnotation",
     "FfiExternal",
     "DerivedItem",

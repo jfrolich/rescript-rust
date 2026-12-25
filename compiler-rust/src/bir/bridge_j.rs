@@ -193,6 +193,10 @@ struct Importer {
     ids: Vec<Ident>,
     modules: AHashMap<js::ModuleId, ImportId>,
     params: AHashMap<j::FunId, VarSpan>,
+    /// The identifiers that a binder the walk has entered binds.
+    bound: crate::fast_hash::AHashSet<Ident>,
+    /// What an identifier stood for outside the binders the walk is in.
+    outer: Vec<(Ident, VarId)>,
     existing_loop_depth: usize,
     rest_binders: crate::fast_hash::AHashSet<VarId>,
     identity_error: Option<Unsupported>,
@@ -291,7 +295,70 @@ impl Importer {
             }
         })
     }
+    /// `ids` are bound where the walk stands. When one of them was bound at
+    /// another place, all get variables of their own, side by side, which print
+    /// as the first (`VarTable::j_origin`), up to [`Importer::leave`]. OCaml
+    /// compiles the default of a variant for each of two sides, with what it
+    /// binds (compiler/core/lam_compile.ml:886-891). O(ids).
+    fn bind(&mut self, ids: &[Ident]) {
+        let again = ids.iter().any(|id| self.bound.contains(id));
+        for &id in ids {
+            self.bound.insert(id);
+            if again {
+                let old = self.var(id);
+                let var = self.b.new_var_id(id.name_atom(), id.stamp() as u32);
+                self.ids.push(id);
+                self.b.vars.j_origin[var.index()] = self.b.vars.origin(old);
+                self.vars.insert(id, var);
+                self.outer.push((id, old));
+            }
+        }
+    }
+    /// The walk is out of the binders it entered after `outer` was `len` long.
+    /// O(the identifiers bound again there).
+    fn leave(&mut self, len: usize) {
+        for (id, var) in self.outer.drain(len..).rev() {
+            self.vars.insert(id, var);
+        }
+    }
+    /// What the declarations of the statement list `block` bind, one step per
+    /// statement and per rest field.
+    fn bind_block(&mut self, a: &j::JsArena, block: &[j::Stmt]) {
+        for &stmt in block {
+            let j::StmtKind::Variable(id) = a.sk(stmt) else { continue };
+            let declared = a.var(id);
+            self.bind(&[declared.ident]);
+            if let Some(value) = declared.value
+                && let j::ExprKind::RecordRest(fields, _) = a.ek(value)
+            {
+                for id in a.rest(fields).iter().filter_map(|field| field.ident) {
+                    self.bind(&[id]);
+                }
+            }
+        }
+    }
     fn enter(&mut self, a: &j::JsArena, s: Source<'_>) -> Result<(), Unsupported> {
+        match s {
+            Source::Block(block) => self.bind_block(a, block),
+            Source::Stmt(stmt) => match a.sk(stmt) {
+                j::StmtKind::Block(block) => self.bind_block(a, a.stmts(block)),
+                j::StmtKind::ForRange(id) if a.for_range(id).init.is_some() => {
+                    self.bind(&[a.ident(a.for_range(id).ident)]);
+                }
+                j::StmtKind::ForOf(id) | j::StmtKind::ForAwaitOf(id) => self.bind(&[a.ident(a.for_of(id).ident)]),
+                j::StmtKind::Try(id) => {
+                    if let Some((id, _)) = a.try_info(id).catch {
+                        self.bind(&[a.ident(id)]);
+                    }
+                }
+                _ => {}
+            },
+            Source::Expr(e) => {
+                if let j::ExprKind::Fun(f) = a.ek(e) {
+                    self.bind(a.ident_slice(a.fun(f).params));
+                }
+            }
+        }
         if let Source::Stmt(stmt) = s {
             if let j::StmtKind::ForRange(id) = a.sk(stmt) {
                 if a.for_range(id).init.is_none() {
@@ -787,7 +854,8 @@ fn mutable(m: MutableFlag) -> u16 {
 pub fn import_js(p: &j::JsDepsProgram) -> Result<Imported, Unsupported> {
     enum Work<'a> {
         Enter(Source<'a>),
-        Finish(Source<'a>, usize),
+        /// The children, and the length of `Importer::outer` before it.
+        Finish(Source<'a>, usize, usize),
     }
     let a = &p.program.arena;
     let mut i = Importer::default();
@@ -802,9 +870,10 @@ pub fn import_js(p: &j::JsDepsProgram) -> Result<Imported, Unsupported> {
         match task {
             Work::Enter(s) => {
                 steps += 1;
+                let outer = i.outer.len();
                 i.enter(a, s)?;
                 let start = work.len();
-                work.push(Work::Finish(s, 0));
+                work.push(Work::Finish(s, 0, outer));
                 children(a, s, |child| work.push(Work::Enter(child)));
                 let n = work.len() - start - 1;
                 if n != 0 {
@@ -827,12 +896,13 @@ pub fn import_js(p: &j::JsDepsProgram) -> Result<Imported, Unsupported> {
                         *seen = true;
                     }
                 }
-                work[start] = Work::Finish(s, n);
+                work[start] = Work::Finish(s, n, outer);
                 work[start + 1..].reverse();
             }
-            Work::Finish(s, n) => {
+            Work::Finish(s, n, outer) => {
                 let start = values.len() - n;
                 let v = i.build(a, s, &values[start..])?;
+                i.leave(outer);
                 values.truncate(start);
                 values.push(v);
             }
@@ -1613,6 +1683,37 @@ mod tests {
             side_effect: Some("retained reason".into()),
         }
     }
+    /// One identifier bound in two branches, by a declaration and as a
+    /// parameter, with a read in each: every place has a variable of its own,
+    /// and the same names come back.
+    #[test]
+    fn an_identifier_bound_at_two_places_is_two_variables() {
+        let mut a = j::JsArena::new();
+        let branch = |a: &mut j::JsArena| {
+            let read = |a: &mut j::JsArena, n| {
+                let id = a.ident_id(ident(n));
+                let var = a.expr(E::Var(id));
+                a.stmt(S::Exp(var))
+            };
+            let one = a.expr(E::Null);
+            let value = a.var_id(j::VarDecl { ident: ident(1), value: Some(one), property: js::Property::Strict, ident_info: js::IdentInfo { used_stats: UsedStats::NA } });
+            let declared = a.stmt(S::Variable(value));
+            let body = [read(a, 1), read(a, 2), read(a, 3)];
+            let body = a.stmt_list(&body);
+            let params = a.ident_list(&[ident(2), ident(3)]);
+            let function = a.fun_id(j::FunInfo { is_method: false, params, loop_params: None, body, return_unit: false, async_: false, directive: None });
+            let function = a.expr(E::Fun(function));
+            let function = a.stmt(S::Exp(function));
+            a.stmt_list(&[declared, function])
+        };
+        let (then_, else_) = (branch(&mut a), branch(&mut a));
+        let test = a.expr(E::Bool(true));
+        let stmt = a.stmt(S::If(test, then_, else_));
+        let p = program(a, vec![stmt]);
+        roundtrip(&p);
+        assert_eq!(import_js(&p).unwrap().idents.len(), 6);
+    }
+
     fn roundtrip(p: &j::JsDepsProgram) {
         let imported = import_js(p).unwrap();
         imported.arena.validate(Some(imported.root)).unwrap();
