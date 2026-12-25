@@ -16142,7 +16142,8 @@ field the question is open again.
 - A coercion whose target names a type variable declines until R5b-1 has the half of an annotation that waits. A pair R6e has to answer sets
   `Checker::undecided`; the unit declines when the coercion comes to `subtype`. A coercion the enlarged target answers does not ask.
 
-**Declines, with an owner.** Coercions of data types, `int`, `string`: R6e. `private` without a row variable: R6f. A tag's or a field's warning attribute:
+**Declines, with an owner.** Coercions of data types, `int`, `string`: R6e. A type written `| ...a | C` declines (`VariantSpread`, R6e), so its pattern
+`...a` is reached by no program with such a type: R6e runs the pattern's programs too. `private` without a row variable: R6f. A tag's or a field's warning attribute:
 R5b-5. `check_partial` and `check_unused` still decline (R5b-4), so step 2 of the slice waits for them. `Policy::Univars`: as before.
 
 **Expected instructions**, estimated from 2.2 and 3.3, without children; to be contradicted by measuring.

@@ -602,6 +602,9 @@ impl Checker {
             if self.g.nodes[parameter.0 as usize].tag() == VAR {
                 self.g.link(parameter, given);
             } else if self.unify(parameter, given).is_err() {
+                // Not of a use that was checked where it is written: its arguments
+                // satisfy the constraint. The expansion of the general way unifies
+                // the same pairs, so it would clash there too.
                 return None;
             }
         }
@@ -757,7 +760,8 @@ impl Checker {
         varies
     }
 
-    /// Four generations of marks: what is known of a row, by its node. O(1).
+    /// Four generations of marks: what is known of a row, by its node.
+    /// Amortized O(1), as [`Checker::fresh_marks`].
     fn row_marks(&mut self) -> [u32; 4] {
         std::array::from_fn(|_| self.fresh_marks())
     }
