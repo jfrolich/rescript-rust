@@ -2717,12 +2717,17 @@ impl Env {
 
     /// Find a local constraint.
     pub fn find_local_constraint(&self, path: &Path) -> Option<&TypeDeclaration> {
+        self.find_local_constraint_arc(path).map(|d| d.as_ref())
+    }
+
+    /// `find_local_constraint`, shared.
+    pub(crate) fn find_local_constraint_arc(&self, path: &Path) -> Option<&Arc<TypeDeclaration>> {
         // Local constraints only exist under GADT pattern refinement; skip
         // hashing the path in the common empty case.
         if self.data.local_constraints.is_empty() {
             return None;
         }
-        self.data.local_constraints.get(path).map(|d| d.as_ref())
+        self.data.local_constraints.get(path)
     }
 
     /// Iterate over all local constraints.

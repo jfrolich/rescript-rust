@@ -694,7 +694,7 @@ mod tests {
         let callee = a.var(f);
         let x = a.var(id);
         let y = a.var(id);
-        let call = a.apply_raw(callee, &[x, y], crate::lambda::ApInfo { loc: crate::lambda::LamLoc::NONE, status: crate::lambda::ApplyStatus::Na });
+        let call = a.apply_raw(callee, &[x, y], crate::lambda::ApInfo { loc: crate::lambda::LamLoc::NONE });
         let root = a.let_(LetKind::Alias, id, value, call);
         import_lambda(&a, root).unwrap();
         let root = crate::lambda::lam_pass_lets_dce::simplify_lets(&mut a, root);

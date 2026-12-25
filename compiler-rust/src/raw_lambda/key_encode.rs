@@ -739,7 +739,6 @@ impl KeyEncode for crate::lambda::lam_tag_info::RecordInlinedTag {
         self.name.encode(out);
         self.num_nonconst.encode(out);
         self.fields.encode(out);
-        self.logical_field_count.encode(out);
         self.mutable_flag.encode(out);
         self.runtime.encode(out);
     }
@@ -748,7 +747,7 @@ impl KeyEncode for crate::lambda::lam_tag_info::RecordInlinedTag {
 impl KeyEncode for crate::lambda::lam_tag_info::RecordTag {
     fn encode(&self, out: &mut KeyOut<'_>) {
         self.fields.encode(out);
-        self.logical_field_count.encode(out);
+        self.sparse.as_ref().map(|sparse| (sparse.count, &sparse.positions)).encode(out);
         self.mutable_flag.encode(out);
     }
 }
@@ -792,16 +791,6 @@ impl KeyEncode for crate::lambda::lam_tag_info::TagInfo {
                 fields.encode(out);
                 mutable_flag.encode(out);
             }
-        }
-    }
-}
-
-impl KeyEncode for crate::lambda::ApplyStatus {
-    fn encode(&self, out: &mut KeyOut<'_>) {
-        match self {
-            Self::Na => out.tag(0),
-            Self::InferFull => out.tag(1),
-            Self::Uncurry => out.tag(2),
         }
     }
 }

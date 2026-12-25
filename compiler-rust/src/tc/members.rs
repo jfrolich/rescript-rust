@@ -16,7 +16,7 @@ use super::scope::{
     Binder, BinderKind, Candidates, Found, Key, Namespace, OPEN_OVERRIDE, ResolvedKind, TableId,
     UNIT_MASK, Warning, WarningKind,
 };
-use super::segment::{DECL_PRIVATE, DeclarationKind, EXTENSION_PAYLOAD};
+use super::segment::{DECL_PRIVATE, DECL_UNBOXED, DeclarationKind, EXTENSION_PAYLOAD};
 use super::template::RELATIVE;
 use super::walk::typetexp::AnnotState;
 use super::walk::{ErrorKind, Walker};
@@ -52,6 +52,8 @@ pub struct Run {
     pub kind: u8,
     /// `type_private = Private`.
     pub private: bool,
+    /// `Record_unboxed`. A type of this unit declines with `Declined::Unboxed`.
+    pub unboxed: bool,
 }
 
 const NO_RUN: Run = Run {
@@ -60,6 +62,7 @@ const NO_RUN: Run = Run {
     row: NONE,
     kind: NOT_LOCAL,
     private: false,
+    unboxed: false,
 };
 
 /// The row of a member of another unit that no use has filled. Its name says
@@ -246,7 +249,9 @@ fn search(pairs: &[[u32; 2]], name: Name) -> Option<u32> {
 
 impl TypeTable {
     /// `expand_path` (compiler/ml/typecore.ml:810-819): the end of the chain of
-    /// manifests of a type, through private ones and re-exports. Two types
+    /// manifests of a type, through private ones and re-exports. It is
+    /// `expand_head` too of a type with members, which goes through a private
+    /// one of those (`find_type_expansion`, compiler/ml/env.ml:1036). Two types
     /// are one for the choice of a member when their ends are
     /// (`compare_type_path`, 821). Not while a group is open: its manifests are
     /// not captured yet.
@@ -329,15 +334,8 @@ impl<'a> Walker<'a> {
     /// one binary search of the unit's foreign types and a fill of 16 bytes a
     /// member, no step a member.
     pub fn members_of(&mut self, owner: u32) -> Run {
-        let row = self.decls.row_of(owner);
-        if row.kind != NOT_LOCAL {
-            return Run {
-                first: row.members,
-                len: row.member_len,
-                row: NONE,
-                kind: row.kind,
-                private: row.flags & super::decl::PRIVATE != 0,
-            };
+        if self.decls.row_of(owner).kind != NOT_LOCAL {
+            return self.known_members(owner);
         }
         let at = owner as usize;
         if let Some(&run) = self.decls.uses.runs.get(at)
@@ -366,6 +364,7 @@ impl<'a> Walker<'a> {
                 DeclarationKind::Open => OPEN,
             },
             private: declared.flags & DECL_PRIVATE != 0,
+            unboxed: declared.flags & DECL_UNBOXED != 0,
         };
         let runs = &mut self.decls.uses.runs;
         if at >= runs.len() {
@@ -373,6 +372,35 @@ impl<'a> Walker<'a> {
         }
         runs[at] = run;
         run
+    }
+
+    /// [`Walker::members_of`] of a type that a member in use belongs to. O(1).
+    pub fn known_members(&self, owner: u32) -> Run {
+        let row = self.decls.row_of(owner);
+        if row.kind == NOT_LOCAL {
+            return self.decls.uses.runs[owner as usize];
+        }
+        Run {
+            first: row.members,
+            len: row.member_len,
+            row: NONE,
+            kind: row.kind,
+            private: row.flags & super::decl::PRIVATE != 0,
+            unboxed: false,
+        }
+    }
+
+    /// Whether a type is a variant of another unit declared `@unboxed`. O(1).
+    pub fn is_foreign_untagged(&self, owner: u32) -> bool {
+        let run = self.known_members(owner);
+        if run.row == NONE {
+            return false;
+        }
+        let row = self.annot.st.foreign.rows[run.row as usize];
+        let segment = &*self.annot.scopes.units[row.unit as usize].segment;
+        // `TypeDecl::flags` tells it of a type that is no variant only.
+        let layout = segment.signature.type_details[row.declaration as usize].representation;
+        run.kind == VARIANT && segment.signature.layouts[layout as usize].unboxed
     }
 
     /// The member of type `owner` at `position`, its row filled. O(1); the
@@ -415,6 +443,11 @@ impl<'a> Walker<'a> {
     /// not. O(1).
     pub fn arity(&mut self, owner: u32, position: u32) -> u32 {
         let run = self.members_of(owner);
+        self.arity_in(run, position)
+    }
+
+    /// [`Walker::arity`] of a member of `run`. O(1).
+    pub fn arity_in(&self, run: Run, position: u32) -> u32 {
         let member = self.decls.members[(run.first + position) as usize];
         if member.name.0 != NONE {
             return member.flags >> MEMBER_ARGS_SHIFT;
@@ -890,7 +923,7 @@ impl<'a> Walker<'a> {
         let (owner, position) = self.resolve(found)?;
         if self.decls.uses.warn_ambiguous {
             self.collect(found, &mut candidates);
-            let row = self.other_types(owner, 0, Fit::No)?;
+            let row = self.other_types(owner, 0, false, Fit::No)?;
             self.warn_ambiguous(&[key.name()], row, loc, false);
         }
         self.use_member(found, key, owner, loc)?;
@@ -902,14 +935,20 @@ impl<'a> Walker<'a> {
     /// once, as a run of `Members::chosen` from the answer on; empty when there is
     /// one. Only when warning 41 is on. 1 step a candidate and type found
     /// before it, as in OCaml.
-    fn other_types(&mut self, owner: u32, written: usize, fit: Fit) -> Result<usize, Stop> {
+    fn other_types(
+        &mut self,
+        owner: u32,
+        written: usize,
+        closed: bool,
+        fit: Fit,
+    ) -> Result<usize, Stop> {
         let start = self.decls.uses.chosen.len();
         self.decls.uses.chosen.push(owner);
         let mut at = 1;
         while let Some(&found) = self.decls.uses.candidates.get(at) {
             at += 1;
             let (other, _) = self.resolve(found)?;
-            if fit != Fit::No && self.fit(other, written, fit == Fit::Whole)? < fit {
+            if fit != Fit::No && self.fit(other, written, closed)? < fit {
                 continue;
             }
             let end = self.decls.uses.chosen.len();
@@ -1079,7 +1118,7 @@ impl<'a> Walker<'a> {
                 if self.decls.uses.warn_ambiguous {
                     // The candidates before this one do not fit.
                     self.collect(found, &mut candidates);
-                    let types = self.other_types(owner, first, Fit::Whole)?;
+                    let types = self.other_types(owner, first, closed, Fit::Whole)?;
                     if self.decls.uses.chosen.len() > types {
                         let types = self.decls.uses.chosen.split_off(types);
                         ambiguous.push((name, types));

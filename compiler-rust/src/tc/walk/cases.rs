@@ -32,6 +32,22 @@ const VARIABLES: usize = 4;
 /// Below it, 0 is what is matched and `n` case `n - 1`.
 const GUARDED: u32 = 1 << 31;
 
+/// The cases of a `switch`.
+enum Cases<'a> {
+    Written(&'a [ast::Case]),
+    Let([ast::Case; 1]),
+}
+
+impl std::ops::Deref for Cases<'_> {
+    type Target = [ast::Case];
+    fn deref(&self) -> &[ast::Case] {
+        match self {
+            Cases::Written(cases) => cases,
+            Cases::Let(case) => case,
+        }
+    }
+}
+
 impl<'a> Walker<'a> {
     /// `Pexp_match` (compiler/ml/typecore.ml:2864-2870): what is matched is typed
     /// one level up.
@@ -41,11 +57,18 @@ impl<'a> Walker<'a> {
         self.child(matched, walk.infer())
     }
 
-    /// The cases of a `switch`. O(1).
-    fn cases_of(&self, node: ExprIdx) -> &'a [ast::Case] {
+    /// The cases of a `switch`, or the one that a `let` of a record is
+    /// (`parsetree_viewer::single_record_binding`). O(1).
+    fn cases_of(&self, node: ExprIdx) -> Cases<'a> {
         let arena = self.annot.arena;
         match &arena.get_expanded_expr(node).pexp_desc {
-            ExpressionDesc::Pexp_match((_, cases)) => arena.case_list(*cases),
+            ExpressionDesc::Pexp_match((_, cases)) => Cases::Written(arena.case_list(*cases)),
+            ExpressionDesc::Pexp_let((_, bindings, below)) => Cases::Let([ast::Case {
+                pc_bar: None,
+                pc_lhs: arena.vb_list(*bindings)[0].pvb_pat,
+                pc_guard: None,
+                pc_rhs: *below,
+            }]),
             _ => unreachable!("a switch"),
         }
     }
@@ -54,7 +77,7 @@ impl<'a> Walker<'a> {
     pub(super) fn resume_switch(&mut self, frame: usize, child: Typed) -> Result<Flow, Stop> {
         let open = self.w.frames[frame];
         let base = open.base as usize;
-        let cases = self.cases_of(open.node);
+        let cases = &*self.cases_of(open.node);
         if open.state == 0 {
             self.annot.c.g.end_def();
             if child.flags & NONEXPANSIVE == 0 {
@@ -167,9 +190,14 @@ impl<'a> Walker<'a> {
     pub(super) fn parameter(&mut self, pattern: PatIdx, ty: Ty) -> Result<(), Stop> {
         self.begin_patterns();
         let generic = self.node_of(ty).level == GENERIC;
-        if !generic && is_var(self.annot.arena, pattern) {
-            self.pattern(pattern, ty, BinderKind::Variable)?;
-            return Ok(());
+        if !generic {
+            if self.leaf(pattern, ty, BinderKind::Variable)?.is_some() {
+                return Ok(());
+            }
+            if is_var(self.annot.arena, pattern) {
+                self.pattern(pattern, ty, BinderKind::Variable)?;
+                return Ok(());
+            }
         }
         self.annot.c.g.begin_def();
         let rows = self.w.pats.rows.len();
@@ -268,10 +296,6 @@ impl<'a> Walker<'a> {
         delayed: bool,
         warnings: u32,
     ) -> Result<Partial, Stop> {
-        #[cfg(test)]
-        if self.w.assume_total {
-            return Ok(Partial::Total);
-        }
         if let [only] = self.w.cases[cases.start as usize..cases.end as usize]
             && only.guard == NONE
             && self.matches_all(only.pat)

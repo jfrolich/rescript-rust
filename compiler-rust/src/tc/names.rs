@@ -21,7 +21,7 @@
 
 use super::name_table::Name;
 use super::scope::{
-    ARMED_MATCH, ARMED_OPEN, Binder, BinderKind, DEPRECATED, Found, GroupUse, IMPORTED, Key,
+    ARMED_IGNORED, ARMED_MATCH, ARMED_OPEN, Binder, BinderKind, DEPRECATED, Found, GroupUse, IMPORTED, Key,
     MEMBER_DEPRECATED, NONE, Namespace, OPEN_OVERRIDE, OPEN_USED, PATTERN, POSITIVE, PRIVATIZE,
     Resolved, ResolvedKind, Scopes, ShadowNote, TableId, UNIT_MASK, USED, UnitSource, Warning,
     WarningKind,
@@ -880,6 +880,12 @@ impl Scopes {
         self.armed.push(row | ARMED_MATCH);
     }
 
+    /// O(1): the same for an argument of `ignore`, row `row` of
+    /// `WalkState::ignored`.
+    pub fn arm_ignored(&mut self, row: u32) {
+        self.armed.push(row | ARMED_IGNORED);
+    }
+
     /// O(1): the length of `armed`, for [`Scopes::disarm`].
     pub fn armed_mark(&self) -> u32 {
         self.armed.len() as u32
@@ -925,17 +931,39 @@ impl Scopes {
         super::steps::tick();
         // `NONE` is above every binder.
         if binder.0 >= self.group {
-            let at = self.declaring as usize;
-            if at >= self.uses_of.len() {
-                self.uses_of.resize(at + 1, NONE);
-            }
-            let next = std::mem::replace(&mut self.uses_of[at], self.group_uses.len() as u32);
-            self.group_uses.push(GroupUse {
-                used: binder.0,
-                next,
-            });
+            self.use_when_used(self.declaring, binder);
             return;
         }
+        self.mark_uses(binder);
+    }
+
+    /// A use of a value of this unit (`Env.mark_value_used`,
+    /// compiler/ml/env.ml:1080-1082, with the callback a `let rec` puts around it,
+    /// compiler/ml/typecore.ml:5044-5055): the first one makes used what the
+    /// bodies of its group recorded for it. The cost of [`Scopes::mark_type`].
+    /// (R5b-1)
+    pub fn mark_used(&mut self, binder: Binder) {
+        #[cfg(test)]
+        super::steps::tick();
+        self.mark_uses(binder);
+    }
+
+    /// Amortized O(1), no step: `binder` is used when `owner` is.
+    pub fn use_when_used(&mut self, owner: u32, binder: Binder) {
+        let at = owner as usize;
+        if at >= self.uses_of.len() {
+            self.uses_of.resize(at + 1, NONE);
+        }
+        let next = std::mem::replace(&mut self.uses_of[at], self.group_uses.len() as u32);
+        self.group_uses.push(GroupUse {
+            used: binder.0,
+            next,
+        });
+    }
+
+    /// Set `USED` of `binder`, and of what was recorded for it, and for those. 1
+    /// step a record, each walked once in a unit.
+    fn mark_uses(&mut self, binder: Binder) {
         let mut binder = binder.0;
         loop {
             let used = &mut self.binders.used[binder as usize];
@@ -1154,7 +1182,8 @@ impl Scopes {
     }
 
     /// [`Scopes::finish`] of one entry that is a binder or an open; the walk
-    /// checks a match ([`ARMED_MATCH`]) itself. 1 step.
+    /// checks a match ([`ARMED_MATCH`]) and an argument of `ignore`
+    /// ([`ARMED_IGNORED`]) itself. 1 step.
     pub fn finish_entry(&mut self, entry: u32) {
         #[cfg(test)]
         super::steps::tick();
@@ -1168,7 +1197,7 @@ impl Scopes {
                 b: 0,
             })
         } else {
-            debug_assert_eq!(entry & ARMED_MATCH, 0, "the walk checks a match");
+            debug_assert_eq!(entry & (ARMED_MATCH | ARMED_IGNORED), 0, "the walk's own");
             // A constructor is used by any of its three usages
             // (`constructor_usages`, compiler/ml/env.ml:38-47); every
             // other binder has only `USED`.

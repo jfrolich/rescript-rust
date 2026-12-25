@@ -157,6 +157,50 @@ fn je4_bin_literal_matrix() {
         }
     }
 }
+/// `float_add` and `float_minus`: what is folded, and the sums that overflow,
+/// which are not.
+#[test]
+fn je4_folds_the_integer_literals_of_a_float_sum() {
+    const MAX: i32 = i32::MAX;
+    const MIN: i32 = i32::MIN;
+    type Make = fn(&mut JsArena) -> Expr;
+    let x: Make = |a| var(a, "x");
+    let one: Make = |a| e::int(1, a);
+    let max: Make = |a| e::int(MAX, a);
+    let x_plus_one: Make = |a| { let (x, k) = (var(a, "x"), e::int(1, a)); e::bin(BinOp::Plus, x, k, a) };
+    let x_minus_one: Make = |a| { let (x, k) = (var(a, "x"), e::int(1, a)); e::bin(BinOp::Minus, x, k, a) };
+    for (left, op, right, text) in [
+        (one, BinOp::Plus, 2, "3"),
+        (one, BinOp::Minus, 2, "-1"),
+        (max, BinOp::Plus, 1, "2147483647 + 1"),
+        (max, BinOp::Plus, -1, "2147483646"),
+        (max, BinOp::Minus, -1, "2147483647 - -1"),
+        (one, BinOp::Plus, MIN, "-2147483647"),
+        (x, BinOp::Plus, 2, "x + 2"),
+        (x, BinOp::Plus, -2, "x - 2"),
+        (x, BinOp::Minus, -2, "x - -2"),
+        (x, BinOp::Plus, MIN, "x + -2147483648"),
+        (x, BinOp::Plus, MIN + 1, "x - 2147483647"),
+        (x, BinOp::Minus, MIN, "x - -2147483648"),
+        (x, BinOp::Minus, MIN + 1, "x - -2147483647"),
+        (x_plus_one, BinOp::Plus, MIN, "x + 1 + -2147483648"),
+        (x_plus_one, BinOp::Plus, 2, "x + 3"),
+        (x_plus_one, BinOp::Plus, -2, "x + 1 - 2"),
+        (x_plus_one, BinOp::Plus, MAX, "x + 1 + 2147483647"),
+        (x_plus_one, BinOp::Minus, 2, "x + 1 - 2"),
+        (x_minus_one, BinOp::Plus, 2, "x - 1 + 2"),
+    ] {
+        oracle(
+            |a| vec![left(a), e::int(right, a)],
+            |a, v| e::bin(op, v[0], v[1], a),
+            |b, v| n::je4_bin(b, op, v[0], v[1]),
+        );
+        let mut a = JsArena::new();
+        let (l, r) = (left(&mut a), e::int(right, &mut a));
+        let value = e::bin(op, l, r, &mut a);
+        assert_eq!(crate::js_ir::printer::print_expr(&a, value), text);
+    }
+}
 #[test]
 fn je7_cond_literal_matrix() {
     for i in 0..12 {
@@ -720,14 +764,14 @@ fn jm11_array_projection_purity_and_bounds() {
                     vec![a.expr(ExprKind::Array(items, crate::js_ir::MutableFlag::Immutable))]
                 },
                 |a, v| {
-                    crate::lambda::js_exp_make::pure_indexed_block_item(a, v[0], index)
+                    crate::lambda::js_exp_make::pure_indexed_block_item(a, v[0], None, index)
                         .unwrap_or_else(|| {
                             let idx = e::int(index, a);
                             a.expr(ExprKind::ArrayIndex(v[0], idx))
                         })
                 },
                 |b, v| {
-                    n::jm11_projection(b, v[0], None, Some(index)).unwrap_or_else(|| {
+                    n::jm11_projection(b, v[0], None, index).unwrap_or_else(|| {
                         let index = p::int(b, index);
                         p::node(
                             b,
@@ -1753,7 +1797,7 @@ fn jm11_record_fields_missing_fields_and_polyvariants() {
                     let tag = a.tag_id(crate::lambda::TagInfo::Record(Box::new(
                         crate::lambda::lam_tag_info::RecordTag {
                             fields: vec![("first".into(), false), ("second".into(), false)],
-                            logical_field_count: None,
+                            sparse: None,
                             mutable_flag: crate::parser::ast::MutableFlag::Immutable,
                             array: false,
                         },
@@ -1765,14 +1809,14 @@ fn jm11_record_fields_missing_fields_and_polyvariants() {
                     ))]
                 },
                 |a, v| {
-                    crate::lambda::js_exp_make::pure_record_field_item(a, v[0], field, 1)
+                    crate::lambda::js_exp_make::pure_indexed_block_item(a, v[0], Some(field), 1)
                         .unwrap_or_else(|| {
                             let key = a.str(field);
                             a.expr(ExprKind::StaticIndex(v[0], key, FieldPos::new(Some(1))))
                         })
                 },
                 |b, v| {
-                    n::jm11_projection(b, v[0], Some(field), Some(1)).unwrap_or_else(|| {
+                    n::jm11_projection(b, v[0], Some(field), 1).unwrap_or_else(|| {
                         let property = b.intern_text(field);
                         p::node(
                             b,
@@ -2120,25 +2164,17 @@ fn jm9_template_typeof() {
     );
 }
 #[test]
-fn jm11_direct_projection_matches_index_and_field_contract() {
+fn jm11_direct_projection_matches_positions() {
     for block in [false, true] {
-        for field in [None, Some("ignored")] {
-            for index in [None, Some(-1), Some(0), Some(2)] {
-                oracle(
-                    |a| {
-                        let v = e::int(42, a);
-                        vec![array(a, &[v], block)]
-                    },
-                    |a, v| {
-                        let item = index.and_then(|index| match field {
-                            Some(field) => crate::lambda::js_exp_make::pure_record_field_item(a, v[0], field, index),
-                            None => crate::lambda::js_exp_make::pure_indexed_block_item(a, v[0], index),
-                        });
-                        item.unwrap_or(v[0])
-                    },
-                    |b, v| n::jm11_projection(b, v[0], field, index).unwrap_or(v[0]),
-                );
-            }
+        for index in [-1, 0, 2] {
+            oracle(
+                |a| {
+                    let v = e::int(42, a);
+                    vec![array(a, &[v], block)]
+                },
+                |a, v| crate::lambda::js_exp_make::pure_indexed_block_item(a, v[0], None, index).unwrap_or(v[0]),
+                |b, v| n::jm11_projection(b, v[0], None, index).unwrap_or(v[0]),
+            );
         }
     }
 }

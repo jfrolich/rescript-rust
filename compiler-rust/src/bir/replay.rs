@@ -363,7 +363,7 @@ mod tests {
     use super::*;
     use crate::lambda::lam_constant::Constant as C;
     use crate::lambda::lam_primitive::Primitive;
-    use crate::lambda::{ApInfo, ApplyStatus, FunctionAttribute, LamLoc};
+    use crate::lambda::{ApInfo, FunctionAttribute, LamLoc};
 
     /// Raw Lambda whose lowering calls every traced constructor:
     /// `if c then (((x, y) => x + y)(1, 2); ()) else assert false`.
@@ -378,7 +378,6 @@ mod tests {
         let args = [a.const_(C::int(1)), a.const_(C::int(2))];
         let info = ApInfo {
             loc: LamLoc::NONE,
-            status: ApplyStatus::Uncurry,
         };
         let call = a.apply_raw(f, &args, info);
         let unit = a.unit();

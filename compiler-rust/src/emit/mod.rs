@@ -20,6 +20,7 @@ pub mod row;
 mod raw;
 pub(crate) mod rules_e;
 pub(crate) mod rules_logic;
+pub(crate) mod rules_s;
 pub use raw::RawSegment;
 pub mod sourcemap;
 #[cfg(test)]

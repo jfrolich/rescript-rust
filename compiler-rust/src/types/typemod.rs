@@ -7531,6 +7531,34 @@ pub fn lookup_module_type_by_lid(
                         pers.force_lazy_signature_rename(mod_name, ctx);
                     }
                 }
+                if matches!(md.md_type, DeclMty::MtyFunctor { .. })
+                    && let Ok((path, _)) = env.find_module_with_path(mod_name)
+                    && let PathView::Pdot(opened, _, _) = path.view()
+                {
+                    // An opened functor. `Env.find_module` reads it from the
+                    // components of the opened module, whose names have that
+                    // module's path (`prefix_idents`, env.ml:865-882,
+                    // 1530-1552); the declaration the open holds names its
+                    // siblings by the identifiers of their unit. Cost: one
+                    // component lookup each time such a functor is named.
+                    let placed = crate::types::typecore::with_resolved_module_components_for_path(
+                        opened,
+                        env,
+                        pers_env,
+                        ctx,
+                        |components| components.lookup_qualified_module_shared(mod_name, ctx),
+                    );
+                    if let Some(Some((_, _, placed))) = placed {
+                        return Some(placed.md_type.clone());
+                    }
+                    // The path comes from the open, which holds what these
+                    // components do.
+                    debug_assert!(
+                        false,
+                        "{} was opened with a functor {mod_name} it does not have",
+                        opened.name()
+                    );
+                }
                 return Some(md.md_type.clone());
             }
             if let Some(pers) = pers_env.as_mut() {
@@ -8698,6 +8726,14 @@ fn mtype_remove_aliases(
 
 /// `Typetexp.find_module env loc lid`: the module's path and declaration,
 /// whose module type is the declaration's own (env.ml:865-882).
+///
+/// A module found below an alias is itself declared as an alias, of the module
+/// it is below the target: the components of an alias are those of its target
+/// strengthened with `~aliasable:true` (`Env.scrape_alias`, env.ml:1488-1499;
+/// `Mtype.strengthen_decl`, mtype.ml:93-97). `Mtype.remove_aliases` then writes
+/// out the aliases inside it too, where it leaves a named module type as it is.
+///
+/// Cost: the lookup of the path, and of its prefix without aliases.
 fn find_module_declaration_for_lid<'a>(
     tctx: &mut TypeCheckContext<'a>,
     env: &Env,
@@ -8738,10 +8774,21 @@ fn find_module_declaration_for_lid<'a>(
         .map(|(_, _, md)| md),
         PathView::Papply(..) => None,
     };
-    match decl {
-        Some(decl) => Ok((path, decl)),
-        None => Err(unbound(tctx)),
+    let Some(mut decl) = decl else {
+        return Err(unbound(tctx));
+    };
+    if let PathView::Pdot(parent, name, pos) = path.view()
+        && !matches!(decl.md_type, crate::types::decl::ModuleType::MtyAlias(..))
+    {
+        let target = crate::types::ctype::normalize_path_full(tctx.type_ctx, env, parent);
+        if !target.same(parent) {
+            decl.md_type = crate::types::decl::ModuleType::MtyAlias(
+                crate::types::decl::AliasPresence::MtaPresent,
+                std::sync::Arc::new(Path::pdot_pos(target, *name, *pos)),
+            );
+        }
     }
+    Ok((path, decl))
 }
 
 /// `Mtype.strengthen_decl ~aliasable:false env md p` (mtype.ml:93-97).
@@ -10679,11 +10726,16 @@ pub(crate) fn resolve_module_path_module_type(
     // includemod.ml `expand_module_alias`): the declaration's own module
     // type, whose items refer to each other locally.
     match scrape_resolve_module_path(path, env, pers_env, ctx, &mut visiting, false)? {
-        crate::types::decl::ModuleType::MtySignature(sig) => {
-            Some(crate::types::decl::ModuleType::MtySignature(
-                localize_scraped_signature(ctx, pers_env.as_ref(), &sig, path),
-            ))
-        }
+        crate::types::decl::ModuleType::MtySignature(sig) => Some(
+            recursive_module_signature(ctx, env, pers_env, path).unwrap_or_else(|| {
+                crate::types::decl::ModuleType::MtySignature(localize_scraped_signature(
+                    ctx,
+                    pers_env.as_ref(),
+                    &sig,
+                    path,
+                ))
+            }),
+        ),
         other => Some(other),
     }
 }
@@ -10961,6 +11013,111 @@ fn localize_scraped_signature(
     root: &Path,
 ) -> std::sync::Arc<Vec<crate::types::decl::SignatureItem>> {
     std::sync::Arc::new(localize_scraped_signature_vec(ctx, pers_env, sig, root))
+}
+
+/// The signature of the module at `path`, one of a `module rec` group or
+/// inside one, as `Env.find_module` gives it (compiler/ml/env.ml:865-882).
+///
+/// In `module rec M: {type t = Leaf | Node(M.t)}` the module names an item of
+/// its own in two ways: `t`, and `M.t` through the binder of the group. For
+/// `module type of A.M` the first is the item of the new module and the
+/// second stays `A.M.t`. A loaded signature has `A.M.t` for both, so the
+/// module is read from the signature as it was written, and only the names
+/// the modules around it bind get their paths.
+///
+/// `None` when no module of `path` is in a recursive group: nothing else can
+/// name a module inside itself, and [`localize_scraped_signature`] is right.
+/// `None` too when `path` goes through an alias, a named module type or an
+/// application: what is read there is strengthened, or was written where the
+/// module had no name yet.
+///
+/// Cost: one pass over the items of each module of `path`. In a recursive
+/// group also a copy of the module, and once for each unit the import of the
+/// unit's written signature.
+fn recursive_module_signature(
+    ctx: &crate::types::context::TypeContext,
+    env: &Env,
+    pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
+    path: &Path,
+) -> Option<crate::types::decl::ModuleType> {
+    use crate::cmi::enclosing_names::{
+        EnclosingModule, place_in_signature, qualify_enclosing_names_around,
+    };
+    use crate::types::decl::{ModuleType as DeclMty, RecStatus, Signature, SignatureItem};
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    fn child(
+        sig: &Signature,
+        name: crate::name::Name,
+    ) -> Option<(&Ident, &Arc<Signature>, RecStatus)> {
+        sig.iter().find_map(|item| match item {
+            SignatureItem::SigModule(id, module, status) if id.name_atom() == name => {
+                match &module.md_type {
+                    DeclMty::MtySignature(nested) => Some((id, nested, *status)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+    }
+
+    let mut names = smallvec::SmallVec::<[crate::name::Name; 4]>::new();
+    let mut root = *path;
+    while let PathView::Pdot(parent, name, _) = root.view() {
+        names.push(*name);
+        root = *parent;
+    }
+    names.reverse();
+    let PathView::Pident(root_id) = root.view() else {
+        return None;
+    };
+    let loaded = if root_id.is_persistent() {
+        pers_env
+            .as_mut()?
+            .find_pers_struct(root_id.name(), ctx)?
+            .ps_sig
+            .clone()
+    } else {
+        match &env.find_module_same(root_id).ok()?.md_type {
+            DeclMty::MtySignature(sig) => sig.clone(),
+            _ => return None,
+        }
+    };
+    let mut module = &loaded;
+    let mut recursive = false;
+    for name in &names {
+        let (_, nested, status) = child(module, *name)?;
+        recursive |= status != RecStatus::TrecNot;
+        module = nested;
+    }
+    if !recursive {
+        return None;
+    }
+
+    let mut written = if !root_id.is_persistent() {
+        loaded.clone()
+    } else if ctx.persistent_env_is_in_process() {
+        ctx.get_gentype_raw_module_sig(root_id.name())?
+    } else {
+        pers_env
+            .as_mut()?
+            .read_raw_sig_shared(root_id.name(), ctx)?
+    };
+    let mut around = Rc::new(EnclosingModule::new(root, written.clone(), None));
+    let (last, outer) = names.split_last()?;
+    for name in outer {
+        let (id, nested, _) = child(&written, *name)?;
+        let place = place_in_signature(id, around.path(), &written)?;
+        let nested = nested.clone();
+        around = Rc::new(EnclosingModule::new(place, nested.clone(), Some(around)));
+        written = nested;
+    }
+    let (_, nested, _) = child(&written, *last)?;
+    let own = crate::types::typecore::copy_lookup_signature_for_subst(nested, ctx);
+    let mut own = DeclMty::MtySignature(Arc::new(own));
+    qualify_enclosing_names_around(&mut own, &around, ctx);
+    Some(own)
 }
 
 fn localize_scraped_signature_vec(
@@ -15396,12 +15553,17 @@ fn type_module_type_of_ident<'a>(
                 crate::types::decl::ModuleType::MtySignature(sig)
                     if matches!(path.view(), PathView::Pdot(..)) =>
                 {
-                    crate::types::decl::ModuleType::MtySignature(localize_scraped_signature(
-                        tctx.type_ctx,
-                        tctx.persistent_env.as_ref(),
-                        &sig,
-                        &path,
-                    ))
+                    recursive_module_signature(tctx.type_ctx, env, &mut tctx.persistent_env, &path)
+                        .unwrap_or_else(|| {
+                            crate::types::decl::ModuleType::MtySignature(
+                                localize_scraped_signature(
+                                    tctx.type_ctx,
+                                    tctx.persistent_env.as_ref(),
+                                    &sig,
+                                    &path,
+                                ),
+                            )
+                        })
                 }
                 other => other,
             };
@@ -15609,7 +15771,32 @@ fn transl_modtype<'a>(
 }
 
 /// Translate a parsed signature into a typed signature.
+///
+/// Each item is translated in the environment of the items before it, and so
+/// are the unifications it makes: `c<l>` with `c<'p> constraint 'p = int` has
+/// to expand `type l = int` of this signature (`transl_type` gives
+/// `unify_param` its `env`, compiler/ml/typetexp.ml:376). What stands after
+/// the signature gets the environment before it back.
+///
+/// Cost: one environment handle a signature and one an item.
 pub fn transl_signature<'a>(
+    tctx: &mut TypeCheckContext<'a>,
+    env: &Env,
+    arena: &'a ParseArena,
+    items: &[crate::parser::ast::SignatureItem],
+) -> TypeModResult<crate::types::typedtree::TypedSignature> {
+    let outer = tctx.unify_state.env().cloned();
+    let result = transl_signature_items(tctx, env, arena, items);
+    match outer {
+        Some(outer) => tctx.unify_state.set_env(&outer),
+        None => {
+            tctx.unify_state.take_env();
+        }
+    }
+    result
+}
+
+fn transl_signature_items<'a>(
     tctx: &mut TypeCheckContext<'a>,
     env: &Env,
     arena: &'a ParseArena,
@@ -15629,6 +15816,7 @@ pub fn transl_signature<'a>(
 
     for item in items {
         check_signature_item_names(&mut names, arena, item)?;
+        tctx.set_unify_env(&sig_env);
         let ctx = tctx.type_ctx;
         ctx.init_def(ctx.current_stamp());
         let mut loc = item.psig_loc;

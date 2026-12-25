@@ -471,13 +471,13 @@ fn legacy_fact(a: &LamArena, kind: Option<&crate::lambda::lam_stats::IdKind>) ->
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
-        Some(IdKind::SparseRecord(block)) => {
-            let (_, args, _) = a.as_prim(*block).expect("a sparse record is a block");
+        Some(IdKind::Record(block)) => {
+            let (_, args, _) = a.as_prim(*block).expect("a record is a block");
             let elements = args.iter().map(|x| match crate::lambda::lam_pass_collect::element_of_lambda(a, *x) {
                 Element::Na => "na".to_string(),
                 Element::SimpleForm(l) => simple(l),
             });
-            format!("sparse [{}]", elements.collect::<Vec<_>>().join(", "))
+            format!("record [{}]", elements.collect::<Vec<_>>().join(", "))
         }
         Some(IdKind::FunctionId { lambda, arity }) => {
             let kind = match lambda {
@@ -561,14 +561,14 @@ fn bir_entry(
                 BoxedNullable::Both => "both",
             }
         ),
-        Entry::Sparse { start, tag } => {
+        Entry::Record { start, tag } => {
             let crate::lambda::lam_primitive::Primitive::Pmakeblock(tag, _) = &b.primitive(tag).primitive else {
-                unreachable!("a sparse record is a block")
+                unreachable!("a record is a block")
             };
             let len = tag.record_fields().map_or(0, |fields| fields.len());
             let elements: Vec<Elem> = table.elements(start, len as u32).to_vec();
             let elements = elements.into_iter().map(simple).collect::<Result<Vec<_>, _>>()?;
-            format!("sparse [{}]", elements.join(", "))
+            format!("record [{}]", elements.join(", "))
         }
         Entry::Block { start, len } => {
             let elements: Vec<Elem> = table.elements(start, len).to_vec();
@@ -1163,7 +1163,7 @@ pub(crate) fn prepare_lower(
             .map(|var| lowered.program.idents[bir.vars.j_origin[var].index()])
             .collect(),
         modules: bir.pools.j_modules.iter().map(|module| module.id).collect(),
-        free: super::lower::names::free_lists(bir, &lowered.program.idents),
+        free: super::lower::names::free_lists(&super::j::rows::Rows::default(), bir, &lowered.program.idents),
         imports: modules_of(&lowered.modules),
         // The variables' names are in the arena's column.
         printed: crate::emit::Printed { names: bir.vars.printed.clone(), ..lowered.printed },

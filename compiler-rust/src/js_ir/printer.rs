@@ -8,7 +8,7 @@ use super::arena::{
     StringClauseInfo, VarDecl,
 };
 use super::op::{BinOp, Kind, Number, UsedStats};
-use super::{CallArity, CallKind, ForDirection, JsRawInfo, ModulePathResolver};
+use super::{CallKind, ForDirection, JsRawInfo, ModulePathResolver};
 use crate::binary_ast::ppx::{
     JsExpClassification, JsStmtClassification, classify_js_exp, classify_js_stmt,
 };
@@ -2888,14 +2888,8 @@ fn eta_reduce_function_body(
             return None;
         }
     }
-    // compiler/core/js_dump.ml:309-313 requires `arity = Full | NA` and
-    // `call_info = Call_ml | Call_builtin_runtime`. Rust does not emit the
-    // Curry wrapper used for `arity = NA` (js_dump.ml:331-343), so keep the
-    // reduction to the exact `Full` case.
-    let info = a.call_info(info);
-    if !matches!(info.kind, CallKind::MlCall | CallKind::BuiltinRuntime)
-        || !matches!(info.arity, CallArity::Full)
-    {
+    // js_dump.ml, `pp_function`: `Call_ml | Call_builtin_runtime`.
+    if !matches!(a.call_info(info).kind, CallKind::MlCall | CallKind::BuiltinRuntime) {
         return None;
     }
 
@@ -4485,10 +4479,10 @@ mod tests {
     #[test]
     fn test_print_binary() {
         let mut j = JsArena::new();
-        let left = JE::number(Number::int(1), &mut j);
+        let left = JE::var(Ident::create_local("x"), &mut j);
         let right = JE::number(Number::int(2), &mut j);
         let expr = JE::bin(BinOp::Plus, left, right, &mut j);
-        assert_eq!(print_expr(&j, expr), "1 + 2");
+        assert_eq!(print_expr(&j, expr), "x + 2");
     }
 
     #[test]
@@ -6434,7 +6428,7 @@ module JsxC = { type props = {} }
                             j.tag_id(TagInfo::Record(Box::new(
                                 crate::lambda::lam_tag_info::RecordTag {
                                     fields: vec![("0".to_string(), false)],
-                                    logical_field_count: None,
+                                    sparse: None,
                                     mutable_flag: crate::parser::ast::MutableFlag::Immutable,
                                     array: true,
                                 },
@@ -7685,7 +7679,6 @@ module JsxC = { type props = {} }
                             },
                         )),
                         fields: vec![("name".to_string(), false)],
-                        logical_field_count: None,
                         mutable_flag: crate::parser::ast::MutableFlag::Immutable,
                     },
                 ))),
@@ -7716,7 +7709,7 @@ module JsxC = { type props = {} }
                 // the runtime names "0", "1".
                 j.tag_id(TagInfo::Record(Box::new(crate::lambda::lam_tag_info::RecordTag {
                     fields: vec![("0".to_string(), false), ("1".to_string(), false)],
-                    logical_field_count: None,
+                    sparse: None,
                     mutable_flag: crate::parser::ast::MutableFlag::Immutable,
                     array: true,
                 }))),
