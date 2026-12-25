@@ -15084,7 +15084,7 @@ start on it and touch `walk/mod.rs` only at their own arms.
 | `PackageDecls` | 10.2, decision 10 | R6d: a package needs module types |
 | `Unbound_value`; `Unbound_constructor`, `Unbound_label`; `Unbound_modtype` | 10.4 | R5b-1; R5b-2; R6d |
 | `WarningAttribute`, also on a type parameter; `DeprecatedType`; which warnings are on | 10.4, 10.5, 10.13, 10.19 | R5b-5; the slot in `Walk` is the skeleton's |
-| `transl_simple_type_delayed` and where its rows wait | 10.12, decision 17 | R5b-1: a run of `WalkState::delayed` a call, forced in order (`pattern_force`) |
+| `transl_simple_type_delayed` and where its rows wait | 10.12, decision 17 | built: `AnnotState::delayed`, forced last row first (`Annot::force`) |
 | used variables held across a generalization | 10.12, decision 14 | R5b-1: nothing to add, `Annot` copies a generic one |
 | `narrow`, `widen` | 10.10 | R5b-5 for a local module, R6d for a package |
 | a type inside a module of this unit | 10.12, 10.5 | R5b-5; through an alias `AliasedLocalType`, R6d |

@@ -572,8 +572,9 @@ fn a_construct_that_is_not_built_declines() {
             Declined::WarningAttribute,
         ),
         ("@warning(\"-3\") let a = 1", Declined::WarningAttribute),
-        ("let a = (x: int) => x", Declined::Expression),
-        ("let a: int = 1", Declined::Expression),
+        ("let a: type t. t => t = x => x", Declined::Newtype),
+        ("let a: {\"x\": int} = 1", Declined::ObjectType),
+        ("let a = (x: [#a]) => x", Declined::PolyVariantType),
         ("let a = x => {x; x}", Declined::Expression),
         (
             "let a = x => if x { #a } else { 2 }",
@@ -766,4 +767,147 @@ fn the_walk_is_linear() {
         },
         60,
     );
+}
+
+/// Annotations on expressions, parameters and bindings
+/// (compiler/ml/typecore.ml:1418, 1859, 3541, 4943-5103). OCaml's verdicts; the
+/// types are today's checker's too.
+#[test]
+fn annotations_have_their_verdict() {
+    let mut side = NewSide::new();
+    for (text, accepted) in [
+        ("let a: int = 1", true),
+        ("let a: string = 1", false),
+        ("let f = (x: int) => x", true),
+        ("let f = (x: 'a, y: 'a) => x", true),
+        ("let r = ((x: 'a, y: 'a) => x)(1, \"\")", false),
+        ("let f = (x): int => x\nlet g = f(\"\")", false),
+        ("let e = (1: 'a)\nlet g: 'a = \"\"", true),
+        ("let e = ((1: 'a), (\"\": 'a))", false),
+        ("let f = (x: 'a) => {let y: 'a = 1; x}", true),
+        (
+            "let f = (x: 'a) => {let g: 'a => 'a = z => z; (g(x), g(x))}",
+            true,
+        ),
+        (
+            "let f = x => {let g: 'b => 'b = z => z; (g(1), g(\"\"))}",
+            false,
+        ),
+        (
+            "let f = x => {let g = (z: 'b) => z; (g(1), g(\"\"))}",
+            false,
+        ),
+        (
+            "let d: 'a. 'a => 'a = x => x\nlet q = (d(1), d(\"\"))",
+            true,
+        ),
+        ("let d: 'a. 'a => 'a = x => 1", false),
+        ("let d: 'a. 'a => int = x => 1", true),
+        ("let d: 'a. 'a => 'b = x => 1", true),
+        ("let d: 'a. 'a => 'a = {let r = x => x; r(r)}", false),
+        ("let (f, g): (int, int) = (1, 2)", true),
+        ("let (f, g): (int, 'a) = (1, 2)", true),
+        ("let (f: int, g: 'a) = (1, 2)", true),
+        ("type t<'a> = {x: 'a}\nlet r: t<_> = {x: 1}", true),
+        ("let r: _ = 1", true),
+        ("let f = (x: Nope.t) => x", false),
+        ("let f = (x: nope) => x", false),
+        ("let i = (x => x : 'a => 'a)", true),
+        ("let i = (x => x : 'a => 'b)", true),
+        (
+            "let i = if true { (1: int) } else { (\"\": string) }",
+            false,
+        ),
+        ("let i = (x: 'a) => (x: 'b)", true),
+        ("let i = ((x: 'a), (y: 'b)) => (x: 'b)", true),
+        (
+            "type a = {y: int}\ntype b = {y: string}\nlet f = ({y: 1}: a)",
+            true,
+        ),
+        (
+            "type a = {y: int}\ntype b = {y: string}\nlet f = (p: a) => p.y",
+            true,
+        ),
+        (
+            "type a = {y: int}\ntype b = {y: string}\nlet f: a = {y: 1}",
+            true,
+        ),
+        ("let r: 'a = array => array\nlet z = (r(1), r(\"\"))", true),
+        ("let f = (_: int) => 1", true),
+        ("let f = ((x, y): (int, string)) => x", true),
+        ("let f = (x: int as 'a, y: 'a) => y", true),
+        ("let d: 'a 'b. ('a, 'b) => 'a = (x, y) => x", true),
+        ("let d: 'a 'b. ('a, 'b) => 'a = (x, y) => y", false),
+        ("let id = x => x\nlet d: 'a. 'a => 'a = id(id)", false),
+        ("let id = x => x\nlet d: 'a => 'a = id(id)", false),
+        ("let g = (h: int => 'a) => (h(1): 'a)", true),
+        ("let g = f => ((f: 'a => 'a) : int => int)", false),
+        ("let x: int = \"\" ", false),
+        ("let x: int => int = (y): string => y", false),
+    ] {
+        for ways in WAYS {
+            let new = new_values(&mut side, text, ways);
+            assert_eq!(new, old_values(text), "{text} {ways:?}");
+            assert_eq!(matches!(new, Verdict::Accepted(_)), accepted, "{text}");
+        }
+    }
+}
+
+/// The kind and the place of the error of an annotation and of what it is on.
+#[test]
+fn the_errors_of_an_annotation_have_ocamls_place() {
+    use super::walk::ErrorKind::*;
+    for (text, kind, place) in [
+        ("let a: string = 11", ExprTypeClash, "11"),
+        ("let a = ({(11: int)}: string)", ExprTypeClash, "11: int"),
+        (
+            "let a = (x => {let y = x; y}: int)",
+            ExprTypeClash,
+            "x => {let y = x; y}",
+        ),
+        (
+            "let a = x => {let y: int = {x}; (x: string)}",
+            ExprTypeClash,
+            "x",
+        ),
+        ("let f = (x: int) => x(1)", ApplyNonFunction, "x"),
+        ("let f = ({(1: int)}: int)(2)", ApplyNonFunction, "1"),
+        (
+            "let f: int => int = (yy: string) => 1",
+            PatternTypeClash,
+            "yy: string",
+        ),
+        ("let f = (x: nope) => x", UnboundType, "nope"),
+        ("let f = (x: Nope.t) => x", UnboundModule, "Nope.t"),
+        (
+            "let f = (x: array<int, int>) => x",
+            TypeArityMismatch,
+            "array<int, int>",
+        ),
+        ("let f = (x: '_a) => x", InvalidVariableName, "_a"),
+        (
+            "let f = (x: 'a, y: array<'a> as 'a) => x",
+            AliasTypeMismatch,
+            "array<'a> as 'a",
+        ),
+        (
+            "let f = (x: 'a) => {let y: array<'a> = [x]; let z: 'a = y; z}",
+            ExprTypeClash,
+            "y",
+        ),
+        ("let f: 'a. 'a => 'a = x => 1", LessGeneral, "x => 1"),
+    ] {
+        let (arena, structure) = parsed(text);
+        let mut side = NewSide::new();
+        let result = side
+            .worker
+            .walk(&unit_of(&arena, &structure), &mut side.units);
+        assert_eq!(result, Err(Stop::Error), "{text}");
+        let error = side.worker.w.error.expect("a named error");
+        assert_eq!(
+            (error.kind, text_at(&arena, text, error.loc)),
+            (kind, place),
+            "{text}"
+        );
+    }
 }

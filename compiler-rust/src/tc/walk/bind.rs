@@ -2,10 +2,9 @@
 
 use super::super::exhaust::{Case, check_partial};
 use super::super::graph::{NONE, Ty};
-use super::super::pattern::is_var;
 use super::super::scope::BinderKind;
 use super::super::{Declined, Stop};
-use super::{Flow, FrameKind, NONEXPANSIVE, START, Typed, Walk, Walker};
+use super::{ErrorKind, Flow, FrameKind, NONEXPANSIVE, START, Typed, Walk, Walker};
 use crate::parse_arena::ExprIdx;
 use crate::parser::ast::{ExpressionDesc, ValueBinding};
 
@@ -29,7 +28,7 @@ impl<'a> Walker<'a> {
         self.push_frame(node, FrameKind::Let, walk);
         let base = self.w.values.len();
         self.open_bindings(bindings)?;
-        let ty = self.pattern_type(base, 0);
+        let ty = self.body_type(base, 0);
         Ok(self.child(bindings[0].pvb_expr, walk.expect(ty)))
     }
 
@@ -45,7 +44,7 @@ impl<'a> Walker<'a> {
         let bindings = arena.vb_list(*bindings);
         let at = open.state as usize;
         let base = open.base as usize;
-        let Some(binding) = bindings.get(at) else {
+        if at == bindings.len() {
             // The type is that of the expression below, which was expected to
             // have the same. Its one slot says whether the bodies are expansive.
             self.leave_scope();
@@ -53,11 +52,11 @@ impl<'a> Walker<'a> {
             self.pop_frame();
             let ty = child.ty;
             return Ok(self.done(open.node, Typed { ty, flags }, NONE));
-        };
-        self.bound(base, at, binding, child)?;
+        }
+        self.bound(base, at, bindings, child)?;
         self.w.frames[frame].state += 1;
         if let Some(next) = bindings.get(at + 1) {
-            let ty = self.pattern_type(base, at + 1);
+            let ty = self.body_type(base, at + 1);
             return Ok(self.child(next.pvb_expr, open.walk.expect(ty)));
         }
         self.check_bindings(base, bindings)?;
@@ -80,9 +79,9 @@ impl<'a> Walker<'a> {
         let pool = self.w.pats.rows.len();
         self.open_bindings(bindings)?;
         for (at, binding) in bindings.iter().enumerate() {
-            let ty = self.pattern_type(base, at);
+            let ty = self.body_type(base, at);
             let body = self.expression(binding.pvb_expr, START.expect(ty))?;
-            self.bound(base, at, binding, body)?;
+            self.bound(base, at, bindings, body)?;
         }
         self.check_bindings(base, bindings)?;
         let variables = self.w.values[base];
@@ -125,11 +124,14 @@ impl<'a> Walker<'a> {
                 return Err(Stop::Declined(Declined::Jsx));
             }
             if self.annot.arena.value_constraint(binding.pvb_pat).is_some() {
-                return Err(Stop::Declined(Declined::Expression));
+                return Err(Stop::Declined(Declined::Newtype));
             }
             let pat = self.pattern(binding.pvb_pat, Ty(NONE), BinderKind::Let)?;
             self.w.values.push(pat);
         }
+        // 5000.
+        let forced = self.annot.force();
+        self.annotated(forced)?;
         self.arm_variables(variables);
         Ok(())
     }
@@ -137,20 +139,34 @@ impl<'a> Walker<'a> {
     /// The body of binding `at` of the bindings whose slots start at `base` is
     /// typed. A pattern that is a variable or `_` has its type: OCaml unifies
     /// the body's with the variable it made for the pattern, at this level
-    /// (decision 79). Any other was the type expected of the body. O(1) and the
-    /// lowering.
+    /// (decision 79). Any other was the type expected of the body; of a polymorphic
+    /// one the variables must still be general (`check_univars`, 5100). O(1) and
+    /// the lowering, or the walks over the body's type.
     fn bound(
         &mut self,
         base: usize,
         at: usize,
-        binding: &ValueBinding,
+        bindings: &[ValueBinding],
         body: Typed,
     ) -> Result<(), Stop> {
+        let binding = &bindings[at];
         let slot = base + 2 + at;
         let pat = self.w.values[slot];
         if self.w.pats.rows[pat as usize].ty.0 == NONE {
             self.lower(binding.pvb_expr, body.ty)?;
             self.settle_pattern(binding.pvb_pat, pat, body.ty);
+        } else if self.polymorphic(self.pattern_type(base, at)).is_some() {
+            // 5100-5101.
+            self.annot.c.g.end_def();
+            if body.flags & NONEXPANSIVE == 0 {
+                self.annot.c.generalize_expansive(body.ty);
+            }
+            let vars = base + 2 + bindings.len();
+            if !self.stay_general(vars) {
+                let loc = self.typed_location(binding.pvb_expr);
+                return Err(self.refuse(ErrorKind::LessGeneral, loc, NONE));
+            }
+            self.w.values.truncate(vars);
         }
         if body.flags & NONEXPANSIVE == 0 {
             self.w.values[slot] |= EXPANSIVE;
@@ -164,19 +180,32 @@ impl<'a> Walker<'a> {
         self.w.pats.rows[self.w.values[base + 2 + at] as usize].ty
     }
 
+    /// The type expected of the body of binding `at`. When the pattern has a
+    /// polymorphic type (5096-5098) it is an instance, one level up, whose
+    /// variables are pushed as slots until [`Walker::bound`]. O(1), and for a
+    /// polymorphic one `Checker::instance_poly`.
+    fn body_type(&mut self, base: usize, at: usize) -> Ty {
+        let ty = self.pattern_type(base, at);
+        let Some(poly) = self.polymorphic(ty) else {
+            return ty;
+        };
+        self.annot.c.g.begin_def();
+        self.instance_poly(true, poly)
+    }
+
     /// `check_partial` of each pattern that is no variable (5118-5137), at the
     /// pattern. O(1) for a variable, whose value matches.
     fn check_bindings(&mut self, base: usize, bindings: &[ValueBinding]) -> Result<(), Stop> {
-        for (at, binding) in bindings.iter().enumerate() {
+        for at in 0..bindings.len() {
             #[cfg(test)]
             if self.w.assume_total {
                 return Ok(());
             }
-            if is_var(self.annot.arena, binding.pvb_pat) {
+            let pat = self.w.values[base + 2 + at] & !EXPANSIVE;
+            if self.matches_all(pat) {
                 continue;
             }
-            let pat = self.w.values[base + 2 + at] & !EXPANSIVE;
-            let loc = self.annot.arena.get_pat(binding.pvb_pat).ppat_loc.0;
+            let loc = self.w.pats.locs[pat as usize];
             let first = self.w.cases.len() as u32;
             self.w.cases.push(Case {
                 pat,

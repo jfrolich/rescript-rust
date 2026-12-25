@@ -6,12 +6,12 @@ use super::super::expand::ExpandMode;
 use super::super::foreign::Origin;
 use super::super::graph::{ARROW, CONSTR, NONE, Node, Param, Ty};
 use super::super::names::PathErrorKind;
-use super::super::pattern::{is_var, literal};
+use super::super::pattern::literal;
 use super::super::scope::{Key, Namespace, ResolvedKind, USED};
 use super::super::{Declined, Stop};
 use super::typetexp::AnnotState;
 use super::{ErrorKind, Flow, FrameKind, NONEXPANSIVE, Scheme, Typed, UNUSED, Walk, Walker};
-use crate::parse_arena::{ExprIdx, LidentIdx};
+use crate::parse_arena::{CoreTypeIdx, ExprIdx, LidentIdx};
 use crate::parser::ast::{Constant, ExpressionDesc, Loc, PexpFun};
 use crate::parser::longident::Longident;
 
@@ -247,6 +247,57 @@ impl<'a> Walker<'a> {
     }
 
     /// `type_function` (compiler/ml/typecore.ml:3888-4250) for parameters
+    /// `Pexp_constraint` (compiler/ml/typecore.ml:3541-3565): the annotation is
+    /// translated one level up and its structure generalized. The expression is
+    /// expected to have it, and is then unified with one instance; the answer is
+    /// another. Both are made before the expression is typed, which may lower the
+    /// annotation's own nodes.
+    ///
+    /// Slots: the two instances. Cost: `Annot::transl_simple_type`, 1 step a node
+    /// for the generalization and each instance, one unification.
+    pub(super) fn enter_constraint(
+        &mut self,
+        node: ExprIdx,
+        inner: ExprIdx,
+        annotation: CoreTypeIdx,
+        walk: Walk,
+    ) -> Result<Flow, Stop> {
+        self.push_frame(node, FrameKind::Constraint, walk);
+        self.annot.c.g.begin_def();
+        let ty = self.annot.transl_simple_type(annotation, false);
+        let ty = self.annotated(ty)?;
+        let ty = self.leave_annotation(ty);
+        let answer = self.instance_of(ty);
+        let then = self.instance_of(ty);
+        self.w.values.extend_from_slice(&[then.0, answer.0]);
+        Ok(self.child(inner, walk.expect(ty)))
+    }
+
+    /// The level of an annotation is left and its structure generalized
+    /// (3549-3550, 1867-1868). 1 step a node.
+    pub fn leave_annotation(&mut self, ty: Ty) -> Ty {
+        let c = &mut *self.annot.c;
+        c.g.end_def();
+        c.generalize_structure(ty, c.g.level);
+        ty
+    }
+
+    /// The expression of an annotation is typed.
+    pub(super) fn resume_constraint(&mut self, child: Typed) -> Result<Flow, Stop> {
+        let frame = *self.w.frames.last().expect("the frame resumed");
+        let base = frame.base as usize;
+        let (then, ty) = (Ty(self.w.values[base]), Ty(self.w.values[base + 1]));
+        let ExpressionDesc::Pexp_constraint(parts) =
+            &self.annot.arena.get_expanded_expr(frame.node).pexp_desc
+        else {
+            unreachable!("the frame of an annotation");
+        };
+        self.unify_exp(parts.0, child.ty, then)?;
+        self.pop_frame();
+        let flags = child.flags;
+        self.result(frame.node, frame.walk, Typed { ty, flags }, NONE)
+    }
+
     /// without label and default.
     ///
     /// Slots: the arrow the expected type was committed to ([`NONE`] when none
@@ -377,14 +428,15 @@ impl<'a> Walker<'a> {
             unreachable!("the frame of a function");
         };
         for (at, param) in arena.nary_fun_params(fun).iter().enumerate() {
-            if is_var(arena, param.p_pat) {
+            let pat = self.w.rows.pats[param.p_pat.0 as usize].pat;
+            if self.matches_all(pat) {
                 continue;
             }
             let first = self.w.cases.len() as u32;
             self.w.cases.push(Case {
-                pat: self.w.rows.pats[param.p_pat.0 as usize].pat,
+                pat,
                 guard: NONE,
-                loc: arena.get_pat(param.p_pat).ppat_loc.0,
+                loc: self.w.pats.locs[pat as usize],
             });
             let ty = Ty(self.w.values[types + at]);
             let warnings = self.w.frames.last().expect("a frame is open").walk.warnings;

@@ -386,7 +386,7 @@ impl<'a> Walker<'a> {
     /// `Apply_non_function` at the function of a call. O(1).
     #[cold]
     fn not_a_function(&mut self, function: ExprIdx) -> Stop {
-        let loc = self.location(function);
+        let loc = self.typed_location(function);
         self.refuse(ErrorKind::ApplyNonFunction, loc, NONE)
     }
 
@@ -394,7 +394,7 @@ impl<'a> Walker<'a> {
     /// arguments. O(1).
     #[cold]
     fn wrong_count(&mut self, function: ExprIdx, count: usize) -> Stop {
-        let loc = self.location(function);
+        let loc = self.typed_location(function);
         self.refuse(ErrorKind::UncurriedArityMismatch, loc, count as u32)
     }
 }

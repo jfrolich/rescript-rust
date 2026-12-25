@@ -120,7 +120,7 @@ impl<'a> Walker<'a> {
             self.arm_variables(mark);
             let end = self.w.variables.len() as u32;
             self.w.values.push(end);
-            let loc = self.annot.arena.get_pat(case.pc_lhs).ppat_loc.0;
+            let loc = self.w.pats.locs[pat as usize];
             self.w.cases.push(Case {
                 pat,
                 guard: NONE,
@@ -138,6 +138,8 @@ impl<'a> Walker<'a> {
             }
         }
         if generic {
+        let forced = self.annot.force();
+        self.annotated(forced)?;
             let instance = self.instance_of(matched);
             self.unify_pat(cases[0].pc_lhs, one, instance)?;
         }
@@ -171,10 +173,13 @@ impl<'a> Walker<'a> {
         self.annot.c.g.begin_def();
         let rows = self.w.pats.rows.len();
         let expected = self.instance_of(ty);
-        self.pattern(pattern, expected, BinderKind::Variable)?;
+        let pat = self.pattern(pattern, expected, BinderKind::Variable)?;
+        let forced = self.annot.force();
+        self.annotated(forced)?;
         if generic {
             let instance = self.instance_of(ty);
-            self.unify_pat(pattern, expected, instance)?;
+            let own = self.w.pats.rows[pat as usize].ty;
+            self.unify_pat(pattern, own, instance)?;
         }
         self.leave_patterns(rows);
         Ok(())
@@ -267,6 +272,12 @@ impl<'a> Walker<'a> {
             return Ok(Partial::Total);
         }
         self.annot.c.g.begin_def();
+        if let [only] = self.w.cases[cases.start as usize..cases.end as usize]
+            && only.guard == NONE
+            && self.matches_all(only.pat)
+        {
+            return Ok(Partial::Total);
+        }
         let ty = self.kept_type(ty);
         let loc = self.location(node);
         let partial = exhaust::check_partial(self, ty, loc, cases.clone())?;
