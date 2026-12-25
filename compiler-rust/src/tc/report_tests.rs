@@ -6,6 +6,7 @@ use super::decl_oracle::{Library, NewSide, parsed, unit_of};
 use super::report::report;
 use super::scope::WarningKind;
 use super::unit::{Opens, Unit};
+use crate::diagnostics::WarningConfig;
 use crate::driver::{CompilerOptions, compile_source_in_process};
 use crate::parse_arena::{LocIdx, ParseArena};
 
@@ -207,6 +208,8 @@ fn a_warning_without_a_text_declines() {
     let NewSide { worker, units, .. } = &mut side;
     worker.check_unit(&unit, units).expect("accepted");
     assert_eq!(report(worker, &unit), Ok(Vec::new()));
+    let sets = &mut worker.scopes.warning_sets;
+    sets.start(WarningConfig::everything());
     worker.scopes.warn(WarningKind::AmbiguousName, 0, 0, 0);
     assert_eq!(report(worker, &unit), Err(Declined::WarningAttribute));
 }
