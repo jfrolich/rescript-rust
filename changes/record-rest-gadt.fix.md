@@ -1,0 +1,1 @@
+- Accept a record rest that is used at more than one type: the rest of a polymorphic record, as in `let {left, ...right as r} = {left: 1, right: None}` with `r` used as `right<option<int>>` and as `right<option<string>>`, and one whose field is used at both types a GADT case gives it, as in `(rest.right, rest.right ++ "!")`. The second use was refused.
