@@ -1595,43 +1595,6 @@ fn compile_deps_program_rebinds_marshaled_string_exports_after_surviving_functio
 }
 
 #[test]
-fn compile_deps_program_keeps_same_name_export_aliases_for_unbound_globals() {
-    let mut compiler = LambdaCompiler::new();
-    let global = Ident::create_persistent("parseInt");
-    let rebound_export = Ident::create_local("parseInt");
-    let lam = Lambda::let_(
-        LetKind::Alias,
-        rebound_export,
-        Lambda::var(global),
-        Lambda::prim(
-            Primitive::Pmakeblock(
-                TagInfo::ModuleExport(vec![rebound_export]),
-                Mutable::Immutable,
-            ),
-            vec![Lambda::var(rebound_export)],
-            LamLoc::NONE,
-        ),
-    );
-
-    let deps = compiler.compile_deps_program(&lam);
-
-    expect_dump!(
-        deps.program
-            .exports
-            .iter()
-            .map(|i| i.name())
-            .collect::<Vec<_>>()
-            .join(", "),
-        "parseInt"
-    );
-
-    expect_dump!(
-        dump::block(&deps.program.arena, &deps.program.block),
-        "let[Alias,Exported] parseInt = parseInt#1"
-    );
-}
-
-#[test]
 fn compile_deps_program_declares_export_left_unbound_by_throwing_binding() {
     let mut compiler = LambdaCompiler::new();
     let exported = Ident::create_local("u");

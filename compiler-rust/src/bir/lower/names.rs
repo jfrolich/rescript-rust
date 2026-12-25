@@ -1676,7 +1676,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<ScopeRow>(), 16);
         assert_eq!(std::mem::size_of::<Entry>(), 12);
         assert_eq!(std::mem::size_of::<Frame<crate::bir::ListId>>(), 20);
-        assert_eq!(std::mem::size_of::<Program<'_>>(), 80);
+        assert_eq!(std::mem::size_of::<Program<'_>>(), 64);
         assert_eq!(std::mem::size_of::<Replayed>(), 48);
         assert_eq!(std::mem::size_of::<Held<NodeId>>(), 24);
         assert_eq!(std::mem::size_of::<Declaration>(), 1);

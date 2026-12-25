@@ -2538,11 +2538,12 @@ fn the_naming_log_agrees_on_a_preserved_element_whose_tag_is_an_alias() {
     // In a unit that preserves JSX, whether JSX can name the tag of an
     // element is read where the element is built (THREE_TREES 11.4, T6r
     // decision 4), and the log must agree with the pass on the element as
-    // it is printed. In
+    // it is printed. (1) In
     // `let f = label => { let C = Other.make; <C title={label} /> }` the tag is
     // an alias of a module member declared before the element and used once;
     // the lowering keeps it, and the close of `f` reads the element's form for
-    // its runtime callee.
+    // its runtime callee. (2) In `let X = Other.X; ext(<X title="a" />); export
+    // X` the alias is the export's own variable.
     use crate::lambda::lam_primitive::{DeclKind, ExternalDecl, ExternalModuleName, JsxElement, ModuleBindName, ModuleSource, Primitive as P};
     use crate::lambda::{FieldDbgInfo, LamLoc};
     let element = |a: &mut LamArena, tag: Lam, title: Lam| {
@@ -2572,6 +2573,18 @@ fn the_naming_log_agrees_on_a_preserved_element_whose_tag_is_an_alias() {
     let function = a.function_(1, &[label], body, Default::default(), LamLoc::NONE);
     let end = a.var(f);
     let root = a.let_(LetKind::Strict, f, function, end);
+    names_agree_printing(a, root, None, false, true);
+
+    let mut a = LamArena::new();
+    let x = Ident::new("X", 10, IdentFlags::NONE);
+    let (tag, title) = (a.var(x), a.const_(C::String("a".into())));
+    let built = element(&mut a, tag, title);
+    let ext = js_global(&mut a, "ext");
+    let effect = call(&mut a, ext, &[built]);
+    let end = export_of(&mut a, x);
+    let tail = a.seq_raw(effect, end);
+    let value = member(&mut a, "X");
+    let root = a.let_(LetKind::Alias, x, value, tail);
     names_agree_printing(a, root, None, false, true);
 }
 

@@ -126,17 +126,19 @@ mod tests {
     // T6v: one less in these two units, whose declaration that is no root holds
     // no reference. The shake reads forward from such declarations; it climbed
     // from each reference to them and noted the nodes it passed.
+    // T6v: 20 less, and 23 in the units with a switch: the exports are read
+    // from the program and the fold over the top level is gone.
     #[test]
     fn full_unit_allocation_boundary_conditionals() {
-        assert_unit_allocation_count("conditionals", 90);
+        assert_unit_allocation_count("conditionals", 70);
     }
     #[test]
     fn full_unit_allocation_boundary_switches() {
-        assert_unit_allocation_count("switches", 115);
+        assert_unit_allocation_count("switches", 92);
     }
     #[test]
     fn full_unit_allocation_boundary_applications() {
-        assert_unit_allocation_count("applications", 90);
+        assert_unit_allocation_count("applications", 70);
     }
     #[test]
     fn full_unit_allocation_boundary_member_applications() {
@@ -149,7 +151,7 @@ mod tests {
     }
     #[test]
     fn full_unit_allocation_boundary_untagged() {
-        assert_unit_allocation_count("untagged", 167);
+        assert_unit_allocation_count("untagged", 144);
     }
 
     /// Import is outside measurement; fresh state construction, lowering

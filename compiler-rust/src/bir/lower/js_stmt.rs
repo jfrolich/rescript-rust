@@ -533,9 +533,7 @@ pub trait JsStmt: Js {
     /// implementation by shared reference: it reads, and can start no
     /// walk. (THREE_TREES 11.4, "T6r: the naming replay behind the
     /// interface", decision 29: `globals.rs`, the bindings a list brings
-    /// when the replay's walk enters it (slice T6r-f); the probe read them
-    /// with [`JsStmt::with_stmt_at`] and [`JsStmt::with_block_stmt`] and
-    /// recursed as deep as blocks nest.)
+    /// when the replay's walk enters it (slice T6r-f).)
     fn declarations(&mut self, a: &Pools, list: Self::L, visit: impl FnMut(&Self, &Pools, &Self::S)) -> u32;
     /// The statement `s`, taken out of a list in flight
     /// ([`JsStmt::take_at`]) whose statements a statement or a function

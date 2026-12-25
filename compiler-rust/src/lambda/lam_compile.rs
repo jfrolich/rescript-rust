@@ -42,7 +42,7 @@ use crate::lambda::lam_compat::{LetKind, SetFieldDbgInfo};
 use crate::lambda::lam_compile_context::ExternalArityInfo;
 use crate::lambda::lam_constant::{Constant, PointerInfo};
 use crate::lambda::lam_pass_collect::{KnownArities, Query, get_arity};
-use crate::lambda::lam_primitive::{Cst, Primitive};
+use crate::lambda::lam_primitive::{Cst, Mutable, Primitive};
 use crate::lambda::lam_stats::IdentTable;
 use crate::lambda::{Lambda, SwitchCaseTag, SwitchKey, TagInfo};
 use crate::lambda::{LamLoc, LamLocTable};
@@ -205,19 +205,28 @@ fn unit_program(
     }
 }
 
+/// `root` ending in an export block, as every unit does: an empty one is added
+/// to a term without one. One step per top-level binding or statement.
+fn with_export_block(a: &mut LamArena, root: Lam) -> Lam {
+    if crate::lambda::lam_compile_main::module_export(a, root).is_some() {
+        return root;
+    }
+    let block = Primitive::Pmakeblock(TagInfo::ModuleExport(vec![]), Mutable::Immutable);
+    let block = a.prim_raw(block, &[], LamLoc::NONE);
+    a.seq_raw(root, block)
+}
+
 /// The exports of a simplified program: the identifiers of its export block,
 /// each the variable it exports (`handle_exports` of `lam_compile_main.rs`),
 /// which debug builds assert. One step per top-level binding or statement, and
-/// the copy of the list.
-fn unit_exports(a: &LamArena, root: Lam) -> Vec<Ident> {
-    let Some((exports, values)) = crate::lambda::lam_compile_main::module_export(a, root) else {
-        return Vec::new();
-    };
+/// the copy of the list. `None` when the program ends in no export block.
+fn unit_exports(a: &LamArena, root: Lam) -> Option<Vec<Ident>> {
+    let (exports, values) = crate::lambda::lam_compile_main::module_export(a, root)?;
     debug_assert!(
         exports.iter().zip(values).all(|(id, &value)| a.as_var(value).is_some_and(|var| var.same(id))),
         "an export whose value is not its own variable"
     );
-    exports.to_vec()
+    Some(exports.to_vec())
 }
 
 /// The unit's program from the output of its top level and its `exports`:
@@ -702,7 +711,7 @@ impl LambdaCompiler {
         self.j = JsArena::new();
         let compiled = self.compile_expr(arena, root);
         let j = std::mem::take(&mut self.j);
-        complete_unit(j, compiled, unit_exports(arena, root), None)
+        complete_unit(j, compiled, unit_exports(arena, root).unwrap_or_default(), None)
     }
 
     /// The JS passes after the one that marks the dead declarations, for the
@@ -738,6 +747,7 @@ impl LambdaCompiler {
     ) -> DepsProgram {
         let mut arena = LamArena::with_capacity(1024);
         let root = arena.import(lam);
+        let root = with_export_block(&mut arena, root);
         let mut possible_required_modules =
             collect_possible_required_modules_in_arena(&arena, root);
         possible_required_modules.extend(extra_possible_required_modules.iter().cloned());
@@ -766,6 +776,7 @@ impl LambdaCompiler {
         let mut arena = LamArena::with_capacity(1024);
         let root = arena.import(&lam);
         drop(lam);
+        let root = with_export_block(&mut arena, root);
         self.compile_deps_program_in_arena(arena, root, possible_required_modules)
     }
 
@@ -927,11 +938,9 @@ impl LambdaCompiler {
             };
             let j = std::mem::take(&mut self.j);
             let side_effect = module_side_effect_reason(&a, root);
-            debug_assert!(
-                crate::lambda::lam_compile_main::module_export(&a, root).is_some(),
-                "a unit without an export block at the end of its top level"
-            );
-            let exports = unit_exports(&a, root);
+            // OCaml: `assert false` (lam_coercion.ml, `coerce_and_group_big_lambda`).
+            let exports = unit_exports(&a, root)
+                .expect("a unit without an export block at the end of its top level");
             drop(a);
             let shadow_side_effect = if CHECK { side_effect.clone() } else { None };
             let deps = complete_unit(j, compiled, exports, side_effect);

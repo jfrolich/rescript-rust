@@ -82,9 +82,10 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
 
     /// lam_compile_main.ml `declare_undeclared_exports`: the groups after the
     /// throw are dropped with what they bind, so `let export;` is pushed for
-    /// each export the statements before it do not declare. When the variable
-    /// has a declaration below one of them, this one binds a copy that prints
-    /// as the variable. Cost: one step per statement of the run and per
+    /// each export the statements before it do not declare. Such a variable has
+    /// no declaration left: a top-level binding is a statement of the run
+    /// (`toplevel_groups`), and what the throw drops is released. Cost: one
+    /// step per statement of the run and per
     /// export, and one allocation of a byte per variable.
     fn declare_undeclared(&mut self, run: Span) {
         let mut declared = vec![false; self.arena.vars.len()];
@@ -98,15 +99,8 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             if declared[var.index()] {
                 continue;
             }
-            let binds = if self.arena.vars.binder(var).is_some() {
-                let copy = self.arena.new_var_id(self.arena.vars.name(var), self.arena.vars.order(var));
-                self.arena.vars.j_origin[copy.index()] = var;
-                self.idents.push(self.idents[var.index()]);
-                copy
-            } else {
-                var
-            };
-            let declaration = self.js.declare(&mut self.arena, LetKind::Strict, binds, None);
+            assert!(self.arena.vars.binder(var).is_none(), "an export declared below a statement of the top level");
+            let declaration = self.js.declare(&mut self.arena, LetKind::Strict, var, None);
             self.statements.push(declaration);
         }
     }
@@ -304,6 +298,8 @@ mod tests {
         gate(a, root);
         let mut a = LamArena::new();
         let root = a.const_(C::JsUndefined { is_unit: true });
+        let block = exports(&mut a, &[], &[]);
+        let root = a.seq_raw(root, block);
         gate(a, root);
     }
 
@@ -311,6 +307,8 @@ mod tests {
     fn a_unit_whose_only_statement_is_an_effect() {
         let mut a = LamArena::new();
         let root = call(&mut a, "ext", 1);
+        let block = exports(&mut a, &[], &[]);
+        let root = a.seq_raw(root, block);
         let text = gate(a, root);
         assert!(text.contains("ext();"), "{text}");
     }
