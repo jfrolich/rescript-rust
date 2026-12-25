@@ -497,7 +497,7 @@ fn a_module_of_the_unit_named_like_a_runtime_module_is_an_import_of_its_own() {
         assert_eq!(names, [name, "Primitive_option$1"]);
         let modules = lowered.modules.iter().map(|import| lowered.program.arena.pools.j_modules[import.index()].clone()).collect();
         let exported = bridge_j::export_lowered(&lowered.program).unwrap().program;
-        let mut unit = LambdaCompiler::bir_coerced_program(exported.program.arena, exported.program.block, lowered.coerced.exports.clone(), lowered.coerced.reservations.clone());
+        let mut unit = LambdaCompiler::bir_unit_program(exported.program.arena, exported.program.block, lowered.exports.clone());
         unit.modules = modules;
         let text = crate::js_ir::print_deps_program_with_directives_and_options(&unit, Some(&paths), &[], false, false, false);
         let main = "globalThis.ext = () => 5;\nconst unit = require(\"./Unit.js\");\nconsole.log(unit.x, unit.y);\n";

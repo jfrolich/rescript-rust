@@ -1025,10 +1025,8 @@ pub(crate) struct LowerCandidate {
     pub arena: crate::js_ir::arena::JsArena,
     /// The top-level statements, effects of the last value included.
     pub block: Vec<crate::js_ir::arena::Stmt>,
-    /// The exported identifiers after the lowering's coercion, and the
-    /// original identifiers whose names they reserve.
+    /// The exported identifiers.
     pub exports: Vec<crate::ident::Ident>,
-    pub reservations: Vec<crate::ident::Ident>,
     /// The modules something asked for (`lower::Lowered::asked_modules`).
     pub asked_modules: Vec<crate::js_ir::ModuleId>,
     pub stats: super::lower::SwitchStats,
@@ -1160,8 +1158,7 @@ pub(crate) fn prepare_lower(
         qualified,
         arena: exported.program.arena,
         block: exported.program.block,
-        exports: lowered.coerced.exports,
-        reservations: lowered.coerced.reservations,
+        exports: lowered.exports,
         asked_modules,
         stats,
         names,
