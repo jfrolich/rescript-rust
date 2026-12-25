@@ -1102,6 +1102,33 @@ fn generated_units_agree() {
     assert!(accepted * 4 > count, "{accepted} accepted");
 }
 
+/// A record that spreads another has the name of the other's type, unless a field
+/// that is not written connects the two (compiler/ml/typecore.ml:3123-3161).
+/// `Again.S.r4` is `Shapes.r4`. Wrong bodies: a type that is not generic, which takes
+/// the name of a field's; only the first label looked at.
+#[test]
+fn a_spread_record_has_the_name_of_its_source() {
+    let mut both = Both::new();
+    for (text, name) in [
+        ("{...r, Again.S.x: 1, Again.S.y: \"\"}", "Shapes.r4"),
+        ("{...r, Again.S.x: 1}", "Again.S.r4"),
+        ("{...r, Again.S.y: \"\"}", "Again.S.r4"),
+        ("{...r, Shapes.x: 1}", "Shapes.r4"),
+        ("{...{Shapes.x: 1, y: r.y}, Again.S.x: 1, Again.S.y: \"\"}", "Shapes.r4"),
+    ] {
+        let text = format!("let f = (r: Shapes.r4) => {text}\n");
+        for ways in WAYS {
+            assert_eq!(both.differ(&text, &[], ways), None, "{text}");
+        }
+        let new = both.new_answer(&text, &[], Ways::default());
+        let expected = format!("=> &2({name}))");
+        assert!(
+            matches!(&new, Answer::Values(values) if values.contains(&expected)),
+            "{text}{new:?}"
+        );
+    }
+}
+
 /// Both answers to the texts of the file `TC_TEXT`, which `////` separates; one
 /// that starts with `opened` has the library opened.
 #[test]
@@ -1151,7 +1178,13 @@ fn write_units_for_ocaml() {
                 .filter_map(|line| line.strip_prefix("value ")?.split(':').next())
                 .collect();
             if !names.is_empty() {
-                let probe = format!("{}\nlet probe: int = ({})\n", texts[0].1, names.join(", "));
+                // Two items: a tuple that is written where an `int` is expected has
+                // the type `('a, 'b)` in the report.
+                let probe = format!(
+                    "{}\nlet probe = ({})\nlet probed: int = probe\n",
+                    texts[0].1,
+                    names.join(", ")
+                );
                 write(format!("P{seed}.res"), &probe);
                 texts.push((format!("P{seed}"), probe));
             }

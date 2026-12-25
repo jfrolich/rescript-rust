@@ -220,7 +220,9 @@ impl<'a> Walker<'a> {
         self.next_written(fields)
     }
 
-    /// The type `type_index` of new variables, at the current level. O(arity).
+    /// The type `type_index` of new variables. Its own node is generic, as after
+    /// `generalize_structure` (3129): each field is typed against a copy, so the name
+    /// a label's type has does not become that of the record. O(arity).
     fn unknown_instance(&mut self, type_index: u32) -> Ty {
         let c = &mut *self.annot.c;
         let arity = c.types.info(type_index).arity as usize;
@@ -230,6 +232,7 @@ impl<'a> Walker<'a> {
             arguments.push(variable(&mut c.g));
         }
         let ty = constructor(&mut c.g, type_index, &arguments);
+        c.g.nodes[ty.0 as usize].level = GENERIC;
         self.decls.uses.copies = arguments;
         ty
     }
@@ -580,7 +583,7 @@ impl<'a> Walker<'a> {
         let loc = self.location(node);
         let record = Ty(self.w.values[base + RECORD_TYPE]);
         let whole = match frame.walk.expected.0 {
-            NONE => record,
+            NONE => self.instance_of(record),
             _ => self.instance_of(frame.walk.expected),
         };
         self.unify_exp(node, record, whole)?;
@@ -626,7 +629,7 @@ impl<'a> Walker<'a> {
     ///
     /// 1 step a label and one instance or two of it; a type without parameters
     /// has the same instance for every label, whose parts have no variable, so the
-    /// first says it all.
+    /// first label that is not written says it all.
     fn unify_kept(
         &mut self,
         node: ExprIdx,
@@ -636,12 +639,9 @@ impl<'a> Walker<'a> {
     ) -> Result<(), Stop> {
         let base = self.w.frames.last().expect("a frame is open").base as usize;
         let from = self.instance_of(Ty(self.w.values[base + SOURCE]));
-        let count = match self.annot.c.types.info(owner).arity {
-            0 => 1,
-            _ => self.members_of(owner).len,
-        };
+        let same_instance = self.annot.c.types.info(owner).arity == 0;
         let mut slot = base + FIELDS;
-        for position in 0..count {
+        for position in 0..self.members_of(owner).len {
             #[cfg(test)]
             super::super::steps::tick();
             let member = self.member(owner, position)?;
@@ -655,6 +655,9 @@ impl<'a> Walker<'a> {
             let (kept, record) = self.plain_label(member);
             self.unify_exp(node, argument, kept)?;
             self.unify_exp(node, whole, record)?;
+            if same_instance {
+                break;
+            }
         }
         Ok(())
     }
