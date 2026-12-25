@@ -181,7 +181,7 @@ pub(crate) fn text(lowered: Lowered<Oxc<'_>>, resolver: &ModulePathResolver, dir
         })
         .collect();
     let body = js.b.take_body(&mut root, 0);
-    if modules.is_empty() && body.len() == 0 && exports.is_empty() && side_effect.is_none() {
+    if modules.is_empty() && body.is_empty() && exports.is_empty() && side_effect.is_none() {
         return Ok(empty(preamble(directives, false), None).0);
     }
     let unit = Names { a, variables: &js.variables, names, locations: &js.locations };
