@@ -1022,9 +1022,7 @@ fn legacy_text_assigning(build: impl Fn(&mut LamArena) -> Lam, order: &[u8], ass
 /// The text of `program` after the passes `order` of the backend in use, by
 /// their numbers in THREE_TREES 11.4; 7 empties the declarations pass 3 left
 /// dead, as check mode does before it compares (`before`); 8 makes a dead
-/// declaration with an effect the statement of its value, as pass 3 does where
-/// it maps one: it does not map the function literals among the arguments of a
-/// call it inlines; 10 is pass 5 in a unit that preserves JSX.
+/// record rest the statement of its value; 10 is pass 5 in a unit that preserves JSX.
 fn legacy_passes(mut program: JsDepsProgram, order: &[u8], assignable: &ahash::AHashSet<Ident>) -> String {
     use crate::lambda::js_pass_flatten_and_mark_dead::apply_js_flatten_pass as flatten;
     use crate::lambda::js_shake::apply_js_shake_pass as shake;
@@ -1042,7 +1040,7 @@ fn legacy_passes(mut program: JsDepsProgram, order: &[u8], assignable: &ahash::A
                 program
             }
             8 => {
-                crate::lambda::js_pass_tailcall_inline::state_dead_effects(&mut program.program);
+                crate::lambda::js_pass_tailcall_inline::state_dead_rests(&mut program.program);
                 program
             }
             _ => unreachable!("pass number"),

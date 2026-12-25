@@ -124,12 +124,9 @@ impl<'a> Types<'a> {
         self.paths.len()
     }
 
-    /// The type index of a constructor's node: the type a member belongs to. O(1).
-    pub(crate) fn head(&mut self, ty: Ty) -> u32 {
-        let ty = self.g.repr(ty);
-        let node = self.g.nodes[ty.0 as usize];
-        debug_assert_eq!(node.tag(), CONSTR);
-        node.a
+    /// `Decls::place_of`.
+    pub(crate) fn place_of(&self, decls: &Decls, member: u32) -> (u32, u32) {
+        decls.place_of(self.g, member)
     }
 
     /// The type of a node of the worker. A node asked for before, or met below

@@ -91,11 +91,8 @@ impl<'b, 'a: 'b> Builder<'b, 'a> {
     }
 
     /// The type index a member belongs to and its place there. O(1).
-    pub(super) fn owner(&mut self, member: u32) -> (u32, u32) {
-        let owner = self
-            .types
-            .head(self.held.decls.members[member as usize].result);
-        (owner, member - self.held.decls.known_members(owner).first)
+    pub(super) fn owner(&self, member: u32) -> (u32, u32) {
+        self.types.place_of(self.held.decls, member)
     }
 
     /// `Descriptions::constructor` of a member.

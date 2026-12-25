@@ -12,6 +12,7 @@ use super::foreign::Named;
 use super::graph::{CONSTR, Graph, NONE, Ty};
 use super::name_table::Name;
 use super::names::{ModuleShape, PathError, PathErrorKind, TypeTarget};
+use super::pattern::FIELD_OPTIONAL;
 use super::scope::{
     Binder, BinderKind, Candidates, Found, Key, Namespace, OPEN_OVERRIDE, ResolvedKind, TableId,
     UNIT_MASK, WarningKind,
@@ -306,6 +307,20 @@ impl Decls {
             unboxed: false,
         }
     }
+
+    /// The type a member in use belongs to and its position there, as
+    /// [`Walker::owner`], once the types are made. O(1): the result of a member is its
+    /// declaration's own node, and a use has made the run of the type.
+    pub fn place_of(&self, g: &Graph, member: u32) -> (u32, u32) {
+        let node = g.nodes[self.members[member as usize].result.0 as usize];
+        debug_assert_eq!(node.tag(), CONSTR);
+        let row = self.row_of(node.a);
+        let first = match row.kind {
+            NOT_LOCAL => self.uses.runs[node.a as usize].first,
+            _ => row.members,
+        };
+        (node.a, member - first)
+    }
 }
 
 impl<'a> Walker<'a> {
@@ -450,6 +465,25 @@ impl<'a> Walker<'a> {
         let position = member.wrapping_sub(run.first);
         assert!(position < run.len, "a member of its result");
         (owner, position)
+    }
+
+    /// Which member of all it is: the type its declaration ends at
+    /// ([`TypeTable::end_of`]) and the position there. Each spelling of a type
+    /// (`M.t`, by an alias of `M`, a re-export) has a run of rows of its own, so
+    /// two rows can be one member and are never compared by their numbers.
+    /// O(manifests of the type).
+    pub fn identity(&mut self, member: u32) -> (u32, u32) {
+        let (owner, position) = self.owner(member);
+        let c = &mut *self.annot.c;
+        (c.types.end_of(&mut c.g, owner), position)
+    }
+
+    /// `lbl_pos`: which label of its record it is. It is [`Walker::identity`] for
+    /// the labels of one expression or pattern once each was unified with its
+    /// type, and all that OCaml compares (compiler/ml/typecore.ml:1233, 2440,
+    /// 3155). O(1).
+    pub fn label_position(&mut self, field: u32) -> u32 {
+        self.owner(field & !FIELD_OPTIONAL).1
     }
 
     /// How many arguments the constructor of `owner` at `position` has, used or
@@ -1088,12 +1122,14 @@ impl<'a> Walker<'a> {
             let key = Key::new(name, Namespace::Label);
             if let Some(owner) = fitting {
                 // The type that fits the first label is, for a label with the
-                // same qualifier, the innermost that fits too.
+                // same qualifier, the innermost that fits too. A path does not
+                // see what is opened.
                 let position = self.position(owner, name).expect("it has every label");
-                let (owner, position) = match self.opened(key, owner, place)? {
-                    Some(opened) => opened,
-                    None => (owner, position),
+                let opened = match qualifier {
+                    Some(_) => None,
+                    None => self.opened(key, owner, place)?,
                 };
+                let (owner, position) = opened.unwrap_or((owner, position));
                 let member = self.member(owner, position)?;
                 self.decls.uses.chosen.push(member);
                 continue;
