@@ -14110,12 +14110,32 @@ impl LabelParamSubst {
         lbl_res: TypeExprRef,
         record_ty: TypeExprRef,
     ) -> bool {
-        self.lbl_res == ctx.repr(lbl_res) && self.record_ty == ctx.repr(record_ty)
+        self.lbl_res == ctx.repr(lbl_res)
+            && self.record_ty == ctx.repr(record_ty)
+            && !copies_to_another(ctx, self.lbl_res, self.record_ty)
     }
 
     fn arg_for(&self, ctx: &TypeContext, param: TypeExprRef) -> Option<TypeExprRef> {
         let index = self.params.iter().position(|p| *p == param)?;
         Some(ctx.type_list_at(self.args, index))
+    }
+}
+
+/// Whether `instance` of `lbl_res`, a constructor without arguments, is the node
+/// whose expansion is memorized and that is not `record_ty`: `copy` links to it
+/// (compiler/ml/ctype.ml:779-782). Unifying the two then makes them one node, so
+/// that what expands one of them where it leaves a module expands the other. A
+/// field's value can memorize one, so it is asked for each field. O(1) for a
+/// constructor with arguments, else one search of the memo.
+fn copies_to_another(ctx: &TypeContext, lbl_res: TypeExprRef, record_ty: TypeExprRef) -> bool {
+    match &*ctx.borrow_desc(lbl_res) {
+        TypeDesc::Tconstr { path, args, .. } if args.is_empty() => {
+            let args = ctx.type_list(*args);
+            let memo = proper_abbrevs(ctx, path, args, ctx.current_abbreviations());
+            ctx.find_abbrev_repr(memo, path)
+                .is_some_and(|found| ctx.repr(found) != record_ty)
+        }
+        _ => false,
     }
 }
 
@@ -14148,6 +14168,8 @@ impl LabelParamSubst {
 ///   the current level, so unification would lower it;
 /// - the two types are not applications of the same constructor with the same
 ///   arity (unification expands abbreviations or fails);
+/// - the copy of a constructor without parameters is another node
+///   ([`copies_to_another`]);
 /// - a parameter is not a distinct generic type variable (constrained
 ///   parameters unify structurally);
 /// - an argument has a higher level than `record_ty` (unification lowers it)
@@ -14161,7 +14183,10 @@ pub(crate) fn record_label_param_subst(
     let record_ty = ctx.repr(record_ty);
     let record_level = ctx.get_level(record_ty);
     // A `record_ty` above the current level would be lowered by unification.
-    if lbl_res == record_ty || record_level > ctx.current_level() {
+    if lbl_res == record_ty
+        || record_level > ctx.current_level()
+        || copies_to_another(ctx, lbl_res, record_ty)
+    {
         return None;
     }
     let (params, args) = match (&*ctx.borrow_desc(lbl_res), &*ctx.borrow_desc(record_ty)) {

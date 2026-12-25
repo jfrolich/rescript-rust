@@ -553,6 +553,29 @@ fn members_of_a_type_only_an_alias_reaches() {
     }
 }
 
+/// Records of a type that has an expansion, built against an expected type, are one
+/// node: the copy of the label's type is the node whose expansion is memorized
+/// (compiler/ml/ctype.ml:779-782). As in the `.cmi` OCaml writes. `Shapes.s2` has none.
+#[test]
+fn records_of_one_expanded_type_are_one_node() {
+    let mut both = Both::new();
+    for (text, values) in [
+        (
+            "let f = c => c ? ({Over.p: 0}, {Over.p: 0}) : ({Over.p: 0}, {Over.p: 0})",
+            "value f: &0((&1(bool)) => &2(tuple(&3(Over.s2), @3)))",
+        ),
+        (
+            "let f = c => c ? ({Shapes.p: 0}, {Shapes.p: 0}) : ({Shapes.p: 0}, {Shapes.p: 0})",
+            "value f: &0((&1(bool)) => &2(tuple(&3(Shapes.s2), &4(Shapes.s2))))",
+        ),
+    ] {
+        let expected = Answer::Values(values.to_string());
+        assert_eq!(both.today(text, &[]), expected, "{text}");
+        let new = both.new_answer(text, &[], Ways::default());
+        assert_eq!(new, expected, "{text}");
+    }
+}
+
 /// Every label is looked up before the expression of any is typed, with the
 /// qualifier another one has (compiler/ml/typecore.ml:1210-1223). OCaml's answer;
 /// today's checker types `false` first and reports 1:45-49.
