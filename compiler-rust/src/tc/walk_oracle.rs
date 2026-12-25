@@ -10,6 +10,7 @@ use super::Stop;
 use super::decl_oracle::{NewSide, Nodes, Rng, Verdict, old_judge, parsed, unit_of};
 use super::graph::Ty;
 use super::scope::Key;
+use super::unit::Unit;
 use std::fmt::Write;
 
 /// An expression of a generated unit. `x<i>` are the names of values.
@@ -417,11 +418,17 @@ pub(crate) const WAYS: [Ways; 4] = [
 /// The new checker on a text: the types of its values, a line each and
 /// sorted, as today's canonical signature writes them.
 pub(crate) fn new_values(side: &mut NewSide, text: &str, ways: Ways) -> Verdict {
-    side.worker.w.always_expect = ways.always_expect;
-    side.worker.scopes.number_values = ways.number_values;
     let (arena, structure) = parsed(text);
-    let unit = unit_of(&arena, &structure);
-    let result = side.worker.walk(&unit, &mut side.units);
+    new_values_of(side, &unit_of(&arena, &structure), ways)
+}
+
+/// The same of a unit, which the worker has forgotten afterwards but for
+/// `WalkState::error`.
+pub(crate) fn new_values_of(side: &mut NewSide, unit: &Unit<'_>, ways: Ways) -> Verdict {
+    side.worker.w.always_expect = ways.always_expect;
+    side.worker.w.assume_total = true;
+    side.worker.scopes.number_values = ways.number_values;
+    let result = side.worker.walk(unit, &mut side.units);
     let verdict = match result {
         Ok(()) => {
             let mut lines = Vec::new();
@@ -444,20 +451,25 @@ pub(crate) fn new_values(side: &mut NewSide, text: &str, ways: Ways) -> Verdict 
         Err(Stop::Error) => Verdict::Rejected,
         Err(Stop::Declined(reason)) => Verdict::Declined(reason),
     };
+    let error = side.worker.w.error;
     side.worker.reset();
+    side.worker.w.error = error;
     verdict
 }
 
 /// The same from today's checker.
 pub(crate) fn old_values(text: &str) -> Verdict {
     match old_judge(text) {
-        Verdict::Accepted(signature) => {
-            let items = signature.split("== items\n").nth(1).unwrap_or(&signature);
-            let lines = items.lines().filter(|line| line.starts_with("value "));
-            Verdict::Accepted(sorted(lines.map(str::to_string).collect()))
-        }
+        Verdict::Accepted(signature) => Verdict::Accepted(values_of(&signature)),
         other => other,
     }
+}
+
+/// The values of a canonical signature, a line each and sorted.
+pub(crate) fn values_of(signature: &str) -> String {
+    let items = signature.split("== items\n").nth(1).unwrap_or(signature);
+    let lines = items.lines().filter(|line| line.starts_with("value "));
+    sorted(lines.map(str::to_string).collect())
 }
 
 fn sorted(mut lines: Vec<String>) -> String {

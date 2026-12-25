@@ -1,0 +1,1 @@
+- Stop looking up a module by name alone after its declaration was not found, which could pick a module of the same name further out and refuse a valid program.

@@ -3301,8 +3301,7 @@ pub(crate) fn resolve_module_signature_through_cmi_shared(
                                 );
                                 Some(sig.clone())
                             }
-                            ModuleType::MtyAlias(..) | ModuleType::MtyIdent(_) => {
-                                let alias_path = md.md_type.ident_or_alias_path().unwrap();
+                            ModuleType::MtyAlias(_, alias_path) => {
                                 resolve_module_signature_through_cmi_shared(
                                     ctx, load_paths, alias_path, visiting,
                                 )
@@ -3368,8 +3367,7 @@ fn resolve_module_signature_through_persistent_env_shared(
                     if id.name() == module_name {
                         resolved = match &md.md_type {
                             ModuleType::MtySignature(sig) => Some(sig.clone()),
-                            ModuleType::MtyAlias(..) | ModuleType::MtyIdent(_) => {
-                                let alias_path = md.md_type.ident_or_alias_path().unwrap();
+                            ModuleType::MtyAlias(_, alias_path) => {
                                 resolve_module_signature_through_persistent_env_shared(
                                     ctx, alias_path, visiting,
                                 )
@@ -4077,9 +4075,7 @@ fn lookup_component_module_sig_type(
             let module_decl = if id.is_persistent() {
                 env.lookup_module_ident_exact(id).ok()
             } else {
-                env.find_module_same(id)
-                    .or_else(|_| env.find_module(id.name_atom()))
-                    .ok()
+                env.find_module_same(id).ok()
             };
             module_decl.and_then(|md| match &md.md_type {
                 super::decl::ModuleType::MtySignature(sig) => Some(sig.clone()),
@@ -12546,9 +12542,7 @@ pub(crate) fn equal(
         univars: UnivarPairs::default(),
     };
     let snapshot = ctx.snapshot_type_state();
-    let equal =
-        equal_type_expr_lists_without_renaming(ctx, env, &mut state, left.into(), right.into())
-            .is_ok();
+    let equal = eqtype_list(ctx, env, &mut state, left.into(), right.into()).is_ok();
     ctx.restore_type_state(snapshot);
     equal
 }
@@ -12588,7 +12582,7 @@ fn eqtype_rename_vars(
     Ok(())
 }
 
-fn equal_type_exprs_without_renaming_rec(
+fn eqtype(
     ctx: &TypeContext,
     env: &Env,
     type_pairs: &mut EqtypeState,
@@ -12678,14 +12672,14 @@ fn equal_type_exprs_without_renaming_rec(
                 .iter()
                 .zip(ctx.type_args(right_args).iter())
             {
-                equal_type_exprs_without_renaming_rec(ctx, env, type_pairs, left.typ, right.typ)?;
+                eqtype(ctx, env, type_pairs, left.typ, right.typ)?;
             }
-            equal_type_exprs_without_renaming_rec(ctx, env, type_pairs, left_ret, right_ret)
+            eqtype(ctx, env, type_pairs, left_ret, right_ret)
         }
         (TypeDesc::Ttuple(left_items), TypeDesc::Ttuple(right_items)) => {
             let left_items = *left_items;
             let right_items = *right_items;
-            equal_type_expr_lists_without_renaming(
+            eqtype_list(
                 ctx,
                 env,
                 type_pairs,
@@ -12707,7 +12701,7 @@ fn equal_type_exprs_without_renaming_rec(
         ) if left_path.same(right_path) => {
             let left_args = *left_args;
             let right_args = *right_args;
-            equal_type_expr_lists_without_renaming(
+            eqtype_list(
                 ctx,
                 env,
                 type_pairs,
@@ -12741,13 +12735,7 @@ fn equal_type_exprs_without_renaming_rec(
                 *right_args,
             );
             let (result, compared) = unify_package(ctx, env, left, right, |left, right| {
-                equal_type_expr_lists_without_renaming(
-                    ctx,
-                    env,
-                    type_pairs,
-                    left.into(),
-                    right.into(),
-                )
+                eqtype_list(ctx, env, type_pairs, left.into(), right.into())
             });
             if compared {
                 type_pairs.univars.forget();
@@ -12757,7 +12745,7 @@ fn equal_type_exprs_without_renaming_rec(
         (TypeDesc::Tvariant(left_row), TypeDesc::Tvariant(right_row)) => {
             let left_row = ctx.row_desc(left_row);
             let right_row = ctx.row_desc(right_row);
-            equal_rows_without_renaming(ctx, env, type_pairs, &left_row, &right_row)
+            eqtype_row(ctx, env, type_pairs, &left_row, &right_row)
         }
         (
             TypeDesc::Tobject {
@@ -12771,16 +12759,10 @@ fn equal_type_exprs_without_renaming_rec(
         ) => {
             let left_fields = *left_fields;
             let right_fields = *right_fields;
-            equal_object_fields_without_renaming(ctx, env, type_pairs, left_fields, right_fields)
+            eqtype_fields(ctx, env, type_pairs, left_fields, right_fields)
         }
         (TypeDesc::Tfield { .. }, TypeDesc::Tfield { .. }) => {
-            equal_object_fields_without_renaming(
-                ctx,
-                env,
-                type_pairs,
-                left_expanded,
-                right_expanded,
-            )
+            eqtype_fields(ctx, env, type_pairs, left_expanded, right_expanded)
         }
         (TypeDesc::Tnil, TypeDesc::Tnil) => Ok(()),
         (
@@ -12795,7 +12777,7 @@ fn equal_type_exprs_without_renaming_rec(
         ) if vars.is_empty() && right_vars.is_empty() => {
             let left_body = *left_body;
             let right_body = *right_body;
-            equal_type_exprs_without_renaming_rec(ctx, env, type_pairs, left_body, right_body)
+            eqtype(ctx, env, type_pairs, left_body, right_body)
         }
         (
             TypeDesc::Tpoly {
@@ -12819,8 +12801,7 @@ fn equal_type_exprs_without_renaming_rec(
             ) else {
                 return Err(TypeError::Unify(vec![]));
             };
-            let result =
-                equal_type_exprs_without_renaming_rec(ctx, env, type_pairs, left_body, right_body);
+            let result = eqtype(ctx, env, type_pairs, left_body, right_body);
             type_pairs.univars.leave(saved);
             result
         }
@@ -12836,7 +12817,7 @@ fn equal_type_exprs_without_renaming_rec(
     }
 }
 
-fn equal_type_expr_lists_without_renaming(
+fn eqtype_list(
     ctx: &TypeContext,
     env: &Env,
     type_pairs: &mut EqtypeState,
@@ -12847,7 +12828,7 @@ fn equal_type_expr_lists_without_renaming(
         return Err(TypeError::Unify(vec![]));
     }
     for (left_item, right_item) in left.iter().zip(right.iter()) {
-        equal_type_exprs_without_renaming_rec(ctx, env, type_pairs, left_item, right_item)?;
+        eqtype(ctx, env, type_pairs, left_item, right_item)?;
     }
     Ok(())
 }
@@ -12860,7 +12841,7 @@ fn expand_head_rigid(ctx: &TypeContext, env: &Env, ty: TypeExprRef) -> TypeExprR
     expanded
 }
 
-fn equal_rows_without_renaming(
+fn eqtype_row(
     ctx: &TypeContext,
     env: &Env,
     type_pairs: &mut EqtypeState,
@@ -12875,13 +12856,7 @@ fn equal_rows_without_renaming(
         _ => None,
     };
     if let Some(expanded_right) = expanded_right {
-        return equal_rows_without_renaming(
-            ctx,
-            env,
-            type_pairs,
-            left,
-            &ctx.row_desc(expanded_right),
-        );
+        return eqtype_row(ctx, env, type_pairs, left, &ctx.row_desc(expanded_right));
     }
     let left = row_repr_ref(ctx, left);
     let right = row_repr_ref(ctx, right);
@@ -12899,15 +12874,15 @@ fn equal_rows_without_renaming(
     }
 
     if !btype::static_row(ctx, left) {
-        equal_type_exprs_without_renaming_rec(ctx, env, type_pairs, left.row_more, right.row_more)?;
+        eqtype(ctx, env, type_pairs, left.row_more, right.row_more)?;
     }
     for (_, left_field, right_field) in pairs {
-        equal_row_fields_without_renaming(ctx, env, type_pairs, left_field, right_field)?;
+        eqtype_row_field(ctx, env, type_pairs, left_field, right_field)?;
     }
     Ok(())
 }
 
-fn equal_row_fields_without_renaming(
+fn eqtype_row_field(
     ctx: &TypeContext,
     env: &Env,
     type_pairs: &mut EqtypeState,
@@ -12920,7 +12895,7 @@ fn equal_row_fields_without_renaming(
         (RowField::Rpresent(None), RowField::Rpresent(None))
         | (RowField::Rabsent, RowField::Rabsent) => Ok(()),
         (RowField::Rpresent(Some(left_ty)), RowField::Rpresent(Some(right_ty))) => {
-            equal_type_exprs_without_renaming_rec(ctx, env, type_pairs, *left_ty, *right_ty)
+            eqtype(ctx, env, type_pairs, *left_ty, *right_ty)
         }
         (
             RowField::Reither {
@@ -12951,15 +12926,9 @@ fn equal_row_fields_without_renaming(
             && !left_types.is_empty()
             && !right_types.is_empty() =>
         {
-            equal_type_exprs_without_renaming_rec(
-                ctx,
-                env,
-                type_pairs,
-                left_types[0],
-                right_types[0],
-            )?;
+            eqtype(ctx, env, type_pairs, left_types[0], right_types[0])?;
             if left_types.len() == right_types.len() {
-                equal_type_expr_lists_without_renaming(
+                eqtype_list(
                     ctx,
                     env,
                     type_pairs,
@@ -12968,22 +12937,10 @@ fn equal_row_fields_without_renaming(
                 )
             } else {
                 for right_ty in right_types.iter().skip(1) {
-                    equal_type_exprs_without_renaming_rec(
-                        ctx,
-                        env,
-                        type_pairs,
-                        left_types[0],
-                        *right_ty,
-                    )?;
+                    eqtype(ctx, env, type_pairs, left_types[0], *right_ty)?;
                 }
                 for left_ty in left_types.iter().skip(1) {
-                    equal_type_exprs_without_renaming_rec(
-                        ctx,
-                        env,
-                        type_pairs,
-                        *left_ty,
-                        right_types[0],
-                    )?;
+                    eqtype(ctx, env, type_pairs, *left_ty, right_types[0])?;
                 }
                 Ok(())
             }
@@ -12992,7 +12949,7 @@ fn equal_row_fields_without_renaming(
     }
 }
 
-fn equal_object_fields_without_renaming(
+fn eqtype_fields(
     ctx: &TypeContext,
     env: &Env,
     type_pairs: &mut EqtypeState,
@@ -13011,11 +12968,11 @@ fn equal_object_fields_without_renaming(
     // ctype.ml:3287-3288.
     let right_rest_expanded = ctx.repr(expand_head_rigid(ctx, env, right_rest));
     if let TypeDesc::Tobject { fields, .. } = &*ctx.get_desc(right_rest_expanded) {
-        return equal_object_fields_without_renaming(ctx, env, type_pairs, left, *fields);
+        return eqtype_fields(ctx, env, type_pairs, left, *fields);
     }
 
     let (pairs, missing_left, missing_right) = associate_fields(left_fields, right_fields);
-    equal_type_exprs_without_renaming_rec(ctx, env, type_pairs, left_rest, right_rest)?;
+    eqtype(ctx, env, type_pairs, left_rest, right_rest)?;
     if !missing_left.is_empty() || !missing_right.is_empty() {
         return Err(TypeError::Unify(vec![]));
     }
@@ -13024,7 +12981,7 @@ fn equal_object_fields_without_renaming(
         if ctx.mutability_repr(f1.mutability) != ctx.mutability_repr(f2.mutability) {
             return Err(TypeError::Unify(vec![]));
         }
-        equal_type_exprs_without_renaming_rec(ctx, env, type_pairs, f1.typ, f2.typ)?;
+        eqtype(ctx, env, type_pairs, f1.typ, f2.typ)?;
     }
     Ok(())
 }
