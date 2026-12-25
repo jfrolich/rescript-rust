@@ -1,0 +1,1 @@
+- Fix a compiler crash on `{_} as x`.

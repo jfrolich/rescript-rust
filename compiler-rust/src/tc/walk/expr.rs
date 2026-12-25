@@ -5,12 +5,13 @@ use super::super::exhaust::Case;
 use super::super::expand::ExpandMode;
 use super::super::foreign::Origin;
 use super::super::graph::{ARROW, CONSTR, NONE, Node, Param, Ty};
+use super::super::name_table::Name;
 use super::super::names::PathErrorKind;
 use super::super::pattern::{is_var, literal};
-use super::super::scope::{Key, Namespace, ResolvedKind, USED};
+use super::super::scope::{Key, Namespace, ResolvedKind, USED, WarningKind};
 use super::super::{Declined, Stop};
 use super::typetexp::AnnotState;
-use super::{ErrorKind, Flow, FrameKind, NONEXPANSIVE, Scheme, Typed, UNUSED, Walk, Walker};
+use super::{ErrorKind, Flow, FrameKind, NONEXPANSIVE, Scheme, Typed, UNUSED, Walk, Walker, rules};
 use crate::parse_arena::{ExprIdx, LidentIdx};
 use crate::parser::ast::{Constant, ExpressionDesc, Loc, PexpFun};
 use crate::parser::longident::Longident;
@@ -21,7 +22,9 @@ const UNIT: u32 = predefined_index("unit");
 impl<'a> Walker<'a> {
     /// `Pexp_ident` (compiler/ml/typecore.ml:2633-2683): the value found, its
     /// uses, and an instance of its type. No value is `Stop::Error`
-    /// (`Unbound_value`, or the module of the path that is not there).
+    /// (`Unbound_value`, or the module of the path that is not there). A value
+    /// that is deprecated, or in a deprecated module, declines, for the unit's
+    /// warnings are not reported yet (R5b-5).
     ///
     /// Cost: 3 steps (`Scopes::find`, `use_found`, `mark`) for a name of the
     /// unit; for a path `Annot::find_path`; for a value of another unit
@@ -38,6 +41,7 @@ impl<'a> Walker<'a> {
             return Err(Stop::Declined(Declined::FunctorApplication));
         };
         let key = Key::new(self.name(*text), Namespace::Value);
+        let reported = self.annot.scopes.warnings.len();
         let found = if let Longident::Lident(_) = path {
             self.annot.st.modules.clear();
             match self.annot.scopes.find(key) {
@@ -52,6 +56,13 @@ impl<'a> Walker<'a> {
             }
         };
         self.annot.scopes.use_found(found, key, loc);
+        // `check_deprecated` (compiler/ml/typetexp.ml:98-123).
+        if self.annot.scopes.warnings[reported..]
+            .iter()
+            .any(|warning| warning.kind == WarningKind::Deprecated)
+        {
+            return Err(Stop::Declined(Declined::WarningAttribute));
+        }
         let scheme = match found.item.kind() {
             ResolvedKind::Binder(binder) => {
                 self.annot.scopes.mark(binder, USED);
@@ -63,12 +74,13 @@ impl<'a> Walker<'a> {
                 }
                 self.annot.scopes.binders.payload[binder.0 as usize]
             }
-            ResolvedKind::Import(member) => self.foreign_scheme(member, found.layer)?,
+            ResolvedKind::Import(member) => self.foreign_scheme(member, key.name(), found.layer)?,
             ResolvedKind::Unit(_) => unreachable!("a unit is no value"),
         };
+        let rule = self.w.rules.get(scheme as usize).copied().unwrap_or(0);
         let typed = Typed {
             ty: self.use_scheme(scheme),
-            flags: NONEXPANSIVE,
+            flags: NONEXPANSIVE | rules::flags(rule),
         };
         self.result(node, walk, typed, found.item.0)
     }
@@ -92,11 +104,12 @@ impl<'a> Walker<'a> {
         foreign.module_spelling(self.annot.scopes, self.annot.units, modules, layer)
     }
 
-    /// The row of [`super::WalkState::schemes`] of a value of another unit, made
-    /// at its first use in this unit. A value whose type has a part that is not
+    /// The row of [`super::WalkState::schemes`] of a value of another unit, found
+    /// as `name`, made at its first use in this unit, with its rule
+    /// ([`rules::rule_of`]). A value whose type has a part that is not
     /// built declines. Cost: `ForeignTypes::module_spelling` and one load, and
     /// the first time `ForeignTypes::value`.
-    fn foreign_scheme(&mut self, member: u32, layer: u32) -> Result<u32, Stop> {
+    fn foreign_scheme(&mut self, member: u32, name: Name, layer: u32) -> Result<u32, Stop> {
         let spelling = self.spelling(layer);
         let known = self.annot.st.foreign.known_value(member, spelling);
         if known != NONE {
@@ -123,6 +136,8 @@ impl<'a> Walker<'a> {
             template: UNUSED,
         });
         foreign.set_value(member, spelling, scheme);
+        let rule = rules::rule_of(self.annot.scopes, unit, value, name, spelling == NONE);
+        self.w.set_rule(scheme, rule);
         Ok(scheme)
     }
 
@@ -222,11 +237,12 @@ impl<'a> Walker<'a> {
             }
             (1, None) => {
                 self.pop_frame();
-                self.result(open.node, open.walk, child, NONE)
+                let flags = child.flags & NONEXPANSIVE;
+                self.result(open.node, open.walk, Typed { flags, ..child }, NONE)
             }
             (1, Some(second)) => {
                 self.w.values.push(child.ty.0);
-                self.w.values.push(child.flags);
+                self.w.values.push(child.flags & NONEXPANSIVE);
                 let expected = if open.walk.expected.0 == NONE {
                     self.lower(first, child.ty)?;
                     child.ty
