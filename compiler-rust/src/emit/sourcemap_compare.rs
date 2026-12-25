@@ -11,7 +11,7 @@ use oxc_span::SourceType;
 
 /// Where a mapping is in the file, and what it maps.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Mapped {
+pub(crate) struct Mapped {
     token: usize,
     /// The `(` between the position and its token, and all before that token.
     behind: usize,

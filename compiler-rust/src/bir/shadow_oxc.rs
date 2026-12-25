@@ -49,7 +49,7 @@ pub(crate) fn run(arena: &LamArena, root: Lam, options: Options<'_>) -> Option<O
 /// The text of the unit `root`, or why there is none, a panic included.
 fn outcome(arena: &LamArena, root: Lam, mut options: Options<'_>) -> Outcome {
     let options_resolver = options.resolver;
-    let mut run = || -> Outcome {
+    let run = || -> Outcome {
         let fallback = ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
         let resolver = options.resolver.unwrap_or(&fallback);
         let allocator = oxc_allocator::Allocator::default();

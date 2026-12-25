@@ -780,8 +780,14 @@ impl<'a> Js for Oxc<'a> {
     }
     /// Cost: that of `Builder::await_`.
     fn await_(&mut self, _: &mut Pools, value: J<'a>) -> J<'a> {
-        self.b.await_(value)
+        let loc = self.b.position(&value.expr);
+        let mut e = self.b.await_(value);
+        if let Some(loc) = loc {
+            self.b.locate(&mut e, loc);
+        }
+        e
     }
+    /// The node around the value has its location ([`Builder::position`]).
     /// Cost: that of `Builder::spread`.
     fn spread(&mut self, _: &mut Pools, value: J<'a>) -> J<'a> {
         self.b.spread(value)
