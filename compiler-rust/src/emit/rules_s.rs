@@ -1,11 +1,12 @@
 //! The rules on statements, J-S1 to J-S5 and J-M14 of BACKEND_LOWERING 6, over
 //! the builder's handles (THREE_TREES 11.4, "T6i: the rules on statements").
 //!
-//! A rule consumes its operands, as in `emit/rules_e.rs`. A statement moves
-//! into a list or a block at most once per rule that keeps it; none is copied.
+//! A rule consumes its operands, as in `emit/rules_e.rs`. A list goes from one
+//! statement into another whole ([`Builder::nested`]): its statements are read,
+//! and move only where one before them goes or a guard comes.
 //! Nothing here recurses.
 #![cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
-use super::builder::{Builder, J, Kind, List, Row, S, flag, recycle};
+use super::builder::{Builder, J, Kind, List, Row, S, block_at, flag, recycle};
 use super::builder_program::Case;
 use super::builder_shape::Scalar;
 use super::rules_e::{Ground, is_op};
@@ -70,10 +71,6 @@ impl<'a> Runs<'a> for Lists {
     }
 }
 
-fn is_empty_block(stmt: &Statement<'_>) -> bool {
-    matches!(stmt, Statement::BlockStatement(node) if node.body.is_empty())
-}
-
 /// Whether `row` leaves the list it ends (`js_stmt_make.ml:193`).
 fn leaves(row: Row) -> bool {
     matches!(row.kind, Kind::Return | Kind::Throw | Kind::Continue | Kind::Break)
@@ -85,6 +82,15 @@ fn label(node: &BreakStatement<'_>) -> Option<NodeId> {
 }
 
 impl<'a> Builder<'a> {
+    /// List `index` of `stmt`, which has it, where it is. O(1).
+    fn list_in(&self, stmt: &Statement<'a>, index: usize) -> List {
+        self.nested_at(block_at(stmt, index).expect("a list of the statement"))
+    }
+
+    fn is_empty_block(&self, statement: &S<'a>) -> bool {
+        statement.row.kind == Kind::Block && self.list_in(&statement.stmt, 0).is_empty()
+    }
+
     /// J-S1 (`js_stmt_make.ml:47`, `exp`): the statement of a value used for its
     /// effect. A number or `undefined` beside a comma says nothing; one that is
     /// the value is an empty block. One step per comma taken away.
@@ -137,20 +143,15 @@ impl<'a> Builder<'a> {
             return self.block(list);
         }
         let mut statement = self.take(list, 0);
-        while let Statement::BlockStatement(node) = &mut statement.stmt
-            && node.body.len() == 1
-        {
-            let stmt = node.body.pop().expect("one statement");
-            let row = self.statement_row(&stmt);
-            statement = S { stmt, row };
-            self.steps += 1;
+        while statement.row.kind == Kind::Block && self.list_in(&statement.stmt, 0).len() == 1 {
+            let inner = self.take_body(&mut statement, 0);
+            statement = self.take(inner, 0);
         }
         statement
     }
 
     /// J-S5 (`js_output.ml:77`, `unnest_block`): the statements of a block that is
-    /// alone in `list`. One step per such block, and one per statement of the
-    /// innermost.
+    /// alone in `list`. One step per such block.
     pub fn unnest_rule(&mut self, mut list: List) -> List {
         while list.len() == 1 && self.row_at(list, 0).kind == Kind::Block {
             let mut block = self.take(list, 0);
@@ -208,7 +209,7 @@ impl<'a> Builder<'a> {
             && matches!(&self.statement_at(body, last).stmt, Statement::BreakStatement(node) if node.label.is_none())
         {
             self.take(body, last);
-            body = body.first(last);
+            body = body.part(0, last);
         }
         self.block_rule(body)
     }
@@ -219,7 +220,7 @@ impl<'a> Builder<'a> {
         let mut kept = 0;
         for index in 0..list.len() {
             self.steps += 1;
-            if is_empty_block(&self.statement_at(list, index).stmt) {
+            if self.is_empty_block(self.statement_at(list, index)) {
                 self.take(list, index);
                 continue;
             }
@@ -229,7 +230,7 @@ impl<'a> Builder<'a> {
             }
             kept += 1;
         }
-        list.first(kept)
+        list.part(0, kept)
     }
 
     /// The arms of J-S3 (`js_stmt_make.ml:240`, `if_`) that read no more of a
@@ -323,9 +324,9 @@ impl<'a> Builder<'a> {
     /// J-S3 (`js_stmt_make.ml:240`, `if_`), its arms in order.
     ///
     /// One turn per `!` and per `if` that is joined with the one around it. A
-    /// turn compares two branches until they differ, moves each statement of the
-    /// branches that were in the inner `if`, and looks for empty blocks: an `if`
-    /// that joins costs the statements of its branches again, as building it did.
+    /// turn compares two branches until they differ and looks for empty blocks: an
+    /// `if` that joins reads the statements of its branches again, as building it
+    /// did.
     pub fn if_rule(&mut self, mut test: J<'a>, mut then: List, mut otherwise: List, ground: &mut impl Ground) -> S<'a> {
         loop {
             (test, then, otherwise) = match self.if_head(&mut Lists, test, then, otherwise, ground) {
@@ -401,8 +402,7 @@ impl<'a> Builder<'a> {
         written(then).zip(written(otherwise)).is_some_and(|(x, y)| ground.is_one_variable(x, y))
     }
 
-    /// The test and the two lists of the `if` that is alone in `list`. One step
-    /// per statement.
+    /// The test and the two lists of the `if` that is alone in `list`. O(1).
     fn take_if(&mut self, list: List) -> (J<'a>, [List; 2]) {
         let mut statement = self.take(list, 0);
         let lists = [0, 1].map(|index| self.take_body(&mut statement, index));
@@ -416,18 +416,14 @@ impl<'a> Builder<'a> {
     fn shared_list(&mut self, nested: List, other: List, lists: [usize; 2], ground: &impl Ground) -> Option<usize> {
         let (mut statements, mut values) = (recycle(std::mem::take(&mut self.scratch.order)), recycle(std::mem::take(&mut self.tasks)));
         let mut steps = 0;
-        let Statement::IfStatement(node) = &self.statement_at(nested, 0).stmt else { unreachable!("an if") };
+        let nested = &self.statement_at(nested, 0).stmt;
         let found = lists.into_iter().find(|index| {
-            let Statement::BlockStatement(block) =
-                (if *index == 0 { &node.consequent } else { node.alternate.as_ref().expect("both blocks") })
-            else {
-                unreachable!("a branch is a block")
-            };
             statements.clear();
-            if block.body.len() != other.len() {
+            let list = self.list_in(nested, *index);
+            if list.len() != other.len() {
                 return false;
             }
-            statements.extend(block.body.iter().enumerate().rev().map(|(index, stmt)| (stmt, &self.statement_at(other, index).stmt)));
+            self.push_pairs(list, other, &mut statements);
             self.are_equal(&mut statements, &mut values, ground, &mut steps)
         });
         statements.clear();
@@ -436,12 +432,18 @@ impl<'a> Builder<'a> {
         found
     }
 
+    /// The statements of two lists, pair by pair, the first pair last.
+    fn push_pairs<'s>(&'s self, x: List, y: List, pairs: &mut Vec<(&'s Statement<'a>, &'s Statement<'a>)>) {
+        let count = x.len().min(y.len());
+        pairs.extend((0..count).rev().map(|index| (&self.statement_at(x, index).stmt, &self.statement_at(y, index).stmt)));
+    }
+
     /// Whether the pairs of `statements` are equal as the rules compare them
     /// (`js_analyzer.ml`, `eq_statement`): most statements are unequal to
     /// themselves. One step per pair, and [`Builder::equal`]'s; it stops at the
     /// first that differs.
     fn are_equal<'s>(
-        &self,
+        &'s self,
         statements: &mut Vec<(&'s Statement<'a>, &'s Statement<'a>)>,
         values: &mut Vec<(&'s Expression<'a>, &'s Expression<'a>)>,
         ground: &impl Ground,
@@ -459,9 +461,10 @@ impl<'a> Builder<'a> {
                 }
                 (Statement::DebuggerStatement(_), Statement::DebuggerStatement(_)) => true,
                 (Statement::BreakStatement(x), Statement::BreakStatement(y)) => label(x) == label(y),
-                (Statement::BlockStatement(x), Statement::BlockStatement(y)) => {
-                    statements.extend(x.body.iter().zip(&y.body).rev());
-                    x.body.len() == y.body.len()
+                (x @ Statement::BlockStatement(_), y @ Statement::BlockStatement(_)) => {
+                    let [x, y] = [x, y].map(|stmt| self.list_in(stmt, 0));
+                    self.push_pairs(x, y, statements);
+                    x.len() == y.len()
                 }
                 _ => false,
             };

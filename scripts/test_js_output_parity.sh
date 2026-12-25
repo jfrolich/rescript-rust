@@ -6,7 +6,7 @@ PROJECT_ROOT=$(cd "$(dirname "$0")/.."; pwd -P)
 RUST_TARGET="${RUST_TARGET:-debug}"
 PARITY_PARSE_ONLY=1 source "$PROJECT_ROOT/scripts/parity_lib.sh"
 parity_parse_printer_args "$@" || exit $?
-set -- "${PARITY_ARGS[@]}"
+set -- ${PARITY_ARGS[@]+"${PARITY_ARGS[@]}"}
 if [[ "$PARITY_JS_PRINTER" == oxc && "${PARITY_PRINTER_INNER:-0}" != 1 && "${1:-}" != --help && "${1:-}" != -h ]]; then
     parity_run_oxc_suite "javascript" "$@"
     exit $?

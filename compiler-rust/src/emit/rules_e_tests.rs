@@ -392,7 +392,7 @@ fn built_plain<'a>(t: &T, b: &mut Builder<'a>, pool: &mut Pool) -> J<'a> {
         }
         Some(x) => {
             let x = built(x, b, pool);
-            b.optional(x, true)
+            b.optional(x, Option::None)
         }
         Fun(count) => {
             let (mark, header) = (b.stage_mark(), pool.functions);
@@ -883,8 +883,8 @@ fn a_node_taken_apart_gives_back_its_operands() {
             ("length", 1, &|b, mut e, _| b.length(e.pop().unwrap())),
             ("dot", 1, &|b, mut e, _| b.dot(e.pop().unwrap(), "a", Option::None, false)),
             ("dot by key", 1, &|b, mut e, _| b.dot(e.pop().unwrap(), "a-b", Option::Some(1), false)),
-            ("some", 1, &|b, mut e, _| b.optional(e.pop().unwrap(), true)),
-            ("some of the runtime", 1, &|b, mut e, _| b.optional(e.pop().unwrap(), false)),
+            ("some", 1, &|b, mut e, _| b.optional(e.pop().unwrap(), Option::None)),
+            ("some of the runtime", 1, &|b, mut e, _| b.optional(e.pop().unwrap(), Option::Some(9))),
             ("await", 1, &|b, mut e, _| b.await_(e.pop().unwrap())),
             ("spread", 1, &|b, mut e, _| b.spread(e.pop().unwrap())),
             ("bin", 2, &|b, e, _| {
@@ -1113,8 +1113,8 @@ fn chains() {
             steps as u64
         }),
         ("strict equality of options", |b, pool, n| {
-            let x = chain(b, n, |b, value| b.optional(value, true));
-            let y = chain(b, n, |b, value| b.optional(value, true));
+            let x = chain(b, n, |b, value| b.optional(value, Option::None));
+            let y = chain(b, n, |b, value| b.optional(value, Option::None));
             let from = b.steps;
             let value = b.bin_rule(BinOp::EqEqEq, x, y, pool);
             assert!(matches!(b.operand(&value.expr, 0), Operand::Node(expr) if b.row(expr).kind == Kind::Var));

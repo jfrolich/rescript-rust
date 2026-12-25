@@ -13,11 +13,9 @@ pub(crate) mod steps;
 pub enum Declined {
     /// More than 65,535 parameters, or arguments of one constructor.
     Arity,
-    /// An expression that stands alone, `let rec`, a default, `if`, a sequence, an
+    /// An expression that stands alone, `let rec`, a default, a sequence, an
     /// annotation in an expression. (R5b-1)
     Expression,
-    /// A value of another unit, or one named by a path. (R5b-1)
-    ForeignValue,
     /// `{a, ...R.t as rest}`, a record pattern that binds the rest.
     RecordRest,
     /// A label, at a parameter or in a call, and a partial application. (R5b-3)
@@ -68,6 +66,9 @@ pub enum Declined {
     /// An external the resolver leaves as written: `"%.."`, `"#.."`, `"?.."`.
     /// (R5a-9)
     IntrinsicExternal,
+    /// A call of a value whose own rule is not built: a unified operator, and
+    /// `%raise`, `%ignore`, `%component_identity`. (R5b-3)
+    CalleeRule,
     /// `let x: t` of an interface. (R5a-9)
     ValueDeclaration,
     /// The unit has an interface it must be included in; every item of it is

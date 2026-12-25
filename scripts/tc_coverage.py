@@ -39,7 +39,6 @@ CHECKED = "Checked"
 REASONS = [
     "Arity",
     "Expression",
-    "ForeignValue",
     "RecordRest",
     "Labels",
     "Jsx",
@@ -64,6 +63,7 @@ REASONS = [
     "ExtensionItem",
     "WarningAttribute",
     "IntrinsicExternal",
+    "CalleeRule",
     "ValueDeclaration",
     "Interface",
     "GadtConstructor",

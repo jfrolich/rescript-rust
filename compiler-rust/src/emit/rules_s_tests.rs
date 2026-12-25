@@ -106,7 +106,8 @@ fn has_rule(q: &Q) -> bool {
     }
 }
 
-/// `q` with its leaves taken out ([`without_leaves`]).
+/// `q`, which holds no statement, with its leaves taken out
+/// ([`without_leaves`]).
 fn shell(q: &Q, leaves: &mut Vec<T>) -> Q {
     let mut value = |t: &T| if has_function(t) { t.clone() } else { without_leaves(t, leaves) };
     match q {
@@ -116,18 +117,13 @@ fn shell(q: &Q, leaves: &mut Vec<T>) -> Q {
         // An `undefined` that is put in a declaration later is printed.
         Q::Declare(_, Undefined(_)) => q.clone(),
         Q::Declare(variable, t) => Q::Declare(*variable, value(t)),
-        Q::Block(list) => Q::Block(list.iter().map(|q| shell(q, leaves)).collect()),
-        Q::RawIf(test, yes, no) => {
-            let test = value(test);
-            let mut branch = |list: &[Q]| list.iter().map(|q| shell(q, leaves)).collect();
-            Q::RawIf(test, branch(yes), branch(no))
-        }
         _ => q.clone(),
     }
 }
 
 /// The builder's side; `later`: a substitution puts the leaves there, in the
-/// whole of a statement no rule makes, and in the operands of a rule.
+/// whole of a statement no rule makes (it enters no list of the statement, whose
+/// own have had theirs), and in the operands of a rule.
 fn new_list<'a>(list: &[Q], b: &mut Builder<'a>, pool: &mut Pool, later: bool) -> List {
     let mark = b.stage_mark();
     for q in list {
@@ -144,7 +140,16 @@ fn value<'a>(t: &T, b: &mut Builder<'a>, pool: &mut Pool, later: bool) -> J<'a> 
 fn new<'a>(q: &Q, b: &mut Builder<'a>, pool: &mut Pool, later: bool) -> S<'a> {
     if later && !has_rule(q) {
         let mut leaves = Vec::new();
-        let mut statement = plain(&shell(q, &mut leaves), b, pool, false);
+        let mut statement = match q {
+            Q::Block(_) => return plain(q, b, pool, later),
+            Q::RawIf(test, yes, no) => {
+                let [yes, no] = [yes, no].map(|list| new_list(list, b, pool, later));
+                let test = if has_function(test) { test.clone() } else { without_leaves(test, &mut leaves) };
+                let test = built(&test, b, pool);
+                b.if_(test, yes, no)
+            }
+            _ => plain(&shell(q, &mut leaves), b, pool, false),
+        };
         for (index, leaf) in leaves.iter().enumerate() {
             let replaced = b.substitute(&mut statement, LATER + index as u32, 1, |b| built(leaf, b, pool));
             assert_eq!(replaced, 1, "{q:?}");

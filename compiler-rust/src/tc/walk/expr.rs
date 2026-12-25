@@ -3,11 +3,15 @@
 use super::super::decl::{predefined_index, variable};
 use super::super::exhaust::Case;
 use super::super::expand::ExpandMode;
+use super::super::foreign::Origin;
 use super::super::graph::{ARROW, CONSTR, NONE, Node, Param, Ty};
+use super::super::name_table::Name;
+use super::super::names::PathErrorKind;
 use super::super::pattern::{is_var, literal};
 use super::super::scope::{Key, Namespace, ResolvedKind, USED};
 use super::super::{Declined, Stop};
-use super::{ErrorKind, Flow, FrameKind, NONEXPANSIVE, Typed, Walk, Walker};
+use super::typetexp::AnnotState;
+use super::{ErrorKind, Flow, FrameKind, NONEXPANSIVE, Scheme, Typed, UNUSED, Walk, Walker, rules};
 use crate::parse_arena::{ExprIdx, LidentIdx};
 use crate::parser::ast::{Constant, ExpressionDesc, Loc, PexpFun};
 use crate::parser::longident::Longident;
@@ -17,36 +21,121 @@ const UNIT: u32 = predefined_index("unit");
 
 impl<'a> Walker<'a> {
     /// `Pexp_ident` (compiler/ml/typecore.ml:2633-2683): the value found, its
-    /// uses, and an instance of its type. No name is `Stop::Error`
-    /// (`Unbound_value`). A path, and a value of another unit, decline.
+    /// uses, and an instance of its type. No value is `Stop::Error`
+    /// (`Unbound_value`, or the module of the path that is not there).
     ///
-    /// Cost: 3 steps (`Scopes::find`, `use_found`, `mark`), and
-    /// [`Walker::use_scheme`].
+    /// Cost: 3 steps (`Scopes::find`, `use_found`, `mark`) for a name of the
+    /// unit; for a path `Annot::find_path`; for a value of another unit
+    /// [`Walker::foreign_scheme`]; and [`Walker::use_scheme`].
     pub(super) fn enter_ident(
         &mut self,
         node: ExprIdx,
         lid: &Loc<LidentIdx>,
         walk: Walk,
     ) -> Result<Flow, Stop> {
-        let Longident::Lident(text) = self.annot.arena.get_longident(lid.txt) else {
-            return Err(Stop::Declined(Declined::ForeignValue));
+        let loc = lid.loc.0;
+        let path = self.annot.arena.get_longident(lid.txt);
+        let (Longident::Lident(text) | Longident::Ldot(_, text)) = path else {
+            return Err(Stop::Declined(Declined::FunctorApplication));
         };
         let key = Key::new(self.name(*text), Namespace::Value);
-        let Some(found) = self.annot.scopes.find(key) else {
-            return Err(self.refuse(ErrorKind::UnboundValue, lid.loc.0, key.name().0));
+        let found = if let Longident::Lident(_) = path {
+            self.annot.st.modules.clear();
+            match self.annot.scopes.find(key) {
+                Some(found) => found,
+                None => return Err(self.refuse(ErrorKind::UnboundValue, loc, key.name().0)),
+            }
+        } else {
+            match self.annot.find_path(Namespace::Value, path, loc) {
+                Ok(found) => found,
+                Err(Stop::Error) => return Err(self.unbound_path(loc, key)),
+                Err(declined) => return Err(declined),
+            }
         };
-        let scopes = &mut *self.annot.scopes;
-        let ResolvedKind::Binder(binder) = found.item.kind() else {
-            return Err(Stop::Declined(Declined::ForeignValue));
+        self.annot.scopes.use_found(found, key, loc);
+        let mut rule = 0;
+        let scheme = match found.item.kind() {
+            ResolvedKind::Binder(binder) => {
+                self.annot.scopes.mark(binder, USED);
+                if found.layer != NONE || !self.annot.st.modules.is_empty() {
+                    let spelling = self.spelling(found.layer);
+                    if spelling != NONE {
+                        return Err(Stop::Declined(Declined::AliasedLocalType));
+                    }
+                }
+                self.annot.scopes.binders.payload[binder.0 as usize]
+            }
+            ResolvedKind::Import(member) => {
+                let scheme = self.foreign_scheme(member, key.name(), found.layer)?;
+                rule = self.w.rules.get(scheme as usize).copied().unwrap_or(0);
+                scheme
+            }
+            ResolvedKind::Unit(_) => unreachable!("a unit is no value"),
         };
-        scopes.use_found(found, key, lid.loc.0);
-        scopes.mark(binder, USED);
-        let scheme = scopes.binders.payload[binder.0 as usize];
         let typed = Typed {
             ty: self.use_scheme(scheme),
-            flags: NONEXPANSIVE,
+            flags: NONEXPANSIVE | rules::flags(rule),
         };
         self.result(node, walk, typed, found.item.0)
+    }
+
+    /// The error of a path to a value that `Annot::find_path` refused. O(1).
+    #[cold]
+    fn unbound_path(&mut self, loc: u32, key: Key) -> Stop {
+        let unbound = self.annot.st.unbound.expect("written with the error");
+        match unbound.error.kind {
+            PathErrorKind::Unbound => self.refuse(ErrorKind::UnboundValue, loc, key.name().0),
+            _ => self.refuse(ErrorKind::UnboundModule, loc, unbound.error.word()),
+        }
+    }
+
+    /// `ForeignTypes::module_spelling` of the path just found, its modules in
+    /// `AnnotState::modules`.
+    fn spelling(&mut self, layer: u32) -> u32 {
+        let AnnotState {
+            foreign, modules, ..
+        } = &mut *self.annot.st;
+        foreign.module_spelling(self.annot.scopes, self.annot.units, modules, layer)
+    }
+
+    /// The row of [`super::WalkState::schemes`] of a value of another unit, found
+    /// as `name`, made at its first use in this unit, with its rule
+    /// ([`rules::rule_of`]). A value whose type has a part that is not
+    /// built declines. Cost: `ForeignTypes::module_spelling` and one load, and
+    /// the first time `ForeignTypes::value`.
+    fn foreign_scheme(&mut self, member: u32, name: Name, layer: u32) -> Result<u32, Stop> {
+        let spelling = self.spelling(layer);
+        let known = self.annot.st.foreign.known_value(member, spelling);
+        if known != NONE {
+            return Ok(known);
+        }
+        let (unit, value) = self.annot.scopes.imported_value(member);
+        let AnnotState {
+            foreign, declared, ..
+        } = &mut *self.annot.st;
+        let origin = Origin { unit, spelling };
+        let ty = foreign
+            .value(
+                self.annot.c,
+                declared,
+                self.annot.scopes,
+                self.annot.units,
+                origin,
+                value,
+            )
+            .map_err(Stop::Declined)?;
+        let scheme = self.w.schemes.len() as u32;
+        self.w.schemes.push(Scheme {
+            ty,
+            template: UNUSED,
+        });
+        foreign.set_value(member, spelling, scheme);
+        let rule = rules::rule_of(self.annot.scopes, unit, value, name, spelling == NONE);
+        if rule != 0 {
+            self.w.rules.resize(scheme as usize, 0);
+            self.w.rules.push(rule);
+        }
+        Ok(scheme)
     }
 
     /// `Pexp_constant` (compiler/ml/typecore.ml:2684-2695), with the errors of
@@ -145,11 +234,12 @@ impl<'a> Walker<'a> {
             }
             (1, None) => {
                 self.pop_frame();
-                self.result(open.node, open.walk, child, NONE)
+                let flags = child.flags & NONEXPANSIVE;
+                self.result(open.node, open.walk, Typed { flags, ..child }, NONE)
             }
             (1, Some(second)) => {
                 self.w.values.push(child.ty.0);
-                self.w.values.push(child.flags);
+                self.w.values.push(child.flags & NONEXPANSIVE);
                 let expected = if open.walk.expected.0 == NONE {
                     self.lower(first, child.ty)?;
                     child.ty
