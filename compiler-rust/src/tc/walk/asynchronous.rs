@@ -66,18 +66,6 @@ impl<'a> Walker<'a> {
         }
     }
 
-    /// Whether `member`, a value named `unsafe_async`, is written
-    /// `Primitive_promise.unsafe_async` in OCaml's path of it (`extract_function_name`,
-    /// compiler/ml/typecore.ml:2516): it is a value of that unit, found by the unit's name or
-    /// an open of it and not by an alias, whose path has the alias's name. The modules of the
-    /// path are in `AnnotState::modules`. Two loads and [`Walker::spelling`].
-    pub(super) fn is_promise_member(&mut self, member: u32, layer: u32) -> bool {
-        let scopes = &self.annot.scopes;
-        let (unit, _) = scopes.imported_value(member);
-        scopes.units[unit as usize].name.0 == self.annot.st.promise_unit
-            && self.spelling(layer) == NONE
-    }
-
     /// `should_unify_expected_result_before_typing_lowered_apply`
     /// (compiler/ml/typecore.ml:2534) for a call the source writes: the result of
     /// `function`, the type of `unsafe_async`, is unified with the type expected of the

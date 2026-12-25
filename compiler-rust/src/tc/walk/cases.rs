@@ -136,7 +136,7 @@ impl<'a> Walker<'a> {
         }
         self.annot.c.generalize(child.ty);
         let expected = open.walk.expected.0;
-        let slots = [child.flags, NONE, expected, NONE, NONE, NONE];
+        let slots = [child.flags & NONEXPANSIVE, NONE, expected, NONE, NONE, NONE];
         self.w.values.extend_from_slice(&slots);
         let arena = self.annot.arena;
         if Run::Exceptions.next(arena, cases, 0).is_some() {

@@ -531,7 +531,6 @@ impl Decls {
         self.predefined_exceptions(c, scopes);
         st.underscore = scopes.names.intern("_").0;
         st.promise_unit = scopes.names.intern("Primitive_promise").0;
-        st.unsafe_async = scopes.names.intern("unsafe_async").0;
         self.first = PREDEFINED.len() as u32;
         self.prefix = c.prefix();
         self.kept = KeptMembers {

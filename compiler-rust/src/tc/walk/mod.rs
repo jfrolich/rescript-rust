@@ -40,6 +40,7 @@ mod loops;
 mod raw;
 mod record;
 pub mod rows;
+pub mod rules;
 mod small;
 pub mod typetexp;
 
@@ -139,16 +140,14 @@ pub const START: Walk = Walk {
 
 /// [`Typed::flags`]: `is_nonexpansive` (compiler/ml/typecore.ml:2036-2170).
 pub const NONEXPANSIVE: u32 = 1;
-/// [`Typed::flags`]: the function called is the `Primitive_promise.unsafe_async` of
-/// another unit, whose result is typed before its argument ([`Walker::async_call`]).
-pub const ASYNC_CALLEE: u32 = 2;
 
 /// The answer for a node: 8 bytes, by value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct Typed {
     pub ty: Ty,
-    /// [`NONEXPANSIVE`], [`ASYNC_CALLEE`].
+    /// [`NONEXPANSIVE`]; bits 8 to 15 are the rule of the value the node is
+    /// ([`rules`]).
     pub flags: u32,
 }
 
@@ -337,6 +336,9 @@ pub struct WalkState {
     /// The values the items of the unit bound, in order.
     pub exports: Vec<Binder>,
     pub schemes: Vec<Scheme>,
+    /// By index into `schemes`: the rule of a value of another unit
+    /// ([`rules`]). A scheme beyond the end has none.
+    pub rules: Vec<u8>,
     pub templates: Vec<Template>,
     /// By [`Name`]: the group of patterns that last had a variable of the
     /// name. Kept for the worker with `pattern_group`, which only grows.
@@ -382,6 +384,7 @@ impl WalkState {
             matching: _,
             exports,
             schemes,
+            rules,
             templates,
             named: _,
             pattern_group: _,
@@ -404,6 +407,7 @@ impl WalkState {
         variables.clear();
         exports.clear();
         schemes.clear();
+        rules.clear();
         templates.clear();
         *weak = false;
         *error = None;

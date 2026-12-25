@@ -246,7 +246,7 @@ impl<'a> Walker<'a> {
         else {
             unreachable!("the frame of an assert");
         };
-        let flags = condition.flags;
+        let flags = condition.flags & NONEXPANSIVE;
         let never = match self.described(*written) {
             ExpressionDesc::Pexp_construct(lid, _) => {
                 matches!(arena.get_longident(lid.txt), Longident::Lident(name) if arena.get_string(*name) == "false")

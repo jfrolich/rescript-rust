@@ -4513,7 +4513,8 @@ fn normalize_path_full_inner(
             env.path_starts_with_implicit_opened_component(path);
         if !force_module_lookup_side_effects
             && !path_starts_with_implicit_opened_component
-            && let Some(alias_path) = ctx.find_module_alias_in_components(parent, module_name)
+            && let Some(key) = crate::types::typecore::module_components_cache_key(parent, env)
+            && let Some(alias_path) = ctx.find_module_alias_in_components(&key, module_name)
             && !alias_path.same(path)
         {
             // OCaml compiler/ml/env.ml:781-793 lets `find_module_descr`
@@ -4602,7 +4603,8 @@ fn normalize_path_full_inner(
 
     if !force_module_lookup_side_effects
         && let PathView::Pdot(parent, module_name, _) = path.view()
-        && let Some(alias_path) = ctx.find_module_alias_in_components(parent, module_name)
+        && let Some(key) = crate::types::typecore::module_components_cache_key(parent, env)
+        && let Some(alias_path) = ctx.find_module_alias_in_components(&key, module_name)
         && !alias_path.same(&path)
     {
         // OCaml compiler/ml/ctype.ml:1367-1372 falls back to

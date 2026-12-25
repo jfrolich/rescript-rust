@@ -6,7 +6,7 @@ use super::super::graph::{ARROW, CONSTR, NONE, Node, Param, Ty, VAR};
 use super::super::scope::WarningKind;
 use super::super::{Declined, Stop};
 use super::rows::{CallRow, DEFAULTED, OMITTED, WRAPPED};
-use super::{ASYNC_CALLEE, CALLEE, ErrorKind, Flow, FrameKind, NONEXPANSIVE, Typed, Walk, Walker};
+use super::{CALLEE, ErrorKind, Flow, FrameKind, NONEXPANSIVE, Typed, Walk, Walker, rules};
 use crate::parse_arena::ExprIdx;
 use crate::parser::ast::{ArgLabel, ExpressionDesc, PexpApply};
 use crate::parser::longident::Longident;
@@ -70,14 +70,20 @@ impl<'a> Walker<'a> {
         let args = arena.apply_args(apply.args);
         let base = open.base as usize;
         if open.state == 0 {
-            // A partial application makes a function of what it is given
-            // (`is_nonexpansive`, 2072-2077); a total one runs it.
-            let flags = if apply.partial { child.flags } else { 0 };
-            if child.flags & ASYNC_CALLEE != 0
-                && let [(ArgLabel::Nolabel, _)] = args
-            {
+            let rule = rules::of(child.flags);
+            if rules::applies(rule, args) {
+                if rule != rules::UNSAFE_ASYNC {
+                    return Err(Stop::Declined(Declined::CalleeRule));
+                }
                 self.async_call(open.node, child.ty, open.walk)?;
             }
+            // A partial application makes a function of what it is given
+            // (`is_nonexpansive`, 2072-2077); a total one runs it.
+            let flags = if apply.partial {
+                child.flags & NONEXPANSIVE
+            } else {
+                0
+            };
             self.commit_callee(open.node, apply, args, child.ty, flags)?;
         } else {
             self.w.values[base + 2] &= child.flags;
