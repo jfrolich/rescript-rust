@@ -143,7 +143,6 @@ fn generated_members_publish_todays_text() {
     ]);
     let mut side = library.worker();
     // What a match lacks is a warning, and no part of what is published.
-    side.worker.w.assume_total = true;
     let mut agreed = 0;
     for seed in 0..3_000 {
         let case = member_oracle::generate(seed);

@@ -76,6 +76,11 @@ fn facts() -> Vec<T> {
         v(2),
         Import(40, "a"),
         not(Import(40, "a")),
+        Global("a"),
+        Global("b"),
+        is(Typeof(Global("a").into()), Str("boolean")),
+        is(Global("a"), Int(1)),
+        is_not(Global("b"), Int(1)),
         IsArray(v(1).into()),
         IsArray(v(2).into()),
         IsArray(Import(40, "a").into()),
@@ -119,11 +124,12 @@ fn je9_je10_two_facts_of_a_variable_join_as_in_the_rule_in_use() {
 
 #[test]
 fn je5_je6_a_name_before_a_junction_that_has_it() {
-    let names = [v(1), v(2), Import(40, "a"), Import(41, "a")];
+    let names = [v(1), v(2), Import(40, "a"), Import(41, "a"), Global("a"), Global("b")];
     for x in &names {
         for y in &names {
             for op in [BinOp::And, BinOp::Or] {
-                for other in [effect(), Int(0), v(3)] {
+                let chain = |op| bin(op, v(3), v(4));
+                for other in [effect(), Int(0), v(3), chain(BinOp::And), chain(BinOp::Or)] {
                     for right in [bin(op, y.clone(), other.clone()), bin(op, other, y.clone())] {
                         and_oracle(x, &right);
                         or_oracle(x, &right);
@@ -136,6 +142,64 @@ fn je5_je6_a_name_before_a_junction_that_has_it() {
                     or_oracle(&is_not(x.clone(), nothing.clone()), &is(y.clone(), literal.clone()));
                 }
             }
+        }
+    }
+}
+
+/// The junction whose operands change places has the row of the new order: a
+/// chain that is now to its right is one the seal turns. The text does not
+/// tell, for the printer writes no parentheses in a chain of `&&` or `||`; it
+/// recurses on one that is not turned.
+#[test]
+fn je5_je6_a_junction_turned_for_a_name_has_the_row_of_its_operands() {
+    for op in [BinOp::And, BinOp::Or] {
+        for (other, seal) in [(bin(op, v(3), v(4)), true), (v(3), false)] {
+            let allocator = Allocator::default();
+            let (mut b, mut pool) = (Builder::new(&allocator), Pool::default());
+            let (l, r) = (built(&v(1), &mut b, &mut pool), built(&bin(op, other, v(1)), &mut b, &mut pool));
+            assert!(!r.row.has(flag::SEAL));
+            let value = b.bin_rule(op, l, r, &mut pool);
+            let (first, second) = sides_of(&value.expr);
+            assert_eq!(value.row, Builder::bin_row(op, b.row(first), b.row(second)));
+            assert_eq!((b.row(first).payload, value.row.has(flag::SEAL)), (1, seal));
+        }
+    }
+}
+
+/// The two references to `v1` have two ids: one is of a copy of its binder.
+#[test]
+fn je5_je6_a_copied_variable_is_its_original() {
+    for and in [true, false] {
+        for (x, y) in [(1, COPIES + 1), (COPIES + 1, 1)] {
+            let allocator = Allocator::default();
+            let (mut b, mut pool) = (Builder::new(&allocator), Pool::default());
+            let (l, r) = (b.reference(x, 0), b.reference(y, 0));
+            let value = if and { b.and_rule(l, r, &mut pool) } else { b.or_rule(l, r, &mut pool) };
+            assert_eq!((value.row.kind, value.row.payload), (Kind::Var, x));
+            assert!(matches!(pool.released.as_slice(), [Released::Var { variable, .. }] if *variable == y));
+        }
+    }
+}
+
+/// A float OCaml cannot read (`0b1.5`) is neither equal to a number nor
+/// different from it. It prints as text that is no JavaScript, so the results
+/// are compared by their form.
+#[test]
+fn je9_nothing_is_known_of_a_float_that_ocaml_cannot_read() {
+    let bad = Float("0b1.5");
+    for (one, two) in [(true, true), (true, false), (false, true)] {
+        for (x, y) in [(bad.clone(), Int(1)), (Int(1), bad.clone()), (bad.clone(), bad.clone())] {
+            let operands = [(one, x), (two, y)].map(|(equal, literal)| if equal { is(v(1), literal) } else { is_not(v(1), literal) });
+            let mut a = JsArena::default();
+            let values = operands.each_ref().map(|t| legacy(t, &mut a));
+            let expected = E::js_and(values[0], values[1], &mut a);
+            let joined = matches!(a.ek(expected), ExprKind::Bin(BinOp::And, ..));
+            let allocator = Allocator::default();
+            let (mut b, mut pool) = (Builder::new(&allocator), Pool::default());
+            let [l, r] = operands.each_ref().map(|t| built(t, &mut b, &mut pool));
+            let value = b.and_rule(l, r, &mut pool);
+            assert_eq!(is_op(value.row, BinOp::And), joined, "{operands:?}");
+            assert!(joined, "{operands:?}");
         }
     }
 }
@@ -196,6 +260,26 @@ fn je7_a_conditional_is_that_of_the_rule_in_use() {
     }
 }
 
+/// The `undefined` behind both branches is the plain one, whichever the
+/// branches had: a later comparison tells it from the unit value.
+#[test]
+fn je7_the_undefined_behind_two_branches_is_plain() {
+    for (y, n) in [(false, false), (false, true), (true, false), (true, true)] {
+        let operands = [v(1), seq(effect(), Undefined(y)), seq(Call(v(2).into(), vec![]), Undefined(n))];
+        let mut a = JsArena::default();
+        let values = operands.each_ref().map(|t| legacy(t, &mut a));
+        let expected = E::cond(values[0], values[1], values[2], &mut a);
+        let ExprKind::Seq(_, last) = a.ek(expected) else { panic!("a sequence") };
+        let ExprKind::Undefined { is_unit } = a.ek(last) else { panic!("undefined") };
+        let allocator = Allocator::default();
+        let (mut b, mut pool) = (Builder::new(&allocator), Pool::default());
+        let [x, y, n] = operands.each_ref().map(|t| built(t, &mut b, &mut pool));
+        let value = b.cond_rule(x, y, n, &mut pool);
+        let [_, last] = b.parts_of_seq(&value).expect("a sequence");
+        assert_eq!((last.kind, last.aux == 1), (Kind::Undefined, is_unit));
+    }
+}
+
 impl Random {
     /// A test on `v1` to `v3`, at most `depth` junctions deep.
     fn test(&mut self, depth: u32, facts: &[T]) -> T {
@@ -230,7 +314,7 @@ impl Random {
 fn generated_tests_agree_with_the_rules_in_use() {
     let facts = facts();
     let mut decided = [0; 4];
-    for seed in 1..=3_000u64 {
+    for seed in 1..=4_000u64 {
         let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         // Mostly of `v1`, so that the facts meet.
         let (x, y) = (random.test(3, &facts), random.test(3, &facts));
@@ -326,7 +410,7 @@ fn a_part_used_twice_is_copied() {
     // `(true || true && v2) && f` is `f || f && v2`: decided on both sides of
     // the `||`.
     let left = bin(BinOp::Or, Bool(true), bin(BinOp::And, Bool(true), v(2)));
-    for right in [Fun(2), dot(v(1), "a"), append(v(1), v(3))] {
+    for right in [Fun(2), dot(v(1), "a"), append(v(1), v(3)), Global("a"), append(Global("a"), v(3))] {
         let allocator = Allocator::default();
         let (mut b, mut pool) = (Builder::new(&allocator), Pool::default());
         let (l, r) = (built(&left, &mut b, &mut pool), built(&right, &mut b, &mut pool));
@@ -339,7 +423,7 @@ fn a_part_used_twice_is_copied() {
         assert_ne!(second.node_id(), id);
         assert_eq!(b.row(first).kind, b.row(second).kind);
         assert_eq!(pool.functions - functions, u32::from(has_function(&right)));
-        assert_eq!(pool.copied.len(), variables_of(&right));
+        assert_eq!(pool.copied.len(), references_of(&right));
         and_oracle(&left, &right);
     }
 }
@@ -347,8 +431,32 @@ fn sides_of<'s, 'a>(expr: &'s Expression<'a>) -> (&'s Expression<'a>, &'s Expres
     let Expression::LogicalExpression(node) = expr else { panic!("a junction") };
     (&node.left, &node.right)
 }
-fn variables_of(t: &T) -> usize {
-    format!("{t:?}").matches("Var(").count()
+fn references_of(t: &T) -> usize {
+    let text = format!("{t:?}");
+    ["Var(", "Global(", "Fun("].iter().map(|kind| text.matches(kind).count()).sum()
+}
+
+/// A try that copies a part allocates nothing of its own: what is left are the
+/// tables that grow with the nodes.
+#[test]
+fn a_try_keeps_its_vectors() {
+    let left = bin(BinOp::Or, Bool(true), bin(BinOp::And, Bool(true), v(2)));
+    let right = append(v(1), v(3));
+    let allocator = Allocator::default();
+    let (mut b, mut pool) = (Builder::new(&allocator), Pool::default());
+    let mut allocations = 0;
+    for round in 0..200 {
+        let (l, r) = (built(&left, &mut b, &mut pool), built(&right, &mut b, &mut pool));
+        pool.released.clear();
+        pool.copied.clear();
+        let measured = allocation_counter::measure(|| {
+            std::hint::black_box(b.and_rule(l, r, &mut pool));
+        });
+        assert_eq!(pool.copied.len(), 2);
+        // The first rounds warm the builder.
+        allocations += if round < 100 { 0 } else { measured.count_total };
+    }
+    assert!(allocations < 20, "{allocations}");
 }
 
 /// The steps of one rule on a chain of `n` parts: the walks are linear in it,

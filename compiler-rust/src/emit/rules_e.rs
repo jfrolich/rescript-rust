@@ -347,15 +347,30 @@ impl<'a> Builder<'a> {
     /// the bytes of the texts compared. Allocates only for a tree wider than
     /// any walked before.
     pub fn equal(&mut self, left: &Expression<'a>, right: &Expression<'a>, ground: &impl Ground, steps: &mut usize) -> bool {
-        let mut work: Vec<(&Expression<'a>, &Expression<'a>)> = recycle(std::mem::take(&mut self.tasks));
-        work.push((left, right));
-        let mut same = true;
-        while same && let Some((x, y)) = work.pop() {
-            *steps += 1;
-            same = self.is_one_node(x, y, ground, &mut work);
-        }
+        let mut work = recycle(std::mem::take(&mut self.tasks));
+        let same = self.is_one_value(left, right, ground, &mut work, steps);
         self.tasks = recycle(work);
         same
+    }
+
+    /// [`Builder::equal`] with the caller's `work`, whatever is in it.
+    pub(super) fn is_one_value<'s>(
+        &self,
+        left: &'s Expression<'a>,
+        right: &'s Expression<'a>,
+        ground: &impl Ground,
+        work: &mut Vec<(&'s Expression<'a>, &'s Expression<'a>)>,
+        steps: &mut usize,
+    ) -> bool {
+        work.clear();
+        work.push((left, right));
+        while let Some((x, y)) = work.pop() {
+            *steps += 1;
+            if !self.is_one_node(x, y, ground, work) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Whether `x` and `y` are equal but for their operands, which are pushed

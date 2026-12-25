@@ -12,6 +12,7 @@
 //! kind of node; one that no slice has built declines with its family's reason.
 
 use super::decl::Decls;
+use super::exhaust::check::{Exhaust, Found, OnSet};
 use super::exhaust::{Case, DelayedMatch};
 use super::graph::{GENERIC, NONE, Speculation, Ty};
 use super::name_table::Name;
@@ -327,16 +328,20 @@ pub struct WalkState {
     pub possible: Possible,
     /// Scratch of a coercion.
     pub coercion: Coercion,
+    /// `exhaust`'s tables; `None` while a match is checked and before the first.
+    pub exhaust: Option<Box<Exhaust>>,
+    /// What rows of `WarningKind::Match` say.
+    pub found: Vec<Found>,
+    /// Which of the warnings of a match are on. The unit's to set.
+    pub match_warnings: OnSet,
+    /// `let?` may be used (`Experimental_features.LetUnwrap`). The unit's to set.
+    pub let_unwrap: bool,
     /// The child asked for.
     next: Option<(ExprIdx, Walk)>,
     /// Make a variable for each expected type that is not known, as OCaml
     /// does (decision 79).
     #[cfg(test)]
     pub always_expect: bool,
-    /// Take every match for exhaustive, to compare what is typed before
-    /// `exhaust::check_partial` is built (R5b-4).
-    #[cfg(test)]
-    pub assume_total: bool,
 }
 
 impl WalkState {
@@ -373,11 +378,13 @@ impl WalkState {
             delayed,
             speculations,
             possible,
+            exhaust: _,
+            found,
+            match_warnings,
+            let_unwrap,
             next,
             #[cfg(test)]
                 always_expect: _,
-            #[cfg(test)]
-                assume_total: _,
         } = self;
         frames.clear();
         values.clear();
@@ -395,6 +402,9 @@ impl WalkState {
         delayed.clear();
         debug_assert!(speculations.is_empty(), "each is closed by its frame");
         possible.reset();
+        found.clear();
+        *match_warnings = OnSet::default();
+        *let_unwrap = false;
         *next = None;
     }
 }

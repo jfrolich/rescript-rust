@@ -280,7 +280,6 @@ fn linear_over(
         let segments = on_a_deep_stack(move || Library::new(&[("Dep", &other)]).segments);
         let mut side = NewSide::new();
         side.units.list = segments;
-        side.worker.w.assume_total = true;
         let text = text(n);
         let (arena, structure) = on_a_deep_stack(move || parsed(&text));
         let NewSide { worker, units, .. } = &mut side;
