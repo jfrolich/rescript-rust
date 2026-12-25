@@ -8901,6 +8901,14 @@ fn mtype_remove_aliases(
 
 /// `Typetexp.find_module env loc lid`: the module's path and declaration,
 /// whose module type is the declaration's own (env.ml:865-882).
+///
+/// A module found below an alias is itself declared as an alias, of the module
+/// it is below the target: the components of an alias are those of its target
+/// strengthened with `~aliasable:true` (`Env.scrape_alias`, env.ml:1488-1499;
+/// `Mtype.strengthen_decl`, mtype.ml:93-97). `Mtype.remove_aliases` then writes
+/// out the aliases inside it too, where it leaves a named module type as it is.
+///
+/// Cost: the lookup of the path, and of its prefix without aliases.
 fn find_module_declaration_for_lid<'a>(
     tctx: &mut TypeCheckContext<'a>,
     env: &Env,
@@ -8941,10 +8949,21 @@ fn find_module_declaration_for_lid<'a>(
         .map(|(_, _, md)| md),
         PathView::Papply(..) => None,
     };
-    match decl {
-        Some(decl) => Ok((path, decl)),
-        None => Err(unbound(tctx)),
+    let Some(mut decl) = decl else {
+        return Err(unbound(tctx));
+    };
+    if let PathView::Pdot(parent, name, pos) = path.view()
+        && !matches!(decl.md_type, crate::types::decl::ModuleType::MtyAlias(..))
+    {
+        let target = crate::types::ctype::normalize_path_full(tctx.type_ctx, env, parent);
+        if !target.same(parent) {
+            decl.md_type = crate::types::decl::ModuleType::MtyAlias(
+                crate::types::decl::AliasPresence::MtaPresent,
+                std::sync::Arc::new(Path::pdot_pos(target, *name, *pos)),
+            );
+        }
     }
+    Ok((path, decl))
 }
 
 /// `Mtype.strengthen_decl ~aliasable:false env md p` (mtype.ml:93-97).
