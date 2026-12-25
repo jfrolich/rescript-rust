@@ -14749,6 +14749,11 @@ its families to those above it. Whole units, and their share of the lines:
     instantiate. A scheme generalized while the unit has a member of an instance set
     is never captured (`copy_in`; 8.11). A value of another unit is its template. The
     bit "has an opened row" (decision 36) is on the binder, set by R6b.
+    A value of another unit has such a row too, made at its first use:
+    `ForeignTypes::value` translates the published type to generic nodes of this unit's graph
+    as it does a manifest, and enters the types it names. One row a value and spelling:
+    a path through an alias keeps the alias in the types it brings. A part that is not
+    built (an object, a tag, a module of a module type) declines where the value is used.
 84. **The order of unification is a part of the contract**, since it decides
     which node and which name survives. The type of an expression is the left
     side, the expected type the right. Arguments are typed in the order of the
@@ -14853,8 +14858,8 @@ its families to those above it. Whole units, and their share of the lines:
     `Match`, `Constructor`, `RecordExpression`, `Collection` (R5b-2), `Labels`, `Jsx`
     (R5b-3), `Exhaustiveness` (R5b-4), `Template`, `Dict`, `Async`, `Loop`,
     `Raw`, `Try` (R5b-6), `VariantExpression`, `ObjectExpression`, `Coercion`
-    (R6b), `Newtype` (R6c), `Pack` (R6d). `Expression` and `ForeignValue` are what is
-    left of R5b-1. A slice deletes its own; R5b-2 and R5b-3 add one for a GADT
+    (R6b), `Newtype` (R6c), `Pack` (R6d). `Expression` is what is
+    left of R5b-1; `ForeignValue` is gone, a value of another unit being checked. A slice deletes its own; R5b-2 and R5b-3 add one for a GADT
     pattern and for a unified operator where they meet them.
 92. **A refused unit leaves the worker as it was.** `WalkState::reset` names every
     field; it cuts frames, values, rows, pool and lists to zero. On `Err` the loop

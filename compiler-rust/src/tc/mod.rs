@@ -13,11 +13,9 @@ pub(crate) mod steps;
 pub enum Declined {
     /// More than 65,535 parameters, or arguments of one constructor.
     Arity,
-    /// An expression that stands alone, `let rec`, a default, `if`, a sequence, an
+    /// An expression that stands alone, `let rec`, a default, a sequence, an
     /// annotation in an expression. (R5b-1)
     Expression,
-    /// A value of another unit, or one named by a path. (R5b-1)
-    ForeignValue,
     /// `switch`, and the patterns `P as x`, `P | Q`, a constant, an interval.
     /// (R5b-2)
     Match,

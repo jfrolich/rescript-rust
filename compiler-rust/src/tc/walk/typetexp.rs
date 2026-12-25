@@ -210,7 +210,8 @@ impl StrNames {
     /// The [`Name`] of a string of the unit's arena. One load when the
     /// string was asked for before; else one `NameTable::intern` (one
     /// hash of the text: no index joins a unit's arena and a worker's
-    /// table) and one store. The table grows to the string's index.
+    /// table) and one store. The table grows once a unit, to the arena's
+    /// strings: an identifier has a string of its own at each place it stands.
     /// (R5a-1)
     pub fn name(&mut self, arena: &ParseArena, names: &mut NameTable, text: StrIdx) -> Name {
         let at = text.raw() as usize;
@@ -221,7 +222,8 @@ impl StrNames {
         }
         let name = names.intern(arena.get_string(text));
         if at >= self.by_str.len() {
-            self.by_str.resize(at + 1, NONE);
+            let len = arena.string_count().max(at + 1);
+            self.by_str.resize(len, NONE);
         }
         self.by_str[at] = name.0;
         name
@@ -501,7 +503,7 @@ impl Annot<'_> {
                 }
             }
         } else {
-            self.find_path(lid, loc)?
+            self.find_path(Namespace::Type, lid, loc)?
         };
         // What the open hides is not read here: `find_type` reports
         // nothing of it (the shadowing warning is a row of `use_found`).
@@ -557,12 +559,17 @@ impl Annot<'_> {
         }
     }
 
-    /// The type a path of two or more components names, its modules used at
+    /// The type or value a path of two or more components names, its modules used at
     /// `loc`; the answer has no layer (the open the path starts in is used
     /// with its first module). 1 step a component to spell the path into
     /// [`AnnotState::path`], then `Scopes::type_path` and
     /// `Scopes::use_modules`. A loop: a path of n components uses no stack.
-    fn find_path(&mut self, lid: &Longident, loc: u32) -> Result<Found, Stop> {
+    pub(super) fn find_path(
+        &mut self,
+        ns: Namespace,
+        lid: &Longident,
+        loc: u32,
+    ) -> Result<Found, Stop> {
         self.st.path.clear();
         let mut rest = lid;
         loop {
@@ -575,7 +582,7 @@ impl Annot<'_> {
         }
         self.st.path.reverse();
         let AnnotState { path, modules, .. } = &mut *self.st;
-        match self.scopes.type_path(path, modules, self.units) {
+        match self.scopes.type_path(ns, path, modules, self.units) {
             Ok(found) => {
                 self.scopes
                     .use_modules(modules, &path[..path.len() - 1], loc);

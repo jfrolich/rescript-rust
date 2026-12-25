@@ -160,6 +160,9 @@ pub const COPIED: u32 = NONE - 1;
 pub enum ErrorKind {
     /// `a`: the last component of the path, a `Name`.
     UnboundValue,
+    /// A module of a path (compiler/ml/typetexp.ml:65-85). `a`: which component;
+    /// `AnnotState::unbound` says why.
+    UnboundModule,
     LiteralOverflow,
     UnknownLiteral,
     /// `a`: the `Name`.

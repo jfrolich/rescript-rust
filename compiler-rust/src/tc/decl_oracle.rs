@@ -945,7 +945,19 @@ fn old_options() -> CompilerOptions {
 
 /// The canonical signature today's checker gives a text, or its error.
 pub(crate) fn todays_answer(registry: &ModuleRegistry, text: &str) -> Result<String, String> {
-    let options = old_options();
+    todays_answer_opening(registry, &[], text)
+}
+
+/// [`todays_answer`] of a unit compiled with an `-open` of each of `opens`.
+pub(crate) fn todays_answer_opening(
+    registry: &ModuleRegistry,
+    opens: &[String],
+    text: &str,
+) -> Result<String, String> {
+    let options = CompilerOptions {
+        open_modules: opens.to_vec(),
+        ..old_options()
+    };
     match compile_source_in_process(text, "Case.res", "Case", &options, registry, false, None) {
         Err(error) => Err(error.to_string()),
         Ok(compiled) => {

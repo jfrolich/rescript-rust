@@ -37,7 +37,6 @@ CHECKED = "Checked"
 REASONS = [
     "Arity",
     "Expression",
-    "ForeignValue",
     "Match",
     "Constructor",
     "RecordExpression",
