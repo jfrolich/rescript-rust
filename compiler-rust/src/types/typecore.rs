@@ -22615,7 +22615,7 @@ impl Env {
                         .map(|key| {
                             (
                                 format!("module::access::{}::subst{}", key, apply_subst as u8),
-                                scope_local_module_cache_key(&access_path_hint, self),
+                                (access_path_hint.head_opt()).and_then(|id| self.module_binding(id)),
                             )
                         })
                         .unwrap_or_else(|| {
@@ -26017,15 +26017,10 @@ fn path_cache_key(path: &Path) -> Option<String> {
     Some(key)
 }
 
-fn module_path_requires_env_scoped_cache(env: &Env, module_path: &Path) -> bool {
-    env.module_path_requires_env_scoped_cache(module_path)
-}
-
-fn scope_local_module_cache_key(module_path: &Path, env: &Env) -> Option<super::env::ScopeId> {
-    module_path_requires_env_scoped_cache(env, module_path).then_some(env.scope_id())
-}
-
-fn module_components_cache_key(
+/// The key of the components of `module_path` as looked up in `env`; `None`
+/// when they are not kept: below a functor application, and for a head that
+/// names no module here. One probe of the environment for a local head.
+pub(crate) fn module_components_cache_key(
     module_path: &Path,
     env: &Env,
 ) -> Option<crate::types::context::QualifiedModuleComponentsCacheKey> {
@@ -26047,16 +26042,13 @@ fn module_components_cache_key(
     if module_path.has_apply_prefix() {
         return None;
     }
-    let env_id = match module_path.view() {
-        // OCaml compiler/ml/path.ml:20-24 and env.ml:781-793 identify a local
-        // module path by its `Pident` stamp. Cloned Rust Env values can have
-        // different env ids while still pointing at the same local module
-        // identity, so do not env-scope this cache key for a stamped Pident.
-        PathView::Pident(id) if !id.is_persistent() && id.stamp() != 0 => None,
-        // Component resolution reads only module-level bindings.
-        _ => module_path_requires_env_scoped_cache(env, module_path).then_some(env.scope_id()),
+    let id = module_path.head();
+    let head = if id.is_persistent() || id.stamp() == 0 {
+        None
+    } else {
+        Some(env.module_binding(id)?)
     };
-    Some(crate::types::context::QualifiedModuleComponentsCacheKey::new(*module_path, env_id))
+    Some(crate::types::context::QualifiedModuleComponentsCacheKey::new(*module_path, head))
 }
 
 fn with_resolved_child_module_components<R>(

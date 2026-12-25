@@ -7656,7 +7656,8 @@ fn normalize_module_path_via_ctx(
             // Strategy 1: check the qualified module components cache.
             // This covers persistent module aliases like Js.Exn → Stdlib_Exn
             // that were resolved during type checking via with_resolved_module_components_for_path.
-            if let Some(alias_target) = ctx_ref.find_module_alias_in_components(prefix, name) {
+            let key = crate::types::context::QualifiedModuleComponentsCacheKey::new(*prefix, None);
+            if let Some(alias_target) = ctx_ref.find_module_alias_in_components(&key, name) {
                 if !alias_target.same(&path) {
                     return normalize_module_path_via_ctx(ctx_ref, &alias_target);
                 }
