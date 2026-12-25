@@ -7754,6 +7754,13 @@ pub fn lookup_module_type_by_lid(
                     if let Some(Some((_, _, placed))) = placed {
                         return Some(placed.md_type.clone());
                     }
+                    // The path comes from the open, which holds what these
+                    // components do.
+                    debug_assert!(
+                        false,
+                        "{} was opened with a functor {mod_name} it does not have",
+                        opened.name()
+                    );
                 }
                 return Some(md.md_type.clone());
             }
