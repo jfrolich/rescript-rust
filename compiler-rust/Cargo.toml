@@ -88,3 +88,7 @@ debug = "line-tables-only"
 [[bench]]
 name = "tc_kernel"
 harness = false
+
+[[bench]]
+name = "tc_units"
+harness = false

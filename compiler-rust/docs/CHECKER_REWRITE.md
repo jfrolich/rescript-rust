@@ -14951,6 +14951,10 @@ start on it and touch `walk/mod.rs` only at their own arms.
   real code, 26,021 lines of the application. It also reports the hash of
   names a line (9.7, decision 2). It does not count publication or the bridge: R5c's gate
   does (6.8).
+  It exists before the end of wave 1: a generated unit of functions, calls, `let` and
+  `if` that names no other unit, each checker run once and eleven times under cachegrind by
+  the job "Instructions a line of both checkers", so that the difference is the check calls
+  alone. `scripts/tc_meter.py` prints the table, with the peak memory of a check.
 
 **What was owed to R5b, and who has it.**
 
