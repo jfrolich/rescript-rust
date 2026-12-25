@@ -16034,6 +16034,9 @@ The decisions start at 140, so that R5b-5 and R5b-6 can count on from 109.
 
      **Rows made from source for the first time.** What earlier slices tested on rows built by hand, and what of it a program reaches now:
      - two variants over one row variable, in every copy (8.14): `r6b_tests::JOINED`, `GIVEN_BACK`, the same through two other units, and the generated matches;
+     - the same pair in `duplicate_type` and in the instance of a member: only `partial_tests::two_variants_over_one_row_variable_have_one_copy`, on built graphs. A match does
+       call `duplicate_type`, but each case copies the result again and joins the pair there. The first to read that copy itself are `moregeneral`, when interfaces are compared (R6d), and
+       the levels of a GADT match (R6c): the first of the two to land brings the program. A member can hold such a pair only below a parameter, which declines (decision 152): whoever lifts that brings it;
      - a row copied fixed, matched and unmatched (decision 47): by the polymorphic fields of `JOINED` and by `FIXED`. A row `reify` fixes needs a GADT: hand-made until R6c;
      - `instance_partial`: the programs of 8.14, by `programs_of_the_partial_instance_have_todays_types`;
      - cells of an object's fields and references of a published row: `USES`, `rows_of_other_units_have_todays_types`;
