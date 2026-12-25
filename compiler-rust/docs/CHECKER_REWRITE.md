@@ -16036,7 +16036,7 @@ The decisions start at 140, so that R5b-5 and R5b-6 can count on from 109.
      - two variants over one row variable, in every copy (8.14): `r6b_tests::JOINED`, `GIVEN_BACK`, the same through two other units, and the generated matches;
      - the same pair in `duplicate_type` and in the instance of a member: only `partial_tests::two_variants_over_one_row_variable_have_one_copy`, on built graphs. A match does
        call `duplicate_type`, but each case copies the result again and joins the pair there. The first to read that copy itself are `moregeneral`, when interfaces are compared (R6d), and
-       the levels of a GADT match (R6c): the first of the two to land brings the program. A member can hold such a pair only below a parameter, which declines (decision 152): whoever lifts that brings it;
+       the levels of a GADT match (R6c): the first of the two to land brings the program. For a member no program is known: a declaration writes a row variable once, as the name of the whole variant, so it cannot write two variants over it;
      - a row copied fixed, matched and unmatched (decision 47): by the polymorphic fields of `JOINED` and by `FIXED`. A row `reify` fixes needs a GADT: hand-made until R6c;
      - `instance_partial`: the programs of 8.14, by `programs_of_the_partial_instance_have_todays_types`;
      - cells of an object's fields and references of a published row: `USES`, `rows_of_other_units_have_todays_types`;
@@ -16061,8 +16061,10 @@ The decisions start at 140, so that R5b-5 and R5b-6 can count on from 109.
     (`Scheme::template` is `ROWS`), and so for an open row, whose variable keeps its name (ctype.ml:826) in a copy only. Cost, by reading and not measured: a copy takes the
     steps of an instance and 1 more a node, for the pass over cells and references. A value used 1,000 times whose type has 10 nodes: about 10,000 steps more than with a
     template, linear in the uses. The one capture that is thrown away takes 2 steps a node, once. Members are always copied. Decided while coding, in place of a bit and `instance_open`.
-152. **Declarations.** An object or variant below a parameter (`type t<'a> = [> #a] as 'a`, `constraint 'a = {"x": 'b}`) declines: the checks of 10.16 name a part
-    by its index, which a tag does not have. Counted: none of the 3,811 files of the application and of the 158 of the runtime declares one, only tests do. It stays declined (owner: none yet). Well-foundedness starts again below an object or a variant (`rec_ok`, typedecl.ml:953). Variance: `Rpresent` as the row; `Reither` with the
+152. **Declarations.** An object or variant below a parameter declines where a check looks into it: the checks of 10.16 name a part
+    by its index, which a tag does not have. Counted: none of the 3,811 files of the application and of the 158 of the runtime declares one, only tests do. Owner: R6f. OCaml accepts all of these, and each declines:
+    `type t<'a> = [> #a] as 'a`; `type u<'a> = D('a) constraint 'a = [> #a]` with `type v = C(u<[#a | #b]>)`; `type rec t<'a> = C('a, t<'a>) constraint 'a = {"x": int}`.
+    The constraint alone is checked: `type t<'a> = C('a, 'a) constraint 'a = [> #a]`, built and matched too. Well-foundedness starts again below an object or a variant (`rec_ok`, typedecl.ml:953). Variance: `Rpresent` as the row; `Reither` with the
     lower bits taken off; a settable field invariant (1127-1152). `flows_of` gets the three rules in place of its assertion.
 153. **Publication: nothing to build yet.** The only caller of `publish` is `bridge/from_old.rs`, which writes the rows of today's checker; the new checker has no writer,
     of manifests or of values, before 10.23 has one. What that writer owes for rows: `publish` copies the `a` of an extended node as it is, so
