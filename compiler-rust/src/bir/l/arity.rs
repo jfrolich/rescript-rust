@@ -82,6 +82,8 @@ pub(crate) fn get_arity(
     let mut tasks = smallvec::SmallVec::<[Task; 4]>::from_slice(&[Task::Eval(root)]);
     let mut values = smallvec::SmallVec::<[Arity; 2]>::new();
     while let Some(task) = tasks.pop() {
+        #[cfg(test)]
+        crate::tc::steps::tick();
         match task {
             // lam_arity_analysis.ml:106.
             Task::Merge(n) => {
