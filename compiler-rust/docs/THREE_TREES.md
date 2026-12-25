@@ -8796,6 +8796,118 @@ Done since they were noted, and on no list any more: a substitution into a
 nullish pair (T6e), the copy of a function literal and the body of a released one
 (`emit/builder_copy.rs`), `Js::jsx_element` (`Builder::jsx`).
 
+#### T6v: the builder behind the interface, design
+
+Read against the code after "T4f: the shake". The work list is "What T6v needs".
+`Oxc<'a>` holds a `Builder<'a>` and the state of this section; it is compiled for
+tests and for check mode's switch.
+
+**Decision 1: the entry of a node holds its owner.** `Builder::rows` becomes a
+table of `Entry { row: Row, owner: u32, fact: u32 }`, 16 bytes, dense by
+`node_id`.
+
+- `fact` is about the node itself and is written by the push that makes the
+  entry: the site of a `Var` or a `Qualified`, the `StrId` of the name of a
+  `Dot`, the value of the literal key of an `Index` (`aux` 1 says there is one).
+- `owner` is the id of the node or statement that holds it, with its place in
+  the upper three bits: operand, object of a read, callee, runtime callee of a
+  JSX element, tag of one, target of an assignment. An id has 29 bits; the
+  builder asserts it where it reserves. Zero is no owner (`NodeId::DUMMY`).
+- The store of `owner` is the one new store: where a constructor consumes an
+  operand, and per statement where a list is given to a statement or a function
+  literal. `unpack` clears it, so an operand taken out has no owner, as on rows.
+
+Then no reader looks at a neighbour's operands: `owner` and `kind_of` read one
+entry; `is_callee`, `jsx_head` and `read_is_target` the place, and `jsx_head` the
+payload of the owner's row; `read_of` the place, and the row and fact of the
+owner. `id_bound` is the length of the table. A climb passes no block between an
+`if` and its statements where rows have one: no caller asks for it.
+
+*Rejected.* A column beside `rows`: it needs a push of its own per node, with its
+own capacity check, or a clear per unit. The owner in `Row`: `Row` travels in
+every handle, which would grow from 24 to 32 bytes. A column kept by `Oxc`: the
+rules of `emit/rules_*.rs` build nodes without passing it. The property name
+beside the owner of the object: a second store per read.
+*To measure:* a descent reads rows only, and now two fit where four did.
+
+**Decision 2: a copy asks for its site.** `Fresh` gains the function that records
+a copied reference and returns its site, which the copy's entry gets as it is
+made. `Builder::reference` and `qualified` take the site as a parameter.
+`Ground::copied`, and the walk over a finished copy that calls it
+(`rules_logic.rs`), go: that walk is a second pass for a fact the copy had.
+
+**Decision 3: a statement of a block is an `S`.** A compound statement keeps its
+lists as lists in flight until the seal (part V2), so a statement in a block is a
+handle in the pool: `with_block_stmt` lends it, `lend_block_stmt` takes it, edits
+it and puts it back, `take_block_stmt` leaves a hole. `take_if` makes a block
+statement of a branch without moving its statements.
+*Rejected.* A handle type that is a node or an `S`: every reader would branch.
+Making the `S` from the node and the table for one read: a statement cannot be
+moved out from behind a shared reference. If V2's measurement refuses the lists,
+this decision is taken again.
+
+**Decision 4: a live literal is found through the interface.**
+`JsStmt::literal(&self, a, header) -> Option<u32>`: the id of the live function
+literal of `header`. Rows read `Bir::func_owners`; the builder keeps the id beside
+the body in `Builder::literals`, written by `function` and by a copy, cleared by a
+release. `shake.rs` climbs from it; `Log::is_live`, `close`, `replay` and
+`free_lists` ask whether there is one; `seal`, `materialize` count the headers
+that have one, one read a header as today.
+*Rejected.* `Bir::func_owners` written by `Oxc` too: the copies the rules make
+would pass it by, and the column goes with the rows.
+
+**Decision 5: the first reference to a module is a walk of the interface.**
+`JsStmt::imports(&mut self, a, s, visit: impl FnMut(Import) -> bool) -> u32`
+gives each reference to an imported module (`Import::Module`) and each
+`Some(value)` that prints as a call (`Import::Option`) under `s`, in print order,
+function bodies included, until `visit` says stop; it returns the nodes read. On
+the builder it is a walk over `each_part` and the lists by header, with the kept
+work stack. `State::first_named` becomes its one caller, only in a unit with two
+entries for one file.
+*Rejected.* The least site: sites ascend in the order of building, and rules swap
+operands and move bodies. A note taken by the replay: it descends only where a
+flag sends it, so every unit would pay for a case almost none has.
+
+**Decision 6: the end of a unit has a generic half.** `State::finish` runs on both
+implementations up to the last use of the interface and gives
+`Finished<B> { js, arena, root, idents, modules, printed, coerced, .. }`.
+
+- Rows: `Imported::from_lowering`, as today, gives `Lowered`.
+- `Oxc`: the root's list is taken with `body`, then `Builder::seal` and
+  `Builder::print` with the names by variable. An import has a variable of its
+  own, made where it is first referenced, and so has the `Primitive_option` of
+  `Some(value)`; their names are written from `Printed::modules` and
+  `Lowered::modules`.
+- `Bir::finish_bulk` counts uses and marks captures, which only `Bir`'s own
+  editing and validation read. It moves behind `JsStmt::complete(a, root)`, which
+  does nothing on the builder, as `own` does.
+
+*Rejected.* A trait function that returns the text: the rows have no printer. A
+`bridge_j` for the builder: it would compare a program that is not printed.
+
+**Decision 7: the first refusal is kept.** `Oxc::refused` holds the first
+`Unsupported`; the call that met it returns what it was given, and the unit ends
+with `Err` and that reason, which a test reports as its failure. After part V2
+what can refuse is a source location `oxc_codegen` has no token for (T6y) and raw
+JavaScript where it cannot stand.
+*Rejected.* `Result` in the interface: every call of the lowering would test it.
+A panic: check mode has to count the units given up and go on.
+
+**What only the export fold calls.** `is_callee`, `with_block_stmt`,
+`lend_block_stmt`, `take_block_stmt`, `block_len`, `substitute` and `alias_at` have
+no other caller in `bir/lower`. When the fold is deleted they go from the
+interface and from the builder, and get no body before that is settled.
+
+**Measurement (step 4).** Instructions of the lowering alone, both
+implementations over the same units of the runtime and `tests/tests`, one thread,
+in the environment of CI's `Instruction count`; and the size and count of
+`Entry`. The figure is reported, not tuned, until the texts are equal.
+
+**Cut.** (1) decisions 4, 5 and 6 on rows, with the texts of check mode
+unchanged. (2) `Entry` and decision 2 in `emit/`, after V2's lists. (3) `Oxc` with
+every function, then its bodies in the order expressions, statements, functions,
+splice, rest, project, shake, names, each with the oracle tests it opens.
+
 #### T6c: the shaped literals
 
 Status: built: `emit/builder_shape.rs` and `emit/builder_shape_tests.rs`.
