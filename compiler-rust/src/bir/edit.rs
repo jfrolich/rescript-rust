@@ -816,7 +816,7 @@ impl Bir {
         child_effects: impl Fn(NodeId) -> (bool, bool),
     ) -> (bool, bool) {
         let view = self.view(id);
-        let j_pure = j::facts::purity(self, id, false, |c| child_effects(c).0);
+        let j_pure = j::facts::purity(self, id, |c| child_effects(c).0);
         let all_pure = (0..view.child_count()).all(|i| child_effects(view.child_at(i)).0);
         let no_alloc = (0..view.child_count()).all(|i| child_effects(view.child_at(i)).1);
         let effects = match view {
@@ -970,7 +970,7 @@ impl Bir {
                 flags.0 |= NodeFlags::NO_ALLOC;
             }
             if !matches!(old_node.view(&self.lists), View::Var { .. }) {
-                if let Some(strict) = j::facts::purity(self, id, true, |c| {
+                if let Some(strict) = j::facts::purity(self, id, |c| {
                     matches!(self.view(c), View::Var { .. }) || j::facts::strictly_pure(self, c)
                 }) {
                     flags.0 &= !NodeFlags::STRICT;

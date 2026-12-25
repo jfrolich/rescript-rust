@@ -2240,16 +2240,14 @@ cites its row. "E" rows are `js_ir::build::exp`, "S" rows are
 `js_ir::build::stmt`, "M" rows are `js_exp_make.rs`. A constructor not listed
 builds its node as given.
 
-Purity. Two predicates exist and differ: `expression_has_no_side_effects` (B:102)
-("pure" below) and `js_expr_no_side_effects` (E:15) ("strictly pure"), which is
-the same except that `**`, `/` and `%` require a literal right operand:
-for integers, `**` accepts any exponent while `/` and `%` require nonzero;
-float literals always qualify (including zero); bigint `**` requires the
-positive-sign marker, while bigint `/` and `%` reject the digit spelling
-`"0"`. These are the legacy predicate's exact syntactic tests, not a general
-JavaScript exception analysis.
-The E and S rows use the first, the M rows and the lowering the second,
-except where a row says otherwise. Both are node flags in `Bir` (section 7).
+Purity is one predicate, `expression_has_no_side_effects` (B:102; "pure"
+below), as in OCaml (`js_analyzer.ml:105`). `**`, `/` and `%` throw on some
+bigints and the operand types are not known, so they require a literal right
+operand that cannot throw: for integers, `**` accepts any exponent while `/`
+and `%` require nonzero; float literals always qualify (including zero);
+bigint `**` requires the positive-sign marker, while bigint `/` and `%` reject
+the digit spelling `"0"`. `Bir` keeps it in the node flags `PURE` and `STRICT`
+(section 7).
 
 "Equal" is `ocaml_eq_expression` (B:237) for expressions and `ocaml_eq_block` (B:217)
 for statement lists: structural equality on a fixed set of kinds, false for
@@ -2499,7 +2497,7 @@ levels and does not carry the L flag.
 | `free_variables(body)` | `compile_for_of` (C:2154) | `uses[v] == 0` |
 | `arena_assigned_variables` (whole unit, and per inlined body in `extend_assignable` (A:280)) | `delay_safe` (A:28) | `ASSIGNED` |
 | `expression_has_no_side_effects` (B:102) | J-E2, J-E4, J-E5, J-E6, J-E7, J-S3 | J flag `PURE` |
-| `js_expr_no_side_effects` (E:15) | the lowering, the M rows | J flag `STRICT` (pure, and no `**`, `/`, `%` that may throw) |
+| the same | the lowering, the M rows | J flag `STRICT`: `PURE` under a second name |
 | `is_pure_subexpression` (E:146) | J-M0 | J flag `J_SUBEXPR`, reusing L `DEAD`; distinct from both purity predicates |
 | `delay_safe` (A:28) | sequencing | J flag `DELAY_SAFE`. It depends on `ASSIGNED` of the variables in the expression, which is final before lowering starts: an assignment the lowering builds (a result temporary, a handler parameter) does not set it in the lowering's arena, as the legacy `assignable` set holds the targets of L assignments only |
 | `runs_no_code` (A:90) | sequencing | Iterative inspection of the owned record-field spine; unknown property reads stop it. Variables read the final `JS_GLOBAL` fact. This predicate differs from `J_SUBEXPR` and does not share its bit |
@@ -3690,10 +3688,8 @@ there, in the section named.
    is that of the pass whose output is kept (3.8). OCaml and the legacy code
    already differ in identifier numbers (OCaml creates `exit` for the cheap
    form and lowers a switch's default before its cases); neither is visible.
-5. "Folding in JS smart constructors": two different purity predicates are
-   in use (`expression_has_no_side_effects` (B:102) and
-   `js_expr_no_side_effects` (E:15); section 6), and the lowering builds some
-   nodes plainly so that a rule does not fire (section 6.3).
+5. "Folding in JS smart constructors": the lowering builds some nodes plainly
+   so that a rule does not fire (section 6.3).
 6. The files of A.5 are about 16,000 lines, not 15,000 (C 7,938, V 1,948, X
    1,452, U 1,302, P 1,042, E 895, A 587, O 417, K 274, S 85).
 

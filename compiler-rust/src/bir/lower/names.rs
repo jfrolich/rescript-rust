@@ -1403,11 +1403,8 @@ impl<B: JsStmt> Replay<'_, '_, B> {
             return;
         }
         let Some(subject) = self.subject(var) else { return };
-        let spelling = &mut self.scratch.spelling;
-        spelling.clear();
-        spelling.push_str(crate::js_ir::printer::convert_ident_atom(subject.name).as_str());
-        spelling.push_str("_finish");
-        let name = self.tables.synthetic(Name::new(spelling));
+        let base = crate::js_ir::printer::finish_name(subject.name.as_str(), &mut self.scratch.spelling);
+        let name = self.tables.synthetic(base);
         self.printed.finishes.push(name);
     }
 

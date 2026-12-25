@@ -13,13 +13,13 @@ use crate::js_ir::arena::{
     Block, Expr, ExprKind, JsArena, JsDepsProgram as DepsProgram, JsProgram as Program, Stmt,
     StmtKind, StmtList, VarDecl,
 };
-use crate::js_ir::build::{exp as E, stmt as S};
+use crate::js_ir::build::{exp as E, expression_has_no_side_effects, stmt as S};
 use crate::js_ir::op::{IdentInfo, MutableFlag, UsedStats};
 use crate::js_ir::walk::{Mapper, map_expression_children, map_statement_children};
 use crate::lambda::TagInfo;
 use crate::lambda::lam_compat::LetKind;
 
-use super::js_exp_make::{int_literal, js_expr_no_side_effects};
+use super::js_exp_make::int_literal;
 use super::js_pass_external_shadow::var_may_change;
 
 pub(crate) fn apply_js_flatten_pass(mut deps: DepsProgram) -> DepsProgram {
@@ -561,7 +561,7 @@ fn collect_mark_dead_states_variable(
         None => true,
         Some(value) => {
             collect_mark_dead_states_expression(a, value, states);
-            js_expr_no_side_effects(a, value)
+            expression_has_no_side_effects(a, value)
         }
     };
     let exported = export_set.contains(&decl.ident);
@@ -933,7 +933,7 @@ impl Mapper for Flatten {
                     // are re-entered as statements. A branch whose value is
                     // pure leaves nothing to run.
                     let branch = |this: &mut Self, j: &mut JsArena, e: Expr| {
-                        if crate::js_ir::build::expression_has_no_side_effects(j, e) {
+                        if expression_has_no_side_effects(j, e) {
                             vec![]
                         } else {
                             let s = S::exp(e, j);
@@ -944,7 +944,7 @@ impl Mapper for Flatten {
                     let ifnot = branch(self, j, alternate);
                     let kind = match (ifso.is_empty(), ifnot.is_empty()) {
                         (true, true) => {
-                            if crate::js_ir::build::expression_has_no_side_effects(j, test) {
+                            if expression_has_no_side_effects(j, test) {
                                 StmtKind::Block(j.empty_block())
                             } else {
                                 StmtKind::Exp(test)

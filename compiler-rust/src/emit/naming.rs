@@ -44,7 +44,7 @@
 //! The deep-nesting test counts this work, including environment preparation.
 use super::{Unsupported, walk};
 use crate::ident::Ident;
-use crate::js_ir::printer::convert_ident_atom;
+use crate::js_ir::printer::{convert_ident_atom, finish_name};
 use crate::js_ir::walk::{Visitor, walk_block};
 use crate::js_ir::{
     ModulePathResolver,
@@ -658,9 +658,9 @@ impl Names {
                         let StmtKind::ForRange(id) = a.sk(s) else {
                             unreachable!()
                         };
-                        let base = self.base(a.ident(a.for_range(id).ident));
+                        let base = finish_name(a.ident(a.for_range(id).ident).name_atom().as_str(), &mut String::new());
                         let stamp = -1 - self.finishes.len() as i32;
-                        let name = self.assign(Name::new(&format!("{base}_finish")), stamp)?;
+                        let name = self.assign(base, stamp)?;
                         if self.finishes.insert(s, name).is_some_and(|old| old != name) {
                             return Err(Unsupported(
                                 "range finish spelling differs between occurrences",
@@ -2029,6 +2029,13 @@ mod counterexample_tests {
         let declare_later = define(&mut a, later, one);
         let names = collect(a, vec![declare_n, loop_, declare_later], vec![n, later]);
         assert_eq!((names.get(&i), names.finish(loop_), names.get(&later)), ("i", Some(Name::new("i_finish")), "i_finish$1"));
+    }
+
+    #[test]
+    fn the_name_of_a_cached_bound_is_converted_after_its_suffix() {
+        for (name, finish) in [("i", "i_finish"), ("default", "default_finish"), ("a-b", "a$b_finish")] {
+            assert_eq!(finish_name(name, &mut "scratch".to_owned()).as_str(), finish);
+        }
     }
 
     #[test]

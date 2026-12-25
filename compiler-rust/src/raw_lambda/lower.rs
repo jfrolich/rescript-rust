@@ -616,7 +616,7 @@ fn string_constant_value(constant: &Constant) -> Option<&str> {
 
 fn float_constant_value(constant: &Constant) -> Option<f64> {
     match constant {
-        Constant::Float(value) => value.parse().ok(),
+        Constant::Float(value) => crate::ocaml_float::float_of_string(value),
         _ => None,
     }
 }
@@ -634,10 +634,10 @@ fn fold_constants(primitive: &Primitive, args: &[&Constant]) -> Option<Folded> {
     match *args {
         [constant] => match (primitive, constant) {
             (Primitive::Pnegint, Constant::Int { i, .. }) => Some(Folded::Int(i.wrapping_neg())),
-            (Primitive::Pintoffloat, Constant::Float(value)) => value
-                .parse::<f64>()
-                .ok()
-                .map(|value| Folded::Int(value as i32)),
+            (Primitive::Pintoffloat, Constant::Float(value)) => {
+                crate::ocaml_float::float_of_string(value)
+                    .map(|value| Folded::Int(value as i32))
+            }
             // lambda.ml `Lambda.prim`: `String_literal.utf16_length`.
             (Primitive::Pstringlength, constant) => string_constant_value(constant).map(|value| {
                 Folded::Int(
