@@ -116,7 +116,7 @@ impl<'a> Builder<'a> {
                         }
                 }
                 Kind::Bool | Kind::Undefined | Kind::Optional => l.aux == r.aux,
-                Kind::Bin => l.aux == r.aux && self.is_like_target(left, right, unit),
+                Kind::Bin => l.aux == r.aux && self.is_like_target(left, right),
                 Kind::Named | Kind::Str => is_one_leaf(left, right),
                 Kind::Dot => (l.aux, l.payload) == (r.aux, r.payload) && is_one_leaf(left, right),
                 Kind::Qualified => is_same_import(left, right),
@@ -140,12 +140,7 @@ impl<'a> Builder<'a> {
 
     /// Whether two assignments write one name, or the member of one name;
     /// `true` for any other operation. Its object is an operand. O(1).
-    fn is_like_target(
-        &self,
-        left: &Expression<'a>,
-        right: &Expression<'a>,
-        unit: &impl Unit,
-    ) -> bool {
+    fn is_like_target(&self, left: &Expression<'a>, right: &Expression<'a>) -> bool {
         use AssignmentTarget::*;
         let (Expression::AssignmentExpression(left), Expression::AssignmentExpression(right)) = (left, right) else { return true };
         let row = |target: &AssignmentTarget<'a>| match target {
