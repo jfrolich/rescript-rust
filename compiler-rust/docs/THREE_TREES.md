@@ -3561,11 +3561,36 @@ token. A form or place that is not in its tables is not covered.
 *Which side of a parenthesis.* One that the precedence of the node asks for belongs
 to it, so its position is before: `x * |(y + z)`, `-|(x + y)` (OCaml, compiled and
 decoded). One its context adds, for an object or a function at the start of a
-statement or as the body of an arrow, comes before the position (read from
-`js_dump.ml`, not yet compiled).
+statement or as the body of an arrow, comes before the position. An object there
+that is an operand, `({a: 1}).a = 2`, has its parenthesis from its own level
+(`js_dump.ml:1012`), so its position is before.
 
 Not covered by the rule, each with a way of its own: the clauses of a `switch`, raw
 JavaScript, which goes in after printing, and a node printed as another.
+
+**T6y as built.** `Build` gives each located node a row of `Spans` as its span; the
+seal keeps it on the node that is printed (`carry`). With a source map only, `place`
+(`emit/start.rs`) walks the sealed tree once and moves each position to the first
+token `oxc_codegen` maps in the node, with the columns between them. A token that
+several nodes begin with has them all (`Joined`); of those at one column the
+outermost stays. The text of raw JavaScript is put in first, and `Moves` shifts the
+tokens behind it. No output is refused for its source map but for the capacity.
+
+What the comparison of the corpora found, each a rule now:
+
+| Form | Rule |
+| --- | --- |
+| A mapping at the column of the one before it | `oxc_codegen` keeps the later one, so an assignment to a member gives its position to the first token of the target |
+| The same span twice in a row | `oxc_codegen` leaves the second out, so the closing tag of an element has a span of its own (`Spans::again`) |
+| JSON literals and directives, which are parsed | Their nodes have the spans of their own text: taken away |
+| Raw JavaScript of which only a comment is printed | No position (`js_dump.ml:1237`) |
+| The tag of an element | A position in both tags, but not for a string (`js_dump.ml:1060`) |
+
+*How it is compared.* The two printers lay a file out differently, so a position is
+the number of the JavaScript token it stands before (`emit/sourcemap_compare.rs`),
+with the parentheses between the two. Where `oxc_codegen` leaves out parentheses,
+positions that only they kept apart are one, the outermost: `x << 1 << 1` for
+`(x << 1) << 1`. That is the one accepted difference.
 
 *Accepted difference.* With an output directory of `.` OCaml counts the dot as a
 directory and writes `../A.res` for a source beside its output, a file that does
@@ -9419,12 +9444,12 @@ not proved.
 
 | `Unsupported` | Where | Reached by | Removed by |
 | --- | --- | --- | --- |
-| source map: located compound expression, statement without start token, string concatenation, switch clause markers, verbatim raw JavaScript | `locate`, `locate_statement`, `write_arrow`, `write_method`, `seal` (a located node whose print form has no token), `print`, `emit/build.rs` | most outputs with a source map | T6y |
+| source map: located compound expression, statement without start token, string concatenation, switch clause markers, verbatim raw JavaScript | `place` (`emit/start.rs`), `carry` and `locate_*`, `Moves` (`emit/raw.rs`) | none | written since T6y |
 | non-variable existing range target | `for_range_existing` | none: the target is the loop's variable | T6v, which makes the call |
 | statement comment | `emit/build.rs` | nothing in the corpora | T6s, with the walk |
 | non-decoration expression comment | the naming pass | nothing in the corpora | T6s, with the pass |
 | raw statement in expression position | `print` | none: `%%raw` is an item | T6v |
-| source map: span capacity | `Spans::span` | none: 1.4 billion located nodes | stays |
+| source map: span capacity | `Spans::span` | none: 0.7 billion located nodes | stays |
 
 The refusals of the naming pass go with it (T6s). T6e removed three: a sequence
 in a container of JSX and a directive that is no string are written, and an
@@ -9624,8 +9649,8 @@ block at the top (1262) and `while (1)` (1299).
 - *T6v.* A global that prints as `globalThis.name` as the bound of a range loop
   stays a name to `for_range`, so the bound is read on each turn; OCaml
   rewrites it first and computes it once. No unit has one.
-- *T6y.* The span of a node that is omitted, of a declaration that prints as its
-  value and of a function that prints as its callee is what `seal` refuses.
+- *T6y.* A statement that prints nothing has no position; one of a declaration or a
+  function that prints as another node goes to what is printed.
 - *T6s.* `walk::{prints_declaration, eta_target, function_form,
   omitted_expression, else_omitted, else_if}` have no reader
   after T6f but the naming pass.
@@ -9663,8 +9688,8 @@ walk, seal, print (`emit/program.rs`, `Worker::emit`).
    both O(1). After a larger unit, a unit allocates in the arena, for its names
    and in `oxc_codegen`, and the large unit costs it nothing
    (`a_unit_after_a_large_one_costs_what_it_costs`).
-3. *A switch with a position on a clause is refused with a source map*, as
-   before: no token of the tree stands for the clause (T6y).
+3. *The position of a clause of a `switch` is that of its value*, as in OCaml
+   (`js_dump.ml:521`): no token of the tree stands for the clause.
 4. *The audit of raw JavaScript* (tests of the raw text) covers what a programmer
    wrote. The parentheses a sequence in JSX gets are pieces too, but no raw text.
 5. *JSON is parsed by `oxc_parser`, and not by a walk of its own with an explicit
@@ -9718,10 +9743,8 @@ optimized build has to: `scripts/compare_build_instructions.py` with
   the lowering calls (`release`, `copy`, `substitute`, the readers of a statement)
   is marked `expect(dead_code)` outside tests, so the mark has to go with the first
   caller.
-- *T6y.* `Build` refuses two positions itself: a string concatenation in a unit with
-  a source map, and a clause with a position. The other refusals are the builder's.
 - *T6s.* With the naming pass go `walk.rs`, `build.rs` and the map of decision 1. No
-  output of the corpora without a source map is refused any more.
+  output of the corpora is refused any more.
 
 ### 11.5 Worker prompt for T4b
 

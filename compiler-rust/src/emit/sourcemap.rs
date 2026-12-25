@@ -100,6 +100,14 @@ impl Spans {
         let start = (rows.len() + joined.ends.len() - 1) as u32 * 3;
         Span::new(start, start + 2)
     }
+    /// Whether two spans of [`Spans::span`] have one position. O(1).
+    pub fn is_one(&self, left: Span, right: Span) -> bool {
+        let rows = self.rows.borrow();
+        left == right
+            || left != SPAN
+                && right != SPAN
+                && rows[left.start as usize / 3] == rows[right.start as usize / 3]
+    }
     /// Another span of the position `span` has: `oxc_codegen` leaves out a
     /// mapping whose span is that of the one before. At most once a span, which
     /// is then in no chain of [`Spans::join`]. O(1).

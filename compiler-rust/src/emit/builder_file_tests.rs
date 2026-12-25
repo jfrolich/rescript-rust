@@ -430,7 +430,8 @@ fn an_element_of_every_header_is_that_of_the_legacy_printer() {
 /// source map and JSX called. The text of each is the legacy printer's after
 /// `reformat`, and the mappings are its own. Needs the reference build of both.
 /// `RESCRIPT_MAP_CORPUS` names a directory of sources to compile instead, each
-/// alone, with a source map.
+/// alone, with a source map; `RESCRIPT_MAP_ORACLE` names the directory of the
+/// OCaml compiler's outputs of them, to compare with instead.
 #[test]
 fn the_outputs_of_the_corpora_are_those_of_the_legacy_printer() {
     use crate::driver::compile_file_to_js_with_options;
@@ -454,6 +455,7 @@ fn the_outputs_of_the_corpora_are_those_of_the_legacy_printer() {
         let library = std::fs::read_dir(&runtime).unwrap().map(|entry| entry.unwrap().path());
         files.extend(library.filter(|path| path.extension().is_some_and(|extension| extension == "res")));
         let corpus = std::env::var_os("RESCRIPT_MAP_CORPUS");
+        let oracle = std::env::var_os("RESCRIPT_MAP_ORACLE");
         if let Some(corpus) = &corpus {
             files.clear();
             sources(Path::new(corpus), &mut files);
@@ -515,8 +517,31 @@ fn the_outputs_of_the_corpora_are_those_of_the_legacy_printer() {
                     let map = (options.source_map != SourceMapMode::None).then(|| std::fs::read_to_string(&map_path).unwrap());
                     (code, map)
                 });
-                if let (Some(legacy_map), Some(text_map)) = (legacy_map, text_map) {
-                    match (sourcemap_compare::mapped(&legacy, &legacy_map), sourcemap_compare::mapped(&text, &text_map)) {
+                if let (Some(mut legacy_map), Some(mut text_map)) = (legacy_map, text_map) {
+                    let mut expected = std::borrow::Cow::Borrowed(&legacy);
+                    if let Some(oracle) = &oracle {
+                        let file = Path::new(oracle).join(module).with_extension("mjs");
+                        let Ok(code) = std::fs::read_to_string(&file) else {
+                            skipped += 1;
+                            continue;
+                        };
+                        *expected.to_mut() = code;
+                        legacy_map =
+                            std::fs::read_to_string(file.with_extension("mjs.map")).unwrap();
+                        // The two were compiled in directories of their own.
+                        for map in [&mut legacy_map, &mut text_map] {
+                            let mut json: serde_json::Value = serde_json::from_str(map).unwrap();
+                            for source in json["sources"].as_array_mut().unwrap() {
+                                *source =
+                                    source.as_str().unwrap().rsplit('/').next().unwrap().into();
+                            }
+                            *map = json.to_string();
+                        }
+                    }
+                    match (
+                        sourcemap_compare::mapped(&expected, &legacy_map),
+                        sourcemap_compare::mapped(&text, &text_map),
+                    ) {
                         (Ok((expected, tokens)), Ok((ours, our_tokens))) => {
                             mappings += expected.len();
                             if tokens != our_tokens {

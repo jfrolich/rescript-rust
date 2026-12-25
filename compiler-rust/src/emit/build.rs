@@ -113,6 +113,8 @@ pub(super) struct Printed<'u, 'r> {
     pub a: &'r JsArena,
     pub facts: &'u Facts<'r>,
     pub names: &'u Names,
+    /// With a source map.
+    pub spans: Option<&'u Spans>,
 }
 
 impl Unit for Printed<'_, '_> {
@@ -131,6 +133,9 @@ impl Unit for Printed<'_, '_> {
     }
     fn is_cons(&self, info: u32) -> bool {
         self.facts.blocks[info as usize].cons
+    }
+    fn is_one_position(&self, left: oxc_span::Span, right: oxc_span::Span) -> bool {
+        left == right || self.spans.is_some_and(|spans| spans.is_one(left, right))
     }
     fn is_one(&self, what: Shared, left: u32, right: u32) -> bool {
         let Self { a, facts, .. } = self;

@@ -126,7 +126,7 @@ impl Worker {
             let imports: Vec<_> = paths.iter().map(|(module, path)| imported(names.variable(&module.id), module, path)).collect();
             let exports: Vec<_> = p.exports.iter().map(|id| Export { variable: names.variable(id), name: id.name() }).collect();
             let body = built(&mut b, &mut facts, &mut names, body);
-            let body = b.seal(body, &Printed { a: &p.arena, facts: &facts, names: &names });
+            let body = b.seal(body, &Printed { a: &p.arena, facts: &facts, names: &names, spans: spans.as_ref() });
             let file = File { imports: &imports, exports: &exports, ..file };
             b.print(body, &file, names.all(), source_map.zip(spans.as_ref()), audit)
         });

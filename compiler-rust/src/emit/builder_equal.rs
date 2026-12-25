@@ -11,8 +11,10 @@
 //!   tag and mutability of a block, the keys of an object, the labels of a rest,
 //!   the text of a JSON literal, the first parameter of a method: asked of the
 //!   unit ([`Shared`]);
-//! - any other comment of an expression, one of a statement, the location of a
-//!   clause: the unit is refused before (`emit/walk.rs`, `emit/build.rs`);
+//! - any other comment of an expression, one of a statement: the unit is
+//!   refused before (`emit/walk.rs`, `emit/build.rs`);
+//! - a position: each located node has a span of its own, and the unit says
+//!   which are of one position ([`Unit::is_one_position`]);
 //! - the kind of an imported module and whether its import is dynamic: an
 //!   identifier has one kind, and a dynamic import is a call.
 use super::builder::{Builder, Kind, blocks_of, flag, num, recycle};
@@ -99,7 +101,7 @@ impl<'a> Builder<'a> {
         let (l, r) = (self.row(left), self.row(right));
         let ids = |what| unit.is_one(what, l.payload, r.payload);
         l.kind == r.kind
-            && left.span() == right.span()
+            && unit.is_one_position(left.span(), right.span())
             && match l.kind {
                 Kind::Var => l.payload == r.payload,
                 Kind::Number => {
@@ -114,7 +116,7 @@ impl<'a> Builder<'a> {
                         }
                 }
                 Kind::Bool | Kind::Undefined | Kind::Optional => l.aux == r.aux,
-                Kind::Bin => l.aux == r.aux && self.is_like_target(left, right),
+                Kind::Bin => l.aux == r.aux && self.is_like_target(left, right, unit),
                 Kind::Named | Kind::Str => is_one_leaf(left, right),
                 Kind::Dot => (l.aux, l.payload) == (r.aux, r.payload) && is_one_leaf(left, right),
                 Kind::Qualified => is_same_import(left, right),
@@ -138,7 +140,12 @@ impl<'a> Builder<'a> {
 
     /// Whether two assignments write one name, or the member of one name;
     /// `true` for any other operation. Its object is an operand. O(1).
-    fn is_like_target(&self, left: &Expression<'a>, right: &Expression<'a>) -> bool {
+    fn is_like_target(
+        &self,
+        left: &Expression<'a>,
+        right: &Expression<'a>,
+        unit: &impl Unit,
+    ) -> bool {
         use AssignmentTarget::*;
         let (Expression::AssignmentExpression(left), Expression::AssignmentExpression(right)) = (left, right) else { return true };
         let row = |target: &AssignmentTarget<'a>| match target {
@@ -149,7 +156,7 @@ impl<'a> Builder<'a> {
         };
         let (l, r) = (row(&left.left), row(&right.left));
         (l.kind, l.payload) == (r.kind, r.payload)
-            && left.left.span() == right.left.span()
+            && unit.is_one_position(left.left.span(), right.left.span())
             && match (&left.left, &right.left) {
                 (AssignmentTargetIdentifier(left), AssignmentTargetIdentifier(right)) => {
                     l.kind != Kind::Named && l.kind != Kind::Qualified
@@ -167,7 +174,7 @@ impl<'a> Builder<'a> {
     /// statements. O(clauses, fields and lists).
     fn is_like_statement(&self, left: &Statement<'a>, right: &Statement<'a>, unit: &impl Unit) -> bool {
         let (l, r) = (self.statement_row(left), self.statement_row(right));
-        if (l.kind, l.aux) != (r.kind, r.aux) || left.span() != right.span() {
+        if (l.kind, l.aux) != (r.kind, r.aux) || !unit.is_one_position(left.span(), right.span()) {
             return false;
         }
         let [labels, others] = [left, right].map(|statement| {
@@ -194,6 +201,7 @@ impl<'a> Builder<'a> {
                                 (left, right) => left.is_none() && right.is_none(),
                             };
                             test && ends(left) == ends(right)
+                                && unit.is_one_position(left.span, right.span)
                         })
                         && unit.is_one(Shared::Clauses, l.payload, r.payload)
                 }
