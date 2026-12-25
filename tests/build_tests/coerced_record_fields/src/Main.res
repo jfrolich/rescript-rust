@@ -48,6 +48,10 @@ let largeConstantDeclared = () => { let r: large = {a: 10, b: 20}; log(r); let s
 let seen = []
 let see = x => { seen->Array.push(x); x }
 let largeOrder = (x, y) => { let param: large = {b: see(y), a: see(x)}; let {?p, a, b} = param; (p, a, b) }
+// Two patterns take one record apart: the first variable of a field is the last one.
+let largeTwoPatterns = (x, y) => { let param: large = {a: see(x), b: see(y)}; let {b} = param; let {b: c, a} = (param :> largeSwapped); (b, c, a) }
+let largeSamePattern = (x, y) => { let param: large = {a: see(x), b: see(y)}; let {b} = param; let {b: c, a} = param; (b, c, a) }
+let largeUnwrittenPatterns = (x, y) => { let param: large = {a: see(x), b: see(y)}; let {?o} = param; let {?p, a} = (param :> largeSwapped); (o, p, a) }
 // A record that is cast to a module type with its values in another order.
 module type M = { let a: int; let b: int }
 external asModule: u => module(M) = "%identity"
