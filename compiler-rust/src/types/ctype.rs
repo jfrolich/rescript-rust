@@ -4089,9 +4089,7 @@ fn lookup_component_module_sig_type(
             let module_decl = if id.is_persistent() {
                 env.lookup_module_ident_exact(id).ok()
             } else {
-                env.find_module_same(id)
-                    .or_else(|_| env.find_module(id.name_atom()))
-                    .ok()
+                env.find_module_same(id).ok()
             };
             module_decl.and_then(|md| match &md.md_type {
                 super::decl::ModuleType::MtySignature(sig) => Some(sig.clone()),

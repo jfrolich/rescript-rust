@@ -27795,9 +27795,7 @@ fn lookup_pident_module_for_path<'a>(
     if id.is_persistent() {
         env.lookup_module_ident_exact(id).ok()
     } else {
-        env.find_module_same(id)
-            .or_else(|_| env.find_module(id.name_atom()))
-            .ok()
+        env.find_module_same(id).ok()
     }
 }
 

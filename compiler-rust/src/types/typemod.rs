@@ -3011,10 +3011,7 @@ pub(crate) fn find_type_decl_for_path(
     // Try resolving through module aliases visible in the local env.
     if let PathView::Pdot(parent, type_name, _) = path.view() {
         if let PathView::Pident(parent_id) = parent.view() {
-            if let Ok(module_desc) = env
-                .find_module_same(parent_id)
-                .or_else(|_| env.find_module(parent_id.name_atom()))
-            {
+            if let Ok(module_desc) = env.find_module_same(parent_id) {
                 use crate::types::decl::ModuleType;
                 use crate::types::decl::SignatureItem;
                 match &module_desc.md_type {
