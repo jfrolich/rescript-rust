@@ -5,6 +5,7 @@ use super::decl_oracle::{Library, NewSide, Published, Verdict, old_judge_in, par
 use super::member_oracle::PROMISES;
 use super::pattern::{PatKind, PossibleMode};
 use super::scope::{BinderKind, Warning, WarningKind};
+use super::graph::NONE;
 use super::unit::Worker;
 use super::walk::Walker;
 use super::walk::typetexp::Annot;
@@ -1757,7 +1758,7 @@ fn a_match_warns_as_often_as_ocaml() {
                     WarningKind::DeprecatedMember => 3,
                     _ => 52,
                 };
-                let place = (row.loc != LocIdx::none().0).then(|| written(&arena, &text, row.loc));
+                let place = (row.loc != NONE).then(|| written(&arena, &text, row.loc));
                 Some((number, place))
             }
             _ => None,
@@ -1860,7 +1861,7 @@ fn a_case_typed_again_warns_again() {
                 };
                 let place = match warning.loc {
                     loc if loc == case.loc => "the case",
-                    loc if loc == LocIdx::none().0 => "none",
+                    NONE => "none",
                     _ => "another",
                 };
                 (number, place)

@@ -21,7 +21,6 @@ use super::scope::WarningKind;
 use super::unify::Clash;
 use super::walk::Walker;
 use super::{Declined, Stop};
-use crate::parse_arena::LocIdx;
 
 const ARRAY: u32 = predefined_index("array");
 const DICT: u32 = predefined_index("dict");
@@ -121,10 +120,6 @@ pub struct Possible {
     vars: Vec<Ty>,
     parts: Vec<Part>,
     choices: Vec<Choice>,
-    /// The pattern of a case, which is typed at the case's place, where it has said
-    /// already that its constructor is deprecated; else [`NONE`]. No other pattern has a
-    /// place (`Conv.mkpat`, compiler/ml/parmatch.ml:1952).
-    case: u32,
 }
 
 impl Possible {
@@ -148,7 +143,6 @@ impl Possible {
             vars,
             parts,
             choices,
-            case: _,
         } = self;
         goals.clear();
         done.clear();
@@ -194,6 +188,8 @@ impl From<Result<(), Clash>> for Outcome {
 struct At {
     goal: u32,
     typed: u32,
+    /// The pattern of the case that is checked, [`NONE`] for a missing case.
+    case: u32,
 }
 
 impl<'a> Walker<'a> {
@@ -205,9 +201,12 @@ impl<'a> Walker<'a> {
     /// its type. A variable is a `_`, and `P as x` is `P` (`Conv.conv`,
     /// compiler/ml/parmatch.ml:2005-2011).
     ///
-    /// The warnings of the constructors it types stay, whatever comes of it: 3 for a
-    /// deprecated one and 52 (1561-1583), without a place. OCaml's second 3 at the
-    /// place of a case is left out (CHECKER_DEPARTURES.md, N-4). (R5b-6, decision 139)
+    /// A deprecated constructor is reported again each time it is typed, and so is
+    /// a literal of an exception (1559, 1580), also when the pattern then does not
+    /// match, and without a place, as `Conv.conv` gives a pattern none. OCaml puts
+    /// the pattern of a case where the case is, and so says the same twice of its
+    /// constructor: that one is not reported (CHECKER_DEPARTURES.md, N-4). No constructor is used by it:
+    /// `Conv.conv` makes up a name, and `mark_constructor` knows it by that.
     ///
     /// Cost: 1 step a goal, two or three goals a pattern, and what a pattern asks
     /// of its type; as many times as OCaml tries the parts of the or-patterns it
@@ -220,15 +219,15 @@ impl<'a> Walker<'a> {
         explode: u32,
         mode: PossibleMode,
     ) -> Result<Option<u32>, Stop> {
-        self.w.possible.case = match mode {
-            PossibleMode::Normal => NONE,
-            PossibleMode::SplitOr => pat,
-        };
         let passive = std::mem::replace(&mut self.annot.c.extras.passive_variants, true);
         let level = self.annot.c.g.level;
         let mut at = At {
             goal: NONE,
             typed: NONE,
+            case: match mode {
+                PossibleMode::Normal => NONE,
+                PossibleMode::SplitOr => pat,
+            },
         };
         // What the whole call unifies is undone (1938, 1940).
         self.choose(NONE, &at);
@@ -479,6 +478,9 @@ impl<'a> Walker<'a> {
         match row.kind {
             PatKind::Alias => {
                 // The same pattern, not one below it.
+                if at.case == goal.a {
+                    at.case = row.first;
+                }
                 self.type_next(row.first, ty, goal, at);
                 Ok(Outcome::On)
             }
@@ -534,13 +536,10 @@ impl<'a> Walker<'a> {
                         Err(clash) => Err(clash),
                     },
                     _ => {
-                        let flags = self.decls.members[row.a as usize].flags;
-                        if flags & MEMBER_RESULT != 0 {
+                        if self.decls.members[row.a as usize].flags & MEMBER_RESULT != 0 {
                             return Err(Stop::Declined(Declined::GadtConstructor));
                         }
-                        if flags & (MEMBER_WARNS | MEMBER_LITERAL) != 0 {
-                            self.warn_again(goal.a, row, flags);
-                        }
+                        self.warn_again(row.a, &[first, len], at.case == goal.a);
                         self.construct_types(row.a, ty).map(|_ty| ())
                     }
                 };
@@ -643,18 +642,27 @@ impl<'a> Walker<'a> {
         }
     }
 
-    /// What typing the constructor pattern `pat` once more says of its member
-    /// (1561, 1579-1583). O(1).
-    #[cold]
-    fn warn_again(&mut self, pat: u32, row: Pat, flags: u32) {
-        let none = LocIdx::none().0;
-        if flags & MEMBER_WARNS != 0 && pat != self.w.possible.case {
-            self.warn(WarningKind::DeprecatedMember, none, row.a);
+    /// What constructor `member` with the parts `[first, len]` reports each time it is
+    /// typed (1559, 1579-1583); of the `case` itself only its literal. O(1), and the `as` around a part.
+    fn warn_again(&mut self, member: u32, &[first, len]: &[usize; 2], case: bool) {
+        let flags = self.decls.members[member as usize].flags;
+        if flags & (MEMBER_WARNS | MEMBER_LITERAL) == 0 {
+            return;
         }
-        if flags & MEMBER_LITERAL != 0 && row.len == 1 {
-            let argument = self.converted(self.w.pats.lists[row.first as usize]);
-            if self.w.pats.rows[argument as usize].kind == PatKind::Constant {
-                self.warn(WarningKind::FragileLiteral, none, NONE);
+        if !case {
+            let owner = self.owner(member).0;
+            self.warn_deprecated(member, owner, NONE);
+        }
+        if flags & MEMBER_LITERAL != 0 && len == 1 {
+            let pats = &self.w.pats;
+            let mut part = pats.rows[pats.lists[first] as usize];
+            while part.kind == PatKind::Alias {
+                part = pats.rows[part.first as usize];
+            }
+            if part.kind == PatKind::Constant {
+                self.annot
+                    .scopes
+                    .warn(WarningKind::FragileLiteral, NONE, NONE, 0);
             }
         }
     }
