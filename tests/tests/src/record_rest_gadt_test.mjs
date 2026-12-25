@@ -24,32 +24,56 @@ function onBoth(e, g, x) {
   return rest.right + "!";
 }
 
+let {left: __unused0, ...none} = {
+  left: 1,
+  right: undefined
+};
+
 Mocha.describe("Record_rest_gadt_test", () => {
   Mocha.test("the rest of a record in a GADT case", () => {
-    Test_utils.eq("File \"record_rest_gadt_test.res\", line 31, characters 7-14", onArgument("Refl", {
+    Test_utils.eq("File \"record_rest_gadt_test.res\", line 38, characters 7-14", onArgument("Refl", {
       left: 1,
       right: "a"
     }), [
       "a",
       "a!"
     ]);
-    Test_utils.eq("File \"record_rest_gadt_test.res\", line 32, characters 7-14", onRecord("Refl", {
+    Test_utils.eq("File \"record_rest_gadt_test.res\", line 39, characters 7-14", onRecord("Refl", {
       left: 2,
       right: "b"
     }), [
       2,
       "b!"
     ]);
-    Test_utils.eq("File \"record_rest_gadt_test.res\", line 33, characters 7-14", onBoth("Refl", "Refl", {
+    Test_utils.eq("File \"record_rest_gadt_test.res\", line 40, characters 7-14", onBoth("Refl", "Refl", {
       left: 3,
       right: "c"
     }), "c!");
   });
+  Mocha.test("the rest of a polymorphic record", () => Test_utils.eq("File \"record_rest_gadt_test.res\", line 43, characters 7-14", [
+    1,
+    none.right,
+    none.right
+  ], [
+    1,
+    undefined,
+    undefined
+  ]));
 });
+
+let one = 1;
+
+let noInt = none;
+
+let noString = none;
 
 export {
   onArgument,
   onRecord,
   onBoth,
+  none,
+  one,
+  noInt,
+  noString,
 }
 /*  Not a pure module */
