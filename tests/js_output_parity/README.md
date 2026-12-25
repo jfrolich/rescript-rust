@@ -192,3 +192,5 @@ Current focused coverage:
   variable, which are one case.
 - `tagged_blocks_of_one_name.res`: cases that match on two types whose
   constructors have the same names and other tags, which are not one case.
+- `nullable_arguments.res`: `Null.toOption` and `Nullable.toOption` in the
+  arguments of a function that is inlined.

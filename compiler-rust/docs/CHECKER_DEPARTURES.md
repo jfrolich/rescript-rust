@@ -30251,13 +30251,30 @@ A library test in `src/driver.rs`, since the harnesses compare that line too:
 does not come to the dict pattern, both give the example:
 `super_errors/fixtures/dict_missing_case_example.res`.
 
-## N — a match the compiler takes for complete
+## N — OCaml stops with an assertion, the new checker refuses
+
+- **N-1.** An argument without `?` for an optional parameter that only a call of an
+  unknown function made:
+
+  ```rescript
+  let g = (f, x) => {
+    let _ = f(~a=?x)
+    f(~a=1)
+  }
+  ```
+
+  The parameter's type is a variable, and OCaml asserts that it is an `option`
+  (`extract_option_type`, typecore.ml:418-421), so there is no answer to agree
+  with. The new checker reports a type clash at the argument
+  (`the_errors_of_a_call_have_ocamls_place`). Today's accepts the program.
+
+## O — a match the compiler takes for complete
 
 The check for missing cases gives up after 1,000 questions and then answers that
 the match is complete (`exhaust_gadt_limit`, parmatch.ml:1375). A match is also
 compiled with less knowledge of the value than the check had.
 
-- **N-1, repaired here.** When a match taken for complete comes to a place where
+- **O-1, repaired here.** When a match taken for complete comes to a place where
   no case is left, OCaml's compiler ends with
 
   ```
@@ -30284,7 +30301,7 @@ compiled with less knowledge of the value than the check had.
   the match. The warnings are OCaml's. Library test
   `a_match_with_an_exit_and_no_target_is_compiled_as_partial`.
 
-- **N-2, OCaml's, kept.** Where the match compiler meets no such place, the last
+- **O-2, OCaml's, kept.** Where the match compiler meets no such place, the last
   case takes the missing values, without a warning:
 
   ```rescript
@@ -30303,7 +30320,7 @@ compiled with less knowledge of the value than the check had.
   `f(dict{}, (true, K3_0x), #c(1))` matches no case and gives 5, in OCaml and
   here. The JavaScript is the same.
 
-## O — a recursive module that only names itself
+## P — a recursive module that only names itself
 
 ```rescript
 module type S = {}

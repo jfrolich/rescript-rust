@@ -25,6 +25,7 @@ use super::{Declined, Stop};
 use crate::intern::StrIdx;
 use crate::parse_arena::{ExprIdx, PatIdx};
 use crate::parser::ast::{Attributes, ExpressionDesc, RecFlag};
+use apply::Matching;
 use rows::{ExprRow, Rows};
 use typetexp::Annot;
 
@@ -184,6 +185,8 @@ pub enum ErrorKind {
     ApplyNonFunction,
     /// `a`: how many arguments the call has.
     UncurriedArityMismatch,
+    /// `a`: the label of the argument as `graph::Param` has it.
+    ApplyWrongLabel,
     /// `a`: the binder of the value.
     NonGeneralizable,
     /// `a`: the binder of the later value.
@@ -248,6 +251,8 @@ pub struct WalkState {
     pub cases: Vec<Case>,
     /// The variables of the patterns typed and not bound yet.
     pub variables: Vec<Binder>,
+    /// Scratch of a call.
+    pub matching: Matching,
     /// The values the items of the unit bound, in order.
     pub exports: Vec<Binder>,
     pub schemes: Vec<Scheme>,
@@ -293,6 +298,7 @@ impl WalkState {
             pats,
             cases,
             variables,
+            matching: _,
             exports,
             schemes,
             templates,
@@ -724,5 +730,6 @@ mod tests {
         assert_eq!(std::mem::size_of::<Error>(), 12);
         assert_eq!(std::mem::size_of::<ExprRow>(), 12);
         assert_eq!(std::mem::size_of::<rows::PatRow>(), 12);
+        assert_eq!(std::mem::size_of::<rows::CallRow>(), 12);
     }
 }
