@@ -6,6 +6,7 @@ use super::r5a2b_tests::text_at;
 use super::scope::WarningKind;
 use super::unit::Worker;
 use super::walk::ErrorKind;
+use super::walk::rules::OPERATORS;
 use super::walk_oracle::{
     Around, LIBRARY, WAYS, Ways, generate, new_values, new_values_opening, old_values,
     old_values_in, shrink, source,
@@ -159,6 +160,111 @@ fn a_value_of_an_unbuilt_type_declines() {
     }
     let fine = new_values(&mut side, "let a = Row.fine", Ways::default());
     assert!(matches!(fine, Verdict::Accepted(_)));
+}
+
+/// The declarations of `Pervasives` whose calls have a rule of their own.
+fn pervasives() -> String {
+    let primitives = [
+        "plus", "neg", "bitnot", "add", "sub", "mul", "div", "mod", "mod", "pow", "lsl", "asr",
+        "lsr", "bitor", "bitxor", "bitand",
+    ];
+    let mut text = String::from(
+        "external throw: exn => 'a = \"%raise\"\nexternal ignore: 'a => unit = \"%ignore\"\n\
+         external not: bool => bool = \"%boolnot\"\n",
+    );
+    for (at, (name, primitive)) in OPERATORS.iter().zip(primitives).enumerate() {
+        let ty = if at < 3 { "'a => 'a" } else { "('a, 'a) => 'a" };
+        text.push_str(&format!("external \\\"{name}\": {ty} = \"%{primitive}\"\n"));
+    }
+    text
+}
+
+/// A call whose callee has a rule of its own declines: by its declared type
+/// each of the first texts would be accepted, and OCaml refuses it. The same
+/// value is an ordinary function as an argument, under a new name, through an
+/// alias of its module, and so is another value of its name.
+#[test]
+fn a_callee_with_a_rule_of_its_own_declines() {
+    let pervasives = pervasives();
+    let library = Library::new(&[
+        ("Pervasives", &pervasives),
+        (
+            "Other",
+            "module P = Pervasives\nlet \\\"+\" = (a, _) => a\n\
+             external plus: ('a, 'a) => 'a = \"%add\"\n\
+             external fail: exn => 'a = \"%raise\"\nexternal drop: 'a => unit = \"%ignore\"\n\
+             external same: 'a => 'a = \"%component_identity\"\n\
+             external magic: 'a => 'b = \"%identity\"",
+        ),
+        (
+            "Primitive_promise",
+            "external unsafe_async: 'a => 'a = \"%identity\"",
+        ),
+    ]);
+    let mut side = library.worker();
+    let opens = ["Pervasives".to_string()];
+    let answers = |side: &mut NewSide, text: &str| {
+        let new = new_values_opening(side, &opens, text, Ways::default());
+        (new, old_values_in(&library.registry, &opens, text))
+    };
+    let declined = Verdict::Declined(Declined::CalleeRule);
+    for (at, name) in OPERATORS.iter().enumerate() {
+        let args = if at < 3 { "[1]" } else { "[1], [2]" };
+        for path in [format!("\\\"{name}\""), format!("Pervasives.\\\"{name}\"")] {
+            let text = format!("let a = {path}({args})");
+            assert_eq!(
+                answers(&mut side, &text),
+                (declined.clone(), Verdict::Rejected),
+                "{text}"
+            );
+        }
+    }
+    for text in [
+        "let a = [1] + [2]",
+        "let a = -[1]",
+        "let a = {\\\"+\"}([1], [2])",
+        "let a = \\\"+\"(~a=[1], [2])",
+        "let a = \\\"+\"([1], [2], ...)",
+        "let a = {{Pervasives.\\\"-\"}}([1], [2])",
+    ] {
+        assert_eq!(
+            answers(&mut side, text),
+            (declined.clone(), Verdict::Rejected),
+            "{text}"
+        );
+    }
+    for text in [
+        "let a = (x, y) => x + y",
+        "let a = e => throw(e)",
+        "let a = x => ignore(x)",
+        "let a = e => Other.fail(e)",
+        "let a = x => Other.drop(x)",
+        "let a = Other.same(x => x)",
+        "let a = Primitive_promise.unsafe_async(1)",
+    ] {
+        let (new, old) = answers(&mut side, text);
+        assert_eq!(new, declined, "{text}");
+        assert!(matches!(old, Verdict::Accepted(_)), "{text}");
+    }
+    for text in [
+        "let a = Other.P.\\\"+\"([1], [2])",
+        "let a = Other.\\\"+\"([1], 2)",
+        "let a = Other.plus([1], [2])",
+        "let a = x => Other.magic(x)",
+        "let a = not(true)",
+        "let a = \\\"+\"([1], ...)",
+        "let a = (true ? \\\"+\" : \\\"-\")([1], [2])",
+        "let a = {let f = \\\"+\"; f}([1], [2])",
+        "let a = (switch true { | _ => \\\"+\" })([1], [2])",
+        "let a = {let \\\"+\" = (x, y) => (x, y); [1] + 2}",
+        "let \\\"+\" = (x, y) => (x, y)\nlet a = [1] + 2",
+        "let a = \\\"+\"\nlet b = a([1], [2])",
+        "let app = (f, x, y) => f(x, y)\nlet a = app(\\\"+\", [1], [2])",
+    ] {
+        let (new, old) = answers(&mut side, text);
+        assert_eq!(new, old, "{text}");
+        assert!(matches!(new, Verdict::Accepted(_)), "{text}");
+    }
 }
 
 /// Steps of `text(n)` over the units `library(n)`, at 1,000 and 10,000.
