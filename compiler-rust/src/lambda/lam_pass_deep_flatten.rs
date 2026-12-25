@@ -4,7 +4,6 @@
 //! blocks out into single bindings.
 
 use ahash::AHashMap as HashMap;
-use std::collections::BTreeMap;
 
 use crate::context::IdGenerator;
 use crate::ident::Ident;
@@ -73,9 +72,12 @@ fn nop_cons(a: &LamArena, acc: &mut Vec<Group>, lam: Lam) {
 struct Projected {
     /// By element of the block, with the position the read names.
     elements: HashMap<usize, (i32, Ident)>,
-    /// The fields a sparse record does not write, by position, with what the
-    /// read says of the field.
-    unwritten: BTreeMap<i32, (FieldDbgInfo, Ident)>,
+    /// The fields a sparse record does not write, ascending by position, with
+    /// what the read says of the field.
+    unwritten: Vec<(i32, FieldDbgInfo, Ident)>,
+    /// The earlier variables of the fields that are read again, each with the
+    /// last one, which the field is bound to.
+    earlier: Vec<(Ident, Ident)>,
     /// The term after the projections.
     rest: Lam,
 }
@@ -86,9 +88,16 @@ struct Projected {
 /// for reads through different types that name one element from two positions,
 /// or two unwritten fields at one position: each has one variable here.
 ///
-/// Cost: that of [`TagInfo::field_at`] per projection, and the search for `id`.
+/// A field that is read twice is bound to the last variable, and the earlier
+/// ones are aliases of it. OCaml drops their declarations and stops when one is
+/// used (lam_pass_deep_flatten.ml:35, lam_dce.ml:33); an alias that is not used
+/// leaves nothing in the output.
+///
+/// Cost: that of [`TagInfo::field_at`] per projection, a sort of the unwritten
+/// fields that are read, and one walk of the term after the projections.
 fn eliminate_tuple(a: &LamArena, id: &Ident, tag: &TagInfo, len: usize, mut lam: Lam) -> Option<Projected> {
-    let (mut elements, mut unwritten) = (HashMap::new(), BTreeMap::new());
+    let (mut elements, mut unwritten) = (HashMap::new(), Vec::new());
+    let mut again = Vec::new();
     loop {
         if let Node::Let {
             kind: LetKind::Alias,
@@ -102,22 +111,35 @@ fn eliminate_tuple(a: &LamArena, id: &Ident, tag: &TagInfo, len: usize, mut lam:
             let projected = a.ident(projected);
             match tag.field_at(*index, info.name(), len) {
                 FieldAt::Written(element) => {
-                    if elements.insert(element, (*index, projected)).is_some_and(|(before, _)| before != *index) {
-                        return None;
+                    if let Some((before, first)) = elements.insert(element, (*index, projected)) {
+                        if before != *index {
+                            return None;
+                        }
+                        again.push((first, element));
                     }
                 }
-                FieldAt::NotWritten => {
-                    if unwritten.insert(*index, (*info, projected)).is_some_and(|(before, _)| before.name() != info.name()) {
-                        return None;
-                    }
-                }
+                FieldAt::NotWritten => unwritten.push((*index, *info, projected)),
                 FieldAt::Missing => return None,
             }
             lam = body;
             continue;
         }
-        return (!hit_variable(a, id, lam)).then_some(Projected { elements, unwritten, rest: lam });
+        break;
     }
+    // The last projection of a position is the one that counts.
+    unwritten.reverse();
+    unwritten.sort_by_key(|(at, ..)| *at);
+    if unwritten.windows(2).any(|pair| pair[0].0 == pair[1].0 && pair[0].1.name() != pair[1].1.name()) {
+        return None;
+    }
+    let mut earlier: Vec<_> = again.into_iter().map(|(first, element)| (first, elements[&element].1)).collect();
+    unwritten.dedup_by(|(at, _, first), (kept, _, last)| {
+        if at == kept {
+            earlier.push((*first, *last));
+        }
+        at == kept
+    });
+    (!hit_variable(a, id, lam)).then_some(Projected { elements, unwritten, earlier, rest: lam })
 }
 
 /// `let x = <immutable block or variable> in ... in apply f args`: the
@@ -218,14 +240,14 @@ fn flatten(a: &mut LamArena, acc: &mut Vec<Group>, mut lam: Lam, pass: &mut Pass
                     );
                 if named_module_block
                     && let Some((Primitive::Pmakeblock(tag, _), args, _)) = a.as_prim(res)
-                    && let Some(Projected { elements, unwritten, rest }) = eliminate_tuple(a, &id, tag, args.len(), body)
+                    && let Some(Projected { elements, unwritten, earlier, rest }) = eliminate_tuple(a, &id, tag, args.len(), body)
                 {
                     // The fields in the order of the type, as in OCaml's block:
                     // `None` stands where a sparse record writes nothing.
                     let fields: Vec<_> = args.iter().enumerate().map(|(at, arg)| (tag.position_of(at), *arg)).collect();
                     let mut unwritten = unwritten.into_iter().peekable();
                     for (element, (position, arg)) in fields.into_iter().enumerate() {
-                        while let Some((_, (_, projected))) = unwritten.next_if(|(at, _)| *at < position) {
+                        while let Some((.., projected)) = unwritten.next_if(|(at, ..)| *at < position) {
                             acc.push(Group::Single(kind, projected, a.const_(Constant::none())));
                         }
                         match elements.get(&element) {
@@ -235,8 +257,12 @@ fn flatten(a: &mut LamArena, acc: &mut Vec<Group>, mut lam: Lam, pass: &mut Pass
                             None => nop_cons(a, acc, arg),
                         }
                     }
-                    for (_, (_, projected)) in unwritten {
+                    for (.., projected) in unwritten {
                         acc.push(Group::Single(kind, projected, a.const_(Constant::none())));
+                    }
+                    for (first, last) in earlier {
+                        let last = a.var(last);
+                        acc.push(Group::Single(LetKind::Alias, first, last));
                     }
                     lam = rest;
                     continue;

@@ -9563,6 +9563,17 @@ but for the inline records of 8
     let c = -8 >> 33
     ```
 
+12. *A value named `param` that two patterns take apart.* OCaml binds the last
+    variable of a field that is read twice and drops the first
+    (`lam_pass_deep_flatten.ml:31-35`); when that one is used, its compiler
+    stops (`lam_dce.ml:33`). Ours makes it an alias of the last
+    (`tests/build_tests/field_read_twice`). Programs OCaml compiles keep its text
+    (fixture `field_read_twice.res`).
+
+    ```rescript
+    let f = () => { let param = (call(), 2, 3); let (p, _, _) = param; let (_, q, r) = param; [p, q, r] }
+    ```
+
 #### T6d: statements, functions, JSX and the program
 
 Status: built, and called by `emit/build.rs` (T6f):

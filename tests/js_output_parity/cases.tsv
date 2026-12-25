@@ -127,3 +127,4 @@ tests/js_output_parity/fixtures/inline_record_arms.res
 tests/js_output_parity/fixtures/exceptions_with_other_records.res	
 tests/js_output_parity/fixtures/float_sums.res	
 tests/js_output_parity/fixtures/call_arity	
+tests/js_output_parity/fixtures/field_read_twice.res	
