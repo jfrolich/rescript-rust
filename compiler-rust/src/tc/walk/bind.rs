@@ -1,18 +1,19 @@
 //! `let` (CHECKER_REWRITE.md 10.22).
 
+use super::super::decl::variable;
 use super::super::exhaust::{Case, check_binding};
 use super::super::graph::{NONE, Ty};
 use super::super::scope::BinderKind;
 use super::super::{Declined, Stop};
 use super::{ErrorKind, Flow, FrameKind, NONEXPANSIVE, START, Typed, Walk, Walker};
 use crate::parse_arena::ExprIdx;
-use crate::parser::ast::{ExpressionDesc, ValueBinding};
+use crate::parser::ast::{ExpressionDesc, RecFlag, ValueBinding};
 
 /// The bit of a binding's slot: its body is expansive.
 const EXPANSIVE: u32 = 1 << 31;
 
 impl<'a> Walker<'a> {
-    /// `Pexp_let` that is not recursive (compiler/ml/typecore.ml:2717-2737).
+    /// `Pexp_let` (compiler/ml/typecore.ml:2700-2724).
     ///
     /// Slots: those of [`Walker::open_bindings`]. State `i` is the body of
     /// binding `i`, the state after the last one the expression below.
@@ -22,12 +23,18 @@ impl<'a> Walker<'a> {
     pub(super) fn enter_let(
         &mut self,
         node: ExprIdx,
+        recursive: RecFlag,
         bindings: &'a [ValueBinding],
         walk: Walk,
     ) -> Result<Flow, Stop> {
         self.push_frame(node, FrameKind::Let, walk);
         let base = self.w.values.len();
-        self.open_bindings(bindings)?;
+        self.open_bindings(recursive, bindings)?;
+        if recursive == RecFlag::Recursive {
+            self.annot.scopes.enter();
+            self.begin_group(self.w.values[base]);
+            self.begin_body(self.w.values[base + 2]);
+        }
         let ty = self.body_type(base, 0);
         Ok(self.child(bindings[0].pvb_expr, walk.expect(ty)))
     }
@@ -36,11 +43,12 @@ impl<'a> Walker<'a> {
     pub(super) fn resume_let(&mut self, frame: usize, child: Typed) -> Result<Flow, Stop> {
         let arena = self.annot.arena;
         let open = self.w.frames[frame];
-        let ExpressionDesc::Pexp_let((_, bindings, below)) =
+        let ExpressionDesc::Pexp_let((recursive, bindings, below)) =
             &arena.get_expanded_expr(open.node).pexp_desc
         else {
             unreachable!("the frame of a let");
         };
+        let recursive = *recursive == RecFlag::Recursive;
         let bindings = arena.vb_list(*bindings);
         let at = open.state as usize;
         let base = open.base as usize;
@@ -48,6 +56,9 @@ impl<'a> Walker<'a> {
             // The type is that of the expression below, which was expected to
             // have the same. Its one slot says whether the bodies are expansive.
             self.leave_scope();
+            if recursive {
+                self.check_recursive_bodies(bindings)?;
+            }
             let flags = child.flags & self.w.values[base];
             self.pop_frame();
             let ty = child.ty;
@@ -56,16 +67,27 @@ impl<'a> Walker<'a> {
         self.bound(base, at, bindings, child)?;
         self.w.frames[frame].state += 1;
         if let Some(next) = bindings.get(at + 1) {
+            if recursive {
+                self.begin_body(self.w.values[base + 3 + at]);
+            }
             let ty = self.body_type(base, at + 1);
             return Ok(self.child(next.pvb_expr, open.walk.expect(ty)));
         }
-        self.check_bindings(base, bindings)?;
         let variables = self.w.values[base];
+        if recursive {
+            self.end_group(variables, bindings[0].pvb_pat);
+        }
+        self.check_bindings(base, bindings)?;
         let flags = self.close_bindings(base, bindings.len());
         self.w.values.truncate(base);
         self.w.values.push(flags);
-        self.annot.scopes.enter();
-        self.bind_variables(variables);
+        if recursive {
+            self.check_recursive_patterns(bindings)?;
+            self.drop_variables(variables);
+        } else {
+            self.annot.scopes.enter();
+            self.bind_variables(variables);
+        }
         Ok(self.child(*below, open.walk.expect(open.walk.expected)))
     }
 
@@ -74,19 +96,33 @@ impl<'a> Walker<'a> {
     /// `WalkState::weak` is set when one of its types is not closed. The cost of
     /// [`Walker::enter_let`], and when a body is expansive one walk of the types of
     /// the item's patterns, each node once.
-    pub fn value_item(&mut self, bindings: &'a [ValueBinding]) -> Result<(), Stop> {
+    pub fn value_item(
+        &mut self,
+        recursive: RecFlag,
+        bindings: &'a [ValueBinding],
+    ) -> Result<(), Stop> {
+        let recursive_item = recursive == RecFlag::Recursive;
         self.annot.st.vars.reset(self.annot.c.g.level);
         let base = self.w.values.len();
         let pool = self.w.pats.rows.len();
-        self.open_bindings(bindings)?;
+        self.open_bindings(recursive, bindings)?;
         let end = self.w.pats.rows.len();
+        let variables = self.w.values[base];
+        if recursive_item {
+            self.begin_group(variables);
+        }
         for (at, binding) in bindings.iter().enumerate() {
+            if recursive_item {
+                self.begin_body(self.w.values[base + 2 + at]);
+            }
             let ty = self.body_type(base, at);
             let body = self.expression(binding.pvb_expr, START.expect(ty))?;
             self.bound(base, at, bindings, body)?;
         }
+        if recursive_item {
+            self.end_group(variables, bindings[0].pvb_pat);
+        }
         self.check_bindings(base, bindings)?;
-        let variables = self.w.values[base];
         let flags = self.close_bindings(base, bindings.len());
         self.w.values.truncate(base);
         // Every variable was generalized but those `generalize_expansive`
@@ -97,6 +133,12 @@ impl<'a> Walker<'a> {
         }
         let bound = &self.w.variables[variables as usize..];
         self.w.exports.extend_from_slice(bound);
+        if recursive_item {
+            self.drop_variables(variables);
+            self.check_recursive_patterns(bindings)?;
+            // compiler/ml/typemod.ml:1441.
+            return self.check_recursive_bodies(bindings);
+        }
         self.bind_variables(variables);
         Ok(())
     }
@@ -108,12 +150,17 @@ impl<'a> Walker<'a> {
     /// and a binding's pattern, to which [`Walker::bound`] adds
     /// [`EXPANSIVE`].
     ///
-    /// Cost: 1 step a binding and [`Walker::pattern`].
-    fn open_bindings(&mut self, bindings: &[ValueBinding]) -> Result<(), Stop> {
+    /// The pattern of a recursive binding has a variable for its type, unified with
+    /// an approximation of the body (4976-4991).
+    ///
+    /// Cost: 1 step a binding and [`Walker::pattern`]; when recursive
+    /// [`Walker::approximate_bodies`].
+    fn open_bindings(&mut self, recursive: RecFlag, bindings: &[ValueBinding]) -> Result<(), Stop> {
         // 4963.
         self.annot.c.g.begin_def();
         self.begin_patterns();
         let variables = self.w.variables.len() as u32;
+        let base = self.w.values.len();
         self.w.values.push(variables);
         self.w.values.push(self.w.pats.rows.len() as u32);
         for binding in bindings {
@@ -126,8 +173,15 @@ impl<'a> Walker<'a> {
             if self.annot.arena.value_constraint(binding.pvb_pat).is_some() {
                 return Err(Stop::Declined(Declined::Newtype));
             }
-            let pat = self.pattern(binding.pvb_pat, Ty(NONE), BinderKind::Let)?;
+            let ty = match recursive {
+                RecFlag::Recursive => variable(&mut self.annot.c.g),
+                RecFlag::Nonrecursive => Ty(NONE),
+            };
+            let pat = self.pattern(binding.pvb_pat, ty, BinderKind::Let)?;
             self.w.values.push(pat);
+        }
+        if recursive == RecFlag::Recursive {
+            self.approximate_bodies(base, bindings)?;
         }
         // 5000.
         let forced = self.annot.force();
@@ -176,7 +230,7 @@ impl<'a> Walker<'a> {
 
     /// The type the pattern of binding `at` has before its body is typed:
     /// `Ty(NONE)` for a variable. O(1).
-    fn pattern_type(&self, base: usize, at: usize) -> Ty {
+    pub(super) fn pattern_type(&self, base: usize, at: usize) -> Ty {
         self.w.pats.rows[self.w.values[base + 2 + at] as usize].ty
     }
 
