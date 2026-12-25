@@ -1360,7 +1360,7 @@ fn a_unit_that_stopped_leaves_nothing() {
     for (stop, kind) in [
         ("missing", Some(ErrorKind::UnboundValue)),
         ("1(2)", Some(ErrorKind::ApplyNonFunction)),
-        ("((type t, x) => x)", None),
+        ("{open M; 1}", None),
         ("M.x", Some(ErrorKind::UnboundModule)),
         ("{(1: missing)}", Some(ErrorKind::UnboundType)),
     ] {
@@ -1401,7 +1401,7 @@ fn a_unit_that_stopped_leaves_nothing() {
                 around.replace("NN", stop)
             );
             let answer = new_values(&mut side, &text, Ways::default());
-            let declined = Verdict::Declined(Declined::Newtype);
+            let declined = Verdict::Declined(Declined::Open);
             let expected_answer = kind.map_or(declined, |_| Verdict::Rejected);
             assert_eq!(answer, expected_answer, "{text}");
             assert_eq!(side.worker.w.error.map(|error| error.kind), kind, "{text}");
