@@ -26,8 +26,8 @@ use super::unit::changes_warnings;
 use super::{Declined, Stop};
 use crate::intern::StrIdx;
 use crate::parse_arena::{ExprIdx, PatIdx};
-use crate::parser::parsetree_viewer::boolean_match_arms;
-use crate::parser::ast::{Attributes, ExpressionDesc, RecFlag};
+use crate::parser::ast::{Attributes, ExpressionDesc};
+use crate::parser::parsetree_viewer::{boolean_match_arms, single_record_binding};
 use apply::Matching;
 use record::{FirstAttempt, Repeats};
 use rows::{ExprRow, Rows};
@@ -39,6 +39,7 @@ mod cases;
 mod construct;
 mod expr;
 mod record;
+pub mod recursive;
 pub mod rows;
 pub mod rules;
 pub mod typetexp;
@@ -240,6 +241,10 @@ pub enum ErrorKind {
     LabelsMissing,
     EmptyRecordLiteral,
     LessGeneral,
+    /// `Illegal_letrec_pat`.
+    RecursivePattern,
+    /// `Rec_check.Illegal_letrec_expr`.
+    RecursiveValue,
     PrivateType,
     RecordSyntaxOnDict,
     FieldAccessOnDict,
@@ -283,6 +288,8 @@ pub struct WalkState {
     /// By index into `schemes`: the rule of an external ([`rules`]). A scheme
     /// beyond the end has none.
     pub rules: Vec<u8>,
+    /// What `let rec` keeps.
+    pub recursion: recursive::Recursion,
     pub templates: Vec<Template>,
     /// By [`Name`]: the group of patterns that last had a variable of the
     /// name. Kept for the worker with `pattern_group`, which only grows.
@@ -354,6 +361,7 @@ impl WalkState {
             arities,
             schemes,
             rules,
+            recursion,
             templates,
             named: _,
             pattern_group: _,
@@ -385,6 +393,7 @@ impl WalkState {
         arities.clear();
         schemes.clear();
         rules.clear();
+        recursion.reset();
         templates.clear();
         *weak = false;
         *error = None;
@@ -559,15 +568,19 @@ impl<'a> Walker<'a> {
             ExpressionDesc::Pexp_constant(constant) => {
                 return self.enter_constant(node, *constant, walk);
             }
-            ExpressionDesc::Pexp_let((RecFlag::Nonrecursive, bindings, _)) => {
-                return self.enter_let(node, arena.vb_list(*bindings), walk);
+            ExpressionDesc::Pexp_let((recursive, bindings, _)) => {
+                // compiler/frontend/bs_builtin_ppx.ml:373-400.
+                if let Some(binding) = single_record_binding(arena, *recursive, *bindings) {
+                    self.no_warning_scope(&binding.pvb_attributes)?;
+                    return Ok(self.enter_switch(node, binding.pvb_expr, walk));
+                }
+                return self.enter_let(node, *recursive, arena.vb_list(*bindings), walk);
             }
             ExpressionDesc::Pexp_fun(fun) => return self.enter_function(node, fun, walk),
             ExpressionDesc::Pexp_apply(apply) => return self.enter_apply(node, *apply, walk),
             ExpressionDesc::Pexp_ifthenelse(parts) => return self.enter_if(node, parts.0, walk),
             ExpressionDesc::Pexp_ternary(parts) => return self.enter_if(node, parts.0, walk),
-            ExpressionDesc::Pexp_let((RecFlag::Recursive, ..))
-            | ExpressionDesc::Pexp_sequence(..) => Declined::Expression,
+            ExpressionDesc::Pexp_sequence(..) => Declined::Expression,
             ExpressionDesc::Pexp_constraint(parts) => {
                 return self.enter_constraint(node, parts.0, parts.1, walk);
             }
