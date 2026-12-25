@@ -1,5 +1,6 @@
 //! Verbatim holes in otherwise canonical oxc output. Inserted text is never
 //! scanned again, so what a programmer writes there is not read as a hole.
+use crate::js_ir::printer::advance_position;
 use std::ops::Range;
 
 #[derive(Clone, Copy)]
@@ -20,6 +21,60 @@ pub(super) enum Eats {
     CommaAfter,
     /// The `, ` before it: it is the last part of a sequence.
     CommaBefore,
+}
+
+/// Where the text codegen wrote went when the pieces were put into it, for the
+/// source map: lines and UTF-16 columns, both from zero.
+#[derive(Default)]
+pub(super) struct Moves {
+    /// The end of what was read of codegen's text, and of what was written.
+    read: (usize, usize),
+    written: (usize, usize),
+    /// One per piece, in the order of the text.
+    pieces: Vec<Move>,
+    /// The first piece [`Moves::moved`] has not come to.
+    next: usize,
+}
+
+/// The place `from..to` of codegen's text became `at..end` of the file.
+struct Move {
+    from: (usize, usize),
+    to: (usize, usize),
+    at: (usize, usize),
+    end: (usize, usize),
+}
+
+impl Moves {
+    fn copied(&mut self, text: &str) {
+        advance_position(&mut self.read.0, &mut self.read.1, text);
+        advance_position(&mut self.written.0, &mut self.written.1, text);
+    }
+
+    fn replaced(&mut self, hole: &str, piece: Piece<'_>) {
+        let (from, at) = (self.read, self.written);
+        advance_position(&mut self.read.0, &mut self.read.1, hole);
+        for text in [piece.before, piece.text, piece.after] {
+            advance_position(&mut self.written.0, &mut self.written.1, text);
+        }
+        self.pieces.push(Move { from, to: self.read, at, end: self.written });
+    }
+
+    /// Where the position `token` of codegen's text is in the file; that of a
+    /// hole is the start of its piece. The tokens come in the order of the
+    /// text: O(1) beside the pieces passed.
+    pub fn moved(&mut self, token: (usize, usize)) -> (usize, usize) {
+        while self.pieces.get(self.next).is_some_and(|piece| piece.from <= token) {
+            self.next += 1;
+        }
+        let Some(piece) = self.next.checked_sub(1).map(|last| &self.pieces[last]) else { return token };
+        if token < piece.to {
+            piece.at
+        } else if token.0 == piece.to.0 {
+            (piece.end.0, piece.end.1 + token.1 - piece.to.1)
+        } else {
+            (piece.end.0 + token.0 - piece.to.0, token.1)
+        }
+    }
 }
 
 /// Optional oracle evidence, copied directly from the raw IR payload, not from
@@ -49,6 +104,7 @@ pub(super) fn fill<'p>(
     seen: &mut [bool],
     output: &mut String,
     mut audit: Option<&mut Vec<RawSegment>>,
+    mut moves: Option<&mut Moves>,
 ) {
     if seen.is_empty() {
         output.push_str(code);
@@ -80,6 +136,10 @@ pub(super) fn fill<'p>(
             }
         }
         output.push_str(&code[cursor..before]);
+        if let Some(moves) = moves.as_deref_mut() {
+            moves.copied(&code[cursor..before]);
+            moves.replaced(&code[before..end], piece);
+        }
         let replacement_start = output.len();
         output.push_str(piece.before);
         let text_start = output.len();
@@ -185,7 +245,7 @@ mod tests {
         let piece = Piece { text: "/* \u{7}0$ */ x(  1 )", before: "(", after: ")", eats: Eats::Nothing };
         let mut output = String::new();
         let mut audit = Vec::new();
-        fill("let x = \u{7}0$;", "\u{7}", |_| piece, &mut [false], &mut output, Some(&mut audit));
+        fill("let x = \u{7}0$;", "\u{7}", |_| piece, &mut [false], &mut output, Some(&mut audit), None);
         assert_eq!(output, "let x = (/* \u{7}0$ */ x(  1 ));");
         assert_eq!(&output[audit[0].text_range.clone()], piece.text);
         assert_eq!(audit[0].placeholder, "raw$0$");
@@ -194,14 +254,14 @@ mod tests {
     #[test]
     fn a_piece_that_is_not_printed_is_not_seen() {
         let mut seen = [false; 2];
-        fill("\u{7}1$;", "\u{7}", |_| X, &mut seen, &mut String::new(), None);
+        fill("\u{7}1$;", "\u{7}", |_| X, &mut seen, &mut String::new(), None, None);
         assert_eq!(seen, [false, true]);
     }
 
     #[test]
     #[should_panic(expected = "a piece is printed once")]
     fn a_hole_printed_twice_is_a_defect() {
-        fill("\u{7}0$; \u{7}0$;", "\u{7}", |_| X, &mut [false], &mut String::new(), None);
+        fill("\u{7}0$; \u{7}0$;", "\u{7}", |_| X, &mut [false], &mut String::new(), None, None);
     }
 
     #[test]

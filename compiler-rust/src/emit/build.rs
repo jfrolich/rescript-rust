@@ -113,6 +113,8 @@ pub(super) struct Printed<'u, 'r> {
     pub a: &'r JsArena,
     pub facts: &'u Facts<'r>,
     pub names: &'u Names,
+    /// With a source map.
+    pub spans: Option<&'u Spans>,
 }
 
 impl Unit for Printed<'_, '_> {
@@ -131,6 +133,9 @@ impl Unit for Printed<'_, '_> {
     }
     fn is_cons(&self, info: u32) -> bool {
         self.facts.blocks[info as usize].cons
+    }
+    fn is_one_position(&self, left: oxc_span::Span, right: oxc_span::Span) -> bool {
+        left == right || self.spans.is_some_and(|spans| spans.is_one(left, right))
     }
     fn is_one(&self, what: Shared, left: u32, right: u32) -> bool {
         let Self { a, facts, .. } = self;
@@ -189,11 +194,15 @@ impl<'a, 'r> Build<'_, 'a, 'r> {
     /// on the nesting of the tree, as the naming pass before it and
     /// `oxc_codegen` after it do.
     fn expr(&mut self, e: Expr) -> Result<J<'a>> {
-        let mut value = self.bare(e)?;
+        let value = self.bare(e)?;
+        self.located(value, e)
+    }
+
+    fn located(&mut self, mut value: J<'a>, e: Expr) -> Result<J<'a>> {
         if let Some(spans) = self.spans
             && spans.is_located(self.a.expr_loc(e))
         {
-            self.b.locate(&mut value, spans.span(self.a.expr_loc(e))?)?;
+            self.b.locate(&mut value, spans.span(self.a.expr_loc(e))?);
         }
         Ok(value)
     }
@@ -222,9 +231,6 @@ impl<'a, 'r> Build<'_, 'a, 'r> {
     /// A chain of string concatenations of any depth, without recursion on the
     /// native stack. One step per node of the chain.
     fn string_append(&mut self, root: Expr) -> Result<J<'a>> {
-        if self.spans.is_some() {
-            return Err(Unsupported("source map: string concatenation"));
-        }
         let start = self.chain.len();
         self.chain.push((root, false));
         while self.chain.len() > start
@@ -234,7 +240,9 @@ impl<'a, 'r> Build<'_, 'a, 'r> {
                 Some(_) if finish => {
                     let right = self.values.pop().expect("the right part");
                     let left = self.values.pop().expect("the left part");
-                    self.b.str_append(left, right)
+                    let value = self.b.str_append(left, right);
+                    // The root is given its position by the caller.
+                    if e == root { value } else { self.located(value, e)? }
                 }
                 Some((l, r)) => {
                     self.chain.extend([(e, true), (r, false), (l, false)]);
@@ -357,9 +365,6 @@ impl<'a, 'r> Build<'_, 'a, 'r> {
                 self.b.block_literal(mark, a.tag(tag), info, mutability_of(mutability))
             }
             ExprKind::RawJsCode(id) => {
-                if self.spans.is_some() {
-                    return Err(Unsupported("source map: verbatim raw JavaScript"));
-                }
                 let info = a.raw(id);
                 let variable = self.names.unbound(None);
                 self.b.raw(&info.code, 0, info.is_stmt, variable)
@@ -448,7 +453,7 @@ impl<'a, 'r> Build<'_, 'a, 'r> {
         if let Some(spans) = self.spans
             && spans.is_located(self.a.stmt_loc(s))
         {
-            self.b.locate_statement(&mut statement, spans.span(self.a.stmt_loc(s))?)?;
+            self.b.locate_statement(&mut statement, spans.span(self.a.stmt_loc(s))?);
         }
         Ok(statement)
     }
@@ -467,9 +472,6 @@ impl<'a, 'r> Build<'_, 'a, 'r> {
         default: Option<StmtList>,
         (switch, string): (Stmt, bool),
     ) -> Result<S<'a>> {
-        if self.spans.is_some_and(|spans| (0..count).any(|at| spans.is_located(clause(at).1.source_loc))) {
-            return Err(Unsupported("source map: switch clause markers"));
-        }
         let scrutinee = self.expr(scrutinee)?;
         let mark = self.b.stage_mark();
         for list in (0..count).map(|at| clause(at).1.body).chain(default) {
@@ -485,7 +487,13 @@ impl<'a, 'r> Build<'_, 'a, 'r> {
             }
             false => Case { test: None, breaks: false },
         });
-        Ok(self.b.switch(scrutinee, cases, actions, self.facts.switch(switch), string))
+        let mut statement = self.b.switch(scrutinee, cases, actions, self.facts.switch(switch), string);
+        if let Some(spans) = self.spans {
+            for at in 0..count {
+                self.b.locate_clause(&mut statement, at, spans.span(clause(at).1.source_loc)?);
+            }
+        }
+        Ok(statement)
     }
 
     fn bare_statement(&mut self, s: Stmt) -> Result<S<'a>> {
