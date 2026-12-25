@@ -5475,6 +5475,8 @@ fn unify_pattern_types(
 thread_local! {
     /// The heads [`unify_head_only`] built.
     pub(crate) static HEADS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The equations and environments [`pattern_env`] read.
+    pub(crate) static EQUATIONS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// `unify_head_only` (typecore.ml:1285-1292): the expected type of a GADT
@@ -5536,7 +5538,7 @@ fn add_missing_local_constraints(env: &mut Env, from: &Env) -> bool {
         .iter_local_constraints()
         .filter(|(path, _)| {
             #[cfg(test)]
-            crate::tc::steps::tick();
+            EQUATIONS_READ.set(EQUATIONS_READ.get() + 1);
             env.find_local_constraint(path).is_none()
         })
         .map(|(path, decl)| (*path, decl.clone()))
@@ -5563,7 +5565,7 @@ fn pattern_env(tctx: &TypeCheckContext<'_>, env: &Env) -> Option<Env> {
     }
     if unify_env.only_adds_constraints_to(env) {
         #[cfg(test)]
-        crate::tc::steps::tick();
+        EQUATIONS_READ.set(EQUATIONS_READ.get() + 1);
         return Some(unify_env.clone());
     }
     let mut refined = env.clone();

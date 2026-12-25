@@ -13300,31 +13300,28 @@ let f = (d: dict<bool>, x: [#x | #y(bool) | #z], n: bool) => switch (d, x) {
     /// none is read or copied again.
     #[test]
     fn equations_side_by_side_are_not_merged_again() {
-        let steps = |n: usize| {
+        let read = |n: usize| {
             let source = format!(
                 "type rec eq<_, _> = Refl: eq<'a, 'a>\ntype rec e = E(eq<'b, int>, 'b): e\nlet f = (x: array<e>) => switch x {{ | [{}] => 1 | _ => 2 }}",
                 vec!["E(Refl, 0)"; n].join(", ")
             );
-            let options = super::CompilerOptions {
-                nopervasives: true,
-                ..Default::default()
+            let run = move || {
+                let options = super::CompilerOptions {
+                    nopervasives: true,
+                    ..Default::default()
+                };
+                super::compile_source_to_js_with_options(&source, "Equations.res", &options).expect("compiles");
+                crate::types::typecore::EQUATIONS_READ.get()
             };
-            crate::tc::steps::scope(|| {
-                super::compile_source_in_process(
-                    &source,
-                    "Equations.res",
-                    "Equations",
-                    &options,
-                    &crate::cmi::persistent_env::ModuleRegistry::new(),
-                    false,
-                    None,
-                )
-                .map(|_| ())
-                .unwrap_or_else(|error| panic!("{error:#}"));
-            })
+            // The match compiler goes one level deeper for each column.
+            std::thread::Builder::new()
+                .stack_size(256 << 20)
+                .spawn(run)
+                .expect("a thread")
+                .join()
+                .expect("compiles")
         };
-        let (small, large) = (steps(100), steps(1_000));
-        println!("{small} {large}");
+        let (small, large) = (read(100), read(1_000));
         assert!(small >= 100 && large <= 11 * small, "{small} {large}");
     }
 
