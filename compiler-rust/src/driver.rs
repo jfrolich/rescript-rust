@@ -12995,6 +12995,43 @@ mod tests {
         }
     }
 
+    /// THREE_TREES 11.4, "forms where OCaml's program does not run": OCaml's
+    /// compiler stops on each of these, so no fixture can hold them.
+    #[test]
+    fn an_exception_with_no_written_field_is_its_constructor() {
+        let options = super::CompilerOptions { nopervasives: true, ..Default::default() };
+        let js = super::compile_source_to_js_with_options(
+            r#"
+exception E({p?: int, q?: bool})
+exception F({mutable p?: int})
+module M = { exception G({p?: int}) }
+type ext = ..
+type ext += H({p?: int})
+external raise: exn => 'a = "%raise"
+let e = E({})
+let g = M.G({})
+let h = H({})
+let thrown = () => raise(E({}))
+let read = () => switch E({}) { | E({?p}) => p | _ => Some(1) }
+let written = () => switch F({}) { | F(r) => { r.p = Some(2); r.p } | _ => None }
+"#,
+            "Exn.res",
+            &options,
+        )
+        .expect("compiles");
+        let text: String = js.split_whitespace().collect::<Vec<_>>().join(" ");
+        for expected in [
+            "let e = { RE_EXN_ID: E };",
+            "let g = { RE_EXN_ID: G };",
+            "let h = { RE_EXN_ID: H };",
+            "throw { RE_EXN_ID: E, Error: new Error() };",
+            ".p = 2;",
+        ] {
+            assert!(text.contains(expected), "{expected} in {js}");
+        }
+        assert!(!text.contains("throw undefined") && !text.contains("let e;"), "{js}");
+    }
+
     /// CHECKER_DEPARTURES O-1: OCaml's compiler stops on both
     /// (`Matching.comp_exit`), so no fixture can hold them.
     #[test]
