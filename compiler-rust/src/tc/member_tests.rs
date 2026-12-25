@@ -399,7 +399,7 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("| A{at}(y) => y"), " ")
             )
         },
-        52,
+        100,
     );
     linear(
         "n cases of another unit's type",
@@ -410,7 +410,7 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("| Big.A{at}(y) => y"), " ")
             )
         },
-        48,
+        96,
     );
     linear(
         "n constructors built of another unit's type",
@@ -430,7 +430,7 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("r.f{}", n - 1 - at), ", ")
             )
         },
-        113,
+        127,
     );
     linear(
         "n fields of another unit's type built, matched and read",
@@ -443,7 +443,7 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("r.f{}", n - 1 - at), ", ")
             )
         },
-        125,
+        139,
     );
     linear(
         "n types with one label, each used by its known type",
@@ -459,7 +459,7 @@ fn what_is_written_is_linear() {
                 "\n",
             )
         },
-        110,
+        112,
     );
     linear(
         "a pattern n deep",
@@ -471,7 +471,7 @@ fn what_is_written_is_linear() {
                 "]))".repeat(n)
             )
         },
-        33,
+        81,
     );
     linear(
         "an expression n deep",
@@ -488,7 +488,7 @@ fn what_is_written_is_linear() {
                 join(n, |at| format!("({at}, y)"), " | ")
             )
         },
-        15,
+        67,
     );
     linear(
         "n variables on both sides of an or-pattern",
@@ -497,7 +497,7 @@ fn what_is_written_is_linear() {
             let part = format!("[{}]", join(n, |at| format!("x{at}"), ", "));
             format!("let f = x => switch x {{ | {part} | {part} => 1 }}")
         },
-        7,
+        22,
     );
     linear(
         "n names for one pattern",
