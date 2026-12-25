@@ -15,9 +15,7 @@ use super::graph::{CONSTR, Graph, NONE, Ty};
 use super::name_table::Name;
 use super::names::{ModuleShape, PathError, PathErrorKind};
 use super::publication::{Publisher, publish_unit};
-use super::scope::{
-    Binder, BinderKind, Found, Key, Namespace, Resolved, Scopes, UnitSource, WarningKind,
-};
+use super::scope::{Binder, BinderKind, Found, Key, Namespace, Resolved, Scopes, UnitSource};
 use super::segment::Segment;
 use super::unify::Checker;
 use super::walk::typetexp::{Annot, AnnotState};
@@ -76,7 +74,6 @@ impl<'a> Items<'a> {
 
     /// O(1): the group of type declarations at `item`, and whether it is
     /// recursive; `None` for an item of another kind.
-    #[cfg(test)]
     pub fn group(self, item: u32) -> Option<(bool, &'a [TypeDeclaration])> {
         let types = match self {
             Items::Implementation(items) => match &items[item as usize].pstr_desc {
@@ -239,7 +236,6 @@ fn unbuilt(arena: &ParseArena, declaration: &TypeDeclaration) -> Result<(), Decl
     for (name, _) in &declaration.ptype_attributes {
         let reason = match arena.get_string(name.txt) {
             name if changes_warnings(name) => Declined::WarningAttribute,
-            "deprecated" => Declined::DeprecatedType,
             "unboxed" => Declined::Unboxed,
             // `process_tag_name` is asked for a variant only (typedecl.ml:515,
             // 1638).
@@ -506,17 +502,7 @@ impl Worker {
         unit: &Unit<'_>,
         source: &mut dyn UnitSource,
     ) -> Result<Checked<'_>, Stop> {
-        let answer = self.walk(unit, source).and_then(|()| {
-            // A value, a type or a module that is deprecated was used
-            // (`check_deprecated`, compiler/ml/typetexp.ml:98-123): nothing reports
-            // the unit's warnings yet. R5b-5 removes this. O(warnings).
-            let warnings = &self.scopes.warnings;
-            match warnings.iter().any(|w| w.kind == WarningKind::Deprecated) {
-                true => Err(Stop::Declined(Declined::WarningAttribute)),
-                false => Ok(()),
-            }
-        });
-        match answer {
+        match self.walk(unit, source) {
             Ok(()) => Ok(Checked(self)),
             Err(stop) => {
                 self.reset();
@@ -668,9 +654,11 @@ impl Worker {
     /// none (655), and so is one whose type has a variable that is not generic
     /// (`Non_generalizable`). Before that one, [`Worker::shows_row_type`].
     ///
+    /// All names are asked before the first type.
+    ///
     /// Cost: 1 step a value, O(the names' bytes); in a unit with a fixed type a
     /// walk of each type; when an item left such a
-    /// variable `Checker::closed_schema` of each. A name JavaScript cannot
+    /// variable 1 step more and `Checker::closed_schema` of each. A name JavaScript cannot
     /// have, and only that, is spelled anew, which allocates.
     fn check_values(&mut self) -> Result<(), Stop> {
         for at in 0..self.w.exports.len() {
@@ -704,17 +692,18 @@ impl Worker {
                 }
             }
         }
-        if self.w.weak {
-            for at in 0..self.w.exports.len() {
-                let Some(binder) = self.exported(at) else {
-                    continue;
-                };
-                let binder = binder.0 as usize;
-                let scheme = self.scopes.binders.payload[binder];
-                let ty = self.w.schemes[scheme as usize].ty;
-                if !self.c.closed_schema([ty]) {
-                    return Err(self.refuse(ErrorKind::NonGeneralizable, binder));
-                }
+        if !self.w.weak {
+            return Ok(());
+        }
+        for at in 0..self.w.exports.len() {
+            let Some(binder) = self.exported(at) else {
+                continue;
+            };
+            let binder = binder.0 as usize;
+            let scheme = self.scopes.binders.payload[binder];
+            let ty = self.w.schemes[scheme as usize].ty;
+            if !self.c.closed_schema([ty]) {
+                return Err(self.refuse(ErrorKind::NonGeneralizable, binder));
             }
         }
         Ok(())
@@ -858,6 +847,7 @@ impl Worker {
         let AnnotState {
             foreign, modules, ..
         } = &mut self.st;
+        let path = self.scopes.path_row(modules, found);
         modules.push(found);
         let root = foreign.module_spelling(&mut self.scopes, source, modules, NONE);
         match self
@@ -866,7 +856,8 @@ impl Worker {
             .map_err(stop_of)?
         {
             ModuleShape::Structure(table) => {
-                self.scopes.open(table, NONE, root, 0);
+                let open = self.scopes.open(table, NONE, root, 0);
+                self.scopes.opens[open as usize].path = path;
                 Ok(())
             }
             ModuleShape::Abstract(_) => Err(Stop::Declined(Declined::AbstractModule)),

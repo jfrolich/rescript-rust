@@ -11979,7 +11979,6 @@ the two judges finds a reason, and in what order, is in 10.19.
 | `ExpansionLimit` | expansions of a group's types that need more than 1 << 18 steps, or parameters with more than 1 << 14 parts (10.21, decision 74) | stays |
 | `AliasedLocalType` | a type of this unit through an alias of a module of this unit | R6d |
 | `RecordAttribute` | `@as("name")` on a field | R6e |
-| `DeprecatedType` | `@deprecated` on a type | R5b |
 | `RuntimeAnnotation` | `@notUndefined`, `@instanceOf`, `@typeOf`, `@module` or `@scope` on a type | R6e |
 | `FfiExternal` | an external the resolver does not leave as written (decision 11): `@val`, `@module`, `@send`, `@get`, `@new` and the other external attributes; a primitive name that does not start with `%`, `#` or `?` (`external f: int => int = "f"`); the inline-constant primitive | R6e |
 | `DerivedItem` | a derived item (3.9) | R6g |
@@ -14227,7 +14226,7 @@ call. The numbers follow 10.17's.
     | Found by | Reasons | Why there |
     |---|---|---|
     | scan, by the kind of the item | `Expression`, `Module`, `RecursiveModule`, `ModuleType`, `Open`, `Include`, `Exception`, `ExtensionItem`, `DerivedItem`, `WarningAttribute`, `FfiExternal` | the tree says it |
-    | scan, in a declaration | `RecordAttribute`, `DeprecatedType`, `RuntimeAnnotation`, `WarningAttribute`, `Unboxed`, `VariantRuntime`, `Arity`, `Reexport`, `PrivateRow`, `PrivateType`, `ExtensibleType` (`type t += A` is an item), `RecordSpread`, `VariantSpread`, `InlineRecord`, `GadtConstructor` | the declaration's own fields say it |
+    | scan, in a declaration | `RecordAttribute`, `RuntimeAnnotation`, `WarningAttribute`, `Unboxed`, `VariantRuntime`, `Arity`, `Reexport`, `PrivateRow`, `PrivateType`, `ExtensibleType` (`type t += A` is an item), `RecordSpread`, `VariantSpread`, `InlineRecord`, `GadtConstructor` | the declaration's own fields say it |
     | scan, last | `Interface` | a fact of the unit |
     | walk, in an annotation | `ObjectType`, `PolyVariantType`, `PolyType`, `PackageType`, `ExtensionType`, `WarningAttribute` | the scan would walk every annotation a second time |
     | walk, by a name | `AbstractModule`, `FunctorApplication`, `ModulePath`, `AliasedLocalType`, `MissingType` | what a path names is known when it is looked up |
@@ -14315,7 +14314,7 @@ call. The numbers follow 10.17's.
     | Attribute | Where it is read | Answer | Taken by |
     |---|---|---|---|
     | `warning`, `warnerror`, `ppwarning` | a declaration, a member, an annotation (`warning_scope`, builtin_attributes.ml:141-170) | `WarningAttribute` | R5b |
-    | `deprecated` | a type, at each use (`check_deprecated`, typetexp.ml:105) | `DeprecatedType` | R5b |
+    | `deprecated` | a type, at each use (`check_deprecated`, typetexp.ml:105) | none, a warning at the use | R5b-5 |
     | `unboxed` | a type and a constructor (typedecl.ml:62, 496) | `Unboxed` | R6e |
     | `tag` | a variant and a constructor (typedecl.ml:515, 1638) | `VariantRuntime` | R6e |
     | `as` | a constructor; a field when it names it (record_runtime.ml:57) | `VariantRuntime`; `RecordAttribute` | R6e |
@@ -14596,9 +14595,8 @@ The numbers follow 10.18's and 10.17's. The code: `Decls::translate`
     or a use that OCaml's own unification has changed before it is compared.
 
 **Evidence.** The oracle on the whole item text: 5,000 seeds of
-`generate_constrained` against today's checker, 1,976 accepted by both and
-3,014 refused by both. The others are counted by shape: 3
-where it is wrong (G-4, G-6), 1 and 6 that differ in which nodes are shared and
+`generate_constrained` against today's checker, 1,980 accepted by both and
+2,986 refused by both. It declines 28 that both compilers refuse, and 6 differ
 in how the argument of a constrained abbreviation is spelled.
 
 OCaml, asked once, on units with their verdicts:
@@ -15091,7 +15089,7 @@ start on it and touch `walk/mod.rs` only at their own arms.
 | "has an opened row" beside a binder | 10.1 | R6b |
 | `PackageDecls` | 10.2, decision 10 | R6d: a package needs module types |
 | `Unbound_value`; `Unbound_constructor`, `Unbound_label`; `Unbound_modtype` | 10.4 | R5b-1; built in `members.rs`; R6d |
-| `WarningAttribute`, also on a type parameter; `DeprecatedType`; which warnings are on | 10.4, 10.5, 10.13, 10.19 | R5b-5; the slot in `Walk` is the skeleton's |
+| `WarningAttribute`, also on a type parameter; which warnings are on | 10.4, 10.5, 10.13, 10.19 | R5b-5; the slot in `Walk` is the skeleton's |
 | `transl_simple_type_delayed` and where its rows wait | 10.12, decision 17 | built: `AnnotState::delayed`, forced last row first (`Annot::force`) |
 | used variables held across a generalization | 10.12, decision 14 | R5b-1: nothing to add, `Annot` copies a generic one |
 | `narrow`, `widen` | 10.10 | R5b-5 for a local module, R6d for a package |
@@ -15352,9 +15350,8 @@ or at the end of the unit (`check_delayed`), after the errors of its signature
 (compiler/ml/typemod.ml:1860-1866).
 - A warning is one row of `Scopes::warnings`, `WarningKind::Match`, and its text a row of
   `WalkState::found`. Its place among other warnings is that of the row.
-- Which are on is `WalkState::match_warnings`, for the unit: 4 is off as in OCaml
-  and is not looked for then. A set of its own for a subtree is R5b-5's, with the
-  attributes. Whether `let?` may be used is `WalkState::let_unwrap`, for the hint of a `let`.
+- Which are on is `Scopes::warning_sets`, as for every warning (10.22, decision 115): 4
+  is off as in OCaml unless it is asked for, and is not looked for then. Whether `let?` may be used is `WalkState::let_unwrap`, for the hint of a `let`.
 - The unused binders and opens between the delayed matches are not told yet: what a unit
   exports is not marked as used (R6f).
 - *Whose constructor*: the end of the re-exports of the member's type, private ones too
@@ -15655,8 +15652,8 @@ verdicts of decision 93 (a unit that names itself, `-open` of a unit before a mo
     `DeclRow`, a row of (parent, binder): the path printed and published (10.23) follows it. Nothing is copied: `prefix_idents` (env.ml:1506) has no counterpart.
 112. **A name once a structure** (612-645) needs no table: a type or module of the name is a repetition when `Scopes::head` of its key is
     a binder not older than the structure's first one. Asked for each declaration of a group before the first is bound (1523), for a module before its
-    body (1548): the error comes before any in the body. `Worker::named` and `unique_names` go. A type and a module have two namespaces. In one group the
-    second of two equal names is found when it is entered. Exceptions share a namespace with constructors and are R5b-6's (130).
+    body (1548): the error comes before any in the body. A type and a module have two namespaces. Two equal names in one group
+    are asked for before the group too, when nothing of it is bound: `Worker::named` stays for that, a generation a group of two or more, and is no longer asked of the unit. Exceptions share a namespace with constructors and are R5b-6's (130).
 113. **The path of `module N = M`** is looked up like any (`lookup_module`), so it uses and deprecates `M`; `N` is a `ModuleAlias` binder and
     nothing of `M` is read, but a missing unit or member is an error at the alias. Every module of the path is marked. `N` and `M` name the same
     declarations: `let f = (a: N.t): M.t => a` is accepted; `t` is printed `N.t`. A type of THIS unit through an alias gets an
@@ -15681,33 +15678,40 @@ verdicts of decision 93 (a unit that names itself, `-open` of a unit before a mo
       | comparisons in tables without the name, a lookup | 1.9 | 0.5 |
       | of these, for a name asked before below the same number of opens | 77% | 94% |
 
-      `int`, `string` and `unit` lead the list. So a key has a second word pair beside its head, `passed: (from, to)`: no layer from `from` out to `to`, `to` excluded, has the key; `to` is the
-      layer that has it, or `NONE` for the head. A walk that reaches `from` goes on at `to`. An open needs no write: its index is new, so the walk searches it and then meets `from`. A scope that is
-      left needs none either, since an index is not used again in a unit and what is older than a layer never changes. `bind` and `undo_to` of the key clear its pair, for the head decides where a walk ends. `reset` clears the pairs
-      whose `from` is above the frozen layers, from a list; those of the prefix stay for the worker's next unit. `find_below` and the candidates of constructors do not read it.
-      Written only after a miss, so a unit whose names are found at once writes nothing.
-115. **The set of warnings that is on** is a row of `WalkState::sets`: two 128-bit sets (on, an error). `diagnostics::WarningConfig`
-    becomes these two words, so `parse_opt` stays the one reader of a list. Row 0 is the unit's. `Walk::warnings` is the set of an expression, `StructureRow` has that of the items: a floating
+      `int`, `string` and `unit` lead the list. So a key has *runs*, rows of 16 bytes (`scope::Passed`): no layer from `from` out to `to`, `to` excluded, has it, and `to` is the
+      next to look at. A lookup that meets `from` goes on at `to`; one that went past a layer in vain adds a run. A run says nothing of the binder in scope,
+      so `bind`, `open` and leaving a scope write nothing: a layer's index is not used again in a unit, and what is older than a layer never changes. The indices fall on the way out, so a run that starts
+      above the layer looked at belongs to a scope that was left, and is dropped then. `reset` empties them by their rows. `find_below` and the candidates of constructors do not read them.
+      A unit whose names are found at once writes nothing. (Built.)
+115. **The set of warnings that is on** is a row of `WarningSets::sets` (`src/tc/warnings.rs`): two 128-bit sets (on, an error). `diagnostics::WarningConfig`
+    is these two words, so `parse_opt` stays the one reader of a list. Row 0 is the unit's. The set in force is lexical state of `Scopes`, as the current scope is, and not a parameter of the walk (corrected): a warning is raised
+    from lookups, patterns and members, and each would have to be handed it. The frame that opens a construct's attributes puts the set before it back; an `Err` drops the unit. A floating
     `@@warning` changes it for the items after it in the same structure only (`warning_scope []`, 1717).
     - Attributes are read from the last to the first (builtin_attributes.ml:162): of `@warning("-26") @warning("+26")` the first written wins. Nothing is made without such an attribute, one test.
     - Opened on: an expression, a pattern, an annotation, a binding, an item, a module and its expression, an open, a declaration, a constructor, a label, a parameter.
     - *One place does work by a set*: an expression item is unified with `unit` when 109 is on (R5b-1).
-116. **A warning keeps its set.** `scope::Warning` gets a word, 20 bytes. An armed entry has the set of where it was armed: a run-length list (first entry, set),
-    since the set seldom changes. `finish` puts it into the row. Whether the warning is on is asked when the row is pushed, one bit test. So the rows are what OCaml prints, in its order.
-    - *An error among them decides the verdict, at the end*: OCaml goes on, then refuses (`check_fatal`, js_implementation.ml:58). `Checked::fatal` says so and
+116. **A warning keeps its set.** `scope::Warning` says whether it is an error, in a byte that was free: 16 bytes still. An armed entry has the set of where it was armed: a run-length list (first entry, set),
+    since the set seldom changes. `finish` puts it in force for the entry, and a match is checked under it. Whether the warning is on is asked in one place, `Scopes::warn`, one bit test. So the rows are what OCaml prints, in its order.
+    - *An error among them decides the verdict, at the end*: OCaml goes on, then refuses (`check_fatal`, js_implementation.ml:58). `WarningSets::fatal` says so and
       `both` compares it. A unit with both reports the warnings raised before the error, and no delayed one.
     - 22 (`@ppwarning`) and 47 (a payload that is no list) are raised each time a scope is opened: a `let` with a bad list reports 47 five times, one of them by the frontend pass (bs_ast_invariant.ml:167), whose
       copy is the driver's (R5c). `~ppwarning:false` is a flag of the call and keeps 22 to one. The count is compared.
 117. **What the exported items mark.** OCaml compares the signature with its simplified self (1860), which marks every item in it, below modules too. Here one
     walk at the end of the unit from its exported binders through the tables of its modules, 1 step a member, before `finish`. A value hidden by a later one of its name is in no table and warns (32); so does what a
-    `%%private` module has and nothing uses. What a local module declares is not marked, and warns. The local module itself never does (its place is ghost), a module inside it does (60).
+    `%%private` module has and nothing uses. `%%private(..)` is, from the front end, a module `local_N` and an `open!` of it; that module has the bit `HIDDEN` and is no member (`seal`, `JsNames`, the marks), so an earlier public value of the name stays one. What a local module declares is not marked, and warns. The local module itself never does (its place is ghost), a module inside it does (60).
 118. **`@deprecated`** (typetexp.ml:98-123; env.ml:1077). At the use, after the open's report: the modules of the path in order, then the item.
-    - *A `let` is deprecated from outside only* (1441-1456): a use in its own structure says nothing, `M.v` and `v` after `open M` do. So the binder has a second bit, read when the item came through a table.
+    - *A `let` is deprecated from outside only* (1441-1456): a use in its own structure says nothing, `M.v` and `v` after `open M` do. No second bit is needed: while the scope of the binder is not left it is the head of its name, and read from a table it never is; one load, for a deprecated `let` only.
+      `@deprecated({migrate: ..})` without a `reason` warns for no value and no type, but for a module (`deprecated_of_attrs`).
       An `external`, a type and a module warn inside too. `u` in `type rec t = .. and u = t` warns.
     - An alias has its own attributes: `module N = M` warns for `M`, `N.x` does not.
     - The modules of a path that fails are reported up to the failing one: `M.nope` warns for `M`, then is the error. `Annot::find_path` uses them on `Err` too.
-    - *The row* has the item and, in `b`, its spelling: the text says `N.x`, `module N.I`, `t`. The text and the migration are read from the attribute by the reporter.
-    `DeprecatedType` and `WarningAttribute` go from `Declined`.
+    - *The row* has the item and, in `b`, its path, a row of `Scopes::paths`: the path of the open it was found through, then the names as written, an alias by its own.
+      So `v` below `open K`, `open K2` is `K.K2.v`, and a value of `%%private(..)` is `local_3.v`. An open keeps its path for this and for 33. A path is made for an open and for a use that is reported, never for another.
+    - *The reporter* is `src/tc/report.rs`, `Checked::report`: rows to `diagnostics::Warning`, in order, with place and error bit. The text of a declaration of the unit is kept
+      in `Scopes::deprecations` when it is bound, that of another unit is read from its segment. A module's text has no indentation, and a record says nothing of a module.
+      Not built: 41, whose text prints types, and the warnings of attributes (`Err`).
+    - *Still to do*: OCaml types the constant constructors of a `switch` again when it checks the match at the end, and reports a deprecated one a second time there.
+    `DeprecatedType` is gone from `Declined`; `WarningAttribute` goes with the reading of `@warning`.
 119. **Scopes of types in a module.** A type of a module declared before a variable was left weak can fill it, a later one cannot (`init_def`, 1696), as for items (82).
     At the end of a module with a weak variable OCaml lowers those below the module's own time (`lower_nongen`, 1561): `module M = {type t = A; let r = ref(None)}`, `M.r := Some(M.A)` is refused and
     `Some(1)` accepted, while `let r2 = ref(None)` after `M` takes `M.A`. So, only when a module leaves one: its types get the scope `entry + 1`, the types of its
@@ -16122,11 +16126,8 @@ Decisions:
     `WalkState::arities`.
 107. **`@deprecated` on an external or on a value of an interface is no reason to
     decline**, against 10.20: it is read where the value is used
-    (`check_deprecated`, compiler/ml/typetexp.ml:105). A unit that uses a
-    deprecated value, of its own or of another unit, a deprecated type of another
-    unit, or anything of a deprecated module, declines as `WarningAttribute`
-    (`Worker::check_unit`): `Scopes::use_found` records the
-    warning, but nothing reports it. R5b-5 brings the reporter and removes this.
+    (`check_deprecated`, compiler/ml/typetexp.ml:105). The use is a warning
+    (`tc::report`, R5b-5) and changes nothing that is published.
 108. **`both` compares what a reader of the segment reads**
     (`canonical::exact_signature` of the two segments): the canonical text with the
     printed signature, attributes and layouts; `^` before a type of the unit itself,

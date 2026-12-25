@@ -40,7 +40,7 @@ pub struct Case {
 }
 
 /// A match whose [`check_unused`] waits for the end of the unit
-/// (`add_delayed_check`, compiler/ml/typecore.ml:4918-4928): 16 bytes, a row of
+/// (`add_delayed_check`, compiler/ml/typecore.ml:4918-4928): 12 bytes, a row of
 /// `WalkState::delayed`. `Scopes::arm_match` gives it its place among the
 /// unused binders, which decides the order of the warnings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,8 +50,6 @@ pub struct DelayedMatch {
     /// Its cases, a run of `WalkState::cases`.
     pub first: u32,
     pub len: u32,
-    /// The set of warnings that was on.
-    pub warnings: u32,
 }
 
 /// `Typedtree.partial`.
@@ -189,7 +187,7 @@ mod tests {
     #[test]
     fn sizes() {
         assert_eq!(std::mem::size_of::<Case>(), 12);
-        assert_eq!(std::mem::size_of::<DelayedMatch>(), 16);
+        assert_eq!(std::mem::size_of::<DelayedMatch>(), 12);
         assert_eq!(std::mem::size_of::<Partial>(), 1);
         assert_eq!(std::mem::size_of::<Result<Partial, Stop>>(), 2);
     }

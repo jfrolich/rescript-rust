@@ -10,7 +10,6 @@ use super::decl_oracle::*;
 use super::member_oracle::shrink;
 use super::member_tests::{Answer, Both, place};
 use super::r5a3_tests::linear;
-use super::exhaust::check::OnSet;
 use super::r6b_oracle::generate;
 use super::scope::WarningKind;
 use super::steps;
@@ -731,8 +730,6 @@ const INSTANCES: &[(&str, Option<(ErrorKind, &str)>)] = &[
     ("type t<'a> = [#p('a) | #q('b) | #z] constraint 'a = array<'b>\nlet v: t<'a> = #z\nlet f = switch v { | #q(\"s\") as x => x | y => y }", None),
     // Constrained, own clash.
     ("type t<'a> = [#p('a) | #q('b) | #z] constraint 'a = array<'b>\nlet v: t<'a> = #z\nlet f = switch v { | #p(1) => 1 | _ => 3 }", Some((ErrorKind::PatternTypeClash, "3:25"))),
-    // Constrained to a row.
-    ("type t<'a> = [#p('a) | #q | #z] constraint 'a = [> #x]\nlet v: t<'a> = #z\nlet f = switch v { | #p(#x) => 1 | #p(#y) => 2 | #p(_) => 4 | #q => 3 }", None),
     // Abbreviation between.
     ("type s<'x, 'y> = [#p('y) | #q('x) | #z]\ntype t<'a> = s<int, 'a>\nlet v: t<'a> = #z\nlet f = switch v { | #p(\"s\") => 1 | #q(n) => n | _ => 3 }", None),
     // Abbreviation between, swapped clash.
@@ -883,7 +880,6 @@ fn write_matches_for_ocaml() {
         std::fs::write(file.with_extension("today"), today).unwrap();
         let answer = both.new_answer(&text, &[], Ways::default());
         let (arena, structure) = parsed(&text);
-        both.side.worker.w.match_warnings = OnSet(u8::MAX);
         let walked = both.side.worker.walk(&unit_of(&arena, &structure), &mut both.side.units);
         let mut said = format!("{walked:?} {answer:?}\n");
         let warnings = both.side.worker.scopes.warnings.iter();

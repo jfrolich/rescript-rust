@@ -101,8 +101,6 @@ pub enum Declined {
     ExpansionLimit,
     /// `@as("name")` on a field. (R6e)
     RecordAttribute,
-    /// `@deprecated` on a type: each use of it warns. (R5b)
-    DeprecatedType,
     /// `@notUndefined`, `@instanceOf` or `@typeOf` on a type, and the
     /// `@module` and `@scope` that go with them: they are checked. (R6e)
     RuntimeAnnotation,
@@ -209,6 +207,10 @@ pub(crate) mod tag_pattern;
 pub(crate) mod possible;
 #[allow(dead_code)]
 pub(crate) mod exhaust;
+#[allow(dead_code)]
+pub(crate) mod module;
+pub mod warnings;
+mod report;
 mod generalize;
 pub mod unit;
 
@@ -277,3 +279,5 @@ mod r6b_oracle;
 mod r6b_tests;
 #[cfg(test)]
 mod r5a9_tests;
+#[cfg(test)]
+mod report_tests;

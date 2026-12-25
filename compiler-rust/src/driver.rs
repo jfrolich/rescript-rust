@@ -13094,6 +13094,8 @@ let written = () => switch F({}) { | F(r) => { r.p = Some(2); r.p } | _ => None 
             // A field of the rest, named by another case.
             ("let f = (x: r) => switch x { | {a: 2, b: true} => 1 | {a: 1, ...s as z} => 0 }", "| {a: 2, b: false, _}"),
             ("let f = (x: r2) => switch x { | {a: 2, b: 1} => 1 | {a: 1, ...s2 as z} => 0 }", "| {a: 2, b: Some(0), _}"),
+            // A field with `?` beside the rest keeps it.
+            ("let f = (x: r2) => switch x { | {a: 1, b: ?Some(2), ...s2 as z} => z.c }", "| {a: 1, b: ?None, ...z}"),
             // Two rests of one name.
             ("let f = (x: (r, r)) => switch x { | ({a: 1, ...s as z}, _) => 0 | (_, {a: 1, ...s as z}) => 1 }", "({a: 0, ...z}, {a: 0, ...z})"),
             // The type of the rest has another name, or none.
@@ -13285,19 +13287,54 @@ let f = (d: dict<bool>, x: [#x | #y(bool) | #z], n: bool) => switch (d, x) {
 
     /// The same with a cycle longer than any fixed number of heads.
     #[test]
-    fn a_cycle_through_a_constraint_and_25_aliases_is_refused() {
-        let mut source = "type rec t1<'p0> = 'p0 constraint 'p0 = a0\n".to_string();
-        for alias in 0..25 {
-            source.push_str(&format!("and a{alias} = a{}\n", alias + 1));
+    fn a_cycle_through_a_constraint_and_many_aliases_is_refused() {
+        for aliases in [25, 130] {
+            let mut source = "type rec t1<'p0> = 'p0 constraint 'p0 = a0\n".to_string();
+            for alias in 0..aliases {
+                source.push_str(&format!("and a{alias} = a{}\n", alias + 1));
+            }
+            source.push_str(&format!("and a{aliases} = t1<int>\n"));
+            assert_eq!(
+                refusal(&source),
+                (
+                    "1:1-42".to_string(),
+                    "The definition of t1 contains a cycle:\na0".to_string()
+                )
+            );
         }
-        source.push_str("and a25 = t1<int>\n");
-        assert_eq!(
-            refusal(&source),
-            (
-                "1:1-42".to_string(),
-                "The definition of t1 contains a cycle:\na0".to_string()
+    }
+
+    /// A valid group whose expansions memorize 260 abbreviations in one chain:
+    /// each `g` is expanded in the one before it.
+    #[test]
+    fn a_group_of_260_types_with_constraints_is_accepted() {
+        let mut source = String::from("type rec ");
+        for i in 0..130 {
+            let next = (i + 1) % 130;
+            let and = if i == 0 { "" } else { "and " };
+            source.push_str(&format!(
+                "{and}g{i}<'p> = {{\"x\": h{next}, \"v\": 'p}} constraint 'p = int\nand h{i} = g{i}<int>\n"
+            ));
+        }
+        let compile = move || {
+            let options = super::CompilerOptions {
+                nopervasives: true,
+                ..Default::default()
+            };
+            super::compile_source_in_process(
+                &source,
+                "Group.res",
+                "Group",
+                &options,
+                &crate::cmi::persistent_env::ModuleRegistry::new(),
+                false,
+                None,
             )
-        );
+            .expect("compiles");
+        };
+        // The stack of a build worker: each expansion runs in the one before it.
+        let worker = std::thread::Builder::new().stack_size(256 * 1024 * 1024);
+        worker.spawn(compile).unwrap().join().unwrap();
     }
 
     /// ctype.ml `constructor_coercion`: a variant coercion that fails on an

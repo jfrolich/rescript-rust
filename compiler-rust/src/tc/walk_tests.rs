@@ -4,7 +4,7 @@ use super::decl_oracle::{Library, NewSide, Published, Verdict, parsed, unit_of};
 use super::member_tests::place as place_of;
 use super::name_table::Name;
 use super::r5a2b_tests::text_at;
-use super::scope::WarningKind;
+use super::scope::{ARMED_IGNORED, ARMED_MATCH, ARMED_OPEN, WarningKind};
 use super::unit::Worker;
 use super::walk::ErrorKind;
 use super::walk::rules::OPERATORS;
@@ -410,6 +410,25 @@ fn a_rule_warns() {
             assert_eq!(found, warnings, "{body}");
         });
     }
+}
+
+/// The value of a polymorphic field that is not typed again reports again what it
+/// armed (`Repeats`), an argument of `ignore` too: twice two attempts at `f`.
+#[test]
+fn an_ignored_argument_is_armed_again() {
+    let text = "type t<'a> = list<'b> constraint 'a = array<'b>
+type r = {f: 'b. t<array<'b>>}
+type q = {g: 'b. (r, t<array<'b>>)}
+let mk = _ => list{}
+let v = {g: ({f: mk(w => ignore(w))}, mk(1))}";
+    over_operators(text, |worker, answer| {
+        assert_eq!(answer, Ok(()));
+        let armed = worker.scopes.armed.iter();
+        let ignored = armed.filter(|&&entry| {
+            entry & (ARMED_OPEN | ARMED_MATCH) == 0 && entry & ARMED_IGNORED != 0
+        });
+        assert_eq!(ignored.count(), 4);
+    });
 }
 
 /// `%component_identity` and `%raise` leave a type general, `%ignore` and an
