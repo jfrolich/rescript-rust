@@ -1,0 +1,1 @@
+- Report warning 5 for a function given to `ignore` whose type is only known later, and for a partial call of `ignore`.
