@@ -20006,9 +20006,12 @@ fn rec_pattern_variables(ta: &TypedArena, pat: &Pattern) -> Vec<Ident> {
                 }
             }
             PatternDesc::Tpat_variant(_, Some(arg), _) => collect(ta, ta.pattern(*arg), vars),
-            PatternDesc::Tpat_record(fields, _, _) => {
+            PatternDesc::Tpat_record(fields, _, rest) => {
                 for (_, _, field_pat, _) in fields {
                     collect(ta, ta.pattern(*field_pat), vars);
+                }
+                if let Some(rest) = rest {
+                    vars.push(rest.rest_ident);
                 }
             }
             PatternDesc::Tpat_dict(entries) => {
@@ -20207,10 +20210,8 @@ fn rec_value_bindings(
         RecFlag::Nonrecursive => {
             let mut out_env = RecEnv::default();
             let mut use_ = RecUse::default();
-            let mut current_env = env.clone();
             for binding in bindings {
-                let (binding_env, binding_use) = rec_value_binding(ta, ctx, &current_env, binding);
-                current_env = rec_env_join(current_env, binding_env.clone());
+                let (binding_env, binding_use) = rec_value_binding(ta, ctx, env, binding);
                 out_env = rec_env_join(out_env, binding_env);
                 use_ = rec_use_join(use_, binding_use);
             }
@@ -20458,14 +20459,18 @@ fn rec_expression(ta: &TypedArena, ctx: &TypeContext, env: &RecEnv, expr: TExprI
                 .fold(RecUse::default(), |use_, item| {
                     rec_use_join(use_, rec_expression(ta, ctx, env, *item))
                 });
-            let payload_is_unboxed = match desc.cstr_kind {
-                crate::types::ConstructorKind::Ordinary(reference) => matches!(
-                    reference.representation(ctx),
-                    crate::types::VariantConstructorCase::Block(ref block) if block.is_untagged()
-                ),
+            // `Datarepr.constructor_is_unboxed` (datarepr.ml:136-141): the only
+            // constructor of its type.
+            let is_unboxed = match desc.cstr_kind {
+                crate::types::ConstructorKind::Ordinary(reference) => {
+                    matches!(
+                        reference.representation(ctx),
+                        crate::types::VariantConstructorCase::Block(ref block) if block.is_untagged()
+                    ) && pm_variant_length(ctx, desc) == 1
+                }
                 crate::types::ConstructorKind::Extension(_) => false,
             };
-            let args_use = if payload_is_unboxed {
+            let args_use = if is_unboxed {
                 args_use
             } else {
                 rec_use_guard(args_use)
@@ -20486,17 +20491,14 @@ fn rec_expression(ta: &TypedArena, ctx: &TypeContext, env: &RecEnv, expr: TExprI
             empty_representation,
             extended_expression,
         } => {
-            // rec_check.ml:291-300: each written field's use, joined.
+            // rec_check.ml:291-301: the fields are guarded. The spread is not:
+            // its own fields are read.
             let fields = ta.record_fields(*fields);
             let fields_use = fields
                 .iter()
                 .fold(RecUse::default(), |use_, (_, _, expr)| {
                     rec_use_join(use_, rec_expression(ta, ctx, env, *expr))
                 });
-            let record_use = rec_use_join(
-                fields_use,
-                rec_option_expression(ta, ctx, env, extended_expression.as_ref()),
-            );
             let unboxed = matches!(
                 crate::types::typedtree::record_representation(
                     fields,
@@ -20504,11 +20506,10 @@ fn rec_expression(ta: &TypedArena, ctx: &TypeContext, env: &RecEnv, expr: TExprI
                 ),
                 Some(crate::types::decl::RecordRepresentation::RecordUnboxed(_))
             );
-            if unboxed {
-                record_use
-            } else {
-                rec_use_guard(record_use)
-            }
+            rec_use_join(
+                if unboxed { fields_use } else { rec_use_guard(fields_use) },
+                rec_option_expression(ta, ctx, env, extended_expression.as_ref()),
+            )
         }
         ExpressionDesc::Texp_ifthenelse(cond, ifso, ifnot) => rec_use_join(
             rec_use_inspect(rec_expression(ta, ctx, env, *cond)),
