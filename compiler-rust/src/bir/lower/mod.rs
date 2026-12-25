@@ -663,7 +663,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
     /// N1: C:481 new, with the implementation `js` of the interface. Transfer cold pools, while source hot nodes/list operands
     /// remain readable. Variables retain source identities, never global stamps.
     /// Cost: O(N + V + F + G) initialization for source nodes, variables, function headers
-    /// and globals, plus untagged::prepare and variant::prepare metadata work. Reserves
+    /// and globals, plus untagged::prepare and variant::import_switches metadata work. Reserves
     /// output node/list/switch domains from imported counts; moves cold pools rather than
     /// cloning them.
     fn with(mut input: super::bridge::Imported, mut js: B) -> Self {
@@ -747,7 +747,8 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             .map(|i| input.arena.vars.order(VarId(i as u32)))
             .max().unwrap_or(0).checked_add(1).expect("identifier order capacity");
         let (untagged_storage, untagged_dispatch) = untagged::prepare(&mut arena);
-        let named_metadata = variant::prepare(&mut arena);
+        let mut named_metadata = variant::Metadata::default();
+        variant::import_switches(&mut arena, &mut named_metadata);
         let needs_hashes = switch_arms != 0 || !arena.pools.catches.is_empty();
         Self {
             js,

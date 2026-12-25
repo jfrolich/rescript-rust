@@ -268,6 +268,11 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             self.module_constants.push(ModuleConstants::Unread);
         }
         self.adopt_source(first_var);
+        // A copy shares the switch header; only imports and the lowering add
+        // rows. O(1) without a new header, else one step for each and the
+        // import of its keys.
+        super::untagged::import_switches(&mut self.arena, &mut self.untagged_storage, &mut self.untagged_dispatch);
+        super::variant::import_switches(&mut self.arena, &mut self.named_metadata);
         Ok(reduced)
     }
 
