@@ -29,6 +29,7 @@ use crate::diagnostics::{Warning, WarningConfig};
 use crate::fast_hash::{AHashMap as HashMap, AHashSet as HashSet};
 use crate::ident::Ident;
 use crate::location::Location;
+use crate::ocaml_hash::ocaml_hashtbl_hash_string;
 use crate::parse_arena::{LidentIdx, LocIdx, Located, ParseArena, StrIdx};
 use crate::parser::ast::{
     ArgLabel, Attributes, Constant as ParsedConstant, Expression as ParsedExpression,
@@ -177,24 +178,6 @@ fn ocaml_hashtbl_power_2_above(mut x: usize, n: usize) -> usize {
     x
 }
 
-fn ocaml_hash_mix_uint32(mut h: u32, mut d: u32) -> u32 {
-    d = d.wrapping_mul(0xcc9e2d51);
-    d = d.rotate_left(15);
-    d = d.wrapping_mul(0x1b873593);
-    h ^= d;
-    h = h.rotate_left(13);
-    h.wrapping_mul(5).wrapping_add(0xe6546b64)
-}
-
-fn ocaml_hash_final_mix(mut h: u32) -> u32 {
-    h ^= h >> 16;
-    h = h.wrapping_mul(0x85ebca6b);
-    h ^= h >> 13;
-    h = h.wrapping_mul(0xc2b2ae35);
-    h ^= h >> 16;
-    h
-}
-
 fn generalizable_at_level(ctx: &TypeContext, level: i32, ty: TypeExprRef) -> bool {
     fn check(ctx: &TypeContext, level: i32, ty: TypeExprRef,
         visited: &mut crate::types::type_marks::TypeNodeTable<()>) -> bool {
@@ -214,35 +197,6 @@ fn generalizable_at_level(ctx: &TypeContext, level: i32, ty: TypeExprRef) -> boo
     // compiler/ml/typecore.ml:2104-2120: visit each node once without
     // changing the levels of the graph being checked.
     check(ctx, level, ty, &mut crate::types::type_marks::visit_set())
-}
-
-fn ocaml_hashtbl_hash_string(s: &str) -> u32 {
-    let bytes = s.as_bytes();
-    let len = bytes.len();
-    let mut h = 0u32;
-    let mut i = 0usize;
-
-    while i + 4 <= len {
-        let w = u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
-        h = ocaml_hash_mix_uint32(h, w);
-        i += 4;
-    }
-
-    let rem = len & 3;
-    if rem != 0 {
-        let mut w = 0u32;
-        if rem >= 3 {
-            w |= (bytes[i + 2] as u32) << 16;
-        }
-        if rem >= 2 {
-            w |= (bytes[i + 1] as u32) << 8;
-        }
-        w |= bytes[i] as u32;
-        h = ocaml_hash_mix_uint32(h, w);
-    }
-
-    h ^= len as u32;
-    ocaml_hash_final_mix(h) & 0x3fff_ffff
 }
 
 /// Match OCaml `Hashtbl.create 17` + `Hashtbl.fold` traversal order.
@@ -7528,10 +7482,12 @@ fn type_record_pat_rest(
         args_out
     };
 
-    // Btype.newgenty (Tconstr (rest_path, rest_type_args, ref Mnil)).
+    // `Btype.newgenty` (typecore_record_rest.ml:135-137): each use of the rest
+    // copies this node. One node for all uses would be bound to a GADT instance
+    // by the first, and refuse the others.
     let rest_type_expr = tctx
         .type_ctx
-        .new_constr(rest_path, rest_type_args.clone());
+        .new_generic_constr(rest_path, rest_type_args.clone());
 
     // check_not_private for the annotation declaration.
     if rest_annotation_decl.type_private == crate::types::asttypes::PrivateFlag::Private {
@@ -7553,20 +7509,12 @@ fn type_record_pat_rest(
     }
 
     // Extract the instantiated concrete typedecl behind the rest annotation.
-    let rest_extract = match record_rest_extract_instantiated_concrete_typedecl(
+    let rest_extract = record_rest_extract_instantiated_concrete_typedecl(
         tctx,
         env,
         rest_type_lid.loc,
         rest_type_expr,
-    ) {
-        Ok(result) => result,
-        Err(_) => {
-            return rest_err(
-                rest_type_lid.loc,
-                RecordRestError::NotRecord(rest_type_longident.clone()),
-            );
-        }
-    };
+    )?;
     let Some(rest_decl) = rest_extract else {
         return rest_err(
             rest_type_lid.loc,
@@ -7623,16 +7571,16 @@ fn type_record_pat_rest(
         .collect();
 
     // resolve_source_record.
-    let source_result =
-        record_rest_extract_instantiated_concrete_typedecl(tctx, env, loc, record_ty);
-    let (source_fields, tag_exclusion) = match source_result {
-        Ok(Some(source_decl)) => {
+    let source_decl =
+        record_rest_extract_instantiated_concrete_typedecl(tctx, env, loc, record_ty)?;
+    let (source_fields, tag_exclusion) = match source_decl {
+        Some(source_decl) => {
             match record_rest_source_fields_and_repr(tctx.type_ctx, &source_decl) {
                 Ok(v) => v,
                 Err(err) => return rest_err(loc, err),
             }
         }
-        Ok(None) | Err(_) => {
+        None => {
             // unify record_ty with rest_type_expr, then read fields off rest_decl.
             unify_pattern_types(tctx, rest_type_lid.loc, record_ty, rest_type_expr)?;
             match record_rest_source_fields_and_repr(tctx.type_ctx, &rest_decl) {

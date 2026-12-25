@@ -97,7 +97,6 @@ impl Worker {
             return Ok(empty(preamble(directives, options.header), source_map));
         }
         let mut names = Names::collect(program, resolver, options.jsx_preserve)?;
-        let spans = source_map.map(|m| super::sourcemap::Spans::new(m.locations.clone(), m.source));
         self.allocator.reset();
         let mut b = Builder::reusing(&self.allocator, std::mem::take(&mut self.storage));
         b.debug = options.debug;
@@ -108,7 +107,7 @@ impl Worker {
             a: &p.arena,
             names: &mut names,
             facts: &mut facts,
-            spans: spans.as_ref(),
+            locations: source_map.map(|map| &*map.locations),
             chain: std::mem::take(&mut self.chain),
             values: recycle(std::mem::take(&mut self.values)),
         };
@@ -125,9 +124,9 @@ impl Worker {
             let imports: Vec<_> = paths.iter().map(|(module, path)| imported(names.variable(&module.id), module, path)).collect();
             let exports: Vec<_> = p.exports.iter().map(|id| Export { variable: names.variable(id), name: id.name() }).collect();
             let body = built(&mut b, &mut facts, &mut names, body);
-            let body = b.seal(body, &Printed { a: &p.arena, facts: &facts, names: &names, spans: spans.as_ref() });
+            let body = b.seal(body, &Printed { a: &p.arena, facts: &facts, names: &names });
             let file = File { imports: &imports, exports: &exports, ..file };
-            b.print(body, &file, names.all(), source_map.zip(spans.as_ref()), audit)
+            b.print(body, &file, names.all(), source_map, audit)
         });
         self.storage = b.into_storage();
         self.facts = facts.emptied();
@@ -206,21 +205,25 @@ pub(super) fn write(
     scoping: Scoping,
     mut text: String,
     tail: Tail<'_>,
-    source_map: Option<(&super::sourcemap::Options<'_>, &super::sourcemap::Spans)>,
+    mut source_map: Option<(&super::sourcemap::Options<'_>, super::sourcemap::Spans)>,
     fill: impl FnOnce(&str, &mut String, Option<&mut Moves>),
 ) -> (String, Option<String>) {
     let output = Codegen::new()
         .with_options(CodegenOptions {
-            source_map_path: source_map.map(|(options, _)| options.source.to_path_buf()),
+            source_map_path: source_map
+                .as_ref()
+                .map(|(options, _)| options.source.to_path_buf()),
             ..codegen_options()
         })
         .with_scoping(Some(scoping))
         .build(ast);
     let preamble_lines = if source_map.is_some() { text.bytes().filter(|b| *b == b'\n').count() } else { 0 };
-    let mut moves = source_map.map(|_| Moves::default());
+    let mut moves = source_map.is_some().then(Moves::default);
     fill(output.code.trim_end_matches('\n'), &mut text, moves.as_mut());
-    let mut map = source_map.map(|(options, _)| options.builder());
-    if let (Some((_, spans)), Some(tokens), Some(builder), Some(moves)) = (source_map, &output.map, &mut map, &mut moves) {
+    let mut map = source_map.as_ref().map(|(options, _)| options.builder());
+    if let (Some((_, spans)), Some(tokens), Some(builder), Some(moves)) =
+        (&mut source_map, &output.map, &mut map, &mut moves)
+    {
         for token in tokens.get_tokens() {
             let (line, column) = moves.moved((token.get_dst_line() as usize, token.get_dst_col() as usize));
             spans.add_token(builder, token.get_src_line(), token.get_src_col(), preamble_lines + line, column);
