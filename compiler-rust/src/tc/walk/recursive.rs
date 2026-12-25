@@ -5,6 +5,7 @@
 use super::super::decl::predefined_index;
 use super::super::expand::ExpandMode;
 use super::super::graph::{ARROW, NONE, Node, Param, TUPLE, Ty};
+use super::super::members::Run;
 use super::super::pattern::{PatKind, REST, constructor};
 use super::super::scope::{Binder, BinderKind, RECURSIVE, Resolved, ResolvedKind, WarningKind};
 use super::super::{Declined, Stop};
@@ -627,6 +628,11 @@ impl<'a> Walker<'a> {
 
     /// How many fields the type of the record literal `node` has. One expansion.
     fn record_labels(&mut self, node: ExprIdx) -> Result<u32, Stop> {
+        Ok(self.record_run(node)?.len)
+    }
+
+    /// The labels of the type of the record literal `node`. One expansion.
+    fn record_run(&mut self, node: ExprIdx) -> Result<Run, Stop> {
         let ty = self.w.rows.expr(node).ty;
         let head = self
             .annot
@@ -634,7 +640,15 @@ impl<'a> Walker<'a> {
             .expand_head(ty, ExpandMode::Safe)
             .map_err(|_clash| self.clash(node))?;
         let owner = self.annot.c.g.nodes[head.0 as usize].a;
-        Ok(self.members_of(owner).len)
+        Ok(self.members_of(owner))
+    }
+
+    /// `Datarepr.constructor_is_unboxed` (compiler/ml/datarepr.ml:136-141) of the
+    /// constructor of `node`, which has an argument: it is the only one of an
+    /// `@unboxed` type. [`Walker::is_untagged`].
+    fn constructs_unboxed(&mut self, node: ExprIdx) -> bool {
+        let (owner, _) = self.owner(self.w.rows.expr(node).resolved);
+        self.known_members(owner).len == 1 && self.is_untagged(owner)
     }
 
     /// `classify_expression` (170-196): whether the size of the value is not known.
@@ -787,18 +801,28 @@ impl<'a> Walker<'a> {
                     part(element, Context::GUARD);
                 }
             }
-            // `@unboxed` declines with its type; there the argument is the value.
+            // The argument of an unboxed constructor is the value (288-291).
             ExpressionDesc::Pexp_construct(_, arguments) => {
-                for &argument in arena.expr_list(arguments.txt) {
-                    part(argument, Context::GUARD);
+                let arguments = arena.expr_list(arguments.txt);
+                let inner = match arguments {
+                    [_] if self.constructs_unboxed(node) => Context::SAME,
+                    _ => Context::GUARD,
+                };
+                for &argument in arguments {
+                    part(argument, inner);
                 }
             }
             // A spread whose every field is written too is dropped
             // (compiler/ml/typecore.ml:3172-3177).
             ExpressionDesc::Pexp_record((fields, spread)) => {
                 let fields = arena.expr_field_list(*fields);
+                // The field of an unboxed record is the value (293-301).
+                let inner = match fields {
+                    [_] if self.record_run(node)?.unboxed => Context::SAME,
+                    _ => Context::GUARD,
+                };
                 for field in fields {
-                    part(field.expr, Context::GUARD);
+                    part(field.expr, inner);
                 }
                 if let Some(spread) = spread
                     && self.record_labels(node)? != fields.len() as u32

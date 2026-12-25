@@ -302,6 +302,8 @@ module Alias = Sub
 @unboxed type deep = Deep(nothing)
 @unboxed type maybe = Inner(option<int>) | @as(null) Null
 @unboxed type filled = Inner(array<int>) | @as(null) Null
+@unboxed type held<'a> = {held: 'a}
+@unboxed type listed<'a> = Listed(array<'a>) | Unlisted
 "#;
 
 /// For each type of [`DEP`], whether OCaml takes an abbreviation of it with
@@ -560,7 +562,8 @@ fn annotations_are_linear() {
         ("alone", 40, &own),
         ("a chain", 80, &chain),
         ("a chain the other way", 80, &backwards),
-        ("without one", 40, &plain),
+        // 2 of them the end of the unit: the type marked, and asked.
+        ("without one", 40 + 2, &plain),
     ] {
         let (small, large) = (count(&make(1_000)), count(&make(10_000)));
         println!("{what}: {small} {large}");
@@ -962,6 +965,76 @@ fn representations_have_ocamls_answers() {
     }
 }
 
+/// The argument of an unboxed constructor or record is the value, so in a
+/// `let rec` its uses are not guarded (compiler/ml/rec_check.ml:282-301).
+#[test]
+fn the_argument_of_an_unboxed_value_is_not_guarded() {
+    const KNOT: &str = "type rec t = {next: u}\n";
+    let own = [
+        (
+            "@unboxed and u = U(t)",
+            "x = U(y) and y = {next: x}",
+            Some("3:13-16"),
+        ),
+        (
+            "@unboxed and u = {t: t}",
+            "x = {t: y} and y = {next: x}",
+            Some("3:13-18"),
+        ),
+        ("and u = U(t)", "x = U(y) and y = {next: x}", None),
+        ("and u = {t: t}", "x = {t: y} and y = {next: x}", None),
+        (
+            "@unboxed and u = U(t) | N",
+            "x = U(y) and y = {next: x}",
+            None,
+        ),
+        ("@unboxed and u = U(t)", "y = {next: U(y)}", None),
+        ("@unboxed and u = {t: t}", "y = {next: {t: y}}", None),
+        (
+            "@unboxed and u = {f: int => t}",
+            "x = {f: _ => y} and y = {next: x}",
+            None,
+        ),
+    ]
+    .map(|(ty, values, at)| (format!("{KNOT}{ty}\nlet rec {values}"), at));
+    let of_dep = [
+        (
+            "Dep.around",
+            "x = Dep.Around(y) and y = {next: x}",
+            Some("2:13-25"),
+        ),
+        (
+            "Dep.held",
+            "x = {Dep.held: y} and y = {next: x}",
+            Some("2:13-25"),
+        ),
+        ("Dep.listed", "x = Dep.Listed([y]) and y = {next: x}", None),
+        ("Dep.around", "y = {next: Dep.Around(y)}", None),
+    ]
+    .map(|(ty, values, at)| {
+        (
+            format!("type rec t = {{next: {ty}<t>}}\nlet rec {values}"),
+            at,
+        )
+    });
+    let registry = with_dep();
+    for (text, at) in own.iter().chain(&of_dep) {
+        // Both checkers, and neither declines.
+        let today = taken(&registry, text);
+        match at {
+            None => assert_eq!(today, Ok(()), "{text}"),
+            Some(at) => {
+                let today = today.expect_err(text);
+                assert!(today.contains(&format!("Case.res:{at}")), "{text}: {today}");
+                assert!(
+                    today.contains("right-hand side of `let rec`"),
+                    "{text}: {today}"
+                );
+            }
+        }
+    }
+}
+
 /// Up to four types, most of them a variant with `@as`, `@tag` or `@unboxed`, or
 /// a record of one field; some around one of the others.
 fn represented_unit(seed: u64) -> String {
@@ -1138,7 +1211,9 @@ fn representations_are_linear() {
     for (what, most, make) in [
         ("cases", 40, &cases as &dyn Fn(usize) -> String),
         ("classes", 80, &classes),
-        ("untagged around untagged", 120, &untagged),
+        // 8 of them the end of the unit: two types and two constructors, each
+        // marked and asked.
+        ("untagged around untagged", 113 + 8, &untagged),
         ("unboxed around unboxed", 3_000, &around),
     ] {
         let (small, large) = (count(&make(1_000)), count(&make(10_000)));

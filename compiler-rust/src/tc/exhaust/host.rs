@@ -4,7 +4,7 @@ use super::check::{Found, Host, Literal, On, Runtime};
 use super::matrix::{Node, RowIs, Tag, Types};
 use super::print;
 use crate::parse_arena::{LocIdx, ParseArena};
-use crate::tc::decl::{MEMBER_OPTIONAL, VARIANT, predefined_index};
+use crate::tc::decl::{MEMBER_OPTIONAL, predefined_index};
 use crate::tc::expand::ExpandMode;
 use crate::tc::graph::{CONSTR, NONE, Ty};
 use crate::tc::members::Run;
@@ -65,13 +65,7 @@ impl<'w, 'a> Asked<'w, 'a> {
 
     /// The declaration of a type of another unit. O(1).
     fn foreign(&self, owner: u32) -> Option<(&Segment, u32)> {
-        let row = self.run(owner).row;
-        if row == NONE {
-            return None;
-        }
-        let row = self.walker.annot.st.foreign.rows[row as usize];
-        let unit = &self.walker.annot.scopes.units[row.unit as usize];
-        Some((&*unit.segment, row.declaration))
+        self.walker.foreign_declaration(self.run(owner))
     }
 
     /// The constructor of `owner` at `position` as it is at run time. O(1), and a
@@ -205,17 +199,7 @@ impl Host for Asked<'_, '_> {
         false
     }
     fn is_untagged(&self, owner: u32) -> bool {
-        self.run(owner).kind == VARIANT
-            && match self.foreign(owner) {
-                Some((segment, declaration)) => {
-                    let details = segment.signature.type_details[declaration as usize];
-                    segment.signature.layouts[details.representation as usize].unboxed
-                }
-                None => {
-                    let layout = self.walker.decls.layout(owner);
-                    layout.is_some_and(|layout| layout.unboxed)
-                }
-            }
+        self.walker.is_untagged(owner)
     }
     /// `pattern_literal` (compiler/ml/parmatch.ml:2275): a `bool` is one, and `()`,
     /// `list{}` and `None` are none.

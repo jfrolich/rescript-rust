@@ -15106,7 +15106,7 @@ start on it and touch `walk/mod.rs` only at their own arms.
 | structures, opens, the speed of a real unit | 10.19 | R5b-5; R5b-1 |
 | what a use asks of a value's path or primitive: the unified operators, `%raise`, `%component_identity`, `%ignore` | typecore.ml:2018-2025, 2493, 4366 | R5b-3: a byte beside the scheme, passed on in `Typed::flags` by braces, an annotation, a coercion and a local open |
 | `%makeref` with one parameter in `Rec_check` | rec_check.ml:156-162 | built |
-| what `Rec_check` makes of each construct (`Walker::check_uses`, `is_dynamic`): a construct without an arm declines in a body of `let rec` | rec_check.ml:170-376 | the slice that builds the construct. An `@unboxed` record or constructor is its argument, not a block around it |
+| what `Rec_check` makes of each construct (`Walker::check_uses`, `is_dynamic`): a construct without an arm declines in a body of `let rec` | rec_check.ml:170-376 | the slice that builds the construct. An `@unboxed` record or the only constructor of an `@unboxed` type is its argument, not a block around it: built (R6e, 10.25) |
 | a pattern that can fail in a `let` at the top of a unit is an error, a warning anywhere else | translmod.ml:534 | nothing for the checker: the lowering refuses it by the binding's `partial`, which R5c hands on |
 | `unsafe_async` | typecore.ml:2534, 2816 | R5b-6 |
 | `%identity` suppresses warning 20 | typecore.ml:2025, 4522 | listed; no program reaches it |
@@ -16457,7 +16457,11 @@ values are represented has a row in `Decls::represented`, an abstract type or an
      unboxed, so its immediacy is known before that of any unboxed type.
 190. **A match reads the layout.** `Host::runtime` gives the constructor's literal and block kind from
      the row or the segment; the decline of a foreign untagged variant goes. An `@as` integer is compared
-     as a number of 32 bits (program: `@as(3000000000)` is `-1294967296.`).
+     as a number of 32 bits (program: `@as(3000000000)` is `-1294967296.`). `Rec_check` reads it too
+     (rec_check.ml:282-301): the argument of the only constructor of an `@unboxed` type, and the field of
+     an unboxed record, are the value itself, so a use there is not guarded. Program: with
+     `type rec t = {next: u} @unboxed and u = U(t)`, `let rec x = U(y) and y = {next: x}` is refused; with a
+     second constructor in `u` it is accepted.
 191. **`@as` on a field** is `LabelRow::runtime_name`. Whether a record is an array
      (`Record_runtime.is_array`) and whether two labels are one (`check_duplicated_labels`) are asked of
      that name. Program: `{@as("a") x: int, a: int}` is refused at `a`.
@@ -16659,9 +16663,9 @@ obligation.
 
 **Open.** Each has an owner and a program that shows it.
 
-- *A match on the real, untagged JSON type.* Every body of a general form has one, and the new checker declines it as
-  `VariantRuntime`: `@spice type t = {x: int}` with plans off. The generated units use a tagged JSON type instead. R6g, right
-  after R6e step 4: the 20,000 again, with new seeds and the library as it is.
+- *A match on the real, untagged JSON type.* Every body of a general form has one: `@spice type t = {x: int}` with plans
+  off. The new checker reads such a match since R6e step 4, but the generated units still use a tagged JSON type instead.
+  R6g: the 20,000 again, with new seeds and the library as it is.
 - *`@warning("-32")` on the bindings of the general form.* The new checker declines a `let` with one as
   `WarningAttribute`, so a unit with one item without a plan declines whole: `@spice type t<'a> = {v: 'a}`. The generated
   units have it taken off. R6g, after R5b-5 part 2.

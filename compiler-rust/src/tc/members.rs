@@ -17,7 +17,7 @@ use super::scope::{
     Binder, BinderKind, Candidates, Found, Key, Namespace, OPEN_OVERRIDE, ResolvedKind, TableId,
     UNIT_MASK, WarningKind,
 };
-use super::segment::{DECL_PRIVATE, DECL_UNBOXED, DeclarationKind, EXTENSION_PAYLOAD};
+use super::segment::{DECL_PRIVATE, DECL_UNBOXED, DeclarationKind, EXTENSION_PAYLOAD, Segment};
 use super::template::RELATIVE;
 use super::walk::typetexp::{Annot, AnnotState};
 use super::walk::{ErrorKind, Walker};
@@ -456,6 +456,34 @@ impl<'a> Walker<'a> {
     /// [`Decls::member_at`].
     pub fn member(&mut self, owner: u32, position: u32) -> Result<u32, Stop> {
         self.decls.member_at(&mut self.annot, owner, position)
+    }
+
+    /// The declaration of the type `run` is of, when that is of another unit. O(1).
+    pub fn foreign_declaration(&self, run: Run) -> Option<(&Segment, u32)> {
+        if run.row == NONE {
+            return None;
+        }
+        let row = self.annot.st.foreign.rows[run.row as usize];
+        let unit = &self.annot.scopes.units[row.unit as usize];
+        Some((&*unit.segment, row.declaration))
+    }
+
+    /// Whether a type is a variant declared `@unboxed`, whose members are known.
+    /// O(1); of this unit [`Decls::layout`].
+    pub fn is_untagged(&self, owner: u32) -> bool {
+        let run = self.known_members(owner);
+        run.kind == VARIANT
+            && match self.foreign_declaration(run) {
+                Some((segment, declaration)) => {
+                    // `TypeDecl::flags` tells it of a type that is no variant only.
+                    let details = segment.signature.type_details[declaration as usize];
+                    segment.signature.layouts[details.representation as usize].unboxed
+                }
+                None => {
+                    let layout = self.decls.layout(owner);
+                    layout.is_some_and(|layout| layout.unboxed)
+                }
+            }
     }
 
     /// The type a member belongs to, and its position there. O(1).
