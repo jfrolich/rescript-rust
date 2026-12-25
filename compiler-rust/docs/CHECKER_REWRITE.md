@@ -15956,9 +15956,9 @@ Decisions:
     signature and none when it came by a lookup. The locations of rows are in no
     canonical text and are not compared.
 
-`IntrinsicExternal` and `ValueDeclaration` are no reasons any more. Of
-the units in both baselines 47 are checked to the end instead of 18 (runtime 16
-of 158, `tests/tests` 31 of 905); no unit that was checked declines, and under
+`IntrinsicExternal` and `ValueDeclaration` are no reasons any more. With the
+values of other units 74 units are checked to the end (runtime 17 of 158,
+`tests/tests` 57 of 925); no unit that was checked declines, and under
 `both` both corpora build without a difference. Of 5,000 generated units with
 values 734 are published, of 3,000 with records, patterns and `switch` 857, each with
 today's text.

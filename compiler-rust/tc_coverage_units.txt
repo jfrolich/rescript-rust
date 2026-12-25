@@ -36,6 +36,7 @@ runtime FfiExternal packages/@rescript/runtime/Primitive_string_extern.res
 runtime Module packages/@rescript/runtime/RescriptTools.res
 runtime VariantRuntime packages/@rescript/runtime/RescriptTools_Docgen.res
 runtime VariantRuntime packages/@rescript/runtime/RescriptTools_Docgen.resi
+runtime Checked packages/@rescript/runtime/RescriptTools_ExtractCodeBlocks.res
 runtime Include packages/@rescript/runtime/Stdlib.res
 runtime FfiExternal packages/@rescript/runtime/Stdlib_Array.res
 runtime FfiExternal packages/@rescript/runtime/Stdlib_Array.resi
@@ -120,6 +121,7 @@ runtime FfiExternal packages/@rescript/runtime/Stdlib_Object.res
 runtime Reexport packages/@rescript/runtime/Stdlib_Option.res
 runtime Reexport packages/@rescript/runtime/Stdlib_Option.resi
 runtime FfiExternal packages/@rescript/runtime/Stdlib_Ordering.res
+runtime Exhaustiveness packages/@rescript/runtime/Stdlib_Pair.res
 runtime FfiExternal packages/@rescript/runtime/Stdlib_Promise.res
 runtime FfiExternal packages/@rescript/runtime/Stdlib_Promise.resi
 runtime RuntimeAnnotation packages/@rescript/runtime/Stdlib_RegExp.res
@@ -209,6 +211,7 @@ tests/tests Interface tests/tests/src/abstract_type.res
 tests/tests Checked tests/tests/src/abstract_type.resi
 tests/tests Checked tests/tests/src/acyc/a0_a1.res
 tests/tests Interface tests/tests/src/acyc/a1_a2.res
+tests/tests Checked tests/tests/src/acyc/a1_a2.resi
 tests/tests Checked tests/tests/src/acyc/a2_a3.res
 tests/tests Include tests/tests/src/acyc/a3_a4.res
 tests/tests Include tests/tests/src/acyc/a4_a5.res
@@ -230,6 +233,10 @@ tests/tests Checked tests/tests/src/alias_test.resi
 tests/tests Unboxed tests/tests/src/and_or_simplify.res
 tests/tests Expression tests/tests/src/and_or_tailcall_test.res
 tests/tests Open tests/tests/src/angle_operators_test.res
+tests/tests ModuleType tests/tests/src/application_alias.res
+tests/tests ModuleType tests/tests/src/application_alias_same_place.res
+tests/tests Module tests/tests/src/application_alias_second.res
+tests/tests Open tests/tests/src/application_alias_test.res
 tests/tests Open tests/tests/src/argument_evaluation_order_test.res
 tests/tests Open tests/tests/src/ari_regress_test.res
 tests/tests Checked tests/tests/src/ari_regress_test.resi
@@ -292,6 +299,9 @@ tests/tests Module tests/tests/src/coercion_module_alias_test.res
 tests/tests Expression tests/tests/src/compare_test.res
 tests/tests Exhaustiveness tests/tests/src/complete_parmatch_test.res
 tests/tests Loop tests/tests/src/complex_while_loop.res
+tests/tests Module tests/tests/src/component_twin_left.res
+tests/tests Module tests/tests/src/component_twin_right.res
+tests/tests Open tests/tests/src/component_twin_test.res
 tests/tests Open tests/tests/src/condition_compilation_test.res
 tests/tests Try tests/tests/src/conditional/cond_a.res
 tests/tests Module tests/tests/src/conditional/cond_a_B.res
@@ -301,10 +311,12 @@ tests/tests Checked tests/tests/src/conditional/cond_b.res
 tests/tests Include tests/tests/src/config1_test.res
 tests/tests FfiExternal tests/tests/src/console_log_test.res
 tests/tests Open tests/tests/src/const_block_test.res
+tests/tests Checked tests/tests/src/const_block_test.resi
 tests/tests Checked tests/tests/src/const_defs.res
-tests/tests CalleeRule tests/tests/src/const_defs_test.res
+tests/tests Exception tests/tests/src/const_defs_test.res
 tests/tests CalleeRule tests/tests/src/const_test.res
 tests/tests VariantRuntime tests/tests/src/constant_constructor_equality.res
+tests/tests Expression tests/tests/src/constant_switch_break.res
 tests/tests CalleeRule tests/tests/src/constructor_arguments.res
 tests/tests Open tests/tests/src/constructor_payload_compatibility_test.res
 tests/tests CalleeRule tests/tests/src/cont_int_fold_test.res
@@ -389,10 +401,12 @@ tests/tests Module tests/tests/src/field_alias_scope_types.res
 tests/tests Module tests/tests/src/field_flattening_opt.res
 tests/tests WarningAttribute tests/tests/src/file_config_debug.res
 tests/tests Interface tests/tests/src/file_config_jsx_interface.res
+tests/tests Checked tests/tests/src/file_config_jsx_interface.resi
 tests/tests Try tests/tests/src/file_config_later_ignored.res
 tests/tests WarningAttribute tests/tests/src/file_config_nested_ignored.res
 tests/tests Checked tests/tests/src/file_config_open.res
 tests/tests Interface tests/tests/src/file_config_open_interface.res
+tests/tests Checked tests/tests/src/file_config_open_interface.resi
 tests/tests CalleeRule tests/tests/src/file_config_output_flags.res
 tests/tests Expression tests/tests/src/file_config_partial_flags.res
 tests/tests PrivateRow tests/tests/src/fixed_private_row_test.res
@@ -672,10 +686,17 @@ tests/tests FfiExternal tests/tests/src/module_as_function.res
 tests/tests Module tests/tests/src/module_await_noop.res
 tests/tests ModuleType tests/tests/src/module_missing_conversion.res
 tests/tests Open tests/tests/src/module_parameter_test.res
+tests/tests Module tests/tests/src/module_shared_signature.res
 tests/tests Module tests/tests/src/module_sibling_alias.res
 tests/tests Module tests/tests/src/module_sibling_alias_use.res
 tests/tests Open tests/tests/src/module_splice_test.res
 tests/tests Open tests/tests/src/module_test.res
+tests/tests Module tests/tests/src/module_type_name_alias.res
+tests/tests Open tests/tests/src/module_type_name_alias_test.res
+tests/tests Module tests/tests/src/module_type_of_alias.res
+tests/tests Open tests/tests/src/module_type_of_alias_test.res
+tests/tests ModuleType tests/tests/src/module_type_of_constrained.res
+tests/tests Open tests/tests/src/module_type_of_constrained_test.res
 tests/tests ModuleType tests/tests/src/module_type_of_nested_test.res
 tests/tests Module tests/tests/src/module_type_of_nested_types.res
 tests/tests Expression tests/tests/src/more_poly_variant_test.res
@@ -732,7 +753,7 @@ tests/tests Labels tests/tests/src/option_optimisation.res
 tests/tests PolyVariantType tests/tests/src/option_polyvar_presence_test.res
 tests/tests Open tests/tests/src/option_recursive_unboxed_test.res
 tests/tests Open tests/tests/src/option_repr_test.res
-tests/tests ForeignValue tests/tests/src/option_strict_equality.res
+tests/tests Exhaustiveness tests/tests/src/option_strict_equality.res
 tests/tests Open tests/tests/src/option_untagged_undefined_test.res
 tests/tests VariantExpression tests/tests/src/option_wrapping_test.res
 tests/tests Open tests/tests/src/optional_external_arg_none_test.res
@@ -837,6 +858,9 @@ tests/tests Include tests/tests/src/same_name_export_include.res
 tests/tests Module tests/tests/src/same_name_export_lib.res
 tests/tests Module tests/tests/src/same_name_export_ref.res
 tests/tests Open tests/tests/src/same_name_export_test.res
+tests/tests Module tests/tests/src/same_shape_left.res
+tests/tests Module tests/tests/src/same_shape_right.res
+tests/tests Open tests/tests/src/same_shape_test.res
 tests/tests FfiExternal tests/tests/src/scope_default_import.res
 tests/tests Open tests/tests/src/semantic_string_constant_test.res
 tests/tests FfiExternal tests/tests/src/set_annotation.res
@@ -921,6 +945,7 @@ tests/tests Checked tests/tests/src/test_dup_param.res
 tests/tests Exception tests/tests/src/test_exception.res
 tests/tests Module tests/tests/src/test_exception_escape.res
 tests/tests CalleeRule tests/tests/src/test_export2.res
+tests/tests FfiExternal tests/tests/src/test_external.res
 tests/tests FfiExternal tests/tests/src/test_external_unit.res
 tests/tests FfiExternal tests/tests/src/test_ffi.res
 tests/tests Expression tests/tests/src/test_fib.res
@@ -976,6 +1001,7 @@ tests/tests Unboxed tests/tests/src/test_unknown.res
 tests/tests Interface tests/tests/src/test_unsafe_obj_ffi.res
 tests/tests ObjectType tests/tests/src/test_unsafe_obj_ffi.resi
 tests/tests Interface tests/tests/src/test_unsafe_obj_ffi_ppx.res
+tests/tests ObjectType tests/tests/src/test_unsafe_obj_ffi_ppx.resi
 tests/tests Checked tests/tests/src/test_utils.res
 tests/tests Loop tests/tests/src/test_while_closure.res
 tests/tests Expression tests/tests/src/test_while_side_effect.res
