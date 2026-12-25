@@ -10,6 +10,7 @@ pub(crate) mod builder_jsx;
 pub(crate) mod builder_program;
 pub(crate) mod builder_seal;
 pub(crate) mod builder_shape;
+mod entry;
 mod literal;
 mod naming;
 pub(crate) use naming::{FreeLists, NameStats, Printed, Subject, Tables, compare_with_pass};
