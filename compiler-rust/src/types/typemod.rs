@@ -1593,32 +1593,6 @@ pub(crate) fn rewrite_type_paths_in_place(
     }
 }
 
-/// Give every item of `sig` its own identifier as the path it has, as
-/// `Env.add_signature` binds it (compiler/ml/typemod.ml:1672-1685); the path
-/// an item came with is one of the module it was taken from. In the modules of
-/// `sig` too. One step an item, no recursion in the module depth.
-fn name_items_by_identifier(sig: &mut crate::types::decl::Signature) {
-    use crate::types::decl::{ModuleType as DeclMty, SignatureItem as SigItem};
-    let mut signatures = vec![sig];
-    while let Some(sig) = signatures.pop() {
-        for item in sig {
-            match item {
-                SigItem::SigValue(_, value) => value.val_path = None,
-                SigItem::SigType(id, decl, _) => {
-                    std::sync::Arc::make_mut(decl).type_path = Some(Path::pident(*id));
-                }
-                SigItem::SigModule(id, module, _) => {
-                    module.md_path = Some(Path::pident(*id));
-                    if let DeclMty::MtySignature(nested) = &mut module.md_type {
-                        signatures.push(crate::types::decl::signature_mut(nested));
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
 fn rewrite_module_path_prefix(path: &Path, old_param: &Ident, new_prefix: &Path) -> Path {
     match path.view() {
         PathView::Pident(id) if id.same(old_param) => *new_prefix,
@@ -19292,14 +19266,11 @@ fn type_structure_item<'a>(
             // the other paths as they are; the environment and the
             // structure's signature take the result (typemod.ml:1664-1685).
             let include_sig = final_include_sig.map(|sig_items| {
-                let mut sig =
-                    crate::cmi::persistent_env::freshened_signature_bound_idents_from_kind(
-                        "typemod_include_stored_sig",
-                        &sig_items,
-                        tctx.type_ctx,
-                    );
-                name_items_by_identifier(&mut sig);
-                sig
+                crate::cmi::persistent_env::freshened_signature_bound_idents_from_kind(
+                    "typemod_include_stored_sig",
+                    &sig_items,
+                    tctx.type_ctx,
+                )
             });
             let mut new_env = env.clone();
             if let Some(sig_items) = &include_sig {
