@@ -791,12 +791,16 @@ pub(crate) fn path_root_is_persistent(path: &Path) -> bool {
     }
 }
 
+/// `is_contractive` (ctype.ml:1371): a predefined type, none of which has a
+/// manifest, or a datatype.
 fn is_contractive(ctx: &TypeContext, env: &Env, path: &Path) -> bool {
     lookup_type_decl_for_path(ctx, env, path).is_some_and(|decl| {
         matches!(
             decl.type_kind,
-            super::decl::TypeKind::TypeRecord(..) | super::decl::TypeKind::TypeVariant(..)
-        ) || (is_predef_type_name(path.head_name()) && decl.type_manifest.is_none())
+            super::decl::TypeKind::TypeRecord(..)
+                | super::decl::TypeKind::TypeVariant(..)
+                | super::decl::TypeKind::TypeOpen
+        ) || matches!(path.view(), PathView::Pident(id) if super::predef::is_predef_type_ident(id))
     })
 }
 
@@ -3218,42 +3222,6 @@ fn update_level_children(
         update_level_pass(ctx, env, level, expand, child)?;
     }
     Ok(())
-}
-
-// ============================================================================
-// Predef Type Names
-// ============================================================================
-
-/// Check if a type name is a predef (builtin) type.
-/// Predef types may appear under different paths (e.g., `ref` vs `Pervasives.ref`)
-/// but should be treated as the same type during unification.
-fn is_predef_type_name(name: &str) -> bool {
-    matches!(
-        name,
-        "int"
-            | "char"
-            | "float"
-            | "bool"
-            | "unit"
-            | "exn"
-            | "array"
-            | "list"
-            | "option"
-            | "nativeint"
-            | "int32"
-            | "int64"
-            | "lazy_t"
-            | "bytes"
-            | "string"
-            | "ref"
-            | "result"
-            | "dict"
-            | "promise"
-            | "unknown"
-            | "bigint"
-            | "symbol"
-            | "regexp"
-    )
 }
 
 // ============================================================================
@@ -15571,7 +15539,7 @@ pub fn extract_option_type(ctx: &TypeContext, ty: TypeExprRef) -> Option<TypeExp
     let desc = ctx.borrow_desc(ty);
     match &*desc {
         TypeDesc::Tconstr { path, args, .. } => {
-            if path.head_name() == "option" && args.len() == 1 {
+            if super::predef::is_option_path(path) && args.len() == 1 {
                 Some(ctx.type_list_at(args, 0))
             } else {
                 None

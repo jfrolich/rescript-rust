@@ -30302,6 +30302,33 @@ does not come to the dict pattern, both give the example:
   with. The new checker reports a type clash at the argument
   (`the_errors_of_a_call_have_ocamls_place`). Today's accepts the program.
 
+- **N-2, no assertion but an accident; both checkers accept.** An operator
+  whose left operand is a variable that the right operand gives a type:
+
+  ```rescript
+  let f = (g, x) => x + g(x +. 2.0)
+  let h = (g, x) => {
+    let _ = x +. 1.0
+    x + g(x +. 2.0)
+  }
+  ```
+
+  OCaml refuses both at `x`, and accepts `g(x +. 2.0) + x`, and `h` with
+  `g(2.0)`. `translate_unified_ops` (typecore.ml:4405-4407) keeps the node of the
+  left operand's type while it types the right one. When that links the node to
+  another, the kept one is no `float`, the operator falls back to `int`, and
+  `x` clashes. The new checker looks at both types after both operands
+  are typed: `float`. The same with `string`, `bigint` and the other
+  operators. When the right operand makes the variable an abbreviation of a base
+  type, today's checker refuses as OCaml does and the new one accepts. What
+  OCaml accepts has the same type in the new checker: the left operand's type
+  only becomes known, never another one.
+- **N-3, warnings once.** OCaml and today's checker type an operand again to give
+  it the other one's type, so what is warned of in it is warned of twice, and
+  2^n times below `n` operators nested to the right. The new checker types it once
+  and warns once. `1 + (1 + (1 + switch x { | Some(_) => 1 }))` gives warning 8
+  eight times in OCaml.
+
 ## O — a match the compiler takes for complete
 
 The check for missing cases gives up after 1,000 questions and then answers that

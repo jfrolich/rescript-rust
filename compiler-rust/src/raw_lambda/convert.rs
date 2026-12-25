@@ -38,6 +38,7 @@ use crate::raw_lambda::typeopt::{
     type_cannot_contain_undefined,
 };
 use crate::types::path::PathView;
+use crate::types::predef::BaseType;
 use crate::types::SignatureItem;
 use crate::types::asttypes::MutableFlag as TypeMutableFlag;
 use crate::types::context::TypeContext;
@@ -1252,7 +1253,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                 rb.prim(Primitive::PcreateExtension(name), &[], self.lam_loc(loc))
             }
             crate::types::typedtree::ExtensionConstructorKind::Text_rebind(path, _) => {
-                self.translate_extension_path_raw(env, path, SrcLoc::from(loc))
+                self.translate_extension_path_raw(env, path)
             }
         }
     }
@@ -1346,20 +1347,20 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         }
     }
 
-    fn is_base_type(&self, ty: TypeExprRef, name: &str) -> bool {
-        self.is_base_type_with_env(ty, name, self.env)
+    fn is_base_type(&self, ty: TypeExprRef, base: BaseType) -> bool {
+        self.is_base_type_with_env(ty, base, self.env)
     }
 
     fn is_base_type_with_env(
         &self,
         ty: TypeExprRef,
-        name: &str,
+        base: BaseType,
         env: &crate::types::env::Env,
     ) -> bool {
         // OCaml primitive specialization goes through `Typeopt.is_base_type`
         // (compiler/ml/translcore.ml:407-415), whose `scrape` uses
         // `Ctype.expand_head_opt` (compiler/ml/typeopt.ml:19-31,99-101).
-        typeopt_is_base_type(self.type_ctx, env, ty, name)
+        typeopt_is_base_type(self.type_ctx, env, ty, base)
     }
 
     fn is_immediate_type_with_env(&self, ty: TypeExprRef, env: &crate::types::env::Env) -> bool {
@@ -1463,27 +1464,6 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         }
     }
 
-    fn value_path_loc_constant(&self, path: &crate::types::Path, loc: SrcLoc) -> Option<RawLambda> {
-        let crate::types::path::PathView::Pdot(prefix, name, _) = path.view() else {
-            return None;
-        };
-        let crate::types::path::PathView::Pident(id) = prefix.view() else {
-            return None;
-        };
-        if id.name() != "Pervasives" {
-            return None;
-        }
-        let kind = match name.as_str() {
-            "__FILE__" => RawLocKind::File,
-            "__LINE__" => RawLocKind::Line,
-            "__MODULE__" => RawLocKind::Module,
-            "__LOC__" => RawLocKind::Loc,
-            "__POS__" => RawLocKind::Pos,
-            _ => return None,
-        };
-        Some(self.raw_loc_constant(kind, loc))
-    }
-
     fn failure_payload(&self, loc: LocIdx) -> Constant {
         self.arena.require_locations();
         let loc = self.loc(loc);
@@ -1537,17 +1517,17 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                       float_prim: Option<Primitive>,
                       bigint_prim: Option<Primitive>,
                       string_prim: Option<Primitive>| {
-            if self.is_base_type_with_env(lhs_type, "int", env)
+            if self.is_base_type_with_env(lhs_type, BaseType::Int, env)
                 || self.is_immediate_type_with_env(lhs_type, env)
             {
                 int_prim
-            } else if self.is_base_type_with_env(lhs_type, "float", env) {
+            } else if self.is_base_type_with_env(lhs_type, BaseType::Float, env) {
                 float_prim.unwrap_or(int_prim)
-            } else if self.is_base_type_with_env(lhs_type, "bigint", env) {
+            } else if self.is_base_type_with_env(lhs_type, BaseType::Bigint, env) {
                 bigint_prim.unwrap_or(int_prim)
-            } else if self.is_base_type_with_env(lhs_type, "string", env) {
+            } else if self.is_base_type_with_env(lhs_type, BaseType::String, env) {
                 string_prim.unwrap_or(int_prim)
-            } else if self.is_base_type_with_env(lhs_type, "bool", env) {
+            } else if self.is_base_type_with_env(lhs_type, BaseType::Bool, env) {
                 bool_prim.unwrap_or(int_prim)
             } else {
                 int_prim
@@ -1720,15 +1700,17 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         ty: TypeExprRef,
         env: &crate::types::env::Env,
     ) -> Primitive {
-        if self.is_base_type_with_env(ty, "int", env) || self.is_immediate_type_with_env(ty, env) {
+        if self.is_base_type_with_env(ty, BaseType::Int, env)
+            || self.is_immediate_type_with_env(ty, env)
+        {
             table.intcomp
-        } else if self.is_base_type_with_env(ty, "float", env) {
+        } else if self.is_base_type_with_env(ty, BaseType::Float, env) {
             table.floatcomp
-        } else if self.is_base_type_with_env(ty, "string", env) {
+        } else if self.is_base_type_with_env(ty, BaseType::String, env) {
             table.stringcomp
-        } else if self.is_base_type_with_env(ty, "bigint", env) {
+        } else if self.is_base_type_with_env(ty, BaseType::Bigint, env) {
             table.bigintcomp
-        } else if self.is_base_type_with_env(ty, "bool", env) {
+        } else if self.is_base_type_with_env(ty, BaseType::Bool, env) {
             table.boolcomp
         } else {
             table.objcomp
@@ -1963,7 +1945,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
 
         if args.count == 2 {
             if let Some(table) = Self::comparison_specialization(&prim_name) {
-                if self.is_base_type_with_env(first_type, "bool", env) {
+                if self.is_base_type_with_env(first_type, BaseType::Bool, env) {
                     return Some(table.boolcomp);
                 }
                 if table.simplify_constant_constructor && constant_constructor() {
@@ -2020,7 +2002,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                 _ => val_type,
             }
         };
-        self.is_base_type_with_env(result_type, "unit", env)
+        self.is_base_type_with_env(result_type, BaseType::Unit, env)
     }
 
     /// `Translcore.external_result_wrap`.
@@ -2573,7 +2555,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
             }
             crate::types::ConstructorKind::Extension(ref path) => {
                 let mut args_lam = Vec::with_capacity(args.len() + 1);
-                args_lam.push(self.translate_extension_path_raw(env, path, loc));
+                args_lam.push(self.translate_extension_path_raw(env, path));
                 args_lam.extend(args.iter().map(|arg| self.convert_expr_raw(arg)));
                 rb.prim(
                     Primitive::Pmakeblock(TagInfo::Extension, Mutable::Immutable),
@@ -2603,7 +2585,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         } else {
             (ParserMutableFlag::Immutable, Mutable::Immutable)
         };
-        let slot = self.translate_extension_path_raw(env, path, loc);
+        let slot = self.translate_extension_path_raw(env, path);
         self.b.prim(
             Primitive::Pmakeblock(TagInfo::RecordExt { fields: Vec::new(), mutable_flag }, mutable),
             &[slot],
@@ -2903,7 +2885,7 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                         unreachable!("the label of an extension record belongs to its constructor")
                     };
                     let mut args = Vec::with_capacity(elems.len() + 1);
-                    args.push(self.translate_extension_path_raw(env, &path, loc));
+                    args.push(self.translate_extension_path_raw(env, &path));
                     args.extend(elems);
                     rb.prim(
                         Primitive::Pmakeblock(
@@ -3464,14 +3446,8 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         self.translate_normal_path_raw_in_env(env, &normalized)
     }
 
-    fn translate_value_path_raw(&mut self, path: &crate::types::Path, loc: SrcLoc) -> RawLambda {
-        if let Some(lam) = self.value_path_loc_constant(path, loc) {
-            return lam;
-        }
+    fn translate_value_path_raw(&mut self, path: &crate::types::Path) -> RawLambda {
         let normalized = self.normalize_value_path_in_env(self.env, path);
-        if let Some(lam) = self.value_path_loc_constant(&normalized, loc) {
-            return lam;
-        }
         self.translate_normal_path_raw_in_env(self.env, &normalized)
     }
 
@@ -3479,15 +3455,8 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         &mut self,
         env: &crate::types::env::Env,
         path: &crate::types::Path,
-        loc: SrcLoc,
     ) -> RawLambda {
-        if let Some(lam) = self.value_path_loc_constant(path, loc) {
-            return lam;
-        }
         let normalized = self.normalize_value_path_in_env(env, path);
-        if let Some(lam) = self.value_path_loc_constant(&normalized, loc) {
-            return lam;
-        }
         self.translate_normal_path_raw_in_env(env, &normalized)
     }
 
@@ -3501,11 +3470,10 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         &mut self,
         env: EnvRef,
         path: &crate::types::Path,
-        loc: SrcLoc,
     ) -> RawLambda {
         match self.type_ctx.get_typed_env(env) {
-            Some(env) => self.translate_value_path_raw_in_env(env.as_ref(), path, loc),
-            None => self.translate_value_path_raw(path, loc),
+            Some(env) => self.translate_value_path_raw_in_env(env.as_ref(), path),
+            None => self.translate_value_path_raw(path),
         }
     }
 
@@ -4986,13 +4954,9 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
                 }
                 ValueKind::ValReg => {
                     if let Some(env) = self.env_for_expr(expr) {
-                        self.translate_value_path_raw_in_env(
-                            env.as_ref(),
-                            path,
-                            SrcLoc::from(expr.exp_loc),
-                        )
+                        self.translate_value_path_raw_in_env(env.as_ref(), path)
                     } else {
-                        self.translate_value_path_raw(path, SrcLoc::from(expr.exp_loc))
+                        self.translate_value_path_raw(path)
                     }
                 }
             },
@@ -5764,8 +5728,8 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
         // tuple right to left: `is_base_type body.exp_env body.exp_type
         // Predef.path_unit` runs before the body is translated.
         let return_unit = match self.env_for_expr(body) {
-            Some(env) => self.is_base_type_with_env(body.exp_type, "unit", &env),
-            None => self.is_base_type(body.exp_type, "unit"),
+            Some(env) => self.is_base_type_with_env(body.exp_type, BaseType::Unit, &env),
+            None => self.is_base_type(body.exp_type, BaseType::Unit),
         };
         let mut lambda_body = self.convert_expr_raw(body);
         for param in params.iter().rev() {
@@ -5812,7 +5776,8 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
 
     /// The `one_unit_arg` test of `Texp_function` (translcore.ml:1015-1022):
     /// the expanded function type takes one unlabelled argument whose
-    /// expanded type is a `Pident` named `unit`.
+    /// expanded type is a `Pident` named `unit`: by name in OCaml too
+    /// (translcore.ml:1211).
     fn function_takes_one_unit_arg(&self, function: &Expression) -> bool {
         use crate::types::type_expr::TypeDesc;
         let env = self.env_for_expr(function);
@@ -7234,7 +7199,6 @@ mod tests {
         let lowered = converter.translate_value_path_raw_in_env(
             &env,
             &crate::types::Path::pdot(crate::types::Path::pident(local_l), "length"),
-            SrcLoc::from(Location::none()),
         );
 
         let Lambda::Lprim(info) = rb.get().export(lowered) else {
@@ -7312,7 +7276,6 @@ mod tests {
                     crate::types::Path::pdot(crate::types::Path::pident(pkg), "List"),
                     "length",
                 ),
-                SrcLoc::from(Location::none()),
             );
 
             let Lambda::Lprim(info) = rb.get().export(lowered) else {
@@ -7425,7 +7388,7 @@ mod tests {
         let rb = RawArena::new();
         let mut converter = RawLambdaConverter::new(&arena, &typed_arena, &ctx, &env, &rb);
         let lowered =
-            converter.translate_value_path_raw_in_env(&env, &path, SrcLoc::from(Location::none()));
+            converter.translate_value_path_raw_in_env(&env, &path);
 
         let Lambda::Lprim(make_info) = rb.get().export(lowered) else {
             panic!("expected value path to lower to make field access");
@@ -7532,7 +7495,6 @@ mod tests {
                 "f1",
                 0,
             ),
-            SrcLoc::from(Location::none()),
         );
 
         let Lambda::Lprim(info) = rb.get().export(lowered) else {
