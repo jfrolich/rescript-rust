@@ -159,10 +159,10 @@ optional_payload!(StrId);
 optional_payload!(VarId);
 impl Operand<'_> for FieldPos {
     fn encode(self, _lists: &mut Lists) -> u32 {
-        self.get().unwrap_or(i32::MIN) as u32
+        self.bits()
     }
     fn decode(raw: u32, _lists: &Lists) -> Self {
-        Self::new((raw != i32::MIN as u32).then_some(raw as i32))
+        Self::from_bits(raw)
     }
 }
 impl<'a> Operand<'a> for &'a [NodeId] {
