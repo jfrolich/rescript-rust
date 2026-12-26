@@ -153,14 +153,12 @@ fn an_open_reads_the_module_it_resolved_to() {
         (&["K", "Mid.K"], &["K", "Mid.K"]),
     ] {
         build.open(opens);
-        let compiled = compile_source_in_process(
-            "let x = 1",
-            "User.res",
+        let compiled = crate::driver::typecheck_interface_source_in_process(
+            "let x: int",
+            "User.resi",
             "User",
             &build.options,
             &build.registry,
-            false,
-            None,
         )
         .unwrap();
         let read: Vec<String> = (compiled.unit_reads.iter())

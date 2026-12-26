@@ -1,4 +1,4 @@
 @@config({flags: ["-open", "Mid", "-open", "Z"]})
 
-let x = Low.M.f(~a=1, ~b=2)
-let y = ignore(x)
+// `Low` is read by another item only: the open itself must read `Low.M`.
+let x = ignore(Low.other)

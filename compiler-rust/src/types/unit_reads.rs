@@ -10,7 +10,6 @@ use super::tast_iterator::{self as ti, TastIterator};
 use super::type_expr::{SHARED_REF_BITS, SHARED_REF_TAG, STORE_REF_TAG, TypeDesc, TypeExprRef};
 use super::typedtree::*;
 use crate::cmi::item_deps::{Kind, ModuleUse, UnitRead, read_of_path};
-use crate::name::Name;
 use crate::types::path::Path;
 
 /// Visited type nodes: one bitset per reference space (local arena,
