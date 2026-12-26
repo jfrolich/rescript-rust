@@ -16670,7 +16670,7 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
 (expansion, layouts, `value_shape`) and where a module path leads.
 
 164. **One environment for all nodes of a unit.** Scopes are over: a path holds an identifier
-    or a unit, never a name to look up. So it is the initial environment, plus the types of
+    or a unit, never a name to look up. So it is the initial environment without the opens (179), plus the types of
     the unit, each under its identifier. `exp_env` is the same `EnvRef` everywhere.
     From R5b-5 on the modules of the unit go in too.
 165. **The units asked.** `loaded_units` decides what an incremental build
@@ -16697,8 +16697,7 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
     Built: `bridge/rows/expressions.rs` and `patterns.rs`, over the tables of `builder.rs`.
     Every node gets its type, since the item reads are made of all of them (165). Patterns come
     from the walk's pool, which has the splits and the implicit `Some`, by the root of each
-    parse node. A value of another unit has the path and the description that the lookup of its
-    written name finds in the environment of 164. The variable `<l>Opt` of a parameter with a
+    parse node. A value of another unit has the path the checker resolved (179). The variable `<l>Opt` of a parameter with a
     default gets its number after every binder of the unit, where today's gets it between them.
 167. **Identifiers.** An exported item has the identifier of the publication, so that types,
     signature and tree name one thing. The number is that of the binding: stamps rise in the
@@ -16765,6 +16764,16 @@ source map. The output is today's.
     `Annot::find_type` left the type index (`CoreTypeRow::type_index`): no second lookup, so a name that an
     open or a later declaration has too is the one it was there. 1 step a node, only when GenType asks; the
     lowering keeps a placeholder. A form without a tree (`forms::written`) has kept the unit on the old road before.
+
+179. **The tree's environment has no opens.** `Pervasives`, `Stdlib` and the opens of the command line were
+    opened for each unit, only to look the values of other units up by name once more. The walk has resolved
+    them: an identifier's row names its row of `ForeignTypes::values`, and `Publisher::value_components` makes the
+    path from that. A value found through an alias keeps the path as spelled, `Mid.K.one` and not `Low.one`,
+    since the item reads record what is spelled. The positions are those of env.ml:1335-1395: an alias has a
+    place of its own, and a module found behind one has none (`NOPOS`). 1 step a component, once a row of
+    values; no row grew. A form that needs a lookup by name has no tree until it has a path, so its unit
+    takes the old road; no open stays for a rare case.
+    Tests: `a_value_of_another_unit_has_the_path_it_is_found_by`, `an_external_of_another_unit_compiles_as_todays`.
 
 **Order of building.** A: the fork, units with types and externals and interfaces
 first, since they need no tree, then the core of R5b-1. B: JavaScript of both corpora.
