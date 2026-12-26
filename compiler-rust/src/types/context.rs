@@ -3071,7 +3071,7 @@ impl TypeContext {
     ///   arm of a type copy whose binder list is not empty (`moregen` fails at a
     ///   pair of universal variables, compiler/ml/ctype.ml:3048);
     /// - an open row whose end may name a functor's parameter that is gone
-    ///   ([`Self::note_row_of_removed_parameter`]).
+    ///   (`note_row_of_removed_parameter`).
     ///
     /// One store; called only on those branches.
     pub fn note_unit_may_not_include_itself(&self) {
