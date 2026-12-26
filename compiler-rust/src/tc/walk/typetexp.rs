@@ -557,7 +557,7 @@ impl Annot<'_> {
     /// Cost: 3 steps for one component, one in each of the three calls, plus
     /// the open layers. For n components n steps for the walk, n - 1 for the
     /// uses of the modules, one search each in a table of m members (log m),
-    /// 1 step an alias, and `ForeignTypes::module_spelling`. For a type of another unit `ForeignTypes::enter`: 1
+    /// 1 step an alias, and `ForeignTypes::module_instance`. For a type of another unit `ForeignTypes::enter`: 1
     /// step when this unit has it. (R5a-1, R5a-2b)
     pub fn find_type(&mut self, lid: &Longident, loc: u32) -> Result<(u32, u32), Stop> {
         let last = Key::new(self.component(lid)?, Namespace::Type);
@@ -599,9 +599,9 @@ impl Annot<'_> {
                     let AnnotState {
                         foreign, modules, ..
                     } = &mut *self.st;
-                    let spelling =
-                        foreign.module_spelling(self.scopes, self.units, modules, found.layer);
-                    if spelling != NONE {
+                    let instance =
+                        foreign.module_instance(self.scopes, self.units, modules, found.layer);
+                    if instance != NONE {
                         return Err(Stop::Declined(Declined::AliasedLocalType));
                     }
                 }
@@ -614,11 +614,11 @@ impl Annot<'_> {
                     modules,
                     ..
                 } = &mut *self.st;
-                let spelling =
-                    foreign.module_spelling(self.scopes, self.units, modules, found.layer);
+                let instance =
+                    foreign.module_instance(self.scopes, self.units, modules, found.layer);
                 let named = Named {
                     target: self.scopes.imported_type(row),
-                    spelling,
+                    instance,
                 };
                 let type_index = foreign
                     .enter(self.c, declared, self.scopes, self.units, named)

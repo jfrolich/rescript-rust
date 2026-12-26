@@ -89,8 +89,8 @@ impl<'a> Walker<'a> {
                     self.annot.scopes.mark_used(binder);
                 }
                 if found.layer != NONE || !self.annot.st.modules.is_empty() {
-                    let spelling = self.spelling(found.layer);
-                    if spelling != NONE {
+                    let instance = self.instance(found.layer);
+                    if instance != NONE {
                         return Err(Stop::Declined(Declined::AliasedLocalType));
                     }
                 }
@@ -125,23 +125,23 @@ impl<'a> Walker<'a> {
         }
     }
 
-    /// `ForeignTypes::module_spelling` of the path just found, its modules in
+    /// `ForeignTypes::module_instance` of the path just found, its modules in
     /// `AnnotState::modules`.
-    fn spelling(&mut self, layer: u32) -> u32 {
+    fn instance(&mut self, layer: u32) -> u32 {
         let AnnotState {
             foreign, modules, ..
         } = &mut *self.annot.st;
-        foreign.module_spelling(self.annot.scopes, self.annot.units, modules, layer)
+        foreign.module_instance(self.annot.scopes, self.annot.units, modules, layer)
     }
 
     /// The row of [`super::WalkState::schemes`] of a value of another unit, found
     /// as `name`, made at its first use in this unit, with its rule
     /// ([`rules::rule_of`]). A value whose type has a part that is not
-    /// built declines. Cost: `ForeignTypes::module_spelling` and one load, and
+    /// built declines. Cost: `ForeignTypes::module_instance` and one load, and
     /// the first time `ForeignTypes::value`.
     fn foreign_scheme(&mut self, member: u32, name: Name, layer: u32) -> Result<u32, Stop> {
-        let spelling = self.spelling(layer);
-        let known = self.annot.st.foreign.known_value(member, spelling);
+        let instance = self.instance(layer);
+        let known = self.annot.st.foreign.known_value(member, instance);
         if known != NONE {
             return Ok(known);
         }
@@ -149,7 +149,7 @@ impl<'a> Walker<'a> {
         let AnnotState {
             foreign, declared, ..
         } = &mut *self.annot.st;
-        let origin = Origin { unit, spelling };
+        let origin = Origin { unit, instance };
         let ty = foreign
             .value(
                 self.annot.c,
@@ -165,8 +165,8 @@ impl<'a> Walker<'a> {
             ty,
             template: UNUSED,
         });
-        foreign.set_value(member, spelling, scheme);
-        let rule = rules::rule_of(self.annot.scopes, unit, value, name, spelling == NONE);
+        foreign.set_value(member, instance, scheme);
+        let rule = rules::rule_of(self.annot.scopes, unit, value, name, instance == NONE);
         self.w.set_rule(scheme, rule);
         Ok(scheme)
     }

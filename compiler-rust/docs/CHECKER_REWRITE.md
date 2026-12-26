@@ -16925,7 +16925,7 @@ were put to OCaml. Code: `src/tc/instance.rs` (290 to 294), `walk/{modtype,funct
     from it is an *instance*: the prototype, and for each of its types what it is here. A type or value is made when it is first named, so a signature of 1,000 items of which one is used costs one item.
 
     ```rust
-    #[repr(C)] pub struct Prototype { table: TableId, outer: u32, flags: u32 }              // 12; outer: the prototype it stands in
+    #[repr(C)] pub struct Prototype { unit: u32, signature: u32, outer: u32 }               // 12; outer: the prototype it stands in
     #[repr(C)] pub struct Instance { prototype: u32, outer: u32, module: u32, how: How }    // 16; outer: the instance of Prototype::outer
     pub enum How { New, Same, Read }                                                        // what a type without an entry becomes: 292
     /// What a type of a prototype is in an instance: by (instance, type index), in one hash map, as `ForeignTypes::spelled`.
@@ -16935,6 +16935,8 @@ were put to OCaml. Code: `src/tc/instance.rs` (290 to 294), `walk/{modtype,funct
         pub fn value(&mut self, at: u32, value: Binder) -> Result<u32, Declined>;            // a row of WalkState::schemes
     }
     ```
+    - *A prototype names a signature, not a member table* (corrected when built): a manifest of another unit that goes through a module knows the signature, and importing its table would cost a row a member. In this unit `signature` is the `TableId`.
+      The module an instance's types are named by is a row of `Instances::modules`, {parent, unit, item}, 12 bytes: the path as written, for printing and publication.
     - *Which types are replaced*: `Decls::owner`, one word a type row, says in which prototype it is declared, or none. A constructor whose type has no owner is kept. For one that has, the chain `Instance::outer` is
       followed to that prototype: a step for each signature it is nested in. So a module type in a functor sees the functor's parameter, in every application.
     - *A scheme without an owned type is shared*, not copied. A variable that is not generic is shared always (`Subst.typexp`): two applications of a functor whose body leaves `ref(None)` have ONE variable.
@@ -16984,6 +16986,8 @@ were put to OCaml. Code: `src/tc/instance.rs` (290 to 294), `walk/{modtype,funct
       A round is a function of the one before it, so one that gives every type of the group what it had ends the loop (by reading; its test compares with n rounds, and the ring below with 2, 3 and 4 modules goes into the oracle). Fewer is wrong: with `A: {type t = int} = {type t = B.t}` and `B: {type t} = {type t = A.t}`
       each round exchanges the two, and OCaml refuses the group alone, accepts it with one more module beside it and refuses it with two more. Such a ring is the case that costs n rounds: to be measured at 100 modules.
 299. **Packages.** `module(S with type t = int)` is the kernel's `Package` node: a module type, its names in the order of `Longident.cmp`, its types. The annotation checks the constraints as a `with` would (typetexp.ml:572).
+    - *Every constraint is applied or reported*, never left out. At an `unpack` OCaml reads the module types on the way to the constrained type outside of the package's signature (`package_constraints`, typemod.ml:1181), so with
+      `module type P = {module N: {module type R = B.S; module Q: R}}` the `unpack` of `module(P with type N.Q.t = int)` is refused, "This module type is not a signature"; with `module Q: B.S` it is accepted. Today's checker accepts the first and drops the constraint. Both go into the oracle with OCaml's verdict.
     - *The seam* is `PackageDecls`, whose methods have the checker and nothing else. So a module type that a package names is read WHOLE when the node is made, by an annotation or from another unit: the kernel can neither look a name up nor decline. Once a module type.
       This holds for both sides of a pair: the kernel makes no package node itself, it copies them.
     - *How the kernel reaches `included`* (it replaces the handle of 8.6's decision 129): what a relation asks of the declarations is an ARGUMENT, `out: &mut dyn Outside`: the questions about packages, and R6c's `compare` and `fresh_abstract` (10.29, 363).

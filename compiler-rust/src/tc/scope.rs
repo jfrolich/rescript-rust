@@ -322,7 +322,7 @@ pub struct Open {
     /// The location of the `open`, where its warnings are reported.
     pub loc: u32,
     /// The spelling of the opened path when it goes through a module alias
-    /// (`foreign::ForeignTypes::module_spelling`), else [`NONE`]: a name
+    /// (`foreign::ForeignTypes::module_instance`), else [`NONE`]: a name
     /// found through the open has the opened path before it. R4 stores it;
     /// the lookup of a type reads it (R5a-2b).
     pub root: u32,

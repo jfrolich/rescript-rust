@@ -803,6 +803,15 @@ impl Scopes {
         }
     }
 
+    /// O(1): the unit that declares the members of a table, [`NONE`] for this one.
+    pub fn unit_of(&self, table: TableId) -> u32 {
+        if table.0 & IMPORTED != 0 {
+            self.imported_tables[(table.0 & !IMPORTED) as usize].unit
+        } else {
+            NONE
+        }
+    }
+
     /// O(1): what the spelling of a path keeps of one module on it, `None`
     /// for a whole unit. (R5a-2b)
     pub fn module_step(&self, module: Resolved) -> Option<ModuleStep> {
