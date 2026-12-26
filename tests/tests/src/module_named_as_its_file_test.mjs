@@ -10,10 +10,46 @@ let number;
 
 number = typeof color !== "object" ? 0 : color._0;
 
+let Impl = Module_named_as_its_file.Shapes.Impl;
+
+let held = Module_named_as_its_file.Shapes$Impl$make();
+
+let Constrained_Held = Module_named_as_its_file.Shapes.Impl;
+
+let Constrained = {
+  Held: Constrained_Held,
+  held: held
+};
+
+let held$1 = Module_named_as_its_file.Shapes$Impl$make();
+
+let Replaced = {
+  held: held$1
+};
+
+let packed = Module_named_as_its_file.Shapes.Impl;
+
+let make = Module_named_as_its_file.Shapes$Impl$make;
+
+function twice() {
+  return (make() << 1);
+}
+
+let Included = {
+  make: make,
+  twice: twice
+};
+
 Mocha.describe("Module_named_as_its_file", () => {
   Mocha.test("the types of an alias of a module with the name of its file", () => {
-    Test_utils.eq("File \"module_named_as_its_file_test.res\", line 15, characters 7-14", number, 3);
-    Test_utils.eq("File \"module_named_as_its_file_test.res\", line 16, characters 7-14", color, Module_named_as_its_file.Base.color);
+    Test_utils.eq("File \"module_named_as_its_file_test.res\", line 46, characters 7-14", number, 3);
+    Test_utils.eq("File \"module_named_as_its_file_test.res\", line 47, characters 7-14", color, Module_named_as_its_file.Base.color);
+  });
+  Mocha.test("the module type of a module behind such an alias", () => {
+    Test_utils.eq("File \"module_named_as_its_file_test.res\", line 50, characters 7-14", Impl.make(), 4);
+    Test_utils.eq("File \"module_named_as_its_file_test.res\", line 51, characters 7-14", held + held$1 | 0, 8);
+    Test_utils.eq("File \"module_named_as_its_file_test.res\", line 52, characters 7-14", packed.make(), 4);
+    Test_utils.eq("File \"module_named_as_its_file_test.res\", line 53, characters 7-14", (make() << 1), 8);
   });
 });
 
@@ -21,10 +57,33 @@ let Alias;
 
 let base = color;
 
+let Wrapped;
+
+let Unpacked = packed;
+
+let Impl$make = Module_named_as_its_file.Shapes$Impl$make;
+
+let Constrained$Held$make = Module_named_as_its_file.Shapes$Impl$make;
+
+let Unpacked$make = Module_named_as_its_file.Shapes$Impl$make;
+
+let Included$make = Module_named_as_its_file.Shapes$Impl$make;
+
 export {
   Alias,
   color,
   base,
   number,
+  Wrapped,
+  Impl,
+  Constrained,
+  Replaced,
+  packed,
+  Unpacked,
+  Included,
+  Impl$make,
+  Constrained$Held$make,
+  Unpacked$make,
+  Included$make,
 }
 /* color Not a pure module */
