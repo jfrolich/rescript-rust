@@ -15222,6 +15222,21 @@ their verdict and signature. It stays.
 On the CI meter (runs 51889078451 without, 51889080970 with): 1,089 of 10,410 a line less where each line names a value of
 another unit for the first time, 1,103 of 10,808 through an alias, and 25 to 125 less elsewhere, 66 in a unit of 10,000 lines. A
 string's index is compared with the number of its unit's strings in a release build too: over the 19 sources that is -2 a line, give or take 4.
+A worker that checks the whole application holds 306 kB of it at the end, 4 bytes a string and 8 a unit; nothing is reset.
+
+*Table 2 as measured* (`ForeignTypes::path_types`). Of 29,791 paths read in types of other units 25,010 have no alias
+before them, and of the 16,858 that repeat 89% are among these. After table 1 such a path costs less, so the limit was
+300 a line, and it was to be removed below 150. The row is by unit and path and is asked only without an alias before it:
+4 steps a use, was 14. The check goes from 11,502 to 11,349 a line, 154 less (1,336 units, 51,571 lines), and 184 less in
+the 985 units the limit was set on. By size: 2.8% in units of 1 to 9 lines, 1.5% to 49, 1.2% to 99, 0.7% to 299, 0.8% in
+longer ones; 125 units are dearer by more than 0.2%. A worker holds 189 kB of it at the end, and a unit resets 11 entries
+on average, at most 179. Measured with table 3 below it. It stays.
+
+*Table 3, taken out again.* It kept which modules a path goes through (`Dep.a`, `Dep.b` and `Dep.t` had one answer), by the
+binder of the first name and the innermost open. The answers were right: six wrong versions failed and 30 programs with opens and
+shadowings gave OCaml's verdict. But the check went from 11,680 to 11,502 only, 177 a line (211 in the 985 units), where it was
+to be removed below 275, half of its limit; 165 units were dearer by more than 0.2%. After table 1 a walk is mostly the search
+for each name, and most paths have one module. Its programs stay as tests.
 
 *Repeated obligations.* Of 17,141 value obligations 12,135 repeat a value (by its declaration) and a skeleton of their
 unit; by the written name it is 11,773. None is without a type variable on both sides: every skeleton has a variable of its
