@@ -17057,11 +17057,11 @@ its body is typed before its pattern, and warning 8 stands at the whole `let`.
 
 | Slice | Contents | Fixtures and units freed | Size |
 |---|---|---|---|
-| 1 | 350, 351, `GadtMatch` | `bs_ignore_effect_test`, `ffi_js_test`; every unit of the application stopped by a GADT, but two of its three kinds are `@unboxed` and wait for R6e | small |
+| 1 | 350, 351, `GadtMatch` | no unit of `tests/tests` alone: of the 15 that declined 9 stop at a newtype now, the others at `Expression`, `Module`, `InlineRecord` and `Raw`; every unit of the application stopped by a GADT, but two of its three kinds are `@unboxed` and wait for R6e | small |
 | 2 | 352, 353 | `refutable_param_test`, `typeof_test`, and what hides behind `Exception` and `ModuleType` | small |
 | 3a | 354 to 358 in the kernel: arms and membership, no user but the tests | none | middle |
 | 3b | 359 to 366 | none, still `GadtMatch` at the end of a match | large; does not fit with 3a |
-| 4 | 367 to 370 | the other 13 units of `tests/tests` with `GadtConstructor` | middle |
+| 4 | 367 to 370 | the units of `tests/tests` that match on a GADT | middle |
 | 5 | the error fixtures, record rests | texts and places of the `gadt_*` fixtures of super_errors | small |
 
 The application, by a text search: 3 types with stated results (5 files with copies), all of them only built, never matched; two functions with `(type a)`, one `type a b.` whose other part is a `module(..)` (R6d). So slices 1 and 2 with R6e and R6d are all it needs; 3 to 5
