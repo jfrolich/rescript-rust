@@ -58,7 +58,7 @@ impl Builder<'_, '_> {
             if let ast::CoreTypeDesc::Ptyp_constr((lid, _)) = written
                 && type_index != NONE
             {
-                paths.push((self.types.path(type_index), lid.clone()));
+                paths.push((self.types.path(type_index), *lid));
             }
         }
         paths

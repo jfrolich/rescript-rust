@@ -1066,7 +1066,7 @@ pub(super) fn publish_unit(
                 publisher.fill(&mut filled, Of::Declaration, &mut source, &mut out);
                 out.w.close_scheme(first);
                 let arguments = if fields {
-                    let (g, scopes) = (&source.c.g, &*source.scopes);
+                    let (g, scopes) = (&source.c.g, source.scopes);
                     inline_labels(
                         &mut out,
                         g,
@@ -1195,63 +1195,51 @@ pub(super) fn publish_unit(
                 0 => &[],
                 len => &decls.members[decl.members as usize..][..len as usize],
             };
-            let runtime_name = |at: usize| {
-                let member = decl.members + at as u32;
-                let renamed = members[at].flags & MEMBER_RENAMED != 0;
-                renamed.then(|| source.scopes.names.text(decls.runtime_name(member)))
-            };
             let len = members.len() as u32;
             let label = |at: usize| {
                 let TypeKind::Ptype_record(labels) = &tree.ptype_kind else {
                     unreachable!("the type of a label")
                 };
                 let origin = decls.origin(type_index, at as u32);
-                written_label(decls, source.scopes, &w.groups, unit, labels, origin)
+                let label = written_label(decls, source.scopes, &w.groups, unit, labels, origin);
+                let member = decl.members + at as u32;
+                let renamed = members[at].flags & MEMBER_RENAMED != 0;
+                let name = renamed.then(|| source.scopes.names.text(decls.runtime_name(member)));
+                (name, label)
             };
             let written = |at: usize| {
                 let place = (type_index, at as u32);
                 written_constructor(decls, source.scopes, &w.groups, unit, tree, place)
             };
-            let row = declaration.write(
-                &mut out,
-                &variances,
-                len,
-                runtime_name,
-                label,
-                written,
-                |out, at| {
-                    let member = members[at];
-                    let first = out.w.root_count();
-                    let (types, fields) =
-                        decls.declared_types(&source.c.g, decl.members + at as u32);
-                    for &ty in &decls.types[types] {
-                        root(&mut source.c.g, out, ty);
+            let row = declaration.write(&mut out, &variances, len, label, written, |out, at| {
+                let member = members[at];
+                let first = out.w.root_count();
+                let (types, fields) = decls.declared_types(&source.c.g, decl.members + at as u32);
+                for &ty in &decls.types[types] {
+                    root(&mut source.c.g, out, ty);
+                }
+                let types = tail(out.w.root_count() as usize, first);
+                let result = match member.stated() {
+                    Some(at) => root(&mut source.c.g, out, decls.types[at]),
+                    None => NONE,
+                };
+                let arguments = match (&tree.ptype_kind, fields) {
+                    (TypeKind::Ptype_variant(constructors), true) => {
+                        // The labels of one a spread gives have an origin each.
+                        let labels = match decls.origin(type_index, at as u32) {
+                            LabelOrigin::Written(at) => fields_of(&constructors[at as usize]),
+                            _ => &[],
+                        };
+                        let member = decl.members + at as u32;
+                        let (g, scopes) = (&source.c.g, &*source.scopes);
+                        let groups = &w.groups;
+                        inline_labels(out, g, decls, scopes, groups, unit, labels, member, first)
                     }
-                    let types = tail(out.w.root_count() as usize, first);
-                    let result = match member.stated() {
-                        Some(at) => root(&mut source.c.g, out, decls.types[at]),
-                        None => NONE,
-                    };
-                    let arguments = match (&tree.ptype_kind, fields) {
-                        (TypeKind::Ptype_variant(constructors), true) => {
-                            // The labels of one a spread gives have an origin each.
-                            let labels = match decls.origin(type_index, at as u32) {
-                                LabelOrigin::Written(at) => fields_of(&constructors[at as usize]),
-                                _ => &[],
-                            };
-                            let member = decl.members + at as u32;
-                            let (g, scopes) = (&source.c.g, &*source.scopes);
-                            let groups = &w.groups;
-                            inline_labels(
-                                out, g, decls, scopes, groups, unit, labels, member, first,
-                            )
-                        }
-                        _ => ConstructorArgumentsRow::Tuple(types),
-                    };
-                    let text = source.scopes.names.text(member.name);
-                    (text, arguments, result, member.flags)
-                },
-            );
+                    _ => ConstructorArgumentsRow::Tuple(types),
+                };
+                let text = source.scopes.names.text(member.name);
+                (text, arguments, result, member.flags)
+            });
             publisher.fill(&mut filled, Of::Declaration, &mut source, &mut out);
             out.w.close_scheme(roots);
             // `map_rec_type_with_row_types` (compiler/ml/typemod.ml:478-484).
@@ -1581,16 +1569,14 @@ impl Declaration<'_> {
 
     /// Its rows and the exports of its members; `member` gives a member's
     /// name, its arguments, the root of the result it states, and its flags,
-    /// `runtime_name` the name `@as` gives a label, `label` and `constructor` where one is written. 1
-    /// step a member, plus the
-    /// attributes. The row of `type_declarations`.
+    /// `label` the name `@as` gives a label and where the label is written, `constructor`
+    /// where a constructor is. 1 step a member, plus the attributes. The row of `type_declarations`.
     fn write<'n>(
         &self,
         out: &mut Out<'_>,
         variances: &[u8],
         member_len: u32,
-        runtime_name: impl Fn(usize) -> Option<&'n str>,
-        label: impl Fn(usize) -> WrittenLabel<'n>,
+        label: impl Fn(usize) -> (Option<&'n str>, WrittenLabel<'n>),
         constructor: impl Fn(usize) -> WrittenConstructor<'n>,
         mut member: impl FnMut(&mut Out<'_>, usize) -> (&'n str, ConstructorArgumentsRow, u32, u32),
     ) -> u32 {
@@ -1613,13 +1599,8 @@ impl Declaration<'_> {
                         unreachable!("a label has one type")
                     };
                     let binder = self.first_member + at as u32;
-                    let row = out.label(
-                        (name, binder),
-                        runtime_name(at),
-                        roots.start,
-                        flags,
-                        label(at),
-                    );
+                    let (runtime_name, label) = label(at);
+                    let row = out.label((name, binder), runtime_name, roots.start, flags, label);
                     let flags = u32::from(row.mutable) | u32::from(row.optional) << 1;
                     let args = push(&mut out.w.rows.labels, row);
                     self.member(out, name, args, at, flags, ExportKind::Label);

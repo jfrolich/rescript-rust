@@ -580,7 +580,7 @@ fn declaration(
         for (label, (path, lid)) in labels.iter_mut().zip(spreads) {
             let none = arena.push_core_type_list(&[]);
             let written = TypedCoreType {
-                ctyp_desc: TypedCoreTypeDesc::Ttyp_constr(*path, lid.clone(), none),
+                ctyp_desc: TypedCoreTypeDesc::Ttyp_constr(*path, *lid, none),
                 ..arena.core_type(label.ld_type).clone()
             };
             label.ld_type = arena.push_core_type(written);
