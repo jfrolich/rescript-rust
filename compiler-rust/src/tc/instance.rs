@@ -39,7 +39,9 @@ pub struct Instance {
     pub how: How,
 }
 
-/// A module as a path names it, from which the path can be printed: 12 bytes.
+/// A module as a path names it, from which the path can be printed: 12 bytes. The
+/// modules of this unit around a first alias of its own are not in it
+/// (CHECKER_REWRITE 10.18, F4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct ModuleName {

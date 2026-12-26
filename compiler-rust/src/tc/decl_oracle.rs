@@ -2275,26 +2275,33 @@ impl Library {
             segments: Vec::new(),
         };
         for &(name, text) in units {
-            let file = format!("{name}.res");
-            let compiled = compile_source_in_process(
-                text,
-                &file,
-                name,
-                &old_options(),
-                &library.registry,
-                false,
-                None,
-            );
-            let compiled = compiled.unwrap_or_else(|error| panic!("{name}: {error:?}"));
-            let unit = compiled.pers_struct.expect("a published unit");
-            library.segments.push((name.to_string(), segment_of(name, &unit)));
-            library.registry.register_module_arc(
-                name,
-                unit,
-                in_package(InMemoryModuleInfo::new(file.into(), true, Default::default(), false)),
-            );
+            let added = library.add(name, text, &old_options());
+            added.unwrap_or_else(|error| panic!("{name}: {error}"));
         }
         library
+    }
+
+    /// One unit more, or another of its name.
+    pub fn add(
+        &mut self,
+        name: &str,
+        text: &str,
+        options: &CompilerOptions,
+    ) -> Result<(), String> {
+        let file = format!("{name}.res");
+        let registry = &self.registry;
+        let compiled =
+            compile_source_in_process(text, &file, name, options, registry, false, None)
+                .map_err(|error| error.to_string())?;
+        let unit = compiled.pers_struct.expect("a published unit");
+        self.segments.retain(|(other, _)| other != name);
+        self.segments.push((name.to_string(), segment_of(name, &unit)));
+        self.registry.register_module_arc(
+            name,
+            unit,
+            in_package(InMemoryModuleInfo::new(file.into(), true, Default::default(), false)),
+        );
+        Ok(())
     }
 
     /// A worker of the new checker whose units can name these.
@@ -2439,6 +2446,7 @@ impl NewSide {
             roots.push(row.manifest);
         }
         for member in &members {
+            roots.extend(member.stated().map(|at| self.decls.types[at]));
             roots.extend_from_slice(&self.decls.types[member.types()]);
         }
         let mut printed = self.print(&roots, Nodes::Declaration).into_iter();
@@ -2534,7 +2542,11 @@ impl NewSide {
                     .collect();
                 let _ = writeln!(out, "  variant {}", plain_layout(&named));
                 for (member, (name, _)) in members.iter().zip(named) {
-                    let _ = writeln!(out, "    constructor {name} tag=None");
+                    let result = match member.stated() {
+                        Some(_) => format!(": {}", printed.next().unwrap()),
+                        None => String::new(),
+                    };
+                    let _ = writeln!(out, "    constructor {name} tag=None{result}");
                     let args: Vec<String> = printed.by_ref().take(member.types().len()).collect();
                     if !args.is_empty() {
                         let _ = writeln!(out, "      args ({})", args.join(", "));
@@ -2560,6 +2572,12 @@ impl NewSide {
         let base = self.c.g.nodes.len() as u32;
         let types = self.decls.types[member.types()].to_vec();
         let types = &types[..];
+        // The result it states has arguments of its own.
+        let params = match member.stated() {
+            Some(_) => self.c.g.lists[result.b as usize + 1..][..params.len()].to_vec(),
+            None => params.to_vec(),
+        };
+        let params = &params[..];
         let mut own = params.to_vec();
         let mut bound = 0;
         let mut copies = Vec::new();

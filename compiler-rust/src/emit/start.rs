@@ -62,19 +62,13 @@ macro_rules! name_target {
     };
 }
 
-/// The operator an expression is the left operand of (`BinaryExpressionVisitor`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LeftOf {
-    None,
-    Binary,
-    Logical(Precedence),
-}
-
 /// What the place of an expression says about the parentheses around it.
 #[derive(Clone, Copy, Debug)]
 pub struct Place {
     pub precedence: Precedence,
-    pub left_of: LeftOf,
+    /// The left operand of a binary or logical operator, where an operator at
+    /// the precedence of the place has parentheses (`BinaryExpressionVisitor`).
+    pub left_operand: bool,
     pub forbid_call: bool,
     pub forbid_in: bool,
     /// Nothing is written yet of the statement or of the body of the arrow.
@@ -85,7 +79,7 @@ pub struct Place {
 }
 impl Place {
     pub const fn at(precedence: Precedence) -> Self {
-        Place { precedence, left_of: LeftOf::None, forbid_call: false, forbid_in: false, statement: false, arrow: false, directive: false }
+        Place { precedence, left_operand: false, forbid_call: false, forbid_in: false, statement: false, arrow: false, directive: false }
     }
 }
 
@@ -107,7 +101,7 @@ pub fn step<'s, 'a>(expr: &'s Expression<'a>, place: Place) -> (u32, Option<(&'s
     let Place { precedence, forbid_call, forbid_in, .. } = place;
     // After a parenthesis nothing is at the start any more.
     let into = |wrap: bool, next: Precedence, forbid_call: bool, forbid_in: bool| Place {
-        precedence: next, left_of: LeftOf::None, forbid_call, forbid_in, directive: false,
+        precedence: next, left_operand: false, forbid_call, forbid_in, directive: false,
         statement: place.statement && !wrap, arrow: place.arrow && !wrap,
     };
     let own = |wrap: bool| (u32::from(wrap), None);
@@ -127,27 +121,25 @@ pub fn step<'s, 'a>(expr: &'s Expression<'a>, place: Place) -> (u32, Option<(&'s
         }
         Expression::BinaryExpression(e) => {
             let own_precedence = e.operator.precedence();
-            let wrap = precedence >= own_precedence && place.left_of != LeftOf::Logical(precedence) || e.operator == BinaryOperator::In && forbid_in;
+            let wrap = precedence >= own_precedence || e.operator == BinaryOperator::In && forbid_in;
             let mut left = if own_precedence.is_right_associative() { own_precedence } else { e.operator.lower_precedence() };
             if e.operator == BinaryOperator::Exponential
                 && matches!(e.left.without_parentheses(), Expression::UnaryExpression(_) | Expression::AwaitExpression(_) | Expression::NumericLiteral(_) | Expression::BigIntLiteral(_))
             { left = Precedence::Call; }
             let mut next = into(wrap, left, forbid_call, forbid_in && !wrap);
-            next.left_of = LeftOf::Binary;
+            next.left_operand = true;
             (u32::from(wrap), Some((&e.left, next)))
         }
         Expression::LogicalExpression(e) => {
             let own_precedence = e.operator.precedence();
-            // Left of a binary operator the parentheses are there without need too.
-            let wrap = precedence >= own_precedence && match place.left_of {
-                LeftOf::None => own_precedence != precedence,
-                LeftOf::Binary => true,
-                LeftOf::Logical(outer) => outer != precedence,
-            };
+            // `b && c` is at its own precedence at the right of `a && ..` only,
+            // which needs no parentheses. At the left the precedence of the place
+            // is below that of the operator, so `(a && b) && c` has none either.
+            let wrap = precedence > own_precedence || place.left_operand && precedence == own_precedence;
             let mut left = e.operator.lower_precedence();
             if e.operator == LogicalOperator::Coalesce && mixes_with_coalesce(&e.left) { left = Precedence::Prefix; }
             let mut next = into(wrap, left, forbid_call, forbid_in && !wrap);
-            next.left_of = LeftOf::Logical(own_precedence);
+            next.left_operand = true;
             (u32::from(wrap), Some((&e.left, next)))
         }
         Expression::ConditionalExpression(e) => {

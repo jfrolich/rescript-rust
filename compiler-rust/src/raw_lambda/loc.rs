@@ -10,6 +10,7 @@ use crate::raw_lambda::builder::RawLambdaBuilder;
 use std::cell::RefCell;
 use std::sync::Arc;
 
+use crate::intern::StrIdx;
 use crate::lambda::{LamLoc, LamLocTable};
 use crate::location::Location;
 use crate::parse_arena::{LocIdx, ParseArena};
@@ -21,6 +22,9 @@ pub struct LamLocBuilder {
     table: RefCell<LamLocTable>,
     /// Handle already created for each primary arena location index.
     by_idx: RefCell<Vec<Option<LamLoc>>>,
+    /// The names of the other files that locations are in: of declarations of
+    /// other units, which [`ParseArena::source_file_names`] does not have.
+    other_files: RefCell<Vec<(StrIdx, String)>>,
 }
 
 impl LamLocBuilder {
@@ -34,6 +38,7 @@ impl LamLocBuilder {
                 LamLocTable::opaque()
             }),
             by_idx: RefCell::new(Vec::new()),
+            other_files: RefCell::new(Vec::new()),
         }
     }
 
@@ -42,7 +47,8 @@ impl LamLocBuilder {
         self.table.borrow().is_located()
     }
 
-    /// The handle of an arena location, deduplicated by index.
+    /// The handle of an arena location, deduplicated by index. Cost: O(1), and a
+    /// copy of the file's name for a location in another file.
     pub fn from_idx(&self, arena: &ParseArena, idx: LocIdx) -> LamLoc {
         if !self.is_located() {
             return LamLoc::NONE;
@@ -59,6 +65,11 @@ impl LamLocBuilder {
             }
             by_idx[raw] = Some(handle);
             return handle;
+        }
+        let file = arena.loc_start(idx).file_name;
+        if arena.own_file_name(file).is_none() {
+            let name = arena.get_string(file).to_string();
+            self.other_files.borrow_mut().push((file, name));
         }
         self.intern(arena.to_location(idx))
     }
@@ -78,7 +89,9 @@ impl LamLocBuilder {
     pub fn take_table(&self, arena: &ParseArena) -> LamLocTable {
         self.by_idx.borrow_mut().clear();
         let mut table = std::mem::take(&mut *self.table.borrow_mut());
-        table.set_file_names(Arc::new(arena.source_file_names()));
+        let mut file_names = arena.source_file_names();
+        file_names.extend(self.other_files.borrow_mut().drain(..));
+        table.set_file_names(Arc::new(file_names));
         table
     }
 }

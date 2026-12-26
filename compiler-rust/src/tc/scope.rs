@@ -34,7 +34,9 @@
 use std::sync::Arc;
 
 use super::name_table::{Name, NameTable};
-use super::segment::{AttributePayloadRow, ExportItem, ExportKind, Segment, SemanticStringValue};
+use super::segment::{
+    AttributePayloadRow, EXTENSION_PAYLOAD, ExportItem, ExportKind, Segment, SemanticStringValue,
+};
 use super::warnings::{UNSET, WarningSets};
 
 pub use super::graph::NONE;
@@ -42,7 +44,7 @@ pub use super::graph::NONE;
 /// The table a name is looked up in (compiler/ml/env.ml:416-431). A unit is
 /// not a namespace: units are looked up in `Scopes::unit_heads`. The
 /// discriminants are `segment::ExportKind`'s, so an export item's kind is
-/// its namespace.
+/// its namespace; [`Namespace::Extension`] has none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Namespace {
@@ -52,6 +54,12 @@ pub enum Namespace {
     Label = 3,
     Module = 4,
     ModuleType = 5,
+    /// The constructors of extensible types, a second time: each is bound as a
+    /// `Constructor` and here. When such a type is expected the answer is the
+    /// innermost of its own, past the constructors of variants
+    /// (`disambiguate_by_type`, compiler/ml/typecore.ml:1011-1016), which are not
+    /// here. (R5b-6)
+    Extension = 6,
 }
 
 /// An interned name with its namespace: `name << 3 | namespace`. Indexes the
@@ -82,8 +90,8 @@ pub struct Binder(pub u32);
 
 /// What a binder is. It decides the namespace, what `Binders::payload` holds
 /// and which unused warning the binder can raise (compiler/ml/warnings.ml:
-/// 26 and 27 for a variable, 32 for a value, 34 for a type, 37 for a
-/// constructor, 60 for a module).
+/// 26 and 27 for a variable, 32 for a value, 34 for a type, 35 for an index, 37
+/// for a constructor, 38 for an exception, 60 for a module).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum BinderKind {
@@ -96,6 +104,9 @@ pub enum BinderKind {
     /// typecore.ml:1961-1989). In a `let` both are [`BinderKind::Let`].
     /// Payload: its type.
     Alias,
+    /// The index of a loop: its warning is 35, and its location that of the
+    /// loop. Payload: its type. (R5b-6)
+    Index,
     /// An `external`. Payload: its type.
     External,
     /// An `external` with a path relative to its unit: a value to the items after
@@ -106,8 +117,11 @@ pub enum BinderKind {
     Type,
     /// A constructor of a variant. Payload: its member row.
     Constructor,
-    /// An extension constructor or exception. Payload: its row.
+    /// An extension constructor or exception. Payload: its member row.
     Extension,
+    /// The same under [`Namespace::Extension`]. Payload: the binder of kind
+    /// [`BinderKind::Extension`], which is the one that is marked and armed.
+    ExtensionName,
     /// A record label. Payload: its member row.
     Label,
     /// A module with members. Payload: its [`TableId`], or [`NONE`] for a
@@ -133,10 +147,12 @@ impl BinderKind {
             BinderKind::Let
             | BinderKind::Variable
             | BinderKind::Alias
+            | BinderKind::Index
             | BinderKind::External
             | BinderKind::RelativeExternal => Namespace::Value,
             BinderKind::Type => Namespace::Type,
             BinderKind::Constructor | BinderKind::Extension => Namespace::Constructor,
+            BinderKind::ExtensionName => Namespace::Extension,
             BinderKind::Label => Namespace::Label,
             BinderKind::Module | BinderKind::ModuleAlias | BinderKind::FunctorParameter => {
                 Namespace::Module
@@ -167,6 +183,14 @@ pub const HIDDEN: u8 = 64;
 /// use of it waits. (R5b-1)
 pub const RECURSIVE: u8 = 128;
 
+/// The number of the environment that ends in the binding of `binder`
+/// (`Scopes::environment`): a pattern's is known before its variables are in scope
+/// (`ext_env`, compiler/ml/typecore.ml:4861). A binder is bound in one place, and
+/// what an open numbers is below. O(1).
+pub fn environment_of(binder: Binder) -> u32 {
+    1 << 31 | binder.0
+}
+
 /// The bound names of one unit: parallel arrays indexed by [`Binder`], 18
 /// bytes a binder. Append-only while a unit is checked; truncated to the
 /// frozen prefix by [`Scopes::reset`].
@@ -187,6 +211,44 @@ pub struct Binders {
     /// [`USED`], [`POSITIVE`], [`PATTERN`], [`PRIVATIZE`], [`DEPRECATED`],
     /// [`LOCAL_VALUE`], [`HIDDEN`], [`RECURSIVE`].
     pub used: Vec<u8>,
+    /// The unit has bound a [`JsField::Other`], in an expression too.
+    pub js_others: bool,
+}
+
+/// What a binder of a structure is in the JavaScript of the structure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JsField {
+    /// Nothing.
+    No,
+    /// A value: a later one of the same name takes its place.
+    Value,
+    /// Something else, which can have the name of a value as it is written:
+    /// `exception E` and `let \"E" = 1`.
+    Other,
+}
+
+impl BinderKind {
+    /// `check_js_names` (compiler/ml/typemod.ml:656-664). A new kind says here whether
+    /// it has a name in JavaScript, and [`Binders::push`] then has the names of its unit
+    /// compared. O(1).
+    #[inline]
+    pub const fn js_field(self) -> JsField {
+        match self {
+            BinderKind::Let
+            | BinderKind::Variable
+            | BinderKind::Alias
+            | BinderKind::RelativeExternal => JsField::Value,
+            BinderKind::Module | BinderKind::ModuleAlias | BinderKind::Extension => JsField::Other,
+            BinderKind::External
+            | BinderKind::Type
+            | BinderKind::Constructor
+            | BinderKind::ExtensionName
+            | BinderKind::Index
+            | BinderKind::Label
+            | BinderKind::FunctorParameter
+            | BinderKind::ModuleType => JsField::No,
+        }
+    }
 }
 
 impl Binders {
@@ -204,6 +266,7 @@ impl Binders {
         self.previous.push(NONE);
         self.kind.push(kind);
         self.used.push(0);
+        self.js_others |= matches!(kind.js_field(), JsField::Other);
         Binder(binder)
     }
 
@@ -522,7 +585,7 @@ pub enum WarningKind {
     /// goes through the open and hides something; 45 by `Scopes::shadows`,
     /// when the walk found that the two result types differ.
     OpenShadows,
-    /// Warnings 26, 27, 32, 34, 37, 60 by the binder's kind, raised by
+    /// Warnings 26, 27, 32, 34, 35, 37, 38, 60 by the binder's kind, raised by
     /// `exhaust::check_delayed`.
     Unused,
     /// Warning 33, raised by `exhaust::check_delayed`.
@@ -558,9 +621,15 @@ pub enum WarningKind {
     FragileLiteral,
     /// Warning 111. `a`: the label's `Name`.
     PrivateMutation,
+    /// Warning 21, raised by the walk at the last expression of a statement that
+    /// does not return, or that leaves the loop before more code. (R5b-6)
+    NonreturningStatement,
     /// Warning 30, two declarations of a group with a member of one name. `a`:
     /// its row in `Decls::warnings`.
     DuplicateMember,
+    /// Warning 62, at the first constraint of a type a constructor of which states
+    /// its result. (R6c)
+    ConstraintOnGadt,
     /// Warnings 4, 8, 11, 12, 25, 56 and 57, of a match. `a`: its text in
     /// `WalkState::found`. (R5b-4)
     Match,
@@ -616,20 +685,16 @@ pub struct Scopes {
     /// `log.len()` when each active scope was entered, outermost first.
     pub entered: Vec<u32>,
     /// The number of the environment, for `Checker::set_env`
-    /// (compiler/ml/ctype.ml:1163): two states of the scopes have one number only
-    /// when a type means the same in both. A type, a module, a module type
-    /// and an open give a new one; a scope that is left gives the old one back.
-    /// A value gives none: OCaml, which compares environments by address,
-    /// forgets its expansions at each and says itself that it need not
-    /// (1153-1158). (R5b-1; CHECKER_REWRITE 10.22, decision 81)
+    /// (compiler/ml/ctype.ml:1163). A binding gives [`environment_of`] its binder, an
+    /// open a new one; a scope that is left gives the old one back. A value gives one
+    /// too, though no type means another after it: a use of an expansion can name a part
+    /// of it, and which uses share the expansion says where that name is seen.
+    /// (R5b-1; CHECKER_REWRITE 10.22, decision 81)
     pub environment: u32,
     /// `environment` when each active scope was entered, outermost first.
     pub environments: Vec<u32>,
-    /// The last number given in the unit.
+    /// The last number given in the unit but for those of [`environment_of`].
     pub last_environment: u32,
-    /// Give a value a number too, as OCaml does.
-    #[cfg(test)]
-    pub number_values: bool,
     /// The binders bound in the active scopes, in binding order: 4 bytes a
     /// binding. Leaving a scope pops its part.
     pub log: Vec<u32>,
@@ -762,8 +827,8 @@ impl Scopes {
     }
 
     /// O(1), no step: what a type means may change: `environment` gets a new
-    /// number. Called by [`Scopes::bind`] and [`Scopes::open`], and by the
-    /// walk for a local constraint (R6c). (R5b-1)
+    /// number. Called by [`Scopes::open`], and by the walk for a local constraint
+    /// (R6c). (R5b-1)
     pub fn new_environment(&mut self) {
         self.last_environment += 1;
         self.environment = self.last_environment;
@@ -807,15 +872,21 @@ impl Scopes {
         self.binders.previous[binder.0 as usize] = self.heads[key];
         self.heads[key] = binder.0;
         self.log.push(binder.0);
-        let numbered = match self.binders.kind[binder.0 as usize].namespace() {
-            Namespace::Type | Namespace::Module | Namespace::ModuleType => true,
-            Namespace::Value | Namespace::Constructor | Namespace::Label => false,
-        };
-        #[cfg(test)]
-        let numbered = numbered || self.number_values;
-        if numbered {
-            self.new_environment();
-        }
+        self.environment = environment_of(binder);
+    }
+
+    /// A new exception `name` with the member row `row` in the current scope,
+    /// under both its keys: its binder. 4 steps. (R5b-6)
+    pub fn bind_extension(&mut self, name: Name, row: u32, loc: u32) -> Binder {
+        let key = Key::new(name, Namespace::Constructor);
+        let binder = self.binders.push(key, row, loc, BinderKind::Extension);
+        self.bind(binder);
+        let key = Key::new(name, Namespace::Extension);
+        let second = self
+            .binders
+            .push(key, binder.0, loc, BinderKind::ExtensionName);
+        self.bind(second);
+        binder
     }
 
     /// 1 step, one load: the innermost binder of `key`, ignoring opened
@@ -837,6 +908,8 @@ impl Scopes {
     /// per worker, with scope 0 current.
     pub fn freeze(&mut self) {
         debug_assert_eq!(self.entered.len(), 1, "freeze outside scope 0");
+        // The predefined exceptions are no items of a unit.
+        self.binders.js_others = false;
         self.frozen = Frozen {
             binders: self.binders.len(),
             scopes: self.scopes.len() as u32,
@@ -881,6 +954,7 @@ impl Scopes {
             open.flags &= !OPEN_USED;
         }
         self.binders.truncate(frozen.binders);
+        self.binders.js_others = false;
         self.scopes.truncate(frozen.scopes as usize);
         self.layers.truncate(frozen.layers as usize);
         self.opens.truncate(frozen.opens as usize);
@@ -955,6 +1029,7 @@ impl Scopes {
             // later binding of its name in the structure replaced it.
             let member = ns == Namespace::Constructor as u32
                 || ns == Namespace::Label as u32
+                || ns == Namespace::Extension as u32
                 || self.heads[key as usize] == binder;
             if member && self.binders.used[binder as usize] & HIDDEN == 0 {
                 self.members.push(Member {
@@ -1418,8 +1493,9 @@ impl Scopes {
     /// steps, n interns of the items' names (one hash each), a stable sort
     /// by key (O(n log n) comparisons), and for each item a scan of its
     /// declaration's attributes for `@deprecated` (`MEMBER_DEPRECATED`).
-    /// An item's namespace is its `ExportKind`; items of one key keep the
-    /// segment's order.
+    /// An item's namespace is its `ExportKind`, and an extension constructor
+    /// has a second row in [`Namespace::Extension`], 1 step more; items of one key
+    /// keep the segment's order.
     pub fn import_table(&mut self, unit: u32, signature: u32) -> TableId {
         let slot = (self.units[unit as usize].tables + signature) as usize;
         let known = self.table_index[slot];
@@ -1452,6 +1528,15 @@ impl Scopes {
                 target: index,
                 origin: unit | deprecated_bit(segment, item),
             });
+            if item.kind == ExportKind::Constructor && item.payload & EXTENSION_PAYLOAD != 0 {
+                #[cfg(test)]
+                super::steps::tick();
+                imported_members.push(Member {
+                    key: Key::new(name, Namespace::Extension).0,
+                    target: index,
+                    origin: unit,
+                });
+            }
         }
         // Stable: items of one key keep the segment's order.
         imported_members[first as usize..].sort_by_key(|member| member.key);
@@ -1459,7 +1544,7 @@ impl Scopes {
         debug_assert!(id < IMPORTED, "more than 2^31 imported tables");
         imported_tables.push(Table {
             first,
-            len: range.len,
+            len: imported_members.len() as u32 - first,
             unit,
         });
         imported_signatures.push(signature);

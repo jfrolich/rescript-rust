@@ -11,8 +11,8 @@
 //! path, is asked here only; an expansion never does.
 
 use super::decl::{
-    ABSTRACT, DeclRow, IMMEDIATE, MEMBER_MUTABLE, MEMBER_OPTIONAL, PREDEFINED, PRIVATE, RECORD,
-    RECORD_ARRAY, ROW_OF, VARIANT,
+    ABSTRACT, DeclRow, EXN, IMMEDIATE, MEMBER_MUTABLE, MEMBER_OPTIONAL, PREDEFINED, PRIVATE,
+    RECORD, RECORD_ARRAY, ROW_OF, VARIANT,
 };
 use super::expand::MEMO_PRIVATE;
 use super::foreign::ForeignTypes;
@@ -26,7 +26,9 @@ use super::unify::Checker;
 use super::unit::{Item, Unit, Worker, exported};
 use crate::ident::IdentFlags;
 use crate::parse_arena::{LocIdx, ParseArena};
-use crate::parser::ast::{Attribute, PrimitiveRepr, TypeDeclaration, TypeKind, ValueDescription};
+use crate::parser::ast::{
+    Attribute, ExtensionConstructor, PrimitiveRepr, TypeDeclaration, TypeKind, ValueDescription,
+};
 
 /// `Pdot`'s position when nobody says one (`nopos`, compiler/ml/path.ml). No
 /// path in a type needs one: two paths are the same without it (`Path.same`),
@@ -705,8 +707,8 @@ fn module_row(out: &mut Out<'_>, segment: &Segment, module: u32, parent: u32) ->
     )
 }
 
-/// What a type is of: `normalize_signature` changes those of values only
-/// (compiler/ml/typemod.ml:1732-1735).
+/// What a type is of: `normalize_signature` changes those of values only, not those of
+/// types and exceptions (compiler/ml/typemod.ml:1732-1735).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Of {
     Value,
@@ -880,6 +882,7 @@ pub(super) fn publish_unit(
     };
     let mut filled = 0;
     let (mut next_group, mut next_value) = (0, 0);
+    let mut extensions = w.extensions.iter();
     // The exports of the items before this one.
     let mut bound = 0;
     let mut arities = w.arities.iter().copied();
@@ -939,6 +942,24 @@ pub(super) fn publish_unit(
                     value.write(&mut out);
                 }
                 bound = end;
+                continue;
+            }
+            Item::Exception(tree) => {
+                let &binder = extensions.next().expect("a binder an exception");
+                let member = source.scopes.binders.payload[binder.0 as usize];
+                let member = decls.members[member as usize];
+                let first = out.w.root_count();
+                for &ty in &decls.types[member.types()] {
+                    let ty = publisher.node(&mut source.c.g, &mut out.graph, ty);
+                    out.w.root(ty);
+                }
+                publisher.fill(&mut filled, Of::Declaration, &mut source, &mut out);
+                out.w.close_scheme(first);
+                let path = publisher.path(&source, &mut out, EXN);
+                let order = out.w.rows.ordered_items.len() as u32;
+                let name = source.scopes.names.text(member.name);
+                let ident = out.binder(name, binder.0, order);
+                write_exception(&mut out, tree, name, ident, path, first);
                 continue;
             }
             Item::Declined(reason) => unreachable!("{reason:?} declined the unit"),
@@ -1050,8 +1071,13 @@ pub(super) fn publish_unit(
                 for &ty in &decls.types[member.types()] {
                     root(&mut source.c.g, out, ty);
                 }
+                let types = tail(out.w.root_count() as usize, first);
+                let result = match member.stated() {
+                    Some(at) => root(&mut source.c.g, out, decls.types[at]),
+                    None => NONE,
+                };
                 let text = source.scopes.names.text(member.name);
-                (text, tail(out.w.root_count() as usize, first), member.flags)
+                (text, types, result, member.flags)
             });
             publisher.fill(&mut filled, Of::Declaration, &mut source, &mut out);
             out.w.close_scheme(roots);
@@ -1075,6 +1101,40 @@ pub(super) fn publish_unit(
     let items = tail(out.w.rows.ordered_items.len(), 0);
     out.w.rows.signatures.push(items);
     out.w.finish(out.graph, row, NO_DIGEST)
+}
+
+/// The rows and the export of an exception whose types are the roots from `first`
+/// on, `ident` being its own and `path` that of `exn`. O(1) plus its name and attributes. (R5b-6)
+fn write_exception(
+    out: &mut Out<'_>,
+    tree: &ExtensionConstructor,
+    name: &str,
+    ident: u32,
+    path: u32,
+    first: u32,
+) {
+    let order = out.w.rows.ordered_items.len() as u32;
+    let arguments = ConstructorArgumentsRow::Tuple(tail(out.w.root_count() as usize, first));
+    let row = ExtensionRow {
+        path,
+        parameters: Range::default(),
+        arguments: push(&mut out.w.rows.constructor_arguments, arguments),
+        result: NONE,
+        attributes: out.attributes(&tree.pext_attributes),
+        loc: out.loc(tree.pext_loc.0),
+        private: false,
+        exception: true,
+    };
+    let declaration = push(&mut out.w.rows.extensions, row);
+    out.w.rows.ordered_items.push(SignatureItemRow {
+        ident,
+        declaration,
+        kind: SignatureKind::Extension,
+        status: ItemStatus::Extension(ExtensionStatus::Exception),
+    });
+    let payload = declaration | EXTENSION_PAYLOAD;
+    out.w
+        .export(0, name, ExportKind::Constructor, payload, order);
 }
 
 /// A value being written. Passed by reference, once a value.
@@ -1178,14 +1238,15 @@ struct Declaration<'a> {
 
 impl Declaration<'_> {
     /// Its rows and the exports of its members; `member` gives a member's
-    /// name, the roots of its types and its flags. 1 step a member, plus the
+    /// name, the roots of its types and of the result it states, and its flags. 1
+    /// step a member, plus the
     /// attributes. The row of `type_declarations`.
     fn write<'n>(
         &self,
         out: &mut Out<'_>,
         variances: &[u8],
         member_len: u32,
-        mut member: impl FnMut(&mut Out<'_>, usize) -> (&'n str, Range, u32),
+        mut member: impl FnMut(&mut Out<'_>, usize) -> (&'n str, Range, u32, u32),
     ) -> u32 {
         let Declaration { decl, tree, .. } = *self;
         let variance = out.w.rows.variance.len() as u32;
@@ -1200,7 +1261,7 @@ impl Declaration<'_> {
                 for (at, label) in labels.iter().enumerate() {
                     #[cfg(test)]
                     super::steps::tick();
-                    let (name, roots, flags) = member(out, at);
+                    let (name, roots, _, flags) = member(out, at);
                     let mutable = flags & MEMBER_MUTABLE != 0;
                     let optional = flags & MEMBER_OPTIONAL != 0;
                     let row = LabelRow {
@@ -1234,7 +1295,7 @@ impl Declaration<'_> {
                 for (at, constructor) in constructors.iter().enumerate() {
                     #[cfg(test)]
                     super::steps::tick();
-                    let (name, roots, _) = member(out, at);
+                    let (name, roots, result, _) = member(out, at);
                     let text = out.w.string(name);
                     let literal = push(&mut out.w.rows.literals, LiteralRow::String(text));
                     out.w.rows.runtime_constructors.push(if roots.len == 0 {
@@ -1254,7 +1315,7 @@ impl Declaration<'_> {
                         ident: out.binder(name, self.first_member + at as u32, NONE),
                         runtime_tag: NONE,
                         arguments: push(&mut out.w.rows.constructor_arguments, arguments),
-                        result: NONE,
+                        result,
                         attributes: out.attributes(&constructor.pcd_attributes),
                         loc: out.loc(constructor.pcd_loc.0),
                     };

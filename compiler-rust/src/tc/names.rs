@@ -747,7 +747,6 @@ impl Scopes {
                 source,
             )?,
         };
-        let mut aliased = walk.steps.iter().any(|step| step.alias);
         while let Some(name) = walk.names.pop() {
             #[cfg(test)]
             super::steps::tick();
@@ -757,12 +756,14 @@ impl Scopes {
                 ModuleShape::Functor => return Err(MISSING),
             };
             // The unit's own name is before the paths of its items: the walk
-            // is then at the signature `route` when it reads from its table
-            // and no alias has led elsewhere.
+            // is then at the signature `route` when it reads from its table.
+            // No alias leads back to it: a manifest in a signature can name
+            // an alias of that signature only in a recursive group, where an
+            // alias to a member is refused (`Recmodule`,
+            // compiler/ml/env.ml:1123, typetexp.ml:71, 95).
             if self.signature_of(table) == route
                 && route != NONE
                 && self.imported_tables[(table.0 & !IMPORTED) as usize].unit == unit
-                && !aliased
             {
                 found.from_route = true;
                 walk.steps.clear();
@@ -785,7 +786,6 @@ impl Scopes {
                 found.signature = self.signature_of(table);
             } else {
                 let step = self.module_step(item);
-                aliased |= step.is_some_and(|step| step.alias);
                 walk.steps.extend(step);
                 at = At::Resolved(item);
             }
@@ -1250,8 +1250,8 @@ impl Scopes {
             return;
         }
         debug_assert_eq!(entry & (ARMED_MATCH | ARMED_IGNORED), 0, "the walk's own");
-        // Only what builds a constructor uses it (`cu_positive`, compiler/ml/
-        // env.ml:1826); a pattern and a private type change the text. Every other
+        // Only what builds a constructor or an exception uses it (`cu_positive`,
+        // compiler/ml/env.ml:1826, 1866); a pattern and a private type change the text. Every other
         // binder has only `USED`.
         let used = self.binders.used[entry as usize];
         if used & (USED | POSITIVE) == 0 && !self.unused_by_name(entry) {
@@ -1261,12 +1261,12 @@ impl Scopes {
     }
 
     /// O(1): a variable whose name starts with `_` or `#` may be unused
-    /// (compiler/ml/env.ml:1782, typecore.ml:5045).
+    /// (compiler/ml/env.ml:1782, typecore.ml:5045), the index of a loop too.
     fn unused_by_name(&self, binder: u32) -> bool {
         let at = binder as usize;
         matches!(
             self.binders.kind[at],
-            BinderKind::Let | BinderKind::Variable | BinderKind::Alias
+            BinderKind::Let | BinderKind::Variable | BinderKind::Alias | BinderKind::Index
         ) && matches!(
             self.names
                 .text(Key(self.binders.key[at]).name())

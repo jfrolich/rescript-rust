@@ -51,6 +51,7 @@ use super::segment::{
 };
 use super::template::{Child, Forward, RELATIVE, Template, child, parameters, slots};
 use super::unify::Checker;
+use crate::fast_hash::AHashMap;
 use bases::Bases;
 
 /// The parameters of the types without `expand::PLAIN_PARAMS`: as they are
@@ -228,6 +229,20 @@ pub struct ForeignType {
     pub instance: u32,
 }
 
+/// An exception of another unit that this unit names: 12 bytes. Two are the
+/// same when their paths are (`compiler/ml/types.ml:297`), so one has a row a
+/// spelling, as a type has. (R5b-6)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(C)]
+pub struct ForeignException {
+    /// An index of `Scopes::units`.
+    pub unit: u32,
+    /// A row of its segment's `extensions`.
+    pub extension: u32,
+    /// The spelling of its module, [`NONE`] without an alias on the way.
+    pub instance: u32,
+}
+
 /// Where a published type is read from: its unit, and the spelling of the
 /// module it is a member of. 8 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -275,13 +290,18 @@ pub struct ForeignTypes {
     params: Vec<Ty>,
     /// The modules this unit named through an alias, and what it read from them.
     pub instances: Instances,
+    /// The exceptions of other units this unit names, in the order met, and by
+    /// exception its row in `Decls::members`. A hash map for the reason of
+    /// `instances`; asked once an exception written. (R5b-6)
+    pub exceptions: Vec<ForeignException>,
+    exception_rows: AHashMap<ForeignException, u32>,
     /// Scratch of `Scopes::published_type`.
     walk: PathWalk,
 }
 
 impl ForeignTypes {
     /// Forget the unit: the entries it wrote, by its own list, and the list.
-    /// O(types entered + values used + what `instances` has), 1 step each; no pool is freed. `bases`, `slots` and
+    /// O(types entered + exceptions named + values used + what `instances` has), 1 step each; no pool is freed. `bases`, `slots` and
     /// `predefined` are the worker's, `forward` is dated by `generation`,
     /// which only grows. The pattern names every field.
     pub fn reset(&mut self) {
@@ -297,8 +317,15 @@ impl ForeignTypes {
             work,
             params,
             instances,
+            exceptions,
+            exception_rows,
             walk: _,
         } = self;
+        for exception in exceptions.drain(..) {
+            #[cfg(test)]
+            super::steps::tick();
+            exception_rows.remove(&exception);
+        }
         for row in rows.drain(..) {
             #[cfg(test)]
             super::steps::tick();
@@ -321,7 +348,10 @@ impl ForeignTypes {
     #[cfg(test)]
     pub fn live(&self) -> usize {
         let named = |slots: &[u32]| slots.iter().filter(|&&slot| slot != NONE).count();
-        named(&self.slots) + named(&self.value_slots) + self.instances.live()
+        named(&self.slots)
+            + named(&self.value_slots)
+            + self.instances.live()
+            + self.exception_rows.len()
     }
 
     /// What [`ForeignTypes::set_value`] kept for a value, or `NONE`. O(1): one
@@ -645,6 +675,9 @@ impl ForeignTypes {
             NONE => own_type(&mut c.g, row.type_index, &self.params),
             _ => stated,
         };
+        if stated.0 != NONE {
+            types.push(stated);
+        }
         self.close(c, declared, scopes, source, at, first_row)?;
         Ok(MemberRow {
             name,
@@ -652,6 +685,90 @@ impl ForeignTypes {
             types: first,
             flags,
         })
+    }
+
+    /// The row in `Decls::members` of an exception of another unit, and whether
+    /// this unit names it for the first time: then `new` is the one it gets, and
+    /// its index in `ForeignTypes::exceptions` is the last. One hash. (R5b-6)
+    pub fn exception(&mut self, exception: ForeignException, new: u32) -> (u32, bool) {
+        let row = *self.exception_rows.entry(exception).or_insert(new);
+        if row == new {
+            self.exceptions.push(exception);
+        }
+        (row, row == new)
+    }
+
+    /// The exception of another unit whose row in `Decls::members` is `member`;
+    /// `None` for one of this unit. The rows ascend: a binary search with a hash a
+    /// step. (R5b-6)
+    pub fn exception_of(&self, member: u32) -> Option<ForeignException> {
+        let rows = &self.exceptions;
+        let found = rows.binary_search_by_key(&member, |exception| self.exception_rows[exception]);
+        Some(rows[found.ok()?])
+    }
+
+    /// An exception of another unit translated for this one, as
+    /// [`ForeignTypes::member`] does a constructor: its name, the first of its types
+    /// in `types` and its flags. An inline record declines (R6e), and a stated result
+    /// (R6c).
+    ///
+    /// Cost: 1 step, 1 a node of its types and the entry of the types they name.
+    /// (R5b-6)
+    #[allow(clippy::too_many_arguments)]
+    pub fn exception_member(
+        &mut self,
+        c: &mut Checker,
+        declared: &mut DeclaredParams,
+        scopes: &mut Scopes,
+        source: &mut dyn UnitSource,
+        exception: ForeignException,
+        name: u32,
+        types: &mut Vec<Ty>,
+    ) -> Result<(Name, u32, u32), Declined> {
+        #[cfg(test)]
+        super::steps::tick();
+        let at = self.rows.len();
+        let first_row = c.types.rows.len();
+        let Scopes { names, units, .. } = &mut *scopes;
+        let segment = &*units[exception.unit as usize].segment;
+        let pools = &segment.signature;
+        let row = pools.extensions[exception.extension as usize];
+        let ConstructorArgumentsRow::Tuple(roots) =
+            pools.constructor_arguments[row.arguments as usize]
+        else {
+            return Err(Declined::InlineRecord);
+        };
+        // `exception E('a): exn`: what a pattern binds to the `'a` is an existential.
+        if row.result != NONE {
+            return Err(Declined::GadtMatch);
+        }
+        let mut flags = roots.len << MEMBER_ARGS_SHIFT;
+        let attributes = row.attributes.start as usize..;
+        for attribute in &pools.attributes[attributes][..row.attributes.len as usize] {
+            flags |= attribute_flag(segment.text(attribute.name));
+        }
+        if flags & MEMBER_WARNS != 0 && !has_reason(segment, row.attributes) {
+            flags &= !MEMBER_WARNS;
+        }
+        let name = names.intern(segment.text(name));
+        self.begin();
+        let first = types.len() as u32;
+        if roots.len != 0 {
+            // The roots of an exception are of one template.
+            let template = pools.roots[roots.start as usize].template;
+            let template = segment.templates[template as usize];
+            for root in roots.start..roots.start + roots.len {
+                let ty = self.reference(c, template, pools.roots[root as usize].ty);
+                types.push(ty);
+            }
+            let origin = Origin {
+                unit: exception.unit,
+                instance: exception.instance,
+            };
+            self.drain(c, scopes, source, origin, template)?;
+        }
+        self.close(c, declared, scopes, source, at, first_row)?;
+        Ok((name, first, flags))
     }
 
     /// The type index of a type, with a new row, still without its manifest,
