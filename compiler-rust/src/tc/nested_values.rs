@@ -22,7 +22,7 @@ use super::rows::{cell_mutable, cell_repr, field_repr, field_types};
 use super::scope::{BinderKind, HIDDEN, Key, Scopes, TableId};
 use super::segment::{EXTENDED, ExportKind, ExtraDescriptor, ModuleTypeRow, RowFieldKind, Segment};
 use super::unify::Checker;
-use super::unit::Worker;
+use super::unit::{Checked, Worker};
 use super::walk::typetexp::AnnotState;
 use crate::diagnostics::Warning;
 use crate::parse_arena::{LocIdx, ParseArena};
@@ -80,10 +80,17 @@ impl Compared {
     }
 }
 
+impl Checked<'_> {
+    /// [`values_of_unit`] of the unit held.
+    pub fn values(&mut self) -> String {
+        values_of_unit(self.worker())
+    }
+}
+
 /// The values the unit in `worker` exports, a line `value M.x: type` each and sorted;
 /// the unit's scope is still open. The path of a type of the unit has `^` before it, as in
 /// `exact_signature`. Cost: 1 step a member, and the types as they are printed.
-pub fn values_of_unit(worker: &mut Worker) -> String {
+pub(super) fn values_of_unit(worker: &mut Worker) -> String {
     let scopes = &worker.scopes;
     let (mut types, mut modules, mut values) = (Vec::new(), Vec::new(), Vec::new());
     let mut open: Vec<(TableId, String, bool)> = Vec::new();
@@ -195,7 +202,7 @@ pub(super) fn nested_values(signature: &str) -> String {
 
 /// Whose nodes [`Printer::print`] prints.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Nodes {
+pub(crate) enum Nodes {
     /// A declaration's own: every one is generic, and a variable's name is
     /// printed.
     Declaration,

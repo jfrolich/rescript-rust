@@ -602,7 +602,7 @@ where
                 let published = checked.publish(&checked_unit, deprecated).ok();
                 let warnings = checked.report(&checked_unit);
                 let values = published.is_none()
-                    .then(|| crate::tc::nested_values::values_of_unit(checked.worker()));
+                    .then(|| checked.values());
                 let compared = Some(crate::tc::nested_values::Compared { values, warnings });
                 return Accepted { published, compared, typed: None };
             }
