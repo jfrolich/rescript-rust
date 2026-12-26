@@ -588,7 +588,7 @@ fn a_question_without_an_answer_declines_the_unit() {
         worker.c.decline(Declined::PackageType);
         assert_eq!(
             answer(&mut worker, &unit).err(),
-            Some(declined.clone()),
+            Some(declined),
             "{text}"
         );
         assert_eq!(answer(&mut worker, &unit).err(), alone, "{text}");

@@ -1050,7 +1050,7 @@ impl<'a> Walker<'a> {
         frame
     }
 
-    /// [`Checker::unify`], which asks the unit what the kernel does not know: one place
+    /// [`Annot::unify`], which asks the unit what the kernel does not know: one place
     /// that says what answers in the walk. (CHECKER_REWRITE 10.28, decision 299)
     #[inline]
     pub fn unify(&mut self, left: Ty, right: Ty) -> Result<(), Clash> {
