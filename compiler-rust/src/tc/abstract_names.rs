@@ -34,7 +34,7 @@ impl AbstractNames {
     }
 
     /// The name of an existential (ctype.ml:966-969): `$a` for the variable `'a`,
-    /// `$Constructor` for one without a name. As [`AbstractNames::next`].
+    /// `$Constructor` for one without a name.
     pub fn existential(
         &mut self,
         names: &mut NameTable,
