@@ -353,7 +353,7 @@ pub fn current_record(
         ),
         None => Box::new(build_state.modules.iter()),
     };
-    let warned_files = build_state.warned_files.lock().unwrap();
+    let pointed_files = build_state.pointed_files.lock().unwrap();
     for (module_name, module) in modules {
         if module.package_name != package_name {
             continue;
@@ -422,7 +422,7 @@ pub fn current_record(
                 .interface
                 .as_ref()
                 .and_then(|interface| interface.compile_warnings.clone()),
-            warned_files: warned_files.get(module_name).map(|files| {
+            pointed_files: pointed_files.get(module_name).map(|files| {
                 let files: Vec<_> = files.iter().map(|file| file.to_string_lossy()).collect();
                 files.join("\n")
             }),
@@ -622,7 +622,7 @@ fn restore_warnings(build_state: &mut BuildCommandState, up_to_date: &dyn Fn(&st
     let Some(previous) = build_state.previous_in_process.as_ref() else {
         return;
     };
-    let mut warned_files = build_state.warned_files.lock().unwrap();
+    let mut pointed_files = build_state.pointed_files.lock().unwrap();
     for (module_name, module) in build_state.build_state.modules.iter_mut() {
         if !up_to_date(module_name) {
             continue;
@@ -641,9 +641,9 @@ fn restore_warnings(build_state: &mut BuildCommandState, up_to_date: &dyn Fn(&st
         if let Some(interface) = source_file.interface.as_mut() {
             interface.compile_warnings = stored.interface_warnings.clone();
         }
-        if let Some(files) = &stored.warned_files {
+        if let Some(files) = &stored.pointed_files {
             let files = files.lines().map(PathBuf::from).collect();
-            warned_files.insert(module_name.clone(), files);
+            pointed_files.insert(module_name.clone(), files);
         }
     }
 }
@@ -1287,14 +1287,14 @@ fn source_paths(module: &Module) -> Option<Vec<&Path>> {
 
 /// The newest of a module's own inputs: its sources, `config_time`, the newer
 /// of its package's and the root configuration, and the other files its recorded
-/// warnings give places in. `None` if one is unreadable.
+/// warnings and source maps give places in. `None` if one is unreadable.
 fn newest_own_input(
     module: &Module,
     config_time: Option<SystemTime>,
-    warned_files: Option<&str>,
+    pointed_files: Option<&str>,
 ) -> Option<SystemTime> {
     let mut newest = config_time?;
-    for file in warned_files.into_iter().flat_map(str::lines) {
+    for file in pointed_files.into_iter().flat_map(str::lines) {
         newest = newest.max(mtime(Path::new(file))?);
     }
     for time in source_times(module)? {
@@ -1388,7 +1388,7 @@ fn compute_module_times(build_state: &BuildCommandState) -> AHashMap<String, Mod
                     config_times[&module.package_name],
                     record
                         .and_then(|record| record.state.modules.get(module_name))
-                        .and_then(|row| row.warned_files.as_deref()),
+                        .and_then(|row| row.pointed_files.as_deref()),
                 ),
                 output,
                 js_confirmed_at,
@@ -1630,6 +1630,15 @@ fn recorded_row<'a>(build_state: &'a BuildCommandState, module_name: &str) -> Op
         .state
         .modules
         .get(module_name)
+}
+
+/// Keep the recorded [`BuildCommandState::pointed_files`] of a module that this build
+/// compiles for its interface only: its source map stays that of the last build.
+pub fn keep_pointed_files(build_state: &BuildCommandState, module_name: &str) {
+    let recorded =
+        recorded_row(build_state, module_name).and_then(|row| row.pointed_files.as_deref());
+    let files = recorded.into_iter().flat_map(str::lines).map(PathBuf::from);
+    build_state.add_pointed_files(module_name, files);
 }
 
 /// The metadata key, in the root package's record, of [`module_set_digest`].
