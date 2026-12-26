@@ -1767,20 +1767,20 @@ fn extract_concrete_type_decl_for_record_spread(
     ctx: &crate::types::context::TypeContext,
     env: &Env,
     ty: TypeExprRef,
-) -> Option<(Path, Vec<TypeExprRef>, crate::types::TypeDeclaration)> {
+) -> Option<(Path, crate::types::TypeDeclaration)> {
     let mut current = unwrap_poly_type(ctx, ty);
     let mut seen = HashSet::new();
 
     loop {
         let current_repr = ctx.repr(current);
-        let (path, args) = match &*ctx.get_desc(current_repr) {
-            crate::types::TypeDesc::Tconstr { path, args, .. } => (*path, *args),
+        let path = match &*ctx.get_desc(current_repr) {
+            crate::types::TypeDesc::Tconstr { path, .. } => *path,
             _ => return None,
         };
 
         let decl = find_type_decl_for_path(env, ctx, &path)?;
         if !matches!(decl.type_kind, crate::types::TypeKind::TypeAbstract) {
-            return Some((path, ctx.type_list(args).to_vec(), decl));
+            return Some((path, decl));
         }
 
         if !seen.insert(path.name()) {
@@ -2141,8 +2141,14 @@ fn expand_record_spread_label(
     // unwrap top-level Tpoly([], ..), then read the declaration before
     // expanding aliases, so concrete record spreads keep OCaml's lazy order.
     let spread_ty = unwrap_poly_type(ctx, label.ld_type);
-    let (spread_path, spread_args, source_decl) =
+    let (spread_path, source_decl) =
         extract_concrete_type_decl_for_record_spread(ctx, env, spread_ty)?;
+    // `extract_type_vars` (record_type_spread.ml:81-97) pairs the parameters of the
+    // record with the arguments as written, also those of an abbreviation of it.
+    let spread_args = match &*ctx.get_desc(spread_ty) {
+        crate::types::TypeDesc::Tconstr { args, .. } => ctx.type_list(*args).to_vec(),
+        _ => Vec::new(),
+    };
     let path_name = spread_path.name();
     if !visited.insert(path_name.clone()) {
         return None;

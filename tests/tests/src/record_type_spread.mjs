@@ -65,6 +65,11 @@ let v3 = {
   d: undefined
 };
 
+let swappedSpread = {
+  first: 1,
+  second: "b"
+};
+
 export {
   getY,
   getX,
@@ -75,5 +80,6 @@ export {
   v1,
   v2,
   v3,
+  swappedSpread,
 }
 /* No side effect */

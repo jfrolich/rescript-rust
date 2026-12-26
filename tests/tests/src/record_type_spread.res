@@ -67,3 +67,9 @@ type variant<'f> = One({...f<int>}) | Two({...f<string>}) | Three({...f<'f>})
 let v1 = One({a: "", b: 1, c: None, d: None})
 let v2 = Two({a: "", b: "1", c: None, d: None})
 let v3 = Three({a: "", b: true, c: None, d: None})
+
+// The arguments of an abbreviation go to the parameters of the record as written.
+type pair<'first, 'second> = {first: 'first, second: 'second}
+type swapped<'p, 'q> = pair<'q, 'p>
+type swappedSpread = {...swapped<int, string>}
+let swappedSpread: swappedSpread = {first: 1, second: "b"}
