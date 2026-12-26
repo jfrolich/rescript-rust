@@ -48,6 +48,8 @@ import sys
 ROOT = Path(__file__).resolve().parent.parent
 RECORD = re.compile(r"^debug: tc-(declined \w+|checked|compiled|general|left|refused|failed) (.+)$", re.MULTILINE)
 KEPT = re.compile(r"^debug: tc-kept (.+?): (.+)$", re.MULTILINE)
+# A package with a namespace whose types only a constraint names.
+COMPARED = ROOT / "tests/checker_tests/constraint_of_a_package"
 CHECKED = "Checked"
 COMPILED = "Compiled"
 # A plan of a derived item did not hold, and the unit has no other answer.
@@ -243,6 +245,25 @@ def lines_of(units):
     return sum(Path(unit).read_bytes().count(b"\n") for unit in units)
 
 
+def compared(executable, project, env, runtime):
+    """Both checkers on every unit of a project that has a finished build of the old one.
+    A unit whose published signature differs fails the build, and one that is not compiled
+    again, or declines, is not compared. Two builds."""
+    for checker in ("old", "both"):
+        build = subprocess.run([executable, "-vv", "build", str(project)],
+                               env=dict(env, RESCRIPT_CHECKER=checker),
+                               capture_output=True, text=True, timeout=60)
+        output = build.stdout + build.stderr
+        if build.returncode:
+            raise ValueError(f"{project.name}, checker {checker}: {output[-2000:]}")
+    units = answers(output, runtime)
+    missing = [path for path in project.rglob("*.res")
+               if units.get(str(path)) not in (CHECKED, COMPILED)]
+    if missing:
+        raise ValueError(f"{project.name}: not compared: {', '.join(p.name for p in missing)}")
+    print(f"{project.name}: {len(units)} units compared by both checkers")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rescript", type=Path, default=ROOT / "rewatch/target/release/rescript")
@@ -310,6 +331,9 @@ def main():
                                       for unit, reason in sorted(units.items())))
         return 0
     failed = changed = False
+    if args.corpus is None:
+        incremental = {name: value for name, value in env.items() if name != "RESCRIPT_FULL_BUILD"}
+        compared(executable, COMPARED, incremental, args.runtime.resolve())
     if args.corpus is None and args.bsc.exists():
         # After every build of ours, which removes what the OCaml one leaves. Ours go
         # first, so that a file the OCaml build does not write is not compared with itself.
