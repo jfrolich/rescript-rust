@@ -467,7 +467,7 @@ impl<'a> Walker<'a> {
             }
             PatternDesc::Ppat_construct(..) => {
                 self.w.pats.frames.push(frame);
-                return self.enter_construct_pattern(node, expected, loc);
+                return self.enter_construct_pattern(node, expected, loc, binds);
             }
             PatternDesc::Ppat_record(record) => {
                 self.w.pats.frames.push(frame);
@@ -1072,6 +1072,7 @@ impl<'a> Walker<'a> {
         node: PatIdx,
         expected: Ty,
         loc: u32,
+        binds: BinderKind,
     ) -> Result<PatFlow, Stop> {
         let arena = self.annot.arena;
         let PatternDesc::Ppat_construct(lid, arguments) = &arena.get_pat(node).ppat_desc else {
@@ -1082,7 +1083,12 @@ impl<'a> Walker<'a> {
         let stated = flags & MEMBER_RESULT != 0;
         if stated {
             if !self.annot.c.in_arm() {
-                return Err(Stop::Declined(Declined::GadtMatch));
+                if !self.w.stated_matches || binds != BinderKind::Let {
+                    return Err(Stop::Declined(Declined::GadtMatch));
+                }
+                if self.has_existentials(member) {
+                    return Err(self.refuse(ErrorKind::UnexpectedExistential, loc, NONE));
+                }
             }
             self.stated_head(member, expected)
                 .map_err(|_clash| self.pattern_clash(loc))?;
@@ -1115,7 +1121,7 @@ impl<'a> Walker<'a> {
         }
         self.w.values.extend_from_slice(&[member, NONE]);
         let typed = if stated {
-            let plain = self.w.pats.ors != 0;
+            let plain = self.w.pats.ors != 0 || !self.annot.c.in_arm();
             self.stated_types(member, expected, plain)
         } else {
             self.construct_types(member, expected).map(|_ty| ())

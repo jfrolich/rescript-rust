@@ -112,6 +112,7 @@ fn word(kind: ErrorKind) -> &'static str {
         }
         ErrorKind::WrongName | ErrorKind::NameTypeMismatch | ErrorKind::UnqualifiedGadtPattern => "name",
         ErrorKind::ConstructorArityMismatch => "arity",
+        ErrorKind::UnexpectedExistential => "existential",
         ErrorKind::InvalidInterval => "interval",
         ErrorKind::OrPatternVariables => "or-pattern",
         ErrorKind::OrPatternTypeClash => "or-clash",

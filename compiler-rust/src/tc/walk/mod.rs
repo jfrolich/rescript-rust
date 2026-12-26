@@ -322,6 +322,9 @@ pub enum ErrorKind {
     /// A pattern's constructor that states its result, whose name is not in scope.
     /// (R6c)
     UnqualifiedGadtPattern,
+    /// The constructor of a pattern has an existential type, and the pattern is of a
+    /// `let` that is no match. (R6c)
+    UnexpectedExistential,
     /// The path names a member of another type; [`NONE`] for the `Some` of an
     /// optional field (decision 99), which has no place either.
     NameTypeMismatch,
@@ -886,9 +889,15 @@ impl<'a> Walker<'a> {
                 let bindings = arena.vb_list(*bindings);
                 if let ([only], RecFlag::Nonrecursive) = (bindings, *recursive)
                     && !is_var(arena, only.pvb_pat)
-                    && self.names_stated(only.pvb_pat)
                 {
-                    return Err(Stop::Declined(Declined::GadtMatch));
+                    if !self.w.stated_matches {
+                        if self.names_stated(only.pvb_pat) {
+                            return Err(Stop::Declined(Declined::GadtMatch));
+                        }
+                    } else if arena.value_constraint(only.pvb_pat).is_none() && self.contains_gadt(only.pvb_pat)? {
+                        self.no_warning_scope(&only.pvb_attributes)?;
+                        return Ok(self.enter_switch(node, only.pvb_expr, walk));
+                    }
                 }
                 return self.enter_let(node, *recursive, bindings, walk);
             }

@@ -385,8 +385,29 @@ impl<'a> Walker<'a> {
         } else {
             self.commit_function(node, walk.expected, &params)?;
         }
+        if self.w.stated_matches && self.parameters_contain_gadt(&params)? {
+            if fun.is_async {
+                return Err(Stop::Declined(Declined::GadtMatch));
+            }
+            let slot = self.w.values.len() - params.len() - 1;
+            if self.w.values[slot] == NONE {
+                self.w.values[slot] = variable(&mut self.annot.c.g).0;
+            }
+            let result = Ty(self.w.values[slot]);
+            self.enter_stated_function(arena.nary_fun_body(fun), result);
+        }
         self.annot.scopes.enter();
         self.parameters(fun, &params, 0)
+    }
+
+    /// `has_gadts` (4076) of the parameters without a default.
+    fn parameters_contain_gadt(&mut self, params: &[FunParam]) -> Result<bool, Stop> {
+        for param in params.iter().filter(|param| param.p_default.is_none()) {
+            if self.contains_gadt(param.p_pat)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The parameters from `first` on, each in the scope of those before it
@@ -417,12 +438,19 @@ impl<'a> Walker<'a> {
                 ty
             };
             let mark = self.w.variables.len() as u32;
-            self.parameter(param.p_pat, ty)?;
+            if self.is_stated_function(frame) {
+                self.stated_parameter(param.p_pat, ty)?;
+            } else {
+                self.parameter(param.p_pat, ty)?;
+            }
             self.arm_variables(mark);
             self.bind_variables(mark);
         }
         self.w.frames[frame].state = 0;
-        let mut result = Ty(self.w.values[base + 1]);
+        let mut result = match self.is_stated_function(frame) {
+            true => self.stated_function_body(),
+            false => Ty(self.w.values[base + 1]),
+        };
         if fun.is_async {
             let first = params.first().expect("a function has a parameter");
             result = self.async_body(first.p_pat, result)?;
@@ -627,12 +655,17 @@ impl<'a> Walker<'a> {
             return self.parameters(fun, &params, frame.state as usize);
         }
         self.leave_scope();
-        let partial = self.check_parameters(frame.node, &params, types)?;
+        let (partial, body) = if self.is_stated_function(self.w.frames.len() - 1) {
+            let body = arena.nary_fun_body(fun);
+            (NONE, self.leave_stated_function(frame.node, body)?)
+        } else {
+            (self.check_parameters(frame.node, &params, types)?, child.ty)
+        };
         let ty = match self.w.values[base] {
             NONE => {
                 let result = match fun.is_async {
-                    true => self.promise(child.ty),
-                    false => child.ty,
+                    true => self.promise(body),
+                    false => body,
                 };
                 self.arrow(&params, types, result)
             }

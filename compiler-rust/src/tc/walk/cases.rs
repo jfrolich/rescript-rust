@@ -394,7 +394,7 @@ impl<'a> Walker<'a> {
 
     /// The same of the variables from `first` to `end`: that of the last, or the one
     /// that is there without any. O(1).
-    fn with_variables(&mut self, first: u32, end: u32) {
+    pub(super) fn with_variables(&mut self, first: u32, end: u32) {
         if first != end {
             let last = self.w.variables[end as usize - 1];
             self.annot.c.set_env(environment_of(last));

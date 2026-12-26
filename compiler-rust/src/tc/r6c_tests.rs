@@ -1336,3 +1336,190 @@ fn matches_through_a_path_have_ocamls_verdict() {
         assert_eq!(checked, declines, "{text}");
     }
 }
+
+/// Patterns of a `let` and of parameters, each after [`MATCHED`]: where OCaml's error
+/// starts, or `None`.
+const BINDINGS: &[(&str, Option<&str>)] = &[
+    ("let f = x => { let I(n) = x\n n }", None),
+    (
+        "let f = (type a, x: g<a>): int => { let I(n) = x\n n }",
+        None,
+    ),
+    ("let f = (type a, x: g<a>): a => { let I(n) = x\n n }", None),
+    (
+        "let f = (type a, x: g<a>, y: a): int => { let I(_) = x\n y }",
+        None,
+    ),
+    ("let f = x => { let K(v, h) = x\n h(v) }", None),
+    ("let f = x => { let K(v, _) = x\n v }", Some("2:2")),
+    (
+        "let f = x => { let K(v, h) = x and y = 1\n h(v) }",
+        Some("1:20"),
+    ),
+    ("let f = x => { let rec K(v, h) = x\n h(v) }", Some("1:24")),
+    (
+        "let f = (type a b, e: eq<a, b>, x: a): b => { let Refl = e\n x }",
+        None,
+    ),
+    (
+        "let f = (type a b, e: eq<a, b>, x: a): b => { let Refl = e and y = x\n y }",
+        Some("1:58"),
+    ),
+    (
+        "let f = (type a b, e: eq<a, b>, x: a): b => { let Refl: eq<a, b> = e\n x }",
+        None,
+    ),
+    (
+        "let f = (type a b, e: eq<a, b>, x: a): b => { let Refl: type c. eq<c, c> = Refl\n x }",
+        Some("1:51"),
+    ),
+    (
+        "let f = (type a b, e: eq<a, b>, x: a) => { let Refl = e\n (x: b) }",
+        None,
+    ),
+    (
+        "let f = (type a b, e: eq<a, b>, x: a) => { let y = { let Refl = e\n (x: b) }\n y }",
+        None,
+    ),
+    ("let Refl = (Refl: eq<int, int>)", None),
+    ("let r: eq<int, int> = Refl\nlet Refl = r\nlet y = 1", None),
+    ("let r = Refl\nlet Refl = r", None),
+    ("let k = K(1, x => x)\nlet K(v, h) = k", Some("2:5")),
+    ("let k = K(1, x => x)\nlet K(_, _) = k", Some("2:5")),
+    (
+        "let k = K(1, x => x)\nlet y = { let K(v, h) = k\n h(v) }",
+        None,
+    ),
+    (
+        "let f = (x: ex<(int, string)>) => { let P(a, b) = x\n (a, b) }",
+        None,
+    ),
+    ("let f = (Refl) => 1", None),
+    ("let f = (I(n)) => n", None),
+    ("let f = (type a b, Refl: eq<a, b>, x: a): b => x", None),
+    ("let f = (type a b, x: a, Refl: eq<a, b>): b => x", None),
+    ("let f = (type a b, Refl: eq<a, b>, x: a) => x", None),
+    ("let f = (type a b, Refl: eq<a, b>, x: a) => (x: b)", None),
+    (
+        "let f = (type a b c, Refl: eq<a, b>, Refl: eq<b, c>, x: a): c => x",
+        None,
+    ),
+    ("let f = (type a, I(n): g<a>, x: a): a => add(n, x)", None),
+    (
+        "let f = (type a, I(n): g<a>, S(s): g<a>): a => n",
+        Some("1:30"),
+    ),
+    ("let f = (K(v, h)) => h(v)", None),
+    ("let f = (K(v, _)) => v", Some("1:22")),
+    ("let f = (K(v, _), K(_, h)) => h(v)", Some("1:33")),
+    ("let f = (type a, I(_): g<a>, 3: a) => 1", None),
+    ("let f = (type a, 3: a, I(_): g<a>) => 1", Some("1:18")),
+    ("let f = (type a, I(_): g<a>, ~d: a=3) => d", Some("1:36")),
+    (
+        "let f = (type a, I(_): g<a>, x: a, ~d=add(x, 1)) => d",
+        None,
+    ),
+    (
+        "let f = (type a, x: a, ~d=add(x, 1), I(_): g<a>) => d",
+        Some("1:31"),
+    ),
+    (
+        "let f = (type a b, Refl: eq<a, b>, x: a, ~d: b=x) => 1",
+        Some("1:48"),
+    ),
+    (
+        "let f = (type a b, Refl: eq<a, b>) => (x: a) => (x: b)",
+        None,
+    ),
+    (
+        "let f: (eq<int, string>, int) => int = (Refl, x) => x",
+        Some("1:41"),
+    ),
+    ("let f: (g<int>, int) => int = (I(n), x) => add(n, x)", None),
+    ("let f: (k => int) = (K(v, h)) => h(v)", None),
+    (
+        "let h = (g: (g<int>, int) => int) => g(I(1), 2)\nlet y = h((I(n), x) => add(n, x))",
+        None,
+    ),
+    ("let f = (type a, (I(_), y): (g<a>, a)): int => y", None),
+    ("let f = (type a, (I(_), y): (g<a>, a)) => y", None),
+    ("let f = (type a, (y, I(_)): (a, g<a>)): int => y", None),
+    ("let f = (type a, I(_) as x: g<a>) => x", None),
+    (
+        "let f = (type a, q: g<a>, I(_): g<a>, y: a): int => switch q { | I(n) => add(n, y) | S(_) => 1 }",
+        Some("1:86"),
+    ),
+    (
+        "let f = (type a b, Refl: eq<a, b>, q: g<a>, y: b): int => switch q { | I(n) => add(n, y) | S(_) => 1 }",
+        None,
+    ),
+    (
+        "let f = (type a b, x: a, ~d={ let g = (Refl: eq<a, b>) => (x: b)\n g }) => 1",
+        None,
+    ),
+    (
+        "let f = (type a b, Refl: eq<a, b>, y: b, x) => eq(x, y)",
+        None,
+    ),
+    (
+        "let rec f = (type a, I(n): g<a>, x: a): int => add(n, x)",
+        None,
+    ),
+    ("let f = (type a, I(_) | S(_): g<a>) => 1", Some("1:18")),
+    (
+        "let f = (K(v, h): k) => { let K(w, i) = K(v, h)\n i(w) }",
+        None,
+    ),
+    (
+        "let f = (K(v, h): k, x) => { let K(w, _) = K(v, h)\n eq(x, w) }",
+        Some("2:8"),
+    ),
+    (
+        "let f = (type a b, y: b, x) => { let _ = eq(x, y); (Refl: eq<a, b>) => (x: a) }",
+        None,
+    ),
+    (
+        "let f = (type a b, y: b, x) => { let _ = eq(x, y); (Refl: eq<a, b>, z: int) => { let _ = (x: a); z } }",
+        None,
+    ),
+    (
+        "let f = (type a b, q: eq<a, b>, y: b, x) => switch q { | Refl if eq(x, y) => (Refl: eq<a, b>) => (x: a) | _ => (_) => y }",
+        Some("1:119"),
+    ),
+    (
+        "let f = (type a b, q: eq<a, b>, y: b, x) => switch q { | Refl if eq(x, y) => { let g = (Refl: eq<a, b>) => { let _ = (x: a); 1 }; g(q) } | _ => 1 }",
+        None,
+    ),
+    (
+        "let f = (type a b, q: eq<a, b>, y: b, x) => switch q { | Refl if eq(x, y) => { let g = (_: eq<a, b>) => { let _ = (x: a); 1 }; g(q) } | _ => 1 }",
+        Some("1:116"),
+    ),
+];
+
+/// A `let` of one binding is a match, any other refuses an existential; the parameters of
+/// a function share a scope, and each sees the equations of those before it.
+#[test]
+fn bindings_and_parameters_have_ocamls_verdict() {
+    let library = Library::new(&[]);
+    let mut side = library.worker();
+    side.worker.w.stated_matches = true;
+    let mut wrong = Vec::new();
+    let before = MATCHED.matches('\n').count() as i32;
+    for &(text, ocaml) in BINDINGS {
+        let says = match_says(&library, &mut side, &format!("{MATCHED}{text}\n"));
+        let says = says.map(|error| {
+            error.map(|place| {
+                let (line, column) = place.split_once(':').expect("a line and a column");
+                format!("{}:{column}", line.parse::<i32>().expect("a line") - before)
+            })
+        });
+        if says.as_ref().map(|error| error.as_deref()) != Ok(ocaml) {
+            wrong.push(format!("OCaml {ocaml:?}, here {says:?}: {text}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // OCaml accepts it, and today's checker stops with an internal error (`lower_args`).
+    let text = "let f = (~d=1, K(v, h)) => add(h(v), d)";
+    let checked = side.check(&format!("{MATCHED}{text}\n"));
+    assert!(checked.is_ok(), "{text}: {checked:?}");
+}

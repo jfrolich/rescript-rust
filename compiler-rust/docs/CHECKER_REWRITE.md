@@ -17557,7 +17557,7 @@ and a cheap `instance_level`.
     - the instance with existentials as new abstract types, then `unify_pattern` of its result with the expected type; plain unification inside an or-pattern or in such a `let` (1596-1598).
     `instance_constructor(Some(..))` gets the abstract types in the forwarding rows before the copy begins: one session, as in OCaml, and no second one.
     *As built* (`walk/stated.rs`): an open arm is what allows such a constructor, and the scope of the arm has the level of its new types. An existential is a node made before the copy session and put in the forwarding row of its variable (`Checker::instance_replacing`).
-    `...t` with such a constructor, a `let` and a parameter still decline.
+    `...t` with such a constructor still declines.
 362. **Names** (`get_new_abstract_name`, ctype.ml:905-929). `$a` for a variable `'a`, else `$Constructor`; `$'a` or `$` from `reify`; then numbered, passing over names already given. Two dense tables by name, a counter and a
     generation, cleared in O(1) by a new generation where `reset_type_variables` stands: a declaration and each item of a structure (typecore.ml:5173, 5185; typedecl.ml:316, 420, 1802, 1899, 2013). An attempt that is undone gives no name back, so
     the attempts of the exhaustiveness check count: `possible` must make as many as OCaml. The text of a later message in the same item shows it. The constructor of an existential is one word in its row, for the hint of printtyp.ml:1324.
@@ -17571,6 +17571,8 @@ and a cheap `instance_level`.
 365. **`let` and parameters.** A `let` of one binding, not recursive and without annotation, whose pattern contains a GADT is a match with one case (2675-2699): `Cases::Let`, which records use already, with function-style messages and the attributes of the binding on the pattern.
     Two bindings with `and`, `let rec`, and a `let` of a structure are not, and refuse an existential.
     A function has one scope for all parameters and ONE arm that grows from parameter to parameter (4034-4100): a default and a later pattern see the equations of the earlier ones. The checks of each parameter run at the base (4196-4231).
+    *As built* (`walk/stated.rs`): the arm of a parameter is a child of that of the parameter before it, and the walk stays in it, so a default and the body need nothing of their own. The values that the body names are copied before the parameters are typed.
+    Any other `let` types such a constructor in plain mode without an arm. An `async` function with such a parameter declines, and so does a `let` that is no match and can fail, until 368.
 366. **`separate`** (3987, 4305, 4706): with `LOCAL` set, the committed arrow, a label and a constructor are typed one or two levels up, generalized in structure and instantiated, so that an ambiguous instance of the expected type does not reach the
     arguments. One test of `Checker::gadt` at each. The levels are the table of decision 82 with three rows more. Where OCaml writes `instance env`, the walk calls `copy_in`; the 61 sites are listed in 8.11.
 367. **Undoing in the check.** `partial_pred` restores graph, level and environment (1925-1941). `Choice` keeps the length of the open arm's equations and `LOCAL`, 8 bytes more; taking a choice back cuts to them. `possible` begins an arm under the match's base and always drops it.

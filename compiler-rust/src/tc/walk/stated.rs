@@ -39,6 +39,9 @@ pub struct StatedMatch {
     pub values: u32,
     /// The type that is expected of the body being typed.
     pub body: Ty,
+    /// Of a function: its frame, and [`Ty`] of its result. Else [`NONE`] both.
+    pub function: u32,
+    pub result: Ty,
 }
 
 impl StatedMatch {
@@ -156,21 +159,23 @@ impl Walker<'_> {
         };
         self.w.values[slots + RESULT] = result.0;
         let values = self.w.stated_values.len() as u32;
-        self.copy_values(cases, run)?;
-        // `init_env` (4817-4825).
-        let c = &mut *self.annot.c;
-        c.g.begin_def();
-        let outer = c.arms.current;
-        c.begin_arm();
-        c.enter_instance_scope(c.g.level);
-        let base = c.end_arm();
-        c.g.begin_def();
+        for case in cases {
+            if let Some(pattern) = run.pattern(arena, case)
+                && self.contains_gadt(pattern)?
+            {
+                self.copy_values(case.pc_guard.into_iter().chain([case.pc_rhs]));
+            }
+        }
+        let (outer, base) = self.enter_match_scope();
+        self.annot.c.g.begin_def();
         let mut open = StatedMatch {
             outer,
             base,
             bodies: NONE,
             values,
             body: Ty(NONE),
+            function: NONE,
+            result: Ty(NONE),
         };
 
         let tags = self.w.pats.tags.len() as u32;
@@ -224,20 +229,15 @@ impl Walker<'_> {
     ///   switch q { | Refl if x == y => switch q { | Refl => (x: a) } | _ => 1 }
     /// ```
     ///
-    /// Cost: the expressions of these cases, so a match in n others is read n times, as in
+    /// A name copied before in this match is copied again, which nothing can tell. Cost:
+    /// the expressions of these cases, so a match in n others is read n times, as in
     /// OCaml, and a copy of the type of each name in them.
-    fn copy_values(&mut self, cases: &[Case], run: Run) -> Result<(), Stop> {
+    fn copy_values(&mut self, parts: impl Iterator<Item = ExprIdx>) {
         let arena = self.annot.arena;
         let mut names = Vec::new();
-        for case in cases {
-            if let Some(pattern) = run.pattern(arena, case)
-                && self.contains_gadt(pattern)?
-            {
-                for part in case.pc_guard.into_iter().chain([case.pc_rhs]) {
-                    let part = arena.get_expanded_expr(part);
-                    collect_lident_idents_in_expression(arena, part, &mut names);
-                }
-            }
+        for part in parts {
+            let part = arena.get_expanded_expr(part);
+            collect_lident_idents_in_expression(arena, part, &mut names);
         }
         names.sort_unstable();
         names.dedup();
@@ -258,7 +258,138 @@ impl Walker<'_> {
                 template: UNUSED,
             };
         }
+    }
+
+    /// The values have their own types again from the row `first` of
+    /// `WalkState::stated_values` on. 1 step a value, not counted.
+    fn restore_values(&mut self, first: u32) {
+        for (index, scheme) in self.w.stated_values.drain(first as usize..).rev() {
+            self.w.schemes[index as usize] = scheme;
+        }
+    }
+
+    /// `init_env` (4095-4102, 4817-4825): one level up, an arm without equations for the
+    /// scope of a match. The arm around it, and the new one, in which the caller
+    /// stands. O(1).
+    fn enter_match_scope(&mut self) -> (ArmId, ArmId) {
+        let c = &mut *self.annot.c;
+        c.g.begin_def();
+        let outer = c.arms.current;
+        c.begin_arm();
+        c.enter_instance_scope(c.g.level);
+        (outer, c.end_arm())
+    }
+
+    /// `type_function` up to its parameters, when a pattern of one contains a GADT
+    /// (4075-4104): a function has one scope for all of them. `parameters` have no
+    /// default: the pattern of one that has stands in a `let`. `result` is the function's
+    /// and a copy of it is the match's. [`Walker::copy_values`] of the body.
+    pub(super) fn enter_stated_function(&mut self, body: ExprIdx, result: Ty) {
+        self.w.rows.unbridged = true;
+        let values = self.w.stated_values.len() as u32;
+        self.copy_values(std::iter::once(body));
+        let result = self.annot.c.duplicate_type(result);
+        let (outer, base) = self.enter_match_scope();
+        self.w.stated.push(StatedMatch {
+            outer,
+            base,
+            bodies: NONE,
+            values,
+            body: Ty(NONE),
+            function: self.w.frames.len() as u32 - 1,
+            result,
+        });
+    }
+
+    /// The function of `frame` is one of [`Walker::enter_stated_function`]. O(1).
+    #[inline]
+    pub(super) fn is_stated_function(&self, frame: usize) -> bool {
+        let open = self.w.stated.last();
+        open.is_some_and(|open| open.function == frame as u32)
+    }
+
+    /// [`Walker::parameter`] in such a function (4109-4146), in an arm of its own inside
+    /// that of the parameter before it, where the walk stays: what follows sees the
+    /// equations of all before it.
+    pub(super) fn stated_parameter(&mut self, pattern: PatIdx, ty: Ty) -> Result<(), Stop> {
+        self.begin_patterns();
+        let (ty, taken) = match self.type_to_take(std::iter::once(pattern), ty) {
+            (ty, Taken::Whole) => (self.annot.c.duplicate_type(ty), Taken::Whole),
+            opened => opened,
+        };
+        let c = &mut *self.annot.c;
+        c.g.begin_def();
+        let rows = self.w.pats.rows.len();
+        let tags = self.w.pats.tags.len() as u32;
+        let before = c.arms.current;
+        c.begin_arm();
+        let expected = match taken {
+            Taken::Whole => c.copy_in(ty),
+            Taken::Opened => c.instance_partial(ty),
+        };
+        let mark = self.w.variables.len() as u32;
+        let pat = self.pattern(pattern, expected, BinderKind::Variable)?;
+        let arm = self.annot.c.end_arm();
+        self.annot.c.go_to(before);
+        self.close_tags_of(pat, tags..self.w.pats.tags.len() as u32)?;
+        self.keep_tags(pat, tags, (ty, taken));
+        let forced = self.annot.force();
+        self.annotated(forced)?;
+        let instance = self.annot.c.copy_in(ty);
+        self.annot.c.go_to(arm);
+        let own = self.w.pats.rows[pat as usize].ty;
+        self.with_variables(mark, self.w.variables.len() as u32);
+        self.unify_pat(pattern, own, instance)?;
+        self.set_environment();
+        self.leave_patterns(rows);
         Ok(())
+    }
+
+    /// What is expected of the body of such a function (4192): one more copy. The walk
+    /// over the type.
+    pub(super) fn stated_function_body(&mut self) -> Ty {
+        let open = self.w.stated.last_mut().expect("an open function");
+        open.body = self.annot.c.duplicate_type(open.result);
+        open.body
+    }
+
+    /// `type_function` after its body (4193-4248), without the checks of its parameters:
+    /// as [`Walker::leave_stated`]. The type of its result.
+    pub(super) fn leave_stated_function(
+        &mut self,
+        node: ExprIdx,
+        body: ExprIdx,
+    ) -> Result<Ty, Stop> {
+        let typed = self.w.stated.last().expect("an open function").body;
+        let typed = self.annot.c.copy_in(typed);
+        let open = self.w.stated.pop().expect("an open function");
+        self.annot.c.go_to(open.base);
+        self.set_environment();
+        self.restore_values(open.values);
+        let expected = self.annot.c.copy_in(open.result);
+        self.unify_exp(body, typed, expected)?;
+        self.leave_match_scope(node, open)?;
+        Ok(open.result)
+    }
+
+    /// The level and the arm of a match are left, and its type is brought to the level
+    /// around it, which an existential of it is not (4245-4248, 4933-4936).
+    fn leave_match_scope(&mut self, node: ExprIdx, open: StatedMatch) -> Result<(), Stop> {
+        self.annot.c.g.end_def();
+        let ty = self.annot.c.copy_in(open.result);
+        self.lower(node, ty)?;
+        self.annot.c.go_to(open.outer);
+        Ok(())
+    }
+
+    /// Whether `member`, which states its result, has an existential. As
+    /// `Checker::existentials`.
+    pub fn has_existentials(&mut self, member: u32) -> bool {
+        let row = self.decls.members[member as usize];
+        let mut found = SmallVec::new();
+        let arguments = &self.decls.types[row.types()];
+        self.annot.c.existentials(arguments, row.result, &mut found);
+        !found.is_empty()
     }
 
     /// `unify_pats` (4855-4858): the type of each pattern with `ty`, in its arm. The
@@ -321,9 +452,7 @@ impl Walker<'_> {
         let open = self.w.stated.pop().expect("an open match");
         self.annot.c.go_to(open.base);
         self.set_environment();
-        for (index, scheme) in self.w.stated_values.drain(open.values as usize..).rev() {
-            self.w.schemes[index as usize] = scheme;
-        }
+        self.restore_values(open.values);
         let result = Ty(self.w.values[slots + RESULT]);
         let expected = self.annot.c.copy_in(result);
         let typed = cases
@@ -333,11 +462,7 @@ impl Walker<'_> {
             let body = Ty(self.w.values[open.bodies as usize + at]);
             self.unify_exp(case.pc_rhs, body, expected)?;
         }
-        self.annot.c.g.end_def();
-        let ty = self.annot.c.copy_in(result);
-        self.lower(node, ty)?;
-        self.annot.c.go_to(open.outer);
-        Ok(())
+        self.leave_match_scope(node, StatedMatch { result, ..open })
     }
 
     /// `unify_head_only` (1285-1294): `expected` with the head of the result that
@@ -369,7 +494,11 @@ impl Walker<'_> {
     /// copy and one unification.
     pub fn stated_types(&mut self, member: u32, expected: Ty, plain: bool) -> Result<(), Clash> {
         let row = self.decls.members[member as usize];
-        let level = self.annot.c.arm_level();
+        // Without an arm, in a `let`, the member has no existential.
+        let level = match self.annot.c.in_arm() {
+            true => self.annot.c.arm_level(),
+            false => 0,
+        };
         let c = &mut *self.annot.c;
         let arguments = &self.decls.types[row.types()];
         let mut found = SmallVec::<[Ty; 4]>::new();
