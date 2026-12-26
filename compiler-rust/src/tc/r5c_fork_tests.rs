@@ -924,7 +924,7 @@ fn a_unit_of_the_new_road_is_read_without_a_conversion() {
 /// its reader gets a generic one (`newpersty`, compiler/ml/subst.ml:116-119).
 #[test]
 fn a_variable_an_expansion_drops_is_published_generic() {
-    let far = "type drop<'a> = int\ntype keep<'a, 'b> = array<'b>\nlet mk = (): array<drop<'a>> => []\nlet two = (): (drop<'a>, array<drop<'a>>) => (1, [])\nlet kept = (): keep<'a, int> => []\ntype rec k<_> = K(int): k<drop<'c>>\nlet one = () => 1";
+    let far = "type drop<'a> = int\ntype keep<'a, 'b> = array<'b>\nlet mk = (): array<drop<'a>> => []\nlet two = (): (drop<'a>, array<drop<'a>>) => (1, [])\nlet kept = (): keep<'a, int> => []\ntype rec k<_> = K(int): k<drop<'c>>\nlet one = () => 1\ntype box<'a> = {mutable v: array<'a>}\nlet box = (): box<'a> => {v: []}\nlet put = (b: box<'a>, x: 'a) => b.v = [x]\nlet str = (x: box<array<drop<string>>>) => x";
     for (case, reader) in [
         ("let v = Far.mk()", "let w = Case.v"),
         (
@@ -938,6 +938,12 @@ fn a_variable_an_expansion_drops_is_published_generic() {
         ("let k = Far.kept()", "let w = [Case.k, [1]]"),
         // The result a constructor states; of a literal it would be generalized.
         ("let v = Far.K(Far.one())", "let w = Case.v"),
+        // The variable of `r` is of the unit before the type is, so the `array` that takes
+        // its place, above the dropped variable, is not generic either.
+        (
+            "let r = Far.box()\nlet s = Far.put(r, Far.mk())\nlet q = [r]",
+            "let u = Far.str(Case.r)\nlet w = (Case.r, Case.q)",
+        ),
     ] {
         chains_agree(&[("Far", far), ("Case", case), ("Use", reader)]);
     }
