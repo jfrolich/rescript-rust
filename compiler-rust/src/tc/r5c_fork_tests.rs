@@ -998,6 +998,22 @@ fn gentype_reads_the_declarations_as_they_are_written() {
         let new = declarations(&library.registry, CheckerChoice::New, &[], text);
         assert_eq!(old, new, "{text}");
     }
+    // A form without a tree that only an argument nobody reads has: `rows::missing` finds
+    // its descriptor in the graph.
+    for (text, why) in [
+        ("type ph<'a> = int\ntype a = ph<[#a]>", Missing::PolyVariant),
+        (
+            "type ph<'a> = int\ntype a = ph<{\"x\": int}>",
+            Missing::Object,
+        ),
+    ] {
+        let old = declarations(&library.registry, CheckerChoice::Old, &[], text);
+        let _ = (compiled(), kept());
+        let new = declarations(&library.registry, CheckerChoice::New, &[], text);
+        assert!(!compiled(), "{text}");
+        assert_eq!(kept(), Some(why), "{text}");
+        assert_eq!(old, new, "{text}");
+    }
     // An annotated unit needs its values as well.
     declarations(
         &library.registry,
