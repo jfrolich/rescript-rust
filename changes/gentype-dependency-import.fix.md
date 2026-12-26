@@ -1,0 +1,1 @@
+- Rust compiler: import a dependency's type from its package in GenType's output, such as `shapes/src/Shape.gen`. The import named a file beside the generated one (`./Shape.gen`), which does not exist.

@@ -2276,26 +2276,33 @@ impl Library {
             segments: Vec::new(),
         };
         for &(name, text) in units {
-            let file = format!("{name}.res");
-            let compiled = compile_source_in_process(
-                text,
-                &file,
-                name,
-                &old_options(),
-                &library.registry,
-                false,
-                None,
-            );
-            let compiled = compiled.unwrap_or_else(|error| panic!("{name}: {error:?}"));
-            let unit = compiled.pers_struct.expect("a published unit");
-            library.segments.push((name.to_string(), segment_of(name, &unit)));
-            library.registry.register_module_arc(
-                name,
-                unit,
-                in_package(InMemoryModuleInfo::new(file.into(), true, Default::default(), false)),
-            );
+            let added = library.add(name, text, &old_options());
+            added.unwrap_or_else(|error| panic!("{name}: {error}"));
         }
         library
+    }
+
+    /// One unit more, or another of its name.
+    pub fn add(
+        &mut self,
+        name: &str,
+        text: &str,
+        options: &CompilerOptions,
+    ) -> Result<(), String> {
+        let file = format!("{name}.res");
+        let registry = &self.registry;
+        let compiled =
+            compile_source_in_process(text, &file, name, options, registry, false, None)
+                .map_err(|error| error.to_string())?;
+        let unit = compiled.pers_struct.expect("a published unit");
+        self.segments.retain(|(other, _)| other != name);
+        self.segments.push((name.to_string(), segment_of(name, &unit)));
+        self.registry.register_module_arc(
+            name,
+            unit,
+            in_package(InMemoryModuleInfo::new(file.into(), true, Default::default(), false)),
+        );
+        Ok(())
     }
 
     /// A worker of the new checker whose units can name these.

@@ -71,7 +71,8 @@ impl<'a> Walker<'a> {
     /// `i`th of those arguments.
     ///
     /// Cost: O(arguments); of the children's answers, [`Walker::commit_callee`]
-    /// once, and at the end the lowering of the callee's type and one unification.
+    /// once, for one function [`Walker::expect_promise`], and at the end the lowering
+    /// of the callee's type and one unification.
     pub(super) fn enter_apply(
         &mut self,
         node: ExprIdx,
@@ -81,11 +82,7 @@ impl<'a> Walker<'a> {
         self.push_frame(node, FrameKind::Apply, walk);
         // 2811: one more level, for a function that does not return.
         self.annot.c.g.begin_def();
-        let callee = Walk {
-            flags: CALLEE,
-            ..walk.infer()
-        };
-        Ok(self.child(apply.funct, callee))
+        Ok(self.child(apply.funct, walk.infer().with(CALLEE)))
     }
 
     /// The callee or an argument is typed: the next argument, or the result.
@@ -141,7 +138,7 @@ impl<'a> Walker<'a> {
             }
             let mut walk = open.walk.expect(expected);
             if apply.transformed_jsx && open.state == 0 && place & WRAPPED == 0 {
-                walk.flags = JSX_COMPONENT;
+                walk = walk.with(JSX_COMPONENT);
             }
             return Ok(self.child(argument, walk));
         }
@@ -304,7 +301,7 @@ impl<'a> Walker<'a> {
         let level = self.annot.c.g.level;
         if node.level >= level {
             for (_, argument) in args {
-                let loc = self.annot.arena.get_expr(*argument).pexp_loc.0;
+                let loc = self.location(*argument);
                 self.warn(WarningKind::UnusedArgument, loc, 0);
             }
         }
@@ -378,7 +375,7 @@ impl<'a> Walker<'a> {
                 self.w.matching.pending[found] = TAKEN;
                 let given = matches!(label, ArgLabel::Optional(_));
                 if given && !optional {
-                    let loc = self.annot.arena.get_expr(*argument).pexp_loc.0;
+                    let loc = self.location(*argument);
                     self.warn(WarningKind::NonoptionalLabel, loc, param.label);
                 }
                 let wrapped = if optional && !given { WRAPPED } else { 0 };
@@ -493,7 +490,7 @@ impl<'a> Walker<'a> {
             .position(|&next| next != TAKEN);
         let (label, argument) = &args[first.expect("an argument is left")];
         let label = self.annot.label(label).0;
-        let loc = self.annot.arena.get_expr(*argument).pexp_loc.0;
+        let loc = self.location(*argument);
         self.refuse(ErrorKind::ApplyWrongLabel, loc, label)
     }
 

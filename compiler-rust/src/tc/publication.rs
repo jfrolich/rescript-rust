@@ -11,7 +11,7 @@
 //! path, is asked here only; an expansion never does.
 
 use super::decl::{
-    ABSTRACT, DeclRow, IMMEDIATE, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_RENAMED, PREDEFINED,
+    ABSTRACT, DeclRow, EXN, IMMEDIATE, MEMBER_MUTABLE, MEMBER_OPTIONAL, MEMBER_RENAMED, PREDEFINED,
     PRIVATE, RECORD, RECORD_ARRAY, ROW_OF, VARIANT,
 };
 use super::decl_runtime::Represented;
@@ -27,7 +27,9 @@ use super::unify::Checker;
 use super::unit::{Item, Unit, Worker, exported};
 use crate::ident::IdentFlags;
 use crate::parse_arena::{LocIdx, ParseArena};
-use crate::parser::ast::{Attribute, PrimitiveRepr, TypeDeclaration, TypeKind, ValueDescription};
+use crate::parser::ast::{
+    Attribute, ExtensionConstructor, PrimitiveRepr, TypeDeclaration, TypeKind, ValueDescription,
+};
 use crate::types::variant_runtime::ValueShape;
 
 /// `Pdot`'s position when nobody says one (`nopos`, compiler/ml/path.ml). No
@@ -701,8 +703,8 @@ fn module_row(out: &mut Out<'_>, segment: &Segment, module: u32, parent: u32) ->
     )
 }
 
-/// What a type is of: `normalize_signature` changes those of values only
-/// (compiler/ml/typemod.ml:1732-1735).
+/// What a type is of: `normalize_signature` changes those of values only, not those of
+/// types and exceptions (compiler/ml/typemod.ml:1732-1735).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Of {
     Value,
@@ -876,6 +878,7 @@ pub(super) fn publish_unit(
     };
     let mut filled = 0;
     let (mut next_group, mut next_value) = (0, 0);
+    let mut extensions = w.extensions.iter();
     // The exports of the items before this one.
     let mut bound = 0;
     let mut arities = w.arities.iter().copied();
@@ -935,6 +938,24 @@ pub(super) fn publish_unit(
                     value.write(&mut out);
                 }
                 bound = end;
+                continue;
+            }
+            Item::Exception(tree) => {
+                let &binder = extensions.next().expect("a binder an exception");
+                let member = source.scopes.binders.payload[binder.0 as usize];
+                let member = decls.members[member as usize];
+                let first = out.w.root_count();
+                for &ty in &decls.types[member.types()] {
+                    let ty = publisher.node(&mut source.c.g, &mut out.graph, ty);
+                    out.w.root(ty);
+                }
+                publisher.fill(&mut filled, Of::Declaration, &mut source, &mut out);
+                out.w.close_scheme(first);
+                let path = publisher.path(&source, &mut out, EXN);
+                let order = out.w.rows.ordered_items.len() as u32;
+                let name = source.scopes.names.text(member.name);
+                let ident = out.binder(name, binder.0, order);
+                write_exception(&mut out, tree, name, ident, path, first);
                 continue;
             }
             Item::Declined(reason) => unreachable!("{reason:?} declined the unit"),
@@ -1084,6 +1105,40 @@ pub(super) fn publish_unit(
     let items = tail(out.w.rows.ordered_items.len(), 0);
     out.w.rows.signatures.push(items);
     out.w.finish(out.graph, row, NO_DIGEST)
+}
+
+/// The rows and the export of an exception whose types are the roots from `first`
+/// on, `ident` being its own and `path` that of `exn`. O(1) plus its name and attributes. (R5b-6)
+fn write_exception(
+    out: &mut Out<'_>,
+    tree: &ExtensionConstructor,
+    name: &str,
+    ident: u32,
+    path: u32,
+    first: u32,
+) {
+    let order = out.w.rows.ordered_items.len() as u32;
+    let arguments = ConstructorArgumentsRow::Tuple(tail(out.w.root_count() as usize, first));
+    let row = ExtensionRow {
+        path,
+        parameters: Range::default(),
+        arguments: push(&mut out.w.rows.constructor_arguments, arguments),
+        result: NONE,
+        attributes: out.attributes(&tree.pext_attributes),
+        loc: out.loc(tree.pext_loc.0),
+        private: false,
+        exception: true,
+    };
+    let declaration = push(&mut out.w.rows.extensions, row);
+    out.w.rows.ordered_items.push(SignatureItemRow {
+        ident,
+        declaration,
+        kind: SignatureKind::Extension,
+        status: ItemStatus::Extension(ExtensionStatus::Exception),
+    });
+    let payload = declaration | EXTENSION_PAYLOAD;
+    out.w
+        .export(0, name, ExportKind::Constructor, payload, order);
 }
 
 /// A value being written. Passed by reference, once a value.
