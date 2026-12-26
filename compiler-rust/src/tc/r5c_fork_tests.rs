@@ -10,6 +10,7 @@ use super::decl_oracle::{
     generate_mutual_variants, generate_optional, generate_records, generate_ring, generate_signs,
     generate_variants, generate_wild,
 };
+use super::member_oracle::PROMISES;
 use super::report_tests::{OLD, PROGRAMS, RAISED};
 use super::steps;
 use crate::cmi::persistent_env::{
@@ -278,12 +279,17 @@ fn compile_as_todays(library: &Library, opens: &[&[&str]], texts: &[&str]) {
 /// goes by the old road, for the reason named.
 #[test]
 fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
+    use Missing::{Assert, Async, Dict, LiteralSpread, LocalException, Loop};
     use Missing::{Coercion, LocalModule, LocalOpen, Module, Object, Open};
+    use Missing::{Exception, ExtensionPattern, Sequence, Template, Try};
     use Missing::{PatternSpread, PolyVariant};
-    let library = Library::new(&[(
-        "Far",
-        "let tag = x => switch x { | #a(n) => n | #b => 1 }\nlet o = {\"x\": 1}\ntype t = [#a | #b]",
-    )]);
+    let library = Library::new(&[
+        (
+            "Far",
+            "let tag = x => switch x { | #a(n) => n | #b => 1 }\nlet o = {\"x\": 1}\ntype t = [#a | #b]",
+        ),
+        ("Primitive_promise", PROMISES),
+    ]);
     let texts = [
         ("let x = #a", PolyVariant),
         (
@@ -318,6 +324,40 @@ fn a_unit_with_a_form_that_has_no_tree_goes_by_the_old_road() {
         ("open Far\nlet x = 1", Open),
         ("let f = () => {open Far\n1}", LocalOpen),
         ("let f = () => {module M = {let x = 1}\nM.x}", LocalModule),
+        // A `switch` with a tree, but for the cases of exceptions: they would be cases of
+        // the value. Only a named exception marks its pattern.
+        (
+            "let f = g => switch g() { | exception _ => 1 | n => n }",
+            Exception,
+        ),
+        (
+            "let f = g => switch g() { | n => (n, None) | exception e => (0, Some(e)) }",
+            Exception,
+        ),
+        (
+            "let f = g => switch g() { | exception _ => 1 | true => 2 | false => 3 }",
+            Exception,
+        ),
+        (
+            "let f = g => switch g() { | exception Not_found => 1 | n => n }",
+            ExtensionPattern,
+        ),
+        // Constructors by their syntax.
+        ("let x = Not_found", Exception),
+        ("let x = Failure(\"a\")", Exception),
+        ("exception E(int)", Exception),
+        ("exception E(int)\nlet x = E(1)", Exception),
+        ("exception F = Not_found", Exception),
+        ("let f = x => {exception E(int)\nx(E(1))}", LocalException),
+        ("let f = g => try g() catch { | _ => 1 }", Try),
+        ("let f = c => while c() { () }", Loop),
+        ("let f = g => { g(); 1 }", Sequence),
+        ("let f = x => `a${x}`", Template),
+        ("let x = dict{\"a\": 1}", Dict),
+        ("let f = x => [1, ...x]", LiteralSpread),
+        ("let f = x => assert(x)", Assert),
+        ("let f = async x => x", Async),
+        ("let f = async p => await p", Async),
         // An alias publishes nothing, a local one neither.
         ("let f = () => {module M = Far\n1}", Module),
     ];
@@ -519,6 +559,23 @@ const DEFAULTS: &[&str] = &[
 fn a_parameter_with_a_default_compiles_as_todays() {
     let library = Library::new(&[("Pervasives", OPERATORS)]);
     compile_as_todays(&library, &[&["Pervasives"]], DEFAULTS);
+}
+
+/// What an `async` function and an `await` are rewritten to in OCaml has a tree when it is
+/// written: a call. (R5b-6)
+#[test]
+fn a_written_promise_compiles_as_todays() {
+    let library = Library::new(&[("Primitive_promise", PROMISES)]);
+    let texts = [
+        "let f = e => Primitive_promise.unsafe_async(e)",
+        "let f: int => promise<int> = e => Primitive_promise.unsafe_async(e)",
+        "let f = (e: promise<int>) => Primitive_promise.unsafe_async(e)",
+        "let f = Primitive_promise.unsafe_async\nlet r = f(1)",
+        "let f = (p: promise<int>) => Primitive_promise.unsafe_await(p)",
+        "let f = e => Primitive_promise.unsafe_await(Primitive_promise.unsafe_async(e))",
+        "let f = (b, e) => b ? Primitive_promise.unsafe_async(Some(e)) : Primitive_promise.unsafe_async(None)",
+    ];
+    compile_as_todays(&library, &[&[]], &texts);
 }
 
 /// What the programs use of the runtime: the unified operators, where their rule asks for

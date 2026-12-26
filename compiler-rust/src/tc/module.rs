@@ -5,8 +5,8 @@
 use super::name_table::Name;
 use super::names::{ModuleShape, PathError};
 use super::scope::{
-    Binder, BinderKind, DEPRECATED, Found, HIDDEN, Key, NONE, Namespace, OPEN_OVERRIDE, POSITIVE,
-    Scopes, TableId, UnitSource,
+    Binder, BinderKind, DEPRECATED, Found, HIDDEN, JsField, Key, NONE, Namespace, OPEN_OVERRIDE,
+    POSITIVE, Scopes, TableId, UnitSource,
 };
 use crate::js_ir::printer::convert_ident_cow;
 
@@ -261,20 +261,13 @@ impl JsNames {
             super::steps::tick();
             let binder = scopes.log[at] as usize;
             let key = scopes.binders.key[binder];
-            let field = match scopes.binders.kind[binder] {
-                BinderKind::Let
-                | BinderKind::Variable
-                | BinderKind::Alias
-                | BinderKind::RelativeExternal
-                | BinderKind::Module
-                | BinderKind::ModuleAlias => scopes.heads[key as usize] == binder as u32,
-                BinderKind::Extension => true,
-                BinderKind::External
-                | BinderKind::Type
-                | BinderKind::Constructor
-                | BinderKind::Label
-                | BinderKind::FunctorParameter
-                | BinderKind::ModuleType => false,
+            let kind = scopes.binders.kind[binder];
+            let field = match kind.js_field() {
+                // Two exceptions of one name are two fields; a second module of a name
+                // is refused before.
+                _ if kind == BinderKind::Extension => true,
+                JsField::Value | JsField::Other => scopes.heads[key as usize] == binder as u32,
+                JsField::No => false,
             };
             if !field || scopes.binders.used[binder] & HIDDEN != 0 {
                 continue;

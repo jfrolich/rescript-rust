@@ -27,10 +27,10 @@ use crate::binary_ast::derive::plan::DerivedIdx;
 use crate::diagnostics::WarningConfig;
 use crate::parse_arena::{ExprIdx, LidentIdx, ModExprIdx, ParseArena};
 use crate::parser::ast::{
-    Attribute, Attributes, ConstructorArguments, ConstructorDeclaration, CoreTypeDesc, Loc,
-    ModuleBinding, ModuleExprDesc, OpenDescription, PrivateFlag, RecFlag, SignatureItem,
-    SignatureItemDesc, StructureItem, StructureItemDesc, TypeDeclaration, TypeDeclarationOrigin,
-    TypeKind, ValueBinding, ValueDescription,
+    Attribute, Attributes, ConstructorArguments, ConstructorDeclaration, CoreTypeDesc,
+    ExtensionConstructor, Loc, ModuleBinding, ModuleExprDesc, OpenDescription, PrivateFlag,
+    RecFlag, SignatureItem, SignatureItemDesc, StructureItem, StructureItemDesc, TypeDeclaration,
+    TypeDeclarationOrigin, TypeKind, ValueBinding, ValueDescription,
 };
 
 /// The parse tree of a unit: 24 bytes, passed once a unit and once an item.
@@ -59,6 +59,8 @@ pub enum Item<'a> {
     Types(bool, &'a [TypeDeclaration]),
     /// A `let`.
     Values(RecFlag, &'a [ValueBinding]),
+    /// `exception E(..)`, `exception F = E`.
+    Exception(&'a ExtensionConstructor),
     /// An expression that is an item, and the attributes of the item.
     Evaluated(ExprIdx, &'a Attributes),
     /// An external, or a value of an interface, and the location of the item (`val_loc`).
@@ -130,7 +132,7 @@ impl<'a> Items<'a> {
                     return value_item(arena, value, items[at].pstr_loc.0);
                 }
                 StructureItemDesc::Pstr_typext(_) => Declined::ExtensibleType,
-                StructureItemDesc::Pstr_exception(_) => Declined::Exception,
+                StructureItemDesc::Pstr_exception(declared) => return Item::Exception(declared),
                 StructureItemDesc::Pstr_module(binding) => return module_item(arena, binding),
                 StructureItemDesc::Pstr_recmodule(_) => Declined::RecursiveModule,
                 StructureItemDesc::Pstr_modtype(_) => Declined::ModuleType,
@@ -150,7 +152,7 @@ impl<'a> Items<'a> {
                     return value_item(arena, value, items[at].psig_loc.0);
                 }
                 SignatureItemDesc::Psig_typext(_) => Declined::ExtensibleType,
-                SignatureItemDesc::Psig_exception(_) => Declined::Exception,
+                SignatureItemDesc::Psig_exception(declared) => return Item::Exception(declared),
                 SignatureItemDesc::Psig_module(_) => Declined::Module,
                 SignatureItemDesc::Psig_recmodule(_) => Declined::RecursiveModule,
                 SignatureItemDesc::Psig_modtype(_) => Declined::ModuleType,
@@ -255,6 +257,7 @@ pub fn scan_unit(unit: &Unit<'_>) -> Result<(), Declined> {
             Item::Values(..)
             | Item::Evaluated(..)
             | Item::Declared(..)
+            | Item::Exception(_)
             | Item::Module(_)
             | Item::Open(_)
             | Item::Derived(_)
@@ -625,9 +628,9 @@ impl Worker {
         // `Ext_ident.convert` (compiler/ext/ext_ident.ml) leaves one as it is, without
         // a `$`, or puts `$$` before it, a word of JavaScript; so it gives the same
         // for the same name only (`module::tests::plain_names_stay_apart`), and so it does
-        // when `default` stays. An exception has to be asked for once it is built: it and
-        // a value can both be `E`.
-        let clash = match self.w.compare_js_names {
+        // when `default` stays. So values with plain names are apart; what is no value
+        // has the names compared (`BinderKind::js_field`).
+        let clash = match self.w.odd_names || self.scopes.binders.js_others {
             true => self.w.js_names.clash(&mut self.scopes, names.log, true),
             false => None,
         };
