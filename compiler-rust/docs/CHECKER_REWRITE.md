@@ -11895,7 +11895,7 @@ annotation node (N).
 | 19 | `name_recursion` (1656-1660) | nothing: it names the row of a fixed type, which is declined | | 0 |
 | 20 | `required`: `add_injectivity` of the written variances (1662-1667) | `Decls::properties` reads the marks from the parse tree (`Stated`, R5a-7) | | 1 a parameter |
 | 21 | `compute_properties_fixpoint env decls required ..` (1668-1672): on `env`, the environment BEFORE the group, to which the fixpoint adds the declarations itself each round; not on `newenv` | `Decls::properties` (R5a-7): immediacy, then `@immediate` (1420-1427), then the variances to their end by a work list, then the signs, with every variance final. The bytes of the group are read and written in place: 10.17 | `TypeTable::occurs` | 1 a node and part, again only when one grew |
-| 22 | `check_abbrev` each: re-exportation (1674; `check_coherence` raises `Definition_mismatch` 923, 925 and `Unavailable_type_constructor` 924) | declined (`Reexport`) | | 0 |
+| 22 | `check_abbrev` each: re-exportation (1674; `check_coherence` raises `Definition_mismatch` 923, 925 and `Unavailable_type_constructor` 924) | `Walker::reexport` (R6f) | `Declarations` | 1 a member, and its types |
 | 23 | the final declarations (1676-1680) | `Decls::properties` writes `TypeTable::variances`, `occurs`, `injective_bits` | | 1 a parameter |
 
 The 23 rows are the 23 steps of the first-pass reading of the pull
@@ -12000,9 +12000,7 @@ the two judges finds a reason, and in what order, is in 10.19.
 | `InlineRecord` | `A({x: int})`, an inline record definition (`ptype_origin`) | R6e |
 | `RecordSpread` | `{...a, x: int}` in a record type | R6e |
 | `VariantSpread` | `A | ...b` in a variant type | R6e |
-| `Reexport` | `type t = M.t = A | B`, `type t = u = {x: int}` | R6f |
 | `Arity` | a type of more than 65,535 parameters, a constructor of more than 65,535 arguments (10.17, decision 55) | none |
-| `PrivateType` | `type t = private ...` that is not a row | R6f |
 | `ObjectType` | `{"x": int}`, `{..}` in an annotation | R6b |
 | `PolyVariantType` | `[#a | #b]` in an annotation | R6b |
 | `PolyType` | `'a. 'a => 'a` (until R5a-2) | R5a-2 |
@@ -13473,8 +13471,7 @@ compiler, each program a file of its own.
     the row is a type without a definition, as a stub is.
 37. **What declines, by name:** a spread `RecordSpread`; an optional
     field, `@as` and any attribute of a field `RecordAttribute`; a record
-    in a record `InlineRecord`; `@unboxed` `Unboxed`; a manifest beside
-    the definition `Reexport`. An alias of a variable of a binder
+    in a record `InlineRecord`; `@unboxed` `Unboxed`. An alias of a variable of a binder
     declines as `PolyType` (10.12, decision 16), and is the only reason
     the generated records decline. Every attribute of a declaration is
     read: `@foo @unboxed` is `Unboxed`.
@@ -14279,7 +14276,7 @@ call. The numbers follow 10.17's.
     | Found by | Reasons | Why there |
     |---|---|---|
     | scan, by the kind of the item | `Expression`, `Module`, `RecursiveModule`, `ModuleType`, `Open`, `Include`, `Exception`, `ExtensionItem`, `DerivedItem`, `WarningAttribute` | the tree says it |
-    | scan, in a declaration | `WarningAttribute`, `Arity`, `Reexport`, `PrivateRow`, `PrivateType`, `ExtensibleType` (`type t += A` is an item), `RecordSpread`, `VariantSpread`, `InlineRecord`, `GadtConstructor` | the declaration's own fields say it |
+    | scan, in a declaration | `WarningAttribute`, `Arity`, `PrivateRow`, `ExtensibleType` (`type t += A` is an item), `RecordSpread`, `VariantSpread`, `InlineRecord`, `GadtConstructor` | the declaration's own fields say it |
     | scan, last | `Interface` | a fact of the unit |
     | walk, in an annotation | `ObjectType`, `PolyVariantType`, `PolyType`, `PackageType`, `ExtensionType`, `WarningAttribute` | the scan would walk every annotation a second time |
     | walk, by a name | `AbstractModule`, `FunctorApplication`, `ModulePath`, `AliasedLocalType`, `MissingType` | what a path names is known when it is looked up |
@@ -15227,10 +15224,10 @@ A worker that checks the whole application holds 306 kB of it at the end, 4 byte
 *Table 2 as measured* (`ForeignTypes::path_types`). Of 29,791 paths read in types of other units 25,010 have no alias
 before them, and of the 16,858 that repeat 89% are among these. After table 1 such a path costs less, so the limit was
 300 a line, and it was to be removed below 150. The row is by unit and path and is asked only without an alias before it:
-4 steps a use, was 14. The check goes from 11,502 to 11,349 a line, 154 less (1,336 units, 51,571 lines), and 184 less in
-the 985 units the limit was set on. By size: 2.8% in units of 1 to 9 lines, 1.5% to 49, 1.2% to 99, 0.7% to 299, 0.8% in
-longer ones; 125 units are dearer by more than 0.2%. A worker holds 189 kB of it at the end, and a unit resets 11 entries
-on average, at most 179. Measured with table 3 below it. It stays.
+4 steps a use, was 14. In the 985 units the limit was set on the check goes from 11,882 to 11,724 a line, 158 less: it stays, by
+little. Over the 3,136 units the checker takes at cb252416c6, 357,257 lines or 58% of the application, it goes from 9,336 to 9,251,
+85 less or 0.9%; by size 2.4% in units of 1 to 9 lines, 1.3% to 49, 1.2% to 99, 0.9% to 299, 0.7% in longer ones. 466 units are
+dearer by more than 0.2%. A worker holds up to 314 kB of it, and a unit resets 34 entries on average, at most 781.
 
 *Table 3, taken out again.* It kept which modules a path goes through (`Dep.a`, `Dep.b` and `Dep.t` had one answer), by the
 binder of the first name and the innermost open. The answers were right: six wrong versions failed and 30 programs with opens and
@@ -17086,10 +17083,6 @@ obligation.
   declaration's own (`cstr_inlined`, `of != Owner::Declared`, `types/derived.rs`) and refuses the unit.
   `Walker::constructor_obligation` has no such condition, so it would be a wrong accept. The slice that takes inline
   records adds the condition, `Stop::General`, and the program to `CONDITIONS`.
-- *A private type of the unit*, `@spice.encode type t = private A(int) | B`, which today's checker accepts, and the same with
-  `@spice.decode`, which it refuses: decline as `PrivateType`. The conditions are there
-  (`first_member` of a built label, `constructor_obligation`), untested for a type of the unit. The slice that takes private
-  types: `a_codec_of_a_private_type_waits_for_private_types` fails then and says what is to come.
 - *A name of the library that comes by an `include`*, or is a functor's parameter: `Spice`, `JSON`, `Option` or `Array`.
   They decline as `Include` or `ModuleType`, so no plan is judged there yet. One that the unit declares in a module, by an
   alias or by an `open` is judged: `a_unit_that_replaces_a_part_of_the_library`, plan against general form against today's
@@ -17099,6 +17092,132 @@ obligation.
 today's checker prints it; the printed types decide. (2) Whether `Walker::label` and today's `label_access` agree when the
 type of the record is only a variable: both take the first candidate, but the warning differs (223). (3) How many
 units fall back for a library that is curried or has other names; the census of the application had none.
+
+### 10.27 R6f as designed: interfaces, inclusion, private and re-exported types
+
+Replaces 6.9 (f). Decisions are numbered from 260. Built: the comparison of values, types and exceptions, the end of a unit
+with an interface, its coercion for the lowering (264), private types and re-exports, those of GADTs too. Not built: modules, the printed text of its warning 3 (such a unit keeps the old road). No figure is measured. Files without a directory are in
+compiler/ml. Every rule in the table below was put to OCaml. The code is `src/tc/include.rs`; arms in `decl.rs`, `unit.rs`, `walk/structure.rs`.
+
+260. **One comparison, three callers.** `Includes::include(have, want)` compares two structures: a unit with its interface, a module inside
+    both, and later (R6d) a structure with a module type. `Declarations::include` (`src/tc/same_declaration.rs`) compares two declarations: for an
+    item of a signature, and for `type t = M.t = A | B` (`check_coherence`, typedecl.ml:901). No third form of either.
+
+    ```rust
+    #[repr(C)] pub enum Wanted { Published { unit: u32, signature: u32 }, Local(TableId) }       // 12
+    /// A runtime item of the wanted signature, in its order.
+    #[repr(C)] pub struct Included { pub have: u32, pub item: u32, pub position: u32, pub how: How } // 20
+    pub enum How { AsIs, External(Ty), Structure(u32), Alias }                                     // 8
+    #[repr(C)] pub struct Inclusion { pub first: u32, pub len: u32, pub identity: bool }           // 12
+    /// `Checker`, `Scopes`, `Decls`, `AnnotState`, the schemes and the `UnitSource`: no `Walker`, since the kernel asks too, for packages (299).
+    pub struct Tables<'a> { .. }
+    impl Includes { pub fn include(&mut self, tables: &mut Tables<'_>, have: Structure, want: Wanted) -> Result<(), Stop>; }
+    impl Declarations { pub fn include(&mut self, tables: &mut Tables<'_>, have: u32, origin: Origin, declaration: u32) -> Result<bool, Stop>; }
+    ```
+261. **The substitution is one word a type, written before anything is compared** (includemod.ml:327-375 builds it whole, too).
+    - *Published*: `ForeignTypes::slots` says which type index a declaration of another unit has here. The slot of each type of the interface
+      gets the index of the IMPLEMENTATION's type of that name. What is translated from the interface afterwards, a value or a manifest, names the
+      implementation's types from the start. No signature is copied, and no node is made for a type that no compared item reads. The
+      slots written are listed by `Includes`, which `reset` empties: they are in no row of `ForeignTypes::rows`.
+    - *A module type of this unit* is R6d's: the wanted side is an instance `Read` whose entries are the pairs (297). No row of this unit
+      changes for a comparison, and none is put back.
+    - `t#row` gets the index of the implementation's `t` (includemod.ml:343-350); when that is missing, only `t` is reported.
+    - A type of a module in the interface is paired when that module is reached: nothing before it can name it.
+262. **The order**, OCaml's:
+    1. every item of the interface, in its order, is looked up by name and namespace. All that are missing are ONE error, before any comparison;
+    2. the items are compared in the order of the INTERFACE, a module with all its items at its place. The first that differs is the error;
+    3. a value: deprecation, `moregeneral`, the kinds. A declaration: deprecation, arity, `private`, manifest or constraint, runtime annotation,
+       unboxed, `@tag`, members, immediate, variance (includecore.ml:562-706). Each only when those before it hold; members collect all their differences.
+
+    The order of the values decides the verdict: `let r = ref(None)`, `let s = r` against `ref<option<int>>` and `ref<option<string>>` fails at `s`. So
+    `moregeneral` runs with `inst_nongen`, and the links it writes to the implementation's weak variables stay.
+263. **A pair is found in O(1)**: a name of the interface is interned once, `Scopes::declared_in` gives the binder of the unit; in a module one
+    search of its table. The last value of a name counts, on both sides (106). A name that only an `open!` of a `%%private` module brings is missing.
+264. **The coercion is a result of the comparison**, `Includes::rows`, and nobody derives it again.
+    - `position` is the place among the implementation's runtime items (values, exceptions, modules; no external, type or `%%private`; a hidden value of a
+      unit counts, one of a module does not: typemod.ml:1309 against 1848). One pass in the order of the binders writes it once a structure, by binder. The bridge
+      reads it for `id_pos_list` too.
+    - `How::External` is an external the interface shows as a value, with the interface's type in this unit's nodes (`Tcoerce_primitive`). An external that is
+      one on both sides has no row. `identity` is OCaml's `simplify_structure_coercion`: all as they are, in place, and none left over.
+    - *Readers.* `bridge/rows.rs` makes `ModuleCoercion` from the rows, 1 step a row, and the driver does not ask `check_compunit_inclusion_for_errors`: with it there would be two
+      answers. The exports of the JavaScript follow from that coercion, in the order of the interface. Publication reads nothing: the interface's own compile has
+      published, and the implementation publishes nothing.
+265. **The end of a unit with an interface** (typemod.ml:1831-1856). `check_js_names` and `check_nongen_schemes` are NOT asked of the implementation. The inclusion
+    runs in place of `Scopes::mark_exported`, before the delayed checks: a match on a weak variable is checked with the type the interface gives it.
+    The interface is read with `UnitSource::interface`, past the rule that hides a unit from itself, and is not logged as read. A unit whose interface is not found declines.
+    A unit without an interface keeps today's end, without a comparison: its signature is included in itself but for one case, a `t#row` in a value (R6b).
+266. **Marks.** A pair marks the implementation's value, type or module as used, before it is compared (1217-1236 of env.ml). Constructors are
+    marked when both sides are variants: POSITIVE when the implementation's type is private or the interface's is public, else PRIVATIZE. So an abstract type warns 37 for each
+    constructor nothing uses, a type made private says "never used to build values". An exception the same, 38. What has no pair is not marked: 32, 34, 60.
+    Warning 3 is told by the inclusion, at the file: the implementation deprecates and the interface does not. It has the set the UNIT began with, which has
+    each `@@warning` before the first item; neither a later one nor one on the item changes it. A `@deprecated` without a `reason`, which says nothing at a use, is told here. For constructors it comes in the order of the wanted declaration, also when the order is the error.
+267. **Two declarations, read the same way.** `Side` is a type index of the unit or a `ForeignType`. Both are read into one shape: parameters, manifest, and the types of all
+    members as nodes over THOSE parameters. A foreign one is translated in one session, `ForeignTypes::declaration`, not member by member:
+    `Ctype.equal` takes the parameters and all arguments at once (PR#7378), so they must share. The members are lined up in place; a table by name is
+    made only when the names differ somewhere (`align`, includecore.ml:377). All label types are one call of `equal`; a second round, label by label, runs after a failure only. Built as `Shape`.
+    What a declaration says of its values at run time is compared too (includecore.ml:527-566, 443-470): the layouts of two variants constructor by constructor, the
+    names of labels, `@tag`, `@unboxed`; `Decls::has_shape` asks what an annotation of the interface wants of the unit's own type.
+268. **Re-exports.** The manifest's HEAD as written is looked up, not expanded: `Z.v = A` for an abbreviation `v` of `X.t` is refused, "kinds differ". The arguments
+    must be the parameters, in order. The declaration is asked with `equality`, which marks the constructors of both. Its own type is not substituted: it has the manifest, expands to
+    the other type, private or not, and `type rec t = X.t = private A | B(t)` is accepted. Built: `Declarations::reexport`, asked by `Walker::type_item` after the group; the manifest of a data type is an abbreviation for the kernel (`ABBREV | DATATYPE`).
+    A member of a KNOWN type is the innermost in scope of that type or of one that repeats it (`disambiguate_by_type`, typecore.ml:1011): after `open! Mid`, where `v = Far.t = private A`,
+    `let x: Far.t = A` is refused. So `Walker::of_type` walks the candidates, but only of a type the unit repeats (`Members::repeated`) or below an open of a unit
+    that repeats one (`UnitSlot::repeats`, `OPEN_REPEATS`); every other member is still found by position.
+269. **Private types that are no row.** The kernel has them (`expand::PRIVATE`, `ExpandMode::Opt`). Built: the bit in `Decls::enter`, and `PRIVATE` in place of `ABBREV` in its `TypeInfo` (`decl::expansion_flag`); decision 56's variance from
+    the source instead of by hand; well-foundedness through the manifest as for a public one; building a private constructor or record is an error, matching and reading are not; writing a
+    mutable field is warning 111. A manifest against a private one of the interface is expanded step by step, privately, until it is equal (`check_super`, includecore.ml:156-166).
+270. **Errors.** `ErrorKind::NotIncluded`, with the pair and a row for each difference; the text is R8c's. The place needs three cases, so it is an enum: the implementation's item for a
+    value or type of the unit itself; the INTERFACE's item when exactly one is missing in the unit itself; the file for all others, so for two missing, an exception, and everything in a module.
+271. **What waits for others.** The module rows of a publication are R6d's (302), and an interface with `module M: {..}` (found by a text search in 9 of 45 of the runtime and 10 of 44 of `tests/tests`) waits for them,
+    as do `module type`, functors and `include` in an interface (6 of 44). So step 3 is pushed in two parts: interfaces of values, types and exceptions, then the arm for modules.
+272. **Decision 152's three programs** are accepted by OCaml. The checks of 10.16 name a part by its index: a row's tag or an object's field will have its place in the sorted
+    row. Written when the rows are on the branch; if a check needs more, it is said here with its OCaml line before it is built.
+
+**Rules, with programs.** The left of `/` is the implementation, the right the interface.
+
+| Rule | Accepted | Refused |
+|---|---|---|
+| hidden abbreviation in another item | `t = int`, `x = 1` / `t`, `x: t` | in a module, `M.t = string`, `x = 1` / `x: t` |
+| a weak variable | `ref(None)` / `ref<option<int>>`; hidden; `/ ref<option<t>>` for a later `t = int` | `/ ref<option<'a>>`; `/ ref<option<t>>` for a later `t = A` |
+| generality | `x => x` / `int => int`; `#a`, `#b`, `_` / `[#a \| #b] => int` | `int => int` / `'a => 'a`; `[< #a \| #b]` / `[> #a]` |
+| below a polymorphic field | the same | `'a. array<'a> => int` / `'a. 'a => int` |
+| arity, labels | `(~x=1, ()) => x` / `(~x: int=?, unit) => int` | `(int, int) => int` / `int => int => int`; `int` / `~x: int` |
+| two items of one name | `x = 1; x = "a"` / `x: int; x: string` | / `x: string; x: int` |
+| private | public / private; private / abstract; `t = u`, `u = int` / `private int`; `t = v`, `v = private u` / `private u` | private / public, a type or a variant |
+| a private row | `[#a \| #b]` / `private [> #a]` | `[#b]` / the same |
+| `t#row` in a value | `f` hidden by the interface | `f: t => [> #a]` shown, or no interface |
+| an external | / `let`, also a constant; the same external | `let` / external; another primitive; `(int, int) => int` / `fn` for that type |
+| a constructor | | another order; `A((int, int))` / `A(int, int)`; `@as`, `@unboxed`, `@tag`, an inline record that differ |
+| a stated result | `V('b): t<'b>` / `V('a): t<'a>` | `B: t<int>` / `B: t<bool>`; `A: t` / `A`; `E('a, 'a): t<int>` / `E('a, 'b): t<int>` |
+| a parameter | `t<'a> = int` / `t<'a>`, and `t<int> => t<string>` for the identity on it | invariant / `+'a`; `constraint 'a = int` / none |
+| a re-export | `Y.t`, itself `X.t` / `X.t`; one / a plain variant | a plain variant / a re-export; an abbreviation / a variant; `t<'a, 'b> = X.t<'b, 'a>`; `t = X.t<int>`; `X.t` private or abstract; `= int = A` |
+| a type by two paths | `X.N.A` / `X.M.t` for `N = M` | |
+| an exception | `F = E` / `F`; `E(int)` / `E(t)` for `t = int`; a deprecated one, without warning 3 | `E((int, string))` / `E(int, string)` |
+| a module | an alias / a signature; `X.M` / `X.K` for `K = M` | a structure / an alias |
+| JavaScript names | two of one name, hidden | in the interface itself |
+
+*A correction to R6b as designed.* It says that a `t#row` in a value is refused also when an interface hides the value. OCaml accepts that, with warning 32: only the
+written signature is compared (typemod.ml:1848). The rule holds for the inferred one.
+
+**Expected instructions**, estimated from 3.3; to be contradicted by measuring.
+
+| Part | Each |
+|---|---:|
+| an item paired and marked; a coercion row | 150; 20 |
+| a value: translation, two copies of the wanted type and one of ours, the walk, a node of its type | 300 |
+| a type: abstract; a member | 200; 300 |
+
+**Steps** at 1,000 and 10,000: values in the same order, in reverse, and each name twice; missing items; types that name each other; constructors and labels, the same and
+renamed; modules side by side and nested; private abbreviations in a chain; a coercion of all externals. Each a constant a unit of input; but n constructors of a type with p parameters are n * p, as in OCaml.
+
+**Wrong bodies the tests must catch**: slots not taken back after a unit; pairs written while comparing; `inst_nongen` false; the links undone; order of the implementation; PRIVATIZE for
+POSITIVE; hidden values not counted in a unit, or counted in a module; the delayed checks first; the head of a re-export expanded; members compared each with parameters of its own.
+
+**Shown by** pairs of files: the interface is the printed type of the implementation, then changed in one place, half of them wrong, with a third unit that uses the exports. Compared with today's
+checker and OCaml: verdict, place, warnings, the coercion, the JavaScript in both module formats, and the interface's `.cmi` node for node.
+
+**Unsure.** (1) Answered: the order of the binders is that of OCaml's signature, in a unit and in a module (`the_binders_of_a_module_are_in_the_order_of_its_signature`); `...rest` in a record pattern, which declines, would not be. (2) Whether anything reads the
+units an interface names as read by its implementation (165); the comparison under `both` decides. (3) Answered by 297: R6d takes neither ALIAS rows nor a form of its own.
 
 ### 10.28 R6d as designed: module types, functors, `include`, packages, `module rec`
 
