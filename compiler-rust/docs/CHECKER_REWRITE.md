@@ -16718,7 +16718,7 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
     Descriptions, built: `bridge/members.rs`. `Descriptions::label` and `::constructor` take the
     type index, its path and the position, and call the builders of today's environment on the
     declaration found in the environment of 164: 1 step a member the first time a type is asked
-    for, then O(1). Their types are those of the declaration; a reader that needs the instance
+    for, then O(1) (labels: 178). Their types are those of the declaration; a reader that needs the instance
     puts it in a copy. `external` makes the `ValueDescription` of an external from the parse
     tree, its declared type and its arity, since one that a later value hides is not published.
 169. **A value that is not published**, because a later one has its name, is still an item of
@@ -16764,6 +16764,11 @@ source map. The output is today's.
     `Annot::find_type` left the type index (`CoreTypeRow::type_index`): no second lookup, so a name that an
     open or a later declaration has too is the one it was there. 1 step a node, only when GenType asks; the
     lowering keeps a placeholder. A form without a tree (`forms::written`) has kept the unit on the old road before.
+
+178. **A label is copied when it is asked for.** The array of a record's descriptions is made once and shared
+    with the context's table (`TypeContext::alloc_label_family`). `Descriptions::label` copies the one label a node
+    names, not every label of its record: 1 step a label for the array, 1 for each label asked for
+    (`descriptions_are_linear`).
 
 179. **The tree's environment has no opens.** `Pervasives`, `Stdlib` and the opens of the command line were
     opened for each unit, only to look the values of other units up by name once more. The walk has resolved
