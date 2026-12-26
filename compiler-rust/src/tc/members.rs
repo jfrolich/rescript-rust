@@ -14,8 +14,8 @@ use super::name_table::Name;
 use super::names::{ModuleShape, PathError, PathErrorKind, TypeTarget};
 use super::pattern::FIELD_OPTIONAL;
 use super::scope::{
-    Binder, BinderKind, Candidates, Found, Key, Namespace, OPEN_OVERRIDE, ResolvedKind, TableId,
-    UNIT_MASK, WarningKind,
+    Binder, BinderKind, Candidates, Found, Key, Namespace, OPEN_OVERRIDE, ResolvedKind, Scopes,
+    TableId, UNIT_MASK, WarningKind,
 };
 use super::segment::{DECL_PRIVATE, DECL_UNBOXED, DeclarationKind, EXTENSION_PAYLOAD};
 use super::template::RELATIVE;
@@ -505,7 +505,7 @@ impl<'a> Walker<'a> {
     }
 
     /// The name of the member of `owner` at `position`, used or not. One
-    /// `NameTable::intern` for one of another unit that is not.
+    /// `Scopes::segment_name` for one of another unit that is not.
     pub fn member_name(&mut self, owner: u32, position: u32) -> Name {
         let run = self.members_of(owner);
         let name = self.decls.members[run.at(position) as usize].name;
@@ -517,7 +517,7 @@ impl<'a> Walker<'a> {
         let segment = &*scopes.units[row.unit as usize].segment;
         let declared = segment.type_declarations[row.declaration as usize];
         let member = segment.members[(declared.members + position) as usize];
-        scopes.names.intern(segment.text(member.name))
+        scopes.segment_name(row.unit, member.name)
     }
 
     // ----- By name -----
@@ -549,8 +549,14 @@ impl<'a> Walker<'a> {
         let mut labels = Labels::default();
         if foreign {
             let row = self.annot.st.foreign.rows[run.row as usize];
-            let scopes = &mut *self.annot.scopes;
-            let segment = &*scopes.units[row.unit as usize].segment;
+            let Scopes {
+                names,
+                units,
+                segment_names,
+                ..
+            } = &mut *self.annot.scopes;
+            let slot = &units[row.unit as usize];
+            let segment = &*slot.segment;
             let first = segment.type_declarations[row.declaration as usize].members as usize;
             for (position, member) in segment.members[first..first + run.len as usize]
                 .iter()
@@ -558,7 +564,7 @@ impl<'a> Walker<'a> {
             {
                 #[cfg(test)]
                 super::steps::tick();
-                let name = scopes.names.intern(segment.text(member.name));
+                let name = segment_names.name(names, slot, member.name);
                 pairs.push([name.0, position as u32]);
                 // Bits 0 and 1 of a label's flags (bridge/from_old.rs).
                 labels.add(member.flags & 2 != 0, member.flags & 1 != 0);

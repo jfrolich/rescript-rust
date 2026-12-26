@@ -639,8 +639,14 @@ impl ForeignTypes {
         super::steps::tick();
         let at = self.rows.len();
         let first_row = c.types.rows.len();
-        let Scopes { names, units, .. } = &mut *scopes;
-        let segment = &*units[row.unit as usize].segment;
+        let Scopes {
+            names,
+            units,
+            segment_names,
+            ..
+        } = &mut *scopes;
+        let slot = &units[row.unit as usize];
+        let segment = &*slot.segment;
         let pools = &segment.signature;
         let decl = segment.type_declarations[row.declaration as usize];
         let published = segment.members[(decl.members + position) as usize];
@@ -698,7 +704,7 @@ impl ForeignTypes {
             },
             root => segment.templates[pools.roots[root as usize].template as usize],
         };
-        let name = names.intern(segment.text(published.name));
+        let name = segment_names.name(names, slot, published.name);
         self.begin();
         for at in 0..u32::from(decl.arity) {
             let param = pools.roots[(decl.params + at) as usize].ty;
@@ -1049,14 +1055,22 @@ impl ForeignTypes {
                         ExtraDescriptor::Univar(name) => {
                             let name = match name {
                                 NONE => NONE,
-                                name => scopes.names.intern(segment.text(name)).0,
+                                name => scopes.segment_name(unit, name).0,
                             };
                             node.a = c.extras.univar(name);
                             return Ok(node);
                         }
                         ExtraDescriptor::Field { name, mutability } => {
+                            let Scopes {
+                                names,
+                                units,
+                                segment_names,
+                                ..
+                            } = &mut *scopes;
+                            let slot = &units[unit as usize];
+                            let segment = &*slot.segment;
                             let text = segment.text(name);
-                            let name = scopes.names.intern(text).0;
+                            let name = segment_names.name(names, slot, name).0;
                             c.extras.names.add(name, text);
                             // A cell a field: only an open row settles one, and
                             // a declaration's is a private type's, never written.
@@ -1085,8 +1099,14 @@ impl ForeignTypes {
                 let first = node.b;
                 node.b = c.g.params.len() as u32;
                 for at in 0..node.arity() {
-                    let Scopes { names, units, .. } = &mut *scopes;
-                    let segment = &*units[unit as usize].segment;
+                    let Scopes {
+                        names,
+                        units,
+                        segment_names,
+                        ..
+                    } = &mut *scopes;
+                    let slot = &units[unit as usize];
+                    let segment = &*slot.segment;
                     let params = match shared {
                         None => {
                             parameters(&segment.template_params, &segment.template_pools, template)
@@ -1097,7 +1117,7 @@ impl ForeignTypes {
                     let label = match param.label {
                         NONE => NONE,
                         label => {
-                            let name = names.intern(segment.text(label >> 1));
+                            let name = segment_names.name(names, slot, label >> 1);
                             name.0 << 1 | label & 1
                         }
                     };
@@ -1130,14 +1150,21 @@ impl ForeignTypes {
     ) -> Result<u32, Declined> {
         let start = c.extras.row_fields.len() as u32;
         let fields = published.fields;
-        let segment = &*scopes.units[origin.unit as usize].segment;
+        let Scopes {
+            names,
+            units,
+            segment_names,
+            ..
+        } = &mut *scopes;
+        let slot = &units[origin.unit as usize];
+        let segment = &*slot.segment;
         let mut link = node.arity();
         for at in fields.start..fields.start + fields.len {
             #[cfg(test)]
             super::steps::tick();
             let mut field = segment.signature.row_fields[at as usize];
             let text = segment.text(field.name);
-            field.name = scopes.names.intern(text).0;
+            field.name = segment_names.name(names, slot, field.name).0;
             c.extras.names.add(field.name, text);
             if matches!(field.kind, RowFieldKind::Either { .. }) {
                 field.link = link;

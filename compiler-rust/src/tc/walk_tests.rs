@@ -363,6 +363,66 @@ fn a_shared_part_of_a_generic_value_is_its_own() {
     }
 }
 
+/// What a unit calls its labels, its members, its types and its modules is read
+/// from the segment it has now: compiled again with the same names in other
+/// places, on a worker that has read the unit before. Today's checker gives each
+/// answer.
+#[test]
+fn a_unit_compiled_again_has_its_own_names() {
+    let versions = [
+        "type p = int\ntype q = string\ntype r = {f: p, g: q}\ntype v = A(p) | B(q)\n\
+         let h = (~x: p, ~y: q) => {f: x, g: y}\nlet z = h(~x=1, ~y=\"\")",
+        "type q = int\ntype p = string\ntype r = {g: q, f: p}\ntype v = B(q) | A(p)\n\
+         let h = (~y: q, ~x: p) => {f: x, g: y}\nlet z = h(~x=\"\", ~y=1)",
+        "type r = {k: string, g: int, f: string}\ntype v = C | B(int) | A(string)\n\
+         let h = (~u: bool, ~y: int, ~x: string) => {let _ = u; {f: x, g: y, k: x}}\n\
+         let z = h(~u=true, ~x=\"\", ~y=1)",
+    ];
+    let uses = [
+        "let a = Dep.z.f\nlet b: int = a",
+        "let a = Dep.z.f\nlet b: string = a",
+        "let a: int = Dep.z.g",
+        "let a = Dep.h(~x=1, ~y=\"\")",
+        "let a = Dep.h(~y=1, ~x=\"\")",
+        "let a = Dep.h(~u=true, ~y=1, ~x=\"\")",
+        "let a = [Dep.A(1)]",
+        "let a = [Dep.B(1)]",
+        "let a = x => switch x { | Dep.A(y) => [y, \"\"] | Dep.B(_) => [] }",
+        "let a: Dep.p = 1",
+        "let a = z => z.Dep.k",
+    ];
+    let libraries: Vec<_> = versions
+        .iter()
+        .map(|text| Library::new(&[("Dep", text)]))
+        .collect();
+    let mut side = libraries[0].worker();
+    let mut answers = Vec::new();
+    for _ in 0..2 {
+        for library in &libraries {
+            side.units.list = library.segments.clone();
+            for text in uses {
+                for ways in WAYS {
+                    let new = new_values(&mut side, text, ways);
+                    assert_eq!(new, old_values_in(&library.registry, &[], text), "{text}");
+                    answers.push(matches!(new, Verdict::Accepted(_)));
+                }
+            }
+        }
+    }
+    // Each use is accepted for one version of the unit and refused for another.
+    let rounds = 2 * libraries.len() * WAYS.len();
+    for at in 0..uses.len() {
+        let of_use = (0..rounds / WAYS.len())
+            .map(|library| answers[(library * uses.len() + at) * WAYS.len()])
+            .collect::<Vec<_>>();
+        assert!(
+            of_use.contains(&true) && of_use.contains(&false),
+            "{}",
+            uses[at]
+        );
+    }
+}
+
 /// The declarations of `Pervasives` whose calls have a rule of their own.
 fn pervasives() -> String {
     let primitives = [
