@@ -4,13 +4,13 @@
 
 use super::arms::ArmId;
 use super::decl::DeclErrorKind;
-use super::decl_oracle::{Library, NewSide, Rng, Verdict};
+use super::decl_oracle::{Library, NewSide, Rng, Verdict, parsed, unit_of};
 use super::member_oracle::PROMISES;
 use super::r6b_tests::{as_ocaml, as_ocaml_in};
 use super::r6e_tests::{Says, compiled};
 use super::scope::WarningKind;
 use super::walk::ErrorKind;
-use super::walk_oracle::{WAYS, new_values, old_values};
+use super::walk_oracle::{WAYS, new_values, old_values, old_values_in};
 use super::walk_tests::linear;
 use super::{Declined, Stop, steps};
 use crate::cmi::persistent_env::ModuleRegistry;
@@ -920,11 +920,11 @@ const MATCHES: &[(&str, Ocaml)] = &[
         Refuses,
     ),
     (
-        "type t\nexternal e: eq<t, int> = \"e\"\nlet f = (x: t): int => switch e { | Refl => x }",
+        "type t\nlet f = (e: eq<t, int>, x: t): int => switch e { | Refl => x }",
         Refuses,
     ),
     (
-        "type t<'a>\nexternal e: eq<t<int>, t<string>> = \"e\"\nlet f = switch e { | Refl => 1 }",
+        "type t<'a>\nlet f = (e: eq<t<int>, t<string>>) => switch e { | Refl => 1 }",
         Refuses,
     ),
     (
@@ -988,11 +988,11 @@ const MATCHES: &[(&str, Ocaml)] = &[
         Refuses,
     ),
     (
-        "type rec c<'a> = C('a): c<'a> constraint 'a = array<'b>\nlet f = x => switch x { | C(v) => v }",
-        Refuses,
+        "type rec c<'a> = C('b): c<array<'b>> constraint 'a = array<'b>\nlet f = x => switch x { | C(v) => v }",
+        Accepts,
     ),
     (
-        "type rec c<'a> = C('a): c<'a> constraint 'a = array<'b>\nlet f = x => switch x { | C(v) => (v: int) }",
+        "type rec c<'a> = C('b): c<array<'b>> constraint 'a = array<'b>\nlet f = (x: c<array<string>>) => switch x { | C(v) => (v: int) }",
         Refuses,
     ),
     (
@@ -1036,7 +1036,7 @@ const MATCHES: &[(&str, Ocaml)] = &[
         Accepts,
     ),
     (
-        "type t\nexternal e: eq<t, int> = \"e\"\nlet f = (x: t): string => switch e { | Refl => x }",
+        "type t\nlet f = (e: eq<t, int>, x: t): string => switch e { | Refl => x }",
         Refuses,
     ),
     (
@@ -1145,35 +1145,194 @@ const MATCHES: &[(&str, Ocaml)] = &[
     ),
 ];
 
-/// Of an accepted program the types too, which are today's, and the unit ends in no arm.
+/// The same with the constructors of a unit `Dep`, which has the types of [`MATCHED`] and
+/// those of [`MORE`], and of modules: where OCaml's error starts, or `None`.
+const PATHS: &[(&str, Option<&str>)] = &[
+    (
+        "let f = (type a, x: Dep.g<a>): a => switch x { | Dep.I(n) => n | Dep.S(s) => s }",
+        None,
+    ),
+    (
+        "let f = (type a, x: Dep.g<a>): a => switch x { | Dep.I(n) => n | S(s) => s }",
+        Some("1:66"),
+    ),
+    ("let f = x => switch x { | Dep.I(n) => n }", None),
+    (
+        "let f = x => switch x { | Dep.I(n) => n | Dep.S(_) => 1 }",
+        Some("1:43"),
+    ),
+    (
+        "open Dep\nlet f = (type a, x: g<a>): a => switch x { | I(n) => n | S(s) => s }",
+        None,
+    ),
+    (
+        "open Dep\nlet f = (type a, x: M.h<a>): a => switch x { | M.H(n) => n | M.T(s) => s }",
+        None,
+    ),
+    (
+        "let f = (type a, x: Dep.M.h<a>): a => switch x { | Dep.M.H(n) => n | Dep.M.T(s) => s }",
+        None,
+    ),
+    (
+        "let f = (type a, x: Dep.M.h<a>): a => switch x { | Dep.M.H(n) => n | Dep.M.T(_) => 2 }",
+        Some("1:84"),
+    ),
+    (
+        "let f = (type a, x: Dep.M.h<a>): a => switch x { | Dep.H(n) => n }",
+        Some("1:52"),
+    ),
+    ("let f = x => switch x { | Nope.I(n) => n }", Some("1:27")),
+    ("let f = x => switch x { | Dep.Q(n) => n }", None),
+    ("let f = x => switch x { | Dep.K(v, h) => h(v) }", None),
+    ("let f = x => switch x { | Dep.K(v, _) => v }", Some("1:42")),
+    (
+        "let f = (type a, e: Dep.eq<a, int>, x: a): int => switch e { | Dep.Refl => x }",
+        None,
+    ),
+    (
+        "let f = (type a, x: Dep.ex<a>): a => switch x { | Dep.P(a, b) => (a, b) | Dep.O(n) => n }",
+        None,
+    ),
+    (
+        "type rec g<_> = I(int): g<int>\nlet f = (type a, x: Dep.g<a>): a => switch x { | Dep.I(n) => n | Dep.S(s) => s }",
+        None,
+    ),
+    (
+        "type rec g<_> = I(int): g<int>\nlet f = (x: Dep.g<int>, y: g<int>) => switch (x, y) { | (Dep.I(n), I(_)) => n }",
+        None,
+    ),
+    (
+        "module N = {type rec g<_> = Int(int): g<int> | Str(string): g<string>}\nlet f = (type a, x: N.g<a>): a => switch x { | N.Int(n) => n | N.Str(s) => s }",
+        None,
+    ),
+    (
+        "module N = {type rec g<_> = Int(int): g<int> | Str(string): g<string>}\nlet f = (type a, x: N.g<a>): a => switch x { | N.Int(n) => n | N.Str(_) => 1 }",
+        Some("2:76"),
+    ),
+    (
+        "module N = Dep.M\nlet f = (type a, x: N.h<a>): a => switch x { | N.H(n) => n | Dep.M.T(s) => s }",
+        None,
+    ),
+    (
+        "module N = Dep\nlet f = (type a, x: N.g<a>): a => switch x { | N.I(n) => n | Dep.S(s) => s }",
+        None,
+    ),
+    (
+        "let f = (x: unknown) => switch x { | Unknown(_) => 1 }",
+        None,
+    ),
+    (
+        "let f = (x: unknown) => switch x { | Unknown(v) => v }",
+        Some("1:52"),
+    ),
+    (
+        "type n = Unknown(int) | Z\nlet f = x => switch x { | Unknown(n) => n | Z => 2 }",
+        None,
+    ),
+];
+
+const MORE: &str =
+    "module M = {type rec h<_> = H(int): h<int> | T(string): h<string>}\ntype p = Q(int)\n";
+
+/// Through an alias of a module of the unit, whose types decline (R6d). OCaml accepts them.
+const ALIASED: &[(&str, Option<&str>)] = &[
+    (
+        "module N = {type rec g<_> = Int(int): g<int> | Str(string): g<string>}\nmodule O = N\nlet f = (type a, x: O.g<a>): a => switch x { | O.Int(n) => n | N.Str(s) => s }",
+        None,
+    ),
+    (
+        "module N = {type rec d<_, _> = D('a, 'b): d<'a, 'b>}\nmodule O = N\nlet f = (type a b, x: O.d<a, b>): (a, b) => switch x { | O.D(p, q) => (p, q) }",
+        None,
+    ),
+];
+
+/// What the new checker says of a match on a GADT: where its error starts. The types of an
+/// accepted program are today's, and the unit ends in no arm.
+fn match_says(library: &Library, side: &mut NewSide, text: &str) -> Result<Option<String>, String> {
+    let (arena, structure) = parsed(text);
+    let unit = unit_of(&arena, &structure);
+    let checked = side.worker.walk(&unit, &mut side.units);
+    let error = side.worker.w.error;
+    let arm = side.worker.c.arms.current;
+    side.reset();
+    match checked {
+        Ok(_) => {
+            let todays = old_values_in(&library.registry, &[], text);
+            for ways in WAYS {
+                let own = new_values(side, text, ways);
+                // A type of a module of the unit is printed here without the module.
+                let same = match (&own, &todays) {
+                    (Verdict::Accepted(own), Verdict::Accepted(todays)) => {
+                        own.replace("N.g<", "g<") == todays.replace("N.g<", "g<")
+                    }
+                    _ => false,
+                };
+                if !same {
+                    return Err(format!("{own:?}, today {todays:?}"));
+                }
+            }
+            (arm == ArmId::UNIT)
+                .then_some(None)
+                .ok_or(format!("ends in {arm:?}"))
+        }
+        // Not for want of the standard library.
+        Err(Stop::Error)
+            if let Some(error) = error
+                && !matches!(
+                    error.kind,
+                    ErrorKind::UnboundValue | ErrorKind::UnboundLabel
+                ) =>
+        {
+            let start = arena.to_location(LocIdx(error.loc)).loc_start;
+            Ok(Some(format!(
+                "{}:{}",
+                start.line,
+                start.cnum - start.bol + 1
+            )))
+        }
+        Err(stop) => Err(format!("{stop:?} {error:?}")),
+    }
+}
+
 #[test]
 fn matches_have_ocamls_verdict_and_todays_types() {
-    let mut side = NewSide::new();
+    let library = Library::new(&[]);
+    let mut side = library.worker();
     side.worker.w.stated_matches = true;
     let mut wrong = Vec::new();
     for &(text, ocaml) in MATCHES {
-        let whole = format!("{MATCHED}{text}\n");
-        let (checked, _) = side.check_with_arena(&whole);
-        let error = side.worker.w.error.map(|error| error.kind);
-        let arm = side.worker.c.arms.current;
-        side.reset();
-        let same = match (&checked, ocaml) {
-            (Ok(_), Accepts) => {
-                let todays = old_values(&whole);
-                let mut own = WAYS.iter().map(|&ways| new_values(&mut side, &whole, ways));
-                arm == ArmId::UNIT && own.all(|own| own == todays)
-            }
-            // Not for want of the standard library.
-            (Err(Stop::Error), Refuses) => !matches!(
-                error,
-                Some(ErrorKind::UnboundValue | ErrorKind::UnboundLabel)
-            ),
-            _ => false,
-        };
+        let says = match_says(&library, &mut side, &format!("{MATCHED}{text}\n"));
+        let same = says
+            .as_ref()
+            .is_ok_and(|error| error.is_none() == (ocaml == Accepts));
         if !same {
-            let said = checked.map(|_| ());
-            wrong.push(format!("OCaml {ocaml:?}, here {said:?} {error:?}: {text}"));
+            wrong.push(format!("OCaml {ocaml:?}, here {says:?}: {text}"));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The module of a constructor is found, used and refused as OCaml does.
+#[test]
+fn matches_through_a_path_have_ocamls_verdict() {
+    let dep = format!("{MATCHED}{MORE}");
+    let library = Library::new(&[("Dep", &dep)]);
+    let mut wrong = Vec::new();
+    for &(text, ocaml) in PATHS {
+        // A new worker: `Dep` is read by this unit.
+        let mut side = library.worker();
+        side.worker.w.stated_matches = true;
+        let says = match_says(&library, &mut side, &format!("{text}\n"));
+        if says.as_ref().map(|error| error.as_deref()) != Ok(ocaml) {
+            wrong.push(format!("OCaml {ocaml:?}, here {says:?}: {text}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    for (text, _) in ALIASED {
+        let mut side = library.worker();
+        side.worker.w.stated_matches = true;
+        let checked = side.check(text);
+        let declines = Err(Stop::Declined(Declined::AliasedLocalType));
+        assert_eq!(checked, declines, "{text}");
+    }
 }

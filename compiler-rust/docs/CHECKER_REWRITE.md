@@ -17535,7 +17535,8 @@ and a cheap `instance_level`.
     - `Decls::stated`: a bit a name, set when a declaration with a result is entered or a unit that publishes one is read (one flag in its header, then its constructors once). Only a name with the bit asks `next_candidate`.
     - The walk over the patterns (`any_pattern`, 1 step a pattern) is made only when a name other than `Unknown` has the bit, or when the unit writes a constructor pattern `Unknown`: one bit of the parse arena, set where
       the parser makes the node. `Unknown` is predefined and always in scope, so a variant of the user with a constructor of that name is a match with GADTs in OCaml too. 14 units of the application have one.
-    - *As built so far:* the bit is `Scopes::may_state_result`, of the worker and never taken back; an item of a unit that is a constructor or an exception sets it when the unit is first read. Asked by a `let` only; a match asks with 360.
+    - *As built so far:* the bit is `Scopes::may_state_result`, of the worker and never taken back; an item of a unit that is a constructor or an exception sets it when the unit is first read. A `let` asks it of names without a path, a match also of those with one (`Walker::path_states`): their module is looked up first, as the unit can be read there for the first time. `Unknown` has the bit from the predefined types, so no bit of the parse arena is built;
+      a match walks its patterns once, and what that costs is to be measured when builds ask it (368).
 360. **`type_cases` with GADTs**, in this order; without them it stays as built.
     1. `duplicate_type` of the matched and of the result type (4801-4805). The types of the values that the bodies use are copied as well (`duplicate_ident_types`, 2424). Here `Walker::value` copies one at its first use in the match, kept by binder.
        No program is known yet that shows that copy; if the generator of slice 3 finds none, it is not built and this says so.
@@ -17547,7 +17548,7 @@ and a cheap `instance_level`.
     7. The check of missing cases; the delayed one; then the result's instance with a variable of the outer level (4934-4936), which is what refuses an escaping existential at the whole match.
     `Case` stays 12 bytes: the arms of a match are consecutive, and the frame has the first.
     *As built* (`walk/stated.rs`): only with `WalkState::stated_matches`, which tests set, as the checks of 368 are missing; else such a match declines as before. Step 1 copies the types of the values when the match is entered (`Walker::copy_values`): a guard can bind a variable before its first use in a body, so a copy
-    at the first use is another type. The program that shows the copy is in its comment. A name with a path declines. Steps 366 and the copies of row variables (364) are open.
+    at the first use is another type. The program that shows the copy is in its comment. Steps 366 and the copies of row variables (364) are open.
 361. **A constructor in a pattern** (1555-1600). For a generalized one, in this order:
     - its own candidates must not be reached through the type alone: `Unqualified_gadt_pattern`, "must be written with its module prefix" (1541-1550);
     - inside an or-pattern being typed whole, while checking: `Need_backtrack`, the or-pattern is split instead (1555);

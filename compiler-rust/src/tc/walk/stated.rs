@@ -1,22 +1,26 @@
 //! Matches with constructors that state their result (CHECKER_REWRITE 10.29, decisions
 //! 359 to 361). (R6c, slice 3b)
 
+use super::super::Stop;
 use super::super::arms::ArmId;
 use super::super::decl::variable;
 use super::super::declarations::Declarations;
 use super::super::exhaust;
 use super::super::expand::PLAIN_PARAMS;
+use super::super::foreign::declined;
 use super::super::graph::{NONE, Ty, VAR};
 use super::super::name_table::Name;
+use super::super::names::{ModuleShape, PathErrorKind};
 use super::super::pattern::constructor;
 use super::super::scope::{BinderKind, Key, Namespace, ResolvedKind};
-use super::super::tag_pattern::Taken;
+use super::super::tag_pattern::{Taken, any_pattern};
 use super::super::unify::Clash;
-use super::super::{Declined, Stop};
 use super::cases::{FIRST, POOLED, RESULT, Run};
+use super::typetexp::AnnotState;
 use super::{Scheme, UNUSED, Walker};
-use crate::parse_arena::{ExprIdx, PatIdx};
-use crate::parser::ast::Case;
+use crate::parse_arena::{ExprIdx, LidentIdx, PatIdx};
+use crate::parser::ast::{Case, PatternDesc};
+use crate::parser::longident::Longident;
 use crate::types::typecore::collect_lident_idents_in_expression;
 use smallvec::SmallVec;
 
@@ -45,17 +49,71 @@ impl StatedMatch {
 }
 
 impl Walker<'_> {
-    /// [`Walker::names_stated`] of a case, which declines for a name with a path: its
-    /// module is looked up where the pattern is typed. One load without such a
-    /// constructor.
+    /// [`Walker::names_stated`], and the same of the names with a path. 1 step a pattern
+    /// more, and for each such name [`Walker::path_states`].
     pub(super) fn contains_gadt(&mut self, pattern: PatIdx) -> Result<bool, Stop> {
-        if !self.annot.scopes.any_states_result() {
-            return Ok(false);
-        }
-        if self.path_may_state(pattern) {
-            return Err(Stop::Declined(Declined::GadtMatch));
+        let arena = self.annot.arena;
+        let paths = std::cell::RefCell::new(SmallVec::<[LidentIdx; 2]>::new());
+        let work = &mut self.w.pats.work;
+        any_pattern(arena, std::iter::once(pattern), work, |pattern| {
+            if let PatternDesc::Ppat_construct(lid, _) = pattern
+                && let Longident::Ldot(..) = arena.get_longident(lid.txt)
+            {
+                paths.borrow_mut().push(lid.txt);
+            }
+            false
+        });
+        for path in paths.into_inner() {
+            if self.path_states(path)? {
+                return Ok(true);
+            }
         }
         Ok(self.names_stated(pattern))
+    }
+
+    /// Whether a constructor of the name in the module that the path `lid` names states
+    /// its result. Nothing is used: that is where the pattern is typed, and so is the
+    /// error of a module that is not there. The module is looked up before the name is
+    /// asked for, as its unit may be read here for the first time. `Scopes::lookup_path`
+    /// and 1 step a candidate.
+    fn path_states(&mut self, lid: LidentIdx) -> Result<bool, Stop> {
+        let Longident::Ldot(module, name) = self.annot.arena.get_longident(lid) else {
+            unreachable!("a path");
+        };
+        let name = self.name(*name);
+        self.annot.spell(module)?;
+        let annot = &mut self.annot;
+        let AnnotState { path, modules, .. } = &mut *annot.st;
+        modules.clear();
+        let shape = annot
+            .scopes
+            .lookup_path(Namespace::Module, path, modules, annot.units)
+            .and_then(|found| annot.scopes.module_shape(found.item, annot.units));
+        let table = match shape {
+            Ok(ModuleShape::Structure(table)) => table,
+            Ok(_) => return Ok(false),
+            Err(error) => {
+                return match error.kind {
+                    PathErrorKind::Abstract
+                    | PathErrorKind::Application
+                    | PathErrorKind::Unsupported => Err(Stop::Declined(declined(error.kind))),
+                    _ => Ok(false),
+                };
+            }
+        };
+        if !self.annot.scopes.may_state_result(name) {
+            return Ok(false);
+        }
+        let key = Key::new(name, Namespace::Constructor);
+        let mut candidates = self.annot.scopes.candidates_of(Some(table), key);
+        while let Some(found) = self.annot.scopes.next_candidate(&mut candidates) {
+            let (owner, position) = self.resolve(found)?;
+            let member = self.member(owner, position)?;
+            if self.decls.members[member as usize].stated().is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// `has_gadts` (4798) of the cases of `run`.
