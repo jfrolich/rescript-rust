@@ -826,10 +826,10 @@ fn an_alias_that_comes_back_to_itself_is_missing() {
     ] {
         steps_of(count, Some(back));
     }
-    // Nine steps a unit: loading its interface, and the alias. A ring is found
-    // within three rounds.
+    // Eleven steps a unit: loading its interface, two of its names, and the alias. A
+    // ring is found within three rounds.
     let (small, large) = (steps_of(20, None), steps_of(200, None));
-    assert!(large - small <= 9 * 180, "{small}, {large}");
+    assert!(large - small <= 11 * 180, "{small}, {large}");
     let ring = steps_of(200, Some(0));
     assert!(ring <= 4 * large, "{ring}, {large}");
 }
