@@ -135,6 +135,7 @@ fi
 ./watch/31-watch-recompiles-readers-only.sh &&
 ./watch/32-watch-unit-changes-road.sh &&
 ./watch/33-watch-gentype-road.sh &&
+./watch/34-watch-gentype-dependency.sh &&
 
 # Lock tests
 ./lock/01-lock-when-watching.sh &&

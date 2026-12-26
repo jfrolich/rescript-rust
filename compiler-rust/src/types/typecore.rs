@@ -8074,7 +8074,7 @@ fn type_statement_with<'a>(
         && matches!(&*ctx.borrow_desc(ty), TypeDesc::Tvar(..))
         && ctx.get_level(ty) > ctx.get_level(tv)
     {
-        let loc = final_subexpression(tctx.arena, expr).pexp_loc;
+        let loc = source_loc(tctx.arena, final_subexpression(tctx.arena, expr));
         tctx.report_warning(loc, Warning::NonreturningStatement);
     }
 
@@ -8090,7 +8090,22 @@ fn type_statement_with<'a>(
     Ok(typed)
 }
 
-/// OCaml typecore.ml `final_subexpression`.
+/// Where OCaml's checker finds `expr`: its front end has made every `await e` a
+/// call that stands where `e` does (compiler/ml/ast_await.ml:2). One step an
+/// `await` around another.
+fn source_loc<'e>(
+    arena: &'e crate::parse_arena::ParseArena,
+    mut expr: &'e ParsedExpression,
+) -> LocIdx {
+    while let crate::parser::ast::ExpressionDesc::Pexp_await(operand) = &expr.pexp_desc {
+        expr = arena.get_expanded_expr(*operand);
+    }
+    expr.pexp_loc
+}
+
+/// OCaml typecore.ml `final_subexpression`. A `switch` on `true` and `false` is
+/// an `if` by then, in either order (compiler/frontend/bs_builtin_ppx.ml:210-243).
+/// One step a node on the way.
 fn final_subexpression<'e>(
     arena: &'e crate::parse_arena::ParseArena,
     mut sexp: &'e ParsedExpression,
@@ -8104,10 +8119,15 @@ fn final_subexpression<'e>(
             ED::Pexp_braces(braces) => braces.expr,
             ED::Pexp_ifthenelse(inner) => inner.1,
             ED::Pexp_ternary(inner) => inner.1,
-            ED::Pexp_match(inner) => match arena.case_list(inner.1).first() {
-                Some(case) => case.pc_rhs,
-                None => return sexp,
-            },
+            ED::Pexp_match(inner) => {
+                match crate::parser::parsetree_viewer::boolean_match_arms(arena, inner.1) {
+                    Some((yes, _)) => yes,
+                    None => match arena.case_list(inner.1).first() {
+                        Some(case) => case.pc_rhs,
+                        None => return sexp,
+                    },
+                }
+            }
             _ => return sexp,
         };
         sexp = arena.get_expanded_expr(next);
@@ -8119,6 +8139,8 @@ fn type_clash_context_in_statement(expr: &ParsedExpression) -> Option<ClashSite>
         crate::parser::ast::ExpressionDesc::Pexp_apply(inner) if !inner.transformed_jsx => {
             Some(ClashSite::StatementFunctionCall)
         }
+        // A call by then (compiler/ml/ast_await.ml:7).
+        crate::parser::ast::ExpressionDesc::Pexp_await(_) => Some(ClashSite::StatementFunctionCall),
         _ => None,
     }
 }
@@ -8624,7 +8646,7 @@ fn type_expect_with_recarg_unscoped<'a>(
         let arena = tctx.arena;
         let primitive = Located {
             txt: arena.promise_await_lident(),
-            loc: arena.ghost_location(arena.get_expr(*operand).pexp_loc),
+            loc: arena.ghost_location(source_loc(arena, arena.get_expanded_expr(*operand))),
         };
         return type_promise_application(tctx, env, expr, *operand, primitive, &mut expected_ty, context);
     }
@@ -8843,7 +8865,7 @@ fn type_expect_with_recarg_unscoped<'a>(
                 &typed_e1.exp_desc,
                 ExpressionDesc::Texp_break | ExpressionDesc::Texp_continue
             ) {
-                let loc = final_subexpression(tctx.arena, e1).pexp_loc;
+                let loc = source_loc(tctx.arena, final_subexpression(tctx.arena, e1));
                 tctx.report_warning(loc, Warning::NonreturningStatement);
             }
 
@@ -10394,7 +10416,7 @@ fn type_application_parts(
             .find(|(label, _)| !matches!(label, ArgLabel::Nolabel))
     {
         return Err(TypeCoreError::MisplacedLabelSyntax {
-            loc: tctx.arena.get_expanded_expr(*arg_idx).pexp_loc,
+            loc: source_loc(tctx.arena, tctx.arena.get_expanded_expr(*arg_idx)),
         });
     }
 
@@ -10588,7 +10610,7 @@ fn type_application_parts(
         );
         if ctx.get_level(uncommitted_funct_ty) >= ctx.get_level(ret) && !is_identity {
             for (_, arg) in args {
-                tctx.report_warning(tctx.arena.get_expanded_expr(*arg).pexp_loc, Warning::UnusedArgument);
+                tctx.report_warning(source_loc(tctx.arena, tctx.arena.get_expanded_expr(*arg)), Warning::UnusedArgument);
             }
         }
         let arrow = ctx.new_type(TypeDesc::Tarrow { args: params, ret });
@@ -10668,7 +10690,7 @@ fn type_application_parts(
             let call_is_optional = call_label.is_optional();
             if !param.label().is_optional() && call_is_optional {
                 tctx.report_warning(
-                    arg_expr.pexp_loc,
+                    source_loc(tctx.arena, arg_expr),
                     Warning::NonoptionalLabel {
                         name: label_name.to_string(),
                     },
@@ -10778,7 +10800,7 @@ fn type_application_parts(
                 TypeDesc::Tarrow { .. }
             ) {
                 return Err(TypeCoreError::ApplyWrongLabel {
-                    loc: arg_expr.pexp_loc,
+                    loc: source_loc(tctx.arena, arg_expr),
                     label: *label,
                     ty: if argument_thunks.len() >= function_arity {
                         typed_funct.exp_type
@@ -14139,7 +14161,7 @@ fn type_for_of(
                 _ => vec![(typed.exp_type, async_iter_ty)],
             };
             return Err(TypeCoreError::ExprTypeClash {
-                loc: iterable_expr.pexp_loc,
+                loc: source_loc(tctx.arena, iterable_expr),
                 trace,
                 context: None,
                 env: Some(tctx.type_ctx.store_typed_env(env)),
@@ -14178,7 +14200,7 @@ fn type_for_of(
                             _ => vec![(typed.exp_type, iterable_ty)],
                         };
                         return Err(TypeCoreError::ExprTypeClash {
-                            loc: iterable_expr.pexp_loc,
+                            loc: source_loc(tctx.arena, iterable_expr),
                             trace,
                             context: None,
                             env: Some(tctx.type_ctx.store_typed_env(env)),
@@ -15683,7 +15705,7 @@ fn type_record(
 
                     if field.opt && !env_label.lbl_optional {
                         return Err(TypeCoreError::FieldNotOptional {
-                            loc: tctx.arena.get_expanded_expr(field.expr).pexp_loc,
+                            loc: source_loc(tctx.arena, tctx.arena.get_expanded_expr(field.expr)),
                             name: env_label.lbl_name.to_string(),
                             typ: env_label.lbl_res,
                         });
@@ -15841,7 +15863,7 @@ fn type_record(
             let field_input_ty = if label_desc.lbl_optional && !field.opt {
                 let value = optional_field_value(tctx, env, label_desc.lbl_arg)?;
                 if let Some(option_ty) = value.option_to_unify {
-                    let loc = tctx.arena.get_expanded_expr(field.expr).pexp_loc;
+                    let loc = source_loc(tctx.arena, tctx.arena.get_expanded_expr(field.expr));
                     let field_ty = crate::types::ctype::instance_in(ctx, env, label_desc.lbl_arg);
                     unify_expression_types(tctx, loc, option_ty, field_ty, field_context)?;
                 }
@@ -15900,7 +15922,7 @@ fn type_record(
             // typecore.ml:2373-2379 builds `Some e` with `~loc:e.pexp_loc`
             // before typing, so it keeps the field expression's own location
             // (for `{ open M; body }` the block's, not the body's).
-            let wrapped_loc = tctx.arena.get_expanded_expr(field.expr).pexp_loc;
+            let wrapped_loc = source_loc(tctx.arena, tctx.arena.get_expanded_expr(field.expr));
             let wrapped_env = typed_expr.exp_env;
             Expression::new(
                 ExpressionDesc::Texp_construct(
@@ -17489,7 +17511,7 @@ fn type_object_get(
         Ok(ty) => ty,
         Err(_) => {
             return Err(TypeCoreError::UndefinedMethod {
-                loc: Some(obj_expr.pexp_loc),
+                loc: Some(source_loc(tctx.arena, obj_expr)),
                 ty: typed_obj.exp_type,
                 method: field.txt.to_string(),
                 alternatives: object_valid_fields(ctx, env, typed_obj.exp_type),
@@ -17548,7 +17570,7 @@ fn type_object_set(
     let typ = match field_typ {
         Err(crate::types::ctype::ObjectFieldWriteError::OwriteMissing) => {
             return Err(TypeCoreError::UndefinedMethod {
-                loc: Some(obj_expr.pexp_loc),
+                loc: Some(source_loc(tctx.arena, obj_expr)),
                 ty: typed_obj.exp_type,
                 method: field.txt.to_string(),
                 alternatives: object_valid_fields(ctx, env, typed_obj.exp_type),
@@ -17616,7 +17638,7 @@ fn type_object_field_value(
         None => {
             let typ = object_field_use_type(tctx, env, typ).map_err(|err| {
                 TypeCoreError::ExprTypeClash {
-                    loc: svalue.pexp_loc,
+                    loc: source_loc(tctx.arena, svalue),
                     trace: match err {
                         TypeError::Unify(trace) => trace,
                         _ => vec![],
@@ -21287,7 +21309,7 @@ pub fn type_expression<'a>(
             Ok(()) => {}
             Err(TypeError::Unify(_)) => {
                 tctx.report_warning(
-                    expr.pexp_loc,
+                    source_loc(tctx.arena, expr),
                     Warning::BsToplevelExpressionUnit {
                         return_type: Some(format_toplevel_return_type(
                             type_ctx,
@@ -21296,12 +21318,13 @@ pub fn type_expression<'a>(
                         is_function_call: matches!(
                             &expr.pexp_desc,
                             crate::parser::ast::ExpressionDesc::Pexp_apply(_)
+                                | crate::parser::ast::ExpressionDesc::Pexp_await(_)
                         ),
                     },
                 );
             }
             Err(TypeError::TagsConflict(_, _)) => {
-                tctx.report_warning(expr.pexp_loc, warning_probe);
+                tctx.report_warning(source_loc(tctx.arena, expr), warning_probe);
             }
             Err(_) => {}
         }
