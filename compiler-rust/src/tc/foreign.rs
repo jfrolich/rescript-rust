@@ -283,6 +283,9 @@ pub struct ForeignTypes {
     slots: Vec<u32>,
     /// The types entered in this unit.
     pub rows: Vec<ForeignType>,
+    /// The entries of `slots` that name a type this unit declares
+    /// ([`ForeignTypes::stand_for`]). They have no row in `rows`.
+    stand_ins: Vec<u32>,
     /// By row of `Scopes::imported_members`, for a value without a spelling: its
     /// row of `WalkState::schemes`, or `NONE`; one beyond the end has none. The
     /// entries are the worker's, what they hold is the unit's, as in `slots`.
@@ -329,6 +332,7 @@ impl ForeignTypes {
             bases,
             slots,
             rows,
+            stand_ins,
             value_slots,
             values,
             predefined: _,
@@ -357,6 +361,11 @@ impl ForeignTypes {
                 let at = bases.entry(row.unit, row.declaration);
                 slots[at.expect("a row has an entry") as usize] = NONE;
             }
+        }
+        for at in stand_ins.drain(..) {
+            #[cfg(test)]
+            super::steps::tick();
+            slots[at as usize] = NONE;
         }
         for member in values.drain(..) {
             #[cfg(test)]
@@ -431,6 +440,43 @@ impl ForeignTypes {
         self.drain(c, scopes, source, origin, template)?;
         self.close(c, declared, scopes, source, first_type, first_row)?;
         Ok(ty)
+    }
+
+    /// The types of `roots`, rows of `SignaturePools::roots` of ONE template of
+    /// `origin`'s unit, pushed on `types` as generic nodes of this unit's graph: what
+    /// they share, a parameter above all, is one node. The types they name are
+    /// entered. `Err` as [`ForeignTypes::enter`], and the cost of
+    /// [`ForeignTypes::value`] and 1 step a root. (R6f)
+    #[allow(clippy::too_many_arguments)]
+    pub fn roots(
+        &mut self,
+        c: &mut Checker,
+        declared: &mut DeclaredParams,
+        scopes: &mut Scopes,
+        source: &mut dyn UnitSource,
+        origin: Origin,
+        roots: &[u32],
+        types: &mut Vec<Ty>,
+    ) -> Result<(), Declined> {
+        let Some(&first) = roots.first() else {
+            return Ok(());
+        };
+        let first_type = self.rows.len();
+        let first_row = c.types.rows.len();
+        let segment = &*scopes.units[origin.unit as usize].segment;
+        let of = segment.signature.roots[first as usize].template;
+        let template = segment.templates[of as usize];
+        self.begin();
+        for &root in roots {
+            #[cfg(test)]
+            super::steps::tick();
+            let root = segment.signature.roots[root as usize];
+            debug_assert_eq!(root.template, of, "a declaration has one template");
+            let ty = self.reference(c, template, root.ty);
+            types.push(ty);
+        }
+        self.drain(c, scopes, source, origin, template)?;
+        self.close(c, declared, scopes, source, first_type, first_row)
     }
 
     /// Amortized O(1), once a predefined type and worker: `name` is the
@@ -914,6 +960,17 @@ impl ForeignTypes {
         Ok(type_index)
     }
 
+    /// Until [`ForeignTypes::reset`], a published type that names declaration
+    /// `declaration` of `unit`, which has `declarations` of them, names this unit's
+    /// type `own` when it is translated: the unit declares what that signature asks
+    /// for (CHECKER_REWRITE 10.27, decision 261). O(1) as [`ForeignTypes::slot`]. (R6f)
+    pub fn stand_for(&mut self, unit: u32, declarations: usize, declaration: u32, own: u32) {
+        let at = self.slot(unit, declarations, declaration);
+        debug_assert_eq!(self.slots[at], NONE, "nothing was read of the unit before");
+        self.slots[at] = own;
+        self.stand_ins.push(at as u32);
+    }
+
     /// The entry of a declaration in `slots`. O(1), but the first time a
     /// worker needs one of the unit: `declarations` entries, filled with
     /// `NONE`.
@@ -1375,6 +1432,15 @@ impl ForeignType {
             ConstructorArgumentsRow::Record(_) => 1,
         }
     }
+}
+
+/// Whether there is a `@deprecated` among `attributes` (`deprecated_of_attrs`,
+/// compiler/ml/builtin_attributes.ml:60). O(attributes). (R6f)
+pub(super) fn is_deprecated(segment: &Segment, attributes: super::segment::Range) -> bool {
+    let range = attributes.start as usize..(attributes.start + attributes.len) as usize;
+    segment.signature.attributes[range]
+        .iter()
+        .any(|attribute| segment.text(attribute.name) == "deprecated")
 }
 
 /// Whether the `@deprecated` among `attributes` warns: a record without a

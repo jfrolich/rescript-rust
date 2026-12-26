@@ -1012,7 +1012,8 @@ fn plain_names_are_not_compared() {
 /// scope outside: what leaves has the name it has without the alias, as in OCaml (each
 /// run with it). Today's checker names two of them otherwise, `Dep.Again.s` for `L.S` and
 /// `L.t` for `K.A`, so the types are compared with OCaml's. Wrong bodies: no scope; one for every alias; none for an alias in a
-/// module that is left weak; the level of the module around.
+/// module that is left weak; the level of the module around; only the types named after
+/// the last alias of a module that is left weak.
 #[test]
 fn a_type_through_an_alias_leaves_by_its_own_name() {
     let library = Library::new(&[(
@@ -1074,6 +1075,11 @@ fn a_type_through_an_alias_leaves_by_its_own_name() {
             "module M = {module L = Dep\nlet r = ref(N)\nlet () = r.contents = S(L.A)}\nlet a = M.r",
             "cell<&1(opt<&2(M.L.t)>)>",
         ),
+        // The first alias is used before the second is bound.
+        (
+            "module M = {module L = Dep\nlet x = L.A\nlet r = ref(N)\nmodule K = Dep\nlet y = L.A}\nlet () = M.r.contents = S((M.x, M.y))\nlet a = M.r",
+            "cell<&1(opt<&2(tuple(&3(Dep.t), @3))>)>",
+        ),
     ] {
         let text = format!("{CELL}type z<'a> = K | Z('a)\n{program}");
         assert!(today(&library, &text), "{program}");
@@ -1086,13 +1092,14 @@ fn a_type_through_an_alias_leaves_by_its_own_name() {
 /// `type c<'a> = 'a constraint 'a = [#b]` of another unit names the variant given to it,
 /// by the path it is spelled with (`Datarepr.set_row_name`, compiler/ml/
 /// datarepr.ml:299-309); a module that ends takes the name with it. Each run with OCaml.
-/// Wrong bodies: no name; a name for an open row or for a variant that is no parameter;
+/// Wrong bodies: no name; a name for an open row, or for a closed one with tags that may
+/// be absent, which does not end; a name for a variant that is no parameter;
 /// the name of the declaration under an alias.
 #[test]
 fn a_variant_that_is_a_parameter_has_the_name_of_the_type() {
     let library = Library::new(&[(
         "Dep",
-        "type c<'a> = 'a constraint 'a = [#b]\ntype e<'a, 'b> = 'a constraint 'a = [#p('b) | #q]\ntype o<'a> = 'a constraint 'a = [> #b]\ntype l<'a> = array<'a> constraint 'a = [#b]\nmodule Sub = {type s<'a> = 'a constraint 'a = [#b]}",
+        "type c<'a> = 'a constraint 'a = [#b]\ntype e<'a, 'b> = 'a constraint 'a = [#p('b) | #q]\ntype o<'a> = 'a constraint 'a = [> #b]\ntype k<'a> = 'a constraint 'a = [< #a | #b]\ntype l<'a> = array<'a> constraint 'a = [#b]\nmodule Sub = {type s<'a> = 'a constraint 'a = [#b]}",
     )]);
     let mut side = library.worker();
     let mut wrong = Vec::new();
@@ -1114,6 +1121,7 @@ fn a_variant_that_is_a_parameter_has_the_name_of_the_type() {
             "name=L.c<",
         ),
         ("let a = (x: Dep.o<[#b]>) => x", ""),
+        ("let a: Dep.k<[#a]> = #a", ""),
         ("let a: Dep.l<[#b]> = [#b]", ""),
         ("let a = {module L = Dep\n(#b: L.c<[#b]>)}", ""),
         ("let a = {module L = Dep\nlet x: L.c<[#b]> = #b\n[x]}", ""),
@@ -1331,7 +1339,6 @@ fn a_type_of_the_unit_through_an_alias_has_its_name() {
         // What declines for a reason of its own.
         let reason = match program {
             _ if program.contains("include") => Declined::Include,
-            _ if program.starts_with("type z = M3.t =") => Declined::Reexport,
             _ => {
                 let found = difference(&library, &mut side, &text, &mut LetThrough::default());
                 assert_eq!(found, None, "{program}");
@@ -1464,6 +1471,84 @@ fn a_path_below_an_alias_starts_where_its_module_does() {
         let new = format!("{:?}", new_values(&mut side, &text, Ways::default()));
         for name in names {
             assert!(new.contains(name), "{text}\n  not {name}: {new}");
+        }
+    }
+}
+
+/// What a type was declared as is asked of the declaration, also below an alias: its
+/// representation, the names of its members, what is said of their uses, and what a
+/// constructor states. OCaml accepts all but the last four.
+#[test]
+fn a_type_below_an_alias_is_as_it_was_declared() {
+    let library = Library::new(&[]);
+    let mut side = library.worker();
+    let module = "module M = {type t = A | B | C(int)
+type r = {a: int, @as(\"B\") b: string, mutable c?: int}
+@unboxed type u = S(string) | I(int)
+@tag(\"kind\") type k = K({\"x\": int}) | @as(\"l\") L
+type p = private {x: int}
+type rec g<_> = Int(int): g<int> | Str(string): g<string>
+@deprecated(\"use E\") exception D(t)
+exception E(t)
+type old = | @deprecated(\"no\") O | P
+type w = | V1 | V2 | V3 | V4 | V5 | V6 | V7 | V8 | V9(t)
+type q = {q1: int, q2: int, q3: int, q4: int, q5: int, q6: int, q7: int, q8: int, q9: t}
+@deprecated(\"gone\") type z = Z}
+module N = M
+";
+    for program in [
+        "let f = x => switch x {| N.A => 1 | N.B => 2 | N.C(n) => n}",
+        "let f = x => switch x {| N.A => 1 | M.B => 2}",
+        "let f = x => switch x {| M.A => 1 | N.A => 2 | N.B | M.C(_) => 3}",
+        "let f = x => switch x {| N.S(s) => s | N.I(_) => \"\"}",
+        "let f = x => switch x {| N.K(o) => o[\"x\"] | N.L => 0}",
+        "let f = (x: N.r) => {let {a, b} = x\n(a, b, x.c)}",
+        "let f = (x: N.r) => {...x, a: 2}",
+        "let f = (x: N.r) => x.c = Some(1)",
+        "let f = ({N.a: a}) => a",
+        "let f = {N.a: 1, b: \"\"}",
+        "let f = (x: N.p) => x.x",
+        "let f = x => switch x {| N.V1 => 1 | N.V9(N.A) => 2 | _ => 3}",
+        "let f = N.V9(A)",
+        "let f = x => {...x, N.q9: A}",
+        "let f = {N.q9: B, q1: 1, q2: 2, q3: 3, q4: 4, q5: 5, q6: 6, q7: 7, q8: 8}",
+        "let f = x => switch x {| N.Int(n) => n}",
+        "let f = N.Str(\"\")",
+        "let f = N.D(A)",
+        "let f = x => switch x {| N.D(y) | N.E(y) => y | _ => N.B}",
+        "let f = x => switch x {| M.E(A) => 1 | N.E(A) => 2 | _ => 3}",
+        "let f = N.O",
+        "let f = (x: N.z) => x",
+        "let f = N.Z",
+        "type a = N.t = A | B | C(int)\nlet f = (x: a): M.t => x\nlet g = (A: a)",
+        "type a = N.r = {a: int, @as(\"B\") b: string, mutable c?: int}\nlet f = (x: a) => x.a",
+        "type rec a<'x> = N.g<'x> = Int(int): a<int> | Str(string): a<string>",
+        "exception F = N.E\nlet f = F(N.A)",
+        "module P = {type a = N.t = A | B | C(int)}\nmodule Q = P\nlet f = [Q.A, N.B, M.C(1)]",
+        "let f = (x: N.t) => (x :> M.t)",
+        "let f = (x: N.p) => {...x, x: 1}",
+        "let f = {N.x: 1}",
+        "let f = {N.a: 1}",
+        "type a = N.t = A | B",
+    ] {
+        let text = format!("{module}{program}");
+        let old = today(&library, &text);
+        match new(&mut side, &text) {
+            Ok(()) => {
+                assert!(old, "{program}");
+                let found = difference(&library, &mut side, &text, &mut LetThrough::default());
+                assert_eq!(found, None, "{program}");
+            }
+            Err(Stop::Error) => assert!(!old, "{program}"),
+            Err(Stop::General) => panic!("{program}"),
+            Err(Stop::Declined(reason)) => {
+                let expected = match program {
+                    _ if program.contains("N.Int(n)") => Declined::GadtMatch,
+                    _ if program.contains(":>") => Declined::Coercion,
+                    _ => panic!("{reason:?}: {program}"),
+                };
+                assert_eq!(reason, expected, "{program}");
+            }
         }
     }
 }

@@ -189,6 +189,9 @@ pub struct Members {
     /// What rows of `WarningKind::AmbiguousName` say: a count and the names, a
     /// count and the type indices, and 1 when it is one warning for a record.
     pub ambiguous: Vec<u32>,
+    /// By type index: that a type of the unit repeats this one, the end of its chain
+    /// ([`TypeTable::end_of`]). Empty while none does. (R6f)
+    repeated: Vec<bool>,
 }
 
 impl Members {
@@ -226,6 +229,7 @@ impl Members {
             written,
             written_at,
             ambiguous,
+            repeated,
         } = self;
         binders.truncate(first as usize);
         runs.clear();
@@ -240,6 +244,16 @@ impl Members {
         written.clear();
         written_at.clear();
         ambiguous.clear();
+        repeated.clear();
+    }
+
+    /// A type of the unit repeats the members of `end`. Amortized O(1).
+    pub fn repeat(&mut self, end: u32) {
+        let at = end as usize;
+        if at >= self.repeated.len() {
+            self.repeated.resize(at + 1, false);
+        }
+        self.repeated[at] = true;
     }
 
     /// The binders of a type of this worker's own tables. Amortized O(1).
@@ -1079,6 +1093,38 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// Whether a type of the unit repeats `owner`. O(1) while none repeats any, else
+    /// 1 step a manifest of the chain. (R6f)
+    fn is_repeated(&mut self, owner: u32) -> bool {
+        if self.decls.uses.repeated.is_empty() {
+            return false;
+        }
+        let c = &mut *self.annot.c;
+        let end = c.types.end_of(&mut c.g, owner);
+        self.decls.uses.repeated.get(end as usize) == Some(&true)
+    }
+
+    /// `disambiguate_by_type` (compiler/ml/typecore.ml:1011-1016): the innermost
+    /// candidate that belongs to the type of `owner`, used. 1 step a candidate up to
+    /// it, as in OCaml. (R6f)
+    fn innermost(
+        &mut self,
+        key: Key,
+        table: Option<TableId>,
+        owner: u32,
+        loc: u32,
+    ) -> Result<Option<(u32, u32)>, Stop> {
+        let mut candidates = self.annot.scopes.candidates_of(table, key);
+        while let Some(candidate) = self.annot.scopes.next_candidate(&mut candidates) {
+            let (other, position) = self.resolve(candidate)?;
+            if self.same_type(owner, other) {
+                self.use_member(candidate, key, other, loc)?;
+                return Ok(Some((other, position)));
+            }
+        }
+        Ok(None)
+    }
+
     /// A member of known type that is in scope through an open
     /// (compiler/ml/typecore.ml:1005-1010, 1035): the innermost candidate of the type
     /// is used, a re-export of it too, and answered: its type can have another name
@@ -1119,7 +1165,8 @@ impl<'a> Walker<'a> {
     /// re-export of it. A path is looked up in its module only.
     ///
     /// Unqualified: [`Walker::position`] and [`Walker::opened`], whatever the
-    /// number of types that have a member of the name. By a path: 1 step a
+    /// number of types that have a member of the name; [`Walker::innermost`] of a type
+    /// that is repeated. By a path: 1 step a
     /// member of the name in the module.
     fn of_type(
         &mut self,
@@ -1135,25 +1182,24 @@ impl<'a> Walker<'a> {
                 self.use_type(owner);
                 return Err(self.refuse(ErrorKind::WrongName, loc, key.0));
             };
-            if let Some(opened) = self.opened(key, owner, loc)? {
-                return Ok(opened);
+            // A re-export in scope is answered for the type it repeats: it can be
+            // private where that one is not, or say something else of a member.
+            let found = match self.is_repeated(owner) {
+                true => self.innermost(key, None, owner, loc)?,
+                false => self.opened(key, owner, loc)?,
+            };
+            if let Some(found) = found {
+                return Ok(found);
             }
             self.use_type(owner);
             return Ok((owner, position));
         };
-        let mut candidates = self.annot.scopes.candidates_of(Some(table), key);
-        let mut none = true;
-        while let Some(candidate) = self.annot.scopes.next_candidate(&mut candidates) {
-            none = false;
-            let (other, position) = self.resolve(candidate)?;
-            if self.same_type(owner, other) {
-                self.use_member(candidate, key, other, loc)?;
-                return Ok((other, position));
-            }
+        if let Some(found) = self.innermost(key, Some(table), owner, loc)? {
+            return Ok(found);
         }
-        match none {
-            true => Err(self.unbound(key, loc)),
-            false => Err(self.refuse(ErrorKind::NameTypeMismatch, loc, key.0)),
+        match self.annot.scopes.search(table, key) {
+            None => Err(self.unbound(key, loc)),
+            Some(_) => Err(self.refuse(ErrorKind::NameTypeMismatch, loc, key.0)),
         }
     }
 

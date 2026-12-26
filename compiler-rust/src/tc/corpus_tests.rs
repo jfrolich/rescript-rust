@@ -119,17 +119,6 @@ pub(crate) enum Passed {
     Hidden,
 }
 
-/// The unit compiled; why it was refused is in the output of a test that fails.
-fn compiled<E: std::fmt::Display>(
-    name: &str,
-    result: Result<Option<Arc<PortablePersStruct>>, E>,
-) -> Option<Arc<PortablePersStruct>> {
-    result.unwrap_or_else(|error| {
-        println!("{name} is refused: {error}");
-        None
-    })
-}
-
 /// What the groups of a corpus said.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Counts {
@@ -681,7 +670,7 @@ impl Corpus {
                     text,
                     false,
                     options,
-                    compiled(&name, result.map(|result| result.pers_struct)),
+                    result.map(|result| result.pers_struct),
                 );
             }
             if let Some(text) = &unit.implementation {
@@ -701,7 +690,7 @@ impl Corpus {
                     text,
                     true,
                     options,
-                    compiled(&name, result.map(|result| result.pers_struct)),
+                    result.map(|result| result.pers_struct),
                 );
                 if unit.interface.is_none() {
                     published = own;
@@ -728,11 +717,15 @@ impl Corpus {
         text: &str,
         implementation: bool,
         options: &CompilerOptions,
-        published: Option<Arc<PortablePersStruct>>,
+        published: anyhow::Result<Option<Arc<PortablePersStruct>>>,
     ) -> Option<Arc<PortablePersStruct>> {
-        let Some(published) = published else {
-            counts.refused_files += 1;
-            return None;
+        let published = match published {
+            Ok(published) => published?,
+            Err(error) => {
+                println!("{name} is refused: {error}");
+                counts.refused_files += 1;
+                return None;
+            }
         };
         counts.files += 1;
         let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
