@@ -936,7 +936,8 @@ mod tests {
             ));
         }
         for shape in [
-            "@spice.alias(\"z\") A | B(int, string) | @spice.other C | @spice.untagged D(string)",
+            "@spice.alias(\"z\") A | B(int, string) | @spice.other C",
+            "@spice.alias(\"z\") A | B(int, string) | @spice.untagged D(string)",
             "A | @spice.alias(\"y\") @spice.alias(\"z\") B({@spice.key(k(\"a\")) a: int}) | @spice.untagged D({x: int, y: int})",
             "[@spice.alias(\"z\") #A | #B(int) | @spice.other #C]",
             "[@spice.alias(\"z\") #A | @spice.alias(\"y\") #B(int, string) | @spice.untagged #D(string)]",
