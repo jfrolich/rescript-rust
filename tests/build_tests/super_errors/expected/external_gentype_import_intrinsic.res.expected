@@ -1,0 +1,9 @@
+
+  [1;31mWe've found a bug for you![0m
+  [36m/.../fixtures/external_gentype_import_intrinsic.res[0m:[2m2:1-66[0m
+
+  1 [2m│[0m // An import has a JavaScript name, which an intrinsic is not.
+  [1;31m2[0m [2m│[0m [1;31m@gentype.import("./other") external same: int => int = "%identity"[0m
+  3 [2m│[0m 
+
+  Not a valid global name %identity
