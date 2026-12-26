@@ -21,3 +21,5 @@ type beforeprops = {it: nullable<int>}
 type nullable<'a> = array<'a>
 type afterprops = {it: nullable<int>}
 type aliasprops<'z> = writtenprops<'z, string>
+// What only a constraint of `Base` says of the parameter, by the path of the alias.
+type fixedprops<'a> = {fixed: Base.Same.fixed<'a>, held: Base.Same.held<'a>}
