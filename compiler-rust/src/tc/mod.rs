@@ -103,6 +103,10 @@ pub enum Declined {
     /// `@notUndefined`, `@instanceOf` or `@typeOf` on a type, and the
     /// `@module` and `@scope` that go with them: they are checked. (R6e)
     RuntimeAnnotation,
+    /// A recursive group in which a declaration has a constraint: OCaml's
+    /// verdict depends on the order in which its checks expand the types of the
+    /// group, which the checks here do not follow. (10.21, decision 74)
+    ConstrainedRecursion,
 }
 
 /// Why a function of the new checker did not finish: the unit has a

@@ -2353,7 +2353,16 @@ pub(crate) fn unit_of<'a>(arena: &'a ParseArena, structure: &'a [StructureItem])
 }
 
 impl NewSide {
+    /// One that also decides the recursive groups with a constraint, which a
+    /// build declines ([`super::Declined::ConstrainedRecursion`]).
     pub fn new() -> NewSide {
+        let mut side = NewSide::as_built();
+        side.worker.decls.decides_constrained_recursion = true;
+        side
+    }
+
+    /// One that answers what a build is answered.
+    pub fn as_built() -> NewSide {
         NewSide {
             worker: Worker::new(),
             units: Published::default(),

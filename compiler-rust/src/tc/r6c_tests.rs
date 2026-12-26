@@ -3,7 +3,7 @@
 //! two checkers and what they publish, whole; the answers written here are OCaml's.
 
 use super::decl::DeclErrorKind;
-use super::decl_oracle::{NewSide, Rng};
+use super::decl_oracle::{NewSide, Rng, Verdict, old_judge};
 use super::r6e_tests::{Says, compiled};
 use super::scope::WarningKind;
 use super::{Declined, Stop, steps};
@@ -60,16 +60,6 @@ const PROGRAMS: &[(&str, Ocaml)] = &[
     ("type m<'a>\ntype rec t<_> = C('b): t<m<'c>>", Accepts),
     ("type rec t<_> = C('b): t<array<'c>>", Accepts),
     ("type d<'a> = int\ntype rec t<_> = C('b): t<d<'b>>", Refuses),
-    // A constraint is asked of a result and of an argument.
-    (
-        "type rec c<'a> = C(int): c<int> constraint 'a = int",
-        Accepts,
-    ),
-    (
-        "type rec c<'a> = C(int): c<string> constraint 'a = int",
-        Refuses,
-    ),
-    ("type rec c<'a> = C('a): c<'a> constraint 'a = int", Refuses),
     // Immediate: no constructor has an argument.
     (
         "@immediate type rec i<_> = P: i<int> | Q: i<string>",
@@ -118,6 +108,37 @@ fn stated_results_have_ocamls_answers() {
     let registry = ModuleRegistry::new();
     for (text, ocaml) in PROGRAMS {
         matches(&registry, &format!("{G}{text}\n"), *ocaml);
+    }
+}
+
+/// A constraint is asked of a result and of an argument. A build declines each
+/// ([`Declined::ConstrainedRecursion`]); the answer is that of the checks.
+#[test]
+fn a_constraint_is_asked_of_a_result() {
+    let registry = ModuleRegistry::new();
+    let mut side = NewSide::new();
+    for (text, ocaml) in [
+        (
+            "type rec c<'a> = C(int): c<int> constraint 'a = int",
+            Accepts,
+        ),
+        (
+            "type rec c<'a> = C(int): c<string> constraint 'a = int",
+            Refuses,
+        ),
+        ("type rec c<'a> = C('a): c<'a> constraint 'a = int", Refuses),
+    ] {
+        let says = compiled(&registry, text);
+        assert!(
+            matches!(says, Says::Declined(Declined::ConstrainedRecursion)),
+            "{text}\n{says:?}"
+        );
+        let (checked, _) = side.check_with_arena(text);
+        side.reset();
+        match ocaml {
+            Accepts => assert!(checked.is_ok(), "{text}\n{checked:?}"),
+            Refuses => assert_eq!(checked, Err(Stop::Error), "{text}"),
+        }
     }
 }
 
@@ -217,8 +238,8 @@ fn errors_and_warning_62_stand_where_ocaml_has_them() {
     side.reset();
 }
 
-/// A type over `'v0` to `'v2`; the group's types have two parameters. The first of
-/// `t2` is constrained.
+/// A type over `'v0` to `'v2`; the types `t0` to `t2` have two parameters. The
+/// first of `t2` is constrained, but in [`Place::Plain`].
 fn ty(rng: &mut Rng, depth: u32) -> String {
     let below = |rng: &mut Rng| ty(rng, depth.saturating_sub(1));
     match rng.below(if depth == 0 { 6 } else { 15 }) {
@@ -238,12 +259,23 @@ fn ty(rng: &mut Rng, depth: u32) -> String {
     }
 }
 
-fn unit(rng: &mut Rng) -> String {
-    let mut text = String::from(
-        "type abstract<'a>\n\
+/// Where `t2` stands, whose parameter has a constraint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    /// In the group of `t0` and `t1`, which a build declines.
+    Group,
+    /// In the group, without its constraint.
+    Plain,
+    /// Before the group, which it does not name.
+    Before,
+}
+
+fn unit(rng: &mut Rng) -> (String, Place) {
+    const PARTS: &str = "type abstract<'a>\n\
          type drops<'a> = int\n\
-         type elements<'a> = ('b, 'b) constraint 'a = array<'b>\n",
-    );
+         type elements<'a> = ('b, 'b) constraint 'a = array<'b>\n\
+         type both<'a, 'b> = {both: ('a, 'b)}\n";
+    let mut text = String::new();
     let count = 1 + rng.below(2);
     for index in 0..2 {
         text += if index == 0 { "type rec" } else { "and" };
@@ -272,7 +304,7 @@ fn unit(rng: &mut Rng) -> String {
     let uses: Vec<&str> = (0..rng.below(3))
         .map(|_| uses[rng.below(5) as usize])
         .collect();
-    text += &match rng.below(2) {
+    let constrained = match rng.below(2) {
         0 => {
             let fields: Vec<String> = uses
                 .iter()
@@ -280,35 +312,74 @@ fn unit(rng: &mut Rng) -> String {
                 .map(|(at, ty)| format!(", f{at}: {ty}"))
                 .collect();
             format!(
-                "and t2<{sign}'v0, 'v1> = {{f: {}{}}}",
+                " t2<{sign}'v0, 'v1> = {{f: {}{}}}",
                 ty(rng, 1).replace("'v2", "'v1"),
                 fields.concat()
             )
         }
         _ => {
             let args: Vec<String> = uses.iter().map(|ty| format!(", {ty}")).collect();
-            format!("and t2<{sign}'v0, 'v1> = C20('v1{}) | C21", args.concat())
+            format!(" t2<{sign}'v0, 'v1> = C20('v1{}) | C21", args.concat())
         }
     };
-    text + " constraint 'v0 = array<'v2>\n"
+    const CONSTRAINT: &str = " constraint 'v0 = array<'v2>\n";
+    match rng.below(4) {
+        0 => (
+            format!("{PARTS}{text}and{constrained}{CONSTRAINT}"),
+            Place::Group,
+        ),
+        1 => {
+            let plain = constrained.replace("'v2", "'v1");
+            (format!("{PARTS}{text}and{plain}\n"), Place::Plain)
+        }
+        _ => {
+            let (name, body) = constrained.split_once(" = ").expect("a declaration");
+            let body = ["t0<", "t1<", "t2<"]
+                .iter()
+                .fold(body.to_string(), |body, used| body.replace(used, "both<"));
+            (
+                format!("{PARTS}type{name} = {body}{CONSTRAINT}{text}"),
+                Place::Before,
+            )
+        }
+    }
 }
 
-/// 2,000 groups of two types, against today's checker: the verdict, and all that is
-/// published (variances, immediacy, arguments and results).
+/// 2,000 groups, against today's checker: the verdict, and all that is published
+/// (variances, immediacy, arguments and results). About a quarter have a constraint in
+/// the group: a build declines exactly those, and the verdict of the checks, which
+/// tests alone ask for, is compared.
 #[test]
 fn generated_groups_agree_with_todays_checker() {
     let registry = ModuleRegistry::new();
-    let (mut accepted, mut refused) = (0, 0);
+    let mut side = NewSide::new();
+    // By place of the constrained type, and there: accepted, refused.
+    let mut verdicts = [[0; 2]; 3];
     for seed in 0..2_000 {
-        let text = unit(&mut Rng(seed));
-        match compiled(&registry, &text) {
-            Says::Accepted(_) => accepted += 1,
-            Says::Refused(_) => refused += 1,
-            says => panic!("{text}\n{says:?}"),
-        }
+        let (text, place) = unit(&mut Rng(seed));
+        let accepted = match (place, compiled(&registry, &text)) {
+            (Place::Group, Says::Declined(Declined::ConstrainedRecursion)) => {
+                let new = side.check(&text);
+                side.reset();
+                let old = old_judge(&text);
+                match (new, old) {
+                    (Ok(_), Verdict::Accepted(_)) => true,
+                    (Err(Stop::Error), Verdict::Rejected) => false,
+                    (new, old) => panic!("{text}\nnew: {new:?}\ntoday: {old:?}"),
+                }
+            }
+            (Place::Plain | Place::Before, Says::Accepted(_)) => true,
+            (Place::Plain | Place::Before, Says::Refused(_)) => false,
+            (place, says) => panic!("{place:?}\n{text}\n{says:?}"),
+        };
+        verdicts[place as usize][usize::from(!accepted)] += 1;
     }
-    println!("accepted {accepted}, refused {refused}");
-    assert!(accepted >= 300 && refused >= 300, "{accepted} {refused}");
+    println!("by place, accepted and refused: {verdicts:?}");
+    let [declined, plain, before] = verdicts;
+    assert!(declined.iter().sum::<usize>() <= 600, "{verdicts:?}");
+    for compared in [plain, before] {
+        assert!(compared.iter().all(|&count| count >= 100), "{verdicts:?}");
+    }
 }
 
 /// Constructors, arguments of a result, existentials, and a sign with as many other

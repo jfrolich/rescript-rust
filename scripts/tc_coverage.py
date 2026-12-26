@@ -101,6 +101,7 @@ REASONS = [
     "ExpansionLimit",
     "RecordAttribute",
     "RuntimeAnnotation",
+    "ConstrainedRecursion",
 ]
 
 

@@ -1708,3 +1708,38 @@ fn sound_groups_that_ocaml_refuses() {
         assert!(matches!(answer, Verdict::Accepted(_)), "{text}: {answer:?}");
     }
 }
+
+/// A recursive group in which a constraint is written is declined, wherever
+/// the declaration with it stands, inside a module too, and whatever is wrong
+/// with it. Any other group is decided.
+#[test]
+fn a_constraint_in_a_recursive_group_is_declined() {
+    use super::Declined::ConstrainedRecursion;
+    let mut side = NewSide::as_built();
+    for text in [
+        "type rec t<'a> = int constraint 'a = int",
+        "type rec t<'a> = array<'b> constraint 'a = array<'b> and u = t<array<int>>",
+        "type rec u = t<array<int>> and t<'a> = array<'b> constraint 'a = array<'b>",
+        "module M = {type rec u = t<int> and t<'a> = {x: 'a} constraint 'a = int}",
+        "type rec t<'a> = 'a constraint 'a = option<t<'x>>",
+        "type rec t<'a> = int constraint 'a = int constraint 'a = string",
+        // OCaml does not end on it.
+        "type rec t<'b, 'c> = int constraint 'b = t<'q, array<'c>> and v<'v> = 'v constraint 'v = ('x, t<'x, 's>)",
+    ] {
+        assert_eq!(
+            side.judge(text),
+            Verdict::Declined(ConstrainedRecursion),
+            "{text}"
+        );
+    }
+    for text in [
+        "type t<'a> = int constraint 'a = int",
+        "type t<'a> = array<'b> constraint 'a = array<'b>\ntype rec u = {next: u, x: t<array<int>>}",
+        "module M = {type t<'a> = {x: 'a} constraint 'a = int}",
+    ] {
+        side.check_only(text);
+        side.reset();
+    }
+    let text = "type t<'a> = int constraint 'a = int constraint 'a = string";
+    assert_eq!(side.judge(text), Verdict::Rejected);
+}

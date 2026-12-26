@@ -12142,6 +12142,7 @@ the two judges finds a reason, and in what order, is in 10.19.
 | `AliasedLocalType` | a type of this unit through an alias of a module of this unit | R6d |
 | `RecordAttribute` | `@as("name")` on a field | R6e |
 | `RuntimeAnnotation` | `@notUndefined`, `@instanceOf`, `@typeOf`, `@module` or `@scope` on a type | R6e |
+| `ConstrainedRecursion` | a `type rec` in which a constraint is written (10.21, decision 74) | the literal walk, a slice of its own, before R8c |
 | `DerivedItem` | a derived item (3.9) | R6g |
 
 ### 10.6 The oracles
@@ -14685,7 +14686,13 @@ The numbers follow 10.18's and 10.17's. The code: `Decls::translate`
     (t2<t1<'a, 'a>> as 'x, t0<t2<'a>> as 'x) and t1<'a, 'b> =
     t0<t0<list<int>>> and t2<'a> = 'a`. 28 of the 5,000 seeds of
     `generate_constrained` decline for it. OCaml and today's checker refuse
-    every one.
+    every one. No constraint has to be written in the group: after `type u<'a,
+    'b> = int constraint 'a = array<'b>`, the use in `type rec t<'x> =
+    (array<'x>, u<'x, t<'x>>)` makes `'x` the type `array<t<'x>>`, whose parts
+    lead through `t` to `'x` again. Of 4,489 generated groups without a
+    constraint over earlier types with one, 66 decline for it, all at the limit
+    of parts; OCaml refuses the 66, and the verdict of the other 4,423 is
+    OCaml's.
     *Where this departs from OCaml*, all found by the oracle:
     - OCaml unifies while it walks, so a type can be a cycle because an
       earlier walk linked its nodes. Accepted here, refused there, each with
@@ -14746,6 +14753,29 @@ The numbers follow 10.18's and 10.17's. The code: `Decls::translate`
     other: n * n steps where the uses clash and n * n * n where they fit
     (`a_ring_of_constraints_ends`). OCaml takes 15 s for 200 types that fit; of
     those that clash 4 s for 10, and it does not end in a minute for 14.
+    **A build declines a recursive group in which a constraint is written**
+    (`ConstrainedRecursion`, asked first in `Decls::check_group`), and today's
+    checker answers. OCaml's walk binds variables as it expands, keeps what a
+    clash had bound, and visits a type again below new parents (964-985), so
+    its verdict depends on its order, and the walk of `check_loops` has another
+    one. Of 4,000 generated groups with uses of the group in several constraints
+    it accepts 58 that OCaml refuses and refuses 6 that OCaml accepts. Of these
+    and 1,988 more, two other walks, not kept, had 78 and 2, and 10 and 36. The
+    next slice copies OCaml's steps as they are, for these groups alone; the decline
+    goes when no set differs. Until then what this decision says of such groups
+    is reached by tests alone (`NewSide::new`).
+    *Open for R8c.* The kind of an error. In 34 of those 4,423 OCaml says "The
+    type abbreviation t is cyclic" (33) or "contains a cycle" (1), and
+    `Decls::error` has `ParametersDiffer` (33) or `ConstraintFailed` (1); 223
+    more cycles have no error there. `check_well_founded` runs before
+    `check_recursion` (1595-1615) and keeps what a clash in an expansion
+    had bound, which makes a cycle; here such a use is put aside for step 18.
+    After `type u<'a, 'b> = 'b constraint 'a = 'b`, `type rec t<'x, 'y> =
+    (array<'x>, t<array<'x>, 'y>, u<'x, int>)` is one. Today's checker
+    reports, so no text differs until then.
+    *Open for R8c.* OCaml does not end on `type rec t<'b, 'c> = int constraint
+    'b = t<'q, array<'c>> and v<'v> = 'v constraint 'v = ('x, t<'x, 's>)`, nor
+    does today's checker, which this one hands it to.
 75. **"A type variable cannot be deduced from the type parameters"**
     (decision 53). A variable a parameter holds without being one is allowed
     when a type of the parameters it is in is equal to the type it is used in

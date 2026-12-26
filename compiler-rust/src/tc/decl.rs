@@ -411,6 +411,9 @@ pub struct Decls {
     pub error: Option<DeclError>,
     /// The scratch of the variances and immediacies of a group. (R5a-7)
     pub properties: Properties,
+    /// A test asks for the verdict on a [`Declined::ConstrainedRecursion`].
+    #[cfg(test)]
+    pub decides_constrained_recursion: bool,
 }
 
 /// Which error of a group [`DeclError`] is.
@@ -656,6 +659,8 @@ impl Decls {
             constraints,
             error,
             properties,
+            #[cfg(test)]
+                decides_constrained_recursion: _,
         } = self;
         rows.truncate(*first as usize);
         members.truncate(kept.members as usize);
@@ -699,7 +704,11 @@ impl Decls {
     /// entry, and no group is open (`TypeTable::open_group`); nodes, rows and binders of the group stay until
     /// [`Decls::reset`], and the unit is dropped.
     ///
-    /// Cost: the sum of the steps it calls. A group of n declarations is
+    /// A recursive group in which a constraint is written is declined before
+    /// anything of it is made ([`Declined::ConstrainedRecursion`]).
+    ///
+    /// Cost: the sum of the steps it calls, and one load a declaration of a
+    /// recursive group. A group of n declarations is
     /// linear in n plus its annotations' nodes. (R5a-3)
     pub fn check_group(
         &mut self,
@@ -707,6 +716,15 @@ impl Decls {
         recursive: bool,
         group: &[TypeDeclaration],
     ) -> Result<(), Stop> {
+        let constrained = recursive
+            && group
+                .iter()
+                .any(|declaration| !declaration.ptype_cstrs.is_empty());
+        #[cfg(test)]
+        let constrained = constrained && !self.decides_constrained_recursion;
+        if constrained {
+            return Err(Stop::Declined(Declined::ConstrainedRecursion));
+        }
         let level = annot.c.g.level;
         let mut result = self.group_steps(annot, recursive, group);
         // `enter_type` refuses it before anything is translated.

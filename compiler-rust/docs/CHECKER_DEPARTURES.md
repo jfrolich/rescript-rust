@@ -29993,11 +29993,24 @@ stack and refuses the group as cyclic at 200 of a build worker's 256 MB, where
 it would end the whole build. No number of expansions is a limit: a group that
 ends within the stack is accepted.
 
-The new checker refuses the same group with "The type abbreviation t2 is
-cyclic", at `t2`, which is OCaml's answer for `t2 = t1<t2>`
-(`a_constraint_that_leads_back_is_cyclic` in `r5a8_tests.rs`). It also refuses
+Where it decides such groups, in tests, the new checker refuses the same one
+with "The type abbreviation t2 is cyclic", at `t2`, which is OCaml's answer for
+`t2 = t1<t2>` (`a_constraint_that_leads_back_is_cyclic` in `r5a8_tests.rs`). It also refuses
 `type rec t0<'p0> = t1 constraint 'p0 = int and t1 = t0<t1>`, on which OCaml
 overflows its stack too.
+
+Neither compiler ends on this group:
+
+```rescript
+type rec t<'b, 'c> = int constraint 'b = t<'q, array<'c>>
+and v<'v> = 'v constraint 'v = ('x, t<'x, 's>)
+```
+
+The types grow inside one expansion: in 40 s a debug build had unified fewer
+than 9 parameters, none in an expansion of what an expansion had made. So
+neither a number of expansions nor their depth stops it, and nothing here does.
+The new checker declines the group, as every recursive one with a constraint
+(CHECKER_REWRITE 10.21, decision 74), so a build with it does not end either.
 
 A report can print without end too. The variant that `M.c` constrains its
 parameter to is named `M.c<itself>`:
