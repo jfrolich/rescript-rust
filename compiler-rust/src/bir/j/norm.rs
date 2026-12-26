@@ -1413,7 +1413,9 @@ pub fn jm12_interpolated_template(
     result
 }
 
-fn integer_runtime_call(b: &mut Bir, modulo: bool, left: NodeId, right: NodeId) -> NodeId {
+/// `Primitive_int.div`, or `mod_` with `modulo`: the import, the member and the
+/// information of a call of it. One step per import, one interning.
+pub(crate) fn integer_runtime(b: &mut Bir, modulo: bool) -> (crate::bir::ImportId, crate::bir::StrId, crate::bir::JsId) {
     let name = "Primitive_int";
     let module = if let Some(i) = b
         .pools
@@ -1436,12 +1438,17 @@ fn integer_runtime_call(b: &mut Bir, modulo: bool, left: NodeId, right: NodeId) 
         });
         id
     };
-    let member = Some(b.intern_text(if modulo { "mod_" } else { "div" }));
-    let callee = p::node(b, View::JQualified { module, member }, 0);
+    let member = b.intern_text(if modulo { "mod_" } else { "div" });
     let info = b.js_info(crate::bir::JsPayload::Call(crate::js_ir::CallInfo {
         kind: crate::js_ir::CallKind::BuiltinRuntime,
         ..Default::default()
     }));
+    (module, member, info)
+}
+
+fn integer_runtime_call(b: &mut Bir, modulo: bool, left: NodeId, right: NodeId) -> NodeId {
+    let (module, member, info) = integer_runtime(b, modulo);
+    let callee = p::node(b, View::JQualified { module, member: Some(member) }, 0);
     p::node(
         b,
         View::JCall {

@@ -4,12 +4,12 @@
 
 use super::decl_oracle::Library;
 use super::derived_tests::{Generator, OWNER, front, tagged_library, without_attributes};
-use super::r5c_fork_tests::{Road, Same, both, options, outcome};
+use super::r5c_fork_tests::{Road, Same, both, declarations_with, options, outcome};
 use super::{Declined, Stop, steps};
 use crate::binary_ast::derive::fixtures::RECORD_LIBRARY;
 use crate::binary_ast::derive::plan::{Obligation, ObligationIdx};
 use crate::driver::checker_probe::{
-    Parsed, attempts, compiled, finished, read, unmark_general_forms,
+    Parsed, attempts, compiled, finished, kept, read, unmark_general_forms,
 };
 use crate::driver::{CheckerChoice, CompilerOptions, compile_source_in_process};
 use crate::js_ir::ModuleFormat;
@@ -131,9 +131,14 @@ const FALLING: &[&str] = &[
 /// that is declined, by today's checker from the same.
 #[test]
 fn a_unit_whose_plan_does_not_hold_compiles_as_todays() {
-    let library = Library::new(&[("Lib", &tagged_library()), ("Owner", OWNER)]);
-    let both = |text: &str| match both(&library.registry, deriving(CheckerChoice::Old), false, text)
-    {
+    let libraries = [RECORD_LIBRARY, &tagged_library()]
+        .map(|library| Library::new(&[("Lib", library), ("Owner", OWNER)]));
+    let both = |library: &Library, text: &str| match both(
+        &library.registry,
+        deriving(CheckerChoice::Old),
+        false,
+        text,
+    ) {
         Ok(Same {
             road,
             answer,
@@ -142,28 +147,40 @@ fn a_unit_whose_plan_does_not_hold_compiles_as_todays() {
         Err(difference) => panic!("{difference}"),
     };
     let marked = Some(Ok(Err(Stop::Declined(Declined::WarningAttribute))));
-    for text in FALLING {
-        assert_eq!(both(text), (Road::Old, marked.clone(), true), "{text}");
+    for library in &libraries {
+        for text in FALLING {
+            assert_eq!(
+                both(library, text),
+                (Road::Old, marked.clone(), true),
+                "{text}"
+            );
+        }
     }
     unmark_general_forms();
-    for text in FALLING {
-        assert_eq!(both(text), (Road::New, Some(Ok(Ok(()))), true), "{text}");
-    }
-    // Refused by both, with today's text.
-    let refused = both("@spice type t = {@spice.default(\"x\") b: int}");
-    assert_eq!(refused, (Road::Old, Some(Ok(Err(Stop::Error))), false));
-    for text in UNITS.iter().chain(FALLING) {
-        let options = deriving(CheckerChoice::Both);
-        let done = compile_source_in_process(
-            text,
-            "Case.res",
-            "Case",
-            &options,
-            &library.registry,
-            false,
-            None,
-        );
-        done.unwrap_or_else(|error| panic!("{text}: {error}"));
+    for library in &libraries {
+        for text in FALLING {
+            assert_eq!(
+                both(library, text),
+                (Road::New, Some(Ok(Ok(()))), true),
+                "{text}"
+            );
+        }
+        // Refused by both, with today's text.
+        let refused = both(library, "@spice type t = {@spice.default(\"x\") b: int}");
+        assert_eq!(refused, (Road::Old, Some(Ok(Err(Stop::Error))), false));
+        for text in UNITS.iter().chain(FALLING) {
+            let options = deriving(CheckerChoice::Both);
+            let done = compile_source_in_process(
+                text,
+                "Case.res",
+                "Case",
+                &options,
+                &library.registry,
+                false,
+                None,
+            );
+            done.unwrap_or_else(|error| panic!("{text}: {error}"));
+        }
     }
 }
 
@@ -326,6 +343,42 @@ fn the_constructors_of_a_plan_have_the_types_of_todays() {
         3,
         "{old:#?}"
     );
+}
+
+/// GenType reads the declarations of a unit without an annotation when an annotated one
+/// reaches it: the same of a unit with derived items on both roads, by a plan and by the
+/// general form.
+#[test]
+fn gentype_reads_the_declarations_beside_derived_items() {
+    let library = Library::new(&[("Lib", &tagged_library()), ("Owner", OWNER)]);
+    unmark_general_forms();
+    for (text, holds) in [
+        (
+            "@spice type props = {name: string, ids?: array<Owner.n>, of: option<Owner.r>}",
+            "ids",
+        ),
+        (
+            "@spice type t = A | B(int) | C(string, array<Owner.n>)\ntype u<'k> = ('k, t)",
+            "\"k\"",
+        ),
+        (
+            "@spice type rows = array<Owner.n>\ntype props = {rows: rows}",
+            "rows",
+        ),
+        // A plan that does not hold.
+        (
+            "@spice type rows = array<Owner.j>\ntype props = {rows: rows}",
+            "rows",
+        ),
+    ] {
+        let of = |checker| declarations_with(&library.registry, deriving(checker), text);
+        let old = of(CheckerChoice::Old);
+        let _ = compiled();
+        let new = of(CheckerChoice::New);
+        assert!(compiled(), "{text}: {:?}", kept());
+        assert_eq!(old, new, "{text}");
+        assert!(new.contains(holds), "{text}: {new}");
+    }
 }
 
 /// A type that only the annotation of a codec names, as the values have another path for

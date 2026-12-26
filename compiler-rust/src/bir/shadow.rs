@@ -1058,6 +1058,8 @@ pub(crate) struct LowerCandidate {
     pub qualified: Vec<crate::js_ir::arena::Expr>,
     /// What check mode compares with the naming pass.
     pub names: NameInput,
+    /// The unit on the builder over oxc nodes, when somebody asked.
+    pub oxc: Option<super::shadow_oxc::Outcome>,
 }
 
 /// The splice's decisions (`lower::splice::Record`) against the legacy tail-call pass's
@@ -1127,6 +1129,7 @@ pub(crate) fn prepare_lower(
         .arena
         .validate(Some(lowered.program.root))
         .map_err(|error| LowerFailure::Error(anyhow::anyhow!("lower validation: {error}")))?;
+    let oxc = super::shadow_oxc::run(arena, root, options.reborrow());
     // bridge_j's exporter uses expr_with/stmt_with and alloc_* only: no
     // smart constructor and no normalize.
     let super::bridge_j::Exported { program: exported, qualified } = super::bridge_j::export_lowered(&lowered.program)
@@ -1161,6 +1164,7 @@ pub(crate) fn prepare_lower(
         .map(|decision| lowered.program.idents[lowered.program.arena.vars.j_origin[decision.var.index()].index()])
         .collect();
     let stats = lowered.switch_stats;
+    let exports = lowered.exported_idents();
     let unsealed = lowered
         .unsealed
         .expect("check mode keeps the unsealed unit")
@@ -1185,11 +1189,12 @@ pub(crate) fn prepare_lower(
         qualified,
         arena: exported.program.arena,
         block: exported.program.block,
-        exports: lowered.exports,
+        exports,
         asked_modules,
         error: lowered.error,
         stats,
         names,
+        oxc,
     })
 }
 

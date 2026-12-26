@@ -982,7 +982,7 @@ impl Generator {
                     this.known.push(other);
                 }
                 // Rare: both compilers refuse the codec of a record with a spread, and
-                // until R6e the new checker declines it, so nothing is compared.
+                // the new checker declines the spread, so nothing is compared.
                 3 => {
                     let spread = this.one_in(60);
                     let fields = this.fields(spread);

@@ -720,7 +720,13 @@ impl<'a> Builder<'a> {
         }
         let member = level & MEMBER;
         match expr {
-            Expression::UnaryExpression(node) => walk.expression(self, &mut node.argument, indent, member | 3),
+            Expression::UnaryExpression(node) => {
+                // The parentheses the printer writes in `typeof (() => 1)`.
+                if let Expression::ArrowFunctionExpression(function) = &mut node.argument {
+                    function.pife = true;
+                }
+                walk.expression(self, &mut node.argument, indent, member | 3);
+            }
             Expression::BinaryExpression(_) | Expression::LogicalExpression(_) => {
                 let inner = member | if row.kind == Kind::In { 0 } else { 3 };
                 let (left, right) = sides(expr);
@@ -769,6 +775,11 @@ impl<'a> Builder<'a> {
             }
             Expression::CallExpression(node) => {
                 let node = &mut **node;
+                // `js_dump.ml:636`: a function that is called stands in
+                // parentheses.
+                if let Expression::ArrowFunctionExpression(function) = &mut node.callee {
+                    function.pife = true;
+                }
                 match &mut node.callee {
                     callee if is_row(callee) => walk.expression(self, callee, indent, member | 15),
                     // `callee.apply`.
