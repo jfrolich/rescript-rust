@@ -16477,9 +16477,11 @@ offer_unit_to_checker
     and a reader on either road converts nothing. A unit of the old road is
     converted by its first reader of the new one, as now.
 
-    One difference is known. Today's road publishes the parameters of a type in an interface
-    as links (`Tlink`), and the fingerprint counts a link as a node. A segment has no links, so
-    such an interface has another fingerprint on each road; the declarations are the same.
+    One difference is known. Today's road publishes an interface's type variables as links
+    (`Tlink`), and the fingerprint counts a link as a node. A segment has no links, so
+    every interface with a type variable, `let f: 'a => 'a` too, has another fingerprint on
+    each road; the declarations are the same. When a unit changes its road, at the switch or
+    by an edit, the readers of such an interface compile once more.
     With its links followed, today's graph has the nodes, the sharing and the order of the
     segment's: the fork test compares that fingerprint for these, the exact one for all others.
 
@@ -16493,16 +16495,16 @@ offer_unit_to_checker
     the order of work, the units the worker had before, or the number of threads. Where it
     does not, the checker is wrong, and the hash does not hide it.
 
-    *The road is a seed of the hash.* An edited unit can change its road between two builds,
-    and so can every unit when the choice of the checker changes, which the recorded identity
-    of the compiler does not have. The old fingerprint is then compared with the new one, and
-    has to differ. Today's road keeps its hash without a seed. The version of the store
-    stays: the identity has the hash of the compiler (`BSC_HASH`, `build/compiler_info.rs`),
-    so a build by another compiler starts clean.
+    *The road is not in the hash.* Equal content has an equal fingerprint on both roads, so
+    a unit that changes its road between two builds rebuilds no reader but those above. The
+    recorded identity of the compiler does not say `old` or `new` either. It does say `both`,
+    which has to compile every unit to compare it. The version of the store stays: the
+    identity has the hash of the compiler (`BSC_HASH`, `build/compiler_info.rs`), so a build
+    by another compiler starts clean.
 
     Tests, step E: the two forms of `f` give two digests, one variable and two give two; a
     unit checked first in a worker and again after 100 others gives one; a row on a cycle
-    ends, in steps linear in its nodes; one interface has different digests on the two roads.
+    ends, in steps linear in its nodes.
 
 **What the lowering reads.** Found by reading `raw_lambda/{convert,matching,typeopt}.rs`.
 Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and may be a real node: it says nothing.
