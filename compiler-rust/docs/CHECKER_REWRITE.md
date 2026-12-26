@@ -15235,8 +15235,8 @@ on average, at most 179. Measured with table 3 below it. It stays.
 *Table 3, taken out again.* It kept which modules a path goes through (`Dep.a`, `Dep.b` and `Dep.t` had one answer), by the
 binder of the first name and the innermost open. The answers were right: six wrong versions failed and 30 programs with opens and
 shadowings gave OCaml's verdict. But the check went from 11,680 to 11,502 only, 177 a line (211 in the 985 units), where it was
-to be removed below 275, half of its limit; 165 units were dearer by more than 0.2%. After table 1 a walk is mostly the search
-for each name, and most paths have one module. Its programs stay as tests.
+to be removed below 275, half of its limit; 165 units were dearer by more than 0.2%. Why it saves so little
+was not looked into. Its programs stay as tests.
 
 *Repeated obligations.* Of 17,141 value obligations 12,135 repeat a value (by its declaration) and a skeleton of their
 unit; by the written name it is 11,773. None is without a type variable on both sides: every skeleton has a variable of its
