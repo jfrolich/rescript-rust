@@ -248,6 +248,64 @@ fn units_with_an_interface_have_todays_verdict() {
             true,
         ),
     ];
+    // compiler/ml/includecore.ml:711-755.
+    let exceptions = [
+        ("exception E", "exception E", true),
+        ("exception E(int)", "exception E(int)", true),
+        ("exception E(int)", "exception E(string)", false),
+        ("exception E", "exception E(int)", false),
+        ("exception E(int, string)", "exception E(int, string)", true),
+        (
+            "exception E((int, string))",
+            "exception E(int, string)",
+            false,
+        ),
+        ("exception E", "exception F\nexception E = F", true),
+        (
+            "exception E(int)",
+            "exception F(int)\nexception E = F",
+            true,
+        ),
+        (
+            "exception E(string)",
+            "exception F(int)\nexception E = F",
+            false,
+        ),
+        ("exception E", "let x = 1", false),
+        ("exception E", "type t = E", false),
+        ("exception E\nexception F", "exception F\nexception E", true),
+        (
+            "type t\nexception E(t)",
+            "type t = int\nexception E(int)",
+            true,
+        ),
+        (
+            "type t\nexception E(t)",
+            "type t = int\nexception E(string)",
+            false,
+        ),
+        ("let x = 0", "exception E\nlet x = 1", true),
+        ("exception E\nlet x = E", "exception E\nlet x = E", true),
+        (
+            "let b = 0\nexception E(int)\nlet a = 0",
+            "let a = 1\nexception E(int)\nexception G\nlet b = 2",
+            true,
+        ),
+        (
+            "exception E\nlet x = 0",
+            "exception E(int)\nlet x = \"a\"",
+            false,
+        ),
+        (
+            "let x = 0\nexception E",
+            "exception E(int)\nlet x = \"a\"",
+            false,
+        ),
+        ("exception E", "@deprecated(\"no\") exception E", true),
+        ("exception E\nexception F\nlet z = 0", "let z = 1", false),
+    ];
+    let exceptions =
+        exceptions.map(|(want, have, accepted)| (want.to_string(), have.to_string(), accepted));
     let externals =
         externals.map(|(want, have, accepted)| (want.to_string(), have.to_string(), accepted));
     let types = TYPES
@@ -256,7 +314,7 @@ fn units_with_an_interface_have_todays_verdict() {
     let weak = weak
         .map(|(want, have, accepted)| (format!("{CELL}{want}"), format!("{CELL}{have}"), accepted));
     let mut wrong = Vec::new();
-    for (want, have, accepted) in types.chain(weak).chain(externals) {
+    for (want, have, accepted) in types.chain(weak).chain(externals).chain(exceptions) {
         let mut build = Build::new();
         build.add("Own", &want);
         let (compiled, answer) = build.compile("Own", &have, true);

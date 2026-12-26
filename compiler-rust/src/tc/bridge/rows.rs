@@ -205,6 +205,10 @@ pub(crate) fn missing(checked: &Checked<'_>, unit: &Unit<'_>) -> Option<Missing>
     if end.is_some() {
         return end;
     }
+    // What the syntax and the patterns do not tell: see `Missing::Exception`.
+    if rows.unbridged {
+        return Some(Missing::Exception);
+    }
     match checked.report(unit) {
         Ok(warnings) if warnings.is_empty() => None,
         _ => Some(Missing::Warning),

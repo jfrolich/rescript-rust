@@ -29,10 +29,10 @@ use crate::binary_ast::derive::plan::DerivedIdx;
 use crate::diagnostics::WarningConfig;
 use crate::parse_arena::{ExprIdx, LidentIdx, ModExprIdx, ParseArena};
 use crate::parser::ast::{
-    Attribute, Attributes, ConstructorArguments, ConstructorDeclaration, CoreTypeDesc, Loc,
-    ModuleBinding, ModuleExprDesc, OpenDescription, PrivateFlag, RecFlag, SignatureItem,
-    SignatureItemDesc, StructureItem, StructureItemDesc, TypeDeclaration, TypeDeclarationOrigin,
-    TypeKind, ValueBinding, ValueDescription,
+    Attribute, Attributes, ConstructorArguments, ConstructorDeclaration, CoreTypeDesc,
+    ExtensionConstructor, Loc, ModuleBinding, ModuleExprDesc, OpenDescription, PrivateFlag,
+    RecFlag, SignatureItem, SignatureItemDesc, StructureItem, StructureItemDesc, TypeDeclaration,
+    TypeDeclarationOrigin, TypeKind, ValueBinding, ValueDescription,
 };
 
 /// The parse tree of a unit: 24 bytes, passed once a unit and once an item.
@@ -60,6 +60,8 @@ pub(super) enum Item<'a> {
     Types(bool, &'a [TypeDeclaration]),
     /// A `let`.
     Values(RecFlag, &'a [ValueBinding]),
+    /// `exception E(..)`, `exception F = E`.
+    Exception(&'a ExtensionConstructor),
     /// An expression that is an item, and the attributes of the item.
     Evaluated(ExprIdx, &'a Attributes),
     /// An external, or a value of an interface, and the location of the item (`val_loc`).
@@ -131,7 +133,7 @@ impl<'a> Items<'a> {
                     return value_item(arena, value, items[at].pstr_loc.0);
                 }
                 StructureItemDesc::Pstr_typext(_) => Declined::ExtensibleType,
-                StructureItemDesc::Pstr_exception(_) => Declined::Exception,
+                StructureItemDesc::Pstr_exception(declared) => return Item::Exception(declared),
                 StructureItemDesc::Pstr_module(binding) => return module_item(arena, binding),
                 StructureItemDesc::Pstr_recmodule(_) => Declined::RecursiveModule,
                 StructureItemDesc::Pstr_modtype(_) => Declined::ModuleType,
@@ -151,7 +153,7 @@ impl<'a> Items<'a> {
                     return value_item(arena, value, items[at].psig_loc.0);
                 }
                 SignatureItemDesc::Psig_typext(_) => Declined::ExtensibleType,
-                SignatureItemDesc::Psig_exception(_) => Declined::Exception,
+                SignatureItemDesc::Psig_exception(declared) => return Item::Exception(declared),
                 SignatureItemDesc::Psig_module(_) => Declined::Module,
                 SignatureItemDesc::Psig_recmodule(_) => Declined::RecursiveModule,
                 SignatureItemDesc::Psig_modtype(_) => Declined::ModuleType,
@@ -255,6 +257,7 @@ pub fn scan_unit(unit: &Unit<'_>) -> Result<(), Declined> {
             Item::Values(..)
             | Item::Evaluated(..)
             | Item::Declared(..)
+            | Item::Exception(_)
             | Item::Module(_)
             | Item::Open(_)
             | Item::Derived(_)
@@ -316,7 +319,10 @@ fn unbuilt(arena: &ParseArena, declaration: &TypeDeclaration) -> Result<(), Decl
         // that holds itself through its alias a name (`name_recursion`,
         // 1474-1486).
         let aliased = declaration.ptype_manifest.is_some_and(|root| {
-            matches!(arena.get_core_type(root).ptyp_desc, CoreTypeDesc::Ptyp_alias(_))
+            matches!(
+                arena.get_core_type(root).ptyp_desc,
+                CoreTypeDesc::Ptyp_alias(_)
+            )
         });
         if aliased || !declaration.ptype_cstrs.is_empty() {
             return Err(Declined::PrivateRow);
@@ -646,7 +652,7 @@ impl Worker {
         if answer == Err(Stop::Error) {
             let binder = match self.includes.mismatch {
                 Some(Mismatch::Value { have, .. } | Mismatch::Type { have, .. }) => have.0,
-                Some(Mismatch::Missing { .. }) | None => NONE,
+                Some(Mismatch::Missing { .. } | Mismatch::Exception { .. }) | None => NONE,
             };
             let loc = self.scopes.binders.loc.get(binder as usize);
             self.w.error = Some(Error {
@@ -710,7 +716,11 @@ impl Worker {
         let mut leaving = std::mem::take(&mut self.w.leaving);
         self.collect_exports(names, &mut leaving);
         // The inclusion in the inferred signature comes before the variables.
-        let shown = if fixed { self.shown_row_type(&leaving) } else { None };
+        let shown = if fixed {
+            self.shown_row_type(&leaving)
+        } else {
+            None
+        };
         let not_general = match self.w.weak && shown.is_none() {
             true => self.not_general(&leaving),
             false => None,

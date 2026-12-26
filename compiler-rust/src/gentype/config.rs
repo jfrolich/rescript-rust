@@ -1,6 +1,6 @@
 // Port of compiler/gentype/GenTypeConfig.ml:1-177.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Maps module names to the modules that shim them.
@@ -36,9 +36,6 @@ pub struct T {
     pub bsb_project_root: String,
     /// The package's dependencies.
     pub bs_dependencies: Vec<String>,
-    /// Map from package name to its install path, used to locate [.cmt]/[.cmti]
-    /// files of cross-package references.
-    pub dep_paths: HashMap<String, String>,
     /// Whether the generated file needs to import React.
     pub emit_import_react: bool,
     /// Whether the `Props` type of the file's component has been emitted.
@@ -70,7 +67,6 @@ pub fn default() -> T {
     T {
         bsb_project_root: String::new(),
         bs_dependencies: vec![],
-        dep_paths: HashMap::new(),
         emit_import_react: false,
         emit_type_prop_done: false,
         everything: false,
@@ -112,8 +108,6 @@ pub struct FlagState {
     pub bs_dependencies_flag: Vec<String>,
     /// `-bs-gentype-source-dir`, last flag first.
     pub source_dirs_flag: Vec<String>,
-    /// `-bs-gentype-dep-path`, as (package, path) pairs, last flag first.
-    pub dep_paths_flag: Vec<(String, String)>,
 }
 
 /// The module format named by a `-bs-gentype-module` value.
@@ -180,18 +174,9 @@ pub fn build_config_from_flags(namespace: Option<String>, flags: FlagState) -> T
         crate::gentype::log_::item(&format!("Config shims:{} entries \n", shims_map.len()));
     }
 
-    let dep_paths = flags
-        .dep_paths_flag
-        .iter()
-        .fold(HashMap::new(), |mut tbl, (name, path)| {
-            tbl.insert(name.clone(), path.clone());
-            tbl
-        });
-
     T {
         bsb_project_root,
         bs_dependencies: flags.bs_dependencies_flag,
-        dep_paths,
         emit_import_react: false,
         emit_type_prop_done: false,
         everything: false,
@@ -265,13 +250,12 @@ impl FlagState {
                     self.source_dirs_flag.insert(0, value);
                 }
             }
+            // Where OCaml looks for a dependency's compiled files. A build lists
+            // the modules itself (`module_resolver::ListDependencies`), and
+            // `rescript bsc` knows of none: `rescript compiler-args` does not
+            // give an editor this flag.
             "-bs-gentype-dep-path" => {
-                if let Some(value) = next()
-                    && let Some((name, path)) = value.split_once('=')
-                {
-                    self.dep_paths_flag
-                        .insert(0, (name.to_string(), path.to_string()));
-                }
+                next();
             }
             "-bs-gentype-bsb-project-root" => {
                 if let Some(value) = next() {
@@ -350,10 +334,6 @@ mod tests {
         assert_eq!(config.namespace.as_deref(), Some("Ns"));
         assert_eq!(config.bs_dependencies, vec!["@scope/dep".to_string()]);
         assert_eq!(config.sources, vec!["src".to_string()]);
-        assert_eq!(
-            config.dep_paths.get("@scope/dep").map(String::as_str),
-            Some("/repo/node_modules/@scope/dep")
-        );
         assert_eq!(
             config
                 .shims_map

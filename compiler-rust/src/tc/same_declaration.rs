@@ -255,6 +255,39 @@ impl Declarations {
         Ok(self.differences.is_empty())
     }
 
+    /// Whether the exception `have`, a row of `Decls::members`, has the arguments of row
+    /// `extension` of `segment`, a unit's. The unit has none with an inline record or a
+    /// stated result. 1 step, the translation of the arguments and one `Checker::equal`.
+    pub fn exception(
+        &mut self,
+        tables: &mut Tables<'_>,
+        have: u32,
+        origin: Origin,
+        segment: &Segment,
+        extension: u32,
+    ) -> Result<bool, Stop> {
+        #[cfg(test)]
+        super::steps::tick();
+        self.reset();
+        let pools = &segment.signature;
+        let wanted = pools.extensions[extension as usize];
+        let member = tables.decls.members[have as usize];
+        let ConstructorArgumentsRow::Tuple(roots) =
+            pools.constructor_arguments[wanted.arguments as usize]
+        else {
+            return Ok(false);
+        };
+        if wanted.result != NONE || roots.len != member.flags >> MEMBER_ARGS_SHIFT {
+            return Ok(false);
+        }
+        self.roots.extend(roots.start..roots.start + roots.len);
+        self.foreign_roots(tables, origin)?;
+        self.left
+            .extend_from_slice(&tables.decls.types[member.types()]);
+        self.right.extend_from_slice(&self.wanted);
+        Ok(self.equal(tables))
+    }
+
     /// The first difference that is no member's; those of members are pushed.
     fn compare(
         &mut self,
@@ -384,6 +417,11 @@ impl Declarations {
                 }
             }
         }
+        self.foreign_roots(tables, origin)
+    }
+
+    /// The types of `roots` in `wanted`, translated in one session.
+    fn foreign_roots(&mut self, tables: &mut Tables<'_>, origin: Origin) -> Result<(), Stop> {
         tables
             .st
             .foreign

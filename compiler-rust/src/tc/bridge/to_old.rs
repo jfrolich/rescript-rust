@@ -891,7 +891,10 @@ impl<'s> Rebuild<'s> {
 
     /// One step, plus one per list or parameter slot and the payload rows:
     /// the old descriptor and level of one segment node. `lists` and `params`
-    /// start at the frame's pool bases.
+    /// start at the frame's pool bases. A node of another unit is generic whatever its
+    /// level was (`newpersty`, compiler/ml/subst.ml:116-119): kept lower it would be one
+    /// node at every use, and one use would name the type for the next. The unit being
+    /// compiled keeps its own levels.
     fn node(
         &mut self,
         node: Node,
@@ -904,7 +907,10 @@ impl<'s> Rebuild<'s> {
             crate::tc::steps::tick();
             self.visits += 1;
         }
-        let level = i32::try_from(node.level).expect("a published level fits the old level");
+        let level = match self.own {
+            true => i32::try_from(node.level).expect("a published level fits the old level"),
+            false => GENERIC_LEVEL,
+        };
         let arity = node.arity() as usize;
         let b = node.b as usize;
         let desc = match node.tag() {
@@ -2281,7 +2287,7 @@ mod tests {
         assert_eq!(slots[3], value_type(&signature[2]));
         assert_eq!(level(graph, value_type(&signature[0])), GENERIC_LEVEL);
         assert_eq!(level(graph, slots[0]), GENERIC_LEVEL);
-        assert_eq!(level(graph, slots[3]), 3);
+        assert_eq!(level(graph, slots[3]), GENERIC_LEVEL);
         let SignatureItem::SigType(id, decl, OldRecStatus::TrecNot) = &signature[3] else {
             panic!("t is a type");
         };
@@ -2328,10 +2334,10 @@ mod tests {
                 assert_eq!(count, 4 * u64::from(N) + 5);
                 let published = output.into_published();
                 let graph = &published.graph;
-                for (item, expected) in published.signature.iter().zip([GENERIC_LEVEL, 1]) {
+                for item in published.signature.iter() {
                     let mut ty = value_type(item);
                     for _ in 1..N {
-                        assert_eq!(level(graph, ty), expected);
+                        assert_eq!(level(graph, ty), GENERIC_LEVEL);
                         let TypeDesc::Ttuple(list) = desc(graph, ty) else {
                             panic!("a chain link is a tuple");
                         };
@@ -2778,12 +2784,12 @@ mod tests {
         assert!(matches!(desc(graph, target), TypeDesc::Tvar(None)));
 
         let local = value_type(&signature[5]);
-        assert_eq!(level(graph, local), 2);
+        assert_eq!(level(graph, local), GENERIC_LEVEL);
         let TypeDesc::Tobject { fields } = desc(graph, local) else {
             panic!("a shared object");
         };
         assert!(matches!(desc(graph, fields), TypeDesc::Tnil));
-        assert_eq!(level(graph, fields), 2);
+        assert_eq!(level(graph, fields), GENERIC_LEVEL);
     }
 
     #[test]

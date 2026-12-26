@@ -272,6 +272,8 @@ impl JsNames {
                 BinderKind::External
                 | BinderKind::Type
                 | BinderKind::Constructor
+                | BinderKind::ExtensionName
+                | BinderKind::Index
                 | BinderKind::Label
                 | BinderKind::FunctorParameter
                 | BinderKind::ModuleType => false,

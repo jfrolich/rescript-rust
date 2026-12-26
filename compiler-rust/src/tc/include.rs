@@ -1,7 +1,7 @@
 //! The inclusion of one signature in another (`Includemod`, `Includecore`;
 //! CHECKER_REWRITE.md 10.27): whether a structure has what a published
 //! signature asks for, and where each runtime item of that signature is found
-//! in it. Built so far: values, externals and types (`same_declaration`). An item of any other
+//! in it. Built so far: values, externals, types and exceptions (`same_declaration`). An item of any other
 //! kind declines.
 //!
 //! The types of the wanted signature stand for those of the structure: before
@@ -17,7 +17,8 @@ use super::graph::{NONE, Ty};
 use super::module::Structure;
 use super::same_declaration::Declarations;
 use super::scope::{
-    Binder, BinderKind, DEPRECATED, HIDDEN, Key, Namespace, Scopes, UnitSource, WarningKind,
+    Binder, BinderKind, DEPRECATED, HIDDEN, Key, Namespace, POSITIVE, Scopes, UnitSource,
+    WarningKind,
 };
 use super::segment::{Range, Segment, SignatureKind};
 use super::unify::Checker;
@@ -121,6 +122,8 @@ pub enum Mismatch {
     Value { have: Binder, item: u32 },
     /// `Type_declarations`: the same; `Includes::declarations` has the differences.
     Type { have: Binder, item: u32 },
+    /// `Extension_constructors`: the same. Its place is the file.
+    Exception { have: Binder, item: u32 },
 }
 
 /// What the inclusions of a unit found, and their scratch.
@@ -227,11 +230,15 @@ impl Includes {
                 | BinderKind::Module
                 | BinderKind::ModuleAlias => scopes.binders.used[at] & HIDDEN == 0,
                 BinderKind::External
+                | BinderKind::ExtensionName
                 | BinderKind::Type
                 | BinderKind::Constructor
                 | BinderKind::Label
                 | BinderKind::ModuleType => false,
-                BinderKind::Variable | BinderKind::Alias | BinderKind::FunctorParameter => {
+                BinderKind::Variable
+                | BinderKind::Index
+                | BinderKind::Alias
+                | BinderKind::FunctorParameter => {
                     unreachable!("no item of a structure")
                 }
             };
@@ -258,7 +265,7 @@ impl Includes {
             let namespace = match row.kind {
                 SignatureKind::Value => Namespace::Value,
                 SignatureKind::Type => Namespace::Type,
-                SignatureKind::Extension => return Err(Stop::Declined(Declined::Exception)),
+                SignatureKind::Extension => Namespace::Extension,
                 SignatureKind::Module => return Err(Stop::Declined(Declined::Module)),
                 SignatureKind::ModuleType => return Err(Stop::Declined(Declined::ModuleType)),
                 SignatureKind::Class | SignatureKind::ClassType => {
@@ -290,6 +297,11 @@ impl Includes {
                 let foreign = &mut tables.st.foreign;
                 foreign.stand_for(want.unit, declarations, row.declaration, own);
             }
+            // The binder that is marked and has a place.
+            let binder = match namespace == Namespace::Extension {
+                true => Binder(tables.scopes.binders.payload[binder.0 as usize]),
+                false => binder,
+            };
             self.pairs.push((item, binder));
         }
         if missing == 0 {
@@ -337,6 +349,9 @@ impl Includes {
             }
             return Ok(());
         }
+        if row.kind == SignatureKind::Extension {
+            return self.exception(tables, have, pair, origin, row.declaration);
+        }
         tables.scopes.mark_used(binder);
         let value = segment.signature.values[row.declaration as usize];
         let external = tables.scopes.binders.kind[at] == BinderKind::External;
@@ -383,6 +398,38 @@ impl Includes {
         });
         Ok(())
     }
+
+    /// Two exceptions (`extension_constructors`, compiler/ml/includecore.ml:711-755).
+    /// Both are public and of `exn`, so their arguments decide. One is marked as built
+    /// before it is compared, and a deprecated one is not told. Cost:
+    /// `Declarations::exception`.
+    fn exception(
+        &mut self,
+        tables: &mut Tables<'_>,
+        have: Structure,
+        pair: Pair<'_, '_>,
+        origin: Origin,
+        wanted: u32,
+    ) -> Result<(), Stop> {
+        let Pair { item, binder, .. } = pair;
+        tables.scopes.mark(binder, POSITIVE);
+        let member = tables.scopes.binders.payload[binder.0 as usize];
+        let same = self
+            .declarations
+            .exception(tables, member, origin, pair.segment, wanted)?;
+        if !same {
+            self.mismatch = Some(Mismatch::Exception { have: binder, item });
+            return Err(Stop::Error);
+        }
+        self.rows.push(Included {
+            item,
+            have: binder,
+            position: self.positions[(binder.0 - have.first) as usize],
+            how: How::AsIs,
+        });
+        Ok(())
+    }
+
     /// `Primitive.coercible` of two externals with their arities as their types have
     /// them (`normalize_primitive`, compiler/ml/includecore.ml:28-39): the same name,
     /// arity and kind, or two bindings with one description, whatever their names.

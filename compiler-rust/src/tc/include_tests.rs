@@ -82,7 +82,9 @@ fn shown(side: &mut NewSide, have: &str) -> String {
         let name = |binder: u32| text(scopes, scopes.binders.key[binder as usize]);
         match includes.mismatch {
             Some(Mismatch::Missing { count, .. }) => format!("missing {count}"),
-            Some(Mismatch::Value { have, .. }) => format!("differs {}", name(have.0)),
+            Some(Mismatch::Value { have, .. } | Mismatch::Exception { have, .. }) => {
+                format!("differs {}", name(have.0))
+            }
             Some(Mismatch::Type { .. }) => {
                 let all = includes.declarations.differences.iter();
                 all.map(|one| format!("{one:?}"))
