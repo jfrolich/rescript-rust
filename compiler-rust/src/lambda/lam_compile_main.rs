@@ -757,39 +757,91 @@ fn block_arities(a: &LamArena, block: Lam, arity: impl FnMut(Lam) -> Arity) -> C
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Bindings [`ExportValues::of`] looked up on this thread.
+    static EXPORT_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The exports of a simplified program and the values they stand for.
+pub(crate) struct ExportValues<'a> {
+    /// The exported identifiers, in export order.
+    pub(crate) ids: &'a [Ident],
+    /// For each of `ids`, the value of the last top-level binding of the
+    /// variable the export names; the export argument itself when it is no
+    /// variable or nothing binds it.
+    ///
+    /// OCaml's `export_map` keeps the first binding and none of a `let rec`
+    /// (lam_coercion.ml:161-172). An identifier is bound once, so first and
+    /// last are the same.
+    pub(crate) values: Vec<Lam>,
+}
+
+impl<'a> ExportValues<'a> {
+    /// `None` when `lam` does not end in a module-export block.
+    ///
+    /// O(top-level items + exports): two walks along the spine, the first to
+    /// its end, and one table lookup per binding. Allocates the table and the
+    /// values, both of the size of the exports.
+    pub(crate) fn of(a: &'a LamArena, mut lam: Lam) -> Option<Self> {
+        let (ids, args) = module_export(a, lam)?;
+        let mut values = args.to_vec();
+        // From a bound identifier to its place in the export list. A hash map:
+        // that list goes from place to identifier only, and an identifier
+        // carries no index but a stamp, which is sparse.
+        let mut slots: AHashMap<Ident, usize> = AHashMap::with_capacity(args.len());
+        for (slot, &arg) in args.iter().enumerate() {
+            if let Some(id) = a.as_var(arg) {
+                // `bind_exports` keeps the variable of an export that has the
+                // variable's name and makes a new one for any other, and the
+                // names of a unit's exports differ.
+                let twice = slots.insert(id, slot);
+                debug_assert!(twice.is_none(), "{id:?} is exported under two names");
+            }
+        }
+        // Bindings come in program order, so the last one of an identifier
+        // stays.
+        let mut bind = |id: Ident, value: Lam| {
+            #[cfg(test)]
+            EXPORT_STEPS.with(|steps| steps.set(steps.get() + 1));
+            if let Some(&slot) = slots.get(&id) {
+                values[slot] = value;
+            }
+        };
+        loop {
+            match a.node(lam) {
+                Node::Let {
+                    id, value, body, ..
+                } => {
+                    bind(a.ident(id), value);
+                    lam = body;
+                }
+                Node::LetRec { ids, values, body } => {
+                    let values = a.list(values);
+                    for (id, value) in a.ident_run(ids, values.len()).iter().zip(values) {
+                        bind(*id, *value);
+                    }
+                    lam = body;
+                }
+                Node::Sequence(_, body) => lam = body,
+                _ => break,
+            }
+        }
+        Some(Self { ids, values })
+    }
+}
+
 /// `.cmj` export arities, from `Lam_stats_export.values_of_export`
-/// (lam_stats_export.ml:32-49) over the final metadata.
-pub fn cmj_export_arities(
+/// (lam_stats_export.ml:32-49) over the final metadata. `exports` are those of
+/// `s`. One step per export and per element of an exported block.
+pub(crate) fn cmj_export_arities(
     s: &Simplified,
+    exports: &ExportValues<'_>,
     external_arity: &mut ExternalArityResolver<'_>,
 ) -> AHashMap<String, CmjExportArity> {
     let (a, meta) = (&s.arena, &s.meta);
-    let mut bindings: Vec<(Ident, Lam)> = Vec::new();
-    let mut lam = s.lam;
-    loop {
-        match a.node(lam) {
-            Node::Let {
-                id, value, body, ..
-            } => {
-                bindings.push((a.ident(id), value));
-                lam = body;
-            }
-            Node::LetRec { ids, values, body } => {
-                let values = a.list(values);
-                for (id, value) in a.ident_run(ids, values.len()).iter().zip(values) {
-                    bindings.push((*id, *value));
-                }
-                lam = body;
-            }
-            Node::Sequence(_, body) => lam = body,
-            _ => break,
-        }
-    }
     let mut arities = AHashMap::new();
-    let Some((exports, args)) = module_export(a, lam) else {
-        return arities;
-    };
-    for (export, &arg) in exports.iter().zip(args) {
+    for (export, &value) in exports.ids.iter().zip(&exports.values) {
         let name = export.name().to_string();
         match meta.ident_tbl.get(export) {
             Some(IdKind::FunctionId { arity, .. }) => {
@@ -819,14 +871,6 @@ pub fn cmj_export_arities(
                 arities.insert(name, items);
             }
             _ => {
-                let value = match a.as_var(arg) {
-                    Some(id) => bindings
-                        .iter()
-                        .rev()
-                        .find_map(|(binding, value)| binding.same(&id).then_some(*value))
-                        .unwrap_or(arg),
-                    None => arg,
-                };
                 if let Some((Primitive::Pmakeblock(_, Mutable::Immutable), ..)) = a.as_prim(value) {
                     let items = block_arities(a, value, |lam| {
                         get_arity(a, &meta.ident_tbl, &KnownArities::new(), lam, Query::Read, external_arity)
@@ -879,6 +923,71 @@ mod regression_tests {
                 (*id, result.arena.export(value))
             })
             .collect()
+    }
+
+    /// `let`s of `bindings`, then the export of `exports` as variables.
+    fn program(a: &mut LamArena, bindings: &[(Ident, Lam)], exports: &[Ident]) -> Lam {
+        let args: Vec<Lam> = exports.iter().map(|id| a.var(*id)).collect();
+        let mut lam = a.prim_raw(
+            Primitive::Pmakeblock(TagInfo::ModuleExport(exports.to_vec()), Mutable::Immutable),
+            &args,
+            LamLoc::NONE,
+        );
+        for (id, value) in bindings.iter().rev() {
+            lam = a.let_(LetKind::Strict, *id, *value, lam);
+        }
+        lam
+    }
+
+    #[test]
+    fn an_export_stands_for_the_last_binding_of_its_identifier() {
+        let mut a = LamArena::with_capacity(16);
+        let [first, second, other] = [1, 2, 3].map(|n| {
+            let constant = Lambda::const_(crate::lambda::Constant::string(n.to_string()));
+            a.import(&constant)
+        });
+        let (x, same_name, y, unbound) = (id("x", 1), id("x", 2), id("y", 3), id("z", 4));
+        let bindings = [(x, first), (y, other), (x, second), (same_name, other)];
+        let lam = program(&mut a, &bindings, &[y, x, unbound]);
+        let exports = ExportValues::of(&a, lam).unwrap();
+        assert_eq!(exports.ids, [y, x, unbound]);
+        assert_eq!(exports.values[..2], [other, second]);
+        assert_eq!(a.as_var(exports.values[2]), Some(unbound));
+        assert!(ExportValues::of(&a, first).is_none());
+    }
+
+    /// The walk goes on behind a sequence and a `let rec`, and reads the
+    /// bindings of the latter.
+    #[test]
+    fn an_export_is_found_behind_a_sequence_and_in_a_let_rec() {
+        let mut a = LamArena::with_capacity(16);
+        let [first, second, third, fourth] = [1, 2, 3, 4].map(|n| {
+            let constant = Lambda::const_(crate::lambda::Constant::string(n.to_string()));
+            a.import(&constant)
+        });
+        let (x, f, g, y) = (id("x", 1), id("f", 2), id("g", 3), id("y", 4));
+        let lam = program(&mut a, &[(y, fourth)], &[x, f, g, y]);
+        let lam = a.letrec(&[(f, second), (g, third)], lam);
+        let lam = a.seq_raw(first, lam);
+        let lam = a.let_(LetKind::Strict, x, first, lam);
+        let exports = ExportValues::of(&a, lam).unwrap();
+        assert_eq!(exports.values, [first, second, third, fourth]);
+    }
+
+    #[test]
+    fn export_values_take_one_step_per_binding() {
+        for count in [1_000, 10_000] {
+            let mut a = LamArena::with_capacity(16);
+            let value = a.import(&Lambda::unit());
+            let ids: Vec<Ident> = (1..=count).map(|n| id("v", n)).collect();
+            let bindings: Vec<_> = ids.iter().map(|id| (*id, value)).collect();
+            let lam = program(&mut a, &bindings, &ids);
+            let before = EXPORT_STEPS.with(std::cell::Cell::get);
+            let exports = ExportValues::of(&a, lam).unwrap();
+            assert!(exports.values.iter().all(|exported| *exported == value));
+            let steps = EXPORT_STEPS.with(std::cell::Cell::get) - before;
+            assert_eq!(steps, count as usize);
+        }
     }
 
     #[test]

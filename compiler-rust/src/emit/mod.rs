@@ -13,7 +13,9 @@ pub(crate) mod builder_shape;
 mod entry;
 mod literal;
 mod naming;
-pub(crate) use naming::{FreeLists, NameStats, Printed, Subject, Tables, compare_with_pass};
+pub(crate) use naming::{
+    FreeLists, NameStats, Printed, Subject, Tables, canonical_suffix, compare_with_pass,
+};
 #[cfg(test)]
 pub(crate) use naming::pass_tables;
 #[cfg(test)]
