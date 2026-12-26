@@ -20,6 +20,7 @@ use crate::js_ir::op::{BigIntLit, FloatLit, MutableFlag};
 use crate::js_ir::{CallInfo, Kind as Module, ModuleId, Number};
 use crate::lambda::TagInfo;
 use crate::lambda::lam_loc::LamLoc;
+use crate::lambda::lam_tag_info::{RecordTag, SparseFields};
 use crate::string_literal::StringLiteral;
 use js_reformat::reformat;
 use oxc_allocator::Allocator;
@@ -66,6 +67,8 @@ enum T {
     Constant(Vec<T>),
     /// A record whose fields `f0`, `f1`, ... are optional.
     Record(Vec<T>),
+    /// The fields written of a record of so many, by their positions.
+    Sparse(Vec<(usize, T)>, usize),
     /// The tag of a variant.
     Tag(Box<T>),
     /// `Some(value)` that prints as its value.
@@ -127,6 +130,9 @@ impl Ground for Pool {
     }
     fn sources(&self, template: u32) -> impl ExactSizeIterator<Item = &str> {
         self.templates[template as usize].iter().map(|segment| segment.0.as_str())
+    }
+    fn tag(&self, id: u32) -> &TagInfo {
+        &self.tags[id as usize]
     }
     fn int_call(&mut self, _: bool) -> RuntimeCall {
         RuntimeCall { module: INTEGERS, import: Imported { import: 9, member: 0 }, info: 0 }
@@ -238,6 +244,16 @@ fn record(fields: usize) -> TagInfo {
     TagInfo::record((0..fields).map(|i| (format!("f{i}"), true)).collect(), crate::parser::ast::MutableFlag::Immutable)
 }
 
+/// The record of `count` fields of which `items` are written.
+fn sparse(items: &[(usize, T)], count: usize) -> TagInfo {
+    TagInfo::Record(Box::new(RecordTag {
+        fields: items.iter().map(|(at, _)| (format!("f{at}"), true)).collect(),
+        sparse: Option::Some(SparseFields::for_test(count, items.iter().map(|(at, _)| *at as u32).collect())),
+        mutable_flag: crate::parser::ast::MutableFlag::Immutable,
+        array: false,
+    }))
+}
+
 /// What the text of a [`T::Template`] stands for.
 fn cooked(source: &str) -> String {
     source.replace("\\n", "\n")
@@ -296,6 +312,11 @@ fn legacy(t: &T, a: &mut JsArena) -> Expr {
         Record(items) => {
             let tag = a.tag_id(record(items.len()));
             ExprKind::CamlBlock(list(items, a), MutableFlag::Immutable, tag)
+        }
+        Sparse(items, count) => {
+            let values: Vec<T> = items.iter().map(|item| item.1.clone()).collect();
+            let tag = a.tag_id(sparse(items, *count));
+            ExprKind::CamlBlock(list(&values, a), MutableFlag::Immutable, tag)
         }
         Tag(x) => {
             let x = legacy(x, a);
@@ -443,6 +464,12 @@ fn built_plain<'a>(t: &T, b: &mut Builder<'a>, pool: &mut Pool) -> J<'a> {
             pool.tags.push(tag.clone());
             b.block_literal(mark, &tag, pool.tags.len() as u32 - 1, if matches!(t, Constant(_)) { 2 } else { 0 })
         }
+        Sparse(items, count) => {
+            let values: Vec<T> = items.iter().map(|item| item.1.clone()).collect();
+            let (mark, tag) = (pushed(&values, b, pool), sparse(items, *count));
+            pool.tags.push(tag.clone());
+            b.block_literal(mark, &tag, pool.tags.len() as u32 - 1, 0)
+        }
         Tag(x) => {
             let x = built(x, b, pool);
             b.dot(x, "TAG", Option::None, true)
@@ -524,6 +551,7 @@ fn without_leaves(t: &T, leaves: &mut Vec<T>) -> T {
         Tuple(items) => Tuple(items.iter().map(|x| *each(x)).collect()),
         Constant(items) => Constant(items.iter().map(|x| *each(x)).collect()),
         Record(items) => Record(items.iter().map(|x| *each(x)).collect()),
+        Sparse(items, count) => Sparse(items.iter().map(|(at, x)| (*at, *each(x))).collect(), *count),
         Tag(x) => Tag(each(x)),
         Some(x) => Some(each(x)),
         // A substitution does not walk past a function.
@@ -1039,7 +1067,7 @@ fn a_node_taken_apart_gives_back_its_operands() {
                     let found = match b.operand(&value.expr, index) {
                         Operand::Node(expr) => what(&b, expr),
                         Operand::Undefined { unit } => (Kind::Undefined, u8::from(unit), 0),
-                        Operand::Written(_) => unreachable!("no assignment"),
+                        Operand::Written(_) | Operand::Block(_) | Operand::Item { .. } => unreachable!("no assignment and no declared block"),
                     };
                     assert_eq!(found, *expected, "{name}, operand {index}");
                 }

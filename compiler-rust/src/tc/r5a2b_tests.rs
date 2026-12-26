@@ -1556,10 +1556,10 @@ fn a_built_segment_is_a_compiled_one() {
 /// checks of the next recursive group walk what it added
 /// (`Decls::check_recursion`), which expands nothing.
 ///
-/// PINS A QUADRATIC, in the expansion: each of n different abbreviations walks
-/// the memo list of those above it, twice (`Checker::inherit`,
-/// `Checker::inherited_expansion`; CHECKER_REWRITE 8.6), as OCaml's `find_repr`
-/// and `find_expans` do (compiler/ml/ctype.ml:720, btype.ml:612).
+/// To expand it is linear too: each of n different abbreviations would walk the
+/// memo list of those above it, twice, as OCaml's `find_repr` and `find_expans`
+/// do (compiler/ml/ctype.ml:720, btype.ml:612), but a type without an entry
+/// there is not looked for (`Chains::has`).
 #[test]
 fn a_chain_that_passes_an_argument() {
     let libraries = [1_000, 10_000].map(|n| (n, argument_chain(n)));
@@ -1576,12 +1576,11 @@ fn a_chain_that_passes_an_argument() {
             let next = "type rec b<'a> = array<c<'a>> and c<'a> = array<'a>\n";
             steps(n, &format!("{}{next}", named(n)))
         });
-        let expanded = steps(
-            1_000,
-            &format!("type a = ({module}.c999<string> as 'x, int as 'x)\n"),
-        );
-        println!("a chain of 1,000 to {module} expanded: {expanded}");
-        assert!((1_000_000..1_100_000).contains(&expanded), "{expanded}");
+        assert_linear(&format!("a chain to {module} expanded"), 60, |n| {
+            let last = n - 1;
+            let text = format!("type a = ({module}.c{last}<string> as 'x, int as 'x)\n");
+            steps(n, &text)
+        });
     }
 }
 
@@ -1614,6 +1613,41 @@ fn many_types_and_chains_are_linear() {
         assert!(
             steps[0] < 80 && steps[1] <= steps[0] + 4,
             "{path}: {steps:?}"
+        );
+    }
+}
+
+/// A type reached through n aliases of its unit, each used once and each used ten times: its
+/// parameters are translated once a spelling, and only when a constraint makes one no
+/// variable. A plain one costs the same whatever its constrained neighbour.
+#[test]
+fn parameters_are_translated_once_a_spelling() {
+    let steps = |n: usize, uses: usize, path: &str, argument: &str| {
+        let aliases: String = (0..n).map(|at| format!("module L{at} = Low\n")).collect();
+        let library = Library::new(&[
+            (
+                "Low",
+                "type base = A\ntype s<'a> constraint 'a = (base, base, base)\ntype p<'a> = P('a)",
+            ),
+            ("Mid", &aliases),
+        ]);
+        let text = tuple_of(n * uses, |at| format!("Mid.L{}.{path}<{argument}>", at % n));
+        steps_after(&library.segments, "type a = (Low.base, Mid.L0.base)", &text)
+    };
+    let whole = "(Low.base, Low.base, Low.base)";
+    for (path, argument) in [("s", whole), ("p", whole)] {
+        let [small, large] = [100, 1_000].map(|n| steps(n, 1, path, argument));
+        let ten = steps(100, 10, path, argument);
+        println!("{path}: {small} at 100 spellings, {large} at 1,000; {ten} for ten uses of 100");
+        // One search a component in a table ten times as long.
+        assert!(
+            large <= 10 * small + 8 * 1_000,
+            "{path}: {small}, then {large}"
+        );
+        // Ten uses of a spelling cost less than ten spellings used once.
+        assert!(
+            ten < large,
+            "{path}: {ten} for ten uses, {large} for ten spellings"
         );
     }
 }

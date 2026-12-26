@@ -524,6 +524,7 @@ fn a_field_named_as_a_global_does_not_shadow_it() {
         lambda(a, &[s], body)
     };
     let (text, marked) = new_text(build, None, &[2, 6]);
+    super::splice_tests::on_both(build);
     assert_eq!(text, legacy_text(build, &[1, 3, 4, 5, 2, 6]));
     assert!(marked == 1 && text.contains("ext(globalThis.location)"), "{text}");
 }
@@ -685,6 +686,7 @@ fn a_dead_rest_in_an_argument_of_a_spliced_call_captures_nothing() {
         let body = a.let_(LetKind::Strict, f, function, call);
         lambda(a, &[s], body)
     };
+    super::splice_tests::on_both(build);
     let new = new_text(build, None, &[2]).0;
     assert_eq!(new.trim_start().split("\n\nexport").next().unwrap(), "\
 function run(s) {

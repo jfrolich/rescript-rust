@@ -9,11 +9,12 @@ use super::super::pattern::{IMPLICIT_OPTION, Pat, PatKind};
 use super::super::segment::ExtraDescriptor;
 use super::super::unit::Item;
 use crate::parse_arena::{
-    CaseList, ExprFieldList, ExprIdx, ExprList, LidentIdx, Located, ParseArena, VbList,
+    CaseList, CoreTypeIdx, ExprFieldList, ExprIdx, ExprList, LidentIdx, Located, ParseArena,
+    StrIdx, TypeList, VbList,
 };
 use crate::parser::ast::{
-    Attributes, Constant, ExpressionDesc as Parsed, PexpApply, PexpBraces, PexpFun, RecFlag,
-    TypeDeclaration, ValueBinding, ValueDescription,
+    Attributes, Constant, CoreTypeDesc, ExpressionDesc as Parsed, PexpApply, PexpBraces, PexpFun,
+    RecFlag, StringLoc, TypeArg, TypeDeclaration, ValueBinding, ValueDescription,
 };
 
 /// Why a unit the checker accepts is not compiled from its rows. It is the reason the
@@ -76,7 +77,7 @@ pub(crate) enum Missing {
 }
 
 /// An expression the tree has a node for.
-pub(super) enum Form<'a> {
+pub(in crate::tc) enum Form<'a> {
     Braces(&'a PexpBraces),
     Constraint(ExprIdx),
     Ident(Located<LidentIdx>),
@@ -94,14 +95,31 @@ pub(super) enum Form<'a> {
     Array(ExprList),
 }
 
-/// O(1); a function one lookup.
-pub(super) fn expression<'a>(arena: &ParseArena, desc: &'a Parsed) -> Result<Form<'a>, Missing> {
+/// Whether each `let` has its type beside the pattern, if any, and none of its own
+/// (`let f: type a. a => a = ..`), which only the arena says. One lookup a binding.
+fn plain(arena: &ParseArena, bindings: &[ValueBinding]) -> Result<(), Missing> {
+    for binding in bindings {
+        #[cfg(test)]
+        crate::tc::steps::tick();
+        if arena.value_constraint(binding.pvb_pat).is_some() {
+            return Err(Missing::LocallyAbstractType);
+        }
+    }
+    Ok(())
+}
+
+/// O(1); a function one lookup, a `let` one a binding.
+pub(in crate::tc) fn expression<'a>(
+    arena: &ParseArena,
+    desc: &'a Parsed,
+) -> Result<Form<'a>, Missing> {
     Err(match desc {
         Parsed::Pexp_braces(braces) => return Ok(Form::Braces(braces)),
         Parsed::Pexp_constraint(parts) => return Ok(Form::Constraint(parts.0)),
         Parsed::Pexp_ident(lid) => return Ok(Form::Ident(*lid)),
         Parsed::Pexp_constant(constant) => return Ok(Form::Constant(*constant)),
         Parsed::Pexp_let((recursive, bindings, below)) => {
+            plain(arena, arena.vb_list(*bindings))?;
             return Ok(Form::Let(*recursive, *bindings, *below));
         }
         Parsed::Pexp_fun(fun) => {
@@ -234,8 +252,37 @@ pub(super) fn descriptor(extra: ExtraDescriptor) -> Result<Extra, Missing> {
     })
 }
 
+/// A type as written that `Builder::written_type` makes.
+pub(super) enum Written<'a> {
+    /// `'a`, or `_`.
+    Variable(Option<StrIdx>),
+    Arrow(&'a TypeArg, CoreTypeIdx),
+    Tuple(TypeList),
+    Constructor(Located<LidentIdx>, TypeList),
+    Alias(CoreTypeIdx, &'a str),
+    Poly(&'a [StringLoc], CoreTypeIdx),
+}
+
+/// O(1). `rows::missing` does not ask it: a type without a form here has a descriptor
+/// without one ([`descriptor`]), or the checker declined the unit.
+pub(super) fn written(desc: &CoreTypeDesc) -> Result<Written<'_>, Missing> {
+    Err(match desc {
+        CoreTypeDesc::Ptyp_any => return Ok(Written::Variable(None)),
+        CoreTypeDesc::Ptyp_var(name) => return Ok(Written::Variable(Some(*name))),
+        CoreTypeDesc::Ptyp_arrow(arrow) => return Ok(Written::Arrow(&arrow.0, arrow.1)),
+        CoreTypeDesc::Ptyp_tuple(parts) => return Ok(Written::Tuple(*parts)),
+        CoreTypeDesc::Ptyp_constr((lid, parts)) => return Ok(Written::Constructor(*lid, *parts)),
+        CoreTypeDesc::Ptyp_alias(alias) => return Ok(Written::Alias(alias.0, &alias.1)),
+        CoreTypeDesc::Ptyp_poly(poly) => return Ok(Written::Poly(&poly.0, poly.1)),
+        CoreTypeDesc::Ptyp_object(_) => Missing::Object,
+        CoreTypeDesc::Ptyp_variant(_) => Missing::PolyVariant,
+        CoreTypeDesc::Ptyp_package(_) => Missing::Package,
+        CoreTypeDesc::Ptyp_extension(_) => Missing::Extension,
+    })
+}
+
 /// An item of the unit the tree has an item for.
-pub(super) enum ItemForm<'a> {
+pub(in crate::tc) enum ItemForm<'a> {
     Types(bool, &'a [TypeDeclaration]),
     Values(RecFlag, &'a [ValueBinding]),
     Evaluated(ExprIdx, &'a Attributes),
@@ -243,11 +290,14 @@ pub(super) enum ItemForm<'a> {
     Nothing,
 }
 
-/// O(1).
-pub(super) fn item(item: Item<'_>) -> Result<ItemForm<'_>, Missing> {
+/// O(1); a `let` one lookup a binding.
+pub(in crate::tc) fn item<'a>(arena: &ParseArena, item: Item<'a>) -> Result<ItemForm<'a>, Missing> {
     Err(match item {
         Item::Types(recursive, types) => return Ok(ItemForm::Types(recursive, types)),
-        Item::Values(recursive, bindings) => return Ok(ItemForm::Values(recursive, bindings)),
+        Item::Values(recursive, bindings) => {
+            plain(arena, bindings)?;
+            return Ok(ItemForm::Values(recursive, bindings));
+        }
         Item::Evaluated(expression, attributes) => {
             return Ok(ItemForm::Evaluated(expression, attributes));
         }

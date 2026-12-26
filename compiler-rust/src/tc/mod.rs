@@ -59,8 +59,6 @@ pub enum Declined {
     GadtMatch,
     PrivateRow,
     ExtensibleType,
-    Unboxed,
-    VariantRuntime,
     InlineRecord,
     RecordSpread,
     VariantSpread,
@@ -89,11 +87,6 @@ pub enum Declined {
     /// The expansions of a declaration's parameters need more steps or more
     /// parts than the checks of a group take (`decl_checks::LIMIT`, `PARTS`).
     ExpansionLimit,
-    /// `@as("name")` on a field. (R6e)
-    RecordAttribute,
-    /// `@notUndefined`, `@instanceOf` or `@typeOf` on a type, and the
-    /// `@module` and `@scope` that go with them: they are checked. (R6e)
-    RuntimeAnnotation,
     /// A recursive group in which a declaration has a constraint: OCaml's
     /// verdict depends on the order in which its checks expand the types of the
     /// group, which the checks here do not follow. (10.21, decision 74)
@@ -186,6 +179,7 @@ pub(crate) mod decl_checks;
 pub(crate) mod decl_constraints;
 pub(crate) mod decl_properties;
 pub(crate) mod decl_regular;
+pub(crate) mod decl_runtime;
 #[allow(dead_code)]
 pub(crate) mod walk;
 #[allow(dead_code)]
@@ -294,5 +288,7 @@ mod r6e_tests;
 mod r6c_tests;
 #[cfg(test)]
 mod report_tests;
+#[cfg(test)]
+mod r6e_annotation_tests;
 #[cfg(test)]
 mod structure_tests;

@@ -45,6 +45,7 @@ use super::literal;
 use crate::lambda::{SwitchCaseTag, TagInfo};
 use crate::types::{VariantBlock, VariantLiteralTag};
 use oxc_allocator::{Box as ArenaBox, GetAllocator, Vec as ArenaVec};
+use crate::lambda::LamLoc;
 use oxc_ast::{ast::*, builder::AstBuilder};
 use oxc_span::SPAN;
 use oxc_syntax::node::NodeId;
@@ -167,7 +168,6 @@ pub(crate) enum Key {
 
 /// An operand read where it is ([`Builder::operand`]). 16 bytes.
 #[derive(Clone, Copy)]
-#[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
 pub(crate) enum Operand<'r, 'a> {
     /// The operand's node.
     Node(&'r Expression<'a>),
@@ -177,6 +177,10 @@ pub(crate) enum Operand<'r, 'a> {
     /// What an assignment writes: a name or a member read, by the row of its
     /// node.
     Written(&'r AssignmentTarget<'a>),
+    /// The block literal of this number ([`Builder::declared_block`]).
+    Block(u32),
+    /// An element of one, by its node, with its position ([`Builder::item`]).
+    Item { id: u32, loc: Option<LamLoc> },
 }
 
 /// The property a block writes each operand under. 24 bytes, one per
@@ -484,7 +488,7 @@ impl oxc_ast_visit::VisitMut<'_> for NoSpans {
 impl<'a> Builder<'a> {
     /// Room for `blocks` block literals that leave out `omitted` operands:
     /// at most two allocations, none when the capacity is there.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
+    #[cfg(test)]
     pub fn reserve_shapes(&mut self, blocks: usize, omitted: usize) {
         self.shapes.reserve(blocks);
         self.omitted.reserve(omitted);
@@ -778,7 +782,6 @@ impl<'a> Builder<'a> {
     /// the block gets the form and the row [`Builder::block_literal`] would
     /// have given it, with a shape and a run of its own. One step per operand
     /// left out, those that were included, and one read per property.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
     pub(super) fn leave_out(&mut self, node: &mut ObjectExpression<'a>) {
         let id = node.node_id.get().index();
         let shape = self.shape(self.rows[id]);
@@ -1125,7 +1128,6 @@ impl<'a> Builder<'a> {
     /// The number of operands of a node, the omitted ones counted: as many as
     /// its constructor was given. O(1). Panics on a function literal and on a
     /// JSX element.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
     pub fn arity(&self, expr: &Expression<'a>) -> usize {
         let row = self.row(expr);
         match (row.kind, expr) {
@@ -1166,11 +1168,22 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// The property that holds operand `index` of the block literal of the row
+    /// `row`, an object; for one that is not written whether it is the unit
+    /// value. O(log of the operands not written).
+    pub(super) fn property_of(&self, row: Row, index: usize) -> Result<usize, bool> {
+        let shape = self.shape(row);
+        let run = &self.omitted[shape.omitted_at as usize..][..shape.omitted as usize];
+        match run.binary_search_by_key(&index, |omitted| omitted.0 as usize >> 1) {
+            Ok(at) => Err(run[at].0 & 1 == 1),
+            Err(before) => Ok(usize::from(shape.leading) + index - before),
+        }
+    }
+
     /// Operand `index` of a node, where it is, in the order
     /// its constructor was given them. O(1), and for a block O(log of the
     /// operands it leaves out). Panics as [`Builder::arity`] does and on an
     /// index that is not below it.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the lowering calls it (T6v)"))]
     pub fn operand<'r>(&self, expr: &'r Expression<'a>, index: usize) -> Operand<'r, 'a> {
         let row = self.row(expr);
         assert!(
@@ -1180,17 +1193,9 @@ impl<'a> Builder<'a> {
         );
         Operand::Node(match (row.kind, expr) {
             (Kind::BlockLit, Expression::ObjectExpression(node)) => {
-                let shape = self.shape(row);
-                let run = &self.omitted[shape.omitted_at as usize..][..shape.omitted as usize];
-                match run.binary_search_by_key(&index, |omitted| omitted.0 as usize >> 1) {
-                    Ok(at) => {
-                        return Operand::Undefined {
-                            unit: run[at].0 & 1 == 1,
-                        };
-                    }
-                    Err(before) => property_value(
-                        &node.properties[usize::from(shape.leading) + index - before],
-                    ),
+                match self.property_of(row, index) {
+                    Ok(at) => property_value(&node.properties[at]),
+                    Err(unit) => return Operand::Undefined { unit },
                 }
             }
             (_, Expression::ObjectExpression(node)) => property_value(&node.properties[index]),

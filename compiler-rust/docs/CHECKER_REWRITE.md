@@ -12121,8 +12121,6 @@ the two judges finds a reason, and in what order, is in 10.19.
 | `GadtConstructor` | `type t = A: t` (`pcd_res`) | R6c |
 | `PrivateRow` | `type t = private [> #a]`, `private {..}` (`is_fixed_type`) | R6b |
 | `ExtensibleType` | `type t = ..`, `type t += A` | R6e |
-| `Unboxed` | `@unboxed` on a declaration or a constructor | R6e |
-| `VariantRuntime` | `@tag` on a variant, `@as` or `@tag` on a constructor | R6e |
 | `InlineRecord` | `A({x: int})`, an inline record definition (`ptype_origin`) | R6e |
 | `RecordSpread` | `{...a, x: int}` in a record type | R6e |
 | `VariantSpread` | `A | ...b` in a variant type | R6e |
@@ -12140,8 +12138,6 @@ the two judges finds a reason, and in what order, is in 10.19.
 | `ModulePath` | a published alias with more than 16 components waiting (`Scopes::module_shape`) | stays |
 | `ExpansionLimit` | expansions of a group's types that need more than 1 << 18 steps, or parameters with more than 1 << 14 parts (10.21, decision 74) | stays |
 | `AliasedLocalType` | a type of this unit through an alias of a module of this unit | R6d |
-| `RecordAttribute` | `@as("name")` on a field | R6e |
-| `RuntimeAnnotation` | `@notUndefined`, `@instanceOf`, `@typeOf`, `@module` or `@scope` on a type | R6e |
 | `ConstrainedRecursion` | a `type rec` in which a constraint is written (10.21, decision 74) | the literal walk, a slice of its own, before R8c |
 | `DerivedItem` | a derived item (3.9) | R6g |
 
@@ -14358,11 +14354,12 @@ The last three grow by 10.6 to 10.9: each name is found in its unit by a
 binary search.
 
 A chain of n different abbreviations that each pass an argument on is
-translated in linear steps too, but its expansion is quadratic: 1,051,090 at
-1,000 and 100,543,730 at 10,000. Each walks the memo list of those above it
+translated in linear steps too, and so expanded: 53,088 at 1,000. It was
+quadratic (1,051,090): each walked the memo list of those above it
 (`Checker::inherit`, `Checker::inherited_expansion`; 8.6, R3m), as OCaml's
-`find_repr` and `find_expans` do (compiler/ml/ctype.ml:720, btype.ml:612).
-`a_chain_that_passes_an_argument` pins both.
+`find_repr` and `find_expans` do (compiler/ml/ctype.ml:720, btype.ml:612). A
+type without an entry there is no longer looked for (`Chains::has`).
+`a_chain_that_passes_an_argument` holds both.
 
 **Wrong bodies tried**, each of which fails a test: a declaration entered
 twice through two paths; a spelling with the declaration's own index; one
@@ -14408,7 +14405,7 @@ call. The numbers follow 10.17's.
     | Found by | Reasons | Why there |
     |---|---|---|
     | scan, by the kind of the item | `Expression`, `Module`, `RecursiveModule`, `ModuleType`, `Open`, `Include`, `Exception`, `ExtensionItem`, `DerivedItem`, `WarningAttribute` | the tree says it |
-    | scan, in a declaration | `RecordAttribute`, `RuntimeAnnotation`, `WarningAttribute`, `Unboxed`, `VariantRuntime`, `Arity`, `Reexport`, `PrivateRow`, `PrivateType`, `ExtensibleType` (`type t += A` is an item), `RecordSpread`, `VariantSpread`, `InlineRecord`, `GadtConstructor` | the declaration's own fields say it |
+    | scan, in a declaration | `WarningAttribute`, `Arity`, `Reexport`, `PrivateRow`, `PrivateType`, `ExtensibleType` (`type t += A` is an item), `RecordSpread`, `VariantSpread`, `InlineRecord`, `GadtConstructor` | the declaration's own fields say it |
     | scan, last | `Interface` | a fact of the unit |
     | walk, in an annotation | `ObjectType`, `PolyVariantType`, `PolyType`, `PackageType`, `ExtensionType`, `WarningAttribute` | the scan would walk every annotation a second time |
     | walk, by a name | `AbstractModule`, `FunctorApplication`, `ModulePath`, `AliasedLocalType`, `MissingType` | what a path names is known when it is looked up |
@@ -14497,10 +14494,10 @@ call. The numbers follow 10.17's.
     |---|---|---|---|
     | `warning`, `warnerror`, `ppwarning` | a declaration, a member, an annotation (`warning_scope`, builtin_attributes.ml:141-170) | `WarningAttribute` | R5b |
     | `deprecated` | a type, at each use (`check_deprecated`, typetexp.ml:105) | none, a warning at the use | R5b-5 |
-    | `unboxed` | a type and a constructor (typedecl.ml:62, 496) | `Unboxed` | R6e |
-    | `tag` | a variant and a constructor (typedecl.ml:515, 1638) | `VariantRuntime` | R6e |
-    | `as` | a constructor; a field when it names it (record_runtime.ml:57) | `VariantRuntime`; `RecordAttribute` | R6e |
-    | `notUndefined`, `instanceOf`, `typeOf`, `module`, `scope` | a type (`check_runtime_annotation`, typedecl.ml:415) | `RuntimeAnnotation` | R6e |
+    | `unboxed` | a type and a constructor (typedecl.ml:62, 496) | none (`Decls::represented`) | R6e |
+    | `tag` | a variant and a constructor (typedecl.ml:515, 1638) | none (`Decls::represented`) | R6e |
+    | `as` | a constructor; a field when it names it (record_runtime.ml:57) | none (`Decls::represented`; on a field `Decls::renamed`) | R6e |
+    | `notUndefined`, `instanceOf`, `typeOf`, `module`, `scope` | a type (`check_runtime_annotation`, typedecl.ml:415) | none: `decl_runtime.rs` | R6e |
     | `immediate` | a type, by its name only (builtin_attributes.ml:178) | built | - |
     | every other, and these elsewhere | nowhere | carried along: publication takes them from the parse tree | R5a-9 |
 
@@ -15503,7 +15500,7 @@ start on it and touch `walk/mod.rs` only at their own arms.
 | structures, opens, the speed of a real unit | 10.19 | R5b-5; R5b-1 |
 | what a use asks of a value's path or primitive: the unified operators, `%raise`, `%component_identity`, `%ignore` | typecore.ml:2018-2025, 2493, 4366 | R5b-3: a byte beside the scheme, passed on in `Typed::flags` by braces, an annotation, a coercion and a local open |
 | `%makeref` with one parameter in `Rec_check` | rec_check.ml:156-162 | built |
-| what `Rec_check` makes of each construct (`Walker::check_uses`, `is_dynamic`): a construct without an arm declines in a body of `let rec` | rec_check.ml:170-376 | the slice that builds the construct. An `@unboxed` record or constructor is its argument, not a block around it |
+| what `Rec_check` makes of each construct (`Walker::check_uses`, `is_dynamic`): a construct without an arm declines in a body of `let rec` | rec_check.ml:170-376 | the slice that builds the construct. An `@unboxed` record or the only constructor of an `@unboxed` type is its argument, not a block around it: built (R6e, 10.25) |
 | a pattern that can fail in a `let` at the top of a unit is an error, a warning anywhere else | translmod.ml:534 | nothing for the checker: the lowering refuses it by the binding's `partial`, which R5c hands on |
 | `unsafe_async` | typecore.ml:2534, 2816 | R5b-6 |
 | `%identity` suppresses warning 20 | typecore.ml:2025, 4522 | listed; no program reaches it |
@@ -16730,14 +16727,16 @@ offer_unit_to_checker
     the driver logs the answer as `tc-kept`. So whoever teaches the checker a form does nothing here,
     and whoever builds its tree moves one line from `Missing` to a form.
 
-    The compiler does not see a new meaning of a node that has a tree already. Three of those
-    are asked for in `forms.rs`: a function that is `async` or has a locally abstract type, a mark
-    of a pattern (`Pat::flags`: any bit but the implicit `Some`, known or not, has no tree), and a
-    new field of `PexpFun`. Two the walk tells `rows::missing` (`Rows::unbridged`): a `switch` with a
-    case `exception _` or `exception e`, whose pattern has no mark, and an exception that is built,
-    `Not_found`, a constructor by its syntax. `Primitive_promise.unsafe_async(e)` written by hand is a
-    call as any other and has a tree. A member or a declaration with a new representation is not: for that
-    the JavaScript is compared with the OCaml compiler's (`scripts/tc_coverage.py`).
+    The compiler does not see a new meaning of a node that has a tree already. Four of those
+    are asked for in `forms.rs`: a function that is `async` or has a locally abstract type, a `let`
+    that has one, a mark of a pattern (`Pat::flags`: any bit but the implicit `Some`, known or not,
+    has no tree), and a new field of `PexpFun`. Two the walk tells `rows::missing`
+    (`Rows::unbridged`): a `switch` with a case `exception _` or `exception e`, whose pattern has no
+    mark, and an exception that is built, `Not_found`, a constructor by its syntax.
+    `Primitive_promise.unsafe_async(e)` written by hand is a call as any other and has a tree.
+    Whoever teaches the checker a GADT constructor or an inline record asks for it there. A member
+    or a declaration with a new representation is not seen either: for that the JavaScript is
+    compared with the OCaml compiler's (`scripts/tc_coverage.py`).
 
     Without a tree now, of what is checked: polymorphic variants, objects, coercions and patterns `...t`
     (R6b), and derived items (231). `t#row` needs a path through the unit, as in the publication.
@@ -16749,9 +16748,11 @@ offer_unit_to_checker
     and a reader on either road converts nothing. A unit of the old road is
     converted by its first reader of the new one, as now.
 
-    One difference is known. Today's road publishes the parameters of a type in an interface
-    as links (`Tlink`), and the fingerprint counts a link as a node. A segment has no links, so
-    such an interface has another fingerprint on each road; the declarations are the same.
+    One difference is known. Today's road publishes an interface's type variables as links
+    (`Tlink`), and the fingerprint counts a link as a node. A segment has no links, so
+    every interface with a type variable, `let f: 'a => 'a` too, has another fingerprint on
+    each road; the declarations are the same. When a unit changes its road, at the switch or
+    by an edit, the readers of such an interface compile once more.
     With its links followed, today's graph has the nodes, the sharing and the order of the
     segment's: the fork test compares that fingerprint for these, the exact one for all others.
 
@@ -16765,16 +16766,16 @@ offer_unit_to_checker
     the order of work, the units the worker had before, or the number of threads. Where it
     does not, the checker is wrong, and the hash does not hide it.
 
-    *The road is a seed of the hash.* An edited unit can change its road between two builds,
-    and so can every unit when the choice of the checker changes, which the recorded identity
-    of the compiler does not have. The old fingerprint is then compared with the new one, and
-    has to differ. Today's road keeps its hash without a seed. The version of the store
-    stays: the identity has the hash of the compiler (`BSC_HASH`, `build/compiler_info.rs`),
-    so a build by another compiler starts clean.
+    *The road is not in the hash.* Equal content has an equal fingerprint on both roads, so
+    a unit that changes its road between two builds rebuilds no reader but those above. The
+    recorded identity of the compiler does not say `old` or `new` either. It does say `both`,
+    which has to compile every unit to compare it. The version of the store stays: the
+    identity has the hash of the compiler (`BSC_HASH`, `build/compiler_info.rs`), so a build
+    by another compiler starts clean.
 
     Tests, step E: the two forms of `f` give two digests, one variable and two give two; a
     unit checked first in a worker and again after 100 others gives one; a row on a cycle
-    ends, in steps linear in its nodes; one interface has different digests on the two roads.
+    ends, in steps linear in its nodes.
 
 **What the lowering reads.** Found by reading `raw_lambda/{convert,matching,typeopt}.rs`.
 Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and may be a real node: it says nothing.
@@ -16789,7 +16790,7 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
 | `matching.rs`, option and untagged tests | the same; the row of a polymorphic variant | patterns |
 | `ConstructorDescription`, `LabelDescription` | kind, position, layout, attributes, optional; no type | constructors, labels, record patterns |
 | coercion to the inferred signature | names and kinds of the items | the unit |
-| gentype, `-dtypedtree`, `typed_trees` | every type | all: the unit takes the old road when asked for one. GenType asks only for the units of the build's plan (`plan_gentype`): the annotated ones and those they reach |
+| gentype, `-dtypedtree`, `typed_trees` | every type | all: the unit takes the old road when asked for one. GenType asks only for the annotated units of the build's plan (`plan_gentype`), and of those they reach for the written declarations (177) |
 
 *Environment.* The lowering asks an `Env` for two things: the declaration of a type path
 (expansion, layouts, `value_shape`) and where a module path leads.
@@ -16801,6 +16802,11 @@ Everything else in a typed node is `TypeExprRef::null()`, which is index 0 and m
 165. **The units asked.** `loaded_units` decides what an incremental build
     rebuilds. The units the checker resolved (`Scopes::units`, in order) are loaded in the
     environment of `finish` as well, and nothing else is.
+    The checker resolves a type when a declaration it uses names it, where today's loads its
+    unit only to expand it, so the list can be longer: for `external f: int => Up.O.s<'a>` with
+    `constraint 'a = Third.t` it has `Third`. The build's record is the same. It has the items
+    read, closed over what their declarations name, and takes a loaded unit whole only when no
+    item of it is read. The fork's tests compare those units.
     `unit_reads`, which every `rescript` build collects, needs no old type: it is a set of
     paths in other units, those of values, members and constructors in `Rows` and those of
     the types that the types of the rows reach. The bridge makes it from the unit's
@@ -16877,6 +16883,15 @@ source map. The output is today's.
     meanwhile gets an empty store. The bridge's own context lived until the tree was built, so every unit opened
     `Pervasives` and `Stdlib` from nothing. `check_unit` drops it before it calls `read`; a test counts the stores.
 
+177. **GenType reads the declarations of a unit that is only reached as they are written.** An
+    annotated unit takes the old road; of one without an annotation GenType reads the type declarations alone
+    (`main::register_type_declarations`), and `rows::tree` gives them (`TreeReader::Declarations`). Fields,
+    constructors and attributes come from the publication and the parse tree. The names of the parameters and
+    the manifest are built from the syntax (`rows/written.rs`), the path of a constructor from the row of its annotation node, where
+    `Annot::find_type` left the type index (`CoreTypeRow::type_index`): no second lookup, so a name that an
+    open or a later declaration has too is the one it was there. 1 step a node, only when GenType asks; the
+    lowering keeps a placeholder. A form without a tree (`forms::written`) has kept the unit on the old road before.
+
 **Order of building.** A: the fork, units with types and externals and interfaces
 first, since they need no tree, then the core of R5b-1. B: JavaScript of both corpora.
 C: warnings. D: `both`. E: digest, incremental, watch. The meter gets its third row with A.
@@ -16888,7 +16903,11 @@ nodes by address where I read it; the JavaScript of step B is the test.
 ### 10.25 R6e as designed: externals, runtime representations, coercions of declared types
 
 Decisions are numbered from 180. Built: externals (180 to 184). No figure is measured. "Program" means
-that a program was put to the OCaml compiler; every other rule is from reading.
+that a program was put to the OCaml compiler; every other rule is from reading. Annotations on
+declarations are built too, with `@as` on a field, `@unboxed`, `@tag` and `@as` on a constructor (185 to
+191; a field's name is in `Decls::renamed`, a row for each `@as`). A record or a variant that says how its
+values are represented has a row in `Decls::represented`, an abstract type or an abbreviation one in
+`Decls::stated`; one flag says that there is a row, and the kind says which.
 
 **Externals.** Where the FFI is decided:
 
@@ -16933,8 +16952,9 @@ that a program was put to the OCaml compiler; every other rule is from reading.
      parameters; `Bad_unboxed_attribute` after the constraints; shapes after the duplicate check, against
      the environment BEFORE the group plus the group; layouts after the check of free variables; then
      the annotation against the manifest; then the constraints. A shape needs as many rounds as the
-     group has levels. In dependency order one visit a declaration is enough, which is what is built;
-     a cycle keeps OCaml's bound of 100 expansions.
+     group has levels. Built: a shape has no error, so the shapes are resolved together with the check
+     against the manifest, when no cycle is left, each after the one its manifest leads to. A walk
+     along the expansions ends after 100, as OCaml's does.
 
 **Representations.**
 
@@ -16942,9 +16962,17 @@ that a program was put to the OCaml compiler; every other rule is from reading.
      constructor with one payload, or one immutable field. A coercion asks for either
      (`runtime_configuration`), immediacy and an inline record for the first alone.
 189. **Immediacy of an unboxed type** is that of its content (1370), at most 100 types deep
-     (`get_unboxed_type_representation`), and unknown for one of the group that is still abstract.
+     (`get_unboxed_type_representation`). Built: the constructor of the content is found with the layouts,
+     when the group is closed, so no type of the group is abstract. A content that is a closed polymorphic
+     variant whose tags have no argument is immediate too (`Content::Constant`). The content is no abbreviation and not
+     unboxed, so its immediacy is known before that of any unboxed type.
 190. **A match reads the layout.** `Host::runtime` gives the constructor's literal and block kind from
-     the row or the segment; the decline of a foreign untagged variant goes.
+     the row or the segment; the decline of a foreign untagged variant goes. An `@as` integer is compared
+     as a number of 32 bits (program: `@as(3000000000)` is `-1294967296.`). `Rec_check` reads it too
+     (rec_check.ml:282-301): the argument of the only constructor of an `@unboxed` type, and the field of
+     an unboxed record, are the value itself, so a use there is not guarded. Program: with
+     `type rec t = {next: u} @unboxed and u = U(t)`, `let rec x = U(y) and y = {next: x}` is refused; with a
+     second constructor in `u` it is accepted.
 191. **`@as` on a field** is `LabelRow::runtime_name`. Whether a record is an array
      (`Record_runtime.is_array`) and whether two labels are one (`check_duplicated_labels`) are asked of
      that name. Program: `{@as("a") x: int, a: int}` is refused at `a`.
@@ -17049,8 +17077,8 @@ need no node are taken out of `enter_ident`; the others exist.
 | `Value` | the lookup and uses of `enter_ident`, `use_scheme`, skeleton, `unify` with the instance on the left | the skeleton applies it and it is no arrow of that many parameters after `expand_head`; an external whose primitive reads its syntax, or with an optional parameter |
 | `Type` | `Annot::find_type`; with a variable, one unification | it has parameters: a plan names no such type |
 | `Label`, read or updated | `Walker::label`, `plain_label`, two unifications | |
-| `Label`, built | `Scopes::find`, the owner of the first candidate | that record is private. That the labels are all of one record, in order, is the plan's: it writes those of the declaration before it, with one variable for the record |
-| `Label` of an inline record | `Walker::label` with the type of the record | |
+| `Label`, built | `Scopes::find`, the owner of the first candidate | it is not the label at the field's position of the one record; that record is private; a label is left over. The plan writes the labels of its declaration, and the derive plans no group whose declarations share a name, so this is a second guard |
+| `Label` of an inline record | `Walker::label` with the type of the record | it is not at the field's position; a label is left over |
 | `Constructor` | `Scopes::find` for a plain name, `Walker::constructor` for a path; `construct_types` | not of the owner stated; another arity; a result of its own; private where it is built |
 | `Literal` | `pattern::literal`, one unification | |
 | `Equal` | two skeletons, one unification | |
@@ -17061,11 +17089,6 @@ need no node are taken out of `enter_ident`; the others exist.
 
      - *A parameter of a `Type` is constrained.* Every `Type` is written with arity 0, which is still asked (and is a
        debug assertion), so there is no parameter.
-     - *A label belongs to another record than the one before it.* The labels of a record share one variable for the
-       record (`record.rs`, `variant.rs`), so the unification with it fails.
-     - *A label is not at the field's position, or one is left over.* The plan writes one obligation for each label of
-       the declaration, in its order, and the item follows that declaration directly: no other record of these labels
-       can come between, and a recursive group has no plan. The names then give the positions.
      - *The function left after the applied arguments has not one parameter more* (a debug assertion). The obligation
        of that value has asked for its number of parameters.
 
@@ -17159,9 +17182,9 @@ obligation.
 
 **Open.** Each has an owner and a program that shows it.
 
-- *A match on the real, untagged JSON type.* Every body of a general form has one, and the new checker declines it as
-  `VariantRuntime`: `@spice type t = {x: int}` with plans off. The generated units use a tagged JSON type instead. R6g, right
-  after R6e step 4: the 20,000 again, with new seeds and the library as it is.
+- *A match on the real, untagged JSON type.* Every body of a general form has one: `@spice type t = {x: int}` with plans
+  off. The new checker reads such a match since R6e step 4, but the generated units still use a tagged JSON type instead.
+  R6g: the 20,000 again, with new seeds and the library as it is.
 - *`@warning("-32")` on the bindings of the general form.* The new checker declines a `let` with one as
   `WarningAttribute`, so a unit with one item without a plan declines whole: `@spice type t<'a> = {v: 'a}`. The generated
   units have it taken off. R6g, after R5b-5 part 2.

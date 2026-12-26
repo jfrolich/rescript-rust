@@ -198,6 +198,13 @@ impl Log {
         self.open.last().copied().unwrap_or(ScopeId::PROGRAM.0)
     }
 
+    /// The literal `enter_copy` made a row for is entered again: what is
+    /// referenced from here to `leave_copy` is recorded in it. Cost: O(1).
+    pub(crate) fn enter_again(&mut self, function: FuncId) {
+        let row = self.scope(function).expect("the row of a copied literal");
+        self.open.push(row.0);
+    }
+
     /// The literal with header `function`, copied from one with a closed
     /// row, is entered by `Bir::scope_copy`: its row, whose parent is the
     /// innermost open scope, becomes the innermost, so what is bound and
@@ -445,7 +452,7 @@ impl Log {
     /// fragment (the reference itself or the object of a chain of members,
     /// `State::jsx_callee`). The pass does not count such an operand as a
     /// use (naming.rs `children`, `ExprKind::Jsx`). The id is a key: the
-    /// climb reads owners and kinds (`Js::owner`, `Js::kind_of`), the top
+    /// climb reads the member reads above it (`Js::dot_above`), the top
     /// of it which operand of the element it is and the element's
     /// information (`Js::jsx_head`), and `jsx::printed_form` reads the
     /// element's form from the pools. No node is found from an id. Cost:
@@ -456,17 +463,14 @@ impl Log {
     fn unprinted<B: Js>(&mut self, js: &B, bir: &Bir, reference: u32) -> bool {
         let mut top = reference;
         let (head, info) = loop {
-            let Some(owner) = js.owner(bir, top) else { return false };
-            match js.kind_of(bir, owner) {
-                Kind::Dot => {
-                    self.steps += 1;
-                    top = owner;
-                }
-                Kind::Jsx => match js.jsx_head(bir, top) {
-                    Some(found) => break found,
-                    None => return false,
-                },
-                _ => return false,
+            if let Some(read) = js.dot_above(bir, top) {
+                self.steps += 1;
+                top = read;
+                continue;
+            }
+            match js.jsx_head(bir, top) {
+                Some(found) => break found,
+                None => return false,
             }
         };
         match super::jsx::printed_form(bir, info, &mut self.steps) {
@@ -590,8 +594,8 @@ pub(crate) fn settle<B: Js>(js: &B, bir: &mut Pools, idents: &[crate::ident::Ide
 pub(crate) fn adopt<B: Js>(js: &mut B, bir: &mut Pools, e: &B::E) {
     let mut scope = bir.js_scope.take().expect("lowering scope");
     let row = *scope.names.open.last().expect("adopt inside an open function scope");
-    let read = js.references(bir, e, |_, bir, found| match found {
-        Found::Var { id, .. } | Found::Module { id, .. } => scope.sites[bir.site_of(id) as usize].row = row,
+    let read = js.references(bir, e, |js, bir, found| match found {
+        Found::Var { id, .. } | Found::Module { id, .. } => scope.sites[js.site_of(bir, id) as usize].row = row,
         Found::Function(header) => {
             let literal = scope.names.scope(header).expect("an adopted function literal is closed");
             let literal = &mut scope.names.rows[literal.0 as usize];
@@ -1442,6 +1446,7 @@ impl<B: JsStmt> Replay<'_, '_, B> {
         let base = crate::js_ir::printer::finish_name(subject.name.as_str(), &mut self.scratch.spelling);
         let name = self.tables.synthetic(base);
         self.printed.finishes.push(name);
+        self.js.keep_finish(self.bir, statement, name);
     }
 
     /// The function literal of `row`, standing in the innermost held
