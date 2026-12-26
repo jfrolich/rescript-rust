@@ -3662,6 +3662,71 @@ fn cross_module_inlined_switches_match_the_backend_in_use() {
     }
 }
 
+/// An inlined body that itself holds two copies of a catch: which catches
+/// share a `switch (exit)` goes by their label in Lambda, so the labels of the
+/// body are recorded with it.
+#[test]
+fn cross_module_inlined_copies_of_a_catch_match_the_backend_in_use() {
+    use crate::cmi::persistent_env::CmjExportArity;
+    use crate::lambda::{LamLoc, Lambda, lam_arity::Arity};
+    for case in 0..6 {
+        let param = Ident::new("arg", 100, IdentFlags::NONE);
+        let mut a = LamArena::new();
+        let x = a.var(param);
+        let [e2, e3, e4] = [2, 3, 4].map(|i| {
+            let value = a.const_(C::Int { i, comment: None });
+            a.prim_raw(crate::lambda::lam_primitive::Primitive::PinitMod, &[value], LamLoc::NONE)
+        });
+        let (out, other) = (a.static_raise(1, &[]), a.static_raise(2, &[]));
+        let body = match case {
+            // Two copies in one chain, the inner one left by an exit or not.
+            0 | 1 => {
+                let test = a.if_(x, out, e2);
+                let body = if case == 0 { test } else { a.seq_raw(e4, test) };
+                a.static_catch(body, 1, &[], e3)
+            }
+            // A chain of another label between the copies.
+            2 => {
+                let test = a.if_(x, out, other);
+                let inner = a.static_catch(test, 1, &[], e2);
+                let handler = a.if_(x, out, e3);
+                a.static_catch(inner, 2, &[], handler)
+            }
+            // The handler of the inner copy exits to the outer one.
+            3 => {
+                let test = a.if_(x, e2, out);
+                let handler = a.if_(x, out, e3);
+                a.static_catch(test, 1, &[], handler)
+            }
+            // The inner copy, with an exit to it, stands in the handler of a
+            // third catch: by the label that handler exits to the outer copy.
+            4 => {
+                let test = a.if_(x, other, out);
+                let inner = a.if_(x, out, e2);
+                let handler = a.static_catch(inner, 1, &[], e3);
+                a.static_catch(test, 2, &[], handler)
+            }
+            // A catch inside a chain of two copies: numbered after one label.
+            _ => {
+                let third = a.static_raise(3, &[]);
+                let test = a.if_(x, third, e2);
+                let inside = a.static_catch(test, 3, &[], e3);
+                let body = a.seq_raw(inside, out);
+                a.static_catch(body, 1, &[], e2)
+            }
+        };
+        let root = a.static_catch(body, 1, &[], e4);
+        let resolver = crate::js_ir::ModulePathResolver::from_compile_options(None, None, None, None, None, None, false);
+        resolver.set_bir_test_export("Other", "run", CmjExportArity::Single(Arity::info(vec![1], false)),
+            Some(Lambda::function_(1, vec![param], a.export(root), Default::default(), LamLoc::NONE)));
+        let mut a = LamArena::new();
+        let [x, y] = [("x", 10), ("y", 11)].map(|(name, stamp)| a.var(Ident::new(name, stamp, IdentFlags::NONE)));
+        let (first, second) = (call_run(&mut a, "Other", x), call_run(&mut a, "Other", y));
+        let root = a.seq_raw(first, second);
+        compare_oracle(a, root, Some(&resolver), true, &[0, 1, 2, 3, 4], None, true);
+    }
+}
+
 /// A copy of an inlined body has the switches of the body: a call adds no row
 /// but for the headers the lowering made, and no literal.
 #[test]

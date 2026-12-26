@@ -511,6 +511,7 @@ struct SavedFunctionScope {
     loop_stack: Vec<Option<String>>,
     static_jump_handlers: Vec<StaticJumpHandler>,
     fallthrough_return_handlers: Vec<FallthroughReturnHandler>,
+    jump_labels: std::collections::BTreeMap<i32, u32>,
     try_body_depth: usize,
 }
 
@@ -558,6 +559,10 @@ pub struct LambdaCompiler {
     pub(crate) external_module_ids: AHashMap<ExternalModuleCacheKey, Ident>,
     pub(crate) static_jump_handlers: Vec<StaticJumpHandler>,
     pub(crate) fallthrough_return_handlers: Vec<FallthroughReturnHandler>,
+    /// The labels of the entries of the two stacks above, each with the number
+    /// of entries that have it: copies of a catch have one label. The size is
+    /// OCaml's `Handler_map.cardinal`.
+    jump_labels: std::collections::BTreeMap<i32, u32>,
     pub(crate) try_body_depth: usize,
     /// Number of enclosing JS `switch` statements between the current
     /// expression and the closest enclosing loop. Mirrors OCaml
@@ -682,6 +687,7 @@ impl LambdaCompiler {
             external_module_ids: AHashMap::new(),
             static_jump_handlers: Vec::new(),
             fallthrough_return_handlers: Vec::new(),
+            jump_labels: Default::default(),
             try_body_depth: 0,
             switch_depth: 0,
             loop_stack: Vec::new(),
@@ -2145,6 +2151,7 @@ impl LambdaCompiler {
             loop_stack: std::mem::take(&mut self.loop_stack),
             static_jump_handlers: std::mem::take(&mut self.static_jump_handlers),
             fallthrough_return_handlers: std::mem::take(&mut self.fallthrough_return_handlers),
+            jump_labels: std::mem::take(&mut self.jump_labels),
             try_body_depth: std::mem::replace(&mut self.try_body_depth, 0),
         }
     }
@@ -2154,6 +2161,7 @@ impl LambdaCompiler {
         self.loop_stack = saved.loop_stack;
         self.static_jump_handlers = saved.static_jump_handlers;
         self.fallthrough_return_handlers = saved.fallthrough_return_handlers;
+        self.jump_labels = saved.jump_labels;
         self.try_body_depth = saved.try_body_depth;
     }
 
@@ -3504,7 +3512,9 @@ impl LambdaCompiler {
                 label,
                 bindings: bindings.to_vec(),
             });
+        self.enter_jump_label(label);
         let result = f(self);
+        self.leave_jump_label(label);
         self.fallthrough_return_handlers.pop();
         result
     }
@@ -5284,22 +5294,36 @@ impl LambdaCompiler {
             bindings: bindings.to_vec(),
             in_body: true,
         });
+        self.enter_jump_label(label);
         let result = f(self);
+        self.leave_jump_label(label);
         self.static_jump_handlers.pop();
         result
     }
 
+    /// The value of `exit` for the first handler of the chain that is entered
+    /// next: OCaml's `Handler_map.cardinal m + 1` (lam_compile_context.ml:89-98).
+    /// Its map holds the explicit jumps and the pseudo jumps
+    /// (lam_compile.ml:944-946, 965-966), by label, so copies of one catch count
+    /// once. No two handlers get one value by that: those of a chain are
+    /// numbered on from here, two copies of a label too, and each chain has an
+    /// `exit` variable of its own. O(1).
     fn next_static_jump_exit_code(&self) -> i32 {
-        // OCaml's `add_jmps` (lam_compile_context.ml:89-98) seeds the order_id
-        // with `HandlerMap.cardinal m + 1` — i.e. the size of the existing
-        // jmp_table plus one. The OCaml jmp_table accumulates entries from
-        // BOTH the inline path's `add_pseudo_jmp` (lam_compile.ml:944-946)
-        // and the explicit-jump path's `add_jmps` (lam_compile.ml:965-966),
-        // so a nested explicit-jump staticcatch sees the outer pseudo-jmp
-        // entries in its seed count: `static_jump_handlers` (explicit jumps)
-        // and `fallthrough_return_handlers` (pseudo jumps).
-        let depth = self.static_jump_handlers.len() + self.fallthrough_return_handlers.len();
-        i32::try_from(depth + 1).expect("static jump handler depth fits in i32")
+        i32::try_from(self.jump_labels.len() + 1).expect("static jump handler depth fits in i32")
+    }
+
+    /// A handler of `label` is entered. O(log n) in the labels around it.
+    fn enter_jump_label(&mut self, label: i32) {
+        *self.jump_labels.entry(label).or_insert(0) += 1;
+    }
+
+    /// The last handler of `label` is left. O(log n) in the labels around it.
+    fn leave_jump_label(&mut self, label: i32) {
+        let entries = self.jump_labels.get_mut(&label).expect("a label that was entered");
+        *entries -= 1;
+        if *entries == 0 {
+            self.jump_labels.remove(&label);
+        }
     }
 
     fn staticcatch_declarations(&mut self, exit_id: &Ident, bindings: &[Ident]) -> Block {
@@ -5432,6 +5456,7 @@ impl LambdaCompiler {
                 bindings: handler.bindings.clone(),
                 in_body: true,
             });
+            self.enter_jump_label(handler.label);
         }
         (exit_id, first_code, block)
     }
@@ -5450,7 +5475,8 @@ impl LambdaCompiler {
 
     fn pop_multi_staticcatch_handlers(&mut self, count: usize) {
         for _ in 0..count {
-            self.static_jump_handlers.pop();
+            let handler = self.static_jump_handlers.pop().expect("a handler for each catch of the chain");
+            self.leave_jump_label(handler.label);
         }
     }
 

@@ -9816,7 +9816,11 @@ but for the three cases at the end of 8
     none; here a handler does not see its own chain. The text then differs in
     code that never runs, as in the generated program K10363:
     `a$1 = q._0; exit$1 = 2` in OCaml, `a = q._0; exit = 1` here.
-    The number of exits stays one per label for all copies. So the text may differ
+    The number of exits stays one per label for all copies. The value of `exit`
+    for a catch is counted as in OCaml, from the labels around it, so two copies
+    of one label count once (`lam_compile_context.ml:89-98`). The handlers of one
+    chain are numbered on and each chain has its own `exit` variable, so no two
+    handlers share a value. So the text may differ
     from OCaml's only in a unit with two copies of one label, or with an exit in
     a handler whose label also stands in the handler's own chain.
 

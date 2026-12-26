@@ -53,12 +53,14 @@ pub(super) struct Plan {
     /// `State::catch_table`.
     table: u32,
     len: u32,
+    /// The labels that are visible in the body.
+    jumps: super::JumpTop,
+    /// `State::jump_scope` around the catch.
+    scope_before: u32,
     /// The body below the flattened catches.
     body: NodeId,
     /// The explicit form's `exit` variable; `None` is the cheap form.
     exit: Option<VarId>,
-    /// `order` of the first handler of the table.
-    first: i32,
     /// The variable the body and the handlers assign in V and D.
     target: Option<VarId>,
     /// Top of the statement stack after the body.
@@ -206,6 +208,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         if self.jumps.len() < self.arena.pools.catches.len() {
             self.jumps.resize(self.arena.pools.catches.len(), Jump::NONE);
             self.pending.resize(self.arena.pools.catches.len(), false);
+            self.visible_labels.resize(self.arena.pools.catches.len(), 0);
         }
         // Step 1: flatten. The table is collected outermost first.
         let table = self.catch_table.len();
@@ -224,9 +227,24 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             self.catch_table.push((handler, header));
             body = inner;
         }
+        // Lam_compile_context.add_jmps numbers from the labels in the table
+        // (`Handler_map.cardinal`), where copies of one catch are one. No two
+        // handlers get one number by that: those of a chain are numbered on,
+        // copies too, and each chain has an `exit` variable of its own. Nothing
+        // is visible across a function, so a chain with nothing around it
+        // starts a scope. One label lookup per catch of the chain.
+        let scope_before = self.jump_scope;
+        if cx.jumps.0 == 0 {
+            self.jump_scope = u32::try_from(self.catches.len() + 1).expect("catch plan capacity");
+        }
+        let mut jumps = cx.jumps;
+        debug_assert_eq!(self.hidden_labels.len(), table);
         for index in table..self.catch_table.len() {
             let first = self.first_of_label(self.arena.catch(self.catch_table[index].1).label);
             self.pending[first.index()] = false;
+            let before = std::mem::replace(&mut self.visible_labels[first.index()], self.jump_scope);
+            jumps.0 += u32::from(before != self.jump_scope);
+            self.hidden_labels.push((first, before));
         }
         self.catch_table[table..].reverse();
         let len = self.catch_table.len() - table;
@@ -261,7 +279,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             (target.map(|(_, var)| var), Some(exit))
         };
         // 4.2 invariant 3: a table starts above every visible entry.
-        let first = i32::try_from(cx.jumps.0 + 1).expect("exit order capacity");
+        let first = Self::first_order(cx);
         for index in 0..len {
             let header = self.catch_table[table + index].1;
             self.jumps[header.index()] = Jump {
@@ -290,9 +308,10 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             start,
             table: table as u32,
             len: len as u32,
+            jumps,
+            scope_before,
             body,
             exit,
-            first,
             target,
             mid: 0,
             body_finished: Finished::False,
@@ -302,6 +321,20 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
             output,
         }));
         frame
+    }
+
+    /// `order` of the first handler of a chain in `cx`. O(1).
+    fn first_order(cx: Cx) -> i32 {
+        i32::try_from(cx.jumps.0 + 1).expect("exit order capacity")
+    }
+
+    /// The labels of the chain at `table` are visible as they were around it.
+    /// Cost: O(len), one write per catch of the chain; no allocation.
+    fn leave_labels(&mut self, table: u32, len: u32, scope_before: u32) {
+        for &(first, before) in self.hidden_labels[table as usize..(table + len) as usize].iter().rev() {
+            self.visible_labels[first.index()] = before;
+        }
+        self.jump_scope = scope_before;
     }
 
     fn catch_plan(&self, frame: Catch) -> &Plan {
@@ -316,7 +349,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         let plan = self.catch_plan(frame);
         let inner = Cx {
             cont: Self::catch_cont(cx.cont, plan.target),
-            jumps: JumpTop(cx.jumps.0 + plan.len),
+            jumps: plan.jumps,
             ..cx
         };
         into.push((inner, plan.body));
@@ -353,6 +386,11 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         if index == 0 {
             plan.mid = top;
             plan.body_finished = finished;
+            // The cheap form's handler is outside the catch (`catch_children`).
+            if plan.exit.is_none() {
+                let (table, len, scope) = (plan.table, plan.len, plan.scope_before);
+                self.leave_labels(table, len, scope);
+            }
         } else if plan.len == 1 {
             plan.handler_finished = finished;
             plan.handler_empty = run.len == 0;
@@ -409,9 +447,11 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 plan.handler_finished
             }
         } else {
-            self.exit_dispatch(&plan);
+            self.exit_dispatch(&plan, Self::first_order(cx));
             Finished::False
         };
+        self.leave_labels(plan.table, plan.len, plan.scope_before);
+        self.hidden_labels.truncate(plan.table as usize);
         self.catch_table.truncate(plan.table as usize);
         let stmts = self.statements.since(plan.start);
         Probed::Out(match cx.cont {
@@ -428,7 +468,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
     /// C: compile_exit_dispatch on the lowered handlers: `if (exit ===
     /// order) { handler }` for one, nothing when its block is empty; a
     /// switch on `exit` without a default for several. One step per handler.
-    fn exit_dispatch(&mut self, plan: &Plan) {
+    fn exit_dispatch(&mut self, plan: &Plan, first: i32) {
         let exit = plan.exit.expect("explicit catch");
         if plan.len == 1 {
             let run = self.statements.trim(Span { start: plan.mid, len: 0 });
@@ -437,7 +477,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
                 return;
             }
             let exit = self.js.var(&mut self.arena, exit);
-            let order = self.js.int_literal(&mut self.arena, plan.first);
+            let order = self.js.int_literal(&mut self.arena, first);
             let test = self.js.bin(&mut self.arena, crate::js_ir::BinOp::EqEqEq, exit, order);
             let statement = self.if_statement(test, run, super::cond::EMPTY);
             self.statements.push(statement);
@@ -450,7 +490,7 @@ impl<B: super::js_stmt::JsStmt> State<'_, B> {
         for group in 0..plan.groups.heads.len as usize {
             let mut case = self.group_indices[plan.groups.heads.start as usize + group];
             loop {
-                self.arena.pools.switch_keys.push(CaseKey::Lambda(crate::lambda::SwitchKey::Int(plan.first + case as i32)));
+                self.arena.pools.switch_keys.push(CaseKey::Lambda(crate::lambda::SwitchKey::Int(first + case as i32)));
                 let next = self.group_indices[plan.groups.next.start as usize + case];
                 let (action, clause) = if next == super::switch::NONE {
                     (self.switch_output_nodes[plan.output.start as usize + group].take().expect("lowered handler"),
@@ -731,6 +771,57 @@ mod tests {
                 }
             };
             let root = a.static_catch(body, 1, &[], e4);
+            compare(a, root, ALL);
+        }
+    }
+
+    /// A catch inside a chain that holds two copies of one label is numbered
+    /// after one label, as in OCaml's table; a function starts again, and what
+    /// was visible around it is visible after it.
+    #[test]
+    fn a_label_counts_once_for_the_numbers_of_the_catches_inside() {
+        use crate::lambda::LamLoc;
+        for case in 0..6 {
+            let mut a = LamArena::new();
+            let effects: Vec<Lam> = (20..28).map(|i| effect(&mut a, i)).collect();
+            // `catch (if x then exit <label> else <other>) with (<label>) <effect>`.
+            let nested = |a: &mut LamArena, label: i32, other: Lam, handler: Lam| {
+                let (test, exit) = (x(a), a.static_raise(label, &[]));
+                let body = a.if_(test, exit, other);
+                a.static_catch(body, label, &[], handler)
+            };
+            let plain = nested(&mut a, 3, effects[0], effects[1]);
+            let out = a.static_raise(1, &[]);
+            let inside = match case {
+                0 => plain,
+                // A third copy inside, and a catch inside that.
+                1 => {
+                    let deep = a.seq_raw(plain, effects[2]);
+                    nested(&mut a, 1, deep, effects[3])
+                }
+                // A copy in a function, and a catch after the function.
+                2 | 3 => {
+                    let copy = nested(&mut a, 1, plain, effects[2]);
+                    let copy = a.seq_raw(effects[3], copy);
+                    let function = a.function_(0, &[], copy, Default::default(), LamLoc::NONE);
+                    let used = a.prim_raw(P::PinitMod, &[function], LamLoc::NONE);
+                    let after = nested(&mut a, 4, effects[4], effects[5]);
+                    a.seq_raw(used, after)
+                }
+                // Two copies beside each other, and a catch in a handler.
+                _ => {
+                    let first = nested(&mut a, 1, effects[2], plain);
+                    let after = nested(&mut a, 4, effects[4], effects[5]);
+                    a.seq_raw(first, after)
+                }
+            };
+            let body = a.seq_raw(inside, out);
+            let root = if case % 2 == 0 {
+                let inner = a.static_catch(body, 1, &[], effects[6]);
+                a.static_catch(inner, 1, &[], effects[7])
+            } else {
+                a.static_catch(body, 1, &[], effects[6])
+            };
             compare(a, root, ALL);
         }
     }
@@ -1462,6 +1553,6 @@ mod tests {
         assert_eq!(size_of::<Jump>(), 8);
         assert_eq!(size_of::<Catch>(), 4);
         assert_eq!(size_of::<Exit>(), 16);
-        assert_eq!(size_of::<Plan>(), 80);
+        assert_eq!(size_of::<Plan>(), 84);
     }
 }

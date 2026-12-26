@@ -52,7 +52,7 @@ pub use out::{Finished, Free, FreeId, FreePool, Out, Probed, Span, StatementStac
 /// K7: C:3989 compile_recursive_function_expr, function-local return record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoopRef(pub u32);
-/// K12: C:6092 with_static_jump_handler, visible jump-stack height.
+/// K12: C:6092 with_static_jump_handler, the number of visible jump labels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct JumpTop(pub u32);
 /// K11: C:2044 push_loop, visible loop-frame height.
@@ -97,7 +97,7 @@ pub enum Ret {
 pub struct Cx {
     /// Requested output continuation.
     pub cont: Cont,
-    /// Visible jump-stack height.
+    /// Number of visible jump labels.
     pub jumps: JumpTop,
     /// Switches since the nearest loop.
     pub switch_depth: u32,
@@ -651,6 +651,14 @@ struct State<'a, B: js_stmt::JsStmt = crate::bir::j::rows::Rows> {
     /// By the catch that has the label of the Lambda as its own: whether a
     /// catch of that label is in the chain being flattened.
     pending: Vec<bool>,
+    /// By the same catch: the `jump_scope` in which its label is visible, 0 if
+    /// it is in none.
+    visible_labels: Vec<u32>,
+    /// What each entry of `catch_table` replaced in `visible_labels`.
+    hidden_labels: Vec<(crate::bir::CatchId, u32)>,
+    /// The function body whose jump labels are visible, by the plan of its
+    /// outermost catch, plus one.
+    jump_scope: u32,
     /// `HAS_EXIT` reads that decided a flattening or a form.
     catch_flag_reads: usize,
     /// Handler nodes read to find the label of an exit (4.1 step 1).
@@ -825,7 +833,7 @@ impl<B: js_stmt::JsStmt> State<'_, B> {
             try_form_reads: 0,
             catch_work: Vec::new(),
             source_labels: input.labels,
-            pending: Vec::new(),
+            pending: Vec::new(), visible_labels: Vec::new(), hidden_labels: Vec::new(), jump_scope: 0,
             catch_flag_reads: 0,
             catch_walk_steps: 0,
             exported: input.exports,

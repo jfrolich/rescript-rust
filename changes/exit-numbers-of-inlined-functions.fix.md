@@ -1,0 +1,1 @@
+- The numbers given to the variable `exit` in functions whose `switch` cases share an arm are the ones the OCaml compiler gives, also when such a function is inlined more than once. The program did the same before.

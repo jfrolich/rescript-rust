@@ -1014,3 +1014,33 @@ fn an_exit_in_a_handler_belongs_to_the_copy_around_it() {
     assert_eq!(rendered.matches("outerExit = 1").count(), 1, "{rendered}");
     assert_eq!(rendered.matches("exit = 2").count(), 1, "{rendered}");
 }
+
+/// A chain with two copies of one label gives them two numbers, and a catch in
+/// its body is numbered after one label (lam_compile_context.ml:89-98).
+#[test]
+fn two_copies_of_a_label_in_a_chain_have_two_numbers_and_count_once() {
+    let mut compiler = LambdaCompiler::new();
+    let [cond, value, inner, outer] = ["cond", "value", "inner", "outer"].map(Ident::create_local);
+    let call = |f: Ident| {
+        Lambda::Lapply(Box::new(Apply {
+            ap_func: Box::new(Lambda::var(f)),
+            ap_args: vec![],
+            ap_info: ApInfo { loc: LamLoc::NONE },
+        }))
+    };
+    let catch = |body: Lambda, label: i32, handler: Lambda| Lambda::LstaticCatch(Box::new(body), (label, vec![]), Box::new(handler));
+    let nested = catch(
+        Lambda::if_(Lambda::var(cond), Lambda::static_raise(2, vec![]), call(value)),
+        2,
+        call(value),
+    );
+    let body = Lambda::seq(nested, Lambda::static_raise(1, vec![]));
+    let chain = catch(catch(body, 1, call(inner)), 1, call(outer));
+    let block = compiler.compile_return_block_lam(&chain);
+    let rendered = print_stmts(&compiler.j, &block);
+    assert!(rendered.contains("case 1 :") && rendered.contains("case 2 :"), "{rendered}");
+    assert!(!rendered.contains("case 3 :"), "{rendered}");
+    assert_eq!(rendered.matches("exit = 1;").count(), 1, "{rendered}");
+    assert_eq!(rendered.matches("exit$1 = 2").count(), 1, "{rendered}");
+    assert!(rendered.contains("=== 2"), "{rendered}");
+}
