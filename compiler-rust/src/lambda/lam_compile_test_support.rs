@@ -30,6 +30,15 @@ impl LambdaCompiler {
         sw.decode(a)
     }
 
+    /// The program of `lam` as SROA leaves it, without the Lambda passes: a
+    /// term with an assignment is not an input of those.
+    pub(crate) fn compile_simplified_lam(&mut self, lam: &Lambda) -> DepsProgram {
+        let mut a = LamArena::new();
+        let lam = a.import(lam);
+        self.assignable = crate::lambda::lambda_traverse::arena_assigned_variables(&a, lam);
+        self.compile_simplified::<false>(a, lam, AHashSet::default()).0
+    }
+
     pub(crate) fn compile_expr_lam(&mut self, lam: &Lambda) -> Compiled {
         let mut a = LamArena::new();
         let lam = a.import(lam);

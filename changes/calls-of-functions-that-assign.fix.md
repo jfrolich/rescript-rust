@@ -1,0 +1,1 @@
+- A function marked `@inline` that updates a `ref` is no longer inlined into another module compiled with `-bs-cross-module-opt`; it is called. Inlined, it could read the `ref` after a later update and return a wrong value. The OCaml compiler has the same fault.

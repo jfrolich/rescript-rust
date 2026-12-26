@@ -299,9 +299,25 @@ impl CmjExportLambdas {
         (self.lambdas, self.locs)
     }
 
-    /// A copy of export `name` with its handles rebased into `into`.
+    /// The body of export `name` to inline in another module: none for a body
+    /// that assigns a variable, which is called. OCaml inlines it, and then
+    /// replaces a name for the variable by the variable, or its reads by its
+    /// first value (`lam_pass_lets_dce.ml`, `lam_pass_collect.ml`), and moves
+    /// its reads over calls (`lam_compile.ml:480-487`): inside one module only
+    /// SROA, which runs after those passes, makes assignments. The question is
+    /// put here and not when a body is stored, since a `.cmj` can hold one.
+    /// Cost: one map lookup and at most one step per node of the body, which
+    /// the inlining copies anyway.
+    pub fn to_inline(&self, name: &str) -> Option<&Lambda> {
+        self.lambdas
+            .get(name)
+            .filter(|lam| !crate::lambda::lambda_traverse::has_assignment(lam))
+    }
+
+    /// A copy of [`Self::to_inline`]'s body with its handles rebased into `into`.
+    /// Cost: that of `to_inline`, and one step per node to copy and rebase it.
     pub fn import(&self, name: &str, into: &mut LamLocTable) -> Option<Lambda> {
-        let mut lam = self.lambdas.get(name)?.clone();
+        let mut lam = self.to_inline(name)?.clone();
         into.import_lambda(&self.locs, &mut lam);
         Some(lam)
     }
@@ -545,6 +561,31 @@ mod tests {
             Position::new(StrIdx(file), line, 0, 4),
             Position::new(StrIdx(file), line, 0, 9),
         )
+    }
+
+    /// A body that assigns is not offered to another module, also when only a
+    /// function inside it assigns.
+    #[test]
+    fn a_body_with_an_assignment_is_not_inlined() {
+        use crate::ident::Ident;
+        let x = Ident::create_local("x");
+        let assign = Lambda::Lassign(x, Box::new(Lambda::var(x)));
+        let function = |body: Lambda| Lambda::function_(0, vec![], body, Default::default(), LamLoc::NONE);
+        let lambdas: CmjExportLambdas = [
+            ("direct", function(assign.clone())),
+            ("closure", function(function(assign))),
+            ("reads", function(function(Lambda::var(x)))),
+        ]
+        .map(|(name, lam)| (name.to_string(), lam))
+        .into_iter()
+        .collect();
+        let mut into = LamLocTable::default();
+        for name in ["direct", "closure", "unknown"] {
+            assert!(lambdas.to_inline(name).is_none(), "{name}");
+            assert!(lambdas.import(name, &mut into).is_none(), "{name}");
+        }
+        assert!(lambdas.to_inline("reads").is_some());
+        assert!(lambdas.import("reads", &mut into).is_some());
     }
 
     #[test]

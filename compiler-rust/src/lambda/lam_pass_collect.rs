@@ -429,6 +429,10 @@ pub fn collect_info(
     query: Query,
     external: &mut ExternalArityResolver<'_>,
 ) {
+    // An assigned variable has more than one value, and this pass takes the
+    // first for all. Only SROA makes assignments, and it runs later; a body of
+    // another module that has one is not inlined (`CmjExportLambdas::to_inline`).
+    debug_assert!(!a.may_assign(), "collect_info sees an assignment");
     Collector {
         meta,
         query,

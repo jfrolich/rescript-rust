@@ -245,6 +245,10 @@ fn count(
 /// The count and the rewrite reduce immediately applied functions alike,
 /// keeping the reads of the variables `lam` assigns in call order.
 pub fn simplify_lets(a: &mut LamArena, lam: Lam) -> Lam {
+    // An assigned variable has more than one value, and this pass takes the
+    // first for all. Only SROA makes assignments, and it runs later; a body of
+    // another module that has one is not inlined (`CmjExportLambdas::to_inline`).
+    debug_assert!(!a.may_assign(), "simplify_lets sees an assignment");
     let assignable = crate::lambda::lambda_traverse::arena_assigned_variables(a, lam);
     let occ = collect_occurs(a, &assignable, lam);
     let mut state = LetsState {
