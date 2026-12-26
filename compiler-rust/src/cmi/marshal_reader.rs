@@ -347,8 +347,8 @@ impl MarshalReader {
                                 // Block is complete
                                 let fields: Arc<[OcamlValue]> = Arc::from(std::mem::take(fields));
                                 // The innermost open block is the last one here.
-                                if let Some((_, cell)) =
-                                    self.cycles.pop_if(|(index, _)| *index == *obj_idx)
+                                if self.cycles.last().is_some_and(|(at, _)| at == obj_idx)
+                                    && let Some((_, cell)) = self.cycles.pop()
                                 {
                                     cell.set((*tag, Arc::downgrade(&fields)))
                                         .expect("a block is read to its end once");
