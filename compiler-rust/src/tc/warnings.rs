@@ -180,10 +180,12 @@ impl Scopes {
             WarningKind::PartialApplication => 5,
             WarningKind::MissingFields => 9,
             WarningKind::UnusedArgument => 20,
+            WarningKind::NonreturningStatement => 21,
             WarningKind::Preprocessor => 22,
             WarningKind::UselessSpread => 23,
             WarningKind::WildcardOfConstant => 28,
             WarningKind::DuplicateMember => 30,
+            WarningKind::ConstraintOnGadt => 62,
             WarningKind::UnusedOpen => 33,
             WarningKind::UnusedRecFlag => 39,
             WarningKind::AmbiguousName => 41,
@@ -215,10 +217,14 @@ impl Scopes {
             BinderKind::Alias => 26,
             BinderKind::Variable => 27,
             BinderKind::Type => 34,
+            BinderKind::Index => 35,
             BinderKind::Constructor => 37,
             BinderKind::Extension => 38,
             BinderKind::Module | BinderKind::ModuleAlias => 60,
-            BinderKind::Label | BinderKind::FunctorParameter | BinderKind::ModuleType => {
+            BinderKind::Label
+            | BinderKind::ExtensionName
+            | BinderKind::FunctorParameter
+            | BinderKind::ModuleType => {
                 unreachable!("never armed")
             }
         }
@@ -348,6 +354,7 @@ mod tests {
             (BinderKind::Alias, 26),
             (BinderKind::Variable, 27),
             (BinderKind::Type, 34),
+            (BinderKind::Index, 35),
             (BinderKind::Constructor, 37),
             (BinderKind::Extension, 38),
             (BinderKind::Module, 60),

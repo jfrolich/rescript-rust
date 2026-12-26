@@ -14,7 +14,7 @@ use crate::parser::code_frame::has_printable_range;
 
 /// The warnings whose rows `Worker::check_unit` makes and whose text is built.
 pub(super) const RAISED: &str =
-    "-a+3+8+9+11+12+20+23+26+27+28+30+32+33+34+37+38+39+43+44+45+52+56+57+60+111";
+    "-a+3+8+9+11+12+20+21+23+26+27+28+30+32+33+34+35+37+38+39+43+44+45+52+56+57+60+111";
 
 /// `line:first-last` as both compilers print it; nothing for a place that is none.
 fn place(arena: &ParseArena, loc: u32) -> String {
@@ -146,6 +146,8 @@ module Dm = {
 module Dr = {
   let u = 1
 }
+@deprecated(\"e gone\") exception Ex(int)
+@deprecated({migrate: 1}) exception Eq
 ";
 
 /// The programs, and how many warnings each has.
@@ -189,6 +191,16 @@ pub(super) const PROGRAMS: &[(&str, usize)] = &[
         1,
     ),
     ("type rec a = {x: t, y: int} and b = {y: t}\ntype c = t", 4),
+    ("let a = (Old.Ex(1), Ex(2), Eq)\nlet f = x => switch x { | Ex(_) => 1 | _ => 2 }", 3),
+    (
+        "@deprecated(\"no\") exception E(int)\n@deprecated exception B\n@deprecated({migrate: 1}) exception C\n@deprecated({reason: \"r\", migrate: 1}) exception D\nexception F = E\nlet a = [E(1), B, C, D, F(1)]",
+        3,
+    ),
+    (
+        "let f = c => { while c { assert(false) }; 1 }",
+        1,
+    ),
+    ("let f = () => { @deprecated(\"l\") exception L; L }", 1),
     ("type rec a = K(int) | L and b = L | K", 2),
     ("let f = r => { let {x} = (r: Old.r); x }", 1),
     (

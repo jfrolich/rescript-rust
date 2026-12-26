@@ -5,6 +5,7 @@ use super::member_tests::place as place_of;
 use super::name_table::Name;
 use super::r5a2b_tests::text_at;
 use super::scope::{ARMED_IGNORED, ARMED_MATCH, ARMED_OPEN, BinderKind, WarningKind};
+use super::segment::Segment;
 use super::unit::Worker;
 use super::walk::ErrorKind;
 use super::walk::rules::OPERATORS;
@@ -13,6 +14,7 @@ use super::walk_oracle::{
     old_values_in, shrink, source,
 };
 use super::{Declined, Stop, steps};
+use std::sync::Arc;
 
 fn library_of(around: Around) -> Library {
     match around {
@@ -490,7 +492,6 @@ fn a_callee_goes_by_its_rule() {
         "let a = (x, y) => x + y",
         "let a = x => ignore(x)",
         "let a = x => Other.drop(x)",
-        "let a = Primitive_promise.unsafe_async(1)",
         "let a = e => throw(e)",
         "let a = e => Other.fail(e)",
         "let a = Other.same(x => x)",
@@ -499,6 +500,8 @@ fn a_callee_goes_by_its_rule() {
         "let a = Other.plus([1], [2])",
         "let a = x => Other.magic(x)",
         "let a = not(true)",
+        "let a = Primitive_promise.unsafe_async(1)",
+        "let a = \\\"+\"(\\\"+\", ...)",
         "let a = \\\"+\"([1], ...)",
         "let a = (true ? \\\"+\" : \\\"-\")([1], [2])",
         "let a = {let f = \\\"+\"; f}([1], [2])",
@@ -1231,7 +1234,10 @@ fn calls_with_labels_have_their_verdict() {
         ("f => {let _ = f(~a=?Some(1), 1); f(~a=2, ...)}", true),
         ("f => {let _ = f(~a=?Some(1), ~b=?Some(\"\")); f()}", true),
         ("f => {let _ = f(~a=?Some(1), ~b=?Some(\"\")); f(1)}", false),
-        ("f => {let _ = f(~a=?Some(1), ~b=?Some(\"\")); f(~a=2, ())}", false),
+        (
+            "f => {let _ = f(~a=?Some(1), ~b=?Some(\"\")); f(~a=2, ())}",
+            false,
+        ),
         ("f => {let _ = f(~a=?Some(1), ()); f()}", true),
         ("f => {let _ = f(~a=?Some(1), 1); f()}", false),
         ("f => {let _ = f(~a=?Some(1)); f(~a=2, ())}", false),
@@ -1259,7 +1265,10 @@ fn calls_with_labels_have_their_verdict() {
 #[test]
 fn a_question_mark_for_a_plain_parameter_warns() {
     for (body, warnings) in [
-        ("(f, x) => {let _ = f(~a=1); f(~a=?x)}", vec![WarningKind::NonoptionalLabel]),
+        (
+            "(f, x) => {let _ = f(~a=1); f(~a=?x)}",
+            vec![WarningKind::NonoptionalLabel],
+        ),
         ("(f, x) => {let _ = f(~a=?x, 1); f(~a=?x, 2)}", vec![]),
         ("f => {let _ = f(~a=1); f(~a=2)}", vec![]),
     ] {
@@ -1297,13 +1306,37 @@ fn the_errors_of_a_call_have_ocamls_place() {
         ("f => {let _ = f(~a=1, ~b=2); f(~b=\"\", ~c=33)}", ApplyWrongLabel, "33"),
         ("f => {let _ = f(~a=1, ~b=2); f(~b=\"\")}", ExprTypeClash, "\"\""),
         // The first parameter's argument first, whatever the order of the call.
-        ("f => {let _ = f(~a=1, ~b=2); f(~b=\"yy\", ~a=\"x\")}", ExprTypeClash, "\"x\""),
-        ("f => {let _ = f(~b=2, ~a=1); f(~a=\"x\", ~b=\"yy\")}", ExprTypeClash, "\"yy\""),
+        (
+            "f => {let _ = f(~a=1, ~b=2); f(~b=\"yy\", ~a=\"x\")}",
+            ExprTypeClash,
+            "\"x\"",
+        ),
+        (
+            "f => {let _ = f(~b=2, ~a=1); f(~a=\"x\", ~b=\"yy\")}",
+            ExprTypeClash,
+            "\"yy\"",
+        ),
         // The first argument left over.
-        ("f => {let _ = f(~a=1); f(~c=11, ~d=22, ...)}", ApplyWrongLabel, "11"),
-        ("ff => {let _ = ff(~a=1, ~b=2); (ff)(~a=1)}", UncurriedArityMismatch, "ff"),
-        ("ff => {let _ = ff(1); let y = 1; {ff}(1, 2, ...)}", ApplyNonFunction, "ff"),
-        ("f => {let _ = f(1)(2); f(1, 22, ...)}", ApplyWrongLabel, "22"),
+        (
+            "f => {let _ = f(~a=1); f(~c=11, ~d=22, ...)}",
+            ApplyWrongLabel,
+            "11",
+        ),
+        (
+            "ff => {let _ = ff(~a=1, ~b=2); (ff)(~a=1)}",
+            UncurriedArityMismatch,
+            "ff",
+        ),
+        (
+            "ff => {let _ = ff(1); let y = 1; {ff}(1, 2, ...)}",
+            ApplyNonFunction,
+            "ff",
+        ),
+        (
+            "f => {let _ = f(1)(2); f(1, 22, ...)}",
+            ApplyWrongLabel,
+            "22",
+        ),
         ("f => {let _ = f(1); f({\"\"})}", ExprTypeClash, "\"\""),
         ("f => {let _ = f(1); f(1, {22}, ...)}", ApplyNonFunction, "f"),
         ("f => {let _ = f(~a=1); f({22})}", ApplyWrongLabel, "22"),
@@ -1359,12 +1392,6 @@ fn the_rows_of_a_call() {
 #[test]
 fn a_construct_that_is_not_built_declines() {
     for (text, reason) in [
-        ("let a = `a`", Declined::Template),
-        ("let a = dict{\"a\": 1}", Declined::Dict),
-        ("let a = async () => 1", Declined::Async),
-        ("let a = _ => while c { 1 }", Declined::Loop),
-        ("let a = _ => assert(c)", Declined::Try),
-        ("let a = _ => try 1 catch { | _ => 2 }", Declined::Try),
         ("let a = (1 :> float)", Declined::Coercion),
         ("let a = (type t, x) => x", Declined::Newtype),
         ("let a = x => {module N = M(M)\nx}", Declined::Module),
@@ -1376,7 +1403,6 @@ fn a_construct_that_is_not_built_declines() {
         ),
         ("@warning(\"-3\") let a = 1", Declined::WarningAttribute),
         ("let a: type t. t => t = x => x", Declined::Newtype),
-        ("let a = x => {x; x}", Declined::Expression),
         ("let a = x => if x { (1 :> float) } else { 2. }", Declined::Coercion),
     ] {
         assert_eq!(check(text), Err(Stop::Declined(reason)), "{text}");
@@ -1394,7 +1420,7 @@ fn a_unit_that_stopped_leaves_nothing() {
     for (stop, kind) in [
         ("missing", Some(ErrorKind::UnboundValue)),
         ("1(2)", Some(ErrorKind::ApplyNonFunction)),
-        ("dict{\"a\": 1}", None),
+        ("{module N = M(M); 1}", None),
         ("M.x", Some(ErrorKind::UnboundModule)),
         ("{(1: missing)}", Some(ErrorKind::UnboundType)),
     ] {
@@ -1416,6 +1442,18 @@ fn a_unit_that_stopped_leaves_nothing() {
             "c => if NN {1} else {2}",
             "c => if c {NN} else {2}",
             "c => {let z = c ? 1 : NN; z}",
+            "{(); NN}",
+            "{NN; 1}",
+            "c => while c {NN}",
+            "c => while NN {()}",
+            "c => for i in 0 to c {NN}",
+            "c => for i in 0 to NN {()}",
+            "c => for x of c {NN}",
+            "c => for x of NN {()}",
+            "`a${NN}`",
+            "t => t`a${1}${NN}`",
+            "{let t = NN; t`a`}",
+            "assert(NN)",
             "x => {let y = z => {let k = (a => x(a))(NN); k}; y}",
         ] {
             let text = format!(
@@ -1423,7 +1461,7 @@ fn a_unit_that_stopped_leaves_nothing() {
                 around.replace("NN", stop)
             );
             let answer = new_values(&mut side, &text, Ways::default());
-            let declined = Verdict::Declined(Declined::Dict);
+            let declined = Verdict::Declined(Declined::Module);
             let expected_answer = kind.map_or(declined, |_| Verdict::Rejected);
             assert_eq!(answer, expected_answer, "{text}");
             assert_eq!(side.worker.w.error.map(|error| error.kind), kind, "{text}");
@@ -1439,7 +1477,7 @@ fn a_unit_that_stopped_leaves_nothing() {
     }
 }
 
-fn on_a_deep_stack<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'static) -> T {
+pub(super) fn on_a_deep_stack<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'static) -> T {
     let thread = std::thread::Builder::new().stack_size(1 << 30);
     thread.spawn(body).unwrap().join().unwrap()
 }
@@ -1447,17 +1485,31 @@ fn on_a_deep_stack<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'static)
 /// Steps at 1,000 and 10,000, on a stack of 256 KiB: linear, at most
 /// `per_element`.
 pub(super) fn linear(shape: &str, make: impl Fn(usize) -> String, per_element: u64) {
+    linear_among(&[], shape, make, per_element);
+}
+
+/// [`linear`] for a unit that names the units of `list`.
+pub(super) fn linear_among(
+    list: &[(String, Arc<Segment>)],
+    shape: &str,
+    make: impl Fn(usize) -> String,
+    per_element: u64,
+) {
     let steps_at = |n: usize| {
         let text = make(n);
         let (arena, structure) = on_a_deep_stack(move || parsed(&text));
         let shape = shape.to_string();
         let thread = std::thread::Builder::new().stack_size(256 << 10);
+        let mut units = Published {
+            list: list.to_vec(),
+            ..Default::default()
+        };
         let (steps, arena, structure) = thread
             .spawn(move || {
                 let mut worker = Worker::new();
                 let steps = steps::scope(|| {
                     let unit = unit_of(&arena, &structure);
-                    let result = worker.check_unit(&unit, &mut Published::default());
+                    let result = worker.check_unit(&unit, &mut units);
                     assert_eq!(result.map(drop), Ok(()), "{shape}");
                 });
                 (steps, arena, structure)

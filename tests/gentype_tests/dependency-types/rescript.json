@@ -1,0 +1,22 @@
+{
+  "name": "dependency-types",
+  "sources": {
+    "dir": "src",
+    "subdirs": true
+  },
+  "dependencies": [
+    "plain",
+    "spaced",
+    "entered",
+    "@my/flat",
+    "@my/spaced"
+  ],
+  "gentypeconfig": {
+    "module": "esmodule"
+  },
+  "package-specs": {
+    "module": "esmodule",
+    "in-source": true
+  },
+  "suffix": ".res.js"
+}

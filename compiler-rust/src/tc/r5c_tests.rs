@@ -391,8 +391,7 @@ fn a_conversion_is_linear() {
 /// Units with records, constructors, patterns and `switch`, over a library.
 #[test]
 fn converted_types_of_members_print_as_todays() {
-    let units = member_oracle::units();
-    let library = Library::new(&units.each_ref().map(|(name, text)| (*name, text.as_str())));
+    let library = member_oracle::whole_library();
     let mut compared = 0;
     for opens in [&[][..], &["Shapes"], &["Shapes", "Over"]] {
         let opens: Vec<_> = opens.iter().map(|name| name.to_string()).collect();
@@ -514,8 +513,7 @@ fn compared_members(side: &mut NewSide, unit: &Unit<'_>, registry: &ModuleRegist
 /// another unit.
 #[test]
 fn a_member_has_the_description_of_its_row() {
-    let units = member_oracle::units();
-    let library = Library::new(&units.each_ref().map(|(name, text)| (*name, text.as_str())));
+    let library = member_oracle::whole_library();
     let mut side = library.worker();
     let mut compared = [0; 2];
     for seed in 0..1_500 {
