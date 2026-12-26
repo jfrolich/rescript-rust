@@ -16920,7 +16920,7 @@ and a cheap `instance_level`.
         pub scope: u32,                                            // innermost instance scope, with LOCAL as its high bit
     }
     /// `other`: the row that is NOT in the table. In force it is the one from before, else the one of the equation.
-    #[repr(C)] pub struct Equation { pub type_index: u32, pub other: TypeInfo }   // 20, as today
+    #[repr(C)] pub struct Equation { pub type_index: u32, pub manifest: u32, pub newtype: u32, pub flags: u32 } // 16
     impl Checker {
         pub fn begin_arm(&mut self);                    // child of the current arm, open: equations go to it
         pub fn end_arm(&mut self) -> ArmId;             // closed for good
@@ -17006,7 +17006,11 @@ and a cheap `instance_level`.
     unit. It gets one an arm that has equations, made from the arm's rows, and gives it to the expressions and patterns of the arm. The arm of a node is known from its case; no node gets a word.
     Readers inside the checker (unified operators, `Some` of what may be `undefined`) already ask while the walk stands in the arm.
 
-**What declines.** `GadtConstructor` in the scan, `construct.rs` and `foreign.rs` ends with slice 1; `Newtype` with slice 2. From slice 1 to 4 a match declines as `GadtMatch`: a pattern that chooses a constructor with `MEMBER_RESULT`, and `Unknown`. It ends with slice 4.
+**What declines.** `GadtConstructor` ended with slice 1, `Newtype` ends with slice 2. From slice 1 to 4 a match declines as `GadtMatch`: a pattern that CHOOSES a constructor with `MEMBER_RESULT`, the predefined
+`Unknown` too, and a `let` of one binding with a name of 359 (`Walker::names_stated`; a name with a path only when such a constructor is chosen). A `switch` in which such a name is another type's constructor does not decline.
+That is no reduction of 359: 48 pairs of programs were put to OCaml, each with a constructor `Unknown` and with one of a name nothing else has: levels (a `ref` around the match, a polymorphic scrutinee or result), copies (weak
+variables, rows in the result), order (clashes between three arms, with and without an expected type, between patterns), warnings 8, 11 and 27, and parameters. Verdict, place and text are the same in 46. The two others are a `let`:
+its body is typed before its pattern, and warning 8 stands at the whole `let`.
 
 | Owner line | Answer |
 |---|---|
@@ -17078,8 +17082,8 @@ in the unit give no equation, two abstract types of modules do, and the one decl
 **To be asked first**, before the slice named: which program shows `duplicate_ident_types` (3b); which clash is reported when two arms and the expected type disagree, with a GADT name only in the second pattern (3b); `mcomp` of two records of two units that differ in
 one `mutable` (3b); names after an attempt that failed inside an or-pattern (4); warning 56 of a match inside a local module inside an arm (4).
 
-**Unsure.** (1) Whether an equation's row is written by nobody else while it is out of force: `TypeInfo::flags` could be filled late for a type of another unit; the swap would lose it. Slice 3a asserts it. (2) Whether decision 358 holds for a delayed check whose matched type
+**Unsure.** (1) Whether an equation's row is written by nobody else while it is out of force: `TypeInfo::flags` could be filled late for a type of another unit; the swap would lose it. *Answered:* `Equation` keeps only what the equation writes, `manifest`, `newtype` and the bits
+`ABBREV | NEWTYPE`, 16 bytes; `go_to` swaps those and every other bit stays on the row, so a late writer is right in every arm. The manifest itself is never late: the call that makes the row of a type of another unit fills it before the type is in a node. (2) Whether decision 358 holds for a delayed check whose matched type
 is a variable that was linked later: `for_saving` copies it, but no program was tried. (3) The cost of a match on a user's `Unknown`, which becomes one with GADTs.
 
-**A fault of today's checker, seen on the way, not repaired here.** Somewhere between 334 and 400 arms, each with an existential of its own, stop the compiler: `types/ctype.rs`, "lower_args failed to lower an argument type". OCaml accepts 1,001. The cause is taken to be the 1,000 stamps
-between the scope and the bodies: three stamps an arm pass it, and an existential then looks younger than the level it is used at. The new checker has no such distance (358).
+**A fault of today's checker, seen on the way, not repaired here:** V-1 of CHECKER_DEPARTURES.md. The new checker has no such distance (358).

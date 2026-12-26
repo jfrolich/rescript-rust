@@ -20,7 +20,7 @@ tests/tests Exception 45
 tests/tests Expression 170
 tests/tests ExtensibleType 5
 tests/tests FunctorApplication 1
-tests/tests GadtConstructor 15
+tests/tests GadtMatch 15
 tests/tests Include 40
 tests/tests InlineRecord 16
 tests/tests Interface 32

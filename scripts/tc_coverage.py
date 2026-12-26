@@ -69,7 +69,7 @@ REASONS = [
     "WarningAttribute",
     "CalleeRule",
     "Interface",
-    "GadtConstructor",
+    "GadtMatch",
     "PrivateRow",
     "ExtensibleType",
     "Unboxed",

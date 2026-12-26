@@ -62,7 +62,7 @@ impl File {
 
 /// What a compile under `both` says of a unit.
 #[derive(Debug)]
-enum Says {
+pub(super) enum Says {
     /// Both accept it: today's warnings.
     Accepted(String),
     /// Both refuse it: today's error.
@@ -72,7 +72,7 @@ enum Says {
     Declined(Declined),
 }
 
-fn compiled(registry: &ModuleRegistry, text: &str) -> Says {
+pub(super) fn compiled(registry: &ModuleRegistry, text: &str) -> Says {
     let options = CompilerOptions {
         checker: CheckerChoice::Both,
         check_only: true,
