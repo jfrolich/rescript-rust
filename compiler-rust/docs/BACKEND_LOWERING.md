@@ -1332,7 +1332,8 @@ no visible entry (row K10). This is OCaml's `jmp_table`
    ordered **innermost first**. "Contains no exit" is the node flag `HAS_EXIT`
    (section 7): when it is clear the answer is immediate; when it is set the
    handler is walked for the labels, pruned by the flag. A collected catch is
-   marked in its table entry, so the test of a label is one read.
+   marked, so the test of a label is one read. Copies of a catch have one label
+   in Lambda and OCaml tests by it, so the mark is on the first of them.
 2. **Cheap form.** If `cx.cont` is `Effect(Return(Named { in_catch: false,
    .. }))`, the table has one handler, and the handler has no `HAS_EXIT`:
    - push `{label, bindings, order: -1}`;
