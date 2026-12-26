@@ -2246,6 +2246,44 @@ fn make_typed_spread_label(
     }
 }
 
+/// The labels of a record with each `...t` replaced by the fields of `t`, or `None` when
+/// one of them is no record (`expand_labels_with_type_spreads`,
+/// compiler/ml/record_type_spread.ml). `declared` and `typed` are the same labels.
+/// Cost: O(labels and the fields of the records), and for each field its type and a search
+/// for its place.
+fn expand_spread_labels(
+    ta: &mut TypedArena,
+    arena: &ParseArena,
+    ctx: &crate::types::context::TypeContext,
+    env: &Env,
+    declared: &[crate::types::LabelDeclaration],
+    typed: &[TypedLabelDeclaration],
+) -> Option<(
+    Vec<crate::types::LabelDeclaration>,
+    Vec<TypedLabelDeclaration>,
+)> {
+    let mut expanded = (Vec::new(), Vec::new());
+    let mut resolved = true;
+    for (label, typed_label) in declared.iter().zip(typed) {
+        if label.ld_id.name() != "..." {
+            expanded.0.push(label.clone());
+            expanded.1.push(typed_label.clone());
+            continue;
+        }
+        match expand_record_spread_label(ctx, env, label, &mut HashSet::new()) {
+            Some(fields) => {
+                for field in fields {
+                    let typed = make_typed_spread_label(ta, arena, ctx, typed_label, &field);
+                    expanded.1.push(typed);
+                    expanded.0.push(field);
+                }
+            }
+            None => resolved = false,
+        }
+    }
+    resolved.then_some(expanded)
+}
+
 // ============================================================================
 // Module Type Checking Results
 // ============================================================================
@@ -13169,6 +13207,139 @@ fn extension_item_env<'c>(
     }
 }
 
+/// What `transl_extension_record` gives: the arguments in the typed tree, those of the
+/// type, the types a use passes, and the declaration of the inline record.
+type ExtensionArguments = (
+    crate::types::typedtree::ConstructorArgument,
+    crate::types::ConstructorArguments,
+    Vec<TypeExprRef>,
+    Option<Box<crate::types::TypeDeclaration>>,
+);
+
+/// `Typedecl.transl_constructor_arguments` for the inline record of the exception or
+/// extension constructor `id` (compiler/ml/typedecl.ml:239-278). `closed`: a variable that
+/// is no parameter is refused. Cost: O(the types of the labels), with a spread that of
+/// `expand_spread_labels`.
+fn transl_extension_record<'a>(
+    tctx: &mut TypeCheckContext<'a>,
+    env: &Env,
+    arena: &'a ParseArena,
+    id: Ident,
+    labels: &[crate::parser::ast::LabelDeclaration],
+    closed: bool,
+) -> TypeModResult<ExtensionArguments> {
+    let ctx = tctx.type_ctx;
+    check_duplicate_label_declarations(arena, labels, None)?;
+    let mut typed_labels = Vec::with_capacity(labels.len());
+    let mut decl_labels = Vec::with_capacity(labels.len());
+    for label in labels {
+        check_extra_as_attribute(arena, label)?;
+        let (typed_ct, ty_ref) = transl_label_type(tctx, env, arena, label, closed)?;
+        let (poly_typed_ct, poly_ty_ref) =
+            force_poly_typed_core_type(&mut tctx.typed, ctx, typed_ct, ty_ref);
+        let internal_ty_ref = match &*ctx.get_desc(poly_ty_ref) {
+            TypeDesc::Tpoly { body, vars } if vars.is_empty() => *body,
+            _ => poly_ty_ref,
+        };
+        let label_id = ctx.create_ast_ident(arena, label.pld_name.txt);
+        let runtime_name = crate::types::record_runtime::parsetree_runtime_name(label, arena);
+        typed_labels.push(TypedLabelDeclaration {
+            ld_id: label_id,
+            ld_name: Located {
+                txt: arena.get_string(label.pld_name.txt).to_string(),
+                loc: label.pld_name.loc,
+            },
+            ld_runtime_name: runtime_name.clone(),
+            ld_mutable: label.pld_mutable,
+            ld_optional: label.pld_optional,
+            ld_type: tctx.typed.push_core_type(poly_typed_ct),
+            ld_loc: label.pld_loc,
+            ld_attributes: label.pld_attributes.clone(),
+            ld_types_attributes: None,
+        });
+        decl_labels.push(crate::types::LabelDeclaration {
+            ld_id: label_id,
+            ld_runtime_name: runtime_name,
+            ld_mutable: match label.pld_mutable {
+                crate::parser::ast::MutableFlag::Immutable => crate::types::MutableFlag::Immutable,
+                crate::parser::ast::MutableFlag::Mutable => crate::types::MutableFlag::Mutable,
+            },
+            ld_optional: label.pld_optional,
+            ld_type: internal_ty_ref,
+            ld_loc: tctx.intern_ast_loc(arena, label.pld_loc),
+            ld_attributes: parser_attrs_to_decl_attrs(arena, ctx, &label.pld_attributes),
+        });
+    }
+    if decl_labels.iter().any(|label| label.ld_id.name() == "...") {
+        let ta = &mut tctx.typed;
+        match expand_spread_labels(ta, arena, ctx, env, &decl_labels, &typed_labels) {
+            Some(expanded) => (decl_labels, typed_labels) = expanded,
+            None => {
+                reject_object_spread_with_record_field(arena, labels)?;
+                // Spreads alone are an object.
+                let inherited = labels.iter();
+                let inherited = inherited
+                    .map(|label| crate::parser::ast::ObjectField::Oinherit(label.pld_type));
+                let object = crate::parser::ast::CoreType {
+                    ptyp_desc: crate::parser::ast::CoreTypeDesc::Ptyp_object(Box::new((
+                        inherited.collect(),
+                        crate::parser::ast::ClosedFlag::Closed,
+                    ))),
+                    ptyp_loc: arena.get_core_type(labels[0].pld_type).ptyp_loc,
+                    ptyp_attributes: Attributes::new(),
+                };
+                let (typed, ty) = transl_decl_arg_type(tctx, env, &object, closed)?;
+                return Ok((
+                    crate::types::typedtree::ConstructorArgument::Cstr_tuple(
+                        tctx.typed.push_core_types(vec![typed]),
+                    ),
+                    crate::types::ConstructorArguments::CstrTuple(vec![ty]),
+                    vec![ty],
+                    None,
+                ));
+            }
+        }
+    }
+    let record = crate::types::TypeDeclaration {
+        type_params: vec![],
+        type_arity: 0,
+        type_kind: crate::types::TypeKind::TypeRecord(
+            crate::types::decl::SharedVec::from(decl_labels.clone()),
+            crate::types::RecordRepresentation::RecordExtension,
+        ),
+        type_private: crate::types::PrivateFlag::Public,
+        type_manifest: None,
+        type_variance: vec![],
+        type_newtype_level: None,
+        type_loc: crate::types::DeclLoc::none(),
+        type_attributes: vec![],
+        type_immediate: false,
+        type_representation: crate::types::TypeRepresentation::Boxed,
+        type_shape: crate::types::ValueShape::Unstated,
+        type_inlined_types: vec![],
+        type_path: None,
+    };
+    let typed_labels =
+        typed_labels
+            .into_iter()
+            .map(|label| crate::types::typedtree::LabelDeclaration {
+                ld_id: label.ld_id,
+                ld_name: label.ld_name,
+                ld_runtime_name: label.ld_runtime_name,
+                ld_mutable: label.ld_mutable,
+                ld_optional: label.ld_optional,
+                ld_type: label.ld_type,
+                ld_loc: label.ld_loc,
+                ld_attributes: label.ld_attributes,
+            });
+    Ok((
+        crate::types::typedtree::ConstructorArgument::Cstr_record(typed_labels.collect()),
+        crate::types::ConstructorArguments::CstrRecord(decl_labels),
+        vec![ctx.new_generic_constr(Path::pident(id), vec![])],
+        Some(Box::new(record)),
+    ))
+}
+
 /// `Typedecl.transl_exception` (compiler/ml/typedecl.ml:1895-1911): an
 /// exception declaration or rebind, both for a structure item
 /// (compiler/ml/typemod.ml `Pstr_exception`) and for a local
@@ -13222,86 +13393,7 @@ pub(crate) fn transl_exception<'a>(
                     )
                 }
                 crate::parser::ast::ConstructorArguments::Pcstr_record(labels) => {
-                    check_duplicate_label_declarations(arena, labels, None)?;
-                    let mut typed_labels = Vec::new();
-                    let mut decl_labels = Vec::new();
-                    for label in labels {
-                        check_extra_as_attribute(arena, label)?;
-                        let label_name = arena.get_string(label.pld_name.txt).to_string();
-                        let (typed_ct, ty_ref) =
-                            transl_label_type(tctx, env, arena, label, ret.is_none())?;
-                        let (poly_typed_ct, poly_ty_ref) =
-                            force_poly_typed_core_type(&mut tctx.typed, ctx, typed_ct, ty_ref);
-                        let internal_ty_ref = match &*ctx.get_desc(poly_ty_ref) {
-                            crate::types::type_expr::TypeDesc::Tpoly { body, vars }
-                                if vars.is_empty() =>
-                            {
-                                *body
-                            }
-                            _ => poly_ty_ref,
-                        };
-                        let label_id = ctx.create_ast_ident(arena, label.pld_name.txt);
-                        typed_labels.push(crate::types::typedtree::LabelDeclaration {
-                            ld_id: label_id,
-                            ld_name: crate::parse_arena::Located {
-                                txt: label_name.clone(),
-                                loc: label.pld_name.loc,
-                            },
-                            ld_runtime_name: crate::types::record_runtime::parsetree_runtime_name(
-                                label, arena,
-                            ),
-                            ld_mutable: label.pld_mutable,
-                            ld_optional: label.pld_optional,
-                            ld_type: tctx.typed.push_core_type(poly_typed_ct),
-                            ld_loc: label.pld_loc,
-                            ld_attributes: label.pld_attributes.clone(),
-                        });
-                        decl_labels.push(crate::types::LabelDeclaration {
-                            ld_id: label_id,
-                            ld_runtime_name: crate::types::record_runtime::parsetree_runtime_name(
-                                label, arena,
-                            ),
-                            ld_mutable: match label.pld_mutable {
-                                crate::parser::ast::MutableFlag::Immutable => {
-                                    crate::types::MutableFlag::Immutable
-                                }
-                                crate::parser::ast::MutableFlag::Mutable => {
-                                    crate::types::MutableFlag::Mutable
-                                }
-                            },
-                            ld_optional: label.pld_optional,
-                            ld_type: internal_ty_ref,
-                            ld_loc: tctx.intern_ast_loc(arena, label.pld_loc),
-                            ld_attributes: vec![],
-                        });
-                    }
-                    let inline_path = Path::pident(id);
-                    let inline_ty = ctx.new_generic_constr(inline_path, vec![]);
-                    let inline_decl = crate::types::TypeDeclaration {
-                        type_params: vec![],
-                        type_arity: 0,
-                        type_kind: crate::types::TypeKind::TypeRecord(
-                            crate::types::decl::SharedVec::from(decl_labels.clone()),
-                            crate::types::RecordRepresentation::RecordExtension,
-                        ),
-                        type_private: crate::types::PrivateFlag::Public,
-                        type_manifest: None,
-                        type_variance: vec![],
-                        type_newtype_level: None,
-                        type_loc: crate::types::DeclLoc::none(),
-                        type_attributes: vec![],
-                        type_immediate: false,
-                        type_representation: crate::types::TypeRepresentation::Boxed,
-                        type_shape: crate::types::ValueShape::Unstated,
-                        type_inlined_types: vec![],
-                        type_path: None,
-                    };
-                    (
-                        crate::types::typedtree::ConstructorArgument::Cstr_record(typed_labels),
-                        crate::types::ConstructorArguments::CstrRecord(decl_labels),
-                        vec![inline_ty],
-                        Some(Box::new(inline_decl)),
-                    )
+                    transl_extension_record(tctx, env, arena, id, labels, ret.is_none())?
                 }
             };
             let (typed_ret, ext_ret_ty) = match ret {
@@ -13632,88 +13724,7 @@ fn transl_type_extension<'a>(
                         )
                     }
                     crate::parser::ast::ConstructorArguments::Pcstr_record(labels) => {
-                        check_duplicate_label_declarations(arena, labels, None)?;
-                        let mut typed_labels = Vec::new();
-                        let mut decl_labels = Vec::new();
-                        for label in labels {
-                            check_extra_as_attribute(arena, label)?;
-                            let label_name = arena.get_string(label.pld_name.txt).to_string();
-                            let (typed_ct, ty_ref) =
-                                transl_label_type(tctx, env, arena, label, ret.is_none())?;
-                            let (poly_typed_ct, poly_ty_ref) =
-                                force_poly_typed_core_type(&mut tctx.typed, ctx, typed_ct, ty_ref);
-                            let internal_ty_ref = match &*ctx.get_desc(poly_ty_ref) {
-                                crate::types::type_expr::TypeDesc::Tpoly { body, vars }
-                                    if vars.is_empty() =>
-                                {
-                                    *body
-                                }
-                                _ => poly_ty_ref,
-                            };
-                            let label_id = ctx.create_ast_ident(arena, label.pld_name.txt);
-                            typed_labels.push(crate::types::typedtree::LabelDeclaration {
-                                ld_id: label_id,
-                                ld_name: crate::parse_arena::Located {
-                                    txt: label_name.clone(),
-                                    loc: label.pld_name.loc,
-                                },
-                                ld_runtime_name:
-                                    crate::types::record_runtime::parsetree_runtime_name(
-                                        label, arena,
-                                    ),
-                                ld_mutable: label.pld_mutable,
-                                ld_optional: label.pld_optional,
-                                ld_type: tctx.typed.push_core_type(poly_typed_ct),
-                                ld_loc: label.pld_loc,
-                                ld_attributes: label.pld_attributes.clone(),
-                            });
-                            decl_labels.push(crate::types::LabelDeclaration {
-                                ld_id: label_id,
-                                ld_runtime_name:
-                                    crate::types::record_runtime::parsetree_runtime_name(
-                                        label, arena,
-                                    ),
-                                ld_mutable: match label.pld_mutable {
-                                    crate::parser::ast::MutableFlag::Immutable => {
-                                        crate::types::MutableFlag::Immutable
-                                    }
-                                    crate::parser::ast::MutableFlag::Mutable => {
-                                        crate::types::MutableFlag::Mutable
-                                    }
-                                },
-                                ld_optional: label.pld_optional,
-                                ld_type: internal_ty_ref,
-                                ld_loc: tctx.intern_ast_loc(arena, label.pld_loc),
-                                ld_attributes: vec![],
-                            });
-                        }
-                        let inline_path = Path::pident(id);
-                        let inline_ty = ctx.new_generic_constr(inline_path, vec![]);
-                        let inline_decl = crate::types::TypeDeclaration {
-                            type_params: vec![],
-                            type_arity: 0,
-                            type_kind: crate::types::TypeKind::TypeRecord(
-                                crate::types::decl::SharedVec::from(decl_labels.clone()),
-                                crate::types::RecordRepresentation::RecordExtension,
-                            ),
-                            type_private: crate::types::PrivateFlag::Public,
-                            type_manifest: None,
-                            type_variance: vec![],
-                            type_newtype_level: None,
-                            type_loc: crate::types::DeclLoc::none(),
-                            type_attributes: vec![],
-                            type_immediate: false,
-                            type_representation: crate::types::TypeRepresentation::Boxed,
-                            type_shape: crate::types::ValueShape::Unstated,
-                            type_inlined_types: vec![],
-                            type_path: None,
-                        };
-                        (
-                            crate::types::typedtree::ConstructorArgument::Cstr_record(typed_labels),
-                            crate::types::ConstructorArguments::CstrRecord(decl_labels),
-                            vec![inline_ty],
-                            Some(Box::new(inline_decl)),
-                        )
+                        transl_extension_record(tctx, env, arena, id, labels, ret.is_none())?
                     }
                 };
                 let (typed_ret, ext_ret_ty) = match ret {
@@ -14790,57 +14801,23 @@ fn type_structure_item<'a>(
                                         .iter()
                                         .any(|label| label.ld_id.name() == "...");
                                     if has_spread {
-                                        let mut expanded_internal_labels = Vec::new();
-                                        let mut expanded_typed_labels = Vec::new();
-                                        let mut all_spreads_resolved = true;
-
-                                        for (internal_label, typed_label) in
-                                            internal_labels.iter().zip(typed_labels.iter())
+                                        let expanded = expand_spread_labels(
+                                            &mut tctx.typed,
+                                            arena,
+                                            ctx,
+                                            &temp_env,
+                                            &internal_labels,
+                                            &typed_labels,
+                                        );
+                                        if let Some((expanded_internal, expanded_typed)) = expanded
                                         {
-                                            if internal_label.ld_id.name() != "..." {
-                                                expanded_internal_labels
-                                                    .push(internal_label.clone());
-                                                expanded_typed_labels.push(typed_label.clone());
-                                                continue;
-                                            }
-
-                                            let mut visited = HashSet::new();
-                                            if let Some(resolved_fields) =
-                                                expand_record_spread_label(
-                                                    ctx,
-                                                    &temp_env,
-                                                    internal_label,
-                                                    &mut visited,
-                                                )
-                                            {
-                                                for resolved_field in resolved_fields {
-                                                    expanded_typed_labels.push(
-                                                        make_typed_spread_label(
-                                                            &mut tctx.typed,
-                                                            arena,
-                                                            ctx,
-                                                            typed_label,
-                                                            &resolved_field,
-                                                        ),
-                                                    );
-                                                    expanded_internal_labels.push(resolved_field);
-                                                }
-                                            } else {
-                                                all_spreads_resolved = false;
-                                                expanded_internal_labels
-                                                    .push(internal_label.clone());
-                                                expanded_typed_labels.push(typed_label.clone());
-                                            }
-                                        }
-
-                                        if all_spreads_resolved {
                                             (
                                                 vec![],
                                                 crate::types::ConstructorArguments::CstrRecord(
-                                                    expanded_internal_labels,
+                                                    expanded_internal,
                                                 ),
                                                 TypedConstructorArguments::Cstr_record(
-                                                    expanded_typed_labels,
+                                                    expanded_typed,
                                                 ),
                                             )
                                         } else if labels.len() == 1
@@ -15180,41 +15157,15 @@ fn type_structure_item<'a>(
                             .any(|label| label.ld_id.name() == "...");
                         let (internal_labels, typed_tree_labels, spread_only_object_manifest) =
                             if has_spread {
-                                let mut expanded_internal = Vec::new();
-                                let mut expanded_typed = Vec::new();
-                                let mut all_spreads_resolved = true;
-                                for (internal_label, typed_label) in
-                                    internal_labels.iter().zip(typed_tree_labels.iter())
-                                {
-                                    if internal_label.ld_id.name() != "..." {
-                                        expanded_internal.push(internal_label.clone());
-                                        expanded_typed.push(typed_label.clone());
-                                        continue;
-                                    }
-                                    let mut visited = HashSet::new();
-                                    if let Some(resolved_fields) = expand_record_spread_label(
-                                        ctx,
-                                        &temp_env,
-                                        internal_label,
-                                        &mut visited,
-                                    ) {
-                                        for resolved_field in resolved_fields {
-                                            expanded_typed.push(make_typed_spread_label(
-                                                &mut tctx.typed,
-                                                arena,
-                                                ctx,
-                                                typed_label,
-                                                &resolved_field,
-                                            ));
-                                            expanded_internal.push(resolved_field);
-                                        }
-                                    } else {
-                                        all_spreads_resolved = false;
-                                        expanded_internal.push(internal_label.clone());
-                                        expanded_typed.push(typed_label.clone());
-                                    }
-                                }
-                                if all_spreads_resolved {
+                                let expanded = expand_spread_labels(
+                                    &mut tctx.typed,
+                                    arena,
+                                    ctx,
+                                    &temp_env,
+                                    &internal_labels,
+                                    &typed_tree_labels,
+                                );
+                                if let Some((expanded_internal, expanded_typed)) = expanded {
                                     (expanded_internal, expanded_typed, None)
                                 } else {
                                     let only_spreads = labels
@@ -15244,10 +15195,10 @@ fn type_structure_item<'a>(
                                             ptyp_loc: decl.ptype_loc,
                                             ptyp_attributes: Attributes::new(),
                                         };
-                                        (expanded_internal, expanded_typed, Some(object_manifest))
+                                        (internal_labels, typed_tree_labels, Some(object_manifest))
                                     } else {
                                         reject_object_spread_with_record_field(arena, labels)?;
-                                        (expanded_internal, expanded_typed, None)
+                                        (internal_labels, typed_tree_labels, None)
                                     }
                                 }
                             } else {
@@ -16960,46 +16911,17 @@ fn transl_sig_type_declarations_with_ids_and_originals<'a>(
                         .iter()
                         .any(|label| label.ld_id.name() == "...");
                     if has_spread {
-                        let mut expanded_internal_labels = Vec::new();
-                        let mut expanded_typed_labels = Vec::new();
-                        let mut all_spreads_resolved = true;
-
-                        for (internal_label, typed_label) in
-                            internal_labels.iter().zip(typed_tree_labels.iter())
-                        {
-                            if internal_label.ld_id.name() != "..." {
-                                expanded_internal_labels.push(internal_label.clone());
-                                expanded_typed_labels.push(typed_label.clone());
-                                continue;
-                            }
-
-                            let mut visited = HashSet::new();
-                            if let Some(resolved_fields) = expand_record_spread_label(
-                                ctx,
-                                &temp_env,
-                                internal_label,
-                                &mut visited,
-                            ) {
-                                for resolved_field in resolved_fields {
-                                    expanded_typed_labels.push(make_typed_spread_label(
-                                        &mut tctx.typed,
-                                        arena,
-                                        ctx,
-                                        typed_label,
-                                        &resolved_field,
-                                    ));
-                                    expanded_internal_labels.push(resolved_field);
-                                }
-                            } else {
-                                all_spreads_resolved = false;
-                                expanded_internal_labels.push(internal_label.clone());
-                                expanded_typed_labels.push(typed_label.clone());
-                            }
-                        }
-
-                        if all_spreads_resolved {
-                            internal_labels = expanded_internal_labels;
-                            typed_tree_labels = expanded_typed_labels;
+                        let expanded = expand_spread_labels(
+                            &mut tctx.typed,
+                            arena,
+                            ctx,
+                            &temp_env,
+                            &internal_labels,
+                            &typed_tree_labels,
+                        );
+                        if let Some((expanded_internal, expanded_typed)) = expanded {
+                            internal_labels = expanded_internal;
+                            typed_tree_labels = expanded_typed;
                         } else {
                             reject_object_spread_with_record_field(arena, labels)?;
                         }
