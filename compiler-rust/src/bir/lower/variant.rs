@@ -25,16 +25,24 @@ pub(super) struct Metadata {
     switches: Vec<Option<Imported>>,
     numbers: Vec<[Option<crate::bir::ConstId>; 2]>,
 }
-/// Import immutable spelling/number descriptors into unit pools, never plans.
-/// Cost: Expected O(H + K + B + U): scans H switch headers and K keys, normalizes/interns B
+#[cfg(test)]
+impl Metadata {
+    /// How many switch headers have a row.
+    pub(super) fn rows(&self) -> usize {
+        self.switches.len()
+    }
+}
+/// Import immutable spelling/number descriptors into unit pools, never plans:
+/// a row for each switch header `metadata` has none for. Called for the unit, and
+/// again after the body of another module's function was imported into it.
+/// Cost: Expected O(H + K + B + U): scans H new switch headers and K keys, normalizes/interns B
 /// literal/name bytes, initializes U new dense numeric rows, and appends one converted key
 /// per named case. Hash collision comparisons add their byte cost.
-pub(super) fn prepare(arena: &mut Bir) -> Metadata {
+pub(super) fn import_switches(arena: &mut Bir, metadata: &mut Metadata) {
     let switches = std::mem::take(&mut arena.pools.switches);
     let mut keys = std::mem::take(&mut arena.pools.switch_keys);
-    let mut metadata = Metadata::default();
     let mut bigint = String::new();
-    for h in &switches {
+    for h in &switches[metadata.switches.len()..] {
         let SwitchDispatch::Variant(facts) = &h.dispatch else { metadata.switches.push(None); continue };
         let view = SwitchHeader { keys: &keys[h.keys.start as usize..(h.keys.start + h.keys.len) as usize],
             clauses: &[], constants: h.constants, consts_full: h.consts_full, blocks_full: h.blocks_full,
@@ -80,7 +88,6 @@ pub(super) fn prepare(arena: &mut Bir) -> Metadata {
     }
     arena.pools.switches = switches;
     arena.pools.switch_keys = keys;
-    metadata
 }
 
 #[derive(Default)]

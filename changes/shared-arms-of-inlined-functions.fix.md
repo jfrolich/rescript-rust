@@ -1,0 +1,1 @@
+- A function marked `@inline` whose cases share an arm can be called several times in one module: each call now runs its own copy of the arm. Before, a call could run the arm of another call and return its value, or throw a `ReferenceError`. The OCaml compiler has the same fault, or stops.
