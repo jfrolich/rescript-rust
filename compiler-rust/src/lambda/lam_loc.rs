@@ -176,6 +176,29 @@ impl LamLocTable {
         self.file_names.get(&idx).map(String::as_str)
     }
 
+    /// The files other than `own` that stored locations are in, each once, in the
+    /// order they were stored: other units' externals and functions inlined from
+    /// them. Cost: O(rows), and O(such files) for each row in one of them.
+    pub fn other_files(&self, own: Option<&str>) -> Vec<String> {
+        let mut seen: Vec<StrIdx> = Vec::new();
+        let mut files: Vec<String> = Vec::new();
+        for row in &self.rows {
+            let file = row.loc_start.file_name;
+            if row.loc_ghost || seen.contains(&file) {
+                continue;
+            }
+            seen.push(file);
+            if let Some(name) = self.file_name(file)
+                && !matches!(name, "" | "_none_")
+                && Some(name) != own
+                && !files.iter().any(|known| known == name)
+            {
+                files.push(name.to_string());
+            }
+        }
+        files
+    }
+
     fn import_file(&mut self, src: &LamLocTable, idx: StrIdx) -> StrIdx {
         if idx == StrIdx::default() {
             return idx;
