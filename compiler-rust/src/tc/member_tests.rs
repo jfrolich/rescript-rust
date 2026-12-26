@@ -354,16 +354,18 @@ fn members_of_one_name_in_another_unit() {
 
 /// Exceptions of another unit: found by a path and through an open, past a variant's
 /// constructor of the name when `exn` is expected, one by each path it has. One with
-/// an inline record declines only when it is used. The verdicts are OCaml's. Wrong
-/// bodies: the latest constructor of the name whatever its type, and a row filled
-/// when its name is resolved.
+/// an inline record or a stated result declines only when it is used. The verdicts are
+/// OCaml's. Wrong bodies: the latest constructor of the name whatever its type, a row
+/// filled when its name is resolved, and a stated result that is not looked at: OCaml
+/// refuses the first use of `G`, whose `n` is an existential.
 #[test]
 fn exceptions_of_another_unit() {
     let library = Library::new(&[
         (
             "Two",
             "type t = {x: int}\nexception E(t)\nexception R({y: int})\nexception F = E\n\
-             exception Pair(int, string)\ntype v = E(string) | N\nexception S(string)",
+             exception Pair(int, string)\ntype v = E(string) | N\nexception S(string)\n\
+             exception G('a): exn",
         ),
         ("Again", "module T = Two"),
     ]);
@@ -413,11 +415,14 @@ fn exceptions_of_another_unit() {
             assert_eq!(both.new_answer(&text, &opens, ways), today, "{text}");
         }
     }
-    for text in [
-        "let v = R({y: 1})",
-        "let v = x => switch x { | R(_) => 1 | _ => 2 }",
+    for (text, reason) in [
+        ("let v = R({y: 1})", "InlineRecord"),
+        ("let v = x => switch x { | R(_) => 1 | _ => 2 }", "InlineRecord"),
+        ("let v = x => switch x { | G(n) => n | _ => 2 }", "GadtMatch"),
+        ("exception H = G\nlet v = 1", "GadtMatch"),
+        ("exception H('a): exn\nlet v = 1", "GadtMatch"),
     ] {
-        let declined = Answer::Declined("InlineRecord".to_string());
+        let declined = Answer::Declined(reason.to_string());
         assert_eq!(
             both.new_answer(text, &opens, Ways::default()),
             declined,
