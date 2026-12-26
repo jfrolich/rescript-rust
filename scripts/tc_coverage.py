@@ -79,8 +79,6 @@ REASONS = [
     "GadtMatch",
     "PrivateRow",
     "ExtensibleType",
-    "Unboxed",
-    "VariantRuntime",
     "InlineRecord",
     "RecordSpread",
     "VariantSpread",
@@ -97,8 +95,6 @@ REASONS = [
     "MissingType",
     "ModulePath",
     "ExpansionLimit",
-    "RecordAttribute",
-    "RuntimeAnnotation",
 ]
 
 

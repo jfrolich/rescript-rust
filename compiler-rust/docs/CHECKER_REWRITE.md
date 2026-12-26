@@ -11969,8 +11969,6 @@ the two judges finds a reason, and in what order, is in 10.19.
 | `GadtConstructor` | `type t = A: t` (`pcd_res`) | R6c |
 | `PrivateRow` | `type t = private [> #a]`, `private {..}` (`is_fixed_type`) | R6b |
 | `ExtensibleType` | `type t = ..`, `type t += A` | R6e |
-| `Unboxed` | `@unboxed` on a declaration or a constructor | R6e |
-| `VariantRuntime` | `@tag` on a variant, `@as` or `@tag` on a constructor | R6e |
 | `InlineRecord` | `A({x: int})`, an inline record definition (`ptype_origin`) | R6e |
 | `RecordSpread` | `{...a, x: int}` in a record type | R6e |
 | `VariantSpread` | `A | ...b` in a variant type | R6e |
@@ -11988,8 +11986,6 @@ the two judges finds a reason, and in what order, is in 10.19.
 | `ModulePath` | a published alias with more than 16 components waiting (`Scopes::module_shape`) | stays |
 | `ExpansionLimit` | expansions of a group's types that need more than 1 << 18 steps, or parameters with more than 1 << 14 parts (10.21, decision 74) | stays |
 | `AliasedLocalType` | a type of this unit through an alias of a module of this unit | R6d |
-| `RecordAttribute` | `@as("name")` on a field | R6e |
-| `RuntimeAnnotation` | `@notUndefined`, `@instanceOf`, `@typeOf`, `@module` or `@scope` on a type | R6e |
 | `DerivedItem` | a derived item (3.9) | R6g |
 
 ### 10.6 The oracles
@@ -14255,7 +14251,7 @@ call. The numbers follow 10.17's.
     | Found by | Reasons | Why there |
     |---|---|---|
     | scan, by the kind of the item | `Expression`, `Module`, `RecursiveModule`, `ModuleType`, `Open`, `Include`, `Exception`, `ExtensionItem`, `DerivedItem`, `WarningAttribute` | the tree says it |
-    | scan, in a declaration | `RecordAttribute`, `RuntimeAnnotation`, `WarningAttribute`, `Unboxed`, `VariantRuntime`, `Arity`, `Reexport`, `PrivateRow`, `PrivateType`, `ExtensibleType` (`type t += A` is an item), `RecordSpread`, `VariantSpread`, `InlineRecord`, `GadtConstructor` | the declaration's own fields say it |
+    | scan, in a declaration | `WarningAttribute`, `Arity`, `Reexport`, `PrivateRow`, `PrivateType`, `ExtensibleType` (`type t += A` is an item), `RecordSpread`, `VariantSpread`, `InlineRecord`, `GadtConstructor` | the declaration's own fields say it |
     | scan, last | `Interface` | a fact of the unit |
     | walk, in an annotation | `ObjectType`, `PolyVariantType`, `PolyType`, `PackageType`, `ExtensionType`, `WarningAttribute` | the scan would walk every annotation a second time |
     | walk, by a name | `AbstractModule`, `FunctorApplication`, `ModulePath`, `AliasedLocalType`, `MissingType` | what a path names is known when it is looked up |
@@ -14344,10 +14340,10 @@ call. The numbers follow 10.17's.
     |---|---|---|---|
     | `warning`, `warnerror`, `ppwarning` | a declaration, a member, an annotation (`warning_scope`, builtin_attributes.ml:141-170) | `WarningAttribute` | R5b |
     | `deprecated` | a type, at each use (`check_deprecated`, typetexp.ml:105) | none, a warning at the use | R5b-5 |
-    | `unboxed` | a type and a constructor (typedecl.ml:62, 496) | `Unboxed` | R6e |
-    | `tag` | a variant and a constructor (typedecl.ml:515, 1638) | `VariantRuntime` | R6e |
-    | `as` | a constructor; a field when it names it (record_runtime.ml:57) | `VariantRuntime`; `RecordAttribute` | R6e |
-    | `notUndefined`, `instanceOf`, `typeOf`, `module`, `scope` | a type (`check_runtime_annotation`, typedecl.ml:415) | `RuntimeAnnotation` | R6e |
+    | `unboxed` | a type and a constructor (typedecl.ml:62, 496) | none (`Decls::represented`) | R6e |
+    | `tag` | a variant and a constructor (typedecl.ml:515, 1638) | none (`Decls::represented`) | R6e |
+    | `as` | a constructor; a field when it names it (record_runtime.ml:57) | none (`Decls::represented`; on a field `Decls::renamed`) | R6e |
+    | `notUndefined`, `instanceOf`, `typeOf`, `module`, `scope` | a type (`check_runtime_annotation`, typedecl.ml:415) | none: `decl_runtime.rs` | R6e |
     | `immediate` | a type, by its name only (builtin_attributes.ml:178) | built | - |
     | every other, and these elsewhere | nowhere | carried along: publication takes them from the parse tree | R5a-9 |
 
@@ -15291,7 +15287,7 @@ start on it and touch `walk/mod.rs` only at their own arms.
 | structures, opens, the speed of a real unit | 10.19 | R5b-5; R5b-1 |
 | what a use asks of a value's path or primitive: the unified operators, `%raise`, `%component_identity`, `%ignore` | typecore.ml:2018-2025, 2493, 4366 | R5b-3: a byte beside the scheme, passed on in `Typed::flags` by braces, an annotation, a coercion and a local open |
 | `%makeref` with one parameter in `Rec_check` | rec_check.ml:156-162 | built |
-| what `Rec_check` makes of each construct (`Walker::check_uses`, `is_dynamic`): a construct without an arm declines in a body of `let rec` | rec_check.ml:170-376 | the slice that builds the construct. An `@unboxed` record or constructor is its argument, not a block around it |
+| what `Rec_check` makes of each construct (`Walker::check_uses`, `is_dynamic`): a construct without an arm declines in a body of `let rec` | rec_check.ml:170-376 | the slice that builds the construct. An `@unboxed` record or the only constructor of an `@unboxed` type is its argument, not a block around it: built (R6e, 10.25) |
 | a pattern that can fail in a `let` at the top of a unit is an error, a warning anywhere else | translmod.ml:534 | nothing for the checker: the lowering refuses it by the binding's `partial`, which R5c hands on |
 | `unsafe_async` | typecore.ml:2534, 2816 | R5b-6 |
 | `%identity` suppresses warning 20 | typecore.ml:2025, 4522 | listed; no program reaches it |
@@ -16694,7 +16690,11 @@ nodes by address where I read it; the JavaScript of step B is the test.
 ### 10.25 R6e as designed: externals, runtime representations, coercions of declared types
 
 Decisions are numbered from 180. Built: externals (180 to 184). No figure is measured. "Program" means
-that a program was put to the OCaml compiler; every other rule is from reading.
+that a program was put to the OCaml compiler; every other rule is from reading. Annotations on
+declarations are built too, with `@as` on a field, `@unboxed`, `@tag` and `@as` on a constructor (185 to
+191; a field's name is in `Decls::renamed`, a row for each `@as`). A record or a variant that says how its
+values are represented has a row in `Decls::represented`, an abstract type or an abbreviation one in
+`Decls::stated`; one flag says that there is a row, and the kind says which.
 
 **Externals.** Where the FFI is decided:
 
@@ -16739,8 +16739,9 @@ that a program was put to the OCaml compiler; every other rule is from reading.
      parameters; `Bad_unboxed_attribute` after the constraints; shapes after the duplicate check, against
      the environment BEFORE the group plus the group; layouts after the check of free variables; then
      the annotation against the manifest; then the constraints. A shape needs as many rounds as the
-     group has levels. In dependency order one visit a declaration is enough, which is what is built;
-     a cycle keeps OCaml's bound of 100 expansions.
+     group has levels. Built: a shape has no error, so the shapes are resolved together with the check
+     against the manifest, when no cycle is left, each after the one its manifest leads to. A walk
+     along the expansions ends after 100, as OCaml's does.
 
 **Representations.**
 
@@ -16748,9 +16749,17 @@ that a program was put to the OCaml compiler; every other rule is from reading.
      constructor with one payload, or one immutable field. A coercion asks for either
      (`runtime_configuration`), immediacy and an inline record for the first alone.
 189. **Immediacy of an unboxed type** is that of its content (1370), at most 100 types deep
-     (`get_unboxed_type_representation`), and unknown for one of the group that is still abstract.
+     (`get_unboxed_type_representation`). Built: the constructor of the content is found with the layouts,
+     when the group is closed, so no type of the group is abstract. A content that is a closed polymorphic
+     variant whose tags have no argument is immediate too (`Content::Constant`). The content is no abbreviation and not
+     unboxed, so its immediacy is known before that of any unboxed type.
 190. **A match reads the layout.** `Host::runtime` gives the constructor's literal and block kind from
-     the row or the segment; the decline of a foreign untagged variant goes.
+     the row or the segment; the decline of a foreign untagged variant goes. An `@as` integer is compared
+     as a number of 32 bits (program: `@as(3000000000)` is `-1294967296.`). `Rec_check` reads it too
+     (rec_check.ml:282-301): the argument of the only constructor of an `@unboxed` type, and the field of
+     an unboxed record, are the value itself, so a use there is not guarded. Program: with
+     `type rec t = {next: u} @unboxed and u = U(t)`, `let rec x = U(y) and y = {next: x}` is refused; with a
+     second constructor in `u` it is accepted.
 191. **`@as` on a field** is `LabelRow::runtime_name`. Whether a record is an array
      (`Record_runtime.is_array`) and whether two labels are one (`check_duplicated_labels`) are asked of
      that name. Program: `{@as("a") x: int, a: int}` is refused at `a`.
@@ -16965,9 +16974,9 @@ obligation.
 
 **Open.** Each has an owner and a program that shows it.
 
-- *A match on the real, untagged JSON type.* Every body of a general form has one, and the new checker declines it as
-  `VariantRuntime`: `@spice type t = {x: int}` with plans off. The generated units use a tagged JSON type instead. R6g, right
-  after R6e step 4: the 20,000 again, with new seeds and the library as it is.
+- *A match on the real, untagged JSON type.* Every body of a general form has one: `@spice type t = {x: int}` with plans
+  off. The new checker reads such a match since R6e step 4, but the generated units still use a tagged JSON type instead.
+  R6g: the 20,000 again, with new seeds and the library as it is.
 - *`@warning("-32")` on the bindings of the general form.* The new checker declines a `let` with one as
   `WarningAttribute`, so a unit with one item without a plan declines whole: `@spice type t<'a> = {v: 'a}`. The generated
   units have it taken off. R6g, after R5b-5 part 2.

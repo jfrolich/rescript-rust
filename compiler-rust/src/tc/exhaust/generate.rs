@@ -596,8 +596,8 @@ pub(super) fn unit(seed: u64, count: usize) -> String {
     out
 }
 
-/// The types of [`plain_unit`].
-const PLAIN_TYPES: &str = r#"type v = A | B(bool) | C(int, string) | D | E(bool, int)
+/// The types of [`plain_unit`], which can be those of the unit `PlainTypes`.
+pub(super) const PLAIN_TYPES: &str = r#"type v = A | B(bool) | C(int, string) | D | E(bool, int)
 type rec w = P(v) | Q | R(w2) and w2 = S | T(w)
 type rec many = M0 | M1 | M2 | M3 | M4(bool) | M5 | M6(many)
 type wide = {p: option<int>, q: int, s: bool, t: int}
@@ -605,13 +605,17 @@ type r = {a: bool, b: option<int>, c?: v, d?: option<bool>}
 type num = int
 type flag = bool
 type pair = (flag, v)
+@unboxed type u = | @as("a") Ua | @as(1) Uone | @as(null) Unull | Us(string) | Un(float)
+@unboxed type t = | @as(true) Yes | Ans(flag) | Text(string)
+@unboxed type n = | @as("b") Nb | Nest(u)
+@typeOf("boolean") type truth
+@unboxed type o = | @as(true) On | Truth(truth)
 let g = () => true
 let k = _ => true
 "#;
 
 /// The type without what the walk does not type yet: dicts, tags, and variants
-/// with a representation, a spread, an inline record or a type of their own a
-/// constructor.
+/// with a spread, an inline record or a type of their own a constructor.
 fn plain(ty: Type) -> Type {
     match ty {
         Type::Option(ty) => Type::Option(Box::new(plain(*ty))),
@@ -619,7 +623,9 @@ fn plain(ty: Type) -> Type {
         Type::Array(ty) | Type::Dict(ty) => Type::Array(Box::new(plain(*ty))),
         Type::Tuple(types) => Type::Tuple(types.into_iter().map(plain).collect()),
         Type::Tags(_) | Type::OpenTags => Type::Named("w"),
-        Type::Named("v" | "w" | "many" | "wide" | "r" | "num" | "flag" | "pair") => ty,
+        Type::Named(
+            "v" | "w" | "many" | "wide" | "r" | "num" | "flag" | "pair" | "u" | "t" | "n",
+        ) => ty,
         Type::Named(_) => Type::Named("many"),
         Type::Bool
         | Type::Int
@@ -631,7 +637,8 @@ fn plain(ty: Type) -> Type {
     }
 }
 
-/// Unit `seed` of `count` matches that the walk of the new checker types.
+/// Unit `seed` of `count` matches that the walk of the new checker types, over
+/// types of its own or of the unit `PlainTypes`.
 pub(super) fn plain_unit(seed: u64, count: usize) -> String {
     let mut generator = Gen {
         random: Random::new(seed),
@@ -640,7 +647,16 @@ pub(super) fn plain_unit(seed: u64, count: usize) -> String {
         plain: true,
         bound: Vec::new(),
     };
-    let mut out = PLAIN_TYPES.to_string();
+    let mut out = match seed % 2 {
+        0 => PLAIN_TYPES.to_string(),
+        _ => {
+            let names = [
+                "v", "w", "many", "wide", "r", "num", "flag", "pair", "u", "t", "n",
+            ];
+            let types = names.map(|name| format!("type {name} = PlainTypes.{name}\n"));
+            types.concat() + "let g = () => true\nlet k = _ => true\n"
+        }
+    };
     for at in 0..count {
         out += &generator.switch(at);
     }
