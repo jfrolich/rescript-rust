@@ -602,6 +602,46 @@ let w_decode = Spice.stringFromJson
 @spice.decode type t = {a: w}",
         "label a",
     ),
+    // The first candidate of a label is of the record before it in the group: the
+    // labels written are not all of that one's, or not at their positions in it.
+    (
+        "",
+        "type b = {x: int, y: int}
+@spice.decode and a = {x: int}",
+        "label x",
+    ),
+    (
+        "",
+        "type b = {x: int, y: int}
+@spice.decode and a = {x: int}
+let use = r => switch a_decode(r) { | Ok(v) => v.y | Error(_) => 0 }",
+        "label x",
+    ),
+    (
+        "",
+        "type b = {y: int, x: int}
+@spice.decode and a = {x: int}",
+        "label x",
+    ),
+    (
+        "",
+        "type b = {x: int, y: int, z: int}
+@spice.decode and a = {y: int}",
+        "label y",
+    ),
+    (
+        "",
+        "type c = {k: int}
+and b = {x: int, y: int}
+@spice.decode and a = {x: int}",
+        "label x",
+    ),
+    (
+        "",
+        "type b = {x: int}
+@spice.decode and a = {x: int, y: int}",
+        "label y",
+    ),
 ];
 
 #[test]
@@ -849,18 +889,22 @@ impl Generator {
                 1 => (false, true),
                 _ => (true, true),
             };
-            text.push_str(match (this.encoder, this.decoder) {
+            let mark = match (this.encoder, this.decoder) {
                 (true, false) => "@spice.encode ",
                 (false, true) => "@spice.decode ",
                 _ => "@spice ",
-            });
+            };
+            let shape = this.random.below(18);
+            // The first declaration of the group of these two derives nothing.
+            if shape < 16 {
+                text.push_str(mark);
+            }
             let coded = |name: String, parameter: bool, this: &Generator| Coded {
                 name,
                 encoder: this.encoder,
                 decoder: this.decoder,
                 parameter,
             };
-            let shape = this.random.below(16);
             let parameter = shape == 0;
             match shape {
                 0 => {
@@ -878,11 +922,6 @@ impl Generator {
                 2 => {
                     let rest = this.ty(1);
                     let body = format!("type rec t{at} = Leaf{at} | Node{at}(u{at}, {rest})");
-                    let mark = match (this.encoder, this.decoder) {
-                        (true, false) => "@spice.encode ",
-                        (false, true) => "@spice.decode ",
-                        _ => "@spice ",
-                    };
                     text.push_str(&format!(
                         "{body}\n{mark}and u{at} = {{all: array<t{at}>}}\n"
                     ));
@@ -903,6 +942,20 @@ impl Generator {
                 8..=11 => {
                     let fields = this.fields(false);
                     text.push_str(&format!("type t{at} = {fields}\n"));
+                }
+                // No `rec`: a label both have is the first one's, which can have more.
+                16..=17 => {
+                    let fields = this.fields(false);
+                    let own = fields.trim_matches(['{', '}']);
+                    let before = match this.random.below(4) {
+                        0 => format!("{{{own}, more: int}}"),
+                        1 => format!("{{more: int, {own}}}"),
+                        2 => fields.clone(),
+                        _ => this.fields(false),
+                    };
+                    text.push_str(&format!(
+                        "type g{at} = {before}\n{mark}and t{at} = {fields}\n"
+                    ));
                 }
                 _ => {
                     let constructors = this.constructors(&format!("C{at}"));
@@ -1046,6 +1099,7 @@ fn generated_items_agree_with_their_general_form() {
     least(&["no plan; general form accepted"], 40);
     least(&["falls back", "general form accepted"], 200);
     least(&["falls back", "general form refused"], 40);
+    least(&["falls back at label", "general form accepted"], 100);
     let compared = fates.of(&["accepted"]) + fates.of(&["general form refused"]);
     assert!(
         u64::from(compared) * 20 >= count * 19,
