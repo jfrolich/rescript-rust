@@ -210,6 +210,22 @@ fn a_name_of_another_unit_makes_a_let_a_match() {
     }
 }
 
+/// The type a function with a locally abstract type is given has rows whose variables
+/// are generic, also where a match closed a row in two parts.
+#[test]
+fn a_row_beside_an_abstract_type_is_generic() {
+    let registry = ModuleRegistry::new();
+    for text in [
+        "let f = (type a, x: a, y) => switch y { | #A => 1 | #B => 2 }",
+        "let f = (type a, x: a, y) => switch y { | #A => 1 | #B => 2 | _ => 3 }",
+        "let f = (type a, x: a, y) => switch y { | #A(_) => 1 | #B(z) => z }",
+        "let f = (type a, x: a, #A) => 1",
+    ] {
+        let says = compiled(&registry, &format!("{text}\n"));
+        assert!(matches!(says, Says::Accepted(_)), "{text}\n{says:?}");
+    }
+}
+
 /// A name that no constructor states a result under is not looked for: a `let` costs
 /// the same with 10 and with 1,000 other constructors of its name in scope.
 #[test]
