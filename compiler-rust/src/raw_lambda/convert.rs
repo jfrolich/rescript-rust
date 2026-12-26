@@ -700,7 +700,8 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
     }
 
     /// The index of a declaration's location, which may be in another file.
-    /// Cost: one location pushed; called for a warning only.
+    /// Cost: one location pushed; called for a warning, and for an external exported
+    /// through a signature.
     fn declaration_loc(&self, loc: crate::types::DeclLoc) -> LocIdx {
         self.arena
             .push_typecheck_location(&self.type_ctx.resolve_loc(loc), &|name| {
@@ -1901,12 +1902,13 @@ impl<'a, B: RawLambdaBuilder> RawLambdaConverter<'a, B> {
     /// Translcore.transl_primitive for a coercion (translmod.ml:105 and 320),
     /// in the environment of the inclusion: the type of `pc` can name an
     /// abbreviation that only a submodule or a functor argument declares.
-    /// A warning is at the declaration of the external.
+    /// The node and a warning are at the declaration of the external, which may be
+    /// in another file.
     fn transl_primitive_raw(
         &mut self,
         pc: &crate::types::typedtree::PrimitiveCoercion,
     ) -> RawLambda {
-        let loc = SrcLoc::from(self.type_ctx.resolve_loc(pc.pc_loc));
+        let loc = SrcLoc::from(self.declaration_loc(pc.pc_loc));
         let env = self
             .type_ctx
             .get_typed_env(pc.pc_env)

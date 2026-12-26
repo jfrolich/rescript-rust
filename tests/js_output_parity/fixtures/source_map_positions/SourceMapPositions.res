@@ -279,3 +279,6 @@ let constantAssignment = (flag, x) => {
   }
   held + held
 }
+
+// The position of an external of another file, reached through an include.
+include (SourceMapPositionsLib: {let exported: int => int})

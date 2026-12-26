@@ -117,7 +117,8 @@ impl Spans {
         "  \n".repeat(self.ends.len())
     }
     /// The mappings of the first token of a span, at its generated position.
-    /// Cost: O(its nodes), and for each O(column) in the source.
+    /// Cost: O(its nodes), and for each O(column) in the source. So n tokens of one
+    /// source line cost O(n * its length), as in the printer in use and in OCaml.
     pub fn add_token(
         &mut self,
         builder: &mut SourceMapBuilder,
