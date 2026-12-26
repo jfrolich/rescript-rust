@@ -835,7 +835,7 @@ fn a_unit_of_the_new_road_is_read_without_a_conversion() {
 /// its reader gets a generic one (`newpersty`, compiler/ml/subst.ml:116-119).
 #[test]
 fn a_variable_an_expansion_drops_is_published_generic() {
-    let far = "type drop<'a> = int\ntype keep<'a, 'b> = array<'b>\nlet mk = (): array<drop<'a>> => []\nlet two = (): (drop<'a>, array<drop<'a>>) => (1, [])\nlet kept = (): keep<'a, int> => []";
+    let far = "type drop<'a> = int\ntype keep<'a, 'b> = array<'b>\nlet mk = (): array<drop<'a>> => []\nlet two = (): (drop<'a>, array<drop<'a>>) => (1, [])\nlet kept = (): keep<'a, int> => []\ntype rec k<_> = K(int): k<drop<'c>>\nlet one = () => 1";
     for (case, reader) in [
         ("let v = Far.mk()", "let w = Case.v"),
         (
@@ -847,6 +847,8 @@ fn a_variable_an_expansion_drops_is_published_generic() {
             "let w = (Case.a, Case.b)\nlet x = Case.f(1, \"a\")",
         ),
         ("let k = Far.kept()", "let w = [Case.k, [1]]"),
+        // The result a constructor states; of a literal it would be generalized.
+        ("let v = Far.K(Far.one())", "let w = Case.v"),
     ] {
         chains_agree(&[("Far", far), ("Case", case), ("Use", reader)]);
     }
