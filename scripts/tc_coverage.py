@@ -73,7 +73,7 @@ REASONS = [
     "ModuleType",
     "Include",
     "ExtensionItem",
-    "WarningAttribute",
+    "UnreadAttribute",
     "CalleeRule",
     "Interface",
     "GadtMatch",

@@ -6,6 +6,7 @@ use super::super::graph::NONE;
 use super::super::report::reason_of;
 use super::super::scope::Binder;
 use super::super::{Declined, Stop};
+use super::attributes::Messages;
 use super::{ErrorKind, Flow, FrameKind, Typed, Walk, Walker};
 use crate::parse_arena::{ExprIdx, LidentIdx};
 use crate::parser::ast::{
@@ -18,10 +19,20 @@ impl<'a> Walker<'a> {
     /// forgotten (1899), and the ones its arguments name must be known, so `'a` and
     /// `_` are errors there. An inline record declines (R6e), and a stated result (R6c).
     ///
+    /// The scope of its attributes is around all of it (1797).
+    ///
     /// Cost: 1 step an argument, its annotation's and its generalization; of
     /// `exception F = E` [`Walker::rebound`].
     fn exception(&mut self, declared: &ExtensionConstructor) -> Result<u32, Stop> {
-        self.no_warning_scope(&declared.pext_attributes)?;
+        self.annot
+            .open_warnings(&declared.pext_attributes, Messages::Say)?;
+        let member = self.exception_member(declared)?;
+        self.annot.close_warnings(&declared.pext_attributes);
+        Ok(member)
+    }
+
+    /// [`Walker::exception`] in the scope of its warnings.
+    fn exception_member(&mut self, declared: &ExtensionConstructor) -> Result<u32, Stop> {
         let level = self.annot.c.g.level;
         self.annot.st.vars.reset(level);
         let (types, len) = match &declared.pext_kind {

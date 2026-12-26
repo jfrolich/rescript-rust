@@ -301,7 +301,7 @@ pub(in crate::tc) fn item<'a>(arena: &ParseArena, item: Item<'a>) -> Result<Item
             return Ok(ItemForm::Evaluated(expression, attributes));
         }
         Item::Declared(value, _) => return Ok(ItemForm::Declared(value)),
-        Item::Nothing => return Ok(ItemForm::Nothing),
+        Item::Nothing | Item::Warnings(_) => return Ok(ItemForm::Nothing),
         Item::Derived(_) => Missing::Derived,
         Item::Module(_) => Missing::Module,
         Item::Open(_) => Missing::Open,

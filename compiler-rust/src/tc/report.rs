@@ -31,25 +31,29 @@ pub struct Reported {
     pub warning: Warning,
 }
 
+/// A warning of the unit has a text that is not built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unprinted;
+
 /// The text of a `@deprecated`, and whether it has a template to migrate with.
 type Reason<'a> = (&'a str, bool);
 
 impl Checked<'_> {
     /// What the driver prints for the unit, in order. `unit` is what was checked.
-    /// `Err` for a warning whose text is not built: 41 and 109, which print types, and
-    /// those of an attribute; and for a `@deprecated` whose text does not decode,
+    /// `Err` for a warning whose text is not built: 41 and 109, which print types, 4 of
+    /// a type of another unit, which prints its path; and for a `@deprecated` whose text does not decode,
     /// which only a PPX writes.
     ///
     /// Cost: O(the text), and for a warning on a member one binary search of the
     /// unit's types; for the first warning 4 [`Scopes::module_around`]. Nothing without
     /// a warning.
-    pub fn report(&self, unit: &Unit<'_>) -> Result<Vec<Reported>, Declined> {
+    pub fn report(&self, unit: &Unit<'_>) -> Result<Vec<Reported>, Unprinted> {
         report(self, unit)
     }
 }
 
 /// [`Checked::report`] of the unit in `worker`.
-pub(super) fn report(worker: &Worker, unit: &Unit<'_>) -> Result<Vec<Reported>, Declined> {
+pub(super) fn report(worker: &Worker, unit: &Unit<'_>) -> Result<Vec<Reported>, Unprinted> {
     let scopes = &worker.scopes;
     let name = |name: Name| scopes.names.text(name).to_string();
     let mut out = Vec::with_capacity(scopes.warnings.len());
@@ -111,10 +115,20 @@ pub(super) fn report(worker: &Worker, unit: &Unit<'_>) -> Result<Vec<Reported>, 
             WarningKind::ConstraintOnGadt => Warning::ConstraintOnGadt,
             WarningKind::Match => worker.of_match(&worker.w.found[row.a as usize], &modules)?,
             WarningKind::External => worker.w.external[row.a as usize].warning.clone(),
-            WarningKind::AmbiguousName
-            | WarningKind::ToplevelExpression
-            | WarningKind::IllegalPayload
-            | WarningKind::Preprocessor => return Err(Declined::WarningAttribute),
+            WarningKind::IllegalPayload => Warning::AttributePayload {
+                attr: if row.b == 0 { "warning" } else { "warnerror" }.to_string(),
+                message: match row.a {
+                    0 => "Ill-formed list of warnings",
+                    _ => "A single string literal is expected",
+                }
+                .to_string(),
+            },
+            WarningKind::Preprocessor => Warning::Preprocessor {
+                message: scopes.messages[row.a as usize].clone(),
+            },
+            WarningKind::AmbiguousName | WarningKind::ToplevelExpression => {
+                return Err(Unprinted);
+            }
         };
         out.push(Reported {
             loc: row.loc,
@@ -143,7 +157,7 @@ pub(super) fn read_deprecation(
     };
     let payload = crate::attribute_payload::read(arena, attribute, |loc| loc);
     let Ok(reason) = payload.deprecated_with_migrate() else {
-        return Err(Stop::Declined(Declined::WarningAttribute));
+        return Err(Stop::Declined(Declined::UnreadAttribute));
     };
     if let Some((text, migrates)) = reason {
         scopes.deprecate(binder, text, migrates);
@@ -163,7 +177,7 @@ pub(super) fn reason_of(
         .expect("`MEMBER_WARNS`");
     match crate::attribute_payload::read(arena, attribute, |loc| loc).deprecated_with_migrate() {
         Ok(reason) => Ok(reason.map(|(text, migrates)| (text.into(), migrates))),
-        Err(_) => Err(Stop::Declined(Declined::WarningAttribute)),
+        Err(_) => Err(Stop::Declined(Declined::UnreadAttribute)),
     }
 }
 
@@ -183,7 +197,7 @@ pub(super) fn read_module_deprecation(
             AttributePayload::Deprecated { .. } => Ok(""),
             payload => payload.deprecated_string_of_opt_payload(),
         };
-        let text = text.map_err(|_| Stop::Declined(Declined::WarningAttribute))?;
+        let text = text.map_err(|_| Stop::Declined(Declined::UnreadAttribute))?;
         scopes.deprecate(binder, text, false);
     }
     Ok(())
@@ -202,7 +216,7 @@ pub(super) fn reads_a_reason(
         .expect("`MEMBER_WARNS`");
     match crate::attribute_payload::read(arena, attribute, |loc| loc).deprecated_with_migrate() {
         Ok(reason) => Ok(reason.is_some()),
-        Err(_) => Err(Stop::Declined(Declined::WarningAttribute)),
+        Err(_) => Err(Stop::Declined(Declined::UnreadAttribute)),
     }
 }
 
@@ -309,7 +323,7 @@ impl Scopes {
 
 impl Worker {
     /// Warning 3 of an item used by the path `path`.
-    fn deprecated(&self, item: u32, path: u32) -> Result<Warning, Declined> {
+    fn deprecated(&self, item: u32, path: u32) -> Result<Warning, Unprinted> {
         let scopes = &self.scopes;
         let name = scopes.path_text(path);
         let (module, reason) = match Resolved(item).kind() {
@@ -370,7 +384,7 @@ impl Worker {
         unit: &Unit<'_>,
         member: u32,
         owner: u32,
-    ) -> Result<Warning, Declined> {
+    ) -> Result<Warning, Unprinted> {
         let name = self
             .scopes
             .names
@@ -430,12 +444,12 @@ impl Worker {
         &self,
         found: &Found,
         modules: &std::cell::OnceCell<Vec<u32>>,
-    ) -> Result<Warning, Declined> {
+    ) -> Result<Warning, Unprinted> {
         Ok(match found {
             Found::Fragile(owner, count) => {
                 let row = self.decls.row_of(*owner);
                 if row.kind == NOT_LOCAL {
-                    return Err(Declined::WarningAttribute);
+                    return Err(Unprinted);
                 }
                 let around = modules.get_or_init(|| self.scopes.module_around());
                 let binder = self.decls.uses.binders[*owner as usize][0];
@@ -548,7 +562,7 @@ fn published_payload(segment: &Segment, attributes: Range) -> AttributePayloadRo
 }
 
 /// What it says, and whether it has a template.
-fn published_reason(segment: &Segment, attributes: Range) -> Result<Reason<'_>, Declined> {
+fn published_reason(segment: &Segment, attributes: Range) -> Result<Reason<'_>, Unprinted> {
     let pools = &segment.signature;
     let (value, migrates) = match published_payload(segment, attributes) {
         AttributePayloadRow::Str(text) => (SemanticStringValue::Valid(text), false),
@@ -564,7 +578,7 @@ fn published_reason(segment: &Segment, attributes: Range) -> Result<Reason<'_>, 
     match value {
         SemanticStringValue::Valid(text) => Ok((segment.text(text), migrates)),
         SemanticStringValue::Missing => Ok(("", migrates)),
-        SemanticStringValue::Invalid(_) => Err(Declined::WarningAttribute),
+        SemanticStringValue::Invalid(_) => Err(Unprinted),
     }
 }
 

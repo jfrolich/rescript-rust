@@ -417,7 +417,7 @@ impl<'a> Walker<'a> {
             };
             let mark = self.w.variables.len() as u32;
             self.parameter(param.p_pat, ty)?;
-            self.arm_variables(mark);
+            self.arm_pattern(param.p_pat, mark)?;
             self.bind_variables(mark);
         }
         self.w.frames[frame].state = 0;

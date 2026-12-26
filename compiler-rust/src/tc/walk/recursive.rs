@@ -10,6 +10,7 @@ use super::super::pattern::{PatKind, REST, constructor};
 use super::super::scope::{Binder, BinderKind, RECURSIVE, Resolved, ResolvedKind, WarningKind};
 use super::super::unit::{Item, Items};
 use super::super::{Declined, Stop};
+use super::attributes::Messages;
 use super::typetexp::arrow_params;
 use super::{COPIED, ErrorKind, UNUSED, Walker, rules};
 use crate::parse_arena::{CoreTypeIdx, ExprIdx, ModExprIdx, ParseArena, PatIdx};
@@ -553,7 +554,7 @@ impl<'a> Walker<'a> {
     ///
     /// A template made in a body is dropped: one of `'a. 'a => 'b` has the `'b` of the
     /// binding itself, which is generalized next, and is copied from then on.
-    pub(super) fn end_group(&mut self, mark: u32, first: PatIdx) {
+    pub(super) fn end_group(&mut self, mark: u32, first: &ValueBinding) -> Result<(), Stop> {
         let group = self.w.recursion.groups.pop().expect("the group is open");
         for &Binder(binder) in &self.w.variables[mark as usize..] {
             #[cfg(test)]
@@ -565,10 +566,15 @@ impl<'a> Walker<'a> {
                 scheme.template = COPIED;
             }
         }
-        if !group.needed {
-            let loc = self.annot.arena.get_pat(first).ppat_loc.0;
+        // Asked outside of the binding, then in it (5105-5116).
+        if !group.needed && self.annot.scopes.warning_sets.on(39) {
+            let loc = self.annot.arena.get_pat(first.pvb_pat).ppat_loc.0;
+            self.annot
+                .open_warnings(&first.pvb_attributes, Messages::Skip)?;
             self.warn(WarningKind::UnusedRecFlag, loc, NONE);
+            self.annot.close_warnings(&first.pvb_attributes);
         }
+        Ok(())
     }
 
     /// `Illegal_letrec_pat` (5157-5167): a pattern that is no variable, nor `_`

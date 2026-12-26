@@ -20,6 +20,8 @@ pub struct WarningSets {
     pub sets: Vec<WarningConfig>,
     /// The set in force.
     pub current: u32,
+    /// Those of the scopes around the one in force, the innermost last.
+    outer: Vec<u32>,
     /// The sets of `Scopes::armed`, which is under set 0 before the first run.
     pub armed: Vec<ArmedRun>,
     /// A warning was raised that is an error: the unit is refused at its end
@@ -37,6 +39,7 @@ impl Default for WarningSets {
         WarningSets {
             sets: vec![UNSET],
             current: 0,
+            outer: Vec::new(),
             armed: Vec::new(),
             fatal: false,
         }
@@ -49,8 +52,32 @@ impl WarningSets {
         self.sets.clear();
         self.sets.push(config);
         self.current = 0;
+        self.outer.clear();
         self.armed.clear();
         self.fatal = false;
+    }
+
+    /// O(1): a scope starts with the set in force.
+    pub fn enter(&mut self) {
+        self.outer.push(self.current);
+    }
+
+    /// O(1): the set of the scope around it is in force again.
+    pub fn leave(&mut self) {
+        self.current = self.outer.pop().expect("a scope is open");
+    }
+
+    /// O(1): how many scopes are open, for [`WarningSets::leave_to`].
+    pub fn depth(&self) -> u32 {
+        self.outer.len() as u32
+    }
+
+    /// O(1): the scopes opened since [`WarningSets::depth`] was `depth` are left.
+    pub fn leave_to(&mut self, depth: u32) {
+        if let Some(&set) = self.outer.get(depth as usize) {
+            self.current = set;
+            self.outer.truncate(depth as usize);
+        }
     }
 
     /// O(1): whether warning `number` is on now.
@@ -60,12 +87,20 @@ impl WarningSets {
 
     /// O(1): entry `at` of `Scopes::armed` is under the current set.
     pub(super) fn arm(&mut self, at: u32) {
-        if self.armed.last().map_or(0, |run| run.set) != self.current {
-            self.armed.push(ArmedRun {
-                first: at,
-                set: self.current,
-            });
+        self.arm_under(at, self.current);
+    }
+
+    /// O(1): entry `at` of `Scopes::armed` is under `set`.
+    pub(super) fn arm_under(&mut self, at: u32, set: u32) {
+        if self.armed.last().map_or(0, |run| run.set) != set {
+            self.armed.push(ArmedRun { first: at, set });
         }
+    }
+
+    /// The set entry `at` was armed under: a binary search.
+    pub(super) fn armed_under(&self, at: u32) -> u32 {
+        let after = self.armed.partition_point(|run| run.first <= at);
+        self.armed[..after].last().map_or(0, |run| run.set)
     }
 
     /// Amortized O(1): forget the runs of entries from `mark` on.
@@ -104,13 +139,14 @@ impl Scopes {
             true => set.parse_as_error(list),
             false => set.parse(list),
         });
+        let name = u32::from(errors);
         match parsed {
             Some(Ok(())) => {
                 sets.current = sets.sets.len() as u32;
                 sets.sets.push(set);
             }
-            Some(Err(_)) => self.warn(WarningKind::IllegalPayload, loc, 0, 0),
-            None => self.warn(WarningKind::IllegalPayload, loc, 1, 0),
+            Some(Err(_)) => self.warn(WarningKind::IllegalPayload, loc, 0, name),
+            None => self.warn(WarningKind::IllegalPayload, loc, 1, name),
         }
     }
 

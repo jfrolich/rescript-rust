@@ -7,6 +7,7 @@ use super::super::report::read_deprecation;
 use super::super::scope::BinderKind;
 use super::super::unit::Item;
 use super::super::{Declined, Stop};
+use super::attributes::Messages;
 use super::{DeprecatedLet, ErrorKind, Flow, FrameKind, NONEXPANSIVE, Typed, Walk, Walker};
 use crate::parse_arena::ExprIdx;
 use crate::parser::ast::{ExpressionDesc, RecFlag, ValueBinding};
@@ -50,7 +51,7 @@ impl<'a> Walker<'a> {
             self.begin_group(self.w.values[base]);
             self.begin_body(self.w.values[base + 2]);
         }
-        let ty = self.body_type(base, 0);
+        let ty = self.open_body(base, 0, &bindings[0])?;
         Ok(self.child(bindings[0].pvb_expr, walk.expect(ty)))
     }
 
@@ -85,14 +86,14 @@ impl<'a> Walker<'a> {
             if recursive {
                 self.begin_body(self.w.values[base + 3 + at]);
             }
-            let ty = self.body_type(base, at + 1);
+            let ty = self.open_body(base, at + 1, next)?;
             return Ok(self.child(next.pvb_expr, open.walk.expect(ty)));
         }
         let variables = self.w.values[base];
         if recursive {
-            self.end_group(variables, bindings[0].pvb_pat);
+            self.end_group(variables, &bindings[0])?;
         }
-        self.check_bindings(base, bindings.len())?;
+        self.check_bindings(base, bindings)?;
         let flags = self.close_bindings(base, bindings.len());
         self.w.values.truncate(base);
         self.w.values.push(flags);
@@ -130,7 +131,7 @@ impl<'a> Walker<'a> {
             self.begin_group(self.w.values[base]);
             self.begin_body(self.w.values[base + 2]);
         }
-        let ty = self.body_type(base, 0);
+        let ty = self.open_body(base, 0, &bindings[0])?;
         Ok(self.child(bindings[0].pvb_expr, walk.expect(ty)))
     }
 
@@ -148,14 +149,14 @@ impl<'a> Walker<'a> {
             if recursive {
                 self.begin_body(self.w.values[base + 3 + at]);
             }
-            let ty = self.body_type(base, at + 1);
+            let ty = self.open_body(base, at + 1, next)?;
             return Ok(self.child(next.pvb_expr, open.walk.expect(ty)));
         }
         let variables = self.w.values[base];
         if recursive {
-            self.end_group(variables, bindings[0].pvb_pat);
+            self.end_group(variables, &bindings[0])?;
         }
-        self.check_bindings(base, bindings.len())?;
+        self.check_bindings(base, bindings)?;
         let flags = self.close_bindings(base, bindings.len());
         // Every variable was generalized but those `generalize_expansive`
         // lowered, and those that only the type of a `...rest` has: it is no
@@ -236,7 +237,8 @@ impl<'a> Walker<'a> {
             #[cfg(test)]
             super::super::steps::tick();
             let first = self.w.variables.len() as u32;
-            self.no_warning_scope(&binding.pvb_attributes)?;
+            let scope = &binding.pvb_attributes;
+            self.annot.open_warnings(scope, Messages::Skip)?;
             if binding.pvb_jsx_component.is_some() {
                 return Err(Stop::Declined(Declined::Jsx));
             }
@@ -262,6 +264,7 @@ impl<'a> Walker<'a> {
                 self.annot.scopes.local_values(own);
             }
             self.arm_binding(first);
+            self.annot.close_warnings(scope);
             let arena = self.annot.arena;
             let mut attributes = binding.pvb_attributes.iter();
             if owner == Owner::Expression
@@ -292,6 +295,44 @@ impl<'a> Walker<'a> {
         // 5000.
         let forced = self.annot.force();
         self.annotated(forced)?;
+        if bindings.iter().any(|binding| !binding.pvb_attributes.is_empty()) {
+            self.ask_warnings(recursive, bindings, owner)?;
+        }
+        Ok(())
+    }
+
+    /// The scopes that OCaml opens to ask whether a variable that nobody uses would
+    /// warn, up to the first binding for which it would, and to arm the variables of
+    /// each (5002-5051), here armed with their pattern: what an attribute without a list
+    /// says in them. The cost of the scopes.
+    #[cold]
+    fn ask_warnings(
+        &mut self,
+        recursive: RecFlag,
+        bindings: &[ValueBinding],
+        owner: Owner,
+    ) -> Result<(), Stop> {
+        let unused: &[u8] = match (owner, recursive) {
+            (Owner::Expression, RecFlag::Recursive) => &[26, 27, 39],
+            (Owner::Expression, RecFlag::Nonrecursive) => &[26, 27],
+            (_, RecFlag::Recursive) => &[32, 39],
+            (_, RecFlag::Nonrecursive) => &[32],
+        };
+        for binding in bindings {
+            self.annot
+                .open_warnings(&binding.pvb_attributes, Messages::Skip)?;
+            let sets = &self.annot.scopes.warning_sets;
+            let warns = unused.iter().any(|&number| sets.on(number));
+            self.annot.close_warnings(&binding.pvb_attributes);
+            if warns {
+                break;
+            }
+        }
+        for binding in bindings {
+            self.annot
+                .open_warnings(&binding.pvb_attributes, Messages::Skip)?;
+            self.annot.close_warnings(&binding.pvb_attributes);
+        }
         Ok(())
     }
 
@@ -309,6 +350,7 @@ impl<'a> Walker<'a> {
         body: Typed,
     ) -> Result<(), Stop> {
         let binding = &bindings[at];
+        self.annot.close_warnings(&binding.pvb_attributes);
         let slot = base + 2 + at;
         let pat = self.w.values[slot];
         if self.w.pats.rows[pat as usize].ty.0 == NONE {
@@ -341,48 +383,63 @@ impl<'a> Walker<'a> {
 
     /// The type expected of the body of binding `at`. When the pattern has a
     /// polymorphic type (5096-5098) it is an instance, one level up, whose
-    /// variables are pushed as slots until [`Walker::bound`]. O(1), and for a
-    /// polymorphic one `Checker::instance_poly`.
-    fn body_type(&mut self, base: usize, at: usize) -> Ty {
+    /// variables are pushed as slots until [`Walker::bound`], which closes the scope
+    /// of the warnings of `binding` too. O(1), and for a polymorphic one
+    /// `Checker::instance_poly`.
+    fn open_body(&mut self, base: usize, at: usize, binding: &ValueBinding) -> Result<Ty, Stop> {
         let ty = self.pattern_type(base, at);
-        let Some(poly) = self.polymorphic(ty) else {
-            return ty;
+        let ty = match self.polymorphic(ty) {
+            None => ty,
+            Some(poly) => {
+                self.annot.c.g.begin_def();
+                self.instance_poly(true, poly)
+            }
         };
-        self.annot.c.g.begin_def();
-        self.instance_poly(true, poly)
+        self.annot
+            .open_warnings(&binding.pvb_attributes, Messages::Say)?;
+        Ok(ty)
     }
 
     /// The end of the `let` of a default (`Walker::open_default`), whose slots start at
-    /// `base` and whose body is typed. [`Walker::check_bindings`] and
+    /// `base` and whose body is typed. [`Walker::check_pattern`] and
     /// [`Walker::close_bindings`].
     ///
     /// Whether the default is expansive does not matter: what is generalized here is a
     /// variable that the parameter's type does not hold, an argument that an
     /// abbreviation drops. Its variance says so, and OCaml generalizes it either way.
     pub(super) fn close_default(&mut self, base: usize) -> Result<(), Stop> {
-        self.check_bindings(base, 1)?;
+        self.check_pattern(base, 0)?;
         self.close_bindings(base, 1);
         Ok(())
     }
 
     /// `check_binding` of each pattern that is no variable (5118-5137), at the
     /// pattern. O(1) for a variable, whose value matches.
-    fn check_bindings(&mut self, base: usize, count: usize) -> Result<(), Stop> {
-        for at in 0..count {
-            let pat = self.w.values[base + 2 + at] & !EXPANSIVE;
-            if self.matches_all(pat) {
-                continue;
-            }
-            let loc = self.w.pats.locs[pat as usize];
-            let first = self.w.cases.len() as u32;
-            self.w.cases.push(Case {
-                pat,
-                guard: NONE,
-                loc,
-            });
-            let ty = self.w.pats.rows[pat as usize].ty;
-            check_binding(self, ty, loc, first)?;
+    fn check_bindings(&mut self, base: usize, bindings: &[ValueBinding]) -> Result<(), Stop> {
+        for (at, binding) in bindings.iter().enumerate() {
+            self.annot
+                .open_warnings(&binding.pvb_attributes, Messages::Skip)?;
+            self.check_pattern(base, at)?;
+            self.annot.close_warnings(&binding.pvb_attributes);
         }
+        Ok(())
+    }
+
+    /// [`Walker::check_bindings`] of the pattern `at`.
+    fn check_pattern(&mut self, base: usize, at: usize) -> Result<(), Stop> {
+        let pat = self.w.values[base + 2 + at] & !EXPANSIVE;
+        if self.matches_all(pat) {
+            return Ok(());
+        }
+        let loc = self.w.pats.locs[pat as usize];
+        let first = self.w.cases.len() as u32;
+        self.w.cases.push(Case {
+            pat,
+            guard: NONE,
+            loc,
+        });
+        let ty = self.w.pats.rows[pat as usize].ty;
+        check_binding(self, ty, loc, first)?;
         Ok(())
     }
 

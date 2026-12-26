@@ -2322,13 +2322,29 @@ pub(crate) fn parsed(text: &str) -> (ParseArena, Vec<StructureItem>) {
     let mut parser = Parser::new("Case.res", text);
     let structure = module::parse_structure(&mut parser);
     assert!(!parser.has_errors(), "a program of a test parses: {text}");
-    let mut arena = parser.into_arena();
     // The frontend makes a module and an `open!` of it.
-    if text.contains("%%private") {
-        let mapped = crate::binary_ast::ppx::rewrite_structure(&structure, &mut arena, false);
-        let structure = mapped.unwrap_or_else(|_| panic!("the frontend refuses {text}"));
-        return (arena, structure);
+    match text.contains("%%private") {
+        true => rewritten(text, parser.into_arena(), structure),
+        false => (parser.into_arena(), structure),
     }
+}
+
+/// A unit of a test as the frontend leaves it, which reads an external of JavaScript.
+pub(crate) fn parsed_for_a_build(text: &str) -> (ParseArena, Vec<StructureItem>) {
+    let (arena, structure) = parsed(text);
+    match text.contains("%%private") {
+        true => (arena, structure),
+        false => rewritten(text, arena, structure),
+    }
+}
+
+fn rewritten(
+    text: &str,
+    mut arena: ParseArena,
+    structure: Vec<StructureItem>,
+) -> (ParseArena, Vec<StructureItem>) {
+    let mapped = crate::binary_ast::ppx::rewrite_structure(&structure, &mut arena, false);
+    let structure = mapped.unwrap_or_else(|_| panic!("the frontend refuses {text}"));
     (arena, structure)
 }
 

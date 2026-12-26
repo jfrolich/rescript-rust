@@ -695,9 +695,10 @@ pub enum WarningKind {
     External,
     // Raised by attributes. (R5b-5)
     /// Warning 47, at the attribute's name. `a`: 0 for a list that is ill
-    /// formed, 1 for a payload that is no string.
+    /// formed, 1 for a payload that is no string; `b`: 1 for `@warnerror`.
     IllegalPayload,
-    /// Warning 22, `@ppwarning`, at the payload.
+    /// Warning 22, `@ppwarning`, at the payload. `a`: its text in
+    /// `Scopes::messages`.
     Preprocessor,
 }
 
@@ -767,6 +768,8 @@ pub struct Scopes {
     pub paths: Vec<PathStep>,
     /// By binder, ascending. Per unit.
     pub deprecations: Vec<Deprecation>,
+    /// The texts of `@ppwarning`, for `WarningKind::Preprocessor`.
+    pub messages: Vec<String>,
     /// Runs of layers without a key. Per unit.
     pub passed: Vec<Passed>,
     /// By [`Key`]: the newest row of `passed`, or [`NONE`]; a key beyond the
@@ -1019,6 +1022,7 @@ impl Scopes {
         self.notes.clear();
         self.paths.clear();
         self.deprecations.clear();
+        self.messages.clear();
         for row in self.passed.drain(..) {
             self.passed_heads[row.key as usize] = NONE;
         }

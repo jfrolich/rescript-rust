@@ -11,7 +11,6 @@
 //! The printer recurses with the depth of a type and searches the nodes it met one
 //! by one. No build but one of `both` runs it.
 
-use super::Declined;
 use super::canonical::exact_signature;
 use super::decl::{Decls, PREDEFINED, ROW_OF};
 use super::foreign::ForeignType;
@@ -35,7 +34,7 @@ pub struct Compared {
     /// [`values_of_unit`] of one that publishes nothing.
     pub values: Option<String>,
     /// `Checked::report`; `Err` when the text of one is not built.
-    pub warnings: Result<Vec<Reported>, Declined>,
+    pub warnings: Result<Vec<Reported>, super::report::Unprinted>,
 }
 
 impl Compared {

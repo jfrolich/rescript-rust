@@ -45,9 +45,9 @@ pub enum Declined {
     Include,
     /// `%%ext` that no ppx took: today's checker refuses it. (R8c)
     ExtensionItem,
-    /// `warning`, `warnerror` or `ppwarning`, by itself, on a declaration or
-    /// a member, or on an annotation: they change or raise warnings. (R5b)
-    WarningAttribute,
+    /// What only a PPX or a hand writes: an attribute whose template does not decode, or
+    /// `internal.expansive` on what no `%raw` made. (R5b-5)
+    UnreadAttribute,
     /// An operand of a unified operator that has no base type by itself and has
     /// one when it is expected: not known to happen
     /// (`Walker::resume_operator`).
@@ -299,6 +299,8 @@ mod r6c_tests;
 mod report_tests;
 #[cfg(test)]
 mod r6e_annotation_tests;
+#[cfg(test)]
+mod attribute_tests;
 #[cfg(test)]
 mod structure_tests;
 #[cfg(test)]
