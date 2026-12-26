@@ -1955,6 +1955,43 @@ fn placed_alias_decl(stored: &StoredModuleComponents) -> Option<ModuleDeclaratio
     })
 }
 
+/// The path in its unit of the module the alias `md` stands for: a loaded
+/// signature names its items from there (`B.H.t`), and not from an alias it is
+/// reached through (`B.X`, `Z`). `None` when `md` is no alias, and for a module
+/// of this compilation, whose items name each other by their identifiers.
+///
+/// Where the declaration says the module came from (`md_path`) is no such
+/// path: in `module type of A.H` the items are those of the new module.
+///
+/// The components of `md` exist already, so its aliases end.
+///
+/// Cost: one lookup an alias of the chain.
+fn aliased_module_path(
+    md: &ModuleDeclaration,
+    env: &super::env::Env,
+    pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
+    ctx: &super::context::TypeContext,
+) -> Option<Path> {
+    let mut declared = std::borrow::Cow::Borrowed(md);
+    let mut at = None;
+    while let ModuleType::MtyAlias(_, target) = &declared.md_type {
+        let target = **target;
+        let PathView::Pdot(parent, name, _) = target.view() else {
+            return None;
+        };
+        let (_, _, next) = super::typecore::lookup_module_in_resolved_path(
+            parent,
+            name.as_str(),
+            env,
+            pers_env,
+            ctx,
+        )?;
+        at = Some(target);
+        declared = std::borrow::Cow::Owned(next);
+    }
+    at.filter(Path::has_persistent_head)
+}
+
 fn build_local_module_components(
     stored: &StoredModuleComponents,
     pers_env: &mut Option<crate::cmi::persistent_env::PersistentEnv>,
@@ -2115,6 +2152,16 @@ fn build_local_module_components(
                 _ => None,
             })?
         };
+    let raw_sig = match aliased_module_path(md, env, pers_env, ctx) {
+        Some(declared_at) if !declared_at.same(access_path) => {
+            let declared = ModuleType::MtySignature(Arc::new(raw_sig));
+            match super::typemod::own_module_signature(ctx, env, pers_env, &declared_at, declared) {
+                ModuleType::MtySignature(own) => Arc::unwrap_or_clone(own),
+                _ => unreachable!("the own signature of a signature is one"),
+            }
+        }
+        _ => raw_sig,
+    };
     let pident_sibling_alias_name =
         parent_substitution_context
             .as_ref()

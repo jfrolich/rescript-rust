@@ -419,10 +419,10 @@ fn a_let_with_a_type_of_its_own_has_no_form() {
 fn a_mark_the_tree_does_not_know_has_no_form() {
     use super::pattern::{EXTENSION, FROM_SPREAD, IMPLICIT_OPTION, Pat, PatKind, REST};
     use super::pattern::{TAGGED, TYPE_SPREAD};
-    let marked = |flags| {
+    let of = |kind, flags| {
         let ty = super::graph::Ty(0);
         pattern(Pat {
-            kind: PatKind::Any,
+            kind,
             flags,
             len: 0,
             a: 0,
@@ -431,7 +431,10 @@ fn a_mark_the_tree_does_not_know_has_no_form() {
         })
         .err()
     };
-    let known = IMPLICIT_OPTION | FROM_SPREAD | TYPE_SPREAD | TAGGED | REST | EXTENSION;
+    let marked = |flags| of(PatKind::Any, flags);
+    let known = IMPLICIT_OPTION | FROM_SPREAD | TYPE_SPREAD | TAGGED | EXTENSION;
+    // A `...rest` has a tree at a record only.
+    assert_eq!(of(PatKind::Record, REST), None);
     assert_eq!((marked(0), marked(IMPLICIT_OPTION)), (None, None));
     for bit in (0..8).map(|at| 1u8 << at) {
         assert_eq!(marked(bit).is_some(), bit != IMPLICIT_OPTION, "{bit}");
@@ -588,11 +591,11 @@ fn an_external_of_another_unit_compiles_as_todays() {
         ("Mid", "module L = Low\nmodule K = Low.M"),
     ]);
     let written = [
-        "let x = {L}same(1)\nlet f = {L}same\nlet y = {L}less(1, 2)\nlet z = {L}less(\"a\", \"b\")\nlet l = {L}less",
-        "let x = {L}v\nlet f = x => {L}done(x)\nlet g = {L}done\nlet h = x => {L}also(x)\nlet i = {L}i\nlet () = {L}also(1)",
-        "let x = {L}f(1)\nlet y = {L}f(~a=2, 3)\nlet f = {L}f(~a=1, ...)\nlet g = {L}f\nlet z = {L}g(x, 1)\nlet s = (o, t) => {L}f(~a=?o, t)\nlet q = () => {L}q(x, z)",
-        "let x = {L}j([\"a\"])\nlet f = y => {L}j(y)\nlet o = {L}n(1)\nlet g = {L}n",
-        "let x = {K}near(1)\nlet f = {K}near\nlet y = {K}id({K}one)\nlet a = [{K}one, {K}one]",
+        "let r_x = {L}same(1)\nlet r_f = {L}same\nlet r_y = {L}less(1, 2)\nlet r_z = {L}less(\"a\", \"b\")\nlet r_l = {L}less",
+        "let r_x = {L}v\nlet r_f = x => {L}done(x)\nlet r_g = {L}done\nlet r_h = x => {L}also(x)\nlet r_i = {L}i\nlet () = {L}also(1)",
+        "let r_x = {L}f(1)\nlet r_y = {L}f(~a=2, 3)\nlet r_f = {L}f(~a=1, ...)\nlet r_g = {L}f\nlet r_z = {L}g(r_x, 1)\nlet r_s = (o, t) => {L}f(~a=?o, t)\nlet r_q = () => {L}q(r_x, r_z)",
+        "let r_x = {L}j([\"a\"])\nlet r_f = y => {L}j(y)\nlet r_o = {L}n(1)\nlet r_g = {L}n",
+        "let r_x = {K}near(1)\nlet r_f = {K}near\nlet r_y = {K}id({K}one)\nlet r_a = [{K}one, {K}one]",
     ];
     for (opens, unit, module) in [
         (&["Pervasives"][..], "Low.", "Low.M."),
@@ -605,6 +608,92 @@ fn an_external_of_another_unit_compiles_as_todays() {
         let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
         compile_as_todays(&library, &[opens], &texts);
     }
+}
+
+/// The values a unit exports, in order, for each form of a pattern that binds several
+/// names. The order is OCaml's (`bound_idents`, compiler/ml/typedtree.ml:494-513), which
+/// was asked for each: it is the order of `export {..}`. Only the rest of a record is
+/// not where it is typed.
+#[test]
+fn the_names_of_a_let_are_exported_in_ocamls_order() {
+    const TYPES: &str = "type ta = {a: int, b: int, c: int, d: array<int>}
+type t = {b: int, c: int, d: array<int>}
+type n = {c: int, d: array<int>}
+type o = {x: t, y: int, z: t}
+type u = {y: int, z: t}
+type v = K(int, int)
+type vr = R(t, int)
+type ww = {o: o, k: int}
+type wk = {k: int}
+type s<'a> = One('a)
+";
+    let library = Library::new(&[]);
+    let mut wrong = Vec::new();
+    for (pattern, value, order) in [
+        ("{d, c, b}: t", "%T", "b c d"),
+        ("{b, c, d: _} as w: t", "%T", "b c w"),
+        ("(p, q) as w", "(1, 2)", "p q w"),
+        ("((p as p1, q) as w) as w1", "(1, 2)", "p p1 q w w1"),
+        ("K(p, q) as w", "K(1, 2)", "p q w"),
+        ("{b, ...n as r}: t", "%T", "r b"),
+        (
+            "{b, a, ...n as r}: ta",
+            "{a: 0, b: 1, c: 2, d: [3]}",
+            "r a b",
+        ),
+        ("{b, ...n as r} as w: t", "%T", "r b w"),
+        ("({b: (b: int), ...n as r}: t) as w", "%T", "r b w"),
+        ("R({b, ...n as r}, q) as w", "R(%T, 1)", "r b q w"),
+        ("One({b, ...n as r}) as w", "One(%T)", "r b w"),
+        ("{x: {b, ...n as r}, ...u as s}: o", "%O", "s r b"),
+        (
+            "{o: {x: {b, ...n as r}, ...u as s} as w, ...wk as m}: ww",
+            "{o: %O, k: 1}",
+            "m s r b w",
+        ),
+        (
+            "{x: {b, ...n as r}, y, z: {b: b2, ...n as r2}}: o",
+            "%O",
+            "r b y r2 b2",
+        ),
+        (
+            "(p, {b, ...n as r}, {c, d: e, b: f} as w)",
+            "(1, %T, %T)",
+            "p r b f c e w",
+        ),
+        (
+            "((p, {b, ...n as r}) | (p, {b, ...n as r})) as w",
+            "(1, %T)",
+            "p r b w",
+        ),
+        ("{b, ...n as r}: t = %T and (p, q)", "(1, 2)", "r b p q"),
+    ] {
+        let text = format!("let {pattern} = {value}")
+            .replace("%O", "{x: %T, y: 4, z: %T}")
+            .replace("%T", "{b: 1, c: 2, d: [3]}");
+        let text = format!("{TYPES}{text}");
+        let old = options(CheckerChoice::Old, &[], "-a");
+        match compared(&library.registry, old, false, &text, None) {
+            Ok(Road::New) => {}
+            Ok(_) => wrong.push(format!("{text}\n--- by the old road")),
+            Err(difference) => wrong.push(difference),
+        }
+        let new = options(CheckerChoice::New, &[], "-a");
+        let unit = outcome(&library.registry, &new, false, &text);
+        let signature = unit.expect("compiles").0.signature;
+        let mut names = Vec::new();
+        let items = signature.split("== exports\n").next();
+        for line in items.expect("the items").lines() {
+            if let Some(value) = line.strip_prefix("value ") {
+                let end = value.find(|c: char| !c.is_ascii_alphanumeric());
+                names.push(&value[..end.expect("a type follows")]);
+            }
+        }
+        if names.join(" ") != order {
+            wrong.push(format!("{text}\n--- {names:?}, OCaml {order}"));
+        }
+    }
+    none_differs(&wrong);
 }
 
 /// Parameters with defaults, whose variable `<l>Opt` nobody wrote: where its number stands
@@ -777,6 +866,66 @@ const REFUSED: [(&str, &str); 3] = [
     ),
 ];
 
+/// Three units, each compiled on its road and read by those after it: the fingerprint and
+/// the JavaScript of each. What the new road published is read without a conversion.
+fn chain(texts: &[(&str, &str); 3], roads: [CheckerChoice; 3]) -> Vec<(u64, String)> {
+    let mut registry = ModuleRegistry::new();
+    let mut units = Vec::new();
+    for ((name, text), road) in texts.iter().zip(roads) {
+        let file = format!("{name}.res");
+        let mut options = options(road, &[], "-a");
+        // Without a package for both, an import is an error; without the file, no import
+        // is written.
+        options.package_name = Some("chain".to_string());
+        options.source_filename = Some(file.clone());
+        options.output_module_format = Some(ModuleFormat::EsModule);
+        let _ = compiled();
+        let done = compile_source_in_process(text, &file, name, &options, &registry, false, None);
+        let done = done.unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(compiled(), road == CheckerChoice::New, "{name}");
+        let unit = done.pers_struct.expect("published");
+        let output = CmjPackageInfo {
+            module_system: CmjPackageModuleSystem::EsModule,
+            path: ".".to_string(),
+            suffix: ".mjs".to_string(),
+        };
+        let info = InMemoryModuleInfo::new(file.into(), true, Default::default(), false)
+            .with_package("chain".to_string(), "".into(), None)
+            .with_package_outputs(vec![output]);
+        registry.register_module_arc(name, unit.clone(), info);
+        units.push((unit, done.js_output));
+    }
+    let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
+    for ((unit, _), road) in units.iter().zip(roads) {
+        if road == CheckerChoice::New {
+            assert_eq!(
+                ctx.world().conversion_counts(unit)[0],
+                0,
+                "{}",
+                unit.ps_name
+            );
+        }
+        // Held once: what a reader gets is the checker's.
+        let held = published_segment(unit, &ctx).unwrap();
+        assert!(Arc::ptr_eq(&held, &published_segment(unit, &ctx).unwrap()));
+    }
+    let of = |(unit, js): (Arc<_>, String)| {
+        let unit: Arc<crate::cmi::portable_types::PortablePersStruct> = unit;
+        (unit.fingerprint, js)
+    };
+    units.into_iter().map(of).collect()
+}
+
+/// [`chain`] on today's road, which every mixture of the two roads agrees with.
+fn chains_agree(texts: &[(&str, &str); 3]) -> Vec<(u64, String)> {
+    use CheckerChoice::{New, Old};
+    let old = chain(texts, [Old; 3]);
+    for roads in [[New; 3], [New, Old, New], [Old, New, Old], [Old, New, New]] {
+        assert_eq!(chain(texts, roads), old, "{texts:?}");
+    }
+    old
+}
+
 /// A unit of the new road is read by the next one as the checker published it: nothing is
 /// converted (decision 163). One that reads it by the old road gets the same.
 #[test]
@@ -795,65 +944,41 @@ fn a_unit_of_the_new_road_is_read_without_a_conversion() {
             "let g = (x: Second.w) => switch x { | A => Second.c.x | B({x}) => First.f({x: x}) }",
         ),
     ];
-    let mut fingerprints = Vec::new();
-    for roads in [[CheckerChoice::New; 3], [CheckerChoice::Old; 3], {
-        use CheckerChoice::{New, Old};
-        [New, Old, New]
-    }] {
-        let mut registry = ModuleRegistry::new();
-        let mut units = Vec::new();
-        for ((name, text), road) in texts.iter().zip(roads) {
-            let file = format!("{name}.res");
-            let mut options = options(road, &[], "-a");
-            // Without a package for both, an import is an error; without the file, no import
-            // is written.
-            options.package_name = Some("chain".to_string());
-            options.source_filename = Some(file.clone());
-            options.output_module_format = Some(ModuleFormat::EsModule);
-            let _ = compiled();
-            let done =
-                compile_source_in_process(text, &file, name, &options, &registry, false, None);
-            let done = done.unwrap_or_else(|error| panic!("{name}: {error}"));
-            assert_eq!(compiled(), road == CheckerChoice::New, "{name}");
-            let unit = done.pers_struct.expect("published");
-            let output = CmjPackageInfo {
-                module_system: CmjPackageModuleSystem::EsModule,
-                path: ".".to_string(),
-                suffix: ".mjs".to_string(),
-            };
-            let info = InMemoryModuleInfo::new(file.into(), true, Default::default(), false)
-                .with_package("chain".to_string(), "".into(), None)
-                .with_package_outputs(vec![output]);
-            registry.register_module_arc(name, unit.clone(), info);
-            units.push((unit, done.js_output));
-        }
-        let ctx = TypeContext::new(Arc::new(IdGenerator::new()));
-        for ((unit, _), road) in units.iter().zip(roads) {
-            if road == CheckerChoice::New {
-                assert_eq!(
-                    ctx.world().conversion_counts(unit)[0],
-                    0,
-                    "{}",
-                    unit.ps_name
-                );
-            }
-            // Held once: what a reader gets is the checker's.
-            let held = published_segment(unit, &ctx).unwrap();
-            assert!(Arc::ptr_eq(&held, &published_segment(unit, &ctx).unwrap()));
-        }
-        let of = |(unit, js): (Arc<_>, String)| {
-            let unit: Arc<crate::cmi::portable_types::PortablePersStruct> = unit;
-            (unit.fingerprint, js)
-        };
-        fingerprints.push(units.into_iter().map(of).collect::<Vec<_>>());
-    }
-    let imports = &fingerprints[1][2].1;
+    let old = chains_agree(&texts);
+    let imports = &old[2].1;
     assert!(
         imports.contains("import * as First from") && imports.contains("import * as Second from"),
         "{imports}"
     );
-    assert_eq!(fingerprints[0], fingerprints[1]);
-    assert_eq!(fingerprints[2], fingerprints[1]);
+}
+
+/// A variable that is not generic, where an expansion drops it: the unit is accepted, and
+/// its reader gets a generic one (`newpersty`, compiler/ml/subst.ml:116-119).
+#[test]
+fn a_variable_an_expansion_drops_is_published_generic() {
+    let far = "type drop<'a> = int\ntype keep<'a, 'b> = array<'b>\nlet mk = (): array<drop<'a>> => []\nlet two = (): (drop<'a>, array<drop<'a>>) => (1, [])\nlet kept = (): keep<'a, int> => []\ntype rec k<_> = K(int): k<drop<'c>>\nlet one = () => 1\ntype box<'a> = {mutable v: array<'a>}\nlet box = (): box<'a> => {v: []}\nlet put = (b: box<'a>, x: 'a) => b.v = [x]\nlet str = (x: box<array<drop<string>>>) => x";
+    for (case, reader) in [
+        ("let v = Far.mk()", "let w = Case.v"),
+        (
+            "let v = Far.mk()\nlet u = (v, [v], 1)\nlet n = [1]",
+            "let w = (Case.v, Case.u, Case.n)\nlet x = Case.u",
+        ),
+        (
+            "let (a, b) = Far.two()\nlet f = (x, y) => (x, y, a)",
+            "let w = (Case.a, Case.b)\nlet x = Case.f(1, \"a\")",
+        ),
+        ("let k = Far.kept()", "let w = [Case.k, [1]]"),
+        // The result a constructor states; of a literal it would be generalized.
+        ("let v = Far.K(Far.one())", "let w = Case.v"),
+        // The variable of `r` is of the unit before the type is, so the `array` that takes
+        // its place, above the dropped variable, is not generic either.
+        (
+            "let r = Far.box()\nlet s = Far.put(r, Far.mk())\nlet q = [r]",
+            "let u = Far.str(Case.r)\nlet w = (Case.r, Case.q)",
+        ),
+    ] {
+        chains_agree(&[("Far", far), ("Case", case), ("Use", reader)]);
+    }
 }
 
 /// The context of the tree gets the store of the thread, with what the units before opened

@@ -158,12 +158,30 @@ impl<'a> Walker<'a> {
         self.check_bindings(base, bindings.len())?;
         let flags = self.close_bindings(base, bindings.len());
         // Every variable was generalized but those `generalize_expansive`
-        // lowered.
-        if flags & NONEXPANSIVE == 0 {
-            let first = self.w.values[base + 1] as usize;
-            let last = (self.w.values[base + 1 + bindings.len()] & !EXPANSIVE) as usize;
-            let types = self.w.pats.rows[first..=last].iter().map(|pat| pat.ty);
-            self.w.weak = self.w.weak || !self.annot.c.closed_schema(types);
+        // lowered, and those that only the type of a `...rest` has: it is no
+        // pattern's (compiler/ml/typecore.ml:5144).
+        let first = self.w.values[base + 1];
+        let last = self.w.values[base + 1 + bindings.len()] & !EXPANSIVE;
+        let rests = &self.w.pats.rests;
+        let rests = &rests[rests.partition_point(|rest| rest[0] < first)..];
+        let rests = &rests[..rests.partition_point(|rest| rest[0] <= last)];
+        if flags & NONEXPANSIVE == 0 || !rests.is_empty() {
+            let schemes = &self.w.schemes;
+            let binders = &self.annot.scopes.binders;
+            let types = self.w.pats.rows[first as usize..=last as usize].iter();
+            let rests: Vec<Ty> = rests
+                .iter()
+                .map(|rest| schemes[binders.payload[rest[1] as usize] as usize].ty)
+                .collect();
+            let types = types.map(|pat| pat.ty).chain(rests.iter().copied());
+            if !self.annot.c.closed_schema(types) {
+                self.w.weak = true;
+                // The items after this one are at a higher level (`init_def`,
+                // compiler/ml/typemod.ml:1696), so none of them generalizes what it
+                // leaves; a `let` in a function does.
+                let level = self.annot.c.g.level;
+                self.annot.c.lower_variables(rests, level);
+            }
         }
         self.pop_frame();
         if self.in_unit() {

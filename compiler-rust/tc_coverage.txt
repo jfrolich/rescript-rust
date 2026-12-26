@@ -14,15 +14,14 @@ tests/tests FunctorApplication 1
 tests/tests Include 41
 tests/tests InlineRecord 37
 tests/tests Interface 35
-tests/tests Module 92
-tests/tests ModuleType 95
+tests/tests Module 94
+tests/tests ModuleType 97
 tests/tests Newtype 14
 tests/tests ObjectType 1
 tests/tests PackageType 1
 tests/tests PolyType 1
 tests/tests PolyVariantType 1
 tests/tests PrivateType 6
-tests/tests RecordRest 2
 tests/tests RecordSpread 6
 tests/tests RecursiveModule 8
 tests/tests Reexport 6
