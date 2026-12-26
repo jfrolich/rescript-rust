@@ -1005,6 +1005,20 @@ fn scan_child_component_from_signature(
 }
 
 impl QualifiedModuleComponents {
+    /// These components, just built, with the environment `components_of_module`
+    /// is given (compiler/ml/env.ml:1637): a child module's declaration names
+    /// what is bound around the module, too. Cost: one clone of `env`, two
+    /// words and a reference count.
+    pub(crate) fn in_environment(self, env: &super::env::Env) -> Self {
+        if let ChildComponentScanState::Pending(cursor) =
+            &mut *self.tables.child_component_scan.borrow_mut()
+        {
+            debug_assert!(cursor.next_index == 0, "a child was asked for before");
+            cursor.working_env = Some(env.clone());
+        }
+        self
+    }
+
     pub(crate) fn new(
         access_path: Path,
         signature: Signature,
