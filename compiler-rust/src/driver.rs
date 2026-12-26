@@ -10688,7 +10688,7 @@ enum NewRoad<S, R> {
         /// Where the location scopes of a context made here stopped.
         next_scope: Option<u32>,
         /// The syntax of the unit without plans, when one of them did not hold.
-        general: Option<GeneralSyntax<S>>,
+        general: Option<Box<GeneralSyntax<S>>>,
     },
 }
 
@@ -10697,7 +10697,7 @@ enum NewAttempts<R> {
     Compiled(Result<R>),
     Old {
         offered: CheckerAnswer<()>,
-        published: Option<crate::tc::segment::Segment>,
+        published: Option<std::sync::Arc<crate::tc::segment::Segment>>,
         next_scope: Option<u32>,
     },
 }
@@ -10726,9 +10726,9 @@ where
         }
         NewAttempts::Old { offered, published, next_scope } => NewRoad::Old {
             offered,
-            published: published.map(std::sync::Arc::new),
+            published,
             next_scope,
-            general: general.into_inner(),
+            general: general.into_inner().map(Box::new),
         },
     }
 }
@@ -10758,7 +10758,11 @@ where
         syntax = general.get_or_init(|| without_plans).borrowed();
         answer = offer_unit_to_checker(unit, syntax, made);
     }
-    let old = |offered, published| NewAttempts::Old { offered, published, next_scope: None };
+    let old = |offered, published: Option<_>| NewAttempts::Old {
+        offered,
+        published: published.map(std::sync::Arc::new),
+        next_scope: None,
+    };
     let (tctx, typed, env, segment) = match answer {
         Ok(Ok(Accepted { typed: Some(typed), .. })) => typed,
         Ok(Ok(Accepted { published, .. })) => return old(Ok(Ok(())), published),
@@ -10858,7 +10862,7 @@ where
             match take_new_road(&unit, first, fallback, &mut finish) {
                 NewRoad::Compiled(type_ctx, output) => return (*type_ctx, output),
                 NewRoad::Old { offered, published, next_scope, general } => {
-                    (Some(offered), published, next_scope, general)
+                    (Some(offered), published, next_scope, general.map(|general| *general))
                 }
             }
         }
