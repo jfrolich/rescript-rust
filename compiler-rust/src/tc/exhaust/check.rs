@@ -490,9 +490,8 @@ impl Exhaust {
             PatKind::Record => {
                 (node.kind, node.len, words) = (Kind::Record, count, 2);
                 if count > 0 {
-                    node.place = host
-                        .label(host.pats().lists[row.first as usize] & !FIELD_OPTIONAL)
-                        .1;
+                    node.owner = host.pats().lists[row.first as usize] & !FIELD_OPTIONAL;
+                    node.place = host.label(node.owner).1;
                 }
             }
             PatKind::Dict => {
@@ -872,9 +871,7 @@ impl Exhaust {
                             let key = self.key_texts[position as usize];
                             host.pats_mut().lists.extend([key, u32::from(optional)]);
                         } else {
-                            let source = source.expect("a record of the match");
-                            let like = host.pats().lists[source.first as usize] & !FIELD_OPTIONAL;
-                            let member = host.label_like(like, position);
+                            let member = host.label_like(node.owner, position);
                             host.pats_mut()
                                 .lists
                                 .push(member | if optional { FIELD_OPTIONAL } else { 0 });

@@ -643,6 +643,16 @@ type ro = {r: w}
         ),
         // A rest and no field: the example is one of the other column.
         ("(x: (w, v)) => switch x { | ({...w as r}, A) => r.b }", "8"),
+        // What the last case is tried with is a record like the one before, which names no
+        // field; its fields are of the first case.
+        (
+            "(x: (w, v)) => switch x { | ({b: true, v: _}, A) => true | ({...w as z}, B) => z.b | ({b: false, v: _}, _) => false }",
+            "",
+        ),
+        (
+            "(x: (w, v)) => switch x { | ({b: true, v: _}, A) => true | ({_}, B) => true | ({b: false, v: _}, _) => false }",
+            "",
+        ),
         // Two rests of one name, rests of cases with other lengths, and one below another.
         (
             "(x: (w, w)) => switch x { | ({v: A, ...wb as z}, _) => z.b | (_, {v: A, ...wb as z}) => z.b }",
